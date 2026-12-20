@@ -37,7 +37,7 @@ const defectStreamReadSkipsChecksums = "stream_read_skips_checksums"
 // fails with the mark of corrupted data when the record cannot be read, does
 // not hold a whole event, or has a checksum that does not match, and when a
 // position that is not deleted is in no segment.
-func (s *Store) ReadPosition(id uint64, lsn logentry.LSN, pos uint64) (_ []byte, err error) {
+func (s *Store) ReadPosition(id logentry.StreamID, lsn logentry.LSN, pos logentry.StreamPos) (_ []byte, err error) {
 	defer func() { s.reportIfBroken(err) }()
 	r, err := s.locate(id, lsn, pos)
 	if err != nil {
@@ -71,14 +71,14 @@ type located struct {
 	path  string
 	size  int64
 	m     mark
-	first uint64
-	pos   uint64
+	first logentry.StreamPos
+	pos   logentry.StreamPos
 	dense bool
 }
 
 // locate finds the record of the position pos of the stream id, as a
 // snapshot at lsn reads it, and opens its file.
-func (s *Store) locate(id uint64, lsn logentry.LSN, pos uint64) (located, error) {
+func (s *Store) locate(id logentry.StreamID, lsn logentry.LSN, pos logentry.StreamPos) (located, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
@@ -97,7 +97,7 @@ func (s *Store) locate(id uint64, lsn logentry.LSN, pos uint64) (located, error)
 	}
 	i := st.segmentOf(pos)
 	if i < 0 {
-		if st.deleted.Contains(pos) {
+		if st.deleted.Contains(uint64(pos)) {
 			return located{}, ErrNotFound
 		}
 		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("no segment holds the position, and it is not deleted"))))
@@ -107,11 +107,11 @@ func (s *Store) locate(id uint64, lsn logentry.LSN, pos uint64) (located, error)
 	if seg.prev != nil && lsn < file.compacted {
 		file = seg.prev
 	}
-	delta := pos - seg.first
+	delta := uint64(pos - seg.first)
 	j := sort.Search(len(file.marks), func(j int) bool { return uint64(file.marks[j].delta) > delta }) - 1
 	if j < 0 {
 		// The first record of a compacted file is after pos.
-		if st.deleted.Contains(pos) {
+		if st.deleted.Contains(uint64(pos)) {
 			return located{}, ErrNotFound
 		}
 		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("the file %s of the segment does not hold the position, and it is not deleted", file.path))))
@@ -133,7 +133,7 @@ func (r located) read() ([]byte, error) {
 	if err := readAt(r.h.File(), buf, off); err != nil {
 		return nil, err
 	}
-	want := r.first + uint64(r.m.delta)
+	want := r.first + logentry.StreamPos(r.m.delta)
 	for at := 0; ; {
 		start := off + int64(at)
 		if start >= r.size || at >= markEvery {
@@ -147,7 +147,7 @@ func (r located) read() ([]byte, error) {
 		if len(buf)-at < recordHeaderSize {
 			return nil, diskerr.Corrupted(fmt.Errorf("the segment has %d bytes after the record at offset %d, fewer than a record", len(buf)-at, start))
 		}
-		pos := binary.BigEndian.Uint64(buf[at:])
+		pos := logentry.StreamPos(binary.BigEndian.Uint64(buf[at:]))
 		length := int64(binary.BigEndian.Uint32(buf[at+8:]))
 		switch {
 		case pos < want || (r.dense && pos != want):
@@ -205,7 +205,7 @@ func readAt(f vfs.File, buf []byte, off int64) error {
 // fails when the file does not hold whole records at such positions, when a
 // checksum does not match, or when a read fails. These errors have the mark
 // of corrupted data. The errors of fn have no mark.
-func read(first, end uint64, file *segFile, f vfs.File, index bool, fn func(pos uint64, event []byte) error) error {
+func read(first, end logentry.StreamPos, file *segFile, f vfs.File, index bool, fn func(pos logentry.StreamPos, event []byte) error) error {
 	if index {
 		file.marks, file.records = nil, 0
 	}
@@ -228,7 +228,7 @@ func read(first, end uint64, file *segFile, f vfs.File, index bool, fn func(pos 
 			return diskerr.Corrupted(fmt.Errorf("segment %s has a record at offset %d, after the largest offset %d of a record of a segment", file.path, rec.off, uint64(math.MaxUint32)))
 		}
 		if index {
-			file.addRecord(rec.pos-first, rec.off)
+			file.addRecord(uint64(rec.pos-first), rec.off)
 			file.records++
 		}
 		if err := fn(rec.pos, rec.event()); err != nil {

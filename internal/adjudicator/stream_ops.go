@@ -73,7 +73,7 @@ func limitsKind(l commitrequest.StreamLimits) (kind dberr.Msg, objectType dberr.
 // given every sequence number.
 func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] {
 	s := d.stream(e.Stream)
-	tenant := tenantOf(e.Event.HasTenant, e.Event.TenantTypeID, e.Event.Tenant)
+	tenant := tenantOf(e.Event.HasTenant, uint64(e.Event.TenantTypeID), e.Event.Tenant)
 	var initG kvstage.PreloadGather
 	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {
 		return ab.Into[struct{}]()
@@ -166,7 +166,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			after = e.Schedule.AfterMicros
 		}
 		sched := streamkey.StreamScheduled{
-			StreamEventRef: ref, Seq: seq, EmittedAt: d.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
+			StreamEventRef: ref, Seq: ids.StreamSeq(seq), EmittedAt: d.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
 			Name: optionalOf(ev.HasName, ev.Name.Raw()), OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		}
 		if err := d.addScheduled(s, t, ev.EventID, sched); err != nil {
@@ -182,7 +182,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		}
 		d.leaveExpiry(lim, visibleAt)
 	}
-	d.added(s, t, wasLive, ref.Pos)
+	d.added(s, t, wasLive, uint64(ref.Pos))
 	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: d.at, VisibleAt: d.at}
 	if scheduled {
 		assigned.VisibleAt = visibleAt.Time().In(d.at.Location())
@@ -219,7 +219,7 @@ func (d *streamDecider) place(s *runStream, ev *logentry.StreamEvent, emittedAt,
 	if s.end == math.MaxUint64 {
 		return streamkey.StreamEventRef{}, fmt.Errorf("stream %d has given every position of the stream layer", s.id)
 	}
-	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, int64(emittedAt), int64(visibleAt)
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = uint64(seq), int64(emittedAt), int64(visibleAt)
 	record, err := logentry.EncodeStreamEvent(*ev)
 	if err != nil {
 		return streamkey.StreamEventRef{}, err
@@ -230,7 +230,7 @@ func (d *streamDecider) place(s *runStream, ev *logentry.StreamEvent, emittedAt,
 	s.emitted++
 	s.shard.NextSeq = seq + 1
 	s.shardDirty = true
-	return streamkey.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, nil
+	return streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(ev.Size())}, nil
 }
 
 // added records that t, a tenant of s, got an event at the position pos:
@@ -238,7 +238,7 @@ func (d *streamDecider) place(s *runStream, ev *logentry.StreamEvent, emittedAt,
 // says, and the counts of t.
 func (d *streamDecider) added(s *runStream, t *runTenant, wasLive bool, pos uint64) {
 	if !wasLive {
-		t.has, t.stats.MinLivePos = true, pos
+		t.has, t.stats.MinLivePos = true, ids.StreamPos(pos)
 		d.kv.Put(minPosKey(s, t), t.part, false)
 	}
 	d.putStats(t)
@@ -279,14 +279,14 @@ func (d *streamDecider) cancel(c commitrequest.StreamCancel) kvstage.Step[struct
 			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
 			OrderingKey: ev.OrderingKey,
 		}
-		if _, ab, ok := d.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible).Unwrap(); !ok {
+		if _, ab, ok := d.addVisible(s, t, uint64(ev.Seq), ev.VisibleAt, byVisible).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		d.putStats(t)
 		return kvstage.Ready(struct{}{})
 	}
-	s.deleted = append(s.deleted, ev.Pos)
-	d.gone(s, t, ev.Pos)
+	s.deleted = append(s.deleted, uint64(ev.Pos))
+	d.gone(s, t, uint64(ev.Pos))
 	return kvstage.Ready(struct{}{})
 }
 

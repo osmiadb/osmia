@@ -185,7 +185,7 @@ func consumerEventID(n byte) [16]byte { return [16]byte{0: 1, 15: n} }
 // testEvent is the event n of the tenant tn of a test, with the ordering
 // key key, or none for "", visible at the time n.
 func testEvent(n byte, key string) consumerkey.ConsumerEvent {
-	return consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: ids.EpochMicros(n), OrderingKey: optWhen(key != "", key)}
+	return consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(n), Size: 100}, Seq: ids.StreamSeq(n), VisibleAt: ids.EpochMicros(n), OrderingKey: optWhen(key != "", key)}
 }
 
 func tenantOfTest(tn string) keyspace.Tenant {
@@ -205,12 +205,12 @@ func (h *consumerHistory) streamEvent(tn string, n byte, key string) {
 	}
 	ev := testEvent(n, key)
 	raw := logentry.StreamEvent{
-		EventID: id, Seq: ev.Seq, VisibleAt: int64(ev.VisibleAt), HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn,
+		EventID: id, Seq: uint64(ev.Seq), VisibleAt: int64(ev.VisibleAt), HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn,
 		HasOrderingKey: key != "", OrderingKey: logentry.NewEventText(key), Payload: logentry.NewEventBytes(loadEventBytes("t", fmt.Sprintf("e%d.0;", n))),
 	}
 	h.streams.raw[id] = raw
 	h.streams.byID[id] = checkcore.StreamEventView{
-		ID: id, Seq: ev.Seq, VisibleAt: int64(ev.VisibleAt), Size: checkcore.EventSize(raw),
+		ID: id, Seq: uint64(ev.Seq), VisibleAt: int64(ev.VisibleAt), Size: checkcore.EventSize(raw),
 		Tenant: optWhen(tn != "", tn), OrderingKey: optWhen(key != "", key),
 		LSN: 1, HeldAt: opt.Some(logentry.LSN(1)),
 	}
@@ -981,7 +981,7 @@ func (h *consumerHistory) delDLQ(tn string, n byte, deadAt int64) logentry.Table
 func (h *consumerHistory) redriven(tn string, n byte, at int64, gen, count uint64) logentry.TablePut {
 	h.t.Helper()
 	ev := testEvent(n, "")
-	k, err := consumerkey.ConsumerPendingKey(testConsumer, tenantOfTest(tn), consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: ev.Seq}, consumerEventID(n))
+	k, err := consumerkey.ConsumerPendingKey(testConsumer, tenantOfTest(tn), consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: consumerkey.EnqueueSeq(ev.Seq)}, consumerEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -1014,7 +1014,7 @@ func (h *consumerHistory) stats(tn string, epoch uint64) logentry.TablePut {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{SeekEpoch: epoch})}
+	return logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{SeekEpoch: streamkey.SeekEpoch(epoch)})}
 }
 
 // redriveRules is keepRules after which a REDRIVE (operation 0) moves the
@@ -1642,10 +1642,10 @@ func (h *consumerHistory) asQueue(size, perTenant, max uint64) {
 func (h *consumerHistory) queueEvent(tn string, n byte, lsn logentry.LSN) {
 	id := consumerEventID(n)
 	ev := testEvent(n, "")
-	raw := logentry.StreamEvent{EventID: id, Seq: ev.Seq, VisibleAt: int64(ev.VisibleAt), HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn, Payload: logentry.NewEventBytes(loadEventBytes("t", fmt.Sprintf("e%d.0;", n)))}
+	raw := logentry.StreamEvent{EventID: id, Seq: uint64(ev.Seq), VisibleAt: int64(ev.VisibleAt), HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn, Payload: logentry.NewEventBytes(loadEventBytes("t", fmt.Sprintf("e%d.0;", n)))}
 	h.streams.raw[id] = raw
 	h.streams.byID[id] = checkcore.StreamEventView{
-		ID: id, Seq: ev.Seq, VisibleAt: int64(ev.VisibleAt), Size: checkcore.EventSize(raw),
+		ID: id, Seq: uint64(ev.Seq), VisibleAt: int64(ev.VisibleAt), Size: checkcore.EventSize(raw),
 		Tenant: optWhen(tn != "", tn), Stream: logentry.StreamID(testConsumer), LSN: lsn,
 	}
 }
@@ -1946,7 +1946,7 @@ func TestTheChecksOfTheConsumersTakeAProbeOfTheLimitsThatAFaultEnds(t *testing.T
 func (h *consumerHistory) scheduleQueueEvent(tn string, n byte, payload int) {
 	lsn := h.lsn + 1
 	id := consumerEventID(n)
-	raw := logentry.StreamEvent{EventID: id, Seq: uint64(n), HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn, Payload: logentry.NewEventBytes(make([]byte, payload))}
+	raw := logentry.StreamEvent{EventID: id, Seq: uint64(n), HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn, Payload: logentry.NewEventBytes(make([]byte, payload))}
 	ce := checkcore.StreamEventView{
 		ID: id, Seq: uint64(n), Size: checkcore.EventSize(raw),
 		Tenant: optWhen(tn != "", tn), Stream: logentry.StreamID(testConsumer), Shard: shardA,

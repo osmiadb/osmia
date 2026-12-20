@@ -122,7 +122,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var cid ids.ObjectID
 		var b consumerkey.ConsumerBand
 		var st consumerkey.ConsumerDeliveryState
@@ -148,7 +148,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var cid ids.ObjectID
 		var b consumerkey.ConsumerBand
 		var tn keyspace.Tenant
@@ -159,7 +159,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var cid ids.ObjectID
 		var b consumerkey.ConsumerBand
 		var ord string
@@ -195,7 +195,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var pos uint64
+		var pos ids.StreamPos
 		var cid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
@@ -226,7 +226,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var pos uint64
+		var pos ids.StreamPos
 		var cid ids.ObjectID
 		var tn keyspace.Tenant
 		var h consumerkey.ConsumerHolder
@@ -237,7 +237,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var cid ids.ObjectID
 		var at ids.EpochMicros
 		var tn keyspace.Tenant

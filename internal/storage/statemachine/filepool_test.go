@@ -264,7 +264,7 @@ func TestOneFilePoolBoundsTheOpenFilesOfTheLayers(t *testing.T) {
 		for j := range 50 {
 			events = append(events, event(pos+j))
 		}
-		if err := streams.Append(1, uint64(pos), events); err != nil {
+		if err := streams.Append(1, logentry.StreamPos(pos), events); err != nil {
 			t.Fatal(err)
 		}
 		if err := streams.Sync(); err != nil {
@@ -310,7 +310,7 @@ func TestOneFilePoolBoundsTheOpenFilesOfTheLayers(t *testing.T) {
 				}
 			default:
 				pos := r.IntN(segments)
-				got, err := streams.ReadPosition(1, 1, uint64(pos))
+				got, err := streams.ReadPosition(1, 1, logentry.StreamPos(pos))
 				if err != nil || string(got) != string(event(pos)) {
 					return fmt.Errorf("ReadPosition %d gives %q, %w", pos, got, err)
 				}

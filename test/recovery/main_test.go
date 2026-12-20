@@ -54,7 +54,7 @@ func entries(t testing.TB, n int) [][]byte {
 		}
 		if s := logentry.StreamID(1 + i%3); i%2 == 1 && !dropped[s] {
 			events := [][]byte{fmt.Appendf(nil, "e%d.0", i), fmt.Appendf(nil, "e%d.1", i)}
-			mutations = append(mutations, logentry.StreamAppend{Stream: s, Position: lengths[s], Events: events})
+			mutations = append(mutations, logentry.StreamAppend{Stream: s, Position: logentry.StreamPos(lengths[s]), Events: events})
 			lengths[s] += uint64(len(events))
 		}
 		switch i {

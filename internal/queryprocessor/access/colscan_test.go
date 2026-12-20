@@ -377,7 +377,7 @@ func (s *colSnap) Catalog() *catalog.Version           { return catalog.NewVersi
 func (s *colSnap) Check() error                        { return nil }
 func (s *colSnap) Cursor() (cursor.RangeCursor, error) { return colCursor{s}, nil }
 func (s *colSnap) Close() error                        { return nil }
-func (s *colSnap) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
+func (s *colSnap) StreamEvent(logentry.StreamID, logentry.StreamPos) ([]byte, error) {
 	return nil, errors.New("the snapshot of the test holds no event")
 }
 

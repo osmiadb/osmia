@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
@@ -29,7 +30,7 @@ func buildCRCValidRecords(data []byte, trailing bool) []byte {
 	buf := appendSegmentHeader(nil, segmentHeader{})
 	rest := data
 	for len(rest) >= 9 {
-		pos := binary.BigEndian.Uint64(rest[:8])
+		pos := logentry.StreamPos(binary.BigEndian.Uint64(rest[:8]))
 		l := int(rest[8])
 		rest = rest[9:]
 		if l > len(rest) {
@@ -97,7 +98,7 @@ func FuzzParseSegmentName(f *testing.F) {
 	f.Add("00000000000000000000-0000000A.seg")
 	f.Add("bad.tmp")
 	f.Fuzz(func(t *testing.T, name string) {
-		var first uint64
+		var first logentry.StreamPos
 		var gen uint32
 		var ok bool
 		fuzzcheck.Alloc(t, len(name), func() { first, gen, ok = parseSegmentName(name) })
@@ -115,7 +116,7 @@ func FuzzParseDroppedName(f *testing.F) {
 	f.Add(formatNumber(0) + "." + formatNumber(0))
 	f.Add("1.2")
 	f.Fuzz(func(t *testing.T, name string) {
-		var id uint64
+		var id logentry.StreamID
 		var drop uint64
 		var ok bool
 		fuzzcheck.Alloc(t, len(name), func() {
@@ -130,7 +131,7 @@ func FuzzParseDroppedName(f *testing.F) {
 			return
 		}
 		_ = drop
-		if got := formatNumber(id) + "." + formatNumber(uint64(dropLSN)); got != name {
+		if got := formatNumber(uint64(id)) + "." + formatNumber(uint64(dropLSN)); got != name {
 			t.Fatalf("parseDroppedName(%q) = (%d, %d), formats back as %q", name, id, dropLSN, got)
 		}
 	})

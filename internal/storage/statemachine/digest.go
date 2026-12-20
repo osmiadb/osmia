@@ -55,12 +55,12 @@ func (m *Machine) Digest() (Digest, error) {
 		func(fn func(key, value []byte) error) error {
 			return m.tables.Scan(nil, nil, fn)
 		},
-		func(fn func(id uint64, scanEvents func(func(pos uint64, event []byte) error) error) error) error {
+		func(fn func(id logentry.StreamID, scanEvents func(func(pos logentry.StreamPos, event []byte) error) error) error) error {
 			if streams == nil {
 				return nil
 			}
 			for _, id := range streams.Streams() {
-				if err := fn(id, func(emit func(pos uint64, event []byte) error) error {
+				if err := fn(id, func(emit func(pos logentry.StreamPos, event []byte) error) error {
 					return streams.Scan(id, emit)
 				}); err != nil {
 					return err
@@ -77,7 +77,7 @@ func (m *Machine) Digest() (Digest, error) {
 // Apply.
 func (v *View) Digest() (Digest, error) {
 	type streamEntry struct {
-		id   uint64
+		id   logentry.StreamID
 		root stream.StreamRoot
 	}
 	var streams []streamEntry
@@ -99,9 +99,9 @@ func (v *View) Digest() (Digest, error) {
 				return fn(key, value)
 			})
 		},
-		func(fn func(id uint64, scanEvents func(func(pos uint64, event []byte) error) error) error) error {
+		func(fn func(id logentry.StreamID, scanEvents func(func(pos logentry.StreamPos, event []byte) error) error) error) error {
 			for _, st := range streams {
-				if err := fn(st.id, func(emit func(pos uint64, event []byte) error) error {
+				if err := fn(st.id, func(emit func(pos logentry.StreamPos, event []byte) error) error {
 					return v.scanLiveStreamEvents(st.id, &st.root, emit)
 				}); err != nil {
 					return err
@@ -114,9 +114,9 @@ func (v *View) Digest() (Digest, error) {
 
 // scanLiveStreamEvents reads every non-deleted event of stream id in v's pinned
 // state in position order, skipping deleted runs via root.Deleted.Ranges().
-func (v *View) scanLiveStreamEvents(id uint64, root *stream.StreamRoot, emit func(pos uint64, event []byte) error) error {
-	var pos uint64
-	readRange := func(lo, hi uint64) error {
+func (v *View) scanLiveStreamEvents(id logentry.StreamID, root *stream.StreamRoot, emit func(pos logentry.StreamPos, event []byte) error) error {
+	var pos logentry.StreamPos
+	readRange := func(lo, hi logentry.StreamPos) error {
 		for p := lo; p < hi; p++ {
 			ev, err := v.streams.ReadPosition(id, v.record.lsn, p)
 			if err != nil {
@@ -128,7 +128,8 @@ func (v *View) scanLiveStreamEvents(id uint64, root *stream.StreamRoot, emit fun
 		}
 		return nil
 	}
-	for delStart, delEnd := range root.Deleted.Ranges() {
+	for rawStart, rawEnd := range root.Deleted.Ranges() {
+		delStart, delEnd := logentry.StreamPos(rawStart), logentry.StreamPos(rawEnd)
 		if delStart > root.End {
 			delStart = root.End
 		}
@@ -152,7 +153,7 @@ func computeDigest(
 	leaderTime time.Time,
 	catalog logentry.LSN,
 	scanKV func(func(key, value []byte) error) error,
-	scanStreams func(func(id uint64, scanEvents func(func(pos uint64, event []byte) error) error) error) error,
+	scanStreams func(func(id logentry.StreamID, scanEvents func(func(pos logentry.StreamPos, event []byte) error) error) error) error,
 ) (Digest, error) {
 	w := digestWriter{h: sha256.New()}
 
@@ -177,12 +178,12 @@ func computeDigest(
 	w.uint(endMark)
 
 	w.uint(domainStream)
-	if err := scanStreams(func(id uint64, scanEvents func(func(pos uint64, event []byte) error) error) error {
+	if err := scanStreams(func(id logentry.StreamID, scanEvents func(func(pos logentry.StreamPos, event []byte) error) error) error {
 		w.uint(itemMark)
-		w.uint(id)
-		if err := scanEvents(func(pos uint64, event []byte) error {
+		w.uint(uint64(id))
+		if err := scanEvents(func(pos logentry.StreamPos, event []byte) error {
 			w.uint(itemMark)
-			w.uint(pos)
+			w.uint(uint64(pos))
 			w.bytes(event)
 			return nil
 		}); err != nil {

@@ -274,7 +274,7 @@ func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
 		t.Fatal(err)
 	}
 	if found {
-		s.end = root.End
+		s.end = uint64(root.End)
 		for range root.Deleted.Ranges() {
 			s.runs++
 		}
@@ -285,7 +285,7 @@ func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
 		s.endLen = len(raw)
 	}
 	for pos := range s.end {
-		_, err := v.StreamEvent(logentry.StreamID(id), pos)
+		_, err := v.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
 		switch {
 		case err == nil:
 			s.live = append(s.live, pos)
@@ -556,9 +556,9 @@ func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
 				// layer removed the dropped stream.
 				for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
 					sh := shardOf(n, tenant)
-					if _, streams := sh.machine.Layers(); streams.Len(uint64(id)) != 0 {
+					if _, streams := sh.machine.Layers(); streams.Len(logentry.StreamID(id)) != 0 {
 						t.Errorf("after the drop, the stream layer of shard %q has positions of the dropped stream", sh.id)
-					} else if _, err := streams.ReadPosition(uint64(id), 0, 0); !errors.Is(err, stream.ErrNotFound) {
+					} else if _, err := streams.ReadPosition(logentry.StreamID(id), 0, 0); !errors.Is(err, stream.ErrNotFound) {
 						t.Errorf("after the checkpoint, the stream layer of shard %q still has the dropped stream: a read before the drop returned %v", sh.id, err)
 					}
 				}
@@ -777,9 +777,9 @@ func visibleOn(t *testing.T, n *Node, id catalog.ObjectID, tenant string, seq ui
 			t.Error(err)
 		}
 	}()
-	key, err := streamkey.StreamBySeqKey(id, keyspace.ForTenant(testTenantType, tenant), seq)
+	key, err := streamkey.StreamBySeqKey(id, keyspace.ForTenant(testTenantType, tenant), ids.StreamSeq(seq))
 	if tenant == "" {
-		key, err = streamkey.StreamBySeqKey(id, keyspace.NoTenant(), seq)
+		key, err = streamkey.StreamBySeqKey(id, keyspace.NoTenant(), ids.StreamSeq(seq))
 	}
 	if err != nil {
 		t.Fatal(err)

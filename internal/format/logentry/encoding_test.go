@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
@@ -48,7 +49,7 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 		{"with max catalog version and shard map epoch", logentry.Entry{
 			LeaderTime:     t0,
 			CatalogVersion: ^logentry.LSN(0),
-			ShardMapEpoch:  ^uint64(0),
+			ShardMapEpoch:  ^ids.ShardMapEpoch(0),
 		}},
 		{"a range deletion from the empty key", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{
 			logentry.TableDeleteRange{Upper: []byte{0}},

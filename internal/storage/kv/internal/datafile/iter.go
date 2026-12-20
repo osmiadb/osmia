@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
@@ -46,9 +47,8 @@ type frame struct {
 	off uint64
 	// after is the separator before the block in its parent, or the one
 	// before the parent, and so on. The keys of the block are after it. When
-	// hasAfter is false, the block is the first of its level.
-	after    []byte
-	hasAfter bool
+	// absent, the block is the first of its level.
+	after opt.Val[[]byte]
 	// child is the position in idx of the child that the frame below, or
 	// the data block, holds, or -1 when it holds none.
 	child int
@@ -290,9 +290,9 @@ func (it *Iter) load(level int) bool {
 	f.child = -1
 	h := f.idx.Handle(f.pos)
 	it.sep = f.idx.AppendSeparator(it.sep[:0], f.pos)
-	after, hasAfter := f.after, f.hasAfter
+	after := f.after
 	if f.pos > 0 {
-		after, hasAfter = f.idx.AppendSeparator(nil, f.pos-1), true
+		after = opt.Some(f.idx.AppendSeparator(nil, f.pos-1))
 	}
 	if level+1 < len(it.frames) {
 		c := &it.frames[level+1]
@@ -302,14 +302,14 @@ func (it *Iter) load(level int) bool {
 		}
 		c.blk.Release()
 		c.blk, c.idx, c.child = blk, idx, -1
-		c.off, c.after, c.hasAfter = h.Offset, after, hasAfter
+		c.off, c.after = h.Offset, after
 		last := c.idx.AppendSeparator(it.kbuf[:0], c.idx.Len()-1)
 		if !bytes.Equal(last, it.sep) {
 			return it.fail(h, corrupted("the last separator of an index block is not the separator of its handle"))
 		}
-		if hasAfter {
+		if prev, ok := after.Get(); ok {
 			first := c.idx.AppendSeparator(it.kbuf[:0], 0)
-			if bytes.Compare(first, after) <= 0 {
+			if bytes.Compare(first, prev) <= 0 {
 				return it.fail(h, corrupted("the first separator of an index block is not after the separator before its handle"))
 			}
 		}
@@ -327,10 +327,11 @@ func (it *Iter) load(level int) bool {
 		return it.fail(h, corrupted("the last key of a data block is after the separator of its handle"))
 	}
 	first := it.data.AppendKey(it.kbuf[:0], 0)
-	if hasAfter && bytes.Compare(first, after) <= 0 {
-		return it.fail(h, corrupted("the first key of a data block is not after the separator before its handle"))
-	}
-	if !hasAfter && !bytes.Equal(first, it.r.props.Smallest) {
+	if prev, ok := after.Get(); ok {
+		if bytes.Compare(first, prev) <= 0 {
+			return it.fail(h, corrupted("the first key of a data block is not after the separator before its handle"))
+		}
+	} else if !bytes.Equal(first, it.r.props.Smallest) {
 		return it.fail(h, corrupted("the first key of the first data block is not the smallest key of the properties"))
 	}
 	f.child = f.pos
@@ -345,10 +346,12 @@ func (it *Iter) fail(h block.Handle, err error) bool {
 	return false
 }
 
-// Item returns the item at which the iterator is.
+// Item returns the item at which the iterator is. The key is clamped so
+// appending to it cannot overwrite the iterator's scratch buffer.
 func (it *Iter) Item() base.Item {
 	item := it.data.Item(it.kbuf[:0], it.dpos)
 	it.kbuf = item.Key
+	item.Key = item.Key[:len(item.Key):len(item.Key)]
 	return item
 }
 

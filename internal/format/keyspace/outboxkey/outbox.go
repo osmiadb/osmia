@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -138,11 +139,11 @@ const MicrosPerHour = 3_600_000_000
 // OutboxHour returns the hour of a time in microseconds since the Unix
 // epoch: the hours since the epoch. A time before the epoch has no hour, and
 // ok is false.
-func OutboxHour(micros ids.EpochMicros) (hour uint64, ok bool) {
+func OutboxHour(micros ids.EpochMicros) (hour HourBucket, ok bool) {
 	if micros < 0 {
 		return 0, false
 	}
-	return uint64(micros) / MicrosPerHour, true
+	return HourBucket(uint64(micros) / MicrosPerHour), true
 }
 
 // OutboxPos is the position of an event in the order of delivery of its
@@ -150,7 +151,7 @@ func OutboxHour(micros ids.EpochMicros) (hour uint64, ok bool) {
 // emit, and the order of the emit among the emits of that entry.
 type OutboxPos struct {
 	OriginShardMapEpoch ids.ShardMapEpoch
-	SourceLSN           uint64
+	SourceLSN           logentry.LSN
 	EmitOrdinal         uint32
 }
 
@@ -199,9 +200,9 @@ type OutboxMetaKey struct {
 	Kind         OutboxMetaKind
 	Group        OutboxGroup
 	Pos          OutboxPos
-	Hour         uint64
+	Hour         HourBucket
 	OldestMicros ids.EpochMicros
-	AckLSN       uint64
+	AckLSN       logentry.LSN
 }
 
 // outboxMetaKey returns the prefix of the outbox_meta keys of the tenant,
@@ -239,7 +240,7 @@ func appendOutboxTenants(key []byte, tenants ...keyspace.Tenant) ([]byte, error)
 // appendOutboxPos appends the position pos to key.
 func appendOutboxPos(key []byte, pos OutboxPos) []byte {
 	key = binary.BigEndian.AppendUint64(key, uint64(pos.OriginShardMapEpoch))
-	key = binary.BigEndian.AppendUint64(key, pos.SourceLSN)
+	key = binary.BigEndian.AppendUint64(key, uint64(pos.SourceLSN))
 	return binary.BigEndian.AppendUint32(key, pos.EmitOrdinal)
 }
 
@@ -333,12 +334,12 @@ func OutboxEntrySpan(g OutboxGroup) (keyspace.Span, error) {
 
 // OutboxSenderHourKey returns the key of the count of the live events of
 // the sender src emitted in the hour hour.
-func OutboxSenderHourKey(src keyspace.Tenant, hour uint64) ([]byte, error) {
+func OutboxSenderHourKey(src keyspace.Tenant, hour HourBucket) ([]byte, error) {
 	key, err := outboxMetaKey(src, outboxSenderHourMark)
 	if err != nil {
 		return nil, err
 	}
-	return binary.BigEndian.AppendUint64(key, hour), nil
+	return binary.BigEndian.AppendUint64(key, uint64(hour)), nil
 }
 
 // OutboxSenderHourSpan returns the range of the keys of the counts of the
@@ -378,8 +379,8 @@ func OutboxGroupAgeSpan() keyspace.Span { return keyenc.PrefixSpan(outboxShardKe
 
 // OutboxHourRefKey returns the key of the count of the live events of the
 // shard emitted in the hour hour.
-func OutboxHourRefKey(hour uint64) []byte {
-	return binary.BigEndian.AppendUint64(outboxShardKey(outboxHourRefMark), hour)
+func OutboxHourRefKey(hour HourBucket) []byte {
+	return binary.BigEndian.AppendUint64(outboxShardKey(outboxHourRefMark), uint64(hour))
 }
 
 // OutboxHourRefSpan returns the range of the keys of the counts of the
@@ -413,12 +414,12 @@ func OutboxDestIndexAllSpan() keyspace.Span {
 
 // OutboxPendingRetireKey returns the key of the events that the receiver dst
 // stored and that the entry at ackLSN removed from the sender.
-func OutboxPendingRetireKey(dst keyspace.Tenant, ackLSN uint64) ([]byte, error) {
+func OutboxPendingRetireKey(dst keyspace.Tenant, ackLSN logentry.LSN) ([]byte, error) {
 	key, err := appendOutboxTenants(outboxShardKey(outboxPendingRetireMark), dst)
 	if err != nil {
 		return nil, err
 	}
-	return binary.BigEndian.AppendUint64(key, ackLSN), nil
+	return binary.BigEndian.AppendUint64(key, uint64(ackLSN)), nil
 }
 
 // OutboxPendingRetireSpan returns the range of the keys of the events whose
@@ -452,7 +453,7 @@ func decodeOutboxPos(src []byte) (OutboxPos, []byte, error) {
 	}
 	return OutboxPos{
 		OriginShardMapEpoch: ids.ShardMapEpoch(binary.BigEndian.Uint64(b[:8])),
-		SourceLSN:           binary.BigEndian.Uint64(b[8:16]),
+		SourceLSN:           logentry.LSN(binary.BigEndian.Uint64(b[8:16])),
 		EmitOrdinal:         binary.BigEndian.Uint32(b[16:]),
 	}, rest, nil
 }
@@ -508,7 +509,9 @@ func DecodeOutboxMetaKey(key []byte) (OutboxMetaKey, error) {
 		k.Pos, rest, err = decodeOutboxPos(rest)
 	case OutboxSenderHourCount, OutboxHourRefCount:
 		k.Group.Src = src
-		k.Hour, rest, err = decodeUint64(rest, "hour")
+		var hour uint64
+		hour, rest, err = decodeUint64(rest, "hour")
+		k.Hour = HourBucket(hour)
 	case OutboxGroupAge:
 		if k.OldestMicros, rest, err = keyenc.DecodeEpochMicros(rest); err != nil {
 			break
@@ -532,7 +535,9 @@ func DecodeOutboxMetaKey(key []byte) (OutboxMetaKey, error) {
 		if k.Group.Dst, rest, err = decodeOutboxTenant(rest, "receiver"); err != nil {
 			break
 		}
-		k.AckLSN, rest, err = decodeUint64(rest, "LSN of the ack")
+		var ackLSN uint64
+		ackLSN, rest, err = decodeUint64(rest, "LSN of the ack")
+		k.AckLSN = logentry.LSN(ackLSN)
 	default:
 		return OutboxMetaKey{}, fmt.Errorf("decode an outbox_meta key: the byte %#02x after the tenant part is no kind of key", byte(k.Kind))
 	}
@@ -591,8 +596,8 @@ func EncodeOutboxMetaKey(k OutboxMetaKey) ([]byte, error) {
 
 // OutboxPayloadKey returns the key of the payload of the event at pos of
 // the group g, emitted in the hour hour.
-func OutboxPayloadKey(hour uint64, g OutboxGroup, pos OutboxPos) ([]byte, error) {
-	key, err := OutboxPayloadPrefix(hour, g.Src)
+func OutboxPayloadKey(hour HourBucket, g OutboxGroup, pos OutboxPos) ([]byte, error) {
+	key, err := OutboxPayloadPrefix(uint64(hour), g.Src)
 	if err != nil {
 		return nil, err
 	}
@@ -606,8 +611,8 @@ func OutboxPayloadKey(hour uint64, g OutboxGroup, pos OutboxPos) ([]byte, error)
 // OutboxPayloadGroupHourSpan returns the range of the keys of the payloads
 // of the events of the group g emitted in the hour hour, in the order of
 // delivery.
-func OutboxPayloadGroupHourSpan(hour uint64, g OutboxGroup) (keyspace.Span, error) {
-	key, err := OutboxPayloadPrefix(hour, g.Src)
+func OutboxPayloadGroupHourSpan(hour HourBucket, g OutboxGroup) (keyspace.Span, error) {
+	key, err := OutboxPayloadPrefix(uint64(hour), g.Src)
 	if err != nil {
 		return keyspace.Span{}, err
 	}
@@ -619,12 +624,14 @@ func OutboxPayloadGroupHourSpan(hour uint64, g OutboxGroup) (keyspace.Span, erro
 }
 
 // DecodeOutboxPayloadKey reads a key that OutboxPayloadKey made.
-func DecodeOutboxPayloadKey(key []byte) (hour uint64, g OutboxGroup, pos OutboxPos, err error) {
+func DecodeOutboxPayloadKey(key []byte) (hour HourBucket, g OutboxGroup, pos OutboxPos, err error) {
 	var rest []byte
-	hour, g.Src, rest, err = DecodeOutboxPayloadPrefix(key)
+	var rawHour uint64
+	rawHour, g.Src, rest, err = DecodeOutboxPayloadPrefix(key)
 	if err != nil {
 		return 0, OutboxGroup{}, OutboxPos{}, err
 	}
+	hour = HourBucket(rawHour)
 	if g.Dst, rest, err = decodeOutboxTenant(rest, "receiver"); err != nil {
 		return 0, OutboxGroup{}, OutboxPos{}, err
 	}
@@ -744,8 +751,8 @@ func DecodeInboxDedupKey(key []byte) (InboxDedupKey, error) {
 
 // RetiredDedupKey returns the key of the record that the receiver dst
 // stored the event eventID, retired in the hour hour.
-func RetiredDedupKey(hour uint64, dst keyspace.Tenant, eventID [16]byte) ([]byte, error) {
-	key, err := RetiredDedupPrefix(hour, dst)
+func RetiredDedupKey(hour HourBucket, dst keyspace.Tenant, eventID [16]byte) ([]byte, error) {
+	key, err := RetiredDedupPrefix(uint64(hour), dst)
 	if err != nil {
 		return nil, err
 	}
@@ -753,8 +760,8 @@ func RetiredDedupKey(hour uint64, dst keyspace.Tenant, eventID [16]byte) ([]byte
 }
 
 // DecodeRetiredDedupKey reads a key that RetiredDedupKey made.
-func DecodeRetiredDedupKey(key []byte) (hour uint64, dst keyspace.Tenant, eventID [16]byte, err error) {
-	hour, dst, rest, err := DecodeRetiredDedupPrefix(key)
+func DecodeRetiredDedupKey(key []byte) (hour HourBucket, dst keyspace.Tenant, eventID [16]byte, err error) {
+	rawHour, dst, rest, err := DecodeRetiredDedupPrefix(key)
 	if err != nil {
 		return 0, keyspace.Tenant{}, [16]byte{}, err
 	}
@@ -765,7 +772,7 @@ func DecodeRetiredDedupKey(key []byte) (hour uint64, dst keyspace.Tenant, eventI
 	if err := noRest(rest, "a retired_dedup key"); err != nil {
 		return 0, keyspace.Tenant{}, [16]byte{}, err
 	}
-	return hour, dst, [16]byte(id), nil
+	return HourBucket(rawHour), dst, [16]byte(id), nil
 }
 
 // OutboxStats is the counts of events of EMIT ASYNC INTO that wait for
@@ -822,7 +829,7 @@ func DecodeDedupCommittedAt(value []byte) (ids.EpochMicros, error) {
 // epoch, the event ID, and the retained size of the event in bytes, which
 // the limits of the group and of the sender count.
 type OutboxEntry struct {
-	EmitHour        uint64
+	EmitHour        HourBucket
 	EmittedAtMicros ids.EpochMicros
 	EventID         [16]byte
 	RetainedSize    uint32
@@ -831,7 +838,7 @@ type OutboxEntry struct {
 // EncodeOutboxEntry returns the value of the key of an event of a group.
 func EncodeOutboxEntry(e OutboxEntry) []byte {
 	v := make([]byte, 0, OutboxEntrySize)
-	v = binary.BigEndian.AppendUint64(v, e.EmitHour)
+	v = binary.BigEndian.AppendUint64(v, uint64(e.EmitHour))
 	v = binary.BigEndian.AppendUint64(v, uint64(e.EmittedAtMicros))
 	v = append(v, e.EventID[:]...)
 	return binary.BigEndian.AppendUint32(v, e.RetainedSize)
@@ -844,7 +851,7 @@ func DecodeOutboxEntry(value []byte) (OutboxEntry, error) {
 		return OutboxEntry{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: the value has %d bytes, want %d", len(value), OutboxEntrySize)
 	}
 	e := OutboxEntry{
-		EmitHour:        binary.BigEndian.Uint64(value[:8]),
+		EmitHour:        HourBucket(binary.BigEndian.Uint64(value[:8])),
 		EmittedAtMicros: ids.EpochMicros(binary.BigEndian.Uint64(value[8:16])),
 		EventID:         [16]byte(value[16:32]),
 		RetainedSize:    binary.BigEndian.Uint32(value[32:]),
@@ -859,7 +866,7 @@ func DecodeOutboxEntry(value []byte) (OutboxEntry, error) {
 // position up to which the receiver drops the events of one sender shard.
 type OutboxCutoff struct {
 	Epoch ids.ShardMapEpoch
-	LSN   uint64
+	LSN   logentry.LSN
 }
 
 // Covers reports whether the cutoff c covers the position p: the epoch of
@@ -880,7 +887,7 @@ func (c OutboxCutoff) Later(d OutboxCutoff) OutboxCutoff {
 func EncodeOutboxCutoff(c OutboxCutoff) []byte {
 	v := make([]byte, 0, outboxCutoffSize)
 	v = binary.BigEndian.AppendUint64(v, uint64(c.Epoch))
-	return binary.BigEndian.AppendUint64(v, c.LSN)
+	return binary.BigEndian.AppendUint64(v, uint64(c.LSN))
 }
 
 // DecodeOutboxCutoff reads a value that EncodeOutboxCutoff made.
@@ -888,7 +895,7 @@ func DecodeOutboxCutoff(value []byte) (OutboxCutoff, error) {
 	if len(value) != outboxCutoffSize {
 		return OutboxCutoff{}, fmt.Errorf("decode a cutoff of DROP OUTBOX: the value has %d bytes, want %d", len(value), outboxCutoffSize)
 	}
-	return OutboxCutoff{Epoch: ids.ShardMapEpoch(binary.BigEndian.Uint64(value[:8])), LSN: binary.BigEndian.Uint64(value[8:])}, nil
+	return OutboxCutoff{Epoch: ids.ShardMapEpoch(binary.BigEndian.Uint64(value[:8])), LSN: logentry.LSN(binary.BigEndian.Uint64(value[8:]))}, nil
 }
 
 // OutboxRetire is the value of the key of the events that a receiver

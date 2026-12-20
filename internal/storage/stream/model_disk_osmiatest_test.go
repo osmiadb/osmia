@@ -56,7 +56,7 @@ func (ms *modelStream) clone() *modelStream {
 }
 
 func (ms *modelStream) root() stream.StreamRoot {
-	return stream.StreamRoot{End: uint64(len(ms.events)), Deleted: *ms.deleted.Clone()}
+	return stream.StreamRoot{End: logentry.StreamPos(len(ms.events)), Deleted: *ms.deleted.Clone()}
 }
 
 // modelSnapshot is an immutable snapshot of all live streams at one LSN.
@@ -65,11 +65,11 @@ type modelSnapshot struct {
 	streams map[uint64]*modelStream
 }
 
-func (s modelSnapshot) roots() map[uint64]stream.StreamRoot {
-	out := make(map[uint64]stream.StreamRoot, len(s.streams))
+func (s modelSnapshot) roots() map[logentry.StreamID]stream.StreamRoot {
+	out := make(map[logentry.StreamID]stream.StreamRoot, len(s.streams))
 	for id, ms := range s.streams {
 		if len(ms.events) > 0 {
-			out[id] = ms.root()
+			out[logentry.StreamID(id)] = ms.root()
 		}
 	}
 	return out
@@ -102,7 +102,7 @@ func (m *streamModel) deleteRanges(id uint64, lsn logentry.LSN, drop bool, range
 		return
 	}
 	for _, r := range ranges {
-		ms.deleted.AddRange(r.Start, r.End)
+		ms.deleted.AddRange(uint64(r.Start), uint64(r.End))
 	}
 	if drop {
 		delete(m.streams, id)
@@ -129,7 +129,7 @@ func verifyStoreAgainstSnap(s *stream.Store, snap modelSnapshot) error {
 		}
 	}
 	slices.Sort(wantIDs)
-	if got := s.Streams(); !slices.Equal(got, wantIDs) {
+	if got := s.Streams(); !slices.EqualFunc(got, wantIDs, func(a logentry.StreamID, b uint64) bool { return uint64(a) == b }) {
 		return streamMismatch("Streams() = %v, want %v", got, wantIDs)
 	}
 
@@ -139,15 +139,15 @@ func verifyStoreAgainstSnap(s *stream.Store, snap modelSnapshot) error {
 		if ms != nil {
 			wantEnd = uint64(len(ms.events))
 		}
-		if got := s.Len(id); got != wantEnd {
+		if got := s.Len(logentry.StreamID(id)); uint64(got) != wantEnd {
 			return streamMismatch("stream %d Len() = %d, want %d", id, got, wantEnd)
 		}
-		root, ok := s.Root(id)
+		root, ok := s.Root(logentry.StreamID(id))
 		if ok != (wantEnd > 0) {
 			return streamMismatch("stream %d Root() ok = %t, want %t", id, ok, wantEnd > 0)
 		}
 		if ok {
-			if root.End != wantEnd {
+			if uint64(root.End) != wantEnd {
 				return streamMismatch("stream %d Root.End = %d, want %d", id, root.End, wantEnd)
 			}
 			for pos := uint64(0); pos < wantEnd; pos++ {
@@ -163,8 +163,8 @@ func verifyStoreAgainstSnap(s *stream.Store, snap modelSnapshot) error {
 			ev  []byte
 		}
 		var gotScan []evPair
-		if err := s.Scan(id, func(pos uint64, ev []byte) error {
-			gotScan = append(gotScan, evPair{pos: pos, ev: bytes.Clone(ev)})
+		if err := s.Scan(logentry.StreamID(id), func(pos logentry.StreamPos, ev []byte) error {
+			gotScan = append(gotScan, evPair{pos: uint64(pos), ev: bytes.Clone(ev)})
 			return nil
 		}); err != nil {
 			return fmt.Errorf("Scan(%d): %w", id, err)
@@ -189,7 +189,7 @@ func verifyStoreAgainstSnap(s *stream.Store, snap modelSnapshot) error {
 
 		// Check ReadPosition for every live, deleted, and out-of-bounds position.
 		for pos := uint64(0); pos < wantEnd; pos++ {
-			got, err := s.ReadPosition(id, snap.lsn, pos)
+			got, err := s.ReadPosition(logentry.StreamID(id), snap.lsn, logentry.StreamPos(pos))
 			if !ms.deleted.Contains(pos) {
 				if err != nil {
 					return streamMismatch("stream %d ReadPosition(%d, lsn=%d) live failed: %v", id, pos, snap.lsn, err)
@@ -208,7 +208,7 @@ func verifyStoreAgainstSnap(s *stream.Store, snap modelSnapshot) error {
 			}
 		}
 		for _, oob := range []uint64{wantEnd, wantEnd + 5} {
-			if _, err := s.ReadPosition(id, snap.lsn, oob); !errors.Is(err, stream.ErrNotFound) {
+			if _, err := s.ReadPosition(logentry.StreamID(id), snap.lsn, logentry.StreamPos(oob)); !errors.Is(err, stream.ErrNotFound) {
 				return streamMismatch("stream %d ReadPosition(%d) OOB returned %v, want ErrNotFound", id, oob, err)
 			}
 		}
@@ -225,7 +225,7 @@ func verifyPinnedView(s *stream.Store, view modelSnapshot) error {
 			if ms.deleted.Contains(uint64(pos)) {
 				continue
 			}
-			got, err := s.ReadPosition(id, view.lsn, uint64(pos))
+			got, err := s.ReadPosition(logentry.StreamID(id), view.lsn, logentry.StreamPos(pos))
 			if err != nil {
 				return streamMismatch("pinned view at LSN %d stream %d pos %d: %v", view.lsn, id, pos, err)
 			}
@@ -271,11 +271,11 @@ func parseModelDirID(name string) (uint64, bool) {
 }
 
 // checkStreamDiskHygiene verifies the on-disk file layout immediately after Cut.
-func checkStreamDiskHygiene(fsys vfs.FS, dir string, roots map[uint64]stream.StreamRoot) error {
+func checkStreamDiskHygiene(fsys vfs.FS, dir string, roots map[logentry.StreamID]stream.StreamRoot) error {
 	names, err := fsys.List(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		for id, r := range roots {
-			if r.End > 0 && r.Deleted.CountRange(0, r.End) < r.End {
+			if r.End > 0 && r.Deleted.CountRange(0, uint64(r.End)) < uint64(r.End) {
 				return streamMismatch("stream dir missing while stream %d has live events", id)
 			}
 		}
@@ -292,7 +292,7 @@ func checkStreamDiskHygiene(fsys vfs.FS, dir string, roots map[uint64]stream.Str
 		if !ok {
 			return streamMismatch("unexpected entry %q in %s after Cut", name, dir)
 		}
-		root, kept := roots[id]
+		root, kept := roots[logentry.StreamID(id)]
 		if !kept || root.End == 0 {
 			return streamMismatch("directory for unrooted or empty stream %d remains after Cut", id)
 		}
@@ -314,7 +314,7 @@ func checkStreamDiskHygiene(fsys vfs.FS, dir string, roots map[uint64]stream.Str
 			if !ok {
 				return streamMismatch("unexpected file %q in stream %d after Cut", fn, id)
 			}
-			if first >= root.End {
+			if first >= uint64(root.End) {
 				return streamMismatch("segment %q starts at %d >= root.End %d after Cut", fn, first, root.End)
 			}
 			if len(segs) > 0 && segs[len(segs)-1].first == first {
@@ -654,7 +654,7 @@ func recordStreamRun(seed uint64, count int, mode streamRunMode) (*streamRecordi
 				evs[j] = makeEvent(op.id, curEnd+uint64(j), op.large && j == 0)
 			}
 			md.lsn++
-			if err := s.Append(op.id, curEnd, evs); err != nil {
+			if err := s.Append(logentry.StreamID(op.id), logentry.StreamPos(curEnd), evs); err != nil {
 				return nil, fmt.Errorf("op %d append stream %d: %w", i, op.id, err)
 			}
 			md.appendEvents(op.id, evs)
@@ -676,22 +676,22 @@ func recordStreamRun(seed uint64, count int, mode streamRunMode) (*streamRecordi
 			slices.Sort(pts)
 			var ranges []logentry.StreamPosRange
 			for j := 0; j+1 < len(pts); j += 2 {
-				if pts[j] < pts[j+1] && (len(ranges) == 0 || pts[j] >= ranges[len(ranges)-1].End) {
-					ranges = append(ranges, logentry.StreamPosRange{Start: pts[j], End: pts[j+1]})
+				if pts[j] < pts[j+1] && (len(ranges) == 0 || pts[j] >= uint64(ranges[len(ranges)-1].End)) {
+					ranges = append(ranges, logentry.StreamPosRange{Start: logentry.StreamPos(pts[j]), End: logentry.StreamPos(pts[j+1])})
 				}
 			}
 			if len(ranges) == 0 {
 				p := uint64(r.IntN(int(end)))
-				ranges = []logentry.StreamPosRange{{Start: p, End: p + 1}}
+				ranges = []logentry.StreamPosRange{{Start: logentry.StreamPos(p), End: logentry.StreamPos(p + 1)}}
 			}
 			md.lsn++
-			if err := s.Delete(op.id, md.lsn, false, ranges); err != nil {
+			if err := s.Delete(logentry.StreamID(op.id), md.lsn, false, ranges); err != nil {
 				return nil, fmt.Errorf("op %d delete stream %d: %w", i, op.id, err)
 			}
 			md.deleteRanges(op.id, md.lsn, false, ranges)
 		case sOpDrop:
 			md.lsn++
-			if err := s.Delete(op.id, md.lsn, true, nil); err != nil {
+			if err := s.Delete(logentry.StreamID(op.id), md.lsn, true, nil); err != nil {
 				return nil, fmt.Errorf("op %d drop stream %d: %w", i, op.id, err)
 			}
 			if md.streams[op.id] != nil {
@@ -873,10 +873,10 @@ func (sr *streamRecording) checkDisk(disk *vfs.Mem, snap modelSnapshot) error {
 		_ = s.Close()
 		return fmt.Errorf("append after crash: %w", err)
 	}
-	nextRoots := map[uint64]stream.StreamRoot{}
+	nextRoots := map[logentry.StreamID]stream.StreamRoot{}
 	for _, id := range s.Streams() {
 		if r, ok := s.Root(id); ok {
-			nextRoots[id] = r
+			nextRoots[logentry.StreamID(id)] = r
 		}
 	}
 	if err := s.Close(); err != nil {
@@ -981,7 +981,7 @@ func TestStreamReclaimConcurrentWithReads(t *testing.T) {
 		for i := range evs {
 			evs[i] = fmt.Appendf(nil, "s%d-p%02d", id, i)
 		}
-		if err := s.Append(id, 0, evs); err != nil {
+		if err := s.Append(logentry.StreamID(id), 0, evs); err != nil {
 			t.Fatalf("append stream %d: %v", id, err)
 		}
 	}
@@ -1014,7 +1014,7 @@ func TestStreamReclaimConcurrentWithReads(t *testing.T) {
 		tasks = append(tasks, func() error {
 			for range 20 {
 				for _, pos := range []uint64{6, 7, 16, 17, 23} {
-					got, err := s.ReadPosition(1, 2, pos)
+					got, err := s.ReadPosition(1, 2, logentry.StreamPos(pos))
 					if err != nil {
 						return fmt.Errorf("worker %d stream 1 pos %d: %w", worker, pos, err)
 					}
@@ -1024,7 +1024,7 @@ func TestStreamReclaimConcurrentWithReads(t *testing.T) {
 					}
 				}
 				for _, pos := range []uint64{7, 8, 20, 23} {
-					got, err := s.ReadPosition(2, 2, pos)
+					got, err := s.ReadPosition(2, 2, logentry.StreamPos(pos))
 					if err != nil {
 						return fmt.Errorf("worker %d stream 2 pos %d: %w", worker, pos, err)
 					}
@@ -1043,11 +1043,11 @@ func TestStreamReclaimConcurrentWithReads(t *testing.T) {
 	}
 	// Verify post-Reclaim live state.
 	var got1 []uint64
-	if err := s.Scan(1, func(pos uint64, ev []byte) error {
+	if err := s.Scan(1, func(pos logentry.StreamPos, ev []byte) error {
 		if want := fmt.Sprintf("s1-p%02d", pos); string(ev) != want {
 			return fmt.Errorf("stream 1 pos %d = %q, want %q", pos, ev, want)
 		}
-		got1 = append(got1, pos)
+		got1 = append(got1, uint64(pos))
 		return nil
 	}); err != nil {
 		t.Fatalf("Scan(1): %v", err)
@@ -1070,7 +1070,7 @@ func TestStreamReclaimConcurrentWithReads(t *testing.T) {
 		func() error {
 			for range 20 {
 				for pos := uint64(8); pos < 14; pos++ {
-					got, err := s.ReadPosition(2, 3, pos)
+					got, err := s.ReadPosition(2, 3, logentry.StreamPos(pos))
 					if err != nil {
 						return fmt.Errorf("pinned LSN 3 read pos %d: %w", pos, err)
 					}

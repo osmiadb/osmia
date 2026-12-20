@@ -1221,7 +1221,7 @@ func readBatch(v KVView, g outboxkey.OutboxGroup) (b batch, found bool, err erro
 			ev.HasOrderingKey, ev.OrderingKey = true, logentry.NewEventText(key)
 		}
 		if id, ok := g.Dst.ID(); ok {
-			ev.HasTenant, ev.TenantTypeID, ev.Tenant = true, uint64(g.Dst.TypeID()), id
+			ev.HasTenant, ev.TenantTypeID, ev.Tenant = true, g.Dst.TypeID(), id
 		}
 		for _, h := range p.Headers {
 			ev.Headers = append(ev.Headers, logentry.StreamHeader{Name: h.Name, Value: logentry.NewEventText(h.Value)})
@@ -1288,7 +1288,7 @@ outcomes:
 		case commitrequest.OutboxDeferredAfterPrefix:
 			break outcomes
 		}
-		acks = append(acks, commitrequest.OutboxAckEvent{Pos: b.events[i].Pos, EmitHour: b.entries[i].EmitHour, EventID: b.entries[i].EventID, Stored: stored})
+		acks = append(acks, commitrequest.OutboxAckEvent{Pos: b.events[i].Pos, EmitHour: uint64(b.entries[i].EmitHour), EventID: b.entries[i].EventID, Stored: stored})
 	}
 	if len(acks) == 0 {
 		// PAUSE OUTBOX holds the delivery back: the group waits for the wake
@@ -1502,7 +1502,7 @@ func (e *Engine) upkeepOn(ctx context.Context, s *sender) (done bool, err error)
 		}
 	}
 	s.mu.Lock()
-	swept := s.shared.swept && s.shared.sweptHour >= hour
+	swept := s.shared.swept && s.shared.sweptHour >= uint64(hour)
 	s.mu.Unlock()
 	if swept {
 		return true, nil
@@ -1515,7 +1515,7 @@ func (e *Engine) upkeepOn(ctx context.Context, s *sender) (done bool, err error)
 		return false, nil
 	}
 	s.mu.Lock()
-	s.shared.swept, s.shared.sweptHour = true, hour
+	s.shared.swept, s.shared.sweptHour = true, uint64(hour)
 	s.mu.Unlock()
 	return true, nil
 }
@@ -1567,6 +1567,6 @@ func (e *Engine) retire(ctx context.Context, sh Shard, key, value []byte) error 
 			return err
 		}
 	}
-	_, err = e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxClearPendingRetire{Dst: k.Group.Dst, AckLSN: k.AckLSN}, time.Time{})
+	_, err = e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxClearPendingRetire{Dst: k.Group.Dst, AckLSN: uint64(k.AckLSN)}, time.Time{})
 	return err
 }

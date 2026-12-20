@@ -120,7 +120,7 @@ func (r *consumerDecider) delivered(c *runConsumer, t *runCTenant, id [16]byte, 
 	}
 	ev := f.Event
 	r.deliveries = append(r.deliveries, commitrequest.Delivery{
-		Stream: c.stream, Pos: ev.Pos, EventID: id, Tenant: t.tenant, Seq: ev.Seq, EmittedAt: ev.EmittedAt,
+		Stream: c.stream, Pos: uint64(ev.Pos), EventID: id, Tenant: t.tenant, Seq: uint64(ev.Seq), EmittedAt: ev.EmittedAt,
 		OrderingKey:  ev.OrderingKey,
 		DeliverCount: f.DeliverCount, DeferCount: f.DeferCount, RedriveCount: f.RedriveCount,
 		AckWaitMicros: f.AckWaitMicros, MaxDeliver: c.def.MaxDeliver, Receipt: receipt,
@@ -322,7 +322,7 @@ func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
 	if !ok {
 		return nil, nil
 	}
-	pos := consumerkey.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: backfill.Seq}
+	pos := consumerkey.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: consumerkey.EnqueueSeq(backfill.Seq)}
 	return consumerkey.ConsumerPendingKey(c.id, t.tenant, consumerkey.BandInStream, pos, [16]byte(bytes.Repeat([]byte{0xff}, 16)))
 }
 
@@ -1100,7 +1100,7 @@ func (r *consumerDecider) walkConsumer(c *runConsumer) kvstage.Step[struct{}] {
 					if err != nil {
 						return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 					}
-					obs.timers = append(obs.timers, &timer{id: u.EventID, part: wt.part, band: b, due: due, seq: seq, index: -1})
+					obs.timers = append(obs.timers, &timer{id: u.EventID, part: wt.part, band: b, due: due, seq: uint64(seq), index: -1})
 				}
 			}
 			res.tenants = append(res.tenants, obs)

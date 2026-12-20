@@ -132,6 +132,7 @@ var storageComponents = map[string]Component{
 			"format/ids",
 			"format/keyspace",
 			"format/keyspace/internal/keyenc",
+			"format/logentry",
 		},
 	},
 	"format/keyspace/streamkey": {

@@ -85,7 +85,7 @@ func FuzzDecodeOutboxKeys(f *testing.F) {
 			}
 		}
 		{
-			var hour uint64
+			var hour outboxkey.HourBucket
 			var g outboxkey.OutboxGroup
 			var pos outboxkey.OutboxPos
 			var err error
@@ -108,7 +108,7 @@ func FuzzDecodeOutboxKeys(f *testing.F) {
 			}
 		}
 		{
-			var hour uint64
+			var hour outboxkey.HourBucket
 			var tn keyspace.Tenant
 			var id [16]byte
 			var err error

@@ -420,7 +420,7 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 		var g []*unsettledCursor
 		for _, b := range r.o.bands() {
 			lower, upper, err := seqKeys(r.keys.BySeqSpan(b), func(seq uint64) ([]byte, error) {
-				return consumerkey.ConsumerUnsettledKey(id, kt, b, seq)
+				return consumerkey.ConsumerUnsettledKey(id, kt, b, ids.StreamSeq(seq))
 			})
 			if err != nil {
 				return nil, err
@@ -441,7 +441,7 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 					return nil, err
 				}
 				lower, upper, err := seqKeys(whole, func(seq uint64) ([]byte, error) {
-					return consumerkey.ConsumerUnsettledByOrdKey(id, kt, b, ok, seq)
+					return consumerkey.ConsumerUnsettledByOrdKey(id, kt, b, ok, ids.StreamSeq(seq))
 				})
 				if err != nil {
 					return nil, err
@@ -499,7 +499,7 @@ func (r *unsettledReader) stateKeys(b consumerkey.ConsumerBand, state consumerke
 		}
 	}
 	if opts.HasBoundary {
-		at, err := consumerkey.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(opts.BoundaryDue), opts.BoundarySeq)
+		at, err := consumerkey.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(opts.BoundaryDue), ids.StreamSeq(opts.BoundarySeq))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -544,7 +544,7 @@ func decodeBySeq(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntry,
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	return unsettledEntry{band: b, seq: seq, u: u}, nil
+	return unsettledEntry{band: b, seq: uint64(seq), u: u}, nil
 }
 
 // decodeByState reads the key of an event in process by state in the band
@@ -558,7 +558,7 @@ func decodeByState(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntr
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	return unsettledEntry{band: b, seq: seq, due: int64(due), u: u}, nil
+	return unsettledEntry{band: b, seq: uint64(seq), due: int64(due), u: u}, nil
 }
 
 // decodeByOrd reads the key of an event that is not settled by ordering
@@ -588,7 +588,7 @@ func (r *unsettledReader) decodeByOrd(b consumerkey.ConsumerBand, key, value []b
 	if !bytes.Equal(u.EventID[:], value) {
 		return unsettledEntry{}, fmt.Errorf("the index of the unsettled events of the consumer %d by ordering key names the event %d with another event ID", r.o.ID, seq)
 	}
-	return unsettledEntry{band: b, seq: seq, u: u, size: read}, nil
+	return unsettledEntry{band: b, seq: uint64(seq), u: u, size: read}, nil
 }
 
 // lookup returns the value of the key key, or nil when there is no such key,
@@ -713,7 +713,7 @@ func (o UnsettledOwner) tenantColumn(kt keyspace.Tenant) (int, types.Value, erro
 // values in the order of UnsettledSystemColumns and then the columns of the
 // events.
 func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.Value, error) {
-	data, err := r.tx.StreamEventAt(logentry.StreamID(r.o.Stream), e.key, ev.event.Pos)
+	data, err := r.tx.StreamEventAt(logentry.StreamID(r.o.Stream), e.key, uint64(ev.event.Pos))
 	if err != nil {
 		return nil, err
 	}
@@ -724,7 +724,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 	if err != nil {
 		return nil, err
 	}
-	se.Seq, se.EmittedAt, se.VisibleAt = ev.event.Seq, int64(ev.event.EmittedAt), int64(ev.event.VisibleAt)
+	se.Seq, se.EmittedAt, se.VisibleAt = uint64(ev.event.Seq), int64(ev.event.EmittedAt), int64(ev.event.VisibleAt)
 	if !ev.inProcess {
 		p := ev.pending
 		return ownerEventValues(se, r.o.Ticks, r.o.Events.Columns,

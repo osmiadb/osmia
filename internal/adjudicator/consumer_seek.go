@@ -66,7 +66,7 @@ func (r *consumerDecider) seek(op commitrequest.ConsumerSeek) kvstage.Step[struc
 		backfill.At = op.TimeMicros
 		st.SeekBackfill = opt.Some(backfill)
 	case commitrequest.SeekSeq:
-		st.SeekFloor, st.SeekFloorSeq = consumerkey.SeekFloorSeq, op.Seq
+		st.SeekFloor, st.SeekFloorSeq = consumerkey.SeekFloorSeq, ids.StreamSeq(op.Seq)
 	}
 	if st.SeekBackfill.IsSome() {
 		done, ab, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents()).Unwrap()
@@ -103,7 +103,7 @@ func endSeekBackfill(st *consumerkey.ConsumerTenantStats) {
 // visible_at at and the sequence number seq.
 func moveSeekCursor(st *consumerkey.ConsumerTenantStats, at ids.EpochMicros, seq uint64) {
 	b, _ := st.SeekBackfill.Get()
-	b.At, b.Seq = at, seq
+	b.At, b.Seq = at, ids.StreamSeq(seq)
 	st.SeekBackfill = opt.Some(b)
 }
 
@@ -224,7 +224,7 @@ func (r *consumerDecider) seekFill(c *runConsumer, t *runCTenant, limit int) kvs
 				end = true
 				break
 			}
-			x := candidate{at: at, seq: seq}
+			x := candidate{at: at, seq: uint64(seq)}
 			v, err := streamkey.DecodeStreamByVisibleAtValue(e.Value)
 			if err != nil {
 				return kvstage.Fault[bool](fmt.Errorf("stream %d: %w", sid, err))
@@ -290,7 +290,7 @@ func (r *consumerDecider) seekFill(c *runConsumer, t *runCTenant, limit int) kvs
 		if err != nil {
 			return kvstage.Fault[bool](err)
 		}
-		moveSeekCursor(&t.stats, at, seq)
+		moveSeekCursor(&t.stats, at, uint64(seq))
 	}
 }
 

@@ -108,7 +108,7 @@ func (h *streamHistory) addOp(method, tenant string, o history.Outcome, res *his
 // sequence number seq, whose payload begins with the tag of the marker m and
 // the place k.
 func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEvent {
-	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn}
+	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn}
 	e.EventID[0], e.EventID[1], e.EventID[15] = byte(m), byte(k), byte(seq)
 	e.Payload = logentry.NewEventBytes(loadEventBytes("order.created", workload.EventTag(m, k)+strings.Repeat("x", size)))
 	return e
@@ -241,7 +241,7 @@ func (h *streamHistory) checker() *TxChecker {
 				h.t.Fatal(err)
 			}
 			end := testEventPlace{shard: ids.ShardID(cm.shard), stream: e.stream}
-			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: ends[end], Events: [][]byte{data}})
+			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: logentry.StreamPos(ends[end]), Events: [][]byte{data}})
 			pos[e.event.EventID] = ends[end]
 			ends[end]++
 		}
@@ -279,11 +279,11 @@ func testEventTable(id logentry.StreamID) *catalog.Table {
 // the event e at the position pos.
 func visiblePut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	t.Helper()
-	key, err := streamkey.StreamBySeqKey(e.stream, tenantKey(e.event), e.event.Seq)
+	key, err := streamkey.StreamBySeqKey(e.stream, tenantKey(e.event), ids.StreamSeq(e.event.Seq))
 	if err != nil {
 		t.Fatal(err)
 	}
-	value := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(checkcore.EventSize(e.event))}, EmittedAt: ids.EpochMicros(e.event.EmittedAt), VisibleAt: ids.EpochMicros(e.event.VisibleAt)})
+	value := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(checkcore.EventSize(e.event))}, EmittedAt: ids.EpochMicros(e.event.EmittedAt), VisibleAt: ids.EpochMicros(e.event.VisibleAt)})
 	return logentry.TablePut{Key: key, Value: value}
 }
 
@@ -304,7 +304,7 @@ func scheduledPut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	t.Helper()
 	ev := e.event
 	value := streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
-		StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(checkcore.EventSize(ev))}, Seq: ev.Seq, EmittedAt: ids.EpochMicros(ev.EmittedAt), VisibleAt: ids.EpochMicros(ev.VisibleAt),
+		StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(checkcore.EventSize(ev))}, Seq: ids.StreamSeq(ev.Seq), EmittedAt: ids.EpochMicros(ev.EmittedAt), VisibleAt: ids.EpochMicros(ev.VisibleAt),
 		Token: tokenOf(ev), Name: optWhen(ev.HasName, ev.Name.Raw()), OrderingKey: optWhen(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 	})
 	return logentry.TablePut{Key: scheduledKey(t, e), Value: value}

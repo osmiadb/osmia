@@ -28,11 +28,11 @@ func (r *consumerDecider) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.Con
 		}
 		t.stats.OutOfStreamBytes -= size
 		c.meta.ShardOutOfStreamBytes -= size
-		if _, ab, ok := r.moveHold(c, t, consumerkey.HeldByOutOfStream, consumerkey.HeldByDLQ, f.Event.Pos).Unwrap(); !ok {
+		if _, ab, ok := r.moveHold(c, t, consumerkey.HeldByOutOfStream, consumerkey.HeldByDLQ, uint64(f.Event.Pos)).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	case consumerkey.BandInStream:
-		if _, ab, ok := r.hold(c, t, consumerkey.HeldByDLQ, f.Event.Pos).Unwrap(); !ok {
+		if _, ab, ok := r.hold(c, t, consumerkey.HeldByDLQ, uint64(f.Event.Pos)).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		switch {
@@ -269,7 +269,7 @@ func (r *consumerDecider) dropDLQ(c *runConsumer, t *runCTenant, kv commitreques
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	free, ab, ok := r.release(c, t, consumerkey.HeldByDLQ, d.Event.Pos).Unwrap()
+	free, ab, ok := r.release(c, t, consumerkey.HeldByDLQ, uint64(d.Event.Pos)).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
@@ -440,7 +440,7 @@ func (r *consumerDecider) redrive(op commitrequest.ConsumerRedrive) kvstage.Step
 	}
 	at, next := r.now, uint64(0)
 	if at <= t.stats.LastQueuedAt {
-		at, next = t.stats.LastQueuedAt, t.stats.NextEnqueueSeq
+		at, next = t.stats.LastQueuedAt, uint64(t.stats.NextEnqueueSeq)
 	}
 	if uint64(len(items)) > math.MaxUint64-next {
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has given every enqueue_seq at the time %d", c.id, at))
@@ -456,14 +456,14 @@ func (r *consumerDecider) redrive(op commitrequest.ConsumerRedrive) kvstage.Step
 		}
 		switch band {
 		case consumerkey.BandOutOfStream:
-			if _, ab, ok := r.moveHold(c, t, consumerkey.HeldByDLQ, consumerkey.HeldByOutOfStream, d.Event.Pos).Unwrap(); !ok {
+			if _, ab, ok := r.moveHold(c, t, consumerkey.HeldByDLQ, consumerkey.HeldByOutOfStream, uint64(d.Event.Pos)).Unwrap(); !ok {
 				return ab.Into[struct{}]()
 			}
 			if err := r.addBytes(c, uint64(d.Event.Size), &t.stats.OutOfStreamBytes, &c.meta.ShardOutOfStreamBytes); err != nil {
 				return kvstage.Fault[struct{}](err)
 			}
 		case consumerkey.BandInStream:
-			if _, ab, ok := r.release(c, t, consumerkey.HeldByDLQ, d.Event.Pos).Unwrap(); !ok {
+			if _, ab, ok := r.release(c, t, consumerkey.HeldByDLQ, uint64(d.Event.Pos)).Unwrap(); !ok {
 				return ab.Into[struct{}]()
 			}
 			if c.queue {
@@ -471,7 +471,7 @@ func (r *consumerDecider) redrive(op commitrequest.ConsumerRedrive) kvstage.Step
 					return ab.Into[struct{}]()
 				}
 				if c.def.Limits.IsSchedule && defectOn(defectRedriveOrManualBlocks) {
-					if _, ab, ok := r.sch.blockingTick(c.id, it.id, d.Event.Seq).Unwrap(); !ok {
+					if _, ab, ok := r.sch.blockingTick(c.id, it.id, uint64(d.Event.Seq)).Unwrap(); !ok {
 						return ab.Into[struct{}]()
 					}
 				}
@@ -492,7 +492,7 @@ func (r *consumerDecider) redrive(op commitrequest.ConsumerRedrive) kvstage.Step
 		if defectOn(defectRedriveKeepsCount) {
 			p.RedriveCount = d.RedriveCount
 		}
-		pos := consumerkey.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: next}
+		pos := consumerkey.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: consumerkey.EnqueueSeq(next)}
 		next++
 		notePlace(&t.stats, pos)
 		if _, ab, ok := r.queue(c, t, band, it.id, pos, p).Unwrap(); !ok {
@@ -557,7 +557,7 @@ func (r *consumerDecider) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.
 		return kvstage.Fault[struct{}](fmt.Errorf("an INSERT INTO dead_letters() of the consumer %d puts an event that is a tick: %v, in a DLQ of a schedule: %v; only ticks come to a schedule, by its firings", op.Consumer, op.Event.HasTick, c.def.Limits.IsSchedule))
 	}
 	ev := op.Event
-	t, ab, ok := r.ctenant(c, tenantOf(ev.HasTenant, ev.TenantTypeID, ev.Tenant)).Unwrap()
+	t, ab, ok := r.ctenant(c, tenantOf(ev.HasTenant, uint64(ev.TenantTypeID), ev.Tenant)).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
@@ -568,13 +568,13 @@ func (r *consumerDecider) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.
 	r.ensureMeta(c)
 	d := consumerkey.ConsumerDeadLetter{
 		Event: consumerkey.ConsumerEvent{
-			StreamEventRef: alloc.ref, Seq: alloc.seq, EmittedAt: r.now, VisibleAt: r.now,
+			StreamEventRef: alloc.ref, Seq: ids.StreamSeq(alloc.seq), EmittedAt: r.now, VisibleAt: r.now,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		},
 		Reason: op.Reason, LastError: op.LastError,
 		DeliverCount: op.DeliverCount, DeferCount: op.DeferCount, RedriveCount: op.RedriveCount,
 	}
-	if _, ab, ok := r.hold(c, t, consumerkey.HeldByDLQ, alloc.ref.Pos).Unwrap(); !ok {
+	if _, ab, ok := r.hold(c, t, consumerkey.HeldByDLQ, uint64(alloc.ref.Pos)).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	if err := r.putDeadLetter(c, t, ev.EventID, d); err != nil {

@@ -8,12 +8,14 @@ var journalComponents = map[string]Component{
 	"journal/commitlog": {
 		MayUse: []string{
 			"journal",
+			"format/ids",
 			"format/logentry",
 		},
 	},
 	"journal/mem": {
 		MayUse: []string{
 			"journal",
+			"format/ids",
 			"format/logentry",
 		},
 	},

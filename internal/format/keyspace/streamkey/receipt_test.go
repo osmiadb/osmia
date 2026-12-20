@@ -22,7 +22,7 @@ func FuzzReceipt(f *testing.F) {
 	f.Add(byte(2), uint64(math.MaxUint64), []byte{}, uint64(math.MaxUint64), uint64(0), false, "", "AQ")
 	f.Add(byte(3), uint64(0), []byte{0xff}, uint64(1), uint64(1), true, "", "not a receipt")
 	f.Fuzz(func(t *testing.T, kind byte, object uint64, rawID []byte, epoch, token uint64, hasTenant bool, tid string, other string) {
-		r := streamkey.Receipt{Kind: streamkey.ReceiptKind(kind), ObjectID: ids.ObjectID(object), SeekEpoch: epoch, Token: streamkey.NewReceiptToken(token)}
+		r := streamkey.Receipt{Kind: streamkey.ReceiptKind(kind), ObjectID: ids.ObjectID(object), SeekEpoch: streamkey.SeekEpoch(epoch), Token: streamkey.NewReceiptToken(token)}
 		copy(r.EventID[:], rawID)
 		if hasTenant {
 			r.Tenant = keyspace.ForTenant(testTenantType, tid)

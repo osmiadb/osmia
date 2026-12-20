@@ -220,7 +220,7 @@ type colStep struct {
 func (c *colModel) targets(tenants ...string) []statemachine.SealTarget {
 	var targets []statemachine.SealTarget
 	for _, tn := range tenants {
-		targets = append(targets, statemachine.SealTarget{Tenant: tenantOf(tn), RowID: c.counter[tn]})
+		targets = append(targets, statemachine.SealTarget{Tenant: tenantOf(tn), RowID: ids.RowID(c.counter[tn])})
 	}
 	return targets
 }
@@ -642,7 +642,7 @@ func TestAPurgeRetiresAndRewritesTheFilesOfItsTenant(t *testing.T) {
 	if len(ps) != 1 || ps[0].Hash != mixed || ps[0].Meta.GetOldestDeletedAtMicros() != c.at.UnixMicro() {
 		t.Fatalf("after the purge the files are %v, want the file of both tenants, flagged at the purge", ps)
 	}
-	if st := c.m.ColumnarStats(); st.DeletedDataParts != 1 || st.DeletedDataOldestMicros != c.at.UnixMicro() {
+	if st := c.m.ColumnarStats(); st.DeletedDataParts != 1 || st.DeletedDataOldestMicros != ids.EpochMicros(c.at.UnixMicro()) {
 		t.Errorf("after the purge the stats are %+v, want one file with deleted data", st)
 	}
 	if err := c.m.Checkpoint(); err != nil {
@@ -1365,7 +1365,7 @@ func buildFromView(m *statemachine.Machine, rewrite bool) (*colStep, error) {
 		if gerr != nil {
 			return nil, errors.Join(gerr, v.Close())
 		}
-		s.b, err = v.BuildSeal(colTable, colType, []statemachine.SealTarget{{Tenant: tenantOf("a"), RowID: counter.GetHighestRowId()}}, colCols, fill)
+		s.b, err = v.BuildSeal(colTable, colType, []statemachine.SealTarget{{Tenant: tenantOf("a"), RowID: ids.RowID(counter.GetHighestRowId())}}, colCols, fill)
 	}
 	if err != nil {
 		return nil, errors.Join(err, v.Close())

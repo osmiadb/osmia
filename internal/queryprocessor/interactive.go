@@ -631,7 +631,7 @@ func (l *lazyShared) ScanReverse(lower, upper []byte, fn func(key, value []byte)
 func (l *lazyShared) Cursor() (cursor.RangeCursor, error) { return &lazyCursor{l: l}, nil }
 
 // StreamEvent fails: the projection holds no event.
-func (l *lazyShared) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
+func (l *lazyShared) StreamEvent(id logentry.StreamID, pos logentry.StreamPos) ([]byte, error) {
 	return nil, fmt.Errorf("read the event at position %d of the stream %d: the snapshot of the SHARED tables holds no event", pos, id)
 }
 

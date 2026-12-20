@@ -33,7 +33,7 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 		EmittedAt:    100,
 		VisibleAt:    200,
 		HasTenant:    true,
-		TenantTypeID: sqlmodel.TenantType,
+		TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType),
 		Tenant:       "t1",
 		HasTick:      true,
 		Trigger:      logentry.TickCron,

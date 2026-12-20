@@ -108,15 +108,15 @@ func (v *View) Cursor() (cursor.RangeCursor, error) { return v.tables.Cursor() }
 // stream id in the state of v. It fails with ErrNoEvent when the state has
 // no event there, and with the error of the Stream layer when it cannot read
 // the event.
-func (v *View) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
+func (v *View) StreamEvent(id logentry.StreamID, pos logentry.StreamPos) ([]byte, error) {
 	r, found, err := v.StreamRoot(id)
 	if err != nil {
 		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, err)
 	}
-	if !found || pos >= r.End || r.Deleted.Contains(pos) {
+	if !found || pos >= r.End || r.Deleted.Contains(uint64(pos)) {
 		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, ErrNoEvent)
 	}
-	event, err := v.streams.ReadPosition(uint64(id), v.record.lsn, pos)
+	event, err := v.streams.ReadPosition(id, v.record.lsn, pos)
 	if err != nil {
 		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, err)
 	}

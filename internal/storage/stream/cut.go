@@ -55,7 +55,7 @@ var ErrMissingData = errors.New("a stream does not hold the events that a sync m
 // record at the end or after it. A failed write, removal, or sync has
 // diskerr.ErrWriteFailed, as in the other methods. Cut leaves the names
 // that are not streams and segments to Open, which refuses them.
-func Cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN) error {
+func Cut(fsys vfs.FS, dir string, roots map[logentry.StreamID]StreamRoot, lsn logentry.LSN) error {
 	if err := cut(fsys, dir, roots, lsn); err != nil {
 		// The mark of diskerr goes outside, so that it holds the name of
 		// the file.
@@ -64,9 +64,9 @@ func Cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN)
 	return nil
 }
 
-func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN) error {
+func cut(fsys vfs.FS, dir string, roots map[logentry.StreamID]StreamRoot, lsn logentry.LSN) error {
 	// keep holds the root of each stream that has a position.
-	keep := map[uint64]StreamRoot{}
+	keep := map[logentry.StreamID]StreamRoot{}
 	for _, id := range slices.Sorted(maps.Keys(roots)) {
 		root := roots[id]
 		if root.End > 0 {
@@ -95,10 +95,11 @@ func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN)
 		}
 	}
 	for _, name := range names {
-		id, ok := parseNumber(name)
+		rawID, ok := parseNumber(name)
 		if !ok {
 			continue
 		}
+		id := logentry.StreamID(rawID)
 		path := filepath.Join(dir, name)
 		root, kept := keep[id]
 		if !kept {
@@ -132,7 +133,7 @@ func cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN)
 // name.
 func restoreDropped(fsys vfs.FS, dir string, names []string, lsn logentry.LSN) (bool, error) {
 	changed := false
-	restored := map[uint64]bool{}
+	restored := map[logentry.StreamID]bool{}
 	// List sorts the names, so the drops of each stream are in the order of
 	// their LSNs.
 	for _, name := range names {
@@ -149,7 +150,7 @@ func restoreDropped(fsys vfs.FS, dir string, names []string, lsn logentry.LSN) (
 			continue
 		}
 		restored[id] = true
-		target := filepath.Join(dir, formatNumber(id))
+		target := filepath.Join(dir, formatNumber(uint64(id)))
 		if err := vfs.RemoveAll(fsys, target); err != nil {
 			return false, diskerr.WriteFailed(err)
 		}
@@ -162,19 +163,19 @@ func restoreDropped(fsys vfs.FS, dir string, names []string, lsn logentry.LSN) (
 
 // parseDroppedName returns the stream and the LSN of the drop that the name
 // of the directory of a dropped stream names.
-func parseDroppedName(name string) (id uint64, drop logentry.LSN, ok bool) {
+func parseDroppedName(name string) (id logentry.StreamID, drop logentry.LSN, ok bool) {
 	idPart, dropPart, found := strings.Cut(name, ".")
 	if !found {
 		return 0, 0, false
 	}
-	id, ok1 := parseNumber(idPart)
+	rawID, ok1 := parseNumber(idPart)
 	d, ok2 := parseNumber(dropPart)
-	return id, logentry.LSN(d), ok1 && ok2
+	return logentry.StreamID(rawID), logentry.LSN(d), ok1 && ok2
 }
 
 // cutStream cuts the stream id in the directory path back to root at lsn,
 // whose end is not 0.
-func cutStream(fsys vfs.FS, id uint64, path string, root *StreamRoot, lsn logentry.LSN) error {
+func cutStream(fsys vfs.FS, id logentry.StreamID, path string, root *StreamRoot, lsn logentry.LSN) error {
 	names, err := fsys.List(path)
 	if err != nil {
 		return diskerr.Corrupted(err)
@@ -191,7 +192,7 @@ func cutStream(fsys vfs.FS, id uint64, path string, root *StreamRoot, lsn logent
 	// increasing order of the first positions and then of the generations,
 	// as List sorts the names.
 	type files struct {
-		first uint64
+		first logentry.StreamPos
 		gens  []uint32
 	}
 	var segs []files
@@ -248,7 +249,7 @@ func cutStream(fsys vfs.FS, id uint64, path string, root *StreamRoot, lsn logent
 			}
 		}
 	}
-	var next uint64
+	var next logentry.StreamPos
 	for i, sf := range segs {
 		// A segment holds no position of the segment after it.
 		limit := root.End
@@ -259,14 +260,14 @@ func cutStream(fsys vfs.FS, id uint64, path string, root *StreamRoot, lsn logent
 		if err := checkGap(id, root, next, sf.first); err != nil {
 			return err
 		}
-		end, err := cutFile(fsys, filepath.Join(path, name), kept[i], sf.first, limit, func(lo, hi uint64) error {
+		end, err := cutFile(fsys, filepath.Join(path, name), kept[i], sf.first, limit, func(lo, hi logentry.StreamPos) error {
 			return checkGap(id, root, lo, hi)
 		})
 		if err != nil {
 			return fmt.Errorf("segment %s of stream %d: %w", name, id, err)
 		}
 		next = end
-		if i+1 < len(segs) && root.Deleted.CountRange(sf.first, end) == end-sf.first {
+		if i+1 < len(segs) && root.Deleted.CountRange(uint64(sf.first), uint64(end)) == uint64(end-sf.first) {
 			others = append(others, name)
 		}
 	}
@@ -311,7 +312,7 @@ func compactedLSN(fsys vfs.FS, path string, gen uint32) (_ logentry.LSN, err err
 // that is lower, for a compaction. It calls gap with each range of the
 // positions of a compaction from first up to that end that the file left
 // out.
-func cutFile(fsys vfs.FS, path string, gen uint32, first, limit uint64, gap func(lo, hi uint64) error) (_ uint64, err error) {
+func cutFile(fsys vfs.FS, path string, gen uint32, first, limit logentry.StreamPos, gap func(lo, hi logentry.StreamPos) error) (_ logentry.StreamPos, err error) {
 	f, err := fsys.Open(path)
 	if err != nil {
 		return 0, diskerr.Corrupted(err)
@@ -357,7 +358,7 @@ func cutFile(fsys vfs.FS, path string, gen uint32, first, limit uint64, gap func
 // one at limit or after it. It fails when the header is not valid, when a
 // record that it reads is not whole, has a checksum that does not match, or
 // has a position out of order, and with the error of gap.
-func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit uint64, gap func(lo, hi uint64) error) (int64, uint64, error) {
+func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit logentry.StreamPos, gap func(lo, hi logentry.StreamPos) error) (int64, logentry.StreamPos, error) {
 	h, err := readSegmentHeader(f, size, gen)
 	if err != nil {
 		return 0, 0, err

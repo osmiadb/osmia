@@ -416,7 +416,7 @@ type deliveryShardView struct {
 var _ delivery.ShardView = deliveryShardView{}
 
 func (v deliveryShardView) StreamEvent(stream logentry.StreamID, pos uint64) (opt.Val[[]byte], error) {
-	raw, err := v.v.StreamEvent(stream, pos)
+	raw, err := v.v.StreamEvent(stream, logentry.StreamPos(pos))
 	if errors.Is(err, statemachine.ErrNoEvent) {
 		return opt.None[[]byte](), nil
 	}

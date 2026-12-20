@@ -18,6 +18,8 @@
 //     constraint, and a table-level LINK, each in its table.
 //   - RowID: the internal ID of a row in its table. ChunkID: the bitmap
 //     chunk that holds a row ID.
+//   - StreamPos: the position of an event in a stream of the Stream layer.
+//     StreamSeq: the sequence number of an event in its Stream on its shard.
 //   - CatalogVersion: a version of the catalog. ShardMapEpoch: a version of
 //     the shard map.
 //   - ShardID: a shard. TraceID: the trace of a request. JobID: a job.
@@ -62,6 +64,15 @@ type RowID uint64
 
 // ChunkID is the ID of the bitmap chunk that holds a range of row IDs.
 type ChunkID uint64
+
+// StreamPos is the position of an event in a stream of the Stream layer.
+// Positions start at 0, and each event gets the position after the one
+// before it.
+type StreamPos uint64
+
+// StreamSeq is the sequence number of an event in its Stream on its shard.
+// Sequence numbers start at 1.
+type StreamSeq uint64
 
 // CatalogVersion is a version of the catalog.
 type CatalogVersion uint64

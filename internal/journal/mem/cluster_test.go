@@ -6,12 +6,13 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 )
 
-func shard(t *testing.T, c *mem.Cluster, id string) *mem.Log {
+func shard(t *testing.T, c *mem.Cluster, id ids.ShardID) *mem.Log {
 	t.Helper()
 	l, err := c.Shard(id)
 	if err != nil {
@@ -52,7 +53,7 @@ func scanFrames(t *testing.T, c *mem.Cluster) []scanned {
 	var got []scanned
 	if err := c.ScanFrames(t.Context(), func(frame []mem.FrameEntry) error {
 		for _, e := range frame {
-			got = append(got, scanned{e.ShardID, e.LSN, string(e.Data)})
+			got = append(got, scanned{string(e.ShardID), e.LSN, string(e.Data)})
 		}
 		return nil
 	}); err != nil {
@@ -61,11 +62,11 @@ func scanFrames(t *testing.T, c *mem.Cluster) []scanned {
 	return got
 }
 
-func scanShard(t *testing.T, c *mem.Cluster, id string) ([]scanned, error) {
+func scanShard(t *testing.T, c *mem.Cluster, id ids.ShardID) ([]scanned, error) {
 	t.Helper()
 	var got []scanned
 	err := c.ScanShard(t.Context(), id, func(lsn logentry.LSN, data []byte) error {
-		got = append(got, scanned{id, lsn, string(data)})
+		got = append(got, scanned{string(id), lsn, string(data)})
 		return nil
 	})
 	return got, err

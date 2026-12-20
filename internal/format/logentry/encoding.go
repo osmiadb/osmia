@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
@@ -28,7 +29,7 @@ func EncodeEntry(e Entry) ([]byte, error) {
 		LeaderTime:     ts,
 		Effects:        make([]*internalv1.Effect, len(e.Mutations)),
 		CatalogVersion: uint64(e.CatalogVersion),
-		ShardMapEpoch:  e.ShardMapEpoch,
+		ShardMapEpoch:  uint64(e.ShardMapEpoch),
 	}
 	for i, eff := range e.Mutations {
 		var kind *internalv1.Effect
@@ -43,7 +44,7 @@ func EncodeEntry(e Entry) ([]byte, error) {
 			}
 			kind = &internalv1.Effect{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: eff.Lower, Upper: eff.Upper}}}
 		case StreamAppend:
-			kind = &internalv1.Effect{Kind: &internalv1.Effect_StreamAppend{StreamAppend: &internalv1.StreamAppend{StreamId: uint64(eff.Stream), Position: eff.Position, Events: eff.Events}}}
+			kind = &internalv1.Effect{Kind: &internalv1.Effect_StreamAppend{StreamAppend: &internalv1.StreamAppend{StreamId: uint64(eff.Stream), Position: uint64(eff.Position), Events: eff.Events}}}
 		case StreamDelete:
 			if err := CheckStreamDelete(i, len(e.Mutations), eff); err != nil {
 				return nil, fmt.Errorf("encode the entry: %w", err)
@@ -113,7 +114,7 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 		LSN:            lsn,
 		LeaderTime:     msg.LeaderTime.AsTime(),
 		CatalogVersion: LSN(msg.GetCatalogVersion()),
-		ShardMapEpoch:  msg.GetShardMapEpoch(),
+		ShardMapEpoch:  ids.ShardMapEpoch(msg.GetShardMapEpoch()),
 	}
 	if len(msg.Effects) > 0 {
 		e.Mutations = make([]Mutation, len(msg.Effects))
@@ -133,7 +134,7 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 			e.Mutations[i] = del
 		case *internalv1.Effect_StreamAppend:
 			a := kind.StreamAppend
-			e.Mutations[i] = StreamAppend{Stream: StreamID(a.GetStreamId()), Position: a.GetPosition(), Events: a.GetEvents()}
+			e.Mutations[i] = StreamAppend{Stream: StreamID(a.GetStreamId()), Position: StreamPos(a.GetPosition()), Events: a.GetEvents()}
 		case *internalv1.Effect_StreamDelete:
 			d := streamDelete(kind.StreamDelete)
 			if err := CheckStreamDelete(i, len(msg.Effects), d); err != nil {

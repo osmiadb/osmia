@@ -80,7 +80,7 @@ type drainConsumer struct {
 // takes reports whether c takes the event of the tenant with the
 // visible_at at and the sequence number seq that becomes visible.
 func (c *drainConsumer) takes(at ids.EpochMicros, seq uint64) bool {
-	return c.queue || c.stats.TakesVisible(c.meta, at, seq)
+	return c.queue || c.stats.TakesVisible(c.meta, at, ids.StreamSeq(seq))
 }
 
 // drainState is the events of a tenant that are not finished, as the
@@ -383,7 +383,7 @@ func snapshotDrain(r Reader, c catalog.Reader, tn tenant.Key, now ids.EpochMicro
 			if err != nil {
 				return nil, err
 			}
-			d.nextSeq[s] = shard.NextSeq
+			d.nextSeq[s] = uint64(shard.NextSeq)
 		}
 		key, err := streamkey.StreamTenantStatsKey(s, kt)
 		if err != nil {
@@ -465,7 +465,7 @@ func promoteDue(r Reader, d *drainState, s catalog.ObjectID, kt keyspace.Tenant,
 			return err
 		}
 		take(d.scheduled, s, 1)
-		d.becomeVisible(s, at, seq)
+		d.becomeVisible(s, at, uint64(seq))
 		return nil
 	})
 }

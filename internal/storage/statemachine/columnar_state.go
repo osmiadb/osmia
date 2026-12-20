@@ -200,7 +200,7 @@ const maxChangedChunks = 4096
 // chunkRef names a chunk of 4,096 Row IDs of a tenant part.
 type chunkRef struct {
 	enc   string
-	chunk uint64
+	chunk ids.ChunkID
 }
 
 // colTenant is the projection of the rows of one tenant of a table, by the
@@ -208,9 +208,9 @@ type chunkRef struct {
 type colTenant struct {
 	tenant     keyspace.Tenant
 	enc        string
-	sealed     uint64
-	purgedUpTo uint64
-	purgedAt   int64
+	sealed     ids.RowID
+	purgedUpTo ids.RowID
+	purgedAt   ids.EpochMicros
 	// ranges holds the Row IDs of the rows of the tenant in each file, in
 	// increasing order. The ranges of two files do not overlap.
 	ranges []colRange
@@ -219,7 +219,7 @@ type colTenant struct {
 // colRange is the lowest and the highest Row ID of the rows of a tenant in
 // one file.
 type colRange struct {
-	min, max uint64
+	min, max ids.RowID
 	part     *colPart
 }
 
@@ -272,7 +272,7 @@ func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string, lsn loge
 			return err
 		}
 		t.parts[hash] = &colPart{hash: hash, meta: meta}
-		live = append(live, columnar.LivePart{TableID: uint64(id), Hash: hash})
+		live = append(live, columnar.LivePart{TableID: id, Hash: hash})
 		return nil
 	})
 	if err == nil {
@@ -294,7 +294,7 @@ func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string, lsn loge
 			if err != nil {
 				return err
 			}
-			ct.sealed, ct.purgedUpTo, ct.purgedAt = wm.GetSealedRowId(), wm.GetPurgedUpToRowId(), wm.GetPurgedAtMicros()
+			ct.sealed, ct.purgedUpTo, ct.purgedAt = ids.RowID(wm.GetSealedRowId()), ids.RowID(wm.GetPurgedUpToRowId()), ids.EpochMicros(wm.GetPurgedAtMicros())
 			return nil
 		})
 	}
@@ -334,7 +334,7 @@ func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string, lsn loge
 			return err
 		}
 		chunk.ForEach(func(off uint16) bool {
-			if p := ct.claimOf(uint64(tablekey.BitmapRowID(chunkID, off))); p != nil && (p.oldestMark == 0 || at < p.oldestMark) {
+			if p := ct.claimOf(tablekey.BitmapRowID(chunkID, off)); p != nil && (p.oldestMark == 0 || at < p.oldestMark) {
 				p.oldestMark = at
 			}
 			return true
@@ -484,7 +484,7 @@ func (t *colTable) addRanges(view func([sha256.Size]byte) colpart.PartView, hash
 				ct = &colTenant{tenant: tn, enc: enc}
 				t.tenants[enc] = ct
 			}
-			ct.ranges = append(ct.ranges, colRange{min: uint64(lo), max: uint64(hi), part: p})
+			ct.ranges = append(ct.ranges, colRange{min: lo, max: hi, part: p})
 			slices.SortFunc(ct.ranges, func(a, b colRange) int { return cmp.Compare(a.min, b.min) })
 			p.tenants = append(p.tenants, enc)
 			i = j
@@ -506,11 +506,11 @@ func (t *colTable) dropPart(p *colPart) {
 // claimOf returns the file whose claim holds the Row ID rowID of the
 // tenant, or nil when the tenant has no file or rowID is above the
 // watermark.
-func (ct *colTenant) claimOf(rowID uint64) *colPart {
+func (ct *colTenant) claimOf(rowID ids.RowID) *colPart {
 	if len(ct.ranges) == 0 || rowID > max(ct.sealed, ct.ranges[len(ct.ranges)-1].max) {
 		return nil
 	}
-	i, _ := slices.BinarySearchFunc(ct.ranges, rowID, func(r colRange, id uint64) int { return cmp.Compare(r.max, id) })
+	i, _ := slices.BinarySearchFunc(ct.ranges, rowID, func(r colRange, id ids.RowID) int { return cmp.Compare(r.max, id) })
 	return ct.ranges[min(i, len(ct.ranges)-1)].part
 }
 
@@ -518,8 +518,8 @@ func (ct *colTenant) claimOf(rowID uint64) *colPart {
 // part enc of t. When t.changed holds maxChangedChunks other chunks, it
 // empties t.changed instead, and tracks the writes from lsn: a View at lsn
 // or after it holds the write.
-func (t *colTable) touch(enc string, rowID uint64, lsn logentry.LSN) {
-	ref := chunkRef{enc: enc, chunk: uint64(tablekey.BitmapChunkID(ids.RowID(rowID)))}
+func (t *colTable) touch(enc string, rowID ids.RowID, lsn logentry.LSN) {
+	ref := chunkRef{enc: enc, chunk: tablekey.BitmapChunkID(rowID)}
 	if _, ok := t.changed[ref]; !ok && len(t.changed) >= maxChangedChunks {
 		clear(t.changed)
 		t.since = max(t.since, lsn)
@@ -534,12 +534,12 @@ func (ct *colTenant) watermarkValue() ([]byte, error) {
 	if ct.sealed == 0 && ct.purgedUpTo == 0 {
 		return nil, nil
 	}
-	return marshalDet(&internalv1.ColumnarWatermark{SealedRowId: ct.sealed, PurgedUpToRowId: ct.purgedUpTo, PurgedAtMicros: ct.purgedAt})
+	return marshalDet(&internalv1.ColumnarWatermark{SealedRowId: uint64(ct.sealed), PurgedUpToRowId: uint64(ct.purgedUpTo), PurgedAtMicros: int64(ct.purgedAt)})
 }
 
 // rowIDOf returns the Row ID of the value of a row, or 0 when the value
 // has none.
-func rowIDOf(value []byte) uint64 {
+func rowIDOf(value []byte) ids.RowID {
 	if len(value) == 0 || value[0] != 0 {
 		return 0
 	}
@@ -547,7 +547,7 @@ func rowIDOf(value []byte) uint64 {
 	if n <= 0 {
 		return 0
 	}
-	return id
+	return ids.RowID(id)
 }
 
 // colTx collects the changes of the projection of one entry, in the order
@@ -570,7 +570,7 @@ type colTx struct {
 	partKeys [][]byte
 	wms      map[*colTenant]*colTable
 	// retire holds the files that the entry retires, by table.
-	retire map[uint64][][sha256.Size]byte
+	retire map[ids.ObjectID][][sha256.Size]byte
 	// singleTenant is true when the entry retired a file of one tenant.
 	singleTenant bool
 	// changed holds the tables whose files or watermarks the entry changed.
@@ -592,7 +592,7 @@ func (c *colState) beginTx(r kv.Reader, lsn logentry.LSN, at ids.EpochMicros) *c
 	if len(c.tables) == 0 {
 		return nil
 	}
-	return &colTx{c: c, tables: r, lsn: lsn, at: at, marks: map[string]*pendingMark{}, parts: map[*colPart]*colTable{}, wms: map[*colTenant]*colTable{}, retire: map[uint64][][sha256.Size]byte{}, changed: map[ids.ObjectID]bool{}}
+	return &colTx{c: c, tables: r, lsn: lsn, at: at, marks: map[string]*pendingMark{}, parts: map[*colPart]*colTable{}, wms: map[*colTenant]*colTable{}, retire: map[ids.ObjectID][][sha256.Size]byte{}, changed: map[ids.ObjectID]bool{}}
 }
 
 // write records the put of the value value, or the delete when value is
@@ -619,7 +619,7 @@ func (x *colTx) write(key, value []byte) error {
 	}
 	var tn keyspace.Tenant
 	var enc string
-	var rowID uint64
+	var rowID ids.RowID
 	var err error
 	if kind == keys.TableRow {
 		if value == nil {
@@ -630,14 +630,12 @@ func (x *colTx) write(key, value []byte) error {
 		}
 		rowID = rowIDOf(value)
 	} else {
-		var id ids.RowID
-		if _, tn, id, err = tablekey.DecodeRowIdMapKey(key, t.typeID); err != nil {
+		if _, tn, rowID, err = tablekey.DecodeRowIdMapKey(key, t.typeID); err != nil {
 			return fmt.Errorf("mark the row of the row ID map key %x: %w", key, err)
 		}
 		if enc, err = t.encTenant(tn); err != nil {
 			return err
 		}
-		rowID = uint64(id)
 	}
 	if rowID == 0 {
 		return nil
@@ -653,8 +651,8 @@ func (x *colTx) write(key, value []byte) error {
 // mark sets the mark of the row rowID of the tenant tn of t, and counts it
 // in the file whose claim holds the row. A row that is marked already keeps
 // its mark as it is.
-func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID uint64) error {
-	chunkID := tablekey.BitmapChunkID(ids.RowID(rowID))
+func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID ids.RowID) error {
+	chunkID := tablekey.BitmapChunkID(rowID)
 	key, err := tablekey.ColumnarMarkKey(t.id, tn, chunkID)
 	if err != nil {
 		return err
@@ -673,7 +671,7 @@ func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID uint64) 
 		}
 		x.marks[string(key)] = pm
 	}
-	off := tablekey.BitmapChunkOffset(ids.RowID(rowID))
+	off := tablekey.BitmapChunkOffset(rowID)
 	if pm.chunk.Contains(off) {
 		return nil
 	}
@@ -747,7 +745,7 @@ func (x *colTx) dropTable(t *colTable) {
 			delete(x.wms, ct)
 		}
 	}
-	x.retire[uint64(t.id)] = append(x.retire[uint64(t.id)], sortedHashes(t.parts)...)
+	x.retire[t.id] = append(x.retire[t.id], sortedHashes(t.parts)...)
 	delete(x.c.tables, t.id)
 }
 
@@ -781,9 +779,9 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 	}
 	// The marks of the tenant go: each row of the tenant that a file
 	// holds is a row that the purge deleted.
-	unmark := func(chunkID uint64, chunk *bitmap.Chunk) {
+	unmark := func(chunkID ids.ChunkID, chunk *bitmap.Chunk) {
 		chunk.ForEach(func(off uint16) bool {
-			if p := ct.claimOf(uint64(tablekey.BitmapRowID(ids.ChunkID(chunkID), off))); p != nil && p.meta.MarkedRows > 0 {
+			if p := ct.claimOf(tablekey.BitmapRowID(chunkID, off)); p != nil && p.meta.MarkedRows > 0 {
 				p.meta.MarkedRows--
 				x.parts[p] = t
 			}
@@ -802,7 +800,7 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 		if err != nil {
 			return diskerr.Corrupted(fmt.Errorf("the columnar_mark key %x: %w", key, err))
 		}
-		unmark(uint64(chunkID), &chunk)
+		unmark(chunkID, &chunk)
 		return nil
 	})
 	if err != nil {
@@ -817,14 +815,14 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 		if err != nil {
 			return err
 		}
-		unmark(uint64(chunkID), &pm.chunk)
+		unmark(chunkID, &pm.chunk)
 		delete(x.marks, key)
 	}
 	upTo := ct.sealed
 	for _, r := range slices.Clone(ct.ranges) {
 		p := r.part
 		if p.meta.GetSingleTenant() {
-			x.retire[uint64(t.id)] = append(x.retire[uint64(t.id)], p.hash)
+			x.retire[t.id] = append(x.retire[t.id], p.hash)
 			key := tablekey.ColumnarPartKey(t.id, p.hash)
 			x.partKeys = append(x.partKeys, key)
 			delete(x.parts, p)
@@ -843,7 +841,7 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 	} else {
 		ct.purgedUpTo = max(ct.purgedUpTo, upTo)
 		if ct.purgedAt == 0 {
-			ct.purgedAt = int64(x.at)
+			ct.purgedAt = x.at
 		}
 	}
 	x.wms[ct] = t
@@ -939,7 +937,7 @@ type ColumnarStats struct {
 	// purge or a truncate deleted, and DeletedDataOldestMicros the earliest
 	// time of such a deletion, in microseconds since the Unix epoch, or 0.
 	DeletedDataParts        int
-	DeletedDataOldestMicros int64
+	DeletedDataOldestMicros ids.EpochMicros
 }
 
 // ColumnarStats returns the numbers of the Columnar Store of m. It is safe
@@ -948,7 +946,7 @@ type ColumnarStats struct {
 // can be of two moments next to each other.
 func (m *Machine) ColumnarStats() ColumnarStats {
 	c := m.col
-	s := ColumnarStats{DeletedDataParts: int(c.deletedParts.Load()), DeletedDataOldestMicros: c.deletedOldest.Load()}
+	s := ColumnarStats{DeletedDataParts: int(c.deletedParts.Load()), DeletedDataOldestMicros: ids.EpochMicros(c.deletedOldest.Load())}
 	if store := c.live.Load(); store != nil {
 		s.Stats = store.Stats()
 	}
@@ -1020,7 +1018,7 @@ func liveParts(r kv.Reader) ([]columnar.LivePart, error) {
 		if err != nil {
 			return diskerr.Corrupted(err)
 		}
-		live = append(live, columnar.LivePart{TableID: uint64(id), Hash: hash})
+		live = append(live, columnar.LivePart{TableID: id, Hash: hash})
 		return nil
 	})
 	return live, err

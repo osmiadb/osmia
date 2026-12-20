@@ -142,7 +142,7 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 	}
 	st := e.firingOf(t, s)
 	wantFiring(t, st, schedMicros(3*time.Minute), 2, 0, streamkey.SkipMissed, streamkey.BlockedNone)
-	if !st.HasLastAutoTick || st.LastAutoTickID != ticks[0].EventID || st.LastAutoTickSeq != ticks[0].Seq {
+	if !st.HasLastAutoTick || st.LastAutoTickID != ticks[0].EventID || uint64(st.LastAutoTickSeq) != ticks[0].Seq {
 		t.Fatalf("the state of the firing has the last tick %v %x %d, want the tick %x %d", st.HasLastAutoTick, st.LastAutoTickID, st.LastAutoTickSeq, ticks[0].EventID, ticks[0].Seq)
 	}
 	if got := m.emittedInto(uint64(s.ID)); got != 1 {
@@ -183,7 +183,7 @@ func TestAFiringSkipsWhileItsTickIsNotSettled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ans := e.mustCommit(t, commitrequest.ConsumerSettle{Stream: s.Stream, Consumer: s.ID, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleAck, LatestMicros: latestMicros})
+	ans := e.mustCommit(t, commitrequest.ConsumerSettle{Stream: s.Stream, Consumer: s.ID, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck, LatestMicros: latestMicros})
 	if !ans.TickLeft {
 		t.Fatalf("the ACK of a tick = %+v, want TickLeft", ans)
 	}

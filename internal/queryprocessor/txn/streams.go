@@ -403,7 +403,7 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 		emit: func(op *opEmit) DrainOp {
 			return DrainEmit{
 				Stream:         op.stream,
-				Tenant:         eventTenant(op.event.HasTenant, op.event.TenantTypeID, op.event.Tenant),
+				Tenant:         eventTenant(op.event.HasTenant, uint64(op.event.TenantTypeID), op.event.Tenant),
 				MayBeScheduled: t.mayBeScheduled(op.schedule),
 			}
 		},
@@ -441,7 +441,7 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 			return DrainInsertDLQ{
 				Stream:   op.stream,
 				Consumer: catalog.ObjectID(op.insertDLQ.Consumer),
-				Tenant:   eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant),
+				Tenant:   eventTenant(e.HasTenant, uint64(e.TenantTypeID), e.Tenant),
 			}
 		},
 		seek: func(op opSeek) DrainOp {
@@ -502,7 +502,7 @@ type Emitted struct {
 // holds its name for the later EMITs of t when sch can leave it scheduled at
 // the commit.
 func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nameIdent dberr.Ident, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
-	tn := eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant)
+	tn := eventTenant(e.HasTenant, uint64(e.TenantTypeID), e.Tenant)
 	var nameKey, idKey []byte
 	if e.HasName {
 		var err error
@@ -807,7 +807,7 @@ func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return t.snapshot.StreamEvent(logentry.StreamID(id), pos)
+	return t.snapshot.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
 }
 
 // StreamEventAt returns the bytes of the event at the position pos of the
@@ -818,7 +818,7 @@ func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]
 	if err := t.CheckLive(); err != nil {
 		return nil, err
 	}
-	return t.snapshot.StreamEvent(streamID, pos)
+	return t.snapshot.StreamEvent(streamID, logentry.StreamPos(pos))
 }
 
 // Finish makes fn run when the Adjudicator has decided that t commits, with

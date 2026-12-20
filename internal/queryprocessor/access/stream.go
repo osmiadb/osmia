@@ -176,7 +176,9 @@ func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, 
 		if err := checkEventTenant(s, e.Values); err != nil {
 			return err
 		}
-		out.HasTenant, out.TenantTypeID, out.Tenant = EventTenant(s)
+		var typeID uint64
+		out.HasTenant, typeID, out.Tenant = EventTenant(s)
+		out.TenantTypeID = ids.TenantTypeID(typeID)
 		return nil
 	})
 }
@@ -201,7 +203,7 @@ func NewOutboxEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamE
 			return err
 		}
 		tid, _ := tn.Get()
-		out.HasTenant, out.TenantTypeID, out.Tenant = true, tn.TypeID(), tid
+		out.HasTenant, out.TenantTypeID, out.Tenant = true, ids.TenantTypeID(tn.TypeID()), tid
 		dst = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), tid)
 		return nil
 	})
@@ -489,7 +491,7 @@ func (r StreamRange) span(id ids.ObjectID) (lower, upper []byte, ok bool, err er
 		return nil, nil, false, nil
 	}
 	return r.bounded(whole, func(seq uint64, _ int64) ([]byte, error) {
-		return streamkey.StreamBySeqKey(id, r.Tenant, seq)
+		return streamkey.StreamBySeqKey(id, r.Tenant, ids.StreamSeq(seq))
 	})
 }
 
@@ -539,13 +541,13 @@ func ScanStream(tx EventReader, src catalog.ReadSource, acct *account.Statement,
 			if err != nil {
 				return err
 			}
-			pos = v.Pos
+			pos = uint64(v.Pos)
 		} else {
 			v, err := streamkey.DecodeStreamBySeqValue(value)
 			if err != nil {
 				return err
 			}
-			pos = v.Pos
+			pos = uint64(v.Pos)
 		}
 		data, err := tx.StreamEvent(key, pos)
 		if err != nil {

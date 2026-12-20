@@ -73,7 +73,7 @@ var stateItems = []stateItem{
 		name:   "the number of events of a stream",
 		field:  "streams",
 		read:   readStreams,
-		change: func(t *testing.T, m *Machine, _ vfs.FS) { appendEvents(t, m, 3, m.streams.Load().Len(3), "e") },
+		change: func(t *testing.T, m *Machine, _ vfs.FS) { appendEvents(t, m, 3, uint64(m.streams.Load().Len(3)), "e") },
 	},
 	{
 		name:  "an event of a stream",
@@ -232,13 +232,13 @@ func readStreams(t *testing.T, m *Machine) any {
 	streams := m.streams.Load()
 	for _, id := range streams.Streams() {
 		events := []string{}
-		if err := streams.Scan(id, func(pos uint64, event []byte) error {
+		if err := streams.Scan(id, func(pos logentry.StreamPos, event []byte) error {
 			events = append(events, fmt.Sprint(pos), string(bytes.Clone(event)))
 			return nil
 		}); err != nil {
 			t.Fatalf("Scan the stream %d: %v", id, err)
 		}
-		out[id] = events
+		out[uint64(id)] = events
 	}
 	return out
 }
@@ -260,7 +260,7 @@ func appendEvents(t *testing.T, m *Machine, id, position uint64, events ...strin
 	for _, e := range events {
 		evs = append(evs, []byte(e))
 	}
-	if err := m.streams.Load().Append(id, position, slices.Clip(evs)); err != nil {
+	if err := m.streams.Load().Append(logentry.StreamID(id), logentry.StreamPos(position), slices.Clip(evs)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 }

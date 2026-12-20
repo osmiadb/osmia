@@ -34,7 +34,7 @@ func openWAL(t testing.TB, disk vfs.FS) *walHandle {
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}
-	l, err := cl.Shard(string(shardmap.GlobalID))
+	l, err := cl.Shard(shardmap.GlobalID)
 	if err != nil {
 		_ = cl.Close()
 		t.Fatalf("open shard %q: %v", shardmap.GlobalID, err)

@@ -173,7 +173,7 @@ func (ld *leader) appendEntry(ctx context.Context, worker int, mutations []logen
 		if !ok {
 			n = ld.lengths[a.Stream]
 		}
-		a.Position = n
+		a.Position = logentry.StreamPos(n)
 		lengths[a.Stream] = n + uint64(len(a.Events))
 		e.Mutations[i] = a
 	}

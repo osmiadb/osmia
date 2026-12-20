@@ -43,7 +43,7 @@ func (s *consumerViewState) owner(kt keyspace.Tenant, pos uint64, owner streamke
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	s.keys[string(streamkey.StreamShardMinPosKey(pageStreamID, pos, owner))] = part
+	s.keys[string(streamkey.StreamShardMinPosKey(pageStreamID, ids.StreamPos(pos), owner))] = part
 }
 
 // live adds the counts of the live events of the tenant kt to the Stream.
@@ -52,7 +52,7 @@ func (s *consumerViewState) live(kt keyspace.Tenant, pos uint64) {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	s.keys[string(key)] = streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: 1, MinLivePos: pos})
+	s.keys[string(key)] = streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: 1, MinLivePos: ids.StreamPos(pos)})
 	s.owner(kt, pos, streamkey.StreamOwnerTenant)
 }
 

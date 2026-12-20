@@ -15,7 +15,7 @@ const (
 	generatorModulePolicy   = "the code of test/querygen, which test/conformance runs, may import no package of the module outside internal/"
 	rangegenPolicy          = "the code of test/rangegen may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, internal/testkit/testport, internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, and internal/queryprocessor/types"
 	rangegenModulePolicy    = "the code of test/rangegen may import of the module only test/harness/history and test/harness/sqlmodel"
-	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/..."
+	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/ids, internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
 	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload; test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
 	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/fencetoken, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/... (except internal/testkit/backgroundtest)"
@@ -255,7 +255,7 @@ func rangegenAllowedModule(_, to string) bool {
 // place of Storage and never import Storage, Adjudicator, Query Processor, or
 // node packages.
 func boundaryAllowedInternal(to string) bool {
-	return under(to, []string{"journal", "format/logentry", "environment", "testkit"})
+	return under(to, []string{"journal", "format/ids", "format/logentry", "environment", "testkit"})
 }
 
 type harnessAllowlist struct {

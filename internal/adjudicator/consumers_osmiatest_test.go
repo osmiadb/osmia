@@ -556,7 +556,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 						}
 					}
 				case logentry.StreamAppend:
-					kv[string(streamkey.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
+					kv[string(streamkey.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, uint64(m.Position)+uint64(len(m.Events)))
 				}
 			}
 		}
@@ -625,7 +625,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 				case logentry.TableDelete:
 					delete(kv2, string(m.Key))
 				case logentry.StreamAppend:
-					kv2[string(streamkey.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, m.Position+uint64(len(m.Events)))
+					kv2[string(streamkey.StreamEndKey(m.Stream))] = binary.BigEndian.AppendUint64(nil, uint64(m.Position)+uint64(len(m.Events)))
 				}
 			}
 		}

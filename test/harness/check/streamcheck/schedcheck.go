@@ -100,7 +100,7 @@ func (sc *Checker) putSchedKey(env Env, lsn logentry.LSN, i int, shard ids.Shard
 	case ce.schedAt != 0:
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d schedules the event %s, which the entry at LSN %d already scheduled", lsn, ce.tag(), ce.schedAt)
 		return
-	case v.Pos != ce.pos || v.Seq != ce.event.Seq || v.EmittedAt != ids.EpochMicros(ce.event.EmittedAt) || v.VisibleAt != ids.EpochMicros(ce.event.VisibleAt) ||
+	case uint64(v.Pos) != ce.pos || uint64(v.Seq) != ce.event.Seq || v.EmittedAt != ids.EpochMicros(ce.event.EmittedAt) || v.VisibleAt != ids.EpochMicros(ce.event.VisibleAt) ||
 		v.Name != optionalOf(ce.event.HasName, ce.event.Name.Raw()):
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d schedules the event %s with another position, sequence number, time, or name than the event has", lsn, ce.tag())
 	case ce.event.VisibleAt <= ce.event.EmittedAt:

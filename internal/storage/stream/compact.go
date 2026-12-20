@@ -56,7 +56,7 @@ type compaction struct {
 	st         *stream
 	seg        *segment
 	dir        string
-	first, end uint64
+	first, end logentry.StreamPos
 	file       segFile
 	deleted    *bitmap.RoaringBitmap
 	compacted  logentry.LSN
@@ -133,7 +133,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 			}
 			jobs = append(jobs, compaction{
 				st: st, seg: seg, dir: st.dir, first: seg.first, end: seg.end, file: *seg.file,
-				deleted: st.deleted.CloneRange(seg.first, seg.end), compacted: seg.lastDelete,
+				deleted: st.deleted.CloneRange(uint64(seg.first), uint64(seg.end)), compacted: seg.lastDelete,
 			})
 		}
 		clear(st.segments[len(kept):])
@@ -295,8 +295,8 @@ func (s *Store) copyLive(job compaction, r, w vfs.File, next *segFile) error {
 		buf = buf[:0]
 		return nil
 	}
-	err := read(job.first, job.end, &job.file, r, false, func(pos uint64, event []byte) error {
-		if job.deleted.Contains(pos) {
+	err := read(job.first, job.end, &job.file, r, false, func(pos logentry.StreamPos, event []byte) error {
+		if job.deleted.Contains(uint64(pos)) {
 			return nil
 		}
 		size := recordSize(event)
@@ -305,7 +305,7 @@ func (s *Store) copyLive(job compaction, r, w vfs.File, next *segFile) error {
 				return err
 			}
 		}
-		next.addRecord(pos-job.first, next.size+int64(len(buf)))
+		next.addRecord(uint64(pos-job.first), next.size+int64(len(buf)))
 		next.records++
 		buf = appendRecord(buf, pos, event)
 		return nil

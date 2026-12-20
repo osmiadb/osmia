@@ -673,7 +673,7 @@ func encodeAgain(v *statemachine.View, tbl access.Table, def *catalog.Table, f f
 	}
 	cols, pos := projectedColumns(def)
 	i := 0
-	built, err := store.BuildSeal(uint64(def.ID), cols, func(r *colpart.Row) (bool, error) {
+	built, err := store.BuildSeal(ids.ObjectID(def.ID), cols, func(r *colpart.Row) (bool, error) {
 		if i == len(f.rows) {
 			return false, nil
 		}

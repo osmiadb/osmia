@@ -40,7 +40,7 @@ func dlqTestConsumerDef(id catalog.ObjectID) *catalog.Consumer {
 func dlqTestEventID(n byte) [16]byte { return [16]byte{0: 1, 15: n} }
 
 func dlqTestEvent(n byte) consumerkey.ConsumerEvent {
-	return consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: ids.EpochMicros(n)}
+	return consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(n), Size: 100}, Seq: ids.StreamSeq(n), VisibleAt: ids.EpochMicros(n)}
 }
 
 func dlqTestTenant(tn string) keyspace.Tenant {
@@ -150,7 +150,7 @@ func (h *dlqTestHarness) delDLQ(tn string, n byte, deadAt int64) logentry.TableD
 func (h *dlqTestHarness) redriven(tn string, n byte, at int64, count uint64) logentry.TablePut {
 	h.t.Helper()
 	ev := dlqTestEvent(n)
-	k, err := consumerkey.ConsumerPendingKey(dlqTestConsumer, dlqTestTenant(tn), consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: ev.Seq}, dlqTestEventID(n))
+	k, err := consumerkey.ConsumerPendingKey(dlqTestConsumer, dlqTestTenant(tn), consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: consumerkey.EnqueueSeq(ev.Seq)}, dlqTestEventID(n))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func (h *dlqTestHarness) insertEntry(op int, n byte, more []logentry.Mutation, m
 func (h *dlqTestHarness) insertEntryBytes(op int, n byte, payload []byte, more []logentry.Mutation, muts ...logentry.Mutation) {
 	h.t.Helper()
 	e := logentry.StreamEvent{
-		EventID: dlqTestEventID(n), Seq: uint64(n), EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "a",
+		EventID: dlqTestEventID(n), Seq: uint64(n), EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a",
 		Payload: logentry.NewEventBytes(payload),
 	}
 	data, err := logentry.EncodeStreamEvent(e)
@@ -238,7 +238,7 @@ func TestTheChecksOfTheConsumersReportAnInsertIntoTheDLQThatMakesTheEventVisible
 		h := newDLQTestHarness(t, dlqTestOp(t, 0, 1))
 		var more []logentry.Mutation
 		if visible {
-			e := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
+			e := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
 			more = append(more, visiblePut(t, streamEventOf{1, e}, 0))
 		}
 		h.insertEntry(0, 1, more, h.dlq("a", 1, 100, consumerkey.DeadLetterTerm))
@@ -334,7 +334,7 @@ func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		e1 := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: sqlmodel.TenantType, Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
+		e1 := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
 		e1Data, err := logentry.EncodeStreamEvent(e1)
 		if err != nil {
 			t.Fatal(err)

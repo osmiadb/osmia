@@ -50,7 +50,7 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Put(streamkey.StreamShardMinPosKey(10, o.pos, o.owner), part); err != nil {
+		if err := s.Put(streamkey.StreamShardMinPosKey(10, ids.StreamPos(o.pos), o.owner), part); err != nil {
 			t.Fatal(err)
 		}
 	}

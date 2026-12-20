@@ -1996,7 +1996,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 			if decErr != nil {
 				return decErr
 			}
-			rawEv, evErr := sv.StreamEvent(logentry.StreamID(sID), bySeq.Pos)
+			rawEv, evErr := sv.StreamEvent(logentry.StreamID(sID), logentry.StreamPos(bySeq.Pos))
 			if evErr != nil {
 				return evErr
 			}
@@ -2029,7 +2029,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 			dl := consumerkey.ConsumerDeadLetter{
 				Event: consumerkey.ConsumerEvent{
 					StreamEventRef: refs[i].ref,
-					Seq:            seq,
+					Seq:            ids.StreamSeq(seq),
 					EmittedAt:      ids.EpochMicros(at - 500),
 					VisibleAt:      ids.EpochMicros(at - 500),
 				},

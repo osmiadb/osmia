@@ -528,20 +528,20 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 						events[i] = wrong(ev)
 					}
 				}
-				if err := streams.Append(uint64(eff.Stream), eff.Position, events); err != nil {
+				if err := streams.Append(eff.Stream, eff.Position, events); err != nil {
 					return err
 				}
 				changed[eff.Stream] = true
 			}
 		case logentry.StreamDelete:
-			if err := streams.Delete(uint64(eff.Stream), r.lsn, eff.Drop, eff.Ranges); err != nil {
+			if err := streams.Delete(eff.Stream, r.lsn, eff.Drop, eff.Ranges); err != nil {
 				return err
 			}
 			changed[eff.Stream] = true
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(changed)) {
-		if root, ok := streams.Root(uint64(id)); ok {
+		if root, ok := streams.Root(id); ok {
 			b.Set(streamEndKey(id), streamEndValue(root))
 		} else {
 			b.Delete(streamEndKey(id))
@@ -629,12 +629,12 @@ func (m *Machine) check(e logentry.Entry) error {
 	// and not on whether the Stream layer removed the files of the stream
 	// yet. A leader never appends to the ID of a dropped stream again, as the
 	// IDs of the catalog are never given twice.
-	ends := map[logentry.StreamID]uint64{}
-	endOf := func(id logentry.StreamID) uint64 {
+	ends := map[logentry.StreamID]logentry.StreamPos{}
+	endOf := func(id logentry.StreamID) logentry.StreamPos {
 		if end, ok := ends[id]; ok {
 			return end
 		}
-		return m.streams.Load().Len(uint64(id))
+		return m.streams.Load().Len(id)
 	}
 	for i, eff := range e.Mutations {
 		_, appends := eff.(logentry.StreamAppend)
@@ -663,10 +663,10 @@ func (m *Machine) check(e logentry.Entry) error {
 			if eff.Position != end {
 				return fmt.Errorf("mutation %d of %d appends to stream %d at position %d, and the stream ends at position %d", i, len(e.Mutations), eff.Stream, eff.Position, end)
 			}
-			if uint64(len(eff.Events)) > math.MaxUint64-end {
+			if uint64(len(eff.Events)) > math.MaxUint64-uint64(end) {
 				return fmt.Errorf("mutation %d of %d appends %d events to stream %d at position %d, past the highest position", i, len(e.Mutations), len(eff.Events), eff.Stream, eff.Position)
 			}
-			ends[eff.Stream] = end + uint64(len(eff.Events))
+			ends[eff.Stream] = end + logentry.StreamPos(len(eff.Events))
 		case logentry.StreamDelete:
 			end := endOf(eff.Stream)
 			if n := len(eff.Ranges); n > 0 && eff.Ranges[n-1].End > end {

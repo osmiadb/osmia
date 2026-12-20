@@ -21,7 +21,7 @@ func TestSyncMakesTheWritesDurable(t *testing.T) {
 	rec := vfs.NewRecording(vfs.NewMem())
 	s := open(t, rec, small, nil)
 	// durable holds the roots of the last Sync.
-	var durable map[uint64]stream.StreamRoot
+	var durable map[logentry.StreamID]stream.StreamRoot
 	afterCrash := func(t *testing.T) *stream.Store {
 		t.Helper()
 		disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
@@ -100,7 +100,7 @@ func TestAFailedWriteBreaksTheStore(t *testing.T) {
 			_, readErr := s.ReadPosition(1, now, 0)
 			calls := map[string]error{
 				"Append":       s.Append(3, 0, events("g0")),
-				"Scan":         s.Scan(1, func(uint64, []byte) error { return nil }),
+				"Scan":         s.Scan(1, func(logentry.StreamPos, []byte) error { return nil }),
 				"ReadPosition": readErr,
 				"Sync":         s.Sync(),
 				"Close":        s.Close(),
@@ -144,7 +144,7 @@ func TestAFailedReadIsCorruptedData(t *testing.T) {
 	roots := rootsOf(s)
 
 	failing.Store(true)
-	corrupted("Scan", s.Scan(1, func(uint64, []byte) error { return nil }))
+	corrupted("Scan", s.Scan(1, func(logentry.StreamPos, []byte) error { return nil }))
 	failing.Store(false)
 	corrupted("Close after Scan break", s.Close())
 
@@ -171,7 +171,7 @@ func TestAFailedReadIsCorruptedData(t *testing.T) {
 type checkpoint struct {
 	boundary int
 	lsn      logentry.LSN
-	roots    map[uint64]stream.StreamRoot
+	roots    map[logentry.StreamID]stream.StreamRoot
 	// events holds the events of each stream at their positions then.
 	events map[uint64][]string
 }
@@ -189,12 +189,12 @@ func TestEveryCrashOpensAtTheDurableRoot(t *testing.T) {
 	appended := map[uint64][]string{}
 	add := func(id uint64, evs ...string) {
 		t.Helper()
-		mustAppend(t, s, id, uint64(len(appended[id])), evs...)
+		mustAppend(t, s, logentry.StreamID(id), logentry.StreamPos(len(appended[id])), evs...)
 		appended[id] = append(appended[id], evs...)
 	}
 	lsn := logentry.LSN(0)
 	next := func() logentry.LSN { lsn++; return lsn }
-	checkpoints := []checkpoint{{boundary: 0, roots: map[uint64]stream.StreamRoot{}}}
+	checkpoints := []checkpoint{{boundary: 0, roots: map[logentry.StreamID]stream.StreamRoot{}}}
 	sync := func() {
 		t.Helper()
 		if err := s.Sync(); err != nil {
@@ -271,12 +271,12 @@ func TestEveryCrashOpensAtTheDurableRoot(t *testing.T) {
 				var want []string
 				var wantPositions []uint64
 				for pos := range root.End {
-					if !root.Deleted.Contains(pos) {
-						want = append(want, cp.events[id][pos])
-						wantPositions = append(wantPositions, pos)
+					if !root.Deleted.Contains(uint64(pos)) {
+						want = append(want, cp.events[uint64(id)][pos])
+						wantPositions = append(wantPositions, uint64(pos))
 					}
 				}
-				got, positions := read(t, after, id)
+				got, positions := read(t, after, uint64(id))
 				if !slices.Equal(got, want) || !slices.Equal(positions, wantPositions) {
 					t.Errorf("a crash at boundary %d of %d (%s): stream %d has %q at %v, want %q at %v", b, ops, name, id, got, positions, want, wantPositions)
 				}

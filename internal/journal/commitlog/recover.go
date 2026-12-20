@@ -197,7 +197,6 @@ func (c *CommitLog) recoverSegment(path string, seq uint64, isFirst, isLast bool
 			}
 			span.last = e.lsn
 			seg.shards[e.shardNum] = span
-			seg.hasFrames = true
 		}
 		off += h.size()
 		seg.end = off

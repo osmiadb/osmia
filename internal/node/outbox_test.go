@@ -125,7 +125,7 @@ func storedEvents(t *testing.T, sh *shardUnit, id catalog.ObjectID) []logentry.S
 	defer func() { _ = v.Close() }()
 	var out []logentry.StreamEvent
 	for _, pos := range s.live {
-		raw, err := v.StreamEvent(logentry.StreamID(id), pos)
+		raw, err := v.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
 		if err != nil {
 			t.Fatal(err)
 		}

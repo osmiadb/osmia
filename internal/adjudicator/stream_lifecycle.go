@@ -177,7 +177,7 @@ func (d *streamDecider) promoteNext(s *runStream) kvstage.Step[bool] {
 	first, found := ffirst.Get()
 	if found {
 		var firstAt ids.EpochMicros
-		var firstSeq uint64
+		var firstSeq ids.StreamSeq
 		if _, _, firstAt, firstSeq, err = streamkey.DecodeStreamSchedByTimeKey(first.Key); err == nil {
 			id, err = streamkey.DecodeStreamEventIDValue(first.Value)
 		}
@@ -204,7 +204,7 @@ func (d *streamDecider) promoteNext(s *runStream) kvstage.Step[bool] {
 		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
 		OrderingKey: ev.OrderingKey,
 	}
-	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, ev.VisibleAt, byVisible).Unwrap(); !ok {
+	if _, ab, ok := d.becomeVisible(s, t, uint64(ev.Seq), ev.VisibleAt, byVisible).Unwrap(); !ok {
 		return ab.Into[bool]()
 	}
 	d.putStats(t)

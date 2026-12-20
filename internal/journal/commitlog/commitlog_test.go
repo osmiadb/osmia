@@ -18,6 +18,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
@@ -628,7 +629,7 @@ func TestOpenCleansTmpFilesAndConcurrentAppends(t *testing.T) {
 	w := testworkers.Start(len(shards), func(idx int) error {
 		id := shards[idx].state.id
 		for i := 1; i <= perShard; i++ {
-			ticket, err := shards[idx].Append(t.Context(), payload(id, i))
+			ticket, err := shards[idx].Append(t.Context(), payload(string(id), i))
 			if err != nil {
 				return err
 			}
@@ -661,9 +662,9 @@ func TestOpenCleansTmpFilesAndConcurrentAppends(t *testing.T) {
 	if !slices.Contains(names, "notes") {
 		t.Errorf("non-CommitLog file was removed: %v", names)
 	}
-	for _, id := range []string{"meta", "shard_0", "shard_1", "shard_2"} {
+	for _, id := range []ids.ShardID{"meta", "shard_0", "shard_1", "shard_2"} {
 		s := mustShard(t, c, id)
-		checkCollected(t, collect(t, s, 0), 0, payloads(id, 1, perShard))
+		checkCollected(t, collect(t, s, 0), 0, payloads(string(id), 1, perShard))
 	}
 }
 
@@ -891,7 +892,7 @@ func TestConcurrentSegmentUnlinksStayInOrder(t *testing.T) {
 
 		// Verify clean recovery after restart.
 		c = mustOpen(t, mem, Options{SegmentSize: 1 << 20})
-		for _, id := range []string{"shard_0", "shard_1", "shard_2"} {
+		for _, id := range []ids.ShardID{"shard_0", "shard_1", "shard_2"} {
 			if got := mustShard(t, c, id).CommittedLSN(); got != 1 {
 				t.Errorf("reopened %s CommittedLSN = %d, want 1", id, got)
 			}

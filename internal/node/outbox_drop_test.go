@@ -199,7 +199,7 @@ func TestOutboxDropToRecordsTheCutoffOfEachShard(t *testing.T) {
 		}
 		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x' ON ev", 0)
 		for _, sh := range e.n.dataShards {
-			want := outboxkey.OutboxCutoff{Epoch: epoch, LSN: appended[string(sh.id)]}
+			want := outboxkey.OutboxCutoff{Epoch: epoch, LSN: logentry.LSN(appended[string(sh.id)])}
 			if c, ok := cutoffOn(t, dst, x, ev, string(sh.id)); !ok || c != want {
 				t.Errorf("the cutoff of ev from %s = %+v, %t, want %+v", sh.id, c, ok, want)
 			}
@@ -407,9 +407,9 @@ func TestOutboxDropCutoffsStopStaleDeliveriesAcrossARestart(t *testing.T) {
 	}
 	e.control(t, "RESUME OUTBOX")
 	at := func(lsn uint64) outboxkey.OutboxPos {
-		return outboxkey.OutboxPos{OriginShardMapEpoch: every.Epoch, SourceLSN: lsn}
+		return outboxkey.OutboxPos{OriginShardMapEpoch: every.Epoch, SourceLSN: logentry.LSN(lsn)}
 	}
-	got := outboxDeliverOn(t, dst, outboxkey.OutboxGroup{Dst: x, Target: ids.ObjectID(ev)}, string(origin), at(onEv.LSN), at(every.LSN), at(every.LSN+1))
+	got := outboxDeliverOn(t, dst, outboxkey.OutboxGroup{Dst: x, Target: ids.ObjectID(ev)}, string(origin), at(uint64(onEv.LSN)), at(uint64(every.LSN)), at(uint64(every.LSN+1)))
 	want := []commitrequest.OutboxDeliverKind{commitrequest.OutboxCutoffDropped, commitrequest.OutboxCutoffDropped, commitrequest.OutboxStored}
 	if !slices.Equal(got, want) {
 		t.Errorf("the delivery after a restart = %v, want %v", got, want)
@@ -431,7 +431,7 @@ func outboxDeliverOn(t *testing.T, sh *shardUnit, g outboxkey.OutboxGroup, origi
 	for i, p := range positions {
 		events[i] = commitrequest.OutboxDeliverEvent{Pos: p, OriginShardID: ids.ShardID(origin), Event: logentry.StreamEvent{
 			EventID: [16]byte{1, byte(i)}, EmittedAt: adj.LeaderTime().Add(-time.Second).UnixMicro(),
-			HasTenant: true, TenantTypeID: uint64(g.Dst.TypeID()), Tenant: id,
+			HasTenant: true, TenantTypeID: g.Dst.TypeID(), Tenant: id,
 		}}
 	}
 	ans := commitOn(t, sh, commitrequest.Request{

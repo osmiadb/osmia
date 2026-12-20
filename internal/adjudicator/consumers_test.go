@@ -242,7 +242,7 @@ func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery,
 		t.Fatal(err)
 	}
 	_, err = e.commitOps(t, commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
+		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 		Action: action, Delay: delayWhen(hasDelay, delay), LatestMicros: latestMicros,
 	})
 	return err
@@ -336,7 +336,7 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 			_, pos, owner, err := streamkey.DecodeStreamShardMinPosKey(key)
 			must(err)
 			if id, ok := owner.Consumer(); ok && id == c.ID {
-				st.owners[string(v)] = pos
+				st.owners[string(v)] = uint64(pos)
 			}
 			continue
 		}
@@ -392,7 +392,7 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 			if _, dup := ts.states[u.EventID]; dup {
 				t.Fatalf("consumer %d has two keys by state of one event", c.ID)
 			}
-			ts.states[u.EventID] = stateRef{state: state, due: int64(due), seq: seq, ref: u}
+			ts.states[u.EventID] = stateRef{state: state, due: int64(due), seq: uint64(seq), ref: u}
 		case 0x03:
 			_, _, _, ok, derr := consumerkey.DecodeConsumerOrderingKey(key)
 			must(derr)
@@ -400,7 +400,7 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 		case 0x04:
 			_, _, _, seq, derr := consumerkey.DecodeConsumerUnsettledKey(key)
 			must(derr)
-			st.tenant(part).unsettled[b][seq], err = consumerkey.DecodeConsumerUnsettled(v)
+			st.tenant(part).unsettled[b][uint64(seq)], err = consumerkey.DecodeConsumerUnsettled(v)
 		case 0x05:
 			_, _, _, ord, seq, derr := consumerkey.DecodeConsumerUnsettledByOrdKey(key)
 			must(derr)
@@ -408,7 +408,7 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 		case 0x28:
 			_, _, pos, derr := consumerkey.DecodeConsumerRedrivePosKey(key)
 			must(derr)
-			st.tenant(part).redrivePos[pos] = true
+			st.tenant(part).redrivePos[uint64(pos)] = true
 		case 0x29:
 			_, _, at, seq, derr := consumerkey.DecodeConsumerSeekSkipKey(key)
 			must(derr)
@@ -436,7 +436,7 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 			if h == consumerkey.HeldByOutOfStream {
 				held = st.tenant(part).outHeld
 			}
-			held[pos], err = consumerkey.DecodeConsumerHeldCount(v)
+			held[uint64(pos)], err = consumerkey.DecodeConsumerHeldCount(v)
 		case 0x37:
 			_, at, ten, derr := consumerkey.DecodeConsumerDLQAgeKey(key)
 			must(derr)
@@ -507,16 +507,16 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		heldWant, outWant, redriveWant := map[uint64]uint64{}, map[uint64]uint64{}, map[uint64]bool{}
 		var bytesOut, bytesRedriven uint64
 		note := func(id [16]byte, b consumerkey.ConsumerBand, ev consumerkey.ConsumerEvent, place consumerkey.ConsumerQueuePos, redriven bool) {
-			unsettled[b][ev.Seq] = consumerkey.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: place}
+			unsettled[b][uint64(ev.Seq)] = consumerkey.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: place}
 			if ev.OrderingKey.IsSome() {
 				byOrd[b][fmt.Sprintf("%s/%d", tenantFreeKey(ev.OrderingKey), ev.Seq)] = id
 			}
 			switch {
 			case b == consumerkey.BandOutOfStream:
-				outWant[ev.Pos]++
+				outWant[uint64(ev.Pos)]++
 				bytesOut += uint64(ev.Size)
 			case redriven && !c.IsQueue:
-				redriveWant[ev.Pos] = true
+				redriveWant[uint64(ev.Pos)] = true
 				bytesRedriven += uint64(ev.Size)
 			}
 			if place.QueuedAt > stats.LastQueuedAt || (place.QueuedAt == stats.LastQueuedAt && place.EnqueueSeq >= stats.NextEnqueueSeq) {
@@ -541,7 +541,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			b := ts.bandOf[id]
 			counts[b].Add(f.State, 1)
 			note(id, b, f.Event, f.Place, f.FromRedrive)
-			if ref, ok := ts.states[id]; !ok || ref.state != f.State || ids.EpochMicros(ref.due) != f.DueAt || ref.seq != f.Event.Seq || ref.ref != (consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place}) {
+			if ref, ok := ts.states[id]; !ok || ref.state != f.State || ids.EpochMicros(ref.due) != f.DueAt || ids.StreamSeq(ref.seq) != f.Event.Seq || ref.ref != (consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place}) {
 				t.Fatalf("consumer %d: an event in process %+v has the key by state %+v", c.ID, f, ref)
 			}
 			if !f.Delivering() {
@@ -592,7 +592,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		ordWant := map[string]bool{}
 		for id, d := range ts.dlq {
 			bytesOf += uint64(d.Event.Size)
-			heldWant[d.Event.Pos]++
+			heldWant[uint64(d.Event.Pos)]++
 			if ts.dlqByID[id] != ts.dlqAt[id] {
 				t.Fatalf("consumer %d: an event of the DLQ has two times", c.ID)
 			}
@@ -627,7 +627,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		maps.Copy(allHeld, ts.outHeld)
 		if len(allHeld) > 0 {
 			minPos := slices.Min(slices.Collect(maps.Keys(allHeld)))
-			if stats.MinHeldPos != minPos || st.owners[part] != minPos {
+			if uint64(stats.MinHeldPos) != minPos || st.owners[part] != minPos {
 				t.Fatalf("consumer %d: the lowest held position of a tenant is %d, and the counts say %d and the owner key %d", c.ID, minPos, stats.MinHeldPos, st.owners[part])
 			}
 		} else if _, ok := st.owners[part]; ok {
@@ -1603,7 +1603,7 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op c
 		tn = keyspace.ForTenant(testTenantType, op.Event.Tenant)
 	}
 	visAt := em.VisibleAt.UnixMicro()
-	pkey, err := consumerkey.ConsumerPendingKey(ids.ObjectID(consumerID), tn, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(visAt), EnqueueSeq: em.Seq}, op.Event.EventID)
+	pkey, err := consumerkey.ConsumerPendingKey(ids.ObjectID(consumerID), tn, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(visAt), EnqueueSeq: consumerkey.EnqueueSeq(em.Seq)}, op.Event.EventID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2524,7 +2524,7 @@ func TestARedriveSkipsAnEventThatTheRequestRemovedFromTheDLQ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleTerm}
+	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleTerm}
 	e.mustCommit(t, term, e.redriveOf(t, c, ds[0]), e.deleteOf(t, c, ds[0]))
 	st := e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 1 || st.meta.DLQDroppedCount != 1 || st.meta.RedrivenCount != 0 {
@@ -2572,7 +2572,7 @@ func TestARedriveKeepsTheLastError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 		Action: commitrequest.SettleTerm, Reason: opt.Some("boom")})
 	lastError := func() (bool, string) {
 		part, _ := streamkey.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
@@ -2688,7 +2688,7 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	}
 	extend := func(latest int64) error {
 		_, err := e.commitOps(t, commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 			Action: commitrequest.SettleExtend, LatestMicros: ids.EpochMicros(latest),
 		})
 		return err
@@ -2808,7 +2808,7 @@ func TestASeekKeepsTheDLQAndForgetsTheRedrivenEvents(t *testing.T) {
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
 	st = e.checkConsumer(t, c)
 	ts := st.tenants[string(part)]
-	if ts.stats.HeldCount != 2 || len(ts.redrivePos) != 0 || ts.stats.MinHeldPos != ds[2].Pos || st.owners[string(part)] != ds[2].Pos {
+	if ts.stats.HeldCount != 2 || len(ts.redrivePos) != 0 || uint64(ts.stats.MinHeldPos) != ds[2].Pos || st.owners[string(part)] != ds[2].Pos {
 		t.Fatalf("after the SEEK the counts are %+v and the owner key %d, want the 2 events of the DLQ from %d", ts.stats, st.owners[string(part)], ds[2].Pos)
 	}
 	if err := e.settle(t, c, redelivered[0], commitrequest.SettleAck, 0, false); !hasReason(err, reasons.ReceiptInvalid) {
@@ -2886,7 +2886,7 @@ func (e *consumerEnv) lowestLivePos(t *testing.T, stream logentry.StreamID) (uin
 			if err != nil {
 				t.Fatal(err)
 			}
-			return pos, true
+			return uint64(pos), true
 		}
 	}
 	return 0, false
@@ -3014,13 +3014,13 @@ func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs
 	for _, c := range cs {
 		for _, ts := range e.readConsumer(t, c).tenants {
 			for _, d := range ts.dlq {
-				need[d.Event.Pos] = true
+				need[uint64(d.Event.Pos)] = true
 			}
 			for _, p := range ts.pending {
-				need[p.Event.Pos] = true
+				need[uint64(p.Event.Pos)] = true
 			}
 			for _, f := range ts.inflight {
-				need[f.Event.Pos] = true
+				need[uint64(f.Event.Pos)] = true
 			}
 		}
 	}
@@ -3040,7 +3040,7 @@ func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs
 		if err != nil {
 			t.Fatal(err)
 		}
-		need[ev.Pos] = true
+		need[uint64(ev.Pos)] = true
 	}
 	return need
 }

@@ -128,7 +128,7 @@ func (cs *chunkStore) applyLocked() {
 					st = &testStream{deleted: map[uint64]bool{}}
 					cs.streams[m.Stream] = st
 				}
-				if m.Position != uint64(len(st.events)) {
+				if uint64(m.Position) != uint64(len(st.events)) {
 					panic(fmt.Sprintf("the entry at LSN %d appends to stream %d at position %d, and the stream has %d events", cs.applied, m.Stream, m.Position, len(st.events)))
 				}
 				st.events = append(st.events, m.Events...)
@@ -137,10 +137,10 @@ func (cs *chunkStore) applyLocked() {
 				st := cs.streams[m.Stream]
 				for _, r := range m.Ranges {
 					for p := r.Start; p < r.End; p++ {
-						if st == nil || p >= uint64(len(st.events)) || st.deleted[p] {
+						if st == nil || uint64(p) >= uint64(len(st.events)) || st.deleted[uint64(p)] {
 							panic(fmt.Sprintf("the entry at LSN %d deletes the position %d of stream %d, which has no such event", cs.applied, p, m.Stream))
 						}
-						st.deleted[p] = true
+						st.deleted[uint64(p)] = true
 					}
 				}
 			}

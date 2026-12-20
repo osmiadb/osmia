@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
@@ -24,7 +25,7 @@ type StreamDelete struct {
 // StreamPosRange is the positions from Start up to End. Start is in the
 // range, and End is not.
 type StreamPosRange struct {
-	Start, End uint64
+	Start, End StreamPos
 }
 
 func (StreamDelete) isMutation() {}
@@ -52,7 +53,7 @@ func CheckStreamDelete(i, n int, d StreamDelete) error {
 func streamDeleteMessage(d StreamDelete) *internalv1.StreamDelete {
 	msg := &internalv1.StreamDelete{StreamId: uint64(d.Stream), Drop: d.Drop, Ranges: make([]*internalv1.StreamPositionRange, len(d.Ranges))}
 	for j, r := range d.Ranges {
-		msg.Ranges[j] = &internalv1.StreamPositionRange{Start: r.Start, End: r.End}
+		msg.Ranges[j] = &internalv1.StreamPositionRange{Start: uint64(r.Start), End: uint64(r.End)}
 	}
 	return msg
 }
@@ -63,7 +64,7 @@ func streamDelete(msg *internalv1.StreamDelete) StreamDelete {
 	if rs := msg.GetRanges(); len(rs) > 0 {
 		d.Ranges = make([]StreamPosRange, len(rs))
 		for j, r := range rs {
-			d.Ranges[j] = StreamPosRange{Start: r.GetStart(), End: r.GetEnd()}
+			d.Ranges[j] = StreamPosRange{Start: StreamPos(r.GetStart()), End: StreamPos(r.GetEnd())}
 		}
 	}
 	return d
@@ -123,7 +124,7 @@ type StreamEvent struct {
 	// HasOrderingKey and HasName say the same of the ordering key and of the
 	// name.
 	HasTenant      bool
-	TenantTypeID   uint64
+	TenantTypeID   ids.TenantTypeID
 	Tenant         string
 	HasOrderingKey bool
 	OrderingKey    EventText
@@ -204,11 +205,12 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 		Payload:         e.Payload.Bytes(),
 	}
 	if e.HasTenant {
-		if e.TenantTypeID == 0 {
+		if e.TenantTypeID == ids.NoTenantType {
 			return nil, fmt.Errorf("encode the event %d: it has a tenant with the tenant type ID 0", e.Seq)
 		}
+		typeID := uint64(e.TenantTypeID)
 		msg.Tenant = &e.Tenant
-		msg.TenantTypeId = &e.TenantTypeID
+		msg.TenantTypeId = &typeID
 	}
 	if e.HasOrderingKey {
 		ord := e.OrderingKey.Raw()
@@ -273,7 +275,7 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 		EmittedAt:      msg.GetEmittedAtMicros(),
 		VisibleAt:      msg.GetVisibleAtMicros(),
 		HasTenant:      msg.Tenant != nil,
-		TenantTypeID:   msg.GetTenantTypeId(),
+		TenantTypeID:   ids.TenantTypeID(msg.GetTenantTypeId()),
 		Tenant:         msg.GetTenant(),
 		HasOrderingKey: msg.OrderingKey != nil,
 		OrderingKey:    NewEventText(msg.GetOrderingKey()),

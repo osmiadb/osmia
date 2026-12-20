@@ -26,7 +26,7 @@ import (
 
 // The tables and the tenants of the model test.
 var (
-	cmTables  = []uint64{10, 11}
+	cmTables  = []ids.ObjectID{10, 11}
 	cmTenants = [][]byte{nil, []byte("a"), []byte("b"), []byte("c")}
 	cmKinds   = []colpart.Kind{colpart.KindInt64, colpart.KindString, colpart.KindFloat64, colpart.KindString, colpart.KindBool, colpart.KindUint64, colpart.KindDecimal, colpart.KindBytes16}
 	// cmTargets are the target bytes of a file: 1 starts a file at each
@@ -44,7 +44,7 @@ type cmFile struct {
 
 // cmTable is a table of the model.
 type cmTable struct {
-	id     uint64
+	id     ids.ObjectID
 	schema []colpart.Column
 	// defaults holds the value of each column for a row of a file that does
 	// not hold the column.
@@ -791,7 +791,7 @@ func (r *cmRun) checkTable(snap colpart.Snapshot, t *cmTable, exact bool) error 
 	if err := compareReads("a full scan", full, got); err != nil {
 		return err
 	}
-	h := mix(uint64(r.step) ^ t.id)
+	h := mix(uint64(r.step) ^ uint64(t.id))
 	// A projection: every other column of the schema, from an offset, in
 	// reverse order. A column that a change of the table added after a file
 	// is a column that the file does not hold.

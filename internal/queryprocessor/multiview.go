@@ -852,7 +852,7 @@ func (mv *MultiView) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	var data []byte
 	err = sn.read(func(v View) error {
 		var err error
-		data, err = v.StreamEvent(logentry.StreamID(id), pos)
+		data, err = v.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
 		return err
 	})
 	return data, err
@@ -875,7 +875,7 @@ func (mv *MultiView) StreamEventAt(streamID logentry.StreamID, key []byte, pos u
 	var data []byte
 	err = sn.read(func(v View) error {
 		var err error
-		data, err = v.StreamEvent(streamID, pos)
+		data, err = v.StreamEvent(streamID, logentry.StreamPos(pos))
 		return err
 	})
 	return data, err

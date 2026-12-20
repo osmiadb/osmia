@@ -355,3 +355,36 @@ func TestReaderBlockCacheModes(t *testing.T) {
 		t.Fatalf("PeekCache after FillCache read disk: before=%d after=%d", readsAfterFill, fsys.reads())
 	}
 }
+
+func TestIterItemClampsKeyAndPreservesScratchBuffer(t *testing.T) {
+	items := []base.Item{
+		{Key: []byte("key-a0"), Kind: base.KindValue, Value: []byte("v0")},
+		{Key: []byte("key-b0"), Kind: base.KindValue, Value: []byte("v1")},
+		{Key: []byte("key-c0"), Kind: base.KindValue, Value: []byte("v2")},
+	}
+	r := mustOpen(t, write(t, items, testOptions()))
+	it := r.Iter(base.Range{Upper: base.NoUpper()})
+	t.Cleanup(func() { _ = it.Close() })
+	if !it.First() {
+		t.Fatalf("First returned false, err=%v", it.Err())
+	}
+	first := it.Item()
+	if cap(first.Key) != len(first.Key) {
+		t.Fatalf("cap(first.Key) = %d, len = %d, want equal", cap(first.Key), len(first.Key))
+	}
+	origCap := cap(it.kbuf)
+	origKey := slices.Clone(first.Key)
+	_ = append(first.Key, []byte("ZZZZZ")...)
+	if !slices.Equal(it.kbuf, origKey) || cap(it.kbuf) != origCap {
+		t.Fatalf("scratch buffer mutated or lost capacity: got %q cap %d, want %q cap %d", it.kbuf, cap(it.kbuf), origKey, origCap)
+	}
+	if !it.Next() {
+		t.Fatalf("Next returned false, err=%v", it.Err())
+	}
+	if got := string(it.Item().Key); got != "key-b0" {
+		t.Fatalf("next key = %q, want %q", got, "key-b0")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = it.Item() }); allocs != 0 {
+		t.Fatalf("it.Item() allocated %.2f times per run, want 0", allocs)
+	}
+}

@@ -161,7 +161,7 @@ func CheckRemovedKeys(commits []history.Commit, state State, layers history.Mode
 		}
 		for _, ev := range layers.Streams[sr.stream] {
 			for _, rng := range sr.ranges {
-				if ev.Pos >= rng.Start && ev.Pos < rng.End {
+				if ev.Pos >= uint64(rng.Start) && ev.Pos < uint64(rng.End) {
 					add("the state at LSN %d has stream %d event at position %d, which StreamDelete [%d, %d) at LSN %d removed", state.LSN, sr.stream, ev.Pos, rng.Start, rng.End, sr.lsn)
 					break
 				}

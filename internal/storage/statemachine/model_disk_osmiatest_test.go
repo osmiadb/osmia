@@ -118,7 +118,7 @@ func (m *UnifiedModel) Apply(lsn logentry.LSN, e logentry.Entry) error {
 			id := uint64(mu.Stream)
 			if st := m.streams[id]; st != nil {
 				for _, r := range mu.Ranges {
-					st.deleted.AddRange(r.Start, r.End)
+					st.deleted.AddRange(uint64(r.Start), uint64(r.End))
 				}
 				if mu.Drop {
 					delete(m.streams, id)
@@ -342,14 +342,14 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 			}
 			continue
 		}
-		if gotRoot.End != uint64(len(st.events)) {
+		if uint64(gotRoot.End) != uint64(len(st.events)) {
 			return fmt.Errorf("View.StreamRoot(%d).End = %d, want %d", id, gotRoot.End, len(st.events))
 		}
 		if !bytes.Equal(gotRoot.Deleted.Encode(), st.deleted.Encode()) {
 			return fmt.Errorf("View.StreamRoot(%d).Deleted encoding mismatch at LSN %d", id, snap.lsn)
 		}
-		for pos := uint64(0); pos < gotRoot.End; pos++ {
-			ev, err := v.StreamEvent(logentry.StreamID(id), pos)
+		for pos := uint64(0); pos < uint64(gotRoot.End); pos++ {
+			ev, err := v.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
 			if st.deleted.Contains(pos) {
 				if !errors.Is(err, statemachine.ErrNoEvent) {
 					return fmt.Errorf("View.StreamEvent(%d, %d) deleted = (%x, %w), want ErrNoEvent", id, pos, ev, err)
@@ -880,10 +880,10 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					logentry.TablePut{Key: streamkey.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)},
 				}})},
 				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
-					logentry.StreamAppend{Stream: 1, Position: streamEnd(1) + 5, Events: [][]byte{[]byte("bad")}},
+					logentry.StreamAppend{Stream: 1, Position: logentry.StreamPos(streamEnd(1) + 5), Events: [][]byte{[]byte("bad")}},
 				}})},
 				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
-					logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: streamEnd(1) + 1}}},
+					logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: logentry.StreamPos(streamEnd(1) + 1)}}},
 				}})},
 				{lsn + 1, reservedKindEntry(t)},
 			}
@@ -908,7 +908,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				applyEntry(logentry.Entry{
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: kvRowKey(1, fmt.Sprintf("k%02d", r.IntN(24))), Value: fmt.Appendf(nil, "v-%d", step)},
-						logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: streamEnd(sid), Events: [][]byte{
+						logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: logentry.StreamPos(streamEnd(sid)), Events: [][]byte{
 							fmt.Appendf(nil, "e-%d-%d-0", sid, step),
 							fmt.Appendf(nil, "e-%d-%d-1", sid, step),
 						}},
@@ -923,7 +923,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				sid := uint64(r.IntN(3) + 1)
 				if end := streamEnd(sid); end > 0 {
 					p := uint64(r.IntN(int(end)))
-					muts = append(muts, logentry.StreamDelete{Stream: logentry.StreamID(sid), Ranges: []logentry.StreamPosRange{{Start: p, End: p + 1}}})
+					muts = append(muts, logentry.StreamDelete{Stream: logentry.StreamID(sid), Ranges: []logentry.StreamPosRange{{Start: logentry.StreamPos(p), End: logentry.StreamPos(p + 1)}}})
 				}
 				applyEntry(logentry.Entry{Mutations: muts})
 			case 2: // Large KV value put or delete (>256B)
@@ -943,7 +943,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					evs[j] = fmt.Appendf(nil, "ev-%d-%d", step, j)
 				}
 				applyEntry(logentry.Entry{
-					Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: streamEnd(sid), Events: evs}},
+					Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: logentry.StreamPos(streamEnd(sid)), Events: evs}},
 				})
 			case 4: // Stream range delete or Drop
 				sid := uint64(r.IntN(4) + 1)
@@ -956,7 +956,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					if b > end {
 						b = end
 					}
-					applyEntry(logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: logentry.StreamID(sid), Ranges: []logentry.StreamPosRange{{Start: a, End: b}}}}})
+					applyEntry(logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: logentry.StreamID(sid), Ranges: []logentry.StreamPosRange{{Start: logentry.StreamPos(a), End: logentry.StreamPos(b)}}}}})
 				}
 			case 5: // Catalog update (Meta descriptor put or Data-Shard CatalogVersion-only)
 				if r.IntN(2) == 0 {
@@ -1030,7 +1030,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			largeGroup = append(largeGroup,
 				logentry.TablePut{Key: kvRowKey(8, "small-a"), Value: []byte(sentKVSmall)},
 				logentry.TablePut{Key: kvRowKey(8, "small-b"), Value: []byte("keep-neighbor")},
-				logentry.StreamAppend{Stream: 4, Position: streamEnd(4), Events: [][]byte{[]byte(sentStream), []byte("s4-tail")}},
+				logentry.StreamAppend{Stream: 4, Position: logentry.StreamPos(streamEnd(4)), Events: [][]byte{[]byte(sentStream), []byte("s4-tail")}},
 			)
 			applyEntry(logentry.Entry{Mutations: largeGroup})
 			checkpointAndWait(t, ex, m)

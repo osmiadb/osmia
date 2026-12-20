@@ -29,7 +29,7 @@ func openCommitLog(disk vfs.FS, dir string) (journal.Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	sl, err := cl.Shard(string(shardmap.GlobalID))
+	sl, err := cl.Shard(shardmap.GlobalID)
 	if err != nil {
 		return nil, errors.Join(err, cl.Close())
 	}

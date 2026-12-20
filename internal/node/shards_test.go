@@ -499,7 +499,7 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 		t.Fatalf("open CommitLog after close: %v", err)
 	}
 	for _, sid := range []string{string(shardmap.MetaID), string(shardmap.GlobalID), shardA, shardB} {
-		sl, err := cl.Shard(sid)
+		sl, err := cl.Shard(ids.ShardID(sid))
 		if err != nil {
 			_ = cl.Close()
 			t.Fatalf("Shard(%q): %v", sid, err)
@@ -1062,13 +1062,13 @@ func assertCatalogSyncOrder(t *testing.T, cl *commitlog.CommitLog) []logentry.LS
 				continue
 			}
 			if e.CatalogVersion > 0 {
-				if prev := dataVer[fe.ShardID]; e.CatalogVersion <= prev {
+				if prev := dataVer[string(fe.ShardID)]; e.CatalogVersion <= prev {
 					t.Errorf("data shard %q committed non-increasing catalog version %d after %d", fe.ShardID, e.CatalogVersion, prev)
 				}
 				if e.CatalogVersion > metaVer {
 					t.Errorf("data shard %q committed catalog version %d ahead of meta catalog version %d", fe.ShardID, e.CatalogVersion, metaVer)
 				}
-				dataVer[fe.ShardID] = e.CatalogVersion
+				dataVer[string(fe.ShardID)] = e.CatalogVersion
 			}
 		}
 		return nil

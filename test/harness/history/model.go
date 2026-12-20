@@ -112,7 +112,7 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 				if s == nil {
 					s = &modelStream{}
 				}
-				if n := uint64(len(s.events)); eff.Position != n {
+				if n := logentry.StreamPos(len(s.events)); eff.Position != n {
 					return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d appends to stream %d at position %d, and the stream has %d events", i, len(e.Mutations), c.LSN, eff.Stream, eff.Position, n)
 				}
 				if len(eff.Events) == 0 {
@@ -126,10 +126,10 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 			case logentry.StreamDelete:
 				s := streams[eff.Stream]
 				for _, r := range eff.Ranges {
-					if s == nil || r.End > uint64(len(s.events)) {
+					if s == nil || r.End > logentry.StreamPos(len(s.events)) {
 						return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d deletes the positions of stream %d up to %d, after the end of the stream", i, len(e.Mutations), c.LSN, eff.Stream, r.End)
 					}
-					s.deleted.AddRange(r.Start, r.End)
+					s.deleted.AddRange(uint64(r.Start), uint64(r.End))
 				}
 				if eff.Drop {
 					delete(streams, eff.Stream)

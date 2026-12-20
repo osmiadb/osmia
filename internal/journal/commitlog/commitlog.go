@@ -37,6 +37,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -108,7 +109,7 @@ type CommitLog struct {
 	failed       error
 	nextSeq      uint64
 	nextShardNum uint32
-	shardsByID   map[string]*shardState
+	shardsByID   map[ids.ShardID]*shardState
 	shardsByNum  map[uint32]*shardState
 	// handles holds the ShardLogs that Shard returned and that are not
 	// closed. Close ends their leadership.
@@ -137,7 +138,7 @@ type CommitLog struct {
 // shardState holds per-shard LSNs and synchronization state. Guarded by c.mu.
 type shardState struct {
 	num          uint32
-	id           string
+	id           ids.ShardID
 	next         logentry.LSN
 	committed    logentry.LSN
 	checkpointed logentry.LSN
@@ -164,12 +165,11 @@ type shardSpan struct {
 
 // segment describes one .wal segment file.
 type segment struct {
-	path      string
-	seq       uint64
-	start     int64
-	end       int64
-	hasFrames bool
-	shards    map[uint32]shardSpan
+	path   string
+	seq    uint64
+	start  int64
+	end    int64
+	shards map[uint32]shardSpan
 	// reader is the file of the segment open for reading, which every read
 	// of the segment shares. A copy of the segment shares it too.
 	reader *segReader
@@ -282,7 +282,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 		maxGroup:              opts.maxGroup,
 		clock:                 opts.Clock,
 		metrics:               opts.Metrics,
-		shardsByID:            make(map[string]*shardState),
+		shardsByID:            make(map[ids.ShardID]*shardState),
 		shardsByNum:           make(map[uint32]*shardState),
 		handles:               make(map[*ShardLog]struct{}),
 		persistedShards:       make(map[uint32]bool),
@@ -423,7 +423,7 @@ func (c *CommitLog) wakeWriter() {
 
 // Shard returns a *ShardLog handle for the named shard, creating its shard
 // entry if it has not been registered yet.
-func (c *CommitLog) Shard(id string) (*ShardLog, error) {
+func (c *CommitLog) Shard(id ids.ShardID) (*ShardLog, error) {
 	if id == "" {
 		return nil, errors.New("open shard log: shard ID must not be empty")
 	}
@@ -753,7 +753,7 @@ type readEntry struct {
 	data []byte
 }
 
-func dropped(shardID string, next, checkpointed logentry.LSN) error {
+func dropped(shardID ids.ShardID, next, checkpointed logentry.LSN) error {
 	return corrupted(fmt.Errorf("pass the entry of shard %q at LSN %d to the state machine: a checkpoint at LSN %d holds the entries up to it, and the state is at LSN %d", shardID, next, checkpointed, next-1))
 }
 
@@ -793,7 +793,7 @@ func (c *CommitLog) readShard(st *shardState, cur *cursor, next logentry.LSN) ([
 
 // FrameEntry is one shard entry decoded from a physical CommitLog frame.
 type FrameEntry struct {
-	ShardID string
+	ShardID ids.ShardID
 	LSN     logentry.LSN
 	Data    []byte
 }
@@ -810,7 +810,7 @@ func (c *CommitLog) ScanFrames(ctx context.Context, fn func([]FrameEntry) error)
 	for i, s := range c.segments {
 		segs[i] = segment{path: s.path, seq: s.seq, start: s.start, end: s.end, reader: s.reader}
 	}
-	shardIDs := make(map[uint32]string, len(c.shardsByNum))
+	shardIDs := make(map[uint32]ids.ShardID, len(c.shardsByNum))
 	targets := make(map[uint32]logentry.LSN, len(c.shardsByNum))
 	for num, st := range c.shardsByNum {
 		shardIDs[num] = st.id
@@ -847,7 +847,7 @@ func (c *CommitLog) ScanFrames(ctx context.Context, fn func([]FrameEntry) error)
 	return nil
 }
 
-func (c *CommitLog) readFrameBatch(seg segment, off int64, shardIDs map[uint32]string, targets map[uint32]logentry.LSN) ([][]FrameEntry, int64, error) {
+func (c *CommitLog) readFrameBatch(seg segment, off int64, shardIDs map[uint32]ids.ShardID, targets map[uint32]logentry.LSN) ([][]FrameEntry, int64, error) {
 	c.readMu.RLock()
 	defer c.readMu.RUnlock()
 
@@ -911,7 +911,7 @@ func (c *CommitLog) readFrameBatch(seg segment, off int64, shardIDs map[uint32]s
 // segments of c in LSN order from LSN 1 up to the shard's committed LSN
 // (ignoring recorded checkpoint floors so archived segment sets can be
 // replayed from the start), and calls fn for each entry.
-func (c *CommitLog) ScanShard(ctx context.Context, shardID string, fn func(logentry.LSN, []byte) error) error {
+func (c *CommitLog) ScanShard(ctx context.Context, shardID ids.ShardID, fn func(logentry.LSN, []byte) error) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -1194,7 +1194,7 @@ func (c *CommitLog) write() {
 		c.pending[0] = nil
 		c.pending = c.pending[1:]
 		seg := c.segments[len(c.segments)-1]
-		full := seg.hasFrames && seg.end >= c.segmentSize
+		full := seg.hasFrames() && seg.end >= c.segmentSize
 		newShard := false
 		for _, e := range g.entries {
 			if !c.persistedShards[e.shardNum] {
@@ -1228,7 +1228,6 @@ func (c *CommitLog) write() {
 
 		c.mu.Lock()
 		seg.end += int64(len(frame))
-		seg.hasFrames = true
 		touched := make(map[uint32]struct{}, len(g.entries))
 		for _, e := range g.entries {
 			span, ok := seg.shards[e.shardNum]
@@ -1340,7 +1339,7 @@ func (c *CommitLog) startSegment() (*segment, error) {
 		c.persistedCheckpointed[r.shardNum] = r.checkpointed
 	}
 	var dropEmpty *segment
-	if len(c.segments) >= 2 && !c.segments[0].hasFrames {
+	if len(c.segments) >= 2 && !c.segments[0].hasFrames() {
 		dropEmpty = c.segments[0]
 		c.segments = slices.Clone(c.segments[1:])
 	}

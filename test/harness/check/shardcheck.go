@@ -798,7 +798,7 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 			continue
 		}
 		if e.CatalogVersion > 0 {
-			prev := dataVer[fe.ShardID]
+			prev := dataVer[string(fe.ShardID)]
 			if e.CatalogVersion <= prev {
 				vs = append(vs, ShardViolation("SH-3", "data shard %q committed non-increasing catalog version %d after %d", fe.ShardID, e.CatalogVersion, prev))
 			}
@@ -833,7 +833,7 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 					vs = append(vs, ShardViolation("SH-3", "catalog sync entry on %q at LSN %d has unexpected mutation %T", fe.ShardID, fe.LSN, mut))
 				}
 			}
-			dataVer[fe.ShardID] = e.CatalogVersion
+			dataVer[string(fe.ShardID)] = e.CatalogVersion
 		}
 	}
 

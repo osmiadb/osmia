@@ -86,15 +86,15 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 			t.Fatal(err)
 		}
 		eventID := [16]byte{14: byte(seq >> 8), 15: byte(seq)}
-		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: eventID, Seq: seq, EmittedAt: 1, VisibleAt: 1, HasTenant: hasTenant, TenantTypeID: uint64(kt.TypeID()), Tenant: tid, Payload: logentry.NewEventBytes(payload)})
+		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: eventID, Seq: seq, EmittedAt: 1, VisibleAt: 1, HasTenant: hasTenant, TenantTypeID: kt.TypeID(), Tenant: tid, Payload: logentry.NewEventBytes(payload)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		tx.events[seq] = data
-		place := consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(seq), EnqueueSeq: seq}
-		ev := consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: seq, Size: uint32(len(data))}, Seq: seq, EmittedAt: 1, VisibleAt: 1}
-		u := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: eventID, Pos: seq, Place: place})
-		key, err := consumerkey.ConsumerUnsettledKey(id, kt, b, seq)
+		place := consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(seq), EnqueueSeq: consumerkey.EnqueueSeq(seq)}
+		ev := consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(seq), Size: uint32(len(data))}, Seq: ids.StreamSeq(seq), EmittedAt: 1, VisibleAt: 1}
+		u := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: eventID, Pos: ids.StreamPos(seq), Place: place})
+		key, err := consumerkey.ConsumerUnsettledKey(id, kt, b, ids.StreamSeq(seq))
 		put(key, err, u)
 		s := state(seq)
 		if s == 0 {
@@ -104,7 +104,7 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 		}
 		key, err = consumerkey.ConsumerActiveKey(id, kt, b, eventID)
 		put(key, err, consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev, State: s, DueAt: ids.EpochMicros(due(seq)), Place: place, DeliveredAt: 1}))
-		key, err = consumerkey.ConsumerStateDueKey(id, kt, b, s, ids.EpochMicros(due(seq)), seq)
+		key, err = consumerkey.ConsumerStateDueKey(id, kt, b, s, ids.EpochMicros(due(seq)), ids.StreamSeq(seq))
 		put(key, err, u)
 	}
 	return tx

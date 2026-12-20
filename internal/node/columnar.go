@@ -311,7 +311,7 @@ func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 	}
 	targets := make([]statemachine.SealTarget, len(tenants))
 	for i, tn := range tenants {
-		targets[i] = statemachine.SealTarget{Tenant: tn.Tenant, RowID: uint64(tn.UpTo)}
+		targets[i] = statemachine.SealTarget{Tenant: tn.Tenant, RowID: ids.RowID(tn.UpTo)}
 	}
 	p := colproj.New(def)
 	b, err := v.BuildSeal(id, typeID, targets, p.Columns(), sealFill(p))
@@ -405,7 +405,7 @@ func (n *Node) columnarMetrics() (metrics.Columnar, error) {
 		out.Parts += s.Parts
 		out.PinnedBytes += s.PinnedBytes
 		out.DeletedDataParts += s.DeletedDataParts
-		if at := s.DeletedDataOldestMicros; at > 0 && (oldest == 0 || at < oldest) {
+		if at := int64(s.DeletedDataOldestMicros); at > 0 && (oldest == 0 || at < oldest) {
 			oldest = at
 		}
 	}

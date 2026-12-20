@@ -494,7 +494,7 @@ func open(o Options) (*Node, error) {
 	case o.Journals != nil:
 	case o.InMemory:
 		c := mem.NewCluster()
-		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(string(id)) }
+		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	default:
 		c, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
 			SegmentSize: o.SegmentSize,
@@ -506,7 +506,7 @@ func open(o Options) (*Node, error) {
 			_ = pool.Close()
 			return nil, fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 		}
-		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(string(id)) }
+		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	}
 
 	shards := make([]*shardUnit, 0, len(shardIDs))

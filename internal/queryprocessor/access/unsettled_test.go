@@ -121,13 +121,13 @@ func putUnsettled(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, tn int, ba
 		}
 		pos := base + e.seq
 		tx.events[pos] = data
-		place := consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(int64(e.seq) * 10), EnqueueSeq: e.seq}
-		ev := consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(len(data))}, Seq: e.seq, EmittedAt: 100, VisibleAt: 200, OrderingKey: optionalKey(e.key)}
-		u := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: pos, Place: place})
-		key, err := consumerkey.ConsumerUnsettledKey(unsettledConsumerID, kt, e.band, e.seq)
+		place := consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(int64(e.seq) * 10), EnqueueSeq: consumerkey.EnqueueSeq(e.seq)}
+		ev := consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(len(data))}, Seq: ids.StreamSeq(e.seq), EmittedAt: 100, VisibleAt: 200, OrderingKey: optionalKey(e.key)}
+		u := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ids.StreamPos(pos), Place: place})
+		key, err := consumerkey.ConsumerUnsettledKey(unsettledConsumerID, kt, e.band, ids.StreamSeq(e.seq))
 		put(key, err, u)
 		if e.key != "" {
-			key, err := consumerkey.ConsumerUnsettledByOrdKey(unsettledConsumerID, kt, e.band, e.key, e.seq)
+			key, err := consumerkey.ConsumerUnsettledByOrdKey(unsettledConsumerID, kt, e.band, e.key, ids.StreamSeq(e.seq))
 			put(key, err, id[:])
 		}
 		if e.state == 0 {
@@ -137,7 +137,7 @@ func putUnsettled(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, tn int, ba
 		}
 		key, err = consumerkey.ConsumerActiveKey(unsettledConsumerID, kt, e.band, id)
 		put(key, err, consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev, State: e.state, DueAt: ids.EpochMicros(e.due), Place: place, DeliveredAt: 50, DeliverCount: e.seq, DeferCount: 2 * e.seq, RedriveCount: 3 * e.seq}))
-		key, err = consumerkey.ConsumerStateDueKey(unsettledConsumerID, kt, e.band, e.state, ids.EpochMicros(e.due), e.seq)
+		key, err = consumerkey.ConsumerStateDueKey(unsettledConsumerID, kt, e.band, e.state, ids.EpochMicros(e.due), ids.StreamSeq(e.seq))
 		put(key, err, u)
 	}
 }

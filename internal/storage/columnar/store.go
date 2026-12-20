@@ -114,7 +114,7 @@ type Options struct {
 
 // LivePart names a .cpart file of a table that the owner of a Store holds.
 type LivePart struct {
-	TableID uint64
+	TableID ids.ObjectID
 	Hash    [sha256.Size]byte
 }
 
@@ -159,7 +159,7 @@ type Store struct {
 // part and the Row ID of their first rows. Install replaces the slices, so a
 // Snapshot shares them.
 type tableParts struct {
-	id    uint64
+	id    ids.ObjectID
 	parts []*part
 	views []colpart.PartView
 }
@@ -200,7 +200,7 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 	if err != nil {
 		return nil, s.closeAll(s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: %w", dir, err))))
 	}
-	want := map[[sha256.Size]byte]uint64{}
+	want := map[[sha256.Size]byte]ids.ObjectID{}
 	for _, lp := range live {
 		if t, ok := want[lp.Hash]; ok && t != lp.TableID {
 			return nil, s.closeAll(fmt.Errorf("open the columnar store in %s: the file %s is named for the tables %d and %d", dir, fileName(lp.Hash), t, lp.TableID))
@@ -351,8 +351,8 @@ func (s *Store) check() error {
 }
 
 // addLive adds p to the files of the table id. The caller holds mu.
-func (s *Store) addLive(id uint64, p *part) {
-	i, ok := slices.BinarySearchFunc(s.tables, id, func(t *tableParts, id uint64) int { return cmp.Compare(t.id, id) })
+func (s *Store) addLive(id ids.ObjectID, p *part) {
+	i, ok := slices.BinarySearchFunc(s.tables, id, func(t *tableParts, id ids.ObjectID) int { return cmp.Compare(t.id, id) })
 	if !ok {
 		s.tables = slices.Insert(s.tables, i, &tableParts{id: id})
 	}
@@ -382,8 +382,8 @@ func viewsOf(parts []*part) []colpart.PartView {
 }
 
 // table returns the files of the table id, or nil. The caller holds mu.
-func (s *Store) table(id uint64) *tableParts {
-	i, ok := slices.BinarySearchFunc(s.tables, id, func(t *tableParts, id uint64) int { return cmp.Compare(t.id, id) })
+func (s *Store) table(id ids.ObjectID) *tableParts {
+	i, ok := slices.BinarySearchFunc(s.tables, id, func(t *tableParts, id ids.ObjectID) int { return cmp.Compare(t.id, id) })
 	if !ok {
 		return nil
 	}
@@ -394,7 +394,7 @@ func (s *Store) table(id uint64) *tableParts {
 // hash of info, syncs the directory, and pins the file for the build. When
 // the Store has a file with that hash, the bytes are the same, and it
 // removes tmp and pins that file.
-func (s *Store) commitFile(tmp string, table uint64, info *PartInfo) error {
+func (s *Store) commitFile(tmp string, table ids.ObjectID, info *PartInfo) error {
 	name := filepath.Join(s.dir, fileName(info.Hash))
 	s.mu.Lock()
 	if err := s.check(); err != nil {
@@ -477,7 +477,7 @@ func (s *Store) remove(p *part) error {
 // either has all of the change or none of it. It consumes the pin of the
 // build on each file of add. A retired file stays on the disk until no
 // Snapshot pins it.
-func (s *Store) Install(tableID uint64, add, retire [][sha256.Size]byte) error {
+func (s *Store) Install(tableID ids.ObjectID, add, retire [][sha256.Size]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -590,7 +590,7 @@ type snapshot struct {
 
 // TableProjection returns the files of the table tableID.
 func (sn *snapshot) TableProjection(tableID ids.ObjectID) colpart.TableProjection {
-	i, ok := slices.BinarySearchFunc(sn.tables, uint64(tableID), func(t tableParts, id uint64) int { return cmp.Compare(t.id, id) })
+	i, ok := slices.BinarySearchFunc(sn.tables, tableID, func(t tableParts, id ids.ObjectID) int { return cmp.Compare(t.id, id) })
 	if !ok {
 		return projection(nil)
 	}
@@ -638,7 +638,7 @@ func (s *Store) Close() error {
 // row. The rows come in increasing order of their tenant part and their Row
 // ID. BuildSeal returns the files that it wrote, each pinned until Install
 // or Discard. It installs nothing.
-func (s *Store) BuildSeal(tableID uint64, cols []colpart.Column, next func(r *colpart.Row) (bool, error)) ([]PartInfo, error) {
+func (s *Store) BuildSeal(tableID ids.ObjectID, cols []colpart.Column, next func(r *colpart.Row) (bool, error)) ([]PartInfo, error) {
 	s.mu.Lock()
 	err := s.check()
 	s.mu.Unlock()
@@ -686,7 +686,7 @@ func (s *Store) BuildSeal(tableID uint64, cols []colpart.Column, next func(r *co
 // BuildRewrite returns the files that it wrote, none when it kept no row,
 // each pinned until Install or Discard. It installs nothing, and retires
 // nothing.
-func (s *Store) BuildRewrite(tableID uint64, cols []colpart.Column, olds [][sha256.Size]byte, keep func(r *colpart.Row, present []bool) (bool, error), extra func(r *colpart.Row) (bool, error)) ([]PartInfo, error) {
+func (s *Store) BuildRewrite(tableID ids.ObjectID, cols []colpart.Column, olds [][sha256.Size]byte, keep func(r *colpart.Row, present []bool) (bool, error), extra func(r *colpart.Row) (bool, error)) ([]PartInfo, error) {
 	var srcs []*rewriteSource
 	s.mu.Lock()
 	err := s.check()

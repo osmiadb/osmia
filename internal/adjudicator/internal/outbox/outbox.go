@@ -564,7 +564,7 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 	case !src.HasTenant() && !fits(sender.Bytes, size, lim.Global):
 		return kvstage.Fault[commitrequest.AssignedEmit](outboxQuotaError(reasons.BufferFull, dberr.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Global)))
 	}
-	pos := outboxkey.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: uint64(d.next), EmitOrdinal: d.ordinal}
+	pos := outboxkey.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: d.next, EmitOrdinal: d.ordinal}
 	if d.ordinal == ^uint32(0) {
 		return kvstage.Fault[commitrequest.AssignedEmit](errors.New("the entry has more events of EMIT ASYNC INTO than an order of an emit holds"))
 	}
@@ -796,7 +796,7 @@ func (d *Decider) obRetire(dst keyspace.Tenant, ids [][16]byte) error {
 func (d *Decider) obFlushRetire() error {
 	for _, part := range d.retireOrder {
 		rt := d.retire[part]
-		key, err := outboxkey.OutboxPendingRetireKey(rt.dst, uint64(d.next))
+		key, err := outboxkey.OutboxPendingRetireKey(rt.dst, d.next)
 		if err != nil {
 			return err
 		}
@@ -854,7 +854,7 @@ func (d *Decider) Deliver(op commitrequest.OutboxDeliver) kvstage.Step[struct{}]
 			dup[i] = true
 		}
 		if !ok || !found {
-			for back := uint64(0); back <= commitrequest.OutboxRetiredHours && back <= hour; back++ {
+			for back := outboxkey.HourBucket(0); back <= commitrequest.OutboxRetiredHours && back <= hour; back++ {
 				rkey, rerr := outboxkey.RetiredDedupKey(hour-back, dst, e.Event.EventID)
 				rval, rab, rok := kvstage.Gather(&g, d.obLookup(rkey, rerr))
 				if !rok && rab.IsFault() {
@@ -892,7 +892,7 @@ func (d *Decider) Deliver(op commitrequest.OutboxDeliver) kvstage.Step[struct{}]
 			}
 		}
 	}
-	if _, ab, ok := kvstage.Gather(&g, d.oldRetired(dst, hour, op.Events, dup, committed)); !ok && ab.IsFault() {
+	if _, ab, ok := kvstage.Gather(&g, d.oldRetired(dst, uint64(hour), op.Events, dup, committed)); !ok && ab.IsFault() {
 		return ab.Into[struct{}]()
 	}
 	if _, ab, ok := g.Done().Unwrap(); !ok {
@@ -1106,7 +1106,7 @@ func (d *Decider) RetireDedup(op commitrequest.OutboxRetireDedup) kvstage.Step[s
 
 // ClearPendingRetire deletes the pending-retire key named by c if present.
 func (d *Decider) ClearPendingRetire(c commitrequest.OutboxClearPendingRetire) kvstage.Step[struct{}] {
-	key, err := outboxkey.OutboxPendingRetireKey(c.Dst, c.AckLSN)
+	key, err := outboxkey.OutboxPendingRetireKey(c.Dst, logentry.LSN(c.AckLSN))
 	val, ab, ok := d.obLookup(key, err).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
@@ -1324,7 +1324,7 @@ func (d *Decider) Sweep() kvstage.Step[struct{}] {
 	}
 	left := MaxSweepRanges
 	if now >= commitrequest.OutboxRetiredHours {
-		end := outboxkey.RetiredDedupGroupSpan(now - commitrequest.OutboxRetiredHours + 1).Start
+		end := outboxkey.RetiredDedupGroupSpan(uint64(now - commitrequest.OutboxRetiredHours + 1)).Start
 		old := keyspace.Span{Start: keys.RetiredDedup.Tag(), End: end}
 		first, _, step := d.obScan(old, 1)
 		if _, ab, ok := step.Unwrap(); !ok {
@@ -1339,7 +1339,7 @@ func (d *Decider) Sweep() kvstage.Step[struct{}] {
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	var partial []uint64
+	var partial []outboxkey.HourBucket
 	for _, kv := range refs {
 		k, err := outboxkey.DecodeOutboxShardMetaKey(kv.Key)
 		if err != nil {
@@ -1357,7 +1357,7 @@ func (d *Decider) Sweep() kvstage.Step[struct{}] {
 			d.more = true
 			return kvstage.Ready(struct{}{})
 		case n == 0:
-			d.stage.TruncateRange(outboxkey.OutboxPayloadGroupSpan(k.Hour))
+			d.stage.TruncateRange(outboxkey.OutboxPayloadGroupSpan(uint64(k.Hour)))
 			d.stage.Del(kv.Key)
 			left--
 		case k.Hour+commitrequest.OutboxPartialSweepHours <= now:
@@ -1378,7 +1378,7 @@ func (d *Decider) Sweep() kvstage.Step[struct{}] {
 }
 
 // sweepPartial deletes up to left dead payload ranges inside hour.
-func (d *Decider) sweepPartial(hour uint64, left int) kvstage.Step[int] {
+func (d *Decider) sweepPartial(hour outboxkey.HourBucket, left int) kvstage.Step[int] {
 	if hour >= math.MaxInt64/outboxkey.MicrosPerHour {
 		return kvstage.Ready(left)
 	}
@@ -1427,7 +1427,7 @@ func (d *Decider) sweepPartial(hour uint64, left int) kvstage.Step[int] {
 		return ab.Into[int]()
 	}
 	slices.SortFunc(live, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
-	bucket := outboxkey.OutboxPayloadGroupSpan(hour)
+	bucket := outboxkey.OutboxPayloadGroupSpan(uint64(hour))
 	from := bucket.Start
 	for _, l := range append(live, keyspace.Span{Start: bucket.End, End: bucket.End}) {
 		if left == 0 {

@@ -812,9 +812,9 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			if ev.HasTenant {
 				// The checks name a tenant by its tenant ref, as the
 				// requests do.
-				ev.Tenant = sqlmodel.TenantRef(ev.TenantTypeID, ev.Tenant)
+				ev.Tenant = sqlmodel.TenantRef(uint64(ev.TenantTypeID), ev.Tenant)
 			}
-			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: a.Position + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
+			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: uint64(a.Position) + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
 			appended = append(appended, ce)
 			sc.at[eventPlace{shard: shard, stream: a.Stream, pos: ce.pos}] = ce
 		}
@@ -856,7 +856,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 					if ce.stream != m.Stream {
 						continue
 					}
-					if m.Drop || slices.ContainsFunc(m.Ranges, func(r logentry.StreamPosRange) bool { return r.Start <= ce.pos && ce.pos < r.End }) {
+					if m.Drop || slices.ContainsFunc(m.Ranges, func(r logentry.StreamPosRange) bool { return uint64(r.Start) <= ce.pos && ce.pos < uint64(r.End) }) {
 						env.Findings.AddViolation("TX-2", "the committed entry at LSN %d deletes the event %s at position %d of stream %d of the Stream layer of the shard %q, and the index holds its key %x", lsn, ce.tag(), ce.pos, ce.stream, shard, key)
 					}
 				}
@@ -926,12 +926,12 @@ func (sc *Checker) putEventKey(env Env, lsn logentry.LSN, i int, shard ids.Shard
 	if old := sc.held[shard][string(m.Key)]; old != nil {
 		sc.release(old, string(m.Key), lsn, i, touched)
 	}
-	ce := sc.at[eventPlace{shard: shard, stream: logentry.StreamID(stream), pos: v.Pos}]
+	ce := sc.at[eventPlace{shard: shard, stream: logentry.StreamID(stream), pos: uint64(v.Pos)}]
 	switch {
 	case ce == nil:
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes the key %x of the index by sequence number, which names the position %d of stream %d of the shard %q, where no entry appended an event", lsn, m.Key, v.Pos, stream, shard)
 		return nil
-	case ce.event.Seq != seq:
+	case ce.event.Seq != uint64(seq):
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes the key of the index by sequence number of the sequence number %d, which names the event %s with the sequence number %d", lsn, seq, ce.tag(), ce.event.Seq)
 	}
 	if ce.heldAt != 0 {

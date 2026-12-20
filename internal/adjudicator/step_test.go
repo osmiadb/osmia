@@ -184,8 +184,8 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			tn := testStepTenant(i)
 			stats := consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}}
 			store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(stats)
-			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, ids.EpochMicrosOf(t0.Add(time.Second)), uint64(i+1)))
-			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: stepEventID(byte(i + 1)), Pos: uint64(i)})
+			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, ids.EpochMicrosOf(t0.Add(time.Second)), ids.StreamSeq(i+1)))
+			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: stepEventID(byte(i + 1)), Pos: ids.StreamPos(i)})
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
@@ -218,7 +218,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			st := consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{PendingCount: 1}}
 			store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(st)
 			pkey := stepMust(consumerkey.ConsumerPendingKey(cid, tn, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicrosOf(t0)}, stepEventID(byte(i+1))))
-			store.data[string(pkey)] = consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: uint64(i), Size: 4}, Seq: uint64(i + 1)}})
+			store.data[string(pkey)] = consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, Seq: ids.StreamSeq(i + 1)}})
 			tenants[i] = stepTenant{part: string(part), tenant: tn, stats: st}
 		}
 		c := newStepCache(set)
@@ -250,7 +250,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			st := consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{PendingCount: 1}}
 			store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(st)
 			pkey := stepMust(consumerkey.ConsumerPendingKey(cid, tn, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicrosOf(t0)}, stepEventID(byte(i+1))))
-			store.data[string(pkey)] = consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: uint64(i), Size: 4}, Seq: uint64(i + 1)}})
+			store.data[string(pkey)] = consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, Seq: ids.StreamSeq(i + 1)}})
 			visits[i] = visit{part: string(part), st: &schedTenant{part: string(part), lag: true}}
 		}
 		c := newStepCache(set)
@@ -286,7 +286,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			st := consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}}
 			store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(st)
 			inf := consumerkey.ConsumerInflight{
-				Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: uint64(i), Size: 4}, Seq: uint64(i + 1)},
+				Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, Seq: ids.StreamSeq(i + 1)},
 				State: consumerkey.StateDelivering, DueAt: due, DeliverCount: 1,
 			}
 			store.data[string(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, id)))] = consumerkey.EncodeConsumerInflight(inf)
@@ -322,11 +322,11 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		for i := range batchN {
 			id := stepEventID(byte(i + 1))
 			d := consumerkey.ConsumerDeadLetter{
-				Event:  consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: uint64(i), Size: 4}, Seq: uint64(i + 1)},
+				Event:  consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, Seq: ids.StreamSeq(i + 1)},
 				Reason: consumerkey.DeadLetterTerm,
 			}
 			store.data[string(stepMust(consumerkey.ConsumerDLQKey(cid, tn, deadAt, id)))] = consumerkey.EncodeConsumerDeadLetter(d)
-			store.data[string(stepMust(consumerkey.ConsumerHeldPosKey(cid, tn, consumerkey.HeldByDLQ, uint64(i))))] = consumerkey.EncodeConsumerHeldCount(1)
+			store.data[string(stepMust(consumerkey.ConsumerHeldPosKey(cid, tn, consumerkey.HeldByDLQ, ids.StreamPos(i))))] = consumerkey.EncodeConsumerHeldCount(1)
 			items[i] = commitrequest.DeadLetter{DeadLetteredAt: deadAt, EventID: id}
 		}
 		c := newStepCache(set)
@@ -399,10 +399,10 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		due := ids.EpochMicrosOf(t0.Add(time.Second))
 		for i := range batchN {
 			id := stepEventID(byte(i + 1))
-			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, due, uint64(i+1)))
-			store2.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: uint64(i)})
+			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, due, ids.StreamSeq(i+1)))
+			store2.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ids.StreamPos(i)})
 			inf := consumerkey.ConsumerInflight{
-				Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: uint64(i), Size: 4}, Seq: uint64(i + 1)},
+				Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, Seq: ids.StreamSeq(i + 1)},
 				State: consumerkey.StateDelivering, DueAt: due, DeliverCount: 1,
 			}
 			store2.data[string(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, id)))] = consumerkey.EncodeConsumerInflight(inf)
@@ -444,9 +444,9 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		store.data[string(stepMust(streamkey.StreamTenantStatsKey(sid, tn)))] = streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: batchN})
 		for i := range batchN {
 			seq := uint64(i + 1)
-			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, at, seq))
+			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, at, ids.StreamSeq(seq)))
 			vv := streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
-				StreamEventRef: streamkey.StreamEventRef{Pos: uint64(i), Size: 4}, EmittedAt: at, EventID: stepEventID(byte(seq)),
+				StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, EmittedAt: at, EventID: stepEventID(byte(seq)),
 			})
 			store.data[string(vk)] = vv
 		}
@@ -522,7 +522,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		for i := range batchN {
 			events[i] = commitrequest.OutboxDeliverEvent{
 				OriginShardID: "sender-1",
-				Pos:           outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: uint64(i + 1)},
+				Pos:           outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: logentry.LSN(i + 1)},
 				Event: logentry.StreamEvent{
 					EventID: stepEventID(byte(i + 1)), EmittedAt: int64(emitAt),
 					HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02", Payload: logentry.NewEventBytes([]byte("p")),
@@ -559,10 +559,10 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		store.data[string(stepMust(outboxkey.OutboxSenderStatsKey(src)))] = outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{Count: batchN, Bytes: batchN * 10})
 		store.data[string(outboxkey.OutboxShardStatsKey())] = outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{Count: batchN, Bytes: batchN * 10})
 		store.data[string(stepMust(outboxkey.OutboxSenderHourKey(src, hour)))] = outboxkey.EncodeOutboxCount(batchN)
-		store.data[string(outboxkey.OutboxHourRefKey(hour))] = outboxkey.EncodeOutboxCount(batchN)
+		store.data[string(outboxkey.OutboxHourRefKey(outboxkey.HourBucket(hour)))] = outboxkey.EncodeOutboxCount(batchN)
 		evs := make([]commitrequest.OutboxAckEvent, batchN)
 		for i := range batchN {
-			pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: uint64(i + 1)}
+			pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: logentry.LSN(i + 1)}
 			id := stepEventID(byte(i + 1))
 			store.data[string(stepMust(outboxkey.OutboxEntryKey(grp, pos)))] = outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{
 				EmitHour: hour, EmittedAtMicros: ids.EpochMicrosOf(t0), EventID: id, RetainedSize: 10,
@@ -609,9 +609,9 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		entries := make([]commitrequest.KeyValue, batchN)
 		for i := range batchN {
 			seq := uint64(i + 1)
-			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, at, seq))
+			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, at, ids.StreamSeq(seq)))
 			vv := streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
-				StreamEventRef: streamkey.StreamEventRef{Pos: uint64(i), Size: 4}, EmittedAt: at, EventID: stepEventID(byte(seq)),
+				StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, EmittedAt: at, EventID: stepEventID(byte(seq)),
 			})
 			entries[i] = commitrequest.KeyValue{Key: vk, Value: vv}
 		}
@@ -640,13 +640,13 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		oldest := ids.EpochMicros(int64(hour) * outboxkey.MicrosPerHour)
 		nowHour := hour + commitrequest.OutboxPartialSweepHours
 		nowTime := time.UnixMicro(int64(nowHour) * outboxkey.MicrosPerHour).UTC()
-		store.data[string(outboxkey.OutboxHourRefKey(hour))] = outboxkey.EncodeOutboxCount(batchN)
+		store.data[string(outboxkey.OutboxHourRefKey(outboxkey.HourBucket(hour)))] = outboxkey.EncodeOutboxCount(batchN)
 		for i := range batchN {
 			grp := outboxkey.OutboxGroup{Src: testStepTenant(i), Dst: testStepTenant(100), Target: 80}
 			store.data[string(stepMust(outboxkey.OutboxGroupAgeKey(oldest, grp)))] = nil
-			pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: uint64(i + 1)}
+			pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: logentry.LSN(i + 1)}
 			store.data[string(stepMust(outboxkey.OutboxEntryKey(grp, pos)))] = outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{
-				EmitHour: hour, EmittedAtMicros: oldest, EventID: stepEventID(byte(i + 1)), RetainedSize: 10,
+				EmitHour: outboxkey.HourBucket(hour), EmittedAtMicros: oldest, EventID: stepEventID(byte(i + 1)), RetainedSize: 10,
 			})
 		}
 		c := newStepCache(newTestSet())
@@ -780,8 +780,8 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		})
 		for i := range 2 {
 			id := stepEventID(byte(i + 1))
-			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, due, uint64(i+1)))
-			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: uint64(i)})
+			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, due, ids.StreamSeq(i+1)))
+			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ids.StreamPos(i)})
 		}
 		store.data[string(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, stepEventID(1))))] = corrupt
 		c := newStepCache(set)

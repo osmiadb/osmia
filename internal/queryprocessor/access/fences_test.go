@@ -100,7 +100,7 @@ func everyTenantStream(t *testing.T, kts ...keyspace.Tenant) (*streamMemTxn, cat
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(bySeq)] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(e.Size())}, EmittedAt: 100, VisibleAt: 100})
+		tx.keys[string(bySeq)] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(e.Size())}, EmittedAt: 100, VisibleAt: 100})
 	}
 	return tx, testRef()
 }

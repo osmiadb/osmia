@@ -18,7 +18,7 @@ import (
 func TestAStreamDeleteKeepsItsFieldsThroughTheEncoding(t *testing.T) {
 	for _, d := range []logentry.StreamDelete{
 		{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}},
-		{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 3, End: 5}, {Start: 6, End: 9}, {Start: 1 << 40, End: ^uint64(0)}}},
+		{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 3, End: 5}, {Start: 6, End: 9}, {Start: 1 << 40, End: ^logentry.StreamPos(0)}}},
 		{Stream: 8, Drop: true},
 		{Stream: 8, Drop: true, Ranges: []logentry.StreamPosRange{{Start: 2, End: 4}}},
 	} {
@@ -57,7 +57,7 @@ func TestTheEncodingRefusesAStreamDeleteThatNoBuildCanApply(t *testing.T) {
 		}
 		msg := &internalv1.StreamDelete{StreamId: uint64(c.d.Stream), Drop: c.d.Drop}
 		for _, r := range c.d.Ranges {
-			msg.Ranges = append(msg.Ranges, &internalv1.StreamPositionRange{Start: r.Start, End: r.End})
+			msg.Ranges = append(msg.Ranges, &internalv1.StreamPositionRange{Start: uint64(r.Start), End: uint64(r.End)})
 		}
 		data := marshal(t, &internalv1.Entry{LeaderTime: timestamppb.New(t0), Effects: []*internalv1.Effect{{Kind: &internalv1.Effect_StreamDelete{StreamDelete: msg}}}})
 		if _, err := logentry.DecodeEntry(5, data); err == nil || !strings.Contains(err.Error(), c.want) {

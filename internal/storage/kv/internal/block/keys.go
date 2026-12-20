@@ -27,13 +27,15 @@ func head(suffix []byte) [headSize]byte {
 	return h
 }
 
-// suffixAt returns the suffix of the key i.
+// suffixAt returns the suffix of the key i, clamped so appending cannot
+// overwrite the next suffix.
 func (c *keyColumn) suffixAt(i int) []byte {
 	start := uint32(0)
 	if i > 0 {
 		start = binary.LittleEndian.Uint32(c.ends[4*(i-1):])
 	}
-	return c.suffix[start:binary.LittleEndian.Uint32(c.ends[4*i:])]
+	end := binary.LittleEndian.Uint32(c.ends[4*i:])
+	return c.suffix[start:end:end]
 }
 
 // appendKey appends the key i to dst.
@@ -157,7 +159,8 @@ func (k *keyBuffer) at(i int) []byte {
 	if i > 0 {
 		start = k.ends[i-1]
 	}
-	return k.keys[start:k.ends[i]]
+	end := k.ends[i]
+	return k.keys[start:end:end]
 }
 
 // add adds key, which must be after the last key. It reports false when it

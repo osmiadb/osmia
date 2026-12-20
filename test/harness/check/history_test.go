@@ -23,7 +23,7 @@ func invoke(t *testing.T, index, op, worker int, e logentry.Entry) history.Event
 		case logentry.TableDelete:
 			mutations = append(mutations, history.EffectRecord{Delete: &history.DeleteRecord{Key: string(eff.Key)}})
 		case logentry.StreamAppend:
-			a := &history.AppendRecord{Stream: eff.Stream, Position: eff.Position}
+			a := &history.AppendRecord{Stream: eff.Stream, Position: uint64(eff.Position)}
 			for _, ev := range eff.Events {
 				a.Events = append(a.Events, string(ev))
 			}

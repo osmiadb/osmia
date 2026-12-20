@@ -107,7 +107,7 @@ func FuzzDecodeTenant(f *testing.F) {
 		}
 		{
 			var at ids.EpochMicros
-			var seq uint64
+			var seq ids.StreamSeq
 			var err error
 			fuzzcheck.Alloc(t, n, func() { at, seq, err = keyenc.DecodeTimeSeq(data, "of the test") })
 			if err == nil {

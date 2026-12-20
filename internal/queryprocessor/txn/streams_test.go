@@ -257,8 +257,8 @@ type eventSnapshot struct {
 	events map[logentry.StreamID]map[uint64][]byte
 }
 
-func (s eventSnapshot) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
-	if e, ok := s.events[id][pos]; ok {
+func (s eventSnapshot) StreamEvent(id logentry.StreamID, pos logentry.StreamPos) ([]byte, error) {
+	if e, ok := s.events[id][uint64(pos)]; ok {
 		return e, nil
 	}
 	return nil, fmt.Errorf("no event at position %d of stream %d", pos, id)

@@ -494,7 +494,7 @@ func (m *unifiedAdjModel) recordDeliveries(cid uint64, ds []commitrequest.Delive
 			deliverCount: d.DeliverCount,
 			deadline:     int64(ids.DurationMicros(m.clk.now.UnixMicro()) + d.AckWaitMicros),
 			token:        r.Token.Raw(),
-			seekEpoch:    r.SeekEpoch,
+			seekEpoch:    uint64(r.SeekEpoch),
 			receipt:      d.Receipt,
 		}
 	}
@@ -1145,7 +1145,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
 						Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant,
-						EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleAck,
+						EventID: d.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck,
 					}},
 					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
@@ -1286,7 +1286,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
 				Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
-				EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
+				EventID: d.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 				Action: commitrequest.SettleNak, Delay: opt.Some[ids.DurationMicros](2_000_000),
 			}},
 			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
@@ -1375,7 +1375,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
 						Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
-						EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleAck,
+						EventID: d.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck,
 					}},
 					BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
 				})
@@ -1451,7 +1451,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			r, _ := streamkey.DecodeReceipt(d.Receipt)
 			ackOps = append(ackOps, commitrequest.ConsumerSettle{
 				Stream: sid, Consumer: c.ID, Tenant: d.Tenant,
-				EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleAck,
+				EventID: d.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck,
 			})
 			delete(m.consumers[uint64(c.ID)].inflight, d.EventID)
 			acked[d.EventID] = true

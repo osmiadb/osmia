@@ -81,7 +81,7 @@ type ScheduleState struct {
 	// number of the last one. They are zero when HasLastAutoTick is false.
 	HasLastAutoTick bool
 	LastAutoTickID  [16]byte
-	LastAutoTickSeq uint64
+	LastAutoTickSeq ids.StreamSeq
 }
 
 // EncodeScheduleState returns the value of the key of the kind
@@ -94,7 +94,7 @@ func EncodeScheduleState(s ScheduleState) []byte {
 	v = binary.BigEndian.AppendUint64(v, s.SkippedStillRunningCount)
 	v = append(v, byte(s.LastSkipReason), byte(s.BlockedReason), flagByte(s.HasLastAutoTick))
 	v = append(v, s.LastAutoTickID[:]...)
-	return binary.BigEndian.AppendUint64(v, s.LastAutoTickSeq)
+	return binary.BigEndian.AppendUint64(v, uint64(s.LastAutoTickSeq))
 }
 
 func flagByte(b bool) byte {
@@ -115,7 +115,7 @@ func DecodeScheduleState(value []byte) (ScheduleState, error) {
 		SkippedStillRunningCount: binary.BigEndian.Uint64(value[17:]),
 		LastSkipReason:           ScheduleSkipReason(value[25]),
 		BlockedReason:            ScheduleBlockedReason(value[26]),
-		LastAutoTickSeq:          binary.BigEndian.Uint64(value[44:]),
+		LastAutoTickSeq:          ids.StreamSeq(binary.BigEndian.Uint64(value[44:])),
 	}
 	copy(s.LastAutoTickID[:], value[28:44])
 	var err error

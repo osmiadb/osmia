@@ -91,7 +91,7 @@ func (r *run) onShard(v ShardView, env *bind.Env) (*run, *bind.Env) {
 	acct := v.Account.Statement()
 	sr := &run{statement: newStatement(v.Txn, acct, r.lead, nil), acct: acct}
 	sr.fences.excluding, sr.fences.acct = r.fences.excluding, acct
-	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr, Inserts: queryOnly{}}
+	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr}
 }
 
 // plain reports whether x reads the row alone: it runs no subquery, follows no

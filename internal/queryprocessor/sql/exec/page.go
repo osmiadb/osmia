@@ -17,13 +17,13 @@ import (
 )
 
 // ExecutePage runs the plan p with optional pagination parameters page.
-// When page.Size == 0, behavior matches Execute. inserts must not be nil.
-func ExecutePage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest, inserts *LastInserts) (Result, error) {
+// When page.Size == 0, behavior matches Execute.
+func ExecutePage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest) (Result, error) {
 	if page.Size == 0 {
-		return Execute(tx, acct, p, params, lead, inserts)
+		return Execute(tx, acct, p, params, lead)
 	}
-	r, env := newRun(tx, tx, inserts, acct, p, params, lead)
-	w := &writeRun{run: r, tx: tx, inserts: inserts}
+	r, env := newRun(tx, tx, acct, p, params, lead)
+	w := &writeRun{run: r, tx: tx}
 	res, err := w.executePage(p, env, page)
 	if cerr := r.closeCursors(); cerr != nil {
 		return Result{}, errors.Join(err, cerr)
@@ -65,7 +65,7 @@ func (r *writeRun) executePage(p plan.Plan, env *bind.Env, page PageRequest) (Re
 // the result. A query does not commit, so it records no use of a
 // definition.
 func StreamPage(tx ReadContext, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest, out Rows) (PageTokens, error) {
-	r, env := newRun(tx, queryOnly{}, queryOnly{}, acct, p, params, lead)
+	r, env := newRun(tx, queryOnly{}, acct, p, params, lead)
 	tokens, err := r.query(p, env, page, out)
 	return tokens, errors.Join(err, r.closeCursors())
 }

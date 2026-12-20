@@ -304,12 +304,11 @@ func TestAQueryThatCanDifferInTheTwoWaysIsNoSemiJoin(t *testing.T) {
 			wantReason(t, q, err, reasons.DivisionByZero)
 		}
 	}
-	// The transaction added no row to marks, so last_insert_value fails on
-	// each row that the statement evaluates it on.
+	// Division by zero fails on each row that the statement evaluates it on.
 	for _, few := range []string{"", "o.flag = 1 AND "} {
-		q := fmt.Sprintf("SELECT o.id FROM o WHERE %sEXISTS (SELECT last_insert_value(marks.id) FROM iv WHERE iv.y = o.x) ORDER BY o.id", few)
+		q := fmt.Sprintf("SELECT o.id FROM o WHERE %sEXISTS (SELECT 1 / 0 FROM iv WHERE iv.y = o.x) ORDER BY o.id", few)
 		err := l.Query(t.Context(), tenant.Key{}, q, nil, &queryRows{})
-		wantReason(t, q, err, reasons.InvalidRequest)
+		wantReason(t, q, err, reasons.DivisionByZero)
 	}
 }
 

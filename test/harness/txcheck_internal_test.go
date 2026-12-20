@@ -1444,6 +1444,7 @@ const (
 	skEmit
 	skInteractive
 	skAllSkipped
+	skNumbersAllSkipped
 	skLen
 )
 
@@ -1481,7 +1482,11 @@ func skipRequests() []workload.TxOp {
 		// The row 1 breaks the CHECK constraint after it took its number.
 		skNumbers: batch("ta",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4), ($p5, $p6) ON ROW ERROR SKIP RETURNING id, n", i(1), s("n"), i(-1), s("n"), i(2), s("n")),
-			step("INSERT INTO ac (p, k, w) VALUES (last_insert_value(ap.id), $p1, $p2)", i(1), s("n")),
+			history.Step{
+				SQL:        "INSERT INTO ac (p, k, w) SELECT u.id, $p1, $p2 FROM unnest($p3) AS u(id INT64)",
+				Params:     []history.Value{i(1), s("n"), history.OmittedValue()},
+				StepParams: map[string]history.StepRef{"p3": history.RowSetColumnsRef(0, "id")},
+			},
 			workload.MarkerStepIn("ta", 4)),
 		skUpsert: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON CONFLICT (id) DO NOTHING RETURNING id", i(1), null, i(5), s("d"), i(6), null, i(5), s("d")), workload.MarkerStep(5)),
 		skTwice: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON CONFLICT (id) DO UPDATE SET c = excluded.c, w = excluded.w ON ROW ERROR SKIP RETURNING id, c",
@@ -1500,6 +1505,15 @@ func skipRequests() []workload.TxOp {
 		}},
 		// Each input row has the key of a row.
 		skAllSkipped: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON ROW ERROR SKIP", i(1), null, i(1), s("h"), i(2), null, i(1), s("h")), workload.MarkerStep(10)),
+		// Both rows break CHECK after numbering, so step_params binds an empty array.
+		skNumbersAllSkipped: batch("ta",
+			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4) ON ROW ERROR SKIP RETURNING id, n", i(-1), s("n"), i(-2), s("n")),
+			history.Step{
+				SQL:        "INSERT INTO ac (p, k, w) SELECT u.id, $p1, $p2 FROM unnest($p3) AS u(id INT64)",
+				Params:     []history.Value{i(1), s("n"), history.OmittedValue()},
+				StepParams: map[string]history.StepRef{"p3": history.RowSetColumnsRef(0, "id")},
+			},
+			workload.MarkerStepIn("ta", 11)),
 	}
 }
 
@@ -1519,10 +1533,46 @@ func skipScript(t *testing.T) ([]history.Op, []history.Commit, history.Model) {
 // fail, and returns the input rows of the rows of RETURNING.
 func TestTheChecksFindNoViolationInTheSkipScript(t *testing.T) {
 	ops, commits, state := skipScript(t)
-	for _, k := range []int{skSkipParents, skChildren, skNumbers, skTwice, skKey, skDryRun, skEmit, skInteractive, skAllSkipped} {
+	for _, k := range []int{skSkipParents, skChildren, skNumbers, skTwice, skKey, skDryRun, skEmit, skInteractive, skAllSkipped, skNumbersAllSkipped} {
 		if len(ops[k].Response.Results[0].RowErrors) == 0 {
 			t.Errorf("operation %d of the skip script skipped no row: %+v", k, ops[k].Response.Results[0])
 		}
+	}
+	numRows := ops[skNumbers].Response.Results[0].Rows
+	if len(numRows) != 2 || numRows[0][0].Int64 == nil || numRows[1][0].Int64 == nil {
+		t.Fatalf("skNumbers step 0 returned %v, want 2 rows with IDs", numRows)
+	}
+	firstID, secondID := *numRows[0][0].Int64, *numRows[1][0].Int64
+	if secondID < firstID+2 {
+		t.Fatalf("skNumbers IDs = %d, %d; want a gap for the skipped row", firstID, secondID)
+	}
+	if got := ops[skNumbers].Response.Results[1].ChangedCount; got != 2 {
+		t.Errorf("skNumbers child insert ChangedCount = %d, want 2", got)
+	}
+	acDef := tablesAfter(t, commits)[workload.AcTable]
+	taVal, err := sqlmodel.TenantValue(acDef.Columns[0], "ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasChild := func(id int64) bool {
+		key, err := check.RowRawKey(acDef, []history.Value{taVal, history.Int64Value(id), history.Int64Value(1), history.StringValue("n")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ok := state.Tables[string(key)]
+		return ok
+	}
+	if !hasChild(firstID) || !hasChild(secondID) {
+		t.Errorf("skNumbers missing child rows in ac for accepted IDs %d, %d", firstID, secondID)
+	}
+	for skippedID := firstID + 1; skippedID < secondID; skippedID++ {
+		if hasChild(skippedID) {
+			t.Errorf("skNumbers wrote child row in ac for skipped ID %d", skippedID)
+		}
+	}
+	allSkipRes := ops[skNumbersAllSkipped].Response.Results
+	if len(allSkipRes[0].Rows) != 0 || len(allSkipRes[0].RowErrors) != 2 || allSkipRes[1].ChangedCount != 0 {
+		t.Errorf("skNumbersAllSkipped = (rows=%d, rowErrors=%d, childChanged=%d), want (0, 2, 0)", len(allSkipRes[0].Rows), len(allSkipRes[0].RowErrors), allSkipRes[1].ChangedCount)
 	}
 	if !ops[skKeyAgain].Response.Replayed {
 		t.Fatalf("the second send of the key of the skip script was not replayed")

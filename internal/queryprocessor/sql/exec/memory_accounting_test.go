@@ -479,7 +479,7 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 
 			switch {
 			case tc.collected:
-				res, err := Execute(tc.tx, acct, p, nil, &pageTestLeader{}, new(LastInserts))
+				res, err := Execute(tc.tx, acct, p, nil, &pageTestLeader{})
 				if err != nil {
 					t.Fatalf("Execute failed: %v", err)
 				}

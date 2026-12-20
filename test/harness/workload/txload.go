@@ -1327,19 +1327,26 @@ func (p *Planner) AddSkipMixOps(rng *rand.Rand, l *TxLoad) {
 // numbers of rng. The transaction inserts rows into apTable, emits events
 // to a Stream of loadStreams or to the Queue ev_q, and puts events in the
 // DLQ of c_fan or of ev_q, each with ON ROW ERROR SKIP and RETURNING, and
-// each with an input row that it writes and one that it skips. Then, at
-// times, it inserts into acTable a child of the last row that the INSERT
-// into apTable wrote, through last_insert_value(). At times, it ends with
-// an EMIT with ON ROW ERROR SKIP to altEvTenant, whose definition the worker
-// of the changes changes, of an event and of one whose k is a CAST of the
-// marker of the names of the events, which fails with INVALID_VALUE.
+// each with an input row that it writes and one that it skips. Outside
+// SkipMixDryRun and the rollback branch of SkipMixAborted, it inserts into
+// acTable one child per accepted apTable row through RETURNING id and
+// step_params at times. At times, it ends with an EMIT with ON ROW ERROR
+// SKIP to altEvTenant, whose definition the worker of the changes changes,
+// of an event and of one whose k is a CAST of the marker of the names of
+// the events, which fails with INVALID_VALUE.
 func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 	tn := p.Tenants[rng.IntN(len(p.Tenants))]
 	m := p.Markers + 1
 	w := p.Writer()
 	steps := []history.Step{p.skipMixTable(rng, w, mode)}
-	if rng.IntN(2) == 0 {
-		steps = append(steps, history.Step{SQL: "INSERT INTO " + AcTable + " (p, k, w) VALUES (last_insert_value(" + ApTable + ".id), $p1, $p2)", Params: []history.Value{p.NewKey(0), w}})
+	wantChild := rng.IntN(2) == 0
+	isRollback := mode == SkipMixAborted && rng.IntN(2) == 0
+	if wantChild && mode != SkipMixDryRun && !isRollback {
+		steps = append(steps, history.Step{
+			SQL:        "INSERT INTO " + AcTable + " (p, k, w) SELECT u.id, $p1, $p2 FROM unnest($p3) AS u(id INT64)",
+			Params:     []history.Value{p.NewKey(0), w, history.OmittedValue()},
+			StepParams: map[string]history.StepRef{"p3": history.RowSetColumnsRef(0, "id")},
+		})
 	}
 	steps = append(steps, SkipMixEmit(rng, m, mode == SkipMixKeyed || mode == SkipMixCommitSteps), SkipMixDLQ(rng, m))
 	if rng.IntN(2) == 0 {
@@ -1352,10 +1359,14 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 	case SkipMixDryRun:
 		return []TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps, DryRun: true}}
 	case SkipMixCommitSteps:
+		hasChild := HasStepParams(steps)
 		steps = p.MarkedIn(tn, steps)
+		if hasChild {
+			return []TxOp{{Method: history.MethodTransaction, Tenant: tn, Steps: steps, CommitSteps: len(steps), CommitOnly: true}}
+		}
 		return []TxOp{{Method: history.MethodTransaction, Tenant: tn, Steps: steps, CommitSteps: len(steps) - rng.IntN(2)}}
 	case SkipMixAborted:
-		if rng.IntN(2) == 0 {
+		if isRollback {
 			steps[0].Assert = opt.None[history.Assert]()
 			return []TxOp{{Method: history.MethodTransaction, Tenant: tn, Steps: p.MarkedIn(tn, steps), Rollback: true}}
 		}

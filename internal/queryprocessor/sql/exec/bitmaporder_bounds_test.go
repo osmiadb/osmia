@@ -219,7 +219,7 @@ func TestALimitOverManyCandidatesHoldsTheRowsOfTheLimit(t *testing.T) {
 		} {
 			acct := newMemAcct(t, nil)
 			kv.points = map[keys.Kind]int{}
-			res, err := Execute(kv, acct, planSQL(t, kv, sql, nil, false), nil, &pageTestLeader{}, new(LastInserts))
+			res, err := Execute(kv, acct, planSQL(t, kv, sql, nil, false), nil, &pageTestLeader{})
 			points := kv.points
 			kv.points = nil
 			if err != nil {
@@ -249,7 +249,7 @@ func TestCandidateTopKOverManyCandidatesChecksTheSnapshot(t *testing.T) {
 	errExpired := errors.New("the snapshot expired")
 	sql := "SELECT id, pad FROM t WHERE status = 1 ORDER BY d DESC LIMIT 1"
 	acct := newMemAcct(t, func() error { return errExpired })
-	if _, err := Execute(kv, acct, planSQL(t, kv, sql, nil, false), nil, &pageTestLeader{}, new(LastInserts)); !errors.Is(err, errExpired) {
+	if _, err := Execute(kv, acct, planSQL(t, kv, sql, nil, false), nil, &pageTestLeader{}); !errors.Is(err, errExpired) {
 		t.Fatalf("%s with an expired snapshot: err = %v, want %v", sql, err, errExpired)
 	}
 }

@@ -302,7 +302,6 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 		"TRUNCATE TABLE shared",
 		"EXPLAIN SELECT * FROM shared",
 		"EXPLAIN INSERT INTO shared (id, name) VALUES (1, 'a')",
-		"SELECT last_insert_value(shared.id)",
 	} {
 		for _, query := range []bool{false, true} {
 			if got := bindReq(sql, Request{Scope: ScopeOf(tn), Query: query}); got != reasons.InvalidRequest {
@@ -324,7 +323,6 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 		"EXPLAIN SELECT * FROM tn",
 		"EXPLAIN SELECT * FROM system.table_tenants",
 		"EXPLAIN INSERT INTO tn (tn, id) VALUES ('a', 1)",
-		"SELECT last_insert_value(tn.id)",
 	} {
 		if got := bindReq(sql, Request{Query: false}); got != reasons.InvalidRequest {
 			t.Errorf("no-tenant tx bind %q: reason %v, want INVALID_REQUEST", sql, got)

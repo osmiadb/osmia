@@ -10,7 +10,7 @@ import (
 
 // The tests in this file declare AUTO_INCREMENT columns, insert rows with
 // and without their values, and read the numbers back with RETURNING, with
-// SELECT, and with last_insert_value().
+// SELECT, and across steps with SqlStep.step_params.
 
 // The tables of the tests of this file: orders numbers its rows, lines holds
 // the number of an order, and notes numbers the rows of each tenant.
@@ -27,9 +27,9 @@ var idColumn = []*osmiav1.Column{{Name: "id", Type: "INT64"}}
 // from 1, in the order of the rows, and RETURNING returns the numbers. A
 // value that an INSERT writes itself raises the counter when it is at the
 // counter or above it, and a lower value leaves the counter. A table with
-// TENANT KEY numbers the rows of each tenant from 1. last_insert_value()
-// returns a column of the last row that the transaction added to a table,
-// and fails with INVALID_REQUEST in a transaction that added none. After the
+// TENANT KEY numbers the rows of each tenant from 1. Returning columns pass
+// across steps through SqlStep.step_params, and calling the retired
+// last_insert_value() fails with SQL_SYNTAX. After the
 // largest value of the type, an INSERT that needs a number fails with
 // VALUE_OUT_OF_RANGE. A column of another type, or one that allows NULL,
 // cannot have AUTO_INCREMENT. After a restart, the counter gives numbers
@@ -50,21 +50,27 @@ func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 			)
 			r := cl.batch(t,
 				sqlStep("INSERT INTO orders (item) VALUES ('a'), ('b') RETURNING id"),
-				sqlStep("INSERT INTO lines (order_id, item) VALUES (last_insert_value(orders.id), last_insert_value(orders.item))"),
-				sqlStep("SELECT last_insert_value(lines.id) AS line, last_insert_value(lines.order_id) AS order_id, last_insert_value(lines.item) AS item"),
 			)
 			checkResult(t, "INSERT ... RETURNING id", r[0], idColumn, int64Rows(1, 2), true)
-			checkResult(t, "last_insert_value()", r[2],
-				[]*osmiav1.Column{{Name: "line", Type: "INT64"}, {Name: "order_id", Type: "INT64"}, {Name: "item", Type: "STRING"}},
-				[]*osmiav1.Row{values(int64Value(1), int64Value(2), stringValue("b"))}, true)
 
-			cl.batch(t,
+			r = cl.batch(t,
 				sqlStep("INSERT INTO orders (id, item) VALUES (10, 'x')"),
 				sqlStep("INSERT INTO orders (id, item) VALUES (5, 'y')"),
-				sqlStep("INSERT INTO orders (item) VALUES ('z')"),
+				sqlStep("INSERT INTO orders (item) VALUES ('z') RETURNING id, item"),
+				&osmiav1.SqlStep{
+					Sql:        "INSERT INTO lines (order_id, item) VALUES ($order_id, $item) RETURNING id",
+					StepParams: map[string]*osmiav1.StepRef{"order_id": refCol(2, "id"), "item": refCol(2, "item")},
+				},
+				&osmiav1.SqlStep{
+					Sql:        "SELECT id AS line, order_id, item FROM lines WHERE id = $line",
+					StepParams: map[string]*osmiav1.StepRef{"line": refCol(3, "id")},
+				},
 			)
+			checkResult(t, "RETURNING + step_params", r[4],
+				[]*osmiav1.Column{{Name: "line", Type: "INT64"}, {Name: "order_id", Type: "INT64"}, {Name: "item", Type: "STRING"}},
+				[]*osmiav1.Row{values(int64Value(1), int64Value(11), stringValue("z"))}, true)
 			cl.checkBoth(t, "SELECT id FROM orders", nil, idColumn, int64Rows(1, 2, 5, 10, 11), false)
-			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("SELECT last_insert_value(orders.id) AS id"))
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "7"}}, sqlStep("SELECT last_insert_value(orders.id) AS id"))
 
 			for _, tn := range []string{"t1", "t2", "t1"} {
 				cl.batchIn(t, tn, sqlStep("INSERT INTO notes (body) VALUES ('n')"))

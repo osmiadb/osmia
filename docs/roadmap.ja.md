@@ -767,7 +767,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 * 1 つのテーブルを指すリンクの列の上限（[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。
 * 索引の自動の選択、索引についての `EXPLAIN` の表示、索引で狭まる読んだ範囲（[実行規則](design/sql.ja.md#実行規則)、[競合の条件](design/transactions.ja.md#競合の条件)）。
 * 名前空間と、名前の一意性（[インスタンスと名前空間](design/objects.ja.md#インスタンスと名前空間)、[名前の一意性](design/objects.ja.md#名前の一意性)）。名前空間の削除を含む（[削除](design/schema-changes.ja.md#削除)）。
-* upsert と、`last_insert_value()`（[upsert](design/sql.ja.md#upsert)、[直前の挿入値の取得](design/expressions.ja.md#直前の挿入値の取得)）。
+* upsert と、`last_insert_value()`（[upsert](design/sql.ja.md#upsert)。`last_insert_value()` は後の変更で廃止）。
 * システムビューの枠組みと、定義のビュー（[`system.server`](design/system-views.ja.md#systemserver)、[テーブル・スキーマ](design/system-views.ja.md#テーブルスキーマ)）。
 
 **後に回すもの**

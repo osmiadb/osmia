@@ -211,7 +211,7 @@ func checkUnsettledPages(t *testing.T, tx *unsettledPageTxn, p plan.Plan, fp [32
 	page := func(tok string) Result {
 		t.Helper()
 		acct := account.NewRequest(t.Context(), tn, account.User).Transaction(func() error { return nil }).Statement()
-		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: limit}, new(LastInserts))
+		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: limit})
 		if err != nil {
 			t.Fatalf("a page of %s: %v", sql, err)
 		}

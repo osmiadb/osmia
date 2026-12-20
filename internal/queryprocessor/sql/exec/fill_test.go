@@ -244,7 +244,7 @@ func TestFillCountsTheBucketsOfTheStatement(t *testing.T) {
 		{MaxFillBuckets / 2, MaxFillBuckets/2 + 1, true},
 		{MaxFillBuckets/2 + 400, MaxFillBuckets/2 + 400, true},
 	} {
-		_, err := Execute(tx, newMemAcct(t, nil), p, bind.Values(end(tt.first), end(tt.second)), &pageTestLeader{}, new(LastInserts))
+		_, err := Execute(tx, newMemAcct(t, nil), p, bind.Values(end(tt.first), end(tt.second)), &pageTestLeader{})
 		if tt.fails && (reasonOf(err) != reasons.SizeLimitExceeded || dberrtest.Metadata(t, err)["limit"] != "fill_buckets") || !tt.fails && err != nil {
 			t.Errorf("UNION ALL of FILLs of %d and %d buckets = %v, want SIZE_LIMIT_EXCEEDED with the limit fill_buckets: %v", tt.first, tt.second, err, tt.fails)
 		}

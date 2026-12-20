@@ -98,7 +98,7 @@ func TestHeapPageTopKBatchedProjectionCounts(t *testing.T) {
 
 	tx.seeks = nil
 	limitP, _ := compile(pageSQL+" LIMIT 3", false)
-	res, err := Execute(tx, newMemAcct(t, nil), limitP, nil, &pageTestLeader{}, new(LastInserts))
+	res, err := Execute(tx, newMemAcct(t, nil), limitP, nil, &pageTestLeader{})
 	if err != nil {
 		t.Fatalf("sortTop LIMIT 3: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestInsertAndEmitOnRowErrorSkipParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bind %q: %v", sql, err)
 		}
-		return Execute(tx, newMemAcct(t, nil), plan.Build(bound.Statement), bind.Values(params...), &pageTestLeader{}, new(LastInserts))
+		return Execute(tx, newMemAcct(t, nil), plan.Build(bound.Statement), bind.Values(params...), &pageTestLeader{})
 	}
 	runEmit := func(sql string, params ...types.Value) (Result, error) {
 		tx := newStagedEvents(t, catalog.KindStream)

@@ -576,20 +576,6 @@ functions {
   }
 }
 functions {
-  name: "last_insert_value"
-  kind: FUNCTION_KIND_SCALAR
-  group: FUNCTION_GROUP_LAST_INSERT
-  dependence: DEPENDENCE_DATA
-  forms {
-    params { name: "<table>.<column>" }
-    signatures {
-      args { rule: ARG_RULE_COLUMN }
-      result { rule: RESULT_RULE_COLUMN }
-    }
-    description: "Returns the value of the column in the row that the transaction added last to the table, up to that point"
-  }
-}
-functions {
   name: "count"
   kind: FUNCTION_KIND_AGGREGATE
   dependence: DEPENDENCE_ARGUMENTS
@@ -818,3 +804,4 @@ functions {
     description: "Reads the unsettled events of a Consumer, a Queue, or a Schedule with the state of their delivery"
   }
 }
+retired: "last_insert_value"

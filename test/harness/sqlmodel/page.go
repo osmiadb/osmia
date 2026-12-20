@@ -68,7 +68,7 @@ func (tx *Tx) Page(b *Bound) (*Paged, error) {
 	case qb.orderErr != nil:
 		return nil, qb.orderErr
 	}
-	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile, inserted: tx.lastInserted})
+	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile})
 	if err := qr.readTables(); err != nil {
 		return nil, err
 	}

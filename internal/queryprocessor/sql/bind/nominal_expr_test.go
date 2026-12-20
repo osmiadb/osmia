@@ -96,7 +96,7 @@ func nominalTable(t *testing.T) *catalog.Table {
 
 // Nominal columns allow comparisons, assignments, base-valid literals,
 // parameters, uuidv7/uuidv4 (for UUID base), NOW (for TIMESTAMP base),
-// last_insert_value, MIN/MAX, and TIMESTAMP nominal +/- INTERVAL.
+// MIN/MAX, and TIMESTAMP nominal +/- INTERVAL.
 func TestNominalExpressionRulesAccepted(t *testing.T) {
 	var reads int
 	cat := oneTable{t: nominalTable(t), reads: &reads}
@@ -237,17 +237,6 @@ func TestNominalExpressionRulesAccepted(t *testing.T) {
 		}
 	}
 
-	// last_insert_value on a nominal column preserves the nominal type.
-	tbl := nominalTable(t)
-	tbl.Columns[0].AutoIncrement = true
-	catAuto := oneTable{t: tbl, reads: &reads}
-	b, err := bindInBound(t, "SELECT last_insert_value(t.id) AS v", catAuto, catAuto)
-	if err != nil {
-		t.Fatalf("bind last_insert_value(t.id): %v", err)
-	}
-	if got := b.Statement.(*Select).Columns[0].Type.String(); got != "public.order_id" {
-		t.Errorf("last_insert_value(t.id) type = %s, want public.order_id", got)
-	}
 }
 
 // Cross-nominal comparisons/assignments, nominal-vs-base operations without

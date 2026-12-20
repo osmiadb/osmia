@@ -260,35 +260,6 @@ type Txn interface {
 
 var _ Txn = (*txn.Tx)(nil)
 
-// LastInserts holds the last row that the statements of a SQL session or
-// transaction attempt added to each table, for last_insert_value(). A zero
-// LastInserts holds no row.
-type LastInserts struct {
-	rows map[catalog.ObjectID]insertedRow
-}
-
-type insertedRow struct {
-	def    *catalog.Table
-	values []types.Value
-}
-
-// Record records that a statement added the row values to the table def.
-// LastInserted then returns the row until another row is added to the table.
-// Record keeps values, so the caller does not change them.
-func (l *LastInserts) Record(def *catalog.Table, values []types.Value) {
-	if l.rows == nil {
-		l.rows = map[catalog.ObjectID]insertedRow{}
-	}
-	l.rows[def.ID] = insertedRow{def: def, values: values}
-}
-
-// LastInserted returns the last row added to the table id, with the
-// definition of the table that the row has, and false when no row was added.
-func (l *LastInserts) LastInserted(id catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
-	r, ok := l.rows[id]
-	return r.def, r.values, ok
-}
-
 // ReadContext is the transaction in which a statement reads: the keys, the
 // events, and the catalog of its snapshot, its tenant, and its time. A query
 // runs in a ReadContext alone, so no function that runs a node of a query
@@ -578,17 +549,16 @@ type run struct {
 // values params of its parameters and the OPTIONAL items that they omit,
 // or with no parameter when params is nil, and the leader lead, which
 // gives the UUIDs. Its expressions read the transaction time of tx, to the
-// microsecond of a TIMESTAMP, count their work in acct, and read the rows
-// that the transaction added from ins. The statement records in uses the
-// definition of each table that it scans, and of each table that a path
-// reads.
-func newRun(tx ReadContext, uses SchemaUseRecorder, ins bind.Inserts, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
+// microsecond of a TIMESTAMP, and count their work in acct. The statement
+// records in uses the definition of each table that it scans, and of each
+// table that a path reads.
+func newRun(tx ReadContext, uses SchemaUseRecorder, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
 	useTables(uses, p)
 	r := &run{statement: newStatement(tx, acct, lead, plan.Subqueries(p)), acct: acct}
 	r.paths = plan.Paths(p)
 	r.fences.setPlan(p, acct)
 	r.ownSemis(p)
-	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: ins}
+	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r}
 	if params != nil {
 		env.Params, env.Omitted = params.Values, params.Omitted
 	}
@@ -596,17 +566,16 @@ func newRun(tx ReadContext, uses SchemaUseRecorder, ins bind.Inserts, acct *acco
 }
 
 // writeRun is the run of a statement that can write: its run, which reads,
-// the Txn through which it writes, and the LastInserts of its session or
-// batch attempt. Only Execute and ExecutePage make one, so the functions
-// that run the nodes of a query, which are methods of run, cannot write.
+// and the Txn through which it writes. Only Execute and ExecutePage make one,
+// so the functions that run the nodes of a query, which are methods of run,
+// cannot write.
 type writeRun struct {
 	*run
-	tx      Txn
-	inserts *LastInserts
+	tx Txn
 }
 
-// queryOnly is the record of the uses and of the inserts of a query: a
-// query does not commit, so it records no use, and it adds no row.
+// queryOnly is the record of the uses of a query: a query does not commit,
+// so it records no use.
 type queryOnly struct{}
 
 func (queryOnly) UseTable(catalog.ObjectID, string, string, dberr.Ident)                {}
@@ -616,9 +585,6 @@ func (queryOnly) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.Col
 func (queryOnly) UseStream(catalog.ObjectID, string, string, dberr.Ident)               {}
 func (queryOnly) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                {}
 func (queryOnly) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)             {}
-func (queryOnly) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
-	return nil, nil, false
-}
 
 func (queryOnly) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, dberr.Ident, txn.ColumnUse) {
 }
@@ -928,14 +894,13 @@ func columnIDs(def *catalog.ColumnSchema, pos []int) []catalog.ColumnID {
 
 // Execute runs the plan p with the values params of its parameters in tx,
 // with the account acct of the statement, and returns its result. params
-// has a value of the kind that bind took for each parameter, lead gives the
-// UUIDs of the statement and the state of the server, and inserts holds the
-// last inserted row per table of the session or batch attempt, and must not
-// be nil. When Execute fails, tx can hold a part of the writes of the
-// statement, and the transaction must not commit.
-func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, inserts *LastInserts) (Result, error) {
-	r, env := newRun(tx, tx, inserts, acct, p, params, lead)
-	w := &writeRun{run: r, tx: tx, inserts: inserts}
+// has a value of the kind that bind took for each parameter, and lead gives
+// the UUIDs of the statement and the state of the server. When Execute
+// fails, tx can hold a part of the writes of the statement, and the
+// transaction must not commit.
+func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (Result, error) {
+	r, env := newRun(tx, tx, acct, p, params, lead)
+	w := &writeRun{run: r, tx: tx}
 	res, err := w.execute(p, env)
 	if cerr := r.closeCursors(); cerr != nil {
 		return Result{}, errors.Join(err, cerr)

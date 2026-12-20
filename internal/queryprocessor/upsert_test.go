@@ -70,24 +70,21 @@ func TestAnUpsertCanNameTheTenantColumn(t *testing.T) {
 
 // The row that an INSERT ... ON CONFLICT would insert takes the next number
 // of an AUTO_INCREMENT column, as the row of an INSERT does, also when it
-// conflicts. last_insert_value() gives the last row that the statement
-// inserted, and not a row that DO UPDATE changed. A value that DO UPDATE
-// writes to an AUTO_INCREMENT column raises its counter, as the value of
-// UPDATE does.
+// conflicts. A value that DO UPDATE writes to an AUTO_INCREMENT column raises
+// its counter, as the value of UPDATE does.
 func TestAnUpsertNumbersTheRowsThatItInserts(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
 	batch(t, l, step("CREATE TABLE users (id INT64 AUTO_INCREMENT, email STRING, PRIMARY KEY (id), UNIQUE (email))"))
-	const upsert = "INSERT INTO users (email) VALUES ($p1) ON CONFLICT (email) DO UPDATE SET email = excluded.email RETURNING id, last_insert_value(users.id)"
+	const upsert = "INSERT INTO users (email) VALUES ($p1) ON CONFLICT (email) DO UPDATE SET email = excluded.email RETURNING id"
 	res := batch(t, l,
 		step(upsert, str("a")),
 		step(upsert, str("a")),
-		step("INSERT INTO users (email) VALUES ('b'), ('a') ON CONFLICT (email) DO UPDATE SET email = excluded.email"),
-		step("SELECT last_insert_value(users.id)"),
+		step("INSERT INTO users (email) VALUES ('b'), ('a') ON CONFLICT (email) DO UPDATE SET email = excluded.email RETURNING id"),
 	)
-	wantRows(t, "the upsert that inserts", res[0], [][]types.Value{{i64(1), i64(1)}})
-	wantRows(t, "the upsert that changes the row", res[1], [][]types.Value{{i64(1), i64(1)}})
-	wantRows(t, "last_insert_value() after rows that the statement inserted and changed", res[3], [][]types.Value{{i64(3)}})
+	wantRows(t, "the upsert that inserts", res[0], [][]types.Value{{i64(1)}})
+	wantRows(t, "the upsert that changes the row", res[1], [][]types.Value{{i64(1)}})
+	wantRows(t, "the upsert with a new row and a conflicting row", res[2], [][]types.Value{{i64(3)}, {i64(1)}})
 
 	batch(t, l, step("CREATE TABLE seqs (k STRING, n INT64 AUTO_INCREMENT, PRIMARY KEY (k))"))
 	res = batch(t, l,
@@ -137,7 +134,7 @@ func TestAnUpsertCountsTheKeysOfItsRows(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
-		if _, err := exec.Execute(tx, st, p, nil, nil, new(exec.LastInserts)); err != nil {
+		if _, err := exec.Execute(tx, st, p, nil, nil); err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
 		if st.Memory() != c.want {
@@ -192,7 +189,7 @@ func execInTx(t *testing.T, l *Processor, tx *txn.Tx, seq int, sql string, param
 	if err != nil {
 		t.Fatalf("prepare %q: %v", sql, err)
 	}
-	res, err := exec.Execute(tx, st, pr.plan, pr.values, l.lead, new(exec.LastInserts))
+	res, err := exec.Execute(tx, st, pr.plan, pr.values, l.lead)
 	return res, st.Memory(), err
 }
 

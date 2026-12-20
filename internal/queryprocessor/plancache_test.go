@@ -141,7 +141,7 @@ func runCached(t *testing.T, l *Processor, plans *planCache, tn tenant.Key, c ca
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := execute(tx, plans, 0, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, new(exec.LastInserts), nil, nil)
+	res, err := execute(tx, plans, 0, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil)
 	out := cacheRun{err: errorText(err), reads: fmt.Sprintf("%+v", tx.Reads())}
 	if err == nil {
 		res.Complete = nil
@@ -346,7 +346,7 @@ func TestTheCacheStaysWithinItsBoundsUnderConcurrentRequests(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			res, err := exec.Execute(tx, stmt, pr.plan, pr.values, l.lead, new(exec.LastInserts))
+			res, err := exec.Execute(tx, stmt, pr.plan, pr.values, l.lead)
 			if err != nil {
 				return err
 			}

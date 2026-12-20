@@ -20,9 +20,8 @@ type exprFunc func(ev *evaluator, args []syntax.Expr, want types.Type) (outcome,
 
 // listFuncs holds the model of each scalar function of the list of the
 // functions that the load sends, and nil for the other functions. The
-// model evaluates the aggregate functions and last_insert_value apart. A
-// function that the load starts to send gets its model here, and its forms
-// in exprForms.
+// model evaluates the aggregate functions apart. A function that the load
+// starts to send gets its model here, and its forms in exprForms.
 var listFuncs functions.FunctionTable[exprFunc]
 
 // formFuncs holds the model of COALESCE and NULLIF, which a statement writes
@@ -66,7 +65,6 @@ func init() {
 		MapKeys:             nil,
 		Uuidv7:              volatileFunc(types.UUID),
 		Uuidv4:              nil,
-		LastInsertValue:     nil,
 		Count:               nil,
 		Sum:                 nil,
 		Avg:                 nil,

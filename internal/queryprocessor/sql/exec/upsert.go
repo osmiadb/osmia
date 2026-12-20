@@ -71,37 +71,22 @@ type upserted struct {
 // query to the end before it decides a row, and holds each row of the query
 // until the statement decided them all. An error of a row names it by
 // rowIndex as insert says, and ON ROW ERROR SKIP skips a row as insert
-// says. last_insert_value() of the transaction gives the last row that the
-// statement inserted: an INSERT ... VALUES gives each row as it inserts it,
-// and an INSERT ... SELECT gives its last row after it decided them all.
+// says.
 func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	u := upserted{returned: r.returnedIndices(p)}
 	if p.OnConflict.Update != nil {
 		u.keys = map[string]bool{}
 	}
-	var last []types.Value
 	decide := func(i int, values []types.Value) error {
 		row, err := r.insertRow(p, values, env)
 		if err != nil {
 			return err
 		}
-		var inserted bool
 		if p.Source != nil {
-			inserted, err = r.upsertRow(p, &t, &u, row, i, "the rows of the SELECT", env)
-		} else {
-			inserted, err = r.upsertRow(p, &t, &u, row, i, "VALUES", env)
+			return r.upsertRow(p, &t, &u, row, i, "the rows of the SELECT", env)
 		}
-		if err != nil {
-			return err
-		}
-		if inserted {
-			if p.Source == nil {
-				r.inserts.Record(t.Def, row.Values)
-			}
-			last = row.Values
-		}
-		return nil
+		return r.upsertRow(p, &t, &u, row, i, "VALUES", env)
 	}
 	rowErrs, err := insertRowPipeline(p).run(r.run, env, decide)
 	if err == nil {
@@ -114,9 +99,6 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 			return Result{}, atRow(err)
 		}
 		return Result{}, err
-	}
-	if p.Source != nil && last != nil {
-		r.inserts.Record(t.Def, last)
 	}
 	if u.wrote {
 		access.Wrote(r.tx, t)
@@ -138,19 +120,18 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 
 // upsertRow decides the row row of an INSERT ... ON CONFLICT into the table
 // t, the row n of of, and keeps what it accepted in u. It inserts the row when
-// the row conflicts with no row of t on a key of ON CONFLICT, and reports
-// whether it did. A key that holds a row for the row ends the search, in
-// the order of the keys. With such a row, DO NOTHING writes nothing, and DO
-// UPDATE evaluates the assignments when its WHERE holds for the row of t and
-// the row as excluded. Each generated column of the row after SET gets the
-// value of its expression, and the row then meets the column and CHECK rules
-// of t before change detection compares old and next with
-// types.SameStoredValue. When the stored column values are unchanged, or when
-// the request omits every assignment of SET, DO UPDATE emits no physical
-// write and raises no AUTO_INCREMENT counter, while still recording the key
-// in u.keys, counting the row as matched, and holding old for RETURNING.
-// When at least one column changes, a value that SET writes to an
-// AUTO_INCREMENT column raises its counter and the row is written and
+// the row conflicts with no row of t on a key of ON CONFLICT. A key that holds
+// a row for the row ends the search, in the order of the keys. With such a
+// row, DO NOTHING writes nothing, and DO UPDATE evaluates the assignments when
+// its WHERE holds for the row of t and the row as excluded. Each generated
+// column of the row after SET gets the value of its expression, and the row
+// then meets the column and CHECK rules of t before change detection compares
+// old and next with types.SameStoredValue. When the stored column values are
+// unchanged, or when the request omits every assignment of SET, DO UPDATE
+// emits no physical write and raises no AUTO_INCREMENT counter, while still
+// recording the key in u.keys, counting the row as matched, and holding old
+// for RETURNING. When at least one column changes, a value that SET writes to
+// an AUTO_INCREMENT column raises its counter and the row is written and
 // counted as both matched and changed.
 //
 // A row that DO UPDATE would change a second time fails the statement with
@@ -160,14 +141,14 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // its first change. With ON ROW ERROR SKIP, a row writes through
 // access.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
-func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of dberr.ConstMsg, env *bind.Env) (bool, error) {
+func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of dberr.ConstMsg, env *bind.Env) error {
 	var old access.Row
 	var key catalog.Key
 	found := false
 	for _, k := range p.OnConflict.Keys {
 		var err error
 		if old, found, err = access.Conflict(r.tx, r.acct, *t, k, row); err != nil {
-			return false, err
+			return err
 		}
 		if found {
 			key = k
@@ -176,50 +157,50 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 	}
 	if !found {
 		if err := r.applyRow(p, t, u, of, access.Change{New: &row, N: n}); err != nil {
-			return false, err
+			return err
 		}
-		return true, u.add(r.run, p, row, n, upsertInserted)
+		return u.add(r.run, p, row, n, upsertInserted)
 	}
 	set := p.OnConflict.Update
 	if set == nil {
-		return false, nil
+		return nil
 	}
 	if u.keys[string(old.Key())] {
 		if p.OnRowErrorSkip {
-			return false, changedTwice(*t, key, access.RowName(n, of))
+			return changedTwice(*t, key, access.RowName(n, of))
 		}
-		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, dberr.Const(of), t.NameIdent))
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, dberr.Const(of), t.NameIdent))
 	}
 	both := append(slices.Clone(old.Values), row.Values...)
 	ok, err := holds(set.Where, both, env)
 	if err != nil || !ok {
-		return false, err
+		return err
 	}
 	used := usedAssignments(set.Optional, env)
 	if len(used) == 0 {
-		return false, u.add(r.run, p, old, n, upsertUnchanged)
+		return u.add(r.run, p, old, n, upsertUnchanged)
 	}
 	values := slices.Clone(old.Values)
 	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
-		return false, err
+		return err
 	}
 	next, err := encodeRow(*t, values, p.Generated, env)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if err := checkRow(p.Table, next.Values, env); err != nil {
-		return false, err
+		return err
 	}
 	if sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
-		return false, u.add(r.run, p, old, n, upsertUnchanged)
+		return u.add(r.run, p, old, n, upsertUnchanged)
 	}
 	if err := r.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values); err != nil {
-		return false, err
+		return err
 	}
 	if err := r.applyRow(p, t, u, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
-		return false, err
+		return err
 	}
-	return false, u.add(r.run, p, next, n, upsertUpdated)
+	return u.add(r.run, p, next, n, upsertUpdated)
 }
 
 // applyRow writes the change ch of the INSERT ... ON CONFLICT of the plan p

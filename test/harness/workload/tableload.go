@@ -56,8 +56,8 @@ import (
 // expression, with ON CONFLICT DO NOTHING or DO UPDATE at times, inserts
 // into ncTable from unnest of a parameter of rows whose links name no row,
 // and inserts into apTable of rows that break its CHECK constraints after
-// they took their numbers, followed by an insert into acTable of a child of
-// the last row that the insert wrote, through last_insert_value(). Others
+// they took their numbers, followed by an insert into acTable of one child
+// per accepted apTable row, through RETURNING id and step_params. Others
 // have ON CONFLICT and RETURNING without ON ROW ERROR SKIP, and some go with
 // dry_run.
 //
@@ -979,7 +979,15 @@ func (p *Planner) skipOp(rng *rand.Rand, tn string) TxOp {
 	}
 	op := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)}
 	if rng.IntN(100) < SameStatementsPercent {
-		op.Method, op.Rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
+		rollback := rng.IntN(rollbackOneIn) == 0
+		switch {
+		case HasStepParams(op.Steps) && rollback:
+			// TransactionRequest.execute rejects step_params, so keep this op as ExecuteTx.
+		case HasStepParams(op.Steps):
+			op.Method, op.CommitSteps, op.CommitOnly = history.MethodTransaction, len(op.Steps), true
+		default:
+			op.Method, op.Rollback = history.MethodTransaction, rollback
+		}
 	}
 	return op
 }
@@ -1108,8 +1116,8 @@ func (p *Planner) ncSkip(rng *rand.Rand) history.Step {
 // or three rows into apTable with ON ROW ERROR SKIP: the first with the
 // amount startAmount, and the others with startAmount or an amount that
 // breaks a CHECK constraint after the row took its number. It has RETURNING
-// or an assert at times. Then, at times, an insert into acTable of a child
-// of the last row that the insert wrote, which last_insert_value() gives.
+// or an assert at times. Then, at times, an insert into acTable of one child
+// per accepted apTable row, through RETURNING id and step_params.
 func (p *Planner) apSkip(rng *rand.Rand) []history.Step {
 	w := p.Writer()
 	var ts tuples
@@ -1129,9 +1137,11 @@ func (p *Planner) apSkip(rng *rand.Rand) []history.Step {
 	}
 	st := ts.step("INSERT INTO " + ApTable + " (n, w)")
 	st.SQL += " ON ROW ERROR SKIP"
+	hasReturning := false
 	switch rng.IntN(4) {
 	case 0:
 		st.SQL += " RETURNING id, n, d"
+		hasReturning = true
 	case 1:
 		st.Assert = history.ChangedBound(history.AssertMax, uint64(n-failing))
 	case 2:
@@ -1141,7 +1151,14 @@ func (p *Planner) apSkip(rng *rand.Rand) []history.Step {
 	}
 	steps := []history.Step{st}
 	if rng.IntN(2) == 0 {
-		steps = append(steps, history.Step{SQL: "INSERT INTO " + AcTable + " (p, k, w) VALUES (last_insert_value(" + ApTable + ".id), $p1, $p2)", Params: []history.Value{p.NewKey(0), w}})
+		if !hasReturning {
+			steps[0].SQL += " RETURNING id"
+		}
+		steps = append(steps, history.Step{
+			SQL:        "INSERT INTO " + AcTable + " (p, k, w) SELECT u.id, $p1, $p2 FROM unnest($p3) AS u(id INT64)",
+			Params:     []history.Value{p.NewKey(0), w, history.OmittedValue()},
+			StepParams: map[string]history.StepRef{"p3": history.RowSetColumnsRef(0, "id")},
+		})
 	}
 	return steps
 }

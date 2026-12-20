@@ -536,8 +536,7 @@ func allOf(xs []*Expr, ok func(*Expr) bool) bool {
 
 // safeOperand reports whether x is a column of the table of its query, a
 // constant, or a parameter, whose evaluation on any row of that table
-// cannot fail. Another expression, also one that reads no operand, such
-// as last_insert_value(), can fail.
+// cannot fail. Another expression, also one that reads no operand, can fail.
 func safeOperand(x *Expr) bool {
 	if _, col := innerColumn(x); col {
 		return true

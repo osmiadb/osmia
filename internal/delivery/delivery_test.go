@@ -40,11 +40,17 @@ const (
 )
 
 type fakeMetaView struct {
-	data map[string][]byte
-	ver  logentry.LSN
+	data  map[string][]byte
+	ver   logentry.LSN
+	errFn func(key []byte) error
 }
 
 func (v *fakeMetaView) Get(key []byte) ([]byte, bool, error) {
+	if v.errFn != nil {
+		if err := v.errFn(key); err != nil {
+			return nil, false, err
+		}
+	}
 	b, ok := v.data[string(key)]
 	return b, ok, nil
 }
@@ -100,6 +106,7 @@ type fakeShards struct {
 	consStreams map[ids.ObjectID]logentry.StreamID
 	leadingErr  map[ids.ShardID]error
 	fenced      map[string][16]byte
+	metaErrFn   func(key []byte) error
 	streamErrFn func(stream logentry.StreamID, pos uint64) error
 	viewsClosed int
 	commitFn    func(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error)
@@ -201,7 +208,7 @@ func (f *fakeShards) OpenMetaView() (MetaView, error) {
 	for k, v := range f.metaKV {
 		cp[k] = v
 	}
-	return &fakeMetaView{data: cp, ver: f.metaVer}, nil
+	return &fakeMetaView{data: cp, ver: f.metaVer, errFn: f.metaErrFn}, nil
 }
 func (f *fakeShards) OpenShardView(ids.ShardID) (ShardView, error) {
 	f.mu.Lock()
@@ -311,7 +318,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 				LSN:  1,
 				Deliveries: []commitrequest.Delivery{
 					{Stream: fakeStreamID, Pos: 1, Seq: 1, Receipt: "gone", EventID: [16]byte{1}},
-					{Stream: fakeStreamID, Pos: 2, Seq: 2, Receipt: "live", EventID: [16]byte{2}, DeliverCount: 1, AckWaitMicros: 5_000_000, OrderingKey: opt.Some("k1")},
+					{Stream: fakeStreamID, Pos: 2, Seq: 2, Receipt: "live", EventID: [16]byte{2}, DeliverCount: 1, AckWaitMicros: 5_000_000, MaxDeliver: 7, OrderingKey: opt.Some("k1")},
 				},
 			}, nil
 		}
@@ -338,7 +345,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d.Receipt != "live" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || len(d.Values) != 1 || string(d.Values[0].AsBytes()) != "ok" {
+		if d.Receipt != "live" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || d.MaxDeliver != 7 || len(d.Values) != 1 || string(d.Values[0].AsBytes()) != "ok" {
 			t.Fatalf("unexpected delivery: %+v", d)
 		}
 	})
@@ -476,7 +483,7 @@ func TestDetachDropStopAndCreditOverflow(t *testing.T) {
 		if err := w.AddCredits(1); reasonOf(err) != reasons.InvalidRequest {
 			t.Fatalf("credit overflow: got %v, want INVALID_REQUEST", err)
 		}
-		gone, err := svc.DetachMissing(func(ids.ObjectID) (bool, error) { return false, nil })
+		gone, err := svc.DetachInvalid(func(ids.ObjectID, catalog.ObjectKind, string, string) (bool, error) { return false, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -484,7 +491,7 @@ func TestDetachDropStopAndCreditOverflow(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := w.Next(t.Context()); reasonOf(err) != reasons.ObjectNotFound {
-			t.Fatalf("after DetachMissing: got %v, want OBJECT_NOT_FOUND", err)
+			t.Fatalf("after DetachInvalid: got %v, want OBJECT_NOT_FOUND", err)
 		}
 		if err := svc.Stop(); err != nil {
 			t.Fatal(err)
@@ -606,4 +613,266 @@ func TestEventTargetRejectsInvalidNameWithoutMetaView(t *testing.T) {
 	if sh.opened != 0 {
 		t.Errorf("OpenMetaView called %d times, want 0", sh.opened)
 	}
+}
+
+func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newFakeShards(t)
+		const qID catalog.ObjectID = 60
+		q := &catalog.Queue{
+			ID:             qID,
+			Schema:         catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "payload", Type: types.Of(types.Bytes)}}, MaxColumnID: 1},
+			HasMaxSize:     true,
+			MaxSizeBytes:   catalog.StreamMaxSizeMinBytes,
+			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 9, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
+		}
+		fs.putObject(t, qID, "q", q)
+		fs.consStreams[qID] = qID
+
+		ex := backgroundtest.New(t, clock.Real{})
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		defer func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+
+		wc, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wc.Close()
+		ws, err := svc.Subscribe(t.Context(), "sc", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.Close()
+		wq, err := svc.Subscribe(t.Context(), "q", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wq.Close()
+		if got := wq.Info(); got != (SubscribeInfo{Target: "public.q", MaxDeliver: 9}) {
+			t.Fatalf("wq.Info() = %+v, want {public.q 9}", got)
+		}
+
+		// Simulate ALTER QUEUE q RENAME TO q2 between DetachInvalid snapshot and validation,
+		// and subscribe to public.q2 while valid runs outside s.mu.
+		delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "q")))
+		fs.putName(t, fakeNSID, "q2", qID, catalog.KindQueue)
+		fs.metaVer++
+
+		var wq2 *Worker
+		var subErr error
+		gone, err := svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+			if id == qID && object == "q" {
+				wq2, subErr = svc.Subscribe(t.Context(), "public.q2", tenant.Key{}, 0)
+			}
+			v, verr := fs.OpenMetaView()
+			if verr != nil {
+				return false, verr
+			}
+			defer func() { _ = v.Close() }()
+			return SubscriptionValid(v.Get, id, kind, schema, object)
+		})
+		if subErr != nil {
+			t.Fatalf("concurrent Subscribe(public.q2): %v", subErr)
+		}
+		defer wq2.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := CloseDispatchers(gone); err != nil {
+			t.Fatal(err)
+		}
+		if len(gone) != 1 {
+			t.Fatalf("detached %d subscriptions, want only public.q", len(gone))
+		}
+		_, err = wq.Next(t.Context())
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.ObjectNotFound {
+			t.Fatalf("wq.Next() = %v, want OBJECT_NOT_FOUND", err)
+		}
+		if got, _ := de.Value(reasons.MetadataObjectType); got != catalog.ObjectQueue {
+			t.Errorf("wq objectType = %q, want %q", got, catalog.ObjectQueue)
+		}
+		if got, _ := de.Value(reasons.MetadataObjectName); got != "public.q" {
+			t.Errorf("wq objectName = %q, want %q", got, "public.q")
+		}
+		if wq2.Closed() || wc.Closed() || ws.Closed() {
+			t.Fatalf("unexpected closed worker: wq2=%v wc=%v ws=%v", wq2.Closed(), wc.Closed(), ws.Closed())
+		}
+		if got := wq2.Info(); got != (SubscribeInfo{Target: "public.q2", MaxDeliver: 9}) {
+			t.Fatalf("wq2.Info() = %+v, want {public.q2 9}", got)
+		}
+
+		// Catalog read error must propagate instead of detaching.
+		readErr := errors.New("meta read failed")
+		fs.metaErrFn = func([]byte) error { return readErr }
+		v, err := fs.OpenMetaView()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SubscriptionValid(v.Get, fakeConsumerID, catalog.KindConsumer, catalog.PublicName, "c"); !errors.Is(err, readErr) {
+			t.Fatalf("SubscriptionValid error = %v, want %v", err, readErr)
+		}
+		_ = v.Close()
+		fs.metaErrFn = nil
+
+		// Drop Consumer and Schedule and verify exact objectType metadata.
+		delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "c")))
+		delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "sc")))
+		gone, err = svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+			v, verr := fs.OpenMetaView()
+			if verr != nil {
+				return false, verr
+			}
+			defer func() { _ = v.Close() }()
+			return SubscriptionValid(v.Get, id, kind, schema, object)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := CloseDispatchers(gone); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			w        *Worker
+			wantType string
+			wantName string
+		}{
+			{wc, catalog.ObjectConsumer, "public.c"},
+			{ws, catalog.ObjectSchedule, "public.sc"},
+		} {
+			_, err := tc.w.Next(t.Context())
+			de, ok := errors.AsType[*dberr.Error](err)
+			if !ok || de.Reason() != reasons.ObjectNotFound {
+				t.Fatalf("%s Next() = %v, want OBJECT_NOT_FOUND", tc.wantName, err)
+			}
+			if got, _ := de.Value(reasons.MetadataObjectType); got != tc.wantType {
+				t.Errorf("%s objectType = %q, want %q", tc.wantName, got, tc.wantType)
+			}
+			if got, _ := de.Value(reasons.MetadataObjectName); got != tc.wantName {
+				t.Errorf("%s objectName = %q, want %q", tc.wantName, got, tc.wantName)
+			}
+		}
+		if wq2.Closed() {
+			t.Fatal("wq2 closed when only c and sc were dropped")
+		}
+	})
+}
+
+func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newFakeShards(t)
+		ex := backgroundtest.New(t, clock.Real{})
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		defer func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+		// Test via a Leading wrapper that bumps metaVer + updates max_deliver.
+		updated := false
+		ls := &hookLeadingShards{fakeShards: fs, onLeading: func(id ids.ShardID) {
+			if id != fakeMetaShard || updated {
+				return
+			}
+			updated = true
+			fs.mu.Lock()
+			defer fs.mu.Unlock()
+			c := &catalog.Consumer{
+				ID: fakeConsumerID, Stream: fakeStreamID, StreamSchema: catalog.PublicName, StreamName: "s", StartAt: catalog.StartLatest,
+				DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 42, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
+				TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
+			}
+			val, verr := catalog.EncodeDescriptor(c)
+			if verr != nil {
+				t.Errorf("encode: %v", verr)
+			}
+			fs.metaKV[string(catalog.DescriptorKey(fakeConsumerID))] = val
+			fs.metaVer++
+		}}
+		svc2 := New(Config{Shards: ls, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		defer func() {
+			if err := svc2.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+		w2, err := svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatalf("Subscribe with max_deliver bump: %v", err)
+		}
+		defer w2.Close()
+		if got := w2.Info().MaxDeliver; got != 42 {
+			t.Fatalf("w2.Info().MaxDeliver = %d, want refreshed 42", got)
+		}
+
+		// Now simulate rename during attach: Subscribe must close w and return OBJECT_NOT_FOUND(CONSUMER).
+		renamed := false
+		ls.onLeading = func(id ids.ShardID) {
+			if id != fakeMetaShard || renamed {
+				return
+			}
+			renamed = true
+			fs.mu.Lock()
+			defer fs.mu.Unlock()
+			delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "c")))
+			fs.metaVer++
+		}
+		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.ObjectNotFound {
+			t.Fatalf("Subscribe after rename during attach = %v, want OBJECT_NOT_FOUND", err)
+		}
+		if got, _ := de.Value(reasons.MetadataObjectType); got != catalog.ObjectConsumer {
+			t.Errorf("objectType = %q, want %q", got, catalog.ObjectConsumer)
+		}
+		if got, _ := de.Value(reasons.MetadataObjectName); got != "public.c" {
+			t.Errorf("objectName = %q, want %q", got, "public.c")
+		}
+		if got := svc2.Workers(fakeConsumerID); got != 1 {
+			t.Fatalf("Workers = %d, want 1 (failed Subscribe must close attached worker)", got)
+		}
+
+		// Simulate DetachInvalid running at v2 while v3 re-binds the name before revalidate runs.
+		fs.mu.Lock()
+		fs.putName(t, fakeNSID, "c", fakeConsumerID, catalog.KindConsumer)
+		fs.metaVer++
+		fs.mu.Unlock()
+		detaching := false
+		ls.onLeading = func(id ids.ShardID) {
+			if id != fakeMetaShard || detaching {
+				return
+			}
+			detaching = true
+			gone, derr := svc2.DetachInvalid(func(ids.ObjectID, catalog.ObjectKind, string, string) (bool, error) { return false, nil })
+			if derr != nil {
+				t.Errorf("DetachInvalid: %v", derr)
+			}
+			if cerr := CloseDispatchers(gone); cerr != nil {
+				t.Errorf("CloseDispatchers: %v", cerr)
+			}
+			fs.mu.Lock()
+			fs.metaVer++
+			fs.mu.Unlock()
+		}
+		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		de, ok = errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.ObjectNotFound {
+			t.Fatalf("Subscribe detached during attach = %v, want OBJECT_NOT_FOUND", err)
+		}
+	})
+}
+
+type hookLeadingShards struct {
+	*fakeShards
+	onLeading func(ids.ShardID)
+}
+
+func (h *hookLeadingShards) Leading(id ids.ShardID) error {
+	if h.onLeading != nil {
+		h.onLeading(id)
+	}
+	return h.fakeShards.Leading(id)
 }

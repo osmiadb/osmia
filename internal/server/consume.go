@@ -21,19 +21,20 @@ import (
 
 // Consume attaches the stream to a Consumer, a Queue, or a Schedule as a
 // worker. The client sends SubscribeInit first, with the name of the target
-// and optionally a tenant, and then PullCredit messages, each of which adds
-// credits: the server sends one event for each credit. With a tenant, the
-// stream takes only the events of that tenant. A tick of a Schedule has its
-// scheduled time and its trigger. A first message that is not
-// SubscribeInit, a second SubscribeInit, a message with no action, credits
-// whose sum passes the largest uint64, and a tenant of a target whose events
-// are not in its partition, such as any tenant of a Schedule, fail with
-// INVALID_REQUEST. A target that is no Consumer, no Queue, and no Schedule
-// fails with OBJECT_NOT_FOUND. The end of the stream
-// leaves the deliveries in progress until their ack_wait passes. When the
-// server stops, it ends the stream with LEADER_UNAVAILABLE after the
-// requests that are not Consume streams ended, also a stream that has not
-// sent SubscribeInit yet.
+// and optionally a tenant, receives one SubscribeResult frame carrying the
+// canonical qualified target name and current max_deliver, and then sends
+// PullCredit messages, each of which adds credits: the server sends one event
+// for each credit. With a tenant, the stream takes only the events of that
+// tenant. A tick of a Schedule has its scheduled time and its trigger. A first
+// message that is not SubscribeInit, a second SubscribeInit, a message with no
+// action, credits whose sum passes the largest uint64, and a tenant of a
+// target whose events are not in its partition, such as any tenant of a
+// Schedule, fail with INVALID_REQUEST. A target that is no Consumer, no Queue,
+// and no Schedule fails with OBJECT_NOT_FOUND. The end of the stream leaves
+// the deliveries in progress until their ack_wait passes. When the server
+// stops, it ends the stream with LEADER_UNAVAILABLE after the requests that
+// are not Consume streams ended, also a stream that has not sent SubscribeInit
+// yet.
 //
 // The node has at most maxConsumeStreams streams of Consume open. A stream
 // past them fails at once with SERVER_BUSY, before it reads a message.
@@ -90,6 +91,18 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 		return err
 	}
 	defer w.Close()
+	info := w.Info()
+	if !s.conns.beginConsumeSend(ctx) {
+		return errStopsConsume
+	}
+	err = stream.Send(&osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}})
+	s.conns.endConsumeSend(ctx)
+	if err != nil {
+		if isClosed(stopped) {
+			return errStopsConsume
+		}
+		return err
+	}
 	if !s.creditReaders.start(func() {
 		if err := receiveCredits(stream, w, stopped); err != nil {
 			cancel(err)
@@ -189,6 +202,7 @@ func deliveredMessage(d delivery.Delivered) *osmiav1.DeliveredMessage {
 		OrderingKey:  d.OrderingKey,
 		RedriveCount: d.RedriveCount,
 		AckWait:      durationpb.New(d.AckWait),
+		MaxDeliver:   d.MaxDeliver,
 		Columns:      make([]*osmiav1.Column, len(d.Columns)),
 		Values:       make([]*osmiav1.Value, len(d.Columns)),
 		CausedBy:     make([]string, len(d.CausedBy)),

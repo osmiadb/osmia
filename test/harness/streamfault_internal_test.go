@@ -28,10 +28,11 @@ type compactServer struct {
 	credits uint32
 	// made is the number of the deliveries, and inProcess holds the number
 	// and the event of each delivery that is in process, by its receipt.
-	made      int
-	inProcess map[string]compactDelivery
-	acked     []string
-	closed    bool
+	made       int
+	subscribed bool
+	inProcess  map[string]compactDelivery
+	acked      []string
+	closed     bool
 	// waitErr, when it is not nil, is the error of each look at the events
 	// that wait.
 	waitErr error
@@ -59,6 +60,10 @@ func (s *compactServer) send(req *osmiav1.ConsumeRequest) error {
 }
 
 func (s *compactServer) receive() (*osmiav1.ConsumeResponse, error) {
+	if !s.subscribed {
+		s.subscribed = true
+		return &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: "public.c_work", MaxDeliver: 20}}}, nil
+	}
 	if s.credits == 0 || len(s.pending) == 0 {
 		s.t.Fatalf("the drive waits for a delivery with %d credits and %d events that wait for a delivery, and no delivery comes", s.credits, len(s.pending))
 	}

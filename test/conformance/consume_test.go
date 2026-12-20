@@ -46,12 +46,15 @@ type consumeStream struct {
 	stream osmiav1connect.DatabaseServiceConsumeClientStream
 	// target is the target of SubscribeInit, which the reader records as
 	// the lease of each receipt in leases.
-	target string
-	leases *sync.Map
-	mu     sync.Mutex
-	got    []*osmiav1.DeliveredMessage
-	err    error
-	ended  bool
+	target        string
+	leases        *sync.Map
+	mu            sync.Mutex
+	subscribed    *osmiav1.SubscribeResult
+	subscribedCnt int
+	msgBeforeSub  bool
+	got           []*osmiav1.DeliveredMessage
+	err           error
+	ended         bool
 	// reader is the call of the reader. Its Wait returns when the reader
 	// returned.
 	reader *testworkers.Calls
@@ -123,9 +126,18 @@ func (c *client) openConsumeIn(t *testing.T, ctx context.Context) *consumeStream
 				s.mu.Unlock()
 				return nil
 			}
-			msg := res.GetMessage()
-			s.got = append(s.got, msg)
-			s.leases.Store(msg.GetReceipt(), lease{target: s.target, tenant: msg.GetTenant()})
+			switch r := res.GetResult().(type) {
+			case *osmiav1.ConsumeResponse_Subscribed:
+				s.subscribed = r.Subscribed
+				s.subscribedCnt++
+			case *osmiav1.ConsumeResponse_Message:
+				if s.subscribedCnt == 0 {
+					s.msgBeforeSub = true
+				}
+				msg := r.Message
+				s.got = append(s.got, msg)
+				s.leases.Store(msg.GetReceipt(), lease{target: s.target, tenant: msg.GetTenant()})
+			}
 			s.mu.Unlock()
 		}
 	})
@@ -152,6 +164,30 @@ func (s *consumeStream) send(t *testing.T, msg *osmiav1.ConsumeRequest) {
 func (s *consumeStream) credit(t *testing.T, n uint32) {
 	t.Helper()
 	s.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: n}}})
+}
+
+// awaitSubscribed waits for the single SubscribeResult handshake frame and
+// fails if the stream ended first, received more than one handshake, or
+// delivered a message before SubscribeResult.
+func (s *consumeStream) awaitSubscribed(t *testing.T) *osmiav1.SubscribeResult {
+	t.Helper()
+	done := procrunner.Until(consumePatience, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.subscribedCnt > 0 || s.ended
+	})
+	if !done {
+		t.Fatalf("the stream of Consume did not send SubscribeResult in %s", consumePatience)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended && s.subscribedCnt == 0 {
+		t.Fatalf("the stream of Consume ended with %v before SubscribeResult", s.err)
+	}
+	if s.subscribedCnt != 1 || s.msgBeforeSub {
+		t.Fatalf("Consume handshake saw subscribedCnt=%d msgBeforeSub=%v, want 1 and false", s.subscribedCnt, s.msgBeforeSub)
+	}
+	return s.subscribed
 }
 
 // next waits for the next delivery of the stream, and returns it.
@@ -1158,6 +1194,266 @@ func TestDropConsumerAndDropStreamCascadeEndActiveConsumeStreams(t *testing.T) {
 				t.Fatalf("delivery after DROP STREAM CASCADE recreate = %v, want e3", m3)
 			}
 			worker.settleOK(t, ackAction(m3.GetReceipt()))
+		},
+	})
+}
+
+// Consume sends one SubscribeResult { target, max_deliver } handshake frame
+// with 0 credits and no x-osmia-catalog-version header across Consumer, Queue,
+// and Schedule, succeeds while SubscribeInit.tenant is fenced (holding
+// deliveries until UNFENCE TENANT), and supports pipelined SubscribeInit +
+// PullCredit + CloseSend.
+func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
+		cl.execDDL(t,
+			sqlStep(createTKString),
+			sqlStep("CREATE SCHEMA s"),
+			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
+			sqlStep("CREATE CONSUMER work ON jobs WITH (max_deliver = 1)"),
+			sqlStep("CREATE STREAM s.jobs (type Nullable(STRING), payload Nullable(BYTES))"),
+			sqlStep("CREATE CONSUMER s.work ON s.jobs WITH (max_deliver = 7)"),
+			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_deliver = 1000)"),
+			sqlStep("CREATE SCHEDULE tick WITH (cron = '* * * * *', max_deliver = 5)"),
+			sqlStep("CREATE STREAM tjobs "+tenantEvents),
+			sqlStep("CREATE CONSUMER tw ON tjobs WITH (max_deliver = 12)"),
+		)
+		for _, tc := range []struct {
+			target     string
+			wantTarget string
+			wantMax    uint64
+		}{
+			{"work", "public.work", 1},
+			{"s.work", "s.work", 7},
+			{"q", "public.q", 1000},
+			{"tick", "public.tick", 5},
+		} {
+			ctx, info := connect.NewClientContext(t.Context())
+			cs := cl.openConsumeIn(t, ctx)
+			cs.mu.Lock()
+			cs.target = tc.target
+			cs.mu.Unlock()
+			cs.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: tc.target}}})
+			sub := cs.awaitSubscribed(t)
+			if sub.GetTarget() != tc.wantTarget || sub.GetMaxDeliver() != tc.wantMax {
+				t.Errorf("SubscribeResult(%q) = {target:%q max_deliver:%d}, want {%q %d}", tc.target, sub.GetTarget(), sub.GetMaxDeliver(), tc.wantTarget, tc.wantMax)
+			}
+			if hdrs := info.ResponseHeader().Values(catalogVersionHeader); len(hdrs) != 0 {
+				t.Errorf("Consume(%q) unexpectedly returned %s=%q", tc.target, catalogVersionHeader, hdrs)
+			}
+			cs.quiet(t)
+		}
+
+		// Non-public schema subscription stays valid across unrelated DDL.
+		custom := cl.consume(t, "s.work")
+		if sub := custom.awaitSubscribed(t); sub.GetTarget() != "s.work" || sub.GetMaxDeliver() != 7 {
+			t.Fatalf("custom schema SubscribeResult = %+v, want s.work max_deliver=7", sub)
+		}
+		cl.execDDL(t, sqlStep("CREATE TABLE s.unrelated (id INT64, PRIMARY KEY (id))"))
+		cl.batch(t, sqlStep("EMIT INTO s.jobs (type, payload) VALUES ('custom', X'01')"))
+		custom.credit(t, 1)
+		if m := custom.next(t); typeOf(m) != "custom" || m.GetMaxDeliver() != 7 {
+			t.Fatalf("custom schema delivery after unrelated DDL = %+v, want custom max_deliver=7", m)
+		}
+
+		// FENCE TENANT: handshake succeeds with 0 credits, deliveries wait until UNFENCE TENANT.
+		cl.emitN(t, "acme", "tjobs", "after-unfence", 1)
+		if _, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), FenceToken: fenceToken("acme"), Steps: []*osmiav1.SqlStep{sqlStep("FENCE TENANT")}}); err != nil {
+			t.Fatalf("FENCE TENANT: %v", err)
+		}
+		fenced := cl.consumeFor(t, "tw", "acme")
+		sub := fenced.awaitSubscribed(t)
+		if sub.GetTarget() != "public.tw" || sub.GetMaxDeliver() != 12 {
+			t.Fatalf("fenced SubscribeResult = %+v, want public.tw max_deliver=12", sub)
+		}
+		fenced.credit(t, 1)
+		fenced.quiet(t)
+		if _, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), FenceToken: fenceToken("acme"), Steps: []*osmiav1.SqlStep{sqlStep("UNFENCE TENANT")}}); err != nil {
+			t.Fatalf("UNFENCE TENANT: %v", err)
+		}
+		if m := fenced.next(t); typeOf(m) != "after-unfence" || m.GetMaxDeliver() != 12 {
+			t.Fatalf("delivery after UNFENCE TENANT = %+v, want after-unfence max_deliver=12", m)
+		}
+
+		// Pipelined SubscribeInit + PullCredit + CloseSend.
+		cl.batch(t, sqlStep("EMIT INTO q (type, payload) VALUES ('pipe', X'01')"))
+		piped := cl.openConsume(t)
+		piped.mu.Lock()
+		piped.target = "q"
+		piped.mu.Unlock()
+		piped.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "q"}}})
+		piped.credit(t, 1)
+		if err := piped.stream.CloseSend(); err != nil {
+			t.Fatalf("CloseSend: %v", err)
+		}
+		if sub := piped.awaitSubscribed(t); sub.GetTarget() != "public.q" || sub.GetMaxDeliver() != 1000 {
+			t.Fatalf("pipelined SubscribeResult = %+v, want public.q max_deliver=1000", sub)
+		}
+		if m := piped.next(t); typeOf(m) != "pipe" || m.GetMaxDeliver() != 1000 {
+			t.Fatalf("pipelined delivery = %+v, want pipe max_deliver=1000", m)
+		}
+	}))
+}
+
+// DeliveredMessage.max_deliver reflects online ALTER {CONSUMER|QUEUE|SCHEDULE}
+// SET (max_deliver = ...) across initial delivery, NAK, ack_wait timeout,
+// DEFER, and reconnect.
+func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
+	parallel(t)
+	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
+		cl.execDDL(t,
+			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
+			sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', retry_delay_min = '1 second', max_deliver = 1000)"),
+			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (ack_wait = '10 seconds', retry_delay_min = '1 second', max_deliver = 10)"),
+			sqlStep("CREATE SCHEDULE tick WITH (cron = '* * * * *', ack_wait = '10 seconds', retry_delay_min = '1 second', max_deliver = 20)"),
+		)
+
+		// Consumer: 1000 -> NAK -> 5 -> timeout -> DEFER -> 1 (reconnect).
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'01')"))
+		cs := cl.consume(t, "w")
+		if sub := cs.awaitSubscribed(t); sub.GetMaxDeliver() != 1000 {
+			t.Fatalf("consumer initial SubscribeResult.max_deliver = %d, want 1000", sub.GetMaxDeliver())
+		}
+		cs.credit(t, 10)
+		m1 := cs.next(t)
+		if m1.GetMaxDeliver() != 1000 || m1.GetDeliverCount() != 1 {
+			t.Fatalf("consumer m1 = max_deliver:%d deliver_count:%d, want 1000/1", m1.GetMaxDeliver(), m1.GetDeliverCount())
+		}
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (max_deliver = 5)"))
+		cl.settleOK(t, nakAction(m1.GetReceipt(), durationpb.New(0), "retry"))
+		m2 := cs.next(t)
+		if m2.GetMaxDeliver() != 5 || m2.GetDeliverCount() != 2 {
+			t.Fatalf("consumer m2 after NAK = max_deliver:%d deliver_count:%d, want 5/2", m2.GetMaxDeliver(), m2.GetDeliverCount())
+		}
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (max_deliver = 4)"))
+		adv(10 * time.Second)
+		cs.quiet(t)
+		adv(2500 * time.Millisecond)
+		m3 := cs.next(t)
+		if m3.GetMaxDeliver() != 4 || m3.GetDeliverCount() != 3 {
+			t.Fatalf("consumer m3 after timeout = max_deliver:%d deliver_count:%d, want 4/3", m3.GetMaxDeliver(), m3.GetDeliverCount())
+		}
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (max_deliver = 6)"))
+		cl.batch(t, sqlStep("DEFER ON w $p1 DELAY INTERVAL '0 seconds'", stringValue(m3.GetReceipt())))
+		m4 := cs.next(t)
+		if m4.GetMaxDeliver() != 6 || m4.GetDeferCount() != 1 {
+			t.Fatalf("consumer m4 after DEFER = max_deliver:%d defer_count:%d, want 6/1", m4.GetMaxDeliver(), m4.GetDeferCount())
+		}
+		cl.settleOK(t, ackAction(m4.GetReceipt()))
+		cs.close(t)
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (max_deliver = 1)"))
+		cs2 := cl.consume(t, "w")
+		if sub := cs2.awaitSubscribed(t); sub.GetMaxDeliver() != 1 {
+			t.Fatalf("consumer reconnect SubscribeResult.max_deliver = %d, want 1", sub.GetMaxDeliver())
+		}
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e2', X'02')"))
+		cs2.credit(t, 1)
+		if m := cs2.next(t); m.GetMaxDeliver() != 1 {
+			t.Fatalf("consumer reconnect delivery max_deliver = %d, want 1", m.GetMaxDeliver())
+		}
+
+		// Queue: 10 -> ALTER 3.
+		cl.batch(t, sqlStep("EMIT INTO q (type, payload) VALUES ('q1', X'01')"))
+		qs := cl.consume(t, "q")
+		if sub := qs.awaitSubscribed(t); sub.GetMaxDeliver() != 10 {
+			t.Fatalf("queue initial SubscribeResult.max_deliver = %d, want 10", sub.GetMaxDeliver())
+		}
+		qs.credit(t, 2)
+		qm1 := qs.next(t)
+		if qm1.GetMaxDeliver() != 10 {
+			t.Fatalf("queue m1 max_deliver = %d, want 10", qm1.GetMaxDeliver())
+		}
+		cl.execDDL(t, sqlStep("ALTER QUEUE q SET (max_deliver = 3)"))
+		cl.settleOK(t, nakAction(qm1.GetReceipt(), durationpb.New(0), "retry"))
+		if qm2 := qs.next(t); qm2.GetMaxDeliver() != 3 || qm2.GetDeliverCount() != 2 {
+			t.Fatalf("queue m2 = max_deliver:%d deliver_count:%d, want 3/2", qm2.GetMaxDeliver(), qm2.GetDeliverCount())
+		}
+
+		// Schedule: 20 -> ALTER 2.
+		cl.batch(t, sqlStep("TRIGGER SCHEDULE tick"))
+		ss := cl.consume(t, "tick")
+		if sub := ss.awaitSubscribed(t); sub.GetMaxDeliver() != 20 {
+			t.Fatalf("schedule initial SubscribeResult.max_deliver = %d, want 20", sub.GetMaxDeliver())
+		}
+		ss.credit(t, 2)
+		sm1 := ss.next(t)
+		if sm1.GetMaxDeliver() != 20 {
+			t.Fatalf("schedule m1 max_deliver = %d, want 20", sm1.GetMaxDeliver())
+		}
+		cl.execDDL(t, sqlStep("ALTER SCHEDULE tick SET (max_deliver = 2)"))
+		cl.settleOK(t, nakAction(sm1.GetReceipt(), durationpb.New(0), "retry"))
+		if sm2 := ss.next(t); sm2.GetMaxDeliver() != 2 || sm2.GetDeliverCount() != 2 {
+			t.Fatalf("schedule m2 = max_deliver:%d deliver_count:%d, want 2/2", sm2.GetMaxDeliver(), sm2.GetDeliverCount())
+		}
+	}))
+}
+
+// Active Consume streams detach with exact OBJECT_NOT_FOUND objectType across
+// DROP CONSUMER, DROP QUEUE, DROP SCHEDULE, ALTER QUEUE ... RENAME TO,
+// RENAME + CREATE in one ExecuteCatalogTx, and two-commit rename-back, while
+// same-tx rename-and-back keeps the stream attached.
+func TestConsumeDetachesWithExactObjectTypeOnDropAndQueueRename(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("Consume requires bidirectional streaming over gRPC"),
+		config: AllConfigs(),
+		send:   BatchOnly("DDL runs in a batch"),
+		run: func(t *testing.T, c combination) {
+			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
+				sqlStep("CREATE CONSUMER w ON jobs"),
+				sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES))"),
+				sqlStep("CREATE QUEUE qd (type Nullable(STRING), payload Nullable(BYTES))"),
+				sqlStep("CREATE QUEUE r (type Nullable(STRING), payload Nullable(BYTES))"),
+				sqlStep("CREATE SCHEDULE tick WITH (cron = '* * * * *')"),
+			)
+
+			// Exact objectType on DROP across Consumer, Queue, and Schedule.
+			cw := cl.consume(t, "w")
+			cw.awaitSubscribed(t)
+			cqd := cl.consume(t, "qd")
+			cqd.awaitSubscribed(t)
+			ct := cl.consume(t, "tick")
+			ct.awaitSubscribed(t)
+			cl.execDDL(t, sqlStep("DROP CONSUMER w"), sqlStep("DROP QUEUE qd"), sqlStep("DROP SCHEDULE tick"))
+			wantError(t, "DROP CONSUMER", outcomeOf(t, "DROP CONSUMER", nil, cw.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "CONSUMER", "objectName": "public.w"})
+			wantError(t, "DROP QUEUE", outcomeOf(t, "DROP QUEUE", nil, cqd.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "QUEUE", "objectName": "public.qd"})
+			wantError(t, "DROP SCHEDULE", outcomeOf(t, "DROP SCHEDULE", nil, ct.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "SCHEDULE", "objectName": "public.tick"})
+
+			// ALTER QUEUE q RENAME TO q2 detaches q, while q2 delivers cleanly.
+			cq := cl.consume(t, "q")
+			cq.awaitSubscribed(t)
+			cl.execDDL(t, sqlStep("ALTER QUEUE q RENAME TO q2"))
+			wantError(t, "ALTER QUEUE q RENAME TO q2", outcomeOf(t, "RENAME q", nil, cq.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "QUEUE", "objectName": "public.q"})
+			cq2 := cl.consume(t, "q2")
+			if sub := cq2.awaitSubscribed(t); sub.GetTarget() != "public.q2" {
+				t.Fatalf("q2 target = %q, want public.q2", sub.GetTarget())
+			}
+
+			// RENAME + CREATE under old name in one ExecuteCatalogTx detaches old q2 stream.
+			cl.execDDL(t, sqlStep("ALTER QUEUE q2 RENAME TO q3"), sqlStep("CREATE QUEUE q2 (type Nullable(STRING), payload Nullable(BYTES))"))
+			wantError(t, "RENAME q2 + CREATE q2", outcomeOf(t, "RENAME+CREATE q2", nil, cq2.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "QUEUE", "objectName": "public.q2"})
+			cq2New := cl.consume(t, "q2")
+			cq2New.awaitSubscribed(t)
+			cq2New.credit(t, 1)
+			cl.batch(t, sqlStep("EMIT INTO q3 (type, payload) VALUES ('to-q3', X'01')"), sqlStep("EMIT INTO q2 (type, payload) VALUES ('to-new-q2', X'02')"))
+			if m := cq2New.next(t); typeOf(m) != "to-new-q2" {
+				t.Fatalf("new q2 got %q, want to-new-q2", typeOf(m))
+			}
+
+			// Same-tx RENAME r -> r2 -> r stays attached; two-commit rename detaches at first commit.
+			cr := cl.consume(t, "r")
+			cr.awaitSubscribed(t)
+			cl.execDDL(t, sqlStep("ALTER QUEUE r RENAME TO r2"), sqlStep("ALTER QUEUE r2 RENAME TO r"))
+			cr.credit(t, 1)
+			cl.batch(t, sqlStep("EMIT INTO r (type, payload) VALUES ('same-tx', X'03')"))
+			if m := cr.next(t); typeOf(m) != "same-tx" {
+				t.Fatalf("same-tx rename-back stream got %q, want same-tx", typeOf(m))
+			}
+			cl.execDDL(t, sqlStep("ALTER QUEUE r RENAME TO r2"))
+			cl.execDDL(t, sqlStep("ALTER QUEUE r2 RENAME TO r"))
+			wantError(t, "two-commit rename", outcomeOf(t, "two-commit rename", nil, cr.end(t)), connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "QUEUE", "objectName": "public.r"})
 		},
 	})
 }

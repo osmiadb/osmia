@@ -33,6 +33,10 @@ func consumeOne(t *testing.T, env *testServerEnv, target string, tn *osmiav1.Ten
 	if err := stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: target, Tenant: tn}}}); err != nil {
 		t.Fatalf("send SubscribeInit: %v", err)
 	}
+	subRes, err := stream.Receive()
+	if err != nil || subRes.GetSubscribed() == nil {
+		t.Fatalf("receive SubscribeResult of %s = %v, %v", target, subRes, err)
+	}
 	if err := stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}); err != nil {
 		t.Fatalf("send PullCredit: %v", err)
 	}

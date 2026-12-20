@@ -12,6 +12,7 @@ type faultHooks struct{}
 
 func (h *faultHooks) onAfterApply(logentry.LSN)                               {}
 func (h *faultHooks) onBeforeApply(*shardUnit, logentry.LSN)                  {}
+func (h *faultHooks) onBeforeDetachInvalid(*shardUnit, logentry.LSN)          {}
 func (h *faultHooks) onBeforeTerm(*shardUnit)                                 {}
 func (h *faultHooks) onAfterBuild(*shardUnit)                                 {}
 func (h *faultHooks) onBeforeView(*shardUnit)                                 {}

@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -57,6 +58,55 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 		}
 		if _, err := w.Next(t.Context()); reasonOf(err) != reasons.ObjectNotFound {
 			t.Errorf("the worker of a Consumer that the catalog does not have = %v, want OBJECT_NOT_FOUND", err)
+		}
+	})
+}
+
+// Installing a Meta snapshot whose catalog no longer binds public.q to the
+// Queue ID (because the Queue was renamed to q2 after the snapshot) detaches
+// the worker subscribed to public.q with OBJECT_NOT_FOUND (QUEUE), while
+// keeping subscriptions whose name binding matches the snapshot attached.
+func TestAnInstallOnMetaDetachesRenamedQueueWithQueueObjectType(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, lead, codes, _ := openMemNode(t, vfs.NewMem())
+		defer func() {
+			if err := n.Close(t.Context(), false); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt exit codes: %v", *codes)
+			}
+		}()
+		execSQLTenant(t, lead, "", "CREATE QUEUE q (payload BYTES)", "CREATE QUEUE keep_q (payload BYTES)")
+		oldMeta, err := n.meta.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = oldMeta.Close() }()
+		execSQLTenant(t, lead, "", "ALTER QUEUE q RENAME TO q2")
+
+		wRenamed, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wRenamed.Close()
+		wKept, err := n.Delivery().Subscribe(t.Context(), "public.keep_q", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wKept.Close()
+
+		gone, err := n.installed(n.meta, oldMeta)
+		if err = errors.Join(err, delivery.CloseDispatchers(gone)); err != nil {
+			t.Fatal(err)
+		}
+		_, err = wRenamed.Next(t.Context())
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.ObjectNotFound || !hasValue(de, reasons.MetadataObjectType, catalog.ObjectQueue) || !hasValue(de, reasons.MetadataObjectName, "public.q2") {
+			t.Fatalf("after Meta snapshot install, wRenamed got %v, want OBJECT_NOT_FOUND of QUEUE public.q2", err)
+		}
+		if wKept.Closed() {
+			t.Fatal("after Meta snapshot install, unchanged subscription public.keep_q was closed")
 		}
 	})
 }

@@ -2,10 +2,12 @@ package node
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -163,8 +165,9 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "jobs")},
 			logentry.TableDelete{Key: catalog.DescriptorKey(q.ID)},
 		}, nil)
-		if _, err := w.Next(t.Context()); reasonOf(err) != reasons.ObjectNotFound {
-			t.Fatalf("the worker of a dropped queue gets %v, want OBJECT_NOT_FOUND", err)
+		_, err = w.Next(t.Context())
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ObjectNotFound || !hasValue(e, reasons.MetadataObjectType, catalog.ObjectQueue) || !hasValue(e, reasons.MetadataObjectName, "public.jobs") {
+			t.Fatalf("the worker of a dropped queue gets %v, want OBJECT_NOT_FOUND of QUEUE public.jobs", err)
 		}
 		for name, span := range map[string]keyspace.Span{
 			"events": streamkey.StreamEventGroupSpan(q.ID), "counts": streamkey.StreamMetaGroupSpan(q.ID),
@@ -176,6 +179,79 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 		}
 		if _, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0); reasonOf(err) != reasons.ObjectNotFound {
 			t.Fatalf("a subscription to the dropped queue = %v, want OBJECT_NOT_FOUND", err)
+		}
+	})
+}
+
+// A rename of a Queue detaches workers bound to the old name with
+// OBJECT_NOT_FOUND (QUEUE), including when the same commit recreates a Queue
+// under the old name. A same-tx rename-and-back keeps the worker attached,
+// while two separate commits detach at the first commit.
+func TestQueueRenameDetachesOldNameAndHandlesRenameBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		q := testQueueDef()
+		q.ID = createQueue(t, n, "q", q)
+
+		wSame, err := n.Delivery().Subscribe(t.Context(), "q", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wSame.Close()
+		// Same-tx RENAME q -> q2 -> q leaves public.q -> q.ID unchanged.
+		target, err := catalog.EncodeNameTarget(q.Object())
+		if err != nil {
+			t.Fatal(err)
+		}
+		changeCatalog(t, n, []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "q")},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "q2"), Value: target},
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "q2")},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "q"), Value: target},
+		}, nil)
+		if wSame.Closed() {
+			t.Fatal("same-tx rename q -> q2 -> q unexpectedly detached public.q")
+		}
+
+		// Two-commit rename detaches public.q on the first commit.
+		changeCatalog(t, n, []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "q")},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "q2"), Value: target},
+		}, nil)
+		_, err = wSame.Next(t.Context())
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ObjectNotFound || !hasValue(e, reasons.MetadataObjectType, catalog.ObjectQueue) || !hasValue(e, reasons.MetadataObjectName, "public.q") {
+			t.Fatalf("after rename q -> q2, worker got %v, want OBJECT_NOT_FOUND of QUEUE public.q", err)
+		}
+
+		// Rename q2 -> q3 and create a new Queue named q2 in one commit.
+		wOld, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wOld.Close()
+		qNewID, err := n.metaAdj.NewObjectID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		qNew := testQueueDef()
+		qNew.ID = catalog.ObjectID(qNewID)
+		newTarget, err := catalog.EncodeNameTarget(qNew.Object())
+		if err != nil {
+			t.Fatal(err)
+		}
+		newDesc, err := catalog.EncodeDescriptor(&qNew)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changeCatalog(t, n, []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "q2")},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "q3"), Value: target},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "q2"), Value: newTarget},
+			logentry.TablePut{Key: catalog.DescriptorKey(qNew.ID), Value: newDesc},
+		}, []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}})
+		_, err = wOld.Next(t.Context())
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ObjectNotFound || !hasValue(e, reasons.MetadataObjectType, catalog.ObjectQueue) || !hasValue(e, reasons.MetadataObjectName, "public.q2") {
+			t.Fatalf("after rename q2 -> q3 + create q2, old worker got %v, want OBJECT_NOT_FOUND of QUEUE public.q2", err)
 		}
 	})
 }

@@ -57,33 +57,17 @@ func newCatalogSyncer(n *Node, baseVersion logentry.LSN) *CatalogSyncer {
 	}
 }
 
-// RecordDelta records a committed Meta catalog-changing entry at version,
+// recordDelta records a committed Meta catalog-changing entry at version,
 // before Meta applies it. Mutations unrelated to catalog sync (such as Meta
 // idempotency keys or ShardMap) are excluded while catalog keys and
 // dropped-table TableDeleteRange spans are preserved. The deletion of the
 // definition of a Stream or of a Consumer, which the state of Meta before
-// the entry holds, gets the mutations that delete it from a Data Shard.
-func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) error {
-	dropped, schedules, err := s.recordDelta(version, mutations)
-	if err != nil {
-		return err
-	}
-	if schedules {
-		s.node.transitions.wake()
-	}
-	for _, id := range dropped {
-		err = errors.Join(err, s.node.consumers.Drop(id))
-	}
-	return err
-}
-
-// recordDelta records the catalog delta of mutations at version and returns
-// the IDs of any Consumers whose definitions were deleted by the entry, and
-// whether the entry puts or deletes the definition of a Schedule. Such an
-// entry raises the version that the Global Shard needs for the firing.
-func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.Mutation) (droppedConsumers []ids.ObjectID, schedules bool, err error) {
+// the entry holds, gets the mutations that delete it from a Data Shard. It
+// returns whether the entry puts or deletes the definition of a Schedule,
+// which raises the version that the Global Shard needs for the firing.
+func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.Mutation) (schedules bool, err error) {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
-		return nil, false, nil
+		return false, nil
 	}
 	var kept []logentry.Mutation
 	for _, m := range mutations {
@@ -96,19 +80,16 @@ func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.M
 				})
 				put, err := putsSchedule(m)
 				if err != nil {
-					return nil, false, err
+					return false, err
 				}
 				schedules = schedules || put
 			}
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
 				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
-				drop, consumerID, err := s.droppedObject(m.Key)
+				drop, err := s.droppedObject(m.Key)
 				if err != nil {
-					return nil, false, err
-				}
-				if consumerID != 0 {
-					droppedConsumers = append(droppedConsumers, consumerID)
+					return false, err
 				}
 				schedules = schedules || slices.ContainsFunc(drop, deletesScheduleState)
 				kept = append(kept, drop...)
@@ -128,7 +109,7 @@ func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.M
 	if schedules {
 		s.schedules = max(s.schedules, version)
 	}
-	return droppedConsumers, schedules, nil
+	return schedules, nil
 }
 
 // putsSchedule reports whether m puts the definition of a Schedule.
@@ -165,37 +146,27 @@ func (s *CatalogSyncer) scheduleVersion() logentry.LSN {
 
 // droppedObject returns the mutations that delete a Stream, a Consumer, a
 // Queue, or a Schedule from a Data Shard when key is the descriptor key of
-// one in the state of Meta, plus the object ID of the workers to detach
-// when key is the descriptor of a Consumer, a Queue, or a Schedule.
-func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, ids.ObjectID, error) {
+// one in the state of Meta.
+func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, error) {
 	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
-		return nil, 0, nil
+		return nil, nil
 	}
 	id, err := catalog.DecodeDescriptorKey(key)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	v, err := s.node.meta.machine.Views().View()
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	d, found, err := catalog.Get(v.Get).Descriptor(id)
 	if cerr := v.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil || !found {
-		return nil, 0, err
+		return nil, err
 	}
-	var consumerID ids.ObjectID
-	switch d := d.(type) {
-	case *catalog.Consumer:
-		consumerID = d.ID
-	case *catalog.Queue:
-		consumerID = d.ID
-	case *catalog.Schedule:
-		consumerID = d.ID
-	}
-	return catalog.DropMutations(d), consumerID, nil
+	return catalog.DropMutations(d), nil
 }
 
 func (s *CatalogSyncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, bool) {

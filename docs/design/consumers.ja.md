@@ -116,10 +116,11 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
 * 配信の `EXTEND` は単一リースの `Extend` RPC（`ExtendRequest.delivery` に対象の `<consumer|queue|schedule>`、`TENANT KEY` 付き対象では `tenant` を指定）で送り、期限を受け付けた時点から `ack_wait` 後に延ばす。`receipt` の照合より先にカタログ上で対象の存在（Consumer、Queue、Schedule のどれでもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `CONSUME` 権限と、`TENANT KEY` 付き対象ではそのテナント型の `ANY TENANT` または同じテナントに縛られた JWT。不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH`、別対象または無効な `receipt` では `RECEIPT_INVALID` を返す（空の `receipt` や `target` 未設定はそれぞれ `INVALID_VALUE`・`INVALID_REQUEST`）。延長の回数に上限はなく、`receipt` と、[未決着イベントを読む](#未決着イベントを読む)（`unsettled_events(<consumer|queue>)`）の `_delivered_at` は変わらず、`_due_at` だけが新しい期限に更新される。
 * 1 回の配信の `ack_wait` は、配信した時点の設定値で決まる。配信のメッセージは、この値を運ぶ（[API](api.ja.md#grpc-サービス定義)）。`EXTEND` で延ばす長さも、この値である。
 * `ALTER CONSUMER` または `ALTER QUEUE` で `ack_wait` を変えても、すでに配信したイベントの期限は変わらない。変えた値は、変更の後の配信から使う。
+* 配信のメッセージは、その配信を決定した時点の設定値 `max_deliver` も運ぶ（[API](api.ja.md#grpc-サービス定義)）。`ALTER CONSUMER`、`ALTER QUEUE`、または `ALTER SCHEDULE` で `max_deliver` を変えると、変更の後に決定する配信から新しい値が載る。`NAK` や期限切れで DLQ へ移すかの判定には、その判定時の対象の設定値を使う。
 
 ## 配信と順序
 
-* 1 つの Consumer または 1 つの Queue には何本でも `Consume` ストリームをつなげる。接続したワーカーは 1 つの消費グループとして配信を分け合い、各ワーカーが出したクレジットに応じて振り分けられる。
+* 1 つの Consumer または 1 つの Queue には何本でも `Consume` ストリームをつなげる。接続したワーカーは 1 つの消費グループとして配信を分け合い、各ワーカーが出したクレジットに応じて振り分けられる。単一テナントの `SubscribeInit.tenant` が `FENCE TENANT` 中であっても、購読確立と `SubscribeResult` の送信は成功し、配信だけが `UNFENCE TENANT` まで止まる。
 * テナント ID を持つイベントを購読できる認証情報の規則は、[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)にある。
 * 同じ Tenant Shard に属するテナント（[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) で遮断中のテナントを除く）の間では、ラウンドロビンで公平に配信する（再配信待ち・先送り待ちからの再配信を含め、配信件数の差は 1 を超えない）。Fence 中のテナントのイベントは `UNFENCE TENANT` まで配信しない。異なるシャードにまたがる配信では、入口ノードが対象シャード間でクレジットを配分する（[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)）。
 * テナントごとに配信の割合を変える設定（重み）は、持たない。同じシャードに属するテナントは、同じ割合で配信を受ける。特定のテナントに多くの処理を割り当てたい場合は、そのテナントを専用シャードへピン留めするか、別の Stream（と Consumer）または Queue で受け取る。

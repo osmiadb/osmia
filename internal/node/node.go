@@ -1086,13 +1086,12 @@ func (a shardApplier) AppliedLSN() logentry.LSN {
 func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
-	var droppedConsumers []ids.ObjectID
 	var schedules bool
 	if sh.id == shardmap.MetaID {
 		e, err := logentry.DecodeEntry(lsn, data)
 		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 			var rerr error
-			droppedConsumers, schedules, rerr = n.syncer.recordDelta(lsn, e.Mutations)
+			schedules, rerr = n.syncer.recordDelta(lsn, e.Mutations)
 			if rerr != nil {
 				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
 			}
@@ -1113,9 +1112,11 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	if err != nil {
 		return err
 	}
-	for _, id := range droppedConsumers {
-		if err := n.consumers.Drop(id); err != nil {
+	if sh.id == shardmap.MetaID && catalogChanged {
+		n.hooks.onBeforeDetachInvalid(sh, lsn)
+		if err := n.detachInvalidSubscriptions(sh); err != nil {
 			n.stopOnFailure(err)
+			return err
 		}
 	}
 	if schedules {
@@ -1137,6 +1138,22 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 		return nil
 	}
 	return n.checkpoint()
+}
+
+// detachInvalidSubscriptions detaches active subscriptions whose name binding
+// no longer resolves to (kind, id) in Meta's committed catalog, closing the
+// Meta view before closing their dispatchers so no KV view is pinned across
+// dispatcher shutdown.
+func (n *Node) detachInvalidSubscriptions(sh *shardUnit) error {
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		return fmt.Errorf("open the catalog view of shard %q to detach invalid subscriptions: %w", sh.id, err)
+	}
+	gone, derr := n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+		return delivery.SubscriptionValid(v.Get, id, kind, schema, object)
+	})
+	cerr := v.Close()
+	return errors.Join(derr, cerr, delivery.CloseDispatchers(gone))
 }
 
 // applyGlobal applies the entry at lsn to the State Machine of the Global

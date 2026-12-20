@@ -117,10 +117,11 @@ type Service struct {
 	stopOnFailure func(error)
 
 	mu sync.Mutex
-	// subs holds the subscriptions of each Consumer with workers, by the
-	// tenant of their workers: the zero Key for the workers of every
-	// tenant. A Consumer with no subscription has no entry.
-	subs map[ids.ObjectID]map[tenant.Key]*subscription
+	// subs holds the subscriptions of each Consumer, Queue, or Schedule with
+	// workers, keyed by its qualified name and the tenant of its workers (the
+	// zero Key for workers of every tenant). An object with no subscription
+	// has no entry.
+	subs map[ids.ObjectID]map[subKey]*subscription
 	// live holds the subscriptions whose dispatcher is registered: those of
 	// subs, and those that left subs while their dispatcher closes.
 	live map[*subscription]bool
@@ -136,7 +137,7 @@ func New(cfg Config) *Service {
 		shards:        cfg.Shards,
 		executor:      cfg.Executor,
 		stopOnFailure: cfg.StopOnFailure,
-		subs:          map[ids.ObjectID]map[tenant.Key]*subscription{},
+		subs:          map[ids.ObjectID]map[subKey]*subscription{},
 		live:          map[*subscription]bool{},
 		ctx:           ctx,
 		cancel:        cancel,
@@ -205,17 +206,66 @@ func (s *Service) DetachShard(shardID ids.ShardID, closeErr error) error {
 	return err
 }
 
-// DetachMissing detaches with OBJECT_NOT_FOUND the workers of each Consumer
-// that exists reports missing from the catalog, and removes its
-// subscription. It does not wait, and returns the subscriptions, whose
-// dispatchers the caller closes with CloseDispatchers.
-func (s *Service) DetachMissing(exists func(id ids.ObjectID) (bool, error)) ([]*Subscription, error) {
+type subKey struct {
+	schema string
+	object string
+	tenant tenant.Key
+}
+
+type subBinding struct {
+	id     ids.ObjectID
+	kind   catalog.ObjectKind
+	schema string
+	object string
+}
+
+func compareSubKey(a, b subKey) int {
+	if c := cmp.Compare(a.schema, b.schema); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.object, b.object); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.tenant.TypeID(), b.tenant.TypeID()); c != 0 {
+		return c
+	}
+	x, _ := a.tenant.Get()
+	y, _ := b.tenant.Get()
+	return cmp.Compare(x, y)
+}
+
+func compareSubBinding(a, b subBinding) int {
+	if c := cmp.Compare(a.id, b.id); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.kind, b.kind); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.schema, b.schema); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.object, b.object)
+}
+
+// DetachInvalid detaches with OBJECT_NOT_FOUND the workers of every
+// subscription whose (id, kind, schema, object) binding valid reports as no
+// longer valid, and removes only those matching subscriptions. It evaluates
+// valid outside s.mu, does not wait to close dispatchers, and returns the
+// detached subscriptions (including any already detached when valid returns
+// an error) for CloseDispatchers.
+func (s *Service) DetachInvalid(valid func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error)) ([]*Subscription, error) {
 	s.mu.Lock()
-	ids := slices.Sorted(maps.Keys(s.subs))
+	seen := map[subBinding]struct{}{}
+	for _, byKey := range s.subs {
+		for sub := range maps.Values(byKey) {
+			seen[subBinding{id: sub.id, kind: sub.kind, schema: sub.schema, object: sub.object}] = struct{}{}
+		}
+	}
+	bindings := slices.SortedFunc(maps.Keys(seen), compareSubBinding)
 	s.mu.Unlock()
 	var gone []*Subscription
-	for _, id := range ids {
-		ok, err := exists(id)
+	for _, b := range bindings {
+		ok, err := valid(b.id, b.kind, b.schema, b.object)
 		if err != nil {
 			return gone, err
 		}
@@ -223,32 +273,22 @@ func (s *Service) DetachMissing(exists func(id ids.ObjectID) (bool, error)) ([]*
 			continue
 		}
 		s.mu.Lock()
-		subs := s.subsOf(id)
-		s.mu.Unlock()
-		for _, sub := range subs {
-			sub.detach(catalog.NotFound(catalog.ObjectConsumer, sub.nameIdent))
+		byKey := s.subs[b.id]
+		var keys []subKey
+		for k, sub := range byKey {
+			if sub.kind == b.kind && sub.schema == b.schema && sub.object == b.object {
+				keys = append(keys, k)
+			}
+		}
+		slices.SortFunc(keys, compareSubKey)
+		for _, k := range keys {
+			sub := byKey[k]
+			sub.detachLocked(catalog.NotFoundKind(sub.kind, sub.nameIdent))
 			gone = append(gone, &Subscription{sub: sub})
 		}
+		s.mu.Unlock()
 	}
 	return gone, nil
-}
-
-// Drop removes the subscriptions of a dropped Consumer id, fails all
-// attached workers at once with OBJECT_NOT_FOUND so that waiting workers
-// wake, and closes their dispatchers.
-func (s *Service) Drop(id ids.ObjectID) error {
-	s.mu.Lock()
-	subs := s.subsOf(id)
-	s.mu.Unlock()
-	var err error
-	for _, sub := range subs {
-		kind := catalog.KindConsumer
-		if sub.schedule {
-			kind = catalog.KindSchedule
-		}
-		err = errors.Join(err, sub.end(catalog.NotFoundKind(kind, sub.nameIdent)))
-	}
-	return err
 }
 
 // Ready records that the Consumers consumers can have events to deliver on
@@ -285,36 +325,56 @@ func (s *Service) SubscriptionCount() int {
 	return len(s.subs)
 }
 
-// ConsumerIn reports whether the descriptor id of a Consumer, a Queue, or a
-// Schedule exists in the catalog read by get.
-func ConsumerIn(get func([]byte) ([]byte, bool, error), id catalog.ObjectID) (bool, error) {
-	d, found, err := catalog.Get(get).Descriptor(id)
-	if err != nil || !found {
-		return false, err
-	}
-	switch d.(type) {
-	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
-		return true, nil
-	}
-	return false, nil
+// SubscriptionValid reports whether schema.object in the catalog read by get
+// still resolves to (kind, id) with a matching Consumer, Queue, or Schedule
+// descriptor. A catalog read error is returned instead of reporting absence.
+func SubscriptionValid(get func([]byte) ([]byte, bool, error), id catalog.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+	valid, _, err := subscriptionState(get, id, kind, schema, object)
+	return valid, err
 }
 
-// subsOf returns the subscriptions of the Consumer id, the one of every
-// tenant first and then those of one tenant, in the order of their tenants.
-// The caller holds s.mu.
+func subscriptionState(get func([]byte) ([]byte, bool, error), id catalog.ObjectID, kind catalog.ObjectKind, schema, object string) (valid bool, maxDeliver uint64, err error) {
+	cat := catalog.Get(get)
+	ns, found, err := cat.Name(catalog.NoNamespace, schema)
+	if err != nil || !found || ns.Kind != catalog.KindNamespace {
+		return false, 0, err
+	}
+	target, found, err := cat.Name(ns.ID, object)
+	if err != nil || !found || target.ID != id || target.Kind != kind {
+		return false, 0, err
+	}
+	d, found, err := cat.Descriptor(id)
+	if err != nil || !found {
+		return false, 0, err
+	}
+	md, ok := descriptorMaxDeliver(d, kind)
+	if !ok {
+		return false, 0, nil
+	}
+	return true, md, nil
+}
+
+func descriptorMaxDeliver(d catalog.Descriptor, kind catalog.ObjectKind) (uint64, bool) {
+	switch d := d.(type) {
+	case *catalog.Consumer:
+		return d.MaxDeliver, kind == catalog.KindConsumer
+	case *catalog.Queue:
+		return d.MaxDeliver, kind == catalog.KindQueue
+	case *catalog.Schedule:
+		return d.MaxDeliver, kind == catalog.KindSchedule
+	default:
+		return 0, false
+	}
+}
+
+// subsOf returns the subscriptions of id in deterministic order of qualified
+// name and tenant. The caller holds s.mu.
 func (s *Service) subsOf(id ids.ObjectID) []*subscription {
-	byTenant := s.subs[id]
-	keys := slices.SortedFunc(maps.Keys(byTenant), func(a, b tenant.Key) int {
-		if c := cmp.Compare(a.TypeID(), b.TypeID()); c != 0 {
-			return c
-		}
-		x, _ := a.Get()
-		y, _ := b.Get()
-		return cmp.Compare(x, y)
-	})
+	byKey := s.subs[id]
+	keys := slices.SortedFunc(maps.Keys(byKey), compareSubKey)
 	out := make([]*subscription, len(keys))
 	for i, k := range keys {
-		out[i] = byTenant[k]
+		out[i] = byKey[k]
 	}
 	return out
 }
@@ -322,51 +382,56 @@ func (s *Service) subsOf(id ids.ObjectID) []*subscription {
 // remove takes sub from the subscriptions of the service, when it is there.
 // The caller holds s.mu.
 func (s *Service) remove(sub *subscription) bool {
-	byTenant := s.subs[sub.id]
-	if byTenant[sub.tenant] != sub {
+	byKey := s.subs[sub.id]
+	k := sub.key()
+	if byKey[k] != sub {
 		return false
 	}
-	delete(byTenant, sub.tenant)
-	if len(byTenant) == 0 {
+	delete(byKey, k)
+	if len(byKey) == 0 {
 		delete(s.subs, sub.id)
 	}
 	return true
 }
 
-// attach adds a worker to the subscription of the Consumer id of the Stream
+// attach adds a worker to the subscription of (id, kind, schema, object) on
 // stream for the tenant tn, or for every tenant with the zero Key, and
-// registers its dispatcher when it has none. schedule is true for a
-// Schedule, whose ticks are on the Global Shard alone. Every shard of the
-// subscription can then have events to deliver. After the service stopped,
-// the worker is detached.
-func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, name string, nameIdent dberr.Ident, tn tenant.Key, schedule bool) *Worker {
+// registers its dispatcher when it has none. Every shard of the subscription
+// can then have events to deliver. After the service stopped, the worker is
+// detached.
+func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident, tn tenant.Key, maxDeliver uint64) *Worker {
 	dataShards := s.shards.DataShards()
+	name := nameIdent.String()
+	k := subKey{schema: schema, object: object, tenant: tn}
+	info := SubscribeInfo{Target: name, MaxDeliver: maxDeliver}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sub, ok := s.subs[id][tn]
+	sub, ok := s.subs[id][k]
 	if !ok {
 		sub = &subscription{
 			s:         s,
 			id:        id,
 			stream:    stream,
+			kind:      kind,
+			schema:    schema,
+			object:    object,
 			name:      name,
 			nameIdent: nameIdent,
 			tenant:    tn,
-			schedule:  schedule,
 			ready:     map[ids.ShardID]bool{},
 			signals:   map[ids.ShardID]uint64{},
 		}
 		if s.ctx.Err() != nil {
-			return &Worker{sub: sub, closed: true, signal: make(chan struct{}, 1)}
+			return &Worker{sub: sub, info: info, closed: true, signal: make(chan struct{}, 1)}
 		}
 		sub.task = s.executor.Register("dispatcher of the consumer "+name, background.Autonomous, sub.step, sub.failed)
 		if s.subs[id] == nil {
-			s.subs[id] = map[tenant.Key]*subscription{}
+			s.subs[id] = map[subKey]*subscription{}
 		}
-		s.subs[id][tn] = sub
+		s.subs[id][k] = sub
 		s.live[sub] = true
 	}
-	w := &Worker{sub: sub, signal: make(chan struct{}, 1)}
+	w := &Worker{sub: sub, info: info, signal: make(chan struct{}, 1)}
 	sub.workers = append(sub.workers, w)
 	for _, shID := range dataShards {
 		sub.ready[shID] = true
@@ -376,19 +441,21 @@ func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, name string,
 	return w
 }
 
-// subscription is a Consumer with workers, of every tenant or of one. Its
+// subscription is a Consumer, Queue, or Schedule with workers, bound to one
+// qualified name and tenant (or every tenant when tenant is zero). Its
 // dispatcher asks the shards for deliveries while the workers have credits.
 type subscription struct {
 	s         *Service
 	id        ids.ObjectID
 	stream    logentry.StreamID
+	kind      catalog.ObjectKind
+	schema    string
+	object    string
 	name      string
 	nameIdent dberr.Ident
 	// tenant is the tenant of the workers, or the zero Key for the workers
-	// of every tenant. schedule is true for a Schedule, whose events are on
-	// the Global Shard alone.
-	tenant   tenant.Key
-	schedule bool
+	// of every tenant.
+	tenant tenant.Key
 	// task is the dispatcher, or nil for a subscription that attached after
 	// the service stopped.
 	task *background.Task
@@ -400,6 +467,10 @@ type subscription struct {
 	ready   map[ids.ShardID]bool
 	signals map[ids.ShardID]uint64
 	next    int
+}
+
+func (sub *subscription) key() subKey {
+	return subKey{schema: sub.schema, object: sub.object, tenant: sub.tenant}
 }
 
 func (sub *subscription) wake() {
@@ -416,6 +487,11 @@ func (sub *subscription) end(closeErr error) error {
 func (sub *subscription) detach(closeErr error) {
 	s := sub.s
 	s.mu.Lock()
+	sub.detachLocked(closeErr)
+	s.mu.Unlock()
+}
+
+func (sub *subscription) detachLocked(closeErr error) {
 	for _, w := range sub.workers {
 		w.closed = true
 		w.closeErr = closeErr
@@ -425,8 +501,7 @@ func (sub *subscription) detach(closeErr error) {
 		signal(w.signal)
 	}
 	sub.workers = nil
-	s.remove(sub)
-	s.mu.Unlock()
+	sub.s.remove(sub)
 }
 
 func (sub *subscription) closeDispatcher() error {
@@ -446,16 +521,41 @@ func (sub *subscription) closeDispatcher() error {
 	return err
 }
 
-// Worker is a worker attached to a Consumer: the deliveries for it, and its
-// credits. Its methods are safe for concurrent use.
+// SubscribeInfo holds the canonical qualified target name and max_deliver
+// observed when a worker attached.
+type SubscribeInfo struct {
+	Target     string
+	MaxDeliver uint64
+}
+
+// Worker is a worker attached to a Consumer, Queue, or Schedule: the
+// deliveries for it, and its credits. Its methods are safe for concurrent use.
 type Worker struct {
 	sub *subscription
 	// The fields below are under sub.s.mu.
+	info     SubscribeInfo
 	credits  uint64
 	queue    []Delivered
 	closed   bool
 	closeErr error
 	signal   chan struct{}
+}
+
+// Info returns the canonical qualified target name and max_deliver observed
+// when w attached.
+func (w *Worker) Info() SubscribeInfo {
+	s := w.sub.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return w.info
+}
+
+func (w *Worker) refreshMaxDeliver(maxDeliver uint64) (closed bool, closeErr error) {
+	s := w.sub.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.info.MaxDeliver = maxDeliver
+	return w.closed, w.closeErr
 }
 
 // Delivered is a delivery of an event to a worker.
@@ -493,6 +593,7 @@ type Delivered struct {
 	// none.
 	OrderingKey string
 	AckWait     time.Duration
+	MaxDeliver  uint64
 	// HasTick is true for a tick of a Schedule, with its scheduled time
 	// ScheduledAt and what added it, Trigger.
 	HasTick     bool
@@ -533,7 +634,7 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog, shards...); err != nil {
 		return nil, err
 	}
-	w := s.attach(t.id, t.stream, t.qualified.String(), t.qualified, tn, t.kind == catalog.KindSchedule)
+	w := s.attach(t.id, t.stream, t.kind, t.schemaName, t.objectName, t.qualified, tn, t.maxDeliver)
 	// A term that ended before the attach did not detach the worker.
 	if err := s.shards.Leading(s.shards.MetaShard()); err != nil {
 		w.Close()
@@ -546,14 +647,24 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 		}
 	}
 	if s.shards.MetaCatalogVersion() > t.version {
-		exists, err := s.consumerExists(t.id)
+		valid, maxDeliver, err := s.revalidate(t.id, t.kind, t.schemaName, t.objectName)
 		if err != nil {
 			w.Close()
 			return nil, err
 		}
-		if !exists {
+		if !valid {
 			w.Close()
-			return nil, catalog.NotFoundKind(catalog.KindConsumer, t.qualified)
+			return nil, catalog.NotFoundKind(t.kind, t.qualified)
+		}
+		if closed, closeErr := w.refreshMaxDeliver(maxDeliver); closed {
+			w.Close()
+			if closeErr != nil {
+				return nil, closeErr
+			}
+			if s.ctx.Err() != nil {
+				return nil, dberr.New(reasons.LeaderUnavailable, "the server stops, so it accepts no new subscription; connect again")
+			}
+			return nil, catalog.NotFoundKind(t.kind, t.qualified)
 		}
 	}
 	return w, nil
@@ -586,15 +697,18 @@ func (s *Service) partitionShard(tn tenant.Key) (ids.ShardID, error) {
 	return s.shards.ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
 }
 
-// consumerExists reports whether the descriptor id of a Consumer, a Queue,
-// or a Schedule exists in Meta.
-func (s *Service) consumerExists(id catalog.ObjectID) (bool, error) {
+// revalidate rechecks that (id, kind, schema, object) is still valid in Meta
+// and returns its current max_deliver when valid.
+func (s *Service) revalidate(id catalog.ObjectID, kind catalog.ObjectKind, schema, object string) (valid bool, maxDeliver uint64, err error) {
 	v, err := s.shards.OpenMetaView()
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	defer func() { _ = v.Close() }()
-	return ConsumerIn(v.Get, id)
+	valid, maxDeliver, err = subscriptionState(v.Get, id, kind, schema, object)
+	if cerr := v.Close(); err == nil {
+		err = cerr
+	}
+	return valid, maxDeliver, err
 }
 
 // eventTarget is a Consumer, a Queue, a Stream, or a Schedule that a request
@@ -604,11 +718,15 @@ type eventTarget struct {
 	// id is the object ID of the target, and stream the object ID of its
 	// Stream: the Stream of a Consumer, and the target itself otherwise.
 	id, stream catalog.ObjectID
+	// schemaName and objectName are the validated namespace and object names.
+	schemaName, objectName string
 	// qualified is the validated name of the target with its namespace.
 	qualified dberr.Ident
 	// schema is the definition of the events of the target, which says
 	// the partition of its events.
 	schema *catalog.EventSchema
+	// maxDeliver is the max_deliver policy of a Consumer, Queue, or Schedule.
+	maxDeliver uint64
 	// version is Meta's catalog version at the read.
 	version logentry.LSN
 }
@@ -672,7 +790,7 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 	if err != nil {
 		return eventTarget{}, err
 	}
-	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, qualified: qualified, version: v.CatalogVersion()}
+	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, schemaName: schema, objectName: object, qualified: qualified, version: v.CatalogVersion()}
 	switch d := d.(type) {
 	case *catalog.Consumer:
 		st, ok, err := get.Descriptor(d.Stream)
@@ -680,12 +798,12 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 			return eventTarget{}, err
 		}
 		if s, isStream := st.(*catalog.Stream); ok && isStream && found {
-			out.stream, out.schema = d.Stream, &s.Schema
+			out.stream, out.schema, out.maxDeliver = d.Stream, &s.Schema, d.MaxDeliver
 			return out, nil
 		}
 	case *catalog.Queue:
 		if found {
-			out.schema = &d.Schema
+			out.schema, out.maxDeliver = &d.Schema, d.MaxDeliver
 			return out, nil
 		}
 	case *catalog.Stream:
@@ -695,7 +813,7 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 		}
 	case *catalog.Schedule:
 		if found {
-			out.schema = d.Events()
+			out.schema, out.maxDeliver = d.Events(), d.MaxDeliver
 			return out, nil
 		}
 	}
@@ -810,7 +928,7 @@ func (sub *subscription) credits() uint64 {
 }
 
 func (sub *subscription) shards() ([]ids.ShardID, error) {
-	return sub.s.eventShards(sub.tenant, sub.schedule)
+	return sub.s.eventShards(sub.tenant, sub.kind == catalog.KindSchedule)
 }
 
 func (sub *subscription) reads(shardID ids.ShardID) bool {
@@ -940,7 +1058,7 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 			HasTenant: hasTenant, TenantTypeID: uint64(d.Tenant.TypeID()), TenantType: typeName, Tenant: tenantID,
 			DeliverCount: d.DeliverCount, DeferCount: d.DeferCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Columns: cols, Values: values, CausedBy: ev.CausedBy,
-			OrderingKey: orderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond,
+			OrderingKey: orderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond, MaxDeliver: d.MaxDeliver,
 			HasTick: ev.HasTick, ScheduledAt: time.UnixMicro(ev.ScheduledAt).UTC(), Trigger: ev.Trigger,
 		})
 	}

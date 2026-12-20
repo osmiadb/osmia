@@ -70,11 +70,21 @@ func startProgram(t *testing.T, path string, args, env []string) *process {
 	return startProgramTo(t, path, args, env, nil)
 }
 
+// isBuiltOsmia reports whether path is one of the osmia binaries built by
+// TestMain.
+func isBuiltOsmia(path string) bool {
+	return path != "" && (path == releasePath || path == testOnlyPath)
+}
+
 // startProgramTo starts the program as startProgram does. When out is not
 // nil, the process writes its stdout to the file out, and the test gets no
-// line of its stdout.
+// line of its stdout. Starting a built osmia binary requires an active
+// admission reservation on t or an ancestor test.
 func startProgramTo(t *testing.T, path string, args, env []string, out *os.File) *process {
 	t.Helper()
+	if isBuiltOsmia(path) && !admission.Holds(t) {
+		t.Fatalf("conformance: started %s without an active admission reservation", path)
+	}
 	// The directory is removed by a cleanup that t.TempDir registers here.
 	// Cleanups run in reverse order, so the process stops before that.
 	dir := t.TempDir()

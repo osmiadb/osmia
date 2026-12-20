@@ -253,25 +253,25 @@ const childMemoryLimit = "2GiB"
 const (
 	// serverMemory is the admission weight of one osmia process without the
 	// race detector: childMemoryLimit (2 GiB).
-	serverMemory uint64 = 2 << 30
+	serverMemory procrunner.MemoryBytes = 2 << 30
 	// largeServerMemory is the admission weight of one osmia process in a
 	// scenario that sets large without the race detector. On a 16 GiB runner
 	// (12 GiB budget), this allows at most three large scenarios at once,
 	// matching the ~2.4 GiB server peak plus client memory.
-	largeServerMemory uint64 = 4 << 30
+	largeServerMemory procrunner.MemoryBytes = 4 << 30
 	// raceServerMemory is the admission weight of one osmia process with the
 	// race detector (up to ~5 GiB RSS per server). On a 16 GiB runner
 	// (12 GiB budget), this allows at most two single-server -race tests at
 	// once and clamps 3-node -race tests (15 GiB) to the full budget so they
 	// run exclusively.
-	raceServerMemory uint64 = 5 << 30
+	raceServerMemory procrunner.MemoryBytes = 5 << 30
 )
 
 // serverWeight returns the upfront admission weight for one osmia server.
 // Large scenarios under the race detector reserve the full budget so they run
 // exclusively; without the race detector, they reserve at least a quarter of
 // the budget (and at least largeServerMemory) to bound CPU and memory use.
-func serverWeight(large bool) uint64 {
+func serverWeight(large bool) procrunner.MemoryBytes {
 	budget := admission.Budget()
 	if raceDetector {
 		if large && budget > 0 {

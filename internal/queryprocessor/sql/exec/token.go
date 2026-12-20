@@ -375,14 +375,10 @@ func mismatchedPageToken() error {
 // ORDER BY sort keys. Never includes raw token bytes or decoded values in any
 // error message or metadata.
 func decodePageToken(tok string, wantFP [sha256.Size]byte, order []plan.OrderKey) (decodedPageToken, error) {
-	return decodePageTokenWith(tok, wantFP, order, base64.RawURLEncoding.Strict().DecodeString)
-}
-
-func decodePageTokenWith(tok string, wantFP [sha256.Size]byte, order []plan.OrderKey, decodeBase64 func(string) ([]byte, error)) (decodedPageToken, error) {
 	if len(tok) > maxEncodedPageTokenBytes {
 		return decodedPageToken{}, invalidPageToken()
 	}
-	raw, err := decodeBase64(tok)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(tok)
 	if err != nil {
 		return decodedPageToken{}, invalidPageToken()
 	}

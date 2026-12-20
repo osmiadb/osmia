@@ -321,7 +321,7 @@ func TestStartOfAMissingProgramFails(t *testing.T) {
 
 func TestAdmissionHoldsWeightPerLeafTest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := newAdmission(4)
+		a := NewAdmission(4)
 		if !a.acquire("A", 2) || !a.acquire("B", 2) {
 			t.Fatal("the first two tests got no weight")
 		}
@@ -362,7 +362,7 @@ func TestAdmissionHoldsWeightPerLeafTest(t *testing.T) {
 func TestAdmissionBroadcastPreventsLostWakeup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const budget = 12
-		a := newAdmission(budget)
+		a := NewAdmission(budget)
 		if !a.acquire("holder", budget) {
 			t.Fatal("holder did not acquire budget")
 		}
@@ -408,7 +408,7 @@ func TestAdmissionBroadcastPreventsLostWakeup(t *testing.T) {
 func TestAdmissionFIFOPreventsHeavyWaiterStarvation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const budget = 12
-		a := newAdmission(budget)
+		a := NewAdmission(budget)
 		if !a.acquire("init1", 6) || !a.acquire("init2", 6) {
 			t.Fatal("initial holders did not acquire budget")
 		}
@@ -458,7 +458,7 @@ func TestAdmissionFIFOPreventsHeavyWaiterStarvation(t *testing.T) {
 
 func TestAdmissionClampsOversizedWeightAndIgnoresDoubleRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := newAdmission(10)
+		a := NewAdmission(10)
 		if !a.acquire("big", 50) {
 			t.Fatal("oversized reservation did not acquire empty budget")
 		}
@@ -517,7 +517,7 @@ func TestAdmitWaitsWithoutAPlaceOfParallel(t *testing.T) {
 		}
 		return
 	}
-	a := newAdmission(1)
+	a := NewAdmission(1)
 	var admitted, most atomic.Int32
 	t.Run("tests", func(t *testing.T) {
 		for i := range 3 {
@@ -544,7 +544,7 @@ func TestAdmitWaitsWithoutAPlaceOfParallel(t *testing.T) {
 }
 
 func TestAdmissionWithoutABoundAdmitsEveryTest(t *testing.T) {
-	a := newAdmission(0)
+	a := NewAdmission(0)
 	for i := range 100 {
 		if !a.acquire(strconv.Itoa(i), 1<<30) {
 			t.Fatalf("test %d got no reservation", i)
@@ -553,7 +553,7 @@ func TestAdmissionWithoutABoundAdmitsEveryTest(t *testing.T) {
 }
 
 func TestAdmitIsReentrantForTheSubtestsOfATest(t *testing.T) {
-	a := newAdmission(1)
+	a := NewAdmission(1)
 	a.AdmitWeight(t, 1)
 	// Repeating on the same leaf test must be a re-entrant no-op.
 	a.AdmitWeight(t, 1)
@@ -568,7 +568,7 @@ func TestAdmitIsReentrantForTheSubtestsOfATest(t *testing.T) {
 }
 
 func TestAdmitSeparatesSiblingLeafTests(t *testing.T) {
-	a := newAdmission(1)
+	a := NewAdmission(1)
 	var ran int
 	t.Run("first", func(t *testing.T) {
 		a.AdmitWeight(t, 1)
@@ -598,9 +598,136 @@ func TestMachineMemoryBudgetMatchesTotalMemory(t *testing.T) {
 	if gotOK != ok {
 		t.Fatalf("MachineMemoryBudget ok = %v, want %v", gotOK, ok)
 	}
-	if ok && budget != total/4*memoryShare {
+	if ok && budget != MemoryBytes(total/4*memoryShare) {
 		t.Fatalf("MachineMemoryBudget = %d, want %d", budget, total/4*memoryShare)
 	}
+}
+
+func TestAdmissionSameNameConcurrentDoesNotDoubleCharge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := NewAdmission(4)
+		if !a.acquire("H", 4) {
+			t.Fatal("holder did not acquire budget")
+		}
+		var wg sync.WaitGroup
+		var won atomic.Int32
+		for range 2 {
+			wg.Go(func() {
+				if a.acquire("X", 2) {
+					won.Add(1)
+				}
+			})
+		}
+		synctest.Wait()
+		a.release("H")
+		wg.Wait()
+		if got := won.Load(); got != 1 {
+			t.Fatalf("concurrent acquire(X) returned true %d times, want 1", got)
+		}
+		if a.used != 2 || a.held["X"] != 2 {
+			t.Fatalf("after H released: used=%d held[X]=%d, want 2 and 2", a.used, a.held["X"])
+		}
+		a.release("X")
+		if a.used != 0 || len(a.held) != 0 {
+			t.Fatalf("after X released: used=%d held=%v, want 0 and empty", a.used, a.held)
+		}
+		if !a.acquire("Z", 4) {
+			t.Fatal("full-budget waiter did not acquire after X released")
+		}
+	})
+}
+
+func TestAdmissionConcurrentAncestorWaiterDoesNotDeadlockOnOversizedWeight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := NewAdmission(4)
+		if !a.acquire("H", 4) {
+			t.Fatal("holder did not acquire budget")
+		}
+		var wg sync.WaitGroup
+		var parentWon, childWon atomic.Bool
+		wg.Go(func() { parentWon.Store(a.acquire("P", 2)) })
+		synctest.Wait()
+		wg.Go(func() { childWon.Store(a.acquire("P/sub", 4)) })
+		synctest.Wait()
+		a.release("H")
+		wg.Wait()
+		if !parentWon.Load() || childWon.Load() {
+			t.Fatalf("parentWon=%v childWon=%v, want true and false", parentWon.Load(), childWon.Load())
+		}
+		if a.used != 2 {
+			t.Fatalf("used=%d, want 2", a.used)
+		}
+		a.release("P")
+		if a.used != 0 {
+			t.Fatalf("used=%d after release, want 0", a.used)
+		}
+	})
+}
+
+const (
+	admitFilteredEnv = "PROCRUNNER_ADMIT_FILTERED"
+	admitZeroEnv     = "PROCRUNNER_ADMIT_ZERO"
+)
+
+func TestAdmitWeightAcquiresWhenAdmitSubtestFilteredOut(t *testing.T) {
+	if os.Getenv(admitFilteredEnv) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"-test.run=^" + t.Name() + "$/combo"}
+		p, err := Start(context.Background(), Command{Path: exe, Args: args, Env: []string{admitFilteredEnv + "=1"}, Limit: time.Minute}, func(b []byte) string { return string(b) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit, err := p.Wait()
+		if err != nil || exit.Code() != 0 {
+			t.Errorf("child = %v, %v, want exit 0; stdout: %q; stderr: %q", exit, err, p.Lines(Stdout), p.Lines(Stderr))
+		}
+		return
+	}
+	a := NewAdmission(1)
+	name := t.Name()
+	t.Cleanup(func() {
+		if a.holds(name) {
+			t.Errorf("%s still holds reservation after cleanup", name)
+		}
+	})
+	a.AdmitWeight(t, 1)
+	if !a.Holds(t) {
+		t.Fatalf("%s holds no reservation when admit subtest is filtered out", name)
+	}
+	t.Run("combo", func(t *testing.T) {
+		if !a.Holds(t) {
+			t.Fatalf("%s holds no reservation under filtered -run", t.Name())
+		}
+	})
+}
+
+func TestAdmitWeightRejectsZero(t *testing.T) {
+	if os.Getenv(admitZeroEnv) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"-test.run=^" + t.Name() + "$"}
+		p, err := Start(context.Background(), Command{Path: exe, Args: args, Env: []string{admitZeroEnv + "=1"}, Limit: time.Minute}, func(b []byte) string { return string(b) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit, err := p.Wait()
+		if err != nil || exit.Code() != 1 {
+			t.Fatalf("child = %v, %v, want exit 1; stdout: %q; stderr: %q", exit, err, p.Lines(Stdout), p.Lines(Stderr))
+		}
+		if !slices.ContainsFunc(p.Lines(Stdout), func(line string) bool {
+			return strings.Contains(line, "admission weight must be positive")
+		}) {
+			t.Errorf("stdout %q does not report non-positive admission weight", p.Lines(Stdout))
+		}
+		return
+	}
+	a := NewAdmission(1)
+	a.AdmitWeight(t, 0)
 }
 
 func TestUntilReportsWhetherTheConditionHeld(t *testing.T) {
@@ -677,7 +804,7 @@ func TestAssertQuietForFailsAtTheFirstNoise(t *testing.T) {
 }
 
 func TestAdmitWithoutABoundRunsNoSubtest(t *testing.T) {
-	a := newAdmission(0)
+	a := NewAdmission(0)
 	a.AdmitWeight(t, 1)
 	ran := false
 	t.Run("after", func(t *testing.T) { ran = true })

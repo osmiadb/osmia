@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -252,7 +253,7 @@ func startReadOnlyIn(t *testing.T, s scenario, setup func(t *testing.T, admin *c
 	}
 	// Reserve the full weight of all shared servers upfront before starting any
 	// server; subtests inherit this reservation via ancestor matching.
-	admission.AdmitWeight(t, serverWeight(s.large)*uint64(activeConfigs))
+	admission.AdmitWeight(t, serverWeight(s.large)*procrunner.MemoryBytes(activeConfigs))
 
 	for _, cf := range cfs {
 		if largeOnce() && s.large && cf != only.configuration {

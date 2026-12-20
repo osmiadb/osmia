@@ -8,7 +8,6 @@ import (
 	"math"
 	"runtime"
 	"slices"
-	"sync"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -89,14 +88,10 @@ func wantBitmapMemoryLimit(t *testing.T, label string, err error) {
 	}
 }
 
-// memStatsMu serializes process-global runtime.ReadMemStats calls in this
-// package. Tests using these helpers must remain non-parallel.
-var memStatsMu sync.Mutex
-
+// Tests using minAllocBytes or liveHeap must remain non-parallel because
+// runtime.ReadMemStats is process-global.
 func minAllocBytes(t *testing.T, runs int, run func(measure func(op func()))) uint64 {
 	t.Helper()
-	memStatsMu.Lock()
-	defer memStatsMu.Unlock()
 	best := uint64(math.MaxUint64)
 	for range runs {
 		measured := false
@@ -301,10 +296,8 @@ func (q *quietTxn) RecordReadRange(catalog.ReadSource, []byte, []byte) error { r
 func (q *quietTxn) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
 
 // liveHeap returns the live heap of the process after a full collection.
-// Tests calling it must remain non-parallel; memStatsMu serializes access.
+// Callers must remain non-parallel because runtime.ReadMemStats is process-global.
 func liveHeap() uint64 {
-	memStatsMu.Lock()
-	defer memStatsMu.Unlock()
 	runtime.GC()
 	runtime.GC()
 	var m runtime.MemStats

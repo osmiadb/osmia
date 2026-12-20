@@ -658,6 +658,9 @@ func TestCombinationAuditAndReadOnlyGuardCatchViolations(t *testing.T) {
 		return
 	}
 
+	// The child runs with an unbounded admission and starts up to one osmia
+	// server at a time across sequential subtests.
+	admission.AdmitWeight(t, serverWeight(false))
 	path, argv, env := childCommand(t, "-test.v")
 	cmd := exec.Command(path, argv...)
 	cmd.Env = env
@@ -691,6 +694,25 @@ func TestCombinationAuditAndReadOnlyGuardCatchViolations(t *testing.T) {
 		if !strings.Contains(text, needle) {
 			t.Errorf("child output missing expected audit diagnostic %q\n%s", needle, text)
 		}
+	}
+}
+
+func TestRunnerStartProgramRequiresAdmission(t *testing.T) {
+	parallel(t)
+	if runsAsChild(t) {
+		admission = procrunner.NewAdmission(serverWeight(false))
+		startProgramTo(t, osmiaPath(t), []string{"--in-memory"}, osmiaEnv(nil), nil)
+		return
+	}
+	path, argv, env := childCommand(t)
+	p := startProgram(t, path, argv, env)
+	if code := p.wait(t); code != 1 {
+		t.Fatalf("child exited with %d, want 1", code)
+	}
+	if !slices.ContainsFunc(p.stdoutLines(), func(l outputLine) bool {
+		return strings.Contains(l.text, "without an active admission reservation")
+	}) {
+		t.Errorf("child stdout missing admission guard message: %q", p.stdoutLines())
 	}
 }
 

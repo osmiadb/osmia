@@ -497,6 +497,20 @@ func TestCrasherMatchesRecordingCrash(t *testing.T) {
 		t.Fatalf("expected OpWrite at %d and OpSync at stride %d, got %v and %v (n=%d)", stride-1, stride, ops[stride-1].Kind, ops[stride].Kind, n)
 	}
 	c := r.NewCrasher()
+	baseWant := map[string]string{
+		"/pre":  "initial-data",
+		"/wipe": "to-be-truncated",
+		"/d1":   "dir",
+		"/d2":   "dir",
+	}
+	checkBase := func(phase string) {
+		t.Helper()
+		wantTree(t, phase+" r.Crash(0, lose)", crash(t, r, 0, vfs.LoseUnsynced), baseWant)
+		got, err := c.Crash(0, vfs.LoseUnsynced)
+		must(t, err)
+		wantTree(t, phase+" c.Crash(0, lose)", got, baseWant)
+	}
+	checkBase("after NewCrasher")
 	// Append after NewCrasher to verify snapshot isolation.
 	writeFile(t, r, "/after", "ignored", true)
 
@@ -576,6 +590,7 @@ func TestCrasherMatchesRecordingCrash(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	checkBase("after crash replays")
 }
 
 func TestRecordingRejectsJSONThatIsNotARecording(t *testing.T) {

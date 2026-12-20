@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -279,66 +281,61 @@ func newFuzzCatalog(t testing.TB) fuzzCatalog {
 	return fuzzCatalog{byName: byName, byID: byID}
 }
 
-// FuzzParseBindPlan drives syntax.Parse -> bind.Bind -> plan.Build (and plan
-// inspection helpers) over a catalog containing tenanted, shared, global,
-// indexed, linked, generated-column, nominal-type, stream, queue, consumer,
-// and schedule objects.
-func FuzzParseBindPlan(f *testing.F) {
-	seeds := []struct {
-		sql  string
-		mode uint8
-	}{
-		{"SELECT id, code, org.name, org.plan.name, org.parent.name, org.(id, name) FROM items WHERE score >= $min ORDER BY id", 0},
-		{"SELECT id, code FROM items WHERE OPTIONAL (score > $min) AND OPTIONAL (code = $code) ORDER BY SWITCH $sort DEFAULT 'id' WHEN 'id' THEN id DESC WHEN 'score' THEN score ASC END", 1},
-		{"SELECT id, u FROM items, unnest(items.tags) AS u WHERE EXISTS (SELECT 1 FROM orgs AS o WHERE o.id = items.org_id AND o.plan.tier > 0)", 0},
-		{"WITH top_items AS (SELECT id, org_id, score FROM items WHERE score > 0) SELECT id, score FROM top_items WHERE id IN (SELECT item_id FROM ev WHERE amount > 0) UNION ALL SELECT id, 0 FROM orgs", 0},
-		{"SELECT sum(score), avg(score), sum(ratio), avg(ratio), round(ratio, 2), round_half_even(ratio, 0) FROM items GROUP BY org_id HAVING sum(score) >= 0", 0},
-		{"SELECT round(1e308, 0), round(5e-324, 38), round(1.5e-39, 38), round_half_even(5.5e-39, 38) FROM items", 0},
-		{"SELECT id, computed, meta.city, attrs['k'], doc->>'k', CAST(amt AS DECIMAL(12, 2)) FROM items WHERE id = $id ORDER BY id", 1},
-		{"SELECT id, name FROM plans WHERE parent.tier >= 0 ORDER BY id", 1},
-		{"INSERT INTO items (id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at) VALUES ($id, $org_id, $code, $score, $amt, 1.5e0, JSON '{}', ARRAY['a'], STRUCT('ny' AS city, NULL AS rank), MAP['a' => 'b'], TIMESTAMP '2026-01-01T00:00:00Z') ON CONFLICT (id) DO UPDATE SET code = excluded.code, score = items.score + 1 WHERE items.score >= 0 RETURNING id, computed", 2},
-		{"INSERT INTO items (id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at) SELECT id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at FROM items ON CONFLICT (code) DO NOTHING ON ROW ERROR SKIP RETURNING id", 2},
-		{"INSERT INTO items (id, computed) VALUES (1, 'bad')", 2},
-		{"UPDATE items SET OPTIONAL score = $score, code = $code WHERE org.name = $org_name AND id = $id RETURNING id", 2},
-		{"DELETE FROM items WHERE id IN (SELECT id FROM items WHERE score < $min) RETURNING id", 2},
-		{"EMIT INTO ev (item_id, amount, kind) VALUES ($item_id, $amount, 'ok') ORDERING KEY 'k' HEADERS MAP['a' => $h] VISIBLE AFTER INTERVAL '1 minute' NAMED 'n' ON CONFLICT IGNORE ON ROW ERROR SKIP RETURNING _event_id, _receipt", 2},
-		{"EMIT ASYNC INTO ev (item_id, amount, kind) SELECT id, amt, code FROM items WHERE score > 0 RETURNING _event_id", 2},
-		{"INSERT INTO dead_letters(w) (item_id, amount, kind, _dead_letter_reason) VALUES ($item_id, $amount, 'k', 'TERM') ON ROW ERROR SKIP RETURNING _event_id", 2},
-		{"REDRIVE FROM dead_letters(w) AS d WHERE d._redrive_count = 0 LIMIT 10 RETURNING _event_id", 2},
-		{"DELETE FROM dead_letters(w) WHERE _dead_lettered_at < $cutoff RETURNING _event_id", 2},
-		{"SELECT _seq, _event_id, item.code FROM scheduled_events(ev) WHERE _visible_at > $now ORDER BY _seq", 1},
-		{"SELECT _seq, _state FROM unsettled_events(w) WHERE _state = 'delivered' ORDER BY _seq", 1},
-		{"SELECT _seq, _dead_lettered_at FROM dead_letters(w) ORDER BY _dead_lettered_at DESC", 1},
-		{"ACK ON w $receipt", 2},
-		{"DEFER ON w $receipt DELAY INTERVAL '30 seconds' REASON 'retry'", 2},
-		{"CANCEL ON ev NAMED 'n'", 2},
-		{"SEEK CONSUMER w TO SEQ $seq", 2},
-		{"TRIGGER SCHEDULE sched AT $at RETURNING _event_id, _scheduled_at", 5},
-		{"DROP OUTBOX TO TENANT tk_string $tn ON ev", 5},
-		{"DROP OUTBOX FROM GLOBAL", 5},
-		{"CROSS TENANT SELECT id, code FROM items WHERE org_id = $org_id ORDER BY id", 4},
-		{"CROSS TENANT EXCLUDING FENCED SELECT id, score FROM items ORDER BY id", 3},
-		{"EXPLAIN SELECT id, org.name FROM items WHERE score > $min ORDER BY SWITCH $s WHEN 'a' THEN id END", 1},
-		{"SELECT name FROM system.tables ORDER BY name", 0},
-		{"SELECT k, v FROM settings WHERE k = $k ORDER BY k", 5},
-		{"CREATE TABLE t2 (tn tk_string, id INT64, PRIMARY KEY (id), TENANT KEY (tn))", 5},
-		{"ALTER TABLE items ADD COLUMN note Nullable(STRING)", 5},
-		{"ALTER TABLE items DROP COLUMN computed", 5},
-		{"CREATE STREAM s2 (tn tk_string, x INT64, TENANT KEY (tn))", 5},
-		{"CREATE QUEUE q2 (tn tk_string, x INT64, TENANT KEY (tn))", 5},
-		{"CREATE CONSUMER w2 ON ev START AT EARLIEST WITH (max_deliver = 5)", 5},
-		{"CREATE SCHEDULE sc2 EVERY '0 * * * *' TIME ZONE 'UTC' WITH (max_size = '1 MiB', max_inflight = 4)", 5},
-		{"START JOB INSERT INTO items (id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at) SELECT id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at FROM items ON CONFLICT (id) DO NOTHING", 2},
-	}
-	for _, s := range seeds {
-		f.Add(s.sql, s.mode)
-	}
-	cat := newFuzzCatalog(f)
+type parseBindPlanSeed struct {
+	sql        string
+	mode       uint8
+	wantReason opt.Val[reasons.Error]
+}
+
+var parseBindPlanSeeds = []parseBindPlanSeed{
+	{sql: "SELECT id, code, org.name, org.plan.name, org.parent.name, org.(id, name) FROM items WHERE score >= $min ORDER BY id", mode: 0},
+	{sql: "SELECT id, code FROM items WHERE OPTIONAL (score > $min) AND OPTIONAL (code = $code) ORDER BY SWITCH $sort DEFAULT 'id' WHEN 'id' THEN id DESC WHEN 'score' THEN score ASC END", mode: 1},
+	{sql: "SELECT id, u FROM items, unnest(items.tags) AS u WHERE EXISTS (SELECT 1 FROM orgs AS o WHERE o.id = items.org_id AND o.plan.tier > 0)", mode: 0},
+	{sql: "WITH top_items AS (SELECT id, org_id, score FROM items WHERE score > 0) SELECT id, score FROM top_items WHERE id IN (SELECT item_id FROM ev WHERE amount > 0) UNION ALL SELECT id, 0 FROM orgs", mode: 0},
+	{sql: "SELECT sum(score), avg(score), sum(ratio), avg(ratio), round(ratio, 2), round_half_even(ratio, 0) FROM items GROUP BY org_id, ratio HAVING sum(score) >= 0", mode: 0},
+	{sql: "SELECT round(1e308, 0), round(5e-324, 38), round(1.5e-39, 38), round_half_even(5.5e-39, 38) FROM items", mode: 0},
+	{sql: "SELECT id, computed, meta.city, attrs['k'], doc->>'k', CAST(amt AS DECIMAL(12, 2)) FROM items WHERE id = $id ORDER BY id", mode: 1},
+	{sql: "SELECT id, name FROM plans WHERE parent.tier >= 0 ORDER BY id", mode: 1},
+	{sql: "INSERT INTO items (id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at) VALUES ($id, $org_id, $code, $score, $amt, 1.5e0, JSON '{}', ARRAY['a'], STRUCT('ny' AS city, NULL AS rank), MAP['a' => 'b'], TIMESTAMP '2026-01-01T00:00:00Z') ON CONFLICT (id) DO UPDATE SET code = excluded.code, score = items.score + 1 WHERE items.score >= 0 RETURNING id, computed", mode: 2},
+	{sql: "INSERT INTO items (id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at) SELECT id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at FROM items ON CONFLICT (code) DO NOTHING RETURNING id", mode: 2},
+	{sql: "INSERT INTO items (id, org_id, code, score, amt, ratio, doc, tags, meta, attrs, created_at) SELECT u.id, u.org_id, u.code, u.score, u.amt, u.ratio, u.doc, u.tags, u.meta, u.attrs, u.created_at FROM unnest($rows) AS u(id INT64, org_id INT64, code STRING, score INT64, amt public.amount, ratio FLOAT64, doc JSON, tags Array(STRING), meta Struct(city STRING, rank Nullable(INT64)), attrs Map(STRING, STRING), created_at TIMESTAMP) ON CONFLICT (code) DO NOTHING ON ROW ERROR SKIP RETURNING id", mode: 2},
+	{sql: "INSERT INTO items (id, computed) VALUES (1, 'bad')", mode: 2, wantReason: opt.Some(reasons.InvalidRequest)},
+	{sql: "UPDATE items SET OPTIONAL score = $score, code = $code WHERE org.name = $org_name AND id = $id RETURNING id", mode: 2},
+	{sql: "DELETE FROM items WHERE id IN (SELECT id FROM items WHERE score < $min) RETURNING id", mode: 2},
+	{sql: "EMIT INTO ev (item_id, amount, kind) VALUES ($item_id, $amount, 'ok') ORDERING KEY 'k' HEADERS MAP['a' => $h] VISIBLE AFTER INTERVAL '1 minute' NAMED 'n' ON CONFLICT IGNORE ON ROW ERROR SKIP RETURNING _event_id, _receipt", mode: 2},
+	{sql: "EMIT ASYNC INTO ev (tn, item_id, amount, kind) VALUES (tn, id, CAST(amt AS DECIMAL(12, 2)), code) FROM items WHERE score > 0 RETURNING _event_id", mode: 2},
+	{sql: "INSERT INTO dead_letters(w) (item_id, amount, kind, _dead_letter_reason) VALUES ($item_id, $amount, 'k', 'TERM') ON ROW ERROR SKIP RETURNING _event_id", mode: 2},
+	{sql: "REDRIVE FROM dead_letters(w) AS d WHERE d._redrive_count = 0 LIMIT 10 RETURNING _event_id", mode: 2},
+	{sql: "DELETE FROM dead_letters(w) WHERE _dead_lettered_at < $cutoff RETURNING _event_id", mode: 2},
+	{sql: "SELECT _seq, _event_id, item.code FROM scheduled_events(ev) WHERE _visible_at > $now ORDER BY _seq", mode: 1},
+	{sql: "SELECT _seq, _state FROM unsettled_events(w) WHERE _state = 'delivered' ORDER BY _seq", mode: 1},
+	{sql: "SELECT _seq, _dead_lettered_at FROM dead_letters(w) ORDER BY _dead_lettered_at DESC", mode: 1},
+	{sql: "ACK ON w $receipt", mode: 2},
+	{sql: "DEFER ON w $receipt DELAY INTERVAL '30 seconds' REASON 'retry'", mode: 2},
+	{sql: "CANCEL ON ev NAMED 'n'", mode: 2},
+	{sql: "SEEK CONSUMER w TO SEQ $seq", mode: 2},
+	{sql: "TRIGGER SCHEDULE sched AT $at RETURNING _event_id, _scheduled_at", mode: 5},
+	{sql: "CROSS TENANT SELECT id, code FROM items WHERE org_id = $org_id ORDER BY id", mode: 3},
+	{sql: "CROSS TENANT EXCLUDING FENCED SELECT id, score FROM items ORDER BY id", mode: 3},
+	{sql: "EXPLAIN SELECT id, org.name FROM items WHERE score > $min ORDER BY SWITCH $s WHEN 'a' THEN id END", mode: 1},
+	{sql: "SELECT table_name FROM system.tables ORDER BY table_name", mode: 3},
+	{sql: "SELECT k, v FROM settings WHERE k = $k ORDER BY k", mode: 5},
+	{sql: "CREATE TABLE t2 (tn public.tk_string, id INT64, raw JSON, computed STRING AS (raw->>'k') STORED, PRIMARY KEY (id), LINK org (id) TO orgs, CHECK (id >= 0)) TENANT KEY (tn)", mode: 5},
+	{sql: "ALTER TABLE items ADD COLUMN note Nullable(STRING)", mode: 5},
+	{sql: "ALTER TABLE items DROP COLUMN computed", mode: 5},
+	{sql: "CREATE STREAM s2 (tn public.tk_string, x INT64) TENANT KEY (tn)", mode: 5},
+	{sql: "CREATE QUEUE q2 (tn public.tk_string, x INT64) TENANT KEY (tn)", mode: 5},
+	{sql: "CREATE CONSUMER w2 ON ev START AT EARLIEST WITH (max_deliver = 5)", mode: 5},
+	{sql: "CREATE SCHEDULE sc2 WITH (cron = '0 * * * *', time_zone = 'UTC', max_size = '1 MiB', max_inflight = 4)", mode: 5},
+}
+
+func fuzzBindRequests(t testing.TB) []bind.Request {
+	t.Helper()
 	tn, err := tenant.Of(2, types.StringValue("acme"), "")
 	if err != nil {
-		f.Fatal(err)
+		t.Fatal(err)
 	}
-	reqs := []bind.Request{
+	return []bind.Request{
 		{Scope: bind.ScopeOf(tn), Query: true, ReadOnly: true, Paginated: false},
 		{Scope: bind.ScopeOf(tn), Query: true, ReadOnly: true, Paginated: true},
 		{Scope: bind.ScopeOf(tn), Query: false, ReadOnly: false, Paginated: false},
@@ -346,9 +343,75 @@ func FuzzParseBindPlan(f *testing.F) {
 		{Query: true, ReadOnly: true, Paginated: true},
 		{Query: false, ReadOnly: false, Paginated: false},
 	}
+}
+
+func fuzzSendable(kind statements.Kind) bool {
+	class := kind.Class()
+	return class.Sends(statements.RpcQuery) || class.Sends(statements.RpcExecuteTx) || class.Sends(statements.RpcExecuteCatalogTx)
+}
+
+func inspectBuiltPlan(p Plan) {
+	_ = Reads(p)
+	_ = Scans(p)
+	_ = StreamScans(p)
+	_ = DeadLetterScans(p)
+	_ = UnsettledScans(p)
+	_ = Subqueries(p)
+}
+
+// TestFuzzParseBindPlanSeedsReachBuild verifies that every positive seed in
+// parseBindPlanSeeds parses, binds, and reaches Build, and every negative seed
+// fails Bind with its expected reason.
+func TestFuzzParseBindPlanSeedsReachBuild(t *testing.T) {
+	cat := newFuzzCatalog(t)
+	reqs := fuzzBindRequests(t)
+	for i, s := range parseBindPlanSeeds {
+		parsed, perr := syntax.Parse(s.sql)
+		if perr != nil {
+			t.Errorf("seed %d (mode=%d) failed to parse: %s: %v", i, s.mode, s.sql, perr)
+			continue
+		}
+		if !fuzzSendable(parsed.Statement.Kind()) {
+			t.Errorf("seed %d (mode=%d) has non-sendable statement kind %s: %s", i, s.mode, parsed.Statement.Kind().Name(), s.sql)
+			continue
+		}
+		req := reqs[int(s.mode)%len(reqs)]
+		bound, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat, Snapshot: cat}, req)
+		if want, isNeg := s.wantReason.Get(); isNeg {
+			if err == nil {
+				t.Errorf("negative seed %d (mode=%d) bound without error, want %v: %s", i, s.mode, want, s.sql)
+				continue
+			}
+			derr, ok := errors.AsType[*dberr.Error](err)
+			if !ok || derr.Reason() != want {
+				t.Errorf("negative seed %d (mode=%d) bind error = %v, want %v: %s", i, s.mode, err, want, s.sql)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("seed %d (mode=%d) failed to bind: %s: %v", i, s.mode, s.sql, err)
+			continue
+		}
+		inspectBuiltPlan(Build(bound.Statement))
+	}
+}
+
+// FuzzParseBindPlan drives syntax.Parse -> bind.Bind -> plan.Build (and plan
+// inspection helpers) over a catalog containing tenanted, shared, global,
+// indexed, linked, generated-column, nominal-type, stream, queue, consumer,
+// and schedule objects.
+func FuzzParseBindPlan(f *testing.F) {
+	for _, s := range parseBindPlanSeeds {
+		f.Add(s.sql, s.mode)
+	}
+	cat := newFuzzCatalog(f)
+	reqs := fuzzBindRequests(f)
 	f.Fuzz(func(t *testing.T, sql string, mode uint8) {
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
+			return
+		}
+		if !fuzzSendable(parsed.Statement.Kind()) {
 			return
 		}
 		req := reqs[int(mode)%len(reqs)]
@@ -362,12 +425,6 @@ func FuzzParseBindPlan(f *testing.F) {
 			}
 			return
 		}
-		p := Build(bound.Statement)
-		_ = Reads(p)
-		_ = Scans(p)
-		_ = StreamScans(p)
-		_ = DeadLetterScans(p)
-		_ = UnsettledScans(p)
-		_ = Subqueries(p)
+		inspectBuiltPlan(Build(bound.Statement))
 	})
 }

@@ -42,7 +42,6 @@ type StatementCases[R any] struct {
 	CreateSchedule    func(*CreateSchedule) R
 	AlterSchedule     func(*AlterSchedule) R
 	DropSchedule      func(*DropSchedule) R
-	DropOutbox        func(*DropOutbox) R
 	Nothing           func(*Nothing) R
 }
 
@@ -91,7 +90,6 @@ type statementVisitor interface {
 	createSchedule(*CreateSchedule)
 	alterSchedule(*AlterSchedule)
 	dropSchedule(*DropSchedule)
-	dropOutbox(*DropOutbox)
 	nothing(*Nothing)
 }
 
@@ -143,7 +141,6 @@ func (m *statementMatcher[R]) dropConsumer(s *DropConsumer)     { m.out = m.case
 func (m *statementMatcher[R]) createSchedule(s *CreateSchedule) { m.out = m.cases.CreateSchedule(s) }
 func (m *statementMatcher[R]) alterSchedule(s *AlterSchedule)   { m.out = m.cases.AlterSchedule(s) }
 func (m *statementMatcher[R]) dropSchedule(s *DropSchedule)     { m.out = m.cases.DropSchedule(s) }
-func (m *statementMatcher[R]) dropOutbox(s *DropOutbox)         { m.out = m.cases.DropOutbox(s) }
 func (m *statementMatcher[R]) nothing(s *Nothing)               { m.out = m.cases.Nothing(s) }
 
 func (s *Select) accept(v statementVisitor)            { v.selectStmt(s) }
@@ -183,5 +180,4 @@ func (s *DropConsumer) accept(v statementVisitor)      { v.dropConsumer(s) }
 func (s *CreateSchedule) accept(v statementVisitor)    { v.createSchedule(s) }
 func (s *AlterSchedule) accept(v statementVisitor)     { v.alterSchedule(s) }
 func (s *DropSchedule) accept(v statementVisitor)      { v.dropSchedule(s) }
-func (s *DropOutbox) accept(v statementVisitor)        { v.dropOutbox(s) }
 func (s *Nothing) accept(v statementVisitor)           { v.nothing(s) }

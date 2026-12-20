@@ -4,24 +4,44 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// DropOutbox is a DROP OUTBOX. To is true for TO, and false for FROM.
-// TenantType is the object ID of the tenant type of TENANT, and Tenant the
+// DropOutbox is a bound DROP OUTBOX control statement. To is true for TO, and
+// false for FROM. TenantType is the tenant type ID of TENANT, and Tenant the
 // expression of the tenant ID, of that type; both are zero for GLOBAL.
 // Target is the Stream or the Queue of ON, or nil without ON.
 type DropOutbox struct {
 	To         bool
-	TenantType uint64
+	TenantType ids.TenantTypeID
 	Tenant     *Expr
 	Target     *catalog.StreamRef
 }
 
-func (*DropOutbox) bound() {}
+// BindDropOutbox binds a DROP OUTBOX control statement in c and returns the
+// bound statement together with its statically inferred parameter table.
+// DROP OUTBOX is not a Statement for Bind or plan.Build.
+func BindDropOutbox(p *syntax.Parsed, c Catalog) (*DropOutbox, ParamTable, error) {
+	s, ok := p.Statement.(*syntax.DropOutbox)
+	if !ok {
+		return nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("expected %s, found %s", dberr.IdentOf(statements.DropOutbox), dberr.IdentOf(p.Statement.Kind())))
+	}
+	b := newBinder(configOf(p, c, Request{}), p.Params)
+	out, err := b.bindDropOutbox(s)
+	if err != nil {
+		return nil, nil, err
+	}
+	params, err := b.paramTable()
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, params, nil
+}
 
 // bindDropOutbox binds DROP OUTBOX { FROM | TO } { TENANT <type> <expr> |
 // GLOBAL } [ON <stream|queue>]. The type is a tenant type: a schema that
@@ -36,7 +56,7 @@ func (*DropOutbox) bound() {}
 // TO, it is a Stream or a Queue of the receiver: one without TENANT KEY for
 // GLOBAL, and one with TENANT KEY of the tenant type for TENANT. Another
 // target fails with INVALID_REQUEST.
-func (b binder) bindDropOutbox(s *syntax.DropOutbox) (Statement, error) {
+func (b binder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 	out := &DropOutbox{To: s.To}
 	if s.TenantType != nil {
 		if _, _, err := namespace(s.TenantType.Schema, b.catalog.Uses); err != nil {
@@ -65,7 +85,7 @@ func (b binder) bindDropOutbox(s *syntax.DropOutbox) (Statement, error) {
 		if !typ.Accepts(x.typ) {
 			return nil, mismatch(s.Tenant.Pos(), dberr.Sprintf("the tenant of DROP OUTBOX takes the tenant type %s, and the expression has the type %s", fullID, dberr.IdentOf(x.typ)))
 		}
-		out.TenantType, out.Tenant = uint64(nt.ID), x
+		out.TenantType, out.Tenant = ids.TenantTypeID(nt.ID), x
 	}
 	if s.On == nil {
 		return out, nil
@@ -83,7 +103,7 @@ func (b binder) bindDropOutbox(s *syntax.DropOutbox) (Statement, error) {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("DROP OUTBOX TO GLOBAL discards the events for the Streams and the Queues without TENANT KEY, and the %s %s has TENANT KEY", word, refID))
 	case out.Tenant != nil && !e.HasTenant():
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("DROP OUTBOX TO TENANT discards the events for a tenant, and the %s %s has no TENANT KEY", word, refID))
-	case out.Tenant != nil && uint64(e.TenantType) != out.TenantType:
+	case out.Tenant != nil && e.TenantType != out.TenantType:
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY %s %s has another tenant type than the tenant of DROP OUTBOX TO TENANT", word, refID))
 	}
 	out.Target = &ref

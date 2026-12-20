@@ -64,7 +64,7 @@ import (
 // *DropStream, *TruncateStream, *Emit, *Cancel, *TriggerSchedule, *Settle,
 // *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
 // *CreateConsumer, *AlterConsumer, *DropConsumer, *CreateSchedule,
-// *AlterSchedule, *DropSchedule, *DropOutbox, or *Nothing.
+// *AlterSchedule, *DropSchedule, or *Nothing.
 type Plan interface {
 	planned()
 }
@@ -536,10 +536,7 @@ func build(s bind.Statement, b *builder) Plan {
 		CreateSchedule: func(s *bind.CreateSchedule) Plan { return &CreateSchedule{*s} },
 		AlterSchedule:  func(s *bind.AlterSchedule) Plan { return &AlterSchedule{*s} },
 		DropSchedule:   func(s *bind.DropSchedule) Plan { return &DropSchedule{*s} },
-		DropOutbox: func(s *bind.DropOutbox) Plan {
-			return &DropOutbox{To: s.To, TenantType: s.TenantType, Tenant: s.Tenant.AsOptEval(), Target: s.Target}
-		},
-		Nothing: func(*bind.Nothing) Plan { return &Nothing{} },
+		Nothing:        func(*bind.Nothing) Plan { return &Nothing{} },
 	})
 }
 

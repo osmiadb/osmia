@@ -171,7 +171,7 @@ type Request struct {
 // *UnfenceTenant, *CreateSchema, *DropSchema, *CreateTable, *AlterTable, *DropTable, *CreateStream,
 // *AlterStream, *DropStream, *TruncateStream, *Emit, *Cancel, *Settle,
 // *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
-// *CreateConsumer, *AlterConsumer, *DropConsumer, *DropOutbox, or *Nothing.
+// *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
 type Statement interface {
 	bound()
 	accept(v statementVisitor)

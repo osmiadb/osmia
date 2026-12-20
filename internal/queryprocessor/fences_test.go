@@ -2,16 +2,23 @@ package queryprocessor
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -468,5 +475,71 @@ func TestTheRecordOfAKeyHoldsTheDigestOfTheFenceToken(t *testing.T) {
 		if r.fencedBy(token) != fence.Has() || r.fencedBy(fencetoken.Digest{}) {
 			t.Fatalf("the record with the fence %v is fenced by the token: %v", fence.Has(), r.fencedBy(token))
 		}
+	}
+}
+
+type fenceTestSnapshot struct {
+	expired error
+	gets    int
+}
+
+func (s *fenceTestSnapshot) Get([]byte) ([]byte, bool, error) {
+	s.gets++
+	return nil, false, nil
+}
+func (*fenceTestSnapshot) Scan(_, _ []byte, _ func(key, value []byte) error) error        { return nil }
+func (*fenceTestSnapshot) ScanReverse(_, _ []byte, _ func(key, value []byte) error) error { return nil }
+func (*fenceTestSnapshot) LSN() logentry.LSN                                              { return 1 }
+func (*fenceTestSnapshot) Taken() time.Time                                               { return t0 }
+func (*fenceTestSnapshot) Catalog() *catalog.Version                                      { return catalog.NewVersions().Take(0) }
+func (s *fenceTestSnapshot) Check() error                                                 { return s.expired }
+func (*fenceTestSnapshot) Cursor() (cursor.RangeCursor, error) {
+	return nil, errors.New("unused")
+}
+func (*fenceTestSnapshot) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
+	return nil, errors.New("unused")
+}
+func (*fenceTestSnapshot) Columnar() (txn.ColumnarReader, bool) { return nil, false }
+func (*fenceTestSnapshot) Close() error                         { return nil }
+
+// TestAdmitBatchFailsWhenSnapshotExpiredOrContextCanceled verifies that
+// admitBatch reads the tenant fence through the live-checked path and fails
+// without touching the snapshot when it expired or the request context ended.
+func TestAdmitBatchFailsWhenSnapshotExpiredOrContextCanceled(t *testing.T) {
+	f := newFenceTest(t)
+	cases := []struct {
+		name         string
+		expired      error
+		cancel       bool
+		wantSnapshot bool
+	}{
+		{name: "snapshot expired", expired: dberr.New(reasons.SnapshotExpired, "snapshot expired"), wantSnapshot: true},
+		{name: "context canceled", cancel: true},
+	}
+	parsed, perr := syntax.Parse("SELECT 1")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			snap := &fenceTestSnapshot{expired: tc.expired}
+			req := account.NewRequest(ctx, f.tn, account.User)
+			tx := txn.New(snap, nil, req)
+			defer func() { _ = tx.Close() }()
+			_, _, err := f.l.admitBatch(tx, &batchRun{req: req, parsed: []*syntax.Parsed{parsed}})
+			if tc.wantSnapshot {
+				wantReason(t, tc.name, err, reasons.SnapshotExpired)
+			} else if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s: got %v, want %v", tc.name, err, context.Canceled)
+			}
+			if snap.gets != 0 {
+				t.Fatalf("%s: snapshot Get called %d times, want 0", tc.name, snap.gets)
+			}
+		})
 	}
 }

@@ -66,10 +66,10 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		s, _ = in.Input.(*plan.Scan)
 		cond = in.Cond
 	}
-	if s == nil || !n.InputFoldedPlain || !r.orderFree(n) {
+	if s == nil || !n.InputFoldedPlain || !r.orderFree(n) || s.Bitmap == nil && len(s.Range.Columns) > 0 {
 		return false, nil
 	}
-	if ok, err := r.columnarScan(s); err != nil || !ok {
+	if col, err := r.columnar(s, false, true); err != nil || col == nil {
 		return err != nil, err
 	}
 	hook := &colHook{unordered: true}

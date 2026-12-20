@@ -110,6 +110,7 @@ var queryprocessorComponents = map[string]Component{
 	"queryprocessor/txn": {
 		MayUse: []string{
 			"queryprocessor/internal/keyroute",
+			"queryprocessor/txn/internal/snapgate",
 			"queryprocessor/catalog",
 			"queryprocessor/account",
 			"commitrequest",
@@ -126,6 +127,13 @@ var queryprocessorComponents = map[string]Component{
 		},
 		MayTestUse: []string{
 			"queryprocessor/types",
+		},
+	},
+	"queryprocessor/txn/internal/snapgate": {
+		MayUse: []string{
+			"format/logentry",
+			"queryprocessor/account",
+			"queryprocessor/catalog",
 		},
 	},
 	"queryprocessor/ddl": {

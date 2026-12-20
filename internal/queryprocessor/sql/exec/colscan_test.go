@@ -820,33 +820,119 @@ func TestAKeptSubqueryGivesTheResultOfTheKVStore(t *testing.T) {
 
 type failingColumnarTxn struct {
 	*pageTestTxn
-	err error
+	err       error
+	failProj  bool
+	colCalls  int
+	projCalls int
+	rowReads  int
 }
 
-func (f *failingColumnarTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, f.err }
+func (f *failingColumnarTxn) Columnar() (txn.Columnar, bool, error) {
+	f.colCalls++
+	if !f.failProj {
+		if f.colCalls == 1 {
+			return nil, false, f.err
+		}
+		return nil, false, nil
+	}
+	return f, true, nil
+}
 
-// TestColumnarErrorPropagates verifies that a failure from Txn.Columnar aborts
-// columnar scan selection, filter/group fast paths, bitmap scan, and key-order
-// pagination instead of falling back to the KV Store.
+func (f *failingColumnarTxn) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarReader, bool, error) {
+	return nil, false, f.err
+}
+
+func (f *failingColumnarTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
+
+func (f *failingColumnarTxn) Projected(ids.ObjectID) (bool, error) {
+	f.projCalls++
+	if f.failProj && f.projCalls == 1 {
+		return false, f.err
+	}
+	return false, nil
+}
+
+func (f *failingColumnarTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	return f.pageTestTxn.Scan(src, lower, upper, func(key, value []byte) error {
+		if k, _ := keys.KindOf(key); k == keys.TableRow {
+			f.rowReads++
+		}
+		return fn(key, value)
+	})
+}
+
+func (f *failingColumnarTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return f.pageTestTxn.LookupRange(lower, upper, func(key, value []byte) error {
+		if k, _ := keys.KindOf(key); k == keys.TableRow {
+			f.rowReads++
+		}
+		return fn(key, value)
+	})
+}
+
+// TestColumnarErrorPropagates verifies that a one-shot failure from
+// Txn.Columnar or Columnar.Projected aborts columnar filter, group, scan,
+// bitmap, and key-order pagination paths instead of swallowing the error and
+// falling back to the KV Store.
 func TestColumnarErrorPropagates(t *testing.T) {
 	want := dberr.New(reasons.SnapshotExpired, "snapshot expired")
 	kv, _ := colWorld(t, 10, 1, 16, 0)
-	tx := &failingColumnarTxn{pageTestTxn: kv, err: want}
-	for _, sql := range []string{
-		"SELECT id FROM t WHERE v > 1",
-		"SELECT k, count(*) FROM t GROUP BY k",
-		"SELECT id FROM t WHERE k = 1",
+	tbl := kv.cat.(oneTable).t
+	for _, mode := range []struct {
+		name     string
+		failProj bool
+	}{
+		{name: "Columnar error"},
+		{name: "Projected error", failProj: true},
 	} {
-		parsed := planSQL(t, kv, sql, nil, false)
-		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		_, err := Execute(tx, acct, parsed, bind.Values(), &pageTestLeader{})
-		if !errors.Is(err, want) {
-			t.Errorf("%s: Execute = %v, want %v", sql, err, want)
-		}
-	}
-	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	r := &run{statement: &statement{tx: tx}, acct: acct}
-	if _, err := pageColumnar(r, &plan.Scan{}); !errors.Is(err, want) {
-		t.Errorf("pageColumnar = %v, want %v", err, want)
+		t.Run(mode.name, func(t *testing.T) {
+			queries := []struct {
+				sql  string
+				page bool
+			}{
+				{sql: "SELECT id FROM t WHERE v > 1"},
+				{sql: "SELECT k, count(*) FROM t GROUP BY k"},
+				{sql: "SELECT id FROM t ORDER BY v"},
+				{sql: "SELECT id FROM t WHERE k = 1 ORDER BY k, id", page: true},
+			}
+			if !mode.failProj {
+				queries = append(queries, struct {
+					sql  string
+					page bool
+				}{sql: "SELECT id FROM t WHERE k = 1"})
+			}
+			for _, q := range queries {
+				tx := &failingColumnarTxn{pageTestTxn: kv, err: want, failProj: mode.failProj}
+				parsed := planSQL(t, kv, q.sql, nil, q.page)
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+				var err error
+				if q.page {
+					_, err = ExecutePage(tx, acct, parsed, bind.Values(), &pageTestLeader{}, PageRequest{Size: 2})
+				} else {
+					_, err = Execute(tx, acct, parsed, bind.Values(), &pageTestLeader{})
+				}
+				if !errors.Is(err, want) {
+					t.Errorf("%s (page=%v): err = %v, want %v (colCalls=%d projCalls=%d rowReads=%d)", q.sql, q.page, err, want, tx.colCalls, tx.projCalls, tx.rowReads)
+				}
+				if tx.colCalls == 0 || mode.failProj && tx.projCalls == 0 {
+					t.Errorf("%s (page=%v): columnar check never ran (colCalls=%d projCalls=%d)", q.sql, q.page, tx.colCalls, tx.projCalls)
+				}
+				if tx.rowReads != 0 {
+					t.Errorf("%s (page=%v): read %d KV rows, want 0", q.sql, q.page, tx.rowReads)
+				}
+			}
+			// Exercise both allowSized=true (page) and allowSized=false (scan/bitmap)
+			// directly so a Projected error can never collapse to false.
+			for _, allowSized := range []bool{false, true} {
+				tx := &failingColumnarTxn{pageTestTxn: kv, err: want, failProj: mode.failProj}
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+				r := &run{statement: &statement{tx: tx}, acct: acct}
+				if _, err := r.columnar(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl}}}, allowSized, true); !errors.Is(err, want) {
+					t.Errorf("columnar(allowSized=%v, needProjected=true) = %v, want %v", allowSized, err, want)
+				}
+			}
+		})
 	}
 }

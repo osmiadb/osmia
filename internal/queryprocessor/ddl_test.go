@@ -391,7 +391,7 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 		}
 	}
 	for _, p := range tx.Preconditions() {
-		if err := p.Check(tx.Snapshot()); err != nil {
+		if err := p.Check(tx.PostStepSnapshot()); err != nil {
 			t.Errorf("the condition on the state at the snapshot = %v, want it to hold", err)
 		}
 	}

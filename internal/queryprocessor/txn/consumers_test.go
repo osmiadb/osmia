@@ -71,7 +71,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	if err := tx.Recount(); err != nil {
 		t.Error(err)
 	}
-	ops, err := tx.buildStreamOps(tx.Snapshot(), singleStream{catalog.NewStream(3)}, 0, nil)
+	ops, err := tx.buildStreamOps(tx.snaps.PostStep(), singleStream{catalog.NewStream(3)}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,14 +175,14 @@ func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
 			t.Error(err)
 		}
 		consumer := &catalog.Consumer{ID: 9, Stream: 3}
-		ops, err := tx.buildStreamOps(tx.Snapshot(), withConsumer{singleStream{catalog.NewStream(3)}, consumer}, 0, nil)
+		ops, err := tx.buildStreamOps(tx.snaps.PostStep(), withConsumer{singleStream{catalog.NewStream(3)}, consumer}, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if want := []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: 3, Name: qualifiedIdent("public.s"), Event: logentry.StreamEvent{}}, seek}; !reflect.DeepEqual(ops, want) {
 			t.Errorf("the operations are %+v, want %+v", ops, want)
 		}
-		_, err = tx.buildStreamOps(tx.Snapshot(), singleStream{catalog.NewStream(3)}, 0, nil)
+		_, err = tx.buildStreamOps(tx.snaps.PostStep(), singleStream{catalog.NewStream(3)}, 0, nil)
 		wantReason(t, "a SEEK of a dropped Consumer", err, reasons.ObjectNotFound)
 	}
 }

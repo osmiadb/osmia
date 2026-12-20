@@ -207,7 +207,7 @@ func (t *Tx) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
 // before the call. Deletes of ranges do not count toward the limit of the
 // writes. It fails when t failed before or when r does not build.
 func (t *Tx) DeleteRanges(r Ranges) error {
-	s, err := liveSnapshot(t)
+	s, err := t.snaps.Live()
 	if err != nil {
 		return err
 	}

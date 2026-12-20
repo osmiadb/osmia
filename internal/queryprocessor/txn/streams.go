@@ -800,7 +800,7 @@ func (t *Tx) UseSchedule(id catalog.ObjectID, schema, object string, nameIdent d
 // writes of t hold no event, so the event is the one at the snapshot. It
 // fails at once when t failed before.
 func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
-	s, err := liveSnapshot(t)
+	s, err := t.snaps.Live()
 	if err != nil {
 		return nil, err
 	}
@@ -816,7 +816,7 @@ func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 // key, a key of the shard that names the tenant of the event, does not
 // choose the shard. It fails at once when t failed before.
 func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]byte, error) {
-	s, err := liveSnapshot(t)
+	s, err := t.snaps.Live()
 	if err != nil {
 		return nil, err
 	}

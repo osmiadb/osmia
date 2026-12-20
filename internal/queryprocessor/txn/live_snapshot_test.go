@@ -270,8 +270,8 @@ func TestLiveSnapshotLeavesMetadataCloseRequestAndBuildAgainUnguarded(t *testing
 	if got := tx.CatalogVersion(); got != 5 {
 		t.Errorf("CatalogVersion() = %d, want 5", got)
 	}
-	if got := tx.snapshot.lsn(); got != 12 {
-		t.Errorf("snapshot.lsn() = %d, want 12", got)
+	if got := tx.snaps.LSN(); got != 12 {
+		t.Errorf("snaps.LSN() = %d, want 12", got)
 	}
 	req, failure, err := tx.Request()
 	if err != nil || failure != nil || req.Snapshot != 12 || req.BaseCatalogVersion != 5 {

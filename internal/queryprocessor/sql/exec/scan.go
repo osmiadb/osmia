@@ -1285,7 +1285,7 @@ func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *co
 		return err
 	}
 	rng.Tenants = tenants
-	if done, err := scanColumnarRows(r, s, rng, hook, env, fn); done {
+	if done, err := r.scanColumnar(s, rng, hook, env, fn); done {
 		return err
 	}
 	tx, err := r.reader(c)
@@ -1465,10 +1465,12 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	}
 	opts = withWhere(chosen)
 	opts.Columns = s.ColumnsIn(env)
-	if opts.Columnar, err = r.colBitmap(s, s.Unordered || hook != nil && hook.unordered, env); err != nil {
+	opts.Unordered = s.Unordered || hook != nil && hook.unordered
+	col, err := r.columnar(s, false, !opts.Unordered)
+	if err != nil {
 		return err
 	}
-	opts.Unordered = s.Unordered || hook != nil && hook.unordered
+	opts.Columnar = colOpts(col, s, nil, env)
 	return access.ScanBitmap(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {

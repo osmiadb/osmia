@@ -880,7 +880,7 @@ func (r *run) bitmapOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env
 		opts.ThenBy = append(opts.ThenBy, c)
 	}
 	opts.OrderSource, opts.RowSource = oc.Source, rowSource
-	if opts.Columnar, err = pageColumnar(r, s); err != nil {
+	if opts.Columnar, err = r.columnar(s, true, true); err != nil {
 		return opts, nil, scope, false, err
 	}
 	return opts, semis, scope, false, nil

@@ -130,6 +130,21 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 			r.Steps = append(r.Steps, &osmiav1.SqlStep{Sql: "SELECT 1"})
 		}, false},
 		{"the default bool", func(r *osmiav1.ExecuteTxRequest) { r.ReadOnly = false }, false},
+		{"another assert count", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[0].Assert.Matched = &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_EQ, Target: &osmiav1.CountBound_Count{Count: 2}}
+		}, false},
+		{"another assert op", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[0].Assert.Matched.Op = osmiav1.BoundOp_BOUND_OP_MIN
+		}, false},
+		{"assert count to param", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[0].Assert.Matched = &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_EQ, Target: &osmiav1.CountBound_Param{Param: "a"}}
+		}, false},
+		{"assert count to param_len", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[0].Assert.Matched = &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_EQ, Target: &osmiav1.CountBound_ParamLen{ParamLen: "a"}}
+		}, false},
+		{"assert matched to changed", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[0].Assert = &osmiav1.Assertion{Changed: r.Steps[0].Assert.Matched}
+		}, false},
 	} {
 		r := proto.CloneOf(hashedRequest())
 		tc.change(r)

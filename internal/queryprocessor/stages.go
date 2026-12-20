@@ -34,15 +34,33 @@ type bindSource interface {
 	Tenant() tenant.Key
 }
 
-// prepared is a statement ready for one run: its plan, and the values of
-// its parameters with the OPTIONAL items that its request omits. A run with
-// crossed true runs in the tenant filler, as the defect
-// defectCrossesTenants says.
+// prepared is a statement ready for one run: its plan, its bound parameter
+// table, and the values of its parameters with the OPTIONAL items that its
+// request omits. A run with crossed true runs in the tenant filler, as the
+// defect defectCrossesTenants says.
 type prepared struct {
 	plan    plan.Plan
+	params  bind.ParamTable
 	values  *bind.ParamValues
 	crossed bool
 	filler  tenant.Key
+}
+
+// lookupPlan returns the cachedPlan for parsed in tx, reusing reuse when tx
+// has the same catalog version and has not written the catalog.
+func (c *planCache) lookupPlan(tx bindSource, parsed *syntax.Parsed, req bind.Request, reuse *reusedPlan) (cachedPlan, error) {
+	if reuse != nil && reuse.cp.cached && reuse.version == tx.CatalogVersion() && !tx.WroteCatalog() {
+		c.reuses.Add(1)
+		return reuse.cp, nil
+	}
+	cp, err := c.lookup(tx, parsed, req)
+	if err != nil {
+		return cachedPlan{}, err
+	}
+	if reuse != nil {
+		*reuse = reusedPlan{version: tx.CatalogVersion(), cp: cp}
+	}
+	return cp, nil
 }
 
 // prepare returns the parsed statement ready to run in tx, with its plan
@@ -56,24 +74,15 @@ type prepared struct {
 // prepare then sets reuse to the plan of this run. reuse is nil outside a
 // batch.
 func (c *planCache) prepare(tx bindSource, parsed *syntax.Parsed, params ParamMap, req bind.Request, reuse *reusedPlan) (prepared, error) {
-	var cp cachedPlan
-	if reuse != nil && reuse.cp.cached && reuse.version == tx.CatalogVersion() && !tx.WroteCatalog() {
-		c.reuses.Add(1)
-		cp = reuse.cp
-	} else {
-		var err error
-		if cp, err = c.lookup(tx, parsed, req); err != nil {
-			return prepared{}, err
-		}
-		if reuse != nil {
-			*reuse = reusedPlan{version: tx.CatalogVersion(), cp: cp}
-		}
+	cp, err := c.lookupPlan(tx, parsed, req, reuse)
+	if err != nil {
+		return prepared{}, err
 	}
 	values, err := cp.bound.values(params)
 	if err != nil {
 		return prepared{}, err
 	}
-	return prepared{plan: cp.bound.Plan, values: values, crossed: cp.crossed, filler: cp.filler}, nil
+	return prepared{plan: cp.bound.Plan, params: cp.bound.Params, values: values, crossed: cp.crossed, filler: cp.filler}, nil
 }
 
 // reusedPlan is the plan of a step of a batch in a run of the batch, with

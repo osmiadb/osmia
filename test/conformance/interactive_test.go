@@ -199,7 +199,7 @@ func TestAnInteractiveTransactionReadsItsOwnWritesAndCommits(t *testing.T) {
 		if res := tx.run(t, sqlStep("INSERT INTO t (id, name) VALUES ($p1, $p2)", int64Value(2), stringValue("b"))); res.GetChangedCount() != 1 {
 			t.Errorf("INSERT has changed_count %d, want 1", res.GetChangedCount())
 		}
-		if res := tx.run(t, &osmiav1.SqlStep{Sql: "UPDATE t SET name = 'c' WHERE id = 1", Assert: matchedEq(1)}); res.GetMatchedCount() != 1 || res.GetChangedCount() != 1 {
+		if res := tx.run(t, &osmiav1.SqlStep{Sql: "UPDATE t SET name = 'c' WHERE id = $n", Params: map[string]*osmiav1.Value{"n": int64Value(1)}, Assert: matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "n")}); res.GetMatchedCount() != 1 || res.GetChangedCount() != 1 {
 			t.Errorf("UPDATE has counts (matched=%d changed=%d), want 1 and 1", res.GetMatchedCount(), res.GetChangedCount())
 		}
 		want := []*osmiav1.Row{values(int64Value(1), stringValue("c")), values(int64Value(2), stringValue("b"))}
@@ -710,11 +710,21 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (3)"))
 		got, _ = tx.commitWithSteps(t,
 			sqlStep("INSERT INTO t (id) VALUES (4)"),
-			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedMax(1)})
-		checkFailure(t, "CommitTx with an assert that fails", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1", "matchedCount": "4"}})
+			&osmiav1.SqlStep{Sql: "SELECT id FROM t WHERE id <= $n", Params: map[string]*osmiav1.Value{"n": int64Value(1)}, Assert: matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "n")})
+		if got.code != 0 {
+			t.Fatalf("CommitTx with a dynamic param assert that holds = %v, want committed", got)
+		}
+		wantIDs(t, "after CommitTx with dynamic param assert", cl, 1, 2, 3, 4)
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, _ = tx.commitWithSteps(t, sqlStep("INSERT INTO t (id) VALUES (5)"), sqlStep("INSERT INTO t (id) VALUES (1)"))
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (5)"))
+		got, _ = tx.commitWithSteps(t,
+			sqlStep("INSERT INTO t (id) VALUES (6)"),
+			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedMax(1)})
+		checkFailure(t, "CommitTx with an assert that fails", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1", "matchedCount": "6"}})
+
+		tx = cl.begin(t, &osmiav1.BeginTx{})
+		got, _ = tx.commitWithSteps(t, sqlStep("INSERT INTO t (id) VALUES (7)"), sqlStep("INSERT INTO t (id) VALUES (1)"))
 		checkFailure(t, "CommitTx with a duplicate key", got, failure{connect.CodeAlreadyExists, "UNIQUE_VIOLATION", map[string]string{"constraint": "_pkey", "objectName": "public.t", "objectType": "TABLE", "stepIndex": "1"}})
 
 		divide := "EMIT INTO s (type) VALUES ('e') RETURNING _seq / (_seq - _seq)"
@@ -722,7 +732,7 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 		got, _ = tx.commitWithSteps(t, sqlStep("SELECT id FROM t"), sqlStep(divide))
 		checkFailure(t, "CommitTx with a RETURNING that divides by 0", got, failure{connect.CodeOutOfRange, "DIVISION_BY_ZERO", map[string]string{"stepIndex": "1"}})
 		checkFailure(t, "ExecuteTx with a RETURNING that divides by 0", cl.executeTx(t, sqlBatch("SELECT id FROM t", divide)), failure{connect.CodeOutOfRange, "DIVISION_BY_ZERO", map[string]string{"stepIndex": "1"}})
-		wantIDs(t, "after the commits that failed", cl, 1, 2)
+		wantIDs(t, "after the commits that failed", cl, 1, 2, 3, 4)
 		if got, q := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT type FROM s"}); got.code != 0 || len(q.GetRows()) != 1 {
 			t.Errorf("the stream s after the commits that failed = %v, %d events, want the 1 of the first commit", got, len(q.GetRows()))
 		}

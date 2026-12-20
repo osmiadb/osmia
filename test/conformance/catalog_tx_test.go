@@ -114,6 +114,13 @@ func TestADryRunOfABatchCommitsNothing(t *testing.T) {
 				{Sql: "SELECT id FROM t", Assert: matchedEq(1)},
 			}}
 			checkFailure(t, "a dry run with an assert that fails", cl.executeTx(t, asserted), failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1", "matchedCount": "2"}})
+			dynAssert := &osmiav1.ExecuteTxRequest{DryRun: true, Steps: []*osmiav1.SqlStep{
+				sqlStep("INSERT INTO t (id) VALUES (4)"),
+				{Sql: "SELECT id FROM t WHERE id <= $n", Params: map[string]*osmiav1.Value{"n": int64Value(1)}, Assert: matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "n")},
+			}}
+			if got := cl.executeTx(t, dynAssert); got.code != 0 {
+				t.Errorf("a dry run with a dynamic param assert that holds = %v, want ok", got)
+			}
 
 			wantIDs(t, "after the dry runs that failed", cl, 1)
 

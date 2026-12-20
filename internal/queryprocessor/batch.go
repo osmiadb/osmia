@@ -726,10 +726,22 @@ func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step,
 	if err != nil {
 		return exec.Result{}, err
 	}
-	pr, err := plans.prepare(tx, parsed, s.Params, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
+	cp, err := plans.lookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 	if err != nil {
 		return exec.Result{}, err
 	}
+	resolved, ready, err := s.Assert.resolve(parsed.Statement, cp.bound.Params, s.Params)
+	if err != nil {
+		return exec.Result{}, err
+	}
+	values, err := cp.bound.values(s.Params)
+	if err != nil {
+		return exec.Result{}, err
+	}
+	if !ready {
+		return exec.Result{}, dberr.Internal(errors.New("the assertion target parameter could not be resolved after parameter validation"))
+	}
+	pr := prepared{plan: cp.bound.Plan, params: cp.bound.Params, values: values, crossed: cp.crossed, filler: cp.filler}
 	if deferred != nil && readsCommitted(pr.plan) {
 		return exec.Result{}, deferred
 	}
@@ -742,7 +754,7 @@ func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step,
 		err = tx.CheckLive()
 	}
 	if err == nil {
-		err = s.Assert.check(parsed.Statement, res)
+		err = resolved.check(res)
 	}
 	if err != nil {
 		return exec.Result{}, err

@@ -186,42 +186,50 @@ func Load(root fs.FS, files *protoregistry.Files) (*Bundle, error) {
 	return b, nil
 }
 
+type loadedSQLTypes struct {
+	list SQLTypeList
+	doc  SourceDoc
+}
+
+type loadedStatements struct {
+	list StatementList
+	doc  SourceDoc
+}
+
 type loader struct {
 	root     fs.FS
 	files    *protoregistry.Files
 	bundle   *Bundle
-	sqlTypes *SQLTypeList
-	sqlDoc   opt.Val[SourceDoc]
-	stmts    *StatementList
-	stmtsDoc opt.Val[SourceDoc]
+	sqlTypes opt.Val[loadedSQLTypes]
+	stmts    opt.Val[loadedStatements]
 }
 
-func (l *loader) ensureSQLTypes() (*SQLTypeList, SourceDoc, error) {
-	if doc, ok := l.sqlDoc.Get(); ok && l.sqlTypes != nil {
-		return l.sqlTypes, doc, nil
+func (l *loader) ensureSQLTypes() (SQLTypeList, SourceDoc, error) {
+	if cached, ok := l.sqlTypes.Get(); ok {
+		return cached.list, cached.doc, nil
 	}
 	list, doc, err := readSQLTypes(l.root, SQLTypesPath, l.files)
 	if err != nil {
-		return nil, SourceDoc{}, err
+		return SQLTypeList{}, SourceDoc{}, err
 	}
-	l.sqlTypes = list
-	l.bundle.sqlTypes = opt.Some(*list)
-	l.sqlDoc = opt.Some(doc)
-	return list, doc, nil
+	cached := loadedSQLTypes{list: *list, doc: doc}
+	l.sqlTypes = opt.Some(cached)
+	l.bundle.sqlTypes = opt.Some(cached.list)
+	return cached.list, cached.doc, nil
 }
 
-func (l *loader) ensureStatements() (*StatementList, SourceDoc, error) {
-	if doc, ok := l.stmtsDoc.Get(); ok && l.stmts != nil {
-		return l.stmts, doc, nil
+func (l *loader) ensureStatements() (StatementList, SourceDoc, error) {
+	if cached, ok := l.stmts.Get(); ok {
+		return cached.list, cached.doc, nil
 	}
 	list, doc, err := readStatements(l.root, StatementsPath, l.files)
 	if err != nil {
-		return nil, SourceDoc{}, err
+		return StatementList{}, SourceDoc{}, err
 	}
-	l.stmts = list
-	l.bundle.statements = opt.Some(*list)
-	l.stmtsDoc = opt.Some(doc)
-	return list, doc, nil
+	cached := loadedStatements{list: *list, doc: doc}
+	l.stmts = opt.Some(cached)
+	l.bundle.statements = opt.Some(cached.list)
+	return cached.list, cached.doc, nil
 }
 
 func (l *loader) loadOne(p string) (SourceDoc, error) {
@@ -244,7 +252,7 @@ func (l *loader) loadOne(p string) (SourceDoc, error) {
 		if err != nil {
 			return SourceDoc{}, err
 		}
-		v, doc, err := readFunctions(l.root, p, l.files, types)
+		v, doc, err := readFunctions(l.root, p, l.files, &types)
 		if err == nil {
 			l.bundle.functions = opt.Some(*v)
 		}
@@ -267,7 +275,7 @@ func (l *loader) loadOne(p string) (SourceDoc, error) {
 		if err != nil {
 			return SourceDoc{}, err
 		}
-		v, doc, err := readOperators(l.root, p, l.files, types)
+		v, doc, err := readOperators(l.root, p, l.files, &types)
 		if err == nil {
 			l.bundle.operators = opt.Some(*v)
 		}
@@ -317,7 +325,7 @@ func (l *loader) loadOne(p string) (SourceDoc, error) {
 		if err != nil {
 			return SourceDoc{}, err
 		}
-		v, doc, err := readSystemViews(l.root, p, l.files, types, stmts)
+		v, doc, err := readSystemViews(l.root, p, l.files, &types, &stmts)
 		if err == nil {
 			l.bundle.systemViews = opt.Some(*v)
 		}

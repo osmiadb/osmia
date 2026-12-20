@@ -121,11 +121,35 @@ const (
 	kindData
 )
 
+// BlockCache chooses how a Reader reads blocks below the root.
+// It is a sealed set of FillCache, PeekCache, and LocalCache.
+type BlockCache interface {
+	blockCache()
+}
+
+// FillCache reads through the Reader's shared block cache and inserts misses.
+type FillCache struct{}
+
+func (FillCache) blockCache() {}
+
+// PeekCache takes hits from the Reader's shared block cache without inserting
+// misses.
+type PeekCache struct{}
+
+func (PeekCache) blockCache() {}
+
+// LocalCache reads through Cache instead of the Reader's shared block cache.
+type LocalCache struct {
+	Cache *cache.Cache
+}
+
+func (LocalCache) blockCache() {}
+
 // readIndex returns the index block at h, which must end at bound or before,
-// with the handle of the cache that holds its body, as read does with
-// noFill. The caller releases the handle.
-func (r *Reader) readIndex(h block.Handle, bound uint64, noFill bool) (block.Index, cache.Handle, error) {
-	blk, err := r.read(h, bound, kindIndex, noFill, func(body []byte) error {
+// with the handle of the cache that holds its body, as read does with src.
+// The caller releases the handle.
+func (r *Reader) readIndex(h block.Handle, bound uint64, src BlockCache) (block.Index, cache.Handle, error) {
+	blk, err := r.read(h, bound, kindIndex, src, func(body []byte) error {
 		_, err := block.DecodeIndex(body)
 		return err
 	})
@@ -136,10 +160,10 @@ func (r *Reader) readIndex(h block.Handle, bound uint64, noFill bool) (block.Ind
 }
 
 // readData returns the data block at h, which must end at bound or before,
-// with the handle of the cache that holds its body, as read does with
-// noFill. The caller releases the handle.
-func (r *Reader) readData(h block.Handle, bound uint64, noFill bool) (block.Data, cache.Handle, error) {
-	blk, err := r.read(h, bound, kindData, noFill, func(body []byte) error {
+// with the handle of the cache that holds its body, as read does with src.
+// The caller releases the handle.
+func (r *Reader) readData(h block.Handle, bound uint64, src BlockCache) (block.Data, cache.Handle, error) {
+	blk, err := r.read(h, bound, kindData, src, func(body []byte) error {
 		_, err := block.DecodeData(body)
 		return err
 	})
@@ -150,19 +174,28 @@ func (r *Reader) readData(h block.Handle, bound uint64, noFill bool) (block.Data
 }
 
 // read returns the body of the block at h, which must end at bound or
-// before, in a handle of the cache. On a miss, it reads the block into a new
-// slice, checks it against its checksum and with check, and the cache owns
-// the slice after that. The cache keeps the block under the kind, so a hit
-// returns only a body that check accepted. With noFill, it reads the block
-// through cache.Peek: it takes the block from the cache when the cache holds
-// it, and keeps no block that it reads. The caller releases the handle.
-func (r *Reader) read(h block.Handle, bound uint64, kind uint8, noFill bool, check func([]byte) error) (cache.Handle, error) {
+// before, in a handle of the cache chosen by src. On a miss, it reads the
+// block into a new slice, checks it against its checksum and with check, and
+// the cache owns the slice after that. The cache keeps the block under the
+// kind, so a hit returns only a body that check accepted. The caller releases
+// the handle.
+func (r *Reader) read(h block.Handle, bound uint64, kind uint8, src BlockCache, check func([]byte) error) (cache.Handle, error) {
 	if e, ok := end(h); !ok || e > bound {
 		return cache.Handle{}, corrupted("a block of %d bytes at the offset %d does not end before its parent at %d", h.Size, h.Offset, bound)
 	}
-	get := r.blocks.Get
-	if noFill {
+	var get func(cache.Key, func() ([]byte, error)) (cache.Handle, error)
+	switch src := src.(type) {
+	case FillCache:
+		get = r.blocks.Get
+	case PeekCache:
 		get = r.blocks.Peek
+	case LocalCache:
+		if src.Cache == nil {
+			panic("datafile: LocalCache has nil Cache")
+		}
+		get = src.Cache.Get
+	default:
+		panic(fmt.Sprintf("datafile: invalid BlockCache %T", src))
 	}
 	// end checked that the block ends in the file, whose size is an int64.
 	return get(cache.Key{Store: r.store, File: r.name, Offset: int64(h.Offset), Kind: kind}, func() ([]byte, error) {
@@ -226,23 +259,22 @@ func (r *Reader) MayOverlap(rng base.Range) bool {
 // A failure breaks the disk.FS of the Reader, and Get returns the first error
 // of the disk.FS.
 func (r *Reader) Get(key []byte) (item base.Item, ok bool, err error) {
-	return r.get(key, false)
+	return r.get(key, FillCache{})
 }
 
-// GetNoFill returns the item whose key is key, as Get does, and keeps no
-// block that it reads in the cache, as IterNoFill does.
-func (r *Reader) GetNoFill(key []byte) (item base.Item, ok bool, err error) {
-	return r.get(key, true)
+// GetWith returns the item whose key is key, reading blocks through src.
+func (r *Reader) GetWith(key []byte, src BlockCache) (item base.Item, ok bool, err error) {
+	return r.get(key, src)
 }
 
-func (r *Reader) get(key []byte, noFill bool) (item base.Item, ok bool, err error) {
+func (r *Reader) get(key []byte, src BlockCache) (item base.Item, ok bool, err error) {
 	if bytes.Compare(key, r.props.Smallest) < 0 || bytes.Compare(key, r.props.Largest) > 0 {
 		return base.Item{}, false, nil
 	}
 	if r.filter != nil && !r.filter.mayContain(key) {
 		return base.Item{}, false, nil
 	}
-	it := r.iter(base.Range{Lower: key, Upper: base.UpperAt(base.KeyAfter(key))}, noFill)
+	it := r.iter(base.Range{Lower: key, Upper: base.UpperAt(base.KeyAfter(key))}, src)
 	if !it.SeekGE(key) {
 		return base.Item{}, false, it.Close()
 	}

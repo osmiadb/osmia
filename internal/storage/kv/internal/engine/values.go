@@ -168,7 +168,7 @@ func (l *liveness) all() bool { return len(l.live) == l.checked }
 // of a data file in the cache.
 func (e *Engine) liveValues(s *manifest.State, f manifest.ValueFile, entries iter.Seq[valuefile.Entry]) (*liveness, error) {
 	l := &liveness{}
-	snap := &Snapshot{e: e, state: s, noFill: true}
+	snap := &Snapshot{e: e, state: s, cache: datafile.PeekCache{}}
 	for en := range entries {
 		l.checked++
 		var it base.Item
@@ -200,13 +200,13 @@ func (e *Engine) liveValues(s *manifest.State, f manifest.ValueFile, entries ite
 func (e *Engine) oldestItem(s *manifest.State, key []byte) (base.Item, bool, error) {
 	for level := manifest.NumLevels - 1; level >= 1; level-- {
 		for _, r := range s.Runs(level) {
-			if it, ok, err := e.getRun(r, key, true); err != nil || ok {
+			if it, ok, err := e.getRun(r, key, datafile.PeekCache{}); err != nil || ok {
 				return it, ok, err
 			}
 		}
 	}
 	for _, r := range s.Runs(0) {
-		if it, ok, err := e.getRun(r, key, true); err != nil || ok {
+		if it, ok, err := e.getRun(r, key, datafile.PeekCache{}); err != nil || ok {
 			return it, ok, err
 		}
 	}

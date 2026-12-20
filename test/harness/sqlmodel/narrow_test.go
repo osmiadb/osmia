@@ -156,8 +156,9 @@ func narrowState(t *testing.T) *sqlmodel.State {
 // The server narrows the rows that it reads by a range of the primary key
 // that it builds as its planner does, and evaluates the condition on each
 // row of the range. On a row of the range, the error of a term before the
-// term of the key is certain. The range takes '=', '<', '<=', '>', '>=',
-// BETWEEN, IN a list, and IS NULL on a column of the key against an
+// term of the key is certain. The range takes '=', 'IS NOT DISTINCT FROM',
+// '<', '<=', '>', '>=', BETWEEN, IN a list, (<cols>) IN a list,
+// has(<array>, <col>), and IS NULL on a column of the key against an
 // expression that reads no column of the row, and the columns of the key
 // in their order. It takes no '!=', NOT BETWEEN, NOT IN, or comparison with
 // a column of the row. A read of every tenant of a table with a tenant
@@ -176,15 +177,31 @@ func TestTheModelNarrowsTheKeyAsTheServerBuildsTheRange(t *testing.T) {
 		{"ex", bad + " AND k NOT IN (5, 6)", false, true},
 		{"ex", bad + " AND k IS NULL", false, false},
 		{"ex", bad + " AND k IS NOT NULL", false, true},
+		{"ex", bad + " AND k IS NOT DISTINCT FROM 5", false, false},
+		{"ex", bad + " AND 5 IS NOT DISTINCT FROM k", false, false},
+		{"ex", bad + " AND k IS NOT DISTINCT FROM 1", false, true},
+		{"ex", bad + " AND k IS NOT DISTINCT FROM NULL", false, false},
+		{"ex", bad + " AND k IS NOT DISTINCT FROM i", false, true},
 		{"ex", bad + " AND k > CAST($p1 AS INT64)", false, false},
 		{"ex", bad + " AND (CAST($p1 AS INT64) + 3) < k", false, false},
 		{"ex", bad + " AND k > i", false, true},
 		{"ex", bad + " AND k BETWEEN 5 AND 6", false, false},
 		{"ex", bad + " AND k NOT BETWEEN 0 AND 2", false, true},
+		{"ex", bad + " AND has(ARRAY[-1, -2], k)", false, false},
+		{"ex", bad + " AND HAS(ARRAY[-1, -2], k)", false, false},
+		{"ex", `k = 1 AND (('_' NOT LIKE 'a\b' ESCAPE '\') AND has(ARRAY[-1, -2], k))`, false, false},
+		{"ex", bad + " AND has(ARRAY[1, 2], k)", false, true},
+		{"ex", bad + " AND has(ARRAY[i], k)", false, true},
+		{"ex", bad + " AND has(NULL, k)", false, false},
 		{"cx", bad + " AND b = 5", false, true},
 		{"cx", bad + " AND a > 0 AND b = 5", false, true},
 		{"cx", bad + " AND a = 1 AND b = 5", false, false},
 		{"cx", bad + " AND a IN (1, 2) AND b > 5", false, false},
+		{"cx", bad + " AND has(ARRAY[1, 2], a) AND b > 5", false, false},
+		{"cx", bad + " AND a IS NOT DISTINCT FROM 1 AND b > 5", false, false},
+		{"cx", bad + " AND (a, b) IN ((1, 5), (2, 1))", false, false},
+		{"cx", bad + " AND (b, a) IN ((5, 1), (1, 2))", false, false},
+		{"cx", bad + " AND (a, b) IN ((1, 1), (2, 2))", false, true},
 		{"tx", bad + " AND k IN (5, 6)", false, false},
 		{"tx", bad + " AND k IN (5, 6)", true, true},
 		{"ex", bad + " AND k IN (5, 6)", true, false},
@@ -327,17 +344,20 @@ func TestATermOfAnotherPathMakesTheErrorOfARowPossible(t *testing.T) {
 	u := must(ix.AddColumn("u", types.Of(types.Int64)))
 	n := must(ix.AddColumn("n", types.Of(types.Int64)))
 	must(ix.AddColumn("s", ns))
+	arrT := must(types.ArrayOf(types.Of(types.String)))
+	tags := must(ix.AddColumn("tags", arrT))
 	if err := ix.SetPrimaryKey("ix_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
 	must(ix.AddUnique("ix_u", []catalog.ColumnID{u}))
 	must(ix.AddIndex(n))
+	must(ix.AddIndex(tags))
 	c := sqlmodel.NewCatalog()
 	if err := c.PutTable("ix", ix); err != nil {
 		t.Fatal(err)
 	}
 	st := sqlmodel.NewState(c)
-	if err := st.Put(203, []sqlmodel.Value{history.Int64Value(1), history.Int64Value(1), history.Int64Value(1), history.StringValue("a")}); err != nil {
+	if err := st.Put(203, []sqlmodel.Value{history.Int64Value(1), history.Int64Value(1), history.Int64Value(1), history.StringValue("a"), history.ArrayValue(history.StringValue("a"))}); err != nil {
 		t.Fatal(err)
 	}
 	const bad = `(s LIKE 'a\b' ESCAPE '\')`
@@ -347,8 +367,17 @@ func TestATermOfAnotherPathMakesTheErrorOfARowPossible(t *testing.T) {
 	}{
 		{bad + " AND k != 5", true},
 		{bad + " AND u = 5", false},
+		{bad + " AND u IS NOT DISTINCT FROM 5", false},
 		{bad + " AND n IN (5, 6)", false},
 		{bad + " AND n BETWEEN 5 AND 6", false},
+		{bad + " AND has(ARRAY[5, 6], n)", false},
+		{bad + " AND has(ARRAY[5, 6], u)", false},
+		{bad + " AND has(tags, 'z')", false},
+		{bad + " AND has_all(tags, ARRAY['z'])", false},
+		{bad + " AND has_any(tags, ARRAY['z'])", false},
+		{bad + " AND has_any(ARRAY['z'], tags)", false},
+		{bad + " AND has(tags, s)", true},
+		{bad + " AND (u, n) IN ((5, 6))", false},
 		{bad + " AND k IN (SELECT x.k FROM ix AS x WHERE x.k = 5)", false},
 		{bad + " AND u != 5", true},
 		{bad + " AND n > k", true},

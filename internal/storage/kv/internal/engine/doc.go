@@ -233,7 +233,7 @@
 //
 // The merges, the rewrites of data files, the check of the liveness of the
 // rewrite of a value file, and the checks of the test-only build read the
-// data files with datafile.Reader.IterNoFill and GetNoFill: they take a block
+// data files with datafile.PeekCache: they take a block
 // that the cache holds, and keep no block that they read. A step walks whole
 // files once, so the blocks that it would keep would drop the blocks that
 // the reads use again and again.

@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 )
 
@@ -417,7 +418,7 @@ func (e *Engine) writeMerge(cur *manifest.State, p *mergePlan, gen uint64, stats
 		if err != nil {
 			return nil, err
 		}
-		srcs = append(srcs, &runIter{e: e, run: r, bounds: allKeys, noFill: true})
+		srcs = append(srcs, &runIter{e: e, run: r, bounds: allKeys, cache: datafile.PeekCache{}})
 	}
 	if dst := p.dest(); dst.run != nil {
 		in := map[base.FileName]bool{}

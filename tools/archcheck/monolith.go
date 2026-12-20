@@ -52,7 +52,6 @@ var legacyFileLOC = map[string]int{
 	"test/harness/check/streamcheck/streamcheck.go":     1776,
 	"test/harness/check/txcheck.go":                     3732,
 	"test/harness/consumerworker.go":                    1398,
-	"test/harness/crashpoint_server_osmiatest.go":       1306,
 	"test/harness/serverfault.go":                       1387,
 	"test/harness/txload.go":                            1241,
 	"test/harness/workload/alterload.go":                1442,

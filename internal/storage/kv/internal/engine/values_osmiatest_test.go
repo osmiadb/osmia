@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
 )
@@ -209,7 +210,7 @@ func referenced(t *testing.T, e *Engine, s *manifest.State) uint64 {
 	var n uint64
 	for level := range manifest.NumLevels {
 		for _, r := range s.Runs(level) {
-			it := &runIter{e: e, run: r, bounds: allKeys}
+			it := &runIter{e: e, run: r, bounds: allKeys, cache: datafile.FillCache{}}
 			for ok := it.First(); ok; ok = it.Next() {
 				item := it.Item()
 				if item.Kind != base.KindValueRef || seen[item.Ref] {

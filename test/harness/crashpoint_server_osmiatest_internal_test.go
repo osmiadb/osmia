@@ -186,13 +186,14 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		}
 	}
 
+	crasher := sc.disk.NewCrasher()
 	for _, b := range sampled {
 		fate := fateAt(seed, b)
-		gotVs, gotScenes, err := checkServerCrash(Context(t), sc, b, fate)
+		gotVs, gotScenes, err := checkServerCrash(Context(t), sc, crasher, b, fate)
 		if err != nil {
 			t.Fatalf("cached checkServerCrash(%d): %v", b, err)
 		}
-		wantVs, wantScenes, err := checkServerCrash(Context(t), uncached, b, fate)
+		wantVs, wantScenes, err := checkServerCrash(Context(t), uncached, crasher, b, fate)
 		if err != nil {
 			t.Fatalf("uncached checkServerCrash(%d): %v", b, err)
 		}
@@ -290,11 +291,11 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		noUniqueCache:     true,
 		skipProbes:        true,
 	}
-	gotSH4Vs, gotSH4Scenes, err := checkServerCrash(Context(t), sh4Cached, lastB, keepFate)
+	gotSH4Vs, gotSH4Scenes, err := checkServerCrash(Context(t), sh4Cached, crasher, lastB, keepFate)
 	if err != nil {
 		t.Fatalf("sh4 cached checkServerCrash: %v", err)
 	}
-	wantSH4Vs, wantSH4Scenes, err := checkServerCrash(Context(t), sh4Uncached, lastB, keepFate)
+	wantSH4Vs, wantSH4Scenes, err := checkServerCrash(Context(t), sh4Uncached, crasher, lastB, keepFate)
 	if err != nil {
 		t.Fatalf("sh4 uncached checkServerCrash: %v", err)
 	}
@@ -348,8 +349,9 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 		stopSc.replaysByShard[sid] = []check.Replay{{Path: check.PathEmpty}}
 		stopSc.leaderTimeByShard[sid] = [][]history.Violation{{}}
 	}
+	stopCrasher := stopSc.disk.NewCrasher()
 	stopBoundary := len(stopRec.Ops())
-	wantStopVs, _, err := checkServerCrash(Context(t), stopSc, stopBoundary, keepFate)
+	wantStopVs, _, err := checkServerCrash(Context(t), stopSc, stopCrasher, stopBoundary, keepFate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +367,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 
 	if err := testworkers.EachOn(4, 16, func(i int) error {
 		fate := fateAt(seed, lastB)
-		vs, _, cerr := checkServerCrash(Context(t), sh4Cached, lastB, fate)
+		vs, _, cerr := checkServerCrash(Context(t), sh4Cached, crasher, lastB, fate)
 		if cerr != nil {
 			return cerr
 		}
@@ -373,7 +375,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 			vs[j].Message = fmt.Sprintf("worker-%d: %s", i, vs[j].Message)
 		}
 
-		svs, _, serr := checkServerCrash(Context(t), stopSc, stopBoundary, keepFate)
+		svs, _, serr := checkServerCrash(Context(t), stopSc, stopCrasher, stopBoundary, keepFate)
 		if serr != nil {
 			return serr
 		}
@@ -389,7 +391,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	}
 
 	// Confirm cached SH-4 violations remained unmutated after parallel mutations.
-	postSH4Vs, _, err := checkServerCrash(Context(t), sh4Cached, lastB, keepFate)
+	postSH4Vs, _, err := checkServerCrash(Context(t), sh4Cached, crasher, lastB, keepFate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,6 +472,7 @@ func TestNodeResumptionProbesExerciseAllFiveProbes(t *testing.T) {
 	keepFate := crashFate{name: "keep", crash: func() vfs.Crash { return vfs.KeepUnsynced }}
 	loseFate := crashFate{name: "lose", crash: func() vfs.Crash { return vfs.LoseUnsynced }}
 
+	crasher := sc.disk.NewCrasher()
 	// Scan key boundaries across the scenario to check all 5 probes.
 	var totalStats probeStats
 	checked := 0
@@ -478,7 +481,7 @@ func TestNodeResumptionProbesExerciseAllFiveProbes(t *testing.T) {
 			continue
 		}
 		for _, f := range []crashFate{loseFate, keepFate} {
-			vs, _, cerr := checkServerCrash(Context(t), sc, b, f)
+			vs, _, cerr := checkServerCrash(Context(t), sc, crasher, b, f)
 			if cerr != nil {
 				t.Fatalf("checkServerCrash(%d, %s): %v", b, f.name, cerr)
 			}

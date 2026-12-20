@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -25,6 +26,62 @@ func skipKinds(steps []history.Step) []int {
 	return out
 }
 
+func safeStepParamsErrors(op workload.TxOp) []string {
+	if !workload.HasStepParams(op.Steps) {
+		return nil
+	}
+	var errs []string
+	if op.DryRun {
+		errs = append(errs, "dry_run op contains step_params")
+	}
+	if op.Method != history.MethodTransaction {
+		return errs
+	}
+	if op.Rollback {
+		errs = append(errs, "rollback Transaction contains step_params")
+	}
+	if op.CommitSteps <= 0 || op.CommitSteps > len(op.Steps) {
+		errs = append(errs, fmt.Sprintf("Transaction with step_params has invalid CommitSteps=%d for %d steps", op.CommitSteps, len(op.Steps)))
+		return errs
+	}
+	commitAt := len(op.Steps) - op.CommitSteps
+	if workload.HasStepParams(op.Steps[:commitAt]) {
+		errs = append(errs, fmt.Sprintf("Transaction has step_params before CommitTx.steps (commitAt=%d)", commitAt))
+	}
+	for j := commitAt; j < len(op.Steps); j++ {
+		for name, ref := range op.Steps[j].StepParams {
+			if uint64(ref.Step) >= uint64(j-commitAt) {
+				errs = append(errs, fmt.Sprintf("step %d param %q refs CommitTx.steps index %d outside [0, %d)", j, name, ref.Step, j-commitAt))
+			}
+		}
+	}
+	if op.Cut != nil && !op.Cut.AfterCommit && op.Cut.Step > commitAt {
+		errs = append(errs, fmt.Sprintf("Cut.Step=%d exceeds commitAt=%d with step_params in CommitTx.steps", op.Cut.Step, commitAt))
+	}
+	return errs
+}
+
+func TestSafeStepParamsRelativeToCommitTx(t *testing.T) {
+	splitTail := func(refStep uint32) workload.TxOp {
+		return workload.TxOp{
+			Method:      history.MethodTransaction,
+			CommitSteps: 2,
+			Steps: []history.Step{
+				{SQL: "SELECT 1"},
+				{SQL: "SELECT 2 AS id"},
+				{SQL: "SELECT $1", Params: []history.Value{history.OmittedValue()}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(refStep, "id")}},
+			},
+		}
+	}
+	if errs := safeStepParamsErrors(splitTail(0)); len(errs) != 0 {
+		t.Errorf("split-tail ref.Step=0 returned unexpected errors: %v", errs)
+	}
+	errs := safeStepParamsErrors(splitTail(1))
+	if len(errs) != 1 || !strings.Contains(errs[0], "outside [0, 1)") {
+		t.Errorf("split-tail ref.Step=1 returned %v, want one error reporting range outside [0, 1)", errs)
+	}
+}
+
 // TestSkipMixOpsCombineATableAnEventAndADeadLetter checks the combined
 // requests of ON ROW ERROR SKIP of the loads of several seeds: each load has
 // one of each way of skipMixModes, each with an INSERT into a table, an
@@ -40,35 +97,8 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 	}
 	checkSafeStepParams := func(seed Seed, label string, op workload.TxOp) {
 		t.Helper()
-		if !workload.HasStepParams(op.Steps) {
-			return
-		}
-		if op.DryRun {
-			t.Errorf("seed %d (%s): dry_run op contains step_params", seed, label)
-		}
-		if op.Method != history.MethodTransaction {
-			return
-		}
-		if op.Rollback {
-			t.Errorf("seed %d (%s): rollback Transaction contains step_params", seed, label)
-		}
-		if op.CommitSteps <= 0 || op.CommitSteps > len(op.Steps) {
-			t.Errorf("seed %d (%s): Transaction with step_params has invalid CommitSteps=%d for %d steps", seed, label, op.CommitSteps, len(op.Steps))
-			return
-		}
-		commitAt := len(op.Steps) - op.CommitSteps
-		if workload.HasStepParams(op.Steps[:commitAt]) {
-			t.Errorf("seed %d (%s): Transaction has step_params before CommitTx.steps (commitAt=%d)", seed, label, commitAt)
-		}
-		for j := commitAt; j < len(op.Steps); j++ {
-			for name, ref := range op.Steps[j].StepParams {
-				if int(ref.Step) < commitAt || int(ref.Step) >= j {
-					t.Errorf("seed %d (%s): step %d param %q refs step %d outside commit suffix [%d, %d)", seed, label, j, name, ref.Step, commitAt, j)
-				}
-			}
-		}
-		if op.Cut != nil && !op.Cut.AfterCommit && op.Cut.Step > commitAt {
-			t.Errorf("seed %d (%s): Cut.Step=%d exceeds commitAt=%d with step_params in CommitTx.steps", seed, label, op.Cut.Step, commitAt)
+		for _, msg := range safeStepParamsErrors(op) {
+			t.Errorf("seed %d (%s): %s", seed, label, msg)
 		}
 	}
 	commitWithChild, commitSplitTail := 0, 0

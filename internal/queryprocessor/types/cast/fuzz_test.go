@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -67,10 +68,40 @@ func assertCastErr(t *testing.T, label string, err error) {
 	}
 }
 
-// TestFromJSONRejectsMalformedAndInvalidTypes verifies that malformed JSON
-// returns INVALID_VALUE without quoting input bytes and that the zero Type or
-// an unresolved Nominal type returns TYPE_MISMATCH.
-func TestFromJSONRejectsMalformedAndInvalidTypes(t *testing.T) {
+// TestCompileRejectsInvalidJSONTargets verifies that cast.Compile rejects
+// zero, unresolved nominal, and non-string-keyed Map targets with
+// TYPE_MISMATCH, and that jsonvalue.Parse rejects malformed JSON without
+// quoting input bytes.
+func TestCompileRejectsInvalidJSONTargets(t *testing.T) {
+	unresolved := types.NominalOf(types.NominalTarget{Schema: "public", Name: "ext_id"}, types.Type{})
+	cases := []struct {
+		name string
+		typ  types.Type
+	}{
+		{"zero type", types.Type{}},
+		{"unresolved nominal", unresolved},
+		{"map with INT64 keys", typestest.Must(types.MapOf(types.Of(types.Int64), types.Of(types.Int64)))},
+	}
+	if arr, err := types.ArrayOf(unresolved); err == nil {
+		cases = append(cases, struct {
+			name string
+			typ  types.Type
+		}{"array of unresolved nominal", arr})
+	}
+	if st, err := types.StructOf([]types.Field{{Name: "a", Type: unresolved}}); err == nil {
+		cases = append(cases, struct {
+			name string
+			typ  types.Type
+		}{"struct with unresolved nominal field", st})
+	}
+	for _, tc := range cases {
+		_, _, err := cast.Compile(types.Of(types.JSON), tc.typ)
+		e, ok := errors.AsType[*dberr.Error](err)
+		if !ok || e.Reason() != reasons.TypeMismatch {
+			t.Errorf("%s: Compile(JSON, %s) = %v, want TYPE_MISMATCH", tc.name, tc.typ, err)
+		}
+	}
+
 	malformed := []string{
 		"",
 		"{",
@@ -86,40 +117,19 @@ func TestFromJSONRejectsMalformedAndInvalidTypes(t *testing.T) {
 		"[true",
 		`"` + castFuzzSentinel,
 	}
-	targets := []types.Type{
-		types.Of(types.Int64),
-		types.Of(types.JSON),
-		typestest.Must(types.ArrayOf(types.Of(types.Int64))),
-		typestest.Must(types.StructOf([]types.Field{{Name: "a", Type: types.Of(types.Int64)}})),
-		typestest.Must(types.MapOf(types.Of(types.String), types.Of(types.Int64))),
-	}
-	for _, doc := range malformed {
-		for _, typ := range targets {
-			_, err := cast.FromJSON(doc, typ)
-			e, ok := errors.AsType[*dberr.Error](err)
-			if !ok || e.Reason() != reasons.InvalidValue {
-				t.Errorf("FromJSON(%q, %s) = %v, want INVALID_VALUE", doc, typ, err)
-				continue
-			}
-			assertCastErr(t, "FromJSON", err)
+	for _, raw := range malformed {
+		_, perr := jsonvalue.Parse(raw)
+		if perr == nil {
+			t.Errorf("jsonvalue.Parse(%q) succeeded, want INVALID_VALUE", raw)
+			continue
 		}
-	}
-
-	unresolved := types.NominalOf(types.NominalTarget{Schema: "public", Name: "ext_id"}, types.Type{})
-	for _, tc := range []struct {
-		name string
-		doc  string
-		typ  types.Type
-	}{
-		{"zero type with number", "1", types.Type{}},
-		{"zero type with null", "null", types.Type{}},
-		{"unresolved nominal with number", "1", unresolved},
-	} {
-		_, err := cast.FromJSON(tc.doc, tc.typ)
+		err := perr.DBError(dberr.Sprintf("the document"))
 		e, ok := errors.AsType[*dberr.Error](err)
-		if !ok || e.Reason() != reasons.TypeMismatch {
-			t.Errorf("%s: FromJSON(%q, %s) = %v, want TYPE_MISMATCH", tc.name, tc.doc, tc.typ, err)
+		if !ok || e.Reason() != reasons.InvalidValue {
+			t.Errorf("jsonvalue.Parse(%q) = %v, want INVALID_VALUE", raw, err)
+			continue
 		}
+		assertCastErr(t, "jsonvalue.Parse", err)
 	}
 }
 
@@ -156,7 +166,6 @@ func FuzzFromJSONAndParse(f *testing.F) {
 	}
 
 	typs := castFuzzTypes()
-	unresolved := types.NominalOf(types.NominalTarget{Schema: "public", Name: "ext_id"}, types.Type{})
 	parseTypes := []types.Type{
 		types.Of(types.Bool),
 		types.Of(types.Int64),
@@ -172,39 +181,55 @@ func FuzzFromJSONAndParse(f *testing.F) {
 		types.Of(types.JSON),
 	}
 
-	f.Fuzz(func(t *testing.T, doc string, typeIdx uint8) {
+	f.Fuzz(func(t *testing.T, raw string, typeIdx uint8) {
 		typ := typs[int(typeIdx)%len(typs)]
-		v, err := cast.FromJSON(doc, typ)
-		if err != nil {
-			assertCastErr(t, "FromJSON("+typ.String()+")", err)
-		} else if backDoc, jerr := cast.ToJSON(v, typ); jerr == nil {
-			back, berr := cast.FromJSON(backDoc.Text(), typ)
-			if berr != nil {
-				t.Fatalf("FromJSON(ToJSON(v, %s), %s) failed: %v", typ, typ, berr)
-			}
-			if !types.Equal(v, back) {
-				t.Fatalf("JSON round-trip mismatch for %s", typ)
-			}
+		if doc, perr := jsonvalue.Parse(raw); perr != nil {
+			assertCastErr(t, "jsonvalue.Parse", perr.DBError(dberr.Sprintf("the document")))
 		} else {
-			assertCastErr(t, "ToJSON("+typ.String()+")", jerr)
-		}
+			fn, _, err := cast.Compile(types.Of(types.JSON), typ)
+			if err != nil {
+				t.Fatalf("Compile(JSON, %s) failed: %v", typ, err)
+			}
+			v, err := fn(types.JSONValue(doc))
+			if err != nil {
+				assertCastErr(t, "CAST(JSON AS "+typ.String()+")", err)
+			} else if backDoc, jerr := cast.ToJSON(v, typ); jerr == nil {
+				back, berr := fn(types.JSONValue(backDoc))
+				if berr != nil {
+					t.Fatalf("CAST(ToJSON(v, %s), %s) failed: %v", typ, typ, berr)
+				}
+				// CAST(JSON AS STRING/BYTES) returns the raw JSON text form
+				// rather than decoding a JSON string or Base64 string.
+				if typ.Kind() != types.String && typ.Kind() != types.Bytes && !types.Equal(v, back) {
+					t.Fatalf("CAST JSON round-trip mismatch for %s", typ)
+				}
+			} else {
+				assertCastErr(t, "ToJSON("+typ.String()+")", jerr)
+			}
 
-		// Always probe zero Type and unresolved Nominal with fuzz input.
-		if _, err := cast.FromJSON(doc, types.Type{}); err != nil {
-			assertCastErr(t, "FromJSON(zero)", err)
-		}
-		if _, err := cast.FromJSON(doc, unresolved); err != nil {
-			assertCastErr(t, "FromJSON(unresolved)", err)
+			if fv, ferr := cast.FromJSON(doc, typ); ferr != nil {
+				assertCastErr(t, "FromJSON("+typ.String()+")", ferr)
+			} else if backDoc, jerr := cast.ToJSON(fv, typ); jerr == nil {
+				back, berr := cast.FromJSON(backDoc, typ)
+				if berr != nil {
+					t.Fatalf("FromJSON(ToJSON(v, %s), %s) failed: %v", typ, typ, berr)
+				}
+				if !types.Equal(fv, back) {
+					t.Fatalf("FromJSON round-trip mismatch for %s", typ)
+				}
+			} else {
+				assertCastErr(t, "ToJSON("+typ.String()+")", jerr)
+			}
 		}
 
 		// Also probe invalid JSON containing sentinel.
-		if _, err := cast.FromJSON("{"+castFuzzSentinel+doc, typ); err != nil {
-			assertCastErr(t, "FromJSON(sentinel)", err)
+		if _, perr := jsonvalue.Parse("{" + castFuzzSentinel + raw); perr != nil {
+			assertCastErr(t, "jsonvalue.Parse(sentinel)", perr.DBError(dberr.Sprintf("the document")))
 		}
 
 		// Probe cast.Parse / cast.Format round-trip for text-form types.
 		pt := parseTypes[int(typeIdx)%len(parseTypes)]
-		pv, perr := cast.Parse(doc, pt)
+		pv, perr := cast.Parse(raw, pt)
 		if perr != nil {
 			assertCastErr(t, "Parse("+pt.String()+")", perr)
 		} else if pt.Kind() != types.Bytes && !pv.IsNull() {

@@ -28,6 +28,7 @@ var sqlComponents = map[string]Component{
 			"queryprocessor/types/tenant",
 			"queryprocessor/types/timeval",
 		},
+		MayTestUse: []string{"queryprocessor/types/wirevalue"},
 	},
 	"queryprocessor/sql/sysview": {
 		MayUse: []string{

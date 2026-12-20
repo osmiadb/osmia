@@ -308,7 +308,11 @@ func TestCastOfAnArrayToJSON(t *testing.T) {
 			t.Errorf("CAST of a value of %s to JSON = %#v, %v, want %s", c.typ, got, err, c.want)
 			continue
 		}
-		back, err := cast.FromJSON(got.AsJSON(), c.typ)
+		doc, perr := jsonvalue.Parse(got.AsJSON())
+		if perr != nil {
+			t.Fatalf("jsonvalue.Parse(%s): %v", got.AsJSON(), perr)
+		}
+		back, err := cast.FromJSON(doc, c.typ)
 		if err != nil || !types.Equal(back, c.v) {
 			t.Errorf("FromJSON(%s, %s) = %#v, %v, want %#v", got.AsJSON(), c.typ, back, err, c.v)
 		}
@@ -481,7 +485,7 @@ func TestAValueReadsBackFromItsJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ToJSON of a value of %s: %v", typ, err)
 		}
-		got, err := cast.FromJSON(doc.Text(), typ)
+		got, err := cast.FromJSON(doc, typ)
 		if want := withoutJSONNull(v, typ); err != nil || !types.Equal(got, want) {
 			t.Fatalf("FromJSON(%s, %s) = %#v, %v, want %#v", doc, typ, got, err, want)
 		}
@@ -625,7 +629,11 @@ func TestBytesInJSONIsTheBase64OfRFC4648(t *testing.T) {
 		if got, err := cast.ToJSON(v, typ); err != nil || got.Text() != doc {
 			t.Errorf("ToJSON of the bytes %s of the section %s = %q, %v, want %q", fields[1], fields[0], got, err, doc)
 		}
-		if got, err := cast.FromJSON(doc, typ); err != nil || !types.Equal(got, v) {
+		parsed, perr := jsonvalue.Parse(doc)
+		if perr != nil {
+			t.Fatalf("jsonvalue.Parse(%s): %v", doc, perr)
+		}
+		if got, err := cast.FromJSON(parsed, typ); err != nil || !types.Equal(got, v) {
 			t.Errorf("FromJSON(%s, %s) = %#v, %v, want the bytes %s", doc, typ, got, err, fields[1])
 		}
 	}

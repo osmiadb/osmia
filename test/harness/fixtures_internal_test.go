@@ -366,7 +366,7 @@ func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 		d1 := mut[4]
 		d1.Invoked, d1.Ended = 15, 35
 		res := slices.Clone(d1.Response.Results)
-		res[0] = history.StepResult{Count: res[0].Count, Columns: res[0].Columns, Rows: [][]history.Value{{i(1), i(20), s("init")}}}
+		res[0] = history.StepResult{MatchedCount: res[0].MatchedCount, ChangedCount: res[0].ChangedCount, Columns: res[0].Columns, Rows: [][]history.Value{{i(1), i(20), s("init")}}}
 		d1.Response = &history.Response{Results: res}
 		mut[4] = d1
 		c, err := check.TransactionsOnShards(mut, commits, shardOf)

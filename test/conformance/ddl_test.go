@@ -54,7 +54,7 @@ func TestABatchCreatesAndDropsTablesAmongItsDML(t *testing.T) {
 				sqlStep("CREATE TABLE notes (id INT64, body STRING, PRIMARY KEY (id))"),
 			)
 			for i, r := range res {
-				if r.GetCount() != 0 || r.GetRows() != nil {
+				if r.GetMatchedCount() != 0 || r.GetChangedCount() != 0 || r.GetRows() != nil {
 					t.Errorf("the result of the DDL statement %d is %v, want the count 0 and no rows", i, r)
 				}
 			}
@@ -133,7 +133,7 @@ func TestExistingAndMissingTablesAreReported(t *testing.T) {
 				sqlStep("DROP TABLE IF EXISTS other.nope"),
 			)
 			for i, r := range res {
-				if r.GetCount() != 0 || r.GetRows() != nil {
+				if r.GetMatchedCount() != 0 || r.GetChangedCount() != 0 || r.GetRows() != nil {
 					t.Errorf("the result of the statement %d with IF NOT EXISTS or IF EXISTS is %v, want the count 0 and no rows", i, r)
 				}
 			}
@@ -350,8 +350,8 @@ func TestAPrimaryKeyOverItsLimitFails(t *testing.T) {
 			cl.fails(t, invalid, sqlStep("INSERT INTO pairs (k, n) VALUES ($p1, 7)", stringValue(pairOver)))
 			for _, table := range []string{"keys", "pairs"} {
 				r := cl.batch(t, sqlStep("SELECT * FROM "+table))[0]
-				if want := map[string]uint64{"keys": 3, "pairs": 1}[table]; r.GetCount() != want {
-					t.Errorf("SELECT of %s after the failed batches has the count %d, want %d", table, r.GetCount(), want)
+				if want := map[string]uint64{"keys": 3, "pairs": 1}[table]; r.GetMatchedCount() != want {
+					t.Errorf("SELECT of %s after the failed batches has matched_count %d, want %d", table, r.GetMatchedCount(), want)
 				}
 			}
 		},

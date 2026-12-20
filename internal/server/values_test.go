@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -89,9 +90,10 @@ func paramsOf(vs ...*osmiav1.Value) map[string]*osmiav1.Value {
 // HTTP. A result without them sends none.
 func TestAStepResultCarriesTheRowErrorsAndTheReturnedRows(t *testing.T) {
 	res := queryprocessor.Result{
-		Count:   2,
-		Columns: []queryprocessor.Column{{Name: "id", Type: types.Of(types.Int64)}},
-		Rows:    [][]types.Value{{types.Int64Value(10)}, {types.Int64Value(12)}},
+		MatchedCount: opt.Some[uint64](2),
+		ChangedCount: opt.Some[uint64](2),
+		Columns:      []queryprocessor.Column{{Name: "id", Type: types.Of(types.Int64)}},
+		Rows:         [][]types.Value{{types.Int64Value(10)}, {types.Int64Value(12)}},
 		RowErrors: []dberr.RowError{
 			{RowIndex: 1, Reason: reasons.CheckViolation, Message: "the row breaks the CHECK constraint c", Metadata: map[string]string{"constraint": "c", "objectName": "app.t"}},
 			{RowIndex: 3, Reason: reasons.DivisionByZero, Message: "the division divides by 0"},
@@ -100,8 +102,9 @@ func TestAStepResultCarriesTheRowErrorsAndTheReturnedRows(t *testing.T) {
 	}
 	got := stepResult(res)
 	want := &osmiav1.StepResult{
-		Count: 2,
-		Rows:  &osmiav1.ResultSet{Columns: []*osmiav1.Column{{Name: "id", Type: "INT64"}}, Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{pv(int64(10))}}, {Values: []*osmiav1.Value{pv(int64(12))}}}},
+		MatchedCount: 2,
+		ChangedCount: 2,
+		Rows:         &osmiav1.ResultSet{Columns: []*osmiav1.Column{{Name: "id", Type: "INT64"}}, Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{pv(int64(10))}}, {Values: []*osmiav1.Value{pv(int64(12))}}}},
 		RowErrors: []*osmiav1.RowError{
 			{RowIndex: 1, Reason: "CHECK_VIOLATION", Message: "the row breaks the CHECK constraint c", Metadata: map[string]string{"constraint": "c", "objectName": "app.t"}},
 			{RowIndex: 3, Reason: "DIVISION_BY_ZERO", Message: "the division divides by 0"},
@@ -119,7 +122,7 @@ func TestAStepResultCarriesTheRowErrorsAndTheReturnedRows(t *testing.T) {
 	if err := protojson.Unmarshal(text, back); err != nil || !proto.Equal(back, want) {
 		t.Errorf("the JSON %s comes back as %v, %v, want %v", text, back, err, want)
 	}
-	if plain := stepResult(queryprocessor.Result{Count: 1}); plain.RowErrors != nil || plain.ReturnedRowIndices != nil {
+	if plain := stepResult(queryprocessor.Result{ChangedCount: opt.Some[uint64](1)}); plain.RowErrors != nil || plain.ReturnedRowIndices != nil {
 		t.Errorf("stepResult of a result without RowErrors = %v, want no RowError and no returned row", plain)
 	}
 }

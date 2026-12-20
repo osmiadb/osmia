@@ -264,7 +264,7 @@ func (cc *Checker) countPauseScenes(env Env, windows []*checkcore.PauseWindow) {
 		}
 		for j, stmt := range env.History.Statements[i] {
 			rd, ok := stmt.(*syntax.Redrive)
-			if !ok || j >= len(op.Response.Results) || op.Response.Results[j].Count == 0 {
+			if !ok || j >= len(op.Response.Results) || op.Response.Results[j].ChangedCount == 0 {
 				continue
 			}
 			col, ok := rd.DeadLetters.(*syntax.ColumnRef)

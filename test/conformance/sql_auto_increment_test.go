@@ -214,7 +214,7 @@ func TestSetAutoIncrementRaisesTheCounter(t *testing.T) {
 				sqlStep("SET AUTO_INCREMENT ON orders (id) = 0"),
 				sqlStep("INSERT INTO orders (item) VALUES ('b') RETURNING id"),
 			)
-			if got := r[0]; got.GetCount() != 0 || len(got.GetRows().GetRows()) != 0 {
+			if got := r[0]; got.GetMatchedCount() != 0 || got.GetChangedCount() != 0 || len(got.GetRows().GetRows()) != 0 {
 				t.Errorf("the result of SET AUTO_INCREMENT = %v, want no rows and no count", got)
 			}
 			checkResult(t, "the INSERT after the raise", r[1], idColumn, int64Rows(101), true)

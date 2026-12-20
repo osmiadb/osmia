@@ -36,17 +36,17 @@ type rowErrorStatement struct {
 // that commit and that roll back. The rows with the ids 1, 4, 5, 10, and 11
 // are committed.
 var rowErrorScript = []rowErrorStatement{
-	{"INSERT INTO items (id, n) VALUES (1, 1), (2, -1), (3, 1 / 0), (4, 4) ON ROW ERROR SKIP", []string{`{"count":2}`}, []string{"1 CHECK_VIOLATION", "2 DIVISION_BY_ZERO"}},
+	{"INSERT INTO items (id, n) VALUES (1, 1), (2, -1), (3, 1 / 0), (4, 4) ON ROW ERROR SKIP", []string{`{"matched_count":0,"changed_count":2}`}, []string{"1 CHECK_VIOLATION", "2 DIVISION_BY_ZERO"}},
 	{"INSERT INTO items (id, n) VALUES (5, 5), (6, -6) ON ROW ERROR SKIP RETURNING id", []string{`{"id":5}`}, []string{"1 CHECK_VIOLATION"}},
-	{"EMIT INTO ev (k) VALUES (1), (-2) ON ROW ERROR SKIP", []string{`{"count":1}`}, []string{"1 CHECK_VIOLATION"}},
+	{"EMIT INTO ev (k) VALUES (1), (-2) ON ROW ERROR SKIP", []string{`{"matched_count":0,"changed_count":1}`}, []string{"1 CHECK_VIOLATION"}},
 	{"EMIT INTO q (k) VALUES (-1), (2) ON ROW ERROR SKIP RETURNING k", []string{`{"k":2}`}, []string{"0 CHECK_VIOLATION"}},
-	{"INSERT INTO dead_letters(w) (k, _deliver_count) VALUES (22, 1), (23, 0) ON ROW ERROR SKIP", []string{`{"count":1}`}, []string{"1 INVALID_VALUE"}},
+	{"INSERT INTO dead_letters(w) (k, _deliver_count) VALUES (22, 1), (23, 0) ON ROW ERROR SKIP", []string{`{"matched_count":0,"changed_count":1}`}, []string{"1 INVALID_VALUE"}},
 	{"INSERT INTO dead_letters(q) (k, _deliver_count) VALUES (24, 0), (25, 1) ON ROW ERROR SKIP RETURNING k", []string{`{"k":25}`}, []string{"0 INVALID_VALUE"}},
-	{"INSERT INTO items (id, n) VALUES (7, -7), (8, 1 / 0) ON ROW ERROR SKIP", []string{`{"count":0}`}, []string{"0 CHECK_VIOLATION", "1 DIVISION_BY_ZERO"}},
+	{"INSERT INTO items (id, n) VALUES (7, -7), (8, 1 / 0) ON ROW ERROR SKIP", []string{`{"matched_count":0,"changed_count":0}`}, []string{"0 CHECK_VIOLATION", "1 DIVISION_BY_ZERO"}},
 	{"INSERT INTO items (id, n) VALUES (7, -7), (8, -8), (9, -9) ON ROW ERROR SKIP RETURNING id", nil, []string{"0 CHECK_VIOLATION", "1 CHECK_VIOLATION", "2 CHECK_VIOLATION"}},
 	{"BEGIN", nil, nil},
-	{"INSERT INTO items (id, n) VALUES (10, 10), (12, -12) ON ROW ERROR SKIP", []string{`{"count":1}`}, []string{"1 CHECK_VIOLATION"}},
-	{"INSERT INTO items (id, n) VALUES (11, 11)", []string{`{"count":1}`}, nil},
+	{"INSERT INTO items (id, n) VALUES (10, 10), (12, -12) ON ROW ERROR SKIP", []string{`{"matched_count":0,"changed_count":1}`}, []string{"1 CHECK_VIOLATION"}},
+	{"INSERT INTO items (id, n) VALUES (11, 11)", []string{`{"matched_count":0,"changed_count":1}`}, nil},
 	{"COMMIT", nil, nil},
 	{"BEGIN", nil, nil},
 	{"INSERT INTO items (id, n) VALUES (13, -13), (14, 14) ON ROW ERROR SKIP RETURNING id", []string{`{"id":14}`}, []string{"0 CHECK_VIOLATION"}},

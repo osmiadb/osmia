@@ -458,7 +458,7 @@ func forcedRunOf(ops []history.Op, i int) (end string, ok bool) {
 		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method() != history.MethodExecuteTx {
 			continue
 		}
-		if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) == 0 || op.Response.Results[0].Count != 1 {
+		if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) == 0 || op.Response.Results[0].MatchedCount != 1 {
 			return "", false
 		}
 		if tx.Outcome == history.OK {
@@ -969,7 +969,7 @@ func countDynamicScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 				case stmtOrderSwitch(p.Statement) && st.PageDir == history.PageBackward && st.PageToken != "":
 					s[SceneSwitchBothWays]++
 				case isUpdateSetOptional(p.Statement) && len(st.Params) >= 3 &&
-					st.Params[0].IsOmitted() && st.Params[1].IsOmitted() && st.Params[2].IsOmitted() && len(res[j].Rows) > 0 && res[j].Count > 0:
+					st.Params[0].IsOmitted() && st.Params[1].IsOmitted() && st.Params[2].IsOmitted() && len(res[j].Rows) > 0 && res[j].MatchedCount > 0:
 					s[SceneOptionalNoWrite]++
 				case isSelectWithOptional(p.Statement) &&
 					slices.ContainsFunc(st.Params, history.Value.IsOmitted) && slices.ContainsFunc(st.Params, func(v history.Value) bool { return !v.IsOmitted() }):

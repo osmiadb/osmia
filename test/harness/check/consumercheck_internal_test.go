@@ -71,7 +71,7 @@ func dlqTestOp(t *testing.T, id, n int) history.Op {
 func dlqTestRedriveOp(id int, tn, sql string, count uint64) history.Op {
 	return history.Op{
 		ID: id, Request: &history.Request{Tenant: opt.Some(tn), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}}, Outcome: history.OK,
-		Response: &history.Response{Results: []history.StepResult{{Count: count}}},
+		Response: &history.Response{Results: []history.StepResult{{ChangedCount: count}}},
 	}
 }
 
@@ -441,11 +441,11 @@ func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		good := history.StepResult{Count: 2, Rows: [][]history.Value{{job}, {job}}, ReturnedRowIndices: []uint32{0, 2}, RowErrors: []history.RowError{{RowIndex: 1, Reason: "INVALID_VALUE", Message: "the _deliver_count is 0"}}}
+		good := history.StepResult{ChangedCount: 2, Rows: [][]history.Value{{job}, {job}}, ReturnedRowIndices: []uint32{0, 2}, RowErrors: []history.RowError{{RowIndex: 1, Reason: "INVALID_VALUE", Message: "the _deliver_count is 0"}}}
 		if why := out.Diff(good); why != "" {
 			t.Errorf("%s: the answer that skips the row 1 %s", st.SQL, why)
 		}
-		bad := history.StepResult{Count: 3, Rows: [][]history.Value{{job}, {job}, {job}}, ReturnedRowIndices: []uint32{0, 1, 2}}
+		bad := history.StepResult{ChangedCount: 3, Rows: [][]history.Value{{job}, {job}, {job}}, ReturnedRowIndices: []uint32{0, 1, 2}}
 		if why := out.Diff(bad); !strings.Contains(why, "writes the input row 1, which fails with INVALID_VALUE") {
 			t.Errorf("%s: the answer that writes the row 1 gives %q, want a write of the input row 1, which fails with INVALID_VALUE", st.SQL, why)
 		}

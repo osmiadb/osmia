@@ -262,8 +262,8 @@ func TestUUIDFunctionsGiveANewValueAtEachEvaluation(t *testing.T) {
 			if v4[0] == v4[1] {
 				t.Errorf("two calls of uuidv4() in one row gave the same value %s", v4[0])
 			}
-			if n := r[1].GetCount() + r[2].GetCount(); n != 4 {
-				t.Fatalf("the INSERTs of 4 rows with uuidv7() in the primary key have the counts %d and %d, want 3 and 1", r[1].GetCount(), r[2].GetCount())
+			if n := r[1].GetChangedCount() + r[2].GetChangedCount(); n != 4 {
+				t.Fatalf("the INSERTs of 4 rows with uuidv7() in the primary key have changed_counts %d and %d, want 3 and 1", r[1].GetChangedCount(), r[2].GetChangedCount())
 			}
 			stored := cl.queryRows(t, "SELECT id, v FROM ids ORDER BY n")
 			for _, row := range stored {
@@ -272,8 +272,8 @@ func TestUUIDFunctionsGiveANewValueAtEachEvaluation(t *testing.T) {
 			}
 			checkIncreasing(t, "uuidv7() in SELECT and in the rows of VALUES of two INSERTs", v7)
 
-			if r := cl.mustGenerate(t, sqlStep("UPDATE ids SET v = uuidv4() WHERE n >= 2")); r[0].GetCount() != 3 {
-				t.Fatalf("UPDATE of 3 rows has the count %d", r[0].GetCount())
+			if r := cl.mustGenerate(t, sqlStep("UPDATE ids SET v = uuidv4() WHERE n >= 2")); r[0].GetMatchedCount() != 3 {
+				t.Fatalf("UPDATE of 3 rows has matched_count %d", r[0].GetMatchedCount())
 			}
 			for _, row := range cl.queryRows(t, "SELECT v FROM ids WHERE n >= 2") {
 				v4 = append(v4, mustUUIDs(t, 4, row.GetValues()[0])...)

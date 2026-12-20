@@ -1130,10 +1130,10 @@ func (p *Planner) apSkip(rng *rand.Rand) []history.Step {
 	case 0:
 		st.SQL += " RETURNING id, n, d"
 	case 1:
-		st.Assert = &history.Assert{Kind: history.AssertMax, N: uint64(n - failing)}
+		st.Assert = history.ChangedBound(history.AssertMax, uint64(n-failing))
 	case 2:
 		if rng.IntN(2) == 0 {
-			st.Assert = &history.Assert{Kind: history.AssertEq, N: uint64(n)}
+			st.Assert = history.ChangedBound(history.AssertEq, uint64(n))
 		}
 	}
 	steps := []history.Step{st}

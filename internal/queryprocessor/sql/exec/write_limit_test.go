@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -55,8 +56,8 @@ func TestAWriteWithAnOrderOfNoKeyHoldsTheRowsOfItsLimit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", q.sql, err)
 		}
-		if got := idList(res.Rows); !slices.Equal(got, q.want) || res.Count != uint64(len(q.want)) {
-			t.Errorf("%s writes %v, %d rows, want %v", q.sql, got, res.Count, q.want)
+		if got := idList(res.Rows); !slices.Equal(got, q.want) || res.MatchedCount != opt.Some(uint64(len(q.want))) {
+			t.Errorf("%s writes %v, matched=%v, want %v", q.sql, got, res.MatchedCount, q.want)
 		}
 		if peak := acct.PeakMemory(); peak > 1<<20 {
 			t.Errorf("%s holds %d bytes, want at most %d", q.sql, peak, 1<<20)
@@ -174,8 +175,8 @@ func TestAWriteWithAnOrderOfNoKeyAndNoLimitHoldsEveryRow(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", q.sql, err)
 		}
-		if got := idList(res.Rows); !slices.Equal(got, q.want) || res.Count != n {
-			t.Errorf("%s writes %v, %d rows, want %v", q.sql, got, res.Count, q.want)
+		if got := idList(res.Rows); !slices.Equal(got, q.want) || res.MatchedCount != opt.Some(uint64(n)) {
+			t.Errorf("%s writes %v, matched=%v, want %v", q.sql, got, res.MatchedCount, q.want)
 		}
 		if peak := acct.PeakMemory(); peak < 2*n*64<<10 {
 			t.Errorf("%s holds %d bytes, want at least %d", q.sql, peak, 2*n*64<<10)

@@ -98,8 +98,8 @@ func TestOnRowErrorSkipSkipsEachRowThatBreaksARule(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := res.Outcomes
-	if !slices.Equal(o.Returned, []uint32{0, 5}) || o.Count != 2 {
-		t.Errorf("the statement wrote the input rows %v, %d of them, want 0 and 5", o.Returned, o.Count)
+	if !slices.Equal(o.Returned, []uint32{0, 5}) || o.ChangedCount != opt.Some[uint64](2) {
+		t.Errorf("the statement wrote the input rows %v, changed_count %v, want [0 5] and Some(2)", o.Returned, o.ChangedCount)
 	}
 	want := map[int]sqlmodel.Failures{1: sqlmodel.FailNotNull, 2: sqlmodel.FailUnique, 3: sqlmodel.FailCheck, 4: sqlmodel.FailReference, 6: sqlmodel.FailUnique}
 	if !reflect.DeepEqual(o.Failed, want) {
@@ -111,7 +111,7 @@ func TestOnRowErrorSkipSkipsEachRowThatBreaksARule(t *testing.T) {
 	if wantRows := [][]sqlmodel.Value{{i64(1), i64(2)}, {i64(5), i64(6)}}; !reflect.DeepEqual(res.Rows, wantRows) {
 		t.Errorf("RETURNING gives %v, want the generated column of the written rows %v", res.Rows, wantRows)
 	}
-	got := history.StepResult{Count: 2, ReturnedRowIndices: []uint32{0, 5}, RowErrors: []history.RowError{
+	got := history.StepResult{ChangedCount: 2, ReturnedRowIndices: []uint32{0, 5}, RowErrors: []history.RowError{
 		{RowIndex: 1, Reason: reasons.NotNullViolation.Reason(), Metadata: map[string]string{reasons.MetadataColumn.Name(): "x"}},
 		{RowIndex: 2, Reason: reasons.UniqueViolation.Reason()},
 		{RowIndex: 3, Reason: reasons.CheckViolation.Reason()},
@@ -373,7 +373,7 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ins.MatchedCount.IsSome() || ins.ChangedCount != opt.Some[uint64](2) || ins.Outcomes.Count != 2 || ins.Outcomes.ChangedCount != opt.Some[uint64](2) || ins.Outcomes.MatchedCount.IsSome() {
+	if ins.MatchedCount.IsSome() || ins.ChangedCount != opt.Some[uint64](2) || ins.Outcomes.ChangedCount != opt.Some[uint64](2) || ins.Outcomes.MatchedCount.IsSome() {
 		t.Fatalf("INSERT counts = %+v outcomes=%+v", ins, ins.Outcomes)
 	}
 
@@ -400,8 +400,8 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 	if up.MatchedCount != opt.Some[uint64](2) || up.ChangedCount != opt.Some[uint64](2) {
 		t.Errorf("DO UPDATE counts = (m=%v c=%v), want (Some(2) Some(2))", up.MatchedCount, up.ChangedCount)
 	}
-	if up.Outcomes.Count != 3 || up.Outcomes.MatchedCount != opt.Some[uint64](2) || up.Outcomes.ChangedCount != opt.Some[uint64](2) || !slices.Equal(up.Outcomes.Returned, []uint32{0, 1, 2}) {
-		t.Errorf("DO UPDATE outcomes = %+v, want count=3 matched=Some(2) changed=Some(2) returned=[0 1 2]", up.Outcomes)
+	if up.Outcomes.MatchedCount != opt.Some[uint64](2) || up.Outcomes.ChangedCount != opt.Some[uint64](2) || !slices.Equal(up.Outcomes.Returned, []uint32{0, 1, 2}) {
+		t.Errorf("DO UPDATE outcomes = %+v, want matched=Some(2) changed=Some(2) returned=[0 1 2]", up.Outcomes)
 	}
 	if len(up.Writes) != 2 {
 		t.Errorf("DO UPDATE Writes = %d, want 2 (rows 2 and 3)", len(up.Writes))
@@ -415,7 +415,7 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if skip.Outcomes.Count != 1 || skip.Outcomes.MatchedCount != opt.Some[uint64](1) || skip.Outcomes.ChangedCount != opt.Some[uint64](0) || skip.Outcomes.Failed[1] != sqlmodel.FailUnique {
+	if skip.Outcomes.MatchedCount != opt.Some[uint64](1) || skip.Outcomes.ChangedCount != opt.Some[uint64](0) || skip.Outcomes.Failed[1] != sqlmodel.FailUnique {
 		t.Errorf("duplicate after unchanged DO UPDATE SKIP outcomes = %+v", skip.Outcomes)
 	}
 	if len(skip.Writes) != 0 {

@@ -75,13 +75,13 @@ func TestEachStatementOfABatchReturnsItsCountAndRows(t *testing.T) {
 			}
 			r := res.GetResults()
 			for i, want := range map[int]uint64{1: 2, 3: 1} {
-				if !proto.Equal(r[i], &osmiav1.StepResult{Count: want}) {
-					t.Errorf("the result of the INSERT at %d is %v, want the count %d and no rows", i, r[i], want)
+				if !proto.Equal(r[i], &osmiav1.StepResult{ChangedCount: want}) {
+					t.Errorf("the result of the INSERT at %d is %v, want changed_count %d and no rows", i, r[i], want)
 				}
 			}
 			for i, want := range map[int][]*osmiav1.Row{0: nil, 2: accountsRows, 4: append(accountsRows[:2:2], thirdAccount)} {
-				if r[i].GetCount() != uint64(len(want)) {
-					t.Errorf("the result of the SELECT at %d has the count %d, want %d", i, r[i].GetCount(), len(want))
+				if r[i].GetMatchedCount() != uint64(len(want)) {
+					t.Errorf("the result of the SELECT at %d has matched_count %d, want %d", i, r[i].GetMatchedCount(), len(want))
 				}
 				checkRows(t, fmt.Sprintf("the SELECT at %d", i), r[i].GetRows().GetColumns(), r[i].GetRows().GetRows(), want)
 			}
@@ -113,14 +113,21 @@ func TestUpdateAndDeleteCountTheirRows(t *testing.T) {
 				"SELECT * FROM accounts",
 				"DELETE FROM accounts",
 			)
-			steps[3].Assert = countEq(0)
+			steps[3].Assert = matchedEq(0)
 			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: steps})
 			if got.code != 0 || len(res.GetResults()) != len(steps) {
 				t.Fatalf("ExecuteTx = %v, want %d results", got, len(steps))
 			}
-			for i, want := range map[int]uint64{1: 2, 2: 1, 3: 0, 4: 1, 5: 0, 7: 2} {
-				if r := res.GetResults()[i]; !proto.Equal(r, &osmiav1.StepResult{Count: want}) {
-					t.Errorf("the result of %q is %v, want the count %d and no rows", steps[i].GetSql(), r, want)
+			for i, want := range map[int]*osmiav1.StepResult{
+				1: {MatchedCount: 2, ChangedCount: 1},
+				2: {MatchedCount: 1, ChangedCount: 0},
+				3: {MatchedCount: 0, ChangedCount: 0},
+				4: {MatchedCount: 1, ChangedCount: 1},
+				5: {MatchedCount: 0, ChangedCount: 0},
+				7: {MatchedCount: 2, ChangedCount: 2},
+			} {
+				if r := res.GetResults()[i]; !proto.Equal(r, want) {
+					t.Errorf("the result of %q is %v, want %v", steps[i].GetSql(), r, want)
 				}
 			}
 			after := []*osmiav1.Row{
@@ -161,17 +168,17 @@ func TestABatchOfManyStatementsReturnsEachResult(t *testing.T) {
 					Params: paramsOf(int64Value(int64(i))),
 				})
 			}
-			steps = append(steps, &osmiav1.SqlStep{Sql: "SELECT * FROM accounts", Assert: countEq(manyStatements)})
+			steps = append(steps, &osmiav1.SqlStep{Sql: "SELECT * FROM accounts", Assert: matchedEq(manyStatements)})
 			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: steps})
 			if got.code != 0 || len(res.GetResults()) != len(steps) {
 				t.Fatalf("ExecuteTx of %d statements = %d results, %v, want %d results", len(steps), len(res.GetResults()), got.code, len(steps))
 			}
 			for i, r := range res.GetResults()[:len(steps)-1] {
-				if !proto.Equal(r, &osmiav1.StepResult{Count: 1}) {
-					t.Fatalf("the result of the INSERT at %d is %v, want the count 1 and no rows", i, r)
+				if !proto.Equal(r, &osmiav1.StepResult{ChangedCount: 1}) {
+					t.Fatalf("the result of the INSERT at %d is %v, want changed_count 1 and no rows", i, r)
 				}
 			}
-			if n := res.GetResults()[len(steps)-1].GetCount(); n != manyStatements {
+			if n := res.GetResults()[len(steps)-1].GetMatchedCount(); n != manyStatements {
 				t.Errorf("the SELECT after the INSERTs counts %d rows, want %d", n, manyStatements)
 			}
 		},
@@ -254,12 +261,12 @@ func sizedResponse(t *testing.T, big string, n int) (*osmiav1.ExecuteTxRequest, 
 	t.Helper()
 	columns := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}}
 	result := func(v string) *osmiav1.StepResult {
-		return &osmiav1.StepResult{Count: 1, Rows: &osmiav1.ResultSet{
+		return &osmiav1.StepResult{MatchedCount: 1, Rows: &osmiav1.ResultSet{
 			Columns: columns,
 			Rows:    []*osmiav1.Row{{Values: []*osmiav1.Value{int64Value(1), stringValue(v)}}},
 		}}
 	}
-	res := &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{Count: 1}}}
+	res := &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{ChangedCount: 1}}}
 	for range bigCopies {
 		res.Results = append(res.Results, result(big))
 	}

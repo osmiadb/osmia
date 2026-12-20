@@ -235,7 +235,7 @@ func TestTheClientSendsATransactionInItsSendMode(t *testing.T) {
 				t.Errorf("in the mode %s, the metrics count %v commits of BATCH_TX and %v of INTERACTIVE_TX, want %v and %v", c.sendMode, batches, interactives, want[0], want[1])
 			}
 			cl.fails(t, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", nil},
-				sqlStep("INSERT INTO t (id) VALUES (2)"), &osmiav1.SqlStep{Sql: "SELECT * FROM t", Assert: countEq(1)})
+				sqlStep("INSERT INTO t (id) VALUES (2)"), &osmiav1.SqlStep{Sql: "SELECT * FROM t", Assert: matchedEq(1)})
 		},
 	})
 }

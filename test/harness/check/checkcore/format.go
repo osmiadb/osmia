@@ -315,8 +315,11 @@ func DiffResponses(want, got *history.Response, steps []history.Step) string {
 			}
 			continue
 		}
-		if w.Count != g.Count {
-			return fmt.Sprintf("gives the count %d for statement %d, and %d in the serial run", w.Count, j, g.Count)
+		if w.MatchedCount != g.MatchedCount {
+			return fmt.Sprintf("gives matched_count %d for statement %d, and %d in the serial run", w.MatchedCount, j, g.MatchedCount)
+		}
+		if w.ChangedCount != g.ChangedCount {
+			return fmt.Sprintf("gives changed_count %d for statement %d, and %d in the serial run", w.ChangedCount, j, g.ChangedCount)
 		}
 		if !slices.Equal(w.Columns, g.Columns) {
 			return fmt.Sprintf("gives the columns %v for statement %d, and %v in the serial run", w.Columns, j, g.Columns)
@@ -364,8 +367,11 @@ func diffPage(w, g history.StepResult, step history.Step, j int) string {
 	if back(w) != back(g) {
 		return fmt.Sprintf("gives %s=%t for paginated statement %d, and %t in the serial run", backName, back(w), j, back(g))
 	}
-	if len(w.Rows) == len(g.Rows) && w.Count != g.Count || len(w.Rows) != len(g.Rows) && (w.Count != uint64(len(w.Rows)) || g.Count != uint64(len(g.Rows))) {
-		return fmt.Sprintf("gives the count %d for statement %d, and %d in the serial run", w.Count, j, g.Count)
+	if len(w.Rows) == len(g.Rows) && w.MatchedCount != g.MatchedCount || len(w.Rows) != len(g.Rows) && (w.MatchedCount != uint64(len(w.Rows)) || g.MatchedCount != uint64(len(g.Rows))) {
+		return fmt.Sprintf("gives matched_count %d for statement %d, and %d in the serial run", w.MatchedCount, j, g.MatchedCount)
+	}
+	if w.ChangedCount != g.ChangedCount {
+		return fmt.Sprintf("gives changed_count %d for statement %d, and %d in the serial run", w.ChangedCount, j, g.ChangedCount)
 	}
 	short, long := w.Rows, g.Rows
 	cut := ahead(w) && len(w.Rows) < int(step.PageSize)
@@ -408,27 +414,27 @@ func anyRows(sql string) bool {
 }
 
 // CountMismatch reports whether got, the result of a statement of a request
-// of method, has another count than the rows of res, and returns that number
-// of rows.
-func CountMismatch(method string, got history.StepResult, res *sqlmodel.Result) (uint64, bool) {
+// of method, has different counts than res, and returns the expected counts.
+func CountMismatch(method string, got history.StepResult, res *sqlmodel.Result) (wantMatched, wantChanged uint64, mismatch bool) {
 	if method == history.MethodQuery {
-		return 0, false
+		return 0, 0, false
 	}
-	n := uint64(res.Shown())
-	return n, got.Count != n
+	wantMatched, _ = res.MatchedCount.Get()
+	wantChanged, _ = res.ChangedCount.Get()
+	return wantMatched, wantChanged, got.MatchedCount != wantMatched || got.ChangedCount != wantChanged
 }
 
-// ModelCount returns the count that the statement whose result on the model
+// ModelCount returns the counts that the statement whose result on the model
 // is res, with the outcomes rows of its input rows, has, and false when the
-// model does not give it.
-func ModelCount(res *sqlmodel.Result, rows *sqlmodel.RowOutcomes) (uint64, bool) {
+// model does not give them.
+func ModelCount(res *sqlmodel.Result, rows *sqlmodel.RowOutcomes) (matched, changed opt.Val[uint64], ok bool) {
 	if rows != nil {
-		return rows.Count, true
+		return rows.MatchedCount, rows.ChangedCount, true
 	}
 	if res == nil {
-		return 0, false
+		return opt.None[uint64](), opt.None[uint64](), false
 	}
-	return uint64(res.Shown()), true
+	return res.MatchedCount, res.ChangedCount, true
 }
 
 // EntryReadDiff says how got, the result of the statement of rc in a request
@@ -444,8 +450,8 @@ func EntryReadDiff(method string, rc EntryReadCheck, got history.StepResult) str
 		if seen := sqlmodel.ResultSet(got.Rows); !rc.Res.Gives(seen) {
 			return "which returned other rows than the state before the entry has: " + DescribeRowDiff("the "+rc.What, seen, "the state", history.RowSet(rc.Res.Rows))
 		}
-		if n, ok := CountMismatch(method, got, rc.Res); ok {
-			return fmt.Sprintf("which returned the count %d, and the state before the entry gives %d rows", got.Count, n)
+		if wm, wc, bad := CountMismatch(method, got, rc.Res); bad {
+			return fmt.Sprintf("which returned (matched_count=%d, changed_count=%d), and the state before the entry gives (matched_count=%d, changed_count=%d)", got.MatchedCount, got.ChangedCount, wm, wc)
 		}
 	}
 	return ""

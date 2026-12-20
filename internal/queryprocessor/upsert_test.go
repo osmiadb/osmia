@@ -196,12 +196,12 @@ func execInTx(t *testing.T, l *Processor, tx *txn.Tx, seq int, sql string, param
 	return res, st.Memory(), err
 }
 
-func checkCounts(t *testing.T, what string, got exec.Result, wantMatched, wantChanged opt.Val[uint64], legacy uint64) {
+func checkCounts(t *testing.T, what string, got exec.Result, wantMatched, wantChanged opt.Val[uint64]) {
 	t.Helper()
-	if got.MatchedCount != wantMatched || got.ChangedCount != wantChanged || got.Count != legacy {
-		t.Errorf("%s: counts = (matched=%v changed=%v count=%d), want (matched=%v changed=%v count=%d)",
-			what, got.MatchedCount, got.ChangedCount, got.Count,
-			wantMatched, wantChanged, legacy)
+	if got.MatchedCount != wantMatched || got.ChangedCount != wantChanged {
+		t.Errorf("%s: counts = (matched=%v changed=%v), want (matched=%v changed=%v)",
+			what, got.MatchedCount, got.ChangedCount,
+			wantMatched, wantChanged)
 	}
 }
 
@@ -222,7 +222,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "no-op UPDATE JSON key reorder", res, opt.Some[uint64](1), opt.Some[uint64](0), 1)
+	checkCounts(t, "no-op UPDATE JSON key reorder", res, opt.Some[uint64](1), opt.Some[uint64](0))
 	if !tx.WroteNothing() || len(tx.Writes()) != 0 || tx.Account().Writes() != 0 || mem != 0 {
 		t.Errorf("no-op UPDATE wrote=%v muts=%d writeBytes=%d mem=%d, want nothing and 0", !tx.WroteNothing(), len(tx.Writes()), tx.Account().Writes(), mem)
 	}
@@ -233,7 +233,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "UPDATE JSON 1 -> 1.0", res, opt.Some[uint64](1), opt.Some[uint64](1), 1)
+	checkCounts(t, "UPDATE JSON 1 -> 1.0", res, opt.Some[uint64](1), opt.Some[uint64](1))
 	if tx.WroteNothing() || len(tx.Writes()) != 1 || tx.Account().Writes() == 0 {
 		t.Errorf("JSON 1 -> 1.0 UPDATE wrote=%v muts=%d writeBytes=%d, want 1 TablePut", !tx.WroteNothing(), len(tx.Writes()), tx.Account().Writes())
 	}
@@ -244,7 +244,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "mixed UPDATE ORDER BY RETURNING", res, opt.Some[uint64](3), opt.Some[uint64](1), 3)
+	checkCounts(t, "mixed UPDATE ORDER BY RETURNING", res, opt.Some[uint64](3), opt.Some[uint64](1))
 	wantRows(t, "mixed UPDATE RETURNING", res, [][]types.Value{{i64(3), i64(30)}, {i64(2), i64(25)}, {i64(1), i64(10)}})
 	if len(tx.Writes()) != 1 {
 		t.Errorf("mixed UPDATE emitted %d mutations, want 1", len(tx.Writes()))
@@ -257,7 +257,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "all-optional omitted UPDATE", resOpt, opt.Some[uint64](1), opt.Some[uint64](0), 1)
+	checkCounts(t, "all-optional omitted UPDATE", resOpt, opt.Some[uint64](1), opt.Some[uint64](0))
 	if !tx.WroteNothing() || len(tx.Writes()) != 0 {
 		t.Errorf("all-optional omitted UPDATE wrote=%v muts=%d, want none", !tx.WroteNothing(), len(tx.Writes()))
 	}
@@ -268,7 +268,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "all-optional omitted UPDATE zero-row", resOptZero, opt.Some[uint64](0), opt.Some[uint64](0), 0)
+	checkCounts(t, "all-optional omitted UPDATE zero-row", resOptZero, opt.Some[uint64](0), opt.Some[uint64](0))
 
 	// Unchanged UPDATE and DO UPDATE on an AUTO_INCREMENT column skip RaiseCounter;
 	// tx.WroteNothing covers both row writes and counter raises (counterOrder).
@@ -277,7 +277,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "no-op AUTO_INCREMENT UPDATE", res, opt.Some[uint64](1), opt.Some[uint64](0), 1)
+	checkCounts(t, "no-op AUTO_INCREMENT UPDATE", res, opt.Some[uint64](1), opt.Some[uint64](0))
 	if !tx.WroteNothing() {
 		t.Errorf("no-op AUTO_INCREMENT UPDATE wrote=true (muts=%d writeBytes=%d), want no writes or counter raises", len(tx.Writes()), tx.Account().Writes())
 	}
@@ -287,7 +287,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "no-op AUTO_INCREMENT DO UPDATE", res, opt.Some[uint64](1), opt.Some[uint64](0), 1)
+	checkCounts(t, "no-op AUTO_INCREMENT DO UPDATE", res, opt.Some[uint64](1), opt.Some[uint64](0))
 	if !tx.WroteNothing() {
 		t.Errorf("no-op AUTO_INCREMENT DO UPDATE wrote=true (muts=%d writeBytes=%d), want no writes or counter raises", len(tx.Writes()), tx.Account().Writes())
 	}
@@ -305,7 +305,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "mixed DO UPDATE", res, opt.Some[uint64](2), opt.Some[uint64](2), 3)
+	checkCounts(t, "mixed DO UPDATE", res, opt.Some[uint64](2), opt.Some[uint64](2))
 	wantRows(t, "mixed DO UPDATE RETURNING", res, [][]types.Value{{i64(2), i64(20)}, {i64(3), i64(35)}, {i64(4), i64(40)}})
 	if len(tx.Writes()) != 3 {
 		t.Errorf("mixed DO UPDATE emitted %d mutations, want 3 (table_row for id 3, table_row + row_id_map for id 4)", len(tx.Writes()))
@@ -327,7 +327,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "duplicate after unchanged DO UPDATE SKIP", res, opt.Some[uint64](1), opt.Some[uint64](0), 1)
+	checkCounts(t, "duplicate after unchanged DO UPDATE SKIP", res, opt.Some[uint64](1), opt.Some[uint64](0))
 	if len(res.RowErrors) != 1 || res.RowErrors[0].RowIndex != 1 || res.RowErrors[0].Reason != reasons.UniqueViolation {
 		t.Errorf("RowErrors = %+v, want row 1 UNIQUE_VIOLATION", res.RowErrors)
 	}
@@ -342,7 +342,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "all-optional omitted DO UPDATE", resOptUp, opt.Some[uint64](1), opt.Some[uint64](0), 1)
+	checkCounts(t, "all-optional omitted DO UPDATE", resOptUp, opt.Some[uint64](1), opt.Some[uint64](0))
 	if !tx.WroteNothing() || len(tx.Writes()) != 0 {
 		t.Errorf("all-optional omitted DO UPDATE wrote=%v muts=%d, want none", !tx.WroteNothing(), len(tx.Writes()))
 	}
@@ -352,7 +352,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "all-optional omitted DO UPDATE WHERE false", resOptUpZero, opt.Some[uint64](0), opt.Some[uint64](0), 0)
+	checkCounts(t, "all-optional omitted DO UPDATE WHERE false", resOptUpZero, opt.Some[uint64](0), opt.Some[uint64](0))
 
 	tx = begin(t, l)
 	_, _, err = execInTx(t, l, tx, 0, "INSERT INTO docs (id, v, j, s) VALUES (1, 10, JSON '{\"a\":1}', STRUCT(1)), (1, 20, JSON '{\"a\":1}', STRUCT(1)) ON CONFLICT (id) DO UPDATE SET OPTIONAL v = $p1", omitted)
@@ -365,7 +365,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 		step("INSERT INTO ai_gap (k, v) VALUES ('x', 1) ON CONFLICT (k) DO UPDATE SET v = excluded.v"),
 		step("INSERT INTO ai_gap (k, v) VALUES ('y', 2) RETURNING id"),
 	)
-	checkCounts(t, "no-op DO UPDATE with AUTO_INCREMENT candidate", resAI[0], opt.Some[uint64](1), opt.Some[uint64](0), 1)
+	checkCounts(t, "no-op DO UPDATE with AUTO_INCREMENT candidate", resAI[0], opt.Some[uint64](1), opt.Some[uint64](0))
 	wantRows(t, "AUTO_INCREMENT gap preserved", resAI[1], [][]types.Value{{i64(3)}})
 }
 
@@ -386,7 +386,7 @@ func TestNoOpUpdateIgnoresDroppedColumnAndStructFieldResidualBytes(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCounts(t, "no-op UPDATE after DROP COLUMN and DROP FIELD", res, opt.Some[uint64](1), opt.Some[uint64](0), 1)
+	checkCounts(t, "no-op UPDATE after DROP COLUMN and DROP FIELD", res, opt.Some[uint64](1), opt.Some[uint64](0))
 	if !tx.WroteNothing() || len(tx.Writes()) != 0 || tx.Account().Writes() != 0 {
 		t.Errorf("UPDATE with residual dropped bytes wrote=%v muts=%d writeBytes=%d, want none", !tx.WroteNothing(), len(tx.Writes()), tx.Account().Writes())
 	}
@@ -447,25 +447,24 @@ func TestTwoAxisCountsAcrossStatementKindsAndZeroRowEarlyReturns(t *testing.T) {
 		sql     string
 		matched opt.Val[uint64]
 		changed opt.Val[uint64]
-		legacy  uint64
 	}{
-		{"plain INSERT", "INSERT INTO items (id, v) VALUES (1, 10)", opt.None[uint64](), opt.Some[uint64](1), 1},
-		{"SELECT", "SELECT id FROM items", opt.Some[uint64](1), opt.None[uint64](), 1},
-		{"EXPLAIN", "EXPLAIN SELECT id FROM items", opt.Some[uint64](1), opt.None[uint64](), 1},
-		{"DO NOTHING conflict", "INSERT INTO items (id, v) VALUES (1, 20) ON CONFLICT (id) DO NOTHING", opt.None[uint64](), opt.Some[uint64](0), 0},
-		{"DO NOTHING insert", "INSERT INTO items (id, v) VALUES (2, 20) ON CONFLICT (id) DO NOTHING", opt.None[uint64](), opt.Some[uint64](1), 1},
-		{"DELETE", "DELETE FROM items WHERE id = 2", opt.Some[uint64](1), opt.Some[uint64](1), 1},
-		{"EMIT", "EMIT INTO events (id) VALUES (1)", opt.None[uint64](), opt.Some[uint64](1), 1},
-		{"INSERT dead_letters", "INSERT INTO dead_letters(cg) (id) VALUES (2)", opt.None[uint64](), opt.Some[uint64](1), 1},
-		{"TRIGGER SCHEDULE", "TRIGGER SCHEDULE job", opt.None[uint64](), opt.Some[uint64](1), 1},
-		{"CANCEL NAMED zero-row", "CANCEL ON events NAMED 'missing'", opt.Some[uint64](0), opt.Some[uint64](0), 0},
-		{"REDRIVE zero-row", "REDRIVE FROM dead_letters(cg) LIMIT 0", opt.Some[uint64](0), opt.Some[uint64](0), 0},
-		{"DELETE dead_letters zero-row", "DELETE FROM dead_letters(cg) LIMIT 0", opt.Some[uint64](0), opt.Some[uint64](0), 0},
+		{"plain INSERT", "INSERT INTO items (id, v) VALUES (1, 10)", opt.None[uint64](), opt.Some[uint64](1)},
+		{"SELECT", "SELECT id FROM items", opt.Some[uint64](1), opt.None[uint64]()},
+		{"EXPLAIN", "EXPLAIN SELECT id FROM items", opt.Some[uint64](1), opt.None[uint64]()},
+		{"DO NOTHING conflict", "INSERT INTO items (id, v) VALUES (1, 20) ON CONFLICT (id) DO NOTHING", opt.None[uint64](), opt.Some[uint64](0)},
+		{"DO NOTHING insert", "INSERT INTO items (id, v) VALUES (2, 20) ON CONFLICT (id) DO NOTHING", opt.None[uint64](), opt.Some[uint64](1)},
+		{"DELETE", "DELETE FROM items WHERE id = 2", opt.Some[uint64](1), opt.Some[uint64](1)},
+		{"EMIT", "EMIT INTO events (id) VALUES (1)", opt.None[uint64](), opt.Some[uint64](1)},
+		{"INSERT dead_letters", "INSERT INTO dead_letters(cg) (id) VALUES (2)", opt.None[uint64](), opt.Some[uint64](1)},
+		{"TRIGGER SCHEDULE", "TRIGGER SCHEDULE job", opt.None[uint64](), opt.Some[uint64](1)},
+		{"CANCEL NAMED zero-row", "CANCEL ON events NAMED 'missing'", opt.Some[uint64](0), opt.Some[uint64](0)},
+		{"REDRIVE zero-row", "REDRIVE FROM dead_letters(cg) LIMIT 0", opt.Some[uint64](0), opt.Some[uint64](0)},
+		{"DELETE dead_letters zero-row", "DELETE FROM dead_letters(cg) LIMIT 0", opt.Some[uint64](0), opt.Some[uint64](0)},
 	} {
 		res, _, err := execInTx(t, l, tx, i, c.sql, nil)
 		if err != nil {
 			t.Fatalf("%s (%q): %v", c.name, c.sql, err)
 		}
-		checkCounts(t, c.name, res, c.matched, c.changed, c.legacy)
+		checkCounts(t, c.name, res, c.matched, c.changed)
 	}
 }

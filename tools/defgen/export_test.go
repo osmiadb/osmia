@@ -378,6 +378,42 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 	if slices.ContainsFunc(spec.API.Services, func(s serviceExport) bool { return s.Name == "TestService" }) {
 		t.Errorf("%s exported TestService", specJSONFile)
 	}
+	stmtsMap, ok := spec.Lists["statements"].(map[string]any)
+	if !ok {
+		t.Fatalf("lists.statements = %T, want map[string]any", spec.Lists["statements"])
+	}
+	classRPCs := map[string]map[string]bool{}
+	for _, rawClass := range stmtsMap["classes"].([]any) {
+		cls := rawClass.(map[string]any)
+		rpcs := map[string]bool{}
+		if rawRPCs, ok := cls["rpcs"].([]any); ok {
+			for _, r := range rawRPCs {
+				rpcs[r.(string)] = true
+			}
+		}
+		classRPCs[cls["name"].(string)] = rpcs
+	}
+	for _, rawStmt := range stmtsMap["statements"].([]any) {
+		st := rawStmt.(map[string]any)
+		name := st["name"].(string)
+		class := st["class"].(string)
+		res, _ := st["result"].(map[string]any)
+		if _, hasLegacy := res["count"]; hasLegacy {
+			t.Errorf("statement %q exported legacy result.count", name)
+		}
+		if cc, _ := res["control_count"].(string); cc != "" && name != "DROP OUTBOX" {
+			t.Errorf("statement %q exported control_count %q; only DROP OUTBOX may set it", name, cc)
+		} else if name == "DROP OUTBOX" && cc == "" {
+			t.Errorf("DROP OUTBOX is missing control_count in %s", specJSONFile)
+		}
+		sendsStep := classRPCs[class]["RPC_EXECUTE_TX"] || classRPCs[class]["RPC_TRANSACTION"]
+		if mc, _ := res["matched_count"].(string); mc != "" && !sendsStep {
+			t.Errorf("statement %q in class %q exported matched_count without StepResult RPC", name, class)
+		}
+		if ch, _ := res["changed_count"].(string); ch != "" && !sendsStep {
+			t.Errorf("statement %q in class %q exported changed_count without StepResult RPC", name, class)
+		}
+	}
 	svcIdx := slices.IndexFunc(spec.API.Services, func(s serviceExport) bool { return s.Name == "DatabaseService" })
 	if svcIdx < 0 {
 		t.Fatalf("DatabaseService is missing from %s", specJSONFile)

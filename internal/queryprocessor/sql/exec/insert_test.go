@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -53,7 +54,7 @@ func TestADirectInsertFromUnnestHoldsNoRowOfTheArray(t *testing.T) {
 		t.Helper()
 		acct := newMemAcct(t, nil)
 		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values([]types.Value{items(first, n, 100)}...), &pageTestLeader{}, new(LastInserts))
-		if err != nil || res.Count != uint64(n) {
+		if err != nil || res.ChangedCount != opt.Some(uint64(n)) {
 			t.Fatalf("%s with %d elements = %+v, %v", sql, n, res, err)
 		}
 		first += n
@@ -139,7 +140,7 @@ func TestOnRowErrorSkipHoldsTheRowsOnlyWhenTheyReadASubquery(t *testing.T) {
 		t.Helper()
 		acct := newMemAcct(t, nil)
 		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values(shared(first, n, 100)), &pageTestLeader{}, new(LastInserts))
-		if err != nil || res.Count != uint64(n) || len(res.RowErrors) != 0 {
+		if err != nil || res.ChangedCount != opt.Some(uint64(n)) || len(res.RowErrors) != 0 {
 			t.Fatalf("%s with %d elements = %+v, %v", sql, n, res, err)
 		}
 		first += n

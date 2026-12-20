@@ -83,8 +83,8 @@ func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 					tw := g.Write()
 					res := cl.batch(t, twinSteps(tw)...)
 					what := func() string { return fmt.Sprintf("the write %s and the write %s", tw.Indexed, tw.Plain) }
-					if res[0].GetCount() != res[1].GetCount() {
-						t.Errorf("%s: the counts %d and %d, want them equal", what(), res[0].GetCount(), res[1].GetCount())
+					if res[0].GetMatchedCount() != res[1].GetMatchedCount() || res[0].GetChangedCount() != res[1].GetChangedCount() {
+						t.Errorf("%s: counts (matched=%d changed=%d) and (matched=%d changed=%d), want equal", what(), res[0].GetMatchedCount(), res[0].GetChangedCount(), res[1].GetMatchedCount(), res[1].GetChangedCount())
 					}
 					checkTwinRows(t, what, false, res[0].GetRows().GetRows(), res[1].GetRows().GetRows())
 				}
@@ -194,8 +194,8 @@ func TestIndexesMatchPlainInsideTransactions(t *testing.T) {
 					results := res.GetResults()
 					for _, ch := range checks {
 						ri, rp := results[ch.idx], results[ch.plain]
-						if ri.GetCount() != rp.GetCount() {
-							t.Errorf("%s: counts %d and %d, want equal", ch.what, ri.GetCount(), rp.GetCount())
+						if ri.GetMatchedCount() != rp.GetMatchedCount() || ri.GetChangedCount() != rp.GetChangedCount() {
+							t.Errorf("%s: counts (matched=%d changed=%d) and (matched=%d changed=%d), want equal", ch.what, ri.GetMatchedCount(), ri.GetChangedCount(), rp.GetMatchedCount(), rp.GetChangedCount())
 						}
 						checkTwinRows(t, func() string { return ch.what }, ch.ordered, ri.GetRows().GetRows(), rp.GetRows().GetRows())
 					}
@@ -261,8 +261,8 @@ func TestIndexesMatchPlainInInteractiveTransactions(t *testing.T) {
 					what := func() string {
 						return fmt.Sprintf("interactive (tenant=%q commit=%v) %s vs %s", tn, doCommit, tw.Indexed, tw.Plain)
 					}
-					if ri.GetCount() != rp.GetCount() {
-						t.Errorf("%s: counts %d and %d, want equal", what(), ri.GetCount(), rp.GetCount())
+					if ri.GetMatchedCount() != rp.GetMatchedCount() || ri.GetChangedCount() != rp.GetChangedCount() {
+						t.Errorf("%s: counts (matched=%d changed=%d) and (matched=%d changed=%d), want equal", what(), ri.GetMatchedCount(), ri.GetChangedCount(), rp.GetMatchedCount(), rp.GetChangedCount())
 					}
 					checkTwinRows(t, what, ordered, ri.GetRows().GetRows(), rp.GetRows().GetRows())
 				}
@@ -512,8 +512,8 @@ func walkInteractivePages(t *testing.T, tx *txStream, sql string, pageSize uint3
 			t.Errorf("tx forward page %d of %s returned %d rows, want <= %d", pages, sql, len(rows), pageSize)
 			return nil, nil, false
 		}
-		if res.GetCount() != uint64(len(rows)) {
-			t.Errorf("tx forward page %d of %s count = %d, want %d", pages, sql, res.GetCount(), len(rows))
+		if res.GetMatchedCount() != uint64(len(rows)) {
+			t.Errorf("tx forward page %d of %s matched_count = %d, want %d", pages, sql, res.GetMatchedCount(), len(rows))
 			return nil, nil, false
 		}
 		if pages == 0 && res.GetPrevPageToken() != "" {
@@ -549,8 +549,8 @@ func walkInteractivePages(t *testing.T, tx *txStream, sql string, pageSize uint3
 			t.Errorf("tx backward page %d of %s returned %d rows, want <= %d", bPages, sql, len(rows), pageSize)
 			return nil, nil, false
 		}
-		if res.GetCount() != uint64(len(rows)) {
-			t.Errorf("tx backward page %d of %s count = %d, want %d", bPages, sql, res.GetCount(), len(rows))
+		if res.GetMatchedCount() != uint64(len(rows)) {
+			t.Errorf("tx backward page %d of %s matched_count = %d, want %d", bPages, sql, res.GetMatchedCount(), len(rows))
 			return nil, nil, false
 		}
 		if res.GetNextPageToken() == "" {

@@ -97,7 +97,7 @@ func stepResultOf(sql string) *osmiav1.StepResult {
 		return &osmiav1.StepResult{}
 	}
 	r := &osmiav1.StepResult{
-		Count: 2,
+		ChangedCount: 2,
 		RowErrors: []*osmiav1.RowError{
 			{RowIndex: 1, Reason: "CHECK_VIOLATION", Message: "a\nb", Metadata: map[string]string{"objectName": "public.t", "constraint": "k_ok"}},
 			{RowIndex: 3, Reason: "DIVISION_BY_ZERO", Message: "division by zero"},
@@ -818,16 +818,24 @@ func TestSessionWritesRowErrorsToTheStandardError(t *testing.T) {
 		skips  bool
 	}
 	script := []step{
-		{insert, txNone, map[string]string{formatJSON: `{"count":2}` + "\n", formatTable: "count 2\n"}, true},
+		{insert, txNone, map[string]string{formatJSON: `{"matched_count":0,"changed_count":2}` + "\n", formatTable: "changed 2\n"}, true},
 		{insertReturning, txNone, map[string]string{formatJSON: `{"id":1}` + "\n" + `{"id":3}` + "\n", formatTable: "id\n--\n1\n3\n(2 rows)\n"}, true},
 		{"BEGIN", txDataOpen, map[string]string{formatJSON: "", formatTable: "BEGIN\n"}, false},
 		{insertReturning, txDataOpen, map[string]string{formatJSON: `{"id":1}` + "\n" + `{"id":3}` + "\n", formatTable: "id\n--\n1\n3\n(2 rows)\n"}, true},
-		{emit, txDataOpen, map[string]string{formatJSON: `{"count":2}` + "\n", formatTable: "count 2\n"}, true},
+		{emit, txDataOpen, map[string]string{formatJSON: `{"matched_count":0,"changed_count":2}` + "\n", formatTable: "changed 2\n"}, true},
 		{"COMMIT", txNone, map[string]string{formatJSON: "", formatTable: "COMMIT\n"}, false},
 		{"BEGIN", txDataOpen, map[string]string{formatJSON: "", formatTable: "BEGIN\n"}, false},
-		{insert, txDataOpen, map[string]string{formatJSON: `{"count":2}` + "\n", formatTable: "count 2\n"}, true},
+		{insert, txDataOpen, map[string]string{formatJSON: `{"matched_count":0,"changed_count":2}` + "\n", formatTable: "changed 2\n"}, true},
 		{"ROLLBACK", txNone, map[string]string{formatJSON: "", formatTable: "ROLLBACK\n"}, false},
-		{"DELETE FROM t", txNone, map[string]string{formatJSON: `{"count":0}` + "\n", formatTable: "count 0\n"}, false},
+		{"DELETE FROM t", txNone, map[string]string{formatJSON: `{"matched_count":0,"changed_count":0}` + "\n", formatTable: "matched 0, changed 0\n"}, false},
+		{"TRUNCATE TABLE t", txNone, map[string]string{formatJSON: "{}\n", formatTable: "TRUNCATE TABLE\n"}, false},
+		{"CREATE TABLE t2 (id INT64, PRIMARY KEY (id))", txNone, map[string]string{formatJSON: "{}\n", formatTable: "CREATE TABLE\n"}, false},
+		{"BEGIN CATALOG", txCatalogBuffered, map[string]string{formatJSON: "", formatTable: "BEGIN\n"}, false},
+		{"CREATE TABLE t3 (id INT64, PRIMARY KEY (id))", txCatalogBuffered, map[string]string{formatJSON: "", formatTable: ""}, false},
+		{"COMMIT", txNone, map[string]string{formatJSON: "{}\n", formatTable: "CREATE TABLE\nCOMMIT\n"}, false},
+		{"UPDATE t SET v = 1 WHERE id = 1", txNone, map[string]string{formatJSON: `{"matched_count":0,"changed_count":0}` + "\n", formatTable: "matched 0, changed 0\n"}, false},
+		{"INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v", txNone, map[string]string{formatJSON: `{"matched_count":0,"changed_count":0}` + "\n", formatTable: "matched 0, changed 0\n"}, false},
+		{"SELEC", txNone, map[string]string{formatJSON: "{}\n", formatTable: "OK\n"}, false},
 	}
 	for _, format := range []string{formatJSON, formatTable} {
 		t.Run(format, func(t *testing.T) {
@@ -861,6 +869,12 @@ func TestSessionWritesRowErrorsToTheStandardError(t *testing.T) {
 				"Transaction:BEGIN", "Transaction:" + insertReturning, "Transaction:" + emit, "Transaction:COMMIT",
 				"Transaction:BEGIN", "Transaction:" + insert, "Transaction:ROLLBACK",
 				"ExecuteTx:DELETE FROM t",
+				"ExecuteTx:TRUNCATE TABLE t",
+				"ExecuteCatalogTx:CREATE TABLE t2 (id INT64, PRIMARY KEY (id))",
+				"ExecuteCatalogTx:CREATE TABLE t3 (id INT64, PRIMARY KEY (id))",
+				"ExecuteTx:UPDATE t SET v = 1 WHERE id = 1",
+				"ExecuteTx:INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+				"ExecuteTx:SELEC",
 			}
 			if !slices.Equal(rec.calls, want) {
 				t.Errorf("the calls are %v, want %v", rec.calls, want)

@@ -104,9 +104,17 @@ func (k Kind) String() string { return kindTable[k.i].name }
 // Class returns the class of the kind.
 func (k Kind) Class() Class { return kindTable[k.i].class }
 
-// HasCount reports whether a statement of the kind has a count. A statement
-// with no count returns 0 as its count, and assert refuses it.
-func (k Kind) HasCount() bool { return kindTable[k.i].hasCount }
+// HasMatchedCount reports whether a statement of the kind can have a
+// matched_count in StepResult.
+func (k Kind) HasMatchedCount() bool { return kindTable[k.i].hasMatchedCount }
+
+// HasChangedCount reports whether a statement of the kind can have a
+// changed_count in StepResult.
+func (k Kind) HasChangedCount() bool { return kindTable[k.i].hasChangedCount }
+
+// HasControlCount reports whether a control statement of the kind returns a
+// count in ControlResponse.count.
+func (k Kind) HasControlCount() bool { return kindTable[k.i].hasControlCount }
 
 // Class is a class of statements. It decides which RPCs can send the
 // statements, whether a request with a tenant ID can send them, and whether
@@ -215,9 +223,11 @@ var (
 )
 
 type kindEntry struct {
-	name     string
-	class    Class
-	hasCount bool
+	name            string
+	class           Class
+	hasMatchedCount bool
+	hasChangedCount bool
+	hasControlCount bool
 }
 
 type classEntry struct {
@@ -229,76 +239,76 @@ type classEntry struct {
 // kindTable holds the kinds. Its first entry is the zero value of Kind.
 var kindTable = [...]kindEntry{
 	{},
-	{name: "SELECT", class: Class{1}, hasCount: true},
-	{name: "EXPLAIN", class: Class{1}, hasCount: true},
-	{name: "INSERT", class: Class{2}, hasCount: true},
-	{name: "UPDATE", class: Class{2}, hasCount: true},
-	{name: "DELETE", class: Class{2}, hasCount: true},
-	{name: "TRUNCATE TABLE", class: Class{2}, hasCount: false},
-	{name: "SET AUTO_INCREMENT", class: Class{2}, hasCount: false},
-	{name: "EMIT", class: Class{3}, hasCount: true},
-	{name: "CANCEL", class: Class{3}, hasCount: true},
-	{name: "ACK", class: Class{3}, hasCount: false},
-	{name: "NAK", class: Class{3}, hasCount: false},
-	{name: "DEFER", class: Class{3}, hasCount: false},
-	{name: "TERM", class: Class{3}, hasCount: false},
-	{name: "INSERT INTO dead_letters()", class: Class{3}, hasCount: true},
-	{name: "REDRIVE FROM dead_letters()", class: Class{3}, hasCount: true},
-	{name: "DELETE FROM dead_letters()", class: Class{3}, hasCount: true},
-	{name: "SEEK CONSUMER", class: Class{3}, hasCount: false},
-	{name: "TRUNCATE STREAM", class: Class{3}, hasCount: false},
-	{name: "TRUNCATE QUEUE", class: Class{3}, hasCount: false},
-	{name: "TRIGGER SCHEDULE", class: Class{3}, hasCount: true},
-	{name: "PURGE TENANT", class: Class{4}, hasCount: false},
-	{name: "FENCE TENANT", class: Class{4}, hasCount: false},
-	{name: "UNFENCE TENANT", class: Class{4}, hasCount: false},
-	{name: "CREATE SCHEMA", class: Class{5}, hasCount: false},
-	{name: "DROP SCHEMA", class: Class{5}, hasCount: false},
-	{name: "CREATE TYPE", class: Class{5}, hasCount: false},
-	{name: "DROP TYPE", class: Class{5}, hasCount: false},
-	{name: "CREATE TABLE", class: Class{5}, hasCount: false},
-	{name: "ALTER TABLE", class: Class{5}, hasCount: false},
-	{name: "DROP TABLE", class: Class{5}, hasCount: false},
-	{name: "CREATE STREAM", class: Class{5}, hasCount: false},
-	{name: "ALTER STREAM", class: Class{5}, hasCount: false},
-	{name: "DROP STREAM", class: Class{5}, hasCount: false},
-	{name: "CREATE QUEUE", class: Class{5}, hasCount: false},
-	{name: "ALTER QUEUE", class: Class{5}, hasCount: false},
-	{name: "DROP QUEUE", class: Class{5}, hasCount: false},
-	{name: "CREATE CONSUMER", class: Class{5}, hasCount: false},
-	{name: "ALTER CONSUMER", class: Class{5}, hasCount: false},
-	{name: "DROP CONSUMER", class: Class{5}, hasCount: false},
-	{name: "CREATE SCHEDULE", class: Class{5}, hasCount: false},
-	{name: "ALTER SCHEDULE", class: Class{5}, hasCount: false},
-	{name: "DROP SCHEDULE", class: Class{5}, hasCount: false},
-	{name: "CREATE ROLE", class: Class{6}, hasCount: false},
-	{name: "DROP ROLE", class: Class{6}, hasCount: false},
-	{name: "GRANT", class: Class{6}, hasCount: false},
-	{name: "REVOKE", class: Class{6}, hasCount: false},
-	{name: "CREATE TOKEN", class: Class{6}, hasCount: false},
-	{name: "DROP TOKEN", class: Class{6}, hasCount: false},
-	{name: "CREATE TOKEN ISSUER", class: Class{6}, hasCount: false},
-	{name: "ALTER TOKEN ISSUER", class: Class{6}, hasCount: false},
-	{name: "DROP TOKEN ISSUER", class: Class{6}, hasCount: false},
-	{name: "START JOB", class: Class{7}, hasCount: false},
-	{name: "PAUSE JOB", class: Class{8}, hasCount: false},
-	{name: "RESUME JOB", class: Class{8}, hasCount: false},
-	{name: "KILL JOB", class: Class{8}, hasCount: false},
-	{name: "PAUSE CONSUMER", class: Class{9}, hasCount: false},
-	{name: "RESUME CONSUMER", class: Class{9}, hasCount: false},
-	{name: "PAUSE QUEUE", class: Class{9}, hasCount: false},
-	{name: "RESUME QUEUE", class: Class{9}, hasCount: false},
-	{name: "PAUSE SCHEDULE", class: Class{9}, hasCount: false},
-	{name: "RESUME SCHEDULE", class: Class{9}, hasCount: false},
-	{name: "PAUSE OUTBOX", class: Class{9}, hasCount: false},
-	{name: "RESUME OUTBOX", class: Class{9}, hasCount: false},
-	{name: "DROP OUTBOX", class: Class{9}, hasCount: true},
-	{name: "KILL QUERY", class: Class{9}, hasCount: false},
-	{name: "ALTER CLUSTER", class: Class{9}, hasCount: false},
-	{name: "BEGIN", class: Class{10}, hasCount: false},
-	{name: "COMMIT", class: Class{10}, hasCount: false},
-	{name: "ROLLBACK", class: Class{10}, hasCount: false},
-	{name: "EXTEND ON", class: Class{11}, hasCount: false},
+	{name: "SELECT", class: Class{1}, hasMatchedCount: true, hasChangedCount: false, hasControlCount: false},
+	{name: "EXPLAIN", class: Class{1}, hasMatchedCount: true, hasChangedCount: false, hasControlCount: false},
+	{name: "INSERT", class: Class{2}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},
+	{name: "UPDATE", class: Class{2}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},
+	{name: "DELETE", class: Class{2}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},
+	{name: "TRUNCATE TABLE", class: Class{2}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "SET AUTO_INCREMENT", class: Class{2}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "EMIT", class: Class{3}, hasMatchedCount: false, hasChangedCount: true, hasControlCount: false},
+	{name: "CANCEL", class: Class{3}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},
+	{name: "ACK", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "NAK", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DEFER", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "TERM", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "INSERT INTO dead_letters()", class: Class{3}, hasMatchedCount: false, hasChangedCount: true, hasControlCount: false},
+	{name: "REDRIVE FROM dead_letters()", class: Class{3}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},
+	{name: "DELETE FROM dead_letters()", class: Class{3}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},
+	{name: "SEEK CONSUMER", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "TRUNCATE STREAM", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "TRUNCATE QUEUE", class: Class{3}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "TRIGGER SCHEDULE", class: Class{3}, hasMatchedCount: false, hasChangedCount: true, hasControlCount: false},
+	{name: "PURGE TENANT", class: Class{4}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "FENCE TENANT", class: Class{4}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "UNFENCE TENANT", class: Class{4}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE SCHEMA", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP SCHEMA", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE TYPE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP TYPE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE TABLE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "ALTER TABLE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP TABLE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE STREAM", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "ALTER STREAM", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP STREAM", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE QUEUE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "ALTER QUEUE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP QUEUE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE CONSUMER", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "ALTER CONSUMER", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP CONSUMER", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE SCHEDULE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "ALTER SCHEDULE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP SCHEDULE", class: Class{5}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE ROLE", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP ROLE", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "GRANT", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "REVOKE", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE TOKEN", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP TOKEN", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "CREATE TOKEN ISSUER", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "ALTER TOKEN ISSUER", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP TOKEN ISSUER", class: Class{6}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "START JOB", class: Class{7}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "PAUSE JOB", class: Class{8}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "RESUME JOB", class: Class{8}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "KILL JOB", class: Class{8}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "PAUSE CONSUMER", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "RESUME CONSUMER", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "PAUSE QUEUE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "RESUME QUEUE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "PAUSE SCHEDULE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "RESUME SCHEDULE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "PAUSE OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "RESUME OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "DROP OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: true},
+	{name: "KILL QUERY", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "ALTER CLUSTER", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "BEGIN", class: Class{10}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "COMMIT", class: Class{10}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "ROLLBACK", class: Class{10}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "EXTEND ON", class: Class{11}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 }
 
 // classTable holds the classes. Its first entry is the zero value of Class.

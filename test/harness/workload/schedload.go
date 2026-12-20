@@ -424,7 +424,7 @@ func (p *Planner) renameOn(rng *rand.Rand, tn, target string, named bool) TxOp {
 	}
 	steps, _, _ := p.EmitStepsSoon(tn, events)
 	if named {
-		cancel := history.Step{SQL: "CANCEL ON " + target + " NAMED $p1", Params: []history.Value{history.StringValue(name)}, Assert: &history.Assert{Kind: history.AssertEq, N: 1}}
+		cancel := history.Step{SQL: "CANCEL ON " + target + " NAMED $p1", Params: []history.Value{history.StringValue(name)}, Assert: history.MatchedBound(history.AssertEq, 1)}
 		return TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: steps[:1], CommitSteps: 3, CommitOnly: true, Decide: func(res []history.StepResult) ([]history.Step, bool) {
 			return []history.Step{cancel, steps[1], marker}, false
 		}}

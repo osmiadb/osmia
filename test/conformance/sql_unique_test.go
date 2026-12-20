@@ -81,8 +81,8 @@ func TestAUniqueConstraintKeepsItsColumnsUnique(t *testing.T) {
 				sqlStep("INSERT INTO members (id, email, org, n) VALUES (5, 'a', 'o', 5)"),
 				sqlStep("UPDATE members SET email = 'b' WHERE id = 2"),
 			)
-			if res[0].GetCount() != 3 {
-				t.Errorf("UPDATE members SET n = n + 1 has the count %d, want 3", res[0].GetCount())
+			if res[0].GetMatchedCount() != 3 {
+				t.Errorf("UPDATE members SET n = n + 1 has matched_count %d, want 3", res[0].GetMatchedCount())
 			}
 			want = []*osmiav1.Row{uniqueMember(2, "b", "o", 3), uniqueMember(3, "", "o", 4), uniqueMember(4, "", "o", 1), uniqueMember(5, "a", "o", 5)}
 			cl.checkBoth(t, "SELECT * FROM members", nil, uniqueMembersColumns, want, false)

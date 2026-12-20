@@ -124,7 +124,7 @@ func TestCheckSerialRenamesTheSetColumnOfAnUpdateOfNoRow(t *testing.T) {
 				outcomes = append(outcomes, history.OK)
 			}
 			ops, commits, state := runScript(t, reqs, outcomes)
-			if res := ops[len(ops)-2].Response.Results; len(res) == 0 || res[0].Count != 0 {
+			if res := ops[len(ops)-2].Response.Results; len(res) == 0 || res[0].MatchedCount != 0 || res[0].ChangedCount != 0 {
 				t.Fatalf("the UPDATE of the Transaction gave %v, want the count 0", res)
 			}
 			ch, err := check.Transactions(ops, commits)

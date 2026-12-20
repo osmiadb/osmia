@@ -192,8 +192,8 @@ func TestPaginationForwardBackwardAndAutoCompletion(t *testing.T) {
 				for page := 0; ; page++ {
 					steps := cl.batch(t, pageStep(tc.sql, 3, tok))
 					r := steps[0]
-					if r.GetCount() != uint64(len(r.GetRows().GetRows())) {
-						t.Errorf("%s ExecuteTx page %d count=%d, want %d", tc.name, page, r.GetCount(), len(r.GetRows().GetRows()))
+					if r.GetMatchedCount() != uint64(len(r.GetRows().GetRows())) {
+						t.Errorf("%s ExecuteTx page %d matched_count=%d, want %d", tc.name, page, r.GetMatchedCount(), len(r.GetRows().GetRows()))
 					}
 					gotTx = append(gotTx, rowStrings(r.GetRows().GetRows(), 0)...)
 					if r.GetNextPageToken() == "" {

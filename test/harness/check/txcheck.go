@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -495,11 +496,16 @@ func (c *TxChecker) checkAsserts() {
 			continue
 		}
 		for j, st := range op.Request.Steps() {
-			if st.Assert == nil || j >= len(op.Response.Results) {
+			a, ok := st.Assert.Get()
+			if !ok || j >= len(op.Response.Results) {
 				continue
 			}
-			if n := op.Response.Results[j].Count; !st.Assert.Holds(n) {
-				c.add("TX-3", "operation %d succeeded, and its statement %d has the count %d, which does not pass its assert %s %d", op.ID, j, n, st.Assert.Kind, st.Assert.N)
+			r := op.Response.Results[j]
+			if mb, hasM := a.Matched.Get(); hasM && !mb.Holds(r.MatchedCount) {
+				c.add("TX-3", "operation %d succeeded, and its statement %d has matched_count %d, which does not pass its assert %s %d", op.ID, j, r.MatchedCount, mb.Op, mb.N)
+			}
+			if cb, hasC := a.Changed.Get(); hasC && !cb.Holds(r.ChangedCount) {
+				c.add("TX-3", "operation %d succeeded, and its statement %d has changed_count %d, which does not pass its assert %s %d", op.ID, j, r.ChangedCount, cb.Op, cb.N)
 			}
 		}
 	}
@@ -673,7 +679,7 @@ func (c *TxChecker) checkOutcomes() {
 
 type entryReadCheck = checkcore.EntryReadCheck
 
-func modelCount(res *sqlmodel.Result, rows *sqlmodel.RowOutcomes) (uint64, bool) {
+func modelCount(res *sqlmodel.Result, rows *sqlmodel.RowOutcomes) (opt.Val[uint64], opt.Val[uint64], bool) {
 	return checkcore.ModelCount(res, rows)
 }
 
@@ -1247,9 +1253,21 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-3", "has its statement %d, which fails on the state before the entry: %v", j, err)
 			return out, nil
 		}
-		if n, ok := modelCount(res, rows); ok && steps[j].Assert != nil && !steps[j].Assert.Holds(n) {
-			add("TX-3", "has its statement %d, whose count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, n, steps[j].Assert.Kind, steps[j].Assert.N)
-			return out, nil
+		if a, ok := steps[j].Assert.Get(); ok {
+			if m, ch, hasCounts := modelCount(res, rows); hasCounts {
+				if mb, hasM := a.Matched.Get(); hasM {
+					if mv, present := m.Get(); present && !mb.Holds(mv) {
+						add("TX-3", "has its statement %d, whose matched_count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, mv, mb.Op, mb.N)
+						return out, nil
+					}
+				}
+				if cb, hasC := a.Changed.Get(); hasC {
+					if cv, present := ch.Get(); present && !cb.Holds(cv) {
+						add("TX-3", "has its statement %d, whose changed_count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, cv, cb.Op, cb.N)
+						return out, nil
+					}
+				}
+			}
 		}
 		if res != nil || rows != nil {
 			what := "read"
@@ -3248,8 +3266,8 @@ func stepResultRules(s syntax.Statement, params []history.Value, got history.Ste
 			}
 		}
 	}
-	if indexed && !leaves && got.Count+uint64(len(got.RowErrors)) != uint64(n) {
-		return fmt.Sprintf("gives the count %d with %d RowErrors, and the statement has %d input rows, each of which it writes or skips", got.Count, len(got.RowErrors), n)
+	if indexed && !leaves && got.ChangedCount+uint64(len(got.RowErrors)) != uint64(n) {
+		return fmt.Sprintf("gives changed_count %d with %d RowErrors, and the statement has %d input rows, each of which it writes or skips", got.ChangedCount, len(got.RowErrors), n)
 	}
 	return ""
 }

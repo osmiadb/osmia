@@ -37,7 +37,7 @@ func TestTruncateTableRemovesEveryRowOfTheTable(t *testing.T) {
 				sqlStep("INSERT INTO notes (id, body) VALUES (1, 'd'), (4, 'e')"),
 				sqlStep("SELECT * FROM notes"),
 			)
-			if res[1].GetCount() != 0 || res[1].GetRows() != nil {
+			if res[1].GetMatchedCount() != 0 || res[1].GetChangedCount() != 0 || res[1].GetRows() != nil {
 				t.Errorf("the result of TRUNCATE TABLE is %v, want the count 0 and no rows", res[1])
 			}
 			checkResult(t, "SELECT after TRUNCATE TABLE", res[2], notesColumns, nil, false)
@@ -105,7 +105,7 @@ func TestTruncateTableInATenantRemovesTheRowsOfThatTenant(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"))
 
 			res := cl.batchIn(t, "a", sqlStep("TRUNCATE TABLE invoices"))
-			if res[0].GetCount() != 0 || res[0].GetRows() != nil {
+			if res[0].GetMatchedCount() != 0 || res[0].GetChangedCount() != 0 || res[0].GetRows() != nil {
 				t.Errorf("the result of TRUNCATE TABLE in the tenant a is %v, want the count 0 and no rows", res[0])
 			}
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("ab", 2, 20), invoice("b", 3, 30), invoice("b", 4, 40)}, false)
@@ -173,7 +173,7 @@ func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (7, 'basic')"))
 
 			res := cl.batchIn(t, "7", sqlStep("PURGE TENANT"))
-			if res[0].GetCount() != 0 || res[0].GetRows() != nil {
+			if res[0].GetMatchedCount() != 0 || res[0].GetChangedCount() != 0 || res[0].GetRows() != nil {
 				t.Errorf("the result of PURGE TENANT is %v, want the count 0 and no rows", res[0])
 			}
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 20), invoice("b", 3, 30)}, false)

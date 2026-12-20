@@ -134,8 +134,8 @@ func TestAPathReadsTheRowThatALinkNames(t *testing.T) {
 				sqlStep("INSERT INTO invoices (id, customer_id, note) VALUES (13, 2, NULL) RETURNING id, customer.name AS name"),
 			)
 			checkResult(t, "UPDATE with paths", res[0], cols("id", "INT64", "note", "Nullable(STRING)"), []*osmiav1.Row{values(i(10), s("ann")), values(i(12), s("ann"))}, false)
-			if res[1].GetCount() != 1 {
-				t.Errorf("INSERT ... SELECT with paths has the count %d, want 1", res[1].GetCount())
+			if res[1].GetChangedCount() != 1 {
+				t.Errorf("INSERT ... SELECT with paths has changed_count %d, want 1", res[1].GetChangedCount())
 			}
 			checkResult(t, "DELETE with paths", res[2], cols("id", "INT64", "name", "STRING"), []*osmiav1.Row{values(i(2), s("bob")), values(i(21), s("bob"))}, false)
 			checkResult(t, "INSERT with a path in RETURNING", res[3], cols("id", "INT64", "name", "STRING"), []*osmiav1.Row{values(i(13), s("bob"))}, false)

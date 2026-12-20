@@ -132,7 +132,7 @@ func (r *retryServer) conflictEachRunWith(t *testing.T, a *osmiav1.ExecuteTxRequ
 // row.
 func wantCount(t *testing.T, what string, got outcome, res *osmiav1.ExecuteTxResponse) {
 	t.Helper()
-	if got.code != 0 || len(res.GetResults()) != 1 || res.GetResults()[0].GetCount() != 1 {
+	if got.code != 0 || len(res.GetResults()) != 1 || res.GetResults()[0].GetMatchedCount() != 1 {
 		t.Errorf("%s = %v, want its UPDATE with the count 1", what, got)
 	}
 }

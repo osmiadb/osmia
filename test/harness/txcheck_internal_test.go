@@ -1587,7 +1587,7 @@ func TestCheckTransactionsReportsASkipOnAReadOfAnOldState(t *testing.T) {
 	res := *ops[skChildren].Response
 	res.Results = slices.Clone(res.Results)
 	got := res.Results[0]
-	got.Count--
+	got.MatchedCount--
 	got.Rows = got.Rows[:len(got.Rows)-1]
 	got.ReturnedRowIndices = got.ReturnedRowIndices[:len(got.ReturnedRowIndices)-1]
 	got.RowErrors = append(slices.Clone(got.RowErrors), history.RowError{RowIndex: 2, Reason: "REFERENCE_VIOLATION", Message: "the link pl names no row", Metadata: map[string]string{"link": "pl"}})
@@ -1611,7 +1611,7 @@ func TestCheckTransactionsReportsADryRunOfNoState(t *testing.T) {
 	res := *ops[skDryRun].Response
 	res.Results = slices.Clone(res.Results)
 	res.Results[0].RowErrors = nil
-	res.Results[0].Count++
+	res.Results[0].MatchedCount++
 	ops[skDryRun].Response = &res
 	checkReports(t, ops, commits, "TX-4", fmt.Sprintf("the dry run of operation %d gives results that its statements give on no committed state", skDryRun), "writes the input row 1, which fails with REFERENCE_VIOLATION")
 }

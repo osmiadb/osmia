@@ -114,8 +114,8 @@ func TestANullNameIgnoresNoConflict(t *testing.T) {
 				if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != c.reason {
 					t.Errorf("%s = %v, want %s", what, err, c.reason.Reason())
 				}
-			} else if err != nil || res.Count != c.count {
-				t.Errorf("%s = %+v, %v, want the count %d", what, res, err, c.count)
+			} else if err != nil || res.ChangedCount != opt.Some(c.count) {
+				t.Errorf("%s = %+v, %v, want changed_count %d", what, res, err, c.count)
 			}
 			var got []string
 			for _, e := range tx.got {

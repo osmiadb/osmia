@@ -34,7 +34,7 @@ errors {
 errors {
   name: "ASSERTION_FAILED"
   code: FAILED_PRECONDITION
-  situation: "The count of a statement did not meet the condition of `assert`"
+  situation: "The counts of a statement did not meet the condition of `assert`"
   retry: RETRY_NEVER
 }
 errors {
@@ -82,7 +82,7 @@ errors {
 errors {
   name: "INVALID_STATE"
   code: FAILED_PRECONDITION
-  situation: "The operation cannot run in the current state. Examples: the use of a feature before finalize, an operation that leaves no credential with `admin`, the removal of nodes that leaves less than a majority, an operation on a job that the state of the job does not allow"
+  situation: "The operation cannot run in the current state. Examples: the use of a feature before finalize, an operation that leaves no credential with `admin`, the removal of nodes that leaves less than a majority, an operation on a job that the state of the job does not allow, a single-row `step_params` binding whose referenced step did not return exactly 1 row"
   retry: RETRY_NEVER
 }
 errors {
@@ -237,8 +237,8 @@ errors {
 }
 metadata_fields {
   name: "stepIndex"
-  description: "The number of the statement that failed. It is the position in the `steps` of `ExecuteTx`, or in the `statements` of `ExecuteCatalogTx`, counted from 0"
-  errors_with_field: "Errors of a statement of `ExecuteTx` or `ExecuteCatalogTx`, also errors in its parsing and its parameters. `TX_CONFLICT` of `ExecuteTx`, for the statement of the read that conflicted"
+  description: "The number of the statement that failed. It is the position in the `steps` of `ExecuteTx` or `CommitTx`, or in the `statements` of `ExecuteCatalogTx`, counted from 0"
+  errors_with_field: "Errors of a statement of `ExecuteTx`, `CommitTx.steps`, or `ExecuteCatalogTx`, also errors in its parsing, its parameters, its `step_params`, and its `assert`. `TX_CONFLICT` of `ExecuteTx`, for the statement of the read that conflicted"
 }
 metadata_fields {
   name: "rowIndex"
@@ -402,6 +402,16 @@ metadata_fields {
   name: "pendingCount"
   description: "The number of the events of the kind of `pendingCategory`, in decimal"
   reasons: "TENANT_NOT_DRAINED"
+}
+metadata_fields {
+  name: "matchedCount"
+  description: "The `matched_count` of the statement that failed `assert`, in decimal. It is absent when the statement has no `matched_count`"
+  reasons: "ASSERTION_FAILED"
+}
+metadata_fields {
+  name: "changedCount"
+  description: "The `changed_count` of the statement that failed `assert`, in decimal. It is absent when the statement has no `changed_count`"
+  reasons: "ASSERTION_FAILED"
 }
 retired: "table"
 retired: "appendIndex"

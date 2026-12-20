@@ -128,11 +128,16 @@ const (
 // txDataOpen and txReadOnlyOpen, and catalog holds the statements of
 // txCatalogBuffered. tenant is nil for a transaction on the Global Shard,
 // and an aborted transaction keeps it.
+type catalogStep struct {
+	sql  string
+	stmt syntax.Statement
+}
+
 type transaction struct {
 	state   txState
 	stream  *osmiav1connect.DatabaseServiceTransactionClientStream
 	tenant  *osmiav1.TenantKey
-	catalog []string
+	catalog []catalogStep
 }
 
 // pageResult holds the metadata of one fetched page.
@@ -279,7 +284,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 		if extend {
 			return s.fail(errors.New("EXTEND ON: INVALID_REQUEST: a transaction does not take EXTEND ON, which extends one lease with the RPC Extend; run it outside the transaction"))
 		}
-		return s.runInTx(ctx, sql)
+		return s.runInTx(ctx, sql, parsed)
 	}
 	var stmt syntax.Statement
 	if err == nil {
@@ -293,7 +298,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 	}
 	if err != nil {
 		pageSize, pageToken, _ := s.pageFor(sql)
-		return s.execute(ctx, sql, pageSize, pageToken)
+		return s.execute(ctx, sql, nil, pageSize, pageToken)
 	}
 	switch c := parsed.Statement.Kind().Class(); {
 	case c.Sends(statements.RpcQuery):
@@ -308,7 +313,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 		if s.opts.tenant != nil {
 			return &statementError{err: errors.New("a DDL or authentication statement has no tenant ID; run it without --tenant")}
 		}
-		return s.commitCatalog(ctx, "", []string{sql})
+		return s.commitCatalog(ctx, "", []catalogStep{{sql: sql, stmt: parsed.Statement}})
 	case c.Sends(statements.RpcStartJob):
 		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Params: s.paramsOf(sql), Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken})
 		if err != nil {
@@ -333,13 +338,13 @@ func (s *session) run(ctx context.Context, sql string) error {
 		if err != nil {
 			return &statementError{err: rpcError("", err, sql)}
 		}
-		if kind := parsed.Statement.Kind(); !kind.HasCount() {
+		if kind := parsed.Statement.Kind(); !kind.HasControlCount() {
 			return s.out.done(kind.Name())
 		}
-		return s.out.count(res.GetCount())
+		return s.out.controlCount(res.GetCount())
 	}
 	pageSize, pageToken, _ := s.pageFor(sql)
-	return s.execute(ctx, sql, pageSize, pageToken)
+	return s.execute(ctx, sql, stmt, pageSize, pageToken)
 }
 
 // checkFenced returns the error of the statement stmt, outside a
@@ -447,18 +452,22 @@ func (s *session) hold(sql string) error {
 	if err := checkStatic(sql, parsed); err != nil {
 		return s.fail(err)
 	}
-	s.tx.catalog = append(s.tx.catalog, sql)
+	s.tx.catalog = append(s.tx.catalog, catalogStep{sql: sql, stmt: parsed.Statement})
 	return nil
 }
 
 // runInTx runs one statement in the open Transaction stream.
-func (s *session) runInTx(ctx context.Context, sql string) error {
+func (s *session) runInTx(ctx context.Context, sql string, parsed *syntax.Parsed) error {
+	var stmt syntax.Statement
+	if parsed != nil {
+		stmt = parsed.Statement
+	}
 	if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
 		return s.runPaged(ctx, pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
-			return s.fetchStepPage(sql, pageSize, tok, writeEmpty)
+			return s.fetchStepPage(sql, stmt, pageSize, tok, writeEmpty)
 		})
 	}
-	_, err := s.fetchStepPage(sql, 0, "", true)
+	_, err := s.fetchStepPage(sql, stmt, 0, "", true)
 	return err
 }
 
@@ -639,15 +648,17 @@ func (s *session) commit(ctx context.Context) error {
 	return s.out.done("COMMIT")
 }
 
-// commitCatalog sends the statements sqls in one ExecuteCatalogTx, and
+// commitCatalog sends the statements entries in one ExecuteCatalogTx, and
 // writes the result of each. word is COMMIT for the statements that a
 // transaction held, which it writes at the end, and empty for one statement
 // outside a transaction. The error of a statement of a transaction names
 // the statement, and the position in it.
-func (s *session) commitCatalog(ctx context.Context, word string, sqls []string) error {
-	steps := make([]*osmiav1.SqlStep, len(sqls))
-	for i, sql := range sqls {
-		steps[i] = &osmiav1.SqlStep{Sql: sql}
+func (s *session) commitCatalog(ctx context.Context, word string, entries []catalogStep) error {
+	steps := make([]*osmiav1.SqlStep, len(entries))
+	sqls := make([]string, len(entries))
+	for i, e := range entries {
+		steps[i] = &osmiav1.SqlStep{Sql: e.sql}
+		sqls[i] = e.sql
 	}
 	resp, err := s.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{Statements: steps})
 	if err != nil {
@@ -656,8 +667,8 @@ func (s *session) commitCatalog(ctx context.Context, word string, sqls []string)
 	if len(resp.GetResults()) != len(steps) {
 		return &statementError{err: fmt.Errorf("the server returned %d results for %d statements", len(resp.GetResults()), len(steps))}
 	}
-	for _, r := range resp.GetResults() {
-		if _, err := s.writeStep(r, true); err != nil {
+	for i, r := range resp.GetResults() {
+		if _, err := s.writeStep(entries[i].stmt, r, true); err != nil {
 			return err
 		}
 	}
@@ -727,7 +738,7 @@ func (s *session) interrupt(err error) error {
 	return &statementError{err: closeStream(stream, err), aborted: true}
 }
 
-func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
+func (s *session) fetchStepPage(sql string, stmt syntax.Statement, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
 	stream := *s.tx.stream
 	req := &osmiav1.TransactionRequest{
 		Action: &osmiav1.TransactionRequest_Execute{
@@ -752,7 +763,7 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 		return pageResult{}, &statementError{err: rpcError("", closeStream(stream, err), sql), aborted: true}
 	}
 	step := resp.GetStep()
-	res, err := s.writeStep(step, writeEmpty)
+	res, err := s.writeStep(stmt, step, writeEmpty)
 	if err != nil {
 		return pageResult{}, err
 	}
@@ -816,7 +827,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 	return res, nil
 }
 
-func (s *session) execute(ctx context.Context, sql string, pageSize uint32, pageToken string) error {
+func (s *session) execute(ctx context.Context, sql string, stmt syntax.Statement, pageSize uint32, pageToken string) error {
 	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 		Steps:      []*osmiav1.SqlStep{{Sql: sql, Params: s.paramsOf(sql), PageSize: pageSize, PageToken: pageToken}},
 		Tenant:     s.opts.tenant,
@@ -828,16 +839,22 @@ func (s *session) execute(ctx context.Context, sql string, pageSize uint32, page
 	if len(resp.GetResults()) != 1 {
 		return &statementError{err: fmt.Errorf("the server returned %d results for one statement", len(resp.GetResults()))}
 	}
-	_, err = s.writeStep(resp.GetResults()[0], true)
+	_, err = s.writeStep(stmt, resp.GetResults()[0], true)
 	return err
 }
 
-// writeStep writes the result of one statement: its rows, or its count when
-// it returns no rows, and then the errors of the input rows that it skipped.
-func (s *session) writeStep(r *osmiav1.StepResult, writeEmpty bool) (pageResult, error) {
+// writeStep writes the result of one statement: its rows, or its counts (or
+// kind label when it has no counts) when it returns no rows, and then the
+// errors of the input rows that it skipped.
+func (s *session) writeStep(stmt syntax.Statement, r *osmiav1.StepResult, writeEmpty bool) (pageResult, error) {
 	cols := r.GetRows().GetColumns()
 	if len(cols) == 0 {
-		if err := s.out.count(r.GetCount()); err != nil {
+		hasMatched, hasChanged := syntax.CountAxes(stmt)
+		kindName := ""
+		if stmt != nil {
+			kindName = stmt.Kind().Name()
+		}
+		if err := s.out.stepCounts(kindName, r.GetMatchedCount(), r.GetChangedCount(), hasMatched, hasChanged); err != nil {
 			return pageResult{}, err
 		}
 		return pageResult{wroteCount: true}, writeRowErrors(s.errOut, s.opts.format, r.GetRowErrors())

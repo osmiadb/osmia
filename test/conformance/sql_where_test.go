@@ -40,8 +40,8 @@ func TestATermOfWhereFailsOnlyWhereTheOrderOfAndReachesIt(t *testing.T) {
 				sqlStep("UPDATE items SET name = 'c' WHERE FALSE AND id = " + overflow),
 				sqlStep("DELETE FROM items WHERE name = 'z' AND id < $p1 - 1", minInt64),
 			} {
-				if r := cl.batch(t, step)[0]; r.GetCount() != 0 {
-					t.Errorf("ExecuteTx of %s has the count %d, want 0", step.GetSql(), r.GetCount())
+				if r := cl.batch(t, step)[0]; r.GetMatchedCount() != 0 || r.GetChangedCount() != 0 {
+					t.Errorf("ExecuteTx of %s has counts (matched=%d changed=%d), want (0, 0)", step.GetSql(), r.GetMatchedCount(), r.GetChangedCount())
 				}
 			}
 			want := failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}

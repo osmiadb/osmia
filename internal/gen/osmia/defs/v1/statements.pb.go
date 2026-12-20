@@ -327,15 +327,21 @@ func (x *Statement) GetResult() *StatementResult {
 	return nil
 }
 
-// StatementResult is what a statement returns: its count, and its rows.
+// StatementResult is what a statement returns: its counts, and its rows.
 type StatementResult struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// What the count counts. It is empty when the statement has no count.
-	// Then the statement returns 0 as its count, and assert refuses it.
-	Count string `protobuf:"bytes,1,opt,name=count,proto3" json:"count,omitempty"`
+	// What matched_count counts. It is empty when the statement has no
+	// matched_count.
+	MatchedCount string `protobuf:"bytes,1,opt,name=matched_count,json=matchedCount,proto3" json:"matched_count,omitempty"`
+	// What changed_count counts. It is empty when the statement has no
+	// changed_count.
+	ChangedCount string `protobuf:"bytes,2,opt,name=changed_count,json=changedCount,proto3" json:"changed_count,omitempty"`
+	// What ControlResponse.count counts. It is empty except on control
+	// statements that return a count.
+	ControlCount string `protobuf:"bytes,3,opt,name=control_count,json=controlCount,proto3" json:"control_count,omitempty"`
 	// The rows that the statement returns. It is empty when the statement
 	// returns no rows.
-	Rows          string `protobuf:"bytes,2,opt,name=rows,proto3" json:"rows,omitempty"`
+	Rows          string `protobuf:"bytes,4,opt,name=rows,proto3" json:"rows,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -370,9 +376,23 @@ func (*StatementResult) Descriptor() ([]byte, []int) {
 	return file_osmia_defs_v1_statements_proto_rawDescGZIP(), []int{3}
 }
 
-func (x *StatementResult) GetCount() string {
+func (x *StatementResult) GetMatchedCount() string {
 	if x != nil {
-		return x.Count
+		return x.MatchedCount
+	}
+	return ""
+}
+
+func (x *StatementResult) GetChangedCount() string {
+	if x != nil {
+		return x.ChangedCount
+	}
+	return ""
+}
+
+func (x *StatementResult) GetControlCount() string {
+	if x != nil {
+		return x.ControlCount
 	}
 	return ""
 }
@@ -404,10 +424,12 @@ const file_osmia_defs_v1_statements_proto_rawDesc = "" +
 	"\tStatement\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05class\x18\x02 \x01(\tR\x05class\x126\n" +
-	"\x06result\x18\x03 \x01(\v2\x1e.osmia.defs.v1.StatementResultR\x06result\";\n" +
-	"\x0fStatementResult\x12\x14\n" +
-	"\x05count\x18\x01 \x01(\tR\x05count\x12\x12\n" +
-	"\x04rows\x18\x02 \x01(\tR\x04rows*\xa7\x01\n" +
+	"\x06result\x18\x03 \x01(\v2\x1e.osmia.defs.v1.StatementResultR\x06result\"\x94\x01\n" +
+	"\x0fStatementResult\x12#\n" +
+	"\rmatched_count\x18\x01 \x01(\tR\fmatchedCount\x12#\n" +
+	"\rchanged_count\x18\x02 \x01(\tR\fchangedCount\x12#\n" +
+	"\rcontrol_count\x18\x03 \x01(\tR\fcontrolCount\x12\x12\n" +
+	"\x04rows\x18\x04 \x01(\tR\x04rows*\xa7\x01\n" +
 	"\x03Rpc\x12\x13\n" +
 	"\x0fRPC_UNSPECIFIED\x10\x00\x12\r\n" +
 	"\tRPC_QUERY\x10\x01\x12\x12\n" +

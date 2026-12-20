@@ -79,12 +79,18 @@ message Statement {
   StatementResult result = 3;
 }
 
-// StatementResult is what a statement returns: its count, and its rows.
+// StatementResult is what a statement returns: its counts, and its rows.
 message StatementResult {
-  // What the count counts. It is empty when the statement has no count.
-  // Then the statement returns 0 as its count, and assert refuses it.
-  string count = 1;
+  // What matched_count counts. It is empty when the statement has no
+  // matched_count.
+  string matched_count = 1;
+  // What changed_count counts. It is empty when the statement has no
+  // changed_count.
+  string changed_count = 2;
+  // What ControlResponse.count counts. It is empty except on control
+  // statements that return a count.
+  string control_count = 3;
   // The rows that the statement returns. It is empty when the statement
   // returns no rows.
-  string rows = 2;
+  string rows = 4;
 }

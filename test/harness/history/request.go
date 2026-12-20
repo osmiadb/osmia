@@ -1,6 +1,8 @@
 package history
 
 import (
+	"bytes"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -579,37 +581,131 @@ const (
 // Step is one statement of a request, with its parameters, its optional
 // pagination, and its optional assert.
 type Step struct {
-	SQL       string  `json:"sql"`
-	Params    []Value `json:"params,omitempty"`
-	PageSize  uint32  `json:"page_size,omitzero"`
-	PageToken string  `json:"page_token,omitempty"`
-	PageDir   string  `json:"page_dir,omitempty"`
-	Assert    *Assert `json:"assert,omitempty"`
+	SQL       string          `json:"sql"`
+	Params    []Value         `json:"params,omitempty"`
+	PageSize  uint32          `json:"page_size,omitzero"`
+	PageToken string          `json:"page_token,omitempty"`
+	PageDir   string          `json:"page_dir,omitempty"`
+	Assert    opt.Val[Assert] `json:"assert,omitzero"`
 }
 
-// Assert is the assert of a statement: the count of its result is N, at
-// least N, or at most N, as Kind says.
+// CountBound is a constant condition on one count axis of a statement: actual
+// equals N, is at least N, or is at most N, as Op says.
+type CountBound struct {
+	Op string `json:"op"`
+	N  uint64 `json:"n"`
+}
+
+// Assert is the assert of a statement on matched_count and/or changed_count.
+// At least one of Matched and Changed must be set.
 type Assert struct {
-	Kind string `json:"kind"`
-	N    uint64 `json:"n"`
+	Matched opt.Val[CountBound] `json:"matched,omitzero"`
+	Changed opt.Val[CountBound] `json:"changed,omitzero"`
 }
 
-// The kinds of an Assert.
+// The operators of a CountBound.
 const (
 	AssertEq  = "eq"
 	AssertMin = "min"
 	AssertMax = "max"
 )
 
-// Holds reports whether count passes a.
-func (a *Assert) Holds(count uint64) bool {
-	switch a.Kind {
+func validBoundOp(op string) bool {
+	return op == AssertEq || op == AssertMin || op == AssertMax
+}
+
+// Holds reports whether count passes b.
+func (b CountBound) Holds(count uint64) bool {
+	switch b.Op {
 	case AssertEq:
-		return count == a.N
+		return count == b.N
 	case AssertMin:
-		return count >= a.N
+		return count >= b.N
+	case AssertMax:
+		return count <= b.N
 	}
-	return count <= a.N
+	return false
+}
+
+// MarshalJSON validates a and encodes its fixed axes.
+func (a Assert) MarshalJSON() ([]byte, error) {
+	if !a.Matched.IsSome() && !a.Changed.IsSome() {
+		return nil, errors.New("assert has neither matched nor changed")
+	}
+	if m, ok := a.Matched.Get(); ok && !validBoundOp(m.Op) {
+		return nil, fmt.Errorf("assert matched has invalid op %q", m.Op)
+	}
+	if ch, ok := a.Changed.Get(); ok && !validBoundOp(ch.Op) {
+		return nil, fmt.Errorf("assert changed has invalid op %q", ch.Op)
+	}
+	type assertWire struct {
+		Matched opt.Val[CountBound] `json:"matched,omitzero"`
+		Changed opt.Val[CountBound] `json:"changed,omitzero"`
+	}
+	return json.Marshal(assertWire(a))
+}
+
+// UnmarshalJSON decodes a fixed-axis Assert object, rejecting unknown fields,
+// missing axes, missing op/n, null bounds, and invalid op values.
+func (a *Assert) UnmarshalJSON(data []byte) error {
+	var raw map[string]jsontext.Value
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		return errors.New("assert has neither matched nor changed")
+	}
+	type countBoundWire struct {
+		Op string  `json:"op"`
+		N  *uint64 `json:"n"`
+	}
+	decode := func(axis string, val jsontext.Value) (CountBound, error) {
+		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+			return CountBound{}, fmt.Errorf("assert %s cannot be null", axis)
+		}
+		var b countBoundWire
+		if err := json.Unmarshal(val, &b, json.RejectUnknownMembers(true)); err != nil {
+			return CountBound{}, err
+		}
+		if !validBoundOp(b.Op) {
+			return CountBound{}, fmt.Errorf("assert %s has invalid op %q", axis, b.Op)
+		}
+		if b.N == nil {
+			return CountBound{}, fmt.Errorf("assert %s is missing n", axis)
+		}
+		return CountBound{Op: b.Op, N: *b.N}, nil
+	}
+	var out Assert
+	for k, v := range raw {
+		switch k {
+		case "matched":
+			b, err := decode("matched", v)
+			if err != nil {
+				return err
+			}
+			out.Matched = opt.Some(b)
+		case "changed":
+			b, err := decode("changed", v)
+			if err != nil {
+				return err
+			}
+			out.Changed = opt.Some(b)
+		default:
+			return fmt.Errorf("assert has unknown field %q", k)
+		}
+	}
+	*a = out
+	return nil
+}
+
+// MatchedBound returns an Assert constraining only matched_count.
+func MatchedBound(op string, n uint64) opt.Val[Assert] {
+	return opt.Some(Assert{Matched: opt.Some(CountBound{Op: op, N: n})})
+}
+
+// ChangedBound returns an Assert constraining only changed_count.
+func ChangedBound(op string, n uint64) opt.Val[Assert] {
+	return opt.Some(Assert{Changed: opt.Some(CountBound{Op: op, N: n})})
 }
 
 // Response is the answer of a server to a request that succeeded, or the
@@ -633,7 +729,8 @@ type Response struct {
 
 // StepResult is the result of one statement.
 type StepResult struct {
-	Count         uint64    `json:"count"`
+	MatchedCount  uint64    `json:"matched_count"`
+	ChangedCount  uint64    `json:"changed_count"`
 	Columns       []Column  `json:"columns,omitempty"`
 	Rows          [][]Value `json:"rows,omitempty"`
 	NextPageToken string    `json:"next_page_token,omitempty"`

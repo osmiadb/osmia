@@ -23,7 +23,7 @@ func TestStepResultRulesFindTheResultsThatBreakTheirRules(t *testing.T) {
 	skip := parse("INSERT INTO t (id) VALUES ($p1), ($p2), ($p3) ON ROW ERROR SKIP RETURNING id")
 	params := []history.Value{history.Int64Value(1), history.Int64Value(2), history.Int64Value(3)}
 	unique := history.RowError{RowIndex: 1, Reason: "UNIQUE_VIOLATION", Message: "m", Metadata: map[string]string{"constraint": "pk"}}
-	good := history.StepResult{Count: 2, Rows: [][]history.Value{{history.Int64Value(1)}, {history.Int64Value(3)}}, RowErrors: []history.RowError{unique}, ReturnedRowIndices: []uint32{0, 2}}
+	good := history.StepResult{ChangedCount: 2, Rows: [][]history.Value{{history.Int64Value(1)}, {history.Int64Value(3)}}, RowErrors: []history.RowError{unique}, ReturnedRowIndices: []uint32{0, 2}}
 	if why := stepResultRules(skip, params, good); why != "" {
 		t.Fatalf("stepResultRules(%+v) = %q, want none", good, why)
 	}
@@ -70,9 +70,9 @@ func TestStepResultRulesFindTheResultsThatBreakTheirRules(t *testing.T) {
 		{skip, with(func(r *history.StepResult) { r.ReturnedRowIndices = []uint32{0} }), "gives 1 returned_row_indices for 2 rows"},
 		{skip, with(func(r *history.StepResult) { r.ReturnedRowIndices = []uint32{2, 0} }), "after a row of the input row 2"},
 		{skip, with(func(r *history.StepResult) { r.ReturnedRowIndices = []uint32{0, 1} }), "which it skips"},
-		{skip, with(func(r *history.StepResult) { r.Count = 1 }), "each of which it writes or skips"},
+		{skip, with(func(r *history.StepResult) { r.ChangedCount = 1 }), "each of which it writes or skips"},
 		{parse("INSERT INTO t (id) VALUES ($p1), ($p2), ($p3) RETURNING id"), with(func(*history.StepResult) {}), "the statement has no ON ROW ERROR SKIP"},
-		{parse("INSERT INTO t (id) SELECT id FROM s RETURNING id"), history.StepResult{Count: 1, Rows: [][]history.Value{{history.Int64Value(1)}}, ReturnedRowIndices: []uint32{0}}, "have no positions, or it has no RETURNING"},
+		{parse("INSERT INTO t (id) SELECT id FROM s RETURNING id"), history.StepResult{ChangedCount: 1, Rows: [][]history.Value{{history.Int64Value(1)}}, ReturnedRowIndices: []uint32{0}}, "have no positions, or it has no RETURNING"},
 	} {
 		if why := stepResultRules(tc.s, params, tc.got); !strings.Contains(why, tc.want) {
 			t.Errorf("stepResultRules(%+v) = %q, want %q", tc.got, why, tc.want)

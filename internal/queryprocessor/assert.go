@@ -5,58 +5,95 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
-// Condition is the kind of the condition of an Assertion.
-type Condition uint8
+// BoundOp is the comparison operator of a CountBound.
+type BoundOp uint8
 
-// The conditions of an Assertion.
+// The operators of a CountBound.
 const (
-	// NoCondition is the condition of a statement with no assert. It always
-	// holds.
-	NoCondition Condition = iota
-	// CountEq holds when the count is N.
-	CountEq
-	// CountMin holds when the count is N or more.
-	CountMin
-	// CountMax holds when the count is N or less.
-	CountMax
+	// BoundEq holds when the count equals N.
+	BoundEq BoundOp = iota + 1
+	// BoundMin holds when the count is N or more.
+	BoundMin
+	// BoundMax holds when the count is N or less.
+	BoundMax
 )
 
-// Assertion is a condition on the count of a statement. The zero Assertion
-// has no condition.
-type Assertion struct {
-	Condition Condition
-	N         uint64
+// CountBound is a condition on one count axis of a statement.
+type CountBound struct {
+	Op BoundOp
+	N  uint64
 }
 
-// check returns nil when the result res of a statement of the kind meets a.
-// It returns INVALID_REQUEST when a has a condition and the kind has no
-// count, and ASSERTION_FAILED when the count does not meet the condition.
-func (a Assertion) check(kind statements.Kind, res exec.Result) error {
-	if a.Condition != NoCondition && !kind.HasCount() {
-		return dberr.New(reasons.InvalidRequest, "the statement has assert, and has no count; assert is a condition on the count of a statement")
+// Assertion holds optional conditions on matched_count and changed_count of a
+// statement. The zero Assertion has no condition.
+type Assertion struct {
+	Matched opt.Val[CountBound]
+	Changed opt.Val[CountBound]
+}
+
+// check returns nil when the result res of stmt meets a. It returns
+// INVALID_REQUEST when a constrains an axis that stmt does not produce, and
+// ASSERTION_FAILED when a count does not meet its bound (checking matched
+// before changed).
+func (a Assertion) check(stmt syntax.Statement, res exec.Result) error {
+	mb, hasMB := a.Matched.Get()
+	cb, hasCB := a.Changed.Get()
+	if !hasMB && !hasCB {
+		return nil
+	}
+	hasMatched, hasChanged := syntax.CountAxes(stmt)
+	if hasMB && !hasMatched {
+		return dberr.New(reasons.InvalidRequest, "the statement has a matched condition in assert, and has no matched_count")
+	}
+	if hasCB && !hasChanged {
+		return dberr.New(reasons.InvalidRequest, "the statement has a changed condition in assert, and has no changed_count")
+	}
+	if hasMB {
+		if err := checkBound(mb, dberr.Sprintf("matched_count"), res.MatchedCount, res); err != nil {
+			return err
+		}
+	}
+	if hasCB {
+		if err := checkBound(cb, dberr.Sprintf("changed_count"), res.ChangedCount, res); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkBound(b CountBound, axis dberr.Msg, got opt.Val[uint64], res exec.Result) error {
+	actual, ok := got.Get()
+	if !ok {
+		return dberr.Internal(fmt.Errorf("the statement result is missing %s", axis))
 	}
 	var (
 		holds bool
 		want  dberr.Msg
 	)
-	switch a.Condition {
-	case NoCondition:
-		return nil
-	case CountEq:
-		holds, want = res.Count == a.N, dberr.Sprintf("exactly")
-	case CountMin:
-		holds, want = res.Count >= a.N, dberr.Sprintf("at least")
-	case CountMax:
-		holds, want = res.Count <= a.N, dberr.Sprintf("at most")
+	switch b.Op {
+	case BoundEq:
+		holds, want = actual == b.N, dberr.Sprintf("exactly")
+	case BoundMin:
+		holds, want = actual >= b.N, dberr.Sprintf("at least")
+	case BoundMax:
+		holds, want = actual <= b.N, dberr.Sprintf("at most")
 	default:
-		return dberr.Internal(fmt.Errorf("the assertion has the condition %d, which has no meaning", a.Condition))
+		return dberr.Internal(fmt.Errorf("the assertion has the bound operator %d, which has no meaning", b.Op))
 	}
 	if holds {
 		return nil
 	}
-	return dberr.NewMsg(reasons.AssertionFailed, dberr.Sprintf("the statement has the count %d, and assert wants %s %d", res.Count, want, a.N))
+	var fields []dberr.FieldValue
+	if m, hasM := res.MatchedCount.Get(); hasM {
+		fields = append(fields, dberr.FieldUint(reasons.MetadataMatchedCount, m))
+	}
+	if ch, hasC := res.ChangedCount.Get(); hasC {
+		fields = append(fields, dberr.FieldUint(reasons.MetadataChangedCount, ch))
+	}
+	return dberr.NewMsg(reasons.AssertionFailed, dberr.Sprintf("the statement has %s %d, and assert wants %s %d", axis, actual, want, b.N), fields...)
 }

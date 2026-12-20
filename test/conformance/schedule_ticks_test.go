@@ -127,7 +127,7 @@ func TestScheduleTicksTriggerAddsATick(t *testing.T) {
 			if first := cl.emitTx(t, req); first.GetReplayed() {
 				t.Errorf("the first TRIGGER SCHEDULE with an idempotency key is replayed")
 			}
-			if again := cl.emitTx(t, req); !again.GetReplayed() || len(again.GetResults()) != 1 || again.GetResults()[0].GetCount() != 1 {
+			if again := cl.emitTx(t, req); !again.GetReplayed() || len(again.GetResults()) != 1 || again.GetResults()[0].GetChangedCount() != 1 {
 				t.Errorf("the TRIGGER SCHEDULE sent again = %v, want replayed with the count 1", again)
 			}
 			if n := cl.tickCount(t, "s"); n != 4 {

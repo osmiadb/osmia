@@ -41,8 +41,8 @@ func firstInt64s(r *osmiav1.StepResult) []int64 {
 // the positions indices, and the RowErrors rowErrors.
 func checkSkipped(t *testing.T, what string, r *osmiav1.StepResult, ks []int64, indices []uint32, rowErrors []string) {
 	t.Helper()
-	if r.GetCount() != uint64(len(ks)) || !slices.Equal(firstInt64s(r), ks) || !slices.Equal(r.GetReturnedRowIndices(), indices) || !slices.Equal(skippedRows(r), rowErrors) {
-		t.Errorf("%s gave the count %d, the rows %v at %v, and the RowErrors %v; want %v at %v and %v", what, r.GetCount(), firstInt64s(r), r.GetReturnedRowIndices(), skippedRows(r), ks, indices, rowErrors)
+	if r.GetChangedCount() != uint64(len(ks)) || !slices.Equal(firstInt64s(r), ks) || !slices.Equal(r.GetReturnedRowIndices(), indices) || !slices.Equal(skippedRows(r), rowErrors) {
+		t.Errorf("%s gave changed_count %d, the rows %v at %v, and the RowErrors %v; want %v at %v and %v", what, r.GetChangedCount(), firstInt64s(r), r.GetReturnedRowIndices(), skippedRows(r), ks, indices, rowErrors)
 	}
 }
 
@@ -300,7 +300,7 @@ func TestOnRowErrorSkipOfAnEventWriteInATransaction(t *testing.T) {
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("EMIT INTO ev (k) VALUES (1)"))
 		got, res := tx.commitWithSteps(t,
-			&osmiav1.SqlStep{Sql: "EMIT INTO ev (k) VALUES (-1), (2), (3) ON ROW ERROR SKIP RETURNING k, _seq", Assert: countEq(2)},
+			&osmiav1.SqlStep{Sql: "EMIT INTO ev (k) VALUES (-1), (2), (3) ON ROW ERROR SKIP RETURNING k, _seq", Assert: changedEq(2)},
 			sqlStep("INSERT INTO dead_letters(w) (k, _deliver_count) VALUES (10, 1), (11, 0), (-12, 1), (13, 3) ON ROW ERROR SKIP RETURNING k, _seq"),
 		)
 		if got.code != 0 || len(res.GetResults()) != 2 {
@@ -324,8 +324,8 @@ func TestOnRowErrorSkipOfAnEventWriteInATransaction(t *testing.T) {
 		cl.checkQueryIn(t, "", "SELECT k FROM dead_letters(w) ORDER BY _seq", kColumn, int64Rows(10, 13), true)
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, _ = tx.commitWithSteps(t, &osmiav1.SqlStep{Sql: "EMIT INTO ev (k) VALUES (7), (-8) ON ROW ERROR SKIP", Assert: countEq(2)})
-		checkFailure(t, "CommitTx with an EMIT that took fewer events than its assert", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "0"}})
+		got, _ = tx.commitWithSteps(t, &osmiav1.SqlStep{Sql: "EMIT INTO ev (k) VALUES (7), (-8) ON ROW ERROR SKIP", Assert: changedEq(2)})
+		checkFailure(t, "CommitTx with an EMIT that took fewer events than its assert", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "0", "changedCount": "1"}})
 		cl.checkQueryIn(t, "", "SELECT k FROM ev ORDER BY _seq", kColumn, int64Rows(1, 2, 3), true)
 	}))
 }
@@ -419,8 +419,8 @@ func TestOnRowErrorSkipDoesNotSkipTheErrorsOfTheTransaction(t *testing.T) {
 			payload := bytesValue(make([]byte, 600<<10)...)
 			checkFailure(t, "an EMIT with ON ROW ERROR SKIP over max_size", cl.executeTx(t, inTenant("", sqlStep("EMIT INTO full (k, payload) VALUES (1, $p1), (1 / 0, $p1), (2, $p1) ON ROW ERROR SKIP", payload))),
 				failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.full"}})
-			checkFailure(t, "an EMIT with ON ROW ERROR SKIP whose assert fails", cl.executeTx(t, inTenant("", &osmiav1.SqlStep{Sql: "EMIT INTO full (k, payload) VALUES (1, X'01'), (1 / 0, X'02') ON ROW ERROR SKIP", Assert: countEq(2)})),
-				failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED", metadata: map[string]string{"stepIndex": "0"}})
+			checkFailure(t, "an EMIT with ON ROW ERROR SKIP whose assert fails", cl.executeTx(t, inTenant("", &osmiav1.SqlStep{Sql: "EMIT INTO full (k, payload) VALUES (1, X'01'), (1 / 0, X'02') ON ROW ERROR SKIP", Assert: changedEq(2)})),
+				failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED", metadata: map[string]string{"stepIndex": "0", "changedCount": "1"}})
 			cl.checkQueryIn(t, "", "SELECT k FROM full ORDER BY k", kColumn, nil, true)
 
 			cl.execDDL(t, sqlStep("CREATE STREAM wide (k INT64, payload STRING, CHECK (k >= 0))"))
@@ -493,7 +493,7 @@ func TestOnRowErrorSkipOfAnEventWriteMatchesOneRowAtATime(t *testing.T) {
 						for _, re := range r.GetRowErrors() {
 							wantErrors = append(wantErrors, strconv.Itoa(i)+" "+re.GetReason())
 						}
-						if r.GetCount() == 1 {
+						if r.GetChangedCount() == 1 {
 							wantIndices = append(wantIndices, uint32(i))
 						}
 					}

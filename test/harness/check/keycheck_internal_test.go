@@ -107,9 +107,9 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 	t.Run("M=1 dead-zone replay before first commit is TX-6", func(t *testing.T) {
 		ops := []history.Op{
 			// op 0: replay ends BEFORE op 1 even starts!
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k1")}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k1")}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{ChangedCount: 1}}}},
 			// op 1: commits key k1 at LSN 10
-			{Worker: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k1")}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k1")}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 		}
 		c := makeSyntheticChecker(ops,
 			map[int][]logentry.LSN{0: {10}, 1: {10}},
@@ -129,8 +129,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 	})
 
 	t.Run("M=1 replayed Transaction gives the results of CommitTx.steps", func(t *testing.T) {
-		read := history.StepResult{Count: 2, Rows: [][]history.Value{{history.Int64Value(1)}, {history.Int64Value(2)}}}
-		marker := history.StepResult{Count: 1}
+		read := history.StepResult{MatchedCount: 2, Rows: [][]history.Value{{history.Int64Value(1)}, {history.Int64Value(2)}}}
+		marker := history.StepResult{ChangedCount: 1}
 		for _, tc := range []struct {
 			name        string
 			commitSteps int
@@ -140,7 +140,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			{"the tail", 1, []history.StepResult{marker}, false},
 			{"no statement in CommitTx", 0, nil, false},
 			{"missing", 1, nil, true},
-			{"wrong count", 1, []history.StepResult{{Count: 2}}, true},
+			{"wrong count", 1, []history.StepResult{{ChangedCount: 2}}, true},
 			{"every result", 1, []history.StepResult{read, marker}, true},
 			{"a result without CommitTx.steps", 0, []history.StepResult{marker}, true},
 		} {
@@ -193,11 +193,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		build := func(replayRes *history.Response, deadZone bool) *TxChecker {
 			ops := []history.Op{
 				// op 0: Epoch 1 commit (m=1, TTL=1s) at LSN 10, t=0s
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2"), TTLSeconds: opt.Some[int64](1), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2"), TTLSeconds: opt.Some[int64](1), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}},
 				// op 1: TTL probe at LSN 11, t=2s
 				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{workload.MarkerStep(99)}}}, Response: &history.Response{}},
 				// op 2: Epoch 2 commit (m=2, TTL=7200s) at LSN 12, t=2.1s
-				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}},
+				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}},
 				// op 3: Epoch 2 duplicate replay
 				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k2"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: replayRes},
 			}
@@ -222,7 +222,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		}
 
 		// Clean M=2: op 3 replays Epoch 2 response.
-		clean := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}, false)
+		clean := build(&history.Response{Replayed: true, Results: []history.StepResult{{ChangedCount: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}, false)
 		if len(clean.Violations()) > 0 {
 			t.Fatalf("clean M=2 violations = %v, want none", clean.Violations())
 		}
@@ -231,13 +231,13 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		}
 
 		// Stale replay: op 3 returns Epoch 1 response instead of Epoch 2 response.
-		stale := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}, false)
+		stale := build(&history.Response{Replayed: true, Results: []history.StepResult{{ChangedCount: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}, false)
 		if !slices.ContainsFunc(stale.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("stale M=2 replay violations = %v, want TX-6", stale.Violations())
 		}
 
 		// Dead-zone replay: op 3 replays between Epoch 1 expiry and Epoch 2 commit.
-		dz := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}, true)
+		dz := build(&history.Response{Replayed: true, Results: []history.StepResult{{ChangedCount: 1}}}, true)
 		if !slices.ContainsFunc(dz.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("dead-zone M=2 replay violations = %v, want TX-6", dz.Violations())
 		}
@@ -267,16 +267,16 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 	t.Run("M=2 PURGE TENANT-separated dead-zone replay and stale replay are TX-6", func(t *testing.T) {
 		runPurged := func(deadZone, stale bool) []history.Violation {
 			ops := []history.Op{
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT"}, workload.MarkerStepIn("t1", 2)}}}, Response: &history.Response{}},
-				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 2}}}},
-				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 2}}}},
+				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 2}}}},
+				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{Key: opt.Some("kp"), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{ChangedCount: 2}}}},
 			}
 			if deadZone {
 				ops[3].Invoked, ops[3].Ended = 4, 5
 			}
 			if stale {
-				ops[3].Response.Results[0].Count = 1
+				ops[3].Response.Results[0].ChangedCount = 1
 			}
 			c := makeSyntheticChecker(ops,
 				map[int][]logentry.LSN{0: {10, 12}, 1: {11}, 2: {10, 12}, 3: {10, 12}},
@@ -315,9 +315,9 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		// Op 1 commits on shardB at t=10s (skewed ahead of shardA!) before Op 2 starts.
 		// Op 2 replays Op 0 on shardA, followed by Op 3 committing on shardA at t=0.5s (still within shardA's TTL!).
 		ops := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{Key: opt.Some("kskew"), TTLSeconds: opt.Some[int64](1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{Key: opt.Some("kskew"), TTLSeconds: opt.Some[int64](1)}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 			{Worker: 1, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Response: &history.Response{}},
-			{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{Key: opt.Some("kskew"), TTLSeconds: opt.Some[int64](1)}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{Key: opt.Some("kskew"), TTLSeconds: opt.Some[int64](1)}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{ChangedCount: 1}}}},
 			{Worker: 0, Invoked: 5, Ended: 6, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-0"), Body: history.ExecuteTxRequest{}}, Response: &history.Response{}},
 		}
 		shardOf := map[logentry.LSN]ids.ShardID{10: shardA, 11: shardB, 12: shardA}
@@ -377,7 +377,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				probe.Response = &history.Response{Replayed: true}
 			}
 			ops := []history.Op{
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kr")}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kr")}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 				probe,
 			}
 			commits := map[int][]logentry.LSN{0: {10}}
@@ -421,7 +421,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		opsCut := []history.Op{
 			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Cut: true, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("krcut"), Steps: []history.Step{workload.MarkerStep(1)}}}},
 			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}},
-			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 		}
 		cCut := makeSyntheticChecker(opsCut, map[int][]logentry.LSN{}, nil, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
 		if err := cCut.readRequests(); err != nil {
@@ -463,7 +463,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		// Fresh-marker Epoch-2 op arriving before Epoch-1 expires (e.g. backward
 		// clock jump) legitimately receives IDEMPOTENCY_KEY_REUSED with zero violations.
 		opsBack := []history.Op{
-			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kback"), TTLSeconds: opt.Some[int64](1), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kback"), TTLSeconds: opt.Some[int64](1), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Fail, Reason: reasons.IdempotencyKeyReused.Reason(), Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kback"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Steps: []history.Step{workload.MarkerStep(2)}}}},
 			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{workload.MarkerStep(3)}}}, Response: &history.Response{}},
 		}

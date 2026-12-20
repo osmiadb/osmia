@@ -1342,8 +1342,8 @@ func (c *cowMultiFuzzCluster) execShared(tb testing.TB, steps ...Step) error {
 		tb.Fatalf("shared ExecuteTx %q step counts %d != %d", steps[0].SQL, len(mRes), len(rRes))
 	}
 	for i := range mRes {
-		if mRes[i].Count != rRes[i].Count {
-			tb.Fatalf("shared ExecuteTx %q step %d count %d != %d", steps[i].SQL, i, mRes[i].Count, rRes[i].Count)
+		if mRes[i].MatchedCount != rRes[i].MatchedCount || mRes[i].ChangedCount != rRes[i].ChangedCount {
+			tb.Fatalf("shared ExecuteTx %q step %d counts (matched=%v changed=%v) != (matched=%v changed=%v)", steps[i].SQL, i, mRes[i].MatchedCount, mRes[i].ChangedCount, rRes[i].MatchedCount, rRes[i].ChangedCount)
 		}
 	}
 	return nil
@@ -1375,8 +1375,8 @@ func (c *cowMultiFuzzCluster) execTenant(tb testing.TB, tnStr string, steps ...S
 		tb.Fatalf("tenant(%s) ExecuteTx %q step counts %d != %d", tnStr, steps[0].SQL, len(mRes), len(rRes))
 	}
 	for i := range mRes {
-		if mRes[i].Count != rRes[i].Count {
-			tb.Fatalf("tenant(%s) ExecuteTx %q step %d count %d != %d", tnStr, steps[i].SQL, i, mRes[i].Count, rRes[i].Count)
+		if mRes[i].MatchedCount != rRes[i].MatchedCount || mRes[i].ChangedCount != rRes[i].ChangedCount {
+			tb.Fatalf("tenant(%s) ExecuteTx %q step %d counts (matched=%v changed=%v) != (matched=%v changed=%v)", tnStr, steps[i].SQL, i, mRes[i].MatchedCount, mRes[i].ChangedCount, rRes[i].MatchedCount, rRes[i].ChangedCount)
 		}
 	}
 	return nil

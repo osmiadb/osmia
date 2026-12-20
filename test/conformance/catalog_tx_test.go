@@ -111,9 +111,9 @@ func TestADryRunOfABatchCommitsNothing(t *testing.T) {
 
 			asserted := &osmiav1.ExecuteTxRequest{DryRun: true, Steps: []*osmiav1.SqlStep{
 				sqlStep("INSERT INTO t (id) VALUES (4)"),
-				{Sql: "SELECT id FROM t", Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 1}}},
+				{Sql: "SELECT id FROM t", Assert: matchedEq(1)},
 			}}
-			checkFailure(t, "a dry run with an assert that fails", cl.executeTx(t, asserted), failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1"}})
+			checkFailure(t, "a dry run with an assert that fails", cl.executeTx(t, asserted), failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1", "matchedCount": "2"}})
 
 			wantIDs(t, "after the dry runs that failed", cl, 1)
 

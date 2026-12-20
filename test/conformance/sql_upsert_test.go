@@ -130,8 +130,8 @@ func TestAnUpsertFindsTheRowOfAUniqueConstraint(t *testing.T) {
 			cl.fails(t, wantUniqueViolation("public.users", "_pkey"), sqlStep("INSERT INTO users (id, email, name, logins) VALUES (1, 'c', 'C', 1) ON CONFLICT (email) DO NOTHING"))
 			cl.fails(t, wantUniqueViolation("public.users", "_email_key"), sqlStep("INSERT INTO users (email, name, logins) VALUES ('a', 'A', 1) ON CONFLICT (email) DO UPDATE SET email = 'b'"))
 			r := cl.batch(t, sqlStep("INSERT INTO users (id, email, name, logins) VALUES (1, 'c', 'C', 1), (100, 'b', 'B', 1) ON CONFLICT DO NOTHING"))
-			if r[0].GetCount() != 0 {
-				t.Errorf("DO NOTHING of rows that conflict on the primary key and on email has the count %d, want 0", r[0].GetCount())
+			if r[0].GetMatchedCount() != 0 || r[0].GetChangedCount() != 0 {
+				t.Errorf("DO NOTHING of rows that conflict on the primary key and on email has counts (matched=%d changed=%d), want (0, 0)", r[0].GetMatchedCount(), r[0].GetChangedCount())
 			}
 			cl.checkBoth(t, "SELECT email, name, logins FROM users", nil, nameColumns, want, false)
 			checkResult(t, "the login of a after the failures", cl.batch(t, sqlStep(login, stringValue("a"), stringValue("A3")))[0], columns, []*osmiav1.Row{user(1, "A3", 3)}, true)

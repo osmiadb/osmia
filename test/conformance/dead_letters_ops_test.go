@@ -56,7 +56,7 @@ func counted(t *testing.T, what string, results []*osmiav1.StepResult, want ...u
 	t.Helper()
 	got := make([]uint64, len(results))
 	for i, r := range results {
-		got[i] = r.GetCount()
+		got[i] = r.GetChangedCount()
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("%s has the counts %v, want %v", what, got, want)
@@ -214,11 +214,11 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 		termInOrder(t, g, advance, deliverByType(t, g.consume(t, "w"), 2), "x", "y")
 
 		assertFailed := failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED"}
-		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w)", Assert: countEq(3)})
-		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w) WHERE type = 'x'", Assert: countMin(2)})
+		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w)", Assert: matchedEq(3)})
+		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w) WHERE type = 'x'", Assert: matchedMin(2)})
 		results := cl.batch(t,
-			&osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w) WHERE type = 'x'", Assert: countEq(1)},
-			&osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w)", Assert: countMax(1)},
+			&osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w) WHERE type = 'x'", Assert: matchedEq(1)},
+			&osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w)", Assert: matchedMax(1)},
 		)
 		counted(t, "the statements with assert", results, 1, 1)
 		cl.checkTx(t, "", "SELECT type FROM dead_letters(w)", typeColumn, nil, true)
@@ -440,7 +440,7 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 
 			var moved []uint64
 			for {
-				n := cl.emitIn(t, "", sqlStep("REDRIVE FROM dead_letters(w) LIMIT 300"))[0].GetCount()
+				n := cl.emitIn(t, "", sqlStep("REDRIVE FROM dead_letters(w) LIMIT 300"))[0].GetChangedCount()
 				moved = append(moved, n)
 				if n == 0 || len(moved) > 10 {
 					break

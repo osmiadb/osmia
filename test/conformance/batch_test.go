@@ -81,8 +81,8 @@ func checkSelect(t *testing.T, what string, got outcome, res *osmiav1.ExecuteTxR
 		t.Fatalf("%s = %v, want one result", what, got)
 	}
 	r := res.GetResults()[0]
-	if r.GetCount() != uint64(len(accountsRows)) {
-		t.Errorf("%s has the count %d, want %d", what, r.GetCount(), len(accountsRows))
+	if r.GetMatchedCount() != uint64(len(accountsRows)) {
+		t.Errorf("%s has matched_count %d, want %d", what, r.GetMatchedCount(), len(accountsRows))
 	}
 	checkRows(t, what, r.GetRows().GetColumns(), r.GetRows().GetRows(), accountsRows)
 }
@@ -124,12 +124,12 @@ func TestBatchesAndQueriesReadTheCommittedRows(t *testing.T) {
 			if got.code != 0 || len(res.GetResults()) != 2 {
 				t.Fatalf("ExecuteTx = %v, want two results", got)
 			}
-			if r := res.GetResults()[0]; !proto.Equal(r, &osmiav1.StepResult{Count: 2}) {
-				t.Errorf("the result of INSERT is %v, want the count 2 and no rows", r)
+			if r := res.GetResults()[0]; !proto.Equal(r, &osmiav1.StepResult{ChangedCount: 2}) {
+				t.Errorf("the result of INSERT is %v, want changed_count 2 and no rows", r)
 			}
 			r := res.GetResults()[1]
-			if r.GetCount() != 2 {
-				t.Errorf("the result of SELECT has the count %d, want 2", r.GetCount())
+			if r.GetMatchedCount() != 2 {
+				t.Errorf("the result of SELECT has matched_count %d, want 2", r.GetMatchedCount())
 			}
 			checkRows(t, "the SELECT after the INSERT in the batch", r.GetRows().GetColumns(), r.GetRows().GetRows(), accountsRows)
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -50,7 +51,7 @@ func TestASnapshotStaysInTheMemoryOfTheLeader(t *testing.T) {
 	if err := l.Query(t.Context(), tenant.Key{}, "SELECT * FROM t", nil, q); err != nil {
 		t.Fatalf("Query: %v", err)
 	}
-	q.Count = uint64(len(q.Rows))
+	q.MatchedCount = opt.Some(uint64(len(q.Rows)))
 	checkRows(t, "the query", q.Result, want)
 	unchanged("after the query")
 }

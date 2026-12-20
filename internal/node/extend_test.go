@@ -342,8 +342,8 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		}
 		for i, want := range []uint64{1, 0} {
 			res, err := executeTx(n.leader, t.Context(), tn, []queryprocessor.Step{{SQL: "CANCEL ON jobs NAMED 'n'"}}, nil, nil)
-			if err != nil || len(res) != 1 || res[0].Count != want {
-				t.Errorf("CANCEL ON the queue NAMED 'n' %d = %+v, %v, want the count %d", i+1, res, err, want)
+			if err != nil || len(res) != 1 || res[0].MatchedCount != opt.Some(want) || res[0].ChangedCount != opt.Some(want) {
+				t.Errorf("CANCEL ON the queue NAMED 'n' %d = %+v, %v, want matched_count=%d changed_count=%d", i+1, res, err, want, want)
 			}
 		}
 		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: named}, 0); !hasReasonOf(err, reasons.ReceiptInvalid) {

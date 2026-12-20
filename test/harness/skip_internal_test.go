@@ -63,7 +63,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 						t.Errorf("seed %d: the Transaction has no statement with ON ROW ERROR SKIP in CommitTx.steps", seed)
 					}
 					modes[workload.SkipMixCommitSteps]++
-				case op.Rollback || op.Steps[0].Assert != nil:
+				case op.Rollback || op.Steps[0].Assert.IsSome():
 					modes[workload.SkipMixAborted]++
 				case op.Key != "" && slices.ContainsFunc(w.Ops[i+1:], func(o workload.TxOp) bool { return o.Key == op.Key }):
 					modes[workload.SkipMixKeyed]++
@@ -134,7 +134,7 @@ func TestSQLSkipStatementsAreATableAnEventAndADeadLetter(t *testing.T) {
 func skipAnswer(steps []history.Step, errs bool) []history.StepResult {
 	res := make([]history.StepResult, len(steps))
 	for j, st := range steps {
-		res[j].Count = 1
+		res[j].ChangedCount = 1
 		if check.SkipKindOf(st.SQL) == check.SkipNone {
 			continue
 		}

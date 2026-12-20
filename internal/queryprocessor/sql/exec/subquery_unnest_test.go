@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -149,12 +150,12 @@ func TestStandaloneUnnestExec(t *testing.T) {
 	// Batch INSERT ... SELECT ... FROM unnest(?) AS u(id, s, n) with omitted types (empty then non-empty).
 	const insertSQL = "INSERT INTO t (id, s, n) SELECT u.id, u.s, u.n FROM unnest($p1) AS u(id, s, n)"
 	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, empty, false), bind.Values(empty...), &pageTestLeader{}, new(LastInserts))
-	if err != nil || res.Count != 0 {
-		t.Fatalf("empty batch insert = (count=%d, err=%v), want 0", res.Count, err)
+	if err != nil || res.ChangedCount != opt.Some[uint64](0) {
+		t.Fatalf("empty batch insert = (changed=%v, err=%v), want 0", res.ChangedCount, err)
 	}
 	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, p2, false), bind.Values(p2...), &pageTestLeader{}, new(LastInserts))
-	if err != nil || res.Count != 3 {
-		t.Fatalf("non-empty batch insert = (count=%d, err=%v), want 3", res.Count, err)
+	if err != nil || res.ChangedCount != opt.Some[uint64](3) {
+		t.Fatalf("non-empty batch insert = (changed=%v, err=%v), want 3", res.ChangedCount, err)
 	}
 	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT id, s, n FROM t ORDER BY id", nil, false), nil, &pageTestLeader{}, new(LastInserts))
 	if err != nil || len(res.Rows) != 3 || res.Rows[1][0].AsInt64() != 2 || !res.Rows[1][1].IsNull() {

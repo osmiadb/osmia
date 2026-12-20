@@ -2067,8 +2067,8 @@ func (cc *Checker) checkDLQCounts(env Env) {
 		if !ok || d.step >= len(got) {
 			continue
 		}
-		if n := got[d.step].Count; n != uint64(d.moved) {
-			env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of the %s of the Consumer %s of operation %d %s takes %d events from the DLQ, and the statement returned the count %d", d.lsn, d.what, cc.consumerName(d.group.consumer), env.History.Ops[i].ID, describeGroupTenant(d.group), d.moved, n)
+		if n := got[d.step].ChangedCount; n != uint64(d.moved) {
+			env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of the %s of the Consumer %s of operation %d %s takes %d events from the DLQ, and the statement returned changed_count %d", d.lsn, d.what, cc.consumerName(d.group.consumer), env.History.Ops[i].ID, describeGroupTenant(d.group), d.moved, n)
 		}
 	}
 }

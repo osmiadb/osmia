@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -146,8 +147,8 @@ func TestOnRowErrorSkipWritesTheRowsThatPass(t *testing.T) {
 		step("SELECT last_insert_value(t.id) AS id, last_insert_value(t.seq) AS seq"),
 	)
 	got := res[0]
-	if got.Count != 2 || !slices.Equal(got.ReturnedRowIndices, []uint32{0, 6}) {
-		t.Errorf("count %d, returned rows %v, want 2 and [0 6]", got.Count, got.ReturnedRowIndices)
+	if got.ChangedCount != opt.Some[uint64](2) || !slices.Equal(got.ReturnedRowIndices, []uint32{0, 6}) {
+		t.Errorf("changed_count %v, returned rows %v, want 2 and [0 6]", got.ChangedCount, got.ReturnedRowIndices)
 	}
 	wantRows(t, "RETURNING", got, [][]types.Value{{i64(1), i64(2)}, {i64(6), i64(7)}})
 	want := []string{"1:CHECK_VIOLATION", "2:UNIQUE_VIOLATION", "3:UNIQUE_VIOLATION", "4:INVALID_VALUE", "5:REFERENCE_VIOLATION", "7:UNIQUE_VIOLATION"}
@@ -175,8 +176,8 @@ func TestOnRowErrorSkipWritesTheRowsThatPass(t *testing.T) {
 		})),
 		step("SELECT last_insert_value(t.id) AS id"),
 	)
-	if res[1].Count != 0 || len(res[1].Rows) != 0 || len(res[1].ReturnedRowIndices) != 0 || len(res[1].RowErrors) != 2 {
-		t.Errorf("a statement whose rows all fail: count %d, %d rows, returned rows %v, %d RowErrors, want 0, 0, [], 2", res[1].Count, len(res[1].Rows), res[1].ReturnedRowIndices, len(res[1].RowErrors))
+	if res[1].ChangedCount != opt.Some[uint64](0) || len(res[1].Rows) != 0 || len(res[1].ReturnedRowIndices) != 0 || len(res[1].RowErrors) != 2 {
+		t.Errorf("a statement whose rows all fail: changed_count %v, %d rows, returned rows %v, %d RowErrors, want 0, 0, [], 2", res[1].ChangedCount, len(res[1].Rows), res[1].ReturnedRowIndices, len(res[1].RowErrors))
 	}
 	wantRows(t, "last_insert_value() after no row", res[2], [][]types.Value{{i64(50)}})
 }
@@ -226,11 +227,11 @@ func TestOnRowErrorSkipChecksTheLinksOfEachRowInOrder(t *testing.T) {
 	batch(t, l, step("INSERT INTO s (id) VALUES (10)"), step("INSERT INTO s2 (id) VALUES (10)"))
 	const rows = " (id, parent) VALUES (1, 10), (2, 1), (3, 3), (4, 5), (5, 1)"
 	res := batch(t, l, step("INSERT INTO s"+rows+" ON ROW ERROR SKIP"))[0]
-	if res.Count != 4 || !slices.Equal(rowErrorsOf(res), []string{"3:REFERENCE_VIOLATION"}) {
-		t.Errorf("count %d, RowErrors %v, want 4 and [3:REFERENCE_VIOLATION]", res.Count, rowErrorsOf(res))
+	if res.ChangedCount != opt.Some[uint64](4) || !slices.Equal(rowErrorsOf(res), []string{"3:REFERENCE_VIOLATION"}) {
+		t.Errorf("changed_count %v, RowErrors %v, want 4 and [3:REFERENCE_VIOLATION]", res.ChangedCount, rowErrorsOf(res))
 	}
-	if res := batch(t, l, step("INSERT INTO s2"+rows))[0]; res.Count != 5 {
-		t.Errorf("without ON ROW ERROR SKIP: count %d, want 5", res.Count)
+	if res := batch(t, l, step("INSERT INTO s2"+rows))[0]; res.ChangedCount != opt.Some[uint64](5) {
+		t.Errorf("without ON ROW ERROR SKIP: changed_count %v, want 5", res.ChangedCount)
 	}
 }
 
@@ -284,8 +285,8 @@ func TestOnRowErrorSkipWithOnConflict(t *testing.T) {
 		{"INSERT INTO u (id, code, v) VALUES (1, 'a', 0) ON CONFLICT (id) DO UPDATE SET code = 'b' ON ROW ERROR SKIP RETURNING id", 0, []uint32{}, []string{"0:UNIQUE_VIOLATION"}},
 	} {
 		res := batch(t, l, step(c.sql))[0]
-		if res.Count != c.count || !slices.Equal(res.ReturnedRowIndices, c.returned) || !slices.Equal(rowErrorsOf(res), c.errs) {
-			t.Errorf("%s: count %d, returned rows %v, RowErrors %v, want %d, %v, %v", c.sql, res.Count, res.ReturnedRowIndices, rowErrorsOf(res), c.count, c.returned, c.errs)
+		if res.ChangedCount != opt.Some(c.count) || !slices.Equal(res.ReturnedRowIndices, c.returned) || !slices.Equal(rowErrorsOf(res), c.errs) {
+			t.Errorf("%s: changed_count %v, returned rows %v, RowErrors %v, want %d, %v, %v", c.sql, res.ChangedCount, res.ReturnedRowIndices, rowErrorsOf(res), c.count, c.returned, c.errs)
 		}
 	}
 	wantRows(t, "the table", query(t, l, "SELECT id, code, v FROM u ORDER BY id"), [][]types.Value{
@@ -342,8 +343,8 @@ func TestOnRowErrorSkipAgreesWithOneRowAtATime(t *testing.T) {
 			}
 			wantReturned = append(wantReturned, uint32(i))
 		}
-		if got := rowErrorsOf(res); !slices.Equal(got, wantErrs) || !slices.Equal(res.ReturnedRowIndices, wantReturned) || res.Count != uint64(len(wantReturned)) {
-			t.Errorf("seed %d: RowErrors %v, returned rows %v, count %d, want %v, %v, %d", seed, got, res.ReturnedRowIndices, res.Count, wantErrs, wantReturned, len(wantReturned))
+		if got := rowErrorsOf(res); !slices.Equal(got, wantErrs) || !slices.Equal(res.ReturnedRowIndices, wantReturned) || res.ChangedCount != opt.Some(uint64(len(wantReturned))) {
+			t.Errorf("seed %d: RowErrors %v, returned rows %v, changed_count %v, want %v, %v, %d", seed, got, res.ReturnedRowIndices, res.ChangedCount, wantErrs, wantReturned, len(wantReturned))
 		}
 		in := " WHERE id > " + strconv.FormatInt(base, 10) + " AND id < " + strconv.FormatInt(base+100, 10) + " ORDER BY id"
 		a, b := query(t, l, "SELECT id, code, v, parent FROM oa"+in), query(t, l, "SELECT id, code, v, parent FROM ob"+in)

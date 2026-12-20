@@ -73,7 +73,7 @@ func TestTheTransactionsInProgressHaveALimit(t *testing.T) {
 			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM t"}); got.code != connect.CodeResourceExhausted || got.reason != "SERVER_BUSY" || !maps.Equal(got.metadata, busy) {
 				t.Errorf("Query with %d batches in progress = %v, want RESOURCE_EXHAUSTED with SERVER_BUSY and limit=transactions_in_progress", maxInProgress, got)
 			}
-			refused := &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (-1)", Assert: countEq(2)}}}
+			refused := &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (-1)", Assert: changedEq(2)}}}
 			if got := cl.executeTx(t, refused); got.code != connect.CodeResourceExhausted || got.reason != "SERVER_BUSY" || !maps.Equal(got.metadata, busy) {
 				t.Errorf("ExecuteTx with %d batches in progress = %v, want RESOURCE_EXHAUSTED with SERVER_BUSY and limit=transactions_in_progress", maxInProgress, got)
 			}

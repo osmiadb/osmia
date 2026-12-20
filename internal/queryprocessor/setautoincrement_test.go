@@ -60,7 +60,7 @@ func TestSetAutoIncrementRaisesTheCounterAtTheCommit(t *testing.T) {
 		step("SET AUTO_INCREMENT ON counted (id) = 0"),
 		step("INSERT INTO counted (name) VALUES ('b') RETURNING id"),
 	)
-	if res[0].Count != 0 || res[0].Rows != nil || res[0].Columns != nil {
+	if res[0].MatchedCount.IsSome() || res[0].ChangedCount.IsSome() || res[0].Rows != nil || res[0].Columns != nil {
 		t.Errorf("the result of SET AUTO_INCREMENT is %+v, want none", res[0])
 	}
 	wantRows(t, "the INSERT after the raise", res[1], [][]types.Value{{i64(101)}})

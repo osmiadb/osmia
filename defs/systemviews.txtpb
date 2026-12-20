@@ -454,7 +454,8 @@ views {
   columns { name: "total_time_us" type: "UINT64" description: "The total time of the runs (microseconds)" }
   columns { name: "max_time_us" type: "UINT64" description: "The longest time of a run (microseconds)" }
   columns { name: "max_time_trace_id" type: "STRING" description: "The trace ID of the run that took the longest" }
-  columns { name: "total_count" type: "UINT64" description: "The total of the counts of the statements" }
+  columns { name: "total_matched_count" type: "UINT64" description: "The total of the matched counts of the statements" }
+  columns { name: "total_changed_count" type: "UINT64" description: "The total of the changed counts of the statements" }
   columns { name: "max_value_bytes" type: "UINT64" description: "The size of the largest value that an expression computed in one run, in bytes" }
   columns { name: "max_memory_bytes" type: "UINT64" description: "The largest working memory that the statement used in one run, in bytes" }
 }
@@ -561,3 +562,4 @@ retired: "streams.cron_next_at"
 retired: "streams.cron_blocked_reason"
 retired: "streams.cron_last_scheduled_at"
 retired: "streams.cron_skipped_count"
+retired: "statement_stats.total_count"

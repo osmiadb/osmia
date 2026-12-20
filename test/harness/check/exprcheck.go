@@ -39,11 +39,27 @@ func (c *TxChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.L
 		if err != nil {
 			break
 		}
-		if a := op.Request.Steps()[j].Assert; a != nil {
-			if n, ok := modelCount(res, rows); !ok {
+		if a, hasAssert := op.Request.Steps()[j].Assert.Get(); hasAssert {
+			m, ch, ok := modelCount(res, rows)
+			if !ok {
 				b.fails |= sqlmodel.FailAssert
-			} else if !a.Holds(n) {
-				return b.fails | sqlmodel.FailAssert, nil
+			} else {
+				if mb, hasM := a.Matched.Get(); hasM {
+					mv, present := m.Get()
+					if !present {
+						b.fails |= sqlmodel.FailAssert
+					} else if !mb.Holds(mv) {
+						return b.fails | sqlmodel.FailAssert, nil
+					}
+				}
+				if cb, hasC := a.Changed.Get(); hasC {
+					cv, present := ch.Get()
+					if !present {
+						b.fails |= sqlmodel.FailAssert
+					} else if !cb.Holds(cv) {
+						return b.fails | sqlmodel.FailAssert, nil
+					}
+				}
 			}
 		}
 	}

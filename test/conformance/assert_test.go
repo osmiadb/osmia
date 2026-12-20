@@ -12,16 +12,28 @@ import (
 // statement of a batch.
 
 // The conditions of assert.
-func countEq(n uint64) *osmiav1.Assertion {
-	return &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: n}}
+func matchedEq(n uint64) *osmiav1.Assertion {
+	return &osmiav1.Assertion{Matched: &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_EQ, Target: &osmiav1.CountBound_Count{Count: n}}}
 }
 
-func countMin(n uint64) *osmiav1.Assertion {
-	return &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountMin{CountMin: n}}
+func matchedMin(n uint64) *osmiav1.Assertion {
+	return &osmiav1.Assertion{Matched: &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_MIN, Target: &osmiav1.CountBound_Count{Count: n}}}
 }
 
-func countMax(n uint64) *osmiav1.Assertion {
-	return &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountMax{CountMax: n}}
+func matchedMax(n uint64) *osmiav1.Assertion {
+	return &osmiav1.Assertion{Matched: &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_MAX, Target: &osmiav1.CountBound_Count{Count: n}}}
+}
+
+func changedEq(n uint64) *osmiav1.Assertion {
+	return &osmiav1.Assertion{Changed: &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_EQ, Target: &osmiav1.CountBound_Count{Count: n}}}
+}
+
+func changedMin(n uint64) *osmiav1.Assertion {
+	return &osmiav1.Assertion{Changed: &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_MIN, Target: &osmiav1.CountBound_Count{Count: n}}}
+}
+
+func changedMax(n uint64) *osmiav1.Assertion {
+	return &osmiav1.Assertion{Changed: &osmiav1.CountBound{Op: osmiav1.BoundOp_BOUND_OP_MAX, Target: &osmiav1.CountBound_Count{Count: n}}}
 }
 
 // Each condition of assert holds at its number and on its side of it, and
@@ -50,9 +62,9 @@ func TestAssertChecksTheCountOfItsStatement(t *testing.T) {
 			// The table is empty. The SELECT before the INSERT counts no
 			// row, and the SELECT after it counts one.
 			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
-				selectAll(countEq(0)), selectAll(countMax(0)),
-				insert(1, countEq(1)),
-				selectAll(countEq(1)), selectAll(countMin(1)), selectAll(countMax(1)), selectAll(countMin(0)), selectAll(countMax(2)),
+				selectAll(matchedEq(0)), selectAll(matchedMax(0)),
+				insert(1, changedEq(1)),
+				selectAll(matchedEq(1)), selectAll(matchedMin(1)), selectAll(matchedMax(1)), selectAll(matchedMin(0)), selectAll(matchedMax(2)),
 			}})
 			if got.code != 0 || len(res.GetResults()) != 8 {
 				t.Fatalf("ExecuteTx with conditions that hold = %v, want 8 results", got)
@@ -62,11 +74,18 @@ func TestAssertChecksTheCountOfItsStatement(t *testing.T) {
 			for _, f := range []struct {
 				step int
 				a    *osmiav1.Assertion
-			}{{0, countEq(2)}, {0, countMax(0)}, {1, countEq(0)}, {1, countMax(1)}, {2, countMin(3)}} {
+				meta map[string]string
+			}{
+				{0, changedEq(2), map[string]string{"stepIndex": "0", "changedCount": "1"}},
+				{0, changedMax(0), map[string]string{"stepIndex": "0", "changedCount": "1"}},
+				{1, matchedEq(0), map[string]string{"stepIndex": "1", "matchedCount": "2"}},
+				{1, matchedMax(1), map[string]string{"stepIndex": "1", "matchedCount": "2"}},
+				{2, matchedMin(3), map[string]string{"stepIndex": "2", "matchedCount": "2"}},
+			} {
 				steps := []*osmiav1.SqlStep{insert(10, nil), selectAll(nil), selectAll(nil)}
 				steps[f.step].Assert = f.a
 				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: steps})
-				wantError(t, fmt.Sprintf("ExecuteTx with %v on the statement %d", f.a, f.step), got, connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": fmt.Sprint(f.step)})
+				wantError(t, fmt.Sprintf("ExecuteTx with %v on the statement %d", f.a, f.step), got, connect.CodeFailedPrecondition, "ASSERTION_FAILED", f.meta)
 			}
 			got, rows := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts"})
 			if got.code != 0 || len(rows.GetRows()) != 1 {
@@ -94,10 +113,10 @@ func TestAssertOnAStatementWithNoCountIsAnInvalidRequest(t *testing.T) {
 				name  string
 				steps []*osmiav1.SqlStep
 			}{
-				{true, "count_eq 0 on CREATE TABLE", []*osmiav1.SqlStep{{Sql: createAccounts, Assert: countEq(0)}}},
-				{true, "count_max 0 on CREATE TABLE", []*osmiav1.SqlStep{{Sql: "CREATE TABLE others (id INT64, PRIMARY KEY (id))"}, {Sql: createAccounts, Assert: countMax(0)}}},
+				{true, "matched_eq 0 on CREATE TABLE", []*osmiav1.SqlStep{{Sql: createAccounts, Assert: matchedEq(0)}}},
+				{true, "matched_max 0 on CREATE TABLE", []*osmiav1.SqlStep{{Sql: "CREATE TABLE others (id INT64, PRIMARY KEY (id))"}, {Sql: createAccounts, Assert: matchedMax(0)}}},
 				{true, "assert with no condition", []*osmiav1.SqlStep{{Sql: "CREATE TABLE others (id INT64, PRIMARY KEY (id))"}, {Sql: createAccounts, Assert: &osmiav1.Assertion{}}}},
-				{false, "count_eq 0 on TRUNCATE TABLE", []*osmiav1.SqlStep{{Sql: "INSERT INTO temp_t (id) VALUES (1)"}, {Sql: "TRUNCATE TABLE temp_t", Assert: countEq(0)}}},
+				{false, "matched_eq 0 on TRUNCATE TABLE", []*osmiav1.SqlStep{{Sql: "INSERT INTO temp_t (id) VALUES (1)"}, {Sql: "TRUNCATE TABLE temp_t", Assert: matchedEq(0)}}},
 			} {
 				var got outcome
 				if tc.ddl {
@@ -136,15 +155,15 @@ func TestAssertOnAStatementThatFailsGivesTheErrorOfTheStatement(t *testing.T) {
 			const extraInsert = "INSERT INTO accounts (id, owner, active) VALUES (2, '" + markerSQLLiteral + "', NULL)"
 			cl.batch(t, sqlStep(insert))
 			const createOthers = "CREATE TABLE others (id INT64, PRIMARY KEY (id))"
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.accounts"}},
+			cl.execDDLFails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{"stepIndex": "1"}},
 				sqlStep(createOthers),
-				&osmiav1.SqlStep{Sql: createAccounts, Assert: countEq(0)})
+				&osmiav1.SqlStep{Sql: createAccounts, Assert: matchedEq(0)})
 			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.accounts", "constraint": "_pkey"}},
 				sqlStep(extraInsert),
-				&osmiav1.SqlStep{Sql: insert, Assert: countEq(1)})
+				&osmiav1.SqlStep{Sql: insert, Assert: changedEq(1)})
 			cl.fails(t, missingTable("gone"),
 				sqlStep(extraInsert),
-				&osmiav1.SqlStep{Sql: "SELECT * FROM gone", Assert: countMax(0)})
+				&osmiav1.SqlStep{Sql: "SELECT * FROM gone", Assert: matchedMax(0)})
 			got, rows := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts"})
 			if got.code != 0 || len(rows.GetRows()) != 1 {
 				t.Errorf("Query of accounts after the failed batches = %v with %d rows, want the one row of the first batch", got, len(rows.GetRows()))

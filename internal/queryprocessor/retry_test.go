@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -130,8 +131,8 @@ func TestABatchRunsAgainFromANewSnapshotAtTheTimeOfItsStart(t *testing.T) {
 	if want := first.Taken.Add(c.took); !second.Taken.Equal(want) {
 		t.Errorf("the snapshot of the second run of A has the leader time %s, want %s, the time of the start of that run", second.Taken, want)
 	}
-	if res[0].Count != 1 {
-		t.Errorf("the UPDATE of A = %+v, want the count 1", res[0])
+	if res[0].MatchedCount != opt.Some[uint64](1) || res[0].ChangedCount != opt.Some[uint64](1) {
+		t.Errorf("the UPDATE of A = %+v, want matched_count 1 and changed_count 1", res[0])
 	}
 	if got := nOfW(t, l); !types.Equal(got, i64(11)) {
 		t.Errorf("n = %v after both batches, want 11", got)
@@ -169,8 +170,8 @@ func TestABatchThatKeepsConflictingRunsAloneWhenShortAndFailsWhenLong(t *testing
 			if c.long {
 				wantReason(t, "batch A", err, reasons.TxConflict)
 				wantRuns, wantAlone, wantN = concurrentRuns, 0, i64(10*concurrentRuns)
-			} else if err != nil || res[0].Count != 1 {
-				t.Errorf("batch A = %+v, %v, want the count 1", res, err)
+			} else if err != nil || res[0].MatchedCount != opt.Some[uint64](1) || res[0].ChangedCount != opt.Some[uint64](1) {
+				t.Errorf("batch A = %+v, %v, want matched_count 1 and changed_count 1", res, err)
 			}
 			if len(a.runs) != wantRuns || a.alone() != wantAlone || !a.runs[len(a.runs)-1].alone && wantAlone == 1 {
 				t.Errorf("A ran %+v, want %d runs, the last %d of them alone", a.runs, wantRuns, wantAlone)

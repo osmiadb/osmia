@@ -46,8 +46,8 @@ func walkTx(t *testing.T, cl *client, tenant, sql string, size uint32, params ..
 	t.Helper()
 	return walk(t, sql, func(tok string) ([]*osmiav1.Row, string, string) {
 		r := cl.batchIn(t, tenant, pageStep(sql, size, tok, params...))[0]
-		if r.GetCount() != uint64(len(r.GetRows().GetRows())) {
-			t.Errorf("the page of %s has the count %d and %d rows", sql, r.GetCount(), len(r.GetRows().GetRows()))
+		if r.GetMatchedCount() != uint64(len(r.GetRows().GetRows())) {
+			t.Errorf("the page of %s has matched_count %d and %d rows", sql, r.GetMatchedCount(), len(r.GetRows().GetRows()))
 		}
 		return r.GetRows().GetRows(), r.GetNextPageToken(), r.GetPrevPageToken()
 	})

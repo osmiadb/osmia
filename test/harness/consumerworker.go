@@ -950,7 +950,7 @@ func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if o == history.OK && len(res.Results) > 0 && res.Results[0].Count == 0 {
+		if o == history.OK && len(res.Results) > 0 && res.Results[0].ChangedCount == 0 {
 			return nil
 		}
 	}

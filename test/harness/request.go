@@ -161,24 +161,44 @@ func protoStep(st history.Step) (*osmiav1.SqlStep, error) {
 		return nil, err
 	}
 	out := &osmiav1.SqlStep{Sql: st.SQL, Params: params, PageSize: st.PageSize, PageToken: st.PageToken}
-	if a := st.Assert; a != nil {
-		switch a.Kind {
-		case history.AssertEq:
-			out.Assert = &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: a.N}}
-		case history.AssertMin:
-			out.Assert = &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountMin{CountMin: a.N}}
-		case history.AssertMax:
-			out.Assert = &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountMax{CountMax: a.N}}
-		default:
-			return nil, fmt.Errorf("an assert of a statement has the kind %q", a.Kind)
+	if a, ok := st.Assert.Get(); ok {
+		protoBound := func(b history.CountBound) (*osmiav1.CountBound, error) {
+			var op osmiav1.BoundOp
+			switch b.Op {
+			case history.AssertEq:
+				op = osmiav1.BoundOp_BOUND_OP_EQ
+			case history.AssertMin:
+				op = osmiav1.BoundOp_BOUND_OP_MIN
+			case history.AssertMax:
+				op = osmiav1.BoundOp_BOUND_OP_MAX
+			default:
+				return nil, fmt.Errorf("an assert of a statement has the bound op %q", b.Op)
+			}
+			return &osmiav1.CountBound{Op: op, Target: &osmiav1.CountBound_Count{Count: b.N}}, nil
 		}
+		pa := &osmiav1.Assertion{}
+		if mb, ok := a.Matched.Get(); ok {
+			b, err := protoBound(mb)
+			if err != nil {
+				return nil, err
+			}
+			pa.Matched = b
+		}
+		if cb, ok := a.Changed.Get(); ok {
+			b, err := protoBound(cb)
+			if err != nil {
+				return nil, err
+			}
+			pa.Changed = b
+		}
+		out.Assert = pa
 	}
 	return out, nil
 }
 
 // stepResultOf returns the result r of a statement of osmia.v1.
 func stepResultOf(r *osmiav1.StepResult) (history.StepResult, error) {
-	sr, err := resultOf(r.GetCount(), r.GetRows().GetColumns(), r.GetRows().GetRows())
+	sr, err := resultOf(r.GetMatchedCount(), r.GetChangedCount(), r.GetRows().GetColumns(), r.GetRows().GetRows())
 	if err != nil {
 		return history.StepResult{}, err
 	}
@@ -192,8 +212,8 @@ func stepResultOf(r *osmiav1.StepResult) (history.StepResult, error) {
 }
 
 // resultOf returns the result of a statement of osmia.v1.
-func resultOf(count uint64, cols []*osmiav1.Column, rows []*osmiav1.Row) (history.StepResult, error) {
-	r := history.StepResult{Count: count}
+func resultOf(matched, changed uint64, cols []*osmiav1.Column, rows []*osmiav1.Row) (history.StepResult, error) {
+	r := history.StepResult{MatchedCount: matched, ChangedCount: changed}
 	for _, c := range cols {
 		r.Columns = append(r.Columns, history.Column{Name: c.GetName(), Type: c.GetType()})
 	}

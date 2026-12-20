@@ -14,7 +14,7 @@ import (
 // of a result, with its count, its rows, and its page tokens.
 func TestStepResultOfKeepsTheRowErrors(t *testing.T) {
 	sr, err := stepResultOf(&osmiav1.StepResult{
-		Count:         1,
+		ChangedCount:  1,
 		NextPageToken: "n",
 		RowErrors: []*osmiav1.RowError{
 			{RowIndex: 0, Reason: "CHECK_VIOLATION", Message: "the row breaks c", Metadata: map[string]string{"constraint": "c"}},
@@ -32,7 +32,7 @@ func TestStepResultOfKeepsTheRowErrors(t *testing.T) {
 	same := slices.EqualFunc(sr.RowErrors, want, func(a, b history.RowError) bool {
 		return a.RowIndex == b.RowIndex && a.Reason == b.Reason && a.Message == b.Message && maps.Equal(a.Metadata, b.Metadata)
 	})
-	if sr.Count != 1 || sr.NextPageToken != "n" || !same || !slices.Equal(sr.ReturnedRowIndices, []uint32{1}) {
+	if sr.ChangedCount != 1 || sr.NextPageToken != "n" || !same || !slices.Equal(sr.ReturnedRowIndices, []uint32{1}) {
 		t.Errorf("stepResultOf = %+v, want the count, the token, the RowErrors %+v, and the returned row 1", sr, want)
 	}
 }

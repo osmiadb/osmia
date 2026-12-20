@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // omittedUpdateScript returns requests that one worker sends one after the
@@ -23,14 +24,14 @@ import (
 // same UPDATE whose assert does not pass, which fails with ASSERTION_FAILED.
 func omittedUpdateScript() ([]workload.TxOp, []history.Outcome) {
 	omit := history.OmittedValue()
-	update := func(a *history.Assert) history.Step {
+	update := func(a opt.Val[history.Assert]) history.Step {
 		return history.Step{SQL: fmt.Sprintf(workload.OptionalUpdate, "t0"), Params: []history.Value{omit, omit, omit, history.Int64Value(1), history.NullValue()}, Assert: a}
 	}
 	return []workload.TxOp{
 		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}}, Key: workload.DDLMarkerKey(1)},
 		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, workload.MarkerStep(2)}},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{update(&history.Assert{Kind: history.AssertEq, N: 1}), workload.MarkerStep(3)}},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{update(&history.Assert{Kind: history.AssertMax, N: 0}), workload.MarkerStep(4)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{update(history.MatchedBound(history.AssertEq, 1)), workload.MarkerStep(3)}},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{update(history.MatchedBound(history.AssertMax, 0)), workload.MarkerStep(4)}},
 	}, []history.Outcome{
 		history.OK, history.OK, history.OK, history.Fail,
 	}
@@ -71,27 +72,27 @@ func TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites(t *testing.T) {
 		return out
 	}
 	t.Run("count", func(t *testing.T) {
-		checkReports(t, edit(2, func(op *history.Op) { op.Response.Results[0].Count = 0 }), commits, "TX-3", "operation 2", "returned the count 0, and the state before the entry gives 1 rows")
+		checkReports(t, edit(2, func(op *history.Op) { op.Response.Results[0].MatchedCount = 0 }), commits, "TX-3", "operation 2", "returned (matched_count=0, changed_count=0), and the state before the entry gives (matched_count=1, changed_count=0)")
 	})
 	t.Run("assert", func(t *testing.T) {
 		bad := edit(2, func(op *history.Op) {
 			steps := slices.Clone(op.Request.Steps())
-			steps[0].Assert = &history.Assert{Kind: history.AssertMax, N: 0}
+			steps[0].Assert = history.MatchedBound(history.AssertMax, 0)
 			req, err := op.Request.WithSteps(steps)
 			if err != nil {
 				panic(err)
 			}
 			op.Request = &req
-			op.Response.Results[0].Count = 0
+			op.Response.Results[0].MatchedCount = 0
 		})
-		checkReports(t, bad, commits, "TX-3", "operation 2", "count on the state before the entry is 1, which does not pass its assert max 0")
+		checkReports(t, bad, commits, "TX-3", "operation 2", "matched_count on the state before the entry is 1, which does not pass its assert max 0")
 	})
 	t.Run("assertion failed", func(t *testing.T) {
 		bad := slices.Clone(ops)
 		op := bad[3]
 		req := *op.Request
 		steps := slices.Clone(req.Steps())
-		steps[0].Assert = &history.Assert{Kind: history.AssertEq, N: 1}
+		steps[0].Assert = history.MatchedBound(history.AssertEq, 1)
 		req, err := req.WithSteps(steps)
 		if err != nil {
 			panic(err)
@@ -303,9 +304,9 @@ func TestCheckTransactionsJudgesOnlyTheAnswerOfARefusedRead(t *testing.T) {
 	ok := func(op *history.Op) {
 		op.Outcome, op.Reason, op.Code, op.Error = history.OK, "", "", ""
 		op.Response = &history.Response{Results: []history.StepResult{{
-			Count:   1,
-			Columns: []history.Column{{Name: "k", Type: "INT64"}, {Name: "w", Type: "STRING"}, {Name: "b", Type: "BOOL"}, {Name: "n", Type: "INT64"}},
-			Rows:    [][]history.Value{{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}},
+			MatchedCount: 1,
+			Columns:      []history.Column{{Name: "k", Type: "INT64"}, {Name: "w", Type: "STRING"}, {Name: "b", Type: "BOOL"}, {Name: "n", Type: "INT64"}},
+			Rows:         [][]history.Value{{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}},
 		}}}
 	}
 	for _, i := range []int{2, 3} {

@@ -583,10 +583,10 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 				}
 				return processed, stopped(rpcError("", err))
 			}
-			if len(resp.GetResults()) != 1 || resp.GetResults()[0].GetCount() > n {
+			if len(resp.GetResults()) != 1 || resp.GetResults()[0].GetChangedCount() > n {
 				return processed, stopped(errors.New("the server returned a result that is not the count of one statement"))
 			}
-			got := resp.GetResults()[0].GetCount()
+			got := resp.GetResults()[0].GetChangedCount()
 			processed += got
 			remaining -= got
 			if got < n {

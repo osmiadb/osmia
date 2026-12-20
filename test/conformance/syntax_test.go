@@ -233,7 +233,7 @@ func TestAStatementOverTheNestingLimitFails(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createAccounts))
 			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: nestedInsert(1, statementMaxDepth)}}})
-			if got.code != 0 || len(res.GetResults()) != 1 || res.GetResults()[0].GetCount() != 1 {
+			if got.code != 0 || len(res.GetResults()) != 1 || res.GetResults()[0].GetChangedCount() != 1 {
 				t.Errorf("ExecuteTx of an INSERT that nests %d levels = %v, want the count 1", statementMaxDepth, got)
 			}
 

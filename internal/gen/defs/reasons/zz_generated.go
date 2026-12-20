@@ -107,6 +107,8 @@ var (
 	MetadataFenceId         = MetadataField{17} // fenceId
 	MetadataPendingCategory = MetadataField{18} // pendingCategory
 	MetadataPendingCount    = MetadataField{19} // pendingCount
+	MetadataMatchedCount    = MetadataField{20} // matchedCount
+	MetadataChangedCount    = MetadataField{21} // changedCount
 )
 
 type errorEntry struct {
@@ -146,9 +148,10 @@ var errorTable = [...]errorEntry{
 		code:   1, // CANCELLED
 	},
 	{
-		name:   "ASSERTION_FAILED",
-		reason: "ASSERTION_FAILED",
-		code:   9, // FAILED_PRECONDITION
+		name:     "ASSERTION_FAILED",
+		reason:   "ASSERTION_FAILED",
+		code:     9, // FAILED_PRECONDITION
+		metadata: []MetadataField{MetadataMatchedCount, MetadataChangedCount},
 	},
 	{
 		name:   "RECEIPT_INVALID",
@@ -571,4 +574,6 @@ var fieldTable = [...]fieldEntry{
 	{name: "fenceId"},
 	{name: "pendingCategory", values: []string{"pending", "dlq", "scheduled", "outbox"}},
 	{name: "pendingCount"},
+	{name: "matchedCount"},
+	{name: "changedCount"},
 }

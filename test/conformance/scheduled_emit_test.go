@@ -45,8 +45,8 @@ func checkVisible(t *testing.T, c combination, cl *client, sql string, columns [
 // row does not have the count want.
 func checkCount(t *testing.T, what string, r *osmiav1.StepResult, want uint64) {
 	t.Helper()
-	if r.GetCount() != want || len(r.GetRows().GetRows()) != 0 {
-		t.Errorf("%s gave %v, want the count %d and no row", what, r, want)
+	if r.GetChangedCount() != want || len(r.GetRows().GetRows()) != 0 {
+		t.Errorf("%s gave %v, want changed_count %d and no row", what, r, want)
 	}
 }
 
@@ -170,8 +170,8 @@ func TestTheValuesOfAScheduledEmit(t *testing.T) {
 				sqlStep(emit("VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT REJECT")),
 			)
 			for i, r := range results {
-				if r.GetCount() != 1 {
-					t.Errorf("the scheduled EMIT %d has the count %d, want 1", i, r.GetCount())
+				if r.GetChangedCount() != 1 {
+					t.Errorf("the scheduled EMIT %d has changed_count %d, want 1", i, r.GetChangedCount())
 				}
 			}
 			cl.checkQueryIn(t, "", "SELECT count(*) FROM scheduled_events(ev) WHERE _name IS NULL", []*osmiav1.Column{{Type: "INT64"}}, []*osmiav1.Row{values(int64Value(4))}, true)
@@ -577,8 +577,8 @@ func TestAnEmitTakesItsVisibilityAndNameFromParameters(t *testing.T) {
 				t.Errorf("the scheduled event returned %v, and the event of the past %v, want _visible_at an hour after _emitted_at, and at it", named, inPast)
 			}
 			for _, i := range []int{3, 4} {
-				if res[i].GetCount() != 0 || len(res[i].GetRows().GetRows()) != 0 {
-					t.Errorf("the EMIT %d whose name conflicts returned %v, want the count 0 and no row", i, res[i])
+				if res[i].GetChangedCount() != 0 || len(res[i].GetRows().GetRows()) != 0 {
+					t.Errorf("the EMIT %d whose name conflicts returned %v, want changed_count 0 and no row", i, res[i])
 				}
 			}
 			if plain := row(5); !isNull(plain[0]) || plain[2].GetUint64Value() == 0 {
@@ -650,17 +650,17 @@ func TestAnInteractiveTransactionCancelsItsOwnScheduledEvent(t *testing.T) {
 				}
 				first := step(sqlStep(named+"RETURNING _event_id, _receipt", stringValue("first")))
 				row := first.GetRows().GetRows()
-				if first.GetCount() != 1 || len(row) != 1 || row[0].GetValues()[1].GetStringValue() == "" {
+				if first.GetChangedCount() != 1 || len(row) != 1 || row[0].GetValues()[1].GetStringValue() == "" {
 					t.Fatalf("the first EMIT gave %v, want one event with a receipt", first)
 				}
 				ids = append(ids, row[0].GetValues()[0].GetUuidValue(), row[0].GetValues()[1].GetStringValue())
-				if ignored := step(sqlStep(named+"ON CONFLICT IGNORE RETURNING _event_id", stringValue("ignored"))); ignored.GetCount() != 0 || len(ignored.GetRows().GetRows()) != 0 {
+				if ignored := step(sqlStep(named+"ON CONFLICT IGNORE RETURNING _event_id", stringValue("ignored"))); ignored.GetChangedCount() != 0 || len(ignored.GetRows().GetRows()) != 0 {
 					t.Errorf("the EMIT of the name of the first event gave %v, want no event", ignored)
 				}
 				step(sqlStep("CANCEL ON ev RECEIPT $p1", stringValue(ids[1])))
 				again := step(sqlStep(named+"RETURNING _event_id, _receipt", stringValue("again")))
 				row = again.GetRows().GetRows()
-				if again.GetCount() != 1 || len(row) != 1 {
+				if again.GetChangedCount() != 1 || len(row) != 1 {
 					t.Fatalf("the EMIT after the CANCEL gave %v, want one event", again)
 				}
 				ids = append(ids, row[0].GetValues()[0].GetUuidValue(), row[0].GetValues()[1].GetStringValue())

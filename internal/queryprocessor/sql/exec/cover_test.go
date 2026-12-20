@@ -304,7 +304,7 @@ func sameResult(a, b Result, keyed int) bool {
 			return false
 		}
 	}
-	return a.Count == b.Count && reflect.DeepEqual(a.Columns, b.Columns) && slices.Equal(sorted(a), sorted(b))
+	return a.MatchedCount == b.MatchedCount && a.ChangedCount == b.ChangedCount && reflect.DeepEqual(a.Columns, b.Columns) && slices.Equal(sorted(a), sorted(b))
 }
 
 // A Sort over a scan through the entries of a unique constraint holds each

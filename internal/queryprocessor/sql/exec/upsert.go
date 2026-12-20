@@ -121,10 +121,9 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	if u.wrote {
 		access.Wrote(r.tx, t)
 	}
-	counts := Result{Count: u.inserted, ChangedCount: opt.Some(u.changed)}
+	counts := Result{ChangedCount: opt.Some(u.changed)}
 	if p.OnConflict.Update != nil {
 		counts = Result{
-			Count:        u.inserted + u.matched,
 			MatchedCount: opt.Some(u.matched),
 			ChangedCount: opt.Some(u.changed),
 		}

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/version"
@@ -184,7 +185,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if err != nil {
 		return nil, err
 	}
-	steps, err := toSteps(req.GetStatements(), "the catalog transaction has no statement; it has at least one")
+	steps, err := toCatalogSteps(req.GetStatements(), "the catalog transaction has no statement; it has at least one")
 	if err != nil {
 		return nil, err
 	}
@@ -319,9 +320,37 @@ func stepResults(rs []queryprocessor.Result) []*osmiav1.StepResult {
 	return out
 }
 
+// toCatalogSteps converts the statements of ExecuteCatalogTx after rejecting
+// assert and step_params up front with stepIndex, before decoding bounds or
+// binding SQL.
+func toCatalogSteps(sts []*osmiav1.SqlStep, empty dberr.ConstMsg) ([]queryprocessor.Step, error) {
+	if len(sts) == 0 {
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Const(empty))
+	}
+	steps := make([]queryprocessor.Step, len(sts))
+	for i, st := range sts {
+		where := dberr.Sprintf("the statement %d", i+1)
+		if st.GetAssert() != nil {
+			return nil, queryprocessor.AtStep(i, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s of ExecuteCatalogTx has assert; catalog statements do not support assert", where)))
+		}
+		if len(st.GetStepParams()) > 0 {
+			return nil, queryprocessor.AtStep(i, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s of ExecuteCatalogTx has step_params; catalog statements do not support step_params", where)))
+		}
+		step, err := toStep(st, where)
+		if err != nil {
+			return nil, queryprocessor.AtStep(i, err)
+		}
+		steps[i] = step
+	}
+	return steps, nil
+}
+
 // toStep returns st as the leader runs it. where names the statement in the
 // messages, such as "the statement 2".
 func toStep(st *osmiav1.SqlStep, where dberr.Msg) (queryprocessor.Step, error) {
+	if len(st.GetStepParams()) > 0 {
+		return queryprocessor.Step{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has step_params, which is not supported", where))
+	}
 	ps, err := params(st.GetParams(), where)
 	if err != nil {
 		return queryprocessor.Step{}, err
@@ -341,22 +370,49 @@ func toStep(st *osmiav1.SqlStep, where dberr.Msg) (queryprocessor.Step, error) {
 
 // assertion returns a, the assert of a statement, as the leader checks it.
 // where names the statement in the messages. A nil a has no condition. An a
-// with no condition fails with INVALID_REQUEST, as an assert has one
-// condition.
+// with neither matched nor changed, or with an invalid or unsupported bound,
+// fails with INVALID_REQUEST.
 func assertion(a *osmiav1.Assertion, where dberr.Msg) (queryprocessor.Assertion, error) {
-	switch c := a.GetCondition().(type) {
-	case *osmiav1.Assertion_CountEq:
-		return queryprocessor.Assertion{Condition: queryprocessor.CountEq, N: c.CountEq}, nil
-	case *osmiav1.Assertion_CountMin:
-		return queryprocessor.Assertion{Condition: queryprocessor.CountMin, N: c.CountMin}, nil
-	case *osmiav1.Assertion_CountMax:
-		return queryprocessor.Assertion{Condition: queryprocessor.CountMax, N: c.CountMax}, nil
-	case nil:
-		if a == nil {
-			return queryprocessor.Assertion{}, nil
-		}
+	if a == nil {
+		return queryprocessor.Assertion{}, nil
 	}
-	return queryprocessor.Assertion{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the assert of %s has no condition; set one of count_eq, count_min, and count_max", where))
+	if a.GetMatched() == nil && a.GetChanged() == nil {
+		return queryprocessor.Assertion{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the assert of %s has no condition; set at least one of matched and changed", where))
+	}
+	matched, err := countBound(a.GetMatched(), dberr.Sprintf("matched"), where)
+	if err != nil {
+		return queryprocessor.Assertion{}, err
+	}
+	changed, err := countBound(a.GetChanged(), dberr.Sprintf("changed"), where)
+	if err != nil {
+		return queryprocessor.Assertion{}, err
+	}
+	return queryprocessor.Assertion{Matched: matched, Changed: changed}, nil
+}
+
+func countBound(b *osmiav1.CountBound, axis, where dberr.Msg) (opt.Val[queryprocessor.CountBound], error) {
+	if b == nil {
+		return opt.None[queryprocessor.CountBound](), nil
+	}
+	var op queryprocessor.BoundOp
+	switch b.GetOp() {
+	case osmiav1.BoundOp_BOUND_OP_EQ:
+		op = queryprocessor.BoundEq
+	case osmiav1.BoundOp_BOUND_OP_MIN:
+		op = queryprocessor.BoundMin
+	case osmiav1.BoundOp_BOUND_OP_MAX:
+		op = queryprocessor.BoundMax
+	default:
+		return opt.None[queryprocessor.CountBound](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s bound in assert of %s has no valid op; set one of BOUND_OP_EQ, BOUND_OP_MIN, and BOUND_OP_MAX", axis, where))
+	}
+	switch t := b.GetTarget().(type) {
+	case *osmiav1.CountBound_Count:
+		return opt.Some(queryprocessor.CountBound{Op: op, N: t.Count}), nil
+	case *osmiav1.CountBound_Param, *osmiav1.CountBound_ParamLen:
+		return opt.None[queryprocessor.CountBound](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s bound in assert of %s uses param or param_len, which is not supported; use count", axis, where))
+	default:
+		return opt.None[queryprocessor.CountBound](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s bound in assert of %s has no target; set count", axis, where))
+	}
 }
 
 // responseMaxBytes is the limit of the size of a response message that is

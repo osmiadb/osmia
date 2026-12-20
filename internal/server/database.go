@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -302,7 +304,7 @@ func toSteps(sts []*osmiav1.SqlStep, empty dberr.ConstMsg) ([]queryprocessor.Ste
 	}
 	steps := make([]queryprocessor.Step, len(sts))
 	for i, st := range sts {
-		step, err := toStep(st, dberr.Sprintf("the statement %d", i+1))
+		step, err := toStepWithRefs(st, i, dberr.Sprintf("the statement %d", i+1), true)
 		if err != nil {
 			return nil, queryprocessor.AtStep(i, err)
 		}
@@ -346,27 +348,94 @@ func toCatalogSteps(sts []*osmiav1.SqlStep, empty dberr.ConstMsg) ([]queryproces
 	return steps, nil
 }
 
-// toStep returns st as the leader runs it. where names the statement in the
-// messages, such as "the statement 2".
+// toStep returns st as the leader runs it, rejecting step_params. where names
+// the statement in the messages, such as "the statement 2".
 func toStep(st *osmiav1.SqlStep, where dberr.Msg) (queryprocessor.Step, error) {
-	if len(st.GetStepParams()) > 0 {
+	return toStepWithRefs(st, 0, where, false)
+}
+
+// toStepWithRefs converts st into a queryprocessor.Step. When allowStepParams
+// is true, step_params entries are validated against st.params and stepIndex;
+// otherwise any non-empty step_params map is rejected with INVALID_REQUEST.
+func toStepWithRefs(st *osmiav1.SqlStep, stepIndex int, where dberr.Msg, allowStepParams bool) (queryprocessor.Step, error) {
+	if !allowStepParams && len(st.GetStepParams()) > 0 {
 		return queryprocessor.Step{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has step_params, which is not supported", where))
 	}
 	ps, err := params(st.GetParams(), where)
 	if err != nil {
 		return queryprocessor.Step{}, err
 	}
+	var stepParams map[string]queryprocessor.StepRef
+	if allowStepParams {
+		stepParams, err = toStepParams(st.GetStepParams(), st.GetParams(), stepIndex, where)
+		if err != nil {
+			return queryprocessor.Step{}, err
+		}
+	}
 	a, err := assertion(st.GetAssert(), where)
 	if err != nil {
 		return queryprocessor.Step{}, err
 	}
 	return queryprocessor.Step{
-		SQL:       st.GetSql(),
-		Params:    ps,
-		Assert:    a,
-		PageSize:  st.GetPageSize(),
-		PageToken: st.GetPageToken(),
+		SQL:        st.GetSql(),
+		Params:     ps,
+		StepParams: stepParams,
+		Assert:     a,
+		PageSize:   st.GetPageSize(),
+		PageToken:  st.GetPageToken(),
 	}, nil
+}
+
+// toStepParams validates raw step_params in sorted UTF-8 key order without
+// echoing untrusted wire parameter or column bytes in error messages.
+func toStepParams(raw map[string]*osmiav1.StepRef, rawParams map[string]*osmiav1.Value, stepIndex int, where dberr.Msg) (map[string]queryprocessor.StepRef, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]queryprocessor.StepRef, len(raw))
+	for idx, key := range slices.Sorted(maps.Keys(raw)) {
+		if err := types.CheckName("parameter", key); err != nil {
+			return nil, invalidParamName(key, dberr.Sprintf("the step_params entry at sorted index %d of %s", idx, where))
+		}
+		if _, dup := rawParams[key]; dup {
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) of %s also appears in params; send each parameter in one of params and step_params", idx, len(key), where))
+		}
+		ref := raw[key]
+		if ref == nil {
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) of %s has no reference", idx, len(key), where))
+		}
+		if uint64(ref.GetStep()) >= uint64(stepIndex) {
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) of %s references step %d, which is not before step %d", idx, len(key), where, ref.GetStep(), stepIndex))
+		}
+		var proj queryprocessor.StepProjection
+		switch p := ref.GetProjection().(type) {
+		case *osmiav1.StepRef_Column:
+			if p.Column == "" {
+				return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) of %s has an empty column name", idx, len(key), where))
+			}
+			proj = queryprocessor.SingleColumn(p.Column)
+		case *osmiav1.StepRef_Columns:
+			names := p.Columns.GetNames()
+			if p.Columns == nil || len(names) == 0 {
+				return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) of %s has no columns; provide at least one column name", idx, len(key), where))
+			}
+			seen := make(map[string]int, len(names))
+			for pos, name := range names {
+				if name == "" {
+					return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) of %s has an empty column name at position %d", idx, len(key), where, pos+1))
+				}
+				if prev, dup := seen[name]; dup {
+					return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) of %s repeats the column (%d bytes) at positions %d and %d", idx, len(key), where, len(name), prev+1, pos+1))
+				}
+				seen[name] = pos
+			}
+			proj = queryprocessor.RowSetColumns(names)
+		default:
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) of %s has no projection; set column or columns", idx, len(key), where))
+		}
+		out[key] = queryprocessor.StepRef{Step: int(ref.GetStep()), Projection: proj}
+	}
+	return out, nil
 }
 
 // assertion returns a, the assert of a statement, as the leader checks it.
@@ -414,12 +483,12 @@ func countBound(b *osmiav1.CountBound, axis, where dberr.Msg) (opt.Val[queryproc
 		return opt.Some(queryprocessor.CountBound{Op: op, Target: queryprocessor.FixedCount(t.Count)}), nil
 	case *osmiav1.CountBound_Param:
 		if err := types.CheckName("parameter", t.Param); err != nil {
-			return opt.None[queryprocessor.CountBound](), invalidBoundParamName(t.Param, axis, where)
+			return opt.None[queryprocessor.CountBound](), invalidParamName(t.Param, dberr.Sprintf("the %s bound in assert of %s", axis, where))
 		}
 		return opt.Some(queryprocessor.CountBound{Op: op, Target: queryprocessor.ParamCount(t.Param)}), nil
 	case *osmiav1.CountBound_ParamLen:
 		if err := types.CheckName("parameter", t.ParamLen); err != nil {
-			return opt.None[queryprocessor.CountBound](), invalidBoundParamName(t.ParamLen, axis, where)
+			return opt.None[queryprocessor.CountBound](), invalidParamName(t.ParamLen, dberr.Sprintf("the %s bound in assert of %s", axis, where))
 		}
 		return opt.Some(queryprocessor.CountBound{Op: op, Target: queryprocessor.ParamLenCount(t.ParamLen)}), nil
 	default:
@@ -427,28 +496,28 @@ func countBound(b *osmiav1.CountBound, axis, where dberr.Msg) (opt.Val[queryproc
 	}
 }
 
-// invalidBoundParamName returns an INVALID_VALUE error describing why name
-// failed types.CheckName using only its length and byte position, never
-// echoing bytes from the wire string.
-func invalidBoundParamName(name string, axis, where dberr.Msg) error {
+// invalidParamName returns an INVALID_VALUE error describing why name failed
+// types.CheckName using only its length and byte position, never echoing bytes
+// from the wire string.
+func invalidParamName(name string, subject dberr.Msg) error {
 	if name == "" {
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has an empty parameter name", axis, where))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s has an empty parameter name", subject))
 	}
 	if len(name) > types.NameMaxBytes {
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has a parameter name of %d bytes, more than the limit of %d bytes of a name", axis, where, len(name), types.NameMaxBytes))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s has a parameter name of %d bytes, more than the limit of %d bytes of a name", subject, len(name), types.NameMaxBytes))
 	}
 	for i := range len(name) {
 		switch c := name[i]; {
 		case 'a' <= c && c <= 'z', c == '_', '0' <= c && c <= '9' && i > 0:
 		case '0' <= c && c <= '9':
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has a parameter name of %d bytes that begins with a digit at position %d; a name begins with a lowercase letter or _", axis, where, len(name), i))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s has a parameter name of %d bytes that begins with a digit at position %d; a name begins with a lowercase letter or _", subject, len(name), i))
 		case 'A' <= c && c <= 'Z':
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has a parameter name of %d bytes with an uppercase letter at position %d; write the name in lowercase", axis, where, len(name), i))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s has a parameter name of %d bytes with an uppercase letter at position %d; write the name in lowercase", subject, len(name), i))
 		default:
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has a parameter name of %d bytes with an invalid byte at position %d; a name has only lowercase letters, digits, and _", axis, where, len(name), i))
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s has a parameter name of %d bytes with an invalid byte at position %d; a name has only lowercase letters, digits, and _", subject, len(name), i))
 		}
 	}
-	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has an invalid parameter name of %d bytes", axis, where, len(name)))
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("%s has an invalid parameter name of %d bytes", subject, len(name)))
 }
 
 // responseMaxBytes is the limit of the size of a response message that is

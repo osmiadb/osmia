@@ -84,14 +84,14 @@ func startJobOf(s syntax.Statement) *syntax.StartJob {
 }
 
 // checkJobRequest checks the request of START JOB j, whose parameters are
-// paramsList, with the tenant ID tn and the named parameters params.
-// A request with a tenant ID cannot send a job that the Meta Shard
-// registers.
-func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.Key, params ParamMap) error {
+// paramsList, with the tenant ID tn, named parameters params, and optional
+// stepParams bound from earlier steps. A request with a tenant ID cannot send
+// a job that the Meta Shard registers.
+func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.Key, params ParamMap, stepParams map[string]StepRef) error {
 	if _, ok := tn.Get(); ok && metaJob(j) {
 		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send START JOB ALTER TABLE or START JOB CROSS TENANT, whose job the Meta Shard registers; send it without a tenant ID")
 	}
-	return checkParamNames(params, paramsList)
+	return checkParamNamesWithStep(params, stepParams, paramsList)
 }
 
 // checkJob binds the parsed statement of START JOB with the named

@@ -145,10 +145,66 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 		{"assert matched to changed", func(r *osmiav1.ExecuteTxRequest) {
 			r.Steps[0].Assert = &osmiav1.Assertion{Changed: r.Steps[0].Assert.Matched}
 		}, false},
+		{"step_params added", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps = append(r.Steps, &osmiav1.SqlStep{
+				Sql: "SELECT $x",
+				StepParams: map[string]*osmiav1.StepRef{
+					"x": {Step: 0, Projection: &osmiav1.StepRef_Column{Column: "id"}},
+				},
+			})
+		}, false},
 	} {
 		r := proto.CloneOf(hashedRequest())
 		tc.change(r)
 		if same := requestHash(r.ProtoReflect(), fencetoken.Digest{}) == base; same != tc.same {
+			t.Errorf("%s: the hash is the same: %v, want %v", tc.name, same, tc.same)
+		}
+	}
+
+	stepBaseReq := func() *osmiav1.ExecuteTxRequest {
+		r := proto.CloneOf(hashedRequest())
+		r.Steps = append(r.Steps, &osmiav1.SqlStep{
+			Sql: "SELECT $a, $b",
+			StepParams: map[string]*osmiav1.StepRef{
+				"b": {Step: 0, Projection: &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{Names: []string{"x", "y"}}}},
+				"a": {Step: 0, Projection: &osmiav1.StepRef_Column{Column: "id"}},
+			},
+		})
+		return r
+	}
+	stepBase := requestHash(stepBaseReq().ProtoReflect(), fencetoken.Digest{})
+	for _, tc := range []struct {
+		name   string
+		change func(*osmiav1.ExecuteTxRequest)
+		same   bool
+	}{
+		{"step_params map built in another order", func(r *osmiav1.ExecuteTxRequest) {
+			sp := map[string]*osmiav1.StepRef{}
+			for _, k := range []string{"a", "b"} {
+				sp[k] = r.Steps[1].StepParams[k]
+			}
+			r.Steps[1].StepParams = sp
+		}, true},
+		{"step_params step index changed", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[1].StepParams["a"].Step = 1
+		}, false},
+		{"step_params column name changed", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[1].StepParams["a"].Projection = &osmiav1.StepRef_Column{Column: "other"}
+		}, false},
+		{"step_params column vs single-element columns", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[1].StepParams["a"].Projection = &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{Names: []string{"id"}}}
+		}, false},
+		{"step_params columns order changed", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[1].StepParams["b"].Projection = &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{Names: []string{"y", "x"}}}
+		}, false},
+		{"step_params key renamed", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[1].StepParams["c"] = r.Steps[1].StepParams["a"]
+			delete(r.Steps[1].StepParams, "a")
+		}, false},
+	} {
+		r := stepBaseReq()
+		tc.change(r)
+		if same := requestHash(r.ProtoReflect(), fencetoken.Digest{}) == stepBase; same != tc.same {
 			t.Errorf("%s: the hash is the same: %v, want %v", tc.name, same, tc.same)
 		}
 	}

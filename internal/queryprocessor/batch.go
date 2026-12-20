@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -25,14 +26,16 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// Step is one statement of a batch: its SQL, its named parameters, the
-// condition on its count, and optional pagination settings.
+// Step is one statement of a batch: its SQL, its named parameters, its
+// step-bound parameters from earlier steps, the condition on its count, and
+// optional pagination settings.
 type Step struct {
-	SQL       string
-	Params    ParamMap
-	Assert    Assertion
-	PageSize  uint32
-	PageToken string
+	SQL        string
+	Params     ParamMap
+	StepParams map[string]StepRef
+	Assert     Assertion
+	PageSize   uint32
+	PageToken  string
 }
 
 // ExecuteTx runs steps as one batch transaction with the tenant ID tn, or
@@ -132,15 +135,18 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	parsed := make([]*syntax.Parsed, len(steps))
 	pages := make([]exec.PageRequest, len(steps))
 	for i, s := range steps {
-		ps, err := parse(s.SQL, rpc, tn, s.Params, s.PageSize > 0)
+		ps, err := parseStep(s, rpc, tn)
 		if err == nil && b.ReadOnly {
 			err = readOnlyStatement(ps)
 		}
 		if err == nil {
-			pages[i], err = buildPageRequest(ps, s.Params, tn, s.PageSize, s.PageToken)
+			err = checkPageStatement(ps, s.PageSize, s.PageToken)
 		}
 		if err != nil {
 			return nil, TxMeta{}, AtStep(i, err)
+		}
+		if s.PageSize > 0 {
+			pages[i] = exec.PageRequest{Size: s.PageSize, Token: s.PageToken}
 		}
 		parsed[i] = ps
 	}
@@ -657,18 +663,27 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.
 // commit gives, or nil when the commit completes the results. first is the
 // result of the first step when it ran before, as admitBatch runs FENCE
 // TENANT, or nil.
+func newStepBinder(steps []Step) *stepbind.Resolver {
+	refs := make([]map[string]StepRef, len(steps))
+	for i, s := range steps {
+		refs[i] = s.StepParams
+	}
+	return stepbind.New(refs)
+}
+
 func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result) ([]exec.Result, error) {
 	results := make([]exec.Result, len(b.steps))
 	if len(b.reuse) != len(b.steps) {
 		b.reuse = make([]reusedPlan, len(b.steps))
 	}
+	binder := newStepBinder(b.steps)
 	var inserts exec.LastInserts
 	for i, s := range b.steps {
 		if i == 0 && first != nil {
 			results[0] = *first
 			continue
 		}
-		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], &inserts)
+		res, err := execute(tx, b.plans, i, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], &inserts, results[:i], binder)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -707,22 +722,24 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 	return nil
 }
 
-// execute runs the statement parsed of the step s in tx, as the statement
-// at index i of tx, with the account of the statement and the leader lead,
-// and its plan from the cache plans, as prepare says with reuse.
-// Then it checks that tx has not failed, and checks the
-// assertion of s. It returns the result of the statement. When it fails, tx
-// can hold a part of the writes of the statement, and must not commit.
-// deferred is nil when the commit completes the result. Otherwise the
-// result goes to the client without the values that the commit gives the
-// events of an EMIT, and a RETURNING that reads them fails with deferred.
-// readOnly is true for a read-only transaction. inserts holds the last
-// inserted row per table and must not be nil.
-func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, inserts *exec.LastInserts) (exec.Result, error) {
+// execute runs the statement parsed of the step s in tx as transaction
+// statement stmtNum and step-list position stepIndex, with the account of the
+// statement, the leader lead, and its plan from the cache plans (reusing reuse
+// when valid). When s.StepParams is non-empty, binder resolves and merges
+// references against results before assertion resolution, value validation, and
+// pagination fingerprinting. Then it checks that tx has not failed, and checks
+// the assertion of s. It returns the result of the statement. When it fails,
+// tx can hold a part of the writes of the statement, and must not commit.
+// deferred is nil when the commit completes the result. Otherwise the result
+// goes to the client without the values that the commit gives the events of an
+// EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
+// for a read-only transaction. inserts holds the last inserted row per table
+// and must not be nil.
+func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, inserts *exec.LastInserts, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
 	if tx.Unfenced() {
 		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
-	acct, err := tx.BeginStatement(i)
+	acct, err := tx.BeginStatement(stmtNum)
 	if err != nil {
 		return exec.Result{}, err
 	}
@@ -730,11 +747,21 @@ func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step,
 	if err != nil {
 		return exec.Result{}, err
 	}
-	resolved, ready, err := s.Assert.resolve(parsed.Statement, cp.bound.Params, s.Params)
+	mergedParams := s.Params
+	if len(s.StepParams) > 0 {
+		if binder == nil {
+			binder = stepbind.New(nil)
+		}
+		mergedParams, err = binder.Resolve(stepIndex, s.Params, s.StepParams, results, cp.bound.Params, cp.bound.Optionals, acct)
+		if err != nil {
+			return exec.Result{}, err
+		}
+	}
+	resolved, ready, err := s.Assert.resolve(parsed.Statement, cp.bound.Params, mergedParams)
 	if err != nil {
 		return exec.Result{}, err
 	}
-	values, err := cp.bound.values(s.Params)
+	values, err := cp.bound.values(mergedParams)
 	if err != nil {
 		return exec.Result{}, err
 	}
@@ -744,6 +771,9 @@ func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step,
 	pr := prepared{plan: cp.bound.Plan, params: cp.bound.Params, values: values, crossed: cp.crossed, filler: cp.filler}
 	if deferred != nil && readsCommitted(pr.plan) {
 		return exec.Result{}, deferred
+	}
+	if page.Size > 0 {
+		page.Fingerprint = exec.QueryFingerprint(parsed, mergedParams, tx.Tenant())
 	}
 	var runTx exec.Txn = tx
 	if pr.crossed {
@@ -783,6 +813,14 @@ func readsCommitted(p plan.Plan) bool {
 // paginated request takes the canonical token stream of its query from the
 // same parse, for the fingerprint of its pages.
 func parse(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap, paginated bool) (*syntax.Parsed, error) {
+	return parseCore(sql, rpc, tn, params, nil, paginated)
+}
+
+func parseStep(s Step, rpc statements.Rpc, tn tenant.Key) (*syntax.Parsed, error) {
+	return parseCore(s.SQL, rpc, tn, s.Params, s.StepParams, s.PageSize > 0)
+}
+
+func parseCore(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap, stepParams map[string]StepRef, paginated bool) (*syntax.Parsed, error) {
 	parseOf := syntax.Parse
 	if paginated {
 		parseOf = syntax.ParseCanonical
@@ -795,7 +833,7 @@ func parse(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap, pagin
 		return nil, err
 	}
 	if j := startJobOf(p.Statement); j != nil {
-		if err := checkJobRequest(j, p.ParamTokens, tn, params); err != nil {
+		if err := checkJobRequest(j, p.ParamTokens, tn, params, stepParams); err != nil {
 			return nil, err
 		}
 	}

@@ -165,7 +165,7 @@ func commitSteps(tx *queryprocessor.Interactive, sts []*osmiav1.SqlStep, committ
 	}
 	steps := make([]queryprocessor.Step, len(sts))
 	for i, st := range sts {
-		step, err := toStep(st, dberr.Sprintf("the step %d of CommitTx", i+1))
+		step, err := toStepWithRefs(st, i, dberr.Sprintf("the step %d of CommitTx", i+1), true)
 		if err != nil {
 			return queryprocessor.AtStep(i, err)
 		}

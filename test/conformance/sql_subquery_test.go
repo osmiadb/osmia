@@ -187,7 +187,7 @@ func TestASubqueryGivesTheValuesOfItsQueryForEachRow(t *testing.T) {
 				sqlStep("SELECT l.order_id AS id, l.n, l.note, (SELECT s.price FROM skus AS s WHERE s.sku = l.sku) AS price FROM lines AS l WHERE EXISTS (SELECT 1 FROM orders AS o WHERE o.id = l.order_id) "+
 					"UNION ALL SELECT o.id, CAST(NULL AS Nullable(INT64)), CAST(NULL AS Nullable(STRING)), CAST(NULL AS Nullable(INT64)) FROM orders AS o WHERE NOT EXISTS (SELECT 1 FROM lines AS l WHERE l.order_id = o.id) ORDER BY id, n"),
 			)
-			for k, want := range [][2]uint64{{1, 1}, {3, 3}, {1, 1}, {0, 1}} {
+			for k, want := range [][2]uint64{{1, 1}, {3, 2}, {1, 1}, {0, 1}} {
 				if writes[k].GetMatchedCount() != want[0] || writes[k].GetChangedCount() != want[1] {
 					t.Errorf("the statement %d of the batch of writes has counts (matched=%d changed=%d), want %v", k, writes[k].GetMatchedCount(), writes[k].GetChangedCount(), want)
 				}

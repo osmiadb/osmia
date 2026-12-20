@@ -2,6 +2,7 @@ package queryprocessor
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -56,27 +57,29 @@ func TestAnAssertionChecksTheCountsOfItsStatement(t *testing.T) {
 		hasMatched  bool
 		wantChanged string
 		hasChanged  bool
+		wantInErr   string
+		rejectInErr string
 	}{
-		{"empty on create", Assertion{}, createStmt, exec.Result{}, reasons.Error{}, "", false, "", false},
-		{"empty on update", Assertion{}, updateStmt, mc(3, 1), reasons.Error{}, "", false, "", false},
-		{"matched eq fail", Assertion{Matched: eq(2)}, updateStmt, mc(1, 0), reasons.AssertionFailed, "1", true, "0", true},
-		{"matched eq ok", Assertion{Matched: eq(2)}, updateStmt, mc(2, 0), reasons.Error{}, "", false, "", false},
-		{"matched min fail", Assertion{Matched: minB(2)}, updateStmt, mc(1, 1), reasons.AssertionFailed, "1", true, "1", true},
-		{"matched max fail", Assertion{Matched: maxB(2)}, updateStmt, mc(3, 2), reasons.AssertionFailed, "3", true, "2", true},
-		{"changed eq fail", Assertion{Changed: eq(1)}, updateStmt, mc(2, 0), reasons.AssertionFailed, "2", true, "0", true},
-		{"both ok", Assertion{Matched: eq(2), Changed: minB(1)}, updateStmt, mc(2, 1), reasons.Error{}, "", false, "", false},
-		{"both fail reports matched first", Assertion{Matched: eq(2), Changed: eq(2)}, updateStmt, mc(1, 0), reasons.AssertionFailed, "1", true, "0", true},
-		{"matched fails on select omits changedCount", Assertion{Matched: eq(2)}, selectStmt, onlyM(1), reasons.AssertionFailed, "1", true, "", false},
-		{"changed rejected on select", Assertion{Changed: eq(0)}, selectStmt, onlyM(0), reasons.InvalidRequest, "", false, "", false},
-		{"matched rejected on plain insert", Assertion{Matched: eq(0)}, insertStmt, onlyC(1), reasons.InvalidRequest, "", false, "", false},
-		{"changed checked on plain insert omits matchedCount", Assertion{Changed: eq(2)}, insertStmt, onlyC(1), reasons.AssertionFailed, "", false, "1", true},
-		{"matched rejected on do nothing", Assertion{Matched: eq(0)}, doNothingStmt, onlyC(0), reasons.InvalidRequest, "", false, "", false},
-		{"matched allowed on do update", Assertion{Matched: eq(1), Changed: eq(0)}, upsertStmt, mc(1, 0), reasons.Error{}, "", false, "", false},
-		{"matched rejected on emit", Assertion{Matched: eq(0)}, emitStmt, onlyC(1), reasons.InvalidRequest, "", false, "", false},
-		{"matched rejected on dlq insert", Assertion{Matched: eq(0)}, dlqInsertStmt, onlyC(1), reasons.InvalidRequest, "", false, "", false},
-		{"matched rejected on create", Assertion{Matched: eq(0)}, createStmt, exec.Result{}, reasons.InvalidRequest, "", false, "", false},
-		{"changed rejected on create", Assertion{Changed: maxB(0)}, createStmt, exec.Result{}, reasons.InvalidRequest, "", false, "", false},
-		{"invalid axis wins over failed bound", Assertion{Matched: eq(9), Changed: eq(0)}, selectStmt, onlyM(1), reasons.InvalidRequest, "", false, "", false},
+		{"empty on create", Assertion{}, createStmt, exec.Result{}, reasons.Error{}, "", false, "", false, "", ""},
+		{"empty on update", Assertion{}, updateStmt, mc(3, 1), reasons.Error{}, "", false, "", false, "", ""},
+		{"matched eq fail", Assertion{Matched: eq(2)}, updateStmt, mc(1, 0), reasons.AssertionFailed, "1", true, "0", true, "", ""},
+		{"matched eq ok", Assertion{Matched: eq(2)}, updateStmt, mc(2, 0), reasons.Error{}, "", false, "", false, "", ""},
+		{"matched min fail", Assertion{Matched: minB(2)}, updateStmt, mc(1, 1), reasons.AssertionFailed, "1", true, "1", true, "", ""},
+		{"matched max fail", Assertion{Matched: maxB(2)}, updateStmt, mc(3, 2), reasons.AssertionFailed, "3", true, "2", true, "", ""},
+		{"changed eq fail", Assertion{Changed: eq(1)}, updateStmt, mc(2, 0), reasons.AssertionFailed, "2", true, "0", true, "", ""},
+		{"both ok", Assertion{Matched: eq(2), Changed: minB(1)}, updateStmt, mc(2, 1), reasons.Error{}, "", false, "", false, "", ""},
+		{"both fail reports matched first", Assertion{Matched: eq(2), Changed: eq(2)}, updateStmt, mc(1, 0), reasons.AssertionFailed, "1", true, "0", true, "matched_count", "changed_count"},
+		{"matched fails on select omits changedCount", Assertion{Matched: eq(2)}, selectStmt, onlyM(1), reasons.AssertionFailed, "1", true, "", false, "", ""},
+		{"changed rejected on select", Assertion{Changed: eq(0)}, selectStmt, onlyM(0), reasons.InvalidRequest, "", false, "", false, "", ""},
+		{"matched rejected on plain insert", Assertion{Matched: eq(0)}, insertStmt, onlyC(1), reasons.InvalidRequest, "", false, "", false, "", ""},
+		{"changed checked on plain insert omits matchedCount", Assertion{Changed: eq(2)}, insertStmt, onlyC(1), reasons.AssertionFailed, "", false, "1", true, "", ""},
+		{"matched rejected on do nothing", Assertion{Matched: eq(0)}, doNothingStmt, onlyC(0), reasons.InvalidRequest, "", false, "", false, "", ""},
+		{"matched allowed on do update", Assertion{Matched: eq(1), Changed: eq(0)}, upsertStmt, mc(1, 0), reasons.Error{}, "", false, "", false, "", ""},
+		{"matched rejected on emit", Assertion{Matched: eq(0)}, emitStmt, onlyC(1), reasons.InvalidRequest, "", false, "", false, "", ""},
+		{"matched rejected on dlq insert", Assertion{Matched: eq(0)}, dlqInsertStmt, onlyC(1), reasons.InvalidRequest, "", false, "", false, "", ""},
+		{"matched rejected on create", Assertion{Matched: eq(0)}, createStmt, exec.Result{}, reasons.InvalidRequest, "", false, "", false, "", ""},
+		{"changed rejected on create", Assertion{Changed: maxB(0)}, createStmt, exec.Result{}, reasons.InvalidRequest, "", false, "", false, "", ""},
+		{"invalid axis wins over failed bound", Assertion{Matched: eq(9), Changed: eq(0)}, selectStmt, onlyM(1), reasons.InvalidRequest, "", false, "", false, "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := c.a.check(c.stmt, c.res)
@@ -95,6 +98,12 @@ func TestAnAssertionChecksTheCountsOfItsStatement(t *testing.T) {
 				}
 				if got, ok := md["changedCount"]; ok != c.hasChanged || got != c.wantChanged {
 					t.Errorf("changedCount = (%q, %v), want (%q, %v)", got, ok, c.wantChanged, c.hasChanged)
+				}
+				if c.wantInErr != "" && !strings.Contains(err.Error(), c.wantInErr) {
+					t.Errorf("error = %q, want substring %q", err.Error(), c.wantInErr)
+				}
+				if c.rejectInErr != "" && strings.Contains(err.Error(), c.rejectInErr) {
+					t.Errorf("error = %q, must not contain %q", err.Error(), c.rejectInErr)
 				}
 			}
 		})

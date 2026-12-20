@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -850,11 +851,18 @@ func (s *session) writeStep(stmt syntax.Statement, r *osmiav1.StepResult, writeE
 	cols := r.GetRows().GetColumns()
 	if len(cols) == 0 {
 		hasMatched, hasChanged := syntax.CountAxes(stmt)
-		kindName := ""
-		if stmt != nil {
-			kindName = stmt.Kind().Name()
+		matched, changed := opt.None[uint64](), opt.None[uint64]()
+		if hasMatched {
+			matched = opt.Some(r.GetMatchedCount())
 		}
-		if err := s.out.stepCounts(kindName, r.GetMatchedCount(), r.GetChangedCount(), hasMatched, hasChanged); err != nil {
+		if hasChanged {
+			changed = opt.Some(r.GetChangedCount())
+		}
+		kind := opt.None[statements.Kind]()
+		if stmt != nil {
+			kind = opt.Some(stmt.Kind())
+		}
+		if err := s.out.stepCounts(kind, matched, changed); err != nil {
 			return pageResult{}, err
 		}
 		return pageResult{wroteCount: true}, writeRowErrors(s.errOut, s.opts.format, r.GetRowErrors())

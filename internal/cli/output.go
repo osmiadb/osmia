@@ -11,7 +11,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
@@ -30,7 +32,7 @@ type resultWriter interface {
 	// controlCount writes ControlResponse.count (DROP OUTBOX).
 	controlCount(n uint64) error
 	// stepCounts writes the counts or label of a row-less StepResult.
-	stepCounts(kindName string, matched, changed uint64, hasMatched, hasChanged bool) error
+	stepCounts(kind opt.Val[statements.Kind], matched, changed opt.Val[uint64]) error
 	// done writes that a statement of the CLI, such as COMMIT, ran.
 	done(word string) error
 }
@@ -178,9 +180,11 @@ func (j *jsonWriter) controlCount(n uint64) error {
 	return err
 }
 
-func (j *jsonWriter) stepCounts(_ string, matched, changed uint64, hasMatched, hasChanged bool) error {
+func (j *jsonWriter) stepCounts(_ opt.Val[statements.Kind], matched, changed opt.Val[uint64]) error {
+	m, hasMatched := matched.Get()
+	c, hasChanged := changed.Get()
 	if hasMatched || hasChanged {
-		_, err := fmt.Fprintf(j.w, "{\"matched_count\":%d,\"changed_count\":%d}\n", matched, changed)
+		_, err := fmt.Fprintf(j.w, "{\"matched_count\":%d,\"changed_count\":%d}\n", m, c)
 		return err
 	}
 	_, err := io.WriteString(j.w, "{}\n")
@@ -391,16 +395,19 @@ func (t *tableWriter) controlCount(n uint64) error {
 	return err
 }
 
-func (t *tableWriter) stepCounts(kindName string, matched, changed uint64, hasMatched, hasChanged bool) error {
+func (t *tableWriter) stepCounts(kind opt.Val[statements.Kind], matched, changed opt.Val[uint64]) error {
+	m, hasMatched := matched.Get()
+	c, hasChanged := changed.Get()
+	k, hasKind := kind.Get()
 	switch {
 	case hasMatched:
-		_, err := fmt.Fprintf(t.w, "matched %d, changed %d\n", matched, changed)
+		_, err := fmt.Fprintf(t.w, "matched %d, changed %d\n", m, c)
 		return err
 	case hasChanged:
-		_, err := fmt.Fprintf(t.w, "changed %d\n", changed)
+		_, err := fmt.Fprintf(t.w, "changed %d\n", c)
 		return err
-	case kindName != "":
-		_, err := fmt.Fprintln(t.w, kindName)
+	case hasKind:
+		_, err := fmt.Fprintln(t.w, k.Name())
 		return err
 	default:
 		_, err := io.WriteString(t.w, "OK\n")

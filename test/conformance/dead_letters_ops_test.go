@@ -213,9 +213,8 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('x', X'01')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('y', X'02')"))
 		termInOrder(t, g, advance, deliverByType(t, g.consume(t, "w"), 2), "x", "y")
 
-		assertFailed := failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED"}
-		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w)", Assert: matchedEq(3)})
-		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w) WHERE type = 'x'", Assert: matchedMin(2)})
+		cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED", metadata: map[string]string{"matchedCount": "2", "changedCount": "2"}}, &osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w)", Assert: matchedEq(3)})
+		cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED", metadata: map[string]string{"matchedCount": "1", "changedCount": "1"}}, &osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w) WHERE type = 'x'", Assert: matchedMin(2)})
 		results := cl.batch(t,
 			&osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w) WHERE type = 'x'", Assert: matchedEq(1)},
 			&osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w)", Assert: matchedMax(1)},

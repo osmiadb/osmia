@@ -77,6 +77,7 @@ func TestAssertChecksTheCountOfItsStatement(t *testing.T) {
 				meta map[string]string
 			}{
 				{0, changedEq(2), map[string]string{"stepIndex": "0", "changedCount": "1"}},
+				{0, changedMin(2), map[string]string{"stepIndex": "0", "changedCount": "1"}},
 				{0, changedMax(0), map[string]string{"stepIndex": "0", "changedCount": "1"}},
 				{1, matchedEq(0), map[string]string{"stepIndex": "1", "matchedCount": "2"}},
 				{1, matchedMax(1), map[string]string{"stepIndex": "1", "matchedCount": "2"}},

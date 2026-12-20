@@ -3180,6 +3180,15 @@ func skipsRows(s syntax.Statement) (skip, returning, leaves bool) {
 	return false, false, false
 }
 
+// unconditionalDoUpdate reports whether s is a table INSERT ... ON CONFLICT
+// DO UPDATE without a WHERE clause. Every non-errored input row is newly
+// inserted (changed), conflicted and changed (matched and changed), or
+// conflicted and unchanged (matched), and is returned when RETURNING is set.
+func unconditionalDoUpdate(s syntax.Statement) bool {
+	ins, ok := s.(*syntax.Insert)
+	return ok && ins.Table != nil && ins.OnConflict != nil && !ins.OnConflict.DoNothing && ins.OnConflict.Where == nil
+}
+
 // rowErrorReasons holds the reasons of the errors that ON ROW ERROR SKIP
 // catches, the errors of one input row, by their names.
 var rowErrorReasons = func() map[string]reasons.Error {
@@ -3266,8 +3275,18 @@ func stepResultRules(s syntax.Statement, params []history.Value, got history.Ste
 			}
 		}
 	}
-	if indexed && !leaves && got.ChangedCount+uint64(len(got.RowErrors)) != uint64(n) {
-		return fmt.Sprintf("gives changed_count %d with %d RowErrors, and the statement has %d input rows, each of which it writes or skips", got.ChangedCount, len(got.RowErrors), n)
+	if indexed && !leaves {
+		rem := uint64(n) - uint64(len(got.RowErrors))
+		if unconditionalDoUpdate(s) {
+			if got.ChangedCount > rem || got.MatchedCount > rem || got.MatchedCount < rem-got.ChangedCount {
+				return fmt.Sprintf("gives matched_count %d and changed_count %d with %d RowErrors, and the statement has %d input rows, each of which it inserts, updates, matches unchanged, or skips", got.MatchedCount, got.ChangedCount, len(got.RowErrors), n)
+			}
+			if returning && uint64(len(got.Rows)) != rem {
+				return fmt.Sprintf("returns %d rows with %d RowErrors, and the statement has %d input rows, each of which it returns or skips", len(got.Rows), len(got.RowErrors), n)
+			}
+		} else if got.ChangedCount != rem {
+			return fmt.Sprintf("gives changed_count %d with %d RowErrors, and the statement has %d input rows, each of which it writes or skips", got.ChangedCount, len(got.RowErrors), n)
+		}
 	}
 	return ""
 }

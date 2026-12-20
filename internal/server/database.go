@@ -402,6 +402,8 @@ func countBound(b *osmiav1.CountBound, axis, where dberr.Msg) (opt.Val[queryproc
 		op = queryprocessor.BoundMin
 	case osmiav1.BoundOp_BOUND_OP_MAX:
 		op = queryprocessor.BoundMax
+	case osmiav1.BoundOp_BOUND_OP_UNSPECIFIED:
+		return opt.None[queryprocessor.CountBound](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s bound in assert of %s has no valid op; set one of BOUND_OP_EQ, BOUND_OP_MIN, and BOUND_OP_MAX", axis, where))
 	default:
 		return opt.None[queryprocessor.CountBound](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s bound in assert of %s has no valid op; set one of BOUND_OP_EQ, BOUND_OP_MIN, and BOUND_OP_MAX", axis, where))
 	}

@@ -147,7 +147,7 @@ func (m *mockPagedDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest
 	}
 	results := make([]*osmiav1.StepResult, len(req.GetSteps()))
 	for i := range results {
-		results[i] = &osmiav1.StepResult{MatchedCount: 1, ChangedCount: 1}
+		results[i] = &osmiav1.StepResult{ChangedCount: 1}
 	}
 	return &osmiav1.ExecuteTxResponse{Results: results}, nil
 }
@@ -181,7 +181,7 @@ func (m *mockPagedDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 			m.mu.Unlock()
 
 			if handler == nil {
-				if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Step{Step: &osmiav1.StepResult{MatchedCount: 1, ChangedCount: 1}}}); err != nil {
+				if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Step{Step: &osmiav1.StepResult{ChangedCount: 1}}}); err != nil {
 					return err
 				}
 				continue
@@ -192,7 +192,6 @@ func (m *mockPagedDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 			}
 			step := &osmiav1.StepResult{}
 			if isCount {
-				step.MatchedCount = 1
 				step.ChangedCount = 1
 			} else {
 				step.MatchedCount = uint64(len(p.rows))
@@ -743,7 +742,7 @@ func TestSQLInteractivePagerNavigationAndImmediateStreamClose(t *testing.T) {
 		`{"id":5}`,             // page 3
 		`{"id":3}`, `{"id":4}`, // back to page 2
 		`{"id":1}`, `{"id":2}`, // back to page 1
-		`{"matched_count":1,"changed_count":1}`, // INSERT
+		`{"matched_count":0,"changed_count":1}`, // INSERT
 		`{"id":10}`,                             // tx page 1
 		`{"id":20}`,                             // tx page 2
 		`{"id":10}`,                             // tx back to page 1

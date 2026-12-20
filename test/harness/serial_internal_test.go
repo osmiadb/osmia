@@ -81,10 +81,10 @@ func TestCheckSerialReportsACommittedBatchWithAnotherResult(t *testing.T) {
 	ops = slices.Clone(ops)
 	op := ops[opInsertA]
 	res := &history.Response{Results: slices.Clone(op.Response.Results)}
-	res.Results[0].MatchedCount++
+	res.Results[0].ChangedCount++
 	op.Response = res
 	ops[opInsertA] = op
-	serialReports(t, ops, commits, state, "the transaction of operation 1, committed at LSN", "gives the count 3 for statement 0, and 2 in the serial run")
+	serialReports(t, ops, commits, state, "the transaction of operation 1, committed at LSN", "gives changed_count 3 for statement 0, and 2 in the serial run")
 }
 
 func TestCheckSerialReportsACommittedBatchThatFailsInTheSerialRun(t *testing.T) {
@@ -125,7 +125,7 @@ func TestCheckSerialReportsACommittedInteractiveTransactionWithAnotherResult(t *
 	res.Results[1].MatchedCount++
 	op.Response = res
 	ops[opDecideG] = op
-	serialReports(t, ops, commits, state, "the transaction of operation 11, committed at LSN", "gives the count 2 for statement 1, and 1 in the serial run")
+	serialReports(t, ops, commits, state, "the transaction of operation 11, committed at LSN", "gives matched_count 2 for statement 1, and 1 in the serial run")
 }
 
 // The operations of purgedKeyRequests, by their numbers in the history.
@@ -209,7 +209,7 @@ func TestCheckSerialMatchesTheSendsOfAKeyToItsCommits(t *testing.T) {
 func TestCheckSerialReportsSendsOfAKeyWithTheResultsOfOneCommit(t *testing.T) {
 	ops, commits, state := purgedKeyScript(t)
 	ops[opPurgedKeySecond].Response = ops[opPurgedKeyFirst].Response
-	serialReports(t, ops, commits, state, "the sends of the key \"key-p\" of the tenant \"a\"", "in no match of the sends to the commits", "operation 4 on the commit at LSN", "gives the count 1 for statement 0, and 0 in the serial run")
+	serialReports(t, ops, commits, state, "the sends of the key \"key-p\" of the tenant \"a\"", "in no match of the sends to the commits", "operation 4 on the commit at LSN", "gives matched_count 1 for statement 0, and 0 in the serial run")
 }
 
 func TestCheckSerialStateReportsARowThatTheSerialRunDoesNotWrite(t *testing.T) {

@@ -9,10 +9,29 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
+
+// StepRef names an earlier step and column projection bound into a named
+// parameter of a later step in the same ordered step list.
+type StepRef = stepbind.Ref
+
+// StepProjection selects a single-row column or multi-row column set from an
+// earlier step result.
+type StepProjection = stepbind.Projection
+
+// StepProjectionCases holds one handler for each StepProjection variant.
+type StepProjectionCases[R any] = stepbind.ProjectionCases[R]
+
+// SingleColumn returns a StepProjection binding one column from a 1-row result.
+func SingleColumn(name string) StepProjection { return stepbind.SingleColumn(name) }
+
+// RowSetColumns returns a StepProjection binding one or more columns across
+// all 0..N rows of an earlier step result.
+func RowSetColumns(names []string) StepProjection { return stepbind.RowSetColumns(names) }
 
 // ParamMap holds the named parameters of a request: the slot of each
 // '$<name>' that the request sends, by its name.
@@ -102,6 +121,10 @@ func checkParamKeys(m ParamMap, names map[string]dberr.Ident) error {
 // breaks the rule of the names of objects fails with INVALID_VALUE, as bind
 // fails. Each parameter of such a statement is required.
 func checkParamNames(m ParamMap, params []*syntax.Param) error {
+	return checkParamNamesWithStep(m, nil, params)
+}
+
+func checkParamNamesWithStep(m ParamMap, stepParams map[string]StepRef, params []*syntax.Param) error {
 	set := make(map[string]dberr.Ident, len(params))
 	for _, p := range params {
 		if err := types.CheckName("parameter", p.Name); err != nil {
@@ -112,8 +135,21 @@ func checkParamNames(m ParamMap, params []*syntax.Param) error {
 	if err := checkParamKeys(m, set); err != nil {
 		return err
 	}
+	if len(stepParams) > 0 {
+		for i, name := range slices.Sorted(maps.Keys(stepParams)) {
+			if err := types.CheckName("parameter", name); err != nil {
+				return stepbind.InvalidParamName(name, i)
+			}
+			if _, dup := m[name]; dup {
+				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the step_params entry at sorted index %d (%d bytes) also appears in params; send each parameter in one of params and step_params", i, len(name)))
+			}
+			if _, ok := set[name]; !ok {
+				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request sends an unknown parameter at sorted index %d (%d bytes), which the statement does not have", i, len(name)))
+			}
+		}
+	}
 	for _, p := range params {
-		if m[p.Name].State == bind.ParamOmitted {
+		if _, bound := stepParams[p.Name]; !bound && m[p.Name].State == bind.ParamOmitted {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the request does not send the parameter %s, which the statement requires", dberr.IdentOf(p)))
 		}
 	}

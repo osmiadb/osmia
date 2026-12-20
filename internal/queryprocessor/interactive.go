@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -278,18 +279,28 @@ func (it *Interactive) Execute(s Step) (exec.Result, error) {
 // statement of the transaction, and returns its result. deferred is as
 // execute takes it. The caller holds mu.
 func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
-	i := it.steps
+	return it.runAt(s, deferred, 0, nil, nil)
+}
+
+// runAt runs step s as the next absolute statement in the transaction while
+// keeping commit-local stepIndex, earlier commit results, and binder separate
+// from the transaction's absolute statement counter. The caller holds mu.
+func (it *Interactive) runAt(s Step, deferred error, stepIndex int, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
+	absStmtNum := it.steps
 	it.steps++
-	parsed, err := parse(s.SQL, statements.RpcTransaction, it.tx.Tenant(), s.Params, s.PageSize > 0)
+	parsed, err := parseStep(s, statements.RpcTransaction, it.tx.Tenant())
 	if err == nil && it.readOnly {
 		err = readOnlyStatement(parsed)
 	}
-	var page exec.PageRequest
 	if err == nil {
-		page, err = buildPageRequest(parsed, s.Params, it.tx.Tenant(), s.PageSize, s.PageToken)
+		err = checkPageStatement(parsed, s.PageSize, s.PageToken)
 	}
 	if err != nil {
 		return exec.Result{}, err
+	}
+	var page exec.PageRequest
+	if s.PageSize > 0 {
+		page = exec.PageRequest{Size: s.PageSize, Token: s.PageToken}
 	}
 	changes := fenceStatement(parsed.Statement)
 	if !changes {
@@ -297,7 +308,7 @@ func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
 			return exec.Result{}, err
 		}
 	}
-	res, err := execute(it.tx, it.p.plans, i, parsed, s, page, it.p.lead, it.readOnly, deferred, nil, &it.inserts)
+	res, err := execute(it.tx, it.p.plans, absStmtNum, stepIndex, parsed, s, page, it.p.lead, it.readOnly, deferred, nil, &it.inserts, results, binder)
 	if err == nil && changes {
 		err = it.checkFence()
 	}
@@ -334,8 +345,9 @@ func (it *Interactive) CommitSteps(steps []Step, fit func([]exec.Result) error) 
 		return it.err
 	}
 	results := make([]exec.Result, len(steps))
+	binder := newStepBinder(steps)
 	for j, s := range steps {
-		res, err := it.run(s, nil)
+		res, err := it.runAt(s, nil, j, results[:j], binder)
 		if err != nil {
 			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxConflict {
 				err = AtStep(j, err)

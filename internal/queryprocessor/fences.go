@@ -211,7 +211,7 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 		}
 	}
 	if _, ok := b.parsed[0].Statement.(*syntax.FenceTenant); ok {
-		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, new(exec.LastInserts))
+		res, err := execute(tx, p.plans, 0, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, new(exec.LastInserts), nil, nil)
 		if err != nil {
 			return nil, false, AtStep(0, err)
 		}

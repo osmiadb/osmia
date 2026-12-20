@@ -574,3 +574,77 @@ func TestDynamicCountBoundIdempotency(t *testing.T) {
 		},
 	})
 }
+
+// TestCountBoundWithStepParams verifies param and param_len CountBound
+// composition over SqlStep.step_params, including dynamic cross-axis
+// contradiction on 0 projected rows.
+func TestCountBoundWithStepParams(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("step_params runs in ExecuteTx and CommitTx.steps"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE source_ids (id INT64, qty INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE tasks (id INT64, state STRING, PRIMARY KEY (id))"),
+			)
+			cl.batch(t,
+				sqlStep("INSERT INTO source_ids (id, qty) VALUES (1, 2), (2, 1)"),
+				sqlStep("INSERT INTO tasks (id, state) VALUES (1, 'OPEN'), (2, 'OPEN'), (3, 'OPEN')"),
+			)
+
+			// matched_eq = { param_len = "ids" } + changed_min = 1 over step_params succeeds on 2 rows.
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("SELECT id FROM source_ids ORDER BY id"),
+					{
+						Sql:        "UPDATE tasks SET state = 'DONE' WHERE has($ids, id)",
+						StepParams: map[string]*osmiav1.StepRef{"ids": refCols(0, "id")},
+						Assert: &osmiav1.Assertion{
+							Matched: matchedParamLen(osmiav1.BoundOp_BOUND_OP_EQ, "ids").Matched,
+							Changed: changedMin(1).Changed,
+						},
+					},
+				},
+			})
+			if got.code != 0 || res.GetResults()[1].GetMatchedCount() != 2 || res.GetResults()[1].GetChangedCount() != 2 {
+				t.Fatalf("CountBound param_len over step_params = %v, %v", got, res)
+			}
+
+			// matched_eq = { param_len = "ids" } + changed_min = 1 fails with INVALID_VALUE when 0 rows projected.
+			got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("SELECT id FROM source_ids WHERE id = 999"),
+					{
+						Sql:        "UPDATE tasks SET state = 'OPEN' WHERE has($ids, id)",
+						StepParams: map[string]*osmiav1.StepRef{"ids": refCols(0, "id")},
+						Assert: &osmiav1.Assertion{
+							Matched: matchedParamLen(osmiav1.BoundOp_BOUND_OP_EQ, "ids").Matched,
+							Changed: changedMin(1).Changed,
+						},
+					},
+				},
+			})
+			wantError(t, "0 projected rows cross-axis contradiction", got, connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{"stepIndex": "1"})
+
+			// matched_eq = { param = "qty" } over StepRef.column succeeds when matching.
+			got, res = cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				ReadOnly: true,
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("SELECT qty FROM source_ids WHERE id = 1"),
+					{
+						Sql:        "SELECT id FROM tasks ORDER BY id LIMIT $qty",
+						StepParams: map[string]*osmiav1.StepRef{"qty": refCol(0, "qty")},
+						Assert:     matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "qty"),
+					},
+				},
+			})
+			if got.code != 0 || res.GetResults()[1].GetMatchedCount() != 2 {
+				t.Fatalf("CountBound param over step_params = %v, %v", got, res)
+			}
+		},
+	})
+}

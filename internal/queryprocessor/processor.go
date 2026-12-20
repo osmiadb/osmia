@@ -894,21 +894,33 @@ func (r *reader) waitApplied(ctx context.Context, lsn logentry.LSN) error {
 	return nil
 }
 
-// buildPageRequest validates request-level pagination parameters and computes
-// the query fingerprint when pageSize > 0.
-func buildPageRequest(parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pageSize uint32, pageToken string) (exec.PageRequest, error) {
+// checkPageStatement validates request-level pagination parameters and statement
+// shape without computing the query fingerprint.
+func checkPageStatement(parsed *syntax.Parsed, pageSize uint32, pageToken string) error {
 	if pageSize == 0 {
 		if pageToken != "" {
-			return exec.PageRequest{}, dberr.New(reasons.InvalidRequest, "page_token is set while page_size is 0; set page_size to a positive integer to paginate")
+			return dberr.New(reasons.InvalidRequest, "page_token is set while page_size is 0; set page_size to a positive integer to paginate")
 		}
-		return exec.PageRequest{}, nil
+		return nil
 	}
 	inner := parsed.Statement
 	if ex, ok := inner.(*syntax.Explain); ok {
 		inner = ex.Statement
 	}
 	if _, ok := inner.(*syntax.Query); !ok {
-		return exec.PageRequest{}, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
+		return dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
+	}
+	return nil
+}
+
+// buildPageRequest validates request-level pagination parameters and computes
+// the query fingerprint when pageSize > 0.
+func buildPageRequest(parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pageSize uint32, pageToken string) (exec.PageRequest, error) {
+	if err := checkPageStatement(parsed, pageSize, pageToken); err != nil {
+		return exec.PageRequest{}, err
+	}
+	if pageSize == 0 {
+		return exec.PageRequest{}, nil
 	}
 	return exec.PageRequest{
 		Size:        pageSize,

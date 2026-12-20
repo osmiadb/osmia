@@ -326,6 +326,7 @@ var defaultRules = Rules{
 		"queryprocessor": {
 			MayUse: []string{
 				"queryprocessor/internal/keyroute",
+				"queryprocessor/internal/stepbind",
 				"queryprocessor/sql/exec",
 				"queryprocessor/sql/plan",
 				"queryprocessor/sql/bind",
@@ -463,6 +464,18 @@ var defaultRules = Rules{
 		"queryprocessor/internal/keyroute": {
 			MayUse:     []string{"format/ids", "format/keyspace"},
 			MayTestUse: []string{"format/keyspace/streamkey", "format/keyspace/tablekey"},
+		},
+		"queryprocessor/internal/stepbind": {
+			MayUse: []string{
+				"queryprocessor/account",
+				"queryprocessor/sql/bind",
+				"queryprocessor/sql/exec",
+				"queryprocessor/types",
+			},
+			MayTestUse: []string{
+				"queryprocessor/sql/syntax",
+				"queryprocessor/types/tenant",
+			},
 		},
 		"queryprocessor/txn": {
 			MayUse: []string{

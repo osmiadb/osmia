@@ -186,3 +186,100 @@ func TestToStepDecodesBoundsAndRejectsInvalidOnes(t *testing.T) {
 		})
 	}
 }
+
+func TestToStepsAndCommitStepsValidateStepParams(t *testing.T) {
+	t.Parallel()
+	steps, err := toSteps([]*osmiav1.SqlStep{
+		{Sql: "SELECT id FROM t"},
+		{
+			Sql: "SELECT $a, $b",
+			StepParams: map[string]*osmiav1.StepRef{
+				"a": {Step: 0, Projection: &osmiav1.StepRef_Column{Column: "id"}},
+				"b": {Step: 0, Projection: &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{Names: []string{"id", "name"}}}},
+			},
+		},
+	}, "empty")
+	if err != nil {
+		t.Fatalf("toSteps valid step_params = %v", err)
+	}
+	if len(steps[1].StepParams) != 2 || steps[1].StepParams["a"].Step != 0 || steps[1].StepParams["b"].Step != 0 {
+		t.Fatalf("unexpected decoded step_params: %+v", steps[1].StepParams)
+	}
+	for _, tc := range []struct {
+		name   string
+		step   *osmiav1.SqlStep
+		want   reasons.Error
+		reject string
+	}{
+		{
+			name:   "invalid key not echoed",
+			step:   &osmiav1.SqlStep{Sql: "SELECT 1", StepParams: map[string]*osmiav1.StepRef{"Bad987654321": {Step: 0, Projection: &osmiav1.StepRef_Column{Column: "id"}}}},
+			want:   reasons.InvalidValue,
+			reject: "987654321",
+		},
+		{
+			name:   "collision with params",
+			step:   &osmiav1.SqlStep{Sql: "SELECT $x", Params: map[string]*osmiav1.Value{"x": {Kind: &osmiav1.Value_Int64Value{Int64Value: 1}}}, StepParams: map[string]*osmiav1.StepRef{"x": {Step: 0, Projection: &osmiav1.StepRef_Column{Column: "id"}}}},
+			want:   reasons.InvalidRequest,
+			reject: "",
+		},
+		{
+			name: "nil ref",
+			step: &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": nil}},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name: "self reference",
+			step: &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": {Step: 1, Projection: &osmiav1.StepRef_Column{Column: "id"}}}},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name: "forward reference",
+			step: &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": {Step: 2, Projection: &osmiav1.StepRef_Column{Column: "id"}}}},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name: "unset projection",
+			step: &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": {Step: 0}}},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name: "empty column name",
+			step: &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": {Step: 0, Projection: &osmiav1.StepRef_Column{Column: ""}}}},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name: "nil columns message",
+			step: &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": {Step: 0, Projection: &osmiav1.StepRef_Columns{Columns: nil}}}},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name: "empty columns names",
+			step: &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": {Step: 0, Projection: &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{}}}}},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name: "blank column entry",
+			step: &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": {Step: 0, Projection: &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{Names: []string{"id", ""}}}}}},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name:   "duplicate column entry not echoed",
+			step:   &osmiav1.SqlStep{Sql: "SELECT $x", StepParams: map[string]*osmiav1.StepRef{"x": {Step: 0, Projection: &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{Names: []string{"secret_987654321", "secret_987654321"}}}}}},
+			want:   reasons.InvalidRequest,
+			reject: "987654321",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := toSteps([]*osmiav1.SqlStep{{Sql: "SELECT 1"}, tc.step}, "empty")
+			e, ok := errors.AsType[*dberr.Error](err)
+			if !ok || e.Reason() != tc.want {
+				t.Fatalf("toSteps(%s) = %v, want %s", tc.name, err, tc.want.Reason())
+			}
+			if tc.reject != "" && strings.Contains(err.Error(), tc.reject) {
+				t.Errorf("toSteps(%s) leaked wire bytes %q: %v", tc.name, tc.reject, err)
+			}
+		})
+	}
+}

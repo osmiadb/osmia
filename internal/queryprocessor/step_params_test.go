@@ -48,6 +48,8 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		step("CREATE TYPE code_str AS STRING"),
 		step("CREATE TABLE items (id INT64, acc acc_id, code code_str, d DECIMAL(10, 2), note Nullable(STRING), PRIMARY KEY (id))"),
 		step("CREATE TABLE audit (id INT64, note Nullable(STRING), PRIMARY KEY (id))"),
+		step("CREATE TABLE arrs (id INT64, xs Array(INT64), PRIMARY KEY (id))"),
+		step("CREATE TABLE sentinels (id INT64, val INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE blobs (id INT64, payload BYTES, PRIMARY KEY (id))"),
 		step("CREATE STREAM ev (v INT64)"),
 		step("CREATE CONSUMER sub ON ev"),
@@ -65,6 +67,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 				"d2": {State: ParamValue, Value: types.DecimalValue(dec1)},
 			},
 		},
+		step("INSERT INTO sentinels (id, val) VALUES (1, 918273645), (2, 546372819)"),
 	)
 
 	// 1. Quoted-case exact column matching, anonymous/duplicate rejection.
@@ -88,6 +91,16 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		{SQL: `SELECT CAST($a AS INT64)`, StepParams: map[string]StepRef{"a": refCol(0, "id")}},
 	}, nil, nil)
 	wantReason(t, "duplicate output column", err, reasons.InvalidRequest)
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{
+		step(`SELECT id + 1 FROM items WHERE id = 1`),
+		{SQL: `SELECT CAST($a AS INT64)`, StepParams: map[string]StepRef{"a": refCol(0, "id + 1")}},
+	}, nil, nil)
+	wantReason(t, "anonymous expression column", err, reasons.InvalidRequest)
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{
+		step(`SELECT id + 1 FROM items WHERE id = 1`),
+		{SQL: `SELECT CAST($a AS INT64)`, StepParams: map[string]StepRef{"a": refCol(0, "id")}},
+	}, nil, nil)
+	wantReason(t, "anonymous expression column referenced by base name", err, reasons.InvalidRequest)
 
 	// 2. Nominal TYPE_MISMATCH vs BaseArg / AnyDecimal.
 	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{
@@ -214,12 +227,52 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 
 	// 8. SingleColumn 2 rows fails with INVALID_STATE without leaking cell values.
 	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{
-		step("SELECT id FROM items"),
-		{SQL: "SELECT CAST($x AS INT64)", StepParams: map[string]StepRef{"x": refCol(0, "id")}},
+		step("SELECT val FROM sentinels ORDER BY id"),
+		{SQL: "SELECT CAST($x AS INT64)", StepParams: map[string]StepRef{"x": refCol(0, "val")}},
 	}, nil, nil)
 	wantReason(t, "2 rows INVALID_STATE", err, reasons.InvalidState)
-	if strings.Contains(err.Error(), "100") || strings.Contains(err.Error(), "200") {
+	if strings.Contains(err.Error(), "918273645") || strings.Contains(err.Error(), "546372819") {
 		t.Errorf("INVALID_STATE leaked value: %v", err)
+	}
+
+	// 8b. Multi-row VALUES TYPE_MISMATCH attaches rowIndex = "1" for SingleColumn,
+	// RowSetColumns shape mismatch, and RowSetColumns runtime NULL.
+	for _, tc := range []struct {
+		name string
+		src  string
+		ins  string
+		ref  StepRef
+	}{
+		{
+			name: "SingleColumn VALUES row 2",
+			src:  "SELECT id FROM items WHERE id = 1",
+			ins:  "INSERT INTO audit (id, note) VALUES (50, 'ok'), (51, $bad)",
+			ref:  refCol(0, "id"),
+		},
+		{
+			name: "RowSetColumns shape mismatch VALUES row 2",
+			src:  "SELECT note FROM items WHERE id = 1",
+			ins:  "INSERT INTO arrs (id, xs) VALUES (1, ARRAY[1]), (2, $bad)",
+			ref:  refCols(0, "note"),
+		},
+		{
+			name: "RowSetColumns runtime NULL VALUES row 2",
+			src:  "SELECT CAST(note AS Nullable(INT64)) AS n FROM items WHERE id = 2",
+			ins:  "INSERT INTO arrs (id, xs) VALUES (1, ARRAY[1]), (2, $bad)",
+			ref:  refCols(0, "n"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
+				step(tc.src),
+				{SQL: tc.ins, StepParams: map[string]StepRef{"bad": tc.ref}},
+			}, nil, nil)
+			wantReason(t, tc.name, err, reasons.TypeMismatch)
+			de, ok := errors.AsType[*dberr.Error](err)
+			if md := errMetadata(t, de, ok); md["rowIndex"] != "1" || md["stepIndex"] != "1" {
+				t.Errorf("%s metadata = %v, want rowIndex=1 stepIndex=1", tc.name, md)
+			}
+		})
 	}
 
 	// 9. Multi-column unnest preserving Nullable(STRING) NULL.
@@ -324,5 +377,48 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 	}
 	if got := aloneRes[1].Rows[0][0].AsString(); got != "after-retry" {
 		t.Fatalf("runAlone step_params = %q, want %q", got, "after-retry")
+	}
+}
+
+func TestStepParamsEmitAsyncDeferred(t *testing.T) {
+	l := startLeader(t, newEnv(t, true))
+	batch(t, l,
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE STREAM card_refresh (shop tk_string, sid INT64) TENANT KEY (shop)"),
+	)
+	a, err := tkString(l, "shop-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		col      string
+		castType string
+	}{
+		{"_emitted_at", "_emitted_at", "TIMESTAMP"},
+		{"_caused_by", "_caused_by", "Array(UUID)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := []Step{
+				step("SELECT 1"),
+				step("EMIT ASYNC INTO card_refresh (shop, sid) VALUES (CAST('shop-B' AS tk_string), 1) RETURNING " + tc.col),
+				{SQL: "SELECT CAST($x AS " + tc.castType + ")", StepParams: map[string]StepRef{"x": refCol(1, tc.col)}},
+			}
+			// dry_run = true rejects the emitting step itself at its own stepIndex (1, not 0).
+			_, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: a, DryRun: true, Steps: steps})
+			wantReason(t, "dry_run EMIT ASYNC "+tc.name, err, reasons.InvalidRequest)
+			de, ok := errors.AsType[*dberr.Error](err)
+			if md := errMetadata(t, de, ok); md["stepIndex"] != "1" {
+				t.Errorf("dry_run stepIndex = %q, want 1", md["stepIndex"])
+			}
+
+			// dry_run = false rejects the consuming step at its stepIndex (2).
+			_, err = executeTx(l, t.Context(), a, steps, nil, nil)
+			wantReason(t, "normal EMIT ASYNC "+tc.name, err, reasons.InvalidRequest)
+			de, ok = errors.AsType[*dberr.Error](err)
+			if md := errMetadata(t, de, ok); md["stepIndex"] != "2" {
+				t.Errorf("normal stepIndex = %q, want 2", md["stepIndex"])
+			}
+		})
 	}
 }

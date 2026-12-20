@@ -290,3 +290,193 @@ func TestCacheSeparationValidationOnHitAndLifetimeRelease(t *testing.T) {
 		t.Errorf("failed hold changed memory to %d", aFull.Memory())
 	}
 }
+
+func TestTwoPassResolveAndValueRow(t *testing.T) {
+	// Multi-key 0-row source: key "a" would hit INVALID_STATE on 0 rows, while
+	// key "b" has a deferred column or static TYPE_MISMATCH. Pass 1 must reject
+	// "b" before Pass 2 runs "a" or mutates cache/refcounts.
+	zeroSrc := []exec.Result{{
+		Columns: []exec.Column{
+			{Name: "v", Type: types.Of(types.Int64)},
+			{Name: "s", Type: types.Of(types.String)},
+			{Name: "_seq", Type: types.Of(types.Uint64)},
+		},
+		Deferred: []bool{false, false, true},
+	}}
+	for _, tc := range []struct {
+		name string
+		refs map[string]Ref
+		tbl  bind.ParamTable
+		want reasons.Error
+	}{
+		{
+			name: "deferred beats 0-row INVALID_STATE",
+			refs: map[string]Ref{
+				"a": {Step: 0, Projection: SingleColumn("v")},
+				"b": {Step: 0, Projection: SingleColumn("_seq")},
+			},
+			tbl: bind.ParamTable{
+				paramEntry("a", bind.ParamSpec{Type: types.Of(types.Int64), Pos: 1}),
+				paramEntry("b", bind.ParamSpec{Type: types.Of(types.Uint64), Pos: 8}),
+			},
+			want: reasons.InvalidRequest,
+		},
+		{
+			name: "static TYPE_MISMATCH beats 0-row INVALID_STATE",
+			refs: map[string]Ref{
+				"a": {Step: 0, Projection: SingleColumn("v")},
+				"b": {Step: 0, Projection: SingleColumn("s")},
+			},
+			tbl: bind.ParamTable{
+				paramEntry("a", bind.ParamSpec{Type: types.Of(types.Int64), Pos: 1}),
+				paramEntry("b", bind.ParamSpec{Type: types.Of(types.Int64), Pos: 8}),
+			},
+			want: reasons.TypeMismatch,
+		},
+		{
+			name: "static TYPE_MISMATCH leaves reusable row-set cache untouched",
+			refs: map[string]Ref{
+				"a": {Step: 0, Projection: RowSetColumns([]string{"v"})},
+				"b": {Step: 0, Projection: SingleColumn("s")},
+			},
+			tbl: bind.ParamTable{
+				paramEntry("a", bind.ParamSpec{Type: mustArray(t, types.Of(types.Int64)), Pos: 1}),
+				paramEntry("b", bind.ParamSpec{Type: types.Of(types.Int64), Pos: 8}),
+			},
+			want: reasons.TypeMismatch,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := New([]map[string]Ref{nil, tc.refs, {"a": {Step: 0, Projection: RowSetColumns([]string{"v"})}}})
+			_, err := r.Resolve(1, nil, tc.refs, zeroSrc, tc.tbl, nil, newStmtAcct(t))
+			_ = wantErrReason(t, tc.name, err, tc.want)
+			if r.CachedEntries() != 0 || r.Misses() != 0 || r.Skips() != 0 || r.Hits() != 0 {
+				t.Errorf("Pass 1 failure mutated resolver stats: cached=%d misses=%d skips=%d hits=%d", r.CachedEntries(), r.Misses(), r.Skips(), r.Hits())
+			}
+		})
+	}
+
+	// Multi-row VALUES attaches rowIndex = ValueRow - 1 on TYPE_MISMATCH, while
+	// RowIndexed preserves the element index.
+	nullInt := mustNullable(t, types.Of(types.Int64))
+	pairInt := mustStruct(t, types.Field{Name: "a", Type: types.Of(types.Int64)}, types.Field{Name: "b", Type: types.Of(types.Int64)})
+	srcInt := []exec.Result{{Columns: []exec.Column{{Name: "id", Type: types.Of(types.Int64)}}, Rows: [][]types.Value{{types.Int64Value(1)}}}}
+	srcNull := []exec.Result{{Columns: []exec.Column{{Name: "id", Type: nullInt}}, Rows: [][]types.Value{{types.Int64Value(1)}, {types.Null()}}}}
+	for _, tc := range []struct {
+		name    string
+		ref     Ref
+		src     []exec.Result
+		spec    bind.ParamSpec
+		wantRow string
+	}{
+		{"single column VALUES row 2", Ref{Step: 0, Projection: SingleColumn("id")}, srcInt, bind.ParamSpec{Type: types.Of(types.String), Pos: 30, ValueRow: 2}, "1"},
+		{"row set non-Array VALUES row 2", Ref{Step: 0, Projection: RowSetColumns([]string{"id"})}, srcInt, bind.ParamSpec{Type: types.Of(types.Int64), Pos: 30, ValueRow: 2}, "1"},
+		{"row set shape mismatch VALUES row 2", Ref{Step: 0, Projection: RowSetColumns([]string{"id"})}, srcInt, bind.ParamSpec{Type: mustArray(t, pairInt), Pos: 30, ValueRow: 2}, "1"},
+		{"flat array runtime NULL VALUES row 2", Ref{Step: 0, Projection: RowSetColumns([]string{"id"})}, srcNull, bind.ParamSpec{Type: mustArray(t, types.Of(types.Int64)), Pos: 30, ValueRow: 2}, "1"},
+		{"flat array runtime NULL RowIndexed wins over ValueRow", Ref{Step: 0, Projection: RowSetColumns([]string{"id"})}, srcNull, bind.ParamSpec{Type: mustArray(t, types.Of(types.Int64)), Pos: 30, ValueRow: 3, RowIndexed: true}, "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(nil).Resolve(1, nil, map[string]Ref{"bad": tc.ref}, tc.src, bind.ParamTable{paramEntry("bad", tc.spec)}, nil, newStmtAcct(t))
+			de := wantErrReason(t, tc.name, err, reasons.TypeMismatch)
+			if off, ok := de.Value(reasons.MetadataSqlOffset); !ok || off != "30" {
+				t.Errorf("sqlOffset = (%q, %v), want 30", off, ok)
+			}
+			if ri, ok := de.Value(reasons.MetadataRowIndex); !ok || ri != tc.wantRow {
+				t.Errorf("rowIndex = (%q, %v), want %s", ri, ok, tc.wantRow)
+			}
+		})
+	}
+}
+
+func TestJSONArrayCacheSeparationAndNominalFlatArray(t *testing.T) {
+	// 1. 1-col Wrapped1 for Nullable(JSON): Array(JSON) is disallowed by the
+	// type system, so 1-col JSON wraps into Struct, caches under ShapeWrapped1,
+	// hits for a matching wrapper, and rejects a non-null wrapper on hit.
+	nullJSON := mustNullable(t, types.Of(types.JSON))
+	wrapNullJSON := mustStruct(t, types.Field{Name: "j", Type: nullJSON})
+	wrapJSON := mustStruct(t, types.Field{Name: "j", Type: types.Of(types.JSON)})
+	refJ := Ref{Step: 0, Projection: RowSetColumns([]string{"j"})}
+	rJSON := New([]map[string]Ref{nil, {"p": refJ}, {"p": refJ}, {"p": refJ}})
+	srcJSON := []exec.Result{{Columns: []exec.Column{{Name: "j", Type: nullJSON}}, Rows: [][]types.Value{{types.Null()}}}}
+	wrappedJSON, err := rJSON.Resolve(1, nil, map[string]Ref{"p": refJ}, srcJSON, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: mustArray(t, wrapNullJSON)})}, nil, newStmtAcct(t))
+	if err != nil {
+		t.Fatalf("wrapped1 Nullable(JSON) = %v", err)
+	}
+	if elem := wrappedJSON["p"].Value.Elems()[0]; elem.Kind() != types.Struct || !elem.Fields()[0].IsNull() {
+		t.Fatalf("wrapped1 Nullable(JSON) elem = %+v, want Struct([NULL])", elem)
+	}
+	_, err = rJSON.Resolve(2, nil, map[string]Ref{"p": refJ}, srcJSON, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: mustArray(t, wrapJSON), Pos: 4})}, nil, newStmtAcct(t))
+	_ = wantErrReason(t, "non-null wrapped1 JSON after Nullable(JSON)", err, reasons.TypeMismatch)
+	if rJSON.Hits() != 0 || rJSON.CachedEntries() != 1 {
+		t.Errorf("after rejected wrapped1 JSON: hits=%d cached=%d, want 0/1", rJSON.Hits(), rJSON.CachedEntries())
+	}
+	if _, err := rJSON.Resolve(3, nil, map[string]Ref{"p": refJ}, srcJSON, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: mustArray(t, wrapNullJSON)})}, nil, newStmtAcct(t)); err != nil {
+		t.Fatalf("step 3 wrapped1 Nullable(JSON) cache hit = %v", err)
+	}
+	if rJSON.Hits() != 1 {
+		t.Errorf("wrapped1 JSON hits = %d, want 1", rJSON.Hits())
+	}
+
+	// 2. 1-col Wrapped1 for Array(INT64): Array(Array(INT64)) is disallowed by
+	// the type system, so 1-col Array(INT64) wraps into Struct and caches hit.
+	arrInt := mustArray(t, types.Of(types.Int64))
+	wrapArr := mustStruct(t, types.Field{Name: "a", Type: arrInt})
+	refA := Ref{Step: 0, Projection: RowSetColumns([]string{"a"})}
+	rArr := New([]map[string]Ref{nil, {"p": refA}, {"p": refA}})
+	srcArr := []exec.Result{{Columns: []exec.Column{{Name: "a", Type: arrInt}}, Rows: [][]types.Value{{types.ArrayValue([]types.Value{types.Int64Value(42)})}}}}
+	wrappedRes, err := rArr.Resolve(1, nil, map[string]Ref{"p": refA}, srcArr, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: mustArray(t, wrapArr)})}, nil, newStmtAcct(t))
+	if err != nil {
+		t.Fatalf("wrapped1 Array = %v", err)
+	}
+	if elem := wrappedRes["p"].Value.Elems()[0]; elem.Kind() != types.Struct || elem.Fields()[0].Kind() != types.Array {
+		t.Fatalf("wrapped1 Array elem = %+v, want Struct([Array])", elem)
+	}
+	if _, err := rArr.Resolve(2, nil, map[string]Ref{"p": refA}, srcArr, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: mustArray(t, wrapArr)})}, nil, newStmtAcct(t)); err != nil {
+		t.Fatalf("wrapped1 Array cache hit = %v", err)
+	}
+	if rArr.Hits() != 1 || rArr.Misses() != 1 || rArr.Releases() != 1 || rArr.CachedEntries() != 0 {
+		t.Errorf("wrapped1 Array stats: hits=%d misses=%d releases=%d cached=%d, want 1/1/1/0", rArr.Hits(), rArr.Misses(), rArr.Releases(), rArr.CachedEntries())
+	}
+
+	// 3. 1-col Struct FlatArray vs Wrapped1 stay separate in cache.
+	innerStruct := mustStruct(t, types.Field{Name: "k", Type: types.Of(types.Int64)})
+	outerStruct := mustStruct(t, types.Field{Name: "inner", Type: innerStruct})
+	refS := Ref{Step: 0, Projection: RowSetColumns([]string{"s"})}
+	rStruct := New([]map[string]Ref{nil, {"p": refS}, {"p": refS}})
+	srcS := []exec.Result{{Columns: []exec.Column{{Name: "s", Type: innerStruct}}, Rows: [][]types.Value{{types.StructValue([]types.Value{types.Int64Value(9)})}}}}
+	flatS, err := rStruct.Resolve(1, nil, map[string]Ref{"p": refS}, srcS, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: mustArray(t, innerStruct)})}, nil, newStmtAcct(t))
+	if err != nil {
+		t.Fatalf("flat Struct = %v", err)
+	}
+	wrapS, err := rStruct.Resolve(2, nil, map[string]Ref{"p": refS}, srcS, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: mustArray(t, outerStruct)})}, nil, newStmtAcct(t))
+	if err != nil {
+		t.Fatalf("wrapped1 Struct = %v", err)
+	}
+	if rStruct.Hits() != 0 || rStruct.Misses() != 1 || rStruct.Skips() != 1 {
+		t.Errorf("Struct cache separation stats: hits=%d misses=%d skips=%d, want 0/1/1", rStruct.Hits(), rStruct.Misses(), rStruct.Skips())
+	}
+	if flatS["p"].Value.Elems()[0].Fields()[0].Kind() != types.Int64 || wrapS["p"].Value.Elems()[0].Fields()[0].Kind() != types.Struct {
+		t.Errorf("Struct shapes collided: flat=%v wrapped=%v", flatS["p"].Value.Elems()[0].Fields()[0].Kind(), wrapS["p"].Value.Elems()[0].Fields()[0].Kind())
+	}
+
+	// 4. Legal FlatArray cached, followed by illegal nominal FlatArray rejected
+	// without cache hit or mutation, then a second legal FlatArray hits cache.
+	accID := types.NominalOf(types.NominalTarget{ID: 7, Schema: "public", Name: "acc_id"}, types.Of(types.Int64))
+	refX := Ref{Step: 0, Projection: RowSetColumns([]string{"x"})}
+	rNom := New([]map[string]Ref{nil, {"p": refX}, {"p": refX}, {"p": refX}})
+	srcX := []exec.Result{{Columns: []exec.Column{{Name: "x", Type: types.Of(types.Int64)}}, Rows: [][]types.Value{{types.Int64Value(7)}}}}
+	if _, err := rNom.Resolve(1, nil, map[string]Ref{"p": refX}, srcX, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: arrInt})}, nil, newStmtAcct(t)); err != nil {
+		t.Fatalf("step 1 legal FlatArray = %v", err)
+	}
+	_, err = rNom.Resolve(2, nil, map[string]Ref{"p": refX}, srcX, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: mustArray(t, accID), Pos: 6})}, nil, newStmtAcct(t))
+	_ = wantErrReason(t, "step 2 nominal FlatArray mismatch", err, reasons.TypeMismatch)
+	if rNom.Hits() != 0 || rNom.CachedEntries() != 1 {
+		t.Errorf("after nominal rejection: hits=%d cached=%d, want 0/1", rNom.Hits(), rNom.CachedEntries())
+	}
+	if _, err := rNom.Resolve(3, nil, map[string]Ref{"p": refX}, srcX, bind.ParamTable{paramEntry("p", bind.ParamSpec{Type: arrInt})}, nil, newStmtAcct(t)); err != nil {
+		t.Fatalf("step 3 legal FlatArray cache hit = %v", err)
+	}
+	if rNom.Hits() != 1 {
+		t.Errorf("step 3 hits = %d, want 1", rNom.Hits())
+	}
+}

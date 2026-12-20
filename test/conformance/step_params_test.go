@@ -248,6 +248,51 @@ func TestStepParamsOnRowErrorSkipAndFlatNull(t *testing.T) {
 			})
 			wantError(t, "runtime NULL in flat Array(INT64)", got, connect.CodeInvalidArgument, "TYPE_MISMATCH", map[string]string{"sqlOffset": "31", "stepIndex": "1"})
 
+			// End-to-end RowIndexed ON ROW ERROR SKIP runtime NULL fails the whole
+			// step with TYPE_MISMATCH and rowIndex = "1", inserting no rows.
+			got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("SELECT tag FROM items WHERE id IN (10, 20, 30) ORDER BY id"),
+					{
+						Sql:        "INSERT INTO copied (id) SELECT u.id FROM unnest($ids) AS u(id) ON ROW ERROR SKIP",
+						StepParams: map[string]*osmiav1.StepRef{"ids": refCols(0, "tag")},
+					},
+				},
+			})
+			wantError(t, "RowIndexed ON ROW ERROR SKIP runtime NULL", got, connect.CodeInvalidArgument, "TYPE_MISMATCH", map[string]string{"sqlOffset": "48", "stepIndex": "1", "rowIndex": "1"})
+			if _, copiedRows := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM copied ORDER BY id"}); len(copiedRows.GetRows()) != 3 {
+				t.Errorf("copied row count after RowIndexed runtime NULL = %d, want 3", len(copiedRows.GetRows()))
+			}
+
+			// Paginated source on step 0 feeds only each page's rows to step 1.
+			got, srcPg1 := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				ReadOnly: true,
+				Steps: []*osmiav1.SqlStep{
+					{Sql: "SELECT id FROM items WHERE id IN (10, 20, 30) ORDER BY id", PageSize: 1},
+					{Sql: "SELECT id FROM items WHERE has($ids, id) ORDER BY id", StepParams: map[string]*osmiav1.StepRef{"ids": refCols(0, "id")}},
+				},
+			})
+			if got.code != 0 || srcPg1.GetResults()[0].GetNextPageToken() == "" {
+				t.Fatalf("paginated source page 1 = %v, %v", got, srcPg1)
+			}
+			if rows := srcPg1.GetResults()[1].GetRows().GetRows(); len(rows) != 1 || rows[0].GetValues()[0].GetInt64Value() != 10 {
+				t.Fatalf("paginated source page 1 consumer rows = %v, want [10]", rows)
+			}
+			srcTok := srcPg1.GetResults()[0].GetNextPageToken()
+			got, srcPg2 := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
+				ReadOnly: true,
+				Steps: []*osmiav1.SqlStep{
+					{Sql: "SELECT id FROM items WHERE id IN (10, 20, 30) ORDER BY id", PageSize: 1, PageToken: srcTok},
+					{Sql: "SELECT id FROM items WHERE has($ids, id) ORDER BY id", StepParams: map[string]*osmiav1.StepRef{"ids": refCols(0, "id")}},
+				},
+			})
+			if got.code != 0 {
+				t.Fatalf("paginated source page 2 = %v, %v", got, srcPg2)
+			}
+			if rows := srcPg2.GetResults()[1].GetRows().GetRows(); len(rows) != 1 || rows[0].GetValues()[0].GetInt64Value() != 20 {
+				t.Fatalf("paginated source page 2 consumer rows = %v, want [20]", rows)
+			}
+
 			// Paginated consumer computes QueryFingerprint after step_params merge.
 			got, pg1 := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
 				ReadOnly: true,

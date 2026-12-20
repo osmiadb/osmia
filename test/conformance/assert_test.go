@@ -588,11 +588,11 @@ func TestCountBoundWithStepParams(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE source_ids (id INT64, qty INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE source_ids (id INT64, qty INT64, opt_qty Nullable(INT64), PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE tasks (id INT64, state STRING, PRIMARY KEY (id))"),
 			)
 			cl.batch(t,
-				sqlStep("INSERT INTO source_ids (id, qty) VALUES (1, 2), (2, 1)"),
+				sqlStep("INSERT INTO source_ids (id, qty, opt_qty) VALUES (1, 2, NULL), (2, -3, 1)"),
 				sqlStep("INSERT INTO tasks (id, state) VALUES (1, 'OPEN'), (2, 'OPEN'), (3, 'OPEN')"),
 			)
 
@@ -645,6 +645,35 @@ func TestCountBoundWithStepParams(t *testing.T) {
 			if got.code != 0 || res.GetResults()[1].GetMatchedCount() != 2 {
 				t.Fatalf("CountBound param over step_params = %v, %v", got, res)
 			}
+
+			// SingleColumn NULL on exact CAST($p AS INT64) with assert.matched = { param = "p" }
+			// fails with INVALID_VALUE before TYPE_MISMATCH.
+			got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+				ReadOnly: true,
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("SELECT opt_qty FROM source_ids WHERE id = 1"),
+					{
+						Sql:        "SELECT id FROM tasks LIMIT CAST($p AS INT64)",
+						StepParams: map[string]*osmiav1.StepRef{"p": refCol(0, "opt_qty")},
+						Assert:     matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "p"),
+					},
+				},
+			})
+			wantError(t, "SingleColumn NULL exact CAST with CountBound param", got, connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{"stepIndex": "1"})
+
+			// SingleColumn negative INT64 with assert.matched = { param = "qty" } fails with INVALID_VALUE.
+			got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+				ReadOnly: true,
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("SELECT qty FROM source_ids WHERE id = 2"),
+					{
+						Sql:        "SELECT id FROM tasks ORDER BY id LIMIT $qty",
+						StepParams: map[string]*osmiav1.StepRef{"qty": refCol(0, "qty")},
+						Assert:     matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "qty"),
+					},
+				},
+			})
+			wantError(t, "SingleColumn negative INT64 with CountBound param", got, connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{"stepIndex": "1"})
 		},
 	})
 }

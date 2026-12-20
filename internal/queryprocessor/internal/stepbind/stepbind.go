@@ -74,8 +74,7 @@ type Ref struct {
 type ProjectionShape uint8
 
 const (
-	ShapeSingleColumn ProjectionShape = iota + 1
-	ShapeFlatArray
+	ShapeFlatArray ProjectionShape = iota + 1
 	ShapeWrapped1
 	ShapeStructArray
 )
@@ -196,16 +195,28 @@ func (r *Resolver) Resolve(
 	if acct == nil {
 		return nil, dberr.Internal(fmt.Errorf("stepbind: nil statement account at step %d", stepIndex))
 	}
-	merged := make(map[string]bind.ParamSlot, len(explicitParams)+len(sortedKeys))
-	maps.Copy(merged, explicitParams)
-	for _, key := range sortedKeys {
-		id := byName[key]
-		entry := table[id]
+	// Pass 1: validate source availability, columns, deferred markers, and
+	// static types/shapes for every key before any runtime row-count, NULL,
+	// memory, or cache mutation runs.
+	plans := make([]bindPlan, len(sortedKeys))
+	for i, key := range sortedKeys {
+		entry := table[byName[key]]
 		ref := stepParams[key]
 		if ref.Step >= len(results) {
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s references step %d, whose result is unavailable at step %d", entry.Ident, ref.Step, stepIndex))
 		}
-		slot, err := r.resolveOne(ref, entry, results[ref.Step], acct)
+		p, err := planOne(ref, entry, results[ref.Step])
+		if err != nil {
+			return nil, err
+		}
+		plans[i] = p
+	}
+	// Pass 2: execute runtime cardinality checks, flat-array NULL scans,
+	// memory accounting, and cache lookup/eviction for all validated plans.
+	merged := make(map[string]bind.ParamSlot, len(explicitParams)+len(sortedKeys))
+	maps.Copy(merged, explicitParams)
+	for i, key := range sortedKeys {
+		slot, err := plans[i].execute(r, acct)
 		if err != nil {
 			return nil, err
 		}
@@ -254,17 +265,21 @@ func validateRef(ref Ref, stepIndex, sortedIdx, keyLen int) error {
 	}
 }
 
-func (r *Resolver) resolveOne(ref Ref, entry bind.ParamEntry, src exec.Result, acct *account.Statement) (bind.ParamSlot, error) {
+type bindPlan interface {
+	execute(r *Resolver, acct *account.Statement) (bind.ParamSlot, error)
+}
+
+func planOne(ref Ref, entry bind.ParamEntry, src exec.Result) (bindPlan, error) {
 	if len(src.Columns) == 0 {
-		return bind.ParamSlot{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s references step %d, which produces no columns", entry.Ident, ref.Step))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the parameter $%s references step %d, which produces no columns", entry.Ident, ref.Step))
 	}
 	switch ref.Projection.kind {
 	case projSingleColumn:
-		return resolveSingle(ref.Step, ref.Projection.col, entry, src, acct)
+		return planSingle(ref.Step, ref.Projection.col, entry, src)
 	case projRowSetColumns:
-		return r.resolveRowSet(ref.Step, ref.Projection.cols, entry, src, acct)
+		return planRowSet(ref.Step, ref.Projection.cols, entry, src)
 	default:
-		return bind.ParamSlot{}, dberr.Internal(fmt.Errorf("stepbind: invalid projection kind %d", ref.Projection.kind))
+		return nil, dberr.Internal(fmt.Errorf("stepbind: invalid projection kind %d", ref.Projection.kind))
 	}
 }
 
@@ -288,26 +303,37 @@ func resolveColumn(step int, name string, pos int, entry bind.ParamEntry, src ex
 	return matched, nil
 }
 
-func resolveSingle(step int, colName string, entry bind.ParamEntry, src exec.Result, acct *account.Statement) (bind.ParamSlot, error) {
+type singlePlan struct {
+	step   int
+	colIdx int
+	entry  bind.ParamEntry
+	src    exec.Result
+}
+
+func planSingle(step int, colName string, entry bind.ParamEntry, src exec.Result) (bindPlan, error) {
 	colIdx, err := resolveColumn(step, colName, 0, entry, src)
 	if err != nil {
-		return bind.ParamSlot{}, err
+		return nil, err
 	}
 	srcType := src.Columns[colIdx].Type
 	// Pass NonNull so Nullable(T) source columns remain valid for non-exact
 	// SQL slots and exact non-null CAST($p AS T) slots fail with TYPE_MISMATCH
 	// only when the runtime cell is NULL.
 	if !entry.AcceptsType(srcType.NonNull()) {
-		return bind.ParamSlot{}, typeMismatch(entry, dberr.Sprintf("the parameter $%s expects type %s, and column %d of step %d has type %s", entry.Ident, dberr.IdentOf(entry.Type), colIdx+1, step, dberr.IdentOf(srcType)))
+		return nil, typeMismatch(entry, dberr.Sprintf("the parameter $%s expects type %s, and column %d of step %d has type %s", entry.Ident, dberr.IdentOf(entry.Type), colIdx+1, step, dberr.IdentOf(srcType)))
 	}
-	if len(src.Rows) != 1 {
-		return bind.ParamSlot{}, dberr.NewMsg(reasons.InvalidState, dberr.Sprintf("the parameter $%s requires step %d to return 1 row, got %d", entry.Ident, step, len(src.Rows)))
+	return singlePlan{step: step, colIdx: colIdx, entry: entry, src: src}, nil
+}
+
+func (p singlePlan) execute(_ *Resolver, acct *account.Statement) (bind.ParamSlot, error) {
+	if len(p.src.Rows) != 1 {
+		return bind.ParamSlot{}, dberr.NewMsg(reasons.InvalidState, dberr.Sprintf("the parameter $%s requires step %d to return 1 row, got %d", p.entry.Ident, p.step, len(p.src.Rows)))
 	}
-	row := src.Rows[0]
-	if colIdx >= len(row) {
-		return bind.ParamSlot{}, dberr.Internal(fmt.Errorf("stepbind: step %d row 0 missing column index %d", step, colIdx))
+	row := p.src.Rows[0]
+	if p.colIdx >= len(row) {
+		return bind.ParamSlot{}, dberr.Internal(fmt.Errorf("stepbind: step %d row 0 missing column index %d", p.step, p.colIdx))
 	}
-	cell := row[colIdx]
+	cell := row[p.colIdx]
 	if err := acct.Hold(account.ValueMemorySize(cell)); err != nil {
 		return bind.ParamSlot{}, err
 	}
@@ -317,26 +343,40 @@ func resolveSingle(step int, colName string, entry bind.ParamEntry, src exec.Res
 	return bind.ParamSlot{State: bind.ParamValue, Value: cell}, nil
 }
 
-func (r *Resolver) resolveRowSet(step int, names []string, entry bind.ParamEntry, src exec.Result, acct *account.Statement) (bind.ParamSlot, error) {
+type rowSetPlan struct {
+	step       int
+	names      []string
+	colIndices []int
+	entry      bind.ParamEntry
+	elem       types.Type
+	shape      ProjectionShape
+	src        exec.Result
+}
+
+func planRowSet(step int, names []string, entry bind.ParamEntry, src exec.Result) (bindPlan, error) {
 	colIndices := make([]int, len(names))
 	for pos, name := range names {
 		idx, err := resolveColumn(step, name, pos, entry, src)
 		if err != nil {
-			return bind.ParamSlot{}, err
+			return nil, err
 		}
 		colIndices[pos] = idx
 	}
 	dstArr := entry.Type.NonNull()
 	if dstArr.Kind() != types.Array {
-		return bind.ParamSlot{}, typeMismatch(entry, dberr.Sprintf("the parameter $%s expects type %s, and a columns step binding produces an Array", entry.Ident, dberr.IdentOf(entry.Type)))
+		return nil, typeMismatch(entry, dberr.Sprintf("the parameter $%s expects type %s, and a columns step binding produces an Array", entry.Ident, dberr.IdentOf(entry.Type)))
 	}
 	elem := dstArr.Elem()
 	shape, err := checkRowSetShape(step, colIndices, src.Columns, elem, entry)
 	if err != nil {
-		return bind.ParamSlot{}, err
+		return nil, err
 	}
-	nk := makeNameKey(step, names)
-	ck := cacheKey{step: step, shape: shape, colIndices: encodeIndices(colIndices)}
+	return rowSetPlan{step: step, names: names, colIndices: colIndices, entry: entry, elem: elem, shape: shape, src: src}, nil
+}
+
+func (p rowSetPlan) execute(r *Resolver, acct *account.Statement) (bind.ParamSlot, error) {
+	nk := makeNameKey(p.step, p.names)
+	ck := cacheKey{step: p.step, shape: p.shape, colIndices: encodeIndices(p.colIndices)}
 	rem := r.consumeRef(nk)
 
 	if ce, hit := r.cache[ck]; hit {
@@ -353,11 +393,12 @@ func (r *Resolver) resolveRowSet(step int, names []string, entry bind.ParamEntry
 	var (
 		val  types.Value
 		size int
+		err  error
 	)
-	if shape == ShapeFlatArray {
-		val, size, err = buildFlatArray(step, colIndices[0], entry, elem, src, acct)
+	if p.shape == ShapeFlatArray {
+		val, size, err = buildFlatArray(p.step, p.colIndices[0], p.entry, p.elem, p.src, acct)
 	} else {
-		val, size, err = buildStructArray(step, colIndices, src, acct)
+		val, size, err = buildStructArray(p.step, p.colIndices, p.src, acct)
 	}
 	if err != nil {
 		return bind.ParamSlot{}, err
@@ -422,11 +463,11 @@ func buildFlatArray(step, colIdx int, entry bind.ParamEntry, elem types.Type, sr
 		}
 		cell := row[colIdx]
 		if cell.IsNull() {
-			err := typeMismatch(entry, dberr.Sprintf("the parameter $%s binds a NULL value from step %d column %d into non-null Array element type %s", entry.Ident, step, colIdx+1, dberr.IdentOf(elem)))
+			row := -1
 			if entry.RowIndexed {
-				err = bind.AtRow(err, rowIdx)
+				row = rowIdx
 			}
-			return types.Value{}, 0, err
+			return types.Value{}, 0, typeMismatchAt(entry, row, dberr.Sprintf("the parameter $%s binds a NULL value from step %d column %d into non-null Array element type %s", entry.Ident, step, colIdx+1, dberr.IdentOf(elem)))
 		}
 		sz := account.ValueMemorySize(cell)
 		if err := acct.Pass(sz); err != nil {
@@ -556,7 +597,18 @@ func encodeIndices(indices []int) string {
 }
 
 func typeMismatch(entry bind.ParamEntry, msg dberr.Msg) error {
-	return dberr.NewMsg(reasons.TypeMismatch, msg, dberr.FieldInt(reasons.MetadataSqlOffset, int64(entry.Pos)))
+	return typeMismatchAt(entry, -1, msg)
+}
+
+func typeMismatchAt(entry bind.ParamEntry, row int, msg dberr.Msg) error {
+	err := dberr.NewMsg(reasons.TypeMismatch, msg, dberr.FieldInt(reasons.MetadataSqlOffset, int64(entry.Pos)))
+	if row < 0 {
+		row = entry.ValueRow - 1
+	}
+	if row >= 0 {
+		return bind.AtRow(err, row)
+	}
+	return err
 }
 
 // InvalidParamName returns a non-echoing INVALID_VALUE error for a step_params

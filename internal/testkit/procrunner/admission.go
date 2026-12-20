@@ -90,8 +90,10 @@ func (a *Admission) Holds(t *testing.T) bool {
 // no place while the test waits for its parallel subtests and runs its
 // cleanups after them. So AdmitWeight runs the subtest "admit", which runs the
 // parallel subtest "wait" and waits for the reservation in a cleanup. If a
-// partial -run pattern filters out the subtest "admit", AdmitWeight acquires
-// the reservation directly and releases it in t.Cleanup.
+// partial -run pattern filters out the subtest "admit", AdmitWeight reserves
+// immediately only when no waiter is queued and the weight fits, releasing it
+// in t.Cleanup; otherwise it fails t instead of waiting while holding a
+// -parallel place.
 func (a *Admission) AdmitWeight(t *testing.T, weight MemoryBytes) {
 	t.Helper()
 	a.admit(t, t.Name(), weight)
@@ -115,9 +117,15 @@ func (a *Admission) admit(t *testing.T, name string, weight MemoryBytes) {
 		t.Cleanup(func() { acquired = a.acquire(name, weight) })
 	})
 	if !ran {
-		// A partial -run pattern filtered out the "admit" subtest, so acquire
-		// directly to keep the reservation active for the selected children.
-		acquired = a.acquire(name, weight)
+		// A partial -run pattern filtered out the "admit" subtest, so waiting
+		// here would hold a -parallel place and deadlock admitted tests'
+		// parallel subtests. Reserve only if no waiter is queued and the weight
+		// fits immediately.
+		var ok bool
+		acquired, ok = a.tryAcquire(name, weight)
+		if !ok {
+			t.Fatalf("procrunner: cannot wait for admission of %s because -run filtered out the \"admit\" subtest; include \"admit\" in -run or avoid running concurrent filtered tests exceeding the budget", name)
+		}
 	}
 	if acquired {
 		t.Cleanup(func() { a.release(name) })
@@ -142,6 +150,31 @@ func (a *Admission) holdsLocked(name string) bool {
 		}
 		cur = parent
 	}
+}
+
+// tryAcquire reserves weight (clamped to the budget) for name without waiting
+// if no waiter is queued and the weight fits immediately. It reports
+// acquired=true when this call recorded a new reservation (so the caller must
+// release it), and ok=false when acquiring would have to wait.
+func (a *Admission) tryAcquire(name string, weight MemoryBytes) (acquired, ok bool) {
+	if a.budget == 0 {
+		return false, true
+	}
+	if weight == 0 {
+		return false, false
+	}
+	effective := min(weight, a.budget)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.holdsLocked(name) {
+		return false, true
+	}
+	if a.nextTicket != a.serving || a.used > a.budget-effective {
+		return false, false
+	}
+	a.used += effective
+	a.held[name] = effective
+	return true, true
 }
 
 // acquire waits in FIFO ticket order until weight (clamped to the budget) fits

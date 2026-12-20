@@ -236,13 +236,37 @@ func TestALongerPageTokenFailsBeforeItsBase64IsDecoded(t *testing.T) {
 	if _, err := base64.RawURLEncoding.Strict().DecodeString(overValid); err != nil {
 		t.Fatalf("over-limit token is not valid strict RawURLEncoding base64: %v", err)
 	}
+	huge := strings.Repeat("A", 4*maxEncodedPageTokenBytes)
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(huge); err != nil {
+		t.Fatalf("huge token is not valid strict RawURLEncoding base64: %v", err)
+	}
 	for _, tok := range []string{
 		atLimit + "A",
 		overValid,
-		strings.Repeat("A", 4*maxEncodedPageTokenBytes),
+		huge,
 	} {
 		if _, err := decodePageToken(tok, fp, nil); err == nil || err.Error() != invalidPageToken().Error() {
 			t.Errorf("token of %d bytes returned %v, want invalidPageToken", len(tok), err)
+		}
+	}
+	// Prove the length gate returns before DecodeString allocates the decoded
+	// buffer (decoding overValid or huge allocates hundreds of KiB or >1 MiB).
+	var err error
+	baseAllocs := testing.AllocsPerRun(100, func() {
+		err = invalidPageToken()
+	})
+	if err == nil {
+		t.Fatal("invalidPageToken returned nil")
+	}
+	for _, tok := range []string{overValid, huge} {
+		allocs := testing.AllocsPerRun(100, func() {
+			_, err = decodePageToken(tok, fp, nil)
+		})
+		if err == nil || err.Error() != invalidPageToken().Error() {
+			t.Fatalf("token of %d bytes returned %v, want invalidPageToken", len(tok), err)
+		}
+		if allocs > baseAllocs {
+			t.Errorf("token of %d bytes allocated %v times, want at most %v (invalidPageToken without Base64 decode)", len(tok), allocs, baseAllocs)
 		}
 	}
 }

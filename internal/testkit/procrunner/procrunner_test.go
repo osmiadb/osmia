@@ -665,8 +665,9 @@ func TestAdmissionConcurrentAncestorWaiterDoesNotDeadlockOnOversizedWeight(t *te
 }
 
 const (
-	admitFilteredEnv = "PROCRUNNER_ADMIT_FILTERED"
-	admitZeroEnv     = "PROCRUNNER_ADMIT_ZERO"
+	admitFilteredEnv     = "PROCRUNNER_ADMIT_FILTERED"
+	admitFilteredFullEnv = "PROCRUNNER_ADMIT_FILTERED_FULL"
+	admitZeroEnv         = "PROCRUNNER_ADMIT_ZERO"
 )
 
 func TestAdmitWeightAcquiresWhenAdmitSubtestFilteredOut(t *testing.T) {
@@ -700,6 +701,90 @@ func TestAdmitWeightAcquiresWhenAdmitSubtestFilteredOut(t *testing.T) {
 	t.Run("combo", func(t *testing.T) {
 		if !a.Holds(t) {
 			t.Fatalf("%s holds no reservation under filtered -run", t.Name())
+		}
+	})
+}
+
+func TestAdmitWeightFilteredOutFailsWhenUnavailable(t *testing.T) {
+	if os.Getenv(admitFilteredFullEnv) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"-test.run=^" + t.Name() + "$/combo", "-test.parallel=1"}
+		p, err := Start(context.Background(), Command{Path: exe, Args: args, Env: []string{admitFilteredFullEnv + "=1"}, Limit: time.Minute}, func(b []byte) string { return string(b) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit, err := p.Wait()
+		if err != nil || exit.Code() != 1 {
+			t.Fatalf("child = %v, %v, want exit 1; stdout: %q; stderr: %q", exit, err, p.Lines(Stdout), p.Lines(Stderr))
+		}
+		if !slices.ContainsFunc(p.Lines(Stdout), func(line string) bool {
+			return strings.Contains(line, `filtered out the "admit" subtest`)
+		}) {
+			t.Errorf("stdout %q does not explain filtered \"admit\" subtest", p.Lines(Stdout))
+		}
+		return
+	}
+	a := NewAdmission(1)
+	if !a.acquire("holder", 1) {
+		t.Fatal("holder did not acquire budget")
+	}
+	t.Cleanup(func() { a.release("holder") })
+	a.AdmitWeight(t, 1)
+	t.Run("combo", func(t *testing.T) {
+		t.Error("combo ran without admission")
+	})
+}
+
+func TestAdmissionTryAcquire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		unbounded := NewAdmission(0)
+		if acquired, ok := unbounded.tryAcquire("u", 1); acquired || !ok || len(unbounded.held) != 0 {
+			t.Fatalf("unbounded tryAcquire = (%v, %v) held=%v, want (false, true) and empty", acquired, ok, unbounded.held)
+		}
+
+		a := NewAdmission(2)
+		if acquired, ok := a.tryAcquire("fit", 1); !acquired || !ok || a.used != 1 {
+			t.Fatalf("fit tryAcquire = (%v, %v) used=%d, want (true, true) and 1", acquired, ok, a.used)
+		}
+		// Same name and descendant are re-entrant no-ops.
+		if acquired, ok := a.tryAcquire("fit", 1); acquired || !ok || a.used != 1 {
+			t.Fatalf("same-name tryAcquire = (%v, %v) used=%d, want (false, true) and 1", acquired, ok, a.used)
+		}
+		if acquired, ok := a.tryAcquire("fit/sub", 2); acquired || !ok || a.used != 1 {
+			t.Fatalf("descendant tryAcquire = (%v, %v) used=%d, want (false, true) and 1", acquired, ok, a.used)
+		}
+		// Queue a waiter needing the full budget; a smaller tryAcquire must not
+		// bypass the waiting head even though 1 byte is still free.
+		var wg sync.WaitGroup
+		var queuedWon atomic.Bool
+		wg.Go(func() { queuedWon.Store(a.acquire("queued", 2)) })
+		synctest.Wait()
+		if acquired, ok := a.tryAcquire("bypass", 1); acquired || ok || a.used != 1 {
+			if acquired {
+				a.release("bypass")
+			}
+			t.Errorf("bypass tryAcquire = (%v, %v) used=%d, want (false, false) and 1", acquired, ok, a.used)
+		}
+		a.release("fit")
+		wg.Wait()
+		if !queuedWon.Load() || a.used != 2 {
+			t.Fatalf("queuedWon=%v used=%d, want true and 2", queuedWon.Load(), a.used)
+		}
+		// Budget is full with no waiter queued.
+		if acquired, ok := a.tryAcquire("full", 1); acquired || ok || a.used != 2 {
+			t.Fatalf("full tryAcquire = (%v, %v) used=%d, want (false, false) and 2", acquired, ok, a.used)
+		}
+		a.release("queued")
+		// Oversized weight clamps to budget when empty and unqueued.
+		if acquired, ok := a.tryAcquire("over", 5); !acquired || !ok || a.used != 2 || a.held["over"] != 2 {
+			t.Fatalf("over tryAcquire = (%v, %v) used=%d held[over]=%d, want (true, true), 2, 2", acquired, ok, a.used, a.held["over"])
+		}
+		a.release("over")
+		if a.used != 0 || len(a.held) != 0 {
+			t.Fatalf("after release: used=%d held=%v, want 0 and empty", a.used, a.held)
 		}
 	})
 }

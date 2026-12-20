@@ -381,7 +381,7 @@ var firstDay, lastDay = civilDay(1, 1, 1), civilDay(9999, 12, 31)
 func civilDay(y, m, d int64) int32 {
 	day, err := timeval.DateFromCivil(y, m, d)
 	if err != nil {
-		panic("plan: the DATE " + err.Error())
+		panic("plan: the DATE " + err.Error()) // unreachable: called only with constant dates (1,1,1) and (9999,12,31) at init
 	}
 	return day.Days()
 }

@@ -112,7 +112,11 @@ func TestTheCatalogRefusesIndexesAndConstraintsThatBreakTheRules(t *testing.T) {
 		if _, err := EncodeDescriptor(tbl); err == nil {
 			t.Errorf("EncodeDescriptor of %s: no error", c.name)
 		}
-		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tableMessage(tbl)}})
+		tm, err := tableMessage(tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tm}})
 		if _, err := DecodeDescriptor(9, value); err == nil {
 			t.Errorf("DecodeDescriptor of %s: no error", c.name)
 		}

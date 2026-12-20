@@ -75,11 +75,11 @@ var (
 	eventSystemColumns = func() []StreamColumn {
 		headers, err := types.MapOf(types.Of(types.String), types.Of(types.String))
 		if err != nil {
-			panic("catalog: a Map cannot have STRING keys and values: " + err.Error())
+			panic("catalog: a Map cannot have STRING keys and values: " + err.Error()) // unreachable: constant valid key/value types
 		}
 		causedBy, err := types.ArrayOf(types.Of(types.UUID))
 		if err != nil {
-			panic("catalog: an Array cannot have UUID elements: " + err.Error())
+			panic("catalog: an Array cannot have UUID elements: " + err.Error()) // unreachable: constant valid element type
 		}
 		return []StreamColumn{
 			{Name: "_event_id", Type: types.Of(types.UUID)},
@@ -144,7 +144,7 @@ func withTick(cols []StreamColumn) []StreamColumn {
 func mustNullable(t types.Type) types.Type {
 	n, err := types.NullableOf(t)
 	if err != nil {
-		panic("catalog: the type " + t.String() + " cannot be Nullable: " + err.Error())
+		panic("catalog: the type " + t.String() + " cannot be Nullable: " + err.Error()) // unreachable: called only on STRING and TIMESTAMP at init
 	}
 	return n
 }
@@ -203,7 +203,7 @@ func (d DeadLetters) UnsettledColumns() []StreamColumn {
 func EventSystemColumnIdent(col int) dberr.Ident {
 	vn, err := types.ParseName("column", eventSystemColumns[col].Name)
 	if err != nil {
-		panic("catalog: invalid event system column name: " + err.Error())
+		panic("catalog: invalid event system column name: " + err.Error()) // unreachable: eventSystemColumns holds valid constant names
 	}
 	return dberr.IdentOf(vn)
 }
@@ -213,7 +213,7 @@ func EventSystemColumnIdent(col int) dberr.Ident {
 func DeadLetterSystemColumnIdent(col int) dberr.Ident {
 	vn, err := types.ParseName("column", deadLetterSystemColumns[col].Name)
 	if err != nil {
-		panic("catalog: invalid dead letter system column name: " + err.Error())
+		panic("catalog: invalid dead letter system column name: " + err.Error()) // unreachable: deadLetterSystemColumns holds valid constant names
 	}
 	return dberr.IdentOf(vn)
 }
@@ -223,7 +223,7 @@ func DeadLetterSystemColumnIdent(col int) dberr.Ident {
 func UnsettledSystemColumnIdent(col int) dberr.Ident {
 	vn, err := types.ParseName("column", unsettledSystemColumns[col].Name)
 	if err != nil {
-		panic("catalog: invalid unsettled system column name: " + err.Error())
+		panic("catalog: invalid unsettled system column name: " + err.Error()) // unreachable: unsettledSystemColumns holds valid constant names
 	}
 	return dberr.IdentOf(vn)
 }

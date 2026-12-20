@@ -715,7 +715,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			lenient: true,
 		}
 	}
-	panic(fmt.Sprintf("bind: the parameter has the rule %d, which is no rule of the list", rule))
+	panic(fmt.Sprintf("bind: the parameter has the rule %d, which is no rule of the list", rule)) // unreachable: exhaustive switch covers all sqltypes.ArgRule values
 }
 
 // overKind reports whether t is a nominal type over a base type of the kind
@@ -804,7 +804,7 @@ var maxDecimalTable = sync.OnceValue(func() [decimal.MaxDigits + 1]types.Type {
 	for s := range decimal.MaxDigits + 1 {
 		t, err := types.DecimalOf(decimal.MaxDigits, s)
 		if err != nil {
-			panic(fmt.Sprintf("bind: invalid decimal scale %d: %v", s, err))
+			panic(fmt.Sprintf("bind: invalid decimal scale %d: %v", s, err)) // unreachable: loop bounds s to 0..decimal.MaxDigits
 		}
 		tbl[s] = t
 	}

@@ -174,6 +174,7 @@ type Request struct {
 // *CreateConsumer, *AlterConsumer, *DropConsumer, *DropOutbox, or *Nothing.
 type Statement interface {
 	bound()
+	accept(v statementVisitor)
 }
 
 // Table is a table that a statement reads or writes.

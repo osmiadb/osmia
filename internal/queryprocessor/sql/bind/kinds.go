@@ -21,7 +21,7 @@ func ListColumns(cols []systemviews.Column) []Column {
 	for i, c := range cols {
 		t, err := listColumnType(c)
 		if err != nil {
-			panic("bind: the list of the system views gives the column " + c.Name() + " the type " + c.TypeName() + ", which the DB does not have: " + err.Error())
+			panic("bind: the list of the system views gives the column " + c.Name() + " the type " + c.TypeName() + ", which the DB does not have: " + err.Error()) // unreachable: generated system view definitions contain only valid types
 		}
 		out[i] = Column{Name: c.Name(), Type: t}
 	}

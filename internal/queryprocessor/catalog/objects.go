@@ -33,7 +33,7 @@ const (
 func PublicNameIdent() dberr.Ident {
 	vn, err := types.ParseName("schema", PublicName)
 	if err != nil {
-		panic("catalog: invalid public namespace name: " + err.Error())
+		panic("catalog: invalid public namespace name: " + err.Error()) // unreachable: PublicName is a valid constant name
 	}
 	return dberr.IdentOf(vn)
 }
@@ -392,26 +392,21 @@ type Named[T Descriptor] struct {
 type Listable interface {
 	*Table | *Stream | *Queue | *Consumer | *Schedule | *NominalType
 	Descriptor
+	listableKind() ObjectKind
 }
+
+func (*Table) listableKind() ObjectKind       { return KindTable }
+func (*Stream) listableKind() ObjectKind      { return KindStream }
+func (*Queue) listableKind() ObjectKind       { return KindQueue }
+func (*Consumer) listableKind() ObjectKind    { return KindConsumer }
+func (*Schedule) listableKind() ObjectKind    { return KindSchedule }
+func (*NominalType) listableKind() ObjectKind { return KindType }
 
 // listableKind returns the kind of the objects that the definitions of type
 // T belong to.
 func listableKind[T Listable]() ObjectKind {
-	switch any(*new(T)).(type) {
-	case *Table:
-		return KindTable
-	case *Stream:
-		return KindStream
-	case *Queue:
-		return KindQueue
-	case *Consumer:
-		return KindConsumer
-	case *Schedule:
-		return KindSchedule
-	case *NominalType:
-		return KindType
-	}
-	panic("catalog: a Listable type has no kind")
+	var zero T
+	return zero.listableKind()
 }
 
 // ListObjects returns the objects of the kind of T in the catalog that scan

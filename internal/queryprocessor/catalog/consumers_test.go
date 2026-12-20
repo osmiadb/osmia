@@ -206,7 +206,11 @@ func TestAStreamKeepsItsConsumers(t *testing.T) {
 		if value, err := EncodeDescriptor(s); err == nil {
 			t.Errorf("%s: EncodeDescriptor = %x, want an error", c.name, value)
 		}
-		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: streamMessage(s)}})
+		sm, err := streamMessage(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: sm}})
 		if got, err := DecodeDescriptor(9, value); err == nil {
 			t.Errorf("%s: DecodeDescriptor = %+v, want an error", c.name, got)
 		}
@@ -286,7 +290,10 @@ func TestTheCatalogRefusesADeliveryValueThatTheMessageMarksAsMissing(t *testing.
 	} {
 		cm := consumerMessage(newConsumer(5))
 		c.change(marks{&cm.HasDeadLetterMaxAge, &cm.HasDeadLetterMaxSize, &cm.HasDeadLetterMaxSizePerTenant, &cm.DeadLetterMaxAgeMicros, &cm.DeadLetterMaxSizeBytes, &cm.DeadLetterMaxSizePerTenantBytes})
-		qm := queueMessage(newQueue(5))
+		qm, err := queueMessage(newQueue(5))
+		if err != nil {
+			t.Fatal(err)
+		}
 		c.change(marks{&qm.HasDeadLetterMaxAge, &qm.HasDeadLetterMaxSize, &qm.HasDeadLetterMaxSizePerTenant, &qm.DeadLetterMaxAgeMicros, &qm.DeadLetterMaxSizeBytes, &qm.DeadLetterMaxSizePerTenantBytes})
 		sm := scheduleMessage(newSchedule(5))
 		c.change(marks{hasAge: &sm.HasDeadLetterMaxAge, hasSize: &sm.HasDeadLetterMaxSize, age: &sm.DeadLetterMaxAgeMicros, size: &sm.DeadLetterMaxSizeBytes})

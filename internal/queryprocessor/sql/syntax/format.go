@@ -90,7 +90,7 @@ func level(e Expr) int {
 	case *Literal, *TypedLiteral, *Param, *ColumnRef, *Tuple, *Case, *Cast, *Call, *Optional, *Exists, *Subquery, *ArrayLit, *ArrayQuery, *StructLit, *MapLit:
 		return precAtom
 	}
-	panic("syntax: an expression of an unknown type")
+	panic("syntax: an expression of an unknown type") // unreachable: Expr is sealed to the cases above
 }
 
 func unaryLevel(op UnaryOp) int {
@@ -100,7 +100,7 @@ func unaryLevel(op UnaryOp) int {
 	case OpNeg:
 		return precUnary
 	}
-	panic("syntax: an unknown unary operator")
+	panic("syntax: an unknown unary operator") // unreachable: UnaryOp has only OpNot and OpNeg
 }
 
 // binaryOp returns the text and the level of the operator of a Binary: a
@@ -125,7 +125,7 @@ func binaryOp(op BinaryOp) (string, int) {
 		return " IS NOT DISTINCT FROM ", precIs
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpJSON, OpJSONText, OpIndex, OpField, OpProject:
 	}
-	panic("syntax: a Binary holds only a comparison or IS [NOT] DISTINCT FROM")
+	panic("syntax: a Binary holds only a comparison or IS [NOT] DISTINCT FROM") // unreachable: parser puts only comparison/distinct ops in Binary
 }
 
 // stepOp returns the text and the level of the operator of a Step of a
@@ -155,7 +155,7 @@ func stepOp(op BinaryOp) (string, int) {
 		return ".(", precPostfix
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpDistinct, OpNotDistinct:
 	}
-	panic("syntax: a Step holds only an arithmetic or a postfix operator")
+	panic("syntax: a Step holds only an arithmetic or a postfix operator") // unreachable: fold puts only arithmetic/postfix ops in Step
 }
 
 func chainOp(op ChainOp) (string, int) {
@@ -167,7 +167,7 @@ func chainOp(op ChainOp) (string, int) {
 	case OpConcat:
 		return " || ", precConcat
 	}
-	panic("syntax: an unknown chain operator")
+	panic("syntax: an unknown chain operator") // unreachable: ChainOp has only OpOr, OpAnd, and OpConcat
 }
 
 // operand writes e as an operand that must be at the level min or tighter,
@@ -303,7 +303,7 @@ func (f *formatter) expr(e Expr) {
 		}
 		f.b.WriteByte(']')
 	default:
-		panic("syntax: an expression of an unknown type")
+		panic("syntax: an expression of an unknown type") // unreachable: Expr is sealed to the cases above
 	}
 }
 
@@ -317,16 +317,19 @@ func (f *formatter) literal(e *Literal) {
 	switch e.Kind {
 	case LiteralInt, LiteralDecimal, LiteralFloat, LiteralBool:
 		f.b.WriteString(e.Text.Raw())
+		return
 	case LiteralString:
 		f.quote(e.Text.Raw(), '\'')
+		return
 	case LiteralBytes:
 		f.b.WriteByte('X')
 		f.quote(e.Text.Raw(), '\'')
+		return
 	case LiteralNull:
 		f.b.WriteString("NULL")
-	default:
-		panic("syntax: a literal of an unknown kind")
+		return
 	}
+	panic("syntax: a literal of an unknown kind") // unreachable: parser constructs only the LiteralKind constants above
 }
 
 // path writes names joined by '.'.
@@ -524,7 +527,7 @@ func typeKindName(k TypeKind) string {
 		return "MAP"
 	case TypeNamed:
 	}
-	panic("syntax: a named type or a type of an unknown kind has no built-in name")
+	panic("syntax: a named type or a type of an unknown kind has no built-in name") // unreachable: typ handles TypeNamed before calling typeKindName
 }
 
 func (f *formatter) typ(t *Type) {
@@ -693,7 +696,7 @@ func (f *formatter) tableRef(r TableRef) {
 			f.b.WriteByte(')')
 		}
 	default:
-		panic("syntax: a table of an unknown type")
+		panic("syntax: a table of an unknown type") // unreachable: TableRef is sealed to TableName and TableFunc
 	}
 }
 

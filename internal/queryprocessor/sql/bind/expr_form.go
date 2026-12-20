@@ -68,7 +68,7 @@ func MatchColumnOrigin[R any](o ColumnOrigin, c ColumnOriginCases[R]) R {
 	case columnOriginLink:
 		return c.Link(*o.link)
 	}
-	panic(fmt.Sprintf("bind: invalid ColumnOrigin kind %d", o.kind))
+	panic(fmt.Sprintf("bind: invalid ColumnOrigin kind %d", o.kind)) // unreachable: only LocalColumn, OuterColumn, and LinkColumnRef construct ColumnOrigin
 }
 
 // NegatableKind identifies the positive condition that a NegatedForm negates.
@@ -102,7 +102,7 @@ func MatchNegatableKind[R any](k NegatableKind, c NegatableKindCases[R]) R {
 	case NegatedIsNull:
 		return c.IsNull()
 	}
-	panic(fmt.Sprintf("bind: invalid NegatableKind %d", k))
+	panic(fmt.Sprintf("bind: invalid NegatableKind %d", k)) // unreachable: exhaustive switch covers all NegatableKind values
 }
 
 // HasKind identifies the array membership predicate of a HasForm.
@@ -136,7 +136,7 @@ func MatchHasKind[R any](k HasKind, c HasKindCases[R]) R {
 	case HasAll:
 		return c.All()
 	}
-	panic(fmt.Sprintf("bind: invalid HasKind %d", k))
+	panic(fmt.Sprintf("bind: invalid HasKind %d", k)) // unreachable: exhaustive switch covers all HasKind values
 }
 
 // ExprForm is the sealed set of mutually exclusive expression shapes that the

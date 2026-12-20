@@ -64,7 +64,7 @@ import (
 // *DropStream, *TruncateStream, *Emit, *Cancel, *TriggerSchedule, *Settle,
 // *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
 // *CreateConsumer, *AlterConsumer, *DropConsumer, *CreateSchedule,
-// *AlterSchedule, *DropSchedule, or *Nothing.
+// *AlterSchedule, *DropSchedule, *DropOutbox, or *Nothing.
 type Plan interface {
 	planned()
 }
@@ -381,174 +381,166 @@ func Build(s bind.Statement) Plan {
 
 // build returns the plan of the bound statement s, before cover.
 func build(s bind.Statement, b *builder) Plan {
-	switch s := s.(type) {
-	case *bind.Select:
-		if s.Switch != nil {
-			return b.switchSelect(s)
-		}
-		out := &Select{Subplans: b.nested(s.Nested), Columns: s.Columns, ExcludingFenced: s.ExcludingFenced}
-		out.Root, out.Page = b.selectRoot(&s.Query, s.Paginated)
-		return out
-	case *bind.Explain:
-		return &Explain{Of: Build(s.Statement)}
-	case *bind.Insert:
-		p := &Insert{
-			Subplans:        b.nested(s.Nested),
-			Table:           s.Table,
-			Targets:         s.Targets,
-			Rows:            evalMatrix(s.Rows),
-			RowIndexed:      s.RowIndexed,
-			ErrorRowIndexed: s.ErrorRowIndexed,
-			OnRowErrorSkip:  s.OnRowErrorSkip,
-			StreamDirect:    s.StreamDirect,
-			FillsTenant:     s.FillsTenant,
-			Defaults:        s.Defaults,
-			Generated:       s.Generated,
-			AutoIncrement:   s.AutoIncrement,
-			OnConflict:      s.OnConflict,
-			Returning:       returningOf(s.Returning),
-		}
-		if s.Query != nil {
-			p.Source = b.query(s.Query)
-			if proj, ok := p.Source.(*Project); ok {
-				proj.Batch = true
+	return bind.MatchStatement(s, bind.StatementCases[Plan]{
+		Select: func(s *bind.Select) Plan {
+			if s.Switch != nil {
+				return b.switchSelect(s)
 			}
-		}
-		return p
-	case *bind.Update:
-		u := &Update{
-			Subplans:      b.nested(s.Nested),
-			Scan:          buildScan(s.Table, 0, s.Where, s.Order, false, Place{}),
-			Where:         s.Where.AsOptEval(),
-			Targets:       s.Targets,
-			Values:        bind.AsEvalSlice(s.Values),
-			Optional:      s.Optional,
-			Generated:     s.Generated,
-			AutoIncrement: s.AutoIncrement,
-			Returning:     returningOf(s.Returning),
-		}
-		u.Written = written(&u.Scan, s.Rows)
-		return u
-	case *bind.Delete:
-		d := &Delete{
-			Subplans:  b.nested(s.Nested),
-			Scan:      buildScan(s.Table, 0, s.Where, s.Order, false, Place{}),
-			Where:     s.Where.AsOptEval(),
-			Returning: returningOf(s.Returning),
-		}
-		d.Written = written(&d.Scan, s.Rows)
-		return d
-	case *bind.TruncateTable:
-		return &TruncateTable{*s}
-	case *bind.SetAutoIncrement:
-		return &SetAutoIncrement{Subplans: b.nested(s.Nested), Table: s.Table, Pos: s.Pos, Value: s.Value.AsEval()}
-	case *bind.PurgeTenant:
-		return &PurgeTenant{*s}
-	case *bind.FenceTenant:
-		return &FenceTenant{Subplans: b.nested(s.Nested), Replace: s.Replace.AsOptEval(), Force: s.Force}
-	case *bind.UnfenceTenant:
-		return &UnfenceTenant{*s}
-	case *bind.CreateSchema:
-		return &CreateSchema{*s}
-	case *bind.DropSchema:
-		return &DropSchema{*s}
-	case *bind.CreateType:
-		return &CreateType{*s}
-	case *bind.DropType:
-		return &DropType{*s}
-	case *bind.CreateTable:
-		return &CreateTable{*s}
-	case *bind.DropTable:
-		return &DropTable{*s}
-	case *bind.AlterTable:
-		return &AlterTable{*s}
-	case *bind.CreateStream:
-		return &CreateStream{*s}
-	case *bind.AlterStream:
-		return &AlterStream{*s}
-	case *bind.DropStream:
-		return &DropStream{*s}
-	case *bind.TruncateStream:
-		return &TruncateStream{*s}
-	case *bind.CreateQueue:
-		return &CreateQueue{*s}
-	case *bind.TruncateQueue:
-		return &TruncateQueue{*s}
-	case *bind.Emit:
-		e := &Emit{
-			Subplans:        b.nested(s.Nested),
-			Stream:          s.Stream,
-			Checks:          s.Checks,
-			Targets:         s.Targets,
-			FillsTenant:     s.FillsTenant,
-			Defaults:        s.Defaults,
-			Generated:       s.Generated,
-			Rows:            evalMatrix(s.Rows),
-			HasOrderingKey:  s.HasOrderingKey,
-			HasHeaders:      s.HasHeaders,
-			Visible:         s.Visible,
-			Named:           s.Named,
-			IgnoreConflict:  s.IgnoreConflict,
-			Returning:       returningOf(s.Returning),
-			Deferred:        s.Deferred,
-			RowIndexed:      s.RowIndexed,
-			ErrorRowIndexed: s.ErrorRowIndexed,
-			OnRowErrorSkip:  s.OnRowErrorSkip,
-			Async:           s.Async,
-		}
-		if s.Query != nil {
-			e.Source = b.query(s.Query)
-		}
-		return e
-	case *bind.Cancel:
-		return &Cancel{Subplans: b.nested(s.Nested), Target: s.Target, Receipt: s.Receipt.AsOptEval(), Name: s.Name.AsOptEval()}
-	case *bind.TriggerSchedule:
-		return &TriggerSchedule{Subplans: b.nested(s.Nested), Schedule: s.Schedule, At: s.At.AsOptEval(), Returning: returningOf(s.Returning), Deferred: s.Deferred}
-	case *bind.Settle:
-		return &Settle{Subplans: b.nested(s.Nested), Action: s.Action, Target: s.Target, Receipt: s.Receipt.AsEval(), Delay: s.Delay.AsOptEval(), Reason: s.Reason.AsOptEval()}
-	case *bind.InsertDeadLetters:
-		p := &InsertDeadLetters{
-			Subplans:        b.nested(s.Nested),
-			Target:          s.Target,
-			Checks:          s.Checks,
-			Targets:         s.Targets,
-			EventTargets:    s.EventTargets,
-			FillsTenant:     s.FillsTenant,
-			Defaults:        s.Defaults,
-			Generated:       s.Generated,
-			Rows:            evalMatrix(s.Rows),
-			RowIndexed:      s.RowIndexed,
-			ErrorRowIndexed: s.ErrorRowIndexed,
-			OnRowErrorSkip:  s.OnRowErrorSkip,
-			Returning:       returningOf(s.Returning),
-			Deferred:        s.Deferred,
-		}
-		if s.Query != nil {
-			p.Source = b.query(s.Query)
-		}
-		return p
-	case *bind.Redrive:
-		return &Redrive{Subplans: b.nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
-	case *bind.DeleteDeadLetters:
-		return &DeleteDeadLetters{Subplans: b.nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
-	case *bind.SeekConsumer:
-		return &SeekConsumer{Subplans: b.nested(s.Nested), Consumer: s.Consumer, Schema: s.Schema, Object: s.Object, NameIdent: s.NameIdent, To: s.To, Value: s.Value.AsOptEval()}
-	case *bind.CreateConsumer:
-		return &CreateConsumer{*s}
-	case *bind.AlterConsumer:
-		return &AlterConsumer{*s}
-	case *bind.DropConsumer:
-		return &DropConsumer{*s}
-	case *bind.CreateSchedule:
-		return &CreateSchedule{*s}
-	case *bind.AlterSchedule:
-		return &AlterSchedule{*s}
-	case *bind.DropSchedule:
-		return &DropSchedule{*s}
-	case *bind.Nothing:
-		return &Nothing{}
-	}
-	panic("plan: a bound statement of an unknown kind")
+			out := &Select{Subplans: b.nested(s.Nested), Columns: s.Columns, ExcludingFenced: s.ExcludingFenced}
+			out.Root, out.Page = b.selectRoot(&s.Query, s.Paginated)
+			return out
+		},
+		Explain: func(s *bind.Explain) Plan { return &Explain{Of: Build(s.Statement)} },
+		Insert: func(s *bind.Insert) Plan {
+			p := &Insert{
+				Subplans:        b.nested(s.Nested),
+				Table:           s.Table,
+				Targets:         s.Targets,
+				Rows:            evalMatrix(s.Rows),
+				RowIndexed:      s.RowIndexed,
+				ErrorRowIndexed: s.ErrorRowIndexed,
+				OnRowErrorSkip:  s.OnRowErrorSkip,
+				StreamDirect:    s.StreamDirect,
+				FillsTenant:     s.FillsTenant,
+				Defaults:        s.Defaults,
+				Generated:       s.Generated,
+				AutoIncrement:   s.AutoIncrement,
+				OnConflict:      s.OnConflict,
+				Returning:       returningOf(s.Returning),
+			}
+			if s.Query != nil {
+				p.Source = b.query(s.Query)
+				if proj, ok := p.Source.(*Project); ok {
+					proj.Batch = true
+				}
+			}
+			return p
+		},
+		Update: func(s *bind.Update) Plan {
+			u := &Update{
+				Subplans:      b.nested(s.Nested),
+				Scan:          buildScan(s.Table, 0, s.Where, s.Order, false, Place{}),
+				Where:         s.Where.AsOptEval(),
+				Targets:       s.Targets,
+				Values:        bind.AsEvalSlice(s.Values),
+				Optional:      s.Optional,
+				Generated:     s.Generated,
+				AutoIncrement: s.AutoIncrement,
+				Returning:     returningOf(s.Returning),
+			}
+			u.Written = written(&u.Scan, s.Rows)
+			return u
+		},
+		Delete: func(s *bind.Delete) Plan {
+			d := &Delete{
+				Subplans:  b.nested(s.Nested),
+				Scan:      buildScan(s.Table, 0, s.Where, s.Order, false, Place{}),
+				Where:     s.Where.AsOptEval(),
+				Returning: returningOf(s.Returning),
+			}
+			d.Written = written(&d.Scan, s.Rows)
+			return d
+		},
+		TruncateTable: func(s *bind.TruncateTable) Plan { return &TruncateTable{*s} },
+		SetAutoIncrement: func(s *bind.SetAutoIncrement) Plan {
+			return &SetAutoIncrement{Subplans: b.nested(s.Nested), Table: s.Table, Pos: s.Pos, Value: s.Value.AsEval()}
+		},
+		PurgeTenant: func(s *bind.PurgeTenant) Plan { return &PurgeTenant{*s} },
+		FenceTenant: func(s *bind.FenceTenant) Plan {
+			return &FenceTenant{Subplans: b.nested(s.Nested), Replace: s.Replace.AsOptEval(), Force: s.Force}
+		},
+		UnfenceTenant:  func(s *bind.UnfenceTenant) Plan { return &UnfenceTenant{*s} },
+		CreateSchema:   func(s *bind.CreateSchema) Plan { return &CreateSchema{*s} },
+		DropSchema:     func(s *bind.DropSchema) Plan { return &DropSchema{*s} },
+		CreateType:     func(s *bind.CreateType) Plan { return &CreateType{*s} },
+		DropType:       func(s *bind.DropType) Plan { return &DropType{*s} },
+		CreateTable:    func(s *bind.CreateTable) Plan { return &CreateTable{*s} },
+		DropTable:      func(s *bind.DropTable) Plan { return &DropTable{*s} },
+		AlterTable:     func(s *bind.AlterTable) Plan { return &AlterTable{*s} },
+		CreateStream:   func(s *bind.CreateStream) Plan { return &CreateStream{*s} },
+		AlterStream:    func(s *bind.AlterStream) Plan { return &AlterStream{*s} },
+		DropStream:     func(s *bind.DropStream) Plan { return &DropStream{*s} },
+		TruncateStream: func(s *bind.TruncateStream) Plan { return &TruncateStream{*s} },
+		CreateQueue:    func(s *bind.CreateQueue) Plan { return &CreateQueue{*s} },
+		TruncateQueue:  func(s *bind.TruncateQueue) Plan { return &TruncateQueue{*s} },
+		Emit: func(s *bind.Emit) Plan {
+			e := &Emit{
+				Subplans:        b.nested(s.Nested),
+				Stream:          s.Stream,
+				Checks:          s.Checks,
+				Targets:         s.Targets,
+				FillsTenant:     s.FillsTenant,
+				Defaults:        s.Defaults,
+				Generated:       s.Generated,
+				Rows:            evalMatrix(s.Rows),
+				HasOrderingKey:  s.HasOrderingKey,
+				HasHeaders:      s.HasHeaders,
+				Visible:         s.Visible,
+				Named:           s.Named,
+				IgnoreConflict:  s.IgnoreConflict,
+				Returning:       returningOf(s.Returning),
+				Deferred:        s.Deferred,
+				RowIndexed:      s.RowIndexed,
+				ErrorRowIndexed: s.ErrorRowIndexed,
+				OnRowErrorSkip:  s.OnRowErrorSkip,
+				Async:           s.Async,
+			}
+			if s.Query != nil {
+				e.Source = b.query(s.Query)
+			}
+			return e
+		},
+		Cancel: func(s *bind.Cancel) Plan {
+			return &Cancel{Subplans: b.nested(s.Nested), Target: s.Target, Receipt: s.Receipt.AsOptEval(), Name: s.Name.AsOptEval()}
+		},
+		TriggerSchedule: func(s *bind.TriggerSchedule) Plan {
+			return &TriggerSchedule{Subplans: b.nested(s.Nested), Schedule: s.Schedule, At: s.At.AsOptEval(), Returning: returningOf(s.Returning), Deferred: s.Deferred}
+		},
+		Settle: func(s *bind.Settle) Plan {
+			return &Settle{Subplans: b.nested(s.Nested), Action: s.Action, Target: s.Target, Receipt: s.Receipt.AsEval(), Delay: s.Delay.AsOptEval(), Reason: s.Reason.AsOptEval()}
+		},
+		InsertDeadLetters: func(s *bind.InsertDeadLetters) Plan {
+			p := &InsertDeadLetters{
+				Subplans:        b.nested(s.Nested),
+				Target:          s.Target,
+				Checks:          s.Checks,
+				Targets:         s.Targets,
+				EventTargets:    s.EventTargets,
+				FillsTenant:     s.FillsTenant,
+				Defaults:        s.Defaults,
+				Generated:       s.Generated,
+				Rows:            evalMatrix(s.Rows),
+				RowIndexed:      s.RowIndexed,
+				ErrorRowIndexed: s.ErrorRowIndexed,
+				OnRowErrorSkip:  s.OnRowErrorSkip,
+				Returning:       returningOf(s.Returning),
+				Deferred:        s.Deferred,
+			}
+			if s.Query != nil {
+				p.Source = b.query(s.Query)
+			}
+			return p
+		},
+		Redrive: func(s *bind.Redrive) Plan {
+			return &Redrive{Subplans: b.nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
+		},
+		DeleteDeadLetters: func(s *bind.DeleteDeadLetters) Plan {
+			return &DeleteDeadLetters{Subplans: b.nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
+		},
+		SeekConsumer: func(s *bind.SeekConsumer) Plan {
+			return &SeekConsumer{Subplans: b.nested(s.Nested), Consumer: s.Consumer, Schema: s.Schema, Object: s.Object, NameIdent: s.NameIdent, To: s.To, Value: s.Value.AsOptEval()}
+		},
+		CreateConsumer: func(s *bind.CreateConsumer) Plan { return &CreateConsumer{*s} },
+		AlterConsumer:  func(s *bind.AlterConsumer) Plan { return &AlterConsumer{*s} },
+		DropConsumer:   func(s *bind.DropConsumer) Plan { return &DropConsumer{*s} },
+		CreateSchedule: func(s *bind.CreateSchedule) Plan { return &CreateSchedule{*s} },
+		AlterSchedule:  func(s *bind.AlterSchedule) Plan { return &AlterSchedule{*s} },
+		DropSchedule:   func(s *bind.DropSchedule) Plan { return &DropSchedule{*s} },
+		DropOutbox: func(s *bind.DropOutbox) Plan {
+			return &DropOutbox{To: s.To, TenantType: s.TenantType, Tenant: s.Tenant.AsOptEval(), Target: s.Target}
+		},
+		Nothing: func(*bind.Nothing) Plan { return &Nothing{} },
+	})
 }
 
 // Read is a read of a table, of a Stream, or of a Consumer by a statement,

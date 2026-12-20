@@ -71,7 +71,7 @@ func MatchNode[Ctx, R any](n Node, ctx Ctx, h *NodeHandlers[Ctx, R]) R {
 // calling fn on each node. fn must be non-nil.
 func Walk(fn func(Node), roots ...Node) {
 	if fn == nil {
-		panic("plan: Walk called with nil fn")
+		panic("plan: Walk called with nil fn") // caller precondition: fn must be non-nil
 	}
 	walkNodes(fn, roots)
 }

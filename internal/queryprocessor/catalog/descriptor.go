@@ -449,21 +449,42 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 	if err := d.validate(); err != nil {
 		return nil, fmt.Errorf("encode a descriptor: %w", err)
 	}
+	var encErr error
 	msg := MatchDescriptor(d, DescriptorCases[*internalv1.Descriptor]{
 		Namespace: func(*Namespace) *internalv1.Descriptor {
 			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Namespace{Namespace: &internalv1.NamespaceDescriptor{}}}
 		},
 		NominalType: func(n *NominalType) *internalv1.Descriptor {
-			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_NominalType{NominalType: nominalTypeMessage(n)}}
+			m, err := nominalTypeMessage(n)
+			if err != nil {
+				encErr = err
+				return nil
+			}
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_NominalType{NominalType: m}}
 		},
 		Table: func(t *Table) *internalv1.Descriptor {
-			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tableMessage(t)}}
+			m, err := tableMessage(t)
+			if err != nil {
+				encErr = err
+				return nil
+			}
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: m}}
 		},
 		Stream: func(s *Stream) *internalv1.Descriptor {
-			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: streamMessage(s)}}
+			m, err := streamMessage(s)
+			if err != nil {
+				encErr = err
+				return nil
+			}
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: m}}
 		},
 		Queue: func(q *Queue) *internalv1.Descriptor {
-			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: queueMessage(q)}}
+			m, err := queueMessage(q)
+			if err != nil {
+				encErr = err
+				return nil
+			}
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: m}}
 		},
 		Consumer: func(c *Consumer) *internalv1.Descriptor {
 			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Consumer{Consumer: consumerMessage(c)}}
@@ -472,6 +493,9 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: scheduleMessage(s)}}
 		},
 	})
+	if encErr != nil {
+		return nil, fmt.Errorf("encode the descriptor of the %s %d: %w", d.Object().Kind, d.Object().ID, encErr)
+	}
 	value, err := marshal(msg)
 	if err != nil {
 		return nil, fmt.Errorf("encode the descriptor of the %s %d: %w", d.Object().Kind, d.Object().ID, err)
@@ -480,9 +504,13 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 }
 
 // tableMessage returns the message of the definition t.
-func tableMessage(t *Table) *internalv1.TableDescriptor {
+func tableMessage(t *Table) (*internalv1.TableDescriptor, error) {
+	cols, err := columnMessages(t.Columns)
+	if err != nil {
+		return nil, err
+	}
 	msg := &internalv1.TableDescriptor{
-		Columns: columnMessages(t.Columns),
+		Columns: cols,
 		PrimaryKey: &internalv1.PrimaryKeyDescriptor{
 			ConstraintId: uint32(t.PrimaryKey.ID),
 			Name:         t.PrimaryKey.Name,
@@ -522,20 +550,24 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 			TargetUniqueId: uint32(l.TargetUnique),
 		})
 	}
-	return msg
+	return msg, nil
 }
 
 // columnMessages returns the messages of the columns cols.
-func columnMessages(cols []Column) []*internalv1.ColumnDescriptor {
+func columnMessages(cols []Column) ([]*internalv1.ColumnDescriptor, error) {
 	if len(cols) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]*internalv1.ColumnDescriptor, len(cols))
 	for i, c := range cols {
+		typ, err := typeMessage(c.Type)
+		if err != nil {
+			return nil, fmt.Errorf("column %q: %w", c.Name, err)
+		}
 		out[i] = &internalv1.ColumnDescriptor{
 			Id:            uint32(c.ID),
 			Name:          c.Name,
-			Type:          typeMessage(c.Type),
+			Type:          typ,
 			MaxFieldId:    uint32(c.MaxFieldID),
 			DefaultValue:  expressionMessage(c.Default),
 			Generated:     expressionMessage(c.Generated),
@@ -545,7 +577,7 @@ func columnMessages(cols []Column) []*internalv1.ColumnDescriptor {
 			OriginDefaultPayload: c.OriginDefault,
 		}
 	}
-	return out
+	return out, nil
 }
 
 // checkMessages returns the messages of the CHECK constraints checks.
@@ -645,36 +677,57 @@ var kindsOfMessages = func() map[internalv1.TypeKind]types.Kind {
 	return m
 }()
 
-// typeMessage returns the message of the type t, which is complete.
-func typeMessage(t types.Type) *internalv1.ColumnType {
+// typeMessage returns the message of the type t, which is complete. It fails
+// when t contains an unresolved nominal type.
+func typeMessage(t types.Type) (*internalv1.ColumnType, error) {
 	msg := &internalv1.ColumnType{Kind: typeKinds[t.Kind()], Nullable: t.Nullable()}
 	// The other kinds have no argument and no part.
 	switch t.Kind() {
 	case types.Decimal:
 		msg.Precision, msg.Scale = uint32(t.Precision()), uint32(t.Scale())
 	case types.Array:
-		msg.Element = typeMessage(t.Elem())
+		elem, err := typeMessage(t.Elem())
+		if err != nil {
+			return nil, err
+		}
+		msg.Element = elem
 	case types.Map:
-		msg.Key, msg.Element = typeMessage(t.Key()), typeMessage(t.Value())
+		key, err := typeMessage(t.Key())
+		if err != nil {
+			return nil, err
+		}
+		elem, err := typeMessage(t.Value())
+		if err != nil {
+			return nil, err
+		}
+		msg.Key, msg.Element = key, elem
 	case types.Struct:
 		for _, f := range t.Fields() {
-			msg.Fields = append(msg.Fields, &internalv1.StructField{Id: uint32(f.ID), Name: f.Name, Type: typeMessage(f.Type)})
+			ft, err := typeMessage(f.Type)
+			if err != nil {
+				return nil, err
+			}
+			msg.Fields = append(msg.Fields, &internalv1.StructField{Id: uint32(f.ID), Name: f.Name, Type: ft})
 		}
 	case types.Nominal:
 		target := t.NominalTarget()
 		base, ok := t.BaseType()
 		if !ok {
-			panic("catalog: encode unresolved nominal type " + t.String())
+			return nil, fmt.Errorf("encode unresolved nominal type %s", t)
+		}
+		elem, err := typeMessage(base)
+		if err != nil {
+			return nil, err
 		}
 		msg.NominalTypeId = target.ID
 		msg.NominalSchemaName = target.Schema
 		msg.NominalTypeName = target.Name
 		msg.NominalIsTenant = target.IsTenant
-		msg.Element = typeMessage(base)
+		msg.Element = elem
 	case types.Bool, types.Int64, types.Uint64, types.Float64, types.String,
 		types.Bytes, types.UUID, types.Timestamp, types.Date, types.Interval, types.JSON:
 	}
-	return msg
+	return msg, nil
 }
 
 // columnType returns the type of the message msg. It fails when msg has a

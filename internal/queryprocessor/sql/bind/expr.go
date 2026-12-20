@@ -193,7 +193,7 @@ type EvalExpr struct {
 // AsOptEval for optional expressions.
 func (x *Expr) AsEval() EvalExpr {
 	if x == nil {
-		panic("bind: AsEval called on nil *Expr; use AsOptEval for optional expressions")
+		panic("bind: AsEval called on nil *Expr; use AsOptEval for optional expressions") // caller precondition: required expression must be non-nil
 	}
 	return EvalExpr{expr: x}
 }

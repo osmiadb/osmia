@@ -418,7 +418,7 @@ func deadLetterRow(d *DeadLetters) writeRow {
 		s := system[slot]
 		vn, err := types.ParseName("column", s.Name)
 		if err != nil {
-			panic(err)
+			panic(err) // unreachable: catalog.DeadLetterSystemColumns holds valid constant names
 		}
 		cols = append(cols, catalog.NewColumn(0, vn, s.Type))
 	}

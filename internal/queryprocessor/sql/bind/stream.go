@@ -947,7 +947,7 @@ func emitReturningColumns() []catalog.StreamColumn {
 func mustNullable(t types.Type) types.Type {
 	n, err := types.NullableOf(t)
 	if err != nil {
-		panic("bind: the type " + t.String() + " cannot be Nullable: " + err.Error())
+		panic("bind: the type " + t.String() + " cannot be Nullable: " + err.Error()) // unreachable: called only on STRING (_receipt)
 	}
 	return n
 }

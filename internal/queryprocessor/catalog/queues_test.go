@@ -151,7 +151,11 @@ func TestTheCatalogRefusesAQueueThatABuildCannotUse(t *testing.T) {
 			// The ID is in the key, not in the value.
 			continue
 		}
-		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: queueMessage(q)}})
+		qm, err := queueMessage(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: qm}})
 		if got, err := DecodeDescriptor(5, value); err == nil {
 			t.Errorf("%s: DecodeDescriptor = %+v, want an error", c.name, got)
 		}

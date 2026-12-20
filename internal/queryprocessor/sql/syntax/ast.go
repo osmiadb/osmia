@@ -35,7 +35,7 @@ type ObjectName struct {
 // name. It panics when name is nil.
 func UnqualifiedObjectName(name *Ident) *ObjectName {
 	if name == nil {
-		panic("syntax: UnqualifiedObjectName called with nil name")
+		panic("syntax: UnqualifiedObjectName called with nil name") // caller precondition: name must be non-nil
 	}
 	return &ObjectName{Name: name}
 }
@@ -44,7 +44,7 @@ func UnqualifiedObjectName(name *Ident) *ObjectName {
 // and name. It panics when schema or name is nil.
 func QualifiedObjectName(schema, name *Ident) *ObjectName {
 	if schema == nil || name == nil {
-		panic("syntax: QualifiedObjectName called with nil schema or name")
+		panic("syntax: QualifiedObjectName called with nil schema or name") // caller precondition: schema and name must be non-nil
 	}
 	return &ObjectName{Schema: schema, Name: name}
 }

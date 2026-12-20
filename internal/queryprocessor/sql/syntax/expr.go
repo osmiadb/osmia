@@ -347,7 +347,7 @@ func (p *parser) postfix() Step {
 		tComma, tSemicolon, tLParen, tRParen, tRBracket, tPlus, tMinus, tStar, tSlash, tPercent,
 		tEq, tNe, tLt, tLe, tGt, tGe, tConcat, tFatArrow:
 	}
-	panic("postfix: not a postfix operator")
+	panic("postfix: not a postfix operator") // unreachable: fold calls postfix only when infixPrec == precPostfix
 }
 
 // projectItems parses (<item>, ...) after '.', where each item is a relative

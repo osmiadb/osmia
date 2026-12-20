@@ -100,9 +100,13 @@ func (n *NominalType) validate() error {
 	return nil
 }
 
-func nominalTypeMessage(n *NominalType) *internalv1.TypeDescriptor {
+func nominalTypeMessage(n *NominalType) (*internalv1.TypeDescriptor, error) {
+	base, err := typeMessage(n.Base)
+	if err != nil {
+		return nil, err
+	}
 	msg := &internalv1.TypeDescriptor{
-		BaseType: typeMessage(n.Base),
+		BaseType: base,
 		IsTenant: n.IsTenant,
 	}
 	for _, u := range n.Users {
@@ -113,7 +117,7 @@ func nominalTypeMessage(n *NominalType) *internalv1.TypeDescriptor {
 			TableName: u.TableName,
 		})
 	}
-	return msg
+	return msg, nil
 }
 
 func nominalType(id ObjectID, msg *internalv1.TypeDescriptor) (*NominalType, error) {

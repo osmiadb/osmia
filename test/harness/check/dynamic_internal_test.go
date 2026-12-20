@@ -719,3 +719,62 @@ func TestEmitReturningMetadataForStepParams(t *testing.T) {
 		t.Fatalf("errorsAt emit deferred = %+v, want FailRequest, CheckMeta=true, StepIndex=Some(1)", obs)
 	}
 }
+
+func TestCheckEntryAsTruncatedCommitStepsWithStepParams(t *testing.T) {
+	read := history.Step{SQL: "SELECT k FROM t0 WHERE k = 1"}
+	consumer := history.Step{
+		SQL:        "SELECT w FROM t0 WHERE has($p1, k)",
+		Params:     []history.Value{history.OmittedValue()},
+		StepParams: map[string]history.StepRef{"p1": history.RowSetColumnsRef(0, "k")},
+	}
+	for _, tc := range []struct {
+		name   string
+		events []history.Event
+	}{
+		{
+			name: "commit_only",
+			events: []history.Event{
+				{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
+				{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read, CommitStep: true}},
+				{Index: 2, Op: 0, Worker: 0, Kind: history.StepEvent{Step: consumer, CommitStep: true}},
+			},
+		},
+		{
+			name: "mixed_execute_and_commit",
+			events: []history.Event{
+				{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
+				{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read}},
+				{Index: 2, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read, CommitStep: true}},
+				{Index: 3, Op: 0, Worker: 0, Kind: history.StepEvent{Step: consumer, CommitStep: true}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ops, err := history.Ops(tc.events)
+			if err != nil {
+				t.Fatalf("Ops: %v", err)
+			}
+			steps := ops[0].Request.Steps()
+			parsed := make([]*syntax.Parsed, len(steps))
+			stmts := make([]syntax.Statement, len(steps))
+			for j, st := range steps {
+				p, perr := syntax.Parse(st.SQL)
+				if perr != nil {
+					t.Fatalf("parse step %d: %v", j, perr)
+				}
+				parsed[j], stmts[j] = p, p.Statement
+			}
+			c := newDynamicCheckFixture(t)
+			c.ops = ops
+			c.parsed = [][]*syntax.Parsed{parsed}
+			c.statements = [][]syntax.Statement{stmts}
+			out, err := c.checkEntryAs(1, 0, &entryChanges{}, stmts, steps, 0)
+			if err != nil {
+				t.Fatalf("checkEntryAs: %v", err)
+			}
+			if !out.Clean() {
+				t.Fatalf("checkEntryAs reported violations: %v", out.Violations())
+			}
+		})
+	}
+}

@@ -65,12 +65,12 @@ type txRun struct {
 }
 
 // transact runs the Transaction p on a new stream of the client. Before it
-// sends each statement, it calls sent with the statement, when sent is not
-// nil. It returns what the client saw. It returns an error only when sent
-// fails, when the client cannot cut its connection, or when the server
-// answers out of the order of Transaction: a defect in the harness or in the
-// server.
-func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(history.Step) error, between func() error) (run txRun, err error) {
+// sends each statement, it calls sent with the statement and whether it goes
+// in CommitTx.steps, when sent is not nil. It returns what the client saw. It
+// returns an error only when sent fails, when the client cannot cut its
+// connection, or when the server answers out of the order of Transaction: a
+// defect in the harness or in the server.
+func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(history.Step, bool) error, between func() error) (run txRun, err error) {
 	if p.MinCatalogVersion != "" {
 		cctx, info := connect.NewClientContext(ctx)
 		info.RequestHeader().Set("x-osmia-min-catalog-version", p.MinCatalogVersion)
@@ -174,7 +174,7 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 			runtime.Gosched()
 		}
 		if sent != nil {
-			if err := sent(steps[i]); err != nil {
+			if err := sent(steps[i], false); err != nil {
 				return run, err
 			}
 		}
@@ -261,7 +261,7 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 	}
 	for _, st := range last {
 		if sent != nil {
-			if err := sent(st); err != nil {
+			if err := sent(st, true); err != nil {
 				return run, err
 			}
 		}
@@ -360,8 +360,8 @@ func outOfOrder(sent, want string, res *osmiav1.TransactionResponse) error {
 // records each statement in rec before it sends it, and returns the end of
 // the operation.
 func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p workload.TxOp, rec *recorder, between func() error) (history.EndRequestEvent, error) {
-	run, err := c.transact(ctx, p, func(s history.Step) error {
-		if err := rec.step(op, w, s); err != nil {
+	run, err := c.transact(ctx, p, func(s history.Step, commitStep bool) error {
+		if err := rec.step(op, w, s, commitStep); err != nil {
 			return fmt.Errorf("record a statement of a Transaction: %w", err)
 		}
 		return nil

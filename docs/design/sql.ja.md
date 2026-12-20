@@ -309,13 +309,21 @@ EXPLAIN SELECT e.name,
 
 ### `assert`
 
-* `assert` は、トランザクションの各ステップ（`SqlStep`）が返す件数（`StepResult.count`）に付ける条件である。条件は `count_eq`（ちょうど n）、`count_min`（n 以上）、`count_max`（n 以下）のどれか 1 つとする。
-* `assert` は、そのステップの文を実行した時点の `count`（[`ON ROW ERROR SKIP`](#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文では、エラーでスキップされた行を除いて実際に受理された件数）で判定する。
-* 件数が条件を満たさなければ、トランザクション全体をアボートする（`ASSERTION_FAILED`）。
-* 件数を持たない SQL 文（`TRUNCATE TABLE`、`PURGE TENANT` など、[`defs/statements.txtpb`](../../defs/statements.txtpb) で `count` を持たない文）のステップに `assert` を付けた場合は、エラー（`INVALID_REQUEST`）とする。
-* この判定は、ステップを実行した後に、その結果で行う。そのため、ステップそのものが失敗した場合は、そのエラーを返す。件数を持つかどうかを実行結果で決めれば、文の種類から決める規則を別に持たなくてよいためである。
-* 条件を持たない `assert` は、エラー（`INVALID_REQUEST`）とする。何も確かめない `assert` は、送り手の誤りであることが多いためである。
-* `assert` は、一括トランザクション（`ExecuteTxRequest.steps`）でも対話型トランザクション（`TransactionRequest.execute` および `CommitTx.steps`）でも同じ規則で使える。
+* `assert`（`Assertion`）は、トランザクションの各ステップ（`SqlStep`）が返す `matched_count` と `changed_count`（`StepResult`）の一方または両方に付ける条件（`CountBound`）である。各軸の条件には比較演算子 `op`（`BOUND_OP_EQ`・`BOUND_OP_MIN`・`BOUND_OP_MAX`）と対象 `target` を指定する。
+* `target` は次のいずれか 1 つとする。
+  * `count`：固定の非負整数（`uint64`）。
+  * `param`：同じステップのパラメータ `$<name>` の値。静的型は `INT64` または `UINT64`（`Nullable` を含み、ドメイン型などの名目型は除く）に限る。
+  * `param_len`：同じステップのパラメータ `$<name>` の長さ。静的型は `Array` または `Map` に限り、`Array` では要素数、`Map` ではエントリ数を対象値とする。
+* 条件を 1 つも持たない `assert`（`matched` と `changed` がともに未設定）、未指定または範囲外の `op`、未設定の `target` は、エラー（`INVALID_REQUEST`）とする。`param` または `param_len` の名前が識別子の規則に違反する場合は、エラー（`INVALID_VALUE`）とする。
+* 文の構文解析とバインドが成功した後、行の走査や変更の前に、各条件を次の規則で検証し、違反すればトランザクション全体をアボートする（構文エラーや `OBJECT_NOT_FOUND` など文自体のバインドエラーがある場合は、そのエラーを返す）。
+  * その文が持たない軸（[`defs/statements.txtpb`](../../defs/statements.txtpb) で定義されない軸。テーブルへの `INSERT` では `ON CONFLICT ... DO UPDATE` を持つ場合のみ `matched_count` を持ち、`INSERT INTO dead_letters()` は `matched_count` を持たない）に条件を付けた場合は、`INVALID_REQUEST` とする。
+  * `param` または `param_len` がその文のパラメータに存在しない場合、またはリクエストで省略されている場合（省略された `OPTIONAL` や `ORDER BY SWITCH ... DEFAULT` のパラメータ）は、`INVALID_REQUEST` とする。リクエストが値を渡している `OPTIONAL` や `DEFAULT` 付きスイッチのパラメータは指定できる。
+  * `param` または `param_len` の静的型が上記の要件を満たさない場合は、`TYPE_MISMATCH`（`sqlOffset` 付き）とする。
+  * `param` または `param_len` の値が `NULL` の場合、または `param` の `INT64` 値が負の場合は、`INVALID_VALUE` とする。
+  * `changed_count <= matched_count` が常に成り立つ文（`UPDATE`、`DELETE`、`CANCEL`、`REDRIVE FROM dead_letters()`、`DELETE FROM dead_letters()`。新規挿入で `matched_count = 0`、`changed_count = 1` となりうる `INSERT ... ON CONFLICT DO UPDATE` は除く）で、両軸の条件がともに設定され、必要な `changed_count` の最小値（`BOUND_OP_EQ` または `BOUND_OP_MIN`）が許容される `matched_count` の最大値（`BOUND_OP_EQ` または `BOUND_OP_MAX`）を上回る場合は、両方の対象が `count` なら `INVALID_REQUEST`、少なくとも一方が `param` または `param_len` なら `INVALID_VALUE` とする。
+* `assert` は、そのステップの文を実行した時点の `matched_count` と `changed_count`（[`ON ROW ERROR SKIP`](#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文では、エラーでスキップされた行を除いて実際に受理された件数）で、`matched`、`changed` の順に判定する。
+* 条件を満たさなければ、トランザクション全体をアボートし（`ASSERTION_FAILED`）、エラーの `metadata` にはその文が持つ観測済みの `matchedCount` と `changedCount`（`0` を含み、持たない軸は省略）を返す。`ExecuteTx` と `CommitTx.steps` では `stepIndex` も付ける。エラーメッセージには、パラメータから解決された目標値や不正なパラメータ名文字列を含めない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。
+* `assert` は、一括トランザクション（`ExecuteTxRequest.steps`、`read_only` や `dry_run` やページングを含む）でも対話型トランザクション（`TransactionRequest.execute` および `CommitTx.steps`）でも同じ規則で使える。`ExecuteCatalogTx` は `assert` を受け付けない（`INVALID_REQUEST`）。
 
 ## `UPDATE` と `DELETE`
 

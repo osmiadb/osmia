@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/version"
 )
@@ -370,8 +371,9 @@ func toStep(st *osmiav1.SqlStep, where dberr.Msg) (queryprocessor.Step, error) {
 
 // assertion returns a, the assert of a statement, as the leader checks it.
 // where names the statement in the messages. A nil a has no condition. An a
-// with neither matched nor changed, or with an invalid or unsupported bound,
-// fails with INVALID_REQUEST.
+// with neither matched nor changed, or with an invalid op or unset target,
+// fails with INVALID_REQUEST. A param or param_len target with an invalid
+// parameter name fails with INVALID_VALUE without echoing bytes of the name.
 func assertion(a *osmiav1.Assertion, where dberr.Msg) (queryprocessor.Assertion, error) {
 	if a == nil {
 		return queryprocessor.Assertion{}, nil
@@ -409,12 +411,44 @@ func countBound(b *osmiav1.CountBound, axis, where dberr.Msg) (opt.Val[queryproc
 	}
 	switch t := b.GetTarget().(type) {
 	case *osmiav1.CountBound_Count:
-		return opt.Some(queryprocessor.CountBound{Op: op, N: t.Count}), nil
-	case *osmiav1.CountBound_Param, *osmiav1.CountBound_ParamLen:
-		return opt.None[queryprocessor.CountBound](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s bound in assert of %s uses param or param_len, which is not supported; use count", axis, where))
+		return opt.Some(queryprocessor.CountBound{Op: op, Target: queryprocessor.FixedCount(t.Count)}), nil
+	case *osmiav1.CountBound_Param:
+		if err := types.CheckName("parameter", t.Param); err != nil {
+			return opt.None[queryprocessor.CountBound](), invalidBoundParamName(t.Param, axis, where)
+		}
+		return opt.Some(queryprocessor.CountBound{Op: op, Target: queryprocessor.ParamCount(t.Param)}), nil
+	case *osmiav1.CountBound_ParamLen:
+		if err := types.CheckName("parameter", t.ParamLen); err != nil {
+			return opt.None[queryprocessor.CountBound](), invalidBoundParamName(t.ParamLen, axis, where)
+		}
+		return opt.Some(queryprocessor.CountBound{Op: op, Target: queryprocessor.ParamLenCount(t.ParamLen)}), nil
 	default:
-		return opt.None[queryprocessor.CountBound](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s bound in assert of %s has no target; set count", axis, where))
+		return opt.None[queryprocessor.CountBound](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the %s bound in assert of %s has no target; set count, param, or param_len", axis, where))
 	}
+}
+
+// invalidBoundParamName returns an INVALID_VALUE error describing why name
+// failed types.CheckName using only its length and byte position, never
+// echoing bytes from the wire string.
+func invalidBoundParamName(name string, axis, where dberr.Msg) error {
+	if name == "" {
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has an empty parameter name", axis, where))
+	}
+	if len(name) > types.NameMaxBytes {
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has a parameter name of %d bytes, more than the limit of %d bytes of a name", axis, where, len(name), types.NameMaxBytes))
+	}
+	for i := range len(name) {
+		switch c := name[i]; {
+		case 'a' <= c && c <= 'z', c == '_', '0' <= c && c <= '9' && i > 0:
+		case '0' <= c && c <= '9':
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has a parameter name of %d bytes that begins with a digit at position %d; a name begins with a lowercase letter or _", axis, where, len(name), i))
+		case 'A' <= c && c <= 'Z':
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has a parameter name of %d bytes with an uppercase letter at position %d; write the name in lowercase", axis, where, len(name), i))
+		default:
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has a parameter name of %d bytes with an invalid byte at position %d; a name has only lowercase letters, digits, and _", axis, where, len(name), i))
+		}
+	}
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the %s bound in assert of %s has an invalid parameter name of %d bytes", axis, where, len(name)))
 }
 
 // responseMaxBytes is the limit of the size of a response message that is

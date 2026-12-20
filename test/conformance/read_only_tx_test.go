@@ -54,11 +54,12 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 			req := sqlBatch("SELECT id FROM t ORDER BY id", "EXPLAIN SELECT id FROM t")
 			req.Steps = append(req.Steps,
 				&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedEq(3)},
-				&osmiav1.SqlStep{Sql: "SELECT id FROM t ORDER BY id", PageSize: 2})
+				&osmiav1.SqlStep{Sql: "SELECT id FROM t ORDER BY id", PageSize: 2},
+				&osmiav1.SqlStep{Sql: "SELECT id FROM t WHERE id <= $n", Params: map[string]*osmiav1.Value{"n": int64Value(2)}, Assert: matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "n")})
 			req.ReadOnly = true
 			got, res, hdrs := cl.execTxWithHeaders(t, req)
-			if got.code != 0 || len(res.GetResults()) != 4 {
-				t.Fatalf("the read-only batch = %v, want 4 results", got)
+			if got.code != 0 || len(res.GetResults()) != 5 {
+				t.Fatalf("the read-only batch = %v, want 5 results", got)
 			}
 			if rows := res.GetResults()[0].GetRows().GetRows(); len(rows) != 3 {
 				t.Errorf("SELECT of the read-only batch has %d rows, want 3", len(rows))

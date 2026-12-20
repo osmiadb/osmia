@@ -718,7 +718,7 @@ func (h *consumerHistory) delivered(tn string, n byte, key string, count, token 
 	h.t.Helper()
 	d := &history.DeliveryRecord{
 		Receipt: h.receiptOf(tn, n, token), EventID: checkcore.EventIDText(consumerEventID(n)), Seq: uint64(n), Type: "t", Tenant: tn,
-		OrderingKey: key, DeliverCount: count, AckWaitMicros: 1e6, Tag: fmt.Sprintf("e%d.0", n),
+		OrderingKey: key, DeliverCount: count, AckWaitMicros: 1e6, MaxDeliver: 3, Tag: fmt.Sprintf("e%d.0", n),
 	}
 	h.consumes = append(h.consumes, history.ConsumeRecord{Index: len(h.consumes), Kind: history.ConsumeDelivery, Consumer: "c_test", Delivery: d})
 	return d
@@ -1787,7 +1787,7 @@ func TestTheChecksOfTheConsumersReportADeliveryOfAnotherTenantToAStreamOfOneTena
 		h.entry(-1, h.pending("a", 1, ""))
 		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 		h.consumes = append(h.consumes, history.ConsumeRecord{Index: 0, Kind: history.ConsumeDelivery, Consumer: "c_test", OneTenant: tenant, Delivery: &history.DeliveryRecord{
-			Receipt: h.receiptOf("a", 1, 11), EventID: checkcore.EventIDText(consumerEventID(1)), Seq: 1, Type: "t", Tenant: "a", DeliverCount: 1, AckWaitMicros: 1e6, Tag: "e1.0",
+			Receipt: h.receiptOf("a", 1, 11), EventID: checkcore.EventIDText(consumerEventID(1)), Seq: 1, Type: "t", Tenant: "a", DeliverCount: 1, AckWaitMicros: 1e6, MaxDeliver: 3, Tag: "e1.0",
 		}})
 		vs := h.violations()
 		if tenant == "a" && len(vs) > 0 {
@@ -2118,7 +2118,7 @@ func TestTheChecksOfTheConsumersTakeAnUnfairConsumerOfAStreamOfOneTenant(t *test
 		h := newConsumerHistory(t)
 		h.cc.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](100)
 		h.consumes = append(h.consumes, history.ConsumeRecord{Kind: history.ConsumeDelivery, Consumer: "c_test", OneTenant: one, Delivery: &history.DeliveryRecord{
-			Receipt: h.receiptOf("a", 1, 11), EventID: checkcore.EventIDText(consumerEventID(1)), Seq: 1, Type: "t", Tenant: "a", DeliverCount: 1, AckWaitMicros: 1e6, Tag: "e1.0",
+			Receipt: h.receiptOf("a", 1, 11), EventID: checkcore.EventIDText(consumerEventID(1)), Seq: 1, Type: "t", Tenant: "a", DeliverCount: 1, AckWaitMicros: 1e6, MaxDeliver: 3, Tag: "e1.0",
 		}})
 		h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("a", 4, ""), h.pending("b", 5, ""), h.pending("b", 6, ""))
 		for n := byte(1); n <= 3; n++ {
@@ -2171,7 +2171,7 @@ func (h *pauseHistory) control(action string, o history.Outcome, changed bool) {
 // tenant oneTenant, or of every tenant for "", got.
 func (h *pauseHistory) delivered(worker, conn int, oneTenant string, n byte, token, count uint64) {
 	h.record(history.ConsumeRecord{Worker: worker, Kind: history.ConsumeDelivery, Consumer: "c_test", Conn: conn, OneTenant: oneTenant, Delivery: &history.DeliveryRecord{
-		Receipt: h.receiptOf("a", n, token), EventID: fmt.Sprint(n), Tenant: "a", Tag: fmt.Sprintf("e%d.0;", n), DeliverCount: count,
+		Receipt: h.receiptOf("a", n, token), EventID: fmt.Sprint(n), Tenant: "a", Tag: fmt.Sprintf("e%d.0;", n), DeliverCount: count, MaxDeliver: 3,
 	}})
 }
 
@@ -2516,4 +2516,655 @@ func TestTheChecksOfTheConsumersCountTheDeliveriesAfterAGiveBack(t *testing.T) {
 	h.entry(-1, h.givenBack("a", 1, 2))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	expectOnly(t, h.violations(), "EV-1", "waited with the deliver_count 2")
+}
+
+// applyCatalog applies a catalog mutation entry at op with the given consumer,
+// queue, or schedule definitions and names.
+func (h *consumerHistory) applyCatalog(op int, ch ApplyChanges) {
+	h.t.Helper()
+	h.lsn++
+	h.hi.LSNs = append(h.hi.LSNs, h.lsn)
+	h.hi.ShardOf[h.lsn], h.hi.LeaderTime[h.lsn] = shardA, time.UnixMicro(h.now)
+	if op >= 0 {
+		h.hi.CommitOp[h.lsn] = op
+	}
+	if err := h.cc.Apply(h.env(), h.lsn, op, ch); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func makePolicyOp(id, invoked, ended int, outcome history.Outcome) history.Op {
+	return history.Op{
+		ID:      id,
+		Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT 1"}}}},
+		Outcome: outcome,
+		Invoked: invoked,
+		Ended:   ended,
+	}
+}
+
+func TestCheckSubscriptionsValidatesHandshakeAndTimeAwarePolicies(t *testing.T) {
+	newTimeline := func(t *testing.T) *consumerHistory {
+		t.Helper()
+		ops := []history.Op{
+			makePolicyOp(0, 0, 1, history.OK),
+			makePolicyOp(1, 10, 12, history.OK),
+			makePolicyOp(2, 30, 32, history.OK),
+		}
+		h := newConsumerHistory(t, ops...)
+		d3 := testConsumerDef()
+		d3.MaxDeliver = 3
+		h.applyCatalog(0, ApplyChanges{
+			ConsumerNames: map[string]catalog.ObjectID{"c_test": testConsumer},
+			Consumers:     map[catalog.ObjectID]*catalog.Consumer{testConsumer: d3},
+		})
+		d7 := testConsumerDef()
+		d7.MaxDeliver = 7
+		h.applyCatalog(1, ApplyChanges{
+			Consumers: map[catalog.ObjectID]*catalog.Consumer{testConsumer: d7},
+		})
+		d2 := testConsumerDef()
+		d2.MaxDeliver = 2
+		h.applyCatalog(2, ApplyChanges{
+			Consumers: map[catalog.ObjectID]*catalog.Consumer{testConsumer: d2},
+		})
+		return h
+	}
+
+	for _, tc := range []struct {
+		name     string
+		consumer string
+		target   string
+		md       uint64
+		invoked  int
+		at       int
+		want     string
+	}{
+		{"idle before first alter", "c_test", "public.c_test", 3, 2, 5, ""},
+		{"future value before first alter", "c_test", "public.c_test", 7, 2, 5, "matches no reachable committed catalog policy"},
+		{"overlap alter accepts old", "c_test", "public.c_test", 3, 9, 11, ""},
+		{"overlap alter accepts new", "c_test", "public.c_test", 7, 9, 11, ""},
+		{"overlap alter rejects unrelated", "c_test", "public.c_test", 2, 9, 11, "matches no reachable committed catalog policy"},
+		{"between alters accepts current", "public.c_test", "public.c_test", 7, 15, 20, ""},
+		{"between alters rejects stale", "c_test", "public.c_test", 3, 15, 20, "matches no reachable committed catalog policy"},
+		{"between alters rejects future", "c_test", "public.c_test", 2, 15, 20, "matches no reachable committed catalog policy"},
+		{"after second alter accepts latest", "public.c_test", "public.c_test", 2, 40, 45, ""},
+		{"after second alter rejects stale", "c_test", "public.c_test", 7, 40, 45, "matches no reachable committed catalog policy"},
+		{"bare non-canonical target rejected", "c_test", "c_test", 3, 2, 5, `returned target "c_test" instead of "public.c_test"`},
+		{"wrong target rejected", "c_test", "public.c_other", 3, 2, 5, `returned target "public.c_other" instead of "public.c_test"`},
+		{"zero max_deliver rejected", "c_test", "public.c_test", 0, 2, 5, "outside [1, 1000]"},
+		{"over-limit max_deliver rejected", "c_test", "public.c_test", 1001, 2, 5, "outside [1, 1000]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTimeline(t)
+			h.consumes = append(h.consumes, history.ConsumeRecord{
+				Index: 0, At: tc.at, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeSubscribed, Consumer: tc.consumer,
+				Subscribed: &history.SubscribeRecord{
+					SubscribedTarget:     tc.target,
+					SubscribedMaxDeliver: tc.md,
+					Invoked:              tc.invoked,
+				},
+			})
+			vs := h.violations()
+			if tc.want == "" {
+				if len(vs) > 0 {
+					t.Fatalf("unexpected violations: %v", vs)
+				}
+				return
+			}
+			expectOnly(t, vs, "EV-4", tc.want)
+		})
+	}
+
+	t.Run("unknown alter keeps old and new reachable", func(t *testing.T) {
+		ops := []history.Op{
+			makePolicyOp(0, 0, 1, history.OK),
+			makePolicyOp(1, 10, -1, history.Unknown),
+		}
+		h := newConsumerHistory(t, ops...)
+		d3 := testConsumerDef()
+		d3.MaxDeliver = 3
+		h.applyCatalog(0, ApplyChanges{
+			ConsumerNames: map[string]catalog.ObjectID{"c_test": testConsumer},
+			Consumers:     map[catalog.ObjectID]*catalog.Consumer{testConsumer: d3},
+		})
+		d8 := testConsumerDef()
+		d8.MaxDeliver = 8
+		h.applyCatalog(1, ApplyChanges{
+			Consumers: map[catalog.ObjectID]*catalog.Consumer{testConsumer: d8},
+		})
+		for _, md := range []uint64{3, 8} {
+			h.consumes = []history.ConsumeRecord{{
+				Index: 0, At: 20, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeSubscribed, Consumer: "c_test",
+				Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.c_test", SubscribedMaxDeliver: md, Invoked: 15},
+			}}
+			h.f = checkcore.Findings{}
+			if vs := h.violations(); len(vs) > 0 {
+				t.Errorf("max_deliver %d: unexpected violations: %v", md, vs)
+			}
+		}
+	})
+
+	t.Run("duplicate handshake rejected", func(t *testing.T) {
+		h := newTimeline(t)
+		sub := history.ConsumeRecord{
+			Index: 0, At: 5, Worker: 1, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "c_test",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.c_test", SubscribedMaxDeliver: 3, Invoked: 2},
+		}
+		dup := sub
+		dup.Index = 1
+		h.consumes = append(h.consumes, sub, dup)
+		expectOnly(t, h.violations(), "EV-4", "duplicate SubscribeResult handshake")
+	})
+
+	t.Run("nil handshake payload rejected", func(t *testing.T) {
+		h := newTimeline(t)
+		h.consumes = append(h.consumes, history.ConsumeRecord{
+			Index: 0, At: 5, Worker: 1, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "c_test",
+		})
+		expectOnly(t, h.violations(), "EV-4", "no details")
+	})
+
+	t.Run("delivery before handshake rejected", func(t *testing.T) {
+		h := newTimeline(t)
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		h.delivered("a", 1, "", 1, 11)
+		h.consumes = append(h.consumes, history.ConsumeRecord{
+			Index: 1, At: 5, Worker: 0, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "c_test",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.c_test", SubscribedMaxDeliver: 3, Invoked: 2},
+		})
+		expectOnly(t, h.violations(), "EV-4", "before its SubscribeResult handshake")
+	})
+
+	t.Run("delivery without handshake rejected when policies exist", func(t *testing.T) {
+		h := newTimeline(t)
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		h.delivered("a", 1, "", 1, 11)
+		expectOnly(t, h.violations(), "EV-4", "no preceding SubscribeResult handshake")
+	})
+}
+
+func TestCheckDeliveriesTracksPerDeliveryMaxDeliverAcrossAlterAndRename(t *testing.T) {
+	t.Run("online alter updates expected delivery max_deliver", func(t *testing.T) {
+		ops := []history.Op{
+			makePolicyOp(0, 0, 1, history.OK),
+			makePolicyOp(1, 10, 12, history.OK),
+			makePolicyOp(2, 30, 32, history.OK),
+		}
+		h := newConsumerHistory(t, ops...)
+		d3 := testConsumerDef()
+		d3.MaxDeliver, d3.MaxInflightPerTenant = 3, opt.Some[uint64](3)
+		h.applyCatalog(0, ApplyChanges{
+			ConsumerNames: map[string]catalog.ObjectID{"c_test": testConsumer},
+			Consumers:     map[catalog.ObjectID]*catalog.Consumer{testConsumer: d3},
+		})
+		h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		d5 := testConsumerDef()
+		d5.MaxDeliver, d5.MaxInflightPerTenant = 5, opt.Some[uint64](3)
+		h.applyCatalog(1, ApplyChanges{
+			Consumers: map[catalog.ObjectID]*catalog.Consumer{testConsumer: d5},
+		})
+		h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+		d2 := testConsumerDef()
+		d2.MaxDeliver, d2.MaxInflightPerTenant = 2, opt.Some[uint64](3)
+		h.applyCatalog(2, ApplyChanges{
+			Consumers: map[catalog.ObjectID]*catalog.Consumer{testConsumer: d2},
+		})
+		h.entry(-1, h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+1e6, false))
+
+		h.consumes = append(h.consumes, history.ConsumeRecord{
+			Index: 0, At: 5, Worker: 0, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "c_test",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.c_test", SubscribedMaxDeliver: 3, Invoked: 2},
+		})
+		d := h.delivered("a", 1, "", 1, 11)
+		d.MaxDeliver = 3
+		d = h.delivered("a", 2, "", 1, 12)
+		d.MaxDeliver = 5
+		d = h.delivered("a", 3, "", 1, 13)
+		d.MaxDeliver = 2
+		if vs := h.violations(); len(vs) > 0 {
+			t.Fatalf("unexpected violations across alter transitions: %v", vs)
+		}
+
+		h.f = checkcore.Findings{}
+		h.consumes[2].Delivery.MaxDeliver = 3
+		expectOnly(t, h.violations(), "EV-4", "with the max_deliver 3, and the committed entry at LSN")
+
+		h.f = checkcore.Findings{}
+		h.consumes[2].Delivery.MaxDeliver = 0
+		expectOnly(t, h.violations(), "EV-4", "outside [1, 1000]")
+	})
+
+	t.Run("queue rename and recreate tracks ids and policies separately", func(t *testing.T) {
+		const (
+			oldID = ids.ObjectID(101)
+			newID = ids.ObjectID(202)
+		)
+		ops := []history.Op{
+			makePolicyOp(0, 0, 1, history.OK),
+			makePolicyOp(1, 10, 12, history.OK),
+		}
+		h := newConsumerHistory(t, ops...)
+		qOld := &catalog.Queue{
+			ID: oldID,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait:    ids.DurationMicros(1e6),
+				MaxDeliver: 3,
+				MaxDefer:   catalog.ConsumerMaxDeferDefault,
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		}
+		qNew := &catalog.Queue{
+			ID: newID,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait:    ids.DurationMicros(1e6),
+				MaxDeliver: 9,
+				MaxDefer:   catalog.ConsumerMaxDeferDefault,
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		}
+		h.applyCatalog(0, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn": oldID},
+			Queues:      map[catalog.ObjectID]*catalog.Queue{oldID: qOld},
+		})
+		h.applyCatalog(1, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn2": oldID, "q_rn": newID},
+			Queues:      map[catalog.ObjectID]*catalog.Queue{newID: qNew},
+		})
+		h.consumes = append(h.consumes,
+			history.ConsumeRecord{
+				Index: 0, At: 20, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+				Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 9, Invoked: 15},
+			},
+			history.ConsumeRecord{
+				Index: 1, At: 20, Worker: 2, Life: 0, Conn: 0,
+				Kind: history.ConsumeSubscribed, Consumer: "public.q_rn2",
+				Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn2", SubscribedMaxDeliver: 3, Invoked: 15},
+			},
+		)
+		if vs := h.violations(); len(vs) > 0 {
+			t.Fatalf("unexpected violations for renamed and recreated queues: %v", vs)
+		}
+
+		h.f = checkcore.Findings{}
+		h.consumes[0].Subscribed.SubscribedMaxDeliver = 3
+		expectOnly(t, h.violations(), "EV-4", "matches no reachable committed catalog policy")
+
+		h.f = checkcore.Findings{}
+		h.consumes[0].Subscribed.SubscribedMaxDeliver = 9
+		h.consumes[1].Subscribed.SubscribedMaxDeliver = 9
+		expectOnly(t, h.violations(), "EV-4", "matches no reachable committed catalog policy")
+	})
+
+	t.Run("delivery receipt resolves renamed queue by start LSN", func(t *testing.T) {
+		const (
+			oldID = ids.ObjectID(101)
+			newID = ids.ObjectID(202)
+		)
+		ops := []history.Op{
+			makePolicyOp(0, 0, 1, history.OK),
+			makePolicyOp(1, 10, 12, history.OK),
+		}
+		h := newConsumerHistory(t, ops...)
+		qOld := &catalog.Queue{
+			ID: oldID,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait:    ids.DurationMicros(1e6),
+				MaxDeliver: 3,
+				MaxDefer:   catalog.ConsumerMaxDeferDefault,
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		}
+		qNew := &catalog.Queue{
+			ID: newID,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait:    ids.DurationMicros(1e6),
+				MaxDeliver: 9,
+				MaxDefer:   catalog.ConsumerMaxDeferDefault,
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		}
+		h.applyCatalog(0, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn": oldID},
+			Queues:      map[catalog.ObjectID]*catalog.Queue{oldID: qOld},
+		})
+		evOld := consumerEventID(1)
+		h.streamEvent("a", 1, "")
+		ceOld := h.streams.byID[evOld]
+		ceOld.Stream = logentry.StreamID(oldID)
+		ceOld.LSN = h.lsn + 1
+		h.streams.byID[evOld] = ceOld
+		ev := testEvent(1, "")
+		pkOld, err := consumerkey.ConsumerPendingKey(oldID, tenantOfTest("a"), consumerkey.BandInStream, consumerkey.VisibleQueuePos(ev), evOld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ikOld, err := consumerkey.ConsumerInflightKey(oldID, tenantOfTest("a"), evOld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fOld := consumerkey.ConsumerInflight{Event: ev, State: consumerkey.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), AckWaitMicros: 1e6, Token: 41, DeliverCount: 1}
+		h.entry(-1, logentry.TablePut{Key: pkOld, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev})})
+		h.entry(-1, logentry.TableDelete{Key: pkOld}, logentry.TablePut{Key: ikOld, Value: consumerkey.EncodeConsumerInflight(fOld)})
+
+		h.applyCatalog(1, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn2": oldID, "q_rn": newID},
+			Queues:      map[catalog.ObjectID]*catalog.Queue{newID: qNew},
+		})
+		evNew := consumerEventID(2)
+		h.streamEvent("a", 2, "")
+		ceNew := h.streams.byID[evNew]
+		ceNew.Stream = logentry.StreamID(newID)
+		ceNew.LSN = h.lsn + 1
+		h.streams.byID[evNew] = ceNew
+		ev2 := testEvent(2, "")
+		pkNew, err := consumerkey.ConsumerPendingKey(newID, tenantOfTest("a"), consumerkey.BandInStream, consumerkey.VisibleQueuePos(ev2), evNew)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ikNew, err := consumerkey.ConsumerInflightKey(newID, tenantOfTest("a"), evNew)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fNew := consumerkey.ConsumerInflight{Event: ev2, State: consumerkey.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), AckWaitMicros: 1e6, Token: 42, DeliverCount: 1}
+		h.entry(-1, logentry.TablePut{Key: pkNew, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev2})})
+		h.entry(-1, logentry.TableDelete{Key: pkNew}, logentry.TablePut{Key: ikNew, Value: consumerkey.EncodeConsumerInflight(fNew)})
+
+		rOld, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: oldID, EventID: evOld, Token: streamkey.NewReceiptToken(41), Tenant: tenantOfTest("a")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rNew, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: newID, EventID: evNew, Token: streamkey.NewReceiptToken(42), Tenant: tenantOfTest("a")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.consumes = append(h.consumes,
+			history.ConsumeRecord{
+				Index: 0, At: 5, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+				Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 3, Invoked: 2},
+			},
+			history.ConsumeRecord{
+				Index: 1, At: 6, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeDelivery, Consumer: "q_rn",
+				Delivery: &history.DeliveryRecord{
+					Receipt: rOld, EventID: checkcore.EventIDText(evOld), Seq: 1, Type: "t", Tenant: "a",
+					DeliverCount: 1, AckWaitMicros: 1e6, MaxDeliver: 3, Tag: "e1.0",
+				},
+			},
+			history.ConsumeRecord{
+				Index: 2, At: 20, Worker: 2, Life: 0, Conn: 0,
+				Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+				Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 9, Invoked: 15},
+			},
+			history.ConsumeRecord{
+				Index: 3, At: 21, Worker: 2, Life: 0, Conn: 0,
+				Kind: history.ConsumeDelivery, Consumer: "q_rn",
+				Delivery: &history.DeliveryRecord{
+					Receipt: rNew, EventID: checkcore.EventIDText(evNew), Seq: 2, Type: "t", Tenant: "a",
+					DeliverCount: 1, AckWaitMicros: 1e6, MaxDeliver: 9, Tag: "e2.0",
+				},
+			},
+		)
+		if vs := h.violations(); len(vs) > 0 {
+			t.Fatalf("unexpected violations for pre- and post-rename deliveries: %v", vs)
+		}
+	})
+
+	t.Run("rename only unbinds old target name", func(t *testing.T) {
+		const qID = ids.ObjectID(101)
+		ops := []history.Op{
+			makePolicyOp(0, 0, 1, history.OK),
+			makePolicyOp(1, 10, 12, history.OK),
+		}
+		h := newConsumerHistory(t, ops...)
+		q := &catalog.Queue{
+			ID: qID,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait:    ids.DurationMicros(1e6),
+				MaxDeliver: 3,
+				MaxDefer:   catalog.ConsumerMaxDeferDefault,
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		}
+		h.applyCatalog(0, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn": qID},
+			Queues:      map[catalog.ObjectID]*catalog.Queue{qID: q},
+		})
+		h.applyCatalog(1, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn2": qID},
+		})
+		ev := testEvent(1, "")
+		evID := consumerEventID(1)
+		h.streamEvent("a", 1, "")
+		ce := h.streams.byID[evID]
+		ce.Stream = logentry.StreamID(qID)
+		ce.LSN = h.lsn + 1
+		h.streams.byID[evID] = ce
+		pk, err := consumerkey.ConsumerPendingKey(qID, tenantOfTest("a"), consumerkey.BandInStream, consumerkey.VisibleQueuePos(ev), evID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ik, err := consumerkey.ConsumerInflightKey(qID, tenantOfTest("a"), evID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := consumerkey.ConsumerInflight{Event: ev, State: consumerkey.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), AckWaitMicros: 1e6, Token: 51, DeliverCount: 1}
+		h.entry(-1, logentry.TablePut{Key: pk, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev})})
+		h.entry(-1, logentry.TableDelete{Key: pk}, logentry.TablePut{Key: ik, Value: consumerkey.EncodeConsumerInflight(f)})
+		receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: qID, EventID: evID, Token: streamkey.NewReceiptToken(51), Tenant: tenantOfTest("a")})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// SubscribeResult overlapping the rename still sees the pre-rename policy.
+		h.consumes = []history.ConsumeRecord{{
+			Index: 0, At: 11, Worker: 1, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 3, Invoked: 9},
+		}}
+		if vs := h.violations(); len(vs) > 0 {
+			t.Fatalf("unexpected violation for overlapping pre-rename subscribe: %v", vs)
+		}
+
+		// Post-rename SubscribeResult on the old name is rejected.
+		h.f = checkcore.Findings{}
+		h.consumes = []history.ConsumeRecord{{
+			Index: 0, At: 20, Worker: 1, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 3, Invoked: 15},
+		}}
+		expectOnly(t, h.violations(), "EV-4", "matches no reachable committed catalog policy")
+
+		// Post-rename delivery of the old ID on the old name is rejected.
+		h.f = checkcore.Findings{}
+		h.consumes = []history.ConsumeRecord{
+			{
+				Index: 0, At: 11, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+				Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 3, Invoked: 9},
+			},
+			{
+				Index: 1, At: 21, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeDelivery, Consumer: "q_rn",
+				Delivery: &history.DeliveryRecord{
+					Receipt: receipt, EventID: checkcore.EventIDText(evID), Seq: 1, Type: "t", Tenant: "a",
+					DeliverCount: 1, AckWaitMicros: 1e6, MaxDeliver: 3, Tag: "e1.0",
+				},
+			},
+		}
+		expectOnly(t, h.violations(), "EV-4", "does not name a delivery of that event of that tenant to that Consumer")
+	})
+
+	t.Run("rename then later recreate rejects old id and old policy across gap", func(t *testing.T) {
+		const (
+			oldID = ids.ObjectID(101)
+			newID = ids.ObjectID(202)
+		)
+		ops := []history.Op{
+			makePolicyOp(0, 0, 1, history.OK),
+			makePolicyOp(1, 10, 12, history.OK),
+			makePolicyOp(2, 30, 32, history.OK),
+		}
+		h := newConsumerHistory(t, ops...)
+		qOld := &catalog.Queue{
+			ID: oldID,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait:    ids.DurationMicros(1e6),
+				MaxDeliver: 3,
+				MaxDefer:   catalog.ConsumerMaxDeferDefault,
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		}
+		qNew := &catalog.Queue{
+			ID: newID,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait:    ids.DurationMicros(1e6),
+				MaxDeliver: 9,
+				MaxDefer:   catalog.ConsumerMaxDeferDefault,
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		}
+		h.applyCatalog(0, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn": oldID},
+			Queues:      map[catalog.ObjectID]*catalog.Queue{oldID: qOld},
+		})
+		h.applyCatalog(1, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn2": oldID},
+		})
+		// Delivery of oldID started during the unbound gap between rename and recreate.
+		evGap := consumerEventID(1)
+		h.streamEvent("a", 1, "")
+		ceGap := h.streams.byID[evGap]
+		ceGap.Stream = logentry.StreamID(oldID)
+		ceGap.LSN = h.lsn + 1
+		h.streams.byID[evGap] = ceGap
+		ev := testEvent(1, "")
+		pkGap, err := consumerkey.ConsumerPendingKey(oldID, tenantOfTest("a"), consumerkey.BandInStream, consumerkey.VisibleQueuePos(ev), evGap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ikGap, err := consumerkey.ConsumerInflightKey(oldID, tenantOfTest("a"), evGap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fGap := consumerkey.ConsumerInflight{Event: ev, State: consumerkey.StateDelivering, DueAt: ids.EpochMicros(h.now + 1e6), AckWaitMicros: 1e6, Token: 61, DeliverCount: 1}
+		h.entry(-1, logentry.TablePut{Key: pkGap, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev})})
+		h.entry(-1, logentry.TableDelete{Key: pkGap}, logentry.TablePut{Key: ikGap, Value: consumerkey.EncodeConsumerInflight(fGap)})
+		rGap, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: oldID, EventID: evGap, Token: streamkey.NewReceiptToken(61), Tenant: tenantOfTest("a")})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		h.applyCatalog(2, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn": newID},
+			Queues:      map[catalog.ObjectID]*catalog.Queue{newID: qNew},
+		})
+
+		// Gap subscribe on the old name is rejected even after later recreate.
+		h.consumes = []history.ConsumeRecord{{
+			Index: 0, At: 20, Worker: 1, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 3, Invoked: 15},
+		}}
+		expectOnly(t, h.violations(), "EV-4", "matches no reachable committed catalog policy")
+
+		// Gap delivery of oldID on the old name is rejected.
+		h.f = checkcore.Findings{}
+		h.consumes = []history.ConsumeRecord{
+			{
+				Index: 0, At: 11, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+				Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 3, Invoked: 9},
+			},
+			{
+				Index: 1, At: 21, Worker: 1, Life: 0, Conn: 0,
+				Kind: history.ConsumeDelivery, Consumer: "q_rn",
+				Delivery: &history.DeliveryRecord{
+					Receipt: rGap, EventID: checkcore.EventIDText(evGap), Seq: 1, Type: "t", Tenant: "a",
+					DeliverCount: 1, AckWaitMicros: 1e6, MaxDeliver: 3, Tag: "e1.0",
+				},
+			},
+		}
+		expectOnly(t, h.violations(), "EV-4", "does not name a delivery of that event of that tenant to that Consumer")
+
+		// Subscribe overlapping recreate accepts only the new policy, not the old one.
+		h.f = checkcore.Findings{}
+		h.consumes = []history.ConsumeRecord{{
+			Index: 0, At: 31, Worker: 2, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 9, Invoked: 29},
+		}}
+		if vs := h.violations(); len(vs) > 0 {
+			t.Fatalf("unexpected violation for recreate-overlapping subscribe: %v", vs)
+		}
+		h.f = checkcore.Findings{}
+		h.consumes[0].Subscribed.SubscribedMaxDeliver = 3
+		expectOnly(t, h.violations(), "EV-4", "matches no reachable committed catalog policy")
+	})
+
+	t.Run("rename away and rename back keeps gap unbound and restores binding", func(t *testing.T) {
+		const qID = ids.ObjectID(101)
+		ops := []history.Op{
+			makePolicyOp(0, 0, 1, history.OK),
+			makePolicyOp(1, 10, 12, history.OK),
+			makePolicyOp(2, 30, 32, history.OK),
+		}
+		h := newConsumerHistory(t, ops...)
+		q := &catalog.Queue{
+			ID: qID,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait:    ids.DurationMicros(1e6),
+				MaxDeliver: 3,
+				MaxDefer:   catalog.ConsumerMaxDeferDefault,
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		}
+		h.applyCatalog(0, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn": qID},
+			Queues:      map[catalog.ObjectID]*catalog.Queue{qID: q},
+		})
+		h.applyCatalog(1, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn2": qID},
+		})
+		h.applyCatalog(2, ApplyChanges{
+			StreamNames: map[string]catalog.ObjectID{"q_rn": qID},
+		})
+
+		// Gap subscribe on q_rn is rejected.
+		h.consumes = []history.ConsumeRecord{{
+			Index: 0, At: 20, Worker: 1, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 3, Invoked: 15},
+		}}
+		expectOnly(t, h.violations(), "EV-4", "matches no reachable committed catalog policy")
+
+		// After rename back, q_rn accepts max_deliver=3 and q_rn2 is unbound.
+		h.f = checkcore.Findings{}
+		h.consumes = []history.ConsumeRecord{{
+			Index: 0, At: 40, Worker: 1, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "q_rn",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn", SubscribedMaxDeliver: 3, Invoked: 35},
+		}}
+		if vs := h.violations(); len(vs) > 0 {
+			t.Fatalf("unexpected violation after rename back: %v", vs)
+		}
+		h.f = checkcore.Findings{}
+		h.consumes = []history.ConsumeRecord{{
+			Index: 0, At: 40, Worker: 1, Life: 0, Conn: 0,
+			Kind: history.ConsumeSubscribed, Consumer: "q_rn2",
+			Subscribed: &history.SubscribeRecord{SubscribedTarget: "public.q_rn2", SubscribedMaxDeliver: 3, Invoked: 35},
+		}}
+		expectOnly(t, h.violations(), "EV-4", "matches no reachable committed catalog policy")
+	})
 }

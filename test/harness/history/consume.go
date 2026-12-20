@@ -2,6 +2,10 @@ package history
 
 // The kinds of the records of the Consumers.
 const (
+	// ConsumeSubscribed is the kind of a record of a SubscribeResult
+	// handshake of a stream of Consume, recorded once per successful
+	// subscription.
+	ConsumeSubscribed = "subscribed"
 	ConsumeDelivery   = "delivery"
 	ConsumeSettle     = "settle"
 	ConsumeDisconnect = "disconnect"
@@ -15,11 +19,12 @@ const (
 	ConsumeReconcile = "unsettled_reconcile"
 )
 
-// ConsumeRecord is one record of the Consumers: a delivery that a worker of
-// the Consumers got, a settlement or an Extend that it sent in a request of
-// its own (a lone settlement), an end of a stream of Consume that it made, a
-// step of the probes of the limits, a PAUSE or a RESUME of the controller, or
-// a read of the unsettled events or of their counts.
+// ConsumeRecord is one record of the Consumers: a SubscribeResult handshake
+// of a stream of Consume, a delivery that a worker of the Consumers got, a
+// settlement or an Extend that it sent in a request of its own (a lone
+// settlement), an end of a stream of Consume that it made, a step of the
+// probes of the limits, a PAUSE or a RESUME of the controller, or a read of
+// the unsettled events or of their counts.
 type ConsumeRecord struct {
 	// Index is the place of the record in the record of the Consumers, and
 	// At the number of the events of the history when the worker recorded
@@ -34,6 +39,8 @@ type ConsumeRecord struct {
 	Kind     string `json:"kind"`
 	Consumer string `json:"consumer"`
 	Conn     int    `json:"conn"`
+	// Subscribed is the SubscribeResult handshake of a stream of Consume.
+	Subscribed *SubscribeRecord `json:"subscribed,omitempty"`
 	// Delivery is the delivery of a record of a delivery.
 	Delivery *DeliveryRecord `json:"delivery,omitempty"`
 	// Settle is the lone settlement of its record.
@@ -56,6 +63,17 @@ type ConsumeRecord struct {
 	Reconcile *ReconcileRecord `json:"reconcile,omitempty"`
 }
 
+// SubscribeRecord is the SubscribeResult handshake of a stream of Consume,
+// recorded once per successful subscription for a life, worker, and
+// connection. Invoked is the number of events in the history when the client
+// started the subscription, and the enclosing ConsumeRecord.At is the number
+// of events when the SubscribeResult frame was received.
+type SubscribeRecord struct {
+	SubscribedTarget     string `json:"subscribed_target"`
+	SubscribedMaxDeliver uint64 `json:"subscribed_max_deliver"`
+	Invoked              int    `json:"invoked"`
+}
+
 // DeliveryRecord is a delivery of an event, as the server sent it. Tenant is
 // "" for an event of no tenant.
 type DeliveryRecord struct {
@@ -68,6 +86,7 @@ type DeliveryRecord struct {
 	DeliverCount  uint64 `json:"deliver_count"`
 	RedriveCount  uint64 `json:"redrive_count,omitempty"`
 	AckWaitMicros int64  `json:"ack_wait_micros"`
+	MaxDeliver    uint64 `json:"max_deliver"`
 	// Tag is the tag at the start of the payload of the event, or the tag
 	// of a tick of a Schedule.
 	Tag string `json:"tag"`

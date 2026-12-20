@@ -512,12 +512,9 @@ func (d *outboxDrive) basic(ctx context.Context) error {
 // INTO, and waits until the answers are stored.
 func (d *outboxDrive) commitSteps(ctx context.Context) error {
 	cw := d.cw
-	c, err := openConsumeWith(ctx, d.client.db, workload.OrgQueueName, "", cw.conns, 1)
-	if err != nil {
+	if err := cw.openWith(ctx, 1); err != nil {
 		return fmt.Errorf("open a stream of Consume of %s: %w", workload.OrgQueueName, err)
 	}
-	cw.conn = c
-	cw.conns++
 	deadline := clock.Real{}.Now().Add(outboxTakeWait)
 	took := 0
 	for took < outboxOrgEvents {

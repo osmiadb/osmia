@@ -72,7 +72,7 @@ func (s *compactServer) receive() (*osmiav1.ConsumeResponse, error) {
 	receipt := fmt.Sprintf("receipt-%d", s.made)
 	s.inProcess[receipt] = compactDelivery{n: s.made, event: ev}
 	s.made++
-	return &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: &osmiav1.DeliveredMessage{Receipt: receipt, EventId: ev}}}, nil
+	return &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: &osmiav1.DeliveredMessage{Receipt: receipt, EventId: ev, MaxDeliver: 20}}}, nil
 }
 
 func (s *compactServer) settle(_ context.Context, a history.Settlement) (settleAnswer, error) {

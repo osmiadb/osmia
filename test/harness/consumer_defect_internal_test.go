@@ -6,18 +6,32 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"runtime"
+	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -717,5 +731,542 @@ func TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill(t *testing.T
 		if res.Scenes[name] == 0 {
 			t.Errorf("the run has no scene of %s", name)
 		}
+	}
+}
+
+func startPlainServer(t *testing.T) (*serverClient, func()) {
+	t.Helper()
+	NeedProcesses(t)
+	dir := t.TempDir()
+	p, err := startServer(Context(t), dir, "life-0.spec.json", serverSpec{Args: serverArgs(filepath.Join(dir, "data"))}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.addr == "" {
+		t.Fatalf("the server did not start: %s", p.stdout())
+	}
+	c, err := newServerClient(p.addr, history.EntryGRPC)
+	if err != nil {
+		_, _, _ = endServer(p, dir, 0, syscall.SIGTERM)
+		t.Fatal(err)
+	}
+	return c, func() {
+		c.close()
+		if _, _, err := endServer(p, dir, 0, syscall.SIGTERM); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+type subSnap struct {
+	target     string
+	maxDeliver uint64
+}
+
+func openConsumeTracked(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer string, n int, credits uint32) (*consumeConn, *atomic.Pointer[subSnap], error) {
+	var sub atomic.Pointer[subSnap]
+	conn, err := openConsumeWith(ctx, db, consumer, "", n, credits, func(r *osmiav1.SubscribeResult) {
+		sub.Store(&subSnap{target: r.GetTarget(), maxDeliver: r.GetMaxDeliver()})
+	})
+	return conn, &sub, err
+}
+
+func termErrorOf(conn *consumeConn) (consumeTerm, bool) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	return conn.term, conn.term != nil
+}
+
+func waitForSubscribed(t *testing.T, conn *consumeConn, sub *atomic.Pointer[subSnap]) subSnap {
+	t.Helper()
+	for range takeTries {
+		if got := sub.Load(); got != nil {
+			return *got
+		}
+		if _, _, ended := conn.take(); ended {
+			te, has := termErrorOf(conn)
+			t.Fatalf("stream ended before SubscribeResult: has=%t err=%+v", has, te)
+		}
+		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+	}
+	t.Fatal("timed out waiting for SubscribeResult")
+	return subSnap{}
+}
+
+func waitForDelivery(t *testing.T, conn *consumeConn) *osmiav1.DeliveredMessage {
+	t.Helper()
+	for range takeTries {
+		msg, ok, ended := conn.take()
+		switch {
+		case ok:
+			return msg
+		case ended:
+			te, has := termErrorOf(conn)
+			t.Fatalf("stream ended before delivery: has=%t err=%+v", has, te)
+		}
+		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+	}
+	t.Fatal("timed out waiting for delivery")
+	return nil
+}
+
+func waitForEnded(t *testing.T, conn *consumeConn) {
+	t.Helper()
+	for range takeTries {
+		if _, _, ended := conn.take(); ended {
+			return
+		}
+		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+	}
+	t.Fatal("timed out waiting for stream termination")
+}
+
+func assertDLQMaxDeliver(ctx context.Context, t *testing.T, c *serverClient, target string, wantDeliver uint64) {
+	t.Helper()
+	res, err := c.send(ctx, &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT _dead_letter_reason, _deliver_count FROM dead_letters(" + target + ")"}}})
+	if err != nil {
+		t.Fatalf("read dead_letters(%s): %v", target, err)
+	}
+	rows := res.Results[0].Rows
+	if len(rows) != 1 {
+		t.Fatalf("dead_letters(%s) has %d rows, want 1", target, len(rows))
+	}
+	if got := *rows[0][0].String; got != "MAX_DELIVER" {
+		t.Errorf("dead_letters(%s) reason = %q, want MAX_DELIVER", target, got)
+	}
+	if got := *rows[0][1].Uint64; got != wantDeliver {
+		t.Errorf("dead_letters(%s) deliver_count = %d, want %d", target, got, wantDeliver)
+	}
+}
+
+// TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries exercises online
+// ALTER { CONSUMER | QUEUE | SCHEDULE } SET (max_deliver = ...) raising and
+// lowering max_deliver while deliveries are in flight against a real server,
+// checking SubscribeResult, DeliveredMessage.max_deliver, and DLQ transitions.
+func TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries(t *testing.T) {
+	c, cleanup := startPlainServer(t)
+	defer cleanup()
+	ctx := Context(t)
+	const eventCols = "(type STRING, payload BYTES)"
+	mustExec(ctx, t, c, "",
+		history.Step{SQL: "CREATE STREAM s_md " + eventCols},
+		history.Step{SQL: "CREATE CONSUMER c_md ON s_md START AT EARLIEST WITH (ack_wait = '1 minute', max_deliver = 2, retry_delay_min = '1 millisecond', retry_delay_max = '2 milliseconds')"},
+		history.Step{SQL: "CREATE QUEUE q_md " + eventCols + " WITH (ack_wait = '1 minute', max_deliver = 2, retry_delay_min = '1 millisecond', retry_delay_max = '2 milliseconds')"},
+		history.Step{SQL: "CREATE SCHEDULE sc_md WITH (cron = '0 0 1 1 *', ack_wait = '1 minute', max_deliver = 2, retry_delay_min = '1 millisecond', retry_delay_max = '2 milliseconds')"},
+	)
+
+	cases := []struct {
+		name    string
+		kind    string
+		target  string
+		enqueue func(payload string) history.Step
+	}{
+		{
+			name:   "consumer",
+			kind:   "CONSUMER",
+			target: "c_md",
+			enqueue: func(payload string) history.Step {
+				return history.Step{SQL: "EMIT INTO s_md (type, payload) VALUES ('job', $p1)", Params: []history.Value{history.BytesValue([]byte(payload))}}
+			},
+		},
+		{
+			name:   "queue",
+			kind:   "QUEUE",
+			target: "q_md",
+			enqueue: func(payload string) history.Step {
+				return history.Step{SQL: "EMIT INTO q_md (type, payload) VALUES ('job', $p1)", Params: []history.Value{history.BytesValue([]byte(payload))}}
+			},
+		},
+		{
+			name:   "schedule",
+			kind:   "SCHEDULE",
+			target: "sc_md",
+			enqueue: func(string) history.Step {
+				return history.Step{SQL: "TRIGGER SCHEDULE sc_md"}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mustExec(ctx, t, c, "", tc.enqueue("first"))
+			conn1, sub1, err := openConsumeTracked(ctx, c.db, tc.target, 0, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if _, cerr := conn1.close(); cerr != nil {
+					t.Error(cerr)
+				}
+			}()
+			if sub := waitForSubscribed(t, conn1, sub1); sub.target != "public."+tc.target || sub.maxDeliver != 2 {
+				t.Fatalf("initial SubscribeResult = %+v, want target=public.%s max_deliver=2", sub, tc.target)
+			}
+			m1 := waitForDelivery(t, conn1)
+			if m1.GetDeliverCount() != 1 || m1.GetMaxDeliver() != 2 {
+				t.Fatalf("delivery 1 = count:%d max_deliver:%d, want 1 and 2", m1.GetDeliverCount(), m1.GetMaxDeliver())
+			}
+			if err := sendSettlement(ctx, c.db, history.Settlement{Receipt: m1.GetReceipt(), Action: history.SettleNak, Target: tc.target}); err != nil {
+				t.Fatal(err)
+			}
+			conn1.credit(1)
+			m1d2 := waitForDelivery(t, conn1)
+			if m1d2.GetEventId() != m1.GetEventId() || m1d2.GetDeliverCount() != 2 || m1d2.GetMaxDeliver() != 2 {
+				t.Fatalf("delivery 2 = event:%s count:%d max_deliver:%d, want %s count:2 max_deliver:2", m1d2.GetEventId(), m1d2.GetDeliverCount(), m1d2.GetMaxDeliver(), m1.GetEventId())
+			}
+
+			// Raise max_deliver from 2 to 4 while delivery 2 is in flight.
+			mustExec(ctx, t, c, "", history.Step{SQL: "ALTER " + tc.kind + " " + tc.target + " SET (max_deliver = 4)"})
+			conn2, sub2, err := openConsumeTracked(ctx, c.db, tc.target, 1, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sub := waitForSubscribed(t, conn2, sub2); sub.target != "public."+tc.target || sub.maxDeliver != 4 {
+				t.Errorf("after raise SubscribeResult = %+v, want target=public.%s max_deliver=4", sub, tc.target)
+			}
+			if _, cerr := conn2.close(); cerr != nil {
+				t.Error(cerr)
+			}
+
+			// NAK at deliver_count=2 must now redeliver (not dead-letter) with max_deliver=4.
+			if err := sendSettlement(ctx, c.db, history.Settlement{Receipt: m1d2.GetReceipt(), Action: history.SettleNak, Target: tc.target}); err != nil {
+				t.Fatal(err)
+			}
+			conn1.credit(1)
+			m1d3 := waitForDelivery(t, conn1)
+			if m1d3.GetEventId() != m1.GetEventId() || m1d3.GetDeliverCount() != 3 || m1d3.GetMaxDeliver() != 4 {
+				t.Fatalf("after raise delivery 3 = event:%s count:%d max_deliver:%d, want %s count:3 max_deliver:4", m1d3.GetEventId(), m1d3.GetDeliverCount(), m1d3.GetMaxDeliver(), m1.GetEventId())
+			}
+
+			// Lower max_deliver from 4 to 3 while delivery 3 is in flight.
+			mustExec(ctx, t, c, "", history.Step{SQL: "ALTER " + tc.kind + " " + tc.target + " SET (max_deliver = 3)"})
+			conn3, sub3, err := openConsumeTracked(ctx, c.db, tc.target, 2, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sub := waitForSubscribed(t, conn3, sub3); sub.target != "public."+tc.target || sub.maxDeliver != 3 {
+				t.Errorf("after lower SubscribeResult = %+v, want target=public.%s max_deliver=3", sub, tc.target)
+			}
+			if _, cerr := conn3.close(); cerr != nil {
+				t.Error(cerr)
+			}
+
+			// NAK at deliver_count=3 must now move the event to the DLQ with MAX_DELIVER.
+			if err := sendSettlement(ctx, c.db, history.Settlement{Receipt: m1d3.GetReceipt(), Action: history.SettleNak, Target: tc.target}); err != nil {
+				t.Fatal(err)
+			}
+			assertDLQMaxDeliver(ctx, t, c, tc.target, 3)
+
+			// Enqueue and deliver a second event on the original stream with max_deliver=3.
+			mustExec(ctx, t, c, "", tc.enqueue("second"))
+			conn1.credit(1)
+			m2 := waitForDelivery(t, conn1)
+			if m2.GetEventId() == m1.GetEventId() || m2.GetMaxDeliver() != 3 {
+				t.Fatalf("second event = event:%s max_deliver:%d, want different from %s and max_deliver:3", m2.GetEventId(), m2.GetMaxDeliver(), m1.GetEventId())
+			}
+			if err := sendSettlement(ctx, c.db, history.Settlement{Receipt: m2.GetReceipt(), Action: history.SettleAck, Target: tc.target}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestConsumeOnlineQueueRenameDetachment verifies that ALTER QUEUE RENAME TO
+// (alone and combined with CREATE QUEUE reusing the old name in one catalog
+// transaction) detaches open Consume streams subscribed via bare or qualified
+// old names with OBJECT_NOT_FOUND (objectType="QUEUE", objectName="public.<q>"),
+// preserves that error across close, and leaves workers on the renamed and
+// newly created Queues consuming cleanly.
+func TestConsumeOnlineQueueRenameDetachment(t *testing.T) {
+	c, cleanup := startPlainServer(t)
+	defer cleanup()
+	ctx := Context(t)
+
+	assertDetached := func(t *testing.T, conn *consumeConn, wantName string) {
+		t.Helper()
+		waitForEnded(t, conn)
+		check := func(phase string) {
+			te, ok := termErrorOf(conn)
+			if !ok {
+				t.Fatalf("%s: missing preserved terminal receive error", phase)
+			}
+			re, isRemote := te.(consumeRemoteError)
+			if !isRemote || re.reason != reasons.ObjectNotFound.Reason() || re.objectType != "QUEUE" || re.objectName != wantName {
+				t.Fatalf("%s: termError = %#v, want consumeRemoteError OBJECT_NOT_FOUND QUEUE %q", phase, te, wantName)
+			}
+		}
+		check("before close")
+		if _, err := conn.close(); err != nil {
+			t.Errorf("close returned unexpected framing error: %v", err)
+		}
+		check("after close")
+	}
+
+	t.Run("rename only", func(t *testing.T) {
+		mustExec(ctx, t, c, "", history.Step{SQL: "CREATE QUEUE q_det (type STRING, payload BYTES) WITH (max_deliver = 3)"})
+		wBare, subBare, err := openConsumeTracked(ctx, c.db, "q_det", 0, workload.ConsumerWindow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wQual, subQual, err := openConsumeTracked(ctx, c.db, "public.q_det", 1, workload.ConsumerWindow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sub := waitForSubscribed(t, wBare, subBare); sub.target != "public.q_det" || sub.maxDeliver != 3 {
+			t.Fatalf("wBare SubscribeResult = %+v, want public.q_det max_deliver=3", sub)
+		}
+		if sub := waitForSubscribed(t, wQual, subQual); sub.target != "public.q_det" || sub.maxDeliver != 3 {
+			t.Fatalf("wQual SubscribeResult = %+v, want public.q_det max_deliver=3", sub)
+		}
+
+		mustExec(ctx, t, c, "", history.Step{SQL: "ALTER QUEUE q_det RENAME TO q_det2"})
+		assertDetached(t, wBare, "public.q_det")
+		assertDetached(t, wQual, "public.q_det")
+
+		wNew, subNew, err := openConsumeTracked(ctx, c.db, "public.q_det2", 2, workload.ConsumerWindow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, cerr := wNew.close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		if sub := waitForSubscribed(t, wNew, subNew); sub.target != "public.q_det2" || sub.maxDeliver != 3 {
+			t.Fatalf("wNew SubscribeResult = %+v, want public.q_det2 max_deliver=3", sub)
+		}
+		mustExec(ctx, t, c, "", history.Step{SQL: "EMIT INTO q_det2 (type, payload) VALUES ('job', $p1)", Params: []history.Value{history.BytesValue([]byte("after-rename"))}})
+		msg := waitForDelivery(t, wNew)
+		if got := string(deliveredPayload(msg)); got != "after-rename" || msg.GetMaxDeliver() != 3 {
+			t.Fatalf("wNew delivery = payload:%q max_deliver:%d, want after-rename and 3", got, msg.GetMaxDeliver())
+		}
+		if err := sendSettlement(ctx, c.db, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck, Target: "public.q_det2"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("rename and recreate same name in one catalog tx", func(t *testing.T) {
+		mustExec(ctx, t, c, "", history.Step{SQL: "CREATE QUEUE qr_det (type STRING, payload BYTES) WITH (max_deliver = 3)"})
+		wBare, subBare, err := openConsumeTracked(ctx, c.db, "qr_det", 0, workload.ConsumerWindow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wQual, subQual, err := openConsumeTracked(ctx, c.db, "public.qr_det", 1, workload.ConsumerWindow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sub := waitForSubscribed(t, wBare, subBare); sub.target != "public.qr_det" || sub.maxDeliver != 3 {
+			t.Fatalf("wBare SubscribeResult = %+v, want public.qr_det max_deliver=3", sub)
+		}
+		if sub := waitForSubscribed(t, wQual, subQual); sub.target != "public.qr_det" || sub.maxDeliver != 3 {
+			t.Fatalf("wQual SubscribeResult = %+v, want public.qr_det max_deliver=3", sub)
+		}
+
+		mustExec(ctx, t, c, "",
+			history.Step{SQL: "ALTER QUEUE qr_det RENAME TO qr_det2"},
+			history.Step{SQL: "CREATE QUEUE qr_det (type STRING, payload BYTES) WITH (max_deliver = 7)"},
+		)
+		assertDetached(t, wBare, "public.qr_det")
+		assertDetached(t, wQual, "public.qr_det")
+
+		wRenamed, subRenamed, err := openConsumeTracked(ctx, c.db, "public.qr_det2", 2, workload.ConsumerWindow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, cerr := wRenamed.close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		wRecreated, subRecreated, err := openConsumeTracked(ctx, c.db, "public.qr_det", 3, workload.ConsumerWindow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, cerr := wRecreated.close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		if sub := waitForSubscribed(t, wRenamed, subRenamed); sub.target != "public.qr_det2" || sub.maxDeliver != 3 {
+			t.Fatalf("wRenamed SubscribeResult = %+v, want public.qr_det2 max_deliver=3", sub)
+		}
+		if sub := waitForSubscribed(t, wRecreated, subRecreated); sub.target != "public.qr_det" || sub.maxDeliver != 7 {
+			t.Fatalf("wRecreated SubscribeResult = %+v, want public.qr_det max_deliver=7", sub)
+		}
+		mustExec(ctx, t, c, "",
+			history.Step{SQL: "EMIT INTO qr_det2 (type, payload) VALUES ('job', $p1)", Params: []history.Value{history.BytesValue([]byte("old-queue"))}},
+			history.Step{SQL: "EMIT INTO qr_det (type, payload) VALUES ('job', $p1)", Params: []history.Value{history.BytesValue([]byte("new-queue"))}},
+		)
+		mOld := waitForDelivery(t, wRenamed)
+		if got := string(deliveredPayload(mOld)); got != "old-queue" || mOld.GetMaxDeliver() != 3 {
+			t.Fatalf("wRenamed delivery = payload:%q max_deliver:%d, want old-queue and 3", got, mOld.GetMaxDeliver())
+		}
+		mNew := waitForDelivery(t, wRecreated)
+		if got := string(deliveredPayload(mNew)); got != "new-queue" || mNew.GetMaxDeliver() != 7 {
+			t.Fatalf("wRecreated delivery = payload:%q max_deliver:%d, want new-queue and 7", got, mNew.GetMaxDeliver())
+		}
+		if err := sendSettlement(ctx, c.db, history.Settlement{Receipt: mOld.GetReceipt(), Action: history.SettleAck, Target: "public.qr_det2"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := sendSettlement(ctx, c.db, history.Settlement{Receipt: mNew.GetReceipt(), Action: history.SettleAck, Target: "public.qr_det"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+type fakeConsumeHandler struct {
+	osmiav1connect.UnimplementedDatabaseServiceHandler
+	frames  []*osmiav1.ConsumeResponse
+	termErr error
+}
+
+func (f *fakeConsumeHandler) Consume(_ context.Context, stream osmiav1connect.DatabaseServiceConsumeServerStream) error {
+	if _, err := stream.Receive(); err != nil {
+		return err
+	}
+	for _, frame := range f.frames {
+		if err := stream.Send(frame); err != nil {
+			return err
+		}
+	}
+	return f.termErr
+}
+
+type scriptedCompactSide struct {
+	frames  []*osmiav1.ConsumeResponse
+	termErr error
+	idx     int
+	closed  bool
+}
+
+func (s *scriptedCompactSide) waiting(context.Context) (bool, error) { return true, nil }
+func (s *scriptedCompactSide) send(*osmiav1.ConsumeRequest) error    { return nil }
+func (s *scriptedCompactSide) receive() (*osmiav1.ConsumeResponse, error) {
+	if s.idx >= len(s.frames) {
+		if s.termErr != nil {
+			return nil, s.termErr
+		}
+		return nil, errors.New("unexpected receive")
+	}
+	res := s.frames[s.idx]
+	s.idx++
+	return res, nil
+}
+func (s *scriptedCompactSide) settle(context.Context, history.Settlement) (settleAnswer, error) {
+	return settleAnswer{outcome: history.OK}, nil
+}
+func (s *scriptedCompactSide) close() { s.closed = true }
+
+// TestConsumeMalformedStreamFramingRejected verifies that openConsumeWith and
+// driveCompact reject malformed Consume response framing and preserve both
+// framing errors and remote OBJECT_NOT_FOUND metadata across close.
+func TestConsumeMalformedStreamFramingRejected(t *testing.T) {
+	subFrame := &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: "public.c_work", MaxDeliver: 3}}}
+	msgFrame := &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: &osmiav1.DeliveredMessage{Receipt: "r1", EventId: "e1", MaxDeliver: 3}}}
+	emptyFrame := &osmiav1.ConsumeResponse{}
+
+	startFake := func(t *testing.T, frames []*osmiav1.ConsumeResponse, termErr error) (*serverClient, func()) {
+		t.Helper()
+		rpc := connect.NewServer()
+		osmiav1connect.RegisterDatabaseServiceHandler(rpc, &fakeConsumeHandler{frames: frames, termErr: termErr})
+		mux := http.NewServeMux()
+		connecthttp.Mount(mux, rpc)
+		srv := httptest.NewUnstartedServer(mux)
+		var protocols http.Protocols
+		protocols.SetUnencryptedHTTP2(true)
+		srv.Config.Protocols = &protocols
+		srv.Start()
+		client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC)
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		return client, func() {
+			client.close()
+			srv.CloseClientConnections()
+			srv.Close()
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		frames []*osmiav1.ConsumeResponse
+		want   string
+	}{
+		{"eof before subscribe", nil, "EOF before SubscribeResult"},
+		{"message before subscribe", []*osmiav1.ConsumeResponse{msgFrame}, "DeliveredMessage before SubscribeResult"},
+		{"duplicate subscribe", []*osmiav1.ConsumeResponse{subFrame, subFrame}, "duplicate SubscribeResult"},
+		{"empty oneof before subscribe", []*osmiav1.ConsumeResponse{emptyFrame}, "empty ConsumeResponse oneof"},
+		{"empty oneof after subscribe", []*osmiav1.ConsumeResponse{subFrame, emptyFrame}, "empty ConsumeResponse oneof"},
+	} {
+		t.Run("openConsumeWith/"+tc.name, func(t *testing.T) {
+			client, stop := startFake(t, tc.frames, nil)
+			defer stop()
+			conn, err := openConsumeWith(Context(t), client.db, "c_work", "", 0, 1, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForEnded(t, conn)
+			_, cerr := conn.close()
+			if cerr == nil || !strings.Contains(cerr.Error(), tc.want) {
+				t.Fatalf("close err = %v, want substring %q", cerr, tc.want)
+			}
+			te, ok := termErrorOf(conn)
+			fe, isFrame := te.(consumeFrameError)
+			if !ok || !isFrame || !strings.Contains(fe.err.Error(), tc.want) {
+				t.Fatalf("termError = (%#v, %t), want consumeFrameError containing %q", te, ok, tc.want)
+			}
+		})
+	}
+
+	t.Run("openConsumeWith preserves remote OBJECT_NOT_FOUND across close", func(t *testing.T) {
+		ce := connect.NewError(connect.CodeNotFound, "queue not found")
+		det, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{
+			Reason:   reasons.ObjectNotFound.Reason(),
+			Metadata: map[string]string{"objectType": "QUEUE", "objectName": "public.q_old"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ce = ce.WithDetail(det)
+		client, stop := startFake(t, []*osmiav1.ConsumeResponse{subFrame}, ce)
+		defer stop()
+		conn, err := openConsumeWith(Context(t), client.db, "q_old", "", 0, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForEnded(t, conn)
+		if _, cerr := conn.close(); cerr != nil {
+			t.Errorf("close returned unexpected framing error: %v", cerr)
+		}
+		te, ok := termErrorOf(conn)
+		re, isRemote := te.(consumeRemoteError)
+		if !ok || !isRemote || re.reason != reasons.ObjectNotFound.Reason() || re.objectType != "QUEUE" || re.objectName != "public.q_old" {
+			t.Fatalf("termError = (%#v, %t), want consumeRemoteError OBJECT_NOT_FOUND QUEUE public.q_old", te, ok)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		frames  []*osmiav1.ConsumeResponse
+		termErr error
+		want    string
+	}{
+		{"eof before subscribe", nil, io.EOF, "EOF before SubscribeResult"},
+		{"message before subscribe", []*osmiav1.ConsumeResponse{msgFrame}, nil, "expected SubscribeResult handshake"},
+		{"empty oneof before subscribe", []*osmiav1.ConsumeResponse{emptyFrame}, nil, "empty ConsumeResponse oneof"},
+		{"duplicate subscribe", []*osmiav1.ConsumeResponse{subFrame, subFrame}, nil, "expected DeliveredMessage"},
+		{"empty oneof after subscribe", []*osmiav1.ConsumeResponse{subFrame, emptyFrame}, nil, "empty ConsumeResponse oneof"},
+	} {
+		t.Run("driveCompact/"+tc.name, func(t *testing.T) {
+			side := &scriptedCompactSide{frames: tc.frames, termErr: tc.termErr}
+			_, _, err := driveCompact(Context(t), side, 0, 0, &recorder{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("driveCompact err = %v, want substring %q", err, tc.want)
+			}
+			if !side.closed {
+				t.Error("driveCompact did not close the stream")
+			}
+		})
 	}
 }

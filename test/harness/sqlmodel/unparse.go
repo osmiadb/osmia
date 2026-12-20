@@ -36,6 +36,17 @@ import (
 // Unparse fails with an error that wraps ErrNoTable or ErrNoColumn when cat
 // has no object of an ID of the binding: a table, a column, a link, or a
 // field of a Struct.
+// UnparseRenamed binds s against snap without resolving OPTIONAL parts or
+// ORDER BY SWITCH and unparses it using the names in cur. Callers pass
+// non-omitted placeholders for unresolved step_params slots.
+func UnparseRenamed(snap, cur *Catalog, s syntax.Statement, params []Value) (string, error) {
+	tb, err := bind(snap, cloneStatement(s), params)
+	if err != nil {
+		return "", err
+	}
+	return Unparse(&Bound{text: tb}, cur)
+}
+
 func Unparse(b *Bound, cat *Catalog) (string, error) {
 	tb := b.text
 	u := &unparser{b: tb, cat: cat}

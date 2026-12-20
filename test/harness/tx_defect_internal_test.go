@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -334,5 +335,67 @@ func TestRequestEndAdmitsStepRefusalAndPreservesMetadata(t *testing.T) {
 		!isStepRefusalReason(reasons.AssertionFailed.Reason()) ||
 		isStepRefusalReason(reasons.Internal.Reason()) {
 		t.Errorf("isStepRefusalReason classification mismatch")
+	}
+}
+
+func TestProtoStepStepParamsAndAssertValidation(t *testing.T) {
+	t.Parallel()
+	om := history.OmittedValue()
+	valid, err := protoStep(history.Step{
+		SQL:    "UPDATE t SET w = $p1 WHERE k = $p2 AND has($p3, w)",
+		Params: []history.Value{history.StringValue("x"), om, om},
+		StepParams: map[string]history.StepRef{
+			"p2": history.SingleColumnRef(0, "k"),
+			"p3": history.RowSetColumnsRef(1, "w", "k"),
+		},
+		Assert: opt.Some(history.Assert{
+			Matched: opt.Some(history.CountBound{Op: history.AssertEq, Target: history.CountTarget{N: 0}}),
+			Changed: opt.Some(history.CountBound{Op: history.AssertMax, Target: history.ParamLenTarget{Name: "p3"}}),
+		}),
+	})
+	if err != nil {
+		t.Fatalf("protoStep valid step: %v", err)
+	}
+	if valid.GetStepParams()["p2"].GetColumn() != "k" {
+		t.Errorf("p2 projection = %v, want column k", valid.GetStepParams()["p2"])
+	}
+	if got := valid.GetStepParams()["p3"].GetColumns().GetNames(); len(got) != 2 || got[0] != "w" || got[1] != "k" {
+		t.Errorf("p3 projection = %v, want [w k]", got)
+	}
+	if valid.GetAssert().GetMatched().GetCount() != 0 || valid.GetAssert().GetMatched().GetOp() != osmiav1.BoundOp_BOUND_OP_EQ {
+		t.Errorf("matched assert = %v, want eq 0", valid.GetAssert().GetMatched())
+	}
+	if valid.GetAssert().GetChanged().GetParamLen() != "p3" || valid.GetAssert().GetChanged().GetOp() != osmiav1.BoundOp_BOUND_OP_MAX {
+		t.Errorf("changed assert = %v, want max param_len(p3)", valid.GetAssert().GetChanged())
+	}
+	paramStep, err := protoStep(history.Step{
+		SQL:    "UPDATE t SET w = $p1 WHERE k = $p2",
+		Params: []history.Value{history.StringValue("x"), history.Int64Value(1)},
+		Assert: opt.Some(history.Assert{
+			Matched: opt.Some(history.CountBound{Op: history.AssertMin, Target: history.ParamTarget{Name: "p2"}}),
+		}),
+	})
+	if err != nil {
+		t.Fatalf("protoStep ParamTarget: %v", err)
+	}
+	if paramStep.GetAssert().GetMatched().GetParam() != "p2" || paramStep.GetAssert().GetMatched().GetOp() != osmiav1.BoundOp_BOUND_OP_MIN {
+		t.Errorf("matched param assert = %v, want min param(p2)", paramStep.GetAssert().GetMatched())
+	}
+	for name, st := range map[string]history.Step{
+		"empty param name":    {SQL: "SELECT 1", StepParams: map[string]history.StepRef{"": history.SingleColumnRef(0, "k")}},
+		"nil projection":      {SQL: "SELECT 1", StepParams: map[string]history.StepRef{"p1": {Step: 0}}},
+		"empty single column": {SQL: "SELECT 1", StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "")}},
+		"empty columns":       {SQL: "SELECT 1", StepParams: map[string]history.StepRef{"p1": {Step: 0, Projection: history.RowSetColumns{}}}},
+		"empty name in cols":  {SQL: "SELECT 1", StepParams: map[string]history.StepRef{"p1": history.RowSetColumnsRef(0, "k", "")}},
+		"duplicate col name":  {SQL: "SELECT 1", StepParams: map[string]history.StepRef{"p1": history.RowSetColumnsRef(0, "k", "k")}},
+		"invalid bound op":    {SQL: "SELECT 1", Assert: opt.Some(history.Assert{Matched: opt.Some(history.CountBound{Op: "bogus", Target: history.CountTarget{N: 1}})})},
+		"nil bound target":    {SQL: "SELECT 1", Assert: opt.Some(history.Assert{Matched: opt.Some(history.CountBound{Op: history.AssertEq})})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := protoStep(st); err == nil {
+				t.Errorf("protoStep(%s) succeeded, want error", name)
+			}
+		})
 	}
 }

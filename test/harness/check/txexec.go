@@ -87,6 +87,10 @@ type batchRun struct {
 	// Stream or a Queue of the load on the state of the batch, or what it
 	// gives for its input rows (txChecker.emitFails).
 	emitFails func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error)
+	// emitResult, when it is not nil, returns the output Columns and Deferred
+	// flags of an EMIT ... RETURNING statement using the Stream or Queue
+	// catalog, overlaying created when the batch creates the target.
+	emitResult func(cat *sqlmodel.Catalog, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error)
 	// dlqFails, when it is not nil, returns what an INSERT INTO
 	// dead_letters() gives for its input rows on the state of the batch
 	// (txChecker.dlqFails).
@@ -611,15 +615,21 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		if b.emitFails != nil {
 			out, err := b.emitFails(e, params, b.tenant)
 			b.outcomes = out
-			if e.Returning != nil {
-				if bound, berr := sqlmodel.Bind(b.catalog(), e, params); berr == nil {
-					cols := bound.Columns()
-					b.lastResult = &sqlmodel.Result{
-						Columns:  cols,
-						Deferred: sqlmodel.EmitDeferredFlags(e, cols),
-						Limit:    -1,
+			if err == nil && e.Returning != nil && b.emitResult != nil {
+				var created *catalog.Table
+				name := e.Stream.Name.Name
+				if id, ok := b.ch.streamNames[name]; ok {
+					if st := b.ch.streams[id]; st != nil {
+						created = sqlmodel.EventTable(id, st.Schema)
+					} else if q := b.ch.queues[id]; q != nil {
+						created = sqlmodel.EventTable(id, q.Schema)
 					}
 				}
+				res, rerr := b.emitResult(b.catalog(), created, e, params)
+				if rerr != nil {
+					return nil, rerr
+				}
+				b.lastResult = res
 			}
 			return nil, err
 		}

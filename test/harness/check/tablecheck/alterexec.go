@@ -136,14 +136,22 @@ func RenamedSteps(h *checkcore.HistoryIndex, model checkcore.ModelView, events c
 			return nil, nil, false, fmt.Errorf("statement %d of operation %d: %w", j, h.Ops[i].ID, perr)
 		}
 		if Bindable(p.Statement) {
-			b, err := sqlmodel.Bind(snap, p.Statement, st.Params)
-			if sqlmodel.MissingName(err) {
-				return nil, nil, false, nil
+			var text string
+			var err error
+			if len(st.StepParams) > 0 {
+				params := slices.Clone(st.Params)
+				for key := range st.StepParams {
+					if slot, ok := sqlmodel.ParamIndex(key, len(params)); ok && params[slot].IsOmitted() {
+						params[slot] = history.NullValue()
+					}
+				}
+				text, err = sqlmodel.UnparseRenamed(snap, now, p.Statement, params)
+			} else {
+				var b *sqlmodel.Bound
+				if b, err = sqlmodel.Bind(snap, p.Statement, st.Params); err == nil {
+					text, err = sqlmodel.Unparse(b, now)
+				}
 			}
-			if err != nil {
-				return nil, nil, false, fmt.Errorf("statement %d of operation %d at LSN %d: %w", j, h.Ops[i].ID, at, err)
-			}
-			text, err := sqlmodel.Unparse(b, now)
 			if sqlmodel.MissingName(err) {
 				return nil, nil, false, nil
 			}

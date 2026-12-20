@@ -132,6 +132,26 @@ func TestResolveStepParamsValidationAndPasses(t *testing.T) {
 		_, err := sqlmodel.ResolveStepParams(cat, pCast, inParams, map[string]history.StepRef{"p2": history.SingleColumnRef(0, "ni")}, 1, nullRow)
 		assertRefusal(t, err, reasons.TypeMismatch)
 	})
+	t.Run("exact nullable CAST accepts non-null SingleColumn", func(t *testing.T) {
+		pCast := mustParse(t, "UPDATE t SET w = $p1 WHERE k = CAST($p2 AS Nullable(INT64))")
+		res, err := sqlmodel.ResolveStepParams(cat, pCast, inParams, map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}, 1, priorOne)
+		if err != nil {
+			t.Fatalf("ResolveStepParams non-null into Nullable CAST: %v", err)
+		}
+		if res[1].Int64 == nil || *res[1].Int64 != 42 {
+			t.Errorf("resolved p2 = %+v, want int64(42)", res[1])
+		}
+	})
+	t.Run("exact nullable Struct field accepts non-null RowSetColumns and rejects Nullable into non-null", func(t *testing.T) {
+		pCast := mustParse(t, "SELECT k FROM t WHERE CAST($p1 AS Array(Struct(a INT64, b Nullable(INT64)))) IS NOT NULL")
+		colK2 := catalog.Column{ID: 5, Name: "k2", Type: types.Of(types.Int64)}
+		prior := []sqlmodel.Result{{Columns: []catalog.Column{colK, colK2, colNI}, Rows: [][]history.Value{{history.Int64Value(1), history.Int64Value(2), history.Int64Value(3)}}}}
+		if _, err := sqlmodel.ResolveStepParams(cat, pCast, []history.Value{history.OmittedValue()}, map[string]history.StepRef{"p1": history.RowSetColumnsRef(0, "k", "k2")}, 1, prior); err != nil {
+			t.Fatalf("ResolveStepParams non-null into Nullable Struct field: %v", err)
+		}
+		_, err := sqlmodel.ResolveStepParams(cat, pCast, []history.Value{history.OmittedValue()}, map[string]history.StepRef{"p1": history.RowSetColumnsRef(0, "ni", "k")}, 1, prior)
+		assertRefusal(t, err, reasons.TypeMismatch)
+	})
 	t.Run("flat array empty rows yields empty array", func(t *testing.T) {
 		pHas := mustParse(t, "UPDATE t SET w = $p1 WHERE has($p2, k)")
 		res, err := sqlmodel.ResolveStepParams(cat, pHas, inParams, map[string]history.StepRef{"p2": history.RowSetColumnsRef(0, "k")}, 1, zeroRows)

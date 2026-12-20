@@ -85,7 +85,7 @@ func TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites(t *testing.T) {
 			op.Request = &req
 			op.Response.Results[0].MatchedCount = 0
 		})
-		checkReports(t, bad, commits, "TX-3", "operation 2", "matched_count on the state before the entry is 1, which does not pass its assert max 0")
+		checkReports(t, bad, commits, "TX-3", "operation 2", "matched_count 1 does not satisfy max 0")
 	})
 	t.Run("assertion failed", func(t *testing.T) {
 		bad := slices.Clone(ops)

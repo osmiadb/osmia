@@ -623,6 +623,7 @@ type stepProjectionMatcher[R any] struct {
 
 func (m *stepProjectionMatcher[R]) singleColumn(p SingleColumn) { m.out = m.cases.SingleColumn(p) }
 func (m *stepProjectionMatcher[R]) rowSetColumns(p RowSetColumns) {
+	p.Names = slices.Clone(p.Names)
 	m.out = m.cases.RowSetColumns(p)
 }
 

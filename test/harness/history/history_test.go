@@ -607,3 +607,29 @@ func TestEndRequestErrorMetadataDistinguishesZeroFromAbsent(t *testing.T) {
 		t.Errorf("op 1 metadata = (m=%v c=%v s=%v), want all None", ops[1].ErrorMatchedCount, ops[1].ErrorChangedCount, ops[1].ErrorStepIndex)
 	}
 }
+
+func TestStepRefMatchClonesRowSetColumns(t *testing.T) {
+	ref := history.RowSetColumnsRef(0, "k", "w")
+	got := ref.Match(history.StepProjectionCases[[]string]{
+		SingleColumn: func(history.SingleColumn) []string {
+			t.Fatal("unexpected SingleColumn branch")
+			return nil
+		},
+		RowSetColumns: func(p history.RowSetColumns) []string {
+			p.Names[0] = "mutated"
+			return p.Names
+		},
+	})
+	if !slices.Equal(got, []string{"mutated", "w"}) {
+		t.Fatalf("callback slice = %v, want [mutated w]", got)
+	}
+	again := ref.Match(history.StepProjectionCases[[]string]{
+		SingleColumn: func(history.SingleColumn) []string { return nil },
+		RowSetColumns: func(p history.RowSetColumns) []string {
+			return p.Names
+		},
+	})
+	if !slices.Equal(again, []string{"k", "w"}) {
+		t.Fatalf("original StepRef mutated to %v, want [k w]", again)
+	}
+}

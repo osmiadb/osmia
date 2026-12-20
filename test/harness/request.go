@@ -184,6 +184,16 @@ func protoStep(st history.Step) (*osmiav1.SqlStep, error) {
 						if len(p.Names) == 0 {
 							return nil, fmt.Errorf("the step_params entry %q has no columns", k)
 						}
+						seen := make(map[string]struct{}, len(p.Names))
+						for pos, name := range p.Names {
+							if name == "" {
+								return nil, fmt.Errorf("the step_params entry %q has an empty column name at position %d", k, pos+1)
+							}
+							if _, dup := seen[name]; dup {
+								return nil, fmt.Errorf("the step_params entry %q repeats column %q", k, name)
+							}
+							seen[name] = struct{}{}
+						}
 						return &osmiav1.StepRef{Step: ref.Step, Projection: &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{Names: p.Names}}}, nil
 					}
 				},

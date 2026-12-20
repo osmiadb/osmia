@@ -973,8 +973,7 @@ func countDynamicScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 					isTrulyOmitted(st, 0) && isTrulyOmitted(st, 1) && isTrulyOmitted(st, 2) &&
 					len(res[j].Rows) > 0 && res[j].MatchedCount > 0 && res[j].ChangedCount == 0:
 					s[SceneOptionalNoWrite]++
-				case isSelectWithOptional(p.Statement) &&
-					slices.ContainsFunc(st.Params, history.Value.IsOmitted) && slices.ContainsFunc(st.Params, func(v history.Value) bool { return !v.IsOmitted() }):
+				case isSelectWithOptional(p.Statement) && hasMixedOptionalParams(st):
 					s[SceneOptionalMixed]++
 				}
 			}
@@ -1108,6 +1107,21 @@ func isTrulyOmitted(st history.Step, idx int) bool {
 		}
 	}
 	return true
+}
+
+func hasMixedOptionalParams(st history.Step) bool {
+	var omitted, given bool
+	for idx := range st.Params {
+		if isTrulyOmitted(st, idx) {
+			omitted = true
+		} else {
+			given = true
+		}
+		if omitted && given {
+			return true
+		}
+	}
+	return false
 }
 
 // partialOptional reports whether the statement stmt has an OPTIONAL part

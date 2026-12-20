@@ -104,10 +104,7 @@ func acceptsType(dst paramExpect, src types.Type) bool {
 	if !dst.known {
 		return true
 	}
-	if dst.exact {
-		return src.Equal(dst.typ)
-	}
-	return src.NonNull().Equal(dst.typ.NonNull())
+	return src.NonNull().Equal(dst.typ.NonNull()) && (!dst.exact || !src.Nullable() || dst.typ.Nullable())
 }
 
 // ResolveStepParams validates stepParams against p, params, cat, and prior
@@ -490,6 +487,8 @@ func inferParamExpects(cat *Catalog, s syntax.Statement) map[string]paramExpect 
 				walkExpr(tbl, term)
 			}
 		case *syntax.Unary:
+			walkExpr(tbl, x.X)
+		case *syntax.IsNull:
 			walkExpr(tbl, x.X)
 		case *syntax.Cast:
 			if t, ok := resolveSyntaxType(cat, x.Type); ok {

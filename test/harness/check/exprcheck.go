@@ -31,7 +31,7 @@ func (c *TxChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.L
 	tn, _ := op.Request.Tenant.Get()
 	steps := op.Request.Steps()
 	b := newBatchRun(st, &entryChanges{}, tn)
-	c.outcomeHooks(b, c.leaderTime[lsn])
+	c.outcomeHooks(b, c.leaderTime[lsn], lsn)
 	prior := make([]sqlmodel.Result, len(steps))
 	hasStepOrDyn := opUsesStepOrDynamic(op)
 	for _, j := range stmts {
@@ -142,7 +142,9 @@ func resolveOpStep(cat *sqlmodel.Catalog, req *history.Request, p *syntax.Parsed
 		if params, err = sqlmodel.ResolveStepParams(cat, p, st.Params, st.StepParams, j-base, prior[base:]); err != nil {
 			return nil, nil, opt.None[sqlmodel.ResolvedAssert](), err
 		}
-		stmt = p.Statement
+		if stmt, err = sqlmodel.Resolve(p.Statement, params); err != nil {
+			return nil, nil, opt.None[sqlmodel.ResolvedAssert](), err
+		}
 	}
 	ra := opt.None[sqlmodel.ResolvedAssert]()
 	if a, ok := st.Assert.Get(); ok {

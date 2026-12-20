@@ -1367,15 +1367,16 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	}
 	b.ids = &recorded{Rows: c.genRows[lsn], Calls: map[types.Kind]int{}}
 	b.numbers, b.recorded = maps.Clone(c.numbers[lsn]), c.numbers[lsn]
-	c.outcomeHooks(b, c.leaderTime[lsn])
+	c.outcomeHooks(b, c.leaderTime[lsn], lsn)
 	b.missingName = c.missingNameAt(b, lsn-1)
 	prior := make([]sqlmodel.Result, len(stmts))
+	origSteps := op.Request.Steps()
 	for j, s := range stmts {
 		var p *syntax.Parsed
-		if i < len(c.parsed) && j < len(c.parsed[i]) && len(steps[j].StepParams) > 0 {
-			p = c.parsed[i][j]
-		} else if len(steps[j].StepParams) > 0 || steps[j].Assert.IsSome() {
-			p, _ = syntax.Parse(steps[j].SQL)
+		if len(steps[j].StepParams) > 0 || steps[j].Assert.IsSome() {
+			if i < len(c.parsed) && j < len(c.parsed[i]) && j < len(origSteps) && steps[j].SQL == origSteps[j].SQL {
+				p = c.parsed[i][j]
+			}
 		}
 		stmt, params, ra, rerr := resolveOpStep(b.catalog(), op.Request, p, s, steps[j], j, prior)
 		if rerr != nil {
@@ -1887,18 +1888,37 @@ func (c *TxChecker) checkOrders() {
 			continue
 		}
 		res := results(op)
+		steps := op.Request.Steps()
+		base := checkcore.StepScopeBase(op.Request, len(steps))
 		for j, s := range c.statements[i] {
 			q, ok := s.(*syntax.Query)
 			_, consumers := ConsumerRead(s)
 			if _, _, stream := StreamRead(s); !ok || stream || consumers || j >= len(res) {
 				continue
 			}
+			if j < len(steps) && len(steps[j].StepParams) > 0 {
+				var p *syntax.Parsed
+				if i < len(c.parsed) && j < len(c.parsed[i]) {
+					p = c.parsed[i][j]
+				} else {
+					p, _ = syntax.Parse(steps[j].SQL)
+				}
+				if p != nil {
+					if params, err := resolveParamsFromResponse(p, steps[j], res, base); err == nil {
+						if resolved, rerr := sqlmodel.Resolve(p.Statement, params); rerr == nil {
+							if rq, isQ := resolved.(*syntax.Query); isQ {
+								q = rq
+							}
+						}
+					}
+				}
+			}
 			// observations reports a read of another form.
 			spec, err := readOf(q)
 			if err != nil || len(spec.Order) == 0 {
 				continue
 			}
-			if op.Request.Steps()[j].PageSize > 0 {
+			if steps[j].PageSize > 0 {
 				// Paginated queries may omit ORDER BY columns from SELECT;
 				// their full order is verified against the reference model.
 				allPresent := true
@@ -3570,11 +3590,39 @@ func rowErrorFields(re history.RowError) string {
 // INTO dead_letters() statements of a batch at a state whose leader time is
 // at: the errors with which they fail, and what they give for their input
 // rows.
-func (c *TxChecker) outcomeHooks(b *batchRun, at time.Time) {
+func (c *TxChecker) outcomeHooks(b *batchRun, at time.Time, lsn logentry.LSN) {
 	b.emitFails = func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error) {
 		return c.emitFails(s, params, tn, at)
 	}
+	b.emitResult = func(cat *sqlmodel.Catalog, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error) {
+		return c.emitResult(cat, lsn, created, e, params)
+	}
 	b.dlqFails = c.dlqFails
+}
+
+func (c *TxChecker) emitResult(cat *sqlmodel.Catalog, lsn logentry.LSN, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error) {
+	evCat, err := c.eventsCatalog(cat, lsn)
+	if err != nil {
+		return nil, err
+	}
+	if created != nil {
+		if old, ok := evCat.Table(e.Stream.Name.Name); ok && old.ID != created.ID {
+			evCat.DropTable(old.ID)
+		}
+		if err := evCat.PutEvents(e.Stream.Name.Name, created); err != nil {
+			return nil, err
+		}
+	}
+	bound, err := sqlmodel.Bind(evCat, e, params)
+	if err != nil {
+		return nil, err
+	}
+	cols := bound.Columns()
+	return &sqlmodel.Result{
+		Columns:  cols,
+		Deferred: sqlmodel.EmitDeferredFlags(e, cols),
+		Limit:    -1,
+	}, nil
 }
 
 // checkDryRuns checks each batch with dry_run that succeeded. It commits
@@ -3635,7 +3683,7 @@ func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, 
 	}
 	opTn, _ := op.Request.Tenant.Get()
 	b := newBatchRun(st, &entryChanges{}, opTn)
-	c.outcomeHooks(b, c.leaderTime[lsn])
+	c.outcomeHooks(b, c.leaderTime[lsn], lsn)
 	got := op.Response.Results
 	steps := op.Request.Steps()
 	prior := make([]sqlmodel.Result, len(c.statements[i]))

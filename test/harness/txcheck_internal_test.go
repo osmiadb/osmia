@@ -164,6 +164,12 @@ func scriptRun(t *testing.T) ([]history.Op, []history.Commit) {
 // operation ends with its outcome in want.
 func runScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) ([]history.Op, []history.Commit, history.Model) {
 	t.Helper()
+	ops, commits, layers, _ := runScriptWithLogs(t, reqs, want)
+	return ops, commits, layers
+}
+
+func runScriptWithLogs(t *testing.T, reqs []workload.TxOp, want []history.Outcome) ([]history.Op, []history.Commit, history.Model, []check.LogLine) {
+	t.Helper()
 	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
@@ -202,7 +208,7 @@ func runScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) ([]hi
 	if len(mergeVs) > 0 {
 		t.Fatalf("mergeShardLayers: %v", mergeVs)
 	}
-	return ops, globalCommits, layers
+	return ops, globalCommits, layers, stop.Lines
 }
 
 // commitOf returns the index in commits of the commit whose entry inserts
@@ -1708,9 +1714,18 @@ func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
 		{Method: history.MethodTransaction, StepRefusal: true, Steps: []history.Step{
 			{SQL: "UPDATE t0 SET n = n WHERE k = $p1", Params: []history.Value{history.Int64Value(999)}, Assert: history.MatchedBound(history.AssertEq, 1)},
 		}},
+		// Op 9: ExecuteTx INVALID_STATE (single-column bound from 2-row result genuinely projecting StepParamSentinel as a cell value).
+		{Method: history.MethodExecuteTx, StepRefusal: true, Steps: []history.Step{
+			{SQL: "SELECT k, CAST($p1 AS STRING) AS s FROM t0", Params: []history.Value{history.StringValue(workload.StepParamSentinel)}},
+			{SQL: "UPDATE t0 SET w = $p1 WHERE k = 1", Params: []history.Value{om}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "s")}},
+			workload.MarkerStep(7),
+		}},
 	}
-	want := []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.Fail, history.Fail, history.Fail, history.OK, history.Fail}
-	ops, commits, _ := runScript(t, setup, want)
+	want := []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.Fail, history.Fail, history.Fail, history.OK, history.Fail, history.Fail}
+	ops, commits, _, lines := runScriptWithLogs(t, setup, want)
+	if len(lines) == 0 {
+		t.Fatal("expected captured server log lines, got none")
+	}
 	if ops[4].Reason != reasons.AssertionFailed.Reason() || ops[4].ErrorMatchedCount != opt.Some[uint64](0) || ops[4].ErrorChangedCount != opt.Some[uint64](0) || ops[4].ErrorStepIndex != opt.Some[uint32](1) {
 		t.Fatalf("op 4 = (reason=%q m=%v c=%v s=%v), want ASSERTION_FAILED (0, 0, 1)", ops[4].Reason, ops[4].ErrorMatchedCount, ops[4].ErrorChangedCount, ops[4].ErrorStepIndex)
 	}
@@ -1726,6 +1741,9 @@ func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
 	if ops[8].Reason != reasons.AssertionFailed.Reason() || ops[8].ErrorMatchedCount != opt.Some[uint64](0) || ops[8].ErrorChangedCount != opt.Some[uint64](0) || ops[8].ErrorStepIndex.IsSome() {
 		t.Fatalf("op 8 = (reason=%q m=%v c=%v s=%v), want ASSERTION_FAILED (0, 0, None)", ops[8].Reason, ops[8].ErrorMatchedCount, ops[8].ErrorChangedCount, ops[8].ErrorStepIndex)
 	}
+	if ops[9].Reason != reasons.InvalidState.Reason() || ops[9].ErrorStepIndex != opt.Some[uint32](1) || ops[9].ErrorMatchedCount.IsSome() || ops[9].ErrorChangedCount.IsSome() {
+		t.Fatalf("op 9 = (reason=%q m=%v c=%v s=%v), want INVALID_STATE (None, None, 1)", ops[9].Reason, ops[9].ErrorMatchedCount, ops[9].ErrorChangedCount, ops[9].ErrorStepIndex)
+	}
 	vs, err := check.CheckTransactions(ops, commits)
 	if err != nil {
 		t.Fatal(err)
@@ -1733,7 +1751,7 @@ func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
 	if len(vs) > 0 {
 		t.Fatalf("CheckTransactions reported %v, want none", vs)
 	}
-	if lvs := check.CheckOutputLeaks(ops, nil, nil); len(lvs) > 0 {
+	if lvs := check.CheckOutputLeaks(ops, nil, lines); len(lvs) > 0 {
 		t.Fatalf("CheckOutputLeaks reported %v, want none", lvs)
 	}
 	// Copied-history tampering checks: deleted, swapped, misindexed, and extra metadata fields.
@@ -1757,5 +1775,25 @@ func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
 	})
 	t.Run("extra_count_on_invalid_state", func(t *testing.T) {
 		checkReports(t, tamper(5, func(op *history.Op) { op.ErrorMatchedCount = opt.Some[uint64](0) }), commits, "TX-3", "matchedCount=")
+	})
+	t.Run("reversed_order_by_switch_step_param", func(t *testing.T) {
+		checkReports(t, tamper(7, func(op *history.Op) {
+			resp := *op.Response
+			resp.Results = slices.Clone(resp.Results)
+			res := resp.Results[1]
+			res.Rows = slices.Clone(res.Rows)
+			slices.Reverse(res.Rows)
+			resp.Results[1] = res
+			op.Response = &resp
+		}), commits, "TX-3", "out of the order")
+	})
+	t.Run("leaked_sentinel_in_log_line", func(t *testing.T) {
+		leaked := append(slices.Clone(lines), check.LogLine{Level: "info", Event: "test", Text: workload.StepParamSentinel})
+		lvs := check.CheckOutputLeaks(ops, nil, leaked)
+		if !slices.ContainsFunc(lvs, func(v history.Violation) bool {
+			return v.Invariant == "EL-1" && strings.Contains(v.Message, "a step_params value")
+		}) {
+			t.Fatalf("CheckOutputLeaks on leaked log line = %v, want EL-1 mentioning a step_params value", lvs)
+		}
 	})
 }

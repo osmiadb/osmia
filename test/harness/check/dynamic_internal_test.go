@@ -10,13 +10,19 @@ import (
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
+	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // exprParams returns the names of the parameters of e, in their order, once
@@ -507,5 +513,209 @@ func TestWithCutsNeverCutsInsideCommitStepsWithStepParams(t *testing.T) {
 		if cut := ws[0].Ops[0].Cut; cut != nil && cut.Step > 1 {
 			t.Fatalf("seed %d: cut.Step = %d enters commit suffix with step_params", seed, cut.Step)
 		}
+	}
+}
+
+func TestSceneOptionalMixedIgnoresStepParamsHoles(t *testing.T) {
+	omit := history.OmittedValue()
+	sel := "SELECT k FROM t WHERE OPTIONAL (k = $p1) AND OPTIONAL (w = $p2)"
+	res := &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "k"}}}}}
+	ops := []history.Op{
+		// Both holes bound by step_params: 0 truly omitted params -> must NOT count.
+		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{
+			{SQL: "SELECT 1 AS k, 'a' AS w"},
+			{SQL: sel, Params: []history.Value{omit, omit}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "k"), "p2": history.SingleColumnRef(0, "w")}},
+		}}}, Response: &history.Response{Results: []history.StepResult{{}, res.Results[0]}}},
+		// One hole bound by step_params and one truly omitted -> MUST count.
+		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{
+			{SQL: "SELECT 1 AS k"},
+			{SQL: sel, Params: []history.Value{omit, omit}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "k")}},
+		}}}, Response: &history.Response{Results: []history.StepResult{{}, res.Results[0]}}},
+	}
+	if s := CountDynamicScenes(ops); s[SceneOptionalMixed] != 1 {
+		t.Errorf("SceneOptionalMixed = %d, want 1", s[SceneOptionalMixed])
+	}
+}
+
+func newDynamicCheckFixture(t *testing.T) *TxChecker {
+	t.Helper()
+	tbl := catalog.NewTable(10)
+	k, err := tbl.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddColumn("w", types.Of(types.String)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("t0_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	m := newTxModel()
+	m.versions["t0"] = []*tableVersion{{lsn: 1, table: tbl}}
+	m.names, m.tables = map[string]catalog.ObjectID{"t0": 10}, map[catalog.ObjectID]*catalog.Table{10: tbl}
+	m.putRow(10, history.RowText([]history.Value{history.Int64Value(1)}), storedRow{
+		key:    history.RowText([]history.Value{history.Int64Value(1)}),
+		values: []history.Value{history.Int64Value(1), history.StringValue("a")},
+	})
+	if err := m.buildCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	return &TxChecker{
+		model:     m,
+		streams:   streamcheck.NewChecker(),
+		consumers: consumercheck.NewChecker(),
+		fences:    fencecheck.NewChecker(),
+		schedules: schedulecheck.NewChecker(),
+	}
+}
+
+func TestErrorsAtResolvesStepParamsDynamicRefusals(t *testing.T) {
+	om := history.OmittedValue()
+	for _, tc := range []struct {
+		name      string
+		steps     []history.Step
+		wantFails sqlmodel.Failures
+	}{
+		{
+			name: "unknown ORDER BY SWITCH label",
+			steps: []history.Step{
+				{SQL: "SELECT 'unknown' AS dir"},
+				{
+					SQL:        "SELECT k, w FROM t0 ORDER BY SWITCH $p1 DEFAULT 'asc' WHEN 'asc' THEN k ASC WHEN 'desc' THEN k DESC END",
+					Params:     []history.Value{om},
+					StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "dir")},
+				},
+			},
+			wantFails: sqlmodel.FailInvalid,
+		},
+		{
+			name: "partial OPTIONAL bound by StepParams",
+			steps: []history.Step{
+				{SQL: "SELECT 'a' AS w"},
+				{
+					SQL:        "SELECT k FROM t0 WHERE OPTIONAL (w = $p1 AND k = $p2)",
+					Params:     []history.Value{om, om},
+					StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "w")},
+				},
+			},
+			wantFails: sqlmodel.FailRequest,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDynamicCheckFixture(t)
+			parsed := make([]*syntax.Parsed, len(tc.steps))
+			stmts := make([]syntax.Statement, len(tc.steps))
+			for j, st := range tc.steps {
+				p, err := syntax.Parse(st.SQL)
+				if err != nil {
+					t.Fatalf("parse step %d: %v", j, err)
+				}
+				parsed[j], stmts[j] = p, p.Statement
+			}
+			c.ops = []history.Op{{ID: 0, Outcome: history.Fail, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: tc.steps}}}}
+			c.parsed = [][]*syntax.Parsed{parsed}
+			c.statements = [][]syntax.Statement{stmts}
+			obs, err := c.errorsAt(0, []int{0, 1}, []string{"t0"}, 1)
+			if err != nil {
+				t.Fatalf("errorsAt: %v", err)
+			}
+			if obs.Fails&tc.wantFails == 0 || !obs.CheckMeta || obs.StepIndex != opt.Some[uint32](1) {
+				t.Fatalf("errorsAt = %+v, want fails&%v != 0, CheckMeta=true, StepIndex=Some(1)", obs, tc.wantFails)
+			}
+		})
+	}
+}
+
+func TestEmitReturningMetadataForStepParams(t *testing.T) {
+	c := newDynamicCheckFixture(t)
+	schema := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{
+		Columns: []catalog.Column{
+			{ID: 1, Name: "k", Type: types.Of(types.Int64)},
+			{ID: 2, Name: "w", Type: types.Of(types.String)},
+		},
+		MaxColumnID: 2,
+	}}
+	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
+		StreamNames: map[string]catalog.ObjectID{"ev_a": 20},
+		Streams:     map[catalog.ObjectID]*catalog.Stream{20: {ID: 20, Schema: schema}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	emitStep := history.Step{SQL: "EMIT INTO ev_a (k, w) VALUES (1, 'hello') RETURNING _event_id, _seq, _emitted_at, w"}
+	ep, err := syntax.Parse(emitStep.SQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Non-deferred columns bind cleanly via ResolveStepParams after b.run.
+	b := newBatchRun(c.model, &entryChanges{}, "")
+	c.outcomeHooks(b, c.leaderTime[1], 1)
+	if _, err := b.run(ep.Statement, nil); err != nil {
+		t.Fatalf("b.run emit: %v", err)
+	}
+	last := b.takeLastResult()
+	if last == nil || len(last.Columns) != 4 {
+		t.Fatalf("emit lastResult = %+v, want 4 columns", last)
+	}
+	if want := []bool{false, true, true, false}; !slices.Equal(last.Deferred, want) {
+		t.Fatalf("emit Deferred = %v, want %v", last.Deferred, want)
+	}
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		ref     history.StepRef
+		wantMsg string
+	}{
+		{"non-deferred payload", "SELECT k FROM t0 WHERE has($p1, w)", history.RowSetColumnsRef(0, "w"), ""},
+		{"non-deferred _event_id", "SELECT k FROM t0 WHERE CAST($p1 AS Array(UUID)) IS NOT NULL", history.RowSetColumnsRef(0, "_event_id"), ""},
+		{"deferred _seq", "UPDATE t0 SET w = 'x' WHERE k = $p1", history.SingleColumnRef(0, "_seq"), "deferred column"},
+		{"deferred _emitted_at", "UPDATE t0 SET w = 'x' WHERE k = $p1", history.SingleColumnRef(0, "_emitted_at"), "deferred column"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp, err := syntax.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, rerr := sqlmodel.ResolveStepParams(b.catalog(), cp, []history.Value{history.OmittedValue()}, map[string]history.StepRef{"p1": tc.ref}, 1, []sqlmodel.Result{*last})
+			if tc.wantMsg == "" {
+				if rerr != nil {
+					t.Fatalf("ResolveStepParams(%s) = %v, want nil", tc.name, rerr)
+				}
+				return
+			}
+			ref, ok := errors.AsType[*sqlmodel.Refusal](rerr)
+			if !ok || ref.Reason != reasons.InvalidRequest || !strings.Contains(ref.Msg, tc.wantMsg) {
+				t.Fatalf("ResolveStepParams(%s) = %v, want INVALID_REQUEST containing %q", tc.name, rerr, tc.wantMsg)
+			}
+		})
+	}
+	// Missing stream lookup error must be propagated rather than discarded.
+	missing, perr := syntax.Parse("EMIT INTO no_such_stream (k, w) VALUES (1, 'hello') RETURNING w")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	mb := newBatchRun(c.model, &entryChanges{}, "")
+	c.outcomeHooks(mb, c.leaderTime[1], 1)
+	if _, err := mb.run(missing.Statement, nil); !sqlmodel.MissingName(err) {
+		t.Fatalf("b.run missing stream = %v, want MissingName error", err)
+	}
+	// Verify errorsAt feeds EMIT RETURNING deferred metadata into StepParams.
+	seqStep := history.Step{
+		SQL:        "UPDATE t0 SET w = 'x' WHERE k = $p1",
+		Params:     []history.Value{history.OmittedValue()},
+		StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "_seq")},
+	}
+	sp, perr := syntax.Parse(seqStep.SQL)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	c.ops = []history.Op{{ID: 0, Outcome: history.Fail, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{emitStep, seqStep}}}}}
+	c.parsed = [][]*syntax.Parsed{{ep, sp}}
+	c.statements = [][]syntax.Statement{{ep.Statement, sp.Statement}}
+	obs, eerr := c.errorsAt(0, []int{0, 1}, []string{"t0"}, 1)
+	if eerr != nil {
+		t.Fatalf("errorsAt emit deferred: %v", eerr)
+	}
+	if obs.Fails&sqlmodel.FailRequest == 0 || !obs.CheckMeta || obs.StepIndex != opt.Some[uint32](1) {
+		t.Fatalf("errorsAt emit deferred = %+v, want FailRequest, CheckMeta=true, StepIndex=Some(1)", obs)
 	}
 }

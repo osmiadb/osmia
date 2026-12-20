@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -462,6 +463,103 @@ func TestDynamicCountBoundExecution(t *testing.T) {
 	}}, nil, nil)
 	wantReason(t, "wrong runtime value type on asserted slot", err, reasons.TypeMismatch)
 
+	// INT64 0 is valid for ParamCount (distinguishes n < 0 from n <= 0).
+	if _, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL:    "SELECT id FROM items WHERE id = $n",
+		Params: ParamMap{"n": {State: ParamValue, Value: types.Int64Value(0)}},
+		Assert: Assertion{Matched: opt.Some(CountBound{Op: BoundEq, Target: ParamCount("n")})},
+	}}, nil, nil); err != nil {
+		t.Errorf("INT64 0 = %v, want nil", err)
+	}
+
+	// Empty 0-entry Map is valid for ParamLenCount and resolves to 0.
+	emptyMapVal, err := types.MapValue(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyMapVal.Entries() != 0 {
+		t.Fatalf("precondition: emptyMap Entries=%d, want 0", emptyMapVal.Entries())
+	}
+	if _, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL:    "SELECT id FROM items WHERE m = $m",
+		Params: ParamMap{"m": {State: ParamValue, Value: emptyMapVal}},
+		Assert: Assertion{Matched: opt.Some(CountBound{Op: BoundEq, Target: ParamLenCount("m")})},
+	}}, nil, nil); err != nil {
+		t.Errorf("empty Map param_len matching 0 rows = %v, want nil", err)
+	}
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL:    "SELECT id FROM items WHERE m = $m OR id = 1",
+		Params: ParamMap{"m": {State: ParamValue, Value: emptyMapVal}},
+		Assert: Assertion{Matched: opt.Some(CountBound{Op: BoundEq, Target: ParamLenCount("m")})},
+	}}, nil, nil)
+	wantReason(t, "empty Map param_len mismatch", err, reasons.AssertionFailed)
+	de, ok = errors.AsType[*dberr.Error](err)
+	if md := errMetadata(t, de, ok); md["matchedCount"] != "1" {
+		t.Errorf("empty Map mismatch matchedCount = %q, want 1", md["matchedCount"])
+	}
+
+	// param_len on static STRING and INT64 -> TYPE_MISMATCH with exact sqlOffset.
+	for _, tc := range []struct {
+		name  string
+		sql   string
+		param string
+		val   types.Value
+	}{
+		{"STRING", "SELECT id FROM items WHERE CAST(id AS STRING) = $s", "s", types.StringValue("1")},
+		{"INT64", "SELECT id FROM items WHERE id = $n", "n", types.Int64Value(1)},
+	} {
+		t.Run("param_len static "+tc.name, func(t *testing.T) {
+			_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{{
+				SQL:    tc.sql,
+				Params: ParamMap{tc.param: {State: ParamValue, Value: tc.val}},
+				Assert: Assertion{Matched: opt.Some(CountBound{Op: BoundEq, Target: ParamLenCount(tc.param)})},
+			}}, nil, nil)
+			wantReason(t, "param_len static "+tc.name, err, reasons.TypeMismatch)
+			de, ok := errors.AsType[*dberr.Error](err)
+			wantOff := strconv.Itoa(strings.Index(tc.sql, "$"+tc.param))
+			if md := errMetadata(t, de, ok); md["sqlOffset"] != wantOff {
+				t.Errorf("param_len static %s sqlOffset = %q, want %q", tc.name, md["sqlOffset"], wantOff)
+			}
+		})
+	}
+
+	// param_len with mismatched runtime wire value on Array/Map defers to
+	// values() and returns TYPE_MISMATCH without panicking.
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		param   string
+		val     types.Value
+		changed bool
+	}{
+		{
+			name:    "INT64 for Array",
+			sql:     "INSERT INTO items (id, tag, m) SELECT id, CAST(1 AS doc_id), MAP['x' => 1] FROM unnest($ids) AS u(id)",
+			param:   "ids",
+			val:     types.Int64Value(42),
+			changed: true,
+		},
+		{
+			name:  "INT64 for Map",
+			sql:   "SELECT id FROM items WHERE m = $m",
+			param: "m",
+			val:   types.Int64Value(42),
+		},
+	} {
+		t.Run("param_len runtime "+tc.name, func(t *testing.T) {
+			a := Assertion{Matched: opt.Some(CountBound{Op: BoundEq, Target: ParamLenCount(tc.param)})}
+			if tc.changed {
+				a = Assertion{Changed: opt.Some(CountBound{Op: BoundEq, Target: ParamLenCount(tc.param)})}
+			}
+			_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{{
+				SQL:    tc.sql,
+				Params: ParamMap{tc.param: {State: ParamValue, Value: tc.val}},
+				Assert: a,
+			}}, nil, nil)
+			wantReason(t, "param_len runtime "+tc.name, err, reasons.TypeMismatch)
+		})
+	}
+
 	// INSERT ... ON CONFLICT DO UPDATE with matched_eq=0, changed_eq=1 passes on fresh insert.
 	if _, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
 		SQL: "INSERT INTO items (id, tag, m) VALUES (99, CAST(1 AS doc_id), MAP['a' => 1]) ON CONFLICT (id) DO UPDATE SET tag = excluded.tag",
@@ -471,6 +569,93 @@ func TestDynamicCountBoundExecution(t *testing.T) {
 		},
 	}}, nil, nil); err != nil {
 		t.Errorf("upsert fresh insert matched=0 changed=1 = %v, want nil", err)
+	}
+}
+
+// TestAssertPreExecutionOrdering verifies that bind errors win over invalid
+// assertions and that pre-execution assertion rejections win over
+// execution-time errors.
+func TestAssertPreExecutionOrdering(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l,
+		step("CREATE TYPE doc_id AS INT64"),
+		step("CREATE TABLE items (id INT64, tag doc_id, m Map(STRING, INT64), PRIMARY KEY (id))"),
+	)
+	batch(t, l,
+		step("INSERT INTO items (id, tag, m) VALUES (1, 10, MAP['a' => 1])"),
+	)
+
+	// Bind error (OBJECT_NOT_FOUND) beats invalid assertions (wrong axis or missing param).
+	for _, tc := range []struct {
+		name   string
+		assert Assertion
+	}{
+		{"invalid axis on missing table", Assertion{Changed: opt.Some(CountBound{Op: BoundEq, Target: FixedCount(0)})}},
+		{"missing param on missing table", Assertion{Matched: opt.Some(CountBound{Op: BoundEq, Target: ParamCount("missing")})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{{
+				SQL:    "SELECT * FROM gone",
+				Assert: tc.assert,
+			}}, nil, nil)
+			wantReason(t, tc.name, err, reasons.ObjectNotFound)
+		})
+	}
+
+	// Pre-execution controls confirm execution really hits UNIQUE_VIOLATION and DIVISION_BY_ZERO.
+	const dupInsert = "INSERT INTO items (id, tag, m) VALUES (1, CAST(10 AS doc_id), MAP['a' => 1])"
+	const divUpdate = "UPDATE items SET tag = CAST(1 AS doc_id) WHERE 1 / (id - id) = 0"
+	const paramDivUpdate = "UPDATE items SET tag = CAST(1 AS doc_id) WHERE id = $m AND 1 / (id - id) = 0"
+
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL:    dupInsert,
+		Assert: Assertion{Changed: opt.Some(CountBound{Op: BoundEq, Target: FixedCount(1)})},
+	}}, nil, nil)
+	wantReason(t, "duplicate insert control", err, reasons.UniqueViolation)
+
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL:    divUpdate,
+		Assert: Assertion{Matched: opt.Some(CountBound{Op: BoundMin, Target: FixedCount(0)})},
+	}}, nil, nil)
+	wantReason(t, "div-by-zero UPDATE control", err, reasons.DivisionByZero)
+
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL:    paramDivUpdate,
+		Params: ParamMap{"m": {State: ParamValue, Value: types.Int64Value(1)}},
+		Assert: Assertion{Matched: opt.Some(CountBound{Op: BoundMin, Target: FixedCount(0)})},
+	}}, nil, nil)
+	wantReason(t, "parameterized div-by-zero UPDATE control", err, reasons.DivisionByZero)
+
+	// Pre-execution assertion errors beat execution-time errors.
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL:    dupInsert,
+		Assert: Assertion{Matched: opt.Some(CountBound{Op: BoundEq, Target: FixedCount(0)})},
+	}}, nil, nil)
+	wantReason(t, "invalid Matched axis beats UNIQUE_VIOLATION", err, reasons.InvalidRequest)
+
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL: divUpdate,
+		Assert: Assertion{
+			Matched: opt.Some(CountBound{Op: BoundMax, Target: FixedCount(1)}),
+			Changed: opt.Some(CountBound{Op: BoundMin, Target: FixedCount(2)}),
+		},
+	}}, nil, nil)
+	wantReason(t, "fixed cross-axis contradiction beats DIVISION_BY_ZERO", err, reasons.InvalidRequest)
+
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{{
+		SQL:    paramDivUpdate,
+		Params: ParamMap{"m": {State: ParamValue, Value: types.Int64Value(1)}},
+		Assert: Assertion{
+			Matched: opt.Some(CountBound{Op: BoundMax, Target: ParamCount("m")}),
+			Changed: opt.Some(CountBound{Op: BoundMin, Target: FixedCount(2)}),
+		},
+	}}, nil, nil)
+	wantReason(t, "dynamic cross-axis contradiction beats DIVISION_BY_ZERO", err, reasons.InvalidValue)
+
+	res := query(t, l, "SELECT id FROM items")
+	if res.MatchedCount != opt.Some[uint64](1) || len(res.Rows) != 1 || len(res.Rows[0]) != 1 || res.Rows[0][0].AsInt64() != 1 {
+		t.Errorf("items after rejected batches = %+v, want single row with id=1", res)
 	}
 }
 

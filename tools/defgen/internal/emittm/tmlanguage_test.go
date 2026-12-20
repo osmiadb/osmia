@@ -28,6 +28,9 @@ func TestContextualKeywordsAreSortedAndUnique(t *testing.T) {
 
 func TestDialectKeywordsAreSortedAndUnique(t *testing.T) {
 	t.Parallel()
+	if len(dialectSQLKeywords) == 0 {
+		t.Fatal("dialectSQLKeywords is empty")
+	}
 	if !slices.IsSorted(dialectSQLKeywords) {
 		t.Errorf("dialectSQLKeywords is not sorted")
 	}
@@ -35,6 +38,25 @@ func TestDialectKeywordsAreSortedAndUnique(t *testing.T) {
 		if dialectSQLKeywords[i] == dialectSQLKeywords[i-1] {
 			t.Errorf("dialectSQLKeywords contains duplicate %q", dialectSQLKeywords[i])
 		}
+	}
+	keywords := map[string]bool{"SELECT": true}
+	for _, w := range dialectSQLKeywords {
+		keywords[w] = true
+	}
+	taken, err := TakeDialectKeywords(keywords, dialectSQLKeywords)
+	if err != nil {
+		t.Fatalf("TakeDialectKeywords(dialectSQLKeywords): %v", err)
+	}
+	if len(taken) != len(dialectSQLKeywords) {
+		t.Errorf("len(taken) = %d, want %d", len(taken), len(dialectSQLKeywords))
+	}
+	for _, w := range dialectSQLKeywords {
+		if keywords[w] {
+			t.Errorf("dialect keyword %q remained in plain keywords", w)
+		}
+	}
+	if !keywords["SELECT"] {
+		t.Error("plain keyword SELECT was removed")
 	}
 }
 

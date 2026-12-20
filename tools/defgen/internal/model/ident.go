@@ -19,23 +19,36 @@ const CasesIdent = "Cases"
 // TokenTableNames holds the package-level identifiers that a generated token
 // table declares besides Cases and the token methods.
 type TokenTableNames struct {
-	Count    string
-	NewTable string
-	Table    string
+	count    string
+	newTable string
+	table    string
 }
+
+// Count returns the identifier for the token count constant.
+func (t TokenTableNames) Count() string { return t.count }
+
+// NewTable returns the identifier for the table constructor function.
+func (t TokenTableNames) NewTable() string { return t.newTable }
+
+// Table returns the identifier for the token table type.
+func (t TokenTableNames) Table() string { return t.table }
 
 // Reserved returns the identifiers reserved by the generated token table.
 func (t TokenTableNames) Reserved() []string {
-	return []string{t.Count, CasesIdent, t.NewTable, t.Table}
+	return []string{t.count, CasesIdent, t.newTable, t.table}
 }
 
-// DefaultTokenNames are the token table identifiers for packages where no item
-// collides with them.
-var DefaultTokenNames = TokenTableNames{Count: "Count", NewTable: "NewTable", Table: "Table"}
+// DefaultTokenNames returns the token table identifiers for packages where no
+// item collides with them.
+func DefaultTokenNames() TokenTableNames {
+	return TokenTableNames{count: "Count", newTable: "NewTable", table: "Table"}
+}
 
-// FunctionTokenNames are the token table identifiers for package functions,
+// FunctionTokenNames returns the token table identifiers for package functions,
 // where count and Table are already taken.
-var FunctionTokenNames = TokenTableNames{Count: "FunctionCount", NewTable: "NewFunctionTable", Table: "FunctionTable"}
+func FunctionTokenNames() TokenTableNames {
+	return TokenTableNames{count: "FunctionCount", newTable: "NewFunctionTable", table: "FunctionTable"}
+}
 
 // GoName returns the exported Go identifier for a name. Each part between the
 // separators "_", "-", and "." becomes one word.

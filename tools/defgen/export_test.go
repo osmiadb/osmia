@@ -18,16 +18,13 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/emittm"
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 func exportRepoOutputs(t *testing.T) outputs {
 	t.Helper()
-	got, err := exportOutputs(os.DirFS(repoDir), func() (*protoregistry.Files, error) {
-		return repoSchemas, nil
-	})
+	_, got, err := emitBundle(os.DirFS(repoDir), repoSchemas)
 	if err != nil {
-		t.Fatalf("exportOutputs failed: %v", err)
+		t.Fatalf("emitBundle failed: %v", err)
 	}
 	return got
 }
@@ -64,10 +61,10 @@ func TestExportGrammarGivesTheDialectScopeOnlyToOsmiaWords(t *testing.T) {
 	dialect := grammarAlternatives(t, &g, "dialect_keywords")
 	phrases := grammarAlternatives(t, &g, "dialect_phrases")
 	plain := grammarAlternatives(t, &g, "keywords")
-	for _, w := range emittm.DialectSQLKeywords() {
-		if !dialect[w] {
-			t.Errorf("%s does not have the dialect scope", w)
-		}
+	if len(dialect) == 0 {
+		t.Error("dialect_keywords is empty")
+	}
+	for w := range dialect {
 		if plain[w] {
 			t.Errorf("%s is also a plain keyword", w)
 		}
@@ -108,8 +105,16 @@ func TestExportSpecJSONIncludesTheEnumsOfTheLists(t *testing.T) {
 		}
 	}
 
-	want := bundle.Reasons().RetryEnumTexts()
-	want = append(want, bundle.SQLTypes().Patterns().ArgRules()...)
+	reasons, ok := bundle.Reasons()
+	if !ok {
+		t.Fatal("bundle missing reasons list")
+	}
+	sqlTypes, ok := bundle.SQLTypes()
+	if !ok {
+		t.Fatal("bundle missing sqltypes list")
+	}
+	want := reasons.RetryEnumTexts()
+	want = append(want, sqlTypes.Patterns().ArgRules()...)
 	for _, w := range want {
 		got, ok := values[string(w.Enum())][w.Name()]
 		if !ok {
@@ -231,23 +236,39 @@ func TestExportTextMateGrammarCoversParserAndDefs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("model.Load: %v", err)
 	}
-	for _, w := range bundle.ReservedWords().Words() {
+	reservedWords, ok := bundle.ReservedWords()
+	if !ok {
+		t.Fatal("bundle missing reservedwords list")
+	}
+	for _, w := range reservedWords.Words() {
 		if !coveredWords[w] {
 			t.Errorf("reserved word %q is missing from %s", w, emittm.FileName)
 		}
 	}
-	for _, fn := range bundle.Functions().Functions() {
+	functions, ok := bundle.Functions()
+	if !ok {
+		t.Fatal("bundle missing functions list")
+	}
+	for _, fn := range functions.Functions() {
 		if !coveredWords[strings.ToUpper(fn.Name())] {
 			t.Errorf("function %q is missing from %s", fn.Name(), emittm.FileName)
 		}
 	}
-	for _, typ := range bundle.SQLTypes().Types() {
+	sqlTypes, ok := bundle.SQLTypes()
+	if !ok {
+		t.Fatal("bundle missing sqltypes list")
+	}
+	for _, typ := range sqlTypes.Types() {
 		if !coveredWords[strings.ToUpper(typ.Name())] {
 			t.Errorf("SQL type %q is missing from %s", typ.Name(), emittm.FileName)
 		}
 	}
+	systemViews, ok := bundle.SystemViews()
+	if !ok {
+		t.Fatal("bundle missing systemviews list")
+	}
 	viewsMatch := g.Repository["system_views"].Patterns[0].Match
-	for _, v := range bundle.SystemViews().Views() {
+	for _, v := range systemViews.Views() {
 		if !strings.Contains(viewsMatch, regexp.QuoteMeta(v.Name())) {
 			t.Errorf("system view %q is missing from system_views pattern", v.Name())
 		}
@@ -282,12 +303,10 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 	dir := sourceTree(t)
 	replace(t, dir, "defs/reservedwords.txtpb", "words {\n  name: \"ALL\"\n}", "words {\n  name: \"ALL\"\n}\nretired: \"OLD_RESERVED_WORD\"")
 
-	got, err := exportOutputs(os.DirFS(dir), func() (*protoregistry.Files, error) {
-		files, _ := schemasOf(t, dir)
-		return files, nil
-	})
+	files, _ := schemasOf(t, dir)
+	_, got, err := emitBundle(os.DirFS(dir), files)
 	if err != nil {
-		t.Fatalf("exportOutputs: %v", err)
+		t.Fatalf("emitBundle: %v", err)
 	}
 	raw := got[emitspec.FileName]
 	if bytes.Contains(raw, []byte("OLD_RESERVED_WORD")) || bytes.Contains(raw, []byte(`"retired"`)) {
@@ -316,9 +335,25 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 	if gotOther, _ := reasonsMap["other_code_fallback"].(string); gotOther != model.OtherCodeFallback {
 		t.Errorf("lists.reasons.other_code_fallback = %q, want %q", gotOther, model.OtherCodeFallback)
 	}
+	bundle, err := model.Load(os.DirFS(dir), files)
+	if err != nil {
+		t.Fatalf("model.Load: %v", err)
+	}
+	reasons, ok := bundle.Reasons()
+	if !ok {
+		t.Fatal("bundle missing reasons list")
+	}
 	fbs, _ := reasonsMap["code_fallbacks"].([]any)
-	if len(fbs) != model.CodeFallbackCount() {
-		t.Errorf("len(lists.reasons.code_fallbacks) = %d, want %d", len(fbs), model.CodeFallbackCount())
+	wantFallbacks := reasons.Fallbacks()
+	if len(fbs) != len(wantFallbacks) {
+		t.Errorf("len(lists.reasons.code_fallbacks) = %d, want %d", len(fbs), len(wantFallbacks))
+	} else {
+		for i, rawFB := range fbs {
+			fb, _ := rawFB.(map[string]any)
+			if fb["code"] != wantFallbacks[i].Code() || fb["retry"] != wantFallbacks[i].Retry().Name() {
+				t.Errorf("lists.reasons.code_fallbacks[%d] = %v, want (%s, %s)", i, fb, wantFallbacks[i].Code(), wantFallbacks[i].Retry().Name())
+			}
+		}
 	}
 
 	if spec.API.Package != "osmia.v1" {

@@ -30,16 +30,16 @@ type SystemViewList struct {
 }
 
 // Path returns the slash-separated path of defs/systemviews.txtpb.
-func (l *SystemViewList) Path() string { return l.path }
+func (l SystemViewList) Path() string { return l.path }
 
 // Accesses returns a copy of the view access rules.
-func (l *SystemViewList) Accesses() []*ViewAccess { return slices.Clone(l.accesses) }
+func (l SystemViewList) Accesses() []*ViewAccess { return slices.Clone(l.accesses) }
 
 // Views returns a copy of the system view definitions.
-func (l *SystemViewList) Views() []*ViewDef { return slices.Clone(l.views) }
+func (l SystemViewList) Views() []*ViewDef { return slices.Clone(l.views) }
 
 // Statements returns a copy of the statement row definitions.
-func (l *SystemViewList) Statements() []*RowsDef { return slices.Clone(l.statements) }
+func (l SystemViewList) Statements() []*RowsDef { return slices.Clone(l.statements) }
 
 // ViewAccess is one validated access rule for system views.
 type ViewAccess struct {
@@ -48,9 +48,6 @@ type ViewAccess struct {
 	description string
 	ident       string
 }
-
-// Name returns the lowercase rule name.
-func (a *ViewAccess) Name() string { return a.name }
 
 // Title returns the display title.
 func (a *ViewAccess) Title() string { return a.title }
@@ -375,7 +372,7 @@ func (c *ColumnDef) check(typ, element string, types *SQLTypeList) error {
 
 func (l *SystemViewList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range slices.Concat(systemViewIdents, DefaultTokenNames.Reserved()) {
+	for _, id := range slices.Concat(systemViewIdents, DefaultTokenNames().Reserved()) {
 		idents[id] = "the Go code of the list"
 	}
 	add := func(id, item string) error {

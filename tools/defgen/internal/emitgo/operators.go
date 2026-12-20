@@ -10,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitOperators(l *model.OperatorList) (map[string][]byte, error) {
+func emitOperators(l model.OperatorList) (map[string][]byte, error) {
 	operators := l.Operators()
 	forms := l.Forms()
 	levels := l.Levels()
@@ -206,7 +206,7 @@ func (v Level) Operators() []Operator { return slices.Clone(levelTable[v.i].oper
 	}
 	p("}\n\n")
 	tt := tokenTable{
-		names: model.DefaultTokenNames, token: "Operator", recv: "o", item: "operator", items: "operators",
+		names: model.DefaultTokenNames(), token: "Operator", recv: "o", item: "operator", items: "operators",
 		entries: "operatorTable", entry: "operatorEntry", identName: "name", identDoc: "the name of the operator, as Name returns it",
 	}
 	for _, o := range operators {

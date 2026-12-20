@@ -134,7 +134,7 @@ func setUp(dir string) (err error) {
 	if err := bufGenerate(tmp, bufOutputs); err != nil {
 		return err
 	}
-	want, err := listOutputs(root, func() (*protoregistry.Files, error) { return repoSchemas, nil })
+	want, _, err := emitBundle(root, repoSchemas)
 	if err != nil {
 		return err
 	}
@@ -307,15 +307,13 @@ func compile(ctx context.Context, protos map[string][]byte) (*protoregistry.File
 	return protodesc.NewFiles(&set)
 }
 
-// listOutputsOf calls the code of defgen that reads and checks the lists and
-// the documents of the tree in dir. It returns the outputs that they give,
-// or the error.
+// listOutputsOf calls the production emit path on the sources in dir and
+// returns its Go outputs or error.
 func listOutputsOf(t *testing.T, dir string) (outputs, error) {
 	t.Helper()
-	return listOutputs(os.DirFS(dir), func() (*protoregistry.Files, error) {
-		files, _ := schemasOf(t, dir)
-		return files, nil
-	})
+	files, _ := schemasOf(t, dir)
+	want, _, err := emitBundle(os.DirFS(dir), files)
+	return want, err
 }
 
 // wantRefused fails the test unless the code of defgen refuses the sources of
@@ -1625,39 +1623,54 @@ func TestBundleImmutability(t *testing.T) {
 		t.Fatalf("model.Load: %v", err)
 	}
 
-	docsBefore := bundle.Docs()
+	wantPath := bundle.Docs()[0].Path()
 	docsCopy := bundle.Docs()
 	docsCopy[0] = model.SourceDoc{}
-	if got := bundle.Docs(); got[0].Path() != docsBefore[0].Path() {
-		t.Errorf("mutating Docs slice changed Bundle: got %q, want %q", got[0].Path(), docsBefore[0].Path())
+	if got := bundle.Docs()[0].Path(); got != wantPath {
+		t.Errorf("mutating Docs slice changed Bundle: got %q, want %q", got, wantPath)
 	}
 
 	// Clearing retired on one cloned message must not disturb another clone or emit.
 	var docWithRetired model.SourceDoc
 	for _, d := range bundle.Docs() {
-		if d.Name() == "reservedwords" {
+		if d.Name() == "keys" {
 			docWithRetired = d
 			break
 		}
 	}
 	if docWithRetired.Name() == "" {
-		t.Fatal("reservedwords doc missing")
+		t.Fatal("keys doc missing")
 	}
 	msg1 := docWithRetired.CloneMessage()
 	rf := docWithRetired.Descriptor().Fields().ByName(model.RetiredField)
 	beforeLen := msg1.Get(rf).List().Len()
+	if beforeLen == 0 {
+		t.Fatal("keys doc has no retired entries; cannot test CloneMessage isolation")
+	}
 	msg1.Clear(rf)
 	msg2 := docWithRetired.CloneMessage()
 	if got := msg2.Get(rf).List().Len(); got != beforeLen {
 		t.Errorf("clearing retired on CloneMessage affected another clone: got %d, want %d", got, beforeLen)
 	}
 
-	// Mutating KeyKind slices returned by Keys() must not mutate Bundle.
-	kBefore := bundle.Keys().Kinds()[0].Tag()
-	kCopy := bundle.Keys().Kinds()
-	kMut := kCopy[0].Tag()
+	// Mutating KeyKind slices returned by Tag() must not mutate either the
+	// KeyKind value itself or Bundle.
+	keys, ok := bundle.Keys()
+	if !ok {
+		t.Fatal("keys list missing from Bundle")
+	}
+	kind := keys.Kinds()[0]
+	wantTag := bytes.Clone(kind.Tag())
+	kMut := kind.Tag()
 	kMut[0] ^= 0xff
-	if got := bundle.Keys().Kinds()[0].Tag(); !bytes.Equal(got, kBefore) {
-		t.Errorf("mutating KeyKind.Tag changed Bundle: got %x, want %x", got, kBefore)
+	if got := kind.Tag(); !bytes.Equal(got, wantTag) {
+		t.Errorf("mutating KeyKind.Tag changed KeyKind: got %x, want %x", got, wantTag)
+	}
+	keysAfter, ok := bundle.Keys()
+	if !ok {
+		t.Fatal("keys list missing from Bundle after mutation")
+	}
+	if got := keysAfter.Kinds()[0].Tag(); !bytes.Equal(got, wantTag) {
+		t.Errorf("mutating KeyKind.Tag changed Bundle: got %x, want %x", got, wantTag)
 	}
 }

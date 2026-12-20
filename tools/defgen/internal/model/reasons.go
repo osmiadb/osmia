@@ -21,8 +21,8 @@ var codeFallbacks = []struct{ code, retry string }{
 	{"DEADLINE_EXCEEDED", "RETRY_IF_IDEMPOTENCY_KEY"},
 }
 
-// CodeFallbackCount returns the number of explicit gRPC code-only retry fallbacks.
-func CodeFallbackCount() int { return len(codeFallbacks) }
+// codeFallbackCount returns the number of explicit gRPC code-only retry fallbacks.
+func codeFallbackCount() int { return len(codeFallbacks) }
 
 var reasonsIdents = []string{"Error", "MetadataField"}
 
@@ -39,10 +39,10 @@ type ReasonsList struct {
 }
 
 // Path returns the slash-separated path of defs/reasons.txtpb.
-func (r *ReasonsList) Path() string { return r.path }
+func (r ReasonsList) Path() string { return r.path }
 
 // Errors returns a copy of the validated error definitions.
-func (r *ReasonsList) Errors() []ErrorDef {
+func (r ReasonsList) Errors() []ErrorDef {
 	out := make([]ErrorDef, len(r.errors))
 	for i, e := range r.errors {
 		e.metadata = slices.Clone(e.metadata)
@@ -52,7 +52,7 @@ func (r *ReasonsList) Errors() []ErrorDef {
 }
 
 // Fields returns a copy of the validated metadata field definitions.
-func (r *ReasonsList) Fields() []MetadataField {
+func (r ReasonsList) Fields() []MetadataField {
 	out := make([]MetadataField, len(r.fields))
 	for i, f := range r.fields {
 		f.reasons = slices.Clone(f.reasons)
@@ -62,11 +62,8 @@ func (r *ReasonsList) Fields() []MetadataField {
 	return out
 }
 
-// Retries returns a copy of the Retry enum definitions.
-func (r *ReasonsList) Retries() []RetryDef { return slices.Clone(r.retries) }
-
 // RetryEnumTexts returns the Retry enum definitions as EnumText values.
-func (r *ReasonsList) RetryEnumTexts() []EnumText {
+func (r ReasonsList) RetryEnumTexts() []EnumText {
 	out := make([]EnumText, 0, len(r.retries))
 	for _, v := range r.retries {
 		out = append(out, EnumText{
@@ -81,10 +78,10 @@ func (r *ReasonsList) RetryEnumTexts() []EnumText {
 }
 
 // Fallbacks returns a copy of the explicit gRPC code-only retry fallbacks.
-func (r *ReasonsList) Fallbacks() []CodeFallback { return slices.Clone(r.fallbacks) }
+func (r ReasonsList) Fallbacks() []CodeFallback { return slices.Clone(r.fallbacks) }
 
 // FallbackOther returns the retry policy for unlisted gRPC codes.
-func (r *ReasonsList) FallbackOther() RetryDef { return r.fallbackOther }
+func (r ReasonsList) FallbackOther() RetryDef { return r.fallbackOther }
 
 // ErrorDef is one validated server error definition.
 type ErrorDef struct {
@@ -114,12 +111,6 @@ func (e ErrorDef) Code() string { return e.code }
 // CodeNum returns the numeric google.rpc.Code value.
 func (e ErrorDef) CodeNum() int32 { return e.codeNum }
 
-// Situation returns when the server returns this error.
-func (e ErrorDef) Situation() string { return e.situation }
-
-// Retry returns the SDK retry policy.
-func (e ErrorDef) Retry() RetryDef { return e.retry }
-
 // Metadata returns a copy of the metadata fields linked to this error's reason.
 func (e ErrorDef) Metadata() []MetadataField {
 	out := make([]MetadataField, len(e.metadata))
@@ -147,15 +138,6 @@ type MetadataField struct {
 // Name returns the metadata key name.
 func (f MetadataField) Name() string { return f.name }
 
-// Description returns the field description.
-func (f MetadataField) Description() string { return f.description }
-
-// Reasons returns a copy of the error reasons carrying this field.
-func (f MetadataField) Reasons() []string { return slices.Clone(f.reasons) }
-
-// ErrorsWithField returns the prose error set when Reasons is empty.
-func (f MetadataField) ErrorsWithField() string { return f.errorsWithField }
-
 // Values returns a copy of the allowed values, or nil when unrestricted.
 func (f MetadataField) Values() []string { return slices.Clone(f.values) }
 
@@ -172,15 +154,6 @@ type RetryDef struct {
 
 // Name returns the protobuf enum value name.
 func (d RetryDef) Name() string { return d.name }
-
-// Number returns the protobuf enum numeric value.
-func (d RetryDef) Number() int32 { return d.number }
-
-// Text returns the single-line leading comment text.
-func (d RetryDef) Text() string { return d.text }
-
-// Ident returns the generated Go identifier.
-func (d RetryDef) Ident() string { return d.ident }
 
 // CodeFallback pairs a gRPC code name with its fallback Retry policy.
 type CodeFallback struct {
@@ -456,7 +429,7 @@ func (r *ReasonsList) errorWithReason(reason string) *ErrorDef {
 
 func (r *ReasonsList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range slices.Concat(reasonsIdents, DefaultTokenNames.Reserved()) {
+	for _, id := range slices.Concat(reasonsIdents, DefaultTokenNames().Reserved()) {
 		idents[id] = "the Go code of the list"
 	}
 	add := func(id, item string) error {

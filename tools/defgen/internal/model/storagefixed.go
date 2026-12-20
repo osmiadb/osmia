@@ -147,13 +147,13 @@ type FixedValueList struct {
 }
 
 // Path returns the slash-separated path of defs/storagefixed.txtpb.
-func (l *FixedValueList) Path() string { return l.path }
+func (l FixedValueList) Path() string { return l.path }
 
 // Package returns the generated Go package name.
-func (l *FixedValueList) Package() string { return l.pkg }
+func (l FixedValueList) Package() string { return l.pkg }
 
 // Values returns a copy of the validated fixed values.
-func (l *FixedValueList) Values() []FixedValue { return slices.Clone(l.values) }
+func (l FixedValueList) Values() []FixedValue { return slices.Clone(l.values) }
 
 func readStorageFixed(root fs.FS, p string, files *protoregistry.Files) (*FixedValueList, SourceDoc, error) {
 	data, md, err := readSource(root, p, files)

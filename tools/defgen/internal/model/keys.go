@@ -116,9 +116,6 @@ type KeyPart struct {
 	text     string
 }
 
-// Name returns the raw part name from defs/keys.txtpb.
-func (p KeyPart) Name() string { return p.name }
-
 // Encoding returns the encoding of the part.
 func (p KeyPart) Encoding() KeyEncoding { return p.encoding }
 
@@ -196,10 +193,10 @@ type KeyList struct {
 }
 
 // Path returns the slash-separated path of defs/keys.txtpb.
-func (l *KeyList) Path() string { return l.path }
+func (l KeyList) Path() string { return l.path }
 
 // Kinds returns a copy of the validated key kinds in list order.
-func (l *KeyList) Kinds() []KeyKind {
+func (l KeyList) Kinds() []KeyKind {
 	out := make([]KeyKind, len(l.kinds))
 	for i, k := range l.kinds {
 		k.tag = bytes.Clone(k.tag)
@@ -252,7 +249,7 @@ func readKeys(root fs.FS, p string, files *protoregistry.Files) (*KeyList, Sourc
 		"KindOf": "the function KindOf",
 		"Kinds":  "the function Kinds",
 	}
-	for _, id := range DefaultTokenNames.Reserved() {
+	for _, id := range DefaultTokenNames().Reserved() {
 		idents[id] = "the Go code of the list"
 	}
 	if err := checkItemNames(p, names, idents); err != nil {

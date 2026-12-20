@@ -75,7 +75,7 @@ func thousands(n uint64) string {
 	return b.String()
 }
 
-func emitStorageFixed(l *model.FixedValueList) (map[string][]byte, error) {
+func emitStorageFixed(l model.FixedValueList) (map[string][]byte, error) {
 	values := l.Values()
 	pkg := l.Package()
 	var b bytes.Buffer

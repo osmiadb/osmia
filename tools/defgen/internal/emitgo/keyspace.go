@@ -60,7 +60,7 @@ var keyPackages = map[string]string{
 	"control_state":      sharedKeys,
 }
 
-func checkKeyPackages(k *model.KeyList) error {
+func checkKeyPackages(k model.KeyList) error {
 	names := map[string]bool{}
 	for _, kk := range k.Kinds() {
 		names[kk.Name()] = true
@@ -153,7 +153,7 @@ func appendPart(b *bytes.Buffer, kind string, p model.KeyPart, fail string) {
 	}
 }
 
-func emitKeyspaceCodecs(k *model.KeyList) (map[string][]byte, error) {
+func emitKeyspaceCodecs(k model.KeyList) (map[string][]byte, error) {
 	if err := checkKeyPackages(k); err != nil {
 		return nil, err
 	}

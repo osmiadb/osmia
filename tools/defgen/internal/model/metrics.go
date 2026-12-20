@@ -72,13 +72,13 @@ type MetricList struct {
 }
 
 // Path returns the slash-separated path of the .txtpb file.
-func (l *MetricList) Path() string { return l.path }
+func (l MetricList) Path() string { return l.path }
 
 // Name returns the base name of the list without ".txtpb".
-func (l *MetricList) Name() string { return l.name }
+func (l MetricList) Name() string { return l.name }
 
 // Metrics returns a copy of the metrics in list order.
-func (l *MetricList) Metrics() []Metric {
+func (l MetricList) Metrics() []Metric {
 	out := make([]Metric, len(l.metrics))
 	for i, m := range l.metrics {
 		m.labels = slices.Clone(m.labels)

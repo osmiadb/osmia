@@ -176,9 +176,6 @@ func (ArgTypeRef) isArgRef() {}
 // Type returns the referenced SQL type.
 func (a ArgTypeRef) Type() *SQLType { return a.typ }
 
-// Form returns the optional display form, or "" for the type's first form.
-func (a ArgTypeRef) Form() string { return a.form }
-
 // Key returns the deduplication key for signature conflict checks.
 func (a ArgTypeRef) Key() string {
 	if a.form != "" {

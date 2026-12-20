@@ -10,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitStatements(l *model.StatementList) (map[string][]byte, error) {
+func emitStatements(l model.StatementList) (map[string][]byte, error) {
 	rpcs := l.RPCs()
 	classes := l.Classes()
 	statements := l.Statements()
@@ -133,7 +133,7 @@ type classEntry struct {
 	}
 	p("}\n\n")
 	tt := tokenTable{
-		names: model.DefaultTokenNames, token: "Kind", recv: "k", item: "kind", items: "kinds",
+		names: model.DefaultTokenNames(), token: "Kind", recv: "k", item: "kind", items: "kinds",
 		entries: "kindTable", entry: "kindEntry", identName: "name", identDoc: "the name of the kind, as Name returns it",
 	}
 	for _, s := range statements {

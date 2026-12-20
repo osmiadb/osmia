@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitSystemViews(l *model.SystemViewList) (map[string][]byte, error) {
+func emitSystemViews(l model.SystemViewList) (map[string][]byte, error) {
 	accesses := l.Accesses()
 	views := l.Views()
 	statements := l.Statements()
@@ -196,7 +196,7 @@ func values[C, V any, R interface{ Values() []V }](r Reader[C, R]) Reader[C, []V
 	}
 	p("}\n\n")
 	tt := tokenTable{
-		names: model.DefaultTokenNames, token: "View", recv: "v", item: "view", items: "views",
+		names: model.DefaultTokenNames(), token: "View", recv: "v", item: "view", items: "views",
 		entries: "viewTable", entry: "viewEntry", identName: "name", identDoc: "the name of the view, as Name returns it",
 	}
 	for _, v := range views {

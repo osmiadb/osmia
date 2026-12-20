@@ -31,10 +31,10 @@ type ExitCodeList struct {
 }
 
 // Path returns the slash-separated path of defs/serverexitcodes.txtpb.
-func (l *ExitCodeList) Path() string { return l.path }
+func (l ExitCodeList) Path() string { return l.path }
 
 // Codes returns a copy of the exit codes in list order.
-func (l *ExitCodeList) Codes() []ExitCode { return slices.Clone(l.codes) }
+func (l ExitCodeList) Codes() []ExitCode { return slices.Clone(l.codes) }
 
 func readExitCodes(root fs.FS, p string, files *protoregistry.Files) (*ExitCodeList, SourceDoc, error) {
 	data, md, err := readSource(root, p, files)

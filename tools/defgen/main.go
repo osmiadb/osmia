@@ -142,40 +142,14 @@ func generate(root fs.FS) (_ outputs, err error) {
 	if err != nil {
 		return nil, err
 	}
-	bundle, err := model.Load(root, files)
+	want, _, err := emitBundle(root, files)
 	if err != nil {
-		return nil, err
-	}
-	want, err := emitgo.Emit(bundle)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := exportFromBundle(bundle); err != nil {
 		return nil, err
 	}
 	if err := bufGenerate(tmp, want); err != nil {
 		return nil, err
 	}
 	return want, nil
-}
-
-// listOutputs reads and validates every list of root, and returns the Go code
-// generated from them. When root has a list, it calls schemas for the compiled
-// Protobuf files of the buf workspace.
-func listOutputs(root fs.FS, schemas func() (*protoregistry.Files, error)) (outputs, error) {
-	has, err := model.HasDefs(root)
-	if err != nil || !has {
-		return nil, err
-	}
-	files, err := schemas()
-	if err != nil {
-		return nil, err
-	}
-	bundle, err := model.Load(root, files)
-	if err != nil {
-		return nil, err
-	}
-	return emitgo.Emit(bundle)
 }
 
 // writeExport validates all sources in the current repository directory and
@@ -191,7 +165,11 @@ func writeExport(dir string, out *strings.Builder) (err error) {
 		}
 	}()
 
-	files, err := exportOutputs(os.DirFS("."), func() (*protoregistry.Files, error) { return buildSchemas(tmp) })
+	schemas, err := buildSchemas(tmp)
+	if err != nil {
+		return err
+	}
+	_, files, err := emitBundle(os.DirFS("."), schemas)
 	if err != nil {
 		return err
 	}
@@ -208,18 +186,22 @@ func writeExport(dir string, out *strings.Builder) (err error) {
 	return nil
 }
 
-// exportOutputs reads and validates every list and Protobuf schema of root,
-// and returns the exported JSON files keyed by their base file names.
-func exportOutputs(root fs.FS, schemas func() (*protoregistry.Files, error)) (outputs, error) {
-	files, err := schemas()
-	if err != nil {
-		return nil, err
-	}
+// emitBundle reads and validates every list and Protobuf schema of root,
+// returning the generated Go outputs and the release export JSON files.
+func emitBundle(root fs.FS, files *protoregistry.Files) (goOut, exportOut outputs, err error) {
 	bundle, err := model.Load(root, files)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return exportFromBundle(bundle)
+	goOut, err = emitgo.Emit(bundle)
+	if err != nil {
+		return nil, nil, err
+	}
+	exportOut, err = exportFromBundle(bundle)
+	if err != nil {
+		return nil, nil, err
+	}
+	return goOut, exportOut, nil
 }
 
 func exportFromBundle(bundle *model.Bundle) (outputs, error) {

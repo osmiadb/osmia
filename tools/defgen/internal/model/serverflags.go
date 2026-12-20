@@ -180,10 +180,10 @@ type ServerFlagList struct {
 }
 
 // Path returns the slash-separated path of defs/serverflags.txtpb.
-func (l *ServerFlagList) Path() string { return l.path }
+func (l ServerFlagList) Path() string { return l.path }
 
 // Flags returns a copy of the validated server flags.
-func (l *ServerFlagList) Flags() []ServerFlag { return slices.Clone(l.flags) }
+func (l ServerFlagList) Flags() []ServerFlag { return slices.Clone(l.flags) }
 
 type rawServerFlag struct {
 	name        string

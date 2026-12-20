@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 // FileName is the output file name of the generated JSON specification bundle.
@@ -112,8 +111,7 @@ type EnumValueExport struct {
 
 // Emit builds osmia-spec.json bytes from b.
 func Emit(b *model.Bundle) ([]byte, error) {
-	files := b.Files()
-	if files == nil {
+	if !b.HasSchemas() {
 		return nil, fmt.Errorf("missing compiled protobuf schemas for %s", FileName)
 	}
 	texts := map[protoreflect.FullName]map[string]model.EnumText{}
@@ -142,8 +140,7 @@ func Emit(b *model.Bundle) ([]byte, error) {
 			return nil, fmt.Errorf("%s: decode json: %w", doc.Path(), err)
 		}
 		if doc.Name() == "reasons" {
-			r := b.Reasons()
-			if r != nil {
+			if r, ok := b.Reasons(); ok {
 				m, ok := val.(map[string]any)
 				if !ok {
 					return nil, fmt.Errorf("%s: decoded json is %T, want object", doc.Path(), val)
@@ -160,7 +157,7 @@ func Emit(b *model.Bundle) ([]byte, error) {
 		exportedLists[doc.Name()] = val
 	}
 
-	api, err := extractPublicAPI(files)
+	api, err := extractPublicAPI(b)
 	if err != nil {
 		return nil, err
 	}
@@ -228,9 +225,9 @@ func ExportListEnum(ed protoreflect.EnumDescriptor, texts map[string]model.EnumT
 	}, nil
 }
 
-func extractPublicAPI(files *protoregistry.Files) (APIExport, error) {
+func extractPublicAPI(b *model.Bundle) (APIExport, error) {
 	var apiFiles []protoreflect.FileDescriptor
-	files.RangeFilesByPackage(publicAPIPackage, func(fd protoreflect.FileDescriptor) bool {
+	b.RangeFilesByPackage(publicAPIPackage, func(fd protoreflect.FileDescriptor) bool {
 		if fd.Path() != testServiceProto {
 			apiFiles = append(apiFiles, fd)
 		}

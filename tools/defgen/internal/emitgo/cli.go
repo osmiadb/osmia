@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitCLI(l *model.CLIList) (map[string][]byte, error) {
+func emitCLI(l model.CLIList) (map[string][]byte, error) {
 	commands := l.Commands()
 	options := l.Options()
 	exitCodes := l.ExitCodes()

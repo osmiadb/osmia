@@ -57,24 +57,33 @@ type Bundle struct {
 	files           *protoregistry.Files
 	docs            []SourceDoc
 	generic         []*GenericList
-	cli             *CLIList
-	events          *EventList
-	functions       *FunctionList
-	keys            *KeyList
-	metrics         *MetricList
-	operators       *OperatorList
-	reasons         *ReasonsList
-	reservedWords   *ReservedWordList
-	serverExitCodes *ExitCodeList
-	serverFlags     *ServerFlagList
-	sqlTypes        *SQLTypeList
-	statements      *StatementList
-	storageFixed    *FixedValueList
-	systemViews     *SystemViewList
+	cli             opt.Val[CLIList]
+	events          opt.Val[EventList]
+	functions       opt.Val[FunctionList]
+	keys            opt.Val[KeyList]
+	metrics         opt.Val[MetricList]
+	operators       opt.Val[OperatorList]
+	reasons         opt.Val[ReasonsList]
+	reservedWords   opt.Val[ReservedWordList]
+	serverExitCodes opt.Val[ExitCodeList]
+	serverFlags     opt.Val[ServerFlagList]
+	sqlTypes        opt.Val[SQLTypeList]
+	statements      opt.Val[StatementList]
+	storageFixed    opt.Val[FixedValueList]
+	systemViews     opt.Val[SystemViewList]
 }
 
-// Files returns the compiled protobuf file registry used to load the bundle.
-func (b *Bundle) Files() *protoregistry.Files { return b.files }
+// HasSchemas reports whether the bundle carries compiled protobuf schemas.
+func (b *Bundle) HasSchemas() bool { return b.files != nil }
+
+// RangeFilesByPackage calls f for each compiled protobuf file in pkg until f
+// returns false. It does nothing when the bundle has no compiled schemas.
+func (b *Bundle) RangeFilesByPackage(pkg protoreflect.FullName, f func(protoreflect.FileDescriptor) bool) {
+	if b.files == nil {
+		return
+	}
+	b.files.RangeFilesByPackage(pkg, f)
+}
 
 // Docs returns the loaded source documents in sorted path order.
 func (b *Bundle) Docs() []SourceDoc { return slices.Clone(b.docs) }
@@ -82,78 +91,69 @@ func (b *Bundle) Docs() []SourceDoc { return slices.Clone(b.docs) }
 // Generic returns the generic table lists (including metrics) in sorted path order.
 func (b *Bundle) Generic() []*GenericList { return slices.Clone(b.generic) }
 
-// CLI returns the CLI list, or nil when defs/cli.txtpb is absent.
-func (b *Bundle) CLI() *CLIList { return b.cli }
+// CLI returns the CLI list and true, or false when defs/cli.txtpb is absent.
+func (b *Bundle) CLI() (CLIList, bool) { return b.cli.Get() }
 
-// Events returns the log event list, or nil when defs/events.txtpb is absent.
-func (b *Bundle) Events() *EventList { return b.events }
+// Events returns the log event list and true, or false when defs/events.txtpb is absent.
+func (b *Bundle) Events() (EventList, bool) { return b.events.Get() }
 
-// Functions returns the SQL function list, or nil when defs/functions.txtpb is absent.
-func (b *Bundle) Functions() *FunctionList { return b.functions }
+// Functions returns the SQL function list and true, or false when defs/functions.txtpb is absent.
+func (b *Bundle) Functions() (FunctionList, bool) { return b.functions.Get() }
 
-// Keys returns the KV key kind list, or nil when defs/keys.txtpb is absent.
-func (b *Bundle) Keys() *KeyList { return b.keys }
+// Keys returns the KV key kind list and true, or false when defs/keys.txtpb is absent.
+func (b *Bundle) Keys() (KeyList, bool) { return b.keys.Get() }
 
-// Metrics returns the metric list, or nil when defs/metrics.txtpb is absent.
-func (b *Bundle) Metrics() *MetricList { return b.metrics }
+// Metrics returns the metric list and true, or false when defs/metrics.txtpb is absent.
+func (b *Bundle) Metrics() (MetricList, bool) { return b.metrics.Get() }
 
-// Operators returns the SQL operator list, or nil when defs/operators.txtpb is absent.
-func (b *Bundle) Operators() *OperatorList { return b.operators }
+// Operators returns the SQL operator list and true, or false when defs/operators.txtpb is absent.
+func (b *Bundle) Operators() (OperatorList, bool) { return b.operators.Get() }
 
-// Reasons returns the error reason list, or nil when defs/reasons.txtpb is absent.
-func (b *Bundle) Reasons() *ReasonsList { return b.reasons }
+// Reasons returns the error reason list and true, or false when defs/reasons.txtpb is absent.
+func (b *Bundle) Reasons() (ReasonsList, bool) { return b.reasons.Get() }
 
-// ReservedWords returns the reserved word list, or nil when defs/reservedwords.txtpb is absent.
-func (b *Bundle) ReservedWords() *ReservedWordList { return b.reservedWords }
+// ReservedWords returns the reserved word list and true, or false when defs/reservedwords.txtpb is absent.
+func (b *Bundle) ReservedWords() (ReservedWordList, bool) { return b.reservedWords.Get() }
 
-// ServerExitCodes returns the server exit code list, or nil when defs/serverexitcodes.txtpb is absent.
-func (b *Bundle) ServerExitCodes() *ExitCodeList { return b.serverExitCodes }
+// ServerExitCodes returns the server exit code list and true, or false when defs/serverexitcodes.txtpb is absent.
+func (b *Bundle) ServerExitCodes() (ExitCodeList, bool) { return b.serverExitCodes.Get() }
 
-// ServerFlags returns the server flag list, or nil when defs/serverflags.txtpb is absent.
-func (b *Bundle) ServerFlags() *ServerFlagList { return b.serverFlags }
+// ServerFlags returns the server flag list and true, or false when defs/serverflags.txtpb is absent.
+func (b *Bundle) ServerFlags() (ServerFlagList, bool) { return b.serverFlags.Get() }
 
-// SQLTypes returns the SQL type list, or nil when defs/sqltypes.txtpb is absent.
-func (b *Bundle) SQLTypes() *SQLTypeList { return b.sqlTypes }
+// SQLTypes returns the SQL type list and true, or false when defs/sqltypes.txtpb is absent.
+func (b *Bundle) SQLTypes() (SQLTypeList, bool) { return b.sqlTypes.Get() }
 
-// Statements returns the SQL statement list, or nil when defs/statements.txtpb is absent.
-func (b *Bundle) Statements() *StatementList { return b.statements }
+// Statements returns the SQL statement list and true, or false when defs/statements.txtpb is absent.
+func (b *Bundle) Statements() (StatementList, bool) { return b.statements.Get() }
 
-// StorageFixed returns the storage fixed value list, or nil when defs/storagefixed.txtpb is absent.
-func (b *Bundle) StorageFixed() *FixedValueList { return b.storageFixed }
+// StorageFixed returns the storage fixed value list and true, or false when defs/storagefixed.txtpb is absent.
+func (b *Bundle) StorageFixed() (FixedValueList, bool) { return b.storageFixed.Get() }
 
-// SystemViews returns the system view list, or nil when defs/systemviews.txtpb is absent.
-func (b *Bundle) SystemViews() *SystemViewList { return b.systemViews }
+// SystemViews returns the system view list and true, or false when defs/systemviews.txtpb is absent.
+func (b *Bundle) SystemViews() (SystemViewList, bool) { return b.systemViews.Get() }
 
 // TextEnums returns all enum values whose schema comment supplies table text
 // across all loaded lists.
 func (b *Bundle) TextEnums() []EnumText {
 	var out []EnumText
-	if b.functions != nil {
-		out = append(out, b.functions.Empties()...)
+	if l, ok := b.functions.Get(); ok {
+		out = append(out, l.Empties()...)
 	}
-	if b.operators != nil {
-		out = append(out, b.operators.Assocs()...)
+	if l, ok := b.operators.Get(); ok {
+		out = append(out, l.Assocs()...)
 	}
-	if b.statements != nil {
-		out = append(out, b.statements.RPCs()...)
+	if l, ok := b.statements.Get(); ok {
+		out = append(out, l.RPCs()...)
 	}
-	if b.sqlTypes != nil {
-		out = append(out, b.sqlTypes.Patterns().ArgRules()...)
-		out = append(out, b.sqlTypes.Patterns().ResultRules()...)
+	if l, ok := b.sqlTypes.Get(); ok {
+		out = append(out, l.Patterns().ArgRules()...)
+		out = append(out, l.Patterns().ResultRules()...)
 	}
-	if b.reasons != nil {
-		out = append(out, b.reasons.RetryEnumTexts()...)
+	if l, ok := b.reasons.Get(); ok {
+		out = append(out, l.RetryEnumTexts()...)
 	}
 	return out
-}
-
-// HasDefs reports whether root contains any .txtpb file under DefsDir.
-func HasDefs(root fs.FS) (bool, error) {
-	paths, err := fs.Glob(root, path.Join(DefsDir, "*.txtpb"))
-	if err != nil {
-		return false, err
-	}
-	return len(paths) > 0, nil
 }
 
 // Load reads and validates every .txtpb file under defs/ in root using files
@@ -190,32 +190,36 @@ type loader struct {
 	root     fs.FS
 	files    *protoregistry.Files
 	bundle   *Bundle
+	sqlTypes *SQLTypeList
 	sqlDoc   opt.Val[SourceDoc]
+	stmts    *StatementList
 	stmtsDoc opt.Val[SourceDoc]
 }
 
 func (l *loader) ensureSQLTypes() (*SQLTypeList, SourceDoc, error) {
-	if doc, ok := l.sqlDoc.Get(); ok && l.bundle.sqlTypes != nil {
-		return l.bundle.sqlTypes, doc, nil
+	if doc, ok := l.sqlDoc.Get(); ok && l.sqlTypes != nil {
+		return l.sqlTypes, doc, nil
 	}
 	list, doc, err := readSQLTypes(l.root, SQLTypesPath, l.files)
 	if err != nil {
 		return nil, SourceDoc{}, err
 	}
-	l.bundle.sqlTypes = list
+	l.sqlTypes = list
+	l.bundle.sqlTypes = opt.Some(*list)
 	l.sqlDoc = opt.Some(doc)
 	return list, doc, nil
 }
 
 func (l *loader) ensureStatements() (*StatementList, SourceDoc, error) {
-	if doc, ok := l.stmtsDoc.Get(); ok && l.bundle.statements != nil {
-		return l.bundle.statements, doc, nil
+	if doc, ok := l.stmtsDoc.Get(); ok && l.stmts != nil {
+		return l.stmts, doc, nil
 	}
 	list, doc, err := readStatements(l.root, StatementsPath, l.files)
 	if err != nil {
 		return nil, SourceDoc{}, err
 	}
-	l.bundle.statements = list
+	l.stmts = list
+	l.bundle.statements = opt.Some(*list)
 	l.stmtsDoc = opt.Some(doc)
 	return list, doc, nil
 }
@@ -226,13 +230,13 @@ func (l *loader) loadOne(p string) (SourceDoc, error) {
 	case "cli":
 		v, doc, err := readCLI(l.root, p, l.files)
 		if err == nil {
-			l.bundle.cli = v
+			l.bundle.cli = opt.Some(*v)
 		}
 		return doc, err
 	case "events":
 		v, doc, err := readEvents(l.root, p, l.files)
 		if err == nil {
-			l.bundle.events = v
+			l.bundle.events = opt.Some(*v)
 		}
 		return doc, err
 	case "functions":
@@ -242,19 +246,19 @@ func (l *loader) loadOne(p string) (SourceDoc, error) {
 		}
 		v, doc, err := readFunctions(l.root, p, l.files, types)
 		if err == nil {
-			l.bundle.functions = v
+			l.bundle.functions = opt.Some(*v)
 		}
 		return doc, err
 	case "keys":
 		v, doc, err := readKeys(l.root, p, l.files)
 		if err == nil {
-			l.bundle.keys = v
+			l.bundle.keys = opt.Some(*v)
 		}
 		return doc, err
 	case "metrics":
 		v, gen, doc, err := readMetrics(l.root, p, l.files)
 		if err == nil {
-			l.bundle.metrics = v
+			l.bundle.metrics = opt.Some(*v)
 			l.bundle.generic = append(l.bundle.generic, gen)
 		}
 		return doc, err
@@ -265,31 +269,31 @@ func (l *loader) loadOne(p string) (SourceDoc, error) {
 		}
 		v, doc, err := readOperators(l.root, p, l.files, types)
 		if err == nil {
-			l.bundle.operators = v
+			l.bundle.operators = opt.Some(*v)
 		}
 		return doc, err
 	case "reasons":
 		v, doc, err := readReasons(l.root, p, l.files)
 		if err == nil {
-			l.bundle.reasons = v
+			l.bundle.reasons = opt.Some(*v)
 		}
 		return doc, err
 	case "reservedwords":
 		v, doc, err := readReservedWords(l.root, p, l.files)
 		if err == nil {
-			l.bundle.reservedWords = v
+			l.bundle.reservedWords = opt.Some(*v)
 		}
 		return doc, err
 	case "serverexitcodes":
 		v, doc, err := readExitCodes(l.root, p, l.files)
 		if err == nil {
-			l.bundle.serverExitCodes = v
+			l.bundle.serverExitCodes = opt.Some(*v)
 		}
 		return doc, err
 	case "serverflags":
 		v, doc, err := readServerFlags(l.root, p, l.files)
 		if err == nil {
-			l.bundle.serverFlags = v
+			l.bundle.serverFlags = opt.Some(*v)
 		}
 		return doc, err
 	case "sqltypes":
@@ -301,7 +305,7 @@ func (l *loader) loadOne(p string) (SourceDoc, error) {
 	case "storagefixed":
 		v, doc, err := readStorageFixed(l.root, p, l.files)
 		if err == nil {
-			l.bundle.storageFixed = v
+			l.bundle.storageFixed = opt.Some(*v)
 		}
 		return doc, err
 	case "systemviews":
@@ -315,7 +319,7 @@ func (l *loader) loadOne(p string) (SourceDoc, error) {
 		}
 		v, doc, err := readSystemViews(l.root, p, l.files, types, stmts)
 		if err == nil {
-			l.bundle.systemViews = v
+			l.bundle.systemViews = opt.Some(*v)
 		}
 		return doc, err
 	default:

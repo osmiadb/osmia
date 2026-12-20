@@ -324,10 +324,10 @@ type CLIList struct {
 }
 
 // Path returns the slash-separated path of defs/cli.txtpb.
-func (l *CLIList) Path() string { return l.path }
+func (l CLIList) Path() string { return l.path }
 
 // Commands returns a copy of the validated commands.
-func (l *CLIList) Commands() []CLICommand {
+func (l CLIList) Commands() []CLICommand {
 	out := make([]CLICommand, len(l.commands))
 	for i, c := range l.commands {
 		c.arguments = slices.Clone(c.arguments)
@@ -337,10 +337,10 @@ func (l *CLIList) Commands() []CLICommand {
 }
 
 // Options returns a copy of the validated options.
-func (l *CLIList) Options() []CLIOption { return slices.Clone(l.options) }
+func (l CLIList) Options() []CLIOption { return slices.Clone(l.options) }
 
 // ExitCodes returns a copy of the validated exit codes.
-func (l *CLIList) ExitCodes() []CLIExitCode { return slices.Clone(l.exitCodes) }
+func (l CLIList) ExitCodes() []CLIExitCode { return slices.Clone(l.exitCodes) }
 
 func cliCommandIdent(name string) string {
 	return "Command" + GoName(strings.ReplaceAll(name, " ", "-"))

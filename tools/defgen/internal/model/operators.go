@@ -34,28 +34,22 @@ type OperatorList struct {
 }
 
 // Path returns the slash-separated path of defs/operators.txtpb.
-func (l *OperatorList) Path() string { return l.path }
+func (l OperatorList) Path() string { return l.path }
 
 // Fixities returns a copy of the Fixity enum values.
-func (l *OperatorList) Fixities() []EnumText { return cloneEnumTexts(l.fixities) }
-
-// Groups returns a copy of the OperatorGroup enum values.
-func (l *OperatorList) Groups() []EnumText { return cloneEnumTexts(l.groups) }
+func (l OperatorList) Fixities() []EnumText { return cloneEnumTexts(l.fixities) }
 
 // Assocs returns a copy of the Associativity enum values.
-func (l *OperatorList) Assocs() []EnumText { return cloneEnumTexts(l.assocs) }
-
-// Tables returns a copy of the FormTable enum values.
-func (l *OperatorList) Tables() []EnumText { return cloneEnumTexts(l.tables) }
+func (l OperatorList) Assocs() []EnumText { return cloneEnumTexts(l.assocs) }
 
 // Operators returns a copy of the validated operator definitions.
-func (l *OperatorList) Operators() []*OperatorDef { return slices.Clone(l.operators) }
+func (l OperatorList) Operators() []*OperatorDef { return slices.Clone(l.operators) }
 
 // Forms returns a copy of the validated operator form definitions.
-func (l *OperatorList) Forms() []*OpFormDef { return slices.Clone(l.forms) }
+func (l OperatorList) Forms() []*OpFormDef { return slices.Clone(l.forms) }
 
 // Levels returns a copy of the validated precedence levels from tightest to loosest.
-func (l *OperatorList) Levels() []*LevelDef { return slices.Clone(l.levels) }
+func (l OperatorList) Levels() []*LevelDef { return slices.Clone(l.levels) }
 
 // OperatorDef is one validated SQL operator.
 type OperatorDef struct {
@@ -87,20 +81,11 @@ func (o *OperatorDef) Fixity() EnumText { return o.fixity }
 // Level returns the precedence level.
 func (o *OperatorDef) Level() *LevelDef { return o.level }
 
-// Group returns the operator group enum value.
-func (o *OperatorDef) Group() EnumText { return o.group }
-
 // OperandRule returns the operand ArgRule, if set.
 func (o *OperatorDef) OperandRule() (EnumText, bool) { return o.operandRule.Get() }
 
 // Result returns the operator result type or rule, if set.
 func (o *OperatorDef) Result() (ResultRef, bool) { return o.result, o.result != nil }
-
-// Description returns the operator description.
-func (o *OperatorDef) Description() string { return o.description }
-
-// Usage returns the usage example string, or "".
-func (o *OperatorDef) Usage() string { return o.usage }
 
 // Forms returns a copy of the operator's forms.
 func (o *OperatorDef) Forms() []*OpFormDef { return slices.Clone(o.forms) }
@@ -127,12 +112,6 @@ func (f *OpFormDef) Operands() []*SQLType { return slices.Clone(f.operands) }
 
 // Result returns the result type or rule.
 func (f *OpFormDef) Result() ResultRef { return f.result }
-
-// Description returns the form description.
-func (f *OpFormDef) Description() string { return f.description }
-
-// Table returns the documentation table enum value.
-func (f *OpFormDef) Table() EnumText { return f.table }
 
 // Method returns the generated Forms interface method name.
 func (f *OpFormDef) Method() string { return f.method }
@@ -436,7 +415,7 @@ func (l *OperatorList) checkGroups() error {
 		}
 	}
 	idents := map[string]string{}
-	for _, id := range slices.Concat(operatorIdents, DefaultTokenNames.Reserved()) {
+	for _, id := range slices.Concat(operatorIdents, DefaultTokenNames().Reserved()) {
 		idents[id] = "the Go code of the list"
 	}
 	for _, values := range [][]EnumText{l.fixities, l.assocs} {

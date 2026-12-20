@@ -10,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitReasons(r *model.ReasonsList) (map[string][]byte, error) {
+func emitReasons(r model.ReasonsList) (map[string][]byte, error) {
 	src, err := formatGo(r.Path(), reasonsGoSource(r))
 	if err != nil {
 		return nil, err
@@ -18,7 +18,7 @@ func emitReasons(r *model.ReasonsList) (map[string][]byte, error) {
 	return map[string][]byte{path.Join(ListGoDir, "reasons", "zz_generated.go"): src}, nil
 }
 
-func reasonsGoSource(r *model.ReasonsList) []byte {
+func reasonsGoSource(r model.ReasonsList) []byte {
 	errs := r.Errors()
 	fields := r.Fields()
 	var b bytes.Buffer
@@ -77,7 +77,7 @@ func reasonsGoSource(r *model.ReasonsList) []byte {
 	}
 	p("}\n\n")
 	tt := tokenTable{
-		names: model.DefaultTokenNames, token: "Error", recv: "e", item: "error", items: "errors",
+		names: model.DefaultTokenNames(), token: "Error", recv: "e", item: "error", items: "errors",
 		entries: "errorTable", entry: "errorEntry", identName: "name",
 		identDoc: "the reason of the error, or its gRPC code\n// when it has no reason",
 	}

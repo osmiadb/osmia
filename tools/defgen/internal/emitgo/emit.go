@@ -36,72 +36,72 @@ func Emit(b *model.Bundle) (map[string][]byte, error) {
 			return nil, err
 		}
 	}
-	if l := b.CLI(); l != nil {
+	if l, ok := b.CLI(); ok {
 		if err := add(emitCLI(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.Events(); l != nil {
+	if l, ok := b.Events(); ok {
 		if err := add(emitEvents(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.Functions(); l != nil {
+	if l, ok := b.Functions(); ok {
 		if err := add(emitFunctions(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.Keys(); l != nil {
+	if l, ok := b.Keys(); ok {
 		if err := add(emitKeys(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.Metrics(); l != nil {
+	if l, ok := b.Metrics(); ok {
 		if err := add(emitMetricsRegistry(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.Operators(); l != nil {
+	if l, ok := b.Operators(); ok {
 		if err := add(emitOperators(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.Reasons(); l != nil {
+	if l, ok := b.Reasons(); ok {
 		if err := add(emitReasons(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.ReservedWords(); l != nil {
+	if l, ok := b.ReservedWords(); ok {
 		if err := add(emitReservedWords(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.ServerExitCodes(); l != nil {
+	if l, ok := b.ServerExitCodes(); ok {
 		if err := add(emitServerExitCodes(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.ServerFlags(); l != nil {
+	if l, ok := b.ServerFlags(); ok {
 		if err := add(emitServerFlags(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.SQLTypes(); l != nil {
+	if l, ok := b.SQLTypes(); ok {
 		if err := add(emitSQLTypes(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.Statements(); l != nil {
+	if l, ok := b.Statements(); ok {
 		if err := add(emitStatements(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.StorageFixed(); l != nil {
+	if l, ok := b.StorageFixed(); ok {
 		if err := add(emitStorageFixed(l)); err != nil {
 			return nil, err
 		}
 	}
-	if l := b.SystemViews(); l != nil {
+	if l, ok := b.SystemViews(); ok {
 		if err := add(emitSystemViews(l)); err != nil {
 			return nil, err
 		}
@@ -181,7 +181,7 @@ type tokenTable struct {
 
 func (t tokenTable) write(b *bytes.Buffer) {
 	p := func(format string, args ...any) { fmt.Fprintf(b, format, args...) }
-	n, tbl, newTbl := t.names.Count, t.names.Table, t.names.NewTable
+	n, tbl, newTbl := t.names.Count(), t.names.Table(), t.names.NewTable()
 	casesIdent := model.CasesIdent
 	p("// %s is the number of the %s of the list.\nconst %s = %d\n\n", n, t.items, n, len(t.idents))
 	p("// %s has one entry for each %s, after the entry of the zero %s.\n", t.entries, t.item, t.token)

@@ -27,16 +27,16 @@ type StatementList struct {
 }
 
 // Path returns the slash-separated path of defs/statements.txtpb.
-func (l *StatementList) Path() string { return l.path }
+func (l StatementList) Path() string { return l.path }
 
 // RPCs returns a copy of the Rpc enum values.
-func (l *StatementList) RPCs() []EnumText { return cloneEnumTexts(l.rpcs) }
+func (l StatementList) RPCs() []EnumText { return cloneEnumTexts(l.rpcs) }
 
 // Classes returns a copy of the statement classes.
-func (l *StatementList) Classes() []*StatementClass { return slices.Clone(l.classes) }
+func (l StatementList) Classes() []*StatementClass { return slices.Clone(l.classes) }
 
 // Statements returns a copy of the statement definitions.
-func (l *StatementList) Statements() []*StatementDef { return slices.Clone(l.statements) }
+func (l StatementList) Statements() []*StatementDef { return slices.Clone(l.statements) }
 
 // StatementClass is one validated class of SQL statements.
 type StatementClass struct {
@@ -82,9 +82,6 @@ func (s *StatementDef) Ident() string { return s.ident }
 
 // ClassIndex returns the 1-based index of the statement's class.
 func (s *StatementDef) ClassIndex() int { return s.classIndex }
-
-// Class returns the statement's class.
-func (s *StatementDef) Class() *StatementClass { return s.class }
 
 // HasMatchedCount reports whether the statement defines a matched_count description.
 func (s *StatementDef) HasMatchedCount() bool { return s.matchedCount != "" }
@@ -248,7 +245,7 @@ func (l *StatementList) readStatement(m protoreflect.Message, sf, rf []protorefl
 
 func (l *StatementList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range slices.Concat(statementIdents, DefaultTokenNames.Reserved()) {
+	for _, id := range slices.Concat(statementIdents, DefaultTokenNames().Reserved()) {
 		idents[id] = "the Go code of the list"
 	}
 	for _, r := range l.rpcs {

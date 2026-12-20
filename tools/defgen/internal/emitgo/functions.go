@@ -10,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitFunctions(l *model.FunctionList) (map[string][]byte, error) {
+func emitFunctions(l model.FunctionList) (map[string][]byte, error) {
 	functions := l.Functions()
 	var b bytes.Buffer
 	p := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
@@ -247,7 +247,7 @@ type signatureEntry struct {
 	}
 	p("}\n\n")
 	tt := tokenTable{
-		names: model.FunctionTokenNames, token: "Function", recv: "f", item: "function", items: "functions",
+		names: model.FunctionTokenNames(), token: "Function", recv: "f", item: "function", items: "functions",
 		entries: "functionTable", entry: "functionEntry", identName: "name", identDoc: "the name of the function, as Name returns it",
 	}
 	for _, f := range functions {

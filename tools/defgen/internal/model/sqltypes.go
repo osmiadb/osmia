@@ -30,19 +30,13 @@ type SQLTypeList struct {
 }
 
 // Path returns the slash-separated path of defs/sqltypes.txtpb.
-func (l *SQLTypeList) Path() string { return l.path }
+func (l SQLTypeList) Path() string { return l.path }
 
 // Types returns a copy of the SQL types in list order.
-func (l *SQLTypeList) Types() []*SQLType { return slices.Clone(l.types) }
-
-// Lookup returns the SQL type with the given name, if present.
-func (l *SQLTypeList) Lookup(name string) (*SQLType, bool) {
-	t, ok := l.byName[name]
-	return t, ok
-}
+func (l SQLTypeList) Types() []*SQLType { return slices.Clone(l.types) }
 
 // Patterns returns the argument and result rule schema.
-func (l *SQLTypeList) Patterns() *PatternSchema { return l.patterns }
+func (l SQLTypeList) Patterns() *PatternSchema { return l.patterns }
 
 // SQLType is one validated SQL type.
 type SQLType struct {
@@ -219,7 +213,7 @@ func (l *SQLTypeList) checkType(t *SQLType, value protoreflect.MessageDescriptor
 
 func (l *SQLTypeList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range slices.Concat(sqlTypeIdents, DefaultTokenNames.Reserved()) {
+	for _, id := range slices.Concat(sqlTypeIdents, DefaultTokenNames().Reserved()) {
 		idents[id] = "the Go code of the list"
 	}
 	add := func(id, item string) error {

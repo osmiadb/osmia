@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitSQLTypes(l *model.SQLTypeList) (map[string][]byte, error) {
+func emitSQLTypes(l model.SQLTypeList) (map[string][]byte, error) {
 	types := l.Types()
 	var b bytes.Buffer
 	p := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
@@ -58,7 +58,7 @@ func emitSQLTypes(l *model.SQLTypeList) (map[string][]byte, error) {
 	}
 	p("}\n\n")
 	tt := tokenTable{
-		names: model.DefaultTokenNames, token: "Type", recv: "t", item: "type", items: "types",
+		names: model.DefaultTokenNames(), token: "Type", recv: "t", item: "type", items: "types",
 		entries: "typeTable", entry: "typeEntry", identName: "name", identDoc: "the name of the type, as Name returns it",
 	}
 	for _, ty := range types {

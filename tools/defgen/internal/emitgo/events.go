@@ -44,7 +44,7 @@ func eventLevelCode(l model.EventLevel) string {
 	}
 }
 
-func emitEvents(l *model.EventList) (map[string][]byte, error) {
+func emitEvents(l model.EventList) (map[string][]byte, error) {
 	src, err := formatGo(l.Path(), eventsGoSource(l.Path(), l.Events()))
 	if err != nil {
 		return nil, err

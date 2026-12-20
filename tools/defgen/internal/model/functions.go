@@ -35,22 +35,19 @@ type FunctionList struct {
 }
 
 // Path returns the slash-separated path of defs/functions.txtpb.
-func (l *FunctionList) Path() string { return l.path }
+func (l FunctionList) Path() string { return l.path }
 
 // Kinds returns a copy of the FunctionKind enum values.
-func (l *FunctionList) Kinds() []EnumText { return cloneEnumTexts(l.kinds) }
-
-// Groups returns a copy of the FunctionGroup enum values.
-func (l *FunctionList) Groups() []EnumText { return cloneEnumTexts(l.groups) }
+func (l FunctionList) Kinds() []EnumText { return cloneEnumTexts(l.kinds) }
 
 // Dependences returns a copy of the Dependence enum values.
-func (l *FunctionList) Dependences() []EnumText { return cloneEnumTexts(l.dependences) }
+func (l FunctionList) Dependences() []EnumText { return cloneEnumTexts(l.dependences) }
 
 // Empties returns a copy of the EmptyResult enum values.
-func (l *FunctionList) Empties() []EnumText { return cloneEnumTexts(l.empties) }
+func (l FunctionList) Empties() []EnumText { return cloneEnumTexts(l.empties) }
 
 // Functions returns a copy of the validated function definitions.
-func (l *FunctionList) Functions() []*FunctionDef { return slices.Clone(l.functions) }
+func (l FunctionList) Functions() []*FunctionDef { return slices.Clone(l.functions) }
 
 // FunctionDef is one validated SQL function.
 type FunctionDef struct {
@@ -70,9 +67,6 @@ func (f *FunctionDef) Ident() string { return f.ident }
 
 // Kind returns the function kind enum value.
 func (f *FunctionDef) Kind() EnumText { return f.kind }
-
-// Group returns the scalar function group, if set.
-func (f *FunctionDef) Group() (EnumText, bool) { return f.group.Get() }
 
 // Dependence returns the function dependence enum value.
 func (f *FunctionDef) Dependence() EnumText { return f.dependence }
@@ -105,9 +99,6 @@ func (f *FormDef) Distinct() bool { return f.distinct }
 
 // Signatures returns a copy of the form signatures.
 func (f *FormDef) Signatures() []*SignatureDef { return slices.Clone(f.signatures) }
-
-// Description returns the form description.
-func (f *FormDef) Description() string { return f.description }
 
 // Empty returns the aggregate empty-input result enum value, if set.
 func (f *FormDef) Empty() (EnumText, bool) { return f.empty.Get() }
@@ -483,7 +474,7 @@ func (l *FunctionList) nameMethods() error {
 
 func (l *FunctionList) checkIdents() error {
 	idents := map[string]string{}
-	for _, id := range slices.Concat(functionIdents, FunctionTokenNames.Reserved()) {
+	for _, id := range slices.Concat(functionIdents, FunctionTokenNames().Reserved()) {
 		idents[id] = "the Go code of the list"
 	}
 	for _, values := range [][]EnumText{l.kinds, l.dependences, l.empties} {

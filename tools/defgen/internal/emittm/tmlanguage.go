@@ -242,12 +242,6 @@ var dialectSQLPhrases = [][]string{
 	{"VISIBLE", "AT"},
 }
 
-// ContextualSQLKeywords returns a copy of the contextual non-reserved SQL keywords.
-func ContextualSQLKeywords() []string { return slices.Clone(contextualSQLKeywords) }
-
-// DialectSQLKeywords returns a copy of the OsmiaDB dialect SQL keywords.
-func DialectSQLKeywords() []string { return slices.Clone(dialectSQLKeywords) }
-
 // Grammar is the top-level TextMate grammar JSON structure.
 type Grammar struct {
 	Schema      string              `json:"$schema"`
@@ -284,28 +278,28 @@ type Capture struct {
 
 // Emit builds osmia-sql.tmLanguage.json from b.
 func Emit(b *model.Bundle) ([]byte, error) {
-	rw := b.ReservedWords()
-	if rw == nil {
+	rw, ok := b.ReservedWords()
+	if !ok {
 		return nil, fmt.Errorf("defs/reservedwords.txtpb is missing")
 	}
-	stmts := b.Statements()
-	if stmts == nil {
+	stmts, ok := b.Statements()
+	if !ok {
 		return nil, fmt.Errorf("defs/statements.txtpb is missing")
 	}
-	types := b.SQLTypes()
-	if types == nil {
+	types, ok := b.SQLTypes()
+	if !ok {
 		return nil, fmt.Errorf("defs/sqltypes.txtpb is missing")
 	}
-	funcs := b.Functions()
-	if funcs == nil {
+	funcs, ok := b.Functions()
+	if !ok {
 		return nil, fmt.Errorf("defs/functions.txtpb is missing")
 	}
-	views := b.SystemViews()
-	if views == nil {
+	views, ok := b.SystemViews()
+	if !ok {
 		return nil, fmt.Errorf("defs/systemviews.txtpb is missing")
 	}
-	ops := b.Operators()
-	if ops == nil {
+	ops, ok := b.Operators()
+	if !ok {
 		return nil, fmt.Errorf("defs/operators.txtpb is missing")
 	}
 

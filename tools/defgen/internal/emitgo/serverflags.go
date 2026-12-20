@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitServerFlags(l *model.ServerFlagList) (map[string][]byte, error) {
+func emitServerFlags(l model.ServerFlagList) (map[string][]byte, error) {
 	flags := l.Flags()
 	kinds := model.AllFlagKinds()
 	var b bytes.Buffer

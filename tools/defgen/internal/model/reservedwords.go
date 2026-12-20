@@ -22,10 +22,10 @@ type ReservedWordList struct {
 }
 
 // Path returns the slash-separated path of defs/reservedwords.txtpb.
-func (l *ReservedWordList) Path() string { return l.path }
+func (l ReservedWordList) Path() string { return l.path }
 
 // Words returns a copy of the reserved words in list order.
-func (l *ReservedWordList) Words() []string { return slices.Clone(l.words) }
+func (l ReservedWordList) Words() []string { return slices.Clone(l.words) }
 
 func readReservedWords(root fs.FS, p string, files *protoregistry.Files) (*ReservedWordList, SourceDoc, error) {
 	data, md, err := readSource(root, p, files)

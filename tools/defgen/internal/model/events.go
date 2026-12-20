@@ -135,10 +135,10 @@ type EventList struct {
 }
 
 // Path returns the slash-separated path of defs/events.txtpb.
-func (l *EventList) Path() string { return l.path }
+func (l EventList) Path() string { return l.path }
 
 // Events returns a copy of the validated events in list order.
-func (l *EventList) Events() []EventDef {
+func (l EventList) Events() []EventDef {
 	out := make([]EventDef, len(l.events))
 	for i, e := range l.events {
 		e.fields = slices.Clone(e.fields)

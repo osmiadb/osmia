@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-func emitReservedWords(l *model.ReservedWordList) (map[string][]byte, error) {
+func emitReservedWords(l model.ReservedWordList) (map[string][]byte, error) {
 	words := l.Words()
 	maxLen := 0
 	for _, w := range words {

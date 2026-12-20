@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func TestMain(m *testing.M) {
@@ -117,8 +118,44 @@ func TestLoadEmptyDefs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load empty fs: %v", err)
 	}
-	if len(b.Docs()) != 0 || len(b.Generic()) != 0 || b.Files() != nil {
-		t.Errorf("unexpected non-empty bundle: docs=%d generic=%d files=%v", len(b.Docs()), len(b.Generic()), b.Files())
+	if len(b.Docs()) != 0 || len(b.Generic()) != 0 || b.HasSchemas() {
+		t.Errorf("unexpected non-empty bundle: docs=%d generic=%d hasSchemas=%v", len(b.Docs()), len(b.Generic()), b.HasSchemas())
+	}
+	b.RangeFilesByPackage("osmia.v1", func(_ protoreflect.FileDescriptor) bool {
+		t.Error("RangeFilesByPackage called callback on bundle with no schemas")
+		return false
+	})
+}
+
+func TestCodeFallbacks(t *testing.T) {
+	if got := codeFallbackCount(); got != 4 {
+		t.Fatalf("codeFallbackCount() = %d, want 4", got)
+	}
+	seen := map[string]bool{}
+	for _, fb := range codeFallbacks {
+		if fb.code == "" || fb.code == "OK" || fb.retry == "" {
+			t.Errorf("invalid fallback entry %+v", fb)
+		}
+		if seen[fb.code] {
+			t.Errorf("duplicate fallback gRPC code %q", fb.code)
+		}
+		seen[fb.code] = true
+	}
+}
+
+func TestTokenTableNamesAreCopies(t *testing.T) {
+	def := DefaultTokenNames()
+	if def.Count() != "Count" || def.NewTable() != "NewTable" || def.Table() != "Table" {
+		t.Errorf("unexpected DefaultTokenNames: %+v", def)
+	}
+	res := def.Reserved()
+	res[0] = "Mutated"
+	if got := DefaultTokenNames().Reserved()[0]; got != "Count" {
+		t.Errorf("mutating DefaultTokenNames().Reserved() changed result to %q", got)
+	}
+	fn := FunctionTokenNames()
+	if fn.Count() != "FunctionCount" || fn.NewTable() != "NewFunctionTable" || fn.Table() != "FunctionTable" {
+		t.Errorf("unexpected FunctionTokenNames: %+v", fn)
 	}
 }
 

@@ -163,9 +163,15 @@ type EndRequestEvent struct {
 	CommitSteps int
 	// Code, Reason, and ErrorLimit are the code, the reason, and the
 	// metadata "limit" field of the error that ended a request.
-	Code       opt.Val[string]
-	Reason     opt.Val[string]
-	ErrorLimit opt.Val[string]
+	// ErrorMatchedCount, ErrorChangedCount, and ErrorStepIndex preserve the
+	// structured ErrorInfo metadata fields matchedCount, changedCount, and
+	// stepIndex when present (distinguishing absent from 0).
+	Code              opt.Val[string]
+	Reason            opt.Val[string]
+	ErrorLimit        opt.Val[string]
+	ErrorMatchedCount opt.Val[uint64]
+	ErrorChangedCount opt.Val[uint64]
+	ErrorStepIndex    opt.Val[uint32]
 	// Error is the error that ended the operation, or why its outcome is
 	// unknown.
 	Error opt.Val[string]
@@ -224,15 +230,18 @@ type endEntryEventWire struct {
 
 type endRequestEventWire struct {
 	eventHeaderWire
-	End         string            `json:"end"`
-	Response    opt.Val[Response] `json:"response,omitzero"`
-	Finish      opt.Val[string]   `json:"finish,omitzero"`
-	Cut         bool              `json:"cut,omitzero"`
-	CommitSteps int               `json:"commit_steps,omitzero"`
-	Code        opt.Val[string]   `json:"code,omitzero"`
-	Reason      opt.Val[string]   `json:"reason,omitzero"`
-	ErrorLimit  opt.Val[string]   `json:"error_limit,omitzero"`
-	Error       opt.Val[string]   `json:"error,omitzero"`
+	End               string            `json:"end"`
+	Response          opt.Val[Response] `json:"response,omitzero"`
+	Finish            opt.Val[string]   `json:"finish,omitzero"`
+	Cut               bool              `json:"cut,omitzero"`
+	CommitSteps       int               `json:"commit_steps,omitzero"`
+	Code              opt.Val[string]   `json:"code,omitzero"`
+	Reason            opt.Val[string]   `json:"reason,omitzero"`
+	ErrorLimit        opt.Val[string]   `json:"error_limit,omitzero"`
+	ErrorMatchedCount opt.Val[uint64]   `json:"error_matched_count,omitzero"`
+	ErrorChangedCount opt.Val[uint64]   `json:"error_changed_count,omitzero"`
+	ErrorStepIndex    opt.Val[uint32]   `json:"error_step_index,omitzero"`
+	Error             opt.Val[string]   `json:"error,omitzero"`
 }
 
 func (ev Event) headerWire(typ string) eventHeaderWire {
@@ -293,16 +302,19 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 					return nil, fmt.Errorf("end request event has outcome %q; the outcomes are ok, fail, and unknown", k.Outcome)
 				}
 				return json.Marshal(endRequestEventWire{
-					eventHeaderWire: ev.headerWire(string(k.Outcome)),
-					End:             endKindRequest,
-					Response:        k.Response,
-					Finish:          k.Finish,
-					Cut:             k.Cut,
-					CommitSteps:     k.CommitSteps,
-					Code:            k.Code,
-					Reason:          k.Reason,
-					ErrorLimit:      k.ErrorLimit,
-					Error:           k.Error,
+					eventHeaderWire:   ev.headerWire(string(k.Outcome)),
+					End:               endKindRequest,
+					Response:          k.Response,
+					Finish:            k.Finish,
+					Cut:               k.Cut,
+					CommitSteps:       k.CommitSteps,
+					Code:              k.Code,
+					Reason:            k.Reason,
+					ErrorLimit:        k.ErrorLimit,
+					ErrorMatchedCount: k.ErrorMatchedCount,
+					ErrorChangedCount: k.ErrorChangedCount,
+					ErrorStepIndex:    k.ErrorStepIndex,
+					Error:             k.Error,
 				})
 			}
 		},
@@ -379,15 +391,18 @@ func (ev *Event) UnmarshalJSON(data []byte) error {
 				return err
 			}
 			*ev = w.toEvent(EndRequestEvent{
-				Outcome:     outcome,
-				Response:    w.Response,
-				Finish:      w.Finish,
-				Cut:         w.Cut,
-				CommitSteps: w.CommitSteps,
-				Code:        w.Code,
-				Reason:      w.Reason,
-				ErrorLimit:  w.ErrorLimit,
-				Error:       w.Error,
+				Outcome:           outcome,
+				Response:          w.Response,
+				Finish:            w.Finish,
+				Cut:               w.Cut,
+				CommitSteps:       w.CommitSteps,
+				Code:              w.Code,
+				Reason:            w.Reason,
+				ErrorLimit:        w.ErrorLimit,
+				ErrorMatchedCount: w.ErrorMatchedCount,
+				ErrorChangedCount: w.ErrorChangedCount,
+				ErrorStepIndex:    w.ErrorStepIndex,
+				Error:             w.Error,
 			})
 			return nil
 		default:
@@ -513,6 +528,12 @@ type Op struct {
 	// Reason are the code and the reason of the error that ended a request.
 	Response                 *Response
 	Code, Reason, ErrorLimit string
+	// ErrorMatchedCount, ErrorChangedCount, and ErrorStepIndex hold the
+	// structured ErrorInfo metadata fields decoded from the error that ended
+	// a request, keeping absent distinct from 0.
+	ErrorMatchedCount opt.Val[uint64]
+	ErrorChangedCount opt.Val[uint64]
+	ErrorStepIndex    opt.Val[uint32]
 	// Finish and Cut are the Finish and the Cut of the end.
 	Finish string
 	Cut    bool
@@ -655,6 +676,9 @@ func Ops(h []Event) ([]Op, error) {
 				if lim, ok := k.ErrorLimit.Get(); ok {
 					op.ErrorLimit = lim
 				}
+				op.ErrorMatchedCount = k.ErrorMatchedCount
+				op.ErrorChangedCount = k.ErrorChangedCount
+				op.ErrorStepIndex = k.ErrorStepIndex
 				if msg, ok := k.Error.Get(); ok {
 					op.Error = msg
 				} else {

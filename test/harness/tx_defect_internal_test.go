@@ -9,10 +9,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osmiadb/osmia/test/harness/history"
-	"github.com/osmiadb/osmia/test/harness/workload"
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // The defects of the transactions and of the tenants run on a server. The
@@ -245,4 +250,89 @@ func TestRunFaultsReportsAUUIDv7ThatGoesBack(t *testing.T) {
 // each shard reports TX-2.
 func TestRunFaultsReportsEventsWithoutTableChangesOnAServer(t *testing.T) {
 	checkDefect(t, "events_without_table_changes", ofInvariant("TX-2"), serverScript(setupOnly))
+}
+
+func makeErrorWithInfo(t *testing.T, code connect.Code, reason string, md map[string]string) *connect.Error {
+	t.Helper()
+	ce := connect.NewError(code, "test error")
+	det, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: reason, Metadata: md})
+	if err != nil {
+		t.Fatalf("NewErrorDetail: %v", err)
+	}
+	return ce.WithDetail(det)
+}
+
+func TestErrorInfoMetadataDecodingRejectsMalformedAndPreservesZero(t *testing.T) {
+	t.Parallel()
+	ce := makeErrorWithInfo(t, connect.CodeFailedPrecondition, reasons.AssertionFailed.Reason(), map[string]string{
+		reasons.MetadataMatchedCount.Name(): "0",
+		reasons.MetadataChangedCount.Name(): "0",
+		reasons.MetadataStepIndex.Name():    "0",
+	})
+	info, err := errorInfoOf(ce)
+	if err != nil {
+		t.Fatalf("errorInfoOf valid zeros: %v", err)
+	}
+	if info.matchedCount != opt.Some[uint64](0) || info.changedCount != opt.Some[uint64](0) || info.stepIndex != opt.Some[uint32](0) {
+		t.Errorf("got %+v, want all Some(0)", info)
+	}
+
+	absent := makeErrorWithInfo(t, connect.CodeFailedPrecondition, reasons.AssertionFailed.Reason(), map[string]string{})
+	infoAbsent, err := errorInfoOf(absent)
+	if err != nil {
+		t.Fatalf("errorInfoOf absent: %v", err)
+	}
+	if infoAbsent.matchedCount.IsSome() || infoAbsent.changedCount.IsSome() || infoAbsent.stepIndex.IsSome() {
+		t.Errorf("got %+v, want all None", infoAbsent)
+	}
+
+	for name, md := range map[string]map[string]string{
+		"empty matched":     {reasons.MetadataMatchedCount.Name(): ""},
+		"negative matched":  {reasons.MetadataMatchedCount.Name(): "-1"},
+		"leading zero":      {reasons.MetadataChangedCount.Name(): "01"},
+		"plus sign":         {reasons.MetadataStepIndex.Name(): "+0"},
+		"non numeric":       {reasons.MetadataMatchedCount.Name(): "abc"},
+		"stepIndex u32 ovf": {reasons.MetadataStepIndex.Name(): "4294967296"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bad := makeErrorWithInfo(t, connect.CodeFailedPrecondition, reasons.AssertionFailed.Reason(), md)
+			if _, err := errorInfoOf(bad); err == nil {
+				t.Errorf("errorInfoOf(%v) succeeded, want error", md)
+			}
+		})
+	}
+	dup := makeErrorWithInfo(t, connect.CodeFailedPrecondition, reasons.AssertionFailed.Reason(), map[string]string{})
+	det2, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: reasons.InvalidState.Reason()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dup = dup.WithDetail(det2)
+	if _, err := errorInfoOf(dup); err == nil {
+		t.Errorf("errorInfoOf accepted duplicate ErrorInfo details")
+	}
+}
+
+func TestRequestEndAdmitsStepRefusalAndPreservesMetadata(t *testing.T) {
+	t.Parallel()
+	ce := makeErrorWithInfo(t, connect.CodeFailedPrecondition, reasons.InvalidState.Reason(), map[string]string{
+		reasons.MetadataStepIndex.Name(): "1",
+	})
+	// Local connect.Error is treated as Unknown by requestEnd (only remote errors carry server ErrorInfo).
+	end, err := requestEnd(nil, ce, false, false, false, true, false, "", false)
+	if err != nil {
+		t.Fatalf("requestEnd local error: %v", err)
+	}
+	if end.Outcome != history.Unknown {
+		t.Errorf("requestEnd local = %+v, want Unknown", end)
+	}
+	// Remote error decoding and admission is exercised directly via TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata.
+	if !isStepRefusalReason(reasons.InvalidState.Reason()) ||
+		!isStepRefusalReason(reasons.InvalidRequest.Reason()) ||
+		!isStepRefusalReason(reasons.TypeMismatch.Reason()) ||
+		!isStepRefusalReason(reasons.InvalidValue.Reason()) ||
+		!isStepRefusalReason(reasons.AssertionFailed.Reason()) ||
+		isStepRefusalReason(reasons.Internal.Reason()) {
+		t.Errorf("isStepRefusalReason classification mismatch")
+	}
 }

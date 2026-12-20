@@ -160,9 +160,15 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 					commitAt = -1
 				}
 			}
+			if commitAt < 0 && workload.HasStepParams(steps[i:]) {
+				return run, errors.New("a Transaction cannot send step_params via TransactionRequest.execute")
+			}
 		}
 		if i == len(steps) || i == commitAt {
 			break
+		}
+		if len(steps[i].StepParams) > 0 {
+			return run, fmt.Errorf("statement %d of a Transaction cannot send step_params via TransactionRequest.execute", i)
 		}
 		if pw != nil && i > 0 && pwPhase < 2 && pw.Yield {
 			runtime.Gosched()
@@ -364,7 +370,7 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p workloa
 		return history.EndRequestEvent{}, err
 	}
 	tenantPaged := p.Tenant != "" && (p.PageWalk != nil || workload.HasPagedStep(p.Steps))
-	o, code, reason, err := transactionOutcome(run, tenantPaged)
+	o, code, info, err := transactionOutcome(run, tenantPaged, p.StepRefusal)
 	if err != nil {
 		return history.EndRequestEvent{}, err
 	}
@@ -372,11 +378,12 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p workloa
 		Outcome:     o,
 		Response:    optResponse(&history.Response{Results: run.results, Replayed: run.replayed}),
 		Code:        optString(code),
-		Reason:      optString(reason),
+		Reason:      optString(info.reason),
 		Finish:      optString(run.finish),
 		Cut:         run.cut,
 		CommitSteps: run.commitSteps,
 	}
+	applyErrorInfo(&end, info)
 	if run.err != nil {
 		end.Error = opt.Some(run.err.Error())
 	}
@@ -384,25 +391,31 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p workloa
 }
 
 // transactionOutcome returns the outcome of a Transaction that ended as run
-// says, and the code and the reason of its error. A Transaction whose client
-// did not send CommitTx did not commit: its outcome is Fail whatever the
-// error, unless the server replayed the first answer of its key. It returns
-// an error that wraps errUnexpected for an error that the load does not
-// cause.
-func transactionOutcome(run txRun, tenantPaged bool) (o history.Outcome, code, reason string, _ error) {
+// says, and the code and structured ErrorInfo metadata of its error. A
+// Transaction whose client did not send CommitTx did not commit: its outcome
+// is Fail whatever the error, unless the server replayed the first answer of
+// its key. It returns an error that wraps errUnexpected for an error that the
+// load does not cause.
+func transactionOutcome(run txRun, tenantPaged, stepRefusal bool) (o history.Outcome, code string, info errorInfo, _ error) {
+	if ce, ok := errors.AsType[*connect.Error](run.err); ok && ce.IsRemote() {
+		var ierr error
+		if info, ierr = errorInfoOf(ce); ierr != nil {
+			return "", "", errorInfo{}, ierr
+		}
+		if stepRefusal && isStepRefusalReason(info.reason) {
+			return history.Fail, ce.Code().String(), info, nil
+		}
+		if tenantPaged && info.reason == reasons.InvalidRequest.Reason() {
+			return history.Fail, ce.Code().String(), info, nil
+		}
+	}
 	o, code, reason, err := outcomeOf(run.err)
 	if err != nil {
-		if tenantPaged {
-			if ce, ok := errors.AsType[*connect.Error](run.err); ok && ce.IsRemote() {
-				if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
-					return history.Fail, ce.Code().String(), r, nil
-				}
-			}
-		}
-		return "", "", "", err
+		return "", "", errorInfo{}, err
 	}
+	info.reason = reason
 	if run.finish != history.FinishCommit && !run.replayed {
 		o = history.Fail
 	}
-	return o, code, reason, nil
+	return o, code, info, nil
 }

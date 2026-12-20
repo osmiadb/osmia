@@ -229,7 +229,8 @@ func SerialRequest(in SerialInputs, opIdx int, commit logentry.LSN) history.Requ
 	steps := RenameAfterCancel(req.Steps())
 	req.Body = req.Match(history.RequestBodyCases[history.RequestBody]{
 		ExecuteTx: func(b history.ExecuteTxRequest) history.RequestBody {
-			b.Steps = slices.DeleteFunc(slices.Clone(steps), func(st history.Step) bool { return in.LeftOut(st.SQL) })
+			kept, _ := checkcore.ProjectSerialSteps(steps, in.LeftOut)
+			b.Steps = kept
 			b.Settlements = nil
 			return b
 		},
@@ -241,9 +242,10 @@ func SerialRequest(in SerialInputs, opIdx int, commit logentry.LSN) history.Requ
 		},
 		Transaction: func(b history.TransactionRequest) history.RequestBody {
 			tail := len(steps) - min(b.CommitSteps, len(steps))
-			kept := slices.DeleteFunc(slices.Clone(steps[tail:]), func(st history.Step) bool { return in.LeftOut(st.SQL) })
+			kept, _ := checkcore.ProjectSerialSteps(steps[tail:], in.LeftOut)
 			b.CommitSteps = len(kept)
-			b.Steps = append(slices.DeleteFunc(slices.Clone(steps[:tail]), func(st history.Step) bool { return in.LeftOut(st.SQL) }), kept...)
+			prelude := slices.DeleteFunc(slices.Clone(steps[:tail]), func(st history.Step) bool { return in.LeftOut(st.SQL) })
+			b.Steps = append(prelude, kept...)
 			return b
 		},
 	})

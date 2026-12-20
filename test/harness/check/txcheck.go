@@ -222,8 +222,10 @@ type TxChecker struct {
 	ops   []history.Op
 	model *txModel
 	// statements holds the parsed statements of the request of each
-	// operation.
+	// operation, and parsed holds the original *syntax.Parsed records (with
+	// ParamNames and unresolved dynamic SQL).
 	statements [][]syntax.Statement
+	parsed     [][]*syntax.Parsed
 	// refused holds the operations with a statement that the server
 	// refuses before it runs for the parameters of the request
 	// (sqlmodel.Resolve), or by the rules of staticRefusal.
@@ -305,13 +307,16 @@ func (c *TxChecker) add(invariant, format string, args ...any) {
 // of each batch.
 func (c *TxChecker) readRequests() error {
 	c.statements = make([][]syntax.Statement, len(c.ops))
+	c.parsed = make([][]*syntax.Parsed, len(c.ops))
 	c.refused, c.staticRefused = map[int]bool{}, map[int]refusal{}
 	c.commitOp = map[logentry.LSN]int{}
 	for i, op := range c.ops {
 		if op.Request == nil {
 			return fmt.Errorf("operation %d sent no request to a server", op.ID)
 		}
-		for j, s := range op.Request.Steps() {
+		steps := op.Request.Steps()
+		base := checkcore.StepScopeBase(op.Request, len(steps))
+		for j, s := range steps {
 			p, perr := syntax.Parse(s.SQL)
 			if perr != nil {
 				return fmt.Errorf("statement %d of operation %d does not parse: %w", j, op.ID, perr)
@@ -319,12 +324,30 @@ func (c *TxChecker) readRequests() error {
 			if !workload.StepParamsMatch(p, len(s.Params)) {
 				return fmt.Errorf("statement %d of operation %d has the parameters %v, and the request gives %d values", j, op.ID, p.ParamNames, len(s.Params))
 			}
-			stmt, err := sqlmodel.Resolve(p.Statement, s.Params)
-			if _, refused := errors.AsType[*sqlmodel.Refusal](err); refused {
-				c.checkRefused(i, op, j, err)
+			c.parsed[i] = append(c.parsed[i], p)
+			var stmt syntax.Statement
+			if len(s.StepParams) > 0 {
+				if op.Request.Method() == history.MethodQuery || (op.Request.Method() == history.MethodTransaction && j < base) {
+					c.checkRefused(i, op, j, &sqlmodel.Refusal{Reason: reasons.InvalidRequest, Msg: "step_params is only allowed in ExecuteTx and CommitTx.steps"})
+				} else if verr := sqlmodel.ValidateStepParams(p, s.Params, s.StepParams, j-base); verr != nil {
+					if _, refused := errors.AsType[*sqlmodel.Refusal](verr); refused {
+						c.checkRefused(i, op, j, verr)
+					} else {
+						return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, verr)
+					}
+				}
+				// Never call sqlmodel.Resolve eagerly when step_params is set,
+				// because reference holes hold OmittedValue until prior steps run.
 				stmt = p.Statement
-			} else if err != nil {
-				return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+			} else {
+				var err error
+				stmt, err = sqlmodel.Resolve(p.Statement, s.Params)
+				if _, refused := errors.AsType[*sqlmodel.Refusal](err); refused {
+					c.checkRefused(i, op, j, err)
+					stmt = p.Statement
+				} else if err != nil {
+					return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+				}
 			}
 			c.statements[i] = append(c.statements[i], stmt)
 			m, ok, err := markerOf(stmt, s.Params)
@@ -407,6 +430,14 @@ func (c *TxChecker) checkRefused(i int, op history.Op, j int, err error) {
 		c.add("TX-3", "operation %d succeeded, and %v in its statement %d", op.ID, err, j)
 	case op.Outcome == history.Fail && op.Reason != want && (op.Reason == reasons.InvalidRequest.Reason() || sqlmodel.FailureOf(op.Reason) != 0):
 		c.add("TX-4", "operation %d failed with %q, and %v in its statement %d", op.ID, describeError(op), err, j)
+	case op.Outcome == history.Fail && op.Reason == want && opUsesStepOrDynamic(op):
+		wantStep := checkcore.ExpectedStepIndex(op.Request, j)
+		switch {
+		case op.ErrorMatchedCount.IsSome() || op.ErrorChangedCount.IsSome():
+			c.add("TX-3", "operation %d failed with %s and unexpectedly carried count metadata (matchedCount=%v, changedCount=%v)", op.ID, op.Reason, op.ErrorMatchedCount, op.ErrorChangedCount)
+		case op.ErrorStepIndex != wantStep:
+			c.add("TX-3", "operation %d failed with %s at stepIndex=%v, want %v", op.ID, op.Reason, op.ErrorStepIndex, wantStep)
+		}
 	}
 }
 
@@ -491,24 +522,135 @@ func (c *TxChecker) sharedConflictCause(i int) bool {
 // passes it. A commit of a statement whose count does not pass is a
 // violation of TX-3, as its run fails with ASSERTION_FAILED.
 func (c *TxChecker) checkAsserts() {
-	for _, op := range c.ops {
+	for i, op := range c.ops {
 		if op.Outcome != history.OK || op.Response == nil || op.Response.Replayed {
 			continue
 		}
-		for j, st := range op.Request.Steps() {
+		steps := op.Request.Steps()
+		base := checkcore.StepScopeBase(op.Request, len(steps))
+		for j, st := range steps {
 			a, ok := st.Assert.Get()
 			if !ok || j >= len(op.Response.Results) {
 				continue
 			}
-			r := op.Response.Results[j]
-			if mb, hasM := a.Matched.Get(); hasM && !mb.Holds(r.MatchedCount) {
-				c.add("TX-3", "operation %d succeeded, and its statement %d has matched_count %d, which does not pass its assert %s %d", op.ID, j, r.MatchedCount, mb.Op, mb.N)
+			var p *syntax.Parsed
+			if i < len(c.parsed) && j < len(c.parsed[i]) {
+				p = c.parsed[i][j]
+			} else {
+				var perr *syntax.Error
+				p, perr = syntax.Parse(st.SQL)
+				if perr != nil {
+					if mb, hasM := a.Matched.Get(); hasM && isFixedBound(mb) {
+						n := mb.Match(history.BoundTargetCases[uint64]{
+							Count:    func(t history.CountTarget) uint64 { return t.N },
+							Param:    func(history.ParamTarget) uint64 { return 0 },
+							ParamLen: func(history.ParamLenTarget) uint64 { return 0 },
+						})
+						if !history.BoundHolds(mb.Op, op.Response.Results[j].MatchedCount, n) {
+							c.add("TX-3", "operation %d succeeded, and its statement %d has matched_count %d, which does not pass its assert %s %d", op.ID, j, op.Response.Results[j].MatchedCount, mb.Op, n)
+						}
+					}
+					if cb, hasC := a.Changed.Get(); hasC && isFixedBound(cb) {
+						n := cb.Match(history.BoundTargetCases[uint64]{
+							Count:    func(t history.CountTarget) uint64 { return t.N },
+							Param:    func(history.ParamTarget) uint64 { return 0 },
+							ParamLen: func(history.ParamLenTarget) uint64 { return 0 },
+						})
+						if !history.BoundHolds(cb.Op, op.Response.Results[j].ChangedCount, n) {
+							c.add("TX-3", "operation %d succeeded, and its statement %d has changed_count %d, which does not pass its assert %s %d", op.ID, j, op.Response.Results[j].ChangedCount, cb.Op, n)
+						}
+					}
+					continue
+				}
 			}
-			if cb, hasC := a.Changed.Get(); hasC && !cb.Holds(r.ChangedCount) {
-				c.add("TX-3", "operation %d succeeded, and its statement %d has changed_count %d, which does not pass its assert %s %d", op.ID, j, r.ChangedCount, cb.Op, cb.N)
+			params := st.Params
+			if len(st.StepParams) > 0 {
+				var perr error
+				params, perr = resolveParamsFromResponse(p, st, op.Response.Results, base)
+				if perr != nil {
+					c.add("TX-3", "operation %d succeeded, and its statement %d step_params could not resolve assert: %v", op.ID, j, perr)
+					continue
+				}
+			}
+			ra, err := sqlmodel.ResolveAssert(p, nil, a, params)
+			if err != nil {
+				c.add("TX-3", "operation %d succeeded, and its statement %d has an invalid assert: %v", op.ID, j, err)
+				continue
+			}
+			r := op.Response.Results[j]
+			hasM, hasC := syntax.CountAxes(p.Statement)
+			var m, ch opt.Val[uint64]
+			if hasM {
+				m = opt.Some(r.MatchedCount)
+			}
+			if hasC {
+				ch = opt.Some(r.ChangedCount)
+			}
+			if ref := ra.Check(m, ch); ref != nil {
+				c.add("TX-3", "operation %d succeeded, and its statement %d %s", op.ID, j, ref.Msg)
 			}
 		}
 	}
+}
+
+func resolveParamsFromResponse(p *syntax.Parsed, st history.Step, results []history.StepResult, base int) ([]history.Value, error) {
+	out := slices.Clone(st.Params)
+	for _, key := range slices.Sorted(maps.Keys(st.StepParams)) {
+		slot, ok := sqlmodel.ParamIndex(key, len(out))
+		if !ok {
+			return nil, fmt.Errorf("parameter %q out of range", key)
+		}
+		ref := st.StepParams[key]
+		srcIdx := base + int(ref.Step)
+		if srcIdx < 0 || srcIdx >= len(results) {
+			return nil, fmt.Errorf("step %d out of range", ref.Step)
+		}
+		sr := results[srcIdx]
+		val, err := ref.Match(history.StepProjectionCases[func() (history.Value, error)]{
+			SingleColumn: func(sp history.SingleColumn) func() (history.Value, error) {
+				return func() (history.Value, error) {
+					colIdx := slices.IndexFunc(sr.Columns, func(c history.Column) bool { return c.Name == sp.Name })
+					if colIdx < 0 {
+						return history.Value{}, fmt.Errorf("column %q not found in step %d", sp.Name, ref.Step)
+					}
+					if len(sr.Rows) != 1 || colIdx >= len(sr.Rows[0]) {
+						return history.Value{}, fmt.Errorf("step %d returned %d rows, want 1", ref.Step, len(sr.Rows))
+					}
+					return sr.Rows[0][colIdx], nil
+				}
+			},
+			RowSetColumns: func(rp history.RowSetColumns) func() (history.Value, error) {
+				return func() (history.Value, error) {
+					indices := make([]int, len(rp.Names))
+					for pos, name := range rp.Names {
+						idx := slices.IndexFunc(sr.Columns, func(c history.Column) bool { return c.Name == name })
+						if idx < 0 {
+							return history.Value{}, fmt.Errorf("column %q not found in step %d", name, ref.Step)
+						}
+						indices[pos] = idx
+					}
+					elems := make([]history.Value, len(sr.Rows))
+					for rIdx, row := range sr.Rows {
+						if len(indices) == 1 {
+							elems[rIdx] = row[indices[0]]
+						} else {
+							fields := make([]history.Value, len(indices))
+							for fIdx, colIdx := range indices {
+								fields[fIdx] = row[colIdx]
+							}
+							elems[rIdx] = history.StructValue(fields...)
+						}
+					}
+					return history.ArrayValue(elems...), nil
+				}
+			},
+		})()
+		if err != nil {
+			return nil, err
+		}
+		out[slot] = val
+	}
+	return out, nil
 }
 
 // checkReadOnly checks the read_only batches: each reads one snapshot and
@@ -1227,10 +1369,22 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	b.numbers, b.recorded = maps.Clone(c.numbers[lsn]), c.numbers[lsn]
 	c.outcomeHooks(b, c.leaderTime[lsn])
 	b.missingName = c.missingNameAt(b, lsn-1)
+	prior := make([]sqlmodel.Result, len(stmts))
 	for j, s := range stmts {
+		var p *syntax.Parsed
+		if i < len(c.parsed) && j < len(c.parsed[i]) && len(steps[j].StepParams) > 0 {
+			p = c.parsed[i][j]
+		} else if len(steps[j].StepParams) > 0 || steps[j].Assert.IsSome() {
+			p, _ = syntax.Parse(steps[j].SQL)
+		}
+		stmt, params, ra, rerr := resolveOpStep(b.catalog(), op.Request, p, s, steps[j], j, prior)
+		if rerr != nil {
+			add("TX-3", "has its statement %d, which fails on the state before the entry: %v", j, rerr)
+			return out, nil
+		}
 		if steps[j].PageSize > 0 {
-			if q, ok := s.(*syntax.Query); ok {
-				ps, err := b.readPaged(q, steps[j].Params)
+			if q, ok := stmt.(*syntax.Query); ok {
+				ps, err := b.readPaged(q, params)
 				if sqlmodel.NotRun(err) {
 					return out, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 				}
@@ -1244,8 +1398,9 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 				continue
 			}
 		}
-		res, err := b.run(s, steps[j].Params)
+		res, err := b.run(stmt, params)
 		rows := b.takeOutcomes()
+		last := b.takeLastResult()
 		if sqlmodel.NotRun(err) {
 			return out, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
@@ -1253,19 +1408,20 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-3", "has its statement %d, which fails on the state before the entry: %v", j, err)
 			return out, nil
 		}
-		if a, ok := steps[j].Assert.Get(); ok {
-			if m, ch, hasCounts := modelCount(res, rows); hasCounts {
-				if mb, hasM := a.Matched.Get(); hasM {
-					if mv, present := m.Get(); present && !mb.Holds(mv) {
-						add("TX-3", "has its statement %d, whose matched_count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, mv, mb.Op, mb.N)
-						return out, nil
-					}
-				}
-				if cb, hasC := a.Changed.Get(); hasC {
-					if cv, present := ch.Get(); present && !cb.Holds(cv) {
-						add("TX-3", "has its statement %d, whose changed_count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, cv, cb.Op, cb.N)
-						return out, nil
-					}
+		if res != nil {
+			prior[j] = *res
+		} else if last != nil {
+			prior[j] = *last
+		}
+		if resolved, ok := ra.Get(); ok {
+			m, ch, hasCounts := modelCount(res, rows)
+			if !hasCounts && last != nil {
+				m, ch, hasCounts = last.MatchedCount, last.ChangedCount, true
+			}
+			if hasCounts {
+				if ref := resolved.Check(m, ch); ref != nil {
+					add("TX-3", "has its statement %d, %s: the statement fails with ASSERTION_FAILED", j, ref.Msg)
+					return out, nil
 				}
 			}
 		}
@@ -1613,6 +1769,8 @@ func (c *TxChecker) observations(i int) ([]observation, error) {
 		return nil, nil
 	}
 	var out []observation
+	steps := op.Request.Steps()
+	hasStepParams := workload.HasStepParams(steps)
 	for j, s := range c.statements[i] {
 		q, ok := s.(*syntax.Query)
 		if _, _, stream := StreamRead(s); !ok || stream {
@@ -1633,14 +1791,22 @@ func (c *TxChecker) observations(i int) ([]observation, error) {
 			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
 		opTn, _ := op.Request.Tenant.Get()
-		o := observation{Spec: spec, Tenant: opTn, Params: op.Request.Steps()[j].Params, Step: op.Request.Steps()[j], Method: op.Request.Method()}
+		var p *syntax.Parsed
+		if i < len(c.parsed) && j < len(c.parsed[i]) {
+			p = c.parsed[i][j]
+		}
+		o := observation{Spec: spec, Tenant: opTn, Params: steps[j].Params, Step: steps[j], StepIdx: j, Base: checkcore.StepScopeBase(op.Request, len(steps)), Parsed: p, Method: op.Request.Method()}
 		res := results(op)
 		switch {
 		case op.Outcome == history.OK && len(res) != len(c.statements[i]):
 			return nil, fmt.Errorf("operation %d succeeded with no result for each of its %d statements", op.ID, len(c.statements[i]))
 		case spec.Fromless():
-			// A read without FROM reads no state. The values of NOW() and
-			// uuidv7() that it returns are checked by checkIDs.
+			// A read without FROM reads no state. Keep it when the operation
+			// uses step_params so dependent steps can resolve its result.
+			if hasStepParams && j < len(res) {
+				o.Exists, o.Rows, o.Result = true, sqlmodel.ResultSet(res[j].Rows), res[j]
+				out = append(out, o)
+			}
 		case j < len(res):
 			o.Exists, o.Rows, o.Result = true, sqlmodel.ResultSet(res[j].Rows), res[j]
 			out = append(out, o)
@@ -2649,9 +2815,56 @@ func (m *txModel) matches(obs []observation, lsn logentry.LSN, tokenBounds map[s
 
 func (m *txModel) matchesWithSource(obs []observation, srcOf func(tn string) source, wholeLSN logentry.LSN, tokenBounds map[string]pageBoundary) (bool, error) {
 	stepBounds := map[string]pageBoundary{}
+	anyStepParams := slices.ContainsFunc(obs, func(o observation) bool { return len(o.Step.StepParams) > 0 })
+	prior := map[int]sqlmodel.Result{}
 	for _, o := range obs {
+		params := o.Params
+		spec := o.Spec
+		if len(o.Step.StepParams) > 0 {
+			st, err := checkcore.StateOf(txModelView{m: m}, srcOf(o.Tenant), spec.Tables)
+			if err != nil {
+				return false, err
+			}
+			maxStep := max(0, o.StepIdx-o.Base)
+			for _, ref := range o.Step.StepParams {
+				maxStep = max(maxStep, int(ref.Step)+1)
+			}
+			pList := make([]sqlmodel.Result, maxStep)
+			for idx, r := range prior {
+				rel := idx - o.Base
+				if rel >= 0 && rel < len(pList) {
+					pList[rel] = r
+				}
+			}
+			p := o.Parsed
+			if p == nil {
+				var perr *syntax.Error
+				if p, perr = syntax.Parse(o.Step.SQL); perr != nil {
+					return false, perr
+				}
+			}
+			params, err = sqlmodel.ResolveStepParams(st.Catalog(), p, o.Params, o.Step.StepParams, o.StepIdx-o.Base, pList)
+			if _, refused := errors.AsType[*sqlmodel.Refusal](err); refused {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			resolvedStmt, rerr := sqlmodel.Resolve(p.Statement, params)
+			if _, refused := errors.AsType[*sqlmodel.Refusal](rerr); refused {
+				return false, nil
+			}
+			if rerr != nil {
+				return false, rerr
+			}
+			if rq, ok := resolvedStmt.(*syntax.Query); ok {
+				if spec, err = readOf(rq); err != nil {
+					return false, err
+				}
+			}
+		}
 		if o.Step.PageSize > 0 {
-			ps, err := o.Spec.Page(txModelView{m: m}, srcOf(o.Tenant), o.Tenant, o.Params)
+			ps, err := spec.Page(txModelView{m: m}, srcOf(o.Tenant), o.Tenant, params)
 			if sqlmodel.MissingName(err) {
 				if o.Exists {
 					return false, nil
@@ -2686,17 +2899,17 @@ func (m *txModel) matchesWithSource(obs []observation, srcOf func(tn string) sou
 			}
 			continue
 		}
-		if wholeLSN != 0 && o.Spec.Whole != "" && o.Exists {
+		if !anyStepParams && wholeLSN != 0 && spec.Whole != "" && o.Exists {
 			// The rows of a read of a whole table without a tenant ID are
 			// all the rows of the table.
-			if v := m.version(o.Spec.Whole, wholeLSN); v.table != nil && (o.Tenant == "" || !v.table.HasTenant()) {
+			if v := m.version(spec.Whole, wholeLSN); v.table != nil && (o.Tenant == "" || !v.table.HasTenant()) {
 				if !slices.Equal(v.allRows(), o.Rows) {
 					return false, nil
 				}
 				continue
 			}
 		}
-		res, err := runRead(o.Spec, m, srcOf(o.Tenant), o.Tenant, o.Params)
+		res, err := runRead(spec, m, srcOf(o.Tenant), o.Tenant, params)
 		if sqlmodel.MissingName(err) {
 			if o.Exists {
 				return false, nil
@@ -2712,6 +2925,7 @@ func (m *txModel) matchesWithSource(obs []observation, srcOf func(tn string) sou
 		if !o.Exists || !res.Gives(o.Rows) {
 			return false, nil
 		}
+		prior[o.StepIdx] = *res
 	}
 	return true, nil
 }
@@ -3226,7 +3440,21 @@ func (c *TxChecker) checkStepResults() {
 			if j >= len(c.statements[i]) {
 				break
 			}
-			if why := stepResultRules(c.statements[i][j], op.Request.Steps()[j].Params, got); why != "" {
+			steps := op.Request.Steps()
+			params := steps[j].Params
+			if len(steps[j].StepParams) > 0 && len(res) == len(steps) {
+				var p *syntax.Parsed
+				if i < len(c.parsed) && j < len(c.parsed[i]) {
+					p = c.parsed[i][j]
+				} else {
+					p, _ = syntax.Parse(steps[j].SQL)
+				}
+				base := checkcore.StepScopeBase(op.Request, len(steps))
+				if resolved, err := resolveParamsFromResponse(p, steps[j], res, base); err == nil {
+					params = resolved
+				}
+			}
+			if why := stepResultRules(c.statements[i][j], params, got); why != "" {
 				c.add("TX-3", "the result of the statement %d of operation %d %s", j, op.ID, why)
 			}
 		}
@@ -3409,14 +3637,41 @@ func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, 
 	b := newBatchRun(st, &entryChanges{}, opTn)
 	c.outcomeHooks(b, c.leaderTime[lsn])
 	got := op.Response.Results
+	steps := op.Request.Steps()
+	prior := make([]sqlmodel.Result, len(c.statements[i]))
 	for j, s := range c.statements[i] {
-		res, err := b.run(s, op.Request.Steps()[j].Params)
+		var p *syntax.Parsed
+		if i < len(c.parsed) && j < len(c.parsed[i]) {
+			p = c.parsed[i][j]
+		}
+		stmt, params, ra, rerr := resolveOpStep(b.catalog(), op.Request, p, s, steps[j], j, prior)
+		if rerr != nil {
+			return fmt.Sprintf("its statement %d fails: %v", j, rerr), nil
+		}
+		res, err := b.run(stmt, params)
 		rows := b.takeOutcomes()
+		last := b.takeLastResult()
 		if sqlmodel.NotRun(err) {
 			return "", fmt.Errorf("statement %d: %w", j, err)
 		}
 		if err != nil {
 			return fmt.Sprintf("its statement %d fails: %v", j, err), nil
+		}
+		if res != nil {
+			prior[j] = *res
+		} else if last != nil {
+			prior[j] = *last
+		}
+		if resolved, hasAssert := ra.Get(); hasAssert {
+			m, ch, ok := modelCount(res, rows)
+			if !ok && last != nil {
+				m, ch, ok = last.MatchedCount, last.ChangedCount, true
+			}
+			if ok {
+				if ref := resolved.Check(m, ch); ref != nil {
+					return fmt.Sprintf("its statement %d fails: %v", j, ref), nil
+				}
+			}
 		}
 		if j >= len(got) {
 			return fmt.Sprintf("it has no result of its statement %d", j), nil

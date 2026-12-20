@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -416,5 +417,95 @@ func TestRenameAfterCancelRenamesTheEmitsAfterACancel(t *testing.T) {
 	}
 	if *steps[2].Params[3].String != "n" {
 		t.Errorf("renameAfterCancel changed the request of the run")
+	}
+}
+
+func TestSceneOptionalNoWriteExcludesRefHolesAndNonZeroChanged(t *testing.T) {
+	omit := history.OmittedValue()
+	upd := "UPDATE t SET OPTIONAL n = $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4"
+	row := history.StepResult{MatchedCount: 1, ChangedCount: 0, Rows: [][]history.Value{{history.Int64Value(1)}}}
+	ops := []history.Op{
+		// Valid genuinely omitted OPTIONAL update with matched=1, changed=0.
+		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: upd, Params: []history.Value{omit, omit, omit, history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{row}}},
+		// Reference-filled hole must NOT count as SceneOptionalNoWrite.
+		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT w FROM t WHERE k = 1"}, {SQL: upd, Params: []history.Value{omit, omit, omit, history.Int64Value(1)}, StepParams: map[string]history.StepRef{"p3": history.SingleColumnRef(0, "w")}}}}}, Response: &history.Response{Results: []history.StepResult{row, row}}},
+		// Non-zero ChangedCount must NOT count as SceneOptionalNoWrite.
+		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: upd, Params: []history.Value{omit, omit, omit, history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{{MatchedCount: 1, ChangedCount: 1, Rows: row.Rows}}}},
+	}
+	if s := CountDynamicScenes(ops); s[SceneOptionalNoWrite] != 1 {
+		t.Errorf("SceneOptionalNoWrite = %d, want 1", s[SceneOptionalNoWrite])
+	}
+}
+
+func TestCheckOutputLeaksSentinelsWithoutSmallCountFalsePositives(t *testing.T) {
+	cleanOps := []history.Op{
+		{ID: 0, Outcome: history.Fail, Reason: reasons.AssertionFailed.Reason(), Error: "failed_precondition: matched_count 0 does not satisfy eq 1 at stepIndex 0, changedCount 0"},
+		{ID: 1, Outcome: history.Fail, Reason: reasons.InvalidState.Reason(), Error: "failed_precondition: step 0 returned 2 rows, expected 1 at stepIndex 1"},
+	}
+	if vs := CheckOutputLeaks(cleanOps, nil, []LogLine{{Text: `{"stepIndex":0,"matchedCount":1,"changedCount":0}`}}); len(vs) > 0 {
+		t.Errorf("clean small counts/indices triggered false positives: %v", vs)
+	}
+	leakOps := []history.Op{
+		{ID: 0, Outcome: history.Fail, Reason: reasons.AssertionFailed.Reason(), Error: "failed_precondition: target was 739184625013"},
+		{ID: 1, Outcome: history.Fail, Reason: reasons.InvalidState.Reason(), Error: "failed_precondition: got " + workload.StepParamSentinel},
+	}
+	vs := CheckOutputLeaks(leakOps, nil, nil)
+	if len(vs) != 2 || vs[0].Invariant != "EL-1" || vs[1].Invariant != "EL-1" {
+		t.Errorf("leaking sentinels = %v, want 2 EL-1 violations", vs)
+	}
+}
+
+func TestSerialStepProjectionRemapsAfterRemovedStepAndCommitPrelude(t *testing.T) {
+	// Removed CANCEL precedes retained producer (1 -> 0) referenced by consumer (2 -> 1).
+	steps := []history.Step{
+		{SQL: "CANCEL ON s RECEIPT $p1"},
+		{SQL: "SELECT k FROM t WHERE k = 1"},
+		{SQL: "UPDATE t SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("x"), history.OmittedValue()}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(1, "k")}},
+	}
+	kept, keep := checkcore.ProjectSerialSteps(steps, serialLeftOut)
+	if !slices.Equal(keep, []bool{false, true, true}) || len(kept) != 2 {
+		t.Fatalf("ProjectSerialSteps = (%v, %v), want 2 kept steps [false true true]", len(kept), keep)
+	}
+	if kept[1].StepParams["p2"].Step != 0 {
+		t.Errorf("remapped StepRef.Step = %d, want 0", kept[1].StepParams["p2"].Step)
+	}
+	if steps[2].StepParams["p2"].Step != 1 {
+		t.Errorf("ProjectSerialSteps mutated original StepRef.Step to %d", steps[2].StepParams["p2"].Step)
+	}
+	// Commit prelude: StepRef.Step is relative to CommitTx.steps tail.
+	txReq := &history.Request{Body: history.TransactionRequest{
+		CommitSteps: 3,
+		Steps:       append([]history.Step{{SQL: "SELECT k FROM t WHERE k = 99"}}, steps...),
+	}}
+	wantRes := &history.Response{Results: []history.StepResult{{MatchedCount: 1}, {}, {MatchedCount: 1}, {MatchedCount: 1}}}
+	gotRes := &history.Response{Results: []history.StepResult{{MatchedCount: 1}, {MatchedCount: 1}, {MatchedCount: 1}}}
+	if d := diffSerial(wantRes, gotRes, txReq); d != "" {
+		t.Errorf("diffSerial with prelude + removed commit step = %q, want empty", d)
+	}
+	// CloseStepDependencies keeps retained producer index even when earlier step is omitted.
+	closed := checkcore.CloseStepDependencies(txReq.Steps(), checkcore.StepScopeBase(txReq, len(txReq.Steps())), []int{3})
+	if !slices.Equal(closed, []int{2, 3}) {
+		t.Errorf("CloseStepDependencies = %v, want [2 3]", closed)
+	}
+}
+
+func TestWithCutsNeverCutsInsideCommitStepsWithStepParams(t *testing.T) {
+	load := workload.TxLoad{Workers: []workload.TxWorker{{
+		Entry: history.EntryGRPC,
+		Ops: []workload.TxOp{{
+			Method:      history.MethodTransaction,
+			CommitSteps: 2,
+			Steps: []history.Step{
+				{SQL: "SELECT k FROM t WHERE k = 1"},
+				{SQL: "SELECT k FROM t WHERE k = 2"},
+				{SQL: "UPDATE t SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("a"), history.OmittedValue()}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}},
+			},
+		}},
+	}}}
+	for seed := range uint64(64) {
+		ws := load.WithCuts(seed, workload.CutInRequest)
+		if cut := ws[0].Ops[0].Cut; cut != nil && cut.Step > 1 {
+			t.Fatalf("seed %d: cut.Step = %d enters commit suffix with step_params", seed, cut.Step)
+		}
 	}
 }

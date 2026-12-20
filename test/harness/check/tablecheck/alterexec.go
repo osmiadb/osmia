@@ -155,9 +155,13 @@ func RenamedSteps(h *checkcore.HistoryIndex, model checkcore.ModelView, events c
 				return nil, nil, false, fmt.Errorf("the text %q of statement %d of operation %d: %w", text, j, h.Ops[i].ID, perr)
 			}
 		}
-		stmt, err := sqlmodel.Resolve(p.Statement, st.Params)
-		if err != nil {
-			return nil, nil, false, fmt.Errorf("statement %d of operation %d: %w", j, h.Ops[i].ID, err)
+		stmt := p.Statement
+		if len(st.StepParams) == 0 {
+			var err error
+			stmt, err = sqlmodel.Resolve(p.Statement, st.Params)
+			if err != nil {
+				return nil, nil, false, fmt.Errorf("statement %d of operation %d: %w", j, h.Ops[i].ID, err)
+			}
 		}
 		stmts = append(stmts, stmt)
 	}
@@ -182,9 +186,13 @@ func CommitStatements(h *checkcore.HistoryIndex, i int) ([]history.Step, []synta
 		if perr != nil {
 			return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, h.Ops[i].ID, perr)
 		}
-		stmt, err := sqlmodel.Resolve(p.Statement, st.Params)
-		if err != nil {
-			return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, h.Ops[i].ID, err)
+		stmt := p.Statement
+		if len(st.StepParams) == 0 {
+			var err error
+			stmt, err = sqlmodel.Resolve(p.Statement, st.Params)
+			if err != nil {
+				return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, h.Ops[i].ID, err)
+			}
 		}
 		out[j] = stmt
 	}

@@ -1063,10 +1063,13 @@ func (p *Planner) npUpsert(rng *rand.Rand) history.Step {
 		ts.add(id, history.NullValue(), history.Int64Value(int64(rng.IntN(3))), w)
 	}
 	st := ts.step("INSERT INTO " + NpTable + " (id, u, c, w)")
-	if rng.IntN(2) == 0 {
+	switch rng.IntN(3) {
+	case 0:
 		st.SQL += " ON CONFLICT (id) DO NOTHING RETURNING id"
-	} else {
+	case 1:
 		st.SQL += " ON CONFLICT (id) DO UPDATE SET c = excluded.c, w = excluded.w WHERE " + NpTable + ".c <> excluded.c RETURNING id, c"
+	default:
+		st.SQL += " ON CONFLICT (id) DO UPDATE SET c = " + NpTable + ".c, w = " + NpTable + ".w RETURNING id, c"
 	}
 	return st
 }

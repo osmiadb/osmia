@@ -161,6 +161,40 @@ func protoStep(st history.Step) (*osmiav1.SqlStep, error) {
 		return nil, err
 	}
 	out := &osmiav1.SqlStep{Sql: st.SQL, Params: params, PageSize: st.PageSize, PageToken: st.PageToken}
+	if len(st.StepParams) > 0 {
+		stepParams := make(map[string]*osmiav1.StepRef, len(st.StepParams))
+		for k, ref := range st.StepParams {
+			if k == "" {
+				return nil, fmt.Errorf("a step_params entry has an empty parameter name")
+			}
+			if ref.Projection == nil {
+				return nil, fmt.Errorf("the step_params entry %q has no projection", k)
+			}
+			pref, perr := ref.Match(history.StepProjectionCases[func() (*osmiav1.StepRef, error)]{
+				SingleColumn: func(p history.SingleColumn) func() (*osmiav1.StepRef, error) {
+					return func() (*osmiav1.StepRef, error) {
+						if p.Name == "" {
+							return nil, fmt.Errorf("the step_params entry %q has an empty column name", k)
+						}
+						return &osmiav1.StepRef{Step: ref.Step, Projection: &osmiav1.StepRef_Column{Column: p.Name}}, nil
+					}
+				},
+				RowSetColumns: func(p history.RowSetColumns) func() (*osmiav1.StepRef, error) {
+					return func() (*osmiav1.StepRef, error) {
+						if len(p.Names) == 0 {
+							return nil, fmt.Errorf("the step_params entry %q has no columns", k)
+						}
+						return &osmiav1.StepRef{Step: ref.Step, Projection: &osmiav1.StepRef_Columns{Columns: &osmiav1.StepColumns{Names: p.Names}}}, nil
+					}
+				},
+			})()
+			if perr != nil {
+				return nil, perr
+			}
+			stepParams[k] = pref
+		}
+		out.StepParams = stepParams
+	}
 	if a, ok := st.Assert.Get(); ok {
 		protoBound := func(b history.CountBound) (*osmiav1.CountBound, error) {
 			var op osmiav1.BoundOp
@@ -174,7 +208,32 @@ func protoStep(st history.Step) (*osmiav1.SqlStep, error) {
 			default:
 				return nil, fmt.Errorf("an assert of a statement has the bound op %q", b.Op)
 			}
-			return &osmiav1.CountBound{Op: op, Target: &osmiav1.CountBound_Count{Count: b.N}}, nil
+			if b.Target == nil {
+				return nil, fmt.Errorf("an assert of a statement has no target")
+			}
+			return b.Match(history.BoundTargetCases[func() (*osmiav1.CountBound, error)]{
+				Count: func(t history.CountTarget) func() (*osmiav1.CountBound, error) {
+					return func() (*osmiav1.CountBound, error) {
+						return &osmiav1.CountBound{Op: op, Target: &osmiav1.CountBound_Count{Count: t.N}}, nil
+					}
+				},
+				Param: func(t history.ParamTarget) func() (*osmiav1.CountBound, error) {
+					return func() (*osmiav1.CountBound, error) {
+						if t.Name == "" {
+							return nil, fmt.Errorf("an assert param target has an empty name")
+						}
+						return &osmiav1.CountBound{Op: op, Target: &osmiav1.CountBound_Param{Param: t.Name}}, nil
+					}
+				},
+				ParamLen: func(t history.ParamLenTarget) func() (*osmiav1.CountBound, error) {
+					return func() (*osmiav1.CountBound, error) {
+						if t.Name == "" {
+							return nil, fmt.Errorf("an assert param_len target has an empty name")
+						}
+						return &osmiav1.CountBound{Op: op, Target: &osmiav1.CountBound_ParamLen{ParamLen: t.Name}}, nil
+					}
+				},
+			})()
 		}
 		pa := &osmiav1.Assertion{}
 		if mb, ok := a.Matched.Get(); ok {

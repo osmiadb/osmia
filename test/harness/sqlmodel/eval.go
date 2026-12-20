@@ -63,6 +63,9 @@ const (
 	// FailNamed is NAMED_EVENT_EXISTS, which only a row that ON ROW ERROR
 	// SKIP skips has as a failure of the model (RowFailureOf).
 	FailNamed
+	// FailState is INVALID_STATE (for example, a single-row step_params
+	// binding whose referenced step did not return exactly 1 row).
+	FailState
 )
 
 // failureReasons holds the reason of each failure.
@@ -82,6 +85,7 @@ var failureReasons = [...]struct {
 	{FailAssert, reasons.AssertionFailed},
 	{FailSize, reasons.SizeLimitExceeded},
 	{FailRequest, reasons.InvalidRequest},
+	{FailState, reasons.InvalidState},
 }
 
 // FailureOf returns the failure of the reason, or 0 for a reason of no

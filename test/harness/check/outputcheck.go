@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
@@ -40,7 +41,15 @@ func (c *TxChecker) CheckOutputLeaks(consumes []history.ConsumeRecord, lines []L
 }
 
 func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
-	values := map[string]string{workload.PageTokenMarker: "a page_token", workload.MarkerReceipt: "a receipt", workload.MarkerEventName: "a name of an event", workload.SwitchLabelMarker: "a label of ORDER BY SWITCH", workload.FingerprintMarker: "an idempotency_fingerprint"}
+	values := map[string]string{
+		workload.PageTokenMarker:                             "a page_token",
+		workload.MarkerReceipt:                               "a receipt",
+		workload.MarkerEventName:                             "a name of an event",
+		workload.SwitchLabelMarker:                           "a label of ORDER BY SWITCH",
+		workload.FingerprintMarker:                           "an idempotency_fingerprint",
+		workload.StepParamSentinel:                           "a step_params value",
+		strconv.FormatInt(workload.AssertTargetSentinel, 10): "an assert target parameter value",
+	}
 	keep := func(v, what string) {
 		if v != "" {
 			values[v] = what

@@ -15,9 +15,13 @@ func TestAssertJSONRoundTripAndValidation(t *testing.T) {
 		in   Assert
 		want string
 	}{
-		{"matched only", Assert{Matched: opt.Some(CountBound{Op: AssertEq, N: 1})}, `{"matched":{"op":"eq","n":1}}`},
-		{"changed only", Assert{Changed: opt.Some(CountBound{Op: AssertMin, N: 2})}, `{"changed":{"op":"min","n":2}}`},
-		{"both axes", Assert{Matched: opt.Some(CountBound{Op: AssertMax, N: 5}), Changed: opt.Some(CountBound{Op: AssertEq, N: 0})}, `{"matched":{"op":"max","n":5},"changed":{"op":"eq","n":0}}`},
+		{"matched only", Assert{Matched: opt.Some(CountBound{Op: AssertEq, Target: CountTarget{N: 1}})}, `{"matched":{"op":"eq","n":1}}`},
+		{"matched explicit zero", Assert{Matched: opt.Some(CountBound{Op: AssertEq, Target: CountTarget{N: 0}})}, `{"matched":{"op":"eq","n":0}}`},
+		{"changed only", Assert{Changed: opt.Some(CountBound{Op: AssertMin, Target: CountTarget{N: 2}})}, `{"changed":{"op":"min","n":2}}`},
+		{"both axes", Assert{Matched: opt.Some(CountBound{Op: AssertMax, Target: CountTarget{N: 5}}), Changed: opt.Some(CountBound{Op: AssertEq, Target: CountTarget{N: 0}})}, `{"matched":{"op":"max","n":5},"changed":{"op":"eq","n":0}}`},
+		{"param target", Assert{Matched: opt.Some(CountBound{Op: AssertEq, Target: ParamTarget{Name: "p1"}})}, `{"matched":{"op":"eq","param":"p1"}}`},
+		{"param_len target", Assert{Changed: opt.Some(CountBound{Op: AssertMin, Target: ParamLenTarget{Name: "p2"}})}, `{"changed":{"op":"min","param_len":"p2"}}`},
+		{"mixed fixed and dynamic", Assert{Matched: opt.Some(CountBound{Op: AssertEq, Target: ParamLenTarget{Name: "p2"}}), Changed: opt.Some(CountBound{Op: AssertMax, Target: ParamTarget{Name: "p1"}})}, `{"matched":{"op":"eq","param_len":"p2"},"changed":{"op":"max","param":"p1"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -70,6 +74,16 @@ func TestAssertJSONRoundTripAndValidation(t *testing.T) {
 		"null matched with changed": `{"matched":null,"changed":{"op":"eq","n":1}}`,
 		"null op":                   `{"matched":{"op":null,"n":1}}`,
 		"null n":                    `{"matched":{"op":"eq","n":null}}`,
+		"null param":                `{"matched":{"op":"eq","param":null}}`,
+		"null param_len":            `{"matched":{"op":"eq","param_len":null}}`,
+		"empty param":               `{"matched":{"op":"eq","param":""}}`,
+		"empty param_len":           `{"matched":{"op":"eq","param_len":""}}`,
+		"negative n":                `{"matched":{"op":"eq","n":-1}}`,
+		"missing target":            `{"matched":{"op":"eq"}}`,
+		"both n and param":          `{"matched":{"op":"eq","n":1,"param":"p1"}}`,
+		"both param and param_len":  `{"matched":{"op":"eq","param":"p1","param_len":"p2"}}`,
+		"both n and param_len":      `{"matched":{"op":"eq","n":1,"param_len":"p2"}}`,
+		"all three targets":         `{"matched":{"op":"eq","n":1,"param":"p1","param_len":"p2"}}`,
 		"bad op":                    `{"matched":{"op":"gt","n":1}}`,
 		"missing op":                `{"changed":{"n":1}}`,
 		"missing n":                 `{"changed":{"op":"eq"}}`,
@@ -80,6 +94,19 @@ func TestAssertJSONRoundTripAndValidation(t *testing.T) {
 			var got Assert
 			if err := json.Unmarshal([]byte(bad), &got); err == nil {
 				t.Errorf("Unmarshal(%s) succeeded as %+v, want error", bad, got)
+			}
+		})
+	}
+	for name, bad := range map[string]CountBound{
+		"nil target":      {Op: AssertEq},
+		"invalid op":      {Op: "gt", Target: CountTarget{N: 1}},
+		"empty param":     {Op: AssertEq, Target: ParamTarget{}},
+		"empty param_len": {Op: AssertEq, Target: ParamLenTarget{}},
+	} {
+		t.Run("marshal_reject_"+name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := json.Marshal(bad); err == nil {
+				t.Errorf("Marshal(%+v) succeeded, want error", bad)
 			}
 		})
 	}

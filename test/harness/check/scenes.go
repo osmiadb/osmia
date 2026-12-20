@@ -3,6 +3,7 @@ package check
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -961,7 +962,7 @@ func countDynamicScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 			p := stmts[j]
 			if p != nil {
 				switch {
-				case op.Reason == reasons.InvalidRequest.Reason() && stmtHasOptional(p.Statement) && partialOptional(p.Statement, st.Params):
+				case op.Reason == reasons.InvalidRequest.Reason() && stmtHasOptional(p.Statement) && partialOptional(p.Statement, st.Params, st.StepParams):
 					s[SceneOptionalPartialRejected]++
 				case op.Reason == reasons.InvalidValue.Reason() && stmtOrderSwitch(p.Statement) && slices.ContainsFunc(st.Params, func(v history.Value) bool { return v.String != nil && *v.String == workload.SwitchLabelMarker }):
 					s[SceneSwitchLabelRejected]++
@@ -969,7 +970,8 @@ func countDynamicScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 				case stmtOrderSwitch(p.Statement) && st.PageDir == history.PageBackward && st.PageToken != "":
 					s[SceneSwitchBothWays]++
 				case isUpdateSetOptional(p.Statement) && len(st.Params) >= 3 &&
-					st.Params[0].IsOmitted() && st.Params[1].IsOmitted() && st.Params[2].IsOmitted() && len(res[j].Rows) > 0 && res[j].MatchedCount > 0:
+					isTrulyOmitted(st, 0) && isTrulyOmitted(st, 1) && isTrulyOmitted(st, 2) &&
+					len(res[j].Rows) > 0 && res[j].MatchedCount > 0 && res[j].ChangedCount == 0:
 					s[SceneOptionalNoWrite]++
 				case isSelectWithOptional(p.Statement) &&
 					slices.ContainsFunc(st.Params, history.Value.IsOmitted) && slices.ContainsFunc(st.Params, func(v history.Value) bool { return !v.IsOmitted() }):
@@ -1096,10 +1098,31 @@ func stmtOrderSwitch(s syntax.Statement) bool {
 	return false
 }
 
+func isTrulyOmitted(st history.Step, idx int) bool {
+	if idx < 0 || idx >= len(st.Params) || !st.Params[idx].IsOmitted() {
+		return false
+	}
+	if st.StepParams != nil {
+		if _, bound := st.StepParams["p"+strconv.Itoa(idx+1)]; bound {
+			return false
+		}
+	}
+	return true
+}
+
 // partialOptional reports whether the statement stmt has an OPTIONAL part
 // with only some of its control parameters, which the server refuses
-// (sqlmodel.Resolve).
-func partialOptional(stmt syntax.Statement, params []history.Value) bool {
+// (sqlmodel.Resolve). Parameters bound by stepParams are not treated as
+// omitted.
+func partialOptional(stmt syntax.Statement, params []history.Value, stepParams map[string]history.StepRef) bool {
+	if len(stepParams) > 0 {
+		params = slices.Clone(params)
+		for k := range stepParams {
+			if i, ok := sqlmodel.ParamIndex(k, len(params)); ok && params[i].IsOmitted() {
+				params[i] = history.NullValue()
+			}
+		}
+	}
 	_, err := sqlmodel.Resolve(stmt, params)
 	_, refused := errors.AsType[*sqlmodel.Refusal](err)
 	return refused

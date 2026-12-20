@@ -33,7 +33,10 @@ type writeBind struct {
 	// conflict is ON CONFLICT of an INSERT, or nil.
 	conflict *conflictBind
 	// returning is RETURNING as a SELECT of the row of the table, or nil.
+	// deferred marks the RETURNING items whose values are populated at commit
+	// time rather than during statement execution.
 	returning *syntax.Select
+	deferred  []bool
 }
 
 // conflictBind is the binding of ON CONFLICT: the key that its columns
@@ -305,11 +308,48 @@ func (bd *binder) bindEmit(s *syntax.Emit) error {
 		if sb.cols, err = bd.selectColumns(w.returning, sb, event); err != nil {
 			return err
 		}
+		w.deferred = EmitDeferredFlags(s, sb.cols)
 		bd.b.selects[w.returning] = sb
 		bd.b.columns = sb.cols
 	}
 	bd.b.emit = ins
 	return nil
+}
+
+// emitDeferredNames holds the system column names of an EMIT whose values are
+// populated at commit time rather than during statement execution.
+var emitDeferredNames = map[string]bool{
+	"_seq":        true,
+	"_emitted_at": true,
+	"_visible_at": true,
+	"_caused_by":  true,
+}
+
+// EmitDeferredFlags reports, for each column of cols produced by s.Returning,
+// whether the column depends on a commit-time deferred event column.
+func EmitDeferredFlags(s *syntax.Emit, cols []catalog.Column) []bool {
+	if s == nil || len(s.Returning) == 0 || len(cols) == 0 {
+		return nil
+	}
+	hasStar := slices.ContainsFunc(s.Returning, func(it *syntax.SelectItem) bool { return it.Star })
+	out := make([]bool, len(cols))
+	if hasStar || len(s.Returning) != len(cols) {
+		for i, col := range cols {
+			out[i] = emitDeferredNames[col.Name]
+		}
+		return out
+	}
+	for i, it := range s.Returning {
+		deferred := false
+		_ = WalkExpr(it.Expr, func(x syntax.Expr) error {
+			if ref, ok := x.(*syntax.ColumnRef); ok && len(ref.Parts) > 0 && emitDeferredNames[ref.Parts[len(ref.Parts)-1].Name] {
+				deferred = true
+			}
+			return nil
+		})
+		out[i] = deferred
+	}
+	return out
 }
 
 // emitInsert returns the INSERT that gives the rows of the EMIT s: of each

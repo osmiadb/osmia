@@ -24,7 +24,7 @@ func TestTransactionOutcomeFollowsWhatTheClientSent(t *testing.T) {
 		{"a cut after CommitTx", txRun{finish: history.FinishCommit, cut: true, err: errClientCut}, history.Unknown},
 		{"an error of the connection after CommitTx", txRun{finish: history.FinishCommit, err: transport}, history.Unknown},
 	} {
-		got, _, _, err := transactionOutcome(tc.run, false)
+		got, _, _, err := transactionOutcome(tc.run, false, false)
 		if err != nil || got != tc.want {
 			t.Errorf("%s: transactionOutcome = %s, %v, want %s", tc.name, got, err, tc.want)
 		}

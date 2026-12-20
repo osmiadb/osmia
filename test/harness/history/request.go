@@ -579,21 +579,272 @@ const (
 )
 
 // Step is one statement of a request, with its parameters, its optional
-// pagination, and its optional assert.
+// step_params bindings, its optional pagination, and its optional assert.
 type Step struct {
-	SQL       string          `json:"sql"`
-	Params    []Value         `json:"params,omitempty"`
-	PageSize  uint32          `json:"page_size,omitzero"`
-	PageToken string          `json:"page_token,omitempty"`
-	PageDir   string          `json:"page_dir,omitempty"`
-	Assert    opt.Val[Assert] `json:"assert,omitzero"`
+	SQL        string             `json:"sql"`
+	Params     []Value            `json:"params,omitempty"`
+	StepParams map[string]StepRef `json:"step_params,omitempty"`
+	PageSize   uint32             `json:"page_size,omitzero"`
+	PageToken  string             `json:"page_token,omitempty"`
+	PageDir    string             `json:"page_dir,omitempty"`
+	Assert     opt.Val[Assert]    `json:"assert,omitzero"`
 }
 
-// CountBound is a constant condition on one count axis of a statement: actual
-// equals N, is at least N, or is at most N, as Op says.
+// StepRef binds one parameter of a step to a column or column tuple produced
+// by an earlier step in the same execution scope.
+type StepRef struct {
+	Step       uint32
+	Projection StepProjection
+}
+
+// StepProjection is the sealed set of projections for a StepRef: SingleColumn
+// or RowSetColumns.
+type StepProjection interface {
+	accept(stepProjectionVisitor)
+}
+
+// StepProjectionCases holds one function for each StepProjection variant.
+//
+//exhaustruct:enforce
+type StepProjectionCases[R any] struct {
+	SingleColumn  func(SingleColumn) R
+	RowSetColumns func(RowSetColumns) R
+}
+
+type stepProjectionVisitor interface {
+	singleColumn(SingleColumn)
+	rowSetColumns(RowSetColumns)
+}
+
+type stepProjectionMatcher[R any] struct {
+	cases StepProjectionCases[R]
+	out   R
+}
+
+func (m *stepProjectionMatcher[R]) singleColumn(p SingleColumn) { m.out = m.cases.SingleColumn(p) }
+func (m *stepProjectionMatcher[R]) rowSetColumns(p RowSetColumns) {
+	p.Names = slices.Clone(p.Names)
+	m.out = m.cases.RowSetColumns(p)
+}
+
+// SingleColumn binds one column from an earlier step that must return 1 row.
+type SingleColumn struct {
+	Name string
+}
+
+func (p SingleColumn) accept(v stepProjectionVisitor) { v.singleColumn(p) }
+
+// RowSetColumns binds one or more distinct columns across all 0..N rows of an
+// earlier step as an Array.
+type RowSetColumns struct {
+	Names []string
+}
+
+func (p RowSetColumns) accept(v stepProjectionVisitor) { v.rowSetColumns(p) }
+
+// SingleColumnRef returns a StepRef binding a single column from step.
+func SingleColumnRef(step uint32, name string) StepRef {
+	return StepRef{Step: step, Projection: SingleColumn{Name: name}}
+}
+
+// RowSetColumnsRef returns a StepRef binding one or more columns from step.
+func RowSetColumnsRef(step uint32, names ...string) StepRef {
+	return StepRef{Step: step, Projection: RowSetColumns{Names: slices.Clone(names)}}
+}
+
+// Match runs the handler in c matching r.Projection, passing a copy of
+// RowSetColumns.Names so callers cannot mutate r.
+func (r StepRef) Match[R any](c StepProjectionCases[R]) R {
+	m := &stepProjectionMatcher[R]{cases: c}
+	r.Projection.accept(m)
+	return m.out
+}
+
+func validateColumnNames(names []string) error {
+	if len(names) == 0 {
+		return errors.New("step_ref columns must not be empty")
+	}
+	seen := make(map[string]struct{}, len(names))
+	for i, name := range names {
+		if name == "" {
+			return fmt.Errorf("step_ref columns has an empty name at position %d", i+1)
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("step_ref columns repeats column name %q", name)
+		}
+		seen[name] = struct{}{}
+	}
+	return nil
+}
+
+// MarshalJSON validates r and encodes it as {"step":..., "column":...} or
+// {"step":..., "columns":[...]}.
+func (r StepRef) MarshalJSON() ([]byte, error) {
+	if r.Projection == nil {
+		return nil, errors.New("step_ref has no projection")
+	}
+	return r.Match(StepProjectionCases[func() ([]byte, error)]{
+		SingleColumn: func(p SingleColumn) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				if p.Name == "" {
+					return nil, errors.New("step_ref column must not be empty")
+				}
+				return json.Marshal(struct {
+					Step   uint32 `json:"step"`
+					Column string `json:"column"`
+				}{Step: r.Step, Column: p.Name})
+			}
+		},
+		RowSetColumns: func(p RowSetColumns) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				if err := validateColumnNames(p.Names); err != nil {
+					return nil, err
+				}
+				return json.Marshal(struct {
+					Step    uint32   `json:"step"`
+					Columns []string `json:"columns"`
+				}{Step: r.Step, Columns: p.Names})
+			}
+		},
+	})()
+}
+
+// UnmarshalJSON decodes a StepRef object, rejecting unknown fields, missing or
+// null step, null/empty/duplicate projection fields, and objects with both or
+// neither of column and columns.
+func (r *StepRef) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("step_ref cannot be null")
+	}
+	var raw map[string]jsontext.Value
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var (
+		step    *uint32
+		hasCol  bool
+		hasCols bool
+		col     string
+		cols    []string
+	)
+	for k, v := range raw {
+		isNull := bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+		switch k {
+		case "step":
+			if isNull {
+				return errors.New("step_ref step cannot be null")
+			}
+			var n uint32
+			if err := json.Unmarshal(v, &n); err != nil {
+				return err
+			}
+			step = &n
+		case "column":
+			if isNull {
+				return errors.New("step_ref column cannot be null")
+			}
+			hasCol = true
+			if err := json.Unmarshal(v, &col); err != nil {
+				return err
+			}
+		case "columns":
+			if isNull {
+				return errors.New("step_ref columns cannot be null")
+			}
+			hasCols = true
+			if err := json.Unmarshal(v, &cols); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("step_ref has unknown field %q", k)
+		}
+	}
+	if step == nil {
+		return errors.New("step_ref is missing step")
+	}
+	switch {
+	case hasCol && hasCols:
+		return errors.New("step_ref cannot have both column and columns")
+	case !hasCol && !hasCols:
+		return errors.New("step_ref must have either column or columns")
+	case hasCol:
+		if col == "" {
+			return errors.New("step_ref column must not be empty")
+		}
+		*r = SingleColumnRef(*step, col)
+		return nil
+	default:
+		if err := validateColumnNames(cols); err != nil {
+			return err
+		}
+		*r = RowSetColumnsRef(*step, cols...)
+		return nil
+	}
+}
+
+// BoundTarget is the sealed set of target shapes for a CountBound:
+// CountTarget, ParamTarget, or ParamLenTarget.
+type BoundTarget interface {
+	accept(boundTargetVisitor)
+}
+
+// BoundTargetCases holds one function for each BoundTarget variant.
+//
+//exhaustruct:enforce
+type BoundTargetCases[R any] struct {
+	Count    func(CountTarget) R
+	Param    func(ParamTarget) R
+	ParamLen func(ParamLenTarget) R
+}
+
+type boundTargetVisitor interface {
+	count(CountTarget)
+	param(ParamTarget)
+	paramLen(ParamLenTarget)
+}
+
+type boundTargetMatcher[R any] struct {
+	cases BoundTargetCases[R]
+	out   R
+}
+
+func (m *boundTargetMatcher[R]) count(t CountTarget)       { m.out = m.cases.Count(t) }
+func (m *boundTargetMatcher[R]) param(t ParamTarget)       { m.out = m.cases.Param(t) }
+func (m *boundTargetMatcher[R]) paramLen(t ParamLenTarget) { m.out = m.cases.ParamLen(t) }
+
+// CountTarget is a fixed non-negative count target.
+type CountTarget struct {
+	N uint64
+}
+
+func (t CountTarget) accept(v boundTargetVisitor) { v.count(t) }
+
+// ParamTarget resolves its target from a non-negative INT64 or UINT64 parameter.
+type ParamTarget struct {
+	Name string
+}
+
+func (t ParamTarget) accept(v boundTargetVisitor) { v.param(t) }
+
+// ParamLenTarget resolves its target from the length of an Array or Map parameter.
+type ParamLenTarget struct {
+	Name string
+}
+
+func (t ParamLenTarget) accept(v boundTargetVisitor) { v.paramLen(t) }
+
+// CountBound is a condition on one count axis of a statement comparing the
+// actual count against Target with Op.
 type CountBound struct {
-	Op string `json:"op"`
-	N  uint64 `json:"n"`
+	Op     string
+	Target BoundTarget
+}
+
+// Match runs the handler in c matching b.Target.
+func (b CountBound) Match[R any](c BoundTargetCases[R]) R {
+	m := &boundTargetMatcher[R]{cases: c}
+	b.Target.accept(m)
+	return m.out
 }
 
 // Assert is the assert of a statement on matched_count and/or changed_count.
@@ -614,29 +865,144 @@ func validBoundOp(op string) bool {
 	return op == AssertEq || op == AssertMin || op == AssertMax
 }
 
-// Holds reports whether count passes b.
-func (b CountBound) Holds(count uint64) bool {
-	switch b.Op {
+// BoundHolds reports whether actual satisfies target under op.
+func BoundHolds(op string, actual, target uint64) bool {
+	switch op {
 	case AssertEq:
-		return count == b.N
+		return actual == target
 	case AssertMin:
-		return count >= b.N
+		return actual >= target
 	case AssertMax:
-		return count <= b.N
+		return actual <= target
 	}
 	return false
 }
 
-// MarshalJSON validates a and encodes its fixed axes.
+// MarshalJSON validates b and encodes it with its single target field (n,
+// param, or param_len).
+func (b CountBound) MarshalJSON() ([]byte, error) {
+	if !validBoundOp(b.Op) {
+		return nil, fmt.Errorf("count_bound has invalid op %q", b.Op)
+	}
+	if b.Target == nil {
+		return nil, errors.New("count_bound has no target")
+	}
+	return b.Match(BoundTargetCases[func() ([]byte, error)]{
+		Count: func(t CountTarget) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(struct {
+					Op string `json:"op"`
+					N  uint64 `json:"n"`
+				}{Op: b.Op, N: t.N})
+			}
+		},
+		Param: func(t ParamTarget) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				if t.Name == "" {
+					return nil, errors.New("count_bound param must not be empty")
+				}
+				return json.Marshal(struct {
+					Op    string `json:"op"`
+					Param string `json:"param"`
+				}{Op: b.Op, Param: t.Name})
+			}
+		},
+		ParamLen: func(t ParamLenTarget) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				if t.Name == "" {
+					return nil, errors.New("count_bound param_len must not be empty")
+				}
+				return json.Marshal(struct {
+					Op       string `json:"op"`
+					ParamLen string `json:"param_len"`
+				}{Op: b.Op, ParamLen: t.Name})
+			}
+		},
+	})()
+}
+
+// UnmarshalJSON decodes a CountBound object, rejecting unknown fields, missing
+// or invalid op, null target values, empty parameter names, and missing or
+// multiple targets.
+func (b *CountBound) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("count_bound cannot be null")
+	}
+	var raw map[string]jsontext.Value
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var (
+		op          string
+		hasOp       bool
+		targetCount int
+		target      BoundTarget
+	)
+	for k, v := range raw {
+		isNull := bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+		switch k {
+		case "op":
+			if isNull {
+				return errors.New("count_bound op cannot be null")
+			}
+			hasOp = true
+			if err := json.Unmarshal(v, &op); err != nil {
+				return err
+			}
+		case "n":
+			if isNull {
+				return errors.New("count_bound n cannot be null")
+			}
+			var n uint64
+			if err := json.Unmarshal(v, &n); err != nil {
+				return err
+			}
+			targetCount++
+			target = CountTarget{N: n}
+		case "param":
+			if isNull {
+				return errors.New("count_bound param cannot be null")
+			}
+			var name string
+			if err := json.Unmarshal(v, &name); err != nil {
+				return err
+			}
+			if name == "" {
+				return errors.New("count_bound param must not be empty")
+			}
+			targetCount++
+			target = ParamTarget{Name: name}
+		case "param_len":
+			if isNull {
+				return errors.New("count_bound param_len cannot be null")
+			}
+			var name string
+			if err := json.Unmarshal(v, &name); err != nil {
+				return err
+			}
+			if name == "" {
+				return errors.New("count_bound param_len must not be empty")
+			}
+			targetCount++
+			target = ParamLenTarget{Name: name}
+		default:
+			return fmt.Errorf("count_bound has unknown field %q", k)
+		}
+	}
+	if !hasOp || !validBoundOp(op) {
+		return fmt.Errorf("count_bound has invalid op %q", op)
+	}
+	if targetCount != 1 {
+		return fmt.Errorf("count_bound must have exactly 1 of n, param, and param_len, got %d", targetCount)
+	}
+	*b = CountBound{Op: op, Target: target}
+	return nil
+}
+
+// MarshalJSON validates a and encodes its axes.
 func (a Assert) MarshalJSON() ([]byte, error) {
 	if !a.Matched.IsSome() && !a.Changed.IsSome() {
 		return nil, errors.New("assert has neither matched nor changed")
-	}
-	if m, ok := a.Matched.Get(); ok && !validBoundOp(m.Op) {
-		return nil, fmt.Errorf("assert matched has invalid op %q", m.Op)
-	}
-	if ch, ok := a.Changed.Get(); ok && !validBoundOp(ch.Op) {
-		return nil, fmt.Errorf("assert changed has invalid op %q", ch.Op)
 	}
 	type assertWire struct {
 		Matched opt.Val[CountBound] `json:"matched,omitzero"`
@@ -645,8 +1011,8 @@ func (a Assert) MarshalJSON() ([]byte, error) {
 	return json.Marshal(assertWire(a))
 }
 
-// UnmarshalJSON decodes a fixed-axis Assert object, rejecting unknown fields,
-// missing axes, missing op/n, null bounds, and invalid op values.
+// UnmarshalJSON decodes an Assert object, rejecting unknown fields, missing
+// axes, null bounds, and invalid CountBound values.
 func (a *Assert) UnmarshalJSON(data []byte) error {
 	var raw map[string]jsontext.Value
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -655,25 +1021,15 @@ func (a *Assert) UnmarshalJSON(data []byte) error {
 	if len(raw) == 0 {
 		return errors.New("assert has neither matched nor changed")
 	}
-	type countBoundWire struct {
-		Op string  `json:"op"`
-		N  *uint64 `json:"n"`
-	}
 	decode := func(axis string, val jsontext.Value) (CountBound, error) {
 		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
 			return CountBound{}, fmt.Errorf("assert %s cannot be null", axis)
 		}
-		var b countBoundWire
-		if err := json.Unmarshal(val, &b, json.RejectUnknownMembers(true)); err != nil {
-			return CountBound{}, err
+		var b CountBound
+		if err := json.Unmarshal(val, &b); err != nil {
+			return CountBound{}, fmt.Errorf("assert %s: %w", axis, err)
 		}
-		if !validBoundOp(b.Op) {
-			return CountBound{}, fmt.Errorf("assert %s has invalid op %q", axis, b.Op)
-		}
-		if b.N == nil {
-			return CountBound{}, fmt.Errorf("assert %s is missing n", axis)
-		}
-		return CountBound{Op: b.Op, N: *b.N}, nil
+		return b, nil
 	}
 	var out Assert
 	for k, v := range raw {
@@ -698,14 +1054,34 @@ func (a *Assert) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// MatchedBound returns an Assert constraining only matched_count.
+// MatchedBound returns an Assert constraining only matched_count to constant n.
 func MatchedBound(op string, n uint64) opt.Val[Assert] {
-	return opt.Some(Assert{Matched: opt.Some(CountBound{Op: op, N: n})})
+	return opt.Some(Assert{Matched: opt.Some(CountBound{Op: op, Target: CountTarget{N: n}})})
 }
 
-// ChangedBound returns an Assert constraining only changed_count.
+// ChangedBound returns an Assert constraining only changed_count to constant n.
 func ChangedBound(op string, n uint64) opt.Val[Assert] {
-	return opt.Some(Assert{Changed: opt.Some(CountBound{Op: op, N: n})})
+	return opt.Some(Assert{Changed: opt.Some(CountBound{Op: op, Target: CountTarget{N: n}})})
+}
+
+// MatchedParamBound returns an Assert constraining matched_count to $<name>.
+func MatchedParamBound(op, name string) opt.Val[Assert] {
+	return opt.Some(Assert{Matched: opt.Some(CountBound{Op: op, Target: ParamTarget{Name: name}})})
+}
+
+// ChangedParamBound returns an Assert constraining changed_count to $<name>.
+func ChangedParamBound(op, name string) opt.Val[Assert] {
+	return opt.Some(Assert{Changed: opt.Some(CountBound{Op: op, Target: ParamTarget{Name: name}})})
+}
+
+// MatchedParamLenBound returns an Assert constraining matched_count to len($<name>).
+func MatchedParamLenBound(op, name string) opt.Val[Assert] {
+	return opt.Some(Assert{Matched: opt.Some(CountBound{Op: op, Target: ParamLenTarget{Name: name}})})
+}
+
+// ChangedParamLenBound returns an Assert constraining changed_count to len($<name>).
+func ChangedParamLenBound(op, name string) opt.Val[Assert] {
+	return opt.Some(Assert{Changed: opt.Some(CountBound{Op: op, Target: ParamLenTarget{Name: name}})})
 }
 
 // Response is the answer of a server to a request that succeeded, or the

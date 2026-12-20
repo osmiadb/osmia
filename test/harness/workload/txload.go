@@ -225,9 +225,13 @@ type TxOp struct {
 	// expects INVALID_REQUEST. refusal says that the request breaks a rule
 	// that refuses it with INVALID_REQUEST before it runs, whose answer
 	// the checks judge (staticRefusal), so that its client records a
-	// success as it records any other.
-	Probe   bool
-	Refusal bool
+	// success as it records any other. stepRefusal says that the request
+	// exercises intentional step_params or dynamic CountBound refusal
+	// semantics (INVALID_STATE, INVALID_REQUEST, TYPE_MISMATCH,
+	// INVALID_VALUE, or ASSERTION_FAILED).
+	Probe       bool
+	Refusal     bool
+	StepRefusal bool
 	// pageProbe says that the request is an intentional invalid/mismatched
 	// page_token test that expects INVALID_VALUE.
 	PageProbe bool
@@ -1169,6 +1173,44 @@ func (p *Planner) DynamicOp(rng *rand.Rand) TxOp {
 			return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
 		}
 		return p.SendMode(rng, TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)})
+	case k < 50:
+		// Same-value UPDATE witness exercising physical no-op elision and
+		// 2-axis counts (matched_count > changed_count) across faults.
+		name := p.TableFor(rng, tn)
+		st := history.Step{
+			SQL:    "UPDATE " + name + " SET n = n, w = w WHERE k = $p1 RETURNING k, w, b, n",
+			Params: []history.Value{p.HotKey(rng)},
+		}
+		if rng.IntN(2) == 0 {
+			st.Assert = history.ChangedBound(history.AssertEq, 0)
+		}
+		return p.SendMode(rng, TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{st})})
+	case k < 62:
+		// Lean step_params + dynamic CountBound witness reusing existing tables.
+		name := p.TableFor(rng, tn)
+		if rng.IntN(2) == 0 {
+			steps := p.MarkedIn(tn, []history.Step{
+				{SQL: "SELECT k, w, n FROM " + name + " WHERE k = $p1", Params: []history.Value{p.HotKey(rng)}},
+				{
+					SQL:        "UPDATE " + name + " SET w = $p1 WHERE k = $p2 RETURNING k, w, n",
+					Params:     []history.Value{p.Writer(), history.OmittedValue()},
+					StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")},
+					Assert:     history.MatchedBound(history.AssertEq, 1),
+				},
+			})
+			return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps, StepRefusal: true}
+		}
+		lo, hi := p.keyRange(rng)
+		steps := p.MarkedIn(tn, []history.Step{
+			{SQL: "SELECT k FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []history.Value{lo, hi}},
+			{
+				SQL:        "UPDATE " + name + " SET w = $p1 WHERE has($p2, k) RETURNING k, w, n",
+				Params:     []history.Value{p.Writer(), history.OmittedValue()},
+				StepParams: map[string]history.StepRef{"p2": history.RowSetColumnsRef(0, "k")},
+				Assert:     history.MatchedParamLenBound(history.AssertEq, "p2"),
+			},
+		})
+		return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps, StepRefusal: true}
 	case k < 93:
 		name := p.TableFor(rng, tn)
 		var steps []history.Step

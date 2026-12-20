@@ -135,7 +135,7 @@ func TestDiffSerialTakesAPageThatStoppedAtTheLimitOfItsScan(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			steps := []history.Step{tc.step}
-			d := diffSerial(&history.Response{Results: []history.StepResult{tc.run}}, &history.Response{Results: []history.StepResult{tc.ser}}, steps)
+			d := diffSerial(&history.Response{Results: []history.StepResult{tc.run}}, &history.Response{Results: []history.StepResult{tc.ser}}, &history.Request{Body: history.ExecuteTxRequest{Steps: steps}})
 			if tc.violation == "" && d != "" {
 				t.Errorf("diffSerial = %q, want the same results", d)
 			}

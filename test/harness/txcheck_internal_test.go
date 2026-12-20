@@ -164,6 +164,12 @@ func scriptRun(t *testing.T) ([]history.Op, []history.Commit) {
 // operation ends with its outcome in want.
 func runScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) ([]history.Op, []history.Commit, history.Model) {
 	t.Helper()
+	ops, commits, layers, _ := runScriptWithLogs(t, reqs, want)
+	return ops, commits, layers
+}
+
+func runScriptWithLogs(t *testing.T, reqs []workload.TxOp, want []history.Outcome) ([]history.Op, []history.Commit, history.Model, []check.LogLine) {
+	t.Helper()
 	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
@@ -202,7 +208,7 @@ func runScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) ([]hi
 	if len(mergeVs) > 0 {
 		t.Fatalf("mergeShardLayers: %v", mergeVs)
 	}
-	return ops, globalCommits, layers
+	return ops, globalCommits, layers, stop.Lines
 }
 
 // commitOf returns the index in commits of the commit whose entry inserts
@@ -1626,4 +1632,168 @@ func rowKeyIn(t *testing.T, commits []history.Commit, name string, row ...histor
 		t.Fatal(err)
 	}
 	return key
+}
+
+// TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata runs end-to-end server
+// checks covering ExecuteTx and CommitTx.steps StepParams, dynamic CountBound,
+// non-eager ORDER BY SWITCH / OPTIONAL handling, same-value UPDATE/DO UPDATE
+// no-op elision, ErrorInfo metadata verification with copied-history tampering
+// (deleted, swapped, misindexed, extra), rollback/no-marker on failure, and
+// EL-1 sentinel non-leakage.
+func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
+	om := history.OmittedValue()
+	setup := []workload.TxOp{
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: workload.CreateTenantType},
+			{SQL: workload.CreateMarkerTable},
+			{SQL: workload.CreateTenantMarkerTable},
+			{SQL: workload.CreateData("t0", false)},
+			{SQL: "CREATE TABLE " + workload.NpTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (c))"},
+		}, Key: workload.DDLMarkerKey(1)},
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8)", Params: []history.Value{
+				history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(10),
+				history.Int64Value(2), history.StringValue("b"), history.NullValue(), history.Int64Value(20),
+			}},
+			{SQL: "INSERT INTO " + workload.NpTable + " (id, u, c, w) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{
+				history.Int64Value(1), history.NullValue(), history.Int64Value(7), history.StringValue("keep"),
+			}},
+			workload.MarkerStep(2),
+		}},
+		// Op 2: same-value UPDATE no-op (matched=1, changed=0) + same-value DO UPDATE no-op (matched=1, changed=0).
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "UPDATE t0 SET n = n, w = w WHERE k = $p1 RETURNING k, w, b, n", Params: []history.Value{history.Int64Value(1)}, Assert: opt.Some(history.Assert{
+				Matched: opt.Some(history.CountBound{Op: history.AssertEq, Target: history.CountTarget{N: 1}}),
+				Changed: opt.Some(history.CountBound{Op: history.AssertEq, Target: history.CountTarget{N: 0}}),
+			})},
+			{SQL: "INSERT INTO " + workload.NpTable + " (id, u, c, w) VALUES ($p1, $p2, $p3, $p4) ON CONFLICT (id) DO UPDATE SET c = " + workload.NpTable + ".c, w = " + workload.NpTable + ".w RETURNING id, c", Params: []history.Value{
+				history.Int64Value(1), history.NullValue(), history.Int64Value(99), history.StringValue("diff"),
+			}, Assert: opt.Some(history.Assert{
+				Matched: opt.Some(history.CountBound{Op: history.AssertEq, Target: history.CountTarget{N: 1}}),
+				Changed: opt.Some(history.CountBound{Op: history.AssertEq, Target: history.CountTarget{N: 0}}),
+			})},
+			workload.MarkerStep(3),
+		}},
+		// Op 3: ExecuteTx StepParams single-column + row-set param_len + ORDER BY SWITCH with DEFAULT (must NOT eagerly drop).
+		{Method: history.MethodExecuteTx, Steps: []history.Step{
+			{SQL: "SELECT k, w FROM t0 WHERE k = $p1", Params: []history.Value{history.Int64Value(1)}},
+			{SQL: "UPDATE t0 SET w = $p1 WHERE k = $p2 RETURNING k, w", Params: []history.Value{history.StringValue("u1"), om}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}, Assert: history.MatchedBound(history.AssertEq, 1)},
+			{SQL: "SELECT k FROM t0 WHERE k >= $p1 AND k < $p2 ORDER BY k", Params: []history.Value{history.Int64Value(1), history.Int64Value(3)}},
+			{SQL: "UPDATE t0 SET n = n WHERE has($p1, k)", Params: []history.Value{om}, StepParams: map[string]history.StepRef{"p1": history.RowSetColumnsRef(2, "k")}, Assert: opt.Some(history.Assert{
+				Matched: opt.Some(history.CountBound{Op: history.AssertEq, Target: history.ParamLenTarget{Name: "p1"}}),
+				Changed: opt.Some(history.CountBound{Op: history.AssertEq, Target: history.CountTarget{N: 0}}),
+			})},
+			{SQL: "SELECT k FROM t0 WHERE k = $p1", Params: []history.Value{history.Int64Value(999)}},
+			{SQL: "UPDATE t0 SET n = n WHERE has($p1, k)", Params: []history.Value{om}, StepParams: map[string]history.StepRef{"p1": history.RowSetColumnsRef(4, "k")}, Assert: history.MatchedParamLenBound(history.AssertEq, "p1")},
+			workload.MarkerStep(4),
+		}},
+		// Op 4: ExecuteTx ASSERTION_FAILED with sentinel target (verifies ErrorInfo metadata + EL-1 + no marker).
+		{Method: history.MethodExecuteTx, StepRefusal: true, Steps: []history.Step{
+			{SQL: "SELECT k FROM t0 WHERE k = $p1", Params: []history.Value{history.Int64Value(1)}},
+			{SQL: "UPDATE t0 SET n = n WHERE k >= $p1", Params: []history.Value{history.Int64Value(workload.AssertTargetSentinel)}, Assert: history.MatchedParamBound(history.AssertEq, "p1")},
+			workload.MarkerStep(5),
+		}},
+		// Op 5: ExecuteTx INVALID_STATE (single-column bound from 0-row result) with sentinel cell value.
+		{Method: history.MethodExecuteTx, StepRefusal: true, Steps: []history.Step{
+			{SQL: "SELECT k, w FROM t0 WHERE w = $p1", Params: []history.Value{history.StringValue(workload.StepParamSentinel)}},
+			{SQL: "UPDATE t0 SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("x"), om}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}},
+			workload.MarkerStep(6),
+		}},
+		// Op 6: Interactive Transaction CommitTx.steps with prelude step + StepParams + ASSERTION_FAILED (matched=2, changed=1, relative stepIndex=1).
+		{Method: history.MethodTransaction, CommitSteps: 2, CommitOnly: true, StepRefusal: true, Steps: []history.Step{
+			{SQL: "SELECT k FROM t0 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
+			{SQL: "SELECT k FROM t0 WHERE k = $p1", Params: []history.Value{history.Int64Value(1)}},
+			{SQL: "UPDATE t0 SET w = $p1 WHERE k >= $p2", Params: []history.Value{history.StringValue("u1"), om}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}, Assert: history.MatchedBound(history.AssertMax, 0)},
+		}},
+		// Op 7: read_only ExecuteTx with ORDER BY SWITCH DEFAULT bound by StepParams (non-eager replay must pick 'desc', not 'asc').
+		{Method: history.MethodExecuteTx, ReadOnly: true, Steps: []history.Step{
+			{SQL: "SELECT 'desc' AS dir"},
+			{SQL: "SELECT k, w FROM t0 ORDER BY SWITCH $p1 DEFAULT 'asc' WHEN 'asc' THEN k ASC WHEN 'desc' THEN k DESC END", Params: []history.Value{om}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "dir")}},
+		}},
+		// Op 8: Interactive Transaction execute step failing ASSERTION_FAILED (stepIndex must be absent on execute, counts preserved).
+		{Method: history.MethodTransaction, StepRefusal: true, Steps: []history.Step{
+			{SQL: "UPDATE t0 SET n = n WHERE k = $p1", Params: []history.Value{history.Int64Value(999)}, Assert: history.MatchedBound(history.AssertEq, 1)},
+		}},
+		// Op 9: ExecuteTx INVALID_STATE (single-column bound from 2-row result genuinely projecting StepParamSentinel as a cell value).
+		{Method: history.MethodExecuteTx, StepRefusal: true, Steps: []history.Step{
+			{SQL: "SELECT k, CAST($p1 AS STRING) AS s FROM t0", Params: []history.Value{history.StringValue(workload.StepParamSentinel)}},
+			{SQL: "UPDATE t0 SET w = $p1 WHERE k = 1", Params: []history.Value{om}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "s")}},
+			workload.MarkerStep(7),
+		}},
+	}
+	want := []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.Fail, history.Fail, history.Fail, history.OK, history.Fail, history.Fail}
+	ops, commits, _, lines := runScriptWithLogs(t, setup, want)
+	if len(lines) == 0 {
+		t.Fatal("expected captured server log lines, got none")
+	}
+	if ops[4].Reason != reasons.AssertionFailed.Reason() || ops[4].ErrorMatchedCount != opt.Some[uint64](0) || ops[4].ErrorChangedCount != opt.Some[uint64](0) || ops[4].ErrorStepIndex != opt.Some[uint32](1) {
+		t.Fatalf("op 4 = (reason=%q m=%v c=%v s=%v), want ASSERTION_FAILED (0, 0, 1)", ops[4].Reason, ops[4].ErrorMatchedCount, ops[4].ErrorChangedCount, ops[4].ErrorStepIndex)
+	}
+	if ops[5].Reason != reasons.InvalidState.Reason() || ops[5].ErrorStepIndex != opt.Some[uint32](1) || ops[5].ErrorMatchedCount.IsSome() || ops[5].ErrorChangedCount.IsSome() {
+		t.Fatalf("op 5 = (reason=%q m=%v c=%v s=%v), want INVALID_STATE (None, None, 1)", ops[5].Reason, ops[5].ErrorMatchedCount, ops[5].ErrorChangedCount, ops[5].ErrorStepIndex)
+	}
+	if ops[6].Reason != reasons.AssertionFailed.Reason() || ops[6].ErrorMatchedCount != opt.Some[uint64](2) || ops[6].ErrorChangedCount != opt.Some[uint64](1) || ops[6].ErrorStepIndex != opt.Some[uint32](1) {
+		t.Fatalf("op 6 = (reason=%q m=%v c=%v s=%v), want ASSERTION_FAILED (2, 1, 1)", ops[6].Reason, ops[6].ErrorMatchedCount, ops[6].ErrorChangedCount, ops[6].ErrorStepIndex)
+	}
+	if rows := ops[7].Response.Results[1].Rows; len(rows) != 2 || *rows[0][0].Int64 != 2 || *rows[1][0].Int64 != 1 {
+		t.Fatalf("op 7 ORDER BY SWITCH rows = %+v, want [2, 1]", rows)
+	}
+	if ops[8].Reason != reasons.AssertionFailed.Reason() || ops[8].ErrorMatchedCount != opt.Some[uint64](0) || ops[8].ErrorChangedCount != opt.Some[uint64](0) || ops[8].ErrorStepIndex.IsSome() {
+		t.Fatalf("op 8 = (reason=%q m=%v c=%v s=%v), want ASSERTION_FAILED (0, 0, None)", ops[8].Reason, ops[8].ErrorMatchedCount, ops[8].ErrorChangedCount, ops[8].ErrorStepIndex)
+	}
+	if ops[9].Reason != reasons.InvalidState.Reason() || ops[9].ErrorStepIndex != opt.Some[uint32](1) || ops[9].ErrorMatchedCount.IsSome() || ops[9].ErrorChangedCount.IsSome() {
+		t.Fatalf("op 9 = (reason=%q m=%v c=%v s=%v), want INVALID_STATE (None, None, 1)", ops[9].Reason, ops[9].ErrorMatchedCount, ops[9].ErrorChangedCount, ops[9].ErrorStepIndex)
+	}
+	vs, err := check.CheckTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Fatalf("CheckTransactions reported %v, want none", vs)
+	}
+	if lvs := check.CheckOutputLeaks(ops, nil, lines); len(lvs) > 0 {
+		t.Fatalf("CheckOutputLeaks reported %v, want none", lvs)
+	}
+	// Copied-history tampering checks: deleted, swapped, misindexed, and extra metadata fields.
+	tamper := func(idx int, fn func(*history.Op)) []history.Op {
+		out := slices.Clone(ops)
+		cp := out[idx]
+		fn(&cp)
+		out[idx] = cp
+		return out
+	}
+	t.Run("deleted_matched_count", func(t *testing.T) {
+		checkReports(t, tamper(6, func(op *history.Op) { op.ErrorMatchedCount = opt.None[uint64]() }), commits, "TX-3", "matchedCount=")
+	})
+	t.Run("swapped_counts", func(t *testing.T) {
+		checkReports(t, tamper(6, func(op *history.Op) {
+			op.ErrorMatchedCount, op.ErrorChangedCount = op.ErrorChangedCount, op.ErrorMatchedCount
+		}), commits, "TX-3", "matchedCount=")
+	})
+	t.Run("misindexed_step_index", func(t *testing.T) {
+		checkReports(t, tamper(6, func(op *history.Op) { op.ErrorStepIndex = opt.Some[uint32](2) }), commits, "TX-3", "stepIndex=")
+	})
+	t.Run("extra_count_on_invalid_state", func(t *testing.T) {
+		checkReports(t, tamper(5, func(op *history.Op) { op.ErrorMatchedCount = opt.Some[uint64](0) }), commits, "TX-3", "matchedCount=")
+	})
+	t.Run("reversed_order_by_switch_step_param", func(t *testing.T) {
+		checkReports(t, tamper(7, func(op *history.Op) {
+			resp := *op.Response
+			resp.Results = slices.Clone(resp.Results)
+			res := resp.Results[1]
+			res.Rows = slices.Clone(res.Rows)
+			slices.Reverse(res.Rows)
+			resp.Results[1] = res
+			op.Response = &resp
+		}), commits, "TX-3", "out of the order")
+	})
+	t.Run("leaked_sentinel_in_log_line", func(t *testing.T) {
+		leaked := append(slices.Clone(lines), check.LogLine{Level: "info", Event: "test", Text: workload.StepParamSentinel})
+		lvs := check.CheckOutputLeaks(ops, nil, leaked)
+		if !slices.ContainsFunc(lvs, func(v history.Violation) bool {
+			return v.Invariant == "EL-1" && strings.Contains(v.Message, "a step_params value")
+		}) {
+			t.Fatalf("CheckOutputLeaks on leaked log line = %v, want EL-1 mentioning a step_params value", lvs)
+		}
+	})
 }

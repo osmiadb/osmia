@@ -180,6 +180,16 @@ const PageTokenMarker = "osmia_harness_secret_page_token_el1_marker"
 // the label probes send to verify EL-1: no error and no log line holds it.
 const SwitchLabelMarker = "osmia_harness_secret_switch_label_el1_marker"
 
+// StepParamSentinel is a distinctive string cell/parameter marker used in
+// step_params failure checks so EL-1 can detect value leakage without false
+// positives on legitimate metadata.
+const StepParamSentinel = "osmia_harness_secret_step_param_el1_marker"
+
+// AssertTargetSentinel is a distinctive non-negative integer parameter target
+// used in dynamic CountBound failure checks so EL-1 can detect target leakage
+// without false positives on small counts or step indices.
+const AssertTargetSentinel int64 = 739184625013
+
 // The markers of the outputs of the scheduled events. A receipt and a name
 // of an event are data that no error and no log line may hold (EL-1).
 // MarkerReceipt is a string that a CANCEL sends in place of a receipt, and

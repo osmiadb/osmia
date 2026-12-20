@@ -31,84 +31,113 @@ import (
 // SELECT, UPDATE, and DELETE at the top of the statement, and of the SELECT
 // parts of a query at its top. An OPTIONAL part elsewhere stays, and the
 // model does not run it.
-func resolveDynamic(s syntax.Statement, params []Value) error {
-	var (
-		wheres  []*syntax.Expr
-		sets    *[]*syntax.Assignment
-		switchQ *syntax.Query
-	)
+type optionalPart struct {
+	names    []string
+	controls []string
+	keep     bool
+}
+
+type dynamicLayout struct {
+	wheres     []*syntax.Expr
+	sets       *[]*syntax.Assignment
+	switchQ    *syntax.Query
+	whereParts [][]*optionalPart
+	setParts   []*optionalPart
+	parts      []*optionalPart
+}
+
+func collectDynamicLayout(s syntax.Statement) dynamicLayout {
+	var dl dynamicLayout
 	switch s := s.(type) {
 	case *syntax.Query:
 		for _, sel := range s.Selects {
-			wheres = append(wheres, &sel.Where, &sel.Having)
+			dl.wheres = append(dl.wheres, &sel.Where, &sel.Having)
 		}
-		switchQ = s
+		dl.switchQ = s
 	case *syntax.Update:
-		wheres, sets = []*syntax.Expr{&s.Where}, &s.Set
+		dl.wheres, dl.sets = []*syntax.Expr{&s.Where}, &s.Set
 	case *syntax.Delete:
-		wheres = []*syntax.Expr{&s.Where}
+		dl.wheres = []*syntax.Expr{&s.Where}
 	default:
-		return nil
+		return dl
 	}
-	// optional counts the occurrences of each parameter inside the OPTIONAL
-	// parts, and parts holds the parameters of each part.
 	optional := map[string]int{}
-	type part struct {
-		names []string
-		keep  bool
-	}
-	var parts []*part
-	addPart := func(e syntax.Expr) *part {
-		pt := &part{}
+	addPart := func(e syntax.Expr) *optionalPart {
+		pt := &optionalPart{}
 		visitParams(e, func(prm *syntax.Param) {
 			optional[prm.Name]++
 			if !slices.Contains(pt.names, prm.Name) {
 				pt.names = append(pt.names, prm.Name)
 			}
 		})
-		parts = append(parts, pt)
+		dl.parts = append(dl.parts, pt)
 		return pt
 	}
-	whereParts := make([][]*part, len(wheres))
-	for k, w := range wheres {
+	dl.whereParts = make([][]*optionalPart, len(dl.wheres))
+	for k, w := range dl.wheres {
 		for _, term := range andTerms(*w) {
 			o, ok := term.(*syntax.Optional)
 			if !ok {
-				whereParts[k] = append(whereParts[k], nil)
+				dl.whereParts[k] = append(dl.whereParts[k], nil)
 				continue
 			}
-			whereParts[k] = append(whereParts[k], addPart(o.Cond))
+			dl.whereParts[k] = append(dl.whereParts[k], addPart(o.Cond))
 		}
 	}
-	var setParts []*part
-	if sets != nil {
-		for _, a := range *sets {
+	if dl.sets != nil {
+		for _, a := range *dl.sets {
 			if !a.Optional {
-				setParts = append(setParts, nil)
+				dl.setParts = append(dl.setParts, nil)
 				continue
 			}
-			setParts = append(setParts, addPart(a.Value))
+			dl.setParts = append(dl.setParts, addPart(a.Value))
 		}
 	}
-	defaulted := switchQ != nil && switchQ.OrderSwitch != nil && switchQ.OrderSwitch.Default != nil
-	if len(parts) == 0 && (switchQ == nil || switchQ.OrderSwitch == nil) {
-		return nil
+	defaulted := dl.switchQ != nil && dl.switchQ.OrderSwitch != nil && dl.switchQ.OrderSwitch.Default != nil
+	if len(dl.parts) == 0 {
+		return dl
 	}
 	occurrences := map[string]int{}
 	visitParams(s, func(prm *syntax.Param) { occurrences[prm.Name]++ })
 	required := func(name string) bool {
 		n := occurrences[name]
-		if defaulted && switchQ.OrderSwitch.Param.Name == name {
+		if defaulted && dl.switchQ.OrderSwitch.Param.Name == name {
 			n--
 		}
 		return n > optional[name]
 	}
-	for k, pt := range parts {
-		given, left := 0, 0
+	for _, pt := range dl.parts {
 		for _, name := range pt.names {
-			if required(name) {
-				continue
+			if !required(name) {
+				pt.controls = append(pt.controls, name)
 			}
+		}
+	}
+	return dl
+}
+
+// OptionalControlGroups returns the controlling parameter names of each
+// non-switch OPTIONAL part at the top level of s.
+func OptionalControlGroups(s syntax.Statement) [][]string {
+	dl := collectDynamicLayout(s)
+	if len(dl.parts) == 0 {
+		return nil
+	}
+	out := make([][]string, len(dl.parts))
+	for i, pt := range dl.parts {
+		out[i] = slices.Clone(pt.controls)
+	}
+	return out
+}
+
+func resolveDynamic(s syntax.Statement, params []Value) error {
+	dl := collectDynamicLayout(s)
+	if len(dl.parts) == 0 && (dl.switchQ == nil || dl.switchQ.OrderSwitch == nil) {
+		return nil
+	}
+	for k, pt := range dl.parts {
+		given, left := 0, 0
+		for _, name := range pt.controls {
 			if i, ok := ParamIndex(name, len(params)); ok && !params[i].IsOmitted() {
 				given++
 			} else {
@@ -123,11 +152,11 @@ func resolveDynamic(s syntax.Statement, params []Value) error {
 		}
 		pt.keep = given > 0
 	}
-	for k, w := range wheres {
+	for k, w := range dl.wheres {
 		terms := andTerms(*w)
 		var kept []syntax.Expr
 		for t, term := range terms {
-			switch pt := whereParts[k][t]; {
+			switch pt := dl.whereParts[k][t]; {
 			case pt == nil:
 				kept = append(kept, term)
 			case pt.keep:
@@ -143,17 +172,17 @@ func resolveDynamic(s syntax.Statement, params []Value) error {
 			*w = &syntax.Chain{Op: syntax.OpAnd, Terms: kept}
 		}
 	}
-	if sets != nil {
+	if dl.sets != nil {
 		var kept []*syntax.Assignment
-		for k, a := range *sets {
-			if pt := setParts[k]; pt == nil || pt.keep {
+		for k, a := range *dl.sets {
+			if pt := dl.setParts[k]; pt == nil || pt.keep {
 				kept = append(kept, a)
 			}
 		}
-		*sets = kept
+		*dl.sets = kept
 	}
-	if switchQ != nil && switchQ.OrderSwitch != nil {
-		return resolveSwitch(switchQ, params)
+	if dl.switchQ != nil && dl.switchQ.OrderSwitch != nil {
+		return resolveSwitch(dl.switchQ, params)
 	}
 	return nil
 }

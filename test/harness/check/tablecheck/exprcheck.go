@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -18,16 +19,78 @@ const (
 	ruleFailures    = sqlmodel.FailUnique | sqlmodel.FailCheck | sqlmodel.FailReference | sqlmodel.FailDependents
 	typeFailures    = sqlmodel.FailType
 	assertFailures  = sqlmodel.FailAssert
-	checkedFailures = errorFailures | ruleFailures | typeFailures | assertFailures
+	stateFailures   = sqlmodel.FailState
+	requestFailures = sqlmodel.FailRequest
+	checkedFailures = errorFailures | ruleFailures | typeFailures | assertFailures | stateFailures | requestFailures
 )
 
-// CheckErrors checks requests that failed with expression, rule, type, or
-// assertion errors against the states in their causal windows. runAt runs
-// stmts on tables at lsn and returns the observed failure flags.
-func CheckErrors(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, model checkcore.ModelView, f *checkcore.Findings, runAt func(i int, stmts []int, tables []string, lsn logentry.LSN) (sqlmodel.Failures, error)) error {
+// ErrorObservation captures the failure reasons and structured ErrorInfo
+// metadata produced by replaying a request on one candidate committed state.
+type ErrorObservation struct {
+	Fails        sqlmodel.Failures
+	MatchedCount opt.Val[uint64]
+	ChangedCount opt.Val[uint64]
+	StepIndex    opt.Val[uint32]
+	// CheckMeta requests strict ErrorInfo metadata equality against op when
+	// this observation accounts for op.Reason.
+	CheckMeta bool
+}
+
+func opHasStepOrDynamic(op history.Op) bool {
+	if op.Request == nil || op.Request.Body == nil {
+		return false
+	}
+	for _, st := range op.Request.Steps() {
+		if len(st.StepParams) > 0 {
+			return true
+		}
+		if a, ok := st.Assert.Get(); ok {
+			if mb, ok := a.Matched.Get(); ok && !isFixedBound(mb) {
+				return true
+			}
+			if cb, ok := a.Changed.Get(); ok && !isFixedBound(cb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isFixedBound(b history.CountBound) bool {
+	if b.Target == nil {
+		return false
+	}
+	return b.Match(history.BoundTargetCases[bool]{
+		Count:    func(history.CountTarget) bool { return true },
+		Param:    func(history.ParamTarget) bool { return false },
+		ParamLen: func(history.ParamLenTarget) bool { return false },
+	})
+}
+
+func errorMetaMismatch(op history.Op, obs ErrorObservation) string {
+	switch {
+	case op.ErrorMatchedCount != obs.MatchedCount:
+		return fmt.Sprintf("matchedCount=%v, want %v", op.ErrorMatchedCount, obs.MatchedCount)
+	case op.ErrorChangedCount != obs.ChangedCount:
+		return fmt.Sprintf("changedCount=%v, want %v", op.ErrorChangedCount, obs.ChangedCount)
+	case op.ErrorStepIndex != obs.StepIndex:
+		return fmt.Sprintf("stepIndex=%v, want %v", op.ErrorStepIndex, obs.StepIndex)
+	}
+	return ""
+}
+
+// CheckErrors checks requests that failed with expression, rule, type, state,
+// dynamic-request, or assertion errors against the states in their causal
+// windows. runAt runs stmts on tables at lsn and returns the observed failure
+// flags and structured ErrorInfo metadata.
+func CheckErrors(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, model checkcore.ModelView, f *checkcore.Findings, runAt func(i int, stmts []int, tables []string, lsn logentry.LSN) (ErrorObservation, error)) error {
 	done := h.Done()
 	for i, op := range h.Ops {
 		want := sqlmodel.FailureOf(op.Reason) & checkedFailures
+		stepOrDynamic := opHasStepOrDynamic(op)
+		if want == sqlmodel.FailRequest && !stepOrDynamic {
+			continue
+		}
 		if want == sqlmodel.FailType {
 			if _, judged := checkcore.StraddleOf(h.Ops, i); op.Request.Planned || judged {
 				continue
@@ -36,6 +99,8 @@ func CheckErrors(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, mod
 		if op.Outcome != history.Fail || want == 0 || checkcore.Replayed(op) || IsInvalidPageProbe(op) || h.Refused[i] {
 			continue
 		}
+		steps := op.Request.Steps()
+		base := checkcore.StepScopeBase(op.Request, len(steps))
 		var stmts []int
 		names := map[string]bool{}
 		runs := true
@@ -52,8 +117,18 @@ func CheckErrors(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, mod
 			}
 			stmts = append(stmts, j)
 		}
+		stmts = checkcore.CloseStepDependencies(steps, base, stmts)
+		for _, j := range stmts {
+			if j >= 0 && j < len(h.Statements[i]) {
+				if tables, ok := RowStatement(h.Statements[i][j]); ok {
+					for _, name := range tables {
+						names[name] = true
+					}
+				}
+			}
+		}
 		switch {
-		case !runs && want&(ruleFailures|assertFailures) != 0:
+		case !runs && want&(ruleFailures|assertFailures|stateFailures|requestFailures) != 0:
 			continue
 		case !runs:
 			f.AddViolation("", "operation %d failed with %s, which the load causes only with statements that read and write rows", op.ID, op.Reason)
@@ -62,17 +137,35 @@ func CheckErrors(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, mod
 		lower, upper, _ := h.Window(idx, i, done)
 		tables := slices.Sorted(maps.Keys(names))
 		var got sqlmodel.Failures
+		matchedReason := false
+		matchedMeta := false
+		firstMetaDiff := ""
 		for _, lsn := range TableChanges(model, tables, lower, upper) {
-			fl, err := runAt(i, stmts, tables, lsn)
+			obs, err := runAt(i, stmts, tables, lsn)
 			if err != nil {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
 			}
-			if got |= fl; got&want != 0 {
-				break
+			got |= obs.Fails
+			if obs.Fails&want != 0 {
+				matchedReason = true
+				if !obs.CheckMeta {
+					matchedMeta = true
+					break
+				}
+				diff := errorMetaMismatch(op, obs)
+				if diff == "" {
+					matchedMeta = true
+					break
+				}
+				if firstMetaDiff == "" {
+					firstMetaDiff = diff
+				}
 			}
 		}
-		if got&want == 0 {
+		if !matchedReason {
 			f.AddViolation("TX-4", "operation %d failed with %s, and its statements give that error on no committed state from LSN %d to LSN %d: they can give %s", op.ID, op.Reason, lower, upper, got&checkedFailures)
+		} else if !matchedMeta {
+			f.AddViolation("TX-3", "operation %d failed with %s, and its ErrorInfo metadata does not match any reachable model failure from LSN %d to LSN %d: %s", op.ID, op.Reason, lower, upper, firstMetaDiff)
 		}
 	}
 	return nil

@@ -107,6 +107,86 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 	}
 }
 
+func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
+	before := catalog.NewTable(10)
+	k, err := before.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := before.AddColumn("c", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.SetPrimaryKey("b_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	after := before.Clone()
+	after.Columns[1].Name = "d"
+	m := newTxModel()
+	m.versions["b"] = []*tableVersion{{lsn: 1, table: before}, {lsn: 5}}
+	m.versions["a"] = []*tableVersion{{lsn: 5, table: after}}
+	m.names, m.tables = map[string]catalog.ObjectID{"a": 10}, map[catalog.ObjectID]*catalog.Table{10: after}
+	m.putRow(10, history.RowText([]history.Value{history.Int64Value(2)}), storedRow{
+		key:    history.RowText([]history.Value{history.Int64Value(2)}),
+		values: []history.Value{history.Int64Value(2), history.Int64Value(10)},
+	})
+	if err := m.buildCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	om := history.OmittedValue()
+	reqSteps := []history.Step{
+		{SQL: "SELECT 2 AS k, 'desc' AS dir"},
+		{
+			SQL:        "SELECT k, c FROM b WHERE OPTIONAL (c = $p1) ORDER BY SWITCH $p2 DEFAULT 'asc' WHEN 'asc' THEN k ASC WHEN 'desc' THEN k DESC END",
+			Params:     []history.Value{om, om},
+			StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "dir")},
+		},
+		{
+			SQL:        "SELECT $p1 AS s FROM b",
+			Params:     []history.Value{om},
+			StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "dir")},
+		},
+		{
+			SQL:        "SELECT k, c FROM b WHERE k = $p1",
+			Params:     []history.Value{om},
+			StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "k")},
+		},
+	}
+	preParsed := make([]*syntax.Parsed, len(reqSteps))
+	for j, st := range reqSteps {
+		p, perr := syntax.Parse(st.SQL)
+		if perr != nil {
+			t.Fatalf("parse step %d: %v", j, perr)
+		}
+		preParsed[j] = p
+	}
+	c := &TxChecker{
+		ops:       []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: reqSteps}}}},
+		parsed:    [][]*syntax.Parsed{preParsed},
+		model:     m,
+		streams:   streamcheck.NewChecker(),
+		consumers: consumercheck.NewChecker(),
+		fences:    fencecheck.NewChecker(),
+		schedules: schedulecheck.NewChecker(),
+	}
+	steps, stmts, ok, err := c.renamedSteps(0, 4)
+	if err != nil || !ok {
+		t.Fatalf("renamedSteps = (%v, %v), want (true, nil)", ok, err)
+	}
+	if !strings.Contains(steps[1].SQL, `FROM "a"`) || !strings.Contains(steps[1].SQL, `ORDER BY SWITCH $p2`) {
+		t.Fatalf("renamed dynamic SQL = %q, want table \"a\" with preserved ORDER BY SWITCH", steps[1].SQL)
+	}
+	if !strings.Contains(steps[2].SQL, `FROM "a"`) {
+		t.Fatalf("renamed projected-param SQL = %q, want table \"a\"", steps[2].SQL)
+	}
+	out, err := c.checkEntryAs(6, 0, &entryChanges{}, stmts, steps, 0)
+	if err != nil {
+		t.Fatalf("checkEntryAs: %v", err)
+	}
+	if !out.Clean() {
+		t.Fatalf("checkEntryAs violations = %v, want none", out.Violations())
+	}
+}
+
 // TestUpperStopsAtACommitThatAnOperationCannotRead checks the last LSN that
 // operation 0, which failed, can read: a commit of an operation that started
 // after it ended stops it, and an entry that no operation committed after
@@ -880,7 +960,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 			t.Fatal(perr)
 		}
 		b := newBatchRun(m, &entryChanges{}, "")
-		c.outcomeHooks(b, time.Unix(1, 0))
+		c.outcomeHooks(b, time.Unix(1, 0), 1)
 		b.missingName = c.missingNameAt(b, 1)
 		_, err := b.run(p.Statement, nil)
 		if got := sqlmodel.MissingName(err); got != f.missing || !got && err != nil {

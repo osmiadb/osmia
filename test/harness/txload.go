@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -557,28 +558,110 @@ func outcomeOf(err error) (o history.Outcome, code, reason string, _ error) {
 	return history.Unknown, code, "", nil
 }
 
-// reasonAndLimitOf returns the reason and metadata "limit" field of the error
-// ce, or "" when absent.
-func reasonAndLimitOf(ce *connect.Error) (reason, limit string, err error) {
+// errorInfo holds the decoded fields of a google.rpc.ErrorInfo detail.
+type errorInfo struct {
+	reason       string
+	limit        string
+	matchedCount opt.Val[uint64]
+	changedCount opt.Val[uint64]
+	stepIndex    opt.Val[uint32]
+}
+
+func parseCanonicalUint64(raw, key string) (uint64, error) {
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || strconv.FormatUint(v, 10) != raw {
+		return 0, fmt.Errorf("malformed ErrorInfo metadata %s value %q", key, raw)
+	}
+	return v, nil
+}
+
+func parseCanonicalUint32(raw, key string) (uint32, error) {
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || strconv.FormatUint(v, 10) != raw {
+		return 0, fmt.Errorf("malformed ErrorInfo metadata %s value %q", key, raw)
+	}
+	return uint32(v), nil
+}
+
+// errorInfoOf decodes the single google.rpc.ErrorInfo detail of ce and
+// validates its structured metadata fields (limit, matchedCount, changedCount,
+// stepIndex), keeping absent distinct from "0".
+func errorInfoOf(ce *connect.Error) (errorInfo, error) {
+	var out errorInfo
+	seen := false
 	for _, d := range ce.Details() {
 		m, derr := connectproto.UnmarshalErrorDetail(d)
 		if derr != nil {
-			return "", "", fmt.Errorf("decode a detail of the error %w: %w", ce, derr)
+			return errorInfo{}, fmt.Errorf("decode a detail of the error %w: %w", ce, derr)
 		}
-		if info, ok := m.(*errdetails.ErrorInfo); ok {
-			reason = info.GetReason()
-			if md := info.GetMetadata(); md != nil {
-				limit = md["limit"]
+		info, ok := m.(*errdetails.ErrorInfo)
+		if !ok {
+			continue
+		}
+		if seen {
+			return errorInfo{}, fmt.Errorf("error %w contains multiple ErrorInfo details", ce)
+		}
+		seen = true
+		out.reason = info.GetReason()
+		md := info.GetMetadata()
+		if lim, ok := md[reasons.MetadataLimit.Name()]; ok {
+			out.limit = lim
+		}
+		if raw, ok := md[reasons.MetadataMatchedCount.Name()]; ok {
+			v, err := parseCanonicalUint64(raw, reasons.MetadataMatchedCount.Name())
+			if err != nil {
+				return errorInfo{}, err
 			}
+			out.matchedCount = opt.Some(v)
+		}
+		if raw, ok := md[reasons.MetadataChangedCount.Name()]; ok {
+			v, err := parseCanonicalUint64(raw, reasons.MetadataChangedCount.Name())
+			if err != nil {
+				return errorInfo{}, err
+			}
+			out.changedCount = opt.Some(v)
+		}
+		if raw, ok := md[reasons.MetadataStepIndex.Name()]; ok {
+			v, err := parseCanonicalUint32(raw, reasons.MetadataStepIndex.Name())
+			if err != nil {
+				return errorInfo{}, err
+			}
+			out.stepIndex = opt.Some(v)
 		}
 	}
-	return reason, limit, nil
+	return out, nil
+}
+
+func applyErrorInfo(end *history.EndRequestEvent, info errorInfo) {
+	if info.limit != "" {
+		end.ErrorLimit = opt.Some(info.limit)
+	}
+	end.ErrorMatchedCount = info.matchedCount
+	end.ErrorChangedCount = info.changedCount
+	end.ErrorStepIndex = info.stepIndex
+}
+
+// isStepRefusalReason reports whether reason is one of the refusal reasons
+// admitted for intentional step_params and dynamic CountBound probes.
+func isStepRefusalReason(reason string) bool {
+	switch reason {
+	case reasons.InvalidState.Reason(),
+		reasons.InvalidRequest.Reason(),
+		reasons.TypeMismatch.Reason(),
+		reasons.InvalidValue.Reason(),
+		reasons.AssertionFailed.Reason():
+		return true
+	}
+	return false
 }
 
 // reasonOf returns the reason of the error ce, or "" when it has none.
 func reasonOf(ce *connect.Error) (string, error) {
-	r, _, err := reasonAndLimitOf(ce)
-	return r, err
+	info, err := errorInfoOf(ce)
+	if err != nil {
+		return "", err
+	}
+	return info.reason, nil
 }
 
 // sendAll sends the requests ops to the server at addr through the entry
@@ -986,7 +1069,7 @@ func (c *serverClient) sendRequest(ctx context.Context, req *history.Request, p 
 		if end, ok, err := expectedFailureEnd(sendErr, false, req); ok || err != nil {
 			return end, err
 		}
-		return requestEnd(res, sendErr, false, p.Probe, p.Refusal, p.PageProbe, opSizeLimit(p), tenantPaged)
+		return requestEnd(res, sendErr, false, p.Probe, p.Refusal, p.StepRefusal, p.PageProbe, opSizeLimit(p), tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
 	at, stopAt := context.WithTimeout(context.Background(), p.Cut.Delay)
@@ -1003,7 +1086,7 @@ func (c *serverClient) sendRequest(ctx context.Context, req *history.Request, p 
 	if end, ok, err := expectedFailureEnd(sendErr, cut, req); ok || err != nil {
 		return end, err
 	}
-	return requestEnd(res, sendErr, cut, p.Probe, p.Refusal, p.PageProbe, opSizeLimit(p), tenantPaged)
+	return requestEnd(res, sendErr, cut, p.Probe, p.Refusal, p.StepRefusal, p.PageProbe, opSizeLimit(p), tenantPaged)
 }
 
 // opSizeLimit returns the limit of the error SIZE_LIMIT_EXCEEDED with which
@@ -1020,40 +1103,52 @@ func opSizeLimit(p workload.TxOp) string {
 // cut its connection while the request ran. sizeLimit, when it is not "",
 // is the limit of the error SIZE_LIMIT_EXCEEDED with which the request can
 // fail by its plan.
-func requestEnd(res *history.Response, sendErr error, cut, probe, refusal, pageProbe bool, sizeLimit string, tenantPaged bool) (history.EndRequestEvent, error) {
-	if sizeLimit != "" {
-		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
-			if r, lim, rerr := reasonAndLimitOf(ce); rerr == nil && r == reasons.SizeLimitExceeded.Reason() && lim == sizeLimit {
-				return history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(r), ErrorLimit: optString(lim), Cut: cut, Error: optString(sendErr.Error())}, nil
-			}
+func requestEnd(res *history.Response, sendErr error, cut, probe, refusal, stepRefusal, pageProbe bool, sizeLimit string, tenantPaged bool) (history.EndRequestEvent, error) {
+	var info errorInfo
+	if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
+		var ierr error
+		if info, ierr = errorInfoOf(ce); ierr != nil {
+			return history.EndRequestEvent{}, ierr
+		}
+		if sizeLimit != "" && info.reason == reasons.SizeLimitExceeded.Reason() && info.limit == sizeLimit {
+			end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
+			applyErrorInfo(&end, info)
+			return end, nil
+		}
+		if stepRefusal && isStepRefusalReason(info.reason) {
+			end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
+			applyErrorInfo(&end, info)
+			return end, nil
+		}
+		if refusal && info.reason == reasons.InvalidRequest.Reason() {
+			end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
+			applyErrorInfo(&end, info)
+			return end, nil
+		}
+		if tenantPaged && info.reason == reasons.InvalidRequest.Reason() {
+			// A tenant-scoped paginated request rejected with INVALID_REQUEST is
+			// recorded as Fail so the checker can report TN-1 rather than aborting
+			// the worker when a defect drops the tenant ID from the statement.
+			end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
+			applyErrorInfo(&end, info)
+			return end, nil
 		}
 	}
 	o, code, reason, err := outcomeOf(sendErr)
-	if refusal {
-		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
-			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
-				return history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(r), Cut: cut, Error: optString(sendErr.Error())}, nil
-			}
-		}
-	}
 	if probe {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok {
-			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
-				return history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(r), Cut: cut, Error: optString(sendErr.Error())}, nil
+			pinfo, ierr := errorInfoOf(ce)
+			if ierr != nil {
+				return history.EndRequestEvent{}, ierr
+			}
+			if pinfo.reason == reasons.InvalidRequest.Reason() {
+				end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(pinfo.reason), Cut: cut, Error: optString(sendErr.Error())}
+				applyErrorInfo(&end, pinfo)
+				return end, nil
 			}
 		}
 		if o == history.OK {
 			return history.EndRequestEvent{}, fmt.Errorf("a boundary probe succeeded instead of failing with INVALID_REQUEST")
-		}
-	}
-	if tenantPaged {
-		// A tenant-scoped paginated request rejected with INVALID_REQUEST is
-		// recorded as Fail so the checker can report TN-1 rather than aborting
-		// the worker when a defect drops the tenant ID from the statement.
-		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
-			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
-				return history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(r), Cut: cut, Error: optString(sendErr.Error())}, nil
-			}
 		}
 	}
 	if pageProbe && o == history.OK {
@@ -1063,6 +1158,7 @@ func requestEnd(res *history.Response, sendErr error, cut, probe, refusal, pageP
 		return history.EndRequestEvent{}, err
 	}
 	end := history.EndRequestEvent{Outcome: o, Response: optResponse(res), Code: optString(code), Reason: optString(reason), Cut: cut}
+	applyErrorInfo(&end, info)
 	if sendErr != nil {
 		end.Error = opt.Some(sendErr.Error())
 	}
@@ -1103,11 +1199,13 @@ func expectedFailureEnd(sendErr error, cut bool, req *history.Request) (end hist
 	if !isConnect || !ce.IsRemote() {
 		return history.EndRequestEvent{}, false, nil
 	}
-	reason, limit, err := reasonAndLimitOf(ce)
-	if err != nil || reason != reasons.TxTooLarge.Reason() || limit != "writes" {
+	info, err := errorInfoOf(ce)
+	if err != nil || info.reason != reasons.TxTooLarge.Reason() || info.limit != "writes" {
 		return history.EndRequestEvent{}, false, err
 	}
-	return history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(reason), ErrorLimit: optString(limit), Cut: cut, Error: optString(sendErr.Error())}, true, nil
+	end = history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
+	applyErrorInfo(&end, info)
+	return end, true, nil
 }
 
 func stepTouchesStream(sql, name string) bool {

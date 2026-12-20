@@ -701,6 +701,9 @@ func SnapshotStatement(h *checkcore.HistoryIndex, i, j int, at logentry.LSN) (sy
 	if err != nil {
 		return nil, fmt.Errorf("the text %q of statement %d of operation %d: %w", steps[j].SQL, j, h.Ops[i].ID, err)
 	}
+	if len(steps[j].StepParams) > 0 {
+		return p.Statement, nil
+	}
 	return sqlmodel.Resolve(p.Statement, steps[j].Params)
 }
 

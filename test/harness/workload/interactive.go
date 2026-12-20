@@ -63,12 +63,19 @@ func IsDDLOp(op TxOp) bool {
 	return false
 }
 
+// HasStepParams reports whether any step in steps binds parameters from an
+// earlier step.
+func HasStepParams(steps []history.Step) bool {
+	return slices.ContainsFunc(steps, func(st history.Step) bool { return len(st.StepParams) > 0 })
+}
+
 // sendMode returns the request that the load sends for op, with the random
-// numbers of rng. A Query or DDL batch stays as it is. Another batch stays
-// as it is, goes as a Transaction with its statements, or gives its place to
-// a Transaction that decides its writes from its reads (readThenWrite).
+// numbers of rng. A Query, DDL batch, probe, or batch using step_params stays
+// as it is. Another batch stays as it is, goes as a Transaction with its
+// statements, or gives its place to a Transaction that decides its writes from
+// its reads (readThenWrite).
 func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
-	if op.Method != history.MethodExecuteTx || IsDDLOp(op) || op.Probe {
+	if op.Method != history.MethodExecuteTx || IsDDLOp(op) || op.Probe || HasStepParams(op.Steps) {
 		return op
 	}
 	switch k := rng.IntN(100); {
@@ -244,12 +251,14 @@ func (l TxLoad) WithCuts(s uint64, kind int) []TxWorker {
 			case ops[i].Method == history.MethodTransaction && kind == CutInRequest:
 				// A Transaction that decides can cut at its first decided
 				// statement too, and one whose last statements go only in
-				// CommitTx.steps cuts before them.
+				// CommitTx.steps (or contain step_params) cuts before them.
 				n := len(ops[i].Steps)
+				tail := max(0, n-ops[i].CommitSteps)
+				commitStepParams := ops[i].CommitSteps > 0 && HasStepParams(ops[i].Steps[tail:])
 				switch {
-				case ops[i].CommitOnly && ops[i].Decide == nil:
+				case (ops[i].CommitOnly || commitStepParams) && ops[i].Decide == nil:
 					n -= ops[i].CommitSteps
-				case ops[i].Decide != nil && !ops[i].CommitOnly:
+				case ops[i].Decide != nil && !ops[i].CommitOnly && !commitStepParams:
 					n++
 				}
 				if n <= 0 {

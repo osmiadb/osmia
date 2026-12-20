@@ -474,3 +474,162 @@ func TestModelJSONKeepsBytesThatAreNotUTF8(t *testing.T) {
 		t.Errorf("the model after JSON = %+v, want %+v", got, m)
 	}
 }
+
+func TestStepRefJSONRoundTripAndValidation(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   history.StepRef
+		want string
+	}{
+		{"single column", history.SingleColumnRef(0, "k"), `{"step":0,"column":"k"}`},
+		{"row set single", history.RowSetColumnsRef(2, "k"), `{"step":2,"columns":["k"]}`},
+		{"row set multi", history.RowSetColumnsRef(1, "k", "w"), `{"step":1,"columns":["k","w"]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			b, err := json.Marshal(tc.in)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if string(b) != tc.want {
+				t.Errorf("Marshal = %s, want %s", b, tc.want)
+			}
+			var got history.StepRef
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, tc.in) {
+				t.Errorf("round trip = %+v, want %+v", got, tc.in)
+			}
+		})
+	}
+	// Verify Step omits empty step_params and preserves populated step_params.
+	plainBytes, err := json.Marshal(history.Step{SQL: "SELECT 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainBytes), "step_params") {
+		t.Errorf("empty step_params marshaled as %s", plainBytes)
+	}
+	step := history.Step{
+		SQL:        "UPDATE t SET w = $p1 WHERE k = $p2",
+		Params:     []history.Value{history.StringValue("a"), history.OmittedValue()},
+		StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")},
+	}
+	stepBytes, err := json.Marshal(step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotStep history.Step
+	if err := json.Unmarshal(stepBytes, &gotStep); err != nil {
+		t.Fatalf("Unmarshal Step: %v", err)
+	}
+	if !reflect.DeepEqual(gotStep, step) {
+		t.Errorf("Step round trip = %+v, want %+v", gotStep, step)
+	}
+
+	for name, bad := range map[string]string{
+		"null":              `null`,
+		"missing step":      `{"column":"k"}`,
+		"null step":         `{"step":null,"column":"k"}`,
+		"neither":           `{"step":0}`,
+		"both":              `{"step":0,"column":"k","columns":["k"]}`,
+		"null column":       `{"step":0,"column":null}`,
+		"null columns":      `{"step":0,"columns":null}`,
+		"empty column":      `{"step":0,"column":""}`,
+		"empty columns":     `{"step":0,"columns":[]}`,
+		"empty col name":    `{"step":0,"columns":["k",""]}`,
+		"duplicate columns": `{"step":0,"columns":["k","k"]}`,
+		"unknown field":     `{"step":0,"column":"k","extra":1}`,
+	} {
+		t.Run("unmarshal_reject_"+name, func(t *testing.T) {
+			t.Parallel()
+			var got history.StepRef
+			if err := json.Unmarshal([]byte(bad), &got); err == nil {
+				t.Errorf("Unmarshal(%s) succeeded as %+v, want error", bad, got)
+			}
+		})
+	}
+	for name, bad := range map[string]history.StepRef{
+		"nil projection":    {Step: 0},
+		"empty column":      history.SingleColumnRef(0, ""),
+		"empty columns":     history.RowSetColumnsRef(0),
+		"empty col element": history.RowSetColumnsRef(0, "k", ""),
+		"duplicate columns": history.RowSetColumnsRef(0, "k", "k"),
+	} {
+		t.Run("marshal_reject_"+name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := json.Marshal(bad); err == nil {
+				t.Errorf("Marshal(%+v) succeeded, want error", bad)
+			}
+		})
+	}
+}
+
+func TestEndRequestErrorMetadataDistinguishesZeroFromAbsent(t *testing.T) {
+	t.Parallel()
+	h := []history.Event{
+		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{}}}},
+		{Index: 1, Op: 0, Worker: 0, Kind: history.EndRequestEvent{
+			Outcome:           history.Fail,
+			Reason:            opt.Some("ASSERTION_FAILED"),
+			ErrorMatchedCount: opt.Some[uint64](0),
+			ErrorChangedCount: opt.Some[uint64](0),
+			ErrorStepIndex:    opt.Some[uint32](0),
+		}},
+		{Index: 2, Op: 1, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{}}}},
+		{Index: 3, Op: 1, Worker: 0, Kind: history.EndRequestEvent{
+			Outcome: history.Fail,
+			Reason:  opt.Some("ASSERTION_FAILED"),
+		}},
+	}
+	var buf bytes.Buffer
+	if err := history.WriteHistory(&buf, h); err != nil {
+		t.Fatalf("WriteHistory: %v", err)
+	}
+	got, err := history.ReadHistory(&buf)
+	if err != nil {
+		t.Fatalf("ReadHistory: %v", err)
+	}
+	if !reflect.DeepEqual(got, h) {
+		t.Fatalf("round-trip history mismatch:\ngot:  %+v\nwant: %+v", got, h)
+	}
+	ops, err := history.Ops(got)
+	if err != nil {
+		t.Fatalf("Ops: %v", err)
+	}
+	if ops[0].ErrorMatchedCount != opt.Some[uint64](0) || ops[0].ErrorChangedCount != opt.Some[uint64](0) || ops[0].ErrorStepIndex != opt.Some[uint32](0) {
+		t.Errorf("op 0 metadata = (m=%v c=%v s=%v), want all Some(0)", ops[0].ErrorMatchedCount, ops[0].ErrorChangedCount, ops[0].ErrorStepIndex)
+	}
+	if ops[1].ErrorMatchedCount.IsSome() || ops[1].ErrorChangedCount.IsSome() || ops[1].ErrorStepIndex.IsSome() {
+		t.Errorf("op 1 metadata = (m=%v c=%v s=%v), want all None", ops[1].ErrorMatchedCount, ops[1].ErrorChangedCount, ops[1].ErrorStepIndex)
+	}
+}
+
+func TestStepRefMatchClonesRowSetColumns(t *testing.T) {
+	ref := history.RowSetColumnsRef(0, "k", "w")
+	got := ref.Match(history.StepProjectionCases[[]string]{
+		SingleColumn: func(history.SingleColumn) []string {
+			t.Fatal("unexpected SingleColumn branch")
+			return nil
+		},
+		RowSetColumns: func(p history.RowSetColumns) []string {
+			p.Names[0] = "mutated"
+			return p.Names
+		},
+	})
+	if !slices.Equal(got, []string{"mutated", "w"}) {
+		t.Fatalf("callback slice = %v, want [mutated w]", got)
+	}
+	again := ref.Match(history.StepProjectionCases[[]string]{
+		SingleColumn: func(history.SingleColumn) []string { return nil },
+		RowSetColumns: func(p history.RowSetColumns) []string {
+			return p.Names
+		},
+	})
+	if !slices.Equal(again, []string{"k", "w"}) {
+		t.Fatalf("original StepRef mutated to %v, want [k w]", again)
+	}
+}

@@ -114,6 +114,7 @@ type Change struct {
 // nil; and Writes, the changes of the rows that the statement made.
 type Result struct {
 	Columns      []catalog.Column
+	Deferred     []bool
 	Rows         [][]Value
 	Limit        int
 	MatchedCount opt.Val[uint64]
@@ -121,6 +122,12 @@ type Result struct {
 	Fails        Failures
 	Outcomes     *RowOutcomes
 	Writes       []Write
+}
+
+// IsDeferred reports whether column colIdx of Columns is populated at commit
+// time rather than during statement execution.
+func (r *Result) IsDeferred(colIdx int) bool {
+	return r != nil && colIdx >= 0 && colIdx < len(r.Deferred) && r.Deferred[colIdx]
 }
 
 // Write is the change of one row by a statement, in the layout of Def, the
@@ -466,7 +473,7 @@ func (tx *Tx) returning(qr *queryRun, rows [][]Value) (*Result, error) {
 		return nil, &FailError{Fails: out.fails, What: "the RETURNING of the table " + w.name}
 	}
 	tx.fails |= out.fails
-	return &Result{Columns: out.cols, Rows: out.rows, Limit: -1, Fails: out.fails}, nil
+	return &Result{Columns: out.cols, Deferred: slices.Clone(w.deferred), Rows: out.rows, Limit: -1, Fails: out.fails}, nil
 }
 
 // written returns the rows of the table t that the UPDATE or the DELETE

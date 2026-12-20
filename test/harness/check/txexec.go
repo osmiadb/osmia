@@ -87,6 +87,10 @@ type batchRun struct {
 	// Stream or a Queue of the load on the state of the batch, or what it
 	// gives for its input rows (txChecker.emitFails).
 	emitFails func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error)
+	// emitResult, when it is not nil, returns the output Columns and Deferred
+	// flags of an EMIT ... RETURNING statement using the Stream or Queue
+	// catalog, overlaying created when the batch creates the target.
+	emitResult func(cat *sqlmodel.Catalog, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error)
 	// dlqFails, when it is not nil, returns what an INSERT INTO
 	// dead_letters() gives for its input rows on the state of the batch
 	// (txChecker.dlqFails).
@@ -138,6 +142,9 @@ type batchRun struct {
 	// selfDeletes is the number of the statements of the batch that deleted
 	// a row and a row whose link names it.
 	selfDeletes int
+	// lastResult holds the full sqlmodel.Result of the most recent model
+	// statement executed on b, independently of whether RETURNING was set.
+	lastResult *sqlmodel.Result
 	// outcomes holds what the last statement that ran gave for its input
 	// rows, or nil (takeOutcomes).
 	outcomes *sqlmodel.RowOutcomes
@@ -608,6 +615,22 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		if b.emitFails != nil {
 			out, err := b.emitFails(e, params, b.tenant)
 			b.outcomes = out
+			if err == nil && e.Returning != nil && b.emitResult != nil {
+				var created *catalog.Table
+				name := e.Stream.Name.Name
+				if id, ok := b.ch.streamNames[name]; ok {
+					if st := b.ch.streams[id]; st != nil {
+						created = sqlmodel.EventTable(id, st.Schema)
+					} else if q := b.ch.queues[id]; q != nil {
+						created = sqlmodel.EventTable(id, q.Schema)
+					}
+				}
+				res, rerr := b.emitResult(b.catalog(), created, e, params)
+				if rerr != nil {
+					return nil, rerr
+				}
+				b.lastResult = res
+			}
 			return nil, err
 		}
 		return nil, nil
@@ -716,6 +739,7 @@ func (b *batchRun) runModel(s syntax.Statement, params []history.Value) (*sqlmod
 	}
 	b.fails |= b.tx.Fails()
 	b.outcomes = res.Outcomes
+	b.lastResult = res
 	return res, nil
 }
 
@@ -834,4 +858,12 @@ func (b *batchRun) takeOutcomes() *sqlmodel.RowOutcomes {
 	o := b.outcomes
 	b.outcomes = nil
 	return o
+}
+
+// takeLastResult returns the full sqlmodel.Result of the last model statement
+// executed on b (including counts when RETURNING is absent), and forgets it.
+func (b *batchRun) takeLastResult() *sqlmodel.Result {
+	r := b.lastResult
+	b.lastResult = nil
+	return r
 }

@@ -132,7 +132,7 @@ func CheckSerial(ops []history.Op, steps []SerialStep) []history.Violation {
 		if op.Outcome != history.OK || len(s.Sends) > 0 {
 			continue
 		}
-		if d := diffSerial(op.Response, s.Response, op.Request.Steps()); d != "" {
+		if d := diffSerial(op.Response, s.Response, op.Request); d != "" {
 			vs = append(vs, SerialViolation("the transaction of operation %d, committed at LSN %d, %s", op.ID, s.Commit, d))
 		}
 	}
@@ -145,7 +145,7 @@ func CheckSerial(ops []history.Op, steps []SerialStep) []history.Violation {
 		for _, s := range rs {
 			d := "fails with " + describeSerialError(s)
 			if s.Response != nil {
-				if d = diffSerial(op.Response, s.Response, op.Request.Steps()); d == "" {
+				if d = diffSerial(op.Response, s.Response, op.Request); d == "" {
 					break
 				}
 			}
@@ -177,7 +177,7 @@ func checkSerialSends(ops []history.Op, steps []SerialStep) []history.Violation 
 		if steps[k].Response == nil {
 			return "fails in the serial run"
 		}
-		return diffSerial(ops[i].Response, steps[k].Response, ops[i].Request.Steps())
+		return diffSerial(ops[i].Response, steps[k].Response, ops[i].Request)
 	}
 	if _, ok := matchSends(ops, candidates, succeeded, func(k, i int) bool { return !succeeded[i] || diff(k, i) == "" }); ok {
 		return nil
@@ -279,11 +279,33 @@ func checkSerialEmitForm(e history.EmitResult, k int, where string) string {
 // does not compare those that serialUncompared names, and normalizes only
 // regenerated EventID and non-empty Receipt tokens of Emits after verifying
 // their well-formedness and parity.
-func diffSerial(want, got *history.Response, steps []history.Step) string {
-	w := &history.Response{}
+func diffSerial(want, got *history.Response, req *history.Request) string {
+	var steps []history.Step
+	var keep []bool
 	var kept []history.Step
+	if req != nil && req.Body != nil {
+		steps = req.Steps()
+		if tx, ok := req.Transaction(); ok {
+			tail := len(steps) - min(tx.CommitSteps, len(steps))
+			keep = make([]bool, len(steps))
+			prelude := make([]history.Step, 0, tail)
+			for j, st := range steps[:tail] {
+				if !serialLeftOut(st.SQL) {
+					keep[j] = true
+					prelude = append(prelude, st)
+				}
+			}
+			suffixKept, suffixKeep := checkcore.ProjectSerialSteps(steps[tail:], serialLeftOut)
+			copy(keep[tail:], suffixKeep)
+			kept = append(prelude, suffixKept...)
+		} else {
+			kept, keep = checkcore.ProjectSerialSteps(steps, serialLeftOut)
+		}
+	}
+	w := &history.Response{}
+	var keptRes []history.Step
 	for j, st := range steps {
-		if serialLeftOut(st.SQL) || j >= len(want.Results) {
+		if !keep[j] || j >= len(want.Results) {
 			continue
 		}
 		r := want.Results[j]
@@ -291,7 +313,10 @@ func diffSerial(want, got *history.Response, steps []history.Step) string {
 			r = history.StepResult{}
 		}
 		w.Results = append(w.Results, r)
-		kept = append(kept, st)
+		keptRes = append(keptRes, st)
+	}
+	if len(keptRes) < len(kept) {
+		kept = keptRes
 	}
 	g := &history.Response{Results: slices.Clone(got.Results)}
 	for k, st := range kept {

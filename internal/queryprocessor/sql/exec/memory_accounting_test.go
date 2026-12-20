@@ -108,6 +108,7 @@ func (s *sinkRows) Row(values []types.Value) error {
 	return nil
 }
 
+// Callers must remain non-parallel because runtime.ReadMemStats is process-global.
 func liveHeapBytes() uint64 {
 	runtime.GC()
 	runtime.GC()

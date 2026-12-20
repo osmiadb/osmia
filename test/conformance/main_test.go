@@ -250,15 +250,57 @@ func build(pkg, out, tags string) error {
 // such as the 64 MiB of the memtables that snapshots hold.
 const childMemoryLimit = "2GiB"
 
-// testMemory is the memory that one test may use with its osmia processes:
-// the limit of one process, childMemoryLimit. Most tests run one server,
-// and the tests of several servers run small ones.
-const testMemory = 2 << 30
+const (
+	// serverMemory is the admission weight of one osmia process without the
+	// race detector: childMemoryLimit (2 GiB).
+	serverMemory procrunner.MemoryBytes = 2 << 30
+	// largeServerMemory is the admission weight of one osmia process in a
+	// scenario that sets large without the race detector. On a 16 GiB runner
+	// (12 GiB budget), this allows at most three large scenarios at once,
+	// matching the ~2.4 GiB server peak plus client memory.
+	largeServerMemory procrunner.MemoryBytes = 4 << 30
+	// raceServerMemory is the admission weight of one osmia process with the
+	// race detector (up to ~5 GiB RSS per server). On a 16 GiB runner
+	// (12 GiB budget), this allows at most two single-server -race tests at
+	// once and clamps 3-node -race tests (15 GiB) to the full budget so they
+	// run exclusively.
+	raceServerMemory procrunner.MemoryBytes = 5 << 30
+)
 
-// admission bounds the tests that run at the same time, so that their osmia
-// processes together fit in the memory of the machine. parallel admits a
-// test. It has no bound in a child process of a self-test.
-var admission = procrunner.NewAdmission(testMemory)
+// serverWeight returns the upfront admission weight for one osmia server.
+// Large scenarios under the race detector reserve the full budget so they run
+// exclusively; without the race detector, they reserve at least a quarter of
+// the budget (and at least largeServerMemory) to bound CPU and memory use.
+func serverWeight(large bool) procrunner.MemoryBytes {
+	budget := admission.Budget()
+	if raceDetector {
+		if large && budget > 0 {
+			return budget
+		}
+		return raceServerMemory
+	}
+	if large {
+		if budget > 0 {
+			return max(largeServerMemory, budget/4)
+		}
+		return largeServerMemory
+	}
+	return serverMemory
+}
+
+// admission bounds the total weight of the leaf tests that run osmia processes
+// at the same time, so that their processes together fit in the memory of the
+// machine. Each leaf test reserves its full weight upfront; see runScenario
+// and startReadOnlyIn. It has no bound in a child process of a self-test.
+var admission = newDefaultAdmission()
+
+func newDefaultAdmission() *procrunner.Admission {
+	budget, ok := procrunner.MachineMemoryBudget()
+	if !ok {
+		return procrunner.NewAdmission(0)
+	}
+	return procrunner.NewAdmission(budget)
+}
 
 // osmiaEnv returns env, with GOMEMLIMIT=childMemoryLimit added unless env
 // sets GOMEMLIMIT. A test gives it as the environment of each osmia process

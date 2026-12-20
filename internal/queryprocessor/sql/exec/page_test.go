@@ -630,6 +630,9 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 	if toks.Next == "" {
 		t.Fatalf("expected non-empty next_page_token")
 	}
+	if acct.Memory() != 0 {
+		t.Fatalf("StreamPage page 1 left %d accounted bytes, want 0", acct.Memory())
+	}
 	// Follow next_page_token and verify next 3 rows also succeed within memory bound.
 	acct2 := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	sink2 := &pageStreamSink{}
@@ -640,6 +643,9 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 		if got := sink2.rows[i][0].AsInt64(); got != wantID {
 			t.Errorf("page 2 row %d id = %d, want %d", i, got, wantID)
 		}
+	}
+	if acct2.Memory() != 0 {
+		t.Fatalf("StreamPage page 2 left %d accounted bytes, want 0", acct2.Memory())
 	}
 }
 

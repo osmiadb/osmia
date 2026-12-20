@@ -20,25 +20,19 @@ import (
 // A test of a limit of a size sends, receives, or makes the server hold
 // values near that limit: tens of MiB, and up to 256 MiB. Its scenario sets
 // large. A combination of such a scenario keeps about one CPU busy, and its
-// server and its client take up to 2 GiB. With the race detector, it runs
-// about 15 times as long, and takes up to 5 GiB. A runner of CI has four
-// CPUs and 16 GiB.
+// server and its client take up to 2 GiB (more for catalog/definition limits).
+// With the race detector, it runs about 15 times as long, and takes up to
+// 5 GiB. A runner of CI has four CPUs and 16 GiB.
 //
-// So at most largeValuesAtOnce combinations hold large values at once, and
-// only one combination of each such scenario runs, unless the flag
-// -large-all asks for every combination. The other combinations differ only
-// in the entry point, the configuration, and the send mode, and the tests
-// of small values run each of them. With the race detector, one
-// combination runs even with the flag: the race detector looks for data
-// races in the code that runs. With the flag and without the race detector,
-// every combination runs, and the runner checks that they give the same
-// outcomes.
-func largeValuesAtOnce() int {
-	if raceDetector {
-		return 1
-	}
-	return 4
-}
+// Large-value concurrency is folded directly into admission weights (see
+// serverWeight in main_test.go) so there is a single admission lock order.
+// Only one combination of each large scenario runs, unless the flag -large-all
+// asks for all without the race detector. The other combinations differ only
+// in the entry point, the configuration, and the send mode, and the tests of
+// small values run each of them. With the race detector, one combination runs
+// even with the flag: the race detector looks for data races in the code that
+// runs. With the flag and without the race detector, every combination runs,
+// and the runner checks that they give the same outcomes.
 
 // largeAll is the flag -large-all.
 var largeAll = flag.Bool("large-all", false, "run each scenario of large values in every combination, when the test binary has no race detector")
@@ -73,37 +67,27 @@ func largeCombination(cs []combination) combination {
 // receives a message of more bytes holds large values.
 const largeMessageBytes = 8 << 20
 
-// largeValues holds a place for each test that holds large values now.
-var largeValues = make(chan struct{}, largeValuesAtOnce())
-
-// largeHolders marks the tests that hold a place of largeValues.
+// largeHolders marks the tests that are declared to hold large values.
 var largeHolders = &byTest[bool]{values: map[string]bool{}}
 
-// holdLargeValues waits for a place among the tests that hold large values,
-// and keeps it for t until t ends. runScenario calls it for each
-// combination of a scenario that sets large, before the combination starts
-// its servers, so that the place covers their memory too.
-func holdLargeValues(t *testing.T) {
+// markLargeValues records that t (and its subtests) is allowed to send or
+// receive messages larger than largeMessageBytes.
+func markLargeValues(t *testing.T) {
 	t.Helper()
-	largeValues <- struct{}{}
-	// The cleanup that t.Cleanup registers first runs last, after the
-	// cleanups that stop the servers of t.
-	t.Cleanup(func() { <-largeValues })
 	largeHolders.set(t, true)
 }
 
-// holdLargeValuesWhile waits for a place among the tests that hold large
-// values, runs f, and gives the place back when f ends. f must not wait for
-// another test: that test may wait for the place.
-func holdLargeValuesWhile(f func()) {
-	largeValues <- struct{}{}
-	defer func() { <-largeValues }()
-	f()
+// holdLargeValues reserves large-value admission weight for t (a no-op if t
+// or an ancestor already holds a reservation) and marks t in largeHolders.
+func holdLargeValues(t *testing.T) {
+	t.Helper()
+	admission.AdmitWeight(t, serverWeight(true))
+	markLargeValues(t)
 }
 
 // newConnectClient returns a client of transport for t. The client fails t
 // when it sends or receives a message larger than largeMessageBytes, and t
-// or a test that t is a subtest of does not hold a place of largeValues.
+// or a test that t is a subtest of is not in largeHolders.
 func newConnectClient(t *testing.T, transport connect.Transport) *connect.Client {
 	return newConnectClientWith(t, transport)
 }
@@ -147,7 +131,7 @@ func (s *sizeCheckedStream) Receive(msg any) error {
 }
 
 // check fails the test of s when msg is larger than largeMessageBytes, and
-// the test does not hold a place of largeValues.
+// the test is not in largeHolders.
 func (s *sizeCheckedStream) check(verb string, msg any) {
 	m, ok := msg.(proto.Message)
 	if !ok {

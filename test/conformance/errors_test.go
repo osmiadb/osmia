@@ -297,6 +297,9 @@ func TestErrorsMessageDoesNotDependOnTheLanguage(t *testing.T) {
 				s := startInWithEnv(t, c.configuration, env)
 				_, err := malformedClient(t, s, c.entryPoint, header).GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 				messages[i] = decodeError(t, err).message
+				if code := s.stop(t); code != 0 {
+					t.Errorf("osmia exited with %d after SIGTERM, want 0", code)
+				}
 			}
 			if messages[0] != messages[1] {
 				t.Errorf("the message with LANG and Accept-Language of Japanese differs from the message without them")

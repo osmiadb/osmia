@@ -269,16 +269,9 @@ func runScenario(t *testing.T, s scenario) {
 		t.Fatal("the scenario supports no combination that can run")
 	}
 	cc := compareCombinations(t)
-	run := s.run
+	var only combination
 	if s.large {
-		only := largeCombination(cs)
-		run = func(t *testing.T, c combination) {
-			if largeOnce() && c != only {
-				t.Skip(largeSkip(only))
-			}
-			holdLargeValues(t)
-			s.run(t, c)
-		}
+		only = largeCombination(cs)
 	}
 	for _, c := range cs {
 		if c.name() == "" {
@@ -286,17 +279,28 @@ func runScenario(t *testing.T, s scenario) {
 			if !s.skipAudit {
 				startCombinationAudit(t, c)
 			}
-			run(t, c)
+			admission.AdmitWeight(t, serverWeight(s.large))
+			if s.large {
+				markLargeValues(t)
+			}
+			s.run(t, c)
 			continue
 		}
 		t.Run(c.name(), func(t *testing.T) {
 			t.Parallel()
+			if s.large && largeOnce() && c != only {
+				t.Skip(largeSkip(only))
+			}
 			clientModes.set(t, c.sendMode)
 			if !s.skipAudit {
 				startCombinationAudit(t, c)
 			}
 			cc.track(t, c)
-			run(t, c)
+			admission.AdmitWeight(t, serverWeight(s.large))
+			if s.large {
+				markLargeValues(t)
+			}
+			s.run(t, c)
 		})
 	}
 	for _, c := range s.excluded() {

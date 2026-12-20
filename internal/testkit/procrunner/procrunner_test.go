@@ -319,21 +319,24 @@ func TestStartOfAMissingProgramFails(t *testing.T) {
 	}
 }
 
-func TestAdmissionHoldsOneSlotForEachTopLevelTest(t *testing.T) {
+func TestAdmissionHoldsWeightPerLeafTest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := newAdmission(2)
-		if !a.acquire("A") || !a.acquire("B") {
-			t.Fatal("the first two tests got no slot")
+		a := NewAdmission(4)
+		if !a.acquire("A", 2) || !a.acquire("B", 2) {
+			t.Fatal("the first two tests got no weight")
 		}
-		if a.acquire("A") {
-			t.Error("a second admission of a test that holds a slot took another slot")
+		if a.acquire("A", 2) {
+			t.Error("a second admission of a test that holds weight took more weight")
+		}
+		if a.acquire("A/sub", 2) {
+			t.Error("a subtest of a test that holds weight took more weight")
 		}
 		var mu sync.Mutex
 		var admitted []string
 		var wg sync.WaitGroup
 		for _, name := range []string{"C", "D"} {
 			wg.Go(func() {
-				a.acquire(name)
+				a.acquire(name, 2)
 				mu.Lock()
 				admitted = append(admitted, name)
 				mu.Unlock()
@@ -341,17 +344,197 @@ func TestAdmissionHoldsOneSlotForEachTopLevelTest(t *testing.T) {
 		}
 		synctest.Wait()
 		if len(admitted) != 0 {
-			t.Fatalf("%q got a slot while two tests held both slots", admitted)
+			t.Fatalf("%q got weight while two tests held the full budget", admitted)
 		}
 		a.release("A")
 		synctest.Wait()
 		if len(admitted) != 1 {
-			t.Fatalf("%q got a slot after one test ended, want one test", admitted)
+			t.Fatalf("%q got weight after one test ended, want one test", admitted)
 		}
 		a.release("B")
 		wg.Wait()
 		if len(admitted) != 2 {
-			t.Fatalf("%q got a slot after two tests ended, want both tests", admitted)
+			t.Fatalf("%q got weight after two tests ended, want both tests", admitted)
+		}
+	})
+}
+
+func TestAdmissionBroadcastPreventsLostWakeup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 12
+		a := NewAdmission(budget)
+		if !a.acquire("holder", budget) {
+			t.Fatal("holder did not acquire budget")
+		}
+		// Queue one heavy waiter followed by three light waiters that all fit
+		// once the heavy waiter releases. With Signal() instead of Broadcast(),
+		// releasing holder or advancing serving strands the light waiters.
+		var mu sync.Mutex
+		var order []string
+		record := func(name string) {
+			mu.Lock()
+			order = append(order, name)
+			mu.Unlock()
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			a.acquire("heavy", budget)
+			record("heavy")
+		})
+		synctest.Wait()
+		for _, name := range []string{"light1", "light2", "light3"} {
+			wg.Go(func() {
+				a.acquire(name, 2)
+				record(name)
+			})
+			synctest.Wait()
+		}
+		if len(order) != 0 {
+			t.Fatalf("%q entered while holder held full budget", order)
+		}
+		a.release("holder")
+		synctest.Wait()
+		if !slices.Equal(order, []string{"heavy"}) {
+			t.Fatalf("after holder released, got %q, want [heavy]", order)
+		}
+		a.release("heavy")
+		wg.Wait()
+		if len(order) != 4 || order[0] != "heavy" {
+			t.Fatalf("after heavy released, got %q, want heavy first followed by the three light waiters", order)
+		}
+		if got := slices.Sorted(slices.Values(order[1:])); !slices.Equal(got, []string{"light1", "light2", "light3"}) {
+			t.Fatalf("after heavy released, light waiters = %q, want [light1 light2 light3]", got)
+		}
+	})
+}
+
+func TestAdmissionFIFOPreventsHeavyWaiterStarvation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 12
+		a := NewAdmission(budget)
+		if !a.acquire("init1", 6) || !a.acquire("init2", 6) {
+			t.Fatal("initial holders did not acquire budget")
+		}
+		var mu sync.Mutex
+		var order []string
+		record := func(name string) {
+			mu.Lock()
+			order = append(order, name)
+			mu.Unlock()
+		}
+		var wg sync.WaitGroup
+		// Oversized 15 > 12 request is clamped to budget (12).
+		wg.Go(func() {
+			a.acquire("heavy-clamped", 15)
+			record("heavy-clamped")
+		})
+		synctest.Wait()
+		// Light waiters arrive continuously while init1 frees half the budget;
+		// without FIFO ticket ordering, they would overtake heavy-clamped.
+		a.release("init1")
+		synctest.Wait()
+		for _, name := range []string{"light-a", "light-b", "light-c"} {
+			wg.Go(func() {
+				a.acquire(name, 2)
+				record(name)
+			})
+			synctest.Wait()
+		}
+		if len(order) != 0 {
+			t.Fatalf("newcomers %q overtook waiting heavy-clamped reservation", order)
+		}
+		a.release("init2")
+		synctest.Wait()
+		if !slices.Equal(order, []string{"heavy-clamped"}) {
+			t.Fatalf("got %q after initial holders drained, want [heavy-clamped]", order)
+		}
+		if a.used != budget {
+			t.Fatalf("used = %d for clamped oversized reservation, want %d", a.used, budget)
+		}
+		a.release("heavy-clamped")
+		wg.Wait()
+		// The three light waiters all fit concurrently once heavy-clamped
+		// releases, so their post-acquire record() calls can interleave.
+		if len(order) != 4 || order[0] != "heavy-clamped" {
+			t.Fatalf("got %q, want heavy-clamped first followed by the three light waiters", order)
+		}
+		if got := slices.Sorted(slices.Values(order[1:])); !slices.Equal(got, []string{"light-a", "light-b", "light-c"}) {
+			t.Fatalf("light waiters = %q, want [light-a light-b light-c]", got)
+		}
+	})
+}
+
+func TestAdmissionServesWaitersInFIFOOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 12
+		a := NewAdmission(budget)
+		if !a.acquire("holder", budget) {
+			t.Fatal("holder did not acquire budget")
+		}
+		var mu sync.Mutex
+		var order []string
+		record := func(name string) {
+			mu.Lock()
+			order = append(order, name)
+			mu.Unlock()
+		}
+		var wg sync.WaitGroup
+		// Each waiter requires the full budget so only the head ticket can
+		// enter on each release, making the recorded order strictly FIFO.
+		for _, name := range []string{"first", "second", "third"} {
+			wg.Go(func() {
+				a.acquire(name, budget)
+				record(name)
+			})
+			synctest.Wait()
+		}
+		a.release("holder")
+		synctest.Wait()
+		if !slices.Equal(order, []string{"first"}) {
+			t.Fatalf("after holder released, got %q, want [first]", order)
+		}
+		a.release("first")
+		synctest.Wait()
+		if !slices.Equal(order, []string{"first", "second"}) {
+			t.Fatalf("after first released, got %q, want [first second]", order)
+		}
+		a.release("second")
+		wg.Wait()
+		if !slices.Equal(order, []string{"first", "second", "third"}) {
+			t.Fatalf("after second released, got %q, want [first second third]", order)
+		}
+		a.release("third")
+	})
+}
+
+func TestAdmissionClampsOversizedWeightAndIgnoresDoubleRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := NewAdmission(10)
+		if !a.acquire("big", 50) {
+			t.Fatal("oversized reservation did not acquire empty budget")
+		}
+		var wg sync.WaitGroup
+		var entered atomic.Bool
+		wg.Go(func() {
+			a.acquire("small", 1)
+			entered.Store(true)
+		})
+		synctest.Wait()
+		if entered.Load() {
+			t.Fatal("small reservation ran concurrently with clamped oversized reservation")
+		}
+		a.release("big")
+		a.release("big")
+		wg.Wait()
+		if !entered.Load() {
+			t.Fatal("small reservation did not acquire after big released")
+		}
+		if a.used != 1 {
+			t.Fatalf("used = %d after double release and small acquire, want 1", a.used)
+		}
+		a.release("small")
+		if a.used != 0 {
+			t.Fatalf("used = %d after releasing all, want 0", a.used)
 		}
 	})
 }
@@ -362,12 +545,12 @@ func TestAdmissionHoldsOneSlotForEachTopLevelTest(t *testing.T) {
 const admissionEnv = "PROCRUNNER_ADMISSION"
 
 // TestAdmitWaitsWithoutAPlaceOfParallel runs three parallel tests with one
-// slot, in a child process where -parallel lets one test run at a time. Each
-// admitted test runs parallel subtests, which need the place. The testing
+// budget unit, in a child process where -parallel lets one test run at a time.
+// Each admitted test runs parallel subtests, which need the place. The testing
 // package gives a free place to the tests in the order in which they began
 // to wait for it, and the other tests waited first. So a test that held its
-// place while it waited for the slot would leave the subtests no place, and
-// the child would not end before its limit.
+// place while it waited for the reservation would leave the subtests no place,
+// and the child would not end before its limit.
 func TestAdmitWaitsWithoutAPlaceOfParallel(t *testing.T) {
 	if os.Getenv(admissionEnv) == "" {
 		exe, err := os.Executable()
@@ -385,13 +568,13 @@ func TestAdmitWaitsWithoutAPlaceOfParallel(t *testing.T) {
 		}
 		return
 	}
-	a := newAdmission(1)
+	a := NewAdmission(1)
 	var admitted, most atomic.Int32
 	t.Run("tests", func(t *testing.T) {
 		for i := range 3 {
 			t.Run(strconv.Itoa(i), func(t *testing.T) {
 				t.Parallel()
-				a.admit(t, t.Name())
+				a.admit(t, t.Name(), 1)
 				n := admitted.Add(1)
 				for {
 					m := most.Load()
@@ -407,45 +590,280 @@ func TestAdmitWaitsWithoutAPlaceOfParallel(t *testing.T) {
 		}
 	})
 	if got := most.Load(); got != 1 {
-		t.Errorf("%d tests held the one slot at once, want 1", got)
+		t.Errorf("%d tests held the full budget at once, want 1", got)
 	}
 }
 
 func TestAdmissionWithoutABoundAdmitsEveryTest(t *testing.T) {
-	a := newAdmission(0)
+	a := NewAdmission(0)
 	for i := range 100 {
-		if !a.acquire(strconv.Itoa(i)) {
-			t.Fatalf("test %d got no slot", i)
+		if !a.acquire(strconv.Itoa(i), 1<<30) {
+			t.Fatalf("test %d got no reservation", i)
 		}
 	}
 }
 
 func TestAdmitIsReentrantForTheSubtestsOfATest(t *testing.T) {
-	a := newAdmission(1)
-	a.Admit(t)
+	a := NewAdmission(1)
+	a.AdmitWeight(t, 1)
+	// Repeating on the same leaf test must be a re-entrant no-op.
+	a.AdmitWeight(t, 1)
 	t.Run("subtest", func(t *testing.T) {
-		// The top-level test holds the only slot, so a wait here would never
+		// The parent test holds the full budget, so a wait here would never
 		// end.
-		a.Admit(t)
+		a.AdmitWeight(t, 1)
 	})
-	if !a.held[t.Name()] {
-		t.Errorf("the test holds no slot after Admit")
+	if _, ok := a.held[t.Name()]; !ok {
+		t.Errorf("the test holds no reservation after AdmitWeight")
 	}
 }
 
-func TestNewAdmissionHasAtLeastOneSlot(t *testing.T) {
-	if _, ok := totalMemory(); !ok {
-		if s := NewAdmission(1 << 30).Slots(); s != 0 {
-			t.Errorf("Slots = %d without the memory of the machine, want 0 for no bound", s)
+func TestAdmitSeparatesSiblingLeafTests(t *testing.T) {
+	a := NewAdmission(1)
+	var ran int
+	t.Run("first", func(t *testing.T) {
+		a.AdmitWeight(t, 1)
+		if !a.holds(t.Name()) {
+			t.Error("first holds no reservation")
+		}
+		ran++
+	})
+	if a.holds(t.Name()) {
+		t.Error("parent test unexpectedly holds reservation after first finished")
+	}
+	t.Run("second", func(t *testing.T) {
+		a.AdmitWeight(t, 1)
+		if !a.holds(t.Name()) {
+			t.Error("second holds no reservation")
+		}
+		ran++
+	})
+	if ran != 2 {
+		t.Fatalf("ran = %d, want 2", ran)
+	}
+}
+
+func TestMachineMemoryBudgetMatchesTotalMemory(t *testing.T) {
+	total, ok := totalMemory()
+	budget, gotOK := MachineMemoryBudget()
+	if gotOK != ok {
+		t.Fatalf("MachineMemoryBudget ok = %v, want %v", gotOK, ok)
+	}
+	if ok && budget != MemoryBytes(total/4*memoryShare) {
+		t.Fatalf("MachineMemoryBudget = %d, want %d", budget, total/4*memoryShare)
+	}
+}
+
+func TestAdmissionSameNameConcurrentDoesNotDoubleCharge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := NewAdmission(4)
+		if !a.acquire("H", 4) {
+			t.Fatal("holder did not acquire budget")
+		}
+		var wg sync.WaitGroup
+		var won atomic.Int32
+		for range 2 {
+			wg.Go(func() {
+				if a.acquire("X", 2) {
+					won.Add(1)
+				}
+			})
+		}
+		synctest.Wait()
+		a.release("H")
+		wg.Wait()
+		if got := won.Load(); got != 1 {
+			t.Fatalf("concurrent acquire(X) returned true %d times, want 1", got)
+		}
+		if a.used != 2 || a.held["X"] != 2 {
+			t.Fatalf("after H released: used=%d held[X]=%d, want 2 and 2", a.used, a.held["X"])
+		}
+		a.release("X")
+		if a.used != 0 || len(a.held) != 0 {
+			t.Fatalf("after X released: used=%d held=%v, want 0 and empty", a.used, a.held)
+		}
+		if !a.acquire("Z", 4) {
+			t.Fatal("full-budget waiter did not acquire after X released")
+		}
+	})
+}
+
+func TestAdmissionConcurrentAncestorWaiterDoesNotDeadlockOnOversizedWeight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := NewAdmission(4)
+		if !a.acquire("H", 4) {
+			t.Fatal("holder did not acquire budget")
+		}
+		var wg sync.WaitGroup
+		var parentWon, childWon atomic.Bool
+		wg.Go(func() { parentWon.Store(a.acquire("P", 2)) })
+		synctest.Wait()
+		wg.Go(func() { childWon.Store(a.acquire("P/sub", 4)) })
+		synctest.Wait()
+		a.release("H")
+		wg.Wait()
+		if !parentWon.Load() || childWon.Load() {
+			t.Fatalf("parentWon=%v childWon=%v, want true and false", parentWon.Load(), childWon.Load())
+		}
+		if a.used != 2 {
+			t.Fatalf("used=%d, want 2", a.used)
+		}
+		a.release("P")
+		if a.used != 0 {
+			t.Fatalf("used=%d after release, want 0", a.used)
+		}
+	})
+}
+
+const (
+	admitFilteredEnv     = "PROCRUNNER_ADMIT_FILTERED"
+	admitFilteredFullEnv = "PROCRUNNER_ADMIT_FILTERED_FULL"
+	admitZeroEnv         = "PROCRUNNER_ADMIT_ZERO"
+)
+
+func TestAdmitWeightAcquiresWhenAdmitSubtestFilteredOut(t *testing.T) {
+	if os.Getenv(admitFilteredEnv) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"-test.run=^" + t.Name() + "$/combo"}
+		p, err := Start(context.Background(), Command{Path: exe, Args: args, Env: []string{admitFilteredEnv + "=1"}, Limit: time.Minute}, func(b []byte) string { return string(b) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit, err := p.Wait()
+		if err != nil || exit.Code() != 0 {
+			t.Errorf("child = %v, %v, want exit 0; stdout: %q; stderr: %q", exit, err, p.Lines(Stdout), p.Lines(Stderr))
 		}
 		return
 	}
-	if s := NewAdmission(1 << 62).Slots(); s != 1 {
-		t.Errorf("Slots = %d for tests larger than the machine, want 1", s)
+	a := NewAdmission(1)
+	name := t.Name()
+	t.Cleanup(func() {
+		if a.holds(name) {
+			t.Errorf("%s still holds reservation after cleanup", name)
+		}
+	})
+	a.AdmitWeight(t, 1)
+	if !a.Holds(t) {
+		t.Fatalf("%s holds no reservation when admit subtest is filtered out", name)
 	}
-	if s := NewAdmission(1 << 20).Slots(); s < 2 {
-		t.Errorf("Slots = %d for tests of 1 MiB, want more than 1", s)
+	t.Run("combo", func(t *testing.T) {
+		if !a.Holds(t) {
+			t.Fatalf("%s holds no reservation under filtered -run", t.Name())
+		}
+	})
+}
+
+func TestAdmitWeightFilteredOutFailsWhenUnavailable(t *testing.T) {
+	if os.Getenv(admitFilteredFullEnv) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"-test.run=^" + t.Name() + "$/combo", "-test.parallel=1"}
+		p, err := Start(context.Background(), Command{Path: exe, Args: args, Env: []string{admitFilteredFullEnv + "=1"}, Limit: time.Minute}, func(b []byte) string { return string(b) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit, err := p.Wait()
+		if err != nil || exit.Code() != 1 {
+			t.Fatalf("child = %v, %v, want exit 1; stdout: %q; stderr: %q", exit, err, p.Lines(Stdout), p.Lines(Stderr))
+		}
+		if !slices.ContainsFunc(p.Lines(Stdout), func(line string) bool {
+			return strings.Contains(line, `filtered out the "admit" subtest`)
+		}) {
+			t.Errorf("stdout %q does not explain filtered \"admit\" subtest", p.Lines(Stdout))
+		}
+		return
 	}
+	a := NewAdmission(1)
+	if !a.acquire("holder", 1) {
+		t.Fatal("holder did not acquire budget")
+	}
+	t.Cleanup(func() { a.release("holder") })
+	a.AdmitWeight(t, 1)
+	t.Run("combo", func(t *testing.T) {
+		t.Error("combo ran without admission")
+	})
+}
+
+func TestAdmissionTryAcquire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		unbounded := NewAdmission(0)
+		if acquired, ok := unbounded.tryAcquire("u", 1); acquired || !ok || len(unbounded.held) != 0 {
+			t.Fatalf("unbounded tryAcquire = (%v, %v) held=%v, want (false, true) and empty", acquired, ok, unbounded.held)
+		}
+
+		a := NewAdmission(2)
+		if acquired, ok := a.tryAcquire("fit", 1); !acquired || !ok || a.used != 1 {
+			t.Fatalf("fit tryAcquire = (%v, %v) used=%d, want (true, true) and 1", acquired, ok, a.used)
+		}
+		// Same name and descendant are re-entrant no-ops.
+		if acquired, ok := a.tryAcquire("fit", 1); acquired || !ok || a.used != 1 {
+			t.Fatalf("same-name tryAcquire = (%v, %v) used=%d, want (false, true) and 1", acquired, ok, a.used)
+		}
+		if acquired, ok := a.tryAcquire("fit/sub", 2); acquired || !ok || a.used != 1 {
+			t.Fatalf("descendant tryAcquire = (%v, %v) used=%d, want (false, true) and 1", acquired, ok, a.used)
+		}
+		// Queue a waiter needing the full budget; a smaller tryAcquire must not
+		// bypass the waiting head even though 1 byte is still free.
+		var wg sync.WaitGroup
+		var queuedWon atomic.Bool
+		wg.Go(func() { queuedWon.Store(a.acquire("queued", 2)) })
+		synctest.Wait()
+		if acquired, ok := a.tryAcquire("bypass", 1); acquired || ok || a.used != 1 {
+			if acquired {
+				a.release("bypass")
+			}
+			t.Errorf("bypass tryAcquire = (%v, %v) used=%d, want (false, false) and 1", acquired, ok, a.used)
+		}
+		a.release("fit")
+		wg.Wait()
+		if !queuedWon.Load() || a.used != 2 {
+			t.Fatalf("queuedWon=%v used=%d, want true and 2", queuedWon.Load(), a.used)
+		}
+		// Budget is full with no waiter queued.
+		if acquired, ok := a.tryAcquire("full", 1); acquired || ok || a.used != 2 {
+			t.Fatalf("full tryAcquire = (%v, %v) used=%d, want (false, false) and 2", acquired, ok, a.used)
+		}
+		a.release("queued")
+		// Oversized weight clamps to budget when empty and unqueued.
+		if acquired, ok := a.tryAcquire("over", 5); !acquired || !ok || a.used != 2 || a.held["over"] != 2 {
+			t.Fatalf("over tryAcquire = (%v, %v) used=%d held[over]=%d, want (true, true), 2, 2", acquired, ok, a.used, a.held["over"])
+		}
+		a.release("over")
+		if a.used != 0 || len(a.held) != 0 {
+			t.Fatalf("after release: used=%d held=%v, want 0 and empty", a.used, a.held)
+		}
+	})
+}
+
+func TestAdmitWeightRejectsZero(t *testing.T) {
+	if os.Getenv(admitZeroEnv) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"-test.run=^" + t.Name() + "$"}
+		p, err := Start(context.Background(), Command{Path: exe, Args: args, Env: []string{admitZeroEnv + "=1"}, Limit: time.Minute}, func(b []byte) string { return string(b) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit, err := p.Wait()
+		if err != nil || exit.Code() != 1 {
+			t.Fatalf("child = %v, %v, want exit 1; stdout: %q; stderr: %q", exit, err, p.Lines(Stdout), p.Lines(Stderr))
+		}
+		if !slices.ContainsFunc(p.Lines(Stdout), func(line string) bool {
+			return strings.Contains(line, "admission weight must be positive")
+		}) {
+			t.Errorf("stdout %q does not report non-positive admission weight", p.Lines(Stdout))
+		}
+		return
+	}
+	a := NewAdmission(1)
+	a.AdmitWeight(t, 0)
 }
 
 func TestUntilReportsWhetherTheConditionHeld(t *testing.T) {
@@ -522,8 +940,8 @@ func TestAssertQuietForFailsAtTheFirstNoise(t *testing.T) {
 }
 
 func TestAdmitWithoutABoundRunsNoSubtest(t *testing.T) {
-	a := newAdmission(0)
-	a.Admit(t)
+	a := NewAdmission(0)
+	a.AdmitWeight(t, 1)
 	ran := false
 	t.Run("after", func(t *testing.T) { ran = true })
 	if !ran {

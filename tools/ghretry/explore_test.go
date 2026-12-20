@@ -284,3 +284,233 @@ func TestNextFilesTheIssueOfAFailureOfReport(t *testing.T) {
 		}
 	}
 }
+
+// reportRoundWith runs the report issue-writing step of explore.yml with
+// optional runner temp setup and extra environment variables.
+func reportRoundWith(t *testing.T, f *fake, rows string, setup func(temp string), extraEnv ...string) string {
+	t.Helper()
+	temp := t.TempDir()
+	write(t, filepath.Join(temp, "round", "rows.tsv"), rows)
+	if setup != nil {
+		setup(temp)
+	}
+	f.respond(t, "repos/o/r/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=50", "")
+	env := append([]string{
+		"GH_REPO=o/r", "GH_TOKEN=token", "RUNNER_TEMP=" + temp, "GITHUB_RUN_ID=1", "GITHUB_STEP_SUMMARY=" + filepath.Join(temp, "summary"),
+		"SHA=0123abcd", "REF=main", "ISSUES=true", "RUN_URL=https://github.com/o/r/actions/runs/1",
+	}, extraEnv...)
+	code, _, stderr := f.bash(t, runBlock(t, explore, "Write the failures, and the issues to file"), env...)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+	}
+	return filepath.Join(temp, "issues")
+}
+
+// markRerunPassed records a passing isolated rerun for the listed test rows
+// (or a runner-level row when pkg is "-") on runner name so explore.yml
+// classifies them as bug instead of regression.
+func markRerunPassed(t *testing.T, temp, name string, tests [][2]string) {
+	t.Helper()
+	again := filepath.Join(temp, "again", "again-"+name+"-1")
+	write(t, filepath.Join(again, "result"), "passed\n")
+	var times strings.Builder
+	for _, pt := range tests {
+		if pt[0] != "-" {
+			times.WriteString(pt[0] + "\t" + pt[1] + "\t10\n")
+		}
+	}
+	if times.Len() > 0 {
+		write(t, filepath.Join(again, "p.times"), times.String())
+	}
+}
+
+// issueTitles reads every *.title file in dir keyed by issue stem.
+func issueTitles(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range entries {
+		if stem, ok := strings.CutSuffix(e.Name(), ".title"); ok {
+			got[stem] = strings.TrimSpace(readFile(t, filepath.Join(dir, e.Name())))
+		}
+	}
+	return got
+}
+
+func TestExploreCollapseClassification(t *testing.T) {
+	t.Run("normal flake files bug-1 when no collapse triggers", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "p\tgithub.com/osmiadb/osmia/internal/a\tTestA\tfailed\t1 of 1\n"
+		dir := reportRoundWith(t, f, rows, func(temp string) {
+			markRerunPassed(t, temp, "p", [][2]string{{"github.com/osmiadb/osmia/internal/a", "TestA"}})
+		}, "COLLAPSE_MIN_VICTIMS=3")
+		got := issueTitles(t, dir)
+		if _, ok := got["collapse"]; ok {
+			t.Fatalf("unexpected collapse issue: %v", got)
+		}
+		if len(got) != 1 || got["bug-1"] != "TestA of internal/a fails in some runs on main" {
+			t.Fatalf("issues = %v, want single bug-1 for TestA", got)
+		}
+	})
+
+	t.Run("victim threshold consolidates bug rows into one collapse issue", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "p\tgithub.com/osmiadb/osmia/internal/a\tTestA\tfailed\t1 of 1\n" +
+			"p\tgithub.com/osmiadb/osmia/internal/b\tTestB\tfailed\t1 of 1\n" +
+			"p\tgithub.com/osmiadb/osmia/internal/c\tTestC\tfailed\t1 of 1\n"
+		dir := reportRoundWith(t, f, rows, func(temp string) {
+			markRerunPassed(t, temp, "p", [][2]string{
+				{"github.com/osmiadb/osmia/internal/a", "TestA"},
+				{"github.com/osmiadb/osmia/internal/b", "TestB"},
+				{"github.com/osmiadb/osmia/internal/c", "TestC"},
+			})
+		}, "COLLAPSE_MIN_VICTIMS=3")
+		got := issueTitles(t, dir)
+		if len(got) != 1 || got["collapse"] != "Runner collapses on main" {
+			t.Fatalf("issues = %v, want only Runner collapses on main", got)
+		}
+		body := readFile(t, filepath.Join(dir, "collapse.body"))
+		if !strings.Contains(body, "| p | shard-collapse | 3 |") {
+			t.Errorf("collapse.body missing shard-collapse summary:\n%s", body)
+		}
+	})
+
+	t.Run("runner-level kinds consolidate into collapse issue", func(t *testing.T) {
+		for _, kind := range []string{"job", "error", "none"} {
+			t.Run(kind, func(t *testing.T) {
+				f := newFake(t, "", "")
+				rows := "p\t-\t-\t" + kind + "\t1 of 1\n"
+				dir := reportRoundWith(t, f, rows, func(temp string) {
+					markRerunPassed(t, temp, "p", [][2]string{{"-", "-"}})
+				})
+				got := issueTitles(t, dir)
+				if len(got) != 1 || got["collapse"] != "Runner collapses on main" {
+					t.Fatalf("kind %s issues = %v, want only Runner collapses on main", kind, got)
+				}
+				body := readFile(t, filepath.Join(dir, "collapse.body"))
+				if !strings.Contains(body, "| p | "+kind+" | 1 |") {
+					t.Errorf("collapse.body missing reason %s:\n%s", kind, body)
+				}
+			})
+		}
+	})
+
+	t.Run("oom marker with one bug row consolidates into collapse issue", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "p\tgithub.com/osmiadb/osmia/internal/a\tTestA\tfailed\t1 of 1\n"
+		dir := reportRoundWith(t, f, rows, func(temp string) {
+			write(t, filepath.Join(temp, "units", "unit-p", "collapse"), "oom\n")
+			markRerunPassed(t, temp, "p", [][2]string{{"github.com/osmiadb/osmia/internal/a", "TestA"}})
+		})
+		got := issueTitles(t, dir)
+		if len(got) != 1 || got["collapse"] != "Runner collapses on main" {
+			t.Fatalf("issues = %v, want only Runner collapses on main", got)
+		}
+		body := readFile(t, filepath.Join(dir, "collapse.body"))
+		if !strings.Contains(body, "| p | oom | 1 |") {
+			t.Errorf("collapse.body missing oom marker:\n%s", body)
+		}
+	})
+
+	t.Run("regressions remain filed separately beside a collapse", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "p\tgithub.com/osmiadb/osmia/internal/a\tTestFlake\tfailed\t1 of 1\n" +
+			"p\tgithub.com/osmiadb/osmia/internal/r\tTestReg\tfailed\t1 of 1\n"
+		dir := reportRoundWith(t, f, rows, func(temp string) {
+			write(t, filepath.Join(temp, "units", "unit-p", "collapse"), "oom\n")
+			markRerunPassed(t, temp, "p", [][2]string{{"github.com/osmiadb/osmia/internal/a", "TestFlake"}})
+			for _, attempt := range []string{"1", "2", "3"} {
+				write(t, filepath.Join(temp, "again", "again-p-"+attempt, "result"), "failed\n")
+				write(t, filepath.Join(temp, "again", "again-p-"+attempt, "r.failures"), "github.com/osmiadb/osmia/internal/r\tTestReg\tfailed\t1 of 1\n")
+			}
+		})
+		got := issueTitles(t, dir)
+		if len(got) != 2 || got["collapse"] != "Runner collapses on main" || got["regression"] != "Failures of the runs on main fail in every run again" {
+			t.Fatalf("issues = %v, want collapse and regression issues", got)
+		}
+		if !strings.Contains(readFile(t, filepath.Join(dir, "regression.body")), "TestReg") {
+			t.Errorf("regression.body missing TestReg")
+		}
+		if strings.Contains(readFile(t, filepath.Join(dir, "collapse.body")), "TestReg") {
+			t.Errorf("collapse.body should not swallow TestReg")
+		}
+	})
+
+	t.Run("same test failing on collapsed and non-collapsed runner still files bug-1", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "p\tgithub.com/osmiadb/osmia/internal/a\tTestShared\tfailed\t1 of 1\n" +
+			"q\tgithub.com/osmiadb/osmia/internal/a\tTestShared\tfailed\t1 of 1\n"
+		dir := reportRoundWith(t, f, rows, func(temp string) {
+			write(t, filepath.Join(temp, "units", "unit-p", "collapse"), "oom\n")
+			markRerunPassed(t, temp, "p", [][2]string{{"github.com/osmiadb/osmia/internal/a", "TestShared"}})
+			markRerunPassed(t, temp, "q", [][2]string{{"github.com/osmiadb/osmia/internal/a", "TestShared"}})
+		})
+		got := issueTitles(t, dir)
+		if len(got) != 2 || got["collapse"] != "Runner collapses on main" || got["bug-1"] != "TestShared of internal/a fails in some runs on main" {
+			t.Fatalf("issues = %v, want collapse and bug-1 for TestShared", got)
+		}
+		if body := readFile(t, filepath.Join(dir, "bug-1.body")); !strings.Contains(body, "| q |") || strings.Contains(body, "| p |") {
+			t.Errorf("bug-1.body should contain only runner q, got:\n%s", body)
+		}
+	})
+}
+
+func TestPartActionOOMMarkerRegex(t *testing.T) {
+	actionPath := filepath.Join("..", "..", ".github", "actions", "part", "action.yml")
+	raw, err := os.ReadFile(actionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snippet strings.Builder
+	inBlock := false
+	for line := range strings.Lines(string(raw)) {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, `if [ "$result" != passed ] && grep -qE `) {
+			inBlock = true
+		}
+		if inBlock {
+			snippet.WriteString(trimmed + "\n")
+			if trimmed == "fi" {
+				break
+			}
+		}
+	}
+	if snippet.Len() == 0 {
+		t.Fatalf("%s has no collapse OOM marker block", actionPath)
+	}
+
+	cases := []struct {
+		name, result, output string
+		want                 bool
+	}{
+		{name: "runtime oom", result: "failed", output: "runtime: out of memory: cannot allocate 1024-byte block\n", want: true},
+		{name: "fatal runtime oom", result: "failed", output: "fatal error: runtime: out of memory\n", want: true},
+		{name: "fatal oom", result: "error", output: "fatal error: out of memory\n", want: true},
+		{name: "signal killed", result: "failed", output: "signal: killed\n", want: true},
+		{name: "indented runtime oom ignored", result: "failed", output: "    runtime: out of memory: child server\n", want: false},
+		{name: "indented fatal oom ignored", result: "failed", output: "    fatal error: out of memory\n", want: false},
+		{name: "indented signal killed ignored", result: "failed", output: "    signal: killed\n", want: false},
+		{name: "signal killed suffix ignored", result: "failed", output: "signal: killed by test\n", want: false},
+		{name: "passed run ignores oom line", result: "passed", output: "fatal error: out of memory\n", want: false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t, "", "")
+			outDir := t.TempDir()
+			outputPath := filepath.Join(t.TempDir(), "output.log")
+			write(t, outputPath, c.output)
+			code, _, stderr := f.bash(t, snippet.String(), "result="+c.result, "output="+outputPath, "out="+outDir)
+			if code != 0 {
+				t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+			}
+			_, err := os.Stat(filepath.Join(outDir, "collapse"))
+			got := err == nil
+			if got != c.want {
+				t.Errorf("collapse marker exists=%v, want %v", got, c.want)
+			}
+		})
+	}
+}

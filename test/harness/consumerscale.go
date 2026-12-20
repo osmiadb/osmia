@@ -375,7 +375,9 @@ func (s *scaleNode) flush() error {
 }
 
 // liveHeap returns the bytes of the live heap of the process after a
-// collection of the garbage.
+// collection of the garbage. Callers must run without concurrent
+// memory-intensive work in the same process because runtime.ReadMemStats
+// observes the whole process heap.
 func liveHeap() int64 {
 	runtime.GC()
 	runtime.GC()

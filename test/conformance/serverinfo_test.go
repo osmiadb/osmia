@@ -176,6 +176,7 @@ func startServerAt(t *testing.T, path string, cf configuration) *osmiaServer {
 	if args == nil {
 		t.Fatalf("startServerAt has no server for the configuration %q", cf)
 	}
+	admission.AdmitWeight(t, serverWeight(false))
 	p := startProgram(t, path, append(args, "--listen", listenAnyPort), osmiaEnv(nil))
 	outputCheck.watch(p)
 	return awaitServer(t, p)

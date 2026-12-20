@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -240,18 +241,19 @@ func startReadOnlyIn(t *testing.T, s scenario, setup func(t *testing.T, admin *c
 	}
 
 	cc := compareCombinations(t)
-	run := s.run
 	var only combination
 	if s.large {
 		only = largeCombination(cs)
-		run = func(t *testing.T, c combination) {
-			if largeOnce() && c != only {
-				t.Skip(largeSkip(only))
-			}
-			holdLargeValues(t)
-			s.run(t, c)
+	}
+	activeConfigs := 0
+	for _, cf := range cfs {
+		if !largeOnce() || !s.large || cf == only.configuration {
+			activeConfigs++
 		}
 	}
+	// Reserve the full weight of all shared servers upfront before starting any
+	// server; subtests inherit this reservation via ancestor matching.
+	admission.AdmitWeight(t, serverWeight(s.large)*procrunner.MemoryBytes(activeConfigs))
 
 	for _, cf := range cfs {
 		if largeOnce() && s.large && cf != only.configuration {
@@ -265,25 +267,14 @@ func startReadOnlyIn(t *testing.T, s scenario, setup func(t *testing.T, admin *c
 			continue
 		}
 		var srv *osmiaServer
-		start := func() {
-			if cf != "" {
-				srv = startIn(t, cf)
-			} else {
-				srv = startInMemoryServer(t)
-			}
-			if setup != nil {
-				admin := newReadOnlyAdminClient(t, srv)
-				setup(t, admin)
-			}
-		}
-		// The setup of a scenario of large values makes the server hold
-		// them, so it holds a place. The place ends with the setup: the
-		// combinations start only after this function returns, and each
-		// holds a place of its own.
-		if s.large {
-			holdLargeValuesWhile(start)
+		if cf != "" {
+			srv = startIn(t, cf)
 		} else {
-			start()
+			srv = startInMemoryServer(t)
+		}
+		if setup != nil {
+			admin := newReadOnlyAdminClient(t, srv)
+			setup(t, admin)
 		}
 		base := scrapeReadOnlyBaseline(t, srv)
 		// Registered after startIn so LIFO cleanup verifies metrics after all
@@ -304,13 +295,19 @@ func startReadOnlyIn(t *testing.T, s scenario, setup func(t *testing.T, admin *c
 			}
 			t.Run(c.name(), func(t *testing.T) {
 				t.Parallel()
+				if s.large && largeOnce() && c != only {
+					t.Skip(largeSkip(only))
+				}
 				clientModes.set(t, c.sendMode)
 				readOnlyFixtures.set(t, fix)
 				if !s.skipAudit {
 					startCombinationAudit(t, c)
 				}
 				cc.track(t, c)
-				run(t, c)
+				if s.large {
+					markLargeValues(t)
+				}
+				s.run(t, c)
 			})
 		}
 	}

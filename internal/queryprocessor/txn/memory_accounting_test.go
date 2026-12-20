@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
+// Callers must remain non-parallel because runtime.ReadMemStats is process-global.
 func liveTxnHeap() uint64 {
 	runtime.GC()
 	runtime.GC()

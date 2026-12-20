@@ -45,6 +45,7 @@ func Alloc(t testing.TB, n int, decode func()) {
 // AllocBoundPerByte(n, perByte). Use Alloc for compact binary formats and
 // AllocPerByte for formats whose Go in-memory representation has a higher
 // linear constant (such as Protobuf messages or Roaring containers).
+// Callers must run non-parallel because runtime.ReadMemStats is process-global.
 func AllocPerByte(t testing.TB, n int, perByte uint64, decode func()) {
 	t.Helper()
 	bound := AllocBoundPerByte(n, perByte)

@@ -2315,12 +2315,13 @@ func underMergedScan(stack []uintptr) bool {
 
 // probeMergedScan streams every row of blobs through a multi-shard merged scan
 // and returns the peak of scanHeldBytes over rows 1, 4, and 8. onRow runs for
-// each row before the probe.
+// each row before the probe. Callers must remain non-parallel because
+// runtime.MemProfileRate and runtime.MemProfile are process-global.
 func probeMergedScan(t *testing.T, e *multiEnv, onRow func(row []types.Value)) (peak uint64, rows int) {
 	t.Helper()
 	prevRate := runtime.MemProfileRate
 	runtime.MemProfileRate = 1
-	t.Cleanup(func() { runtime.MemProfileRate = prevRate })
+	defer func() { runtime.MemProfileRate = prevRate }()
 
 	baseline := scanHeldBytes(t)
 	probe := &callbackRows{

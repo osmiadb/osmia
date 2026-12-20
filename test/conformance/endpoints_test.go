@@ -252,6 +252,7 @@ func TestEndpointsCountLogLinesThatCannotBeWritten(t *testing.T) {
 	// The test cannot read a line of the server, so it cannot learn a port
 	// that the operating system chose. The server listens on its default
 	// address.
+	admission.AdmitWeight(t, serverWeight(false))
 	p := startProgramTo(t, osmiaPath(t), []string{"--in-memory"}, osmiaEnv(nil), full)
 
 	// The test tries to connect again and again, without a pause. So its
@@ -317,6 +318,9 @@ func TestEndpointsMetricsHaveTheProcessMetrics(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the server returns the metrics of the process only on Linux")
 	}
+	// Reserve admission before capturing before so queue wait time does not
+	// widen the bracket around process_start_time_seconds.
+	admission.AdmitWeight(t, serverWeight(false))
 	before := osClock.Now()
 	s := startServer(t)
 	families := endpointsScrape(t, s)
@@ -385,6 +389,7 @@ func TestEndpointsMemoryLimitIsAShareOfTheUsableMemory(t *testing.T) {
 		t.Skip("the server derives its memory limit only on Linux")
 	}
 	// startOsmia would give the server the GOMEMLIMIT of osmiaEnv.
+	admission.AdmitWeight(t, serverWeight(false))
 	p := startProgram(t, osmiaPath(t), []string{"--in-memory", "--listen", listenAnyPort}, nil)
 	outputCheck.watch(p)
 	got := endpointsGauge(t, endpointsScrape(t, awaitServer(t, p)), "osmia_memory_limit_bytes")

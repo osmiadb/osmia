@@ -854,22 +854,50 @@ func (f *failingColumnarTxn) Projected(ids.ObjectID) (bool, error) {
 	return false, nil
 }
 
-func (f *failingColumnarTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return f.pageTestTxn.Scan(src, lower, upper, func(key, value []byte) error {
+func (f *failingColumnarTxn) countRowReads(fn func(key, value []byte) error) func(key, value []byte) error {
+	return func(key, value []byte) error {
 		if k, _ := keys.KindOf(key); k == keys.TableRow {
 			f.rowReads++
 		}
 		return fn(key, value)
-	})
+	}
+}
+
+func (f *failingColumnarTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	return f.pageTestTxn.Scan(src, lower, upper, f.countRowReads(fn))
+}
+
+func (f *failingColumnarTxn) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	return f.pageTestTxn.ScanReverse(src, lower, upper, f.countRowReads(fn))
 }
 
 func (f *failingColumnarTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return f.pageTestTxn.LookupRange(lower, upper, func(key, value []byte) error {
-		if k, _ := keys.KindOf(key); k == keys.TableRow {
-			f.rowReads++
-		}
-		return fn(key, value)
-	})
+	return f.pageTestTxn.LookupRange(lower, upper, f.countRowReads(fn))
+}
+
+func (f *failingColumnarTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return f.pageTestTxn.LookupRangeReverse(lower, upper, f.countRowReads(fn))
+}
+
+func (f *failingColumnarTxn) Cursor() (txn.ReadCursor, error) {
+	c, err := f.pageTestTxn.Cursor()
+	if err != nil {
+		return nil, err
+	}
+	return &failingColumnarCursor{ReadCursor: c, f: f}, nil
+}
+
+type failingColumnarCursor struct {
+	txn.ReadCursor
+	f *failingColumnarTxn
+}
+
+func (c *failingColumnarCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.ReadCursor.LookupRange(lower, upper, c.f.countRowReads(fn))
+}
+
+func (c *failingColumnarCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.ReadCursor.LookupRangeReverse(lower, upper, c.f.countRowReads(fn))
 }
 
 // TestColumnarErrorPropagates verifies that a one-shot failure from

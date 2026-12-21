@@ -26,7 +26,7 @@ type flushed struct {
 // manifest and the memtables in one change. Then it calls the functions of
 // the batches for their durability, and AfterFlush, and moves pinned
 // memtables to files while their memory is above the limit. The caller
-// holds stepMu. A failure breaks the engine, and flush returns the first
+// holds e.steps. A failure breaks the engine, and flush returns the first
 // error.
 func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State) error {
 	applied, times := fd.applied, fd.times

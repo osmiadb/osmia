@@ -44,7 +44,7 @@ type Result struct {
 func (r Result) Ran() bool { return r.Kind != StepNone && !r.NoRoom }
 
 // stepBytes is what a step that ended read and wrote. The step sets it, and
-// the caller of the step reads it, both with stepMu held.
+// the caller of the step reads it, both with stepGate.mu held.
 type stepBytes struct {
 	read, written uint64
 	files         int

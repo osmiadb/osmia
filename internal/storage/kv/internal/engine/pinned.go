@@ -40,18 +40,31 @@ type heldMem struct {
 	fileSize int64
 }
 
+// pinNodeState is the lifecycle state of a pinNode inside pinPool.
+type pinNodeState uint8
+
+const (
+	// pinNodeRemoved is unlinked and counted in neither memory nor movingBytes.
+	pinNodeRemoved pinNodeState = iota
+	// pinNodeQueued is linked in the FIFO list and counted in memory.
+	pinNodeQueued
+	// pinNodeMoving is unlinked and counted in both memory and movingBytes.
+	pinNodeMoving
+	// pinNodeParked is unlinked and counted in memory after a move did not
+	// complete.
+	pinNodeParked
+)
+
 // pinNode is owned exclusively by pinPool. owner, held, and size are
-// immutable after construction; prev, next, linked, inPool, and moving are
-// guarded strictly by pinPool.mu.
+// immutable after construction; prev, next, and state are guarded strictly by
+// pinPool.mu.
 type pinNode struct {
 	owner *Engine
 	held  *heldMem
 	size  int64
 
 	prev, next *pinNode
-	linked     bool
-	inPool     bool
-	moving     bool
+	state      pinNodeState
 }
 
 // memSource is a form of a memtable: the memtable m in memory, or its moved
@@ -158,10 +171,15 @@ func (p *pinPool) Memory() int64 {
 // add records held in the pool after its flush ends, returning the pinNode
 // that represents it. The caller holds owner's versionState.mu.
 func (p *pinPool) add(owner *Engine, held *heldMem, size int64) *pinNode {
-	n := &pinNode{owner: owner, held: held, size: size, inPool: true}
+	n := &pinNode{owner: owner, held: held, size: size}
 	p.mu.Lock()
-	p.memory += size
-	p.pushTail(n)
+	switch n.state {
+	case pinNodeRemoved:
+		p.memory += size
+		p.pushTail(n)
+		n.state = pinNodeQueued
+	case pinNodeQueued, pinNodeMoving, pinNodeParked:
+	}
 	p.mu.Unlock()
 	return n
 }
@@ -169,16 +187,19 @@ func (p *pinPool) add(owner *Engine, held *heldMem, size int64) *pinNode {
 // remove removes n from the pool when unpinned or moved to disk.
 func (p *pinPool) remove(n *pinNode) {
 	p.mu.Lock()
-	if n.linked {
+	switch n.state {
+	case pinNodeQueued:
 		p.unlink(n)
-	}
-	if n.inPool {
 		p.memory -= n.size
-		n.inPool = false
-	}
-	if n.moving {
+		n.state = pinNodeRemoved
+	case pinNodeMoving:
+		p.memory -= n.size
 		p.movingBytes -= n.size
-		n.moving = false
+		n.state = pinNodeRemoved
+	case pinNodeParked:
+		p.memory -= n.size
+		n.state = pinNodeRemoved
+	case pinNodeRemoved:
 	}
 	p.mu.Unlock()
 }
@@ -187,9 +208,11 @@ func (p *pinPool) remove(n *pinNode) {
 // complete (for example, because the owning store closed or broke).
 func (p *pinPool) clearMoving(n *pinNode) {
 	p.mu.Lock()
-	if n.moving {
+	switch n.state {
+	case pinNodeMoving:
 		p.movingBytes -= n.size
-		n.moving = false
+		n.state = pinNodeParked
+	case pinNodeQueued, pinNodeParked, pinNodeRemoved:
 	}
 	p.mu.Unlock()
 }
@@ -205,14 +228,20 @@ func (p *pinPool) claimOldest(limit int64) (*pinNode, *memtable.Memtable) {
 			return nil, nil
 		}
 		n := p.head
-		p.unlink(n)
-		n.moving = true
-		p.movingBytes += n.size
+		switch n.state {
+		case pinNodeQueued:
+			p.unlink(n)
+			n.state = pinNodeMoving
+			p.movingBytes += n.size
+		case pinNodeMoving, pinNodeParked, pinNodeRemoved:
+			p.mu.Unlock()
+			return nil, nil
+		}
 		p.mu.Unlock()
 
 		m, ok := n.owner.versions.beginPinMove(n.held)
 		if !ok {
-			p.clearMoving(n)
+			// beginPinMove rejects only after unpin or Close already removed n.
 			continue
 		}
 		return n, m
@@ -227,7 +256,6 @@ func (p *pinPool) pushTail(n *pinNode) {
 		p.head = n
 	}
 	p.tail = n
-	n.linked = true
 }
 
 func (p *pinPool) unlink(n *pinNode) {
@@ -242,7 +270,6 @@ func (p *pinPool) unlink(n *pinNode) {
 		p.tail = n.prev
 	}
 	n.prev, n.next = nil, nil
-	n.linked = false
 }
 
 func newHeldMem(owner *Engine, m *memtable.Memtable) *heldMem {
@@ -318,7 +345,7 @@ func (e *Engine) move(n *pinNode, m *memtable.Memtable) error {
 	defer e.spill.unlock()
 
 	if !e.versions.isPinMoving(n.held) {
-		e.pinPool.clearMoving(n)
+		// isPinMoving rejects only after unpin or Close already removed n.
 		return nil
 	}
 	if err := e.fs.Err(); err != nil {

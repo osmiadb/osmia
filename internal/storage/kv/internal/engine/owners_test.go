@@ -2,6 +2,7 @@ package engine
 
 import (
 	"io/fs"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -212,7 +213,9 @@ func TestMemPoolEntryLifecycleAndCloseRemovesEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	mp.mu.Lock()
-	_, e3Present := mp.entries[e3.storeID]
+	e3Present := slices.ContainsFunc(mp.entries, func(en *memPoolEntry) bool {
+		return en.storeID == e3.storeID
+	})
 	afterE3 := len(mp.entries)
 	mp.mu.Unlock()
 	if e3Present || afterE3 != 2 {

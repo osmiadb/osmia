@@ -76,17 +76,17 @@ type valueStats struct {
 // the live values, and the time of a range deletion goes. No data file
 // changes.
 //
-// The check of the values only reads, so it runs without stepMu, on cur,
+// The check of the values only reads, so it runs without e.steps, on cur,
 // which a hold keeps, and the other steps run meanwhile. Then rewriteValue
-// takes stepMu again. When the state changed, it looks up the keys of the
+// takes e.steps again. When the state changed, it looks up the keys of the
 // live values again in the current state, and rewrites the value file of
 // that state; when that state no longer has the value file of cur, or when
 // the rewrite dissolves the value file and level 0 of that state has
 // Level0RunsMax runs, it ends with no change. With checkRoom, it writes nothing, and sets r.NoRoom, when
 // the disk has less free space than r.MayWrite. It writes each file, and
-// switches the manifest, with stepMu held.
+// switches the manifest, with e.steps held.
 //
-// The caller holds stepMu. A failure breaks the engine, and rewriteValue
+// The caller holds e.steps. A failure breaks the engine, and rewriteValue
 // returns the first error.
 func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *Result) error {
 	gen := cur.Generation() + 1

@@ -40,7 +40,7 @@ func TestFlushSchedulerNoRoomAndCatchUp(t *testing.T) {
 		t.Fatalf("passes=%d passEnds=%d, want 2, 2", passes, passEnds)
 	}
 
-	// markNoRoom sets noRoom before arming roomWait so viewClosed wakes both task and stage.
+	// Sequential markNoRoom, retryAction, viewClosed, and clearNoRoom transitions.
 	seen := f.seenReleases()
 	if f.markNoRoom(10*time.Second, seen) {
 		t.Fatal("markNoRoom reported retryNow without any View.Close")

@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -27,27 +26,29 @@ type memPool struct {
 	limit func() int64
 
 	mu sync.Mutex
-	// entries holds the open engines of the pool keyed by immutable storeID,
-	// and used holds the sum of their held bytes.
-	entries map[uint32]*memPoolEntry
+	// entries holds the open engines of the pool, and used holds the sum of
+	// their held bytes.
+	entries []*memPoolEntry
 	used    int64
 }
 
 func newMemPool(limit func() int64) *memPool {
-	return &memPool{
-		limit:   limit,
-		entries: map[uint32]*memPoolEntry{},
-	}
+	return &memPool{limit: limit}
 }
 
 // set sets the bytes of the memtables of e to n. The caller holds e's
 // versionState.mu.
 func (p *memPool) set(e *Engine, n int64) {
 	p.mu.Lock()
-	en := p.entries[e.storeID]
-	if en == nil {
+	idx := slices.IndexFunc(p.entries, func(en *memPoolEntry) bool {
+		return en.storeID == e.storeID
+	})
+	var en *memPoolEntry
+	if idx >= 0 {
+		en = p.entries[idx]
+	} else {
 		en = &memPoolEntry{engine: e, storeID: e.storeID}
-		p.entries[e.storeID] = en
+		p.entries = append(p.entries, en)
 	}
 	p.used += n - en.held
 	en.held = n
@@ -58,10 +59,13 @@ func (p *memPool) set(e *Engine, n int64) {
 // versionState.mu.
 func (p *memPool) leave(e *Engine) {
 	p.mu.Lock()
-	if en := p.entries[e.storeID]; en != nil {
+	p.entries = slices.DeleteFunc(p.entries, func(en *memPoolEntry) bool {
+		if en.storeID != e.storeID {
+			return false
+		}
 		p.used -= en.held
-		delete(p.entries, e.storeID)
-	}
+		return true
+	})
 	p.mu.Unlock()
 }
 
@@ -92,8 +96,7 @@ func (p *memPool) victim(writer *Engine, skip []*Engine) *Engine {
 		return nil
 	}
 	var best *memPoolEntry
-	for _, id := range slices.Sorted(maps.Keys(p.entries)) {
-		en := p.entries[id]
+	for _, en := range p.entries {
 		if en.engine == writer || en.held == 0 || slices.Contains(skip, en.engine) {
 			continue
 		}

@@ -6,15 +6,15 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // flushScheduler owns flush-stage wake scheduling, catch-up signaling, and
 // no-room / View-release retry coordination for one EngineStore.
 //
-// Invariant: markNoRoom records noRoom and roomRetry under mu before setting
-// roomWait, so a concurrent View.Close that observes roomWait set always
-// observes noRoom == true and wakes the stage. No caller hook runs while mu is
-// held.
+// Invariant: roomRetry and roomWait are guarded together by mu, so
+// markNoRoom updates both atomically with respect to viewClosed. No caller
+// hook runs while mu is held.
 type flushScheduler struct {
 	retryInterval time.Duration
 	pass, passEnd func()
@@ -30,16 +30,16 @@ type flushScheduler struct {
 	// holds, and nil when no caller waits.
 	wanted, busy bool
 	caught       chan struct{}
-	// noRoom is true when the stage found no disk room for its step;
-	// roomRetry is the Executor.Elapsed reading at which the task wakes it
-	// to check again.
-	noRoom    bool
-	roomRetry time.Duration
+	// roomRetry holds the Executor.Elapsed reading at which the task wakes
+	// the stage to check disk room again, or none when the stage does not wait
+	// for room.
+	roomRetry opt.Val[time.Duration]
+	// roomWait is true while the stage or task waits for disk room that a
+	// View may hold.
+	roomWait bool
 
-	// released counts View.Close calls, and roomWait is true while the
-	// stage or task waits for disk room that a View may hold.
+	// released counts View.Close calls.
 	released atomic.Uint64
-	roomWait atomic.Bool
 }
 
 func newFlushScheduler(retryInterval time.Duration, pass, passEnd func()) *flushScheduler {
@@ -107,23 +107,28 @@ func (f *flushScheduler) seenReleases() uint64 { return f.released.Load() }
 // roomFreed reports whether a View closed after seen was recorded. Otherwise
 // it arms roomWait so the next View.Close wakes the waiting task or stage.
 func (f *flushScheduler) roomFreed(seen uint64) bool {
-	f.roomWait.Store(true)
-	return f.released.Load() != seen
+	f.mu.Lock()
+	f.roomWait = true
+	freed := f.released.Load() != seen
+	f.mu.Unlock()
+	return freed
 }
 
-// markNoRoom records the next retry deadline for the flush stage and then
-// checks whether a View closed since seen.
+// markNoRoom records the next retry deadline for the flush stage, arms
+// roomWait under the same lock, and reports whether a View closed since seen.
 func (f *flushScheduler) markNoRoom(now time.Duration, seen uint64) (retryNow bool) {
 	f.mu.Lock()
-	f.noRoom, f.roomRetry = true, now+f.retryInterval
+	f.roomRetry = opt.Some(now + f.retryInterval)
+	f.roomWait = true
+	retryNow = f.released.Load() != seen
 	f.mu.Unlock()
-	return f.roomFreed(seen)
+	return retryNow
 }
 
 // clearNoRoom clears any pending no-room retry deadline for the flush stage.
 func (f *flushScheduler) clearNoRoom() {
 	f.mu.Lock()
-	f.noRoom = false
+	f.roomRetry = opt.None[time.Duration]()
 	f.mu.Unlock()
 }
 
@@ -131,8 +136,9 @@ func (f *flushScheduler) clearNoRoom() {
 // memtable waits for the flush stage.
 func (f *flushScheduler) retryAction(now time.Duration) (next background.Next, wakeStage bool) {
 	f.mu.Lock()
-	waits, at := f.noRoom, f.roomRetry
+	retry := f.roomRetry
 	f.mu.Unlock()
+	at, waits := retry.Get()
 	if !waits {
 		return background.Next{}, false
 	}
@@ -146,11 +152,12 @@ func (f *flushScheduler) retryAction(now time.Duration) (next background.Next, w
 // the maintenance task and the flush stage.
 func (f *flushScheduler) viewClosed() (wakeTask, wakeStage bool) {
 	f.released.Add(1)
-	if !f.roomWait.Load() || !f.roomWait.Swap(false) {
-		return false, false
-	}
 	f.mu.Lock()
-	wakeStage = f.noRoom
+	if f.roomWait {
+		f.roomWait = false
+		wakeTask = true
+		wakeStage = f.roomRetry.IsSome()
+	}
 	f.mu.Unlock()
-	return true, wakeStage
+	return wakeTask, wakeStage
 }

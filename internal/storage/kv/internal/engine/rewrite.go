@@ -45,7 +45,7 @@ func findFile(s *manifest.State, name base.FileName) (at place, r *manifest.Run,
 // rewrite runs the rewrite of the data file that st names, on the state cur.
 // It writes the items of the slices of the file into new data files under
 // temporary names, which take the place of the file in its run, and switches
-// the manifest. The caller holds stepMu. A failure breaks the engine, and
+// the manifest. The caller holds e.steps. A failure breaks the engine, and
 // rewrite returns the first error.
 func (e *Engine) rewrite(cur *manifest.State, st step) error {
 	gen := cur.Generation() + 1

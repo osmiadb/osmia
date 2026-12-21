@@ -311,7 +311,7 @@ type mergeStats struct {
 
 // merge runs the merge of level 0, or the push-down that st names, on the
 // state cur. It writes the new data files under temporary names, and
-// switches the manifest. The caller holds stepMu. A failure breaks the
+// switches the manifest. The caller holds e.steps. A failure breaks the
 // engine, and merge returns the first error.
 func (e *Engine) merge(cur *manifest.State, st step) error {
 	gen := cur.Generation() + 1

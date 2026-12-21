@@ -58,7 +58,7 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State) error {
 		b.SetRuns(0, append(slices.Clip(narrowed.Runs(0)), run))
 	}
 	setValueFiles(b, narrowed, nil, out)
-	next, err := e.build(b)
+	next, err := e.versions.build(b)
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("the state of the flush to the generation %d: %w", gen, err))
 	}
@@ -69,41 +69,27 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State) error {
 	}); err != nil {
 		return err
 	}
-	e.done = stepBytes{written: out.bytes, files: len(out.news)}
+	e.steps.setDone(stepBytes{written: out.bytes, files: len(out.news)})
 	for _, fn := range fd.onDurable {
 		fn()
 	}
 	if e.afterFlush != nil {
 		e.afterFlush(f.m.Last())
 	}
-	e.mu.Lock()
-	e.reported = f.m.Last()
-	e.signal()
-	e.mu.Unlock()
+	e.versions.markReported(f.m.Last())
 	return e.movePinned()
 }
 
 // swap makes next the state in memory, and drops the flushed memtable f from
-// the list of the memtables, in one change under mu. f stays pinned while a
-// snapshot holds it. A freeze that waited for the flush runs in the same
-// change.
+// the list of the memtables, in one change under versionState.mu. f stays
+// pinned while a snapshot holds it. A freeze that waited for the flush runs
+// in the same change.
 func (e *Engine) swap(next *manifest.State, f *mem) {
 	if splitSwap {
-		e.mu.Lock()
-		e.frozen = nil
-		e.mu.Unlock()
+		e.versions.clearFrozenForSplit()
 		hook(betweenChanges)
 	}
-	e.mu.Lock()
-	e.state = next
-	e.frozen = nil
-	e.durable = f.m.Last()
-	e.pin(f.h, f.m.Size())
-	e.signal()
-	if !e.freezeIfWanted() {
-		e.chargeMem()
-	}
-	e.mu.Unlock()
+	e.versions.installFlush(next, f)
 }
 
 // writeRun writes the newest item of each key of the memtable f into new

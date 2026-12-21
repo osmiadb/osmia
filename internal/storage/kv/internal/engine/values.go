@@ -66,7 +66,7 @@ func (e *Engine) memtableInline(m *memtable.Memtable) (inlineBytes, error) {
 func (e *Engine) filesInline(files []manifest.DataFile) (inlineBytes, error) {
 	in := inlineBytes{}
 	for _, f := range files {
-		rd, err := e.reader(f)
+		rd, err := e.tables.reader(f)
 		if err != nil {
 			return nil, err
 		}
@@ -132,7 +132,7 @@ func (e *Engine) readValue(s *manifest.State, ref base.ValueRef, dst []byte) ([]
 	if !ok {
 		return dst, e.fs.Fail(fmt.Errorf("the first item of a key is a reference to the value file %d, which the state of the generation %d does not hold (SE-7)", ref.File, s.Generation()))
 	}
-	vr, err := e.valueReader(f)
+	vr, err := e.tables.valueReader(f)
 	if err != nil {
 		return dst, err
 	}

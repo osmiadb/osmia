@@ -57,8 +57,8 @@ type stepBytes struct {
 // not a failure. A disk whose file system cannot read its free space has
 // room. A failed read of the free space breaks the engine.
 func (e *Engine) StepIfRoom() (Result, error) {
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
+	e.steps.lock()
+	defer e.steps.unlock()
 	return e.step(true, anyStep, true)
 }
 
@@ -69,8 +69,8 @@ func (e *Engine) StepIfRoom() (Result, error) {
 // owners that share the steps, one for each value of frozen, never run a
 // step of the other.
 func (e *Engine) StepIfRoomWhile(frozen bool) (Result, error) {
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
+	e.steps.lock()
+	defer e.steps.unlock()
 	when := whileUnfrozen
 	if frozen {
 		when = whileFrozen
@@ -333,9 +333,7 @@ func cutsIn(s *manifest.State, level int, span base.Range, inputs map[base.FileN
 // this amount. The amount changes with the state and with the writes, so
 // the owner reads it again after them.
 func (e *Engine) StepBytesMax() int64 {
-	e.mu.Lock()
-	cur, active, frozen := e.state, e.active, e.frozen
-	e.mu.Unlock()
+	cur, active, frozen := e.versions.stepMaxSnapshot()
 	b := e.boundsOf(cur)
 	most := max(b.level0, b.pushDown, b.rewrite)
 	for _, m := range []*mem{active, frozen} {
@@ -427,10 +425,7 @@ type Plan struct {
 // Plan returns the plan of the next step. It reads the clock, as the choice
 // of a step does.
 func (e *Engine) Plan() (Plan, error) {
-	e.mu.Lock()
-	err := e.usable()
-	frozen, cur := e.frozen != nil, e.state
-	e.mu.Unlock()
+	cur, frozen, err := e.versions.planSnapshot()
 	if err != nil {
 		return Plan{}, err
 	}
@@ -508,17 +503,11 @@ type Stats struct {
 
 // Stats returns the numbers of the engine. It reads no clock and no file.
 func (e *Engine) Stats() (Stats, error) {
-	e.mu.Lock()
-	if err := e.usable(); err != nil {
-		e.mu.Unlock()
+	cur, memBytes, rangeDels, err := e.versions.statsSnapshot()
+	if err != nil {
 		return Stats{}, err
 	}
-	cur := e.state
-	st := Stats{MemtableBytes: e.active.m.Size(), RangeDeletions: e.active.m.RangeDeletions()}
-	if e.frozen != nil {
-		st.MemtableBytes += e.frozen.m.Size()
-	}
-	e.mu.Unlock()
+	st := Stats{MemtableBytes: memBytes, RangeDeletions: rangeDels}
 	st.Level0Runs = len(cur.Runs(0))
 	t := targetsOf(cur, &e.fixed)
 	for level := 1; level < manifest.NumLevels-1; level++ {

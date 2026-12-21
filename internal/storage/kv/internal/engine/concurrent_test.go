@@ -84,8 +84,8 @@ const versions = 300
 func TestReadersOnSnapshotsSeeWholeBatchesWhileTheWriterWritesAndFlushes(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
 	readWhileWriting(t, e, func() (bool, error) { return e.Step() })
-	if len(e.state.Runs(0)) < 10 {
-		t.Fatalf("the writer made %d runs, want 10 or more", len(e.state.Runs(0)))
+	if len(e.versions.current().Runs(0)) < 10 {
+		t.Fatalf("the writer made %d runs, want 10 or more", len(e.versions.current().Runs(0)))
 	}
 }
 

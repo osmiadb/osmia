@@ -47,35 +47,35 @@ func TestAFullMemtableIsFrozenBeforeTheNextBatch(t *testing.T) {
 	f.MemtableSize = 8 << 10
 	e := mustOpen(t, options(vfs.NewMem(), f, nil))
 	n := 0
-	for !e.active.m.Full() {
+	for !e.versions.active.m.Full() {
 		mustWrite(t, e, "", set(fmt.Sprintf("k%04d", n), "value"))
 		n++
 	}
-	if e.frozen != nil {
+	if e.versions.frozen != nil {
 		t.Fatal("a memtable froze before it was full")
 	}
-	full := e.active
+	full := e.versions.active
 	mustWrite(t, e, "", set("next", "v"))
-	if e.frozen != full || !full.m.Frozen() || e.active.m.Last() != uint64(n+1) {
-		t.Fatalf("after a Write on a full memtable, the frozen memtable is the full one: %t, and the active one has the batch %d, want %d", e.frozen == full, e.active.m.Last(), n+1)
+	if e.versions.frozen != full || !full.m.Frozen() || e.versions.active.m.Last() != uint64(n+1) {
+		t.Fatalf("after a Write on a full memtable, the frozen memtable is the full one: %t, and the active one has the batch %d, want %d", e.versions.frozen == full, e.versions.active.m.Last(), n+1)
 	}
 }
 
 func TestFreezeWaitsForNothingAndFreezesAfterTheFlushThatWaits(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
-	if err := e.Freeze(); err != nil || e.frozen != nil {
-		t.Fatalf("Freeze of an empty memtable = %v, and froze it: %t", err, e.frozen != nil)
+	if err := e.Freeze(); err != nil || e.versions.frozen != nil {
+		t.Fatalf("Freeze of an empty memtable = %v, and froze it: %t", err, e.versions.frozen != nil)
 	}
 	mustWrite(t, e, "r1", set("a", "1"))
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	first := e.frozen
+	first := e.versions.frozen
 	mustWrite(t, e, "r2", set("b", "2"))
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	if e.frozen != first || e.active.m.Last() != 2 {
+	if e.versions.frozen != first || e.versions.active.m.Last() != 2 {
 		t.Fatal("a Freeze while a memtable waits for its flush did not wait for that flush")
 	}
 	mustWrite(t, e, "r3", set("c", "3"))
@@ -83,7 +83,7 @@ func TestFreezeWaitsForNothingAndFreezesAfterTheFlushThatWaits(t *testing.T) {
 		t.Fatalf("Step = %t, %v", ran, err)
 	}
 	// The flush of the first memtable froze the active one in its switch.
-	if e.frozen == nil || e.frozen.m.Last() != 3 || e.active.m.Last() != 0 {
+	if e.versions.frozen == nil || e.versions.frozen.m.Last() != 3 || e.versions.active.m.Last() != 0 {
 		t.Fatal("the end of the flush did not freeze the memtable for which a Freeze waited")
 	}
 	if rec, _ := e.DurableApplied(); string(rec) != "r1" {
@@ -104,9 +104,9 @@ func TestFlushReturnsAtOnceWhenEachBatchIsDurable(t *testing.T) {
 	}
 	mustWrite(t, e, "r1", set("a", "1"))
 	mustFlush(t, e)
-	gen := e.state.Generation()
-	if err := e.Flush(); err != nil || e.frozen != nil || e.state.Generation() != gen {
-		t.Fatalf("Flush with each batch durable = %v, froze a memtable: %t, and moved the generation from %d to %d", err, e.frozen != nil, gen, e.state.Generation())
+	gen := e.versions.state.Generation()
+	if err := e.Flush(); err != nil || e.versions.frozen != nil || e.versions.state.Generation() != gen {
+		t.Fatalf("Flush with each batch durable = %v, froze a memtable: %t, and moved the generation from %d to %d", err, e.versions.frozen != nil, gen, e.versions.state.Generation())
 	}
 }
 
@@ -153,10 +153,10 @@ func TestAMemtableWithNoKeyWritesOnlyTheManifest(t *testing.T) {
 	mem := vfs.NewMem()
 	e := mustOpen(t, options(mem, testFixed(), nil))
 	mustWrite(t, e, "r1")
-	gen := e.state.Generation()
+	gen := e.versions.state.Generation()
 	mustFlush(t, e)
-	if e.state.Generation() != gen+1 || len(e.state.Runs(0)) != 0 || len(dataFiles(t, mem)) != 0 {
-		t.Fatalf("the flush of a memtable with no key moved the generation from %d to %d, and left %d runs and the data files %v, want one generation, no run, and no file", gen, e.state.Generation(), len(e.state.Runs(0)), dataFiles(t, mem))
+	if e.versions.state.Generation() != gen+1 || len(e.versions.state.Runs(0)) != 0 || len(dataFiles(t, mem)) != 0 {
+		t.Fatalf("the flush of a memtable with no key moved the generation from %d to %d, and left %d runs and the data files %v, want one generation, no run, and no file", gen, e.versions.state.Generation(), len(e.versions.state.Runs(0)), dataFiles(t, mem))
 	}
 	if rec, _ := e.DurableApplied(); string(rec) != "r1" {
 		t.Fatalf("the durable applied record is %q, want r1", rec)
@@ -172,7 +172,7 @@ func TestADeleteMarkIsWrittenOnlyWhenAnOlderSliceHoldsItsKey(t *testing.T) {
 	// holds "c", which has no value, and not "a" or "e".
 	mustWrite(t, e, "", del("a"), del("c"), del("d"), del("e"))
 	mustFlush(t, e)
-	runs := e.state.Runs(0)
+	runs := e.versions.state.Runs(0)
 	if len(runs) != 2 {
 		t.Fatalf("level 0 has %d runs, want 2", len(runs))
 	}
@@ -190,8 +190,8 @@ func TestADeleteMarkIsWrittenOnlyWhenAnOlderSliceHoldsItsKey(t *testing.T) {
 	// A memtable with only marks that nothing needs writes no data file.
 	mustWrite(t, e, "", del("a"), del("z"))
 	mustFlush(t, e)
-	if len(e.state.Runs(0)) != 2 || len(dataFiles(t, mem)) != 2 {
-		t.Fatalf("the flush of marks that no slice needs left %d runs and %d data files, want 2 and 2", len(e.state.Runs(0)), len(dataFiles(t, mem)))
+	if len(e.versions.state.Runs(0)) != 2 || len(dataFiles(t, mem)) != 2 {
+		t.Fatalf("the flush of marks that no slice needs left %d runs and %d data files, want 2 and 2", len(e.versions.state.Runs(0)), len(dataFiles(t, mem)))
 	}
 	mustContain(t, e, map[string]string{"b": "1"}, "a", "c", "d", "e", "z")
 }
@@ -208,7 +208,7 @@ func TestTheFlushCutsTheDataFilesAtTheTarget(t *testing.T) {
 	}
 	mustWrite(t, e, "", ops...)
 	mustFlush(t, e)
-	runs := e.state.Runs(0)
+	runs := e.versions.state.Runs(0)
 	if len(runs) != 1 {
 		t.Fatalf("one flush made %d runs, want 1", len(runs))
 	}
@@ -248,11 +248,11 @@ func TestTheFilesOfOneFlushAreANewRunOfLevelZero(t *testing.T) {
 		}
 		mustWrite(t, e, "", ops...)
 		mustFlush(t, e)
-		if got := len(e.state.Runs(0)); got != round+1 {
+		if got := len(e.versions.state.Runs(0)); got != round+1 {
 			t.Fatalf("after %d flushes, level 0 has %d runs", round+1, got)
 		}
 		for level := 1; level < manifest.NumLevels; level++ {
-			if len(e.state.Runs(level)) != 0 {
+			if len(e.versions.state.Runs(level)) != 0 {
 				t.Fatalf("a flush wrote into level %d", level)
 			}
 		}
@@ -391,8 +391,8 @@ func TestCloseFlushesBothMemtables(t *testing.T) {
 	if rec, _ := e.DurableApplied(); string(rec) != "r2" {
 		t.Fatalf("after the reopen, the applied record is %q, want r2", rec)
 	}
-	if len(e.state.Runs(0)) != 2 {
-		t.Fatalf("Close made %d runs, want one for each memtable", len(e.state.Runs(0)))
+	if len(e.versions.state.Runs(0)) != 2 {
+		t.Fatalf("Close made %d runs, want one for each memtable", len(e.versions.state.Runs(0)))
 	}
 }
 

@@ -221,11 +221,9 @@ func mustContain(t testing.TB, r reader, want map[string]string, absent ...strin
 // its runs.
 func testStep(t testing.TB, e *Engine, files []manifest.NewFile, change func(b *manifest.Builder, cur *manifest.State)) {
 	t.Helper()
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
-	e.mu.Lock()
-	cur := e.state
-	e.mu.Unlock()
+	e.steps.lock()
+	defer e.steps.unlock()
+	cur := e.versions.current()
 	b := cur.Edit()
 	change(b, cur)
 	next, err := b.Build()
@@ -233,9 +231,7 @@ func testStep(t testing.TB, e *Engine, files []manifest.NewFile, change func(b *
 		t.Fatal(err)
 	}
 	if err := e.dir.Switch(next, files, func() {
-		e.mu.Lock()
-		e.state = next
-		e.mu.Unlock()
+		e.versions.swapState(next)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -245,9 +241,7 @@ func testStep(t testing.TB, e *Engine, files []manifest.NewFile, change func(b *
 // level 0.
 func addRun(t testing.TB, e *Engine, items []base.Item) base.FileName {
 	t.Helper()
-	e.mu.Lock()
-	gen := e.state.Generation() + 1
-	e.mu.Unlock()
+	gen := e.versions.current().Generation() + 1
 	file, err := e.dir.CreateTemp()
 	if err != nil {
 		t.Fatal(err)
@@ -303,13 +297,11 @@ func dataFiles(t testing.TB, fsys vfs.FS) []string {
 // items returns the items of the data file of the name, in order.
 func items(t testing.TB, e *Engine, name base.FileName) []base.Item {
 	t.Helper()
-	e.mu.Lock()
-	f, ok := e.state.DataFile(name)
-	e.mu.Unlock()
+	f, ok := e.versions.current().DataFile(name)
 	if !ok {
 		t.Fatalf("the state has no data file %s", name)
 	}
-	r, err := e.reader(f)
+	r, err := e.tables.reader(f)
 	if err != nil {
 		t.Fatal(err)
 	}

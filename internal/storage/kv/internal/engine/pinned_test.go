@@ -85,9 +85,9 @@ func mustCheck(t *testing.T, e *Engine, held []heldState) {
 // pinStates returns the number of the pinned memtables in memory and the
 // number of the moved ones.
 func pinStates(e *Engine) (inMem, inFile int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, h := range e.pins.list {
+	e.versions.mu.Lock()
+	defer e.versions.mu.Unlock()
+	for _, h := range e.versions.pins.list {
 		switch h.state {
 		case inMemory:
 			inMem++
@@ -130,8 +130,8 @@ func TestSnapshotsHeldOverManyFlushesKeepThePinnedMemoryUnderTheLimit(t *testing
 		}
 	}
 	mustCheck(t, e, nil)
-	if memory, disk := e.PinnedBytes(); memory != 0 || disk != 0 || len(e.pins.list) != 0 {
-		t.Fatalf("after the release, PinnedBytes = %d, %d with %d pinned memtables, want none", memory, disk, len(e.pins.list))
+	if memory, disk := e.PinnedBytes(); memory != 0 || disk != 0 || len(e.versions.pins.list) != 0 {
+		t.Fatalf("after the release, PinnedBytes = %d, %d with %d pinned memtables, want none", memory, disk, len(e.versions.pins.list))
 	}
 	if names := tempFiles(t, mem); len(names) != 0 {
 		t.Fatalf("after the release, the temporary area holds %q", names)
@@ -155,12 +155,12 @@ func TestTheOldestPinnedMemtableMovesFirst(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), pinnedFixed(1<<30), nil))
 	want := map[string]string{}
 	held := []heldState{pinOne(t, e, 0, want)}
-	size := e.pins.list[0].size
+	size := e.versions.pins.list[0].size
 	e.fixed.PinnedMemtableMemoryMax = 2 * size
 	held = append(held, pinOne(t, e, 1, want), pinOne(t, e, 2, want))
 	mustCheck(t, e, held)
 	var states []pinState
-	for _, h := range e.pins.list {
+	for _, h := range e.versions.pins.list {
 		if h.size != size {
 			t.Fatalf("the pinned memtables use %d and %d bytes, want the same", h.size, size)
 		}
@@ -333,7 +333,7 @@ func TestPinnedBytesCountTheFilesThatOnlyHoldsKeep(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
 	runState(t, e)
 	var size int64
-	for _, f := range e.state.Files() {
+	for _, f := range e.versions.state.Files() {
 		size += int64(f.Size)
 	}
 	s := mustView(t, e)

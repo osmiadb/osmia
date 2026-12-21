@@ -95,7 +95,7 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 	if !ok {
 		return e.fs.Fail(fmt.Errorf("%s: the state has no such value file", what))
 	}
-	vr, err := e.valueReader(f)
+	vr, err := e.tables.valueReader(f)
 	if err != nil {
 		return err
 	}
@@ -103,13 +103,11 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("%s: %w", what, err))
 	}
-	e.done = stepBytes{}
-	if err := e.usable(); err != nil {
+	e.steps.resetDone()
+	if err := e.versions.usable(); err != nil {
 		return err
 	}
-	e.mu.Lock()
-	now := e.state
-	e.mu.Unlock()
+	now := e.versions.current()
 	if now != cur {
 		nf, ok := now.ValueFile(f.ID)
 		if !ok || nf.Name != f.Name {
@@ -176,16 +174,14 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		stats.written = uint64(res.Size)
 		b.SetValueFiles(withValueFile(cur.ValueFiles(), valueFacts(f.ID, res)))
 	}
-	next, err := e.build(b)
+	next, err := e.versions.build(b)
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("the state of %s: %w", what, err))
 	}
 	var checkErr error
 	err = e.dir.Switch(next, news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.mu.Lock()
-		e.state = next
-		e.mu.Unlock()
+		e.versions.swapState(next)
 	})
 	if err != nil {
 		return err
@@ -193,31 +189,26 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 	if checkErr != nil {
 		return e.fs.Fail(fmt.Errorf("%s: %w", what, checkErr))
 	}
-	e.done = stepBytes{read: stats.read, written: stats.written, files: len(news)}
+	e.steps.setDone(stepBytes{read: stats.read, written: stats.written, files: len(news)})
 	valueDone(stats)
 	return nil
 }
 
 // scanValues checks the liveness of the values of the value file f of the
-// state cur, which vr reads, as liveValues does, without stepMu: it holds cur
-// so that its files stay on the disk, gives up stepMu, checks the values,
-// and takes stepMu again. While it checks, valueScan is set, so that another
-// rewrite of a value file and Close wait for it. The caller holds stepMu,
-// and holds it again when scanValues returns.
+// state cur, which vr reads, as liveValues does, without steps.mu: it holds
+// cur so that its files stay on the disk, gives up steps.mu, checks the
+// values, and takes steps.mu again. While it checks, valueScan is set, so
+// that another rewrite of a value file and Close wait for it. The caller
+// holds e.steps, and holds it again when scanValues returns.
 func (e *Engine) scanValues(cur *manifest.State, f manifest.ValueFile, vr *valuefile.Reader) (*liveness, error) {
 	h, err := e.dir.Hold(cur)
 	if err != nil {
 		return nil, err
 	}
-	e.valueScan = make(chan struct{})
-	stepRuns(StepNone)
-	e.stepMu.Unlock()
+	e.steps.beginValueScan()
 	l, err := e.liveValues(cur, f, vr.All())
 	liveScanned()
-	e.stepMu.Lock()
-	stepRuns(StepRewriteValue)
-	close(e.valueScan)
-	e.valueScan = nil
+	e.steps.endValueScan()
 	return l, errors.Join(err, h.Release())
 }
 

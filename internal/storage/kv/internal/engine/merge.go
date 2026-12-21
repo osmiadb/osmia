@@ -347,9 +347,7 @@ func (e *Engine) merge(cur *manifest.State, st step) error {
 	var checkErr error
 	err = e.dir.Switch(next, out.news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.mu.Lock()
-		e.state = next
-		e.mu.Unlock()
+		e.versions.swapState(next)
 	})
 	if err != nil {
 		return err
@@ -357,7 +355,7 @@ func (e *Engine) merge(cur *manifest.State, st step) error {
 	if checkErr != nil {
 		return e.fs.Fail(fmt.Errorf("%s: %w", what, checkErr))
 	}
-	e.done = stepBytes{read: stats.readFrom + stats.readTo, written: stats.written, files: len(out.news)}
+	e.steps.setDone(stepBytes{read: stats.readFrom + stats.readTo, written: stats.written, files: len(out.news)})
 	stepDone(stats)
 	return nil
 }
@@ -695,7 +693,7 @@ func (e *Engine) mergeState(cur *manifest.State, p *mergePlan, out *outputs, dro
 	case StepNone, StepFlush, StepRewrite, StepRewriteValue:
 		return nil, errors.New("a merge has the kind of another step")
 	}
-	return e.build(b)
+	return e.versions.build(b)
 }
 
 // setRun sets the run of the level, from 1 to 6, to the slices ss, in any
@@ -716,7 +714,7 @@ func setRun(b *manifest.Builder, level int, ss []base.Slice, facts []manifest.Da
 
 // largestKey returns the largest key of the data file, from its properties.
 func (e *Engine) largestKey(f manifest.DataFile) ([]byte, error) {
-	rd, err := e.reader(f)
+	rd, err := e.tables.reader(f)
 	if err != nil {
 		return nil, err
 	}

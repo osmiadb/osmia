@@ -1,49 +1,66 @@
 package engine
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"sync"
 )
+
+// memPoolEntry holds one Engine's memtable accounting under memPool.mu so that
+// Engine stores no field guarded by memPool.mu.
+type memPoolEntry struct {
+	engine  *Engine
+	storeID uint32
+	held    int64
+}
 
 // memPool holds the bytes of the active and the frozen memtables of each
 // engine of a Pool, and the limit of their sum. A Write that finds the sum
 // over the limit flushes the largest memtables of the other engines itself,
 // before it inserts its batch (Engine.relieve).
 //
-// Lock order: Engine.mu -> memPool.mu. The pool takes no lock of an engine
-// while it holds mu.
+// Lock order: versionState.mu -> memPool.mu. The pool reads no Engine field
+// and acquires no Engine lock while it holds mu.
 type memPool struct {
 	// limit returns the limit of the sum, or nil for no limit.
 	limit func() int64
 
 	mu sync.Mutex
-	// engines holds the open engines of the pool, and used the sum of
-	// their bytes. The pool keeps the bytes of each engine in its field
-	// memHeld.
-	engines []*Engine
+	// entries holds the open engines of the pool keyed by immutable storeID,
+	// and used holds the sum of their held bytes.
+	entries map[uint32]*memPoolEntry
 	used    int64
 }
 
-// set sets the bytes of the memtables of e to n. The caller holds e.mu.
+func newMemPool(limit func() int64) *memPool {
+	return &memPool{
+		limit:   limit,
+		entries: map[uint32]*memPoolEntry{},
+	}
+}
+
+// set sets the bytes of the memtables of e to n. The caller holds e's
+// versionState.mu.
 func (p *memPool) set(e *Engine, n int64) {
 	p.mu.Lock()
-	if !e.memJoined {
-		e.memJoined = true
-		p.engines = append(p.engines, e)
+	en := p.entries[e.storeID]
+	if en == nil {
+		en = &memPoolEntry{engine: e, storeID: e.storeID}
+		p.entries[e.storeID] = en
 	}
-	p.used += n - e.memHeld
-	e.memHeld = n
+	p.used += n - en.held
+	en.held = n
 	p.mu.Unlock()
 }
 
-// leave takes e out of the pool, with its bytes. The caller holds e.mu.
+// leave takes e out of the pool, with its bytes. The caller holds e's
+// versionState.mu.
 func (p *memPool) leave(e *Engine) {
 	p.mu.Lock()
-	if e.memJoined {
-		p.engines = slices.DeleteFunc(p.engines, func(o *Engine) bool { return o == e })
-		p.used -= e.memHeld
-		e.memHeld, e.memJoined = 0, false
+	if en := p.entries[e.storeID]; en != nil {
+		p.used -= en.held
+		delete(p.entries, e.storeID)
 	}
 	p.mu.Unlock()
 }
@@ -74,31 +91,20 @@ func (p *memPool) victim(writer *Engine, skip []*Engine) *Engine {
 	if p.used <= limit {
 		return nil
 	}
-	var v *Engine
-	for _, e := range p.engines {
-		if e == writer || e.memHeld == 0 || slices.Contains(skip, e) {
+	var best *memPoolEntry
+	for _, id := range slices.Sorted(maps.Keys(p.entries)) {
+		en := p.entries[id]
+		if en.engine == writer || en.held == 0 || slices.Contains(skip, en.engine) {
 			continue
 		}
-		if v == nil || e.memHeld > v.memHeld || (e.memHeld == v.memHeld && e.storeID < v.storeID) {
-			v = e
+		if best == nil || en.held > best.held || (en.held == best.held && en.storeID < best.storeID) {
+			best = en
 		}
 	}
-	return v
-}
-
-// chargeMem sets the bytes of the memtables of e in its pool: the bytes of
-// its active memtable and of its frozen one. An active memtable with no
-// batch counts no byte, so that the pool chooses no engine that has nothing
-// to flush. The caller holds mu.
-func (e *Engine) chargeMem() {
-	var n int64
-	if e.active.m.Last() > 0 {
-		n = e.active.m.Size()
+	if best == nil {
+		return nil
 	}
-	if e.frozen != nil {
-		n += e.frozen.m.Size()
-	}
-	e.pool.mem.set(e, n)
+	return best.engine
 }
 
 // relieve flushes the memtables of the other engines of the pool, on the
@@ -139,21 +145,16 @@ func (e *Engine) relieve() {
 // of a value file that checks its values. A step that breaks e
 // breaks e alone, and e reports it to its owner.
 func (e *Engine) help() bool {
-	if !e.stepMu.TryLock() {
+	if !e.steps.tryLock() {
 		return false
 	}
 	var r Result
 	var err error
 	if !e.closed.Load() {
-		e.mu.Lock()
-		if e.usable() == nil && e.active.m.Last() > 0 {
-			e.freezeWanted = true
-			e.freezeIfWanted()
-		}
-		e.mu.Unlock()
+		e.versions.freezeForHelp()
 		r, err = e.step(true, whileFrozen, false)
 	}
-	e.stepMu.Unlock()
+	e.steps.unlock()
 	ran := err == nil && r.Ran()
 	if ran && e.helped != nil {
 		e.helped(r)

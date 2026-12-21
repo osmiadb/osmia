@@ -38,7 +38,7 @@ func NewPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
 		files:     files,
 		ownsFiles: owns,
 		pins:      newPinPool(f.PinnedMemtableMemoryMax),
-		mem:       &memPool{limit: memtables},
+		mem:       newMemPool(memtables),
 	}
 }
 

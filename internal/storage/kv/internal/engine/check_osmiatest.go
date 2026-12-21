@@ -113,9 +113,7 @@ func walkState(e *Engine, s *manifest.State) (keys, values [][]byte, err error) 
 // flush reads none either: the slices of the new run are the ranges of the
 // keys that the flush wrote.
 func (e *Engine) checkRuns(keys bool) error {
-	e.mu.Lock()
-	s := e.state
-	e.mu.Unlock()
+	s := e.versions.current()
 	if err := runRules(e, s, keys); err != nil {
 		return e.fs.Fail(fmt.Errorf("the state of the generation %d breaks a rule of the runs (SE-4): %w", s.Generation(), err))
 	}
@@ -158,7 +156,7 @@ func runRules(e *Engine, s *manifest.State, keys bool) error {
 				if !keys {
 					continue
 				}
-				rd, err := e.reader(f)
+				rd, err := e.tables.reader(f)
 				if err != nil {
 					return err
 				}
@@ -182,9 +180,7 @@ func (e *Engine) checkRefs() error {
 	if noRefCheck {
 		return nil
 	}
-	e.mu.Lock()
-	s := e.state
-	e.mu.Unlock()
+	s := e.versions.current()
 	if err := refRules(e, s); err != nil {
 		return e.fs.Fail(fmt.Errorf("the state of the generation %d breaks a rule of the value references (SE-7): %w", s.Generation(), err))
 	}
@@ -215,7 +211,7 @@ func refRules(e *Engine, s *manifest.State) error {
 		if !ok {
 			return fmt.Errorf("the first item of a key is a reference to the value file %d, which the state does not name", ref.File)
 		}
-		vr, err := e.valueReader(f)
+		vr, err := e.tables.valueReader(f)
 		if err != nil {
 			return err
 		}

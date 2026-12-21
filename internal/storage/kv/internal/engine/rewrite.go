@@ -70,9 +70,7 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 	var checkErr error
 	err = e.dir.Switch(next, out.news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.mu.Lock()
-		e.state = next
-		e.mu.Unlock()
+		e.versions.swapState(next)
 	})
 	if err != nil {
 		return err
@@ -80,7 +78,7 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 	if checkErr != nil {
 		return e.fs.Fail(fmt.Errorf("%s: %w", what, checkErr))
 	}
-	e.done = stepBytes{read: stats.read, written: stats.written, files: len(out.news)}
+	e.steps.setDone(stepBytes{read: stats.read, written: stats.written, files: len(out.news)})
 	rewriteDone(stats)
 	return nil
 }
@@ -191,7 +189,7 @@ func (e *Engine) rewriteState(cur *manifest.State, at place, r *manifest.Run, in
 		if err := setRun(b, at.level, ss, facts); err != nil {
 			return nil, err
 		}
-		return e.build(b)
+		return e.versions.build(b)
 	}
 	runs := slices.Clone(cur.Runs(0))
 	if len(ss) == 0 {
@@ -208,5 +206,5 @@ func (e *Engine) rewriteState(cur *manifest.State, at place, r *manifest.Run, in
 		runs = nil
 	}
 	b.SetRuns(0, runs)
-	return e.build(b)
+	return e.versions.build(b)
 }

@@ -68,7 +68,8 @@
 // hold a lock that its readers take while it calls Insert, and take that
 // lock only after ReserveWrite returned. The lock order is Engine.writeMu ->
 // the lock of the owner around Insert (the store lock of the Views of the
-// State Machine) -> Engine.mu -> memPool.mu. No owner calls ReserveWrite or
+// State Machine) -> stepGate.mu -> spillGate.mu -> versionState.mu ->
+// pinPool.mu / memPool.mu. No owner calls ReserveWrite or
 // Write while it holds that lock. While a Reservation is open, the active
 // memtable takes no other batch and does not freeze, so Insert finds the room
 // that ReserveWrite waited for: an active memtable that changed or is full

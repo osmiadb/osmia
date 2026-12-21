@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -316,9 +317,11 @@ func TestContractAViewDelaysTheSpaceOfARangeDeletion(t *testing.T) {
 func TestContractAViewFromBeforeTheFlushOfADeletionDelaysTheSpace(t *testing.T) {
 	fsys := vfs.NewMem()
 	var held atomic.Bool
-	release := make(chan struct{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
 	hold := func() error {
-		if held.Load() {
+		if held.CompareAndSwap(true, false) {
+			close(entered)
 			<-release
 		}
 		return nil
@@ -329,6 +332,7 @@ func TestContractAViewFromBeforeTheFlushOfADeletionDelaysTheSpace(t *testing.T) 
 	}
 	stepped := st.(kv.SteppedStore)
 	t.Cleanup(func() {
+		releaseOnce()
 		if err := stepped.Close(); err != nil && !errors.Is(err, kv.ErrClosed) {
 			t.Errorf("Close: %v", err)
 		}
@@ -353,13 +357,18 @@ func TestContractAViewFromBeforeTheFlushOfADeletionDelaysTheSpace(t *testing.T) 
 	del.DeleteRange(nil, nil)
 	del.SetApplied([]byte("deletion"))
 	write(t, stepped, &del)
+	if err := stepped.Freeze(); err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	<-entered
 	v := view(t, stepped)
 	if got := count(t, v); got != 0 {
 		t.Errorf("the View from after the Write of the deletion reads %d keys, want 0", got)
 	}
-	close(release)
-	if err := stepped.Step(); err != nil {
-		t.Fatalf("Step: %v", err)
+	releaseOnce()
+	stepped.Executor.RunUntilQuiet()
+	if err := stepped.Broken(); err != nil {
+		t.Fatalf("Broken: %v", err)
 	}
 	if durable, err := stepped.DurableApplied(); err != nil || string(durable) != "deletion" {
 		t.Fatalf("after the step, DurableApplied = %q, %v, want the record of the deletion", durable, err)

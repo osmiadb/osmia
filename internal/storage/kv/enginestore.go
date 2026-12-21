@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -100,42 +99,18 @@ type EngineStore struct {
 	stage        *background.Stage
 	turn         *Turn
 
-	// flushWake gets a value when the stage has work: at a freeze, when the
-	// disk may have room, and when the store breaks. It holds one value at
-	// most, so that a send never waits. flushMu guards the fields after it.
-	flushWake chan struct{}
-	flushMu   sync.Mutex
-	// flushWanted is true when a wake came that the stage did not take yet,
-	// and flushBusy while the stage runs its steps. caught is closed when
-	// the stage holds no work, for the waiters of flushCaughtUp, and is nil
-	// when none waits.
-	flushWanted, flushBusy bool
-	caught                 chan struct{}
-	// flushPass and flushPassEnd are those of Options.
-	flushPass, flushPassEnd func()
-	// roomRetry is the reading of Executor.Elapsed at which the stage reads
-	// the free space again, while flushNoRoom is true: the stage found no
-	// room for its step, and the task wakes it at that time.
-	flushNoRoom bool
-	roomRetry   time.Duration
-
-	// released counts the Closes of the Views, and roomWait is true while
-	// the stage or the task waits for room on the disk, which a View can
-	// hold: the Close of a View then wakes them.
-	released atomic.Uint64
-	roomWait atomic.Bool
-	// paceEnd is the reading of Executor.Elapsed at which the pace of the
-	// last urgent step ends, in nanoseconds.
-	paceEnd atomic.Int64
+	// flush owns flush-stage wake scheduling, catch-up signaling, and
+	// no-room / View-release retry coordination.
+	flush *flushScheduler
+	// pace owns urgent-step pacing for this store and routes unheld
+	// non-urgent steps to the Pool pacer.
+	pace urgentPace
+	// metrics owns write-stall duration and per-kind step-byte counters.
+	metrics storeMetrics
 
 	// reported is true after the Store called OnBroken. The storage engine
 	// keeps whether it broke or closed, and the error that broke it.
 	reported atomic.Bool
-
-	// stalled is the time in nanoseconds for which Writes waited for a
-	// flush, and stepBytes the bytes that the steps wrote, by their kinds.
-	stalled   atomic.Int64
-	stepBytes [stepKinds]atomic.Uint64
 }
 
 // The kinds of the steps, as the metric of the bytes that the steps write
@@ -218,14 +193,15 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	s := &EngineStore{
 		pool: pool, ownsPool: ownsPool,
 		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
-		flushWake: make(chan struct{}, 1),
-		flushPass: o.flushPass, flushPassEnd: o.flushPassEnd,
+		flush:   newFlushScheduler(fixed.RoomRetryInterval, o.flushPass, o.flushPassEnd),
+		pace:    newUrgentPace(fixed.BackgroundSpeed, pool.pacer),
+		metrics: newStoreMetrics(o.Clock),
 	}
 	e, err := engine.Open(engine.Options{
 		FS: fsys, Dir: dir, Fixed: fixed, Group: o.Group, Clock: o.Clock,
 		OnBroken:    s.brokenBy,
-		Wake:        s.wakeFlush,
-		OnStall:     s.stall,
+		Wake:        s.flush.signalWake,
+		OnStall:     s.metrics.startStall,
 		BeforeFlush: o.BeforeFlush,
 		AfterFlush:  o.AfterFlush,
 		Helped:      s.helped,
@@ -244,7 +220,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	}
 	s.task = s.executor.Register("kv store "+dir, background.Maintenance, s.step, s.stepFailed)
 	s.turn = pool.Turn(s.task.Wake)
-	s.stage = s.executor.Stage("kv flush "+dir, s.flushLoop, s.flushCaughtUp)
+	s.stage = s.executor.Stage("kv flush "+dir, s.flushLoop, s.flush.caughtUp)
 	// The state that the Store opens on can hold steps, or a time at which
 	// one starts, such as the rewrite of a file that a range deletion
 	// narrowed before a Close. Then the task plans them.
@@ -297,13 +273,6 @@ func (s *EngineStore) stepFailed(err error) {
 	s.report(err)
 }
 
-// stall is the function OnStall of the storage engine: it measures the
-// wait of a Write on the clock of the Store.
-func (s *EngineStore) stall() func() {
-	start := s.clock.Now()
-	return func() { s.stalled.Add(int64(s.clock.Now().Sub(start))) }
-}
-
 // step is the step of the task. It runs one step of the storage engine
 // while no frozen memtable waits, as the package documentation says, and
 // returns when the task has work again. It returns the error that broke
@@ -317,7 +286,11 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 	switch {
 	case p.Frozen:
 		s.turn.Leave()
-		return s.retryFlush(), nil
+		next, wakeStage := s.flush.retryAction(s.executor.Elapsed())
+		if wakeStage {
+			s.flush.signalWake()
+		}
+		return next, nil
 	case p.Kind == engine.StepNone:
 		s.turn.Leave()
 		return background.Next{At: p.Rewrite}, nil
@@ -327,7 +300,7 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 		s.turn.Leave()
 	} else {
 		now := s.executor.Elapsed()
-		if rest := time.Duration(s.paceEnd.Load()) - now; rest > 0 {
+		if rest := s.pace.remaining(now); rest > 0 {
 			s.turn.Leave()
 			return background.Next{After: rest}, nil
 		}
@@ -337,7 +310,7 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 		}
 		held = true
 	}
-	seen := s.released.Load()
+	seen := s.flush.seenReleases()
 	r, err := s.e.StepIfRoomWhile(false)
 	if held {
 		var bytes uint64
@@ -350,7 +323,7 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 	case err != nil:
 		return background.Next{}, err
 	case r.NoRoom:
-		if s.roomFreed(seen) {
+		if s.flush.roomFreed(seen) {
 			return background.Next{More: true}, nil
 		}
 		return background.Next{After: s.fixed.RoomRetryInterval}, nil
@@ -358,33 +331,6 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 		s.ran(r, held)
 	}
 	return background.Next{More: true}, nil
-}
-
-// retryFlush returns when the task has work while a frozen memtable waits
-// for the stage: when the stage found no room for its step, at the time to
-// read the free space again, which the stage has no timer for. When that
-// time came, it wakes the stage. Otherwise the stage wakes the task after
-// its steps.
-func (s *EngineStore) retryFlush() background.Next {
-	s.flushMu.Lock()
-	waits, at := s.flushNoRoom, s.roomRetry
-	s.flushMu.Unlock()
-	if !waits {
-		return background.Next{}
-	}
-	if rest := at - s.executor.Elapsed(); rest > 0 {
-		return background.Next{After: rest}
-	}
-	s.wakeFlush()
-	return background.Next{}
-}
-
-// roomFreed reports whether a View closed since released counted seen,
-// after a step found no room: then the disk may have room now. Otherwise
-// the step waits for room, and the next Close of a View wakes it.
-func (s *EngineStore) roomFreed(seen uint64) bool {
-	s.roomWait.Store(true)
-	return s.released.Load() != seen
 }
 
 // stepWasUrgent reports whether the step r runs with no pace: a flush, or a
@@ -397,19 +343,11 @@ func stepWasUrgent(r engine.Result) bool {
 // next step of the store that is not urgent, and another step that did not
 // hold the turn, as held says, paces the steps of the Pool.
 func (s *EngineStore) ran(r engine.Result, held bool) {
-	if k, ok := kindIndex(r.Kind); ok {
-		s.stepBytes[k].Add(r.Written)
-	}
+	s.metrics.recordStep(r)
 	if r.Kind == engine.StepFlush && r.Full {
 		testport.Scene(sceneMemTableFlushed)
 	}
-	now := s.executor.Elapsed()
-	switch {
-	case stepWasUrgent(r):
-		s.paceEnd.Store(int64(addPace(now, paceOf(r.Read+r.Written, s.fixed.BackgroundSpeed))))
-	case !held:
-		s.pool.pacer.charge(now, r.Read+r.Written)
-	}
+	s.pace.record(s.executor.Elapsed(), r, held)
 }
 
 // helped is the function Helped of the storage engine: it counts the step
@@ -418,29 +356,6 @@ func (s *EngineStore) ran(r engine.Result, held bool) {
 func (s *EngineStore) helped(r engine.Result) {
 	s.ran(r, false)
 	s.task.Wake()
-}
-
-// wakeFlush wakes the stage. It is the function Wake of the storage engine,
-// and does not wait.
-func (s *EngineStore) wakeFlush() {
-	s.flushMu.Lock()
-	s.flushWanted = true
-	s.flushMu.Unlock()
-	signal(s.flushWake)
-}
-
-// flushCaughtUp returns a channel that is closed once the stage holds no
-// work: no wake that it did not take, and no steps that run.
-func (s *EngineStore) flushCaughtUp() <-chan struct{} {
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
-	if !s.flushWanted && !s.flushBusy {
-		return closedChan
-	}
-	if s.caught == nil {
-		s.caught = make(chan struct{})
-	}
-	return s.caught
 }
 
 // flushLoop is the loop of the stage. After each wake, it runs the steps
@@ -453,17 +368,12 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 	for {
 		//detcheck:allow the stage of the flushes waits for its next wake, the break, or its stop
 		select {
-		case <-s.flushWake:
+		case <-s.flush.wakeCh():
 		case <-s.e.Broken():
 		case <-ctx.Done():
 			return nil
 		}
-		s.flushMu.Lock()
-		s.flushWanted, s.flushBusy = false, true
-		s.flushMu.Unlock()
-		if s.flushPass != nil {
-			s.flushPass()
-		}
+		s.flush.beginPass()
 		ran, err := s.flushSteps()
 		// The task gets the work that the steps left before the stage
 		// reports that it caught up, so that a wait for a quiet executor
@@ -471,16 +381,7 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 		if ran || err != nil {
 			s.task.Wake()
 		}
-		s.flushMu.Lock()
-		s.flushBusy = false
-		if !s.flushWanted && s.caught != nil {
-			close(s.caught)
-			s.caught = nil
-		}
-		s.flushMu.Unlock()
-		if s.flushPassEnd != nil {
-			s.flushPassEnd()
-		}
+		s.flush.endPass()
 		if err != nil {
 			return nil
 		}
@@ -494,26 +395,19 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 func (s *EngineStore) flushSteps() (bool, error) {
 	ran := false
 	for {
-		seen := s.released.Load()
+		seen := s.flush.seenReleases()
 		r, err := s.e.StepIfRoomWhile(true)
 		if err != nil {
 			return ran, err
 		}
 		if r.NoRoom {
-			// flushNoRoom comes before roomFreed, so that a Close of a
-			// View that finds roomWait set wakes the stage.
-			s.flushMu.Lock()
-			s.flushNoRoom, s.roomRetry = true, s.executor.Elapsed()+s.fixed.RoomRetryInterval
-			s.flushMu.Unlock()
-			if s.roomFreed(seen) {
+			if s.flush.markNoRoom(s.executor.Elapsed(), seen) {
 				continue
 			}
 			s.task.Wake()
 			return ran, nil
 		}
-		s.flushMu.Lock()
-		s.flushNoRoom = false
-		s.flushMu.Unlock()
+		s.flush.clearNoRoom()
 		if !r.Ran() {
 			return ran, nil
 		}
@@ -844,16 +738,14 @@ func (s *EngineStore) Stats() (EngineStats, error) {
 	}
 	out := EngineStats{
 		WriteBufferBytes: st.MemtableBytes, WriteBufferRangeDeletions: st.RangeDeletions,
-		WriteStall: time.Duration(s.stalled.Load()), Level0Runs: st.Level0Runs,
+		Level0Runs:        st.Level0Runs,
 		MergePendingBytes: st.MergePendingBytes, ExtraSlices: st.ExtraSlices, ManifestBytes: st.ManifestBytes,
 		PinnedMemoryBytes: st.PinnedMemory, PinnedDiskBytes: st.PinnedDisk,
 		CacheBytes: st.CacheBytes, OpenFiles: st.OpenFiles,
 		DeletedDataFiles: st.DeletedFiles, ValueGarbageBytes: st.ValueGarbageBytes,
 		DataFiles: st.DataFiles, ValueFiles: st.ValueFiles,
 	}
-	for i := range out.StepBytes {
-		out.StepBytes[i] = s.stepBytes[i].Load()
-	}
+	s.metrics.applyTo(&out)
 	if !st.DeletedOldest.IsZero() {
 		out.DeletedDataOldestAge = max(s.clock.Now().Sub(st.DeletedOldest), 0)
 	}
@@ -913,15 +805,12 @@ func (v *engineView) Applied() ([]byte, error) {
 func (v *engineView) Close() error {
 	err := v.snap.Close()
 	s := v.s
-	s.released.Add(1)
-	if s.roomWait.Load() && s.roomWait.Swap(false) {
+	wakeTask, wakeStage := s.flush.viewClosed()
+	if wakeTask {
 		s.task.Wake()
-		s.flushMu.Lock()
-		room := s.flushNoRoom
-		s.flushMu.Unlock()
-		if room {
-			s.wakeFlush()
-		}
+	}
+	if wakeStage {
+		s.flush.signalWake()
 	}
 	return storeErr(err)
 }

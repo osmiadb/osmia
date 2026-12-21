@@ -219,7 +219,7 @@ type BitmapPlan struct {
 	// OrderKey: when ORDER BY matches a uniform-direction prefix of PRIMARY
 	// KEY (all PK columns for paginated SELECT), or begins with the columns
 	// of a UNIQUE constraint in one direction, which no row that the scan
-	// gives holds NULL in (uniqueOrder).
+	// gives holds NULL in (uniqueKeyOrder).
 	OrderByKey bool
 	OrderKey   catalog.Key
 	// OrderSource is the read of OrderKey, when OrderByKey is true.
@@ -490,117 +490,28 @@ func (s *Scan) ReadName() catalog.ReadName {
 
 // buildScan chooses the access path for reading table t at offset tableAt in
 // the SQL text, given the query's WHERE expression, optional ORDER BY keys,
-// pagination flag, and FROM place at.
-func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
-	f := tenantFold(&t, at, terms(where))
-	scan := chooseScan(t, tableAt, where, f.Filter, order, paginated, at)
+// order mode, and FROM place at.
+func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, mode orderMode, at Place) Scan {
+	conds := terms(where)
+	f := tenantFold(&t, at, conds)
+	scan := Scan{Table: t, At: tableAt}
+	matchAccessPath(selectAccessPath(selectScanRequest{
+		table:   &t,
+		at:      at,
+		conds:   conds,
+		settled: f.Filter,
+		order:   order,
+		mode:    mode,
+	}), accessPathCases[struct{}]{
+		FullPK:   func(fullPKAccess) struct{} { return struct{}{} },
+		KeyRange: func(a keyRangeAccess) struct{} { scan.Range = a.rng; return struct{}{} },
+		Bitmap:   func(a bitmapAccess) struct{} { scan.Bitmap = a.plan; return struct{}{} },
+	})
 	if scan.usesFold(f, at) {
 		scan.Fold = f
 	}
-	scan.at, scan.TermBounds, scan.Semis = at, termBounds(&scan.Table, at, where), semisOf(terms(where), at)
+	scan.at, scan.TermBounds, scan.Semis = at, termBounds(&scan.Table, at, where), semisOf(conds, at)
 	scan.folded = collectFolded(&scan.Table, at, where)
-	return scan
-}
-
-// chooseScan chooses the key or the indexes of buildScan. settled holds the
-// terms of the top-level AND of WHERE that the scan settles once for its
-// tenant. They choose no index: for the rows of the tenant, each of them
-// holds for each row or for none.
-func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []bind.EvalExpr, order []bind.SortKey, paginated bool, at Place) Scan {
-	scan := Scan{Table: t, At: tableAt}
-	if t.EveryTenant() {
-		return scan
-	}
-
-	conds := terms(where)
-	c := conditionsOf(conds, &t, at)
-	keys := pkAndUniqueKeyDefs(t.Def)
-	pkKey := keys[0]
-
-	// Priority 1a: single '=' on every column of PRIMARY KEY or of a UNIQUE
-	// constraint in top-level AND always reads directly by that key without
-	// bitmap indexes.
-	if len(conds) > 0 {
-		for _, k := range keys {
-			if len(k.columns) > 0 && allSingleEq(c, k) {
-				scan.Range, _ = c.rangeOf(k)
-				return scan
-			}
-		}
-	}
-
-	bmCols := bitmapColumns(t.Def)
-	hasBM := catalog.HasBitmapIndexes(t.Def)
-	var bmWhere BitmapPredicate
-	rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x.AsEval()) })
-	plain, semis := splitSemis(rest, &t, at, bmCols, hasBM, pkKey)
-	if len(plain) == 1 {
-		bmWhere = extractBitmapExpr(plain[0], &t, at, bmCols, hasBM, pkKey, linkMatchOverApprox)
-	} else {
-		bmWhere = extractAnd(plain, &t, at, bmCols, hasBM, pkKey, linkMatchOverApprox)
-	}
-	bmWhere = withSemis(bmWhere, semis)
-	// Each term that extracts as under NOT holds exactly on the rows of its
-	// bitmap. A semi-join that the run probes lazily narrows nothing.
-	exact := !slices.ContainsFunc(rest, func(x *bind.Expr) bool {
-		return x.Semi().IsSome() || extractBitmapExpr(x, &t, at, bmCols, hasBM, pkKey, linkMatchExact) == nil
-	})
-	hasOrderBM := orderUsesBitmap(&t, order, at, bmCols, paginated)
-	nonNull := nonNullColumns(conds, &t, at)
-
-	// Priority 1b: when no bitmap index (nor cross-link predicate) participates
-	// in WHERE or ORDER BY, full equality (= / IN) on every column of PRIMARY
-	// KEY or any UNIQUE constraint reads directly from that key.
-	if len(conds) > 0 && !indexInWhere(bmWhere) && !hasOrderBM {
-		for _, k := range keys {
-			if len(k.columns) == 0 {
-				continue
-			}
-			r, equal := c.rangeOf(k)
-			if equal == len(k.columns) {
-				scan.Range = r
-				return scan
-			}
-		}
-	}
-
-	// Priority 2: single-column bitmap indexes, BitmapPK, BitmapUnique, and
-	// cross-link WHERE. The keys combine when an index takes part in WHERE,
-	// though the folds of key prefixes hold its leaves. A key alone reads by
-	// its range in Priority 3a.
-	if bmWhere != nil && (hasNonPKBitmapLeaf(bmWhere) || hasOrderBM || isCompoundBitmapPK(bmWhere) || keyOnlyInBitmap(bmWhere, false) || indexInWhere(bmWhere) && keysCombined(bmWhere)) {
-		scan.Bitmap = buildBitmapPlan(&t, bmWhere, order, paginated, at, bmCols, nonNull)
-		scan.Bitmap.Exact = exact
-		return scan
-	}
-
-	// Priority 3a: longest matching prefix of PRIMARY KEY or UNIQUE constraint.
-	if len(conds) > 0 {
-		var best Range
-		bestEqual := 0
-		for _, k := range keys {
-			r, equal := c.rangeOf(k)
-			if len(r.Columns) > len(best.Columns) || len(r.Columns) == len(best.Columns) && equal > bestEqual {
-				best, bestEqual = r, equal
-			}
-		}
-		if len(best.Columns) > 0 {
-			scan.Range = best
-			return scan
-		}
-	}
-
-	// Priority 3b: scan leading ORDER BY column's single-column bitmap index
-	// or 1-hop cross-link ORDER BY index if present.
-	if len(order) > 0 {
-		if bp := buildOrderOnlyBitmapPlan(&t, order, paginated, at, bmCols, nonNull); bp != nil {
-			bp.Exact = len(rest) == 0
-			scan.Bitmap = bp
-			return scan
-		}
-	}
-
-	// Priority 3c: full PRIMARY KEY scan.
 	return scan
 }
 

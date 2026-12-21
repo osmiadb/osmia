@@ -140,7 +140,7 @@ const (
 	ActionDropOutbox   = "DROP"
 )
 
-// usesOutbox reports whether the history of c holds a request of the
+// UsesOutbox reports whether the history of c holds a request of the
 // outbox: a statement EMIT ASYNC INTO, or a statement of the outbox that a
 // client sent with Control. The checks of the outbox read the entries only
 // of such a run.

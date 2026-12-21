@@ -362,7 +362,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		t.Fatalf("OCC retry saw stale step_params value %q, want %q", got, "after-retry")
 	}
 
-	// 14. runAlone fallback executes with fresh stepbind state.
+	// 14. runAloneBatch fallback executes with fresh stepbind state.
 	aloneSteps := []Step{
 		step("SELECT note FROM items WHERE id = 1"),
 		{SQL: "SELECT CAST($n AS Nullable(STRING))", StepParams: map[string]StepRef{"n": refCol(0, "note")}},
@@ -374,10 +374,10 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		plans:  &plancache.Cache{},
 	})
 	if err != nil {
-		t.Fatalf("runAlone with step_params = %v", err)
+		t.Fatalf("runAloneBatch with step_params = %v", err)
 	}
 	if got := aloneRes[1].Rows[0][0].AsString(); got != "after-retry" {
-		t.Fatalf("runAlone step_params = %q, want %q", got, "after-retry")
+		t.Fatalf("runAloneBatch step_params = %q, want %q", got, "after-retry")
 	}
 }
 

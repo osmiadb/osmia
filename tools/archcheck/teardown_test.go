@@ -923,6 +923,110 @@ func badIIFEGuarded(r res) error {
 	return err
 }
 
+func badTaintedFor(r res) error {
+	var err error
+	var cerr error
+	for i := 0; i < 1; i++ {
+		cerr = r.Close()
+	}
+	if err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func badTaintedSwitchCase(r res, c bool) error {
+	var err error
+	var cerr error
+	switch c {
+	case true:
+		cerr = r.Close()
+	}
+	if err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func badTaintedTypeSwitchCase(r res, anyVal any) error {
+	var err error
+	var cerr error
+	switch anyVal.(type) {
+	case int:
+		cerr = r.Close()
+	}
+	if err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func badTaintedIfElse(r res, c bool) error {
+	var err error
+	var cerr error
+	if c {
+	} else {
+		cerr = r.Close()
+	}
+	if err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func badTaintedOuterIntoDefer(r res) (err error) {
+	cerr := r.Close()
+	defer func() {
+		err = cerr
+	}()
+	return nil
+}
+
+func badIIFESharedTaint(r res) error {
+	var err error
+	var cerr error
+	func() {
+		cerr = r.Close()
+	}()
+	if err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func badIIFEArg(r res) error {
+	var err error
+	if err == nil {
+		func(_ error) {}(func() error {
+			err = r.Close()
+			return nil
+		}())
+	}
+	return err
+}
+
+func badGoIIFEArg(r res) {
+	go func(_ error) {}(func() error {
+		var e error
+		if e == nil {
+			e = r.Close()
+		}
+		return e
+	}())
+}
+
+func badSwitchTagAndValueSpecGuards(r res) error {
+	var err error
+	if err == nil {
+		switch func() int { err = r.Close(); return 0 }() {
+		}
+	}
+	if err == nil {
+		var _ = func() int { err = r.Close(); return 0 }()
+	}
+	return err
+}
+
 func okR2(r res, c bool, otherErr error) error {
 	var err error
 	var cerr error
@@ -1002,6 +1106,16 @@ func TestGoCloseAllowedInTest(t *testing.T) {
 		"internal/storage/kv/sample/sample.go:59: guarded Close",
 		"internal/storage/kv/sample/sample.go:67: production code starts goroutine without handling Close",
 		"internal/storage/kv/sample/sample.go:72: guarded Close",
+		"internal/storage/kv/sample/sample.go:86: guarded Close",
+		"internal/storage/kv/sample/sample.go:99: guarded Close",
+		"internal/storage/kv/sample/sample.go:112: guarded Close",
+		"internal/storage/kv/sample/sample.go:125: guarded Close",
+		"internal/storage/kv/sample/sample.go:134: deferred direct assignment from Close overwrites outer error err",
+		"internal/storage/kv/sample/sample.go:145: guarded Close",
+		"internal/storage/kv/sample/sample.go:153: guarded Close",
+		"internal/storage/kv/sample/sample.go:165: guarded Close",
+		"internal/storage/kv/sample/sample.go:174: guarded Close",
+		"internal/storage/kv/sample/sample.go:178: guarded Close",
 	}
 	assertFindings(t, findings, wantSubstrings)
 }

@@ -178,10 +178,6 @@ func (w *teardownWalker) walkStmt(s ast.Stmt, guards []teardownGuard, tainted ma
 		if w.prod {
 			w.checkDiscard(x.Pos(), x.Call, "starts goroutine without handling")
 		}
-		if fl, ok := ast.Unparen(x.Call.Fun).(*ast.FuncLit); ok {
-			w.walkStmts(fl.Body.List, nil, map[lvalue]string{})
-			return
-		}
 		w.walkExpr(x.Call, nil, map[lvalue]string{})
 	case *ast.IfStmt:
 		w.checkIf(x, guards, tainted)

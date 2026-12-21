@@ -159,11 +159,7 @@ func (d *FS) SyncDir(name string) error {
 			openFailed = true
 			return err
 		}
-		serr := dir.Sync()
-		if cerr := dir.Close(); serr == nil {
-			serr = cerr
-		}
-		return serr
+		return errors.Join(dir.Sync(), dir.Close())
 	}, func() string {
 		if openFailed {
 			return "open the directory " + name + " to sync it"

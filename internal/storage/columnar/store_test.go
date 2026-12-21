@@ -1411,6 +1411,40 @@ func TestAFailedCloseForAnotherStoreReachesOnCorrupt(t *testing.T) {
 	}
 }
 
+func TestBuildRewriteJoinsReleaseErrorOntoPrimaryError(t *testing.T) {
+	errKeep := errors.New("keep failed")
+	errRemove := errors.New("remove failed")
+	failRemove := false
+	fsys := &vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnRemove: func(base vfs.FS, name string) error {
+			if failRemove {
+				return errRemove
+			}
+			return base.Remove(name)
+		},
+	}
+	var h halts
+	s := openStore(t, fsys, nil, h.options())
+	cols := []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}
+	rows := []colpart.Row{{RowID: 1, PK: []byte("pk"), Values: []colpart.Value{{Int64: 7}}}}
+	old := seal(t, s, 10, cols, rows)
+
+	_, err := s.BuildRewrite(10, cols, hashesOf(old), func(*colpart.Row, []bool) (bool, error) {
+		if ierr := s.Install(10, nil, hashesOf(old)); ierr != nil {
+			return false, ierr
+		}
+		failRemove = true
+		return false, errKeep
+	}, nil)
+	if !errors.Is(err, errKeep) || !errors.Is(err, errRemove) || !errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Fatalf("BuildRewrite = %v, want both %v and %v (%v)", err, errKeep, errRemove, diskerr.ErrWriteFailed)
+	}
+	if len(h.fatal) != 1 || !errors.Is(h.fatal[0], errRemove) {
+		t.Fatalf("OnFatalIO = %v, want one call with %v", h.fatal, errRemove)
+	}
+}
+
 // zoneRange returns the Min and the Max of z, or none when it has none.
 func zoneRange(z colpart.ZoneMap) colpart.ZoneRange {
 	r, _ := z.MinMax.Get()

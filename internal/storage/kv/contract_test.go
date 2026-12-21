@@ -128,9 +128,7 @@ func filesHolding(t *testing.T, fsys vfs.FS, keys [][]byte) []string {
 			t.Fatalf("Open %s: %v", name, err)
 		}
 		data, err := io.ReadAll(f)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, f.Close())
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}

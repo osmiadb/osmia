@@ -147,11 +147,7 @@ func (f *faultFS) file(file vfs.File, err error) (vfs.File, error) {
 			return base.Stat()
 		},
 		OnClose: func(base vfs.File) error {
-			err := f.op("close")
-			if cerr := base.Close(); err == nil {
-				err = cerr
-			}
-			return err
+			return errors.Join(f.op("close"), base.Close())
 		},
 	}, nil
 }

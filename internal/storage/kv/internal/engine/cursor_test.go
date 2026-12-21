@@ -192,3 +192,85 @@ func TestScanReverseHandlesEmptyKeyAndNilBounds(t *testing.T) {
 		}
 	}
 }
+
+type stubIter struct {
+	seekErr  error
+	closeErr error
+}
+
+func (s *stubIter) First() bool        { return false }
+func (s *stubIter) Last() bool         { return false }
+func (s *stubIter) SeekGE([]byte) bool { return false }
+func (s *stubIter) SeekLT([]byte) bool { return false }
+func (s *stubIter) Next() bool         { return false }
+func (s *stubIter) Prev() bool         { return false }
+func (s *stubIter) Item() base.Item    { return base.Item{} }
+func (s *stubIter) Err() error         { return s.seekErr }
+func (s *stubIter) Close() error       { return s.closeErr }
+
+// TestCursorDoubleClosePreservesErrAndJoinsCloseErrors verifies that closed is
+// tracked separately from c.err and that Close joins errors across all sources.
+func TestCursorDoubleClosePreservesErrAndJoinsCloseErrors(t *testing.T) {
+	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
+	mustWrite(t, e, "", set("a", "1"))
+	snap := mustView(t, e)
+	defer func() {
+		if err := snap.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	clean, err := snap.Cursor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := walked(t, clean.Scan, all); !slices.Equal(got, []string{"a=1"}) {
+		t.Fatalf("clean.Scan = %q, want [a=1]", got)
+	}
+	if clean.err != nil || clean.closed {
+		t.Fatalf("before Close: closed=%t err=%v, want false and nil", clean.closed, clean.err)
+	}
+	if err := clean.Close(); err != nil {
+		t.Fatalf("first Close = %v, want nil", err)
+	}
+	if !clean.closed || clean.err != nil {
+		t.Fatalf("after first Close: closed=%t err=%v, want true and nil", clean.closed, clean.err)
+	}
+	if err := clean.Close(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("second Close = %v, want %v", err, ErrClosed)
+	}
+	if !clean.closed || clean.err != nil {
+		t.Fatalf("after second Close: closed=%t err=%v, want true and nil", clean.closed, clean.err)
+	}
+
+	errIO := errors.New("source read failed")
+	errClose1 := errors.New("source 1 close failed")
+	errClose2 := errors.New("source 2 close failed")
+	broken := &Cursor{
+		s: snap,
+		w: walker{e: e, state: snap.state},
+		m: newMerge([]base.Iterator{
+			&stubIter{seekErr: errIO, closeErr: errClose1},
+			&stubIter{closeErr: errClose2},
+		}, false),
+	}
+	if err := broken.Scan(all, func([]byte, []byte) error { return nil }); !errors.Is(err, errIO) {
+		t.Fatalf("broken.Scan = %v, want %v", err, errIO)
+	}
+	cerr := broken.Close()
+	if !errors.Is(cerr, errClose1) || !errors.Is(cerr, errClose2) {
+		t.Fatalf("broken.Close = %v, want both %v and %v", cerr, errClose1, errClose2)
+	}
+	if !broken.closed || !errors.Is(broken.err, errIO) || errors.Is(broken.err, ErrClosed) {
+		t.Fatalf("after first Close on failed cursor: closed=%t err=%v, want true and %v", broken.closed, broken.err, errIO)
+	}
+	if err := broken.Close(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("second Close on failed cursor = %v, want %v", err, ErrClosed)
+	}
+	if !errors.Is(broken.err, errIO) || errors.Is(broken.err, ErrClosed) {
+		t.Fatalf("after second Close on failed cursor: err=%v, want %v without ErrClosed", broken.err, errIO)
+	}
+	if err := broken.Scan(all, func([]byte, []byte) error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Scan after Close on failed cursor = %v, want %v", err, ErrClosed)
+	}
+}

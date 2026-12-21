@@ -240,6 +240,19 @@ type Moved struct {
 	dels uint64
 }
 
+// joinErr combines err and next with errors.Join, keeping err unchanged when
+// next is nil or already matched by err (such as the same sticky disk error).
+func joinErr(err, next error) error {
+	switch {
+	case err == nil:
+		return next
+	case next == nil || errors.Is(err, next):
+		return err
+	default:
+		return errors.Join(err, next)
+	}
+}
+
 // OpenMoved returns the moved memtable whose items read gives. It reads the
 // header. fail breaks the storage engine with an error that the moved
 // memtable finds, and returns the first error of the storage engine. Each
@@ -255,9 +268,7 @@ func OpenMoved(read ItemReader, fail func(error) error) (*Moved, error) {
 	case it.Err() == nil:
 		err = corrupted("a moved memtable has no header")
 	}
-	if cerr := it.Close(); err == nil {
-		err = cerr
-	}
+	err = joinErr(err, it.Close())
 	if err != nil {
 		return nil, fail(err)
 	}
@@ -290,9 +301,7 @@ func (mv *Moved) Get(key []byte, n uint64) (base.Item, Lookup, error) {
 			item.Value = append([]byte{}, w.Value...)
 		}
 	}
-	if cerr := it.Close(); err == nil {
-		err = cerr
-	}
+	err = joinErr(err, it.Close())
 	if err != nil {
 		return base.Item{}, LookBelow, mv.fail(err)
 	}
@@ -334,9 +343,7 @@ func (mv *Moved) deletions(fn func(seq uint64, r base.Range)) error {
 			count++
 		}
 	}
-	if cerr := it.Close(); err == nil {
-		err = cerr
-	}
+	err = joinErr(err, it.Close())
 	if err == nil && count != mv.dels {
 		err = corrupted("a moved memtable holds %d range deletions, and its header says %d", count, mv.dels)
 	}
@@ -597,8 +604,8 @@ func (it *MovedIter) Err() error { return it.err }
 
 // Close releases the iterator, and returns the error of Err.
 func (it *MovedIter) Close() error {
-	if err := it.under.Close(); err != nil && it.err == nil {
-		it.err = it.mv.fail(err)
+	if err := it.under.Close(); err != nil {
+		it.err = joinErr(it.err, it.mv.fail(err))
 	}
 	return it.err
 }

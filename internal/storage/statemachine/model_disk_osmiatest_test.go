@@ -1309,9 +1309,7 @@ func TestVerifyAllCrossSections(t *testing.T) {
 			return fmt.Errorf("cross-section %d (%s): View at K=%d: %w", i, cs.label, K, err)
 		}
 		vKDig, err := vK.Digest()
-		if cerr := vK.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, vK.Close())
 		if err != nil {
 			return fmt.Errorf("cross-section %d (%s): View.Digest at K=%d: %w", i, cs.label, K, err)
 		}
@@ -1340,9 +1338,7 @@ func TestVerifyAllCrossSections(t *testing.T) {
 			return fmt.Errorf("cross-section %d (%s): final View: %w", i, cs.label, err)
 		}
 		vNDig, err := vN.Digest()
-		if cerr := vN.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, vN.Close())
 		if err != nil {
 			return fmt.Errorf("cross-section %d (%s): final View.Digest: %w", i, cs.label, err)
 		}

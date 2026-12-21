@@ -2,6 +2,7 @@ package datafile
 
 import (
 	"bytes"
+	"errors"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 )
 
@@ -171,6 +173,44 @@ func TestAnIteratorStopsAfterItsLastItemAndAfterClose(t *testing.T) {
 	}
 	if it.Next() || it.Prev() || it.SeekGE(items[0].Key) || it.SeekLT(items[len(items)-1].Key) || it.First() || it.Last() || it.Err() != nil {
 		t.Fatal("an iterator moves after Close, or reports an error")
+	}
+}
+
+func TestIterClosedIsSeparateFromIOErr(t *testing.T) {
+	items := randomItems(rand.New(rand.NewPCG(7, 7)), 30)
+	fsys := newOpFS()
+	r, _ := openOn(t, fsys, items, testOptions(), cache.New(0))
+
+	clean := r.Iter(base.Range{Upper: base.NoUpper()})
+	for ok := clean.First(); ok; ok = clean.Next() {
+	}
+	if clean.Err() != nil || clean.closed {
+		t.Fatalf("at EOF: closed=%t err=%v, want false and nil", clean.closed, clean.Err())
+	}
+	if err := clean.Close(); err != nil || !clean.closed || clean.Err() != nil {
+		t.Fatalf("first Close: err=%v closed=%t it.Err=%v, want nil, true, nil", err, clean.closed, clean.Err())
+	}
+	if err := clean.Close(); err != nil || !clean.closed || clean.Err() != nil {
+		t.Fatalf("second Close: err=%v closed=%t it.Err=%v, want nil, true, nil", err, clean.closed, clean.Err())
+	}
+	if clean.Next() || clean.Prev() || clean.First() || clean.Last() || clean.SeekGE(items[0].Key) || clean.SeekLT(items[len(items)-1].Key) {
+		t.Fatal("closed iterator moved")
+	}
+
+	broken := r.Iter(base.Range{Upper: base.NoUpper()})
+	fsys.fail = "read"
+	if broken.First() {
+		t.Fatal("First succeeded with failing reads")
+	}
+	ioErr := broken.Err()
+	if !errors.Is(ioErr, errDisk) || broken.closed {
+		t.Fatalf("after failed First: closed=%t err=%v, want false and %v", broken.closed, ioErr, errDisk)
+	}
+	if err := broken.Close(); !errors.Is(err, ioErr) || !broken.closed || !errors.Is(broken.Err(), ioErr) {
+		t.Fatalf("first Close after I/O error: err=%v closed=%t it.Err=%v, want %v", err, broken.closed, broken.Err(), ioErr)
+	}
+	if err := broken.Close(); !errors.Is(err, ioErr) || !errors.Is(broken.Err(), ioErr) {
+		t.Fatalf("second Close after I/O error: err=%v it.Err=%v, want %v", err, broken.Err(), ioErr)
 	}
 }
 

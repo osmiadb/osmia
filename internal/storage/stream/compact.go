@@ -242,8 +242,8 @@ func (s *Store) compact(job compaction) error {
 	if err == nil {
 		err = diskerr.WriteFailed(s.gate.Run(w.Sync))
 	}
-	if cerr := w.Close(); err == nil {
-		err = diskerr.WriteFailed(cerr)
+	if cerr := w.Close(); cerr != nil {
+		err = errors.Join(err, diskerr.WriteFailed(cerr))
 	}
 	err = errors.Join(err, closeRead(&r))
 	return s.install(job, next, err)

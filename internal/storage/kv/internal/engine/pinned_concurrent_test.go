@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"sync/atomic"
@@ -38,9 +39,7 @@ func TestReadersOfHeldSnapshotsSeeTheirVersionWhileTheirMemtablesMove(t *testing
 					err = fmt.Errorf("a snapshot read the version %d, and then the version %d", first, v)
 				}
 			}
-			if cerr := s.Close(); err == nil {
-				err = cerr
-			}
+			err = errors.Join(err, s.Close())
 			if err != nil {
 				return err
 			}

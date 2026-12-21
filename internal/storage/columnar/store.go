@@ -432,6 +432,20 @@ func (s *Store) commitFile(tmp string, table ids.ObjectID, info *PartInfo) error
 	return nil
 }
 
+// unpin drops a snapshot pin of p and removes its file when no table holds it
+// and nothing pins it, unless the Store is closed. Because Snapshot.Close has
+// no error return, a removal failure latches s.broken and calls s.onFatalIO.
+// The caller holds mu.
+func (s *Store) unpin(p *part) {
+	p.pins--
+	if !p.unused() || s.closed {
+		return
+	}
+	if err := s.unlinkPart(p); err != nil {
+		s.reportFatalRemove(err)
+	}
+}
+
 // release drops a pin of a reader of p, and removes its file when no table
 // holds it and nothing pins it, unless the Store is closed. The caller holds
 // mu. The removal runs under mu, so that a build that writes a file of the
@@ -447,6 +461,16 @@ func (s *Store) release(p *part) error {
 // remove removes the file of p, which no table holds and nothing pins. The
 // caller holds mu.
 func (s *Store) remove(p *part) error {
+	if err := s.unlinkPart(p); err != nil {
+		s.reportFatalRemove(err)
+		return err
+	}
+	return nil
+}
+
+// unlinkPart deletes p from the Store maps, evicts it from the file pool,
+// removes its file, and syncs the directory. The caller holds mu.
+func (s *Store) unlinkPart(p *part) error {
 	delete(s.parts, p.hash)
 	s.sizeBytes.Add(-p.size)
 	s.pinnedBytes.Add(-p.size)
@@ -460,16 +484,20 @@ func (s *Store) remove(p *part) error {
 		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
-		err := fmt.Errorf("remove the .cpart file %s: %w", p.name, diskerr.WriteFailed(errors.Join(errs...)))
-		if s.broken == nil {
-			s.broken = err
-		}
-		if s.onFatalIO != nil {
-			s.onFatalIO(err)
-		}
-		return err
+		return fmt.Errorf("remove the .cpart file %s: %w", p.name, diskerr.WriteFailed(errors.Join(errs...)))
 	}
 	return nil
+}
+
+// reportFatalRemove latches err as s.broken and calls s.onFatalIO. The caller
+// holds mu.
+func (s *Store) reportFatalRemove(err error) {
+	if s.broken == nil {
+		s.broken = err
+	}
+	if s.onFatalIO != nil {
+		s.onFatalIO(err)
+	}
 }
 
 // Install adds the files add, which a build of this Store returned, to the
@@ -607,8 +635,7 @@ func (sn *snapshot) Close() {
 	defer s.mu.Unlock()
 	for _, t := range sn.tables {
 		for _, p := range t.parts {
-			// A failure of the removal reached OnFatalIO.
-			_ = s.release(p)
+			s.unpin(p)
 		}
 	}
 }
@@ -686,10 +713,10 @@ func (s *Store) BuildSeal(tableID ids.ObjectID, cols []colpart.Column, next func
 // BuildRewrite returns the files that it wrote, none when it kept no row,
 // each pinned until Install or Discard. It installs nothing, and retires
 // nothing.
-func (s *Store) BuildRewrite(tableID ids.ObjectID, cols []colpart.Column, olds [][sha256.Size]byte, keep func(r *colpart.Row, present []bool) (bool, error), extra func(r *colpart.Row) (bool, error)) ([]PartInfo, error) {
+func (s *Store) BuildRewrite(tableID ids.ObjectID, cols []colpart.Column, olds [][sha256.Size]byte, keep func(r *colpart.Row, present []bool) (bool, error), extra func(r *colpart.Row) (bool, error)) (infos []PartInfo, err error) {
 	var srcs []*rewriteSource
 	s.mu.Lock()
-	err := s.check()
+	err = s.check()
 	for _, h := range olds {
 		if err != nil {
 			break
@@ -707,8 +734,7 @@ func (s *Store) BuildRewrite(tableID ids.ObjectID, cols []colpart.Column, olds [
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for _, src := range srcs {
-			// A failure of the removal reached OnFatalIO.
-			_ = s.release(src.p)
+			err = errors.Join(err, s.release(src.p))
 		}
 	}()
 	if err != nil {

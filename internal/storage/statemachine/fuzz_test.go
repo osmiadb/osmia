@@ -313,9 +313,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 					old := pinnedViews[0]
 					pinnedViews = pinnedViews[1:]
 					d, err := old.v.Digest()
-					if cerr := old.v.Close(); err == nil {
-						err = cerr
-					}
+					err = errors.Join(err, old.v.Close())
 					if err != nil {
 						t.Fatalf("pinned View.Digest/Close: %v", err)
 					}
@@ -428,9 +426,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 			t.Fatalf("mB.Views().View(): %v", err)
 		}
 		vBDig, err := vB.Digest()
-		if cerr := vB.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, vB.Close())
 		if err != nil {
 			t.Fatalf("mB View.Digest/Close: %v", err)
 		}

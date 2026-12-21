@@ -293,9 +293,7 @@ func compactedLSN(fsys vfs.FS, path string, gen uint32) (_ logentry.LSN, err err
 		return 0, diskerr.Corrupted(err)
 	}
 	defer func() {
-		if cerr := closeFile(f); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, closeFile(f))
 	}()
 	info, err := fsys.Stat(path)
 	if err != nil {
@@ -323,9 +321,7 @@ func cutFile(fsys vfs.FS, path string, gen uint32, first, limit logentry.StreamP
 	}
 	size := info.Size()
 	keep, end, err := wholeRecords(f, path, size, gen, first, limit, gap)
-	if cerr := closeFile(f); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, closeFile(f))
 	if err != nil || keep == size {
 		return end, err
 	}

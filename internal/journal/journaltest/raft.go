@@ -1107,9 +1107,7 @@ func (r *replica) install(sm journal.StateMachine, k *keptSnapshot, applied loge
 	}
 	snap := NewSnapshot(k.lsn, k.files)
 	err := sm.InstallSnapshot(snap)
-	if cerr := snap.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, snap.Close())
 	if err != nil {
 		return 0, fmt.Errorf("pass the snapshot at LSN %d to the state machine: %w", k.lsn, err)
 	}
@@ -1139,9 +1137,7 @@ func (r *replica) takeSnapshot(sm journal.StateMachine) error {
 	}
 	lsn := snap.LSN()
 	files, err := ReadSnapshot(snap)
-	if cerr := snap.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, snap.Close())
 	if err != nil {
 		return fmt.Errorf("take a snapshot of the state machine to send: %w", err)
 	}

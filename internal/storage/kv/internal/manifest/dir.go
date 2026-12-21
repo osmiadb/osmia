@@ -13,6 +13,19 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
 )
 
+// joinErr combines err and next with errors.Join, keeping err unchanged when
+// next is nil or already matched by err (such as the same sticky disk error).
+func joinErr(err, next error) error {
+	switch {
+	case err == nil:
+		return next
+	case next == nil || errors.Is(err, next):
+		return err
+	default:
+		return errors.Join(err, next)
+	}
+}
+
 // syncPoint names a sync of the open or of the switch.
 type syncPoint int
 
@@ -266,9 +279,7 @@ func (d *Dir) read(path string) ([]byte, error) {
 	}
 	raw := make([]byte, r.Size())
 	err = r.ReadAt(raw, 0)
-	if cerr := r.Close(); err == nil {
-		err = cerr
-	}
+	err = joinErr(err, r.Close())
 	return raw, err
 }
 
@@ -367,9 +378,7 @@ func (d *Dir) writeManifest(gen uint64, raw []byte) error {
 	if err == nil {
 		err = w.Sync()
 	}
-	if cerr := w.Close(); err == nil {
-		err = cerr
-	}
+	err = joinErr(err, w.Close())
 	if err != nil {
 		return err
 	}
@@ -528,10 +537,7 @@ func (d *Dir) Switch(next *State, files []NewFile, swap func()) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	err := d.fs.Remove(d.join(Name(cur.gen)))
-	if uerr := d.unhold(cur); err == nil {
-		err = uerr
-	}
-	return err
+	return joinErr(err, d.unhold(cur))
 }
 
 // checkSwitch returns an error, and breaks the FS, when a switch from cur to

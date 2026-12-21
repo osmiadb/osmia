@@ -200,9 +200,7 @@ func (w *Writer) Finish() (Result, error) {
 		return Result{}, errors.Join(fmt.Errorf("the value file %d has no value", w.props.id), w.Abort())
 	}
 	res, err := w.finish()
-	if cerr := w.Abort(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, w.Abort())
 	if err != nil {
 		return Result{}, err
 	}

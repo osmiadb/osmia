@@ -84,9 +84,7 @@ func (e *Engine) scan(s *Snapshot, r base.Range, fn func(key, value []byte) erro
 	var srcs []base.Iterator
 	defer func() {
 		for _, src := range srcs {
-			if cerr := src.Close(); err == nil {
-				err = cerr
-			}
+			err = joinErr(err, src.Close())
 		}
 	}()
 	w := &walker{e: e, state: s.state, fn: fn}
@@ -114,9 +112,7 @@ func (e *Engine) scanReverse(s *Snapshot, r base.Range, fn func(key, value []byt
 	var srcs []base.Iterator
 	defer func() {
 		for _, src := range srcs {
-			if cerr := src.Close(); err == nil {
-				err = cerr
-			}
+			err = joinErr(err, src.Close())
 		}
 	}()
 	w := &walker{e: e, state: s.state, fn: fn}
@@ -770,9 +766,7 @@ func (r *runIter) Err() error { return r.err }
 
 // Close releases the iterator, and returns the error of Err.
 func (r *runIter) Close() error {
-	if err := r.closeIter(); r.err == nil {
-		r.err = err
-	}
+	r.err = joinErr(r.err, r.closeIter())
 	return r.err
 }
 

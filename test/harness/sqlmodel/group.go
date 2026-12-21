@@ -180,13 +180,19 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 	}
 	if name == "percentile" && len(args) == 2 {
 		var err error
-		if p, err = percentileArg(args[1]); err != nil {
+		if p, err = percentileArg(args[1], !ev.typing); err != nil {
 			return outcome{}, err
 		}
 		args = args[:1]
 	}
 	if len(args) != 1 || name == "percentile" && p == nil {
 		return outcome{}, NotRunForm("the aggregate function %s with %d arguments", name, len(e.Args))
+	}
+	if ev.typing && (name == "percentile" || name == "approx_percentile") {
+		if e.Distinct && name == "approx_percentile" {
+			return outcome{}, NotRunForm("%s with DISTINCT", name)
+		}
+		return outcome{t: orNull(float64Type)}, nil
 	}
 	var t types.Type
 	var vs []Value

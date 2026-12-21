@@ -39,11 +39,14 @@ func stringLiteral(e syntax.Expr) (string, error) {
 }
 
 // zoneLiteral returns the location of the time zone that the string
-// literal e names.
-func zoneLiteral(e syntax.Expr) (*time.Location, error) {
+// literal e names, or nil while ev only infers types.
+func zoneLiteral(ev *evaluator, e syntax.Expr) (*time.Location, error) {
 	tz, err := stringLiteral(e)
 	if err != nil {
 		return nil, err
+	}
+	if ev.typing {
+		return nil, nil
 	}
 	return loadZone(tz)
 }
@@ -59,15 +62,19 @@ func loadZone(tz string) (*time.Location, error) {
 
 // zoneArg returns the location of the time zone of the argument e of a
 // calendar function: a string literal, or a parameter whose value is the
-// name of a time zone.
+// name of a time zone. While ev only infers types, it returns nil without
+// validating the runtime time zone value.
 func zoneArg(ev *evaluator, e syntax.Expr) (*time.Location, error) {
 	p, ok := e.(*syntax.Param)
 	if !ok {
-		return zoneLiteral(e)
+		return zoneLiteral(ev, e)
 	}
 	o, err := ev.eval(p, types.Of(types.String))
 	if err != nil {
 		return nil, err
+	}
+	if ev.typing {
+		return nil, nil
 	}
 	if o.v.String == nil {
 		return nil, NotRunForm("a time zone parameter of the value %s", history.RowText([]Value{o.v}))
@@ -155,13 +162,16 @@ func dateTruncFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 		}
 		return y, time.January, 1
 	}
-	if loc == nil {
+	if len(args) == 2 {
 		switch unit {
 		case "year", "quarter", "month", "week":
 		default:
 			return outcome{}, NotRunForm("date_trunc of a DATE to the unit %q", unit)
 		}
 		t := typeOfArg(x, types.Date)
+		if ev.typing {
+			return outcome{t: t}, nil
+		}
 		return strict(t, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 			y, m, d := civilOf(vs[0])
 			y, m, d = firstDay(y, m, d, time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Weekday())
@@ -174,6 +184,9 @@ func dateTruncFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 		return outcome{}, NotRunForm("date_trunc of the unit %q", unit)
 	}
 	t := typeOfArg(x, types.Timestamp)
+	if ev.typing {
+		return outcome{t: t}, nil
+	}
 	return strict(t, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 		return timestampOutcome(truncInstant(unit, loc, timestampMicros(vs[0])), t)
 	}), nil
@@ -293,15 +306,18 @@ func datePartFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, err
 		"dow":     func(l time.Time) int { return (int(l.Weekday())+6)%7 + 1 },
 	}
 	field, ok := fields[unit]
-	if loc == nil && (unit == "hour" || unit == "minute" || unit == "second") {
+	if len(args) == 2 && (unit == "hour" || unit == "minute" || unit == "second") {
 		ok = false
 	}
 	if !ok {
 		return outcome{}, NotRunForm("date_part of the unit %q with %d arguments", unit, len(args))
 	}
+	if ev.typing {
+		return outcome{t: int64Type}, nil
+	}
 	return strict(int64Type, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 		var l time.Time
-		if loc == nil {
+		if len(args) == 2 {
 			y, m, d := civilOf(vs[0])
 			l = time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 		} else {
@@ -317,7 +333,7 @@ func toDateFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 	if len(args) != 2 {
 		return outcome{}, NotRunForm("to_date with %d arguments", len(args))
 	}
-	loc, err := zoneLiteral(args[1])
+	loc, err := zoneLiteral(ev, args[1])
 	if err != nil {
 		return outcome{}, err
 	}
@@ -326,6 +342,9 @@ func toDateFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 		return outcome{}, err
 	}
 	t := types.Of(types.Date)
+	if ev.typing {
+		return outcome{t: t}, nil
+	}
 	return strict(t, history.NullValue(), []outcome{ts}, func(vs []Value) outcome {
 		y, m, d := time.UnixMicro(timestampMicros(vs[0])).In(loc).Date()
 		return dateOutcome(y, m, d, t)
@@ -338,7 +357,7 @@ func toTimestampFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, 
 	if len(args) != 2 {
 		return outcome{}, NotRunForm("to_timestamp with %d arguments", len(args))
 	}
-	loc, err := zoneLiteral(args[1])
+	loc, err := zoneLiteral(ev, args[1])
 	if err != nil {
 		return outcome{}, err
 	}
@@ -347,6 +366,9 @@ func toTimestampFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, 
 		return outcome{}, err
 	}
 	t := types.Of(types.Timestamp)
+	if ev.typing {
+		return outcome{t: t}, nil
+	}
 	var problem error
 	out := strict(t, history.NullValue(), []outcome{d}, func(vs []Value) outcome {
 		y, m, day := civilOf(vs[0])
@@ -385,7 +407,7 @@ func parseTimestampFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcom
 	if len(args) != 2 {
 		return outcome{}, NotRunForm("parse_timestamp with %d arguments", len(args))
 	}
-	loc, err := zoneLiteral(args[1])
+	loc, err := zoneLiteral(ev, args[1])
 	if err != nil {
 		return outcome{}, err
 	}
@@ -394,6 +416,9 @@ func parseTimestampFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcom
 		return outcome{}, err
 	}
 	t := types.Of(types.Timestamp)
+	if ev.typing {
+		return outcome{t: t}, nil
+	}
 	var problem error
 	out := strict(t, history.NullValue(), []outcome{s}, func(vs []Value) outcome {
 		l, ok := scanLocalTime(strings.Trim(*vs[0].String, " \t\r\n"))
@@ -577,6 +602,9 @@ func addMonthsFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 		return outcome{}, err
 	}
 	t := typeOfArg(d, types.Date)
+	if ev.typing {
+		return outcome{t: t}, nil
+	}
 	return strict(t, history.NullValue(), []outcome{d, n}, func(vs []Value) outcome {
 		months := *vs[1].Int64
 		if months < -maxMonths || months > maxMonths {
@@ -612,6 +640,9 @@ func timeBucketFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, e
 			return outcome{}, err
 		}
 		xs = append(xs, origin)
+	}
+	if ev.typing {
+		return outcome{t: t}, nil
 	}
 	return strict(t, history.NullValue(), xs, func(vs []Value) outcome {
 		w := intervalMicros(vs[0])
@@ -662,15 +693,15 @@ func percentileOf(vs []Value, p *big.Rat) outcome {
 	return give(history.Float64Value(f+0), t)
 }
 
-// percentileArg returns p of a call of percentile: a numeric literal from
-// 0 to 1.
-func percentileArg(e syntax.Expr) (*big.Rat, error) {
+// percentileArg returns p of a call of percentile: a numeric literal. When
+// checkRange is true, p must be from 0 to 1.
+func percentileArg(e syntax.Expr, checkRange bool) (*big.Rat, error) {
 	lit, ok := e.(*syntax.Literal)
 	if !ok || (lit.Kind != syntax.LiteralDecimal && lit.Kind != syntax.LiteralFloat && lit.Kind != syntax.LiteralInt) {
 		return nil, NotRunForm("percentile with a p that is not a numeric literal")
 	}
 	p, ok := new(big.Rat).SetString(lit.Text.Raw())
-	if !ok || p.Sign() < 0 || p.Cmp(big.NewRat(1, 1)) > 0 {
+	if !ok || checkRange && (p.Sign() < 0 || p.Cmp(big.NewRat(1, 1)) > 0) {
 		return nil, NotRunForm("percentile with p %s, which the load does not send", strconv.Quote(lit.Text.Raw()))
 	}
 	return p, nil

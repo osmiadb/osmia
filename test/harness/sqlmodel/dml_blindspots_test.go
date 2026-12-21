@@ -10,7 +10,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -743,5 +745,141 @@ func TestSharedComparatorsNaNNegZeroCollationAndTuples(t *testing.T) {
 	}
 	if _, err := sqlmodel.CompareTuples([]sqlmodel.Value{j1}, []sqlmodel.Value{j10}, false, true); err == nil {
 		t.Fatal("CompareTuples accepted unordered JSON values")
+	}
+}
+
+func analyticsProbeState(t *testing.T) *sqlmodel.State {
+	t.Helper()
+	tbl := catalog.NewTable(405)
+	id := must(tbl.AddColumn("id", types.Of(types.Int64)))
+	must(tbl.AddColumn("at", types.Of(types.Timestamp)))
+	must(tbl.AddColumn("n", types.Of(types.Int64)))
+	must(tbl.AddColumn("f", types.Of(types.Float64)))
+	if err := tbl.SetPrimaryKey("an_probe_pk", []catalog.ColumnID{id}); err != nil {
+		t.Fatal(err)
+	}
+	c := sqlmodel.NewCatalog()
+	if err := c.PutTable("an_probe", tbl); err != nil {
+		t.Fatal(err)
+	}
+	st := sqlmodel.NewState(c)
+	if err := st.Put(405, []sqlmodel.Value{
+		history.Int64Value(1),
+		history.TimestampValue(1774483200, 0),
+		history.Int64Value(5),
+		history.Float64Value(2.5),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
+	st := analyticsProbeState(t)
+	from := history.TimestampValue(1774483200, 0)
+	to := history.TimestampValue(1774483200+86400, 0)
+	iv30m := sqlmodel.IntervalValue(must(timeval.ParseInterval("30 minutes")))
+	sel := "SELECT date_trunc('hour', e.at, 'UTC') AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 "
+	tb := "SELECT time_bucket(INTERVAL '1 hour', e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 "
+
+	// Every request(...) refusal shape from analytics_load.go binds cleanly and
+	// is refused by sqlmodel.Fill with INVALID_REQUEST.
+	for _, tc := range []struct {
+		name   string
+		sql    string
+		params []sqlmodel.Value
+	}{
+		{"mismatched step unit", sel + "STEP '1 day' TIME ZONE 'UTC'", []sqlmodel.Value{from, to}},
+		{"missing fill time zone", sel + "STEP '1 hour'", []sqlmodel.Value{from, to}},
+		{"mismatched fill time zone", sel + "STEP '1 hour' TIME ZONE 'Europe/London'", []sqlmodel.Value{from, to}},
+		{"time_bucket with time zone", tb + "STEP '1 hour' TIME ZONE 'UTC'", []sqlmodel.Value{from, to}},
+		{"time_bucket mismatched width", "SELECT time_bucket($p3, e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", []sqlmodel.Value{from, to, iv30m}},
+		{"fill without trunc or bucket", "SELECT e.at AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", []sqlmodel.Value{from, to}},
+	} {
+		t.Run("request/"+tc.name, func(t *testing.T) {
+			stmt := parse(t, tc.sql)
+			if _, err := sqlmodel.Bind(st.Catalog(), stmt, tc.params); err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			fails, ok, err := sqlmodel.Fill(stmt.(*syntax.Query).Selects[0], tc.params)
+			if err != nil || ok || fails&sqlmodel.FailRequest == 0 {
+				t.Fatalf("Fill = (fails=%s ok=%t err=%v), want FailRequest", fails, ok, err)
+			}
+		})
+	}
+
+	// Every query(...) refusal shape from analytics_load.go binds cleanly (no
+	// NotRunForm during typeOf) and fails Run with the expected reason.
+	for _, tc := range []struct {
+		name   string
+		sql    string
+		params []sqlmodel.Value
+		want   sqlmodel.Failures
+	}{
+		{"step 2 hours", sel + "STEP '2 hours' TIME ZONE 'UTC'", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
+		{"to before from", sel + "STEP '1 hour' TIME ZONE 'UTC'", []sqlmodel.Value{to, from}, sqlmodel.FailInvalid},
+		{"null from", sel + "STEP '1 hour' TIME ZONE 'UTC'", []sqlmodel.Value{history.NullValue(), to}, sqlmodel.FailInvalid},
+		{"invalid zone param", "SELECT date_trunc('hour', e.at, $p3) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.StringValue("Mars/Olympus_Mons")}, sqlmodel.FailInvalid},
+		{"null zone param", "SELECT date_trunc('hour', e.at, $p3) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.NullValue()}, sqlmodel.FailInvalid},
+		{"negative step", tb + "STEP '-1 hour'", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
+		{"approx_percentile above 1", "SELECT approx_percentile(e.f, 1.5) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
+		{"approx_percentile below 0", "SELECT approx_percentile(e.f, -0.1) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
+		{"coalesce invalid zone fill", "SELECT COALESCE(date_trunc('hour', e.at, $p3), e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY date_trunc('hour', e.at, $p3) FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.StringValue("Mars/Olympus_Mons")}, sqlmodel.FailInvalid},
+		{"coalesce approx_percentile above 1", "SELECT COALESCE(approx_percentile(e.f, 1.5), 0.5) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
+	} {
+		t.Run("query/"+tc.name, func(t *testing.T) {
+			b, err := sqlmodel.Bind(st.Catalog(), parse(t, tc.sql), tc.params)
+			if err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			_, err = sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			if failsOf(err)&tc.want == 0 {
+				t.Fatalf("Run = %v, want %s", err, tc.want)
+			}
+		})
+	}
+
+	// Time and percentile functions infer their static result types without
+	// failing or panicking on runtime-invalid arguments during Bind; runtime
+	// execution still reports NotRunForm where the model does not run them.
+	for _, tc := range []struct {
+		name   string
+		sql    string
+		params []sqlmodel.Value
+		want   types.Kind
+	}{
+		{"date_trunc literal invalid zone", "SELECT date_trunc('hour', TIMESTAMP '2026-01-01T00:00:00Z', 'Mars/Olympus_Mons') FROM an_probe AS e", nil, types.Timestamp},
+		{"date_trunc literal with param invalid zone", "SELECT date_trunc('hour', TIMESTAMP '2026-01-01T00:00:00Z', $p1) FROM an_probe AS e", []sqlmodel.Value{history.StringValue("Mars/Olympus_Mons")}, types.Timestamp},
+		{"date_part literal with param invalid zone", "SELECT date_part('hour', TIMESTAMP '2026-01-01T00:00:00Z', $p1) FROM an_probe AS e", []sqlmodel.Value{history.StringValue("Mars/Olympus_Mons")}, types.Int64},
+		{"date_trunc col with null zone", "SELECT date_trunc('hour', e.at, $p1) FROM an_probe AS e", []sqlmodel.Value{history.NullValue()}, types.Timestamp},
+		{"to_date literal invalid zone", "SELECT to_date(TIMESTAMP '2026-01-01T00:00:00Z', 'Mars/Olympus_Mons') FROM an_probe AS e", nil, types.Date},
+		{"to_timestamp skipped midnight", "SELECT to_timestamp(DATE '2011-12-30', 'Pacific/Apia') FROM an_probe AS e", nil, types.Timestamp},
+		{"parse_timestamp year 0000", "SELECT parse_timestamp('0000-01-01', 'UTC') FROM an_probe AS e", nil, types.Timestamp},
+		{"parse_timestamp invalid zone", "SELECT parse_timestamp('2026-01-01', 'Mars/Olympus_Mons') FROM an_probe AS e", nil, types.Timestamp},
+		{"percentile out of range", "SELECT percentile(e.n, 1.5) FROM an_probe AS e", nil, types.Float64},
+	} {
+		t.Run("typing/"+tc.name, func(t *testing.T) {
+			b, err := sqlmodel.Bind(st.Catalog(), parse(t, tc.sql), tc.params)
+			if err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			if got := b.Columns()[0].Type.Kind(); got != tc.want {
+				t.Fatalf("column kind = %s, want %s", got, tc.want)
+			}
+			if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); !sqlmodel.NotRun(err) {
+				t.Fatalf("Run = %v, want NotRunForm", err)
+			}
+		})
+	}
+	// time_bucket with a negative literal interval binds to TIMESTAMP and fails Run with FailInvalid.
+	tbBind, err := sqlmodel.Bind(st.Catalog(), parse(t, "SELECT time_bucket(INTERVAL '-1 hour', TIMESTAMP '2026-01-01T00:00:00Z') FROM an_probe AS e"), nil)
+	if err != nil {
+		t.Fatalf("Bind negative time_bucket failed: %v", err)
+	}
+	if got := tbBind.Columns()[0].Type.Kind(); got != types.Timestamp {
+		t.Fatalf("time_bucket column kind = %s, want TIMESTAMP", got)
+	}
+	if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(tbBind); failsOf(err)&sqlmodel.FailInvalid == 0 {
+		t.Fatalf("Run negative time_bucket = %v, want %s", err, sqlmodel.FailInvalid)
 	}
 }

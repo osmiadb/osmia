@@ -75,12 +75,16 @@ type Server struct {
 
 // New builds a Server using d and reg without starting its listener.
 func New(d Deps, reg *metrics.Registry) *Server {
-	return NewWrapped(d, reg, nil)
+	return newServer(d, reg, func(h http.Handler) http.Handler { return h })
 }
 
 // NewWrapped builds a Server like New and applies wrap to the HTTP handler
-// before constructing the *http.Server and Lifecycle when wrap is non-nil.
+// before constructing the Lifecycle. wrap must be non-nil.
 func NewWrapped(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handler) *Server {
+	return newServer(d, reg, wrap)
+}
+
+func newServer(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handler) *Server {
 	cs := conns.New()
 	cg := consumegate.New(d.MaxConsumeStreams)
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
@@ -92,9 +96,7 @@ func NewWrapped(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Hand
 	db := newDatabaseService(d, gate, cs, cg)
 	ts := newTestService(d, gate)
 	hs := newHTTPServer(d, reg, cs, cg, gate, db, ts)
-	if wrap != nil {
-		hs.Handler = wrap(hs.Handler)
-	}
+	hs.Handler = wrap(hs.Handler)
 	lc := lifecycle.New(lifecycle.Deps{
 		Phase: gate,
 		HTTP:  hs,

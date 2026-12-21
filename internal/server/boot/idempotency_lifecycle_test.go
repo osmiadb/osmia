@@ -195,7 +195,12 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 		t.Fatalf("metrics.NewRegistry: %v", err)
 	}
 	ln := newPipeListener()
-	srv := server.NewWrapped(d, reg, wrap)
+	var srv *server.Server
+	if wrap != nil {
+		srv = server.NewWrapped(d, reg, wrap)
+	} else {
+		srv = server.New(d, reg)
+	}
 	srv.Start(ln)
 
 	ctx, cancel := context.WithCancel(t.Context())

@@ -82,7 +82,7 @@ func (p *Processor) allShardProcessors() []*Processor {
 		if sh == nil {
 			return
 		}
-		if sub := sh.Processor(); sub != nil && !seen[sub] {
+		if sub, ok := sh.Processor(); ok && !seen[sub] {
 			seen[sub] = true
 			out = append(out, sub)
 		}

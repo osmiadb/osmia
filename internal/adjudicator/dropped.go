@@ -12,41 +12,78 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
-var droppedSpanOf = keys.NewTable(keys.Cases[func(ids.ObjectID) (keyspace.Span, bool)]{
-	ConsumerState:     func(id ids.ObjectID) (keyspace.Span, bool) { return consumerkey.ConsumerStateGroupSpan(id), false },
-	StreamEvent:       func(id ids.ObjectID) (keyspace.Span, bool) { return streamkey.StreamEventGroupSpan(id), true },
-	TableRow:          nil,
-	IndexEntry:        nil,
-	UniqueEntry:       nil,
-	AutoIncrement:     nil,
-	IdempotencyKey:    nil,
-	Job:               nil,
-	StatementStats:    nil,
-	Descriptor:        nil,
-	Name:              nil,
-	IdCounter:         nil,
-	Role:              nil,
-	Grant:             nil,
-	Token:             nil,
-	Issuer:            nil,
-	TokenHash:         nil,
-	ClusterState:      nil,
-	StreamEnd:         nil,
-	ColumnarPart:      nil,
-	ColumnarWatermark: nil,
-	ShardMap:          nil,
-	RowIdCounter:      nil,
-	RowIdMap:          nil,
-	ColumnarMark:      nil,
-	StreamMeta:        nil,
-	ScheduleState:     nil,
-	TenantFence:       nil,
-	OutboxMeta:        nil,
-	OutboxPayload:     nil,
-	InboxDedup:        nil,
-	RetiredDedup:      nil,
-	ControlState:      nil,
+type droppedKind uint8
+
+const (
+	droppedNone droppedKind = iota
+	droppedConsumer
+	droppedStream
+)
+
+type droppedTarget interface {
+	droppedTarget()
+}
+
+type droppedConsumerTarget struct {
+	id   ids.ObjectID
+	span keyspace.Span
+}
+
+type droppedStreamTarget struct {
+	id   ids.ObjectID
+	span keyspace.Span
+}
+
+func (droppedConsumerTarget) droppedTarget() {}
+func (droppedStreamTarget) droppedTarget()   {}
+
+var droppedKindOf = keys.NewTable(keys.Cases[droppedKind]{
+	ConsumerState:     droppedConsumer,
+	StreamEvent:       droppedStream,
+	TableRow:          droppedNone,
+	IndexEntry:        droppedNone,
+	UniqueEntry:       droppedNone,
+	AutoIncrement:     droppedNone,
+	IdempotencyKey:    droppedNone,
+	Job:               droppedNone,
+	StatementStats:    droppedNone,
+	Descriptor:        droppedNone,
+	Name:              droppedNone,
+	IdCounter:         droppedNone,
+	Role:              droppedNone,
+	Grant:             droppedNone,
+	Token:             droppedNone,
+	Issuer:            droppedNone,
+	TokenHash:         droppedNone,
+	ClusterState:      droppedNone,
+	StreamEnd:         droppedNone,
+	ColumnarPart:      droppedNone,
+	ColumnarWatermark: droppedNone,
+	ShardMap:          droppedNone,
+	RowIdCounter:      droppedNone,
+	RowIdMap:          droppedNone,
+	ColumnarMark:      droppedNone,
+	StreamMeta:        droppedNone,
+	ScheduleState:     droppedNone,
+	TenantFence:       droppedNone,
+	OutboxMeta:        droppedNone,
+	OutboxPayload:     droppedNone,
+	InboxDedup:        droppedNone,
+	RetiredDedup:      droppedNone,
+	ControlState:      droppedNone,
 })
+
+func droppedTargetFor(kind keys.Kind, id ids.ObjectID) (droppedTarget, bool) {
+	switch droppedKindOf.Get(kind) {
+	case droppedConsumer:
+		return droppedConsumerTarget{id: id, span: consumerkey.ConsumerStateGroupSpan(id)}, true
+	case droppedStream:
+		return droppedStreamTarget{id: id, span: streamkey.StreamEventGroupSpan(id)}, true
+	case droppedNone:
+		return nil, false
+	}
+	return nil, false
+}
 
 // droppedConsumers returns the Consumers whose state on the shard the
 // mutations delete with one range each, as the sync of the catalog writes the
@@ -62,19 +99,19 @@ func droppedConsumers(mutations []logentry.Mutation) (out, streams []ids.ObjectI
 		if !ok {
 			continue
 		}
-		spanOf := droppedSpanOf.Get(kind)
-		if spanOf == nil {
+		target, ok := droppedTargetFor(kind, ids.ObjectID(group))
+		if !ok {
 			continue
 		}
-		id := ids.ObjectID(group)
-		span, isStream := spanOf(id)
-		if !bytes.Equal(r.Lower, span.Start) || !bytes.Equal(r.Upper, span.End) {
-			continue
-		}
-		if isStream {
-			streams = append(streams, id)
-		} else {
-			out = append(out, id)
+		switch t := target.(type) {
+		case droppedConsumerTarget:
+			if bytes.Equal(r.Lower, t.span.Start) && bytes.Equal(r.Upper, t.span.End) {
+				out = append(out, t.id)
+			}
+		case droppedStreamTarget:
+			if bytes.Equal(r.Lower, t.span.Start) && bytes.Equal(r.Upper, t.span.End) {
+				streams = append(streams, t.id)
+			}
 		}
 	}
 	slices.Sort(out)

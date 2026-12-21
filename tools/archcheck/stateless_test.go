@@ -662,38 +662,128 @@ func TestStaleHubCeilingFindingsReportsRetiredKeys(t *testing.T) {
 
 func TestStatelessDefsTableImmutability(t *testing.T) {
 	got := loadOverlayHub(t, "internal/archcheckprobe_defstbl", map[string]string{
+		"../gen/defs/probe/probe.go": `package probe
+
+type Kind struct{ i int }
+
+var A = Kind{1}
+
+type Cases[V any] struct{ A V }
+type FakeCases[V any] struct{ A V }
+type Table[V any] struct{ v [2]V }
+
+func NewTable[V any](c Cases[V]) Table[V] { return Table[V]{v: [2]V{1: c.A}} }
+func NewWrongArgTable[V any](c Cases[V], _ int) Table[V] { return Table[V]{v: [2]V{1: c.A}} }
+func NewFakeTable[V any](c FakeCases[V]) Table[V] { return Table[V]{v: [2]V{1: c.A}} }
+func (t Table[V]) Get(k Kind) V { return t.v[k.i] }
+
+type Forms[K any] interface{ A(Kind) K }
+type Getter[V any] interface{ Get(Kind) V }
+type Kernels[K any] struct{ k [2]K }
+
+func FormKernels[K any](impl Forms[K]) Kernels[K] { return Kernels[K]{k: [2]K{1: impl.A(A)}} }
+func FakeKernels[V any](c Cases[V]) Kernels[V] { return Kernels[V]{k: [2]V{1: c.A}} }
+func (ks Kernels[K]) Of(k Kind) K { return ks.k[k.i] }
+`,
+		"../archcheckprobe_nondefs/nondefs.go": `package archcheckprobe_nondefs
+
+type Cases[V any] struct{ A V }
+type Table[V any] struct{ v V }
+
+func NewTable[V any](c Cases[V]) Table[V] { return Table[V]{v: c.A} }
+func NewFooTable[V any](c Cases[V]) Table[V] { return Table[V]{v: c.A} }
+func (t Table[V]) Get(any) V { return t.v }
+`,
 		"defstbl.go": `package archcheckprobe_defstbl
 
-import "` + module + `/internal/gen/defs/keys"
+import (
+	"` + module + `/internal/archcheckprobe_nondefs"
+	"` + module + `/internal/gen/defs/probe"
+)
+
+type counter struct{ n int }
+
+func (c *counter) Inc() int { c.n++; return c.n }
+
+type smuggler struct{}
+
+func (smuggler) A(probe.Kind) func() int {
+	n := 0
+	return func() int { n++; return n }
+}
+
+type getter[T any] interface{ Get(probe.Kind) T }
+
+type arrBox struct{ s []int }
 
 func makeClosure() func() int { return func() int { return 1 } }
 
 var (
-	okBoolTable = keys.NewTable(keys.Cases[bool]{TableRow: true})
-	okFuncTable = keys.NewTable(keys.Cases[func() int]{
-		TableRow: func() int { return 1 },
+	outerInt     int
+	outerCounter counter
+	okBoolTable  = probe.NewTable(probe.Cases[bool]{A: true})
+	okFuncTable  = probe.NewTable(probe.Cases[func() int]{
+		A: func() int { return 1 },
 	})
-	badSliceTable = keys.NewTable(keys.Cases[[]int]{
-		TableRow: []int{1},
+	badSliceTable = probe.NewTable(probe.Cases[[]int]{
+		A: []int{1},
 	})
-	badMapTable = keys.NewTable(keys.Cases[map[string]int]{
-		TableRow: map[string]int{"a": 1},
+	badMapTable = probe.NewTable(probe.Cases[map[string]int]{
+		A: map[string]int{"a": 1},
 	})
-	badCallTable = keys.NewTable(keys.Cases[func() int]{
-		TableRow: makeClosure(),
+	badCallTable = probe.NewTable(probe.Cases[func() int]{
+		A: makeClosure(),
 	})
-	badReassigned = keys.NewTable(keys.Cases[bool]{TableRow: true})
-	ExportedTable = keys.NewTable(keys.Cases[bool]{TableRow: true})
+	badMethodVal = probe.NewTable(probe.Cases[func() int]{
+		A: (&counter{}).Inc,
+	})
+	badFuncLitAddr = probe.NewTable(probe.Cases[func() int]{
+		A: func() int { p := &outerInt; return *p },
+	})
+	badFuncLitMV = probe.NewTable(probe.Cases[func() int]{
+		A: func() int { f := outerCounter.Inc; return f() },
+	})
+	badKernels = probe.FormKernels(smuggler{})
+	badCasesKernels = probe.FakeKernels(probe.Cases[bool]{A: true})
+	badIfaceVar getter[bool] = probe.NewTable(probe.Cases[bool]{A: true})
+	badDefsIfaceVar probe.Getter[bool] = probe.NewTable(probe.Cases[bool]{A: true})
+	badNonDefs = archcheckprobe_nondefs.NewTable(archcheckprobe_nondefs.Cases[bool]{A: true})
+	badNonDefsFoo = archcheckprobe_nondefs.NewFooTable(archcheckprobe_nondefs.Cases[bool]{A: true})
+	badWrongArg = probe.NewWrongArgTable(probe.Cases[bool]{A: true}, 1)
+	badFakeCases = probe.NewFakeTable(probe.FakeCases[bool]{A: true})
+	badArraySlice = probe.NewTable(probe.Cases[[1][]int]{A: [1][]int{{1}}})
+	badStructSlice = probe.NewTable(probe.Cases[arrBox]{A: arrBox{s: []int{1}}})
+	badReassigned = probe.NewTable(probe.Cases[bool]{A: true})
+	ExportedTable = probe.NewTable(probe.Cases[bool]{A: true})
 )
 
 func Use() bool {
-	badReassigned = keys.NewTable(keys.Cases[bool]{})
-	return okBoolTable.Get(keys.TableRow) && okFuncTable.Get(keys.TableRow)() == 1 && badSliceTable.Get(keys.TableRow)[0] == 1 && badMapTable.Get(keys.TableRow)["a"] == 1 && badCallTable.Get(keys.TableRow)() == 1 && badReassigned.Get(keys.TableRow) && ExportedTable.Get(keys.TableRow)
+	badReassigned = probe.NewTable(probe.Cases[bool]{})
+	return okBoolTable.Get(probe.A) &&
+		okFuncTable.Get(probe.A)() == 1 &&
+		badSliceTable.Get(probe.A)[0] == 1 &&
+		badMapTable.Get(probe.A)["a"] == 1 &&
+		badCallTable.Get(probe.A)() == 1 &&
+		badMethodVal.Get(probe.A)() == 1 &&
+		badFuncLitAddr.Get(probe.A)() == 0 &&
+		badFuncLitMV.Get(probe.A)() == 1 &&
+		badKernels.Of(probe.A)() == 1 &&
+		badCasesKernels.Of(probe.A) &&
+		badIfaceVar.Get(probe.A) &&
+		badDefsIfaceVar.Get(probe.A) &&
+		badNonDefs.Get(probe.A) &&
+		badNonDefsFoo.Get(probe.A) &&
+		badWrongArg.Get(probe.A) &&
+		badFakeCases.Get(probe.A) &&
+		badArraySlice.Get(probe.A)[0][0] == 1 &&
+		badStructSlice.Get(probe.A).s[0] == 1 &&
+		badReassigned.Get(probe.A) &&
+		ExportedTable.Get(probe.A)
 }
 `,
 	})
-	if got.MutablePkgVars != 5 {
-		t.Errorf("MutablePkgVars = %d, want 5 (badSliceTable, badMapTable, badCallTable, badReassigned, ExportedTable; got %+v)", got.MutablePkgVars, got)
+	if got.MutablePkgVars != 20 {
+		t.Errorf("MutablePkgVars = %d, want 20 (got %+v)", got.MutablePkgVars, got)
 	}
 }
 

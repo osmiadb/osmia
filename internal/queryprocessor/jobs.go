@@ -63,7 +63,7 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoke
 	}
 	req := newRequest(ctx, tn)
 	if target != nil {
-		if sp := target.Processor(); sp != nil && sp != p {
+		if sp, ok := target.Processor(); ok && sp != p {
 			return sp.checkJob(ctx, req, fence, parsed, params, targetShard)
 		}
 	}
@@ -160,7 +160,7 @@ func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql strin
 		if fence.Has() || !stops {
 			owner := p
 			if sh != nil {
-				if sp := sh.Processor(); sp != nil {
+				if sp, ok := sh.Processor(); ok {
 					owner = sp
 				}
 			}

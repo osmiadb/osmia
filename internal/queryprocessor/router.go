@@ -47,8 +47,8 @@ type Shard interface {
 	// shard, returning a release function to call when done.
 	BeginInFlight() (release func(), err error)
 	// Processor returns the independent per-shard Processor owned by this
-	// shard, or nil when the shard shares its caller's Processor.
-	Processor() *Processor
+	// shard, and false when the shard shares its caller's Processor.
+	Processor() (*Processor, bool)
 }
 
 // ShardRouter routes shard lookups and catalog catch-up across Meta, Shard 0,
@@ -107,7 +107,7 @@ func (s singleShard) Storage() Storage               { return s.reader.storage }
 func (s singleShard) Journal() Journal               { return s.reader.journal }
 func (s singleShard) LeaderTime() time.Time          { return s.reader.now() }
 func (s singleShard) BeginInFlight() (func(), error) { return func() {}, nil }
-func (s singleShard) Processor() *Processor          { return nil }
+func (s singleShard) Processor() (*Processor, bool)  { return nil, false }
 
 type singleShardRouter struct {
 	shard singleShard

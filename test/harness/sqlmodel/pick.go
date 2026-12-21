@@ -234,11 +234,15 @@ func (ev *evaluator) otherPaths(t *catalog.Table, where syntax.Expr) bool {
 			if !ok {
 				continue
 			}
-			if check := pathMembershipChecks.Get(fn); check != nil && check(e, onPath, fixed) {
+			if pathMembershipChecks.Get(fn)(e, onPath, fixed) {
 				return true
 			}
 		}
 	}
+	return false
+}
+
+func notPathMembership(*syntax.Call, func(syntax.Expr) bool, func(...syntax.Expr) bool) bool {
 	return false
 }
 
@@ -252,49 +256,49 @@ var pathMembershipChecks = functions.NewFunctionTable(functions.Cases[func(e *sy
 	HasAll: func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool {
 		return onPath(e.Args[0]) && fixed(e.Args[1])
 	},
-	NonNull:             nil,
-	Lower:               nil,
-	Upper:               nil,
-	CharLength:          nil,
-	ByteLength:          nil,
-	Trim:                nil,
-	Substring:           nil,
-	Abs:                 nil,
-	Round:               nil,
-	RoundHalfEven:       nil,
-	Now:                 nil,
-	ToDate:              nil,
-	ToTimestamp:         nil,
-	ParseTimestamp:      nil,
-	DateTrunc:           nil,
-	TimeBucket:          nil,
-	DatePart:            nil,
-	AddMonths:           nil,
-	JsonValue:           nil,
-	JsonQuery:           nil,
-	JsonExists:          nil,
-	JsonObject:          nil,
-	JsonArray:           nil,
-	JsonContains:        nil,
-	JsonSet:             nil,
-	JsonRemove:          nil,
-	Length:              nil,
-	MapContainsKey:      nil,
-	MapKeys:             nil,
-	Uuidv7:              nil,
-	Uuidv4:              nil,
-	Count:               nil,
-	Sum:                 nil,
-	Avg:                 nil,
-	Min:                 nil,
-	Max:                 nil,
-	Percentile:          nil,
-	ApproxCountDistinct: nil,
-	ApproxPercentile:    nil,
-	Unnest:              nil,
-	DeadLetters:         nil,
-	ScheduledEvents:     nil,
-	UnsettledEvents:     nil,
+	NonNull:             notPathMembership,
+	Lower:               notPathMembership,
+	Upper:               notPathMembership,
+	CharLength:          notPathMembership,
+	ByteLength:          notPathMembership,
+	Trim:                notPathMembership,
+	Substring:           notPathMembership,
+	Abs:                 notPathMembership,
+	Round:               notPathMembership,
+	RoundHalfEven:       notPathMembership,
+	Now:                 notPathMembership,
+	ToDate:              notPathMembership,
+	ToTimestamp:         notPathMembership,
+	ParseTimestamp:      notPathMembership,
+	DateTrunc:           notPathMembership,
+	TimeBucket:          notPathMembership,
+	DatePart:            notPathMembership,
+	AddMonths:           notPathMembership,
+	JsonValue:           notPathMembership,
+	JsonQuery:           notPathMembership,
+	JsonExists:          notPathMembership,
+	JsonObject:          notPathMembership,
+	JsonArray:           notPathMembership,
+	JsonContains:        notPathMembership,
+	JsonSet:             notPathMembership,
+	JsonRemove:          notPathMembership,
+	Length:              notPathMembership,
+	MapContainsKey:      notPathMembership,
+	MapKeys:             notPathMembership,
+	Uuidv7:              notPathMembership,
+	Uuidv4:              notPathMembership,
+	Count:               notPathMembership,
+	Sum:                 notPathMembership,
+	Avg:                 notPathMembership,
+	Min:                 notPathMembership,
+	Max:                 notPathMembership,
+	Percentile:          notPathMembership,
+	ApproxCountDistinct: notPathMembership,
+	ApproxPercentile:    notPathMembership,
+	Unnest:              notPathMembership,
+	DeadLetters:         notPathMembership,
+	ScheduledEvents:     notPathMembership,
+	UnsettledEvents:     notPathMembership,
 })
 
 // lookupCall2 returns the built-in function of a plain two-argument call.

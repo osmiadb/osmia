@@ -98,6 +98,8 @@ func ArrVal(elems ...string) Value {
 	return Value{Kind: sqltypes.Array, Elems: slices.Clone(elems)}
 }
 
+func formatIntSQL(v Value) string { return strconv.FormatInt(v.Int, 10) }
+
 var valueSQLFormatters = sqltypes.NewTable(sqltypes.Cases[func(Value) string]{
 	String: func(v Value) string {
 		return "'" + strings.ReplaceAll(v.Str, "'", "''") + "'"
@@ -115,18 +117,18 @@ var valueSQLFormatters = sqltypes.NewTable(sqltypes.Cases[func(Value) string]{
 		}
 		return "ARRAY[" + strings.Join(parts, ", ") + "]"
 	},
-	Bool:      nil,
-	Int64:     nil,
-	Uint64:    nil,
-	Float64:   nil,
-	Bytes:     nil,
-	Uuid:      nil,
-	Timestamp: nil,
-	Date:      nil,
-	Interval:  nil,
-	Json:      nil,
-	Struct:    nil,
-	Map:       nil,
+	Bool:      formatIntSQL,
+	Int64:     formatIntSQL,
+	Uint64:    formatIntSQL,
+	Float64:   formatIntSQL,
+	Bytes:     formatIntSQL,
+	Uuid:      formatIntSQL,
+	Timestamp: formatIntSQL,
+	Date:      formatIntSQL,
+	Interval:  formatIntSQL,
+	Json:      formatIntSQL,
+	Struct:    formatIntSQL,
+	Map:       formatIntSQL,
 })
 
 // SQL formats v as a SQL literal.
@@ -134,10 +136,7 @@ func (v Value) SQL() string {
 	if v.Null {
 		return "NULL"
 	}
-	if fn := valueSQLFormatters.Get(v.Kind); fn != nil {
-		return fn(v)
-	}
-	return strconv.FormatInt(v.Int, 10)
+	return valueSQLFormatters.Get(v.Kind)(v)
 }
 
 // Text formats a Decimal value with one digit after the decimal point, or two

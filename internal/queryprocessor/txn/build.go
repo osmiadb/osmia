@@ -444,19 +444,6 @@ func (c objectExistsCond) Check(state State) error {
 	return nil
 }
 
-// NewPrecondition returns a Precondition backed by check.
-func NewPrecondition(check func(state State) error) Precondition {
-	return checkPrecondition{check: check}
-}
-
-type checkPrecondition struct {
-	check func(state State) error
-}
-
-func (checkPrecondition) precondition() {}
-
-func (p checkPrecondition) Check(state State) error { return p.check(state) }
-
 // columnsWritten is the columns of a table, a Stream, or a Queue that the
 // statements of a transaction wrote, with their names at the snapshot.
 type columnsWritten struct {

@@ -14,8 +14,8 @@ type Explain struct {
 	Of Plan
 }
 
-func (*Explain) planned()            {}
-func (*Explain) subplans() *Subplans { return nil }
+func (*Explain) planned()           {}
+func (*Explain) subplans() Subplans { return Subplans{} }
 
 // topSource returns the base scan of the top-level query of the plan p of a
 // SELECT: the first scan under its root, in the order of the inputs of each

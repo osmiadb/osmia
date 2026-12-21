@@ -269,45 +269,34 @@ func TestTwoTransactionsThatCreateTablesDoNotGiveOneIDTwice(t *testing.T) {
 	}
 }
 
-// keyIsPrecondition returns a precondition that holds when the state has the
-// value want at key, or has no value at key when want is nil.
-func keyIsPrecondition(key, want []byte) txn.Precondition {
-	return txn.NewPrecondition(func(state txn.State) error {
-		value, found, err := state.Get(key)
-		if err != nil {
-			return err
-		}
-		if found != (want != nil) || !bytes.Equal(value, want) {
-			return errPreconditionFailed
-		}
-		return nil
-	})
-}
-
-var errPreconditionFailed = errors.New("the precondition does not hold")
-
 // TestAPreconditionIsCheckedOnTheSnapshotAndItsReadsJoinTheConflicts checks
 // a precondition of transaction A on its snapshot. A transaction B that
 // writes the key of the check after the snapshot makes A conflict, whether
-// the check held or not. Without such a write, A fails with the error of a
-// check that does not hold.
+// the check held or not. Without such a write, A fails with OBJECT_NOT_FOUND
+// when the check does not hold.
 func TestAPreconditionIsCheckedOnTheSnapshotAndItsReadsJoinTheConflicts(t *testing.T) {
-	key := catalog.NameKey(catalog.PublicID, "k")
 	for _, c := range []struct {
 		name   string
-		want   []byte
+		exists bool
 		bWrite bool
 		err    error
+		reason opt.Val[reasons.Error]
 	}{
-		{"holds, and no write", nil, false, nil},
-		{"does not hold, and no write", []byte("v"), false, errPreconditionFailed},
-		{"holds, and a write of its key", nil, true, errConflict},
-		{"does not hold, and a write of its key", []byte("v"), true, errConflict},
+		{"holds, and no write", true, false, nil, opt.None[reasons.Error]()},
+		{"does not hold, and no write", false, false, nil, opt.Some(reasons.ObjectNotFound)},
+		{"holds, and a write of its key", true, true, errConflict, opt.None[reasons.Error]()},
+		{"does not hold, and a write of its key", false, true, errConflict, opt.None[reasons.Error]()},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			l := newEnv(t, true).start(t, &fixedClock{t0})
+			target := catalog.ObjectID(999999)
+			if c.exists {
+				batch(t, l, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+				target = tableOf(t, l, "t").ID
+			}
+			key := catalog.DescriptorKey(target)
 			a := begin(t, l)
-			a.Require(keyIsPrecondition(key, c.want))
+			a.Require(txn.ObjectExists(target, target, catalog.KindTable, dberr.IdentOf(catalog.KindTable)))
 			if err := a.Put(catalog.NameKey(catalog.PublicID, "other"), []byte("a")); err != nil {
 				t.Fatal(err)
 			}
@@ -324,7 +313,10 @@ func TestAPreconditionIsCheckedOnTheSnapshotAndItsReadsJoinTheConflicts(t *testi
 			if err := l.commit(t.Context(), b, l.adj.Commit); err != nil {
 				t.Fatal(err)
 			}
-			if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, c.err) || (c.err == nil) != (err == nil) {
+			err := l.commit(t.Context(), a, l.adj.Commit)
+			if r, hasReason := c.reason.Get(); hasReason {
+				wantReason(t, "the commit of A", err, r)
+			} else if !errors.Is(err, c.err) || (c.err == nil) != (err == nil) {
 				t.Errorf("the commit of A = %v, want %v", err, c.err)
 			}
 		})

@@ -115,7 +115,15 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 	all := newGroups(scope)
 	var res groupResult
 	if views != nil {
-		res.err = r.groupShards(n, env, views, &all)
+		mergers := make([]bind.Merger, len(n.Aggregates))
+		for j, a := range n.Aggregates {
+			m, ok := a.Merger()
+			if !ok {
+				t.Fatalf("aggregate %d is not mergeable", j)
+			}
+			mergers[j] = m
+		}
+		res.err = r.groupShards(n, env, views, mergers, &all)
 	} else {
 		res.err = r.feed(n, env, nil, &all)
 	}
@@ -273,7 +281,8 @@ func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 		{"a key of JSON", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(*) AS c FROM t GROUP BY CAST(s AS JSON)")), nil, false},
 		{"a key of STRING", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(*) AS c, min(x) AS m FROM t GROUP BY s")), nil, true},
 	} {
-		if got := c.run.shardViews(c.g, c.left) != nil; got != c.sharde {
+		views, _ := c.run.shardViews(c.g, c.left)
+		if got := views != nil; got != c.sharde {
 			t.Errorf("%s: the Group runs on the shards: %t, want %t", c.name, got, c.sharde)
 		}
 	}

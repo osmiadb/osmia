@@ -34,10 +34,7 @@ import (
 // cover sets the Columns of each scan of the queries of the plan p whose rows
 // nothing holds by their size.
 func cover(p Plan) {
-	var subqueries []Node
-	if s := p.subplans(); s != nil {
-		subqueries = s.Subqueries
-	}
+	subqueries := p.subplans().Subqueries
 	var roots []Node
 	switch p := p.(type) {
 	case *Select:

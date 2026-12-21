@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -295,26 +296,28 @@ func TestAlterTableLinkAndNominalSwitchBind(t *testing.T) {
 		t.Errorf("column type = %s, want INT64", alt.Def.Columns[0].Type)
 	}
 
-	// Changing Nullable during nominal <-> base switch is rejected with INVALID_REQUEST.
-	if _, err := bindAlter(t, "ALTER TABLE child ALTER COLUMN parent_id SET DATA TYPE Nullable(INT64)", cat, cat, cat); reasonOf(err) != reasons.InvalidRequest {
-		t.Errorf("nominal -> Nullable(base): got %v, want INVALID_REQUEST", err)
-	}
-
-	// ADD LINK ... ENFORCED on an existing table requires START JOB
-	// (INVALID_REQUEST without, UNIMPLEMENTED with), while a table of the
-	// same DDL transaction takes it at once. A default ADD LINK checks no row
-	// and is immediate on any table: START JOB fails with INVALID_REQUEST.
-	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", cat, cat, cat); reasonOf(err) != reasons.InvalidRequest {
-		t.Errorf("ADD LINK ENFORCED on existing table without START JOB: got %v, want INVALID_REQUEST", err)
-	}
-	if _, err := bindAlter(t, "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", cat, cat, cat); reasonOf(err) != reasons.Unimplemented {
-		t.Errorf("ADD LINK ENFORCED on existing table with START JOB: got %v, want UNIMPLEMENTED", err)
-	}
-	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, cat); err != nil {
-		t.Errorf("default ADD LINK on existing table: unexpected error %v", err)
-	}
-	if _, err := bindAlter(t, "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, cat); reasonOf(err) != reasons.InvalidRequest {
-		t.Errorf("default ADD LINK with START JOB: got %v, want INVALID_REQUEST", err)
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want opt.Val[reasons.Error]
+	}{
+		{"nominal -> Nullable(base)", "ALTER TABLE child ALTER COLUMN parent_id SET DATA TYPE Nullable(INT64)", opt.Some(reasons.InvalidRequest)},
+		{"ADD LINK ENFORCED on existing table without START JOB", "ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", opt.Some(reasons.InvalidRequest)},
+		{"ADD LINK ENFORCED on existing table with START JOB", "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", opt.Some(reasons.Unimplemented)},
+		{"default ADD LINK on existing table", "ALTER TABLE child ADD LINK p2 (parent_id) TO parent", opt.None[reasons.Error]()},
+		{"default ADD LINK with START JOB", "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent", opt.Some(reasons.InvalidRequest)},
+	} {
+		_, err := bindAlter(t, tc.sql, cat, cat, cat)
+		want, hasWant := tc.want.Get()
+		if !hasWant {
+			if err != nil {
+				t.Errorf("%s: unexpected error %v", tc.name, err)
+			}
+			continue
+		}
+		if reasonOf(err) != want {
+			t.Errorf("%s: got %v, want %v", tc.name, err, want)
+		}
 	}
 	emptySnap := newMemCatalog()
 	emptySnap.addTable(catalog.PublicID, "parent", parent)

@@ -118,7 +118,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 		target = p.router.Global()
 	}
 	if target != nil {
-		if sp := target.Processor(); sp != nil && sp != p {
+		if sp, ok := target.Processor(); ok && sp != p {
 			return sp.transactionLocal(ctx, b, targetShard, run)
 		}
 	}

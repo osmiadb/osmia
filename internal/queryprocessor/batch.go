@@ -173,7 +173,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	}
 	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence}
 	if target != nil {
-		if sp := target.Processor(); sp != nil && sp != p {
+		if sp, ok := target.Processor(); ok && sp != p {
 			return sp.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 		}
 	}

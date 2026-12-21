@@ -184,10 +184,7 @@ func groupOf(key []byte) (outboxGroupID, keyspace.Span, error) {
 	if !ok {
 		return outboxGroupID{}, keyspace.Span{}, fmt.Errorf("the key %x has no kind", key)
 	}
-	if dec := outboxGroupDecoders.Get(kind); dec != nil {
-		return dec(key)
-	}
-	return outboxGroupID{}, keyspace.Span{}, fmt.Errorf("the key %x is not a key of the events of EMIT ASYNC INTO", key)
+	return outboxGroupDecoders.Get(kind)(key)
 }
 
 func (s *outboxShard) put(key, value []byte) error {

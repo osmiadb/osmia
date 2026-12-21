@@ -1,10 +1,16 @@
 package outboxcheck
 
 import (
+	"fmt"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
+
+func notOutboxGroupKey(key []byte) (outboxGroupID, keyspace.Span, error) {
+	return outboxGroupID{}, keyspace.Span{}, fmt.Errorf("the key %x is not a key of the events of EMIT ASYNC INTO", key)
+}
 
 var outboxGroupDecoders = keys.NewTable(keys.Cases[func(key []byte) (outboxGroupID, keyspace.Span, error)]{
 	OutboxMeta: func(key []byte) (outboxGroupID, keyspace.Span, error) {
@@ -43,35 +49,35 @@ var outboxGroupDecoders = keys.NewTable(keys.Cases[func(key []byte) (outboxGroup
 		}
 		return id, span, err
 	},
-	TableRow:          nil,
-	IndexEntry:        nil,
-	UniqueEntry:       nil,
-	AutoIncrement:     nil,
-	IdempotencyKey:    nil,
-	Job:               nil,
-	StatementStats:    nil,
-	Descriptor:        nil,
-	Name:              nil,
-	IdCounter:         nil,
-	ConsumerState:     nil,
-	Role:              nil,
-	Grant:             nil,
-	Token:             nil,
-	Issuer:            nil,
-	TokenHash:         nil,
-	ClusterState:      nil,
-	StreamEnd:         nil,
-	ColumnarPart:      nil,
-	ColumnarWatermark: nil,
-	ShardMap:          nil,
-	RowIdCounter:      nil,
-	RowIdMap:          nil,
-	ColumnarMark:      nil,
-	StreamEvent:       nil,
-	StreamMeta:        nil,
-	ScheduleState:     nil,
-	TenantFence:       nil,
-	ControlState:      nil,
+	TableRow:          notOutboxGroupKey,
+	IndexEntry:        notOutboxGroupKey,
+	UniqueEntry:       notOutboxGroupKey,
+	AutoIncrement:     notOutboxGroupKey,
+	IdempotencyKey:    notOutboxGroupKey,
+	Job:               notOutboxGroupKey,
+	StatementStats:    notOutboxGroupKey,
+	Descriptor:        notOutboxGroupKey,
+	Name:              notOutboxGroupKey,
+	IdCounter:         notOutboxGroupKey,
+	ConsumerState:     notOutboxGroupKey,
+	Role:              notOutboxGroupKey,
+	Grant:             notOutboxGroupKey,
+	Token:             notOutboxGroupKey,
+	Issuer:            notOutboxGroupKey,
+	TokenHash:         notOutboxGroupKey,
+	ClusterState:      notOutboxGroupKey,
+	StreamEnd:         notOutboxGroupKey,
+	ColumnarPart:      notOutboxGroupKey,
+	ColumnarWatermark: notOutboxGroupKey,
+	ShardMap:          notOutboxGroupKey,
+	RowIdCounter:      notOutboxGroupKey,
+	RowIdMap:          notOutboxGroupKey,
+	ColumnarMark:      notOutboxGroupKey,
+	StreamEvent:       notOutboxGroupKey,
+	StreamMeta:        notOutboxGroupKey,
+	ScheduleState:     notOutboxGroupKey,
+	TenantFence:       notOutboxGroupKey,
+	ControlState:      notOutboxGroupKey,
 })
 
 type outboxPutKind uint8

@@ -76,7 +76,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			return exec.PageTokens{}, err
 		}
 		if target != nil {
-			if sp := target.Processor(); sp != nil {
+			if sp, ok := target.Processor(); ok {
 				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), out)
 			}
 		}

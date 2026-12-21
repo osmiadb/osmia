@@ -293,6 +293,8 @@ func (b binder) rowLiteral(x *Expr, err error) (*Expr, error) {
 	return nil, err
 }
 
+func notRowValueReason(*dberr.Error) bool { return false }
+
 var rowValueReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) bool]{
 	InvalidValue:    func(*dberr.Error) bool { return true },
 	ValueOutOfRange: func(*dberr.Error) bool { return true },
@@ -300,43 +302,43 @@ var rowValueReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) boo
 		limit, _ := e.Value(reasons.MetadataLimit)
 		return limit == "computed_value"
 	},
-	TxConflict:            nil,
-	LeaderUnavailable:     nil,
-	IssuerKeysUnavailable: nil,
-	CommitResultUnknown:   nil,
-	QueryKilled:           nil,
-	AssertionFailed:       nil,
-	ReceiptInvalid:        nil,
-	IdempotencyKeyReused:  nil,
-	CheckViolation:        nil,
-	NotNullViolation:      nil,
-	ReferenceViolation:    nil,
-	DependentsExist:       nil,
-	JobInProgress:         nil,
-	InvalidState:          nil,
-	TenantNotDrained:      nil,
-	TenantFenced:          nil,
-	UniqueViolation:       nil,
-	NamedEventExists:      nil,
-	ObjectAlreadyExists:   nil,
-	ObjectNotFound:        nil,
-	SqlSyntax:             nil,
-	TypeMismatch:          nil,
-	TenantMismatch:        nil,
-	InvalidRequest:        nil,
-	DivisionByZero:        nil,
-	BufferFull:            nil,
-	TenantQuotaExceeded:   nil,
-	DiskFull:              nil,
-	TxTooLarge:            nil,
-	SnapshotExpired:       nil,
-	ServerBusy:            nil,
-	DeadlineExceeded:      nil,
-	Cancelled:             nil,
-	PermissionDenied:      nil,
-	Unauthenticated:       nil,
-	Unimplemented:         nil,
-	Internal:              nil,
+	TxConflict:            notRowValueReason,
+	LeaderUnavailable:     notRowValueReason,
+	IssuerKeysUnavailable: notRowValueReason,
+	CommitResultUnknown:   notRowValueReason,
+	QueryKilled:           notRowValueReason,
+	AssertionFailed:       notRowValueReason,
+	ReceiptInvalid:        notRowValueReason,
+	IdempotencyKeyReused:  notRowValueReason,
+	CheckViolation:        notRowValueReason,
+	NotNullViolation:      notRowValueReason,
+	ReferenceViolation:    notRowValueReason,
+	DependentsExist:       notRowValueReason,
+	JobInProgress:         notRowValueReason,
+	InvalidState:          notRowValueReason,
+	TenantNotDrained:      notRowValueReason,
+	TenantFenced:          notRowValueReason,
+	UniqueViolation:       notRowValueReason,
+	NamedEventExists:      notRowValueReason,
+	ObjectAlreadyExists:   notRowValueReason,
+	ObjectNotFound:        notRowValueReason,
+	SqlSyntax:             notRowValueReason,
+	TypeMismatch:          notRowValueReason,
+	TenantMismatch:        notRowValueReason,
+	InvalidRequest:        notRowValueReason,
+	DivisionByZero:        notRowValueReason,
+	BufferFull:            notRowValueReason,
+	TenantQuotaExceeded:   notRowValueReason,
+	DiskFull:              notRowValueReason,
+	TxTooLarge:            notRowValueReason,
+	SnapshotExpired:       notRowValueReason,
+	ServerBusy:            notRowValueReason,
+	DeadlineExceeded:      notRowValueReason,
+	Cancelled:             notRowValueReason,
+	PermissionDenied:      notRowValueReason,
+	Unauthenticated:       notRowValueReason,
+	Unimplemented:         notRowValueReason,
+	Internal:              notRowValueReason,
 })
 
 // rowValueError reports whether err is the failure of a value that an input
@@ -347,8 +349,7 @@ func rowValueError(err error) bool {
 	if !ok {
 		return false
 	}
-	check := rowValueReasonChecks.Get(e.Reason())
-	return check != nil && check(e)
+	return rowValueReasonChecks.Get(e.Reason())(e)
 }
 
 // numberLiteral returns the expression of the numeric literal l, where its

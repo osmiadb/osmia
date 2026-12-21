@@ -82,6 +82,21 @@
 // internal/adjudicator, internal/server, internal/queryprocessor,
 // test/harness/check) on both default and osmiatest builds.
 //
+// defstables.go enforces exhaustive table dispatch for table- and kernel-backed
+// token types under internal/gen/defs/: it rejects switches over those tokens
+// (including tagless, bool-tagged, and non-token-tagged switches matching token
+// cases), 3+ branch if/else-if or consecutive sibling if chains comparing them,
+// production map[Token]V types or expressions, and production references to
+// New*Table, *Kernels, or .Match outside direct calls in package-level var
+// initializers or top-level func init().
+//
+// ifaceassert.go forbids non-empty anonymous interface assertions and
+// type-switch cases (including aliases to anonymous interfaces) across the
+// module, and forbids production interface-to-interface assertions and
+// empty-interface or type-parameter assertions to non-empty interfaces except
+// same-package sealed union downcasts and exact ifaceAssertAllowlist entries
+// (checked for staleness on every run).
+//
 // monolith.go enforces repo-wide non-increasing ceilings on non-test,
 // non-generated Go file line counts and receiver method counts on both default
 // and osmiatest builds.

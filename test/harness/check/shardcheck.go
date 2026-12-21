@@ -64,26 +64,6 @@ func isShardStreamKey(key []byte) bool {
 	return false
 }
 
-// outboxKeyParty returns the party of key, a key of EMIT ASYNC INTO, whose
-// shard holds it: the sender of an outbox_meta key of a sender, of a key of
-// a group by its age or by its receiver, and of an outbox_payload key, and
-// the receiver of an inbox_dedup and a retired_dedup key. shard is true for
-// the other outbox_meta keys of the state of the delivery on the shard,
-// which each shard but the Meta Shard can hold. ok is false when key is no
-// key of EMIT ASYNC INTO.
-func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err error) {
-	kind, found := keys.KindOf(key)
-	if !found {
-		return keyspace.Tenant{}, false, false, nil
-	}
-	fn := outboxPartyOf.Get(kind)
-	if fn == nil {
-		return keyspace.Tenant{}, false, false, nil
-	}
-	party, shard, err = fn(key)
-	return party, shard, true, err
-}
-
 // checkOutboxPlacement returns the violations of SH-1 of key, a key of
 // EMIT ASYNC INTO on the shard shardID: the keys of a tenant are on the
 // Data Shard of the tenant, the keys with no tenant on the Global Shard,
@@ -259,18 +239,13 @@ func checkColumnarPlacement(sm shardmap.Map, tables map[catalog.ObjectID]*catalo
 		}
 		return nil
 	}
-	var tn keyspace.Tenant
-	var err error
-	if dec := columnarTenantOf.Get(kind); dec != nil {
-		var skip bool
-		if tn, skip, err = dec(key, tbl.TenantTypeID()); skip {
-			return nil
-		}
-	} else {
-		_, tn, _, err = tablekey.DecodeColumnarMarkKey(key, tbl.TenantTypeID())
-	}
+	maybeTn, err := columnarTenantOf.Get(kind)(key, tbl.TenantTypeID())
 	if err != nil {
 		return []history.Violation{ShardViolation("SH-1", "the %s key %x of the table %d on shard %q (%s) does not decode: %v", kind.Name(), key, id, shardID, where, err)}
+	}
+	tn, ok := maybeTn.Get()
+	if !ok {
+		return nil
 	}
 	tenantID, hasTenant := tn.ID()
 	if !hasTenant {

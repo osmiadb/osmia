@@ -15,6 +15,6 @@ func (*CreateConsumer) planned() {}
 func (*AlterConsumer) planned()  {}
 func (*DropConsumer) planned()   {}
 
-func (*CreateConsumer) subplans() *Subplans { return nil }
-func (*AlterConsumer) subplans() *Subplans  { return nil }
-func (*DropConsumer) subplans() *Subplans   { return nil }
+func (*CreateConsumer) subplans() Subplans { return Subplans{} }
+func (*AlterConsumer) subplans() Subplans  { return Subplans{} }
+func (*DropConsumer) subplans() Subplans   { return Subplans{} }

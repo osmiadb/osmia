@@ -21,25 +21,38 @@ import (
 // of the aggregate over one group of rows.
 type aggregateKernel func(c *call) (accumulatorSpec, error)
 
-// accumulatorSpec pairs an accumulator factory with its optional merge and
-// kept-bytes operations so AggregateOp records both without probing instances.
+// accumulatorSpec pairs an accumulator factory with whether its state keeps
+// argument values and how partial states merge.
 type accumulatorSpec struct {
-	start     func() accumulator
-	keptBytes func(accumulator) int
-	merge     func(dst, src accumulator) error
+	start func() accumulator
+	keeps bool
+	merge mergeMode
 }
 
-func newAccumulatorSpec[T accumulator](start func() T, keptBytes func(T) int, merge func(dst, src T) error) accumulatorSpec {
-	spec := accumulatorSpec{
+type mergeMode interface {
+	merger() (Merger, bool)
+}
+
+type unmergeable struct{}
+
+func (unmergeable) merger() (Merger, bool) { return Merger{}, false }
+
+type typedMerger[T accumulator] struct {
+	fn func(dst, src T) error
+}
+
+func (m typedMerger[T]) merger() (Merger, bool) {
+	return Merger{merge: func(dst, src accumulator) error {
+		return m.fn(dst.(T), src.(T))
+	}}, true
+}
+
+func newAccumulatorSpec[T accumulator](start func() T, keeps bool, merge mergeMode) accumulatorSpec {
+	return accumulatorSpec{
 		start: func() accumulator { return start() },
+		keeps: keeps,
+		merge: merge,
 	}
-	if keptBytes != nil {
-		spec.keptBytes = func(a accumulator) int { return keptBytes(a.(T)) }
-	}
-	if merge != nil {
-		spec.merge = func(dst, src accumulator) error { return merge(dst.(T), src.(T)) }
-	}
-	return spec
 }
 
 // accumulator is the state of an aggregate function over one group of rows.
@@ -55,6 +68,9 @@ type accumulator interface {
 	// result returns the value of the function over the values that add
 	// took, of the type of the call.
 	result() (types.Value, error)
+	// keptBytes returns the size of values kept by the state, or 0 when it
+	// keeps no values of its argument.
+	keptBytes() int
 }
 
 // aggregates holds the kernels of the signatures of the aggregate functions.
@@ -75,12 +91,10 @@ type AggregateOp struct {
 	// empty is the value of the call over a group in which it took no
 	// value.
 	empty types.Value
-	// keptBytes returns the size of values kept by a state, or nil when the
-	// state keeps no values of its argument.
-	keptBytes func(accumulator) int
-	// merge combines two partial states of the same call, or nil when states
-	// of the call cannot merge.
-	merge func(dst, src accumulator) error
+	// keeps reports whether the state keeps values of its argument.
+	keeps bool
+	// merge specifies whether and how partial states of the call merge.
+	merge mergeMode
 	// Optional is the 0-based OPTIONAL item that has the call, or None for a
 	// call outside every item. A run that omits the item neither evaluates
 	// the argument nor feeds the state.
@@ -89,21 +103,52 @@ type AggregateOp struct {
 
 // Keeps reports whether the state of a keeps values of its argument, as
 // min, max, and percentile do: State.KeptBytes returns their size.
-func (a AggregateOp) Keeps() bool { return a.keptBytes != nil }
+func (a AggregateOp) Keeps() bool { return a.keeps }
 
 // Mergeable reports whether the states of a over parts of the rows of a
-// group combine with State.Merge into its state over all of them, and the
+// group combine via a Merger into its state over all of them, and the
 // state over a part fails only when the state over all of them fails, and
 // keeps no more bytes: for the calls without DISTINCT of count, sum and avg
 // of an exact type, min and max of a type of account.FixedSize, percentile,
 // approx_count_distinct, and approx_percentile. A sum of FLOAT64 over a part
 // can overflow when the sum over all the rows does not, and the value that
 // min or max keeps over a part can be larger than the value over all of them.
-func (a AggregateOp) Mergeable() bool { return a.merge != nil && !a.Distinct }
+func (a AggregateOp) Mergeable() bool {
+	_, ok := a.Merger()
+	return ok
+}
+
+// Merger combines partial States produced by the same mergeable AggregateOp.
+// Obtain a Merger from AggregateOp.Merger.
+type Merger struct {
+	merge func(dst, src accumulator) error
+}
+
+// Merge adds to dst the values that src, the state of the same Mergeable
+// call over other rows of the group, took. dst then is the state of the
+// call over the rows of both, and has the result that one state over them
+// has. The state of min and max keeps the value of dst when the values of
+// dst and src are equal. src is not used after.
+func (m Merger) Merge(dst, src *State) error {
+	if !src.took {
+		return nil
+	}
+	dst.took = true
+	return m.merge(dst.acc, src.acc)
+}
+
+// Merger returns the Merger for a when its states can merge across partial
+// inputs, and false otherwise.
+func (a AggregateOp) Merger() (Merger, bool) {
+	if a.Distinct {
+		return Merger{}, false
+	}
+	return a.merge.merger()
+}
 
 // Start returns the state of a over a group with no row.
 func (a AggregateOp) Start() State {
-	return State{acc: a.start(), empty: a.empty, keptBytes: a.keptBytes, merge: a.merge}
+	return State{acc: a.start(), empty: a.empty}
 }
 
 // Aggregate is a call of an aggregate function in a grouped query.
@@ -120,11 +165,9 @@ type Aggregate struct {
 
 // State is the state of an aggregate over the rows of one group.
 type State struct {
-	acc       accumulator
-	empty     types.Value
-	keptBytes func(accumulator) int
-	merge     func(dst, src accumulator) error
-	took      bool
+	acc   accumulator
+	empty types.Value
+	took  bool
 }
 
 // Add takes the value v of the argument of the call for a row of the
@@ -141,26 +184,10 @@ func (s *State) Add(v types.Value, env *Env) error {
 // each value that percentile keeps, and the size of the sketch of
 // approx_count_distinct and approx_percentile.
 func (s *State) KeptBytes() int {
-	if s.keptBytes != nil && s.took {
-		return s.keptBytes(s.acc)
+	if s.took {
+		return s.acc.keptBytes()
 	}
 	return 0
-}
-
-// Merge adds to s the values that o, the state of the same Mergeable call
-// over other rows of the group, took. s then is the state of the call over
-// the rows of both, and has the result that one state over them has. The
-// state of min and max keeps the value of s when the values of s and o are
-// equal. o is not used after.
-func (s *State) Merge(o *State) error {
-	if !o.took {
-		return nil
-	}
-	if s.merge == nil {
-		panic("bind: State.Merge called on non-mergeable aggregate") // caller precondition: AggregateOp.Mergeable() must be true
-	}
-	s.took = true
-	return s.merge(s.acc, o.acc)
 }
 
 // Result returns the value of the call over the values that Add took, or
@@ -199,11 +226,11 @@ func (b binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope)
 		return nil, err
 	}
 	a := &Aggregate{AggregateOp: AggregateOp{
-		Distinct:  e.Distinct,
-		start:     spec.start,
-		keptBytes: spec.keptBytes,
-		merge:     spec.merge,
-		Optional:  b.optional,
+		Distinct: e.Distinct,
+		start:    spec.start,
+		keeps:    spec.keeps,
+		merge:    spec.merge,
+		Optional: b.optional,
 	}}
 	var deps Deps
 	if len(c.args) > 0 {
@@ -299,8 +326,8 @@ func percentileKernel(toFloat func(types.Value) float64) aggregateKernel {
 		}
 		return newAccumulatorSpec(
 			func() *percentile { return &percentile{p: p, toFloat: toFloat} },
-			(*percentile).keptBytes,
-			(*percentile).merge,
+			true,
+			typedMerger[*percentile]{fn: (*percentile).merge},
 		), nil
 	}
 }
@@ -363,13 +390,14 @@ func (aggregates) Max(functions.Signature) aggregateKernel { return extremeKerne
 
 // counting is the kernel of count: it counts the values that it takes.
 func counting(*call) (accumulatorSpec, error) {
-	return newAccumulatorSpec(func() *counter { return new(counter) }, nil, (*counter).merge), nil
+	return newAccumulatorSpec(func() *counter { return new(counter) }, false, typedMerger[*counter]{fn: (*counter).merge}), nil
 }
 
 type counter struct{ n int64 }
 
 func (s *counter) add(types.Value, *Env) error  { s.n++; return nil }
 func (s *counter) result() (types.Value, error) { return types.Int64Value(s.n), nil }
+func (*counter) keptBytes() int                 { return 0 }
 func (s *counter) merge(o *counter) error       { s.n += o.n; return nil }
 
 // exactKernel returns the kernel of sum or avg of INT64, UINT64, or DECIMAL.
@@ -381,8 +409,8 @@ func exactKernel(out func(c *call, s *exactSum) (types.Value, bool)) aggregateKe
 	return func(c *call) (accumulatorSpec, error) {
 		return newAccumulatorSpec(
 			func() *exactSum { return &exactSum{call: c, out: out} },
-			nil,
-			(*exactSum).merge,
+			false,
+			typedMerger[*exactSum]{fn: (*exactSum).merge},
 		), nil
 	}
 }
@@ -416,6 +444,8 @@ func (s *exactSum) add(v types.Value, _ *Env) error {
 	return nil
 }
 
+func (*exactSum) keptBytes() int { return 0 }
+
 func (s *exactSum) merge(o *exactSum) error {
 	s.sum.Merge(o.sum)
 	s.n += o.n
@@ -446,8 +476,8 @@ func floatKernel(avg bool) aggregateKernel {
 		where := site{what: dberr.Sprintf("the function %s", dberr.IdentOf(c.fn)), at: c.at, typ: c.typ}
 		return newAccumulatorSpec(
 			func() *floatSum { return &floatSum{avg: avg, where: where} },
-			nil,
-			nil,
+			false,
+			unmergeable{},
 		), nil
 	}
 }
@@ -469,6 +499,8 @@ func (s *floatSum) add(v types.Value, _ *Env) error {
 	return nil
 }
 
+func (*floatSum) keptBytes() int { return 0 }
+
 func (s *floatSum) result() (types.Value, error) {
 	if s.avg {
 		return types.Float64Value(s.sum / s.n), nil
@@ -485,14 +517,14 @@ func extremeKernel(want int) aggregateKernel {
 		if account.FixedSize(c.typ) {
 			return newAccumulatorSpec(
 				func() *fixedExtreme { return &fixedExtreme{extreme{want: want}} },
-				(*fixedExtreme).keptBytes,
-				(*fixedExtreme).merge,
+				true,
+				typedMerger[*fixedExtreme]{fn: (*fixedExtreme).merge},
 			), nil
 		}
 		return newAccumulatorSpec(
 			func() *extreme { return &extreme{want: want} },
-			(*extreme).keptBytes,
-			nil,
+			true,
+			unmergeable{},
 		), nil
 	}
 }

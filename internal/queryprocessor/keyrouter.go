@@ -149,71 +149,75 @@ func (mv *MultiView) viewShards(kt keyspace.Tenant) ([]*shardSnap, error) {
 	return []*shardSnap{sn}, nil
 }
 
-// tableShardForKey returns the snapshot of the shard of key, a key of the
-// kind k of a table with the placement place: the Data Shard of its tenant,
-// or the shard of noTenantShard for a table without a tenant column.
-type tableKeyTenantDecoder func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error)
+type tableKeyTenantDecoder func(k keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error)
+
+func notTableTenant(k keys.Kind, _ []byte, _ ids.TenantTypeID) (keyspace.Tenant, error) {
+	return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s has no table tenant decoder", k.Name())
+}
 
 var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
-	TableRow: func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+	TableRow: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, kt, _, err := tablekey.DecodeTableRowPrefix(key, typ)
 		return kt, err
 	},
-	IndexEntry: func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+	IndexEntry: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, _, kt, _, err := tablekey.DecodeIndexEntryPrefix(key, typ)
 		return kt, err
 	},
-	UniqueEntry: func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+	UniqueEntry: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, _, kt, _, err := tablekey.DecodeUniqueEntryPrefix(key, typ)
 		return kt, err
 	},
-	AutoIncrement: func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+	AutoIncrement: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, _, kt, err := tablekey.DecodeAutoIncrementKey(key, typ)
 		return kt, err
 	},
-	RowIdCounter: func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+	RowIdCounter: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, kt, err := tablekey.DecodeRowIdCounterKey(key, typ)
 		return kt, err
 	},
-	RowIdMap: func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+	RowIdMap: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, kt, _, err := tablekey.DecodeRowIdMapKey(key, typ)
 		return kt, err
 	},
-	ColumnarWatermark: func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+	ColumnarWatermark: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, kt, err := tablekey.DecodeColumnarWatermarkKey(key, typ)
 		return kt, err
 	},
-	ColumnarMark: func(key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
+	ColumnarMark: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, kt, _, err := tablekey.DecodeColumnarMarkKey(key, typ)
 		return kt, err
 	},
-	IdempotencyKey: nil,
-	Job:            nil,
-	StatementStats: nil,
-	Descriptor:     nil,
-	Name:           nil,
-	IdCounter:      nil,
-	ConsumerState:  nil,
-	Role:           nil,
-	Grant:          nil,
-	Token:          nil,
-	Issuer:         nil,
-	TokenHash:      nil,
-	ClusterState:   nil,
-	StreamEnd:      nil,
-	ColumnarPart:   nil,
-	ShardMap:       nil,
-	StreamEvent:    nil,
-	StreamMeta:     nil,
-	ScheduleState:  nil,
-	TenantFence:    nil,
-	OutboxMeta:     nil,
-	OutboxPayload:  nil,
-	InboxDedup:     nil,
-	RetiredDedup:   nil,
-	ControlState:   nil,
+	IdempotencyKey: notTableTenant,
+	Job:            notTableTenant,
+	StatementStats: notTableTenant,
+	Descriptor:     notTableTenant,
+	Name:           notTableTenant,
+	IdCounter:      notTableTenant,
+	ConsumerState:  notTableTenant,
+	Role:           notTableTenant,
+	Grant:          notTableTenant,
+	Token:          notTableTenant,
+	Issuer:         notTableTenant,
+	TokenHash:      notTableTenant,
+	ClusterState:   notTableTenant,
+	StreamEnd:      notTableTenant,
+	ColumnarPart:   notTableTenant,
+	ShardMap:       notTableTenant,
+	StreamEvent:    notTableTenant,
+	StreamMeta:     notTableTenant,
+	ScheduleState:  notTableTenant,
+	TenantFence:    notTableTenant,
+	OutboxMeta:     notTableTenant,
+	OutboxPayload:  notTableTenant,
+	InboxDedup:     notTableTenant,
+	RetiredDedup:   notTableTenant,
+	ControlState:   notTableTenant,
 })
 
+// tableShardForKey returns the snapshot of the shard of key, a key of the
+// kind k of a table with the placement place: the Data Shard of its tenant,
+// or the shard of noTenantShard for a table without a tenant column.
 func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key []byte) (*shardSnap, error) {
 	_, group, ok := keyspace.GroupID(key)
 	tableID := ids.ObjectID(group)
@@ -227,10 +231,7 @@ func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key
 	if typ == 0 {
 		return mv.noTenantShard(place, tableID)
 	}
-	var kt keyspace.Tenant
-	if dec := tableKeyTenantDecoders.Get(k); dec != nil {
-		kt, err = dec(key, typ)
-	}
+	kt, err := tableKeyTenantDecoders.Get(k)(k, key, typ)
 	if err != nil {
 		return nil, err
 	}
@@ -297,57 +298,58 @@ func (mv *MultiView) eventShard(k keys.Kind, key []byte) (*shardSnap, error) {
 	return sn, err
 }
 
-var streamTenantDecoders = keys.NewTable(keys.Cases[func(key []byte) (keyspace.Tenant, error)]{
-	StreamEvent: func(key []byte) (keyspace.Tenant, error) {
+func notStreamKey(k keys.Kind, _ []byte) (keyspace.Tenant, error) {
+	return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s is not a key of a Stream", k.Name())
+}
+
+var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte) (keyspace.Tenant, error)]{
+	StreamEvent: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
 		_, kt, _, err := streamkey.DecodeStreamEventPrefix(key)
 		return kt, err
 	},
-	ConsumerState: func(key []byte) (keyspace.Tenant, error) {
+	ConsumerState: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
 		_, kt, _, err := consumerkey.DecodeConsumerStatePrefix(key)
 		return kt, err
 	},
-	StreamMeta: func([]byte) (keyspace.Tenant, error) {
+	StreamMeta: func(keys.Kind, []byte) (keyspace.Tenant, error) {
 		return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", keys.StreamMeta.Name())
 	},
-	TableRow:          nil,
-	IndexEntry:        nil,
-	UniqueEntry:       nil,
-	AutoIncrement:     nil,
-	IdempotencyKey:    nil,
-	Job:               nil,
-	StatementStats:    nil,
-	Descriptor:        nil,
-	Name:              nil,
-	IdCounter:         nil,
-	Role:              nil,
-	Grant:             nil,
-	Token:             nil,
-	Issuer:            nil,
-	TokenHash:         nil,
-	ClusterState:      nil,
-	StreamEnd:         nil,
-	ColumnarPart:      nil,
-	ColumnarWatermark: nil,
-	ShardMap:          nil,
-	RowIdCounter:      nil,
-	RowIdMap:          nil,
-	ColumnarMark:      nil,
-	ScheduleState:     nil,
-	TenantFence:       nil,
-	OutboxMeta:        nil,
-	OutboxPayload:     nil,
-	InboxDedup:        nil,
-	RetiredDedup:      nil,
-	ControlState:      nil,
+	TableRow:          notStreamKey,
+	IndexEntry:        notStreamKey,
+	UniqueEntry:       notStreamKey,
+	AutoIncrement:     notStreamKey,
+	IdempotencyKey:    notStreamKey,
+	Job:               notStreamKey,
+	StatementStats:    notStreamKey,
+	Descriptor:        notStreamKey,
+	Name:              notStreamKey,
+	IdCounter:         notStreamKey,
+	Role:              notStreamKey,
+	Grant:             notStreamKey,
+	Token:             notStreamKey,
+	Issuer:            notStreamKey,
+	TokenHash:         notStreamKey,
+	ClusterState:      notStreamKey,
+	StreamEnd:         notStreamKey,
+	ColumnarPart:      notStreamKey,
+	ColumnarWatermark: notStreamKey,
+	ShardMap:          notStreamKey,
+	RowIdCounter:      notStreamKey,
+	RowIdMap:          notStreamKey,
+	ColumnarMark:      notStreamKey,
+	ScheduleState:     notStreamKey,
+	TenantFence:       notStreamKey,
+	OutboxMeta:        notStreamKey,
+	OutboxPayload:     notStreamKey,
+	InboxDedup:        notStreamKey,
+	RetiredDedup:      notStreamKey,
+	ControlState:      notStreamKey,
 })
 
 // streamTenant returns the tenant of key, a key of the kind k of a Stream.
 // It fails for a stream_meta key, which belongs to each shard.
 func streamTenant(k keys.Kind, key []byte) (keyspace.Tenant, error) {
-	if dec := streamTenantDecoders.Get(k); dec != nil {
-		return dec(key)
-	}
-	return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s is not a key of a Stream", k.Name())
+	return streamTenantDecoders.Get(k)(k, key)
 }
 
 // streamShards returns the shards that hold the keys of the kind k of a
@@ -358,11 +360,47 @@ func streamTenant(k keys.Kind, key []byte) (keyspace.Tenant, error) {
 // tenant or in the per-tenant state of a Consumer with no tenant, and Shard
 // 0 and every Data Shard otherwise (including the keys of the state of the
 // shard of a Consumer). Each shard is once in the result.
+func noNoTenantRange([]byte, []byte) bool { return false }
+
+var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
+	StreamEvent:       noTenantStreamRange,
+	ConsumerState:     noTenantConsumerRange,
+	TableRow:          noNoTenantRange,
+	IndexEntry:        noNoTenantRange,
+	UniqueEntry:       noNoTenantRange,
+	AutoIncrement:     noNoTenantRange,
+	IdempotencyKey:    noNoTenantRange,
+	Job:               noNoTenantRange,
+	StatementStats:    noNoTenantRange,
+	Descriptor:        noNoTenantRange,
+	Name:              noNoTenantRange,
+	IdCounter:         noNoTenantRange,
+	Role:              noNoTenantRange,
+	Grant:             noNoTenantRange,
+	Token:             noNoTenantRange,
+	Issuer:            noNoTenantRange,
+	TokenHash:         noNoTenantRange,
+	ClusterState:      noNoTenantRange,
+	StreamEnd:         noNoTenantRange,
+	ColumnarPart:      noNoTenantRange,
+	ColumnarWatermark: noNoTenantRange,
+	ShardMap:          noNoTenantRange,
+	RowIdCounter:      noNoTenantRange,
+	RowIdMap:          noNoTenantRange,
+	ColumnarMark:      noNoTenantRange,
+	StreamMeta:        noNoTenantRange,
+	ScheduleState:     noNoTenantRange,
+	TenantFence:       noNoTenantRange,
+	OutboxMeta:        noNoTenantRange,
+	OutboxPayload:     noNoTenantRange,
+	InboxDedup:        noNoTenantRange,
+	RetiredDedup:      noNoTenantRange,
+	ControlState:      noNoTenantRange,
+})
+
 func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
-	if k == keys.StreamEvent || k == keys.ConsumerState {
-		if kt, single := singleTenantRange(k, lower, upper, 0); single {
-			return mv.viewShards(kt)
-		}
+	if kt, single := singleTenantRange(k, lower, upper, 0); single {
+		return mv.viewShards(kt)
 	}
 	if mv.cross {
 		// A CROSS TENANT query reads the keys of the tenants alone, which
@@ -372,10 +410,7 @@ func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSna
 	if mv.global == nil {
 		return nil, fmt.Errorf("shard %q snapshot was not opened for the events with no tenant", mv.router.Global().ID())
 	}
-	if k == keys.StreamEvent && noTenantStreamRange(lower, upper) {
-		return []*shardSnap{mv.global}, nil
-	}
-	if k == keys.ConsumerState && noTenantConsumerRange(lower, upper) {
+	if noTenantStreamRangeChecks.Get(k)(lower, upper) {
 		return []*shardSnap{mv.global}, nil
 	}
 	return mv.globalAndData(), nil
@@ -422,17 +457,12 @@ func noTenantConsumerRange(lower, upper []byte) bool {
 	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
 }
 
-// outboxParty returns the party of key, a key of the kind k of EMIT ASYNC
-// INTO, and the range of the keys of that party in the kind: the keys of a
-// sender, for the outbox_meta keys, and the keys of the hour of key, for
-// the outbox_payload and the retired_dedup keys. Each key has a party: the
-// sender of an outbox_meta key of a sender or of an outbox_payload key, and
-// the receiver of an inbox_dedup or a retired_dedup key. It fails for a key
-// of the state of the delivery on a shard, which each shard has under the
-// same bytes (outboxkey.OutboxShardMetaSpan): a read of those reads each
-// shard on its own, with SystemShardLookup.
-var outboxPartyDecoders = keys.NewTable(keys.Cases[func(key []byte) (keyspace.Tenant, keyspace.Span, error)]{
-	OutboxMeta: func(key []byte) (keyspace.Tenant, keyspace.Span, error) {
+func notOutboxKey(k keys.Kind, _ []byte) (keyspace.Tenant, keyspace.Span, error) {
+	return keyspace.Tenant{}, keyspace.Span{}, fmt.Errorf("a key of the kind %s is not a key of EMIT ASYNC INTO", k.Name())
+}
+
+var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error)]{
+	OutboxMeta: func(_ keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {
 		if outboxkey.OutboxShardMetaSpan().Contains(key) {
 			return keyspace.Tenant{}, keyspace.Span{}, errOutboxShardState
 		}
@@ -443,7 +473,7 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(key []byte) (keyspace.Te
 		span, err := outboxkey.OutboxSenderMetaSpan(kt.Scope())
 		return kt, span, err
 	},
-	OutboxPayload: func(key []byte) (keyspace.Tenant, keyspace.Span, error) {
+	OutboxPayload: func(_ keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {
 		hour, kt, _, err := outboxkey.DecodeOutboxPayloadPrefix(key)
 		if err != nil {
 			return keyspace.Tenant{}, keyspace.Span{}, err
@@ -451,7 +481,7 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(key []byte) (keyspace.Te
 		span, err := outboxkey.OutboxPayloadSpan(hour, kt.Scope())
 		return kt, span, err
 	},
-	InboxDedup: func(key []byte) (keyspace.Tenant, keyspace.Span, error) {
+	InboxDedup: func(_ keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {
 		kt, _, err := outboxkey.DecodeInboxDedupPrefix(key)
 		if err != nil {
 			return keyspace.Tenant{}, keyspace.Span{}, err
@@ -459,7 +489,7 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(key []byte) (keyspace.Te
 		span, err := outboxkey.InboxDedupSpan(kt.Scope())
 		return kt, span, err
 	},
-	RetiredDedup: func(key []byte) (keyspace.Tenant, keyspace.Span, error) {
+	RetiredDedup: func(_ keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {
 		hour, kt, _, err := outboxkey.DecodeRetiredDedupPrefix(key)
 		if err != nil {
 			return keyspace.Tenant{}, keyspace.Span{}, err
@@ -467,42 +497,48 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(key []byte) (keyspace.Te
 		span, err := outboxkey.RetiredDedupSpan(hour, kt.Scope())
 		return kt, span, err
 	},
-	TableRow:          nil,
-	IndexEntry:        nil,
-	UniqueEntry:       nil,
-	AutoIncrement:     nil,
-	IdempotencyKey:    nil,
-	Job:               nil,
-	StatementStats:    nil,
-	Descriptor:        nil,
-	Name:              nil,
-	IdCounter:         nil,
-	ConsumerState:     nil,
-	Role:              nil,
-	Grant:             nil,
-	Token:             nil,
-	Issuer:            nil,
-	TokenHash:         nil,
-	ClusterState:      nil,
-	StreamEnd:         nil,
-	ColumnarPart:      nil,
-	ColumnarWatermark: nil,
-	ShardMap:          nil,
-	RowIdCounter:      nil,
-	RowIdMap:          nil,
-	ColumnarMark:      nil,
-	StreamEvent:       nil,
-	StreamMeta:        nil,
-	ScheduleState:     nil,
-	TenantFence:       nil,
-	ControlState:      nil,
+	TableRow:          notOutboxKey,
+	IndexEntry:        notOutboxKey,
+	UniqueEntry:       notOutboxKey,
+	AutoIncrement:     notOutboxKey,
+	IdempotencyKey:    notOutboxKey,
+	Job:               notOutboxKey,
+	StatementStats:    notOutboxKey,
+	Descriptor:        notOutboxKey,
+	Name:              notOutboxKey,
+	IdCounter:         notOutboxKey,
+	ConsumerState:     notOutboxKey,
+	Role:              notOutboxKey,
+	Grant:             notOutboxKey,
+	Token:             notOutboxKey,
+	Issuer:            notOutboxKey,
+	TokenHash:         notOutboxKey,
+	ClusterState:      notOutboxKey,
+	StreamEnd:         notOutboxKey,
+	ColumnarPart:      notOutboxKey,
+	ColumnarWatermark: notOutboxKey,
+	ShardMap:          notOutboxKey,
+	RowIdCounter:      notOutboxKey,
+	RowIdMap:          notOutboxKey,
+	ColumnarMark:      notOutboxKey,
+	StreamEvent:       notOutboxKey,
+	StreamMeta:        notOutboxKey,
+	ScheduleState:     notOutboxKey,
+	TenantFence:       notOutboxKey,
+	ControlState:      notOutboxKey,
 })
 
+// outboxParty returns the party of key, a key of the kind k of EMIT ASYNC
+// INTO, and the range of the keys of that party in the kind: the keys of a
+// sender, for the outbox_meta keys, and the keys of the hour of key, for
+// the outbox_payload and the retired_dedup keys. Each key has a party: the
+// sender of an outbox_meta key of a sender or of an outbox_payload key, and
+// the receiver of an inbox_dedup or a retired_dedup key. It fails for a key
+// of the state of the delivery on a shard, which each shard has under the
+// same bytes (outboxkey.OutboxShardMetaSpan): a read of those reads each
+// shard on its own, with SystemShardLookup.
 func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {
-	if dec := outboxPartyDecoders.Get(k); dec != nil {
-		return dec(key)
-	}
-	return keyspace.Tenant{}, keyspace.Span{}, fmt.Errorf("a key of the kind %s is not a key of EMIT ASYNC INTO", k.Name())
+	return outboxPartyDecoders.Get(k)(k, key)
 }
 
 // errOutboxShardState is the error of a read of the outbox_meta keys of the

@@ -9,6 +9,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
+func notRowCatchable(*dberr.Error) bool { return false }
+
 var rowCatchableReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) bool]{
 	InvalidValue:       func(*dberr.Error) bool { return true },
 	ValueOutOfRange:    func(*dberr.Error) bool { return true },
@@ -27,35 +29,35 @@ var rowCatchableReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error)
 		}
 		return false
 	},
-	TxConflict:            nil,
-	LeaderUnavailable:     nil,
-	IssuerKeysUnavailable: nil,
-	CommitResultUnknown:   nil,
-	QueryKilled:           nil,
-	AssertionFailed:       nil,
-	ReceiptInvalid:        nil,
-	IdempotencyKeyReused:  nil,
-	JobInProgress:         nil,
-	InvalidState:          nil,
-	TenantNotDrained:      nil,
-	TenantFenced:          nil,
-	ObjectAlreadyExists:   nil,
-	ObjectNotFound:        nil,
-	SqlSyntax:             nil,
-	TypeMismatch:          nil,
-	InvalidRequest:        nil,
-	BufferFull:            nil,
-	TenantQuotaExceeded:   nil,
-	DiskFull:              nil,
-	TxTooLarge:            nil,
-	SnapshotExpired:       nil,
-	ServerBusy:            nil,
-	DeadlineExceeded:      nil,
-	Cancelled:             nil,
-	PermissionDenied:      nil,
-	Unauthenticated:       nil,
-	Unimplemented:         nil,
-	Internal:              nil,
+	TxConflict:            notRowCatchable,
+	LeaderUnavailable:     notRowCatchable,
+	IssuerKeysUnavailable: notRowCatchable,
+	CommitResultUnknown:   notRowCatchable,
+	QueryKilled:           notRowCatchable,
+	AssertionFailed:       notRowCatchable,
+	ReceiptInvalid:        notRowCatchable,
+	IdempotencyKeyReused:  notRowCatchable,
+	JobInProgress:         notRowCatchable,
+	InvalidState:          notRowCatchable,
+	TenantNotDrained:      notRowCatchable,
+	TenantFenced:          notRowCatchable,
+	ObjectAlreadyExists:   notRowCatchable,
+	ObjectNotFound:        notRowCatchable,
+	SqlSyntax:             notRowCatchable,
+	TypeMismatch:          notRowCatchable,
+	InvalidRequest:        notRowCatchable,
+	BufferFull:            notRowCatchable,
+	TenantQuotaExceeded:   notRowCatchable,
+	DiskFull:              notRowCatchable,
+	TxTooLarge:            notRowCatchable,
+	SnapshotExpired:       notRowCatchable,
+	ServerBusy:            notRowCatchable,
+	DeadlineExceeded:      notRowCatchable,
+	Cancelled:             notRowCatchable,
+	PermissionDenied:      notRowCatchable,
+	Unauthenticated:       notRowCatchable,
+	Unimplemented:         notRowCatchable,
+	Internal:              notRowCatchable,
 })
 
 // isRowCatchableError reports whether err is an error of one input row of a
@@ -70,8 +72,7 @@ func isRowCatchableError(err error) bool {
 	if !ok {
 		return false
 	}
-	check := rowCatchableReasonChecks.Get(e.Reason())
-	return check != nil && check(e)
+	return rowCatchableReasonChecks.Get(e.Reason())(e)
 }
 
 // rowErrorCollector collects the RowErrors of a statement with ON ROW ERROR

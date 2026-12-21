@@ -22,6 +22,8 @@ func purgeOf(tn keyspace.Tenant, requireDrained bool) commitrequest.TenantPurge 
 	return commitrequest.TenantPurge{TenantTypeID: tn.TypeID(), Tenant: id, RequireDrained: requireDrained}
 }
 
+func notTenantKey(*testing.T, []byte, keyspace.Tenant) bool { return false }
+
 var tenantKeyChecks = keys.NewTable(keys.Cases[func(t *testing.T, key []byte, tn keyspace.Tenant) bool]{
 	OutboxMeta: func(t *testing.T, key []byte, tn keyspace.Tenant) bool {
 		span, err := outboxkey.OutboxSenderMetaSpan(tn.Scope())
@@ -51,35 +53,35 @@ var tenantKeyChecks = keys.NewTable(keys.Cases[func(t *testing.T, key []byte, tn
 		}
 		return dst == tn
 	},
-	TableRow:          nil,
-	IndexEntry:        nil,
-	UniqueEntry:       nil,
-	AutoIncrement:     nil,
-	IdempotencyKey:    nil,
-	Job:               nil,
-	StatementStats:    nil,
-	Descriptor:        nil,
-	Name:              nil,
-	IdCounter:         nil,
-	ConsumerState:     nil,
-	Role:              nil,
-	Grant:             nil,
-	Token:             nil,
-	Issuer:            nil,
-	TokenHash:         nil,
-	ClusterState:      nil,
-	StreamEnd:         nil,
-	ColumnarPart:      nil,
-	ColumnarWatermark: nil,
-	ShardMap:          nil,
-	RowIdCounter:      nil,
-	RowIdMap:          nil,
-	ColumnarMark:      nil,
-	StreamEvent:       nil,
-	StreamMeta:        nil,
-	ScheduleState:     nil,
-	TenantFence:       nil,
-	ControlState:      nil,
+	TableRow:          notTenantKey,
+	IndexEntry:        notTenantKey,
+	UniqueEntry:       notTenantKey,
+	AutoIncrement:     notTenantKey,
+	IdempotencyKey:    notTenantKey,
+	Job:               notTenantKey,
+	StatementStats:    notTenantKey,
+	Descriptor:        notTenantKey,
+	Name:              notTenantKey,
+	IdCounter:         notTenantKey,
+	ConsumerState:     notTenantKey,
+	Role:              notTenantKey,
+	Grant:             notTenantKey,
+	Token:             notTenantKey,
+	Issuer:            notTenantKey,
+	TokenHash:         notTenantKey,
+	ClusterState:      notTenantKey,
+	StreamEnd:         notTenantKey,
+	ColumnarPart:      notTenantKey,
+	ColumnarWatermark: notTenantKey,
+	ShardMap:          notTenantKey,
+	RowIdCounter:      notTenantKey,
+	RowIdMap:          notTenantKey,
+	ColumnarMark:      notTenantKey,
+	StreamEvent:       notTenantKey,
+	StreamMeta:        notTenantKey,
+	ScheduleState:     notTenantKey,
+	TenantFence:       notTenantKey,
+	ControlState:      notTenantKey,
 })
 
 // ofTenant reports whether the key of the state of EMIT ASYNC INTO is a key
@@ -89,10 +91,7 @@ var tenantKeyChecks = keys.NewTable(keys.Cases[func(t *testing.T, key []byte, tn
 func ofTenant(t *testing.T, key []byte, tn keyspace.Tenant) bool {
 	t.Helper()
 	kind, _ := keys.KindOf(key)
-	if check := tenantKeyChecks.Get(kind); check != nil {
-		return check(t, key, tn)
-	}
-	return false
+	return tenantKeyChecks.Get(kind)(t, key, tn)
 }
 
 // A TenantPurge removes the outbox of its tenant as a sender, in each hour

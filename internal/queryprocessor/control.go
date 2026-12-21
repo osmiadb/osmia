@@ -78,7 +78,7 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 	meta := p
 	if p.multiShard {
 		if m := p.router.Meta(); m != nil {
-			if sp := m.Processor(); sp != nil {
+			if sp, ok := m.Processor(); ok {
 				meta = sp
 			}
 		}

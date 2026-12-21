@@ -49,7 +49,25 @@ var ifaceAssertAllowlist = []ifaceAssertAllowEntry{
 		file: "internal/queryprocessor/sql/exec/group_scatter.go",
 		src:  "internal/queryprocessor/sql/exec.ReadContext",
 		dst:  "internal/queryprocessor/sql/exec.ShardedTxn",
-		why:  "temporary allowance for cross-tenant scattered group reads",
+		why:  "optional capability checked on ReadContext to scatter group reads across tenant shard views",
+	},
+	{
+		file: "internal/server/conns.go",
+		src:  "any",
+		dst:  "net.Conn",
+		why:  "context.Context.Value returns any for the HTTP connection stored in ConnContext",
+	},
+	{
+		file: "internal/server/errors.go",
+		src:  "any",
+		dst:  "google.golang.org/protobuf/reflect/protoreflect.MethodDescriptor",
+		why:  "connect.Spec.Schema has type any in connectrpc",
+	},
+	{
+		file: "internal/server/size.go",
+		src:  "any",
+		dst:  "google.golang.org/protobuf/reflect/protoreflect.ProtoMessage",
+		why:  "connect.ServerStream.Receive accepts any in connectrpc",
 	},
 }
 
@@ -70,9 +88,9 @@ func isProdNonHelperPath(relPkg string) bool {
 }
 
 // checkIfaceAssertsPkgs checks repo-wide anonymous non-empty interface
-// assertions and production interface-to-interface assertions (including
-// two-step laundering through any). It returns findings and the allowlist keys
-// observed across the loaded packages.
+// assertions and production interface-to-interface, empty-interface, and
+// type-parameter assertions to non-empty interfaces. It returns findings and
+// the allowlist keys observed across the loaded packages.
 func checkIfaceAssertsPkgs(rootDir string, pkgs []*packages.Package, allowlist []ifaceAssertAllowEntry) ([]string, map[ifaceAssertKey]bool, error) {
 	files, err := collectLoadedFiles(rootDir, pkgs)
 	if err != nil {
@@ -113,14 +131,15 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 		findings = append(findings, fmt.Sprintf("%s:%d: %s", lf.relFile, p.Line, msg))
 	}
 
-	checkTarget := func(pos token.Pos, srcExpr ast.Expr, dstExpr ast.Expr, localVars map[*types.Var][]ast.Expr) {
+	checkTarget := func(pos token.Pos, srcExpr ast.Expr, dstExpr ast.Expr) {
 		dstUn := ast.Unparen(dstExpr)
 		dstType := info.TypeOf(dstUn)
 		if dstType == nil {
 			return
 		}
-		if _, isAnon := dstUn.(*ast.InterfaceType); isAnon {
-			if iface, ok := types.Unalias(dstType).Underlying().(*types.Interface); ok && iface.NumMethods() > 0 {
+		dst := types.Unalias(dstType)
+		if _, isNamed := dst.(*types.Named); !isNamed {
+			if iface, ok := dst.(*types.Interface); ok && iface.NumMethods() > 0 {
 				add(pos, "type assertion or type-switch case uses a non-empty anonymous interface; use a named interface or method")
 				return
 			}
@@ -128,7 +147,6 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 		if !prod {
 			return
 		}
-		dst := types.Unalias(dstType)
 		if _, isTP := dst.(*types.TypeParam); isTP || !isNonEmptyInterface(dst) {
 			return
 		}
@@ -138,9 +156,6 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 			return
 		}
 		rawSrc = types.Unalias(rawSrc)
-		if _, isTP := rawSrc.(*types.TypeParam); isTP {
-			return
-		}
 
 		if isNonEmptyInterface(rawSrc) {
 			if isSamePackageSealedUnion(rawSrc, dst) {
@@ -156,20 +171,25 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 			return
 		}
 
-		if !isEmptyInterface(rawSrc) {
+		_, isTP := rawSrc.(*types.TypeParam)
+		if !isTP && !isEmptyInterface(rawSrc) {
 			return
 		}
-		if orig, ok := findLaunderedInterface(srcExpr, info, localVars, map[*types.Var]bool{}); ok {
-			add(pos, fmt.Sprintf("laundered interface-to-interface assertion from %s via any to %s is forbidden; add a method or sealed union marker", relTypeName(orig), relTypeName(dst)))
+		srcName, dstName := relTypeName(rawSrc), relTypeName(dst)
+		k := ifaceAssertKey{file: lf.relFile, src: srcName, dst: dstName}
+		if _, ok := allowed[k]; ok {
+			used[k] = true
+			return
 		}
+		add(pos, fmt.Sprintf("assertion from %s to non-empty interface %s is forbidden; use a typed contract or sealed union marker", srcName, dstName))
 	}
 
-	inspectScope := func(root ast.Node, localVars map[*types.Var][]ast.Expr) {
+	inspectScope := func(root ast.Node) {
 		ast.Inspect(root, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.TypeAssertExpr:
 				if x.Type != nil {
-					checkTarget(x.Pos(), x.X, x.Type, localVars)
+					checkTarget(x.Pos(), x.X, x.Type)
 				}
 			case *ast.TypeSwitchStmt:
 				srcExpr := typeSwitchExpr(x)
@@ -182,7 +202,7 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 						continue
 					}
 					for _, caseExpr := range cc.List {
-						checkTarget(caseExpr.Pos(), srcExpr, caseExpr, localVars)
+						checkTarget(caseExpr.Pos(), srcExpr, caseExpr)
 					}
 				}
 			}
@@ -194,7 +214,7 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			if d.Body != nil {
-				inspectScope(d.Body, collectLocalAnySources(d.Body, info))
+				inspectScope(d.Body)
 			}
 		case *ast.GenDecl:
 			if d.Tok == token.VAR {
@@ -203,11 +223,11 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 					for _, val := range vs.Values {
 						ast.Inspect(val, func(n ast.Node) bool {
 							if fl, ok := n.(*ast.FuncLit); ok {
-								inspectScope(fl.Body, collectLocalAnySources(fl.Body, info))
+								inspectScope(fl.Body)
 								return false
 							}
 							if ta, ok := n.(*ast.TypeAssertExpr); ok && ta.Type != nil {
-								checkTarget(ta.Pos(), ta.X, ta.Type, nil)
+								checkTarget(ta.Pos(), ta.X, ta.Type)
 							}
 							return true
 						})
@@ -233,113 +253,6 @@ func typeSwitchExpr(ts *ast.TypeSwitchStmt) ast.Expr {
 		return nil
 	}
 	return ta.X
-}
-
-func collectLocalAnySources(body *ast.BlockStmt, info *types.Info) map[*types.Var][]ast.Expr {
-	sources := map[*types.Var][]ast.Expr{}
-	record := func(ident *ast.Ident, rhs ast.Expr) {
-		if ident == nil || ident.Name == "_" || rhs == nil {
-			return
-		}
-		var v *types.Var
-		if obj, ok := info.Defs[ident].(*types.Var); ok {
-			v = obj
-		} else if obj, ok := info.Uses[ident].(*types.Var); ok {
-			v = obj
-		}
-		if v == nil || !isEmptyInterface(types.Unalias(v.Type())) {
-			return
-		}
-		sources[v] = append(sources[v], rhs)
-	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.ValueSpec:
-			if len(x.Values) == len(x.Names) {
-				for i, name := range x.Names {
-					record(name, x.Values[i])
-				}
-			} else if len(x.Values) == 1 && len(x.Names) >= 1 {
-				if ta, ok := ast.Unparen(x.Values[0]).(*ast.TypeAssertExpr); ok && ta.Type != nil {
-					record(x.Names[0], ta.X)
-				}
-			}
-		case *ast.AssignStmt:
-			if len(x.Rhs) == len(x.Lhs) {
-				for i, lhs := range x.Lhs {
-					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
-						record(id, x.Rhs[i])
-					}
-				}
-			} else if len(x.Rhs) == 1 && len(x.Lhs) >= 1 {
-				if ta, ok := ast.Unparen(x.Rhs[0]).(*ast.TypeAssertExpr); ok && ta.Type != nil {
-					if id, ok := ast.Unparen(x.Lhs[0]).(*ast.Ident); ok {
-						record(id, ta.X)
-					}
-				}
-			}
-		}
-		return true
-	})
-	return sources
-}
-
-// findLaunderedInterface follows empty-interface conversions (any(expr)),
-// empty-interface assertions (expr.(any)), and assignments to local empty-
-// interface variables to detect a non-type-parameter non-empty interface origin.
-func findLaunderedInterface(expr ast.Expr, info *types.Info, localVars map[*types.Var][]ast.Expr, seen map[*types.Var]bool) (types.Type, bool) {
-	e := ast.Unparen(expr)
-	switch x := e.(type) {
-	case *ast.CallExpr:
-		if len(x.Args) != 1 {
-			return nil, false
-		}
-		tv, ok := info.Types[x.Fun]
-		if !ok || !tv.IsType() || !isEmptyInterface(types.Unalias(tv.Type)) {
-			return nil, false
-		}
-		return checkLaunderedArg(x.Args[0], info, localVars, seen)
-	case *ast.TypeAssertExpr:
-		if x.Type == nil {
-			return nil, false
-		}
-		dst := info.TypeOf(x.Type)
-		if dst == nil || !isEmptyInterface(types.Unalias(dst)) {
-			return nil, false
-		}
-		return checkLaunderedArg(x.X, info, localVars, seen)
-	case *ast.Ident:
-		v, ok := info.Uses[x].(*types.Var)
-		if !ok || v == nil || seen[v] {
-			return nil, false
-		}
-		seen[v] = true
-		defer delete(seen, v)
-		for _, rhs := range localVars[v] {
-			if orig, found := checkLaunderedArg(rhs, info, localVars, seen); found {
-				return orig, true
-			}
-		}
-	}
-	return nil, false
-}
-
-func checkLaunderedArg(arg ast.Expr, info *types.Info, localVars map[*types.Var][]ast.Expr, seen map[*types.Var]bool) (types.Type, bool) {
-	t := info.TypeOf(ast.Unparen(arg))
-	if t == nil {
-		return nil, false
-	}
-	t = types.Unalias(t)
-	if _, isTP := t.(*types.TypeParam); isTP {
-		return nil, false
-	}
-	if isNonEmptyInterface(t) {
-		return t, true
-	}
-	if isEmptyInterface(t) {
-		return findLaunderedInterface(arg, info, localVars, seen)
-	}
-	return nil, false
 }
 
 func isEmptyInterface(t types.Type) bool {
@@ -389,7 +302,11 @@ func isSamePackageSealedUnion(src, dst types.Type) bool {
 }
 
 func relTypeName(t types.Type) string {
-	return types.TypeString(types.Unalias(t), func(p *types.Package) string {
+	u := types.Unalias(t)
+	if iface, ok := u.(*types.Interface); ok && iface.NumMethods() == 0 {
+		return "any"
+	}
+	return types.TypeString(u, func(p *types.Package) string {
 		if p == nil {
 			return ""
 		}

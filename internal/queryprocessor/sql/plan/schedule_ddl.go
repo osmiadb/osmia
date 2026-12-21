@@ -15,6 +15,6 @@ func (*CreateSchedule) planned() {}
 func (*AlterSchedule) planned()  {}
 func (*DropSchedule) planned()   {}
 
-func (*CreateSchedule) subplans() *Subplans { return nil }
-func (*AlterSchedule) subplans() *Subplans  { return nil }
-func (*DropSchedule) subplans() *Subplans   { return nil }
+func (*CreateSchedule) subplans() Subplans { return Subplans{} }
+func (*AlterSchedule) subplans() Subplans  { return Subplans{} }
+func (*DropSchedule) subplans() Subplans   { return Subplans{} }

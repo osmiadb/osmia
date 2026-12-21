@@ -28,7 +28,9 @@ func (s nodeShard) Journal() queryprocessor.Journal { return s.unit.log }
 func (s nodeShard) LeaderTime() time.Time {
 	return termAdjudicator{n: s.n, sh: s.unit}.LeaderTime()
 }
-func (s nodeShard) Processor() *queryprocessor.Processor { return s.unit.proc }
+func (s nodeShard) Processor() (*queryprocessor.Processor, bool) {
+	return s.unit.proc, s.unit.proc != nil
+}
 
 func (s nodeShard) BeginInFlight() (func(), error) {
 	if s.unit.proc == nil {

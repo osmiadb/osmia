@@ -162,6 +162,21 @@ func loadModulePackages(rootDir, tag string) ([]*packages.Package, error) {
 	return pkgs, nil
 }
 
+func isDefsOrKeyspaceGeneratedFile(relFile string) bool {
+	if isGeneratorOwnedFile(relFile) {
+		return true
+	}
+	switch relFile {
+	case "internal/format/keyspace/zz_generated.go",
+		"internal/format/keyspace/consumerkey/zz_generated.go",
+		"internal/format/keyspace/outboxkey/zz_generated.go",
+		"internal/format/keyspace/streamkey/zz_generated.go",
+		"internal/format/keyspace/tablekey/zz_generated.go":
+		return true
+	}
+	return false
+}
+
 func collectLoadedFiles(rootDir string, pkgs []*packages.Package) ([]loadedFile, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
@@ -191,15 +206,15 @@ func collectLoadedFiles(rootDir string, pkgs []*packages.Package) ([]loadedFile,
 			if isTestPkg && !isTestFile {
 				continue
 			}
-			file := p.Syntax[i]
-			if file == nil || ast.IsGenerated(file) {
-				continue
-			}
 			relFile, err := filepath.Rel(absRoot, filename)
 			if err != nil {
 				return nil, err
 			}
 			relFile = filepath.ToSlash(relFile)
+			file := p.Syntax[i]
+			if file == nil || (isDefsOrKeyspaceGeneratedFile(relFile) && ast.IsGenerated(file)) {
+				continue
+			}
 			if seen[relFile] {
 				continue
 			}
@@ -249,16 +264,88 @@ func checkDefsTablesFile(lf loadedFile, tokens map[defsToken]bool, prod bool) []
 		findings = append(findings, fmt.Sprintf("%s:%d: %s", lf.relFile, p.Line, msg))
 	}
 
-	// Track parent IfStmt pointers so each if/else-if chain is inspected once.
+	// Track else-if child IfStmt pointers (including else { if ... }) and
+	// sibling-run member IfStmt pointers so each chain or consecutive sibling
+	// run is inspected once.
 	elseIfChild := map[*ast.IfStmt]bool{}
+	siblingChild := map[*ast.IfStmt]bool{}
+	siblingRunLen := map[*ast.IfStmt][]*ast.IfStmt{}
+	recordSiblings := func(stmts []ast.Stmt) {
+		for i := 0; i < len(stmts); {
+			first, ok := stmts[i].(*ast.IfStmt)
+			if !ok {
+				i++
+				continue
+			}
+			j := i + 1
+			for j < len(stmts) {
+				if _, ok := stmts[j].(*ast.IfStmt); !ok {
+					break
+				}
+				j++
+			}
+			if j-i >= 2 {
+				run := make([]*ast.IfStmt, j-i)
+				for k := range run {
+					s := stmts[i+k].(*ast.IfStmt)
+					run[k] = s
+					if k > 0 {
+						siblingChild[s] = true
+					}
+				}
+				siblingRunLen[first] = run
+			}
+			i = j
+		}
+	}
 	ast.Inspect(lf.file, func(n ast.Node) bool {
-		if s, ok := n.(*ast.IfStmt); ok {
-			if next, ok := s.Else.(*ast.IfStmt); ok {
+		switch s := n.(type) {
+		case *ast.IfStmt:
+			if next := elseIfNext(s); next != nil {
 				elseIfChild[next] = true
 			}
+		case *ast.BlockStmt:
+			recordSiblings(s.List)
+		case *ast.CaseClause:
+			recordSiblings(s.Body)
+		case *ast.CommClause:
+			recordSiblings(s.Body)
 		}
 		return true
 	})
+
+	// Track idents allowed as direct call targets in package-level var
+	// initializers or top-level func init() so function-value references are
+	// rejected everywhere in production code.
+	allowedUseIdents := map[*ast.Ident]bool{}
+	// Track map type expressions already reported by an enclosing CompositeLit
+	// or make() call to avoid duplicate findings at the same site.
+	skipMapType := map[*ast.MapType]bool{}
+
+	checkTaglessCounts := func(pos token.Pos, label string, sw *ast.SwitchStmt) {
+		if sw.Body == nil {
+			return
+		}
+		counts := map[defsToken]int{}
+		for _, stmt := range sw.Body.List {
+			cc, ok := stmt.(*ast.CaseClause)
+			if !ok {
+				continue
+			}
+			clauseTokens := map[defsToken]bool{}
+			for _, expr := range cc.List {
+				collectComparedDefsTokens(expr, info, tokens, clauseTokens)
+			}
+			for tok := range clauseTokens {
+				counts[tok]++
+			}
+		}
+		for _, tok := range sortedDefsTokens(counts) {
+			if counts[tok] >= minTaglessSwitchClauses {
+				add(pos, fmt.Sprintf("%s compares defs token %s in %d distinct case clauses; use its generated table, kernels, or Match at package level", label, tok, counts[tok]))
+			}
+		}
+	}
 
 	inspectNode := func(root ast.Node, inAllowedInit bool) {
 		var walk func(n ast.Node, allowed bool)
@@ -271,71 +358,93 @@ func checkDefsTablesFile(lf loadedFile, tokens map[defsToken]bool, prod bool) []
 				walk(x.Body, false)
 				return
 			case *ast.SwitchStmt:
-				if x.Tag != nil {
+				if x.Tag == nil {
+					checkTaglessCounts(x.Switch, "tagless switch", x)
+				} else if isBoolSwitchTag(x.Tag, info) {
+					checkTaglessCounts(x.Switch, "bool-tagged switch", x)
+				} else {
+					reported := map[defsToken]bool{}
 					if tok, ok := defsTokenOf(info.TypeOf(x.Tag), tokens); ok {
+						reported[tok] = true
 						add(x.Switch, fmt.Sprintf("switch over defs token %s; use its generated table, kernels, or Match at package level", tok))
 					}
-				} else if x.Body != nil {
-					counts := map[defsToken]int{}
-					for _, stmt := range x.Body.List {
-						cc, ok := stmt.(*ast.CaseClause)
-						if !ok {
-							continue
-						}
-						clauseTokens := map[defsToken]bool{}
-						for _, expr := range cc.List {
-							collectComparedDefsTokens(expr, info, tokens, clauseTokens)
-						}
-						for tok := range clauseTokens {
-							counts[tok]++
-						}
-					}
-					for _, tok := range sortedDefsTokens(counts) {
-						if counts[tok] >= minTaglessSwitchClauses {
-							add(x.Switch, fmt.Sprintf("tagless switch compares defs token %s in %d distinct case clauses; use its generated table, kernels, or Match at package level", tok, counts[tok]))
+					if x.Body != nil {
+						for _, stmt := range x.Body.List {
+							cc, ok := stmt.(*ast.CaseClause)
+							if !ok {
+								continue
+							}
+							for _, expr := range cc.List {
+								if tok, ok := defsTokenOf(info.TypeOf(expr), tokens); ok && !reported[tok] {
+									reported[tok] = true
+									add(x.Switch, fmt.Sprintf("switch matches defs token %s case; use its generated table, kernels, or Match at package level", tok))
+								}
+							}
 						}
 					}
 				}
 			case *ast.IfStmt:
-				if !elseIfChild[x] {
-					counts := map[defsToken]int{}
-					for cur := x; cur != nil; {
-						branchTokens := map[defsToken]bool{}
-						collectComparedDefsTokens(cur.Cond, info, tokens, branchTokens)
-						for tok := range branchTokens {
-							counts[tok]++
+				if !elseIfChild[x] && !siblingChild[x] {
+					if run, ok := siblingRunLen[x]; ok {
+						counts := map[defsToken]int{}
+						for _, head := range run {
+							countIfChain(head, info, tokens, counts)
 						}
-						next, ok := cur.Else.(*ast.IfStmt)
-						if !ok {
-							break
+						for _, tok := range sortedDefsTokens(counts) {
+							if counts[tok] >= minIfElseIfTokenBranches {
+								add(x.If, fmt.Sprintf("if/else-if or consecutive sibling if chain compares defs token %s in %d branches; use its generated table, kernels, or Match at package level", tok, counts[tok]))
+							}
 						}
-						cur = next
-					}
-					for _, tok := range sortedDefsTokens(counts) {
-						if counts[tok] >= minIfElseIfTokenBranches {
-							add(x.If, fmt.Sprintf("if/else-if chain compares defs token %s in %d branches; use its generated table, kernels, or Match at package level", tok, counts[tok]))
+					} else {
+						counts := map[defsToken]int{}
+						countIfChain(x, info, tokens, counts)
+						for _, tok := range sortedDefsTokens(counts) {
+							if counts[tok] >= minIfElseIfTokenBranches {
+								add(x.If, fmt.Sprintf("if/else-if chain compares defs token %s in %d branches; use its generated table, kernels, or Match at package level", tok, counts[tok]))
+							}
 						}
 					}
 				}
 			case *ast.CallExpr:
 				if prod {
-					if !allowed {
-						if desc, ok := defsDispatchCall(x, info, tokens); ok {
-							add(x.Pos(), fmt.Sprintf("local call to %s; construct defs tables and kernels only in package-level var initializers or top-level func init()", desc))
+					if id := callFuncIdent(x.Fun); id != nil {
+						if desc, ok := defsDispatchFunc(info.Uses[id], tokens); ok {
+							if allowed {
+								allowedUseIdents[id] = true
+							} else {
+								allowedUseIdents[id] = true
+								add(x.Pos(), fmt.Sprintf("local call to %s; construct defs tables and kernels only in package-level var initializers or top-level func init()", desc))
+							}
 						}
 					}
 					if tok, ok := makeDefsMapToken(x, info, tokens); ok {
+						if mt, ok := ast.Unparen(x.Args[0]).(*ast.MapType); ok {
+							skipMapType[mt] = true
+						}
 						add(x.Pos(), fmt.Sprintf("make(map[%s]...) in production code; use the generated table for %s", tok, tok))
+					} else if tok, ok := exprDefsMapToken(x, info, tokens); ok {
+						add(x.Pos(), fmt.Sprintf("map[%s] value returned by call in production code; use the generated table for %s", tok, tok))
 					}
 				}
 			case *ast.CompositeLit:
 				if prod {
-					if t := info.TypeOf(x); t != nil {
-						if m, ok := types.Unalias(t).Underlying().(*types.Map); ok {
-							if tok, ok := defsTokenOf(m.Key(), tokens); ok {
-								add(x.Pos(), fmt.Sprintf("map[%s] composite literal in production code; use the generated table for %s", tok, tok))
-							}
+					if tok, ok := exprDefsMapToken(x, info, tokens); ok {
+						if mt, ok := ast.Unparen(x.Type).(*ast.MapType); ok {
+							skipMapType[mt] = true
 						}
+						add(x.Pos(), fmt.Sprintf("map[%s] composite literal in production code; use the generated table for %s", tok, tok))
+					}
+				}
+			case *ast.MapType:
+				if prod && !skipMapType[x] {
+					if tok, ok := exprDefsMapToken(x, info, tokens); ok {
+						add(x.Pos(), fmt.Sprintf("map[%s] type in production code; use the generated table for %s", tok, tok))
+					}
+				}
+			case *ast.Ident:
+				if prod && !allowedUseIdents[x] {
+					if desc, ok := defsDispatchFunc(info.Uses[x], tokens); ok {
+						add(x.Pos(), fmt.Sprintf("reference to %s as a value; call defs table constructors, kernels, or Match only directly in package-level var initializers or top-level func init()", desc))
 					}
 				}
 			}
@@ -356,12 +465,26 @@ func checkDefsTablesFile(lf loadedFile, tokens map[defsToken]bool, prod bool) []
 			if d.Tok == token.VAR {
 				for _, spec := range d.Specs {
 					vs := spec.(*ast.ValueSpec)
+					if vs.Type != nil {
+						inspectNode(vs.Type, false)
+					}
 					for _, val := range vs.Values {
 						inspectNode(val, true)
 					}
 				}
+			} else if d.Tok == token.TYPE && prod {
+				for _, spec := range d.Specs {
+					ts := spec.(*ast.TypeSpec)
+					inspectNode(ts.Type, false)
+				}
 			}
 		case *ast.FuncDecl:
+			if prod && d.Recv != nil {
+				inspectNode(d.Recv, false)
+			}
+			if prod && d.Type != nil {
+				inspectNode(d.Type, false)
+			}
 			if d.Body != nil {
 				isTopLevelInit := d.Recv == nil && d.Name.Name == "init"
 				inspectNode(d.Body, isTopLevelInit)
@@ -369,6 +492,52 @@ func checkDefsTablesFile(lf loadedFile, tokens map[defsToken]bool, prod bool) []
 		}
 	}
 	return findings
+}
+
+func elseIfNext(s *ast.IfStmt) *ast.IfStmt {
+	if s.Else == nil {
+		return nil
+	}
+	if next, ok := s.Else.(*ast.IfStmt); ok {
+		return next
+	}
+	if blk, ok := s.Else.(*ast.BlockStmt); ok && len(blk.List) == 1 {
+		if next, ok := blk.List[0].(*ast.IfStmt); ok {
+			return next
+		}
+	}
+	return nil
+}
+
+func countIfChain(head *ast.IfStmt, info *types.Info, tokens map[defsToken]bool, counts map[defsToken]int) {
+	for cur := head; cur != nil; cur = elseIfNext(cur) {
+		branchTokens := map[defsToken]bool{}
+		collectComparedDefsTokens(cur.Cond, info, tokens, branchTokens)
+		for tok := range branchTokens {
+			counts[tok]++
+		}
+	}
+}
+
+func isBoolSwitchTag(tag ast.Expr, info *types.Info) bool {
+	t := info.TypeOf(tag)
+	if t == nil {
+		return false
+	}
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	return ok && b.Kind() == types.Bool
+}
+
+func exprDefsMapToken(expr ast.Expr, info *types.Info, tokens map[defsToken]bool) (defsToken, bool) {
+	t := info.TypeOf(expr)
+	if t == nil {
+		return defsToken{}, false
+	}
+	m, ok := types.Unalias(t).Underlying().(*types.Map)
+	if !ok {
+		return defsToken{}, false
+	}
+	return defsTokenOf(m.Key(), tokens)
 }
 
 // collectComparedDefsTokens records every table-backed defs token type compared
@@ -422,12 +591,8 @@ func callFuncIdent(fun ast.Expr) *ast.Ident {
 	return nil
 }
 
-func defsDispatchCall(call *ast.CallExpr, info *types.Info, tokens map[defsToken]bool) (string, bool) {
-	id := callFuncIdent(call.Fun)
-	if id == nil {
-		return "", false
-	}
-	fn, ok := info.Uses[id].(*types.Func)
+func defsDispatchFunc(obj types.Object, tokens map[defsToken]bool) (string, bool) {
+	fn, ok := obj.(*types.Func)
 	if !ok || fn == nil || fn.Pkg() == nil {
 		return "", false
 	}

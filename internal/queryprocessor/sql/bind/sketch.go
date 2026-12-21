@@ -13,8 +13,8 @@ func (aggregates) ApproxCountDistinct(functions.Signature) aggregateKernel {
 	return func(*call) (accumulatorSpec, error) {
 		return newAccumulatorSpec(
 			func() *distinctSketch { return new(distinctSketch) },
-			(*distinctSketch).keptBytes,
-			(*distinctSketch).merge,
+			true,
+			typedMerger[*distinctSketch]{fn: (*distinctSketch).merge},
 		), nil
 	}
 }
@@ -71,8 +71,8 @@ func approxPercentileKernel(toFloat func(types.Value) float64) aggregateKernel {
 		}
 		return newAccumulatorSpec(
 			func() *percentileSketch { return &percentileSketch{p: p, toFloat: toFloat, call: c} },
-			(*percentileSketch).keptBytes,
-			(*percentileSketch).merge,
+			true,
+			typedMerger[*percentileSketch]{fn: (*percentileSketch).merge},
 		), nil
 	}
 }

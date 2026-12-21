@@ -1036,10 +1036,7 @@ func deliveryOf(receipt string) (deliveryKey, bool) {
 
 // settleActionOf returns the action of a settlement statement.
 func settleActionOf(s *syntax.Settle) string {
-	if act := settleActionNames.Get(s.Action); act != "" {
-		return act
-	}
-	return history.SettleTerm
+	return settleActionNames.Get(s.Action)
 }
 
 // readSettlements reads the settlements of each batch of the history, and

@@ -99,8 +99,8 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	sh := a.sh
 	lsn := snap.LSN()
 	var gone []*delivery.Subscription
-	sh.colTurn <- struct{}{}
-	defer func() { <-sh.colTurn }()
+	releaseCol := a.n.columnar.AcquireShard(sh.id)
+	defer releaseCol()
 	// A checkpoint flushes the State Machine without the lock of the apply,
 	// so the install waits for it.
 	a.n.checkpointTurn <- struct{}{}
@@ -136,12 +136,12 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subsc
 	stale := defectOn(defectNodeKeepsStaleState)
 	switch sh.id {
 	case shardmap.GlobalID:
-		if err := n.ref.rebuild(v, !stale); err != nil {
+		if err := n.ref.Rebuild(v, !stale); err != nil {
 			return nil, err
 		}
 	case shardmap.MetaID:
 		if !stale {
-			n.syncer.reset(v.CatalogVersion())
+			n.syncer.Reset(v.CatalogVersion())
 			var err error
 			gone, err = n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 				return delivery.SubscriptionValid(v.Get, id, kind, schema, object)

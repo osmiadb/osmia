@@ -41,7 +41,7 @@ import (
 // one need not send a request to the Global Shard after it: a CREATE
 // SCHEDULE fires from its commit, and a DROP SCHEDULE stops its firing.
 func (n *Node) syncSchedules(ctx context.Context) error {
-	target := n.syncer.scheduleVersion()
+	target := n.syncer.ScheduleVersion()
 	if n.global.catalogVersion() >= target {
 		return nil
 	}

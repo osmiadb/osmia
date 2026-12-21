@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -21,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -49,13 +52,14 @@ func newLimitedDisk(avail uint64) *limitedDisk {
 
 // colNode is a node of the tests of the Columnar Store, on a virtual clock.
 type colNode struct {
-	t     *testing.T
-	n     *Node
-	p     *queryprocessor.Processor
-	vc    *clock.Virtual
-	disk  *limitedDisk
-	reg   *metrics.Registry
-	codes *[]int
+	t        *testing.T
+	n        *Node
+	p        *queryprocessor.Processor
+	vc       *clock.Virtual
+	disk     *limitedDisk
+	reg      *metrics.Registry
+	codes    *[]int
+	sealRows int64
 }
 
 // openColNode opens a node on a disk in memory with a lot of free space,
@@ -94,13 +98,13 @@ func openColNodeWith(t *testing.T, wrap func(vfs.FS) vfs.FS, sealRows int64) *co
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	n.columnar.sealRows = sealRows
+	n.columnar.SetSealRows(sealRows)
 	p, err := n.Lead(t.Context())
 	if err != nil {
 		_ = n.Close(context.Background(), false)
 		t.Fatalf("Lead: %v", err)
 	}
-	c := &colNode{t: t, n: n, p: p, vc: vc, disk: disk, reg: reg, codes: codes}
+	c := &colNode{t: t, n: n, p: p, vc: vc, disk: disk, reg: reg, codes: codes, sealRows: sealRows}
 	t.Cleanup(func() {
 		if err := n.Close(context.Background(), true); err != nil {
 			t.Errorf("Close: %v", err)
@@ -153,10 +157,10 @@ func (c *colNode) run() {
 // of the Columnar Store of n, and runs the executor of n until it is quiet.
 func runColumnar(t *testing.T, n *Node, vc *clock.Virtual) {
 	t.Helper()
-	if _, err := vc.Advance(columnarPassInterval); err != nil {
+	if _, err := vc.Advance(colbuild.PassInterval); err != nil {
 		t.Fatal(err)
 	}
-	n.columnar.task.Wake()
+	n.columnar.Wake()
 	n.o.Executor.RunUntilQuiet()
 }
 
@@ -404,7 +408,7 @@ func TestPurgeTruncateAndDropRemoveTheRowsFromTheFiles(t *testing.T) {
 // Stores of n.
 func (n *Node) columnarMustStats(t *testing.T) metrics.Columnar {
 	t.Helper()
-	s, err := n.columnarMetrics()
+	s, err := n.columnar.Metrics()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,12 +432,12 @@ func TestAFullDiskPausesTheSealsAndNotTheRewrites(t *testing.T) {
 	sh := shards[0]
 	c.insert(tns[0], 0, 40)
 	c.insert(tns[1], 100, 140)
-	c.disk.avail.Store(sealRoomBytes - 1)
+	c.disk.avail.Store(colbuild.SealRoomBytes - 1)
 	c.run()
 	if ps := parts(sh); len(ps) != 0 {
 		t.Fatalf("with a full disk the shard has the files %v, want none", ps)
 	}
-	c.disk.avail.Store(sealRoomBytes)
+	c.disk.avail.Store(colbuild.SealRoomBytes)
 	c.run()
 	if ps := parts(sh); len(ps) != 1 {
 		t.Fatalf("with free space the shard has the files %v, want one", ps)
@@ -441,7 +445,7 @@ func TestAFullDiskPausesTheSealsAndNotTheRewrites(t *testing.T) {
 	before := c.n.columnarMustStats(t).SizeBytes
 	c.exec(tns[0], "PURGE TENANT")
 	c.insert(tns[1], 140, 240)
-	c.disk.avail.Store(sealRoomBytes - 1)
+	c.disk.avail.Store(colbuild.SealRoomBytes - 1)
 	c.run()
 	ps := parts(sh)
 	if len(ps) != 1 || ps[0].Meta.GetRowCount() != 40 || ps[0].Meta.GetOldestDeletedAtMicros() != 0 {
@@ -468,7 +472,7 @@ func TestAnOldMarkMakesARewrite(t *testing.T) {
 	if ps := parts(sh); len(ps) != 1 || ps[0].Hash != old {
 		t.Fatalf("after a new mark the shard has the files %v, want the same file", ps)
 	}
-	if _, err := c.vc.Advance(markRewriteAge); err != nil {
+	if _, err := c.vc.Advance(colbuild.MarkRewriteAge); err != nil {
 		t.Fatal(err)
 	}
 	c.run()
@@ -488,7 +492,7 @@ func TestTheFilesStayAcrossARestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n.columnar.sealRows = 64
+		n.columnar.SetSealRows(64)
 		p, err := n.Lead(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -496,7 +500,7 @@ func TestTheFilesStayAcrossARestart(t *testing.T) {
 		return n, p
 	}
 	n, p := open()
-	c := &colNode{t: t, n: n, p: p, vc: vc, codes: codes}
+	c := &colNode{t: t, n: n, p: p, vc: vc, codes: codes, sealRows: 64}
 	c.ddl("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
 		"CREATE TABLE facts (tn tk_string, id INT64, v INT64, s STRING, d DECIMAL(10, 2), ts TIMESTAMP, b Nullable(BYTES), PRIMARY KEY (id)) TENANT KEY (tn)")
 	tns, shards := c.tenants(1, true)
@@ -627,25 +631,6 @@ func TestATruncateOfATableWithNoTenantColumnRetiresTheFiles(t *testing.T) {
 	}
 }
 
-// TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake ends a pass with a mark
-// that came due during it, after the step that read it: the task has work
-// again, and does not wait for the next apply.
-func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
-	c := openColNode(t)
-	c.run()
-	cs := &c.n.columnar
-	cs.inPass, cs.busy, cs.shard = true, false, len(c.n.dataShards)-1
-	cs.armed.Store(false)
-	cs.due = c.vc.Now()
-	next, err := c.n.columnarStep(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cs.inPass || !next.More {
-		t.Fatalf("after a pass with a due mark the step returned %+v (in a pass: %v), want more work", next, cs.inPass)
-	}
-}
-
 // runUntil runs the steps of the Columnar Store, as run does, until done
 // holds. A step can wait for the pace of the steps before it past the end of
 // one run, so it runs again, each time after the interval between two
@@ -727,7 +712,7 @@ func TestARewriteOnAFullDiskLetsGoOfItsOldFileAtOnce(t *testing.T) {
 	tn, sh := tns[0], shards[0]
 	c.insert(tn, 0, 100)
 	c.run()
-	exists := c.rewriteAfterCheckpoint(tn, sh, sealRoomBytes-1)
+	exists := c.rewriteAfterCheckpoint(tn, sh, colbuild.SealRoomBytes-1)
 	if exists() || sh.machine.Unflushed() {
 		t.Error("the old file stays after a rewrite on a full disk, with no entry after the rewrite")
 	}

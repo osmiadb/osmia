@@ -1,0 +1,103 @@
+package node
+
+import (
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+)
+
+func TestCommitOutboxRetriesOnAbortedAndBuildAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind commitrequest.Kind
+	}{
+		{"aborted", commitrequest.Aborted},
+		{"build_again", commitrequest.BuildAgain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
+				sh := n.global
+				ticket := logentry.NewTicket(1, 7)
+				leader := &stubCommitLeader{answers: []commitrequest.Answer{
+					{Kind: tc.kind},
+					{Kind: commitrequest.Committed, LSN: 7, Ticket: ticket},
+				}}
+				builds := 0
+				ans, err := commitOutbox(
+					t.Context(),
+					n,
+					sh,
+					func() (shardcommit.Leader, error) { return leader, nil },
+					time.Time{},
+					func(*catalogView) (commitrequest.StreamOp, bool, error) {
+						builds++
+						return commitrequest.OutboxRetireDedup{}, true, nil
+					},
+				)
+				if err != nil {
+					t.Fatalf("commitOutbox(%s) err = %v, want nil", tc.name, err)
+				}
+				if ans.Kind != commitrequest.Committed || ans.LSN != 7 {
+					t.Fatalf("commitOutbox(%s) ans = %+v, want Committed at LSN 7", tc.name, ans)
+				}
+				if builds != 2 || leader.commits != 2 {
+					t.Fatalf("commitOutbox(%s) builds = %d, commits = %d, want 2 and 2", tc.name, builds, leader.commits)
+				}
+				if len(leader.released) != 1 || leader.released[0] != ticket {
+					t.Fatalf("commitOutbox(%s) released = %v, want [%+v]", tc.name, leader.released, ticket)
+				}
+			})
+		})
+	}
+}
+
+func TestCommitOutboxReturnsLeaderUnavailableAtBuildCap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind commitrequest.Kind
+	}{
+		{"aborted", commitrequest.Aborted},
+		{"build_again", commitrequest.BuildAgain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
+				sh := n.global
+				answers := make([]commitrequest.Answer, maxOutboxBuilds+1)
+				for i := range answers {
+					answers[i] = commitrequest.Answer{Kind: tc.kind}
+				}
+				leader := &stubCommitLeader{answers: answers}
+				builds := 0
+				_, err := commitOutbox(
+					t.Context(),
+					n,
+					sh,
+					func() (shardcommit.Leader, error) { return leader, nil },
+					time.Time{},
+					func(*catalogView) (commitrequest.StreamOp, bool, error) {
+						builds++
+						return commitrequest.OutboxRetireDedup{}, true, nil
+					},
+				)
+				if dbErr, ok := errors.AsType[*dberr.Error](err); !ok || dbErr.Reason() != reasons.LeaderUnavailable {
+					t.Fatalf("commitOutbox(%s) err = %v, want LEADER_UNAVAILABLE", tc.name, err)
+				}
+				if builds != maxOutboxBuilds || leader.commits != maxOutboxBuilds {
+					t.Fatalf("commitOutbox(%s) builds = %d, commits = %d, want %d and %d", tc.name, builds, leader.commits, maxOutboxBuilds, maxOutboxBuilds)
+				}
+			})
+		})
+	}
+}

@@ -10,14 +10,9 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -229,101 +224,5 @@ func TestAChangeOfADefinitionWithNoNewRuleDoesNotConflict(t *testing.T) {
 	}
 	if !slices.Equal(ids, []int64{1, 2, 3}) {
 		t.Errorf("the rows of a are %v, want [1 2 3]", ids)
-	}
-}
-
-// The put of the definition of a table, a Stream, a Consumer, or a nominal
-// type is no write of the entry of the sync, and the put of another
-// definition or of a name is.
-func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
-	def := catalog.NewTable(9)
-	if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {
-		t.Fatal(err)
-	}
-	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
-		t.Fatal(err)
-	}
-	encode := func(d catalog.Descriptor) []byte {
-		v, err := catalog.EncodeDescriptor(d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return v
-	}
-	for _, c := range []struct {
-		name string
-		put  logentry.TablePut
-		def  bool
-	}{
-		{"the definition of a table", logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}, true},
-		{"the definition of a stream", logentry.TablePut{Key: catalog.DescriptorKey(10), Value: encode(catalog.NewStream(10))}, true},
-		{"the definition of a consumer", logentry.TablePut{Key: catalog.DescriptorKey(11), Value: encode(testConsumer(11, 10))}, true},
-		{"the definition of a nominal type", logentry.TablePut{Key: catalog.DescriptorKey(12), Value: encode(&catalog.NominalType{ID: 12, Base: types.Of(types.Int64)})}, true},
-		{"the definition of a namespace", logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: encode(&catalog.Namespace{ID: catalog.PublicID})}, false},
-		{"a name", logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}, false},
-	} {
-		if got, err := isDefinition(c.put); err != nil || got != c.def {
-			t.Errorf("%s: isDefinition = %v, %v, want %v", c.name, got, err, c.def)
-		}
-	}
-}
-
-// testConsumer returns the definition of the Consumer id of the Stream
-// stream with the default settings.
-func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
-	return &catalog.Consumer{
-		ID: id, Stream: stream, StreamSchema: "public", StreamName: "s", Start: catalog.StartLatest{},
-		DeliveryPolicy: catalog.DeliveryPolicy{
-			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
-		},
-		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
-	}
-}
-
-// The definitions that an entry puts not paused are those of the Consumers
-// and the Queues whose definitions are not paused, and of each Schedule,
-// whose PAUSE SCHEDULE holds no delivery: not one that is paused, not the
-// definition of another object, and not another key.
-func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
-	put := func(d catalog.Descriptor) logentry.Mutation {
-		value, err := catalog.EncodeDescriptor(d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return logentry.TablePut{Key: catalog.DescriptorKey(d.Object().ID), Value: value}
-	}
-	stream := testStream()
-	stream.ID = 1
-	consumer := func(id catalog.ObjectID, paused bool) *catalog.Consumer {
-		c := consumerDef()
-		c.ID, c.Stream, c.StreamSchema, c.StreamName = id, stream.ID, catalog.PublicName, "jobs"
-		if paused {
-			c.PausedAt = opt.Some[ids.EpochMicros](1)
-		}
-		return &c
-	}
-	queue := func(id catalog.ObjectID, paused bool) *catalog.Queue {
-		q := testQueueDef()
-		q.ID = id
-		if paused {
-			q.PausedAt = opt.Some[ids.EpochMicros](1)
-		}
-		return &q
-	}
-	schedule := pausedScheduleDef()
-	schedule.ID = 7
-	got, schedules, err := unpausedDeliveries([]logentry.Mutation{
-		put(stream), put(consumer(2, false)), put(consumer(3, true)), put(queue(4, false)), put(queue(5, true)), put(&schedule),
-		logentry.TablePut{Key: catalog.IDCounterKey(), Value: []byte{1}},
-		logentry.TableDelete{Key: catalog.DescriptorKey(6)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []ids.ObjectID{2, 4, 7}; !slices.Equal(got, want) || !schedules {
-		t.Fatalf("unpausedDeliveries = %v, a schedule %v, want %v and a schedule", got, schedules, want)
-	}
-	if _, schedules, err := unpausedDeliveries([]logentry.Mutation{put(stream), put(queue(4, false))}); err != nil || schedules {
-		t.Fatalf("unpausedDeliveries with no schedule says a schedule: %v, %v", schedules, err)
 	}
 }

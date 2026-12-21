@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -107,7 +108,7 @@ func corruptedRewrite(t *testing.T) ([]int, []statemachine.ColumnarPart) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n.columnar.sealRows = 64
+		n.columnar.SetSealRows(64)
 		p, err := n.Lead(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -177,11 +178,11 @@ func TestTheSmallThresholdsShortenThePassOfTheSteps(t *testing.T) {
 		testport.SetSmallThresholds(small)
 		c := openColNode(t)
 		testport.SetSmallThresholds(false)
-		want := columnarPassInterval
+		want := colbuild.PassInterval
 		if small {
-			want = smallPassInterval
+			want = colbuild.SmallPassInterval
 		}
-		if got := c.n.columnar.passInterval; got != want {
+		if got := c.n.columnar.PassIntervalDuration(); got != want {
 			t.Errorf("with the small thresholds %v the time between two passes is %s, want %s", small, got, want)
 		}
 	}
@@ -230,7 +231,7 @@ func TestAnInstallDuringACheckpointLetsGoOfItsOldFile(t *testing.T) {
 		gate.Store(&prefix)
 		workers := testworkers.Start(1, func(int) error { return c.n.checkpoint() })
 		<-entered
-		_, did, err := c.n.columnarWork(t.Context(), sh)
+		_, did, err := c.n.columnar.Work(t.Context(), sh.id)
 		if err != nil || !did {
 			t.Fatalf("the step during the checkpoint = %t, %v, want a rewrite", did, err)
 		}
@@ -294,7 +295,7 @@ func TestACheckpointWaitsForAFlushThatLetsGoOfAFile(t *testing.T) {
 			}
 			return err == nil
 		}
-		if _, did, err := c.n.columnarWork(t.Context(), sh); err != nil || !did {
+		if _, did, err := c.n.columnar.Work(t.Context(), sh.id); err != nil || !did {
 			t.Fatalf("the step = %t, %v, want a rewrite", did, err)
 		}
 		if !exists() || !sh.machine.Unflushed() {

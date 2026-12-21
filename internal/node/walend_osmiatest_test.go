@@ -24,7 +24,7 @@ func stopBackground(t *testing.T, n *Node) {
 			t.Fatalf("the journal of shard %q stopped with %v, want %v", sh.id, err, context.Canceled)
 		}
 	}
-	if err := errors.Join(closeTask("checkpoint by time", n.checkpointTask), n.closeColumnar()); err != nil {
+	if err := errors.Join(closeTask("checkpoint by time", n.checkpointTask), n.columnar.Close()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -46,7 +46,7 @@ func closeStopped(t *testing.T, n *Node) {
 			t.Errorf("close shard %q state machine: %v", sh.id, err)
 		}
 	}
-	if err := n.ref.close(); err != nil {
+	if err := n.ref.Close(); err != nil {
 		t.Errorf("close the projection of the SHARED tables: %v", err)
 	}
 	if err := n.pool.Close(); err != nil {

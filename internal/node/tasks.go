@@ -31,7 +31,8 @@ import (
 //   - Each Consumer with workers has a dispatcher (Autonomous), which runs
 //     one request of deliveries each, as consumers.go says.
 //   - The steps of the Columnar Store (Maintenance) seal or rewrite the
-//     .cpart files of one table of one shard each, as columnar.go says.
+//     .cpart files of one table of one shard each, as
+//     internal/node/internal/colbuild does.
 //   - The delivery of the outboxes of EMIT ASYNC INTO (Autonomous) sends one
 //     group of events each, and their upkeep (Maintenance) retires the
 //     records of one ack or sweeps one shard each, as package outbox says.

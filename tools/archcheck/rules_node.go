@@ -4,6 +4,10 @@ var nodeComponents = map[string]Component{
 	"node": {
 		MayUse: []string{
 			"delivery",
+			"node/internal/catsync",
+			"node/internal/colbuild",
+			"node/internal/refkv",
+			"node/internal/shardcommit",
 			"outbox",
 			"queryprocessor",
 			"queryprocessor/access",
@@ -35,6 +39,54 @@ var nodeComponents = map[string]Component{
 			"queryprocessor/sql/bind",
 			"queryprocessor/sql/exec",
 			"queryprocessor/sql/syntax",
+			"queryprocessor/types",
+		},
+	},
+	"node/internal/shardcommit": {
+		MayUse: []string{
+			"commitrequest",
+			"format/logentry",
+		},
+	},
+	"node/internal/catsync": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace/streamkey",
+			"format/keyspace/tablekey",
+			"format/logentry",
+			"node/internal/shardcommit",
+			"queryprocessor",
+			"queryprocessor/catalog",
+			"storage/statemachine",
+		},
+		MayTestUse: []string{
+			"queryprocessor/types",
+		},
+	},
+	"node/internal/refkv": {
+		MayUse: []string{
+			"adjudicator",
+			"commitrequest",
+			"format/colpart",
+			"format/keyspace",
+			"format/keyspace/tablekey",
+			"format/logentry",
+			"queryprocessor",
+			"queryprocessor/catalog",
+			"storage/kv",
+		},
+	},
+	"node/internal/colbuild": {
+		MayUse: []string{
+			"format/colpart",
+			"queryprocessor/access/colproj",
+			"queryprocessor/catalog",
+			"storage/columnar",
+			"storage/kv",
+			"storage/statemachine",
+		},
+		MayTestUse: []string{
+			"queryprocessor/access",
 			"queryprocessor/types",
 		},
 	},

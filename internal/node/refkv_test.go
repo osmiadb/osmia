@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -35,12 +36,12 @@ import (
 // and of the data of the SHARED tables, the bytes of that data, and the LSN
 // and the catalog version of the state. It reads the state while no entry
 // is applied.
-func globalProjection(n *Node) (map[string]string, refRoot, error) {
+func globalProjection(n *Node) (map[string]string, refkv.Root, error) {
 	n.global.applyMu.Lock()
 	defer n.global.applyMu.Unlock()
 	v, err := n.global.machine.Views().View()
 	if err != nil {
-		return nil, refRoot{}, err
+		return nil, refkv.Root{}, err
 	}
 	defer func() { _ = v.Close() }()
 	want := map[string]string{}
@@ -51,13 +52,13 @@ func globalProjection(n *Node) (map[string]string, refRoot, error) {
 	for _, k := range keys.Kinds() {
 		if k.Catalog() {
 			if err := v.Scan(k.Tag(), k.End(), put); err != nil {
-				return nil, refRoot{}, err
+				return nil, refkv.Root{}, err
 			}
 		}
 	}
 	var total int64
 	err = catalog.Scan(v.Scan).SharedTables(func(id catalog.ObjectID) error {
-		for _, span := range sharedSpans(id) {
+		for _, span := range refkv.SharedSpans(id) {
 			err := v.Scan(span.Start, span.End, func(key, value []byte) error {
 				total += int64(len(key) + len(value))
 				return put(key, value)
@@ -68,7 +69,7 @@ func globalProjection(n *Node) (map[string]string, refRoot, error) {
 		}
 		return nil
 	})
-	return want, refRoot{published: v.LSN(), catalog: v.CatalogVersion(), bytes: total}, err
+	return want, refkv.Root{Published: v.LSN(), Catalog: v.CatalogVersion(), Bytes: total}, err
 }
 
 // refMatchesGlobal checks that the projection of n holds the catalog and
@@ -82,7 +83,7 @@ func refMatchesGlobal(n *Node) error {
 	n.global.applyMu.Lock()
 	defer n.global.applyMu.Unlock()
 	got := map[string]string{}
-	err = n.ref.store.Scan([]byte{0}, nil, func(key, value []byte) error {
+	err = n.ref.Scan([]byte{0}, nil, func(key, value []byte) error {
 		got[string(key)] = string(value)
 		return nil
 	})
@@ -92,9 +93,9 @@ func refMatchesGlobal(n *Node) error {
 	if !maps.Equal(got, want) {
 		return fmt.Errorf("the projection holds %d keys, and the Global Shard %d keys of the catalog and of the SHARED tables", len(got), len(want))
 	}
-	have := n.ref.root
-	if have.published != root.published || have.catalog != root.catalog || have.bytes != root.bytes {
-		return fmt.Errorf("the projection is at LSN %d, catalog %d, with %d bytes, want LSN %d, catalog %d, with %d bytes", have.published, have.catalog, have.bytes, root.published, root.catalog, root.bytes)
+	have := n.ref.Root()
+	if have.Published != root.Published || have.Catalog != root.Catalog || have.Bytes != root.Bytes {
+		return fmt.Errorf("the projection is at LSN %d, catalog %d, with %d bytes, want LSN %d, catalog %d, with %d bytes", have.Published, have.Catalog, have.Bytes, root.Published, root.Catalog, root.Bytes)
 	}
 	return nil
 }
@@ -131,63 +132,6 @@ func mustRun(t *testing.T, p *queryprocessor.Processor, tn tenant.Key, sql ...st
 	}
 }
 
-// The projection holds the catalog and the SHARED tables of the Global
-// Shard, and their bytes, after each entry. An entry that writes only a
-// GLOBAL table moves its LSN, and writes no key of it and no entry of its
-// history.
-func TestRefKVProjectsTheSharedTablesOfTheGlobalShard(t *testing.T) {
-	n, p := openTestNode(t, clock.Real{})
-	mustRun(t, p, tenant.Key{},
-		"CREATE TABLE plans (id INT64, name STRING, lim INT64, PRIMARY KEY (id), INDEX (lim)) SHARED",
-		"CREATE TABLE internal (id INT64, v STRING, PRIMARY KEY (id))")
-	check := func(step string) {
-		t.Helper()
-		if err := refMatchesGlobal(n); err != nil {
-			t.Fatalf("after %s: %v", step, err)
-		}
-	}
-	check("the DDL")
-
-	// The first write catches the catalog of the Global Shard up, which
-	// changes the projection.
-	mustRun(t, p, tenant.Key{}, "INSERT INTO internal (id, v) VALUES (0, '')")
-	check("the catch-up of the catalog")
-	lastRef := refRootOf(n).lastRef
-	history := n.ref.history.Size()
-	mustRun(t, p, tenant.Key{}, "INSERT INTO internal (id, v) VALUES (1, 'a'), (2, 'b')")
-	check("a write of a GLOBAL table")
-	if got := refRootOf(n).lastRef; got != lastRef {
-		t.Fatalf("a write of a GLOBAL table changed the projection at LSN %d, want the last change at LSN %d", got, lastRef)
-	}
-	if got := n.ref.history.Size(); got != history {
-		t.Fatalf("a write of a GLOBAL table added %d bytes to the history of the projection, want 0", got-history)
-	}
-
-	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, lim) VALUES (1, 'free', 10), (2, 'pro', 100), (3, 'team', 1000)")
-	check("an INSERT of SHARED rows")
-	if got := refRootOf(n).lastRef; got != refRootOf(n).published {
-		t.Fatalf("an INSERT of SHARED rows changed the projection last at LSN %d, want its LSN %d", got, refRootOf(n).published)
-	}
-	if n.ref.history.Size() <= history {
-		t.Fatal("an INSERT of SHARED rows added nothing to the history of the projection")
-	}
-	if _, root, _ := globalProjection(n); root.bytes == 0 {
-		t.Fatal("the SHARED rows have no bytes")
-	}
-	mustRun(t, p, tenant.Key{}, "UPDATE plans SET name = 'f', lim = 11 WHERE id = 1")
-	check("an UPDATE of a SHARED row")
-	mustRun(t, p, tenant.Key{}, "DELETE FROM plans WHERE id = 2")
-	check("a DELETE of a SHARED row")
-	mustRun(t, p, tenant.Key{}, "TRUNCATE TABLE plans")
-	check("a TRUNCATE of a SHARED table")
-	if refRootOf(n).bytes != 0 {
-		t.Fatalf("the SHARED tables hold %d bytes after the TRUNCATE, want 0", refRootOf(n).bytes)
-	}
-	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, lim) VALUES (4, 'x', 1)")
-	mustRun(t, p, tenant.Key{}, "DROP TABLE plans")
-	check("a DROP of a SHARED table")
-}
-
 // A node opens on its projection when the root of the projection names the
 // state of the Global Shard, and rebuilds it from the Global Shard when the
 // root names another state.
@@ -199,7 +143,7 @@ func TestRefKVRebuildsWhenItsRootDoesNotNameTheStateOfTheGlobalShard(t *testing.
 	// The last entries change no key of the projection, so only the
 	// checkpoint writes their LSN to its root.
 	mustRun(t, p, tenant.Key{}, "INSERT INTO internal (id) VALUES (1)", "INSERT INTO internal (id) VALUES (2)")
-	if refRootOf(n).lastRef == refRootOf(n).published {
+	if n.ref.Root().LastRef == n.ref.Root().Published {
 		t.Fatal("the last entry changed the projection")
 	}
 	if err := n.Close(context.Background(), true); err != nil {
@@ -215,7 +159,7 @@ func TestRefKVRebuildsWhenItsRootDoesNotNameTheStateOfTheGlobalShard(t *testing.
 		return n
 	}
 	n = reopen("the open after a checkpoint")
-	if written, _ := n.ref.store.Batches(); written != 0 {
+	if written, _ := n.ref.Batches(); written != 0 {
 		t.Fatalf("the open on a projection whose root names the state of the Global Shard wrote %d batches, want 0", written)
 	}
 	if err := n.Close(context.Background(), true); err != nil {
@@ -228,7 +172,7 @@ func TestRefKVRebuildsWhenItsRootDoesNotNameTheStateOfTheGlobalShard(t *testing.
 	}
 	var b kv.Batch
 	b.Set(append(tablekey.TableRowGroupSpan(1<<40).Start, 'x'), []byte("stale"))
-	b.SetApplied(refRoot{published: 1 << 40}.encode())
+	b.SetApplied(refkv.Root{Published: 1 << 40}.Encode())
 	if err := errors.Join(store.Write(&b), store.Flush(), store.Close()); err != nil {
 		t.Fatalf("write a root of another state: %v", err)
 	}
@@ -246,9 +190,9 @@ func TestSharedDataSizeLimit(t *testing.T) {
 	n, p := openRefNode(t, dir, 0)
 	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, name STRING, PRIMARY KEY (id), INDEX (name)) SHARED")
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name) VALUES (1, 'aaaa')")
-	row := refRootOf(n).bytes
+	row := n.ref.Root().Bytes
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name) VALUES (2, 'aaab')")
-	if got := refRootOf(n).bytes; got != 2*row {
+	if got := n.ref.Root().Bytes; got != 2*row {
 		t.Fatalf("two rows of one size hold %d bytes, want %d", got, 2*row)
 	}
 	if err := n.Close(context.Background(), true); err != nil {
@@ -329,11 +273,11 @@ func TestSharedDataSizeCountsTheChunksOfBitmapIndexes(t *testing.T) {
 	}
 	n, p := openRefNode(t, dir, 0)
 	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, name STRING, note STRING, PRIMARY KEY (id), INDEX (name)) SHARED")
-	empty := refRootOf(n).bytes
+	empty := n.ref.Root().Bytes
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, note) VALUES (1, 'aaaa', '')")
-	row := refRootOf(n).bytes - empty
+	row := n.ref.Root().Bytes - empty
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, note) VALUES (2, 'aaaa', '')", "INSERT INTO plans (id, name, note) VALUES (3, 'zzzz', '')")
-	base := refRootOf(n).bytes
+	base := n.ref.Root().Bytes
 	closeNode(n)
 
 	const insert = "INSERT INTO plans (id, name, note) VALUES (4, 'yyyy', '')"
@@ -345,7 +289,7 @@ func TestSharedDataSizeCountsTheChunksOfBitmapIndexes(t *testing.T) {
 	if err := run(p, insert); err != nil {
 		t.Fatalf("an INSERT with a new chunk up to the limit: %v", err)
 	}
-	full := refRootOf(n).bytes
+	full := n.ref.Root().Bytes
 	if full != base+row {
 		t.Fatalf("the data of the SHARED tables holds %d bytes, want %d", full, base+row)
 	}
@@ -356,7 +300,7 @@ func TestSharedDataSizeCountsTheChunksOfBitmapIndexes(t *testing.T) {
 	if err := run(p, "UPDATE plans SET name = 'aaaa', note = 'xx' WHERE id = 3"); err != nil {
 		t.Fatalf("an UPDATE that makes a row larger and deletes a chunk at the limit: %v", err)
 	}
-	if got := refRootOf(n).bytes; got >= full {
+	if got := n.ref.Root().Bytes; got >= full {
 		t.Fatalf("the data of the SHARED tables holds %d bytes after the UPDATE that deletes a chunk, want less than %d", got, full)
 	}
 	closeNode(n)
@@ -584,44 +528,8 @@ func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 	}
 }
 
-// refRootOf returns the root that the projection of n published.
-func refRootOf(n *Node) refRoot {
-	n.ref.mu.Lock()
-	defer n.ref.mu.Unlock()
-	return n.ref.root
-}
-
 // A commit of a run alone on a Tenant Shard whose reads of SHARED tables
 // conflict aborts, and ends the run, so the next commit of the shard runs.
-func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
-	n, p := openTestNode(t, clock.Real{})
-	ta, _, shardA, _ := distinctShardTenants(t, p)
-	mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
-	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (1)")
-	sh := n.byID[ids.ShardID(shardA)]
-	a := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
-	alone, err := a.Alone(t.Context())
-	if err != nil {
-		t.Fatalf("Alone: %v", err)
-	}
-	n.ref.history.ResetFloor(n.ref.publishedLSN() + 1)
-	key := []byte("node test key")
-	ans, err := alone.Commit(t.Context(), commitrequest.Request{
-		Tenant:             refTenantOf(ta),
-		Snapshot:           alone.LSN(),
-		Writes:             []commitrequest.Range{commitrequest.Point(key)},
-		Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
-		BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-		SharedSnapshot:     n.ref.publishedLSN(),
-		SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}},
-	})
-	n.ref.history.ResetFloor(n.ref.publishedLSN())
-	if err != nil || ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.BeforeFloor || !ans.SharedConflict {
-		t.Fatalf("the commit of the run alone = %+v, %v, want an abort before the floor of the SHARED tables", ans, err)
-	}
-	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (2)")
-}
-
 // A commit of a run alone that reads SHARED tables catches the projection
 // up with the Global Shard at its commit, and waits for it without the token
 // of serial: a commit of the shard runs during the wait. A write of the
@@ -675,7 +583,7 @@ func testRunAloneCatchesUp(t *testing.T, local bool) {
 	// The run pins its snapshot of the projection. The first write of plans
 	// above took what a write of plans takes once, so the next write of
 	// plans is the next entry of the Global Shard.
-	sharedSnapshot := n.ref.publishedLSN()
+	sharedSnapshot := n.ref.PublishedLSN()
 	// Then the Global Shard commits a write of plans, which the projection
 	// does not hold yet, and then a commit of the shard commits.
 	global := n.global.adj.Swap(adjudicator.Start(adjudicator.Config{
@@ -779,7 +687,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerSource(sh)),
 		})
 		live := sh.adj.Swap(ended)
-		snapshot, sharedSnapshot := sh.log.CommittedLSN(), n.ref.publishedLSN()
+		snapshot, sharedSnapshot := sh.log.CommittedLSN(), n.ref.PublishedLSN()
 		// The Global Shard seems to have appended an entry that the
 		// projection does not hold, so the commit waits for the projection.
 		global := n.global.adj.Swap(adjudicator.Start(adjudicator.Config{

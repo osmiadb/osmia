@@ -488,6 +488,8 @@ func (n *Node) outboxMetrics() (metrics.Outbox, error) {
 	return out, nil
 }
 
+var errStop = errors.New("stop the scan")
+
 // outboxPending returns the events that the state v of a shard holds for
 // delivery: their number and their size from the counts of the shard, and
 // the time from the commit of the oldest of them to now, from the first

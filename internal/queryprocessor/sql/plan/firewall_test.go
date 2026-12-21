@@ -326,7 +326,7 @@ func TestCorrelatedInSingleOuterSlot(t *testing.T) {
 		t.Fatalf("range IN Correlated[0] = (%+v, %t), want SeekSlots=[0]", rangeSpec, ok)
 	}
 
-	// Bitmap PKPred path (extractInLeaf in scan_bitmap.go).
+	// Bitmap PKPred path (extractInLeaf in scan_bitmap_lower.go).
 	bmTbl := catalog.NewTable(1)
 	if _, err := bmTbl.AddColumn("id", types.Of(types.Int64)); err != nil {
 		t.Fatal(err)
@@ -352,7 +352,7 @@ func TestCorrelatedInSingleOuterSlot(t *testing.T) {
 		t.Fatalf("bitmap PK IN Correlated[0] = (%+v, %t), want SeekSlots=[0]", bmSpec, ok)
 	}
 
-	// Bitmap UniquePred path (InForm -> orUnique in scan_bitmap.go).
+	// Bitmap UniquePred path (InForm -> orUnique in scan_bitmap_lower.go).
 	selUQ := buildTestPlan(t, bmTbl, "SELECT (SELECT u.v FROM t AS u WHERE u.k IN (t.id) AND u.v = 1) FROM t", false).(*Select)
 	uqSpec, ok := selUQ.Root.(*Project).Correlated[0].Get()
 	if !ok || !slices.Equal(uqSpec.SeekSlots, []int{0}) {

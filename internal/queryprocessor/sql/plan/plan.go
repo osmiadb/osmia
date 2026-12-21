@@ -22,10 +22,15 @@
 //   - from.go: the items of FROM, their joins, and WHERE. source dispatches
 //     each kind of FROM source at compile time via bind.SourceHandlers and
 //     bind.MatchSource.
-//   - scan.go: the scan of a table, and the choice of its range.
-//     scan_keys.go derives the ranges of a primary key or a UNIQUE key,
-//     scan_bitmap.go the bitmap predicate of one table and its reads, and
-//     scan_link.go the hops of a cross-link predicate or ORDER BY.
+//   - scan.go: the scan of a table and its read/range types.
+//     scan_select.go chooses the access path across key ranges and bitmap
+//     plans, scan_keys.go derives the ranges of a primary key or a UNIQUE
+//     key, scan_bitmap_lower.go lowers expressions to bitmap predicates,
+//     scan_bitmap_fold.go folds composite key prefixes and merges sibling
+//     ranges, scan_bitmap_query.go inspects bitmap predicates, scan_link.go
+//     plans cross-link predicates and cross-link ORDER BY hops,
+//     scan_order.go owns the canonical key-order and pagination eligibility
+//     contract, and scan_reads.go attaches deduplicated EXPLAIN/OCC reads.
 //   - cover.go: the columns that a scan gives.
 //   - stream.go: the scan of a Stream, and the choice of its index and
 //     range.

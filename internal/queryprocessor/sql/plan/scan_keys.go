@@ -71,38 +71,6 @@ var flipped = map[syntax.BinaryOp]syntax.BinaryOp{
 // flipped, but '=', give the upper end.
 var lowerOps = map[syntax.BinaryOp]bool{syntax.OpGt: false, syntax.OpGe: true}
 
-// matchesPKPrefix checks whether order matches a uniform-direction prefix of
-// def's primary key (all PK columns when exactLen is true, 1..len(PK) columns
-// when exactLen is false).
-func matchesPKPrefix(order []bind.SortKey, def *catalog.Table, at Place, exactLen bool) (pkDesc bool, ok bool) {
-	if len(order) == 0 || len(def.PrimaryKey.Columns) == 0 {
-		return false, false
-	}
-	if exactLen {
-		if len(order) != len(def.PrimaryKey.Columns) {
-			return false, false
-		}
-	} else if len(order) > len(def.PrimaryKey.Columns) {
-		return false, false
-	}
-	for i, k := range order {
-		pkPos, found := def.ColumnIndex(def.PrimaryKey.Columns[i])
-		if !found {
-			return false, false
-		}
-		pos, valid := directColPos(k.Value, &bind.Table{Def: def}, at)
-		if !valid || pos != pkPos {
-			return false, false
-		}
-		if i == 0 {
-			pkDesc = k.Desc
-		} else if k.Desc != pkDesc {
-			return false, false
-		}
-	}
-	return pkDesc, true
-}
-
 func allSingleEq(c conditions, k keyDef) bool {
 	for _, kc := range k.columns {
 		col := c.byColumn[kc.pos]
@@ -111,45 +79,6 @@ func allSingleEq(c conditions, k keyDef) bool {
 		}
 	}
 	return true
-}
-
-// matchesRemainingPK checks whether rest matches the primary key columns of
-// def (excluding the columns at the positions prefix) in definition order
-// with a uniform sort direction. When exactLen is true, rest must cover every
-// remaining primary key column.
-func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, prefix []catalog.ColPos, at Place, exactLen bool) (pkDesc bool, ok bool) {
-	rem := make([]catalog.ColPos, 0, len(def.PrimaryKey.Columns))
-	for _, id := range def.PrimaryKey.Columns {
-		pos, found := def.ColumnIndex(id)
-		if !found || slices.Contains(prefix, pos) {
-			continue
-		}
-		rem = append(rem, pos)
-	}
-	if exactLen {
-		if len(rest) != len(rem) {
-			return false, false
-		}
-	} else {
-		if len(rest) == 0 || len(rest) > len(rem) {
-			return false, false
-		}
-	}
-	for i, k := range rest {
-		pos, valid := directColPos(k.Value, &bind.Table{Def: def}, at)
-		if !valid || pos != rem[i] {
-			return false, false
-		}
-		if i == 0 {
-			pkDesc = k.Desc
-		} else if k.Desc != pkDesc {
-			return false, false
-		}
-		if def.Columns[pos].Type.Nullable() && k.NullsFirst != pkDesc {
-			return false, false
-		}
-	}
-	return pkDesc, true
 }
 
 // conditions holds the top-level AND conditions that narrow a primary key or

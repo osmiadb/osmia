@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -228,7 +227,7 @@ var pagedRootHandlers = NodeHandlers[pagedRootArgs, struct{}]{
 	},
 	Scan: func(a pagedRootArgs, n *Scan) struct{} {
 		a.page.Scan = n
-		a.page.KeyOrder = keyOrderMatch(a.order, a.rows, true)
+		a.page.KeyOrder = matchScanOrder(a.order, a.rows, orderPaginated)
 		_, a.page.OneCol = a.page.Scan.keyOrder()
 		return struct{}{}
 	},
@@ -246,87 +245,6 @@ var pagedRootHandlers = NodeHandlers[pagedRootArgs, struct{}]{
 	Unnest:      func(a pagedRootArgs, n *Unnest) struct{} { return badPagedNode(a, n) },
 	WithScan:    func(a pagedRootArgs, n *WithScan) struct{} { return badPagedNode(a, n) },
 	Other:       badPagedNode,
-}
-
-// inKeyOrder reports whether the scan under the node rows gives its rows in
-// the order of order: in the order of its key, or in its reverse, in which
-// it then reads (Scan.Reverse).
-func inKeyOrder(order []bind.SortKey, rows Node) bool {
-	switch keyOrderMatch(order, rows, false) {
-	case ForwardKeyOrder:
-		return true
-	case ReverseKeyOrder:
-		orderedScan(rows, false).Reverse = true
-		return true
-	case NoKeyOrder:
-	}
-	return false
-}
-
-// orderedScan returns the scan whose order gives the order of the rows of
-// the node rows, or nil when no scan does.
-func orderedScan(rows Node, paginated bool) *Scan {
-	if f, ok := rows.(*Filter); ok {
-		rows = f.Input
-	}
-	if !paginated {
-		if j, ok := rows.(*Join); ok {
-			rows = j.Items[0].Input
-		}
-	}
-	s, _ := rows.(*Scan)
-	return s
-}
-
-// keyOrderMatch classifies whether the scan under rows produces rows in
-// ForwardKeyOrder, ReverseKeyOrder, or NoKeyOrder relative to order.
-func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
-	s := orderedScan(rows, paginated)
-	if s == nil {
-		return NoKeyOrder
-	}
-	if s.Bitmap != nil {
-		if s.Bitmap.KeyOrdered {
-			if paginated && s.Bitmap.OrderByKey && s.Bitmap.OrderPKDesc {
-				return ReverseKeyOrder
-			}
-			return ForwardKeyOrder
-		}
-		return NoKeyOrder
-	}
-	cols, one := s.keyOrder()
-	matches := func(reverse bool) bool {
-		next := 0
-		for _, k := range order {
-			pos, ok := directColPos(k.Value, &s.Table, Place{})
-			if !ok {
-				return false
-			}
-			if int(pos) < len(one) && one[pos] {
-				continue
-			}
-			for next < len(cols) && one[cols[next].pos] {
-				next++
-			}
-			if next == len(cols) {
-				return false
-			}
-			c := cols[next]
-			wantDesc := reverse
-			if pos != c.pos || k.Desc != wantDesc || (k.NullsFirst != wantDesc && s.Table.Def.Columns[pos].Type.Nullable()) {
-				return false
-			}
-			next++
-		}
-		return true
-	}
-	if matches(false) {
-		return ForwardKeyOrder
-	}
-	if matches(true) {
-		return ReverseKeyOrder
-	}
-	return NoKeyOrder
 }
 
 // A table that is not SHARED can have a columnar projection of its sealed
@@ -645,57 +563,6 @@ func outerCorrelationSlots(s *Scan) []int {
 		walk(s.Bitmap.Where)
 	}
 	return slots
-}
-
-// primaryKeyOrder returns the keys of the columns of the primary key of the
-// table of the scan s that keys do not hold as columns, in ascending order.
-// A scan of one tenant needs no key of the tenant column.
-func primaryKeyOrder(s *Scan, keys []bind.SortKey) []bind.SortKey {
-	def := s.Table.Def
-	var out []bind.SortKey
-	for _, id := range def.PrimaryKey.Columns {
-		if def.HasTenant() && id == def.TenantColumn && !s.Table.EveryTenant() {
-			continue
-		}
-		pos, _ := def.ColumnIndex(id)
-		slot := s.at.Offset + int(pos)
-		if slices.ContainsFunc(keys, func(k bind.SortKey) bool {
-			ks, ok := k.Value.LocalSlot()
-			return ok && ks == slot
-		}) {
-			continue
-		}
-		col := def.Columns[pos]
-		out = append(out, bind.SortKey{Value: bind.ColumnAt(slot, s.at.Item, col.Name, col.Type)})
-	}
-	return out
-}
-
-// uniqueOrder reports whether the keys give the rows of the scan s an order
-// with no ties: they hold, as columns, each column of the primary key of
-// its table, or of a UNIQUE constraint whose columns do not allow NULL. A
-// scan of one tenant needs no key of the tenant column.
-func uniqueOrder(s *Scan, keys []bind.SortKey) bool {
-	def := s.Table.Def
-	sorted := make([]bool, len(def.Columns))
-	for _, k := range keys {
-		if slot, ok := k.Value.LocalSlot(); ok && slot < len(sorted) {
-			sorted[slot] = true
-		}
-	}
-	covers := func(cols []catalog.ColumnID) bool {
-		for _, id := range cols {
-			if def.HasTenant() && id == def.TenantColumn && !s.Table.EveryTenant() {
-				continue
-			}
-			pos, ok := def.ColumnIndex(id)
-			if !ok || !sorted[pos] || def.Columns[pos].Type.Nullable() {
-				return false
-			}
-		}
-		return true
-	}
-	return covers(def.PrimaryKey.Columns) || slices.ContainsFunc(def.Uniques, func(u catalog.Unique) bool { return covers(u.Columns) })
 }
 
 // use is an expression that a node above a scan evaluates on its rows: in

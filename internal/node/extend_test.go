@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -256,7 +257,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 			emitEvents(t, n, def.ID, *def, tn, 1)
 			sh := shardOf(n, tn)
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: q.ID, Limits: adjudicatorLimits(q.Limits()),
+				Stream: q.ID, Limits: consumerupkeep.AdjudicatorLimits(q.Limits()),
 				Event: logentry.StreamEvent{EventID: [16]byte{0x0a, 15: byte(i)}, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: logentry.NewEventBytes(eventPayload(t, q.Schema, tn, nil))},
 			}}})
 		}
@@ -298,7 +299,7 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 			t.Helper()
 			id := [16]byte{0x09, 14: byte(sch.Kind), 15: b}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: q.ID, Limits: adjudicatorLimits(q.Limits()),
+				Stream: q.ID, Limits: consumerupkeep.AdjudicatorLimits(q.Limits()),
 				Event:    logentry.StreamEvent{EventID: id, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, HasName: name != "", Name: logentry.NewEventText(name), Payload: logentry.NewEventBytes(eventPayload(t, q.Schema, tn, []byte{b}))},
 				Schedule: sch,
 			}}})

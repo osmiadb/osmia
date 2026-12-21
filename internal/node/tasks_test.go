@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -132,16 +133,15 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 		emitEvents(t, n, def.ID, *def, "", 1)
 		entered, release := make(chan struct{}), make(chan struct{})
 		held := false
-		hook := func(_ *shardUnit, ans commitrequest.Answer) {
+		n.consumerUpkeep.SetAfterDeliverHook(func(_ ids.ShardID, ans commitrequest.Answer) {
 			if len(ans.Deliveries) == 0 || held {
 				return
 			}
 			held = true
 			close(entered)
 			<-release
-		}
-		n.hooks.afterConsumerDeliver.Store(&hook)
-		t.Cleanup(func() { n.hooks.afterConsumerDeliver.Store(nil) })
+		})
+		t.Cleanup(func() { n.consumerUpkeep.SetAfterDeliverHook(nil) })
 		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -189,9 +189,11 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
 		name string
-		// pass is the pass, and move the move of the clock past the work.
-		pass func(n *Node) *shardPass
-		move time.Duration
+		// wake wakes the pass, taskName returns its executor name, and move
+		// moves the clock past the work.
+		wake     func(n *Node)
+		taskName func(n *Node) string
+		move     time.Duration
 		// work makes the work on the Global Shard. It returns what the test runs
 		// after the step of the pass on the Global Shard, and whether the pass did
 		// the work.
@@ -200,9 +202,10 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 		{
 			// The delivery comes after the step, so the time of the next
 			// transition of the Global Shard does not have its deadline.
-			name: "the expiry of a delivery",
-			pass: func(n *Node) *shardPass { return &n.transitions },
-			move: 2 * time.Second,
+			name:     "the expiry of a delivery",
+			wake:     func(n *Node) { n.streamUpkeep.WakeTransitions() },
+			taskName: func(n *Node) string { return n.streamUpkeep.TransitionsName() },
+			move:     2 * time.Second,
 			work: func(t *testing.T, n *Node) (func(), func() bool) {
 				def := testStream()
 				def.ID = createStream(t, n, "jobs", *def)
@@ -220,9 +223,8 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 				n, ex := steppedNode(t, clk)
 				after, done := c.work(t, n)
 				ex.RunUntilQuiet()
-				p := c.pass(n)
-				p.wake()
-				stepTo(t, ex, p)
+				c.wake(n)
+				stepTo(t, ex, c.taskName(n))
 				after()
 				if done() {
 					t.Fatalf("the work is done before the clock passed it")
@@ -232,7 +234,7 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 				}
 				ex.RunUntilQuiet()
 				if !done() {
-					t.Errorf("the clock passed the work while the %s ran, and the work is not done", p.name)
+					t.Errorf("the clock passed the work while the %s ran, and the work is not done", c.taskName(n))
 				}
 			})
 		})

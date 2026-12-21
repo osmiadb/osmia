@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -196,11 +197,11 @@ func (v *catalogView) targetLimits(id ids.ObjectID, kind outboxkey.OutboxTargetK
 	switch d := d.(type) {
 	case *catalog.Stream:
 		if kind == outboxkey.OutboxTargetStream {
-			return adjudicatorLimits(d.Limits()), true, nil
+			return consumerupkeep.AdjudicatorLimits(d.Limits()), true, nil
 		}
 	case *catalog.Queue:
 		if kind == outboxkey.OutboxTargetQueue {
-			return adjudicatorLimits(d.Limits()), true, nil
+			return consumerupkeep.AdjudicatorLimits(d.Limits()), true, nil
 		}
 	}
 	return commitrequest.StreamLimits{}, false, nil

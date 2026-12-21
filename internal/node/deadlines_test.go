@@ -6,18 +6,15 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator"
-	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 // stateReadClock is a clock that counts the reads of the clock by
@@ -46,7 +43,7 @@ func settleOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id 
 		Stream: stream, Consumer: ids.ObjectID(id), Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 		Action: action, Delay: delayOf(delay), LatestMicros: testLatestTimestampMicros,
 	}
-	if _, err := n.consumerCommit(t.Context(), sh, op); err != nil {
+	if _, err := n.consumerUpkeep.CommitOf(t.Context(), sh.id, op, keyspace.NoTenant()); err != nil {
 		t.Fatal(err)
 	}
 	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
@@ -82,140 +79,9 @@ func TestAnIdleNodeSweepsOnceAMinute(t *testing.T) {
 	})
 }
 
-// deadlineCase sets up a deadline of one kind on the node n, which runs on
-// the executor ex and the clock clk, and returns its time, and a function
-// that reports whether the transition of the deadline ran.
-type deadlineCase func(t *testing.T, n *Node, ex *background.Executor, clk *clock.Virtual) (time.Time, func() bool)
-
-// deadlineDelay is the time from the commit that leaves a deadline to the
-// deadline: well within sweepInterval, so that only the deadline wakes the
-// pass in time.
-const deadlineDelay = 7 * time.Second
-
-// deadlineCases holds a case of each kind of deadline that a commit leaves.
-var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
-	adjudicator.DeadlineScheduled: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		def := testStream()
-		def.ID = createStream(t, n, "s", *def)
-		at := clk.Now().Add(deadlineDelay)
-		emitScheduled(t, n, def.ID, *def, "", 1, at)
-		return at, func() bool { return visibleCount(t, n.global, def.ID) == 1 }
-	},
-	adjudicator.DeadlineMaxAge: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		def := testStream()
-		def.MaxAge = opt.Some(ids.DurationMicrosOf(deadlineDelay))
-		def.ID = createStream(t, n, "s", *def)
-		at := clk.Now().Add(deadlineDelay)
-		emitEvents(t, n, def.ID, *def, "", 1)
-		return at, func() bool { return visibleCount(t, n.global, def.ID) == 0 }
-	},
-	adjudicator.DeadlineAckWait: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		stream, id := deliveryConsumer(t, n, ids.DurationMicrosOf(deadlineDelay), 1, 1)
-		at := clk.Now().Add(deadlineDelay)
-		deliverOne(t, n, stream, id)
-		return at, func() bool { return deadLetters(t, n, id) == 1 }
-	},
-	adjudicator.DeadlineRedelivery: func(t *testing.T, n *Node, ex *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		stream, id := deliveryConsumer(t, n, ids.DurationMicrosOf(time.Hour), 5, 1)
-		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(w.Close)
-		if err := w.AddCredits(1); err != nil {
-			t.Fatal(err)
-		}
-		boundedQuiet(t, ex)
-		d, err := w.Next(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		at := clk.Now().Add(deadlineDelay)
-		settleOn(t, n, n.global, stream, id, d.Receipt, commitrequest.SettleNak, deadlineDelay)
-		if err := w.AddCredits(1); err != nil {
-			t.Fatal(err)
-		}
-		return at, func() bool {
-			got, _ := queued(n, w)
-			return got == 1
-		}
-	},
-	adjudicator.DeadlineDLQAge: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		def := testStream()
-		def.ID = createStream(t, n, "jobs", *def)
-		c := consumerDef()
-		c.AckWait, c.DeadLetterMaxAge = ids.DurationMicrosOf(time.Hour), opt.Some(ids.DurationMicrosOf(deadlineDelay))
-		id := uint64(createConsumer(t, n, "w", def, "jobs", c))
-		emitEvents(t, n, def.ID, *def, "", 1)
-		d := deliverOn(t, n, n.global, def.ID, id, 1)
-		at := clk.Now().Add(deadlineDelay)
-		settleOn(t, n, n.global, def.ID, id, d[0].Receipt, commitrequest.SettleTerm, 0)
-		if got := deadLetters(t, n, id); got != 1 {
-			t.Fatalf("after the TERM, the DLQ has %d events, want 1", got)
-		}
-		return at, func() bool { return deadLetters(t, n, id) == 0 }
-	},
-	adjudicator.DeadlineScheduleFire: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		s := pausedScheduleDef()
-		s.Cron, s.PausedAt, s.Anchor = "* * * * *", opt.None[ids.EpochMicros](), catalog.StampAt(ids.EpochMicrosOf(clk.Now()))
-		id := createSchedule(t, n, "tick", s)
-		at := clk.Now().Truncate(time.Minute).Add(time.Minute)
-		return at, func() bool {
-			st := readState(t, n.global, func(v *statemachine.View) (streamkey.ScheduleState, error) { return readScheduleState(v, id) })
-			return st.HasLastScheduled && st.LastScheduledMicros == ids.EpochMicros(at.UnixMicro())
-		}
-	},
-}
-
 // testLatestTimestampMicros is the last instant of TIMESTAMP in microseconds
 // since the Unix epoch: 9999-12-31 23:59:59.999999 UTC.
 const testLatestTimestampMicros ids.EpochMicros = 253402300799999999
-
-// visibleCount returns the number of the visible events of the stream id
-// on sh, after sh applied every committed entry.
-func visibleCount(t *testing.T, sh *shardUnit, id catalog.ObjectID) uint64 {
-	t.Helper()
-	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
-	return readStream(t, sh, id).stats.VisibleCount
-}
-
-// The pass of the transitions runs at the time of each kind of deadline
-// that a commit leaves, and not before it, with no other wake: the last
-// pass before the deadline started more than sweepInterval before it would
-// be due. Each kind of adjudicator.DeadlineKinds has a case, so a new kind
-// without one fails.
-func TestThePassRunsAtEachKindOfDeadline(t *testing.T) {
-	for _, kind := range adjudicator.DeadlineKinds() {
-		t.Run(kind.String(), func(t *testing.T) {
-			setup, ok := deadlineCases[kind]
-			if !ok {
-				t.Fatalf("the kind of deadline %s has no case", kind)
-			}
-			synctest.Test(t, func(t *testing.T) {
-				clk := clock.NewVirtual(fixedClock{t0.Add(13 * time.Second)})
-				n, ex := steppedNode(t, clk)
-				boundedQuiet(t, ex)
-				at, ran := setup(t, n, ex, clk)
-				boundedQuiet(t, ex)
-				if d := at.Add(-time.Microsecond).Sub(clk.Now()); d > 0 {
-					advance(t, clk, d)
-				}
-				boundedQuiet(t, ex)
-				if ran() {
-					t.Fatalf("the transition of the deadline at %s ran before it", at)
-				}
-				if n.transitions.after(sweepInterval).Before(at.Add(time.Microsecond)) {
-					t.Fatalf("the last pass started at %s, so the sweep comes before the deadline at %s", n.transitions.started, at)
-				}
-				advance(t, clk, time.Microsecond)
-				boundedQuiet(t, ex)
-				if !ran() {
-					t.Errorf("the transition of the deadline at %s did not run at it", at)
-				}
-			})
-		})
-	}
-}
 
 // The end of a term of a Data Shard detaches only the workers that read
 // the shard: the workers of its tenants and of every tenant. A worker of a

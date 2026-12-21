@@ -46,7 +46,7 @@ func TestThePassLeavesTheDueEventsWhileTheFaultHoldsThePromotions(t *testing.T) 
 			t.Errorf("after the EMIT of a client to another stream, the stream later has %d visible and %d scheduled events, want 0 and 1", st.VisibleCount, st.ScheduledCount)
 		}
 		testport.SetFault(testport.Clock, "promotion_hold", false)
-		n.transitions.wake()
+		n.streamUpkeep.WakeTransitions()
 		boundedQuiet(t, ex)
 		if st := readStream(t, sh, later.ID).stats; st.VisibleCount != 1 || st.ScheduledCount != 0 {
 			t.Errorf("after the fault, the stream later has %d visible and %d scheduled events, want 1 and 0", st.VisibleCount, st.ScheduledCount)

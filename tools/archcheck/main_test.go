@@ -1138,13 +1138,20 @@ func TestEffectiveExternalMayUseAndNodeEnvelope(t *testing.T) {
 		t.Errorf("carved node/internal/diskmon violations = %q, want none", got)
 	}
 
-	// Negative: shrinking node's MayUse without removing the envelope entries fails.
+	// Negative: shrinking node's effective external MayUse without removing the envelope entries fails.
 	shrunk := defaultRules
 	shrunk.Components = maps.Clone(defaultRules.Components)
 	nodeComp := shrunk.Components["node"]
 	removed := slices.Clone(nodeComp.MayUse[len(nodeComp.MayUse)-2:])
-	nodeComp.MayUse = slices.Clone(nodeComp.MayUse[:len(nodeComp.MayUse)-2])
-	shrunk.Components["node"] = nodeComp
+	for name, comp := range shrunk.Components {
+		if root(name) != "node" {
+			continue
+		}
+		comp.MayUse = slices.DeleteFunc(slices.Clone(comp.MayUse), func(m string) bool {
+			return slices.Contains(removed, m)
+		})
+		shrunk.Components[name] = comp
+	}
 	var wantStale []string
 	for _, target := range nodeExternalEnvelope {
 		if slices.Contains(removed, target) {

@@ -229,7 +229,7 @@ func TestAnInstallDuringACheckpointLetsGoOfItsOldFile(t *testing.T) {
 
 		prefix := filepath.Join(ShardDir("data", sh.id), "kv") + string(filepath.Separator)
 		gate.Store(&prefix)
-		workers := testworkers.Start(1, func(int) error { return c.n.checkpoint() })
+		workers := testworkers.Start(1, func(int) error { return c.n.checkpointer.Checkpoint() })
 		<-entered
 		_, did, err := c.n.columnar.Work(t.Context(), sh.id)
 		if err != nil || !did {
@@ -312,7 +312,7 @@ func TestACheckpointWaitsForAFlushThatLetsGoOfAFile(t *testing.T) {
 		<-entered
 		var returned atomic.Bool
 		workers := testworkers.Start(1, func(int) error {
-			err := c.n.checkpoint()
+			err := c.n.checkpointer.Checkpoint()
 			returned.Store(true)
 			return err
 		})

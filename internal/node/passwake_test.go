@@ -14,6 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -68,8 +70,12 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 		c.Start = catalog.StartEarliest{}
 		id := createConsumer(t, n, "w", def, "jobs", c)
 		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (consumerkey.ConsumerShardMeta, error) {
-			m, _, err := consumerMeta(v, id)
-			return m, err
+			m, err := consumerupkeep.ConsumerMeta(v, id)
+			if err != nil {
+				return consumerkey.ConsumerShardMeta{}, err
+			}
+			val, _ := m.Get()
+			return val, nil
 		})
 		if !meta.BackfillDone {
 			t.Errorf("the state of the Consumer on the shard is %+v, want the backfill done", meta)
@@ -93,8 +99,8 @@ func TestASeekWakesItsBackfill(t *testing.T) {
 		}})
 		n.o.Executor.RunUntilQuiet()
 		seeking := readState(t, sh, func(v *statemachine.View) (bool, error) {
-			_, _, found, err := firstKey(v, consumerkey.ConsumerSeekSpan(id))
-			return found, err
+			key, err := streamupkeep.FirstKey(v, consumerkey.ConsumerSeekSpan(id))
+			return key.IsSome(), err
 		})
 		if seeking {
 			t.Error("the SEEK still goes on: no pass backfilled the rest of its events")
@@ -162,7 +168,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		var eid [16]byte
 		eid[0] = 0x03
 		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: logentry.NewEventBytes([]byte("held"))}},
+			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: logentry.NewEventBytes([]byte("held"))}},
 		}})
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
 			t.Fatalf("the commit of the held entry = %+v, %v, want committed at LSN %d", ans, err, held)
@@ -214,12 +220,14 @@ func TestAMoveToTheDLQThatStopsWakesThePass(t *testing.T) {
 		if small*size > limit {
 			t.Fatalf("%d events of %d bytes do not fit the limit %d", small, size, limit)
 		}
-		for range small / 5 {
-			var ops []commitrequest.StreamOp
-			for range 5 {
+		for rem := small; rem > 0; {
+			batch := min(rem, 100)
+			ops := make([]commitrequest.StreamOp, 0, batch)
+			for range batch {
 				ops = append(ops, insert(900))
 			}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: ops})
+			rem -= batch
 		}
 		overhead := insert(0).(commitrequest.ConsumerInsertDLQ).Event.Size()
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{

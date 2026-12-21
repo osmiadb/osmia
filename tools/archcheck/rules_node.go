@@ -5,9 +5,13 @@ var nodeComponents = map[string]Component{
 		MayUse: []string{
 			"delivery",
 			"node/internal/catsync",
+			"node/internal/checkpointer",
 			"node/internal/colbuild",
+			"node/internal/consumerupkeep",
+			"node/internal/nodemetrics",
 			"node/internal/refkv",
 			"node/internal/shardcommit",
+			"node/internal/streamupkeep",
 			"outbox",
 			"queryprocessor",
 			"queryprocessor/access",
@@ -27,15 +31,15 @@ var nodeComponents = map[string]Component{
 			"format/colpart",
 			"format/keyspace",
 			"format/keyspace/bitmap",
-			"format/keyspace/consumerkey",
 			"format/keyspace/outboxkey",
-			"format/keyspace/streamkey",
 			"format/keyspace/tablekey",
 			"format/logentry",
 			"format/shardmap",
 			"queryprocessor/types/tenant",
 		},
 		MayTestUse: []string{
+			"format/keyspace/consumerkey",
+			"format/keyspace/streamkey",
 			"queryprocessor/sql/bind",
 			"queryprocessor/sql/exec",
 			"queryprocessor/sql/syntax",
@@ -63,6 +67,17 @@ var nodeComponents = map[string]Component{
 			"queryprocessor/types",
 		},
 	},
+	"node/internal/checkpointer": {
+		MayUse: []string{
+			"format/logentry",
+			"storage/statemachine",
+		},
+		MayTestUse: []string{
+			"storage/columnar",
+			"storage/kv",
+			"storage/stream",
+		},
+	},
 	"node/internal/refkv": {
 		MayUse: []string{
 			"adjudicator",
@@ -88,6 +103,58 @@ var nodeComponents = map[string]Component{
 		MayTestUse: []string{
 			"queryprocessor/access",
 			"queryprocessor/types",
+		},
+	},
+	"node/internal/streamupkeep": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace",
+			"format/keyspace/streamkey",
+			"format/logentry",
+			"node/internal/shardcommit",
+			"outbox",
+			"queryprocessor/catalog",
+			"storage/statemachine",
+			"storage/stream",
+		},
+		MayTestUse: []string{
+			"storage/columnar",
+			"storage/kv",
+		},
+	},
+	"node/internal/consumerupkeep": {
+		MayUse: []string{
+			"adjudicator",
+			"commitrequest",
+			"format/keyspace",
+			"format/keyspace/consumerkey",
+			"format/keyspace/streamkey",
+			"format/logentry",
+			"format/shardmap",
+			"node/internal/shardcommit",
+			"node/internal/streamupkeep",
+			"queryprocessor/catalog",
+			"storage/statemachine",
+		},
+		MayTestUse: []string{
+			"storage/columnar",
+			"storage/kv",
+			"storage/stream",
+		},
+	},
+	"node/internal/nodemetrics": {
+		MayUse: []string{
+			"adjudicator",
+			"format/keyspace/consumerkey",
+			"format/keyspace/outboxkey",
+			"format/logentry",
+			"node/internal/streamupkeep",
+			"queryprocessor",
+			"queryprocessor/access",
+			"queryprocessor/catalog",
+			"queryprocessor/types/tenant",
+			"storage/kv",
+			"storage/statemachine",
 		},
 	},
 	"delivery": {

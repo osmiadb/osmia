@@ -103,8 +103,8 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	defer releaseCol()
 	// A checkpoint flushes the State Machine without the lock of the apply,
 	// so the install waits for it.
-	a.n.checkpointTurn <- struct{}{}
-	defer func() { <-a.n.checkpointTurn }()
+	releaseCP := a.n.checkpointer.Acquire()
+	defer releaseCP()
 	sh.applyMu.Lock()
 	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
 		sh.saved = lsn
@@ -151,10 +151,8 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subsc
 			}
 		}
 	}
-	sh.nextTransition.Store(noTransition)
-	sh.noted.Store(noTransition)
-	sh.consumers.reset()
-	n.streamDefs.reset()
+	n.streamUpkeep.ResetShard(sh.id)
+	n.consumerUpkeep.ResetShard(sh.id)
 	n.outbox.Reset(sh.id)
 	n.outbox.WakeShard(sh.id)
 	if sh.proc != nil {

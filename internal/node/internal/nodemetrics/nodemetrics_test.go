@@ -1,0 +1,90 @@
+package nodemetrics
+
+import (
+	"maps"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/metrics"
+)
+
+func TestAggregatorPrunesDroppedAndClonesOutboxMap(t *testing.T) {
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg := NewAggregator(reg)
+	s1 := agg.ForShard("shard_1")
+	s2 := agg.ForShard("shard_2")
+	s1.TxHistorySize(1024)
+	s2.TxHistorySize(4096)
+	s1.InProgress("batch", 2)
+	s2.InProgress("batch", 3)
+	s1.IdempotencyRecords(10, 100)
+	s2.IdempotencyRecords(5, 50)
+	s1.StreamEmitted(ids.ObjectID(1), 4)
+	s1.StreamEmitted(ids.ObjectID(2), 7)
+	s1.StreamEmitted(ids.ObjectID(5), 11)
+	s1.StreamEmitted(ids.ObjectID(10), 9)
+	s1.ConsumerCounted(ids.ObjectID(1), adjudicator.ConsumerCounts{Delivered: 2})
+	s1.ConsumerCounted(ids.ObjectID(2), adjudicator.ConsumerCounts{Delivered: 3})
+	s1.ConsumerCounted(ids.ObjectID(5), adjudicator.ConsumerCounts{Delivered: 13})
+	s1.ConsumerCounted(ids.ObjectID(10), adjudicator.ConsumerCounts{Delivered: 5})
+	s1.OutboxDelivered(2)
+	s1.OutboxDiscarded("target_dropped", 3)
+
+	// Prune objects <= 5 except ID 2 (including boundary id == highest = 5);
+	// ID 10 is above highest and must remain.
+	agg.forgetDroppedStreams([]ids.ObjectID{2}, 5)
+	if agg.emittedInto(1) != 0 || agg.emittedInto(2) != 7 || agg.emittedInto(5) != 0 || agg.emittedInto(10) != 9 || agg.emittedLen() != 2 {
+		t.Fatalf("emitted after prune: 1=%d 2=%d 5=%d 10=%d len=%d", agg.emittedInto(1), agg.emittedInto(2), agg.emittedInto(5), agg.emittedInto(10), agg.emittedLen())
+	}
+	agg.forgetDroppedConsumers([]deliveryTarget{{id: 2}}, 5)
+	if agg.counted(1).Delivered != 0 || agg.counted(2).Delivered != 3 || agg.counted(5).Delivered != 0 || agg.counted(10).Delivered != 5 || agg.consumerCountLen() != 2 {
+		t.Fatalf("counted after prune: 1=%d 2=%d 5=%d 10=%d len=%d", agg.counted(1).Delivered, agg.counted(2).Delivered, agg.counted(5).Delivered, agg.counted(10).Delivered, agg.consumerCountLen())
+	}
+
+	deliv, disc := agg.outboxOf("shard_1")
+	if deliv != 2 || disc["target_dropped"] != 3 {
+		t.Fatalf("outboxOf = (%d, %v), want (2, target_dropped:3)", deliv, disc)
+	}
+	disc["target_dropped"] = 999
+	_, disc2 := agg.outboxOf("shard_1")
+	if disc2["target_dropped"] != 3 {
+		t.Fatalf("mutating returned map mutated aggregator state: %v", disc2)
+	}
+}
+
+// The counters of the outbox of each shard add up what its entries
+// delivered and discarded, by the cause of the discard.
+func TestTheOutboxCountersAddUpTheEntriesOfEachShard(t *testing.T) {
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg := NewAggregator(reg)
+	one, two := agg.ForShard("shard_1"), agg.ForShard("global")
+	one.OutboxDelivered(2)
+	one.OutboxDelivered(3)
+	one.OutboxDiscarded("target_dropped", 4)
+	one.OutboxDiscarded("manual_drop", 1)
+	one.OutboxDiscarded("target_dropped", 1)
+	two.OutboxDelivered(7)
+	if d, x := agg.outboxOf("shard_1"); d != 5 || !maps.Equal(x, map[string]uint64{"target_dropped": 5, "manual_drop": 1}) {
+		t.Errorf("the counters of shard_1 = %d delivered, %v discarded, want 5 and target_dropped 5, manual_drop 1", d, x)
+	}
+	if d, x := agg.outboxOf("global"); d != 7 || len(x) != 0 {
+		t.Errorf("the counters of global = %d delivered, %v discarded, want 7 and none", d, x)
+	}
+	if d, x := agg.outboxOf("shard_2"); d != 0 || len(x) != 0 {
+		t.Errorf("the counters of shard_2, which recorded nothing, = %d delivered, %v discarded, want none", d, x)
+	}
+}
+
+func TestForShardNilWhenMetricsDisabled(t *testing.T) {
+	agg := NewAggregator(nil)
+	if agg.ForShard("global") != nil {
+		t.Fatal("ForShard returned non-nil sink when Registry is nil")
+	}
+}

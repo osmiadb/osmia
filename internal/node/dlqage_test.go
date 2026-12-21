@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -59,7 +60,7 @@ func TestTheSecondDeadLetterDeadlineThatPassesDuringThePassRuns(t *testing.T) {
 				}
 				advance(t, clk, 450*time.Millisecond)
 				ex.RunUntilQuiet()
-				n.wakeTransitions(sh)
+				n.streamUpkeep.WakeIfDue(sh.id)
 				ex.RunUntilQuiet()
 				if got := deadLettersOn(t, sh, ids.ObjectID(id)); got != 0 {
 					t.Errorf("the second event passed its dead_letter_max_age during the pass, and the DLQ has %d events, want none", got)
@@ -77,7 +78,7 @@ func emitFor(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 	for i, tenant := range tenants {
 		var eid [16]byte
 		eid[0], eid[15] = 0x04, byte(i)
-		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{
+		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{
 			EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: logentry.NewEventBytes([]byte("dead")),
 		}})
 	}

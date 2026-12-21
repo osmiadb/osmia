@@ -11,13 +11,11 @@ import (
 
 // faultHooks holds test-only hooks in osmiatest builds.
 type faultHooks struct {
-	afterApply           atomic.Pointer[func(logentry.LSN)]
-	beforeApply          atomic.Pointer[func(*shardUnit, logentry.LSN)]
-	beforeDetachInvalid  atomic.Pointer[func(*shardUnit, logentry.LSN)]
-	beforeTerm           atomic.Pointer[func(*shardUnit)]
-	beforeOutboxDrop     atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
-	beforeConsumerCommit atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
-	afterConsumerDeliver atomic.Pointer[func(*shardUnit, commitrequest.Answer)]
+	afterApply          atomic.Pointer[func(logentry.LSN)]
+	beforeApply         atomic.Pointer[func(*shardUnit, logentry.LSN)]
+	beforeDetachInvalid atomic.Pointer[func(*shardUnit, logentry.LSN)]
+	beforeTerm          atomic.Pointer[func(*shardUnit)]
+	beforeOutboxDrop    atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
 }
 
 func (h *faultHooks) onAfterApply(lsn logentry.LSN) {
@@ -44,18 +42,8 @@ func (h *faultHooks) onBeforeTerm(sh *shardUnit) {
 	}
 }
 
-func (h *faultHooks) onAfterConsumerDeliver(sh *shardUnit, ans commitrequest.Answer) {
-	if fn := h.afterConsumerDeliver.Load(); fn != nil {
-		(*fn)(sh, ans)
-	}
-}
-
 func (h *faultHooks) outboxDropHook(sh *shardUnit) func(*commitrequest.Request) {
 	return requestHook(&h.beforeOutboxDrop, sh)
-}
-
-func (h *faultHooks) consumerCommitHook(sh *shardUnit) func(*commitrequest.Request) {
-	return requestHook(&h.beforeConsumerCommit, sh)
 }
 
 // requestHook returns the BeforeCommit of a shardcommit.Committer on the shard

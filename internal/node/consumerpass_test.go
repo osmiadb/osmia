@@ -13,8 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
@@ -42,13 +42,13 @@ func TestADeadlineThatPassesAfterTheReadOfAStepExpiresInThePass(t *testing.T) {
 		ex.RunUntilQuiet()
 		advance(t, clk, time.Second)
 		hooked.afterRead(func() { advance(t, clk, 600*time.Millisecond) })
-		n.transitions.wake()
-		stepTo(t, ex, &n.transitions)
+		n.streamUpkeep.WakeTransitions()
+		stepTo(t, ex, "stream transitions")
 		if hooked.armed() || deadLetters(t, n, id) != 0 {
 			t.Fatalf("after the step on the Global Shard, the hook is armed: %t, and the DLQ has %d events, want the clock moved after the read and no event", hooked.armed(), deadLetters(t, n, id))
 		}
 		ex.RunUntilQuiet()
-		n.wakeTransitions(n.global)
+		n.streamUpkeep.WakeIfDue(n.global.id)
 		ex.RunUntilQuiet()
 		if got := deadLetters(t, n, id); got != 1 {
 			t.Errorf("the deadline passed after the read of the step on the Global Shard, and the DLQ has %d events, want 1", got)
@@ -90,8 +90,8 @@ func TestTwoDeadlinesOfAConsumerThatPassDuringThePassBothExpire(t *testing.T) {
 				ex.RunUntilQuiet()
 				advance(t, clk, 500*time.Millisecond)
 				hooked.afterRead(func() { advance(t, clk, c.afterRead) })
-				n.transitions.wake()
-				stepTo(t, ex, &n.transitions)
+				n.streamUpkeep.WakeTransitions()
+				stepTo(t, ex, "stream transitions")
 				if hooked.armed() {
 					t.Fatal("the step on the Global Shard did not read the state of the Consumer")
 				}
@@ -101,13 +101,13 @@ func TestTwoDeadlinesOfAConsumerThatPassDuringThePassBothExpire(t *testing.T) {
 						t.Fatalf("before the second move of the clock, the DLQ has %d events, want 1: the pass did not expire the first delivery at T0+1.2s", got)
 					}
 				} else {
-					stepTo(t, ex, &n.transitions)
+					stepTo(t, ex, "stream transitions")
 				}
 				if c.later > 0 {
 					advance(t, clk, c.later)
 				}
 				ex.RunUntilQuiet()
-				n.wakeTransitions(n.global)
+				n.streamUpkeep.WakeIfDue(n.global.id)
 				ex.RunUntilQuiet()
 				if got := deadLetters(t, n, id); got != 2 {
 					t.Errorf("both deadlines passed during the pass, and the DLQ has %d events, want 2", got)
@@ -115,101 +115,6 @@ func TestTwoDeadlinesOfAConsumerThatPassDuringThePassBothExpire(t *testing.T) {
 			})
 		})
 	}
-}
-
-// The pass ends, and runs the work of each Consumer once, when work stays
-// due after the pass ran it, when a Consumer leaves the catalog during the
-// pass, and when many Consumers share a shard. A pass over the 9 Data
-// Shards with no work takes 9 steps, and one more step for each request.
-func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
-	t.Run("a redelivery that waits for credit", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			clk, hooked := hookedClock()
-			n, ex := steppedNode(t, hooked)
-			def := consumerDef()
-			stream, id := deliveryConsumer(t, n, def.AckWait, def.MaxDeliver, 1)
-			deliverOne(t, n, stream, id)
-			advance(t, clk, time.Duration(def.AckWait)*time.Microsecond)
-			boundedQuiet(t, ex)
-			advance(t, clk, time.Duration(def.RetryDelayMax)*time.Microsecond)
-			boundedQuiet(t, ex)
-			v, err := n.global.machine.Views().View()
-			if err != nil {
-				t.Fatal(err)
-			}
-			at, waiting, err := waitDue(v, ids.ObjectID(id))
-			_ = v.Close()
-			if err != nil || !waiting || at > ids.EpochMicros(clk.Now().UnixMicro()) {
-				t.Fatalf("the earliest waiting event of the Consumer is due at %d, %v, %v, want a redelivery that is due", at, waiting, err)
-			}
-			n.transitions.wake()
-			if got := boundedQuiet(t, ex); got != len(n.dataShards) {
-				t.Errorf("a pass with a due redelivery took %d steps, want %d: no request, the Consumer can deliver", got, len(n.dataShards))
-			}
-		})
-	})
-	t.Run("a Consumer that leaves the catalog during the pass", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			clk, hooked := hookedClock()
-			n, ex := steppedNode(t, hooked)
-			stream, id := deliveryConsumer(t, n, 1_500_000, 1, 1)
-			deliverOne(t, n, stream, id)
-			ex.RunUntilQuiet()
-			advance(t, clk, time.Second)
-			n.transitions.wake()
-			stepTo(t, ex, &n.transitions)
-			def := catalog.NewStream(stream)
-			commitMetaCatalog(t, n, []logentry.Mutation{
-				logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "w")},
-				logentry.TableDelete{Key: catalog.DescriptorKey(catalog.ObjectID(id))},
-				logentry.TablePut{Key: catalog.DescriptorKey(stream), Value: mustEncode(catalog.EncodeDescriptor(def))},
-			})
-			if err := n.syncer.SyncAllTo(t.Context(), n.meta.catalogVersion()); err != nil {
-				t.Fatal(err)
-			}
-			advance(t, clk, 600*time.Millisecond)
-			boundedQuiet(t, ex)
-			n.transitions.wake()
-			if got := boundedQuiet(t, ex); got != len(n.dataShards) {
-				t.Errorf("a pass after the drop of the Consumer took %d steps, want %d: no work", got, len(n.dataShards))
-			}
-			if got := n.global.nextTransition.Load(); got != noTransition {
-				t.Errorf("after the drop of the Consumer, the next transition of the Global Shard is %d, want none", got)
-			}
-		})
-	})
-	t.Run("many Consumers on one shard", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			clk, hooked := hookedClock()
-			n, ex := steppedNode(t, hooked)
-			const consumers = 20
-			def := testStream()
-			def.ID = createStream(t, n, "jobs", *def)
-			var consumerIDs []uint64
-			for i := range consumers {
-				c := consumerDef()
-				c.AckWait, c.MaxDeliver = ids.DurationMicros(1_000_000+i*50_000), 1
-				consumerIDs = append(consumerIDs, uint64(createConsumer(t, n, "w"+string(rune('a'+i)), def, "jobs", c)))
-			}
-			emitEvents(t, n, def.ID, *def, "", 1)
-			for _, id := range consumerIDs {
-				deliverOne(t, n, def.ID, id)
-			}
-			ex.RunUntilQuiet()
-			advance(t, clk, time.Second)
-			hooked.afterRead(func() { advance(t, clk, 2*time.Second) })
-			boundedQuiet(t, ex)
-			for _, id := range consumerIDs {
-				if got := deadLetters(t, n, id); got != 1 {
-					t.Errorf("the DLQ of the Consumer %d has %d events, want 1", id, got)
-				}
-			}
-			n.transitions.wake()
-			if got := boundedQuiet(t, ex); got != len(n.dataShards) {
-				t.Errorf("a pass after the expiries took %d steps, want %d: no work runs twice", got, len(n.dataShards))
-			}
-		})
-	})
 }
 
 // hookClock is a clock that a hook moves right after a read of the state of
@@ -283,15 +188,15 @@ func steppedNode(t *testing.T, clk clock.Clock) (*Node, *background.Executor) {
 }
 
 // stepTo runs the steps of ex, in the order in which their tasks became
-// able to run, until it ran a step of the pass p.
-func stepTo(t *testing.T, ex *background.Executor, p *shardPass) {
+// able to run, until it ran a step of the task with the given name.
+func stepTo(t *testing.T, ex *background.Executor, taskName string) {
 	t.Helper()
 	for {
 		ran, ok := ex.Step()
 		if !ok {
-			t.Fatalf("the executor ran no step of the %s", p.name)
+			t.Fatalf("the executor ran no step of the %s", taskName)
 		}
-		if ran == p.name {
+		if ran == taskName {
 			return
 		}
 	}
@@ -362,7 +267,7 @@ func deliverOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id
 	t.Helper()
 	var out []commitrequest.Delivery
 	for len(out) < count {
-		ans, err := n.consumerCommit(t.Context(), sh, commitrequest.ConsumerDeliver{Stream: stream, Consumer: ids.ObjectID(id), Max: 1})
+		ans, err := n.consumerUpkeep.CommitOf(t.Context(), sh.id, commitrequest.ConsumerDeliver{Stream: stream, Consumer: ids.ObjectID(id), Max: 1}, keyspace.NoTenant())
 		if err != nil || len(ans.Deliveries) > 1 || len(ans.Deliveries) == 0 && !ans.More {
 			t.Fatalf("the request of deliveries = %+v, %v, want one event", ans, err)
 		}
@@ -390,8 +295,11 @@ func deadLettersOn(t *testing.T, sh *shardUnit, id ids.ObjectID) uint64 {
 	t.Helper()
 	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
 	meta := readState(t, sh, func(v *statemachine.View) (consumerkey.ConsumerShardMeta, error) {
-		m, _, err := consumerMeta(v, id)
-		return m, err
+		raw, found, err := v.Get(consumerkey.ConsumerShardMetaKey(id))
+		if err != nil || !found {
+			return consumerkey.ConsumerShardMeta{}, err
+		}
+		return consumerkey.DecodeConsumerShardMeta(raw)
 	})
 	return meta.ShardDLQCount
 }

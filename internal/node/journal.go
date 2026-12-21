@@ -4,13 +4,18 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/delivery"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // journalRun is the run of the Journal of a shard, a stage of the executor
@@ -199,4 +204,128 @@ func (l *stoppingLog) Checkpointed(lsn logentry.LSN) error {
 
 func (l *stoppingLog) Close() error {
 	return l.stopOnFatal(context.Background(), l.log.Close())
+}
+
+type shardApplier struct {
+	n  *Node
+	sh *shardUnit
+}
+
+func (a shardApplier) AppliedLSN() logentry.LSN {
+	a.sh.applyMu.Lock()
+	defer a.sh.applyMu.Unlock()
+	return a.sh.machine.AppliedLSN()
+}
+
+func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
+	sh := a.sh
+	n := a.n
+	var schedules bool
+	if sh.id == shardmap.MetaID {
+		e, err := logentry.DecodeEntry(lsn, data)
+		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
+			var rerr error
+			schedules, rerr = n.syncer.RecordDelta(lsn, e.Mutations)
+			if rerr != nil {
+				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
+			}
+		}
+	}
+	n.hooks.onBeforeApply(sh, lsn)
+	pendingBefore := n.checkpointer.Pending()
+	sh.applyMu.Lock()
+	catalogBefore := sh.machine.CatalogVersion()
+	var err error
+	if sh == n.global {
+		err = n.ref.ApplyEntry(lsn, data, sh.machine.Apply)
+	} else {
+		err = sh.machine.Apply(lsn, data)
+	}
+	catalogChanged := sh.machine.CatalogVersion() != catalogBefore
+	sh.applyMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if sh.id == shardmap.MetaID && catalogChanged {
+		n.hooks.onBeforeDetachInvalid(sh, lsn)
+		if err := n.detachInvalidSubscriptions(sh); err != nil {
+			n.stopOnFailure(err)
+			return err
+		}
+	}
+	if schedules {
+		// The pass of the transitions catches the Global Shard up with the
+		// change of a Schedule, which Meta applied now.
+		n.streamUpkeep.WakeTransitions()
+	}
+	if catalogChanged && sh != n.meta {
+		if err := n.syncer.WakeUnpaused(sh.id, lsn, data); err != nil {
+			return fmt.Errorf("find the Consumers and the Queues that the entry at LSN %d on shard %q puts not paused: %w", lsn, sh.id, err)
+		}
+	}
+	n.hooks.onAfterApply(lsn)
+	if sh != n.meta {
+		n.columnar.Applied()
+	}
+	return n.checkpointer.AfterApply(pendingBefore)
+}
+
+type shardApplyGuard struct{ sh *shardUnit }
+
+func (g shardApplyGuard) Saved() logentry.LSN       { return g.sh.saved }
+func (g shardApplyGuard) SetSaved(lsn logentry.LSN) { g.sh.saved = lsn }
+func (g shardApplyGuard) Unlock()                   { g.sh.applyMu.Unlock() }
+
+// detachInvalidSubscriptions detaches active subscriptions whose name binding
+// no longer resolves to (kind, id) in Meta's committed catalog, closing the
+// Meta view before closing their dispatchers so no KV view is pinned across
+// dispatcher shutdown.
+func (n *Node) detachInvalidSubscriptions(sh *shardUnit) error {
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		return fmt.Errorf("open the catalog view of shard %q to detach invalid subscriptions: %w", sh.id, err)
+	}
+	gone, derr := n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+		return delivery.SubscriptionValid(v.Get, id, kind, schema, object)
+	})
+	cerr := v.Close()
+	return errors.Join(derr, cerr, delivery.CloseDispatchers(gone))
+}
+
+func (n *Node) applyCommitted() error {
+	for _, sh := range n.shards {
+		target := sh.log.CommittedLSN()
+		if sh.machine.AppliedLSN() >= target {
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		err := sh.log.Run(ctx, &untilApplied{applier: shardApplier{n: n, sh: sh}, target: target, done: cancel})
+		cancel()
+		if !errors.Is(err, context.Canceled) || sh.machine.AppliedLSN() < target {
+			return fmt.Errorf("pass the committed entries on shard %q up to LSN %d to the state machine before the checkpoint: %w", sh.id, target, err)
+		}
+	}
+	return nil
+}
+
+type untilApplied struct {
+	applier shardApplier
+	target  logentry.LSN
+	done    func()
+}
+
+func (u *untilApplied) AppliedLSN() logentry.LSN { return u.applier.AppliedLSN() }
+
+func (u *untilApplied) TakeSnapshot() (journal.Snapshot, error) { return u.applier.TakeSnapshot() }
+
+func (u *untilApplied) InstallSnapshot(snap journal.Snapshot) error {
+	return u.applier.InstallSnapshot(snap)
+}
+
+func (u *untilApplied) Apply(lsn logentry.LSN, data []byte) error {
+	err := u.applier.Apply(lsn, data)
+	if u.AppliedLSN() >= u.target {
+		u.done()
+	}
+	return err
 }

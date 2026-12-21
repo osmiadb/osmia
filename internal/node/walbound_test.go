@@ -208,15 +208,13 @@ func checkpointWith(t *testing.T, n *Node, key string) logentry.LSN {
 		n.hooks.beforeApply.Store(nil)
 	}()
 	lsn := appendWaiting(t, n, key)
-	if err := n.checkpoint(); err != nil {
+	if err := n.checkpointer.Checkpoint(); err != nil {
 		t.Fatalf("make a checkpoint: %v", err)
 	}
 	if n.global.saved >= lsn {
 		t.Fatalf("the checkpoint is at LSN %d, and holds the entry at LSN %d that waits for its apply", n.global.saved, lsn)
 	}
-	n.dueMu.Lock()
-	due := n.due
-	n.dueMu.Unlock()
+	due := n.checkpointer.Due()
 	if want := n.o.Clock.Now().Add(checkpointTime); !due.Equal(want) {
 		t.Errorf("after a checkpoint that leaves the committed entry at LSN %d, the next checkpoint is at %v, want %v: %s after this one", lsn, due, want, checkpointTime)
 	}

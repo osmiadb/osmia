@@ -54,10 +54,10 @@ var hubCeilings = map[hubKey]hubMetrics{
 		SyncFields: 8, AtomicFields: 2, ChanFields: 3, MapFields: 25, MutablePkgVars: 5, LocalChan: 6, GoStmts: 1,
 	},
 	{rel: "internal/node", tag: ""}: {
-		SyncFields: 10, AtomicFields: 7, ChanFields: 5, MapFields: 19, UnexpIfaceFlds: 1, MutablePkgVars: 2, LocalChan: 6,
+		SyncFields: 6, AtomicFields: 2, ChanFields: 4, MapFields: 4, UnexpIfaceFlds: 1, MutablePkgVars: 2, LocalChan: 5,
 	},
 	{rel: "internal/node", tag: "osmiatest"}: {
-		SyncFields: 10, AtomicFields: 14, ChanFields: 5, MapFields: 19, UnexpIfaceFlds: 1, MutablePkgVars: 2, LocalChan: 6,
+		SyncFields: 6, AtomicFields: 7, ChanFields: 4, MapFields: 4, UnexpIfaceFlds: 1, MutablePkgVars: 2, LocalChan: 5,
 	},
 	{rel: "internal/queryprocessor", tag: ""}: {
 		SyncFields: 11, AtomicFields: 9, ChanFields: 2, MapFields: 14, LocalChan: 2, GoStmts: 1,

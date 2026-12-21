@@ -29,7 +29,6 @@ var legacyFileLOC = map[string]int{
 	"internal/adjudicator/adjudicator.go":               1924,
 	"internal/adjudicator/streams.go":                   1600,
 	"internal/delivery/delivery.go":                     1204,
-	"internal/node/node.go":                             1533,
 	"internal/outbox/outbox.go":                         1572,
 	"internal/queryprocessor/access/bitmap_eval.go":     1434,
 	"internal/queryprocessor/access/bitmap_link.go":     1876,
@@ -68,7 +67,6 @@ var legacyFileLOC = map[string]int{
 // defaultMaxReceiverMethods.
 var legacyReceiverMethods = map[string]int{
 	"internal/adjudicator.streamDecider":         54,
-	"internal/node.Node":                         76,
 	"internal/queryprocessor.Processor":          91,
 	"internal/queryprocessor/sql/bind.binder":    265,
 	"internal/queryprocessor/sql/exec.run":       118,

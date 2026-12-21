@@ -307,7 +307,7 @@ func (q *queryRead) isSharedKey(key []byte) (bool, error) {
 var _ txn.Columnar = (*queryRead)(nil)
 
 // Columnar returns the columnar projection of the view of the query.
-func (q *queryRead) Columnar() (txn.Columnar, bool) { return q, true }
+func (q *queryRead) Columnar() (txn.Columnar, bool, error) { return q, true, nil }
 
 // ColumnarView returns the columnar projection of the view of the query,
 // which holds the rows of the tenant kt of the table tableID, and false

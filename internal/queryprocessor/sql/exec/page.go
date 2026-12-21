@@ -880,8 +880,8 @@ func (r *run) bitmapOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env
 		opts.ThenBy = append(opts.ThenBy, c)
 	}
 	opts.OrderSource, opts.RowSource = oc.Source, rowSource
-	if col, ok := r.tx.Columnar(); ok && !s.Table.Def.Shared && r.projected(col, s) {
-		opts.Columnar = col
+	if opts.Columnar, err = r.columnar(s, true, true); err != nil {
+		return opts, nil, scope, false, err
 	}
 	return opts, semis, scope, false, nil
 }

@@ -800,14 +800,15 @@ func (t *Tx) UseSchedule(id catalog.ObjectID, schema, object string, nameIdent d
 // writes of t hold no event, so the event is the one at the snapshot. It
 // fails at once when t failed before.
 func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
-	if err := t.CheckLive(); err != nil {
+	s, err := t.snaps.Live()
+	if err != nil {
 		return nil, err
 	}
 	id, _, _, err := streamkey.DecodeStreamEventPrefix(key)
 	if err != nil {
 		return nil, err
 	}
-	return t.snapshot.StreamEvent(logentry.StreamID(id), pos)
+	return s.StreamEvent(logentry.StreamID(id), pos)
 }
 
 // StreamEventAt returns the bytes of the event at the position pos of the
@@ -815,10 +816,11 @@ func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 // key, a key of the shard that names the tenant of the event, does not
 // choose the shard. It fails at once when t failed before.
 func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]byte, error) {
-	if err := t.CheckLive(); err != nil {
+	s, err := t.snaps.Live()
+	if err != nil {
 		return nil, err
 	}
-	return t.snapshot.StreamEvent(streamID, pos)
+	return s.StreamEvent(streamID, pos)
 }
 
 // Finish makes fn run when the Adjudicator has decided that t commits, with

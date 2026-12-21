@@ -56,7 +56,7 @@ type bitmapMemTxn struct {
 	sorted []string
 }
 
-func (*bitmapMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*bitmapMemTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*bitmapMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

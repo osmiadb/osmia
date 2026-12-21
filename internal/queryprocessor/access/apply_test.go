@@ -50,8 +50,8 @@ func (w *writeCounter) RecordReadKey(catalog.ReadSource, []byte) error          
 func (w *writeCounter) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
-func (w *writeCounter) RemainingReadRecord() int64     { return account.ReadRecordMax }
-func (w *writeCounter) Columnar() (txn.Columnar, bool) { return nil, false }
+func (w *writeCounter) RemainingReadRecord() int64            { return account.ReadRecordMax }
+func (w *writeCounter) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (w *writeCounter) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

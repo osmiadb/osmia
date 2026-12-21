@@ -238,7 +238,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 	}
 	req.Tenant = refTenant(tx.Tenant())
 	if p.holdsShared() {
-		if err = sharedData(&req, tx.Snapshot().Get, tx.SnapshotCatalog()); err != nil {
+		if err = sharedData(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return 0, false, abort(tx, err)
 		}
 	}

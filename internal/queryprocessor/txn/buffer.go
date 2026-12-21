@@ -212,6 +212,8 @@ func (b *buffer) editBitmap(chunkKey []byte, offset uint16, set bool) error {
 	if offset >= bitmap.ChunkBits {
 		return fmt.Errorf("edit a bitmap chunk: offset %d is out of range 0..%d", offset, bitmap.ChunkBits-1)
 	}
+	// rebuilt calls editBitmap during BuildAgain after Close, so only acct.Err
+	// is checked here; Tx.SetBitmapBit and Tx.ClearBitmapBit check CheckLive first.
 	if err := b.acct.Err(); err != nil {
 		return err
 	}

@@ -29,7 +29,7 @@ type streamMemTxn struct {
 	fetched []uint64
 }
 
-func (*streamMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*streamMemTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*streamMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
@@ -284,7 +284,7 @@ var scheduledOrder = []uint64{2, 4, 3, 6, 1, 5}
 // reads.
 type schedMemTxn struct{ *streamMemTxn }
 
-func (schedMemTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (schedMemTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (schedMemTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

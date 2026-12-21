@@ -200,7 +200,7 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 		return nil, done, err
 	}
 	tx.RequireFence(b.fence)
-	cur, fenced, err := fenceAt(tx.Snapshot().Get, tn)
+	cur, fenced, err := fenceAt(tx.Lookup, tn)
 	if err != nil {
 		return nil, false, err
 	}

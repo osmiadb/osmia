@@ -243,7 +243,7 @@ type quietTxn struct {
 	sorted []string
 }
 
-func (*quietTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*quietTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*quietTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

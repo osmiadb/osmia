@@ -82,7 +82,7 @@ type recordingTxn struct {
 	reads []recordedRead
 }
 
-func (*recordingTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*recordingTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*recordingTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

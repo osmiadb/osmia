@@ -289,8 +289,8 @@ func TestTheSizesOfTheWritesAndTheReadsHaveLimits(t *testing.T) {
 }
 
 // The account of a transaction ends it when its snapshot passed the limit:
-// at the next check of a statement, and at once for a scan, a read, and the
-// check after a statement. Before the limit, they go on.
+// at once on the next read (before recording any OCC read), scan, or check.
+// Before the limit, they go on.
 func TestATransactionStopsWhenItsSnapshotPassesTheLimit(t *testing.T) {
 	expired := dberr.New(reasons.SnapshotExpired, "the transaction held its snapshot past the limit")
 	s := newSnapshot(1, "k1", "v")
@@ -298,12 +298,15 @@ func TestATransactionStopsWhenItsSnapshotPassesTheLimit(t *testing.T) {
 	if err := tx.Scan(nil, []byte("k"), []byte("l"), func(_, _ []byte) error { return nil }); err != nil || tx.CheckLive() != nil {
 		t.Fatalf("a scan within the limit = %v, and the check after it = %v, want nil", err, tx.CheckLive())
 	}
+	readsBefore := len(tx.Reads())
 	s.expired = expired
-	if _, _, err := tx.Get(nil, []byte("k1")); err != nil {
-		t.Errorf("a Get before the next check = %v, want the value", err)
+	_, _, err := tx.Get(nil, []byte("k1"))
+	wantReason(t, "a Get after snapshot expiry", err, reasons.SnapshotExpired)
+	if len(tx.Reads()) != readsBefore {
+		t.Errorf("Get after expiry recorded %d new reads, want 0", len(tx.Reads())-readsBefore)
 	}
 	wantReason(t, "the check after the statement", tx.CheckLive(), reasons.SnapshotExpired)
-	_, _, err := tx.Get(nil, []byte("k1"))
+	_, _, err = tx.Get(nil, []byte("k1"))
 	wantReason(t, "a Get after the check", err, reasons.SnapshotExpired)
 	err = tx.Scan(nil, []byte("k"), []byte("l"), func(_, _ []byte) error { return nil })
 	wantReason(t, "a scan after the check", err, reasons.SnapshotExpired)

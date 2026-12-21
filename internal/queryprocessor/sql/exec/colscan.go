@@ -52,64 +52,61 @@ type colHook struct {
 	zones     []access.ZoneBound
 }
 
-// colScan returns how the scan s reads the columnar projection of its
-// table, or nil when it reads the KV Store alone: the table is SHARED, the
-// transaction has no projection, every is false because the ranges of the
-// scan are narrower than every row of a tenant, the caller needs the order
-// of the keys, or a node above holds its rows by the size of the row in the
-// table.
-func (r *run) colScan(s *plan.Scan, hook *colHook, every bool, env *bind.Env) *access.ColumnarScan {
-	col, ok := r.tx.Columnar()
-	if !ok || s.Table.Def.Shared || s.SizedColumns || !every || !s.Unordered && (hook == nil || !hook.unordered) || !r.projected(col, s) {
-		return nil
+// columnar returns the columnar projection of r.tx for s when s is eligible
+// to read it, or nil when s reads the KV Store alone: the table is SHARED,
+// the transaction has no projection, !allowSized and a node above holds its
+// rows by the size of the row in the table, or needProjected and the table
+// has no projection file. It propagates failures from Txn.Columnar and
+// Columnar.Projected.
+func (r *run) columnar(s *plan.Scan, allowSized, needProjected bool) (txn.Columnar, error) {
+	col, ok, err := r.tx.Columnar()
+	if err != nil || !ok || s.Table.Def.Shared || !allowSized && s.SizedColumns {
+		return nil, err
 	}
-	opts := colOpts(col, s, env)
-	if hook != nil {
-		opts.Batch, opts.Zones = hook.batch, hook.zones
+	if !needProjected {
+		return col, nil
 	}
-	return opts
+	ok, err = col.Projected(s.Table.Def.ID)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return col, nil
+}
+
+// scanColumnar runs the columnar scan for s when eligible, and reports
+// whether it handled the scan or failed while checking eligibility.
+func (r *run) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *bind.Env, fn func(row access.Row, size int) (bool, error)) (bool, error) {
+	if len(rng.Columns) > 0 || !s.Unordered && (hook == nil || !hook.unordered) {
+		return false, nil
+	}
+	col, err := r.columnar(s, false, true)
+	if err != nil || col == nil {
+		return err != nil, err
+	}
+	return true, access.ScanColumnar(r.tx, r.acct, r.table(s.Table.TableRef), rng, s, colOpts(col, s, hook, env), func(row access.Row, size int) (bool, error) {
+		more, err := fn(row, size)
+		if err != nil || !more {
+			return false, err
+		}
+		return true, r.acct.Pass(size)
+	})
 }
 
 // colOpts returns the columns that the scan s reads from the projection of
-// col in a run in env.
-func colOpts(col txn.Columnar, s *plan.Scan, env *bind.Env) *access.ColumnarScan {
+// col in a run in env, or nil when col is nil.
+func colOpts(col txn.Columnar, s *plan.Scan, hook *colHook, env *bind.Env) *access.ColumnarScan {
+	if col == nil {
+		return nil
+	}
 	opts := &access.ColumnarScan{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil}
 	if needed, ok := s.Needed(env); ok {
 		opts.Columns = needed
 		opts.Late = slices.DeleteFunc(opts.Late, func(pos int) bool { return !slices.Contains(needed, pos) })
 	}
-	return opts
-}
-
-// columnarScan reports whether the scan s, through the candidates of a
-// bitmap or of every row of a tenant, can read the projection of its table:
-// the table is not SHARED and has a file, and no node above holds its rows
-// by the size of the row in the table.
-func (r *run) columnarScan(s *plan.Scan) bool {
-	col, ok := r.tx.Columnar()
-	return ok && (s.Bitmap != nil || len(s.Range.Columns) == 0) && !s.Table.Def.Shared && !s.SizedColumns && r.projected(col, s)
-}
-
-// projected reports whether the projection of col holds a file of the
-// table of s. A failure of the read reads the KV Store alone, whose read
-// gives the failure again.
-func (r *run) projected(col txn.Columnar, s *plan.Scan) bool {
-	ok, err := col.Projected(s.Table.Def.ID)
-	return ok && err == nil
-}
-
-// colBitmap returns how a scan through the candidates of a bitmap of s
-// reads the columnar projection of its table, or nil when it reads the KV
-// Store alone: when the table has no projection, and the caller needs the
-// order of the Row IDs, which an unordered scan of many candidates of the
-// KV Store does not keep, and when a node above holds its rows by the size
-// of the row in the table.
-func (r *run) colBitmap(s *plan.Scan, unordered bool, env *bind.Env) *access.ColumnarScan {
-	col, ok := r.tx.Columnar()
-	if !ok || s.Table.Def.Shared || s.SizedColumns || !unordered && !r.projected(col, s) {
-		return nil
+	if hook != nil {
+		opts.Batch, opts.Zones = hook.batch, hook.zones
 	}
-	return colOpts(col, s, env)
+	return opts
 }
 
 // batchCols gives the batch terms of a condition the values of a batch of
@@ -279,8 +276,11 @@ func (f *tenantFoldRow) row() []types.Value {
 // caller runs the Filter then.
 func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []types.Value, out emit) (done bool, err error) {
 	cond, hasCond := n.Cond.Get()
-	if !hasCond || !s.Unordered || s.Bitmap != nil || len(left) > 0 || !r.columnarScan(s) {
+	if !hasCond || !s.Unordered || s.Bitmap != nil || len(left) > 0 || len(s.Range.Columns) > 0 {
 		return false, nil
+	}
+	if col, err := r.columnar(s, false, true); err != nil || col == nil {
+		return err != nil, err
 	}
 	f, zones, err := r.batchFilter(s, cond, env)
 	if err != nil {

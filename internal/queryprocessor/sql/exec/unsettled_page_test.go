@@ -29,7 +29,7 @@ type unsettledPageTxn struct {
 	events map[uint64][]byte
 }
 
-func (*unsettledPageTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*unsettledPageTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*unsettledPageTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

@@ -57,7 +57,7 @@ type pageTestTxn struct {
 	sorted []string
 }
 
-func (*pageTestTxn) Columnar() (txn.Columnar, bool) { return nil, false }
+func (*pageTestTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (*pageTestTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }

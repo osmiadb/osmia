@@ -180,9 +180,9 @@ func (m *tenantEnumTxn) RecordReadKey(catalog.ReadSource, []byte) error { return
 func (m *tenantEnumTxn) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
-func (*tenantEnumTxn) RemainingReadRecord() int64        { return 1 << 30 }
-func (m *tenantEnumTxn) Cursor() (txn.ReadCursor, error) { return rangeCursor{m}, nil }
-func (*tenantEnumTxn) Columnar() (txn.Columnar, bool)    { return nil, false }
+func (*tenantEnumTxn) RemainingReadRecord() int64            { return 1 << 30 }
+func (m *tenantEnumTxn) Cursor() (txn.ReadCursor, error)     { return rangeCursor{m}, nil }
+func (*tenantEnumTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 
 func (m *tenantEnumTxn) Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (bool, error) {
 	if m.ranged {

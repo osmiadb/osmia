@@ -124,8 +124,11 @@ func TestTenantTypeRequestsDrawsModeAndForcedMarkerOrder(t *testing.T) {
 		ops := p.TenantTypeRequests(rGot)
 		if k >= 68 && k < 82 && !sawCross {
 			sawCross = true
-			if len(ops) != 1 || ops[0].Method() != history.MethodQuery {
-				t.Fatalf("seed %d: k=%d got %d ops with method %q, want 1 Query", seed, k, len(ops), ops[0].Method())
+			if len(ops) != 1 {
+				t.Fatalf("seed %d: k=%d got %d ops, want 1 Query", seed, k, len(ops))
+			}
+			if ops[0].Method() != history.MethodQuery {
+				t.Fatalf("seed %d: k=%d got method %q, want Query", seed, k, ops[0].Method())
 			}
 		}
 		if k >= 87 && !sawForced {
@@ -247,21 +250,5 @@ func TestWithCutsDrawsStepIndexOnTransactionPageWalk(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("failed to find seed where IntN(1) changes cut answer bit")
-	}
-}
-
-func TestSeed20261201HasNoFillerMarkerQueryParam(t *testing.T) {
-	load := NewTxLoad(20261201)
-	for w, tw := range load.Workers {
-		for i, op := range tw.Ops {
-			if op.Method() != history.MethodQuery {
-				continue
-			}
-			for j, s := range op.Steps() {
-				if len(s.Params) == 1 && s.Params[0].Int64 != nil && *s.Params[0].Int64 >= FillerMarkers {
-					t.Fatalf("worker %d op %d step %d: Query param %d collides with FillerMarkers (%d): %s", w, i, j, *s.Params[0].Int64, FillerMarkers, s.SQL)
-				}
-			}
-		}
 	}
 }

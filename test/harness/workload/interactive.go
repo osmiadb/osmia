@@ -148,12 +148,18 @@ func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
 // the same statements that ends with RollbackTx in about one in rollbackOneIn.
 func sameStatementsMode(rng *rand.Rand, tn string, steps []history.Step) TxOp {
 	if rng.IntN(100) < SameStatementsPercent {
-		op := InteractiveTxOp(tn, steps...)
-		if tb, ok := op.Transaction(); ok {
-			tb.Mode = TxReadWrite(rng.IntN(rollbackOneIn) == 0)
-			op.Body = tb
+		return TxOp{
+			Tenant: tn,
+			Body: TransactionBody{
+				Mode:         TxReadWrite(rng.IntN(rollbackOneIn) == 0),
+				Steps:        steps,
+				Continuation: opt.None[TxContinuation](),
+				Idempotency:  opt.None[TxIdempotency](),
+				Commit:       opt.None[TxCommitSteps](),
+				Cut:          opt.None[TxStreamCut](),
+				Sched:        opt.None[SchedFill](),
+			},
 		}
-		return op
 	}
 	return ExecuteTxOp(tn, steps...)
 }

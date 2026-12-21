@@ -131,12 +131,44 @@ func fillers(t *testing.T, res *Result) int {
 	n := 0
 	for _, op := range ops {
 		if slices.ContainsFunc(op.Request.Steps(), func(s history.Step) bool {
-			return len(s.Params) == 1 && s.Params[0].Int64 != nil && *s.Params[0].Int64 >= workload.FillerMarkers
+			return workload.IsMarkerInsert(s.SQL) && len(s.Params) == 1 && s.Params[0].Int64 != nil && *s.Params[0].Int64 >= workload.FillerMarkers
 		}) {
 			n++
 		}
 	}
 	return n
+}
+
+// TestFillersCountsOnlyMarkerInserts checks that fillers counts marker inserts
+// at or above FillerMarkers and ignores queries with a parameter that large.
+func TestFillersCountsOnlyMarkerInserts(t *testing.T) {
+	query := history.Request{
+		Body: history.QueryRequest{
+			Step: history.Step{
+				SQL:    "SELECT k, n, b, w FROM t0 WHERE n >= $p1 ORDER BY k ASC",
+				Params: []history.Value{history.Int64Value(workload.FillerMarkers)},
+			},
+		},
+	}
+	filler := history.Request{
+		Body: history.ExecuteTxRequest{
+			Steps: workload.FillerOp(0).Steps(),
+		},
+	}
+	queryRes := &Result{History: []history.Event{
+		{Index: 0, Op: 0, Kind: history.InvokeRequestEvent{Request: query}},
+		{Index: 1, Op: 0, Kind: history.EndRequestEvent{Outcome: history.OK}},
+	}}
+	if got := fillers(t, queryRes); got != 0 {
+		t.Errorf("fillers(query with param %d) = %d, want 0", workload.FillerMarkers, got)
+	}
+	fillerRes := &Result{History: []history.Event{
+		{Index: 0, Op: 0, Kind: history.InvokeRequestEvent{Request: filler}},
+		{Index: 1, Op: 0, Kind: history.EndRequestEvent{Outcome: history.OK}},
+	}}
+	if got := fillers(t, fillerRes); got != 1 {
+		t.Errorf("fillers(FillerOp(0)) = %d, want 1", got)
+	}
 }
 
 // killCase is a kill of a server process in a test.

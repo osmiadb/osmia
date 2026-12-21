@@ -536,7 +536,7 @@ func (r *consumerDecider) redriveBand(c *runConsumer, t *runCTenant, ev consumer
 // has given every sequence number.
 func (r *consumerDecider) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.Step[struct{}] {
 	var initG kvstage.PreloadGather
-	if _, ab, ok := kvstage.Gather(&initG, r.str.PreloadAllocSeq(op.Stream)); !ok && ab.IsFault() {
+	if _, ab, ok := kvstage.Gather(&initG, r.str.preloadAllocSeq(op.Stream)); !ok && ab.IsFault() {
 		return ab.Into[struct{}]()
 	}
 	c, step := r.consumerOf(op.Consumer, op.Stream)
@@ -561,7 +561,7 @@ func (r *consumerDecider) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	alloc, ab, ok := r.str.AllocSeq(op.Stream, &ev).Unwrap()
+	alloc, ab, ok := r.str.allocSeq(op.Stream, &ev).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}

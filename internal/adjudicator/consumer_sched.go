@@ -6,6 +6,7 @@ import (
 	"slices"
 	"unsafe"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/dropfence"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -103,8 +104,9 @@ type consumerSched struct {
 	// backfill is the next key of the walk of the backfill over the
 	// tenants of the Stream, or nil before it began.
 	backfill []byte
-	// dropping is true while the drop of the Consumer returns its events.
-	dropping bool
+	// dropFence guards the Consumer while one or more chunked drops detach
+	// its state.
+	dropFence dropfence.DropFence
 	// dlqWalk is the next key of the walk over the tenants with events in
 	// the DLQ that brings each within dead_letter_max_size_per_tenant, or
 	// nil before it began or after it ended, and dlqWalkLimit the limit of

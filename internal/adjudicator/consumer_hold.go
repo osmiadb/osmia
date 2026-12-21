@@ -197,7 +197,7 @@ func (r *consumerDecider) moveMinHeld(c *runConsumer, t *runCTenant) kvstage.Ste
 
 // freePos delegates deleting ev.Pos to streamDecider.FreePos.
 func (r *consumerDecider) freePos(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) kvstage.Step[struct{}] {
-	return r.str.FreePos(c.id, c.stream, c.queue, t.tenant, ev)
+	return r.str.freePos(c.id, c.stream, c.queue, t.tenant, ev)
 }
 
 // otherConsumerHolds reports whether any Consumer of sid other than cid

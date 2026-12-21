@@ -185,8 +185,8 @@ type consumerDecider struct {
 	cons       *consumers
 	now        ids.EpochMicros
 	set        ConsumerSet
-	str        *streamDecider
-	sch        *scheduleDecider
+	str        streamHooks
+	sch        scheduleHooks
 	leave      func(DeadlineKind, ids.EpochMicros)
 	setMore    func(bool)
 	consMap    map[ids.ObjectID]*runConsumer
@@ -996,7 +996,7 @@ func (r *consumerDecider) locked(c *runConsumer, t *runCTenant, orderingKey stri
 // in the size limits of the Queue, and its position is deleted when
 // deletePos is true.
 func (r *consumerDecider) queueLeave(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent, deletePos bool) kvstage.Step[struct{}] {
-	if _, ab, ok := r.str.QueueLeave(c.stream, t.tenant, ev, deletePos).Unwrap(); !ok {
+	if _, ab, ok := r.str.queueLeave(c.stream, t.tenant, ev, deletePos).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	if c.def.Limits.IsSchedule {
@@ -1009,14 +1009,14 @@ func (r *consumerDecider) queueLeave(c *runConsumer, t *runCTenant, ev consumerk
 // back to the Queue from its DLQ: its bytes count in the size limits of the
 // Queue again, and the Queue holds its position.
 func (r *consumerDecider) queueEnter(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) kvstage.Step[struct{}] {
-	return r.str.QueueEnter(c.stream, t.tenant, ev)
+	return r.str.queueEnter(c.stream, t.tenant, ev)
 }
 
 // queueFits fails with BUFFER_FULL or TENANT_QUOTA_EXCEEDED when size more
 // bytes of events of the tenant t of the Queue c pass a size limit of the
 // Queue.
 func (r *consumerDecider) queueFits(c *runConsumer, t *runCTenant, size uint64) kvstage.Step[struct{}] {
-	return r.str.QueueFits(c.stream, t.tenant, c.def.Name, c.def.Limits, size)
+	return r.str.queueFits(c.stream, t.tenant, c.def.Name, c.def.Limits, size)
 }
 
 // lowestQueuedPos returns the lowest position of the events of tn in Queue
@@ -1091,7 +1091,7 @@ func opConsumer(c *runConsumer, id ids.ObjectID, stream logentry.StreamID) error
 	switch {
 	case c == nil:
 		return fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", id, stream)
-	case c.sched.dropping:
+	case c.sched.dropFence.Active():
 		return errConsumerDropping
 	}
 	return nil
@@ -1112,7 +1112,7 @@ func (r *consumerDecider) backfill(op commitrequest.ConsumerBackfill) kvstage.St
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	if !found || c.sched.dropping {
+	if !found || c.sched.dropFence.Active() {
 		return kvstage.Ready(struct{}{})
 	}
 	r.ensureMeta(c)

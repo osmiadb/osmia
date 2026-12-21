@@ -10,7 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -117,7 +117,7 @@ func checkStreamOps(req commitrequest.Request, read commitrequest.ReadState) ([]
 		return nil, fmt.Errorf("stream operation %d of %d is nil, and the operations are the types of commitrequest.StreamOp", i, len(req.StreamOps))
 	}
 	streams := referencedStreams(req)
-	if (len(streams) > 0 || slices.ContainsFunc(req.StreamOps, outbox.UsesOutbox)) && read == nil {
+	if (len(streams) > 0 || slices.ContainsFunc(req.StreamOps, outboxstage.UsesOutbox)) && read == nil {
 		return nil, fmt.Errorf("commit request references %d streams or the outbox, but the Adjudicator has no ReadState reader", len(streams))
 	}
 	if len(req.StreamOps) == 0 {
@@ -305,11 +305,11 @@ func (c *opCheck) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) err
 }
 
 func (c *opCheck) VisitOutboxEmit(op commitrequest.OutboxEmit) error {
-	return c.outbox(op, outbox.CheckEmit(op))
+	return c.outbox(op, outboxstage.CheckEmit(op))
 }
 
 func (c *opCheck) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
-	err := outbox.CheckDeliver(op)
+	err := outboxstage.CheckDeliver(op)
 	if err == nil {
 		if lerr := checkEmit(commitrequest.StreamEmit{Limits: op.Limits}); lerr != nil {
 			err = fmt.Errorf("delivers to a target %w", lerr)
@@ -319,40 +319,40 @@ func (c *opCheck) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
 }
 
 func (c *opCheck) VisitOutboxAck(op commitrequest.OutboxAck) error {
-	return c.outbox(op, outbox.CheckAck(op))
+	return c.outbox(op, outboxstage.CheckAck(op))
 }
 
 func (c *opCheck) VisitOutboxRetireDedup(op commitrequest.OutboxRetireDedup) error {
-	err := outbox.CheckTenant(op.Dst)
+	err := outboxstage.CheckTenant(op.Dst)
 	if err == nil {
-		err = outbox.CheckCount(len(op.EventIDs), commitrequest.MaxOutboxEvents)
+		err = outboxstage.CheckCount(len(op.EventIDs), commitrequest.MaxOutboxEvents)
 	}
 	return c.outbox(op, err)
 }
 
 func (c *opCheck) VisitOutboxClearPendingRetire(op commitrequest.OutboxClearPendingRetire) error {
-	return c.outbox(op, outbox.CheckTenant(op.Dst))
+	return c.outbox(op, outboxstage.CheckTenant(op.Dst))
 }
 
 func (c *opCheck) VisitOutboxDiscard(op commitrequest.OutboxDiscard) error {
-	return c.outbox(op, outbox.CheckDiscard(op))
+	return c.outbox(op, outboxstage.CheckDiscard(op))
 }
 
 func (c *opCheck) VisitOutboxDrop(op commitrequest.OutboxDrop) error {
-	return c.outbox(op, outbox.CheckDrop(op))
+	return c.outbox(op, outboxstage.CheckDrop(op))
 }
 
 func (c *opCheck) VisitOutboxRecordCutoff(op commitrequest.OutboxRecordCutoff) error {
 	if op.OriginShardID == "" {
 		return c.outbox(op, errors.New("names no sender shard"))
 	}
-	return c.outbox(op, outbox.CheckTenant(op.Dst))
+	return c.outbox(op, outboxstage.CheckTenant(op.Dst))
 }
 
 func (c *opCheck) VisitOutboxSweep(op commitrequest.OutboxSweep) error { return c.outbox(op, nil) }
 
 func (c *opCheck) VisitTenantPurge(op commitrequest.TenantPurge) error {
-	if err := outbox.CheckTenantPurge(op); err != nil {
+	if err := outboxstage.CheckTenantPurge(op); err != nil {
 		return fmt.Errorf("stream operation %d of %d %w", c.i, c.n, err)
 	}
 	return nil
@@ -396,7 +396,7 @@ func checkEmit(e commitrequest.StreamEmit) error {
 // them, and the scheduled events that a name or a CANCEL names.
 func initialWants(req commitrequest.Request, streams []logentry.StreamID) *streamLoads {
 	if dropped, _ := droppedConsumers(req.Mutations); len(streams) == 0 && len(dropped) == 0 && !req.FenceTransition.Changes() &&
-		!slices.ContainsFunc(req.StreamOps, outbox.UsesOutbox) {
+		!slices.ContainsFunc(req.StreamOps, outboxstage.UsesOutbox) {
 		return nil
 	}
 	l := newStreamLoads()
@@ -553,7 +553,7 @@ func (w opWants) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) erro
 func (w opWants) VisitOutboxEmit(commitrequest.OutboxEmit) error { return nil }
 
 func (w opWants) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
-	outbox.WantDeliver(w.l, op, &streamDecider{})
+	outboxstage.WantDeliver(w.l, op, &streamDecider{})
 	if op.Limits.MaxAge.IsSome() || (op.Limits.DropOldest && op.Limits.MaxSize.IsSome()) {
 		w.l.WantWindow(streamkey.StreamShardAgeSpan(logentry.StreamID(op.Group.Target)), streamWindow)
 	}
@@ -561,12 +561,12 @@ func (w opWants) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
 }
 
 func (w opWants) VisitOutboxAck(op commitrequest.OutboxAck) error {
-	outbox.WantAck(w.l, op)
+	outboxstage.WantAck(w.l, op)
 	return nil
 }
 
 func (w opWants) VisitOutboxRetireDedup(op commitrequest.OutboxRetireDedup) error {
-	outbox.WantRetireDedup(w.l, op)
+	outboxstage.WantRetireDedup(w.l, op)
 	return nil
 }
 
@@ -581,7 +581,7 @@ func (w opWants) VisitOutboxRecordCutoff(commitrequest.OutboxRecordCutoff) error
 func (w opWants) VisitOutboxSweep(commitrequest.OutboxSweep) error               { return nil }
 
 func (w opWants) VisitTenantPurge(op commitrequest.TenantPurge) error {
-	outbox.WantTenantPurge(w.l, op)
+	outboxstage.WantTenantPurge(w.l, op)
 	return nil
 }
 
@@ -646,17 +646,17 @@ type runTenant struct {
 func (t *runTenant) live() bool { return t.stats.VisibleCount+t.stats.ScheduledCount > 0 }
 
 // streamDecider holds per-run Stream and Queue state and implements
-// outbox.DeliverTarget.
+// outboxstage.DeliverTarget.
 type streamDecider struct {
-	kv           *kvstage.Stage
-	now          ids.EpochMicros
-	at           time.Time
-	set          ConsumerSet
-	con          *consumerDecider
-	leave        func(DeadlineKind, ids.EpochMicros)
-	leaveExpiry  func(commitrequest.StreamLimits, ids.EpochMicros)
-	setMore      func(bool)
-	blockingTick func(ids.ObjectID, [16]byte, ids.StreamSeq) kvstage.Step[struct{}]
+	kv          *kvstage.Stage
+	now         ids.EpochMicros
+	at          time.Time
+	set         ConsumerSet
+	con         consumerHooks
+	leave       func(DeadlineKind, ids.EpochMicros)
+	leaveExpiry func(commitrequest.StreamLimits, ids.EpochMicros)
+	setMore     func(bool)
+	sch         streamScheduleHooks
 
 	streams []*runStream
 	byID    map[logentry.StreamID]*runStream
@@ -665,8 +665,6 @@ type streamDecider struct {
 	dropped, expired bool
 	emits            []commitrequest.AssignedEmit
 }
-
-var _ outbox.DeliverTarget = (*streamDecider)(nil)
 
 // allocatedEvent holds the sequence number and stream-layer reference
 // allocated for an appended event.
@@ -692,38 +690,38 @@ func (*streamDecider) WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn 
 
 // CheckCapacity preloads target state, checks target kind against the
 // catalog, and reports how many leading events of check.Sizes fit.
-func (d *streamDecider) CheckCapacity(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outbox.TargetCheck) kvstage.Step[outbox.TargetRoom] {
+func (d *streamDecider) CheckCapacity(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom] {
 	s := d.stream(id)
 	var initG kvstage.PreloadGather
 	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {
-		return ab.Into[outbox.TargetRoom]()
+		return ab.Into[outboxstage.TargetRoom]()
 	}
 	if _, ab, ok := kvstage.Gather(&initG, d.streamEnd(s)); !ok && ab.IsFault() {
-		return ab.Into[outbox.TargetRoom]()
+		return ab.Into[outboxstage.TargetRoom]()
 	}
 	t, ab, ok := kvstage.Gather(&initG, d.tenant(s, tn))
 	if !ok && ab.IsFault() {
-		return ab.Into[outbox.TargetRoom]()
+		return ab.Into[outboxstage.TargetRoom]()
 	}
 	if _, ab, ok := initG.Done().Unwrap(); !ok {
-		return ab.Into[outbox.TargetRoom]()
+		return ab.Into[outboxstage.TargetRoom]()
 	}
 	if c, isQueue := queueOf(d.set, s.id); isQueue != queue || c.Limits.IsSchedule {
-		return kvstage.Fault[outbox.TargetRoom](fmt.Errorf("an OutboxDeliver to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, queue, isQueue))
+		return kvstage.Fault[outboxstage.TargetRoom](fmt.Errorf("an OutboxDeliver to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, queue, isQueue))
 	}
 	if len(check.Sizes) == 0 {
-		return kvstage.Ready(outbox.TargetRoom{})
+		return kvstage.Ready(outboxstage.TargetRoom{})
 	}
 	fit := d.deliveryFits(s, t, check.Limits, check.Sizes)
 	if check.RejectWhenZero && fit == 0 {
-		return kvstage.Fault[outbox.TargetRoom](d.deliveryFull(s, t, check.Limits, check.Name, check.Sizes[0]))
+		return kvstage.Fault[outboxstage.TargetRoom](d.deliveryFull(s, t, check.Limits, check.Name, check.Sizes[0]))
 	}
-	return kvstage.Ready(outbox.TargetRoom{Fit: fit})
+	return kvstage.Ready(outboxstage.TargetRoom{Fit: fit})
 }
 
 // AppendDelivered stores item into target id for receiver tn, making room
 // when DropOldest is enabled.
-func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspace.Tenant, item outbox.DeliveredEvent) kvstage.Step[struct{}] {
+func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}] {
 	s := d.stream(id)
 	var initG kvstage.PreloadGather
 	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {

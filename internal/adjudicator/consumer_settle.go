@@ -116,7 +116,7 @@ func (r *consumerDecider) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	if !found || c.sched.dropping || !c.metaHas {
+	if !found || c.sched.dropFence.Active() || !c.metaHas {
 		return kvstage.Fault[struct{}](receiptInvalid())
 	}
 	t, ab, ok := r.ctenant(c, op.Tenant).Unwrap()
@@ -294,7 +294,7 @@ func (r *consumerDecider) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	if !found || c.sched.dropping || !c.metaHas {
+	if !found || c.sched.dropFence.Active() || !c.metaHas {
 		return kvstage.Ready(struct{}{})
 	}
 	s := c.sched

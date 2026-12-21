@@ -6,20 +6,87 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/dropfence"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
+// dropLease tracks one DropFence lease acquired by a request for Consumer id.
+type dropLease struct {
+	id    ids.ObjectID
+	lease dropfence.Lease
+}
+
+// consumerHooks holds the unidirectional callbacks from streamDecider to
+// consumerDecider operations.
+//
+//exhaustruct:enforce
+type consumerHooks struct {
+	fenced             func(tenant keyspace.Tenant) bool
+	otherConsumerHolds func(cid ids.ObjectID, sid logentry.StreamID, tn keyspace.Tenant, pos uint64) kvstage.Step[bool]
+	routeVisible       func(sid logentry.StreamID, tn keyspace.Tenant, key []byte, v streamkey.StreamByVisibleAtValue) kvstage.Step[struct{}]
+	enqueueQueueEvent  func(sid logentry.StreamID, tn keyspace.Tenant, id [16]byte, ev consumerkey.ConsumerEvent) kvstage.Step[struct{}]
+	lowestQueuedPos    func(sid logentry.StreamID, tn keyspace.Tenant) kvstage.Step[uint64]
+	purgeConsumers     func(sid logentry.StreamID, tn keyspace.Tenant, key []byte, v streamkey.StreamByVisibleAtValue) kvstage.Step[bool]
+	truncateConsumers  func(sid logentry.StreamID, tn keyspace.Tenant) kvstage.Step[struct{}]
+}
+
+// streamHooks holds the unidirectional callbacks from consumerDecider to
+// streamDecider operations.
+//
+//exhaustruct:enforce
+type streamHooks struct {
+	preloadAllocSeq func(id logentry.StreamID) kvstage.Step[struct{}]
+	allocSeq        func(id logentry.StreamID, ev *logentry.StreamEvent) kvstage.Step[allocatedEvent]
+	freePos         func(cid ids.ObjectID, sid logentry.StreamID, queue bool, tn keyspace.Tenant, ev consumerkey.ConsumerEvent) kvstage.Step[struct{}]
+	queueLeave      func(id logentry.StreamID, tn keyspace.Tenant, ev consumerkey.ConsumerEvent, deletePos bool) kvstage.Step[struct{}]
+	queueEnter      func(id logentry.StreamID, tn keyspace.Tenant, ev consumerkey.ConsumerEvent) kvstage.Step[struct{}]
+	queueFits       func(id logentry.StreamID, tn keyspace.Tenant, name dberr.Ident, lim commitrequest.StreamLimits, size uint64) kvstage.Step[struct{}]
+	streamTenant    func(id logentry.StreamID, tenant keyspace.Tenant) kvstage.Step[*runTenant]
+}
+
+// scheduleHooks holds the unidirectional callbacks from consumerDecider to
+// scheduleDecider operations.
+//
+//exhaustruct:enforce
+type scheduleHooks struct {
+	blockingTick func(sched ids.ObjectID, id [16]byte, seq ids.StreamSeq) kvstage.Step[struct{}]
+	tickLeft     func(id ids.ObjectID, seq ids.StreamSeq) kvstage.Step[struct{}]
+}
+
+// streamScheduleHooks holds the unidirectional callbacks from streamDecider to
+// scheduleDecider operations.
+//
+//exhaustruct:enforce
+type streamScheduleHooks struct {
+	blockingTick func(sched ids.ObjectID, id [16]byte, seq ids.StreamSeq) kvstage.Step[struct{}]
+}
+
+// scheduleStreamHooks holds the unidirectional callbacks from scheduleDecider
+// to streamDecider operations.
+//
+//exhaustruct:enforce
+type scheduleStreamHooks struct {
+	ensureStream func(id logentry.StreamID)
+	shardEvents  func(id logentry.StreamID) kvstage.Step[uint64]
+	emit         func(e commitrequest.StreamEmit) kvstage.Step[struct{}]
+	lastEmit     func() commitrequest.AssignedEmit
+}
+
+var _ outboxstage.DeliverTarget = (*streamDecider)(nil)
+
 // runCoord coordinates the domain deciders of one request run over a shared
 // kvstage.Stage without modifying the cache until commit:
 //
-//   - str decides Stream/Queue state and implements outbox.DeliverTarget.
+//   - str decides Stream/Queue state and implements outboxstage.DeliverTarget.
 //   - con decides Consumer/Queue delivery, DLQ, hold, and fence state.
 //   - sch decides automatic Schedule firing and liquidation state.
 //   - ob decides EMIT ASYNC INTO outbox and inbox/retired dedup state.
@@ -32,7 +99,7 @@ type runCoord struct {
 	str *streamDecider
 	con *consumerDecider
 	sch *scheduleDecider
-	ob  *outbox.Decider
+	ob  *outboxstage.Decider
 }
 
 // noStreamRun is the run of a request with no StreamOps. It writes nothing.
@@ -197,26 +264,52 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		now:   epochNow,
 		set:   set,
 		newID: c.newID,
-		str:   str,
+		str: scheduleStreamHooks{
+			ensureStream: str.ensureStream,
+			shardEvents:  str.shardEvents,
+			emit:         str.emit,
+			lastEmit:     str.lastEmit,
+		},
 		leave: r.leave,
 	}
 	con := &consumerDecider{
-		kv:      stage,
-		cons:    &c.cons,
-		now:     epochNow,
-		set:     set,
-		str:     str,
-		sch:     sch,
+		kv:   stage,
+		cons: &c.cons,
+		now:  epochNow,
+		set:  set,
+		str: streamHooks{
+			preloadAllocSeq: str.PreloadAllocSeq,
+			allocSeq:        str.AllocSeq,
+			freePos:         str.FreePos,
+			queueLeave:      str.QueueLeave,
+			queueEnter:      str.QueueEnter,
+			queueFits:       str.QueueFits,
+			streamTenant:    str.streamTenant,
+		},
+		sch: scheduleHooks{
+			blockingTick: sch.blockingTick,
+			tickLeft:     sch.tickLeft,
+		},
 		leave:   r.leave,
 		setMore: r.setMore,
 		consMap: map[ids.ObjectID]*runConsumer{},
 	}
-	str.con = con
-	str.blockingTick = sch.blockingTick
+	str.con = consumerHooks{
+		fenced:             con.fenced,
+		otherConsumerHolds: con.otherConsumerHolds,
+		routeVisible:       con.routeVisible,
+		enqueueQueueEvent:  con.enqueueQueueEvent,
+		lowestQueuedPos:    con.lowestQueuedPos,
+		purgeConsumers:     con.purgeConsumers,
+		truncateConsumers:  con.truncateConsumers,
+	}
+	str.sch = streamScheduleHooks{
+		blockingTick: sch.blockingTick,
+	}
 	r.str = str
 	r.con = con
 	r.sch = sch
-	r.ob = outbox.NewDecider(&c.outbox, stage, str, nextLSN, epochNow, at)
+	r.ob = outboxstage.NewDecider(&c.outbox, stage, str, nextLSN, epochNow, at)
 	return r, true
 }
 
@@ -233,7 +326,7 @@ func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLo
 	if !ok {
 		return nil, false, true, nil
 	}
-	outcomes, held, err = outbox.HeldDelivery(ops, r.str)
+	outcomes, held, err = outboxstage.HeldDelivery(ops, r.str)
 	return outcomes, held, false, err
 }
 
@@ -323,8 +416,10 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 	return r, nil
 }
 
-// prepareDetach decides a step of dropping Consumer id at leader time now.
-func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, now time.Time, droppedStreams []ids.ObjectID) (run *runCoord, done bool, err error) {
+// prepareDetach decides a step of dropping Consumer id at leader time now,
+// holding a drop fence lease in drops across chunked entries and preload
+// retries until the caller releases drops.
+func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, now time.Time, droppedStreams []ids.ObjectID, drops *[]dropLease) (run *runCoord, done bool, err error) {
 	r, ok := c.newRun(loads, now, 0)
 	if !ok {
 		return nil, false, nil
@@ -333,7 +428,11 @@ func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, now tim
 	if !found || slices.Contains(droppedStreams, def.Stream) {
 		return r, true, nil
 	}
-	r.con.cons.sched(id).dropping = true
+	// Acquire before detach so a subsequent preload miss or fault still keeps
+	// the Consumer fenced until the request ends.
+	if !slices.ContainsFunc(*drops, func(h dropLease) bool { return h.id == id }) {
+		*drops = append(*drops, dropLease{id: id, lease: r.con.cons.sched(id).dropFence.Acquire()})
+	}
 	done, ab, ok := r.con.detach(id).Unwrap()
 	if !ok {
 		return nil, false, ab.Err()

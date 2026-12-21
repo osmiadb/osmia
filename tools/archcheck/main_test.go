@@ -218,14 +218,15 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		// the Query Processor and the node.
 		{ImportPath: prefix + "server", Imports: []string{prefix + "queryprocessor/sql/exec", prefix + "format/logentry"}},
 		// The Adjudicator uses its private packages, and they use neither the
-		// Adjudicator nor each other (except kvstage and outbox, which are
+		// Adjudicator nor each other (except kvstage and outboxstage, which are
 		// layered over kvcache).
-		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "adjudicator/internal/ring", prefix + "adjudicator/internal/kvcache", prefix + "adjudicator/internal/kvstage", prefix + "adjudicator/internal/outbox"}},
+		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "adjudicator/internal/dropfence", prefix + "adjudicator/internal/ring", prefix + "adjudicator/internal/kvcache", prefix + "adjudicator/internal/kvstage", prefix + "adjudicator/internal/outboxstage"}},
 		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "format/keyspace/outboxkey"}},
+		{ImportPath: prefix + "adjudicator/internal/dropfence", Imports: []string{prefix + "adjudicator"}},
 		{ImportPath: prefix + "adjudicator/internal/ring", Imports: []string{prefix + "adjudicator"}},
 		{ImportPath: prefix + "adjudicator/internal/kvcache", Imports: []string{prefix + "adjudicator/internal/ring"}},
 		{ImportPath: prefix + "adjudicator/internal/kvstage", Imports: []string{prefix + "format/keyspace/outboxkey"}},
-		{ImportPath: prefix + "adjudicator/internal/outbox", Imports: []string{prefix + "format/keyspace/streamkey"}},
+		{ImportPath: prefix + "adjudicator/internal/outboxstage", Imports: []string{prefix + "format/keyspace/streamkey"}},
 		// The byte formats sit below everything.
 		{ImportPath: prefix + "format/logentry", Imports: []string{prefix + "commitrequest", prefix + "dberr"}},
 		{ImportPath: prefix + "queryprocessor/access", Imports: []string{prefix + "storage/columnar"}},
@@ -248,10 +249,11 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		"internal/server (component server) imports internal/queryprocessor/sql/exec; component server does not list queryprocessor/sql/exec in MayUse",
 		"internal/server (component server) imports internal/format/logentry; component server does not list format/logentry in MayUse",
 		"internal/adjudicator (component adjudicator) imports internal/format/keyspace/outboxkey; component adjudicator does not list format/keyspace/outboxkey in MayUse",
+		"internal/adjudicator/internal/dropfence (component adjudicator/internal/dropfence) imports internal/adjudicator; adjudicator/internal/dropfence may not use adjudicator, which holds it",
 		"internal/adjudicator/internal/ring (component adjudicator/internal/ring) imports internal/adjudicator; adjudicator/internal/ring may not use adjudicator, which holds it",
 		"internal/adjudicator/internal/kvcache (component adjudicator/internal/kvcache) imports internal/adjudicator/internal/ring; component adjudicator/internal/kvcache does not list adjudicator/internal/ring in MayUse",
 		"internal/adjudicator/internal/kvstage (component adjudicator/internal/kvstage) imports internal/format/keyspace/outboxkey; component adjudicator/internal/kvstage does not list format/keyspace/outboxkey in MayUse",
-		"internal/adjudicator/internal/outbox (component adjudicator/internal/outbox) imports internal/format/keyspace/streamkey; component adjudicator/internal/outbox does not list format/keyspace/streamkey in MayUse",
+		"internal/adjudicator/internal/outboxstage (component adjudicator/internal/outboxstage) imports internal/format/keyspace/streamkey; component adjudicator/internal/outboxstage does not list format/keyspace/streamkey in MayUse",
 		"internal/format/logentry (component format/logentry) imports internal/commitrequest; format/logentry (format) may not use commitrequest (boundary) of a higher kind",
 		"internal/queryprocessor/access (component queryprocessor/access) imports internal/storage/columnar; queryprocessor/access may not use storage/columnar; engines do not use each other",
 		"internal/gen/defs/keys (generated package) imports internal/dberr; generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them",
@@ -1045,9 +1047,10 @@ func TestHarnessIsolationDetectsDirectAndTransitiveReaches(t *testing.T) {
 	}
 	wantAdj := []string{
 		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator"`,
+		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/dropfence"`,
 		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/kvcache"`,
 		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/kvstage"`,
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/outbox"`,
+		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/outboxstage"`,
 		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/ring"`,
 	}
 	if got := harnessIsolationViolations(defaultRules, adjAllow, forbiddenLiveServer); !slices.Equal(got, wantAdj) {
@@ -1061,19 +1064,22 @@ func TestHarnessIsolationDetectsDirectAndTransitiveReaches(t *testing.T) {
 	typesTestRules := withEdge("queryprocessor/types", "adjudicator", true)
 	wantTypesTest := []string{
 		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator"`,
+		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/dropfence"`,
 		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/kvcache"`,
 		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/kvstage"`,
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/outbox"`,
+		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/outboxstage"`,
 		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/ring"`,
 		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator"`,
+		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/dropfence"`,
 		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/kvcache"`,
 		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/kvstage"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/outbox"`,
+		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/outboxstage"`,
 		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/ring"`,
 		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator"`,
+		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/dropfence"`,
 		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/kvcache"`,
 		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/kvstage"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/outbox"`,
+		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/outboxstage"`,
 		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/ring"`,
 	}
 	if got := harnessIsolationViolations(typesTestRules, harnessAllowlists, forbiddenLiveServer); !slices.Equal(got, wantTypesTest) {

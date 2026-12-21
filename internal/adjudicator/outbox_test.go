@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -1137,7 +1137,7 @@ func TestOutboxAckOfOnePositionTwiceFails(t *testing.T) {
 // deletes: the older hour does not hold it back, and the sweep ends with
 // no More.
 func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
-	const groups = outbox.MaxSweepRanges + 4
+	const groups = outboxstage.MaxSweepRanges + 4
 	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
 	var emits []commitrequest.StreamOp
 	for target := uint64(1); target <= groups; target++ {
@@ -1176,8 +1176,8 @@ func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
 				ranges++
 			}
 		}
-		if ranges != outbox.MaxSweepRanges {
-			t.Fatalf("the sweep %d deleted %d ranges, want %d", i, ranges, outbox.MaxSweepRanges)
+		if ranges != outboxstage.MaxSweepRanges {
+			t.Fatalf("the sweep %d deleted %d ranges, want %d", i, ranges, outboxstage.MaxSweepRanges)
 		}
 		if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h1+1))]; found {
 			t.Fatalf("the sweep %d kept the count of the hour with no live event", i)
@@ -1306,10 +1306,10 @@ func TestOutboxDropReadsTheGroupsInBoundedChunks(t *testing.T) {
 		if s.upper != string(span.End) {
 			continue
 		}
-		if s.limit > outbox.MaxDropScanGroups {
-			t.Errorf("the drop read %d keys of groups at once, want at most %d", s.limit, outbox.MaxDropScanGroups)
+		if s.limit > outboxstage.MaxDropScanGroups {
+			t.Errorf("the drop read %d keys of groups at once, want at most %d", s.limit, outboxstage.MaxDropScanGroups)
 		}
-		if s.lower > index[2*outbox.MaxDropScanGroups-1] {
+		if s.lower > index[2*outboxstage.MaxDropScanGroups-1] {
 			t.Errorf("the drop read the keys of the groups from the key %d, after the chunk of its last event", slices.Index(index, s.lower))
 		}
 	}

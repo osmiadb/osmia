@@ -22,6 +22,7 @@ import (
 	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -290,7 +291,7 @@ func TestReadsAfterADeleteOfARangeSeeOnlyTheLaterWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := l.newTx(s, newRequest(t.Context(), tenant.Key{}))
+	tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
 	defer func() {
 		if err := tx.Close(); err != nil {
 			t.Error(err)
@@ -346,7 +347,7 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := l.newTx(s, newRequest(t.Context(), tenant.Key{}))
+	tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
 	defer func() {
 		if err := tx.Close(); err != nil {
 			t.Error(err)
@@ -362,8 +363,8 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
-		p := pr.plan
+		pr, err := (&plancache.Cache{}).Prepare(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil, boundParamValues(nil))
+		p := pr.Plan
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
@@ -440,10 +441,10 @@ func TestATruncateOfADroppedStreamOrQueueFailsWithObjectNotFound(t *testing.T) {
 		a := begin(t, l)
 		runIn(t, a, steps...)
 		batch(t, l, step(drop), step(create))
-		if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
+		if err := commitTx(t.Context(), l, a, l.committer.Commit); !errors.Is(err, errConflict) {
 			t.Fatalf("the commit of the TRUNCATE %s = %v, want a conflict", kind, err)
 		}
-		_, err = l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+		_, err = l.runAlone(t.Context(), batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
 		wantReason(t, "the run of the TRUNCATE "+kind+" alone", err, reasons.ObjectNotFound)
 		batch(t, l, step(drop))
 	}
@@ -463,10 +464,10 @@ func TestAWriterOfADroppedTableFailsAndDoesNotRunAgain(t *testing.T) {
 	a := begin(t, l)
 	runIn(t, a, steps...)
 	batch(t, l, step("DROP TABLE t"), step(createT))
-	if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
+	if err := commitTx(t.Context(), l, a, l.committer.Commit); !errors.Is(err, errConflict) {
 		t.Fatalf("the commit of A = %v, want a conflict", err)
 	}
-	_, err := l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+	_, err := l.runAlone(t.Context(), batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
 	wantReason(t, "the run of A alone", err, reasons.ObjectNotFound)
 	if got := query(t, l, "SELECT * FROM t"); len(got.Rows) != 0 {
 		t.Errorf("the table t created again has the rows %v, want none", got.Rows)
@@ -486,7 +487,7 @@ func TestAReaderOfADroppedTableCommits(t *testing.T) {
 	res := runIn(t, a, step("SELECT * FROM t"), step("UPDATE t SET name = 'b' WHERE id = 9"))
 	checkRows(t, "the SELECT of A", res[0], [][]types.Value{{i64(1), str("a"), types.Null()}})
 	batch(t, l, step("DROP TABLE t"))
-	if err := l.commit(t.Context(), a, l.adj.Commit); err != nil {
+	if err := commitTx(t.Context(), l, a, l.committer.Commit); err != nil {
 		t.Fatalf("the commit of A, which wrote nothing, = %v, want no conflict", err)
 	}
 }
@@ -523,10 +524,10 @@ func TestAReaderOfADroppedTableThatWroteConflicts(t *testing.T) {
 			t.Fatalf("%s: A read keys of t: %v, want %v", c.read, readKeys, c.readsKeys)
 		}
 		batch(t, l, step("DROP TABLE t"))
-		if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
+		if err := commitTx(t.Context(), l, a, l.committer.Commit); !errors.Is(err, errConflict) {
 			t.Fatalf("%s: the commit of A = %v, want a conflict", c.read, err)
 		}
-		_, err := l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+		_, err := l.runAlone(t.Context(), batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
 		wantReason(t, c.read+": the run of A alone", err, reasons.ObjectNotFound)
 		if de, ok := errors.AsType[*dberr.Error](err); ok {
 			if got := stepIndex(t, de); got != "0" {

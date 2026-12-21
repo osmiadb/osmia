@@ -1,0 +1,109 @@
+package plancache
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+func TestAShardEvictsTheEntryUsedLeastRecently(t *testing.T) {
+	var sh planShard
+	key := func(i int) Key { return Key{SQL: fmt.Sprint(i)} }
+	limit := Entries / Shards
+	for i := range limit {
+		sh.put(planEntry{key: key(i), bound: &Bound{}, size: 1})
+	}
+	if _, ok := sh.get(key(0)); !ok {
+		t.Fatal("the shard does not hold the first entry")
+	}
+	sh.put(planEntry{key: key(limit), bound: &Bound{}, size: 1})
+	held := slices.Collect(maps.Keys(sh.entries))
+	if _, ok := sh.entries[key(0)]; !ok || len(held) != limit {
+		t.Errorf("the shard holds %d entries, and the entry used last stays %t", len(held), ok)
+	}
+	if _, ok := sh.entries[key(1)]; ok {
+		t.Error("the shard keeps the entry used least recently")
+	}
+	big := planEntry{key: key(-1), bound: &Bound{}, size: Bytes / Shards}
+	sh.put(big)
+	if len(sh.entries) != 1 || sh.bytes != big.size {
+		t.Errorf("after an entry of the bytes of the shard, the shard holds %d entries of %d bytes, want the entry alone", len(sh.entries), sh.bytes)
+	}
+}
+
+type fakeBindSource struct {
+	version      logentry.LSN
+	wroteCatalog bool
+	tn           tenant.Key
+}
+
+func (f fakeBindSource) Get(catalog.ReadSource, []byte) ([]byte, bool, error) { return nil, false, nil }
+func (f fakeBindSource) Catalog() catalog.Reader                              { return nil }
+func (f fakeBindSource) SnapshotCatalog() catalog.Reader                      { return nil }
+func (f fakeBindSource) CatalogVersion() logentry.LSN                         { return f.version }
+func (f fakeBindSource) WroteCatalog() bool                                   { return f.wroteCatalog }
+func (f fakeBindSource) Tenant() tenant.Key                                   { return f.tn }
+
+func TestLookupBypassHitMissReuseAndCatalogVersion(t *testing.T) {
+	c := &Cache{}
+	parsed, perr := syntax.Parse("SELECT 1")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	var reuse Reused
+	tx1 := fakeBindSource{version: 1}
+	cp1, err := c.LookupPlan(tx1, parsed, bind.Request{}, &reuse)
+	if err != nil || !cp1.Cached {
+		t.Fatalf("first LookupPlan = %+v, %v", cp1, err)
+	}
+	if _, err := c.LookupPlan(tx1, parsed, bind.Request{}, &reuse); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.LookupPlan(tx1, parsed, bind.Request{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tx2 := fakeBindSource{version: 2}
+	if _, err := c.LookupPlan(tx2, parsed, bind.Request{}, &reuse); err != nil {
+		t.Fatal(err)
+	}
+	wroteTx := fakeBindSource{version: 2, wroteCatalog: true}
+	cpWrote, err := c.LookupPlan(wroteTx, parsed, bind.Request{}, &reuse)
+	if err != nil || cpWrote.Cached {
+		t.Fatalf("wroteCatalog LookupPlan = %+v, %v, want uncached", cpWrote, err)
+	}
+	longParsed, perr := syntax.Parse("SELECT 1 /*" + strings.Repeat(" ", MaxText) + "*/")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	cpLong, err := c.LookupPlan(tx2, longParsed, bind.Request{}, nil)
+	if err != nil || cpLong.Cached {
+		t.Fatalf("long SQL LookupPlan = %+v, %v, want uncached", cpLong, err)
+	}
+	if c.misses.Load() != 2 || c.reuses.Load() != 1 || c.hits.Load() != 1 || c.bypass.Load() != 2 {
+		t.Fatalf("counters miss=%d reuse=%d hit=%d bypass=%d, want 2,1,1,2",
+			c.misses.Load(), c.reuses.Load(), c.hits.Load(), c.bypass.Load())
+	}
+}
+
+func TestCacheableRejectsLongAndDDL(t *testing.T) {
+	sel, perr := syntax.Parse("SELECT 1")
+	if perr != nil || !Cacheable(sel) {
+		t.Fatalf("SELECT 1 should be cacheable (err=%v)", perr)
+	}
+	ddl, perr := syntax.Parse("CREATE TABLE t (id INT64, PRIMARY KEY (id))")
+	if perr != nil || Cacheable(ddl) {
+		t.Fatalf("DDL must not be cacheable (err=%v)", perr)
+	}
+	long, perr := syntax.Parse("SELECT 1 /*" + strings.Repeat(" ", MaxText) + "*/")
+	if perr != nil || Cacheable(long) {
+		t.Fatalf("over-MaxText query must not be cacheable (err=%v)", perr)
+	}
+}

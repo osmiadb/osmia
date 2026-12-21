@@ -1,28 +1,200 @@
-package queryprocessor
+// Package sharedrefs determines whether SQL statements can read SHARED tables
+// and coordinates RefKV ticket barriers and shared-snapshot alignment on Tenant
+// Shards.
+package sharedrefs
 
 import (
+	"context"
+	"errors"
 	"slices"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// stmtReferencesShared reports whether stmt can read a SHARED table in the
-// catalog of s, as sharedRefs decides. It short-circuits via
-// catalog.Version.HasSharedTables so requests in schemas without SHARED
-// tables avoid walking the AST.
-func stmtReferencesShared(stmt syntax.Statement, s *snapshot) (bool, error) {
+// Barrier waits for in-flight RefKV commit checks on a Tenant Shard.
+type Barrier interface {
+	WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error
+	WaitAllRefTickets(ctx context.Context) error
+}
+
+// Ref is the projection of the SHARED tables of the Global Shard on a node.
+type Ref interface {
+	ReadIndex(ctx context.Context) (logentry.LSN, error)
+	View() (snapshots.View, error)
+	PublishedLSN() logentry.LSN
+	Wait(ctx context.Context, lsn logentry.LSN) error
+	Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool)
+}
+
+// RefTenant converts tn to its keyspace tenant key.
+func RefTenant(tn tenant.Key) keyspace.Tenant {
+	if id, ok := tn.Get(); ok {
+		return keyspace.ForTenant(tn.TypeID(), id)
+	}
+	return keyspace.NoTenant()
+}
+
+// Deps supplies the narrow per-shard dependencies of Coordinator.
+//
+//exhaustruct:enforce
+type Deps struct {
+	IsTenantShard     bool
+	ShardID           ids.ShardID
+	Barrier           Barrier
+	Ref               Ref
+	Snapshots         *snapshots.Registry
+	Catalogs          *catalog.Versions
+	Now               func() time.Time
+	ReadLSN           func(ctx context.Context) (logentry.LSN, error)
+	ConfirmedSnapshot func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error)
+	SnapshotAt        func(ctx context.Context, lsn logentry.LSN, alone bool) (*snapshots.Handle, error)
+	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
+	MinCatalogVersion func(ctx context.Context) (logentry.LSN, bool)
+}
+
+// Coordinator manages RefKV ticket waits and shared-table snapshot alignment
+// for one shard.
+type Coordinator struct {
+	deps Deps
+}
+
+// NewCoordinator constructs a Coordinator backed by deps.
+func NewCoordinator(deps Deps) *Coordinator {
+	return &Coordinator{deps: deps}
+}
+
+// IsTenantShard reports whether the shard reads SHARED tables from Ref.
+func (c *Coordinator) IsTenantShard() bool { return c.deps.IsTenantShard }
+
+// Ref returns the underlying SHARED-table projection, or nil.
+func (c *Coordinator) Ref() Ref { return c.deps.Ref }
+
+// Barrier returns the RefKV ticket barrier.
+func (c *Coordinator) Barrier() Barrier { return c.deps.Barrier }
+
+// TenantSnapshot waits for tenant tn's pending RefKV ticket checks on a Tenant
+// Shard before opening a confirmed snapshot at or after minLSN.
+func (c *Coordinator) TenantSnapshot(ctx context.Context, tn tenant.Key, minLSN logentry.LSN) (*snapshots.Handle, error) {
+	if c.deps.IsTenantShard {
+		if err := c.deps.Barrier.WaitRefTickets(ctx, RefTenant(tn)); err != nil {
+			return nil, err
+		}
+	}
+	return c.deps.ConfirmedSnapshot(ctx, minLSN)
+}
+
+// OpenRefSnapshot catches Ref up to the Global Shard and returns a tracked
+// snapshot handle over the projection.
+func (c *Coordinator) OpenRefSnapshot(ctx context.Context) (*snapshots.Handle, error) {
+	if _, err := c.deps.Ref.ReadIndex(ctx); err != nil {
+		return nil, err
+	}
+	return c.RefSnapshot()
+}
+
+// RefSnapshot returns a tracked snapshot handle over the latest local state of
+// Ref without calling ReadIndex.
+func (c *Coordinator) RefSnapshot() (*snapshots.Handle, error) {
+	view, err := c.deps.Ref.View()
+	if err != nil {
+		return nil, snapshots.StateStopped()
+	}
+	return snapshots.OpenHandle(view, c.deps.Snapshots, c.deps.Now(), c.deps.Catalogs), nil
+}
+
+// Align returns the Tenant Shard snapshot and, when need(s) returns true, an
+// aligned snapshot of the SHARED-table projection at the same catalog version.
+// On error, s is closed.
+func (c *Coordinator) Align(ctx context.Context, tn tenant.Key, s *snapshots.Handle, minLSN logentry.LSN, need func(*snapshots.Handle) (bool, error)) (*snapshots.Handle, *snapshots.Handle, error) {
+	if !c.deps.IsTenantShard {
+		return s, nil, nil
+	}
+	for {
+		ok, err := need(s)
+		if err != nil {
+			return nil, nil, errors.Join(err, s.Close())
+		}
+		if !ok {
+			return s, nil, nil
+		}
+		sVer := s.CatalogVersion()
+		minVer, _ := c.deps.MinCatalogVersion(ctx)
+		targetVer := max(minVer, sVer)
+		if err := c.deps.CatchUpCatalog(ctx, targetVer, shardmap.GlobalID); err != nil {
+			return nil, nil, errors.Join(err, s.Close())
+		}
+		shared, err := c.OpenRefSnapshot(ctx)
+		if err != nil {
+			return nil, nil, errors.Join(err, s.Close())
+		}
+		s, err = c.AfterShared(ctx, tn, s, minLSN)
+		if err != nil {
+			return nil, nil, errors.Join(err, shared.Close())
+		}
+		gVer, dVer := shared.CatalogVersion(), s.CatalogVersion()
+		if gVer == sVer && dVer == sVer {
+			return s, shared, nil
+		}
+		target := max(targetVer, sVer, gVer, dVer)
+		if cerr := errors.Join(s.Close(), shared.Close()); cerr != nil {
+			return nil, nil, cerr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if err := c.deps.CatchUpCatalog(ctx, target, c.deps.ShardID, shardmap.GlobalID); err != nil {
+			return nil, nil, err
+		}
+		s, err = c.TenantSnapshot(ctx, tn, minLSN)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+}
+
+// AfterShared waits for tenant tn's RefKV ticket checks and ensures the
+// returned Tenant Shard snapshot is at or after both minLSN and ReadLSN. On
+// error, s is closed.
+func (c *Coordinator) AfterShared(ctx context.Context, tn tenant.Key, s *snapshots.Handle, minLSN logentry.LSN) (*snapshots.Handle, error) {
+	if err := c.deps.Barrier.WaitRefTickets(ctx, RefTenant(tn)); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	committed, err := c.deps.ReadLSN(ctx)
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	lsn := max(committed, minLSN)
+	if s.LSN() >= lsn {
+		return s, nil
+	}
+	if err := s.Close(); err != nil {
+		return nil, err
+	}
+	return c.deps.SnapshotAt(ctx, lsn, false)
+}
+
+// StmtReferences reports whether stmt can read a SHARED table in s's catalog.
+func StmtReferences(stmt syntax.Statement, s *snapshots.Handle) (bool, error) {
 	has, err := s.Catalog().HasSharedTables(s.Scan)
 	if err != nil || !has {
 		return false, err
 	}
-	return walkStmtForShared(stmt, s.Catalog().Reader(s.Get))
+	return WalkStmt(stmt, s.Catalog().Reader(s.Get))
 }
 
-// batchReferencesShared reports whether any statement in b can read a SHARED
-// table in the catalog of s.
-func batchReferencesShared(b *batchRun, s *snapshot) (bool, error) {
-	if len(b.parsed) == 0 {
+// BatchReferences reports whether any statement in parsed can read a SHARED
+// table in s's catalog.
+func BatchReferences(parsed []*syntax.Parsed, s *snapshots.Handle) (bool, error) {
+	if len(parsed) == 0 {
 		return false, nil
 	}
 	has, err := s.Catalog().HasSharedTables(s.Scan)
@@ -30,8 +202,8 @@ func batchReferencesShared(b *batchRun, s *snapshot) (bool, error) {
 		return false, err
 	}
 	cat := s.Catalog().Reader(s.Get)
-	for _, ps := range b.parsed {
-		ok, err := walkStmtForShared(ps.Statement, cat)
+	for _, ps := range parsed {
+		ok, err := WalkStmt(ps.Statement, cat)
 		if err != nil || ok {
 			return ok, err
 		}
@@ -39,13 +211,14 @@ func batchReferencesShared(b *batchRun, s *snapshot) (bool, error) {
 	return false, nil
 }
 
-// walkStmtForShared reports whether stmt can read a SHARED table of cat, as
-// sharedRefs decides.
-func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) {
+// WalkStmt reports whether stmt can read a SHARED table of cat. It may
+// over-approximate when a name path shares a link name, and never misses a
+// path that follows links to a SHARED table.
+func WalkStmt(stmt syntax.Statement, cat catalog.Reader) (bool, error) {
 	if stmt == nil {
 		return true, nil
 	}
-	r := &sharedRefs{cat: cat, objects: map[catalog.ObjectID]sharedObject{}, isOrigin: map[catalog.ObjectID]bool{}}
+	r := &refs{cat: cat, objects: map[catalog.ObjectID]sharedObject{}, isOrigin: map[catalog.ObjectID]bool{}}
 	// Check stmt before calling syntax.Walk so an unlisted Statement type
 	// conservatively counts as referencing SHARED tables instead of panicking.
 	act, err := r.visit(stmt)
@@ -74,56 +247,29 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 	return r.result()
 }
 
-// sharedRefs decides whether a statement can read a SHARED table: a request
-// of a tenant that reads none talks to no other shard, and so does not
-// depend on the Global Shard. A statement reads a SHARED table when it
-// names one; when it writes a table with an ENFORCED link to one, whose
-// write checks the target row; or when a path of its names follows LINKs
-// from an object that it names to one. A LINK that no path of the
-// statement follows reads nothing.
-//
-// It decides from the syntax, without the scopes of the names: a path can
-// start at any of its names, from any table, Stream, or Queue that the
-// statement names anywhere. So it can find a path that the binder resolves
-// to something else, such as a Struct field with the name of a link, and
-// it then reads the SHARED tables for nothing; it never misses a path that
-// follows links. The work is linear in the size of the statement: for each
-// name, it keeps the set of the objects where a path can be.
-type sharedRefs struct {
-	cat catalog.Reader
-	// objects caches the descriptors that the walk read.
-	objects map[catalog.ObjectID]sharedObject
-	// origins holds each table, Stream, and Queue that the statement names,
-	// once, and isOrigin marks them.
+type refs struct {
+	cat      catalog.Reader
+	objects  map[catalog.ObjectID]sharedObject
 	origins  []catalog.ObjectID
 	isOrigin map[catalog.ObjectID]bool
-	// paths holds the paths of names of the statement.
-	paths []namePath
-	// shared is true when the walk found that the statement can read a
-	// SHARED table.
-	shared bool
+	paths    []namePath
+	shared   bool
 }
 
-// sharedObject is what sharedRefs needs of a table, a Stream, or a Queue.
 type sharedObject struct {
 	found  bool
 	shared bool
 	links  []catalog.Link
 }
 
-// namePath is a path of names that can follow links: the parts of a column
-// reference and the fields after it, and the items of a projection x.(...)
-// at its end, which start where the names end.
 type namePath struct {
 	names []string
 	items []namePath
 }
 
-// linkEdge is a LINK of the object from to the table to.
 type linkEdge struct{ from, to catalog.ObjectID }
 
-// result reports whether the statement can read a SHARED table.
-func (r *sharedRefs) result() (bool, error) {
+func (r *refs) result() (bool, error) {
 	if r.shared || len(r.origins) == 0 {
 		return r.shared, nil
 	}
@@ -143,9 +289,7 @@ func (r *sharedRefs) result() (bool, error) {
 	return r.shared, nil
 }
 
-// links returns the LINKs of the origins and of each object that they lead
-// to, by their names.
-func (r *sharedRefs) links() (map[string][]linkEdge, error) {
+func (r *refs) links() (map[string][]linkEdge, error) {
 	edges := map[string][]linkEdge{}
 	seen := map[catalog.ObjectID]bool{}
 	for next := slices.Clone(r.origins); len(next) > 0; {
@@ -167,10 +311,7 @@ func (r *sharedRefs) links() (map[string][]linkEdge, error) {
 	return edges, nil
 }
 
-// follow follows the links of the path p from the objects at, and from each
-// origin at each name. It sets shared and returns true when a link leads
-// to a SHARED table.
-func (r *sharedRefs) follow(p namePath, at []catalog.ObjectID, edges map[string][]linkEdge) (bool, error) {
+func (r *refs) follow(p namePath, at []catalog.ObjectID, edges map[string][]linkEdge) (bool, error) {
 	for _, name := range p.names {
 		var next []catalog.ObjectID
 		for _, e := range edges[name] {
@@ -198,8 +339,7 @@ func (r *sharedRefs) follow(p namePath, at []catalog.ObjectID, edges map[string]
 	return false, nil
 }
 
-// object returns the descriptor of id, which the walk reads once.
-func (r *sharedRefs) object(id catalog.ObjectID) (sharedObject, error) {
+func (r *refs) object(id catalog.ObjectID) (sharedObject, error) {
 	if o, ok := r.objects[id]; ok {
 		return o, nil
 	}
@@ -223,9 +363,7 @@ func (r *sharedRefs) object(id catalog.ObjectID) (sharedObject, error) {
 	return o, nil
 }
 
-// origin adds the object id as an origin of the paths, and reads the
-// SHARED table id.
-func (r *sharedRefs) origin(id catalog.ObjectID) error {
+func (r *refs) origin(id catalog.ObjectID) error {
 	if r.isOrigin[id] {
 		return nil
 	}
@@ -242,10 +380,7 @@ func (r *sharedRefs) origin(id catalog.ObjectID) error {
 	return nil
 }
 
-// resolve returns the ID of the table, the Stream, the Queue, or the
-// Consumer that name names, and its kind, or false when it names none of
-// them.
-func (r *sharedRefs) resolve(name *syntax.ObjectName) (catalog.NameTarget, bool, error) {
+func (r *refs) resolve(name *syntax.ObjectName) (catalog.NameTarget, bool, error) {
 	if r.shared || name == nil || name.Name == nil {
 		return catalog.NameTarget{}, false, nil
 	}
@@ -267,9 +402,7 @@ func (r *sharedRefs) resolve(name *syntax.ObjectName) (catalog.NameTarget, bool,
 	return target, true, nil
 }
 
-// name adds the object that name names as an origin. A Consumer adds its
-// Stream, whose events it reads.
-func (r *sharedRefs) name(name *syntax.ObjectName) error {
+func (r *refs) name(name *syntax.ObjectName) error {
 	target, ok, err := r.resolve(name)
 	if err != nil || !ok {
 		return err
@@ -277,8 +410,7 @@ func (r *sharedRefs) name(name *syntax.ObjectName) error {
 	return r.target(target)
 }
 
-// target adds the object target as an origin, as name does.
-func (r *sharedRefs) target(target catalog.NameTarget) error {
+func (r *refs) target(target catalog.NameTarget) error {
 	switch target.Kind {
 	case catalog.KindTable, catalog.KindStream, catalog.KindQueue:
 		return r.origin(target.ID)
@@ -295,10 +427,7 @@ func (r *sharedRefs) target(target catalog.NameTarget) error {
 	return nil
 }
 
-// written adds the table that name names as an origin, and reads the SHARED
-// tables that its ENFORCED links point to: the write of a row checks that
-// the row it points to exists.
-func (r *sharedRefs) written(name *syntax.ObjectName) error {
+func (r *refs) written(name *syntax.ObjectName) error {
 	target, ok, err := r.resolve(name)
 	if err != nil || !ok {
 		return err
@@ -329,9 +458,7 @@ func (r *sharedRefs) written(name *syntax.ObjectName) error {
 	return nil
 }
 
-// objectArg adds the object that the argument a of a table function such as
-// dead_letters() names.
-func (r *sharedRefs) objectArg(a syntax.Expr) error {
+func (r *refs) objectArg(a syntax.Expr) error {
 	c, ok := a.(*syntax.ColumnRef)
 	if !ok || len(c.Parts) > 2 {
 		return nil
@@ -342,9 +469,7 @@ func (r *sharedRefs) objectArg(a syntax.Expr) error {
 	return r.name(syntax.UnqualifiedObjectName(c.Parts[len(c.Parts)-1]))
 }
 
-// visit records the origins and name paths of node n during syntax.Walk. A
-// statement of a type that it does not list can read any SHARED table.
-func (r *sharedRefs) visit(n syntax.Node) (syntax.WalkAction, error) {
+func (r *refs) visit(n syntax.Node) (syntax.WalkAction, error) {
 	if r.shared {
 		return syntax.WalkStop, nil
 	}
@@ -379,8 +504,6 @@ func (r *sharedRefs) visit(n syntax.Node) (syntax.WalkAction, error) {
 			if err := r.name(s.Stream); err != nil {
 				return syntax.WalkStop, err
 			}
-		// EXPLAIN runs nothing, START JOB registers a job, and the others take
-		// no expression that a request of a tenant runs: a tenant runs no DDL.
 		case *syntax.Explain, *syntax.StartJob, *syntax.Unparsed,
 			*syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue,
 			*syntax.PurgeTenant, *syntax.UnfenceTenant, *syntax.ExtendOn,
@@ -422,10 +545,7 @@ func (r *sharedRefs) visit(n syntax.Node) (syntax.WalkAction, error) {
 	return syntax.WalkContinue, nil
 }
 
-// fold adds the paths of the chain e: the names of its first operand and
-// of the fields after it, up to a projection or another operator, which
-// ends the path.
-func (r *sharedRefs) fold(e *syntax.Fold) error {
+func (r *refs) fold(e *syntax.Fold) error {
 	var err error
 	walk := func(n syntax.Node) syntax.WalkAction {
 		a, visitErr := r.visit(n)
@@ -463,7 +583,6 @@ func (r *sharedRefs) fold(e *syntax.Fold) error {
 	return nil
 }
 
-// projectPaths returns the paths of the items of a projection.
 func projectPaths(items []*syntax.ProjectItem) []namePath {
 	paths := make([]namePath, len(items))
 	for i, it := range items {

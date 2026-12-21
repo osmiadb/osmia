@@ -64,7 +64,7 @@ func (c *contender) fit([]exec.Result) error {
 	if !ok {
 		c.t.Fatal("no snapshot lives in a run of A")
 	}
-	r := aRun{alone: c.l.adj.(*testAdjudicator).alone.Load(), snapshot: snap}
+	r := aRun{alone: c.l.serial.(*testAdjudicator).alone.Load(), snapshot: snap}
 	c.runs = append(c.runs, r)
 	if concurrent := len(c.runs) - 1; !r.alone && concurrent < len(c.others) {
 		batch(c.t, c.l, c.others[concurrent]...)

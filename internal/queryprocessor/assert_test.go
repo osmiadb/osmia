@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -269,18 +270,18 @@ func TestDynamicCountBoundExecution(t *testing.T) {
 		step("INSERT INTO items (id, tag, m) VALUES (1, 10, MAP['a' => 1, 'b' => 2]), (2, 20, MAP['c' => 3])"),
 	)
 
-	// Verify prepared.params is populated by planCache.prepare.
+	// Verify prepared.Params is populated by plancache.Cache.Prepare.
 	tx := begin(t, l)
 	parsed, perr := syntax.Parse("SELECT id FROM items LIMIT $n")
 	if perr != nil {
 		t.Fatal(perr.DBError())
 	}
-	pr, err := (&planCache{}).prepare(tx, parsed, ParamMap{"n": {State: ParamValue, Value: types.Int64Value(1)}}, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+	pr, err := (&plancache.Cache{}).Prepare(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil, boundParamValues(ParamMap{"n": {State: ParamValue, Value: types.Int64Value(1)}}))
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	if len(pr.params) != 1 || pr.params[0].Name != "n" {
-		t.Fatalf("prepared.params = %+v, want [n]", pr.params)
+	if len(pr.Params) != 1 || pr.Params[0].Name != "n" {
+		t.Fatalf("prepared.params = %+v, want [n]", pr.Params)
 	}
 
 	// Map param_len must resolve to Entries() (2), NOT Len() (4).

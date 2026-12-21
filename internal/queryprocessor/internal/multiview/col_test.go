@@ -1,4 +1,4 @@
-package queryprocessor
+package multiview
 
 import (
 	"errors"
@@ -9,23 +9,20 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 )
 
-// The files of a table of a columnar view that fails to read its view, as
-// a query that a kill or the expiry of its snapshot ended does, are the
-// failure of the read. A view that reads gives the files of a table under
-// its lock, once: none for a table that has none.
 func TestAColumnarViewGivesTheFailureOfItsRead(t *testing.T) {
 	for _, reason := range []reasons.Error{reasons.QueryKilled, reasons.SnapshotExpired} {
 		want := dberr.New(reason, "the query ended")
-		read := func(func(View) error) error { return want }
+		read := func(func(snapshots.View) error) error { return want }
 		cv := &viewColumnar{state: accesstest.New(), read: read, decode: read}
 		if p, err := cv.TableProjection(7); !errors.Is(err, want) {
 			t.Errorf("the files of a view that fails with %v are %#v, %v; want the failure", reason, p, err)
 		}
 	}
 	locked := 0
-	read := func(fn func(View) error) error {
+	read := func(fn func(snapshots.View) error) error {
 		locked++
 		return fn(nil)
 	}
@@ -40,35 +37,28 @@ func TestAColumnarViewGivesTheFailureOfItsRead(t *testing.T) {
 	}
 }
 
-// Projected of a MultiView gives the failure of the read of the files of a
-// snapshot, such as the end of the snapshot, and does not report that the
-// snapshot holds no file, which would make a scan read the KV Store alone.
-// A snapshot that reads gives whether it holds a file of the table, and a
-// snapshot without a projection holds none.
 func TestProjectedOfAMultiViewGivesTheFailureOfTheReadOfTheFiles(t *testing.T) {
 	ended := errors.New("the snapshot ended")
-	snap := func(v View) *shardSnap { return &shardSnap{view: v} }
+	snap := func(v snapshots.View) *ShardSnap { return &ShardSnap{view: v} }
 	closed := snap(closingView{})
-	closed.closeView(ended)
-	// A snapshot that built its projection before it ended fails in the read
-	// of the files, not in the read of its view.
+	closed.CloseView(ended)
 	late := snap(projectionView{View: closingView{}, Projection: accesstest.New()})
 	if _, ok, err := late.columnar(); err != nil || !ok {
 		t.Fatalf("columnar of a snapshot with a projection = %v, %v; want it", ok, err)
 	}
-	late.closeView(ended)
+	late.CloseView(ended)
 	withFile := snap(probeView{View: closingView{}, Projection: accesstest.New()})
 	noFile := snap(projectionView{View: closingView{}, Projection: accesstest.New()})
 	for _, c := range []struct {
 		name  string
-		snaps []*shardSnap
+		snaps []*ShardSnap
 		want  bool
 		err   error
 	}{
-		{"ended", []*shardSnap{noFile, closed}, false, ended},
-		{"ended after its projection", []*shardSnap{noFile, late}, false, ended},
-		{"a file", []*shardSnap{noFile, withFile}, true, nil},
-		{"no file", []*shardSnap{noFile, snap(closingView{})}, false, nil},
+		{"ended", []*ShardSnap{noFile, closed}, false, ended},
+		{"ended after its projection", []*ShardSnap{noFile, late}, false, ended},
+		{"a file", []*ShardSnap{noFile, withFile}, true, nil},
+		{"no file", []*ShardSnap{noFile, snap(closingView{})}, false, nil},
 	} {
 		mv := &MultiView{dataShards: c.snaps}
 		got, err := mv.SnapshotProjected(7)
@@ -78,18 +68,15 @@ func TestProjectedOfAMultiViewGivesTheFailureOfTheReadOfTheFiles(t *testing.T) {
 	}
 }
 
-// projectionView is a View with the columnar projection of Projection.
 type projectionView struct {
-	View
+	snapshots.View
 	*accesstest.Projection
 }
 
 func (v projectionView) Columnar() (colpart.State, bool) { return v.Projection, true }
 
-// probeView is a View with the columnar projection of one file of one Row
-// Group, whose read of the values of the Row Group calls probe.
 type probeView struct {
-	View
+	snapshots.View
 	*accesstest.Projection
 	probe func() error
 }
@@ -100,13 +87,10 @@ func (v probeView) TableProjection(ids.ObjectID) colpart.TableProjection {
 	return probeParts{probePart{probe: v.probe}}
 }
 
-// closingView is a View without a columnar projection, whose close does
-// nothing.
-type closingView struct{ View }
+type closingView struct{ snapshots.View }
 
 func (closingView) Columnar() (colpart.State, bool) { return nil, false }
-
-func (closingView) Close() error { return nil }
+func (closingView) Close() error                    { return nil }
 
 type probeParts []colpart.PartView
 
@@ -130,12 +114,8 @@ func (r probeReader) Read(*colpart.ColBatch, int, int, []ids.ColumnID, colpart.S
 	return r.probe()
 }
 
-// The read of the values of a Row Group of a shard holds the read lock of
-// the snapshot: another decode of the snapshot can run at the same time,
-// and its close waits for the read. A read of the keys of the snapshot
-// holds its lock alone.
 func TestADecodeOfAShardSharesTheLockOfTheSnapshot(t *testing.T) {
-	sn := &shardSnap{}
+	sn := &ShardSnap{}
 	sn.view = probeView{View: closingView{}, Projection: accesstest.New(), probe: func() error {
 		if !sn.mu.TryRLock() {
 			return errors.New("a decode keeps the other decodes out")
@@ -165,7 +145,7 @@ func TestADecodeOfAShardSharesTheLockOfTheSnapshot(t *testing.T) {
 	if again, _, _ := sn.columnar(); again != cv {
 		t.Error("two columnar projections of one snapshot are two values")
 	}
-	if err := sn.read(func(View) error {
+	if err := sn.read(func(snapshots.View) error {
 		if sn.mu.TryRLock() {
 			sn.mu.RUnlock()
 			return errors.New("a decode can run during a read of the keys")
@@ -175,7 +155,7 @@ func TestADecodeOfAShardSharesTheLockOfTheSnapshot(t *testing.T) {
 		t.Error(err)
 	}
 	closed := errors.New("the snapshot closed")
-	sn.closeView(closed)
+	sn.CloseView(closed)
 	if err := r.Read(&colpart.ColBatch{}, 0, 1, nil, colpart.SysAll); !errors.Is(err, closed) {
 		t.Errorf("a decode after the close gives %v, want %v", err, closed)
 	}

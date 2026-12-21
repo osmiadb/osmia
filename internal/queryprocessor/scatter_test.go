@@ -33,6 +33,9 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -94,7 +97,7 @@ type instrumentedStorage struct {
 
 func (st instrumentedStorage) View() (View, error) {
 	if st.s.stopped.Load() {
-		return nil, stateStopped()
+		return nil, snapshots.StateStopped()
 	}
 	v, err := st.s.machine.Views().View()
 	if err != nil {
@@ -110,7 +113,7 @@ func (st instrumentedStorage) Wait(lsn logentry.LSN) <-chan struct{} {
 
 func (st instrumentedStorage) Applied() (logentry.LSN, error) {
 	if st.s.stopped.Load() {
-		return 0, stateStopped()
+		return 0, snapshots.StateStopped()
 	}
 	return st.s.machine.Views().Applied()
 }
@@ -216,7 +219,7 @@ func (r *multiRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, err
 	<-r.meta.machine.Views().Wait(lsn)
 	v, err := r.meta.machine.Views().View()
 	if err != nil {
-		return 0, stateStopped()
+		return 0, snapshots.StateStopped()
 	}
 	defer func() { _ = v.Close() }()
 	return v.CatalogVersion(), nil
@@ -237,7 +240,7 @@ func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LS
 		return err
 	}
 	if minVersion > committed {
-		return futureCatalogVersionError(minVersion, committed)
+		return multiview.FutureCatalogVersionError(minVersion, committed)
 	}
 	return nil
 }
@@ -854,7 +857,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 	if len(got.Rows) != 5 {
 		t.Fatalf("LIMIT 5 returned %d rows, want 5", len(got.Rows))
 	}
-	const maxKeysPerShard = int64(2 * (queryChunkKeys + 1))
+	const maxKeysPerShard = int64(2 * (multiview.ChunkKeys + 1))
 	var totalKeys int64
 	for _, sh := range e.router.dataShards {
 		scanned := sh.keysScanned.Load()
@@ -923,7 +926,7 @@ func TestMultiViewLimitStopsSiblingScansAtChunkBound(t *testing.T) {
 		if len(out.Rows) != 5 {
 			t.Fatalf("LIMIT 5 returned %d rows, want 5", len(out.Rows))
 		}
-		const maxKeysPerShard = int64(2 * (queryChunkKeys + 1))
+		const maxKeysPerShard = int64(2 * (multiview.ChunkKeys + 1))
 		var totalKeys int64
 		for _, sh := range e.router.dataShards {
 			scanned := sh.keysScanned.Load()
@@ -1338,49 +1341,55 @@ func (r *routing) put(t *testing.T, sh *instrumentedShard, key, val []byte) {
 	<-sh.machine.Views().Wait(ans.LSN)
 }
 
-// multiView opens a MultiView covering Meta, Shard 0, and all Data Shards,
-// which the test closes at its end.
-func (r *routing) multiView(t *testing.T) *MultiView {
+func (r *routing) multiView(t *testing.T) *multiview.MultiView {
+	t.Helper()
+	return r.multiViewWith(t, nil)
+}
+
+func (r *routing) multiViewWith(t *testing.T, tweak func(*multiview.OpenConfig)) *multiview.MultiView {
 	t.Helper()
 	e := r.e
-	metaSnap, err := openShardSnapshot(t.Context(), e.router.Meta())
+	router := mvRouterAdapter{e.router}
+	metaSnap, err := multiview.OpenShardSnapshot(t.Context(), router.Meta())
 	if err != nil {
 		t.Fatal(err)
 	}
-	globalSnap, err := openShardSnapshot(t.Context(), e.router.Global())
+	globalSnap, err := multiview.OpenShardSnapshot(t.Context(), router.Global())
 	if err != nil {
-		metaSnap.closeView(errQueryEnded)
+		metaSnap.CloseView(multiview.ErrQueryEnded)
 		t.Fatal(err)
 	}
-	qctx, qcancel := context.WithCancel(t.Context())
-	mv := &MultiView{
-		router:    e.router,
-		ctx:       qctx,
-		cancel:    qcancel,
-		meta:      metaSnap,
-		global:    globalSnap,
-		shared:    globalSnap,
-		byID:      map[ids.ShardID]*shardSnap{metaSnap.id: metaSnap, globalSnap.id: globalSnap},
-		all:       []*shardSnap{metaSnap, globalSnap},
-		catalog:   e.catalogs.Take(metaSnap.view.CatalogVersion()),
-		catalogs:  e.catalogs,
-		tableType: map[catalog.ObjectID]ids.TenantTypeID{},
-	}
-	for _, ds := range e.router.DataShards() {
-		sn, err := openShardSnapshot(t.Context(), ds)
+	var dataSnaps []*multiview.ShardSnap
+	for _, ds := range router.DataShards() {
+		sn, err := multiview.OpenShardSnapshot(t.Context(), ds)
 		if err != nil {
-			_ = mv.close()
+			metaSnap.CloseView(multiview.ErrQueryEnded)
+			globalSnap.CloseView(multiview.ErrQueryEnded)
+			for _, open := range dataSnaps {
+				open.CloseView(multiview.ErrQueryEnded)
+			}
 			t.Fatal(err)
 		}
-		mv.dataShards = append(mv.dataShards, sn)
-		mv.byID[ds.ID()] = sn
-		mv.all = append(mv.all, sn)
+		dataSnaps = append(dataSnaps, sn)
 	}
-	req := newRequest(t.Context(), tenant.Key{})
-	mv.acct = req.Transaction(mv.checkExpired)
+	cfg := multiview.OpenConfig{
+		Router:   router,
+		Meta:     metaSnap,
+		Global:   globalSnap,
+		Shared:   nil,
+		Data:     dataSnaps,
+		Cross:    false,
+		Taken:    time.Time{},
+		Catalogs: e.catalogs,
+		Request:  newRequest(t.Context(), tenant.Key{}),
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	mv := multiview.Open(t.Context(), cfg)
 	t.Cleanup(func() {
-		if err := mv.close(); err != nil {
-			t.Errorf("mv.close: %v", err)
+		if err := mv.Close(); err != nil {
+			t.Errorf("mv.Close: %v", err)
 		}
 	})
 	return mv
@@ -1661,15 +1670,15 @@ func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testi
 	r.put(t, global, auto, []byte("auto"))
 	r.put(t, global, rowID, []byte("row-id"))
 	r.put(t, projection, rowMap, []byte("row-map"))
-	mv := r.multiView(t)
-	for _, sn := range mv.dataShards {
-		if sn.id == ids.ShardID(projection.id) {
-			mv.shared = sn
+	mv := r.multiViewWith(t, func(cfg *multiview.OpenConfig) {
+		for _, sn := range cfg.Data {
+			if sn.ID() == ids.ShardID(projection.id) {
+				cfg.Shared = sn
+				return
+			}
 		}
-	}
-	if mv.shared == mv.global {
 		t.Fatal("no snapshot stands for the projection")
-	}
+	})
 	for _, tc := range []struct {
 		key  []byte
 		on   *instrumentedShard
@@ -2050,7 +2059,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 		muts = append(muts, logentry.TablePut{Key: ageKey, Value: []byte{}})
 		writes = append(writes, commitrequest.Point(ageKey))
 
-		ans, err := proc.adj.Commit(e.t.Context(), commitrequest.Request{
+		ans, err := proc.committer.Commit(e.t.Context(), commitrequest.Request{
 			Snapshot:           log.CommittedLSN(),
 			Writes:             writes,
 			Mutations:          muts,
@@ -2060,7 +2069,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 			e.t.Fatalf("commit DLQ keys: ans=%+v err=%v", ans, err)
 		}
 		<-m.Views().Wait(ans.LSN)
-		proc.adj.Release(ans.Ticket)
+		proc.waiter.Release(ans.Ticket)
 	}
 
 	commitDLQ(targetShard.proc, targetShard.log, targetShard.machine, streamID.ID, consumerID.ID)
@@ -2222,8 +2231,8 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 
 // blobBytes is the size of the value of a row of newBlobsEnv. A merged scan
 // leaves a value out of a chunk when the value is larger than
-// queryChunkBytes, and blobBytes is four times as large.
-const blobBytes = 4 * queryChunkBytes
+// multiview.ChunkBytes, and blobBytes is four times as large.
+const blobBytes = 4 * multiview.ChunkBytes
 
 // midScanBound is the most memory that a merged scan over the blobs of
 // newBlobsEnv may hold at one time: one large row and its decoded copies.
@@ -2299,9 +2308,9 @@ func underMergedScan(stack []uintptr) bool {
 			}
 		}
 		for _, name := range []string{
-			"queryprocessor.(*MultiView).scanMerged",
-			"queryprocessor.scanChunkFromSnap",
-			"queryprocessor.(*shardStream)",
+			"multiview.(*MultiView).scanMerged",
+			"multiview.scanChunkFromSnap",
+			"multiview.(*shardStream)",
 		} {
 			if strings.Contains(f.Function, name) {
 				return true
@@ -2443,8 +2452,21 @@ func TestACrossTenantQueryOfASharedTableTakesItsSnapshotsAgainAfterAWrite(t *tes
 	for i, sid := range shardmap.DefaultDataShardIDs() {
 		e.execTenant(byShard[sid][0], step(fmt.Sprintf("INSERT INTO items (id, plan) VALUES (%d, 1)", i+1)))
 	}
-	ref := &countingRef{testRef: e.query.ref.(testRef)}
-	e.query.ref = ref
+	ref := &countingRef{testRef: e.query.sharedRefs.Ref().(testRef)}
+	e.query.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+		IsTenantShard:     false,
+		ShardID:           e.query.shardID,
+		Barrier:           e.query.barrier,
+		Ref:               ref,
+		Snapshots:         e.query.snapshots,
+		Catalogs:          e.query.catalogs,
+		Now:               e.query.now,
+		ReadLSN:           e.query.readLSN,
+		ConfirmedSnapshot: e.query.confirmedSnapshot,
+		SnapshotAt:        e.query.snapshot,
+		CatchUpCatalog:    e.query.router.CatchUpCatalog,
+		MinCatalogVersion: minCatalogVersion,
+	})
 	const sql = "CROSS TENANT SELECT i.id, (SELECT p.lim FROM plans AS p WHERE p.id = i.plan) FROM items AS i ORDER BY i.id"
 	for _, moved := range []int32{0, 1} {
 		ref.reads.Store(0)
@@ -2567,29 +2589,37 @@ func TestACrossTenantQueryTakesTheLatestTimeOfItsShards(t *testing.T) {
 // each shard of a CROSS TENANT query runs at one time.
 func TestShardViewsHaveTheTimeOfTheirQuery(t *testing.T) {
 	e := newMultiEnv(t)
-	var snaps []*shardSnap
-	byID := map[ids.ShardID]*shardSnap{}
-	for _, sh := range e.router.DataShards() {
-		sn, err := openShardSnapshot(t.Context(), sh)
+	router := mvRouterAdapter{e.router}
+	var snaps []*multiview.ShardSnap
+	for _, sh := range router.DataShards() {
+		sn, err := multiview.OpenShardSnapshot(t.Context(), sh)
 		if err != nil {
+			for _, open := range snaps {
+				open.CloseView(multiview.ErrQueryEnded)
+			}
 			t.Fatal(err)
 		}
-		defer sn.closeView(errQueryEnded)
-		byID[sh.ID()] = sn
 		snaps = append(snaps, sn)
 	}
-	mv := &MultiView{
-		router: e.router, ctx: t.Context(), cross: true, byID: byID, dataShards: snaps, all: snaps,
-		taken: t0.Add(time.Hour), tableType: map[catalog.ObjectID]ids.TenantTypeID{},
-		acct: account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }),
-	}
+	mv := multiview.Open(t.Context(), multiview.OpenConfig{
+		Router:   router,
+		Meta:     nil,
+		Global:   nil,
+		Shared:   nil,
+		Data:     snaps,
+		Cross:    true,
+		Taken:    t0.Add(time.Hour),
+		Catalogs: nil,
+		Request:  account.NewRequest(t.Context(), tenant.Key{}, account.User),
+	})
+	t.Cleanup(func() { _ = mv.Close() })
 	views := mv.ShardViews()
 	if len(views) != len(snaps) {
 		t.Fatalf("ShardViews gives %d views, want %d", len(views), len(snaps))
 	}
 	for i, v := range views {
 		if got := v.Txn.Time(); !got.Equal(mv.Time()) {
-			t.Errorf("the view of %s has the time %v, want the time %v of the query", snaps[i].id, got, mv.Time())
+			t.Errorf("the view of %s has the time %v, want the time %v of the query", snaps[i].ID(), got, mv.Time())
 		}
 	}
 }

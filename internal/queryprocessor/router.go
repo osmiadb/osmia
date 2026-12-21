@@ -2,8 +2,6 @@ package queryprocessor
 
 import (
 	"context"
-	"fmt"
-	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -13,8 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -32,72 +30,41 @@ func minCatalogVersion(ctx context.Context) (logentry.LSN, bool) {
 	return v, ok
 }
 
-// Shard is a single shard (Meta, Shard 0, or a tenant Data Shard) as the
-// Query Processor reads snapshots from it and accounts in-flight slots on it.
+// Shard is a single shard (Meta, Shard 0, or a tenant Data Shard).
 type Shard interface {
-	// ID returns the canonical shard ID ("meta", "global", or "shard_1"..).
 	ID() ids.ShardID
-	// Storage returns the State Machine view source of this shard.
 	Storage() Storage
-	// Journal returns the Journal of this shard.
 	Journal() Journal
-	// LeaderTime returns the current leader time on this shard.
 	LeaderTime() time.Time
-	// BeginInFlight acquires one in-flight query/transaction slot on this
-	// shard, returning a release function to call when done.
 	BeginInFlight() (release func(), err error)
-	// Processor returns the independent per-shard Processor owned by this
-	// shard, and false when the shard shares its caller's Processor.
 	Processor() (*Processor, bool)
 }
 
 // ShardRouter routes shard lookups and catalog catch-up across Meta, Shard 0,
 // and tenant Data Shards.
 type ShardRouter interface {
-	// Meta returns the Meta shard holding the catalog, auth, and ShardMap.
 	Meta() Shard
-	// Global returns the Global Shard ("global") holding shared untenantable tables.
 	Global() Shard
-	// DataShards returns all tenant Data Shards ("shard_1".."shard_8").
 	DataShards() []Shard
-	// ShardForTenant returns the Data Shard that owns the tenant ID tenantID
-	// of the tenant type typeID.
 	ShardForTenant(typeID ids.TenantTypeID, tenantID string) (Shard, error)
-	// MetaCatalogVersion returns Meta's current committed catalog version.
 	MetaCatalogVersion(ctx context.Context) (logentry.LSN, error)
-	// CatchUpCatalog validates minVersion against Meta's committed catalog
-	// version (returning INVALID_VALUE if minVersion is greater) and ensures
-	// the named shards have caught up to at least minVersion.
 	CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error
-	// DropOutbox discards the undelivered events of EMIT ASYNC INTO that
-	// d names, on each Data Shard that holds such events, and returns the
-	// number of the events that it discarded on each shard where it
-	// discarded any. A failure before it changed a shard returns the error
-	// of that shard, such as LEADER_UNAVAILABLE, and a failure after it
-	// returns COMMIT_RESULT_UNKNOWN.
 	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
 }
 
-// OutboxDrop is what a DROP OUTBOX discards: the undelivered events of
-// EMIT ASYNC INTO of the sender Tenant for FROM, or for the receiver Tenant
-// for TO (To is true), and only those to the Stream or the Queue Target
-// when Target is set. keyspace.NoTenant is the Global Shard as a sender,
-// and the Streams and the Queues without TENANT KEY as a receiver.
+// OutboxDrop describes what DROP OUTBOX discards.
 type OutboxDrop struct {
 	To     bool
 	Tenant keyspace.Tenant
 	Target opt.Val[ids.ObjectID]
 }
 
-// ShardDiscardCount is the number of the events that a DROP OUTBOX
-// discarded on one shard.
+// ShardDiscardCount is the number of events discarded on one shard.
 type ShardDiscardCount struct {
 	ShardID ids.ShardID
 	Count   uint64
 }
 
-// singleShard is the default 1-shard adapter backing Processor when Config.Router
-// is nil.
 type singleShard struct {
 	reader *reader
 }
@@ -130,7 +97,7 @@ func (r singleShardRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN
 	}
 	v, err := r.shard.reader.storage.View()
 	if err != nil {
-		return 0, stateStopped()
+		return 0, snapshots.StateStopped()
 	}
 	ver := v.CatalogVersion()
 	if cerr := v.Close(); cerr != nil {
@@ -145,19 +112,63 @@ func (r singleShardRouter) CatchUpCatalog(ctx context.Context, minVersion logent
 		return err
 	}
 	if minVersion > committed {
-		return futureCatalogVersionError(minVersion, committed)
+		return multiview.FutureCatalogVersionError(minVersion, committed)
 	}
 	return nil
 }
 
-// DropOutbox fails with UNIMPLEMENTED: a Processor without a router of
-// shards sends no event of EMIT ASYNC INTO to another shard.
 func (singleShardRouter) DropOutbox(context.Context, OutboxDrop) ([]ShardDiscardCount, error) {
 	return nil, dberr.New(reasons.Unimplemented, "this server runs DROP OUTBOX only with the shards of a node")
 }
 
-func futureCatalogVersionError(requested, committed logentry.LSN) error {
-	return dberr.New(reasons.InvalidValue, fmt.Sprintf("the requested x-osmia-min-catalog-version %d exceeds the committed catalog version %d", requested, committed))
+// mvShardAdapter narrows Shard to multiview.Shard without exposing *Processor
+// to internal/multiview.
+type mvShardAdapter struct{ sh Shard }
+
+func (a mvShardAdapter) ID() ids.ShardID                { return a.sh.ID() }
+func (a mvShardAdapter) Storage() snapshots.Storage     { return a.sh.Storage() }
+func (a mvShardAdapter) Journal() snapshots.Journal     { return a.sh.Journal() }
+func (a mvShardAdapter) LeaderTime() time.Time          { return a.sh.LeaderTime() }
+func (a mvShardAdapter) BeginInFlight() (func(), error) { return a.sh.BeginInFlight() }
+func (a mvShardAdapter) Snapshots() (*snapshots.Registry, bool) {
+	sp, ok := a.sh.Processor()
+	if !ok {
+		return nil, false
+	}
+	return sp.snapshots, true
+}
+func (a mvShardAdapter) WaitAllRefTickets(ctx context.Context) error {
+	sp, ok := a.sh.Processor()
+	if !ok {
+		return nil
+	}
+	return sp.barrier.WaitAllRefTickets(ctx)
+}
+
+type mvRouterAdapter struct{ r ShardRouter }
+
+func (a mvRouterAdapter) Meta() multiview.Shard   { return mvShardAdapter{a.r.Meta()} }
+func (a mvRouterAdapter) Global() multiview.Shard { return mvShardAdapter{a.r.Global()} }
+func (a mvRouterAdapter) DataShards() []multiview.Shard {
+	src := a.r.DataShards()
+	out := make([]multiview.Shard, len(src))
+	for i, sh := range src {
+		out[i] = mvShardAdapter{sh}
+	}
+	return out
+}
+func (a mvRouterAdapter) ShardForTenant(typeID ids.TenantTypeID, tenantID string) (multiview.Shard, error) {
+	sh, err := a.r.ShardForTenant(typeID, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	return mvShardAdapter{sh}, nil
+}
+func (a mvRouterAdapter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
+	return a.r.MetaCatalogVersion(ctx)
+}
+func (a mvRouterAdapter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error {
+	return a.r.CatchUpCatalog(ctx, minVersion, shardIDs...)
 }
 
 func (p *Processor) catchUpCatalog(ctx context.Context, shardIDs ...ids.ShardID) error {
@@ -171,138 +182,10 @@ func (p *Processor) catchUpCatalog(ctx context.Context, shardIDs ...ids.ShardID)
 	return p.router.CatchUpCatalog(ctx, minVer, shardIDs...)
 }
 
-// queryScope is the mode of a Query, which decides the shards that it reads.
-type queryScope int
-
-const (
-	// scopeTenant is a Query with a tenant: it reads the Data Shard of the
-	// tenant, and the SHARED tables.
-	scopeTenant queryScope = iota
-	// scopeGlobal is a Query without a tenant and without CROSS TENANT: it
-	// reads the tables, the Streams, and the DLQs of the Global Shard alone.
-	// A view of the namespace system of totals reads every Data Shard too,
-	// and a Query that reads only views of the catalog or of the node opens
-	// no Data Shard.
-	scopeGlobal
-	// scopeCross is a CROSS TENANT query: it reads every Data Shard, and the
-	// SHARED tables from the projection of the node.
-	scopeCross
-)
-
-// crossTenant reports whether the statement s is a CROSS TENANT query, or
-// an EXPLAIN of one.
 func crossTenant(s syntax.Statement) bool {
 	if e, ok := s.(*syntax.Explain); ok {
 		s = e.Statement
 	}
 	q, ok := s.(*syntax.Query)
 	return ok && q.CrossTenant
-}
-
-// shardNeeds describes which shard groups a bound query plan accesses:
-// the Data Shards, for the rows and the events of the tenants, and the
-// shard of the tables without a tenant column.
-type shardNeeds struct {
-	global     bool
-	dataShards bool
-	// allShards is true when the plan reads a view of the namespace system
-	// of totals, which sums the Global Shard and every Tenant Shard.
-	allShards bool
-	// globalShard is true when the plan reads the rows without a tenant of
-	// a view of the namespace system, which are on the Global Shard, also
-	// in a CROSS TENANT query.
-	globalShard bool
-	// catalogOnly is true when the plan reads views of the namespace system
-	// that read no shard, and nothing else, or is an EXPLAIN: it opens no
-	// Data Shard.
-	catalogOnly bool
-}
-
-// planNeeds returns the shards that the plan p reads. An EXPLAIN reads the
-// catalog alone: it shows the reads of its statement, and runs none of them.
-func planNeeds(p plan.Plan) shardNeeds {
-	if _, ok := p.(*plan.Explain); ok {
-		return shardNeeds{catalogOnly: true}
-	}
-	var needs shardNeeds
-	for _, s := range plan.Scans(p) {
-		if s.Table.Def.HasTenant() {
-			needs.dataShards = true
-		} else {
-			needs.global = true
-		}
-	}
-	for _, path := range plan.Paths(p) {
-		if path.Target.Def.HasTenant() {
-			needs.dataShards = true
-		} else {
-			needs.global = true
-		}
-	}
-	if len(plan.StreamScans(p)) > 0 {
-		needs.dataShards = true
-	}
-	views, shardViews := 0, 0
-	var roots []plan.Node
-	if sel, ok := p.(*plan.Select); ok {
-		for _, r := range sel.Runs() {
-			roots = append(roots, r.Root)
-		}
-	}
-	roots = append(roots, plan.Subqueries(p)...)
-	plan.Walk(func(n plan.Node) {
-		switch n := n.(type) {
-		case *plan.SystemView:
-			views++
-			if viewNeeds(n, &needs) {
-				shardViews++
-			}
-		case *plan.DeadLetterScan, *plan.UnsettledScan:
-			needs.dataShards = true
-		}
-	}, roots...)
-	needs.catalogOnly = views > 0 && shardViews == 0 && !needs.global && !needs.dataShards
-	return needs
-}
-
-// viewNeeds adds to needs the shards that the view n reads in its mode, as
-// catalog.SystemViewSpecOf gives its source. It reports whether the view
-// reads a shard.
-func viewNeeds(n *plan.SystemView, needs *shardNeeds) bool {
-	switch catalog.SystemViewSpecOf(n.View).Source {
-	case catalog.SourceAllShards:
-		needs.allShards = true
-	case catalog.SourceTenantShards:
-		needs.dataShards = true
-	case catalog.SourceDualPartition:
-		switch n.Mode {
-		case catalog.ModeTenant:
-			needs.dataShards = true
-		case catalog.ModeNoTenant:
-			needs.globalShard = true
-		case catalog.ModeCrossTenant:
-			needs.dataShards, needs.globalShard = true, true
-		}
-	case catalog.SourceMetaOnly, catalog.SourceNode:
-		return false
-	}
-	return true
-}
-
-// sharedTables returns the object IDs of the tables without a tenant column
-// that the plan p reads, each once.
-func sharedTables(p plan.Plan) []ids.ObjectID {
-	var tables []ids.ObjectID
-	add := func(t *catalog.Table) {
-		if !t.HasTenant() && !slices.Contains(tables, t.ID) {
-			tables = append(tables, t.ID)
-		}
-	}
-	for _, s := range plan.Scans(p) {
-		add(s.Table.Def)
-	}
-	for _, path := range plan.Paths(p) {
-		add(path.Target.Def)
-	}
-	return tables
 }

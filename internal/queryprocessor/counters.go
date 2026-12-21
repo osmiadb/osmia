@@ -10,28 +10,21 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 )
 
-// leader is what the leader gives the transactions outside their snapshots:
-// the object IDs and the numbers of the counters of the AUTO_INCREMENT
-// columns, which the Adjudicator gives. The Adjudicator reads a counter that
-// it does not hold from the last state that the State Machine applied. The
-// transaction of a run alone takes its numbers through the run, which holds
-// the token that an append of the Adjudicator needs.
+// leader provides object IDs and counter numbers to transactions using only the
+// narrow ObjectIDAllocator and NumberAllocator roles (or the Alone run's
+// allocator during serialized execution).
 type leader struct {
-	p *Processor
-	// alone is the run alone of the transaction, or nil.
-	alone Alone
+	ids         ObjectIDAllocator
+	num         NumberAllocator
+	alone       Alone
+	waitApplied func(ctx context.Context, lsn logentry.LSN) error
+	storage     Storage
 }
 
-// numbers is the part of the Adjudicator and of a run alone that gives the
-// numbers of the counters.
-type numbers interface {
-	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
-	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error)
-}
-
-func (l leader) NewObjectID() (uint64, error) { return l.p.adj.NewObjectID() }
+func (l leader) NewObjectID() (uint64, error) { return l.ids.NewObjectID() }
 
 func (l leader) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN) (uint64, error) {
 	return l.numbers().TakeNumber(ctx, m, limit, floor, snapshot, l.read(ctx, m.Key))
@@ -43,26 +36,21 @@ func (l leader) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.Co
 	})
 }
 
-// numbers returns the run alone of the transaction, or the Adjudicator.
-func (l leader) numbers() numbers {
+func (l leader) numbers() NumberAllocator {
 	if l.alone != nil {
 		return l.alone
 	}
-	return l.p.adj
+	return l.num
 }
 
-// read returns the read of the counter at key: it waits until the State
-// Machine applied the entry at the LSN from, and reads the counter in the
-// last state that the State Machine applied. It fails when ctx ends first,
-// and when the State Machine stopped.
 func (l leader) read(ctx context.Context, key []byte) commitrequest.ReadCounter {
 	return func(from logentry.LSN) (uint64, logentry.LSN, error) {
-		if err := l.p.waitApplied(ctx, from); err != nil {
+		if err := l.waitApplied(ctx, from); err != nil {
 			return 0, 0, err
 		}
-		view, err := l.p.storage.View()
+		view, err := l.storage.View()
 		if err != nil {
-			return 0, 0, stateStopped()
+			return 0, 0, snapshots.StateStopped()
 		}
 		at := view.LSN()
 		value, found, err := view.Get(key)
@@ -80,9 +68,6 @@ func (l leader) read(ctx context.Context, key []byte) commitrequest.ReadCounter 
 }
 
 // ReadChunk returns a commitrequest.ReadChunk callback backed by s.View().
-// It waits until s has applied at least from, opens a View, reads key, closes
-// the View, and returns a cloned copy of the value (no value when the key is
-// absent) alongside the View's LSN.
 func ReadChunk(s Storage) commitrequest.ReadChunk {
 	return func(ctx context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 		select {
@@ -91,11 +76,11 @@ func ReadChunk(s Storage) commitrequest.ReadChunk {
 			return opt.None[[]byte](), 0, ctx.Err()
 		}
 		if _, err := s.Applied(); err != nil {
-			return opt.None[[]byte](), 0, stateStopped()
+			return opt.None[[]byte](), 0, snapshots.StateStopped()
 		}
 		view, err := s.View()
 		if err != nil {
-			return opt.None[[]byte](), 0, stateStopped()
+			return opt.None[[]byte](), 0, snapshots.StateStopped()
 		}
 		at := view.LSN()
 		value, found, err := view.Get(key)

@@ -13,6 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -103,10 +105,10 @@ func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.K
 // fails with the error of the fence or of the bind, or with UNIMPLEMENTED
 // when the statement binds.
 func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard ids.ShardID) error {
-	if err := p.begin(kindQuery); err != nil {
+	if err := p.slots.Begin(kindQuery); err != nil {
 		return err
 	}
-	defer p.end(kindQuery)
+	defer p.slots.End(kindQuery)
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return err
 	}
@@ -114,16 +116,15 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 	if err != nil {
 		return err
 	}
-	q := &queryRead{snapshot: s, view: s.View}
-	q.acct = req.Transaction(func() error { return p.snapshots.check(s.entry, holderQuery) })
+	q := multiview.NewSingleView(s, nil, req)
 	err = p.admitRead(s.Get, req.Tenant(), fence)
 	if err == nil {
-		_, err = p.plans.prepare(q, parsed, params, bind.Request{Scope: bind.ScopeOf(q.Tenant())}, nil)
+		_, err = p.plans.Prepare(q, parsed, bind.Request{Scope: bind.ScopeOf(q.Tenant())}, nil, boundParamValues(params))
 	}
 	if err == nil {
 		err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")
 	}
-	if cerr := q.close(); cerr != nil {
+	if cerr := q.Close(); cerr != nil {
 		return errors.Join(err, cerr)
 	}
 	return err
@@ -164,7 +165,7 @@ func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql strin
 					owner = sp
 				}
 			}
-			cur, fenced, err := owner.liveFence(tn)
+			cur, fenced, err := owner.fences.TenantFence(sharedrefs.RefTenant(tn))
 			if err != nil {
 				return err
 			}

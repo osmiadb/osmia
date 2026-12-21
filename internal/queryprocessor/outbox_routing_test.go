@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -164,7 +165,7 @@ func TestSystemShardLookupOfOneShardReadsItsShardWithTheStatement(t *testing.T) 
 	}
 	got := map[ids.ShardID]string{}
 	band := outboxkey.OutboxShardMetaSpan()
-	if err := r.e.query.systemShardLookup(t.Context(), tn, local)(band.Start, band.End, func(shardID ids.ShardID, _, value []byte) error {
+	if err := multiview.SystemShardLookupFunc(mvRouterAdapter{r.e.query.router}, t.Context(), tn, local)(band.Start, band.End, func(shardID ids.ShardID, _, value []byte) error {
 		if _, ok := got[shardID]; ok {
 			t.Fatalf("the lookup read the shard %s twice", shardID)
 		}

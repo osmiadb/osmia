@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -41,7 +42,7 @@ func TestARunAloneDecidesTheNamesOnItsSnapshot(t *testing.T) {
 		step("EMIT INTO s (type, payload) VALUES ('second', X'') VISIBLE AFTER INTERVAL '1 minute' NAMED 'n' ON CONFLICT IGNORE"),
 		step("EMIT INTO s (type, payload) VALUES ('other', X'')"),
 	}
-	res, err := l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
+	res, err := l.runAlone(t.Context(), batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
 	if err != nil || res[0].ChangedCount != opt.Some[uint64](0) || res[1].ChangedCount != opt.Some[uint64](1) {
 		t.Fatalf("the batch that ran alone = %v, %v, want changed_count 0 and 1", res, err)
 	}
@@ -79,7 +80,7 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 			id++
 			runInTenant(t, l, tx, tenant.Key{}, read, step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			between()
-			err := l.commit(t.Context(), tx, l.adj.Commit)
+			err := commitTx(t.Context(), l, tx, l.committer.Commit)
 			if _, ok := errors.AsType[conflictError](err); ok != conflict || !ok && err != nil {
 				t.Errorf("the commit = %v, want a conflict %t", err, conflict)
 			}
@@ -148,7 +149,7 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 				t.Fatalf("%s has counts (matched=%v changed=%v), want %d", read.SQL, res[0].MatchedCount, res[0].ChangedCount, count)
 			}
 			between()
-			err := l.commit(t.Context(), tx, l.adj.Commit)
+			err := commitTx(t.Context(), l, tx, l.committer.Commit)
 			if _, ok := errors.AsType[conflictError](err); ok != conflict || !ok && err != nil {
 				t.Errorf("the commit = %v, want a conflict %t", err, conflict)
 			}

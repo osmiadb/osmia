@@ -4,8 +4,6 @@ import (
 	"errors"
 
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"testing"
 
@@ -14,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -127,7 +126,7 @@ type cacheRun struct {
 
 // runCached runs c in a new transaction of the tenant tn on the last
 // committed state of l, with the plans of plans.
-func runCached(t *testing.T, l *Processor, plans *planCache, tn tenant.Key, c cacheCase) cacheRun {
+func runCached(t *testing.T, l *Processor, plans *plancache.Cache, tn tenant.Key, c cacheCase) cacheRun {
 	t.Helper()
 	tx := beginIn(t, l, tn)
 	if c.readOnly {
@@ -187,25 +186,20 @@ func errorText(err error) string {
 func TestAPlanFromTheCacheRunsInTheTenantOfItsTransaction(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	a, b, seven, bad := setUpCacheObjects(t, l)
-	plans := &planCache{}
+	plans := &plancache.Cache{}
 	cases := cacheCases()
-	keys := map[string]bool{}
 	for _, c := range cases {
-		keys[fmt.Sprint(c.step.SQL, c.readOnly, c.pageSize > 0)] = true
 		tenants := []tenant.Key{a, b, a}
 		if strings.Contains(c.step.SQL, "nums") {
 			tenants = []tenant.Key{seven, bad, seven}
 		}
 		for i, tn := range tenants {
 			cached := runCached(t, l, plans, tn, c)
-			bound := runCached(t, l, &planCache{}, tn, c)
+			bound := runCached(t, l, &plancache.Cache{}, tn, c)
 			if cached != bound {
 				t.Errorf("%s in the run %d: the plan from the cache gives\n%+v\nand a bind gives\n%+v", c.step.SQL, i, cached, bound)
 			}
 		}
-	}
-	if hits, misses := plans.hits.Load(), plans.misses.Load(); hits != uint64(3*len(cases)-len(keys)) || misses != uint64(len(keys)) {
-		t.Errorf("the cache had %d hits and %d misses, want %d and %d", hits, misses, 3*len(cases)-len(keys), len(keys))
 	}
 }
 
@@ -221,9 +215,6 @@ func TestADDLStatementGivesTheStatementsAfterItANewPlan(t *testing.T) {
 	if len(first[0].Columns) != 1 || len(second[0].Columns) != 2 {
 		t.Errorf("SELECT * gives the columns %v before ALTER TABLE and %v after it, want 1 and 2", first[0].Columns, second[0].Columns)
 	}
-	if misses := l.plans.misses.Load(); misses != 3 {
-		t.Errorf("the cache had %d misses, want 3: the INSERT and the SELECT before and after ALTER TABLE", misses)
-	}
 }
 
 // wroteCatalog is the bindSource of a transaction that wrote the catalog.
@@ -237,7 +228,7 @@ func (wroteCatalog) WroteCatalog() bool { return true }
 func TestTheCacheKeepsNoPlanOfACatalogThatTheTransactionWroteNorOfALongStatement(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-	long := "SELECT id FROM t /*" + strings.Repeat(" ", planCacheMaxText) + "*/"
+	long := "SELECT id FROM t /*" + strings.Repeat(" ", plancache.MaxText) + "*/"
 	for _, c := range []struct {
 		name string
 		sql  string
@@ -247,19 +238,20 @@ func TestTheCacheKeepsNoPlanOfACatalogThatTheTransactionWroteNorOfALongStatement
 		{"a long statement", long, func(tx *txn.Tx) bindSource { return tx }},
 		{"DDL", "CREATE TABLE u (id INT64, PRIMARY KEY (id))", func(tx *txn.Tx) bindSource { return tx }},
 	} {
-		plans := &planCache{}
+		plans := &plancache.Cache{}
 		parsed, perr := syntax.Parse(c.sql)
 		if perr != nil {
 			t.Fatal(perr)
 		}
 		for range 2 {
 			tx := c.tx(begin(t, l))
-			if _, err := plans.prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil); err != nil {
+			cp, err := plans.LookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+			if err != nil {
 				t.Fatalf("%s: %v", c.name, err)
 			}
-		}
-		if hits, misses, bypasses := plans.hits.Load(), plans.misses.Load(), plans.bypasses.Load(); hits != 0 || misses != 0 || bypasses != 2 {
-			t.Errorf("%s: the cache had %d hits, %d misses, and %d bypasses, want 0, 0, and 2", c.name, hits, misses, bypasses)
+			if cp.Cached {
+				t.Errorf("%s unexpectedly cached", c.name)
+			}
 		}
 	}
 }
@@ -282,7 +274,7 @@ func TestAStatementThatTheCacheKeepsBindsWithNoReads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := bindCatalog(begin(t, l), parsed).Reads != nil; got != c.reads {
+		if got := plancache.BindCatalog(begin(t, l), parsed).Reads != nil; got != c.reads {
 			t.Errorf("%s binds with the reads of the transaction %t, want %t", c.sql, got, c.reads)
 		}
 	}
@@ -294,34 +286,29 @@ func TestABatchThatRunsAgainOnTheSameCatalogReusesItsPlans(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE TABLE t (id INT64, n INT64, PRIMARY KEY (id))"))
 	steps := []Step{step("SELECT * FROM t"), step("INSERT INTO t (id, n) VALUES (1, 1)"), step("UPDATE t SET n = n + 1 WHERE id = 1")}
-	plans := &planCache{}
+	plans := &plancache.Cache{}
 	b := &batchRun{plans: plans, parsed: parseSteps(t, steps), steps: steps}
 	for range 2 {
 		if _, err := run(begin(t, l), b, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if misses, hits, reuses := plans.misses.Load(), plans.hits.Load(), plans.reuses.Load(); misses != 3 || hits != 0 || reuses != 3 {
-		t.Errorf("the cache had %d misses, %d hits, and %d reuses, want 3, 0, and 3", misses, hits, reuses)
-	}
 	batch(t, l, step("ALTER TABLE t ADD COLUMN m Nullable(INT64)"))
-	if _, err := run(begin(t, l), b, nil, nil); err != nil {
+	res, err := run(begin(t, l), b, nil, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if misses, reuses := plans.misses.Load(), plans.reuses.Load(); misses != 6 || reuses != 3 {
-		t.Errorf("after ALTER TABLE, the cache had %d misses and %d reuses, want 6 and 3", misses, reuses)
+	if len(res[0].Columns) != 3 {
+		t.Errorf("after ALTER TABLE, SELECT * returned %d columns, want 3", len(res[0].Columns))
 	}
 }
 
-// Requests that bind and take plans at the same time, more of them than the
-// cache keeps, leave each shard within its part of the bounds, and each
-// request gets the plan of its own text.
 func TestTheCacheStaysWithinItsBoundsUnderConcurrentRequests(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 	batch(t, l, step("INSERT INTO t (id) VALUES (1)"))
-	plans := &planCache{}
-	const texts, workers = 2 * planCacheEntries, 8
+	plans := &plancache.Cache{}
+	const texts, workers = 2 * plancache.Entries, 8
 	txs := make([]*txn.Tx, workers)
 	for i := range txs {
 		txs[i] = begin(t, l)
@@ -338,7 +325,7 @@ func TestTheCacheStaysWithinItsBoundsUnderConcurrentRequests(t *testing.T) {
 		tx := txs[w]
 		for i := w; i < 2*texts; i += workers {
 			k := (i * 7919) % texts
-			pr, err := plans.prepare(tx, parsed[k], nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+			pr, err := plans.Prepare(tx, parsed[k], bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil, boundParamValues(nil))
 			if err != nil {
 				return err
 			}
@@ -346,7 +333,7 @@ func TestTheCacheStaysWithinItsBoundsUnderConcurrentRequests(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			res, err := exec.Execute(tx, stmt, pr.plan, pr.values, l.lead)
+			res, err := exec.Execute(tx, stmt, pr.Plan, pr.Values, l.lead)
 			if err != nil {
 				return err
 			}
@@ -357,43 +344,5 @@ func TestTheCacheStaysWithinItsBoundsUnderConcurrentRequests(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
-	}
-	total := 0
-	for i := range plans.shards {
-		sh := &plans.shards[i]
-		if n := len(sh.entries); n > planCacheEntries/planCacheShards || sh.bytes > planCacheBytes/planCacheShards || sh.order.Len() != n {
-			t.Errorf("the shard %d holds %d entries of %d bytes in a list of %d, over its part of the bounds", i, n, sh.bytes, sh.order.Len())
-		}
-		total += len(sh.entries)
-	}
-	if total == 0 || plans.hits.Load()+plans.misses.Load() != 2*texts {
-		t.Errorf("the cache holds %d entries after %d hits and %d misses, want some entries and %d lookups", total, plans.hits.Load(), plans.misses.Load(), 2*texts)
-	}
-}
-
-// A shard evicts the entry used least recently: an entry that a request
-// took after the others stays.
-func TestAShardEvictsTheEntryUsedLeastRecently(t *testing.T) {
-	var sh planShard
-	key := func(i int) PlanCacheKey { return PlanCacheKey{SQL: fmt.Sprint(i)} }
-	limit := planCacheEntries / planCacheShards
-	for i := range limit {
-		sh.put(planEntry{key: key(i), bound: &CachedBound{}, size: 1})
-	}
-	if _, ok := sh.get(key(0)); !ok {
-		t.Fatal("the shard does not hold the first entry")
-	}
-	sh.put(planEntry{key: key(limit), bound: &CachedBound{}, size: 1})
-	held := slices.Collect(maps.Keys(sh.entries))
-	if _, ok := sh.entries[key(0)]; !ok || len(held) != limit {
-		t.Errorf("the shard holds %d entries, and the entry used last stays %t", len(held), ok)
-	}
-	if _, ok := sh.entries[key(1)]; ok {
-		t.Error("the shard keeps the entry used least recently")
-	}
-	big := planEntry{key: key(-1), bound: &CachedBound{}, size: planCacheBytes / planCacheShards}
-	sh.put(big)
-	if len(sh.entries) != 1 || sh.bytes != big.size {
-		t.Errorf("after an entry of the bytes of the shard, the shard holds %d entries of %d bytes, want the entry alone", len(sh.entries), sh.bytes)
 	}
 }

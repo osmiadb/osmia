@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -362,7 +363,7 @@ func TestAnInteractiveTransactionWithATokenReadsOnlyTheRecordOfItsToken(t *testi
 func TestTheFenceOfTheLastEntryFailsWithoutTheLeadership(t *testing.T) {
 	f := newFenceTest(t)
 	ta := testFenceToken(t, 1)
-	adj := f.l.adj.(*testAdjudicator)
+	adj := f.l.committer.(*testAdjudicator)
 	lost := dberr.New(reasons.LeaderUnavailable, "the test node does not lead the shard")
 	err := f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(step("INSERT INTO r (k) VALUES (1)")); err != nil {
@@ -457,23 +458,23 @@ func TestABatchFailsWhenTheFenceMovesBeforeItsCommit(t *testing.T) {
 func TestTheRecordOfAKeyHoldsTheDigestOfTheFenceToken(t *testing.T) {
 	token := testFenceToken(t, 1)
 	for _, fence := range []fencetoken.Digest{{}, token} {
-		m := recordMark([]byte("k"), recordOfTransaction, fence, [sha256.Size]byte{7}, time.Hour, []byte("response"))
+		m := idempotency.RecordMark([]byte("k"), idempotency.RecordOfTransaction, fence, [sha256.Size]byte{7}, time.Hour, []byte("response"))
 		value := append([]byte{}, m.Prefix...)
 		value = append(value, 0, 0, 0, 0, 0, 0, 0, 1)
 		value = append(value, 0, 0, 0, 0, 0, 0, 0, 2)
 		value = append(value, m.Suffix...)
-		if got, want := recordSize([]byte("k"), []byte("response"), fence), int64(1+len(value)); got != want {
+		if got, want := idempotency.RecordSize([]byte("k"), []byte("response"), fence), int64(1+len(value)); got != want {
 			t.Errorf("recordSize = %d, want %d", got, want)
 		}
-		r, err := decodeRecord(value)
+		r, err := idempotency.DecodeRecord(value)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.kind != recordOfTransaction || r.hash != [sha256.Size]byte{7} || r.committed.UnixNano() != 1 || r.expires.UnixNano() != 2 || string(r.response) != "response" {
+		if r.Kind != idempotency.RecordOfTransaction || r.Hash != [sha256.Size]byte{7} || r.Committed.UnixNano() != 1 || r.Expires.UnixNano() != 2 || string(r.Response) != "response" {
 			t.Fatalf("the record with the fence %v decodes to %+v", fence.Has(), r)
 		}
-		if r.fencedBy(token) != fence.Has() || r.fencedBy(fencetoken.Digest{}) {
-			t.Fatalf("the record with the fence %v is fenced by the token: %v", fence.Has(), r.fencedBy(token))
+		if r.FencedBy(token) != fence.Has() || r.FencedBy(fencetoken.Digest{}) {
+			t.Fatalf("the record with the fence %v is fenced by the token: %v", fence.Has(), r.FencedBy(token))
 		}
 	}
 }

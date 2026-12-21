@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -93,7 +94,7 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun) ([]exec.Result, e
 // again checks the preconditions of the run of the batch b that conflicted
 // on the snapshot s that the next run of b reads, as recheck does. When one
 // does not hold, b does not run again.
-func (p *Processor) again(s *snapshot, b batchRun) error {
+func (p *Processor) again(s *snapshots.Handle, b batchRun) error {
 	return p.recheck(s, kindBatch, b.conflicted, b.limited)
 }
 
@@ -136,7 +137,7 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 	if err != nil {
 		return err
 	}
-	tx := p.newTx(s, b.req)
+	tx := p.newTxWithShared(s, nil, b.req)
 	if err := p.again(s, *b); err != nil {
 		return abort(tx, err)
 	}
@@ -159,7 +160,7 @@ func (p *Processor) failAloneConflict(ctx context.Context, b *batchRun) error {
 	if err != nil {
 		return err
 	}
-	tx := p.newTx(s, b.req)
+	tx := p.newTxWithShared(s, nil, b.req)
 	if err := p.again(s, *b); err != nil {
 		return abort(tx, err)
 	}

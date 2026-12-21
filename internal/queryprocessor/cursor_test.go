@@ -10,6 +10,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -169,7 +171,7 @@ func TestAStatementThatFailsClosesItsCursors(t *testing.T) {
 	}
 	tx := begin(t, l)
 	steps := []Step{step(sql)}
-	_, err = run(tx, &batchRun{plans: &planCache{}, parsed: parseSteps(t, steps), steps: steps}, nil, nil)
+	_, err = run(tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps}, nil, nil)
 	wantReason(t, "the statement that divides by zero", err, reasons.DivisionByZero)
 	if opened, closed, _ := count.counts(); opened != 2 || closed != 2 {
 		t.Errorf("the statement that failed opened %d cursors and closed %d, want 2 and 2", opened, closed)
@@ -201,7 +203,7 @@ func TestAStatementFailsWithTheErrorOfACursor(t *testing.T) {
 		}
 		tx := begin(t, l)
 		steps := []Step{step(lines)}
-		if _, err := run(tx, &batchRun{plans: &planCache{}, parsed: parseSteps(t, steps), steps: steps}, nil, nil); !errors.Is(err, c.err) {
+		if _, err := run(tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps}, nil, nil); !errors.Is(err, c.err) {
 			t.Errorf("the statement whose cursor %s = %v, want %v", c.what, err, c.err)
 		}
 	}
@@ -234,7 +236,7 @@ func TestTheEndOfTheSnapshotOfAQueryClosesItsCursorsFirst(t *testing.T) {
 			done <- l.Query(t.Context(), tenant.Key{}, "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id LIMIT 1)", nil, rows)
 		}()
 		<-reached
-		c.set(t0.Add(snapshotHoldMax + time.Nanosecond))
+		c.set(t0.Add(snapshots.HoldMax + time.Nanosecond))
 		batch(t, l, step("INSERT INTO log (id) VALUES (1)"))
 		close(resume)
 		wantReason(t, "the query that waited past the limit", <-done, reasons.SnapshotExpired)

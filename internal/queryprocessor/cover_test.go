@@ -56,7 +56,7 @@ func TestACoveringReadConflictsWithAChangeOfAValueThatItRead(t *testing.T) {
 			a := begin(t, l)
 			runIn(t, a, step(c.a), step("INSERT INTO log (id) VALUES (1)"))
 			batch(t, l, step(c.b))
-			err := l.commit(t.Context(), a, l.adj.Commit)
+			err := commitTx(t.Context(), l, a, l.committer.Commit)
 			switch {
 			case c.conflict && !errors.Is(err, errConflict):
 				t.Errorf("the commit of A (%s) after B (%s) = %v, want a conflict", c.a, c.b, err)

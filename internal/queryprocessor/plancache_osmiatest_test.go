@@ -5,6 +5,7 @@ package queryprocessor
 import (
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -15,13 +16,13 @@ import (
 func TestDefectPlanCacheCrossesTenants(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	a, b, _, _ := setUpCacheObjects(t, l)
-	testport.SetDefect(defectCrossesTenants, true)
-	t.Cleanup(func() { testport.SetDefect(defectCrossesTenants, false) })
-	plans := &planCache{}
+	testport.SetDefect(plancache.DefectCrossesTenants, true)
+	t.Cleanup(func() { testport.SetDefect(plancache.DefectCrossesTenants, false) })
+	plans := &plancache.Cache{}
 	differ := 0
 	for _, c := range cacheCases() {
 		runCached(t, l, plans, a, c)
-		if runCached(t, l, plans, b, c) != runCached(t, l, &planCache{}, b, c) {
+		if runCached(t, l, plans, b, c) != runCached(t, l, &plancache.Cache{}, b, c) {
 			differ++
 		}
 	}

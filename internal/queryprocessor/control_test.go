@@ -153,7 +153,7 @@ func TestControlTakesNoSlotOfTheTransactions(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM events (n INT64)"), step("CREATE CONSUMER w ON events"))
 	for i := range maxInProgress {
-		if err := l.begin(kindBatch); err != nil {
+		if err := l.slots.Begin(kindBatch); err != nil {
 			t.Fatalf("begin %d: %v", i+1, err)
 		}
 	}
@@ -163,7 +163,7 @@ func TestControlTakesNoSlotOfTheTransactions(t *testing.T) {
 		t.Errorf("PAUSE CONSUMER at the limit = %+v, want a change", res)
 	}
 	for range maxInProgress {
-		l.end(kindBatch)
+		l.slots.End(kindBatch)
 	}
 }
 

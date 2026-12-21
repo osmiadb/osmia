@@ -1,4 +1,4 @@
-package queryprocessor
+package multiview
 
 import (
 	"reflect"
@@ -10,9 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
-// TestPureSnapshotTypesCarryNoDummyMethods checks that MultiView and queryRead
-// satisfy pure snapshot interfaces, reject transactional interfaces, and expose
-// none of the OCC or uncommitted-write overlay methods.
 func TestPureSnapshotTypesCarryNoDummyMethods(t *testing.T) {
 	forbidden := []string{
 		"RecordReadRange",
@@ -30,7 +27,7 @@ func TestPureSnapshotTypesCarryNoDummyMethods(t *testing.T) {
 		forbidSh  bool
 	}{
 		{"*MultiView", reflect.TypeFor[*MultiView](), true, false},
-		{"*queryRead", reflect.TypeFor[*queryRead](), false, true},
+		{"*SingleView", reflect.TypeFor[*SingleView](), false, true},
 	} {
 		for _, iface := range []struct {
 			name string

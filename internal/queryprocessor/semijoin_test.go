@@ -159,7 +159,7 @@ func TestASemiJoinPullsBackFewInnerKeysAndProbesLazilyOtherwise(t *testing.T) {
 					t.Errorf("%s in a transaction = %v, want %v", c.sql, got, c.want)
 				}
 				batch(t, l, step(write))
-				err := l.commit(t.Context(), a, l.adj.Commit)
+				err := commitTx(t.Context(), l, a, l.committer.Commit)
 				if err != nil && !errors.Is(err, errConflict) {
 					t.Fatalf("the commit of the transaction after %s = %v", write, err)
 				}
@@ -425,7 +425,7 @@ func TestAScanChoosesForItsSemiJoinsByItsOwnCandidates(t *testing.T) {
 					res := runIn(t, a, step(c.sql), step("INSERT INTO marks (id) VALUES (1)"))
 					check(res[0])
 					batch(t, l, step(write))
-					return l.commit(t.Context(), a, l.adj.Commit)
+					return commitTx(t.Context(), l, a, l.committer.Commit)
 				}
 				return l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
 					res, err := it.Execute(Step{SQL: c.sql, PageSize: c.page})

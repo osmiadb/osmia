@@ -103,7 +103,7 @@ type twoShardEntry struct {
 func (e twoShardEntry) ID() ids.ShardID                { return ids.ShardID(e.id) }
 func (e twoShardEntry) Storage() Storage               { return e.proc.storage }
 func (e twoShardEntry) Journal() Journal               { return e.proc.journal }
-func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.adj.LeaderTime() }
+func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.clock.LeaderTime() }
 func (e twoShardEntry) Processor() (*Processor, bool)  { return e.proc, e.proc != nil }
 func (e twoShardEntry) BeginInFlight() (func(), error) { return e.proc.BeginSlot() }
 

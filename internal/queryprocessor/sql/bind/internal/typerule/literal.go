@@ -105,7 +105,18 @@ var textTypes = map[types.Kind]bool{
 	types.UUID: true, types.Timestamp: true, types.Date: true, types.Interval: true, types.JSON: true,
 }
 
-// ParseLiteral parses literal l under contextual expectation want.
+// ParseLiteral parses the literal l, where its place expects want. negative is
+// true when l is a number after a unary '-', so that the value is the negative
+// of the number that l writes.
+//
+// It returns one of three sealed LiteralResult values:
+//   - LiteralOK holds the parsed value and its static type.
+//   - LiteralValueErr holds a known type and an error when the literal has a
+//     type and no value of it, such as '2024-13-01' where the place expects a
+//     DATE, or -1 where it expects a UINT64.
+//   - LiteralFatalErr holds an error with no deferrable typed expression, such
+//     as a numeric literal whose value fails where the place expects no
+//     numeric type, a DECIMAL with too many digits, or an unreadable literal.
 func ParseLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
 	switch l.Kind {
 	case syntax.LiteralNull:
@@ -185,6 +196,9 @@ func ParseTextLiteral(at int, text string, kind types.Kind, want Expect) Literal
 	return LiteralOK{Value: v, Type: resType}
 }
 
+// parseNumberLiteral parses the numeric literal l, where its place expects
+// want. negative is true when l follows a unary '-'. It returns LiteralOK,
+// LiteralValueErr, or LiteralFatalErr as ParseLiteral says.
 func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
 	text := l.Text.Raw()
 	if negative {

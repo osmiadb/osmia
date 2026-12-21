@@ -136,6 +136,8 @@ type prefetchSet struct {
 	seen map[int]bool
 }
 
+// newPrefetchSet returns a prefetchSet containing initial with duplicate
+// Path.Index entries omitted, keeping the first occurrence in insertion order.
 func newPrefetchSet(initial []PathPrefetch) prefetchSet {
 	seen := make(map[int]bool, len(initial))
 	list := make([]PathPrefetch, 0, len(initial))
@@ -149,6 +151,8 @@ func newPrefetchSet(initial []PathPrefetch) prefetchSet {
 	return prefetchSet{list: list, seen: seen}
 }
 
+// add appends pf to s if no entry with the same Path.Index is already present,
+// preserving insertion order.
 func (s *prefetchSet) add(pf PathPrefetch) {
 	if s.seen == nil {
 		s.seen = map[int]bool{}
@@ -170,6 +174,8 @@ func newRelPrefetchSet() relPrefetchSet {
 	return relPrefetchSet{seen: map[int]bool{}}
 }
 
+// add appends pf to s if no entry with the same path.Index is already present,
+// preserving insertion order.
 func (s *relPrefetchSet) add(pf relPrefetch) {
 	if s.seen == nil {
 		s.seen = map[int]bool{}

@@ -83,6 +83,16 @@ func failing(typ types.Type, err error) (*Expr, error) {
 	return newExpr(typ, func([]types.Value, *Env) (types.Value, error) { return types.Value{}, err }), err
 }
 
+// literalExpr turns the parsed literal result res into an expression and an
+// optional error.
+//
+// For typerule.LiteralOK it returns the constant expression and a nil error.
+// When the literal has a type and no value of it (typerule.LiteralValueErr),
+// such as '2024-13-01' where the place expects a DATE, or -1 where it expects
+// a UINT64, literalExpr returns the error and also the expression of that type
+// whose evaluation fails with the error, as failing says. A number where the
+// place expects no numeric type, and another failure
+// (typerule.LiteralFatalErr), return no expression.
 func literalExpr(res typerule.LiteralResult) (*Expr, error) {
 	type out struct {
 		x   *Expr

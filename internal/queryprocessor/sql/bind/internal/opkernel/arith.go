@@ -31,11 +31,12 @@ import (
 const computedMax = 32 << 20
 
 // CheckComputed returns nil when size, the size of a value that what at the
-// offset at of the statement computes, is at most computedMax. Otherwise it
-// returns SIZE_LIMIT_EXCEEDED with the limit computed_value. what names the
-// operator or the function, such as "the operator ||". size comes from
-// account.ValueMemorySize, or from account.BytesMemorySize for a value of STRING
-// or BYTES, which a caller can check before it builds the value.
+// offset at of the statement computes, is at most the 32 MiB computed-value
+// limit. Otherwise it returns SIZE_LIMIT_EXCEEDED with the limit
+// computed_value. what names the operator or the function, such as "the
+// operator ||". size comes from account.ValueMemorySize, or from
+// account.BytesMemorySize for a value of STRING or BYTES, which a caller can
+// check before it builds the value.
 func CheckComputed(size int, what dberr.Msg, at int) error {
 	if size <= computedMax {
 		return nil

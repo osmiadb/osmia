@@ -90,26 +90,38 @@ func init() {
 	})
 }
 
+// topStmt returns the function that passes the statement to f as the type of
+// the syntax tree of its kind using stmtBinder.
 func topStmt[S syntax.Statement](f func(b stmtBinder, s S) (Statement, error)) bindFunc {
 	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(b, s.(S)) }
 }
 
+// queryStmt returns the function that passes the statement to f as the type of
+// the syntax tree of its kind using queryBinder.
 func queryStmt[S syntax.Statement](f func(b queryBinder, s S) (Statement, error)) bindFunc {
 	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(queryBinder(b), s.(S)) }
 }
 
+// dmlStmt returns the function that passes the statement to f as the type of
+// the syntax tree of its kind using dmlBinder.
 func dmlStmt[S syntax.Statement](f func(b dmlBinder, s S) (Statement, error)) bindFunc {
 	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(dmlBinder(b), s.(S)) }
 }
 
+// eventStmt returns the function that passes the statement to f as the type of
+// the syntax tree of its kind using eventBinder.
 func eventStmt[S syntax.Statement](f func(b eventBinder, s S) (Statement, error)) bindFunc {
 	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(eventBinder(b), s.(S)) }
 }
 
+// ddlStmt returns the function that passes the statement to f as the type of
+// the syntax tree of its kind using ddlBinder.
 func ddlStmt[S syntax.Statement](f func(b ddlBinder, s S) (Statement, error)) bindFunc {
 	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(ddlBinder(b), s.(S)) }
 }
 
+// alterStmt returns the function that passes the statement to f as the type of
+// the syntax tree of its kind using alterBinder.
 func alterStmt[S syntax.Statement](f func(b alterBinder, s S) (Statement, error)) bindFunc {
 	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(alterBinder(b), s.(S)) }
 }

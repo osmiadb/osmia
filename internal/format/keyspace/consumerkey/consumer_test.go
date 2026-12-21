@@ -31,7 +31,7 @@ func consumerKeys(t *testing.T, consumer uint64, tenant keyspace.Tenant, at int6
 	same := func(c uint64, tn keyspace.Tenant, err error) bool { return err == nil && c == consumer && tn == tenant }
 	stats := k(consumerkey.ConsumerTenantStatsKey(ids.ObjectID(consumer), tenant))
 	meta := consumerkey.ConsumerShardMetaKey(ids.ObjectID(consumer))
-	redrivePos := k(consumerkey.ConsumerRedrivePosKey(ids.ObjectID(consumer), tenant, n))
+	redrivePos := k(consumerkey.ConsumerRedrivePosKey(ids.ObjectID(consumer), tenant, ids.StreamPos(n)))
 	type ck = struct {
 		name    string
 		key     []byte
@@ -43,29 +43,29 @@ func consumerKeys(t *testing.T, consumer uint64, tenant keyspace.Tenant, at int6
 	for _, b := range []consumerkey.ConsumerBand{consumerkey.BandInStream, consumerkey.BandOutOfStream} {
 		band := []string{"in", "out"}[b] + " "
 		all = append(all,
-			ck{band + "pending", k(consumerkey.ConsumerPendingKey(ids.ObjectID(consumer), tenant, b, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: n}, id)), sp(consumerkey.ConsumerPendingSpan(ids.ObjectID(consumer), tenant, b)), false, func(x []byte) bool {
+			ck{band + "pending", k(consumerkey.ConsumerPendingKey(ids.ObjectID(consumer), tenant, b, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: consumerkey.EnqueueSeq(n)}, id)), sp(consumerkey.ConsumerPendingSpan(ids.ObjectID(consumer), tenant, b)), false, func(x []byte) bool {
 				c, tn, gb, pos, e, err := consumerkey.DecodeConsumerPendingKey(x)
-				return same(uint64(c), tn, err) && gb == b && pos == consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: n} && e == id
+				return same(uint64(c), tn, err) && gb == b && pos == consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(at), EnqueueSeq: consumerkey.EnqueueSeq(n)} && e == id
 			}},
 			ck{band + "inflight", k(consumerkey.ConsumerActiveKey(ids.ObjectID(consumer), tenant, b, id)), sp(consumerkey.ConsumerInflightSpan(ids.ObjectID(consumer), tenant, b)), false, func(x []byte) bool {
 				c, tn, gb, e, err := consumerkey.DecodeConsumerInflightKey(x)
 				return same(uint64(c), tn, err) && gb == b && e == id
 			}},
-			ck{band + "state due", k(consumerkey.ConsumerStateDueKey(ids.ObjectID(consumer), tenant, b, consumerkey.StateDeferred, ids.EpochMicros(at), n)), sp(consumerkey.ConsumerStateDueSpan(ids.ObjectID(consumer), tenant, b)), false, func(x []byte) bool {
+			ck{band + "state due", k(consumerkey.ConsumerStateDueKey(ids.ObjectID(consumer), tenant, b, consumerkey.StateDeferred, ids.EpochMicros(at), ids.StreamSeq(n))), sp(consumerkey.ConsumerStateDueSpan(ids.ObjectID(consumer), tenant, b)), false, func(x []byte) bool {
 				c, tn, gb, st, a, q, err := consumerkey.DecodeConsumerStateDueKey(x)
-				return same(uint64(c), tn, err) && gb == b && st == consumerkey.StateDeferred && a == ids.EpochMicros(at) && q == n
+				return same(uint64(c), tn, err) && gb == b && st == consumerkey.StateDeferred && a == ids.EpochMicros(at) && q == ids.StreamSeq(n)
 			}},
 			ck{band + "ordering", k(consumerkey.ConsumerOrderingKey(ids.ObjectID(consumer), tenant, b, name)), sp(consumerkey.ConsumerOrderingSpan(ids.ObjectID(consumer), tenant, b)), false, func(x []byte) bool {
 				c, tn, gb, o, err := consumerkey.DecodeConsumerOrderingKey(x)
 				return same(uint64(c), tn, err) && gb == b && o == name
 			}},
-			ck{band + "unsettled", k(consumerkey.ConsumerUnsettledKey(ids.ObjectID(consumer), tenant, b, n)), sp(consumerkey.ConsumerUnsettledSpan(ids.ObjectID(consumer), tenant, b)), false, func(x []byte) bool {
+			ck{band + "unsettled", k(consumerkey.ConsumerUnsettledKey(ids.ObjectID(consumer), tenant, b, ids.StreamSeq(n))), sp(consumerkey.ConsumerUnsettledSpan(ids.ObjectID(consumer), tenant, b)), false, func(x []byte) bool {
 				c, tn, gb, q, err := consumerkey.DecodeConsumerUnsettledKey(x)
-				return same(uint64(c), tn, err) && gb == b && q == n
+				return same(uint64(c), tn, err) && gb == b && q == ids.StreamSeq(n)
 			}},
-			ck{band + "unsettled by ordering key", k(consumerkey.ConsumerUnsettledByOrdKey(ids.ObjectID(consumer), tenant, b, name, n)), sp(consumerkey.ConsumerUnsettledByOrdSpan(ids.ObjectID(consumer), tenant, b, name)), false, func(x []byte) bool {
+			ck{band + "unsettled by ordering key", k(consumerkey.ConsumerUnsettledByOrdKey(ids.ObjectID(consumer), tenant, b, name, ids.StreamSeq(n))), sp(consumerkey.ConsumerUnsettledByOrdSpan(ids.ObjectID(consumer), tenant, b, name)), false, func(x []byte) bool {
 				c, tn, gb, o, q, err := consumerkey.DecodeConsumerUnsettledByOrdKey(x)
-				return same(uint64(c), tn, err) && gb == b && o == name && q == n
+				return same(uint64(c), tn, err) && gb == b && o == name && q == ids.StreamSeq(n)
 			}},
 		)
 	}
@@ -94,21 +94,21 @@ func consumerKeys(t *testing.T, consumer uint64, tenant keyspace.Tenant, at int6
 			c, tn, o, a, e, err := consumerkey.DecodeConsumerDLQByOrdKey(b)
 			return same(uint64(c), tn, err) && o == name && a == ids.EpochMicros(at) && e == id
 		}},
-		ck{"dlq held pos", k(consumerkey.ConsumerHeldPosKey(ids.ObjectID(consumer), tenant, consumerkey.HeldByDLQ, n)), sp(consumerkey.ConsumerHeldPosSpan(ids.ObjectID(consumer), tenant, consumerkey.HeldByDLQ)), false, func(b []byte) bool {
+		ck{"dlq held pos", k(consumerkey.ConsumerHeldPosKey(ids.ObjectID(consumer), tenant, consumerkey.HeldByDLQ, ids.StreamPos(n))), sp(consumerkey.ConsumerHeldPosSpan(ids.ObjectID(consumer), tenant, consumerkey.HeldByDLQ)), false, func(b []byte) bool {
 			c, tn, h, p, err := consumerkey.DecodeConsumerHeldPosKey(b)
-			return same(uint64(c), tn, err) && h == consumerkey.HeldByDLQ && p == n
+			return same(uint64(c), tn, err) && h == consumerkey.HeldByDLQ && p == ids.StreamPos(n)
 		}},
-		ck{"out held pos", k(consumerkey.ConsumerHeldPosKey(ids.ObjectID(consumer), tenant, consumerkey.HeldByOutOfStream, n)), sp(consumerkey.ConsumerHeldPosSpan(ids.ObjectID(consumer), tenant, consumerkey.HeldByOutOfStream)), false, func(b []byte) bool {
+		ck{"out held pos", k(consumerkey.ConsumerHeldPosKey(ids.ObjectID(consumer), tenant, consumerkey.HeldByOutOfStream, ids.StreamPos(n))), sp(consumerkey.ConsumerHeldPosSpan(ids.ObjectID(consumer), tenant, consumerkey.HeldByOutOfStream)), false, func(b []byte) bool {
 			c, tn, h, p, err := consumerkey.DecodeConsumerHeldPosKey(b)
-			return same(uint64(c), tn, err) && h == consumerkey.HeldByOutOfStream && p == n
+			return same(uint64(c), tn, err) && h == consumerkey.HeldByOutOfStream && p == ids.StreamPos(n)
 		}},
 		ck{"redrive pos", redrivePos, keyspace.Span{Start: redrivePos[:len(redrivePos)-8], End: append(bytes.Clone(redrivePos[:len(redrivePos)-9]), redrivePos[len(redrivePos)-9]+1)}, false, func(b []byte) bool {
 			c, tn, p, err := consumerkey.DecodeConsumerRedrivePosKey(b)
-			return same(uint64(c), tn, err) && p == n
+			return same(uint64(c), tn, err) && p == ids.StreamPos(n)
 		}},
-		ck{"seek skip", k(consumerkey.ConsumerSeekSkipKey(ids.ObjectID(consumer), tenant, ids.EpochMicros(at), n)), sp(consumerkey.ConsumerSeekSkipSpan(ids.ObjectID(consumer), tenant)), false, func(b []byte) bool {
+		ck{"seek skip", k(consumerkey.ConsumerSeekSkipKey(ids.ObjectID(consumer), tenant, ids.EpochMicros(at), ids.StreamSeq(n))), sp(consumerkey.ConsumerSeekSkipSpan(ids.ObjectID(consumer), tenant)), false, func(b []byte) bool {
 			c, tn, a, q, err := consumerkey.DecodeConsumerSeekSkipKey(b)
-			return same(uint64(c), tn, err) && a == ids.EpochMicros(at) && q == n
+			return same(uint64(c), tn, err) && a == ids.EpochMicros(at) && q == ids.StreamSeq(n)
 		}},
 		ck{"wait due", k(consumerkey.ConsumerWaitDueKey(ids.ObjectID(consumer), ids.EpochMicros(at), tenant)), consumerkey.ConsumerWaitDueSpan(ids.ObjectID(consumer)), true, func(b []byte) bool {
 			c, a, tn, err := consumerkey.DecodeConsumerWaitDueKey(b)
@@ -239,13 +239,13 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	}
 	for _, b := range []consumerkey.ConsumerBand{consumerkey.BandInStream, consumerkey.BandOutOfStream} {
 		sorts("pending", want, func(a at) []byte {
-			return k(consumerkey.ConsumerPendingKey(4, tenant, b, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(a.time), EnqueueSeq: a.n}, ident(a.id)))
+			return k(consumerkey.ConsumerPendingKey(4, tenant, b, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(a.time), EnqueueSeq: consumerkey.EnqueueSeq(a.n)}, ident(a.id)))
 		})
 		sorts("by state", only(func(a at) bool { return a.id == 0 }), func(a at) []byte {
-			return k(consumerkey.ConsumerStateDueKey(4, tenant, b, consumerkey.StateRetryWaiting, ids.EpochMicros(a.time), a.n))
+			return k(consumerkey.ConsumerStateDueKey(4, tenant, b, consumerkey.StateRetryWaiting, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
 		})
 		sorts("unsettled", only(func(a at) bool { return a.id == 0 && a.time == 0 }), func(a at) []byte {
-			return k(consumerkey.ConsumerUnsettledKey(4, tenant, b, a.n))
+			return k(consumerkey.ConsumerUnsettledKey(4, tenant, b, ids.StreamSeq(a.n)))
 		})
 		states := []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateRetryWaiting, consumerkey.StateDeferred}
 		gotStates := slices.Clone(states)
@@ -263,18 +263,22 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	sorts("DLQ by ordering key", only(func(a at) bool { return a.n == 0 }), func(a at) []byte {
 		return k(consumerkey.ConsumerDLQByOrdKey(4, tenant, "o", ids.EpochMicros(a.time), ident(a.id)))
 	})
-	sorts("seek skip", only(func(a at) bool { return a.id == 0 }), func(a at) []byte { return k(consumerkey.ConsumerSeekSkipKey(4, tenant, ids.EpochMicros(a.time), a.n)) })
-	positions := []uint64{0, 1, 0xff, 0x100, math.MaxUint64}
-	for name, key := range map[string]func(uint64) []byte{
-		"dlq": func(p uint64) []byte { return k(consumerkey.ConsumerHeldPosKey(4, tenant, consumerkey.HeldByDLQ, p)) },
-		"out of stream": func(p uint64) []byte {
+	sorts("seek skip", only(func(a at) bool { return a.id == 0 }), func(a at) []byte {
+		return k(consumerkey.ConsumerSeekSkipKey(4, tenant, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
+	})
+	positions := []ids.StreamPos{0, 1, 0xff, 0x100, math.MaxUint64}
+	for name, key := range map[string]func(ids.StreamPos) []byte{
+		"dlq": func(p ids.StreamPos) []byte {
+			return k(consumerkey.ConsumerHeldPosKey(4, tenant, consumerkey.HeldByDLQ, p))
+		},
+		"out of stream": func(p ids.StreamPos) []byte {
 			return k(consumerkey.ConsumerHeldPosKey(4, tenant, consumerkey.HeldByOutOfStream, p))
 		},
-		"redrive": func(p uint64) []byte { return k(consumerkey.ConsumerRedrivePosKey(4, tenant, p)) },
+		"redrive": func(p ids.StreamPos) []byte { return k(consumerkey.ConsumerRedrivePosKey(4, tenant, p)) },
 	} {
 		gotPos := slices.Clone(positions)
 		slices.Reverse(gotPos)
-		slices.SortFunc(gotPos, func(a, b uint64) int { return bytes.Compare(key(a), key(b)) })
+		slices.SortFunc(gotPos, func(a, b ids.StreamPos) int { return bytes.Compare(key(a), key(b)) })
 		if !slices.Equal(gotPos, positions) {
 			t.Errorf("the keys of the positions of %s sort as %v, want %v", name, gotPos, positions)
 		}

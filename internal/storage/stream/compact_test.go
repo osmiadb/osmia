@@ -28,7 +28,7 @@ func evs(from, to int) []string {
 // readAt returns the event at pos of the stream id as a snapshot at lsn
 // reads it, or the error.
 func readAt(s *stream.Store, id uint64, lsn logentry.LSN, pos uint64) (string, error) {
-	ev, err := s.ReadPosition(id, lsn, pos)
+	ev, err := s.ReadPosition(logentry.StreamID(id), lsn, logentry.StreamPos(pos))
 	return string(ev), err
 }
 
@@ -173,7 +173,7 @@ func TestReclaimCompactsOnlyAFileThatASyncMadeDurable(t *testing.T) {
 // compacted LSN of a compaction. Cut keeps the generation of the root and
 // removes the others, and removes a file that a compaction did not rename.
 func TestCutGoesBackFromACompaction(t *testing.T) {
-	build := func(t *testing.T) (*vfs.Mem, map[uint64]stream.StreamRoot, map[uint64]stream.StreamRoot) {
+	build := func(t *testing.T) (*vfs.Mem, map[logentry.StreamID]stream.StreamRoot, map[logentry.StreamID]stream.StreamRoot) {
 		fsys := vfs.NewMem()
 		s := open(t, fsys, ten, nil)
 		mustAppend(t, s, 1, 0, evs(0, 12)...)

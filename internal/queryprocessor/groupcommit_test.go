@@ -163,7 +163,7 @@ func TestCommitsThatArriveTogetherShareOneSync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		log, err := cl.Shard(string(shardmap.GlobalID))
+		log, err := cl.Shard(shardmap.GlobalID)
 		if err != nil {
 			_ = cl.Close()
 			t.Fatal(err)

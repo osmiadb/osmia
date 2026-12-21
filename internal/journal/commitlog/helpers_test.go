@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
@@ -62,7 +63,7 @@ func mustClose(t *testing.T, c *CommitLog) {
 	}
 }
 
-func mustShard(t *testing.T, c *CommitLog, id string) *ShardLog {
+func mustShard(t *testing.T, c *CommitLog, id ids.ShardID) *ShardLog {
 	t.Helper()
 	s, err := c.Shard(id)
 	if err != nil {

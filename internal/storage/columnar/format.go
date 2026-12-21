@@ -92,7 +92,7 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // header is the header of a .cpart file.
 type header struct {
-	table uint64
+	table ids.ObjectID
 	cols  []colpart.Column
 }
 
@@ -104,7 +104,7 @@ func appendHeader(b []byte, h *header) []byte {
 	start := len(b)
 	b = append(b, magic[:]...)
 	b = binary.LittleEndian.AppendUint32(b, formatVersion)
-	b = binary.LittleEndian.AppendUint64(b, h.table)
+	b = binary.LittleEndian.AppendUint64(b, uint64(h.table))
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(h.cols)))
 	for _, c := range h.cols {
 		b = binary.LittleEndian.AppendUint64(b, c.ID)
@@ -135,7 +135,7 @@ func readHeader(b []byte) (*header, int, error) {
 	if v := binary.LittleEndian.Uint32(b[8:]); v != formatVersion {
 		return nil, 0, fmt.Errorf("the file has the format version %d, and this build reads only the format version %d", v, formatVersion)
 	}
-	h := &header{table: binary.LittleEndian.Uint64(b[12:]), cols: make([]colpart.Column, n)}
+	h := &header{table: ids.ObjectID(binary.LittleEndian.Uint64(b[12:])), cols: make([]colpart.Column, n)}
 	for i := range h.cols {
 		at := headerFixed + headerColumn*i
 		c := colpart.Column{ID: binary.LittleEndian.Uint64(b[at:]), Kind: colpart.Kind(b[at+8])}

@@ -405,7 +405,7 @@ func openWALOn(disk vfs.FS) (*walHandle, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open the CommitLog: %w", err)
 	}
-	l, err := cl.Shard(string(shardmap.GlobalID))
+	l, err := cl.Shard(shardmap.GlobalID)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("open shard %q: %w", shardmap.GlobalID, err), cl.Close())
 	}

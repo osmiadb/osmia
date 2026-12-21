@@ -46,7 +46,7 @@ func TestReadPositionReadsFromTheNearestEntryOfTheIndex(t *testing.T) {
 	for i := range 3000 {
 		ev := fmt.Sprintf("%0*d", 50+i%100, i)
 		want = append(want, ev)
-		mustAppend(t, s, 1, uint64(i), ev)
+		mustAppend(t, s, 1, logentry.StreamPos(i), ev)
 	}
 	// One event larger than the window of a read.
 	big := string(make([]byte, 10000))
@@ -58,7 +58,7 @@ func TestReadPositionReadsFromTheNearestEntryOfTheIndex(t *testing.T) {
 		t.Helper()
 		for pos, ev := range want {
 			read.Store(0)
-			got, err := s.ReadPosition(1, now, uint64(pos))
+			got, err := s.ReadPosition(1, now, logentry.StreamPos(pos))
 			if err != nil || string(got) != ev {
 				t.Fatalf("ReadPosition(1, %d) = %d bytes, %v, want %d bytes", pos, len(got), err, len(ev))
 			}
@@ -93,7 +93,7 @@ func deleted(ranges ...[2]uint64) bitmap.RoaringBitmap {
 // del deletes the ranges of the stream id at lsn.
 func del(t *testing.T, s *stream.Store, id uint64, lsn logentry.LSN, ranges ...logentry.StreamPosRange) {
 	t.Helper()
-	if err := s.Delete(id, lsn, false, ranges); err != nil {
+	if err := s.Delete(logentry.StreamID(id), lsn, false, ranges); err != nil {
 		t.Fatalf("Delete(%d, %d, %v): %v", id, lsn, ranges, err)
 	}
 }
@@ -178,7 +178,7 @@ func TestReclaimRemovesADroppedStream(t *testing.T) {
 	if err := s.Delete(1, 5, true, nil); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if got := s.Streams(); !slices.Equal(got, []uint64{2}) || s.Len(1) != 0 {
+	if got := s.Streams(); !slices.Equal(got, []logentry.StreamID{2}) || s.Len(1) != 0 {
 		t.Errorf("after the drop, Streams = %v and Len(1) = %d, want [2] and 0", got, s.Len(1))
 	}
 	if _, ok := s.Root(1); ok {
@@ -263,7 +263,7 @@ func TestDeleteRefusesRangesThatItCannotDelete(t *testing.T) {
 		if ranges == nil {
 			id, ranges = 2, []logentry.StreamPosRange{{Start: 0, End: 1}}
 		}
-		if err := s.Delete(id, 3, false, ranges); err == nil {
+		if err := s.Delete(logentry.StreamID(id), 3, false, ranges); err == nil {
 			t.Errorf("%s: Delete succeeded, want an error", name)
 		}
 	}
@@ -285,7 +285,7 @@ func TestDeleteRefusesRangesThatItCannotDelete(t *testing.T) {
 // Reclaim did not remove, keeps a missing one, and refuses a missing
 // segment that has a position that is not deleted.
 func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
-	build := func(t *testing.T) (*vfs.Mem, map[uint64]stream.StreamRoot) {
+	build := func(t *testing.T) (*vfs.Mem, map[logentry.StreamID]stream.StreamRoot) {
 		fsys := vfs.NewMem()
 		s := open(t, fsys, small, nil)
 		mustAppend(t, s, 1, 0, "e0", "e1", "e2", "e3", "e4", "e5", "e6")
@@ -302,7 +302,7 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 		}
 		// The delete at LSN 4 left segment 4 with one position. The root
 		// names position 5 deleted too, as after a crash before Reclaim.
-		root := map[uint64]stream.StreamRoot{1: {End: 7, Deleted: deleted([2]uint64{0, 7})}}
+		root := map[logentry.StreamID]stream.StreamRoot{1: {End: 7, Deleted: deleted([2]uint64{0, 7})}}
 		if err := stream.Cut(fsys, "streams", root, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
@@ -325,7 +325,7 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 	})
 	t.Run("a stream with no segment and only deleted positions", func(t *testing.T) {
 		fsys := vfs.NewMem()
-		root := map[uint64]stream.StreamRoot{1: {End: 3, Deleted: deleted([2]uint64{0, 3})}}
+		root := map[logentry.StreamID]stream.StreamRoot{1: {End: 3, Deleted: deleted([2]uint64{0, 3})}}
 		if err := stream.Cut(fsys, "streams", root, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
@@ -346,11 +346,11 @@ func TestTheRootStaysShortAfterRetirement(t *testing.T) {
 	s := open(t, vfs.NewMem(), small, nil)
 	const n = 2000
 	for i := range uint64(n) {
-		mustAppend(t, s, 1, i, fmt.Sprintf("e%d", i))
+		mustAppend(t, s, 1, logentry.StreamPos(i), fmt.Sprintf("e%d", i))
 	}
 	lsn := logentry.LSN(1)
 	for i := uint64(0); i < n; i += 2 {
-		del(t, s, 1, lsn, logentry.StreamPosRange{Start: i, End: i + 1})
+		del(t, s, 1, lsn, logentry.StreamPosRange{Start: logentry.StreamPos(i), End: logentry.StreamPos(i + 1)})
 		lsn++
 	}
 	if root, _ := s.Root(1); runs(&root.Deleted) != n/2 {
@@ -359,7 +359,7 @@ func TestTheRootStaysShortAfterRetirement(t *testing.T) {
 	for start := uint64(1); start < n-1; start += 200 {
 		var ranges []logentry.StreamPosRange
 		for i := start; i < min(start+200, n-1); i += 2 {
-			ranges = append(ranges, logentry.StreamPosRange{Start: i, End: i + 1})
+			ranges = append(ranges, logentry.StreamPosRange{Start: logentry.StreamPos(i), End: logentry.StreamPos(i + 1)})
 		}
 		del(t, s, 1, lsn, ranges...)
 		lsn++
@@ -370,7 +370,7 @@ func TestTheRootStaysShortAfterRetirement(t *testing.T) {
 		t.Errorf("after retirement, the root has %d runs in %d bytes, want 1 run in at most 8 bytes", runs(&root.Deleted), len(enc))
 	}
 	const billion = 1_000_000_000
-	big := open(t, vfs.NewMem(), small, map[uint64]stream.StreamRoot{1: {End: billion + 1, Deleted: deleted([2]uint64{0, billion + 1})}})
+	big := open(t, vfs.NewMem(), small, map[logentry.StreamID]stream.StreamRoot{1: {End: billion + 1, Deleted: deleted([2]uint64{0, billion + 1})}})
 	mustAppend(t, big, 1, billion+1, "a", "b")
 	del(t, big, 1, lsn+1, logentry.StreamPosRange{Start: billion + 2, End: billion + 3})
 	root, _ = big.Root(1)

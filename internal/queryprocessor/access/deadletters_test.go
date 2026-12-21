@@ -53,8 +53,8 @@ func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, 
 		tx.events[pos] = data
 		d := consumerkey.ConsumerDeadLetter{
 			Event: consumerkey.ConsumerEvent{
-				StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
-				Seq:            seq, EmittedAt: ids.EpochMicros(int64(seq) * 100), VisibleAt: ids.EpochMicros(int64(seq) * 200),
+				StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(e.Size())},
+				Seq:            ids.StreamSeq(seq), EmittedAt: ids.EpochMicros(int64(seq) * 100), VisibleAt: ids.EpochMicros(int64(seq) * 200),
 			},
 			Reason: consumerkey.DeadLetterTerm, DeliverCount: seq, DeferCount: 3 * seq, RedriveCount: 2 * seq,
 		}
@@ -294,12 +294,12 @@ func dlqIndexed(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ev, err := logentry.DecodeStreamEvent(tx.events[d.Event.Pos])
+		ev, err := logentry.DecodeStreamEvent(tx.events[uint64(d.Event.Pos)])
 		if err != nil {
 			t.Fatal(err)
 		}
 		ev.HasOrderingKey, ev.OrderingKey = true, logentry.NewEventText(k)
-		if tx.events[d.Event.Pos], err = logentry.EncodeStreamEvent(ev); err != nil {
+		if tx.events[uint64(d.Event.Pos)], err = logentry.EncodeStreamEvent(ev); err != nil {
 			t.Fatal(err)
 		}
 		d.Event.OrderingKey = opt.Some(k)

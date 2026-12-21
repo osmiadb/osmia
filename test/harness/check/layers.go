@@ -22,8 +22,8 @@ func ReadLayers(tables kv.Store, streams *stream.Store) (history.Model, error) {
 	}
 	for _, id := range streams.Streams() {
 		events := []history.StreamEvent{}
-		if err := streams.Scan(id, func(pos uint64, event []byte) error {
-			events = append(events, history.StreamEvent{Pos: pos, Data: string(event)})
+		if err := streams.Scan(id, func(pos logentry.StreamPos, event []byte) error {
+			events = append(events, history.StreamEvent{Pos: uint64(pos), Data: string(event)})
 			return nil
 		}); err != nil {
 			return history.Model{}, fmt.Errorf("read stream %d of the stream layer: %w", id, err)

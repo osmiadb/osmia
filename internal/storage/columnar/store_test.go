@@ -235,7 +235,7 @@ func rowsOf(rows []colpart.Row) func(r *colpart.Row) (bool, error) {
 }
 
 // seal builds rows into the table and installs the files.
-func seal(t *testing.T, s *Store, table uint64, cols []colpart.Column, rows []colpart.Row) []PartInfo {
+func seal(t *testing.T, s *Store, table ids.ObjectID, cols []colpart.Column, rows []colpart.Row) []PartInfo {
 	t.Helper()
 	infos, err := s.BuildSeal(table, cols, rowsOf(rows))
 	if err != nil {

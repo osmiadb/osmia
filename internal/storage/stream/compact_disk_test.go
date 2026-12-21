@@ -36,12 +36,12 @@ func TestEveryCrashOfACompactionOpensAtTheDurableRoot(t *testing.T) {
 		if from != len(appended[id]) {
 			t.Fatalf("stream %d has %d events, and the test appends at %d", id, len(appended[id]), from)
 		}
-		mustAppend(t, s, id, uint64(from), evs(from, to)...)
+		mustAppend(t, s, logentry.StreamID(id), logentry.StreamPos(from), evs(from, to)...)
 		appended[id] = append(appended[id], evs(from, to)...)
 	}
 	lsn := logentry.LSN(0)
 	next := func() logentry.LSN { lsn++; return lsn }
-	checkpoints := []checkpoint{{boundary: 0, roots: map[uint64]stream.StreamRoot{}}}
+	checkpoints := []checkpoint{{boundary: 0, roots: map[logentry.StreamID]stream.StreamRoot{}}}
 	// snapshot returns the roots and the events of the store now.
 	snapshot := func() checkpoint {
 		events := map[uint64][]string{}
@@ -145,23 +145,23 @@ func TestEveryCrashOfACompactionOpensAtTheDurableRoot(t *testing.T) {
 			if err != nil {
 				t.Fatalf(at("Open: %v"), b, ops, name, err)
 			}
-			check := func(s *stream.Store, roots map[uint64]stream.StreamRoot, events map[uint64][]string) {
+			check := func(s *stream.Store, roots map[logentry.StreamID]stream.StreamRoot, events map[uint64][]string) {
 				t.Helper()
 				for id, root := range roots {
 					var want []string
 					var wantPositions []uint64
 					for pos := range root.End {
-						if !root.Deleted.Contains(pos) {
-							want = append(want, events[id][pos])
-							wantPositions = append(wantPositions, pos)
+						if !root.Deleted.Contains(uint64(pos)) {
+							want = append(want, events[uint64(id)][pos])
+							wantPositions = append(wantPositions, uint64(pos))
 						}
 					}
-					got, positions := read(t, s, id)
+					got, positions := read(t, s, uint64(id))
 					if !slices.Equal(got, want) || !slices.Equal(positions, wantPositions) {
 						t.Fatalf(at("stream %d has %q at %v, want %q at %v"), b, ops, name, id, got, positions, want, wantPositions)
 					}
 					for i, pos := range wantPositions {
-						if ev, err := readAt(s, id, now, pos); ev != want[i] || err != nil {
+						if ev, err := readAt(s, uint64(id), now, pos); ev != want[i] || err != nil {
 							t.Fatalf(at("ReadPosition(%d, %d) = %q, %v, want %q"), b, ops, name, id, pos, ev, err, want[i])
 						}
 					}
@@ -173,7 +173,7 @@ func TestEveryCrashOfACompactionOpensAtTheDurableRoot(t *testing.T) {
 			check(after, cp.roots, cp.events)
 			events := map[uint64][]string{}
 			for id, root := range cp.roots {
-				events[id] = append(slices.Clone(cp.events[id][:root.End]), "new")
+				events[uint64(id)] = append(slices.Clone(cp.events[uint64(id)][:root.End]), "new")
 				mustAppend(t, after, id, root.End, "new")
 			}
 			roots := rootsOf(after)

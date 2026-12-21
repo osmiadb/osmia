@@ -286,3 +286,21 @@ func TestSuRFActivatesDenseLevelsOnHighFanout(t *testing.T) {
 		}
 	}
 }
+
+func TestSuRFBuilderKeyClampsSlice(t *testing.T) {
+	var b surfBuilder
+	for _, key := range []string{"alpha", "beta", "gamma"} {
+		b.add([]byte(key))
+	}
+	first := b.key(0)
+	if cap(first) != len(first) {
+		t.Fatalf("cap(b.key(0)) = %d, len = %d, want equal", cap(first), len(first))
+	}
+	_ = append(first, []byte("ZZZZZ")...)
+	if got := string(b.key(1)); got != "beta" {
+		t.Fatalf("b.key(1) after append to b.key(0) = %q, want %q", got, "beta")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = b.key(0) }); allocs != 0 {
+		t.Fatalf("b.key(0) allocated %.2f times per run, want 0", allocs)
+	}
+}

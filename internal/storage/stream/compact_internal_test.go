@@ -208,7 +208,7 @@ func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	roots := map[uint64]StreamRoot{1: root}
+	roots := map[logentry.StreamID]StreamRoot{1: root}
 	if err := Cut(mem, "streams", roots, 10); err != nil {
 		t.Fatalf("Cut to a root of the new stream: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	var got []string
-	if err := again.Scan(1, func(_ uint64, ev []byte) error {
+	if err := again.Scan(1, func(_ logentry.StreamPos, ev []byte) error {
 		got = append(got, string(ev))
 		return nil
 	}); err != nil {

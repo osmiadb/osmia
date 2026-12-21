@@ -79,7 +79,7 @@ func recordScenario(ctx context.Context, s Seed, run crashRun) (_ *scenario, err
 	if err != nil {
 		return nil, fmt.Errorf("open the CommitLog: %w", err)
 	}
-	l, err := cl.Shard(string(node.DefaultShardID))
+	l, err := cl.Shard(node.DefaultShardID)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("open shard %q on the CommitLog: %w", node.DefaultShardID, err), cl.Close())
 	}
@@ -269,7 +269,7 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []hist
 	if err != nil {
 		return stopped("the CommitLog did not open after the crash: %v", err)
 	}
-	l, err := cl.Shard(string(node.DefaultShardID))
+	l, err := cl.Shard(node.DefaultShardID)
 	if err != nil {
 		_ = cl.Close()
 		return stopped("the shard log did not open after the crash: %v", err)

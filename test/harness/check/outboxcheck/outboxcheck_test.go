@@ -157,7 +157,7 @@ func (h *obHistory) emitMuts(shard string, at int64, g outboxkey.OutboxGroup, n 
 	)
 	for ord := range n {
 		h.idList++
-		ev := &obEvent{g: g, pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: local, EmitOrdinal: ord}, shard: shard, at: at, causedBy: [][16]byte{{0xca, byte(h.idList)}}}
+		ev := &obEvent{g: g, pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: logentry.LSN(local), EmitOrdinal: ord}, shard: shard, at: at, causedBy: [][16]byte{{0xca, byte(h.idList)}}}
 		binary.BigEndian.PutUint64(ev.id[8:], h.idList)
 		emittedAt := at
 		if h.defect == "emittedAt" {
@@ -168,8 +168,8 @@ func (h *obHistory) emitMuts(shard string, at int64, g outboxkey.OutboxGroup, n 
 			h.t.Fatal(err)
 		}
 		muts = append(muts,
-			logentry.TablePut{Key: h.must(outboxkey.OutboxEntryKey(g, ev.pos)), Value: outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{EmitHour: hour, EmittedAtMicros: ids.EpochMicros(at), EventID: ev.id, RetainedSize: 10})},
-			logentry.TablePut{Key: h.must(outboxkey.OutboxPayloadKey(hour, g, ev.pos)), Value: payload},
+			logentry.TablePut{Key: h.must(outboxkey.OutboxEntryKey(g, ev.pos)), Value: outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{EmitHour: outboxkey.HourBucket(hour), EmittedAtMicros: ids.EpochMicros(at), EventID: ev.id, RetainedSize: 10})},
+			logentry.TablePut{Key: h.must(outboxkey.OutboxPayloadKey(outboxkey.HourBucket(hour), g, ev.pos)), Value: payload},
 		)
 		evs = append(evs, ev)
 	}
@@ -203,18 +203,18 @@ func (h *obHistory) deliverAt(shard string, at int64, evs ...*obEvent) {
 func (h *obHistory) appendMut(at int64, ev *obEvent) logentry.StreamAppend {
 	h.t.Helper()
 	h.seq++
-	se := logentry.StreamEvent{EventID: ev.id, Seq: h.seq, EmittedAt: ev.at, VisibleAt: at, CausedBy: ev.causedBy, Payload: logentry.NewEventBytes([]byte{1})}
+	se := logentry.StreamEvent{EventID: ev.id, Seq: ids.StreamSeq(h.seq), EmittedAt: ids.EpochMicros(ev.at), VisibleAt: ids.EpochMicros(at), CausedBy: ev.causedBy, Payload: logentry.NewEventBytes([]byte{1})}
 	if h.defect == "causedBy" {
 		se.CausedBy = nil
 	}
 	if id, ok := ev.g.Dst.ID(); ok {
-		se.HasTenant, se.TenantTypeID, se.Tenant = true, uint64(ev.g.Dst.TypeID()), id
+		se.HasTenant, se.TenantTypeID, se.Tenant = true, ev.g.Dst.TypeID(), id
 	}
 	data, err := logentry.EncodeStreamEvent(se)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return logentry.StreamAppend{Stream: logentry.StreamID(ev.g.Target), Position: h.seq, Events: [][]byte{data}}
+	return logentry.StreamAppend{Stream: logentry.StreamID(ev.g.Target), Position: logentry.StreamPos(h.seq), Events: [][]byte{data}}
 }
 
 // ack commits on shard the removal of evs after the stores of the events
@@ -240,7 +240,7 @@ func (h *obHistory) ackAt(shard string, at int64, dst keyspace.Tenant, stored []
 		if err != nil {
 			h.t.Fatal(err)
 		}
-		muts = append(muts, logentry.TablePut{Key: h.must(outboxkey.OutboxPendingRetireKey(dst, h.local[shard]+1)), Value: v})
+		muts = append(muts, logentry.TablePut{Key: h.must(outboxkey.OutboxPendingRetireKey(dst, logentry.LSN(h.local[shard]+1))), Value: v})
 	}
 	h.commitAt(shard, at, muts)
 }
@@ -257,7 +257,7 @@ func (h *obHistory) retire(shard string, dst keyspace.Tenant, evs ...*obEvent) {
 	for _, ev := range evs {
 		muts = append(muts,
 			logentry.TableDelete{Key: h.must(outboxkey.InboxDedupEventKey(dst, ev.id))},
-			logentry.TablePut{Key: h.must(outboxkey.RetiredDedupKey(hour, dst, ev.id)), Value: outboxkey.EncodeDedupCommittedAt(ids.EpochMicros(ev.storedAt))},
+			logentry.TablePut{Key: h.must(outboxkey.RetiredDedupKey(outboxkey.HourBucket(hour), dst, ev.id)), Value: outboxkey.EncodeDedupCommittedAt(ids.EpochMicros(ev.storedAt))},
 		)
 	}
 	h.retired[shard] = append(h.retired[shard], hour)

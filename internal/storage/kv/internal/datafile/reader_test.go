@@ -355,3 +355,47 @@ func TestReaderBlockCacheModes(t *testing.T) {
 		t.Fatalf("PeekCache after FillCache read disk: before=%d after=%d", readsAfterFill, fsys.reads())
 	}
 }
+
+func TestIterItemClampsKeyAndPreservesScratchBuffer(t *testing.T) {
+	longKey := []byte("key-a-long-scratch-buffer-key")
+	shortKey := []byte("key-b")
+	items := []base.Item{
+		{Key: longKey, Kind: base.KindValue, Value: []byte("v0")},
+		{Key: shortKey, Kind: base.KindValue, Value: []byte("v1")},
+		{Key: []byte("key-c0"), Kind: base.KindValue, Value: []byte("v2")},
+	}
+	r := mustOpen(t, write(t, items, testOptions()))
+	it := r.Iter(base.Range{Upper: base.NoUpper()})
+	t.Cleanup(func() { _ = it.Close() })
+	if !it.First() {
+		t.Fatalf("First returned false, err=%v", it.Err())
+	}
+	first := it.Item()
+	if cap(first.Key) != len(first.Key) {
+		t.Fatalf("cap(first.Key) = %d, len = %d, want equal", cap(first.Key), len(first.Key))
+	}
+	if cap(it.kbuf) < len(longKey) {
+		t.Fatalf("cap(it.kbuf) after long key = %d, want >= %d", cap(it.kbuf), len(longKey))
+	}
+	origKey := slices.Clone(first.Key)
+	_ = append(first.Key, []byte("ZZZZZ")...)
+	if !slices.Equal(it.kbuf, origKey) {
+		t.Fatalf("scratch buffer mutated: got %q, want %q", it.kbuf, origKey)
+	}
+	if !it.Next() {
+		t.Fatalf("Next returned false, err=%v", it.Err())
+	}
+	second := it.Item()
+	if string(second.Key) != string(shortKey) {
+		t.Fatalf("next key = %q, want %q", second.Key, shortKey)
+	}
+	if cap(second.Key) != len(second.Key) {
+		t.Fatalf("cap(second.Key) = %d, len = %d, want equal", cap(second.Key), len(second.Key))
+	}
+	if cap(it.kbuf) < len(longKey) {
+		t.Fatalf("cap(it.kbuf) after short key = %d, want >= %d (it.kbuf was replaced with clamped slice)", cap(it.kbuf), len(longKey))
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = it.Item() }); allocs != 0 {
+		t.Fatalf("it.Item() allocated %.2f times per run, want 0", allocs)
+	}
+}

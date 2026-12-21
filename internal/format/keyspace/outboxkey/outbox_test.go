@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
@@ -150,7 +151,7 @@ func TestOutboxEntriesAreInTheOrderOfDelivery(t *testing.T) {
 	}
 	var es []entry
 	for range 200 {
-		pos := outboxkey.OutboxPos{OriginShardMapEpoch: ids.ShardMapEpoch(r.Uint64N(3)), SourceLSN: r.Uint64N(1 << uint(r.IntN(64))), EmitOrdinal: r.Uint32N(5)}
+		pos := outboxkey.OutboxPos{OriginShardMapEpoch: ids.ShardMapEpoch(r.Uint64N(3)), SourceLSN: logentry.LSN(r.Uint64N(1 << uint(r.IntN(64)))), EmitOrdinal: r.Uint32N(5)}
 		key, err := outboxkey.OutboxEntryKey(g, pos)
 		if err != nil {
 			t.Fatal(err)

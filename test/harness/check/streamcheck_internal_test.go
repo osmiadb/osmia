@@ -108,7 +108,7 @@ func (h *streamHistory) addOp(method, tenant string, o history.Outcome, res *his
 // sequence number seq, whose payload begins with the tag of the marker m and
 // the place k.
 func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEvent {
-	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, HasTenant: tn != "", TenantTypeID: sqlmodel.TenantType, Tenant: tn}
+	e := logentry.StreamEvent{Seq: ids.StreamSeq(seq), EmittedAt: ids.EpochMicros(seq) * 1000, VisibleAt: ids.EpochMicros(seq) * 1000, HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn}
 	e.EventID[0], e.EventID[1], e.EventID[15] = byte(m), byte(k), byte(seq)
 	e.Payload = logentry.NewEventBytes(loadEventBytes("order.created", workload.EventTag(m, k)+strings.Repeat("x", size)))
 	return e
@@ -145,7 +145,7 @@ func readRow(e logentry.StreamEvent) []history.Value {
 	}
 	typ, payload := EventText(e)
 	return []history.Value{
-		history.UUIDValue(EventIDText(e.EventID)), history.Uint64Value(e.Seq), microsValue(e.EmittedAt), microsValue(e.VisibleAt),
+		history.UUIDValue(EventIDText(e.EventID)), history.Uint64Value(uint64(e.Seq)), microsValue(int64(e.EmittedAt)), microsValue(int64(e.VisibleAt)),
 		history.NullValue(), history.NullValue(), history.Value{Map: &[]history.MapEntry{}}, tn, history.StringValue(typ), history.BytesValue([]byte(payload)),
 	}
 }
@@ -241,7 +241,7 @@ func (h *streamHistory) checker() *TxChecker {
 				h.t.Fatal(err)
 			}
 			end := testEventPlace{shard: ids.ShardID(cm.shard), stream: e.stream}
-			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: ends[end], Events: [][]byte{data}})
+			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: logentry.StreamPos(ends[end]), Events: [][]byte{data}})
 			pos[e.event.EventID] = ends[end]
 			ends[end]++
 		}
@@ -283,7 +283,7 @@ func visiblePut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	if err != nil {
 		t.Fatal(err)
 	}
-	value := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(checkcore.EventSize(e.event))}, EmittedAt: ids.EpochMicros(e.event.EmittedAt), VisibleAt: ids.EpochMicros(e.event.VisibleAt)})
+	value := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(checkcore.EventSize(e.event))}, EmittedAt: e.event.EmittedAt, VisibleAt: e.event.VisibleAt})
 	return logentry.TablePut{Key: key, Value: value}
 }
 
@@ -304,7 +304,7 @@ func scheduledPut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	t.Helper()
 	ev := e.event
 	value := streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
-		StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: uint32(checkcore.EventSize(ev))}, Seq: ev.Seq, EmittedAt: ids.EpochMicros(ev.EmittedAt), VisibleAt: ids.EpochMicros(ev.VisibleAt),
+		StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(checkcore.EventSize(ev))}, Seq: ev.Seq, EmittedAt: ev.EmittedAt, VisibleAt: ev.VisibleAt,
 		Token: tokenOf(ev), Name: optWhen(ev.HasName, ev.Name.Raw()), OrderingKey: optWhen(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 	})
 	return logentry.TablePut{Key: scheduledKey(t, e), Value: value}
@@ -364,7 +364,7 @@ const (
 func goodStreamHistory(t *testing.T) *streamHistory {
 	h := &streamHistory{t: t}
 	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitOfEvent("ev_keep", eventA1))
-	h.addOp(history.MethodTransaction, tenantA, history.OK, &history.Response{Emits: []history.EmitResult{{EventID: EventIDText(eventA2.EventID), Seq: eventA2.Seq}}}, emitOfEvent("ev_keep", eventA2))
+	h.addOp(history.MethodTransaction, tenantA, history.OK, &history.Response{Emits: []history.EmitResult{{EventID: EventIDText(eventA2.EventID), Seq: uint64(eventA2.Seq)}}}, emitOfEvent("ev_keep", eventA2))
 	h.addOp(history.MethodExecuteTx, "", history.OK, &history.Response{}, emitOfEvent("ev_keep", event0))
 	read := history.Step{SQL: "SELECT * FROM ev_keep ORDER BY _seq"}
 	h.addOp(history.MethodQuery, tenantA, history.OK, &history.Response{Results: []history.StepResult{readResult(eventA1, eventA2)}}, read)
@@ -491,7 +491,7 @@ func TestStreamChecksGiveAReplayedTransactionTheBoundStepsOfItsCommit(t *testing
 	build := func(replayedEmits []history.EmitResult) *streamHistory {
 		h := &streamHistory{t: t}
 		emit := emitOfEvent("ev_keep", eventA1)
-		given := []history.EmitResult{{EventID: EventIDText(eventA1.EventID), Seq: eventA1.Seq}}
+		given := []history.EmitResult{{EventID: EventIDText(eventA1.EventID), Seq: uint64(eventA1.Seq)}}
 		sender := h.addOp(history.MethodTransaction, tenantA, history.OK, &history.Response{Emits: given}, emit)
 		replayed := h.addOp(history.MethodTransaction, tenantA, history.OK, &history.Response{Replayed: true, Emits: replayedEmits})
 		h.commits = []streamCommit{{op: sender, shard: shardA, events: []streamEventOf{{keepID, eventA1}}, sends: []int{replayed}, bound: []history.Step{emit}}}

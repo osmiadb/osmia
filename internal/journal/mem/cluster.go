@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 )
@@ -24,24 +25,24 @@ type Cluster struct {
 	// Lock ordering: mu -> Log.mu.
 	mu     sync.Mutex
 	closed bool
-	shards map[string]*Log
+	shards map[ids.ShardID]*Log
 }
 
 // FrameEntry is an entry that ScanFrames passes.
 type FrameEntry struct {
-	ShardID string
+	ShardID ids.ShardID
 	LSN     logentry.LSN
 	Data    []byte
 }
 
 // NewCluster returns a Cluster with no shards.
 func NewCluster() *Cluster {
-	return &Cluster{shards: make(map[string]*Log)}
+	return &Cluster{shards: make(map[ids.ShardID]*Log)}
 }
 
 // Shard returns a new Log for the shard id. The Cluster opens each shard
 // once.
-func (c *Cluster) Shard(id string) (*Log, error) {
+func (c *Cluster) Shard(id ids.ShardID) (*Log, error) {
 	if id == "" {
 		return nil, errors.New("open the journal of a shard: the shard ID is empty")
 	}
@@ -121,7 +122,7 @@ func (c *Cluster) ScanFrames(ctx context.Context, fn func([]FrameEntry) error) e
 // ScanShard passes each committed entry of the shard id to fn, in LSN order
 // from LSN 1. It fails with journal.ErrDataCorrupted when a checkpoint
 // dropped the entries from LSN 1.
-func (c *Cluster) ScanShard(ctx context.Context, id string, fn func(logentry.LSN, []byte) error) error {
+func (c *Cluster) ScanShard(ctx context.Context, id ids.ShardID, fn func(logentry.LSN, []byte) error) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()

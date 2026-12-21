@@ -210,7 +210,9 @@ func readStreamTimes(v *statemachine.View, id ids.ObjectID) (streamTimes, error)
 	}
 	key, _, found, err = firstKey(v, streamkey.StreamShardMinPosSpan(id))
 	if err == nil && found {
-		_, st.minPos, _, err = streamkey.DecodeStreamShardMinPosKey(key)
+		var minPos ids.StreamPos
+		_, minPos, _, err = streamkey.DecodeStreamShardMinPosKey(key)
+		st.minPos = uint64(minPos)
 		st.hasMinPos = err == nil
 	}
 	if err != nil {
@@ -246,12 +248,12 @@ func deadRanges(root stream.StreamRoot, below uint64, limit int) []logentry.Stre
 			break
 		}
 		if start > next {
-			out = append(out, logentry.StreamPosRange{Start: next, End: start})
+			out = append(out, logentry.StreamPosRange{Start: logentry.StreamPos(next), End: logentry.StreamPos(start)})
 		}
 		next = end
 	}
 	if next < below && len(out) < limit {
-		out = append(out, logentry.StreamPosRange{Start: next, End: below})
+		out = append(out, logentry.StreamPosRange{Start: logentry.StreamPos(next), End: logentry.StreamPos(below)})
 	}
 	return out
 }
@@ -516,9 +518,9 @@ func (n *Node) retireFirst(ctx context.Context, sh *shardUnit, v *statemachine.V
 		}
 		below := root.End
 		if st.hasMinPos {
-			below = st.minPos
+			below = logentry.StreamPos(st.minPos)
 		}
-		if ranges := deadRanges(root, below, maxRetiredRanges); len(ranges) > 0 {
+		if ranges := deadRanges(root, uint64(below), maxRetiredRanges); len(ranges) > 0 {
 			return true, n.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
 		}
 	}

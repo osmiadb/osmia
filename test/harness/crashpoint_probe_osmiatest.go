@@ -658,7 +658,7 @@ func preCrashStreamSeq(m history.Model, streamID uint64) uint64 {
 	var best uint64
 	if raw, ok := m.Tables[string(streamkey.StreamShardStatsKey(ids.ObjectID(streamID)))]; ok {
 		if st, err := streamkey.DecodeStreamShardStats([]byte(raw)); err == nil && st.NextSeq > 1 {
-			best = st.NextSeq - 1
+			best = uint64(st.NextSeq - 1)
 		}
 	}
 	if sp, err := streamkey.StreamBySeqSpan(ids.ObjectID(streamID), keyspace.NoTenant()); err == nil {
@@ -667,8 +667,8 @@ func preCrashStreamSeq(m history.Model, streamID uint64) uint64 {
 			if !sp.Contains(kb) {
 				continue
 			}
-			if _, _, seq, derr := streamkey.DecodeStreamBySeqKey(kb); derr == nil && seq > best {
-				best = seq
+			if _, _, seq, derr := streamkey.DecodeStreamBySeqKey(kb); derr == nil && uint64(seq) > best {
+				best = uint64(seq)
 			}
 		}
 	}
@@ -903,7 +903,7 @@ func probeAtomicWriteAndRecheckpoint(
 	defer func() { _ = cl.Close() }()
 
 	for _, sid := range sc.shardIDs {
-		sl, serr := cl.Shard(string(sid))
+		sl, serr := cl.Shard(sid)
 		if serr != nil {
 			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q log after re-checkpoint: %v", sid, serr)})...)
 			continue

@@ -120,7 +120,7 @@ func runLife(path string) error {
 		}
 		return fmt.Errorf("open the CommitLog: %w", err)
 	}
-	sl, err := cl.Shard(string(node.DefaultShardID))
+	sl, err := cl.Shard(node.DefaultShardID)
 	if err != nil {
 		if cerr := cl.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close the CommitLog: %w", cerr))

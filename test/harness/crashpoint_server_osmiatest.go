@@ -782,7 +782,7 @@ func (sc *serverScenario) evalUniqueDiskCrash(
 	liveLayers := make(map[ids.ShardID]history.Model, len(sc.shardIDs))
 	liveStates := make(map[ids.ShardID]check.State, len(sc.shardIDs))
 	for i, sid := range sc.shardIDs {
-		sl, serr := cl.Shard(string(sid))
+		sl, serr := cl.Shard(sid)
 		if serr != nil {
 			stopped("shard %q log did not open after the crash: %v", sid, serr)
 			return

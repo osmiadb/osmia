@@ -33,21 +33,21 @@ func putTenant(s *state, id catalog.ObjectID, kt keyspace.Tenant, pos uint64, e 
 	}
 	stats := streamkey.StreamTenantStats{
 		VisibleCount: e.visible, VisibleBytes: e.visibleBytes,
-		ScheduledCount: e.scheduled, ScheduledBytes: e.scheduledBytes, MinLivePos: pos,
+		ScheduledCount: e.scheduled, ScheduledBytes: e.scheduledBytes, MinLivePos: ids.StreamPos(pos),
 	}
 	if e.visible > 0 {
-		stats.OldestVisibleAt, stats.OldestVisibleSeq = ids.EpochMicros(e.oldest), pos+1
-		if err := s.Put(streamkey.StreamShardAgeKey(id, ids.EpochMicros(e.oldest), pos+1), part); err != nil {
+		stats.OldestVisibleAt, stats.OldestVisibleSeq = ids.EpochMicros(e.oldest), ids.StreamSeq(pos+1)
+		if err := s.Put(streamkey.StreamShardAgeKey(id, ids.EpochMicros(e.oldest), ids.StreamSeq(pos+1)), part); err != nil {
 			return err
 		}
 	}
 	if e.scheduled > 0 {
-		stats.NextScheduledAt, stats.NextScheduledSeq = ids.EpochMicros(e.next), pos+2
-		if err := s.Put(streamkey.StreamShardSchedKey(id, ids.EpochMicros(e.next), pos+2), part); err != nil {
+		stats.NextScheduledAt, stats.NextScheduledSeq = ids.EpochMicros(e.next), ids.StreamSeq(pos+2)
+		if err := s.Put(streamkey.StreamShardSchedKey(id, ids.EpochMicros(e.next), ids.StreamSeq(pos+2)), part); err != nil {
 			return err
 		}
 	}
-	if err := s.Put(streamkey.StreamShardMinPosKey(id, pos, streamkey.StreamOwnerTenant), part); err != nil {
+	if err := s.Put(streamkey.StreamShardMinPosKey(id, ids.StreamPos(pos), streamkey.StreamOwnerTenant), part); err != nil {
 		return err
 	}
 	key, err := streamkey.StreamTenantStatsKey(id, kt)
@@ -62,7 +62,7 @@ func putTenant(s *state, id catalog.ObjectID, kt keyspace.Tenant, pos uint64, e 
 func putShard(t *testing.T, s *state, id catalog.ObjectID, e events) {
 	t.Helper()
 	if err := s.Put(streamkey.StreamShardStatsKey(id), streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{
-		NextSeq: e.visible + e.scheduled + 1, VisibleCount: e.visible, VisibleBytes: e.visibleBytes,
+		NextSeq: ids.StreamSeq(e.visible + e.scheduled + 1), VisibleCount: e.visible, VisibleBytes: e.visibleBytes,
 		ScheduledCount: e.scheduled, ScheduledBytes: e.scheduledBytes,
 	})); err != nil {
 		t.Fatal(err)

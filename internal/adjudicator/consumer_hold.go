@@ -20,7 +20,7 @@ func (r *consumerDecider) holds(id ids.ObjectID, tenant keyspace.Tenant, pos uin
 	var g kvstage.PreloadGather
 	held := false
 	for _, h := range []consumerkey.ConsumerHolder{consumerkey.HeldByDLQ, consumerkey.HeldByOutOfStream} {
-		key, err := consumerkey.ConsumerHeldPosKey(id, tenant, h, pos)
+		key, err := consumerkey.ConsumerHeldPosKey(id, tenant, h, ids.StreamPos(pos))
 		if err != nil {
 			return kvstage.Fault[bool](err)
 		}
@@ -51,7 +51,7 @@ func (t *runCTenant) heldWindow(h consumerkey.ConsumerHolder) *kvcache.Window {
 // tenant of c, with the number of its events that hold it there, 0 when
 // none does.
 func (r *consumerDecider) heldCount(c *runConsumer, t *runCTenant, h consumerkey.ConsumerHolder, pos uint64) ([]byte, kvstage.Step[uint64]) {
-	key, err := consumerkey.ConsumerHeldPosKey(c.id, t.tenant, h, pos)
+	key, err := consumerkey.ConsumerHeldPosKey(c.id, t.tenant, h, ids.StreamPos(pos))
 	if err != nil {
 		return nil, kvstage.Fault[uint64](err)
 	}
@@ -100,13 +100,13 @@ func (r *consumerDecider) hold(c *runConsumer, t *runCTenant, h consumerkey.Cons
 	owner := streamkey.StreamOwnerConsumer(c.id)
 	switch {
 	case first:
-	case pos < t.stats.MinHeldPos:
+	case ids.StreamPos(pos) < t.stats.MinHeldPos:
 		r.kv.Del(streamkey.StreamShardMinPosKey(c.stream, t.stats.MinHeldPos, owner))
 	default:
 		return kvstage.Ready(struct{}{})
 	}
-	t.stats.MinHeldPos = pos
-	r.kv.Put(streamkey.StreamShardMinPosKey(c.stream, pos, owner), t.part, false)
+	t.stats.MinHeldPos = ids.StreamPos(pos)
+	r.kv.Put(streamkey.StreamShardMinPosKey(c.stream, ids.StreamPos(pos), owner), t.part, false)
 	return kvstage.Ready(struct{}{})
 }
 
@@ -153,10 +153,10 @@ func (r *consumerDecider) release(c *runConsumer, t *runCTenant, h consumerkey.C
 	if n > 1 {
 		return kvstage.Ready(false)
 	}
-	if pos != t.stats.MinHeldPos {
+	if ids.StreamPos(pos) != t.stats.MinHeldPos {
 		return kvstage.Ready(true)
 	}
-	r.kv.Del(streamkey.StreamShardMinPosKey(c.stream, pos, streamkey.StreamOwnerConsumer(c.id)))
+	r.kv.Del(streamkey.StreamShardMinPosKey(c.stream, ids.StreamPos(pos), streamkey.StreamOwnerConsumer(c.id)))
 	if _, ab, ok := r.moveMinHeld(c, t).Unwrap(); !ok {
 		return ab.Into[bool]()
 	}
@@ -185,13 +185,13 @@ func (r *consumerDecider) moveMinHeld(c *runConsumer, t *runCTenant) kvstage.Ste
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
-		next, found = min(next, pos), true
+		next, found = min(next, uint64(pos)), true
 	}
 	if !found {
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a tenant with %d events that hold positions and no held position", c.id, t.stats.HeldCount))
 	}
-	t.stats.MinHeldPos = next
-	r.kv.Put(streamkey.StreamShardMinPosKey(c.stream, next, streamkey.StreamOwnerConsumer(c.id)), t.part, false)
+	t.stats.MinHeldPos = ids.StreamPos(next)
+	r.kv.Put(streamkey.StreamShardMinPosKey(c.stream, ids.StreamPos(next), streamkey.StreamOwnerConsumer(c.id)), t.part, false)
 	return kvstage.Ready(struct{}{})
 }
 

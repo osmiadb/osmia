@@ -463,27 +463,27 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 		stats := map[string]*streamkey.StreamTenantStats{}
 		for _, ev := range s.events {
 			tn := tenantKey(ev.tenant)
-			ref := streamkey.StreamEventRef{Pos: ev.pos, Size: uint32(ev.size)}
+			ref := streamkey.StreamEventRef{Pos: ids.StreamPos(ev.pos), Size: uint32(ev.size)}
 			st, ok := stats[ev.tenant]
 			if !ok {
-				st = &streamkey.StreamTenantStats{MinLivePos: ev.pos}
+				st = &streamkey.StreamTenantStats{MinLivePos: ids.StreamPos(ev.pos)}
 				stats[ev.tenant] = st
 			}
-			st.MinLivePos = min(st.MinLivePos, ev.pos)
+			st.MinLivePos = min(st.MinLivePos, ids.StreamPos(ev.pos))
 			idValue := streamkey.EncodeStreamEventIDValue(ev.id)
 			if ev.scheduled {
 				out[must(streamkey.StreamSchedByIDKey(sid, tn, ev.id))] = streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
-					StreamEventRef: ref, Seq: ev.seq, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible), AfterMicros: ids.DurationMicros(ev.after), Token: ev.token,
+					StreamEventRef: ref, Seq: ids.StreamSeq(ev.seq), EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible), AfterMicros: ids.DurationMicros(ev.after), Token: ev.token,
 					Name: optionalOf(ev.hasName, ev.name),
 				})
-				out[must(streamkey.StreamSchedByTimeKey(sid, tn, ids.EpochMicros(ev.visible), ev.seq))] = idValue
+				out[must(streamkey.StreamSchedByTimeKey(sid, tn, ids.EpochMicros(ev.visible), ids.StreamSeq(ev.seq)))] = idValue
 				if ev.hasName {
 					out[must(streamkey.StreamSchedByNameKey(sid, tn, ev.name))] = idValue
 				}
-				out[must(streamkey.StreamSchedBySeqKey(sid, tn, ev.seq))] = idValue
-				out[must(streamkey.StreamSchedByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ev.seq))] = idValue
-				if st.ScheduledCount == 0 || ids.EpochMicros(ev.visible) < st.NextScheduledAt || (ids.EpochMicros(ev.visible) == st.NextScheduledAt && ev.seq < st.NextScheduledSeq) {
-					st.NextScheduledAt, st.NextScheduledSeq = ids.EpochMicros(ev.visible), ev.seq
+				out[must(streamkey.StreamSchedBySeqKey(sid, tn, ids.StreamSeq(ev.seq)))] = idValue
+				out[must(streamkey.StreamSchedByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ids.StreamSeq(ev.seq)))] = idValue
+				if st.ScheduledCount == 0 || ids.EpochMicros(ev.visible) < st.NextScheduledAt || (ids.EpochMicros(ev.visible) == st.NextScheduledAt && ids.StreamSeq(ev.seq) < st.NextScheduledSeq) {
+					st.NextScheduledAt, st.NextScheduledSeq = ids.EpochMicros(ev.visible), ids.StreamSeq(ev.seq)
 				}
 				st.ScheduledCount++
 				st.ScheduledBytes += ev.size
@@ -491,11 +491,11 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 				shard.ScheduledBytes += ev.size
 				continue
 			}
-			out[must(streamkey.StreamBySeqKey(sid, tn, ev.seq))] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible)})
-			out[must(streamkey.StreamByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ev.seq))] = streamkey.EncodeStreamByEmittedAtValue(streamkey.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(ev.visible)})
-			out[must(streamkey.StreamByVisibleAtKey(sid, tn, ids.EpochMicros(ev.visible), ev.seq))] = streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), EventID: ev.id})
-			if st.VisibleCount == 0 || ids.EpochMicros(ev.visible) < st.OldestVisibleAt || (ids.EpochMicros(ev.visible) == st.OldestVisibleAt && ev.seq < st.OldestVisibleSeq) {
-				st.OldestVisibleAt, st.OldestVisibleSeq = ids.EpochMicros(ev.visible), ev.seq
+			out[must(streamkey.StreamBySeqKey(sid, tn, ids.StreamSeq(ev.seq)))] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible)})
+			out[must(streamkey.StreamByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ids.StreamSeq(ev.seq)))] = streamkey.EncodeStreamByEmittedAtValue(streamkey.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(ev.visible)})
+			out[must(streamkey.StreamByVisibleAtKey(sid, tn, ids.EpochMicros(ev.visible), ids.StreamSeq(ev.seq)))] = streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), EventID: ev.id})
+			if st.VisibleCount == 0 || ids.EpochMicros(ev.visible) < st.OldestVisibleAt || (ids.EpochMicros(ev.visible) == st.OldestVisibleAt && ids.StreamSeq(ev.seq) < st.OldestVisibleSeq) {
+				st.OldestVisibleAt, st.OldestVisibleSeq = ids.EpochMicros(ev.visible), ids.StreamSeq(ev.seq)
 			}
 			st.VisibleCount++
 			st.VisibleBytes += ev.size
@@ -503,7 +503,7 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 			shard.VisibleBytes += ev.size
 		}
 		if s.emitted {
-			shard.NextSeq = s.nextSeq
+			shard.NextSeq = ids.StreamSeq(s.nextSeq)
 			out[string(streamkey.StreamShardStatsKey(sid))] = streamkey.EncodeStreamShardStats(shard)
 		}
 		for tenant, st := range stats {
@@ -572,7 +572,7 @@ func (e *streamEnv) check(t *testing.T, m streamModel) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if rec.Seq != ev.seq || rec.EmittedAt != ev.emitted || rec.VisibleAt != ev.visible || rec.Tenant != ev.tenant || rec.Size() != ev.size || rec.HasName != ev.hasName || rec.Name.Raw() != ev.name {
+			if rec.Seq != ids.StreamSeq(ev.seq) || rec.EmittedAt != ids.EpochMicros(ev.emitted) || rec.VisibleAt != ids.EpochMicros(ev.visible) || rec.Tenant != ev.tenant || rec.Size() != ev.size || rec.HasName != ev.hasName || rec.Name.Raw() != ev.name {
 				t.Fatalf("stream %d has the event %+v at the position %d, want %+v", id, rec, ev.pos, ev)
 			}
 		}
@@ -782,12 +782,12 @@ func TestConcurrentEmitsGetIncreasingSequenceNumbers(t *testing.T) {
 			if !ok {
 				continue
 			}
-			if a.Position != want-1 {
+			if uint64(a.Position) != want-1 {
 				t.Fatalf("the entry at LSN %d appends at the position %d, want %d", lsn, a.Position, want-1)
 			}
 			for _, raw := range a.Events {
 				ev, err := logentry.DecodeStreamEvent(raw)
-				if err != nil || ev.Seq != want {
+				if err != nil || ev.Seq != ids.StreamSeq(want) {
 					t.Fatalf("the entry at LSN %d has the event %+v, %v, want the sequence number %d", lsn, ev, err, want)
 				}
 				want++
@@ -1266,7 +1266,7 @@ func TestAPromotionKeepsTheOrderOfTheSequenceNumbersAtOneVisibleAt(t *testing.T)
 		for _, mu := range e.j.entry(t, logentry.LSN(before+i+1)).Mutations {
 			if p, ok := mu.(logentry.TablePut); ok {
 				if _, _, _, seq, err := streamkey.DecodeStreamByVisibleAtKey(p.Key); err == nil {
-					seqs = append(seqs, seq)
+					seqs = append(seqs, uint64(seq))
 				}
 			}
 		}

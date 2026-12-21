@@ -47,7 +47,7 @@ type eventKey struct {
 
 // eventKeys returns one key of each index of the events of the stream and the
 // tenant, built from the parts.
-func eventKeys(t *testing.T, stream uint64, tenant keyspace.Tenant, seq uint64, at int64, id [16]byte, name string) []eventKey {
+func eventKeys(t *testing.T, stream uint64, tenant keyspace.Tenant, seq ids.StreamSeq, at int64, id [16]byte, name string) []eventKey {
 	k, sp := keyOf(t), spanOf(t)
 	same := func(s uint64, tn keyspace.Tenant, err error) bool { return err == nil && s == stream && tn == tenant }
 	stats := k(streamkey.StreamTenantStatsKey(ids.ObjectID(stream), tenant))
@@ -105,7 +105,7 @@ func FuzzStreamEventKeys(f *testing.F) {
 		if hasTenant {
 			tenant = keyspace.ForTenant(testTenantType, tid)
 		}
-		if _, err := streamkey.StreamBySeqKey(ids.ObjectID(stream), tenant, seq); err != nil {
+		if _, err := streamkey.StreamBySeqKey(ids.ObjectID(stream), tenant, ids.StreamSeq(seq)); err != nil {
 			if !hasTenant || !strings.Contains(tid, "\x00") {
 				t.Fatalf("StreamBySeqKey(%d, %q, %d): %v", stream, tid, seq, err)
 			}
@@ -113,7 +113,7 @@ func FuzzStreamEventKeys(f *testing.F) {
 		}
 		var id [16]byte
 		copy(id[:], rawID)
-		all := eventKeys(t, stream, tenant, seq, at, id, name)
+		all := eventKeys(t, stream, tenant, ids.StreamSeq(seq), at, id, name)
 		group := streamkey.StreamEventGroupSpan(ids.ObjectID(stream))
 		own := spanOf(t)(streamkey.StreamEventSpan(ids.ObjectID(stream), tenant.Scope()))
 		for _, ek := range all {
@@ -161,24 +161,24 @@ func FuzzStreamMetaKeys(f *testing.F) {
 	f.Fuzz(func(t *testing.T, stream uint64, at int64, n uint64, rawID []byte, hasTenant bool, tid string) {
 		var id [16]byte
 		copy(id[:], rawID)
-		age, sched := streamkey.StreamShardAgeKey(ids.ObjectID(stream), ids.EpochMicros(at), n), streamkey.StreamShardSchedKey(ids.ObjectID(stream), ids.EpochMicros(at), n)
-		minPos, stats := streamkey.StreamShardMinPosKey(ids.ObjectID(stream), n, streamkey.StreamOwnerTenant), streamkey.StreamShardStatsKey(ids.ObjectID(stream))
+		age, sched := streamkey.StreamShardAgeKey(ids.ObjectID(stream), ids.EpochMicros(at), ids.StreamSeq(n)), streamkey.StreamShardSchedKey(ids.ObjectID(stream), ids.EpochMicros(at), ids.StreamSeq(n))
+		minPos, stats := streamkey.StreamShardMinPosKey(ids.ObjectID(stream), ids.StreamPos(n), streamkey.StreamOwnerTenant), streamkey.StreamShardStatsKey(ids.ObjectID(stream))
 		consumer := uint64(at)
-		heldPos := streamkey.StreamShardMinPosKey(ids.ObjectID(stream), n, streamkey.StreamOwnerConsumer(ids.ObjectID(consumer)))
-		if s, a, q, err := streamkey.DecodeStreamShardAgeKey(age); err != nil || s != ids.ObjectID(stream) || a != ids.EpochMicros(at) || q != n {
+		heldPos := streamkey.StreamShardMinPosKey(ids.ObjectID(stream), ids.StreamPos(n), streamkey.StreamOwnerConsumer(ids.ObjectID(consumer)))
+		if s, a, q, err := streamkey.DecodeStreamShardAgeKey(age); err != nil || s != ids.ObjectID(stream) || a != ids.EpochMicros(at) || q != ids.StreamSeq(n) {
 			t.Fatalf("DecodeStreamShardAgeKey = %d, %d, %d, %v", s, a, q, err)
 		}
-		if s, a, q, err := streamkey.DecodeStreamShardSchedKey(sched); err != nil || s != ids.ObjectID(stream) || a != ids.EpochMicros(at) || q != n {
+		if s, a, q, err := streamkey.DecodeStreamShardSchedKey(sched); err != nil || s != ids.ObjectID(stream) || a != ids.EpochMicros(at) || q != ids.StreamSeq(n) {
 			t.Fatalf("DecodeStreamShardSchedKey = %d, %d, %d, %v", s, a, q, err)
 		}
-		if s, p, owner, err := streamkey.DecodeStreamShardMinPosKey(minPos); err != nil || s != ids.ObjectID(stream) || p != n || owner != streamkey.StreamOwnerTenant {
+		if s, p, owner, err := streamkey.DecodeStreamShardMinPosKey(minPos); err != nil || s != ids.ObjectID(stream) || p != ids.StreamPos(n) || owner != streamkey.StreamOwnerTenant {
 			t.Fatalf("DecodeStreamShardMinPosKey = %d, %d, %v, %v", s, p, owner, err)
 		}
 		if _, ok := streamkey.StreamOwnerTenant.Consumer(); ok {
 			t.Fatal("the owner of the events of a tenant is a Consumer")
 		}
 		s, p, owner, err := streamkey.DecodeStreamShardMinPosKey(heldPos)
-		if c, ok := owner.Consumer(); err != nil || s != ids.ObjectID(stream) || p != n || !ok || c != ids.ObjectID(consumer) {
+		if c, ok := owner.Consumer(); err != nil || s != ids.ObjectID(stream) || p != ids.StreamPos(n) || !ok || c != ids.ObjectID(consumer) {
 			t.Fatalf("DecodeStreamShardMinPosKey of a Consumer = %d, %d, %v, %v", s, p, owner, err)
 		}
 		spans := map[string]keyspace.Span{
@@ -254,20 +254,28 @@ func TestTheStreamKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	tenant := keyspace.ForTenant(testTenantType, "t")
 	k := keyOf(t)
 	for name, key := range map[string]func(at) []byte{
-		"by emitted_at": func(a at) []byte { return k(streamkey.StreamByEmittedAtKey(9, tenant, ids.EpochMicros(a.time), a.n)) },
-		"by visible_at": func(a at) []byte { return k(streamkey.StreamByVisibleAtKey(9, tenant, ids.EpochMicros(a.time), a.n)) },
-		"scheduled by emitted_at": func(a at) []byte {
-			return k(streamkey.StreamSchedByEmittedAtKey(9, tenant, ids.EpochMicros(a.time), a.n))
+		"by emitted_at": func(a at) []byte {
+			return k(streamkey.StreamByEmittedAtKey(9, tenant, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
 		},
-		"scheduled by time": func(a at) []byte { return k(streamkey.StreamSchedByTimeKey(9, tenant, ids.EpochMicros(a.time), a.n)) },
-		"oldest visible":    func(a at) []byte { return streamkey.StreamShardAgeKey(9, ids.EpochMicros(a.time), a.n) },
-		"next scheduled":    func(a at) []byte { return streamkey.StreamShardSchedKey(9, ids.EpochMicros(a.time), a.n) },
-		"by seq":            func(a at) []byte { return k(streamkey.StreamBySeqKey(9, tenant, uint64(a.time)^1<<63)) },
+		"by visible_at": func(a at) []byte {
+			return k(streamkey.StreamByVisibleAtKey(9, tenant, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
+		},
+		"scheduled by emitted_at": func(a at) []byte {
+			return k(streamkey.StreamSchedByEmittedAtKey(9, tenant, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
+		},
+		"scheduled by time": func(a at) []byte {
+			return k(streamkey.StreamSchedByTimeKey(9, tenant, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
+		},
+		"oldest visible": func(a at) []byte { return streamkey.StreamShardAgeKey(9, ids.EpochMicros(a.time), ids.StreamSeq(a.n)) },
+		"next scheduled": func(a at) []byte {
+			return streamkey.StreamShardSchedKey(9, ids.EpochMicros(a.time), ids.StreamSeq(a.n))
+		},
+		"by seq": func(a at) []byte { return k(streamkey.StreamBySeqKey(9, tenant, ids.StreamSeq(uint64(a.time)^1<<63))) },
 		"min pos": func(a at) []byte {
-			return streamkey.StreamShardMinPosKey(9, uint64(a.time)^1<<63, streamkey.StreamOwnerTenant)
+			return streamkey.StreamShardMinPosKey(9, ids.StreamPos(uint64(a.time)^1<<63), streamkey.StreamOwnerTenant)
 		},
 		"held pos": func(a at) []byte {
-			return streamkey.StreamShardMinPosKey(9, uint64(a.time)^1<<63, streamkey.StreamOwnerConsumer(ids.ObjectID(a.n)))
+			return streamkey.StreamShardMinPosKey(9, ids.StreamPos(uint64(a.time)^1<<63), streamkey.StreamOwnerConsumer(ids.ObjectID(a.n)))
 		},
 	} {
 		got := slices.Clone(want)

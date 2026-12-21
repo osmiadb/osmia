@@ -635,7 +635,7 @@ func (o *Checker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, value [
 		}
 		w.payloads[p.EventID] = p
 		w.payloadKeys[p.EventID] = outboxkey.OutboxMetaKey{Kind: outboxkey.OutboxEntryKind, Group: g, Pos: pos}
-		w.payloadHour[p.EventID] = hour
+		w.payloadHour[p.EventID] = uint64(hour)
 	case keys.InboxDedup:
 		k, err := outboxkey.DecodeInboxDedupKey(key)
 		if err != nil {
@@ -661,7 +661,7 @@ func (o *Checker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, value [
 			w.retiredPuts[dst] = map[[16]byte]bool{}
 		}
 		w.retiredPuts[dst][id] = true
-		o.retired[string(e.shard+ids.ShardID("\x00"+string(key)))] = &outboxRetired{dst: dst, id: id, hour: hour, at: e.at}
+		o.retired[string(e.shard+ids.ShardID("\x00"+string(key)))] = &outboxRetired{dst: dst, id: id, hour: uint64(hour), at: e.at}
 		o.retires[id] = append(o.retires[id], int64(e.at))
 	}
 	return sh.put(key, value)
@@ -728,7 +728,7 @@ func (o *Checker) emitted(e outboxEntry, w *entryWork) {
 		}
 		pk := w.payloadKeys[id]
 		switch {
-		case pk.Group != k.Group || pk.Pos != k.Pos || w.payloadHour[id] != v.EmitHour:
+		case pk.Group != k.Group || pk.Pos != k.Pos || w.payloadHour[id] != uint64(v.EmitHour):
 			o.add("EV-11", "the committed entry at LSN %d on %s writes the payload of the event %x at the hour %d, the group %+v, and the position %+v, and its key in the order of its group at the hour %d, the group %+v, and the position %+v", e.lsn, e.shard, id, w.payloadHour[id], pk.Group, pk.Pos, v.EmitHour, k.Group, k.Pos)
 		case p.EmittedAtMicros != e.at || v.EmittedAtMicros != e.at:
 			o.add("EV-11", "the committed entry at LSN %d on %s emits the event %x with the emitted_at %d and %d, and its commit time is %d", e.lsn, e.shard, id, p.EmittedAtMicros, v.EmittedAtMicros, e.at)
@@ -739,7 +739,7 @@ func (o *Checker) emitted(e outboxEntry, w *entryWork) {
 			o.add("EV-1", "the committed entries at LSN %d on %s and at LSN %d on %s both emit the event %x", old.lsn, old.shard, e.lsn, e.shard, id)
 			continue
 		}
-		o.events[id] = &outboxEvent{id: id, g: k.Group, pos: k.Pos, shard: e.shard, lsn: e.lsn, emittedAt: e.at, hour: v.EmitHour, causedBy: p.CausedBy, whilePaused: o.paused}
+		o.events[id] = &outboxEvent{id: id, g: k.Group, pos: k.Pos, shard: e.shard, lsn: e.lsn, emittedAt: e.at, hour: uint64(v.EmitHour), causedBy: p.CausedBy, whilePaused: o.paused}
 	}
 }
 
@@ -1011,11 +1011,11 @@ func (o *Checker) checkStore(s outboxStore, ev *outboxEvent) {
 	got := s.event
 	where := fmt.Sprintf("the committed entry at LSN %d on %s stores the event %x", s.lsn, s.shard, ev.id)
 	switch {
-	case ids.EpochMicros(got.EmittedAt) != ev.emittedAt:
+	case got.EmittedAt != ev.emittedAt:
 		o.add("EV-11", "%s with the emitted_at %d, and its emit has %d", where, got.EmittedAt, ev.emittedAt)
 	case !slices.Equal(got.CausedBy, ev.causedBy):
 		o.add("EV-11", "%s with the caused_by %x, and its emit has %x", where, got.CausedBy, ev.causedBy)
-	case ids.EpochMicros(got.VisibleAt) != s.at:
+	case got.VisibleAt != s.at:
 		o.add("EV-11", "%s with the visible_at %d, and the commit time of the store is %d", where, got.VisibleAt, s.at)
 	case s.at <= ev.emittedAt:
 		o.add("EV-11", "%s at the commit time %d, which is not after its emitted_at %d", where, s.at, ev.emittedAt)

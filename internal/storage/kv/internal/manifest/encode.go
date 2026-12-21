@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
 )
@@ -51,13 +52,13 @@ func (s *State) Encode() []byte {
 	b = le.AppendUint64(b, s.gen)
 	b = le.AppendUint64(b, uint64(s.nextValueFileID))
 	b = appendTime(b, s.newest)
-	b = appendFlagged(b, s.hasApplied, s.applied)
+	b = appendFlagged(b, s.applied)
 	for _, l := range s.levels {
 		b = le.AppendUint32(b, uint32(len(l.runs)))
 		for _, r := range l.runs {
 			b = appendRun(b, r)
 		}
-		b = appendFlagged(b, l.pos.at, l.pos.key)
+		b = appendFlagged(b, l.pos.key)
 	}
 	b = le.AppendUint32(b, uint32(len(s.valueFiles)))
 	for i := range s.valueFiles {
@@ -68,9 +69,11 @@ func (s *State) Encode() []byte {
 
 // size returns the size of the manifest of the state.
 func (s *State) size() int {
-	n := headerSize + len(s.ext) + 8 + 8 + timeSize + 1 + 4 + len(s.applied) + 4 + checksumSize
+	applied, _ := s.applied.Get()
+	n := headerSize + len(s.ext) + 8 + 8 + timeSize + 1 + 4 + len(applied) + 4 + checksumSize
 	for _, l := range s.levels {
-		n += 4 + 1 + 4 + len(l.pos.key)
+		posKey, _ := l.pos.key.Get()
+		n += 4 + 1 + 4 + len(posKey)
 		for _, r := range l.runs {
 			n += 4 + 4
 			for i := range r.files {
@@ -94,9 +97,10 @@ func appendBytes(b, p []byte) []byte {
 	return append(le.AppendUint32(b, uint32(len(p))), p...)
 }
 
-// appendFlagged appends a flag byte, 1 when ok, and then p as appendBytes
-// does. p is empty when ok is false.
-func appendFlagged(b []byte, ok bool, p []byte) []byte {
+// appendFlagged appends a flag byte, 1 when v holds a value, and then its
+// bytes as appendBytes does. The bytes are empty when v holds no value.
+func appendFlagged(b []byte, v opt.Val[[]byte]) []byte {
+	p, ok := v.Get()
 	if !ok {
 		return appendBytes(append(b, 0), nil)
 	}
@@ -124,7 +128,11 @@ func appendRun(b []byte, r *Run) []byte {
 		b = le.AppendUint32(b, uint32(i))
 		b = appendBytes(b, s.Range.Lower)
 		upper, ok := s.Range.Upper.Key()
-		b = appendFlagged(b, ok, upper)
+		var v opt.Val[[]byte]
+		if ok {
+			v = opt.Some(upper)
+		}
+		b = appendFlagged(b, v)
 	}
 	return b
 }
@@ -196,7 +204,7 @@ func decodeBody(body []byte) (*State, error) {
 	s.gen = r.u64()
 	s.nextValueFileID = base.ValueFileID(r.u64())
 	s.newest = r.time()
-	s.hasApplied, s.applied = r.flagged()
+	s.applied = r.flagged()
 	for lv := range s.levels {
 		n := r.count(runSize)
 		if n > 0 {
@@ -212,8 +220,7 @@ func decodeBody(body []byte) (*State, error) {
 			}
 			s.levels[lv].runs = append(s.levels[lv].runs, run)
 		}
-		at, key := r.flagged()
-		s.levels[lv].pos = Position{key: key, at: at}
+		s.levels[lv].pos = Position{key: r.flagged()}
 	}
 	if n := r.count(valueFileSize); n > 0 {
 		s.valueFiles = make([]ValueFile, n)
@@ -312,9 +319,9 @@ func (r *reader) flag() bool {
 	return false
 }
 
-// flagged reads what appendFlagged appends. The bytes are empty when the flag
+// flagged reads what appendFlagged appends. It returns opt.None when the flag
 // is 0.
-func (r *reader) flagged() (bool, []byte) {
+func (r *reader) flagged() opt.Val[[]byte] {
 	ok := r.flag()
 	at := r.off
 	p := r.bytes()
@@ -322,9 +329,9 @@ func (r *reader) flagged() (bool, []byte) {
 		if len(p) != 0 {
 			r.fail(at, "a part that is not set has %d bytes", len(p))
 		}
-		return false, nil
+		return opt.None[[]byte]()
 	}
-	return true, p
+	return opt.Some(p)
 }
 
 // time reads what appendTime appends.
@@ -363,7 +370,7 @@ func (r *reader) run() *Run {
 			at := r.off
 			j := uint64(r.u32())
 			lower := r.bytes()
-			at2, upper := r.flagged()
+			upperVal := r.flagged()
 			if r.err != nil {
 				return nil
 			}
@@ -372,7 +379,7 @@ func (r *reader) run() *Run {
 				return nil
 			}
 			u := base.NoUpper()
-			if at2 {
+			if upper, ok := upperVal.Get(); ok {
 				u = base.UpperAt(upper)
 			}
 			run.slices[i] = base.Slice{File: run.files[j].Name, Range: base.Range{Lower: lower, Upper: u}}

@@ -65,12 +65,16 @@ func NewReceiptToken(v uint64) ReceiptToken { return ReceiptToken{v: v} }
 // Raw returns the token value.
 func (t ReceiptToken) Raw() uint64 { return t.v }
 
+// SeekEpoch is the SEEK epoch of a Consumer for a tenant. It increases on
+// each SEEK so receipts from before the SEEK are rejected.
+type SeekEpoch uint64
+
 // Receipt is what a receipt holds.
 type Receipt struct {
 	Kind      ReceiptKind
 	ObjectID  ids.ObjectID
 	EventID   [16]byte
-	SeekEpoch uint64
+	SeekEpoch SeekEpoch
 	Token     ReceiptToken
 	// Tenant is the tenant of the event.
 	Tenant keyspace.Tenant
@@ -102,7 +106,7 @@ func EncodeReceipt(r Receipt) (string, error) {
 	b = append(b, byte(r.Kind))
 	b = binary.BigEndian.AppendUint64(b, uint64(r.ObjectID))
 	b = append(b, r.EventID[:]...)
-	b = binary.BigEndian.AppendUint64(b, r.SeekEpoch)
+	b = binary.BigEndian.AppendUint64(b, uint64(r.SeekEpoch))
 	b = binary.BigEndian.AppendUint64(b, r.Token.Raw())
 	var flags byte
 	if has {
@@ -139,7 +143,7 @@ func DecodeReceipt(s string) (Receipt, error) {
 		Kind:      ReceiptKind(body[9]),
 		ObjectID:  ids.ObjectID(binary.BigEndian.Uint64(body[10:])),
 		EventID:   [16]byte(body[18:34]),
-		SeekEpoch: binary.BigEndian.Uint64(body[34:]),
+		SeekEpoch: SeekEpoch(binary.BigEndian.Uint64(body[34:])),
 		Token:     NewReceiptToken(binary.BigEndian.Uint64(body[42:])),
 	}
 	if r.Kind != ReceiptScheduled && r.Kind != ReceiptDelivery {

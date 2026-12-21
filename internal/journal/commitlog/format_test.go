@@ -258,6 +258,18 @@ func FuzzParseSegmentName(f *testing.F) {
 	})
 }
 
+func TestSegmentHasFrames(t *testing.T) {
+	if (&segment{start: 64, end: 64}).hasFrames() {
+		t.Fatal("empty segment reported hasFrames() = true")
+	}
+	if !(&segment{start: 64, end: 84}).hasFrames() {
+		t.Fatal("non-empty segment reported hasFrames() = false")
+	}
+	if (&segment{start: 64, end: 60}).hasFrames() {
+		t.Fatal("segment with end < start reported hasFrames() = true")
+	}
+}
+
 func FuzzTornTail(f *testing.F) {
 	f.Add([]byte("a\xfeb\xffcd"), uint16(50))
 	f.Add([]byte("abc"), uint16(0))

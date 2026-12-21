@@ -179,7 +179,7 @@ func TestAReadThatFailsReturnsTheFailedCloseOfItsFile(t *testing.T) {
 		}},
 		{"Scan", errStop, func(s *stream.Store, fsys *hookFS, fill func() func()) (func(), error) {
 			var release func()
-			err := s.Scan(1, func(uint64, []byte) error {
+			err := s.Scan(1, func(logentry.StreamPos, []byte) error {
 				release = fill()
 				fsys.fail = true
 				return errStop

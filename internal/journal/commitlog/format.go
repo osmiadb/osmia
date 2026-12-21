@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/version"
 )
@@ -96,7 +97,7 @@ var segmentMagic = [8]byte{'O', 'S', 'M', 'I', 'A', 'C', 'L', 'G'}
 // shardRecord is one entry in the shard table of a segment header.
 type shardRecord struct {
 	shardNum     uint32
-	shardID      string
+	shardID      ids.ShardID
 	committed    logentry.LSN
 	checkpointed logentry.LSN
 }
@@ -180,7 +181,7 @@ func decodeSegmentHeader(data []byte, expectedSeq uint64) (int64, []shardRecord,
 		return 0, nil, fmt.Errorf("the shard table lists %d shards, and its %d bytes hold at most %d", count, len(rem), len(rem)/minShardRecordSize)
 	}
 	records := make([]shardRecord, 0, count)
-	seenIDs := make(map[string]struct{}, count)
+	seenIDs := make(map[ids.ShardID]struct{}, count)
 	var prevNum uint32
 	for i := range count {
 		if len(rem) < 8 {
@@ -202,7 +203,7 @@ func decodeSegmentHeader(data []byte, expectedSeq uint64) (int64, []shardRecord,
 		if uint64(len(rem)) < uint64(idLen)+16 {
 			return 0, nil, fmt.Errorf("shard record %d of %d needs %d bytes, and %d bytes remain", i+1, count, uint64(idLen)+16, len(rem))
 		}
-		id := string(rem[:idLen])
+		id := ids.ShardID(rem[:idLen])
 		if _, dup := seenIDs[id]; dup {
 			return 0, nil, fmt.Errorf("shard record %d of %d repeats shard ID %q", i+1, count, id)
 		}

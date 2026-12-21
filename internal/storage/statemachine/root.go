@@ -65,7 +65,7 @@ type root struct {
 	record
 	// streams holds the end and the deleted positions of each stream that
 	// has a position.
-	streams map[uint64]stream.StreamRoot
+	streams map[logentry.StreamID]stream.StreamRoot
 }
 
 // record is what an applied record names: the last entry in a state of the
@@ -90,7 +90,7 @@ func readRoot(tables kv.Store) (root, error) {
 	if r.record, err = decodeRecord(data); err != nil {
 		return root{}, err
 	}
-	r.streams = map[uint64]stream.StreamRoot{}
+	r.streams = map[logentry.StreamID]stream.StreamRoot{}
 	err = tables.Scan(keys.StreamEnd.Tag(), keys.StreamEnd.End(), func(key, value []byte) error {
 		id, sr, err := decodeStreamEnd(key, value)
 		if err != nil {
@@ -144,7 +144,7 @@ func streamEndKey(id logentry.StreamID) []byte {
 // end as 8 bytes, big endian, and then the encoding of the deleted
 // positions, which is empty when none is deleted.
 func streamEndValue(r stream.StreamRoot) []byte {
-	return append(binary.BigEndian.AppendUint64(nil, r.End), r.Deleted.Encode()...)
+	return append(binary.BigEndian.AppendUint64(nil, uint64(r.End)), r.Deleted.Encode()...)
 }
 
 // decodeStreamEnd returns the stream, and its end and deleted positions,
@@ -152,7 +152,7 @@ func streamEndValue(r stream.StreamRoot) []byte {
 // ErrDataCorrupted in the chain, when they are not valid: the value is
 // shorter than 8 bytes, its positions are not a canonical encoding, or a
 // deleted position is at the end or after it.
-func decodeStreamEnd(key, value []byte) (uint64, stream.StreamRoot, error) {
+func decodeStreamEnd(key, value []byte) (logentry.StreamID, stream.StreamRoot, error) {
 	id, err := streamkey.DecodeStreamEndKey(key)
 	if err != nil {
 		return 0, stream.StreamRoot{}, diskerr.Corrupted(fmt.Errorf("the key %x of the end of a stream is not valid: %w", key, err))
@@ -161,7 +161,7 @@ func decodeStreamEnd(key, value []byte) (uint64, stream.StreamRoot, error) {
 	if err != nil {
 		return 0, stream.StreamRoot{}, diskerr.Corrupted(fmt.Errorf("the end of stream %d: %w", id, err))
 	}
-	return uint64(id), r, nil
+	return id, r, nil
 }
 
 // decodeStreamEndValue returns the end and the deleted positions that the
@@ -170,13 +170,13 @@ func decodeStreamEndValue(value []byte) (stream.StreamRoot, error) {
 	if len(value) < 8 {
 		return stream.StreamRoot{}, fmt.Errorf("the value has %d bytes, and an end has 8", len(value))
 	}
-	r := stream.StreamRoot{End: binary.BigEndian.Uint64(value)}
+	r := stream.StreamRoot{End: logentry.StreamPos(binary.BigEndian.Uint64(value))}
 	deleted, err := bitmap.DecodeRoaring(value[8:])
 	if err != nil {
 		return stream.StreamRoot{}, err
 	}
 	for last := range deleted.Backward() {
-		if last >= r.End {
+		if last >= uint64(r.End) {
 			return stream.StreamRoot{}, fmt.Errorf("a deleted position is at the end %d or after it", r.End)
 		}
 		break

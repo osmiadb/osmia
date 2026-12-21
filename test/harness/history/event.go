@@ -470,7 +470,7 @@ func RecordOf(e logentry.Entry) (*EntryRecord, error) {
 		case logentry.TableDeleteRange:
 			r.Effects[i].DeleteRange = &DeleteRangeRecord{Lower: string(eff.Lower), Upper: string(eff.Upper)}
 		case logentry.StreamAppend:
-			a := &AppendRecord{Stream: eff.Stream, Position: eff.Position, Events: make([]string, len(eff.Events))}
+			a := &AppendRecord{Stream: eff.Stream, Position: uint64(eff.Position), Events: make([]string, len(eff.Events))}
 			for j, ev := range eff.Events {
 				a.Events[j] = string(ev)
 			}
@@ -502,7 +502,7 @@ func (r *EntryRecord) Entry() (logentry.Entry, error) {
 		}
 		if eff.Append != nil {
 			set++
-			a := logentry.StreamAppend{Stream: eff.Append.Stream, Position: eff.Append.Position, Events: make([][]byte, len(eff.Append.Events))}
+			a := logentry.StreamAppend{Stream: eff.Append.Stream, Position: logentry.StreamPos(eff.Append.Position), Events: make([][]byte, len(eff.Append.Events))}
 			for j, ev := range eff.Append.Events {
 				a.Events[j] = []byte(ev)
 			}

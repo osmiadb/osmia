@@ -70,7 +70,7 @@ func settleOf(t *testing.T, c Consumer, d commitrequest.Delivery, action commitr
 		t.Fatal(err)
 	}
 	return commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
+		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 		Action: action, Delay: delayWhen(action == commitrequest.SettleNak, 0), Reason: reasonWhen(reason), LatestMicros: latestMicros,
 	}
 }
@@ -212,7 +212,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 			t.Fatal(err)
 		}
 		op := commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 			Action: action, Delay: delayWhen(action == commitrequest.SettleNak, 0), Reason: reasonWhen(reason), LatestMicros: latestMicros,
 		}
 		bound, err := op.MaxWrites()
@@ -298,7 +298,7 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.mustCommit(t, commitrequest.ConsumerSettle{
-				Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
+				Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 				Action: commitrequest.SettleTerm, Reason: opt.Some(longReason),
 			})
 		}

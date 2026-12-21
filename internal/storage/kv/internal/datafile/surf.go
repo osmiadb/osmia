@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"sort"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
 
@@ -50,7 +51,8 @@ func (b *surfBuilder) add(key []byte) {
 
 func (b *surfBuilder) key(i int) []byte {
 	r := b.recs[i]
-	return b.keys[r.off : r.off+uint32(r.n)]
+	end := r.off + uint32(r.n)
+	return b.keys[r.off:end:end]
 }
 
 // bitvec is a bitvector backed by raw little-endian bytes, with optional
@@ -205,11 +207,10 @@ type surf struct {
 }
 
 type levelEdge struct {
-	nodeIdx   uint32
-	label     byte
-	hasChild  bool
-	hasSuffix bool
-	suffix    byte
+	nodeIdx  uint32
+	label    byte
+	hasChild bool
+	suffix   opt.Val[byte]
 }
 
 type surfLevel struct {
@@ -242,8 +243,7 @@ func (b *surfBuilder) build() surf {
 				if gEnd-pos == 1 {
 					k := b.key(pos)
 					if len(k) > depth+1 {
-						e.hasSuffix = true
-						e.suffix = k[depth+1]
+						e.suffix = opt.Some(k[depth+1])
 					}
 				} else {
 					e.hasChild = true
@@ -313,9 +313,10 @@ func (b *surfBuilder) build() surf {
 				if e.hasChild {
 					dHasChildW.setAt(bitPos)
 				} else {
-					hasSuffixW.push(e.hasSuffix)
-					if e.hasSuffix {
-						suffixes = append(suffixes, e.suffix)
+					suf, has := e.suffix.Get()
+					hasSuffixW.push(has)
+					if has {
+						suffixes = append(suffixes, suf)
 					}
 				}
 			}
@@ -337,9 +338,10 @@ func (b *surfBuilder) build() surf {
 			sLoudsW.push(e.nodeIdx != prevNode)
 			prevNode = e.nodeIdx
 			if !e.hasChild {
-				hasSuffixW.push(e.hasSuffix)
-				if e.hasSuffix {
-					suffixes = append(suffixes, e.suffix)
+				suf, has := e.suffix.Get()
+				hasSuffixW.push(has)
+				if has {
+					suffixes = append(suffixes, suf)
 				}
 			}
 		}

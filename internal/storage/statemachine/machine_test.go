@@ -82,7 +82,7 @@ func delRange(lower, upper string) logentry.Mutation {
 }
 
 func emit(stream logentry.StreamID, position uint64, events ...string) logentry.Mutation {
-	a := logentry.StreamAppend{Stream: stream, Position: position}
+	a := logentry.StreamAppend{Stream: stream, Position: logentry.StreamPos(position)}
 	for _, ev := range events {
 		a.Events = append(a.Events, []byte(ev))
 	}

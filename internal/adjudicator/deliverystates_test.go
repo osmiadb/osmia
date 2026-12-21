@@ -156,7 +156,7 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.mustCommit(t, commitrequest.ConsumerSettle{
-			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(),
+			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 			Action: commitrequest.SettleDefer, Delay: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds())), Reason: reasonWhen(reason),
 		})
 	}
@@ -233,7 +233,7 @@ func TestARedeliveryKeepsThePlaceOfItsEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleAck})
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck})
 	got := e.deliver(t, c, 1)
 	got = append(got, e.deliver(t, c, 1)...)
 	e.settleAll(t, c, commitrequest.SettleAck, got...)

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
 
@@ -78,16 +79,15 @@ type File struct {
 // a key, the largest key of the data file that the last push-down from the
 // level chose. The zero Position is the start of the level.
 type Position struct {
-	key []byte
-	at  bool
+	key opt.Val[[]byte]
 }
 
 // PositionAt returns the position at key. The Position keeps key, so the
 // caller must not change it.
-func PositionAt(key []byte) Position { return Position{key: key, at: true} }
+func PositionAt(key []byte) Position { return Position{key: opt.Some(key)} }
 
 // Key returns the key of the position. ok is false at the start of the level.
-func (p Position) Key() (key []byte, ok bool) { return p.key, p.at }
+func (p Position) Key() (key []byte, ok bool) { return p.key.Get() }
 
 // Run is a list of slices in the order of their keys, whose ranges do not
 // overlap, and the data files that the slices show. A Run does not change.
@@ -289,8 +289,7 @@ type level struct {
 // that later steps changed.
 type State struct {
 	gen             uint64
-	applied         []byte
-	hasApplied      bool
+	applied         opt.Val[[]byte]
 	levels          [NumLevels]level
 	valueFiles      []ValueFile // in the order of their IDs
 	nextValueFileID base.ValueFileID
@@ -309,7 +308,7 @@ func (s *State) Generation() uint64 { return s.gen }
 
 // Applied returns the applied record of the state. ok is false when the
 // state has no applied record. The caller must not change the record.
-func (s *State) Applied() (record []byte, ok bool) { return s.applied, s.hasApplied }
+func (s *State) Applied() (record []byte, ok bool) { return s.applied.Get() }
 
 // Runs returns the runs of the level: for the level 0, its runs from the
 // oldest to the newest; for the levels 1 to 6, no run or one. The caller
@@ -394,8 +393,9 @@ func (s *State) check() error {
 	if s.nextValueFileID < firstValueFileID {
 		return fmt.Errorf("the next ID of a value file is %d, and the IDs start at %d", s.nextValueFileID, firstValueFileID)
 	}
-	if len(s.applied) > math.MaxUint32 || len(s.ext) > math.MaxUint32 {
-		return fmt.Errorf("the applied record of %d bytes or the extension of %d bytes is longer than the %d bytes that a manifest holds", len(s.applied), len(s.ext), uint32(math.MaxUint32))
+	applied, _ := s.applied.Get()
+	if len(applied) > math.MaxUint32 || len(s.ext) > math.MaxUint32 {
+		return fmt.Errorf("the applied record of %d bytes or the extension of %d bytes is longer than the %d bytes that a manifest holds", len(applied), len(s.ext), uint32(math.MaxUint32))
 	}
 	if err := checkTime(s.newest, "the newest time"); err != nil {
 		return err
@@ -408,8 +408,10 @@ func (s *State) check() error {
 		if len(l.runs) > math.MaxUint32 {
 			return fmt.Errorf("the level %d has %d runs, more than the %d that a manifest holds", lv, len(l.runs), uint32(math.MaxUint32))
 		}
-		if err := checkKey(l.pos.key); err != nil {
-			return fmt.Errorf("the position of the merge of the level %d: %w", lv, err)
+		if posKey, ok := l.pos.key.Get(); ok {
+			if err := checkKey(posKey); err != nil {
+				return fmt.Errorf("the position of the merge of the level %d: %w", lv, err)
+			}
 		}
 		for i, r := range l.runs {
 			if r == nil {
@@ -466,7 +468,7 @@ func (b *Builder) SetApplied(record []byte) {
 	if record == nil {
 		record = []byte{}
 	}
-	b.s.applied, b.s.hasApplied = record, true
+	b.s.applied = opt.Some(record)
 }
 
 // SetRuns sets the runs of the level: for the level 0, its runs from the

@@ -123,7 +123,7 @@ func (it *itMachine) seal(upTo uint64) {
 	if err != nil {
 		it.t.Fatal(err)
 	}
-	b, err := v.BuildSeal(itTable, itType, []SealTarget{{Tenant: itTenant, RowID: upTo}}, []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}, func(r *colpart.Row, _, value []byte) (bool, error) {
+	b, err := v.BuildSeal(itTable, itType, []SealTarget{{Tenant: itTenant, RowID: ids.RowID(upTo)}}, []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}, func(r *colpart.Row, _, value []byte) (bool, error) {
 		r.KVBytes = uint32(len(value))
 		r.Values = append(r.Values[:0], colpart.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
 		return true, nil

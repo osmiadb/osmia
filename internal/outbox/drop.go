@@ -191,7 +191,7 @@ func (r *dropRun) cutoffs(epoch ids.ShardMapEpoch, shards []Shard) ([]outboxkey.
 		if err != nil {
 			return nil, err
 		}
-		out[i] = outboxkey.OutboxCutoff{Epoch: epoch, LSN: uint64(leader.AppendedLSN())}
+		out[i] = outboxkey.OutboxCutoff{Epoch: epoch, LSN: leader.AppendedLSN()}
 	}
 	return out, nil
 }

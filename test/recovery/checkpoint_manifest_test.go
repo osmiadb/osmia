@@ -38,7 +38,7 @@ func checkpointEntries(t *testing.T, n int) [][]byte {
 			LeaderTime: time.Unix(int64(1_700_000_001+i), 0),
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: fmt.Appendf(nil, "k%03d", i), Value: fmt.Appendf(nil, "v%d", i)},
-				logentry.StreamAppend{Stream: 1, Position: uint64(i), Events: [][]byte{fmt.Appendf(nil, "e%d", i)}},
+				logentry.StreamAppend{Stream: 1, Position: logentry.StreamPos(i), Events: [][]byte{fmt.Appendf(nil, "e%d", i)}},
 			},
 		})
 		if err != nil {
@@ -55,7 +55,7 @@ func writeCheckpointWAL(t *testing.T, dir string, entries [][]byte) {
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}
-	l, err := cl.Shard(string(shardmap.GlobalID))
+	l, err := cl.Shard(shardmap.GlobalID)
 	if err != nil {
 		_ = cl.Close()
 		t.Fatalf("open shard %q: %v", shardmap.GlobalID, err)

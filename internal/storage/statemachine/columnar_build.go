@@ -53,7 +53,7 @@ var errEnough = errors.New("enough keys")
 // copies.
 type SealTarget struct {
 	Tenant keyspace.Tenant
-	RowID  uint64
+	RowID  ids.RowID
 }
 
 // RowFill fills the row r of a build from the key and the value of its row
@@ -86,8 +86,8 @@ type buildTenant struct {
 	tenant   keyspace.Tenant
 	enc      string
 	prefix   []byte
-	from, to uint64
-	purged   uint64
+	from, to ids.RowID
+	purged   ids.RowID
 	marks    *bitmap.RoaringBitmap
 }
 
@@ -153,7 +153,7 @@ func (v *View) BuildSeal(tableID ids.ObjectID, typeID ids.TenantTypeID, targets 
 	}
 	next, stop := iter.Pull2(v.liveRows(tableID, typeID, b.tenants, nil))
 	defer stop()
-	parts, err := v.store.BuildSeal(uint64(tableID), cols, func(r *colpart.Row) (bool, error) {
+	parts, err := v.store.BuildSeal(tableID, cols, func(r *colpart.Row) (bool, error) {
 		return pullRow(next, r, fill)
 	})
 	if err != nil {
@@ -186,12 +186,12 @@ func (v *View) BuildRewrite(tableID ids.ObjectID, typeID ids.TenantTypeID, old [
 	}
 	next, stop := iter.Pull2(v.liveRows(tableID, typeID, b.tenants, func(bt *buildTenant) iter.Seq[uint64] { return bt.marks.All() }))
 	defer stop()
-	parts, err := v.store.BuildRewrite(uint64(tableID), cols, [][sha256.Size]byte{old}, func(r *colpart.Row, present []bool) (bool, error) {
+	parts, err := v.store.BuildRewrite(tableID, cols, [][sha256.Size]byte{old}, func(r *colpart.Row, present []bool) (bool, error) {
 		bt := tenantOf(r.EncTenant)
 		if bt == nil {
 			return false, fmt.Errorf("the file holds a row of a tenant part %x that it does not list", r.EncTenant)
 		}
-		if uint64(r.RowID) <= bt.purged || bt.marks.Contains(uint64(r.RowID)) {
+		if r.RowID <= bt.purged || bt.marks.Contains(uint64(r.RowID)) {
 			return false, nil
 		}
 		if !slices.Contains(present, false) {
@@ -199,7 +199,7 @@ func (v *View) BuildRewrite(tableID ids.ObjectID, typeID ids.TenantTypeID, old [
 		}
 		key := append(slices.Clip(bt.prefix), r.PK...)
 		value, found, err := v.Get(key)
-		if err != nil || !found || rowIDOf(value) != uint64(r.RowID) {
+		if err != nil || !found || rowIDOf(value) != r.RowID {
 			return false, err
 		}
 		return fill(r, key, value)
@@ -228,7 +228,7 @@ func (v *View) buildTenant(tableID ids.ObjectID, tn keyspace.Tenant) (buildTenan
 		return buildTenant{}, err
 	}
 	enc := string(prefix[len(tablekey.TableRowGroupSpan(tableID).Start):])
-	return buildTenant{tenant: tn, enc: enc, prefix: prefix, from: wm.GetSealedRowId(), purged: wm.GetPurgedUpToRowId()}, nil
+	return buildTenant{tenant: tn, enc: enc, prefix: prefix, from: ids.RowID(wm.GetSealedRowId()), purged: ids.RowID(wm.GetPurgedUpToRowId())}, nil
 }
 
 // rewriteTenants sets the tenants of the rewrite b from the state of v: for
@@ -237,7 +237,7 @@ func (v *View) buildTenant(tableID ids.ObjectID, tn keyspace.Tenant) (buildTenan
 func (v *View) rewriteTenants(b *ProjectionBuild) error {
 	type span struct {
 		hash     [sha256.Size]byte
-		min, max uint64
+		min, max ids.RowID
 	}
 	spans := map[string][]span{}
 	var olds []string
@@ -250,9 +250,9 @@ func (v *View) rewriteTenants(b *ProjectionBuild) error {
 			for _, ts := range p.Tenants(rg) {
 				s, ok := byEnc[string(ts.EncTenant)]
 				if !ok {
-					s = span{hash: h, min: uint64(ts.MinRowID), max: uint64(ts.MaxRowID)}
+					s = span{hash: h, min: ts.MinRowID, max: ts.MaxRowID}
 				}
-				s.min, s.max = min(s.min, uint64(ts.MinRowID)), max(s.max, uint64(ts.MaxRowID))
+				s.min, s.max = min(s.min, ts.MinRowID), max(s.max, ts.MaxRowID)
 				byEnc[string(ts.EncTenant)] = s
 			}
 		}
@@ -270,7 +270,7 @@ func (v *View) rewriteTenants(b *ProjectionBuild) error {
 	rowsStart := tablekey.TableRowGroupSpan(b.table).Start
 	for _, enc := range olds {
 		ss := spans[enc]
-		slices.SortFunc(ss, func(x, y span) int { return cmpUint(x.min, y.min) })
+		slices.SortFunc(ss, func(x, y span) int { return cmpUint(uint64(x.min), uint64(y.min)) })
 		i := slices.IndexFunc(ss, func(s span) bool { return s.hash == b.old })
 		_, tn, _, err := tablekey.DecodeTableRowPrefix(append(slices.Clip(rowsStart), enc...), b.typeID)
 		if err != nil {
@@ -289,13 +289,13 @@ func (v *View) rewriteTenants(b *ProjectionBuild) error {
 			if err != nil {
 				return err
 			}
-			bt.to = max(bt.to, wm.GetSealedRowId())
+			bt.to = max(bt.to, ids.RowID(wm.GetSealedRowId()))
 		}
 		marks, err := v.ColumnarMarks(b.table, tn)
 		if err != nil {
 			return err
 		}
-		bt.marks = marks.CloneRange(max(bt.from, bt.purged)+1, bt.to+1)
+		bt.marks = marks.CloneRange(uint64(max(bt.from, bt.purged))+1, uint64(bt.to)+1)
 		b.tenants = append(b.tenants, bt)
 	}
 	return nil
@@ -315,7 +315,7 @@ func cmpUint(a, b uint64) int {
 // liveRow is a live row of a build, with its key and its value.
 type liveRow struct {
 	enc        string
-	rowID      uint64
+	rowID      ids.RowID
 	pk         []byte
 	key, value []byte
 }
@@ -331,7 +331,7 @@ func pullRow(next func() (liveRow, error, bool), r *colpart.Row, fill RowFill) (
 		if err != nil {
 			return false, err
 		}
-		r.EncTenant, r.RowID, r.PK = []byte(lr.enc), ids.RowID(lr.rowID), lr.pk
+		r.EncTenant, r.RowID, r.PK = []byte(lr.enc), lr.rowID, lr.pk
 		keep, err := fill(r, lr.key, lr.value)
 		if err != nil || keep {
 			return keep, err
@@ -348,7 +348,7 @@ func (v *View) liveRows(tableID ids.ObjectID, typeID ids.TenantTypeID, tenants [
 	return func(yield func(liveRow, error) bool) {
 		// emit yields the row rowID with the primary key pk, and reports
 		// whether to go on.
-		emit := func(bt *buildTenant, rowID uint64, pk []byte) bool {
+		emit := func(bt *buildTenant, rowID ids.RowID, pk []byte) bool {
 			key := append(slices.Clip(bt.prefix), pk...)
 			value, found, err := v.Get(key)
 			if err == nil && !found {
@@ -363,8 +363,9 @@ func (v *View) liveRows(tableID ids.ObjectID, typeID ids.TenantTypeID, tenants [
 		for i := range tenants {
 			bt := &tenants[i]
 			if rows != nil {
-				for rowID := range rows(bt) {
-					key, err := tablekey.RowIdMapKey(tableID, bt.tenant, ids.RowID(rowID))
+				for rawID := range rows(bt) {
+					rowID := ids.RowID(rawID)
+					key, err := tablekey.RowIdMapKey(tableID, bt.tenant, rowID)
 					var pk []byte
 					found := false
 					if err == nil {
@@ -380,26 +381,26 @@ func (v *View) liveRows(tableID ids.ObjectID, typeID ids.TenantTypeID, tenants [
 				}
 				continue
 			}
-			upper, err := tablekey.RowIdMapKey(tableID, bt.tenant, ids.RowID(bt.to+1))
+			upper, err := tablekey.RowIdMapKey(tableID, bt.tenant, bt.to+1)
 			if err != nil {
 				yield(liveRow{}, err)
 				return
 			}
 			at := bt.from
 			for {
-				lower, err := tablekey.RowIdMapKey(tableID, bt.tenant, ids.RowID(at+1))
+				lower, err := tablekey.RowIdMapKey(tableID, bt.tenant, at+1)
 				if err != nil {
 					yield(liveRow{}, err)
 					return
 				}
-				var rowIDs []uint64
+				var rowIDs []ids.RowID
 				var pks [][]byte
 				err = v.Scan(lower, upper, func(key, pk []byte) error {
 					_, _, rowID, err := tablekey.DecodeRowIdMapKey(key, typeID)
 					if err != nil {
 						return diskerr.Corrupted(err)
 					}
-					rowIDs, pks = append(rowIDs, uint64(rowID)), append(pks, slices.Clone(pk))
+					rowIDs, pks = append(rowIDs, rowID), append(pks, slices.Clone(pk))
 					if len(rowIDs) == buildChunkRows {
 						return errEnough
 					}
@@ -499,7 +500,7 @@ func (m *Machine) prepareInstall(b *ProjectionBuild) (*projInstall, error) {
 	for i := range b.tenants {
 		bt := &b.tenants[i]
 		if b.seal {
-			var sealed, purged uint64
+			var sealed, purged ids.RowID
 			if ct := t.tenants[bt.enc]; ct != nil {
 				sealed, purged = ct.sealed, ct.purgedUpTo
 			}
@@ -513,7 +514,7 @@ func (m *Machine) prepareInstall(b *ProjectionBuild) (*projInstall, error) {
 		}
 		if b.seal {
 			for rowID := range changed.All() {
-				if err := in.setMark(bt, rowID, true); err != nil {
+				if err := in.setMark(bt, ids.RowID(rowID), true); err != nil {
 					return nil, err
 				}
 			}
@@ -522,7 +523,7 @@ func (m *Machine) prepareInstall(b *ProjectionBuild) (*projInstall, error) {
 		clear := bt.marks.Clone()
 		clear.AndNot(changed)
 		for rowID := range clear.All() {
-			if err := in.setMark(bt, rowID, false); err != nil {
+			if err := in.setMark(bt, ids.RowID(rowID), false); err != nil {
 				return nil, err
 			}
 		}
@@ -546,13 +547,13 @@ func (in *projInstall) changedRows(bt *buildTenant) (*bitmap.RoaringBitmap, erro
 	if lo > bt.to {
 		return out, nil
 	}
-	var spans [][2]uint64
+	var spans [][2]ids.RowID
 	if in.t.since > in.b.view.LSN() {
-		spans = [][2]uint64{{lo, bt.to}}
+		spans = [][2]ids.RowID{{lo, bt.to}}
 	} else {
 		for _, chunk := range in.dirtyChunks(bt.enc, lo, bt.to) {
-			first := uint64(tablekey.BitmapRowID(ids.ChunkID(chunk), 0))
-			spans = append(spans, [2]uint64{max(lo, first), min(bt.to, first+tablekey.BitmapChunkBits-1)})
+			first := tablekey.BitmapRowID(chunk, 0)
+			spans = append(spans, [2]ids.RowID{max(lo, first), min(bt.to, first+tablekey.BitmapChunkBits-1)})
 		}
 	}
 	for _, span := range spans {
@@ -563,10 +564,10 @@ func (in *projInstall) changedRows(bt *buildTenant) (*bitmap.RoaringBitmap, erro
 				return nil, err
 			}
 		} else {
-			rows = bt.marks.CloneRange(span[0], span[1]+1)
+			rows = bt.marks.CloneRange(uint64(span[0]), uint64(span[1])+1)
 		}
 		for rowID := range rows.All() {
-			changed, err := in.rowChanged(bt, rowID)
+			changed, err := in.rowChanged(bt, ids.RowID(rowID))
 			if err != nil {
 				return nil, err
 			}
@@ -581,11 +582,11 @@ func (in *projInstall) changedRows(bt *buildTenant) (*bitmap.RoaringBitmap, erro
 // dirtyChunks returns, in increasing order, the chunks of the Row IDs from
 // lo up to hi of the tenant part enc that an entry after the View of the
 // build wrote. The table is tracked from the View or before it.
-func (in *projInstall) dirtyChunks(enc string, lo, hi uint64) []uint64 {
+func (in *projInstall) dirtyChunks(enc string, lo, hi ids.RowID) []ids.ChunkID {
 	t, lsn := in.t, in.b.view.LSN()
-	first, last := uint64(tablekey.BitmapChunkID(ids.RowID(lo))), uint64(tablekey.BitmapChunkID(ids.RowID(hi)))
-	var out []uint64
-	if last-first < uint64(len(t.changed)) {
+	first, last := tablekey.BitmapChunkID(lo), tablekey.BitmapChunkID(hi)
+	var out []ids.ChunkID
+	if uint64(last-first) < uint64(len(t.changed)) {
 		for chunk := first; chunk <= last; chunk++ {
 			if t.changed[chunkRef{enc: enc, chunk: chunk}] > lsn {
 				out = append(out, chunk)
@@ -606,17 +607,17 @@ func compareChunkRefs(a, b chunkRef) int {
 	if c := strings.Compare(a.enc, b.enc); c != 0 {
 		return c
 	}
-	return cmpUint(a.chunk, b.chunk)
+	return cmpUint(uint64(a.chunk), uint64(b.chunk))
 }
 
 // mappedRows returns the Row IDs from first up to last of the tenant bt that
 // the row ID map names in the View of the build or now.
-func (in *projInstall) mappedRows(bt *buildTenant, first, last uint64) (*bitmap.RoaringBitmap, error) {
-	lower, err := tablekey.RowIdMapKey(in.b.table, bt.tenant, ids.RowID(first))
+func (in *projInstall) mappedRows(bt *buildTenant, first, last ids.RowID) (*bitmap.RoaringBitmap, error) {
+	lower, err := tablekey.RowIdMapKey(in.b.table, bt.tenant, first)
 	if err != nil {
 		return nil, err
 	}
-	upper, err := tablekey.RowIdMapKey(in.b.table, bt.tenant, ids.RowID(last+1))
+	upper, err := tablekey.RowIdMapKey(in.b.table, bt.tenant, last+1)
 	if err != nil {
 		return nil, err
 	}
@@ -641,9 +642,9 @@ func (in *projInstall) mappedRows(bt *buildTenant, first, last uint64) (*bitmap.
 // rowChanged reports whether the row rowID of the tenant bt in the View of
 // the build is not the row now: the row ID map names another primary key,
 // or the row has another value.
-func (in *projInstall) rowChanged(bt *buildTenant, rowID uint64) (bool, error) {
+func (in *projInstall) rowChanged(bt *buildTenant, rowID ids.RowID) (bool, error) {
 	v, now := in.b.view, in.m.tables
-	key, err := tablekey.RowIdMapKey(in.b.table, bt.tenant, ids.RowID(rowID))
+	key, err := tablekey.RowIdMapKey(in.b.table, bt.tenant, rowID)
 	if err != nil {
 		return false, err
 	}
@@ -667,8 +668,8 @@ func (in *projInstall) rowChanged(bt *buildTenant, rowID uint64) (bool, error) {
 }
 
 // setMark sets or clears the mark of the row rowID of the tenant bt.
-func (in *projInstall) setMark(bt *buildTenant, rowID uint64, set bool) error {
-	chunkID := tablekey.BitmapChunkID(ids.RowID(rowID))
+func (in *projInstall) setMark(bt *buildTenant, rowID ids.RowID, set bool) error {
+	chunkID := tablekey.BitmapChunkID(rowID)
 	key, err := tablekey.ColumnarMarkKey(in.b.table, bt.tenant, chunkID)
 	if err != nil {
 		return err
@@ -687,7 +688,7 @@ func (in *projInstall) setMark(bt *buildTenant, rowID uint64, set bool) error {
 		}
 		in.marks[string(key)] = pm
 	}
-	off := tablekey.BitmapChunkOffset(ids.RowID(rowID))
+	off := tablekey.BitmapChunkOffset(rowID)
 	if set {
 		pm.chunk.Set(off)
 	} else {
@@ -803,7 +804,7 @@ func (in *projInstall) commit() (retired bool, err error) {
 		if len(retire) > 0 && m.views.openViews() {
 			testport.Scene(sceneStepWithOpenView)
 		}
-		return c.store.Install(uint64(t.id), add, retire)
+		return c.store.Install(t.id, add, retire)
 	})
 	if err != nil {
 		return false, err
@@ -837,7 +838,7 @@ func (in *projInstall) recount(fresh [][sha256.Size]byte) [][sha256.Size]byte {
 			continue
 		}
 		pm.chunk.ForEach(func(off uint16) bool {
-			if p := ct.claimOf(uint64(tablekey.BitmapRowID(chunkID, off))); p != nil {
+			if p := ct.claimOf(tablekey.BitmapRowID(chunkID, off)); p != nil {
 				counts[p]++
 				if at, ok := oldest[p]; !ok || pm.at < at {
 					oldest[p] = pm.at

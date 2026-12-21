@@ -114,7 +114,7 @@ func FuzzDecodeStreamEnd(f *testing.F) {
 			fuzzcheck.SameBytes(t, "stream_end value", value, streamEndValue(sr))
 		}
 
-		var id uint64
+		var id logentry.StreamID
 		var root stream.StreamRoot
 		var err error
 		fuzzcheck.AllocPerByte(t, len(key)+len(value), 24, func() {
@@ -126,7 +126,7 @@ func FuzzDecodeStreamEnd(f *testing.F) {
 			}
 			return
 		}
-		fuzzcheck.SameBytes(t, "stream_end key", key, streamEndKey(logentry.StreamID(id)))
+		fuzzcheck.SameBytes(t, "stream_end key", key, streamEndKey(id))
 		fuzzcheck.SameBytes(t, "stream_end value", value, streamEndValue(root))
 	})
 }
@@ -240,7 +240,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 				for j := range count {
 					evs[j] = []byte{'e', byte(sid), byte(pos + uint64(j))}
 				}
-				applyValid(logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: pos, Events: evs})
+				applyValid(logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: logentry.StreamPos(pos), Events: evs})
 				streamLen[sid] = pos + uint64(count)
 
 			case 4: // StreamDelete (range or drop)
@@ -250,7 +250,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 				mut := logentry.StreamDelete{Stream: logentry.StreamID(sid), Drop: drop}
 				if !drop {
 					p := uint64(b2>>1) % end
-					mut.Ranges = []logentry.StreamPosRange{{Start: p, End: p + 1}}
+					mut.Ranges = []logentry.StreamPosRange{{Start: logentry.StreamPos(p), End: logentry.StreamPos(p + 1)}}
 				}
 				applyValid(mut)
 				if drop {

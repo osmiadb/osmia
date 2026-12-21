@@ -138,7 +138,7 @@ func TestDeliverWritesInboxDedupAndDefersAfterPrefix(t *testing.T) {
 	dst := keyspace.ForTenant(1, "dst")
 	at := time.Unix(10000, 0).UTC()
 	now := ids.EpochMicrosOf(at)
-	emitAt := int64(ids.EpochMicrosOf(at.Add(-time.Second)))
+	emitAt := ids.EpochMicrosOf(at.Add(-time.Second))
 	ev1 := logentry.StreamEvent{EventID: [16]byte{15: 1}, EmittedAt: emitAt, HasTenant: true, TenantTypeID: 1, Tenant: "dst", Payload: logentry.NewEventBytes([]byte("a"))}
 	ev2 := logentry.StreamEvent{EventID: [16]byte{15: 2}, EmittedAt: emitAt, HasTenant: true, TenantTypeID: 1, Tenant: "dst", Payload: logentry.NewEventBytes([]byte("b"))}
 	op := commitrequest.OutboxDeliver{

@@ -95,7 +95,7 @@ func (d *scheduleDecider) blockingTick(sched ids.ObjectID, id [16]byte, seq uint
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, id, seq
+	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, id, ids.StreamSeq(seq)
 	d.putFiring(f)
 	return kvstage.Ready(struct{}{})
 }

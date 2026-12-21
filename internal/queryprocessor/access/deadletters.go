@@ -425,7 +425,7 @@ func (r *deadLetterReader) lookup(at int64, id [16]byte) (key, value []byte, err
 }
 
 func (r *deadLetterReader) values() ([]types.Value, error) {
-	data, err := r.tx.StreamEventAt(r.stream, r.key, r.d.Event.Pos)
+	data, err := r.tx.StreamEventAt(r.stream, r.key, uint64(r.d.Event.Pos))
 	if err != nil {
 		return nil, err
 	}
@@ -436,7 +436,7 @@ func (r *deadLetterReader) values() ([]types.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.Seq, e.EmittedAt, e.VisibleAt = r.d.Event.Seq, int64(r.d.Event.EmittedAt), int64(r.d.Event.VisibleAt)
+	e.Seq, e.EmittedAt, e.VisibleAt = r.d.Event.Seq, r.d.Event.EmittedAt, r.d.Event.VisibleAt
 	at, ok := timeval.TimestampFromMicros(r.at)
 	if !ok {
 		return nil, fmt.Errorf("the event %d moved to the DLQ at %d microseconds, outside the range of TIMESTAMP", e.Seq, r.at)

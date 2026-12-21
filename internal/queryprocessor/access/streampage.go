@@ -149,7 +149,7 @@ func ScanScheduledPage(tx EventReader, src catalog.ReadSource, acct *account.Sta
 		return PageScanResult{}, err
 	}
 	if opts.HasBoundary {
-		b, err := streamkey.StreamSchedByTimeKey(id, rng.Tenant, ids.EpochMicros(opts.BoundaryAt), opts.Boundary)
+		b, err := streamkey.StreamSchedByTimeKey(id, rng.Tenant, ids.EpochMicros(opts.BoundaryAt), ids.StreamSeq(opts.Boundary))
 		if err != nil {
 			return PageScanResult{}, err
 		}
@@ -268,7 +268,7 @@ func (r *visibleReader) size(key, value []byte) (int64, error) {
 }
 
 func (r *visibleReader) values() ([]types.Value, error) {
-	data, err := r.tx.StreamEvent(r.key, r.ref.Pos)
+	data, err := r.tx.StreamEvent(r.key, uint64(r.ref.Pos))
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +326,7 @@ func (r *scheduledReader) size(key, value []byte) (int64, error) {
 }
 
 func (r *scheduledReader) values() ([]types.Value, error) {
-	data, err := r.tx.StreamEvent(r.byID, r.sched.Pos)
+	data, err := r.tx.StreamEvent(r.byID, uint64(r.sched.Pos))
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +337,7 @@ func (r *scheduledReader) values() ([]types.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.Seq, e.EmittedAt, e.VisibleAt = r.sched.Seq, int64(r.sched.EmittedAt), int64(r.sched.VisibleAt)
+	e.Seq, e.EmittedAt, e.VisibleAt = r.sched.Seq, r.sched.EmittedAt, r.sched.VisibleAt
 	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: r.id, EventID: r.event, Token: streamkey.NewReceiptToken(r.sched.Token), Tenant: r.kt})
 	if err != nil {
 		return nil, err
@@ -432,7 +432,7 @@ func (r StreamRange) scheduledSpan(id ids.ObjectID) (lower, upper []byte, ok boo
 	case catalog.IndexEventSeq:
 		whole, err = streamkey.StreamSchedBySeqSpan(id, r.Tenant)
 		key = func(seq uint64, _ int64) ([]byte, error) {
-			return streamkey.StreamSchedBySeqKey(id, r.Tenant, seq)
+			return streamkey.StreamSchedBySeqKey(id, r.Tenant, ids.StreamSeq(seq))
 		}
 	case catalog.IndexVisibleAt, catalog.IndexEventName, catalog.IndexEventID:
 		whole, err = streamkey.StreamSchedByTimeSpan(id, r.Tenant)
@@ -472,7 +472,7 @@ func firstSeqFrom(tx EventReader, src catalog.ReadSource, acct *account.Statemen
 		if err != nil {
 			return err
 		}
-		seq, found, end = s, true, keyAfter(key)
+		seq, found, end = uint64(s), true, keyAfter(key)
 		return errPageStop
 	})
 	if err != nil && !errors.Is(err, errPageStop) {

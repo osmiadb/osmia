@@ -171,7 +171,7 @@ func (r *consumerDecider) dropEventState(c *runConsumer, t *runCTenant, id [16]b
 	}
 	held := false
 	if t.stats.HeldCount > 0 {
-		h, ab, ok := r.holds(c.id, t.tenant, ev.Pos).Unwrap()
+		h, ab, ok := r.holds(c.id, t.tenant, uint64(ev.Pos)).Unwrap()
 		if !ok {
 			return false, ab.Into[bool]()
 		}
@@ -267,7 +267,7 @@ func (r *consumerDecider) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev
 		}
 	}
 	r.cdel(marker)
-	if _, ab, ok := r.hold(c, t, consumerkey.HeldByOutOfStream, ev.Pos).Unwrap(); !ok {
+	if _, ab, ok := r.hold(c, t, consumerkey.HeldByOutOfStream, uint64(ev.Pos)).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	size := uint64(ev.Size)

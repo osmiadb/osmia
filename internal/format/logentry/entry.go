@@ -27,7 +27,7 @@ type Entry struct {
 	CatalogVersion LSN
 	// ShardMapEpoch is the ShardMap epoch under which the leader built the
 	// entry, or 0 when unset.
-	ShardMapEpoch uint64
+	ShardMapEpoch ids.ShardMapEpoch
 	// Mutations are the absolute writes of the entry, in the order in which the
 	// State Machine applies them.
 	Mutations []Mutation
@@ -80,13 +80,17 @@ type TableDeleteRange struct {
 // StreamID identifies a stream of the Stream layer.
 type StreamID = ids.ObjectID
 
+// StreamPos identifies the position of an event in a stream of the Stream
+// layer.
+type StreamPos = ids.StreamPos
+
 // StreamAppend adds Events to the end of a stream of the Stream layer.
 // Position is the number of events that the stream got before the first of
 // Events, so that the append goes to a fixed position. Each event is opaque
 // bytes to the State Machine.
 type StreamAppend struct {
 	Stream   StreamID
-	Position uint64
+	Position StreamPos
 	Events   [][]byte
 }
 

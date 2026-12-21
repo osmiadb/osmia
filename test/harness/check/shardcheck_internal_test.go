@@ -177,7 +177,7 @@ func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return []commitlog.FrameEntry{{ShardID: string(shardmap.MetaID), LSN: 1, Data: meta}, {ShardID: string(shardmap.GlobalID), LSN: 1, Data: data}}
+		return []commitlog.FrameEntry{{ShardID: shardmap.MetaID, LSN: 1, Data: meta}, {ShardID: shardmap.GlobalID, LSN: 1, Data: data}}
 	}
 	if vs := CheckCatalogSync(frames(logentry.StreamDelete{Stream: 9, Drop: true}), nil); len(vs) != 0 {
 		t.Fatalf("the sync of a dropped Stream: got the violations %v, want none", vs)

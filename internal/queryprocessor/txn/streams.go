@@ -403,7 +403,7 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 		emit: func(op *opEmit) DrainOp {
 			return DrainEmit{
 				Stream:         op.stream,
-				Tenant:         eventTenant(op.event.HasTenant, op.event.TenantTypeID, op.event.Tenant),
+				Tenant:         eventTenant(op.event.HasTenant, uint64(op.event.TenantTypeID), op.event.Tenant),
 				MayBeScheduled: t.mayBeScheduled(op.schedule),
 			}
 		},
@@ -441,7 +441,7 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 			return DrainInsertDLQ{
 				Stream:   op.stream,
 				Consumer: catalog.ObjectID(op.insertDLQ.Consumer),
-				Tenant:   eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant),
+				Tenant:   eventTenant(e.HasTenant, uint64(e.TenantTypeID), e.Tenant),
 			}
 		},
 		seek: func(op opSeek) DrainOp {
@@ -502,7 +502,7 @@ type Emitted struct {
 // holds its name for the later EMITs of t when sch can leave it scheduled at
 // the commit.
 func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nameIdent dberr.Ident, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
-	tn := eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant)
+	tn := eventTenant(e.HasTenant, uint64(e.TenantTypeID), e.Tenant)
 	var nameKey, idKey []byte
 	if e.HasName {
 		var err error

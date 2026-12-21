@@ -39,7 +39,7 @@ func (r *consumerDecider) settled(c *runConsumer, t *runCTenant, b consumerkey.C
 		}
 		t.stats.OutOfStreamBytes -= size
 		c.meta.ShardOutOfStreamBytes -= size
-		free, ab, ok := r.release(c, t, consumerkey.HeldByOutOfStream, f.Event.Pos).Unwrap()
+		free, ab, ok := r.release(c, t, consumerkey.HeldByOutOfStream, uint64(f.Event.Pos)).Unwrap()
 		if !ok {
 			return ab.Into[struct{}]()
 		}
@@ -132,7 +132,7 @@ func (r *consumerDecider) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		return ab.Into[struct{}]()
 	}
 	switch {
-	case !found || !f.Delivering() || f.Token != op.Token || f.ReceiptSeekEpoch != op.SeekEpoch:
+	case !found || !f.Delivering() || f.Token != op.Token || uint64(f.ReceiptSeekEpoch) != op.SeekEpoch:
 		return kvstage.Fault[struct{}](receiptInvalid())
 	case f.DueAt <= r.now && !defectOn(defectAckAfterExpiry):
 		return kvstage.Fault[struct{}](receiptInvalid())

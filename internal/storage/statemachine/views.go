@@ -113,10 +113,11 @@ func (v *View) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, err)
 	}
-	if !found || pos >= r.End || r.Deleted.Contains(pos) {
+	sp := logentry.StreamPos(pos)
+	if !found || sp >= r.End || r.Deleted.Contains(pos) {
 		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, ErrNoEvent)
 	}
-	event, err := v.streams.ReadPosition(uint64(id), v.record.lsn, pos)
+	event, err := v.streams.ReadPosition(id, v.record.lsn, sp)
 	if err != nil {
 		return nil, fmt.Errorf("read the event at position %d of stream %d at LSN %d: %w", pos, id, v.record.lsn, err)
 	}

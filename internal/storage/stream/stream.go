@@ -160,7 +160,7 @@ type Options struct {
 // one stream: its end, and its deleted positions, which are all before the
 // end.
 type StreamRoot struct {
-	End     uint64
+	End     logentry.StreamPos
 	Deleted bitmap.RoaringBitmap
 }
 
@@ -218,7 +218,7 @@ type Store struct {
 	mu sync.Mutex
 	// streams holds the streams that have a position and that Delete did
 	// not drop.
-	streams map[uint64]*stream
+	streams map[logentry.StreamID]*stream
 	// dropped holds the streams that Delete dropped and that Reclaim did
 	// not remove yet, in the order of their drops.
 	dropped []*stream
@@ -244,10 +244,10 @@ func (s *Store) mayReclaim(lsn logentry.LSN) { s.nextReclaim = min(s.nextReclaim
 
 // stream is one stream of a Store.
 type stream struct {
-	id  uint64
+	id  logentry.StreamID
 	dir string
 	// end is the position after the last event.
-	end uint64
+	end logentry.StreamPos
 	// deleted holds the deleted positions.
 	deleted bitmap.RoaringBitmap
 	// segments holds the segments in the order of their positions. A range
@@ -265,7 +265,7 @@ type stream struct {
 
 // segment is one segment of a stream: the positions from first up to end.
 type segment struct {
-	first, end uint64
+	first, end logentry.StreamPos
 	// file is the file of the latest generation, and prev the file of the
 	// generation before, which a compaction keeps for the reads at LSNs
 	// before file.compacted, or nil.
@@ -302,7 +302,7 @@ type segFile struct {
 }
 
 // holds reports whether pos is one of the positions of seg.
-func (seg *segment) holds(pos uint64) bool { return pos >= seg.first && pos < seg.end }
+func (seg *segment) holds(pos logentry.StreamPos) bool { return pos >= seg.first && pos < seg.end }
 
 // compactable reports whether fewer than half of the records of the file of
 // seg are live, and some are.
@@ -337,7 +337,7 @@ func (st *stream) lastSegment() *segment {
 }
 
 // segmentOf returns the index of the segment of st that holds pos, or -1.
-func (st *stream) segmentOf(pos uint64) int {
+func (st *stream) segmentOf(pos logentry.StreamPos) int {
 	i := sort.Search(len(st.segments), func(i int) bool { return st.segments[i].first > pos }) - 1
 	if i < 0 || !st.segments[i].holds(pos) {
 		return -1
@@ -353,8 +353,8 @@ func (st *stream) segmentOf(pos uint64) int {
 // stream of roots, when a segment has two files or a file that a compaction
 // left behind, or when a position before the end of a stream that roots
 // does not name as deleted is in no segment file.
-func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*Store, error) {
-	s := &Store{fs: fsys, dir: dir, segmentSize: opts.SegmentSize, onBroken: opts.OnBroken, streams: map[uint64]*stream{}, nextReclaim: noReclaim}
+func Open(fsys vfs.FS, dir string, roots map[logentry.StreamID]StreamRoot, opts Options) (*Store, error) {
+	s := &Store{fs: fsys, dir: dir, segmentSize: opts.SegmentSize, onBroken: opts.OnBroken, streams: map[logentry.StreamID]*stream{}, nextReclaim: noReclaim}
 	if s.segmentSize <= 0 {
 		s.segmentSize = testport.Threshold(DefaultSegmentSize, smallSegmentSize)
 	}
@@ -379,7 +379,7 @@ func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*
 }
 
 // open reads the directory of s for Open.
-func (s *Store) open(roots map[uint64]StreamRoot) (*Store, error) {
+func (s *Store) open(roots map[logentry.StreamID]StreamRoot) (*Store, error) {
 	fsys, dir := s.fs, s.dir
 	if err := makeDir(fsys, dir); err != nil {
 		return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
@@ -389,10 +389,11 @@ func (s *Store) open(roots map[uint64]StreamRoot) (*Store, error) {
 		return nil, fmt.Errorf("open the stream store in %s: %w", dir, diskerr.Corrupted(err))
 	}
 	for _, name := range names {
-		id, ok := parseNumber(name)
+		rawID, ok := parseNumber(name)
 		if !ok {
 			return nil, fmt.Errorf("open the stream store in %s: %w", dir, diskerr.Corrupted(fmt.Errorf("the name %q is not the ID of a stream", name)))
 		}
+		id := logentry.StreamID(rawID)
 		root, ok := roots[id]
 		if !ok || root.End == 0 {
 			return nil, fmt.Errorf("open the stream store in %s: %w", dir, diskerr.Corrupted(fmt.Errorf("the stream %d has a directory, and the root names no event of it", id)))
@@ -420,7 +421,7 @@ func (s *Store) open(roots map[uint64]StreamRoot) (*Store, error) {
 		if err := checkGap(id, &root, 0, root.End); err != nil {
 			return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 		}
-		s.streams[id] = &stream{id: id, dir: filepath.Join(dir, formatNumber(id)), end: root.End, deleted: *root.Deleted.Clone()}
+		s.streams[id] = &stream{id: id, dir: filepath.Join(dir, formatNumber(uint64(id))), end: root.End, deleted: *root.Deleted.Clone()}
 	}
 	s.gate.init()
 	return s, nil
@@ -429,7 +430,7 @@ func (s *Store) open(roots map[uint64]StreamRoot) (*Store, error) {
 // load reads the segments of the stream id in the directory path, whose
 // root is root. A compactable segment is compactable from LSN 0: its deleted
 // positions are in the root.
-func (s *Store) load(id uint64, path string, root StreamRoot) (*stream, error) {
+func (s *Store) load(id logentry.StreamID, path string, root StreamRoot) (*stream, error) {
 	st := &stream{id: id, dir: path, dirExists: true, end: root.End, deleted: *root.Deleted.Clone()}
 	names, err := s.fs.List(path)
 	if err != nil {
@@ -437,7 +438,7 @@ func (s *Store) load(id uint64, path string, root StreamRoot) (*stream, error) {
 	}
 	type named struct {
 		name  string
-		first uint64
+		first logentry.StreamPos
 		gen   uint32
 	}
 	var files []named
@@ -451,7 +452,7 @@ func (s *Store) load(id uint64, path string, root StreamRoot) (*stream, error) {
 		}
 		files = append(files, named{name, first, gen})
 	}
-	var next uint64
+	var next logentry.StreamPos
 	for i, f := range files {
 		if f.first < next {
 			return nil, diskerr.Corrupted(fmt.Errorf("segment %s of stream %d starts at position %d, and the segment before it ends at position %d", f.name, id, f.first, next))
@@ -482,7 +483,7 @@ func (s *Store) load(id uint64, path string, root StreamRoot) (*stream, error) {
 // loadSegment reads the file of the generation gen at path of the segment
 // of the stream id whose first position is first, and which ends at limit or
 // before it.
-func (s *Store) loadSegment(id uint64, path string, first uint64, gen uint32, limit uint64, root *StreamRoot) (*segment, error) {
+func (s *Store) loadSegment(id logentry.StreamID, path string, first logentry.StreamPos, gen uint32, limit logentry.StreamPos, root *StreamRoot) (*segment, error) {
 	info, err := s.fs.Stat(path)
 	if err != nil {
 		return nil, diskerr.Corrupted(err)
@@ -506,8 +507,8 @@ func (s *Store) loadSegment(id uint64, path string, first uint64, gen uint32, li
 	}
 	var live uint64
 	if err == nil {
-		err = read(seg.first, seg.end, file, f, true, func(pos uint64, _ []byte) error {
-			if !root.Deleted.Contains(pos) {
+		err = read(seg.first, seg.end, file, f, true, func(pos logentry.StreamPos, _ []byte) error {
+			if !root.Deleted.Contains(uint64(pos)) {
 				live++
 			}
 			return nil
@@ -518,11 +519,11 @@ func (s *Store) loadSegment(id uint64, path string, first uint64, gen uint32, li
 		return nil, fmt.Errorf("segment %s of stream %d: %w", path, id, err)
 	}
 	if gen == 0 {
-		seg.end = first + file.records
+		seg.end = first + logentry.StreamPos(file.records)
 	}
 	seg.live = live
 	// The positions of the segment that its file left out are deleted.
-	if want := seg.end - seg.first - root.Deleted.CountRange(seg.first, seg.end); want != live {
+	if want := uint64(seg.end-seg.first) - root.Deleted.CountRange(uint64(seg.first), uint64(seg.end)); want != live {
 		return nil, diskerr.Corrupted(fmt.Errorf("segment %s of stream %d: %w: the file holds %d of the %d positions from %d up to %d that are not deleted", path, id, ErrMissingData, live, want, seg.first, seg.end))
 	}
 	return seg, nil
@@ -530,8 +531,8 @@ func (s *Store) loadSegment(id uint64, path string, first uint64, gen uint32, li
 
 // checkGap fails, with ErrMissingData, when a position of the stream id
 // from lo up to hi, which no segment file holds, is not deleted in root.
-func checkGap(id uint64, root *StreamRoot, lo, hi uint64) error {
-	if lo >= hi || root.Deleted.CountRange(lo, hi) == hi-lo {
+func checkGap(id logentry.StreamID, root *StreamRoot, lo, hi logentry.StreamPos) error {
+	if lo >= hi || root.Deleted.CountRange(uint64(lo), uint64(hi)) == uint64(hi-lo) {
 		return nil
 	}
 	return diskerr.Corrupted(fmt.Errorf("stream %d: %w: no segment holds the positions from %d up to %d, and some of them are not deleted", id, ErrMissingData, lo, hi))
@@ -539,10 +540,10 @@ func checkGap(id uint64, root *StreamRoot, lo, hi uint64) error {
 
 // Streams returns the IDs of the streams that have at least one position
 // and that Delete did not drop, in increasing order.
-func (s *Store) Streams() []uint64 {
+func (s *Store) Streams() []logentry.StreamID {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var ids []uint64
+	var ids []logentry.StreamID
 	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
 		if s.streams[id].end > 0 {
 			ids = append(ids, id)
@@ -554,7 +555,7 @@ func (s *Store) Streams() []uint64 {
 // Len returns the end of the stream id: the number of the events that it
 // got, the deleted ones too. A stream that never got an event, and a stream
 // that Delete dropped, have 0.
-func (s *Store) Len(id uint64) uint64 {
+func (s *Store) Len(id logentry.StreamID) logentry.StreamPos {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if st, ok := s.streams[id]; ok {
@@ -567,7 +568,7 @@ func (s *Store) Len(id uint64) uint64 {
 // as the root of the owner names them. ok is false for a stream with no
 // position, and for a stream that Delete dropped. The copy costs one step
 // for each entry of the bitmap of the deleted positions.
-func (s *Store) Root(id uint64) (root StreamRoot, ok bool) {
+func (s *Store) Root(id logentry.StreamID) (root StreamRoot, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, found := s.streams[id]
@@ -708,7 +709,7 @@ func (s *Store) reportIfBroken(err error) {
 // fixed position, and fails when the stream has another end. A stream that
 // Delete dropped ends at 0. Append fails, and changes nothing, for an event
 // of more than 4 GiB.
-func (s *Store) Append(id, position uint64, events [][]byte) (err error) {
+func (s *Store) Append(id logentry.StreamID, position logentry.StreamPos, events [][]byte) (err error) {
 	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -725,7 +726,7 @@ func (s *Store) Append(id, position uint64, events [][]byte) (err error) {
 		if position != 0 {
 			return fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position 0", len(events), id, position)
 		}
-		st = &stream{id: id, dir: filepath.Join(s.dir, formatNumber(id))}
+		st = &stream{id: id, dir: filepath.Join(s.dir, formatNumber(uint64(id)))}
 		if err := s.moveDropped(st.dir); err != nil {
 			return s.failLocked(fmt.Errorf("append %d events to stream %d at position %d: %w", len(events), id, position, diskerr.WriteFailed(err)))
 		}
@@ -734,7 +735,7 @@ func (s *Store) Append(id, position uint64, events [][]byte) (err error) {
 	if position != st.end {
 		return fmt.Errorf("append %d events to stream %d at position %d: the stream ends at position %d", len(events), id, position, st.end)
 	}
-	if uint64(len(events)) > math.MaxUint64-st.end {
+	if uint64(len(events)) > math.MaxUint64-uint64(st.end) {
 		return fmt.Errorf("append %d events to stream %d at position %d: the positions would pass the highest position", len(events), id, position)
 	}
 	for len(events) > 0 {
@@ -749,7 +750,7 @@ func (s *Store) Append(id, position uint64, events [][]byte) (err error) {
 		}
 		buf := make([]byte, 0, size-seg.file.size)
 		for i, ev := range events[:n] {
-			buf = appendRecord(buf, st.end+uint64(i), ev)
+			buf = appendRecord(buf, st.end+logentry.StreamPos(i), ev)
 		}
 		if err := s.gate.run(func() error {
 			_, werr := seg.w.WriteAt(buf, seg.file.size)
@@ -764,10 +765,10 @@ func (s *Store) Append(id, position uint64, events [][]byte) (err error) {
 		}
 		seg.file.size = size
 		seg.file.records += uint64(n)
-		seg.end += uint64(n)
+		seg.end += logentry.StreamPos(n)
 		seg.live += uint64(n)
 		seg.dirty = true
-		st.end += uint64(n)
+		st.end += logentry.StreamPos(n)
 		events = events[n:]
 	}
 	return nil
@@ -876,7 +877,7 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 // nothing. Delete changes no file: Reclaim removes and compacts the files
 // later. It fails, and changes nothing, when a range is not valid, or when
 // it deletes positions of a stream with no position.
-func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry.StreamPosRange) (err error) {
+func (s *Store) Delete(id logentry.StreamID, lsn logentry.LSN, drop bool, ranges []logentry.StreamPosRange) (err error) {
 	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -921,7 +922,7 @@ func (s *Store) deleteRange(st *stream, r logentry.StreamPosRange, lsn logentry.
 	for ; i < len(st.segments) && st.segments[i].first < r.End; i++ {
 		seg := st.segments[i]
 		lo, hi := max(r.Start, seg.first), min(r.End, seg.end)
-		n := hi - lo - st.deleted.CountRange(lo, hi)
+		n := uint64(hi-lo) - st.deleted.CountRange(uint64(lo), uint64(hi))
 		if n == 0 {
 			continue
 		}
@@ -941,7 +942,7 @@ func (s *Store) deleteRange(st *stream, r logentry.StreamPosRange, lsn logentry.
 			s.mayReclaim(lsn)
 		}
 	}
-	st.deleted.AddRange(r.Start, r.End)
+	st.deleted.AddRange(uint64(r.Start), uint64(r.End))
 }
 
 // Scan calls fn with the position and the bytes of each event of the stream
@@ -949,7 +950,7 @@ func (s *Store) deleteRange(st *stream, r logentry.StreamPosRange, lsn logentry.
 // event after it returns, and must not call the Store. Scan stops at the
 // first error of fn, and returns it. Scan fails when a segment does not hold
 // what the Store wrote to it. A dropped stream has no event.
-func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) (err error) {
+func (s *Store) Scan(id logentry.StreamID, fn func(pos logentry.StreamPos, event []byte) error) (err error) {
 	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -969,8 +970,8 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) (err er
 			return s.failLocked(diskerr.Corrupted(err))
 		}
 		fromFn := false
-		err = read(seg.first, seg.end, seg.file, h.File(), false, func(pos uint64, event []byte) error {
-			if st.deleted.Contains(pos) {
+		err = read(seg.first, seg.end, seg.file, h.File(), false, func(pos logentry.StreamPos, event []byte) error {
+			if st.deleted.Contains(uint64(pos)) {
 				return nil
 			}
 			if e := fn(pos, event); e != nil {

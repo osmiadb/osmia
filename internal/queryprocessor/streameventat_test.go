@@ -57,7 +57,7 @@ func (r *routing) emit(t *testing.T, sh *instrumentedShard, stream ids.ObjectID,
 	ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
 		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(r.catalog),
 		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: stream, Event: logentry.StreamEvent{
-			HasTenant: tenant != "", TenantTypeID: r.typeID, Tenant: tenant, Payload: logentry.NewEventBytes([]byte(payload)),
+			HasTenant: tenant != "", TenantTypeID: ids.TenantTypeID(r.typeID), Tenant: tenant, Payload: logentry.NewEventBytes([]byte(payload)),
 		}}},
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {

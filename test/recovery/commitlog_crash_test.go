@@ -17,6 +17,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -130,7 +131,7 @@ func checkCommitLogRecovery(ctx context.Context, disk *vfs.Mem, opts commitlog.O
 
 	recovered := make(map[string]logentry.LSN, len(shards))
 	for _, id := range shards {
-		s, err := cl.Shard(id)
+		s, err := cl.Shard(ids.ShardID(id))
 		if err != nil {
 			return fmt.Errorf("Shard(%q): %w", id, err)
 		}
@@ -206,7 +207,7 @@ func checkCommitLogRecovery(ctx context.Context, disk *vfs.Mem, opts commitlog.O
 		}
 	}()
 	for _, id := range shards {
-		s, err := cl2.Shard(id)
+		s, err := cl2.Shard(ids.ShardID(id))
 		if err != nil {
 			return fmt.Errorf("Shard(%q) after second crash: %w", id, err)
 		}
@@ -237,7 +238,7 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 	shardIDs := []string{"meta", "shard_0", "shard_1", "shard_idle"}
 	handles := make(map[string]*commitlog.ShardLog, len(shardIDs))
 	for _, id := range shardIDs {
-		s, err := cl.Shard(id)
+		s, err := cl.Shard(ids.ShardID(id))
 		if err != nil {
 			t.Fatalf("Shard(%q): %v", id, err)
 		}
@@ -573,7 +574,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range shardIDs {
-		s, err := clWarm.Shard(id)
+		s, err := clWarm.Shard(ids.ShardID(id))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -601,7 +602,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	liveEx := backgroundtest.New(t, v)
 	kvSteps := 0
 	for _, id := range shardIDs {
-		s, err := cl.Shard(id)
+		s, err := cl.Shard(ids.ShardID(id))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -748,7 +749,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 				return fmt.Errorf("boundary %d (%v) with %q: commitlog.Open: %w", b, opBefore(ops, b), c.name, err)
 			}
 			for _, id := range shardIDs {
-				s, err := clRe.Shard(id)
+				s, err := clRe.Shard(ids.ShardID(id))
 				if err != nil {
 					_ = clRe.Close()
 					return fmt.Errorf("boundary %d shard %q: Shard: %w", b, id, err)

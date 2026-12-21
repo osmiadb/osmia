@@ -96,7 +96,7 @@ type writer struct {
 
 // newWriter returns a writer of the table tableID with the columns cols, in
 // increasing order of their IDs.
-func newWriter(s *Store, tableID uint64, cols []colpart.Column) (*writer, error) {
+func newWriter(s *Store, tableID ids.ObjectID, cols []colpart.Column) (*writer, error) {
 	if len(cols) > columnsMax {
 		return nil, fmt.Errorf("%w: %d columns, more than %d", errWriterUse, len(cols), columnsMax)
 	}

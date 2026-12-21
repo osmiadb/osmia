@@ -77,7 +77,7 @@ func TestAWorkerOfAFencedTenantWaitsForTheUnfence(t *testing.T) {
 		sh := shardOf(n, first)
 		ext := commitrequest.ConsumerSettle{
 			Stream: def.ID, Consumer: r.ObjectID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), first),
-			EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleExtend, LatestMicros: testLatestTimestampMicros,
+			EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleExtend, LatestMicros: testLatestTimestampMicros,
 		}
 		_, err = n.consumerCommitOf(t.Context(), sh, ext, keyspace.ForTenant(testTenantType, first))
 		if rejected, ok := errors.AsType[*commitrequest.FenceRejected](err); !ok || !rejected.Fenced {

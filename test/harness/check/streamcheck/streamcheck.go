@@ -236,7 +236,7 @@ func (e *committedEvent) visibleAt() int64 {
 	if n := len(e.extensions); n > 0 {
 		return e.extensions[n-1]
 	}
-	return e.event.VisibleAt
+	return int64(e.event.VisibleAt)
 }
 
 // payload returns the payload of the event, which its columns hold, or the
@@ -306,7 +306,7 @@ type seqScope struct {
 
 // seqAt is the sequence number of an event and the LSN of its entry.
 type seqAt struct {
-	seq uint64
+	seq ids.StreamSeq
 	lsn logentry.LSN
 }
 
@@ -812,9 +812,9 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			if ev.HasTenant {
 				// The checks name a tenant by its tenant ref, as the
 				// requests do.
-				ev.Tenant = sqlmodel.TenantRef(ev.TenantTypeID, ev.Tenant)
+				ev.Tenant = sqlmodel.TenantRef(uint64(ev.TenantTypeID), ev.Tenant)
 			}
-			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: a.Position + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
+			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: uint64(a.Position) + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
 			appended = append(appended, ce)
 			sc.at[eventPlace{shard: shard, stream: a.Stream, pos: ce.pos}] = ce
 		}
@@ -856,7 +856,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 					if ce.stream != m.Stream {
 						continue
 					}
-					if m.Drop || slices.ContainsFunc(m.Ranges, func(r logentry.StreamPosRange) bool { return r.Start <= ce.pos && ce.pos < r.End }) {
+					if m.Drop || slices.ContainsFunc(m.Ranges, func(r logentry.StreamPosRange) bool { return uint64(r.Start) <= ce.pos && ce.pos < uint64(r.End) }) {
 						env.Findings.AddViolation("TX-2", "the committed entry at LSN %d deletes the event %s at position %d of stream %d of the Stream layer of the shard %q, and the index holds its key %x", lsn, ce.tag(), ce.pos, ce.stream, shard, key)
 					}
 				}
@@ -926,7 +926,7 @@ func (sc *Checker) putEventKey(env Env, lsn logentry.LSN, i int, shard ids.Shard
 	if old := sc.held[shard][string(m.Key)]; old != nil {
 		sc.release(old, string(m.Key), lsn, i, touched)
 	}
-	ce := sc.at[eventPlace{shard: shard, stream: logentry.StreamID(stream), pos: v.Pos}]
+	ce := sc.at[eventPlace{shard: shard, stream: logentry.StreamID(stream), pos: uint64(v.Pos)}]
 	switch {
 	case ce == nil:
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d writes the key %x of the index by sequence number, which names the position %d of stream %d of the shard %q, where no entry appended an event", lsn, m.Key, v.Pos, stream, shard)
@@ -1037,7 +1037,7 @@ func (sc *Checker) checkNewEvent(env Env, ce *committedEvent) {
 		sc.lastSeq[s] = seqAt{seq: ce.event.Seq, lsn: ce.lsn}
 	}
 	// NOW() of the statement of an EMIT is at or before its commit time.
-	if ahead := ce.event.VisibleAt - ce.event.EmittedAt; ahead > workload.VisibleLimit.Microseconds() {
+	if ahead := int64(ce.event.VisibleAt - ce.event.EmittedAt); ahead > workload.VisibleLimit.Microseconds() {
 		env.Findings.AddViolation("EV-5", "the event %s of the committed entry at LSN %d becomes visible %d microseconds after its commit time, more than the %d that VISIBLE AT and VISIBLE AFTER take", ce.tag(), ce.lsn, ahead, workload.VisibleLimit.Microseconds())
 	}
 }
@@ -1231,7 +1231,7 @@ func (sc *Checker) checkEmitResultsAt(env Env, i int, lsn logentry.LSN, add func
 			continue
 		}
 		ce := sc.appended[lsn][idx]
-		if id := checkcore.EventIDText(ce.event.EventID); got.EventID != id || got.Seq != ce.event.Seq {
+		if id := checkcore.EventIDText(ce.event.EventID); got.EventID != id || got.Seq != uint64(ce.event.Seq) {
 			add("EV-1", "the answer of operation %d gives its event %s the event ID %s and the sequence number %d, and the committed entry at LSN %d gives it %s and %d", op.ID, ce.tag(), got.EventID, got.Seq, lsn, id, ce.event.Seq)
 		}
 		sc.checkGivenReceiptTo(env, i, ce, w, got.Receipt, add)
@@ -1357,7 +1357,7 @@ func committedColumns(row []history.Value, ev logentry.StreamEvent) string {
 	if err != nil {
 		return "the visible_at " + *visible.Timestamp
 	}
-	if *seq.Uint64 != ev.Seq || e.UnixMicro() != ev.EmittedAt || v.UnixMicro() != ev.VisibleAt {
+	if *seq.Uint64 != uint64(ev.Seq) || ids.EpochMicrosOf(e) != ev.EmittedAt || ids.EpochMicrosOf(v) != ev.VisibleAt {
 		return fmt.Sprintf("the seq %d, the emitted_at %d, and the visible_at %d", *seq.Uint64, e.UnixMicro(), v.UnixMicro())
 	}
 	return ""
@@ -1534,9 +1534,9 @@ func sameEvent(e ReadEvent, ce *committedEvent, t *catalog.Table) string {
 		headers[h.Name] = h.Value.Raw()
 	}
 	switch {
-	case e.Seq != ev.Seq:
+	case e.Seq != uint64(ev.Seq):
 		return fmt.Sprintf("the sequence number %d, and its entry gives it %d", e.Seq, ev.Seq)
-	case e.emitted != ev.EmittedAt || e.Visible != ev.VisibleAt && !slices.Contains(ce.extensions, e.Visible):
+	case e.emitted != int64(ev.EmittedAt) || e.Visible != int64(ev.VisibleAt) && !slices.Contains(ce.extensions, e.Visible):
 		return fmt.Sprintf("the emitted_at %d and the visible_at %d, and its entry gives it %d and %d", e.emitted, e.Visible, ev.EmittedAt, ev.VisibleAt)
 	case e.typ != evType, e.hasKey != ev.HasOrderingKey, e.key != ev.OrderingKey.Raw(), e.hasName != ev.HasName, e.name != ev.Name.Raw(),
 		e.headers != checkcore.HeadersText(headers), e.payload != evPayload:

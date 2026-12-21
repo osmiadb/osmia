@@ -761,7 +761,7 @@ func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey
 	}
 	switch {
 	case f.Delivering():
-		c.timers = append(c.timers, timerOp{id: id, t: &timer{id: id, part: string(t.part), band: b, due: f.DueAt, seq: f.Event.Seq, index: -1}})
+		c.timers = append(c.timers, timerOp{id: id, t: &timer{id: id, part: string(t.part), band: b, due: f.DueAt, seq: uint64(f.Event.Seq), index: -1}})
 	case old != nil && old.Delivering():
 		c.timers = append(c.timers, timerOp{id: id, band: b})
 	}
@@ -1000,7 +1000,7 @@ func (r *consumerDecider) queueLeave(c *runConsumer, t *runCTenant, ev consumerk
 		return ab.Into[struct{}]()
 	}
 	if c.def.Limits.IsSchedule {
-		return r.sch.tickLeft(c.id, ev.Seq)
+		return r.sch.tickLeft(c.id, uint64(ev.Seq))
 	}
 	return kvstage.Ready(struct{}{})
 }
@@ -1046,7 +1046,7 @@ func (r *consumerDecider) lowestQueuedPos(sid logentry.StreamID, tn keyspace.Ten
 	if err != nil {
 		return kvstage.Fault[uint64](fmt.Errorf("queue %d: %w", sid, err))
 	}
-	return kvstage.Ready(u.Pos)
+	return kvstage.Ready(uint64(u.Pos))
 }
 
 // opTenant returns the Consumer id of the Stream stream, with its state for

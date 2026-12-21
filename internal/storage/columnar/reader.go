@@ -31,7 +31,7 @@ type part struct {
 	h     *header
 	rgs   []rowGroupMeta
 	info  PartInfo
-	table uint64
+	table ids.ObjectID
 
 	// Guarded by Store.mu. pins counts the Snapshots and the rewrites that
 	// read the file, and builds the builds that returned it and that

@@ -96,7 +96,7 @@ func (d *Decider) PurgeSender(src keyspace.Tenant) kvstage.Step[struct{}] {
 		if _, ab, ok := d.obTakeHourRef(k.Hour, n).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		payloads, err := outboxkey.OutboxPayloadSpan(k.Hour, src.Scope())
+		payloads, err := outboxkey.OutboxPayloadSpan(uint64(k.Hour), src.Scope())
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
@@ -154,7 +154,7 @@ func (d *Decider) purgeGroup(g outboxkey.OutboxGroup, meta outboxkey.OutboxGroup
 
 // obTakeHourRef subtracts n live events from the shard hour reference count,
 // leaving a zero count key in place for sweep.
-func (d *Decider) obTakeHourRef(hour, n uint64) kvstage.Step[struct{}] {
+func (d *Decider) obTakeHourRef(hour outboxkey.HourBucket, n uint64) kvstage.Step[struct{}] {
 	key := outboxkey.OutboxHourRefKey(hour)
 	val, ab, ok := d.stage.Lookup(key).Unwrap()
 	if !ok {
@@ -194,11 +194,11 @@ func (d *Decider) PurgeReceiver(dst keyspace.Tenant) kvstage.Step[struct{}] {
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
-		span, err := outboxkey.RetiredDedupSpan(hour, dst.Scope())
+		span, err := outboxkey.RetiredDedupSpan(uint64(hour), dst.Scope())
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
 		d.stage.ClearRange(span)
-		from = outboxkey.RetiredDedupGroupSpan(hour).End
+		from = outboxkey.RetiredDedupGroupSpan(uint64(hour)).End
 	}
 }

@@ -41,7 +41,7 @@ func TestDefectScheduleFiresBeforeScheduledAt(t *testing.T) {
 	e.at(30 * time.Second)
 	e.fire(t, s)
 	ticks := e.ticksOf(t, s)
-	if len(ticks) != 1 || ticks[0].EmittedAt >= ticks[0].ScheduledAt {
+	if len(ticks) != 1 || int64(ticks[0].EmittedAt) >= ticks[0].ScheduledAt {
 		t.Fatalf("with the defect, the ticks are %+v, want one emitted before its scheduled time", ticks)
 	}
 }

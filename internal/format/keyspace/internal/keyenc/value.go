@@ -33,18 +33,18 @@ func DecodeDuration(v []byte) ids.DurationMicros {
 // AppendTimeSeq appends a time and a sequence number to key, as the keys by
 // time have them: the time as AppendInt64Of writes it, and 8 bytes of the
 // sequence number in big-endian order.
-func AppendTimeSeq(key []byte, at ids.EpochMicros, seq uint64) []byte {
-	return binary.BigEndian.AppendUint64(AppendInt64Of(key, at), seq)
+func AppendTimeSeq(key []byte, at ids.EpochMicros, seq ids.StreamSeq) []byte {
+	return binary.BigEndian.AppendUint64(AppendInt64Of(key, at), uint64(seq))
 }
 
 // DecodeTimeSeq reads the bytes that AppendTimeSeq appended, which are all
 // of rest. what names the mark of the key in the error.
-func DecodeTimeSeq(rest []byte, what string) (at ids.EpochMicros, seq uint64, err error) {
+func DecodeTimeSeq(rest []byte, what string) (at ids.EpochMicros, seq ids.StreamSeq, err error) {
 	if len(rest) != 16 {
 		return 0, 0, fmt.Errorf("decode a stream key: the key has %d bytes after the mark %s, want 16", len(rest), what)
 	}
 	at, rest, _ = DecodeEpochMicros(rest)
-	return at, binary.BigEndian.Uint64(rest), nil
+	return at, ids.StreamSeq(binary.BigEndian.Uint64(rest)), nil
 }
 
 // AppendField appends the length of s as an unsigned varint, and s.

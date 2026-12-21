@@ -194,7 +194,7 @@ func RuleViolations(m history.Model) []history.Violation {
 	type streamSeqKey struct {
 		hasTenant bool
 		tenant    string
-		seq       uint64
+		seq       ids.StreamSeq
 	}
 	streamHave := map[catalog.ObjectID]map[streamSeqKey]bool{}
 	for _, sid := range slices.Sorted(maps.Keys(m.Streams)) {

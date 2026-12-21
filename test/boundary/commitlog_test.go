@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -32,7 +33,7 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 			durable: false,
 			open: func(*testing.T, string) shardCluster {
 				c := mem.NewCluster()
-				return shardCluster{shard: func(id string) (journal.Log, error) { return c.Shard(id) }, close: c.Close}
+				return shardCluster{shard: func(id string) (journal.Log, error) { return c.Shard(ids.ShardID(id)) }, close: c.Close}
 			},
 		},
 		{
@@ -43,7 +44,7 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 				if err != nil {
 					t.Fatalf("commitlog.Open: %v", err)
 				}
-				return shardCluster{shard: func(id string) (journal.Log, error) { return cl.Shard(id) }, close: cl.Close}
+				return shardCluster{shard: func(id string) (journal.Log, error) { return cl.Shard(ids.ShardID(id)) }, close: cl.Close}
 			},
 		},
 	}

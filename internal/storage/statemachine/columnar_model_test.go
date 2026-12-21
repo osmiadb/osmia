@@ -1038,7 +1038,7 @@ func (r *smRun) beginSeal(ti int) error {
 			return errors.Join(err, v.Close())
 		}
 		s.target[tn] = target
-		s.targets = append(s.targets, statemachine.SealTarget{Tenant: t.tenant(tn), RowID: target})
+		s.targets = append(s.targets, statemachine.SealTarget{Tenant: t.tenant(tn), RowID: ids.RowID(target)})
 	}
 	s.cols, s.table = slices.Clone(t.schema), *t
 	r.steps[ti] = s

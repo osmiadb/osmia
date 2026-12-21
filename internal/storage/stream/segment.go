@@ -48,7 +48,7 @@ var segmentMagic = [8]byte{'O', 'S', 'M', 'I', 'A', 'S', 'E', 'G'}
 
 // segmentHeader is what the header of a segment file names.
 type segmentHeader struct {
-	end       uint64
+	end       logentry.StreamPos
 	compacted logentry.LSN
 }
 
@@ -57,7 +57,7 @@ func appendSegmentHeader(b []byte, h segmentHeader) []byte {
 	start := len(b)
 	b = append(b, segmentMagic[:]...)
 	b = binary.BigEndian.AppendUint32(b, segmentVersion)
-	b = binary.BigEndian.AppendUint64(b, h.end)
+	b = binary.BigEndian.AppendUint64(b, uint64(h.end))
 	b = binary.BigEndian.AppendUint64(b, uint64(h.compacted))
 	return binary.BigEndian.AppendUint32(b, crc32.Checksum(b[start:], crcTable))
 }
@@ -76,7 +76,7 @@ func decodeSegmentHeader(b []byte, gen uint32) (segmentHeader, error) {
 	case binary.BigEndian.Uint32(b[8:]) != segmentVersion:
 		return segmentHeader{}, fmt.Errorf("the segment has the format version %d, and this build reads only the format version %d", binary.BigEndian.Uint32(b[8:]), segmentVersion)
 	}
-	h := segmentHeader{end: binary.BigEndian.Uint64(b[12:]), compacted: logentry.LSN(binary.BigEndian.Uint64(b[20:]))}
+	h := segmentHeader{end: logentry.StreamPos(binary.BigEndian.Uint64(b[12:])), compacted: logentry.LSN(binary.BigEndian.Uint64(b[20:]))}
 	if gen == 0 && h != (segmentHeader{}) {
 		return segmentHeader{}, fmt.Errorf("the header of a segment of generation 0 names the end %d and the compacted LSN %d, want 0 and 0", h.end, h.compacted)
 	}
@@ -104,9 +104,9 @@ func readSegmentHeader(f vfs.File, size int64, gen uint32) (segmentHeader, error
 func recordSize(ev []byte) int64 { return recordOverhead + int64(len(ev)) }
 
 // appendRecord appends the record of ev at the position pos to buf.
-func appendRecord(buf []byte, pos uint64, ev []byte) []byte {
+func appendRecord(buf []byte, pos logentry.StreamPos, ev []byte) []byte {
 	start := len(buf)
-	buf = binary.BigEndian.AppendUint64(buf, pos)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(pos))
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(ev)))
 	buf = append(buf, ev...)
 	return binary.BigEndian.AppendUint32(buf, crc32.Checksum(buf[start:], crcTable))
@@ -116,12 +116,16 @@ func appendRecord(buf []byte, pos uint64, ev []byte) []byte {
 // the next read.
 type record struct {
 	off int64
-	pos uint64
+	pos logentry.StreamPos
 	raw []byte
 }
 
-// event returns the bytes of the event of r.
-func (r record) event() []byte { return r.raw[recordHeaderSize : len(r.raw)-4] }
+// event returns the bytes of the event of r, clamped so appending cannot
+// overwrite the trailing 4-byte record checksum.
+func (r record) event() []byte {
+	end := len(r.raw) - 4
+	return r.raw[recordHeaderSize:end:end]
+}
 
 // errPartialRecord is in the chain of the error of a recordReader at a
 // record that the file does not hold whole.
@@ -182,7 +186,7 @@ func (rr *recordReader) next() (record, bool, error) {
 	if got, want := crc32.Checksum(rr.buf[:n-4], crcTable), binary.BigEndian.Uint32(rr.buf[n-4:]); got != want {
 		return record{}, false, diskerr.Corrupted(fmt.Errorf("the record at offset %d of segment %s has the checksum %08x, and its bytes have the checksum %08x", rr.off, rr.path, want, got))
 	}
-	rec := record{off: rr.off, pos: binary.BigEndian.Uint64(rr.buf), raw: rr.buf}
+	rec := record{off: rr.off, pos: logentry.StreamPos(binary.BigEndian.Uint64(rr.buf)), raw: rr.buf}
 	rr.off += int64(n)
 	return rec, true, nil
 }
@@ -198,13 +202,13 @@ const (
 // the segment whose first position is first: 20 decimal digits, a dash, and
 // 8 hexadecimal digits, so that the names sort in the order of the positions
 // and then of the generations.
-func segmentName(first uint64, gen uint32) string {
+func segmentName(first logentry.StreamPos, gen uint32) string {
 	return fmt.Sprintf("%020d-%08x%s", first, gen, segmentSuffix)
 }
 
 // parseSegmentName returns the first position and the generation that the
 // name of a segment file names.
-func parseSegmentName(name string) (first uint64, gen uint32, ok bool) {
+func parseSegmentName(name string) (first logentry.StreamPos, gen uint32, ok bool) {
 	base, ok := strings.CutSuffix(name, segmentSuffix)
 	if !ok {
 		return 0, 0, false
@@ -213,7 +217,8 @@ func parseSegmentName(name string) (first uint64, gen uint32, ok bool) {
 	if !found || len(hex) != 8 {
 		return 0, 0, false
 	}
-	first, ok = parseNumber(digits)
+	rawFirst, ok := parseNumber(digits)
+	first = logentry.StreamPos(rawFirst)
 	g, err := strconv.ParseUint(hex, 16, 32)
 	if !ok || err != nil || segmentName(first, uint32(g)) != name {
 		return 0, 0, false

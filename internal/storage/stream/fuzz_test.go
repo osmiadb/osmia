@@ -74,11 +74,11 @@ func FuzzStreamSegment(f *testing.F) {
 		if len(compacted) > 0 {
 			write(genName(0, 1), compacted)
 		}
-		root := stream.StreamRoot{End: end}
+		root := stream.StreamRoot{End: logentry.StreamPos(end)}
 		if delStart %= end; delEnd%(end+1) > delStart {
 			root.Deleted.AddRange(delStart, delEnd%(end+1))
 		}
-		roots := map[uint64]stream.StreamRoot{1: root}
+		roots := map[logentry.StreamID]stream.StreamRoot{1: root}
 		totalBytes := len(first) + len(second) + len(compacted)
 		// Build three identical VFS copies outside fuzzcheck.Alloc so only
 		// Cut and Open allocations are measured against totalBytes.
@@ -137,8 +137,8 @@ func FuzzStreamSegment(f *testing.F) {
 			}
 		}()
 		scanned := map[uint64]string{}
-		if err := s.Scan(1, func(pos uint64, ev []byte) error {
-			scanned[pos] = string(ev)
+		if err := s.Scan(1, func(pos logentry.StreamPos, ev []byte) error {
+			scanned[uint64(pos)] = string(ev)
 			return nil
 		}); err != nil {
 			t.Fatalf("Scan after Open: %v", err)
@@ -151,7 +151,7 @@ func FuzzStreamSegment(f *testing.F) {
 			if !ok {
 				t.Fatalf("Scan gave no event at position %d, which is not deleted", pos)
 			}
-			got, err := s.ReadPosition(1, now, pos)
+			got, err := s.ReadPosition(1, now, logentry.StreamPos(pos))
 			if err != nil || string(got) != ev {
 				t.Fatalf("ReadPosition(1, %d) = %q, %v, and Scan gave %q", pos, got, err, ev)
 			}
@@ -241,11 +241,11 @@ func FuzzStreamSegmentStructured(f *testing.F) {
 		if len(g2Body) > 0 {
 			write(genName(0, 2), seg0Gen2)
 		}
-		root := stream.StreamRoot{End: end}
+		root := stream.StreamRoot{End: logentry.StreamPos(end)}
 		if delStart %= end; delEnd%(end+1) > delStart {
 			root.Deleted.AddRange(delStart, delEnd%(end+1))
 		}
-		roots := map[uint64]stream.StreamRoot{1: root}
+		roots := map[logentry.StreamID]stream.StreamRoot{1: root}
 		if err := stream.Cut(fsys, "streams", roots, logentry.LSN(lsn%16)); err != nil {
 			if !errors.Is(err, diskerr.ErrDataCorrupted) {
 				t.Fatalf("Cut returned %v, want nil or corrupted data", err)
@@ -265,8 +265,8 @@ func FuzzStreamSegmentStructured(f *testing.F) {
 			}
 		}()
 		scanned := map[uint64]string{}
-		if err := s.Scan(1, func(pos uint64, ev []byte) error {
-			scanned[pos] = string(ev)
+		if err := s.Scan(1, func(pos logentry.StreamPos, ev []byte) error {
+			scanned[uint64(pos)] = string(ev)
 			return nil
 		}); err != nil {
 			t.Fatalf("Scan after Open: %v", err)
@@ -279,7 +279,7 @@ func FuzzStreamSegmentStructured(f *testing.F) {
 			if !ok {
 				t.Fatalf("Scan gave no event at position %d, which is not deleted", pos)
 			}
-			got, err := s.ReadPosition(1, now, pos)
+			got, err := s.ReadPosition(1, now, logentry.StreamPos(pos))
 			if err != nil || string(got) != ev {
 				t.Fatalf("ReadPosition(1, %d) = %q, %v, and Scan gave %q", pos, got, err, ev)
 			}

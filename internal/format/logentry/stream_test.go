@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
@@ -18,7 +19,7 @@ import (
 func TestAStreamDeleteKeepsItsFieldsThroughTheEncoding(t *testing.T) {
 	for _, d := range []logentry.StreamDelete{
 		{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}},
-		{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 3, End: 5}, {Start: 6, End: 9}, {Start: 1 << 40, End: ^uint64(0)}}},
+		{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 3, End: 5}, {Start: 6, End: 9}, {Start: 1 << 40, End: ^logentry.StreamPos(0)}}},
 		{Stream: 8, Drop: true},
 		{Stream: 8, Drop: true, Ranges: []logentry.StreamPosRange{{Start: 2, End: 4}}},
 	} {
@@ -57,7 +58,7 @@ func TestTheEncodingRefusesAStreamDeleteThatNoBuildCanApply(t *testing.T) {
 		}
 		msg := &internalv1.StreamDelete{StreamId: uint64(c.d.Stream), Drop: c.d.Drop}
 		for _, r := range c.d.Ranges {
-			msg.Ranges = append(msg.Ranges, &internalv1.StreamPositionRange{Start: r.Start, End: r.End})
+			msg.Ranges = append(msg.Ranges, &internalv1.StreamPositionRange{Start: uint64(r.Start), End: uint64(r.End)})
 		}
 		data := marshal(t, &internalv1.Entry{LeaderTime: timestamppb.New(t0), Effects: []*internalv1.Effect{{Kind: &internalv1.Effect_StreamDelete{StreamDelete: msg}}}})
 		if _, err := logentry.DecodeEntry(5, data); err == nil || !strings.Contains(err.Error(), c.want) {
@@ -75,7 +76,7 @@ func FuzzStreamEvent(f *testing.F) {
 	f.Add([]byte("0"), false, "0", "0", "1", "0", false, "\xec", int64(-5), uint64(9))
 	f.Fuzz(func(t *testing.T, payload []byte, hasOrderingKey bool, n1, v1, n2, v2 string, hasTenant bool, tenant string, at int64, seq uint64) {
 		e := logentry.StreamEvent{
-			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: seq, EmittedAt: at, VisibleAt: at + 1,
+			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: ids.StreamSeq(seq), EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(at + 1),
 			HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: hasOrderingKey, OrderingKey: logentry.NewEventText(n1),
 			HasName: hasTenant && len(payload)%2 == 1, Name: logentry.NewEventText(v2),
 			Headers: []logentry.StreamHeader{{Name: n1, Value: logentry.NewEventText(v1)}, {Name: n2, Value: logentry.NewEventText(v2)}},

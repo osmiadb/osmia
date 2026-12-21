@@ -29,7 +29,7 @@ func storeOf(t *testing.T, e logentry.StreamEvent, record bool) streamCommit {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cm.outbox = []logentry.Mutation{logentry.TablePut{Key: key, Value: outboxkey.EncodeDedupCommittedAt(ids.EpochMicros(e.VisibleAt))}}
+		cm.outbox = []logentry.Mutation{logentry.TablePut{Key: key, Value: outboxkey.EncodeDedupCommittedAt(e.VisibleAt)}}
 	}
 	return cm
 }

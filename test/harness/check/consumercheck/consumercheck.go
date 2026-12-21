@@ -437,7 +437,7 @@ func (k seekAt) takes(e consumerkey.ConsumerEvent, heldAt logentry.LSN) bool {
 	case syntax.SeekTimestamp:
 		return e.VisibleAt >= k.at
 	case syntax.SeekSeq:
-		return e.Seq >= k.seq
+		return e.Seq >= ids.StreamSeq(k.seq)
 	case syntax.SeekEarliest:
 	}
 	return true
@@ -1853,7 +1853,7 @@ func (s *cshard) seekEpoch(g cgroup) uint64 {
 		return 0
 	}
 	if v := s.kv[string(key)]; v != nil {
-		return v.stats.SeekEpoch
+		return uint64(v.stats.SeekEpoch)
 	}
 	return 0
 }
@@ -1931,7 +1931,7 @@ func (cc *Checker) seekGives(env Env, lsn logentry.LSN, g cgroup, k seekAt, inDL
 		if uint64(ce.Stream) != uint64(d.Stream) || evHasTn != has || evTn != tn || !hasHeld || !ce.HeldIn(lsn, lsn) {
 			continue
 		}
-		if !k.takes(consumerkey.ConsumerEvent{VisibleAt: ids.EpochMicros(ce.VisibleAt), Seq: ce.Seq}, heldAt) || inDLQ(g, ce.ID) {
+		if !k.takes(consumerkey.ConsumerEvent{VisibleAt: ids.EpochMicros(ce.VisibleAt), Seq: ids.StreamSeq(ce.Seq)}, heldAt) || inDLQ(g, ce.ID) {
 			continue
 		}
 		owed.ids[ce.ID] = true
@@ -2645,7 +2645,7 @@ func (cc *Checker) seekGate(env Env, shard ids.ShardID, g cgroup) (gate queuePla
 	if !ok {
 		return queuePlace{}, false
 	}
-	gate.pos = consumerkey.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: backfill.Seq}
+	gate.pos = consumerkey.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: consumerkey.EnqueueSeq(backfill.Seq)}
 	for i := range gate.id {
 		gate.id[i] = 0xff
 	}
@@ -3046,7 +3046,7 @@ func (cc *Checker) checkDeliveries(env Env) {
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the max_deliver %d, outside [%d, %d]", rc.Index, tag, rc.Consumer, d.MaxDeliver, catalog.ConsumerMaxDeliverMin, catalog.ConsumerMaxDeliverMax)
 		case start.maxDeliver != d.MaxDeliver:
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the max_deliver %d, and the committed entry at LSN %d started that delivery with %d", rc.Index, tag, rc.Consumer, d.MaxDeliver, start.lsn, start.maxDeliver)
-		case r.SeekEpoch != start.epoch:
+		case uint64(r.SeekEpoch) != start.epoch:
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s whose receipt names the SEEK epoch %d of its tenant, and the tenant had the epoch %d after the committed entry at LSN %d that started the delivery", rc.Index, tag, rc.Consumer, r.SeekEpoch, start.epoch, start.lsn)
 		case start.f.RedriveCount != d.RedriveCount:
 			env.Findings.AddViolation("EV-1", "record %d of the Consumers is a delivery of the event %s to the Consumer %s with the redrive_count %d, and the committed entry at LSN %d started that delivery with %d", rc.Index, tag, rc.Consumer, d.RedriveCount, start.lsn, start.f.RedriveCount)

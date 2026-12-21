@@ -29,7 +29,7 @@ var small = stream.Options{SegmentSize: 80}
 // open opens a Store in the directory "streams" on fsys, with the roots of
 // the streams. It closes the Store at the end of the test, unless the test
 // closed it.
-func open(t *testing.T, fsys vfs.FS, opts stream.Options, roots map[uint64]stream.StreamRoot) *stream.Store {
+func open(t *testing.T, fsys vfs.FS, opts stream.Options, roots map[logentry.StreamID]stream.StreamRoot) *stream.Store {
 	t.Helper()
 	s, err := stream.Open(fsys, "streams", roots, opts)
 	if err != nil {
@@ -45,7 +45,7 @@ func open(t *testing.T, fsys vfs.FS, opts stream.Options, roots map[uint64]strea
 
 // closeStore closes s, and fails the test on an error. It returns the roots
 // of the streams of s before the close, which open takes again.
-func closeStore(t *testing.T, s *stream.Store) map[uint64]stream.StreamRoot {
+func closeStore(t *testing.T, s *stream.Store) map[logentry.StreamID]stream.StreamRoot {
 	t.Helper()
 	roots := rootsOf(s)
 	if err := s.Close(); err != nil {
@@ -55,8 +55,8 @@ func closeStore(t *testing.T, s *stream.Store) map[uint64]stream.StreamRoot {
 }
 
 // rootsOf returns the root of each stream of s.
-func rootsOf(s *stream.Store) map[uint64]stream.StreamRoot {
-	roots := map[uint64]stream.StreamRoot{}
+func rootsOf(s *stream.Store) map[logentry.StreamID]stream.StreamRoot {
+	roots := map[logentry.StreamID]stream.StreamRoot{}
 	for _, id := range s.Streams() {
 		if root, ok := s.Root(id); ok {
 			roots[id] = root
@@ -67,10 +67,10 @@ func rootsOf(s *stream.Store) map[uint64]stream.StreamRoot {
 
 // ends returns the roots of streams with the ends of ends and no deleted
 // position.
-func ends(ends map[uint64]uint64) map[uint64]stream.StreamRoot {
-	roots := map[uint64]stream.StreamRoot{}
+func ends(ends map[uint64]uint64) map[logentry.StreamID]stream.StreamRoot {
+	roots := map[logentry.StreamID]stream.StreamRoot{}
 	for id, end := range ends {
-		roots[id] = stream.StreamRoot{End: end}
+		roots[logentry.StreamID(id)] = stream.StreamRoot{End: logentry.StreamPos(end)}
 	}
 	return roots
 }
@@ -84,7 +84,7 @@ func events(evs ...string) [][]byte {
 }
 
 // mustAppend appends the events to the stream id at position.
-func mustAppend(t *testing.T, s *stream.Store, id, position uint64, evs ...string) {
+func mustAppend(t *testing.T, s *stream.Store, id logentry.StreamID, position logentry.StreamPos, evs ...string) {
 	t.Helper()
 	if err := s.Append(id, position, events(evs...)); err != nil {
 		t.Fatalf("Append(%d, %d, %q): %v", id, position, evs, err)
@@ -97,9 +97,9 @@ func read(t *testing.T, s *stream.Store, id uint64) ([]string, []uint64) {
 	t.Helper()
 	var got []string
 	var positions []uint64
-	if err := s.Scan(id, func(pos uint64, ev []byte) error {
+	if err := s.Scan(logentry.StreamID(id), func(pos logentry.StreamPos, ev []byte) error {
 		got = append(got, string(ev))
-		positions = append(positions, pos)
+		positions = append(positions, uint64(pos))
 		return nil
 	}); err != nil {
 		t.Fatalf("Scan(%d): %v", id, err)
@@ -116,15 +116,15 @@ func checkStream(t *testing.T, s *stream.Store, id uint64, want ...string) {
 	if !slices.Equal(got, want) {
 		t.Errorf("stream %d has the events %q, want %q", id, got, want)
 	}
-	if got := s.Len(id); got != uint64(len(want)) {
+	if got := s.Len(logentry.StreamID(id)); uint64(got) != uint64(len(want)) {
 		t.Errorf("Len(%d) = %d, want %d", id, got, len(want))
 	}
 	for pos, ev := range want {
-		if got, err := s.ReadPosition(id, now, uint64(pos)); err != nil || string(got) != ev {
+		if got, err := s.ReadPosition(logentry.StreamID(id), now, logentry.StreamPos(pos)); err != nil || string(got) != ev {
 			t.Errorf("ReadPosition(%d, %d) = %q, %v, want %q", id, pos, got, err, ev)
 		}
 	}
-	if _, err := s.ReadPosition(id, now, uint64(len(want))); !errors.Is(err, stream.ErrNotFound) {
+	if _, err := s.ReadPosition(logentry.StreamID(id), now, logentry.StreamPos(len(want))); !errors.Is(err, stream.ErrNotFound) {
 		t.Errorf("ReadPosition(%d, %d) at the end returned %v, want %v", id, len(want), err, stream.ErrNotFound)
 	}
 }
@@ -172,7 +172,7 @@ func TestAppendKeepsTheEventsOfEachStreamInOrder(t *testing.T) {
 	want1 := []string{"e0", "e1", "e2", "e3", strings.Repeat("x", 100), "e5", ""}
 	check := func(t *testing.T, s *stream.Store) {
 		t.Helper()
-		if got := s.Streams(); !slices.Equal(got, []uint64{1, 2}) {
+		if got := s.Streams(); !slices.Equal(got, []logentry.StreamID{1, 2}) {
 			t.Errorf("Streams = %v, want [1 2]", got)
 		}
 		checkStream(t, s, 1, want1...)
@@ -195,7 +195,7 @@ func TestAppendRefusesAnotherPosition(t *testing.T) {
 	}
 	mustAppend(t, s, 1, 0, "e0", "e1")
 	for _, position := range []uint64{0, 1, 3} {
-		if err := s.Append(1, position, events("x")); err == nil {
+		if err := s.Append(1, logentry.StreamPos(position), events("x")); err == nil {
 			t.Errorf("Append at position %d of a stream with 2 events succeeded, want an error", position)
 		}
 	}
@@ -209,7 +209,7 @@ func TestScanStopsAtTheErrorOfItsFunction(t *testing.T) {
 	mustAppend(t, s, 1, 0, "e0", "e1", "e2")
 	stop := errors.New("stop")
 	calls := 0
-	err := s.Scan(1, func(uint64, []byte) error {
+	err := s.Scan(1, func(logentry.StreamPos, []byte) error {
 		calls++
 		return stop
 	})
@@ -326,7 +326,7 @@ func TestTheMarkOfCorruptedDataNamesTheSegment(t *testing.T) {
 			if err := s.Close(); err != nil {
 				return err
 			}
-			return stream.Cut(fsys, "streams", map[uint64]stream.StreamRoot{1: {End: 2}}, now)
+			return stream.Cut(fsys, "streams", map[logentry.StreamID]stream.StreamRoot{1: {End: 2}}, now)
 		},
 	}, {
 		name: "an open of a segment with a changed header",
@@ -335,7 +335,7 @@ func TestTheMarkOfCorruptedDataNamesTheSegment(t *testing.T) {
 			if err := s.Close(); err != nil {
 				return err
 			}
-			opened, err := stream.Open(fsys, "streams", map[uint64]stream.StreamRoot{1: {End: 2}}, small)
+			opened, err := stream.Open(fsys, "streams", map[logentry.StreamID]stream.StreamRoot{1: {End: 2}}, small)
 			if err == nil {
 				_ = opened.Close()
 			}
@@ -388,7 +388,7 @@ func TestScanReportsCorruptedData(t *testing.T) {
 		mustAppend(t, s, 1, 0, "e0", "e1")
 		writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte("X"), firstEvent)
 		var got []string
-		err = s.Scan(1, func(_ uint64, ev []byte) error {
+		err = s.Scan(1, func(_ logentry.StreamPos, ev []byte) error {
 			got = append(got, string(ev))
 			return nil
 		})
@@ -513,7 +513,7 @@ func TestStoreFailsAfterClose(t *testing.T) {
 	_, readErr := s.ReadPosition(1, now, 0)
 	calls := map[string]error{
 		"Append":       s.Append(1, 1, events("e1")),
-		"Scan":         s.Scan(1, func(uint64, []byte) error { return nil }),
+		"Scan":         s.Scan(1, func(logentry.StreamPos, []byte) error { return nil }),
 		"ReadPosition": readErr,
 		"Delete":       s.Delete(1, 2, false, []logentry.StreamPosRange{{Start: 0, End: 1}}),
 		"Reclaim":      s.Reclaim(2, 3),
@@ -560,7 +560,7 @@ func TestCutGoesBackToTheEnds(t *testing.T) {
 			checkStream(t, again, 1, all[:c.end]...)
 			checkStream(t, again, 2, "f0")
 			checkStream(t, again, 3)
-			if got := again.Streams(); !slices.Equal(got, []uint64{1, 2}) {
+			if got := again.Streams(); !slices.Equal(got, []logentry.StreamID{1, 2}) {
 				t.Errorf("after Cut, Streams = %v, want [1 2]", got)
 			}
 			if got := segments(t, fsys, 1); !slices.Equal(got, c.segments) {
@@ -570,7 +570,7 @@ func TestCutGoesBackToTheEnds(t *testing.T) {
 				t.Errorf("after Cut, the directory of stream 3 has Stat error %v, want %v", err, fs.ErrNotExist)
 			}
 			// The streams get new events at their ends.
-			mustAppend(t, again, 1, c.end, "new")
+			mustAppend(t, again, 1, logentry.StreamPos(c.end), "new")
 			checkStream(t, again, 1, append(slices.Clone(all[:c.end]), "new")...)
 			mustAppend(t, again, 2, 1, "f1")
 			checkStream(t, again, 2, "f0", "f1")
@@ -650,7 +650,7 @@ func TestCutRefusesStreamsThatLostData(t *testing.T) {
 func TestCutKeepsAFileThatDoesNotHoldItsRootAsItIs(t *testing.T) {
 	type store struct {
 		fsys  *vfs.Mem
-		roots map[uint64]stream.StreamRoot
+		roots map[logentry.StreamID]stream.StreamRoot
 		lsn   logentry.LSN
 		path  string
 	}

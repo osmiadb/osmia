@@ -176,7 +176,9 @@ func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, 
 		if err := checkEventTenant(s, e.Values); err != nil {
 			return err
 		}
-		out.HasTenant, out.TenantTypeID, out.Tenant = EventTenant(s)
+		var typeID uint64
+		out.HasTenant, typeID, out.Tenant = EventTenant(s)
+		out.TenantTypeID = ids.TenantTypeID(typeID)
 		return nil
 	})
 }
@@ -201,7 +203,7 @@ func NewOutboxEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamE
 			return err
 		}
 		tid, _ := tn.Get()
-		out.HasTenant, out.TenantTypeID, out.Tenant = true, tn.TypeID(), tid
+		out.HasTenant, out.TenantTypeID, out.Tenant = true, ids.TenantTypeID(tn.TypeID()), tid
 		dst = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), tid)
 		return nil
 	})
@@ -489,7 +491,7 @@ func (r StreamRange) span(id ids.ObjectID) (lower, upper []byte, ok bool, err er
 		return nil, nil, false, nil
 	}
 	return r.bounded(whole, func(seq uint64, _ int64) ([]byte, error) {
-		return streamkey.StreamBySeqKey(id, r.Tenant, seq)
+		return streamkey.StreamBySeqKey(id, r.Tenant, ids.StreamSeq(seq))
 	})
 }
 
@@ -539,13 +541,13 @@ func ScanStream(tx EventReader, src catalog.ReadSource, acct *account.Statement,
 			if err != nil {
 				return err
 			}
-			pos = v.Pos
+			pos = uint64(v.Pos)
 		} else {
 			v, err := streamkey.DecodeStreamBySeqValue(value)
 			if err != nil {
 				return err
 			}
-			pos = v.Pos
+			pos = uint64(v.Pos)
 		}
 		data, err := tx.StreamEvent(key, pos)
 		if err != nil {
@@ -591,11 +593,11 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	if err != nil {
 		return nil, err
 	}
-	emitted, ok := timeval.TimestampFromMicros(e.EmittedAt)
+	emitted, ok := timeval.TimestampFromMicros(int64(e.EmittedAt))
 	if !ok {
 		return nil, fmt.Errorf("the event %d has the emitted_at %d, outside the range of TIMESTAMP", e.Seq, e.EmittedAt)
 	}
-	visible, ok := timeval.TimestampFromMicros(e.VisibleAt)
+	visible, ok := timeval.TimestampFromMicros(int64(e.VisibleAt))
 	if !ok {
 		return nil, fmt.Errorf("the event %d has the visible_at %d, outside the range of TIMESTAMP", e.Seq, e.VisibleAt)
 	}
@@ -603,7 +605,7 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	base := catalog.EventSystemColumnCount + len(extra)
 	values := make([]types.Value, base+len(cols))
 	values[catalog.EventIDColumn] = types.UUIDValue(uuid.UUID(e.EventID))
-	values[catalog.SeqColumn] = types.Uint64Value(e.Seq)
+	values[catalog.SeqColumn] = types.Uint64Value(uint64(e.Seq))
 	values[catalog.EmittedAtColumn] = types.TimestampValue(emitted)
 	values[catalog.VisibleAtColumn] = types.TimestampValue(visible)
 	values[catalog.OrderingKeyColumn] = optionalString(e.HasOrderingKey, e.OrderingKey.Raw())

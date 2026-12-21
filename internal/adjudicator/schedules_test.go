@@ -137,7 +137,7 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 	}
 	ticks := e.ticksOf(t, s)
 	now := schedMicros(3*time.Minute + 10*time.Second)
-	if len(ticks) != 1 || ticks[0].ScheduledAt != schedMicros(3*time.Minute) || ticks[0].Trigger != logentry.TickCron || ticks[0].EmittedAt != now || ticks[0].VisibleAt != now {
+	if len(ticks) != 1 || ticks[0].ScheduledAt != schedMicros(3*time.Minute) || ticks[0].Trigger != logentry.TickCron || ticks[0].EmittedAt != ids.EpochMicros(now) || ticks[0].VisibleAt != ids.EpochMicros(now) {
 		t.Fatalf("the ticks are %+v, want one cron tick scheduled at %d and emitted at %d", ticks, schedMicros(3*time.Minute), now)
 	}
 	st := e.firingOf(t, s)
@@ -183,7 +183,7 @@ func TestAFiringSkipsWhileItsTickIsNotSettled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ans := e.mustCommit(t, commitrequest.ConsumerSettle{Stream: s.Stream, Consumer: s.ID, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token.Raw(), Action: commitrequest.SettleAck, LatestMicros: latestMicros})
+	ans := e.mustCommit(t, commitrequest.ConsumerSettle{Stream: s.Stream, Consumer: s.ID, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(), Action: commitrequest.SettleAck, LatestMicros: latestMicros})
 	if !ans.TickLeft {
 		t.Fatalf("the ACK of a tick = %+v, want TickLeft", ans)
 	}

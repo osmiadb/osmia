@@ -60,7 +60,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var sid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
@@ -70,7 +70,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var sid ids.ObjectID
 		var at ids.EpochMicros
 		var tn keyspace.Tenant
@@ -83,7 +83,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var sid ids.ObjectID
 		var at ids.EpochMicros
 		var tn keyspace.Tenant
@@ -106,7 +106,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var sid ids.ObjectID
 		var at ids.EpochMicros
 		var tn keyspace.Tenant
@@ -129,7 +129,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var sid ids.ObjectID
 		var tn keyspace.Tenant
 		var err error
@@ -139,7 +139,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var sid ids.ObjectID
 		var at ids.EpochMicros
 		var tn keyspace.Tenant
@@ -152,7 +152,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var sid ids.ObjectID
 		var at ids.EpochMicros
 		var err error
@@ -162,7 +162,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq uint64
+		var seq ids.StreamSeq
 		var sid ids.ObjectID
 		var at ids.EpochMicros
 		var err error
@@ -172,7 +172,7 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var pos uint64
+		var pos ids.StreamPos
 		var sid ids.ObjectID
 		var owner streamkey.StreamOwner
 		var err error

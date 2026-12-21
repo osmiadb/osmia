@@ -70,7 +70,7 @@ var ScheduledSceneNames = []string{
 func (sc *Checker) CountScheduledScenes(env Env) error {
 	s := checkcore.Scenes{SceneTimeAtCommit: 0, SceneCancelAndVisibility: 0, SceneNamedEmitsOverlap: 0, SceneVisibleAtLimit: 0, SceneVisibleBeyondLimit: 0, SceneEventCheckRejected: 0, SceneCancelNamed: sc.namedCancels}
 	for _, ce := range sc.byID {
-		if ce.event.VisibleAt-ce.event.EmittedAt == workload.VisibleLimit.Microseconds() {
+		if int64(ce.event.VisibleAt-ce.event.EmittedAt) == workload.VisibleLimit.Microseconds() {
 			s[SceneVisibleAtLimit]++
 		}
 	}
@@ -124,7 +124,7 @@ func (sc *Checker) timesAtCommit(env Env, i int, lsn, lower logentry.LSN) (uint6
 			continue
 		}
 		k := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return ce.payload() == w.Payload })
-		if k >= 0 && w.Vis.Micros <= sc.appended[lsn][k].event.EmittedAt {
+		if k >= 0 && w.Vis.Micros <= int64(sc.appended[lsn][k].event.EmittedAt) {
 			n++
 		}
 	}

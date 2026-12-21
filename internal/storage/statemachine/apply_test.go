@@ -53,7 +53,7 @@ var history = []entry{
 func deleteEvents(stream logentry.StreamID, bounds ...uint64) logentry.Mutation {
 	d := logentry.StreamDelete{Stream: stream}
 	for i := 0; i < len(bounds); i += 2 {
-		d.Ranges = append(d.Ranges, logentry.StreamPosRange{Start: bounds[i], End: bounds[i+1]})
+		d.Ranges = append(d.Ranges, logentry.StreamPosRange{Start: logentry.StreamPos(bounds[i]), End: logentry.StreamPos(bounds[i+1])})
 	}
 	return d
 }
@@ -124,7 +124,7 @@ func (md *model) apply(t *testing.T, e entry) {
 					if md.deleted[id] == nil {
 						md.deleted[id] = map[uint64]bool{}
 					}
-					md.deleted[id][p] = true
+					md.deleted[id][uint64(p)] = true
 				}
 			}
 			changed[id] = true
@@ -166,7 +166,7 @@ func (md *model) check(t *testing.T, m *statemachine.Machine, lsn logentry.LSN) 
 		t.Errorf("after LSN %d, the applied record of the table / state layer names LSN %d", lsn, got)
 	}
 
-	if got, want := streams.Streams(), slices.Sorted(maps.Keys(md.streams)); !slices.Equal(got, want) {
+	if got, want := streams.Streams(), slices.Sorted(maps.Keys(md.streams)); !slices.EqualFunc(got, want, func(a logentry.StreamID, b uint64) bool { return uint64(a) == b }) {
 		t.Errorf("after LSN %d, the stream layer has the streams %v, want %v", lsn, got, want)
 	}
 	for _, id := range slices.Sorted(maps.Keys(md.streams)) {
@@ -177,7 +177,7 @@ func (md *model) check(t *testing.T, m *statemachine.Machine, lsn logentry.LSN) 
 			}
 		}
 		var got []string
-		if err := streams.Scan(id, func(pos uint64, ev []byte) error {
+		if err := streams.Scan(logentry.StreamID(id), func(pos logentry.StreamPos, ev []byte) error {
 			got = append(got, fmt.Sprint(pos), string(ev))
 			return nil
 		}); err != nil {

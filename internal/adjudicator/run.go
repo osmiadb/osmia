@@ -120,11 +120,11 @@ func positionRanges(positions []uint64) []logentry.StreamPosRange {
 	ps = slices.Compact(ps)
 	var out []logentry.StreamPosRange
 	for _, p := range ps {
-		if n := len(out); n > 0 && out[n-1].End == p {
+		if n := len(out); n > 0 && out[n-1].End == logentry.StreamPos(p) {
 			out[n-1].End++
 			continue
 		}
-		out = append(out, logentry.StreamPosRange{Start: p, End: p + 1})
+		out = append(out, logentry.StreamPosRange{Start: logentry.StreamPos(p), End: logentry.StreamPos(p + 1)})
 	}
 	return out
 }

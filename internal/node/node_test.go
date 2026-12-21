@@ -69,7 +69,7 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the CommitLog after close: %v", err)
 	}
-	l, err := cl.Shard(string(DefaultShardID))
+	l, err := cl.Shard(DefaultShardID)
 	if err != nil {
 		_ = cl.Close()
 		t.Fatalf("open shard %q on the CommitLog after close: %v", DefaultShardID, err)

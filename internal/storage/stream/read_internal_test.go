@@ -1,6 +1,8 @@
 package stream
 
 import (
+	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -52,5 +54,44 @@ func TestReadPositionHoldsNoLockDuringTheRead(t *testing.T) {
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestRecordEventClampsSliceBeforeChecksum(t *testing.T) {
+	buf := appendSegmentHeader(nil, segmentHeader{})
+	buf = appendRecord(buf, 0, []byte("alpha"))
+	buf = appendRecord(buf, 1, []byte("beta"))
+	mem := vfs.NewMem()
+	w, err := mem.Create("0.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rf, err := mem.Open("0.seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rf.Close() })
+	rr := newRecordReader(rf, "0.seg", int64(len(buf)))
+	rec, ok, err := rr.next()
+	if err != nil || !ok {
+		t.Fatalf("rr.next() = (%v, %v), want (true, nil)", ok, err)
+	}
+	wantCRC := slices.Clone(rec.raw[len(rec.raw)-4:])
+	ev := rec.event()
+	if cap(ev) != len(ev) {
+		t.Fatalf("cap(rec.event()) = %d, len = %d, want equal", cap(ev), len(ev))
+	}
+	_ = append(ev, []byte("ZZZZ")...)
+	if gotCRC := rec.raw[len(rec.raw)-4:]; !bytes.Equal(gotCRC, wantCRC) {
+		t.Fatalf("record CRC trailer after append = %x, want %x", gotCRC, wantCRC)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = rec.event() }); allocs != 0 {
+		t.Fatalf("rec.event() allocated %.2f times per run, want 0", allocs)
 	}
 }

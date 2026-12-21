@@ -68,7 +68,7 @@ const (
 // the table t0 without a tenant column and the table tn0 with one.
 func tenantRequests() []workload.TxOp {
 	in := func(tn string, steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
+		return workload.ExecuteTxOp(tn, steps...)
 	}
 	marker := func(m int64) history.Step { return workload.MarkerStep(m) }
 	markerIn := func(tn string, m int64) history.Step { return workload.MarkerStepIn(tn, m) }
@@ -83,23 +83,27 @@ func tenantRequests() []workload.TxOp {
 		return s
 	}
 	key := history.Step{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(0), history.Int64Value(10)}}
+	ddlOp := in("", history.Step{SQL: workload.CreateTenantType}, history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateTenantMarkerTable}, history.Step{SQL: workload.CreateData("t0", false)}, history.Step{SQL: workload.CreateData("tn0", false)})
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(markerTenantDDL), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		opTenantDDL:        {Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}, {SQL: workload.CreateData("tn0", false)}}, Key: workload.DDLMarkerKey(markerTenantDDL)},
+		opTenantDDL:        ddlOp,
 		opTenantSetupPlain: in("", insert("t0", row(1, markerTenantSetupPlain)), marker(markerTenantSetupPlain)),
 		opTenantSetupA:     in(tenantA, insert("tn0", row(1, markerTenantSetupA), row(2, markerTenantSetupA)), markerIn(tenantA, markerTenantSetupA)),
 		opTenantSetupB:     in(tenantB, insert("tn0", row(1, markerTenantSetupB), row(2, markerTenantSetupB)), markerIn(tenantB, markerTenantSetupB)),
 		opInsertInA:        in(tenantA, insert("tn0", row(3, markerInsertInA)), markerIn(tenantA, markerInsertInA)),
-		opQueryInA:         {Method: history.MethodQuery, Tenant: tenantA, Steps: []history.Step{workload.SelectAll("tn0")}},
+		opQueryInA:         workload.QueryStepOp(tenantA, workload.SelectAll("tn0")),
 		opUpdateInB:        in(tenantB, history.Step{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(5), history.StringValue(fmt.Sprintf("m%d", markerUpdateInB)), history.Int64Value(1)}}, markerIn(tenantB, markerUpdateInB)),
 		opDeleteInB:        in(tenantB, history.Step{SQL: "DELETE FROM tn0 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}}, markerIn(tenantB, markerDeleteInB)),
 		opTruncateInA:      in(tenantA, history.Step{SQL: "TRUNCATE TABLE tn0"}, insert("tn0", row(5, markerTruncateInA)), markerIn(tenantA, markerTruncateInA)),
 		opReadInB:          in(tenantB, key),
 		opTruncatePlain:    in("", history.Step{SQL: "TRUNCATE TABLE t0"}, marker(markerTruncatePlain)),
-		opQueryEveryTenant: {Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT " + workload.SelectAll("tn0").SQL}}},
+		opQueryEveryTenant: workload.QueryStepOp("", history.Step{SQL: "CROSS TENANT " + workload.SelectAll("tn0").SQL}),
 		opInsertInB:        in(tenantB, insert("tn0", row(6, markerInsertInB)), markerIn(tenantB, markerInsertInB)),
 		opTruncateForB:     in(tenantB, history.Step{SQL: "TRUNCATE TABLE tn0"}, markerIn(tenantB, markerTruncateForB)),
 		opPurgeA:           in(tenantA, history.Step{SQL: "PURGE TENANT"}, markerIn(tenantA, markerPurgeA)),
-		opQueryAfterPurge:  {Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT " + workload.SelectAll("tn0").SQL}}},
+		opQueryAfterPurge:  workload.QueryStepOp("", history.Step{SQL: "CROSS TENANT " + workload.SelectAll("tn0").SQL}),
 	}
 }
 
@@ -360,16 +364,20 @@ func TestCheckRemovedKeysReportsARowThatAPurgeLeaves(t *testing.T) {
 }
 
 func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
+	ddlOp := workload.ExecuteTxOp("", history.Step{SQL: workload.CreateTenantType}, history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateTenantMarkerTable}, history.Step{SQL: workload.CreateRuleTables[2]}, history.Step{SQL: workload.CreateRuleTables[6]})
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateRuleTables[2]}, {SQL: workload.CreateRuleTables[6]}}, Key: workload.DDLMarkerKey(1)},
-		{Method: history.MethodExecuteTx, Tenant: tenantA, Steps: []history.Step{
-			{SQL: "INSERT INTO " + workload.TbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{history.Int64Value(1), history.Int64Value(10), history.BoolValue(true), history.ArrayValue(history.Int64Value(1), history.Int64Value(2)), history.NullValue(), history.StringValue("a")}},
+		ddlOp,
+		workload.ExecuteTxOp(tenantA,
+			history.Step{SQL: "INSERT INTO " + workload.TbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{history.Int64Value(1), history.Int64Value(10), history.BoolValue(true), history.ArrayValue(history.Int64Value(1), history.Int64Value(2)), history.NullValue(), history.StringValue("a")}},
 			workload.MarkerStepIn(tenantA, 2),
-		}},
-		{Method: history.MethodExecuteTx, Tenant: tenantA, Steps: []history.Step{
-			{SQL: "PURGE TENANT"},
+		),
+		workload.ExecuteTxOp(tenantA,
+			history.Step{SQL: "PURGE TENANT"},
 			workload.MarkerStepIn(tenantA, 3),
-		}},
+		),
 	}
 	_, commits, layers := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK})
 	state := check.State{LSN: commits[len(commits)-1].LSN}
@@ -499,27 +507,44 @@ const (
 func tenantTypeRequests() []workload.TxOp {
 	w := func(m int64) history.Value { return history.StringValue(fmt.Sprintf("m%d", m)) }
 	in := func(tn string, m int64, steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: append(steps, workload.MarkerStepIn(tn, m))}
+		return workload.ExecuteTxOp(tn, append(steps, workload.MarkerStepIn(tn, m))...)
 	}
 	query := func(tn, sql string, params ...history.Value) workload.TxOp {
-		return workload.TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: sql, Params: params}}}
+		return workload.QueryStepOp(tn, history.Step{SQL: sql, Params: params})
 	}
 	refused := func(op workload.TxOp) workload.TxOp {
-		op.Refusal = true
+		op.Body = op.Match(workload.TxOpBodyCases[workload.TxOpBody]{
+			ExecuteTx: func(b workload.ExecuteTxBody) workload.TxOpBody {
+				b.Mode = workload.BatchRefusalProbe()
+				return b
+			},
+			ExecuteTxPageWalk: func(b workload.ExecuteTxPageWalkBody) workload.TxOpBody { return b },
+			Query: func(b workload.QueryBody) workload.TxOpBody {
+				b.Probe = opt.Some(history.RefusalQueryProbe())
+				return b
+			},
+			QueryPageWalk:       func(b workload.QueryPageWalkBody) workload.TxOpBody { return b },
+			Transaction:         func(b workload.TransactionBody) workload.TxOpBody { return b },
+			TransactionPageWalk: func(b workload.TransactionPageWalkBody) workload.TxOpBody { return b },
+		})
 		return op
 	}
 	ddl := slices.Concat(workload.TenantTypeCreateSteps(), []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}}, workload.KTCreateSteps())
-	between := workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{
-		{SQL: "UPDATE " + workload.KTGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{w(markerTTForcedBetween), history.Int64Value(workload.KTForcedKey)}},
+	ddlOp := workload.ExecuteTxOp("", ddl...)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(markerTTDDL), TTLSeconds: 0})
+	ddlOp.Body = exDDL
+	between := workload.ExecuteTxOp("",
+		history.Step{SQL: "UPDATE " + workload.KTGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{w(markerTTForcedBetween), history.Int64Value(workload.KTForcedKey)}},
 		workload.MarkerStep(markerTTForcedBetween),
-	}}
+	)
 	rest := []history.Step{
 		{SQL: "SELECT k, v, w FROM " + workload.KtShx + " WHERE k = 0"},
 		{SQL: "UPDATE " + workload.KTDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []history.Value{w(markerTTForced)}},
 		workload.MarkerStepIn(workload.KTForcedTenant, markerTTForced),
 	}
 	return []workload.TxOp{
-		opTTDDL: {Method: history.MethodExecuteTx, Steps: ddl, Key: workload.DDLMarkerKey(markerTTDDL)},
+		opTTDDL: ddlOp,
 		opTTShared: in("", markerTTShared,
 			history.Step{SQL: "INSERT INTO " + workload.KTSh + " (k, v, label, w) VALUES (0, 0, 'L0', $p1), (1, 10, 'L1', $p1)", Params: []history.Value{w(markerTTShared)}},
 			history.Step{SQL: "INSERT INTO " + workload.KtShx + " (k, v, w) VALUES (0, 0, $p1), (1, 0, $p1)", Params: []history.Value{w(markerTTShared)}},
@@ -549,9 +574,10 @@ func tenantTypeRequests() []workload.TxOp {
 		opTTDeleteParent:    in(ttAcct, markerTTDeleteParent, history.Step{SQL: "DELETE FROM " + workload.KTAcctP + " WHERE x = 0 AND y = 0"}),
 		opTTDeleteMemberParent: in(ttMember, markerTTDeleteMemberParent,
 			history.Step{SQL: "DELETE FROM " + workload.KTMemP + " WHERE k = 1"}),
-		opTTForced: {Method: history.MethodTransaction, Tenant: workload.KTForcedTenant, Forced: workload.ForcedGlobalBeforeRead,
-			Steps: []history.Step{{SQL: "SELECT d, k, n, w FROM " + workload.KTDev + " WHERE k = 1"}}, Between: &between,
-			Decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }},
+		opTTForced: workload.BetweenTxOp(workload.KTForcedTenant,
+			[]history.Step{{SQL: "SELECT d, k, n, w FROM " + workload.KTDev + " WHERE k = 1"}},
+			workload.NewBetweenForced(workload.ForcedGlobalBeforeRead, between),
+			func([]history.StepResult) ([]history.Step, bool) { return rest, false }),
 		opTTForcedRead:     query(workload.KTForcedTenant, "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM "+workload.KtShx+" AS s WHERE s.k = 0) AS v FROM "+workload.KTDev+" AS x WHERE x.k = 1"),
 		opTTPurgeAcct:      in(ttAcct, markerTTPurgeAcct, history.Step{SQL: "PURGE TENANT"}),
 		opTTCrossPlain:     query("", "CROSS TENANT SELECT g, k, n, w FROM "+workload.KTHten+" ORDER BY g, k"),

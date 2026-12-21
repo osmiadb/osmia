@@ -313,7 +313,7 @@ func TestCountTxScenesCountsBitmapScenes(t *testing.T) {
 	memProbe := func(w, life, invoked, ended int, outcome history.Outcome, reason, limit string) history.Op {
 		return history.Op{
 			Worker:     w,
-			Request:    &history.Request{Life: life, Body: history.QueryRequest{BitmapMemProbe: true, Step: history.Step{SQL: "SELECT w FROM bm WHERE cat = 0"}}},
+			Request:    &history.Request{Life: life, Body: history.QueryRequest{Probe: opt.Some(history.BitmapMemQueryProbe()), Step: history.Step{SQL: "SELECT w FROM bm WHERE cat = 0"}}},
 			Outcome:    outcome,
 			Reason:     reason,
 			ErrorLimit: limit,

@@ -496,23 +496,34 @@ func TestSerialStepProjectionRemapsAfterRemovedStepAndCommitPrelude(t *testing.T
 }
 
 func TestWithCutsNeverCutsInsideCommitStepsWithStepParams(t *testing.T) {
+	tx := workload.InteractiveTxOp("",
+		history.Step{SQL: "SELECT k FROM t WHERE k = 1"},
+		history.Step{SQL: "SELECT k FROM t WHERE k = 2"},
+		history.Step{SQL: "UPDATE t SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("a"), history.OmittedValue()}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}},
+	)
+	body, _ := tx.Transaction()
+	body.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: false})
+	tx.Body = body
 	load := workload.TxLoad{Workers: []workload.TxWorker{{
 		Entry: history.EntryGRPC,
-		Ops: []workload.TxOp{{
-			Method:      history.MethodTransaction,
-			CommitSteps: 2,
-			Steps: []history.Step{
-				{SQL: "SELECT k FROM t WHERE k = 1"},
-				{SQL: "SELECT k FROM t WHERE k = 2"},
-				{SQL: "UPDATE t SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("a"), history.OmittedValue()}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}},
-			},
-		}},
+		Ops:   []workload.TxOp{tx},
 	}}}
 	for seed := range uint64(64) {
 		ws := load.WithCuts(seed, workload.CutInRequest)
-		if cut := ws[0].Ops[0].Cut; cut != nil && cut.Step > 1 {
-			t.Fatalf("seed %d: cut.Step = %d enters commit suffix with step_params", seed, cut.Step)
+		got, _ := ws[0].Ops[0].Transaction()
+		cut, hasCut := got.Cut.Get()
+		if !hasCut {
+			continue
 		}
+		cut.Match(workload.TxStreamCutCases[struct{}]{
+			AfterCommit: func(workload.AfterCommitCut) struct{} { return struct{}{} },
+			AtStep: func(c workload.AtStepCut) struct{} {
+				if c.Step > 1 {
+					t.Fatalf("seed %d: cut.Step = %d enters commit suffix with step_params", seed, c.Step)
+				}
+				return struct{}{}
+			},
+		})
 	}
 }
 

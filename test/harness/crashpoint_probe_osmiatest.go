@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -105,8 +106,7 @@ type probeStats struct {
 // with a rewound clock (-5s behind maxLeaderTime), calls Lead, runs all five
 // post-recovery continuation probes, closes with a clean re-checkpoint, and
 // verifies AppliedLSN <= CommittedLSN across all shards.
-func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *vfs.Mem, lsns crashLSNs, liveLayers map[ids.ShardID]history.Model) ([]history.Violation, probeStats) {
-	var stats probeStats
+func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *vfs.Mem, lsns crashLSNs, liveLayers map[ids.ShardID]history.Model) (vs []history.Violation, stats probeStats) {
 	stats.runs = 1
 	probeDisk := baseDisk.Clone()
 
@@ -128,11 +128,18 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 		return err
 	}
 
+	exec := background.New(background.Options{Clock: clk, Stepped: true})
+	defer func() {
+		if cerr := exec.Close(); cerr != nil {
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close probe executor: %v", cerr)})...)
+		}
+	}()
 	n, err := node.Open(node.Options{
-		FS:    probeDisk,
-		Dir:   crashDataDir,
-		Clock: clk,
-		Stop:  stopFn,
+		FS:       probeDisk,
+		Dir:      crashDataDir,
+		Clock:    clk,
+		Executor: exec,
+		Stop:     stopFn,
 	})
 	if err != nil {
 		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Open failed after crash: %v", err)}), stats
@@ -164,8 +171,6 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Lead failed after crash: %v", err)}), stats
 	}
 
-	var vs []history.Violation
-
 	// Probe 1: Meta-ahead checkpoint -> CatalogSyncer.syncFromDiff convergence,
 	// dropped table/column/index/stream/consumer span absence, and post-restart
 	// query/insert health.
@@ -180,7 +185,7 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 	vs = append(vs, probeMonotonicityAndCounters(ctx, n, lead, sc, maxLT, liveLayers, metaDescs, metaNames)...)
 
 	// Probe 4: Scheduled event promotion & Consumer cold-start redelivery.
-	p4Vs, promoted, redelivered := probeScheduledAndConsumer(ctx, n, clk, maxLT, metaNames)
+	p4Vs, promoted, redelivered := probeScheduledAndConsumer(ctx, n, exec, clk, maxLT, metaNames)
 	vs = append(vs, p4Vs...)
 	if promoted {
 		stats.scheduledPromoted = 1
@@ -684,6 +689,7 @@ func preCrashStreamSeq(m history.Model, streamID uint64) uint64 {
 func probeScheduledAndConsumer(
 	ctx context.Context,
 	n *node.Node,
+	exec *background.Executor,
 	clk *probeClock,
 	maxLT time.Time,
 	metaNames map[string]catalog.ObjectID,
@@ -808,11 +814,12 @@ func probeScheduledAndConsumer(
 			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("AddCredits(%s) after restart failed: %v", workload.CwWorkName, cerr)})
 			return vs, promoted, false
 		}
-		//testcheck:allow bounded wait for consumer redelivery after AdvanceTransitions
-		waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
+		exec.RunUntilQuiet()
 		for range 4 {
-			d, nerr := w.Next(waitCtx)
+			if w.Queued() == 0 {
+				break
+			}
+			d, nerr := w.Next(ctx)
 			if nerr != nil {
 				break
 			}

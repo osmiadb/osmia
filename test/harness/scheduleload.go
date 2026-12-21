@@ -190,19 +190,19 @@ func scheduleReads() []workload.TxOp {
 }
 
 func scheduleStatsOp() workload.TxOp {
-	return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: workload.ScheduleStatsSQL}}}
+	return workload.QueryStepOp("", history.Step{SQL: workload.ScheduleStatsSQL})
 }
 
 func scheduleDefsOp() workload.TxOp {
-	return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT schedule_name, cron, time_zone FROM system.schedules ORDER BY schedule_name"}}}
+	return workload.QueryStepOp("", history.Step{SQL: "SELECT schedule_name, cron, time_zone FROM system.schedules ORDER BY schedule_name"})
 }
 
 func unsettledTicksOp(name string) workload.TxOp {
-	return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: workload.UnsettledTicksSQL(name)}}}
+	return workload.QueryStepOp("", history.Step{SQL: workload.UnsettledTicksSQL(name)})
 }
 
 func deadTicksOp(name string) workload.TxOp {
-	return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT _event_id, _scheduled_at, _trigger FROM dead_letters(" + name + ")"}}}
+	return workload.QueryStepOp("", history.Step{SQL: "SELECT _event_id, _scheduled_at, _trigger FROM dead_letters(" + name + ")"})
 }
 
 // scheduleStat is the state of the firing of a Schedule, as
@@ -272,7 +272,7 @@ func (d *scheduleDrive) run(ctx context.Context, srv scriptServer) (err error) {
 // send sends op as the worker of the drive, and returns its outcome, the
 // reason of its error, and its answer.
 func (d *scheduleDrive) send(ctx context.Context, op workload.TxOp) (history.Outcome, string, *history.Response, error) {
-	return d.client.sendOp(ctx, 0, d.s.worker, op, d.s.rec)
+	return d.client.sendOp(ctx, 0, d.s.worker, op, "", d.s.rec)
 }
 
 // sendAll sends ops one after the other.
@@ -390,7 +390,7 @@ func (d *scheduleDrive) control(ctx context.Context, action, name string) error 
 // globalMarkerOp returns a batch without a tenant that inserts its marker
 // into a global table.
 func (d *scheduleDrive) globalMarkerOp() workload.TxOp {
-	return workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked(nil)}
+	return workload.ExecuteTxOp("", d.p.Marked(nil)...)
 }
 
 // triggerStep returns TRIGGER SCHEDULE name, with AT at when at is not
@@ -407,7 +407,9 @@ func triggerStep(name string, at time.Time) history.Step {
 // table.
 func (d *scheduleDrive) triggerOp(name string, at time.Time) workload.TxOp {
 	op := d.p.EventsOf("", workload.GqueueName, workload.CwJobType, 1, 8, "")
-	op.Steps = append([]history.Step{triggerStep(name, at)}, op.Steps...)
+	ex, _ := op.ExecuteTx()
+	ex.Steps = append([]history.Step{triggerStep(name, at)}, ex.Steps...)
+	op.Body = ex
 	return op
 }
 
@@ -509,7 +511,7 @@ func (d *scheduleDrive) prologue(ctx context.Context) error {
 		return err
 	}
 	// A REDRIVE and a manual tick wait while the next time fires.
-	if err := d.sendAll(ctx, workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})}, d.triggerOp(schedRun, time.Time{})); err != nil {
+	if err := d.sendAll(ctx, workload.ExecuteTxOp("", d.p.Marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})...), d.triggerOp(schedRun, time.Time{})); err != nil {
 		return err
 	}
 	if _, err := d.take(ctx, schedRun, 1, settleWith(history.SettleAck)); err != nil {
@@ -571,7 +573,7 @@ func (d *scheduleDrive) bufferFull(ctx context.Context) error {
 		for k := range steps {
 			steps[k] = triggerStep(schedFull, time.Time{})
 		}
-		if err := d.sendAll(ctx, workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked(steps)}); err != nil {
+		if err := d.sendAll(ctx, workload.ExecuteTxOp("", d.p.Marked(steps)...)); err != nil {
 			return err
 		}
 	}
@@ -704,8 +706,11 @@ func (d *scheduleDrive) step(ctx context.Context) error {
 		}
 		return d.sendAll(ctx, d.triggerOp(name, at))
 	case k < 35:
-		op := d.triggerOp(name, time.Time{})
-		op.Method, op.Rollback = history.MethodTransaction, d.rng.IntN(3) == 0
+		base := d.triggerOp(name, time.Time{})
+		op := workload.InteractiveTxOp(base.Tenant, base.Steps()...)
+		tx, _ := op.Transaction()
+		tx.Rollback = d.rng.IntN(3) == 0
+		op.Body = tx
 		return d.sendAll(ctx, op)
 	case k < 60:
 		_, err := d.take(ctx, name, 1+d.rng.IntN(2), d.randomSettle)
@@ -719,9 +724,9 @@ func (d *scheduleDrive) step(ctx context.Context) error {
 	case k < 75:
 		return d.sendAll(ctx, d.p.DDLOp([]history.Step{{SQL: "ALTER SCHEDULE " + schedAlt + " SET (" + scheduleAltRules[d.rng.IntN(len(scheduleAltRules))] + ")"}}))
 	case k < 80:
-		return d.sendAll(ctx, workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})})
+		return d.sendAll(ctx, workload.ExecuteTxOp("", d.p.Marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})...))
 	case k < 83:
-		return d.sendAll(ctx, workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked([]history.Step{{SQL: "DELETE FROM dead_letters(" + schedRun + ")"}})})
+		return d.sendAll(ctx, workload.ExecuteTxOp("", d.p.Marked([]history.Step{{SQL: "DELETE FROM dead_letters(" + schedRun + ")"}})...))
 	default:
 		return d.sendAll(ctx, []workload.TxOp{scheduleStatsOp(), scheduleDefsOp(), unsettledTicksOp(name), deadTicksOp(name)}[d.rng.IntN(4)])
 	}

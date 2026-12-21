@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"slices"
 	"testing"
 
@@ -64,17 +65,17 @@ func queryRequests() []workload.TxOp {
 		return out
 	}
 	query := func(sql string, params ...history.Value) workload.TxOp {
-		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{step(sql, params...)}}
+		return workload.QueryStepOp("", step(sql, params...))
 	}
 	batch := func(steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps}
+		return workload.ExecuteTxOp("", steps...)
 	}
+	ddlOp := batch(step(workload.CreateMarkerTable), step(workload.CreateData("t0", false)), step(workload.CreateData("t1", false)))
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(10), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		qDDL: {
-			Method: history.MethodExecuteTx,
-			Steps:  []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateData("t0", false)}, {SQL: workload.CreateData("t1", false)}},
-			Key:    workload.DDLMarkerKey(10),
-		},
+		qDDL: ddlOp,
 		qSetup: batch(
 			insert("t0", row(1, "a", history.NullValue(), 100), row(2, "b", history.BoolValue(true), 100), row(3, "c", history.BoolValue(false), 90)),
 			insert("t1", row(1, "x", history.BoolValue(true), 100), row(2, "y", history.NullValue(), 120), row(4, "z", history.BoolValue(false), 100)),
@@ -82,21 +83,21 @@ func queryRequests() []workload.TxOp {
 		qPaired: query("SELECT x.k AS xk, x.n, (SELECT y.k FROM t1 AS y WHERE y.k = x.k) AS yk, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x "+
 			"WHERE x.k >= $p1 AND x.k < $p2 AND EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k)", ints(1, 10)...),
 		qMissing: query("SELECT x.k, x.w, (SELECT y.w FROM t1 AS y WHERE y.k = x.k AND y.b IS NOT NULL) AS yw, (SELECT y.b FROM t1 AS y WHERE y.k = x.k AND y.b IS NOT NULL) AS b FROM t0 AS x"),
-		qReads: {Method: history.MethodExecuteTx, Steps: []history.Step{
-			qReadExists: step("SELECT x.k, x.n FROM t0 AS x WHERE EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k AND y.n >= x.n)"),
-			qReadIn:     step("SELECT x.k, x.b FROM t0 AS x WHERE x.b IN (SELECT y.b FROM t1 AS y)"),
-			qReadScalar: step("SELECT x.k, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x"),
-			qReadWith:   step("WITH c AS (SELECT x.k, x.n, x.b FROM t0 AS x WHERE x.n >= $p1) SELECT c.k, c.n, (SELECT y.w FROM t1 AS y WHERE y.k = c.k) AS w FROM c WHERE c.k IN (SELECT y.k FROM t1 AS y)", history.Int64Value(100)),
-			qReadUnion:  step("SELECT x.b FROM t0 AS x UNION SELECT x.b FROM t1 AS x UNION ALL SELECT x.b FROM t0 AS x WHERE x.k = $p1", history.Int64Value(1)),
-			qReadOther:  step("SELECT x.k, (SELECT y.k FROM t1 AS y WHERE y.k = $p1) AS yk, x.n - (SELECT y.n FROM t1 AS y WHERE y.k = $p2) FROM t0 AS x WHERE x.k IN ($p3, $p4)", ints(4, 4, 1, 3)...),
-			qReadLimit:  step("SELECT x.k, x.n FROM t0 AS x LIMIT $p1", history.Int64Value(2)),
-			qReadGroup: step("SELECT x.n > 95 AS high, count(*), sum(x.n), min(x.n), max(x.n), avg(x.n) FROM t0 AS x WHERE x.k IN (SELECT y.k FROM t1 AS y WHERE y.n >= $p1) OR x.k = 3 GROUP BY x.n > 95 HAVING min(x.n) < $p2",
+		qReads: batch(
+			step("SELECT x.k, x.n FROM t0 AS x WHERE EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k AND y.n >= x.n)"),
+			step("SELECT x.k, x.b FROM t0 AS x WHERE x.b IN (SELECT y.b FROM t1 AS y)"),
+			step("SELECT x.k, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x"),
+			step("WITH c AS (SELECT x.k, x.n, x.b FROM t0 AS x WHERE x.n >= $p1) SELECT c.k, c.n, (SELECT y.w FROM t1 AS y WHERE y.k = c.k) AS w FROM c WHERE c.k IN (SELECT y.k FROM t1 AS y)", history.Int64Value(100)),
+			step("SELECT x.b FROM t0 AS x UNION SELECT x.b FROM t1 AS x UNION ALL SELECT x.b FROM t0 AS x WHERE x.k = $p1", history.Int64Value(1)),
+			step("SELECT x.k, (SELECT y.k FROM t1 AS y WHERE y.k = $p1) AS yk, x.n - (SELECT y.n FROM t1 AS y WHERE y.k = $p2) FROM t0 AS x WHERE x.k IN ($p3, $p4)", ints(4, 4, 1, 3)...),
+			step("SELECT x.k, x.n FROM t0 AS x LIMIT $p1", history.Int64Value(2)),
+			step("SELECT x.n > 95 AS high, count(*), sum(x.n), min(x.n), max(x.n), avg(x.n) FROM t0 AS x WHERE x.k IN (SELECT y.k FROM t1 AS y WHERE y.n >= $p1) OR x.k = 3 GROUP BY x.n > 95 HAVING min(x.n) < $p2",
 				history.Int64Value(100), history.Int64Value(95)),
-			qReadAggregates: step("SELECT count(*), count((SELECT y.k FROM t1 AS y WHERE y.k = x.k)), count(DISTINCT x.b), sum(x.n + (SELECT y.n FROM t1 AS y WHERE y.k = x.k)) FROM t0 AS x"),
-			qReadEmptyGroup: step("SELECT count(*), sum(x.n), avg(x.n) FROM t0 AS x WHERE x.k > $p1", history.Int64Value(10)),
-			qReadDistinct:   step("SELECT DISTINCT x.n FROM t0 AS x"),
-			qReadMaxOf:      step("SELECT x.k, (SELECT max(y.n) FROM t1 AS y WHERE y.k >= x.k) AS m FROM t0 AS x"),
-		}},
+			step("SELECT count(*), count((SELECT y.k FROM t1 AS y WHERE y.k = x.k)), count(DISTINCT x.b), sum(x.n + (SELECT y.n FROM t1 AS y WHERE y.k = x.k)) FROM t0 AS x"),
+			step("SELECT count(*), sum(x.n), avg(x.n) FROM t0 AS x WHERE x.k > $p1", history.Int64Value(10)),
+			step("SELECT DISTINCT x.n FROM t0 AS x"),
+			step("SELECT x.k, (SELECT max(y.n) FROM t1 AS y WHERE y.k >= x.k) AS m FROM t0 AS x"),
+		),
 		qLimit: query("SELECT x.k, x.n FROM t0 AS x LIMIT $p1", history.Int64Value(2)),
 		qOrder: query("SELECT x.k AS xk, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x ORDER BY xk DESC LIMIT $p1", history.Int64Value(2)),
 		qReadWrite: batch(
@@ -106,12 +107,12 @@ func queryRequests() []workload.TxOp {
 		qInsertSelect: batch(
 			step("INSERT INTO t1 (k, w, b, n) SELECT $p1 + x.k, $p2, x.b, x.n FROM t0 AS x WHERE x.k >= $p3 AND x.k < $p4 RETURNING *", history.Int64Value(10), history.StringValue("m3"), history.Int64Value(1), history.Int64Value(3)),
 			workload.MarkerStep(3)),
-		qTransaction: {Method: history.MethodTransaction, Steps: []history.Step{
+		qTransaction: workload.InteractiveTxOp("",
 			step("SELECT x.*, (SELECT y.w FROM t1 AS y WHERE y.k = x.k) AS yw FROM t0 AS x WHERE x.k = $p1", history.Int64Value(1)),
 			step("UPDATE t0 SET n = coalesce((SELECT y.n FROM t1 AS y WHERE y.k = $p1), n), w = $p2 WHERE k = $p3 RETURNING *", history.Int64Value(12), history.StringValue("m4"), history.Int64Value(3)),
 			step("DELETE FROM t1 WHERE k IN (SELECT y.k FROM t0 AS y WHERE y.k >= $p1 AND y.k < $p2 AND y.b IS NULL) RETURNING *", ints(1, 3)...),
 			workload.MarkerStep(4),
-		}},
+		),
 		qAfter: query("SELECT x.*, (SELECT y.w FROM t1 AS y WHERE y.k = x.k) AS yw, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x"),
 	}
 }
@@ -371,38 +372,30 @@ func TestCheckTransactionsReportsAnUpdateWhoseSubqueryFindsOtherRows(t *testing.
 func tenantQueryRequests() []workload.TxOp {
 	step := func(sql string) history.Step { return history.Step{SQL: sql} }
 	query := func(sql string) workload.TxOp {
-		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{step(sql)}}
+		return workload.QueryStepOp("", step(sql))
 	}
+	ddlOp := workload.ExecuteTxOp("",
+		step(workload.CreateTenantType),
+		step(workload.CreateMarkerTable),
+		step(workload.CreateTenantMarkerTable),
+		step(workload.CreateData("tn1", false)),
+		step("CREATE TABLE tn0 (g h_tenant, k INT64, p INT64, PRIMARY KEY (k), LINK pl (p) TO tn1 ENFORCED, INDEX (p)) TENANT KEY (g)"),
+	)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		{
-			Method: history.MethodExecuteTx,
-			Steps: []history.Step{
-				step(workload.CreateTenantType),
-				step(workload.CreateMarkerTable),
-				step(workload.CreateTenantMarkerTable),
-				step(workload.CreateData("tn1", false)),
-				step("CREATE TABLE tn0 (g h_tenant, k INT64, p INT64, PRIMARY KEY (k), LINK pl (p) TO tn1 ENFORCED, INDEX (p)) TENANT KEY (g)"),
-			},
-			Key: workload.DDLMarkerKey(1),
-		},
-		{
-			Method: history.MethodExecuteTx,
-			Tenant: "ta",
-			Steps: []history.Step{
-				step("INSERT INTO tn1 (k, w, b, n) VALUES (1, 'x', NULL, 3)"),
-				step("INSERT INTO tn0 (k, p) VALUES (1, 1)"),
-				workload.MarkerStepIn("ta", 2),
-			},
-		},
-		{
-			Method: history.MethodExecuteTx,
-			Tenant: "tb",
-			Steps: []history.Step{
-				step("INSERT INTO tn1 (k, w, b, n) VALUES (1, 'y', NULL, 4)"),
-				step("INSERT INTO tn0 (k, p) VALUES (1, 1)"),
-				workload.MarkerStepIn("tb", 3),
-			},
-		},
+		ddlOp,
+		workload.ExecuteTxOp("ta",
+			step("INSERT INTO tn1 (k, w, b, n) VALUES (1, 'x', NULL, 3)"),
+			step("INSERT INTO tn0 (k, p) VALUES (1, 1)"),
+			workload.MarkerStepIn("ta", 2),
+		),
+		workload.ExecuteTxOp("tb",
+			step("INSERT INTO tn1 (k, w, b, n) VALUES (1, 'y', NULL, 4)"),
+			step("INSERT INTO tn0 (k, p) VALUES (1, 1)"),
+			workload.MarkerStepIn("tb", 3),
+		),
 		query("CROSS TENANT SELECT x.g, x.k AS xk, x.pl.n AS yn FROM tn0 AS x"),
 		query("CROSS TENANT SELECT x.g, x.k FROM tn0 AS x WHERE EXISTS (SELECT 1 FROM tn1 AS y WHERE y.g = x.g AND y.k = x.k AND y.n = 3)"),
 		query("CROSS TENANT SELECT x.k FROM tn0 AS x UNION SELECT y.k FROM tn1 AS y"),

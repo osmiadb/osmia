@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -26,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
@@ -567,8 +567,8 @@ func (cw *consumerWorker) end(ctx context.Context) error {
 // wake sends a Query, whose snapshot makes the server run the changes of its
 // Consumers that the time made due.
 func (cw *consumerWorker) wake(ctx context.Context) error {
-	op := workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT SELECT _seq FROM " + workload.CwOutStream + " WHERE _seq < 1"}}}
-	_, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
+	op := workload.QueryStepOp("", history.Step{SQL: "CROSS TENANT SELECT _seq FROM " + workload.CwOutStream + " WHERE _seq < 1"})
+	_, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec)
 	return err
 }
 
@@ -922,19 +922,22 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 // after the effect of an ACK.
 func (cw *consumerWorker) settleCommit(ctx context.Context, msg *osmiav1.DeliveredMessage, action string) error {
 	op := cw.settleOp(msg, action, history.MethodTransaction, false)
-	op.CommitSteps = 2
+	tx, _ := op.Transaction()
+	tx.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: false})
+	op.Body = tx
 	return cw.sendSettleOp(ctx, msg, action, op)
 }
 
 // sendSettleOp sends op, which settles the delivery msg with the action
 // action, and counts its ACK or its TERM when it commits.
 func (cw *consumerWorker) sendSettleOp(ctx context.Context, msg *osmiav1.DeliveredMessage, action string, op workload.TxOp) error {
-	o, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
+	o, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec)
 	if err != nil {
 		return err
 	}
+	tx, isTx := op.Transaction()
 	switch {
-	case o != history.OK || op.Rollback:
+	case o != history.OK || isTx && tx.Rollback:
 	case action == history.SettleAck:
 		cw.acked[ackKey(msg.GetReceipt())]++
 	case action == history.SettleTerm:
@@ -1014,131 +1017,18 @@ func (cw *consumerWorker) settleOp(msg *osmiav1.DeliveredMessage, action, method
 		}
 	}
 	steps = append(steps, workload.MarkerStepIn(tn, m))
-	return workload.TxOp{Method: method, Tenant: tn, Steps: steps, Settlements: settlements, Rollback: rollback}
-}
-
-// The probe of the REDRIVE near the limit of the writes of a transaction.
-// One run on a server in redriveProbeOneIn sends it: the probe takes a few
-// seconds of a server with the race detector. consumerProbeWorker is the
-// worker of the Consumers that sends it, and
-// redriveProbeEvents the fewest events in the DLQ of the tenant with which
-// it sends it, after redriveProbeTerms TERMs of events of the tenant, and
-// after at most redriveProbeLooks reads of the DLQ. The REDRIVE counts about
-// 2 KiB in the writes of its transaction at its first event, more than
-// redriveProbeRoom, the room that the writes before the REDRIVE leave under
-// the limit. A row of cwPadTable with a value of about 1 MiB writes its
-// value, padRowBytes, and the bytes of the tenant ID. The rows have at most padRowMax bytes each,
-// under the limit of a row, and a statement inserts or deletes
-// padRowsPerInsert rows, under the limit of the working memory of a
-// statement. The REDRIVEs after the probe move redriveProbeLimit events
-// each, at most redriveProbeDrains times.
-const (
-	redriveProbeOneIn   = 8
-	consumerProbeWorker = 2
-	redriveProbeEvents  = 2
-	redriveProbeTerms   = 2
-	redriveProbeLooks   = 8
-	txWritesMax         = 64 << 20
-	redriveProbeRoom    = 1 << 10
-	padRowBytes         = 17
-	padRowMax           = 1000 << 10
-	padRowsPerInsert    = 4
-	padBuiltRows        = 2
-	padRepeat           = 16
-	redriveProbeLimit   = 2
-	redriveProbeDrains  = 24
-)
-
-// probeRedrive sends the probe of the REDRIVE near the limit of the writes
-// of a transaction, and the REDRIVEs with a LIMIT after it, when the worker
-// sends the probe, did not send it yet, and TERMed enough events of a tenant
-// whose DLQ in c_fan holds enough events.
-func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
-	if !cw.probe || cw.probed || cw.probeLooks == redriveProbeLooks {
-		return nil
+	if method == history.MethodTransaction {
+		op := workload.InteractiveTxOp(tn, steps...)
+		tx, _ := op.Transaction()
+		tx.Settlements, tx.Rollback = settlements, rollback
+		op.Body = tx
+		return op
 	}
-	tn := ""
-	for _, t := range slices.Sorted(maps.Keys(cw.termed)) {
-		if t != "" && cw.termed[t] >= redriveProbeTerms {
-			tn = t
-			break
-		}
-	}
-	if tn == "" {
-		return nil
-	}
-	cw.probeLooks++
-	look := workload.TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "SELECT count(*) AS n FROM dead_letters(" + workload.CwFanName + ")"}}}
-	o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, look, cw.rec)
-	if err != nil || o != history.OK || len(res.Results) != 1 || len(res.Results[0].Rows) != 1 || res.Results[0].Rows[0][0].Int64 == nil {
-		return err
-	}
-	if *res.Results[0].Rows[0][0].Int64 < redriveProbeEvents {
-		cw.termed[tn] = 0
-		return nil
-	}
-	cw.probed = true
-	if _, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, cw.redriveProbeOp(tn), cw.rec); err != nil {
-		return err
-	}
-	for range redriveProbeDrains {
-		cw.markers++
-		drain := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{
-			{SQL: fmt.Sprintf("REDRIVE FROM dead_letters(%s) LIMIT %d", workload.CwFanName, redriveProbeLimit)}, workload.MarkerStepIn(tn, cw.markers),
-		}}
-		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, drain, cw.rec)
-		if err != nil {
-			return err
-		}
-		if o == history.OK && len(res.Results) > 0 && res.Results[0].ChangedCount == 0 {
-			return nil
-		}
-	}
-	return nil
-}
-
-// redriveProbeOp returns the batch of the tenant tn of the probe of the
-// REDRIVE near the limit of the writes of a transaction: the inserts of
-// rows into cwPadTable whose writes leave redriveProbeRoom bytes under the
-// limit, the REDRIVE of c_fan, the deletes of the rows, and the marker. The
-// first padBuiltRows rows get their values from an UPDATE that repeats a
-// value padRepeat times, so that the request stays under the limit of a
-// request, whose statements and parameters take more bytes than the rows
-// add to the values.
-func (cw *consumerWorker) redriveProbeOp(tn string) workload.TxOp {
-	perRow := padRowBytes + len(tn)
-	total := txWritesMax - redriveProbeRoom
-	rows := (total + padRowMax - 1) / padRowMax
-	values := make([]int, rows)
-	for j := range values {
-		values[j] = total/rows - perRow
-	}
-	for j := range padBuiltRows {
-		extra := values[j] % padRepeat
-		values[j] -= extra
-		values[rows-1] += extra
-	}
-	values[rows-1] += total - rows*(total/rows)
-	var steps, built, deletes []history.Step
-	for i := 0; i < rows; i += padRowsPerInsert {
-		var tuples []string
-		var params []history.Value
-		for j := i; j < min(rows, i+padRowsPerInsert); j++ {
-			n := values[j]
-			if j < padBuiltRows {
-				n /= padRepeat
-				built = append(built, history.Step{SQL: "UPDATE " + workload.CwPadTable + " SET v = v" + strings.Repeat(" || v", padRepeat-1) + " WHERE id = $p1", Params: []history.Value{history.Int64Value(int64(j))}})
-			}
-			tuples = append(tuples, "("+workload.ParamMarks(len(params), 2)+")")
-			params = append(params, history.Int64Value(int64(j)), history.BytesValue(make([]byte, n)))
-		}
-		steps = append(steps, history.Step{SQL: "INSERT INTO " + workload.CwPadTable + " (id, v) VALUES " + strings.Join(tuples, ", "), Params: params})
-		deletes = append(deletes, history.Step{SQL: "DELETE FROM " + workload.CwPadTable + " WHERE id >= $p1 AND id < $p2", Params: []history.Value{history.Int64Value(int64(i)), history.Int64Value(int64(i + padRowsPerInsert))}})
-	}
-	cw.markers++
-	steps = append(append(steps, built...), history.Step{SQL: "REDRIVE FROM dead_letters(" + workload.CwFanName + ")"})
-	steps = append(append(steps, deletes...), workload.MarkerStepIn(tn, cw.markers))
-	return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps, RedriveProbe: true}
+	op := workload.ExecuteTxOp(tn, steps...)
+	ex, _ := op.ExecuteTx()
+	ex.Settlements = settlements
+	op.Body = ex
+	return op
 }
 
 // The steps of the probes of the limits, which name their scenes.
@@ -1273,8 +1163,8 @@ func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 // batch did not succeed.
 func (cw *consumerWorker) probeStep(ctx context.Context, step, tn string, st history.Step) (bool, error) {
 	cw.markers++
-	op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{st, workload.MarkerStepIn(tn, cw.markers)}}
-	end, _, err := cw.client.sendOpEnd(ctx, cw.life, cw.w, op, cw.rec)
+	op := workload.ExecuteTxOp(tn, st, workload.MarkerStepIn(tn, cw.markers))
+	end, _, err := cw.client.sendOpEnd(ctx, cw.life, cw.w, op, "", cw.rec)
 	if err != nil {
 		return false, err
 	}
@@ -1369,8 +1259,8 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 	} {
 		cw.markers++
 		st := history.Step{SQL: "EMIT INTO " + workload.CapStream + " (type, payload) VALUES ($p1, $p2)" + vis.clause + " RETURNING _receipt", Params: []history.Value{history.StringValue("cw.cap"), history.BytesValue([]byte(workload.EventTag(cw.markers, 0))), vis.param}}
-		op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{st, workload.MarkerStepIn(tn, cw.markers)}}
-		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
+		op := workload.ExecuteTxOp(tn, st, workload.MarkerStepIn(tn, cw.markers))
+		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec)
 		if err != nil || o != history.OK {
 			return false, err
 		}

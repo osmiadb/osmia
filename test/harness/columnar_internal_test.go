@@ -46,7 +46,7 @@ func clScript(then func(p *workload.Planner, rng *rand.Rand, lo int64) []workloa
 		settle := clSettle(lo)
 		settle.AwaitParts = 1
 		ops := []workload.TxOp{
-			{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{p.CLRows(rng, lo)})},
+			workload.ExecuteTxOp("", p.Marked([]history.Step{p.CLRows(rng, lo)})...),
 			settle,
 		}
 		if then != nil {
@@ -59,16 +59,18 @@ func clScript(then func(p *workload.Planner, rng *rand.Rand, lo int64) []workloa
 // clSettle returns a Query of clGlob after the time that the steps of the
 // projection take to seal its rows, which have the IDs from lo on.
 func clSettle(lo int64) workload.TxOp {
-	return workload.TxOp{Method: history.MethodQuery, Wait: workload.CLStepWait, Steps: []history.Step{{SQL: "SELECT count(*) AS c FROM " + workload.CLGlob + " AS e WHERE e.id >= $p1", Params: []history.Value{history.Int64Value(lo)}}}}
+	op := workload.QueryStepOp("", history.Step{SQL: "SELECT count(*) AS c FROM " + workload.CLGlob + " AS e WHERE e.id >= $p1", Params: []history.Value{history.Int64Value(lo)}})
+	op.Wait = workload.CLStepWait
+	return op
 }
 
 // clMarkQuarter returns a batch that changes a quarter of the rows of
 // clGlob, from the ID lo on, and a Query after the time of a rewrite.
 func clMarkQuarter(p *workload.Planner, _ *rand.Rand, lo int64) []workload.TxOp {
 	return []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{
+		workload.ExecuteTxOp("", p.Marked([]history.Step{{
 			SQL: "UPDATE " + workload.CLGlob + " SET n = n + 1, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []history.Value{p.Writer(), history.Int64Value(lo), history.Int64Value(lo + workload.CLRows/4)},
-		}})},
+		}})...),
 		clSettle(lo),
 	}
 }
@@ -184,10 +186,12 @@ func TestColumnarScriptReachesEachScene(t *testing.T) {
 	script := clScript(func(p *workload.Planner, rng *rand.Rand, lo int64) []workload.TxOp {
 		dev := workload.CLDevTenant()
 		_, _, bulk := p.CLBulk(rng, dev, workload.AnEv("h_dev"), workload.CLRows)
+		trunc := workload.ExecuteTxOp(dev, p.MarkedIn(dev, []history.Step{{SQL: "TRUNCATE TABLE " + workload.AnEv("h_dev")}})...)
+		trunc.Wait = workload.CLStepWait
 		return []workload.TxOp{
 			bulk,
 			p.CLOpenView(rng, lo),
-			{Method: history.MethodExecuteTx, Tenant: dev, Wait: workload.CLStepWait, Steps: p.MarkedIn(dev, []history.Step{{SQL: "TRUNCATE TABLE " + workload.AnEv("h_dev")}})},
+			trunc,
 			clSettle(lo),
 		}
 	})
@@ -223,7 +227,9 @@ const clRowGroupMax = 4500
 func clRowGroupBulk(p *workload.Planner, rng *rand.Rand, parts int) []workload.TxOp {
 	half := func() int { return colpart.RowGroupRows/2 + 1 + rng.IntN(clRowGroupMax-colpart.RowGroupRows/2) }
 	_, _, op := p.CLBulk(rng, "", workload.AnGlob, half(), half())
-	return []workload.TxOp{op, {Method: history.MethodQuery, AwaitParts: parts, Steps: []history.Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, min(e.at) AS lo, approx_count_distinct(e.s) AS d, approx_percentile(e.f, 0.5) AS q FROM " + workload.AnGlob + " AS e"}}}}
+	q := workload.QueryStepOp("", history.Step{SQL: "SELECT count(*) AS c, sum(e.n) AS s, min(e.at) AS lo, approx_count_distinct(e.s) AS d, approx_percentile(e.f, 0.5) AS q FROM " + workload.AnGlob + " AS e"})
+	q.AwaitParts = parts
+	return []workload.TxOp{op, q}
 }
 
 // clServerRun runs the setup of the load of the first fixed seed and the
@@ -514,18 +520,16 @@ func TestColumnarStateCheckPassesALateInsert(t *testing.T) {
 		w := p.Writer()
 		p.Markers++
 		m := p.Markers
-		bulk := workload.TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{p.CLRows(rng, late+1)})}
+		bulk := workload.ExecuteTxOp("", p.Marked([]history.Step{p.CLRows(rng, late+1)})...)
 		settle := clSettle(late + 1)
 		settle.AwaitParts = 2
-		return []workload.TxOp{{
-			Method:      history.MethodTransaction,
-			Steps:       []history.Step{{SQL: "INSERT INTO " + workload.CLGlob + " (id, n, s, w) VALUES ($p1, 1, 'a', $p2)", Params: []history.Value{history.Int64Value(late), w}}},
-			Between:     &bulk,
-			BetweenMore: []workload.TxOp{settle},
-			Decide: func([]history.StepResult) ([]history.Step, bool) {
+		return []workload.TxOp{workload.BetweenTxOp("",
+			[]history.Step{{SQL: "INSERT INTO " + workload.CLGlob + " (id, n, s, w) VALUES ($p1, 1, 'a', $p2)", Params: []history.Value{history.Int64Value(late), w}}},
+			workload.NewBetweenPlain(bulk, settle),
+			func([]history.StepResult) ([]history.Step, bool) {
 				return []history.Step{workload.MarkerStep(m)}, false
 			},
-		}, clSettle(lo)}
+		), clSettle(lo)}
 	}))
 	_, _, vs, err := openStopAllChecked(dataDir, mr.byShard, true)
 	if err != nil {

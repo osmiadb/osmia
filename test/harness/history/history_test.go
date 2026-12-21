@@ -114,15 +114,14 @@ func TestRequestJSONRoundTripAllVariants(t *testing.T) {
 			Planned:           true,
 			FailsWith:         opt.Some("TX_TOO_LARGE"),
 			Body: history.ExecuteTxRequest{
-				Key:           opt.Some("k-1"),
-				TTLSeconds:    opt.Some(int64(3600)),
-				KeyReuseProbe: true,
-				ReadOnly:      true,
-				DryRun:        true,
-				RedriveProbe:  true,
-				Steps:         []history.Step{{SQL: "INSERT INTO t VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}}},
-				Emits:         []history.Emit{{Stream: "ev", Type: "t", OrderingKey: "o", Headers: map[string]string{"h": "v"}, Payload: []byte("p"), VisibleAt: &visAt, VisibleAfter: &after, Name: "n", IgnoreConflict: true}},
-				Settlements:   []history.Settlement{{Receipt: "r", Action: history.SettleNak, Target: "c", DelayMicros: &delay, Tenant: "acme"}},
+				Key:         opt.Some("k-1"),
+				TTLSeconds:  opt.Some(int64(3600)),
+				Probe:       opt.Some(history.FoldPairExecuteTxProbe()),
+				ReadOnly:    true,
+				DryRun:      true,
+				Steps:       []history.Step{{SQL: "INSERT INTO t VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}}},
+				Emits:       []history.Emit{{Stream: "ev", Type: "t", OrderingKey: "o", Headers: map[string]string{"h": "v"}, Payload: []byte("p"), VisibleAt: &visAt, VisibleAfter: &after, Name: "n", IgnoreConflict: true}},
+				Settlements: []history.Settlement{{Receipt: "r", Action: history.SettleNak, Target: "c", DelayMicros: &delay, Tenant: "acme"}},
 			},
 		},
 		"execute_tx_some_zero_optionals": {
@@ -152,10 +151,9 @@ func TestRequestJSONRoundTripAllVariants(t *testing.T) {
 			Planned:           true,
 			FailsWith:         opt.Some("INVALID_VALUE"),
 			Body: history.QueryRequest{
-				Step:           history.Step{SQL: "SELECT * FROM t", PageSize: 2, PageToken: "pt", PageDir: history.PageForward},
-				PageChain:      opt.Some(0),
-				PageProbe:      true,
-				BitmapMemProbe: true,
+				Step:      history.Step{SQL: "SELECT * FROM t", PageSize: 2, PageToken: "pt", PageDir: history.PageForward},
+				PageChain: opt.Some(0),
+				Probe:     opt.Some(history.LimitQueryProbe("fill_buckets")),
 			},
 		},
 		"transaction_minimal": {
@@ -172,16 +170,16 @@ func TestRequestJSONRoundTripAllVariants(t *testing.T) {
 			Planned:           true,
 			FailsWith:         opt.Some("TX_CONFLICT"),
 			Body: history.TransactionRequest{
-				Key:           opt.Some("k-tx"),
-				TTLSeconds:    opt.Some(int64(60)),
-				Fingerprint:   opt.Some("fp-1"),
-				KeyReuseProbe: true,
-				ReadOnly:      true,
-				FenceRace:     opt.Some("replace"),
-				Forced:        opt.Some("optional_active"),
-				Straddle:      opt.Some("disjoint_write"),
-				CommitSteps:   1,
-				Steps:         []history.Step{{SQL: "SELECT 1"}, {SQL: "INSERT INTO marker VALUES (1)"}},
+				Key:         opt.Some("k-tx"),
+				TTLSeconds:  opt.Some(int64(60)),
+				Fingerprint: opt.Some("fp-1"),
+				Probe:       opt.Some(history.KeyReuseTransactionProbe()),
+				ReadOnly:    true,
+				FenceRace:   opt.Some("replace"),
+				Forced:      opt.Some("optional_active"),
+				Straddle:    opt.Some("disjoint_write"),
+				CommitSteps: 1,
+				Steps:       []history.Step{{SQL: "SELECT 1"}, {SQL: "INSERT INTO marker VALUES (1)"}},
 			},
 		},
 	}
@@ -207,19 +205,82 @@ func TestRequestJSONRejectsInvalidPayloads(t *testing.T) {
 		t.Error("Marshal accepted Request with nil Body")
 	}
 	cases := map[string]string{
-		"missing method":         `{"entry_point":"grpc","life":0}`,
-		"unknown method":         `{"method":"Nope","entry_point":"grpc","life":0}`,
-		"unknown field":          `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"surprise":1}`,
-		"query with dry_run":     `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"dry_run":true}`,
-		"query with steps array": `{"method":"Query","entry_point":"grpc","life":0,"steps":[{"sql":"SELECT 1"}]}`,
-		"exec with page_chain":   `{"method":"ExecuteTx","entry_point":"grpc","life":0,"page_chain":1}`,
-		"tx with dry_run":        `{"method":"Transaction","entry_point":"grpc","life":0,"dry_run":true}`,
-		"tx with emits":          `{"method":"Transaction","entry_point":"grpc","life":0,"emits":[]}`,
+		"missing method":              `{"entry_point":"grpc","life":0}`,
+		"unknown method":              `{"method":"Nope","entry_point":"grpc","life":0}`,
+		"unknown field":               `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"surprise":1}`,
+		"query with dry_run":          `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"dry_run":true}`,
+		"query with steps array":      `{"method":"Query","entry_point":"grpc","life":0,"steps":[{"sql":"SELECT 1"}]}`,
+		"exec with page_chain":        `{"method":"ExecuteTx","entry_point":"grpc","life":0,"page_chain":1}`,
+		"tx with dry_run":             `{"method":"Transaction","entry_point":"grpc","life":0,"dry_run":true}`,
+		"tx with emits":               `{"method":"Transaction","entry_point":"grpc","life":0,"emits":[]}`,
+		"unknown exec probe":          `{"method":"ExecuteTx","entry_point":"grpc","life":0,"probe":"bogus"}`,
+		"unknown query probe":         `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"probe":{"kind":"bogus"}}`,
+		"query limit probe no limit":  `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"probe":{"kind":"limit"}}`,
+		"query page probe with limit": `{"method":"Query","entry_point":"grpc","life":0,"step":{"sql":"SELECT 1"},"probe":{"kind":"page","limit":"fill_buckets"}}`,
+		"unknown tx probe":            `{"method":"Transaction","entry_point":"grpc","life":0,"probe":"fold_pair"}`,
 	}
 	for name, raw := range cases {
 		var r history.Request
 		if err := json.Unmarshal([]byte(raw), &r); err == nil {
 			t.Errorf("%s: Unmarshal accepted %s", name, raw)
+		}
+	}
+	if _, err := json.Marshal(history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Probe: opt.Some(history.ExecuteTxProbe{})}}); err == nil {
+		t.Error("Marshal accepted zero-value ExecuteTxProbe")
+	}
+	if _, err := json.Marshal(history.Request{EntryPoint: history.EntryGRPC, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}, Probe: opt.Some(history.QueryProbe{})}}); err == nil {
+		t.Error("Marshal accepted zero-value QueryProbe")
+	}
+	if _, err := json.Marshal(history.Request{EntryPoint: history.EntryGRPC, Body: history.TransactionRequest{Probe: opt.Some(history.TransactionProbe{})}}); err == nil {
+		t.Error("Marshal accepted zero-value TransactionProbe")
+	}
+	for name, probe := range map[string]history.ExecuteTxProbe{
+		"key_reuse":    history.KeyReuseExecuteTxProbe(),
+		"redrive":      history.RedriveExecuteTxProbe(),
+		"fold_pair":    history.FoldPairExecuteTxProbe(),
+		"boundary":     history.BoundaryExecuteTxProbe(),
+		"refusal":      history.RefusalExecuteTxProbe(),
+		"step_refusal": history.StepRefusalExecuteTxProbe(),
+	} {
+		want := history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Probe: opt.Some(probe)}}
+		b, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("exec probe %s Marshal: %v", name, err)
+		}
+		var got history.Request
+		if err := json.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("exec probe %s round-trip = (%+v, %v), want %+v", name, got, err, want)
+		}
+	}
+	for name, probe := range map[string]history.QueryProbe{
+		"page":       history.PageQueryProbe(),
+		"bitmap_mem": history.BitmapMemQueryProbe(),
+		"boundary":   history.BoundaryQueryProbe(),
+		"refusal":    history.RefusalQueryProbe(),
+		"limit":      history.LimitQueryProbe("fill_buckets"),
+	} {
+		want := history.Request{EntryPoint: history.EntryGRPC, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}, Probe: opt.Some(probe)}}
+		b, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("query probe %s Marshal: %v", name, err)
+		}
+		var got history.Request
+		if err := json.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("query probe %s round-trip = (%+v, %v), want %+v", name, got, err, want)
+		}
+	}
+	for name, probe := range map[string]history.TransactionProbe{
+		"key_reuse":    history.KeyReuseTransactionProbe(),
+		"step_refusal": history.StepRefusalTransactionProbe(),
+	} {
+		want := history.Request{EntryPoint: history.EntryGRPC, Body: history.TransactionRequest{Probe: opt.Some(probe)}}
+		b, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("tx probe %s Marshal: %v", name, err)
+		}
+		var got history.Request
+		if err := json.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("tx probe %s round-trip = (%+v, %v), want %+v", name, got, err, want)
 		}
 	}
 }

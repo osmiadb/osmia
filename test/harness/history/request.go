@@ -97,21 +97,17 @@ func (r Request) Match[R any](c RequestBodyCases[R]) R {
 type ExecuteTxRequest struct {
 	// Key is the idempotency key of the batch, or None. TTLSeconds is its
 	// idempotency_ttl in seconds, or None when the request leaves it out.
-	// KeyReuseProbe says that the request intentionally reuses an
-	// idempotency key expecting IDEMPOTENCY_KEY_REUSED.
-	Key           opt.Val[string]
-	TTLSeconds    opt.Val[int64]
-	KeyReuseProbe bool
+	Key        opt.Val[string]
+	TTLSeconds opt.Val[int64]
+	// Probe carries the sealed probe descriptor of the batch, or None for a
+	// normal batch.
+	Probe opt.Val[ExecuteTxProbe]
 	// ReadOnly says that the batch is read_only: it reads one snapshot,
 	// records no read, and writes nothing.
 	ReadOnly bool
 	// DryRun says that the batch has dry_run: it runs its statements and
 	// commits nothing.
 	DryRun bool
-	// RedriveProbe says that the batch REDRIVEs the events of a DLQ after
-	// writes just under the limit of the writes of a transaction, expecting
-	// TX_TOO_LARGE with limit=writes.
-	RedriveProbe bool
 	// Steps are the statements of the batch.
 	Steps []Step
 	// Emits are the events of the batch that the harness emits with an EMIT
@@ -130,13 +126,9 @@ type QueryRequest struct {
 	Step Step
 	// PageChain identifies a multi-request Query pagination walk, or None.
 	PageChain opt.Val[int]
-	// PageProbe says that the request intentionally sends an invalid or
-	// mismatched page_token expecting INVALID_VALUE.
-	PageProbe bool
-	// BitmapMemProbe says that the request intentionally exercises bitmap
-	// combination over the 64 MiB statement_memory limit expecting
-	// SIZE_LIMIT_EXCEEDED with limit=statement_memory.
-	BitmapMemProbe bool
+	// Probe carries the sealed probe descriptor of the Query, or None for a
+	// normal read.
+	Probe opt.Val[QueryProbe]
 }
 
 func (b QueryRequest) accept(v requestBodyVisitor) { v.query(b) }
@@ -147,12 +139,12 @@ type TransactionRequest struct {
 	// Key is the idempotency key of the Transaction, or None. TTLSeconds is
 	// its idempotency_ttl in seconds, or None when the request leaves it
 	// out. Fingerprint is the idempotency_fingerprint of BeginTx, or None.
-	// KeyReuseProbe says that the request intentionally reuses an
-	// idempotency key expecting IDEMPOTENCY_KEY_REUSED.
-	Key           opt.Val[string]
-	TTLSeconds    opt.Val[int64]
-	Fingerprint   opt.Val[string]
-	KeyReuseProbe bool
+	Key         opt.Val[string]
+	TTLSeconds  opt.Val[int64]
+	Fingerprint opt.Val[string]
+	// Probe carries the sealed probe descriptor of the Transaction, or None
+	// for a normal transaction.
+	Probe opt.Val[TransactionProbe]
 	// ReadOnly says that the Transaction is read_only: it reads one
 	// snapshot, records no read, and writes nothing.
 	ReadOnly bool
@@ -260,9 +252,11 @@ func (r *Request) IsKeyReuseProbe() bool {
 	failsWith, hasFail := r.FailsWith.Get()
 	plannedReuse := !r.Planned && hasFail && failsWith == reasons.IdempotencyKeyReused.Reason()
 	return r.Match(RequestBodyCases[bool]{
-		ExecuteTx:   func(b ExecuteTxRequest) bool { return b.KeyReuseProbe || plannedReuse },
-		Query:       func(QueryRequest) bool { return false },
-		Transaction: func(b TransactionRequest) bool { return b.KeyReuseProbe || plannedReuse },
+		ExecuteTx: func(b ExecuteTxRequest) bool { return b.Probe == opt.Some(KeyReuseExecuteTxProbe()) || plannedReuse },
+		Query:     func(QueryRequest) bool { return false },
+		Transaction: func(b TransactionRequest) bool {
+			return b.Probe == opt.Some(KeyReuseTransactionProbe()) || plannedReuse
+		},
 	})
 }
 
@@ -341,37 +335,35 @@ type requestCommonWire struct {
 
 type executeTxRequestWire struct {
 	requestCommonWire
-	Key           opt.Val[string] `json:"key,omitzero"`
-	TTLSeconds    opt.Val[int64]  `json:"ttl_seconds,omitzero"`
-	KeyReuseProbe bool            `json:"key_reuse_probe,omitzero"`
-	ReadOnly      bool            `json:"read_only,omitzero"`
-	DryRun        bool            `json:"dry_run,omitzero"`
-	RedriveProbe  bool            `json:"redrive_probe,omitzero"`
-	Steps         []Step          `json:"steps,omitempty"`
-	Emits         []Emit          `json:"emits,omitempty"`
-	Settlements   []Settlement    `json:"settlements,omitempty"`
+	Key         opt.Val[string]         `json:"key,omitzero"`
+	TTLSeconds  opt.Val[int64]          `json:"ttl_seconds,omitzero"`
+	Probe       opt.Val[ExecuteTxProbe] `json:"probe,omitzero"`
+	ReadOnly    bool                    `json:"read_only,omitzero"`
+	DryRun      bool                    `json:"dry_run,omitzero"`
+	Steps       []Step                  `json:"steps,omitempty"`
+	Emits       []Emit                  `json:"emits,omitempty"`
+	Settlements []Settlement            `json:"settlements,omitempty"`
 }
 
 type queryRequestWire struct {
 	requestCommonWire
-	Step           Step         `json:"step"`
-	PageChain      opt.Val[int] `json:"page_chain,omitzero"`
-	PageProbe      bool         `json:"page_probe,omitzero"`
-	BitmapMemProbe bool         `json:"bitmap_mem_probe,omitzero"`
+	Step      Step                `json:"step"`
+	PageChain opt.Val[int]        `json:"page_chain,omitzero"`
+	Probe     opt.Val[QueryProbe] `json:"probe,omitzero"`
 }
 
 type transactionRequestWire struct {
 	requestCommonWire
-	Key           opt.Val[string] `json:"key,omitzero"`
-	TTLSeconds    opt.Val[int64]  `json:"ttl_seconds,omitzero"`
-	Fingerprint   opt.Val[string] `json:"fingerprint,omitzero"`
-	KeyReuseProbe bool            `json:"key_reuse_probe,omitzero"`
-	ReadOnly      bool            `json:"read_only,omitzero"`
-	FenceRace     opt.Val[string] `json:"fence_race,omitzero"`
-	Forced        opt.Val[string] `json:"forced,omitzero"`
-	Straddle      opt.Val[string] `json:"straddle,omitzero"`
-	CommitSteps   int             `json:"commit_steps,omitzero"`
-	Steps         []Step          `json:"steps,omitempty"`
+	Key         opt.Val[string]           `json:"key,omitzero"`
+	TTLSeconds  opt.Val[int64]            `json:"ttl_seconds,omitzero"`
+	Fingerprint opt.Val[string]           `json:"fingerprint,omitzero"`
+	Probe       opt.Val[TransactionProbe] `json:"probe,omitzero"`
+	ReadOnly    bool                      `json:"read_only,omitzero"`
+	FenceRace   opt.Val[string]           `json:"fence_race,omitzero"`
+	Forced      opt.Val[string]           `json:"forced,omitzero"`
+	Straddle    opt.Val[string]           `json:"straddle,omitzero"`
+	CommitSteps int                       `json:"commit_steps,omitzero"`
+	Steps       []Step                    `json:"steps,omitempty"`
 }
 
 func (r Request) commonWire(method string) requestCommonWire {
@@ -412,10 +404,9 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					requestCommonWire: r.commonWire(MethodExecuteTx),
 					Key:               b.Key,
 					TTLSeconds:        b.TTLSeconds,
-					KeyReuseProbe:     b.KeyReuseProbe,
+					Probe:             b.Probe,
 					ReadOnly:          b.ReadOnly,
 					DryRun:            b.DryRun,
-					RedriveProbe:      b.RedriveProbe,
 					Steps:             b.Steps,
 					Emits:             b.Emits,
 					Settlements:       b.Settlements,
@@ -428,8 +419,7 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					requestCommonWire: r.commonWire(MethodQuery),
 					Step:              b.Step,
 					PageChain:         b.PageChain,
-					PageProbe:         b.PageProbe,
-					BitmapMemProbe:    b.BitmapMemProbe,
+					Probe:             b.Probe,
 				})
 			}
 		},
@@ -440,7 +430,7 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					Key:               b.Key,
 					TTLSeconds:        b.TTLSeconds,
 					Fingerprint:       b.Fingerprint,
-					KeyReuseProbe:     b.KeyReuseProbe,
+					Probe:             b.Probe,
 					ReadOnly:          b.ReadOnly,
 					FenceRace:         b.FenceRace,
 					Forced:            b.Forced,
@@ -469,15 +459,14 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*r = w.toRequest(ExecuteTxRequest{
-			Key:           w.Key,
-			TTLSeconds:    w.TTLSeconds,
-			KeyReuseProbe: w.KeyReuseProbe,
-			ReadOnly:      w.ReadOnly,
-			DryRun:        w.DryRun,
-			RedriveProbe:  w.RedriveProbe,
-			Steps:         w.Steps,
-			Emits:         w.Emits,
-			Settlements:   w.Settlements,
+			Key:         w.Key,
+			TTLSeconds:  w.TTLSeconds,
+			Probe:       w.Probe,
+			ReadOnly:    w.ReadOnly,
+			DryRun:      w.DryRun,
+			Steps:       w.Steps,
+			Emits:       w.Emits,
+			Settlements: w.Settlements,
 		})
 		return nil
 	case MethodQuery:
@@ -486,10 +475,9 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*r = w.toRequest(QueryRequest{
-			Step:           w.Step,
-			PageChain:      w.PageChain,
-			PageProbe:      w.PageProbe,
-			BitmapMemProbe: w.BitmapMemProbe,
+			Step:      w.Step,
+			PageChain: w.PageChain,
+			Probe:     w.Probe,
 		})
 		return nil
 	case MethodTransaction:
@@ -498,16 +486,16 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*r = w.toRequest(TransactionRequest{
-			Key:           w.Key,
-			TTLSeconds:    w.TTLSeconds,
-			Fingerprint:   w.Fingerprint,
-			KeyReuseProbe: w.KeyReuseProbe,
-			ReadOnly:      w.ReadOnly,
-			FenceRace:     w.FenceRace,
-			Forced:        w.Forced,
-			Straddle:      w.Straddle,
-			CommitSteps:   w.CommitSteps,
-			Steps:         w.Steps,
+			Key:         w.Key,
+			TTLSeconds:  w.TTLSeconds,
+			Fingerprint: w.Fingerprint,
+			Probe:       w.Probe,
+			ReadOnly:    w.ReadOnly,
+			FenceRace:   w.FenceRace,
+			Forced:      w.Forced,
+			Straddle:    w.Straddle,
+			CommitSteps: w.CommitSteps,
+			Steps:       w.Steps,
 		})
 		return nil
 	default:

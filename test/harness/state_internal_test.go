@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"maps"
 	"slices"
 	"strings"
@@ -139,18 +140,23 @@ func TestCheckTransactionsReportsAnEntryThatWritesANullInAColumnThatDoesNotAllow
 }
 
 func TestCheckStateStreamFalsification(t *testing.T) {
+	ddlOp := workload.ExecuteTxOp("",
+		history.Step{SQL: workload.CreateTenantType},
+		history.Step{SQL: workload.CreateMarkerTable},
+		history.Step{SQL: workload.CreateTenantMarkerTable},
+		history.Step{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"},
+		history.Step{SQL: workload.CreateRuleTables[0]},
+		history.Step{SQL: workload.GlobalKeepSpec.Create()},
+	)
+	ex, _ := ddlOp.ExecuteTx()
+	ex.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = ex
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: workload.CreateTenantMarkerTable},
-			{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, {SQL: workload.CreateRuleTables[0]},
-			{SQL: workload.GlobalKeepSpec.Create()},
-		}, Key: workload.DDLMarkerKey(1)},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{
-			{SQL: "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte("e1.0;ok"))}},
-			{SQL: "INSERT INTO " + workload.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}},
-		}},
+		ddlOp,
+		workload.ExecuteTxOp("",
+			history.Step{SQL: "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte("e1.0;ok"))}},
+			history.Step{SQL: "INSERT INTO " + workload.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}},
+		),
 	}
 	_, _, base := runScript(t, reqs, []history.Outcome{history.OK, history.OK})
 	if vs := check.CheckState(base); len(vs) > 0 {

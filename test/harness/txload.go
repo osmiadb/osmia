@@ -8,7 +8,6 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,16 +64,18 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 				break
 			}
 			touches := false
-			for _, st := range op.Steps {
+			for _, st := range op.Steps() {
 				if stepTouchesStream(st.SQL, workload.CwWorkStream) {
 					touches = true
 					break
 				}
 			}
-			for _, em := range op.Emits {
-				if em.Stream == workload.CwWorkStream {
-					touches = true
-					break
+			if ex, ok := op.ExecuteTx(); ok {
+				for _, em := range ex.Emits {
+					if em.Stream == workload.CwWorkStream {
+						touches = true
+						break
+					}
 				}
 			}
 			if !touches {
@@ -116,23 +117,21 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 	w0Tenant, truncated := compactTenant, compactTruncatedTenant()
 	truncatedSteps, _ := p.EmitSteps(truncated, wqEvents[:2])
 	wqSteps, _ := p.EmitSteps(w0Tenant, wqEvents[2:])
+	crashEmit := workload.ExecuteTxOp("", p.Marked([]history.Step{{
+		SQL:    "EMIT INTO " + workload.CrashStream + " (type, payload) VALUES ($p1, $p2)",
+		Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte(workload.EventTag(p.Markers+1, 0)))},
+	}})...)
+	crashEmit.MinLatestCatalog = true
 	w0.Ops = append(w0.Ops,
 		rowsAndEventOp(p, rng, modes, w0Tenant),
-		workload.TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{
+		workload.ExecuteTxOp("", p.Marked([]history.Step{
 			{SQL: "UPDATE " + workload.ShCfgTable + " SET v = v + 1, tag = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.StringValue("crash"), p.Writer(), history.Int64Value(0)}},
 			{SQL: "INSERT INTO " + workload.NomTable + " (id, code, uid, w) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{p.NewKey(0), history.StringValue("crash"), history.UUIDValue("01900000-0000-7000-8000-00000000c0de"), p.Writer()}},
-		})},
-		workload.TxOp{Method: history.MethodExecuteTx, Tenant: truncated, Steps: p.MarkedIn(truncated, truncatedSteps)},
-		workload.TxOp{Method: history.MethodExecuteTx, Tenant: w0Tenant, Steps: p.MarkedIn(w0Tenant, wqSteps)},
+		})...),
+		workload.ExecuteTxOp(truncated, p.MarkedIn(truncated, truncatedSteps)...),
+		workload.ExecuteTxOp(w0Tenant, p.MarkedIn(w0Tenant, wqSteps)...),
 		p.DDLOp([]history.Step{{SQL: workload.CrashStreamSpec.Create()}}),
-		workload.TxOp{
-			Method:           history.MethodExecuteTx,
-			MinLatestCatalog: true,
-			Steps: p.Marked([]history.Step{{
-				SQL:    "EMIT INTO " + workload.CrashStream + " (type, payload) VALUES ($p1, $p2)",
-				Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte(workload.EventTag(p.Markers+1, 0)))},
-			}}),
-		},
+		crashEmit,
 		p.DDLOp([]history.Step{{SQL: "DROP STREAM " + workload.CrashStream}}),
 	)
 
@@ -148,15 +147,15 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 	w1.Ops = append(w1.Ops, rowsAndEventOp(p, rng, modes, tn))
 	w1.Ops = append(w1.Ops, p.SkipMixOp(rng, workload.SkipMixKeyed)...)
 	w1.Ops = append(w1.Ops,
-		workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{
+		workload.ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{
 			{SQL: "INSERT INTO " + workload.TnShOutTable + " (k, cfg_k, seen_v, w) SELECT $p1, k, v, $p2 FROM " + workload.ShCfgTable + " WHERE k = $p3", Params: []history.Value{p.NewKey(0), p.Writer(), history.Int64Value(0)}},
 			{SQL: "INSERT INTO " + workload.CcTable + " (id, a, b, c, w) VALUES ($p1, 0, NULL, 0, $p2)", Params: []history.Value{p.NewKey(1), p.Writer()}},
-		})},
+		})...),
 	)
 	purgeTn := workload.TenantOnShardOf(tn, "crash-purge-tenant")
 	w1.Ops = append(w1.Ops,
-		workload.TxOp{Method: history.MethodExecuteTx, Tenant: purgeTn, Steps: p.MarkedIn(purgeTn, []history.Step{p.HotRows(p.TenantTables[0], purgeTn)})},
-		workload.TxOp{Method: history.MethodExecuteTx, Tenant: purgeTn, Steps: p.MarkedIn(purgeTn, []history.Step{{SQL: "PURGE TENANT"}})},
+		workload.ExecuteTxOp(purgeTn, p.MarkedIn(purgeTn, []history.Step{p.HotRows(p.TenantTables[0], purgeTn)})...),
+		workload.ExecuteTxOp(purgeTn, p.MarkedIn(purgeTn, []history.Step{{SQL: "PURGE TENANT"}})...),
 	)
 	// Worker 2: compact online ALTER TABLE plan (tenanted standard and DROP
 	// COLUMN interactive straddle).
@@ -169,33 +168,23 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 	// barrier write on the same tenant shard so tn's Run loop finishes the
 	// synchronous checkpoint before SIGTERM runs Close's SyncAllTo.
 	tailTable := p.TenantTables[0]
+	tailEmit := workload.ExecuteTxOp("", p.Marked([]history.Step{{
+		SQL:    "EMIT INTO " + workload.CrashStream + " (type, payload) VALUES ($p1, $p2)",
+		Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte(workload.EventTag(p.Markers+1, 0)))},
+	}})...)
+	tailEmit.MinLatestCatalog = true
 	tailOps := []workload.TxOp{
 		p.DDLOp([]history.Step{{SQL: workload.CrashStreamSpec.Create()}}),
-		{
-			Method:           history.MethodExecuteTx,
-			MinLatestCatalog: true,
-			Steps: p.Marked([]history.Step{{
-				SQL:    "EMIT INTO " + workload.CrashStream + " (type, payload) VALUES ($p1, $p2)",
-				Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte(workload.EventTag(p.Markers+1, 0)))},
-			}}),
-		},
+		tailEmit,
 		p.DDLOp([]history.Step{{SQL: "DROP STREAM " + workload.CrashStream}}),
-		{
-			Method: history.MethodExecuteTx,
-			Tenant: tn,
-			Steps: p.MarkedIn(tn, []history.Step{{
-				SQL:    "INSERT INTO " + tailTable + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)",
-				Params: []history.Value{p.NewKey(0), history.StringValue(fmt.Sprintf("m%d.%s", p.Markers+1, strings.Repeat("x", 4500))), history.Int64Value(workload.StartAmount)},
-			}}),
-		},
-		{
-			Method: history.MethodExecuteTx,
-			Tenant: tn,
-			Steps: p.MarkedIn(tn, []history.Step{{
-				SQL:    "INSERT INTO " + tailTable + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)",
-				Params: []history.Value{p.NewKey(0), p.Writer(), history.Int64Value(workload.StartAmount)},
-			}}),
-		},
+		workload.ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{
+			SQL:    "INSERT INTO " + tailTable + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)",
+			Params: []history.Value{p.NewKey(0), history.StringValue(fmt.Sprintf("m%d.%s", p.Markers+1, strings.Repeat("x", 4500))), history.Int64Value(workload.StartAmount)},
+		}})...),
+		workload.ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{
+			SQL:    "INSERT INTO " + tailTable + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)",
+			Params: []history.Value{p.NewKey(0), p.Writer(), history.Int64Value(workload.StartAmount)},
+		}})...),
 	}
 
 	l.Workers = []workload.TxWorker{w0, w1, w2}
@@ -336,21 +325,30 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 	got := req.Match(history.RequestBodyCases[sendResult]{
 		Transaction: func(b history.TransactionRequest) sendResult {
 			key := valOrZero(b.Key)
-			tx := workload.TxOp{
-				Tenant:      tenant,
-				FenceToken:  fenceToken,
-				Steps:       b.Steps,
-				Key:         key,
-				TTLSeconds:  valOrZero(b.TTLSeconds),
-				ReadOnly:    b.ReadOnly,
-				CommitSteps: b.CommitSteps,
-			}
+			idemp := opt.None[workload.TxIdempotency]()
 			if key != "" {
 				// A fingerprint without a key is no request of the API: a
 				// send without the key, as the serial run makes, has none.
-				tx.Fingerprint = valOrZero(b.Fingerprint)
+				idemp = opt.Some(workload.TxIdempotency{Key: key, TTLSeconds: valOrZero(b.TTLSeconds), Fingerprint: valOrZero(b.Fingerprint)})
 			}
-			run, err := c.transact(ctx, tx, nil, nil)
+			commit := opt.None[workload.TxCommitSteps]()
+			if b.CommitSteps > 0 {
+				commit = opt.Some(workload.TxCommitSteps{Count: b.CommitSteps, Only: false})
+			}
+			run, err := c.transact(ctx, txCall{
+				tenant:            tenant,
+				fenceToken:        fenceToken,
+				minCatalogVersion: minCat,
+				steps:             b.Steps,
+				decide:            nil,
+				rollback:          false,
+				readOnly:          b.ReadOnly,
+				stepRefusal:       b.Probe == opt.Some(history.StepRefusalTransactionProbe()),
+				idempotency:       idemp,
+				commit:            commit,
+				cut:               opt.None[workload.TxStreamCut](),
+				walk:              opt.None[txWalk](),
+			}, nil, nil)
 			if err != nil {
 				return sendResult{err: err}
 			}
@@ -684,7 +682,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workloa
 	receipts := receiptKeeper{}
 	for _, p := range ops {
 		e := entry
-		if p.Method == history.MethodTransaction {
+		if p.Method() == history.MethodTransaction {
 			e = history.EntryGRPC
 		}
 		c, ok := clients[e]
@@ -702,21 +700,20 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workloa
 				return fmt.Errorf("worker %d: %w", w, err)
 			}
 		}
-		if p.MinLatestCatalog && lastCatalogVersion != "" {
-			p.MinCatalogVersion = lastCatalogVersion
+		minCat := ""
+		if p.MinLatestCatalog {
+			minCat = lastCatalogVersion
 		}
-		if p.PageWalk != nil && p.Method != history.MethodTransaction {
-			ver, err := c.sendPageWalk(ctx, life, w, p, rec)
-			if err != nil {
-				return err
-			}
+		if handled, ver, err := c.trySendPageWalk(ctx, life, w, p, minCat, rec); err != nil {
+			return err
+		} else if handled {
 			if ver != "" {
 				lastCatalogVersion = ver
 			}
 			continue
 		}
 		p = receipts.fill(p)
-		o, ver, res, err := c.sendOp(ctx, life, w, p, rec)
+		o, ver, res, err := c.sendOp(ctx, life, w, p, minCat, rec)
 		if err != nil {
 			return err
 		}
@@ -724,14 +721,15 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workloa
 		if ver != "" {
 			lastCatalogVersion = ver
 		}
-		again := p
-		again.Cut, again.Wait = nil, 0
-		for n := 0; o == history.Unknown && p.Key != "" && n < workload.MaxResends; n++ {
-			if p.MinLatestCatalog && lastCatalogVersion != "" {
-				again.MinCatalogVersion = lastCatalogVersion
+		again := clearOpCutAndWait(p)
+		key := p.IdempotencyKey()
+		for n := 0; o == history.Unknown && key != "" && n < workload.MaxResends; n++ {
+			rm := ""
+			if p.MinLatestCatalog {
+				rm = lastCatalogVersion
 			}
 			var rver string
-			if o, rver, _, err = c.sendOp(ctx, life, w, again, rec); err != nil {
+			if o, rver, _, err = c.sendOp(ctx, life, w, again, rm, rec); err != nil {
 				return err
 			}
 			if rver != "" {
@@ -742,14 +740,39 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workloa
 	return nil
 }
 
+func clearOpCutAndWait(p workload.TxOp) workload.TxOp {
+	p.Wait = 0
+	p.Body = p.Match(workload.TxOpBodyCases[workload.TxOpBody]{
+		ExecuteTx: func(b workload.ExecuteTxBody) workload.TxOpBody {
+			b.Cut = opt.None[workload.BatchCut]()
+			return b
+		},
+		ExecuteTxPageWalk: func(b workload.ExecuteTxPageWalkBody) workload.TxOpBody {
+			b.Cut = opt.None[workload.BatchCut]()
+			return b
+		},
+		Query:         func(b workload.QueryBody) workload.TxOpBody { return b },
+		QueryPageWalk: func(b workload.QueryPageWalkBody) workload.TxOpBody { return b },
+		Transaction: func(b workload.TransactionBody) workload.TxOpBody {
+			b.Cut = opt.None[workload.TxStreamCut]()
+			return b
+		},
+		TransactionPageWalk: func(b workload.TransactionPageWalkBody) workload.TxOpBody {
+			b.Cut = opt.None[workload.TxStreamCut]()
+			return b
+		},
+	})
+	return p
+}
+
 // sendOp sends the request p as worker w of the life life, records it in
 // rec, as sendAll does, and returns its outcome, catalog version header, and
 // response (if any). A Transaction has no catalog version header, and
 // returns the one of the request that its client sent between its
 // statements. After a cut of its connections, the client connects again for
 // its next request.
-func (c *serverClient) sendOp(ctx context.Context, life, w int, p workload.TxOp, rec *recorder) (history.Outcome, string, *history.Response, error) {
-	end, ver, err := c.sendOpEnd(ctx, life, w, p, rec)
+func (c *serverClient) sendOp(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder) (history.Outcome, string, *history.Response, error) {
+	end, ver, err := c.sendOpEnd(ctx, life, w, p, minCatalogVersion, rec)
 	var res *history.Response
 	if r, ok := end.Response.Get(); ok {
 		res = &r
@@ -757,59 +780,11 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p workload.TxOp,
 	return end.Outcome, ver, res, err
 }
 
-func requestOfTxOp(entry string, life int, p workload.TxOp) (history.Request, error) {
-	req := history.Request{
-		EntryPoint:        entry,
-		Life:              life,
-		Tenant:            optString(p.Tenant),
-		FenceToken:        optString(p.FenceToken),
-		MinCatalogVersion: optString(p.MinCatalogVersion),
-		Planned:           p.Planned && p.Straddle == "",
-		FailsWith:         optString(p.FailsWith),
-	}
-	switch p.Method {
-	case history.MethodExecuteTx:
-		req.Body = history.ExecuteTxRequest{
-			Key:          optString(p.Key),
-			TTLSeconds:   optInt64(p.TTLSeconds),
-			ReadOnly:     p.ReadOnly,
-			DryRun:       p.DryRun,
-			RedriveProbe: p.RedriveProbe,
-			Steps:        p.Steps,
-			Emits:        p.Emits,
-			Settlements:  p.Settlements,
-		}
-	case history.MethodQuery:
-		if len(p.Steps) != 1 {
-			return history.Request{}, fmt.Errorf("a Query has %d statements, want 1", len(p.Steps))
-		}
-		req.Body = history.QueryRequest{
-			Step:           p.Steps[0],
-			PageChain:      optInt(p.PageChain),
-			PageProbe:      p.PageProbe,
-			BitmapMemProbe: p.BitmapMemProbe,
-		}
-	case history.MethodTransaction:
-		req.Body = history.TransactionRequest{
-			Key:         optString(p.Key),
-			TTLSeconds:  optInt64(p.TTLSeconds),
-			Fingerprint: optString(p.Fingerprint),
-			ReadOnly:    p.ReadOnly,
-			FenceRace:   optString(p.FenceRace),
-			Forced:      optString(p.Forced),
-			Straddle:    optString(p.Straddle),
-		}
-	default:
-		return history.Request{}, fmt.Errorf("the harness has no request with the method %q", p.Method)
-	}
-	return req, nil
-}
-
 // sendOpEnd sends the request p as sendOp does, and returns the end of the
 // request that it records, with the reason of its error, and the catalog
 // version header.
-func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.TxOp, rec *recorder) (history.EndRequestEvent, string, error) {
-	req, err := requestOfTxOp(c.entry, life, p)
+func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder) (history.EndRequestEvent, string, error) {
+	req, err := requestOfTxOp(c.entry, life, p, minCatalogVersion)
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: build request: %w", w, err)
 	}
@@ -817,262 +792,95 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: record the start of a request: %w", w, err)
 	}
-	var end history.EndRequestEvent
-	var ver string
-	if p.Method == history.MethodTransaction {
+	type sendOut struct {
+		end history.EndRequestEvent
+		ver string
+		err error
+	}
+	runTx := func(call txCall, btw opt.Val[workload.TxBetween]) sendOut {
+		var ver string
 		between := func() error { return nil }
-		if p.Between != nil {
+		if b, ok := btw.Get(); ok {
 			between = func() error {
-				seq := append([]workload.TxOp{*p.Between}, p.BetweenMore...)
-				for _, b := range seq {
-					if b.MinLatestCatalog {
-						b.MinCatalogVersion = p.MinCatalogVersion
+				for _, step := range b.Ops() {
+					bm := ""
+					if step.MinLatestCatalog {
+						bm = minCatalogVersion
 					}
-					if b.Wait > 0 {
-						<-clock.NewTimer(clock.Real{}, b.Wait).C()
+					if step.Wait > 0 {
+						<-clock.NewTimer(clock.Real{}, step.Wait).C()
 					}
-					var err error
-					_, ver, _, err = c.sendOp(ctx, life, w, b, rec)
-					if err != nil {
-						return err
+					var berr error
+					_, ver, _, berr = c.sendOp(ctx, life, w, step, bm, rec)
+					if berr != nil {
+						return berr
 					}
 				}
 				return nil
 			}
 		}
-		end, err = c.sendTransaction(ctx, op, w, p, rec, between)
-	} else {
-		end, err = c.sendRequest(ctx, &req, p)
+		end, terr := c.sendTransaction(ctx, op, w, call, rec, between)
+		return sendOut{end: end, ver: ver, err: terr}
 	}
-	if err != nil {
-		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+	res := p.Match(workload.TxOpBodyCases[sendOut]{
+		ExecuteTx: func(b workload.ExecuteTxBody) sendOut {
+			end, rerr := c.sendRequest(ctx, &req, b.Limit, b.Cut)
+			return sendOut{end: end, err: rerr}
+		},
+		ExecuteTxPageWalk: func(workload.ExecuteTxPageWalkBody) sendOut {
+			return sendOut{err: errors.New("ExecuteTxPageWalkBody must be dispatched via trySendPageWalk")}
+		},
+		Query: func(b workload.QueryBody) sendOut {
+			end, rerr := c.sendRequest(ctx, &req, b.Limit, opt.None[workload.BatchCut]())
+			return sendOut{end: end, err: rerr}
+		},
+		QueryPageWalk: func(workload.QueryPageWalkBody) sendOut {
+			return sendOut{err: errors.New("QueryPageWalkBody must be dispatched via trySendPageWalk")}
+		},
+		Transaction: func(b workload.TransactionBody) sendOut {
+			return runTx(txCallOf(p, minCatalogVersion, b), b.Between)
+		},
+		TransactionPageWalk: func(b workload.TransactionPageWalkBody) sendOut {
+			return runTx(txWalkCallOf(p, minCatalogVersion, b), opt.None[workload.TxBetween]())
+		},
+	})
+	if res.err != nil {
+		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, res.err)
 	}
-	rec.answer(op, w, end)
-	if end.Cut {
+	rec.answer(op, w, res.end)
+	if res.end.Cut {
 		if err := c.reconnect(); err != nil {
 			return history.EndRequestEvent{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 		}
 	}
-	if resp, ok := end.Response.Get(); ok && resp.CatalogVersion != "" {
+	ver := res.ver
+	if resp, ok := res.end.Response.Get(); ok && resp.CatalogVersion != "" {
 		ver = resp.CatalogVersion
 	}
-	return end, ver, nil
+	return res.end, ver, nil
 }
 
-// sendPageWalk executes a multi-page Query walk or a multi-step paginated
-// ExecuteTx, recording each request in rec.
-func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p workload.TxOp, rec *recorder) (string, error) {
-	pw := p.PageWalk
-	base := p.Steps[0]
-	maxPages := pw.MaxPages
-	if maxPages <= 0 {
-		maxPages = 8
-	}
-	latestVer := p.MinCatalogVersion
-	if p.Method == history.MethodQuery {
-		step := base
-		step.PageDir = history.PageForward
-		var lastPrev, sampleTok string
-		betweenRan := false
-		runBetween := func() error {
-			if pw.Between == nil || betweenRan {
-				return nil
-			}
-			betweenRan = true
-			bop := *pw.Between
-			if bop.MinLatestCatalog && latestVer != "" {
-				bop.MinCatalogVersion = latestVer
-			}
-			_, bver, _, err := c.sendOp(ctx, life, w, bop, rec)
-			if err != nil {
-				return err
-			}
-			if bver != "" {
-				latestVer = bver
-			}
-			return nil
-		}
-		for page := 0; page < maxPages; page++ {
-			if page > 0 && pw.Yield {
-				runtime.Gosched()
-			}
-			cur := workload.TxOp{
-				Method:            history.MethodQuery,
-				Tenant:            p.Tenant,
-				Planned:           p.Planned,
-				MinCatalogVersion: latestVer,
-				Steps:             []history.Step{step},
-				PageChain:         pw.ChainID,
-			}
-			o, ver, res, err := c.sendOp(ctx, life, w, cur, rec)
-			if err != nil {
-				return latestVer, err
-			}
-			if ver != "" {
-				latestVer = ver
-			}
-			if o != history.OK || res == nil || len(res.Results) != 1 {
-				if err := runBetween(); err != nil {
-					return latestVer, err
-				}
-				return latestVer, nil
-			}
-			sr := res.Results[0]
-			if sr.NextPageToken != "" && sampleTok == "" {
-				sampleTok = sr.NextPageToken
-			}
-			lastPrev = sr.PrevPageToken
-			if page == 0 && sr.NextPageToken != "" && pw.Between != nil {
-				if err := runBetween(); err != nil {
-					return latestVer, err
-				}
-			}
-			if sr.NextPageToken == "" {
-				break
-			}
-			step.PageToken = sr.NextPageToken
-			step.PageDir = history.PageForward
-		}
-		if err := runBetween(); err != nil {
-			return latestVer, err
-		}
-		if pw.Backward && lastPrev != "" {
-			step := base
-			step.PageToken = lastPrev
-			step.PageDir = history.PageBackward
-			for page := 0; page < maxPages; page++ {
-				if pw.Yield {
-					runtime.Gosched()
-				}
-				cur := workload.TxOp{
-					Method:            history.MethodQuery,
-					Tenant:            p.Tenant,
-					Planned:           p.Planned,
-					MinCatalogVersion: latestVer,
-					Steps:             []history.Step{step},
-					PageChain:         pw.ChainID,
-				}
-				o, ver, res, err := c.sendOp(ctx, life, w, cur, rec)
-				if err != nil {
-					return latestVer, err
-				}
-				if ver != "" {
-					latestVer = ver
-				}
-				if o != history.OK || res == nil || len(res.Results) != 1 {
-					return latestVer, nil
-				}
-				sr := res.Results[0]
-				if sr.PrevPageToken == "" {
-					break
-				}
-				step.PageToken = sr.PrevPageToken
-			}
-		}
-		if pw.UseMarkerToken {
-			probeStep := base
-			probeStep.PageToken = workload.PageTokenMarker
-			probeStep.PageDir = history.PageForward
-			if _, _, _, err := c.sendOp(ctx, life, w, workload.TxOp{
-				Method:    history.MethodQuery,
-				Tenant:    p.Tenant,
-				Steps:     []history.Step{probeStep},
-				PageProbe: true,
-			}, rec); err != nil {
-				return latestVer, err
-			}
-		} else if pw.LabelProbe != nil {
-			probeStep := history.Step{SQL: base.SQL, Params: pw.LabelProbe, PageSize: base.PageSize, PageDir: history.PageForward}
-			if _, _, _, err := c.sendOp(ctx, life, w, workload.TxOp{
-				Method:    history.MethodQuery,
-				Tenant:    p.Tenant,
-				Steps:     []history.Step{probeStep},
-				PageProbe: true,
-			}, rec); err != nil {
-				return latestVer, err
-			}
-		} else if pw.InvalidProbeSQL != "" && sampleTok != "" {
-			probeStep := history.Step{
-				SQL:       pw.InvalidProbeSQL,
-				Params:    base.Params,
-				PageSize:  base.PageSize,
-				PageToken: sampleTok,
-				PageDir:   history.PageForward,
-			}
-			if _, _, _, err := c.sendOp(ctx, life, w, workload.TxOp{
-				Method:    history.MethodQuery,
-				Tenant:    p.Tenant,
-				Steps:     []history.Step{probeStep},
-				PageProbe: true,
-			}, rec); err != nil {
-				return latestVer, err
-			}
-		}
-		return latestVer, nil
-	}
-	// Multi-step paginated ExecuteTx: fetch a seed page (and optional second
-	// page for prev_page_token) via Query, then send multiple paginated SqlSteps
-	// in one ExecuteTx on a single snapshot.
-	seed1 := base
-	seed1.PageDir = history.PageForward
-	o, _, res1, err := c.sendOp(ctx, life, w, workload.TxOp{Method: history.MethodQuery, Tenant: p.Tenant, Steps: []history.Step{seed1}}, rec)
-	if err != nil {
-		return latestVer, err
-	}
-	steps := []history.Step{seed1}
-	if o == history.OK && res1 != nil && len(res1.Results) == 1 && res1.Results[0].NextPageToken != "" {
-		tok1 := res1.Results[0].NextPageToken
-		step2 := base
-		step2.PageToken = tok1
-		step2.PageDir = history.PageForward
-		steps = append(steps, step2)
-		if pw.Backward {
-			o2, _, res2, err := c.sendOp(ctx, life, w, workload.TxOp{Method: history.MethodQuery, Tenant: p.Tenant, Steps: []history.Step{step2}}, rec)
-			if err != nil {
-				return latestVer, err
-			}
-			if o2 == history.OK && res2 != nil && len(res2.Results) == 1 && res2.Results[0].PrevPageToken != "" {
-				step3 := base
-				step3.PageToken = res2.Results[0].PrevPageToken
-				step3.PageDir = history.PageBackward
-				steps = append(steps, step3)
-			}
-		}
-	}
-	steps = append(steps, pw.Trailing...)
-	_, ver, _, err := c.sendOp(ctx, life, w, workload.TxOp{
-		Method:   history.MethodExecuteTx,
-		Tenant:   p.Tenant,
-		Steps:    steps,
-		Cut:      p.Cut,
-		ReadOnly: p.ReadOnly,
-	}, rec)
-	if ver != "" {
-		latestVer = ver
-	}
-	return latestVer, err
-}
-
-// sendRequest sends the batch or the Query req of p, and returns the end of
-// its operation. With the cut of p, it cuts the connections of the client
-// after the delay of the cut, when the request has not ended then.
-func (c *serverClient) sendRequest(ctx context.Context, req *history.Request, p workload.TxOp) (history.EndRequestEvent, error) {
+// sendRequest sends the batch or the Query req, and returns the end of its
+// operation. With cut present, it cuts the connections of the client after the
+// delay of the cut, when the request has not ended then.
+func (c *serverClient) sendRequest(ctx context.Context, req *history.Request, limit time.Duration, cutOpt opt.Val[workload.BatchCut]) (history.EndRequestEvent, error) {
 	opCtx, cancel := ctx, context.CancelFunc(func() {})
-	if p.Limit > 0 {
+	if limit > 0 {
 		//testcheck:allow the client gives up on the request at its limit, as a client of the DB does, so that the outcome is unknown
-		opCtx, cancel = context.WithTimeout(ctx, p.Limit)
+		opCtx, cancel = context.WithTimeout(ctx, limit)
 	}
 	defer cancel()
 	tenantPaged := req.Tenant.IsSome() && workload.HasPagedStep(req.Steps())
-	if p.Cut == nil {
+	batchCut, hasCut := cutOpt.Get()
+	if !hasCut {
 		res, sendErr := c.send(opCtx, req)
 		if end, ok, err := expectedFailureEnd(sendErr, false, req); ok || err != nil {
 			return end, err
 		}
-		return requestEnd(res, sendErr, false, p.Probe, p.Refusal, p.StepRefusal, p.PageProbe, opSizeLimit(p), tenantPaged)
+		return requestEnd(res, sendErr, false, req, tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
-	at, stopAt := context.WithTimeout(context.Background(), p.Cut.Delay)
+	at, stopAt := context.WithTimeout(context.Background(), batchCut.Delay)
 	defer stopAt()
 	cutErr := make(chan error, 1)
 	stop := context.AfterFunc(at, func() { cutErr <- c.cut() })
@@ -1086,24 +894,15 @@ func (c *serverClient) sendRequest(ctx context.Context, req *history.Request, p 
 	if end, ok, err := expectedFailureEnd(sendErr, cut, req); ok || err != nil {
 		return end, err
 	}
-	return requestEnd(res, sendErr, cut, p.Probe, p.Refusal, p.StepRefusal, p.PageProbe, opSizeLimit(p), tenantPaged)
-}
-
-// opSizeLimit returns the limit of the error SIZE_LIMIT_EXCEEDED with which
-// the request p can fail by its plan, or "" for none.
-func opSizeLimit(p workload.TxOp) string {
-	if p.BitmapMemProbe {
-		return "statement_memory"
-	}
-	return p.LimitProbe
+	return requestEnd(res, sendErr, cut, req, tenantPaged)
 }
 
 // requestEnd returns the end of the operation of a batch or a Query that
 // ended with the response res or the error sendErr. cut says that the client
-// cut its connection while the request ran. sizeLimit, when it is not "",
-// is the limit of the error SIZE_LIMIT_EXCEEDED with which the request can
-// fail by its plan.
-func requestEnd(res *history.Response, sendErr error, cut, probe, refusal, stepRefusal, pageProbe bool, sizeLimit string, tenantPaged bool) (history.EndRequestEvent, error) {
+// cut its connection while the request ran.
+func requestEnd(res *history.Response, sendErr error, cut bool, req *history.Request, tenantPaged bool) (history.EndRequestEvent, error) {
+	pf := probeFlagsOf(req)
+	probe, refusal, stepRefusal, pageProbe, sizeLimit := pf.probe, pf.refusal, pf.stepRefusal, pf.pageProbe, pf.sizeLimit
 	var info errorInfo
 	if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
 		var ierr error
@@ -1178,7 +977,10 @@ func rowsAndEventOp(p *workload.Planner, rng *rand.Rand, modes *rand.Rand, tn st
 	}
 	emitSQL, emits := p.EmitSteps(tn, events)
 	steps = append(steps, emitSQL...)
-	op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}
+	op := workload.ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
+	ex, _ := op.ExecuteTx()
+	ex.Emits = emits
+	op.Body = ex
 	if len(emits) == 0 {
 		return p.SendMode(modes, op)
 	}
@@ -1192,7 +994,7 @@ func rowsAndEventOp(p *workload.Planner, rng *rand.Rand, modes *rand.Rand, tn st
 // with what the request expects.
 func expectedFailureEnd(sendErr error, cut bool, req *history.Request) (end history.EndRequestEvent, ok bool, err error) {
 	ex, isEx := req.ExecuteTx()
-	if !isEx || !ex.RedriveProbe {
+	if !isEx || ex.Probe != opt.Some(history.RedriveExecuteTxProbe()) {
 		return history.EndRequestEvent{}, false, nil
 	}
 	ce, isConnect := errors.AsType[*connect.Error](sendErr)

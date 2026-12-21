@@ -39,7 +39,11 @@ func TestRunFaultsReportsAStreamOverItsLimits(t *testing.T) {
 			events[k].Stream = "ev_reject"
 		}
 		steps, emits := p.EmitSteps(tn, events)
-		return []workload.TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}}
+		op := workload.ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
+		ex, _ := op.ExecuteTx()
+		ex.Emits = emits
+		op.Body = ex
+		return []workload.TxOp{op}
 	}))
 }
 
@@ -60,7 +64,7 @@ func TestRunFaultsReportsAStreamThatIgnoresItsTenant(t *testing.T) {
 func TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant(t *testing.T) {
 	checkDefect(t, "purge_keeps_stream_events", ofInvariant("TN-2"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		tn := l.Tenants[0]
-		return []workload.TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}}
+		return []workload.TxOp{workload.ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})...)}
 	}))
 }
 

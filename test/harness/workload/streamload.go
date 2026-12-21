@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -145,11 +146,37 @@ type ColValue struct {
 func (p *Planner) StreamOp(rng *rand.Rand) TxOp {
 	tn := p.Tenants[rng.IntN(len(p.Tenants))]
 	batch := func(steps []history.Step, emits []history.Emit) TxOp {
-		op := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps, Emits: emits}
 		if len(emits) == 0 && rng.IntN(100) < SameStatementsPercent {
-			op.Method, op.Rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
+			return TxOp{
+				Tenant: tn,
+				Body: TransactionBody{
+					Steps:       steps,
+					Decide:      nil,
+					Rollback:    rng.IntN(rollbackOneIn) == 0,
+					ReadOnly:    false,
+					StepRefusal: false,
+					Idempotency: opt.None[TxIdempotency](),
+					Commit:      opt.None[TxCommitSteps](),
+					Cut:         opt.None[TxStreamCut](),
+					Sched:       opt.None[SchedFill](),
+					Settlements: nil,
+					Between:     opt.None[TxBetween](),
+				},
+			}
 		}
-		return op
+		return TxOp{
+			Tenant: tn,
+			Body: ExecuteTxBody{
+				Mode:        BatchReadWrite(),
+				Steps:       steps,
+				Emits:       emits,
+				Settlements: nil,
+				Idempotency: opt.None[BatchIdempotency](),
+				Limit:       0,
+				Cut:         opt.None[BatchCut](),
+				Sched:       opt.None[SchedFill](),
+			},
+		}
 	}
 	switch k := rng.IntN(100); {
 	case k < 40:
@@ -421,7 +448,7 @@ func (p *Planner) fromEmitOp(rng *rand.Rand, tn string) TxOp {
 		e.Cols, e.From, e.Join, e.Structured = typedColsFor(rng, names), true, k > 0, false
 	}
 	steps, _ := p.EmitSteps(tn, events)
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)}
+	return ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
 }
 
 // otherEmitOp returns a batch that emits events to a Stream of
@@ -454,7 +481,7 @@ func (p *Planner) otherEmitOp(rng *rand.Rand) TxOp {
 		}
 	}
 	steps, _ := p.EmitSteps(tn, events)
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)}
+	return ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
 }
 
 // truncateStream returns the statements of a batch with the tenant ID tn
@@ -519,12 +546,24 @@ func (p *Planner) AddStreamOps(rng *rand.Rand, l *TxLoad) {
 		events[k].Stream = stream
 	}
 	steps, emits := p.EmitSteps(tn, events)
-	burst := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}
+	burst := TxOp{
+		Tenant: tn,
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       p.MarkedIn(tn, steps),
+			Emits:       emits,
+			Settlements: nil,
+			Idempotency: opt.None[BatchIdempotency](),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.None[SchedFill](),
+		},
+	}
 	w := &l.Workers[rng.IntN(len(l.Workers))]
 	w.Ops = slices.Insert(w.Ops, rng.IntN(len(w.Ops)+1), burst)
 
 	tn = p.Tenants[rng.IntN(len(p.Tenants))]
-	purge := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}
+	purge := ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})...)
 	w = &l.Workers[rng.IntN(len(l.Workers))]
 	w.Ops = slices.Insert(w.Ops, len(w.Ops)/2+rng.IntN(len(w.Ops)/2+1), purge)
 
@@ -556,7 +595,7 @@ func (p *Planner) agedEvents() []TxOp {
 	for k := range ops {
 		events := []LoadEvent{{Stream: spec.Name, Typ: EventTypes[0], Payload: []byte(EventTag(p.Markers+1, 0))}}
 		steps, _ := p.EmitSteps(tn, events)
-		ops[k] = TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)}
+		ops[k] = ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
 	}
 	ops[1].Wait = spec.MaxAge + 200*time.Millisecond
 	return ops
@@ -575,7 +614,7 @@ func (p *Planner) streamRead(rng *rand.Rand, tn string) TxOp {
 		step.SQL += " WHERE _seq >= $p1 ORDER BY _seq"
 		step.Params = []history.Value{history.Uint64Value(uint64(1 + rng.IntN(20)))}
 	}
-	return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{step}}
+	return QueryStepOp(tn, step)
 }
 
 // streamFinalReads returns the Queries that read every event of each Stream
@@ -587,17 +626,17 @@ func (p *Planner) streamRead(rng *rand.Rand, tn string) TxOp {
 func StreamFinalReads(tenants []string) []TxOp {
 	var ops []TxOp
 	for _, s := range LoadStreams {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT SELECT * FROM " + s.Name}}})
+		ops = append(ops, QueryStepOp("", history.Step{SQL: "CROSS TENANT SELECT * FROM " + s.Name}))
 	}
 	for _, sql := range []string{"SELECT * FROM " + GlobalKeepStream, "SELECT * FROM " + EmptyStream, "CROSS TENANT SELECT * FROM " + OrgStream} {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: sql}}})
+		ops = append(ops, QueryStepOp("", history.Step{SQL: sql}))
 	}
 	for _, tn := range tenants {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "SELECT * FROM " + KeepStream}}})
+		ops = append(ops, QueryStepOp(tn, history.Step{SQL: "SELECT * FROM " + KeepStream}))
 	}
-	ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT " + ScheduledRead}}})
+	ops = append(ops, QueryStepOp("", history.Step{SQL: "CROSS TENANT " + ScheduledRead}))
 	for _, tn := range tenants {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: ScheduledRead}}})
+		ops = append(ops, QueryStepOp(tn, history.Step{SQL: ScheduledRead}))
 	}
 	return ops
 }
@@ -632,7 +671,7 @@ func PromoteOps(life int, tenants []string) []TxOp {
 			read.SQL = "SELECT _seq FROM " + GlobalKeepStream + " WHERE _seq < 1"
 		}
 		m := FinalMarkers + int64(life)*promoteMarkers + int64(k)
-		ops = append(ops, TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{read, MarkerStepIn(tn, m)}})
+		ops = append(ops, ExecuteTxOp(tn, read, MarkerStepIn(tn, m)))
 	}
 	return ops
 }
@@ -689,5 +728,5 @@ func (p *Planner) skipEmitOp(rng *rand.Rand, tn string) TxOp {
 	if rng.IntN(2) == 0 {
 		sql.WriteString(" RETURNING _receipt")
 	}
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: sql.String(), Params: params}})}
+	return ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: sql.String(), Params: params}})...)
 }

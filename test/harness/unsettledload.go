@@ -192,8 +192,8 @@ func (cw *consumerWorker) unsettledProbe(ctx context.Context, stop *atomic.Bool)
 func (cw *consumerWorker) emitLinked(ctx context.Context) error {
 	cw.markers++
 	st := history.Step{SQL: "EMIT INTO " + workload.TpqQueue + " (t, type, payload, lk) VALUES ($p1, $p2, $p3, 1)", Params: []history.Value{history.Int64Value(7), history.StringValue(workload.CwJobType), history.BytesValue([]byte(workload.EventTag(cw.markers, 0)))}}
-	op := workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{st, workload.MarkerStep(cw.markers)}}
-	_, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
+	op := workload.ExecuteTxOp("", st, workload.MarkerStep(cw.markers))
+	_, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec)
 	return err
 }
 
@@ -777,8 +777,8 @@ type scheduledProbe struct {
 func (cw *consumerWorker) scheduleForExtend(ctx context.Context, tn string, sched *scheduledProbe) (bool, error) {
 	cw.markers++
 	st := history.Step{SQL: "EMIT INTO " + workload.KeepStream + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 RETURNING _receipt", Params: []history.Value{history.StringValue(workload.CwJobType), history.BytesValue([]byte(workload.EventTag(cw.markers, 0))), workload.PeriodValue(24 * time.Hour)}}
-	op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{st, workload.MarkerStepIn(tn, cw.markers)}}
-	o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
+	op := workload.ExecuteTxOp(tn, st, workload.MarkerStepIn(tn, cw.markers))
+	o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec)
 	if err != nil || o != history.OK {
 		return true, err
 	}

@@ -76,7 +76,7 @@ const streamCompactTruncateMarker = workload.FinalMarkers - 2048
 // shard of compactTenant keeps one live record of three.
 func streamCompactTruncateOp() workload.TxOp {
 	tn := compactTruncatedTenant()
-	return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: []history.Step{{SQL: "TRUNCATE STREAM " + workload.CwWorkStream}, workload.MarkerStepIn(tn, streamCompactTruncateMarker)}}
+	return workload.ExecuteTxOp(tn, history.Step{SQL: "TRUNCATE STREAM " + workload.CwWorkStream}, workload.MarkerStepIn(tn, streamCompactTruncateMarker))
 }
 
 // streamSeedOp returns a batch that emits one event carrying streamFlipValue
@@ -84,16 +84,13 @@ func streamCompactTruncateOp() workload.TxOp {
 // finish.
 func streamSeedOp() workload.TxOp {
 	payload := append([]byte(workload.EventTag(streamSeedMarker, 0)), []byte(streamFlipValue)...)
-	return workload.TxOp{
-		Method: history.MethodExecuteTx,
-		Steps: []history.Step{
-			{
-				SQL:    "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
-				Params: []history.Value{history.StringValue(workload.EventTypes[0]), history.BytesValue(payload)},
-			},
-			workload.MarkerStep(streamSeedMarker),
+	return workload.ExecuteTxOp("",
+		history.Step{
+			SQL:    "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
+			Params: []history.Value{history.StringValue(workload.EventTypes[0]), history.BytesValue(payload)},
 		},
-	}
+		workload.MarkerStep(streamSeedMarker),
+	)
 }
 
 // streamCompactCheckpointOp returns a batch large enough (~4.5 KiB) to exceed
@@ -101,16 +98,13 @@ func streamSeedOp() workload.TxOp {
 func streamCompactCheckpointOp(seq int) workload.TxOp {
 	m := streamCompactCheckpointMarker - int64(seq)
 	key := int64(workload.UniqueKeys) + 100000 + int64(seq)
-	return workload.TxOp{
-		Method: history.MethodExecuteTx,
-		Steps: []history.Step{
-			{
-				SQL:    "INSERT INTO t0 (k, w, b, n) VALUES ($p1, $p2, true, 1)",
-				Params: []history.Value{history.Int64Value(key), history.StringValue(strings.Repeat("c", 4600))},
-			},
-			workload.MarkerStep(m),
+	return workload.ExecuteTxOp("",
+		history.Step{
+			SQL:    "INSERT INTO t0 (k, w, b, n) VALUES ($p1, $p2, true, 1)",
+			Params: []history.Value{history.Int64Value(key), history.StringValue(strings.Repeat("c", 4600))},
 		},
-	}
+		workload.MarkerStep(m),
+	)
 }
 
 // streamSegmentFiles returns the paths of generation-0 and compacted (gen >= 1)

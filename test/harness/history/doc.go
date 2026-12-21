@@ -15,4 +15,16 @@
 //
 // ModelOf applies committed entries to an empty Model without a State
 // Machine, and CheckModel compares the layers of a State Machine with it.
+//
+// # Invariants
+//
+//   - Request.Body is a sealed union of ExecuteTxRequest, QueryRequest, and
+//     TransactionRequest; JSON decoding rejects unknown members and members
+//     belonging to another method.
+//   - Probe descriptors (ExecuteTxProbe, QueryProbe, TransactionProbe) are
+//     sealed value types stored inside InvokeRequestEvent.Request.Body so
+//     crash-truncated histories retain every probe descriptor alongside
+//     StepEvent.CommitStep.
+//   - JSON decoding rejects unknown probe tags, empty limits on
+//     LimitQueryProbe, and limit fields on non-limit QueryProbe variants.
 package history

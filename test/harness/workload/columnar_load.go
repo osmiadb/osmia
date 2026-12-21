@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -107,13 +108,13 @@ func ColumnarCreateSteps() []history.Step {
 // tenant of the others.
 func ColumnarFinalReads() []TxOp {
 	ops := []TxOp{
-		{Method: history.MethodQuery, Steps: []history.Step{SelectAll(AnPlan)}},
-		{Method: history.MethodQuery, Steps: []history.Step{SelectAll(AnGlob)}},
-		{Method: history.MethodQuery, Steps: []history.Step{SelectAll(CLGlob)}},
+		QueryStepOp("", SelectAll(AnPlan)),
+		QueryStepOp("", SelectAll(AnGlob)),
+		QueryStepOp("", SelectAll(CLGlob)),
 	}
 	for _, tt := range AnTypes {
 		for _, name := range []string{AnOrg(tt), AnEv(tt)} {
-			ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT " + SelectAll(name).SQL}}})
+			ops = append(ops, QueryStepOp("", history.Step{SQL: "CROSS TENANT " + SelectAll(name).SQL}))
 		}
 	}
 	return ops
@@ -136,7 +137,7 @@ func (p *Planner) ColumnarPlan(rng *rand.Rand) []TxOp {
 		add(op)
 	}
 	clLo := CLBulkIDs + (p.Markers+1)*CLBulkSpan
-	add(TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{p.CLRows(rng, clLo)})})
+	add(ExecuteTxOp("", p.Marked([]history.Step{p.CLRows(rng, clLo)})...))
 
 	refusals := p.CLRefusals(dev)
 	for _, i := range rng.Perm(len(refusals)) {
@@ -144,22 +145,27 @@ func (p *Planner) ColumnarPlan(rng *rand.Rand) []TxOp {
 	}
 
 	q := history.Int64Value(gLo + int64(gN)/4)
-	add(TxOp{Method: history.MethodExecuteTx, Wait: CLStepWait, Steps: p.Marked([]history.Step{{
+	upd := ExecuteTxOp("", p.Marked([]history.Step{{
 		SQL: "UPDATE " + AnGlob + " SET n = n + 1, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []history.Value{p.Writer(), history.Int64Value(gLo), q},
-	}})})
+	}})...)
+	upd.Wait = CLStepWait
+	add(upd)
 	del := history.Int64Value(devLo + int64(min(devN, 30)))
-	add(TxOp{Method: history.MethodExecuteTx, Tenant: dev, Steps: p.MarkedIn(dev, []history.Step{{
+	add(ExecuteTxOp(dev, p.MarkedIn(dev, []history.Step{{
 		SQL: "DELETE FROM " + AnEv("h_dev") + " WHERE id >= $p1 AND id < $p2", Params: []history.Value{history.Int64Value(devLo), del},
-	}})})
+	}})...))
 
 	add(p.CLOpenView(rng, clLo))
 
 	add(p.DDLOp([]history.Step{{SQL: "ALTER TABLE " + AnGlob + " ADD COLUMN cx Nullable(INT64)"}}))
-	set := TxOp{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: p.Marked([]history.Step{{
+	set := ExecuteTxOp("", p.Marked([]history.Step{{
 		SQL: "UPDATE " + AnGlob + " SET cx = n, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []history.Value{p.Writer(), q, history.Int64Value(gLo + int64(gN)/4 + 32)},
-	}})}
+	}})...)
+	set.MinLatestCatalog = true
 	add(set)
-	add(TxOp{Method: history.MethodQuery, MinLatestCatalog: true, Wait: CLStepWait, Steps: []history.Step{{SQL: "SELECT count(*) AS c, sum(e.cx) AS s, count(e.cx) AS n FROM " + AnGlob + " AS e WHERE e.n >= $p1", Params: []history.Value{history.Int64Value(0)}}}})
+	aggQ := QueryStepOp("", history.Step{SQL: "SELECT count(*) AS c, sum(e.cx) AS s, count(e.cx) AS n FROM " + AnGlob + " AS e WHERE e.n >= $p1", Params: []history.Value{history.Int64Value(0)}})
+	aggQ.MinLatestCatalog, aggQ.Wait = true, CLStepWait
+	add(aggQ)
 	add(p.DDLOp([]history.Step{{SQL: "ALTER TABLE " + AnGlob + " DROP COLUMN cx"}}))
 	add(p.DDLOp([]history.Step{{SQL: "ALTER TABLE " + AnGlob + " DROP INDEX (at)"}}))
 
@@ -167,13 +173,17 @@ func (p *Planner) ColumnarPlan(rng *rand.Rand) []TxOp {
 	if rng.IntN(2) == 0 {
 		removal = "TRUNCATE TABLE " + AnEv("h_dev")
 	}
-	add(TxOp{Method: history.MethodExecuteTx, Tenant: dev, Wait: CLStepWait, Steps: p.MarkedIn(dev, []history.Step{{SQL: removal}})})
+	remOp := ExecuteTxOp(dev, p.MarkedIn(dev, []history.Step{{SQL: removal}})...)
+	remOp.Wait = CLStepWait
+	add(remOp)
 	if third != "" {
-		add(TxOp{Method: history.MethodExecuteTx, Tenant: third, Steps: p.MarkedIn(third, []history.Step{{SQL: "TRUNCATE TABLE " + AnEv(RefTypeName(third))}})})
+		add(ExecuteTxOp(third, p.MarkedIn(third, []history.Step{{SQL: "TRUNCATE TABLE " + AnEv(RefTypeName(third))}})...))
 	}
 	// A read of the events of every tenant after the rewrites that the
 	// removals start.
-	add(TxOp{Method: history.MethodQuery, Wait: CLStepWait, Steps: []history.Step{{SQL: "CROSS TENANT SELECT count(*) AS c, sum(e.n) AS s, approx_count_distinct(e.s) AS d FROM " + AnEv("h_dev") + " AS e"}}})
+	finalQ := QueryStepOp("", history.Step{SQL: "CROSS TENANT SELECT count(*) AS c, sum(e.n) AS s, approx_count_distinct(e.s) AS d FROM " + AnEv("h_dev") + " AS e"})
+	finalQ.Wait = CLStepWait
+	add(finalQ)
 	return ops
 }
 
@@ -197,9 +207,9 @@ func (p *Planner) CLBulk(rng *rand.Rand, tn, name string, sizes ...int) (lo int6
 		steps = append(steps, history.Step{SQL: "INSERT INTO " + name + " (" + AnEventColumns + ") SELECT * FROM unnest($p1) AS u(" + AnEventColumns + ")", Params: []history.Value{history.ArrayValue(rows...)}})
 	}
 	if tn == "" {
-		return lo, n, TxOp{Method: history.MethodExecuteTx, Steps: p.Marked(steps)}
+		return lo, n, ExecuteTxOp("", p.Marked(steps)...)
 	}
-	return lo, n, TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)}
+	return lo, n, ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
 }
 
 // clRows returns the insert of clRows rows into clGlob, with the IDs from
@@ -221,9 +231,9 @@ func (p *Planner) CLRows(rng *rand.Rand, lo int64) history.Step {
 // checkpoint makes the rewrite durable. The Transaction then reads every row
 // of its snapshot through the old file, and rolls back.
 func (p *Planner) CLOpenView(rng *rand.Rand, lo int64) TxOp {
-	mark := TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{
+	mark := ExecuteTxOp("", p.Marked([]history.Step{{
 		SQL: "UPDATE " + CLGlob + " SET n = n + 1, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []history.Value{p.Writer(), history.Int64Value(lo), history.Int64Value(lo + CLRows/2)},
-	}})}
+	}})...)
 	var tuples []string
 	var params []history.Value
 	pad := history.StringValue(strings.Repeat("v", 600))
@@ -231,16 +241,26 @@ func (p *Planner) CLOpenView(rng *rand.Rand, lo int64) TxOp {
 		tuples = append(tuples, "("+ParamMarks(len(params), 4)+")")
 		params = append(params, history.Int64Value(lo+CLRows+int64(i)), history.Int64Value(int64(rng.IntN(41)-20)), pad, p.Writer())
 	}
-	after := TxOp{Method: history.MethodExecuteTx, Wait: CLStepWait, Steps: p.Marked([]history.Step{{SQL: "INSERT INTO " + CLGlob + " (id, n, s, w) VALUES " + strings.Join(tuples, ", "), Params: params}})}
-	settle := TxOp{Method: history.MethodQuery, Wait: CLStepWait, Steps: []history.Step{{SQL: "SELECT count(*) AS c FROM " + CLGlob + " AS e WHERE e.id >= $p1", Params: []history.Value{history.Int64Value(lo + CLRows)}}}}
+	after := ExecuteTxOp("", p.Marked([]history.Step{{SQL: "INSERT INTO " + CLGlob + " (id, n, s, w) VALUES " + strings.Join(tuples, ", "), Params: params}})...)
+	after.Wait = CLStepWait
+	settle := QueryStepOp("", history.Step{SQL: "SELECT count(*) AS c FROM " + CLGlob + " AS e WHERE e.id >= $p1", Params: []history.Value{history.Int64Value(lo + CLRows)}})
+	settle.Wait = CLStepWait
 	return TxOp{
-		Method:      history.MethodTransaction,
-		Wait:        CLStepWait,
-		Steps:       []history.Step{{SQL: "SELECT n, w FROM " + CLGlob + " WHERE id = $p1", Params: []history.Value{history.Int64Value(lo)}}},
-		Between:     &mark,
-		BetweenMore: []TxOp{after, settle},
-		Decide: func([]history.StepResult) ([]history.Step, bool) {
-			return []history.Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, count(*) FILTER (WHERE e.s = 'a') AS a FROM " + CLGlob + " AS e"}}, true
+		Wait: CLStepWait,
+		Body: TransactionBody{
+			Steps: []history.Step{{SQL: "SELECT n, w FROM " + CLGlob + " WHERE id = $p1", Params: []history.Value{history.Int64Value(lo)}}},
+			Decide: func([]history.StepResult) ([]history.Step, bool) {
+				return []history.Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, count(*) FILTER (WHERE e.s = 'a') AS a FROM " + CLGlob + " AS e"}}, true
+			},
+			Rollback:    false,
+			ReadOnly:    false,
+			StepRefusal: false,
+			Idempotency: opt.None[TxIdempotency](),
+			Commit:      opt.None[TxCommitSteps](),
+			Cut:         opt.None[TxStreamCut](),
+			Sched:       opt.None[SchedFill](),
+			Settlements: nil,
+			Between:     opt.Some(NewBetweenPlain(mark, after, settle)),
 		},
 	}
 }
@@ -259,15 +279,11 @@ func (p *Planner) CLRefusals(tn string) []TxOp {
 		return "SELECT date_trunc('second', e.at, 'UTC') AS b, count(*) AS c, approx_count_distinct(e.s) AS d FROM " + name + " AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 second' TIME ZONE 'UTC'"
 	}
 	ev := AnEv(RefTypeName(tn))
-	limited := func(op TxOp, limit string) TxOp {
-		op.LimitProbe = limit
-		return op
-	}
 	return []TxOp{
-		limited(TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: fill(ev), Params: []history.Value{f, to}}}}, "fill_buckets"),
-		limited(TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT " + fill(ev), Params: []history.Value{f, to}}}}, "fill_buckets"),
-		limited(TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: fill(AnGlob), Params: []history.Value{f, to}}}}, "fill_buckets"),
-		limited(clMemoryProbe(tn, ev), "statement_memory"),
+		QueryProbeOp(tn, history.Step{SQL: fill(ev), Params: []history.Value{f, to}}, history.LimitQueryProbe("fill_buckets")),
+		QueryProbeOp("", history.Step{SQL: "CROSS TENANT " + fill(ev), Params: []history.Value{f, to}}, history.LimitQueryProbe("fill_buckets")),
+		QueryProbeOp("", history.Step{SQL: fill(AnGlob), Params: []history.Value{f, to}}, history.LimitQueryProbe("fill_buckets")),
+		clMemoryProbe(tn, ev),
 	}
 }
 
@@ -286,8 +302,8 @@ func clMemoryProbe(tn, ev string) TxOp {
 		"b4 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b3), " +
 		"b5 AS (SELECT s || s || s || s || s || s || s || s AS s FROM b4), " +
 		"u AS (SELECT '1' || s || $p2 AS x FROM b5 UNION SELECT '2' || s || $p2 AS x FROM b5 UNION SELECT '3' || s || $p2 AS x FROM b5 UNION ALL SELECT e.s AS x FROM "
-	return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{
+	return QueryProbeOp(tn, history.Step{
 		SQL:    sql + ev + " AS e) SELECT approx_count_distinct(x) AS d, count(*) FILTER (WHERE x <> '') AS c FROM u",
 		Params: []history.Value{history.StringValue(strings.Repeat("a", 1023)), history.StringValue(strings.Repeat("b", 32408))},
-	}}}
+	}, history.LimitQueryProbe("statement_memory"))
 }

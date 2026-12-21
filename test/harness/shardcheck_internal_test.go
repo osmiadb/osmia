@@ -2,6 +2,7 @@ package harness
 
 import (
 	"fmt"
+	"github.com/osmiadb/osmia/internal/opt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -29,16 +30,18 @@ import (
 )
 
 func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
-	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: workload.CreateRuleTables[0]}, // np
-			{SQL: workload.CreateRuleTables[2]}, // ap
-			{SQL: workload.CreateRuleTables[5]}, // bm
-			{SQL: workload.CreateRuleTables[6]}, // tn_bm
-		}, Key: workload.DDLMarkerKey(1)},
-	}
+	ddlOp := workload.ExecuteTxOp("",
+		history.Step{SQL: workload.CreateTenantType},
+		history.Step{SQL: workload.CreateMarkerTable},
+		history.Step{SQL: workload.CreateRuleTables[0]}, // np
+		history.Step{SQL: workload.CreateRuleTables[2]}, // ap
+		history.Step{SQL: workload.CreateRuleTables[5]}, // bm
+		history.Step{SQL: workload.CreateRuleTables[6]}, // tn_bm
+	)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
+	reqs := []workload.TxOp{ddlOp}
 	_, _, merged := runScript(t, reqs, []history.Outcome{history.OK})
 	smBytes := merged.Tables[string(keyspace.ShardMapKey())]
 	if smBytes == "" {
@@ -157,13 +160,16 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 }
 
 func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T) {
-	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{
-			{SQL: workload.CreateMarkerTable},
-			{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, {SQL: workload.CreateRuleTables[0]},
-			{SQL: workload.GlobalKeepSpec.Create()},
-		}, Key: workload.DDLMarkerKey(1)},
-	}
+	ddlOp := workload.ExecuteTxOp("",
+		history.Step{SQL: workload.CreateMarkerTable},
+		history.Step{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"},
+		history.Step{SQL: workload.CreateRuleTables[0]},
+		history.Step{SQL: workload.GlobalKeepSpec.Create()},
+	)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
+	reqs := []workload.TxOp{ddlOp}
 	_, _, merged := runScript(t, reqs, []history.Outcome{history.OK})
 	smBytes := merged.Tables[string(keyspace.ShardMapKey())]
 	sm, err := shardmap.Unmarshal([]byte(smBytes))
@@ -399,15 +405,19 @@ func refKVScript(t *testing.T) (string, check.State, history.Model) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	ddl := slices.Concat(workload.TenantTypeCreateSteps(), []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}}, workload.KTCreateSteps())
+	ddlOp := workload.ExecuteTxOp("", ddl...)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: ddl, Key: workload.DDLMarkerKey(1)},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{
-			{SQL: "INSERT INTO " + workload.KTSh + " (k, v, label, w) VALUES (0, 0, 'L0', 'm2'), (1, 1, 'L1', 'm2'), (2, 2, 'L2', 'm2')"},
-			{SQL: "INSERT INTO " + workload.KTGlob + " (k, v, w) VALUES (0, 0, 'm2')"},
+		ddlOp,
+		workload.ExecuteTxOp("",
+			history.Step{SQL: "INSERT INTO " + workload.KTSh + " (k, v, label, w) VALUES (0, 0, 'L0', 'm2'), (1, 1, 'L1', 'm2'), (2, 2, 'L2', 'm2')"},
+			history.Step{SQL: "INSERT INTO " + workload.KTGlob + " (k, v, w) VALUES (0, 0, 'm2')"},
 			workload.MarkerStep(2),
-		}},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "DELETE FROM " + workload.KTSh + " WHERE k = 1"}, {SQL: "UPDATE " + workload.KTSh + " SET v = 7 WHERE k = 2"}, workload.MarkerStep(3)}},
-		{Method: history.MethodExecuteTx, Tenant: ttOrg, Steps: []history.Step{{SQL: "INSERT INTO " + workload.KTWs + " (name, w) VALUES ('ws', 'm4')"}, workload.MarkerStepIn(ttOrg, 4)}},
+		),
+		workload.ExecuteTxOp("", history.Step{SQL: "DELETE FROM " + workload.KTSh + " WHERE k = 1"}, history.Step{SQL: "UPDATE " + workload.KTSh + " SET v = 7 WHERE k = 2"}, workload.MarkerStep(3)),
+		workload.ExecuteTxOp(ttOrg, history.Step{SQL: "INSERT INTO " + workload.KTWs + " (name, w) VALUES ('ws', 'm4')"}, workload.MarkerStepIn(ttOrg, 4)),
 	}
 	rec := &recorder{}
 	if _, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
@@ -502,16 +512,18 @@ func sharedTableID(t *testing.T, m history.Model) uint64 {
 // its tenant, a key on Meta, and a key of a SHARED table are violations of
 // SH-1. The checks of the state report a key of a table with no descriptor.
 func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
-	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: workload.CreateRuleTables[0]}, // np
-			{SQL: workload.CreateRuleTables[2]}, // ap
-			{SQL: workload.CreateRuleTables[5]}, // bm
-			{SQL: workload.CreateRuleTables[6]}, // tn_bm
-		}, Key: workload.DDLMarkerKey(1)},
-	}
+	ddlOp := workload.ExecuteTxOp("",
+		history.Step{SQL: workload.CreateTenantType},
+		history.Step{SQL: workload.CreateMarkerTable},
+		history.Step{SQL: workload.CreateRuleTables[0]}, // np
+		history.Step{SQL: workload.CreateRuleTables[2]}, // ap
+		history.Step{SQL: workload.CreateRuleTables[5]}, // bm
+		history.Step{SQL: workload.CreateRuleTables[6]}, // tn_bm
+	)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
+	reqs := []workload.TxOp{ddlOp}
 	_, _, merged := runScript(t, reqs, []history.Outcome{history.OK})
 	smBytes := merged.Tables[string(keyspace.ShardMapKey())]
 	sm, err := shardmap.Unmarshal([]byte(smBytes))

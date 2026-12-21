@@ -360,7 +360,8 @@ func (cc *Checker) redriveDrains(env Env) uint64 {
 			continue
 		}
 		ex, isExec := op.Request.ExecuteTx()
-		if !isExec || !ex.RedriveProbe || op.Outcome != history.Fail || op.Reason != reasons.TxTooLarge.Reason() || op.ErrorLimit != "writes" {
+		pr, hasProbe := ex.Probe.Get()
+		if !isExec || !hasProbe || pr != history.RedriveExecuteTxProbe() || op.Outcome != history.Fail || op.Reason != reasons.TxTooLarge.Reason() || op.ErrorLimit != "writes" {
 			continue
 		}
 		moved := false

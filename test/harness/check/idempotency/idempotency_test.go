@@ -320,7 +320,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		runProbe := func(outcome history.Outcome, reason string, replayedResp, probeCommitted bool) *checkcore.Findings {
 			probe := history.Op{
 				Worker: 0, Invoked: 2, Ended: 3, Outcome: outcome, Reason: reason,
-				Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kr"), KeyReuseProbe: true}},
+				Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kr"), Probe: opt.Some(history.KeyReuseExecuteTxProbe())}},
 			}
 			if replayedResp {
 				probe.Response = &history.Response{Replayed: true}
@@ -366,8 +366,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 
 		opsCut := []history.Op{
 			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Cut: true, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("krcut"), Steps: []history.Step{workload.MarkerStep(1)}}}},
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}},
-			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), Probe: opt.Some(history.KeyReuseExecuteTxProbe()), Steps: []history.Step{workload.MarkerStep(2)}}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), Probe: opt.Some(history.KeyReuseExecuteTxProbe()), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 		}
 		hCut, idxCut, _ := newTestState(opsCut, map[int][]logentry.LSN{}, nil, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
 		parseAndGroup(t, hCut, idxCut)

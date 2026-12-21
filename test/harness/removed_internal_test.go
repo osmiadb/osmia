@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json/v2"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/opt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -43,10 +44,14 @@ const (
 func dropRequests() []workload.TxOp {
 	marked := func(m int64, steps ...history.Step) workload.TxOp {
 		marker := history.Step{SQL: "INSERT INTO " + workload.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(m)}}
-		return workload.TxOp{Method: history.MethodExecuteTx, Steps: append(steps, marker)}
+		return workload.ExecuteTxOp("", append(steps, marker)...)
 	}
 	ddl := func(m int64, steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps, Key: workload.DDLMarkerKey(m)}
+		op := workload.ExecuteTxOp("", steps...)
+		ex, _ := op.ExecuteTx()
+		ex.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(m), TTLSeconds: 0})
+		op.Body = ex
+		return op
 	}
 	insert := func(table string, k int64) history.Step {
 		return history.Step{SQL: "INSERT INTO " + table + " " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(k), history.StringValue("g"), history.NullValue(), history.Int64Value(workload.StartAmount)}}
@@ -54,12 +59,12 @@ func dropRequests() []workload.TxOp {
 	return append(scriptRequests(),
 		marked(markerInsertC, insert("t1", 1)),
 		ddl(markerDropC, workload.DropData("t1", false)),
-		workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{workload.SelectAll("t1")}},
+		workload.QueryStepOp("", workload.SelectAll("t1")),
 		marked(9, insert("t1", 2)),
 		ddl(10, workload.DropData("t1", true)),
 		ddl(markerRecreateT0, workload.DropData("t0", true), history.Step{SQL: workload.CreateData("t0", false)}),
 		marked(markerInsertT0, insert("t0", 5)),
-		workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{workload.SelectAll("t0")}},
+		workload.QueryStepOp("", workload.SelectAll("t0")),
 	)
 }
 

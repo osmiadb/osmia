@@ -1435,7 +1435,7 @@ func TestTheScenesOfTheConsumersCountARedriveWhileDelivering(t *testing.T) {
 func TestTheScenesOfTheConsumersCountTheRedrivesWithALimitAfterAProbe(t *testing.T) {
 	probe := dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 0)
 	ex, _ := probe.Request.ExecuteTx()
-	ex.RedriveProbe = true
+	ex.Probe = opt.Some(history.RedriveExecuteTxProbe())
 	probe.Request.Body = ex
 	probe.Outcome, probe.Reason, probe.ErrorLimit, probe.Response = history.Fail, "TX_TOO_LARGE", "writes", nil
 	for _, tc := range []struct {

@@ -21,5 +21,5 @@ func FlipSetupStep() history.Step {
 
 // FlipFinalRead returns the Query of the row of FlipTable.
 func FlipFinalRead() TxOp {
-	return TxOp{Method: history.MethodQuery, Steps: []history.Step{SelectAll(FlipTable)}}
+	return QueryStepOp("", SelectAll(FlipTable))
 }

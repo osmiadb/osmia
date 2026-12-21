@@ -29,10 +29,10 @@ import (
 // offset, or of time_bucket, with aggregate functions with FILTER, with
 // approx_count_distinct, and with approx_percentile: with a tenant, without
 // one on an_g, and CROSS TENANT, also with a condition on the TENANT KEY
-// column that narrows the tenants. They send pairs of reads in one batch
-// (foldPairTag): a condition over the path of the links into an_plan, which
-// is constant for each tenant, such as <col> + <path> < $bound, and the
-// same condition with the value from a subquery. They send the first of a
+// column that narrows the tenants. They send pairs of reads in one batch using
+// history.FoldPairExecuteTxProbe: a condition over the path of the links into
+// an_plan, which is constant for each tenant, such as <col> + <path> < $bound,
+// and the same condition with the value from a subquery. They send the first of a
 // pair alone too, with a tenant and CROSS TENANT. They send queries that the
 // rules of FILL refuse, and approx_percentile with a p outside 0 to 1. The
 // load keeps the buckets of a FILL that succeeds at anMaxBuckets or fewer.
@@ -123,7 +123,9 @@ func (p *Planner) AnalyticsTenantSetup(rng *rand.Rand) []TxOp {
 			steps = append(steps, history.Step{SQL: "INSERT INTO " + AnOrg(tt) + " (plan_id, w) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(int64(1 + i%len(anPlans))), p.Writer()}})
 		}
 		steps = append(steps, p.anInsert(rng, AnEv(tt), 0, 8))
-		ops = append(ops, TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), MinLatestCatalog: true})
+		op := ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
+		op.MinLatestCatalog = true
+		ops = append(ops, op)
 	}
 	return ops
 }
@@ -135,21 +137,21 @@ func (p *Planner) AnalyticsOp(rng *rand.Rand) []TxOp {
 	tt := RefTypeName(tn)
 	switch k := rng.IntN(100); {
 	case k < 15:
-		return []TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, p.anWrites(rng, tn))}}
+		return []TxOp{ExecuteTxOp(tn, p.MarkedIn(tn, p.anWrites(rng, tn))...)}
 	case k < 20:
-		return []TxOp{{Method: history.MethodExecuteTx, Steps: p.Marked(p.anSharedWrites(rng))}}
+		return []TxOp{ExecuteTxOp("", p.Marked(p.anSharedWrites(rng))...)}
 	case k < 40:
-		return []TxOp{{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{p.anFill(rng, AnEv(tt), "")}}}
+		return []TxOp{QueryStepOp(tn, p.anFill(rng, AnEv(tt), ""))}
 	case k < 50:
-		return []TxOp{{Method: history.MethodQuery, Steps: []history.Step{p.anFill(rng, AnGlob, "")}}}
+		return []TxOp{QueryStepOp("", p.anFill(rng, AnGlob, ""))}
 	case k < 58:
-		return []TxOp{{Method: history.MethodQuery, Steps: []history.Step{p.anFill(rng, AnEv(tt), "CROSS TENANT ")}}}
+		return []TxOp{QueryStepOp("", p.anFill(rng, AnEv(tt), "CROSS TENANT "))}
 	case k < 68:
-		return []TxOp{{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{p.anSketches(rng, AnEv(tt), "")}}}
+		return []TxOp{QueryStepOp(tn, p.anSketches(rng, AnEv(tt), ""))}
 	case k < 76:
-		return []TxOp{{Method: history.MethodQuery, Steps: []history.Step{p.anSketches(rng, AnEv(tt), "CROSS TENANT ")}}}
+		return []TxOp{QueryStepOp("", p.anSketches(rng, AnEv(tt), "CROSS TENANT "))}
 	case k < 80:
-		return []TxOp{{Method: history.MethodQuery, Steps: []history.Step{p.anSketches(rng, AnGlob, "")}}}
+		return []TxOp{QueryStepOp("", p.anSketches(rng, AnGlob, ""))}
 	case k < 92:
 		return []TxOp{p.anFoldPair(rng, tn)}
 	}
@@ -422,16 +424,15 @@ func tenantKeyValue(tn string) (history.Value, error) {
 	return history.StringValue(id), nil
 }
 
-// anFoldPair returns a read-only batch with the tenant tn of the two reads
-// of foldPairTag: a condition over the links of the events into an_plan,
-// and the same condition with the value of a subquery of an_plan. Now and
-// then it returns a Query of the first alone instead: with tn, or CROSS
-// TENANT, which reads the events of every tenant of the tenant type of tn,
-// each with its own plan. Most conditions are <col> + <path> < $bound,
-// whose bound is next to the values of the column, so that the condition is
-// TRUE for some events and FALSE for others, and plan 3 and plan 4
-// overflow. The others test a value of the plan alone, which is constant
-// for each tenant.
+// anFoldPair returns a read-only FoldPairOp with the tenant tn: a condition
+// over the links of the events into an_plan, and the same condition with the
+// value of a subquery of an_plan. Now and then it returns a Query of the
+// first alone instead: with tn, or CROSS TENANT, which reads the events of
+// every tenant of the tenant type of tn, each with its own plan. Most
+// conditions are <col> + <path> < $bound, whose bound is next to the values
+// of the column, so that the condition is TRUE for some events and FALSE for
+// others, and plan 3 and plan 4 overflow. The others test a value of the plan
+// alone, which is constant for each tenant.
 func (p *Planner) anFoldPair(rng *rand.Rand, tn string) TxOp {
 	tt := RefTypeName(tn)
 	sub := func(off string) string {
@@ -465,18 +466,17 @@ func (p *Planner) anFoldPair(rng *rand.Rand, tn string) TxOp {
 		params = []history.Value{bounds[pc.col]}
 	}
 	read := func(cond string) history.Step {
-		return history.Step{SQL: FoldPairTag + "SELECT e.id, e." + col + " FROM " + AnEv(tt) + " AS e WHERE " + cond, Params: params}
+		return history.Step{SQL: "SELECT e.id, e." + col + " FROM " + AnEv(tt) + " AS e WHERE " + cond, Params: params}
 	}
 	q := read(folded)
-	q.SQL = strings.TrimPrefix(q.SQL, FoldPairTag)
 	switch rng.IntN(6) {
 	case 0, 1:
 		q.SQL = "CROSS TENANT " + q.SQL
-		return TxOp{Method: history.MethodQuery, Steps: []history.Step{q}}
+		return QueryStepOp("", q)
 	case 2:
-		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{q}}
+		return QueryStepOp(tn, q)
 	}
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, ReadOnly: true, Steps: []history.Step{read(folded), read(other)}}
+	return FoldPairOp(tn, read(folded), read(other))
 }
 
 // anRefused returns a Query of anRefusals with the tenant tn.
@@ -496,12 +496,10 @@ func AnRefusals(tn string, from int64) []TxOp {
 	sel := "SELECT date_trunc('hour', e.at, 'UTC') AS b, count(*) AS c FROM " + ev + " AS e GROUP BY b FILL FROM $p1 TO $p2 "
 	tb := "SELECT time_bucket(INTERVAL '1 hour', e.at) AS b, count(*) AS c FROM " + ev + " AS e GROUP BY b FILL FROM $p1 TO $p2 "
 	query := func(sql string, params ...history.Value) TxOp {
-		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: sql, Params: params}}}
+		return QueryStepOp(tn, history.Step{SQL: sql, Params: params})
 	}
 	request := func(sql string, params ...history.Value) TxOp {
-		op := query(sql, params...)
-		op.Refusal = true
-		return op
+		return QueryProbeOp(tn, history.Step{SQL: sql, Params: params}, history.RefusalQueryProbe())
 	}
 	return []TxOp{
 		request(sel+"STEP '1 day' TIME ZONE 'UTC'", f, to),

@@ -350,31 +350,27 @@ func orderBy(t typeTable) string {
 // statements.
 func (p *Planner) TypeOp(rng *rand.Rand) TxOp {
 	l := p.Types
-	batch := func(steps []history.Step) TxOp { return TxOp{Method: history.MethodExecuteTx, Steps: steps} }
-	var op TxOp
+	var steps []history.Step
 	switch k := rng.IntN(100); {
 	case k < 45:
-		op = batch(p.Marked(p.typeWrites(rng)))
+		steps = p.Marked(p.typeWrites(rng))
 	case k < 55:
-		op = batch(p.typeReads(rng))
+		steps = p.typeReads(rng)
 	case k < 65:
-		op = batch(p.Marked(p.typeReads(rng)))
+		steps = p.Marked(p.typeReads(rng))
 	case k < 85:
-		op = TxOp{Method: history.MethodQuery, Steps: []history.Step{p.typeRead(rng)}}
+		return QueryStepOp("", p.typeRead(rng))
 	case k < 95:
-		op = batch(p.Marked(append(p.typeReads(rng), p.typeWrites(rng)...)))
+		steps = p.Marked(append(p.typeReads(rng), p.typeWrites(rng)...))
 	default:
 		t := l.tables[rng.IntN(len(l.tables))]
-		steps := []history.Step{{SQL: "TRUNCATE TABLE " + t.name}}
+		st := []history.Step{{SQL: "TRUNCATE TABLE " + t.name}}
 		if rng.IntN(2) == 0 {
-			steps = append(steps, p.typeInsert(rng, t))
+			st = append(st, p.typeInsert(rng, t))
 		}
-		op = batch(p.Marked(steps))
+		steps = p.Marked(st)
 	}
-	if op.Method == history.MethodExecuteTx && rng.IntN(100) < SameStatementsPercent {
-		op.Method, op.Rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
-	}
-	return op
+	return p.altMode(rng, ExecuteTxOp("", steps...))
 }
 
 // typeWrites returns one or two statements that write rows of the tables of
@@ -499,7 +495,7 @@ func (p *Planner) typeRead(rng *rand.Rand) history.Step {
 func (l *TypeLoad) FinalReads() []TxOp {
 	var ops []TxOp
 	for _, t := range l.tables {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM " + t.name + orderBy(t)}}})
+		ops = append(ops, QueryStepOp("", history.Step{SQL: "SELECT * FROM " + t.name + orderBy(t)}))
 	}
 	return ops
 }
@@ -1004,7 +1000,9 @@ func (p *Planner) ktTenantSetup() []TxOp {
 		default:
 			steps = []history.Step{{SQL: "INSERT INTO " + KTHten + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []history.Value{w}}}
 		}
-		ops = append(ops, TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), MinLatestCatalog: true})
+		op := ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
+		op.MinLatestCatalog = true
+		ops = append(ops, op)
 	}
 	return ops
 }
@@ -1016,8 +1014,16 @@ func (p *Planner) ktTenantSetup() []TxOp {
 func (p *Planner) TenantTypeOp(rng *rand.Rand) []TxOp {
 	ops := p.TenantTypeRequests(rng)
 	for i := range ops {
-		if ops[i].Refusal && rng.IntN(3) == 0 {
-			ops[i].Limit = time.Duration(1 + rng.Int64N(int64(2*time.Millisecond)))
+		if !ops[i].IsRefusal() || rng.IntN(3) != 0 {
+			continue
+		}
+		lim := time.Duration(1 + rng.Int64N(int64(2*time.Millisecond)))
+		if ex, ok := ops[i].ExecuteTx(); ok {
+			ex.Limit = lim
+			ops[i].Body = ex
+		} else if q, ok := ops[i].Query(); ok {
+			q.Limit = lim
+			ops[i].Body = q
 		}
 	}
 	return ops
@@ -1026,29 +1032,31 @@ func (p *Planner) TenantTypeOp(rng *rand.Rand) []TxOp {
 // tenantTypeRequests returns the requests of tenantTypeOp.
 func (p *Planner) TenantTypeRequests(rng *rand.Rand) []TxOp {
 	tn := ktTenants[rng.IntN(len(ktTenants))]
-	method := history.MethodExecuteTx
-	if rng.IntN(3) == 0 {
-		method = history.MethodTransaction
+	makeOp := func(tenant string, steps []history.Step) TxOp {
+		if rng.IntN(3) == 0 {
+			return InteractiveTxOp(tenant, steps...)
+		}
+		return ExecuteTxOp(tenant, steps...)
 	}
 	switch k := rng.IntN(100); {
 	case k < 30:
-		return []TxOp{{Method: method, Tenant: tn, Steps: p.MarkedIn(tn, p.ktWrites(rng, tn))}}
+		return []TxOp{makeOp(tn, p.MarkedIn(tn, p.ktWrites(rng, tn)))}
 	case k < 45:
 		read := p.ktRead(rng, tn)
 		if rng.IntN(2) == 0 {
-			return []TxOp{{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{read}}}
+			return []TxOp{QueryStepOp(tn, read)}
 		}
-		return []TxOp{{Method: method, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{read})}}
+		return []TxOp{makeOp(tn, p.MarkedIn(tn, []history.Step{read}))}
 	case k < 52:
 		return []TxOp{p.ktTenantRefused(rng, tn)}
 	case k < 62:
-		return []TxOp{{Method: method, Steps: p.Marked(p.ktGlobalWrites(rng))}}
+		return []TxOp{makeOp("", p.Marked(p.ktGlobalWrites(rng)))}
 	case k < 68:
 		return []TxOp{p.ktGlobalRead(rng)}
 	case k < 82:
 		return []TxOp{p.ktCrossRead(rng)}
 	case k < 87:
-		return []TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT"}})}}
+		return []TxOp{ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT"}})...)}
 	}
 	return p.ktForced(rng)
 }
@@ -1200,15 +1208,15 @@ func (p *Planner) ktTenantRefused(rng *rand.Rand, tn string) TxOp {
 		isSelect = true
 	case 3:
 		read := p.ktRead(rng, tn)
-		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "CROSS TENANT " + read.SQL, Params: read.Params}}, Refusal: true}
+		return QueryProbeOp(tn, history.Step{SQL: "CROSS TENANT " + read.SQL, Params: read.Params}, history.RefusalQueryProbe())
 	default:
 		step = history.Step{SQL: "UPDATE " + KTAcctP + " SET y = $p1 WHERE x = 0 AND y = 0", Params: []history.Value{history.Int64Value(5)}}
 		tn = ktTenants[2]
 	}
 	if rng.IntN(2) == 0 && isSelect {
-		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{step}, Refusal: true}
+		return QueryProbeOp(tn, step, history.RefusalQueryProbe())
 	}
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{step}), Refusal: true}
+	return ModeExecuteTxOp(tn, BatchRefusalProbe(), p.MarkedIn(tn, []history.Step{step})...)
 }
 
 // ktGlobalWrites returns statements without a tenant that write the SHARED
@@ -1241,7 +1249,6 @@ func (p *Planner) ktGlobalWrites(rng *rand.Rand) []history.Step {
 // TENANT, which the server refuses with INVALID_REQUEST.
 func (p *Planner) ktGlobalRead(rng *rand.Rand) TxOp {
 	var step history.Step
-	refusal := false
 	switch rng.IntN(4) {
 	case 0:
 		step = history.Step{SQL: "SELECT k, v, label, w FROM " + KTSh + " ORDER BY k"}
@@ -1250,12 +1257,16 @@ func (p *Planner) ktGlobalRead(rng *rand.Rand) TxOp {
 	case 2:
 		step = history.Step{SQL: "SELECT g.k, g.v, (SELECT s.label FROM " + KTSh + " AS s WHERE s.k = g.k) AS label FROM " + KTGlob + " AS g ORDER BY g.k"}
 	default:
-		step, refusal = history.Step{SQL: "SELECT o, k, cfg, w FROM " + KTDoc + " ORDER BY k"}, true
+		step = history.Step{SQL: "SELECT o, k, cfg, w FROM " + KTDoc + " ORDER BY k"}
+		if rng.IntN(2) == 0 {
+			return QueryProbeOp("", step, history.RefusalQueryProbe())
+		}
+		return ModeExecuteTxOp("", BatchRefusalProbe(), p.Marked([]history.Step{step})...)
 	}
 	if rng.IntN(2) == 0 {
-		return TxOp{Method: history.MethodQuery, Steps: []history.Step{step}, Refusal: refusal}
+		return QueryStepOp("", step)
 	}
-	return TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{step}), Refusal: refusal}
+	return ExecuteTxOp("", p.Marked([]history.Step{step})...)
 }
 
 // ktCrossReads are the CROSS TENANT reads of the tables of the load of the
@@ -1287,11 +1298,11 @@ var KTCrossRefused = []string{
 func (p *Planner) ktCrossRead(rng *rand.Rand) TxOp {
 	switch rng.IntN(10) {
 	case 0:
-		return TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: KTCrossRefused[rng.IntN(len(KTCrossRefused))]}}, Refusal: true}
+		return QueryProbeOp("", history.Step{SQL: KTCrossRefused[rng.IntN(len(KTCrossRefused))]}, history.RefusalQueryProbe())
 	case 1:
-		return TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{SQL: KTCrossReads[rng.IntN(len(KTCrossReads))]}}), Refusal: true}
+		return ModeExecuteTxOp("", BatchRefusalProbe(), p.Marked([]history.Step{{SQL: KTCrossReads[rng.IntN(len(KTCrossReads))]}})...)
 	}
-	return TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: KTCrossReads[rng.IntN(len(KTCrossReads))]}}}
+	return QueryStepOp("", history.Step{SQL: KTCrossReads[rng.IntN(len(KTCrossReads))]})
 }
 
 // ktForced returns a Transaction of a kind of Request.Forced with the
@@ -1303,36 +1314,24 @@ func (p *Planner) ktForced(rng *rand.Rand) []TxOp {
 	tn := KTForcedTenant
 	ownRead := history.Step{SQL: "SELECT d, k, n, w FROM " + KTDev + " WHERE k = 1"}
 	sharedRead := history.Step{SQL: "SELECT k, v, w FROM " + KtShx + " WHERE k = 0"}
-	tx := TxOp{Method: history.MethodTransaction, Tenant: tn}
-	var between TxOp
-	globalWrite := func() TxOp {
-		return TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{
-			SQL: "UPDATE " + KTGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.Writer(), history.Int64Value(KTForcedKey)},
-		}})}
-	}
-	sharedWrite := func(k int64) TxOp {
-		return TxOp{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{
-			SQL: "UPDATE " + KtShx + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.Writer(), history.Int64Value(k)},
-		}})}
-	}
-	switch rng.IntN(4) {
-	case 0:
-		tx.Forced, tx.Steps, between = ForcedGlobalBeforeRead, []history.Step{ownRead}, globalWrite()
-	case 1:
-		tx.Forced, tx.Steps, between = ForcedGlobalBetweenRead, []history.Step{sharedRead}, globalWrite()
-	case 2:
-		tx.Forced, tx.Steps, between = ForcedSharedBeforeRead, []history.Step{ownRead}, sharedWrite(int64(rng.IntN(2)))
-	default:
-		tx.Forced, tx.Steps, between = ForcedSharedBetweenRead, []history.Step{sharedRead}, sharedWrite(0)
-	}
-	tx.Between = &between
 	rest := p.MarkedIn(tn, []history.Step{
 		sharedRead,
 		{SQL: "UPDATE " + KTDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []history.Value{p.Writer()}},
 	})
-	tx.Decide = func([]history.StepResult) ([]history.Step, bool) { return rest, false }
-	after := TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM " + KtShx + " AS s WHERE s.k = 0) AS v FROM " + KTDev + " AS x WHERE x.k = 1"}}}
-	return []TxOp{tx, after}
+	after := QueryStepOp(tn, history.Step{SQL: "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM " + KtShx + " AS s WHERE s.k = 0) AS v FROM " + KTDev + " AS x WHERE x.k = 1"})
+	mk := func(kind string, first history.Step, tbl string, k int64) []TxOp {
+		w := ExecuteTxOp("", p.Marked([]history.Step{{SQL: "UPDATE " + tbl + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.Writer(), history.Int64Value(k)}}})...)
+		return []TxOp{BetweenTxOp(tn, []history.Step{first}, NewBetweenForced(kind, w), func([]history.StepResult) ([]history.Step, bool) { return rest, false }), after}
+	}
+	switch rng.IntN(4) {
+	case 0:
+		return mk(ForcedGlobalBeforeRead, ownRead, KTGlob, KTForcedKey)
+	case 1:
+		return mk(ForcedGlobalBetweenRead, sharedRead, KTGlob, KTForcedKey)
+	case 2:
+		return mk(ForcedSharedBeforeRead, ownRead, KtShx, int64(rng.IntN(2)))
+	}
+	return mk(ForcedSharedBetweenRead, sharedRead, KtShx, 0)
 }
 
 // ktFinalReads returns the requests that read every table of the load of
@@ -1340,12 +1339,12 @@ func (p *Planner) ktForced(rng *rand.Rand) []TxOp {
 // TENANT KEY, and Queries without a tenant of the SHARED and GLOBAL tables.
 func KTFinalReads() []TxOp {
 	ops := []TxOp{
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT k, v, label, w FROM " + KTSh + " ORDER BY k"}}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT k, v, w FROM " + KtShx + " ORDER BY k"}}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT k, v, w FROM " + KTGlob + " ORDER BY k"}}},
+		QueryStepOp("", history.Step{SQL: "SELECT k, v, label, w FROM " + KTSh + " ORDER BY k"}),
+		QueryStepOp("", history.Step{SQL: "SELECT k, v, w FROM " + KtShx + " ORDER BY k"}),
+		QueryStepOp("", history.Step{SQL: "SELECT k, v, w FROM " + KTGlob + " ORDER BY k"}),
 	}
 	for _, sql := range KTCrossReads {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: sql}}})
+		ops = append(ops, QueryStepOp("", history.Step{SQL: sql}))
 	}
 	return ops
 }

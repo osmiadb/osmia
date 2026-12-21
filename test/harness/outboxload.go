@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -269,7 +270,7 @@ func (d *outboxDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.
 	return []workload.TxOp{
 		p.DDLOp([]history.Step{{SQL: "CREATE TABLE " + obDst + " (k INT64, d STRING, PRIMARY KEY (k))"}}),
 		p.DDLOp([]history.Step{{SQL: workload.OutboxStreams[0].Create()}}),
-		{Method: history.MethodExecuteTx, Steps: p.Marked(rows)},
+		workload.ExecuteTxOp("", p.Marked(rows)...),
 	}
 }
 
@@ -311,7 +312,7 @@ func (d *outboxDrive) restart(ctx context.Context, srv scriptServer, _ int) (err
 // send sends op as the worker of the drive, and returns its outcome and its
 // answer.
 func (d *outboxDrive) send(ctx context.Context, op workload.TxOp) (history.Outcome, *history.Response, error) {
-	o, _, res, err := d.client.sendOp(ctx, 0, d.s.worker, op, d.s.rec)
+	o, _, res, err := d.client.sendOp(ctx, 0, d.s.worker, op, "", d.s.rec)
 	return o, res, err
 }
 
@@ -358,9 +359,9 @@ func (d *outboxDrive) emitTo(target string, dsts []string, more string) history.
 // batch returns the batch of the tenant ref tn with steps and its marker.
 func (d *outboxDrive) batch(tn string, steps ...history.Step) workload.TxOp {
 	if tn == "" {
-		return workload.TxOp{Method: history.MethodExecuteTx, Steps: d.p.Marked(steps)}
+		return workload.ExecuteTxOp("", d.p.Marked(steps)...)
 	}
-	return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: d.p.MarkedIn(tn, steps)}
+	return workload.ExecuteTxOp(tn, d.p.MarkedIn(tn, steps)...)
 }
 
 // control sends the statement sql of the outbox with Control, and records
@@ -489,8 +490,11 @@ func (d *outboxDrive) basic(ctx context.Context) error {
 		SQL:    "EMIT ASYNC INTO " + workload.OrgStream + " (g, type, payload, n) VALUES ($p1, 'ob.job', $p2, 1), ($p1, 'ob.job', $p3, -1) ON ROW ERROR SKIP RETURNING _event_id",
 		Params: []history.Value{history.StringValue(obOrgID), d.payload(0), d.payload(1)},
 	}
-	rolledBack := d.batch(obA, d.emitTo(workload.OrgStream, []string{obOrgID}, ""))
-	rolledBack.Method, rolledBack.Rollback = history.MethodTransaction, true
+	rbBase := d.batch(obA, d.emitTo(workload.OrgStream, []string{obOrgID}, ""))
+	rolledBack := workload.InteractiveTxOp(obA, rbBase.Steps()...)
+	rbBody, _ := rolledBack.Transaction()
+	rbBody.Rollback = true
+	rolledBack.Body = rbBody
 	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + workload.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k RETURNING _event_id, g", Params: []history.Value{d.payload(0)}}
 	ops := []workload.TxOp{
 		d.batch(obA, toOrg, d.emitTo(workload.OrgQueueName, []string{obOrgID}, "")),
@@ -534,8 +538,11 @@ func (d *outboxDrive) commitSteps(ctx context.Context) error {
 			{SQL: "ACK ON " + workload.OrgQueueName + " $p1", Params: []history.Value{history.StringValue(msg.GetReceipt())}},
 			workload.MarkerStepIn(obOrg, cw.markers),
 		}
-		op := workload.TxOp{Method: history.MethodTransaction, Tenant: deliveryTenant(msg), Steps: steps, CommitSteps: len(steps)}
-		if _, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec); err != nil {
+		op := workload.InteractiveTxOp(deliveryTenant(msg), steps...)
+		tx, _ := op.Transaction()
+		tx.Commit = opt.Some(workload.TxCommitSteps{Count: len(steps), Only: false})
+		op.Body = tx
+		if _, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec); err != nil {
 			return errors.Join(err, cw.closeConn())
 		}
 		if took < outboxOrgEvents {
@@ -614,8 +621,10 @@ func (d *outboxDrive) fenced(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fence := workload.TxOp{Method: history.MethodExecuteTx, Tenant: obFenced, FenceToken: tok, Steps: d.p.MarkedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})}
-	unfence := workload.TxOp{Method: history.MethodExecuteTx, Tenant: obFenced, FenceToken: tok, Steps: append(d.p.MarkedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})}
+	fence := workload.ExecuteTxOp(obFenced, d.p.MarkedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})...)
+	fence.FenceToken = tok
+	unfence := workload.ExecuteTxOp(obFenced, append(d.p.MarkedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})...)
+	unfence.FenceToken = tok
 	if err := d.sendAll(ctx, fence, d.batch(obA, d.emitTo(workload.KeepStream, []string{obFenced, d.other}, ""), d.emitTo(workload.GlobalKeepStream, nil, ""))); err != nil {
 		return err
 	}
@@ -682,8 +691,10 @@ func (d *outboxDrive) capped(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fence := workload.TxOp{Method: history.MethodExecuteTx, Tenant: obFenced, FenceToken: tok, Steps: d.p.MarkedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})}
-	unfence := workload.TxOp{Method: history.MethodExecuteTx, Tenant: obFenced, FenceToken: tok, Steps: append(d.p.MarkedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})}
+	fence := workload.ExecuteTxOp(obFenced, d.p.MarkedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})...)
+	fence.FenceToken = tok
+	unfence := workload.ExecuteTxOp(obFenced, append(d.p.MarkedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})...)
+	unfence.FenceToken = tok
 	quota := reasons.TenantQuotaExceeded.Reason()
 	if err := d.sendAll(ctx, fence); err != nil {
 		return err
@@ -762,7 +773,7 @@ func (d *outboxDrive) fill(ctx context.Context, tn, dst string) (int, string, er
 			SQL:    "EMIT ASYNC INTO " + workload.KeepStream + " (g, type, payload) VALUES (" + workload.Mark(0) + ", 'ob.job', " + workload.Mark(1) + ")",
 			Params: []history.Value{history.StringValue(dst), history.BytesValue(payload)},
 		}
-		end, _, err := d.client.sendOpEnd(ctx, 0, d.s.worker, d.batch(tn, st), d.s.rec)
+		end, _, err := d.client.sendOpEnd(ctx, 0, d.s.worker, d.batch(tn, st), "", d.s.rec)
 		if err != nil {
 			return 0, "", err
 		}

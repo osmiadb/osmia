@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -256,7 +257,9 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 	}
 	read := history.Step{SQL: "SELECT id, n FROM " + workload.ApTable + " ORDER BY id"}
 	batch := func(tn, tok string, steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, FenceToken: tok, Steps: p.MarkedIn(tn, steps)}
+		op := workload.ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
+		op.FenceToken = tok
+		return op
 	}
 	events := func(tn string, n int) ([]history.Step, []history.Emit) {
 		m := p.Markers + 1
@@ -269,7 +272,9 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 	emitting := func(tn, tok string, n int) workload.TxOp {
 		steps, emits := events(tn, n)
 		op := batch(tn, tok, steps...)
-		op.Emits = emits
+		ex, _ := op.ExecuteTx()
+		ex.Emits = emits
+		op.Body = ex
 		return op
 	}
 	// race returns a Transaction of the tenant with the fence_token tok that
@@ -277,11 +282,9 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 	// and its marker.
 	race := func(kind, tok string, between workload.TxOp) workload.TxOp {
 		rest := p.MarkedIn(f, []history.Step{insert()})
-		return workload.TxOp{
-			Method: history.MethodTransaction, Tenant: f, FenceToken: tok, FenceRace: kind, Steps: []history.Step{read},
-			Decide:  func([]history.StepResult) ([]history.Step, bool) { return slices.Clone(rest), false },
-			Between: &between,
-		}
+		op := workload.BetweenTxOp(f, []history.Step{read}, workload.NewBetweenFenceRace(kind, between), func([]history.StepResult) ([]history.Step, bool) { return slices.Clone(rest), false })
+		op.FenceToken = tok
+		return op
 	}
 	fence := func(tn, tok, how string, more ...history.Step) workload.TxOp {
 		return batch(tn, tok, slices.Concat([]history.Step{{SQL: "FENCE TENANT" + how}}, more)...)
@@ -289,7 +292,9 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 	replaceParam := []history.Value{history.UUIDValue("00000000-0000-0000-0000-000000000000")}
 	unfence := func(tn, tok string) workload.TxOp {
 		op := batch(tn, tok)
-		op.Steps = append(op.Steps, history.Step{SQL: "UNFENCE TENANT"})
+		ex, _ := op.ExecuteTx()
+		ex.Steps = append(ex.Steps, history.Step{SQL: "UNFENCE TENANT"})
+		op.Body = ex
 		return op
 	}
 	pl := &d.plan
@@ -297,18 +302,20 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 	pl.fenceKill = pl.fence
 	pl.race0 = race("fence", "", pl.fence)
 	pl.refusedBatch = batch(f, "", insert())
-	pl.refusedTx = workload.TxOp{Method: history.MethodTransaction, Tenant: f, Steps: []history.Step{read}}
+	pl.refusedTx = workload.InteractiveTxOp(f, read)
 	pl.withToken = batch(f, t1, raise(), insert())
 	pl.keyed = batch(f, t1, insert())
-	pl.keyed.Key = fmt.Sprintf("fence-key-%d", p.Markers)
+	keyedEx, _ := pl.keyed.ExecuteTx()
+	keyedEx.Idempotency = opt.Some(workload.BatchIdempotency{Key: fmt.Sprintf("fence-key-%d", p.Markers), TTLSeconds: 0})
+	pl.keyed.Body = keyedEx
 	pl.orgWrite = batch(org, "")
 	pl.siblingEmit = emitting(sib, "", fenceEvents)
 	pl.fencedEmit = emitting(f, t1, fenceEvents)
 	replace := fence(f, t2, " REPLACE $p1")
-	replace.Steps[0].Params = replaceParam
+	replace.Steps()[0].Params = replaceParam
 	pl.race1 = race("replace", t1, replace)
 	pl.race2 = race("force", t2, fence(f, t3, " FORCE"))
-	pl.race3 = race("unfence_force", t3, workload.TxOp{Method: history.MethodExecuteTx, Tenant: f, Steps: []history.Step{{SQL: "UNFENCE TENANT FORCE"}}})
+	pl.race3 = race("unfence_force", t3, workload.ExecuteTxOp(f, history.Step{SQL: "UNFENCE TENANT FORCE"}))
 	pl.tenantWrite = batch(f, "", insert())
 	pl.tenantAfter = batch(f, "", insert())
 	pl.orgRefused = batch(org, "")
@@ -317,8 +324,10 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 	pl.purgeUnfence = pl.unfenceKill
 	pl.orgFence = fence(org, t5, "")
 	pl.orgReplace = fence(org, t6, " REPLACE $p1", history.Step{SQL: "PURGE TENANT"})
-	pl.orgReplace.Steps[0].Params = replaceParam
-	pl.orgReplace.Key = fmt.Sprintf("fence-key-%d", p.Markers)
+	pl.orgReplace.Steps()[0].Params = replaceParam
+	orgRepEx, _ := pl.orgReplace.ExecuteTx()
+	orgRepEx.Idempotency = opt.Some(workload.BatchIdempotency{Key: fmt.Sprintf("fence-key-%d", p.Markers), TTLSeconds: 0})
+	pl.orgReplace.Body = orgRepEx
 	pl.orgKeep = fence(org, t6, "")
 	pl.orgOff = unfence(org, t6)
 	pl.lastFence = fence(f, t5, "")
@@ -326,7 +335,9 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 		m := p.Markers + 1
 		steps, emits := p.EmitSteps(f, []workload.LoadEvent{{Stream: workload.CwFanStream, Typ: workload.CwJobType, Payload: []byte(workload.EventTag(m, 0)), Structured: true, Vis: workload.Visibility{Kind: workload.VisAfter, After: time.Hour}}})
 		pl.scheduled = batch(f, "", steps...)
-		pl.scheduled.Emits = emits
+		schedEx, _ := pl.scheduled.ExecuteTx()
+		schedEx.Emits = emits
+		pl.scheduled.Body = schedEx
 	}
 	// The worker of other requests.
 	for k := range fenceTraffic {
@@ -334,7 +345,7 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 		case 0:
 			d.traffic = append(d.traffic, batch(f, "", insert()))
 		case 1:
-			d.traffic = append(d.traffic, workload.TxOp{Method: history.MethodQuery, Tenant: f, Steps: []history.Step{read}})
+			d.traffic = append(d.traffic, workload.QueryStepOp(f, read))
 		case 2:
 			d.traffic = append(d.traffic, batch(sib, "", insert()))
 		case 3:
@@ -342,17 +353,29 @@ func (d *fenceDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.T
 		case 4:
 			d.traffic = append(d.traffic, batch(org, ""))
 		default:
-			d.traffic = append(d.traffic, workload.TxOp{Method: history.MethodTransaction, Tenant: f, Steps: p.MarkedIn(f, []history.Step{insert()})})
+			d.traffic = append(d.traffic, workload.InteractiveTxOp(f, p.MarkedIn(f, []history.Step{insert()})...))
 		}
 	}
 	if d.kind == fenceCut {
 		for k := range d.traffic {
-			switch op := &d.traffic[k]; {
-			case op.Method == history.MethodExecuteTx && d.rng.IntN(3) == 0:
-				op.Cut = &workload.TxCut{Delay: workload.CutDelay(d.rng)}
-			case op.Method == history.MethodTransaction && d.rng.IntN(2) == 0:
-				op.Cut = &workload.TxCut{Step: 1, Answered: d.rng.IntN(2) == 0}
-			}
+			d.traffic[k].Body = d.traffic[k].Match(workload.TxOpBodyCases[workload.TxOpBody]{
+				ExecuteTx: func(b workload.ExecuteTxBody) workload.TxOpBody {
+					if d.rng.IntN(3) == 0 {
+						b.Cut = opt.Some(workload.BatchCut{Delay: workload.CutDelay(d.rng)})
+					}
+					return b
+				},
+				ExecuteTxPageWalk: func(b workload.ExecuteTxPageWalkBody) workload.TxOpBody { return b },
+				Query:             func(b workload.QueryBody) workload.TxOpBody { return b },
+				QueryPageWalk:     func(b workload.QueryPageWalkBody) workload.TxOpBody { return b },
+				Transaction: func(b workload.TransactionBody) workload.TxOpBody {
+					if d.rng.IntN(2) == 0 {
+						b.Cut = opt.Some(workload.NewCutAtStep(1, d.rng.IntN(2) == 0))
+					}
+					return b
+				},
+				TransactionPageWalk: func(b workload.TransactionPageWalkBody) workload.TxOpBody { return b },
+			})
 		}
 	}
 	return []workload.TxOp{
@@ -396,19 +419,21 @@ func (d *fenceDrive) runTraffic(ctx context.Context, stop *atomic.Bool) error {
 
 // send sends the request op as the driver, and returns its end.
 func (d *fenceDrive) send(ctx context.Context, op workload.TxOp) (history.EndRequestEvent, error) {
-	end, _, err := d.client.sendOpEnd(ctx, 0, d.srv.worker, op, d.srv.rec)
+	end, _, err := d.client.sendOpEnd(ctx, 0, d.srv.worker, op, "", d.srv.rec)
 	return end, err
 }
 
 // query sends a Query of the tenant tn with the fence_token tok.
 func (d *fenceDrive) query(ctx context.Context, tn, tok, sql string, params ...history.Value) (history.EndRequestEvent, error) {
-	return d.send(ctx, workload.TxOp{Method: history.MethodQuery, Tenant: tn, FenceToken: tok, Steps: []history.Step{{SQL: sql, Params: params}}})
+	op := workload.QueryStepOp(tn, history.Step{SQL: sql, Params: params})
+	op.FenceToken = tok
+	return d.send(ctx, op)
 }
 
 // fenceIDs reads system.tenant_fences, and returns the fence ID of each
 // fenced tenant, by its tenant ref.
 func (d *fenceDrive) fenceIDs(ctx context.Context, client *serverClient, life int) (map[string]string, error) {
-	end, _, err := client.sendOpEnd(ctx, life, d.srv.worker, workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: check.FenceViewSQL}}}, d.srv.rec)
+	end, _, err := client.sendOpEnd(ctx, life, d.srv.worker, workload.QueryStepOp("", history.Step{SQL: check.FenceViewSQL}), "", d.srv.rec)
 	if err != nil {
 		return nil, err
 	}
@@ -661,17 +686,24 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 	}
 	read := "SELECT id, n FROM " + workload.ApTable + " ORDER BY id"
 	sib := history.StringValue(d.sibling)
+	tokQuery := func(sql string) workload.TxOp {
+		op := workload.QueryStepOp(f, history.Step{SQL: sql})
+		op.FenceToken = t1
+		return op
+	}
+	tokRO := workload.ReadOnlyExecuteTxOp(f, history.Step{SQL: workload.AutoIncrementsSQL})
+	tokRO.FenceToken = t1
 	for _, op := range []workload.TxOp{
-		{Method: history.MethodQuery, Tenant: f, Steps: []history.Step{{SQL: read}}},
+		workload.QueryStepOp(f, history.Step{SQL: read}),
 		pl.refusedBatch, pl.refusedTx,
-		{Method: history.MethodQuery, Tenant: f, FenceToken: t1, Steps: []history.Step{{SQL: read}}},
+		tokQuery(read),
 		pl.withToken, pl.keyed, pl.fencedEmit, pl.orgWrite, pl.siblingEmit,
-		{Method: history.MethodQuery, Tenant: f, FenceToken: t1, Steps: []history.Step{{SQL: workload.AutoIncrementsSQL}}},
-		{Method: history.MethodExecuteTx, Tenant: f, FenceToken: t1, ReadOnly: true, Steps: []history.Step{{SQL: workload.AutoIncrementsSQL}}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: check.FenceCrossSQL}}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: check.FenceCrossSQL + " WHERE g = $p1", Params: []history.Value{sib}}}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: check.FenceExcludingSQL}}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT " + workload.AutoIncrementsSQL}}},
+		tokQuery(workload.AutoIncrementsSQL),
+		tokRO,
+		workload.QueryStepOp("", history.Step{SQL: check.FenceCrossSQL}),
+		workload.QueryStepOp("", history.Step{SQL: check.FenceCrossSQL + " WHERE g = $p1", Params: []history.Value{sib}}),
+		workload.QueryStepOp("", history.Step{SQL: check.FenceExcludingSQL}),
+		workload.QueryStepOp("", history.Step{SQL: "CROSS TENANT " + workload.AutoIncrementsSQL}),
 	} {
 		if _, err := d.send(ctx, op); err != nil {
 			return err
@@ -694,7 +726,9 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 		return err
 	}
 	if id, ok := ids[f]; ok {
-		pl.race1.Between.Steps[0].Params = []history.Value{history.UUIDValue(id)}
+		tx1, _ := pl.race1.Transaction()
+		btw, _ := tx1.Between.Get()
+		btw.Ops()[0].Steps()[0].Params = []history.Value{history.UUIDValue(id)}
 	}
 	for _, op := range []workload.TxOp{pl.race1, pl.race2} {
 		if _, err := d.send(ctx, op); err != nil {
@@ -749,7 +783,7 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 		return err
 	}
 	if id, ok := ids[fenceOrg]; ok {
-		pl.orgReplace.Steps[0].Params = []history.Value{history.UUIDValue(id)}
+		pl.orgReplace.Steps()[0].Params = []history.Value{history.UUIDValue(id)}
 	}
 	for _, op := range []workload.TxOp{pl.orgReplace, pl.orgReplace, pl.orgKeep, pl.orgRefused, pl.orgOff} {
 		if _, err := d.send(ctx, op); err != nil {
@@ -795,15 +829,15 @@ func (d *fenceDrive) restart(ctx context.Context, srv scriptServer, life int) er
 	}
 	read := "SELECT id, n FROM " + workload.ApTable + " ORDER BY id"
 	for _, ref := range []string{fenceTenant, fenceOrg} {
-		ops := []workload.TxOp{{Method: history.MethodQuery, Tenant: ref, Steps: []history.Step{{SQL: read}}}}
+		ops := []workload.TxOp{workload.QueryStepOp(ref, history.Step{SQL: read})}
 		if ref == fenceOrg {
 			ops = nil
 		}
 		if _, ok := ids[ref]; ok {
-			ops = append(ops, workload.TxOp{Method: history.MethodExecuteTx, Tenant: ref, Steps: []history.Step{{SQL: "UNFENCE TENANT FORCE"}}})
+			ops = append(ops, workload.ExecuteTxOp(ref, history.Step{SQL: "UNFENCE TENANT FORCE"}))
 		}
 		for _, op := range ops {
-			if _, _, err := client.sendOpEnd(ctx, life, srv.worker, op, srv.rec); err != nil {
+			if _, _, err := client.sendOpEnd(ctx, life, srv.worker, op, "", srv.rec); err != nil {
 				return err
 			}
 		}

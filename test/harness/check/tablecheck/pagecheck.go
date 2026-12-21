@@ -767,5 +767,9 @@ func IsInvalidPageProbe(op history.Op) bool {
 		return false
 	}
 	qBody, ok := op.Request.Query()
-	return ok && qBody.PageProbe && op.Reason == reasons.InvalidValue.Reason()
+	if !ok {
+		return false
+	}
+	pr, hasProbe := qBody.Probe.Get()
+	return hasProbe && pr == history.PageQueryProbe() && op.Reason == reasons.InvalidValue.Reason()
 }

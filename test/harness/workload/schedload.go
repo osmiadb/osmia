@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -180,11 +181,11 @@ type SoonParam struct {
 // its answer.
 type SchedFill struct {
 	Soon []SoonParam
-	// cancel, when it is not nil, is the parameter of a CANCEL that the
-	// client sets to a receipt that it kept for the tenant of the request,
-	// or to markerReceipt when it kept none.
-	Cancel *ParamPlace
-	// keep says that the client keeps the receipts that the answer gives.
+	// Cancel, when present, is the parameter of a CANCEL that the client sets
+	// to a receipt that it kept for the tenant of the request, or to
+	// markerReceipt when it kept none.
+	Cancel opt.Val[ParamPlace]
+	// Keep says that the client keeps the receipts that the answer gives.
 	Keep bool
 }
 
@@ -309,11 +310,23 @@ func (p *Planner) SchedOp(rng *rand.Rand) []TxOp {
 		// skips the event with NAMED_EVENT_EXISTS, and fails no batch.
 		events[0].Skip = !events[0].Structured && events[0].Vis.Conflict != syntax.ConflictIgnore && rng.IntN(2) == 0
 		steps, emits := p.EmitSteps(tn, events)
-		return []TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}}
+		return []TxOp{{
+			Tenant: tn,
+			Body: ExecuteTxBody{
+				Mode:        BatchReadWrite(),
+				Steps:       p.MarkedIn(tn, steps),
+				Emits:       emits,
+				Settlements: nil,
+				Idempotency: opt.None[BatchIdempotency](),
+				Limit:       0,
+				Cut:         opt.None[BatchCut](),
+				Sched:       opt.None[SchedFill](),
+			},
+		}}
 	case k < 92:
 		return []TxOp{p.scheduledReadOp(rng, tn)}
 	}
-	return []TxOp{{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "SELECT * FROM " + SchedStream + " ORDER BY _seq"}}}}
+	return []TxOp{QueryStepOp(tn, history.Step{SQL: "SELECT * FROM " + SchedStream + " ORDER BY _seq"})}
 }
 
 // schedEmitOp returns a batch with the tenant ID tn, that emits
@@ -335,19 +348,57 @@ func (p *Planner) schedEmitOp(rng *rand.Rand, tn string, keep bool, vis func(*ra
 		}
 		steps = append(writes, steps...)
 	}
-	op := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}
-	op.Sched = &SchedFill{Soon: soon, Keep: keep || len(emits) > 0}
+	sched := SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: keep || len(emits) > 0}
 	if len(emits) == 0 && !keep && rng.IntN(100) < SameStatementsPercent {
-		op.Method = history.MethodTransaction
+		return TxOp{
+			Tenant: tn,
+			Body: TransactionBody{
+				Steps:       p.MarkedIn(tn, steps),
+				Decide:      nil,
+				Rollback:    false,
+				ReadOnly:    false,
+				StepRefusal: false,
+				Idempotency: opt.None[TxIdempotency](),
+				Commit:      opt.None[TxCommitSteps](),
+				Cut:         opt.None[TxStreamCut](),
+				Sched:       opt.Some(sched),
+				Settlements: nil,
+				Between:     opt.None[TxBetween](),
+			},
+		}
 	}
-	return op
+	return TxOp{
+		Tenant: tn,
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       p.MarkedIn(tn, steps),
+			Emits:       emits,
+			Settlements: nil,
+			Idempotency: opt.None[BatchIdempotency](),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.Some(sched),
+		},
+	}
 }
 
 // cancelKeptOp returns a batch with the tenant ID tn, that
 // cancels the event of a receipt that the client kept.
 func (p *Planner) cancelKeptOp(tn string) TxOp {
 	steps := p.MarkedIn(tn, []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.NullValue()}}})
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps, Sched: &SchedFill{Cancel: &ParamPlace{}}}
+	return TxOp{
+		Tenant: tn,
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       steps,
+			Emits:       nil,
+			Settlements: nil,
+			Idempotency: opt.None[BatchIdempotency](),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.Some(SchedFill{Soon: nil, Cancel: opt.Some(ParamPlace{}), Keep: false}),
+		},
+	}
 }
 
 // emitCancelOp returns a Transaction with the tenant ID tn,
@@ -367,13 +418,28 @@ func (p *Planner) emitCancelOn(rng *rand.Rand, tn, target string, vis Visibility
 	steps, _, soon := p.EmitStepsSoon(tn, events)
 	p.Markers++
 	marker := MarkerStepIn(tn, p.Markers)
-	return TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: steps, Sched: &SchedFill{Soon: soon}, Decide: func(res []history.StepResult) ([]history.Step, bool) {
-		r, ok := FirstReceipt(res)
-		if !ok {
-			return nil, true
-		}
-		return []history.Step{{SQL: "CANCEL ON " + target + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
-	}}
+	return TxOp{
+		Tenant: tn,
+		Body: TransactionBody{
+			Steps: steps,
+			Decide: func(res []history.StepResult) ([]history.Step, bool) {
+				r, ok := FirstReceipt(res)
+				if !ok {
+					return nil, true
+				}
+				return []history.Step{{SQL: "CANCEL ON " + target + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
+			},
+			Rollback:    false,
+			ReadOnly:    false,
+			StepRefusal: false,
+			Idempotency: opt.None[TxIdempotency](),
+			Commit:      opt.None[TxCommitSteps](),
+			Cut:         opt.None[TxStreamCut](),
+			Sched:       opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
+			Settlements: nil,
+			Between:     opt.None[TxBetween](),
+		},
+	}
 }
 
 // emitCommitOp returns a Transaction with the tenant ID tn,
@@ -392,7 +458,22 @@ func (p *Planner) emitCommitOp(rng *rand.Rand, tn string) TxOp {
 		}
 		steps = append(writes, steps...)
 	}
-	return TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: p.MarkedIn(tn, steps), Sched: &SchedFill{Soon: soon}, CommitSteps: 2, CommitOnly: true}
+	return TxOp{
+		Tenant: tn,
+		Body: TransactionBody{
+			Steps:       p.MarkedIn(tn, steps),
+			Decide:      nil,
+			Rollback:    false,
+			ReadOnly:    false,
+			StepRefusal: false,
+			Idempotency: opt.None[TxIdempotency](),
+			Commit:      opt.Some(TxCommitSteps{Count: 2, Only: true}),
+			Cut:         opt.None[TxStreamCut](),
+			Sched:       opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
+			Settlements: nil,
+			Between:     opt.None[TxBetween](),
+		},
+	}
 }
 
 // renameOp returns a Transaction with the tenant ID tn, that
@@ -423,19 +504,37 @@ func (p *Planner) renameOn(rng *rand.Rand, tn, target string, named bool) TxOp {
 		events[k].Stream, events[k].Structured, events[k].Vis, events[k].Join = target, false, vis, false
 	}
 	steps, _, _ := p.EmitStepsSoon(tn, events)
+	var decide func([]history.StepResult) ([]history.Step, bool)
 	if named {
 		cancel := history.Step{SQL: "CANCEL ON " + target + " NAMED $p1", Params: []history.Value{history.StringValue(name)}, Assert: history.MatchedBound(history.AssertEq, 1)}
-		return TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: steps[:1], CommitSteps: 3, CommitOnly: true, Decide: func(res []history.StepResult) ([]history.Step, bool) {
+		decide = func([]history.StepResult) ([]history.Step, bool) {
 			return []history.Step{cancel, steps[1], marker}, false
-		}}
-	}
-	return TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: steps[:1], CommitSteps: 3, CommitOnly: true, Decide: func(res []history.StepResult) ([]history.Step, bool) {
-		r, ok := FirstReceipt(res)
-		if !ok {
-			return nil, true
 		}
-		return []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, steps[1], marker}, false
-	}}
+	} else {
+		decide = func(res []history.StepResult) ([]history.Step, bool) {
+			r, ok := FirstReceipt(res)
+			if !ok {
+				return nil, true
+			}
+			return []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, steps[1], marker}, false
+		}
+	}
+	return TxOp{
+		Tenant: tn,
+		Body: TransactionBody{
+			Steps:       steps[:1],
+			Decide:      decide,
+			Rollback:    false,
+			ReadOnly:    false,
+			StepRefusal: false,
+			Idempotency: opt.None[TxIdempotency](),
+			Commit:      opt.Some(TxCommitSteps{Count: 3, Only: true}),
+			Cut:         opt.None[TxStreamCut](),
+			Sched:       opt.None[SchedFill](),
+			Settlements: nil,
+			Between:     opt.None[TxBetween](),
+		},
+	}
 }
 
 // readCancelOp returns a Transaction with the tenant ID tn that reads the
@@ -445,13 +544,28 @@ func (p *Planner) readCancelOp(tn string) TxOp {
 	p.Markers++
 	marker := MarkerStepIn(tn, p.Markers)
 	read := history.Step{SQL: "SELECT _receipt FROM scheduled_events(" + SchedStream + ") WHERE _name IS NULL ORDER BY _visible_at LIMIT 1"}
-	return TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: []history.Step{read}, Decide: func(res []history.StepResult) ([]history.Step, bool) {
-		r, ok := FirstReceipt(res)
-		if !ok {
-			return nil, true
-		}
-		return []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
-	}}
+	return TxOp{
+		Tenant: tn,
+		Body: TransactionBody{
+			Steps: []history.Step{read},
+			Decide: func(res []history.StepResult) ([]history.Step, bool) {
+				r, ok := FirstReceipt(res)
+				if !ok {
+					return nil, true
+				}
+				return []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
+			},
+			Rollback:    false,
+			ReadOnly:    false,
+			StepRefusal: false,
+			Idempotency: opt.None[TxIdempotency](),
+			Commit:      opt.None[TxCommitSteps](),
+			Cut:         opt.None[TxStreamCut](),
+			Sched:       opt.None[SchedFill](),
+			Settlements: nil,
+			Between:     opt.None[TxBetween](),
+		},
+	}
 }
 
 // firstReceipt returns the first receipt of the last result of res.
@@ -472,16 +586,26 @@ func FirstReceipt(res []history.StepResult) (string, bool) {
 // _visible_at or in no order, or a page at a time.
 func (p *Planner) scheduledReadOp(rng *rand.Rand, tn string) TxOp {
 	step := history.Step{SQL: ScheduledRead}
-	op := TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{step}}
 	switch rng.IntN(3) {
 	case 0:
-		op.Steps[0].SQL += " ORDER BY _visible_at"
+		step.SQL += " ORDER BY _visible_at"
 	case 1:
-		op.Steps[0].SQL += " ORDER BY _visible_at"
-		op.Steps[0].PageSize = uint32(1 + rng.IntN(3))
-		op.PageWalk = &PageWalk{MaxPages: 4}
+		step.SQL += " ORDER BY _visible_at"
+		step.PageSize = uint32(1 + rng.IntN(3))
+		return TxOp{
+			Tenant: tn,
+			Body: QueryPageWalkBody{
+				Step:     step,
+				ChainID:  0,
+				Backward: false,
+				MaxPages: 4,
+				Yield:    false,
+				Between:  opt.None[TxOp](),
+				FollowUp: opt.None[QueryPageFollowUp](),
+			},
+		}
 	}
-	return op
+	return QueryStepOp(tn, step)
 }
 
 // SchedSetupOps returns the requests on the scheduled events that worker 0
@@ -508,7 +632,7 @@ func (p *Planner) SchedSetupOps(rng *rand.Rand) []TxOp {
 	events[0].Vis = Visibility{Kind: VisAfter, After: time.Hour, Name: EventNames[0], Conflict: syntax.ConflictIgnore}
 	steps, _ := p.EmitSteps(tn, events)
 	return append([]TxOp{
-		{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)},
+		ExecuteTxOp(tn, p.MarkedIn(tn, steps)...),
 		p.emitCancelOp(rng, tn, Visibility{Kind: VisAfter, After: time.Hour}),
 		p.emitCancelOp(rng, tn, Visibility{Kind: VisAt, At: pastTime}),
 		p.emitCommitOp(rng, tn),
@@ -536,9 +660,20 @@ func (p *Planner) limitProbes(rng *rand.Rand, tn string) []TxOp {
 			e.Cols = []ColValue{{Name: "n", V: history.Int64Value(n)}}
 		}
 		steps, _, soon := p.EmitStepsSoon(tn, events)
-		op := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), FailsWith: failsWith}
-		op.Sched = &SchedFill{Soon: soon}
-		return op
+		return TxOp{
+			Tenant:    tn,
+			FailsWith: failsWith,
+			Body: ExecuteTxBody{
+				Mode:        BatchReadWrite(),
+				Steps:       p.MarkedIn(tn, steps),
+				Emits:       nil,
+				Settlements: nil,
+				Idempotency: opt.None[BatchIdempotency](),
+				Limit:       0,
+				Cut:         opt.None[BatchCut](),
+				Sched:       opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
+			},
+		}
 	}
 	invalid := reasons.InvalidValue.Reason()
 	return []TxOp{

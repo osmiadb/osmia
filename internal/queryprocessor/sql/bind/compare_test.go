@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -20,7 +21,11 @@ func compareRow(t *testing.T) map[string]types.Value {
 		return tbl.Columns[pos].Type
 	}
 	fromJSON := func(name, doc string) types.Value {
-		v, err := cast.FromJSON(doc, col(name).NonNull())
+		d, perr := jsonvalue.Parse(doc)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		v, err := cast.FromJSON(d, col(name).NonNull())
 		if err != nil {
 			t.Fatal(err)
 		}

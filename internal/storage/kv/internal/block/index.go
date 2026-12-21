@@ -49,6 +49,7 @@ func DecodeIndex(body []byte) (Index, error) {
 func ViewIndex(body []byte) Index {
 	x, err := layoutIndex(body)
 	if err != nil {
+		// Precondition: callers validate body with DecodeIndex first.
 		panic(fmt.Sprintf("block: ViewIndex of a body that DecodeIndex does not accept: %v", err))
 	}
 	return x
@@ -152,6 +153,7 @@ func (b *IndexBuilder) SizeAfterPrefixWith(sep []byte) int {
 // builder must hold a handle.
 func (b *IndexBuilder) Finish() []byte {
 	if b.Len() == 0 {
+		// Precondition: callers add at least one handle before calling Finish.
 		panic("block: Finish of an index block with no handle")
 	}
 	body := appendIndex(nil, nil, &b.keys, b.handles)

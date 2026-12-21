@@ -109,7 +109,7 @@ func jsonToScalar(_, to types.Type) (Func, error) { return fromJSONRule(to), nil
 // fromJSONRule returns the conversion of a JSON to the type to, which is not
 // Nullable, as FromJSON reads it.
 func fromJSONRule(to types.Type) Func {
-	return func(v types.Value) (types.Value, error) { return FromJSON(v.AsJSON(), to) }
+	return func(v types.Value) (types.Value, error) { return fromJSONText(v.AsJSON(), to) }
 }
 
 // ToJSON returns the document of the value of JSON of v, a value of the
@@ -201,23 +201,33 @@ func mapKey(k types.Value, t types.Type) string {
 func appendString(b []byte, s string) []byte {
 	b, err := jsontext.AppendQuote(b, s)
 	if err != nil {
-		// AppendQuote fails only on a string that is not valid UTF-8, and a
-		// STRING value and the text forms are valid UTF-8.
+		// Precondition: callers pass valid UTF-8 STRING values and text forms;
+		// wirevalue.Decode*, cast.Parse, and Type.Check reject invalid UTF-8.
+		// AppendQuote fails only on a string that is not valid UTF-8.
 		panic("cast: a string of JSON is not valid UTF-8: " + err.Error())
 	}
 	return b
 }
 
-// FromJSON returns the value of the type t that doc, the text form of a
-// value of JSON, writes. t has a value of JSON: no Map in it has keys
-// other than STRING. It fails with INVALID_VALUE when a value of JSON has
-// another kind than its type takes, an object has a key that no field of
-// its Struct has or lacks a field that does not allow NULL, or a string is
-// not in the form of its type. It fails with VALUE_OUT_OF_RANGE when a type
-// does not hold the number or the value of a string. The message names the
-// place of the value by positions and by the names of the fields.
-func FromJSON(doc string, t types.Type) (types.Value, error) {
-	dec := jsontext.NewDecoder(bytes.NewBufferString(doc), jsontext.AllowDuplicateNames(true))
+// FromJSON returns the value of the type t that doc, a JSON document, writes.
+// t has a value of JSON: no Map in it has keys other than STRING, no part is
+// the zero Type, and no nominal type is unresolved. It fails with
+// INVALID_VALUE when a value of JSON has another kind than its type takes, an
+// object has a key that no field of its Struct has or lacks a field that does
+// not allow NULL, or a string is not in the form of its type. It fails with
+// VALUE_OUT_OF_RANGE when a type does not hold the number or the value of a
+// string. The message names the place of the value by positions and by the
+// names of the fields.
+func FromJSON(doc jsonvalue.Doc, t types.Type) (types.Value, error) {
+	if doc.Text() == "" {
+		// Precondition: callers pass a jsonvalue.Doc returned without error.
+		panic("cast: a JSON document is the zero jsonvalue.Doc")
+	}
+	return fromJSONText(doc.Text(), t)
+}
+
+func fromJSONText(text string, t types.Type) (types.Value, error) {
+	dec := jsontext.NewDecoder(bytes.NewBufferString(text), jsontext.AllowDuplicateNames(true))
 	return fromJSON(dec, t)
 }
 
@@ -255,6 +265,7 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 	if t.Kind() == types.Nominal {
 		vt := t.ValueType()
 		if vt.Kind() == 0 {
+			// Precondition: Compile rejects unresolved nominal targets with TYPE_MISMATCH.
 			panic(fmt.Sprintf("cast: the unresolved nominal type %s has no value of JSON", t))
 		}
 		v, err := fromJSON(dec, vt)
@@ -302,6 +313,8 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		return jsonStruct(dec, t)
 	case types.JSON, types.Nominal:
 	}
+	// Invariant: Compile rejects zero and unsupported target types, and the
+	// switches cover every other valid types.Kind.
 	panic(fmt.Sprintf("cast: the type %s has no value of JSON", t))
 }
 
@@ -309,6 +322,7 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 // nil: a text form is a valid document.
 func mustRead(err error) {
 	if err != nil {
+		// Precondition: callers decode text from a jsonvalue.Doc, which is valid JSON.
 		panic("cast: the decoder of a text form of JSON fails: " + err.Error())
 	}
 }
@@ -355,6 +369,8 @@ func jsonNumber(text string, t types.Type) (types.Value, error) {
 		types.Date, types.Interval, types.JSON, types.Array, types.Struct,
 		types.Map, types.Nominal:
 	}
+	// Precondition: fromJSON calls jsonNumber only for Int64, Uint64, Decimal,
+	// or Float64.
 	panic(fmt.Sprintf("cast: the type %s is not numeric", t))
 }
 
@@ -396,7 +412,6 @@ func jsonMap(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 	for i := 1; dec.PeekKind() != jsontext.KindEndObject; i++ {
 		tok, err := dec.ReadToken()
 		mustRead(err)
-		// The token holds the key only until the next read.
 		// The token holds the key only until the next read.
 		k := types.StringValue(tok.String())
 		if err := types.CheckTenantValue(t.Key(), k); err != nil {

@@ -8,8 +8,9 @@
 // value as its type says. They fail with a *dberr.Error, with the reason of
 // the check:
 //
-//   - INVALID_VALUE for a text of a UUID, a DECIMAL, or a JSON that is not
-//     in its form, for a date that does not exist, for an INTERVAL whose
+//   - INVALID_VALUE for a STRING that is not valid UTF-8, for a text of a
+//     UUID, a DECIMAL, or a JSON that is not in its form, for a date that does
+//     not exist, for an INTERVAL whose
 //     nanos are not from -999999999 to 999999999 with the sign of its
 //     seconds, or that has a part of a microsecond, for a NULL as an element
 //     of an Array or as a key or a value of a Map, for a Map with a key
@@ -34,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"unicode/utf8"
 
 	"google.golang.org/genproto/googleapis/type/date"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -116,6 +118,8 @@ func Encode(v types.Value, t types.Type) *osmiav1.Value {
 		return &osmiav1.Value{Kind: &osmiav1.Value_MapValue{MapValue: &osmiav1.MapValue{Entries: out}}}
 	case types.Nominal:
 	}
+	// Precondition: v.IsNull() is handled above, and types.Value never holds
+	// types.Nominal (nominal values carry their base kind) or an invalid Kind.
 	panic(fmt.Sprintf("wirevalue: a value has the kind %s, which has no Value of osmia.v1", v.Kind()))
 }
 
@@ -173,6 +177,9 @@ func decode(v *osmiav1.Value, want opt.Val[types.Type], depth int) (types.Value,
 		}
 		return types.DecimalValue(d), nil
 	case *osmiav1.Value_StringValue:
+		if !utf8.ValidString(k.StringValue) {
+			return types.Value{}, dberr.New(reasons.InvalidValue, "the STRING value is not valid UTF-8")
+		}
 		return types.StringValue(k.StringValue), nil
 	case *osmiav1.Value_BytesValue:
 		return types.BytesValue(string(k.BytesValue)), nil
@@ -268,6 +275,8 @@ func decode(v *osmiav1.Value, want opt.Val[types.Type], depth int) (types.Value,
 		}
 		return types.MapValue(keys, values)
 	}
+	// Invariant: kindOf returns only 0, an error, or one of the 15 non-null
+	// kinds handled by the type switch above.
 	panic(fmt.Sprintf("wirevalue: kindOf gave the kind %s to a Value that decode does not read", kind))
 }
 

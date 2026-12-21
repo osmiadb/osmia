@@ -183,6 +183,8 @@ func orContainers(a, b container) container {
 			return orRunRun(x, y)
 		}
 	}
+	// Invariant: container is implemented only by *arrayContainer,
+	// *bitsetContainer, and *runContainer.
 	panic("unreachable container pair")
 }
 
@@ -216,6 +218,8 @@ func andContainers(a, b container) container {
 			return andRunRun(x, y)
 		}
 	}
+	// Invariant: container is implemented only by *arrayContainer,
+	// *bitsetContainer, and *runContainer.
 	panic("unreachable container pair")
 }
 
@@ -249,6 +253,8 @@ func andNotContainers(a, b container) container {
 			return andNotRunRun(x, y)
 		}
 	}
+	// Invariant: container is implemented only by *arrayContainer,
+	// *bitsetContainer, and *runContainer.
 	panic("unreachable container pair")
 }
 

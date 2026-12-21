@@ -155,6 +155,8 @@ func (p *parser) value(depth int) error {
 	case jsontext.KindNumber, jsontext.KindNull, jsontext.KindFalse, jsontext.KindTrue:
 		p.out = append(p.out, tok.String()...)
 	case jsontext.KindInvalid, jsontext.KindEndObject, jsontext.KindEndArray:
+		// Invariant: ReadToken returns an error for invalid or unexpected
+		// tokens, and object/array stop before their closing delimiter.
 		panic(fmt.Sprintf("jsonvalue: the decoder read the token %v in place of a value", k))
 	}
 	return nil
@@ -232,8 +234,8 @@ func (p *parser) array(depth int) error {
 func appendString(b []byte, s string) []byte {
 	b, err := jsontext.AppendQuote(b, s)
 	if err != nil {
-		// AppendQuote fails only on a string that is not valid UTF-8, and
-		// the decoder refused such a string.
+		// Invariant: Parse validates UTF-8 and the decoder refuses invalid
+		// UTF-8 strings; AppendQuote fails only on invalid UTF-8.
 		panic("jsonvalue: a string that the decoder read is not valid UTF-8: " + err.Error())
 	}
 	return b

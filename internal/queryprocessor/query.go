@@ -538,6 +538,7 @@ func (cs *chunkedScanner) visitor(ctx context.Context) func(key, value []byte) e
 				}
 				c.next = opt.Some(bytes.Clone(c.buf[keyStart:c.ends[len(c.ends)-2]]))
 			default:
+				// Invariant: cs.mode is set only to the three scanMode constants above.
 				panic(fmt.Sprintf("unknown scan mode %d", cs.mode))
 			}
 			return errChunkFull
@@ -552,6 +553,7 @@ func (cs *chunkedScanner) visitor(ctx context.Context) func(key, value []byte) e
 				return nil
 			}
 		default:
+			// Invariant: cs.mode is set only to the three scanMode constants above.
 			panic(fmt.Sprintf("unknown scan mode %d", cs.mode))
 		}
 		c.buf = append(c.buf, key...)

@@ -756,6 +756,7 @@ func (c *codecs) encoder() *zstd.Encoder {
 		zstd.WithZeroFrames(true),
 		zstd.WithLowerEncoderMem(true))
 	if err != nil {
+		// Invariant: all encoder options are valid package constants.
 		panic(fmt.Sprintf("columnar: make a zstd encoder: %v", err))
 	}
 	return e
@@ -785,6 +786,7 @@ func (c *codecs) decoder() *zstd.Decoder {
 		zstd.WithDecoderMaxWindow(zstdWindowMax),
 		zstd.WithDecoderLowmem(true))
 	if err != nil {
+		// Invariant: all decoder options are valid package constants.
 		panic(fmt.Sprintf("columnar: make a zstd decoder: %v", err))
 	}
 	return d

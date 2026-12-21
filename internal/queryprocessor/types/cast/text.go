@@ -49,6 +49,8 @@ func Format(v types.Value, t types.Type) string {
 		return v.AsJSON()
 	case types.Bytes, types.Array, types.Struct, types.Map, types.Nominal:
 	}
+	// Precondition: callers pass a non-NULL value of a scalar or JSON kind
+	// that has a text form; BYTES, composites, and Nominal have none here.
 	panic(fmt.Sprintf("cast: a value of the kind %s has no text form", v.Kind()))
 }
 
@@ -150,5 +152,7 @@ func parse(s string, t types.Type) (types.Value, error) {
 		return types.JSONValue(doc), nil
 	case types.Array, types.Struct, types.Map, types.Nominal:
 	}
+	// Precondition: Parse calls parse only after ValueType strips Nominal, and
+	// callers pass a non-composite type with a text form.
 	panic(fmt.Sprintf("cast: the type %s has no text form", t))
 }

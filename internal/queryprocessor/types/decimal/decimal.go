@@ -135,6 +135,7 @@ func normal(c uint128, neg bool, scale int) Decimal {
 // MaxDigits: no DECIMAL of that scale holds d.
 func (d Decimal) Format(scale int) string {
 	if scale < int(d.scale) || scale > MaxDigits {
+		// Precondition: callers pass a target DECIMAL scale holding d in [d.scale, MaxDigits].
 		panic(fmt.Sprintf("decimal: Format with the scale %d, for a value of the scale %d; the scale is from the scale of the value to %d", scale, d.scale, MaxDigits))
 	}
 	b := make([]byte, 0, 2*MaxDigits+3)
@@ -184,6 +185,7 @@ func (d Decimal) FitsIn(precision, scale int) bool {
 // is scale or less. It panics when scale is less than 0.
 func (d Decimal) Round(scale int) Decimal {
 	if scale < 0 {
+		// Precondition: callers pass a non-negative rounding scale.
 		panic(fmt.Sprintf("decimal: Round to the scale %d, less than 0", scale))
 	}
 	if scale >= int(d.scale) {

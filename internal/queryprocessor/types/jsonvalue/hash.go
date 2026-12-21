@@ -20,6 +20,7 @@ func WriteHash(h *maphash.Hash, doc string) {
 			if errors.Is(err, io.EOF) {
 				return
 			}
+			// Precondition: doc is a canonical text form returned by Parse.
 			panic("jsonvalue: WriteHash reads a text that is not a text form")
 		}
 		kind := tok.Kind()
@@ -57,6 +58,7 @@ func AppendCanonical(dst []byte, doc string) []byte {
 			if errors.Is(err, io.EOF) {
 				return dst
 			}
+			// Precondition: doc is a canonical text form returned by Parse.
 			panic("jsonvalue: AppendCanonical reads a text that is not a text form")
 		}
 		kind := tok.Kind()

@@ -89,8 +89,10 @@ func (f fault) dateError() error {
 	case badDay:
 		return dberr.New(reasons.InvalidValue, "the day of the DATE text does not exist in its month")
 	case needT, needColon, needOffset, badHour, badMinute, badSecond, longFraction, badOffset:
+		// Invariant: scanDate and ParseDate emit only the six DATE fault kinds above.
 		panic(fmt.Sprintf("timeval: unexpected DATE fault kind %d", f.kind))
 	}
+	// Invariant: fault.kind is always one of the defined fault constants.
 	panic(fmt.Sprintf("timeval: unknown DATE fault kind %d", f.kind))
 }
 

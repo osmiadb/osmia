@@ -85,6 +85,7 @@ func DecodeData(body []byte) (Data, error) {
 func ViewData(body []byte) Data {
 	d, err := layoutData(body)
 	if err != nil {
+		// Precondition: callers validate body with DecodeData first.
 		panic(fmt.Sprintf("block: ViewData of a body that DecodeData does not accept: %v", err))
 	}
 	return d
@@ -284,6 +285,7 @@ func (b *DataBuilder) Finish() []byte { return b.FinishFirst(b.Len()) }
 // Len.
 func (b *DataBuilder) FinishFirst(n int) []byte {
 	if n < 1 || n > b.Len() {
+		// Precondition: callers pass n in [1, b.Len()].
 		panic(fmt.Sprintf("block: FinishFirst of %d items of a data block of %d items", n, b.Len()))
 	}
 	keys := b.keys.first(n)

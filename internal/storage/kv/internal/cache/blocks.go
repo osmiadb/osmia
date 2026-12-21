@@ -169,6 +169,7 @@ func (h *Handle) Release() {
 	e := &c.entries[slot]
 	if e.gen != gen || e.refs <= 0 || e.q == inGhost {
 		c.mu.Unlock()
+		// Precondition: callers must not copy a Handle by value or release it twice.
 		panic("cache: Release of a block that the Handle no longer holds")
 	}
 	e.refs--
@@ -405,6 +406,7 @@ func (c *Cache) listOf(q queue) *list {
 	case inGhost:
 		return &c.ghost
 	}
+	// Invariant: queue is always one of inSmall, inMain, or inGhost.
 	panic(fmt.Sprintf("cache: no list of the queue %d", q))
 }
 

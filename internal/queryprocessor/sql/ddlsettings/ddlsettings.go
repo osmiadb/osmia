@@ -216,6 +216,7 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 		}
 		return Value{Text: raw}, nil
 	}
+	// Precondition: every Setting in a Schema uses one of the six Kind constants above.
 	panic(fmt.Sprintf("ddlsettings: the setting %s has no kind", st.Name))
 }
 

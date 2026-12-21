@@ -60,6 +60,8 @@ func (p Projection) Match[R any](c ProjectionCases[R]) R {
 	case projRowSetColumns:
 		return c.RowSetColumns(slices.Clone(p.cols))
 	}
+	// Precondition: only SingleColumn and RowSetColumns construct valid
+	// Projection values; validateRef rejects the zero value before Match runs.
 	panic(fmt.Sprintf("stepbind: invalid Projection kind %d", p.kind))
 }
 

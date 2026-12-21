@@ -43,6 +43,7 @@ var apiFiles = func() *protoregistry.Files {
 		osmiav1.File_osmia_v1_test_service_proto,
 	} {
 		if err := files.RegisterFile(f); err != nil {
+			// Invariant: generated API file descriptors are fixed at build time.
 			panic(err)
 		}
 	}

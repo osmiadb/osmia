@@ -31,6 +31,7 @@ func Version() string { return strings.TrimSpace(version) }
 var files = sync.OnceValue(func() map[string]*zip.File {
 	r, err := zip.NewReader(strings.NewReader(zoneinfo), int64(len(zoneinfo)))
 	if err != nil {
+		// Invariant: zoneinfo.zip is embedded at build time and verified by package tests.
 		panic("tzdata: the embedded zoneinfo.zip is not a zip file: " + err.Error())
 	}
 	m := make(map[string]*zip.File, len(r.File))

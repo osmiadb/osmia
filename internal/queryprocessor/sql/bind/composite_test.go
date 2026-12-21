@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 )
 
 // tableOf returns a table with the columns cols, each a name and the text
@@ -40,7 +41,11 @@ func rowOf(t *testing.T, tbl *catalog.Table, docs map[string]string) []types.Val
 		if !ok {
 			continue
 		}
-		v, err := cast.FromJSON(doc, c.Type.NonNull())
+		d, perr := jsonvalue.Parse(doc)
+		if perr != nil {
+			t.Fatalf("the value %s of the column %s: %v", doc, c.Name, perr)
+		}
+		v, err := cast.FromJSON(d, c.Type.NonNull())
 		if err != nil {
 			t.Fatalf("the value %s of the column %s: %v", doc, c.Name, err)
 		}

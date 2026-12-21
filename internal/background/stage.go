@@ -31,6 +31,7 @@ type Stage struct {
 // is nil.
 func (e *Executor) Stage(name string, loop func(ctx context.Context) error, caughtUp func() <-chan struct{}) *Stage {
 	if loop == nil {
+		// Precondition: callers supply a non-nil loop function.
 		panic(fmt.Sprintf("start the background stage %q: the loop must not be nil", name))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -39,6 +40,7 @@ func (e *Executor) Stage(name string, loop func(ctx context.Context) error, caug
 	if e.closed {
 		e.mu.Unlock()
 		cancel()
+		// Precondition: callers start stages only before closing the executor.
 		panic(fmt.Sprintf("start the background stage %q: the executor is closed", name))
 	}
 	s.slot = len(e.stages)

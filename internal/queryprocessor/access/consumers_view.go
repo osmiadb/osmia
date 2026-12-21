@@ -5,7 +5,6 @@ import (
 	"math"
 	"math/bits"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
@@ -87,7 +86,7 @@ type ConsumerTenant struct {
 // when it is not nil.
 func ReadConsumerTenants(look Look, acct *account.Statement, consumer, stream catalog.ObjectID, tn tenant.Key, fn func(ConsumerTenant) error) error {
 	return eachTenant(look, acct, consumer, stream, tn, func(kt keyspace.Tenant) error {
-		return consumerTenant(look, acct, uint64(consumer), kt, fn)
+		return consumerTenant(look, acct, consumer, kt, fn)
 	})
 }
 
@@ -129,7 +128,7 @@ func eachTenant(look Look, acct *account.Statement, consumer, stream catalog.Obj
 
 // consumerTenant calls fn with the counts of the Consumer id for the tenant
 // kt, when the Consumer has events of the tenant that it has not finished.
-func consumerTenant(look Look, acct *account.Statement, id uint64, kt keyspace.Tenant, fn func(ConsumerTenant) error) error {
+func consumerTenant(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant, fn func(ConsumerTenant) error) error {
 	stats, err := readConsumerTenantStats(look, acct, id, kt)
 	if err != nil || stats.PendingCount()+stats.InProcess()+stats.DLQCount == 0 {
 		return err
@@ -139,8 +138,8 @@ func consumerTenant(look Look, acct *account.Statement, id uint64, kt keyspace.T
 
 // readConsumerTenantStats reads with look the counts of the Consumer id for
 // the tenant kt, which are zero when the shard has no key of them.
-func readConsumerTenantStats(look Look, acct *account.Statement, id uint64, kt keyspace.Tenant) (consumerkey.ConsumerTenantStats, error) {
-	key, err := consumerkey.ConsumerTenantStatsKey(ids.ObjectID(id), kt)
+func readConsumerTenantStats(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant) (consumerkey.ConsumerTenantStats, error) {
+	key, err := consumerkey.ConsumerTenantStatsKey(id, kt)
 	if err != nil {
 		// A tenant ID that a key cannot hold has no events.
 		return consumerkey.ConsumerTenantStats{}, nil
@@ -189,7 +188,7 @@ func queueTenant(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 	if err != nil {
 		return err
 	}
-	delivery, err := readConsumerTenantStats(look, acct, uint64(id), kt)
+	delivery, err := readConsumerTenantStats(look, acct, id, kt)
 	if err != nil || events.EventCount+delivery.PendingCount()+delivery.InProcess()+delivery.DLQCount == 0 {
 		return err
 	}

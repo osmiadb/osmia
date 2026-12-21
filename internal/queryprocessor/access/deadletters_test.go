@@ -229,7 +229,7 @@ func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := func(seq uint64) DeadLetterPageOptions {
-		return DeadLetterPageOptions{HasBoundary: true, BoundaryAt: int64(dlqAt[seq]), BoundaryID: dlqEventID(seq)}
+		return DeadLetterPageOptions{Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[seq], ID: dlqEventID(seq)})}
 	}
 	with := func(o DeadLetterPageOptions, f func(*DeadLetterPageOptions)) DeadLetterPageOptions {
 		f(&o)
@@ -245,11 +245,11 @@ func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
 	}{
 		{"forward from the start", DeadLetterPageOptions{}, 100, dlqOrder, whole.Start, whole.End},
 		{"forward after a boundary", at(2), 2, []uint64{3, 5}, keyAfter(key(2)), keyAfter(key(1))},
-		{"forward at a boundary", with(at(3), func(o *DeadLetterPageOptions) { o.Inclusive = true }), 2, []uint64{3, 5}, key(3), keyAfter(key(1))},
+		{"forward at a boundary", DeadLetterPageOptions{Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[3], ID: dlqEventID(3), Inclusive: true})}, 2, []uint64{3, 5}, key(3), keyAfter(key(1))},
 		{"forward to the end", at(5), 5, []uint64{1}, keyAfter(key(5)), whole.End},
 		{"forward cut off", with(at(4), func(o *DeadLetterPageOptions) { o.ScanLimit = 128 }), 5, []uint64{2, 3}, keyAfter(key(4)), keyAfter(key(3))},
 		{"reverse before a boundary", with(at(1), func(o *DeadLetterPageOptions) { o.Reverse = true }), 2, []uint64{5, 3}, key(2), key(1)},
-		{"reverse at a boundary", with(at(1), func(o *DeadLetterPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{1, 5}, key(3), keyAfter(key(1))},
+		{"reverse at a boundary", DeadLetterPageOptions{Reverse: true, Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[1], ID: dlqEventID(1), Inclusive: true})}, 2, []uint64{1, 5}, key(3), keyAfter(key(1))},
 		{"reverse to the start", with(at(3), func(o *DeadLetterPageOptions) { o.Reverse = true }), 5, []uint64{2, 4}, whole.Start, key(3)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -351,10 +351,10 @@ func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 		{"by event ID", DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, []uint64{3}, idKey(3), keyAfter(idKey(3))},
 		{"by an event ID that the DLQ does not have", DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(9)}, nil, idKey(9), keyAfter(idKey(9))},
 		{"by ordering key", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1"}, []uint64{3, 1}, k1.Start, k1.End},
-		{"by ordering key from a time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasLower: true, Lower: 3001}, []uint64{1}, ordKey("k1", 3001), k1.End},
-		{"by ordering key up to a time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasUpper: true, Upper: 5000}, []uint64{3}, k1.Start, ordKey("k1", 5000)},
+		{"by ordering key from a time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Lower: opt.Some[ids.EpochMicros](3001)}, []uint64{1}, ordKey("k1", 3001), k1.End},
+		{"by ordering key up to a time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Upper: opt.Some[ids.EpochMicros](5000)}, []uint64{3}, k1.Start, ordKey("k1", 5000)},
 		{"by an ordering key of no event", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k3"}, nil, k3.Start, k3.End},
-		{"by ordering key in no time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasLower: true, Lower: 5000, HasUpper: true, Upper: 5000}, nil, nil, nil},
+		{"by ordering key in no time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Lower: opt.Some[ids.EpochMicros](5000), Upper: opt.Some[ids.EpochMicros](5000)}, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			for _, read := range []string{"scan", "match", "page"} {
@@ -423,7 +423,7 @@ func orderingKeyOf(seq uint64) types.Value {
 func TestAPageOfTheDLQByItsIndexesStartsAtItsBoundary(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	at := func(rng DeadLetterRange, seq uint64, reverse, inclusive bool) DeadLetterPageOptions {
-		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: int64(dlqAt[seq]), BoundaryID: dlqEventID(seq), Reverse: reverse, Inclusive: inclusive}
+		return DeadLetterPageOptions{Range: rng, Reverse: reverse, Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[seq], ID: dlqEventID(seq), Inclusive: inclusive})}
 	}
 	byOrd := DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1"}
 	byID := DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}
@@ -464,7 +464,7 @@ func TestAPageOfTheDLQByItsIndexesStartsAtItsBoundary(t *testing.T) {
 func TestAPageOfTheDLQAfterItsRangeRecordsNoRead(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	at := func(rng DeadLetterRange, seq uint64, reverse bool) DeadLetterPageOptions {
-		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: int64(dlqAt[seq]), BoundaryID: dlqEventID(seq), Reverse: reverse}
+		return DeadLetterPageOptions{Range: rng, Reverse: reverse, Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[seq], ID: dlqEventID(seq)})}
 	}
 	idKey, err := consumerkey.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(3))
 	if err != nil {
@@ -475,10 +475,10 @@ func TestAPageOfTheDLQAfterItsRangeRecordsNoRead(t *testing.T) {
 		opts   DeadLetterPageOptions
 		ranges [][2][]byte
 	}{
-		{"by time after the upper bound", at(DeadLetterRange{HasUpper: true, Upper: 3000}, 5, false), nil},
-		{"by time before the lower bound", at(DeadLetterRange{HasLower: true, Lower: 4000}, 4, true), nil},
-		{"by ordering key after the upper bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasUpper: true, Upper: 3001}, 1, false), nil},
-		{"by ordering key before the lower bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasLower: true, Lower: 4000}, 3, true), nil},
+		{"by time after the upper bound", at(DeadLetterRange{Upper: opt.Some[ids.EpochMicros](3000)}, 5, false), nil},
+		{"by time before the lower bound", at(DeadLetterRange{Lower: opt.Some[ids.EpochMicros](4000)}, 4, true), nil},
+		{"by ordering key after the upper bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Upper: opt.Some[ids.EpochMicros](3001)}, 1, false), nil},
+		{"by ordering key before the lower bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Lower: opt.Some[ids.EpochMicros](4000)}, 3, true), nil},
 		{"by event ID after the event", at(DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, 5, false), [][2][]byte{{idKey, keyAfter(idKey)}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {

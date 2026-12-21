@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -130,9 +131,11 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPage
 	}
 	opts := access.DeadLetterPageOptions{Range: rng, ScanLimit: page.ScanLimit}
 	if hasTok {
-		opts.HasBoundary, opts.Inclusive = true, tok.inclusive
-		opts.BoundaryAt = tok.values[dp.AtKey].AsTimestamp().Micros()
-		opts.BoundaryID = [16]byte(tok.values[dp.IDKey].AsUUID())
+		opts.Boundary = opt.Some(access.DeadLetterBoundary{
+			At:        ids.EpochMicros(tok.values[dp.AtKey].AsTimestamp().Micros()),
+			ID:        [16]byte(tok.values[dp.IDKey].AsUUID()),
+			Inclusive: tok.inclusive,
+		})
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse

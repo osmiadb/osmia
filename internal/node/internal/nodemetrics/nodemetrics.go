@@ -7,7 +7,7 @@
 //     Streams, Consumers, Queues, and Schedules at or below the catalog's
 //     highest object ID are pruned on scrape so memory stays bounded by live
 //     catalog objects.
-//   - OutboxOf returns a cloned discarded map so callers never observe
+//   - outboxOf returns a cloned discarded map so callers never observe
 //     concurrent mutation after mu unlocks.
 //   - TxHistorySize reports the maximum across shards, while InProgress and
 //     IdempotencyRecords report sums across shards.
@@ -198,37 +198,32 @@ func (m *ShardSink) ScheduleSkipped(id ids.ObjectID, n adjudicator.ScheduleSkips
 	a.skipped[id] = s
 }
 
-// EmittedInto returns the emitted event count recorded for id.
-func (a *Aggregator) EmittedInto(id ids.ObjectID) uint64 {
+func (a *Aggregator) emittedInto(id ids.ObjectID) uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.emitted[id]
 }
 
-// Counted returns the delivery counters recorded for Consumer or Queue id.
-func (a *Aggregator) Counted(id catalog.ObjectID) adjudicator.ConsumerCounts {
+func (a *Aggregator) counted(id catalog.ObjectID) adjudicator.ConsumerCounts {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.consumerCounts[id]
 }
 
-// OutboxOf returns delivered and cloned discarded counts for shardID.
-func (a *Aggregator) OutboxOf(shardID ids.ShardID) (delivered uint64, discarded map[string]uint64) {
+func (a *Aggregator) outboxOf(shardID ids.ShardID) (delivered uint64, discarded map[string]uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	c := a.outbox[shardID]
 	return c.delivered, maps.Clone(c.discarded)
 }
 
-// ConsumerCountLen returns the number of Consumer IDs tracked in memory.
-func (a *Aggregator) ConsumerCountLen() int {
+func (a *Aggregator) consumerCountLen() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.consumerCounts)
 }
 
-// EmittedLen returns the number of Stream or Queue IDs tracked in memory.
-func (a *Aggregator) EmittedLen() int {
+func (a *Aggregator) emittedLen() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.emitted)
@@ -457,7 +452,7 @@ func (c *Collector) Buffers() ([]metrics.Buffer, error) {
 	}
 	c.agg.forgetDroppedStreams(objects, highest)
 	for i, id := range objects {
-		out[i].EmittedEvents = c.agg.EmittedInto(id)
+		out[i].EmittedEvents = c.agg.emittedInto(id)
 	}
 	for _, sh := range c.dataShards {
 		v, err := sh.Machine.Views().View()
@@ -541,7 +536,7 @@ func (c *Collector) Outbox() (metrics.Outbox, error) {
 			return metrics.Outbox{}, err
 		}
 		s.ShardID = sh.ID
-		s.Delivered, s.Discarded = c.agg.OutboxOf(sh.ID)
+		s.Delivered, s.Discarded = c.agg.outboxOf(sh.ID)
 		out.Shards[i] = s
 	}
 	return out, nil
@@ -640,7 +635,7 @@ func (c *Collector) Deliveries() ([]metrics.Delivery, error) {
 	out := make([]metrics.Delivery, len(defs))
 	oldest := make([]ids.EpochMicros, len(defs))
 	for i, d := range defs {
-		counts := c.agg.Counted(d.id)
+		counts := c.agg.counted(d.id)
 		out[i] = metrics.Delivery{
 			ObjectType:             d.objectType,
 			SchemaName:             d.schema,

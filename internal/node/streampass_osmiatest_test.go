@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -40,8 +42,8 @@ func TestAScheduledEventAfterAPromoteThatAnotherRequestRanBecomesVisible(t *test
 		ex.RunUntilQuiet()
 		advance(t, clk, 1100*time.Millisecond)
 		stepBehindClient(t, n, ex, sh, clientEmit(sh, def.ID, *def))
-		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.streamUpkeep.TransitionsPass().Finished(streamupkeep.Work{Kind: streamupkeep.PromoteWork, ID: def.ID}) {
-			t.Fatalf("after the step, the stream has %d visible events, and the promote is finished: %t; want the event of the client and the first scheduled event, and a finished promote", got, n.streamUpkeep.TransitionsPass().Finished(streamupkeep.Work{Kind: streamupkeep.PromoteWork, ID: def.ID}))
+		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.streamUpkeep.TransitionsFinished(streamupkeep.Work{Kind: streamupkeep.PromoteWork, ID: def.ID}) {
+			t.Fatalf("after the step, the stream has %d visible events, and the promote is finished: %t; want the event of the client and the first scheduled event, and a finished promote", got, n.streamUpkeep.TransitionsFinished(streamupkeep.Work{Kind: streamupkeep.PromoteWork, ID: def.ID}))
 		}
 		advance(t, clk, 500*time.Millisecond)
 		ex.RunUntilQuiet()
@@ -71,8 +73,8 @@ func TestAnEventThatExpiresAfterAnExpiryThatAnotherRequestRanLeaves(t *testing.T
 		ex.RunUntilQuiet()
 		advance(t, clk, 600*time.Millisecond)
 		stepBehindClient(t, n, ex, sh, clientEmit(sh, def.ID, def))
-		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.streamUpkeep.TransitionsPass().Finished(streamupkeep.Work{Kind: streamupkeep.ExpireWork, ID: def.ID}) {
-			t.Fatalf("after the step, the stream has %d visible events, and the expiry is finished: %t; want the second event and the event of the client, and a finished expiry", got, n.streamUpkeep.TransitionsPass().Finished(streamupkeep.Work{Kind: streamupkeep.ExpireWork, ID: def.ID}))
+		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.streamUpkeep.TransitionsFinished(streamupkeep.Work{Kind: streamupkeep.ExpireWork, ID: def.ID}) {
+			t.Fatalf("after the step, the stream has %d visible events, and the expiry is finished: %t; want the second event and the event of the client, and a finished expiry", got, n.streamUpkeep.TransitionsFinished(streamupkeep.Work{Kind: streamupkeep.ExpireWork, ID: def.ID}))
 		}
 		advance(t, clk, 500*time.Millisecond)
 		ex.RunUntilQuiet()
@@ -108,8 +110,8 @@ func stepBehindClient(t *testing.T, n *Node, ex *background.Executor, sh *shardU
 		t.Fatalf("the request of the client = %+v, %v", ans, err)
 	}
 	sh.adj.Load().Release(ans.Ticket)
-	if name := <-ran; name != n.streamUpkeep.TransitionsPass().Name() {
-		t.Fatalf("the step that ran is of %q, want %q", name, n.streamUpkeep.TransitionsPass().Name())
+	if name := <-ran; name != n.streamUpkeep.TransitionsName() {
+		t.Fatalf("the step that ran is of %q, want %q", name, n.streamUpkeep.TransitionsName())
 	}
 	if err := n.waitShardApplied(t.Context(), sh); err != nil {
 		t.Fatal(err)

@@ -44,7 +44,7 @@ type Work struct {
 //   - A pass counts its idle interval from started rather than completion so a
 //     deadline missed while walking earlier shards runs immediately afterward.
 //   - waitAt holds math.MinInt64 while a pass is running and the published wait
-//     deadline otherwise, allowing WakeBefore to wake a sleeping task without
+//     deadline otherwise, allowing wakeBefore to wake a sleeping task without
 //     incrementing wakes.
 type Pass struct {
 	name    string
@@ -60,18 +60,12 @@ type Pass struct {
 	waitAt  atomic.Int64
 }
 
-// Name returns the task name registered with the executor.
-func (p *Pass) Name() string { return p.name }
-
 func (p *Pass) register(ex *background.Executor, class background.Class, step background.Step, stop func(error)) {
 	p.task.Store(ex.Register(p.name, class, step, stop))
-	p.Wake()
+	p.wake()
 }
 
-// Wake schedules a pass, and another pass after one already in progress. It
-// does not block. Before registration it is a no-op because registration wakes
-// the task immediately.
-func (p *Pass) Wake() {
+func (p *Pass) wake() {
 	t := p.task.Load()
 	if t == nil {
 		return
@@ -87,7 +81,7 @@ func (p *Pass) at(clk clock.Clock, shards []*shardState) *shardState {
 		p.again = false
 		p.done = map[Work]bool{}
 		p.started = clk.Now()
-		p.pending = NoTransition
+		p.pending = noTransition
 	}
 	return shards[p.shard]
 }
@@ -106,12 +100,6 @@ func (p *Pass) wakeBefore(at ids.EpochMicros) {
 
 func (p *Pass) after(interval time.Duration) time.Time { return p.started.Add(interval) }
 
-// After returns interval after the start of the most recent pass.
-func (p *Pass) After(interval time.Duration) time.Time { return p.started.Add(interval) }
-
-// Started returns the start timestamp of the most recent pass.
-func (p *Pass) Started() time.Time { return p.started }
-
 // Finished reports whether the current shard step already finished w.
 func (p *Pass) Finished(w Work) bool { return p.done[w] }
 
@@ -123,7 +111,7 @@ func (p *Pass) Pend(at ids.EpochMicros) { p.pending = min(p.pending, at) }
 
 func (p *Pass) advance(total int) bool {
 	p.done = map[Work]bool{}
-	p.pending = NoTransition
+	p.pending = noTransition
 	p.shard++
 	if p.shard < total {
 		return true

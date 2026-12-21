@@ -40,6 +40,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
@@ -99,9 +100,9 @@ func (s *ConsumerSet) StreamColumns(id logentry.StreamID) ([]catalog.Column, boo
 	return st.columns, true
 }
 
-// BuildConsumerSet decodes the ConsumerSet of v. When global is true, it also
+// buildConsumerSet decodes the ConsumerSet of v. When global is true, it also
 // includes Schedules.
-func BuildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
+func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 	defs, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
 		return nil, err
@@ -268,7 +269,7 @@ func (c *shardCatalog) at(v *statemachine.View) (*ConsumerSet, error) {
 	if c.last != nil && c.last.catalog == v.CatalogVersion() {
 		return c.last, nil
 	}
-	set, err := BuildConsumerSet(v, c.global)
+	set, err := buildConsumerSet(v, c.global)
 	if err != nil {
 		return nil, err
 	}
@@ -356,9 +357,12 @@ func (r *Runner) SetAt(shardID ids.ShardID, v *statemachine.View) (*ConsumerSet,
 
 // Source returns the adjudicator.ConsumerSource for shardID.
 func (r *Runner) Source(shardID ids.ShardID) adjudicator.ConsumerSource {
-	sh := r.shards[shardID]
-	cat := r.catalogs[shardID]
+	sh, shOK := r.shards[shardID]
+	cat, catOK := r.catalogs[shardID]
 	return func(ctx context.Context, _ logentry.LSN) (adjudicator.ConsumerSet, error) {
+		if !shOK || !catOK {
+			return nil, fmt.Errorf("shard %q is not open on this node", shardID)
+		}
 		if err := sh.WaitCatalogApplied(ctx); err != nil {
 			return nil, err
 		}
@@ -371,33 +375,27 @@ func (r *Runner) Source(shardID ids.ShardID) adjudicator.ConsumerSource {
 	}
 }
 
-// Stream returns the Stream ID backing Consumer id in the catalog of shardID.
-func (r *Runner) Stream(shardID ids.ShardID, id ids.ObjectID) (logentry.StreamID, bool, error) {
-	sh, ok := r.shards[shardID]
-	if !ok {
-		return 0, false, fmt.Errorf("shard %q is not open on this node", shardID)
+// Stream returns the Stream ID backing Consumer id in the catalog of shardID,
+// or None when id is absent.
+func (r *Runner) Stream(shardID ids.ShardID, id ids.ObjectID) (opt.Val[logentry.StreamID], error) {
+	sh, shOK := r.shards[shardID]
+	cat, catOK := r.catalogs[shardID]
+	if !shOK || !catOK {
+		return opt.None[logentry.StreamID](), fmt.Errorf("shard %q is not open on this node", shardID)
 	}
 	v, err := sh.Machine.Views().View()
 	if err != nil {
-		return 0, false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server settles no event")
+		return opt.None[logentry.StreamID](), dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server settles no event")
 	}
-	set, err := r.catalogs[shardID].at(v)
+	set, err := cat.at(v)
 	if err = errors.Join(err, v.Close()); err != nil {
-		return 0, false, err
+		return opt.None[logentry.StreamID](), err
 	}
 	c, ok := set.Consumer(id)
-	return c.Stream, ok, nil
-}
-
-// AfterDeliver invokes the test-only post-delivery hook when enabled.
-func (r *Runner) AfterDeliver(shardID ids.ShardID, ans commitrequest.Answer) {
-	r.hooks.onAfterDeliver(shardID, ans)
-}
-
-// Commit commits a tenantless consumer operation on shardID after catching up
-// its catalog with Meta.
-func (r *Runner) Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp) (commitrequest.Answer, error) {
-	return r.CommitOf(ctx, shardID, op, keyspace.NoTenant())
+	if !ok {
+		return opt.None[logentry.StreamID](), nil
+	}
+	return opt.Some(c.Stream), nil
 }
 
 // CommitOf commits a consumer operation for tenant tn (or no tenant for
@@ -410,7 +408,7 @@ func (r *Runner) CommitOf(ctx context.Context, shardID ids.ShardID, op commitreq
 	if err := r.catchUpCatalog(ctx, shardID); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	return shardcommit.Committer{
+	ans, err := shardcommit.Committer{
 		Leading: sh.Leading,
 		Build: func(context.Context) (commitrequest.Request, error) {
 			req := commitrequest.Request{
@@ -437,25 +435,35 @@ func (r *Runner) CommitOf(ctx context.Context, shardID ids.ShardID, op commitreq
 			return shardcommit.Again, nil
 		},
 	})
+	if _, isDeliver := op.(commitrequest.ConsumerDeliver); isDeliver {
+		r.hooks.onAfterDeliver(shardID, ans)
+	}
+	return ans, err
 }
 
 // RunConsumers runs the first due consumer backfill or expiry step on sh.
 func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *statemachine.View, now ids.EpochMicros, p *streamupkeep.Pass) (bool, error) {
-	cs := r.shards[sh.ID]
-	set, err := r.catalogs[sh.ID].at(v)
+	cs, shOK := r.shards[sh.ID]
+	cat, catOK := r.catalogs[sh.ID]
+	if !shOK || !catOK {
+		return false, fmt.Errorf("shard %q is not open on this node", sh.ID)
+	}
+	set, err := cat.at(v)
 	if err != nil {
 		return false, err
 	}
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
 		c := set.consumers[id]
-		meta, found, err := ConsumerMeta(v, id)
+		metaOpt, err := consumerMeta(v, id)
 		if err != nil {
 			return false, err
 		}
-		_, _, seeking, err := streamupkeep.FirstKey(v, consumerkey.ConsumerSeekSpan(id))
+		meta, found := metaOpt.Get()
+		seekKey, err := streamupkeep.FirstKey(v, consumerkey.ConsumerSeekSpan(id))
 		if err != nil {
 			return false, err
 		}
+		seeking := seekKey.IsSome()
 		if w := (streamupkeep.Work{Kind: streamupkeep.BackfillWork, ID: id}); !p.Finished(w) && (seeking || (c.Start != adjudicator.ConsumerStartLatest && (!found || !meta.BackfillDone))) {
 			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w, p)
 		}
@@ -468,28 +476,29 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 				return false, err
 			}
 		}
-		dlqAt, dlqDue, err := DLQDue(v, c, meta, now)
+		dlqAt, due, err := dlqDue(v, c, meta, now)
 		if err != nil {
 			return false, err
 		}
 		if next, ok := st.NextDue.Get(); ok {
 			p.Pend(next)
 		}
-		if dlqAt > now {
-			p.Pend(dlqAt)
+		if at, ok := dlqAt.Get(); ok && at > now {
+			p.Pend(at)
 		}
-		waitAt, waiting, err := WaitDue(v, id)
+		waitDueOpt, err := waitDue(v, id)
 		if err != nil {
 			return false, err
 		}
-		switch {
-		case waiting && waitAt <= now:
-			r.consumersReady(sh.ID, []ids.ObjectID{id})
-		case waiting:
-			p.Pend(waitAt)
+		if waitAt, ok := waitDueOpt.Get(); ok {
+			if waitAt <= now {
+				r.consumersReady(sh.ID, []ids.ObjectID{id})
+			} else {
+				p.Pend(waitAt)
+			}
 		}
 		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && !defectOn(defectConsumerColdStartIgnoresInflight)
-		if w := (streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}); !p.Finished(w) && (st.Due || dlqDue || coldInflight) {
+		if w := (streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}); !p.Finished(w) && (st.Due || due || coldInflight) {
 			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w, p)
 		}
 	}
@@ -497,7 +506,7 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 }
 
 func (r *Runner) consumerOp(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, w streamupkeep.Work, p *streamupkeep.Pass) error {
-	ans, err := r.Commit(ctx, shardID, op)
+	ans, err := r.CommitOf(ctx, shardID, op, keyspace.NoTenant())
 	if err != nil {
 		return err
 	}
@@ -519,7 +528,11 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 	if !sh.IsGlobal {
 		return false, nil
 	}
-	set, err := r.catalogs[sh.ID].at(v)
+	cat, ok := r.catalogs[sh.ID]
+	if !ok {
+		return false, fmt.Errorf("shard %q has no consumer catalog cache", sh.ID)
+	}
+	set, err := cat.at(v)
 	if err != nil {
 		return false, err
 	}
@@ -528,7 +541,7 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 		if c.Firing.Paused && !defectOn(defectScheduleFiresWhilePaused) {
 			continue
 		}
-		st, err := ReadScheduleState(v, id)
+		st, err := readScheduleState(v, id)
 		if err != nil {
 			return false, err
 		}
@@ -548,7 +561,7 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 
 func (r *Runner) fireSchedule(ctx context.Context, shardID ids.ShardID, id ids.ObjectID, w streamupkeep.Work, p *streamupkeep.Pass) error {
 	p.Finish(w)
-	ans, err := r.Commit(ctx, shardID, commitrequest.ScheduleFire{Schedule: id})
+	ans, err := r.CommitOf(ctx, shardID, commitrequest.ScheduleFire{Schedule: id}, keyspace.NoTenant())
 	if err != nil {
 		return err
 	}
@@ -558,31 +571,39 @@ func (r *Runner) fireSchedule(ctx context.Context, shardID ids.ShardID, id ids.O
 	return nil
 }
 
-// ConsumerMeta reads the shard metadata of Consumer id in v.
-func ConsumerMeta(v *statemachine.View, id ids.ObjectID) (consumerkey.ConsumerShardMeta, bool, error) {
+func consumerMeta(v *statemachine.View, id ids.ObjectID) (opt.Val[consumerkey.ConsumerShardMeta], error) {
 	raw, found, err := v.Get(consumerkey.ConsumerShardMetaKey(id))
 	if err != nil || !found {
-		return consumerkey.ConsumerShardMeta{}, false, err
+		return opt.None[consumerkey.ConsumerShardMeta](), err
 	}
 	m, err := consumerkey.DecodeConsumerShardMeta(raw)
-	return m, err == nil, err
-}
-
-// WaitDue returns the earliest redelivery or defer deadline for Consumer id.
-func WaitDue(v *statemachine.View, id ids.ObjectID) (at ids.EpochMicros, found bool, err error) {
-	key, _, found, err := streamupkeep.FirstKey(v, consumerkey.ConsumerWaitDueSpan(id))
-	if err != nil || !found {
-		return 0, false, err
+	if err != nil {
+		return opt.None[consumerkey.ConsumerShardMeta](), err
 	}
-	_, at, _, err = consumerkey.DecodeConsumerWaitDueKey(key)
-	return at, err == nil, err
+	return opt.Some(m), nil
 }
 
-// DLQDue returns when the oldest DLQ event of c passes dead_letter_max_age and
-// whether any DLQ size or age limit is due at now.
-func DLQDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.ConsumerShardMeta, now ids.EpochMicros) (at ids.EpochMicros, due bool, err error) {
+func waitDue(v *statemachine.View, id ids.ObjectID) (opt.Val[ids.EpochMicros], error) {
+	first, err := streamupkeep.FirstKey(v, consumerkey.ConsumerWaitDueSpan(id))
+	if err != nil {
+		return opt.None[ids.EpochMicros](), err
+	}
+	key, ok := first.Get()
+	if !ok {
+		return opt.None[ids.EpochMicros](), nil
+	}
+	_, at, _, err := consumerkey.DecodeConsumerWaitDueKey(key)
+	if err != nil {
+		return opt.None[ids.EpochMicros](), err
+	}
+	return opt.Some(at), nil
+}
+
+// dlqDue returns when the oldest DLQ event of c passes dead_letter_max_age (if
+// any) and whether any DLQ size or age limit is due at now.
+func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.ConsumerShardMeta, now ids.EpochMicros) (at opt.Val[ids.EpochMicros], due bool, err error) {
 	if meta.ShardDLQCount == 0 {
-		return 0, false, nil
+		return opt.None[ids.EpochMicros](), false, nil
 	}
 	if most, ok := c.DeadLetterMaxSize.Get(); ok && meta.HeldBytes() > most {
 		due = true
@@ -592,26 +613,28 @@ func DLQDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.Consu
 	}
 	maxAge, ok := c.DeadLetterMaxAge.Get()
 	if !ok {
-		return 0, due, nil
+		return opt.None[ids.EpochMicros](), due, nil
 	}
-	key, _, found, err := streamupkeep.FirstKey(v, consumerkey.ConsumerDLQAgeSpan(c.ID))
-	if err != nil || !found {
-		return 0, due, err
+	first, err := streamupkeep.FirstKey(v, consumerkey.ConsumerDLQAgeSpan(c.ID))
+	if err != nil {
+		return opt.None[ids.EpochMicros](), false, err
+	}
+	key, ok := first.Get()
+	if !ok {
+		return opt.None[ids.EpochMicros](), due, nil
 	}
 	_, oldest, _, err := consumerkey.DecodeConsumerDLQAgeKey(key)
 	if err != nil {
-		return 0, false, err
+		return opt.None[ids.EpochMicros](), false, err
 	}
 	if oldest > ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
-		return 0, due, nil
+		return opt.None[ids.EpochMicros](), due, nil
 	}
-	at = oldest.Add(maxAge)
-	return at, due || at <= now, nil
+	ageAt := oldest.Add(maxAge)
+	return opt.Some(ageAt), due || ageAt <= now, nil
 }
 
-// ReadScheduleState reads the firing state of Schedule id in v, or the zero
-// state if absent.
-func ReadScheduleState(v *statemachine.View, id ids.ObjectID) (streamkey.ScheduleState, error) {
+func readScheduleState(v *statemachine.View, id ids.ObjectID) (streamkey.ScheduleState, error) {
 	value, found, err := v.Get(streamkey.ScheduleStateKey(id))
 	if err != nil || !found {
 		return streamkey.ScheduleState{}, err
@@ -626,7 +649,7 @@ func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View
 	if err != nil {
 		return 0, err
 	}
-	st, err := ReadScheduleState(v, d.ID)
+	st, err := readScheduleState(v, d.ID)
 	if err != nil {
 		return 0, err
 	}

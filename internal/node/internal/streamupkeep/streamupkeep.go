@@ -13,8 +13,8 @@
 //     a concurrent NoteTransition never loses an earlier wake.
 //   - streamCatalog caches Stream and Queue definitions keyed by catalog version
 //     and clears on ResetShard after snapshot install.
-//   - FirstKey and StateReader clone bytes read from a View so callers never
-//     retain memory owned by the View after it closes.
+//   - FirstKey clones bytes read from a View so callers never retain memory
+//     owned by the View after it closes.
 package streamupkeep
 
 import (
@@ -45,18 +45,17 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// SweepInterval is the longest interval between starts of two transition passes.
-const SweepInterval = time.Minute
-
-// RetryInterval is the delay before retrying a failed pass or unchanged work.
-const RetryInterval = time.Second
-
-// MaxRetiredRanges is the maximum number of deleted position ranges per
-// StreamDelete entry.
-const MaxRetiredRanges = 1000
-
-// NoTransition is the sentinel deadline for a shard with no pending transition.
-const NoTransition = math.MaxInt64
+const (
+	// sweepInterval is the longest interval between starts of two transition passes.
+	sweepInterval = time.Minute
+	// retryInterval is the delay before retrying a failed pass or unchanged work.
+	retryInterval = time.Second
+	// maxRetiredRanges is the maximum number of deleted position ranges per
+	// StreamDelete entry.
+	maxRetiredRanges = 1000
+	// noTransition is the internal sentinel deadline for a shard with no pending transition.
+	noTransition = math.MaxInt64
+)
 
 const faultPromotionHold = "promotion_hold"
 
@@ -132,8 +131,8 @@ func New(cfg Config) *Runner {
 	byID := make(map[ids.ShardID]*shardState, len(cfg.DataShards))
 	for i, sh := range cfg.DataShards {
 		st := &shardState{shard: sh}
-		st.nextTransition.Store(NoTransition)
-		st.noted.Store(NoTransition)
+		st.nextTransition.Store(noTransition)
+		st.noted.Store(noTransition)
 		shards[i] = st
 		byID[sh.ID] = st
 	}
@@ -165,36 +164,20 @@ func (r *Runner) Close() error {
 	return errors.Join(r.transitions.close(), r.retirement.close())
 }
 
-// TransitionsPass returns the stream transitions pass handle.
-func (r *Runner) TransitionsPass() *Pass { return &r.transitions }
-
-// RetirementPass returns the position retirement pass handle.
-func (r *Runner) RetirementPass() *Pass { return &r.retirement }
-
 // WakeTransitions wakes the stream transitions pass without waiting.
-func (r *Runner) WakeTransitions() { r.transitions.Wake() }
+func (r *Runner) WakeTransitions() { r.transitions.wake() }
 
 // WakeRetirement wakes the position retirement pass without waiting.
-func (r *Runner) WakeRetirement() { r.retirement.Wake() }
+func (r *Runner) WakeRetirement() { r.retirement.wake() }
 
 // ResetShard clears cached deadlines and stream definitions after a snapshot
 // install on shardID.
 func (r *Runner) ResetShard(shardID ids.ShardID) {
 	if st := r.byID[shardID]; st != nil {
-		st.nextTransition.Store(NoTransition)
-		st.noted.Store(NoTransition)
+		st.nextTransition.Store(noTransition)
+		st.noted.Store(noTransition)
 	}
 	r.streamDefs.reset()
-}
-
-// NextTransition returns the last computed transition deadline for shardID, or
-// NoTransition if unknown.
-func (r *Runner) NextTransition(shardID ids.ShardID) int64 {
-	st := r.byID[shardID]
-	if st == nil {
-		return NoTransition
-	}
-	return st.nextTransition.Load()
 }
 
 // WakeIfDue wakes the transitions pass if shardID's effective deadline has come.
@@ -203,7 +186,7 @@ func (r *Runner) WakeIfDue(shardID ids.ShardID) {
 	if st == nil || st.transitionAt() > r.clock.Now().UnixMicro() {
 		return
 	}
-	r.transitions.Wake()
+	r.transitions.wake()
 }
 
 // NoteTransition records that a commit on shardID left deadline at and wakes
@@ -229,7 +212,7 @@ func (r *Runner) WakeForCommit(shardID ids.ShardID, req commitrequest.Request, a
 		return
 	}
 	if ans.TickLeft || ans.More {
-		r.transitions.Wake()
+		r.transitions.wake()
 	}
 	for _, op := range req.StreamOps {
 		if room, ok := outbox.RoomOf(shardID, op); ok {
@@ -237,9 +220,9 @@ func (r *Runner) WakeForCommit(shardID ids.ShardID, req commitrequest.Request, a
 		}
 		switch op.(type) {
 		case commitrequest.ConsumerSeek:
-			r.transitions.Wake()
+			r.transitions.wake()
 		case commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant, commitrequest.TenantPurge:
-			r.retirement.Wake()
+			r.retirement.wake()
 			r.wakeUpkeep()
 		case commitrequest.OutboxEmit:
 			r.wakeEmit(shardID)
@@ -247,65 +230,22 @@ func (r *Runner) WakeForCommit(shardID ids.ShardID, req commitrequest.Request, a
 	}
 }
 
-// StateReader returns a commitrequest.ReadState backed by views.
-func StateReader(views *statemachine.Views) commitrequest.ReadState {
-	return func(ctx context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
-		select {
-		case <-views.Wait(from):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		v, err := views.View()
-		if err != nil {
-			return nil, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server reads no state")
-		}
-		return viewRead{v}, nil
-	}
-}
-
-type viewRead struct{ v *statemachine.View }
-
-func (r viewRead) LSN() logentry.LSN { return r.v.LSN() }
-
-func (r viewRead) Get(key []byte) (opt.Val[[]byte], error) {
-	value, found, err := r.v.Get(key)
-	if err != nil || !found {
-		return opt.None[[]byte](), err
-	}
-	return opt.Some(bytes.Clone(value)), nil
-}
-
-func (r viewRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
-	var out []commitrequest.KeyValue
-	if limit <= 0 {
-		return out, nil
-	}
-	err := r.v.Scan(lower, upper, func(key, value []byte) error {
-		out = append(out, commitrequest.KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(value)})
-		if len(out) == limit {
-			return errEnough
-		}
-		return nil
-	})
-	if errors.Is(err, errEnough) {
-		err = nil
-	}
-	return out, err
-}
-
-func (r viewRead) Close() error { return r.v.Close() }
-
-// FirstKey returns a cloned copy of the first key and value in span, or
-// found=false when span is empty.
-func FirstKey(v *statemachine.View, span keyspace.Span) (key, value []byte, found bool, err error) {
-	err = v.Scan(span.Start, span.End, func(k, val []byte) error {
-		key, value = bytes.Clone(k), bytes.Clone(val)
+// FirstKey returns a cloned copy of the first key in span, or None when span
+// is empty.
+func FirstKey(v *statemachine.View, span keyspace.Span) (opt.Val[[]byte], error) {
+	var key []byte
+	found := false
+	err := v.Scan(span.Start, span.End, func(k, _ []byte) error {
+		key, found = bytes.Clone(k), true
 		return errEnough
 	})
 	if err != nil && !errors.Is(err, errEnough) {
-		return nil, nil, false, err
+		return opt.None[[]byte](), err
 	}
-	return key, value, key != nil, nil
+	if !found {
+		return opt.None[[]byte](), nil
+	}
+	return opt.Some(key), nil
 }
 
 // ShardStats returns the event counts of stream id on the shard of v.
@@ -368,38 +308,38 @@ type streamTimes struct {
 
 func readStreamTimes(v *statemachine.View, id ids.ObjectID) (streamTimes, error) {
 	var st streamTimes
-	key, _, found, err := FirstKey(v, streamkey.StreamShardAgeSpan(id))
-	if err == nil && found {
-		var oldest ids.EpochMicros
-		_, oldest, _, err = streamkey.DecodeStreamShardAgeKey(key)
-		if err == nil {
-			st.oldest = opt.Some(oldest)
-		}
-	}
+	first, err := FirstKey(v, streamkey.StreamShardAgeSpan(id))
 	if err != nil {
 		return streamTimes{}, err
 	}
-	key, _, found, err = FirstKey(v, streamkey.StreamShardSchedSpan(id))
-	if err == nil && found {
-		var next ids.EpochMicros
-		_, next, _, err = streamkey.DecodeStreamShardSchedKey(key)
-		if err == nil {
-			st.next = opt.Some(next)
+	if key, ok := first.Get(); ok {
+		_, oldest, _, err := streamkey.DecodeStreamShardAgeKey(key)
+		if err != nil {
+			return streamTimes{}, err
 		}
+		st.oldest = opt.Some(oldest)
 	}
+	first, err = FirstKey(v, streamkey.StreamShardSchedSpan(id))
 	if err != nil {
 		return streamTimes{}, err
 	}
-	key, _, found, err = FirstKey(v, streamkey.StreamShardMinPosSpan(id))
-	if err == nil && found {
-		var minPos ids.StreamPos
-		_, minPos, _, err = streamkey.DecodeStreamShardMinPosKey(key)
-		if err == nil {
-			st.minPos = opt.Some(minPos)
+	if key, ok := first.Get(); ok {
+		_, next, _, err := streamkey.DecodeStreamShardSchedKey(key)
+		if err != nil {
+			return streamTimes{}, err
 		}
+		st.next = opt.Some(next)
 	}
+	first, err = FirstKey(v, streamkey.StreamShardMinPosSpan(id))
 	if err != nil {
 		return streamTimes{}, err
+	}
+	if key, ok := first.Get(); ok {
+		_, minPos, _, err := streamkey.DecodeStreamShardMinPosKey(key)
+		if err != nil {
+			return streamTimes{}, err
+		}
+		st.minPos = opt.Some(minPos)
 	}
 	return st, nil
 }
@@ -443,7 +383,7 @@ func (r *Runner) transitionStep(ctx context.Context) (background.Next, error) {
 	st := p.at(r.clock, r.shards)
 	ran, err := r.shardTransition(ctx, st)
 	if err != nil {
-		return p.failed(ctx, RetryInterval, fmt.Errorf("run the transitions of the streams of shard %q: %w", st.shard.ID, err))
+		return p.failed(ctx, retryInterval, fmt.Errorf("run the transitions of the streams of shard %q: %w", st.shard.ID, err))
 	}
 	if ran || p.advance(len(r.shards)) {
 		return background.Next{More: true}, nil
@@ -452,7 +392,7 @@ func (r *Runner) transitionStep(ctx context.Context) (background.Next, error) {
 }
 
 func (r *Runner) nextPass() time.Time {
-	next := r.transitions.after(SweepInterval)
+	next := r.transitions.after(sweepInterval)
 	for _, st := range r.shards {
 		if at := st.transitionAt(); at < next.UnixMicro() {
 			next = time.UnixMicro(at)
@@ -473,10 +413,10 @@ func (r *Runner) waitPass(at time.Time) background.Next {
 }
 
 func (r *Runner) shardTransition(ctx context.Context, st *shardState) (bool, error) {
-	st.noted.Store(NoTransition)
+	st.noted.Store(noTransition)
 	sh := st.shard
 	if !sh.HasLeader() {
-		st.nextTransition.Store(NoTransition)
+		st.nextTransition.Store(noTransition)
 		return false, nil
 	}
 	if sh.IsGlobal {
@@ -523,12 +463,12 @@ func (r *Runner) streamTransition(ctx context.Context, sh Shard, v *statemachine
 		}
 		w := Work{Kind: PromoteWork, ID: id}
 		if nextAt, ok := st.next.Get(); ok && nextAt <= now && !p.Finished(w) && !promotionHeld() {
-			return true, r.Transition(ctx, sh, sh.Leading, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
+			return true, r.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
 		}
 		if maxAge, ok := d.maxAge.Get(); ok {
 			if at, ok := st.nextExpiry(maxAge); ok && at <= now {
 				if w := (Work{Kind: ExpireWork, ID: id}); !p.Finished(w) {
-					return true, r.Transition(ctx, sh, sh.Leading, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w)
+					return true, r.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w)
 				}
 			}
 		}
@@ -536,16 +476,16 @@ func (r *Runner) streamTransition(ctx context.Context, sh Shard, v *statemachine
 	return false, nil
 }
 
-// Transition commits one StreamPromote or StreamExpire operation on sh as a
+// transition commits one StreamPromote or StreamExpire operation on sh as a
 // single-shot pass request. On Aborted, BuildAgain, or a no-op commit, w is
 // marked finished without retrying inline.
-func (r *Runner) Transition(ctx context.Context, sh Shard, leading func() (shardcommit.Leader, error), catalogVersion logentry.LSN, op commitrequest.StreamOp, w Work) error {
+func (r *Runner) transition(ctx context.Context, sh Shard, catalogVersion logentry.LSN, op commitrequest.StreamOp, w Work) error {
 	finish := func(commitrequest.Answer) error {
 		r.transitions.Finish(w)
 		return nil
 	}
 	_, err := shardcommit.Committer{
-		Leading: leading,
+		Leading: sh.Leading,
 		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           sh.CommittedLSN(),
@@ -580,14 +520,14 @@ func (r *Runner) retireStep(ctx context.Context) (background.Next, error) {
 	st := p.at(r.clock, r.shards)
 	ran, err := r.shardRetire(ctx, st.shard)
 	if err != nil {
-		return p.failed(ctx, RetryInterval, fmt.Errorf("retire the positions of the streams of shard %q: %w", st.shard.ID, err))
+		return p.failed(ctx, retryInterval, fmt.Errorf("retire the positions of the streams of shard %q: %w", st.shard.ID, err))
 	}
 	if ran || p.advance(len(r.shards)) {
 		return background.Next{More: true}, nil
 	}
 	if p.retry {
 		p.retry = false
-		return background.Next{After: RetryInterval}, nil
+		return background.Next{After: retryInterval}, nil
 	}
 	return background.Next{}, nil
 }
@@ -633,24 +573,24 @@ func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View
 		if minPos, ok := st.minPos.Get(); ok {
 			below = logentry.StreamPos(minPos)
 		}
-		if ranges := deadRanges(root, uint64(below), MaxRetiredRanges); len(ranges) > 0 {
-			return true, r.Retire(ctx, sh, sh.Leading, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
+		if ranges := deadRanges(root, uint64(below), maxRetiredRanges); len(ranges) > 0 {
+			return true, r.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
 		}
 	}
 	return false, nil
 }
 
-// Retire commits one StreamDelete entry on sh as a single-shot pass request.
+// retire commits one StreamDelete entry on sh as a single-shot pass request.
 // On Aborted or BuildAgain it marks retry for the next scheduled pass and
 // finishes w without spinning inline.
-func (r *Runner) Retire(ctx context.Context, sh Shard, leading func() (shardcommit.Leader, error), v *statemachine.View, d logentry.StreamDelete, w Work) error {
+func (r *Runner) retire(ctx context.Context, sh Shard, v *statemachine.View, d logentry.StreamDelete, w Work) error {
 	retry := func(commitrequest.Answer) error {
 		r.retirement.retry = true
 		r.retirement.Finish(w)
 		return nil
 	}
 	_, err := shardcommit.Committer{
-		Leading: leading,
+		Leading: sh.Leading,
 		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           v.LSN(),
@@ -660,7 +600,7 @@ func (r *Runner) Retire(ctx context.Context, sh Shard, leading func() (shardcomm
 			}, nil
 		},
 		Committed: func(_ context.Context, _ commitrequest.Answer) error {
-			if len(d.Ranges) == MaxRetiredRanges {
+			if len(d.Ranges) == maxRetiredRanges {
 				return nil
 			}
 			r.retirement.Finish(w)
@@ -676,7 +616,7 @@ func (r *Runner) Retire(ctx context.Context, sh Shard, leading func() (shardcomm
 }
 
 func setNextTransition(st *shardState, v *statemachine.View, defs []eventObject, now, pending ids.EpochMicros) error {
-	next := ids.EpochMicros(NoTransition)
+	next := ids.EpochMicros(noTransition)
 	for _, d := range defs {
 		times, err := readStreamTimes(v, d.id)
 		if err != nil {
@@ -692,7 +632,7 @@ func setNextTransition(st *shardState, v *statemachine.View, defs []eventObject,
 		}
 	}
 	if next <= now {
-		next = now.Add(ids.DurationMicrosOf(RetryInterval))
+		next = now.Add(ids.DurationMicrosOf(retryInterval))
 	}
 	st.nextTransition.Store(int64(min(next, pending)))
 	return nil

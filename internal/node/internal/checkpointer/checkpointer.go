@@ -7,9 +7,12 @@
 //     installs acquired through Acquire and with Close.
 //   - due is protected by dueMu and holds the deadline for the next time-driven
 //     checkpoint, or the zero time while no uncheckpointed entry is waiting.
-//   - Checkpoint acquires each shard's apply lock only to read AppliedLSN and
-//     Unflushed and to Freeze its memtable; entries arriving afterward apply
-//     concurrently while the flush syncs.
+//   - AfterApply arms due and triggers a checkpoint when pending CommitLog
+//     bytes both before and after the apply reach the configured amount.
+//   - Checkpoint acquires each shard's apply lock through LockApply, which
+//     returns an ApplyGuard granting access to the shard's saved LSN only
+//     while the lock is held. It freezes the memtable under the lock so entries
+//     arriving afterward apply concurrently while the flush syncs.
 //   - On the global shard, Checkpoint flushes the SHARED-table projection after
 //     the State Machine flush finishes and before reading CheckpointLSN.
 //   - If any shard still has CommittedLSN above its saved LSN after updating
@@ -32,6 +35,14 @@ import (
 
 const taskName = "checkpoint by time"
 
+// ApplyGuard represents an acquired shard apply lock and grants access to the
+// shard's last checkpointed LSN while the lock is held.
+type ApplyGuard interface {
+	Saved() logentry.LSN
+	SetSaved(logentry.LSN)
+	Unlock()
+}
+
 // Shard exposes the per-shard operations that Checkpointer needs without
 // importing node internals.
 //
@@ -42,13 +53,9 @@ type Shard struct {
 	Machine      *statemachine.Machine
 	CommittedLSN func() logentry.LSN
 	Checkpointed func(logentry.LSN) error
-	// LockApply acquires the shard's apply lock and returns its unlock
-	// function.
-	LockApply func() func()
-	// Saved and SetSaved read and update the shard's last checkpointed LSN.
-	// Callers must hold the shard's apply lock.
-	Saved    func() logentry.LSN
-	SetSaved func(logentry.LSN)
+	// LockApply acquires the shard's apply lock and returns a guard granting
+	// access to the shard's saved checkpoint LSN until Unlock is called.
+	LockApply func() ApplyGuard
 }
 
 // Config configures a Checkpointer. Every field is required.
@@ -57,6 +64,7 @@ type Shard struct {
 type Config struct {
 	Clock         clock.Clock
 	Executor      *background.Executor
+	Amount        int64
 	Interval      time.Duration
 	PendingBytes  func() int64
 	FlushRef      func() error
@@ -64,49 +72,41 @@ type Config struct {
 	StopOnFailure func(error)
 }
 
-// Checkpointer serializes checkpoints with snapshot installs and schedules the
-// time-driven checkpoint task.
+// Checkpointer serializes checkpoints with snapshot installs and schedules
+// both amount-driven and time-driven checkpoints.
 type Checkpointer struct {
-	clock         clock.Clock
-	executor      *background.Executor
-	interval      time.Duration
-	pendingBytes  func() int64
-	flushRef      func() error
-	shards        []Shard
-	stopOnFailure func(error)
+	clock        clock.Clock
+	amount       int64
+	interval     time.Duration
+	pendingBytes func() int64
+	flushRef     func() error
+	shards       []Shard
 
 	task  *background.Task
 	turn  chan struct{}
 	dueMu sync.Mutex
-	due   time.Time
+	dueAt time.Time
 }
 
-// New constructs a Checkpointer without registering its background task.
+// New constructs a Checkpointer and registers its time-driven checkpoint task.
 func New(cfg Config) *Checkpointer {
 	shards := make([]Shard, len(cfg.Shards))
 	copy(shards, cfg.Shards)
-	return &Checkpointer{
-		clock:         cfg.Clock,
-		executor:      cfg.Executor,
-		interval:      cfg.Interval,
-		pendingBytes:  cfg.PendingBytes,
-		flushRef:      cfg.FlushRef,
-		shards:        shards,
-		stopOnFailure: cfg.StopOnFailure,
-		turn:          make(chan struct{}, 1),
+	c := &Checkpointer{
+		clock:        cfg.Clock,
+		amount:       cfg.Amount,
+		interval:     cfg.Interval,
+		pendingBytes: cfg.PendingBytes,
+		flushRef:     cfg.FlushRef,
+		shards:       shards,
+		turn:         make(chan struct{}, 1),
 	}
+	c.task = cfg.Executor.Register(taskName, background.Maintenance, c.step, cfg.StopOnFailure)
+	return c
 }
 
-// Start registers the time-driven checkpoint task.
-func (c *Checkpointer) Start() {
-	c.task = c.executor.Register(taskName, background.Maintenance, c.step, c.stopOnFailure)
-}
-
-// Close stops the time-driven checkpoint task if it was started.
+// Close stops the time-driven checkpoint task.
 func (c *Checkpointer) Close() error {
-	if c.task == nil {
-		return nil
-	}
 	if err := c.task.Close(); err != nil && !errors.Is(err, context.Canceled) {
 		return fmt.Errorf("close the background task %s: %w", taskName, err)
 	}
@@ -125,38 +125,44 @@ func (c *Checkpointer) Pending() int64 {
 	return c.pendingBytes()
 }
 
-// Due returns the time at which the next time-driven checkpoint is due, or the
-// zero time while no uncheckpointed entry waits.
-func (c *Checkpointer) Due() time.Time {
+// AfterApply arms the time-driven checkpoint deadline and runs a checkpoint
+// when pendingBefore and the current pending CommitLog bytes both reach the
+// configured amount threshold.
+func (c *Checkpointer) AfterApply(pendingBefore int64) error {
+	c.SetDue()
+	if pendingBefore < c.amount || c.pendingBytes() < c.amount {
+		return nil
+	}
+	return c.Checkpoint()
+}
+
+func (c *Checkpointer) due() time.Time {
 	c.dueMu.Lock()
 	defer c.dueMu.Unlock()
-	return c.due
+	return c.dueAt
 }
 
 // SetDue arms the time-driven checkpoint deadline to interval after now if no
 // deadline is currently armed, and wakes the task.
 func (c *Checkpointer) SetDue() {
 	c.dueMu.Lock()
-	if !c.due.IsZero() {
+	if !c.dueAt.IsZero() {
 		c.dueMu.Unlock()
 		return
 	}
-	c.due = c.clock.Now().Add(c.interval)
-	task := c.task
+	c.dueAt = c.clock.Now().Add(c.interval)
 	c.dueMu.Unlock()
-	if task != nil {
-		task.Wake()
-	}
+	c.task.Wake()
 }
 
 func (c *Checkpointer) step(context.Context) (background.Next, error) {
-	if due := c.Due(); due.IsZero() || c.clock.Now().Before(due) {
+	if due := c.due(); due.IsZero() || c.clock.Now().Before(due) {
 		return background.Next{At: due}, nil
 	}
 	if err := c.Checkpoint(); err != nil {
 		return background.Next{}, err
 	}
-	return background.Next{At: c.Due()}, nil
+	return background.Next{At: c.due()}, nil
 }
 
 // Checkpoint flushes every shard whose AppliedLSN advanced past its saved LSN
@@ -167,7 +173,7 @@ func (c *Checkpointer) Checkpoint() error {
 	release := c.Acquire()
 	defer release()
 	c.dueMu.Lock()
-	c.due = time.Time{}
+	c.dueAt = time.Time{}
 	c.dueMu.Unlock()
 
 	flushed := make([]logentry.LSN, len(c.shards))
@@ -183,18 +189,18 @@ func (c *Checkpointer) Checkpoint() error {
 
 	pendingCommit := false
 	for i, sh := range c.shards {
-		unlock := sh.LockApply()
-		if flushed[i] > sh.Saved() {
+		g := sh.LockApply()
+		if flushed[i] > g.Saved() {
 			if err := sh.Checkpointed(flushed[i]); err != nil {
-				unlock()
+				g.Unlock()
 				return fmt.Errorf("pass the checkpoint on shard %q at LSN %d to the journal: %w", sh.ID, flushed[i], err)
 			}
-			sh.SetSaved(flushed[i])
+			g.SetSaved(flushed[i])
 		}
-		if sh.CommittedLSN() > sh.Saved() {
+		if sh.CommittedLSN() > g.Saved() {
 			pendingCommit = true
 		}
-		unlock()
+		g.Unlock()
 	}
 	if pendingCommit {
 		c.SetDue()
@@ -203,14 +209,14 @@ func (c *Checkpointer) Checkpoint() error {
 }
 
 func (c *Checkpointer) checkpointShard(sh Shard) (logentry.LSN, error) {
-	unlock := sh.LockApply()
+	g := sh.LockApply()
 	target := sh.Machine.AppliedLSN()
-	if target <= sh.Saved() && !sh.Machine.Unflushed() {
-		unlock()
+	if target <= g.Saved() && !sh.Machine.Unflushed() {
+		g.Unlock()
 		return 0, nil
 	}
 	fl, err := sh.Machine.Freeze()
-	unlock()
+	g.Unlock()
 	if err != nil {
 		return 0, fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.ID, target, err)
 	}

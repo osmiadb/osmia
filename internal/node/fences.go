@@ -75,8 +75,8 @@ func (n *Node) tenantShardUnits() []*shardUnit {
 	return out
 }
 
-// fenceChanged returns the FenceChanged of the Adjudicator of a term of sh.
-func (n *Node) fenceChanged(_ *shardUnit) func(keyspace.Tenant, bool) {
+// fenceChanged returns the FenceChanged callback of an Adjudicator term.
+func (n *Node) fenceChanged() func(keyspace.Tenant, bool) {
 	return func(_ keyspace.Tenant, fenced bool) {
 		if !fenced {
 			n.streamUpkeep.WakeTransitions()

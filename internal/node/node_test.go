@@ -16,18 +16,15 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 
-	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/logging"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -247,41 +244,10 @@ func readState[T any](t *testing.T, sh *shardUnit, read func(v *statemachine.Vie
 	return got
 }
 
-// mustEncode returns b, and panics on err.
-func mustEncode(b []byte, err error) []byte {
-	if err != nil {
-		panic(err)
-	}
-	return b
-}
-
 // fixedClock is a clock that stays at one time, the base of a Virtual clock.
 type fixedClock struct{ at time.Time }
 
 func (c fixedClock) Now() time.Time { return c.at }
-
-// commitMetaCatalog commits the catalog mutations on Meta alone, as a DDL
-// does: the Data Shards keep the catalog before it until a sync.
-func commitMetaCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
-	t.Helper()
-	var writes []commitrequest.Range
-	for _, m := range muts {
-		if p, ok := m.(logentry.TablePut); ok {
-			writes = append(writes, commitrequest.Point(p.Key))
-		}
-	}
-	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
-		Snapshot: n.meta.log.CommittedLSN(), Writes: writes, Mutations: muts,
-		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()), CatalogChange: opt.Some(commitrequest.CatalogChange{}),
-	})
-	if err != nil || ans.Kind != commitrequest.Committed {
-		t.Fatalf("commit the catalog = %+v, %v", ans, err)
-	}
-	n.metaAdj.Release(ans.Ticket)
-	if err := n.waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // testHalter returns a Halter whose exit function records the codes instead
 // of ending the process, the buffer of its lines, and the codes.

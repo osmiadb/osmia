@@ -66,14 +66,16 @@
 // its ShardLog so CommitLog reclaims old segments and resets pending WAL
 // bytes to 0. A checkpoint holds the lock of the apply of a shard only to
 // read its AppliedLSN() and freeze the memtable of its KV Store; the shard
-// applies the next entries while the flush syncs. checkpointTurn orders the
-// checkpoints with an install of a snapshot and with Close, which replace
-// and close the State Machine.
+// applies the next entries while the flush syncs.
+// internal/node/internal/checkpointer owns both triggers and serializes
+// checkpoints with snapshot installs and Close.
 //
 // # Background work
 //
 // The background work of the node runs as tasks of the executor of
-// Options.Executor, as tasks.go says.
+// Options.Executor, owned by internal/node/internal/checkpointer,
+// internal/node/internal/colbuild, internal/node/internal/streamupkeep, and
+// internal/outbox.
 //
 // # Streams over time
 //
@@ -108,7 +110,8 @@
 // work is paused.
 //
 // The pass of the transitions runs at the earliest time of the next
-// transition of the shards, at most sweepInterval after the start of the
+// transition of the shards, at most the sweep interval of
+// internal/node/internal/streamupkeep after the start of the
 // last pass, on the clock of the node, at once when AdvanceTransitions asks
 // for it, and when a snapshot of a Data Shard is taken after the time of
 // the next transition of the shard. The last wakes the pass and does not
@@ -123,7 +126,7 @@
 // (adjudicator.DeadlineKind). A deadline before the time for which the pass
 // waits wakes it, and the step that it wakes waits for the new time when
 // nothing else woke the pass. So an idle shard runs a pass only at its
-// deadlines, and sweepInterval after the last pass, which catches a
+// deadlines, and the sweep interval after the last pass, which catches a
 // deadline that no commit gave.
 //
 // A write that leaves work for a pass that no time drives wakes it too: a
@@ -131,8 +134,8 @@
 // catalog that a Data Shard applies, which can add a Consumer or change
 // where it starts, wake the pass of the transitions, and a TRUNCATE STREAM
 // or a PURGE TENANT wakes the retirement. The retirement runs only on such
-// wakes, at the start of the leader, and retryInterval after an entry
-// of it that did not commit. A commit wakes a pass once the Journal
+// wakes, at the start of the leader, and after the retry interval of
+// internal/node/internal/streamupkeep following an entry that did not commit. A commit wakes a pass once the Journal
 // committed its entry, which the shard can apply later, so each step of a
 // pass first waits until its shard applied every committed entry.
 //
@@ -356,7 +359,6 @@ type Node struct {
 	outbox *outbox.Engine
 
 	durable   bool
-	amount    int64
 	failed    chan error
 	stopOnce  sync.Once
 	stopCh    chan struct{}
@@ -612,7 +614,6 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		ref:        ref,
 		dataShards: dataShards,
 		durable:    durable,
-		amount:     o.CheckpointAmount,
 		failed:     failed,
 		stopCh:     make(chan struct{}),
 		o:          o,
@@ -672,12 +673,10 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			Machine:      sh.machine,
 			CommittedLSN: sh.log.CommittedLSN,
 			Checkpointed: sh.log.Checkpointed,
-			LockApply: func() func() {
+			LockApply: func() checkpointer.ApplyGuard {
 				sh.applyMu.Lock()
-				return sh.applyMu.Unlock
+				return shardApplyGuard{sh: sh}
 			},
-			Saved:    func() logentry.LSN { return sh.saved },
-			SetSaved: func(lsn logentry.LSN) { sh.saved = lsn },
 		}
 		metricAllShards[i] = nodemetrics.Shard{
 			ID:             sh.id,
@@ -805,6 +804,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	n.checkpointer = checkpointer.New(checkpointer.Config{
 		Clock:    o.Clock,
 		Executor: o.Executor,
+		Amount:   o.CheckpointAmount,
 		Interval: checkpointTime,
 		PendingBytes: func() int64 {
 			if n.cluster == nil {
@@ -847,7 +847,6 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		o.Metrics.ObserveShards(n.metricsCol.Shards)
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
 	}
-	n.checkpointer.Start()
 	n.columnar.Start()
 	for _, sh := range n.shards {
 		sh.run = startJournalRun(n, sh)

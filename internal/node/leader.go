@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"time"
@@ -16,9 +17,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
-	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 // The leadership of each shard follows its Journal. Lead waits until the
@@ -199,10 +200,10 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		ShardMapEpoch:  func() ids.ShardMapEpoch { return n.router.currentMap().Epoch },
 		ShardID:        sh.id,
 		Fences:         fences,
-		FenceChanged:   n.fenceChanged(sh),
+		FenceChanged:   n.fenceChanged(),
 		Metrics:        adjM,
 		ReadChunk:      queryprocessor.ReadChunk(state),
-		ReadState:      streamupkeep.StateReader(views),
+		ReadState:      stateReader(views),
 	}
 	if sh != n.meta {
 		shID := sh.id
@@ -541,3 +542,53 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 	r.a.n.outboxGate.InvalidateCommit(req, ans, err)
 	return ans, err
 }
+
+var errScanStop = errors.New("the scan read enough keys")
+
+// stateReader returns a commitrequest.ReadState backed by views.
+func stateReader(views *statemachine.Views) commitrequest.ReadState {
+	return func(ctx context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+		select {
+		case <-views.Wait(from):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		v, err := views.View()
+		if err != nil {
+			return nil, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server reads no state")
+		}
+		return viewRead{v}, nil
+	}
+}
+
+type viewRead struct{ v *statemachine.View }
+
+func (r viewRead) LSN() logentry.LSN { return r.v.LSN() }
+
+func (r viewRead) Get(key []byte) (opt.Val[[]byte], error) {
+	value, found, err := r.v.Get(key)
+	if err != nil || !found {
+		return opt.None[[]byte](), err
+	}
+	return opt.Some(bytes.Clone(value)), nil
+}
+
+func (r viewRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
+	var out []commitrequest.KeyValue
+	if limit <= 0 {
+		return out, nil
+	}
+	err := r.v.Scan(lower, upper, func(key, value []byte) error {
+		out = append(out, commitrequest.KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(value)})
+		if len(out) == limit {
+			return errScanStop
+		}
+		return nil
+	})
+	if errors.Is(err, errScanStop) {
+		err = nil
+	}
+	return out, err
+}
+
+func (r viewRead) Close() error { return r.v.Close() }

@@ -70,8 +70,12 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 		c.Start = catalog.StartEarliest{}
 		id := createConsumer(t, n, "w", def, "jobs", c)
 		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (consumerkey.ConsumerShardMeta, error) {
-			m, _, err := consumerupkeep.ConsumerMeta(v, id)
-			return m, err
+			m, err := consumerupkeep.ConsumerMeta(v, id)
+			if err != nil {
+				return consumerkey.ConsumerShardMeta{}, err
+			}
+			val, _ := m.Get()
+			return val, nil
 		})
 		if !meta.BackfillDone {
 			t.Errorf("the state of the Consumer on the shard is %+v, want the backfill done", meta)
@@ -95,8 +99,8 @@ func TestASeekWakesItsBackfill(t *testing.T) {
 		}})
 		n.o.Executor.RunUntilQuiet()
 		seeking := readState(t, sh, func(v *statemachine.View) (bool, error) {
-			_, _, found, err := streamupkeep.FirstKey(v, consumerkey.ConsumerSeekSpan(id))
-			return found, err
+			key, err := streamupkeep.FirstKey(v, consumerkey.ConsumerSeekSpan(id))
+			return key.IsSome(), err
 		})
 		if seeking {
 			t.Error("the SEEK still goes on: no pass backfilled the rest of its events")

@@ -103,14 +103,7 @@ func (a deliveryAccess) OpenShardView(shardID ids.ShardID) (delivery.ShardView, 
 }
 
 func (a deliveryAccess) ConsumerStream(shardID ids.ShardID, id ids.ObjectID) (opt.Val[logentry.StreamID], error) {
-	stream, ok, err := a.n.consumerUpkeep.Stream(shardID, id)
-	if err != nil {
-		return opt.None[logentry.StreamID](), err
-	}
-	if !ok {
-		return opt.None[logentry.StreamID](), nil
-	}
-	return opt.Some(stream), nil
+	return a.n.consumerUpkeep.Stream(shardID, id)
 }
 
 func (a deliveryAccess) WaitApplied(ctx context.Context, shardID ids.ShardID, lsn logentry.LSN) error {
@@ -122,11 +115,7 @@ func (a deliveryAccess) WaitApplied(ctx context.Context, shardID ids.ShardID, ls
 }
 
 func (a deliveryAccess) Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error) {
-	ans, err := a.n.consumerUpkeep.CommitOf(ctx, shardID, op, tn)
-	if _, isDeliver := op.(commitrequest.ConsumerDeliver); isDeliver {
-		a.n.consumerUpkeep.AfterDeliver(shardID, ans)
-	}
-	return ans, err
+	return a.n.consumerUpkeep.CommitOf(ctx, shardID, op, tn)
 }
 
 func (a deliveryAccess) LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (opt.Val[[16]byte], error) {

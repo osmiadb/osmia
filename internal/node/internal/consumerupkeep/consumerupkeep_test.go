@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -12,9 +13,11 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -87,7 +90,7 @@ func TestCommitOfAbortedReturnsLeaderUnavailableWithoutRetry(t *testing.T) {
 			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
 			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
 		})
-		_, err := r.Commit(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1})
+		_, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant())
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.LeaderUnavailable {
 			t.Fatalf("Commit(Aborted) err = %v, want LEADER_UNAVAILABLE", err)
@@ -127,12 +130,65 @@ func TestCommitOfBuildAgainWaitsForCatalogAndRetries(t *testing.T) {
 			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
 			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
 		})
-		ans, err := r.Commit(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1})
+		ans, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant())
 		if err != nil || ans.LSN != 3 {
 			t.Fatalf("Commit(BuildAgain) = (%+v, %v), want LSN 3", ans, err)
 		}
 		if leader.commits != 2 || waited != 1 {
 			t.Fatalf("commits=%d waited=%d, want 2, 1", leader.commits, waited)
+		}
+	})
+}
+
+func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex)
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := v.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		r := New(Config{
+			DataShards:     nil,
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+		})
+		unknown := ids.ShardID("meta")
+		if _, err := r.Source(unknown)(t.Context(), 0); err == nil {
+			t.Error("Source(meta) returned nil error, want error for unknown shard")
+		}
+		if _, err := r.Stream(unknown, ids.ObjectID(1)); err == nil {
+			t.Error("Stream(meta) returned nil error, want error for unknown shard")
+		}
+		if _, err := r.CommitOf(t.Context(), unknown, commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant()); err == nil {
+			t.Error("CommitOf(meta) returned nil error, want error for unknown shard")
+		}
+		sh := streamupkeep.Shard{
+			ID:           unknown,
+			IsGlobal:     true,
+			Machine:      m,
+			CommittedLSN: func() logentry.LSN { return 0 },
+			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
+			LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+			HasLeader:    func() bool { return true },
+			WaitApplied:  func(context.Context) error { return nil },
+		}
+		if _, err := r.RunConsumers(t.Context(), sh, v, 0, &streamupkeep.Pass{}); err == nil {
+			t.Error("RunConsumers(meta) returned nil error, want error for unknown shard")
+		}
+		if _, err := r.RunSchedules(t.Context(), sh, v, 0, &streamupkeep.Pass{}); err == nil {
+			t.Error("RunSchedules(meta) returned nil error, want error for unknown shard")
 		}
 	})
 }

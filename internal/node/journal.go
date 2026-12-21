@@ -267,12 +267,14 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	if sh != n.meta {
 		n.columnar.Applied()
 	}
-	n.checkpointer.SetDue()
-	if pendingBefore < n.amount || n.checkpointer.Pending() < n.amount {
-		return nil
-	}
-	return n.checkpointer.Checkpoint()
+	return n.checkpointer.AfterApply(pendingBefore)
 }
+
+type shardApplyGuard struct{ sh *shardUnit }
+
+func (g shardApplyGuard) Saved() logentry.LSN       { return g.sh.saved }
+func (g shardApplyGuard) SetSaved(lsn logentry.LSN) { g.sh.saved = lsn }
+func (g shardApplyGuard) Unlock()                   { g.sh.applyMu.Unlock() }
 
 // detachInvalidSubscriptions detaches active subscriptions whose name binding
 // no longer resolves to (kind, id) in Meta's committed catalog, closing the

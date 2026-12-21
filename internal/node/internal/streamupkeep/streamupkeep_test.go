@@ -124,7 +124,7 @@ func TestTransitionIsSingleShotOnAbortedAndBuildAgain(t *testing.T) {
 				r, sh := newTestRunner(t, clk, ex, m, leader)
 				r.transitions.done = map[Work]bool{}
 				w := Work{Kind: PromoteWork, ID: ids.ObjectID(42)}
-				err := r.Transition(t.Context(), sh, func() (shardcommit.Leader, error) { return leader, nil }, 1, commitrequest.StreamPromote{Stream: 42}, w)
+				err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 42}, w)
 				if err != nil {
 					t.Fatalf("Transition(%s) err = %v, want nil", tc.name, err)
 				}
@@ -156,7 +156,8 @@ func TestTransitionIsSingleShotOnAbortedAndBuildAgain(t *testing.T) {
 		r, sh := newTestRunner(t, clk, ex, m, leaderZero)
 		r.transitions.done = map[Work]bool{}
 		wZero := Work{Kind: PromoteWork, ID: ids.ObjectID(43)}
-		if err := r.Transition(t.Context(), sh, func() (shardcommit.Leader, error) { return leaderZero, nil }, 1, commitrequest.StreamPromote{Stream: 43}, wZero); err != nil {
+		sh.Leading = func() (shardcommit.Leader, error) { return leaderZero, nil }
+		if err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 43}, wZero); err != nil {
 			t.Fatalf("Transition zero LSN err = %v", err)
 		}
 		if !r.transitions.Finished(wZero) || len(leaderZero.released) != 0 {
@@ -169,7 +170,8 @@ func TestTransitionIsSingleShotOnAbortedAndBuildAgain(t *testing.T) {
 		leaderLive := &stubLeader{answers: []commitrequest.Answer{
 			{Kind: commitrequest.Committed, LSN: 9, Ticket: ticket},
 		}}
-		if err := r.Transition(t.Context(), sh, func() (shardcommit.Leader, error) { return leaderLive, nil }, 1, commitrequest.StreamPromote{Stream: 44}, wLive); err != nil {
+		sh.Leading = func() (shardcommit.Leader, error) { return leaderLive, nil }
+		if err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 44}, wLive); err != nil {
 			t.Fatalf("Transition committed err = %v", err)
 		}
 		if r.transitions.Finished(wLive) {
@@ -217,7 +219,7 @@ func TestRetireIsSingleShotAndMarksRetry(t *testing.T) {
 				r.retirement.retry = false
 				w := Work{Kind: RetireWork, ID: ids.ObjectID(77)}
 				del := logentry.StreamDelete{Stream: 77, Ranges: []logentry.StreamPosRange{{Start: 0, End: 5}}}
-				if err := r.Retire(t.Context(), sh, func() (shardcommit.Leader, error) { return leader, nil }, v, del, w); err != nil {
+				if err := r.retire(t.Context(), sh, v, del, w); err != nil {
 					t.Fatalf("Retire(%s) err = %v, want nil", tc.name, err)
 				}
 				if leader.commits != 1 {
@@ -257,7 +259,7 @@ func TestRetireIsSingleShotAndMarksRetry(t *testing.T) {
 		r.retirement.retry = false
 		w := Work{Kind: RetireWork, ID: ids.ObjectID(78)}
 		del := logentry.StreamDelete{Stream: 78, Ranges: []logentry.StreamPosRange{{Start: 0, End: 3}}}
-		if err := r.Retire(t.Context(), sh, func() (shardcommit.Leader, error) { return leader, nil }, v, del, w); err != nil {
+		if err := r.retire(t.Context(), sh, v, del, w); err != nil {
 			t.Fatalf("Retire committed err = %v", err)
 		}
 		if !r.retirement.Finished(w) || r.retirement.retry {

@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -265,7 +266,7 @@ func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 	var id tenant.Key
 	if tn != "" {
 		var err error
-		if id, err = tenant.Parse(sqlmodel.TenantType, tn, "the tenant ID"); err != nil {
+		if id, err = tenant.Parse(ids.TenantTypeID(sqlmodel.TenantType), tn, "the tenant ID"); err != nil {
 			return err
 		}
 	}

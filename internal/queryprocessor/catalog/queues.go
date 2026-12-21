@@ -3,6 +3,7 @@ package catalog
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
@@ -37,7 +38,7 @@ type Queue struct {
 	// microseconds since the Unix epoch, and 0 when the Queue is not
 	// paused.
 	Paused         bool
-	PausedAtMicros int64
+	PausedAtMicros ids.EpochMicros
 }
 
 // Object returns the kind and the ID of the Queue.
@@ -129,7 +130,7 @@ func queueMessage(q *Queue) (*internalv1.QueueDescriptor, error) {
 		HasDeadLetterMaxSize:   q.DeadLetterMaxSize.IsSome(),
 		DeadLetterMaxSizeBytes: orZero(q.DeadLetterMaxSize),
 		Paused:                 q.Paused,
-		PausedAtMicros:         q.PausedAtMicros,
+		PausedAtMicros:         int64(q.PausedAtMicros),
 
 		HasDeadLetterMaxSizePerTenant:   q.DeadLetterMaxSizePerTenant.IsSome(),
 		DeadLetterMaxSizePerTenantBytes: orZero(q.DeadLetterMaxSizePerTenant),
@@ -163,6 +164,6 @@ func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
 		DeliveryPolicy:        policy,
 		TenantDeliveryLimits:  limits,
 		Paused:                msg.GetPaused(),
-		PausedAtMicros:        msg.GetPausedAtMicros(),
+		PausedAtMicros:        ids.EpochMicros(msg.GetPausedAtMicros()),
 	}, nil
 }

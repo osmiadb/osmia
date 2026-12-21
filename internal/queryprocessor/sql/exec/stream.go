@@ -158,18 +158,18 @@ func streamTenant(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bi
 		if v.IsNull() {
 			return false, keyspace.Tenant{}, false
 		}
-		typeID := uint64(s.Events.TenantType)
+		typeID := s.Events.TenantType
 		key, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
 		if err != nil {
 			return false, keyspace.Tenant{}, false
 		}
 		id, _ := key.Get()
-		return false, keyspace.ForTenant(ids.TenantTypeID(typeID), id), true
+		return false, keyspace.ForTenant(typeID, id), true
 	case s.Every:
 		return true, keyspace.Tenant{}, true
 	}
 	if id, has := tn.Get(); has {
-		return false, keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id), true
+		return false, keyspace.ForTenant(tn.TypeID(), id), true
 	}
 	return false, keyspace.Tenant{}, true
 }
@@ -839,7 +839,7 @@ func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	has, typeID, id := access.EventTenant(catalog.StreamRef{Tenant: r.tx.Tenant()})
 	tn := keyspace.NoTenant()
 	if has {
-		tn = keyspace.ForTenant(ids.TenantTypeID(typeID), id)
+		tn = keyspace.ForTenant(typeID, id)
 	}
 	canceled, err := r.tx.CancelNamed(p.Target.ID, p.Target.Kind, p.Target.Name, p.Target.NameIdent, tn, name)
 	if err != nil {

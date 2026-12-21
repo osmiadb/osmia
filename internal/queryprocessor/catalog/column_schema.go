@@ -11,6 +11,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// ColPos is the 0-based position of a column in a table's Columns slice.
+type ColPos int
+
 // ColumnSchema is the part of a definition that a table and the events of a
 // Stream or a Queue share: the typed columns, the CHECK constraints, the
 // LINKs, and TENANT KEY. Table and EventSchema embed it, and a statement that

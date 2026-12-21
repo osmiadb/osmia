@@ -374,7 +374,7 @@ func oneShardTenants(t *testing.T, p *queryprocessor.Processor) (tenant.Key, ten
 			t.Fatal(err)
 		}
 		id, _ := tn.Get()
-		sid := shardmap.Default().ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
+		sid := shardmap.Default().ShardForTenant(tn.TypeID(), id)
 		if other, ok := first[string(sid)]; ok && sid != DefaultShardID {
 			return other, tn, string(sid)
 		}

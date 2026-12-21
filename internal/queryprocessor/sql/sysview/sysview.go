@@ -113,14 +113,14 @@ type Context struct {
 
 	// tenantTypes holds the name of each tenant type, as <schema>.<type>,
 	// by its ID, once a reader asked for one.
-	tenantTypes map[uint64]string
+	tenantTypes map[ids.TenantTypeID]string
 }
 
 // tenantTypeName returns the name of the tenant type id as <schema>.<type>.
 // The first call reads the names of every type of the catalog.
-func (c *Context) tenantTypeName(id uint64) (string, error) {
+func (c *Context) tenantTypeName(id ids.TenantTypeID) (string, error) {
 	if c.tenantTypes == nil {
-		names := map[uint64]string{}
+		names := map[ids.TenantTypeID]string{}
 		err := eachNamespace(c, func(schema string, ns catalog.ObjectID) error {
 			return c.names().Names(ns, func(name string, target catalog.NameTarget) error {
 				if target.Kind != catalog.KindType {
@@ -131,7 +131,7 @@ func (c *Context) tenantTypeName(id uint64) (string, error) {
 					return err
 				}
 				if nt, ok := d.(*catalog.NominalType); found && ok && nt.IsTenant {
-					names[uint64(target.ID)] = schema + "." + name
+					names[ids.TenantTypeID(target.ID)] = schema + "." + name
 				}
 				return nil
 			})

@@ -470,7 +470,7 @@ func modeTables(t *testing.T) tables {
 // anywhere in it. Each other access fails with INVALID_REQUEST.
 func TestTheModesOfARequestDecideTheTablesThatItAccesses(t *testing.T) {
 	cat := modeTables(t)
-	ofA, err := tenant.Parse(uint64(testTenantTypes["tk_string"].ID), "x", "the tenant ID")
+	ofA, err := tenant.Parse(ids.TenantTypeID(testTenantTypes["tk_string"].ID), "x", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

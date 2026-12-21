@@ -155,7 +155,7 @@ func TestSystemShardLookupOfOneShardReadsItsShardWithTheStatement(t *testing.T) 
 	for _, sh := range shards {
 		r.put(t, sh, outboxkey.OutboxShardStatsKey(), []byte("stored-"+sh.id))
 	}
-	tn, err := tenant.Parse(r.typeID, r.tA, "tenant")
+	tn, err := tenant.Parse(ids.TenantTypeID(r.typeID), r.tA, "tenant")
 	if err != nil {
 		t.Fatal(err)
 	}

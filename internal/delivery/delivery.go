@@ -651,7 +651,7 @@ func (s *Service) partitionShard(tn tenant.Key) (ids.ShardID, error) {
 	if !has {
 		return s.shards.GlobalShard(), nil
 	}
-	return s.shards.ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
+	return s.shards.ShardForTenant(tn.TypeID(), id)
 }
 
 // revalidate rechecks that (id, kind, schema, object) is still valid in Meta
@@ -693,7 +693,7 @@ type eventTarget struct {
 // partition of the events of t, or nil when it is.
 func (t eventTarget) checkPartition(tn tenant.Key, message dberr.Msg) error {
 	_, has := tn.Get()
-	if t.schema.TakesTenant(has, ids.TenantTypeID(tn.TypeID())) {
+	if t.schema.TakesTenant(has, tn.TypeID()) {
 		return nil
 	}
 	fix := dberr.Sprintf("set the field tenant of %s to a tenant of its tenant type", message)
@@ -970,7 +970,7 @@ func (sub *subscription) failed(err error) {
 func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit int) (more bool, err error) {
 	op := commitrequest.ConsumerDeliver{Stream: sub.stream, Consumer: sub.id, Max: limit}
 	if id, has := sub.tenant.Get(); has {
-		op.Tenant = keyspace.ForTenant(ids.TenantTypeID(sub.tenant.TypeID()), id)
+		op.Tenant = keyspace.ForTenant(sub.tenant.TypeID(), id)
 	}
 	ans, err := sub.s.shards.Commit(ctx, shardID, op, keyspace.NoTenant())
 	if err != nil {
@@ -1125,7 +1125,7 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 	id, has := l.Tenant.Get()
 	tn := keyspace.NoTenant()
 	if has {
-		tn = keyspace.ForTenant(ids.TenantTypeID(l.Tenant.TypeID()), id)
+		tn = keyspace.ForTenant(l.Tenant.TypeID(), id)
 		fenceOpt, err := s.shards.LookupTenantFence(tn.TypeID(), id)
 		if err != nil {
 			return err
@@ -1183,7 +1183,7 @@ func settleReceipt(s string) (r streamkey.Receipt, ok bool) {
 		return streamkey.Receipt{}, false
 	}
 	if id, has := r.Tenant.ID(); has {
-		if _, err := tenant.Parse(uint64(r.Tenant.TypeID()), id, "the tenant of the receipt"); err != nil {
+		if _, err := tenant.Parse(r.Tenant.TypeID(), id, "the tenant of the receipt"); err != nil {
 			return streamkey.Receipt{}, false
 		}
 	}

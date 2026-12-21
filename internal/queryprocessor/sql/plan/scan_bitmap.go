@@ -1063,10 +1063,10 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return orUnique(extractArithLeaf(pos, ab, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arith: []*ArithBound{ab}})
 			}
 			if lc, ok := l.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, rt) {
-				return extractLinkCompare(lc, f.Op, rt, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkCompare(lc, f.Op, rt, t, bmCols, hasBM, pkKey, linkMatchOf(exact))
 			}
 			if lc, ok := rt.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, l) {
-				return extractLinkCompare(lc, op, l, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkCompare(lc, op, l, t, bmCols, hasBM, pkKey, linkMatchOf(exact))
 			}
 			return nil
 		},
@@ -1081,7 +1081,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return nil
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
-				return extractLinkBetween(lc, f.Low, f.High, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkBetween(lc, f.Low, f.High, t, bmCols, hasBM, pkKey, linkMatchOf(exact))
 			}
 			return nil
 		},
@@ -1093,7 +1093,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return nil
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
-				return extractLinkIn(lc, f.List, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkIn(lc, f.List, t, bmCols, hasBM, pkKey, linkMatchOf(exact))
 			}
 			return nil
 		},
@@ -1105,7 +1105,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return orUnique(extractInQueryLeaf(pos, x, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Queries: []QueryConstraint{queryConstraintOf(x)}})
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
-				return extractLinkInQuery(lc, x, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkInQuery(lc, x, t, bmCols, hasBM, pkKey, linkMatchOf(exact))
 			}
 			return nil
 		},
@@ -1114,7 +1114,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
-				return extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, linkMatchOf(exact))
 			}
 			return nil
 		},
@@ -1126,7 +1126,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 							return extractHasLeaf(hasElem, pos, f.Value, bmCols)
 						}
 						if lc, ok := f.Array.LinkColumn(); ok && lc.RelOffset == at.Offset {
-							return extractLinkHas(hasElem, lc, f.Value, t, exact)
+							return extractLinkHas(hasElem, lc, f.Value, t, linkMatchOf(exact))
 						}
 					}
 					if !fixedExprs(at, f.Array) {
@@ -1136,7 +1136,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 						return orUnique(extractInArrayLeaf(pos, f.Array, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arrays: []bind.EvalExpr{f.Array.AsEval()}})
 					}
 					if lc, ok := f.Value.LinkColumn(); ok && lc.RelOffset == at.Offset {
-						return extractLinkInArray(lc, f.Array, t, bmCols, hasBM, pkKey, exact)
+						return extractLinkInArray(lc, f.Array, t, bmCols, hasBM, pkKey, linkMatchOf(exact))
 					}
 					return nil
 				},
@@ -1148,7 +1148,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 						return extractHasLeaf(hasAll, pos, f.Value, bmCols)
 					}
 					if lc, ok := f.Array.LinkColumn(); ok && lc.RelOffset == at.Offset {
-						return extractLinkHas(hasAll, lc, f.Value, t, exact)
+						return extractLinkHas(hasAll, lc, f.Value, t, linkMatchOf(exact))
 					}
 					return nil
 				},
@@ -1161,10 +1161,10 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 						return extractHasLeaf(hasAny, pos, l, bmCols)
 					}
 					if lc, ok := l.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, rt) {
-						return extractLinkHas(hasAny, lc, rt, t, exact)
+						return extractLinkHas(hasAny, lc, rt, t, linkMatchOf(exact))
 					}
 					if lc, ok := rt.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, l) {
-						return extractLinkHas(hasAny, lc, l, t, exact)
+						return extractLinkHas(hasAny, lc, l, t, linkMatchOf(exact))
 					}
 					return nil
 				},
@@ -1493,7 +1493,7 @@ func extractNotDistinct(left, right *bind.Expr, t *bind.Table, at Place, bmCols 
 			eq = orUnique(extractCompareLeaf(pos, syntax.OpEq, val, bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(syntax.OpEq, val))
 			null = orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
 		} else if lc, ok := col.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, val) {
-			eq, null = extractLinkCompare(lc, syntax.OpEq, val, t, bmCols, hasBM, pkKey, exact), extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
+			eq, null = extractLinkCompare(lc, syntax.OpEq, val, t, bmCols, hasBM, pkKey, linkMatchOf(exact)), extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, linkMatchOf(exact))
 		} else {
 			continue
 		}

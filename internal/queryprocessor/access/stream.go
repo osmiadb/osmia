@@ -48,7 +48,7 @@ import (
 // EventTenant returns the tenant of an event that the transaction of the
 // Stream s emits: the tenant ID of the transaction, or none when the
 // transaction has no tenant ID.
-func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID uint64, tenantID string) {
+func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID ids.TenantTypeID, tenantID string) {
 	if defectOn(defectStreamIgnoresTenant) {
 		return false, 0, ""
 	}
@@ -176,9 +176,7 @@ func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, 
 		if err := checkEventTenant(s, e.Values); err != nil {
 			return err
 		}
-		var typeID uint64
-		out.HasTenant, typeID, out.Tenant = EventTenant(s)
-		out.TenantTypeID = ids.TenantTypeID(typeID)
+		out.HasTenant, out.TenantTypeID, out.Tenant = EventTenant(s)
 		return nil
 	})
 }
@@ -198,13 +196,13 @@ func NewOutboxEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamE
 			return fmt.Errorf("the %s %d has the tenant column ID %d, which is no column of its events", strings.ToLower(s.ObjectType()), s.ID, s.Events.TenantColumn)
 		}
 		c := s.Events.Columns[pos]
-		tn, err := tenant.OfMsg(uint64(s.Events.TenantType), e.Values[pos], dberr.Sprintf("the tenant column %s of an event of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
+		tn, err := tenant.OfMsg(s.Events.TenantType, e.Values[pos], dberr.Sprintf("the tenant column %s of an event of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
 		if err != nil {
 			return err
 		}
 		tid, _ := tn.Get()
-		out.HasTenant, out.TenantTypeID, out.Tenant = true, ids.TenantTypeID(tn.TypeID()), tid
-		dst = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), tid)
+		out.HasTenant, out.TenantTypeID, out.Tenant = true, tn.TypeID(), tid
+		dst = keyspace.ForTenant(tn.TypeID(), tid)
 		return nil
 	})
 	return ev, dst, err
@@ -303,7 +301,7 @@ func checkEventTenant(s catalog.StreamRef, values []types.Value) error {
 		return fmt.Errorf("the %s %d has the tenant column ID %d, which is no column of its events", strings.ToLower(s.ObjectType()), s.ID, s.Events.TenantColumn)
 	}
 	c := s.Events.Columns[pos]
-	got, err := tenant.OfMsg(uint64(s.Events.TenantType), values[pos], dberr.Sprintf("the tenant column %s of an event of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
+	got, err := tenant.OfMsg(s.Events.TenantType, values[pos], dberr.Sprintf("the tenant column %s of an event of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
 	if err != nil {
 		return err
 	}
@@ -702,14 +700,12 @@ type StreamTotals struct {
 	// shard. ScheduledCount is the sum of the scheduled events alone.
 	EventCount, SizeBytes, MaxShardBytes uint64
 	ScheduledCount                       uint64
-	// OldestVisibleAt is the visible_at of the oldest visible event, in
-	// microseconds, when HasOldest is true.
-	HasOldest       bool
-	OldestVisibleAt int64
-	// NextScheduledAt is the visible_at of the next scheduled event, in
-	// microseconds, when HasNextScheduled is true.
-	HasNextScheduled bool
-	NextScheduledAt  int64
+	// OldestVisibleAt is the visible_at of the oldest visible event, when
+	// the Stream has a visible event.
+	OldestVisibleAt opt.Val[ids.EpochMicros]
+	// NextScheduledAt is the visible_at of the next scheduled event, when
+	// the Stream has a scheduled event.
+	NextScheduledAt opt.Val[ids.EpochMicros]
 }
 
 // ReadStreamTotals reads with look what the shards that look reads hold of
@@ -747,8 +743,8 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 		if err != nil {
 			return err
 		}
-		if !t.HasOldest || int64(visibleAt) < t.OldestVisibleAt {
-			t.HasOldest, t.OldestVisibleAt = true, int64(visibleAt)
+		if prev, ok := t.OldestVisibleAt.Get(); !ok || visibleAt < prev {
+			t.OldestVisibleAt = opt.Some(visibleAt)
 		}
 		return nil
 	})
@@ -764,8 +760,8 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 		if err != nil {
 			return err
 		}
-		if !t.HasNextScheduled || int64(at) < t.NextScheduledAt {
-			t.HasNextScheduled, t.NextScheduledAt = true, int64(at)
+		if prev, ok := t.NextScheduledAt.Get(); !ok || at < prev {
+			t.NextScheduledAt = opt.Some(at)
 		}
 		return nil
 	})
@@ -778,11 +774,9 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 // TenantStreamStats is what a shard holds of the events of one tenant of a
 // Stream, or of its events with no tenant.
 type TenantStreamStats struct {
-	// HasTenant is false for the events with no tenant, and Tenant and
-	// TenantTypeID are the tenant ID and the tenant type of the others.
-	HasTenant    bool
-	Tenant       string
-	TenantTypeID uint64
+	// Tenant is the tenant of the events, or missing for events with no
+	// tenant.
+	Tenant opt.Val[keyspace.Tenant]
 	// EventCount is the number of the events, visible and scheduled, and
 	// SizeBytes the sum of their sizes. ScheduledCount is the number of the
 	// scheduled events alone.
@@ -790,10 +784,10 @@ type TenantStreamStats struct {
 	ScheduledCount        uint64
 	// OldestVisibleAt is the visible_at of the oldest visible event, in
 	// microseconds, when the tenant has a visible event.
-	OldestVisibleAt int64
+	OldestVisibleAt ids.EpochMicros
 	// NextScheduledAt is the visible_at of the next scheduled event, in
 	// microseconds, when ScheduledCount is more than 0.
-	NextScheduledAt int64
+	NextScheduledAt ids.EpochMicros
 }
 
 // ReadTenantStreamStats calls fn with what look reads of each tenant of the
@@ -806,7 +800,7 @@ type TenantStreamStats struct {
 // so the read skips them. It passes each key through acct.
 func ReadTenantStreamStats(look Look, acct *account.Statement, id catalog.ObjectID, tn tenant.Key, fn func(TenantStreamStats) error) error {
 	if s, ok := tn.Get(); ok {
-		return tenantStats(look, acct, id, keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), s), fn)
+		return tenantStats(look, acct, id, keyspace.ForTenant(tn.TypeID(), s), fn)
 	}
 	owners := streamkey.StreamShardMinPosSpan(id)
 	return look(owners.Start, owners.End, func(k, v []byte) error {
@@ -862,10 +856,13 @@ func readTenantStreamStats(look Look, acct *account.Statement, id catalog.Object
 	if err != nil || stats == nil {
 		return TenantStreamStats{}, false, err
 	}
-	tid, has := kt.ID()
+	var tenant opt.Val[keyspace.Tenant]
+	if _, has := kt.ID(); has {
+		tenant = opt.Some(kt)
+	}
 	count, size := stats.Events()
 	return TenantStreamStats{
-		HasTenant: has, Tenant: tid, TenantTypeID: uint64(kt.TypeID()), EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
-		OldestVisibleAt: int64(stats.OldestVisibleAt), NextScheduledAt: int64(stats.NextScheduledAt),
+		Tenant: tenant, EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
+		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt,
 	}, true, nil
 }

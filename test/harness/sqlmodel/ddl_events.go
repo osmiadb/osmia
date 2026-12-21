@@ -475,7 +475,9 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			d.Stream.HasMaxAge, d.Stream.MaxAgeMicros = false, 0
 		case name == "max_age" && q == nil:
 			d.Stream.HasMaxAge = true
-			d.Stream.MaxAgeMicros, err = settingMicros(raw)
+			var age int64
+			age, err = settingMicros(raw)
+			d.Stream.MaxAgeMicros = ids.DurationMicros(age)
 		case name == "on_full" && q == nil && raw == "REJECT":
 			d.Stream.OnFull = catalog.OnFullReject
 		case name == "on_full" && q == nil && raw == "DROP_OLDEST":

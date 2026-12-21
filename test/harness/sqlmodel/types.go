@@ -598,7 +598,7 @@ func TenantKeyOf(ref string) (tenant.Key, error) {
 	if err != nil {
 		return tenant.Key{}, err
 	}
-	return tenant.ParseOfKind(typeID, base, id, "the tenant ID")
+	return tenant.ParseOfKind(ids.TenantTypeID(typeID), base, id, "the tenant ID")
 }
 
 // TenantTypeOf returns the object ID of the tenant type of the tenant ref,
@@ -640,7 +640,7 @@ func TenantOf(typeID uint64, v Value) (ref string, ok bool) {
 	if !ok {
 		return "", false
 	}
-	tid, err := tenant.Of(typeID, tv, "")
+	tid, err := tenant.Of(ids.TenantTypeID(typeID), tv, "")
 	if err != nil {
 		return "", false
 	}

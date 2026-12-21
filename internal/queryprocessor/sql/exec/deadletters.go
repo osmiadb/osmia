@@ -7,7 +7,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -76,18 +75,18 @@ func ownerTenant(o bind.EventOwner, tn tenant.Key, tenantKey opt.Val[bind.EvalEx
 		if v.IsNull() {
 			return false, keyspace.Tenant{}, false
 		}
-		typeID := uint64(o.Events.TenantType)
+		typeID := o.Events.TenantType
 		key, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
 		if err != nil {
 			return false, keyspace.Tenant{}, false
 		}
 		id, _ := key.Get()
-		return false, keyspace.ForTenant(ids.TenantTypeID(typeID), id), true
+		return false, keyspace.ForTenant(typeID, id), true
 	case o.Every:
 		return true, keyspace.Tenant{}, true
 	}
 	if id, has := tn.Get(); has {
-		return false, keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id), true
+		return false, keyspace.ForTenant(tn.TypeID(), id), true
 	}
 	return false, keyspace.NoTenant(), true
 }

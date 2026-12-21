@@ -325,7 +325,7 @@ func streamLazyLinkOrigin(
 	if !ok {
 		return fmt.Errorf("stream lazy link on table %d: the link %q leading column %d has no bitmap index", t.Def.ID, hop0.Link.Name, col0.ColPos)
 	}
-	spec, err := bitmapIndexByID(t.Def, idxCol0.Key.ID)
+	spec, err := bitmapIndexByID(t.Def, ids.IndexID(idxCol0.Key.ID))
 	if err != nil {
 		return err
 	}

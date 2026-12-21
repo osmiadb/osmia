@@ -701,7 +701,7 @@ func (o UnsettledOwner) tenantColumn(kt keyspace.Tenant) (int, types.Value, erro
 		return 0, types.Value{}, fmt.Errorf("the events of the consumer %d have the tenant column ID %d, which is no column of the events", o.ID, o.Events.TenantColumn)
 	}
 	c := o.Events.Columns[pos]
-	k, err := tenant.Parse(uint64(kt.TypeID()), id, "the tenant of a key of the unsettled events")
+	k, err := tenant.Parse(kt.TypeID(), id, "the tenant of a key of the unsettled events")
 	v, ok := k.Value(c.Type.ValueType().Kind())
 	if err != nil || !ok {
 		return 0, types.Value{}, fmt.Errorf("the tenant of a key of the unsettled events of the consumer %d is no value of the tenant column %q of the type %s", o.ID, c.Name, c.Type)

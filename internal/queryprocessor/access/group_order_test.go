@@ -183,7 +183,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 			var got []int64
 			_, err := ScanCrossLinkPage(tx, acct, origins, CrossLinkPageOptions{
 				Hop:          hop,
-				OrderIndexID: uint32(grpIdx),
+				OrderIndexID: grpIdx,
 				Desc:         tc.desc,
 				NullsFirst:   tc.nullsFirst,
 				PKDesc:       tc.pkDesc,
@@ -319,13 +319,13 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 		}
 		opts = CrossLinkPageOptions{
 			Hop:          hop,
-			OrderIndexID: uint32(grpIdx),
+			OrderIndexID: grpIdx,
 			ScanLimit:    PageScanNoLimit,
 		}
 		lazyOpts = CrossLinkPageOptions{
 			Hop:          hop,
-			OrderIndexID: uint32(grpIdx),
-			Where:        EqPred{IndexID: uint32(keepIdx), Value: types.Int64Value(1)},
+			OrderIndexID: grpIdx,
+			Where:        EqPred{IndexID: keepIdx, Value: types.Int64Value(1)},
 			LazyLinks: []AdaptiveLinkPred{{
 				Link: BitmapLinkExpr{
 					Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
@@ -333,7 +333,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 						Target: filters,
 						Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(fidIdx)}}}},
 					}},
-					Target: BitmapTargetPred{Expr: EqPred{IndexID: uint32(flagIdx), Value: types.Int64Value(1)}},
+					Target: BitmapTargetPred{Expr: EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}},
 				},
 			}},
 			ScanLimit: PageScanNoLimit,

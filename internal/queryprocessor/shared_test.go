@@ -107,10 +107,12 @@ func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.adj.Leade
 func (e twoShardEntry) Processor() *Processor          { return e.proc }
 func (e twoShardEntry) BeginInFlight() (func(), error) { return e.proc.BeginSlot() }
 
-func (r *twoShardRouter) Meta() Shard                                  { return r.global }
-func (r *twoShardRouter) Global() Shard                                { return r.global }
-func (r *twoShardRouter) DataShards() []Shard                          { return []Shard{r.tenant} }
-func (r *twoShardRouter) ShardForTenant(uint64, string) (Shard, error) { return r.tenant, nil }
+func (r *twoShardRouter) Meta() Shard         { return r.global }
+func (r *twoShardRouter) Global() Shard       { return r.global }
+func (r *twoShardRouter) DataShards() []Shard { return []Shard{r.tenant} }
+func (r *twoShardRouter) ShardForTenant(ids.TenantTypeID, string) (Shard, error) {
+	return r.tenant, nil
+}
 func (r *twoShardRouter) MetaCatalogVersion(context.Context) (logentry.LSN, error) {
 	v, err := r.global.proc.storage.View()
 	if err != nil {

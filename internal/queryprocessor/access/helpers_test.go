@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -171,7 +172,7 @@ type orderedScan struct {
 func scanOrdered(tx Reader, acct *account.Statement, t Table, o orderedScan, fn func(row Row, size int) (bool, error)) error {
 	oc := o.OrderBy[0]
 	_, err := ScanBitmapPage(tx, acct, t, BitmapPageOptions{
-		OrderIndexID: oc.Key.ID,
+		OrderIndexID: ids.IndexID(oc.Key.ID),
 		Desc:         oc.Desc,
 		NullsFirst:   oc.NullsFirst,
 		ThenBy:       o.OrderBy[1:],

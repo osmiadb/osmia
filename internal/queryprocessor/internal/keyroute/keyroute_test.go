@@ -46,7 +46,7 @@ func TestObjectAndRowDataTableReadTheIDAtTheStartOfAKey(t *testing.T) {
 		name    string
 		key     []byte
 		kind    keys.Kind
-		object  uint64
+		object  ids.ObjectID
 		rowData bool
 	}{
 		{"a row", must(tablekey.TableRowPrefix(42, tenant)), keys.TableRow, 42, true},

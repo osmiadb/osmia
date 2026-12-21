@@ -210,7 +210,7 @@ func RowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
 	if !found {
 		return "", true
 	}
-	id, _ = TenantOf(t.TenantTypeID(), row[pos])
+	id, _ = TenantOf(uint64(t.TenantTypeID()), row[pos])
 	return id, true
 }
 

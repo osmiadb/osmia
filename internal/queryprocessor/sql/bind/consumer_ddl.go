@@ -116,7 +116,7 @@ func (b binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error) 
 		if err != nil {
 			return nil, err
 		}
-		def.StartAt, def.StartAtMicros = catalog.StartTime, ts.Micros()
+		def.StartAt, def.StartAtMicros = catalog.StartTime, ids.EpochMicros(ts.Micros())
 	}
 	if err := setConsumer(def, values); err != nil {
 		return nil, err

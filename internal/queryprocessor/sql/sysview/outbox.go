@@ -102,9 +102,9 @@ func (c *Context) outboxParty(t keyspace.Tenant) (typeName, id types.Value, err 
 	if !ok {
 		return types.Null(), types.Null(), nil
 	}
-	name, err := c.tenantTypeName(uint64(t.TypeID()))
+	name, err := c.tenantTypeName(t.TypeID())
 	if err != nil {
-		if _, named := c.tenantTypes[uint64(t.TypeID())]; c.tenantTypes == nil || named {
+		if _, named := c.tenantTypes[t.TypeID()]; c.tenantTypes == nil || named {
 			return types.Value{}, types.Value{}, err
 		}
 		name = fmt.Sprintf("#%d", t.TypeID())

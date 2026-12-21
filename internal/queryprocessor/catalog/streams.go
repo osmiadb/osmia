@@ -43,7 +43,7 @@ type Stream struct {
 	// MaxAgeMicros is the longest time that the Stream keeps an event after
 	// it became visible, at least StreamMaxAgeMinMicros.
 	HasMaxAge    bool
-	MaxAgeMicros int64
+	MaxAgeMicros ids.DurationMicros
 	// MaxSizeBytes is the most bytes of events that the Stream keeps on one
 	// shard, and MaxSizePerTenantBytes the most that it keeps for one
 	// tenant, each at least StreamMaxSizeMinBytes.
@@ -93,7 +93,7 @@ func (s *Stream) Limits() Limits {
 		DropOldest:       s.OnFull == OnFullDropOldest,
 	}
 	if s.HasMaxAge {
-		l.MaxAge = opt.Some(ids.DurationMicros(s.MaxAgeMicros))
+		l.MaxAge = opt.Some(s.MaxAgeMicros)
 	}
 	return l
 }
@@ -156,7 +156,7 @@ func streamMessage(s *Stream) (*internalv1.StreamDescriptor, error) {
 	}
 	msg := &internalv1.StreamDescriptor{
 		HasMaxAge:             s.HasMaxAge,
-		MaxAgeMicros:          s.MaxAgeMicros,
+		MaxAgeMicros:          int64(s.MaxAgeMicros),
 		HasMaxSize:            s.HasMaxSize,
 		MaxSizeBytes:          s.MaxSizeBytes,
 		HasMaxSizePerTenant:   s.HasMaxSizePerTenant,
@@ -183,7 +183,7 @@ func stream(id ObjectID, msg *internalv1.StreamDescriptor) (*Stream, error) {
 	s := &Stream{
 		ID:                    id,
 		HasMaxAge:             msg.GetHasMaxAge(),
-		MaxAgeMicros:          msg.GetMaxAgeMicros(),
+		MaxAgeMicros:          ids.DurationMicros(msg.GetMaxAgeMicros()),
 		HasMaxSize:            msg.GetHasMaxSize(),
 		MaxSizeBytes:          msg.GetMaxSizeBytes(),
 		HasMaxSizePerTenant:   msg.GetHasMaxSizePerTenant(),

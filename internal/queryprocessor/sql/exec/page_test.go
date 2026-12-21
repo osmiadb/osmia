@@ -1025,3 +1025,31 @@ func streamQuery(tx ReadContext, acct *account.Statement, p plan.Plan, params *b
 	_, err := StreamPage(tx, acct, p, params, lead, PageRequest{}, out)
 	return err
 }
+
+func TestPageTokensLastOrderValueOptionality(t *testing.T) {
+	tbl := makePageTestTable(t)
+	p, fp := compilePaginated(t, tbl, "SELECT id, v FROM t ORDER BY v ASC", nil)
+	pp := p.(*plan.Select).Page
+	withVal, err := pageTokens(pp, false, false, decodedPageToken{}, PageRequest{Size: 1, Fingerprint: fp}, &bind.Env{}, 0, nil, nil, pageEnd{
+		more:           true,
+		cutOff:         true,
+		lastOrderValue: opt.Some(types.Int64Value(42)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withVal.Next == "" {
+		t.Fatal("expected skip token when lastOrderValue is present")
+	}
+	withoutVal, err := pageTokens(pp, false, false, decodedPageToken{}, PageRequest{Size: 1, Fingerprint: fp}, &bind.Env{}, 0, nil, nil, pageEnd{
+		more:           true,
+		cutOff:         true,
+		lastOrderValue: opt.None[types.Value](),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withoutVal.Next != "" {
+		t.Fatalf("expected empty token when lastOrderValue is absent, got %q", withoutVal.Next)
+	}
+}

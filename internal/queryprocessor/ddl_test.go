@@ -514,7 +514,7 @@ func TestAReaderOfADroppedTableThatWroteConflicts(t *testing.T) {
 	} {
 		batch(t, l, step(createT))
 		batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
-		id := uint64(tableOf(t, l, "t").ID)
+		id := tableOf(t, l, "t").ID
 		steps := []Step{step(c.read), step("INSERT INTO u (id) VALUES ($p1)", i64(int64(i)))}
 		a := begin(t, l)
 		runIn(t, a, steps...)

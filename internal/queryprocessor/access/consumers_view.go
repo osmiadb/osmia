@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -96,7 +97,7 @@ func ReadConsumerTenants(look Look, acct *account.Statement, consumer, stream ca
 // when they have such events.
 func eachTenant(look Look, acct *account.Statement, consumer, stream catalog.ObjectID, tn tenant.Key, fn func(kt keyspace.Tenant) error) error {
 	if s, ok := tn.Get(); ok {
-		return fn(keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), s))
+		return fn(keyspace.ForTenant(tn.TypeID(), s))
 	}
 	owners := streamkey.StreamShardMinPosSpan(stream)
 	return look(owners.Start, owners.End, func(k, v []byte) error {
@@ -192,8 +193,9 @@ func queueTenant(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 	if err != nil || events.EventCount+delivery.PendingCount()+delivery.InProcess()+delivery.DLQCount == 0 {
 		return err
 	}
-	tid, has := kt.ID()
-	events.HasTenant, events.Tenant, events.TenantTypeID = has, tid, uint64(kt.TypeID())
+	if _, has := kt.ID(); has {
+		events.Tenant = opt.Some(kt)
+	}
 	return fn(QueueTenant{Tenant: kt, Events: events, Delivery: delivery})
 }
 

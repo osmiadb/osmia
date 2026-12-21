@@ -314,7 +314,7 @@ func (a deliveryAccess) CatchUpCatalog(ctx context.Context, minCatalog logentry.
 }
 
 func (a deliveryAccess) ShardForTenant(typeID ids.TenantTypeID, tenantID string) (ids.ShardID, error) {
-	sh, err := a.n.router.ShardForTenant(uint64(typeID), tenantID)
+	sh, err := a.n.router.ShardForTenant(typeID, tenantID)
 	if err != nil {
 		return "", err
 	}

@@ -107,8 +107,8 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 	tx := newSortedTxn(m, prefix)
 	var got []int64
 	res, err := ScanBitmapPage(tx, statement(t), tbl, BitmapPageOptions{
-		OrderIndexID: uint32(idxB),
-		Where:        EqPred{IndexID: uint32(idxA), Value: types.Int64Value(1)},
+		OrderIndexID: idxB,
+		Where:        EqPred{IndexID: idxA, Value: types.Int64Value(1)},
 		ScanLimit:    PageScanNoLimit,
 		Want:         10,
 		Residual:     true,

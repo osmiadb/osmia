@@ -287,10 +287,11 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 	tenantStream.Schema = catalog.EventSchema{ColumnSchema: def.ColumnSchema}
 	c := eventObjects{"paid": tenantStream, "changed": catalog.NewStream(11), "q": paidQueue(t)}
 	for _, tc := range []struct {
-		sql                  string
-		perTenant, inflight  opt.Val[uint64]
-		start                catalog.ConsumerStartAt
-		startMicros, deferAt int64
+		sql                 string
+		perTenant, inflight opt.Val[uint64]
+		start               catalog.ConsumerStartAt
+		startMicros         ids.EpochMicros
+		deferAt             int64
 	}{
 		{"CREATE CONSUMER c ON paid", opt.Some[uint64](16), opt.None[uint64](), catalog.StartLatest, 0, 100},
 		{"CREATE CONSUMER c ON changed", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest, 0, 100},
@@ -329,11 +330,11 @@ func TestTruncateQueueTakesThePartitionOfTheTransaction(t *testing.T) {
 	q := paidQueue(t)
 	global := &catalog.Queue{ID: 31, DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}}
 	c := eventObjects{"q": q, "g": global}
-	acme, err := tenant.Of(uint64(testTenantTypes["tk_string"].ID), types.StringValue("acme"), "")
+	acme, err := tenant.Of(ids.TenantTypeID(testTenantTypes["tk_string"].ID), types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := tenant.Of(uint64(testTenantTypes["tk_int64"].ID), types.Int64Value(7), "")
+	other, err := tenant.Of(ids.TenantTypeID(testTenantTypes["tk_int64"].ID), types.Int64Value(7), "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -41,7 +41,7 @@ func eventCatalog(t *testing.T, s *state) *catalog.Queue {
 	s.object(t, catalog.PublicID, "accounts", accounts)
 
 	audit := catalog.NewStream(31)
-	audit.HasMaxAge, audit.MaxAgeMicros = true, time.Hour.Microseconds()
+	audit.HasMaxAge, audit.MaxAgeMicros = true, ids.DurationMicrosOf(time.Hour)
 	audit.Schema = catalog.EventSchema{
 		ColumnSchema: catalog.ColumnSchema{
 			Columns:         []catalog.Column{{ID: 1, Name: "note", Type: types.Of(types.String)}},

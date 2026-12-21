@@ -38,7 +38,7 @@ func deliveredTenant(t *testing.T, d delivery.Delivered) tenant.Key {
 	if !ok {
 		return tenant.Key{}
 	}
-	tn, err := tenant.Parse(uint64(dt.TypeID), dt.ID, "the tenant of the delivery")
+	tn, err := tenant.Parse(dt.TypeID, dt.ID, "the tenant of the delivery")
 	if err != nil {
 		t.Fatal(err)
 	}

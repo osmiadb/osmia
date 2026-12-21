@@ -240,7 +240,7 @@ func newHarness(t *testing.T, mode rangegen.Mode, seed uint64) *harness {
 	t.Helper()
 	env := openTestNode(t)
 	env.execDDL(t, "CREATE TENANT TYPE IF NOT EXISTS "+rangegen.TenantType+" AS STRING")
-	cluster := rangegen.NewCluster(seed, mode, env.tenant(t, "x").TypeID())
+	cluster := rangegen.NewCluster(seed, mode, uint64(env.tenant(t, "x").TypeID()))
 	env.execDDL(t, cluster.CreateDDL()...)
 	s0, seedBatches := cluster.SeedDB()
 	h := &harness{t: t, env: env, cluster: cluster, s0: s0, seedByTenant: map[string][]string{}}

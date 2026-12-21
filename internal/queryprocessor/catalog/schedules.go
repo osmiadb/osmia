@@ -32,7 +32,7 @@ type Schedule struct {
 	// PausedAtMicros is then the commit time of that statement since the
 	// Unix epoch. PausedAtMicros is 0 when Paused is false.
 	Paused         bool
-	PausedAtMicros int64
+	PausedAtMicros ids.EpochMicros
 	// Anchor is the commit time of the CREATE SCHEDULE, of the last ALTER
 	// SCHEDULE that changed Cron or TimeZone, or of the last RESUME
 	// SCHEDULE. The automatic firing counts the instants after it. A
@@ -127,7 +127,7 @@ func scheduleMessage(s *Schedule) *internalv1.ScheduleDescriptor {
 		HasDeadLetterMaxSize:   s.DeadLetterMaxSize.IsSome(),
 		DeadLetterMaxSizeBytes: orZero(s.DeadLetterMaxSize),
 		Paused:                 s.Paused,
-		PausedAtMicros:         s.PausedAtMicros,
+		PausedAtMicros:         int64(s.PausedAtMicros),
 		AnchorMicros:           s.Anchor.micros(),
 	}
 }
@@ -146,7 +146,7 @@ func schedule(id ObjectID, msg *internalv1.ScheduleDescriptor) (*Schedule, error
 		MaxSizeBytes:   msg.GetMaxSizeBytes(),
 		DeliveryPolicy: policy,
 		Paused:         msg.GetPaused(),
-		PausedAtMicros: msg.GetPausedAtMicros(),
+		PausedAtMicros: ids.EpochMicros(msg.GetPausedAtMicros()),
 		Anchor:         commitStamp(msg.GetAnchorMicros()),
 	}, nil
 }

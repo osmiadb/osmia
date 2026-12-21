@@ -13,6 +13,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -506,7 +507,7 @@ func TestQueryFingerprintSeparatesTheTenantTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := func(typeID uint64) tenant.Key {
+	key := func(typeID ids.TenantTypeID) tenant.Key {
 		k, err := tenant.Parse(typeID, "acme", "the tenant ID")
 		if err != nil {
 			t.Fatal(err)

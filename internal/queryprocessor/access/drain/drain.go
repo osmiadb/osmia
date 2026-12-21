@@ -330,19 +330,19 @@ func snapshotDrain(r Reader, c catalog.Reader, tn tenant.Key, now ids.EpochMicro
 	}
 	var events []catalog.ObjectID
 	for _, s := range streams {
-		if uint64(s.Schema.TenantType) == typeID {
+		if s.Schema.TenantType == typeID {
 			events = append(events, s.ID)
 		}
 	}
 	for _, q := range queues {
-		if uint64(q.Schema.TenantType) == typeID {
+		if q.Schema.TenantType == typeID {
 			events = append(events, q.ID)
 			d.consumers = append(d.consumers, &drainConsumer{id: q.ID, stream: q.ID, queue: true})
 		}
 	}
 	ofType := map[catalog.ObjectID]bool{}
 	for _, s := range streams {
-		ofType[s.ID] = uint64(s.Schema.TenantType) == typeID
+		ofType[s.ID] = s.Schema.TenantType == typeID
 	}
 	for _, cons := range consumers {
 		if !ofType[cons.Stream] {

@@ -39,7 +39,7 @@ var legacyFileLOC = map[string]int{
 	"internal/queryprocessor/access/colscan.go":         1272,
 	"internal/queryprocessor/access/row.go":             1335,
 	"internal/queryprocessor/sql/bind/path.go":          1378,
-	"internal/queryprocessor/sql/exec/page.go":          1390,
+	"internal/queryprocessor/sql/exec/page.go":          1389,
 	"internal/queryprocessor/sql/exec/scan.go":          1503,
 	"internal/queryprocessor/sql/plan/scan_bitmap.go":   1958,
 	"internal/queryprocessor/txn/tx.go":                 1256,

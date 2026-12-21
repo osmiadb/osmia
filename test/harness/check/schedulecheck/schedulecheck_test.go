@@ -286,7 +286,7 @@ func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...
 // minute last with missed more missed times; last < 0 counts nothing.
 func (h *schedHist) pause(at time.Time, last int, missed uint64) {
 	d := h.def
-	d.Paused, d.PausedAtMicros = true, at.UnixMicro()
+	d.Paused, d.PausedAtMicros = true, ids.EpochMicrosOf(at)
 	st := h.state
 	if last >= 0 {
 		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(last, 0).UnixMicro())
@@ -302,7 +302,7 @@ func (h *schedHist) pause(at time.Time, last int, missed uint64) {
 // Shard does not catch up with it.
 func (h *schedHist) pauseMeta(at time.Time) {
 	h.t.Helper()
-	h.def.Paused, h.def.PausedAtMicros = true, at.UnixMicro()
+	h.def.Paused, h.def.PausedAtMicros = true, ids.EpochMicrosOf(at)
 	d := h.def
 	h.entry(string(shardmap.MetaID), at, -1, ApplyChanges{Schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}})
 }

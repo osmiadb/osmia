@@ -3,6 +3,7 @@ package exec
 import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -47,7 +48,7 @@ import (
 type fences struct {
 	excluding bool
 	acct      *account.Statement
-	sets      map[uint64]access.FencedSet
+	sets      map[ids.TenantTypeID]access.FencedSet
 }
 
 // setPlan sets f for the statement of the plan p, whose account is acct.
@@ -64,7 +65,7 @@ func (f *fences) setPlan(p plan.Plan, acct *account.Statement) {
 // on the Data Shard of the tenant alone, and holds what it read in the
 // account that acct gives. Otherwise it returns every fenced tenant of the
 // type, which the statement reads once.
-func (r *run) fencedSet(typeID uint64, ts tenantSet, acct func() *account.Statement) (access.FencedSet, error) {
+func (r *run) fencedSet(typeID ids.TenantTypeID, ts tenantSet, acct func() *account.Statement) (access.FencedSet, error) {
 	if set, ok := r.fences.sets[typeID]; ok {
 		return set, nil
 	}
@@ -84,7 +85,7 @@ func (r *run) fencedSet(typeID uint64, ts tenantSet, acct func() *account.Statem
 		return access.FencedSet{}, err
 	}
 	if r.fences.sets == nil {
-		r.fences.sets = map[uint64]access.FencedSet{}
+		r.fences.sets = map[ids.TenantTypeID]access.FencedSet{}
 	}
 	r.fences.sets[typeID] = set
 	return set, nil
@@ -93,7 +94,7 @@ func (r *run) fencedSet(typeID uint64, ts tenantSet, acct func() *account.Statem
 // tenantColumn is the tenant column of a target of a read of every tenant:
 // the tenant type, its name, and the kind of the values of the column.
 type tenantColumn struct {
-	typeID    uint64
+	typeID    ids.TenantTypeID
 	typeIdent dberr.Ident
 	kind      types.Kind
 }
@@ -102,7 +103,7 @@ type tenantColumn struct {
 // tenant type.
 func tenantColumnOf(c catalog.Column) tenantColumn {
 	target := c.Type.NominalTarget()
-	return tenantColumn{typeID: target.ID, typeIdent: c.Type.NominalIdent(), kind: c.Type.ValueType().Kind()}
+	return tenantColumn{typeID: ids.TenantTypeID(target.ID), typeIdent: c.Type.NominalIdent(), kind: c.Type.ValueType().Kind()}
 }
 
 // tenantSet is a TenantRange that a run evaluated: the tenants that a read

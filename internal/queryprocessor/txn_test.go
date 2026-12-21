@@ -350,7 +350,7 @@ func tkStringID(t testing.TB, l *Processor) uint64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return k.TypeID()
+	return uint64(k.TypeID())
 }
 
 // batch runs the steps as one batch, and fails the test on an error.

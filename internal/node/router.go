@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
@@ -92,8 +91,8 @@ func (r *nodeRouter) DataShards() []queryprocessor.Shard {
 	return out
 }
 
-func (r *nodeRouter) ShardForTenant(typeID uint64, tenantID string) (queryprocessor.Shard, error) {
-	sh, err := r.shardForTenantIn(r.currentMap(), ids.TenantTypeID(typeID), tenantID)
+func (r *nodeRouter) ShardForTenant(typeID ids.TenantTypeID, tenantID string) (queryprocessor.Shard, error) {
+	sh, err := r.shardForTenantIn(r.currentMap(), typeID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -153,10 +152,7 @@ func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN
 
 // DropOutbox discards the undelivered events of EMIT ASYNC INTO that d names.
 func (r *nodeRouter) DropOutbox(ctx context.Context, d queryprocessor.OutboxDrop) ([]queryprocessor.ShardDiscardCount, error) {
-	target := outbox.DropTarget{To: d.To, Tenant: d.Tenant}
-	if d.HasTarget {
-		target.Target = opt.Some(ids.ObjectID(d.Target))
-	}
+	target := outbox.DropTarget{To: d.To, Tenant: d.Tenant, Target: d.Target}
 	counts, err := r.node.outbox.Drop(ctx, target)
 	if err != nil {
 		return nil, err

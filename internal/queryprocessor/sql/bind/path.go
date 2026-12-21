@@ -62,7 +62,7 @@ type LinkHop struct {
 	OriginDef *catalog.Table
 	Target    Table
 	// ColPos holds the positions of Link.Columns in OriginDef.
-	ColPos []int
+	ColPos []catalog.ColPos
 	// Nullable is true when any constituent column of Link in OriginDef is
 	// Nullable.
 	Nullable bool
@@ -82,7 +82,7 @@ type LinkColumn struct {
 	// Hops are the LINK hops from the origin table to the target table.
 	Hops []LinkHop
 	// ColPos is the column position in the final hop's Target.Def.
-	ColPos int
+	ColPos catalog.ColPos
 	// Key is the index of ColPos in the key of the final hop's Target.Def
 	// that its link names when the final hop takes the key shortcut without
 	// reading Target.Def.
@@ -106,7 +106,7 @@ func (lc LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
 			return 0, false
 		}
 	}
-	return hop.ColPos[keyIdx], true
+	return int(hop.ColPos[keyIdx]), true
 }
 
 // PathPrefetch describes an unconditional LINK path read made when evaluating
@@ -226,7 +226,7 @@ func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.
 		b.recordUsedLink(rel.eventsID, lnk.ID, rel.eventsName, lnk.Name)
 	}
 	keys := make([]*Expr, len(lnk.Columns))
-	colPos := make([]int, len(lnk.Columns))
+	colPos := make([]catalog.ColPos, len(lnk.Columns))
 	nullable := false
 	for i, colID := range lnk.Columns {
 		pos, ok := rel.linkColumn(colID)
@@ -238,7 +238,7 @@ func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.
 			return nil, err
 		}
 		keys[i] = x
-		colPos[i] = pos
+		colPos[i] = catalog.ColPos(pos)
 		if rel.columns[pos].Type.Nullable() {
 			nullable = true
 		}
@@ -334,7 +334,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 			RelOffset: h.rel.offset,
 			RelAt:     h.rel.at,
 			Hops:      hops,
-			ColPos:    pos,
+			ColPos:    catalog.ColPos(pos),
 			Key:       key,
 		}))
 	}
@@ -495,7 +495,7 @@ func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc
 	}
 	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
 	nextKeys := make([]*Expr, len(nextLnk.Columns))
-	nextColPos := make([]int, len(nextLnk.Columns))
+	nextColPos := make([]catalog.ColPos, len(nextLnk.Columns))
 	nextNullable := h.orNull()
 	nextLinkNullable := false
 	readH := false
@@ -515,7 +515,7 @@ func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc
 			return nil, err
 		}
 		nextKeys[i] = x
-		nextColPos[i] = pos
+		nextColPos[i] = catalog.ColPos(pos)
 		for _, pf := range x.Prefetches {
 			nextPrefetches = appendPrefetch(nextPrefetches, pf)
 		}
@@ -1328,7 +1328,7 @@ func (b binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 // TenantScope of the request, as useTable gives a table that a statement
 // names.
 func (b binder) pathTable(def *catalog.Table, schema, object string) Table {
-	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("table", object))}, Scoped: b.scope.HasTenant, Schema: schema, Object: object, As: object}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("table", object))}, Scoped: b.scope.TenantType.IsSome(), Schema: schema, Object: object, As: object}
 }
 
 // path returns the deduplicated Path of the statement for linkHandle h,

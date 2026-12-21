@@ -96,7 +96,7 @@ func term(t *testing.T, n *Node, ds []commitrequest.Delivery, of string, skip in
 			skip--
 			continue
 		}
-		tn, err := tenant.Parse(uint64(d.Tenant.TypeID()), tenantID(d.Tenant), "the tenant of the delivery")
+		tn, err := tenant.Parse(d.Tenant.TypeID(), tenantID(d.Tenant), "the tenant of the delivery")
 		if err != nil {
 			t.Fatal(err)
 		}

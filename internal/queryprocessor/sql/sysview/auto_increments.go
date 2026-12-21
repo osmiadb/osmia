@@ -1,7 +1,6 @@
 package sysview
 
 import (
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
@@ -33,7 +32,7 @@ func readAutoIncrements(c *Context, yield func(row systemviews.AutoIncrementsRow
 			scope = keyspace.AllTenants()
 		case c.Mode == catalog.ModeTenant && t.TenantTypeID() == c.Tenant.TypeID():
 			id, _ := c.Tenant.Get()
-			scope = keyspace.ForTenant(ids.TenantTypeID(c.Tenant.TypeID()), id).Scope()
+			scope = keyspace.ForTenant(c.Tenant.TypeID(), id).Scope()
 		default:
 			return nil
 		}
@@ -59,7 +58,7 @@ func readAutoIncrements(c *Context, yield func(row systemviews.AutoIncrementsRow
 				}
 				tenantID := types.Null()
 				if t.HasTenant() {
-					_, _, kt, err := tablekey.DecodeAutoIncrementKey(key, ids.TenantTypeID(t.TenantTypeID()))
+					_, _, kt, err := tablekey.DecodeAutoIncrementKey(key, t.TenantTypeID())
 					if err != nil {
 						return err
 					}

@@ -248,7 +248,7 @@ func (m *purgeCostRun) fill() error {
 	}
 	r := rand.New(rand.NewPCG(7, 8))
 	insert := func(g string, rows int) error {
-		tn, err := tenant.Parse(sqlmodel.TenantType, g, "the tenant ID")
+		tn, err := tenant.Parse(ids.TenantTypeID(sqlmodel.TenantType), g, "the tenant ID")
 		if err != nil {
 			return err
 		}
@@ -309,7 +309,7 @@ func (m *purgeCostRun) run(sql string, params ...types.Value) error {
 
 // runIn runs the statement sql in a batch with the tenant ID name.
 func (m *purgeCostRun) runIn(name, sql string, params ...types.Value) error {
-	tn, err := tenant.Parse(sqlmodel.TenantType, name, "the tenant ID")
+	tn, err := tenant.Parse(ids.TenantTypeID(sqlmodel.TenantType), name, "the tenant ID")
 	if err != nil {
 		return err
 	}
@@ -349,7 +349,7 @@ func (m *purgeCostRun) waitMerged() error {
 // purge runs PURGE TENANT for the tenant name, and waits until the storage
 // engine flushed the deletion.
 func (m *purgeCostRun) purge(name string) error {
-	tn, err := tenant.Parse(sqlmodel.TenantType, name, "the tenant ID")
+	tn, err := tenant.Parse(ids.TenantTypeID(sqlmodel.TenantType), name, "the tenant ID")
 	if err != nil {
 		return err
 	}
@@ -432,7 +432,7 @@ func (m *purgeCostRun) timeScans() (time.Duration, error) {
 // their mean time. query returns the query i, its values, and the number
 // of its rows.
 func (m *purgeCostRun) time(n int, query func(i int) (string, []types.Value, int)) (time.Duration, error) {
-	tn, err := tenant.Parse(sqlmodel.TenantType, measuredTenant, "the tenant ID")
+	tn, err := tenant.Parse(ids.TenantTypeID(sqlmodel.TenantType), measuredTenant, "the tenant ID")
 	if err != nil {
 		return 0, err
 	}

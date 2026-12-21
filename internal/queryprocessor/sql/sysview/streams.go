@@ -3,6 +3,7 @@ package sysview
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -89,7 +90,7 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 			OnFull:                types.StringValue(onFull(s)),
 		}
 		if s.HasMaxAge {
-			age, ok := timeval.IntervalFromMicros(s.MaxAgeMicros)
+			age, ok := timeval.IntervalFromMicros(int64(s.MaxAgeMicros))
 			if !ok {
 				return fmt.Errorf("the stream %d has a max_age of %d microseconds, outside the range of INTERVAL", s.ID, s.MaxAgeMicros)
 			}
@@ -114,7 +115,8 @@ func readStreamStats(c *Context, yield func(row systemviews.StreamStatsRow[types
 		if err != nil {
 			return err
 		}
-		next, err := nextScheduledAt(s.ID, t.HasNextScheduled, t.NextScheduledAt)
+		nextAt, hasNext := t.NextScheduledAt.Get()
+		next, err := nextScheduledAt(s.ID, hasNext, nextAt)
 		if err != nil {
 			return err
 		}
@@ -141,10 +143,12 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 	}
 	return eachStream(c, func(schema, name string, s *catalog.Stream) error {
 		return access.ReadTenantStreamStats(access.Look(c.Look), c.Acct, s.ID, only, func(st access.TenantStreamStats) error {
-			if !st.HasTenant {
+			kt, ok := st.Tenant.Get()
+			if !ok {
 				return nil
 			}
-			typeName, err := c.tenantTypeName(st.TenantTypeID)
+			tid, _ := kt.ID()
+			typeName, err := c.tenantTypeName(kt.TypeID())
 			if err != nil {
 				return err
 			}
@@ -156,7 +160,7 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 				SchemaName:          types.StringValue(schema),
 				StreamName:          types.StringValue(name),
 				TenantType:          types.StringValue(typeName),
-				Tenant:              types.StringValue(st.Tenant),
+				Tenant:              types.StringValue(tid),
 				EventCount:          types.Uint64Value(st.EventCount),
 				SizeBytes:           types.Uint64Value(st.SizeBytes),
 				UtilizationPct:      utilization(s.HasMaxSizePerTenant, st.SizeBytes, s.MaxSizePerTenantBytes),
@@ -212,11 +216,11 @@ func utilization(has bool, used, limit uint64) types.Value {
 // nextScheduledAt returns at, the visible_at in microseconds of the next
 // scheduled event of the Stream or the Queue id, as a TIMESTAMP, or NULL
 // when has is false: it has no scheduled event.
-func nextScheduledAt(id catalog.ObjectID, has bool, at int64) (types.Value, error) {
+func nextScheduledAt(id catalog.ObjectID, has bool, at ids.EpochMicros) (types.Value, error) {
 	if !has {
 		return types.Null(), nil
 	}
-	ts, ok := timeval.TimestampFromMicros(at)
+	ts, ok := timeval.TimestampFromMicros(int64(at))
 	if !ok {
 		return types.Value{}, fmt.Errorf("the next scheduled event of the object %d becomes visible at %d microseconds, outside the range of TIMESTAMP", id, at)
 	}

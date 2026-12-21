@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -270,11 +271,11 @@ func (b binder) checkEventsAccess(s catalog.StreamRef) (across bool, err error) 
 	word := objectKindWord(s.Kind)
 	sID := qualifiedIdent(s.Name)
 	tenantKey := s.Events.HasTenant()
-	has := b.scope.HasTenant
+	typeID, has := b.scope.TenantType.Get()
 	switch {
 	case has && !tenantKey:
 		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot access the %s %s without TENANT KEY; send it without a tenant ID", word, sID))
-	case has && uint64(s.Events.TenantType) != b.scope.TenantTypeID:
+	case has && s.Events.TenantType != typeID:
 		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY %s %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", word, sID))
 	case has:
 		return false, nil
@@ -470,7 +471,7 @@ func setStream(def *catalog.Stream, values map[string]ddlsettings.Value) error {
 		case "max_age":
 			def.HasMaxAge, def.MaxAgeMicros = !v.Null, 0
 			if !v.Null {
-				def.MaxAgeMicros = v.Interval.Micros()
+				def.MaxAgeMicros = ids.DurationMicros(v.Interval.Micros())
 			}
 		case "max_size":
 			def.HasMaxSize, def.MaxSizeBytes = !v.Null, v.Size

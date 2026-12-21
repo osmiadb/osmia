@@ -130,10 +130,10 @@ func Key(key []byte) (k keys.Kind, r Route, found bool) {
 // Object returns the kind of key, and the ID of the object at its start. The
 // ID is 0 when the keys of the kind do not begin with the ID of an object,
 // and when key ends before the ID.
-func Object(key []byte) (keys.Kind, uint64) {
+func Object(key []byte) (keys.Kind, ids.ObjectID) {
 	kind, id, ok := keyspace.GroupID(key)
 	if ok && routes.Get(kind).Object {
-		return kind, id
+		return kind, ids.ObjectID(id)
 	}
 	return kind, 0
 }

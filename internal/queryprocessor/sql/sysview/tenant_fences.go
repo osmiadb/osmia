@@ -33,7 +33,7 @@ func readTenantFences(c *Context, yield func(row systemviews.TenantFencesRow[typ
 		if err != nil {
 			return err
 		}
-		typeName, err := c.tenantTypeName(uint64(t.TypeID()))
+		typeName, err := c.tenantTypeName(t.TypeID())
 		if err != nil {
 			return err
 		}

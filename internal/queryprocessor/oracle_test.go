@@ -48,10 +48,10 @@ func qgTenantType(t testing.TB, e *multiEnv) uint64 {
 	t.Helper()
 	e.tenantType = querygen.TenantType
 	if tn, err := e.query.ResolveTenant(context.Background(), querygen.TenantType, "x", dberr.Sprintf("the tenant of the test")); err == nil {
-		return tn.TypeID()
+		return uint64(tn.TypeID())
 	}
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS " + querygen.TenantType + " AS STRING"))
-	return mustParseTenant(t, e.query, "x").TypeID()
+	return uint64(mustParseTenant(t, e.query, "x").TypeID())
 }
 
 func twinStepsQP(tws ...querygen.Twin) []Step {
@@ -330,7 +330,7 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 	// Routing invariants via instrumentedShard counters.
 	// 1. Single-tenant KV query touches ONLY that tenant's owning Data Shard.
 	targetTn := tenants[3]
-	ownSh, err := e.router.ShardForTenant(qgTenantType(t, e), targetTn)
+	ownSh, err := e.router.ShardForTenant(ids.TenantTypeID(qgTenantType(t, e)), targetTn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +839,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			if tn == "" {
 				multiTarget = e.router.global.proc
 			} else {
-				sh, err := e.router.ShardForTenant(qgTenantType(t, e), tn)
+				sh, err := e.router.ShardForTenant(ids.TenantTypeID(qgTenantType(t, e)), tn)
 				if err != nil {
 					t.Fatal(err)
 				}

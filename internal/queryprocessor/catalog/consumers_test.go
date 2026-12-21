@@ -247,7 +247,7 @@ func TestTheConsumersOfAStreamCountInTheSizeOfItsDefinition(t *testing.T) {
 // statement held.
 func TestThePausedTimeHasAFixedSize(t *testing.T) {
 	sizes := map[string]map[int]bool{"consumer": {}, "queue": {}}
-	for _, at := range []int64{1, 1_796_115_600_000_000, math.MaxInt64, -1} {
+	for _, at := range []ids.EpochMicros{1, 1_796_115_600_000_000, math.MaxInt64, -1} {
 		c := newConsumer(7)
 		c.Paused, c.PausedAtMicros = true, at
 		q := newQueue(7)

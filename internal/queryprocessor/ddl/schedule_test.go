@@ -62,7 +62,7 @@ func TestTheAnchorOfAScheduleIsTheCommitOfItsRule(t *testing.T) {
 	}
 
 	paused := scheduleIn(t, m, 5).Clone()
-	paused.Paused, paused.PausedAtMicros = true, t1.UnixMicro()+7
+	paused.Paused, paused.PausedAtMicros = true, ids.EpochMicrosOf(t1)+7
 	if err := putDefinition(m, paused, "public.s"); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestTheAnchorOfAScheduleIsTheCommitOfItsRule(t *testing.T) {
 		if got.Anchor != catalog.StampAt(c.wantAnchor) {
 			t.Errorf("ALTER %d: the anchor is %+v, want %d", i, got.Anchor, c.wantAnchor)
 		}
-		if !got.Paused || got.PausedAtMicros != t1.UnixMicro()+7 {
+		if !got.Paused || got.PausedAtMicros != ids.EpochMicrosOf(t1)+7 {
 			t.Errorf("ALTER %d: the schedule is %+v, want paused at %d", i, got, t1.UnixMicro()+7)
 		}
 	}

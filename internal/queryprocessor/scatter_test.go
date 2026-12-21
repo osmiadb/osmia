@@ -195,8 +195,8 @@ func (r *multiRouter) DataShards() []Shard {
 	return out
 }
 
-func (r *multiRouter) ShardForTenant(typeID uint64, tenantID string) (Shard, error) {
-	id := r.placement.ShardForTenant(ids.TenantTypeID(typeID), tenantID)
+func (r *multiRouter) ShardForTenant(typeID ids.TenantTypeID, tenantID string) (Shard, error) {
+	id := r.placement.ShardForTenant(typeID, tenantID)
 	sh, ok := r.byID[id]
 	if !ok {
 		return nil, fmt.Errorf("unknown shard %q for tenant %q", id, tenantID)
@@ -1299,14 +1299,14 @@ func newRouting(t *testing.T) *routing {
 
 	// Pick two tenants that land on distinct Data Shards.
 	r.tA = "tenant-a"
-	shA, err := e.router.ShardForTenant(r.typeID, r.tA)
+	shA, err := e.router.ShardForTenant(ids.TenantTypeID(r.typeID), r.tA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.shA = shA.(*instrumentedShard)
 	for i := range 100 {
 		cand := fmt.Sprintf("tenant-b-%d", i)
-		sh, err := e.router.ShardForTenant(r.typeID, cand)
+		sh, err := e.router.ShardForTenant(ids.TenantTypeID(r.typeID), cand)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1943,14 +1943,14 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 
 	kt := keyspace.NoTenant()
 	targetShard := e.router.global
-	var typeID uint64
+	var typeID ids.TenantTypeID
 	if tnStr != "" {
 		tn, err := e.query.ResolveTenant(context.Background(), e.tenantType, tnStr, dberr.Sprintf("the tenant of the test"))
 		if err != nil {
 			e.t.Fatal(err)
 		}
 		typeID = tn.TypeID()
-		kt = keyspace.ForTenant(ids.TenantTypeID(typeID), tnStr)
+		kt = keyspace.ForTenant(typeID, tnStr)
 		sh, err := e.router.ShardForTenant(typeID, tnStr)
 		if err != nil {
 			e.t.Fatal(err)

@@ -112,7 +112,7 @@ func fingerprint(parsed *syntax.Parsed, params []byte, tn tenant.Key) [sha256.Si
 	buf := params
 	if id, ok := tn.Get(); ok {
 		buf = append(buf, 1)
-		buf = binary.BigEndian.AppendUint64(buf, tn.TypeID())
+		buf = binary.BigEndian.AppendUint64(buf, uint64(tn.TypeID()))
 		buf = binary.AppendUvarint(buf, uint64(len(id)))
 		buf = append(buf, id...)
 	} else {

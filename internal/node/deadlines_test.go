@@ -103,7 +103,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	},
 	adjudicator.DeadlineMaxAge: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		def := testStream()
-		def.HasMaxAge, def.MaxAgeMicros = true, deadlineDelay.Microseconds()
+		def.HasMaxAge, def.MaxAgeMicros = true, ids.DurationMicrosOf(deadlineDelay)
 		def.ID = createStream(t, n, "s", *def)
 		at := clk.Now().Add(deadlineDelay)
 		emitEvents(t, n, def.ID, *def, "", 1)

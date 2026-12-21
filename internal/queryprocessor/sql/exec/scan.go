@@ -393,7 +393,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				out, err = fallback(p.Source)
 				return err
 			}
-			out = access.EqPred{IndexID: p.Key.ID, Source: p.Source, Value: v}
+			out = access.EqPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Value: v}
 			return nil
 		},
 		In: func(p *plan.InPred) error {
@@ -411,7 +411,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			out = access.InPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Values: vs}
 			return nil
 		},
 		InQuery: func(p *plan.InQueryPred) error {
@@ -428,7 +428,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			out = access.InPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Values: vs}
 			return nil
 		},
 		TupleInQuery: func(p *plan.TupleInQueryPred) error {
@@ -462,11 +462,11 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				out = arithLeaf(p, lo, hi, left, env)
 				return nil
 			}
-			out = access.RangePred{IndexID: p.Key.ID, Source: p.Source, Lower: lo, Upper: hi}
+			out = access.RangePred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Lower: lo, Upper: hi}
 			return nil
 		},
 		IsNull: func(p *plan.IsNullPred) error {
-			out = access.IsNullPred{IndexID: p.Key.ID, Source: p.Source}
+			out = access.IsNullPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source}
 			return nil
 		},
 		Has: func(p *plan.HasPred) error {
@@ -475,7 +475,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				out, err = fallback(p.Source)
 				return err
 			}
-			out = access.HasPred{IndexID: p.Key.ID, Source: p.Source, Value: v}
+			out = access.HasPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Value: v}
 			return nil
 		},
 		HasAny: func(p *plan.HasAnyPred) error {
@@ -485,7 +485,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				return err
 			}
 			if v.IsNull() {
-				out = access.HasAnyPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.None[[]types.Value]()}
+				out = access.HasAnyPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Values: opt.None[[]types.Value]()}
 				return nil
 			}
 			vs := v.Elems()
@@ -494,7 +494,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.HasAnyPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.Some(vs)}
+			out = access.HasAnyPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Values: opt.Some(vs)}
 			return nil
 		},
 		HasAll: func(p *plan.HasAllPred) error {
@@ -504,7 +504,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				return err
 			}
 			if v.IsNull() {
-				out = access.HasAllPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.None[[]types.Value]()}
+				out = access.HasAllPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Values: opt.None[[]types.Value]()}
 				return nil
 			}
 			vs := v.Elems()
@@ -513,7 +513,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.HasAllPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.Some(vs)}
+			out = access.HasAllPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Values: opt.Some(vs)}
 			return nil
 		},
 		NotDistinct: func(p *plan.NotDistinctPred) error {
@@ -547,12 +547,12 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				return err
 			}
 			if v.IsNull() {
-				out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: []types.Value{types.Null()}}
+				out = access.InPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Values: []types.Value{types.Null()}}
 				return nil
 			}
 			vs := v.Elems()
 			if len(vs) == 0 {
-				out = access.InEmptyArrayPred{IndexID: p.Key.ID, Source: p.Source}
+				out = access.InEmptyArrayPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source}
 				return nil
 			}
 			if len(vs) > 1 {
@@ -560,7 +560,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			out = access.InPred{IndexID: catalog.IndexID(p.Key.ID), Source: p.Source, Values: vs}
 			return nil
 		},
 		PK: func(p *plan.PKPred) error {
@@ -641,7 +641,7 @@ func tupleInQueryLeaf(p *plan.TupleInQueryPred, env *bind.Env, acct func() *acco
 		return fallback(first.Source)
 	}
 	if len(vs) == 0 {
-		return access.InPred{IndexID: first.Key.ID, Source: first.Source}, nil
+		return access.InPred{IndexID: catalog.IndexID(first.Key.ID), Source: first.Source}, nil
 	}
 	if len(vs) > 1 {
 		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
@@ -653,7 +653,7 @@ func tupleInQueryLeaf(p *plan.TupleInQueryPred, env *bind.Env, acct func() *acco
 		fs := v.Fields()
 		ands := make([]access.BitmapPredicate, len(p.Cols))
 		for j, col := range p.Cols {
-			ands[j] = access.EqPred{IndexID: col.Key.ID, Source: col.Source, Value: fs[col.TupleAt]}
+			ands[j] = access.EqPred{IndexID: catalog.IndexID(col.Key.ID), Source: col.Source, Value: fs[col.TupleAt]}
 		}
 		ors[i] = ands[0]
 		if len(ands) > 1 {
@@ -1323,7 +1323,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		hop := r.accessLinkHop(clo.Hop)
 		opts := access.CrossLinkPageOptions{
 			Hop:              hop,
-			OrderIndexID:     clo.OrderKey.ID,
+			OrderIndexID:     catalog.IndexID(clo.OrderKey.ID),
 			Desc:             clo.Desc,
 			NullsFirst:       clo.NullsFirst,
 			PKDesc:           bp.OrderPKDesc,

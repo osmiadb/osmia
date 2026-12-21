@@ -49,13 +49,13 @@ func bitmapIndexSpecs(def *catalog.Table) ([]bitmapIndexSpec, error) {
 
 // bitmapIndexByID finds a single-column bitmap index specification on def by
 // its index ID.
-func bitmapIndexByID(def *catalog.Table, indexID uint32) (bitmapIndexSpec, error) {
+func bitmapIndexByID(def *catalog.Table, indexID ids.IndexID) (bitmapIndexSpec, error) {
 	specs, err := bitmapIndexSpecs(def)
 	if err != nil {
 		return bitmapIndexSpec{}, err
 	}
 	for _, s := range specs {
-		if s.id == ids.IndexID(indexID) {
+		if s.id == indexID {
 			return s, nil
 		}
 	}
@@ -207,7 +207,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID ids.RowID) (BitmapRo
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
-	_, kt, pkBytes, err := tablekey.DecodeTableRowPrefix(rowKey, ids.TenantTypeID(t.Def.TenantTypeID()))
+	_, kt, pkBytes, err := tablekey.DecodeTableRowPrefix(rowKey, t.Def.TenantTypeID())
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
@@ -243,7 +243,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID ids.RowID) (BitmapRo
 }
 
 func rowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, error) {
-	_, kt, pkBytes, err := tablekey.DecodeTableRowPrefix(row.key, ids.TenantTypeID(def.TenantTypeID()))
+	_, kt, pkBytes, err := tablekey.DecodeTableRowPrefix(row.key, def.TenantTypeID())
 	if err != nil {
 		return keyspace.Tenant{}, nil, err
 	}

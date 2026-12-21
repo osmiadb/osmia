@@ -94,7 +94,7 @@ func (m *linkColSourceMatcher[S, R]) index(c LinkColIndex[S])       { m.out = m.
 // LinkCol describes one constituent column of a LINK on a table and how it
 // is read.
 type LinkCol[S catalog.ReadSource] struct {
-	ColPos   int
+	ColPos   catalog.ColPos
 	Nullable bool
 	Access   LinkColSource[S]
 }

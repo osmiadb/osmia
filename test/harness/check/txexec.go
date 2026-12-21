@@ -469,7 +469,7 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	spans := []keyspace.Span{idempotency}
 	for _, id := range slices.Sorted(maps.Keys(b.m.tables)) {
 		t := b.m.tables[id]
-		if !t.HasTenant() || t.TenantTypeID() != typeID {
+		if !t.HasTenant() || uint64(t.TenantTypeID()) != typeID {
 			continue
 		}
 		ts, err := TenantSpans(t, tn)

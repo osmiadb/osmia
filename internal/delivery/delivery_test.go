@@ -266,7 +266,7 @@ func reasonOf(err error) reasons.Error {
 
 func fakeTenantKey(t *testing.T, id string) tenant.Key {
 	t.Helper()
-	k, err := tenant.Parse(uint64(fakeTenantType), id, "test tenant")
+	k, err := tenant.Parse(fakeTenantType, id, "test tenant")
 	if err != nil {
 		t.Fatal(err)
 	}

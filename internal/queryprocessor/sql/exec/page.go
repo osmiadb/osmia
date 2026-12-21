@@ -547,24 +547,22 @@ type pageRead func(fn pageRowFunc) (pageEnd, error)
 // pageEnd is how the read of a page ended: more is true when rows follow
 // the page, and cutOff when the read stopped past ScanLimit. Then the next
 // page resumes after lastRow, the values of the last row that the read
-// passed, or, when it is nil and hasLastOrderValue is true, after the
-// value lastOrderValue of the first ORDER BY column.
+// passed, or, when it is nil and lastOrderValue is set, after that value
+// of the first ORDER BY column.
 type pageEnd struct {
-	more, cutOff      bool
-	lastRow           []types.Value
-	lastOrderValue    types.Value
-	hasLastOrderValue bool
+	more, cutOff   bool
+	lastRow        []types.Value
+	lastOrderValue opt.Val[types.Value]
 }
 
 // bitmapPageEnd returns the pageEnd of a read of bitmap indexes that ended
 // with res.
 func bitmapPageEnd(res access.BitmapPageResult) pageEnd {
 	return pageEnd{
-		more:              res.HasMore,
-		cutOff:            res.CutOff,
-		lastRow:           res.LastScannedRow,
-		lastOrderValue:    res.LastScannedOrderValue,
-		hasLastOrderValue: res.HasLastOrderValue,
+		more:           res.HasMore,
+		cutOff:         res.CutOff,
+		lastRow:        res.LastScannedRow,
+		lastOrderValue: res.LastScannedOrderValue,
 	}
 }
 
@@ -733,8 +731,9 @@ func pageTokens(pp *plan.PagePlan, isPrev, hasTok bool, tok decodedPageToken, pa
 				return PageTokens{}, err
 			}
 			ahead = encodePageToken(isPrev, false, fp, at)
-		case end.hasLastOrderValue:
-			ahead = encodeSkipPageToken(isPrev, false, fp, end.lastOrderValue)
+		case end.lastOrderValue.IsSome():
+			v, _ := end.lastOrderValue.Get()
+			ahead = encodeSkipPageToken(isPrev, false, fp, v)
 		}
 	}
 	switch {
@@ -871,7 +870,7 @@ func (r *run) bitmapOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env
 		}
 		return desc, nullsFirst
 	}
-	opts.OrderIndexID = oc.Key.ID
+	opts.OrderIndexID = catalog.IndexID(oc.Key.ID)
 	opts.Desc, opts.NullsFirst = flip(oc.Desc, oc.NullsFirst)
 	opts.PKDesc = bp.OrderPKDesc != reverse
 	for _, then := range bp.OrderBy[1:] {
@@ -927,7 +926,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, ha
 	hop := r.accessLinkHop(clo.Hop)
 	opts := access.CrossLinkPageOptions{
 		Hop:              hop,
-		OrderIndexID:     clo.OrderKey.ID,
+		OrderIndexID:     catalog.IndexID(clo.OrderKey.ID),
 		Desc:             desc,
 		NullsFirst:       nullsFirst,
 		PKDesc:           pkDesc,

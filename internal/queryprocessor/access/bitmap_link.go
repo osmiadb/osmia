@@ -1198,7 +1198,7 @@ func newLazyLinkProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, c
 	colSpecs := make([]bitmapIndexSpec, len(hops[0].Cols))
 	for i, col := range hops[0].Cols {
 		if idxCol, isIdx := linkColIndex(col); isIdx {
-			spec, err := bitmapIndexByID(origin.Def, idxCol.Key.ID)
+			spec, err := bitmapIndexByID(origin.Def, ids.IndexID(idxCol.Key.ID))
 			if err != nil {
 				return nil, err
 			}

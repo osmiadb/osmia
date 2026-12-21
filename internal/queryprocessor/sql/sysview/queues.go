@@ -116,7 +116,8 @@ func readQueueStats(c *Context, yield func(row systemviews.QueueStatsRow[types.V
 		if err != nil {
 			return err
 		}
-		next, err := nextScheduledAt(q.ID, events.HasNextScheduled, events.NextScheduledAt)
+		nextAt, hasNext := events.NextScheduledAt.Get()
+		next, err := nextScheduledAt(q.ID, hasNext, nextAt)
 		if err != nil {
 			return err
 		}
@@ -160,10 +161,12 @@ func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[typ
 	}
 	return eachQueue(c, func(schema, name string, q *catalog.Queue) error {
 		return access.ReadQueueTenants(access.Look(c.Look), c.Acct, q.ID, only, func(qt access.QueueTenant) error {
-			if !qt.Events.HasTenant {
+			kt, ok := qt.Events.Tenant.Get()
+			if !ok {
 				return nil
 			}
-			typeName, err := c.tenantTypeName(qt.Events.TenantTypeID)
+			tid, _ := kt.ID()
+			typeName, err := c.tenantTypeName(kt.TypeID())
 			if err != nil {
 				return err
 			}
@@ -181,7 +184,7 @@ func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[typ
 				SchemaName:              types.StringValue(schema),
 				QueueName:               types.StringValue(name),
 				TenantType:              types.StringValue(typeName),
-				Tenant:                  types.StringValue(qt.Events.Tenant),
+				Tenant:                  types.StringValue(tid),
 				PendingCount:            types.Uint64Value(counts.pending),
 				InflightCount:           types.Uint64Value(counts.inflight()),
 				DeliveringCount:         types.Uint64Value(counts.delivering),

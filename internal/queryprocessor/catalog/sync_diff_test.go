@@ -261,9 +261,9 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 	moved := base.Clone()
 	moved.Cron, moved.Anchor = "0 10 * * *", StampAt(anchor+1000)
 	paused := base.Clone()
-	paused.Paused, paused.PausedAtMicros = true, int64(anchor)+500
+	paused.Paused, paused.PausedAtMicros = true, anchor+500
 	wasPaused := base.Clone()
-	wasPaused.Paused, wasPaused.PausedAtMicros = true, int64(anchor)+1
+	wasPaused.Paused, wasPaused.PausedAtMicros = true, anchor+1
 	put := func(d Descriptor) logentry.Mutation {
 		value, err := EncodeDescriptor(d)
 		if err != nil {

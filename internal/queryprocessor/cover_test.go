@@ -87,7 +87,7 @@ func TestAReadByAUniqueConstraintThatReadsItsColumnsRecordsItsEntriesAlone(t *te
 		t.Fatal(err)
 	}
 	got := tx.Reads()
-	if len(got) != 1 || got[0].Kind != keys.UniqueEntry || got[0].Object != uint64(tab.ID) || !bytes.Equal(got[0].Lower, start.Start) {
+	if len(got) != 1 || got[0].Kind != keys.UniqueEntry || got[0].Object != tab.ID || !bytes.Equal(got[0].Lower, start.Start) {
 		t.Errorf("the reads of the read by the unique constraint = %+v, want the range of its entries from %x", got, start.Start)
 	}
 }
@@ -142,7 +142,7 @@ func TestAReadByTheIndexOfALinkGivesItsValuesWithoutTheRows(t *testing.T) {
 		tx := begin(t, l)
 		covered := runIn(t, tx, step(c.covered))[0].Rows
 		for _, r := range tx.Reads() {
-			if r.Kind == keys.TableRow && r.Object == uint64(tab.ID) {
+			if r.Kind == keys.TableRow && r.Object == tab.ID {
 				t.Errorf("%s reads the row %x", c.covered, r.Lower)
 			}
 		}

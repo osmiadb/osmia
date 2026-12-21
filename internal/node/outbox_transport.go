@@ -122,7 +122,7 @@ func (t localOutboxTransport) receiver(dst keyspace.Tenant) (*shardUnit, error) 
 	if !ok {
 		return t.n.global, nil
 	}
-	sh, err := t.n.router.ShardForTenant(uint64(dst.TypeID()), id)
+	sh, err := t.n.router.ShardForTenant(dst.TypeID(), id)
 	if err != nil {
 		return nil, err
 	}

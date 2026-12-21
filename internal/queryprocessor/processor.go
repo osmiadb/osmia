@@ -979,7 +979,7 @@ func (t catalogTypes) OnlyTenantType() (tenant.Type, int, error) {
 	if !found || !ok {
 		return tenant.Type{}, 0, fmt.Errorf("the tenant type %d has no definition of a nominal type", ids[0])
 	}
-	return tenant.Type{ID: uint64(nt.ID), Tenant: nt.IsTenant, Base: nt.Base.Kind()}, 1, nil
+	return tenant.Type{ID: nt.ID, Tenant: nt.IsTenant, Base: nt.Base.Kind()}, 1, nil
 }
 
 // Type returns the type name in the namespace schema.
@@ -1006,5 +1006,5 @@ func (t catalogTypes) Type(schema, name types.ValidName) (tenant.Type, error) {
 	if !found || !ok {
 		return tenant.Type{}, fmt.Errorf("the name of the type %d names no definition of a nominal type", target.ID)
 	}
-	return tenant.Type{ID: uint64(nt.ID), Tenant: nt.IsTenant, Base: nt.Base.Kind()}, nil
+	return tenant.Type{ID: nt.ID, Tenant: nt.IsTenant, Base: nt.Base.Kind()}, nil
 }

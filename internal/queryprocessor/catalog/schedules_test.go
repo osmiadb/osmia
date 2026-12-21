@@ -36,7 +36,7 @@ func someSchedules() []*Schedule {
 	lowest.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros)
 	lowest.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	anchor, _ := lowest.Anchor.Time()
-	lowest.Paused, lowest.PausedAtMicros = true, int64(anchor)+1
+	lowest.Paused, lowest.PausedAtMicros = true, anchor+1
 	highest := &Schedule{
 		ID: math.MaxUint64, Cron: "*/5 0-23 1-31 1-12 *", TimeZone: "UTC", MaxSizeBytes: math.MaxUint64,
 		DeliveryPolicy: DeliveryPolicy{

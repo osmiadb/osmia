@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -52,8 +53,7 @@ type Savepoint struct {
 	reverseStep      int
 	reverse          map[reverseKey]int
 	addedReverse     []reverseKey
-	firstStep        int
-	first            uint64
+	first            opt.Val[firstTable]
 	hasShared        bool
 	preconditionsLen int
 
@@ -136,7 +136,6 @@ func (t *Tx) Savepoint() (*Savepoint, error) {
 		stampsLen:        len(t.writes.stamps),
 		readsLen:         len(t.occ.reads.reads),
 		namesLen:         len(t.occ.reads.names),
-		firstStep:        t.occ.reads.firstStep,
 		first:            t.occ.reads.first,
 		hasShared:        t.occ.reads.hasShared,
 		preconditionsLen: len(t.occ.preconditions),
@@ -318,7 +317,7 @@ func (s *Savepoint) rollbackReads(t *Tx) {
 			delete(rs.reverse, k)
 		}
 	}
-	rs.firstStep, rs.first, rs.hasShared = s.firstStep, s.first, s.hasShared
+	rs.first, rs.hasShared = s.first, s.hasShared
 	clear(t.occ.preconditions[s.preconditionsLen:])
 	t.occ.preconditions = t.occ.preconditions[:s.preconditionsLen]
 }

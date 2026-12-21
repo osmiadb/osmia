@@ -247,7 +247,7 @@ func ScheduleLiquidations(old Get, mutations []logentry.Mutation) ([]ScheduleLiq
 		}
 		if next.Paused {
 			out = append(out, ScheduleLiquidation{
-				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: ids.EpochMicros(next.PausedAtMicros),
+				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: next.PausedAtMicros,
 			})
 		}
 	}

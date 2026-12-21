@@ -7,8 +7,10 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -43,8 +45,7 @@ const defectCrossesTenants = "plan_cache_crosses_tenants"
 // catalog decide.
 type PlanCacheKey struct {
 	CatalogVersion logentry.LSN
-	HasTenant      bool
-	TenantTypeID   uint64
+	TenantType     opt.Val[ids.TenantTypeID]
 	Query          bool
 	ReadOnly       bool
 	Paginated      bool
@@ -149,8 +150,7 @@ func (c *planCache) lookup(tx bindSource, parsed *syntax.Parsed, req bind.Reques
 	}
 	key := PlanCacheKey{
 		CatalogVersion: tx.CatalogVersion(),
-		HasTenant:      req.Scope.HasTenant,
-		TenantTypeID:   req.Scope.TenantTypeID,
+		TenantType:     req.Scope.TenantType,
 		Query:          req.Query,
 		ReadOnly:       req.ReadOnly,
 		Paginated:      req.Paginated,

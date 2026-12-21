@@ -153,7 +153,7 @@ func TestTheStatsOfAPausedConsumerHaveItsPausedTime(t *testing.T) {
 		StreamName:           "jobs",
 		StartAt:              catalog.StartLatest,
 		Paused:               true,
-		PausedAtMicros:       now.Add(-time.Minute).UnixMicro(),
+		PausedAtMicros:       ids.EpochMicrosOf(now.Add(-time.Minute)),
 		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000, DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4)},
 	}

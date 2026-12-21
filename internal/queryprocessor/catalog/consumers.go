@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -76,7 +77,7 @@ type Consumer struct {
 	StartAt      ConsumerStartAt
 	// StartAtMicros is the time of StartTime, in microseconds since the
 	// Unix epoch, and 0 for another StartAt.
-	StartAtMicros int64
+	StartAtMicros ids.EpochMicros
 	DeliveryPolicy
 	TenantDeliveryLimits
 	// Paused is true while PAUSE CONSUMER holds the deliveries of the
@@ -84,7 +85,7 @@ type Consumer struct {
 	// microseconds since the Unix epoch, and 0 when the Consumer is not
 	// paused.
 	Paused         bool
-	PausedAtMicros int64
+	PausedAtMicros ids.EpochMicros
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
@@ -175,7 +176,7 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		StreamId:               uint64(c.Stream),
 		StreamSchema:           c.StreamSchema,
 		StreamName:             c.StreamName,
-		StartAtMicros:          c.StartAtMicros,
+		StartAtMicros:          int64(c.StartAtMicros),
 		MaxInflightPerTenant:   orZero(c.MaxInflightPerTenant),
 		MaxInflight:            orZero(c.MaxInflight),
 		AckWaitMicros:          int64(c.AckWait),
@@ -188,7 +189,7 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		HasDeadLetterMaxSize:   c.DeadLetterMaxSize.IsSome(),
 		DeadLetterMaxSizeBytes: orZero(c.DeadLetterMaxSize),
 		Paused:                 c.Paused,
-		PausedAtMicros:         c.PausedAtMicros,
+		PausedAtMicros:         int64(c.PausedAtMicros),
 
 		HasDeadLetterMaxSizePerTenant:   c.DeadLetterMaxSizePerTenant.IsSome(),
 		DeadLetterMaxSizePerTenantBytes: orZero(c.DeadLetterMaxSizePerTenant),
@@ -222,11 +223,11 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error
 		Stream:               ObjectID(msg.GetStreamId()),
 		StreamSchema:         msg.GetStreamSchema(),
 		StreamName:           msg.GetStreamName(),
-		StartAtMicros:        msg.GetStartAtMicros(),
+		StartAtMicros:        ids.EpochMicros(msg.GetStartAtMicros()),
 		DeliveryPolicy:       policy,
 		TenantDeliveryLimits: limits,
 		Paused:               msg.GetPaused(),
-		PausedAtMicros:       msg.GetPausedAtMicros(),
+		PausedAtMicros:       ids.EpochMicros(msg.GetPausedAtMicros()),
 	}
 	switch msg.GetStartAtKind() {
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST:

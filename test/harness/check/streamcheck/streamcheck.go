@@ -130,7 +130,7 @@ func SameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 		want.OnFull = catalog.OnFullDropOldest
 	}
 	if spec.MaxAge > 0 {
-		want.HasMaxAge, want.MaxAgeMicros = true, spec.MaxAge.Microseconds()
+		want.HasMaxAge, want.MaxAgeMicros = true, ids.DurationMicrosOf(spec.MaxAge)
 	}
 	if spec.MaxSize > 0 {
 		want.HasMaxSize, want.MaxSizeBytes = true, spec.MaxSize

@@ -76,14 +76,14 @@ func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, Table, BitmapPredicate, []A
 			t.Fatal(err)
 		}
 	}
-	where := EqPred{IndexID: uint32(grpIdx), Value: types.Int64Value(1)}
+	where := EqPred{IndexID: grpIdx, Value: types.Int64Value(1)}
 	lazy := []AdaptiveLinkPred{{Link: BitmapLinkExpr{
 		Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
 			Origin: items,
 			Target: targets,
 			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
 		}},
-		Target: BitmapTargetPred{Expr: EqPred{IndexID: uint32(flagIdx), Value: types.Int64Value(1)}},
+		Target: BitmapTargetPred{Expr: EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}},
 	}}}
 	return tx, items, where, lazy, catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(uq)}
 }

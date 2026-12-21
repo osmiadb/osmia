@@ -80,7 +80,7 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 		}
 		if paused {
-			d.Paused, d.PausedAtMicros = true, start.Add(10*time.Minute).UnixMicro()
+			d.Paused, d.PausedAtMicros = true, ids.EpochMicrosOf(start.Add(10*time.Minute))
 		}
 		s.object(t, catalog.PublicID, name, d)
 	}

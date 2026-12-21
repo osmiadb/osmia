@@ -115,7 +115,7 @@ func (b binder) insertValues(values [][]syntax.Expr, w writeRow, targets []int) 
 // has a tenant, and returns targets and false otherwise.
 func (b binder) fillTenant(w writeRow, targets []int) ([]int, bool) {
 	spec, has := w.def.columns().TenantSpec()
-	if !b.scope.HasTenant || !has {
+	if !b.scope.TenantType.IsSome() || !has {
 		return targets, false
 	}
 	pos, _ := w.def.columns().ColumnIndex(spec.Column)

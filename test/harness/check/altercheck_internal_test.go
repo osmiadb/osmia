@@ -473,7 +473,7 @@ func eventsCases() []eventsCase {
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.OnFull = catalog.OnFullReject }}},
 		{name: "max_age and no max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_age = '720 hours', max_size = NULL)"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
-				d.Stream.HasMaxAge, d.Stream.MaxAgeMicros = true, (720 * time.Hour).Microseconds()
+				d.Stream.HasMaxAge, d.Stream.MaxAgeMicros = true, ids.DurationMicrosOf(720*time.Hour)
 				d.Stream.HasMaxSize, d.Stream.MaxSizeBytes = false, 0
 			},
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.HasMaxAge = false }}},

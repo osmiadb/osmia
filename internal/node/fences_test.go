@@ -62,7 +62,7 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 	if err != nil || !fenced || fence.TokenDigest != token.Sum() {
 		t.Fatalf("LookupTenantFence = %+v, %t, %v, want the fence of the token", fence, fenced, err)
 	}
-	shard := shardmap.Default().ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
+	shard := shardmap.Default().ShardForTenant(tn.TypeID(), id)
 	counts := map[ids.ShardID]int{}
 	for _, c := range n.FencedTenantCount() {
 		counts[c.ShardID] = c.Count

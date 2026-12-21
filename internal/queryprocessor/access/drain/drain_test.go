@@ -82,14 +82,14 @@ func putDesc(r *memReader, c memCatalog, d catalog.Descriptor) {
 
 func mustTenant(t *testing.T, typeID ids.TenantTypeID, name string) (tenant.Key, keyspace.Tenant) {
 	t.Helper()
-	tn, err := tenant.Parse(uint64(typeID), name, "the tenant")
+	tn, err := tenant.Parse(typeID, name, "the tenant")
 	if err != nil {
 		t.Fatal(err)
 	}
 	return tn, txn.KeyTenant(tn)
 }
 
-func streamWithConsumer(r *memReader, c memCatalog, streamID, consumerID catalog.ObjectID, startAt catalog.ConsumerStartAt, startMicros int64) {
+func streamWithConsumer(r *memReader, c memCatalog, streamID, consumerID catalog.ObjectID, startAt catalog.ConsumerStartAt, startMicros ids.EpochMicros) {
 	s := catalog.NewStream(streamID)
 	s.Schema.TenantType = testTenantTypeID
 	putDesc(r, c, s)
@@ -251,7 +251,7 @@ func TestCheckPromotesDueScheduledEvents(t *testing.T) {
 	// Consumer with StartTime after the due event does not take it.
 	rStart := newMemReader(now)
 	cStart := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime, int64(nowMicros+10))
+	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime, nowMicros+10)
 	rStart.kv[string(dueKey)] = nil
 	putStreamStats(t, rStart, 10, kt, streamkey.StreamTenantStats{ScheduledCount: 1, NextScheduledAt: nowMicros})
 	if err := Check(rStart, cStart, nil, tn); err != nil {

@@ -71,7 +71,7 @@ type bitmapCover struct {
 // the positions cols. given holds the IDs of the indexes whose encoded values
 // the scan has for each row. It returns nil when cols is nil, the scan of
 // every column, or when no key of the scan holds a column of cols.
-func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where BitmapPredicate, given []uint32) (*bitmapCover, error) {
+func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where BitmapPredicate, given []ids.IndexID) (*bitmapCover, error) {
 	if cols == nil {
 		return nil, nil
 	}
@@ -193,9 +193,9 @@ func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where BitmapPredi
 }
 
 // specByID returns the index of specs with the ID id.
-func specByID(specs []bitmapIndexSpec, id uint32) (bitmapIndexSpec, bool) {
+func specByID(specs []bitmapIndexSpec, id ids.IndexID) (bitmapIndexSpec, bool) {
 	for _, s := range specs {
-		if s.id == ids.IndexID(id) {
+		if s.id == id {
 			return s, true
 		}
 	}
@@ -215,7 +215,7 @@ func scalarSpecOn(specs []bitmapIndexSpec, pos int) (bitmapIndexSpec, bool) {
 
 // givenSpec returns the place in given of the index on the column at pos,
 // and the index, when given has it.
-func givenSpec(specs []bitmapIndexSpec, given []uint32, pos int) (int, bitmapIndexSpec, bool) {
+func givenSpec(specs []bitmapIndexSpec, given []ids.IndexID, pos int) (int, bitmapIndexSpec, bool) {
 	for i, id := range given {
 		if s, ok := specByID(specs, id); ok && s.colPos == pos && !s.isArray {
 			return i, s, true

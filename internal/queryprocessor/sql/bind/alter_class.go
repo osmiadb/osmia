@@ -46,7 +46,7 @@ func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
 		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
 		return immediate, true
 	}
-	panic(fmt.Sprintf("bind: unknown alter action %d", s.Action))
+	panic(fmt.Sprintf("bind: unknown alter action %d", s.Action)) // unreachable: exhaustive switch covers all syntax.AlterAction values
 }
 
 // checkAlterClass checks the action of s, of the class class, against

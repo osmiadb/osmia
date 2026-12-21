@@ -54,7 +54,7 @@ func (w *walker) visit(n Node) bool {
 		w.stopped = true
 		return false
 	}
-	panic("syntax: invalid WalkAction")
+	panic("syntax: invalid WalkAction") // caller precondition: fn must return WalkContinue, WalkSkip, or WalkStop
 }
 
 func (w *walker) stmt(s Statement) {
@@ -303,7 +303,7 @@ func (w *walker) stmt(s Statement) {
 			w.visit(n)
 		}
 	default:
-		panic(fmt.Sprintf("syntax: Walk: unexpected statement type %T", s))
+		panic(fmt.Sprintf("syntax: Walk: unexpected statement type %T", s)) // unreachable: Statement is sealed to the cases above
 	}
 }
 
@@ -393,7 +393,7 @@ func (w *walker) tableRef(ref TableRef) {
 			w.typ(col.Type)
 		}
 	default:
-		panic(fmt.Sprintf("syntax: Walk: unexpected table ref type %T", ref))
+		panic(fmt.Sprintf("syntax: Walk: unexpected table ref type %T", ref)) // unreachable: TableRef is sealed to TableName and TableFunc
 	}
 }
 
@@ -597,7 +597,7 @@ func (w *walker) expr(e Expr) {
 		w.exprs(n.Keys)
 		w.exprs(n.Values)
 	default:
-		panic(fmt.Sprintf("syntax: Walk: unexpected expression type %T", e))
+		panic(fmt.Sprintf("syntax: Walk: unexpected expression type %T", e)) // unreachable: Expr is sealed to the cases above
 	}
 }
 

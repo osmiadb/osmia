@@ -171,12 +171,22 @@ func TestDecodeDescriptorRefusesAValueThatIsNoDefinitionThatABuildCanUse(t *test
 			// The ID is in the key, not in the value.
 			continue
 		}
-		values[c.name] = mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tableMessage(tbl)}})
+		tm, err := tableMessage(tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values[c.name] = mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tm}})
 	}
-	unknownType := tableMessage(accounts(t, 5))
+	unknownType, err := tableMessage(accounts(t, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
 	unknownType.Columns[1].Type.Kind = 99
 	values["a type that this build does not know"] = mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: unknownType}})
-	noPrimaryKey := tableMessage(accounts(t, 5))
+	noPrimaryKey, err := tableMessage(accounts(t, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
 	noPrimaryKey.PrimaryKey = nil
 	values["no primary key"] = mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: noPrimaryKey}})
 	for name, value := range values {
@@ -372,7 +382,11 @@ func TestTheCatalogRefusesTheFieldIDsThatBreakTheRules(t *testing.T) {
 		if _, err := EncodeDescriptor(bad); err == nil {
 			t.Errorf("%s: EncodeDescriptor has no error", name)
 		}
-		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tableMessage(bad)}})
+		tm, err := tableMessage(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tm}})
 		if _, err := DecodeDescriptor(5, value); err == nil {
 			t.Errorf("%s: DecodeDescriptor has no error", name)
 		}
@@ -407,7 +421,10 @@ func TestDecodeDescriptorRefusesATypeThatIsNoTypeOfTheDB(t *testing.T) {
 		"DECIMAL(5, 6)":                           {Kind: internalv1.TypeKind_TYPE_KIND_DECIMAL, Precision: 5, Scale: 6},
 		"a kind that this build lacks":            kind(99),
 	} {
-		msg := tableMessage(accounts(t, 5))
+		msg, err := tableMessage(accounts(t, 5))
+		if err != nil {
+			t.Fatal(err)
+		}
 		msg.Columns[1].Type = typ
 		msg.Columns[1].MaxFieldId = 1
 		got, err := DecodeDescriptor(5, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: msg}}))

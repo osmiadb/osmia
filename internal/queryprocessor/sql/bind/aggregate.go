@@ -385,7 +385,7 @@ func (s *exactSum) add(v types.Value, _ *Env) error {
 	case types.Bool, types.Float64, types.String, types.Bytes, types.UUID,
 		types.Timestamp, types.Date, types.Interval, types.JSON,
 		types.Array, types.Struct, types.Map, types.Nominal:
-		panic(fmt.Sprintf("bind: non-decimal sum value kind %s", v.Kind()))
+		panic(fmt.Sprintf("bind: non-decimal sum value kind %s", v.Kind())) // unreachable: exactKernel is registered only for INT64, UINT64, and DECIMAL
 	}
 	s.sum.Add(d)
 	s.n++

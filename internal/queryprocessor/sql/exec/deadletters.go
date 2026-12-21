@@ -215,7 +215,7 @@ var (
 func noHeaders() types.Value {
 	v, err := types.MapValue(nil, nil)
 	if err != nil {
-		panic("exec: an empty Map is not a value: " + err.Error())
+		panic("exec: an empty Map is not a value: " + err.Error()) // unreachable: empty map construction at init never fails
 	}
 	return v
 }

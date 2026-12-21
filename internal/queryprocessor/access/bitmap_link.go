@@ -1525,6 +1525,7 @@ func (hopTargetSkip) hopChainTarget()  {}
 type matchedHopTarget interface {
 	hopChainTarget
 	matchedHopTarget()
+	hopRank() int
 	predOf() AdaptiveLinkPred
 	targetCard() uint64
 	release()
@@ -1533,19 +1534,8 @@ type matchedHopTarget interface {
 	newProbe(scope *account.Statement) (*lazyLinkProbe, error)
 }
 
-func hopTargetRank(t matchedHopTarget) int {
-	switch t.(type) {
-	case *uniqueHopTarget:
-		return 0
-	case *bitmapHopTarget:
-		return 1
-	default:
-		panic(fmt.Sprintf("unexpected matched hop target %T", t))
-	}
-}
-
 func compareHopSelectivity(a, b matchedHopTarget) int {
-	if ra, rb := hopTargetRank(a), hopTargetRank(b); ra != rb {
+	if ra, rb := a.hopRank(), b.hopRank(); ra != rb {
 		return cmp.Compare(ra, rb)
 	}
 	return cmp.Compare(a.targetCard(), b.targetCard())
@@ -1558,6 +1548,7 @@ type uniqueHopTarget struct {
 
 func (uniqueHopTarget) hopChainTarget()             {}
 func (uniqueHopTarget) matchedHopTarget()           {}
+func (*uniqueHopTarget) hopRank() int               { return 0 }
 func (u *uniqueHopTarget) predOf() AdaptiveLinkPred { return u.pred }
 func (u *uniqueHopTarget) targetCard() uint64       { return uint64(len(u.pks)) }
 func (*uniqueHopTarget) release()                   {}
@@ -1581,6 +1572,7 @@ type bitmapHopTarget struct {
 
 func (bitmapHopTarget) hopChainTarget()             {}
 func (bitmapHopTarget) matchedHopTarget()           {}
+func (*bitmapHopTarget) hopRank() int               { return 1 }
 func (b *bitmapHopTarget) predOf() AdaptiveLinkPred { return b.pred }
 
 func (b *bitmapHopTarget) targetCard() uint64 {

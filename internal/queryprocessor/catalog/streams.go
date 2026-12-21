@@ -149,7 +149,11 @@ func (s *Stream) validate() error {
 }
 
 // streamMessage returns the message of the definition s, which is valid.
-func streamMessage(s *Stream) *internalv1.StreamDescriptor {
+func streamMessage(s *Stream) (*internalv1.StreamDescriptor, error) {
+	schema, err := eventSchemaMessage(s.Schema)
+	if err != nil {
+		return nil, err
+	}
 	msg := &internalv1.StreamDescriptor{
 		HasMaxAge:             s.HasMaxAge,
 		MaxAgeMicros:          s.MaxAgeMicros,
@@ -159,12 +163,12 @@ func streamMessage(s *Stream) *internalv1.StreamDescriptor {
 		MaxSizePerTenantBytes: s.MaxSizePerTenantBytes,
 		OnFull:                internalv1.StreamOnFull_STREAM_ON_FULL_REJECT,
 		Consumers:             attachedMessages(s.Consumers),
-		Schema:                eventSchemaMessage(s.Schema),
+		Schema:                schema,
 	}
 	if s.OnFull == OnFullDropOldest {
 		msg.OnFull = internalv1.StreamOnFull_STREAM_ON_FULL_DROP_OLDEST
 	}
-	return msg
+	return msg, nil
 }
 
 // stream returns the definition of the Stream id in msg. An on_full that
@@ -357,9 +361,13 @@ func (e *EventSchema) validateLinks(owner string) error {
 }
 
 // eventSchemaMessage returns the message of e.
-func eventSchemaMessage(e EventSchema) *internalv1.EventSchemaDescriptor {
+func eventSchemaMessage(e EventSchema) (*internalv1.EventSchemaDescriptor, error) {
+	cols, err := columnMessages(e.Columns)
+	if err != nil {
+		return nil, err
+	}
 	return &internalv1.EventSchemaDescriptor{
-		Columns:         columnMessages(e.Columns),
+		Columns:         cols,
 		MaxColumnId:     uint32(e.MaxColumnID),
 		MaxConstraintId: uint32(e.MaxConstraintID),
 		MaxLinkId:       uint32(e.MaxLinkID),
@@ -367,7 +375,7 @@ func eventSchemaMessage(e EventSchema) *internalv1.EventSchemaDescriptor {
 		TenantTypeId:    uint64(e.TenantType),
 		Checks:          checkMessages(e.Checks),
 		Links:           linkMessages(e.Links),
-	}
+	}, nil
 }
 
 // eventSchema returns the definition of the events in msg, of the object

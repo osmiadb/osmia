@@ -914,7 +914,7 @@ func roundFloat(x float64, s int, halfEven bool) float64 {
 	}
 	r, err := strconv.ParseFloat("0."+string(digits)+"e"+strconv.Itoa(point), 64)
 	if err != nil {
-		panic("bind: the rounded digits of a FLOAT64 are no number: " + err.Error())
+		panic("bind: the rounded digits of a FLOAT64 are no number: " + err.Error()) // unreachable: finite x with s >= 0 carries at most point <= 17
 	}
 	return math.Copysign(r, x)
 }

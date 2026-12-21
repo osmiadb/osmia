@@ -146,7 +146,7 @@ func parse(sql string, canonical bool) (parsed *Parsed, err *Error) {
 		if p.peek().kind == tSemicolon {
 			p.advance()
 			if p.peek().kind != tEOF {
-				panic(&Error{reason: reasons.InvalidRequest, offset: p.peek().pos, message: dberr.Sprintf("the text has more than one statement; send each statement in its own step")})
+				panic(&Error{reason: reasons.InvalidRequest, offset: p.peek().pos, message: dberr.Sprintf("the text has more than one statement; send each statement in its own step")}) // caught by confine in parse
 			}
 		}
 		if p.peek().kind != tEOF {
@@ -173,7 +173,7 @@ func confine(parse func()) (err *Error) {
 		if r := recover(); r != nil {
 			e, ok := r.(*Error)
 			if !ok {
-				panic(r)
+				panic(r) // re-panics non-*Error defects so confine never swallows bugs
 			}
 			err = e
 		}
@@ -258,7 +258,7 @@ func fail(at int, msg dberr.ConstMsg) {
 
 // failMsg stops the parse with a syntax error message at the offset at.
 func failMsg(at int, msg dberr.Msg) {
-	panic(&Error{reason: reasons.SqlSyntax, offset: at, message: msg})
+	panic(&Error{reason: reasons.SqlSyntax, offset: at, message: msg}) // caught by confine at every parser entry point
 }
 
 // parser parses one statement.
@@ -413,7 +413,7 @@ func (p *parser) enter() {
 // statement, exceeds MaxDepth.
 func (p *parser) nests(levels int) {
 	if levels > MaxDepth {
-		panic(&Error{
+		panic(&Error{ // caught by confine at every parser entry point
 			reason:  reasons.InvalidValue,
 			offset:  -1,
 			message: dberr.Sprintf("the statement nests more than the limit of %d levels", MaxDepth),

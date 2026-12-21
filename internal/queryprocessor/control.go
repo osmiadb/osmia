@@ -196,17 +196,13 @@ func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, par
 // evaluates its tenant ID with the named parameters params.
 func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params ParamMap) (OutboxDrop, error) {
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return q.Get(nil, key) })
-	bound, err := bind.Bind(parsed, bind.Catalog{Uses: q.Catalog(), Reads: reads, Snapshot: q.SnapshotCatalog()}, bind.Request{})
+	st, paramTable, err := bind.BindDropOutbox(parsed, bind.Catalog{Uses: q.Catalog(), Reads: reads, Snapshot: q.SnapshotCatalog()})
 	if err != nil {
 		return OutboxDrop{}, err
 	}
-	values, err := namedParams(params, bound.Params)
+	values, err := namedParams(params, paramTable)
 	if err != nil {
 		return OutboxDrop{}, err
-	}
-	st, ok := bound.Statement.(*bind.DropOutbox)
-	if !ok {
-		return OutboxDrop{}, fmt.Errorf("DROP OUTBOX bound to a %T", bound.Statement)
 	}
 	d := OutboxDrop{To: st.To}
 	if st.Target != nil {
@@ -223,7 +219,7 @@ func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params P
 	if v.IsNull() {
 		return OutboxDrop{}, dberr.New(reasons.InvalidValue, "the tenant of DROP OUTBOX is NULL; give the ID of a tenant")
 	}
-	k, err := tenant.Of(st.TenantType, v, "the tenant of DROP OUTBOX")
+	k, err := tenant.Of(uint64(st.TenantType), v, "the tenant of DROP OUTBOX")
 	if err != nil {
 		return OutboxDrop{}, err
 	}

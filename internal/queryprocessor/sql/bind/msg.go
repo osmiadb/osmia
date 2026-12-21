@@ -15,7 +15,7 @@ import (
 var publicNameIdent = sync.OnceValue(func() dberr.Ident {
 	vn, err := types.ParseName("schema", catalog.PublicName)
 	if err != nil {
-		panic(fmt.Sprintf("bind: invalid public namespace name: %v", err))
+		panic(fmt.Sprintf("bind: invalid public namespace name: %v", err)) // unreachable: catalog.PublicName is a valid constant name
 	}
 	return dberr.IdentOf(vn)
 })
@@ -30,7 +30,7 @@ func schemaIdent(s *syntax.Ident) dberr.Ident {
 func nameIdent(objectType dberr.ConstMsg, name string) dberr.Ident {
 	vn, err := types.ParseName(objectType, name)
 	if err != nil {
-		panic(fmt.Sprintf("bind: invalid %s name: %v", objectType, err))
+		panic(fmt.Sprintf("bind: invalid %s name: %v", objectType, err)) // unreachable: callers pass only catalog-validated or constant names
 	}
 	return dberr.IdentOf(vn)
 }
@@ -66,7 +66,7 @@ func objectKindWord(k catalog.ObjectKind) dberr.Msg {
 	case catalog.KindSchedule:
 		return dberr.Sprintf("schedule")
 	}
-	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k))
+	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k)) // unreachable: exhaustive switch covers all catalog.ObjectKind values
 }
 
 func objectKindUpper(k catalog.ObjectKind) dberr.Msg {
@@ -86,7 +86,7 @@ func objectKindUpper(k catalog.ObjectKind) dberr.Msg {
 	case catalog.KindSchedule:
 		return dberr.Sprintf("SCHEDULE")
 	}
-	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k))
+	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k)) // unreachable: exhaustive switch covers all catalog.ObjectKind values
 }
 
 type bindObjectType uint8
@@ -122,7 +122,7 @@ func bindObjectTypeOfKind(k catalog.ObjectKind) bindObjectType {
 	case catalog.KindSchedule:
 		return objSchedule
 	}
-	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k))
+	panic(fmt.Sprintf("bind: unknown catalog.ObjectKind %d", k)) // unreachable: exhaustive switch covers all catalog.ObjectKind values
 }
 
 func (t bindObjectType) field() dberr.FieldValue {
@@ -150,7 +150,7 @@ func (t bindObjectType) field() dberr.FieldValue {
 	case objSchedule:
 		return dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchedule)
 	}
-	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t))
+	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t)) // unreachable: exhaustive switch covers all bindObjectType values
 }
 
 func (t bindObjectType) word() dberr.Msg {
@@ -178,7 +178,7 @@ func (t bindObjectType) word() dberr.Msg {
 	case objSchedule:
 		return dberr.Sprintf("schedule")
 	}
-	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t))
+	panic(fmt.Sprintf("bind: unknown bindObjectType %d", t)) // unreachable: exhaustive switch covers all bindObjectType values
 }
 
 func alterActionMsg(a syntax.AlterAction) dberr.Msg {
@@ -230,7 +230,7 @@ func alterActionMsg(a syntax.AlterAction) dberr.Msg {
 	case syntax.AlterDropLink:
 		return dberr.Sprintf("DROP LINK")
 	}
-	panic(fmt.Sprintf("bind: unknown syntax.AlterAction %d", a))
+	panic(fmt.Sprintf("bind: unknown syntax.AlterAction %d", a)) // unreachable: exhaustive switch covers all syntax.AlterAction values
 }
 
 func arithOpMsg(op syntax.BinaryOp) dberr.Msg {
@@ -248,9 +248,9 @@ func arithOpMsg(op syntax.BinaryOp) dberr.Msg {
 	case syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
 		syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText,
 		syntax.OpIndex, syntax.OpField, syntax.OpProject:
-		panic(fmt.Sprintf("bind: non-arithmetic syntax.BinaryOp %d", op))
+		panic(fmt.Sprintf("bind: non-arithmetic syntax.BinaryOp %d", op)) // unreachable: callers pass only OpAdd, OpSub, OpMul, OpDiv, or OpMod
 	}
-	panic(fmt.Sprintf("bind: unknown syntax.BinaryOp %d", op))
+	panic(fmt.Sprintf("bind: unknown syntax.BinaryOp %d", op)) // unreachable: exhaustive switch covers all syntax.BinaryOp values
 }
 
 func joinIdents(parts []*syntax.Ident) dberr.Ident {

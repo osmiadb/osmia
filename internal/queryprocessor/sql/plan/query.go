@@ -207,7 +207,7 @@ type pagedRootArgs struct {
 }
 
 func badPagedNode(_ pagedRootArgs, n Node) struct{} {
-	panic(fmt.Sprintf("plan: unexpected paginated scan node %T", n))
+	panic(fmt.Sprintf("plan: unexpected paginated scan node %T", n)) // unreachable: bindPaginatedSelect allows only base tables and event sources
 }
 
 var pagedRootHandlers = NodeHandlers[pagedRootArgs, struct{}]{

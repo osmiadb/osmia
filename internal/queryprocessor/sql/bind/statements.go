@@ -2,6 +2,7 @@ package bind
 
 import (
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -79,7 +80,7 @@ func init() {
 		ResumeSchedule:         unbuilt,
 		PauseOutbox:            unbuilt,
 		ResumeOutbox:           unbuilt,
-		DropOutbox:             typed(binder.bindDropOutbox),
+		DropOutbox:             controlOnly,
 		KillQuery:              unbuilt,
 		AlterCluster:           unbuilt,
 		Begin:                  unbuilt,
@@ -99,4 +100,10 @@ func typed[S syntax.Statement](f func(b binder, s S) (Statement, error)) bindFun
 // that this server does not run.
 func unbuilt(_ binder, s syntax.Statement) (Statement, error) {
 	return nil, notBuilt(dberr.Sprintf("this server does not run %s", dberr.IdentOf(s.Kind())))
+}
+
+// controlOnly fails with INVALID_REQUEST for operational control statements
+// bound outside Bind (for example, DROP OUTBOX via BindDropOutbox).
+func controlOnly(_ binder, s syntax.Statement) (Statement, error) {
+	return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s is a statement of the class %s; send it with Control", dberr.IdentOf(s.Kind()), dberr.IdentOf(s.Kind().Class())))
 }

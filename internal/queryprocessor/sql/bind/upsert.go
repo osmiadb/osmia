@@ -141,7 +141,7 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 var excludedIdent = sync.OnceValue(func() *syntax.Ident {
 	obj, err := syntax.ParseObjectName(excluded)
 	if err != nil {
-		panic(err)
+		panic(err) // unreachable: excluded is a valid constant identifier
 	}
 	return obj.Name
 })

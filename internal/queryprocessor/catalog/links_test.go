@@ -82,7 +82,11 @@ func TestTheCatalogRefusesLinksThatBreakTheRules(t *testing.T) {
 		if _, err := EncodeDescriptor(tbl); err == nil {
 			t.Errorf("EncodeDescriptor of %s: no error", c.name)
 		}
-		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tableMessage(tbl)}})
+		tm, err := tableMessage(tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tm}})
 		if _, err := DecodeDescriptor(9, value); err == nil {
 			t.Errorf("DecodeDescriptor of %s: no error", c.name)
 		}
@@ -226,7 +230,10 @@ func TestTheIncomingLinksOfATableKeepTheKindsOfTheirChildren(t *testing.T) {
 // the encoding are of a table.
 func TestALinkAndAUserWithNoKindAreOfATable(t *testing.T) {
 	tbl := accounts(t, 9)
-	msg := tableMessage(tbl)
+	msg, err := tableMessage(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
 	msg.IncomingTableLinks = []*internalv1.IncomingTableLink{{TableId: 20, LinkId: 1, TableName: "public.orders", LinkName: "a"}}
 	got, err := DecodeDescriptor(9, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: msg}}))
 	if err != nil {
@@ -235,7 +242,11 @@ func TestALinkAndAUserWithNoKindAreOfATable(t *testing.T) {
 	if l := got.(*Table).IncomingTableLinks[0]; l.ChildKind != KindTable || l.Enforced {
 		t.Errorf("the incoming link %+v, want a default link of a table", l)
 	}
-	nt := &internalv1.TypeDescriptor{BaseType: typeMessage(int64Type), Users: []*internalv1.TypeUser{{TableId: 20, ColumnId: 1, TableName: "public.orders"}}}
+	baseMsg, err := typeMessage(int64Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nt := &internalv1.TypeDescriptor{BaseType: baseMsg, Users: []*internalv1.TypeUser{{TableId: 20, ColumnId: 1, TableName: "public.orders"}}}
 	gotType, err := DecodeDescriptor(7, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_NominalType{NominalType: nt}}))
 	if err != nil {
 		t.Fatal(err)

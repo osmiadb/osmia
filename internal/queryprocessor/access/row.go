@@ -895,7 +895,7 @@ func appendPayload(dst []byte, t types.Type, v types.Value) []byte {
 		}
 		return dst
 	}
-	panic(fmt.Sprintf("access: a payload of the type %s", t))
+	panic(fmt.Sprintf("access: a payload of the type %s", t)) // unreachable: validated column types have a known Kind
 }
 
 // appendSizedPayload appends the unsigned varint of the size of the payload

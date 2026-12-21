@@ -1,8 +1,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -27,9 +25,44 @@ type FromItem struct {
 // *WithRef.
 type Source interface {
 	source()
+	accept(v sourceVisitor)
 }
 
 func (*Table) source() {}
+
+type sourceVisitor interface {
+	table(*Table)
+	stream(*Stream)
+	scheduledEvents(*ScheduledEvents)
+	deadLetters(*DeadLetters)
+	unsettledEvents(*UnsettledEvents)
+	systemView(*SystemView)
+	unnest(*Unnest)
+	withRef(*WithRef)
+}
+
+type sourceMatcher[R any] struct {
+	h   SourceHandlers[R]
+	out R
+}
+
+func (m *sourceMatcher[R]) table(s *Table)                     { m.out = m.h.Table(s) }
+func (m *sourceMatcher[R]) stream(s *Stream)                   { m.out = m.h.Stream(s) }
+func (m *sourceMatcher[R]) scheduledEvents(s *ScheduledEvents) { m.out = m.h.ScheduledEvents(s) }
+func (m *sourceMatcher[R]) deadLetters(s *DeadLetters)         { m.out = m.h.DeadLetters(s) }
+func (m *sourceMatcher[R]) unsettledEvents(s *UnsettledEvents) { m.out = m.h.UnsettledEvents(s) }
+func (m *sourceMatcher[R]) systemView(s *SystemView)           { m.out = m.h.SystemView(s) }
+func (m *sourceMatcher[R]) unnest(s *Unnest)                   { m.out = m.h.Unnest(s) }
+func (m *sourceMatcher[R]) withRef(s *WithRef)                 { m.out = m.h.WithRef(s) }
+
+func (s *Table) accept(v sourceVisitor)           { v.table(s) }
+func (s *Stream) accept(v sourceVisitor)          { v.stream(s) }
+func (s *ScheduledEvents) accept(v sourceVisitor) { v.scheduledEvents(s) }
+func (s *DeadLetters) accept(v sourceVisitor)     { v.deadLetters(s) }
+func (s *UnsettledEvents) accept(v sourceVisitor) { v.unsettledEvents(s) }
+func (s *SystemView) accept(v sourceVisitor)      { v.systemView(s) }
+func (s *Unnest) accept(v sourceVisitor)          { v.unnest(s) }
+func (s *WithRef) accept(v sourceVisitor)         { v.withRef(s) }
 
 // SourceHandlers holds one handler for each Source implementation.
 //
@@ -47,25 +80,9 @@ type SourceHandlers[R any] struct {
 
 // MatchSource runs the handler in h matching src.
 func MatchSource[R any](src Source, h SourceHandlers[R]) R {
-	switch s := src.(type) {
-	case *Table:
-		return h.Table(s)
-	case *Stream:
-		return h.Stream(s)
-	case *ScheduledEvents:
-		return h.ScheduledEvents(s)
-	case *DeadLetters:
-		return h.DeadLetters(s)
-	case *UnsettledEvents:
-		return h.UnsettledEvents(s)
-	case *SystemView:
-		return h.SystemView(s)
-	case *Unnest:
-		return h.Unnest(s)
-	case *WithRef:
-		return h.WithRef(s)
-	}
-	panic(fmt.Sprintf("bind: unknown Source %T", src))
+	m := &sourceMatcher[R]{h: h}
+	src.accept(m)
+	return m.out
 }
 
 // tableRelation returns the relation of the table t. alias is the name that

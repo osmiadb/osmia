@@ -387,3 +387,35 @@ func TestTheUsersOfANominalTypeKeepTheKindsOfTheirObjects(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeDescriptorRefusesUnresolvedNominalType(t *testing.T) {
+	unresolved := types.NominalOf(types.NominalTarget{ID: 99, Schema: "public", Name: "order_id"}, types.Type{})
+	arrTyp, err := types.ArrayOf(unresolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapTyp, err := types.MapOf(types.Of(types.String), unresolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	structTyp, err := types.StructOf([]types.Field{{ID: 1, Name: "id", Type: unresolved}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		typ  types.Type
+	}{
+		{"top-level", unresolved},
+		{"array element", arrTyp},
+		{"map value", mapTyp},
+		{"struct field", structTyp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := typed(t, 5, tc.typ)
+			if _, err := EncodeDescriptor(tbl); err == nil {
+				t.Fatalf("EncodeDescriptor accepted unresolved nominal type in %s", tc.name)
+			}
+		})
+	}
+}

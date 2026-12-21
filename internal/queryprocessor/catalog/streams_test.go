@@ -73,7 +73,10 @@ func TestTheCatalogRefusesAStreamThatABuildCannotUse(t *testing.T) {
 			// The ID is in the key, not in the value.
 			continue
 		}
-		msg := streamMessage(s)
+		msg, err := streamMessage(s)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if s.OnFull == 0 {
 			msg.OnFull = internalv1.StreamOnFull_STREAM_ON_FULL_UNSPECIFIED
 		}
@@ -176,7 +179,11 @@ func TestTheCatalogRefusesEventsThatABuildCannotUse(t *testing.T) {
 				t.Errorf("%s: EncodeDescriptor of the %s = %x, want an error", c.name, d.Object().Kind, value)
 			}
 		}
-		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: streamMessage(s)}})
+		sm, err := streamMessage(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: sm}})
 		if got, err := DecodeDescriptor(5, value); err == nil {
 			t.Errorf("%s: DecodeDescriptor = %+v, want an error", c.name, got)
 		}

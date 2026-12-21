@@ -95,7 +95,7 @@ func tickRow(id [16]byte, scheduledAt types.Value) []types.Value {
 var emptyMap = func() types.Value {
 	v, err := types.MapValue(nil, nil)
 	if err != nil {
-		panic("exec: the empty Map is no Map: " + err.Error())
+		panic("exec: the empty Map is no Map: " + err.Error()) // unreachable: empty map construction at init never fails
 	}
 	return v
 }()

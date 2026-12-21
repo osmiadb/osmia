@@ -106,9 +106,13 @@ func (q *Queue) validate() error {
 }
 
 // queueMessage returns the message of the definition q, which is valid.
-func queueMessage(q *Queue) *internalv1.QueueDescriptor {
+func queueMessage(q *Queue) (*internalv1.QueueDescriptor, error) {
+	schema, err := eventSchemaMessage(q.Schema)
+	if err != nil {
+		return nil, err
+	}
 	return &internalv1.QueueDescriptor{
-		Schema:                 eventSchemaMessage(q.Schema),
+		Schema:                 schema,
 		HasMaxSize:             q.HasMaxSize,
 		MaxSizeBytes:           q.MaxSizeBytes,
 		HasMaxSizePerTenant:    q.HasMaxSizePerTenant,
@@ -129,7 +133,7 @@ func queueMessage(q *Queue) *internalv1.QueueDescriptor {
 
 		HasDeadLetterMaxSizePerTenant:   q.DeadLetterMaxSizePerTenant.IsSome(),
 		DeadLetterMaxSizePerTenantBytes: orZero(q.DeadLetterMaxSizePerTenant),
-	}
+	}, nil
 }
 
 // queue returns the definition of the Queue id in msg. It fails when a

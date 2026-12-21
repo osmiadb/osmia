@@ -51,9 +51,9 @@ func TestSingleShotExitsAfterOneAttempt(t *testing.T) {
 			var builds, aborts, buildAgains int
 			ans, err := Committer{
 				Leading: func() (Leader, error) { return fl, nil },
-				Build: func(context.Context) (commitrequest.Request, bool, error) {
+				Build: func(context.Context) (commitrequest.Request, error) {
 					builds++
-					return commitrequest.Request{}, true, nil
+					return commitrequest.Request{}, nil
 				},
 				Committed: func(context.Context, commitrequest.Answer) error {
 					t.Error("Committed ran on non-committed answer")
@@ -92,9 +92,9 @@ func TestRetryLoopHonorsOutcomeAndHook(t *testing.T) {
 	var builds, hooks, aborts, buildAgains int
 	_, err := Committer{
 		Leading: func() (Leader, error) { return fl, nil },
-		Build: func(context.Context) (commitrequest.Request, bool, error) {
+		Build: func(context.Context) (commitrequest.Request, error) {
 			builds++
-			return commitrequest.Request{}, true, nil
+			return commitrequest.Request{}, nil
 		},
 		Committed: CommittedOnly,
 		Unknown:   UnknownErr,
@@ -127,7 +127,7 @@ func TestRetryLoopHonorsOutcomeAndHook(t *testing.T) {
 	var zeroAborts int
 	ans, err := Committer{
 		Leading:      func() (Leader, error) { return fl2, nil },
-		Build:        func(context.Context) (commitrequest.Request, bool, error) { return commitrequest.Request{}, true, nil },
+		Build:        func(context.Context) (commitrequest.Request, error) { return commitrequest.Request{}, nil },
 		Committed:    CommittedOnly,
 		Unknown:      UnknownErr,
 		BeforeCommit: nil,
@@ -160,14 +160,14 @@ func TestRetryLoopHonorsOutcomeAndHook(t *testing.T) {
 	}
 }
 
-func TestTicketReleaseAndUnknownAndBuildStop(t *testing.T) {
+func TestTicketReleaseAndUnknown(t *testing.T) {
 	// Non-zero ticket is released even when Committed returns an error.
 	nonzero := logentry.NewTicket(1, 7)
 	fl := &fakeLeader{answers: []commitrequest.Answer{{Kind: commitrequest.Committed, LSN: 7, Ticket: nonzero}}}
 	committedErr := errors.New("post-commit wait failed")
 	_, err := Committer{
 		Leading:      func() (Leader, error) { return fl, nil },
-		Build:        func(context.Context) (commitrequest.Request, bool, error) { return commitrequest.Request{}, true, nil },
+		Build:        func(context.Context) (commitrequest.Request, error) { return commitrequest.Request{}, nil },
 		Committed:    func(context.Context, commitrequest.Answer) error { return committedErr },
 		Unknown:      UnknownErr,
 		BeforeCommit: nil,
@@ -186,7 +186,7 @@ func TestTicketReleaseAndUnknownAndBuildStop(t *testing.T) {
 	flZero := &fakeLeader{answers: []commitrequest.Answer{{Kind: commitrequest.Committed, LSN: 0}}}
 	ans, err := Committer{
 		Leading:      func() (Leader, error) { return flZero, nil },
-		Build:        func(context.Context) (commitrequest.Request, bool, error) { return commitrequest.Request{}, true, nil },
+		Build:        func(context.Context) (commitrequest.Request, error) { return commitrequest.Request{}, nil },
 		Committed:    CommittedOnly,
 		Unknown:      UnknownErr,
 		BeforeCommit: nil,
@@ -204,7 +204,7 @@ func TestTicketReleaseAndUnknownAndBuildStop(t *testing.T) {
 	flUnk := &fakeLeader{answers: []commitrequest.Answer{{Kind: commitrequest.Unknown, Err: raw}}}
 	_, err = Committer{
 		Leading:   func() (Leader, error) { return flUnk, nil },
-		Build:     func(context.Context) (commitrequest.Request, bool, error) { return commitrequest.Request{}, true, nil },
+		Build:     func(context.Context) (commitrequest.Request, error) { return commitrequest.Request{}, nil },
 		Committed: CommittedOnly,
 		Unknown: func(got error) error {
 			if !errors.Is(got, raw) {
@@ -219,21 +219,5 @@ func TestTicketReleaseAndUnknownAndBuildStop(t *testing.T) {
 	})
 	if !errors.Is(err, wrapped) {
 		t.Errorf("Unknown result = %v, want %v", err, wrapped)
-	}
-
-	// Build returning ok=false commits nothing.
-	flSkip := &fakeLeader{}
-	ans, err = Committer{
-		Leading:      func() (Leader, error) { return flSkip, nil },
-		Build:        func(context.Context) (commitrequest.Request, bool, error) { return commitrequest.Request{}, false, nil },
-		Committed:    CommittedOnly,
-		Unknown:      UnknownErr,
-		BeforeCommit: nil,
-	}.CommitOnce(t.Context(), SingleShot{
-		OnAborted:    func(commitrequest.Answer) error { return nil },
-		OnBuildAgain: func(context.Context, commitrequest.Answer) error { return nil },
-	})
-	if err != nil || ans.Kind != 0 || flSkip.commits != 0 {
-		t.Errorf("Build ok=false = (%+v, %v), commits=%d; want zero, nil, 0", ans, err, flSkip.commits)
 	}
 }

@@ -466,7 +466,7 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 	}
 	return shardcommit.Committer{
 		Leading: func() (shardcommit.Leader, error) { return sh.leading() },
-		Build: func(context.Context) (commitrequest.Request, bool, error) {
+		Build: func(context.Context) (commitrequest.Request, error) {
 			req := commitrequest.Request{
 				Snapshot:           sh.log.CommittedLSN(),
 				StreamOps:          []commitrequest.StreamOp{op},
@@ -475,7 +475,7 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 			if tn.HasTenant() {
 				req.Tenant, req.FencePrecondition = tn, &commitrequest.FencePrecondition{}
 			}
-			return req, true, nil
+			return req, nil
 		},
 		Committed:    shardcommit.CommittedOnly,
 		Unknown:      shardcommit.UnknownErr,

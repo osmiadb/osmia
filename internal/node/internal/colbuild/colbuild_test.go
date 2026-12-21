@@ -9,9 +9,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -77,13 +79,16 @@ func TestAcquireShardSerializesTurns(t *testing.T) {
 			}
 		}()
 		r := New(Config{
-			FS:            vfs.NewMem(),
-			InMemory:      true,
-			Clock:         vc,
-			Executor:      exec,
-			Pool:          pool,
-			Cache:         columnar.NewChunkCache(0),
-			DataShards:    []Shard{{ID: "shard_1", Dir: "", Machine: nil, LockApply: nil}},
+			Clock:    vc,
+			Executor: exec,
+			Pool:     pool,
+			Cache:    columnar.NewChunkCache(0),
+			DataShards: []Shard{{
+				ID:        "shard_1",
+				Machine:   nil,
+				LockApply: nil,
+				FreeSpace: func() (opt.Val[uint64], error) { return opt.None[uint64](), nil },
+			}},
 			AllMachines:   nil,
 			Checkpoint:    func() error { return nil },
 			SetDue:        func() {},
@@ -146,19 +151,17 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 		}
 	}()
 	r := New(Config{
-		FS:       vfs.NewMem(),
-		InMemory: true,
 		Clock:    vc,
 		Executor: exec,
 		Pool:     pool,
 		Cache:    columnar.NewChunkCache(0),
 		DataShards: []Shard{{
 			ID:      "global",
-			Dir:     "",
 			Machine: sm,
 			LockApply: func() func() {
 				return func() {}
 			},
+			FreeSpace: func() (opt.Val[uint64], error) { return opt.None[uint64](), nil },
 		}},
 		AllMachines:   []*statemachine.Machine{sm},
 		Checkpoint:    func() error { return nil },
@@ -174,11 +177,41 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	r.inPass, r.busy, r.shard = true, false, 0
 	r.armed.Store(false)
 	r.due = vc.Now()
-	next, err := r.Step(context.Background())
+	next, err := r.step(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.inPass || !next.More {
 		t.Fatalf("after a pass with a due mark Step returned %+v (inPass=%v), want More=true and inPass=false", next, r.inPass)
+	}
+}
+
+func TestDiskFullUsesFreeSpace(t *testing.T) {
+	var r Runner
+	ioErr := errors.New("statfs failed")
+	for _, tc := range []struct {
+		name      string
+		freeSpace func() (opt.Val[uint64], error)
+		wantFull  bool
+		wantErr   bool
+	}{
+		{"none", func() (opt.Val[uint64], error) { return opt.None[uint64](), nil }, false, false},
+		{"below_threshold", func() (opt.Val[uint64], error) { return opt.Some[uint64](SealRoomBytes - 1), nil }, true, false},
+		{"at_threshold", func() (opt.Val[uint64], error) { return opt.Some[uint64](SealRoomBytes), nil }, false, false},
+		{"error", func() (opt.Val[uint64], error) { return opt.None[uint64](), ioErr }, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sh := Shard{ID: "shard_1", Machine: nil, LockApply: nil, FreeSpace: tc.freeSpace}
+			full, err := r.diskFull(sh)
+			if tc.wantErr {
+				if !errors.Is(err, ioErr) || !errors.Is(err, diskerr.ErrDataCorrupted) {
+					t.Fatalf("diskFull err = %v, want ErrDataCorrupted wrapping %v", err, ioErr)
+				}
+				return
+			}
+			if err != nil || full != tc.wantFull {
+				t.Fatalf("diskFull = (%v, %v), want (%v, nil)", full, err, tc.wantFull)
+			}
+		})
 	}
 }

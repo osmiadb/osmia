@@ -38,43 +38,18 @@
 //
 // # SHARED tables
 //
-// The node keeps a projection of the SHARED tables of the Global Shard
-// (refkv.go): a KV Store of its own, in RefKVDir of the data directory or in
-// memory, that holds the keys of the catalog and of the data of the SHARED
-// tables, and a root with the LSN of the last entry of the Global Shard that
-// it holds, the LSN of the last entry that changed its keys, the catalog
-// version, and the bytes of the data of the SHARED tables. When the Global
-// Shard applies an entry that changes the catalog or the data of a SHARED
-// table, including a TRUNCATE and the deletion of the ranges of a dropped
-// table or index, the node first adds the ranges of the SHARED tables that
-// the entry writes to the history of the projection, then writes those
-// changes and the root to the projection in one batch and publishes it, and
-// then applies the entry to the State Machine. So a wait for the State
-// Machine of the Global Shard at an LSN ends with the projection at that
-// LSN too. An entry that changes neither only moves the LSN of the
-// projection, in memory. Each entry must follow
-// the last one that the projection holds, so the projection never misses
-// one. The history keeps the writes of the SHARED tables, up to 128 MiB,
-// with the LSN of the projection when the node opened or installed a
-// snapshot as its floor. An install sets that floor before the projection
-// publishes the installed state.
+// The node maintains the Global Shard's catalog and SHARED-table projection
+// through internal/node/internal/refkv (stored in RefKVDir on disk or in
+// memory). On each Global Shard apply, the node projects the entry through
+// Store.ApplyEntry before applying it to the State Machine. On each Global
+// Shard checkpoint, the node flushes the projection. On each Global Shard
+// snapshot install, the node rebuilds the projection and resets the history
+// floor.
 //
-// The checkpoint of the Global Shard writes the root at the LSN of the
-// checkpoint, and makes the projection durable. A node that opens on a
-// projection whose root is at another state than the State Machine of the
-// Global Shard builds the projection again from that state, and so does the
-// install of a snapshot of the Global Shard.
-//
-// A Tenant Shard reads the SHARED tables from the projection. A commit of a
-// Tenant Shard that read SHARED tables holds a ticket of its tenant in the
-// Adjudicator of the shard, catches the projection up with the Global
-// Shard, checks its reads against the history, and only then takes the
-// token of serial; it gives the ticket back once the shard applied its
-// entry. Each snapshot of a tenant waits for the tickets of the tenant
-// first. The Adjudicator of the Global Shard keeps the limit of the bytes of
-// the data of the SHARED tables (Options.MaxSharedDataBytes, 1 GiB by
-// default) on the bytes of the projection and the changes of the entries
-// that it appended after them.
+// Tenant Shards read SHARED tables from the projection and commit through
+// Source.CommitShared; tenant snapshots wait for the tenant's ref tickets
+// first. The Global Shard Adjudicator enforces Options.MaxSharedDataBytes
+// (1 GiB by default) using the projection bytes plus appended entries.
 //
 // # Leadership
 //
@@ -217,6 +192,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
@@ -732,18 +708,28 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			WaitCatalogApplied: func(ctx context.Context) error { return n.waitShardCatalogApplied(ctx, sh) },
 			WaitAppliedLSN:     func(ctx context.Context, target logentry.LSN) error { return n.waitShardAppliedLSN(ctx, sh, target) },
 		}
-		dir := ""
+		freeSpace := func() (opt.Val[uint64], error) { return opt.None[uint64](), nil }
 		if !o.InMemory {
-			dir = ShardDir(o.Dir, sh.id)
+			fsys, dir := o.FS, ShardDir(o.Dir, sh.id)
+			freeSpace = func() (opt.Val[uint64], error) {
+				space, err := fsys.Statfs(dir)
+				if errors.Is(err, errors.ErrUnsupported) {
+					return opt.None[uint64](), nil
+				}
+				if err != nil {
+					return opt.None[uint64](), err
+				}
+				return opt.Some(space.Avail), nil
+			}
 		}
 		colShards[i] = colbuild.Shard{
 			ID:      sh.id,
-			Dir:     dir,
 			Machine: sh.machine,
 			LockApply: func() func() {
 				sh.applyMu.Lock()
 				return sh.applyMu.Unlock
 			},
+			FreeSpace: freeSpace,
 		}
 	}
 	n.syncer = catsync.New(catsync.Config{
@@ -755,8 +741,6 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		ConsumersReady:  n.consumers.Ready,
 	})
 	n.columnar = colbuild.New(colbuild.Config{
-		FS:            o.FS,
-		InMemory:      o.InMemory,
 		Clock:         o.Clock,
 		Executor:      o.Executor,
 		Pool:          pool,
@@ -994,14 +978,14 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 	}
 	if _, err := (shardcommit.Committer{
 		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
-		Build: func(context.Context) (commitrequest.Request, bool, error) {
+		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           lsn,
 				Reads:              []commitrequest.Range{commitrequest.Point(key)},
 				Writes:             []commitrequest.Range{commitrequest.Point(key)},
 				Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
 				BaseCatalogVersion: ids.CatalogVersion(catVer),
-			}, true, nil
+			}, nil
 		},
 		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
 			select {
@@ -1521,6 +1505,11 @@ func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, erro
 // shardAlone is a run alone of a shard: its commit checks the reads of
 // SHARED tables as a commit of shardAdjudicator does, and its commit that
 // leaves work for the pass of the transitions wakes it.
+//
+// A run alone holds the Adjudicator's serial token, so a commit that read
+// SHARED tables catches up the projection through Alone.Outside and rechecks
+// its reads against the shard's entries after reacquiring the token; waiting
+// for the Global Shard while holding the token would deadlock.
 type shardAlone struct {
 	*adjudicator.Alone
 	// adj is the Adjudicator of the term that began the run.

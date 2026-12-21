@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 
@@ -45,6 +46,8 @@ type catalogDelta struct {
 
 // Shard exposes the Data Shard operations that Syncer needs without importing
 // node internals.
+//
+//exhaustruct:enforce
 type Shard struct {
 	ID                 ids.ShardID
 	IsGlobal           bool
@@ -58,6 +61,8 @@ type Shard struct {
 
 // MetaShard exposes the Meta Shard operations that Syncer and MetaAdjudicator
 // need.
+//
+//exhaustruct:enforce
 type MetaShard struct {
 	View               func() (*statemachine.View, error)
 	WaitApplied        func(ctx context.Context) error
@@ -118,14 +123,6 @@ func New(cfg Config) *Syncer {
 		consumersReady:  cfg.ConsumersReady,
 		baseVersion:     cfg.BaseVersion,
 	}
-}
-
-// AcquireGate acquires the per-shard sync gate for id and returns a release
-// function. It panics if id is not a configured Data Shard.
-func (s *Syncer) AcquireGate(id ids.ShardID) func() {
-	g := s.gates[id]
-	g <- struct{}{}
-	return func() { <-g }
 }
 
 // RecordDelta records a committed Meta catalog-changing entry at version,
@@ -249,23 +246,6 @@ func (s *Syncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, bool) {
 	return out, true
 }
 
-// HasDeltasFor reports whether recorded deltas cover (cur, target].
-func (s *Syncer) HasDeltasFor(cur, target logentry.LSN) bool {
-	_, ok := s.deltasFor(cur, target)
-	return ok
-}
-
-// LastDeltaMutations returns a clone of the mutations in the latest recorded
-// delta, or nil if no delta is retained.
-func (s *Syncer) LastDeltaMutations() []logentry.Mutation {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.deltas) == 0 {
-		return nil
-	}
-	return slices.Clone(s.deltas[len(s.deltas)-1].mutations)
-}
-
 // Reset drops catalog changes up to version and sets version as the base.
 // Meta installed a snapshot at version, so Data Shards behind version catch up
 // via catalog.Diff.
@@ -279,15 +259,6 @@ func (s *Syncer) Reset(version logentry.LSN) {
 	s.deltas = slices.Clone(s.deltas[n:])
 	s.baseVersion = version
 	s.schedules = max(s.schedules, version)
-}
-
-// DropDeltas discards retained deltas and raises baseVersion without changing
-// the recorded schedule version.
-func (s *Syncer) DropDeltas(baseVersion logentry.LSN) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.deltas = nil
-	s.baseVersion = baseVersion
 }
 
 // LagVersions returns the number of committed Meta catalog versions after
@@ -440,7 +411,7 @@ func (s *Syncer) syncShard(ctx context.Context, sh Shard, target logentry.LSN) e
 func (s *Syncer) ApplyDelta(ctx context.Context, shardID ids.ShardID, version logentry.LSN, mutations []logentry.Mutation) error {
 	sh, ok := s.byID[shardID]
 	if !ok {
-		return nil
+		return fmt.Errorf("apply catalog delta to unknown shard %q", shardID)
 	}
 	return s.applyDelta(ctx, sh, version, mutations)
 }
@@ -492,7 +463,7 @@ func (s *Syncer) applyDelta(ctx context.Context, sh Shard, version logentry.LSN,
 	}
 	_, err = shardcommit.Committer{
 		Leading: sh.Leading,
-		Build:   func(context.Context) (commitrequest.Request, bool, error) { return req, true, nil },
+		Build:   func(context.Context) (commitrequest.Request, error) { return req, nil },
 		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
 			if err := sh.WaitAppliedLSN(ctx, ans.LSN); err != nil {
 				return err
@@ -643,7 +614,7 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 func (s *Syncer) SyncFromDiff(ctx context.Context, shardID ids.ShardID) error {
 	sh, ok := s.byID[shardID]
 	if !ok {
-		return nil
+		return fmt.Errorf("sync catalog diff for unknown shard %q", shardID)
 	}
 	return s.syncFromDiff(ctx, sh)
 }

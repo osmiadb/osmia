@@ -154,9 +154,6 @@ func Open(fsys vfs.FS, dir string, opts kv.Options, global GlobalState, mem *mem
 	return r, nil
 }
 
-// History returns the commit history of SHARED table writes after the floor.
-func (s *Store) History() *adjudicator.CommitHistory { return s.history }
-
 // Root returns the last published Root snapshot.
 func (s *Store) Root() Root {
 	s.mu.Lock()
@@ -278,19 +275,19 @@ func sharedKind(k keys.Kind) bool {
 	return k == keys.TableRow || k == keys.IndexEntry || k == keys.UniqueEntry || k == keys.RowIdMap
 }
 
-// Change describes the projection mutations and SHARED write ranges of one
+// change describes the projection mutations and SHARED write ranges of one
 // Global Shard entry.
-type Change struct {
-	Mutations []logentry.Mutation
-	Writes    []commitrequest.Range
-	Catalog   bool
+type change struct {
+	mutations []logentry.Mutation
+	writes    []commitrequest.Range
+	catalog   bool
 }
 
-// ChangeOf extracts the catalog and SHARED-table changes of e. Tables already
+// changeOf extracts the catalog and SHARED-table changes of e. Tables already
 // in s.shared or newly defined as SHARED by e are included so deletions of a
 // dropped table's data are projected.
-func (s *Store) ChangeOf(e logentry.Entry) (Change, error) {
-	var c Change
+func (s *Store) changeOf(e logentry.Entry) (change, error) {
+	var c change
 	var added map[ids.ObjectID]struct{}
 	for _, m := range e.Mutations {
 		put, ok := m.(logentry.TablePut)
@@ -309,7 +306,7 @@ func (s *Store) ChangeOf(e logentry.Entry) (Change, error) {
 			return nil
 		})
 		if err != nil {
-			return Change{}, err
+			return change{}, err
 		}
 		if found {
 			if added == nil {
@@ -330,25 +327,25 @@ func (s *Store) ChangeOf(e logentry.Entry) (Change, error) {
 	}
 	for _, m := range e.Mutations {
 		if logentry.ChangesCatalog(m) {
-			c.Mutations = append(c.Mutations, m)
-			c.Catalog = true
+			c.mutations = append(c.mutations, m)
+			c.catalog = true
 			continue
 		}
 		switch m := m.(type) {
 		case logentry.TablePut:
 			if shared(m.Key) {
-				c.Mutations = append(c.Mutations, m)
-				c.Writes = append(c.Writes, commitrequest.Point(m.Key))
+				c.mutations = append(c.mutations, m)
+				c.writes = append(c.writes, commitrequest.Point(m.Key))
 			}
 		case logentry.TableDelete:
 			if shared(m.Key) {
-				c.Mutations = append(c.Mutations, m)
-				c.Writes = append(c.Writes, commitrequest.Point(m.Key))
+				c.mutations = append(c.mutations, m)
+				c.writes = append(c.writes, commitrequest.Point(m.Key))
 			}
 		case logentry.TableDeleteRange:
 			if shared(m.Lower) {
-				c.Mutations = append(c.Mutations, m)
-				c.Writes = append(c.Writes, commitrequest.Range{Lower: bytes.Clone(m.Lower), Upper: bytes.Clone(m.Upper)})
+				c.mutations = append(c.mutations, m)
+				c.writes = append(c.writes, commitrequest.Range{Lower: bytes.Clone(m.Lower), Upper: bytes.Clone(m.Upper)})
 			}
 		}
 	}
@@ -374,21 +371,21 @@ func (s *Store) ApplyEntry(lsn logentry.LSN, data []byte, applySM func(logentry.
 	if err != nil {
 		return applySM(lsn, data)
 	}
-	c, err := s.ChangeOf(e)
+	c, err := s.changeOf(e)
 	if err != nil {
 		return fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
 	}
-	s.history.Add(lsn, c.Writes)
-	if err := s.Apply(lsn, e, c); err != nil {
+	s.history.Add(lsn, c.writes)
+	if err := s.apply(lsn, e, c); err != nil {
 		return err
 	}
 	return applySM(lsn, data)
 }
 
-// Apply publishes entry (lsn, e) with precomputed change c. Entries that touch
+// apply publishes entry (lsn, e) with precomputed change c. Entries that touch
 // neither catalog nor SHARED table data only advance the in-memory published
 // LSN and catalog version. The caller holds the Global Shard apply lock.
-func (s *Store) Apply(lsn logentry.LSN, e logentry.Entry, c Change) error {
+func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -400,18 +397,18 @@ func (s *Store) Apply(lsn logentry.LSN, e logentry.Entry, c Change) error {
 	root := s.root
 	root.Published = lsn
 	root.Catalog = catalogAfter(lsn, e, s.root.Catalog)
-	if len(c.Mutations) == 0 {
+	if len(c.mutations) == 0 {
 		s.publish(root)
 		return nil
 	}
-	delta, err := s.bytesDelta(c.Mutations)
+	delta, err := s.bytesDelta(c.mutations)
 	if err != nil {
 		return fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
 	}
 	root.LastRef = lsn
 	root.Bytes += delta
 	var b kv.Batch
-	for _, m := range c.Mutations {
+	for _, m := range c.mutations {
 		switch m := m.(type) {
 		case logentry.TablePut:
 			b.Set(m.Key, m.Value)
@@ -425,7 +422,7 @@ func (s *Store) Apply(lsn logentry.LSN, e logentry.Entry, c Change) error {
 	if err := s.store.Write(&b); err != nil {
 		return fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
 	}
-	if c.Catalog {
+	if c.catalog {
 		if err := s.loadShared(); err != nil {
 			return err
 		}
@@ -696,6 +693,13 @@ func (s Source) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commi
 // CommitShared commits req on a Tenant Shard that read SHARED tables. It holds
 // the tenant's RefTicket across catchUp, history conflict checking, and commit
 // until the shard applies the committed entry (or the term/ctx ends).
+//
+// Each commit catches up at its own commit, including a run alone: a write of
+// the Global Shard can commit after the run pinned its snapshot of the
+// projection and before a commit of the shard that the run reads. No wait for
+// the Global Shard holds the Adjudicator's serial token, so a run alone must
+// catch up outside the token (via Alone.Outside) and recheck its reads against
+// the shard's entries after reacquiring the token.
 func (s Source) CommitShared(
 	ctx context.Context,
 	waitApplied func(logentry.LSN) <-chan struct{},

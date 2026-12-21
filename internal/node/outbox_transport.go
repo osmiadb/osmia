@@ -97,12 +97,12 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 	}
 	return shardcommit.Committer{
 		Leading: func() (shardcommit.Leader, error) { return sh.leading() },
-		Build: func(context.Context) (commitrequest.Request, bool, error) {
+		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           sh.log.CommittedLSN(),
 				StreamOps:          []commitrequest.StreamOp{op},
 				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-			}, true, nil
+			}, nil
 		},
 		Committed:    policy.Committed,
 		Unknown:      policy.Unknown,
@@ -218,46 +218,52 @@ const maxOutboxBuilds = 8
 // the Adjudicator does not commit fails with LEADER_UNAVAILABLE, or with
 // the error of its unknown result.
 func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, after time.Time, build func(*catalogView) (commitrequest.StreamOp, bool, error)) (commitrequest.Answer, error) {
-	builds := 0
-	return shardcommit.Committer{
-		Leading: func() (shardcommit.Leader, error) { return sh.leading() },
-		Build: func(ctx context.Context) (commitrequest.Request, bool, error) {
-			if builds == maxOutboxBuilds {
-				return commitrequest.Request{}, false, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the catalog of shard %s changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", shardMsg(sh.id), maxOutboxBuilds))
-			}
-			builds++
-			if err := n.waitShardCatalogApplied(ctx, sh); err != nil {
-				return commitrequest.Request{}, false, err
-			}
-			v, err := sh.machine.Views().View()
-			if err != nil {
-				return commitrequest.Request{}, false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server sends no event of EMIT ASYNC INTO")
-			}
-			cv := &catalogView{get: catalog.Get(v.Get), version: v.CatalogVersion()}
-			op, ok, err := build(cv)
-			err = errors.Join(err, v.Close())
-			if err != nil || !ok {
-				return commitrequest.Request{}, false, err
-			}
-			return commitrequest.Request{
-				Snapshot:           sh.log.CommittedLSN(),
-				StreamOps:          []commitrequest.StreamOp{op},
-				BaseCatalogVersion: ids.CatalogVersion(cv.version),
-				MinCommitTime:      after,
-			}, true, nil
-		},
-		Committed:    shardcommit.CommittedOnly,
-		Unknown:      shardcommit.UnknownErr,
-		BeforeCommit: nil,
-	}.CommitRetry(ctx, shardcommit.RetryLoop{
-		// The catalog changed, or the history did not tell what the
-		// entries after the snapshot wrote: the request is built again on
-		// the last state.
-		OnAborted: func(commitrequest.Answer) (shardcommit.Outcome, error) { return shardcommit.Again, nil },
-		OnBuildAgain: func(context.Context, commitrequest.Answer) (shardcommit.Outcome, error) {
-			return shardcommit.Again, nil
-		},
-	})
+	for range maxOutboxBuilds {
+		if err := n.waitShardCatalogApplied(ctx, sh); err != nil {
+			return commitrequest.Answer{}, err
+		}
+		v, err := sh.machine.Views().View()
+		if err != nil {
+			return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server sends no event of EMIT ASYNC INTO")
+		}
+		cv := &catalogView{get: catalog.Get(v.Get), version: v.CatalogVersion()}
+		op, ok, err := build(cv)
+		err = errors.Join(err, v.Close())
+		if err != nil || !ok {
+			return commitrequest.Answer{}, err
+		}
+		retry := false
+		ans, err := shardcommit.Committer{
+			Leading: func() (shardcommit.Leader, error) { return sh.leading() },
+			Build: func(context.Context) (commitrequest.Request, error) {
+				return commitrequest.Request{
+					Snapshot:           sh.log.CommittedLSN(),
+					StreamOps:          []commitrequest.StreamOp{op},
+					BaseCatalogVersion: ids.CatalogVersion(cv.version),
+					MinCommitTime:      after,
+				}, nil
+			},
+			Committed:    shardcommit.CommittedOnly,
+			Unknown:      shardcommit.UnknownErr,
+			BeforeCommit: nil,
+		}.CommitOnce(ctx, shardcommit.SingleShot{
+			// The catalog changed, or the history did not tell what the
+			// entries after the snapshot wrote: the request is built again on
+			// the last state.
+			OnAborted: func(commitrequest.Answer) error {
+				retry = true
+				return nil
+			},
+			OnBuildAgain: func(context.Context, commitrequest.Answer) error {
+				retry = true
+				return nil
+			},
+		})
+		if err != nil || !retry {
+			return ans, err
+		}
+	}
+	return commitrequest.Answer{}, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the catalog of shard %s changed while the server built a request of EMIT ASYNC INTO %d times; the server tries again later", shardMsg(sh.id), maxOutboxBuilds))
 }
 
 // waitCatalog is the OnBuildAgain handler of a RetryLoop whose Build reads the

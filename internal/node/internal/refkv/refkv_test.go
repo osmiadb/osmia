@@ -64,8 +64,8 @@ func TestStoreApplyOrderWaitAndClose(t *testing.T) {
 		}
 
 		// Out-of-order LSN must be rejected without advancing Root.
-		if err := store.Apply(7, logentry.Entry{}, Change{}); err == nil {
-			t.Fatal("out-of-order Apply succeeded, want error")
+		if err := store.apply(7, logentry.Entry{}, change{}); err == nil {
+			t.Fatal("out-of-order apply succeeded, want error")
 		}
 		if got := store.PublishedLSN(); got != 5 {
 			t.Fatalf("PublishedLSN after rejected apply = %d, want 5", got)
@@ -78,8 +78,8 @@ func TestStoreApplyOrderWaitAndClose(t *testing.T) {
 			t.Fatal("Wait(6) closed before LSN 6 was applied")
 		default:
 		}
-		if err := store.Apply(6, logentry.Entry{}, Change{}); err != nil {
-			t.Fatalf("Apply(6): %v", err)
+		if err := store.apply(6, logentry.Entry{}, change{}); err != nil {
+			t.Fatalf("apply(6): %v", err)
 		}
 		select {
 		case <-wait6:
@@ -97,8 +97,8 @@ func TestStoreApplyOrderWaitAndClose(t *testing.T) {
 		default:
 			t.Fatal("Wait(10) did not close on Store.Close")
 		}
-		if err := store.Apply(7, logentry.Entry{}, Change{}); !errors.Is(err, kv.ErrClosed) {
-			t.Fatalf("Apply after Close = %v, want kv.ErrClosed", err)
+		if err := store.apply(7, logentry.Entry{}, change{}); !errors.Is(err, kv.ErrClosed) {
+			t.Fatalf("apply after Close = %v, want kv.ErrClosed", err)
 		}
 		if _, err := store.View(); !errors.Is(err, kv.ErrClosed) {
 			t.Fatalf("View after Close = %v, want kv.ErrClosed", err)
@@ -168,7 +168,7 @@ func TestSourceCommitSharedReleasesTicketAndOrdersConflicts(t *testing.T) {
 		}
 
 		// Local non-conflict abort takes precedence over shared conflict.
-		store.History().Add(2, []commitrequest.Range{commitrequest.Point([]byte("k"))})
+		store.history.Add(2, []commitrequest.Range{commitrequest.Point([]byte("k"))})
 		tl2 := &fakeTicketLeader{appended: 5, stopped: make(chan struct{})}
 		ans, err := src.CommitShared(t.Context(), func(logentry.LSN) <-chan struct{} {
 			ch := make(chan struct{})

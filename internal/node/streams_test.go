@@ -497,73 +497,70 @@ func sameShardTenants(t *testing.T) (string, string) {
 }
 
 // The drop of a Stream deletes the keys of its events and of its counts,
-// and its positions, on every Data Shard, through the delta of the catalog
-// and through the diff of the catalogs.
+// and its positions, on every Data Shard, through the delta of the catalog.
 func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
-	for _, path := range []string{"delta", "diff"} {
-		t.Run(path, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				n := streamNode(t, clock.Real{}, nil)
-				def := catalog.Stream{OnFull: catalog.OnFullReject}
-				id := createStream(t, n, "s", def)
-				other := createStream(t, n, "kept", def)
-				for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
-					emitEvents(t, n, id, def, tenant, 3)
-					emitEvents(t, n, other, def, tenant, 2)
+	checkDropOfAStreamDeletesItsState(t, nil)
+}
+
+func checkDropOfAStreamDeletesItsState(t *testing.T, beforeDrop func(*Node)) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.Real{}, nil)
+		def := catalog.Stream{OnFull: catalog.OnFullReject}
+		id := createStream(t, n, "s", def)
+		other := createStream(t, n, "kept", def)
+		for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
+			emitEvents(t, n, id, def, tenant, 3)
+			emitEvents(t, n, other, def, tenant, 2)
+		}
+		drop := []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "s")},
+			logentry.TableDelete{Key: catalog.DescriptorKey(id)},
+		}
+		if beforeDrop != nil {
+			beforeDrop(n)
+		}
+		changeCatalog(t, n, drop, nil)
+		for _, sh := range n.dataShards {
+			v, err := sh.machine.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, span := range []keyspace.Span{streamkey.StreamEventGroupSpan(id), streamkey.StreamMetaGroupSpan(id)} {
+				if err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
+					return fmt.Errorf("the key %x of the dropped stream is left", key)
+				}); err != nil {
+					t.Errorf("shard %q: %v", sh.id, err)
 				}
-				drop := []logentry.Mutation{
-					logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "s")},
-					logentry.TableDelete{Key: catalog.DescriptorKey(id)},
-				}
-				if path == "diff" {
-					// The deltas are gone, so the sync reads the diff of
-					// the catalogs.
-					n.syncer.DropDeltas(1 << 40)
-				}
-				changeCatalog(t, n, drop, nil)
-				for _, sh := range n.dataShards {
-					v, err := sh.machine.Views().View()
-					if err != nil {
-						t.Fatal(err)
-					}
-					for _, span := range []keyspace.Span{streamkey.StreamEventGroupSpan(id), streamkey.StreamMetaGroupSpan(id)} {
-						if err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
-							return fmt.Errorf("the key %x of the dropped stream is left", key)
-						}); err != nil {
-							t.Errorf("shard %q: %v", sh.id, err)
-						}
-					}
-					if _, found, err := v.StreamRoot(logentry.StreamID(id)); err != nil || found {
-						t.Errorf("shard %q has the end of the dropped stream (%v, %v)", sh.id, found, err)
-					}
-					if err := v.Close(); err != nil {
-						t.Fatal(err)
-					}
-				}
-				for _, tenant := range []string{"", "tenant-a"} {
-					if got := readStream(t, shardOf(n, tenant), other); len(got.live) != 2 {
-						t.Errorf("the stream that was not dropped has the events at %v on the shard of %q, want 2", got.live, tenant)
-					}
-				}
-				if err := n.checkpoint(); err != nil {
-					t.Fatalf("checkpoint: %v", err)
-				}
-				// The stages of the Table / State layers remove the files
-				// after their flushes.
-				n.o.Executor.RunUntilQuiet()
-				// A read before the drop finds no event once the Stream
-				// layer removed the dropped stream.
-				for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
-					sh := shardOf(n, tenant)
-					if _, streams := sh.machine.Layers(); streams.Len(logentry.StreamID(id)) != 0 {
-						t.Errorf("after the drop, the stream layer of shard %q has positions of the dropped stream", sh.id)
-					} else if _, err := streams.ReadPosition(logentry.StreamID(id), 0, 0); !errors.Is(err, stream.ErrNotFound) {
-						t.Errorf("after the checkpoint, the stream layer of shard %q still has the dropped stream: a read before the drop returned %v", sh.id, err)
-					}
-				}
-			})
-		})
-	}
+			}
+			if _, found, err := v.StreamRoot(logentry.StreamID(id)); err != nil || found {
+				t.Errorf("shard %q has the end of the dropped stream (%v, %v)", sh.id, found, err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tenant := range []string{"", "tenant-a"} {
+			if got := readStream(t, shardOf(n, tenant), other); len(got.live) != 2 {
+				t.Errorf("the stream that was not dropped has the events at %v on the shard of %q, want 2", got.live, tenant)
+			}
+		}
+		if err := n.checkpoint(); err != nil {
+			t.Fatalf("checkpoint: %v", err)
+		}
+		// The stages of the Table / State layers remove the files
+		// after their flushes.
+		n.o.Executor.RunUntilQuiet()
+		// A read before the drop finds no event once the Stream
+		// layer removed the dropped stream.
+		for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
+			sh := shardOf(n, tenant)
+			if _, streams := sh.machine.Layers(); streams.Len(logentry.StreamID(id)) != 0 {
+				t.Errorf("after the drop, the stream layer of shard %q has positions of the dropped stream", sh.id)
+			} else if _, err := streams.ReadPosition(logentry.StreamID(id), 0, 0); !errors.Is(err, stream.ErrNotFound) {
+				t.Errorf("after the checkpoint, the stream layer of shard %q still has the dropped stream: a read before the drop returned %v", sh.id, err)
+			}
+		}
+	})
 }
 
 // The reader of the state of the Adjudicator reads the keys and the first

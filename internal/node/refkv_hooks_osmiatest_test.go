@@ -31,7 +31,7 @@ func recordRefPublishes(t *testing.T, n *Node) func() []refPublish {
 		applied, _ := n.global.machine.Views().Applied()
 		mu.Lock()
 		defer mu.Unlock()
-		seen = append(seen, refPublish{lsn: root.Published, floor: n.ref.History().Floor(), applied: applied})
+		seen = append(seen, refPublish{lsn: root.Published, floor: n.ref.HistoryFloor(), applied: applied})
 	}
 	n.ref.SetBeforePublishHook(hook)
 	t.Cleanup(func() { n.ref.SetBeforePublishHook(nil) })

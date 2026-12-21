@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -50,13 +52,14 @@ func newLimitedDisk(avail uint64) *limitedDisk {
 
 // colNode is a node of the tests of the Columnar Store, on a virtual clock.
 type colNode struct {
-	t     *testing.T
-	n     *Node
-	p     *queryprocessor.Processor
-	vc    *clock.Virtual
-	disk  *limitedDisk
-	reg   *metrics.Registry
-	codes *[]int
+	t        *testing.T
+	n        *Node
+	p        *queryprocessor.Processor
+	vc       *clock.Virtual
+	disk     *limitedDisk
+	reg      *metrics.Registry
+	codes    *[]int
+	sealRows int64
 }
 
 // openColNode opens a node on a disk in memory with a lot of free space,
@@ -101,7 +104,7 @@ func openColNodeWith(t *testing.T, wrap func(vfs.FS) vfs.FS, sealRows int64) *co
 		_ = n.Close(context.Background(), false)
 		t.Fatalf("Lead: %v", err)
 	}
-	c := &colNode{t: t, n: n, p: p, vc: vc, disk: disk, reg: reg, codes: codes}
+	c := &colNode{t: t, n: n, p: p, vc: vc, disk: disk, reg: reg, codes: codes, sealRows: sealRows}
 	t.Cleanup(func() {
 		if err := n.Close(context.Background(), true); err != nil {
 			t.Errorf("Close: %v", err)
@@ -497,7 +500,7 @@ func TestTheFilesStayAcrossARestart(t *testing.T) {
 		return n, p
 	}
 	n, p := open()
-	c := &colNode{t: t, n: n, p: p, vc: vc, codes: codes}
+	c := &colNode{t: t, n: n, p: p, vc: vc, codes: codes, sealRows: 64}
 	c.ddl("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
 		"CREATE TABLE facts (tn tk_string, id INT64, v INT64, s STRING, d DECIMAL(10, 2), ts TIMESTAMP, b Nullable(BYTES), PRIMARY KEY (id)) TENANT KEY (tn)")
 	tns, shards := c.tenants(1, true)

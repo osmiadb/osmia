@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -178,7 +180,8 @@ func runProjectionChecks(t *testing.T, src *draw.Source) (sealed, rewritten uint
 		}
 		summaries()
 	})
-	return c.n.columnar.SealBytes(), c.n.columnar.RewriteBytes()
+	s := c.n.columnarMustStats(t)
+	return s.SealBytes, s.RewriteBytes
 }
 
 // projectionCheckSeeds is the number of seeds of

@@ -27,10 +27,10 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
-	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -59,18 +59,17 @@ const (
 //exhaustruct:enforce
 type Shard struct {
 	ID        ids.ShardID
-	Dir       string
 	Machine   *statemachine.Machine
 	LockApply func() func()
+	// FreeSpace returns the available disk bytes for the shard, or None for
+	// an in-memory shard or a filesystem that does not report free space.
+	FreeSpace func() (opt.Val[uint64], error)
 }
 
-// Config configures a Runner. Every field is required except FS when InMemory
-// is true.
+// Config configures a Runner. Every field is required.
 //
 //exhaustruct:enforce
 type Config struct {
-	FS            vfs.FS
-	InMemory      bool
 	Clock         clock.Clock
 	Executor      *background.Executor
 	Pool          *kv.Pool
@@ -85,8 +84,6 @@ type Config struct {
 // Runner owns the maintenance task, per-shard build/snapshot turns, and byte
 // counters for Columnar Store seals and rewrites.
 type Runner struct {
-	fsys          vfs.FS
-	inMemory      bool
 	clock         clock.Clock
 	executor      *background.Executor
 	pool          *kv.Pool
@@ -103,7 +100,7 @@ type Runner struct {
 	turn  *kv.Turn
 	armed atomic.Bool
 
-	// Only Step accesses the pass cursor fields below.
+	// Only step accesses the pass cursor fields below.
 	shard    int
 	inPass   bool
 	busy     bool
@@ -125,8 +122,6 @@ func New(cfg Config) *Runner {
 		turns[sh.ID] = make(chan struct{}, 1)
 	}
 	return &Runner{
-		fsys:          cfg.FS,
-		inMemory:      cfg.InMemory,
 		clock:         cfg.Clock,
 		executor:      cfg.Executor,
 		pool:          cfg.Pool,
@@ -150,7 +145,7 @@ func (r *Runner) Start() {
 			t.Wake()
 		}
 	})
-	r.task = r.executor.Register("columnar steps", background.Maintenance, r.Step, r.stopOnFailure)
+	r.task = r.executor.Register("columnar steps", background.Maintenance, r.step, r.stopOnFailure)
 }
 
 // Applied wakes the task after a Data Shard apply unless a wake is already armed.
@@ -178,21 +173,6 @@ func (r *Runner) AcquireShard(id ids.ShardID) func() {
 	return func() { <-ch }
 }
 
-// SealRows returns the unsealed live row threshold that triggers a seal.
-func (r *Runner) SealRows() int64 { return r.sealRows }
-
-// SetSealRows overrides the unsealed live row threshold for tests.
-func (r *Runner) SetSealRows(n int64) { r.sealRows = n }
-
-// PassIntervalDuration returns the configured interval between idle passes.
-func (r *Runner) PassIntervalDuration() time.Duration { return r.passInterval }
-
-// SealBytes returns total bytes written by seals.
-func (r *Runner) SealBytes() uint64 { return r.sealBytes.Load() }
-
-// RewriteBytes returns total bytes written by rewrites.
-func (r *Runner) RewriteBytes() uint64 { return r.rewriteBytes.Load() }
-
 // Close stops the maintenance task and leaves its KV Pool turn.
 func (r *Runner) Close() error {
 	if r.task == nil {
@@ -206,8 +186,8 @@ func (r *Runner) Close() error {
 	return err
 }
 
-// Step runs one maintenance step on the current shard of the pass.
-func (r *Runner) Step(ctx context.Context) (background.Next, error) {
+// step runs one maintenance step on the current shard of the pass.
+func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if !r.inPass {
 		if next := r.lastPass.Add(r.passInterval); !r.lastPass.IsZero() && r.clock.Now().Before(next) {
 			return background.Next{At: next}, nil
@@ -252,15 +232,6 @@ func (r *Runner) Step(ctx context.Context) (background.Next, error) {
 	}
 	// A mark became due during the pass, after the step that inspected it.
 	return background.Next{More: true}, nil
-}
-
-// Work runs one maintenance step directly on shard id.
-func (r *Runner) Work(ctx context.Context, id ids.ShardID) (written uint64, did bool, err error) {
-	sh, ok := r.byID[id]
-	if !ok {
-		return 0, false, fmt.Errorf("shard %q is not a columnar data shard", id)
-	}
-	return r.work(ctx, sh)
 }
 
 func (r *Runner) work(ctx context.Context, sh Shard) (written uint64, did bool, err error) {
@@ -335,17 +306,12 @@ func rewriteCandidate(parts []statemachine.ColumnarPart, now time.Time) (statema
 }
 
 func (r *Runner) diskFull(sh Shard) (bool, error) {
-	if r.inMemory {
-		return false, nil
-	}
-	space, err := r.fsys.Statfs(sh.Dir)
-	if errors.Is(err, errors.ErrUnsupported) {
-		return false, nil
-	}
+	avail, err := sh.FreeSpace()
 	if err != nil {
 		return false, diskerr.Corrupted(fmt.Errorf("read the free space of the disk of shard %q: %w", sh.ID, err))
 	}
-	return space.Avail < SealRoomBytes, nil
+	bytes, ok := avail.Get()
+	return ok && bytes < SealRoomBytes, nil
 }
 
 func (r *Runner) sealNext(sh Shard) (uint64, bool, error) {

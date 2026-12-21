@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package node
 
 import (
@@ -271,7 +273,7 @@ func TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads(t *testing.T) {
 			values = append(values, fmt.Sprintf("(%d, 1)", id))
 		}
 		c.exec(tns[0], "INSERT INTO ev (id, v) VALUES "+strings.Join(values, ", "))
-		if c.n.columnar.SealRows() < 300 {
+		if c.sealRows < 300 {
 			c.sealAll(shards[0], 300)
 		} else {
 			c.run()

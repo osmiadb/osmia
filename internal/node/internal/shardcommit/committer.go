@@ -83,9 +83,8 @@ func (p RetryLoop) handleBuildAgain(ctx context.Context, ans commitrequest.Answe
 //exhaustruct:enforce
 type Committer struct {
 	Leading func() (Leader, error)
-	// Build returns the request for an attempt. ok false ends the commit with
-	// the zero Answer and no error.
-	Build func(ctx context.Context) (req commitrequest.Request, ok bool, err error)
+	// Build returns the request for an attempt.
+	Build func(ctx context.Context) (commitrequest.Request, error)
 	// Committed runs at a Committed answer, before releasing any non-zero
 	// entry Ticket. Its error ends the commit.
 	Committed func(ctx context.Context, ans commitrequest.Answer) error
@@ -109,8 +108,8 @@ func (c Committer) CommitRetry(ctx context.Context, policy RetryLoop) (commitreq
 
 func (c Committer) commit(ctx context.Context, policy RetryPolicy) (commitrequest.Answer, error) {
 	for {
-		req, ok, err := c.Build(ctx)
-		if err != nil || !ok {
+		req, err := c.Build(ctx)
+		if err != nil {
 			return commitrequest.Answer{}, err
 		}
 		if c.BeforeCommit != nil {

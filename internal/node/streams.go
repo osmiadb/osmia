@@ -424,12 +424,12 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, leading func() (sh
 	}
 	_, err := shardcommit.Committer{
 		Leading: leading,
-		Build: func(context.Context) (commitrequest.Request, bool, error) {
+		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           sh.log.CommittedLSN(),
 				StreamOps:          []commitrequest.StreamOp{op},
 				BaseCatalogVersion: ids.CatalogVersion(catalogVersion),
-			}, true, nil
+			}, nil
 		},
 		Committed: func(_ context.Context, ans commitrequest.Answer) error {
 			if due, ok := ans.NextDue.Get(); ok {
@@ -608,13 +608,13 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, leading func() (shardc
 	}
 	_, err := shardcommit.Committer{
 		Leading: leading,
-		Build: func(context.Context) (commitrequest.Request, bool, error) {
+		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           v.LSN(),
 				Writes:             []commitrequest.Range{commitrequest.Point(streamkey.StreamEndKey(d.Stream))},
 				Mutations:          []logentry.Mutation{d},
 				BaseCatalogVersion: ids.CatalogVersion(v.CatalogVersion()),
-			}, true, nil
+			}, nil
 		},
 		Committed: func(_ context.Context, _ commitrequest.Answer) error {
 			if len(d.Ranges) == maxRetiredRanges {

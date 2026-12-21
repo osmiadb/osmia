@@ -123,11 +123,25 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 	}
 }
 
-func TestRecordDeltaResetDropAndLag(t *testing.T) {
+func TestRecordDeltaResetAndLag(t *testing.T) {
 	s := New(Config{
-		BaseVersion:     0,
-		Meta:            MetaShard{},
-		DataShards:      []Shard{{ID: "global", IsGlobal: true, CatalogVersion: func() logentry.LSN { return 0 }}},
+		BaseVersion: 0,
+		Meta: MetaShard{
+			View:               nil,
+			WaitApplied:        nil,
+			WaitCatalogApplied: nil,
+			CatalogVersion:     nil,
+		},
+		DataShards: []Shard{{
+			ID:                 "global",
+			IsGlobal:           true,
+			CatalogVersion:     func() logentry.LSN { return 0 },
+			CommittedLSN:       nil,
+			Leading:            nil,
+			View:               nil,
+			WaitCatalogApplied: nil,
+			WaitAppliedLSN:     nil,
+		}},
 		WakeTransitions: func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
@@ -146,63 +160,51 @@ func TestRecordDeltaResetDropAndLag(t *testing.T) {
 	if err != nil || !isSched || s.ScheduleVersion() != 5 {
 		t.Fatalf("RecordDelta(5) = (%v, %v) schedVer=%d, want (true, nil) 5", isSched, err, s.ScheduleVersion())
 	}
-	if !s.HasDeltasFor(0, 5) {
-		t.Fatal("HasDeltasFor(0, 5) = false, want true")
+	if _, ok := s.deltasFor(0, 5); !ok {
+		t.Fatal("deltasFor(0, 5) = false, want true")
 	}
 	if got := s.LagVersions(0, 5); got != 2 {
 		t.Fatalf("LagVersions(0, 5) = %d, want 2", got)
 	}
-	// Reset raises baseVersion and schedules; DropDeltas leaves schedules unchanged.
+	// Reset raises baseVersion and schedules.
 	s.Reset(4)
-	if s.HasDeltasFor(0, 5) {
-		t.Fatal("HasDeltasFor(0, 5) = true after Reset(4)")
+	if _, ok := s.deltasFor(0, 5); ok {
+		t.Fatal("deltasFor(0, 5) = true after Reset(4)")
 	}
-	s.DropDeltas(100)
 	if s.ScheduleVersion() != 5 {
-		t.Fatalf("ScheduleVersion after DropDeltas = %d, want 5", s.ScheduleVersion())
-	}
-	if s.HasDeltasFor(4, 5) {
-		t.Fatal("HasDeltasFor(4, 5) = true after DropDeltas(100)")
+		t.Fatalf("ScheduleVersion after Reset(4) = %d, want 5", s.ScheduleVersion())
 	}
 }
 
-func TestAcquireGateSerializesSyncShard(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var catVer atomic.Uint64
-		s := New(Config{
-			BaseVersion: 0,
-			Meta:        MetaShard{},
-			DataShards: []Shard{{
-				ID:             "shard_1",
-				CatalogVersion: func() logentry.LSN { return logentry.LSN(catVer.Load()) },
-				WaitCatalogApplied: func(context.Context) error {
-					catVer.Store(5)
-					return nil
-				},
-			}},
-			WakeTransitions: func() {},
-			WakeOutboxRetry: func() {},
-			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
-		})
-		release := s.AcquireGate("shard_1")
-		done := make(chan struct{})
-		w := testworkers.Start(1, func(int) error {
-			defer close(done)
-			return s.SyncShardsTo(t.Context(), 5, "shard_1")
-		})
-		synctest.Wait()
-		select {
-		case <-done:
-			release()
-			_ = w.Wait()
-			t.Fatal("SyncShardsTo bypassed held gate")
-		default:
-		}
-		release()
-		if err := w.Wait(); err != nil {
-			t.Fatal(err)
-		}
+func TestApplyDeltaAndSyncFromDiffRejectUnknownShard(t *testing.T) {
+	s := New(Config{
+		BaseVersion: 0,
+		Meta: MetaShard{
+			View:               nil,
+			WaitApplied:        nil,
+			WaitCatalogApplied: nil,
+			CatalogVersion:     nil,
+		},
+		DataShards: []Shard{{
+			ID:                 "shard_1",
+			IsGlobal:           false,
+			CatalogVersion:     func() logentry.LSN { return 0 },
+			CommittedLSN:       nil,
+			Leading:            nil,
+			View:               nil,
+			WaitCatalogApplied: nil,
+			WaitAppliedLSN:     nil,
+		}},
+		WakeTransitions: func() {},
+		WakeOutboxRetry: func() {},
+		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 	})
+	if err := s.ApplyDelta(t.Context(), "missing", 1, nil); err == nil {
+		t.Fatal("ApplyDelta on unknown shard returned nil, want error")
+	}
+	if err := s.SyncFromDiff(t.Context(), "missing"); err == nil {
+		t.Fatal("SyncFromDiff on unknown shard returned nil, want error")
+	}
 }
 
 type stubBaseAdj struct {
@@ -234,9 +236,23 @@ func (a *stubAlone) End() { a.ended++ }
 func TestMetaAdjudicatorDDLGateSerializesCatalogCommits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		syncer := New(Config{
-			BaseVersion:     0,
-			Meta:            MetaShard{},
-			DataShards:      []Shard{{ID: "global", IsGlobal: true, CatalogVersion: func() logentry.LSN { return 0 }}},
+			BaseVersion: 0,
+			Meta: MetaShard{
+				View:               nil,
+				WaitApplied:        nil,
+				WaitCatalogApplied: nil,
+				CatalogVersion:     nil,
+			},
+			DataShards: []Shard{{
+				ID:                 "global",
+				IsGlobal:           true,
+				CatalogVersion:     func() logentry.LSN { return 0 },
+				CommittedLSN:       nil,
+				Leading:            nil,
+				View:               nil,
+				WaitCatalogApplied: nil,
+				WaitAppliedLSN:     nil,
+			}},
 			WakeTransitions: func() {},
 			WakeOutboxRetry: func() {},
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
@@ -244,6 +260,8 @@ func TestMetaAdjudicatorDDLGateSerializesCatalogCommits(t *testing.T) {
 		al := &stubAlone{}
 		base := &stubBaseAdj{onAlone: func() queryprocessor.Alone { return al }}
 		meta := MetaShard{
+			View:               nil,
+			WaitApplied:        nil,
 			WaitCatalogApplied: func(context.Context) error { return nil },
 			CatalogVersion:     func() logentry.LSN { return 0 },
 		}
@@ -307,13 +325,20 @@ func TestApplyDeltaRetriesOnAbortedAndStopsWhenCatalogReached(t *testing.T) {
 	}}
 	s := New(Config{
 		BaseVersion: 0,
-		Meta:        MetaShard{},
+		Meta: MetaShard{
+			View:               nil,
+			WaitApplied:        nil,
+			WaitCatalogApplied: nil,
+			CatalogVersion:     nil,
+		},
 		DataShards: []Shard{{
-			ID:             "shard_1",
-			CatalogVersion: func() logentry.LSN { return logentry.LSN(catVer.Load()) },
-			CommittedLSN:   func() logentry.LSN { return 2 },
-			Leading:        func() (shardcommit.Leader, error) { return fl, nil },
-			View:           func() (*statemachine.View, error) { return nil, errors.New("unexpected view") },
+			ID:                 "shard_1",
+			IsGlobal:           false,
+			CatalogVersion:     func() logentry.LSN { return logentry.LSN(catVer.Load()) },
+			CommittedLSN:       func() logentry.LSN { return 2 },
+			Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+			View:               func() (*statemachine.View, error) { return nil, errors.New("unexpected view") },
+			WaitCatalogApplied: nil,
 			WaitAppliedLSN: func(_ context.Context, target logentry.LSN) error {
 				catVer.Store(uint64(target))
 				return nil

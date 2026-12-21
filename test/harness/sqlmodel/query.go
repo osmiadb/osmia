@@ -927,33 +927,6 @@ func sortRelation(keys []sortKey, in [][]Value) ([][]Value, func(a, b []Value) i
 	return rows, order, nil
 }
 
-// SortOrder returns the order of the values a and b of one column of
-// ORDER BY with explicit NULL placement.
-func SortOrder(a, b Value, desc, nullsFirst bool) (int, error) {
-	switch {
-	case a.IsNull() && b.IsNull():
-		return 0, nil
-	case a.IsNull():
-		if nullsFirst {
-			return -1, nil
-		}
-		return 1, nil
-	case b.IsNull():
-		if nullsFirst {
-			return 1, nil
-		}
-		return -1, nil
-	}
-	c, err := CompareValues(a, b)
-	if err != nil {
-		return 0, err
-	}
-	if desc {
-		c = -c
-	}
-	return c, nil
-}
-
 // count returns the value of LIMIT e, or none when e is nil.
 func (qr *queryRun) count(e syntax.Expr, none int) (int, error) {
 	if e == nil {

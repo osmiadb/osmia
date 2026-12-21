@@ -186,7 +186,7 @@ func (b *Bound) Order() ([]SortKey, error) {
 	out := make([]SortKey, len(qb.order))
 	for i, k := range qb.order {
 		if k.pos >= len(qb.cols) {
-			return nil, NotRunForm("ORDER BY of an expression that is no column of the result")
+			return nil, fmt.Errorf("ORDER BY item %d is an expression that is not a column of the result", i)
 		}
 		out[i] = SortKey{Pos: k.pos, Desc: k.desc, NullsFirst: k.nullsFirst}
 	}
@@ -847,13 +847,10 @@ func (bd *binder) selectColumns(s *syntax.Select, sb *selectBind, sc *scope) ([]
 		}
 		c := catalog.NewColumn(0, colName, types.Type{})
 		t, err := bd.typeOf(it.Expr, sc)
-		switch {
-		case errors.Is(err, errNotRun):
-		case err != nil:
+		if err != nil {
 			return nil, err
-		default:
-			c.Type = t
 		}
+		c.Type = t
 		cols = append(cols, c)
 	}
 	return slices.Clip(cols), nil
@@ -896,7 +893,7 @@ func (bd *binder) typeOf(e syntax.Expr, sc *scope) (types.Type, error) {
 		g := &rowGroup{}
 		for _, k := range sc.keys {
 			t, err := bd.typeOf(k.expr, &scope{items: sc.items, outer: sc.outer, ctes: sc.ctes})
-			if err != nil && !errors.Is(err, errNotRun) {
+			if err != nil {
 				return types.Type{}, err
 			}
 			g.keys = append(g.keys, give(history.NullValue(), t))

@@ -1,0 +1,339 @@
+package conns
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"testing"
+	"testing/synctest"
+)
+
+// connsAnswer is what the handler of /answer writes.
+const connsAnswer = "the answer"
+
+// connsResult is the body of a response, or the error that ended the
+// request.
+type connsResult struct {
+	body string
+	err  error
+}
+
+type pipeListener struct {
+	queue chan net.Conn
+	once  sync.Once
+}
+
+func newPipeListener() *pipeListener { return &pipeListener{queue: make(chan net.Conn, 1)} }
+
+func (l *pipeListener) dial() net.Conn {
+	client, server := net.Pipe()
+	l.queue <- server
+	return client
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	conn, ok := <-l.queue
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return conn, nil
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.queue) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "127.0.0.1:0" }
+
+// connsGet sends GET p with tr, and sends its result to results.
+func connsGet(tr *http.Transport, p string, results chan<- connsResult) {
+	req, err := http.NewRequest(http.MethodGet, "http://pipe"+p, nil)
+	if err != nil {
+		results <- connsResult{err: err}
+		return
+	}
+	res, err := tr.RoundTrip(req)
+	if err != nil {
+		results <- connsResult{err: err}
+		return
+	}
+	b, err := io.ReadAll(res.Body)
+	results <- connsResult{body: string(b), err: errors.Join(err, res.Body.Close())}
+}
+
+// TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer runs three
+// requests at the limit of the wait after SIGTERM. An HTTP/2 connection
+// carries the request that answers, and another request. An HTTP/1.1
+// connection carries a third request. CloseAfter closes the HTTP/1.1
+// connection at once, and ends the other request on the HTTP/2 connection.
+// The answer still reaches the client, and CloseAfter returns after the
+// HTTP/2 connection closed.
+func TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New()
+		answers := make(chan context.Context, 1)
+		release := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /answer", func(w http.ResponseWriter, r *http.Request) {
+			answers <- r.Context()
+			<-release
+			if _, err := io.WriteString(w, connsAnswer); err != nil {
+				t.Errorf("write the answer: %v", err)
+			}
+		})
+		mux.HandleFunc("GET /other", func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+		ln := newPipeListener()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+
+		dial := func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }
+		var h2, h1 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		h1.SetHTTP1(true)
+		trH2 := &http.Transport{Protocols: &h2, DialContext: dial}
+		trH1 := &http.Transport{Protocols: &h1, DialContext: dial}
+		defer trH2.CloseIdleConnections()
+		defer trH1.CloseIdleConnections()
+		otherH2, answer, otherH1 := make(chan connsResult, 1), make(chan connsResult, 1), make(chan connsResult, 1)
+		go connsGet(trH2, "/other", otherH2)
+		synctest.Wait()
+		// The transport has its connection, so the answer comes on it.
+		go connsGet(trH2, "/answer", answer)
+		go connsGet(trH1, "/other", otherH1)
+		answerCtx := <-answers
+		synctest.Wait()
+
+		// The limit passed: Shutdown has begun.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := hs.Shutdown(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Shutdown with an ended context = %v, want the end of the context", err)
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- cs.CloseAfter([]context.Context{answerCtx}) }()
+		synctest.Wait()
+		if got := <-otherH1; got.err == nil {
+			t.Errorf("the request on the HTTP/1.1 connection got %q, want the end of the connection", got.body)
+		}
+		if len(otherH2) != 1 {
+			t.Error("the other request on the HTTP/2 connection of the answer did not end")
+		}
+		if len(closed) != 0 {
+			t.Fatal("CloseAfter returned before the answer")
+		}
+
+		close(release)
+		if got := <-answer; got.err != nil || got.body != connsAnswer {
+			t.Errorf("the request that answers got %q and the error %v, want %q", got.body, got.err, connsAnswer)
+		}
+		if err := <-closed; err != nil {
+			t.Errorf("CloseAfter = %v, want nil", err)
+		}
+		if err := hs.Close(); err != nil {
+			t.Errorf("close the server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}
+
+// TestBeginConsumeSendReturnsFalseAfterEndConsumes verifies that
+// BeginConsumeSend returns false without setting req.sending or expiring the
+// write deadline once EndConsumes has already ended Consume streams (SIGTERM
+// before SubscribeResult send), and that EndConsumeSend clears req.sending so
+// a subsequent EndConsumes leaves the write deadline intact.
+func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		stopCause := errors.New("stop consume")
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /consume", func(w http.ResponseWriter, r *http.Request) {
+			consumeCtx, cancelConsume, stopped := cs.AttachConsume(r.Context(), stopCause)
+			defer cancelConsume(nil)
+			req, ok := r.Context().Value(requestKey{}).(*request)
+			if !ok {
+				t.Errorf("request missing from context")
+				return
+			}
+			if !cs.BeginConsumeSend(r.Context()) {
+				t.Errorf("BeginConsumeSend before EndConsumes = false, want true")
+				return
+			}
+			if !req.sending {
+				t.Errorf("req.sending after BeginConsumeSend = false, want true")
+			}
+			cs.EndConsumeSend(r.Context())
+			if req.sending {
+				t.Errorf("req.sending after EndConsumeSend = true, want false")
+			}
+			close(entered)
+			<-release
+			select {
+			case <-stopped:
+			default:
+				t.Errorf("stopped channel is open after EndConsumes")
+			}
+			if !errors.Is(context.Cause(consumeCtx), stopCause) {
+				t.Errorf("consumeCtx cause after EndConsumes = %v, want %v", context.Cause(consumeCtx), stopCause)
+			}
+			if cs.BeginConsumeSend(r.Context()) {
+				t.Errorf("BeginConsumeSend after EndConsumes = true, want false")
+			}
+			if req.sending {
+				t.Errorf("req.sending after rejected BeginConsumeSend = true, want false")
+			}
+			if _, err := io.WriteString(w, connsAnswer); err != nil {
+				t.Errorf("write response after rejected BeginConsumeSend: %v", err)
+			}
+		})
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+		ln := newPipeListener()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{Protocols: &h2, DialContext: func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }}
+		defer tr.CloseIdleConnections()
+
+		resCh := make(chan connsResult, 1)
+		go connsGet(tr, "/consume", resCh)
+		<-entered
+		synctest.Wait()
+
+		cs.Stop()
+		if err := cs.EndConsumes(); err != nil {
+			t.Fatalf("EndConsumes = %v, want nil", err)
+		}
+		close(release)
+
+		if got := <-resCh; got.err != nil || got.body != connsAnswer {
+			t.Fatalf("response after rejected BeginConsumeSend = %+v, want %q and nil err", got, connsAnswer)
+		}
+		if err := hs.Close(); err != nil {
+			t.Errorf("close the server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}
+
+// TestStopWaitsForNormalRequestsAndSkipsConsume verifies that Stop waits for
+// normal requests, unblocks as soon as the only remaining request promotes to
+// a Consume stream, marks subsequent requests as Refused, and that
+// AttachConsume called after EndConsumes immediately cancels its context.
+func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New()
+		stopCause := errors.New("stop consume")
+		promote := make(chan struct{})
+		releaseConsume := make(chan struct{})
+		inHandler := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /stream", func(_ http.ResponseWriter, r *http.Request) {
+			close(inHandler)
+			<-promote
+			consumeCtx, cancelConsume, _ := cs.AttachConsume(r.Context(), stopCause)
+			defer cancelConsume(nil)
+			<-consumeCtx.Done()
+			if !errors.Is(context.Cause(consumeCtx), stopCause) {
+				t.Errorf("consumeCtx cause = %v, want %v", context.Cause(consumeCtx), stopCause)
+			}
+			<-releaseConsume
+		})
+		mux.HandleFunc("GET /late", func(_ http.ResponseWriter, r *http.Request) {
+			if !cs.Refused(r.Context()) {
+				t.Errorf("request after Stop was not marked Refused")
+			}
+			consumeCtx, cancelConsume, stopped := cs.AttachConsume(r.Context(), stopCause)
+			defer cancelConsume(nil)
+			select {
+			case <-stopped:
+			default:
+				t.Errorf("stopped channel is open for late AttachConsume")
+			}
+			if !errors.Is(context.Cause(consumeCtx), stopCause) {
+				t.Errorf("late consumeCtx cause = %v, want %v", context.Cause(consumeCtx), stopCause)
+			}
+		})
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+		ln := newPipeListener()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{Protocols: &h2, DialContext: func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }}
+		defer tr.CloseIdleConnections()
+
+		streamRes := make(chan connsResult, 1)
+		go connsGet(tr, "/stream", streamRes)
+		<-inHandler
+		synctest.Wait()
+
+		ended := cs.Stop()
+		select {
+		case <-ended:
+			t.Fatal("ended closed while a normal request was still active")
+		default:
+		}
+		// Calling Stop a second time returns the same ended channel.
+		if again := cs.Stop(); again != ended {
+			t.Fatal("second Stop returned a different ended channel")
+		}
+
+		close(promote)
+		synctest.Wait()
+		select {
+		case <-ended:
+		default:
+			t.Fatal("ended stayed open after the active request promoted to Consume")
+		}
+
+		if err := cs.EndConsumes(); err != nil {
+			t.Fatalf("EndConsumes = %v, want nil", err)
+		}
+		// Calling EndConsumes a second time is a no-op.
+		if err := cs.EndConsumes(); err != nil {
+			t.Fatalf("second EndConsumes = %v, want nil", err)
+		}
+		lateRes := make(chan connsResult, 1)
+		go connsGet(tr, "/late", lateRes)
+		if got := <-lateRes; got.err != nil {
+			t.Fatalf("late request failed: %v", got.err)
+		}
+
+		close(releaseConsume)
+		if got := <-streamRes; got.err != nil {
+			t.Fatalf("stream request failed: %v", got.err)
+		}
+		if err := hs.Close(); err != nil {
+			t.Errorf("close the server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}

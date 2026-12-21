@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sync"
-	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
 
@@ -14,13 +12,16 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
+	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 	"github.com/osmiadb/osmia/internal/version"
 )
 
@@ -28,67 +29,14 @@ import (
 // returns UNIMPLEMENTED.
 type databaseService struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
-	d Deps
-	// leader runs the transactions and the queries, and delivery the
-	// deliveries and the settlements of the Consumers. Each is nil until the
-	// storage is open.
-	leader   atomic.Pointer[queryprocessor.Processor]
-	delivery atomic.Pointer[delivery.Service]
-	// conns tells the streams of Consume when the server ends them.
-	conns *conns
-	// consumeStreams is the number of the open streams of Consume, at most
-	// maxConsumeStreams.
-	consumeStreams    atomic.Int64
-	maxConsumeStreams int
-	// creditReaders are the goroutines that read the credits of the streams
-	// of Consume.
-	creditReaders creditReaders
+	d     Deps
+	lc    *lifecycle.Lifecycle
+	conns *conns.Conns
+	cg    *consumegate.Gate
 }
 
-// creditReaders runs the goroutines that read the credits of the streams of
-// Consume, and lets the stop of the server wait for them. A reader can
-// outlive the handler of its stream: the read of the stream ends only after
-// the handler returns. So the handler does not wait for its reader, and the
-// stop of the server waits for every reader after the handlers ended.
-type creditReaders struct {
-	mu      sync.Mutex
-	stopped bool
-	wg      sync.WaitGroup
-}
-
-// start runs read on a goroutine of rs, and reports true. After wait began,
-// it runs nothing, and reports false.
-func (rs *creditReaders) start(read func()) bool {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	if rs.stopped {
-		return false
-	}
-	//detcheck:allow the receive of the credits of a Consume stream, which the stop of the server waits for
-	rs.wg.Go(read)
-	return true
-}
-
-// wait starts no more reader, and waits until each reader returned. The
-// caller ends the handlers of the streams first, because a reader waits for
-// the end of its handler.
-func (rs *creditReaders) wait() {
-	rs.mu.Lock()
-	rs.stopped = true
-	rs.mu.Unlock()
-	rs.wg.Wait()
-}
-
-// defaultMaxConsumeStreams is the most streams of Consume that one node has
-// open, when Deps does not set it.
-const defaultMaxConsumeStreams = 10_000
-
-func newDatabaseService(d Deps, cs *conns) *databaseService {
-	s := &databaseService{d: d, conns: cs, maxConsumeStreams: d.MaxConsumeStreams}
-	if s.maxConsumeStreams <= 0 {
-		s.maxConsumeStreams = defaultMaxConsumeStreams
-	}
-	return s
+func newDatabaseService(d Deps, lc *lifecycle.Lifecycle, cs *conns.Conns, cg *consumegate.Gate) *databaseService {
+	return &databaseService{d: d, lc: lc, conns: cs, cg: cg}
 }
 
 // GetServerInfo returns the version of this build and the level of the
@@ -116,7 +64,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		return nil, err
 	}
 	var res *osmiav1.ExecuteTxResponse
-	key, err := batchIdempotency(req, fence, &res)
+	key, err := idempotency.Batch(req, fence, &res)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +72,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.running()
+	l, err := s.lc.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +172,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 		return nil, err
 	}
 	var res *osmiav1.ExecuteCatalogTxResponse
-	key, err := catalogIdempotency(req, &res)
+	key, err := idempotency.Catalog(req, &res)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +180,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.running()
+	l, err := s.lc.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -267,14 +215,14 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	if _, _, _, err := idempotencyKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "StartJobRequest"); err != nil {
+	if _, err := idempotency.ParseKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "StartJobRequest"); err != nil {
 		return nil, err
 	}
 	ps, err := params(req.GetParams(), dberr.Sprintf("the statement"))
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.running()
+	l, err := s.lc.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -302,7 +250,7 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.running()
+	l, err := s.lc.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +268,7 @@ func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlReque
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.running()
+	l, err := s.lc.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -604,24 +552,4 @@ func fenceDigest(raw string, k *osmiav1.TenantKey, message dberr.ConstMsg) (fenc
 		return fencetoken.Digest{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field fence_token of %s is set, and the request has no tenant; a fence token passes the fence of one tenant, so set the field tenant", dberr.Const(message)))
 	}
 	return fencetoken.Parse(raw)
-}
-
-// running returns the leader. It fails with LEADER_UNAVAILABLE before the
-// storage is open.
-func (s *databaseService) running() (*queryprocessor.Processor, error) {
-	l := s.leader.Load()
-	if l == nil {
-		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
-	}
-	return l, nil
-}
-
-// consumers returns the delivery service, which runs the Consumers. It fails
-// with LEADER_UNAVAILABLE before the storage is open.
-func (s *databaseService) consumers() (*delivery.Service, error) {
-	d := s.delivery.Load()
-	if d == nil {
-		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
-	}
-	return d, nil
 }

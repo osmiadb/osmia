@@ -38,7 +38,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if err != nil {
 		return err
 	}
-	l, err := s.running()
+	l, err := s.lc.Leader()
 	if err != nil {
 		return err
 	}

@@ -21,6 +21,9 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
+	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 )
 
 // testHalter returns a Halter whose exit function records the codes instead
@@ -162,10 +165,12 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		}
 
 		ln := newPipeListener()
-		st := newState(d)
-		hs := newHTTPServer(d, reg, st, newDatabaseService(d, st.conns), newTestService(d))
-		served := make(chan error, 1)
-		go func() { served <- hs.Serve(ln) }()
+		cs := conns.New()
+		cg := consumegate.New(d.MaxConsumeStreams)
+		lc := lifecycle.New(lifecycle.Deps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
+		hs := newHTTPServer(d, reg, cs, cg, lc, newDatabaseService(d, lc, cs, cg), newTestService(d, lc))
+		lc.SetHTTPServer(hs)
+		lc.Start(ln)
 		for p, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusServiceUnavailable} {
 			if got := pipeGet(t, ln, p); got != want {
 				t.Errorf("GET %s while the server starts = %d, want %d", p, got, want)
@@ -175,7 +180,7 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stopped := make(chan error, 1)
-		go func() { stopped <- serve(ctx, d, st, hs, ln, served, nil, func() []context.Context { return nil }) }()
+		go func() { stopped <- lc.Serve(ctx, nil, func() []context.Context { return nil }) }()
 		for {
 			var fields map[string]any
 			line := <-log.lines
@@ -263,10 +268,12 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 			t.Fatalf("make the registry of the metrics: %v", err)
 		}
 		ln := newPipeListener()
-		st := newState(d)
-		hs := newHTTPServer(d, reg, st, newDatabaseService(d, st.conns), newTestService(d))
-		served := make(chan error, 1)
-		go func() { served <- hs.Serve(ln) }()
+		cs := conns.New()
+		cg := consumegate.New(d.MaxConsumeStreams)
+		lc := lifecycle.New(lifecycle.Deps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
+		hs := newHTTPServer(d, reg, cs, cg, lc, newDatabaseService(d, lc, cs, cg), newTestService(d, lc))
+		lc.SetHTTPServer(hs)
+		lc.Start(ln)
 
 		read := fmt.Errorf("read the block at the offset 9578 of the data file 1.data: %w", errors.Join(diskerr.ErrDataCorrupted, errors.New("checksum")))
 		err = h.Stop(t.Context(), read)
@@ -277,8 +284,8 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stopped := make(chan error, 1)
-		go func() { stopped <- serve(ctx, d, st, hs, ln, served, nil, func() []context.Context { return nil }) }()
-		<-st.started
+		go func() { stopped <- lc.Serve(ctx, nil, func() []context.Context { return nil }) }()
+		<-lc.Started()
 		cancel()
 		if err := <-stopped; err != nil {
 			t.Errorf("serve returned %v after the end of its context, want nil", err)
@@ -299,22 +306,6 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 			t.Errorf("the exit codes are %v, want [1]", codes)
 		}
 	})
-}
-
-// TestCreditReadersStartNoReaderAfterTheWait waits for the readers of
-// credits, and then starts one: it does not run, and the start reports
-// false, so that the handler of the stream ends it.
-func TestCreditReadersStartNoReaderAfterTheWait(t *testing.T) {
-	var rs creditReaders
-	rs.wait()
-	ran := false
-	if rs.start(func() { ran = true }) {
-		t.Error("start after wait reported true, want false")
-	}
-	rs.wait()
-	if ran {
-		t.Error("start after wait ran the reader")
-	}
 }
 
 // A host name of --listen must resolve to at least one address, and only to

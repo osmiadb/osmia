@@ -85,7 +85,7 @@
 //     events (TN-2). A read of dead_letters() after the load returns what
 //     the entries hold (TX-2).
 //     It follows the fence of each tenant through the committed entries
-//     (fencecheck.go): a request of a tenant commits, and succeeds, only on
+//     (package fencecheck): a request of a tenant commits, and succeeds, only on
 //     a fence that passes its fence_token, and fails with TENANT_FENCED only
 //     on one that refuses it, FENCE TENANT and UNFENCE TENANT write the
 //     fences that their requests give, no entry delivers an event of a
@@ -97,7 +97,7 @@
 //     counter in its entry, and the numbers after it in the batch are above
 //     its value, and a read of system.auto_increments returns the values of
 //     the counters in the scope of its mode at a state of its window
-//     (tablecheck.go).
+//     (package tablecheck).
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the
@@ -153,17 +153,18 @@
 //  1. attribute decodes each commit, finds its marker, gives it to the
 //     operation of the marker and to each send of its key, and matches the
 //     sends of each key that committed more than once to its commits
-//     (assignMultiCommitOps).
+//     (idempotency.Tracker.AssignMultiCommitOps).
 //  2. apply builds the state of the commits in their order and checks each
 //     entry against the statements of its batch, on the state before it. The
 //     floor of the reads of the SHARED tables of a commit starts at the send
-//     that the first pass gave it (committerStart).
+//     that the first pass gave it (idempotency.Tracker.CommitterStart).
 //  3. The checks of the reads, of the pages, of the Streams, of the
 //     outbox, of the Consumers, and of the Schedules, and the plan of the
 //     serial run (SerialPlan), read the state of every commit.
 //
-// The checks of the outbox (outboxcheck.go) read the entries only of a run
-// whose history holds a request of the outbox (usesOutbox): the second pass
+// The checks of the outbox (package outboxcheck) read the entries only of a
+// run whose history holds a request of the outbox (outboxcheck.UsesOutbox):
+// the second pass
 // applies each entry to them, and the third gives them the DROP OUTBOX
 // statements of the history, each with the commit times of the requests
 // around it, and the commit time after which the history says that the
@@ -172,7 +173,8 @@
 // A statement of a transaction that ran across RENAME TO or RENAME COLUMN
 // of a table, or of a Stream or a Queue of the changes, binds against the
 // catalog of its snapshot, with the Streams and the Queues of that state
-// (eventsCatalog), and runs by the IDs of that binding (renamedSteps): a
+// (ddlcheck.Checker.EventsCatalog), and runs by the IDs of that binding
+// (tablecheck.RenamedSteps): a
 // query of the tables or of the events, a write of a table, and an EMIT.
 // The serial run sends it, and the checks of the Streams read its EMIT, in
 // the canonical text of the names of the state before its entry
@@ -180,10 +182,10 @@
 // by AS. A commit on a Data Shard that reads a SHARED table runs so on the
 // latest Shard 0 state, or on a Shard 0 state with the names of the
 // snapshot (checkEntry), whose rows it reads by the ID of the table in the
-// columns of the state before its entry (sharedAt). When the Meta commits
-// after the snapshot change no object of the commit but the SHARED tables
-// that it reads, the commit comes before them in the serial order with its
-// own statements (linearizesBefore).
+// columns of the state before its entry (sharedcheck.SharedAt). When the
+// Meta commits after the snapshot change no object of the commit but the
+// SHARED tables that it reads, the commit comes before them in the serial
+// order with its own statements (sharedcheck.LinearizesBefore).
 //
 // The fixtures of testdata/scripts are histories of runs of scripts on a
 // server, which test/harness writes (TestCheckScriptFixtures), for the

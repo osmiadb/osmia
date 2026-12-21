@@ -14,7 +14,7 @@ import (
 
 // BoundSteps returns the statements of the commit at lsn of a transaction
 // that ran across a rename, in the names of the state before its entry
-// (renamedSteps), and false for another commit.
+// (tablecheck.RenamedSteps), and false for another commit.
 func (c *TxChecker) BoundSteps(lsn logentry.LSN) ([]history.Step, bool) {
 	return c.idem.BoundSteps(lsn)
 }

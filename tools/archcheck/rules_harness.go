@@ -11,14 +11,14 @@ const (
 	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
 	conformancePolicy       = "test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/testkit/procrunner, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
 	conformanceModulePolicy = "test/conformance may import of the module only test/querygen"
-	generatorPolicy         = "the code of test/querygen, which test/conformance runs, may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, and internal/testkit/testport"
+	generatorPolicy         = "the code of test/querygen, which test/conformance runs, may import only internal/gen/defs/sqltypes"
 	generatorModulePolicy   = "the code of test/querygen, which test/conformance runs, may import no package of the module outside internal/"
 	rangegenPolicy          = "the code of test/rangegen may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, internal/testkit/testport, internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, and internal/queryprocessor/types"
 	rangegenModulePolicy    = "the code of test/rangegen may import of the module only test/harness/history and test/harness/sqlmodel"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/ids, internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
 	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload; test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
-	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/fencetoken, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access/codec, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/... (except internal/testkit/backgroundtest)"
+	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access/codec, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/leakcheck"
 	workloadModulePolicy    = "test/harness/workload may import of the module only test/harness/history and test/harness/sqlmodel"
 	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	historyModulePolicy     = "test/harness/history may import no package of the module outside internal/"
@@ -26,17 +26,38 @@ const (
 	sqlmodelModulePolicy    = "test/harness/sqlmodel may import of the module only test/harness/history"
 )
 
+// internalAllowlist holds the exact packages and subtree prefixes under
+// internal/ that a command or test suite may import.
+type internalAllowlist struct {
+	exact    []string
+	subtrees []string
+}
+
+func (a internalAllowlist) allows(to string) bool {
+	return slices.Contains(a.exact, to) || under(to, a.subtrees)
+}
+
+var historyInternal = internalAllowlist{
+	exact:    []string{"opt", "testkit/leakcheck"},
+	subtrees: []string{"format", "gen"},
+}
+
 // historyAllowedInternal reports whether test/harness/history may import
 // internal/<to>: the byte formats and the generated definitions, which a
 // history holds, the values that may be missing, which a record of a history
 // holds, and the check of the goroutines of its tests.
 func historyAllowedInternal(to string) bool {
-	return under(to, []string{"format", "gen", "opt", "testkit/leakcheck"})
+	return historyInternal.allows(to)
 }
 
 // historyAllowedModule reports whether test/harness/history may import the
 // package <to> of the module outside internal/: none.
 func historyAllowedModule(string, string) bool { return false }
+
+var sqlmodelInternal = internalAllowlist{
+	exact:    []string{"opt", "queryprocessor/catalog", "queryprocessor/sql/syntax", "testkit/leakcheck"},
+	subtrees: []string{"format", "gen", "queryprocessor/types"},
+}
 
 // sqlmodelAllowedInternal reports whether test/harness/sqlmodel may import
 // internal/<to>. The model computes what a statement gives from the rules
@@ -44,7 +65,7 @@ func historyAllowedModule(string, string) bool { return false }
 // the values of the types, and never imports the code of the server that
 // binds, plans, runs, and stores the statements, whose defects it must see.
 func sqlmodelAllowedInternal(to string) bool {
-	return under(to, []string{"queryprocessor/sql/syntax", "queryprocessor/types", "format", "gen", "opt", "testkit/leakcheck"}) || to == "queryprocessor/catalog"
+	return sqlmodelInternal.allows(to)
 }
 
 // sqlmodelAllowedModule reports whether test/harness/sqlmodel may import the
@@ -53,19 +74,17 @@ func sqlmodelAllowedModule(_, to string) bool {
 	return under(to, []string{"test/harness/history"})
 }
 
+var workloadInternal = internalAllowlist{
+	exact:    []string{"opt", "queryprocessor/access/codec", "queryprocessor/catalog", "queryprocessor/sql/syntax", "testkit/leakcheck"},
+	subtrees: []string{"format", "gen", "queryprocessor/types"},
+}
+
 // workloadAllowedInternal reports whether test/harness/workload may import
-// internal/<to>: value, codec, syntax, catalog, event-decoding, and testkit
-// packages (excluding backgroundtest), and no live server, node, delivery,
-// outbox, Adjudicator, Storage, binder, planner, executor, sysview, or DDL.
+// internal/<to>: value, codec, syntax, catalog, event-decoding, and leakcheck
+// packages, and no live server, node, delivery, outbox, Adjudicator, Storage,
+// binder, planner, executor, sysview, DDL, or backgroundtest.
 func workloadAllowedInternal(to string) bool {
-	if to == "testkit/backgroundtest" || strings.HasPrefix(to, "testkit/backgroundtest/") {
-		return false
-	}
-	return under(to, []string{"format", "gen", "queryprocessor/types", "queryprocessor/sql/syntax", "testkit"}) ||
-		to == "opt" ||
-		to == "fencetoken" ||
-		to == "queryprocessor/catalog" ||
-		to == "queryprocessor/access/codec"
+	return workloadInternal.allows(to)
 }
 
 // workloadAllowedModule reports whether test/harness/workload may import the
@@ -188,10 +207,15 @@ var cmdInternal = []string{
 	"testkit/testport",
 }
 
+var cmdAllowlist = internalAllowlist{
+	exact:    cmdInternal,
+	subtrees: []string{"gen"},
+}
+
 // cmdAllowedInternal reports whether a command may import internal/<to>: a
 // package under internal/gen, or of cmdInternal.
 func cmdAllowedInternal(to string) bool {
-	return isGen(to) || slices.Contains(cmdInternal, to)
+	return cmdAllowlist.allows(to)
 }
 
 // cmdTestAllowedInternal reports whether the test files of a command may
@@ -201,11 +225,16 @@ func cmdTestAllowedInternal(to string) bool {
 	return cmdAllowedInternal(imported(to)) || isTestOnly(to) && strings.HasPrefix(to, "testkit/")
 }
 
+var conformanceInternal = internalAllowlist{
+	exact:    []string{"environment/clock", "testkit/leakcheck", "testkit/procrunner", "testkit/testworkers"},
+	subtrees: []string{"gen/defs", "gen/osmia/v1"},
+}
+
 // conformanceAllowedInternal reports whether test/conformance may import
 // internal/<to>. Only test-runner plumbing and generated definitions are
 // permitted so conformance tests stay black-box.
 func conformanceAllowedInternal(to string) bool {
-	return under(to, []string{"testkit/leakcheck", "testkit/testworkers", "testkit/procrunner", "environment/clock", "gen/osmia/v1", "gen/defs"})
+	return conformanceInternal.allows(to)
 }
 
 // conformanceAllowedModule reports whether test/conformance may import the
@@ -217,34 +246,43 @@ func conformanceAllowedModule(_, to string) bool {
 
 // generatorInternal are the packages of internal/ that the code of the
 // generator test/querygen may import. Black-box conformance tests run
-// test/querygen, so its code imports no package that runs the server: only a
-// byte format, the generated list of the types of SQL, the choices of a
-// test, and the test ports. Its own test files run a node and may import
-// more.
+// test/querygen, so its code imports no package that runs the server: only the
+// generated list of the types of SQL. Its own test files run a node and may
+// import more.
 var generatorInternal = []string{
-	"format/keyspace/bitmap",
 	"gen/defs/sqltypes",
-	"testkit/choice",
-	"testkit/testport",
+}
+
+var generatorAllowlist = internalAllowlist{
+	exact: generatorInternal,
 }
 
 // generatorAllowedInternal reports whether the code of test/querygen may
 // import internal/<to>: a package of generatorInternal.
-func generatorAllowedInternal(to string) bool { return slices.Contains(generatorInternal, to) }
+func generatorAllowedInternal(to string) bool { return generatorAllowlist.allows(to) }
 
 // generatorAllowedModule reports whether the code of test/querygen may import
 // the package <to> of the module outside internal/: none, so that no import
 // of test/conformance reaches the harness that runs a server.
 func generatorAllowedModule(string, string) bool { return false }
 
+var rangegenInternal = internalAllowlist{
+	exact: slices.Concat(generatorInternal, []string{
+		"format/keyspace/bitmap",
+		"queryprocessor/catalog",
+		"queryprocessor/sql/syntax",
+		"queryprocessor/types",
+		"testkit/choice",
+		"testkit/testport",
+	}),
+}
+
 // rangegenAllowedInternal reports whether the code of test/rangegen may
-// import internal/<to>: generatorInternal plus the passive SQL definitions
-// (syntax, catalog, and types) used to bind predicates against sqlmodel.
+// import internal/<to>: generatorInternal plus the bitmap format, test
+// choice/port helpers, and passive SQL definitions (syntax, catalog, and
+// types) used to bind predicates against sqlmodel.
 func rangegenAllowedInternal(to string) bool {
-	return slices.Contains(generatorInternal, to) ||
-		to == "queryprocessor/sql/syntax" ||
-		to == "queryprocessor/catalog" ||
-		to == "queryprocessor/types"
+	return rangegenInternal.allows(to)
 }
 
 // rangegenAllowedModule reports whether the code of test/rangegen may import
@@ -254,12 +292,17 @@ func rangegenAllowedModule(_, to string) bool {
 	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
 }
 
+var boundaryInternal = internalAllowlist{
+	exact:    []string{"format/ids", "format/logentry"},
+	subtrees: []string{"environment", "journal", "testkit"},
+}
+
 // boundaryAllowedInternal reports whether test/boundary may import
 // internal/<to>. Boundary tests check the Journal contract with a recorder in
 // place of Storage and never import Storage, Adjudicator, Query Processor, or
 // node packages.
 func boundaryAllowedInternal(to string) bool {
-	return under(to, []string{"journal", "format/ids", "format/logentry", "environment", "testkit"})
+	return boundaryInternal.allows(to)
 }
 
 type harnessAllowlist struct {
@@ -276,7 +319,6 @@ var harnessAllowlists = []harnessAllowlist{
 
 var forbiddenLiveServer = []string{
 	"queryprocessor",
-	"queryprocessor/auth",
 	"queryprocessor/sql/bind",
 	"queryprocessor/sql/plan",
 	"queryprocessor/sql/exec",

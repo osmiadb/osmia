@@ -9,10 +9,10 @@
 //   - CommitOf catches the target shard up with Meta's catalog before building
 //     its request and retries via shardcommit.CommitRetry only when BuildAgain
 //     waits for a newer catalog version.
-//   - ConsumerTransition finishes a consumer work item only when the commit
+//   - Runner.RunConsumers finishes a consumer work item only when the commit
 //     answer has More=false; after ConsumerExpire finishes it notifies
 //     ConsumersReady so delivery resumes.
-//   - ScheduleTransition fires each due schedule at most once per pass on the
+//   - Runner.RunSchedules fires each due schedule at most once per pass on the
 //     global shard, recording NextDue on the pass cursor so subsequent firings
 //     are not lost behind concurrent triggers or settlements.
 package consumerupkeep

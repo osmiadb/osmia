@@ -2105,9 +2105,9 @@ func (cc *Checker) checkDLQStatements(env Env, lsn logentry.LSN, i int, s *cshar
 // from the DLQ, in the results of the send that made the commit
 // (commitResults). The sends of an idempotency key that committed again
 // after PURGE TENANT or the expiry of its record share the marker, so the
-// check runs after assignMultiCommitOps gave each commit its send. It
-// leaves out a commit whose send the history does not tell, and a send
-// without results of its own.
+// check runs after idempotency.Tracker.AssignMultiCommitOps gave each
+// commit its send. It leaves out a commit whose send the history does not
+// tell, and a send without results of its own.
 func (cc *Checker) checkDLQCounts(env Env) {
 	for _, d := range cc.dlqCounts {
 		i, got, ok := env.Hooks.CommitResults(d.lsn, d.op)

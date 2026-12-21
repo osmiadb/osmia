@@ -45,7 +45,7 @@ import (
 // overlap, so the runs grow with the renames and the Shard 0 commits, and
 // not with their product. The first run that gives the entry decides. A
 // commit that runs so on a candidate keeps its own statements when it
-// comes before the Meta commits after the snapshot (linearizesBefore).
+// comes before the Meta commits after the snapshot (sharedcheck.LinearizesBefore).
 func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *txmodel.EntryChanges) error {
 	stmts := c.probes.Statements()[i]
 	steps := c.ops[i].Request.Steps()

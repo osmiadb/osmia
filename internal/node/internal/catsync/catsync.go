@@ -5,8 +5,8 @@
 //   - RecordDelta keeps catalog mutations (excluding unrelated Meta keys) in
 //     increasing catalog version order, adding drop mutations for deleted
 //     Streams, Consumers, Queues, and Schedules read from Meta before apply.
-//   - SyncShard serializes catalog synchronization per Data Shard through a
-//     single-slot gate channel owned by Syncer.
+//   - syncShard (via SyncAllTo and SyncShardsTo) serializes catalog
+//     synchronization per Data Shard through a single-slot gate on Syncer.
 //   - ApplyDelta commits at most one entry per catalog version through
 //     shardcommit.Committer with RetryLoop, skipping definition puts in the
 //     conflict write set so concurrent DML rebuilds instead of aborting.

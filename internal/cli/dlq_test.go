@@ -801,3 +801,60 @@ func TestDLQTakesTheFenceTokenFromTheEnvironment(t *testing.T) {
 		t.Errorf("the fence tokens of the calls are %q, want %q", fences, want)
 	}
 }
+
+func TestDLQWhereFormatsCutoffAST(t *testing.T) {
+	var r dlqRun
+	if got := r.where(); got != "" {
+		t.Errorf("where() without conds = %q, want empty", got)
+	}
+	if got, want := r.whereWithCutoff(), " WHERE _dead_lettered_at <= $cutoff"; got != want {
+		t.Errorf("whereWithCutoff() without conds = %q, want %q", got, want)
+	}
+
+	orCond := mustParseExpr(t, "a = 1 OR b = 2")
+	r.conds = []syntax.Expr{orCond}
+	if got, want := r.where(), " WHERE a = 1 OR b = 2"; got != want {
+		t.Errorf("where() with OR cond = %q, want %q", got, want)
+	}
+	if got, want := r.whereWithCutoff(), " WHERE _dead_lettered_at <= $cutoff AND (a = 1 OR b = 2)"; got != want {
+		t.Errorf("whereWithCutoff() with OR cond = %q, want %q", got, want)
+	}
+
+	andCond := mustParseExpr(t, "a = 1 AND b = 2")
+	r.conds = []syntax.Expr{andCond}
+	if got, want := r.whereWithCutoff(), " WHERE _dead_lettered_at <= $cutoff AND (a = 1 AND b = 2)"; got != want {
+		t.Errorf("whereWithCutoff() with AND cond = %q, want %q", got, want)
+	}
+
+	r.conds = []syntax.Expr{orCond, andCond}
+	if got, want := r.where(), " WHERE (a = 1 OR b = 2) AND (a = 1 AND b = 2)"; got != want {
+		t.Errorf("where() with multiple conds = %q, want %q", got, want)
+	}
+}
+
+func mustParseExpr(t *testing.T, s string) syntax.Expr {
+	t.Helper()
+	e, perr := syntax.ParseExpression(s)
+	if perr != nil {
+		t.Fatalf("ParseExpression(%q): %v", s, perr)
+	}
+	return e
+}
+
+func TestDLQLimitOptValPresentAndAbsent(t *testing.T) {
+	sys := IO{LookupEnv: func(string) (string, bool) { return "", false }}
+	absent, err := parseDLQ(dlqDelete, []string{"app.w", "--yes"}, sys)
+	if err != nil {
+		t.Fatalf("parseDLQ without --limit: %v", err)
+	}
+	if absent.limit.IsSome() {
+		t.Errorf("limit without --limit = %v, want None", absent.limit)
+	}
+	present, err := parseDLQ(dlqDelete, []string{"app.w", "--yes", "--limit", "42"}, sys)
+	if err != nil {
+		t.Fatalf("parseDLQ with --limit 42: %v", err)
+	}
+	if v, ok := present.limit.Get(); !ok || v != 42 {
+		t.Errorf("limit with --limit 42 = (%d, %t), want (42, true)", v, ok)
+	}
+}

@@ -195,7 +195,7 @@ func deliveredMessage(d delivery.Delivered) *osmiav1.DeliveredMessage {
 	m := &osmiav1.DeliveredMessage{
 		Receipt:      d.Receipt,
 		EventId:      uuid.UUID(d.EventID).String(),
-		Seq:          d.Seq,
+		Seq:          uint64(d.Seq),
 		EmittedAt:    timestamppb.New(d.EmittedAt),
 		DeliverCount: d.DeliverCount,
 		DeferCount:   d.DeferCount,
@@ -214,15 +214,15 @@ func deliveredMessage(d delivery.Delivered) *osmiav1.DeliveredMessage {
 	for i, id := range d.CausedBy {
 		m.CausedBy[i] = uuid.UUID(id).String()
 	}
-	if d.HasTenant {
-		m.Tenant = &osmiav1.TenantKey{Type: d.TenantType, Id: d.Tenant}
+	if dt, ok := d.Tenant.Get(); ok {
+		m.Tenant = &osmiav1.TenantKey{Type: dt.TypeName, Id: dt.ID}
 	}
-	if d.HasTick {
+	if tk, ok := d.Tick.Get(); ok {
 		trigger := "cron"
-		if d.Trigger == delivery.TickManual {
+		if tk.Trigger == delivery.TickManual {
 			trigger = "manual"
 		}
-		m.ScheduledAt, m.Trigger = timestamppb.New(d.ScheduledAt), &trigger
+		m.ScheduledAt, m.Trigger = timestamppb.New(tk.ScheduledAt), &trigger
 	}
 	if len(d.Headers) > 0 {
 		m.Headers = make(map[string]string, len(d.Headers))

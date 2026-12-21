@@ -8,7 +8,6 @@ var storageComponents = map[string]Component{
 			"storage/columnar",
 			"storage/filepool",
 			"format/colpart",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/streamkey",
@@ -26,7 +25,6 @@ var storageComponents = map[string]Component{
 			"storage/kv/internal/memtable",
 		},
 		MayTestUse: []string{
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/tablekey",
@@ -96,14 +94,12 @@ var storageComponents = map[string]Component{
 		MayUse: []string{
 			"storage/filepool",
 			"format/colpart",
-			"format/ids",
 		},
 	},
 	"storage/internal/binaryfuse": {},
 	"format/colpart": {
-		MayUse: []string{"format/ids", "format/keyspace", "format/keyspace/bitmap"},
+		MayUse: []string{"format/keyspace", "format/keyspace/bitmap"},
 	},
-	"format/ids": {},
 	"format/keyspace": {
 		MayTestUse: []string{
 			"format/keyspace/consumerkey",
@@ -111,25 +107,20 @@ var storageComponents = map[string]Component{
 			"format/keyspace/tablekey",
 		},
 		MayUse: []string{
-			"format/ids",
 			"format/keyspace/internal/keyenc",
 		},
 	},
 	"format/keyspace/bitmap": {},
 	"format/keyspace/consumerkey": {
 		MayUse: []string{
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/internal/keyenc",
 			"format/keyspace/streamkey",
 		},
 	},
-	"format/keyspace/internal/keyenc": {
-		MayUse: []string{"format/ids"},
-	},
+	"format/keyspace/internal/keyenc": {},
 	"format/keyspace/outboxkey": {
 		MayUse: []string{
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/internal/keyenc",
 			"format/logentry",
@@ -137,14 +128,12 @@ var storageComponents = map[string]Component{
 	},
 	"format/keyspace/streamkey": {
 		MayUse: []string{
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/internal/keyenc",
 		},
 	},
 	"format/keyspace/tablekey": {
 		MayUse: []string{
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/internal/keyenc",
@@ -152,9 +141,8 @@ var storageComponents = map[string]Component{
 	},
 	"format/logentry": {
 		MayTestUse: []string{"format/keyspace", "format/keyspace/tablekey"},
-		MayUse:     []string{"format/ids"},
 	},
 	"format/shardmap": {
-		MayUse: []string{"format/keyspace", "format/ids"},
+		MayUse: []string{"format/keyspace"},
 	},
 }

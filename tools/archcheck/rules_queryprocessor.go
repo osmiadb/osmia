@@ -17,7 +17,6 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/types",
 			"commitrequest",
 			"format/colpart",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/consumerkey",
@@ -50,7 +49,6 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/types",
 			"commitrequest",
 			"format/colpart",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/consumerkey",
@@ -69,7 +67,6 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/catalog",
 			"queryprocessor/types",
 			"format/colpart",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/tablekey",
 		},
@@ -84,7 +81,6 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/catalog",
 			"queryprocessor/types/tenant",
 			"commitrequest",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/streamkey",
 			"format/keyspace/consumerkey",
@@ -92,7 +88,7 @@ var queryprocessorComponents = map[string]Component{
 		},
 	},
 	"queryprocessor/internal/keyroute": {
-		MayUse:     []string{"format/ids", "format/keyspace"},
+		MayUse:     []string{"format/keyspace"},
 		MayTestUse: []string{"format/keyspace/streamkey", "format/keyspace/tablekey"},
 	},
 	"queryprocessor/internal/stepbind": {
@@ -115,7 +111,6 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/account",
 			"commitrequest",
 			"format/colpart",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/consumerkey",
@@ -143,7 +138,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/types",
 			"format/keyspace",
 		},
-		MayTestUse: []string{"queryprocessor/types/tenant", "format/keyspace/tablekey", "format/ids"},
+		MayTestUse: []string{"queryprocessor/types/tenant", "format/keyspace/tablekey"},
 	},
 	"queryprocessor/scanplan": {
 		MayUse: []string{"queryprocessor/catalog"},
@@ -151,7 +146,6 @@ var queryprocessorComponents = map[string]Component{
 	"queryprocessor/catalog": {
 		MayUse: []string{
 			"queryprocessor/types",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",

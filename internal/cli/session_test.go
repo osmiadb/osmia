@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -352,7 +353,7 @@ func TestSessionSendsExtendOnWithExtend(t *testing.T) {
 		}
 	}
 	rec.calls = nil
-	s.pageToken, s.hasPageToken = "tok", true
+	s.pageToken = opt.Some("tok")
 	if err := s.run(ctx, "EXTEND ON w DELIVERY 'r'"); err == nil || len(rec.calls) != 0 {
 		t.Fatalf("EXTEND ON with --page-token = %v and the calls %v, want an error and no call", err, rec.calls)
 	}
@@ -384,11 +385,11 @@ func TestSessionSendsPauseAndResumeWithControl(t *testing.T) {
 		t.Fatalf("PAUSE CONSUMER with --tenant = %v and the calls %v, want an error and no call", err, rec.calls)
 	}
 	s.opts.tenant = nil
-	s.pageToken, s.hasPageToken = "tok", true
+	s.pageToken = opt.Some("tok")
 	if err := s.run(ctx, "PAUSE CONSUMER c"); err == nil || len(rec.calls) != 0 {
 		t.Fatalf("PAUSE CONSUMER with --page-token = %v and the calls %v, want an error and no call", err, rec.calls)
 	}
-	if s.hasPageToken {
+	if s.pageToken.IsSome() {
 		t.Fatal("the session keeps --page-token after PAUSE CONSUMER refused it")
 	}
 	for _, begin := range []string{"BEGIN", "BEGIN CATALOG"} {
@@ -1248,5 +1249,29 @@ func TestCommandsRefuseTheTag(t *testing.T) {
 	}
 	if len(rec.calls) != 0 {
 		t.Fatalf("a refused command sent %v", rec.calls)
+	}
+}
+
+func TestSessionPageTokenOptValDistinguishesEmptyFromAbsent(t *testing.T) {
+	s := session{pageSize: 10}
+	if size, tok, paginate := s.pageFor("SELECT 1"); size != 10 || tok != "" || paginate {
+		t.Fatalf("absent token on SELECT 1 = (%d, %q, %t), want (10, \"\", false)", size, tok, paginate)
+	}
+	s.pageToken = opt.Some("")
+	if size, tok, paginate := s.pageFor("SELECT 1"); size != 10 || tok != "" || !paginate {
+		t.Fatalf("empty present token on SELECT 1 = (%d, %q, %t), want (10, \"\", true)", size, tok, paginate)
+	}
+	if s.pageToken.IsSome() {
+		t.Fatal("empty present token was not cleared after pageFor")
+	}
+	s.pageToken = opt.Some("tok-1")
+	if size, tok, paginate := s.pageFor("SELECT 1"); size != 10 || tok != "tok-1" || !paginate {
+		t.Fatalf("present token on SELECT 1 = (%d, %q, %t), want (10, \"tok-1\", true)", size, tok, paginate)
+	}
+	if s.pageToken.IsSome() {
+		t.Fatal("present token was not cleared after pageFor")
+	}
+	if size, tok, paginate := s.pageFor("SELECT 1"); size != 10 || tok != "" || paginate {
+		t.Fatalf("second call after consume = (%d, %q, %t), want (10, \"\", false)", size, tok, paginate)
 	}
 }

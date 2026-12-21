@@ -204,7 +204,7 @@ func (d *streamDecider) promoteNext(s *runStream) kvstage.Step[bool] {
 		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
 		OrderingKey: ev.OrderingKey,
 	}
-	if _, ab, ok := d.becomeVisible(s, t, uint64(ev.Seq), ev.VisibleAt, byVisible).Unwrap(); !ok {
+	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, ev.VisibleAt, byVisible).Unwrap(); !ok {
 		return ab.Into[bool]()
 	}
 	d.putStats(t)

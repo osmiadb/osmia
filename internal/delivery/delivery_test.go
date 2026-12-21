@@ -318,7 +318,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 				LSN:  1,
 				Deliveries: []commitrequest.Delivery{
 					{Stream: fakeStreamID, Pos: 1, Seq: 1, Receipt: "gone", EventID: [16]byte{1}},
-					{Stream: fakeStreamID, Pos: 2, Seq: 2, Receipt: "live", EventID: [16]byte{2}, DeliverCount: 1, AckWaitMicros: 5_000_000, MaxDeliver: 7, OrderingKey: opt.Some("k1")},
+					{Stream: fakeStreamID, Pos: 2, Seq: 2, Tenant: keyspace.ForTenant(fakeTenantType, "acme"), Receipt: "live", EventID: [16]byte{2}, DeliverCount: 1, AckWaitMicros: 5_000_000, MaxDeliver: 7, OrderingKey: opt.Some("k1")},
 				},
 			}, nil
 		}
@@ -345,7 +345,8 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d.Receipt != "live" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || d.MaxDeliver != 7 || len(d.Values) != 1 || string(d.Values[0].AsBytes()) != "ok" {
+		dt, hasTenant := d.Tenant.Get()
+		if d.Receipt != "live" || d.Seq != ids.StreamSeq(2) || !hasTenant || dt.TypeID != fakeTenantType || dt.TypeName != "public.tk" || dt.ID != "acme" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || d.MaxDeliver != 7 || len(d.Values) != 1 || string(d.Values[0].AsBytes()) != "ok" {
 			t.Fatalf("unexpected delivery: %+v", d)
 		}
 	})

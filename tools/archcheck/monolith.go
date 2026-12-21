@@ -30,7 +30,7 @@ var legacyFileLOC = map[string]int{
 	"internal/adjudicator/consumers.go":                 1335,
 	"internal/adjudicator/internal/outbox/outbox.go":    1445,
 	"internal/adjudicator/streams.go":                   1635,
-	"internal/delivery/delivery.go":                     1242,
+	"internal/delivery/delivery.go":                     1206,
 	"internal/format/keyspace/consumerkey/consumer.go":  1731,
 	"internal/journal/commitlog/commitlog.go":           1332,
 	"internal/node/node.go":                             1584,

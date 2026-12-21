@@ -226,7 +226,8 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 					t.Fatalf("duplicate delivery of event %x", d.EventID)
 				}
 				seenEvents[d.EventID] = true
-				seenTenants[d.Tenant]++
+				dt, _ := d.Tenant.Get()
+				seenTenants[dt.ID]++
 				gotByWorker[idx]++
 			}
 		}
@@ -296,7 +297,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		if err != nil {
 			t.Fatalf("recreated consumer Next: %v", err)
 		}
-		if typeOf(d) != "v2.hit" || d.Tenant != tenants[0] {
+		if dt, ok := d.Tenant.Get(); typeOf(d) != "v2.hit" || !ok || dt.ID != tenants[0] {
 			t.Fatalf("recreated consumer delivered %+v, want v2.hit", d)
 		}
 

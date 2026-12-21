@@ -31,6 +31,6 @@ func overdueTicks(ScheduleFiring, ids.EpochMicros, ids.EpochMicros) (times []ids
 	return nil
 }
 
-func (*scheduleDecider) blockingTick(ids.ObjectID, [16]byte, uint64) kvstage.Step[struct{}] {
+func (*scheduleDecider) blockingTick(ids.ObjectID, [16]byte, ids.StreamSeq) kvstage.Step[struct{}] {
 	return kvstage.Missing[struct{}]()
 }

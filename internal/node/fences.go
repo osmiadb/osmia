@@ -54,7 +54,7 @@ func (n *Node) FencedTenantCount() []metrics.FencedTenants {
 		if adj == nil {
 			continue
 		}
-		out = append(out, metrics.FencedTenants{ShardID: string(sh.id), Count: adj.FencedTenants()})
+		out = append(out, metrics.FencedTenants{ShardID: sh.id, Count: adj.FencedTenants()})
 	}
 	return out
 }

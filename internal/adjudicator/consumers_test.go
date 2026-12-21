@@ -682,7 +682,11 @@ func checkSchedulerBudget(t *testing.T, cs *consumers) {
 	}
 	var total int64
 	for id, s := range cs.scheds {
-		want := int64(len(s.walk)+len(s.cursor)+len(s.idle)+len(s.backfill)+len(s.dlqWalk)) + s.ring.Bytes()
+		var idleLen int
+		if orig, ok := s.idle.Get(); ok {
+			idleLen = len(orig.key)
+		}
+		want := int64(len(s.walk)+len(s.cursor)+idleLen+len(s.backfill)+len(s.dlqWalk)) + s.ring.Bytes()
 		if s.overflow && (len(s.members) != 0 || s.ring.Len() != 0 || s.ring.Bytes() != 0) {
 			t.Fatalf("consumer %d: walking scheduler still holds %d members and %d ring entries and %d ring bytes", id, len(s.members), s.ring.Len(), s.ring.Bytes())
 		}

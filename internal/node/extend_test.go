@@ -34,10 +34,11 @@ func settleSQL(t *testing.T, n *Node, sql, receipt string, tn tenant.Key) error 
 // an event with no tenant.
 func deliveredTenant(t *testing.T, d delivery.Delivered) tenant.Key {
 	t.Helper()
-	if !d.HasTenant {
+	dt, ok := d.Tenant.Get()
+	if !ok {
 		return tenant.Key{}
 	}
-	tn, err := tenant.Parse(d.TenantTypeID, d.Tenant, "the tenant of the delivery")
+	tn, err := tenant.Parse(uint64(dt.TypeID), dt.ID, "the tenant of the delivery")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +75,8 @@ func deliverAll(t *testing.T, n *Node, target string, tn tenant.Key, count int) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		out[d.Tenant] = d
+		dt, _ := d.Tenant.Get()
+		out[dt.ID] = d
 	}
 	return out
 }
@@ -194,8 +196,8 @@ func TestAWorkerOfOneTenantGetsTheEventsOfItsTenant(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !d.HasTenant || d.Tenant != first {
-				t.Fatalf("the worker of %s got an event of the tenant %q", first, d.Tenant)
+			if dt, ok := d.Tenant.Get(); !ok || dt.ID != first {
+				t.Fatalf("the worker of %s got an event of the tenant %q", first, dt.ID)
 			}
 		}
 		n.o.Executor.RunUntilQuiet()

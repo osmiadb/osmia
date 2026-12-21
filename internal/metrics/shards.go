@@ -1,6 +1,10 @@
 package metrics
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+)
 
 // Shards are the numbers of the shard placement and catalog synchronization
 // metrics exposed on /metrics.
@@ -9,21 +13,21 @@ type Shards struct {
 	FollowerShards      int
 	LearnerShards       int
 	SplitInProgress     int
-	MetaCatalogVersion  uint64
-	LocalCatalogVersion uint64
+	MetaCatalogVersion  ids.CatalogVersion
+	LocalCatalogVersion ids.CatalogVersion
 	ShardEpochs         []ShardEpoch
 	CatalogSyncLags     []ShardCatalogLag
 }
 
 // ShardEpoch is the ShardMap epoch reported for one shard.
 type ShardEpoch struct {
-	ShardID string
-	Epoch   uint64
+	ShardID ids.ShardID
+	Epoch   ids.ShardMapEpoch
 }
 
 // ShardCatalogLag is the catalog sync lag in versions reported for one shard.
 type ShardCatalogLag struct {
-	ShardID string
+	ShardID ids.ShardID
 	Lag     uint64
 }
 
@@ -34,7 +38,7 @@ func (r *Registry) ObserveShards(read func() Shards) { r.shards.Store(&read) }
 
 // FencedTenants is the number of the fenced tenants of one Tenant Shard.
 type FencedTenants struct {
-	ShardID string
+	ShardID ids.ShardID
 	Count   int
 }
 
@@ -71,7 +75,7 @@ func (r *Registry) registerShards() error {
 			return nil
 		}
 		for _, e := range s.ShardEpochs {
-			add(e.ShardID, float64(e.Epoch))
+			add(string(e.ShardID), float64(e.Epoch))
 		}
 		return nil
 	}); err != nil {
@@ -103,7 +107,7 @@ func (r *Registry) registerShards() error {
 			return nil
 		}
 		for _, f := range (*read)() {
-			add(f.ShardID, float64(f.Count))
+			add(string(f.ShardID), float64(f.Count))
 		}
 		return nil
 	}); err != nil {
@@ -115,7 +119,7 @@ func (r *Registry) registerShards() error {
 			return nil
 		}
 		for _, l := range s.CatalogSyncLags {
-			add(l.ShardID, float64(l.Lag))
+			add(string(l.ShardID), float64(l.Lag))
 		}
 		return nil
 	}); err != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -195,12 +196,12 @@ func (n *Node) shardMetrics() metrics.Shards {
 	}
 	epochs := make([]metrics.ShardEpoch, len(n.shards))
 	for i, sh := range n.shards {
-		epochs[i] = metrics.ShardEpoch{ShardID: string(sh.id), Epoch: uint64(epoch)}
+		epochs[i] = metrics.ShardEpoch{ShardID: sh.id, Epoch: epoch}
 	}
 	lags := make([]metrics.ShardCatalogLag, len(n.dataShards))
 	for i, sh := range n.dataShards {
 		lags[i] = metrics.ShardCatalogLag{
-			ShardID: string(sh.id),
+			ShardID: sh.id,
 			Lag:     n.syncer.LagVersions(sh.catalogVersion(), metaVer),
 		}
 	}
@@ -209,8 +210,8 @@ func (n *Node) shardMetrics() metrics.Shards {
 		FollowerShards:      0,
 		LearnerShards:       0,
 		SplitInProgress:     0,
-		MetaCatalogVersion:  uint64(metaVer),
-		LocalCatalogVersion: uint64(localVer),
+		MetaCatalogVersion:  ids.CatalogVersion(metaVer),
+		LocalCatalogVersion: ids.CatalogVersion(localVer),
 		ShardEpochs:         epochs,
 		CatalogSyncLags:     lags,
 	}
@@ -249,15 +250,23 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	out := make([]metrics.Buffer, 0, len(streams)+len(queues)+len(schedules))
 	objects := make([]ids.ObjectID, 0, len(streams)+len(queues)+len(schedules))
 	for _, d := range streams {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.Namespace, ObjectName: d.Name, HasMaxSize: d.Def.HasMaxSize, MaxSizeBytes: d.Def.MaxSizeBytes})
+		maxSize := opt.None[uint64]()
+		if d.Def.HasMaxSize {
+			maxSize = opt.Some(d.Def.MaxSizeBytes)
+		}
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: maxSize})
 		objects = append(objects, d.Def.ID)
 	}
 	for _, q := range queues {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, HasMaxSize: q.Def.HasMaxSize, MaxSizeBytes: q.Def.MaxSizeBytes})
+		maxSize := opt.None[uint64]()
+		if q.Def.HasMaxSize {
+			maxSize = opt.Some(q.Def.MaxSizeBytes)
+		}
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, MaxSizeBytes: maxSize})
 		objects = append(objects, q.Def.ID)
 	}
 	for _, d := range schedules {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.Namespace, ObjectName: d.Name, HasMaxSize: true, MaxSizeBytes: d.Def.MaxSizeBytes})
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: opt.Some(d.Def.MaxSizeBytes)})
 		objects = append(objects, d.Def.ID)
 	}
 	n.metricsAgg.forgetDroppedStreams(objects, highest)
@@ -488,7 +497,7 @@ func (n *Node) outboxMetrics() (metrics.Outbox, error) {
 		if err != nil {
 			return metrics.Outbox{}, err
 		}
-		s.ShardID = string(sh.id)
+		s.ShardID = sh.id
 		s.Delivered, s.Discarded = n.metricsAgg.outboxOf(sh.id)
 		out.Shards[i] = s
 	}
@@ -644,7 +653,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 			c.DroppedUnconsumed += t.DroppedUnconsumedCount
 			c.DeadLetterDropped += t.DLQDroppedCount
 			c.Redriven += t.RedrivenCount
-			inflight := metrics.ShardInflight{ShardID: string(sh.id)}
+			inflight := metrics.ShardInflight{ShardID: sh.id}
 			err = access.ReadConsumerTenants(look, nil, d.id, d.stream, tenant.Key{}, func(ct access.ConsumerTenant) error {
 				c.PendingEvents += ct.Stats.PendingCount()
 				c.BlockedOrderingKeys += ct.Stats.BlockedKeyCount()
@@ -668,8 +677,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 	now := n.o.Clock.Now()
 	for i := range out {
 		if oldest[i] != math.MaxInt64 {
-			out[i].HasOldestPending = true
-			out[i].OldestPendingAge = max(0, now.Sub(oldest[i].Time()))
+			out[i].OldestPendingAge = opt.Some(max(0, now.Sub(oldest[i].Time())))
 		}
 	}
 	return out, nil

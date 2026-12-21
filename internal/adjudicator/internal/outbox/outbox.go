@@ -107,7 +107,7 @@ type DeliverTarget interface {
 	ReceiverFenced(dst keyspace.Tenant) bool
 	WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn keyspace.Tenant)
 	CheckCapacity(id logentry.StreamID, queue bool, tn keyspace.Tenant, check TargetCheck) kvstage.Step[TargetRoom]
-	AppendDelivered(id logentry.StreamID, queue bool, tn keyspace.Tenant, item DeliveredEvent) kvstage.Step[uint64]
+	AppendDelivered(id logentry.StreamID, queue bool, tn keyspace.Tenant, item DeliveredEvent) kvstage.Step[struct{}]
 }
 
 // Decider holds per-run state for EMIT ASYNC INTO operations.

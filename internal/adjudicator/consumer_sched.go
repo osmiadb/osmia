@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/heapx"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -85,14 +86,13 @@ type consumerSched struct {
 	// inside the tenant.
 	overflow bool
 	cursor   []byte
-	// idle is where an unbroken run of zero-delivery walks began,
-	// idleWrapped whether those walks wrapped past the end of the keys, and
-	// woken whether a catalog change made the Consumer able to deliver more.
-	idle        []byte
-	idleWrapped bool
-	woken       bool
-	members     map[string]*schedTenant
-	ring        ring.Tree[*schedTenant]
+	// idle is where an unbroken run of zero-delivery walks began and whether
+	// those walks wrapped past the end of the keys. woken is whether a
+	// catalog change made the Consumer able to deliver more.
+	idle    opt.Val[idleOrigin]
+	woken   bool
+	members map[string]*schedTenant
+	ring    ring.Tree[*schedTenant]
 	// timers holds each event in delivery. pending holds the timers whose
 	// deadline is after the last classified time, and expired the
 	// deliveries whose ack_wait passed.
@@ -135,7 +135,7 @@ type timer struct {
 	part  string
 	band  consumerkey.ConsumerBand
 	due   ids.EpochMicros
-	seq   uint64
+	seq   ids.StreamSeq
 	index int
 }
 
@@ -355,13 +355,23 @@ func (cs *consumers) grow(s *consumerSched, n int64) {
 	cs.mem.Set(cs.bytes)
 }
 
-func (cs *consumers) setIdle(s *consumerSched, idle []byte, wrapped bool) {
-	cs.setBytes(s, &s.idle, idle)
-	s.idleWrapped = wrapped && len(idle) > 0
+func (cs *consumers) setIdle(s *consumerSched, idle opt.Val[idleOrigin]) {
+	var oldLen int
+	if prev, ok := s.idle.Get(); ok {
+		oldLen = len(prev.key)
+	}
+	next := opt.None[idleOrigin]()
+	var newLen int
+	if orig, ok := idle.Get(); ok && len(orig.key) > 0 {
+		next = opt.Some(idleOrigin{key: bytes.Clone(orig.key), wrapped: orig.wrapped})
+		newLen = len(orig.key)
+	}
+	s.idle = next
+	cs.grow(s, int64(newLen-oldLen))
 }
 
 func (cs *consumers) wakeWalk(s *consumerSched) {
-	cs.setIdle(s, nil, false)
+	cs.setIdle(s, opt.None[idleOrigin]())
 }
 
 // ringInsert puts the member st of s in the ring, and ringRemove takes it
@@ -716,11 +726,11 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 			cs.setLag(s, part, lag)
 		}
 		if p := rc.plan; p != nil {
-			if p.hasCursor {
-				cs.setBytes(s, &s.cursor, p.cursor)
+			if cur, ok := p.cursor.Get(); ok {
+				cs.setBytes(s, &s.cursor, cur)
 			}
 			if s.overflow {
-				cs.setIdle(s, p.idle, p.idleWrapped)
+				cs.setIdle(s, p.idle)
 			} else {
 				for _, part := range slices.Sorted(maps.Keys(rc.skips)) {
 					if rc.released[part] || rc.truncated[part] || rc.forgotten[part] {

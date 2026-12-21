@@ -110,6 +110,7 @@ func newStepCache(set ConsumerSet) *streamCache {
 	c := newStreamCache(1, 1<<20)
 	c.cons.scheds = map[ids.ObjectID]*consumerSched{}
 	c.cons.adopt(set)
+	c.cons.maxBytes = maxSchedBytes
 	c.cons.maxShardInflight = 100
 	c.cons.maxVisits = 100
 	c.cons.maxScan = 1000
@@ -290,7 +291,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 				State: consumerkey.StateDelivering, DueAt: due, DeliverCount: 1,
 			}
 			store.data[string(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, id)))] = consumerkey.EncodeConsumerInflight(inf)
-			timers[i] = &timer{id: id, part: string(part), band: consumerkey.BandInStream, due: due, seq: uint64(i + 1), index: -1}
+			timers[i] = &timer{id: id, part: string(part), band: consumerkey.BandInStream, due: due, seq: ids.StreamSeq(i + 1), index: -1}
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
@@ -1004,4 +1005,87 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 	if !ok || de.Reason() != reasons.ReceiptInvalid {
 		t.Fatalf("second prepare err = %v, want RECEIPT_INVALID", err)
 	}
+}
+
+func TestApplyConsumersRingPlanCursorAndIdle(t *testing.T) {
+	const cid, sid = ids.ObjectID(90), logentry.StreamID(1)
+	c := newStepCache(newTestSet().add(stepConsumer(cid, sid)))
+	s := c.cons.sched(cid)
+	c.cons.scheds[cid] = s
+
+	apply := func(plan *ringPlan) {
+		c.applyConsumers(&runCoord{
+			con: &consumerDecider{
+				consList: []*runConsumer{{id: cid, plan: plan}},
+			},
+		})
+	}
+
+	// Absent cursor leaves s.cursor unchanged; absent idle clears idle state.
+	c.cons.setBytes(s, &s.cursor, []byte("keep"))
+	s.overflow = true
+	c.cons.setIdle(s, opt.Some(idleOrigin{key: []byte("orig"), wrapped: true}))
+	apply(&ringPlan{})
+	if string(s.cursor) != "keep" {
+		t.Fatalf("absent cursor changed s.cursor to %q, want %q", s.cursor, "keep")
+	}
+	if orig, ok := s.idle.Get(); ok {
+		t.Fatalf("absent idle = (%+v, true), want None", orig)
+	}
+	checkSchedulerBudget(t, &c.cons)
+
+	// Present idle sets both key and wrapped atomically.
+	apply(&ringPlan{cursor: opt.Some([]byte("next")), idle: opt.Some(idleOrigin{key: []byte("walk"), wrapped: true})})
+	if string(s.cursor) != "next" {
+		t.Fatalf("present cursor set s.cursor to %q, want %q", s.cursor, "next")
+	}
+	if orig, ok := s.idle.Get(); !ok || string(orig.key) != "walk" || !orig.wrapped {
+		t.Fatalf("present idle = (%+v, %t), want ({key:%q wrapped:true}, true)", orig, ok, "walk")
+	}
+	checkSchedulerBudget(t, &c.cons)
+
+	// Present empty cursor clears s.cursor (distinguished from opt.None).
+	apply(&ringPlan{cursor: opt.Some([]byte{})})
+	if s.cursor != nil {
+		t.Fatalf("present empty cursor left s.cursor = %q, want nil", s.cursor)
+	}
+	checkSchedulerBudget(t, &c.cons)
+}
+
+func TestDeliverWalkingEmitsIdlePlan(t *testing.T) {
+	store := newStepMapStore()
+	const cid, sid = ids.ObjectID(91), logentry.StreamID(1)
+	c := newStepCache(newTestSet().add(stepConsumer(cid, sid)))
+	s := c.cons.sched(cid)
+	s.loaded = true
+	s.overflow = true
+	c.cons.scheds[cid] = s
+	c.cons.maxScan = 0
+
+	loads := newStreamLoads()
+	loads.kv.WantPoint(consumerkey.ConsumerShardMetaKey(cid))
+	loads.kv.WantLoose(consumerkey.ConsumerWaitDueSpan(cid), 2)
+	if err := c.preload(t.Context(), loads, store.read); err != nil {
+		t.Fatal(err)
+	}
+	r := newStepTestRun(c, loads, t0)
+	rc, step := r.con.consumerOf(cid, sid)
+	found, ab, ok := step.Unwrap()
+	if !ok || !found {
+		t.Fatalf("consumerOf = (%v, %v, %v), want found", found, ab.Err(), ok)
+	}
+	if _, ab, ok := r.con.deliverWalking(rc, 1).Unwrap(); !ok {
+		t.Fatalf("deliverWalking abort = %v, want Ready", ab.Err())
+	}
+	group := consumerkey.ConsumerStateGroupSpan(cid)
+	gotIdle, ok := rc.plan.idle.Get()
+	if !ok || !bytes.Equal(gotIdle.key, group.Start) || gotIdle.wrapped {
+		t.Fatalf("plan.idle = (%+v, %t), want ({key:%x wrapped:false}, true)", gotIdle, ok, group.Start)
+	}
+	c.applyConsumers(r)
+	applied, ok := s.idle.Get()
+	if !ok || !bytes.Equal(applied.key, group.Start) || applied.wrapped {
+		t.Fatalf("s.idle after applyConsumers = (%+v, %t), want ({key:%x wrapped:false}, true)", applied, ok, group.Start)
+	}
+	checkSchedulerBudget(t, &c.cons)
 }

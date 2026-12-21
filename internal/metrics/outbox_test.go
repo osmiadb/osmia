@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // The metrics of the outbox read the outbox at each scrape. Before the
@@ -32,8 +34,8 @@ func TestTheMetricsOfTheOutboxReadTheOutbox(t *testing.T) {
 		t.Errorf("before the outbox, /metrics has %q, want no series", got)
 	}
 	outbox := Outbox{Paused: true, Shards: []OutboxShard{
-		{ShardID: "global", PendingEvents: 3, PendingBytes: 120, OldestAge: 90 * time.Second, Delivered: 7, Discarded: map[string]uint64{OutboxManualDrop: 2}},
-		{ShardID: "shard_1"},
+		{ShardID: ids.ShardID("global"), PendingEvents: 3, PendingBytes: 120, OldestAge: 90 * time.Second, Delivered: 7, Discarded: map[string]uint64{OutboxManualDrop: 2}},
+		{ShardID: ids.ShardID("shard_1")},
 	}}
 	var readErr error
 	r.ObserveOutbox(func() (Outbox, error) { return outbox, readErr })

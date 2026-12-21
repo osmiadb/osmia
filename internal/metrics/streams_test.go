@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // TestTheMetricsOfTheBuffersReadTheStreamsAndTheQueues reads the metrics of
@@ -27,7 +29,7 @@ func TestTheMetricsOfTheBuffersReadTheStreamsAndTheQueues(t *testing.T) {
 		t.Errorf("before the Streams, /metrics has %q, want no series", got)
 	}
 	buffers := []Buffer{
-		{ObjectType: ObjectStream, SchemaName: "public", ObjectName: "a", Events: 3, SizeBytes: 30, HasMaxSize: true, MaxSizeBytes: 100, EmittedEvents: 5},
+		{ObjectType: ObjectStream, SchemaName: "public", ObjectName: "a", Events: 3, SizeBytes: 30, MaxSizeBytes: opt.Some[uint64](100), EmittedEvents: 5},
 		{ObjectType: ObjectQueue, SchemaName: "public", ObjectName: "q", Events: 2, SizeBytes: 20, EmittedEvents: 2},
 	}
 	var readErr error

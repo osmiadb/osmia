@@ -152,17 +152,6 @@ func TestDropFenceBlocksConcurrentOpsBetweenChunkedEntries(t *testing.T) {
 			t.Errorf("settle during drop = %v, want RECEIPT_INVALID", err)
 		}
 
-		// Backfill must be a no-op while fenced.
-		before := e.j.last
-		ans, err = e.a.Commit(ctx, Request{
-			Snapshot:           e.j.last,
-			StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: drop.Stream, Consumer: drop.ID}},
-			BaseCatalogVersion: ids.CatalogVersion(e.a.catalog),
-		})
-		if err != nil || ans.Kind != Committed || e.j.last != before {
-			t.Errorf("backfill during drop = (%+v, %v), last=%d want %d", ans, err, e.j.last, before)
-		}
-
 		// TenantPurge with RequireDrained must skip the fenced dropping consumer
 		// instead of reading its half-deleted state as TENANT_NOT_DRAINED.
 		ans, err = e.a.Commit(ctx, Request{
@@ -196,7 +185,7 @@ func TestDropFenceBlocksConcurrentOpsBetweenChunkedEntries(t *testing.T) {
 
 		// Expire must leave drop's in-flight delivery untouched even past AckWait.
 		e.clk.add(time.Hour)
-		before = e.j.last
+		before := e.j.last
 		ans, err = e.a.Commit(ctx, Request{
 			Snapshot:           e.j.last,
 			StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: drop.Stream, Consumer: drop.ID}},
@@ -214,6 +203,87 @@ func TestDropFenceBlocksConcurrentOpsBetweenChunkedEntries(t *testing.T) {
 		e.fenceTx(t, lastTenant, fenceToken(t, 1), fenceStepPlain)
 		if rec, ok := activeRecord(t, e, drop, d); !ok || !rec.Delivering() || rec.Token != recBefore.Token {
 			t.Errorf("fence during drop altered active record: ok=%v rec=%+v", ok, rec)
+		}
+	}
+
+	span := consumerkey.ConsumerStateGroupSpan(drop.ID)
+	e.changeCatalog(t, newTestSet().add(keep), logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
+	e.a.afterRetry = nil
+	if yields == 0 {
+		t.Fatal("DROP CONSUMER completed without yielding between chunked entries")
+	}
+	if n := e.stateKeys(drop); n != 0 {
+		t.Errorf("after drop, consumer has %d keys, want 0", n)
+	}
+}
+
+func TestDropFenceBlocksBackfill(t *testing.T) {
+	keep, drop := fencedConsumer(10), fencedConsumer(11)
+	drop.Start = ConsumerStartEarliest
+	e := newConsumerEnv(newTestSet().add(keep))
+	e.mustCommit(t, e.event(1, "pre-drop", ""))
+
+	e.changeCatalog(t, newTestSet().add(keep).add(drop))
+	for i := 0; i < maxConsumerChanges+1; i += 50 {
+		var ops []commitrequest.StreamOp
+		for j := i; j < min(i+50, maxConsumerChanges+1); j++ {
+			ops = append(ops, e.event(1, fmt.Sprintf("t-%05d", j), ""))
+		}
+		e.mustCommit(t, ops...)
+	}
+	preDropSpan, err := consumerkey.ConsumerTenantStateSpan(drop.ID, tenantKey("pre-drop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := spanCount(e, preDropSpan); n != 0 {
+		t.Fatalf("drop already has %d keys for pre-drop tenant before backfill", n)
+	}
+	metaKey := consumerkey.ConsumerShardMetaKey(drop.ID)
+	readBackfillDone := func() (done, exists bool) {
+		e.cs.mu.Lock()
+		defer e.cs.mu.Unlock()
+		e.cs.applyLocked()
+		v, ok := e.cs.chunks[string(metaKey)]
+		if !ok {
+			return false, false
+		}
+		m, err := consumerkey.DecodeConsumerShardMeta(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.BackfillDone, true
+	}
+	if done, ok := readBackfillDone(); !ok || done {
+		t.Fatalf("drop meta before chunked drop: ok=%v BackfillDone=%v, want ok=true BackfillDone=false", ok, done)
+	}
+
+	yields, inner := 0, false
+	e.a.afterRetry = func(ctx context.Context) {
+		if inner {
+			return
+		}
+		inner = true
+		defer func() { inner = false }()
+		yields++
+
+		s := e.a.streams.cons.scheds[drop.ID]
+		if s == nil || !s.dropFence.Active() {
+			t.Fatalf("dropFence inactive between chunked DROP CONSUMER entries")
+		}
+		before := e.j.last
+		ans, err := e.a.Commit(ctx, Request{
+			Snapshot:           e.j.last,
+			StreamOps:          []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: drop.Stream, Consumer: drop.ID}},
+			BaseCatalogVersion: ids.CatalogVersion(e.a.catalog),
+		})
+		if err != nil || ans.Kind != Committed || e.j.last != before {
+			t.Errorf("backfill during drop = (%+v, %v), last=%d want %d", ans, err, e.j.last, before)
+		}
+		if n := spanCount(e, preDropSpan); n != 0 {
+			t.Errorf("backfill during drop created %d keys for pre-drop tenant, want 0", n)
+		}
+		if done, _ := readBackfillDone(); done {
+			t.Error("backfill during drop marked BackfillDone=true")
 		}
 	}
 

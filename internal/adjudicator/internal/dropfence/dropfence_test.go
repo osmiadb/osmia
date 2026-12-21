@@ -15,19 +15,30 @@ func TestDropFenceSingleAndIdempotentRelease(t *testing.T) {
 	if f.Active() {
 		t.Fatal("zero DropFence is active, want inactive")
 	}
+	f.Release(nil)
+	var zero dropfence.Lease
+	f.Release(&zero)
+	if f.Active() {
+		t.Fatal("DropFence became active after releasing nil/zero leases")
+	}
 	l := f.Acquire()
+	copied := l
 	if !f.Active() {
 		t.Fatal("DropFence is inactive after Acquire, want active")
+	}
+	f.Release(nil)
+	f.Release(&zero)
+	if !f.Active() {
+		t.Fatal("DropFence deactivated after releasing nil/zero lease")
 	}
 	f.Release(&l)
 	if f.Active() {
 		t.Fatal("DropFence is active after Release, want inactive")
 	}
 	f.Release(&l)
-	var zero dropfence.Lease
-	f.Release(&zero)
+	f.Release(&copied)
 	if f.Active() {
-		t.Fatal("DropFence became active after releasing zero/released leases")
+		t.Fatal("DropFence became active after releasing already-released lease or its copy")
 	}
 }
 
@@ -35,16 +46,24 @@ func TestDropFenceOverlappingLeases(t *testing.T) {
 	var f dropfence.DropFence
 	l1 := f.Acquire()
 	l2 := f.Acquire()
+	copied2 := l2
 	l3 := f.Acquire()
 
+	var zero dropfence.Lease
+	f.Release(nil)
+	f.Release(&zero)
+	if !f.Active() {
+		t.Fatal("DropFence deactivated after releasing nil/zero while leases held")
+	}
 	f.Release(&l2)
 	if !f.Active() {
 		t.Fatal("DropFence deactivated while l1 and l3 remain held")
 	}
-	// Releasing l2 a second time must not release l1 or l3.
+	// Releasing l2 again or releasing a copy must not affect l1 or l3.
 	f.Release(&l2)
+	f.Release(&copied2)
 	if !f.Active() {
-		t.Fatal("second Release of l2 deactivated DropFence while l1 and l3 remain held")
+		t.Fatal("second Release of l2 or its copy deactivated DropFence while l1 and l3 remain held")
 	}
 	f.Release(&l1)
 	if !f.Active() {
@@ -55,10 +74,15 @@ func TestDropFenceOverlappingLeases(t *testing.T) {
 		t.Fatal("DropFence remained active after releasing all leases")
 	}
 
-	// Re-acquire after returning to zero state.
+	// Re-acquire after draining and release in reverse (LIFO) order.
 	l4 := f.Acquire()
+	l5 := f.Acquire()
 	if !f.Active() {
 		t.Fatal("DropFence did not reactivate on Acquire after draining")
+	}
+	f.Release(&l5)
+	if !f.Active() {
+		t.Fatal("DropFence deactivated while l4 remains held")
 	}
 	f.Release(&l4)
 	if f.Active() {

@@ -648,15 +648,15 @@ func (t *runTenant) live() bool { return t.stats.VisibleCount+t.stats.ScheduledC
 // streamDecider holds per-run Stream and Queue state and implements
 // outboxstage.DeliverTarget.
 type streamDecider struct {
-	kv           *kvstage.Stage
-	now          ids.EpochMicros
-	at           time.Time
-	set          ConsumerSet
-	con          consumerHooks
-	leave        func(DeadlineKind, ids.EpochMicros)
-	leaveExpiry  func(commitrequest.StreamLimits, ids.EpochMicros)
-	setMore      func(bool)
-	blockingTick func(ids.ObjectID, [16]byte, ids.StreamSeq) kvstage.Step[struct{}]
+	kv          *kvstage.Stage
+	now         ids.EpochMicros
+	at          time.Time
+	set         ConsumerSet
+	con         consumerHooks
+	leave       func(DeadlineKind, ids.EpochMicros)
+	leaveExpiry func(commitrequest.StreamLimits, ids.EpochMicros)
+	setMore     func(bool)
+	sch         streamScheduleHooks
 
 	streams []*runStream
 	byID    map[logentry.StreamID]*runStream

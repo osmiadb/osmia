@@ -27,6 +27,8 @@ type dropLease struct {
 
 // consumerHooks holds the unidirectional callbacks from streamDecider to
 // consumerDecider operations.
+//
+//exhaustruct:enforce
 type consumerHooks struct {
 	fenced             func(tenant keyspace.Tenant) bool
 	otherConsumerHolds func(cid ids.ObjectID, sid logentry.StreamID, tn keyspace.Tenant, pos uint64) kvstage.Step[bool]
@@ -39,6 +41,8 @@ type consumerHooks struct {
 
 // streamHooks holds the unidirectional callbacks from consumerDecider to
 // streamDecider operations.
+//
+//exhaustruct:enforce
 type streamHooks struct {
 	preloadAllocSeq func(id logentry.StreamID) kvstage.Step[struct{}]
 	allocSeq        func(id logentry.StreamID, ev *logentry.StreamEvent) kvstage.Step[allocatedEvent]
@@ -51,13 +55,25 @@ type streamHooks struct {
 
 // scheduleHooks holds the unidirectional callbacks from consumerDecider to
 // scheduleDecider operations.
+//
+//exhaustruct:enforce
 type scheduleHooks struct {
 	blockingTick func(sched ids.ObjectID, id [16]byte, seq ids.StreamSeq) kvstage.Step[struct{}]
 	tickLeft     func(id ids.ObjectID, seq ids.StreamSeq) kvstage.Step[struct{}]
 }
 
+// streamScheduleHooks holds the unidirectional callbacks from streamDecider to
+// scheduleDecider operations.
+//
+//exhaustruct:enforce
+type streamScheduleHooks struct {
+	blockingTick func(sched ids.ObjectID, id [16]byte, seq ids.StreamSeq) kvstage.Step[struct{}]
+}
+
 // scheduleStreamHooks holds the unidirectional callbacks from scheduleDecider
 // to streamDecider operations.
+//
+//exhaustruct:enforce
 type scheduleStreamHooks struct {
 	ensureStream func(id logentry.StreamID)
 	shardEvents  func(id logentry.StreamID) kvstage.Step[uint64]
@@ -287,7 +303,9 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		purgeConsumers:     con.purgeConsumers,
 		truncateConsumers:  con.truncateConsumers,
 	}
-	str.blockingTick = sch.blockingTick
+	str.sch = streamScheduleHooks{
+		blockingTick: sch.blockingTick,
+	}
 	r.str = str
 	r.con = con
 	r.sch = sch

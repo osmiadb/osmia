@@ -196,7 +196,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 	}
 	d.emits = append(d.emits, assigned)
 	if ev.Trigger == logentry.TickManual && defectOn(defectRedriveOrManualBlocks) {
-		if _, ab, ok := d.blockingTick(s.id, ev.EventID, seq).Unwrap(); !ok {
+		if _, ab, ok := d.sch.blockingTick(s.id, ev.EventID, seq).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	}

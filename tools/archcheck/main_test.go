@@ -218,7 +218,7 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		// the Query Processor and the node.
 		{ImportPath: prefix + "server", Imports: []string{prefix + "queryprocessor/sql/exec", prefix + "format/logentry"}},
 		// The Adjudicator uses its private packages, and they use neither the
-		// Adjudicator nor each other (except kvstage and outbox, which are
+		// Adjudicator nor each other (except kvstage and outboxstage, which are
 		// layered over kvcache).
 		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "adjudicator/internal/dropfence", prefix + "adjudicator/internal/ring", prefix + "adjudicator/internal/kvcache", prefix + "adjudicator/internal/kvstage", prefix + "adjudicator/internal/outboxstage"}},
 		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "format/keyspace/outboxkey"}},

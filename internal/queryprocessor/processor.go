@@ -299,8 +299,9 @@ type Config struct {
 	// Holding, when non-nil, shares the batch_hold active flag across shards
 	// so holding one batch does not block other shards.
 	Holding *atomic.Bool
-	// Ref is the projection of the SHARED tables, from which a Tenant Shard
-	// reads them. Only a Tenant Shard has it.
+	// Ref is the projection of the SHARED tables, from which Meta and Tenant
+	// Shards read them. Multi-shard Meta and Tenant Shards require a non-nil
+	// Ref.
 	Ref Ref
 }
 
@@ -321,14 +322,16 @@ type Processor struct {
 	slots      *slotgate.Gate
 }
 
-func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) sharedrefs.ShardRole {
+func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
 	switch {
 	case !multiShard:
-		return sharedrefs.SingleShard()
+		return sharedrefs.SingleShard(), nil
+	case shardID == "":
+		return nil, errors.New("multi-shard processor requires non-empty shard ID")
 	case shardID == shardmap.MetaID:
 		return sharedrefs.MetaShard(ref)
 	case shardID == shardmap.GlobalID:
-		return sharedrefs.GlobalShard()
+		return sharedrefs.GlobalShard(), nil
 	default:
 		return sharedrefs.TenantShard(sharedrefs.TenantAccess{
 			ShardID: shardID,
@@ -367,6 +370,10 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	}
 	adj := c.Adjudicator
 	multiShard := c.Router != nil
+	role, err := shardRoleOf(multiShard, c.ShardID, adj, c.Ref)
+	if err != nil {
+		return nil, fmt.Errorf("start the leader: %w", err)
+	}
 	p := &Processor{
 		adj:       adj,
 		wall:      c.Clock,
@@ -391,7 +398,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		p.router = singleShardRouter{shard: singleShard{reader: p.reader}}
 	}
 	p.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
-		Role:              shardRoleOf(multiShard, c.ShardID, adj, c.Ref),
+		Role:              role,
 		Snapshots:         p.snapshots,
 		Catalogs:          p.catalogs,
 		Now:               p.now,

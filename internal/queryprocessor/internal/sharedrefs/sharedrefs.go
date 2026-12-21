@@ -6,8 +6,9 @@
 //
 //   - ShardRole is a closed set of four topology roles (SingleShard, MetaShard,
 //     GlobalShard, TenantShard). MetaShard carries a non-nil Ref; TenantShard
-//     carries a ShardID, non-nil Barrier, and non-nil Ref. MetaShard and
-//     TenantShard panic at construction if a required dependency is nil.
+//     carries a non-empty ShardID, non-nil Barrier, and non-nil Ref. MetaShard
+//     and TenantShard return an error at construction if a required field is
+//     missing.
 //   - IsMultiShard is false only for SingleShard. HoldsShared is true only for
 //     SingleShard and GlobalShard; MetaShard and TenantShard hold no
 //     authoritative SHARED table data.
@@ -163,11 +164,11 @@ func SingleShard() ShardRole { return singleShardRole{} }
 
 // MetaShard returns the role of the Meta Shard processor carrying a non-nil
 // SHARED-table projection for CROSS TENANT scatter reads.
-func MetaShard(ref Ref) ShardRole {
+func MetaShard(ref Ref) (ShardRole, error) {
 	if ref == nil {
-		panic("sharedrefs: MetaShard requires non-nil Ref")
+		return nil, errors.New("sharedrefs: meta shard requires non-nil ref")
 	}
-	return metaShardRole{ref: ref}
+	return metaShardRole{ref: ref}, nil
 }
 
 // GlobalShard returns the role of the Global Shard processor in a multi-shard
@@ -175,15 +176,19 @@ func MetaShard(ref Ref) ShardRole {
 func GlobalShard() ShardRole { return globalShardRole{} }
 
 // TenantShard returns the role of a tenant Data Shard processor carrying its
-// shard ID, non-nil ticket barrier, and non-nil SHARED-table projection.
-func TenantShard(access TenantAccess) ShardRole {
+// non-empty shard ID, non-nil ticket barrier, and non-nil SHARED-table
+// projection.
+func TenantShard(access TenantAccess) (ShardRole, error) {
+	if access.ShardID == "" {
+		return nil, errors.New("sharedrefs: tenant shard requires non-empty shard ID")
+	}
 	if access.Barrier == nil {
-		panic("sharedrefs: TenantShard requires non-nil Barrier")
+		return nil, errors.New("sharedrefs: tenant shard requires non-nil barrier")
 	}
 	if access.Ref == nil {
-		panic("sharedrefs: TenantShard requires non-nil Ref")
+		return nil, errors.New("sharedrefs: tenant shard requires non-nil ref")
 	}
-	return tenantShardRole{access: access}
+	return tenantShardRole{access: access}, nil
 }
 
 // RefTenant converts tn to its keyspace tenant key.

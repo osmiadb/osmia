@@ -60,12 +60,16 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	refAccess := func(ref sharedrefs.Ref) sharedrefs.RefAccess {
+		role, err := sharedrefs.TenantShard(sharedrefs.TenantAccess{
+			ShardID: "shard_1",
+			Barrier: stubBarrier{},
+			Ref:     ref,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		coord := sharedrefs.NewCoordinator(sharedrefs.Deps{
-			Role: sharedrefs.TenantShard(sharedrefs.TenantAccess{
-				ShardID: "shard_1",
-				Barrier: stubBarrier{},
-				Ref:     ref,
-			}),
+			Role:              role,
 			Snapshots:         reg,
 			Catalogs:          cats,
 			Now:               func() time.Time { return time.Unix(10, 0) },

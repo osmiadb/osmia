@@ -35,6 +35,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -1479,8 +1480,12 @@ func TestACrossTenantQueryOfASharedTableTakesItsSnapshotsAgainAfterAWrite(t *tes
 		t.Fatal("meta query processor has no CrossRef")
 	}
 	ref := &countingRef{testRef: baseRef.Ref().(testRef)}
+	metaRole, err := sharedrefs.MetaShard(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
 	e.query.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
-		Role:              sharedrefs.MetaShard(ref),
+		Role:              metaRole,
 		Snapshots:         e.query.snapshots,
 		Catalogs:          e.query.catalogs,
 		Now:               e.query.now,
@@ -1605,5 +1610,57 @@ func TestACrossTenantQueryTakesTheLatestTimeOfItsShards(t *testing.T) {
 		if now := queryNow(t, e, tenant.Key{}, sql); !now.Equal(latest) {
 			t.Errorf("query %q gives NOW() %v, want the latest leader time %v of the Data Shards", sql, now, latest)
 		}
+	}
+}
+
+type noopBarrier struct{}
+
+func (noopBarrier) WaitRefTickets(context.Context, keyspace.Tenant) error { return nil }
+func (noopBarrier) WaitAllRefTickets(context.Context) error               { return nil }
+
+func TestShardRoleOfRejectsMissingDependencies(t *testing.T) {
+	ref := testRef{}
+	barrier := noopBarrier{}
+	for _, tc := range []struct {
+		name    string
+		multi   bool
+		shardID ids.ShardID
+		barrier sharedrefs.Barrier
+		ref     sharedrefs.Ref
+	}{
+		{"multi empty shard ID", true, "", barrier, ref},
+		{"meta nil ref", true, shardmap.MetaID, barrier, nil},
+		{"tenant nil barrier", true, "shard_1", nil, ref},
+		{"tenant nil ref", true, "shard_1", barrier, nil},
+	} {
+		role, err := shardRoleOf(tc.multi, tc.shardID, tc.barrier, tc.ref)
+		if err == nil || role != nil {
+			t.Errorf("%s: got (%v, %v), want (nil, error)", tc.name, role, err)
+		}
+	}
+}
+
+func TestQueryTargetRejectsCrossTenantWithoutCrossRef(t *testing.T) {
+	parsed, perr := syntax.Parse("CROSS TENANT SELECT 1")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	p := &Processor{
+		sharedRefs: sharedrefs.NewCoordinator(sharedrefs.Deps{
+			Role:              sharedrefs.GlobalShard(),
+			Snapshots:         nil,
+			Catalogs:          nil,
+			Now:               nil,
+			ReadLSN:           nil,
+			ConfirmedSnapshot: nil,
+			SnapshotAt:        nil,
+			CatchUpCatalog:    nil,
+			MinCatalogVersion: nil,
+		}),
+	}
+	_, _, err := p.queryTarget(tenant.Key{}, parsed.Statement)
+	derr, ok := errors.AsType[*dberr.Error](err)
+	if !ok || derr.Reason() != reasons.Internal {
+		t.Fatalf("queryTarget = %v, want *dberr.Error with %v", err, reasons.Internal)
 	}
 }

@@ -72,12 +72,16 @@ func TestAlignRetriesOnCatalogMismatchAndClosesStaleSnapshots(t *testing.T) {
 	dataIdx := 0
 	var caughtCalls [][]ids.ShardID
 	var caughtTargets []logentry.LSN
+	tenantRole, err := TenantShard(TenantAccess{
+		ShardID: "shard_1",
+		Barrier: barrier,
+		Ref:     ref,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	coord := NewCoordinator(Deps{
-		Role: TenantShard(TenantAccess{
-			ShardID: "shard_1",
-			Barrier: barrier,
-			Ref:     ref,
-		}),
+		Role:      tenantRole,
 		Snapshots: reg,
 		Catalogs:  cats,
 		Now:       func() time.Time { return time.Unix(10, 0) },
@@ -121,12 +125,16 @@ func TestAlignRetriesOnCatalogMismatchAndClosesStaleSnapshots(t *testing.T) {
 
 func TestTenantSnapshotPropagatesBarrierError(t *testing.T) {
 	want := errors.New("barrier failed")
+	tenantRole, err := TenantShard(TenantAccess{
+		ShardID: "shard_1",
+		Barrier: &stubBarrier{err: want},
+		Ref:     &stubRef{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	coord := NewCoordinator(Deps{
-		Role: TenantShard(TenantAccess{
-			ShardID: "shard_1",
-			Barrier: &stubBarrier{err: want},
-			Ref:     &stubRef{},
-		}),
+		Role:      tenantRole,
 		Snapshots: nil,
 		Catalogs:  nil,
 		Now:       nil,
@@ -147,6 +155,14 @@ func TestTenantSnapshotPropagatesBarrierError(t *testing.T) {
 func TestShardRoleTopologyAndRefAccess(t *testing.T) {
 	ref := &stubRef{}
 	barrier := &stubBarrier{}
+	metaRole, err := MetaShard(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantRole, err := TenantShard(TenantAccess{ShardID: "shard_1", Barrier: barrier, Ref: ref})
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name      string
 		role      ShardRole
@@ -156,8 +172,8 @@ func TestShardRoleTopologyAndRefAccess(t *testing.T) {
 	}{
 		{"single", SingleShard(), false, false, false},
 		{"global", GlobalShard(), true, false, false},
-		{"meta", MetaShard(ref), true, true, false},
-		{"tenant", TenantShard(TenantAccess{ShardID: "shard_1", Barrier: barrier, Ref: ref}), true, true, true},
+		{"meta", metaRole, true, true, false},
+		{"tenant", tenantRole, true, true, true},
 	}
 	for _, tc := range cases {
 		coord := NewCoordinator(Deps{
@@ -183,20 +199,21 @@ func TestShardRoleTopologyAndRefAccess(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name string
-		fn   func()
+		fn   func() (ShardRole, error)
 	}{
-		{"meta nil ref", func() { MetaShard(nil) }},
-		{"tenant nil barrier", func() { TenantShard(TenantAccess{ShardID: "shard_1", Barrier: nil, Ref: ref}) }},
-		{"tenant nil ref", func() { TenantShard(TenantAccess{ShardID: "shard_1", Barrier: barrier, Ref: nil}) }},
+		{"meta nil ref", func() (ShardRole, error) { return MetaShard(nil) }},
+		{"tenant empty shard ID", func() (ShardRole, error) { return TenantShard(TenantAccess{ShardID: "", Barrier: barrier, Ref: ref}) }},
+		{"tenant nil barrier", func() (ShardRole, error) {
+			return TenantShard(TenantAccess{ShardID: "shard_1", Barrier: nil, Ref: ref})
+		}},
+		{"tenant nil ref", func() (ShardRole, error) {
+			return TenantShard(TenantAccess{ShardID: "shard_1", Barrier: barrier, Ref: nil})
+		}},
 	} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("%s: expected panic", tc.name)
-				}
-			}()
-			tc.fn()
-		}()
+		role, err := tc.fn()
+		if err == nil || role != nil {
+			t.Errorf("%s: got (%v, %v), want (nil, error)", tc.name, role, err)
+		}
 	}
 }
 

@@ -312,7 +312,6 @@ type PreparedScatter struct {
 //exhaustruct:enforce
 type ScatterDeps struct {
 	Router               Router
-	MultiShard           bool
 	Snapshots            *snapshots.Registry
 	Catalogs             *catalog.Versions
 	Now                  func() time.Time
@@ -433,7 +432,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		}
 
 		minVer, set := deps.MinCatalogVersion(ctx)
-		if set || (deps.MultiShard && len(targetShards) > 0) || shared {
+		if set || len(targetShards) > 0 || shared {
 			shardIDs := make([]ids.ShardID, 0, len(targetShards)+1)
 			for _, sh := range targetShards {
 				shardIDs = append(shardIDs, sh.ID())

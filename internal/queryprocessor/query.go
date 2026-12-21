@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -73,12 +74,11 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}
 		defer p.slots.End(slotgate.KindQuery)
 		return multiview.Scatter(ctx, multiview.ScatterDeps{
-			Router:     mvRouterAdapter{p.router},
-			MultiShard: true,
-			Snapshots:  p.snapshots,
-			Catalogs:   p.catalogs,
-			Now:        p.now,
-			Lead:       p.lead,
+			Router:    mvRouterAdapter{p.router},
+			Snapshots: p.snapshots,
+			Catalogs:  p.catalogs,
+			Now:       p.now,
+			Lead:      p.lead,
 			Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {
 				pr, err := p.plans.Prepare(bindTx, parsed, bind.Request{Scope: bind.ScopeOf(bindTx.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil, boundParamValues(params))
 				if err != nil {
@@ -122,7 +122,7 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.Qu
 	if crossTenant(s) {
 		ref, ok := p.sharedRefs.CrossRef()
 		if !ok {
-			panic("queryprocessor: CROSS TENANT query requires a Meta or Tenant shard with Ref")
+			return nil, nil, dberr.Internal(errors.New("cross tenant query requires a meta or tenant shard with a shared-table projection"))
 		}
 		return multiview.CrossScope(ref), nil, nil
 	}

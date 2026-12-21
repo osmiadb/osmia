@@ -385,7 +385,7 @@ type TruncateQueue struct{ bind.TruncateQueue }
 // EmitInput is the sealed input shape of an Emit: either literal VALUES tuples
 // or a query plan node.
 type EmitInput interface {
-	emitInput()
+	acceptEmitInput(emitInputVisitor)
 }
 
 // EmitValues supplies literal VALUES tuples for an EMIT statement.
@@ -393,16 +393,18 @@ type EmitValues struct {
 	Rows [][]bind.EvalExpr
 }
 
-func (EmitValues) emitInput() {}
+func (v EmitValues) acceptEmitInput(vis emitInputVisitor) { vis.values(v) }
 
 // EmitQuery supplies the query node for an EMIT ... FROM statement.
 type EmitQuery struct {
 	Source Node
 }
 
-func (EmitQuery) emitInput() {}
+func (q EmitQuery) acceptEmitInput(vis emitInputVisitor) { vis.query(q) }
 
 // EmitInputCases holds exhaustive handlers for EmitInput.
+//
+//exhaustruct:enforce
 type EmitInputCases[R any] struct {
 	Values func(EmitValues) R
 	Query  func(EmitQuery) R
@@ -410,38 +412,107 @@ type EmitInputCases[R any] struct {
 
 // MatchEmitInput calls the handler in c for the concrete EmitInput value in.
 func MatchEmitInput[R any](in EmitInput, c EmitInputCases[R]) R {
-	switch v := in.(type) {
-	case EmitValues:
-		return c.Values(v)
-	case EmitQuery:
-		return c.Query(v)
-	default:
-		panic("plan: unhandled EmitInput")
-	}
+	m := emitInputMatcher[R]{cases: c}
+	in.acceptEmitInput(&m)
+	return m.out
 }
+
+type emitInputVisitor interface {
+	values(EmitValues)
+	query(EmitQuery)
+}
+
+type emitInputMatcher[R any] struct {
+	cases EmitInputCases[R]
+	out   R
+}
+
+func (m *emitInputMatcher[R]) values(v EmitValues) { m.out = m.cases.Values(v) }
+func (m *emitInputMatcher[R]) query(q EmitQuery)   { m.out = m.cases.Query(q) }
+
+// EmitName describes a NAMED clause on a scheduled EMIT statement.
+type EmitName struct {
+	IgnoreConflict bool
+}
+
+// EmitVisibility is the sealed visibility schedule of a synchronous EMIT
+// statement.
+type EmitVisibility interface {
+	acceptEmitVisibility(emitVisibilityVisitor)
+}
+
+// EmitAtCommit makes emitted events visible at commit time.
+type EmitAtCommit struct{}
+
+func (EmitAtCommit) acceptEmitVisibility(v emitVisibilityVisitor) { v.atCommit() }
+
+// EmitAt makes emitted events visible at a TIMESTAMP expression.
+type EmitAt struct {
+	Named opt.Val[EmitName]
+}
+
+func (a EmitAt) acceptEmitVisibility(v emitVisibilityVisitor) { v.at(a) }
+
+// EmitAfter makes emitted events visible after an INTERVAL expression.
+type EmitAfter struct {
+	Named opt.Val[EmitName]
+}
+
+func (a EmitAfter) acceptEmitVisibility(v emitVisibilityVisitor) { v.after(a) }
+
+// EmitVisibilityCases holds exhaustive handlers for EmitVisibility.
+//
+//exhaustruct:enforce
+type EmitVisibilityCases[R any] struct {
+	AtCommit func(EmitAtCommit) R
+	At       func(EmitAt) R
+	After    func(EmitAfter) R
+}
+
+// MatchEmitVisibility calls the handler in c for the concrete EmitVisibility value v.
+func MatchEmitVisibility[R any](v EmitVisibility, c EmitVisibilityCases[R]) R {
+	m := emitVisibilityMatcher[R]{cases: c}
+	v.acceptEmitVisibility(&m)
+	return m.out
+}
+
+type emitVisibilityVisitor interface {
+	atCommit()
+	at(EmitAt)
+	after(EmitAfter)
+}
+
+type emitVisibilityMatcher[R any] struct {
+	cases EmitVisibilityCases[R]
+	out   R
+}
+
+func (m *emitVisibilityMatcher[R]) atCommit()         { m.out = m.cases.AtCommit(EmitAtCommit{}) }
+func (m *emitVisibilityMatcher[R]) at(a EmitAt)       { m.out = m.cases.At(a) }
+func (m *emitVisibilityMatcher[R]) after(a EmitAfter) { m.out = m.cases.After(a) }
 
 // EmitMode is the sealed delivery mode of an Emit: synchronous EMIT INTO or
 // asynchronous EMIT ASYNC INTO.
 type EmitMode interface {
-	emitMode()
+	acceptEmitMode(emitModeVisitor)
 }
 
 // EmitSync describes a synchronous EMIT INTO statement.
 type EmitSync struct {
-	FillsTenant    bool
-	Visible        bind.Visible
-	Named          bool
-	IgnoreConflict bool
+	FillsTenant bool
+	Visibility  EmitVisibility
 }
 
-func (EmitSync) emitMode() {}
+func (s EmitSync) acceptEmitMode(v emitModeVisitor) { v.sync(s) }
 
 // EmitAsync describes an asynchronous EMIT ASYNC INTO statement.
 type EmitAsync struct{}
 
-func (EmitAsync) emitMode() {}
+func (a EmitAsync) acceptEmitMode(v emitModeVisitor) { v.async(a) }
 
 // EmitModeCases holds exhaustive handlers for EmitMode.
+//
+//exhaustruct:enforce
 type EmitModeCases[R any] struct {
 	Sync  func(EmitSync) R
 	Async func(EmitAsync) R
@@ -449,15 +520,23 @@ type EmitModeCases[R any] struct {
 
 // MatchEmitMode calls the handler in c for the concrete EmitMode value m.
 func MatchEmitMode[R any](m EmitMode, c EmitModeCases[R]) R {
-	switch v := m.(type) {
-	case EmitSync:
-		return c.Sync(v)
-	case EmitAsync:
-		return c.Async(v)
-	default:
-		panic("plan: unhandled EmitMode")
-	}
+	match := emitModeMatcher[R]{cases: c}
+	m.acceptEmitMode(&match)
+	return match.out
 }
+
+type emitModeVisitor interface {
+	sync(EmitSync)
+	async(EmitAsync)
+}
+
+type emitModeMatcher[R any] struct {
+	cases EmitModeCases[R]
+	out   R
+}
+
+func (m *emitModeMatcher[R]) sync(s EmitSync)   { m.out = m.cases.Sync(s) }
+func (m *emitModeMatcher[R]) async(a EmitAsync) { m.out = m.cases.Async(a) }
 
 // Emit is the plan of an EMIT or EMIT ASYNC INTO statement. Input holds
 // either EmitValues or EmitQuery, and Mode holds either EmitSync or EmitAsync.

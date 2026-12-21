@@ -468,11 +468,22 @@ func build(s bind.Statement, b *builder) Plan {
 			if s.Query != nil {
 				input = EmitQuery{Source: b.query(s.Query)}
 			}
+			var emitName opt.Val[EmitName]
+			if s.Named {
+				emitName = opt.Some(EmitName{IgnoreConflict: s.IgnoreConflict})
+			}
+			var vis EmitVisibility
+			switch s.Visible {
+			case bind.VisibleAtCommit:
+				vis = EmitAtCommit{}
+			case bind.VisibleAt:
+				vis = EmitAt{Named: emitName}
+			case bind.VisibleAfter:
+				vis = EmitAfter{Named: emitName}
+			}
 			var mode EmitMode = EmitSync{
-				FillsTenant:    s.FillsTenant,
-				Visible:        s.Visible,
-				Named:          s.Named,
-				IgnoreConflict: s.IgnoreConflict,
+				FillsTenant: s.FillsTenant,
+				Visibility:  vis,
 			}
 			if s.Async {
 				mode = EmitAsync{}
@@ -799,9 +810,10 @@ func walkPlan(p Plan) *walk {
 	case *Insert:
 		roots = append(roots, p.Source)
 	case *Emit:
-		if q, ok := p.Input.(EmitQuery); ok {
-			roots = append(roots, q.Source)
-		}
+		roots = MatchEmitInput(p.Input, EmitInputCases[[]Node]{
+			Values: func(EmitValues) []Node { return roots },
+			Query:  func(q EmitQuery) []Node { return append(roots, q.Source) },
+		})
 	case *InsertDeadLetters:
 		roots = append(roots, p.Source)
 	case *Update:

@@ -5,7 +5,9 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -23,18 +25,70 @@ var teardownMethods = map[string]bool{
 
 var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 
+// lvalue identifies an addressable error variable or selector chain rooted at a
+// variable (for example err or s.err).
+type lvalue struct {
+	root types.Object
+	path string
+}
+
+// teardownGuard marks a scope where assigning an error-returning teardown call
+// (or a variable bound to one outside errors.Join/base.JoinErr) to a guarded
+// outer error lvalue is forbidden.
+type teardownGuard struct {
+	// pos overrides the reported position when valid (for if/switch guards).
+	pos token.Pos
+	// targets holds outer error lvalues known to be nil in this scope; nil
+	// means any error lvalue whose root is not in localVars (defer FuncLit).
+	targets   map[lvalue]bool
+	localVars map[types.Object]bool
+	msg       func(method string, lv lvalue) string
+}
+
+func (g teardownGuard) matches(lv lvalue) bool {
+	if g.targets != nil {
+		return g.targets[lv]
+	}
+	return !g.localVars[lv.root]
+}
+
+func guardedNilGuard(pos token.Pos, targets map[lvalue]bool) teardownGuard {
+	return teardownGuard{
+		pos:     pos,
+		targets: targets,
+		msg: func(method string, _ lvalue) string {
+			return fmt.Sprintf("guarded %s assignment skips or overwrites error under outer nil check; handle %s unconditionally and combine errors with errors.Join or base.JoinErr", method, method)
+		},
+	}
+}
+
+func deferGuard(fl *ast.FuncLit, info *types.Info) teardownGuard {
+	return teardownGuard{
+		localVars: declaredInNode(fl, info),
+		msg: func(method string, lv lvalue) string {
+			name := lv.root.Name()
+			if lv.path != "" {
+				name += "." + lv.path
+			}
+			return fmt.Sprintf("deferred direct assignment from %s overwrites outer error %s; combine with errors.Join or base.JoinErr", method, name)
+		},
+	}
+}
+
 // checkTeardownPkgs enforces teardown error-handling rules across loaded
 // packages for Close, close, Release, release, Sync, and Flush calls that
 // return an error:
 //
 //  1. Repo-wide (cmd/, internal/, tools/, test/): reject conditional error
-//     overwrites guarding an outer E == nil check (Form A: teardown call in
-//     if.Init plus assignment to E; Form B: no if.Init plus bare teardown
-//     assignment to E outside errors.Join/base.JoinErr).
-//  2. Repo-wide: reject direct teardown assignment to an outer error variable
-//     inside any defer function literal (outside errors.Join/base.JoinErr).
+//     overwrites guarding an outer error == nil check (in if body, else branch,
+//     or single-condition tagless switch case) for both identifier and selector
+//     lvalues, including intra-scope or enclosing-scope variable indirection.
+//  2. Repo-wide: reject assignment from a teardown call (or tainted variable)
+//     to an outer error lvalue inside any defer function literal outside
+//     errors.Join/base.JoinErr.
 //  3. Non-test production code (cmd/, internal/ excluding *_test.go): reject
-//     blank-identifier discards of error-returning teardown calls.
+//     blank-identifier discards (_ =, var _ =), bare defer statements, and bare
+//     expression statements for error-returning teardown calls.
 func checkTeardownPkgs(rootDir string, pkgs []*packages.Package) ([]string, error) {
 	files, err := collectLoadedFiles(rootDir, pkgs)
 	if err != nil {
@@ -51,137 +105,253 @@ func checkTeardownPkgs(rootDir string, pkgs []*packages.Package) ([]string, erro
 
 func checkTeardownFile(lf loadedFile, prod bool) []string {
 	fset := lf.pkg.Fset
-	info := lf.pkg.TypesInfo
 	var findings []string
-	add := func(pos token.Pos, msg string) {
-		p := fset.PositionFor(pos, false)
-		findings = append(findings, fmt.Sprintf("%s:%d: %s", lf.relFile, p.Line, msg))
+	w := &teardownWalker{
+		info: lf.pkg.TypesInfo,
+		prod: prod,
+		add: func(pos token.Pos, msg string) {
+			p := fset.PositionFor(pos, false)
+			findings = append(findings, fmt.Sprintf("%s:%d: %s", lf.relFile, p.Line, msg))
+		},
 	}
-
-	inspect := func(root ast.Node) {
-		ast.Inspect(root, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.IfStmt:
-				checkTeardownIf(x, info, add)
-			case *ast.DeferStmt:
-				checkTeardownDefer(x, info, add)
-			case *ast.AssignStmt:
-				if prod {
-					checkTeardownDiscard(x, info, add)
-				}
-			}
-			return true
-		})
-	}
-
 	for _, decl := range lf.file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			if d.Body != nil {
-				inspect(d.Body)
+				w.walkStmts(d.Body.List, nil, map[lvalue]string{})
 			}
 		case *ast.GenDecl:
 			if d.Tok != token.VAR {
 				continue
 			}
 			for _, spec := range d.Specs {
-				vs := spec.(*ast.ValueSpec)
-				for _, val := range vs.Values {
-					inspect(val)
-				}
+				w.walkValueSpec(spec.(*ast.ValueSpec), map[lvalue]string{})
 			}
 		}
 	}
 	return findings
 }
 
-func checkTeardownIf(s *ast.IfStmt, info *types.Info, add func(token.Pos, string)) {
-	initDeclared := declaredInStmt(s.Init, info)
-	outerNilVars := collectOuterNilErrorVars(s.Cond, initDeclared, info)
-	if len(outerNilVars) == 0 {
-		return
-	}
-	if s.Init != nil {
-		if method, ok := initTeardownMethod(s.Init, info); ok && bodyAssignsTo(s.Body, outerNilVars, info) {
-			add(s.If, fmt.Sprintf("conditional overwrite drops %s error when an outer error is already non-nil; combine errors with errors.Join or base.JoinErr", method))
-		}
-		return
-	}
-	if method, ok := bodyHasBareTeardownAssign(s.Body, outerNilVars, info); ok {
-		add(s.If, fmt.Sprintf("guarded %s assignment skips or overwrites error under outer nil check; handle %s unconditionally and combine errors with errors.Join or base.JoinErr", method, method))
+type teardownWalker struct {
+	info *types.Info
+	prod bool
+	add  func(token.Pos, string)
+}
+
+func (w *teardownWalker) walkStmts(stmts []ast.Stmt, guards []teardownGuard, tainted map[lvalue]string) {
+	for _, s := range stmts {
+		w.walkStmt(s, guards, tainted)
 	}
 }
 
-func checkTeardownDefer(ds *ast.DeferStmt, info *types.Info, add func(token.Pos, string)) {
-	fl, ok := ast.Unparen(ds.Call.Fun).(*ast.FuncLit)
-	if !ok || fl.Body == nil {
+func (w *teardownWalker) walkStmt(s ast.Stmt, guards []teardownGuard, tainted map[lvalue]string) {
+	switch x := s.(type) {
+	case *ast.BlockStmt:
+		w.walkStmts(x.List, guards, maps.Clone(tainted))
+	case *ast.DeclStmt:
+		gd, ok := x.Decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			return
+		}
+		for _, spec := range gd.Specs {
+			w.walkValueSpec(spec.(*ast.ValueSpec), tainted)
+		}
+	case *ast.AssignStmt:
+		w.checkAssign(x, guards, tainted)
+	case *ast.ExprStmt:
+		if w.prod {
+			w.checkDiscard(x.Pos(), x.X, "ignores")
+		}
+		w.walkExpr(x.X)
+	case *ast.DeferStmt:
+		if fl, ok := ast.Unparen(x.Call.Fun).(*ast.FuncLit); ok {
+			w.walkStmts(fl.Body.List, []teardownGuard{deferGuard(fl, w.info)}, maps.Clone(tainted))
+			return
+		}
+		if w.prod {
+			w.checkDiscard(x.Pos(), x.Call, "defers without handling")
+		}
+		w.walkExpr(x.Call)
+	case *ast.GoStmt:
+		w.walkExpr(x.Call)
+	case *ast.IfStmt:
+		w.checkIf(x, guards, maps.Clone(tainted))
+	case *ast.SwitchStmt:
+		w.checkSwitch(x, guards, maps.Clone(tainted))
+	case *ast.TypeSwitchStmt:
+		t := maps.Clone(tainted)
+		if x.Init != nil {
+			w.walkStmt(x.Init, guards, t)
+		}
+		w.walkStmt(x.Assign, guards, t)
+		w.walkStmt(x.Body, guards, t)
+	case *ast.SelectStmt:
+		w.walkStmt(x.Body, guards, maps.Clone(tainted))
+	case *ast.CaseClause:
+		w.walkStmts(x.Body, guards, maps.Clone(tainted))
+	case *ast.CommClause:
+		t := maps.Clone(tainted)
+		if x.Comm != nil {
+			w.walkStmt(x.Comm, guards, t)
+		}
+		w.walkStmts(x.Body, guards, t)
+	case *ast.ForStmt:
+		t := maps.Clone(tainted)
+		if x.Init != nil {
+			w.walkStmt(x.Init, guards, t)
+		}
+		if x.Post != nil {
+			w.walkStmt(x.Post, guards, t)
+		}
+		w.walkStmt(x.Body, guards, t)
+	case *ast.RangeStmt:
+		w.walkStmt(x.Body, guards, maps.Clone(tainted))
+	case *ast.LabeledStmt:
+		w.walkStmt(x.Stmt, guards, tainted)
+	case *ast.ReturnStmt:
+		for _, e := range x.Results {
+			w.walkExpr(e)
+		}
+	case *ast.SendStmt:
+		w.walkExpr(x.Value)
+	}
+}
+
+func (w *teardownWalker) walkValueSpec(vs *ast.ValueSpec, tainted map[lvalue]string) {
+	if len(vs.Values) == 0 {
 		return
 	}
-	localVars := declaredInNode(fl, info)
-	ast.Inspect(fl.Body, func(n ast.Node) bool {
-		if _, isLit := n.(*ast.FuncLit); isLit {
+	for i, name := range vs.Names {
+		rhs := rhsAt(vs.Values, i)
+		isLast := len(vs.Values) == len(vs.Names) || i == len(vs.Names)-1
+		if w.prod && isLast && name.Name == "_" {
+			w.checkDiscard(vs.Pos(), rhs, "discards")
+		}
+		if lv, ok := defErrorLvalue(name, w.info); ok {
+			if m, found := exprTeardownOutsideJoin(rhs, w.info, tainted); found {
+				tainted[lv] = m
+			}
+		}
+	}
+	for _, val := range vs.Values {
+		w.walkExpr(val)
+	}
+}
+
+func (w *teardownWalker) checkAssign(as *ast.AssignStmt, guards []teardownGuard, tainted map[lvalue]string) {
+	for i, lhs := range as.Lhs {
+		rhs := rhsAt(as.Rhs, i)
+		if lv, ok := errorLvalue(lhs, w.info); ok {
+			if m, found := exprTeardownOutsideJoin(rhs, w.info, tainted); found {
+				for _, g := range guards {
+					if !g.matches(lv) {
+						continue
+					}
+					pos := as.Pos()
+					if g.pos.IsValid() {
+						pos = g.pos
+					}
+					w.add(pos, g.msg(m, lv))
+					break
+				}
+			}
+		}
+		isLast := len(as.Rhs) == len(as.Lhs) || i == len(as.Lhs)-1
+		if w.prod && isLast {
+			if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && id.Name == "_" {
+				w.checkDiscard(as.Pos(), rhs, "discards")
+			}
+		}
+		if lv, ok := lhsErrorLvalue(lhs, w.info); ok {
+			if m, found := exprTeardownOutsideJoin(rhs, w.info, tainted); found {
+				tainted[lv] = m
+			}
+		}
+	}
+	for _, rhs := range as.Rhs {
+		w.walkExpr(rhs)
+	}
+}
+
+func (w *teardownWalker) checkDiscard(pos token.Pos, expr ast.Expr, verb string) {
+	if method, found := isTeardownCall(expr, w.info); found {
+		w.add(pos, fmt.Sprintf("production code %s %s error; return it or combine with errors.Join or base.JoinErr", verb, method))
+	}
+}
+
+func (w *teardownWalker) checkIf(s *ast.IfStmt, guards []teardownGuard, tainted map[lvalue]string) {
+	if s.Init != nil {
+		w.walkStmt(s.Init, guards, tainted)
+	}
+	w.walkExpr(s.Cond)
+	initDeclared := declaredInStmt(s.Init, w.info)
+	bodyNil := collectOuterNilErrorVars(s.Cond, initDeclared, w.info, true)
+	elseNil := collectOuterNilErrorVars(s.Cond, initDeclared, w.info, false)
+	initMethod, hasInitTeardown := initTeardownMethod(s.Init, w.info, tainted)
+
+	bodyGuards := guards
+	if hasInitTeardown && len(bodyNil) > 0 && stmtAssignsTo(s.Body, bodyNil, w.info) {
+		w.add(s.If, fmt.Sprintf("conditional overwrite drops %s error when an outer error is already non-nil; combine errors with errors.Join or base.JoinErr", initMethod))
+	} else if len(bodyNil) > 0 {
+		bodyGuards = append(slices.Clip(guards), guardedNilGuard(s.If, bodyNil))
+	}
+	w.walkStmt(s.Body, bodyGuards, maps.Clone(tainted))
+
+	if s.Else == nil {
+		return
+	}
+	elseGuards := guards
+	if hasInitTeardown && len(elseNil) > 0 && stmtAssignsTo(s.Else, elseNil, w.info) {
+		w.add(s.If, fmt.Sprintf("conditional overwrite drops %s error when an outer error is already non-nil; combine errors with errors.Join or base.JoinErr", initMethod))
+	} else if len(elseNil) > 0 {
+		elseGuards = append(slices.Clip(guards), guardedNilGuard(s.If, elseNil))
+	}
+	w.walkStmt(s.Else, elseGuards, maps.Clone(tainted))
+}
+
+func (w *teardownWalker) checkSwitch(s *ast.SwitchStmt, guards []teardownGuard, tainted map[lvalue]string) {
+	if s.Init != nil {
+		w.walkStmt(s.Init, guards, tainted)
+	}
+	if s.Tag != nil {
+		w.walkExpr(s.Tag)
+		w.walkStmt(s.Body, guards, tainted)
+		return
+	}
+	initDeclared := declaredInStmt(s.Init, w.info)
+	for _, stmt := range s.Body.List {
+		cc := stmt.(*ast.CaseClause)
+		caseGuards := guards
+		if len(cc.List) == 1 {
+			if nilVars := collectOuterNilErrorVars(cc.List[0], initDeclared, w.info, true); len(nilVars) > 0 {
+				caseGuards = append(slices.Clip(guards), guardedNilGuard(s.Switch, nilVars))
+			}
+		}
+		w.walkStmts(cc.Body, caseGuards, maps.Clone(tainted))
+	}
+}
+
+func (w *teardownWalker) walkExpr(e ast.Expr) {
+	ast.Inspect(e, func(n ast.Node) bool {
+		if fl, ok := n.(*ast.FuncLit); ok {
+			w.walkStmts(fl.Body.List, nil, map[lvalue]string{})
 			return false
-		}
-		as, ok := n.(*ast.AssignStmt)
-		if !ok || as.Tok != token.ASSIGN {
-			return true
-		}
-		for i, lhs := range as.Lhs {
-			id, ok := ast.Unparen(lhs).(*ast.Ident)
-			if !ok || id.Name == "_" {
-				continue
-			}
-			v, ok := info.Uses[id].(*types.Var)
-			if !ok || localVars[v] || !implementsError(v.Type()) {
-				continue
-			}
-			rhs, ok := assignRHS(as, i)
-			if !ok || isJoinErrCall(rhs, info) {
-				continue
-			}
-			if method, found := exprTeardownOutsideJoin(rhs, info); found {
-				add(as.Pos(), fmt.Sprintf("deferred direct assignment from %s overwrites outer error %s; combine with errors.Join or base.JoinErr", method, id.Name))
-			}
 		}
 		return true
 	})
 }
 
-func checkTeardownDiscard(as *ast.AssignStmt, info *types.Info, add func(token.Pos, string)) {
-	if len(as.Rhs) == len(as.Lhs) {
-		for i, lhs := range as.Lhs {
-			if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && id.Name == "_" {
-				if method, found := isTeardownCall(as.Rhs[i], info); found {
-					add(as.Pos(), fmt.Sprintf("production code discards %s error with blank identifier; return it or combine with errors.Join or base.JoinErr", method))
-				}
-			}
-		}
-		return
+func rhsAt(rhs []ast.Expr, lhsIdx int) ast.Expr {
+	if len(rhs) == 1 {
+		return rhs[0]
 	}
-	if len(as.Rhs) == 1 && len(as.Lhs) > 1 {
-		last := as.Lhs[len(as.Lhs)-1]
-		if id, ok := ast.Unparen(last).(*ast.Ident); ok && id.Name == "_" {
-			if method, found := isTeardownCall(as.Rhs[0], info); found {
-				add(as.Pos(), fmt.Sprintf("production code discards %s error with blank identifier; return it or combine with errors.Join or base.JoinErr", method))
-			}
-		}
-	}
-}
-
-func assignRHS(as *ast.AssignStmt, lhsIdx int) (ast.Expr, bool) {
-	if len(as.Rhs) == len(as.Lhs) {
-		return as.Rhs[lhsIdx], true
-	}
-	if len(as.Rhs) == 1 {
-		return as.Rhs[0], true
-	}
-	return nil, false
+	return rhs[lhsIdx]
 }
 
 func declaredInStmt(stmt ast.Stmt, info *types.Info) map[types.Object]bool {
 	out := map[types.Object]bool{}
 	as, ok := stmt.(*ast.AssignStmt)
-	if !ok || as.Tok != token.DEFINE {
+	if !ok {
 		return out
 	}
 	for _, lhs := range as.Lhs {
@@ -207,11 +377,61 @@ func declaredInNode(root ast.Node, info *types.Info) map[types.Object]bool {
 	return out
 }
 
-// collectOuterNilErrorVars extracts outer error variables tested equal to nil
-// across top-level && conjuncts in cond, handling negated != checks without
-// descending into call arguments or || branches.
-func collectOuterNilErrorVars(cond ast.Expr, initDeclared map[types.Object]bool, info *types.Info) map[types.Object]bool {
-	out := map[types.Object]bool{}
+func defErrorLvalue(id *ast.Ident, info *types.Info) (lvalue, bool) {
+	v, ok := info.Defs[id].(*types.Var)
+	if !ok {
+		return lvalue{}, false
+	}
+	return lvalue{root: v}, true
+}
+
+func lhsErrorLvalue(expr ast.Expr, info *types.Info) (lvalue, bool) {
+	if id, ok := ast.Unparen(expr).(*ast.Ident); ok {
+		if lv, found := defErrorLvalue(id, info); found {
+			return lv, true
+		}
+	}
+	return errorLvalue(expr, info)
+}
+
+func errorLvalue(expr ast.Expr, info *types.Info) (lvalue, bool) {
+	expr = ast.Unparen(expr)
+	if !implementsError(info.TypeOf(expr)) {
+		return lvalue{}, false
+	}
+	var parts []string
+	cur := expr
+	for {
+		switch x := ast.Unparen(cur).(type) {
+		case *ast.Ident:
+			v, ok := info.Uses[x].(*types.Var)
+			if !ok {
+				return lvalue{}, false
+			}
+			slices.Reverse(parts)
+			return lvalue{root: v, path: strings.Join(parts, ".")}, true
+		case *ast.SelectorExpr:
+			if sel, ok := info.Selections[x]; ok {
+				parts = append(parts, sel.Obj().Name())
+				cur = x.X
+				continue
+			}
+			if v, ok := info.Uses[x.Sel].(*types.Var); ok {
+				slices.Reverse(parts)
+				return lvalue{root: v, path: strings.Join(parts, ".")}, true
+			}
+			return lvalue{}, false
+		default:
+			return lvalue{}, false
+		}
+	}
+}
+
+// collectOuterNilErrorVars extracts outer error lvalues guaranteed to equal nil
+// when cond evaluates to wantNil, handling top-level && / negated || De Morgan
+// forms without descending into call arguments.
+func collectOuterNilErrorVars(cond ast.Expr, initDeclared map[types.Object]bool, info *types.Info, wantNil bool) map[lvalue]bool {
+	out := map[lvalue]bool{}
 	var walk func(e ast.Expr, wantEq bool)
 	walk = func(e ast.Expr, wantEq bool) {
 		e = ast.Unparen(e)
@@ -235,65 +455,53 @@ func collectOuterNilErrorVars(cond ast.Expr, initDeclared map[types.Object]bool,
 			if !isNilMatch {
 				return
 			}
-			if id := nilComparedIdent(x.X, x.Y, info); id != nil {
-				obj := info.Uses[id]
-				if obj != nil && !initDeclared[obj] {
-					if v, ok := obj.(*types.Var); ok && implementsError(v.Type()) {
-						out[obj] = true
-					}
+			if target := nilComparedExpr(x.X, x.Y, info); target != nil {
+				if lv, ok := errorLvalue(target, info); ok && !initDeclared[lv.root] {
+					out[lv] = true
 				}
 			}
 		}
 	}
-	if cond != nil {
-		walk(cond, true)
-	}
+	walk(cond, wantNil)
 	return out
 }
 
-func nilComparedIdent(a, b ast.Expr, info *types.Info) *ast.Ident {
+func nilComparedExpr(a, b ast.Expr, info *types.Info) ast.Expr {
 	a, b = ast.Unparen(a), ast.Unparen(b)
 	if isNilIdent(b, info) {
-		if id, ok := a.(*ast.Ident); ok {
-			return id
-		}
+		return a
 	}
 	if isNilIdent(a, info) {
-		if id, ok := b.(*ast.Ident); ok {
-			return id
-		}
+		return b
 	}
 	return nil
 }
 
 func isNilIdent(e ast.Expr, info *types.Info) bool {
 	id, ok := e.(*ast.Ident)
-	if !ok || id.Name != "nil" {
+	if !ok {
 		return false
 	}
 	_, isNil := info.Uses[id].(*types.Nil)
 	return isNil
 }
 
-func initTeardownMethod(init ast.Stmt, info *types.Info) (string, bool) {
+func initTeardownMethod(init ast.Stmt, info *types.Info, tainted map[lvalue]string) (string, bool) {
 	as, ok := init.(*ast.AssignStmt)
 	if !ok {
 		return "", false
 	}
 	for _, rhs := range as.Rhs {
-		if method, found := exprTeardownOutsideJoin(rhs, info); found {
+		if method, found := exprTeardownOutsideJoin(rhs, info, tainted); found {
 			return method, true
 		}
 	}
 	return "", false
 }
 
-func bodyAssignsTo(body *ast.BlockStmt, targets map[types.Object]bool, info *types.Info) bool {
-	if body == nil {
-		return false
-	}
+func stmtAssignsTo(stmt ast.Stmt, targets map[lvalue]bool, info *types.Info) bool {
 	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
+	ast.Inspect(stmt, func(n ast.Node) bool {
 		if found {
 			return false
 		}
@@ -301,11 +509,11 @@ func bodyAssignsTo(body *ast.BlockStmt, targets map[types.Object]bool, info *typ
 			return false
 		}
 		as, ok := n.(*ast.AssignStmt)
-		if !ok || as.Tok != token.ASSIGN {
+		if !ok {
 			return true
 		}
 		for _, lhs := range as.Lhs {
-			if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && targets[info.Uses[id]] {
+			if lv, ok := errorLvalue(lhs, info); ok && targets[lv] {
 				found = true
 				return false
 			}
@@ -315,55 +523,28 @@ func bodyAssignsTo(body *ast.BlockStmt, targets map[types.Object]bool, info *typ
 	return found
 }
 
-func bodyHasBareTeardownAssign(body *ast.BlockStmt, targets map[types.Object]bool, info *types.Info) (string, bool) {
-	if body == nil {
-		return "", false
-	}
+func exprTeardownOutsideJoin(expr ast.Expr, info *types.Info, tainted map[lvalue]string) (string, bool) {
 	var method string
-	ast.Inspect(body, func(n ast.Node) bool {
+	ast.Inspect(expr, func(n ast.Node) bool {
 		if method != "" {
 			return false
 		}
 		if _, isLit := n.(*ast.FuncLit); isLit {
 			return false
 		}
-		as, ok := n.(*ast.AssignStmt)
-		if !ok || as.Tok != token.ASSIGN {
+		e, ok := n.(ast.Expr)
+		if !ok {
 			return true
 		}
-		for i, lhs := range as.Lhs {
-			id, ok := ast.Unparen(lhs).(*ast.Ident)
-			if !ok || !targets[info.Uses[id]] {
-				continue
-			}
-			rhs, ok := assignRHS(as, i)
-			if !ok || isJoinErrCall(rhs, info) {
-				continue
-			}
-			if m, found := exprTeardownOutsideJoin(rhs, info); found {
-				method = m
-				return false
-			}
-		}
-		return true
-	})
-	return method, method != ""
-}
-
-func exprTeardownOutsideJoin(expr ast.Expr, info *types.Info) (string, bool) {
-	var method string
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if method != "" || n == nil {
+		if isJoinErrCall(e, info) {
 			return false
 		}
-		if _, isLit := n.(*ast.FuncLit); isLit {
+		if m, found := isTeardownCall(e, info); found {
+			method = m
 			return false
 		}
-		if e, ok := n.(ast.Expr); ok && isJoinErrCall(e, info) {
-			return false
-		}
-		if e, ok := n.(ast.Expr); ok {
-			if m, found := isTeardownCall(e, info); found {
+		if lv, ok := errorLvalue(e, info); ok {
+			if m, found := tainted[lv]; found {
 				method = m
 				return false
 			}
@@ -386,10 +567,7 @@ func isTeardownCall(expr ast.Expr, info *types.Info) (string, bool) {
 	if !ok || (sel.Kind() != types.MethodVal && sel.Kind() != types.MethodExpr) {
 		return "", false
 	}
-	sig, ok := info.TypeOf(call.Fun).(*types.Signature)
-	if !ok {
-		return "", false
-	}
+	sig := info.TypeOf(call.Fun).(*types.Signature)
 	results := sig.Results()
 	if results.Len() == 0 || !implementsError(results.At(results.Len()-1).Type()) {
 		return "", false
@@ -406,13 +584,17 @@ func isJoinErrCall(expr ast.Expr, info *types.Info) bool {
 	if !ok {
 		return false
 	}
-	fn, ok := info.Uses[sel.Sel].(*types.Func)
-	if !ok || fn.Pkg() == nil {
+	id, ok := ast.Unparen(sel.X).(*ast.Ident)
+	if !ok {
 		return false
 	}
-	pkgPath := fn.Pkg().Path()
-	return (pkgPath == "errors" && fn.Name() == "Join") ||
-		(pkgPath == kvBasePkgPath && fn.Name() == "JoinErr")
+	pkgName, ok := info.Uses[id].(*types.PkgName)
+	if !ok {
+		return false
+	}
+	pkgPath := pkgName.Imported().Path()
+	return (pkgPath == "errors" && sel.Sel.Name == "Join") ||
+		(pkgPath == kvBasePkgPath && sel.Sel.Name == "JoinErr")
 }
 
 func implementsError(t types.Type) bool {

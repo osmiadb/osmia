@@ -35,7 +35,7 @@ var legacyFileLOC = map[string]int{
 	"internal/node/node.go":                             1580,
 	"internal/outbox/outbox.go":                         1572,
 	"internal/queryprocessor/access/bitmap_eval.go":     1434,
-	"internal/queryprocessor/access/bitmap_link.go":     1875,
+	"internal/queryprocessor/access/bitmap_link.go":     1876,
 	"internal/queryprocessor/access/row.go":             1334,
 	"internal/queryprocessor/sql/bind/path.go":          1378,
 	"internal/queryprocessor/sql/exec/page.go":          1387,

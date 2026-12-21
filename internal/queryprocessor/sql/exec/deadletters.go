@@ -173,7 +173,11 @@ func (r *writeRun) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (
 	if p.Items != nil {
 		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, deadLetterCommitted, deadLetterCommittedValues, r.acct))
 	}
-	in := eventInput{rows: p.Rows, source: p.Source, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
+	var src rowInputSource = valuesRowSource{rows: p.Rows}
+	if p.Source != nil {
+		src = queryRowSource{node: p.Source}
+	}
+	in := eventInput{source: src, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
 	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
 		op, values, err := r.deadLetterEvent(p, row, env)
 		if err != nil {

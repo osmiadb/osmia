@@ -1120,10 +1120,7 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 	if err != nil {
 		return nil, err
 	}
-	type pkSpan struct {
-		span keyspace.Span
-	}
-	spans := make([]pkSpan, 0, len(targetPKs))
+	spans := make([]keyspace.Span, 0, len(targetPKs))
 	seenSpan := map[string]struct{}{}
 	for _, pkVals := range targetPKs {
 		sp, ok, err := linkKeySpan(hop, tenantVal, pkVals)
@@ -1138,16 +1135,20 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 			continue
 		}
 		seenSpan[sk] = struct{}{}
-		spans = append(spans, pkSpan{span: sp})
+		spans = append(spans, sp)
 	}
-	slices.SortFunc(spans, func(a, b pkSpan) int { return bytes.Compare(a.span.Start, b.span.Start) })
+	slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
+	dec, err := origin.rowDecoder()
+	if err != nil {
+		return nil, err
+	}
 	pkColPos := make([]catalog.ColPos, len(origin.Def.PrimaryKey.Columns))
 	for i, id := range origin.Def.PrimaryKey.Columns {
 		pkColPos[i], _ = origin.Def.ColumnIndex(id)
 	}
 	var out [][]types.Value
 	for _, ps := range spans {
-		err := tx.Scan(hop.PKSource, ps.span.Start, ps.span.End, func(key, value []byte) error {
+		err := tx.Scan(hop.PKSource, ps.Start, ps.End, func(key, value []byte) error {
 			n := len(key) + len(value)
 			if scannedBytes != nil {
 				*scannedBytes += int64(n)
@@ -1155,7 +1156,7 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 			if err := acct.Pass(n); err != nil {
 				return err
 			}
-			fullRow, err := origin.decodeKey(key)
+			fullRow, err := dec.decodeKey(origin.Def, key)
 			if err != nil {
 				return err
 			}

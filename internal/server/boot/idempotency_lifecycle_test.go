@@ -222,11 +222,7 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 	go func() {
 		err := srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		if cerr := n.Close(context.WithoutCancel(ctx), err == nil); cerr != nil {
-			if err != nil {
-				err = errors.Join(err, cerr)
-			} else {
-				err = cerr
-			}
+			err = errors.Join(err, cerr)
 		}
 		srv.WaitCreditReaders()
 		if err == nil {

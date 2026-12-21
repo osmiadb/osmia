@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"maps"
 	"math"
 	"slices"
@@ -40,21 +41,21 @@ const (
 func typeScriptRequests() []workload.TxOp {
 	negZero := history.Float64Value(math.Copysign(0, -1))
 	batch := func(steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps}
+		return workload.ExecuteTxOp("", steps...)
 	}
 	query := func(sql string, params ...history.Value) workload.TxOp {
-		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: sql, Params: params}}}
+		return workload.QueryStepOp("", history.Step{SQL: sql, Params: params})
 	}
+	ddlOp := batch(
+		history.Step{SQL: workload.CreateMarkerTable},
+		history.Step{SQL: "CREATE TABLE kf (k FLOAT64, v INT64, PRIMARY KEY (k))"},
+		history.Step{SQL: "CREATE TABLE tv (k INT64, d DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), m Map(FLOAT64, STRING), ts TIMESTAMP, PRIMARY KEY (k))"},
+	)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(10), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		typeOpDDL: {
-			Method: history.MethodExecuteTx,
-			Steps: []history.Step{
-				{SQL: workload.CreateMarkerTable},
-				{SQL: "CREATE TABLE kf (k FLOAT64, v INT64, PRIMARY KEY (k))"},
-				{SQL: "CREATE TABLE tv (k INT64, d DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), m Map(FLOAT64, STRING), ts TIMESTAMP, PRIMARY KEY (k))"},
-			},
-			Key: workload.DDLMarkerKey(10),
-		},
+		typeOpDDL: ddlOp,
 		typeOpSetup: batch(
 			history.Step{SQL: "INSERT INTO kf (k, v) VALUES ($p1, $p2), ($p3, $p4), ($p5, $p6)", Params: []history.Value{history.Float64Value(2.5), history.Int64Value(1), negZero, history.Int64Value(2), history.Float64Value(-1.5), history.Int64Value(3)}},
 			history.Step{SQL: "INSERT INTO tv (k, d, s, m, ts) VALUES ($p1, $p2, $p3, $p4, $p5)", Params: []history.Value{

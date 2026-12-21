@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"github.com/osmiadb/osmia/internal/opt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -92,14 +93,27 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 	i, s, null := history.Int64Value, history.StringValue, history.NullValue()
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 	batch := func(tn string, steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, MinLatestCatalog: true, Steps: steps}
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
+	query := func(tn string, step history.Step) workload.TxOp {
+		return workload.QueryStepOp(tn, step)
+	}
+	latestQuery := func(tn string, step history.Step) workload.TxOp {
+		op := workload.QueryStepOp(tn, step)
+		op.MinLatestCatalog = true
+		return op
 	}
 	ddl := func(m int64, sqls ...string) workload.TxOp {
-		steps := make([]history.Step, len(sqls))
-		for k, sql := range sqls {
-			steps[k] = history.Step{SQL: sql}
+		op := workload.ExecuteTxOp("")
+		ex, _ := op.ExecuteTx()
+		ex.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(m), TTLSeconds: 0})
+		for _, sql := range sqls {
+			ex.Steps = append(ex.Steps, history.Step{SQL: sql})
 		}
-		return workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(m), Steps: steps}
+		op.Body = ex
+		return op
 	}
 
 	unnestRows := history.ArrayValue(
@@ -150,9 +164,7 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 		"ALTER TABLE nom_p ALTER COLUMN id SET DATA TYPE nom_id",
 		"ALTER TABLE nom_c ALTER COLUMN pid SET DATA TYPE Nullable(nom_id)",
 	), history.OK)
-	add(workload.TxOp{Method: history.MethodQuery, MinLatestCatalog: true, Steps: []history.Step{
-		step("SELECT c.id, c.p.(id, label) FROM nom_c AS c ORDER BY c.id"),
-	}}, history.OK)
+	add(latestQuery("", step("SELECT c.id, c.p.(id, label) FROM nom_c AS c ORDER BY c.id")), history.OK)
 	// DROP TYPE while referenced fails with DEPENDENTS_EXIST.
 	add(ddl(4, "DROP TYPE nom_id"), history.Fail, reasons.DependentsExist.Reason())
 	// Migrate back and drop type.
@@ -174,7 +186,9 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 		workload.MarkerStep(8),
 	), history.OK)
 	badAdd := ddl(9, "ALTER TABLE cl_c ADD LINK cl2 (a, b) TO cl_p ENFORCED")
-	badAdd.Probe = true
+	badEx, _ := badAdd.ExecuteTx()
+	badEx.Mode = workload.BatchBoundaryProbe()
+	badAdd.Body = badEx
 	add(badAdd, history.Fail, reasons.InvalidRequest.Reason())
 	add(ddl(10, "ALTER TABLE cl_c DROP LINK cl"), history.OK)
 	add(batch("", step("DELETE FROM cl_p WHERE a = 1 AND b = 2"), workload.MarkerStep(11)), history.OK)
@@ -189,48 +203,36 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 		step("INSERT INTO cc_pk (a, b, seq, w) VALUES (0, 0, 1, 'pk1')"),
 		workload.MarkerStepIn("ta", 12),
 	), history.OK)
-	add(workload.TxOp{Method: history.MethodQuery, Tenant: "ta", Steps: []history.Step{
-		step("SELECT s.id, s.l1.(a, rank AS r, w), s.l2.(label) FROM cc AS s ORDER BY s.id"),
-	}}, history.OK)
-	add(workload.TxOp{Method: history.MethodQuery, Tenant: "ta", Steps: []history.Step{
-		step("SELECT p.a, p.b, (SELECT ch.id, ch.w FROM cc AS ch WHERE ch.a = p.a AND ch.b = p.b AND ch.g = p.g ORDER BY id LIMIT 1) AS first_c FROM cp AS p"),
-	}}, history.OK)
-	add(workload.TxOp{Method: history.MethodQuery, Tenant: "ta", Steps: []history.Step{
-		step("SELECT s.id, non_null(s.a) AS a_nn, s.l1.rank FROM cc AS s WHERE s.a IS NOT NULL AND non_null(s.a) >= 0"),
-	}}, history.OK)
+	add(query("ta", step("SELECT s.id, s.l1.(a, rank AS r, w), s.l2.(label) FROM cc AS s ORDER BY s.id")), history.OK)
+	add(query("ta", step("SELECT p.a, p.b, (SELECT ch.id, ch.w FROM cc AS ch WHERE ch.a = p.a AND ch.b = p.b AND ch.g = p.g ORDER BY id LIMIT 1) AS first_c FROM cp AS p")), history.OK)
+	add(query("ta", step("SELECT s.id, non_null(s.a) AS a_nn, s.l1.rank FROM cc AS s WHERE s.a IS NOT NULL AND non_null(s.a) >= 0")), history.OK)
 	// Unguarded non_null on NULL row fails with NOT_NULL_VIOLATION.
 	add(batch("ta", step("UPDATE cc SET w = 'x' WHERE non_null(a) >= 0"), workload.MarkerStepIn("ta", 13)), history.Fail, reasons.NotNullViolation.Reason())
 
 	// 5. SHARED table updates on Shard 0 + tenanted reads/writes + SH-1 rejections.
-	add(workload.TxOp{Method: history.MethodQuery, Tenant: "ta", Steps: []history.Step{
-		step("SELECT k, v, tag FROM sh_cfg WHERE k = 0"),
-	}}, history.OK)
+	add(query("ta", step("SELECT k, v, tag FROM sh_cfg WHERE k = 0")), history.OK)
 	add(batch("", step("UPDATE sh_cfg SET v = 25, tag = 'v2', w = 's0' WHERE k = 0"), workload.MarkerStep(14)), history.OK)
-	add(workload.TxOp{Method: history.MethodQuery, Tenant: "ta", Steps: []history.Step{
-		step("SELECT k, v, tag FROM sh_cfg WHERE k = 0"),
-	}}, history.OK)
+	add(query("ta", step("SELECT k, v, tag FROM sh_cfg WHERE k = 0")), history.OK)
 	add(batch("ta",
 		step("SELECT k, v FROM sh_cfg WHERE k = 0"),
 		step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) SELECT 1, k, v, 'out1' FROM sh_cfg WHERE k = 0"),
 		workload.MarkerStepIn("ta", 15),
 	), history.OK)
-	add(workload.TxOp{Method: history.MethodExecuteTx, Tenant: "ta", Probe: true, Steps: []history.Step{
-		step("UPDATE sh_cfg SET v = 99 WHERE k = 0"),
-	}}, history.Fail, reasons.InvalidRequest.Reason())
-	add(workload.TxOp{Method: history.MethodQuery, Tenant: "ta", Probe: true, Steps: []history.Step{
-		step("SELECT id, c FROM np WHERE id = 1"),
-	}}, history.Fail, reasons.InvalidRequest.Reason())
+	add(workload.ModeExecuteTxOp("ta", workload.BatchBoundaryProbe(), step("UPDATE sh_cfg SET v = 99 WHERE k = 0")), history.Fail, reasons.InvalidRequest.Reason())
+	add(workload.QueryProbeOp("ta", step("SELECT id, c FROM np WHERE id = 1"), history.BoundaryQueryProbe()), history.Fail, reasons.InvalidRequest.Reason())
 
 	// 6. Cross-link ORDER BY s.l1.rank pagination (duplicate ranks + dual-NULLs, forward + backward).
 	// Placed last because pageWalk emits multiple Query ops in the history.
 	reqs = append(reqs, workload.TxOp{
-		Method: history.MethodQuery,
 		Tenant: "ta",
-		Steps:  []history.Step{{SQL: "SELECT s.id, s.l1.rank, s.w FROM cc AS s ORDER BY s.l1.rank ASC NULLS LAST", PageSize: 2, PageDir: history.PageForward}},
-		PageWalk: &workload.PageWalk{
-			ChainID:  1,
+		Body: workload.QueryPageWalkBody{
+			Step:     history.Step{SQL: "SELECT s.id, s.l1.rank, s.w FROM cc AS s ORDER BY s.l1.rank ASC NULLS LAST", PageSize: 2, PageDir: history.PageForward},
+			ChainID:  opt.Some(1),
 			Backward: true,
 			MaxPages: 10,
+			Yield:    false,
+			Between:  opt.None[workload.TxOp](),
+			FollowUp: opt.None[workload.QueryPageFollowUp](),
 		},
 	})
 
@@ -268,23 +270,21 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 func TestCheckTransactionsDetectsStaleSharedRead(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
+	latestQuery := func(tn string, st history.Step) workload.TxOp {
+		op := workload.QueryStepOp(tn, st)
+		op.MinLatestCatalog = true
+		return op
+	}
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-		}},
-		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
-			workload.MarkerStep(2),
-		}},
-		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)),
-			workload.MarkerStep(3),
-		}},
-		{Method: history.MethodQuery, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
-		}},
+		ddlOf(1, workload.CreateTenantType, workload.CreateMarkerTable, "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"),
+		latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)), workload.MarkerStep(2)),
+		latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)), workload.MarkerStep(3)),
+		latestQuery("ta", step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0))),
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK})
 	// Corrupt the final Query response to return stale v = 10 instead of v = 20.
@@ -308,18 +308,14 @@ func TestCheckTransactionsDetectsStaleSharedRead(t *testing.T) {
 // that checkSharedIsolation reports SH-1 if a tenanted write to a SHARED table
 // or a tenanted read of a non-SHARED non-tenant table succeeds.
 func TestCheckSharedIsolationDetectsAcceptedTenantWriteAndNonSharedRead(t *testing.T) {
+	shProbe := workload.ModeExecuteTxOp("ta", workload.BatchBoundaryProbe(), history.Step{SQL: "UPDATE sh_cfg SET v = 1 WHERE k = 0"})
+	shProbe.MinLatestCatalog = true
+	privProbe := workload.QueryProbeOp("ta", history.Step{SQL: "SELECT k, v FROM priv_t"}, history.BoundaryQueryProbe())
+	privProbe.MinLatestCatalog = true
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-			{SQL: workload.CreateMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-			{SQL: "CREATE TABLE priv_t (k INT64, v INT64, PRIMARY KEY (k))"},
-		}},
-		{Method: history.MethodExecuteTx, Tenant: "ta", Probe: true, MinLatestCatalog: true, Steps: []history.Step{
-			{SQL: "UPDATE sh_cfg SET v = 1 WHERE k = 0"},
-		}},
-		{Method: history.MethodQuery, Tenant: "ta", Probe: true, MinLatestCatalog: true, Steps: []history.Step{
-			{SQL: "SELECT k, v FROM priv_t"},
-		}},
+		ddlOf(1, workload.CreateMarkerTable, "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED", "CREATE TABLE priv_t (k INT64, v INT64, PRIMARY KEY (k))"),
+		shProbe,
+		privProbe,
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.Fail, history.Fail})
 
@@ -354,21 +350,23 @@ func TestCheckSharedIsolationDetectsAcceptedTenantWriteAndNonSharedRead(t *testi
 // nominal base types, missing/stale/dangling nominal Users, SHARED+TENANT KEY,
 // and dangling composite LINKs.
 func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
+	seed := workload.ExecuteTxOp("ta",
+		history.Step{SQL: "INSERT INTO cp (a, b) VALUES (1, 2)"},
+		history.Step{SQL: "INSERT INTO cc (id, a, b) VALUES (10, 1, 2)"},
+		workload.MarkerStepIn("ta", 2),
+	)
+	seed.MinLatestCatalog = true
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: workload.CreateTenantMarkerTable},
-			{SQL: "CREATE TYPE nom_x AS INT64"},
-			{SQL: "CREATE TABLE nom_tbl (id nom_x, PRIMARY KEY (id))"},
-			{SQL: "CREATE TABLE cp (g h_tenant, a INT64, b INT64, PRIMARY KEY (a, b)) TENANT KEY (g)"},
-			{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), PRIMARY KEY (id), LINK l1 (a, b) TO cp ENFORCED, INDEX (a), INDEX (b)) TENANT KEY (g)"},
-		}},
-		{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			{SQL: "INSERT INTO cp (a, b) VALUES (1, 2)"},
-			{SQL: "INSERT INTO cc (id, a, b) VALUES (10, 1, 2)"},
-			workload.MarkerStepIn("ta", 2),
-		}},
+		ddlOf(1,
+			workload.CreateTenantType,
+			workload.CreateMarkerTable,
+			workload.CreateTenantMarkerTable,
+			"CREATE TYPE nom_x AS INT64",
+			"CREATE TABLE nom_tbl (id nom_x, PRIMARY KEY (id))",
+			"CREATE TABLE cp (g h_tenant, a INT64, b INT64, PRIMARY KEY (a, b)) TENANT KEY (g)",
+			"CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), PRIMARY KEY (id), LINK l1 (a, b) TO cp ENFORCED, INDEX (a), INDEX (b)) TENANT KEY (g)",
+		),
+		seed,
 	}
 	_, _, _, layers, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK})
 
@@ -547,34 +545,25 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
 	t.Run("skewed_catalog_epoch", func(t *testing.T) {
 		reqs := []workload.TxOp{
-			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-				{SQL: workload.CreateTenantType},
-				{SQL: workload.CreateMarkerTable},
-				{SQL: workload.CreateTenantMarkerTable},
-				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-			}},
-			{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-				step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
-				workload.MarkerStep(2),
-			}},
-			{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-				step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
-				workload.MarkerStepIn("ta", 3),
-			}},
-			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(4), Steps: []history.Step{
-				{SQL: "CREATE TABLE ep2_marker (id INT64, PRIMARY KEY (id))"},
-			}},
-			{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-				step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)),
-				workload.MarkerStep(5),
-			}},
-			{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-				step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
-				step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
-			}},
+			ddlOf(1,
+				workload.CreateTenantType,
+				workload.CreateMarkerTable,
+				workload.CreateTenantMarkerTable,
+				"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+				"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+			),
+			latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)), workload.MarkerStep(2)),
+			latestBatch("ta", step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)), workload.MarkerStepIn("ta", 3)),
+			ddlOf(4, "CREATE TABLE ep2_marker (id INT64, PRIMARY KEY (id))"),
+			latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)), workload.MarkerStep(5)),
+			latestBatch("ta", step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)), step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1))),
 		}
 		ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK, history.OK})
 		// Sanity: unmodified history passes.
@@ -610,29 +599,17 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 
 	t.Run("causal_cycle", func(t *testing.T) {
 		reqs := []workload.TxOp{
-			{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-				{SQL: workload.CreateTenantType},
-				{SQL: workload.CreateMarkerTable},
-				{SQL: workload.CreateTenantMarkerTable},
-				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-			}},
-			{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-				step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
-				workload.MarkerStep(2),
-			}},
-			{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-				step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)),
-				workload.MarkerStep(3),
-			}},
-			{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-				step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(20)),
-				workload.MarkerStepIn("ta", 4),
-			}},
-			{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-				step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
-				step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
-			}},
+			ddlOf(1,
+				workload.CreateTenantType,
+				workload.CreateMarkerTable,
+				workload.CreateTenantMarkerTable,
+				"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+				"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+			),
+			latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)), workload.MarkerStep(2)),
+			latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)), workload.MarkerStep(3)),
+			latestBatch("ta", step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(20)), workload.MarkerStepIn("ta", 4)),
+			latestBatch("ta", step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)), step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1))),
 		}
 		ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK})
 		// T1 (op 3) started strictly after G1 (op 2) ended: G1 -> T1.
@@ -659,20 +636,14 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 // TestExprCheckDetectsSpuriousNotNullFailure verifies that checkErrors catches
 // a guarded non_null query that erroneously fails with NOT_NULL_VIOLATION.
 func TestExprCheckDetectsSpuriousNotNullFailure(t *testing.T) {
+	seed := workload.ExecuteTxOp("ta", history.Step{SQL: "INSERT INTO cc (id, a) VALUES (1, 0), (2, NULL)"}, workload.MarkerStepIn("ta", 2))
+	seed.MinLatestCatalog = true
+	q := workload.QueryStepOp("ta", history.Step{SQL: "SELECT id, non_null(a) FROM cc WHERE a IS NOT NULL AND non_null(a) >= 0"})
+	q.MinLatestCatalog = true
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: workload.CreateTenantMarkerTable},
-			{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), PRIMARY KEY (id)) TENANT KEY (g)"},
-		}},
-		{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			{SQL: "INSERT INTO cc (id, a) VALUES (1, 0), (2, NULL)"},
-			workload.MarkerStepIn("ta", 2),
-		}},
-		{Method: history.MethodQuery, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			{SQL: "SELECT id, non_null(a) FROM cc WHERE a IS NOT NULL AND non_null(a) >= 0"},
-		}},
+		ddlOf(1, workload.CreateTenantType, workload.CreateMarkerTable, workload.CreateTenantMarkerTable, "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), PRIMARY KEY (id)) TENANT KEY (g)"),
+		seed,
+		q,
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK})
 	badOps := slices.Clone(ops)
@@ -695,35 +666,25 @@ func TestExprCheckDetectsSpuriousNotNullFailure(t *testing.T) {
 func TestMatchTenantSharedInAllowsIntermediateUnrelatedShard0Commit(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: workload.CreateTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-			{SQL: "CREATE TABLE np (id INT64, c INT64, PRIMARY KEY (id))"},
-			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-		}},
-		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
-			workload.MarkerStep(2),
-		}},
-		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("INSERT INTO np (id, c) VALUES ($p1, $p2)", i(1), i(99)),
-			workload.MarkerStep(3),
-		}},
-		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)),
-			workload.MarkerStep(4),
-		}},
-		{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
-			workload.MarkerStepIn("ta", 5),
-		}},
-		{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
-			step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
-		}},
+		ddlOf(1,
+			workload.CreateTenantType,
+			workload.CreateMarkerTable,
+			workload.CreateTenantMarkerTable,
+			"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+			"CREATE TABLE np (id INT64, c INT64, PRIMARY KEY (id))",
+			"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+		),
+		latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)), workload.MarkerStep(2)),
+		latestBatch("", step("INSERT INTO np (id, c) VALUES ($p1, $p2)", i(1), i(99)), workload.MarkerStep(3)),
+		latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)), workload.MarkerStep(4)),
+		latestBatch("ta", step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)), workload.MarkerStepIn("ta", 5)),
+		latestBatch("ta", step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)), step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1))),
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK, history.OK})
 
@@ -764,29 +725,23 @@ func TestMatchTenantSharedInAllowsIntermediateUnrelatedShard0Commit(t *testing.T
 func TestNoOpMetaDDLNotTreatedAsEpochBoundary(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: workload.CreateTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-		}},
-		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
-			workload.MarkerStep(2),
-		}},
-		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(3), Steps: []history.Step{
-			{SQL: "CREATE TABLE IF NOT EXISTS sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-		}},
-		{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
-			workload.MarkerStepIn("ta", 4),
-		}},
-		{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
-			step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
-		}},
+		ddlOf(1,
+			workload.CreateTenantType,
+			workload.CreateMarkerTable,
+			workload.CreateTenantMarkerTable,
+			"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+			"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+		),
+		latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)), workload.MarkerStep(2)),
+		ddlOf(3, "CREATE TABLE IF NOT EXISTS sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"),
+		latestBatch("ta", step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)), workload.MarkerStepIn("ta", 4)),
+		latestBatch("ta", step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)), step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1))),
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK})
 	c, err := check.TransactionsOnShards(ops, commits, shardOf)
@@ -813,6 +768,11 @@ func TestNoOpMetaDDLNotTreatedAsEpochBoundary(t *testing.T) {
 func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
 	for _, tc := range []struct {
 		name      string
 		readByA   int64
@@ -823,31 +783,17 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reqs := []workload.TxOp{
-				{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-					{SQL: workload.CreateTenantType},
-					{SQL: workload.CreateMarkerTable},
-					{SQL: workload.CreateTenantMarkerTable},
-					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-					{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-				}},
-				{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
-					workload.MarkerStep(2),
-				}},
-				{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-					step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
-					workload.MarkerStep(3),
-				}},
-				{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-					step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(tc.readByA)),
-					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(0)),
-					workload.MarkerStepIn("ta", 4),
-				}},
-				{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-					step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
-					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(20)),
-					workload.MarkerStepIn("ta", 5),
-				}},
+				ddlOf(1,
+					workload.CreateTenantType,
+					workload.CreateMarkerTable,
+					workload.CreateTenantMarkerTable,
+					"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+					"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+				),
+				latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)), workload.MarkerStep(2)),
+				latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)), workload.MarkerStep(3)),
+				latestBatch("ta", step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(tc.readByA)), step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(0)), workload.MarkerStepIn("ta", 4)),
+				latestBatch("ta", step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)), step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(20)), workload.MarkerStepIn("ta", 5)),
 			}
 			ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK})
 			g1, g2, ta, tb := 1, 2, 3, 4
@@ -893,6 +839,11 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
 	for _, dc := range []struct {
 		name  string
 		reads []history.Step
@@ -901,32 +852,30 @@ func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 		{"D reads no SHARED table", nil},
 	} {
 		t.Run(dc.name, func(t *testing.T) {
+			d := latestBatch("ta", append(slices.Clone(dc.reads),
+				step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
+				workload.MarkerStepIn("ta", 4),
+			)...)
+			dEx, _ := d.ExecuteTx()
+			dEx.Idempotency = opt.Some(workload.BatchIdempotency{Key: "key-d", TTLSeconds: 0})
+			d.Body = dEx
 			reqs := []workload.TxOp{
-				{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-					{SQL: workload.CreateTenantType},
-					{SQL: workload.CreateMarkerTable},
-					{SQL: workload.CreateTenantMarkerTable},
-					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-					{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-				}},
-				{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
-					workload.MarkerStep(2),
-				}},
-				{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-					step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
-					workload.MarkerStep(3),
-				}},
-				{Method: history.MethodExecuteTx, Tenant: "ta", Key: "key-d", MinLatestCatalog: true, Steps: append(slices.Clone(dc.reads),
-					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
-					workload.MarkerStepIn("ta", 4),
-				)},
-				{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
+				ddlOf(1,
+					workload.CreateTenantType,
+					workload.CreateMarkerTable,
+					workload.CreateTenantMarkerTable,
+					"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+					"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+				),
+				latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)), workload.MarkerStep(2)),
+				latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)), workload.MarkerStep(3)),
+				d,
+				latestBatch("ta",
 					step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
 					step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
 					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(20)),
 					workload.MarkerStepIn("ta", 5),
-				}},
+				),
 			}
 			ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK})
 			for _, tc := range []struct {
@@ -983,6 +932,11 @@ func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 func TestSharedFloorOfAKeyThatCommitsTwice(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
 	for _, dc := range []struct {
 		name  string
 		reads []history.Step
@@ -991,37 +945,31 @@ func TestSharedFloorOfAKeyThatCommitsTwice(t *testing.T) {
 		{"D reads no SHARED table", nil},
 	} {
 		t.Run(dc.name, func(t *testing.T) {
-			d := workload.TxOp{Method: history.MethodExecuteTx, Tenant: "ta", Key: "key-d", MinLatestCatalog: true, Steps: append(slices.Clone(dc.reads),
+			d := latestBatch("ta", append(slices.Clone(dc.reads),
 				step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
 				workload.MarkerStepIn("ta", 4),
-			)}
+			)...)
+			dEx, _ := d.ExecuteTx()
+			dEx.Idempotency = opt.Some(workload.BatchIdempotency{Key: "key-d", TTLSeconds: 0})
+			d.Body = dEx
 			reqs := []workload.TxOp{
-				{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-					{SQL: workload.CreateTenantType},
-					{SQL: workload.CreateMarkerTable},
-					{SQL: workload.CreateTenantMarkerTable},
-					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-					{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-				}},
-				{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
-					workload.MarkerStep(2),
-				}},
-				{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-					step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
-					workload.MarkerStep(3),
-				}},
+				ddlOf(1,
+					workload.CreateTenantType,
+					workload.CreateMarkerTable,
+					workload.CreateTenantMarkerTable,
+					"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+					"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+				),
+				latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)), workload.MarkerStep(2)),
+				latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)), workload.MarkerStep(3)),
 				d,
-				{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
+				latestBatch("ta",
 					step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
 					step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
 					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(20)),
 					workload.MarkerStepIn("ta", 5),
-				}},
-				{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-					{SQL: "PURGE TENANT"},
-					workload.MarkerStepIn("ta", 6),
-				}},
+				),
+				latestBatch("ta", history.Step{SQL: "PURGE TENANT"}, workload.MarkerStepIn("ta", 6)),
 				d,
 			}
 			ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK, history.OK, history.OK})
@@ -1066,42 +1014,34 @@ func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 	const updates = 9
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-			{SQL: workload.CreateTenantType},
-			{SQL: workload.CreateMarkerTable},
-			{SQL: workload.CreateTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-		}},
-		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(0), i(1), i(20)),
-			workload.MarkerStep(2),
-		}},
-		{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
-			workload.MarkerStep(3),
-		}},
+		ddlOf(1,
+			workload.CreateTenantType,
+			workload.CreateMarkerTable,
+			workload.CreateTenantMarkerTable,
+			"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+			"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+		),
+		latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(0), i(1), i(20)), workload.MarkerStep(2)),
+		latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)), workload.MarkerStep(3)),
 	}
 	for u := range updates {
-		reqs = append(reqs, workload.TxOp{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(int64(u+1)), i(0)),
-			workload.MarkerStep(int64(4 + u)),
-		}})
+		reqs = append(reqs, latestBatch("", step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(int64(u+1)), i(0)), workload.MarkerStep(int64(4+u))))
 	}
 	reqs = append(reqs,
-		workload.TxOp{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(21)),
-			workload.MarkerStepIn("ta", 100),
-		}},
-		workload.TxOp{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
+		latestBatch("ta", step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)), step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(21)), workload.MarkerStepIn("ta", 100)),
+		latestBatch("ta",
 			step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
 			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
 			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
 			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(0)),
 			workload.MarkerStepIn("ta", 101),
-		}},
+		),
 	)
 	want := make([]history.Outcome, len(reqs))
 	for k := range want {
@@ -1162,6 +1102,11 @@ func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 	i := history.Int64Value
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	latestBatch := func(tn string, steps ...history.Step) workload.TxOp {
+		op := workload.ExecuteTxOp(tn, steps...)
+		op.MinLatestCatalog = true
+		return op
+	}
 	for _, h := range []struct {
 		name string
 		m2   bool
@@ -1171,44 +1116,39 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 	} {
 		t.Run(h.name, func(t *testing.T) {
 			reqs := []workload.TxOp{
-				{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(1), Steps: []history.Step{
-					{SQL: workload.CreateTenantType},
-					{SQL: workload.CreateMarkerTable},
-					{SQL: workload.CreateTenantMarkerTable},
-					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-					{SQL: "CREATE TABLE sh_b (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-					{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-				}},
-				{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: []history.Step{
-					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(1), i(20)),
-					step("INSERT INTO sh_b (k, v) VALUES ($p1, $p2)", i(1), i(100)),
-					workload.MarkerStep(2),
-				}},
-				{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(3), MinLatestCatalog: true, Steps: []history.Step{
-					{SQL: "ALTER TABLE sh_cfg RENAME TO sh_cfg2"},
-				}},
+				ddlOf(1,
+					workload.CreateTenantType,
+					workload.CreateMarkerTable,
+					workload.CreateTenantMarkerTable,
+					"CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+					"CREATE TABLE sh_b (k INT64, v INT64, PRIMARY KEY (k)) SHARED",
+					"CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)",
+				),
+				latestBatch("", step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(1), i(20)), step("INSERT INTO sh_b (k, v) VALUES ($p1, $p2)", i(1), i(100)), workload.MarkerStep(2)),
+				func() workload.TxOp {
+					op := ddlOf(3, "ALTER TABLE sh_cfg RENAME TO sh_cfg2")
+					op.MinLatestCatalog = true
+					return op
+				}(),
 			}
 			g := []history.Step{step("UPDATE sh_b SET v = $p1 WHERE k = $p2", i(101), i(1)), workload.MarkerStep(4)}
 			if !h.m2 {
 				g = slices.Insert(g, 0, step("UPDATE sh_cfg2 SET v = $p1 WHERE k = $p2", i(21), i(1)))
 			}
-			reqs = append(reqs, workload.TxOp{Method: history.MethodExecuteTx, MinLatestCatalog: true, Steps: g})
+			reqs = append(reqs, latestBatch("", g...))
 			if h.m2 {
-				reqs = append(reqs, workload.TxOp{Method: history.MethodExecuteTx, Key: workload.DDLMarkerKey(5), MinLatestCatalog: true, Steps: []history.Step{
-					{SQL: "ALTER TABLE sh_cfg2 ADD COLUMN x Nullable(INT64)"},
-				}})
+				m2 := ddlOf(5, "ALTER TABLE sh_cfg2 ADD COLUMN x Nullable(INT64)")
+				m2.MinLatestCatalog = true
+				reqs = append(reqs, m2)
 			}
 			reqs = append(reqs,
-				workload.TxOp{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
-					step("INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg2 WHERE k = $p2", i(1), i(1)),
-					workload.MarkerStepIn("ta", 6),
-				}},
-				workload.TxOp{Method: history.MethodExecuteTx, Tenant: "ta", MinLatestCatalog: true, Steps: []history.Step{
+				latestBatch("ta", step("INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg2 WHERE k = $p2", i(1), i(1)), workload.MarkerStepIn("ta", 6)),
+				latestBatch("ta",
 					step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
 					step("SELECT k, v FROM sh_b WHERE k = $p1", i(1)),
 					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(100)),
 					workload.MarkerStepIn("ta", 7),
-				}},
+				),
 			)
 			want := make([]history.Outcome, len(reqs))
 			for k := range want {

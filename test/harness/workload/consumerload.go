@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The load of the Consumers of a run on a server. The setup creates the
@@ -159,7 +160,7 @@ func (p *Planner) ConsumerOp(rng *rand.Rand) TxOp {
 		if rng.IntN(2) == 0 {
 			s = CwFanStream
 		}
-		return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "TRUNCATE STREAM " + s}})}
+		return ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "TRUNCATE STREAM " + s}})...)
 	}
 	events := make([]LoadEvent, 1+rng.IntN(3))
 	m := p.Markers + 1
@@ -182,7 +183,19 @@ func (p *Planner) ConsumerOp(rng *rand.Rand) TxOp {
 		events[k] = e
 	}
 	steps, emits := p.EmitSteps(tn, events)
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}
+	return TxOp{
+		Tenant: tn,
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       p.MarkedIn(tn, steps),
+			Emits:       emits,
+			Settlements: nil,
+			Idempotency: opt.None[BatchIdempotency](),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.None[SchedFill](),
+		},
+	}
 }
 
 // queueTypes are the types of the events that the requests of the workers
@@ -238,7 +251,19 @@ func (p *Planner) queueOp(rng *rand.Rand) TxOp {
 		}
 	}
 	steps, emits := p.EmitSteps(tn, events)
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}
+	return TxOp{
+		Tenant: tn,
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       p.MarkedIn(tn, steps),
+			Emits:       emits,
+			Settlements: nil,
+			Idempotency: opt.None[BatchIdempotency](),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.None[SchedFill](),
+		},
+	}
 }
 
 // dlqInsertOp returns a batch that puts one or two events in the DLQ of
@@ -256,7 +281,7 @@ func (p *Planner) DLQInsertOp(rng *rand.Rand) TxOp {
 	if rng.IntN(3) == 0 {
 		step = p.DLQSkipStep(rng, target)
 	}
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{step})}
+	return ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{step})...)
 }
 
 // dlqSkipStep returns an INSERT INTO dead_letters() with ON ROW ERROR SKIP
@@ -333,9 +358,9 @@ func (p *Planner) DLQInsertStep(rng *rand.Rand, target string, n int) history.St
 // REDRIVE, which puts it out of the Stream, as no worker takes the events
 // of c_idle, and SEEK c_idle for the tenant, which keeps the event.
 func (p *Planner) idleKeepOps(rng *rand.Rand, tn string) []TxOp {
-	ins := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{p.DLQInsertStep(rng, CwIdleName, 1)})}
-	redrive := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + CwIdleName + ") WHERE type = '" + CwJobType + "'"}})}
-	seek := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "SEEK CONSUMER " + CwIdleName + " TO LATEST"}})}
+	ins := ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{p.DLQInsertStep(rng, CwIdleName, 1)})...)
+	redrive := ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + CwIdleName + ") WHERE type = '" + CwJobType + "'"}})...)
+	seek := ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "SEEK CONSUMER " + CwIdleName + " TO LATEST"}})...)
 	return []TxOp{ins, redrive, seek}
 }
 
@@ -368,7 +393,19 @@ func (p *Planner) EventsOf(tn, stream, typ string, n, size int, key string) TxOp
 		events[k] = LoadEvent{Stream: stream, Typ: typ, OrderingKey: key, Payload: append([]byte(EventTag(m, k)), slices.Repeat([]byte{'f'}, size)...)}
 	}
 	steps, emits := p.EmitSteps(tn, events)
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}
+	return TxOp{
+		Tenant: tn,
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       p.MarkedIn(tn, steps),
+			Emits:       emits,
+			Settlements: nil,
+			Idempotency: opt.None[BatchIdempotency](),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.None[SchedFill](),
+		},
+	}
 }
 
 // deferredKeyOp returns the batch of the tenant tn that emits an event of
@@ -384,7 +421,19 @@ func (p *Planner) deferredKeyOp(tn, queue string) TxOp {
 	}
 	events[0].Typ = CwDeferType
 	steps, emits := p.EmitSteps(tn, events)
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps), Emits: emits}
+	return TxOp{
+		Tenant: tn,
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       p.MarkedIn(tn, steps),
+			Emits:       emits,
+			Settlements: nil,
+			Idempotency: opt.None[BatchIdempotency](),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.None[SchedFill](),
+		},
+	}
 }
 
 // addConsumerOps adds to l the requests on the Consumers that each load has,
@@ -475,7 +524,7 @@ func (p *Planner) SeekOpTo(tn, target string) TxOp {
 	from, to := effectKeySpan(CwFanName)
 	reset := history.Step{SQL: "DELETE FROM " + table + " WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.StringValue(from), history.StringValue(to)}}
 	seek := history.Step{SQL: "SEEK CONSUMER " + CwFanName + " TO " + target}
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{reset, seek})}
+	return ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{reset, seek})...)
 }
 
 // redriveOp returns a batch that REDRIVEs c_fan, or c_work in about one in
@@ -492,7 +541,7 @@ func (p *Planner) redriveOp(rng *rand.Rand) TxOp {
 	case 3:
 		consumer, tn = GqueueName, ""
 	}
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + consumer + ")" + dlqSelection(rng)}})}
+	return ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + consumer + ")" + dlqSelection(rng)}})...)
 }
 
 // dlqDeleteOp returns a batch of the tenant tn that deletes events from the
@@ -504,7 +553,7 @@ func (p *Planner) dlqDeleteOp(rng *rand.Rand, tn string) TxOp {
 	if rng.IntN(2) == 0 {
 		sql += fmt.Sprintf(" LIMIT %d", 1+rng.IntN(3))
 	}
-	return TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: sql}})}
+	return ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: sql}})...)
 }
 
 // dlqSelection returns the WHERE and the LIMIT of a REDRIVE of the load,
@@ -530,15 +579,15 @@ func dlqSelection(rng *rand.Rand) string {
 // Streams of the Consumers and the DLQ of each Consumer with CROSS TENANT,
 // and the state of each Consumer and each Queue (pauseStatsReads).
 func ConsumerFinalReads(tenants []string) []TxOp {
-	ops := []TxOp{{Method: history.MethodQuery, Steps: []history.Step{SelectAll(CwTable)}}}
+	ops := []TxOp{QueryStepOp("", SelectAll(CwTable))}
 	for _, tn := range tenants {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{SelectAll(CwTenantTable)}})
+		ops = append(ops, QueryStepOp(tn, SelectAll(CwTenantTable)))
 	}
 	for _, s := range ConsumerStreams {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT SELECT * FROM " + s.Name}}})
+		ops = append(ops, QueryStepOp("", history.Step{SQL: "CROSS TENANT SELECT * FROM " + s.Name}))
 	}
 	for _, c := range ConsumerSpecs {
-		ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.Name + ")"}}})
+		ops = append(ops, QueryStepOp("", history.Step{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.Name + ")"}))
 	}
 	for _, q := range LoadQueues {
 		cross := "CROSS TENANT "
@@ -546,9 +595,9 @@ func ConsumerFinalReads(tenants []string) []TxOp {
 			cross = ""
 		}
 		if q.Queue {
-			ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: cross + "SELECT * FROM dead_letters(" + q.Name + ")"}}})
+			ops = append(ops, QueryStepOp("", history.Step{SQL: cross + "SELECT * FROM dead_letters(" + q.Name + ")"}))
 		}
-		ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: cross + "SELECT * FROM scheduled_events(" + q.Name + ")"}}})
+		ops = append(ops, QueryStepOp("", history.Step{SQL: cross + "SELECT * FROM scheduled_events(" + q.Name + ")"}))
 	}
 	return append(ops, PauseStatsReads()...)
 }
@@ -568,7 +617,7 @@ func effectKeySpan(consumer string) (from, to string) {
 // pauseStatsOp returns the Query of the state and of paused_at of the
 // Consumer or the Queue name of the kind kind.
 func PauseStatsOp(kind, name string) TxOp {
-	return TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: PauseStatsSQL(kind, name)}}}
+	return QueryStepOp("", history.Step{SQL: PauseStatsSQL(kind, name)})
 }
 
 // pauseStatsReads returns the Queries of the state of each Consumer and

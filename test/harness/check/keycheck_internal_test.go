@@ -371,7 +371,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		runProbe := func(outcome history.Outcome, reason string, replayedResp bool, probeCommitted bool) (*TxChecker, []history.Violation) {
 			probe := history.Op{
 				Worker: 0, Invoked: 2, Ended: 3, Outcome: outcome, Reason: reason,
-				Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kr"), KeyReuseProbe: true}},
+				Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("kr"), Probe: opt.Some(history.KeyReuseExecuteTxProbe())}},
 			}
 			if replayedResp {
 				probe.Response = &history.Response{Replayed: true}
@@ -420,8 +420,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		// attributes the commit to both resends and picks the OK resend in byMarker.
 		opsCut := []history.Op{
 			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Cut: true, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("krcut"), Steps: []history.Step{workload.MarkerStep(1)}}}},
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}},
-			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), KeyReuseProbe: true, Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), Probe: opt.Some(history.KeyReuseExecuteTxProbe()), Steps: []history.Step{workload.MarkerStep(2)}}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), Probe: opt.Some(history.KeyReuseExecuteTxProbe()), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 		}
 		cCut := makeSyntheticChecker(opsCut, map[int][]logentry.LSN{}, nil, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
 		if err := cCut.readRequests(); err != nil {
@@ -442,8 +442,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		fp0, fp1 := workload.FingerprintFor("krfp", 0), workload.FingerprintFor("krfp", 1)
 		opsFp := []history.Op{
 			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(), Request: &history.Request{Tenant: opt.Some("t1"), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp0), Steps: []history.Step{workload.MarkerStepIn("t1", 1)}}}},
-			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Tenant: opt.Some("t1"), FailsWith: opt.Some(reasons.IdempotencyKeyReused.Reason()), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp1), Steps: []history.Step{workload.MarkerStepIn("t1", 2)}}}},
-			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), FailsWith: opt.Some(reasons.IdempotencyKeyReused.Reason()), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp1)}}, Response: &history.Response{Replayed: true}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Tenant: opt.Some("t1"), FailsWith: opt.Some(reasons.IdempotencyKeyReused.Reason()), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp1), Probe: opt.Some(history.KeyReuseTransactionProbe()), Steps: []history.Step{workload.MarkerStepIn("t1", 2)}}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), FailsWith: opt.Some(reasons.IdempotencyKeyReused.Reason()), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp1), Probe: opt.Some(history.KeyReuseTransactionProbe())}}, Response: &history.Response{Replayed: true}},
 		}
 		cFp := makeSyntheticChecker(opsFp, map[int][]logentry.LSN{1: {10}}, map[logentry.LSN]int{10: 1}, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
 		if err := cFp.readRequests(); err != nil {

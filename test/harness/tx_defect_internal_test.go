@@ -36,9 +36,9 @@ import (
 // the read and before the commit of the Transaction, and changes what read
 // returns, so that the Transaction conflicts with it.
 func straddle(p *workload.Planner, read history.Step, between []history.Step) []workload.TxOp {
-	batch := workload.TxOp{Method: history.MethodExecuteTx, Steps: p.Marked(between)}
+	batch := workload.ExecuteTxOp("", p.Marked(between)...)
 	mark := p.Marked(nil)
-	return []workload.TxOp{{Method: history.MethodTransaction, Steps: []history.Step{read}, Between: &batch, Decide: func([]history.StepResult) ([]history.Step, bool) { return mark, false }}}
+	return []workload.TxOp{workload.BetweenTxOp("", []history.Step{read}, workload.NewBetweenPlain(batch), func([]history.StepResult) ([]history.Step, bool) { return mark, false })}
 }
 
 // TestRunFaultsReportsACommitWithoutAConflictCheck runs a Transaction on a
@@ -80,8 +80,8 @@ func TestRunFaultsReportsASnapshotThatMissesTheLastCommit(t *testing.T) {
 	checkDefect(t, "snapshot_misses_last_commit", ofInvariant("TX-4"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		tn, name := l.Tenants[0], l.TenantTables[0]
 		return []workload.TxOp{
-			{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.Writer()}}})},
-			{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{workload.PointRead(name, 0)}},
+			workload.ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.Writer()}}})...),
+			workload.QueryStepOp(tn, workload.PointRead(name, 0)),
 		}
 	}))
 }
@@ -94,7 +94,7 @@ func TestRunFaultsReportsASnapshotThatMissesTheLastCommit(t *testing.T) {
 func TestRunFaultsReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 	checkDefect(t, "null_in_not_null_column", ofInvariant("TX-5"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		name := l.Tables[0]
-		return []workload.TxOp{{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = 0", Params: []history.Value{history.NullValue(), p.Writer()}}})}}
+		return []workload.TxOp{workload.ExecuteTxOp("", p.Marked([]history.Step{{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = 0", Params: []history.Value{history.NullValue(), p.Writer()}}})...)}
 	}))
 }
 
@@ -105,7 +105,7 @@ func TestRunFaultsReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 // check reports TX-5 for an entry that no row gives.
 func TestRunFaultsReportsAnEntryThatAnUpdateKeeps(t *testing.T) {
 	checkDefect(t, "entry_kept_on_update", ofInvariant("TX-5"), serverScript(func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
-		return []workload.TxOp{{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{{SQL: "UPDATE " + workload.NpTable + " SET c = 1, w = $p1 WHERE id = 0", Params: []history.Value{p.Writer()}}})}}
+		return []workload.TxOp{workload.ExecuteTxOp("", p.Marked([]history.Step{{SQL: "UPDATE " + workload.NpTable + " SET c = 1, w = $p1 WHERE id = 0", Params: []history.Value{p.Writer()}}})...)}
 	}))
 }
 
@@ -121,8 +121,8 @@ func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 		name, other := l.TenantTables[0], workload.TenantOnShardOf(l.Tenants[0], "other-tenant")
 		insert := history.Step{SQL: "INSERT INTO " + name + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(workload.UniqueKeys), p.Writer(), history.Int64Value(workload.StartAmount)}}
 		return []workload.TxOp{
-			{Method: history.MethodExecuteTx, Tenant: other, Steps: p.MarkedIn(other, []history.Step{insert})},
-			{Method: history.MethodQuery, Tenant: l.Tenants[0], Steps: []history.Step{workload.SelectAll(name)}},
+			workload.ExecuteTxOp(other, p.MarkedIn(other, []history.Step{insert})...),
+			workload.QueryStepOp(l.Tenants[0], workload.SelectAll(name)),
 		}
 	}))
 }
@@ -141,9 +141,9 @@ func TestRunFaultsReportsAPlanCacheThatCrossesTenants(t *testing.T) {
 		name, other := l.TenantTables[0], workload.TenantOnShardOf(l.Tenants[0], "other-tenant")
 		insert := history.Step{SQL: "INSERT INTO " + name + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(workload.UniqueKeys), p.Writer(), history.Int64Value(workload.StartAmount)}}
 		return []workload.TxOp{
-			{Method: history.MethodExecuteTx, Tenant: other, Steps: p.MarkedIn(other, []history.Step{insert})},
-			{Method: history.MethodQuery, Tenant: other, Steps: []history.Step{workload.SelectAll(name)}},
-			{Method: history.MethodQuery, Tenant: l.Tenants[0], Steps: []history.Step{workload.SelectAll(name)}},
+			workload.ExecuteTxOp(other, p.MarkedIn(other, []history.Step{insert})...),
+			workload.QueryStepOp(other, workload.SelectAll(name)),
+			workload.QueryStepOp(l.Tenants[0], workload.SelectAll(name)),
 		}
 	}))
 }
@@ -152,7 +152,7 @@ func TestRunFaultsReportsAPlanCacheThatCrossesTenants(t *testing.T) {
 // the load, with its tenant ID, whose rows and events the setup wrote.
 func purgeFirstTenant(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
 	tn := l.Tenants[0]
-	return []workload.TxOp{{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}}
+	return []workload.TxOp{workload.ExecuteTxOp(tn, p.MarkedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})...)}
 }
 
 // TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables runs a PURGE TENANT
@@ -174,7 +174,10 @@ func TestRunFaultsReportsARecordOfAKeyThatTheLeaderIgnores(t *testing.T) {
 	checkDefect(t, "idempotency_record_ignored", ofInvariant("TX-6"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		name := l.Tables[0]
 		steps := p.Marked([]history.Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.Writer()}}})
-		op := workload.TxOp{Method: history.MethodExecuteTx, Steps: steps, Key: "key-defect", TTLSeconds: workload.LongTTLSeconds}
+		op := workload.ExecuteTxOp("", steps...)
+		ex, _ := op.ExecuteTx()
+		ex.Idempotency = opt.Some(workload.BatchIdempotency{Key: "key-defect", TTLSeconds: workload.LongTTLSeconds})
+		op.Body = ex
 		return []workload.TxOp{op, op}
 	}))
 }
@@ -208,7 +211,7 @@ func clockBack(ctx context.Context, root string, s Seed, defects []string) (*Res
 	lives := []serverLife{{load: true, small: true}, {small: true, clockAt: at}}
 	return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects, script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		insert := p.IDInsert(rand.New(rand.NewPCG(0, 0)), 0)
-		return []workload.TxOp{{Method: history.MethodExecuteTx, Steps: p.Marked([]history.Step{insert})}}
+		return []workload.TxOp{workload.ExecuteTxOp("", p.Marked([]history.Step{insert})...)}
 	}})
 }
 
@@ -320,7 +323,8 @@ func TestRequestEndAdmitsStepRefusalAndPreservesMetadata(t *testing.T) {
 		reasons.MetadataStepIndex.Name(): "1",
 	})
 	// Local connect.Error is treated as Unknown by requestEnd (only remote errors carry server ErrorInfo).
-	end, err := requestEnd(nil, ce, false, false, false, true, false, "", false)
+	stepRefReq := &history.Request{Body: history.ExecuteTxRequest{Probe: opt.Some(history.StepRefusalExecuteTxProbe())}}
+	end, err := requestEnd(nil, ce, false, stepRefReq, false)
 	if err != nil {
 		t.Fatalf("requestEnd local error: %v", err)
 	}

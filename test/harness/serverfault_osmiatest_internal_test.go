@@ -158,11 +158,11 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	ops := []workload.TxOp{{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "CREATE TABLE wide (k INT64, w STRING, PRIMARY KEY (k))"}}}}
+	ops := []workload.TxOp{workload.ExecuteTxOp("", history.Step{SQL: "CREATE TABLE wide (k INT64, w STRING, PRIMARY KEY (k))"})}
 	for k := range rows {
-		ops = append(ops, workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO wide (k, w) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(int64(k)), history.StringValue(strings.Repeat("w", 4<<10))}}}})
+		ops = append(ops, workload.ExecuteTxOp("", history.Step{SQL: "INSERT INTO wide (k, w) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(int64(k)), history.StringValue(strings.Repeat("w", 4<<10))}}))
 	}
-	ops = append(ops, workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT k FROM wide"}}})
+	ops = append(ops, workload.QueryStepOp("", history.Step{SQL: "SELECT k FROM wide"}))
 	rec := &recorder{}
 	var loadErr error
 	if p.addr != "" {

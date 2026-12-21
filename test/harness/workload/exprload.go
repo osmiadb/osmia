@@ -97,39 +97,35 @@ func ExprInsertSteps(r *rand.Rand) []history.Step {
 // the expressions after the load, and the Query of uuidv7() and NOW().
 func ExprFinalReads() []TxOp {
 	return []TxOp{
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM " + ExTable + " ORDER BY k"}}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT * FROM " + GenTable + " ORDER BY u"}}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: IDQuery}}},
+		QueryStepOp("", history.Step{SQL: "SELECT * FROM " + ExTable + " ORDER BY k"}),
+		QueryStepOp("", history.Step{SQL: "SELECT * FROM " + GenTable + " ORDER BY u"}),
+		QueryStepOp("", history.Step{SQL: IDQuery}),
 	}
 }
 
 // exprOp returns the next request of a worker with expressions, which reads
 // its random numbers from rng.
 func (p *Planner) ExprOp(rng *rand.Rand) TxOp {
-	batch := func(steps []history.Step) TxOp { return TxOp{Method: history.MethodExecuteTx, Steps: steps} }
-	var op TxOp
+	var steps []history.Step
 	switch k := rng.IntN(100); {
 	case k < 25:
-		op = TxOp{Method: history.MethodQuery, Steps: []history.Step{exprRead(rng)}}
+		return QueryStepOp("", exprRead(rng))
 	case k < 35:
-		op = batch(p.Marked([]history.Step{exprRead(rng)}))
+		steps = p.Marked([]history.Step{exprRead(rng)})
 	case k < 60:
-		op = batch(p.Marked([]history.Step{exprUpdate(rng)}))
+		steps = p.Marked([]history.Step{exprUpdate(rng)})
 	case k < 75:
-		op = batch(p.Marked([]history.Step{p.exprInsert(rng)}))
+		steps = p.Marked([]history.Step{p.exprInsert(rng)})
 	case k < 88:
-		steps := []history.Step{p.IDInsert(rng, 0)}
+		steps = []history.Step{p.IDInsert(rng, 0)}
 		if rng.IntN(3) == 0 {
 			steps = append(steps, p.IDInsert(rng, int64(len(steps[0].Params)/2)))
 		}
-		op = batch(p.Marked(steps))
+		steps = p.Marked(steps)
 	default:
-		op = TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: IDQuery}}}
+		return QueryStepOp("", history.Step{SQL: IDQuery})
 	}
-	if op.Method == history.MethodExecuteTx && rng.IntN(100) < SameStatementsPercent {
-		op.Method, op.Rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
-	}
-	return op
+	return sameStatementsMode(rng, "", steps)
 }
 
 // exprRead returns a read of exTable whose items are expressions: of every

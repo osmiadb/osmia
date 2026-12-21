@@ -27,11 +27,15 @@ func omittedUpdateScript() ([]workload.TxOp, []history.Outcome) {
 	update := func(a opt.Val[history.Assert]) history.Step {
 		return history.Step{SQL: fmt.Sprintf(workload.OptionalUpdate, "t0"), Params: []history.Value{omit, omit, omit, history.Int64Value(1), history.NullValue()}, Assert: a}
 	}
+	ddlOp := workload.ExecuteTxOp("", history.Step{SQL: workload.CreateTenantType}, history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateTenantMarkerTable}, history.Step{SQL: workload.CreateData("t0", false)})
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}}, Key: workload.DDLMarkerKey(1)},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, workload.MarkerStep(2)}},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{update(history.MatchedBound(history.AssertEq, 1)), workload.MarkerStep(3)}},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{update(history.MatchedBound(history.AssertMax, 0)), workload.MarkerStep(4)}},
+		ddlOp,
+		workload.ExecuteTxOp("", history.Step{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, workload.MarkerStep(2)),
+		workload.ExecuteTxOp("", update(history.MatchedBound(history.AssertEq, 1)), workload.MarkerStep(3)),
+		workload.ExecuteTxOp("", update(history.MatchedBound(history.AssertMax, 0)), workload.MarkerStep(4)),
 	}, []history.Outcome{
 		history.OK, history.OK, history.OK, history.Fail,
 	}
@@ -119,15 +123,26 @@ func commitEmitScript() ([]workload.TxOp, []history.Outcome) {
 	events[0].Stream, events[0].Structured = workload.SchedStream, false
 	events[0].Vis = workload.Visibility{Kind: workload.VisAfter, After: time.Hour, Committed: true}
 	steps, _, _ := p.EmitStepsSoon(tn, events)
-	first := workload.TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: p.MarkedIn(tn, steps), CommitSteps: 2, CommitOnly: true}
+	first := workload.InteractiveTxOp(tn, p.MarkedIn(tn, steps)...)
+	fBody, _ := first.Transaction()
+	fBody.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: true})
+	first.Body = fBody
 	rename := p.RenameOp(rng, tn)
 	keyed := p.Events(rng, tn, 1, false)
 	keyed[0].Stream, keyed[0].Structured = workload.SchedStream, false
 	keyed[0].Vis = workload.Visibility{Committed: true}
 	steps, _, _ = p.EmitStepsSoon(tn, keyed)
-	again := workload.TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: p.MarkedIn(tn, steps), CommitSteps: 2, CommitOnly: true, Key: "key-commit-steps", TTLSeconds: workload.LongTTLSeconds}
+	again := workload.InteractiveTxOp(tn, p.MarkedIn(tn, steps)...)
+	aBody, _ := again.Transaction()
+	aBody.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: true})
+	aBody.Idempotency = opt.Some(workload.TxIdempotency{Key: "key-commit-steps", TTLSeconds: workload.LongTTLSeconds, Fingerprint: ""})
+	again.Body = aBody
+	ddlOp := workload.ExecuteTxOp("", history.Step{SQL: workload.CreateTenantType}, history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateTenantMarkerTable}, history.Step{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, history.Step{SQL: spec.Create()})
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, {SQL: spec.Create()}}, Key: workload.DDLMarkerKey(1)},
+		ddlOp,
 		first, rename, again, again,
 	}, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK}
 }
@@ -145,8 +160,10 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 		if !ok {
 			t.Fatalf("operation %d is not a Transaction", i)
 		}
-		if n := tx.CommitSteps; n != reqs[i].CommitSteps {
-			t.Fatalf("operation %d sent %d statements in CommitTx.steps, want %d", i, n, reqs[i].CommitSteps)
+		wantTx, _ := reqs[i].Transaction()
+		wantCommit, _ := wantTx.Commit.Get()
+		if n := tx.CommitSteps; n != wantCommit.Count {
+			t.Fatalf("operation %d sent %d statements in CommitTx.steps, want %d", i, n, wantCommit.Count)
 		}
 	}
 	if !check.Replayed(ops[4]) || len(ops[4].Response.Results) != 2 {
@@ -240,19 +257,35 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
 	steps := []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 2"}, {SQL: "SELECT 3"}}
 	var ops []workload.TxOp
+	commitOnlyTx := func(st []history.Step) workload.TxOp {
+		op := workload.InteractiveTxOp("", st...)
+		b, _ := op.Transaction()
+		b.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: true})
+		op.Body = b
+		return op
+	}
 	for range 200 {
-		ops = append(ops, workload.TxOp{Method: history.MethodTransaction, Steps: steps, CommitSteps: 2, CommitOnly: true}, workload.TxOp{Method: history.MethodTransaction, Steps: steps[:2], CommitSteps: 2, CommitOnly: true})
+		ops = append(ops, commitOnlyTx(steps), commitOnlyTx(steps[:2]))
 	}
 	cuts := 0
 	for _, w := range (workload.TxLoad{Workers: []workload.TxWorker{{Ops: ops}}}).WithCuts(1, workload.CutInRequest) {
 		for _, op := range w.Ops {
-			if op.Cut == nil {
+			tx, _ := op.Transaction()
+			cut, hasCut := tx.Cut.Get()
+			if !hasCut {
 				continue
 			}
 			cuts++
-			if op.Cut.Step > len(op.Steps)-op.CommitSteps {
-				t.Errorf("a Transaction of %d statements, whose last %d go only in CommitTx.steps, cuts at its statement %d", len(op.Steps), op.CommitSteps, op.Cut.Step)
-			}
+			cs, _ := tx.Commit.Get()
+			cut.Match(workload.TxStreamCutCases[struct{}]{
+				AfterCommit: func(workload.AfterCommitCut) struct{} { return struct{}{} },
+				AtStep: func(sc workload.AtStepCut) struct{} {
+					if sc.Step > len(tx.Steps)-cs.Count {
+						t.Errorf("a Transaction of %d statements, whose last %d go only in CommitTx.steps, cuts at its statement %d", len(tx.Steps), cs.Count, sc.Step)
+					}
+					return struct{}{}
+				},
+			})
 		}
 	}
 	if cuts == 0 {
@@ -265,11 +298,15 @@ func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
 // parameters of an OPTIONAL term, and a paginated Query with a label of
 // ORDER BY SWITCH that no branch has. The server refuses both Queries.
 func refusedReadScript() ([]workload.TxOp, []history.Outcome) {
+	ddlOp := workload.ExecuteTxOp("", history.Step{SQL: workload.CreateTenantType}, history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateTenantMarkerTable}, history.Step{SQL: workload.CreateData("t0", false)})
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}}, Key: workload.DDLMarkerKey(1)},
-		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, workload.MarkerStep(2)}},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: fmt.Sprintf(workload.OptionalSearches[0], "t0"), Params: []history.Value{history.Int64Value(0), history.OmittedValue(), history.NullValue(), history.OmittedValue(), history.OmittedValue()}}}, Probe: true},
-		{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT k, w, b, n FROM t0" + fmt.Sprintf(workload.SwitchOrder, "by_key"), Params: []history.Value{history.StringValue("no_branch")}, PageSize: 2}}, Probe: true},
+		ddlOp,
+		workload.ExecuteTxOp("", history.Step{SQL: "INSERT INTO t0 " + workload.InsertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("a"), history.NullValue(), history.Int64Value(workload.StartAmount)}}, workload.MarkerStep(2)),
+		workload.QueryProbeOp("", history.Step{SQL: fmt.Sprintf(workload.OptionalSearches[0], "t0"), Params: []history.Value{history.Int64Value(0), history.OmittedValue(), history.NullValue(), history.OmittedValue(), history.OmittedValue()}}, history.BoundaryQueryProbe()),
+		workload.QueryProbeOp("", history.Step{SQL: "SELECT k, w, b, n FROM t0" + fmt.Sprintf(workload.SwitchOrder, "by_key"), Params: []history.Value{history.StringValue("no_branch")}, PageSize: 2}, history.BoundaryQueryProbe()),
 	}, []history.Outcome{history.OK, history.OK, history.Fail, history.Fail}
 }
 

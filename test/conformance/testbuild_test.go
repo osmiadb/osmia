@@ -177,17 +177,31 @@ func TestRunnerTestOnlyBuildServesThePorts(t *testing.T) {
 	if got := send(`{"op":"scene","name":"checkpoint_written"}`)["count"]; got != 0.0 {
 		t.Errorf("scene count = %v, want 0", got)
 	}
-	// A name that is not in the list of names gets an error, so a test that
+	// A name that is not in the list of names gets a structured unknown_name
+	// error with port, name, and (for faults) kind metadata, so a test that
 	// spells a name wrong does not pass with no fault, defect, or scene.
-	for _, req := range []string{
-		`{"op":"fault","kind":"clock","name":"stop_wiat","on":true}`,
-		`{"op":"fault","kind":"disk","name":"stop_wait","on":true}`,
-		`{"op":"defect","name":"serve_twcie","on":true}`,
-		`{"op":"scene","name":"serve_twice"}`,
+	for _, tc := range []struct {
+		req  string
+		meta map[string]string
+	}{
+		{`{"op":"fault","kind":"clock","name":"stop_wiat","on":true}`, map[string]string{"port": "fault", "kind": "clock", "name": "stop_wiat"}},
+		{`{"op":"fault","kind":"disk","name":"stop_wait","on":true}`, map[string]string{"port": "fault", "kind": "disk", "name": "stop_wait"}},
+		{`{"op":"defect","name":"serve_twcie","on":true}`, map[string]string{"port": "defect", "name": "serve_twcie"}},
+		{`{"op":"scene","name":"serve_twice"}`, map[string]string{"port": "scene", "name": "serve_twice"}},
 	} {
-		resp := request(req)
-		if msg, _ := resp["error"].(string); !strings.Contains(msg, "is not in the list of names") {
-			t.Errorf("%s got %v, want an error that says that the name is not in the list of names", req, resp)
+		resp := request(tc.req)
+		if got, _ := resp["reason"].(string); got != "unknown_name" {
+			t.Errorf("%s got reason %q (resp %v), want %q", tc.req, got, resp, "unknown_name")
+		}
+		gotMeta, _ := resp["metadata"].(map[string]any)
+		if len(gotMeta) != len(tc.meta) {
+			t.Errorf("%s got metadata %v, want %v", tc.req, gotMeta, tc.meta)
+			continue
+		}
+		for k, want := range tc.meta {
+			if got, _ := gotMeta[k].(string); got != want {
+				t.Errorf("%s metadata[%q] = %v, want %q", tc.req, k, gotMeta[k], want)
+			}
 		}
 	}
 	select {

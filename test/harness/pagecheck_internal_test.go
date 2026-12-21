@@ -23,108 +23,96 @@ func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Mod
 	t.Helper()
 	NeedProcesses(t)
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	ddlOp := workload.ExecuteTxOp("",
+		step(workload.CreateTenantType),
+		step(workload.CreateMarkerTable),
+		step(workload.CreateTenantMarkerTable),
+		step(workload.CreateData("t0", false)),
+		step(workload.CreateData("tn0", false)),
+		step(workload.CreateRuleTables[0]), // np (with inline INDEX (c))
+		step(workload.CreateRuleTables[2]), // ap (with inline INDEX (d))
+	)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	reqs := []workload.TxOp{
-		{
-			Method: history.MethodExecuteTx,
-			Steps: []history.Step{
-				step(workload.CreateTenantType),
-				step(workload.CreateMarkerTable),
-				step(workload.CreateTenantMarkerTable),
-				step(workload.CreateData("t0", false)),
-				step(workload.CreateData("tn0", false)),
-				step(workload.CreateRuleTables[0]), // np (with inline INDEX (c))
-				step(workload.CreateRuleTables[2]), // ap (with inline INDEX (d))
-			},
-			Key: workload.DDLMarkerKey(1),
-		},
-		{
-			Method: history.MethodExecuteTx,
-			Steps: []history.Step{
-				step(
-					"INSERT INTO t0 (k, w, b, n) VALUES (1, 'a', NULL, 100), (2, 'b', true, 100), (3, 'c', false, 90), (4, 'd', true, 100), (5, 'e', NULL, 80)",
-				),
-				step(
-					"INSERT INTO np (id, u, c, w) VALUES (1, 10, 1, 'p1'), (2, NULL, 1, 'p2'), (3, 20, 2, 'p3'), (4, NULL, 0, 'p4'), (5, 30, 1, 'p5')",
-				),
-				workload.MarkerStep(2),
-			},
-		},
-		{
-			Method: history.MethodExecuteTx,
-			Tenant: "ta",
-			Steps: []history.Step{
-				step(
-					"INSERT INTO tn0 (k, w, b, n) VALUES (1, 'ta1', NULL, 100), (2, 'ta2', true, 100), (3, 'ta3', false, 90), (4, 'ta4', true, 120)",
-				),
-				step("INSERT INTO ap (n, w) VALUES (100, 'a1'), (100, 'a2'), (80, 'a3'), (120, 'a4')"),
-				workload.MarkerStepIn("ta", 3),
-			},
-		},
+		ddlOp,
+		workload.ExecuteTxOp("",
+			step(
+				"INSERT INTO t0 (k, w, b, n) VALUES (1, 'a', NULL, 100), (2, 'b', true, 100), (3, 'c', false, 90), (4, 'd', true, 100), (5, 'e', NULL, 80)",
+			),
+			step(
+				"INSERT INTO np (id, u, c, w) VALUES (1, 10, 1, 'p1'), (2, NULL, 1, 'p2'), (3, 20, 2, 'p3'), (4, NULL, 0, 'p4'), (5, 30, 1, 'p5')",
+			),
+			workload.MarkerStep(2),
+		),
+		workload.ExecuteTxOp("ta",
+			step(
+				"INSERT INTO tn0 (k, w, b, n) VALUES (1, 'ta1', NULL, 100), (2, 'ta2', true, 100), (3, 'ta3', false, 90), (4, 'ta4', true, 120)",
+			),
+			step("INSERT INTO ap (n, w) VALUES (100, 'a1'), (100, 'a2'), (80, 'a3'), (120, 'a4')"),
+			workload.MarkerStepIn("ta", 3),
+		),
 		// Multi-page Query chain on shared table (non-key-order with ties & NULLS FIRST) + marker token probe.
-		{
-			Method: history.MethodQuery,
-			Steps:  []history.Step{{SQL: "SELECT k, n, b, w FROM t0 ORDER BY b ASC NULLS FIRST, n DESC", PageSize: 2, PageDir: history.PageForward}},
-			PageWalk: &workload.PageWalk{
-				ChainID:        1,
-				Backward:       true,
-				MaxPages:       10,
-				UseMarkerToken: true,
-			},
-		},
+		{Body: workload.QueryPageWalkBody{
+			Step:     history.Step{SQL: "SELECT k, n, b, w FROM t0 ORDER BY b ASC NULLS FIRST, n DESC", PageSize: 2, PageDir: history.PageForward},
+			ChainID:  opt.Some(1),
+			Backward: true,
+			MaxPages: 10,
+			Yield:    false,
+			Between:  opt.None[workload.TxOp](),
+			FollowUp: opt.Some(workload.MarkerTokenFollowUp()),
+		}},
 		// Multi-page Query chain on indexed shared table np (key-order via np_by_c) + mismatched token probe.
-		{
-			Method: history.MethodQuery,
-			Steps:  []history.Step{{SQL: "SELECT id, c, u, w FROM np ORDER BY c ASC", PageSize: 2, PageDir: history.PageForward}},
-			PageWalk: &workload.PageWalk{
-				ChainID:         2,
-				Backward:        true,
-				MaxPages:        10,
-				InvalidProbeSQL: "SELECT id, c, u, w FROM np ORDER BY c DESC",
-			},
-		},
+		{Body: workload.QueryPageWalkBody{
+			Step:     history.Step{SQL: "SELECT id, c, u, w FROM np ORDER BY c ASC", PageSize: 2, PageDir: history.PageForward},
+			ChainID:  opt.Some(2),
+			Backward: true,
+			MaxPages: 10,
+			Yield:    false,
+			Between:  opt.None[workload.TxOp](),
+			FollowUp: opt.Some(workload.InvalidSQLFollowUp("SELECT id, c, u, w FROM np ORDER BY c DESC")),
+		}},
 		// Multi-page Query chain on indexed tenant table ap (key-order via ap_by_d).
-		{
-			Method: history.MethodQuery,
-			Tenant: "ta",
-			Steps:  []history.Step{{SQL: "SELECT g, id, n, d, w FROM ap ORDER BY d DESC", PageSize: 2, PageDir: history.PageForward}},
-			PageWalk: &workload.PageWalk{
-				ChainID:  3,
-				Backward: true,
-				MaxPages: 10,
-			},
-		},
+		{Tenant: "ta", Body: workload.QueryPageWalkBody{
+			Step:     history.Step{SQL: "SELECT g, id, n, d, w FROM ap ORDER BY d DESC", PageSize: 2, PageDir: history.PageForward},
+			ChainID:  opt.Some(3),
+			Backward: true,
+			MaxPages: 10,
+			Yield:    false,
+			Between:  opt.None[workload.TxOp](),
+			FollowUp: opt.None[workload.QueryPageFollowUp](),
+		}},
 		// Single-snapshot multi-page interactive Transaction (PK omitted from SELECT list).
-		{
-			Method: history.MethodTransaction,
-			Steps:  []history.Step{{SQL: "SELECT n, w FROM t0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward}},
-			PageWalk: &workload.PageWalk{
-				Backward: true,
-				MaxPages: 10,
-			},
-		},
+		{Body: workload.TransactionPageWalkBody{
+			Step:     history.Step{SQL: "SELECT n, w FROM t0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward},
+			Backward: true,
+			MaxPages: 10,
+			Yield:    false,
+			Finish:   workload.PageWalkReadWrite(nil),
+			Rollback: false,
+			Cut:      opt.None[workload.TxStreamCut](),
+		}},
 		// Single-snapshot multi-page interactive Transaction with residual WHERE (key-order lookahead -> empty trailing page).
-		{
-			Method: history.MethodTransaction,
-			Steps:  []history.Step{{SQL: "SELECT k, n, b, w FROM t0 WHERE n >= $p1 ORDER BY k ASC", Params: []history.Value{history.Int64Value(100)}, PageSize: 2, PageDir: history.PageForward}},
-			PageWalk: &workload.PageWalk{
-				Backward: true,
-				MaxPages: 10,
-			},
-		},
+		{Body: workload.TransactionPageWalkBody{
+			Step:     history.Step{SQL: "SELECT k, n, b, w FROM t0 WHERE n >= $p1 ORDER BY k ASC", Params: []history.Value{history.Int64Value(100)}, PageSize: 2, PageDir: history.PageForward},
+			Backward: true,
+			MaxPages: 10,
+			Yield:    false,
+			Finish:   workload.PageWalkReadWrite(nil),
+			Rollback: false,
+			Cut:      opt.None[workload.TxStreamCut](),
+		}},
 		// Multi-step ExecuteTx on tenant table with trailing write + marker.
-		{
-			Method: history.MethodExecuteTx,
-			Tenant: "ta",
-			Steps:  []history.Step{{SQL: "SELECT g, k, n, b, w FROM tn0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward}},
-			PageWalk: &workload.PageWalk{
-				Backward: true,
-				MaxPages: 3,
-				Trailing: []history.Step{
-					step("INSERT INTO tn0 (k, w, b, n) VALUES (10, 'ta10', true, 110)"),
-					workload.MarkerStepIn("ta", 4),
-				},
-			},
-		},
+		{Tenant: "ta", Body: workload.ExecuteTxPageWalkBody{
+			Step:     history.Step{SQL: "SELECT g, k, n, b, w FROM tn0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward},
+			Backward: true,
+			Finish: workload.PageWalkReadWrite([]history.Step{
+				step("INSERT INTO tn0 (k, w, b, n) VALUES (10, 'ta10', true, 110)"),
+				workload.MarkerStepIn("ta", 4),
+			}),
+			Cut: opt.None[workload.BatchCut](),
+		}},
 	}
 
 	dir := t.TempDir()
@@ -197,27 +185,20 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 		}
 		defer c2.close()
 
+		ddlOp := workload.ExecuteTxOp("", history.Step{SQL: workload.CreateTenantType}, history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateTenantMarkerTable}, history.Step{SQL: workload.CreateData("t0", false)}, history.Step{SQL: workload.CreateData("tn0", false)})
+		exDDL, _ := ddlOp.ExecuteTx()
+		exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+		ddlOp.Body = exDDL
 		setup := []workload.TxOp{
-			{
-				Method: history.MethodExecuteTx,
-				Steps:  []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateData("t0", false)}, {SQL: workload.CreateData("tn0", false)}},
-				Key:    workload.DDLMarkerKey(1),
-			},
-			{
-				Method: history.MethodExecuteTx,
-				Steps: []history.Step{
-					{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40), (5, 's', NULL, 50), (6, 's', NULL, 60)"},
-					workload.MarkerStep(2),
-				},
-			},
-			{
-				Method: history.MethodExecuteTx,
-				Tenant: "ta",
-				Steps: []history.Step{
-					{SQL: "INSERT INTO tn0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40), (5, 's', NULL, 50), (6, 's', NULL, 60)"},
-					workload.MarkerStepIn("ta", 3),
-				},
-			},
+			ddlOp,
+			workload.ExecuteTxOp("",
+				history.Step{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40), (5, 's', NULL, 50), (6, 's', NULL, 60)"},
+				workload.MarkerStep(2),
+			),
+			workload.ExecuteTxOp("ta",
+				history.Step{SQL: "INSERT INTO tn0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40), (5, 's', NULL, 50), (6, 's', NULL, 60)"},
+				workload.MarkerStepIn("ta", 3),
+			),
 		}
 		if err := sendAll(Context(t), addr, history.EntryGRPC, 0, 0, setup, rec); err != nil {
 			return err
@@ -230,26 +211,23 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 			t.Helper()
 			page1 := history.Step{SQL: "SELECT k, n FROM " + table + " ORDER BY k ASC", PageSize: 2, PageDir: history.PageForward}
 			var concurrentErr error
-			tx1 := workload.TxOp{
-				Method: history.MethodTransaction,
-				Tenant: tn,
-				Steps:  []history.Step{page1},
+			tx1 := workload.InteractiveTxOp(tn, page1)
+			tx1Body, _ := tx1.Transaction()
+			tx1Body.Continuation = opt.Some(workload.TxContinuation{
 				Decide: func(results []history.StepResult) ([]history.Step, bool) {
-					_, _, _, concurrentErr = c2.sendOp(Context(t), 0, 1, workload.TxOp{
-						Method: history.MethodExecuteTx,
-						Tenant: tn,
-						Steps: []history.Step{
-							{SQL: concurrentSQL},
-							workload.MarkerStepIn(tn, markerBase),
-						},
-					}, rec)
+					_, _, _, concurrentErr = c2.sendOp(Context(t), 0, 1, workload.ExecuteTxOp(tn,
+						history.Step{SQL: concurrentSQL},
+						workload.MarkerStepIn(tn, markerBase),
+					), "", rec)
 					return []history.Step{
 						{SQL: "INSERT INTO " + table + " (k, w, b, n) VALUES ($p1, 'tx1', NULL, 999)", Params: []history.Value{history.Int64Value(100 + markerBase)}},
 						workload.MarkerStepIn(tn, markerBase+1),
 					}, false
 				},
-			}
-			o, _, _, err := c1.sendOp(Context(t), 0, 0, tx1, rec)
+				Between: opt.None[workload.TxBetween](),
+			})
+			tx1.Body = tx1Body
+			o, _, _, err := c1.sendOp(Context(t), 0, 0, tx1, "", rec)
 			if err != nil {
 				t.Fatalf("%s: sendOp tx1: %v", name, err)
 			}
@@ -333,19 +311,16 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 		}
 		defer c2.close()
 
+		ddlOp := workload.ExecuteTxOp("", history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateData("t0", false)})
+		exDDL, _ := ddlOp.ExecuteTx()
+		exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(1), TTLSeconds: 0})
+		ddlOp.Body = exDDL
 		setup := []workload.TxOp{
-			{
-				Method: history.MethodExecuteTx,
-				Steps:  []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateData("t0", false)}},
-				Key:    workload.DDLMarkerKey(1),
-			},
-			{
-				Method: history.MethodExecuteTx,
-				Steps: []history.Step{
-					{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40)"},
-					workload.MarkerStep(2),
-				},
-			},
+			ddlOp,
+			workload.ExecuteTxOp("",
+				history.Step{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40)"},
+				workload.MarkerStep(2),
+			),
 		}
 		if err := sendAll(Context(t), addr, history.EntryGRPC, 0, 0, setup, rec); err != nil {
 			return err
@@ -357,23 +332,22 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 		baseSQL := "SELECT k, n, w FROM t0 ORDER BY k ASC"
 		var w1Err error
 		var page2Tok string
-		tx := workload.TxOp{
-			Method: history.MethodTransaction,
-			Steps:  []history.Step{{SQL: baseSQL, PageSize: 2, PageDir: history.PageForward}},
+		tx := workload.InteractiveTxOp("", history.Step{SQL: baseSQL, PageSize: 2, PageDir: history.PageForward})
+		txBody, _ := tx.Transaction()
+		txBody.Continuation = opt.Some(workload.TxContinuation{
 			Decide: func(results []history.StepResult) ([]history.Step, bool) {
 				page2Tok = results[0].NextPageToken
-				_, _, _, w1Err = c2.sendOp(Context(t), 0, 1, workload.TxOp{
-					Method: history.MethodExecuteTx,
-					Steps: []history.Step{
-						{SQL: "DELETE FROM t0 WHERE k = 4"},
-						{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (5, 'w1', NULL, 50)"},
-						workload.MarkerStep(3),
-					},
-				}, rec)
+				_, _, _, w1Err = c2.sendOp(Context(t), 0, 1, workload.ExecuteTxOp("",
+					history.Step{SQL: "DELETE FROM t0 WHERE k = 4"},
+					history.Step{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (5, 'w1', NULL, 50)"},
+					workload.MarkerStep(3),
+				), "", rec)
 				return []history.Step{{SQL: baseSQL, PageSize: 2, PageToken: page2Tok, PageDir: history.PageForward}}, false
 			},
-		}
-		o, _, res, err := c1.sendOp(Context(t), 0, 0, tx, rec)
+			Between: opt.None[workload.TxBetween](),
+		})
+		tx.Body = txBody
+		o, _, res, err := c1.sendOp(Context(t), 0, 0, tx, "", rec)
 		if err != nil {
 			return err
 		}

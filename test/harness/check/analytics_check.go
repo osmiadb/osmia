@@ -3,13 +3,11 @@ package check
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
-	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // The checks of the analytic queries compare the rows of GROUP BY ... FILL,
@@ -20,7 +18,7 @@ import (
 // CheckAnalytics checks the analytic queries of the history ops: a
 // statement that the rules of FILL refuse with INVALID_REQUEST, or whose
 // FILL makes more than sqlmodel.MaxFillBuckets buckets, fails with that reason, and
-// the two reads of a pair of foldPairTag return the same rows. The other
+// the two reads of a FoldPairExecuteTxProbe batch return the same rows. The other
 // checks run the rows and the other errors of the queries with the model
 // of the expressions and of GROUP BY.
 func CheckAnalytics(ops []history.Op) []history.Violation {
@@ -73,11 +71,15 @@ func checkAnalytics(ops []history.Op, parsed [][]syntax.Statement) []history.Vio
 	return vs
 }
 
-// foldPair reports whether op is a pair of reads marked with the SQL comment
-// tag workload.FoldPairTag, which syntax.Parse discards.
+// foldPair reports whether op carries the structured FoldPairExecuteTxProbe
+// descriptor on its ExecuteTxRequest.
 func foldPair(op history.Op) bool {
-	steps := op.Request.Steps()
-	return len(steps) == 2 && strings.HasPrefix(steps[0].SQL, workload.FoldPairTag) && strings.HasPrefix(steps[1].SQL, workload.FoldPairTag)
+	ex, ok := op.Request.ExecuteTx()
+	if !ok {
+		return false
+	}
+	p, hasProbe := ex.Probe.Get()
+	return hasProbe && p == history.FoldPairExecuteTxProbe()
 }
 
 // statementReason reports whether reason is the reason of an error of a

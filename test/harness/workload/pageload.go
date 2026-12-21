@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -84,70 +85,87 @@ func (p *Planner) PageOp(rng *rand.Rand) TxOp {
 	switch k := rng.IntN(100); {
 	case k < 40:
 		p.PageChains++
-		pw := &PageWalk{
-			ChainID:  p.PageChains,
-			Backward: rng.IntN(3) != 0,
-			MaxPages: 12,
-			Yield:    true,
-		}
+		backward := rng.IntN(3) != 0
+		followUp := opt.None[QueryPageFollowUp]()
 		switch rng.IntN(6) {
 		case 0:
-			pw.UseMarkerToken = true
+			followUp = opt.Some(MarkerTokenFollowUp())
 		case 1:
-			pw.InvalidProbeSQL = spec.altSQL
+			if spec.altSQL != "" {
+				followUp = opt.Some(InvalidSQLFollowUp(spec.altSQL))
+			}
 		case 2:
-			pw.LabelProbe = spec.labelProbe
+			if spec.labelProbe != nil {
+				followUp = opt.Some(LabelFollowUp(spec.labelProbe))
+			}
 		}
 		return TxOp{
-			Method:   history.MethodQuery,
-			Tenant:   tn,
-			Steps:    []history.Step{step},
-			PageWalk: pw,
+			Tenant: tn,
+			Body: QueryPageWalkBody{
+				Step:     step,
+				ChainID:  opt.Some(p.PageChains),
+				Backward: backward,
+				MaxPages: 12,
+				Yield:    true,
+				Between:  opt.None[TxOp](),
+				FollowUp: followUp,
+			},
 		}
 	case k < 80:
 		if spec.pkOmitSQL != "" && rng.IntN(4) == 0 {
 			step.SQL = spec.pkOmitSQL
 		}
-		pw := &PageWalk{
-			Backward: true,
-			MaxPages: 12,
-			Yield:    true,
-		}
+		maxPages := 12
+		backward := true
 		var rollback bool
+		var finish PageWalkFinish
 		if rng.IntN(5) < 2 {
 			// Read-then-write interactive Transaction: sometimes scan only page 1
 			// so concurrent writes outside scanned bounds can commit while writes
 			// inside scanned bounds trigger TX_CONFLICT.
 			if rng.IntN(2) == 0 {
-				pw.MaxPages = 1
-				pw.Backward = false
+				maxPages = 1
+				backward = false
 			}
-			pw.Trailing = p.MarkedIn(tn, p.pageTrailingWrite(rng, tn, spec.table))
+			finish = PageWalkReadWrite(p.MarkedIn(tn, p.pageTrailingWrite(rng, tn, spec.table)))
 		} else {
 			rollback = rng.IntN(rollbackOneIn) == 0
+			if rng.IntN(2) == 0 {
+				finish = PageWalkReadOnly()
+			} else {
+				finish = PageWalkReadWrite(nil)
+			}
 		}
 		return TxOp{
-			Method:   history.MethodTransaction,
-			Tenant:   tn,
-			Steps:    []history.Step{step},
-			Rollback: rollback,
-			PageWalk: pw,
-			ReadOnly: pw.Trailing == nil && rng.IntN(2) == 0,
+			Tenant: tn,
+			Body: TransactionPageWalkBody{
+				Step:     step,
+				Backward: backward,
+				MaxPages: maxPages,
+				Yield:    true,
+				Finish:   finish,
+				Rollback: rollback,
+				Cut:      opt.None[TxStreamCut](),
+			},
 		}
 	default:
-		pw := &PageWalk{
-			Backward: rng.IntN(2) == 0,
-			MaxPages: 3,
-		}
+		backward := rng.IntN(2) == 0
+		var finish PageWalkFinish
 		if rng.IntN(2) == 0 {
-			pw.Trailing = p.MarkedIn(tn, p.pageTrailingWrite(rng, tn, spec.table))
+			finish = PageWalkReadWrite(p.MarkedIn(tn, p.pageTrailingWrite(rng, tn, spec.table)))
+		} else if rng.IntN(2) == 0 {
+			finish = PageWalkReadOnly()
+		} else {
+			finish = PageWalkReadWrite(nil)
 		}
 		return TxOp{
-			Method:   history.MethodExecuteTx,
-			Tenant:   tn,
-			Steps:    []history.Step{step},
-			PageWalk: pw,
-			ReadOnly: pw.Trailing == nil && rng.IntN(2) == 0,
+			Tenant: tn,
+			Body: ExecuteTxPageWalkBody{
+				Step:     step,
+				Backward: backward,
+				Finish:   finish,
+				Cut:      opt.None[BatchCut](),
+			},
 		}
 	}
 }

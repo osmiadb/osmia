@@ -173,13 +173,13 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	}
 	f.markers++
 	tn := dlqTenantRef(req.GetTenant())
-	op := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: append(steps, workload.MarkerStepIn(tn, f.markers))}
-	o, _, res, err := f.client.sendOp(f.ctx, f.life, dlqCLIWorker, op, f.rec)
+	op := workload.ExecuteTxOp(tn, append(steps, workload.MarkerStepIn(tn, f.markers))...)
+	o, _, res, err := f.client.sendOp(f.ctx, f.life, dlqCLIWorker, op, "", f.rec)
 	if err != nil {
 		f.err = errors.Join(f.err, err)
 		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
-	if o != history.OK || res == nil || len(res.Results) != len(op.Steps) {
+	if o != history.OK || res == nil || len(res.Results) != len(op.Steps()) {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Sprintf("the chunk ended with the outcome %s", o))
 	}
 	if f.chunks == 1 {

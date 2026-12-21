@@ -13,4 +13,14 @@
 // White-box crash-point and fault runners (such as the Journal boundary load,
 // server crash loads, and fence/outbox/schedule/unsettled fault drives) stay
 // in test/harness, separate from TxLoad.
+//
+// # Invariants
+//
+//   - TxOp.Body is a sealed union of ExecuteTxBody, ExecuteTxPageWalkBody,
+//     QueryBody, QueryPageWalkBody, TransactionBody, and
+//     TransactionPageWalkBody; mutually exclusive mode, probe, cut, pagination,
+//     idempotency, and between-request fields live only on the variant that
+//     permits them.
+//   - Fold-pair comparison batches carry BatchFoldPair (recorded as
+//     history.FoldPairExecuteTxProbe) rather than SQL comment tags.
 package workload

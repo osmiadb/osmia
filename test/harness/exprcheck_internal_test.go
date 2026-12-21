@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"slices"
 	"testing"
 
@@ -40,10 +41,10 @@ var exprScriptOutcomes = []history.Outcome{history.OK, history.OK, history.OK, h
 // batch that only reads expressions.
 func exprScriptRequests() []workload.TxOp {
 	batch := func(steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Steps: steps}
+		return workload.ExecuteTxOp("", steps...)
 	}
 	query := func(sql string, params ...history.Value) workload.TxOp {
-		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: sql, Params: params}}}
+		return workload.QueryStepOp("", history.Step{SQL: sql, Params: params})
 	}
 	row := func(k, i int64, d string) []history.Value {
 		return []history.Value{
@@ -54,12 +55,12 @@ func exprScriptRequests() []workload.TxOp {
 		}
 	}
 	read := "SELECT k, i * 2, d / 3, x.st.z.v, m['a'], json_value(j, '$.a[1].b'), CASE WHEN i > 0 THEN d ELSE 0 END FROM ex AS x ORDER BY k"
+	ddlOp := batch(history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateExTable}, history.Step{SQL: workload.CreateGenTable})
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(10), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		exprOpDDL: {
-			Method: history.MethodExecuteTx,
-			Steps:  []history.Step{{SQL: workload.CreateMarkerTable}, {SQL: workload.CreateExTable}, {SQL: workload.CreateGenTable}},
-			Key:    workload.DDLMarkerKey(10),
-		},
+		exprOpDDL: ddlOp,
 		exprOpSetup: batch(
 			history.Step{SQL: "INSERT INTO ex (k, i, d, a, m, st, j) VALUES ($p1, $p2, $p3, $p4, $p5, $p6, $p7), ($p8, $p9, $p10, $p11, $p12, $p13, $p14)", Params: slices.Concat(row(0, 7, "2.5"), row(3, 0, "-1.0001"))},
 			workload.MarkerStep(1),

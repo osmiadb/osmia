@@ -650,7 +650,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			// it: the check of the changed file compares the reads of the
 			// life with those of the life before it.
 			loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, i, l.driver(), []workload.TxOp{cpartTrigger(i)}, l.rec)
-			reads = slices.DeleteFunc(reads, func(op workload.TxOp) bool { return op.Steps[0].SQL == workload.SelectAll(workload.MarkerTable).SQL })
+			reads = slices.DeleteFunc(reads, func(op workload.TxOp) bool { return op.Steps()[0].SQL == workload.SelectAll(workload.MarkerTable).SQL })
 			if loadErr == nil && p.waitExit(cpartStopWait) {
 				reads = nil
 			}
@@ -993,7 +993,7 @@ func (l *serverLives) fill(ctx context.Context, p *serverProcess, life serverLif
 		if i == fillerLimit {
 			return fmt.Errorf("the fault of the life did not land after %d batches after the workers of the load", fillerLimit)
 		}
-		if _, _, _, err := c.sendOp(ctx, 0, l.driver(), l.fillerOpFor(life, l.fillers), l.rec); err != nil {
+		if _, _, _, err := c.sendOp(ctx, 0, l.driver(), l.fillerOpFor(life, l.fillers), "", l.rec); err != nil {
 			return err
 		}
 		l.fillers++
@@ -1010,16 +1010,13 @@ func (l *serverLives) fillerOpFor(life serverLife, i int) workload.TxOp {
 		}
 		if f.Step == "" && f.File == ".seg" {
 			m := workload.FillerMarkers + int64(i)
-			return workload.TxOp{
-				Method: history.MethodExecuteTx,
-				Steps: []history.Step{
-					{
-						SQL:    "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
-						Params: []history.Value{history.StringValue(workload.EventTypes[0]), history.BytesValue([]byte(workload.EventTag(m, 0) + strings.Repeat("s", 1600)))},
-					},
-					workload.MarkerStep(m),
+			return workload.ExecuteTxOp("",
+				history.Step{
+					SQL:    "EMIT INTO " + workload.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
+					Params: []history.Value{history.StringValue(workload.EventTypes[0]), history.BytesValue([]byte(workload.EventTag(m, 0) + strings.Repeat("s", 1600)))},
 				},
-			}
+				workload.MarkerStep(m),
+			)
 		}
 	}
 	return workload.FillerOp(i)
@@ -1338,11 +1335,11 @@ const cpartStopWait = 2 * time.Second
 // fillerOp, and above those of the load.
 func cpartTrigger(life int) workload.TxOp {
 	m := workload.FillerMarkers - 1 - int64(life)
-	return workload.TxOp{Method: history.MethodExecuteTx, Steps: []history.Step{
-		{SQL: "UPDATE " + workload.CLGlob + " SET n = n + 1 WHERE id % 4 = 0"},
-		{SQL: "UPDATE " + workload.CLGlob + " SET n = n - 1 WHERE id % 4 = 0"},
+	return workload.ExecuteTxOp("",
+		history.Step{SQL: "UPDATE " + workload.CLGlob + " SET n = n + 1 WHERE id % 4 = 0"},
+		history.Step{SQL: "UPDATE " + workload.CLGlob + " SET n = n - 1 WHERE id % 4 = 0"},
 		workload.MarkerStep(m),
-	}}
+	)
 }
 
 // flipCpart changes one bit of a .cpart file of a shard under shardsDir, as

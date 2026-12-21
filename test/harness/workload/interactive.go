@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -44,10 +45,10 @@ const (
 
 // IsDDLOp reports whether op contains any DDL step.
 func IsDDLOp(op TxOp) bool {
-	if _, ok := ParseDDLMarker(op.Key); ok {
+	if _, ok := ParseDDLMarker(op.IdempotencyKey()); ok {
 		return true
 	}
-	for _, s := range op.Steps {
+	for _, s := range op.Steps() {
 		p, err := syntax.Parse(s.SQL)
 		if err != nil {
 			continue
@@ -75,23 +76,92 @@ func HasStepParams(steps []history.Step) bool {
 // statements, or gives its place to a Transaction that decides its writes from
 // its reads (readThenWrite).
 func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
-	if op.Method != history.MethodExecuteTx || IsDDLOp(op) || op.Probe || HasStepParams(op.Steps) {
+	ex, ok := op.ExecuteTx()
+	if !ok {
 		return op
 	}
+	isConvertible := ex.Mode.Match(ExecuteTxModeCases[bool]{
+		ReadWrite:     func() bool { return true },
+		ReadOnly:      func() bool { return true },
+		DryRun:        func() bool { return false },
+		FoldPair:      func() bool { return false },
+		RedriveProbe:  func() bool { return false },
+		BoundaryProbe: func() bool { return false },
+		RefusalProbe:  func() bool { return false },
+		StepRefusal:   func() bool { return false },
+		KeyReuse:      func() bool { return false },
+	})
+	if !isConvertible || len(ex.Emits) > 0 || len(ex.Settlements) > 0 || IsDDLOp(op) || HasStepParams(ex.Steps) {
+		return op
+	}
+	readOnly := ex.Mode.Match(ExecuteTxModeCases[bool]{
+		ReadWrite:     func() bool { return false },
+		ReadOnly:      func() bool { return true },
+		DryRun:        func() bool { return false },
+		FoldPair:      func() bool { return true },
+		RedriveProbe:  func() bool { return false },
+		BoundaryProbe: func() bool { return false },
+		RefusalProbe:  func() bool { return false },
+		StepRefusal:   func() bool { return false },
+		KeyReuse:      func() bool { return false },
+	})
 	switch k := rng.IntN(100); {
 	case k < SameStatementsPercent:
-		op.Method, op.Limit, op.Rollback = history.MethodTransaction, 0, rng.IntN(rollbackOneIn) == 0
-		if !op.Rollback && rng.IntN(commitStepsOneIn) == 0 {
-			op.CommitSteps = 1 + rng.IntN(len(op.Steps))
+		mode := TxReadOnly()
+		rollback := false
+		if !readOnly {
+			rollback = rng.IntN(rollbackOneIn) == 0
+			mode = TxReadWrite(rollback)
+		}
+		commit := opt.None[TxCommitSteps]()
+		if !rollback && rng.IntN(commitStepsOneIn) == 0 {
+			commit = opt.Some(TxCommitSteps{Count: 1 + rng.IntN(len(ex.Steps)), Only: false})
+		}
+		idemp := opt.None[TxIdempotency]()
+		if bid, ok := ex.Idempotency.Get(); ok {
+			idemp = opt.Some(TxIdempotency{Key: bid.Key, TTLSeconds: bid.TTLSeconds, Fingerprint: ""})
+		}
+		op.Body = TransactionBody{
+			Mode:         mode,
+			Steps:        ex.Steps,
+			Continuation: opt.None[TxContinuation](),
+			Idempotency:  idemp,
+			Commit:       commit,
+			Cut:          opt.None[TxStreamCut](),
+			Sched:        ex.Sched,
 		}
 	case k < SameStatementsPercent+decidesPercent:
 		tx := p.ReadThenWrite(rng, op.Tenant)
 		if rng.IntN(commitStepsOneIn) == 0 {
-			tx.CommitSteps = 1
+			if tb, ok := tx.Transaction(); ok {
+				tb.Commit = opt.Some(TxCommitSteps{Count: 1, Only: false})
+				tx.Body = tb
+			}
 		}
 		return tx
 	}
 	return op
+}
+
+// sameStatementsMode returns steps as an ExecuteTx for tn, or, in
+// SameStatementsPercent percent of draws, as an interactive Transaction with
+// the same statements that ends with RollbackTx in about one in rollbackOneIn.
+func sameStatementsMode(rng *rand.Rand, tn string, steps []history.Step) TxOp {
+	if rng.IntN(100) < SameStatementsPercent {
+		return TxOp{
+			Tenant: tn,
+			Body: TransactionBody{
+				Mode:         TxReadWrite(rng.IntN(rollbackOneIn) == 0),
+				Steps:        steps,
+				Continuation: opt.None[TxContinuation](),
+				Idempotency:  opt.None[TxIdempotency](),
+				Commit:       opt.None[TxCommitSteps](),
+				Cut:          opt.None[TxStreamCut](),
+				Sched:        opt.None[SchedFill](),
+			},
+		}
+	}
+	return ExecuteTxOp(tn, steps...)
 }
 
 // ownTable returns a table of the data that no batch drops, scoped to tn:
@@ -160,7 +230,21 @@ func (p *Planner) ReadThenWrite(rng *rand.Rand, tn string) TxOp {
 		}
 		return append(writes, MarkerStepIn(tn, m)), false
 	}
-	return TxOp{Method: history.MethodTransaction, Tenant: tn, Steps: reads, Decide: decide}
+	return TxOp{
+		Tenant: tn,
+		Body: TransactionBody{
+			Mode:  TxCommit(),
+			Steps: reads,
+			Continuation: opt.Some(TxContinuation{
+				Decide:  decide,
+				Between: opt.None[TxBetween](),
+			}),
+			Idempotency: opt.None[TxIdempotency](),
+			Commit:      opt.None[TxCommitSteps](),
+			Cut:         opt.None[TxStreamCut](),
+			Sched:       opt.None[SchedFill](),
+		},
+	}
 }
 
 // What a read of one key found.
@@ -190,21 +274,6 @@ func AmountOf(res history.StepResult) (int64, int) {
 		return *v.Int64, RowAmount
 	}
 	return 0, rowOther
-}
-
-// txCut is where the client of a request cuts its connection, as a client
-// that goes away does. After the cut, the client reads no answer.
-type TxCut struct {
-	// afterCommit says that a Transaction cuts after it sent CommitTx.
-	// Otherwise, a Transaction cuts after it sent its statement number
-	// step, from 1: before the result of the statement, or, with answered,
-	// after it. A Transaction that sends fewer statements does not cut.
-	AfterCommit bool
-	Step        int
-	Answered    bool
-	// delay is the time from the send of CommitTx to the cut, or from the
-	// start of a batch to the cut.
-	Delay time.Duration
 }
 
 // The cuts of a run on a server.
@@ -245,29 +314,62 @@ func (l TxLoad) WithCuts(s uint64, kind int) []TxWorker {
 			if rng.IntN(cutOneIn) != 0 || ops[i].Planned {
 				continue
 			}
-			switch {
-			case ops[i].Method == history.MethodTransaction && kind == CutAfterCommit:
-				ops[i].Cut = &TxCut{AfterCommit: true, Delay: CutDelay(rng)}
-			case ops[i].Method == history.MethodTransaction && kind == CutInRequest:
-				// A Transaction that decides can cut at its first decided
-				// statement too, and one whose last statements go only in
-				// CommitTx.steps (or contain step_params) cuts before them.
-				n := len(ops[i].Steps)
-				tail := max(0, n-ops[i].CommitSteps)
-				commitStepParams := ops[i].CommitSteps > 0 && HasStepParams(ops[i].Steps[tail:])
-				switch {
-				case (ops[i].CommitOnly || commitStepParams) && ops[i].Decide == nil:
-					n -= ops[i].CommitSteps
-				case ops[i].Decide != nil && !ops[i].CommitOnly && !commitStepParams:
-					n++
-				}
-				if n <= 0 {
-					continue
-				}
-				ops[i].Cut = &TxCut{Step: 1 + rng.IntN(n), Answered: rng.IntN(2) == 0}
-			case ops[i].Method == history.MethodExecuteTx && kind == CutInRequest:
-				ops[i].Cut = &TxCut{Delay: CutDelay(rng)}
-			}
+			ops[i].Body = ops[i].Match(TxOpBodyCases[TxOpBody]{
+				ExecuteTx: func(b ExecuteTxBody) TxOpBody {
+					if kind == CutInRequest {
+						b.Cut = opt.Some(BatchCut{Delay: CutDelay(rng)})
+					}
+					return b
+				},
+				ExecuteTxPageWalk: func(b ExecuteTxPageWalkBody) TxOpBody {
+					if kind == CutInRequest {
+						b.Cut = opt.Some(BatchCut{Delay: CutDelay(rng)})
+					}
+					return b
+				},
+				Query:         func(b QueryBody) TxOpBody { return b },
+				QueryPageWalk: func(b QueryPageWalkBody) TxOpBody { return b },
+				Transaction: func(b TransactionBody) TxOpBody {
+					if kind == CutAfterCommit {
+						b.Cut = opt.Some(NewCutAfterCommit(CutDelay(rng)))
+						return b
+					}
+					if kind != CutInRequest {
+						return b
+					}
+					// A Transaction that decides can cut at its first decided
+					// statement too, and one whose last statements go only in
+					// CommitTx.steps (or contain step_params) cuts before them.
+					n := len(b.Steps)
+					c, hasCommit := b.Commit.Get()
+					tail := max(0, n-c.Count)
+					commitStepParams := hasCommit && c.Count > 0 && HasStepParams(b.Steps[tail:])
+					hasCont := b.Continuation.IsSome()
+					switch {
+					case hasCommit && (c.Only || commitStepParams) && !hasCont:
+						n -= c.Count
+					case hasCont && (!hasCommit || (!c.Only && !commitStepParams)):
+						n++
+					}
+					if n <= 0 {
+						return b
+					}
+					b.Cut = opt.Some(NewCutAtStep(1+rng.IntN(n), rng.IntN(2) == 0))
+					return b
+				},
+				TransactionPageWalk: func(b TransactionPageWalkBody) TxOpBody {
+					if kind == CutAfterCommit {
+						b.Cut = opt.Some(NewCutAfterCommit(CutDelay(rng)))
+						return b
+					}
+					if kind == CutInRequest {
+						// Consume one draw to match single-step Transaction cut selection (rng.IntN(1)).
+						_ = rng.Uint64()
+						b.Cut = opt.Some(NewCutAtStep(1, rng.IntN(2) == 0))
+					}
+					return b
+				},
+			})
 		}
 		workers[w] = TxWorker{Entry: tw.Entry, Ops: ops}
 	}

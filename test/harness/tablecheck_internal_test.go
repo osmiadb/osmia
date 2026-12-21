@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/opt"
 	"slices"
 	"strings"
 	"testing"
@@ -53,17 +54,21 @@ func ruleRequests() []workload.TxOp {
 	i, s, null := history.Int64Value, history.StringValue, history.NullValue()
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 	query := func(sql string, params ...history.Value) workload.TxOp {
-		return workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{step(sql, params...)}}
+		return workload.QueryStepOp("", step(sql, params...))
 	}
 	batch := func(tn string, steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
+		return workload.ExecuteTxOp(tn, steps...)
 	}
 	ddl := []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateMarkerTable}, {SQL: workload.CreateTenantMarkerTable}}
 	for _, sql := range workload.CreateRuleTables {
 		ddl = append(ddl, history.Step{SQL: sql})
 	}
+	ddlOp := batch("", ddl...)
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(10), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	return []workload.TxOp{
-		rDDL: {Method: history.MethodExecuteTx, Steps: ddl, Key: workload.DDLMarkerKey(10)},
+		rDDL: ddlOp,
 		rSetupShared: batch("",
 			step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8)", i(0), i(0), i(0), s("a"), i(1), i(1), i(1), s("b")),
 			step("INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3)", i(10), i(0), s("c")),
@@ -332,10 +337,14 @@ func TestCheckTransactionsTransientTenantRowIDDoesNotCollideAcrossTenants(t *tes
 	i, s := history.Int64Value, history.StringValue
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 	batch := func(tn string, steps ...history.Step) workload.TxOp {
-		return workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
+		return workload.ExecuteTxOp(tn, steps...)
 	}
+	ddlOp := batch("", history.Step{SQL: workload.CreateTenantType}, history.Step{SQL: workload.CreateTenantMarkerTable}, history.Step{SQL: workload.CreateRuleTables[2]})
+	exDDL, _ := ddlOp.ExecuteTx()
+	exDDL.Idempotency = opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(10), TTLSeconds: 0})
+	ddlOp.Body = exDDL
 	reqs := []workload.TxOp{
-		{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: workload.CreateTenantType}, {SQL: workload.CreateTenantMarkerTable}, {SQL: workload.CreateRuleTables[2]}}, Key: workload.DDLMarkerKey(10)},
+		ddlOp,
 		batch("tenant-0",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4)", i(100), s("t0-1"), i(100), s("t0-2")),
 			workload.MarkerStepIn("tenant-0", 1)),

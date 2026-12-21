@@ -533,9 +533,23 @@ func TestAnUnknownNameGetsAnErrorThatNamesTheKnownNames(t *testing.T) {
 	if want := `the defect "skpi" is not in the list of names; the names are drop, skip`; resp.Error != want {
 		t.Errorf("the error is %q, want %q", resp.Error, want)
 	}
+	if resp.Reason != "unknown_name" || resp.Metadata["port"] != "defect" || resp.Metadata["name"] != "skpi" || len(resp.Metadata) != 2 {
+		t.Errorf("defect response reason=%q metadata=%v, want reason=%q metadata={port:defect name:skpi}", resp.Reason, resp.Metadata, "unknown_name")
+	}
 	resp = handle([]byte(`{"op":"scene","name":"split"}`), func() { t.Error("the request resumed the process") })
 	if want := `the scene "split" is not in the list of names; that port takes no name`; resp.Error != want {
 		t.Errorf("the error is %q, want %q", resp.Error, want)
+	}
+	if resp.Reason != "unknown_name" || resp.Metadata["port"] != "scene" || resp.Metadata["name"] != "split" || len(resp.Metadata) != 2 {
+		t.Errorf("scene response reason=%q metadata=%v, want reason=%q metadata={port:scene name:split}", resp.Reason, resp.Metadata, "unknown_name")
+	}
+	resp = handle([]byte(`{"op":"fault","kind":"disk","name":"nope","on":true}`), func() { t.Error("the request resumed the process") })
+	if resp.Reason != "unknown_name" || resp.Metadata["port"] != "fault" || resp.Metadata["kind"] != "disk" || resp.Metadata["name"] != "nope" || len(resp.Metadata) != 3 {
+		t.Errorf("fault response reason=%q metadata=%v, want reason=%q metadata={port:fault kind:disk name:nope}", resp.Reason, resp.Metadata, "unknown_name")
+	}
+	resp = handle([]byte(`{"op":"clock","name":"nope","set":"2026-01-01T00:00:00Z"}`), func() { t.Error("the request resumed the process") })
+	if resp.Reason != "unknown_name" || resp.Metadata["port"] != "fault" || resp.Metadata["kind"] != "clock" || resp.Metadata["name"] != "nope" || len(resp.Metadata) != 3 {
+		t.Errorf("clock response reason=%q metadata=%v, want reason=%q metadata={port:fault kind:clock name:nope}", resp.Reason, resp.Metadata, "unknown_name")
 	}
 }
 

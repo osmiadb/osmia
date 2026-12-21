@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
-	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func TestAnalyticsCheckReportsTheWrongAnswersOfRefusedAndPairedReads(t *testing.T) {
@@ -40,7 +40,7 @@ func TestAnalyticsCheckReportsTheWrongAnswersOfRefusedAndPairedReads(t *testing.
 	if vs := CheckAnalytics([]history.Op{size}); len(vs) != 1 || !strings.Contains(vs[0].Message, "SIZE_LIMIT_EXCEEDED") {
 		t.Errorf("CheckAnalytics reported %v on a FILL of %d buckets that succeeded, want SIZE_LIMIT_EXCEEDED", vs, sqlmodel.MaxFillBuckets+1)
 	}
-	pair := history.Op{ID: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: workload.FoldPairTag + "SELECT 1"}, {SQL: workload.FoldPairTag + "SELECT 1"}}}},
+	pair := history.Op{ID: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Probe: opt.Some(history.FoldPairExecuteTxProbe()), ReadOnly: true, Steps: []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 1"}}}},
 		Response: &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.Int64Value(1)}}}, {Rows: [][]history.Value{{history.Int64Value(1)}}}}}}
 	if vs := CheckAnalytics([]history.Op{pair}); len(vs) > 0 {
 		t.Errorf("CheckAnalytics reported %v on a pair of the same rows", vs)
@@ -48,5 +48,25 @@ func TestAnalyticsCheckReportsTheWrongAnswersOfRefusedAndPairedReads(t *testing.
 	pair.Response.Results[1].Rows = nil
 	if vs := CheckAnalytics([]history.Op{pair}); len(vs) != 1 || vs[0].Invariant != "TX-5" {
 		t.Errorf("CheckAnalytics reported %v on a pair of other rows, want a violation of TX-5", vs)
+	}
+	untaggedComment := history.Op{ID: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{ReadOnly: true, Steps: []history.Step{{SQL: "/* fold pair */ SELECT 1"}, {SQL: "/* fold pair */ SELECT 1"}}}},
+		Response: &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.Int64Value(1)}}}, {Rows: nil}}}}
+	if vs := CheckAnalytics([]history.Op{untaggedComment}); len(vs) > 0 {
+		t.Errorf("CheckAnalytics treated SQL comment without FoldPairExecuteTxProbe as a fold pair: %v", vs)
+	}
+	otherProbe := history.Op{ID: 4, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Probe: opt.Some(history.BoundaryExecuteTxProbe()), ReadOnly: true, Steps: []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 1"}}}},
+		Response: &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.Int64Value(1)}}}, {Rows: nil}}}}
+	if vs := CheckAnalytics([]history.Op{otherProbe}); len(vs) > 0 {
+		t.Errorf("CheckAnalytics treated BoundaryExecuteTxProbe as a fold pair: %v", vs)
+	}
+	truncatedOps, err := history.Ops([]history.Event{{
+		Index: 0, Op: 0, Worker: 0,
+		Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Probe: opt.Some(history.FoldPairExecuteTxProbe()), ReadOnly: true, Steps: []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 1"}}}}},
+	}})
+	if err != nil {
+		t.Fatalf("history.Ops truncated FoldPair: %v", err)
+	}
+	if vs := CheckAnalytics(truncatedOps); len(vs) > 0 {
+		t.Errorf("CheckAnalytics reported %v on truncated invoke-only FoldPairExecuteTxProbe, want none", vs)
 	}
 }

@@ -782,7 +782,7 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 				sharedConflicts = append(sharedConflicts, sharedConflictSpan{life: op.Request.Life, invoked: op.Invoked, end: end})
 			}
 		}
-		if isQuery && qBody.BitmapMemProbe && op.Outcome == history.Fail && op.Reason == reasons.SizeLimitExceeded.Reason() && op.ErrorLimit == "statement_memory" {
+		if p, ok := qBody.Probe.Get(); isQuery && ok && p == history.BitmapMemQueryProbe() && op.Outcome == history.Fail && op.Reason == reasons.SizeLimitExceeded.Reason() && op.ErrorLimit == "statement_memory" {
 			for _, other := range ops {
 				if other.Request == nil || other.Worker == op.Worker || other.Request.Life != op.Request.Life || other.Outcome != history.OK {
 					continue

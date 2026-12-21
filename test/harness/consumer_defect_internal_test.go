@@ -182,9 +182,9 @@ func (d *consumerDrive) holdExpiry(on bool) error {
 // pass over the times of its Consumers. The drive gives no credit for a
 // redelivery and stops the clock, so no other delivery starts.
 func (d *consumerDrive) expired(ctx context.Context) error {
-	q := workload.TxOp{Method: history.MethodQuery, Steps: []history.Step{{SQL: "SELECT consumer_name FROM system.consumer_stats WHERE consumer_name = '" + workload.CwFanName + "' AND delivering_count > 0"}}}
+	q := workload.QueryStepOp("", history.Step{SQL: "SELECT consumer_name FROM system.consumer_stats WHERE consumer_name = '" + workload.CwFanName + "' AND delivering_count > 0"})
 	for range takeTries {
-		o, _, res, err := d.cw.client.sendOp(ctx, 0, 0, q, d.s.rec)
+		o, _, res, err := d.cw.client.sendOp(ctx, 0, 0, q, "", d.s.rec)
 		if err != nil {
 			return err
 		}
@@ -491,7 +491,7 @@ func TestRunFaultsReportsARedriveThatKeepsTheRedriveCount(t *testing.T) {
 		if err := d.settle(ctx, history.SettleTerm, got...); err != nil {
 			return err
 		}
-		return d.send(ctx, workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: d.p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + workload.CwFanName + ")"}})})
+		return d.send(ctx, workload.ExecuteTxOp(tn, d.p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + workload.CwFanName + ")"}})...))
 	}))
 }
 
@@ -686,8 +686,8 @@ func TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill(t *testing.T
 			return err
 		}
 		rng := rand.New(rand.NewPCG(1, 2))
-		insert := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: d.p.MarkedIn(tn, []history.Step{d.p.DLQInsertStep(rng, workload.CwFanName, 1)})}
-		redrive := workload.TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: d.p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + workload.CwFanName + ")"}})}
+		insert := workload.ExecuteTxOp(tn, d.p.MarkedIn(tn, []history.Step{d.p.DLQInsertStep(rng, workload.CwFanName, 1)})...)
+		redrive := workload.ExecuteTxOp(tn, d.p.MarkedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + workload.CwFanName + ")"}})...)
 		if err := d.send(ctx, d.events(tn, workload.CwJobType, 1, 8, ""), insert, redrive, workload.PauseStatsOp(workload.KindConsumer, workload.CwFanName)); err != nil {
 			return err
 		}

@@ -45,28 +45,32 @@ func (p *Planner) QueryOp(rng *rand.Rand) TxOp {
 	if rng.IntN(2) == 0 {
 		tn = p.Tenants[rng.IntN(len(p.Tenants))]
 	}
-	var op TxOp
+	var steps []history.Step
 	switch k := rng.IntN(100); {
 	case k < 25:
-		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{p.query(rng, tn, tn == "")}}
+		return QueryStepOp(tn, p.query(rng, tn, tn == ""))
 	case k < 40:
-		steps := []history.Step{p.query(rng, tn, false)}
+		steps = []history.Step{p.query(rng, tn, false)}
 		if rng.IntN(3) == 0 {
 			steps = append(steps, p.query(rng, tn, false))
 		}
 		if rng.IntN(4) > 0 {
 			steps = p.MarkedIn(tn, steps)
 		}
-		op = TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
 	case k < 65:
-		op = TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, append([]history.Step{p.query(rng, tn, false)}, p.Writes(rng, tn)...))}
+		steps = p.MarkedIn(tn, append([]history.Step{p.query(rng, tn, false)}, p.Writes(rng, tn)...))
 	default:
-		op = TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, p.queryWrites(rng, tn))}
+		steps = p.MarkedIn(tn, p.queryWrites(rng, tn))
 	}
 	if rng.IntN(100) < SameStatementsPercent {
-		op.Method, op.Rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
+		op := InteractiveTxOp(tn, steps...)
+		if tb, ok := op.Transaction(); ok {
+			tb.Mode = TxReadWrite(rng.IntN(rollbackOneIn) == 0)
+			op.Body = tb
+		}
+		return op
 	}
-	return op
+	return ExecuteTxOp(tn, steps...)
 }
 
 // queryGen writes the text of a statement and its parameters, in the order

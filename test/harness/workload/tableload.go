@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -337,28 +338,17 @@ func (p *Planner) RuleOp(rng *rand.Rand) TxOp {
 	if rng.IntN(2) == 0 {
 		tn = p.Tenants[rng.IntN(len(p.Tenants))]
 	}
-	var op TxOp
 	switch k := rng.IntN(100); {
 	case k < 3:
 		return autoIncrementsRead(rng, tn)
 	case k < 24:
-		return TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{p.ruleRead(rng, tn, tn == "")}}
+		return QueryStepOp(tn, p.ruleRead(rng, tn, tn == ""))
 	case tn != "" && k < 28:
 		// SH-1 negative probe: tenanted write to SHARED table or tenanted read of non-SHARED non-tenant table.
 		if rng.IntN(2) == 0 {
-			return TxOp{
-				Method: history.MethodExecuteTx,
-				Tenant: tn,
-				Probe:  true,
-				Steps:  []history.Step{{SQL: "UPDATE " + ShCfgTable + " SET v = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(99), p.Writer(), history.Int64Value(0)}}},
-			}
+			return ModeExecuteTxOp(tn, BatchBoundaryProbe(), history.Step{SQL: "UPDATE " + ShCfgTable + " SET v = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(99), p.Writer(), history.Int64Value(0)}})
 		}
-		return TxOp{
-			Method: history.MethodQuery,
-			Tenant: tn,
-			Probe:  true,
-			Steps:  []history.Step{{SQL: "SELECT id, c FROM " + NpTable + " WHERE id = $p1", Params: []history.Value{history.Int64Value(0)}}},
-		}
+		return QueryProbeOp(tn, history.Step{SQL: "SELECT id, c FROM " + NpTable + " WHERE id = $p1", Params: []history.Value{history.Int64Value(0)}}, history.BoundaryQueryProbe())
 	case tn != "" && k < 35:
 		// Interactive Transaction reading SHARED table on Shard 0 and writing tenanted table on Data Shard.
 		cfgK := history.Int64Value(int64(rng.IntN(shCfgHotKeys)))
@@ -369,17 +359,26 @@ func (p *Planner) RuleOp(rng *rand.Rand) TxOp {
 			Params: []history.Value{outK, cfgK, history.Int64Value(0), w},
 		}})
 		return TxOp{
-			Method: history.MethodTransaction,
 			Tenant: tn,
-			Steps:  []history.Step{{SQL: "SELECT k, v, tag FROM " + ShCfgTable + " WHERE k = $p1", Params: []history.Value{cfgK}}},
-			Decide: func(res []history.StepResult) ([]history.Step, bool) {
-				seenV := history.Int64Value(0)
-				if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
-					seenV = history.Int64Value(*res[0].Rows[0][1].Int64)
-				}
-				steps := slices.Clone(rest)
-				steps[0].Params = []history.Value{outK, cfgK, seenV, w}
-				return steps, false
+			Body: TransactionBody{
+				Mode:  TxCommit(),
+				Steps: []history.Step{{SQL: "SELECT k, v, tag FROM " + ShCfgTable + " WHERE k = $p1", Params: []history.Value{cfgK}}},
+				Continuation: opt.Some(TxContinuation{
+					Decide: func(res []history.StepResult) ([]history.Step, bool) {
+						seenV := history.Int64Value(0)
+						if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
+							seenV = history.Int64Value(*res[0].Rows[0][1].Int64)
+						}
+						steps := slices.Clone(rest)
+						steps[0].Params = []history.Value{outK, cfgK, seenV, w}
+						return steps, false
+					},
+					Between: opt.None[TxBetween](),
+				}),
+				Idempotency: opt.None[TxIdempotency](),
+				Commit:      opt.None[TxCommitSteps](),
+				Cut:         opt.None[TxStreamCut](),
+				Sched:       opt.None[SchedFill](),
 			},
 		}
 	case k < 42:
@@ -390,7 +389,7 @@ func (p *Planner) RuleOp(rng *rand.Rand) TxOp {
 		if rng.IntN(3) > 0 {
 			steps = p.MarkedIn(tn, steps)
 		}
-		op = TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}
+		return sameStatementsMode(rng, tn, steps)
 	case k < 48:
 		return p.skipOp(rng, tn)
 	default:
@@ -400,12 +399,8 @@ func (p *Planner) RuleOp(rng *rand.Rand) TxOp {
 			ws, n := p.ruleWrite(rng, tn, row)
 			steps, row = append(steps, ws...), row+n
 		}
-		op = TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)}
+		return sameStatementsMode(rng, tn, p.MarkedIn(tn, steps))
 	}
-	if rng.IntN(100) < SameStatementsPercent {
-		op.Method, op.Rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
-	}
-	return op
 }
 
 // setAutoIncrement returns a SET AUTO_INCREMENT of the key of apTable for
@@ -429,14 +424,14 @@ func (p *Planner) setAutoIncrement(rng *rand.Rand) history.Step {
 // system.auto_increments with the tenant tn, or without one for "": in a
 // Query, in a read_only batch, or, without a tenant, after CROSS TENANT.
 func autoIncrementsRead(rng *rand.Rand, tn string) TxOp {
-	op := TxOp{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: AutoIncrementsSQL}}}
+	sql := AutoIncrementsSQL
 	switch {
 	case tn != "" && rng.IntN(2) == 0:
-		op.Method, op.ReadOnly = history.MethodExecuteTx, true
+		return ReadOnlyExecuteTxOp(tn, history.Step{SQL: sql})
 	case tn == "" && rng.IntN(3) > 0:
-		op.Steps[0].SQL = "CROSS TENANT " + op.Steps[0].SQL
+		sql = "CROSS TENANT " + sql
 	}
-	return op
+	return QueryStepOp(tn, history.Step{SQL: sql})
 }
 
 // newKey returns the key of the row number row of the next batch at the
@@ -953,7 +948,7 @@ func ruleFinalReads() []TxOp {
 		if slices.Contains(RuleTenantTables, name) {
 			step.SQL = "CROSS TENANT " + step.SQL
 		}
-		ops = append(ops, TxOp{Method: history.MethodQuery, Steps: []history.Step{step}})
+		ops = append(ops, QueryStepOp("", step))
 	}
 	return ops
 }
@@ -975,21 +970,43 @@ func (p *Planner) skipOp(rng *rand.Rand, tn string) TxOp {
 		steps = []history.Step{p.npSkip(rng)}
 	}
 	if tn == "" && rng.IntN(4) == 0 {
-		return TxOp{Method: history.MethodExecuteTx, Steps: steps, DryRun: true}
+		return DryRunExecuteTxOp("", steps...)
 	}
-	op := TxOp{Method: history.MethodExecuteTx, Tenant: tn, Steps: p.MarkedIn(tn, steps)}
+	marked := p.MarkedIn(tn, steps)
 	if rng.IntN(100) < SameStatementsPercent {
 		rollback := rng.IntN(rollbackOneIn) == 0
 		switch {
-		case HasStepParams(op.Steps) && rollback:
+		case HasStepParams(marked) && rollback:
 			// TransactionRequest.execute rejects step_params, so keep this op as ExecuteTx.
-		case HasStepParams(op.Steps):
-			op.Method, op.CommitSteps, op.CommitOnly = history.MethodTransaction, len(op.Steps), true
+		case HasStepParams(marked):
+			return TxOp{
+				Tenant: tn,
+				Body: TransactionBody{
+					Mode:         TxCommit(),
+					Steps:        marked,
+					Continuation: opt.None[TxContinuation](),
+					Idempotency:  opt.None[TxIdempotency](),
+					Commit:       opt.Some(TxCommitSteps{Count: len(marked), Only: true}),
+					Cut:          opt.None[TxStreamCut](),
+					Sched:        opt.None[SchedFill](),
+				},
+			}
 		default:
-			op.Method, op.Rollback = history.MethodTransaction, rollback
+			return TxOp{
+				Tenant: tn,
+				Body: TransactionBody{
+					Mode:         TxReadWrite(rollback),
+					Steps:        marked,
+					Continuation: opt.None[TxContinuation](),
+					Idempotency:  opt.None[TxIdempotency](),
+					Commit:       opt.None[TxCommitSteps](),
+					Cut:          opt.None[TxStreamCut](),
+					Sched:        opt.None[SchedFill](),
+				},
+			}
 		}
 	}
-	return op
+	return ExecuteTxOp(tn, marked...)
 }
 
 // npSkip returns an INSERT into npTable with ON ROW ERROR SKIP of two to four

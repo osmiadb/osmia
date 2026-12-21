@@ -1119,12 +1119,6 @@ func RefTypeName(ref string) string {
 // of the scope of the request.
 const AutoIncrementsSQL = "SELECT table_name, column_name, tenant_type, tenant, last_value FROM system.auto_increments WHERE table_name = '" + ApTable + "'"
 
-// FoldPairTag begins each statement of a pair of reads that the load of
-// the analytic queries sends in one batch: the condition over the path of
-// the links into an_plan, and the same condition with the value from a
-// subquery.
-const FoldPairTag = "/* fold pair */ "
-
 // ExtendProbeRecord returns the record of the step step of the probes of
 // the limits, an Extend of a scheduled event, which settlementOutcome gives
 // the outcome o and the reason reason. An Extend that the server answers

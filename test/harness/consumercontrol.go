@@ -151,8 +151,8 @@ func (pc *pauseController) cycle(ctx context.Context, t pauseTarget) error {
 	}
 	ops := []workload.TxOp{workload.PauseStatsOp(t.kind, t.name), pc.p.EventsOf(t.tenant, t.stream, workload.CwJobType, 1+pc.rng.IntN(pauseEvents), 8, "")}
 	if t.dlq {
-		insert := workload.TxOp{Method: history.MethodExecuteTx, Tenant: t.tenant, Steps: pc.p.MarkedIn(t.tenant, []history.Step{pc.p.DLQInsertStep(pc.rng, t.name, 1)})}
-		redrive := workload.TxOp{Method: history.MethodExecuteTx, Tenant: t.tenant, Steps: pc.p.MarkedIn(t.tenant, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + t.name + ") WHERE type = '" + workload.CwJobType + "'"}})}
+		insert := workload.ExecuteTxOp(t.tenant, pc.p.MarkedIn(t.tenant, []history.Step{pc.p.DLQInsertStep(pc.rng, t.name, 1)})...)
+		redrive := workload.ExecuteTxOp(t.tenant, pc.p.MarkedIn(t.tenant, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + t.name + ") WHERE type = '" + workload.CwJobType + "'"}})...)
 		ops = append(ops, insert, redrive)
 	}
 	if err := pc.send(ctx, ops...); err != nil {
@@ -176,7 +176,7 @@ func (pc *pauseController) cycle(ctx context.Context, t pauseTarget) error {
 // send sends ops one after the other.
 func (pc *pauseController) send(ctx context.Context, ops ...workload.TxOp) error {
 	for _, op := range ops {
-		if _, _, _, err := pc.client.sendOp(ctx, pc.life, pc.w, op, pc.rec); err != nil {
+		if _, _, _, err := pc.client.sendOp(ctx, pc.life, pc.w, op, "", pc.rec); err != nil {
 			return err
 		}
 	}

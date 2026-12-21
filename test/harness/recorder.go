@@ -143,13 +143,6 @@ func optInt64(n int64) opt.Val[int64] {
 	return opt.Some(n)
 }
 
-func optInt(n int) opt.Val[int] {
-	if n == 0 {
-		return opt.None[int]()
-	}
-	return opt.Some(n)
-}
-
 func optResponse(res *history.Response) opt.Val[history.Response] {
 	if res == nil {
 		return opt.None[history.Response]()

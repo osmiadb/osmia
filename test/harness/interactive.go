@@ -35,10 +35,110 @@ func cutLanded(h []history.Event, kind int) bool {
 // workers when no cut of the kind kind landed: it inserts its marker, and
 // cuts its connection before the result of the insert, or after CommitTx.
 func cutFiller(i, kind int) workload.TxOp {
-	op := workload.FillerOp(i)
-	op.Method = history.MethodTransaction
-	op.Cut = &workload.TxCut{AfterCommit: kind == workload.CutAfterCommit, Step: 1}
+	op := workload.InteractiveTxOp("", workload.FillerOp(i).Steps()...)
+	body, _ := op.Transaction()
+	if kind == workload.CutAfterCommit {
+		body.Cut = opt.Some(workload.NewCutAfterCommit(0))
+	} else {
+		body.Cut = opt.Some(workload.NewCutAtStep(1, false))
+	}
+	op.Body = body
 	return op
+}
+
+type txRunSpec struct {
+	tenant            string
+	fenceToken        string
+	minCatalogVersion string
+	body              txRunBody
+}
+
+type txRunBody interface {
+	accept(txRunBodyVisitor)
+}
+
+//exhaustruct:enforce
+type txDirectRun struct {
+	mode        workload.TransactionMode
+	steps       []history.Step
+	decide      func([]history.StepResult) ([]history.Step, bool)
+	idempotency opt.Val[workload.TxIdempotency]
+	commit      opt.Val[workload.TxCommitSteps]
+	cut         opt.Val[workload.TxStreamCut]
+}
+
+//exhaustruct:enforce
+type txPageWalkRun struct {
+	walk workload.TransactionPageWalkBody
+}
+
+//exhaustruct:enforce
+type txRunBodyCases[R any] struct {
+	direct   func(txDirectRun) R
+	pageWalk func(txPageWalkRun) R
+}
+
+type txRunBodyVisitor interface {
+	direct(txDirectRun)
+	pageWalk(txPageWalkRun)
+}
+
+type txRunBodyMatcher[R any] struct {
+	cases txRunBodyCases[R]
+	out   R
+}
+
+func (m *txRunBodyMatcher[R]) direct(d txDirectRun)     { m.out = m.cases.direct(d) }
+func (m *txRunBodyMatcher[R]) pageWalk(w txPageWalkRun) { m.out = m.cases.pageWalk(w) }
+
+func (d txDirectRun) accept(v txRunBodyVisitor)   { v.direct(d) }
+func (w txPageWalkRun) accept(v txRunBodyVisitor) { v.pageWalk(w) }
+
+func (p txRunSpec) match[R any](c txRunBodyCases[R]) R {
+	m := &txRunBodyMatcher[R]{cases: c}
+	p.body.accept(m)
+	return m.out
+}
+
+type txWalkState struct {
+	base     history.Step
+	phase    int // 0=forward, 1=backward, 2=done
+	fwdPages int
+	bwdPages int
+	maxPages int
+	backward bool
+	yield    bool
+	trailing []history.Step
+	lastPrev string
+}
+
+func txDirectRunOf(p workload.TxOp, minCatalogVersion string, body workload.TransactionBody) txRunSpec {
+	var decide func([]history.StepResult) ([]history.Step, bool)
+	if cont, ok := body.Continuation.Get(); ok {
+		decide = cont.Decide
+	}
+	return txRunSpec{
+		tenant:            p.Tenant,
+		fenceToken:        p.FenceToken,
+		minCatalogVersion: minCatalogVersion,
+		body: txDirectRun{
+			mode:        body.Mode,
+			steps:       body.Steps,
+			decide:      decide,
+			idempotency: body.Idempotency,
+			commit:      body.Commit,
+			cut:         body.Cut,
+		},
+	}
+}
+
+func txPageWalkRunOf(p workload.TxOp, minCatalogVersion string, body workload.TransactionPageWalkBody) txRunSpec {
+	return txRunSpec{
+		tenant:            p.Tenant,
+		fenceToken:        p.FenceToken,
+		minCatalogVersion: minCatalogVersion,
+		body:              txPageWalkRun{walk: body},
+	}
 }
 
 // errClientCut is why a Transaction whose client cut its connection ended.
@@ -70,10 +170,77 @@ type txRun struct {
 // returns an error only when sent fails, when the client cannot cut its
 // connection, or when the server answers out of the order of Transaction: a
 // defect in the harness or in the server.
-func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(history.Step, bool) error, between func() error) (run txRun, err error) {
-	if p.MinCatalogVersion != "" {
+func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(history.Step, bool) error, between func() error) (run txRun, err error) {
+	if p.body == nil {
+		return run, errors.New("transaction run has no body")
+	}
+	type txSetup struct {
+		readOnly    bool
+		rollback    bool
+		steps       []history.Step
+		decide      func([]history.StepResult) ([]history.Step, bool)
+		idempotency opt.Val[workload.TxIdempotency]
+		commit      opt.Val[workload.TxCommitSteps]
+		cut         opt.Val[workload.TxStreamCut]
+		walk        opt.Val[txWalkState]
+		err         error
+	}
+	setup := p.match(txRunBodyCases[txSetup]{
+		direct: func(d txDirectRun) txSetup {
+			if !d.mode.IsValid() {
+				return txSetup{err: errors.New("transaction has an uninitialized mode")}
+			}
+			return txSetup{
+				readOnly:    d.mode.IsReadOnly(),
+				rollback:    d.mode.IsRollback(),
+				steps:       slices.Clone(d.steps),
+				decide:      d.decide,
+				idempotency: d.idempotency,
+				commit:      d.commit,
+				cut:         d.cut,
+				walk:        opt.None[txWalkState](),
+			}
+		},
+		pageWalk: func(w txPageWalkRun) txSetup {
+			type finishInfo struct {
+				readOnly bool
+				trailing []history.Step
+			}
+			fin := w.walk.Finish.Match(workload.PageWalkFinishCases[finishInfo]{
+				ReadOnly:  func() finishInfo { return finishInfo{readOnly: true, trailing: nil} },
+				ReadWrite: func(ts []history.Step) finishInfo { return finishInfo{readOnly: false, trailing: ts} },
+			})
+			step := w.walk.Step
+			if step.PageDir == "" {
+				step.PageDir = history.PageForward
+			}
+			maxPages := w.walk.MaxPages
+			if maxPages <= 0 {
+				maxPages = 8
+			}
+			return txSetup{
+				readOnly:    fin.readOnly,
+				rollback:    w.walk.Rollback,
+				steps:       []history.Step{step},
+				idempotency: opt.None[workload.TxIdempotency](),
+				commit:      opt.None[workload.TxCommitSteps](),
+				cut:         w.walk.Cut,
+				walk: opt.Some(txWalkState{
+					base:     step,
+					maxPages: maxPages,
+					backward: w.walk.Backward,
+					yield:    w.walk.Yield,
+					trailing: fin.trailing,
+				}),
+			}
+		},
+	})
+	if setup.err != nil {
+		return run, setup.err
+	}
+	if p.minCatalogVersion != "" {
 		cctx, info := connect.NewClientContext(ctx)
-		info.RequestHeader().Set("x-osmia-min-catalog-version", p.MinCatalogVersion)
+		info.RequestHeader().Set("x-osmia-min-catalog-version", p.minCatalogVersion)
 		ctx = cctx
 	}
 	stream, err := c.db.Transaction(ctx)
@@ -94,13 +261,18 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 		}
 	}()
 	t := txStream{stream: stream}
-	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(p.Tenant), FenceToken: p.FenceToken, IdempotencyKey: p.Key, IdempotencyTtl: protoTTL(p.TTLSeconds), ReadOnly: p.ReadOnly, IdempotencyFingerprint: []byte(p.Fingerprint)}
+	var key, fingerprint string
+	var ttl int64
+	if id, ok := setup.idempotency.Get(); ok {
+		key, ttl, fingerprint = id.Key, id.TTLSeconds, id.Fingerprint
+	}
+	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(p.tenant), FenceToken: p.fenceToken, IdempotencyKey: key, IdempotencyTtl: protoTTL(ttl), ReadOnly: setup.readOnly, IdempotencyFingerprint: []byte(fingerprint)}
 	res, end, err := t.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: begin}})
 	switch {
 	case err != nil:
 		run.err = err
 		return run, nil
-	case !end && p.Key != "" && res.GetCommitted().GetReplayed():
+	case !end && key != "" && res.GetCommitted().GetReplayed():
 		// The key has a valid record: the stream ends after committed,
 		// which holds the results of the statements of CommitTx.steps of
 		// the send that committed.
@@ -121,26 +293,13 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 	case end || res.GetBegun() == nil:
 		return run, outOfOrder("BeginTx", "begun", res)
 	}
-	steps, rollback, decided := slices.Clone(p.Steps), p.Rollback, p.Decide == nil
-	pw := p.PageWalk
-	var (
-		pwBase     history.Step
-		pwPhase    int // 0=forward, 1=backward, 2=done
-		pwFwdPages int
-		pwBwdPages int
-		pwMaxPages int
-		pwLastPrev string
-	)
-	if pw != nil && len(steps) > 0 {
-		pwBase = steps[0]
-		if steps[0].PageDir == "" {
-			steps[0].PageDir = history.PageForward
-		}
-		pwMaxPages = pw.MaxPages
-		if pwMaxPages <= 0 {
-			pwMaxPages = 8
-		}
+	steps, rollback, decided := setup.steps, setup.rollback, setup.decide == nil
+	pw, hasWalk := setup.walk.Get()
+	commitSteps := 0
+	if cs, ok := setup.commit.Get(); ok {
+		commitSteps = cs.Count
 	}
+	cut, hasCut := setup.cut.Get()
 	// commitAt is the index of the first statement that goes in
 	// CommitTx.steps, or -1 when none does.
 	commitAt, placed := -1, false
@@ -151,16 +310,19 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 					return run, err
 				}
 			}
-			more, rb := p.Decide(run.results)
+			more, rb := setup.decide(run.results)
 			steps, rollback, decided = append(steps, more...), rollback || rb, true
 		}
 		if !placed && decided {
 			placed = true
 			// A cut in a statement before CommitTx.steps leaves out
 			// CommitTx, and a cut after CommitTx keeps its statements.
-			if p.CommitSteps > 0 && !rollback && pw == nil {
-				commitAt = max(i, len(steps)-p.CommitSteps)
-				if p.Cut != nil && !p.Cut.AfterCommit && p.Cut.Step > commitAt {
+			if commitSteps > 0 && !rollback && !hasWalk {
+				commitAt = max(i, len(steps)-commitSteps)
+				if hasCut && cut.Match(workload.TxStreamCutCases[bool]{
+					AfterCommit: func(workload.AfterCommitCut) bool { return false },
+					AtStep:      func(sc workload.AtStepCut) bool { return sc.Step > commitAt },
+				}) {
 					commitAt = -1
 				}
 			}
@@ -174,7 +336,7 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 		if len(steps[i].StepParams) > 0 {
 			return run, fmt.Errorf("statement %d of a Transaction cannot send step_params via TransactionRequest.execute", i)
 		}
-		if pw != nil && i > 0 && pwPhase < 2 && pw.Yield {
+		if hasWalk && i > 0 && pw.phase < 2 && pw.yield {
 			runtime.Gosched()
 		}
 		if sent != nil {
@@ -182,7 +344,19 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 				return run, err
 			}
 		}
-		at := p.Cut != nil && !p.Cut.AfterCommit && p.Cut.Step == i+1
+		stepCut := opt.None[workload.AtStepCut]()
+		if hasCut {
+			stepCut = cut.Match(workload.TxStreamCutCases[opt.Val[workload.AtStepCut]]{
+				AfterCommit: func(workload.AfterCommitCut) opt.Val[workload.AtStepCut] { return opt.None[workload.AtStepCut]() },
+				AtStep: func(sc workload.AtStepCut) opt.Val[workload.AtStepCut] {
+					if sc.Step == i+1 {
+						return opt.Some(sc)
+					}
+					return opt.None[workload.AtStepCut]()
+				},
+			})
+		}
+		sc, at := stepCut.Get()
 		step, err := protoStep(steps[i])
 		if err != nil {
 			return run, err
@@ -191,7 +365,7 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 			run.err = err
 			return run, nil
 		}
-		if at && !p.Cut.Answered {
+		if at && !sc.Answered {
 			return c.cutRun(run)
 		}
 		res, end, err := t.answer()
@@ -211,36 +385,36 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 		if at {
 			return c.cutRun(run)
 		}
-		if pw != nil && pwPhase < 2 {
-			switch pwPhase {
+		if hasWalk && pw.phase < 2 {
+			switch pw.phase {
 			case 0:
-				pwFwdPages++
-				pwLastPrev = sr.PrevPageToken
-				if sr.NextPageToken != "" && pwFwdPages < pwMaxPages {
-					next := pwBase
+				pw.fwdPages++
+				pw.lastPrev = sr.PrevPageToken
+				if sr.NextPageToken != "" && pw.fwdPages < pw.maxPages {
+					next := pw.base
 					next.PageToken = sr.NextPageToken
 					next.PageDir = history.PageForward
 					steps = append(steps, next)
-				} else if pw.Backward && pwLastPrev != "" {
-					pwPhase = 1
-					next := pwBase
-					next.PageToken = pwLastPrev
+				} else if pw.backward && pw.lastPrev != "" {
+					pw.phase = 1
+					next := pw.base
+					next.PageToken = pw.lastPrev
 					next.PageDir = history.PageBackward
 					steps = append(steps, next)
 				} else {
-					pwPhase = 2
-					steps = append(steps, pw.Trailing...)
+					pw.phase = 2
+					steps = append(steps, pw.trailing...)
 				}
 			case 1:
-				pwBwdPages++
-				if sr.PrevPageToken != "" && pwBwdPages < pwMaxPages {
-					next := pwBase
+				pw.bwdPages++
+				if sr.PrevPageToken != "" && pw.bwdPages < pw.maxPages {
+					next := pw.base
 					next.PageToken = sr.PrevPageToken
 					next.PageDir = history.PageBackward
 					steps = append(steps, next)
 				} else {
-					pwPhase = 2
-					steps = append(steps, pw.Trailing...)
+					pw.phase = 2
+					steps = append(steps, pw.trailing...)
 				}
 			}
 		}
@@ -280,9 +454,14 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 		run.err = err
 		return run, nil
 	}
-	if p.Cut != nil && p.Cut.AfterCommit {
-		<-clock.NewTimer(clock.Real{}, p.Cut.Delay).C()
-		return c.cutRun(run)
+	if hasCut {
+		if after, ok := cut.Match(workload.TxStreamCutCases[opt.Val[workload.AfterCommitCut]]{
+			AfterCommit: func(ac workload.AfterCommitCut) opt.Val[workload.AfterCommitCut] { return opt.Some(ac) },
+			AtStep:      func(workload.AtStepCut) opt.Val[workload.AfterCommitCut] { return opt.None[workload.AfterCommitCut]() },
+		}).Get(); ok {
+			<-clock.NewTimer(clock.Real{}, after.Delay).C()
+			return c.cutRun(run)
+		}
 	}
 	res, end, err = t.answer()
 	switch {
@@ -363,7 +542,7 @@ func outOfOrder(sent, want string, res *osmiav1.TransactionResponse) error {
 // sendTransaction runs the Transaction p as the operation op of worker w,
 // records each statement in rec before it sends it, and returns the end of
 // the operation.
-func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p workload.TxOp, rec *recorder, between func() error) (history.EndRequestEvent, error) {
+func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txRunSpec, rec *recorder, between func() error) (history.EndRequestEvent, error) {
 	run, err := c.transact(ctx, p, func(s history.Step, commitStep bool) error {
 		if err := rec.step(op, w, s, commitStep); err != nil {
 			return fmt.Errorf("record a statement of a Transaction: %w", err)
@@ -373,8 +552,15 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p workloa
 	if err != nil {
 		return history.EndRequestEvent{}, err
 	}
-	tenantPaged := p.Tenant != "" && (p.PageWalk != nil || workload.HasPagedStep(p.Steps))
-	o, code, info, err := transactionOutcome(run, tenantPaged, p.StepRefusal)
+	tenantPaged := p.match(txRunBodyCases[bool]{
+		direct:   func(d txDirectRun) bool { return p.tenant != "" && workload.HasPagedStep(d.steps) },
+		pageWalk: func(txPageWalkRun) bool { return p.tenant != "" },
+	})
+	stepRefusal := p.match(txRunBodyCases[bool]{
+		direct:   func(d txDirectRun) bool { return d.mode.IsValid() && d.mode.IsStepRefusal() },
+		pageWalk: func(txPageWalkRun) bool { return false },
+	})
+	o, code, info, err := transactionOutcome(run, tenantPaged, stepRefusal)
 	if err != nil {
 		return history.EndRequestEvent{}, err
 	}

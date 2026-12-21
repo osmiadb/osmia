@@ -10,9 +10,14 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -56,12 +61,18 @@ func TestProjectValueMovesFieldsByTheirIDs(t *testing.T) {
 // catalogs a transaction can have bound its statements against: the state
 // before each rename after the start of the transaction, from the latest.
 func TestRenameSnapshotsFollowTheRenamesAfterTheStart(t *testing.T) {
-	c := &TxChecker{
-		ops:       []history.Op{{ID: 0, Outcome: history.OK, Invoked: 0, Ended: 1}, {ID: 1, Invoked: 2, Ended: 9}},
-		committed: map[int][]logentry.LSN{0: {3}},
-		model:     &txModel{renames: []sqlmodel.Rename{{LSN: 2, From: "x", To: "y"}, {LSN: 5, From: "a", To: "b"}, {LSN: 5, From: "c", To: "e"}, {LSN: 6, From: "b", To: "a"}, {LSN: 7, From: "c", To: "d"}}},
+	m := txmodel.NewModel()
+	if err := m.Apply(1, txmodel.NewEntryChanges(), []sqlmodel.Rename{{LSN: 2, From: "x", To: "y"}, {LSN: 5, From: "a", To: "b"}, {LSN: 5, From: "c", To: "e"}, {LSN: 6, From: "b", To: "a"}, {LSN: 7, From: "c", To: "d"}}); err != nil {
+		t.Fatal(err)
 	}
-	if got, want := c.renameSnapshots(1, 8), []logentry.LSN{6, 5, 4}; !slices.Equal(got, want) {
+	idem := idempotency.NewTracker(2)
+	idem.RecordMarkerCommit(nil, 3, 0)
+	c := &TxChecker{
+		ops:   []history.Op{{ID: 0, Outcome: history.OK, Invoked: 0, Ended: 1}, {ID: 1, Invoked: 2, Ended: 9}},
+		idem:  idem,
+		model: m,
+	}
+	if got, want := tablecheck.RenameSnapshots(c.historyIndex(), c.modelView(), 1, 8), []logentry.LSN{6, 5, 4}; !slices.Equal(got, want) {
 		t.Fatalf("renameSnapshots = %v, want %v", got, want)
 	}
 }
@@ -84,25 +95,24 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 	}
 	after := before.Clone()
 	after.Columns[1].Name = "d"
-	m := newTxModel()
-	m.versions["b"] = []*tableVersion{{lsn: 1, table: before}, {lsn: 5}}
-	m.versions["a"] = []*tableVersion{{lsn: 5, table: after}}
-	m.names, m.tables = map[string]catalog.ObjectID{"a": 10}, map[catalog.ObjectID]*catalog.Table{10: after}
-	if err := m.buildCatalog(); err != nil {
-		t.Fatal(err)
-	}
-	c := &TxChecker{ops: []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{
+	m := txmodel.NewModel()
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+		"b": {{LSN: 1, Table: before, Rows: nil}, {LSN: 5, Table: nil, Rows: nil}},
+		"a": {{LSN: 5, Table: after, Rows: nil}},
+	})
+	ops := []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{
 		{SQL: "UPDATE b SET c = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
 		{SQL: "SELECT c FROM b WHERE k = 2"},
-	}}}}}, model: m, streams: streamcheck.NewChecker()}
-	steps, stmts, ok, err := c.renamedSteps(0, 4)
+	}}}}}
+	c := &TxChecker{ops: ops, model: m, ddl: ddlcheck.NewChecker(), idem: idempotency.NewTracker(1), probes: probecheck.NewChecker(1), streams: streamcheck.NewChecker()}
+	steps, stmts, ok, err := tablecheck.RenamedSteps(c.historyIndex(), c.modelView(), eventSchemaView{c: c}, 0, 4)
 	if err != nil || !ok {
 		t.Fatalf("renamedSteps = %v, %v", ok, err)
 	}
 	if len(stmts) != 2 || !strings.Contains(steps[0].SQL, `UPDATE "a" SET "d" = 1`) || !strings.Contains(steps[1].SQL, `"d" AS "c"`) || !strings.Contains(steps[1].SQL, `FROM "a"`) {
 		t.Fatalf("renamedSteps = %q, want the names of the state and the name c of the result", []string{steps[0].SQL, steps[1].SQL})
 	}
-	if _, _, ok, err := c.renamedSteps(0, 6); err != nil || ok {
+	if _, _, ok, err := tablecheck.RenamedSteps(c.historyIndex(), c.modelView(), eventSchemaView{c: c}, 0, 6); err != nil || ok {
 		t.Fatalf("renamedSteps at the state after the renames = %v, %v, want no binding", ok, err)
 	}
 }
@@ -121,17 +131,12 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 	}
 	after := before.Clone()
 	after.Columns[1].Name = "d"
-	m := newTxModel()
-	m.versions["b"] = []*tableVersion{{lsn: 1, table: before}, {lsn: 5}}
-	m.versions["a"] = []*tableVersion{{lsn: 5, table: after}}
-	m.names, m.tables = map[string]catalog.ObjectID{"a": 10}, map[catalog.ObjectID]*catalog.Table{10: after}
-	m.putRow(10, history.RowText([]history.Value{history.Int64Value(2)}), storedRow{
-		key:    history.RowText([]history.Value{history.Int64Value(2)}),
-		values: []history.Value{history.Int64Value(2), history.Int64Value(10)},
+	m := txmodel.NewModel()
+	row := []history.Value{history.Int64Value(2), history.Int64Value(10)}
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+		"b": {{LSN: 1, Table: before, Rows: [][]history.Value{row}}, {LSN: 5, Table: nil, Rows: nil}},
+		"a": {{LSN: 5, Table: after, Rows: [][]history.Value{row}}},
 	})
-	if err := m.buildCatalog(); err != nil {
-		t.Fatal(err)
-	}
 	om := history.OmittedValue()
 	reqSteps := []history.Step{
 		{SQL: "SELECT 2 AS k, 'desc' AS dir"},
@@ -151,24 +156,23 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 			StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "k")},
 		},
 	}
-	preParsed := make([]*syntax.Parsed, len(reqSteps))
-	for j, st := range reqSteps {
-		p, perr := syntax.Parse(st.SQL)
-		if perr != nil {
-			t.Fatalf("parse step %d: %v", j, perr)
-		}
-		preParsed[j] = p
-	}
+	ops := []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: reqSteps}}}}
 	c := &TxChecker{
-		ops:       []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: reqSteps}}}},
-		parsed:    [][]*syntax.Parsed{preParsed},
+		ops:       ops,
 		model:     m,
+		ddl:       ddlcheck.NewChecker(),
+		idem:      idempotency.NewTracker(1),
+		probes:    probecheck.NewChecker(1),
+		tables:    tablecheck.NewTracker(),
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
 		fences:    fencecheck.NewChecker(),
 		schedules: schedulecheck.NewChecker(),
 	}
-	steps, stmts, ok, err := c.renamedSteps(0, 4)
+	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
+		t.Fatalf("ReadRequests: %v", err)
+	}
+	steps, stmts, ok, err := tablecheck.RenamedSteps(c.historyIndex(), c.modelView(), eventSchemaView{c: c}, 0, 4)
 	if err != nil || !ok {
 		t.Fatalf("renamedSteps = (%v, %v), want (true, nil)", ok, err)
 	}
@@ -178,7 +182,7 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 	if !strings.Contains(steps[2].SQL, `FROM "a"`) {
 		t.Fatalf("renamed projected-param SQL = %q, want table \"a\"", steps[2].SQL)
 	}
-	out, err := c.checkEntryAs(6, 0, &entryChanges{}, stmts, steps, 0)
+	out, err := c.checkEntryAs(6, 0, txmodel.NewEntryChanges(), stmts, steps, 0)
 	if err != nil {
 		t.Fatalf("checkEntryAs: %v", err)
 	}
@@ -194,19 +198,23 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 // Shard does not stop it, as the order of the LSNs can put an entry of
 // another shard that came before it after it, and a commit on Meta does.
 func TestUpperStopsAtACommitThatAnOperationCannotRead(t *testing.T) {
-	c := &TxChecker{
-		ops:       []history.Op{{ID: 0, Outcome: history.Fail, Invoked: 0, Ended: 3}, {ID: 1, Outcome: history.OK, Invoked: 4, Ended: 5}, {ID: 2, Outcome: history.OK, Invoked: 6, Ended: 7}},
-		idem:      checkcore.IdempotencyIndex{Group: []int{-1, -1, -1}},
-		committed: map[int][]logentry.LSN{1: {12}, 2: {14}},
-		commitOp:  map[logentry.LSN]int{12: 1, 14: 2},
-		lsns:      []logentry.LSN{10, 11, 12, 13, 14, 15},
+	idem := idempotency.NewTracker(3)
+	idem.Index().Group = []int{-1, -1, -1}
+	for _, lsn := range []logentry.LSN{10, 11, 12, 13, 14, 15} {
+		idem.RecordCommit(lsn, opt.None[time.Time]())
 	}
-	if got := c.upper(0); got != 11 {
+	idem.RecordMarkerCommit(nil, 12, 1)
+	idem.RecordMarkerCommit(nil, 14, 2)
+	c := &TxChecker{
+		ops:  []history.Op{{ID: 0, Outcome: history.Fail, Invoked: 0, Ended: 3}, {ID: 1, Outcome: history.OK, Invoked: 4, Ended: 5}, {ID: 2, Outcome: history.OK, Invoked: 6, Ended: 7}},
+		idem: idem,
+	}
+	if got := c.historyIndex().Upper(c.idem.Index(), 0); got != 11 {
 		t.Errorf("upper = %d in a run on one shard, want 11, before the commit of operation 1", got)
 	}
 	c.multiShard = true
 	c.shardOf = map[logentry.LSN]ids.ShardID{10: ids.ShardID(string(shardmap.GlobalID)), 11: ids.ShardID(string(shardmap.GlobalID)), 12: ids.ShardID(string(shardmap.GlobalID)), 13: ids.ShardID(string(shardmap.GlobalID)), 14: ids.ShardID(string(shardmap.MetaID)), 15: ids.ShardID(string(shardmap.GlobalID))}
-	if got := c.upper(0); got != 13 {
+	if got := c.historyIndex().Upper(c.idem.Index(), 0); got != 13 {
 		t.Errorf("upper = %d in a run on more than one shard, want 13, before the commit of operation 2 on Meta", got)
 	}
 }
@@ -295,28 +303,39 @@ const evTestID catalog.ObjectID = 50
 
 // eventsBatch returns a batch on a model whose state has the definition d of
 // the object of the changes name from the LSN 1 on, and the table alt_lnk.
-func eventsBatch(t *testing.T, name string, d sqlmodel.EventDef) *batchRun {
+func eventsBatch(t *testing.T, name string, d sqlmodel.EventDef) *txmodel.BatchRun {
 	t.Helper()
-	m := newTxModel()
+	m := txmodel.NewModel()
 	lnk := catalog.NewTable(altEvLinkID)
 	lnk.Columns = []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "w", Type: types.Of(types.String)}}
 	lnk.MaxColumnID, lnk.PrimaryKey = 2, catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
-	m.tables[altEvLinkID], m.names["alt_lnk"] = lnk, altEvLinkID
-	if err := m.buildCatalog(); err != nil {
-		t.Fatal(err)
-	}
-	m.events.hist.Seed(name, 1, d)
-	return newBatchRun(m, &entryChanges{streamNames: map[string]catalog.ObjectID{}}, "")
+	applyTableFixture(t, m, 1, "alt_lnk", lnk)
+	evHist := sqlmodel.NewEventHistory()
+	evHist.Seed(name, 1, d)
+	return txmodel.NewBatchRun(txmodel.BatchRunConfig{
+		Model:        m,
+		Changes:      txmodel.NewEntryChanges(),
+		EventHist:    evHist,
+		Tenant:       "",
+		SharedTables: nil,
+		IDs:          sqlmodel.AnyVolatile{},
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	})
 }
 
 // runEvents runs the statements sqls in the batch b.
-func runEvents(b *batchRun, sqls ...string) error {
+func runEvents(b *txmodel.BatchRun, sqls ...string) error {
 	for _, sql := range sqls {
 		p, err := syntax.Parse(sql)
 		if err != nil {
 			return err
 		}
-		if _, err := b.run(p.Statement, nil); err != nil {
+		if _, err := b.Run(p.Statement, nil); err != nil {
 			return err
 		}
 	}
@@ -326,19 +345,20 @@ func runEvents(b *batchRun, sqls ...string) error {
 // checkEventsEntry runs checkEventAlters on an entry at the LSN 2 whose
 // leader time is at, which writes the definition got with the names names,
 // after the statements of the batch b, and returns the violations.
-func checkEventsEntry(b *batchRun, got sqlmodel.EventDef, names map[string]catalog.ObjectID, at time.Time) []string {
-	ch := &entryChanges{streams: map[catalog.ObjectID]*catalog.Stream{}, queues: map[catalog.ObjectID]*catalog.Queue{}, streamNames: names}
+func checkEventsEntry(b *txmodel.BatchRun, got sqlmodel.EventDef, names map[string]catalog.ObjectID, at time.Time) []string {
+	ch := ddlcheck.AlterChanges{Streams: map[catalog.ObjectID]*catalog.Stream{}, Queues: map[catalog.ObjectID]*catalog.Queue{}, StreamNames: names}
 	if got.Stream != nil {
-		ch.streams[got.ID()] = got.Stream
+		ch.Streams[got.ID()] = got.Stream
 	} else {
-		ch.queues[got.ID()] = got.Queue
+		ch.Queues[got.ID()] = got.Queue
 	}
-	c := &TxChecker{model: b.m, leaderTime: map[logentry.LSN]time.Time{2: at}, nowOrigins: map[logentry.LSN][]history.Value{}}
+	ddl := ddlcheck.NewChecker()
 	var vs []string
-	c.checkEventAlters(2, b, ch, func(invariant, format string, args ...any) {
+	var origins []history.Value
+	ddl.CheckEventAlters(at, b.DDL(), ch, func(invariant, format string, args ...any) {
 		vs = append(vs, invariant+": "+fmt.Sprintf(format, args...))
 	}, func(v history.Value) {
-		c.nowOrigins[2] = append(c.nowOrigins[2], v)
+		origins = append(origins, v)
 	})
 	return vs
 }
@@ -703,7 +723,7 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 	} {
 		t.Run(tc.kind+"/"+string(tc.outcome)+tc.reason, func(t *testing.T) {
 			c := &TxChecker{ops: []history.Op{tx(tc.kind, tc.outcome, tc.reason), change}}
-			c.checkEventStraddles()
+			ddlcheck.CheckEventStraddles(c.ops, &c.findings)
 			scene := EventStraddleScenes[tc.kind]
 			switch {
 			case tc.invariant != "":
@@ -724,7 +744,7 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 	table := change
 	table.Request = &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TABLE alta DROP COLUMN dk0"}}}}
 	c := &TxChecker{ops: []history.Op{tx(workload.StraddleWriteDropped, history.OK, ""), table}}
-	c.checkEventStraddles()
+	ddlcheck.CheckEventStraddles(c.ops, &c.findings)
 	if len(c.Violations()) > 0 {
 		t.Fatalf("checkEventStraddles reported %v on a Transaction across an ALTER TABLE, want none", c.Violations())
 	}
@@ -754,7 +774,7 @@ func TestCountAlterScenesCountsEventProbesAndLimits(t *testing.T) {
 		planned(invalid, "", "ALTER STREAM alt_ev_s ADD INDEX (k)"),
 	}
 	ops = append(ops, history.Op{Outcome: history.Fail, Reason: full, Request: &history.Request{FailsWith: opt.Some(full), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: emit}}}}})
-	c := &TxChecker{statements: make([][]syntax.Statement, len(ops))}
+	c := &TxChecker{probes: probecheck.NewChecker(len(ops))}
 	s := CountAlterScenes(ops, c, nil)
 	if s[SceneEventsAlterProbe] != 2 || s[SceneEventsLimitRejected] != 2 {
 		t.Fatalf("countAlterScenes = %v, want 2 probes and 2 rejections of a limit", s)
@@ -772,14 +792,13 @@ func TestCountAlterScenesSkipsEntryOps(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name  string
-		ops   []history.Op
-		stmts [][]syntax.Statement
+		name string
+		ops  []history.Op
+		sql  string
 	}{
 		{
-			name:  "only entry op",
-			ops:   []history.Op{{ID: 0, Request: nil}},
-			stmts: make([][]syntax.Statement, 1),
+			name: "only entry op",
+			ops:  []history.Op{{ID: 0, Request: nil}},
 		},
 		{
 			name: "entry op alongside part-changing alter",
@@ -787,79 +806,21 @@ func TestCountAlterScenesSkipsEntryOps(t *testing.T) {
 				{ID: 0, Request: nil},
 				{ID: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 			},
-			stmts: [][]syntax.Statement{nil, {p.Statement}},
+			sql: "ALTER TABLE " + workload.AltTypes + " ALTER COLUMN c DROP DEFAULT",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := CountAlterScenes(tc.ops, &TxChecker{statements: tc.stmts}, nil)
+			c := &TxChecker{ops: tc.ops, idem: idempotency.NewTracker(len(tc.ops)), probes: probecheck.NewChecker(len(tc.ops))}
+			if tc.sql != "" {
+				c.probes.Statements()[1] = []syntax.Statement{p.Statement}
+			}
+			s := CountAlterScenes(tc.ops, c, nil)
 			for _, name := range []string{SceneWritesAcrossPartChange, SceneEventsAlterProbe, SceneEventsLimitRejected} {
 				if s[name] != 0 {
 					t.Errorf("scene %s = %d, want 0", name, s[name])
 				}
 			}
 		})
-	}
-}
-
-// TestReadValuesFollowTheChangesOfTheEvents projects an event through ADD
-// COLUMN, DROP COLUMN, SET DATA TYPE, and the changes of the fields of a
-// Struct: a read with the definition after them returns the value of ADD
-// COLUMN in the added column, the fields by their IDs, and no dropped
-// column, and counts the scenes of a read of an event from before a column
-// and of a dropped column. Another value, a dropped column, and a column out
-// of the order of the definition are differences.
-func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
-	before := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_s (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p DECIMAL(10, 2))")
-	after := before.Clone()
-	e := schemaOf(after)
-	e.Columns = slices.DeleteFunc(e.Columns, func(c catalog.Column) bool { return c.Name == "w" })
-	n, _ := types.NullableOf(types.Of(types.Int64))
-	sn, _ := types.NullableOf(types.Of(types.String))
-	column(t, after, "s").Type = structOf(t, types.Field{Name: "bb", ID: 2, Type: sn}, types.Field{Name: "a", ID: 3, Type: n})
-	column(t, after, "p").Type = mustType(t, "DECIMAL(12, 2)")
-	addColumn(t, after, "c", "Nullable(INT64)", "3", types.Int64Value(3))
-	ce := checkcore.StreamEventView{ID: [16]byte{1}, LSN: 5}
-	c := &TxChecker{model: newTxModel(), commitOp: map[logentry.LSN]int{}}
-	before.Stream.Schema.Columns[2].Type = structOf(t, types.Field{Name: "a", ID: 1, Type: types.Of(types.Int64)}, types.Field{Name: "b", ID: 2, Type: sn})
-	c.model.events.values[ce.ID] = eventValues{cols: before.Schema().Columns, values: []history.Value{history.Int64Value(1), history.StringValue("w1"), history.StructValue(history.Int64Value(2), history.StringValue("b1")), history.DecimalValue("1.50")}}
-	tbl := sqlmodel.EventTable(evTestID, after.Schema())
-	res := history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}, {Name: "s"}, {Name: "p"}, {Name: "c"}}}
-	rc := readColumnsOf(res)
-	row := []history.Value{history.UUIDValue("x"), history.Int64Value(1), history.StructValue(history.StringValue("b1"), history.NullValue()), history.DecimalValue("1.50"), history.Int64Value(3)}
-	if d := c.readValuesDiff(tbl, rc, [][]history.Value{row}, []checkcore.StreamEventView{ce}, true); d != "" {
-		t.Fatalf("readValuesDiff = %q on the projection of the event, want none", d)
-	}
-	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, rc, true, []checkcore.StreamEventView{ce}, false)
-	if c.Scenes()[SceneEventsOriginRead] != 1 || c.Scenes()[SceneEventsDroppedHidden] != 1 {
-		t.Fatalf("countReadScenes = %v, want a read of an event from before a column and of a dropped column", c.Scenes())
-	}
-	// A read of other columns than the added one, and not of every column,
-	// shows neither the value of ADD COLUMN nor the drop of a column.
-	c.findings = checkcore.Findings{}
-	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}}}), false, []checkcore.StreamEventView{ce}, false)
-	if len(c.Scenes()) != 0 {
-		t.Fatalf("countReadScenes = %v on a read of the column k, want no scene", c.Scenes())
-	}
-	for name, edit := range map[string]func(r []history.Value) ([]history.Value, readColumns){
-		"in the column c": func(r []history.Value) ([]history.Value, readColumns) {
-			r[4] = history.Int64Value(5)
-			return r, rc
-		},
-		"in the column s": func(r []history.Value) ([]history.Value, readColumns) {
-			r[2] = history.StructValue(history.StringValue("b1"), history.Int64Value(2))
-			return r, rc
-		},
-		"no column w": func(r []history.Value) ([]history.Value, readColumns) {
-			return append(r, history.StringValue("w1")), readColumnsOf(history.StepResult{Columns: append(slices.Clone(res.Columns), history.Column{Name: "w"})})
-		},
-		"not in the order": func(r []history.Value) ([]history.Value, readColumns) {
-			return r, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "s"}, {Name: "k"}, {Name: "p"}, {Name: "c"}}})
-		},
-	} {
-		r, cols := edit(slices.Clone(row))
-		if d := c.readValuesDiff(tbl, cols, [][]history.Value{r}, []checkcore.StreamEventView{ce}, true); !strings.Contains(d, name) {
-			t.Errorf("readValuesDiff = %q with the edit of %s, want a difference that says it", d, name)
-		}
 	}
 }
 
@@ -896,9 +857,9 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 		{name: "over max_size_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_size_per_tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
-			c.model.events.hist.Seed("alt_ev_cap", 1, d)
-			c.checkEventLimits(heldBytesView{StreamView: &c.streams, all: tc.all, tenant: tc.ofTenant}, 3, slices.Values([]checkcore.StreamEventView{ce}))
+			c := &TxChecker{model: txmodel.NewModel(), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
+			c.ddl.History().Seed("alt_ev_cap", 1, d)
+			c.ddl.CheckEventLimits(heldBytesView{StreamView: &c.streams, all: tc.all, tenant: tc.ofTenant}, &c.findings, 3, slices.Values([]checkcore.StreamEventView{ce}))
 			switch {
 			case tc.want == "" && len(c.Violations()) > 0:
 				t.Fatalf("checkEventLimits reported %v, want none", c.Violations())
@@ -928,20 +889,18 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	m := newTxModel()
-	m.names, m.tables = map[string]catalog.ObjectID{"t": 10}, map[catalog.ObjectID]*catalog.Table{10: tbl}
-	if err := m.buildCatalog(); err != nil {
-		t.Fatal(err)
-	}
+	m := txmodel.NewModel()
+	applyTableFixture(t, m, 1, "t", tbl)
 	nullable, err := types.NullableOf(types.Of(types.Int64))
 	if err != nil {
 		t.Fatal(err)
 	}
 	schema := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "c", Type: nullable}}, MaxColumnID: 2}}
+	ddl := ddlcheck.NewChecker()
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
-		m.events.hist.Seed(name, 1, sqlmodel.EventDef{Stream: &catalog.Stream{ID: id, Schema: schema}})
+		ddl.History().Seed(name, 1, sqlmodel.EventDef{Stream: &catalog.Stream{ID: id, Schema: schema}})
 	}
-	c := &TxChecker{model: m, streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
+	c := &TxChecker{model: m, ddl: ddl, idem: idempotency.NewTracker(0), probes: probecheck.NewChecker(0), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
 	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
 		StreamNames: map[string]catalog.ObjectID{"ev_a": 20},
 		Streams:     map[catalog.ObjectID]*catalog.Stream{20: {ID: 20, Schema: schema}},
@@ -961,10 +920,21 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		b := newBatchRun(m, &entryChanges{}, "")
-		c.outcomeHooks(b, time.Unix(1, 0), 1)
-		b.missingName = c.missingNameAt(b, 1)
-		_, err := b.run(p.Statement, nil)
+		b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+			Model:        m,
+			Changes:      txmodel.NewEntryChanges(),
+			EventHist:    c.ddl.History(),
+			Tenant:       "",
+			SharedTables: nil,
+			IDs:          sqlmodel.AnyVolatile{},
+			Numbers:      nil,
+			Recorded:     nil,
+			MissingName:  c.ddl.MissingNameAt(c.streams.StreamTableNames, c.streams.StreamTable, 1),
+			EmitFails:    nil,
+			EmitResult:   nil,
+			DLQFails:     nil,
+		}, time.Unix(1, 0), 1))
+		_, err := b.Run(p.Statement, nil)
 		if got := sqlmodel.MissingName(err); got != f.missing || !got && err != nil {
 			t.Errorf("the run of %q = %v, want a missing name %v", f.sql, err, f.missing)
 		}

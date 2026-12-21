@@ -11,9 +11,14 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -245,12 +250,12 @@ func TestCheckForcedJudgesTheTransactionsOfOptionalTerms(t *testing.T) {
 		{"given, committed, batch updated no row", noRow(forcedOps(workload.ForcedOptionalActive, history.OK, "", history.OK)), 0},
 		{"left out, conflicted, read no row", noRead(forcedOps(workload.ForcedOptionalOmitted, history.Fail, conflict, history.OK)), 0},
 	} {
-		c := &TxChecker{ops: tc.ops}
-		c.checkForced()
+		c := &TxChecker{ops: tc.ops, probes: probecheck.NewChecker(len(tc.ops))}
+		c.probes.CheckForced(c.probeEnv())
 		if len(c.Violations()) != tc.want {
 			t.Errorf("%s: %d violations %v, want %d", tc.name, len(c.Violations()), c.Violations(), tc.want)
 		}
-		end, ok := forcedRunOf(tc.ops, 0)
+		end, ok := checkcore.ForcedRunOf(tc.ops, 0)
 		s := CountDynamicScenes(tc.ops)
 		got := s[SceneOptionalOmittedCommit] + s[SceneOptionalActiveConflict]
 		want := uint64(0)
@@ -259,7 +264,7 @@ func TestCheckForcedJudgesTheTransactionsOfOptionalTerms(t *testing.T) {
 		if isTx0 {
 			forced0, _ = tx0.Forced.Get()
 		}
-		if ok && ((forced0 == workload.ForcedOptionalOmitted && end == committed) || (forced0 == workload.ForcedOptionalActive && end == conflict)) {
+		if ok && ((forced0 == workload.ForcedOptionalOmitted && end == checkcore.StraddleCommitted) || (forced0 == workload.ForcedOptionalActive && end == conflict)) {
 			want = 1
 		}
 		if got != want {
@@ -288,8 +293,8 @@ func TestCheckAssertsJudgesTheCountsOfCommittedStatements(t *testing.T) {
 		{op(history.OK, history.ChangedBound(history.AssertEq, 1), 1, 0), 1},
 		{op(history.OK, opt.None[history.Assert](), 0, 0), 0},
 	} {
-		c := &TxChecker{ops: []history.Op{tc.op}}
-		c.checkAsserts()
+		c := &TxChecker{ops: []history.Op{tc.op}, probes: probecheck.NewChecker(1)}
+		c.probes.CheckAsserts(c.ops, &c.findings)
 		if len(c.Violations()) != tc.want {
 			t.Errorf("%+v: %d violations, want %d", tc.op.Request.Steps()[0].Assert, len(c.Violations()), tc.want)
 		}
@@ -306,39 +311,9 @@ func TestCheckReadOnlyRefusesAConflictOfABatch(t *testing.T) {
 		{ID: 1, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Body: history.TransactionRequest{ReadOnly: true}}},
 		{ID: 2, Outcome: history.Fail, Reason: conflict, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 	}}
-	c.checkReadOnly()
+	probecheck.CheckReadOnly(c.ops, &c.findings)
 	if len(c.Violations()) != 1 || !strings.Contains(c.Violations()[0].Message, "operation 0") {
 		t.Errorf("violations %v, want one of operation 0", c.Violations())
-	}
-}
-
-// TestCheckRefusedRefusesASuccess checks a request that the server refuses
-// before it runs: its success is a violation, and so is its failure with the
-// other reason of a refusal or with the reason of an error of a run. Its
-// failure with the reason of the refusal, or with an error that comes before
-// the server reads the statement, is not.
-func TestCheckRefusedRefusesASuccess(t *testing.T) {
-	request, value := reasons.InvalidRequest.Reason(), reasons.InvalidValue.Reason()
-	for _, tc := range []struct {
-		o      history.Outcome
-		reason string
-		r      reasons.Error
-		want   int
-	}{
-		{history.OK, "", reasons.InvalidRequest, 1},
-		{history.Fail, request, reasons.InvalidRequest, 0},
-		{history.Fail, value, reasons.InvalidRequest, 1},
-		{history.Fail, request, reasons.InvalidValue, 1},
-		{history.Fail, value, reasons.InvalidValue, 0},
-		{history.Fail, reasons.DivisionByZero.Reason(), reasons.InvalidValue, 1},
-		{history.Fail, reasons.LeaderUnavailable.Reason(), reasons.InvalidRequest, 0},
-		{history.Fail, "", reasons.InvalidRequest, 0},
-	} {
-		c := &TxChecker{refused: map[int]bool{}}
-		c.checkRefused(0, history.Op{Outcome: tc.o, Reason: tc.reason, Request: &history.Request{}}, 0, &sqlmodel.Refusal{Reason: tc.r, Msg: "a test"})
-		if len(c.Violations()) != tc.want || !c.refused[0] {
-			t.Errorf("outcome %s with %q for a refusal with %s: %d violations, refused %t, want %d and true", tc.o, tc.reason, tc.r.Reason(), len(c.Violations()), c.refused[0], tc.want)
-		}
 	}
 }
 
@@ -567,18 +542,14 @@ func newDynamicCheckFixture(t *testing.T) *TxChecker {
 	if err := tbl.SetPrimaryKey("t0_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	m := newTxModel()
-	m.versions["t0"] = []*tableVersion{{lsn: 1, table: tbl}}
-	m.names, m.tables = map[string]catalog.ObjectID{"t0": 10}, map[catalog.ObjectID]*catalog.Table{10: tbl}
-	m.putRow(10, history.RowText([]history.Value{history.Int64Value(1)}), storedRow{
-		key:    history.RowText([]history.Value{history.Int64Value(1)}),
-		values: []history.Value{history.Int64Value(1), history.StringValue("a")},
-	})
-	if err := m.buildCatalog(); err != nil {
-		t.Fatal(err)
-	}
+	m := txmodel.NewModel()
+	applyTableFixture(t, m, 1, "t0", tbl, []history.Value{history.Int64Value(1), history.StringValue("a")})
 	return &TxChecker{
 		model:     m,
+		ddl:       ddlcheck.NewChecker(),
+		probes:    probecheck.NewChecker(0),
+		idem:      idempotency.NewTracker(0),
+		tables:    tablecheck.NewTracker(),
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
 		fences:    fencecheck.NewChecker(),
@@ -620,18 +591,12 @@ func TestErrorsAtResolvesStepParamsDynamicRefusals(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newDynamicCheckFixture(t)
-			parsed := make([]*syntax.Parsed, len(tc.steps))
-			stmts := make([]syntax.Statement, len(tc.steps))
-			for j, st := range tc.steps {
-				p, err := syntax.Parse(st.SQL)
-				if err != nil {
-					t.Fatalf("parse step %d: %v", j, err)
-				}
-				parsed[j], stmts[j] = p, p.Statement
-			}
 			c.ops = []history.Op{{ID: 0, Outcome: history.Fail, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: tc.steps}}}}
-			c.parsed = [][]*syntax.Parsed{parsed}
-			c.statements = [][]syntax.Statement{stmts}
+			c.idem = idempotency.NewTracker(len(c.ops))
+			c.probes = probecheck.NewChecker(len(c.ops))
+			if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
+				t.Fatalf("ReadRequests: %v", err)
+			}
 			obs, err := c.errorsAt(0, []int{0, 1}, []string{"t0"}, 1)
 			if err != nil {
 				t.Fatalf("errorsAt: %v", err)
@@ -663,13 +628,25 @@ func TestEmitReturningMetadataForStepParams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Non-deferred columns bind cleanly via ResolveStepParams after b.run.
-	b := newBatchRun(c.model, &entryChanges{}, "")
-	c.outcomeHooks(b, c.leaderTime[1], 1)
-	if _, err := b.run(ep.Statement, nil); err != nil {
+	// Non-deferred columns bind cleanly via ResolveStepParams after b.Run.
+	b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+		Model:        c.model,
+		Changes:      txmodel.NewEntryChanges(),
+		EventHist:    c.ddl.History(),
+		Tenant:       "",
+		SharedTables: nil,
+		IDs:          sqlmodel.AnyVolatile{},
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	}, c.idem.LeaderTime(1), 1))
+	if _, err := b.Run(ep.Statement, nil); err != nil {
 		t.Fatalf("b.run emit: %v", err)
 	}
-	last := b.takeLastResult()
+	last := b.TakeLastResult()
 	if last == nil || len(last.Columns) != 4 {
 		t.Fatalf("emit lastResult = %+v, want 4 columns", last)
 	}
@@ -692,7 +669,7 @@ func TestEmitReturningMetadataForStepParams(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, rerr := sqlmodel.ResolveStepParams(b.catalog(), cp, []history.Value{history.OmittedValue()}, map[string]history.StepRef{"p1": tc.ref}, 1, []sqlmodel.Result{*last})
+			_, rerr := sqlmodel.ResolveStepParams(b.Catalog(), cp, []history.Value{history.OmittedValue()}, map[string]history.StepRef{"p1": tc.ref}, 1, []sqlmodel.Result{*last})
 			if tc.wantMsg == "" {
 				if rerr != nil {
 					t.Fatalf("ResolveStepParams(%s) = %v, want nil", tc.name, rerr)
@@ -710,9 +687,21 @@ func TestEmitReturningMetadataForStepParams(t *testing.T) {
 	if perr != nil {
 		t.Fatal(perr)
 	}
-	mb := newBatchRun(c.model, &entryChanges{}, "")
-	c.outcomeHooks(mb, c.leaderTime[1], 1)
-	if _, err := mb.run(missing.Statement, nil); !sqlmodel.MissingName(err) {
+	mb := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+		Model:        c.model,
+		Changes:      txmodel.NewEntryChanges(),
+		EventHist:    c.ddl.History(),
+		Tenant:       "",
+		SharedTables: nil,
+		IDs:          sqlmodel.AnyVolatile{},
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	}, c.idem.LeaderTime(1), 1))
+	if _, err := mb.Run(missing.Statement, nil); !sqlmodel.MissingName(err) {
 		t.Fatalf("b.run missing stream = %v, want MissingName error", err)
 	}
 	// Verify errorsAt feeds EMIT RETURNING deferred metadata into StepParams.
@@ -721,13 +710,12 @@ func TestEmitReturningMetadataForStepParams(t *testing.T) {
 		Params:     []history.Value{history.OmittedValue()},
 		StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "_seq")},
 	}
-	sp, perr := syntax.Parse(seqStep.SQL)
-	if perr != nil {
-		t.Fatal(perr)
-	}
 	c.ops = []history.Op{{ID: 0, Outcome: history.Fail, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{emitStep, seqStep}}}}}
-	c.parsed = [][]*syntax.Parsed{{ep, sp}}
-	c.statements = [][]syntax.Statement{{ep.Statement, sp.Statement}}
+	c.idem = idempotency.NewTracker(len(c.ops))
+	c.probes = probecheck.NewChecker(len(c.ops))
+	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
+		t.Fatalf("ReadRequests: %v", err)
+	}
 	obs, eerr := c.errorsAt(0, []int{0, 1}, []string{"t0"}, 1)
 	if eerr != nil {
 		t.Fatalf("errorsAt emit deferred: %v", eerr)
@@ -771,21 +759,15 @@ func TestCheckEntryAsTruncatedCommitStepsWithStepParams(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Ops: %v", err)
 			}
-			steps := ops[0].Request.Steps()
-			parsed := make([]*syntax.Parsed, len(steps))
-			stmts := make([]syntax.Statement, len(steps))
-			for j, st := range steps {
-				p, perr := syntax.Parse(st.SQL)
-				if perr != nil {
-					t.Fatalf("parse step %d: %v", j, perr)
-				}
-				parsed[j], stmts[j] = p, p.Statement
-			}
 			c := newDynamicCheckFixture(t)
 			c.ops = ops
-			c.parsed = [][]*syntax.Parsed{parsed}
-			c.statements = [][]syntax.Statement{stmts}
-			out, err := c.checkEntryAs(1, 0, &entryChanges{}, stmts, steps, 0)
+			c.idem = idempotency.NewTracker(len(ops))
+			c.probes = probecheck.NewChecker(len(ops))
+			if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
+				t.Fatalf("ReadRequests: %v", err)
+			}
+			steps := ops[0].Request.Steps()
+			out, err := c.checkEntryAs(1, 0, txmodel.NewEntryChanges(), c.probes.Statements()[0], steps, 0)
 			if err != nil {
 				t.Fatalf("checkEntryAs: %v", err)
 			}

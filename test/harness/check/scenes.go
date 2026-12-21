@@ -444,30 +444,7 @@ func countSkipScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 // an update of one row: the batch that inserted the rows can have failed, or
 // committed after the snapshot of the Transaction, which then conflicts.
 func forcedRunOf(ops []history.Op, i int) (end string, ok bool) {
-	tx := ops[i]
-	if tx.Request == nil || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {
-		return "", false
-	}
-	txBody, ok := tx.Request.Transaction()
-	if !ok || !txBody.Forced.IsSome() {
-		return "", false
-	}
-	if (tx.Outcome != history.OK && workload.NoAnswer(tx.Reason)) || tx.Response == nil || len(tx.Response.Results) == 0 || len(tx.Response.Results[0].Rows) == 0 {
-		return "", false
-	}
-	for _, op := range ops {
-		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method() != history.MethodExecuteTx {
-			continue
-		}
-		if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) == 0 || op.Response.Results[0].MatchedCount != 1 {
-			return "", false
-		}
-		if tx.Outcome == history.OK {
-			return committed, true
-		}
-		return tx.Reason, true
-	}
-	return "", false
+	return checkcore.ForcedRunOf(ops, i)
 }
 
 // LinkSharedSceneNames are the scenes of composite LINK races, cross-shard
@@ -1358,7 +1335,7 @@ func purgedTenant(req *history.Request, step history.Step, p *syntax.Parsed) str
 		return ""
 	}
 	reqTn, _ := req.Tenant.Get()
-	tn, err := batchPurgedTenant(reqTn)
+	tn, err := checkcore.BatchPurgedTenant(reqTn)
 	if err != nil {
 		return ""
 	}
@@ -1369,13 +1346,15 @@ func purgedTenant(req *history.Request, step history.Step, p *syntax.Parsed) str
 // committed batch, of the batches that c checked, has PURGE TENANT.
 func CountKillsAfterPurge(c *TxChecker, killed []int) uint64 {
 	var n uint64
+	lsns := c.idem.LSNs()
+	stmts := c.probes.Statements()
 	for _, life := range killed {
-		for k := len(c.lsns) - 1; k >= 0; k-- {
-			i, ok := c.commitOp[c.lsns[k]]
+		for k := len(lsns) - 1; k >= 0; k-- {
+			i, ok := c.idem.CommitOp(lsns[k])
 			if !ok || c.ops[i].Request.Life != life {
 				continue
 			}
-			if slices.ContainsFunc(c.statements[i], func(s syntax.Statement) bool {
+			if slices.ContainsFunc(stmts[i], func(s syntax.Statement) bool {
 				_, ok := s.(*syntax.PurgeTenant)
 				return ok
 			}) {
@@ -1532,7 +1511,8 @@ func (c *TxChecker) countTenantTypeScenes() {
 			c.findings.EnsureScenes(name)
 		}
 	}
-	scopes := tableScopes(c.statements)
+	stmts := c.probes.Statements()
+	scopes := tableScopes(stmts)
 	// written holds the tenant types of the tenants of each tenant ID with
 	// committed writes.
 	written := map[string]map[string]bool{}
@@ -1547,7 +1527,7 @@ func (c *TxChecker) countTenantTypeScenes() {
 		if op.Request == nil {
 			continue
 		}
-		if r, ok := c.staticRefused[i]; ok && r.why != "" {
+		if r, ok := c.probes.StaticRefused(i); ok && r.Why != "" {
 			switch {
 			case op.Outcome == history.Fail && op.Reason == reasons.InvalidRequest.Reason():
 				c.findings.RecordScene(SceneStaticRefused, 1)
@@ -1565,17 +1545,17 @@ func (c *TxChecker) countTenantTypeScenes() {
 				}
 			}
 		}
-		if tn, hasTn := op.Request.Tenant.Get(); hasTn && len(c.committed[i]) > 0 {
+		if tn, hasTn := op.Request.Tenant.Get(); hasTn && len(c.idem.Committed(i)) > 0 {
 			if written[idOf(tn)] == nil {
 				written[idOf(tn)] = map[string]bool{}
 			}
 			written[idOf(tn)][workload.RefTypeName(tn)] = true
 		}
-		if op.Outcome == history.Fail && (op.Reason == reasons.ReferenceViolation.Reason() || op.Reason == reasons.DependentsExist.Reason()) && c.touchesTenantTypeTables(i) {
+		if op.Outcome == history.Fail && (op.Reason == reasons.ReferenceViolation.Reason() || op.Reason == reasons.DependentsExist.Reason()) && touchesTenantTypeTables(stmts[i]) {
 			c.findings.RecordScene(SceneEnforcedLinkRefused, 1)
 		}
-		res := results(op)
-		for j, s := range c.statements[i] {
+		res := checkcore.Results(op)
+		for j, s := range stmts[i] {
 			if j >= len(res) || op.Outcome != history.OK {
 				break
 			}
@@ -1596,7 +1576,7 @@ func (c *TxChecker) countTenantTypeScenes() {
 			c.findings.RecordScene(SceneSameIDTenantTypes, 1)
 		}
 	}
-	for _, p := range c.purges() {
+	for _, p := range c.purgeIndex().All() {
 		types := written[idOf(p.Tenant)]
 		if len(types) >= 2 || len(types) == 1 && !types[workload.RefTypeName(p.Tenant)] {
 			c.findings.RecordScene(ScenePurgeSameIDTenant, 1)
@@ -1604,10 +1584,10 @@ func (c *TxChecker) countTenantTypeScenes() {
 	}
 }
 
-// touchesTenantTypeTables reports whether a statement of operation i writes
-// a table of the load of the tenant types.
-func (c *TxChecker) touchesTenantTypeTables(i int) bool {
-	for _, s := range c.statements[i] {
+// touchesTenantTypeTables reports whether any statement of stmts writes a table
+// of the load of the tenant types.
+func touchesTenantTypeTables(stmts []syntax.Statement) bool {
+	for _, s := range stmts {
 		if name, _ := writtenTable(s); strings.HasPrefix(name, "kt_") {
 			return true
 		}

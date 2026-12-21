@@ -1,4 +1,4 @@
-package check
+package txmodel
 
 import (
 	"cmp"
@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -16,23 +17,61 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
-	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
-// The checks run the statements of the load on the state that the
-// committed entries build, as the server runs them, to know the writes of a
-// batch and the rows of a read. The model of SQL (sqlmodel) runs the
-// queries, the INSERT, UPDATE, and DELETE statements, and the EMIT
-// statements: it binds each statement against the catalog of its snapshot
-// (sqlmodel.Bind) and runs it on the state of the batch by the IDs of its
-// tables and columns (sqlmodel.Tx). The checks run the statements that
-// depend on the committed entry: CREATE TABLE, DROP TABLE, ALTER TABLE,
-// TRUNCATE TABLE, PURGE TENANT, and the statements of the types, the
-// Streams, the Queues, the Consumers, and the Schedules. A batch with a
-// tenant ID sees only the rows of that tenant of a table with a tenant
-// column.
+// RowRef names a row: its table, and the text of its key, which
+// sqlmodel.RowKey returns.
+//
+//exhaustruct:enforce
+type RowRef struct {
+	Table catalog.ObjectID
+	Key   string
+}
+
+// BatchWrite is the last write of a batch to one row: the row that the batch
+// writes, or the row that it deletes.
+//
+//exhaustruct:enforce
+type BatchWrite struct {
+	Row     []history.Value
+	Deleted bool
+}
+
+// TransientKey identifies a (table, tenant) bucket for newly allocated row IDs.
+//
+//exhaustruct:enforce
+type TransientKey struct {
+	Table  catalog.ObjectID
+	Tenant string
+}
+
+// SharedTableRows serves read-only rows of a SHARED table from a Shard 0
+// snapshot other than the batch's pre-commit state.
+type SharedTableRows interface {
+	Keyed(string) ([]sqlmodel.Row, error)
+}
+
+// RowChange is the change of one row by a statement: the row before it and the
+// row after it, either nil for an insert or a delete.
+//
+//exhaustruct:enforce
+type RowChange struct {
+	Old, New []history.Value
+}
+
+// The checks run the statements of the load on the state that the committed
+// entries build, as the server runs them, to know the writes of a batch and
+// the rows of a read. The model of SQL (sqlmodel) runs the queries, the
+// INSERT, UPDATE, and DELETE statements, and the EMIT statements: it binds
+// each statement against the catalog of its snapshot (sqlmodel.Bind) and runs
+// it on the state of the batch by the IDs of its tables and columns
+// (sqlmodel.Tx). The checks run the statements that depend on the committed
+// entry: CREATE TABLE, DROP TABLE, ALTER TABLE, TRUNCATE TABLE, PURGE TENANT,
+// and the statements of the types, the Streams, the Queues, the Consumers,
+// and the Schedules. A batch with a tenant ID sees only the rows of that
+// tenant of a table with a tenant column.
 //
 // The checks name a row by its table and by the text of its key
 // (sqlmodel.RowKey), and not by the key that the server encodes, so a fault
@@ -41,32 +80,56 @@ import (
 // changes of the rows that each statement makes (sqlmodel.Write), which
 // writeEntries encodes.
 
-// rowRef names a row: its table, and the text of its key, which
-// sqlmodel.RowKey returns.
-type rowRef struct {
-	table catalog.ObjectID
-	key   string
+// BatchRunConfig configures a single BatchRun against the pre-commit state.
+//
+//exhaustruct:enforce
+type BatchRunConfig struct {
+	Model        *Model
+	Changes      *EntryChanges
+	EventHist    *sqlmodel.EventHistory
+	Tenant       string
+	SharedTables map[catalog.ObjectID]SharedTableRows
+	IDs          sqlmodel.Volatile
+	Numbers      map[string][]history.Value
+	Recorded     map[string][]history.Value
+	MissingName  func(cat *sqlmodel.Catalog, s syntax.Statement, params []history.Value) error
+	EmitFails    func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error)
+	EmitResult   func(cat *sqlmodel.Catalog, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error)
+	DLQFails     func(s *syntax.Insert, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error)
 }
 
-// batchWrite is the last write of a batch to one row: the row that the
-// batch writes, or the row that it deletes.
-type batchWrite struct {
-	row     []history.Value
-	deleted bool
+// BatchWriteSnapshot is a read-only snapshot of the auxiliary index, bitmap,
+// counter, row_id_counter, range, and raise writes recorded by a BatchRun.
+//
+//exhaustruct:enforce
+type BatchWriteSnapshot struct {
+	Entries        map[string]bool
+	RowIDMapValues map[string][]byte
+	RevValues      map[string][]byte
+	BitmapDeltas   map[string]*checkcore.BitmapDeltaEdit
+	Ranges         []logentry.TableDeleteRange
+	Counters       map[string]bool
+	RowIDCounters  map[string]bool
+	Raises         map[string][]checkcore.CounterRaise
+	Recorded       map[string][]history.Value
 }
 
-// batchRun runs the statements of one batch on the state before its entry,
-// as the server runs them: each statement reads that state and the writes of
-// the statements before it. The transaction of the model (tx) keeps the last
+// BatchRun runs the statements of one batch on the state before its entry, as
+// the server runs them: each statement reads that state and the writes of the
+// statements before it. The transaction of the model (tx) keeps the last
 // write of each row; the batch keeps the keys of the catalog that the
 // statements delete, and the ranges of the keys that the statements delete,
-// as the buffer of a transaction does. batchRun is the state of the tables
+// as the buffer of a transaction does. BatchRun is the state of the tables
 // that tx runs on (sqlmodel.Tables): the state before the entry, with the
 // tables that the batch creates and without the rows of the ranges that it
 // deletes.
-type batchRun struct {
-	m  *txModel
-	ch *entryChanges
+//
+//exhaustruct:enforce
+type BatchRun struct {
+	model *Model
+	ch    *EntryChanges
+	// eventHist holds the logical history of altered Streams and Queues.
+	eventHist *sqlmodel.EventHistory
 	// tenant is the tenant ID of the batch, or "" for none.
 	tenant string
 	// ddl holds the logical catalog overlay of the DDL statements of the
@@ -80,20 +143,19 @@ type batchRun struct {
 	keyDeletes map[string]bool
 	// ranges are the ranges of the keys that the statements delete, in
 	// order. rangeCovers holds the row-level predicates matching those ranges
-	// so stateAt (whose row map keys are JSON key texts) also sees removals.
+	// so StateAt (whose row map keys are JSON key texts) also sees removals.
 	ranges      []logentry.TableDeleteRange
-	rangeCovers []func(ref rowRef, row []history.Value) bool
+	rangeCovers []func(ref RowRef, row []history.Value) bool
 	// emitFails, when it is not nil, returns the FailError of an EMIT of a
 	// Stream or a Queue of the load on the state of the batch, or what it
-	// gives for its input rows (txChecker.emitFails).
+	// gives for its input rows.
 	emitFails func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error)
 	// emitResult, when it is not nil, returns the output Columns and Deferred
 	// flags of an EMIT ... RETURNING statement using the Stream or Queue
 	// catalog, overlaying created when the batch creates the target.
 	emitResult func(cat *sqlmodel.Catalog, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error)
 	// dlqFails, when it is not nil, returns what an INSERT INTO
-	// dead_letters() gives for its input rows on the state of the batch
-	// (txChecker.dlqFails).
+	// dead_letters() gives for its input rows on the state of the batch.
 	dlqFails func(s *syntax.Insert, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error)
 	// createdConsumers holds the statements that create a Consumer, and
 	// alteredConsumers the ALTER CONSUMER statements, in their order.
@@ -114,7 +176,7 @@ type batchRun struct {
 	// raises holds the SET AUTO_INCREMENT statements of the batch that raise
 	// each counter, by the key of the counter, in the order in which they
 	// ran.
-	raises map[string][]counterRaise
+	raises map[string][]checkcore.CounterRaise
 	// recorded holds the numbers of each counter that the committed entry
 	// recorded, which unused gives back.
 	recorded map[string][]history.Value
@@ -130,14 +192,14 @@ type batchRun struct {
 	expectedRowIDs map[string]uint64
 	// bitmapDeltas holds the buffered 0x00 forward bitmap chunk bit edits of
 	// the batch, mirroring txn/buffer.go.
-	bitmapDeltas map[string]*bitmapDeltaEdit
+	bitmapDeltas map[string]*checkcore.BitmapDeltaEdit
 	// rowIDs tracks the internal row ID of each raw table_row key modified
 	// within the batch so multi-statement batches reuse the same row ID.
 	rowIDs map[string]uint64
 	// newRowIDs maps (tableID, tenantKey) to all newly allocated row IDs in
 	// b.ch in ascending allocation order (combining surviving new rows in
-	// b.ch.stored and deleted transient row_id_map entries).
-	newRowIDs     map[transientKey][]uint64
+	// b.ch.Stored and deleted transient row_id_map entries).
+	newRowIDs     map[TransientKey][]uint64
 	newRowIDsInit map[catalog.ObjectID]bool
 	// selfDeletes is the number of the statements of the batch that deleted
 	// a row and a row whose link names it.
@@ -146,30 +208,143 @@ type batchRun struct {
 	// statement executed on b, independently of whether RETURNING was set.
 	lastResult *sqlmodel.Result
 	// outcomes holds what the last statement that ran gave for its input
-	// rows, or nil (takeOutcomes).
+	// rows, or nil (TakeOutcomes).
 	outcomes *sqlmodel.RowOutcomes
 	// sharedTables, when it is not nil, holds the rows that the reads of the
 	// SHARED tables see, by their IDs: those of a Shard 0 state other than
-	// the state of the batch (txModel.sharedAt).
-	sharedTables map[catalog.ObjectID]*sharedRows
+	// the state of the batch.
+	sharedTables map[catalog.ObjectID]SharedTableRows
 	// missingName, when it is not nil, returns the error of an EMIT or of
 	// a read of the events of a Stream or a Queue that names an object or a
-	// column that the state of the batch does not have
-	// (TxChecker.missingName).
-	missingName func(s syntax.Statement, params []history.Value) error
+	// column that the state of the batch does not have.
+	missingName func(cat *sqlmodel.Catalog, s syntax.Statement, params []history.Value) error
 }
 
-type transientKey struct {
-	table  catalog.ObjectID
-	tenant string
+// NewBatchRun returns a BatchRun initialized from cfg.
+func NewBatchRun(cfg BatchRunConfig) *BatchRun {
+	ids := cfg.IDs
+	if ids == nil {
+		ids = sqlmodel.AnyVolatile{}
+	}
+	numbers := maps.Clone(cfg.Numbers)
+	if numbers == nil {
+		numbers = map[string][]history.Value{}
+	}
+	return &BatchRun{
+		model:            cfg.Model,
+		ch:               cfg.Changes,
+		eventHist:        cfg.EventHist,
+		tenant:           cfg.Tenant,
+		ddl:              sqlmodel.NewDDLBatch(cfg.Model.Catalog()),
+		tx:               nil,
+		keyDeletes:       map[string]bool{},
+		ranges:           nil,
+		rangeCovers:      nil,
+		emitFails:        cfg.EmitFails,
+		emitResult:       cfg.EmitResult,
+		dlqFails:         cfg.DLQFails,
+		createdConsumers: map[string]*syntax.CreateConsumer{},
+		alteredConsumers: nil,
+		wrong:            nil,
+		ids:              ids,
+		fails:            0,
+		numbers:          numbers,
+		counters:         map[string]bool{},
+		raises:           map[string][]checkcore.CounterRaise{},
+		recorded:         maps.Clone(cfg.Recorded),
+		entries:          map[string]bool{},
+		rowIDMapValues:   map[string][]byte{},
+		revValues:        map[string][]byte{},
+		rowIDCounters:    map[string]bool{},
+		expectedRowIDs:   map[string]uint64{},
+		bitmapDeltas:     map[string]*checkcore.BitmapDeltaEdit{},
+		rowIDs:           map[string]uint64{},
+		newRowIDs:        map[TransientKey][]uint64{},
+		newRowIDsInit:    map[catalog.ObjectID]bool{},
+		selfDeletes:      0,
+		lastResult:       nil,
+		outcomes:         nil,
+		sharedTables:     maps.Clone(cfg.SharedTables),
+		missingName:      cfg.MissingName,
+	}
 }
 
-type bitmapDeltaEdit = tablecheck.BitmapDeltaEdit
+// DDL returns the logical DDL overlay of b.
+func (b *BatchRun) DDL() *sqlmodel.DDLBatch { return b.ddl }
 
-func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
+// Wrong returns all batch-level and transaction-level mismatch messages
+// recorded while executing statements on b.
+func (b *BatchRun) Wrong() []string {
+	out := slices.Clone(b.wrong)
+	if b.tx != nil {
+		out = append(out, b.tx.Wrong()...)
+	}
+	return out
+}
+
+// Fails returns the failure flags recorded by statements executed on b.
+func (b *BatchRun) Fails() sqlmodel.Failures { return b.fails }
+
+// RecordAssertFailure records an assertion failure on b.
+func (b *BatchRun) RecordAssertFailure() { b.fails |= sqlmodel.FailAssert }
+
+// SelfDeletes returns the number of DELETE statements that removed both a row
+// and a row linking to it.
+func (b *BatchRun) SelfDeletes() int { return b.selfDeletes }
+
+// AddRanges appends delete ranges derived from ALTER checks to b.
+func (b *BatchRun) AddRanges(rs ...logentry.TableDeleteRange) {
+	b.ranges = append(b.ranges, rs...)
+}
+
+// HasKeyDeletes reports whether any statement of b deleted a catalog key.
+func (b *BatchRun) HasKeyDeletes() bool { return len(b.keyDeletes) > 0 }
+
+// CreatedConsumers returns a copy of the Consumers created by statements of b.
+func (b *BatchRun) CreatedConsumers() map[string]*syntax.CreateConsumer {
+	return maps.Clone(b.createdConsumers)
+}
+
+// AlteredConsumers returns a copy of the ALTER CONSUMER statements of b.
+func (b *BatchRun) AlteredConsumers() []*syntax.AlterConsumer {
+	return slices.Clone(b.alteredConsumers)
+}
+
+// WriteSnapshot returns a cloned snapshot of the auxiliary writes recorded on b.
+func (b *BatchRun) WriteSnapshot() BatchWriteSnapshot {
+	deltas := make(map[string]*checkcore.BitmapDeltaEdit, len(b.bitmapDeltas))
+	for k, v := range b.bitmapDeltas {
+		cp := *v
+		cp.Set = slices.Clone(v.Set)
+		cp.Clear = slices.Clone(v.Clear)
+		deltas[k] = &cp
+	}
+	raises := make(map[string][]checkcore.CounterRaise, len(b.raises))
+	for k, rs := range b.raises {
+		raises[k] = slices.Clone(rs)
+	}
+	recorded := make(map[string][]history.Value, len(b.recorded))
+	for k, vals := range b.recorded {
+		recorded[k] = slices.Clone(vals)
+	}
+	return BatchWriteSnapshot{
+		Entries:        maps.Clone(b.entries),
+		RowIDMapValues: maps.Clone(b.rowIDMapValues),
+		RevValues:      maps.Clone(b.revValues),
+		BitmapDeltas:   deltas,
+		Ranges:         slices.Clone(b.ranges),
+		Counters:       maps.Clone(b.counters),
+		RowIDCounters:  maps.Clone(b.rowIDCounters),
+		Raises:         raises,
+		Recorded:       recorded,
+	}
+}
+
+// editBitmap records a set or clear edit on forward bitmap chunk key at bit off.
+func (b *BatchRun) editBitmap(key string, off uint16, set, transient bool) {
 	e := b.bitmapDeltas[key]
 	if e == nil {
-		e = &bitmapDeltaEdit{}
+		e = &checkcore.BitmapDeltaEdit{Set: nil, Clear: nil, Transient: false}
 		b.bitmapDeltas[key] = e
 	}
 	if transient {
@@ -198,42 +373,30 @@ func (b *batchRun) editBitmap(key string, off uint16, set, transient bool) {
 	}
 }
 
-func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
-	return &batchRun{
-		m: m, ch: ch, tenant: tn, ddl: sqlmodel.NewDDLBatch(m.catalog()), keyDeletes: map[string]bool{},
-		createdConsumers: map[string]*syntax.CreateConsumer{}, ids: sqlmodel.AnyVolatile{},
-		numbers: map[string][]history.Value{}, counters: map[string]bool{}, raises: map[string][]counterRaise{}, entries: map[string]bool{},
-		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
-		expectedRowIDs: map[string]uint64{},
-		bitmapDeltas:   map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
-		newRowIDs: map[transientKey][]uint64{}, newRowIDsInit: map[catalog.ObjectID]bool{},
-	}
-}
-
-// resolveType resolves a nominal type name in the namespace public on the state
+// ResolveType resolves a nominal type name in the namespace public on the state
 // of the batch (including types created or dropped by earlier statements of b).
-func (b *batchRun) resolveType(name string) (*catalog.NominalType, bool) {
+func (b *BatchRun) ResolveType(name string) (*catalog.NominalType, bool) {
 	return b.ddl.ResolveType(name)
 }
 
 // stream returns the Stream of the name on the state of the batch.
-func (b *batchRun) stream(name string) (catalog.ObjectID, bool) {
+func (b *BatchRun) stream(name string) (catalog.ObjectID, bool) {
 	if b.ddl.StreamDropped(name) {
 		return 0, false
 	}
-	id, ok := b.m.streams[name]
+	id, ok := b.model.streams[name]
 	return id, ok
 }
 
 // table returns the table of the name on the state of the batch.
-func (b *batchRun) table(name string) (*catalog.Table, error) {
+func (b *BatchRun) table(name string) (*catalog.Table, error) {
 	return b.ddl.Table(name)
 }
 
-// catalog returns the catalog of the state of the batch: of the state
-// before the entry, with the tables and the types that the statements so far
-// create, drop, and rename.
-func (b *batchRun) catalog() *sqlmodel.Catalog {
+// Catalog returns the catalog of the state of the batch: of the state before
+// the entry, with the tables and the types that the statements so far create,
+// drop, and rename.
+func (b *BatchRun) Catalog() *sqlmodel.Catalog {
 	cat, err := b.ddl.Catalog()
 	if err != nil {
 		b.wrong = append(b.wrong, err.Error())
@@ -242,15 +405,15 @@ func (b *batchRun) catalog() *sqlmodel.Catalog {
 }
 
 // Def returns the definition of the table id on the state of the batch.
-func (b *batchRun) Def(id catalog.ObjectID) (*catalog.Table, bool) {
-	t, _, ok := b.catalog().TableByID(id)
+func (b *BatchRun) Def(id catalog.ObjectID) (*catalog.Table, bool) {
+	t, _, ok := b.Catalog().TableByID(id)
 	return t, ok
 }
 
-// Rows returns the rows of the table id on the state of the batch, before
-// the writes of tx, that a statement with the tenant ID tn sees, or with
-// none when tn is "".
-func (b *batchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) {
+// Rows returns the rows of the table id on the state of the batch, before the
+// writes of tx, that a statement with the tenant ID tn sees, or with none
+// when tn is "".
+func (b *BatchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) {
 	if r := b.sharedTables[id]; r != nil {
 		return r.Keyed(tn)
 	}
@@ -258,14 +421,14 @@ func (b *batchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) 
 	if !ok {
 		return nil, fmt.Errorf("%w: the state of the batch has no table %d", sqlmodel.ErrNoTable, id)
 	}
-	stored := b.m.rows[id]
+	stored := b.model.rows[id]
 	out := make([]sqlmodel.Row, 0, len(stored))
 	for _, key := range slices.Sorted(maps.Keys(stored)) {
 		r := stored[key]
-		if b.removed(id, key, r.key) || tn != "" && !rowTenantIs(t, r.values, tn) {
+		if b.removed(id, key, r.Key) || tn != "" && !rowTenantIs(t, r.Values, tn) {
 			continue
 		}
-		out = append(out, sqlmodel.Row{Key: r.key, Values: r.values})
+		out = append(out, sqlmodel.Row{Key: r.Key, Values: r.Values})
 	}
 	slices.SortFunc(out, func(a, b sqlmodel.Row) int { return strings.Compare(a.Key, b.Key) })
 	return out, nil
@@ -273,7 +436,7 @@ func (b *batchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) 
 
 // Row returns the row of the table id whose text of its key is ref on the
 // state of the batch, before the writes of tx.
-func (b *batchRun) Row(id catalog.ObjectID, ref string) ([]history.Value, bool, error) {
+func (b *BatchRun) Row(id catalog.ObjectID, ref string) ([]history.Value, bool, error) {
 	if r := b.sharedTables[id]; r != nil {
 		rows, err := r.Keyed("")
 		if err != nil {
@@ -286,46 +449,51 @@ func (b *batchRun) Row(id catalog.ObjectID, ref string) ([]history.Value, bool, 
 		}
 		return nil, false, nil
 	}
-	key, ok := b.m.keys[id][ref]
+	key, ok := b.model.keys[id][ref]
 	if !ok || b.removed(id, key, ref) {
 		return nil, false, nil
 	}
-	return b.m.rows[id][key].values, true, nil
+	return b.model.rows[id][key].Values, true, nil
 }
 
-// eventNames returns the error of the statement s with the parameters
-// params, an EMIT into or a read of the events of the object name, that
-// names an object or a column that the state of the batch does not have
-// (missingName). An object that the batch creates has the names of its
+// eventNames returns the error of the statement s with the parameters params,
+// an EMIT into or a read of the events of the object name, that names an
+// object or a column that the state of the batch does not have
+// (MissingNameAt). An object that the batch creates has the names of its
 // statement.
-func (b *batchRun) eventNames(name string, s syntax.Statement, params []history.Value) error {
+func (b *BatchRun) eventNames(name string, s syntax.Statement, params []history.Value) error {
 	if b.missingName == nil || b.ddl.CreatedStreams()[name] != nil || b.ddl.CreatedQueues()[name] != nil {
 		return nil
 	}
 	if b.ddl.Events().HasCreated(name) {
 		return nil
 	}
-	return b.missingName(s, params)
+	return b.missingName(b.Catalog(), s, params)
 }
 
 // txn returns the transaction of the model of the batch.
-func (b *batchRun) txn() *sqlmodel.Tx {
+func (b *BatchRun) txn() *sqlmodel.Tx {
 	if b.tx == nil {
 		b.tx = sqlmodel.NewTx(b, b.tenant, sqlmodel.TxOptions{Volatile: b.ids, Number: b.number, Unused: b.unused})
 	}
 	return b.tx
 }
 
-// writes returns the last write of the batch to each row.
-func (b *batchRun) writes() map[rowRef]batchWrite {
-	out := map[rowRef]batchWrite{}
+// Writes returns the last write of the batch to each row.
+func (b *BatchRun) Writes() map[RowRef]BatchWrite {
+	out := map[RowRef]BatchWrite{}
 	if b.tx == nil {
 		return out
 	}
 	for _, c := range b.tx.Changes() {
-		out[rowRef{table: c.Table, key: c.Key}] = batchWrite{row: c.Values, deleted: c.Deleted}
+		out[RowRef{Table: c.Table, Key: c.Key}] = BatchWrite{Row: c.Values, Deleted: c.Deleted}
 	}
 	return out
+}
+
+// Dropped reports whether a statement of the batch dropped the table t.
+func (b *BatchRun) Dropped(t *catalog.Table) bool {
+	return b.ddl.Dropped(t)
 }
 
 // rowTenantIs reports whether the row row of t has the tenant ID tn, or
@@ -335,13 +503,13 @@ func rowTenantIs(t *catalog.Table, row []history.Value, tn string) bool {
 	return !ok || id == tn
 }
 
-// removed reports whether a range that a statement of the batch deleted
-// holds the row of the table table at the key key of the state, whose text
-// of its key is ref.
-func (b *batchRun) removed(table catalog.ObjectID, key, ref string) bool {
-	if sr, ok := b.m.rows[table][key]; ok {
-		rr := rowRef{table: table, key: ref}
-		if slices.ContainsFunc(b.rangeCovers, func(c func(rowRef, []history.Value) bool) bool { return c(rr, sr.values) }) {
+// removed reports whether a range that a statement of the batch deleted holds
+// the row of the table table at the key key of the state, whose text of its
+// key is ref.
+func (b *BatchRun) removed(table catalog.ObjectID, key, ref string) bool {
+	if sr, ok := b.model.rows[table][key]; ok {
+		rr := RowRef{Table: table, Key: ref}
+		if slices.ContainsFunc(b.rangeCovers, func(c func(RowRef, []history.Value) bool) bool { return c(rr, sr.Values) }) {
 			return true
 		}
 	}
@@ -353,10 +521,10 @@ func (b *batchRun) removed(table catalog.ObjectID, key, ref string) bool {
 // deleteRanges deletes the ranges spans of keys, and the writes of the
 // statements before it to the rows for which covers holds: the rows in the
 // ranges.
-func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, row []history.Value) bool) {
+func (b *BatchRun) deleteRanges(spans []keyspace.Span, covers func(ref RowRef, row []history.Value) bool) {
 	b.rangeCovers = append(b.rangeCovers, covers)
 	if b.tx != nil {
-		b.tx.Forget(func(c sqlmodel.Change) bool { return covers(rowRef{table: c.Table, key: c.Key}, c.Values) })
+		b.tx.Forget(func(c sqlmodel.Change) bool { return covers(RowRef{Table: c.Table, Key: c.Key}, c.Values) })
 	}
 	for _, span := range spans {
 		b.ranges = append(b.ranges, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
@@ -387,7 +555,7 @@ func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, r
 				tablekey.RowIdMapGroupSpan(tid).Contains(span.Start) {
 				delete(b.newRowIDsInit, tid)
 				for tk := range b.newRowIDs {
-					if tk.table == tid {
+					if tk.Table == tid {
 						delete(b.newRowIDs, tk)
 					}
 				}
@@ -402,11 +570,11 @@ func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, r
 }
 
 // truncateSpans returns the ranges of the keys that TRUNCATE TABLE of t
-// deletes for the tenant tn of the batch, or for no
-// tenant when tn is "": the rows of the tenant of a table with a tenant
-// column, with their entries, and otherwise every row, index entry, unique
-// entry, and row ID map entry of t. It leaves out the counters of the
-// AUTO_INCREMENT columns and of the row IDs, which a truncate keeps.
+// deletes for the tenant tn of the batch, or for no tenant when tn is "": the
+// rows of the tenant of a table with a tenant column, with their entries,
+// and otherwise every row, index entry, unique entry, and row ID map entry of
+// t. It leaves out the counters of the AUTO_INCREMENT columns and of the row
+// IDs, which a truncate keeps.
 func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	if tn == "" || !t.HasTenant() {
 		id := t.ID
@@ -420,10 +588,10 @@ func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	return TenantSpans(t, tn)
 }
 
-// TenantSpans returns the ranges of the keys of the rows of the tenant tn,
-// a tenant ref of the tenant type of t, which has a tenant column, and of
-// their entries: of the indexes, of the unique constraints, of the keys of
-// the links, and of the row ID map.
+// TenantSpans returns the ranges of the keys of the rows of the tenant tn, a
+// tenant ref of the tenant type of t, which has a tenant column, and of their
+// entries: of the indexes, of the unique constraints, of the keys of the links,
+// and of the row ID map.
 func TenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	scope := sqlmodel.TenantKeyspace(tn).Scope()
 	rows, err := tablekey.TableRowSpan(t.ID, scope)
@@ -459,7 +627,7 @@ func TenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 // order of the object IDs of the tables, the rows of the tenant with their
 // entries, and the counters of the tenant of its AUTO_INCREMENT columns and
 // of its row IDs.
-func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
+func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	scope := sqlmodel.TenantKeyspace(tn).Scope()
 	typeID := sqlmodel.TenantTypeOf(tn)
 	idempotency, err := keyspace.IdempotencyKeySpan(scope)
@@ -467,8 +635,8 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 		return nil, err
 	}
 	spans := []keyspace.Span{idempotency}
-	for _, id := range slices.Sorted(maps.Keys(b.m.tables)) {
-		t := b.m.tables[id]
+	for _, id := range slices.Sorted(maps.Keys(b.model.tables)) {
+		t := b.model.tables[id]
 		if !t.HasTenant() || uint64(t.TenantTypeID()) != typeID {
 			continue
 		}
@@ -496,24 +664,18 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	return spans, nil
 }
 
-func batchPurgedTenant(batch string) (string, error) {
-	return checkcore.BatchPurgedTenant(batch)
-}
-
-// run runs the statement s with the parameters params. It returns the
-// result of a query that reads a table, or of a statement with RETURNING,
-// and nil for another statement. It returns an error when the statement
-// fails on the state of the batch, and an error that sqlmodel.NotRun reports
-// (sqlmodel.NotRun) for a form that the load does not send.
-func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Result, error) {
+// Run runs the statement s with the parameters params. It returns the result
+// of a query that reads a table, or of a statement with RETURNING, and nil for
+// another statement. It returns an error when the statement fails on the state
+// of the batch, and an error that sqlmodel.NotRun reports for a form that the
+// load does not send.
+func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Result, error) {
 	switch s := s.(type) {
 	case *syntax.Query:
-		if name, _, stream := StreamRead(s); stream {
-			// checkStreamReads checks the reads of the Streams.
+		if name, _, stream := checkcore.StreamRead(s); stream {
 			return nil, b.eventNames(name, s, params)
 		}
-		if _, consumers := ConsumerRead(s); consumers {
-			// checkConsumerReads checks the reads of the Consumers.
+		if _, consumers := checkcore.ConsumerRead(s); consumers {
 			return nil, nil
 		}
 		res, err := b.runModel(s, params)
@@ -527,16 +689,16 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, err
 		}
 		name := s.Name.Name.Name
-		id, ok := b.ch.typeNames[name]
-		if !ok || b.ch.types[id] == nil {
+		id, ok := b.ch.TypeNames[name]
+		if !ok || b.ch.Types[id] == nil {
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the nominal type %s of its statement", name))
 			return nil, nil
 		}
-		b.ddl.RecordCreateType(s, b.ch.types[id])
+		b.ddl.RecordCreateType(s, b.ch.Types[id])
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.DropType:
-		nt, skip, err := b.ddl.DropType(s, b.ch.tables)
+		nt, skip, err := b.ddl.DropType(s, b.ch.Tables)
 		if err != nil || skip {
 			return nil, err
 		}
@@ -549,19 +711,19 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, err
 		}
 		name := s.Name.Name.Name
-		id, ok := b.ch.names[name]
-		if !ok || b.ch.tables[id] == nil {
+		id, ok := b.ch.Names[name]
+		if !ok || b.ch.Tables[id] == nil {
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the table %s of its statement", name))
 			return nil, nil
 		}
-		b.ddl.RecordCreateTable(s, b.ch.tables[id])
+		b.ddl.RecordCreateTable(s, b.ch.Tables[id])
 		// A DROP TABLE before it in the batch deleted the name. The entry
 		// puts the name, which the check of the created tables compares.
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.CreateStream:
 		name := s.Name.Name.Name
-		if IsAlterEventsName(name) {
+		if checkcore.IsAlterEventsName(name) {
 			return nil, b.createEvents(name, s)
 		}
 		_, exists := b.stream(name)
@@ -569,7 +731,7 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		if err != nil || skip {
 			return nil, err
 		}
-		if _, ok := b.ch.streamNames[name]; !ok {
+		if _, ok := b.ch.StreamNames[name]; !ok {
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the Stream %s of its statement", name))
 			return nil, nil
 		}
@@ -588,10 +750,10 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, b.alterTable(s)
 	case *syntax.CreateQueue:
 		name := s.Name.Name.Name
-		if IsAlterEventsName(name) {
+		if checkcore.IsAlterEventsName(name) {
 			return nil, b.createEvents(name, s)
 		}
-		if _, ok := b.ch.streamNames[name]; !ok {
+		if _, ok := b.ch.StreamNames[name]; !ok {
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the Queue %s of its statement", name))
 			return nil, nil
 		}
@@ -603,8 +765,6 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 	case *syntax.AlterQueue:
 		return nil, b.alterEvents(catalog.KindQueue, &s.AlterEvents)
 	case *syntax.Emit, *syntax.TruncateStream, *syntax.Cancel:
-		// The checks of the Streams compare the events of the entry with
-		// these statements (streamcheck.go, schedcheck.go).
 		e, ok := s.(*syntax.Emit)
 		if !ok {
 			return nil, nil
@@ -618,14 +778,14 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			if err == nil && e.Returning != nil && b.emitResult != nil {
 				var created *catalog.Table
 				name := e.Stream.Name.Name
-				if id, ok := b.ch.streamNames[name]; ok {
-					if st := b.ch.streams[id]; st != nil {
+				if id, ok := b.ch.StreamNames[name]; ok {
+					if st := b.ch.Streams[id]; st != nil {
 						created = sqlmodel.EventTable(id, st.Schema)
-					} else if q := b.ch.queues[id]; q != nil {
+					} else if q := b.ch.Queues[id]; q != nil {
 						created = sqlmodel.EventTable(id, q.Schema)
 					}
 				}
-				res, rerr := b.emitResult(b.catalog(), created, e, params)
+				res, rerr := b.emitResult(b.Catalog(), created, e, params)
 				if rerr != nil {
 					return nil, rerr
 				}
@@ -636,20 +796,19 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, nil
 	case *syntax.FenceTenant, *syntax.UnfenceTenant:
 		// The checks of the fences compare the fence of the tenant of the
-		// batch that the entry writes with these statements
-		// (fencecheck.go).
+		// batch that the entry writes with these statements (fencecheck).
 		return nil, nil
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)
 	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
 		// The checks of the Consumers compare the moves of the events of the
-		// entry with these statements (consumercheck.go).
+		// entry with these statements (consumercheck).
 		return nil, nil
 	case *syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule, *syntax.TriggerSchedule:
 		return nil, b.schedule(s)
 	case *syntax.CreateConsumer:
 		name := s.Name.Name.Name
-		if _, ok := b.ch.consumerNames[name]; !ok {
+		if _, ok := b.ch.ConsumerNames[name]; !ok {
 			b.wrong = append(b.wrong, fmt.Sprintf("does not create the Consumer %s of its statement", name))
 			return nil, nil
 		}
@@ -665,7 +824,7 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true
-		b.deleteRanges(catalog.TableSpans(t.ID), func(ref rowRef, _ []history.Value) bool { return ref.table == t.ID })
+		b.deleteRanges(catalog.TableSpans(t.ID), func(ref RowRef, _ []history.Value) bool { return ref.Table == t.ID })
 		return nil, nil
 	case *syntax.TruncateTable:
 		t, err := b.table(s.Table.Name.Name)
@@ -677,12 +836,12 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		if err != nil {
 			return nil, err
 		}
-		b.deleteRanges(spans, func(ref rowRef, row []history.Value) bool {
-			return ref.table == t.ID && (tn == "" || !t.HasTenant() || rowTenantIs(t, row, tn))
+		b.deleteRanges(spans, func(ref RowRef, row []history.Value) bool {
+			return ref.Table == t.ID && (tn == "" || !t.HasTenant() || rowTenantIs(t, row, tn))
 		})
 		return nil, nil
 	case *syntax.PurgeTenant:
-		tn, err := batchPurgedTenant(b.tenant)
+		tn, err := checkcore.BatchPurgedTenant(b.tenant)
 		if err != nil {
 			return nil, err
 		}
@@ -690,8 +849,8 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		if err != nil {
 			return nil, err
 		}
-		b.deleteRanges(spans, func(ref rowRef, row []history.Value) bool {
-			t := b.m.tables[ref.table]
+		b.deleteRanges(spans, func(ref RowRef, row []history.Value) bool {
+			t := b.model.tables[ref.Table]
 			return t != nil && t.HasTenant() && rowTenantIs(t, row, tn)
 		})
 		return nil, nil
@@ -721,11 +880,138 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 	return nil, sqlmodel.NotRunForm("the statement %T", s)
 }
 
+// alterTable runs the ALTER TABLE statement s.
+func (b *BatchRun) alterTable(s *syntax.AlterTable) error {
+	oldName, newName, renamed, err := b.ddl.AlterTable(s, checkcore.OriginValue)
+	if err != nil {
+		return err
+	}
+	if renamed {
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
+	}
+	return nil
+}
+
+// createEvents runs the CREATE STREAM or the CREATE QUEUE s of the object of
+// the changes name.
+func (b *BatchRun) createEvents(name string, s syntax.Statement) error {
+	if _, _, ok := b.ddl.Events().Object(name, b.eventHist); ok {
+		return fmt.Errorf("an object of the changes has the name %s", name)
+	}
+	if _, ok := b.ch.StreamNames[name]; !ok {
+		b.wrong = append(b.wrong, fmt.Sprintf("does not create the object %s of its statement", name))
+		return nil
+	}
+	b.ddl.Events().RecordCreate(name, s)
+	delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
+	return nil
+}
+
+// alterEvents runs the ALTER STREAM or the ALTER QUEUE s, of the kind kind.
+func (b *BatchRun) alterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) error {
+	oldName, newName, renamed, err := b.ddl.Events().Alter(kind, s, b.eventHist, checkcore.OriginValue, b.ResolveType, b.table)
+	if err != nil {
+		return err
+	}
+	if renamed {
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
+	}
+	return nil
+}
+
+func (b *BatchRun) schedule(s syntax.Statement) error {
+	exists := func(name string) bool {
+		_, ok := b.model.schedules[name]
+		return ok
+	}
+	switch s := s.(type) {
+	case *syntax.CreateSchedule:
+		name := s.Name.Name.Name
+		if exists(name) {
+			if s.IfNotExists {
+				return nil
+			}
+			return fmt.Errorf("a Schedule has the name %s", name)
+		}
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
+	case *syntax.DropSchedule:
+		name := s.Name.Name.Name
+		id, ok := b.model.schedules[name]
+		if !ok {
+			if s.IfExists {
+				return nil
+			}
+			return fmt.Errorf("no Schedule has the name %s", name)
+		}
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
+		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+	case *syntax.AlterSchedule:
+		if !exists(s.Name.Name.Name) {
+			return fmt.Errorf("no Schedule has the name %s", s.Name.Name.Name)
+		}
+	case *syntax.TriggerSchedule:
+		if !exists(s.Name.Name.Name) {
+			return fmt.Errorf("no Schedule has the name %s", s.Name.Name.Name)
+		}
+	}
+	return nil
+}
+
+// setAutoIncrement runs the statement SET AUTO_INCREMENT s with the
+// parameters params: it notes the floor that it gives the counter of its
+// column for the tenant of the batch. A floor above 0 raises the counter in
+// the entry of the batch, and the numbers that the batch takes after the
+// statement are above it (tablecheck). The load gives the value in a
+// parameter or a literal of digits.
+func (b *BatchRun) setAutoIncrement(s *syntax.SetAutoIncrement, params []history.Value) error {
+	t, err := b.table(s.Table.Name.Name)
+	if err != nil {
+		return err
+	}
+	pos, ok := t.ColumnIndexByName(s.Column.Name)
+	if !ok || !t.Columns[pos].AutoIncrement {
+		return sqlmodel.NotRunForm("a SET AUTO_INCREMENT of a column without AUTO_INCREMENT")
+	}
+	var n uint64
+	switch v := s.Value.(type) {
+	case *syntax.Param:
+		pv, given := sqlmodel.ParamOf(params, v)
+		num, isNum := checkcore.CounterUint64(pv)
+		if !given || !isNum {
+			return sqlmodel.NotRunForm("a SET AUTO_INCREMENT with a value that is not a number of 0 or more")
+		}
+		n = num
+	case *syntax.Literal:
+		num, perr := strconv.ParseUint(v.Text.Raw(), 10, 64)
+		if v.Kind != syntax.LiteralInt || perr != nil {
+			return sqlmodel.NotRunForm("a SET AUTO_INCREMENT with a literal that is not digits")
+		}
+		n = num
+	default:
+		return sqlmodel.NotRunForm("a SET AUTO_INCREMENT with the value %T", s.Value)
+	}
+	if n == 0 {
+		return nil
+	}
+	key, err := checkcore.CounterKey(t, int(pos), b.tenant)
+	if err != nil {
+		return err
+	}
+	b.counters[key] = true
+	floor := n
+	if rs := b.raises[key]; len(rs) > 0 {
+		floor = max(floor, rs[len(rs)-1].Floor)
+	}
+	b.raises[key] = append(b.raises[key], checkcore.CounterRaise{At: len(b.recorded[key]) - len(b.numbers[key]), Floor: floor})
+	return nil
+}
+
 // runModel binds the statement s with the parameters params against the
-// catalog of the batch, and runs it on the state of the batch with the
-// model.
-func (b *batchRun) runModel(s syntax.Statement, params []history.Value) (*sqlmodel.Result, error) {
-	bound, err := sqlmodel.Bind(b.catalog(), s, params)
+// catalog of the batch, and runs it on the state of the batch with the model.
+func (b *BatchRun) runModel(s syntax.Statement, params []history.Value) (*sqlmodel.Result, error) {
+	bound, err := sqlmodel.Bind(b.Catalog(), s, params)
 	if err != nil {
 		return nil, err
 	}
@@ -747,7 +1033,7 @@ func (b *batchRun) runModel(s syntax.Statement, params []history.Value) (*sqlmod
 // rows of the statement what took numbers that no row has, as the model of
 // the statement knows them (sqlmodel.Tx.Gaps): the entry writes the counter
 // at least at the last number of a row and the numbers after it.
-func (b *batchRun) checkCounters(what string) error {
+func (b *BatchRun) checkCounters(what string) error {
 	gaps := b.tx.Gaps()
 	for _, c := range slices.SortedFunc(maps.Keys(gaps), func(x, y sqlmodel.Counter) int {
 		return cmp.Or(cmp.Compare(x.Table, y.Table), cmp.Compare(x.Column, y.Column), strings.Compare(x.Tenant, y.Tenant))
@@ -764,11 +1050,11 @@ func (b *batchRun) checkCounters(what string) error {
 		if !ok {
 			continue
 		}
-		key, err := CounterKey(t, int(pos), c.Tenant)
+		key, err := checkcore.CounterKey(t, int(pos), c.Tenant)
 		if err != nil {
 			return err
 		}
-		raw, ok := b.ch.counters[key]
+		raw, ok := b.ch.Counters[key]
 		if !ok {
 			continue
 		}
@@ -783,10 +1069,10 @@ func (b *batchRun) checkCounters(what string) error {
 	return nil
 }
 
-// readPaged returns every row of the paginated query q with the parameters
+// ReadPaged returns every row of the paginated query q with the parameters
 // params on the state of the batch, in the order of its pages.
-func (b *batchRun) readPaged(q *syntax.Query, params []history.Value) (*sqlmodel.Paged, error) {
-	bound, err := sqlmodel.Bind(b.catalog(), q, params)
+func (b *BatchRun) ReadPaged(q *syntax.Query, params []history.Value) (*sqlmodel.Paged, error) {
+	bound, err := sqlmodel.Bind(b.Catalog(), q, params)
 	if err != nil {
 		return nil, err
 	}
@@ -798,10 +1084,10 @@ func (b *batchRun) readPaged(q *syntax.Query, params []history.Value) (*sqlmodel
 	return ps, nil
 }
 
-// runWrite runs the INSERT, UPDATE, or DELETE s of a table with the
-// parameters params, and notes the entries of the rows that it changes. It
-// returns the result of RETURNING when returning, and nil otherwise.
-func (b *batchRun) runWrite(s syntax.Statement, params []history.Value, returning bool) (*sqlmodel.Result, error) {
+// runWrite runs the INSERT, UPDATE, or DELETE s of a table with the parameters
+// params, and notes the entries of the rows that it changes. It returns the
+// result of RETURNING when returning, and nil otherwise.
+func (b *BatchRun) runWrite(s syntax.Statement, params []history.Value, returning bool) (*sqlmodel.Result, error) {
 	res, err := b.runModel(s, params)
 	if err != nil {
 		return nil, err
@@ -813,9 +1099,9 @@ func (b *batchRun) runWrite(s syntax.Statement, params []history.Value, returnin
 		for n < len(res.Writes) && res.Writes[n].Def == w.Def {
 			n++
 		}
-		changes := make([]rowChange, 0, n-k)
+		changes := make([]RowChange, 0, n-k)
 		for _, x := range res.Writes[k:n] {
-			changes = append(changes, rowChange{old: x.Old, new: x.New})
+			changes = append(changes, RowChange{Old: x.Old, New: x.New})
 			if x.New == nil {
 				deleted = append(deleted, x.Old)
 			}
@@ -852,17 +1138,17 @@ func RequestTenant(ref string) *osmiav1.TenantKey {
 	return &osmiav1.TenantKey{Type: name, Id: id}
 }
 
-// takeOutcomes returns what the last statement that ran gave for its input
+// TakeOutcomes returns what the last statement that ran gave for its input
 // rows (sqlmodel.RowOutcomes), or nil, and forgets it.
-func (b *batchRun) takeOutcomes() *sqlmodel.RowOutcomes {
+func (b *BatchRun) TakeOutcomes() *sqlmodel.RowOutcomes {
 	o := b.outcomes
 	b.outcomes = nil
 	return o
 }
 
-// takeLastResult returns the full sqlmodel.Result of the last model statement
+// TakeLastResult returns the full sqlmodel.Result of the last model statement
 // executed on b (including counts when RETURNING is absent), and forgets it.
-func (b *batchRun) takeLastResult() *sqlmodel.Result {
+func (b *BatchRun) TakeLastResult() *sqlmodel.Result {
 	r := b.lastResult
 	b.lastResult = nil
 	return r

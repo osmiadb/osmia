@@ -4,11 +4,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -29,8 +31,9 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4) ON ROW ERROR SKIP", 1, false},
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4)", 1, true},
 	} {
-		c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker(), committed: map[int][]logentry.LSN{0: {3}}}
-		c.model.events.hist.Seed("alt_ev_t", 1, d)
+		c := &TxChecker{model: txmodel.NewModel(), idem: idempotency.NewTracker(1), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker()}
+		c.idem.RecordMarkerCommit(nil, 3, 0)
+		c.ddl.History().Seed("alt_ev_t", 1, d)
 		c.ops = []history.Op{{Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: tc.sql, Params: params}}}}}}
 		p, perr := syntax.Parse(tc.sql)
 		if perr != nil {
@@ -41,7 +44,7 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := c.alterEmits(0, 0, w, s, params)
+		got, err := c.ddl.AlterEmits(c.ddlEnv(), 0, 0, w, s, params)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.sql, err)
 		}

@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
@@ -179,7 +181,7 @@ func checkSerialSends(ops []history.Op, steps []SerialStep) []history.Violation 
 		}
 		return diffSerial(ops[i].Response, steps[k].Response, ops[i].Request)
 	}
-	if _, ok := matchSends(ops, candidates, succeeded, func(k, i int) bool { return !succeeded[i] || diff(k, i) == "" }); ok {
+	if _, ok := idempotency.MatchSends(ops, candidates, succeeded, func(k, i int) bool { return !succeeded[i] || diff(k, i) == "" }); ok {
 		return nil
 	}
 	var lsns []logentry.LSN
@@ -468,12 +470,12 @@ func (c *TxChecker) SerialPlan() ([]SerialStep, []history.Violation, error) {
 func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 	// commits are the LSNs of the commits of batches, in the commit order.
 	var commits []logentry.LSN
-	for _, lsn := range c.lsns {
-		if _, ok := c.commitOp[lsn]; ok && !c.skipSerial[lsn] {
+	for _, lsn := range c.idem.LSNs() {
+		if _, ok := c.idem.CommitOp(lsn); ok && !c.idem.SkipSerial(lsn) {
 			commits = append(commits, lsn)
 		}
 	}
-	reordered, ok := c.reorderSharedCommits(commits)
+	reordered, ok := sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), commits)
 	if !ok {
 		return nil, ErrSharedOrderCycle
 	}
@@ -481,13 +483,15 @@ func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 	// reads[p] holds the steps of the batches that only read, which the
 	// serial run sends after the batches of the first p commits.
 	reads := make([][]SerialStep, len(commits)+1)
-	done := c.done()
+	h := c.historyIndex()
+	done := h.Done()
+	stmts := c.probes.Statements()
 	for i, op := range c.ops {
 		ex, isExec := op.Request.ExecuteTx()
-		if op.Request.Method() == history.MethodQuery || (isExec && ex.DryRun) || c.idem.Marker[i] != 0 || op.Outcome != history.OK || checkcore.OnlyStreamReads(c.statements[i]) {
+		if op.Request.Method() == history.MethodQuery || (isExec && ex.DryRun) || c.idem.Index().Marker[i] != 0 || op.Outcome != history.OK || checkcore.OnlyStreamReads(stmts[i]) {
 			continue
 		}
-		obs, err := c.observations(i)
+		obs, err := c.probes.Observations(c.ops, i)
 		if err != nil {
 			return nil, err
 		}
@@ -495,7 +499,7 @@ func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 			return nil, fmt.Errorf("operation %d is a transaction without a marker that does not only read", op.ID)
 		}
 		if c.shared.HasLinearized() {
-			for _, p := range c.reorderedReadSlots(i, obs, commits, done) {
+			for _, p := range sharedcheck.ReorderedReadSlots(&c.shared, c.sharedEnv(), i, obs, commits, done) {
 				var stateLSN logentry.LSN
 				if p > 0 {
 					stateLSN = commits[p-1]
@@ -504,9 +508,9 @@ func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 			}
 			continue
 		}
-		lower, upper, _ := c.window(i, done)
+		lower, upper, _ := h.Window(c.idem.Index(), i, done)
 		last := -1
-		for _, lsn := range c.model.changes(obs, lower, upper) {
+		for _, lsn := range c.model.Changes(obs, lower, upper) {
 			p := sort.Search(len(commits), func(k int) bool { return commits[k] > lsn })
 			if p == last {
 				continue
@@ -517,9 +521,10 @@ func (c *TxChecker) SerialSteps() ([]SerialStep, error) {
 	}
 	var steps []SerialStep
 	for p, lsn := range commits {
+		opIdx, _ := c.idem.CommitOp(lsn)
 		steps = append(steps, reads[p]...)
-		s := SerialStep{Op: c.ops[c.commitOp[lsn]].ID, Commit: lsn}
-		for _, i := range c.sendsOf[lsn] {
+		s := SerialStep{Op: c.ops[opIdx].ID, Commit: lsn}
+		for _, i := range c.idem.SendsOf(lsn) {
 			s.Sends = append(s.Sends, c.ops[i].ID)
 		}
 		steps = append(steps, s)

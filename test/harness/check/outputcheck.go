@@ -37,7 +37,7 @@ func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines 
 // CheckOutputLeaks checks EL-1 on the history that c checked, reusing its
 // parsed statements.
 func (c *TxChecker) CheckOutputLeaks(consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
-	return checkOutputLeaks(c.ops, c.statements, consumes, lines)
+	return checkOutputLeaks(c.ops, c.probes.Statements(), consumes, lines)
 }
 
 func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {

@@ -20,7 +20,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -151,17 +150,11 @@ import (
 // receipt.
 
 // isConsumerKey reports whether key is a key of the state of the Consumers.
-func IsConsumerKey(key []byte) bool {
-	k, ok := keys.KindOf(key)
-	return ok && k == keys.ConsumerState
-}
+func IsConsumerKey(key []byte) bool { return checkcore.IsConsumerKey(key) }
 
 // isConsumerRange reports whether the range r deletes keys of the state of
 // the Consumers.
-func IsConsumerRange(r logentry.TableDeleteRange) bool {
-	k := keys.ConsumerState
-	return bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0
-}
+func IsConsumerRange(r logentry.TableDeleteRange) bool { return checkcore.IsConsumerRange(r) }
 
 // purgeConsumerWrites bounds the writes of the state of one Consumer that
 // the entry of a PURGE TENANT makes: the range of the tenant, the state of

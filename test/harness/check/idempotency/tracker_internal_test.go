@@ -1,0 +1,122 @@
+package idempotency
+
+import (
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/history"
+)
+
+// The floor of the reads of the SHARED tables of a commit starts at the send
+// that made the commit, which the first pass (attribute) finds from the
+// history and the commits before the second pass (apply) reads it: the send
+// that the match of the sends of the key to its commits gives the commit,
+// the earliest of the sends that it leaves for the commit, and the earliest
+// send of the marker only for a key without such a match.
+func TestCommitterStartTakesTheSendThatTheFirstPassGaveTheCommit(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ops := []history.Op{
+		{ID: 0, Invoked: 0, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k")}}},
+		{ID: 1, Invoked: 10, Ended: 15, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k")}}},
+		{ID: 2, Invoked: 20, Ended: 25, Outcome: history.Unknown, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k")}}},
+	}
+	tr := NewTracker(len(ops))
+	for _, lsn := range []logentry.LSN{3, 7, 9} {
+		tr.RecordCommit(lsn, opt.Some(base))
+	}
+	tr.idem.Marker[0], tr.idem.Marker[1], tr.idem.Marker[2] = 1, 1, 1
+	stmts := make([][]syntax.Statement, len(ops))
+	if err := GroupKeys(ops, stmts, tr.Index()); err != nil {
+		t.Fatal(err)
+	}
+	for k := range tr.idem.Groups {
+		tr.idem.Groups[k].RecordCommits = 3
+	}
+	for _, lsn := range []logentry.LSN{3, 7, 9} {
+		tr.RecordMarkerCommit(ops, lsn, 0)
+	}
+	if got := tr.CommitterStart(ops, stmts, 7, 0); got != 0 {
+		t.Fatalf("committerStart before the attribution = %d, want the earliest send 0", got)
+	}
+	tr.commitOp[7] = 1
+	tr.multiAssigned[7] = true
+	tr.sendsOf[9] = []int{2, 1}
+	if got := tr.CommitterStart(ops, stmts, 7, 0); got != 10 {
+		t.Errorf("committerStart of the commit that the first pass gave send 1 = %d, want its start 10", got)
+	}
+	if got := tr.CommitterStart(ops, stmts, 9, 0); got != 10 {
+		t.Errorf("committerStart of the commit that the first pass left to sends 1 and 2 = %d, want the start 10 of the earlier", got)
+	}
+	if got := tr.CommitterStart(ops, stmts, 3, 0); got != 0 {
+		t.Errorf("committerStart of a commit without an attribution = %d, want the earliest send 0", got)
+	}
+}
+
+// TestMadeCommitGivesASendOnlyTheCommitThatItMade checks that MadeCommit maps
+// each send only to the commit it actually made.
+func TestMadeCommitGivesASendOnlyTheCommitThatItMade(t *testing.T) {
+	const marker = "INSERT INTO marker (id) VALUES ($p1)"
+	p, err := syntax.Parse(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(outcome history.Outcome) history.Op {
+		return history.Op{Outcome: outcome, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("key"), Steps: []history.Step{{SQL: marker, Params: []history.Value{history.Int64Value(7)}}}}}}
+	}
+	type want struct {
+		lsn  logentry.LSN
+		made bool
+	}
+	for _, c := range []struct {
+		name     string
+		outcomes []history.Outcome
+		keyed    bool
+		at       []logentry.LSN
+		assigned map[logentry.LSN]int
+		want     []want
+	}{
+		{name: "no key", outcomes: []history.Outcome{history.OK}, at: []logentry.LSN{3}, want: []want{{3, true}}},
+		{name: "no commit", outcomes: []history.Outcome{history.OK}, want: []want{{0, false}}},
+		{name: "a failed send and its retry", outcomes: []history.Outcome{history.Fail, history.OK}, keyed: true, at: []logentry.LSN{3}, want: []want{{3, false}, {3, true}}},
+		{name: "two sends of unknown outcome", outcomes: []history.Outcome{history.Unknown, history.Unknown}, keyed: true, at: []logentry.LSN{3}, want: []want{{3, false}, {3, false}}},
+		{name: "two commits matched to the sends", outcomes: []history.Outcome{history.OK, history.OK}, keyed: true, at: []logentry.LSN{3, 5}, assigned: map[logentry.LSN]int{3: 1, 5: 0}, want: []want{{5, true}, {3, true}}},
+		{name: "two commits that the match does not give", outcomes: []history.Outcome{history.OK, history.OK}, keyed: true, at: []logentry.LSN{3, 5}, want: []want{{0, false}, {0, false}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ops := make([]history.Op, 0, len(c.outcomes))
+			stmts := make([][]syntax.Statement, len(c.outcomes))
+			tr := NewTracker(len(c.outcomes))
+			var sends []int
+			for i, o := range c.outcomes {
+				ops = append(ops, send(o))
+				stmts[i] = []syntax.Statement{p.Statement}
+				tr.idem.Marker[i] = 7
+				tr.idem.Group = append(tr.idem.Group, -1)
+				if c.keyed {
+					tr.idem.Group[i] = 0
+				}
+				if len(c.at) > 0 {
+					tr.committed[i] = c.at
+				}
+				sends = append(sends, i)
+			}
+			if c.keyed {
+				tr.idem.Groups = []checkcore.KeyGroup{{Key: "key", Ops: sends, Marker: 7, RecordCommits: len(c.at)}}
+			}
+			for lsn, i := range c.assigned {
+				tr.commitOp[lsn] = i
+				tr.multiAssigned[lsn] = true
+			}
+			hi := tr.HistoryIndex(ops, stmts, nil, false, nil)
+			for i, w := range c.want {
+				if lsn, made := hi.MadeCommit(tr.Index(), i); made != w.made || made && lsn != w.lsn {
+					t.Errorf("madeCommit(%d) = %d, %t, want %d, %t", i, lsn, made, w.lsn, w.made)
+				}
+			}
+		})
+	}
+}

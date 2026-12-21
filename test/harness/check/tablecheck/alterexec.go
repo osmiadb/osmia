@@ -14,6 +14,37 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
+// The checks run ALTER TABLE, as the other statements, on the state before
+// its entry. A statement changes the shape of its table (sqlmodel.TableShape), and
+// the entry must write the definition of that shape, the name of RENAME TO,
+// and the deletes of the ranges of the keys that the change takes away. The
+// change writes no row: a write of a row in the entry is no write of its
+// statements, which is a violation of TX-2, and of OP-1 (opcheck.go).
+//
+// After the entry, the model projects the rows of the table onto the new
+// definition (projectRows): by the IDs of the columns and of the fields of
+// each Struct. A column that ADD COLUMN added holds the value of the rows
+// from before it, which the checks compare with the DEFAULT of the
+// statement.
+//
+// A transaction that ran across RENAME TO or RENAME COLUMN of a table, or of
+// a Stream or a Queue of the changes, commits with the names of its
+// snapshot: the server builds its writes and its events again with the
+// definitions of the commit, which keep the IDs. So when the statements of a
+// committed transaction do not run on the state before its entry, the checks
+// bind them against the catalog of the state before each rename after the
+// start of the transaction (RenameSnapshots), run them by the IDs of that
+// binding in the canonical text of the names of the state before the entry,
+// which keeps the names of the columns of the results by AS
+// (RenamedSteps), and take the first that runs as the entry says
+// (checkEntry). An EMIT, or a read of the events of a Stream or a Queue,
+// that names an object or a column that the state before the entry does
+// not have does not run on that state (MissingNameAt), so a transaction
+// whose only statement across the rename is one of those runs in the names
+// of its snapshot too. The serial run sends those statements
+// (serialValues), and the checks of the Streams compare the events of
+// their EMIT statements (CommitStatements).
+
 // CheckAlters checks the table definitions written for ALTER TABLE statements
 // of ddl against their expected shapes, returning the dropped-key delete ranges.
 func CheckAlters(ddl *sqlmodel.DDLBatch, tables map[catalog.ObjectID]*catalog.Table, names map[string]catalog.ObjectID, leaderTime time.Time, add func(invariant, format string, args ...any), addOrigin func(history.Value)) []logentry.TableDeleteRange {

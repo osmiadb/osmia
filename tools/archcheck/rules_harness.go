@@ -138,13 +138,16 @@ const (
 // or root check package.
 var checkOracles = []string{
 	"test/harness/check/consumercheck",
+	"test/harness/check/ddlcheck",
 	"test/harness/check/fencecheck",
 	"test/harness/check/idempotency",
 	"test/harness/check/outboxcheck",
+	"test/harness/check/probecheck",
 	"test/harness/check/schedulecheck",
 	"test/harness/check/sharedcheck",
 	"test/harness/check/streamcheck",
 	"test/harness/check/tablecheck",
+	"test/harness/check/txmodel",
 }
 
 // checkAllowedModule reports whether the package <from> under

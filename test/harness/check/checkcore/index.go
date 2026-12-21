@@ -249,8 +249,9 @@ func (h *HistoryIndex) Done() []int {
 }
 
 // Window returns the LSNs of the states that operation i can read, from
-// lower to upper, and the last operation that succeeded before operation i
-// started (or -1).
+// lower to upper. lower is the LSN of the latest commit of an operation of
+// done that succeeded before operation i started, and last is that
+// operation, or -1. done is what h.Done returns.
 func (h *HistoryIndex) Window(idem *IdempotencyIndex, i int, done []int) (lower, upper logentry.LSN, last int) {
 	last = -1
 	for _, d := range done {
@@ -264,7 +265,20 @@ func (h *HistoryIndex) Window(idem *IdempotencyIndex, i int, done []int) (lower,
 	return lower, max(h.Upper(idem, i), lower), last
 }
 
-// Upper returns the last LSN whose state operation i can read.
+// Upper returns the last LSN whose state operation i can read: the LSN
+// before the commit of its batch, or the last LSN of a commit whose
+// operation started before operation i ended. The commit of a key is the
+// commit of only one of its sends.
+//
+// An operation that ended reads no state at or after the commit of an
+// operation that started after its end, so upper stops before the first
+// such commit, and the entries that no operation committed after it, such
+// as those of the upkeep of the Streams, do not count. In a run on more
+// than one shard, the order of the LSNs puts the entries of a Data Shard
+// with the catalog version that the shard had, and so an entry of a shard
+// that synced a newer version later can come after the commit of another
+// shard that it came before. An entry of Meta has no such entry after it
+// that came before it, so only a commit on Meta stops upper there.
 func (h *HistoryIndex) Upper(idem *IdempotencyIndex, i int) logentry.LSN {
 	if at := h.Committed[i]; len(at) == 1 {
 		if g, has := idem.GroupOf(i); !has || idem.Executor(h.Ops, h.Statements, g) == i {

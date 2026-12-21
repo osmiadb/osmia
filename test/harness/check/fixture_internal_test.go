@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -15,7 +16,10 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -98,8 +102,8 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if len(c.Violations()) > 0 {
 			t.Fatalf("valid cross-unrelated-Meta-DDL SHARED race falsely rejected: %v", c.Violations())
 		}
-		g0LSN := c.committed[1][0]
-		d1LSN := c.committed[4][0]
+		g0LSN := c.idem.Committed(1)[0]
+		d1LSN := c.idem.Committed(4)[0]
 		if got, _ := c.shared.SharedLinearizeAt(d1LSN); got != g0LSN {
 			t.Fatalf("sharedLinearize[D1=%d] = %d, want G0=%d", d1LSN, got, g0LSN)
 		}
@@ -120,9 +124,9 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d1OrigLSN := c0.committed[2][0]
-		g1OrigLSN := c0.committed[3][0]
-		m2OrigLSN := c0.committed[4][0]
+		d1OrigLSN := c0.idem.Committed(2)[0]
+		g1OrigLSN := c0.idem.Committed(3)[0]
+		m2OrigLSN := c0.idem.Committed(4)[0]
 		byLSN := make(map[logentry.LSN]history.Commit, len(isCommits))
 		for _, cm := range isCommits {
 			byLSN[cm.LSN] = cm
@@ -243,13 +247,17 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			{ID: 5, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.ExecuteTxRequest{}}},
 			{ID: 6, Invoked: 15, Ended: 35, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.TransactionRequest{}}},
 		}
+		idem := idempotency.NewTracker(6)
+		idem.Index().Group = []int{-1, -1, -1, -1, -1, -1}
+		idem.Index().Marker = []int64{1, 2, 3, 4, 5, 6}
+		for opIdx, lsn := range []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1} {
+			idem.RecordCommit(lsn, opt.None[time.Time]())
+			idem.RecordMarkerCommit(synOps, lsn, opIdx)
+		}
 		c := &TxChecker{
 			ops:        synOps,
-			lsns:       []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1},
-			commitOp:   map[logentry.LSN]int{lsnM1: 0, lsnG0: 1, lsnG1: 2, lsnM2: 3, lsnD0: 4, lsnD1: 5},
-			committed:  map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnM2}, 4: {lsnD0}, 5: {lsnD1}},
-			idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1, -1, -1}, Marker: []int64{1, 2, 3, 4, 5, 6}},
-			model:      newTxModel(),
+			idem:       idem,
+			model:      txmodel.NewModel(),
 			multiShard: true,
 			shardOf: map[logentry.LSN]ids.ShardID{
 				lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnG0: ids.ShardID(string(shardmap.GlobalID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)),
@@ -270,15 +278,13 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 				SharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
 				SharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
 			}),
-			skipSerial: map[logentry.LSN]bool{},
-			sendsOf:    map[logentry.LSN][]int{},
 		}
-		if _, ok := c.reorderSharedCommits(c.lsns); ok {
+		if _, ok := sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), c.idem.LSNs()); ok {
 			t.Fatalf("reorderSharedCommits accepted cycle G1 -> M2 -> D0 -> D1 -> G1")
 		}
 		// Removing alta from G1's scope breaks the G1 -> M2 edge so M2 -> D0 -> D1 -> G1 is valid.
 		c.shared.RecordCommitScope(lsnG1, &objectScope{Tables: map[string]bool{"sh_cfg": true}})
-		order, ok := c.reorderSharedCommits(c.lsns)
+		order, ok := sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), c.idem.LSNs())
 		if !ok {
 			t.Fatalf("reorderSharedCommits rejected valid acyclic order after removing alta from G1")
 		}
@@ -310,7 +316,7 @@ func sharedRenameSchedule(t *testing.T, fixture string, g1, m2 [2]int, readers .
 	last := map[logentry.LSN]bool{}
 	var moved []history.Commit
 	for k := range readers {
-		lsn := c0.committed[first+k][0]
+		lsn := c0.idem.Committed(first + k)[0]
 		last[lsn] = true
 		moved = append(moved, commits[slices.IndexFunc(commits, func(cm history.Commit) bool { return cm.LSN == lsn })])
 	}
@@ -392,16 +398,16 @@ func TestSharedReadAcrossRenameLinearizesAtAnEarlierShard0State(t *testing.T) {
 				t.Fatalf("D1 across the rename, which read the state of G0, is reported: %v", c.Violations())
 			}
 			n := len(ops)
-			g0, d1 := c.committed[n-4][0], c.committed[n-3][0]
+			g0, d1 := c.idem.Committed(n - 4)[0], c.idem.Committed(n - 3)[0]
 			if got := c.shared.SharedSeenAt(d1); got != g0 {
 				t.Fatalf("D1 at LSN %d read sh_cfg at LSN %d, want G0 at LSN %d", d1, got, g0)
 			}
-			order, ok := c.reorderSharedCommits(c.lsns)
+			order, ok := sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), c.idem.LSNs())
 			if !ok {
 				t.Fatal("the commits have no serial order")
 			}
-			m2 := c.committed[n-1][0]
-			steps, bound := c.boundSteps[d1]
+			m2 := c.idem.Committed(n - 1)[0]
+			steps, bound := c.idem.BoundSteps(d1)
 			if f.name == "" {
 				if bound || slices.Index(order, d1) > slices.Index(order, m2) {
 					t.Fatalf("D1 runs as %v after M2 in %v, want its own statements before M2", steps, order)
@@ -458,11 +464,11 @@ func TestSharedReadsOfOneShardAcrossRenameLinearizeBeforeIt(t *testing.T) {
 			if len(c.Violations()) > 0 {
 				t.Fatalf("D0 and D1 across the rename, which read the state of G0, are reported: %v", c.Violations())
 			}
-			g0, d0, d1, m2 := c.committed[1][0], c.committed[2][0], c.committed[3][0], c.committed[5][0]
+			g0, d0, d1, m2 := c.idem.Committed(1)[0], c.idem.Committed(2)[0], c.idem.Committed(3)[0], c.idem.Committed(5)[0]
 			if c.shardOf[d0] != c.shardOf[d1] {
 				t.Fatalf("D0 commits on %s and D1 on %s, want one Data Shard", c.shardOf[d0], c.shardOf[d1])
 			}
-			order, ok := c.reorderSharedCommits(c.lsns)
+			order, ok := sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), c.idem.LSNs())
 			if !ok {
 				t.Fatal("the commits have no serial order")
 			}
@@ -470,7 +476,7 @@ func TestSharedReadsOfOneShardAcrossRenameLinearizeBeforeIt(t *testing.T) {
 				if got := c.shared.SharedSeenAt(d); got != g0 {
 					t.Fatalf("the commit at LSN %d read sh_cfg at LSN %d, want G0 at LSN %d", d, got, g0)
 				}
-				if steps, bound := c.boundSteps[d]; bound || slices.Index(order, d) > slices.Index(order, m2) {
+				if steps, bound := c.idem.BoundSteps(d); bound || slices.Index(order, d) > slices.Index(order, m2) {
 					t.Fatalf("the commit at LSN %d runs as %v in %v, want its own statements before M2", d, steps, order)
 				}
 			}
@@ -523,9 +529,9 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	if len(cClean.Violations()) > 0 {
 		t.Fatalf("clean nominal type script violations: %v", cClean.Violations())
 	}
-	g0LSN := cClean.committed[1][0]
-	createTypeLSN := cClean.committed[3][0]
-	dropTypeLSN := cClean.committed[4][0]
+	g0LSN := cClean.idem.Committed(1)[0]
+	createTypeLSN := cClean.idem.Committed(3)[0]
+	dropTypeLSN := cClean.idem.Committed(4)[0]
 	metaChanged := cClean.shared.CopyMetaChanged()
 	if !metaChanged[createTypeLSN].Types["nom_v"] {
 		t.Fatalf("CREATE TYPE metaChanged[%d].Types = %v, want nom_v", createTypeLSN, metaChanged[createTypeLSN].Types)
@@ -550,24 +556,28 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 		{"unnest_nested_type", readUnnest},
 	} {
 		t.Run("commit_scope_"+tc.name, func(t *testing.T) {
+			probeOps := []history.Op{{ID: 1, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.TransactionRequest{}}}}
+			probes := probecheck.NewChecker(1)
+			probes.Statements()[0] = []syntax.Statement{tc.stmt}
 			probe := &TxChecker{
-				ops:        []history.Op{{ID: 1, Request: &history.Request{Tenant: opt.Some("tenant-1"), Body: history.TransactionRequest{}}}},
-				statements: [][]syntax.Statement{{tc.stmt}},
+				ops:        probeOps,
+				probes:     probes,
+				idem:       idempotency.NewTracker(1),
 				model:      cClean.model,
 				multiShard: true,
 				shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
-					MetaLSNs:     []logentry.LSN{cClean.committed[0][0], createTypeLSN},
+					MetaLSNs:     []logentry.LSN{cClean.idem.Committed(0)[0], createTypeLSN},
 					Shard0LSNs:   cClean.shared.Shard0LSNs(),
 					MaxSharedLSN: map[ids.ShardID]logentry.LSN{s1: g0LSN},
 					MetaChanged:  metaChanged,
 				}),
 			}
-			sc := probe.extractOpScope(0)
+			sc := sharedcheck.ExtractOpScope(probe.sharedEnv(), 0)
 			if sc.All || !sc.Types["nom_v"] {
 				t.Fatalf("extractOpScope(%s) = %+v, want Types[nom_v]=true and All=false", tc.name, sc)
 			}
 			probe.shared.RecordCommitScope(d1LSN, sc)
-			cands := probe.sharedCommitCandidates(s1, d1LSN)
+			cands := sharedcheck.SharedCommitCandidates(&probe.shared, s1, d1LSN)
 			for _, cand := range cands {
 				if cand < createTypeLSN {
 					t.Fatalf("sharedCommitCandidates allowed s0=%d < CREATE TYPE LSN %d for %s (cands=%v)", cand, createTypeLSN, tc.name, cands)
@@ -575,7 +585,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 			}
 			// Without nom_v in the commit scope, G0 (< createTypeLSN) is allowed.
 			probe.shared.RecordCommitScope(d1LSN, &objectScope{Tables: map[string]bool{"sh_cfg": true}})
-			if !slices.Contains(probe.sharedCommitCandidates(s1, d1LSN), g0LSN) {
+			if !slices.Contains(sharedcheck.SharedCommitCandidates(&probe.shared, s1, d1LSN), g0LSN) {
 				t.Fatalf("expected G0=%d in candidates when commit does not reference nom_v", g0LSN)
 			}
 		})
@@ -596,21 +606,26 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				lsnCreate logentry.LSN = 2
 				lsnDrop   logentry.LSN = 3
 			)
-			m := newTxModel()
-			m.versions["sh_cfg"] = []*tableVersion{{lsn: lsnM1}}
+			m := txmodel.NewModel()
+			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"sh_cfg": {{LSN: lsnM1, Table: nil, Rows: nil}}})
 			roOps := []history.Op{
 				{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 				{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 				{ID: 3, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 				{ID: 4, Invoked: 10, Ended: 12, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 			}
+			idem := idempotency.NewTracker(4)
+			idem.Index().Group = []int{-1, -1, -1, -1}
+			for opIdx, lsn := range []logentry.LSN{lsnM1, lsnCreate, lsnDrop} {
+				idem.RecordCommit(lsn, opt.None[time.Time]())
+				idem.RecordMarkerCommit(roOps, lsn, opIdx)
+			}
+			probes := probecheck.NewChecker(4)
+			probes.Statements()[3] = []syntax.Statement{tc.stmt}
 			rc := &TxChecker{
 				ops:        roOps,
-				lsns:       []logentry.LSN{lsnM1, lsnCreate, lsnDrop},
-				commitOp:   map[logentry.LSN]int{lsnM1: 0, lsnCreate: 1, lsnDrop: 2},
-				committed:  map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnCreate}, 2: {lsnDrop}},
-				idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1}},
-				statements: [][]syntax.Statement{nil, nil, nil, {tc.stmt}},
+				idem:       idem,
+				probes:     probes,
 				model:      m,
 				multiShard: true,
 				shardOf:    map[logentry.LSN]ids.ShardID{lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnCreate: ids.ShardID(string(shardmap.MetaID)), lsnDrop: ids.ShardID(string(shardmap.MetaID))},
@@ -623,7 +638,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 					},
 				}),
 			}
-			slots := rc.reorderedReadSlots(3, []observation{{Spec: readSpec{Tables: []string{"sh_cfg"}}}}, rc.lsns, []int{0, 1, 2})
+			slots := sharedcheck.ReorderedReadSlots(&rc.shared, rc.sharedEnv(), 3, []observation{{Spec: readSpec{Tables: []string{"sh_cfg"}}}}, rc.idem.LSNs(), []int{0, 1, 2})
 			// Must require slot >= 2 (after lsnCreate, which ended at 6 <= 10) and
 			// cap before lsnDrop (started at 20 > 12), yielding only slot 2.
 			if !slices.Equal(slots, []int{2}) {
@@ -669,24 +684,31 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.ops = append(slices.Clone(c.ops), history.Op{
-		ID:      99,
-		Worker:  0,
-		Invoked: setupOps[len(setupOps)-1].Ended + 1,
-		Ended:   setupOps[len(setupOps)-1].Ended + 2,
-		Outcome: history.OK,
-		Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT * FROM tn0 ORDER BY k"}}},
+		ID:       99,
+		Worker:   0,
+		Invoked:  setupOps[len(setupOps)-1].Ended + 1,
+		Ended:    setupOps[len(setupOps)-1].Ended + 2,
+		Outcome:  history.OK,
+		Request:  &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "CROSS TENANT SELECT * FROM tn0 ORDER BY k"}}},
+		Response: &history.Response{},
 	})
-	c.idem.Marker = make([]int64, len(c.ops))
-	c.idem.ByMarker = map[int64]int{}
-	if err := c.readRequests(); err != nil {
+	c.idem = idempotency.NewTracker(len(c.ops))
+	c.probes = probecheck.NewChecker(len(c.ops))
+	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
 		t.Fatal(err)
 	}
 	lastSetupLSN := setupCommits[len(setupCommits)-1].LSN
-	c.committed[0] = []logentry.LSN{lastSetupLSN}
-	tn0 := c.model.version("tn0", lastSetupLSN).table
-	if tn0 == nil {
+	c.idem.Index().Group = make([]int, len(c.ops))
+	for idx := range c.idem.Index().Group {
+		c.idem.Index().Group[idx] = -1
+	}
+	c.idem.RecordCommit(lastSetupLSN, opt.None[time.Time]())
+	c.idem.RecordMarkerCommit(c.ops, lastSetupLSN, 0)
+	tn0tv := c.model.Version("tn0", lastSetupLSN)
+	if tn0tv == nil || tn0tv.Table == nil {
 		t.Fatal("tn0 table missing from setup model")
 	}
+	tn0 := tn0tv.Table
 
 	var curRows [][]history.Value
 	nextLSN := lastSetupLSN + 1
@@ -694,19 +716,21 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	// Build 11 rounds across the 4 shards; record a snapshot near round 5
 	// with a 1-commit skew on shards[1] and shards[2].
 	var roundLSNs [11][4]logentry.LSN
+	var versions []*txmodel.TableVersion
 	for r := range 11 {
 		for sIdx, sid := range shards {
 			tn := byShard[sid]
 			k := int64(r*10 + sIdx + 1)
 			row := []history.Value{history.StringValue(tn), history.Int64Value(k), history.StringValue(fmt.Sprintf("w-%d-%d", r, sIdx)), history.BoolValue(true), history.Int64Value(100)}
 			curRows = append(slices.Clone(curRows), row)
-			c.lsns = append(c.lsns, nextLSN)
+			c.idem.RecordCommit(nextLSN, opt.None[time.Time]())
 			c.shardOf[nextLSN] = ids.ShardID(sid)
-			c.model.versions["tn0"] = append(c.model.versions["tn0"], &tableVersion{lsn: nextLSN, table: tn0, rows: slices.Clone(curRows)})
+			versions = append(versions, &txmodel.TableVersion{LSN: nextLSN, Table: tn0, Rows: slices.Clone(curRows)})
 			roundLSNs[r][sIdx] = nextLSN
 			nextLSN++
 		}
 	}
+	applyVersionsFixture(t, c.model, map[string][]*txmodel.TableVersion{"tn0": versions})
 	midTarget = map[string]logentry.LSN{
 		shards[0]: roundLSNs[5][0],
 		shards[1]: roundLSNs[6][1], // +1 ahead of pivot
@@ -717,35 +741,31 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	// Build expected rows for midTarget.
 	var wantRows [][]history.Value
 	for _, sid := range shards {
-		sv := c.model.version("tn0", midTarget[sid])
-		for _, row := range sv.rows {
+		sv := c.model.Version("tn0", midTarget[sid])
+		for _, row := range sv.Rows {
 			if tn, ok := sqlmodel.RowTenant(tn0, row); ok && tn != "" && sqlmodel.ShardOfTenant(sm, tn) == sid {
 				wantRows = append(wantRows, row)
 			}
 		}
 	}
 
-	q, ok := c.statements[1][0].(*syntax.Query)
-	if !ok {
-		t.Fatalf("statement type = %T, want *syntax.Query", c.statements[1][0])
+	c.ops[1].Response = &history.Response{Results: []history.StepResult{{Rows: wantRows}}}
+	c.findings = checkcore.Findings{}
+	if err := c.probes.CheckReads(c.probeEnv()); err != nil {
+		t.Fatalf("CheckReads: %v", err)
 	}
-	spec := readSpec{Q: q, Tables: []string{"tn0"}}
-	done := []int{0}
-	matched, err := c.matchCrossTenantIn(1, []observation{{Spec: spec, Exists: true, Rows: history.RowSet(wantRows)}}, done)
-	if err != nil {
-		t.Fatalf("matchCrossTenantIn: %v", err)
-	}
-	if !matched {
-		t.Fatal("matchCrossTenantIn returned false on wide skewed multi-shard snapshot, want true")
+	if len(c.Violations()) != 0 {
+		t.Fatalf("CheckReads reported violations %v on wide skewed multi-shard snapshot, want none", c.Violations())
 	}
 
-	// A bogus row that never existed on any shard must still return false.
+	// A bogus row that never existed on any shard must still produce a violation.
 	bogusRows := append(slices.Clone(wantRows), []history.Value{history.StringValue(byShard[shards[0]]), history.Int64Value(99999), history.StringValue("bogus"), history.BoolValue(false), history.Int64Value(1)})
-	bogusMatched, err := c.matchCrossTenantIn(1, []observation{{Spec: spec, Exists: true, Rows: history.RowSet(bogusRows)}}, done)
-	if err != nil {
-		t.Fatalf("matchCrossTenantIn bogus: %v", err)
+	c.ops[1].Response = &history.Response{Results: []history.StepResult{{Rows: bogusRows}}}
+	c.findings = checkcore.Findings{}
+	if err := c.probes.CheckReads(c.probeEnv()); err != nil {
+		t.Fatalf("CheckReads bogus: %v", err)
 	}
-	if bogusMatched {
-		t.Fatal("matchCrossTenantIn returned true for nonexistent row, want false")
+	if len(c.Violations()) == 0 {
+		t.Fatal("CheckReads returned no violations for nonexistent row, want TX-4")
 	}
 }

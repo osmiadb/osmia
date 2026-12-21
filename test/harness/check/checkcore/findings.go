@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // Scenes holds the number of times that each scene happened in a run.
@@ -74,7 +75,39 @@ const (
 	// a Consumer on a shard while another tenant of it with events to
 	// deliver had a fence.
 	SceneFenceFairSkipped = "fence_fair_share_skipped_fenced"
+	// SceneManagerAndReports is a DELETE that removes a row and a row whose
+	// link names it.
+	SceneManagerAndReports = "manager_and_reports_in_one_delete"
+	// SceneEqualNumbers is a committed AUTO_INCREMENT number shared across two
+	// tenants of a tenanted table.
+	SceneEqualNumbers = "equal_auto_increment_keys_in_two_tenants"
+	// SceneEventsDropColumnReadOnly and the following event-alter scene names
+	// count online evolution scenarios on Streams and Queues.
+	SceneEventsDropColumnReadOnly         = "events_drop_column_read_only_commit"
+	SceneEventsDropColumnDisjointEmit     = "events_drop_column_disjoint_emit_commit"
+	SceneEventsDropColumnEmitRejected     = "events_drop_column_emit_rejected"
+	SceneEventsDropColumnReadEmitConflict = "events_drop_column_read_emit_conflict"
+	SceneEventsUsedPartEmitConflict       = "events_used_part_emit_conflict"
+	SceneEventsUnusedPartEmitCommit       = "events_unused_part_emit_commit"
+	SceneEventsAddColumnEmitCommit        = "events_add_column_emit_commit"
+	SceneEventsOriginRead                 = "events_origin_read"
+	SceneEventsScheduledOrigin            = "events_scheduled_origin_read"
+	SceneEventsOriginAfterRestart         = "events_origin_read_after_restart"
+	SceneEventsDroppedHidden              = "events_dropped_column_hidden"
+	SceneEventsDropOldest                 = "events_drop_oldest_append"
 )
+
+// EventStraddleScenes holds the scene of a Transaction of each kind across a
+// change of a Stream or a Queue that ended as the rules of the changes say.
+var EventStraddleScenes = map[string]string{
+	workload.StraddleReadOnly:         SceneEventsDropColumnReadOnly,
+	workload.StraddleDisjointWrite:    SceneEventsDropColumnDisjointEmit,
+	workload.StraddleWriteDropped:     SceneEventsDropColumnEmitRejected,
+	workload.StraddleReadDroppedWrite: SceneEventsDropColumnReadEmitConflict,
+	workload.StraddleUsedPartWrite:    SceneEventsUsedPartEmitConflict,
+	workload.StraddleUnusedPartWrite:  SceneEventsUnusedPartEmitCommit,
+	workload.StraddleAddColumnWrite:   SceneEventsAddColumnEmitCommit,
+}
 
 // Findings is an append-only collector of violations and scene counts.
 type Findings struct {

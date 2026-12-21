@@ -35,33 +35,25 @@ const (
 
 // The scenes of the online changes of Streams and Queues.
 const (
-	SceneEventsDropColumnReadOnly         = "events_drop_column_read_only_commit"
-	SceneEventsDropColumnDisjointEmit     = "events_drop_column_disjoint_emit_commit"
-	SceneEventsDropColumnEmitRejected     = "events_drop_column_emit_rejected"
-	SceneEventsDropColumnReadEmitConflict = "events_drop_column_read_emit_conflict"
-	SceneEventsUsedPartEmitConflict       = "events_used_part_emit_conflict"
-	SceneEventsUnusedPartEmitCommit       = "events_unused_part_emit_commit"
-	SceneEventsAddColumnEmitCommit        = "events_add_column_emit_commit"
-	SceneEventsOriginRead                 = "events_origin_read"
-	SceneEventsScheduledOrigin            = "events_scheduled_origin_read"
-	SceneEventsOriginAfterRestart         = "events_origin_read_after_restart"
-	SceneEventsDroppedHidden              = "events_dropped_column_hidden"
-	SceneEventsDropOldest                 = "events_drop_oldest_append"
+	SceneEventsDropColumnReadOnly         = checkcore.SceneEventsDropColumnReadOnly
+	SceneEventsDropColumnDisjointEmit     = checkcore.SceneEventsDropColumnDisjointEmit
+	SceneEventsDropColumnEmitRejected     = checkcore.SceneEventsDropColumnEmitRejected
+	SceneEventsDropColumnReadEmitConflict = checkcore.SceneEventsDropColumnReadEmitConflict
+	SceneEventsUsedPartEmitConflict       = checkcore.SceneEventsUsedPartEmitConflict
+	SceneEventsUnusedPartEmitCommit       = checkcore.SceneEventsUnusedPartEmitCommit
+	SceneEventsAddColumnEmitCommit        = checkcore.SceneEventsAddColumnEmitCommit
+	SceneEventsOriginRead                 = checkcore.SceneEventsOriginRead
+	SceneEventsScheduledOrigin            = checkcore.SceneEventsScheduledOrigin
+	SceneEventsOriginAfterRestart         = checkcore.SceneEventsOriginAfterRestart
+	SceneEventsDroppedHidden              = checkcore.SceneEventsDroppedHidden
+	SceneEventsDropOldest                 = checkcore.SceneEventsDropOldest
 	SceneEventsLimitRejected              = "events_lowered_limit_rejected"
 	SceneEventsAlterProbe                 = "events_alter_probe_rejected"
 )
 
 // EventStraddleScenes holds the scene of a Transaction of each kind across a
 // change of a Stream or a Queue that ended as the rules of the changes say.
-var EventStraddleScenes = map[string]string{
-	workload.StraddleReadOnly:         SceneEventsDropColumnReadOnly,
-	workload.StraddleDisjointWrite:    SceneEventsDropColumnDisjointEmit,
-	workload.StraddleWriteDropped:     SceneEventsDropColumnEmitRejected,
-	workload.StraddleReadDroppedWrite: SceneEventsDropColumnReadEmitConflict,
-	workload.StraddleUsedPartWrite:    SceneEventsUsedPartEmitConflict,
-	workload.StraddleUnusedPartWrite:  SceneEventsUnusedPartEmitCommit,
-	workload.StraddleAddColumnWrite:   SceneEventsAddColumnEmitCommit,
-}
+var EventStraddleScenes = checkcore.EventStraddleScenes
 
 // EventAlterSceneNames are the scenes of the online changes of the
 // definitions of the Streams and the Queues.

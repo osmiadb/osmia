@@ -18,9 +18,9 @@ const (
 	SceneTenantNumbers                   = "auto_increment_in_tenants_overlap"
 	SceneParentDeleteChildInsert         = "parent_delete_and_child_insert_overlap"
 	SceneParentDeleteChildInsertNoTenant = "parent_delete_and_child_insert_overlap_without_tenant"
-	SceneManagerAndReports               = "manager_and_reports_in_one_delete"
+	SceneManagerAndReports               = checkcore.SceneManagerAndReports
 	ScenePathsWithoutTenant              = "paths_and_children_without_tenant"
-	SceneEqualNumbers                    = "equal_auto_increment_keys_in_two_tenants"
+	SceneEqualNumbers                    = checkcore.SceneEqualNumbers
 	SceneSetAutoIncrementRaised          = "set_auto_increment_raised"
 	SceneSetAutoIncrementKept            = "set_auto_increment_kept"
 	SceneNumberAfterRaise                = "number_after_set_auto_increment"

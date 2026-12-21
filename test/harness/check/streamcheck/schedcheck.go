@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -482,17 +481,11 @@ func receiptNames(text string, ce *committedEvent) string {
 
 // isDescriptorKey reports whether key is the key of a definition of an
 // object of the catalog.
-func IsDescriptorKey(key []byte) bool { return bytes.HasPrefix(key, keys.Descriptor.Tag()) }
+func IsDescriptorKey(key []byte) bool { return checkcore.IsDescriptorKey(key) }
 
 // droppedObject returns the object whose definition the delete of key
 // deletes. ok is false for another key.
-func DroppedObject(key []byte) (catalog.ObjectID, bool) {
-	if !IsDescriptorKey(key) {
-		return 0, false
-	}
-	id, err := catalog.DecodeDescriptorKey(key)
-	return id, err == nil
-}
+func DroppedObject(key []byte) (catalog.ObjectID, bool) { return checkcore.DroppedObject(key) }
 
 // checkScheduledRead checks the event e that the statement j of operation i
 // read with scheduled_events(), which is the committed event ce: its receipt

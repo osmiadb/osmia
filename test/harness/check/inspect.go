@@ -1,11 +1,9 @@
 package check
 
 import (
-	"slices"
-
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -18,19 +16,17 @@ import (
 // that ran across a rename, in the names of the state before its entry
 // (renamedSteps), and false for another commit.
 func (c *TxChecker) BoundSteps(lsn logentry.LSN) ([]history.Step, bool) {
-	steps, ok := c.boundSteps[lsn]
-	return slices.Clone(steps), ok
+	return c.idem.BoundSteps(lsn)
 }
 
 // CommitOp returns the operation of the commit at lsn of a batch, and false
 // for another commit.
 func (c *TxChecker) CommitOp(lsn logentry.LSN) (int, bool) {
-	i, ok := c.commitOp[lsn]
-	return i, ok
+	return c.idem.CommitOp(lsn)
 }
 
 // Committed returns the LSNs of the commits of operation i.
-func (c *TxChecker) Committed(i int) []logentry.LSN { return slices.Clone(c.committed[i]) }
+func (c *TxChecker) Committed(i int) []logentry.LSN { return c.idem.Committed(i) }
 
 // ShardCausalFloor returns the lowest Shard 0 state that the commit at lsn
 // on a Data Shard follows.
@@ -48,7 +44,7 @@ func (c *TxChecker) MetaLSNs() []logentry.LSN { return c.shared.MetaLSNs() }
 // MatchedSharedSnap returns the Shard 0 state and the state of the Data
 // Shard of the tenant that the reads of operation i matched.
 func (c *TxChecker) MatchedSharedSnap(i int) (shard0, tenant logentry.LSN, ok bool) {
-	s, ok := c.matchedSharedSnap[i]
+	s, ok := c.probes.MatchedSharedSnap(i)
 	return s.Shard0, s.Tenant, ok
 }
 
@@ -56,40 +52,15 @@ func (c *TxChecker) MatchedSharedSnap(i int) (shard0, tenant logentry.LSN, ok bo
 // operation i, whose commit is at lsn, with the numbers of the
 // AUTO_INCREMENT columns of the commit.
 func (c *TxChecker) SerialNumbers(i int, lsn logentry.LSN) []history.Step {
-	return tablecheck.SerialNumbers(c.modelView(), c.statements[i], c.entryReads, lsn, *c.ops[i].Request, c.numbers[lsn])
+	return tablecheck.SerialNumbers(c.modelView(), c.probes.Statements()[i], c.probes.EntryReads(), lsn, *c.ops[i].Request, c.tables.Numbers(lsn))
 }
 
 // CommitView is what the checks decode of a commit: the markers of its
 // entry, and the tables of the names of the state after it.
-type CommitView struct {
-	Markers []int64
-	Tables  map[string]*catalog.Table
-}
+type CommitView = txmodel.CommitView
 
 // CommitViews decodes the commits in their order as the checks do, and
 // returns what they decode of each.
 func CommitViews(commits []history.Commit) ([]CommitView, error) {
-	m := newTxModel()
-	out := make([]CommitView, 0, len(commits))
-	for _, cm := range commits {
-		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
-		if err != nil {
-			return nil, err
-		}
-		ch, err := m.decode(e)
-		if err != nil {
-			return nil, err
-		}
-		v := CommitView{Markers: ch.markers(m), Tables: map[string]*catalog.Table{}}
-		if err := m.apply(cm.LSN, ch); err != nil {
-			return nil, err
-		}
-		for name, id := range m.names {
-			if t := m.tables[id]; t != nil {
-				v.Tables[name] = t
-			}
-		}
-		out = append(out, v)
-	}
-	return out, nil
+	return txmodel.DecodeCommitViews(commits)
 }

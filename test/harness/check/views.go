@@ -2,195 +2,38 @@ package check
 
 import (
 	"iter"
-	"maps"
-	"slices"
-	"sort"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
+	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
+	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 var (
-	_ checkcore.ModelView       = txModelView{}
 	_ checkcore.EventSchemaView = eventSchemaView{}
 	_ checkcore.StreamView      = (*streamcheck.Checker)(nil)
 	_ checkcore.FenceView       = (*fencecheck.Checker)(nil)
 	_ checkcore.ConsumerView    = (*consumercheck.Checker)(nil)
 )
 
-func makeTableVersionView(tv *tableVersion) checkcore.TableVersionView {
-	return checkcore.NewTableVersionView(tv.lsn, tv.table, tv.keyed, tv.rows)
-}
-
-type txModelView struct {
-	m *txModel
-}
-
-func (v txModelView) CatalogClone() *sqlmodel.Catalog { return v.m.catalog().Clone() }
-
-func (v txModelView) CatalogAt(lsn logentry.LSN) (*sqlmodel.Catalog, error) {
-	return v.m.catalogAt(lsn)
-}
-
-func (v txModelView) TypeNames() iter.Seq[string] {
-	return maps.Keys(v.m.typeNames)
-}
-
-func (v txModelView) TypeByName(name string) (catalog.NominalType, bool) {
-	id, ok := v.m.typeNames[name]
-	if !ok {
-		return catalog.NominalType{}, false
-	}
-	nt := v.m.types[id]
-	if nt == nil {
-		return catalog.NominalType{}, false
-	}
-	return *nt.Clone(), true
-}
-
-func (v txModelView) TableID(name string) (catalog.ObjectID, bool) {
-	id, ok := v.m.names[name]
-	return id, ok && id != 0
-}
-
-func (v txModelView) TableByID(id catalog.ObjectID) (catalog.Table, bool) {
-	t := v.m.tables[id]
-	if t == nil {
-		return catalog.Table{}, false
-	}
-	return *t.Clone(), true
-}
-
-func (v txModelView) LatestTable(name string) (catalog.Table, bool) {
-	if id, ok := v.m.names[name]; ok {
-		if t := v.m.tables[id]; t != nil {
-			return *t.Clone(), true
-		}
-	}
-	vs := v.m.versions[name]
-	for k := len(vs) - 1; k >= 0; k-- {
-		if vs[k].table != nil {
-			return *vs[k].table.Clone(), true
-		}
-	}
-	return catalog.Table{}, false
-}
-
-func (v txModelView) NamedTableIDs() iter.Seq[catalog.ObjectID] {
-	return maps.Values(v.m.names)
-}
-
-func (v txModelView) TableIDs() iter.Seq[catalog.ObjectID] {
-	return maps.Keys(v.m.rows)
-}
-
-func (v txModelView) NamedTables(id catalog.ObjectID) []string {
-	var out []string
-	for name, tid := range v.m.names {
-		if tid == id {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-func (v txModelView) IDsNamed(name string) []catalog.ObjectID {
-	return slices.Collect(maps.Keys(v.m.ids[name]))
-}
-
-func (v txModelView) Linked(names []string) []string {
-	return v.m.linked(names)
-}
-
-func (v txModelView) Version(name string, lsn logentry.LSN) (checkcore.TableVersionView, bool) {
-	vs := v.m.versions[name]
-	k := sort.Search(len(vs), func(k int) bool { return vs[k].lsn > lsn })
-	if k == 0 {
-		return checkcore.TableVersionView{}, false
-	}
-	return makeTableVersionView(vs[k-1]), true
-}
-
-func (v txModelView) VersionOf(id catalog.ObjectID, lsn logentry.LSN) (checkcore.TableVersionView, bool) {
-	for name := range v.m.named[id] {
-		vs := v.m.versions[name]
-		k := sort.Search(len(vs), func(k int) bool { return vs[k].lsn > lsn })
-		if k > 0 && vs[k-1].table != nil && vs[k-1].table.ID == id {
-			return makeTableVersionView(vs[k-1]), true
-		}
-	}
-	return checkcore.TableVersionView{}, false
-}
-
-func (v txModelView) VersionLSNs(name string) iter.Seq[logentry.LSN] {
-	return func(yield func(logentry.LSN) bool) {
-		for _, tv := range v.m.versions[name] {
-			if !yield(tv.lsn) {
-				return
-			}
-		}
-	}
-}
-
-func (v txModelView) TenantColumn(name string) (col string, typeID uint64, ok bool) {
-	return v.m.tenantColumn(name)
-}
-
-func (v txModelView) Renames() []sqlmodel.Rename { return v.m.renames }
-
-func (v txModelView) FwdChunk(key string) ([]byte, bool) {
-	b, ok := v.m.fwdChunks[key]
-	return b, ok
-}
-
-func (v txModelView) Rows(id catalog.ObjectID) iter.Seq2[string, uint64] {
-	return func(yield func(string, uint64) bool) {
-		for rawKey, sr := range v.m.rows[id] {
-			if !yield(rawKey, sr.rowID) {
-				return
-			}
-		}
-	}
-}
-
-func (v txModelView) RowIDOf(id catalog.ObjectID, rawKey string) (uint64, bool) {
-	sr, ok := v.m.rows[id][rawKey]
-	if !ok {
-		return 0, false
-	}
-	return sr.rowID, true
-}
-
-func (v txModelView) HasRow(id catalog.ObjectID, rawKey string) bool {
-	_, ok := v.m.rows[id][rawKey]
-	return ok
-}
-
-func (v txModelView) Changes(obs []checkcore.Observation, lower, upper logentry.LSN) []logentry.LSN {
-	return v.m.changes(obs, lower, upper)
-}
-
-func (v txModelView) MatchesWithSource(obs []checkcore.Observation, srcOf func(tn string) checkcore.Source, wholeLSN logentry.LSN, tokenBounds map[string]checkcore.PageBoundary) (bool, error) {
-	return v.m.matchesWithSource(obs, srcOf, wholeLSN, tokenBounds)
-}
-
-func (v txModelView) Source(lsn logentry.LSN, tn string) checkcore.Source {
-	return v.m.source(lsn, tn)
-}
-
 type eventSchemaView struct {
 	c *TxChecker
 }
 
 func (e eventSchemaView) EventsCatalog(tables *sqlmodel.Catalog, at logentry.LSN) (*sqlmodel.Catalog, error) {
-	return e.c.eventsCatalog(tables, at)
+	return e.c.ddl.EventsCatalog(tables, at, e.c.streams.StreamTableNames, e.c.streams.StreamTable)
 }
 
 func (e eventSchemaView) StreamTable(name string) (catalog.Table, bool) {
@@ -222,51 +65,147 @@ func (e eventSchemaView) ScheduleDef(id catalog.ObjectID) (catalog.Schedule, boo
 }
 
 func (e eventSchemaView) EventDefAt(id catalog.ObjectID, at logentry.LSN) (sqlmodel.EventDef, bool) {
-	if e.c.model == nil || e.c.model.events == nil {
-		return sqlmodel.EventDef{}, false
-	}
-	v, ok := e.c.model.events.hist.VersionAt(id, at)
-	if !ok {
-		return sqlmodel.EventDef{}, false
-	}
-	return v.Def, true
+	return e.c.ddl.EventDefAt(id, at)
 }
 
 func (c *TxChecker) historyIndex() *checkcore.HistoryIndex {
-	c.hist = checkcore.HistoryIndex{
-		Ops:           c.ops,
-		Statements:    c.statements,
-		Refused:       c.refused,
-		Committed:     c.committed,
-		CommitOp:      c.commitOp,
-		MultiAssigned: c.multiAssigned,
-		SkipSerial:    c.skipSerial,
-		SendsOf:       c.sendsOf,
-		LSNs:          c.lsns,
-		LeaderTime:    c.leaderTime,
-		MultiShard:    c.multiShard,
-		ShardOf:       c.shardOf,
-		BoundSteps:    c.boundSteps,
-	}
-	return &c.hist
+	return c.idem.HistoryIndex(c.ops, c.probes.Statements(), c.probes.RefusedMap(), c.multiShard, c.shardOf)
 }
 
 func (c *TxChecker) purgeIndex() *checkcore.PurgeIndex {
-	if c.purgesIdx == nil {
-		c.purgesIdx = checkcore.NewPurgeIndex(c.historyIndex())
-	}
-	return c.purgesIdx
+	return c.idem.PurgeIndex(c.ops, c.probes.Statements(), c.probes.RefusedMap(), c.multiShard, c.shardOf)
 }
 
 func (c *TxChecker) modelView() checkcore.ModelView {
-	return txModelView{m: c.model}
+	return c.model.View(tablecheck.MatchPageResult)
 }
 
 func (c *TxChecker) sharedEnv() sharedcheck.Env {
 	return sharedcheck.Env{
 		History:     c.historyIndex(),
-		Idempotency: &c.idem,
+		Idempotency: c.idem.Index(),
 		Model:       c.modelView(),
-		TokenBounds: c.tokenBounds,
+		TokenBounds: c.probes.TokenBounds(),
 	}
+}
+
+func (c *TxChecker) streamEnv() streamcheck.Env {
+	return streamcheck.Env{
+		History:  c.historyIndex(),
+		Idem:     c.idem.Index(),
+		Purges:   c.purgeIndex(),
+		Model:    c.modelView(),
+		Findings: &c.findings,
+		Hooks:    streamHooks{c: c},
+	}
+}
+
+func (c *TxChecker) consumerEnv() consumercheck.Env {
+	return consumercheck.Env{
+		History:     c.historyIndex(),
+		Idem:        c.idem.Index(),
+		Model:       c.modelView(),
+		EventSchema: eventSchemaView{c: c},
+		Streams:     &c.streams,
+		Fences:      &c.fences,
+		Findings:    &c.findings,
+		Consumes:    c.consumes,
+		Hooks:       consumerHooks{c: c},
+	}
+}
+
+func (c *TxChecker) scheduleEnv() schedulecheck.Env {
+	return schedulecheck.Env{
+		History:     c.historyIndex(),
+		Idem:        c.idem.Index(),
+		EventSchema: eventSchemaView{c: c},
+		Streams:     &c.streams,
+		Consumers:   &c.consumers,
+		Findings:    &c.findings,
+		Consumes:    c.consumes,
+	}
+}
+
+func (c *TxChecker) ddlEnv() ddlcheck.Env {
+	return ddlcheck.Env{
+		History:          c.historyIndex(),
+		Idempotency:      c.idem.Index(),
+		Model:            c.modelView(),
+		Streams:          &c.streams,
+		StreamTable:      c.streams.StreamTable,
+		StreamTableNames: c.streams.StreamTableNames,
+		CheckReadOrder: func(i, j int, name string, read []ddlcheck.ReadOrderEvent) {
+			events := make([]streamcheck.ReadEvent, len(read))
+			for k, e := range read {
+				events[k] = streamcheck.ReadEvent{Seq: e.Seq, Visible: e.Visible}
+			}
+			c.streams.CheckReadOrder(c.streamEnv(), i, j, name, events)
+		},
+		Findings: &c.findings,
+	}
+}
+
+func (c *TxChecker) probeEnv() probecheck.Env {
+	return probecheck.Env{
+		History:         c.historyIndex(),
+		Idempotency:     c.idem.Index(),
+		Model:           c.modelView(),
+		Findings:        &c.findings,
+		Consumes:        c.consumes,
+		StaticRefusal:   staticRefusalAll(c.probes.Statements),
+		WrittenTable:    writtenTable,
+		RowStatement:    rowStatement,
+		DryRunAt:        c.dryRunAt,
+		MatchPageResult: tablecheck.MatchPageResult,
+		ObsReadsShared: func(obs []observation) bool {
+			return sharedcheck.ObsReadsShared(c.modelView(), obs)
+		},
+		MatchTenantShared: func(i int, obs []observation, done []int, accept acceptState) (sharedSnap, bool, error) {
+			return sharedcheck.MatchTenantSharedIn(&c.shared, c.sharedEnv(), i, obs, done, accept)
+		},
+		CompositeSource: c.model.CompositeSource,
+		CommitResults: func(lsn logentry.LSN, op int) (int, []history.StepResult, bool) {
+			return c.idem.CommitResults(c.ops, c.probes.Statements(), lsn, op)
+		},
+		TableChanges: func(tables []string, lower, upper logentry.LSN) []logentry.LSN {
+			return tablecheck.TableChanges(c.modelView(), tables, lower, upper)
+		},
+	}
+}
+
+func extractMetaScope(m *txmodel.Model, mv checkcore.ModelView, ch *txmodel.EntryChanges) *objectScope {
+	return sharedcheck.ExtractMetaScope(mv, sharedcheck.MetaScopeChanges{
+		System:         ch.System,
+		Other:          ch.Other,
+		Ranges:         ch.Ranges,
+		Names:          ch.Names,
+		Tables:         ch.Tables,
+		StreamNames:    ch.StreamNames,
+		Streams:        ch.Streams,
+		TypeNames:      ch.TypeNames,
+		Types:          ch.Types,
+		Consumers:      ch.Consumers,
+		ConsumerNames:  ch.ConsumerNames,
+		DroppedObjects: ch.DroppedObjects,
+		Deletes:        ch.Deletes,
+		StreamNamesOf:  m.StreamNamesOf,
+		TypeNamesOf:    m.TypeNamesOf,
+		HasStreamName:  m.HasStreamName,
+		HasTypeName:    m.HasTypeName,
+	})
+}
+
+func extractCommitScope(env sharedcheck.Env, i int, stmts []syntax.Statement, ch *txmodel.EntryChanges) *objectScope {
+	return sharedcheck.ExtractCommitScope(env, i, stmts, sharedcheck.CommitScopeChanges{
+		Events:      len(ch.Events),
+		ConsumerOps: len(ch.CState),
+		RowTables:   ch.RowTables,
+		DeletedTables: func(yield func(catalog.ObjectID) bool) {
+			for _, ref := range ch.DeletedRows {
+				if !yield(ref.Table) {
+					return
+				}
+			}
+		},
+	})
 }

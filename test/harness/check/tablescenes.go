@@ -38,5 +38,5 @@ func CountRuleScenes(ops []history.Op, events int) Scenes {
 // CountRuleScenes counts the scenes of the load of the rules of the tables
 // on the history that c checked, reusing its parsed statements.
 func (c *TxChecker) CountRuleScenes(events int) Scenes {
-	return tablecheck.CountRuleScenes(c.ops, c.statements, events)
+	return tablecheck.CountRuleScenes(c.ops, c.probes.Statements(), events)
 }

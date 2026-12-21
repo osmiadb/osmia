@@ -1,0 +1,801 @@
+package txmodel
+
+import (
+	"bytes"
+	"fmt"
+	"iter"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
+)
+
+// Model is the content of the tables of the load, as the committed entries
+// build it, at each LSN.
+//
+//exhaustruct:enforce
+type Model struct {
+	// tables holds the definition of each table, and names the ID of the
+	// table of each name of the namespace public. types and typeNames hold the
+	// nominal types of the namespace public.
+	tables    map[catalog.ObjectID]*catalog.Table
+	names     map[string]catalog.ObjectID
+	types     map[catalog.ObjectID]*catalog.NominalType
+	typeNames map[string]catalog.ObjectID
+	// rows holds the rows of each table, by their keys in the Table / State
+	// layer, and keys holds the key of each row of a table by the text of
+	// the key of the row.
+	rows map[catalog.ObjectID]map[string]StoredRow
+	keys map[catalog.ObjectID]map[string]string
+	// versions holds the states of each name, in LSN order, after each
+	// commit that changed it. Before its first version, a name has no
+	// table.
+	versions map[string][]*TableVersion
+	// cat is the catalog of the tables and the types of the state, which
+	// catalog builds when a check first needs it after a change.
+	cat *sqlmodel.Catalog
+	// catalogs holds the catalog of the state at each LSN that a check
+	// bound a statement against (catalogAt).
+	catalogs map[logentry.LSN]*sqlmodel.Catalog
+	// fwdChunks holds the committed 0x00 forward bitmap chunk bytes by raw key.
+	fwdChunks map[string][]byte
+	// streams holds the object ID of the Stream of each name of the
+	// namespace public.
+	streams map[string]catalog.ObjectID
+	// schedules holds the object ID of the Schedule of each name of the
+	// namespace public.
+	schedules map[string]catalog.ObjectID
+	// renames are the renames of the tables and of the columns that the
+	// committed entries made, in their order.
+	renames []sqlmodel.Rename
+	// linkedTo holds the tables that a definition of each table linked to,
+	// in any version of the table so far: a change of a definition can take
+	// a link away, and a state before the change still has it.
+	linkedTo map[catalog.ObjectID]map[catalog.ObjectID]bool
+	// named holds the names that each table had so far, and ids the tables
+	// that each name named so far: a read of a state before a drop or a
+	// rename follows the links of the tables of that state.
+	named map[catalog.ObjectID]map[string]bool
+	ids   map[string]map[catalog.ObjectID]bool
+}
+
+// StoredRow is a row that the Table / State layer holds: the text of its key,
+// which sqlmodel.RowKey returns, and its values.
+//
+//exhaustruct:enforce
+type StoredRow struct {
+	Key    string
+	Values []history.Value
+	RowID  uint64
+}
+
+// TableVersion is the state of a name from LSN up to the next version: the
+// table of the name and its rows, or no table.
+//
+//exhaustruct:enforce
+type TableVersion struct {
+	LSN   logentry.LSN
+	Table *catalog.Table
+	Rows  [][]history.Value
+	// all is the set of the texts of all the rows, which allRows computes
+	// when a read first needs it, and seen holds the rows that a read with
+	// each tenant ID sees, which keyed computes when a read first needs
+	// them.
+	all  []string
+	seen map[string][]sqlmodel.Row
+}
+
+// AllRows returns the set of the texts of all the rows of v.
+func (v *TableVersion) AllRows() []string {
+	if v.all == nil {
+		v.all = history.RowSet(v.Rows)
+	}
+	return v.all
+}
+
+// Keyed returns the rows of v that a read with the tenant ID tn sees, or with
+// none when tn is "", in the order of the texts of their keys.
+func (v *TableVersion) Keyed(tn string) []sqlmodel.Row {
+	if out, ok := v.seen[tn]; ok {
+		return out
+	}
+	if v.seen == nil {
+		v.seen = map[string][]sqlmodel.Row{}
+	}
+	out := v.rowsOf(tn)
+	v.seen[tn] = out
+	return out
+}
+
+// rowsOf returns the rows of v that a read with the tenant ID tn sees, as
+// Keyed does.
+func (v *TableVersion) rowsOf(tn string) []sqlmodel.Row {
+	var out []sqlmodel.Row
+	for _, row := range v.Rows {
+		if tn != "" && !rowTenantIs(v.Table, row, tn) {
+			continue
+		}
+		key, err := sqlmodel.RowKey(v.Table, row)
+		if err != nil {
+			key = history.RowText(row)
+		}
+		out = append(out, sqlmodel.Row{Key: key, Values: row})
+	}
+	slices.SortFunc(out, func(a, b sqlmodel.Row) int { return strings.Compare(a.Key, b.Key) })
+	return out
+}
+
+// NewModel returns an empty Model.
+func NewModel() *Model {
+	return &Model{
+		tables:    map[catalog.ObjectID]*catalog.Table{},
+		names:     map[string]catalog.ObjectID{},
+		types:     map[catalog.ObjectID]*catalog.NominalType{},
+		typeNames: map[string]catalog.ObjectID{},
+		rows:      map[catalog.ObjectID]map[string]StoredRow{},
+		keys:      map[catalog.ObjectID]map[string]string{},
+		versions:  map[string][]*TableVersion{},
+		catalogs:  map[logentry.LSN]*sqlmodel.Catalog{},
+		fwdChunks: map[string][]byte{},
+		streams:   map[string]catalog.ObjectID{},
+		schedules: map[string]catalog.ObjectID{},
+		renames:   nil,
+		linkedTo:  map[catalog.ObjectID]map[catalog.ObjectID]bool{},
+		named:     map[catalog.ObjectID]map[string]bool{},
+		ids:       map[string]map[catalog.ObjectID]bool{},
+		cat:       sqlmodel.NewCatalog(),
+	}
+}
+
+// TableDef returns the current definition of table id, if present.
+func (m *Model) TableDef(id catalog.ObjectID) (*catalog.Table, bool) {
+	t := m.tables[id]
+	return t, t != nil
+}
+
+// AllTableIDs returns the object IDs of all live table definitions in m,
+// including tables that currently hold no rows.
+func (m *Model) AllTableIDs() iter.Seq[catalog.ObjectID] { return maps.Keys(m.tables) }
+
+// TypeDef returns the current definition of nominal type id, if present.
+func (m *Model) TypeDef(id catalog.ObjectID) (*catalog.NominalType, bool) {
+	nt := m.types[id]
+	return nt, nt != nil
+}
+
+// NamedTables returns the current map of public table names to object IDs.
+func (m *Model) NamedTables() iter.Seq2[string, catalog.ObjectID] {
+	return maps.All(m.names)
+}
+
+// StreamNamesOf yields every public stream or queue name currently mapped to id.
+func (m *Model) StreamNamesOf(id catalog.ObjectID) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for name, sid := range m.streams {
+			if sid == id && !yield(name) {
+				return
+			}
+		}
+	}
+}
+
+// TypeNamesOf yields every public nominal type name currently mapped to id.
+func (m *Model) TypeNamesOf(id catalog.ObjectID) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for name, tid := range m.typeNames {
+			if tid == id && !yield(name) {
+				return
+			}
+		}
+	}
+}
+
+// HasStreamName reports whether name is mapped to a non-zero stream or queue ID.
+func (m *Model) HasStreamName(name string) bool { return m.streams[name] != 0 }
+
+// HasTypeName reports whether name is mapped to a non-zero nominal type ID.
+func (m *Model) HasTypeName(name string) bool { return m.typeNames[name] != 0 }
+
+// ScheduleID returns the object ID of Schedule name, if present.
+func (m *Model) ScheduleID(name string) (catalog.ObjectID, bool) {
+	id, ok := m.schedules[name]
+	return id, ok
+}
+
+// PutRow inserts or replaces row r in table id at raw key.
+func (m *Model) PutRow(id catalog.ObjectID, key string, r StoredRow) {
+	if m.rows[id] == nil {
+		m.rows[id], m.keys[id] = map[string]StoredRow{}, map[string]string{}
+	}
+	m.rows[id][key] = r
+	m.keys[id][r.Key] = key
+}
+
+// removeRow removes the row of the table id at the key key.
+func (m *Model) removeRow(id catalog.ObjectID, key string) {
+	r, ok := m.rows[id][key]
+	if !ok {
+		return
+	}
+	delete(m.rows[id], key)
+	if m.keys[id][r.Key] == key {
+		delete(m.keys[id], r.Key)
+	}
+}
+
+// EntryChanges are the changes of one entry to the catalog and the rows.
+//
+//exhaustruct:enforce
+type EntryChanges struct {
+	// Names holds the tables of the names of the namespace public that the
+	// entry writes, and Tables the definitions of the tables that it writes.
+	// TypeNames and Types hold the nominal types that it writes.
+	Names     map[string]catalog.ObjectID
+	Tables    map[catalog.ObjectID]*catalog.Table
+	TypeNames map[string]catalog.ObjectID
+	Types     map[catalog.ObjectID]*catalog.NominalType
+	// Counter says that the entry writes the id_counter.
+	Counter bool
+	// Puts holds the value of each row that the entry writes, by its key,
+	// and RowTables the table of each such key. Stored holds the row that
+	// each such key and value decode to, and Broken why a key and a value do
+	// not decode.
+	Puts      map[string][]byte
+	RowTables map[string]*catalog.Table
+	Stored    map[string]StoredRow
+	Broken    map[string]error
+	// Orphans are the keys of the rows that the entry writes into a table
+	// that has no descriptor, in the order of the entry. The model has no
+	// table to hold them.
+	Orphans [][]byte
+	// Deletes are the keys that the entry deletes, and Other the keys of
+	// any other write. DeletedRows holds the row of each key of Deletes that
+	// is the key of a row of a table with a descriptor, and that decodes.
+	Deletes, Other [][]byte
+	DeletedRows    map[string]RowRef
+	// Records holds the value of each record of an idempotency key that the
+	// entry writes, by its key, and RecordDeletes are the keys of the
+	// records that it deletes.
+	Records       map[string][]byte
+	RecordDeletes [][]byte
+	// Ranges are the ranges of the keys that the entry deletes, in the
+	// order of its mutations.
+	Ranges []logentry.TableDeleteRange
+	// System says that the entry writes the catalog of the instance: the
+	// namespaces.
+	System bool
+	// Entries holds the writes of the entry to the keys of unique entries,
+	// 0x00/0x01 bitmap index entries, and row_id_map entries: true for a write,
+	// and false for a delete. EntryValues holds the raw value of each write.
+	Entries     map[string]bool
+	EntryValues map[string][]byte
+	// Counters holds the values of the counters of the AUTO_INCREMENT
+	// columns that the entry writes, by their keys.
+	Counters map[string][]byte
+	// RowIDCounters holds the values of the row_id_counter keys written by the entry.
+	RowIDCounters map[string][]byte
+	// Streams holds the definitions of the Streams that the entry writes,
+	// and StreamNames the Stream of each name of the namespace public that
+	// it writes.
+	Streams     map[catalog.ObjectID]*catalog.Stream
+	StreamNames map[string]catalog.ObjectID
+	// Queues holds the definitions of the Queues that the entry writes,
+	// whose names StreamNames holds with those of the Streams.
+	Queues map[catalog.ObjectID]*catalog.Queue
+	// Events are the mutations of the entry on the events of the Streams,
+	// in the order of the entry: the appends to the Stream layer and its
+	// deletes, and the writes and the deletes of the keys of the Streams.
+	Events []logentry.Mutation
+	// DroppedObjects are the objects whose definitions the entry deletes.
+	DroppedObjects []catalog.ObjectID
+	// Consumers holds the definitions of the Consumers that the entry
+	// writes, ConsumerNames the Consumer of each name of the namespace
+	// public that it writes, and CState the writes and the deletes of the
+	// keys of the state of the Consumers, and the ranges of them, in the
+	// order of the entry.
+	Consumers     map[catalog.ObjectID]*catalog.Consumer
+	ConsumerNames map[string]catalog.ObjectID
+	CState        []logentry.Mutation
+	// Fences are the writes and the deletes of the keys of the fences of
+	// the tenants, in the order of the entry.
+	Fences []checkcore.FenceWrite
+	// Schedules holds the definitions of the Schedules that the entry
+	// writes, ScheduleNames the Schedule of each name of the namespace
+	// public that it writes, and SchedState the writes and the deletes of
+	// the keys of the state of the firing of the Schedules, in the order of
+	// the entry.
+	Schedules     map[catalog.ObjectID]*catalog.Schedule
+	ScheduleNames map[string]catalog.ObjectID
+	SchedState    []logentry.Mutation
+	// Outbox are the writes and the deletes of the keys of the events of
+	// EMIT ASYNC INTO and of the state of the operational controls, and the
+	// ranges of the keys of those events, in the order of the entry.
+	Outbox []logentry.Mutation
+}
+
+// DecodedCommit is a commit as the first pass decodes it: the entry, its
+// changes on the state before it, its markers, and whether it is an entry
+// that catches a Data Shard up with a version of the catalog of Meta.
+//
+//exhaustruct:enforce
+type DecodedCommit struct {
+	Commit  history.Commit
+	Entry   logentry.Entry
+	Ch      *EntryChanges
+	Markers []int64
+	Sync    bool
+}
+
+// NewEntryChanges returns an empty EntryChanges with all maps initialized.
+func NewEntryChanges() *EntryChanges {
+	return &EntryChanges{
+		Names:          map[string]catalog.ObjectID{},
+		Tables:         map[catalog.ObjectID]*catalog.Table{},
+		TypeNames:      map[string]catalog.ObjectID{},
+		Types:          map[catalog.ObjectID]*catalog.NominalType{},
+		Counter:        false,
+		Puts:           map[string][]byte{},
+		RowTables:      map[string]*catalog.Table{},
+		Stored:         map[string]StoredRow{},
+		Broken:         map[string]error{},
+		Orphans:        nil,
+		Deletes:        nil,
+		Other:          nil,
+		DeletedRows:    map[string]RowRef{},
+		Records:        map[string][]byte{},
+		RecordDeletes:  nil,
+		Ranges:         nil,
+		System:         false,
+		Entries:        map[string]bool{},
+		EntryValues:    map[string][]byte{},
+		Counters:       map[string][]byte{},
+		RowIDCounters:  map[string][]byte{},
+		Streams:        map[catalog.ObjectID]*catalog.Stream{},
+		StreamNames:    map[string]catalog.ObjectID{},
+		Queues:         map[catalog.ObjectID]*catalog.Queue{},
+		Events:         nil,
+		DroppedObjects: nil,
+		Consumers:      map[catalog.ObjectID]*catalog.Consumer{},
+		ConsumerNames:  map[string]catalog.ObjectID{},
+		CState:         nil,
+		Fences:         nil,
+		Schedules:      map[catalog.ObjectID]*catalog.Schedule{},
+		ScheduleNames:  map[string]catalog.ObjectID{},
+		SchedState:     nil,
+		Outbox:         nil,
+	}
+}
+
+// Decode returns the changes of the entry e on the state of m.
+func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
+	ch := NewEntryChanges()
+	var rowPuts []logentry.TablePut
+	for _, eff := range e.Mutations {
+		switch eff := eff.(type) {
+		case logentry.TablePut:
+			switch {
+			case bytes.HasPrefix(eff.Key, keys.Descriptor.Tag()):
+				id, err := catalog.DecodeDescriptorKey(eff.Key)
+				if err != nil {
+					return nil, err
+				}
+				d, err := catalog.DecodeDescriptor(id, eff.Value)
+				if err != nil {
+					return nil, err
+				}
+				switch d := d.(type) {
+				case *catalog.Table:
+					ch.Tables[id] = d
+				case *catalog.NominalType:
+					ch.Types[id] = d
+				case *catalog.Stream:
+					ch.Streams[id] = d
+				case *catalog.Queue:
+					ch.Queues[id] = d
+				case *catalog.Consumer:
+					ch.Consumers[id] = d
+				case *catalog.Schedule:
+					ch.Schedules[id] = d
+				default:
+					ch.System = true
+				}
+			case bytes.HasPrefix(eff.Key, keys.Name.Tag()):
+				ns, name, err := catalog.DecodeNameKey(eff.Key)
+				if err != nil {
+					return nil, err
+				}
+				target, err := catalog.DecodeNameTarget(eff.Value)
+				if err != nil {
+					return nil, err
+				}
+				if ns == catalog.PublicID && target.Kind == catalog.KindType {
+					ch.TypeNames[name] = target.ID
+					continue
+				}
+				if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue) {
+					ch.StreamNames[name] = target.ID
+					continue
+				}
+				if ns == catalog.PublicID && target.Kind == catalog.KindConsumer {
+					ch.ConsumerNames[name] = target.ID
+					continue
+				}
+				if ns == catalog.PublicID && target.Kind == catalog.KindSchedule {
+					ch.ScheduleNames[name] = target.ID
+					continue
+				}
+				if ns != catalog.PublicID || target.Kind != catalog.KindTable {
+					ch.System = true
+					continue
+				}
+				ch.Names[name] = target.ID
+			case bytes.HasPrefix(eff.Key, keys.IdCounter.Tag()):
+				ch.Counter = true
+			case bytes.HasPrefix(eff.Key, keys.TableRow.Tag()):
+				rowPuts = append(rowPuts, eff)
+			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
+				ch.Records[string(eff.Key)] = eff.Value
+			case IsEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
+				ch.Entries[string(eff.Key)] = true
+				ch.EntryValues[string(eff.Key)] = eff.Value
+			case bytes.HasPrefix(eff.Key, keys.AutoIncrement.Tag()):
+				ch.Counters[string(eff.Key)] = eff.Value
+			case bytes.HasPrefix(eff.Key, keys.RowIdCounter.Tag()):
+				ch.RowIDCounters[string(eff.Key)] = eff.Value
+			case checkcore.IsStreamKey(eff.Key):
+				ch.Events = append(ch.Events, eff)
+			case checkcore.IsConsumerKey(eff.Key):
+				ch.CState = append(ch.CState, eff)
+			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
+				ch.SchedState = append(ch.SchedState, eff)
+			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
+				ch.Fences = append(ch.Fences, checkcore.FenceWrite{Key: string(eff.Key), Value: eff.Value})
+			case checkcore.IsOutboxKey(eff.Key):
+				ch.Outbox = append(ch.Outbox, eff)
+			default:
+				ch.Other = append(ch.Other, eff.Key)
+			}
+		case logentry.TableDelete:
+			switch {
+			case checkcore.IsStreamKey(eff.Key):
+				ch.Events = append(ch.Events, eff)
+				continue
+			case checkcore.IsConsumerKey(eff.Key):
+				ch.CState = append(ch.CState, eff)
+				continue
+			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
+				ch.SchedState = append(ch.SchedState, eff)
+				continue
+			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
+				ch.RecordDeletes = append(ch.RecordDeletes, eff.Key)
+				continue
+			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
+				ch.Fences = append(ch.Fences, checkcore.FenceWrite{Key: string(eff.Key), Deleted: true})
+				continue
+			case checkcore.IsOutboxKey(eff.Key):
+				ch.Outbox = append(ch.Outbox, eff)
+				continue
+			case IsEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
+				ch.Entries[string(eff.Key)] = false
+				delete(ch.EntryValues, string(eff.Key))
+				continue
+			}
+			if id, ok := checkcore.DroppedObject(eff.Key); ok {
+				ch.DroppedObjects = append(ch.DroppedObjects, id)
+			}
+			ch.Deletes = append(ch.Deletes, eff.Key)
+		case logentry.TableDeleteRange:
+			if checkcore.IsStreamRange(eff) {
+				ch.Events = append(ch.Events, eff)
+				continue
+			}
+			if checkcore.IsConsumerRange(eff) {
+				ch.CState = append(ch.CState, eff)
+				continue
+			}
+			if checkcore.IsOutboxRange(eff) {
+				ch.Outbox = append(ch.Outbox, eff)
+				continue
+			}
+			ch.Ranges = append(ch.Ranges, eff)
+		case logentry.StreamAppend, logentry.StreamDelete:
+			ch.Events = append(ch.Events, eff)
+		default:
+			return nil, fmt.Errorf("a mutation of the type %T, which the load does not cause", eff)
+		}
+	}
+	for _, p := range rowPuts {
+		id, err := checkcore.RowTable(p.Key)
+		if err != nil {
+			return nil, err
+		}
+		t, ok := ch.Tables[id]
+		if !ok {
+			t, ok = m.tables[id]
+		}
+		if !ok {
+			ch.Orphans = append(ch.Orphans, p.Key)
+			continue
+		}
+		ch.Puts[string(p.Key)] = p.Value
+		ch.RowTables[string(p.Key)] = t
+		if r, err := DecodeRow(t, p.Key, p.Value); err != nil {
+			ch.Broken[string(p.Key)] = err
+		} else {
+			ch.Stored[string(p.Key)] = r
+		}
+	}
+	for _, key := range ch.Deletes {
+		if !bytes.HasPrefix(key, keys.TableRow.Tag()) {
+			continue
+		}
+		id, err := checkcore.RowTable(key)
+		if err != nil {
+			continue
+		}
+		t, ok := ch.Tables[id]
+		if !ok {
+			t, ok = m.tables[id]
+		}
+		if !ok {
+			continue
+		}
+		if text, err := keyText(t, key); err == nil {
+			ch.DeletedRows[string(key)] = RowRef{Table: id, Key: text}
+		}
+	}
+	return ch, nil
+}
+
+// IsEntryKey reports whether key is the key of an entry of an index, of a
+// unique constraint, or of the key of a link.
+func IsEntryKey(key []byte) bool {
+	return bytes.HasPrefix(key, keys.IndexEntry.Tag()) || bytes.HasPrefix(key, keys.UniqueEntry.Tag())
+}
+
+// Markers returns the markers that the entry with the changes ch inserts or
+// records on the state of m.
+func (ch *EntryChanges) Markers(m *Model) []int64 {
+	var out []int64
+	add := func(v int64) {
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	tableID := func(name string) (catalog.ObjectID, bool) {
+		if id, ok := ch.Names[name]; ok {
+			return id, true
+		}
+		id, ok := m.names[name]
+		return id, ok
+	}
+	if id, ok := tableID(workload.MarkerTable); ok {
+		for key, t := range ch.RowTables {
+			r, ok := ch.Stored[key]
+			if t.ID != id || !ok || len(r.Values) != 1 || r.Values[0].Int64 == nil {
+				continue
+			}
+			add(*r.Values[0].Int64)
+		}
+	}
+	for _, name := range workload.TenantMarkerTables() {
+		id, ok := tableID(name)
+		if !ok {
+			continue
+		}
+		for key, t := range ch.RowTables {
+			r, ok := ch.Stored[key]
+			if t.ID != id || !ok || len(r.Values) != 2 || r.Values[1].Int64 == nil {
+				continue
+			}
+			add(*r.Values[1].Int64)
+		}
+	}
+	if prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant()); err == nil {
+		p := string(prefix)
+		for key := range ch.Records {
+			if rest, ok := strings.CutPrefix(key, p); ok {
+				if v, ok := workload.ParseDDLMarker(rest); ok {
+					add(v)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// TableEffects returns the names of the tables whose names or rows the entry
+// with the changes ch writes, and "rows" for writes to rows of tables that
+// have no name.
+func (ch *EntryChanges) TableEffects() []string {
+	var out []string
+	for name := range ch.Names {
+		out = append(out, name)
+	}
+	if len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 || len(ch.Ranges) > 0 || len(ch.Entries) > 0 {
+		out = append(out, "rows")
+	}
+	slices.Sort(out)
+	return out
+}
+
+// NoDataOrCatalogEffects reports whether ch made no catalog or data mutations
+// (at most idempotency record writes).
+func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
+	return len(ch.Names) == 0 && len(ch.Tables) == 0 && len(ch.Types) == 0 && len(ch.TypeNames) == 0 && !ch.Counter && !ch.System &&
+		len(ch.Puts) == 0 && len(ch.Orphans) == 0 && len(ch.Deletes) == 0 &&
+		len(ch.Ranges) == 0 && len(ch.Entries) == 0 &&
+		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
+		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
+		len(ch.Outbox) == 0
+}
+
+// Apply applies the changes ch of the entry at lsn to m, records eventRenames
+// from evolved Streams/Queues, and adds a version of each name that the
+// changes change. The ranges come first, as in the entry, and then the
+// deletes: the entry holds one write for each key, and a write after a range
+// stays.
+func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmodel.Rename) error {
+	m.renames = append(m.renames, eventRenames...)
+	m.renames = append(m.renames, sqlmodel.TableRenames(lsn, m.tables, m.names, ch.Deletes, ch.Names, ch.Tables)...)
+	changed := map[string]bool{}
+	// tableChanged marks the names of the table id as changed.
+	tableChanged := func(id catalog.ObjectID) {
+		for name, named := range m.names {
+			if named == id {
+				changed[name] = true
+			}
+		}
+	}
+	for _, r := range ch.Ranges {
+		span := keyspace.Span{Start: r.Lower, End: r.Upper}
+		for id, rows := range m.rows {
+			for key := range rows {
+				if span.Contains([]byte(key)) {
+					m.removeRow(id, key)
+					tableChanged(id)
+				}
+			}
+		}
+		for key := range m.fwdChunks {
+			if span.Contains([]byte(key)) {
+				delete(m.fwdChunks, key)
+			}
+		}
+	}
+	for _, key := range ch.Deletes {
+		switch {
+		case bytes.HasPrefix(key, keys.TableRow.Tag()):
+			id, err := checkcore.RowTable(key)
+			if err != nil {
+				return err
+			}
+			m.removeRow(id, string(key))
+			tableChanged(id)
+		case bytes.HasPrefix(key, keys.Name.Tag()):
+			ns, name, err := catalog.DecodeNameKey(key)
+			if err != nil {
+				return err
+			}
+			if _, ok := m.names[name]; ok && ns == catalog.PublicID {
+				delete(m.names, name)
+				changed[name] = true
+			}
+			if ns == catalog.PublicID {
+				delete(m.streams, name)
+				delete(m.typeNames, name)
+				delete(m.schedules, name)
+			}
+		case bytes.HasPrefix(key, keys.Descriptor.Tag()):
+			id, err := catalog.DecodeDescriptorKey(key)
+			if err != nil {
+				return err
+			}
+			delete(m.tables, id)
+			delete(m.types, id)
+		}
+	}
+	for id, nt := range ch.Types {
+		m.types[id] = nt
+	}
+	for name, id := range ch.TypeNames {
+		m.typeNames[name] = id
+	}
+	for id, t := range ch.Tables {
+		if old := m.tables[id]; old != nil {
+			// A change of the definition writes no row: the rows of the
+			// table follow it.
+			rows, err := projectRows(old, t, m.rows[id])
+			if err != nil {
+				return err
+			}
+			if len(rows) > 0 {
+				m.rows[id] = rows
+			}
+			tableChanged(id)
+		}
+		m.tables[id] = t
+		for _, l := range t.Links {
+			if m.linkedTo[id] == nil {
+				m.linkedTo[id] = map[catalog.ObjectID]bool{}
+			}
+			m.linkedTo[id][l.TargetTable] = true
+		}
+	}
+	for name, id := range ch.Names {
+		m.names[name] = id
+		changed[name] = true
+		if m.named[id] == nil {
+			m.named[id] = map[string]bool{}
+		}
+		m.named[id][name] = true
+		if m.ids[name] == nil {
+			m.ids[name] = map[catalog.ObjectID]bool{}
+		}
+		m.ids[name][id] = true
+	}
+	for name, id := range ch.StreamNames {
+		m.streams[name] = id
+	}
+	for name, id := range ch.ScheduleNames {
+		m.schedules[name] = id
+	}
+	for key := range ch.Puts {
+		t := ch.RowTables[key]
+		// The model keeps a NULL in a column that does not allow NULL, and
+		// has no row at a key whose value does not decode: the check of TX-5
+		// reports both.
+		m.removeRow(t.ID, key)
+		if r, ok := ch.Stored[key]; ok {
+			m.PutRow(t.ID, key, r)
+		}
+		tableChanged(t.ID)
+	}
+	for key, written := range ch.Entries {
+		if !bytes.HasPrefix([]byte(key), keys.IndexEntry.Tag()) {
+			continue
+		}
+		if written {
+			m.fwdChunks[key] = bytes.Clone(ch.EntryValues[key])
+		} else {
+			delete(m.fwdChunks, key)
+		}
+	}
+	for name := range changed {
+		id, ok := m.names[name]
+		if !ok {
+			m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: nil, Rows: nil, all: nil, seen: nil})
+			continue
+		}
+		var rows [][]history.Value
+		for _, r := range m.rows[id] {
+			rows = append(rows, r.Values)
+		}
+		m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: m.tables[id], Rows: rows, all: nil, seen: nil})
+	}
+	return m.buildCatalog()
+}
+
+// projectRows returns the rows of the definition before, as the definition
+// after gives them (sqlmodel.NewRowProjector).
+func projectRows(before, after *catalog.Table, rows map[string]StoredRow) (map[string]StoredRow, error) {
+	proj, err := sqlmodel.NewRowProjector(before, after, checkcore.OriginValue)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]StoredRow, len(rows))
+	for key, r := range rows {
+		r.Values = proj.Project(r.Values)
+		out[key] = r
+	}
+	return out, nil
+}

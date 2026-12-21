@@ -21,10 +21,6 @@ const (
 // many faults reaches.
 var ScheduledSceneNames = streamcheck.ScheduledSceneNames
 
-func (c *TxChecker) countScheduledScenes() error {
-	return c.streams.CountScheduledScenes(c.streamEnv())
-}
-
 // CountLifeScheduledScenes counts the scenes of the scheduled events that
 // the kills and the jumps of the clock of the lives of a run on a server
 // ends show, with the history and the committed entries that c checked.

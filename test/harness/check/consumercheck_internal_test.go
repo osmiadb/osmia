@@ -18,9 +18,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -85,32 +89,23 @@ type dlqTestHarness struct {
 func newDLQTestHarness(t *testing.T, ops ...history.Op) *dlqTestHarness {
 	t.Helper()
 	c := &TxChecker{
-		ops:        ops,
-		model:      newTxModel(),
-		streams:    streamcheck.NewChecker(),
-		consumers:  consumercheck.NewChecker(),
-		fences:     fencecheck.NewChecker(),
-		schedules:  schedulecheck.NewChecker(),
-		committed:  map[int][]logentry.LSN{},
-		commitOp:   map[logentry.LSN]int{},
-		shardOf:    map[logentry.LSN]ids.ShardID{},
-		leaderTime: map[logentry.LSN]time.Time{},
-		statements: make([][]syntax.Statement, len(ops)),
+		ops:       ops,
+		model:     txmodel.NewModel(),
+		ddl:       ddlcheck.NewChecker(),
+		probes:    probecheck.NewChecker(len(ops)),
+		idem:      idempotency.NewTracker(len(ops)),
+		streams:   streamcheck.NewChecker(),
+		consumers: consumercheck.NewChecker(),
+		fences:    fencecheck.NewChecker(),
+		schedules: schedulecheck.NewChecker(),
+		shardOf:   map[logentry.LSN]ids.ShardID{},
 	}
-	c.idem.Marker = make([]int64, len(ops))
-	c.idem.Group = make([]int, len(ops))
-	for i, op := range ops {
-		c.idem.Group[i] = -1
-		if op.Request == nil {
-			continue
-		}
-		for _, st := range op.Request.Steps() {
-			p, err := syntax.Parse(st.SQL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c.statements[i] = append(c.statements[i], p.Statement)
-		}
+	c.idem.Index().Group = make([]int, len(ops))
+	for i := range ops {
+		c.idem.Index().Group[i] = -1
+	}
+	if err := c.probes.ReadRequests(ops, c.idem.Index(), &c.findings, func(*history.Request, []syntax.Statement) (string, string) { return "", "" }); err != nil {
+		t.Fatal(err)
 	}
 	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
 		StreamNames: map[string]catalog.ObjectID{"ev_test": 1},
@@ -173,20 +168,19 @@ func (h *dlqTestHarness) insertEntryBytes(op int, n byte, payload []byte, more [
 	}
 	events := append([]logentry.Mutation{logentry.StreamAppend{Stream: 1, Events: [][]byte{data}}}, more...)
 	h.lsn++
-	h.c.lsns = append(h.c.lsns, h.lsn)
-	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shardA, time.UnixMicro(h.now)
-	for _, j := range h.c.idem.Sends(h.c.ops, op) {
-		h.c.committed[j] = append(h.c.committed[j], h.lsn)
-	}
-	h.c.commitOp[h.lsn] = op
+	h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
+	h.c.shardOf[h.lsn] = shardA
+	h.c.idem.RecordMarkerCommit(h.c.ops, h.lsn, op)
 	if h.lsn == 1 {
-		h.c.readSettlements(nil)
+		h.c.streams.ReadExtends(nil)
+		h.c.consumers.ReadSettlements(h.c.historyIndex(), nil)
 	}
-	ch := &entryChanges{events: events, cstate: muts}
-	if err := h.c.applyEvents(h.lsn, op, ch); err != nil {
+	ch := txmodel.NewEntryChanges()
+	ch.Events, ch.CState = events, muts
+	if err := h.c.streams.Apply(h.c.streamEnv(), h.lsn, op, streamcheck.ApplyChanges{Events: ch.Events}); err != nil {
 		h.t.Fatal(err)
 	}
-	if err := h.c.applyConsumers(h.lsn, op, ch); err != nil {
+	if err := h.c.consumers.Apply(h.c.consumerEnv(), h.lsn, op, consumercheck.ApplyChanges{CState: ch.CState}); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -194,19 +188,19 @@ func (h *dlqTestHarness) insertEntryBytes(op int, n byte, payload []byte, more [
 func (h *dlqTestHarness) entry(op int, muts ...logentry.Mutation) {
 	h.t.Helper()
 	h.lsn++
-	h.c.lsns = append(h.c.lsns, h.lsn)
-	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shardA, time.UnixMicro(h.now)
-	for _, j := range h.c.idem.Sends(h.c.ops, op) {
-		h.c.committed[j] = append(h.c.committed[j], h.lsn)
+	h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
+	h.c.shardOf[h.lsn] = shardA
+	if op >= 0 {
+		h.c.idem.RecordMarkerCommit(h.c.ops, h.lsn, op)
 	}
-	h.c.commitOp[h.lsn] = op
-	if err := h.c.applyConsumers(h.lsn, op, &entryChanges{cstate: muts}); err != nil {
+	if err := h.c.consumers.Apply(h.c.consumerEnv(), h.lsn, op, consumercheck.ApplyChanges{CState: muts}); err != nil {
 		h.t.Fatal(err)
 	}
 }
 
 func (h *dlqTestHarness) violations() []history.Violation {
-	h.c.checkConsumerEnds()
+	h.c.streams.CheckExtends(h.c.streamEnv())
+	h.c.consumers.CheckEnds(h.c.consumerEnv())
 	return h.c.findings.Violations()
 }
 
@@ -320,7 +314,11 @@ func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.c.readSettlements([]history.ConsumeRecord{{
+		h.c.streams.ReadExtends([]history.ConsumeRecord{{
+			Index: 0, Kind: history.ConsumeSettle, Consumer: "c_test",
+			Settle: &history.SettleRecord{Actions: []history.Settlement{{Receipt: r, Action: history.SettleTerm}}, Outcome: history.OK, Reasons: []string{""}},
+		}})
+		h.c.consumers.ReadSettlements(h.c.historyIndex(), []history.ConsumeRecord{{
 			Index: 0, Kind: history.ConsumeSettle, Consumer: "c_test",
 			Settle: &history.SettleRecord{Actions: []history.Settlement{{Receipt: r, Action: history.SettleTerm}}, Outcome: history.OK, Reasons: []string{""}},
 		}})
@@ -340,16 +338,15 @@ func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *te
 			t.Fatal(err)
 		}
 		h.lsn++
-		h.c.lsns = append(h.c.lsns, h.lsn)
-		h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shardA, time.UnixMicro(h.now)
-		ch1 := &entryChanges{
-			events: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Events: [][]byte{e1Data}}, visiblePut(t, streamEventOf{1, e1}, 0)},
-			cstate: []logentry.Mutation{logentry.TablePut{Key: pk, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev1})}},
-		}
-		if err := h.c.applyEvents(h.lsn, 1, ch1); err != nil {
+		h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
+		h.c.shardOf[h.lsn] = shardA
+		ch1 := txmodel.NewEntryChanges()
+		ch1.Events = []logentry.Mutation{logentry.StreamAppend{Stream: 1, Events: [][]byte{e1Data}}, visiblePut(t, streamEventOf{1, e1}, 0)}
+		ch1.CState = []logentry.Mutation{logentry.TablePut{Key: pk, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev1})}}
+		if err := h.c.streams.Apply(h.c.streamEnv(), h.lsn, 1, streamcheck.ApplyChanges{Events: ch1.Events}); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.c.applyConsumers(h.lsn, 1, ch1); err != nil {
+		if err := h.c.consumers.Apply(h.c.consumerEnv(), h.lsn, 1, consumercheck.ApplyChanges{CState: ch1.CState}); err != nil {
 			t.Fatal(err)
 		}
 		h.entry(-1,
@@ -412,7 +409,7 @@ func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
 // DLQ, with VALUES and from unnest of a parameter: the checks agree with an
 // answer that skips that row, and report an answer that writes it.
 func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
-	c := &TxChecker{model: newTxModel(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
+	c := &TxChecker{model: txmodel.NewModel(), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
 	spec, ok := workload.ConsumerSpecOf(workload.CwFanName)
 	if !ok {
 		t.Fatalf("the load has no Consumer %s", workload.CwFanName)
@@ -437,7 +434,7 @@ func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		out, err := c.dlqFails(p.Statement.(*syntax.Insert), st.Params, "a")
+		out, err := c.consumers.DLQFails(c.consumerEnv(), p.Statement.(*syntax.Insert), st.Params, "a")
 		if err != nil {
 			t.Fatal(err)
 		}

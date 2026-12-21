@@ -5,10 +5,14 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -102,9 +106,11 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 		lsnG1 logentry.LSN = 2
 		lsnD1 logentry.LSN = 3
 	)
-	m := newTxModel()
-	m.versions["sh_cfg"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnG1}}
-	m.versions["tn_sh_out"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnD1}}
+	m := txmodel.NewModel()
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+		"sh_cfg":    {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnG1, Table: nil, Rows: nil}},
+		"tn_sh_out": {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnD1, Table: nil, Rows: nil}},
+	})
 
 	ops := []history.Op{
 		{ID: 1, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
@@ -116,13 +122,19 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 			Response: &history.Response{Results: []history.StepResult{{Rows: nil}}},
 		},
 	}
+	idem := idempotency.NewTracker(4)
+	idem.Index().Group = []int{-1, -1, -1, -1}
+	idem.Index().Marker = []int64{1, 2, 3, 0}
+	for opIdx, lsn := range []logentry.LSN{lsnM, lsnG1, lsnD1} {
+		idem.RecordCommit(lsn, opt.None[time.Time]())
+		idem.RecordMarkerCommit(ops, lsn, opIdx)
+	}
+	probes := probecheck.NewChecker(4)
+	probes.Statements()[3] = []syntax.Statement{parseStmt("SELECT k FROM tn_sh_out")}
 	c := &TxChecker{
 		ops:        ops,
-		lsns:       []logentry.LSN{lsnM, lsnG1, lsnD1},
-		commitOp:   map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnD1: 2},
-		committed:  map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnD1}},
-		idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1}, Marker: []int64{1, 2, 3, 0}},
-		statements: [][]syntax.Statement{nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
+		idem:       idem,
+		probes:     probes,
 		model:      m,
 		multiShard: true,
 		shardOf:    map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1},
@@ -131,8 +143,6 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 			SharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
 			SharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnM},
 		}),
-		skipSerial: map[logentry.LSN]bool{},
-		sendsOf:    map[logentry.LSN][]int{},
 	}
 
 	steps, err := c.SerialSteps()
@@ -201,9 +211,11 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		lsnDs1 logentry.LSN = 3
 		lsnG1  logentry.LSN = 4
 	)
-	m := newTxModel()
-	m.versions["sh_cfg"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnG1}}
-	m.versions["tn_sh_out"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnDs2}, {lsn: lsnDs1}}
+	m := txmodel.NewModel()
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+		"sh_cfg":    {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnG1, Table: nil, Rows: nil}},
+		"tn_sh_out": {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnDs2, Table: nil, Rows: nil}, {LSN: lsnDs1, Table: nil, Rows: nil}},
+	})
 
 	// Op 0 (M) ended Unknown at first send, while retry send Op 1 succeeded OK at
 	// Ended=2, sharing commit lsnM via key group 0.
@@ -223,13 +235,23 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 			Response: &history.Response{Results: []history.StepResult{{Rows: nil}}},
 		},
 	}
+	idem := idempotency.NewTracker(6)
+	idem.Index().Group = []int{0, 0, -1, -1, -1, -1}
+	idem.Index().Groups = []keyGroup{{Ops: []int{0, 1}}}
+	idem.Index().Marker = []int64{1, 1, 2, 3, 4, 0}
+	for _, pair := range []struct {
+		lsn logentry.LSN
+		op  int
+	}{{lsnM, 0}, {lsnDs2, 2}, {lsnDs1, 3}, {lsnG1, 4}} {
+		idem.RecordCommit(pair.lsn, opt.None[time.Time]())
+		idem.RecordMarkerCommit(ops, pair.lsn, pair.op)
+	}
+	probes := probecheck.NewChecker(6)
+	probes.Statements()[5] = []syntax.Statement{parseStmt("SELECT k FROM tn_sh_out")}
 	c := &TxChecker{
 		ops:        ops,
-		lsns:       []logentry.LSN{lsnM, lsnDs2, lsnDs1, lsnG1},
-		commitOp:   map[logentry.LSN]int{lsnM: 0, lsnDs2: 2, lsnDs1: 3, lsnG1: 4},
-		committed:  map[int][]logentry.LSN{0: {lsnM}, 1: {lsnM}, 2: {lsnDs2}, 3: {lsnDs1}, 4: {lsnG1}},
-		idem:       checkcore.IdempotencyIndex{Group: []int{0, 0, -1, -1, -1, -1}, Groups: []keyGroup{{Ops: []int{0, 1}}}, Marker: []int64{1, 1, 2, 3, 4, 0}},
-		statements: [][]syntax.Statement{nil, nil, nil, nil, nil, {parseStmt("SELECT k FROM tn_sh_out")}},
+		idem:       idem,
+		probes:     probes,
 		model:      m,
 		multiShard: true,
 		shardOf:    map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnDs2: ids.ShardID(s2), lsnDs1: s1, lsnG1: ids.ShardID(string(shardmap.GlobalID))},
@@ -238,8 +260,6 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 			SharedLinearize: map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
 			SharedSeen:      map[logentry.LSN]logentry.LSN{lsnDs1: lsnM},
 		}),
-		skipSerial: map[logentry.LSN]bool{},
-		sendsOf:    map[logentry.LSN][]int{},
 	}
 
 	steps, err := c.SerialSteps()
@@ -323,13 +343,16 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 		{ID: 6, Invoked: 16, Ended: 46, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 		{ID: 7, Invoked: 12, Ended: 48, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{}}},
 	}
+	idem := idempotency.NewTracker(7)
+	idem.Index().Group = []int{-1, -1, -1, -1, -1, -1, -1}
+	for opIdx, lsn := range []logentry.LSN{lsnM0, lsnG0, lsnG1, lsnDs2, lsnM1, lsnD0, lsnD1} {
+		idem.RecordCommit(lsn, opt.None[time.Time]())
+		idem.RecordMarkerCommit(ops, lsn, opIdx)
+	}
 	c := &TxChecker{
 		ops:        ops,
-		lsns:       []logentry.LSN{lsnM0, lsnG0, lsnG1, lsnDs2, lsnM1, lsnD0, lsnD1},
-		commitOp:   map[logentry.LSN]int{lsnM0: 0, lsnG0: 1, lsnG1: 2, lsnDs2: 3, lsnM1: 4, lsnD0: 5, lsnD1: 6},
-		committed:  map[int][]logentry.LSN{0: {lsnM0}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnDs2}, 4: {lsnM1}, 5: {lsnD0}, 6: {lsnD1}},
-		idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1, -1, -1, -1}},
-		model:      newTxModel(),
+		idem:       idem,
+		model:      txmodel.NewModel(),
 		multiShard: true,
 		shardOf: map[logentry.LSN]ids.ShardID{
 			lsnM0: ids.ShardID(string(shardmap.MetaID)), lsnG0: ids.ShardID(string(shardmap.GlobalID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)),
@@ -353,13 +376,13 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 			SharedSeen:       map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
 		}),
 	}
-	if _, ok := c.reorderSharedCommits(c.lsns); ok {
+	if _, ok := sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), c.idem.LSNs()); ok {
 		t.Fatalf("reorderSharedCommits accepted cycle G1 -> D_s2 -> M1 -> D0 -> D1 -> G1")
 	}
 	// Dropping the shardCausalFloor edge breaks the cycle, confirming it is the
 	// causal floor check that detects it.
 	c.shared.DeleteShardCausalFloor(lsnDs2)
-	if _, ok := c.reorderSharedCommits(c.lsns); !ok {
+	if _, ok := sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), c.idem.LSNs()); !ok {
 		t.Fatalf("reorderSharedCommits rejected acyclic order without shardCausalFloor edge")
 	}
 }
@@ -376,7 +399,7 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 		return p.Statement
 	}
 
-	c := &TxChecker{model: newTxModel()}
+	c := &TxChecker{model: txmodel.NewModel(), idem: idempotency.NewTracker(6), probes: probecheck.NewChecker(6)}
 	c.ops = []history.Op{
 		{ID: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 		{ID: 2, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
@@ -385,16 +408,15 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 		{ID: 5, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 		{ID: 6, Request: &history.Request{Body: history.ExecuteTxRequest{Settlements: []history.Settlement{{Receipt: "r1"}}}}},
 	}
-	c.statements = [][]syntax.Statement{
-		{parseStmt("INSERT INTO tn_sh_out (k, seen_v) VALUES (1, 10) ON CONFLICT (k) DO UPDATE SET seen_v = (SELECT v FROM sh_cfg WHERE k = 1) WHERE EXISTS (SELECT 1 FROM extra_t)")},
-		{parseStmt("SELECT * FROM tn_sh_out, unnest(tags) AS u")},
-		{parseStmt("SELECT k FROM public.sh_cfg")},
-		{parseStmt("SELECT * FROM dead_letters(c_work)")},
-		{parseStmt("DELETE FROM dead_letters(c_work) LIMIT 1")},
-		{parseStmt("INSERT INTO tn_sh_out (k, seen_v) VALUES (2, 20)")},
-	}
+	stmts := c.probes.Statements()
+	stmts[0] = []syntax.Statement{parseStmt("INSERT INTO tn_sh_out (k, seen_v) VALUES (1, 10) ON CONFLICT (k) DO UPDATE SET seen_v = (SELECT v FROM sh_cfg WHERE k = 1) WHERE EXISTS (SELECT 1 FROM extra_t)")}
+	stmts[1] = []syntax.Statement{parseStmt("SELECT * FROM tn_sh_out, unnest(tags) AS u")}
+	stmts[2] = []syntax.Statement{parseStmt("SELECT k FROM public.sh_cfg")}
+	stmts[3] = []syntax.Statement{parseStmt("SELECT * FROM dead_letters(c_work)")}
+	stmts[4] = []syntax.Statement{parseStmt("DELETE FROM dead_letters(c_work) LIMIT 1")}
+	stmts[5] = []syntax.Statement{parseStmt("INSERT INTO tn_sh_out (k, seen_v) VALUES (2, 20)")}
 
-	sc0 := c.extractOpScope(0)
+	sc0 := sharedcheck.ExtractOpScope(c.sharedEnv(), 0)
 	if sc0.All || !sc0.Tables["tn_sh_out"] || !sc0.Tables["sh_cfg"] || !sc0.Tables["extra_t"] {
 		t.Fatalf("ON CONFLICT scope = %+v, want Tables {tn_sh_out, sh_cfg, extra_t} and All=false", sc0)
 	}
@@ -406,14 +428,14 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 		{"schema_qualified", 2},
 		{"from_dead_letters", 3},
 	} {
-		if sc := c.extractOpScope(tc.idx); !sc.All {
+		if sc := sharedcheck.ExtractOpScope(c.sharedEnv(), tc.idx); !sc.All {
 			t.Errorf("%s: expected fail-closed All=true, got %+v", tc.name, sc)
 		}
 	}
-	if sc := c.extractOpScope(4); sc.All || !sc.HasConsumer {
+	if sc := sharedcheck.ExtractOpScope(c.sharedEnv(), 4); sc.All || !sc.HasConsumer {
 		t.Errorf("DELETE FROM dead_letters scope = %+v, want HasConsumer=true and All=false", sc)
 	}
-	if sc := c.extractOpScope(5); sc.All || !sc.HasConsumer {
+	if sc := sharedcheck.ExtractOpScope(c.sharedEnv(), 5); sc.All || !sc.HasConsumer {
 		t.Errorf("Settlements scope = %+v, want HasConsumer=true and All=false", sc)
 	}
 
@@ -429,15 +451,24 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 	if len(catOtherKey) == 0 {
 		t.Fatalf("failed to find a non-Name/non-Descriptor catalog key kind")
 	}
+	otherKeyCh := txmodel.NewEntryChanges()
+	otherKeyCh.Names["alta"] = 1
+	otherKeyCh.Other = [][]byte{catOtherKey}
+	delRangeCh := txmodel.NewEntryChanges()
+	delRangeCh.Names["alta"] = 1
+	delRangeCh.Ranges = []logentry.TableDeleteRange{{Lower: catOtherKey, Upper: append(bytes.Clone(catOtherKey), 0xff)}}
+	delKeyCh := txmodel.NewEntryChanges()
+	delKeyCh.Names["alta"] = 1
+	delKeyCh.Deletes = [][]byte{catOtherKey}
 	for _, tc := range []struct {
 		name string
-		ch   *entryChanges
+		ch   *txmodel.EntryChanges
 	}{
-		{"other_catalog_key", &entryChanges{names: map[string]catalog.ObjectID{"alta": 1}, other: [][]byte{catOtherKey}}},
-		{"catalog_delete_range", &entryChanges{names: map[string]catalog.ObjectID{"alta": 1}, ranges: []logentry.TableDeleteRange{{Lower: catOtherKey, Upper: append(bytes.Clone(catOtherKey), 0xff)}}}},
-		{"delete_other_catalog_key", &entryChanges{names: map[string]catalog.ObjectID{"alta": 1}, deletes: [][]byte{catOtherKey}}},
+		{"other_catalog_key", otherKeyCh},
+		{"catalog_delete_range", delRangeCh},
+		{"delete_other_catalog_key", delKeyCh},
 	} {
-		if ms := c.extractMetaScope(tc.ch); !ms.All {
+		if ms := extractMetaScope(c.model, c.modelView(), tc.ch); !ms.All {
 			t.Errorf("extractMetaScope(%s) = %+v, want fail-closed All=true", tc.name, ms)
 		}
 	}
@@ -465,7 +496,7 @@ func TestTableShapeRefusesATypeThatNoColumnCanHave(t *testing.T) {
 		if err := def.SetPrimaryKey("t_pk", []catalog.ColumnID{id}); err != nil {
 			t.Fatal(err)
 		}
-		sh, err := shapeOf(def)
+		sh, err := checkcore.ShapeOf(def)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -499,14 +530,18 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 	for idx := range ops {
 		ops[idx] = history.Op{ID: idx + 1, Invoked: idx*2 + 1, Ended: idx*2 + 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}}
 	}
+	idem := idempotency.NewTracker(5)
+	idem.Index().Group = []int{-1, -1, -1, -1, -1}
+	idem.Index().Marker = []int64{1, 2, 3, 4, 5}
+	for opIdx, lsn := range []logentry.LSN{lsnM, lsnG1, lsnG2, lsnD1, lsnD2} {
+		idem.RecordCommit(lsn, opt.None[time.Time]())
+		idem.RecordMarkerCommit(ops, lsn, opIdx)
+	}
 	c := &TxChecker{
 		ops:        ops,
-		lsns:       []logentry.LSN{lsnM, lsnG1, lsnG2, lsnD1, lsnD2},
-		commitOp:   map[logentry.LSN]int{lsnM: 0, lsnG1: 1, lsnG2: 2, lsnD1: 3, lsnD2: 4},
-		committed:  map[int][]logentry.LSN{0: {lsnM}, 1: {lsnG1}, 2: {lsnG2}, 3: {lsnD1}, 4: {lsnD2}},
-		idem:       checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1, -1}, Marker: []int64{1, 2, 3, 4, 5}},
-		statements: make([][]syntax.Statement, 5),
-		model:      newTxModel(),
+		idem:       idem,
+		probes:     probecheck.NewChecker(5),
+		model:      txmodel.NewModel(),
 		multiShard: true,
 		shardOf:    map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnG2: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1, lsnD2: s1},
 		shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
@@ -514,10 +549,8 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 			SharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG2},
 			SharedLinearize: map[logentry.LSN]logentry.LSN{lsnD2: lsnG1},
 		}),
-		skipSerial: map[logentry.LSN]bool{},
-		sendsOf:    map[logentry.LSN][]int{},
 	}
-	if _, ok := c.reorderSharedCommits(c.lsns); ok {
+	if _, ok := sharedcheck.ReorderSharedCommits(&c.shared, c.sharedEnv(), c.idem.LSNs()); ok {
 		t.Fatalf("reorderSharedCommits accepted cyclic dependencies")
 	}
 	if _, err := c.SerialSteps(); !errors.Is(err, ErrSharedOrderCycle) {

@@ -26,17 +26,10 @@ import (
 )
 
 // BitmapDeltaEdit holds buffered 0x00 forward bitmap chunk bit edits.
-type BitmapDeltaEdit struct {
-	Set       []uint16
-	Clear     []uint16
-	Transient bool
-}
+type BitmapDeltaEdit = checkcore.BitmapDeltaEdit
 
 // CounterRaise is a SET AUTO_INCREMENT statement that raises a counter.
-type CounterRaise struct {
-	At    int
-	Floor uint64
-}
+type CounterRaise = checkcore.CounterRaise
 
 // BatchWrites holds the expected index, bitmap, counter, and raise writes of
 // a batch run.
@@ -84,8 +77,8 @@ type NumberState struct {
 	CounterLog   map[string][]checkcore.CounterAt
 }
 
-// NewNumberState returns an initialized NumberState.
-func NewNumberState() NumberState {
+// newNumberState returns an initialized NumberState.
+func newNumberState() NumberState {
 	return NumberState{
 		Given:        map[string]map[string]logentry.LSN{},
 		AutoCounters: map[string]uint64{},
@@ -99,8 +92,8 @@ type RowIDState struct {
 	Used     map[string]map[uint64]logentry.LSN
 }
 
-// NewRowIDState returns an initialized RowIDState.
-func NewRowIDState() RowIDState {
+// newRowIDState returns an initialized RowIDState.
+func newRowIDState() RowIDState {
 	return RowIDState{
 		Counters: map[string]uint64{},
 		Used:     map[string]map[uint64]logentry.LSN{},
@@ -301,7 +294,7 @@ func CheckEntryWrites(model checkcore.ModelView, nums NumberState, rids RowIDSta
 			add("TX-2", "writes the counter %x of an AUTO_INCREMENT column, which no statement of the batch takes numbers from", key)
 		}
 	}
-	CheckRaises(nums, lsn, b.Raises, b.Recorded, add, addScene)
+	checkRaises(nums, lsn, b.Raises, b.Recorded, add, addScene)
 	for _, key := range slices.Sorted(maps.Keys(b.RowIDCounters)) {
 		if _, ok := ch.RowIDCounters[key]; !ok {
 			if _, persisted := rids.Counters[key]; !persisted {
@@ -316,9 +309,9 @@ func CheckEntryWrites(model checkcore.ModelView, nums NumberState, rids RowIDSta
 	}
 }
 
-// CheckRaises checks counters raised by SET AUTO_INCREMENT statements against
+// checkRaises checks counters raised by SET AUTO_INCREMENT statements against
 // the committed counter log at lsn.
-func CheckRaises(nums NumberState, lsn logentry.LSN, raises map[string][]CounterRaise, recorded map[string][]history.Value, add func(invariant, format string, args ...any), addScene func(string, uint64)) {
+func checkRaises(nums NumberState, lsn logentry.LSN, raises map[string][]CounterRaise, recorded map[string][]history.Value, add func(invariant, format string, args ...any), addScene func(string, uint64)) {
 	for _, key := range slices.Sorted(maps.Keys(raises)) {
 		rs := raises[key]
 		n := rs[len(rs)-1].Floor

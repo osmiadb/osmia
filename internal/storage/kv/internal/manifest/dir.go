@@ -117,9 +117,7 @@ func open(fsys *disk.FS, path string, skip syncSkips) (*Dir, error) {
 	if err := d.load(); err != nil {
 		// Each failure of load broke fsys, so the release of the lock
 		// returns the first error, which err already holds.
-		if cerr := lock.Close(); cerr != nil && !errors.Is(err, cerr) {
-			err = errors.Join(err, cerr)
-		}
+		err = base.JoinErr(err, lock.Close())
 		return nil, err
 	}
 	return d, nil

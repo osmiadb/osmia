@@ -459,12 +459,37 @@ func EntryReadDiff(method string, rc EntryReadCheck, got history.StepResult) str
 
 // ReadSpec is a query of the load, with what the checks need to compare the
 // rows that it returned, from its text alone.
+//
+//exhaustruct:enforce
 type ReadSpec struct {
 	Q      *syntax.Query
 	Tables []string
 	Whole  string
-	Order  []SortColumn
+	Order  ReadOrder
 }
+
+// ReadOrder describes the ORDER BY shape of a ReadSpec.
+type ReadOrder interface {
+	readOrder()
+}
+
+// NoOrder marks a query without an ORDER BY clause.
+type NoOrder struct{}
+
+// ColumnOrder holds column or path ORDER BY keys.
+//
+//exhaustruct:enforce
+type ColumnOrder struct {
+	Columns []SortColumn
+}
+
+// ExprOrder marks a query whose ORDER BY includes an expression that is not a
+// column or path reference.
+type ExprOrder struct{}
+
+func (NoOrder) readOrder()     {}
+func (ColumnOrder) readOrder() {}
+func (ExprOrder) readOrder()   {}
 
 // SortColumn is a column of ORDER BY: the name of a column of the result,
 // its column/path expression, whether it sorts in the descending order, and
@@ -481,13 +506,16 @@ type SortColumn struct {
 func ReadOf(q *syntax.Query) (ReadSpec, error) {
 	tables, err := sqlmodel.QueryNames(q)
 	if err != nil {
-		return ReadSpec{}, err
+		return ReadSpec{Q: nil, Tables: nil, Whole: "", Order: NoOrder{}}, err
 	}
-	spec := ReadSpec{Q: q, Tables: tables}
+	spec := ReadSpec{Q: q, Tables: tables, Whole: "", Order: NoOrder{}}
+	var cols []SortColumn
 	for _, o := range q.OrderBy {
 		ref, ok := o.Expr.(*syntax.ColumnRef)
 		if !ok || len(ref.Parts) == 0 {
-			return ReadSpec{}, sqlmodel.NotRunForm("an item of ORDER BY that is not the name of a column or path of the result")
+			spec.Order = ExprOrder{}
+			cols = nil
+			break
 		}
 		nullsFirst := o.Desc
 		switch o.Nulls {
@@ -496,7 +524,10 @@ func ReadOf(q *syntax.Query) (ReadSpec, error) {
 		case syntax.NullsLast:
 			nullsFirst = false
 		}
-		spec.Order = append(spec.Order, SortColumn{Name: ref.Parts[len(ref.Parts)-1].Name, Ref: ref, Desc: o.Desc, NullsFirst: nullsFirst})
+		cols = append(cols, SortColumn{Name: ref.Parts[len(ref.Parts)-1].Name, Ref: ref, Desc: o.Desc, NullsFirst: nullsFirst})
+	}
+	if len(cols) > 0 {
+		spec.Order = ColumnOrder{Columns: cols}
 	}
 	s := q.Selects[0]
 	if len(q.Selects) == 1 && len(q.With) == 0 && q.Limit == nil && s.From != nil && s.From.Unnest == nil &&

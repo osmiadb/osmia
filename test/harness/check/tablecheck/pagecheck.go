@@ -300,14 +300,20 @@ func BuildTokenBounds(h *checkcore.HistoryIndex, model checkcore.ModelView, f *c
 				continue
 			}
 			spec, err := checkcore.ReadOf(q)
-			if err != nil || len(spec.Tables) != 1 || len(spec.Order) == 0 {
+			var orderCols []checkcore.SortColumn
+			switch ord := spec.Order.(type) {
+			case checkcore.ColumnOrder:
+				orderCols = ord.Columns
+			case checkcore.NoOrder, checkcore.ExprOrder:
+			}
+			if err != nil || len(spec.Tables) != 1 || len(orderCols) == 0 {
 				continue
 			}
 			t, ok := model.LatestTable(spec.Tables[0])
 			if !ok {
 				continue
 			}
-			completed := CompletedOrder(&t, spec.Order)
+			completed := CompletedOrder(&t, orderCols)
 			step := op.Request.Steps()[j]
 			sr := res[j]
 			var b *checkcore.PageBoundary
@@ -397,14 +403,20 @@ func CheckPageChains(h *checkcore.HistoryIndex, model checkcore.ModelView, f *ch
 				continue
 			}
 			spec, err := checkcore.ReadOf(q)
-			if err != nil || len(spec.Tables) != 1 || len(spec.Order) == 0 {
+			var orderCols []checkcore.SortColumn
+			switch ord := spec.Order.(type) {
+			case checkcore.ColumnOrder:
+				orderCols = ord.Columns
+			case checkcore.NoOrder, checkcore.ExprOrder:
+			}
+			if err != nil || len(spec.Tables) != 1 || len(orderCols) == 0 {
 				continue
 			}
 			t, ok := model.LatestTable(spec.Tables[0])
 			if !ok {
 				continue
 			}
-			completed := CompletedOrder(&t, spec.Order)
+			completed := CompletedOrder(&t, orderCols)
 			if len(sr.Rows) > int(step.PageSize) {
 				f.AddViolation("TX-3", "paginated Query operation %d (chain %d) returned %d rows, exceeding page_size %d", op.ID, k.chain, len(sr.Rows), step.PageSize)
 			}
@@ -538,7 +550,13 @@ func CheckSingleSnapshotPagination(in SingleSnapshotInput, f *checkcore.Findings
 			continue
 		}
 		spec, err := checkcore.ReadOf(q)
-		if err != nil || len(spec.Tables) != 1 || len(spec.Order) == 0 {
+		var orderCols []checkcore.SortColumn
+		switch ord := spec.Order.(type) {
+		case checkcore.ColumnOrder:
+			orderCols = ord.Columns
+		case checkcore.NoOrder, checkcore.ExprOrder:
+		}
+		if err != nil || len(spec.Tables) != 1 || len(orderCols) == 0 {
 			continue
 		}
 		var fwdRows []string

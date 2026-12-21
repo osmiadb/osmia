@@ -239,5 +239,5 @@ func RowStatement(s syntax.Statement) (names []string, ok bool) {
 // TableChanges returns the LSNs in [lower, upper] at which any named table (or
 // linked table) can differ from the previous LSN.
 func TableChanges(model checkcore.ModelView, names []string, lower, upper logentry.LSN) []logentry.LSN {
-	return model.Changes([]checkcore.Observation{{Spec: checkcore.ReadSpec{Tables: names}}}, lower, upper)
+	return model.Changes([]checkcore.Observation{{Spec: checkcore.ReadSpec{Q: nil, Tables: names, Whole: "", Order: checkcore.NoOrder{}}}}, lower, upper)
 }

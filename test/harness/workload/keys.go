@@ -98,6 +98,18 @@ func CommittingStraddle(straddle string) bool {
 	return false
 }
 
+// unplannedWorkerIndices returns the indices of workers that contain no
+// Planned operations.
+func unplannedWorkerIndices(workers []TxWorker) []int {
+	var indices []int
+	for w := range workers {
+		if !slices.ContainsFunc(workers[w].Ops, func(op TxOp) bool { return op.Planned }) {
+			indices = append(indices, w)
+		}
+	}
+	return indices
+}
+
 // addKeys gives idempotency keys to transactions of the workers of l, adds
 // duplicates, twins, target-shard post-TTL resends (same-request and fresh-
 // marker Epoch-2 reuse), online-ALTER straddle replays, and KeyReuseProbe
@@ -114,12 +126,7 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 	var twins []twin
 	// nonPlannedWorkers are the indices of workers eligible to host twin
 	// sends and reuse probes (excluding the planned online-DDL worker).
-	var nonPlannedWorkers []int
-	for w := range l.Workers {
-		if !slices.ContainsFunc(l.Workers[w].Ops, func(op TxOp) bool { return op.Planned }) {
-			nonPlannedWorkers = append(nonPlannedWorkers, w)
-		}
-	}
+	nonPlannedWorkers := unplannedWorkerIndices(l.Workers)
 	for w := range l.Workers {
 		var ops []TxOp
 		for _, op := range l.Workers[w].Ops {

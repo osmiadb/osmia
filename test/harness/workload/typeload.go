@@ -727,7 +727,7 @@ func (g valueGen) value(t types.Type, depth int) history.Value {
 		if edge || r.IntN(2) == 0 {
 			return history.JSONValue(jsonEdges[r.IntN(len(jsonEdges))])
 		}
-		text, err := json.Marshal(map[string]any{"n": r.IntN(1000), "s": stringEdges[r.IntN(len(stringEdges))], "a": []any{r.Float64(), r.IntN(2) == 0, nil}})
+		text, err := json.Marshal(map[string]any{"n": r.IntN(1000), "s": stringEdges[r.IntN(len(stringEdges))], "a": []any{r.Float64(), r.IntN(2) == 0, nil}}, json.Deterministic(true))
 		if err != nil {
 			panic(fmt.Sprintf("harness: a JSON document of the load: %v", err))
 		}

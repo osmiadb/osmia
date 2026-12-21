@@ -535,6 +535,11 @@ func (b *BatchRun) deleteRanges(spans []keyspace.Span, covers func(ref RowRef, r
 				delete(b.revValues, key)
 			}
 		}
+		for key := range b.counters {
+			if span.Contains([]byte(key)) {
+				delete(b.counters, key)
+			}
+		}
 		for key := range b.rowIDCounters {
 			if span.Contains([]byte(key)) {
 				delete(b.rowIDCounters, key)
@@ -1110,6 +1115,9 @@ func (b *BatchRun) runWrite(s syntax.Statement, params []history.Value, returnin
 			return nil, err
 		}
 		k = n
+	}
+	if err := b.noteExplicitAutoRaises(s, res.Writes); err != nil {
+		return nil, err
 	}
 	if _, ok := s.(*syntax.Delete); ok && len(res.Writes) > 0 && sqlmodel.SelfLinked(res.Writes[0].Def, deleted) {
 		b.selfDeletes++

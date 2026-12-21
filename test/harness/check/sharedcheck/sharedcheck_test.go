@@ -111,6 +111,12 @@ func TestScopesOverlapAndStaticRefusal(t *testing.T) {
 	if why, inv := sharedcheck.StaticRefusal(reqTn, []syntax.Statement{mustParse("UPDATE t_tbl SET k = 2 WHERE k = 1")}, scopes); why == "" || inv != "TX-3" {
 		t.Errorf("PK update = %q, %q; want TX-3", why, inv)
 	}
+	if why, inv := sharedcheck.StaticRefusal(reqTn, []syntax.Statement{mustParse("UPDATE t_tbl SET v = 2 WHERE k = 1 ORDER BY SWITCH $p1 DEFAULT 'a' WHEN 'a' THEN k ASC END")}, scopes); why == "" || inv != "TX-3" {
+		t.Errorf("UPDATE ORDER BY SWITCH = %q, %q; want TX-3", why, inv)
+	}
+	if why, inv := sharedcheck.StaticRefusal(&history.Request{Body: history.ExecuteTxRequest{}}, []syntax.Statement{mustParse("DELETE FROM g_tbl WHERE k = 1 ORDER BY SWITCH $p1 DEFAULT 'a' WHEN 'a' THEN k ASC END")}, nil); why == "" || inv != "TX-3" {
+		t.Errorf("DELETE ORDER BY SWITCH = %q, %q; want TX-3", why, inv)
+	}
 }
 
 func TestReorderSharedCommitsRespectsLinearizationAndCycles(t *testing.T) {

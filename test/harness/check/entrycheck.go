@@ -28,7 +28,24 @@ import (
 
 // checkEntry checks the entry at lsn with the changes ch against the
 // statements of the batch of operation i, which run on the state before the
-// entry.
+// entry. The entry has exactly the writes of the statements: a write that
+// the entry lacks or has more is a violation of TX-2. A statement that fails
+// on that state, and a write of another value, are violations of TX-3: the
+// batch does not give the result of the run of the batches one at a time, in
+// the commit order. checkEntry returns an error for a statement that the
+// checks do not run.
+//
+// The statements run as the operation sent them on the latest Shard 0
+// state, and then, for a commit on a Data Shard that reads a SHARED table,
+// on each earlier candidate (sharedCommitCandidates). When none of those
+// runs gives the entry, they run in the names of each snapshot before a
+// rename after the start of the operation (renameSnapshots), on the latest
+// Shard 0 state and on the candidates of the snapshot
+// (renamedSharedCandidates). The candidates of the snapshots do not
+// overlap, so the runs grow with the renames and the Shard 0 commits, and
+// not with their product. The first run that gives the entry decides. A
+// commit that runs so on a candidate keeps its own statements when it
+// comes before the Meta commits after the snapshot (linearizesBefore).
 func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *txmodel.EntryChanges) error {
 	stmts := c.probes.Statements()[i]
 	steps := c.ops[i].Request.Steps()
@@ -102,9 +119,11 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *txmodel.EntryChanges
 	return nil
 }
 
-// sameResultsAt returns a function reporting whether stmts run on the state
-// before lsn with SHARED tables from sharedLSN yield the same read/page
-// results as want without mutating TxChecker.
+// sameResultsAt returns a function that reports whether the statements stmts
+// of operation i, whose steps are steps, run on the state before the entry at
+// lsn with the reads of SHARED tables on the Shard 0 state at a given LSN,
+// give the changes ch of the entry and the read/page results in want. Probing
+// leaves TxChecker unchanged.
 func (c *TxChecker) sameResultsAt(lsn logentry.LSN, i int, ch *txmodel.EntryChanges, stmts []syntax.Statement, steps []history.Step, want ProbeOutcome) func(logentry.LSN) (bool, error) {
 	return func(sharedLSN logentry.LSN) (bool, error) {
 		probe, err := c.checkEntryAs(lsn, i, ch, stmts, steps, sharedLSN)
@@ -121,8 +140,10 @@ func (c *TxChecker) sameResultsAt(lsn logentry.LSN, i int, ch *txmodel.EntryChan
 	}
 }
 
-// checkEntryAs runs stmts of operation i against the pre-commit state at lsn
-// (with SHARED tables from sharedLSN when non-zero) without mutating TxChecker.
+// checkEntryAs is checkEntry with the statements stmts, whose steps are
+// steps, in place of the statements of operation i. When sharedLSN is non-zero,
+// reads of SHARED tables use their Shard 0 state at sharedLSN. It collects its
+// findings in the returned ProbeOutcome without mutating TxChecker.
 func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChanges, stmts []syntax.Statement, steps []history.Step, sharedLSN logentry.LSN) (ProbeOutcome, error) {
 	var out ProbeOutcome
 	op := c.ops[i]
@@ -130,19 +151,29 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		out.AddViolation(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
 	opTn, _ := op.Request.Tenant.Get()
-	b := txmodel.NewBatchRun(c.model, ch, c.ddl.History(), opTn)
+	var shared map[catalog.ObjectID]txmodel.SharedTableRows
 	if sharedLSN != 0 {
 		raw := sharedcheck.SharedAt(c.modelView(), sharedLSN)
-		b.SharedTables = make(map[catalog.ObjectID]txmodel.SharedTableRows, len(raw))
+		shared = make(map[catalog.ObjectID]txmodel.SharedTableRows, len(raw))
 		for id, sr := range raw {
-			b.SharedTables[id] = sr
+			shared[id] = sr
 		}
 	}
-	b.IDs = &tablecheck.Recorded{Rows: c.tables.GenRows(lsn), Calls: map[types.Kind]int{}}
-	b.Numbers, b.Recorded = maps.Clone(c.tables.Numbers(lsn)), c.tables.Numbers(lsn)
 	leaderTime := c.idem.LeaderTime(lsn)
-	c.outcomeHooks(b, leaderTime, lsn)
-	b.MissingName = c.ddl.MissingNameAt(b.Catalog, c.streams.StreamTableNames, c.streams.StreamTable, lsn-1)
+	b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+		Model:        c.model,
+		Changes:      ch,
+		EventHist:    c.ddl.History(),
+		Tenant:       opTn,
+		SharedTables: shared,
+		IDs:          &tablecheck.Recorded{Rows: c.tables.GenRows(lsn), Calls: map[types.Kind]int{}},
+		Numbers:      c.tables.Numbers(lsn),
+		Recorded:     c.tables.Numbers(lsn),
+		MissingName:  c.ddl.MissingNameAt(c.streams.StreamTableNames, c.streams.StreamTable, lsn-1),
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	}, leaderTime, lsn))
 	prior := make([]sqlmodel.Result, len(stmts))
 	origSteps := op.Request.Steps()
 	parsed := c.probes.Parsed()
@@ -207,26 +238,22 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			out.AddRead(entryReadCheck{LSN: lsn, Op: i, Step: j, What: what, Res: res, Rows: rows})
 		}
 	}
-	out.AddScene(SceneManagerAndReports, uint64(b.SelfDeletes))
-	for _, w := range b.Wrong {
+	out.AddScene(SceneManagerAndReports, uint64(b.SelfDeletes()))
+	for _, w := range b.Wrong() {
 		add("TX-2", "%s", w)
 	}
-	if b.Tx != nil {
-		for _, w := range b.Tx.Wrong() {
-			add("TX-2", "%s", w)
-		}
-	}
-	b.Ranges = append(b.Ranges, tablecheck.CheckAlters(b.DDL, ch.Tables, ch.Names, leaderTime, add, out.AddNowOrigin)...)
+	ddl := b.DDL()
+	b.AddRanges(tablecheck.CheckAlters(ddl, ch.Tables, ch.Names, leaderTime, add, out.AddNowOrigin)...)
 	evAlterCh := ddlcheck.AlterChanges{StreamNames: ch.StreamNames, Streams: ch.Streams, Queues: ch.Queues}
-	c.ddl.CheckEventAlters(leaderTime, b.DDL, evAlterCh, add, out.AddNowOrigin)
-	created := b.DDL.CreatedTables()
-	createdTypes := b.DDL.CreatedTypes()
-	altered := b.DDL.Altered()
-	renamed := b.DDL.Renamed()
-	createdStreams := b.DDL.CreatedStreams()
-	createdQueues := b.DDL.CreatedQueues()
-	droppedStreams := b.DDL.DroppedStreams()
-	evBatch := b.DDL.Events()
+	c.ddl.CheckEventAlters(leaderTime, ddl, evAlterCh, add, out.AddNowOrigin)
+	created := ddl.CreatedTables()
+	createdTypes := ddl.CreatedTypes()
+	altered := ddl.Altered()
+	renamed := ddl.Renamed()
+	createdStreams := ddl.CreatedStreams()
+	createdQueues := ddl.CreatedQueues()
+	droppedStreams := ddl.DroppedStreams()
+	evBatch := ddl.Events()
 	for name, id := range ch.Names {
 		if renamed[name] == id && id != 0 {
 			continue
@@ -236,7 +263,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "changes the name of the table %s, which no statement of the batch creates", name)
 			continue
 		}
-		if err := txmodel.SameDefinitionWith(s, b.DDL.CreatedAlters(name), ch.Tables[id], b.ResolveType, sameRules); err != nil {
+		if err := txmodel.SameDefinitionWith(s, ddl.CreatedAlters(name), ch.Tables[id], b.ResolveType, sameRules); err != nil {
 			add("TX-2", "creates the table %s with another definition than its statement: %v", name, err)
 		}
 	}
@@ -254,7 +281,9 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		if slices.Contains(slices.Collect(maps.Values(ch.TypeNames)), id) {
 			continue
 		}
-		if len(created) == 0 && len(altered) == 0 && len(b.KeyDeletes) == 0 && len(createdStreams) == 0 && len(createdQueues) == 0 && len(droppedStreams) == 0 && len(evBatch.Created()) == 0 && len(evBatch.Altered()) == 0 {
+		if len(created) == 0 && len(altered) == 0 && !b.HasKeyDeletes() && len(createdStreams) == 0 && len(createdQueues) == 0 && len(droppedStreams) == 0 && len(evBatch.Created()) == 0 && len(evBatch.Altered()) == 0 {
+			// Creating, altering, or dropping a table, a Stream, or a Queue that
+			// references a nominal type updates that nominal type's Users list.
 			add("TX-2", "writes the descriptor of the nominal type %d, which no statement of the batch creates or updates", id)
 			continue
 		}
@@ -262,16 +291,17 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "changes the base type of the nominal type %d from %s to %s", id, old.Base, nt.Base)
 		}
 	}
+	ws := b.WriteSnapshot()
 	c.tables.CheckEntryWrites(c.modelView(), lsn, tablecheck.BatchWrites{
-		Entries:        b.Entries,
-		RowIDMapValues: b.RowIDMapValues,
-		RevValues:      b.RevValues,
-		BitmapDeltas:   b.BitmapDeltas,
-		Ranges:         b.Ranges,
-		Counters:       b.Counters,
-		RowIDCounters:  b.RowIDCounters,
-		Raises:         b.Raises,
-		Recorded:       b.Recorded,
+		Entries:        ws.Entries,
+		RowIDMapValues: ws.RowIDMapValues,
+		RevValues:      ws.RevValues,
+		BitmapDeltas:   ws.BitmapDeltas,
+		Ranges:         ws.Ranges,
+		Counters:       ws.Counters,
+		RowIDCounters:  ws.RowIDCounters,
+		Raises:         ws.Raises,
+		Recorded:       ws.Recorded,
 	}, tablecheck.WriteChanges{
 		Entries:       ch.Entries,
 		EntryValues:   ch.EntryValues,
@@ -282,33 +312,36 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		if _, isAltered := altered[id]; isAltered || slices.Contains(slices.Collect(maps.Values(ch.Names)), id) {
 			continue
 		}
-		if ddlcheck.EventPeers(c.modelView(), b.DDL, id, t, evAlterCh, tablecheck.CheckUnlinked, add) {
+		if ddlcheck.EventPeers(c.modelView(), ddl, id, t, evAlterCh, tablecheck.CheckUnlinked, add) {
 			continue
 		}
-		unlinked, added := b.DDL.UnlinkedIncoming(id, ch.Tables), b.DDL.AddedIncoming(id, ch.Tables, ch.Names)
+		// An ALTER TABLE that drops or adds a link writes the definition of the
+		// target, which lists the links that name it.
+		unlinked, added := ddl.UnlinkedIncoming(id, ch.Tables), ddl.AddedIncoming(id, ch.Tables, ch.Names)
 		oldTbl, _ := c.model.TableDef(id)
-		if len(unlinked) > 0 || len(added) > 0 || b.DDL.RenamedPeer(oldTbl) {
+		if len(unlinked) > 0 || len(added) > 0 || ddl.RenamedPeer(oldTbl) {
 			tablecheck.CheckUnlinked(oldTbl, t, unlinked, added, add)
 			continue
 		}
+		// The create or drop of a table with a link writes the definition of
+		// the target, which lists the links that name it.
 		createdChild := slices.ContainsFunc(slices.Collect(maps.Values(ch.Names)), func(child catalog.ObjectID) bool {
 			ct := ch.Tables[child]
 			return ct != nil && slices.ContainsFunc(ct.Links, func(l catalog.Link) bool { return l.TargetTable == t.ID })
 		})
-		var droppedChild bool
-		for _, ctID := range slices.Collect(c.modelView().TableIDs()) {
-			if ct, ok := c.model.TableDef(ctID); ok && b.Dropped(ct) && slices.ContainsFunc(ct.Links, func(l catalog.Link) bool { return l.TargetTable == t.ID }) {
-				droppedChild = true
-				break
-			}
-		}
-		createdChild = createdChild || ddlcheck.EventsLinkTo(b.DDL, evAlterCh, c.streams.StreamTable, t.ID)
+		droppedChild := slices.ContainsFunc(slices.Collect(c.model.AllTableIDs()), func(ctID catalog.ObjectID) bool {
+			ct, ok := c.model.TableDef(ctID)
+			return ok && b.Dropped(ct) && slices.ContainsFunc(ct.Links, func(l catalog.Link) bool { return l.TargetTable == t.ID })
+		})
+		// The same holds for a Stream or a Queue of the load with a link.
+		createdChild = createdChild || ddlcheck.EventsLinkTo(ddl, evAlterCh, c.streams.StreamTable, t.ID)
 		if !createdChild && !droppedChild {
 			add("TX-2", "writes the descriptor of the object %d, which has no name of the entry", id)
 		}
 	}
 	for name, id := range ch.StreamNames {
 		if IsAlterEventsName(name) {
+			// CheckEventAlters checks the objects of the changes.
 			continue
 		}
 		if q, ok := createdQueues[name]; ok {
@@ -326,17 +359,18 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "creates the Stream %s with another definition than its statement: %v", name, err)
 		}
 	}
-	consumercheck.CheckDefs(&c.consumers, b.CreatedConsumers, b.AlteredConsumers, ch.ConsumerNames, ch.Consumers, ch.StreamNames, add)
+	createdConsumers := b.CreatedConsumers()
+	consumercheck.CheckDefs(&c.consumers, createdConsumers, b.AlteredConsumers(), ch.ConsumerNames, ch.Consumers, ch.StreamNames, add)
 	createdSchedule, err := c.schedules.CheckDefs(leaderTime, c.model.ScheduleID, ch.ScheduleNames, ch.Schedules, ch.DroppedObjects, stmts, add)
 	if err != nil {
 		return out, fmt.Errorf("operation %d: %w", op.ID, err)
 	}
 	for id, d := range ch.Streams {
-		if !slices.Contains(slices.Collect(maps.Values(ch.StreamNames)), id) && !consumercheck.AttachesConsumer(b.CreatedConsumers, d) && !c.ddl.Owns(id) {
+		if !slices.Contains(slices.Collect(maps.Values(ch.StreamNames)), id) && !consumercheck.AttachesConsumer(createdConsumers, d) && !c.ddl.Owns(id) {
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.Counter && !createdSchedule && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(b.CreatedConsumers)+len(evBatch.Created()) == 0 {
+	if ch.Counter && !createdSchedule && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(createdConsumers)+len(evBatch.Created()) == 0 {
 		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, or a Stream")
 	}
 	if ch.System {
@@ -346,16 +380,21 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 	return out, nil
 }
 
-func (c *TxChecker) outcomeHooks(b *txmodel.BatchRun, at time.Time, lsn logentry.LSN) {
-	b.EmitFails = func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error) {
+// batchConfig gives b the checks of the EMIT statements and of the INSERT
+// INTO dead_letters() statements of a batch at a state whose leader time is
+// at: the errors with which they fail, and what they give for its input
+// rows.
+func (c *TxChecker) batchConfig(cfg txmodel.BatchRunConfig, at time.Time, lsn logentry.LSN) txmodel.BatchRunConfig {
+	cfg.EmitFails = func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error) {
 		return c.streams.EmitFails(c.modelView(), s, params, tn, at)
 	}
-	b.EmitResult = func(cat *sqlmodel.Catalog, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error) {
+	cfg.EmitResult = func(cat *sqlmodel.Catalog, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error) {
 		return c.emitResult(cat, lsn, created, e, params)
 	}
-	b.DLQFails = func(s *syntax.Insert, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error) {
+	cfg.DLQFails = func(s *syntax.Insert, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error) {
 		return c.consumers.DLQFails(c.consumerEnv(), s, params, tn)
 	}
+	return cfg
 }
 
 func (c *TxChecker) emitResult(cat *sqlmodel.Catalog, lsn logentry.LSN, created *catalog.Table, e *syntax.Emit, params []history.Value) (*sqlmodel.Result, error) {
@@ -383,6 +422,8 @@ func (c *TxChecker) emitResult(cat *sqlmodel.Catalog, lsn logentry.LSN, created 
 	}, nil
 }
 
+// dryRunAt says how the results of the dry run of operation i differ from
+// those of its statements on the state at lsn of the tables, or "".
 func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, error) {
 	op := c.ops[i]
 	st, err := c.model.StateAt(tables, lsn)
@@ -390,8 +431,20 @@ func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, 
 		return "", err
 	}
 	opTn, _ := op.Request.Tenant.Get()
-	b := txmodel.NewBatchRun(st, &txmodel.EntryChanges{}, c.ddl.History(), opTn)
-	c.outcomeHooks(b, c.idem.LeaderTime(lsn), lsn)
+	b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+		Model:        st,
+		Changes:      txmodel.NewEntryChanges(),
+		EventHist:    c.ddl.History(),
+		Tenant:       opTn,
+		SharedTables: nil,
+		IDs:          sqlmodel.AnyVolatile{},
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	}, c.idem.LeaderTime(lsn), lsn))
 	got := op.Response.Results
 	steps := op.Request.Steps()
 	stmts := c.probes.Statements()[i]
@@ -449,8 +502,20 @@ func (c *TxChecker) errorsAt(i int, stmtsIdx []int, tables []string, lsn logentr
 	}
 	tn, _ := op.Request.Tenant.Get()
 	steps := op.Request.Steps()
-	b := txmodel.NewBatchRun(st, &txmodel.EntryChanges{}, c.ddl.History(), tn)
-	c.outcomeHooks(b, c.idem.LeaderTime(lsn), lsn)
+	b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+		Model:        st,
+		Changes:      txmodel.NewEntryChanges(),
+		EventHist:    c.ddl.History(),
+		Tenant:       tn,
+		SharedTables: nil,
+		IDs:          sqlmodel.AnyVolatile{},
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	}, c.idem.LeaderTime(lsn), lsn))
 	prior := make([]sqlmodel.Result, len(steps))
 	hasStepOrDyn := probecheck.OpUsesStepOrDynamic(op)
 	stmts := c.probes.Statements()[i]
@@ -463,7 +528,7 @@ func (c *TxChecker) errorsAt(i int, stmtsIdx []int, tables []string, lsn logentr
 		stmt, params, ra, rerr := probecheck.ResolveOpStep(b.Catalog(), op.Request, p, stmts[j], steps[j], j, prior)
 		if ref, isRef := errorAsRefusal(rerr); isRef {
 			return tablecheck.ErrorObservation{
-				Fails:     b.Fails | sqlmodel.FailureOf(ref.Reason.Reason()),
+				Fails:     b.Fails() | sqlmodel.FailureOf(ref.Reason.Reason()),
 				StepIndex: checkcore.ExpectedStepIndex(op.Request, j),
 				CheckMeta: true,
 			}, nil
@@ -479,7 +544,7 @@ func (c *TxChecker) errorsAt(i int, stmtsIdx []int, tables []string, lsn logentr
 		}
 		if fe, ok := errorAsFail(err); ok {
 			return tablecheck.ErrorObservation{
-				Fails:     b.Fails | fe.Fails,
+				Fails:     b.Fails() | fe.Fails,
 				StepIndex: checkcore.ExpectedStepIndex(op.Request, j),
 				CheckMeta: hasStepOrDyn,
 			}, nil
@@ -498,10 +563,10 @@ func (c *TxChecker) errorsAt(i int, stmtsIdx []int, tables []string, lsn logentr
 				m, chCounts, ok = last.MatchedCount, last.ChangedCount, true
 			}
 			if !ok {
-				b.Fails |= sqlmodel.FailAssert
+				b.RecordAssertFailure()
 			} else if ref := resolved.Check(m, chCounts); ref != nil {
 				return tablecheck.ErrorObservation{
-					Fails:        b.Fails | sqlmodel.FailAssert,
+					Fails:        b.Fails() | sqlmodel.FailAssert,
 					MatchedCount: m,
 					ChangedCount: chCounts,
 					StepIndex:    checkcore.ExpectedStepIndex(op.Request, j),
@@ -510,7 +575,7 @@ func (c *TxChecker) errorsAt(i int, stmtsIdx []int, tables []string, lsn logentr
 			}
 		}
 	}
-	return tablecheck.ErrorObservation{Fails: b.Fails}, nil
+	return tablecheck.ErrorObservation{Fails: b.Fails()}, nil
 }
 
 func modelCount(res *sqlmodel.Result, rows *sqlmodel.RowOutcomes) (opt.Val[uint64], opt.Val[uint64], bool) {

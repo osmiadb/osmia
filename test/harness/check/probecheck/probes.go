@@ -18,7 +18,17 @@ import (
 )
 
 // CheckForced checks the Transactions of the kinds of Request.Forced whose
-// batch committed while they ran (checkcore.ForcedRunOf).
+// batch committed while they ran (forcedRunOf). One of
+// ForcedOptionalOmitted commits: a TX_CONFLICT says that the server read an
+// index or recorded a read for an OPTIONAL term that the request left out.
+// One of ForcedOptionalActive fails with TX_CONFLICT: a commit is a
+// violation of TX-3, as its read in the commit order has the row that the
+// batch changed. One of ForcedGlobalBeforeRead or ForcedGlobalBetweenRead,
+// whose batch writes only a GLOBAL table, which a transaction with a tenant
+// cannot read, commits: a TX_CONFLICT says that the server took a write of
+// a GLOBAL table for a write of the SHARED tables that the Transaction
+// reads. Only another request in the time of the Transaction can make it
+// conflict (sharedConflictCause).
 func (c *Checker) CheckForced(env Env) {
 	ops := env.History.Ops
 	for i, op := range ops {
@@ -43,6 +53,13 @@ func (c *Checker) CheckForced(env Env) {
 	}
 }
 
+// sharedConflictCause reports whether a request other than operation i, a
+// Transaction of Request.Forced, and its batch can make it conflict: a
+// request in the time of the Transaction that changes a definition, that
+// writes ktShx, which the Transaction reads, or that has its tenant. A
+// PAUSE or a RESUME of the controller of the pauses (test/harness/consumercontrol.go)
+// that can have run in that time changes a definition too: Control commits
+// the catalog and catches the Data Shards up.
 func (c *Checker) sharedConflictCause(env Env, i int) bool {
 	ops := env.History.Ops
 	tx := ops[i]
@@ -52,10 +69,11 @@ func (c *Checker) sharedConflictCause(env Env, i int) bool {
 		return true
 	}
 	for j, op := range ops {
-		if j == i || op.Request == nil || (tx.Ended >= 0 && op.Invoked >= tx.Ended) || (op.Ended >= 0 && op.Ended <= tx.Invoked) {
+		if j == i || op.Request == nil || op.Invoked >= tx.Ended || (op.Ended >= 0 && op.Ended <= tx.Invoked) {
 			continue
 		}
 		if op.Worker == tx.Worker && !op.Request.Tenant.IsSome() {
+			// The batch of the Transaction, which writes ktGlob.
 			continue
 		}
 		if op.Request.Tenant == tx.Request.Tenant {
@@ -77,7 +95,9 @@ func (c *Checker) sharedConflictCause(env Env, i int) bool {
 }
 
 // CheckAsserts checks the asserts of the statements of the requests that
-// succeeded: the count of the result of each statement with an assert passes it.
+// succeeded: the count of the result of each statement with an assert
+// passes it. A commit of a statement whose count does not pass is a
+// violation of TX-3, as its run fails with ASSERTION_FAILED.
 func (c *Checker) CheckAsserts(ops []history.Op, findings *checkcore.Findings) {
 	for i, op := range ops {
 		if op.Outcome != history.OK || op.Response == nil || op.Response.Replayed {
@@ -97,7 +117,7 @@ func (c *Checker) CheckAsserts(ops []history.Op, findings *checkcore.Findings) {
 				var perr *syntax.Error
 				p, perr = syntax.Parse(st.SQL)
 				if perr != nil {
-					if mb, hasM := a.Matched.Get(); hasM && IsFixedBound(mb) {
+					if mb, hasM := a.Matched.Get(); hasM && isFixedBound(mb) {
 						n := mb.Match(history.BoundTargetCases[uint64]{
 							Count:    func(t history.CountTarget) uint64 { return t.N },
 							Param:    func(history.ParamTarget) uint64 { return 0 },
@@ -107,7 +127,7 @@ func (c *Checker) CheckAsserts(ops []history.Op, findings *checkcore.Findings) {
 							findings.AddViolation("TX-3", "operation %d succeeded, and its statement %d has matched_count %d, which does not pass its assert %s %d", op.ID, j, op.Response.Results[j].MatchedCount, mb.Op, n)
 						}
 					}
-					if cb, hasC := a.Changed.Get(); hasC && IsFixedBound(cb) {
+					if cb, hasC := a.Changed.Get(); hasC && isFixedBound(cb) {
 						n := cb.Match(history.BoundTargetCases[uint64]{
 							Count:    func(t history.CountTarget) uint64 { return t.N },
 							Param:    func(history.ParamTarget) uint64 { return 0 },
@@ -123,7 +143,7 @@ func (c *Checker) CheckAsserts(ops []history.Op, findings *checkcore.Findings) {
 			params := st.Params
 			if len(st.StepParams) > 0 {
 				var perr error
-				params, perr = ResolveParamsFromResponse(p, st, op.Response.Results, base)
+				params, perr = resolveParamsFromResponse(p, st, op.Response.Results, base)
 				if perr != nil {
 					findings.AddViolation("TX-3", "operation %d succeeded, and its statement %d step_params could not resolve assert: %v", op.ID, j, perr)
 					continue
@@ -151,7 +171,9 @@ func (c *Checker) CheckAsserts(ops []history.Op, findings *checkcore.Findings) {
 }
 
 // CheckReadOnly checks the read_only batches: each reads one snapshot and
-// records no read, so none fails with TX_CONFLICT.
+// records no read, so none fails with TX_CONFLICT. A read_only
+// Transaction can fail with TX_CONFLICT after a change of a SHARED table or
+// of the catalog, which the load makes, so the check leaves it out.
 func CheckReadOnly(ops []history.Op, findings *checkcore.Findings) {
 	for _, op := range ops {
 		if op.Request.ReadOnly() && op.Request.Method() == history.MethodExecuteTx && op.Reason == reasons.TxConflict.Reason() {
@@ -160,9 +182,10 @@ func CheckReadOnly(ops []history.Op, findings *checkcore.Findings) {
 	}
 }
 
-// skipsRows reports whether the statement s has ON ROW ERROR SKIP, and returns
-// whether it has RETURNING, and whether it can leave out an input row without
-// an error.
+// skipsRows reports whether the statement s has ON ROW ERROR SKIP, and
+// returns whether it has RETURNING, and whether it can leave out an input
+// row without an error: ON CONFLICT DO NOTHING, DO UPDATE with WHERE, and
+// ON CONFLICT IGNORE of an EMIT.
 func skipsRows(s syntax.Statement) (skip, returning, leaves bool) {
 	switch s := s.(type) {
 	case *syntax.Insert:
@@ -174,8 +197,10 @@ func skipsRows(s syntax.Statement) (skip, returning, leaves bool) {
 	return false, false, false
 }
 
-// unconditionalDoUpdate reports whether s is a table INSERT ... ON CONFLICT DO
-// UPDATE without a WHERE clause.
+// unconditionalDoUpdate reports whether s is a table INSERT ... ON CONFLICT
+// DO UPDATE without a WHERE clause. Every non-errored input row is newly
+// inserted (changed), conflicted and changed (matched and changed), or
+// conflicted and unchanged (matched), and is returned when RETURNING is set.
 func unconditionalDoUpdate(s syntax.Statement) bool {
 	ins, ok := s.(*syntax.Insert)
 	return ok && ins.Table != nil && ins.OnConflict != nil && !ins.OnConflict.DoNothing && ins.OnConflict.Where == nil
@@ -194,12 +219,25 @@ var rowErrorReasons = func() map[string]reasons.Error {
 	return out
 }()
 
-// rowLimits holds the limits of a SIZE_LIMIT_EXCEEDED that ON ROW ERROR SKIP
-// catches: those of the values of one input row.
+// rowLimits holds the limits of a SIZE_LIMIT_EXCEEDED that ON ROW ERROR
+// SKIP catches: those of the values of one input row. The limits of the
+// statement, of the request, and of the response fail the statement.
 var rowLimits = []string{"computed_value", "row", "event"}
 
-// CheckStepResults checks the rows of RowErrors and returned_row_indices of
-// each result that the history holds.
+// CheckStepResults checks the rows of the RowErrors and of
+// returned_row_indices of each result that the history holds, by the rules
+// of the results of a statement, on every request: a statement without ON
+// ROW ERROR SKIP skips no row; a statement with it skips each input row at
+// most once, in the order of the rows, with an error that ON ROW ERROR SKIP
+// catches, whose metadata names no step and no row, whose fields are those
+// of its reason in valid UTF-8, and which fits in its limit; and a statement whose
+// input rows have positions and that has RETURNING gives the input row of
+// each row that it returns, in their order, and no other statement gives
+// one. A statement that writes each input row that it does not skip counts
+// the rows that it does not skip. A result that breaks a rule is no result
+// of a run of the statement: a violation of TX-3. A replayed response of a
+// batch holds the results of the send of the key that ran, whose own
+// response can be lost, so the rules check it too.
 func (c *Checker) CheckStepResults(ops []history.Op, findings *checkcore.Findings) {
 	for i, op := range ops {
 		res := checkcore.Results(op)
@@ -220,20 +258,20 @@ func (c *Checker) CheckStepResults(ops []history.Op, findings *checkcore.Finding
 					p, _ = syntax.Parse(steps[j].SQL)
 				}
 				base := checkcore.StepScopeBase(op.Request, len(steps))
-				if resolved, err := ResolveParamsFromResponse(p, steps[j], res, base); err == nil {
+				if resolved, err := resolveParamsFromResponse(p, steps[j], res, base); err == nil {
 					params = resolved
 				}
 			}
-			if why := StepResultRules(c.statements[i][j], params, got); why != "" {
+			if why := stepResultRules(c.statements[i][j], params, got); why != "" {
 				findings.AddViolation("TX-3", "the result of the statement %d of operation %d %s", j, op.ID, why)
 			}
 		}
 	}
 }
 
-// StepResultRules says how got, the result of the statement s with the
+// stepResultRules says how got, the result of the statement s with the
 // parameters params, breaks a rule of CheckStepResults, or "".
-func StepResultRules(s syntax.Statement, params []history.Value, got history.StepResult) string {
+func stepResultRules(s syntax.Statement, params []history.Value, got history.StepResult) string {
 	n, indexed := sqlmodel.RowInputs(s, params)
 	skip, returning, leaves := skipsRows(s)
 	if !skip && len(got.RowErrors) > 0 {
@@ -289,6 +327,12 @@ func StepResultRules(s syntax.Statement, params []history.Value, got history.Ste
 	return ""
 }
 
+// rowErrorFields says how the RowError re breaks the rules of its fields,
+// or "": its metadata has no stepIndex and no rowIndex, each of its fields is
+// a field of its reason, with a value of the list of the field where the
+// field has one, a CHECK_VIOLATION and a UNIQUE_VIOLATION name their
+// constraint, a SIZE_LIMIT_EXCEEDED names a limit of rowLimits, its message
+// and metadata are valid UTF-8, and they fit in dberr.MaxBytes.
 func rowErrorFields(re history.RowError) string {
 	if !utf8.ValidString(re.Message) {
 		return "whose message is not valid UTF-8"
@@ -325,7 +369,13 @@ func rowErrorFields(re history.RowError) string {
 	return ""
 }
 
-// CheckDryRuns checks each batch with dry_run that succeeded.
+// CheckDryRuns checks each batch with dry_run that succeeded. It commits
+// nothing: it has no marker, so an entry of it is an entry without a
+// marker, which the checks of the entries report. Its results are those of
+// its statements on one committed state that it can have read: the rows of
+// RETURNING, the count, the RowErrors, and the input rows of the rows of
+// each statement (entryReadDiff). Results of no such state are a violation
+// of TX-4.
 func (c *Checker) CheckDryRuns(env Env) error {
 	done := env.History.Done()
 	for i, op := range env.History.Ops {

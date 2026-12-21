@@ -25,6 +25,21 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
+// The model of SQL runs the rules of the tables on the writes of the
+// statements (sqlmodel). The checks give it the numbers of the
+// AUTO_INCREMENT columns that the server gave: the numbers of a committed
+// entry are the values of the column in the new rows of the entry, which
+// each counter gives in the order of the inserts (RecordNumbers). Elsewhere,
+// the model gives a number that no row has.
+//
+// The entries of the indexes, of the unique constraints, and of the keys of
+// the links of a row are the keys that codec.Table gives for the row. A
+// statement that changes a row removes the entries of the old row that the
+// new row does not have, and writes those of the new row that the old row
+// does not have (writeEntries). The checks of the reads compare the rows
+// that a read through an index returns with the rows of the model, so an
+// entry that codec.Table derives wrongly gives other rows than the model.
+
 // number returns the number that the AUTO_INCREMENT column at pos of t takes
 // for the new row row: the next number of its counter that the committed entry
 // of the batch recorded, or false, so that the model gives a number that no
@@ -36,9 +51,9 @@ func (b *BatchRun) number(t *catalog.Table, pos int, row []history.Value) (histo
 	if err != nil {
 		return history.Value{}, false, err
 	}
-	b.Counters[key] = true
-	if ns := b.Numbers[key]; len(ns) > 0 {
-		b.Numbers[key] = ns[1:]
+	b.counters[key] = true
+	if ns := b.numbers[key]; len(ns) > 0 {
+		b.numbers[key] = ns[1:]
 		return ns[0], true, nil
 	}
 	return history.Value{}, false, nil
@@ -51,19 +66,25 @@ func (b *BatchRun) unused(t *catalog.Table, pos int, row []history.Value) {
 	tn, _ := sqlmodel.RowTenant(t, row)
 	key, err := checkcore.CounterKey(t, pos, tn)
 	if err != nil {
-		b.Wrong = append(b.Wrong, fmt.Sprintf("has a row of the table %d whose counter has no key: %v", t.ID, err))
+		b.wrong = append(b.wrong, fmt.Sprintf("has a row of the table %d whose counter has no key: %v", t.ID, err))
 		return
 	}
 	v := row[pos]
-	if slices.ContainsFunc(b.Recorded[key], func(n history.Value) bool {
+	if slices.ContainsFunc(b.recorded[key], func(n history.Value) bool {
 		return history.RowText([]history.Value{n}) == history.RowText([]history.Value{v})
 	}) {
-		b.Numbers[key] = append([]history.Value{v}, b.Numbers[key]...)
+		b.numbers[key] = append([]history.Value{v}, b.numbers[key]...)
 	}
 }
 
-// RecordNumbers returns the numbers that the committed entry with the changes
-// ch gave to the AUTO_INCREMENT columns, on the state of m before the entry.
+// RecordNumbers returns the numbers that the committed entry with the
+// changes ch gave to the AUTO_INCREMENT columns, on the state of m before
+// the entry: by the key of each counter, the values of the column in the
+// rows that the entry writes or deletes and that the state does not have,
+// in their order. A counter gives its numbers in order, so the order of the
+// numbers is the order of the inserts. The value of a row that the entry
+// deletes comes from its key, so it is known for a column of the primary
+// key.
 func RecordNumbers(m *Model, ch *EntryChanges) (map[string][]history.Value, error) {
 	out := map[string][]history.Value{}
 	add := func(t *catalog.Table, row []history.Value) error {
@@ -160,6 +181,8 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 	typed := catalog.HasBitmapIndexes(t) || len(t.Uniques) > 0
 	encode := func(row []history.Value) ([]types.Value, []byte, error) {
 		if !typed {
+			// A table with row IDs and no other entry needs only the key of a row,
+			// and no value of its other columns.
 			key, err := RowRawKey(t, row)
 			return nil, key, err
 		}
@@ -181,7 +204,7 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 			if hasRowIDs {
 				if id, ok := b.rowIDs[string(pe.oldRawKey)]; ok {
 					pe.oldRowID = id
-				} else if sr, ok := b.M.rows[t.ID][string(pe.oldRawKey)]; ok {
+				} else if sr, ok := b.model.rows[t.ID][string(pe.oldRawKey)]; ok {
 					pe.oldRowID = sr.RowID
 				}
 			}
@@ -203,11 +226,13 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 		preps[i] = pe
 	}
 	if hasRowIDs {
+		// Pre-resolve old row IDs before updating b.rowIDs so multi-row PK swaps
+		// read each row's pre-statement row ID.
 		for i, ch := range changes {
 			pe := preps[i]
 			if ch.Old != nil && (ch.New == nil || !bytes.Equal(pe.oldRawKey, pe.newRawKey)) {
 				delete(b.rowIDs, string(pe.oldRawKey))
-				delete(b.ExpectedRowIDs, string(pe.oldRawKey))
+				delete(b.expectedRowIDs, string(pe.oldRawKey))
 			}
 		}
 	}
@@ -225,12 +250,12 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 		}
 		for k := range oldU {
 			if !nextU[k] {
-				b.Entries[k] = false
+				b.entries[k] = false
 			}
 		}
 		for k := range nextU {
 			if !oldU[k] {
-				b.Entries[k] = true
+				b.entries[k] = true
 			}
 		}
 		if !hasRowIDs {
@@ -244,13 +269,13 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 			if sameTen {
 				newRowID = oldRowID
 				if newRowID != 0 {
-					b.ExpectedRowIDs[string(newRawKey)] = newRowID
+					b.expectedRowIDs[string(newRawKey)] = newRowID
 				}
 			} else {
 				_, kt, _, kerr := tablekey.DecodeTableRowPrefix(newRawKey, t.TenantTypeID())
 				if kerr == nil {
 					if ctrKey, cerr := tablekey.RowIdCounterKey(t.ID, kt); cerr == nil {
-						b.RowIDCounters[string(ctrKey)] = true
+						b.rowIDCounters[string(ctrKey)] = true
 					}
 				}
 				newRowID, isTransient = b.takeNewRowID(t, newRawKey)
@@ -260,7 +285,7 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 			}
 		}
 		if ch.Old != nil && ch.New == nil && oldRowID != 0 {
-			if _, existed := b.M.rows[t.ID][string(oldRawKey)]; !existed {
+			if _, existed := b.model.rows[t.ID][string(oldRawKey)]; !existed {
 				isTransient = true
 			}
 		}
@@ -280,35 +305,35 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 		// row_id_map
 		if ch.Old != nil && oldRowID != 0 && (ch.New == nil || !sameTen) {
 			k := string(oldBE.RowIDMapKey)
-			b.Entries[k] = false
-			delete(b.RowIDMapValues, k)
+			b.entries[k] = false
+			delete(b.rowIDMapValues, k)
 		}
 		if ch.New != nil && newRowID != 0 && (ch.Old == nil || !sameTen || !bytes.Equal(oldRawKey, newRawKey)) {
 			k := string(newBE.RowIDMapKey)
-			b.Entries[k] = true
-			b.RowIDMapValues[k] = newBE.PKBytes
+			b.entries[k] = true
+			b.rowIDMapValues[k] = newBE.PKBytes
 		}
 		// 0x01 reverse entries
 		if ch.Old != nil && oldRowID != 0 && (ch.New == nil || !sameTen) {
 			for _, rv := range oldBE.Reverse {
 				k := string(rv.Key)
-				b.Entries[k] = false
-				delete(b.RevValues, k)
+				b.entries[k] = false
+				delete(b.revValues, k)
 			}
 		}
 		if ch.New != nil && newRowID != 0 && (ch.Old == nil || !sameTen) {
 			for _, rv := range newBE.Reverse {
 				k := string(rv.Key)
-				b.Entries[k] = true
-				b.RevValues[k] = rv.Value
+				b.entries[k] = true
+				b.revValues[k] = rv.Value
 			}
 		}
 		if sameTen && oldRowID != 0 && newRowID != 0 {
 			for j := range oldBE.Reverse {
 				if !bytes.Equal(oldBE.Reverse[j].Value, newBE.Reverse[j].Value) {
 					k := string(newBE.Reverse[j].Key)
-					b.Entries[k] = true
-					b.RevValues[k] = newBE.Reverse[j].Value
+					b.entries[k] = true
+					b.revValues[k] = newBE.Reverse[j].Value
 				}
 			}
 		}
@@ -316,13 +341,13 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 		if ch.Old != nil && oldRowID != 0 && (ch.New == nil || !sameTen) {
 			off := tablekey.BitmapChunkOffset(ids.RowID(oldRowID))
 			for _, fk := range oldBE.ForwardKeys {
-				b.EditBitmap(string(fk), off, false, isTransient)
+				b.editBitmap(string(fk), off, false, isTransient)
 			}
 		}
 		if ch.New != nil && newRowID != 0 && (ch.Old == nil || !sameTen) {
 			off := tablekey.BitmapChunkOffset(ids.RowID(newRowID))
 			for _, fk := range newBE.ForwardKeys {
-				b.EditBitmap(string(fk), off, true, isTransient)
+				b.editBitmap(string(fk), off, true, isTransient)
 			}
 		}
 		if sameTen && oldRowID != 0 && newRowID != 0 {
@@ -337,12 +362,12 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 			}
 			for k := range oldFwd {
 				if !newFwd[k] {
-					b.EditBitmap(k, off, false, isTransient)
+					b.editBitmap(k, off, false, isTransient)
 				}
 			}
 			for k := range newFwd {
 				if !oldFwd[k] {
-					b.EditBitmap(k, off, true, isTransient)
+					b.editBitmap(k, off, true, isTransient)
 				}
 			}
 		}
@@ -351,7 +376,9 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 }
 
 // takeNewRowID returns the next newly allocated row ID in ascending order for
-// table t and the tenant of rawRowKey.
+// table t and the tenant of rawRowKey (discovered from newly created rows in
+// b.ch.Stored and deleted transient row_id_map entries in b.ch.Entries). It
+// also reports whether that row ID was deleted before commit (transient).
 func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, bool) {
 	if !b.newRowIDsInit[t.ID] {
 		b.newRowIDsInit[t.ID] = true
@@ -360,11 +387,11 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			rowID  uint64
 		}
 		preExisting := map[tenantRowID]bool{}
-		for rawKey, sr := range b.M.rows[t.ID] {
+		for rawKey, sr := range b.model.rows[t.ID] {
 			if sr.RowID == 0 {
 				continue
 			}
-			if slices.ContainsFunc(b.Ch.Ranges, func(dr logentry.TableDeleteRange) bool {
+			if slices.ContainsFunc(b.ch.Ranges, func(dr logentry.TableDeleteRange) bool {
 				return (keyspace.Span{Start: dr.Lower, End: dr.Upper}).Contains([]byte(rawKey))
 			}) {
 				continue
@@ -377,8 +404,8 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			preExisting[tenantRowID{tenant: tnID, rowID: sr.RowID}] = true
 		}
 		seen := map[tenantRowID]bool{}
-		for rawKey, sr := range b.Ch.Stored {
-			if sr.RowID == 0 || b.Ch.RowTables[rawKey] != t {
+		for rawKey, sr := range b.ch.Stored {
+			if sr.RowID == 0 || b.ch.RowTables[rawKey] != t {
 				continue
 			}
 			_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
@@ -394,7 +421,7 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			tk := TransientKey{Table: t.ID, Tenant: tnID}
 			b.newRowIDs[tk] = append(b.newRowIDs[tk], sr.RowID)
 		}
-		for k, written := range b.Ch.Entries {
+		for k, written := range b.ch.Entries {
 			if written || !bytes.HasPrefix([]byte(k), keys.RowIdMap.Tag()) {
 				continue
 			}
@@ -430,7 +457,7 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 	mapKey, merr := tablekey.RowIdMapKey(t.ID, kt, ids.RowID(rid))
 	var isTransient bool
 	if merr == nil {
-		written, ok := b.Ch.Entries[string(mapKey)]
+		written, ok := b.ch.Entries[string(mapKey)]
 		isTransient = ok && !written
 	}
 	return rid, isTransient

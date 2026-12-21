@@ -230,16 +230,23 @@ func (h *streamHistory) checker() *TxChecker {
 		c.idem.RecordCommit(lsn, lt)
 		c.shardOf[lsn] = ids.ShardID(cm.shard)
 		if cm.op >= 0 {
-			c.idem.SetCommitted(cm.op, append(c.idem.Committed(cm.op), lsn))
-			c.idem.SetCommitOp(lsn, cm.op)
-		}
-		for _, j := range cm.sends {
-			c.idem.SetCommitted(j, append(c.idem.Committed(j), lsn))
+			if len(cm.sends) > 0 && c.idem.Index().Group[cm.op] < 0 {
+				opsInGroup := append([]int{cm.op}, cm.sends...)
+				g := len(c.idem.Index().Groups)
+				c.idem.Index().Groups = append(c.idem.Index().Groups, keyGroup{Ops: opsInGroup})
+				for _, j := range opsInGroup {
+					c.idem.Index().Group[j] = g
+				}
+			}
+			c.idem.RecordMarkerCommit(c.ops, lsn, cm.op)
+		} else if len(cm.sends) > 0 {
+			c.idem.RecordMarkerCommit(c.ops, lsn, cm.sends[0])
 		}
 		if cm.bound != nil {
 			c.idem.SetBoundSteps(lsn, cm.bound)
 		}
-		ch := &txmodel.EntryChanges{Outbox: cm.outbox}
+		ch := txmodel.NewEntryChanges()
+		ch.Outbox = cm.outbox
 		for _, e := range slices.Concat(cm.events, cm.sched) {
 			data, err := logentry.EncodeStreamEvent(e.event)
 			if err != nil {

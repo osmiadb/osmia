@@ -13,10 +13,12 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // A counter that gives a number of a committed row again breaks the rule
@@ -159,11 +161,19 @@ func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
 // INSERT: the number of the first INSERT is above 10 and need not be above
 // 20, and the number of the second INSERT is above 20.
 func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
-	tbl := &catalog.Table{ID: 7, ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}}
-	cat := sqlmodel.NewCatalog()
-	if err := cat.PutTable("t", tbl); err != nil {
-		t.Fatal(err)
+	tbl := &catalog.Table{
+		ID: 7,
+		ColumnSchema: catalog.ColumnSchema{
+			Columns: []catalog.Column{
+				{ID: 1, Name: "id", Type: types.Of(types.Int64), AutoIncrement: true},
+				{ID: 2, Name: "v", Type: types.Of(types.Int64)},
+			},
+			MaxColumnID: 2,
+		},
+		PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{1}},
 	}
+	m := txmodel.NewModel()
+	applyTableFixture(t, m, 1, "t", tbl)
 	key, err := CounterKey(tbl, 0, "")
 	if err != nil {
 		t.Fatal(err)
@@ -178,26 +188,62 @@ func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	insert := func(b *txmodel.BatchRun) {
+	insert := func(b *txmodel.BatchRun, v int) {
 		t.Helper()
-		if _, ok := b.Numbers[key]; !ok || len(b.Numbers[key]) == 0 {
-			t.Fatalf("number exhausted for %s", key)
+		p, err := syntax.Parse(fmt.Sprintf("INSERT INTO t (v) VALUES (%d)", v))
+		if err != nil {
+			t.Fatal(err)
 		}
-		b.Numbers[key] = b.Numbers[key][1:]
+		if _, err := b.Run(p.Statement, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	check := func(first, second int64) []history.Violation {
-		b := txmodel.NewBatchRun(txmodel.NewModel(), &txmodel.EntryChanges{}, nil, "")
-		b.DDL = sqlmodel.NewDDLBatch(cat)
 		recorded := []history.Value{history.Int64Value(first), history.Int64Value(second)}
-		b.Recorded = map[string][]history.Value{key: recorded}
-		b.Numbers[key] = slices.Clone(recorded)
+		b := txmodel.NewBatchRun(txmodel.BatchRunConfig{
+			Model:        m,
+			Changes:      txmodel.NewEntryChanges(),
+			EventHist:    nil,
+			Tenant:       "",
+			SharedTables: nil,
+			IDs:          sqlmodel.AnyVolatile{},
+			Numbers:      map[string][]history.Value{key: recorded},
+			Recorded:     map[string][]history.Value{key: recorded},
+			MissingName:  nil,
+			EmitFails:    nil,
+			EmitResult:   nil,
+			DLQFails:     nil,
+		})
 		raise(b, 10)
-		insert(b)
+		insert(b, 100)
 		raise(b, 20)
-		insert(b)
-		c := &TxChecker{}
-		c.tables.SetNumberState(tablecheck.NumberState{CounterLog: map[string][]counterAt{key: {{LSN: 1, Value: uint64(second)}}}})
-		c.tables.CheckRaises(1, b.Raises, b.Recorded, func(inv, format string, args ...any) { c.findings.AddViolation(inv, format, args...) }, func(name string, n uint64) { c.findings.RecordScene(name, n) })
+		insert(b, 200)
+		c := &TxChecker{tables: tablecheck.NewTracker()}
+		ctrBytes := encodeCounterFixture(t, uint64(second))
+		rowIDKey, rerr := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		c.tables.CheckNumbers(&c.findings, 1, nil, nil, map[string][]byte{key: ctrBytes})
+		ws := b.WriteSnapshot()
+		c.tables.CheckEntryWrites(m.View(tablecheck.MatchPageResult), 1, tablecheck.BatchWrites{
+			Entries:        ws.Entries,
+			RowIDMapValues: ws.RowIDMapValues,
+			RevValues:      ws.RevValues,
+			BitmapDeltas:   ws.BitmapDeltas,
+			Ranges:         ws.Ranges,
+			Counters:       ws.Counters,
+			RowIDCounters:  ws.RowIDCounters,
+			Raises:         ws.Raises,
+			Recorded:       ws.Recorded,
+		}, tablecheck.WriteChanges{
+			Counters:      map[string][]byte{key: ctrBytes},
+			RowIDCounters: map[string][]byte{string(rowIDKey): encodeRowIDCounterFixture(t, 2)},
+		}, func(inv, format string, args ...any) {
+			c.findings.AddViolation(inv, format, args...)
+		}, func(name string, n uint64) {
+			c.findings.RecordScene(name, n)
+		})
 		return c.Violations()
 	}
 	if vs := check(11, 21); len(vs) > 0 {

@@ -128,10 +128,10 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 	c.values[ce.ID] = eventValues{cols: before.Schema().Columns, values: []history.Value{history.Int64Value(1), history.StringValue("w1"), history.StructValue(history.Int64Value(2), history.StringValue("b1")), history.DecimalValue("1.50")}}
 	tbl := sqlmodel.EventTable(testEventID, after.Schema())
 	res := history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}, {Name: "s"}, {Name: "p"}, {Name: "c"}}}
-	rc := ReadColumnsOf(res)
+	rc := readColumnsOf(res)
 	row := []history.Value{history.UUIDValue("x"), history.Int64Value(1), history.StructValue(history.StringValue("b1"), history.NullValue()), history.DecimalValue("1.50"), history.Int64Value(3)}
-	if d := c.ReadValuesDiff(tbl, rc, [][]history.Value{row}, []checkcore.StreamEventView{ce}, true); d != "" {
-		t.Fatalf("ReadValuesDiff = %q on the projection of the event, want none", d)
+	if d := c.readValuesDiff(tbl, rc, [][]history.Value{row}, []checkcore.StreamEventView{ce}, true); d != "" {
+		t.Fatalf("readValuesDiff = %q on the projection of the event, want none", d)
 	}
 	c.CountReadScenes(&checkcore.HistoryIndex{}, &findings, history.Op{Request: &history.Request{}}, tbl, rc, true, []checkcore.StreamEventView{ce}, false)
 	if findings.Scenes()[checkcore.SceneEventsOriginRead] != 1 || findings.Scenes()[checkcore.SceneEventsDroppedHidden] != 1 {
@@ -140,7 +140,7 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 	// A read of other columns than the added one, and not of every column,
 	// shows neither the value of ADD COLUMN nor the drop of a column.
 	findings = checkcore.Findings{}
-	c.CountReadScenes(&checkcore.HistoryIndex{}, &findings, history.Op{Request: &history.Request{}}, tbl, ReadColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}}}), false, []checkcore.StreamEventView{ce}, false)
+	c.CountReadScenes(&checkcore.HistoryIndex{}, &findings, history.Op{Request: &history.Request{}}, tbl, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}}}), false, []checkcore.StreamEventView{ce}, false)
 	if len(findings.Scenes()) != 0 {
 		t.Fatalf("CountReadScenes = %v on a read of the column k, want no scene", findings.Scenes())
 	}
@@ -154,15 +154,15 @@ func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
 			return r, rc
 		},
 		"no column w": func(r []history.Value) ([]history.Value, ReadColumns) {
-			return append(r, history.StringValue("w1")), ReadColumnsOf(history.StepResult{Columns: append(slices.Clone(res.Columns), history.Column{Name: "w"})})
+			return append(r, history.StringValue("w1")), readColumnsOf(history.StepResult{Columns: append(slices.Clone(res.Columns), history.Column{Name: "w"})})
 		},
 		"not in the order": func(r []history.Value) ([]history.Value, ReadColumns) {
-			return r, ReadColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "s"}, {Name: "k"}, {Name: "p"}, {Name: "c"}}})
+			return r, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "s"}, {Name: "k"}, {Name: "p"}, {Name: "c"}}})
 		},
 	} {
 		r, cols := edit(slices.Clone(row))
-		if d := c.ReadValuesDiff(tbl, cols, [][]history.Value{r}, []checkcore.StreamEventView{ce}, true); !strings.Contains(d, name) {
-			t.Errorf("ReadValuesDiff = %q with the edit of %s, want a difference that says it", d, name)
+		if d := c.readValuesDiff(tbl, cols, [][]history.Value{r}, []checkcore.StreamEventView{ce}, true); !strings.Contains(d, name) {
+			t.Errorf("readValuesDiff = %q with the edit of %s, want a difference that says it", d, name)
 		}
 	}
 }

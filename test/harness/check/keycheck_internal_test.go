@@ -1,6 +1,7 @@
 package check
 
 import (
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -66,18 +67,16 @@ func TestCountKeyScenes(t *testing.T) {
 
 func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, commitOp map[logentry.LSN]int, lsns []logentry.LSN, times map[logentry.LSN]time.Time, shardOf map[logentry.LSN]ids.ShardID) *TxChecker {
 	idem := idempotency.NewTracker(len(ops))
-	for i, l := range commits {
-		idem.SetCommitted(i, l)
-	}
-	for lsn, i := range commitOp {
-		idem.SetCommitOp(lsn, i)
-	}
 	for _, lsn := range lsns {
 		if at, ok := times[lsn]; ok {
 			idem.RecordCommit(lsn, opt.Some(at))
 		} else {
 			idem.RecordCommit(lsn, opt.None[time.Time]())
 		}
+	}
+	idem.Index().Group = make([]int, len(ops))
+	for i := range idem.Index().Group {
+		idem.Index().Group[i] = -1
 	}
 	c := &TxChecker{
 		ops:        ops,
@@ -92,6 +91,13 @@ func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, comm
 		c.ops[i].ID = i
 	}
 	return c
+}
+
+func recordTestCommits(c *TxChecker, commitOp map[logentry.LSN]int) {
+	lsns := slices.Sorted(maps.Keys(commitOp))
+	for _, lsn := range lsns {
+		c.idem.RecordMarkerCommit(c.ops, lsn, commitOp[lsn])
+	}
 }
 
 func (c *TxChecker) readTestRequests() error {
@@ -124,6 +130,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if err := c.groupTestKeys(); err != nil {
 			t.Fatal(err)
 		}
+		recordTestCommits(c, map[logentry.LSN]int{10: 1})
 		c.checkTestKeys()
 		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("violations = %v, want TX-6 for M=0 replay", c.Violations())
@@ -148,6 +155,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if err := c.groupTestKeys(); err != nil {
 			t.Fatal(err)
 		}
+		recordTestCommits(c, map[logentry.LSN]int{10: 1})
 		c.checkTestKeys()
 		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" && v.Message != "" }) {
 			t.Fatalf("violations = %v, want TX-6 for pre-commit dead-zone replay", c.Violations())
@@ -184,7 +192,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			if err := c.readTestRequests(); err != nil {
 				t.Fatal(err)
 			}
-			c.idem.SetCommitOp(10, 0)
+			c.idem.RecordMarkerCommit(c.ops, 10, 0)
 			c.checkTestKeys()
 			got := slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" })
 			if got != tc.want {
@@ -208,7 +216,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if err := c.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		c.idem.SetCommitOp(10, 0)
+		c.idem.RecordMarkerCommit(c.ops, 10, 0)
 		c.checkTestKeys()
 		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("violations = %v, want TX-6 for tampered Transaction Emits on replay", c.Violations())
@@ -242,9 +250,9 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			if err := c.readTestRequests(); err != nil {
 				t.Fatal(err)
 			}
-			c.idem.SetCommitOp(10, 0)
-			c.idem.SetCommitOp(11, 1)
-			c.idem.SetCommitOp(12, 2)
+			c.idem.RecordMarkerCommit(c.ops, 10, 0)
+			c.idem.RecordMarkerCommit(c.ops, 11, 1)
+			c.idem.RecordMarkerCommit(c.ops, 12, 2)
 			c.checkTestKeys()
 			return c
 		}
@@ -285,8 +293,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if err := cEarly.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		cEarly.idem.SetCommitOp(10, 0)
-		cEarly.idem.SetCommitOp(11, 1)
+		cEarly.idem.RecordMarkerCommit(cEarly.ops, 10, 0)
+		cEarly.idem.RecordMarkerCommit(cEarly.ops, 11, 1)
 		cEarly.checkTestKeys()
 		if !slices.ContainsFunc(cEarly.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("early Epoch-2 commit violations = %v, want TX-6", cEarly.Violations())
@@ -317,11 +325,9 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			if err := c.readTestRequests(); err != nil {
 				t.Fatal(err)
 			}
-			c.idem.SetCommitOp(10, 0)
-			c.idem.SetCommitOp(11, 1)
-			c.idem.SetCommitOp(12, 2)
-			c.idem.SetMultiAssigned(10)
-			c.idem.SetMultiAssigned(12)
+			recordTestCommits(c, map[logentry.LSN]int{10: 0, 11: 1, 12: 2})
+			c.idem.BuildPurgeIndex(c.ops, c.probes.Statements(), c.probes.RefusedMap(), c.multiShard, c.shardOf)
+			c.idem.AssignMultiCommitOps(c.ops, c.probes.Statements(), c.multiShard, c.shardOf)
 			c.checkTestKeys()
 			return c.Violations()
 		}
@@ -368,6 +374,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if err := c.groupTestKeys(); err != nil {
 			t.Fatal(err)
 		}
+		recordTestCommits(c, map[logentry.LSN]int{10: 0, 11: 1, 12: 3})
 		c.checkTestKeys()
 		if len(c.Violations()) > 0 {
 			t.Fatalf("valid shardA replay with skewed shardB clock reported violations %v, want none", c.Violations())
@@ -392,6 +399,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if err := cLag.groupTestKeys(); err != nil {
 			t.Fatal(err)
 		}
+		recordTestCommits(cLag, map[logentry.LSN]int{10: 0, 11: 1, 12: 3})
 		cLag.checkTestKeys()
 		if len(cLag.Violations()) > 0 {
 			t.Fatalf("post-TTL shardA re-execution with lagging shardB clock reported false violations %v, want none", cLag.Violations())
@@ -426,6 +434,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			if err := c.groupTestKeys(); err != nil {
 				t.Fatal(err)
 			}
+			recordTestCommits(c, commitOp)
 			c.checkTestKeys()
 			return c, c.Violations()
 		}
@@ -486,6 +495,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if got := cFp.idem.Index().ByMarker[2]; got != 1 {
 			t.Fatalf("byMarker[2] = %d, want 1, the send that sent the marker", got)
 		}
+		recordTestCommits(cFp, map[logentry.LSN]int{10: 1})
 		cFp.checkTestKeys()
 		if len(cFp.Violations()) > 0 {
 			t.Fatalf("replay of the own commit of a probe reported violations %v, want none", cFp.Violations())
@@ -508,8 +518,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		if err := cBack.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		cBack.idem.SetCommitOp(10, 0)
-		cBack.idem.SetCommitOp(11, 2)
+		cBack.idem.RecordMarkerCommit(cBack.ops, 10, 0)
+		cBack.idem.RecordMarkerCommit(cBack.ops, 11, 2)
 		cBack.checkTestKeys()
 		if len(cBack.Violations()) > 0 {
 			t.Fatalf("fresh-marker Epoch-2 rejected before expiry reported violations %v, want none", cBack.Violations())
@@ -542,6 +552,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			if err := c.readTestRequests(); err != nil {
 				t.Fatal(err)
 			}
+			recordTestCommits(c, map[logentry.LSN]int{10: 0, 11: 1, 12: 2})
 			if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
 				StreamNames: map[string]catalog.ObjectID{workload.KeepStream: 1},
 				Streams:     map[catalog.ObjectID]*catalog.Stream{1: {ID: 1, Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: workload.EventDecodeColumns}}}},
@@ -562,11 +573,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			if err := c.streams.Apply(c.streamEnv(), 12, 2, streamcheck.ApplyChanges{Events: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 1, Events: [][]byte{e2}}}}); err != nil {
 				t.Fatal(err)
 			}
-			c.idem.SetCommitOp(10, 0)
-			c.idem.SetCommitOp(11, 1)
-			c.idem.SetCommitOp(12, 2)
-			c.idem.SetMultiAssigned(10)
-			c.idem.SetMultiAssigned(12)
+			c.idem.BuildPurgeIndex(c.ops, c.probes.Statements(), c.probes.RefusedMap(), c.multiShard, c.shardOf)
+			c.idem.AssignMultiCommitOps(c.ops, c.probes.Statements(), c.multiShard, c.shardOf)
 			if err := c.streams.CheckEmitResults(c.streamEnv()); err != nil {
 				t.Fatal(err)
 			}
@@ -617,9 +625,9 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 		if c.idem.Index().Group[2] != c.idem.Index().Group[3] || c.idem.Index().Group[2] == c.idem.Index().Group[0] || c.idem.Index().Marker[2] != 2 {
 			t.Fatalf("operation 2 is in the group %d with the marker %d, operation 0 in the group %d, and operation 3 in the group %d: want operation 2 in the group of operation 3, with the marker 2", c.idem.Index().Group[2], c.idem.Index().Marker[2], c.idem.Index().Group[0], c.idem.Index().Group[3])
 		}
-		c.idem.SetCommitOp(10, 0)
-		c.idem.SetCommitOp(11, 1)
-		c.idem.SetCommitOp(12, 3)
+		c.idem.RecordMarkerCommit(c.ops, 10, 0)
+		c.idem.RecordMarkerCommit(c.ops, 11, 1)
+		c.idem.RecordMarkerCommit(c.ops, 12, 3)
 		c.checkTestKeys()
 		if len(c.Violations()) > 0 {
 			t.Fatalf("violations = %v, want none", c.Violations())

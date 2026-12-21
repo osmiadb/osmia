@@ -20,10 +20,9 @@ func TestModelApplyTracksTableVersionsAndCanBeNoOpDDL(t *testing.T) {
 	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	ch := &EntryChanges{
-		Names:  map[string]catalog.ObjectID{"t": 42},
-		Tables: map[catalog.ObjectID]*catalog.Table{42: tbl},
-	}
+	ch := NewEntryChanges()
+	ch.Names["t"] = 42
+	ch.Tables[42] = tbl
 	if err := m.Apply(1, ch, nil); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
@@ -38,7 +37,7 @@ func TestModelApplyTracksTableVersionsAndCanBeNoOpDDL(t *testing.T) {
 	if !CanBeNoOpDDL([]syntax.Statement{p.Statement}) {
 		t.Fatal("CanBeNoOpDDL returned false for CREATE TABLE IF NOT EXISTS")
 	}
-	if EntryRowViolations(logentry.LSN(1), &EntryChanges{}) != nil {
+	if EntryRowViolations(logentry.LSN(1), NewEntryChanges()) != nil {
 		t.Fatal("EntryRowViolations returned violations for empty EntryChanges")
 	}
 	rawKey, err := RowRawKey(tbl, []history.Value{history.Int64Value(7)})

@@ -1,18 +1,46 @@
-package check
+package probecheck
 
 import (
 	"math"
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/test/harness/check/probecheck"
-	"github.com/osmiadb/osmia/test/harness/history"
-
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
-func stepResultRules(s syntax.Statement, params []history.Value, got history.StepResult) string {
-	return probecheck.StepResultRules(s, params, got)
+// TestCheckRefusedRefusesASuccess checks a request that the server refuses
+// before it runs: its success is a violation, and so is its failure with the
+// other reason of a refusal or with the reason of an error of a run. Its
+// failure with the reason of the refusal, or with an error that comes before
+// the server reads the statement, is not.
+func TestCheckRefusedRefusesASuccess(t *testing.T) {
+	request, value := reasons.InvalidRequest.Reason(), reasons.InvalidValue.Reason()
+	for _, tc := range []struct {
+		o      history.Outcome
+		reason string
+		r      reasons.Error
+		want   int
+	}{
+		{history.OK, "", reasons.InvalidRequest, 1},
+		{history.Fail, request, reasons.InvalidRequest, 0},
+		{history.Fail, value, reasons.InvalidRequest, 1},
+		{history.Fail, request, reasons.InvalidValue, 1},
+		{history.Fail, value, reasons.InvalidValue, 0},
+		{history.Fail, reasons.DivisionByZero.Reason(), reasons.InvalidValue, 1},
+		{history.Fail, reasons.LeaderUnavailable.Reason(), reasons.InvalidRequest, 0},
+		{history.Fail, "", reasons.InvalidRequest, 0},
+	} {
+		c := NewChecker(1)
+		var f checkcore.Findings
+		c.checkRefused(&f, 0, history.Op{Outcome: tc.o, Reason: tc.reason, Request: &history.Request{}}, 0, &sqlmodel.Refusal{Reason: tc.r, Msg: "a test"})
+		if len(f.Violations()) != tc.want || !c.RefusedMap()[0] {
+			t.Errorf("outcome %s with %q for a refusal with %s: %d violations, refused %t, want %d and true", tc.o, tc.reason, tc.r.Reason(), len(f.Violations()), c.RefusedMap()[0], tc.want)
+		}
+	}
 }
 
 // stepResultRules finds each result that breaks a rule of the results of

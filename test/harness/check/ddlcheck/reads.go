@@ -29,8 +29,8 @@ type ReadColumns struct {
 	Pos    []int
 }
 
-// ReadColumnsOf returns the columns of the result res.
-func ReadColumnsOf(res history.StepResult) ReadColumns {
+// readColumnsOf returns the columns of the result res.
+func readColumnsOf(res history.StepResult) ReadColumns {
 	rc := ReadColumns{System: map[string]int{}, Names: nil, Pos: nil}
 	for k, col := range res.Columns {
 		if strings.HasPrefix(col.Name, "_") {
@@ -62,6 +62,9 @@ func (c *Checker) CheckAlterEventReads(env Env) {
 	}
 }
 
+// checkAlterEventRead checks statement j of operation i, a read of the
+// object of the changes name, of its scheduled events when scheduled says
+// so, whose result is res, and which read a state from lower to upper.
 func (c *Checker) checkAlterEventRead(env Env, i, j int, name string, scheduled bool, q *syntax.Query, res history.StepResult, lower, upper logentry.LSN) {
 	op := env.History.Ops[i]
 	evIDs := c.hist.IDsOf(name, lower, upper)
@@ -70,7 +73,7 @@ func (c *Checker) checkAlterEventRead(env Env, i, j int, name string, scheduled 
 		return
 	}
 	id := evIDs[0]
-	rc := ReadColumnsOf(res)
+	rc := readColumnsOf(res)
 	idPos, ok := rc.System["_event_id"]
 	if !ok {
 		env.Findings.AddViolation("", "statement %d of operation %d reads %s, and its result has no column _event_id", j, op.ID, name)
@@ -97,12 +100,14 @@ func (c *Checker) checkAlterEventRead(env Env, i, j int, name string, scheduled 
 		checkReadEvent(env.Findings, op, j, row, rc, ce, scheduled, lower, upper)
 	}
 	env.CheckReadOrder(i, j, name, order)
+	// A definition that the read can have used gives each event the values
+	// that it returned.
 	var why string
 	matched := false
 	versions := c.hist.Within(id, lower, upper)
 	all := checkcore.SelectsAll(q)
 	for k := len(versions) - 1; k >= 0 && !matched; k-- {
-		d := c.ReadValuesDiff(versions[k].Table, rc, res.Rows, read, all)
+		d := c.readValuesDiff(versions[k].Table, rc, res.Rows, read, all)
 		if matched = d == ""; !matched && why == "" {
 			why = d
 		}
@@ -165,6 +170,8 @@ func SeqEqualRead(q *syntax.Query, step history.Step) (seq uint64, ok bool) {
 	return seq, err == nil
 }
 
+// readEventOf returns the committed event of the event ID v that a read
+// returned.
 func readEventOf(streams checkcore.StreamView, v history.Value) (checkcore.StreamEventView, error) {
 	if v.UUID == nil {
 		return checkcore.StreamEventView{}, errors.New("the _event_id is not a UUID")
@@ -180,6 +187,10 @@ func readEventOf(streams checkcore.StreamView, v history.Value) (checkcore.Strea
 	return ce, nil
 }
 
+// checkReadEvent checks the system columns of the row of the event ce that
+// statement j of operation i returned, and that the event is one that the
+// read can see: of the tenant of the operation, and visible, or scheduled
+// when scheduled says so, at some LSN from lower to upper.
 func checkReadEvent(findings *checkcore.Findings, op history.Op, j int, row []history.Value, rc ReadColumns, ce checkcore.StreamEventView, scheduled bool, lower, upper logentry.LSN) {
 	tag := checkcore.EventIDText(ce.ID)
 	if k, ok := rc.System["_seq"]; ok && (row[k].Uint64 == nil || *row[k].Uint64 != ce.Seq) {
@@ -211,10 +222,12 @@ func checkReadEvent(findings *checkcore.Findings, op history.Op, j int, row []hi
 	}
 }
 
-// ReadValuesDiff returns how the values of the columns of the definition t
+// readValuesDiff returns how the values of the columns of the definition t
 // that the rows of a read with the columns rc returned differ from the values
-// that t gives the events read, or "".
-func (c *Checker) ReadValuesDiff(t *catalog.Table, rc ReadColumns, rows [][]history.Value, read []checkcore.StreamEventView, all bool) string {
+// that t gives the events read, or "". The columns of the result are in the
+// order of t, and a read of all the columns, which all says, has each column
+// of t.
+func (c *Checker) readValuesDiff(t *catalog.Table, rc ReadColumns, rows [][]history.Value, read []checkcore.StreamEventView, all bool) string {
 	var cols []catalog.Column
 	last := catalog.ColPos(-1)
 	for _, name := range rc.Names {
@@ -250,7 +263,11 @@ func (c *Checker) ReadValuesDiff(t *catalog.Table, rc ReadColumns, rows [][]hist
 }
 
 // CountReadScenes counts the scenes of a read by op of the events read with
-// the definition t.
+// the definition t, which returned the columns rc, and every column of t
+// when all says so: an event from before a column that ADD COLUMN added and
+// the read returned, an event from before the drop of a column that it had,
+// read with every column, and an event that a life of the server before the
+// read committed, from before a column that the read returned.
 func (c *Checker) CountReadScenes(hist *checkcore.HistoryIndex, findings *checkcore.Findings, op history.Op, t *catalog.Table, rc ReadColumns, all bool, read []checkcore.StreamEventView, scheduled bool) {
 	for _, ce := range read {
 		ev := c.values[ce.ID]
@@ -276,8 +293,11 @@ func (c *Checker) CountReadScenes(hist *checkcore.HistoryIndex, findings *checkc
 	}
 }
 
-// eventStraddleOf returns ops[i] with its change, when ops[i] is a Transaction
-// across a change of an object of the changes.
+// eventStraddleOf returns ops[i] with its change, when ops[i] is a
+// Transaction across a change of an object of the changes, as StraddleOf
+// does for a change of a table: the change is the first batch of ALTER
+// STREAM or ALTER QUEUE statements that the client of the Transaction sent
+// while it ran.
 func eventStraddleOf(ops []history.Op, i int) (checkcore.StraddleRun, bool) {
 	tx := ops[i]
 	if tx.Request == nil || tx.Outcome == history.Unknown || tx.Ended < 0 || tx.Cut {

@@ -28,6 +28,8 @@ type RangeKey struct {
 // the entry that no statement makes, are violations of TX-2, and a row with
 // other values is a violation of TX-3. add adds a violation about the entry.
 func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format string, args ...any)) {
+	// The decoding of a key refuses each form but one of a value, so no two
+	// keys of an entry hold one row.
 	puts := map[RowRef]StoredRow{}
 	for key, r := range ch.Stored {
 		puts[RowRef{Table: ch.RowTables[key].ID, Key: r.Key}] = r
@@ -37,34 +39,34 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 		deleted[ref] = true
 	}
 	writes := b.Writes()
-	for _, ref := range SortedRefs(writes) {
+	for _, ref := range sortedRefs(writes) {
 		w := writes[ref]
 		put, written := puts[ref]
 		switch {
 		case w.Deleted && !deleted[ref]:
-			add("TX-2", "does not delete %s of its statements", DescribeRow(ref))
+			add("TX-2", "does not delete %s of its statements", describeRow(ref))
 		case !w.Deleted && !written:
-			add("TX-2", "does not write %s of its statements", DescribeRow(ref))
+			add("TX-2", "does not write %s of its statements", describeRow(ref))
 		case !w.Deleted:
 			if got, want := history.RowText(put.Values), history.RowText(w.Row); got != want {
-				add("TX-3", "writes %s with the values %s, and its statements write %s on the state before the entry", DescribeRow(ref), got, want)
+				add("TX-3", "writes %s with the values %s, and its statements write %s on the state before the entry", describeRow(ref), got, want)
 			}
 		}
 	}
-	for _, ref := range SortedRefs(puts) {
+	for _, ref := range sortedRefs(puts) {
 		if w, ok := writes[ref]; !ok || w.Deleted {
-			add("TX-2", "writes %s, which no statement of the batch writes", DescribeRow(ref))
+			add("TX-2", "writes %s, which no statement of the batch writes", describeRow(ref))
 		}
 	}
-	for _, rawKey := range slices.Sorted(maps.Keys(b.ExpectedRowIDs)) {
-		wantID := b.ExpectedRowIDs[rawKey]
+	for _, rawKey := range slices.Sorted(maps.Keys(b.expectedRowIDs)) {
+		wantID := b.expectedRowIDs[rawKey]
 		if put, ok := ch.Stored[rawKey]; ok && put.RowID != wantID {
-			add("TX-2", "changes row_id of %s on UPDATE from %d to %d", DescribeRow(RowRef{Table: ch.RowTables[rawKey].ID, Key: put.Key}), wantID, put.RowID)
+			add("TX-2", "changes row_id of %s on UPDATE from %d to %d", describeRow(RowRef{Table: ch.RowTables[rawKey].ID, Key: put.Key}), wantID, put.RowID)
 		}
 	}
-	for _, ref := range SortedRefs(deleted) {
+	for _, ref := range sortedRefs(deleted) {
 		if w, ok := writes[ref]; !ok || !w.Deleted {
-			add("TX-2", "deletes %s, which no statement of the batch deletes", DescribeRow(ref))
+			add("TX-2", "deletes %s, which no statement of the batch deletes", describeRow(ref))
 		}
 	}
 	deletedKeys := map[string]bool{}
@@ -73,11 +75,11 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 			continue
 		}
 		deletedKeys[string(key)] = true
-		if !b.KeyDeletes[string(key)] {
+		if !b.keyDeletes[string(key)] {
 			add("TX-2", "deletes the key %x, which no statement of the batch deletes", key)
 		}
 	}
-	for _, key := range slices.Sorted(maps.Keys(b.KeyDeletes)) {
+	for _, key := range slices.Sorted(maps.Keys(b.keyDeletes)) {
 		if !deletedKeys[key] {
 			add("TX-2", "does not delete the key %x of its statements", key)
 		}
@@ -90,7 +92,7 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 		ranges[RangeKey{Lower: string(r.Lower), Upper: string(r.Upper)}] = true
 	}
 	want := map[RangeKey]bool{}
-	for _, r := range b.Ranges {
+	for _, r := range b.ranges {
 		k := RangeKey{Lower: string(r.Lower), Upper: string(r.Upper)}
 		want[k] = true
 		if !ranges[k] {
@@ -104,9 +106,9 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 	}
 }
 
-// SortedRefs returns the rows of m in the order of their tables and of the
+// sortedRefs returns the rows of m in the order of their tables and of the
 // texts of their keys.
-func SortedRefs[V any](m map[RowRef]V) []RowRef {
+func sortedRefs[V any](m map[RowRef]V) []RowRef {
 	out := slices.Collect(maps.Keys(m))
 	slices.SortFunc(out, func(a, b RowRef) int {
 		return cmp.Or(cmp.Compare(a.Table, b.Table), strings.Compare(a.Key, b.Key))
@@ -114,8 +116,8 @@ func SortedRefs[V any](m map[RowRef]V) []RowRef {
 	return out
 }
 
-// DescribeRow returns the row ref in a form for a message.
-func DescribeRow(ref RowRef) string {
+// describeRow returns the row ref in a form for a message.
+func describeRow(ref RowRef) string {
 	return fmt.Sprintf("the row %s of the table %d", ref.Key, ref.Table)
 }
 

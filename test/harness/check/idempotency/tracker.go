@@ -51,36 +51,8 @@ func NewTracker(numOps int) Tracker {
 	}
 }
 
-func (t *Tracker) ensureMaps() {
-	if t.idem.ByMarker == nil {
-		t.idem.ByMarker = map[int64]int{}
-	}
-	if t.committed == nil {
-		t.committed = map[int][]logentry.LSN{}
-	}
-	if t.commitOp == nil {
-		t.commitOp = map[logentry.LSN]int{}
-	}
-	if t.multiAssigned == nil {
-		t.multiAssigned = map[logentry.LSN]bool{}
-	}
-	if t.skipSerial == nil {
-		t.skipSerial = map[logentry.LSN]bool{}
-	}
-	if t.sendsOf == nil {
-		t.sendsOf = map[logentry.LSN][]int{}
-	}
-	if t.leaderTime == nil {
-		t.leaderTime = map[logentry.LSN]time.Time{}
-	}
-	if t.boundSteps == nil {
-		t.boundSteps = map[logentry.LSN][]history.Step{}
-	}
-}
-
 // Index returns the underlying IdempotencyIndex.
 func (t *Tracker) Index() *checkcore.IdempotencyIndex {
-	t.ensureMaps()
 	return &t.idem
 }
 
@@ -120,7 +92,6 @@ func (t *Tracker) PurgeIndex(ops []history.Op, stmts [][]syntax.Statement, refus
 
 // RecordCommit appends lsn to the commit ledger and stores leaderTime when present.
 func (t *Tracker) RecordCommit(lsn logentry.LSN, leaderTime opt.Val[time.Time]) {
-	t.ensureMaps()
 	t.lsns = append(t.lsns, lsn)
 	if at, ok := leaderTime.Get(); ok {
 		t.leaderTime[lsn] = at
@@ -129,7 +100,6 @@ func (t *Tracker) RecordCommit(lsn logentry.LSN, leaderTime opt.Val[time.Time]) 
 
 // RecordMarkerCommit attributes lsn to representative op i and all sends of its marker.
 func (t *Tracker) RecordMarkerCommit(ops []history.Op, lsn logentry.LSN, i int) {
-	t.ensureMaps()
 	for _, j := range t.idem.Sends(ops, i) {
 		t.committed[j] = append(t.committed[j], lsn)
 	}
@@ -138,7 +108,6 @@ func (t *Tracker) RecordMarkerCommit(ops []history.Op, lsn logentry.LSN, i int) 
 
 // SetSkipSerial marks lsn as excluded from serial replay ordering.
 func (t *Tracker) SetSkipSerial(lsn logentry.LSN) {
-	t.ensureMaps()
 	t.skipSerial[lsn] = true
 }
 
@@ -147,7 +116,6 @@ func (t *Tracker) SkipSerial(lsn logentry.LSN) bool { return t.skipSerial[lsn] }
 
 // SetBoundSteps records renamed steps bound for commit lsn.
 func (t *Tracker) SetBoundSteps(lsn logentry.LSN, steps []history.Step) {
-	t.ensureMaps()
 	t.boundSteps[lsn] = steps
 }
 
@@ -163,38 +131,14 @@ func (t *Tracker) CommitOp(lsn logentry.LSN) (int, bool) {
 	return i, ok
 }
 
-// SetCommitOp records the operation index attributed to commit lsn.
-func (t *Tracker) SetCommitOp(lsn logentry.LSN, opIdx int) {
-	t.ensureMaps()
-	t.commitOp[lsn] = opIdx
-}
-
 // Committed returns a clone of the committed LSNs attributed to operation i.
 func (t *Tracker) Committed(i int) []logentry.LSN { return slices.Clone(t.committed[i]) }
-
-// SetCommitted replaces the committed LSN slice for operation i in synthetic tests.
-func (t *Tracker) SetCommitted(i int, lsns []logentry.LSN) {
-	t.ensureMaps()
-	t.committed[i] = lsns
-}
 
 // MultiAssigned reports whether commit lsn was uniquely assigned across multi-commit sends.
 func (t *Tracker) MultiAssigned(lsn logentry.LSN) bool { return t.multiAssigned[lsn] }
 
-// SetMultiAssigned records unique assignment for commit lsn.
-func (t *Tracker) SetMultiAssigned(lsn logentry.LSN) {
-	t.ensureMaps()
-	t.multiAssigned[lsn] = true
-}
-
 // SendsOf returns the candidate sends that may have produced commit lsn.
 func (t *Tracker) SendsOf(lsn logentry.LSN) []int { return t.sendsOf[lsn] }
-
-// SetSendsOf records the candidate sends for commit lsn.
-func (t *Tracker) SetSendsOf(lsn logentry.LSN, sends []int) {
-	t.ensureMaps()
-	t.sendsOf[lsn] = sends
-}
 
 // LSNs returns the committed LSNs in commit order.
 func (t *Tracker) LSNs() []logentry.LSN { return t.lsns }
@@ -214,7 +158,7 @@ func (t *Tracker) CheckOutcomes(ops []history.Op, findings *checkcore.Findings) 
 		at, g := t.committed[i], t.idem.Group[i]
 		switch {
 		case len(at) > 1 && g >= 0:
-			if !reported[g] && t.CommittedWithoutReset(t.idem.Groups[g], at) {
+			if !reported[g] && t.committedWithoutReset(t.idem.Groups[g], at) {
 				opKey, _ := op.Request.Key().Get()
 				opTn, _ := op.Request.Tenant.Get()
 				findings.AddViolation("TX-6", "the marker %d of the key %q of the tenant %q is committed %d times, at the LSNs %v", t.idem.Marker[i], opKey, opTn, len(at), at)
@@ -233,9 +177,9 @@ func (t *Tracker) CheckOutcomes(ops []history.Op, findings *checkcore.Findings) 
 	}
 }
 
-// CommittedWithoutReset reports whether kg committed more than once without an
+// committedWithoutReset reports whether kg committed more than once without an
 // intervening PURGE TENANT or TTL expiry.
-func (t *Tracker) CommittedWithoutReset(kg checkcore.KeyGroup, at []logentry.LSN) bool {
+func (t *Tracker) committedWithoutReset(kg checkcore.KeyGroup, at []logentry.LSN) bool {
 	if len(at) <= 1 {
 		return false
 	}
@@ -253,14 +197,16 @@ func (t *Tracker) CommittedWithoutReset(kg checkcore.KeyGroup, at []logentry.LSN
 	return false
 }
 
-// AssignMultiCommitOps matches each committed LSN of a key group that
-// committed multiple times across PURGE TENANT calls or TTL expiries to the
-// send in the group whose execution window bounds that commit.
+// AssignMultiCommitOps matches each committed LSN of a key group that committed
+// multiple times across PURGE TENANT calls or TTL expiries to the send in the
+// group whose execution window bounds that commit. When two matches give a
+// commit other sends, the history does not tell which send made it, and
+// sendsOf keeps the sends that can have made each commit of the group, so
+// that the serial run finds the match from the results.
 func (t *Tracker) AssignMultiCommitOps(ops []history.Op, stmts [][]syntax.Statement, multiShard bool, shardOf map[logentry.LSN]ids.ShardID) {
-	t.ensureMaps()
 	for _, kg := range t.idem.Groups {
 		at := t.committed[kg.Ops[0]]
-		if len(at) <= 1 || t.CommittedWithoutReset(kg, at) {
+		if len(at) <= 1 || t.committedWithoutReset(kg, at) {
 			continue
 		}
 		var eligible []int
@@ -339,7 +285,13 @@ func hasReplayBefore(ops []history.Op, kg checkcore.KeyGroup, invoked int) bool 
 }
 
 // MatchSends matches each commit k of a key, in the commit order, to one of
-// the sends candidates[k] of the key that can have made it.
+// the sends candidates[k] of the key that can have made it. A match uses
+// each send at most once, and each send in reqOK once. When a send that
+// succeeded ended before another send started, a match gives the first send
+// the earlier commit. fits, when it is not nil, says whether send i can have
+// made commit k. MatchSends returns, for each commit, the send that every
+// match it finds gives the commit, or -1 when two matches give it other
+// sends, and whether it finds a match. It looks for at most 64 matches.
 func MatchSends(ops []history.Op, candidates [][]int, reqOK map[int]bool, fits func(k, i int) bool) ([]int, bool) {
 	const maxSolutions = 64
 	used := map[int]bool{}
@@ -431,8 +383,12 @@ func (t *Tracker) assignMultiCommitGreedy(ops []history.Op, at []logentry.LSN, c
 	}
 }
 
-// CommitResults returns the send that made the commit at lsn of the marker of
-// operation op, and the results of its statements.
+// CommitResults returns the send that made the commit at lsn of the marker
+// of operation op, and the results of its statements: those of op, or for a
+// key, those of EntryResults, or for a key that committed more than once,
+// those of the send that AssignMultiCommitOps gave the commit. It returns
+// false when the history does not tell which send of such a key made the
+// commit. It runs after AssignMultiCommitOps.
 func (t *Tracker) CommitResults(ops []history.Op, stmts [][]syntax.Statement, lsn logentry.LSN, op int) (int, []history.StepResult, bool) {
 	switch {
 	case t.idem.Group[op] < 0:
@@ -447,7 +403,14 @@ func (t *Tracker) CommitResults(ops []history.Op, stmts [][]syntax.Statement, ls
 }
 
 // CommitterStart returns the index in the history of the start of the send
-// that made the commit at lsn of operation i.
+// that made the commit at lsn of operation i, as the first pass attributed
+// the sends to the commits (attribute): the send of the commit, when the
+// match of the sends of its key to its commits gives one; the earliest of
+// the sends that the match leaves for the commit, when it gives several;
+// the send of its key that ran and committed, when its key commits once in
+// the run and the history shows which send made that commit (Executor); and
+// otherwise the earliest send of its marker (Started), any of which can
+// have made it.
 func (t *Tracker) CommitterStart(ops []history.Op, stmts [][]syntax.Statement, lsn logentry.LSN, i int) int {
 	if t.multiAssigned[lsn] {
 		return ops[t.commitOp[lsn]].Invoked

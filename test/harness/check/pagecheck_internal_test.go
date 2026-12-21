@@ -105,7 +105,7 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 		{
 			name: "RENAME TO",
 			versions: map[string][]*txmodel.TableVersion{
-				"t":  {{LSN: 1, Table: before, Rows: rows}, {LSN: 2}},
+				"t":  {{LSN: 1, Table: before, Rows: rows}, {LSN: 2, Table: nil, Rows: nil}},
 				"t2": {{LSN: 2, Table: before, Rows: rows}},
 			},
 			bound: `SELECT "k", "v" FROM "t2" ORDER BY "k"`,
@@ -157,9 +157,7 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 						stmts = append(stmts, p.Statement)
 					}
 					m := txmodel.NewModel()
-					for name, vs := range r.versions {
-						m.SetVersionHistory(name, vs)
-					}
+					applyVersionsFixture(t, m, r.versions)
 					idem := idempotency.NewTracker(1)
 					idem.Index().Group = []int{-1}
 					for _, lsn := range []logentry.LSN{1, 2, 3} {
@@ -170,7 +168,7 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 					probes.Statements()[0] = stmts
 					c := &TxChecker{ops: []history.Op{op}, model: m, idem: idem, probes: probes}
 					if snap.committed {
-						c.idem.SetCommitted(0, []logentry.LSN{3})
+						c.idem.RecordMarkerCommit(c.ops, 3, 0)
 					}
 					matched := map[int]logentry.LSN{}
 					if snap.matched {
@@ -221,7 +219,7 @@ func pagedRows(t *testing.T, sql string) *sqlmodel.Paged {
 		rows = append(rows, []history.Value{history.Int64Value(k + 1), history.Int64Value(10 * (k + 1))})
 	}
 	m := txmodel.NewModel()
-	m.SetVersionHistory("t", []*txmodel.TableVersion{{LSN: 1, Table: tbl, Rows: rows}})
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: rows}}})
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatal(perr)
@@ -370,7 +368,7 @@ func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := txmodel.NewModel()
-	m.SetVersionHistory("t", []*txmodel.TableVersion{{LSN: 1, Table: tbl, Rows: kRows(1, 2)}})
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: kRows(1, 2)}}})
 	pages := []struct {
 		token, dir string
 		rows       [][]history.Value
@@ -479,15 +477,13 @@ func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) 
 				stmts = append(stmts, s)
 			}
 			m := txmodel.NewModel()
-			m.SetVersionHistory("t", []*txmodel.TableVersion{{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}})
+			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}}})
 			idem := idempotency.NewTracker(3)
 			idem.Index().Group = []int{-1, -1, -1}
-			idem.SetCommitted(0, []logentry.LSN{1})
-			idem.SetCommitted(1, []logentry.LSN{2})
-			idem.SetCommitOp(1, 0)
-			idem.SetCommitOp(2, 1)
 			idem.RecordCommit(1, opt.None[time.Time]())
 			idem.RecordCommit(2, opt.None[time.Time]())
+			idem.RecordMarkerCommit(ops, 1, 0)
+			idem.RecordMarkerCommit(ops, 2, 1)
 			probes := probecheck.NewChecker(3)
 			copy(probes.Statements(), stmts)
 			ch := &TxChecker{ops: ops, model: m, idem: idem, probes: probes}
@@ -607,17 +603,16 @@ func TestAWalkOfATransactionThatCommittedReadsTheStateBeforeItsCommit(t *testing
 				stmts = append(stmts, s)
 			}
 			m := txmodel.NewModel()
-			m.SetVersionHistory("t", []*txmodel.TableVersion{
+			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {
 				{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)},
 				{LSN: 2, Table: tbl, Rows: withK1(-10)},
 				{LSN: 3, Table: tbl, Rows: c.rows3},
-			})
+			}})
 			idem := idempotency.NewTracker(4)
 			idem.Index().Group = []int{-1, -1, -1, -1}
 			for opIdx, lsn := range []logentry.LSN{1, 2, 3, 4} {
 				idem.RecordCommit(lsn, opt.None[time.Time]())
-				idem.SetCommitOp(lsn, opIdx)
-				idem.SetCommitted(opIdx, []logentry.LSN{lsn})
+				idem.RecordMarkerCommit(ops, lsn, opIdx)
 			}
 			probes := probecheck.NewChecker(4)
 			copy(probes.Statements(), stmts)
@@ -743,18 +738,14 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 				stmts = append(stmts, s)
 			}
 			m := txmodel.NewModel()
-			m.SetVersionHistory("t", []*txmodel.TableVersion{{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}})
+			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}}})
 			idem := idempotency.NewTracker(4)
 			idem.Index().Group = []int{-1, -1, 0, 0}
 			idem.Index().Groups = []keyGroup{{Key: "key", Ops: []int{2, 3}, Marker: 7, RecordCommits: 1}}
 			idem.Index().Marker = []int64{0, 0, 7, 7}
-			idem.SetCommitted(0, []logentry.LSN{1})
-			idem.SetCommitted(1, []logentry.LSN{2})
-			idem.SetCommitted(2, []logentry.LSN{3})
-			idem.SetCommitted(3, []logentry.LSN{3})
 			for opIdx, lsn := range []logentry.LSN{1, 2, 3} {
 				idem.RecordCommit(lsn, opt.None[time.Time]())
-				idem.SetCommitOp(lsn, opIdx)
+				idem.RecordMarkerCommit(ops, lsn, opIdx)
 			}
 			probes := probecheck.NewChecker(4)
 			copy(probes.Statements(), stmts)
@@ -847,15 +838,17 @@ func TestAWalkAcrossARenameOfASharedTableReadsItsRowsByItsID(t *testing.T) {
 				stmts = append(stmts, p.Statement)
 			}
 			m := txmodel.NewModel()
-			m.SetVersionHistory("s", []*txmodel.TableVersion{{LSN: 1, Table: shared, Rows: rows}, {LSN: 2}})
-			m.SetVersionHistory("s2", []*txmodel.TableVersion{{LSN: 2, Table: shared, Rows: rows}})
+			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+				"s":  {{LSN: 1, Table: shared, Rows: rows}, {LSN: 2, Table: nil, Rows: nil}},
+				"s2": {{LSN: 2, Table: shared, Rows: rows}},
+			})
 			const bound = `SELECT "k", "v" FROM "s2" ORDER BY "k"`
 			idem := idempotency.NewTracker(1)
 			idem.Index().Group = []int{-1}
-			idem.SetCommitted(0, []logentry.LSN{3})
 			for _, lsn := range []logentry.LSN{1, 2, 3} {
 				idem.RecordCommit(lsn, opt.None[time.Time]())
 			}
+			idem.RecordMarkerCommit([]history.Op{op}, 3, 0)
 			idem.SetBoundSteps(3, []history.Step{{SQL: bound}, {SQL: bound}})
 			probes := probecheck.NewChecker(1)
 			probes.Statements()[0] = stmts
@@ -919,7 +912,7 @@ func TestATenantSharedSourceFindsATableThatIsNotSharedByItsID(t *testing.T) {
 		{
 			name: "RENAME TO",
 			versions: map[string][]*txmodel.TableVersion{
-				"t":  {{LSN: 1, Table: old, Rows: rows}, {LSN: 2}},
+				"t":  {{LSN: 1, Table: old, Rows: rows}, {LSN: 2, Table: nil, Rows: nil}},
 				"t2": {{LSN: 2, Table: old, Rows: rows}},
 			},
 			read: "t2",
@@ -928,7 +921,7 @@ func TestATenantSharedSourceFindsATableThatIsNotSharedByItsID(t *testing.T) {
 		{
 			name: "DROP TABLE and CREATE TABLE",
 			versions: map[string][]*txmodel.TableVersion{
-				"t": {{LSN: 1, Table: old, Rows: rows}, {LSN: 2, Table: created}},
+				"t": {{LSN: 1, Table: old, Rows: rows}, {LSN: 2, Table: created, Rows: nil}},
 			},
 			read: "t",
 			want: 0,
@@ -936,9 +929,7 @@ func TestATenantSharedSourceFindsATableThatIsNotSharedByItsID(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := txmodel.NewModel()
-			for name, vs := range c.versions {
-				m.SetVersionHistory(name, vs)
-			}
+			applyVersionsFixture(t, m, c.versions)
 			tb, got, err := checkcore.TenantSharedSource(m.View(tablecheck.MatchPageResult), 2, 1, 1, "ta")(c.read)
 			if err != nil {
 				t.Fatalf("source(%q) = %v, want no error", c.read, err)
@@ -952,67 +943,3 @@ func TestATenantSharedSourceFindsATableThatIsNotSharedByItsID(t *testing.T) {
 
 // madeCommit gives a send the commit that it made: the commit of an
 // operation without a key, the one commit of a key to the send that ran and
-// committed, and a commit of a key that committed more than once to the
-// send that the match of the sends gives it. A send of a key that failed,
-// or that the history does not give a commit, made none.
-func TestMadeCommitGivesASendOnlyTheCommitThatItMade(t *testing.T) {
-	const marker = "INSERT INTO marker (id) VALUES ($p1)"
-	p, err := syntax.Parse(marker)
-	if err != nil {
-		t.Fatal(err)
-	}
-	send := func(outcome history.Outcome) history.Op {
-		return history.Op{Outcome: outcome, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("key"), Steps: []history.Step{{SQL: marker, Params: []history.Value{history.Int64Value(7)}}}}}}
-	}
-	type want struct {
-		lsn  logentry.LSN
-		made bool
-	}
-	for _, c := range []struct {
-		name     string
-		outcomes []history.Outcome
-		keyed    bool
-		at       []logentry.LSN
-		assigned map[logentry.LSN]int
-		want     []want
-	}{
-		{name: "no key", outcomes: []history.Outcome{history.OK}, at: []logentry.LSN{3}, want: []want{{3, true}}},
-		{name: "no commit", outcomes: []history.Outcome{history.OK}, want: []want{{0, false}}},
-		{name: "a failed send and its retry", outcomes: []history.Outcome{history.Fail, history.OK}, keyed: true, at: []logentry.LSN{3}, want: []want{{3, false}, {3, true}}},
-		{name: "two sends of unknown outcome", outcomes: []history.Outcome{history.Unknown, history.Unknown}, keyed: true, at: []logentry.LSN{3}, want: []want{{3, false}, {3, false}}},
-		{name: "two commits matched to the sends", outcomes: []history.Outcome{history.OK, history.OK}, keyed: true, at: []logentry.LSN{3, 5}, assigned: map[logentry.LSN]int{3: 1, 5: 0}, want: []want{{5, true}, {3, true}}},
-		{name: "two commits that the match does not give", outcomes: []history.Outcome{history.OK, history.OK}, keyed: true, at: []logentry.LSN{3, 5}, want: []want{{0, false}, {0, false}}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			idem := idempotency.NewTracker(len(c.outcomes))
-			probes := probecheck.NewChecker(len(c.outcomes))
-			ch := &TxChecker{idem: idem, probes: probes}
-			var sends []int
-			for i, o := range c.outcomes {
-				ch.ops = append(ch.ops, send(o))
-				ch.probes.Statements()[i] = []syntax.Statement{p.Statement}
-				ch.idem.Index().Marker[i] = 7
-				ch.idem.Index().Group = append(ch.idem.Index().Group, -1)
-				if c.keyed {
-					ch.idem.Index().Group[i] = 0
-				}
-				if len(c.at) > 0 {
-					ch.idem.SetCommitted(i, c.at)
-				}
-				sends = append(sends, i)
-			}
-			if c.keyed {
-				ch.idem.Index().Groups = []keyGroup{{Key: "key", Ops: sends, Marker: 7, RecordCommits: len(c.at)}}
-			}
-			for lsn, i := range c.assigned {
-				ch.idem.SetCommitOp(lsn, i)
-				ch.idem.SetMultiAssigned(lsn)
-			}
-			for i, w := range c.want {
-				if lsn, made := ch.historyIndex().MadeCommit(ch.idem.Index(), i); made != w.made || made && lsn != w.lsn {
-					t.Errorf("madeCommit(%d) = %d, %t, want %d, %t", i, lsn, made, w.lsn, w.made)
-				}
-			}
-		})
-	}
-}

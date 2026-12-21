@@ -23,9 +23,6 @@ import (
 // Catalog returns the catalog of the tables and the types of the state of m.
 func (m *Model) Catalog() *sqlmodel.Catalog { return m.cat }
 
-// BuildCatalog rebuilds the cached catalog of the tables and nominal types of m.
-func (m *Model) BuildCatalog() error { return m.buildCatalog() }
-
 // buildCatalog builds the catalog of the tables and the types of the state of m.
 func (m *Model) buildCatalog() error {
 	cat := sqlmodel.NewCatalog()
@@ -73,7 +70,7 @@ func (m *Model) Version(name string, lsn logentry.LSN) *TableVersion {
 	vs := m.versions[name]
 	k := sort.Search(len(vs), func(k int) bool { return vs[k].LSN > lsn })
 	if k == 0 {
-		return &TableVersion{}
+		return &TableVersion{LSN: 0, Table: nil, Rows: nil, all: nil, seen: nil}
 	}
 	return vs[k-1]
 }
@@ -282,7 +279,7 @@ func (m *Model) StateAt(names []string, lsn logentry.LSN) (*Model, error) {
 		}
 		s.names[name], s.tables[v.Table.ID] = v.Table.ID, v.Table
 		for _, r := range v.Keyed("") {
-			s.PutRow(v.Table.ID, r.Key, StoredRow{Key: r.Key, Values: r.Values})
+			s.PutRow(v.Table.ID, r.Key, StoredRow{Key: r.Key, Values: r.Values, RowID: 0})
 		}
 	}
 	return s, s.buildCatalog()
@@ -364,7 +361,7 @@ func StateViolation(format string, args ...any) history.Violation {
 func CheckRow(t *catalog.Table, key, value []byte) (StoredRow, string) {
 	r, err := DecodeRow(t, key, value)
 	if err != nil {
-		return StoredRow{}, fmt.Sprintf("does not decode: %v", err)
+		return StoredRow{Key: "", Values: nil, RowID: 0}, fmt.Sprintf("does not decode: %v", err)
 	}
 	var cols []string
 	for i, c := range t.Columns {
@@ -383,24 +380,24 @@ func CheckRow(t *catalog.Table, key, value []byte) (StoredRow, string) {
 func DecodeRow(t *catalog.Table, key, value []byte) (StoredRow, error) {
 	typed, rowID, err := codec.Table{Def: checkcore.Nullable(t)}.DecodeRowWithID(key, value)
 	if err != nil {
-		return StoredRow{}, err
+		return StoredRow{Key: "", Values: nil, RowID: 0}, err
 	}
 	row := make([]history.Value, len(typed))
 	for i, v := range typed {
 		if row[i], err = sqlmodel.ValueOf(v, t.Columns[i].Type); err != nil {
-			return StoredRow{}, fmt.Errorf("the column %s: %w", t.Columns[i].Name, err)
+			return StoredRow{Key: "", Values: nil, RowID: 0}, fmt.Errorf("the column %s: %w", t.Columns[i].Name, err)
 		}
 	}
 	text, err := sqlmodel.RowKey(t, row)
 	if err != nil {
-		return StoredRow{}, err
+		return StoredRow{Key: "", Values: nil, RowID: 0}, err
 	}
 	return StoredRow{Key: text, Values: row, RowID: uint64(rowID)}, nil
 }
 
-// KeyText returns the text of the key of the row of t whose key is key, as
+// keyText returns the text of the key of the row of t whose key is key, as
 // rowKey returns it.
-func KeyText(t *catalog.Table, key []byte) (string, error) {
+func keyText(t *catalog.Table, key []byte) (string, error) {
 	// The row of a table that has only the columns of the key has no value.
 	k := *t
 	k.Columns = nil

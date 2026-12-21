@@ -69,6 +69,8 @@ type Model struct {
 
 // StoredRow is a row that the Table / State layer holds: the text of its key,
 // which sqlmodel.RowKey returns, and its values.
+//
+//exhaustruct:enforce
 type StoredRow struct {
 	Key    string
 	Values []history.Value
@@ -77,6 +79,8 @@ type StoredRow struct {
 
 // TableVersion is the state of a name from LSN up to the next version: the
 // table of the name and its rows, or no table.
+//
+//exhaustruct:enforce
 type TableVersion struct {
 	LSN   logentry.LSN
 	Table *catalog.Table
@@ -157,8 +161,9 @@ func (m *Model) TableDef(id catalog.ObjectID) (*catalog.Table, bool) {
 	return t, t != nil
 }
 
-// TableCount returns the number of live table definitions in m.
-func (m *Model) TableCount() int { return len(m.tables) }
+// AllTableIDs returns the object IDs of all live table definitions in m,
+// including tables that currently hold no rows.
+func (m *Model) AllTableIDs() iter.Seq[catalog.ObjectID] { return maps.Keys(m.tables) }
 
 // TypeDef returns the current definition of nominal type id, if present.
 func (m *Model) TypeDef(id catalog.ObjectID) (*catalog.NominalType, bool) {
@@ -205,43 +210,6 @@ func (m *Model) ScheduleID(name string) (catalog.ObjectID, bool) {
 	return id, ok
 }
 
-// SetTable registers a table definition and public name for synthetic fixtures.
-func (m *Model) SetTable(name string, t *catalog.Table) {
-	m.tables[t.ID] = t
-	m.names[name] = t.ID
-	if m.named[t.ID] == nil {
-		m.named[t.ID] = map[string]bool{}
-	}
-	m.named[t.ID][name] = true
-	if m.ids[name] == nil {
-		m.ids[name] = map[catalog.ObjectID]bool{}
-	}
-	m.ids[name][t.ID] = true
-}
-
-// SetVersionHistory replaces the version slice for name in synthetic fixtures.
-func (m *Model) SetVersionHistory(name string, versions []*TableVersion) {
-	m.versions[name] = versions
-	for _, v := range versions {
-		if v.Table == nil {
-			continue
-		}
-		if m.named[v.Table.ID] == nil {
-			m.named[v.Table.ID] = map[string]bool{}
-		}
-		m.named[v.Table.ID][name] = true
-		if m.ids[name] == nil {
-			m.ids[name] = map[catalog.ObjectID]bool{}
-		}
-		m.ids[name][v.Table.ID] = true
-	}
-}
-
-// SetRenames replaces the rename history in synthetic fixtures.
-func (m *Model) SetRenames(renames []sqlmodel.Rename) {
-	m.renames = renames
-}
-
 // PutRow inserts or replaces row r in table id at raw key.
 func (m *Model) PutRow(id catalog.ObjectID, key string, r StoredRow) {
 	if m.rows[id] == nil {
@@ -251,8 +219,8 @@ func (m *Model) PutRow(id catalog.ObjectID, key string, r StoredRow) {
 	m.keys[id][r.Key] = key
 }
 
-// RemoveRow removes the row of the table id at the key key.
-func (m *Model) RemoveRow(id catalog.ObjectID, key string) {
+// removeRow removes the row of the table id at the key key.
+func (m *Model) removeRow(id catalog.ObjectID, key string) {
 	r, ok := m.rows[id][key]
 	if !ok {
 		return
@@ -264,6 +232,8 @@ func (m *Model) RemoveRow(id catalog.ObjectID, key string) {
 }
 
 // EntryChanges are the changes of one entry to the catalog and the rows.
+//
+//exhaustruct:enforce
 type EntryChanges struct {
 	// Names holds the tables of the names of the namespace public that the
 	// entry writes, and Tables the definitions of the tables that it writes.
@@ -364,31 +334,49 @@ type DecodedCommit struct {
 	Sync    bool
 }
 
+// NewEntryChanges returns an empty EntryChanges with all maps initialized.
+func NewEntryChanges() *EntryChanges {
+	return &EntryChanges{
+		Names:          map[string]catalog.ObjectID{},
+		Tables:         map[catalog.ObjectID]*catalog.Table{},
+		TypeNames:      map[string]catalog.ObjectID{},
+		Types:          map[catalog.ObjectID]*catalog.NominalType{},
+		Counter:        false,
+		Puts:           map[string][]byte{},
+		RowTables:      map[string]*catalog.Table{},
+		Stored:         map[string]StoredRow{},
+		Broken:         map[string]error{},
+		Orphans:        nil,
+		Deletes:        nil,
+		Other:          nil,
+		DeletedRows:    map[string]RowRef{},
+		Records:        map[string][]byte{},
+		RecordDeletes:  nil,
+		Ranges:         nil,
+		System:         false,
+		Entries:        map[string]bool{},
+		EntryValues:    map[string][]byte{},
+		Counters:       map[string][]byte{},
+		RowIDCounters:  map[string][]byte{},
+		Streams:        map[catalog.ObjectID]*catalog.Stream{},
+		StreamNames:    map[string]catalog.ObjectID{},
+		Queues:         map[catalog.ObjectID]*catalog.Queue{},
+		Events:         nil,
+		DroppedObjects: nil,
+		Consumers:      map[catalog.ObjectID]*catalog.Consumer{},
+		ConsumerNames:  map[string]catalog.ObjectID{},
+		CState:         nil,
+		Fences:         nil,
+		Schedules:      map[catalog.ObjectID]*catalog.Schedule{},
+		ScheduleNames:  map[string]catalog.ObjectID{},
+		SchedState:     nil,
+		Outbox:         nil,
+	}
+}
+
 // Decode returns the changes of the entry e on the state of m.
 func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
-	ch := &EntryChanges{
-		Names:         map[string]catalog.ObjectID{},
-		Tables:        map[catalog.ObjectID]*catalog.Table{},
-		TypeNames:     map[string]catalog.ObjectID{},
-		Types:         map[catalog.ObjectID]*catalog.NominalType{},
-		Puts:          map[string][]byte{},
-		RowTables:     map[string]*catalog.Table{},
-		Stored:        map[string]StoredRow{},
-		Broken:        map[string]error{},
-		DeletedRows:   map[string]RowRef{},
-		Records:       map[string][]byte{},
-		Entries:       map[string]bool{},
-		EntryValues:   map[string][]byte{},
-		Counters:      map[string][]byte{},
-		RowIDCounters: map[string][]byte{},
-		Streams:       map[catalog.ObjectID]*catalog.Stream{},
-		StreamNames:   map[string]catalog.ObjectID{},
-		Queues:        map[catalog.ObjectID]*catalog.Queue{},
-		Consumers:     map[catalog.ObjectID]*catalog.Consumer{},
-		ConsumerNames: map[string]catalog.ObjectID{},
-		Schedules:     map[catalog.ObjectID]*catalog.Schedule{},
-		ScheduleNames: map[string]catalog.ObjectID{},
-	}
+	ch := NewEntryChanges()
 	var rowPuts []logentry.TablePut
 	for _, eff := range e.Mutations {
 		switch eff := eff.(type) {
@@ -560,7 +548,7 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 		if !ok {
 			continue
 		}
-		if text, err := KeyText(t, key); err == nil {
+		if text, err := keyText(t, key); err == nil {
 			ch.DeletedRows[string(key)] = RowRef{Table: id, Key: text}
 		}
 	}
@@ -673,7 +661,7 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		for id, rows := range m.rows {
 			for key := range rows {
 				if span.Contains([]byte(key)) {
-					m.RemoveRow(id, key)
+					m.removeRow(id, key)
 					tableChanged(id)
 				}
 			}
@@ -691,7 +679,7 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 			if err != nil {
 				return err
 			}
-			m.RemoveRow(id, string(key))
+			m.removeRow(id, string(key))
 			tableChanged(id)
 		case bytes.HasPrefix(key, keys.Name.Tag()):
 			ns, name, err := catalog.DecodeNameKey(key)
@@ -766,7 +754,7 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		// The model keeps a NULL in a column that does not allow NULL, and
 		// has no row at a key whose value does not decode: the check of TX-5
 		// reports both.
-		m.RemoveRow(t.ID, key)
+		m.removeRow(t.ID, key)
 		if r, ok := ch.Stored[key]; ok {
 			m.PutRow(t.ID, key, r)
 		}
@@ -785,14 +773,14 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 	for name := range changed {
 		id, ok := m.names[name]
 		if !ok {
-			m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn})
+			m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: nil, Rows: nil, all: nil, seen: nil})
 			continue
 		}
 		var rows [][]history.Value
 		for _, r := range m.rows[id] {
 			rows = append(rows, r.Values)
 		}
-		m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: m.tables[id], Rows: rows})
+		m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: m.tables[id], Rows: rows, all: nil, seen: nil})
 	}
 	return m.buildCatalog()
 }

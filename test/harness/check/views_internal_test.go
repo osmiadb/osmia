@@ -293,8 +293,8 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 
 	m := txmodel.NewModel()
 	origTbl := &catalog.Table{ID: 100, Shared: true}
-	m.SetTable("empty_shared", origTbl)
-	m.PutRow(200, "k", storedRow{Key: "k", RowID: 9})
+	applyTableFixture(t, m, 1, "empty_shared", origTbl)
+	m.PutRow(200, "k", storedRow{Key: "k", Values: nil, RowID: 9})
 	mv := m.View(tablecheck.MatchPageResult)
 	if got := slices.Collect(mv.NamedTableIDs()); !slices.Equal(got, []catalog.ObjectID{100}) {
 		t.Fatalf("NamedTableIDs = %v, want [100]", got)

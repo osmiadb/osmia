@@ -61,7 +61,10 @@ func (c *Checker) CheckEntryReads(env Env) {
 	}
 }
 
-// Observations returns what the reads of operation i saw.
+// Observations returns what the reads of operation i saw. A replayed
+// response holds what the reads of another send of the key saw, which the
+// checks of the keys compare. The server refuses an operation of c.refused
+// before its statements run, and checkRefused judges its answer.
 func (c *Checker) Observations(ops []history.Op, i int) ([]checkcore.Observation, error) {
 	op := ops[i]
 	if checkcore.Replayed(op) || c.refused[i] {
@@ -105,6 +108,8 @@ func (c *Checker) Observations(ops []history.Op, i int) ([]checkcore.Observation
 		case op.Outcome == history.OK && len(res) != len(c.statements[i]):
 			return nil, fmt.Errorf("operation %d succeeded with no result for each of its %d statements", op.ID, len(c.statements[i]))
 		case spec.Fromless():
+			// A read without FROM reads no state. Keep it when the operation
+			// uses step_params so dependent steps can resolve its result.
 			if hasStepParams && j < len(res) {
 				o.Exists, o.Rows, o.Result = true, sqlmodel.ResultSet(res[j].Rows), res[j]
 				out = append(out, o)
@@ -143,7 +148,7 @@ func (c *Checker) CheckReads(env Env) error {
 		}
 		singleMatch := found
 		if !found && env.History.MultiShard && !op.Request.Tenant.IsSome() && op.Request.Method() == history.MethodQuery {
-			found, err = c.MatchCrossTenantIn(env, i, obs, done)
+			found, err = c.matchCrossTenantIn(env, i, obs, done)
 			if err != nil {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
 			}
@@ -178,7 +183,7 @@ func (c *Checker) CheckReads(env Env) error {
 			env.Findings.AddViolation(invariant, "the reads of operation %d see the state at LSN %d, and operation %d succeeded before operation %d started, with its commit at LSN %d", op.ID, seen, env.History.Ops[last].ID, op.ID, lower)
 			continue
 		}
-		env.Findings.AddViolation(invariant, "the reads of operation %d see no committed state from LSN %d to LSN %d: %s", op.ID, lower, upper, DescribeObservations(obs))
+		env.Findings.AddViolation(invariant, "the reads of operation %d see no committed state from LSN %d to LSN %d: %s", op.ID, lower, upper, describeObservations(obs))
 	}
 	return nil
 }
@@ -203,10 +208,14 @@ func (c *Checker) MatchWalk(env Env, i int, hasSnap bool, done []int, accept che
 	return env.MatchTenantShared(i, obs, done, accept)
 }
 
-// CheckOrders checks the order of the rows of each read with ORDER BY that the
-// server answered.
+// CheckOrders checks the order of the rows of each read with ORDER BY that
+// the server answered: each row comes after the row before it, in the order
+// of the columns of ORDER BY, by the rules of their types and of NULL. A
+// read in another order is a violation of TX-3: no run of the batches one
+// at a time returns it.
 func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 	for i, op := range ops {
+		// checkRefused judges the answer of a refused operation.
 		if c.refused[i] {
 			continue
 		}
@@ -227,7 +236,7 @@ func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 					p, _ = syntax.Parse(steps[j].SQL)
 				}
 				if p != nil {
-					if params, err := ResolveParamsFromResponse(p, steps[j], res, base); err == nil {
+					if params, err := resolveParamsFromResponse(p, steps[j], res, base); err == nil {
 						if resolved, rerr := sqlmodel.Resolve(p.Statement, params); rerr == nil {
 							if rq, isQ := resolved.(*syntax.Query); isQ {
 								q = rq
@@ -238,9 +247,12 @@ func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 			}
 			spec, err := checkcore.ReadOf(q)
 			if err != nil || len(spec.Order) == 0 {
+				// Observations reports a read of another form.
 				continue
 			}
 			if j < len(steps) && steps[j].PageSize > 0 {
+				// Paginated queries may omit ORDER BY columns from SELECT;
+				// their full order is verified against the reference model.
 				allPresent := true
 				for _, o := range spec.Order {
 					if slices.IndexFunc(res[j].Columns, func(col history.Column) bool { return col.Name == o.Name }) < 0 {
@@ -252,16 +264,16 @@ func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 					continue
 				}
 			}
-			if problem := OrderProblem(res[j], spec.Order); problem != "" {
+			if problem := orderProblem(res[j], spec.Order); problem != "" {
 				findings.AddViolation("TX-3", "statement %d of operation %d returned its rows out of the order of its ORDER BY: %s", j, op.ID, problem)
 			}
 		}
 	}
 }
 
-// OrderProblem says where the rows of res are out of the order of the columns
+// orderProblem says where the rows of res are out of the order of the columns
 // order, as the end of a sentence. It returns "" for rows in the order.
-func OrderProblem(res history.StepResult, order []checkcore.SortColumn) string {
+func orderProblem(res history.StepResult, order []checkcore.SortColumn) string {
 	pos := make([]int, len(order))
 	for k, o := range order {
 		pos[k] = slices.IndexFunc(res.Columns, func(c history.Column) bool { return c.Name == o.Name })
@@ -295,6 +307,9 @@ func OrderProblem(res history.StepResult, order []checkcore.SortColumn) string {
 	return ""
 }
 
+// matchIn reports whether the observations are the state at one LSN from
+// lower to upper, returning the first such LSN. A state must also pass
+// accept, when it is not nil.
 func (c *Checker) matchIn(env Env, obs []checkcore.Observation, lower, upper logentry.LSN, accept checkcore.AcceptState) (logentry.LSN, bool, error) {
 	for _, lsn := range env.Model.Changes(obs, lower, upper) {
 		ok, err := env.Model.MatchesWithSource(obs, func(tn string) checkcore.Source { return env.Model.Source(lsn, tn) }, lsn, c.tokenBounds)
@@ -308,6 +323,8 @@ func (c *Checker) matchIn(env Env, obs []checkcore.Observation, lower, upper log
 	return 0, false, nil
 }
 
+// matchBefore returns the last LSN before lower whose state the observations
+// are.
 func (c *Checker) matchBefore(env Env, obs []checkcore.Observation, lower logentry.LSN) (logentry.LSN, bool, error) {
 	if lower == 0 {
 		return 0, false, nil
@@ -322,8 +339,8 @@ func (c *Checker) matchBefore(env Env, obs []checkcore.Observation, lower logent
 	return 0, false, nil
 }
 
-// DescribeObservations returns the observations in a form for a message.
-func DescribeObservations(obs []checkcore.Observation) string {
+// describeObservations returns the observations in a form for a message.
+func describeObservations(obs []checkcore.Observation) string {
 	var b bytes.Buffer
 	for k, o := range obs {
 		if k > 0 {
@@ -398,9 +415,9 @@ func dedupeShardCandidates(model checkcore.ModelView, sid ids.ShardID, touched [
 	return out
 }
 
-// MatchCrossTenantIn searches composite per-shard snapshots within the causal
+// matchCrossTenantIn searches composite per-shard snapshots within the causal
 // window of cross-tenant Query i.
-func (c *Checker) MatchCrossTenantIn(env Env, i int, obs []checkcore.Observation, done []int) (bool, error) {
+func (c *Checker) matchCrossTenantIn(env Env, i int, obs []checkcore.Observation, done []int) (bool, error) {
 	const maxCompositeEvals = 8192
 	sm := shardmap.Default()
 	allShards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
@@ -516,6 +533,7 @@ func (c *Checker) MatchCrossTenantIn(env Env, i int, obs []checkcore.Observation
 			return idxByShard
 		}
 
+		// Pass 1: exact cut at each pivot across all branching shards.
 		for _, pivot := range pivots {
 			pIdx := baseAt(pivot)
 			for _, sid := range branching {
@@ -530,6 +548,7 @@ func (c *Checker) MatchCrossTenantIn(env Env, i int, obs []checkcore.Observation
 			}
 		}
 
+		// Pass 2: small per-shard snapshot skews around each pivot.
 		oneShifts := []int{-1, 1, -2, 2, -3, 3}
 		for _, pivot := range pivots {
 			pIdx := baseAt(pivot)

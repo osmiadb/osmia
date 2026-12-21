@@ -103,6 +103,27 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 
 // TxChecker coordinates the domain sub-checkers and holds only sub-checker
 // references and immutable run configuration for CheckTransactions.
+//
+//   - model holds the committed table content and schema versions.
+//   - probes holds the parsed statements of each request, the original
+//     *syntax.Parsed records (with ParamNames and unresolved dynamic SQL),
+//     refused operations (sqlmodel.Resolve or staticRefusal) and why,
+//     recorded entry reads/pages, token bounds, matched snapshot LSNs, and
+//     DEFAULT NOW() origin values.
+//   - idem holds the idempotency key grouping, marker maps, committed LSNs
+//     of each operation, operation of each commit, sends that can have made
+//     each commit of a key that committed more than once, commit LSNs in
+//     order, leader times, bound renamed steps, and cached PURGE TENANT index.
+//   - tables holds committed AUTO_INCREMENT counter values and numbers,
+//     committed highest_row_id values and allocated row IDs, and genTable rows.
+//   - shared owns cross-shard SHARED linearizability tracking state.
+//   - streams holds Stream check state, and consumers holds Consumer check
+//     state with the record of the Consumers consumes.
+//   - fences holds tenant fence check state.
+//   - schedules holds Schedule check state.
+//   - outbox holds outbox check state, or nil when the history has no outbox
+//     request (outboxcheck.UsesOutbox).
+//   - findings collects violations and scene counts across all checks.
 type TxChecker struct {
 	ops        []history.Op
 	multiShard bool
@@ -241,6 +262,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	}
 	c.streams.CheckExtends(c.streamEnv())
 	c.consumers.CheckEnds(c.consumerEnv())
+	c.schedules.CheckEnds(c.scheduleEnv())
 	c.consumers.CheckReads(c.consumerEnv())
 	c.consumers.CountScenes(c.consumerEnv())
 	c.countTenantTypeScenes()
@@ -297,7 +319,13 @@ func RowTable(key []byte) (catalog.ObjectID, error) {
 }
 
 // attribute is the first pass of the checks of the transactions, which reads
-// the history and the commits and builds no state that the checks compare.
+// the history and the commits and builds no state that the checks compare:
+// it decodes each commit on a model of its own, finds its marker, gives the
+// commit to the operation of the marker and to each send of its key
+// (committed), and then matches the sends of each key that committed more
+// than once to its commits (AssignMultiCommitOps). The second pass (apply)
+// reads only what this pass finished: the floors of the reads of the SHARED
+// tables of a commit start at the send that this pass gave it.
 func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit, error) {
 	m := txmodel.NewModel()
 	out := make([]txmodel.DecodedCommit, 0, len(commits))
@@ -341,6 +369,9 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit
 func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	cm, e, ch := d.Commit, d.Entry, d.Ch
 	if d.Sync {
+		// The entry that catches a Data Shard up with a version of the
+		// catalog of Meta, which the checks of the catalog check
+		// (CheckCatalogSync). Only the checks of the Schedules read it.
 		return c.schedules.Apply(c.scheduleEnv(), cm.LSN, -1, schedulecheck.ApplyChanges{
 			SchedState:     ch.SchedState,
 			ScheduleNames:  ch.ScheduleNames,
@@ -390,6 +421,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		Entries: ch.Entries,
 	})
 	stmts := c.probes.Statements()
+	// batch is the operation of the batch of the entry, or -1.
 	batch := -1
 	switch {
 	case len(markers) > 1:
@@ -422,6 +454,9 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		if r, refused := c.probes.StaticRefused(i); refused {
 			c.findings.AddViolation(r.Inv, "the committed entry at LSN %d is of operation %d, which the server refuses with INVALID_REQUEST: %s", cm.LSN, c.ops[i].ID, r.Why)
 		} else if isDDL && ch.NoDataOrCatalogEffects() && txmodel.CanBeNoOpDDL(stmts[i]) {
+			// A conditional DDL batch that finds its precondition already met writes
+			// only its idempotency record with no read conflict checks, so it
+			// linearizes at its snapshot rather than its commit LSN.
 			c.idem.SetSkipSerial(cm.LSN)
 		} else {
 			if err := c.checkEntry(cm.LSN, i, ch); err != nil {

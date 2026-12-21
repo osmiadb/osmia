@@ -17,6 +17,44 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
+// The Streams and the Queues of the changes (test/harness/workload/alterload.go)
+// have names that begin with AltEventsPrefix. Their events have the columns of
+// their definitions, which ALTER STREAM and ALTER QUEUE change while the
+// workers emit and read, so the checks of the Streams leave the parts of these
+// objects that depend on a definition to the checks here:
+//
+//   - The model of the events (eventModel) keeps each definition of each
+//     such object that a committed entry writes, with its LSN, and the
+//     names of the objects. A batch of ALTER STREAM or ALTER QUEUE
+//     statements changes the shape of the events (sqlmodel.TableShape) and the
+//     settings of the object, and the entry must write the definition of
+//     that shape and of those settings (TX-2). ADD COLUMN gives the events
+//     from before the column the value of its DEFAULT, and ADD CHECK in
+//     the batch of the ADD COLUMN of each column that its condition reads
+//     holds for those values, or the statement fails with CHECK_VIOLATION.
+//   - An EMIT gives each column of the definition at its commit its value,
+//     its DEFAULT, the value of its expression, or NULL, and the checks of
+//     the Streams compare those values with the columns of the event that
+//     the entry appends (TX-2).
+//   - A read of the events returns, for each event, the columns of a
+//     definition that the read can have used: the value that the event got
+//     at its commit for each column that it had then, through the changes
+//     of the types and of the fields of the Structs, and the value that ADD
+//     COLUMN gave the events from before a column for the others. A column
+//     that DROP COLUMN dropped does not appear (EV-1). A read of all the
+//     events returns each event that the object held over the whole window
+//     of the read, and no event that it did not hold in that window (TX-2,
+//     EV-5).
+//   - After the entry of a batch that appends events to such an object, the
+//     events of the object on the shard, and of the tenant, have at most
+//     the max_size and the max_size_per_tenant of its definition. A change
+//     that lowers a limit below the bytes that the object holds deletes no
+//     event with on_full = 'REJECT', so the limits hold at the appends
+//     (EV-9).
+//   - A Transaction across a change of such an object ends as the rules of
+//     the changes say, as a Transaction across ALTER TABLE does
+//     (StraddleRun).
+
 // eventValues are the columns of the definition of an event at its commit, and
 // the values that the event has in them.
 //
@@ -151,16 +189,22 @@ func (c *Checker) EventsCatalog(
 }
 
 // MissingNameAt returns the check of the names of the EMIT statements and of
-// the reads of the events of a Stream or a Queue on the state at lsn.
+// the reads of the events of a Stream or a Queue on the state at lsn: for a
+// name that the catalog cat of a state (EventsCatalog) does not have, of the
+// object that it emits into or reads, of a column of its definition, or of a
+// table or a column that its FROM reads. The error wraps sqlmodel.ErrNoTable
+// or sqlmodel.ErrNoColumn (sqlmodel.MissingName), and the statement runs
+// across a rename in the names of an earlier state (RenameSnapshots). The
+// checks of the Streams compare the values of its events, and the rows of its
+// reads.
 func (c *Checker) MissingNameAt(
-	catalogFn func() *sqlmodel.Catalog,
 	streamTableNames func() iter.Seq[string],
 	streamTable func(name string) (catalog.Table, bool),
 	lsn logentry.LSN,
-) func(syntax.Statement, []history.Value) error {
+) func(*sqlmodel.Catalog, syntax.Statement, []history.Value) error {
 	var tables, cat *sqlmodel.Catalog
-	return func(s syntax.Statement, params []history.Value) error {
-		if t := catalogFn(); t != tables {
+	return func(t *sqlmodel.Catalog, s syntax.Statement, params []history.Value) error {
+		if t != tables {
 			ec, err := c.EventsCatalog(t, lsn, streamTableNames, streamTable)
 			if err != nil {
 				return err
@@ -186,15 +230,15 @@ func eventDefIn(ch AlterChanges, id catalog.ObjectID) (sqlmodel.EventDef, bool) 
 	return sqlmodel.EventDef{}, false
 }
 
-// EventStreamName is the name that the checks of the Streams give the events
+// eventStreamName is the name that the checks of the Streams give the events
 // of the object of the changes id, which keeps it through the renames.
-func EventStreamName(id catalog.ObjectID) string {
+func eventStreamName(id catalog.ObjectID) string {
 	return fmt.Sprintf("%s#%d", checkcore.AltEventsPrefix, id)
 }
 
-// EventHeldScope returns the all-events and per-tenant (or no-tenant) scopes
+// eventHeldScope returns the all-events and per-tenant (or no-tenant) scopes
 // counted for ev.
-func EventHeldScope(ev checkcore.StreamEventView) [2]checkcore.HeldScope {
+func eventHeldScope(ev checkcore.StreamEventView) [2]checkcore.HeldScope {
 	var ts checkcore.HeldScope = checkcore.NoTenantHeld{}
 	if tn, ok := ev.Tenant.Get(); ok {
 		ts = checkcore.TenantHeld{Tenant: tn}
@@ -294,6 +338,9 @@ func (c *Checker) CheckEventAlters(
 	}
 }
 
+// createdLoadQueue reports whether a CREATE QUEUE of a Queue of the load
+// (streamSpecOf) of the batch ddl, whose entry has the changes ch, creates the
+// object id: the checks of the Streams compare its definition (SameQueue).
 func createdLoadQueue(ddl *sqlmodel.DDLBatch, ch AlterChanges, id catalog.ObjectID) bool {
 	for name := range ddl.CreatedQueues() {
 		if ch.StreamNames[name] == id {
@@ -332,7 +379,10 @@ func EventsLinkTo(
 
 // EventPeers reports whether the ALTER statements of the objects of the
 // changes of ddl explain the definition t of the table id that the entry with
-// the changes ch writes, checking that only those incoming links changed.
+// the changes ch writes: a link of such an object names the table before or
+// after the batch, so the definition of the table lists the links that name
+// it. It checks that the definition only changes those links. add adds a
+// violation about the entry.
 func EventPeers(
 	model checkcore.ModelView,
 	ddl *sqlmodel.DDLBatch,
@@ -382,9 +432,13 @@ func EventPeers(
 	return true
 }
 
-// AlterEmits returns the events of the EMIT s of an object of the changes with
-// the parameters params, statement j of operation i, as w gives the clauses of
-// the EMIT.
+// AlterEmits returns the events of the EMIT s of an object of the changes
+// with the parameters params, statement j of operation i, as w gives the
+// clauses of the EMIT: for each row of VALUES, the values of the columns of
+// the definition of the object before the commit of the operation, in the
+// payload. A statement that fails on that definition gives one event that
+// says so, which no committed event has. A statement with ON ROW ERROR SKIP
+// gives no event of a row that fails on that definition.
 func (c *Checker) AlterEmits(env Env, i, j int, w checkcore.WantEvent, s *syntax.Emit, params []history.Value) ([]checkcore.WantEvent, error) {
 	op := env.History.Ops[i]
 	at := logentry.LSN(math.MaxUint64 - 1)
@@ -412,7 +466,7 @@ func (c *Checker) AlterEmits(env Env, i, j int, w checkcore.WantEvent, s *syntax
 				continue
 			}
 			e := w
-			e.Stream, e.Typ, e.Payload = EventStreamName(v.Def.ID()), "", checkcore.EventValuesText(v.Table.Columns, r.Values)
+			e.Stream, e.Typ, e.Payload = eventStreamName(v.Def.ID()), "", checkcore.EventValuesText(v.Table.Columns, r.Values)
 			e.Vis.Row, e.Vis.Skips = k, true
 			out = append(out, e)
 		}
@@ -424,18 +478,26 @@ func (c *Checker) AlterEmits(env Env, i, j int, w checkcore.WantEvent, s *syntax
 		return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 	}
 	if err != nil {
-		w.Stream, w.Payload = EventStreamName(v.Def.ID()), fmt.Sprintf("<an EMIT that fails on the definition at LSN %d: %v>", v.LSN, err)
+		w.Stream, w.Payload = eventStreamName(v.Def.ID()), fmt.Sprintf("<an EMIT that fails on the definition at LSN %d: %v>", v.LSN, err)
 		return []checkcore.WantEvent{w}, nil
 	}
 	out := make([]checkcore.WantEvent, 0, len(rows))
 	for _, row := range rows {
 		e := w
-		e.Stream, e.Typ, e.Payload = EventStreamName(v.Def.ID()), "", checkcore.EventValuesText(v.Table.Columns, row)
+		e.Stream, e.Typ, e.Payload = eventStreamName(v.Def.ID()), "", checkcore.EventValuesText(v.Table.Columns, row)
 		out = append(out, e)
 	}
 	return out, nil
 }
 
+// emitRows returns the values of the columns of t of each row of the EMIT s
+// with the parameters params in a batch of the tenant ref tn: the values
+// that the EMIT gives, the DEFAULT of each column that it leaves out, the
+// tenant ID in the TENANT KEY column that it leaves out, NULL in the
+// others, and the values of the generated columns. The CHECK constraints
+// hold for each row. A row that fails returns a *sqlmodel.FailError. The rows
+// are the rows of its VALUES, the rows of its FROM, which reads no table, or
+// one row for an EMIT without columns.
 func (c *Checker) emitRows(model checkcore.ModelView, t *catalog.Table, s *syntax.Emit, params []history.Value, tn string) ([][]history.Value, error) {
 	rows, err := c.emitRowOutcomes(model, t, s, params, tn)
 	if err != nil {
@@ -451,6 +513,13 @@ func (c *Checker) emitRows(model checkcore.ModelView, t *catalog.Table, s *synta
 	return out, nil
 }
 
+// emitRowOutcomes returns each row of the EMIT s with the parameters params
+// in a batch of the tenant ref tn into the object whose events have the
+// shape of t (sqlmodel.EventTable), or the error of the row
+// (sqlmodel.Tx.Emit): of each row of its VALUES, of each element of the
+// array of a standalone unnest of its FROM, whose input rows have
+// positions, or of the one row of an EMIT without columns. An error of the
+// rows of another FROM is the error of the statement.
 func (c *Checker) emitRowOutcomes(model checkcore.ModelView, t *catalog.Table, s *syntax.Emit, params []history.Value, tn string) ([]sqlmodel.EmitRow, error) {
 	cat := model.CatalogClone()
 	if err := cat.PutTable(s.Stream.Name.Name, t); err != nil {
@@ -469,7 +538,7 @@ func (c *Checker) emitRowOutcomes(model checkcore.ModelView, t *catalog.Table, s
 // values for later reads.
 func (c *Checker) AlterEventContent(lsn logentry.LSN, ce checkcore.StreamEventView, payload []byte, w checkcore.WantEvent) checkcore.WantEvent {
 	id := catalog.ObjectID(ce.Stream)
-	w.Stream, w.Typ = EventStreamName(id), ""
+	w.Stream, w.Typ = eventStreamName(id), ""
 	v, ok := c.hist.VersionAt(id, lsn-1)
 	if !ok {
 		w.Payload = "<an event of an object with no definition>"
@@ -487,7 +556,10 @@ func (c *Checker) AlterEventContent(lsn logentry.LSN, ce checkcore.StreamEventVi
 }
 
 // CheckEventLimits checks EV-9 on the objects of the changes that the
-// committed entry at lsn appended the events appended to.
+// committed entry at lsn appended the events appended to: after the entry,
+// the events of the object on the shard, and of the tenant of each event,
+// have at most the limits of its definition. An append that deleted the
+// oldest events of an object whose definition says DROP_OLDEST is a scene.
 func (c *Checker) CheckEventLimits(streams checkcore.StreamView, findings *checkcore.Findings, lsn logentry.LSN, appended iter.Seq[checkcore.StreamEventView]) {
 	type seenScope struct {
 		stream logentry.StreamID
@@ -502,7 +574,7 @@ func (c *Checker) CheckEventLimits(streams checkcore.StreamView, findings *check
 			continue
 		}
 		size, perTenant := v.Def.Limits()
-		for _, sc := range EventHeldScope(ce) {
+		for _, sc := range eventHeldScope(ce) {
 			key := seenScope{stream: ce.Stream, shard: ce.Shard, scope: sc}
 			if seen[key] {
 				continue

@@ -214,8 +214,8 @@ type SerialInputs struct {
 	Model      checkcore.ModelView
 	EntryReads []checkcore.EntryReadCheck
 	NowOrigins map[logentry.LSN][]history.Value
-	Numbers    map[logentry.LSN]map[string][]history.Value
-	GenRows    map[logentry.LSN][]GenRow
+	NumbersAt  func(logentry.LSN) map[string][]history.Value
+	GenRowsAt  func(logentry.LSN) []GenRow
 	LeftOut    func(sql string) bool
 }
 
@@ -304,11 +304,16 @@ func serialValues(in SerialInputs, opIdx int, commit logentry.LSN) history.Reque
 	if origins := in.NowOrigins[commit]; commit != 0 && len(origins) > 0 {
 		return ReplaceSteps(req, PinNow(req.Steps(), origins))
 	}
-	if numbers := in.Numbers[commit]; commit != 0 && len(numbers) > 0 {
-		req = ReplaceSteps(req, SerialNumbers(in.Model, in.History.Statements[opIdx], in.EntryReads, commit, req, numbers))
+	if commit != 0 && in.NumbersAt != nil {
+		if numbers := in.NumbersAt(commit); len(numbers) > 0 {
+			req = ReplaceSteps(req, SerialNumbers(in.Model, in.History.Statements[opIdx], in.EntryReads, commit, req, numbers))
+		}
 	}
-	rows := in.GenRows[commit]
-	if commit == 0 || len(rows) == 0 {
+	var rows []GenRow
+	if commit != 0 && in.GenRowsAt != nil {
+		rows = in.GenRowsAt(commit)
+	}
+	if len(rows) == 0 {
 		return req
 	}
 	rec := &Recorded{Rows: rows, Calls: map[types.Kind]int{}}

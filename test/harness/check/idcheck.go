@@ -15,8 +15,8 @@ func (c *TxChecker) SerialRequest(s SerialStep) history.Request {
 		Model:      c.modelView(),
 		EntryReads: c.probes.EntryReads(),
 		NowOrigins: c.probes.NowOrigins(),
-		Numbers:    c.tables.NumbersMap(),
-		GenRows:    c.tables.GenRowsMap(),
+		NumbersAt:  c.tables.Numbers,
+		GenRowsAt:  c.tables.GenRows,
 		LeftOut:    serialLeftOut,
 	}, s.Op, s.Commit)
 }

@@ -494,7 +494,8 @@ func TestTrackerCheckOutcomes(t *testing.T) {
 	idx := tr.Index()
 	idx.Group = []int{-1, -1, -1, -1}
 	idx.Marker = []int64{1, 2, 3, 4}
-	tr.SetCommitted(1, []logentry.LSN{10})
+	tr.RecordCommit(10, opt.None[time.Time]())
+	tr.RecordMarkerCommit(ops, 10, 1)
 	var findings checkcore.Findings
 	tr.CheckOutcomes(ops, &findings)
 	vs := findings.Violations()

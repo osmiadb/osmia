@@ -294,7 +294,7 @@ func CheckEntryWrites(model checkcore.ModelView, nums NumberState, rids RowIDSta
 			add("TX-2", "writes the counter %x of an AUTO_INCREMENT column, which no statement of the batch takes numbers from", key)
 		}
 	}
-	CheckRaises(nums, lsn, b.Raises, b.Recorded, add, addScene)
+	checkRaises(nums, lsn, b.Raises, b.Recorded, add, addScene)
 	for _, key := range slices.Sorted(maps.Keys(b.RowIDCounters)) {
 		if _, ok := ch.RowIDCounters[key]; !ok {
 			if _, persisted := rids.Counters[key]; !persisted {
@@ -309,9 +309,9 @@ func CheckEntryWrites(model checkcore.ModelView, nums NumberState, rids RowIDSta
 	}
 }
 
-// CheckRaises checks counters raised by SET AUTO_INCREMENT statements against
+// checkRaises checks counters raised by SET AUTO_INCREMENT statements against
 // the committed counter log at lsn.
-func CheckRaises(nums NumberState, lsn logentry.LSN, raises map[string][]CounterRaise, recorded map[string][]history.Value, add func(invariant, format string, args ...any), addScene func(string, uint64)) {
+func checkRaises(nums NumberState, lsn logentry.LSN, raises map[string][]CounterRaise, recorded map[string][]history.Value, add func(invariant, format string, args ...any), addScene func(string, uint64)) {
 	for _, key := range slices.Sorted(maps.Keys(raises)) {
 		rs := raises[key]
 		n := rs[len(rs)-1].Floor

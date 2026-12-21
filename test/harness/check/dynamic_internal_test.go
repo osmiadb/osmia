@@ -317,36 +317,6 @@ func TestCheckReadOnlyRefusesAConflictOfABatch(t *testing.T) {
 	}
 }
 
-// TestCheckRefusedRefusesASuccess checks a request that the server refuses
-// before it runs: its success is a violation, and so is its failure with the
-// other reason of a refusal or with the reason of an error of a run. Its
-// failure with the reason of the refusal, or with an error that comes before
-// the server reads the statement, is not.
-func TestCheckRefusedRefusesASuccess(t *testing.T) {
-	request, value := reasons.InvalidRequest.Reason(), reasons.InvalidValue.Reason()
-	for _, tc := range []struct {
-		o      history.Outcome
-		reason string
-		r      reasons.Error
-		want   int
-	}{
-		{history.OK, "", reasons.InvalidRequest, 1},
-		{history.Fail, request, reasons.InvalidRequest, 0},
-		{history.Fail, value, reasons.InvalidRequest, 1},
-		{history.Fail, request, reasons.InvalidValue, 1},
-		{history.Fail, value, reasons.InvalidValue, 0},
-		{history.Fail, reasons.DivisionByZero.Reason(), reasons.InvalidValue, 1},
-		{history.Fail, reasons.LeaderUnavailable.Reason(), reasons.InvalidRequest, 0},
-		{history.Fail, "", reasons.InvalidRequest, 0},
-	} {
-		c := &TxChecker{probes: probecheck.NewChecker(1)}
-		c.probes.CheckRefused(&c.findings, 0, history.Op{Outcome: tc.o, Reason: tc.reason, Request: &history.Request{}}, 0, &sqlmodel.Refusal{Reason: tc.r, Msg: "a test"})
-		if len(c.Violations()) != tc.want || !c.probes.RefusedMap()[0] {
-			t.Errorf("outcome %s with %q for a refusal with %s: %d violations, refused %t, want %d and true", tc.o, tc.reason, tc.r.Reason(), len(c.Violations()), c.probes.RefusedMap()[0], tc.want)
-		}
-	}
-}
-
 // TestCheckOutputLeaksFindsAnEncodedFingerprint checks EL-1 on an
 // idempotency_fingerprint, which is bytes: a log line or an error that holds
 // it, or its hex or its base64, is a violation.
@@ -573,15 +543,7 @@ func newDynamicCheckFixture(t *testing.T) *TxChecker {
 		t.Fatal(err)
 	}
 	m := txmodel.NewModel()
-	m.SetTable("t0", tbl)
-	m.SetVersionHistory("t0", []*txmodel.TableVersion{{LSN: 1, Table: tbl}})
-	m.PutRow(10, history.RowText([]history.Value{history.Int64Value(1)}), txmodel.StoredRow{
-		Key:    history.RowText([]history.Value{history.Int64Value(1)}),
-		Values: []history.Value{history.Int64Value(1), history.StringValue("a")},
-	})
-	if err := m.BuildCatalog(); err != nil {
-		t.Fatal(err)
-	}
+	applyTableFixture(t, m, 1, "t0", tbl, []history.Value{history.Int64Value(1), history.StringValue("a")})
 	return &TxChecker{
 		model:     m,
 		ddl:       ddlcheck.NewChecker(),
@@ -667,8 +629,20 @@ func TestEmitReturningMetadataForStepParams(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Non-deferred columns bind cleanly via ResolveStepParams after b.Run.
-	b := txmodel.NewBatchRun(c.model, &txmodel.EntryChanges{}, c.ddl.History(), "")
-	c.outcomeHooks(b, c.idem.LeaderTime(1), 1)
+	b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+		Model:        c.model,
+		Changes:      txmodel.NewEntryChanges(),
+		EventHist:    c.ddl.History(),
+		Tenant:       "",
+		SharedTables: nil,
+		IDs:          sqlmodel.AnyVolatile{},
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	}, c.idem.LeaderTime(1), 1))
 	if _, err := b.Run(ep.Statement, nil); err != nil {
 		t.Fatalf("b.run emit: %v", err)
 	}
@@ -713,8 +687,20 @@ func TestEmitReturningMetadataForStepParams(t *testing.T) {
 	if perr != nil {
 		t.Fatal(perr)
 	}
-	mb := txmodel.NewBatchRun(c.model, &txmodel.EntryChanges{}, c.ddl.History(), "")
-	c.outcomeHooks(mb, c.idem.LeaderTime(1), 1)
+	mb := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+		Model:        c.model,
+		Changes:      txmodel.NewEntryChanges(),
+		EventHist:    c.ddl.History(),
+		Tenant:       "",
+		SharedTables: nil,
+		IDs:          sqlmodel.AnyVolatile{},
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	}, c.idem.LeaderTime(1), 1))
 	if _, err := mb.Run(missing.Statement, nil); !sqlmodel.MissingName(err) {
 		t.Fatalf("b.run missing stream = %v, want MissingName error", err)
 	}
@@ -781,7 +767,7 @@ func TestCheckEntryAsTruncatedCommitStepsWithStepParams(t *testing.T) {
 				t.Fatalf("ReadRequests: %v", err)
 			}
 			steps := ops[0].Request.Steps()
-			out, err := c.checkEntryAs(1, 0, &txmodel.EntryChanges{}, c.probes.Statements()[0], steps, 0)
+			out, err := c.checkEntryAs(1, 0, txmodel.NewEntryChanges(), c.probes.Statements()[0], steps, 0)
 			if err != nil {
 				t.Fatalf("checkEntryAs: %v", err)
 			}

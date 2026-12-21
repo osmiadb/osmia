@@ -107,8 +107,10 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 		lsnD1 logentry.LSN = 3
 	)
 	m := txmodel.NewModel()
-	m.SetVersionHistory("sh_cfg", []*txmodel.TableVersion{{LSN: lsnM}, {LSN: lsnG1}})
-	m.SetVersionHistory("tn_sh_out", []*txmodel.TableVersion{{LSN: lsnM}, {LSN: lsnD1}})
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+		"sh_cfg":    {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnG1, Table: nil, Rows: nil}},
+		"tn_sh_out": {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnD1, Table: nil, Rows: nil}},
+	})
 
 	ops := []history.Op{
 		{ID: 1, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
@@ -125,8 +127,7 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 	idem.Index().Marker = []int64{1, 2, 3, 0}
 	for opIdx, lsn := range []logentry.LSN{lsnM, lsnG1, lsnD1} {
 		idem.RecordCommit(lsn, opt.None[time.Time]())
-		idem.SetCommitOp(lsn, opIdx)
-		idem.SetCommitted(opIdx, []logentry.LSN{lsn})
+		idem.RecordMarkerCommit(ops, lsn, opIdx)
 	}
 	probes := probecheck.NewChecker(4)
 	probes.Statements()[3] = []syntax.Statement{parseStmt("SELECT k FROM tn_sh_out")}
@@ -211,8 +212,10 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		lsnG1  logentry.LSN = 4
 	)
 	m := txmodel.NewModel()
-	m.SetVersionHistory("sh_cfg", []*txmodel.TableVersion{{LSN: lsnM}, {LSN: lsnG1}})
-	m.SetVersionHistory("tn_sh_out", []*txmodel.TableVersion{{LSN: lsnM}, {LSN: lsnDs2}, {LSN: lsnDs1}})
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+		"sh_cfg":    {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnG1, Table: nil, Rows: nil}},
+		"tn_sh_out": {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnDs2, Table: nil, Rows: nil}, {LSN: lsnDs1, Table: nil, Rows: nil}},
+	})
 
 	// Op 0 (M) ended Unknown at first send, while retry send Op 1 succeeded OK at
 	// Ended=2, sharing commit lsnM via key group 0.
@@ -236,17 +239,12 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 	idem.Index().Group = []int{0, 0, -1, -1, -1, -1}
 	idem.Index().Groups = []keyGroup{{Ops: []int{0, 1}}}
 	idem.Index().Marker = []int64{1, 1, 2, 3, 4, 0}
-	idem.SetCommitted(0, []logentry.LSN{lsnM})
-	idem.SetCommitted(1, []logentry.LSN{lsnM})
-	idem.SetCommitted(2, []logentry.LSN{lsnDs2})
-	idem.SetCommitted(3, []logentry.LSN{lsnDs1})
-	idem.SetCommitted(4, []logentry.LSN{lsnG1})
 	for _, pair := range []struct {
 		lsn logentry.LSN
 		op  int
 	}{{lsnM, 0}, {lsnDs2, 2}, {lsnDs1, 3}, {lsnG1, 4}} {
 		idem.RecordCommit(pair.lsn, opt.None[time.Time]())
-		idem.SetCommitOp(pair.lsn, pair.op)
+		idem.RecordMarkerCommit(ops, pair.lsn, pair.op)
 	}
 	probes := probecheck.NewChecker(6)
 	probes.Statements()[5] = []syntax.Statement{parseStmt("SELECT k FROM tn_sh_out")}
@@ -349,8 +347,7 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 	idem.Index().Group = []int{-1, -1, -1, -1, -1, -1, -1}
 	for opIdx, lsn := range []logentry.LSN{lsnM0, lsnG0, lsnG1, lsnDs2, lsnM1, lsnD0, lsnD1} {
 		idem.RecordCommit(lsn, opt.None[time.Time]())
-		idem.SetCommitOp(lsn, opIdx)
-		idem.SetCommitted(opIdx, []logentry.LSN{lsn})
+		idem.RecordMarkerCommit(ops, lsn, opIdx)
 	}
 	c := &TxChecker{
 		ops:        ops,
@@ -454,13 +451,22 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 	if len(catOtherKey) == 0 {
 		t.Fatalf("failed to find a non-Name/non-Descriptor catalog key kind")
 	}
+	otherKeyCh := txmodel.NewEntryChanges()
+	otherKeyCh.Names["alta"] = 1
+	otherKeyCh.Other = [][]byte{catOtherKey}
+	delRangeCh := txmodel.NewEntryChanges()
+	delRangeCh.Names["alta"] = 1
+	delRangeCh.Ranges = []logentry.TableDeleteRange{{Lower: catOtherKey, Upper: append(bytes.Clone(catOtherKey), 0xff)}}
+	delKeyCh := txmodel.NewEntryChanges()
+	delKeyCh.Names["alta"] = 1
+	delKeyCh.Deletes = [][]byte{catOtherKey}
 	for _, tc := range []struct {
 		name string
 		ch   *txmodel.EntryChanges
 	}{
-		{"other_catalog_key", &txmodel.EntryChanges{Names: map[string]catalog.ObjectID{"alta": 1}, Other: [][]byte{catOtherKey}}},
-		{"catalog_delete_range", &txmodel.EntryChanges{Names: map[string]catalog.ObjectID{"alta": 1}, Ranges: []logentry.TableDeleteRange{{Lower: catOtherKey, Upper: append(bytes.Clone(catOtherKey), 0xff)}}}},
-		{"delete_other_catalog_key", &txmodel.EntryChanges{Names: map[string]catalog.ObjectID{"alta": 1}, Deletes: [][]byte{catOtherKey}}},
+		{"other_catalog_key", otherKeyCh},
+		{"catalog_delete_range", delRangeCh},
+		{"delete_other_catalog_key", delKeyCh},
 	} {
 		if ms := extractMetaScope(c.model, c.modelView(), tc.ch); !ms.All {
 			t.Errorf("extractMetaScope(%s) = %+v, want fail-closed All=true", tc.name, ms)
@@ -529,8 +535,7 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 	idem.Index().Marker = []int64{1, 2, 3, 4, 5}
 	for opIdx, lsn := range []logentry.LSN{lsnM, lsnG1, lsnG2, lsnD1, lsnD2} {
 		idem.RecordCommit(lsn, opt.None[time.Time]())
-		idem.SetCommitOp(lsn, opIdx)
-		idem.SetCommitted(opIdx, []logentry.LSN{lsn})
+		idem.RecordMarkerCommit(ops, lsn, opIdx)
 	}
 	c := &TxChecker{
 		ops:        ops,

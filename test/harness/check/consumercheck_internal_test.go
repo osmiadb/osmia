@@ -170,15 +170,13 @@ func (h *dlqTestHarness) insertEntryBytes(op int, n byte, payload []byte, more [
 	h.lsn++
 	h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
 	h.c.shardOf[h.lsn] = shardA
-	for _, j := range h.c.idem.Index().Sends(h.c.ops, op) {
-		h.c.idem.SetCommitted(j, append(h.c.idem.Committed(j), h.lsn))
-	}
-	h.c.idem.SetCommitOp(h.lsn, op)
+	h.c.idem.RecordMarkerCommit(h.c.ops, h.lsn, op)
 	if h.lsn == 1 {
 		h.c.streams.ReadExtends(nil)
 		h.c.consumers.ReadSettlements(h.c.historyIndex(), nil)
 	}
-	ch := &txmodel.EntryChanges{Events: events, CState: muts}
+	ch := txmodel.NewEntryChanges()
+	ch.Events, ch.CState = events, muts
 	if err := h.c.streams.Apply(h.c.streamEnv(), h.lsn, op, streamcheck.ApplyChanges{Events: ch.Events}); err != nil {
 		h.t.Fatal(err)
 	}
@@ -192,10 +190,9 @@ func (h *dlqTestHarness) entry(op int, muts ...logentry.Mutation) {
 	h.lsn++
 	h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
 	h.c.shardOf[h.lsn] = shardA
-	for _, j := range h.c.idem.Index().Sends(h.c.ops, op) {
-		h.c.idem.SetCommitted(j, append(h.c.idem.Committed(j), h.lsn))
+	if op >= 0 {
+		h.c.idem.RecordMarkerCommit(h.c.ops, h.lsn, op)
 	}
-	h.c.idem.SetCommitOp(h.lsn, op)
 	if err := h.c.consumers.Apply(h.c.consumerEnv(), h.lsn, op, consumercheck.ApplyChanges{CState: muts}); err != nil {
 		h.t.Fatal(err)
 	}
@@ -343,10 +340,9 @@ func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *te
 		h.lsn++
 		h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
 		h.c.shardOf[h.lsn] = shardA
-		ch1 := &txmodel.EntryChanges{
-			Events: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Events: [][]byte{e1Data}}, visiblePut(t, streamEventOf{1, e1}, 0)},
-			CState: []logentry.Mutation{logentry.TablePut{Key: pk, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev1})}},
-		}
+		ch1 := txmodel.NewEntryChanges()
+		ch1.Events = []logentry.Mutation{logentry.StreamAppend{Stream: 1, Events: [][]byte{e1Data}}, visiblePut(t, streamEventOf{1, e1}, 0)}
+		ch1.CState = []logentry.Mutation{logentry.TablePut{Key: pk, Value: consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev1})}}
 		if err := h.c.streams.Apply(h.c.streamEnv(), h.lsn, 1, streamcheck.ApplyChanges{Events: ch1.Events}); err != nil {
 			t.Fatal(err)
 		}

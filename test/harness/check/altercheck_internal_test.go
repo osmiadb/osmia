@@ -62,9 +62,11 @@ func TestProjectValueMovesFieldsByTheirIDs(t *testing.T) {
 // before each rename after the start of the transaction, from the latest.
 func TestRenameSnapshotsFollowTheRenamesAfterTheStart(t *testing.T) {
 	m := txmodel.NewModel()
-	m.SetRenames([]sqlmodel.Rename{{LSN: 2, From: "x", To: "y"}, {LSN: 5, From: "a", To: "b"}, {LSN: 5, From: "c", To: "e"}, {LSN: 6, From: "b", To: "a"}, {LSN: 7, From: "c", To: "d"}})
+	if err := m.Apply(1, txmodel.NewEntryChanges(), []sqlmodel.Rename{{LSN: 2, From: "x", To: "y"}, {LSN: 5, From: "a", To: "b"}, {LSN: 5, From: "c", To: "e"}, {LSN: 6, From: "b", To: "a"}, {LSN: 7, From: "c", To: "d"}}); err != nil {
+		t.Fatal(err)
+	}
 	idem := idempotency.NewTracker(2)
-	idem.SetCommitted(0, []logentry.LSN{3})
+	idem.RecordMarkerCommit(nil, 3, 0)
 	c := &TxChecker{
 		ops:   []history.Op{{ID: 0, Outcome: history.OK, Invoked: 0, Ended: 1}, {ID: 1, Invoked: 2, Ended: 9}},
 		idem:  idem,
@@ -94,12 +96,10 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 	after := before.Clone()
 	after.Columns[1].Name = "d"
 	m := txmodel.NewModel()
-	m.SetTable("a", after)
-	m.SetVersionHistory("b", []*txmodel.TableVersion{{LSN: 1, Table: before}, {LSN: 5}})
-	m.SetVersionHistory("a", []*txmodel.TableVersion{{LSN: 5, Table: after}})
-	if err := m.BuildCatalog(); err != nil {
-		t.Fatal(err)
-	}
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+		"b": {{LSN: 1, Table: before, Rows: nil}, {LSN: 5, Table: nil, Rows: nil}},
+		"a": {{LSN: 5, Table: after, Rows: nil}},
+	})
 	ops := []history.Op{{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{
 		{SQL: "UPDATE b SET c = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
 		{SQL: "SELECT c FROM b WHERE k = 2"},
@@ -132,16 +132,11 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 	after := before.Clone()
 	after.Columns[1].Name = "d"
 	m := txmodel.NewModel()
-	m.SetTable("a", after)
-	m.SetVersionHistory("b", []*txmodel.TableVersion{{LSN: 1, Table: before}, {LSN: 5}})
-	m.SetVersionHistory("a", []*txmodel.TableVersion{{LSN: 5, Table: after}})
-	m.PutRow(10, history.RowText([]history.Value{history.Int64Value(2)}), txmodel.StoredRow{
-		Key:    history.RowText([]history.Value{history.Int64Value(2)}),
-		Values: []history.Value{history.Int64Value(2), history.Int64Value(10)},
+	row := []history.Value{history.Int64Value(2), history.Int64Value(10)}
+	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
+		"b": {{LSN: 1, Table: before, Rows: [][]history.Value{row}}, {LSN: 5, Table: nil, Rows: nil}},
+		"a": {{LSN: 5, Table: after, Rows: [][]history.Value{row}}},
 	})
-	if err := m.BuildCatalog(); err != nil {
-		t.Fatal(err)
-	}
 	om := history.OmittedValue()
 	reqSteps := []history.Step{
 		{SQL: "SELECT 2 AS k, 'desc' AS dir"},
@@ -187,7 +182,7 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 	if !strings.Contains(steps[2].SQL, `FROM "a"`) {
 		t.Fatalf("renamed projected-param SQL = %q, want table \"a\"", steps[2].SQL)
 	}
-	out, err := c.checkEntryAs(6, 0, &txmodel.EntryChanges{}, stmts, steps, 0)
+	out, err := c.checkEntryAs(6, 0, txmodel.NewEntryChanges(), stmts, steps, 0)
 	if err != nil {
 		t.Fatalf("checkEntryAs: %v", err)
 	}
@@ -205,13 +200,11 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 func TestUpperStopsAtACommitThatAnOperationCannotRead(t *testing.T) {
 	idem := idempotency.NewTracker(3)
 	idem.Index().Group = []int{-1, -1, -1}
-	idem.SetCommitted(1, []logentry.LSN{12})
-	idem.SetCommitted(2, []logentry.LSN{14})
-	idem.SetCommitOp(12, 1)
-	idem.SetCommitOp(14, 2)
 	for _, lsn := range []logentry.LSN{10, 11, 12, 13, 14, 15} {
 		idem.RecordCommit(lsn, opt.None[time.Time]())
 	}
+	idem.RecordMarkerCommit(nil, 12, 1)
+	idem.RecordMarkerCommit(nil, 14, 2)
 	c := &TxChecker{
 		ops:  []history.Op{{ID: 0, Outcome: history.Fail, Invoked: 0, Ended: 3}, {ID: 1, Outcome: history.OK, Invoked: 4, Ended: 5}, {ID: 2, Outcome: history.OK, Invoked: 6, Ended: 7}},
 		idem: idem,
@@ -316,13 +309,23 @@ func eventsBatch(t *testing.T, name string, d sqlmodel.EventDef) *txmodel.BatchR
 	lnk := catalog.NewTable(altEvLinkID)
 	lnk.Columns = []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "w", Type: types.Of(types.String)}}
 	lnk.MaxColumnID, lnk.PrimaryKey = 2, catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
-	m.SetTable("alt_lnk", lnk)
-	if err := m.BuildCatalog(); err != nil {
-		t.Fatal(err)
-	}
+	applyTableFixture(t, m, 1, "alt_lnk", lnk)
 	evHist := sqlmodel.NewEventHistory()
 	evHist.Seed(name, 1, d)
-	return txmodel.NewBatchRun(m, &txmodel.EntryChanges{StreamNames: map[string]catalog.ObjectID{}}, evHist, "")
+	return txmodel.NewBatchRun(txmodel.BatchRunConfig{
+		Model:        m,
+		Changes:      txmodel.NewEntryChanges(),
+		EventHist:    evHist,
+		Tenant:       "",
+		SharedTables: nil,
+		IDs:          sqlmodel.AnyVolatile{},
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	})
 }
 
 // runEvents runs the statements sqls in the batch b.
@@ -352,7 +355,7 @@ func checkEventsEntry(b *txmodel.BatchRun, got sqlmodel.EventDef, names map[stri
 	ddl := ddlcheck.NewChecker()
 	var vs []string
 	var origins []history.Value
-	ddl.CheckEventAlters(at, b.DDL, ch, func(invariant, format string, args ...any) {
+	ddl.CheckEventAlters(at, b.DDL(), ch, func(invariant, format string, args ...any) {
 		vs = append(vs, invariant+": "+fmt.Sprintf(format, args...))
 	}, func(v history.Value) {
 		origins = append(origins, v)
@@ -887,10 +890,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := txmodel.NewModel()
-	m.SetTable("t", tbl)
-	if err := m.BuildCatalog(); err != nil {
-		t.Fatal(err)
-	}
+	applyTableFixture(t, m, 1, "t", tbl)
 	nullable, err := types.NullableOf(types.Of(types.Int64))
 	if err != nil {
 		t.Fatal(err)
@@ -920,9 +920,20 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		b := txmodel.NewBatchRun(m, &txmodel.EntryChanges{}, c.ddl.History(), "")
-		c.outcomeHooks(b, time.Unix(1, 0), 1)
-		b.MissingName = c.ddl.MissingNameAt(b.Catalog, c.streams.StreamTableNames, c.streams.StreamTable, 1)
+		b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
+			Model:        m,
+			Changes:      txmodel.NewEntryChanges(),
+			EventHist:    c.ddl.History(),
+			Tenant:       "",
+			SharedTables: nil,
+			IDs:          sqlmodel.AnyVolatile{},
+			Numbers:      nil,
+			Recorded:     nil,
+			MissingName:  c.ddl.MissingNameAt(c.streams.StreamTableNames, c.streams.StreamTable, 1),
+			EmitFails:    nil,
+			EmitResult:   nil,
+			DLQFails:     nil,
+		}, time.Unix(1, 0), 1))
 		_, err := b.Run(p.Statement, nil)
 		if got := sqlmodel.MissingName(err); got != f.missing || !got && err != nil {
 			t.Errorf("the run of %q = %v, want a missing name %v", f.sql, err, f.missing)

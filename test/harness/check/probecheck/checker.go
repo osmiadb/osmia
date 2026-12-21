@@ -100,9 +100,6 @@ func (c *Checker) StaticRefused(i int) (Refusal, bool) {
 // EntryReads returns the recorded model read/RETURNING checks.
 func (c *Checker) EntryReads() []checkcore.EntryReadCheck { return c.entryReads }
 
-// EntryPages returns the recorded paginated read checks.
-func (c *Checker) EntryPages() []checkcore.EntryPageCheck { return c.entryPages }
-
 // TokenBounds returns the derived page-token cursor boundaries.
 func (c *Checker) TokenBounds() map[string]checkcore.PageBoundary { return c.tokenBounds }
 
@@ -136,8 +133,8 @@ func (c *Checker) CommitProbe(findings *checkcore.Findings, lsn logentry.LSN, o 
 	}
 }
 
-// ReadRequests parses the statements of each request, validates step params
-// and marker uniqueness, checks INTERNAL errors, and applies staticRefusal.
+// ReadRequests parses the statements of each request, and finds the marker
+// of each batch.
 func (c *Checker) ReadRequests(
 	ops []history.Op,
 	idem *checkcore.IdempotencyIndex,
@@ -164,11 +161,13 @@ func (c *Checker) ReadRequests(
 			c.parsed[i] = append(c.parsed[i], p)
 			var stmt syntax.Statement
 			if len(s.StepParams) > 0 {
+				// Never call sqlmodel.Resolve eagerly when step_params is set,
+				// because reference holes hold OmittedValue until prior steps run.
 				if op.Request.Method() == history.MethodQuery || (op.Request.Method() == history.MethodTransaction && j < base) {
-					c.CheckRefused(findings, i, op, j, &sqlmodel.Refusal{Reason: reasons.InvalidRequest, Msg: "step_params is only allowed in ExecuteTx and CommitTx.steps"})
+					c.checkRefused(findings, i, op, j, &sqlmodel.Refusal{Reason: reasons.InvalidRequest, Msg: "step_params is only allowed in ExecuteTx and CommitTx.steps"})
 				} else if verr := sqlmodel.ValidateStepParams(p, s.Params, s.StepParams, j-base); verr != nil {
 					if _, refused := errors.AsType[*sqlmodel.Refusal](verr); refused {
-						c.CheckRefused(findings, i, op, j, verr)
+						c.checkRefused(findings, i, op, j, verr)
 					} else {
 						return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, verr)
 					}
@@ -178,7 +177,7 @@ func (c *Checker) ReadRequests(
 				var err error
 				stmt, err = sqlmodel.Resolve(p.Statement, s.Params)
 				if _, refused := errors.AsType[*sqlmodel.Refusal](err); refused {
-					c.CheckRefused(findings, i, op, j, err)
+					c.checkRefused(findings, i, op, j, err)
 					stmt = p.Statement
 				} else if err != nil {
 					return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
@@ -197,6 +196,7 @@ func (c *Checker) ReadRequests(
 			}
 			idem.Marker[i] = m
 			if op.Request.Key().IsSome() {
+				// The sends of a key share the marker (groupKeys).
 				continue
 			}
 			if prev, dup := idem.ByMarker[m]; dup {
@@ -220,15 +220,19 @@ func (c *Checker) ReadRequests(
 	}
 	for i, op := range ops {
 		if why, inv := staticRefusal(op.Request, c.statements[i]); why != "" && !c.refused[i] {
-			c.CheckStaticRefused(findings, i, op, why, inv)
+			c.checkStaticRefused(findings, i, op, why, inv)
 		}
 	}
 	return nil
 }
 
-// CheckStaticRefused checks operation op, which the server refuses with
-// INVALID_REQUEST before its statements run, as why says.
-func (c *Checker) CheckStaticRefused(findings *checkcore.Findings, i int, op history.Op, why, inv string) {
+// checkStaticRefused checks operation op, which the server refuses with
+// INVALID_REQUEST before its statements run, as why says (staticRefusal).
+// The checks of the reads and of the entries do not run its statements. A
+// success is a violation of the invariant inv. A failure with another
+// reason is not, as the rules do not say which error wins when a statement
+// before it fails. apply reports a commit.
+func (c *Checker) checkStaticRefused(findings *checkcore.Findings, i int, op history.Op, why, inv string) {
 	if c.refused == nil {
 		c.refused = map[int]bool{}
 	}
@@ -243,9 +247,15 @@ func (c *Checker) CheckStaticRefused(findings *checkcore.Findings, i int, op his
 	findings.AddViolation(inv, "operation %d succeeded, and the server refuses it with INVALID_REQUEST: %s", op.ID, why)
 }
 
-// CheckRefused checks operation op, whose statement j the server refuses before
-// it runs for the parameters of its request, as err says.
-func (c *Checker) CheckRefused(findings *checkcore.Findings, i int, op history.Op, j int, err error) {
+// checkRefused checks operation op, whose statement j the server refuses
+// before it runs for the parameters of its request, as err says: an
+// OPTIONAL part with some of its control parameters, or a label of ORDER BY
+// SWITCH that no branch has. The operation fails with the reason of err. A
+// success is a violation of TX-3, as no run of the statement gives a
+// result. A failure with the other reason of a refusal, or with the reason
+// of an error of a run of a statement, is a violation of TX-4. An error
+// that comes before the server reads the statement, as of a leader, is not.
+func (c *Checker) checkRefused(findings *checkcore.Findings, i int, op history.Op, j int, err error) {
 	if c.refused == nil {
 		c.refused = map[int]bool{}
 	}
@@ -283,10 +293,10 @@ func OpUsesStepOrDynamic(op history.Op) bool {
 			return true
 		}
 		if a, ok := st.Assert.Get(); ok {
-			if mb, ok := a.Matched.Get(); ok && !IsFixedBound(mb) {
+			if mb, ok := a.Matched.Get(); ok && !isFixedBound(mb) {
 				return true
 			}
-			if cb, ok := a.Changed.Get(); ok && !IsFixedBound(cb) {
+			if cb, ok := a.Changed.Get(); ok && !isFixedBound(cb) {
 				return true
 			}
 		}
@@ -294,8 +304,8 @@ func OpUsesStepOrDynamic(op history.Op) bool {
 	return false
 }
 
-// IsFixedBound reports whether b compares against a constant count target.
-func IsFixedBound(b history.CountBound) bool {
+// isFixedBound reports whether b compares against a constant count target.
+func isFixedBound(b history.CountBound) bool {
 	if b.Target == nil {
 		return false
 	}
@@ -347,8 +357,8 @@ func ResolveOpStep(cat *sqlmodel.Catalog, req *history.Request, p *syntax.Parsed
 	return stmt, params, ra, nil
 }
 
-// ResolveParamsFromResponse substitutes step_params from prior client step results.
-func ResolveParamsFromResponse(p *syntax.Parsed, st history.Step, results []history.StepResult, base int) ([]history.Value, error) {
+// resolveParamsFromResponse substitutes step_params from prior client step results.
+func resolveParamsFromResponse(p *syntax.Parsed, st history.Step, results []history.StepResult, base int) ([]history.Value, error) {
 	out := slices.Clone(st.Params)
 	for _, key := range slices.Sorted(maps.Keys(st.StepParams)) {
 		slot, ok := sqlmodel.ParamIndex(key, len(out))

@@ -3,11 +3,8 @@ package check
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 )
-
-type counterAt = checkcore.CounterAt
 
 const autoIncrementsColumns = tablecheck.AutoIncrementsColumns
 

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
@@ -251,8 +252,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		idem.Index().Marker = []int64{1, 2, 3, 4, 5, 6}
 		for opIdx, lsn := range []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1} {
 			idem.RecordCommit(lsn, opt.None[time.Time]())
-			idem.SetCommitOp(lsn, opIdx)
-			idem.SetCommitted(opIdx, []logentry.LSN{lsn})
+			idem.RecordMarkerCommit(synOps, lsn, opIdx)
 		}
 		c := &TxChecker{
 			ops:        synOps,
@@ -607,7 +607,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				lsnDrop   logentry.LSN = 3
 			)
 			m := txmodel.NewModel()
-			m.SetVersionHistory("sh_cfg", []*txmodel.TableVersion{{LSN: lsnM1}})
+			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"sh_cfg": {{LSN: lsnM1, Table: nil, Rows: nil}}})
 			roOps := []history.Op{
 				{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 				{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
@@ -618,8 +618,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 			idem.Index().Group = []int{-1, -1, -1, -1}
 			for opIdx, lsn := range []logentry.LSN{lsnM1, lsnCreate, lsnDrop} {
 				idem.RecordCommit(lsn, opt.None[time.Time]())
-				idem.SetCommitOp(lsn, opIdx)
-				idem.SetCommitted(opIdx, []logentry.LSN{lsn})
+				idem.RecordMarkerCommit(roOps, lsn, opIdx)
 			}
 			probes := probecheck.NewChecker(4)
 			probes.Statements()[3] = []syntax.Statement{tc.stmt}
@@ -685,12 +684,13 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.ops = append(slices.Clone(c.ops), history.Op{
-		ID:      99,
-		Worker:  0,
-		Invoked: setupOps[len(setupOps)-1].Ended + 1,
-		Ended:   setupOps[len(setupOps)-1].Ended + 2,
-		Outcome: history.OK,
-		Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT * FROM tn0 ORDER BY k"}}},
+		ID:       99,
+		Worker:   0,
+		Invoked:  setupOps[len(setupOps)-1].Ended + 1,
+		Ended:    setupOps[len(setupOps)-1].Ended + 2,
+		Outcome:  history.OK,
+		Request:  &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "CROSS TENANT SELECT * FROM tn0 ORDER BY k"}}},
+		Response: &history.Response{},
 	})
 	c.idem = idempotency.NewTracker(len(c.ops))
 	c.probes = probecheck.NewChecker(len(c.ops))
@@ -698,7 +698,12 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	lastSetupLSN := setupCommits[len(setupCommits)-1].LSN
-	c.idem.SetCommitted(0, []logentry.LSN{lastSetupLSN})
+	c.idem.Index().Group = make([]int, len(c.ops))
+	for idx := range c.idem.Index().Group {
+		c.idem.Index().Group[idx] = -1
+	}
+	c.idem.RecordCommit(lastSetupLSN, opt.None[time.Time]())
+	c.idem.RecordMarkerCommit(c.ops, lastSetupLSN, 0)
 	tn0tv := c.model.Version("tn0", lastSetupLSN)
 	if tn0tv == nil || tn0tv.Table == nil {
 		t.Fatal("tn0 table missing from setup model")
@@ -711,7 +716,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	// Build 11 rounds across the 4 shards; record a snapshot near round 5
 	// with a 1-commit skew on shards[1] and shards[2].
 	var roundLSNs [11][4]logentry.LSN
-	versions := []*txmodel.TableVersion{{LSN: lastSetupLSN, Table: tn0}}
+	var versions []*txmodel.TableVersion
 	for r := range 11 {
 		for sIdx, sid := range shards {
 			tn := byShard[sid]
@@ -725,7 +730,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 			nextLSN++
 		}
 	}
-	c.model.SetVersionHistory("tn0", versions)
+	applyVersionsFixture(t, c.model, map[string][]*txmodel.TableVersion{"tn0": versions})
 	midTarget = map[string]logentry.LSN{
 		shards[0]: roundLSNs[5][0],
 		shards[1]: roundLSNs[6][1], // +1 ahead of pivot
@@ -744,27 +749,23 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 		}
 	}
 
-	q, ok := c.probes.Statements()[1][0].(*syntax.Query)
-	if !ok {
-		t.Fatalf("statement type = %T, want *syntax.Query", c.probes.Statements()[1][0])
+	c.ops[1].Response = &history.Response{Results: []history.StepResult{{Rows: wantRows}}}
+	c.findings = checkcore.Findings{}
+	if err := c.probes.CheckReads(c.probeEnv()); err != nil {
+		t.Fatalf("CheckReads: %v", err)
 	}
-	spec := readSpec{Q: q, Tables: []string{"tn0"}}
-	done := []int{0}
-	matched, err := c.probes.MatchCrossTenantIn(c.probeEnv(), 1, []observation{{Spec: spec, Exists: true, Rows: history.RowSet(wantRows)}}, done)
-	if err != nil {
-		t.Fatalf("matchCrossTenantIn: %v", err)
-	}
-	if !matched {
-		t.Fatal("matchCrossTenantIn returned false on wide skewed multi-shard snapshot, want true")
+	if len(c.Violations()) != 0 {
+		t.Fatalf("CheckReads reported violations %v on wide skewed multi-shard snapshot, want none", c.Violations())
 	}
 
-	// A bogus row that never existed on any shard must still return false.
+	// A bogus row that never existed on any shard must still produce a violation.
 	bogusRows := append(slices.Clone(wantRows), []history.Value{history.StringValue(byShard[shards[0]]), history.Int64Value(99999), history.StringValue("bogus"), history.BoolValue(false), history.Int64Value(1)})
-	bogusMatched, err := c.probes.MatchCrossTenantIn(c.probeEnv(), 1, []observation{{Spec: spec, Exists: true, Rows: history.RowSet(bogusRows)}}, done)
-	if err != nil {
-		t.Fatalf("matchCrossTenantIn bogus: %v", err)
+	c.ops[1].Response = &history.Response{Results: []history.StepResult{{Rows: bogusRows}}}
+	c.findings = checkcore.Findings{}
+	if err := c.probes.CheckReads(c.probeEnv()); err != nil {
+		t.Fatalf("CheckReads bogus: %v", err)
 	}
-	if bogusMatched {
-		t.Fatal("matchCrossTenantIn returned true for nonexistent row, want false")
+	if len(c.Violations()) == 0 {
+		t.Fatal("CheckReads returned no violations for nonexistent row, want TX-4")
 	}
 }

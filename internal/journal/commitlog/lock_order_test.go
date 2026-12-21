@@ -19,9 +19,9 @@ import (
 )
 
 // TestCheckpointRotationDoesNotBlockSegmentInstall proves that Checkpointed
-// never holds removeMu while waiting on rotation completion: while
+// never holds Remover.sem while waiting on rotation completion: while
 // s1.Checkpointed(1) waits on <-rotateDone, the writer starts segment 4,
-// installs it through reclaim.Remover (acquiring removeMu), and completes
+// installs it through reclaim.Remover (acquiring Remover.sem), and completes
 // rotation while concurrent reads and appends proceed without blocking.
 func TestCheckpointRotationDoesNotBlockSegmentInstall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -23,12 +23,12 @@
 // Synchronization is partitioned into four single-lock owners ordered strictly
 // from outer to inner by package boundaries:
 //
-//   - checkpointer (checkpoint.go) owns checkpointMu.
-//   - internal/reclaim.Remover owns removeMu and accepts no rotation channel,
-//     so removeMu cannot be held across a rotation wait.
-//   - internal/segindex.Index owns readMu and per-segment open read files.
-//   - internal/logstate.State owns mu and all shard, batch, segment metadata,
-//     and rotation-signaling state.
+//   - checkpointer (checkpoint.go) owns checkpointer.mu.
+//   - internal/reclaim.Remover owns Remover.sem and accepts no rotation channel,
+//     so Remover.sem cannot be held across a rotation wait.
+//   - internal/segindex.Index owns Index.readMu and per-segment open read files.
+//   - internal/logstate.State owns State.mu and all shard, batch, segment
+//     metadata, and rotation-signaling state.
 //
 // ShardLog.mu is a leaf lock guarding only handle closure.
 package commitlog
@@ -52,6 +52,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/segindex"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -277,25 +278,34 @@ func dropped(shardID ids.ShardID, next, checkpointed logentry.LSN) error {
 }
 
 func (c *CommitLog) readShard(sh *logstate.Shard, cur *cursor, next logentry.LSN) ([]readEntry, error) {
-	var out []readEntry
-	readStarted := false
-	found, checkpointed, err := c.index.ReadShard(sh, next, func(f vfs.File, seg logstate.SegmentMeta) error {
-		readStarted = true
-		if cur.path != seg.Path {
-			*cur = cursor{path: seg.Path, off: seg.Start}
-		}
-		var rerr error
-		out, rerr = readShardFrames(f, cur, sh.Num(), next, seg)
-		return rerr
-	})
+	segOpt, checkpointed, err := c.index.FindShardSegment(sh, next)
 	if err != nil {
-		if readStarted || errors.Is(err, journal.ErrClosed) {
+		return nil, err
+	}
+	seg, ok := segOpt.Get()
+	if !ok {
+		return nil, dropped(sh.ID(), next, checkpointed)
+	}
+	if cur.path != seg.Path {
+		*cur = cursor{path: seg.Path, off: seg.Start}
+	}
+	out, err := readShardFrames(c.index, cur, sh.Num(), next, seg)
+	if err != nil {
+		if errors.Is(err, journal.ErrClosed) {
 			return nil, err
 		}
-		return nil, corrupted(fmt.Errorf("read the entry of shard %q at LSN %d: %w", sh.ID(), next, err))
-	}
-	if !found {
-		return nil, dropped(sh.ID(), next, checkpointed)
+		if errors.Is(err, fs.ErrNotExist) {
+			segOpt2, cp2, err2 := c.index.FindShardSegment(sh, next)
+			if errors.Is(err2, journal.ErrClosed) {
+				return nil, err2
+			}
+			if err2 == nil {
+				if seg2, ok2 := segOpt2.Get(); !ok2 || seg2.Seq != seg.Seq {
+					return nil, dropped(sh.ID(), next, cp2)
+				}
+			}
+		}
+		return nil, err
 	}
 	return out, nil
 }
@@ -343,62 +353,57 @@ func (c *CommitLog) ScanFrames(ctx context.Context, fn func([]FrameEntry) error)
 func (c *CommitLog) readFrameBatch(seg logstate.SegmentMeta, off int64, shardIDs map[logstate.ShardNum]ids.ShardID, targets map[logstate.ShardNum]logentry.LSN) ([][]FrameEntry, int64, error) {
 	var frames [][]FrameEntry
 	nextOff := off
-	readStarted := false
-	err := c.index.ReadSegment(seg, func(f vfs.File) error {
-		readStarted = true
-		header := make([]byte, frameHeaderSize)
-		for read := int64(0); nextOff < seg.End && read < readSize; {
-			where := func(err error) error {
-				return corrupted(fmt.Errorf("read the frame at offset %d of the CommitLog segment %s: %w", nextOff, seg.Path, err))
-			}
-			if err := readAt(f, header, nextOff); err != nil {
-				return where(err)
-			}
-			h, err := decodeFrameHeader(header)
-			if err != nil {
-				return where(err)
-			}
-			size := h.size()
-			if nextOff+size > seg.End {
-				return where(fmt.Errorf("the frame has %d bytes, and the committed frames of the segment end %d bytes after its start", size, seg.End-nextOff))
-			}
-			buf := make([]byte, size)
-			if err := readAt(f, buf, nextOff); err != nil {
-				return where(err)
-			}
-			_, entries, err := decodeFrame(buf)
-			if err != nil {
-				return where(err)
-			}
-			var frame []FrameEntry
-			for _, e := range entries {
-				num := logstate.ShardNum(e.shardNum)
-				if e.lsn > targets[num] {
-					continue
-				}
-				id, ok := shardIDs[num]
-				if !ok {
-					return where(fmt.Errorf("frame entry references unknown shard number %d", e.shardNum))
-				}
-				frame = append(frame, FrameEntry{
-					ShardID: id,
-					LSN:     e.lsn,
-					Data:    bytes.Clone(e.data),
-				})
-			}
-			if len(frame) > 0 {
-				frames = append(frames, frame)
-			}
-			nextOff += size
-			read += size
+	header := make([]byte, walformat.FrameHeaderSize)
+	for read := int64(0); nextOff < seg.End && read < readSize; {
+		where := func(err error) error {
+			return corrupted(fmt.Errorf("read the frame at offset %d of the CommitLog segment %s: %w", nextOff, seg.Path, err))
 		}
-		return nil
-	})
-	if err != nil {
-		if readStarted || errors.Is(err, journal.ErrClosed) {
-			return nil, nextOff, err
+		if err := readAt(c.index, seg, header, nextOff); err != nil {
+			if errors.Is(err, journal.ErrClosed) {
+				return nil, nextOff, err
+			}
+			return nil, nextOff, where(err)
 		}
-		return nil, nextOff, corrupted(fmt.Errorf("open CommitLog segment %s for frame scan: %w", seg.Path, err))
+		h, err := decodeFrameHeader(header)
+		if err != nil {
+			return nil, nextOff, where(err)
+		}
+		size := h.size()
+		if nextOff+size > seg.End {
+			return nil, nextOff, where(fmt.Errorf("the frame has %d bytes, and the committed frames of the segment end %d bytes after its start", size, seg.End-nextOff))
+		}
+		buf := make([]byte, size)
+		if err := readAt(c.index, seg, buf, nextOff); err != nil {
+			if errors.Is(err, journal.ErrClosed) {
+				return nil, nextOff, err
+			}
+			return nil, nextOff, where(err)
+		}
+		_, entries, err := decodeFrame(buf)
+		if err != nil {
+			return nil, nextOff, where(err)
+		}
+		var frame []FrameEntry
+		for _, e := range entries {
+			num := logstate.ShardNum(e.shardNum)
+			if e.lsn > targets[num] {
+				continue
+			}
+			id, ok := shardIDs[num]
+			if !ok {
+				return nil, nextOff, where(fmt.Errorf("frame entry references unknown shard number %d", e.shardNum))
+			}
+			frame = append(frame, FrameEntry{
+				ShardID: id,
+				LSN:     e.lsn,
+				Data:    bytes.Clone(e.data),
+			})
+		}
+		if len(frame) > 0 {
+			frames = append(frames, frame)
+		}
+		nextOff += size
+		read += size
 	}
 	return frames, nextOff, nil
 }
@@ -443,15 +448,18 @@ func (c *CommitLog) ScanShard(ctx context.Context, shardID ids.ShardID, fn func(
 // readShardFrames scans frames from cur.off up to seg.End until at least one
 // entry for shardNum at or after next has been read and readSize bytes of
 // frames have been scanned, or cur.off reaches seg.End.
-func readShardFrames(f vfs.File, cur *cursor, shardNum logstate.ShardNum, next logentry.LSN, seg logstate.SegmentMeta) ([]readEntry, error) {
+func readShardFrames(idx *segindex.Index, cur *cursor, shardNum logstate.ShardNum, next logentry.LSN, seg logstate.SegmentMeta) ([]readEntry, error) {
 	var out []readEntry
-	header := make([]byte, frameHeaderSize)
+	header := make([]byte, walformat.FrameHeaderSize)
 	expectedNext := next
 	for read := int64(0); cur.off < seg.End && (len(out) == 0 || read < readSize); {
 		where := func(err error) error {
 			return corrupted(fmt.Errorf("read the frame at offset %d of the CommitLog segment %s: %w", cur.off, seg.Path, err))
 		}
-		if err := readAt(f, header, cur.off); err != nil {
+		if err := readAt(idx, seg, header, cur.off); err != nil {
+			if errors.Is(err, journal.ErrClosed) {
+				return nil, err
+			}
 			return nil, where(err)
 		}
 		h, err := decodeFrameHeader(header)
@@ -463,7 +471,10 @@ func readShardFrames(f vfs.File, cur *cursor, shardNum logstate.ShardNum, next l
 			return nil, where(fmt.Errorf("the frame has %d bytes, and the committed frames of the segment end %d bytes after its start", size, seg.End-cur.off))
 		}
 		buf := make([]byte, size)
-		if err := readAt(f, buf, cur.off); err != nil {
+		if err := readAt(idx, seg, buf, cur.off); err != nil {
+			if errors.Is(err, journal.ErrClosed) {
+				return nil, err
+			}
 			return nil, where(err)
 		}
 		_, entries, err := decodeFrame(buf)
@@ -489,8 +500,8 @@ func readShardFrames(f vfs.File, cur *cursor, shardNum logstate.ShardNum, next l
 	return out, nil
 }
 
-func readAt(f vfs.File, p []byte, off int64) error {
-	n, err := f.ReadAt(p, off)
+func readAt(idx *segindex.Index, seg logstate.SegmentMeta, p []byte, off int64) error {
+	n, err := idx.ReadAt(seg, p, off)
 	if n == len(p) {
 		return nil
 	}

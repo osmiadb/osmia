@@ -6,7 +6,7 @@
 //   - Remover.sem is acquired only inside single-segment install or unlink
 //     critical sections and always released via defer before returning.
 //   - Because this package accepts no rotation channel and exposes no acquire or
-//     release methods, callers cannot hold removeMu across a rotation wait.
+//     release methods, callers cannot hold Remover.sem across a rotation wait.
 //   - Lock ordering is strictly Remover.sem -> segindex.Index.readMu ->
 //     logstate.State.mu.
 package reclaim
@@ -66,7 +66,7 @@ func (r *Remover) acquire() { r.sem <- struct{}{} }
 func (r *Remover) release() { <-r.sem }
 
 // ReclaimEligible removes and directory-syncs every oldest segment whose
-// entries have all been checkpointed, releasing mu between segments.
+// entries have all been checkpointed, releasing Remover.sem between segments.
 func (r *Remover) ReclaimEligible(shardID ids.ShardID, lsn logentry.LSN) error {
 	for {
 		removed, err := r.reclaimOne(shardID, lsn)

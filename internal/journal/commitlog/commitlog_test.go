@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -451,9 +452,9 @@ func TestOpenReportsCorruptedData(t *testing.T) {
 			if _, err := f.ReadAt(frame, offs[2]); err != nil {
 				return err
 			}
-			// Payload starts at frameHeaderSize: [shard_num uint32][lsn uint64]
-			binary.LittleEndian.PutUint64(frame[frameHeaderSize+4:], 99)
-			sealFrame(frame, 1)
+			// Payload starts at walformat.FrameHeaderSize: [shard_num uint32][lsn uint64]
+			binary.LittleEndian.PutUint64(frame[walformat.FrameHeaderSize+4:], 99)
+			walformat.SealFrame(frame, 1)
 			_, err := f.WriteAt(frame, offs[2])
 			return err
 		})
@@ -478,7 +479,7 @@ func TestOpenFormatVersionLockAndDirErrors(t *testing.T) {
 			extLen := binary.LittleEndian.Uint32(data[24:])
 			hdrLen := segmentHeaderSize + int(extLen)
 			binary.LittleEndian.PutUint64(data[8:], formatVersion+1)
-			binary.LittleEndian.PutUint32(data[28:], checksum(data[:28], data[segmentHeaderSize:hdrLen]))
+			binary.LittleEndian.PutUint32(data[28:], walformat.Checksum(data[:28], data[segmentHeaderSize:hdrLen]))
 			_, err := f.WriteAt(data[:hdrLen], 0)
 			return err
 		})
@@ -672,7 +673,7 @@ func TestMaxGroupAndMaxEntryLimits(t *testing.T) {
 	fsys := vfs.NewMem()
 	c := mustOpen(t, fsys, Options{
 		maxEntry: 8,
-		maxGroup: entryHeaderSize + 4,
+		maxGroup: walformat.EntryHeaderSize + 4,
 	})
 	s := mustShard(t, c, "shard_0")
 	if _, err := s.Append(t.Context(), []byte("123456789")); err == nil {

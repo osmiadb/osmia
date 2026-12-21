@@ -59,9 +59,7 @@ func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.Ticket, er
 	if s.isClosed() {
 		return logentry.Ticket{}, journal.ErrClosed
 	}
-	lsn, err := c.state.Enqueue(s.shard, frameHeaderSize, entryHeaderSize+len(data), c.maxGroup, func(buf []byte, num logstate.ShardNum, lsn logentry.LSN) []byte {
-		return appendEntry(buf, uint32(num), lsn, data)
-	})
+	lsn, err := c.state.Enqueue(s.shard, data, c.maxGroup)
 	if err != nil {
 		if errors.Is(err, journal.ErrClosed) {
 			return logentry.Ticket{}, journal.ErrClosed
@@ -140,12 +138,12 @@ func (s *ShardLog) Run(ctx context.Context, sm journal.StateMachine) error {
 	if s.isClosed() {
 		return journal.ErrClosed
 	}
-	closed, alreadyRunning := c.state.StartRun(sh)
-	if closed {
+	switch c.state.StartRun(sh) {
+	case logstate.StartRunClosed:
 		return journal.ErrClosed
-	}
-	if alreadyRunning {
+	case logstate.StartRunAlreadyRunning:
 		return errRunning
+	case logstate.StartRunOK:
 	}
 	defer c.state.StopRun(sh)
 

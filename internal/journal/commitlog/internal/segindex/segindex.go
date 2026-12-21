@@ -5,10 +5,12 @@
 //   - Lock ordering is strictly Index.readMu -> logstate.State.mu on state calls
 //     and Index.readMu -> segReader.mu on file cache calls. logstate.State.mu
 //     and segReader.mu are never held at the same time.
-//   - Because this package cannot import reclaim or commitlog, it cannot
-//     acquire removeMu or checkpointMu while holding readMu.
+//   - No external callback runs while Index.readMu is held, and this package
+//     cannot import reclaim or commitlog, so reclaim.Remover.sem and
+//     checkpointer.mu can never be acquired under Index.readMu.
 //   - Every live segment in logstate has an entry in Index.readers inserted
-//     under readMu.Lock and deleted on removal or CloseAll under readMu.Lock.
+//     under Index.readMu.Lock and deleted on removal or CloseAll under
+//     Index.readMu.Lock.
 package segindex
 
 import (
@@ -97,38 +99,30 @@ func (idx *Index) openLocked(seg logstate.SegmentMeta) (vfs.File, error) {
 	return r.open(idx.fsys)
 }
 
-// ReadShard holds readMu for reading while locating the oldest segment holding
-// an entry for sh at or after next, opening its cached file, and calling fn.
-// When no segment holds next, ReadShard returns (false, checkpointed, nil)
-// without calling fn.
-func (idx *Index) ReadShard(sh *logstate.Shard, next logentry.LSN, fn func(vfs.File, logstate.SegmentMeta) error) (found bool, checkpointed logentry.LSN, err error) {
+// FindShardSegment locates the oldest surviving segment holding an entry for
+// sh at or after next, returning the segment metadata and sh's current
+// checkpointed LSN. It returns journal.ErrClosed if CloseAll has run.
+func (idx *Index) FindShardSegment(sh *logstate.Shard, next logentry.LSN) (opt.Val[logstate.SegmentMeta], logentry.LSN, error) {
 	idx.readMu.RLock()
 	defer idx.readMu.RUnlock()
 	if idx.closed {
-		return false, 0, journal.ErrClosed
+		return opt.None[logstate.SegmentMeta](), 0, journal.ErrClosed
 	}
 	segOpt, cp := idx.state.FindSegmentForShard(sh, next)
-	seg, ok := segOpt.Get()
-	if !ok {
-		return false, cp, nil
-	}
-	f, err := idx.openLocked(seg)
-	if err != nil {
-		return true, cp, err
-	}
-	return true, cp, fn(f, seg)
+	return segOpt, cp, nil
 }
 
-// ReadSegment holds readMu for reading while opening seg's cached file and
-// calling fn.
-func (idx *Index) ReadSegment(seg logstate.SegmentMeta, fn func(vfs.File) error) error {
+// ReadAt reads from seg's cached read-only file at offset off while holding
+// Index.readMu for reading. Only the reader lookup, lazy open, and VFS ReadAt
+// execute while Index.readMu is held.
+func (idx *Index) ReadAt(seg logstate.SegmentMeta, p []byte, off int64) (int, error) {
 	idx.readMu.RLock()
 	defer idx.readMu.RUnlock()
 	f, err := idx.openLocked(seg)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return fn(f)
+	return f.ReadAt(p, off)
 }
 
 // InstallSegment acquires readMu for writing, installs meta and records into

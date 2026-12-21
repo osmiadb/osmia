@@ -5,9 +5,10 @@
 //
 // Invariants:
 //   - State.mu is the innermost lock of a CommitLog. No method in this package
-//     acquires any external lock or blocks on a channel while holding mu.
-//   - Waiters that must block (CloseHandleAndWait) always release mu before
-//     receiving on a notification channel.
+//     acquires any external lock, invokes a caller callback, or blocks on a
+//     channel while holding State.mu.
+//   - Waiters that must block (CloseHandleAndWait) always release State.mu
+//     before receiving on a notification channel.
 //   - Segments in State.segments are ordered by ascending Seq. Only the writer
 //     appends at the tail, and head removal only happens when len(segments) >= 2.
 //   - At most one rotation request is active at a time (serialized by the
@@ -17,6 +18,7 @@ package logstate
 
 import (
 	"cmp"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -32,7 +35,7 @@ type HandleID uint64
 
 // ShardNum is the dense per-CommitLog numeric identifier stored in WAL frames
 // and segment headers.
-type ShardNum uint32
+type ShardNum = walformat.ShardNum
 
 // SegmentSeq is the monotonic sequence number of a CommitLog segment file.
 type SegmentSeq uint64
@@ -275,15 +278,23 @@ func (RotateSegment) writeStep() {}
 // Reply sends the rotation result back to the waiting checkpoint caller.
 func (r RotateSegment) Reply(err error) { r.done <- err }
 
-// WriteGroup supplies the next pending group and the current tail segment.
-type WriteGroup struct {
-	Group      *Group
-	Seg        SegmentMeta
-	NeedRotate bool
-	Full       bool
+// WriteToSegment writes Group to the current tail segment Seg without rotating.
+type WriteToSegment struct {
+	Group *Group
+	Seg   SegmentMeta
 }
 
-func (WriteGroup) writeStep() {}
+func (WriteToSegment) writeStep() {}
+
+// RotateAndWriteGroup starts a new segment and writes Group to it. Full is
+// true when rotation occurs because the previous segment reached the size
+// limit rather than solely to record a new shard in the segment header.
+type RotateAndWriteGroup struct {
+	Group *Group
+	Full  bool
+}
+
+func (RotateAndWriteGroup) writeStep() {}
 
 // FrameSnapshot is a consistent snapshot of surviving segments and shard
 // commit targets for ScanFrames.
@@ -513,7 +524,7 @@ func (s *State) PendingBytes() int64 {
 
 // Enqueue assigns the next LSN on sh, appends the encoded entry to the tail
 // pending group (starting a new group when needed), and wakes the writer.
-func (s *State) Enqueue(sh *Shard, frameHeaderSize, entrySize, maxGroup int, encode func(buf []byte, num ShardNum, lsn logentry.LSN) []byte) (logentry.LSN, error) {
+func (s *State) Enqueue(sh *Shard, data []byte, maxGroup int) (logentry.LSN, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
@@ -525,15 +536,16 @@ func (s *State) Enqueue(sh *Shard, frameHeaderSize, entrySize, maxGroup int, enc
 	lsn := sh.next
 	sh.next++
 
+	entrySize := walformat.EntryHeaderSize + len(data)
 	var g *Group
 	if n := len(s.pending); n > 0 {
 		g = s.pending[n-1]
 	}
-	if g == nil || len(g.Buf)-frameHeaderSize+entrySize > maxGroup {
-		g = &Group{Buf: make([]byte, frameHeaderSize, frameHeaderSize+entrySize)}
+	if g == nil || len(g.Buf)-walformat.FrameHeaderSize+entrySize > maxGroup {
+		g = &Group{Buf: make([]byte, walformat.FrameHeaderSize, walformat.FrameHeaderSize+entrySize)}
 		s.pending = append(s.pending, g)
 	}
-	g.Buf = encode(g.Buf, sh.num, lsn)
+	g.Buf = walformat.AppendEntry(g.Buf, sh.num, lsn, data)
 	g.Count++
 	g.Entries = append(g.Entries, GroupEntry{ShardNum: sh.num, LSN: lsn})
 	s.lastShard, s.lastLSN = sh, lsn
@@ -576,18 +588,30 @@ func (s *State) ReadLSN(sh *Shard) (logentry.LSN, error) {
 	return sh.committed, nil
 }
 
+// StartRunResult is the outcome of StartRun.
+type StartRunResult uint8
+
+const (
+	// StartRunOK reports that the caller now owns running sh's state machine.
+	StartRunOK StartRunResult = iota + 1
+	// StartRunClosed reports that the CommitLog is already closed.
+	StartRunClosed
+	// StartRunAlreadyRunning reports that another state machine is already running on sh.
+	StartRunAlreadyRunning
+)
+
 // StartRun marks sh as running a state machine unless closed or already running.
-func (s *State) StartRun(sh *Shard) (closed, alreadyRunning bool) {
+func (s *State) StartRun(sh *Shard) StartRunResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
 	case s.closed:
-		return true, false
+		return StartRunClosed
 	case sh.running:
-		return false, true
+		return StartRunAlreadyRunning
 	default:
 		sh.running = true
-		return false, false
+		return StartRunOK
 	}
 }
 
@@ -748,12 +772,10 @@ func (s *State) NextWrite(segmentSize int64) WriteStep {
 			break
 		}
 	}
-	return WriteGroup{
-		Group:      g,
-		Seg:        seg,
-		NeedRotate: full || newShard,
-		Full:       full,
+	if full || newShard {
+		return RotateAndWriteGroup{Group: g, Full: full}
 	}
+	return WriteToSegment{Group: g, Seg: seg}
 }
 
 // PrepareNewSegment allocates the next segment sequence number and snapshots
@@ -813,13 +835,13 @@ func (s *State) TakeReclaimable() opt.Val[SegmentMeta] {
 
 // RecordCommitted advances the tail segment's end offset and shard spans and
 // commits and notifies every shard with entries in the flushed frame.
-func (s *State) RecordCommitted(seq SegmentSeq, frameLen int64, entries []GroupEntry) {
+func (s *State) RecordCommitted(frameLen int64, entries []GroupEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	last := &s.segments[len(s.segments)-1]
-	if last.meta.Seq != seq {
-		return
+	if len(s.segments) == 0 {
+		return errors.New("record committed CommitLog frame: no segment is installed")
 	}
+	last := &s.segments[len(s.segments)-1]
 	last.meta.End += frameLen
 	touched := make(map[ShardNum]struct{}, len(entries))
 	for _, e := range entries {
@@ -841,4 +863,5 @@ func (s *State) RecordCommitted(seq SegmentSeq, frameLen int64, entries []GroupE
 	for num := range touched {
 		s.shardsByNum[num].notify()
 	}
+	return nil
 }

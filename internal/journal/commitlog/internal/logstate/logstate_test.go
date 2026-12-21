@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 )
 
 func newTestState(t *testing.T) (*State, *Shard) {
@@ -29,18 +29,20 @@ func newTestState(t *testing.T) (*State, *Shard) {
 
 func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 	s, sh := newTestState(t)
-	lsn, err := s.Enqueue(sh, 20, 16, 1024, func(buf []byte, _ ShardNum, _ logentry.LSN) []byte {
-		return append(buf, make([]byte, 16)...)
-	})
+	lsn, err := s.Enqueue(sh, make([]byte, 16), 1024)
 	if err != nil || lsn != 1 {
 		t.Fatalf("Enqueue = (%d, %v), want (1, nil)", lsn, err)
 	}
 	step := s.NextWrite(1024)
-	wg, ok := step.(WriteGroup)
-	if !ok {
-		t.Fatalf("NextWrite = %T, want WriteGroup", step)
+	rw, ok := step.(RotateAndWriteGroup)
+	if !ok || rw.Full {
+		t.Fatalf("NextWrite = %#v, want RotateAndWriteGroup{Full: false}", step)
 	}
-	s.RecordCommitted(wg.Seg.Seq, int64(len(wg.Group.Buf)), wg.Group.Entries)
+	seq, recs := s.PrepareNewSegment()
+	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries); err != nil {
+		t.Fatalf("RecordCommitted: %v", err)
+	}
 
 	cpStep := s.AdvanceCheckpoint(sh, 1)
 	adv, ok := cpStep.(CheckpointAdvanced)
@@ -57,9 +59,7 @@ func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 	if got := rot.Wait(); !errors.Is(got, errBoom) {
 		t.Fatalf("rot.Wait() = %v, want %v", got, errBoom)
 	}
-	if _, err := s.Enqueue(sh, 20, 16, 1024, func(buf []byte, _ ShardNum, _ logentry.LSN) []byte {
-		return buf
-	}); !errors.Is(err, errBoom) {
+	if _, err := s.Enqueue(sh, nil, 1024); !errors.Is(err, errBoom) {
 		t.Fatalf("Enqueue after Fail = %v, want %v", err, errBoom)
 	}
 	if _, ok := s.NextWrite(1024).(StopWrite); !ok {
@@ -107,5 +107,70 @@ func TestAdvanceCheckpointNoopVsRotation(t *testing.T) {
 	}
 	if _, ok := s.AdvanceCheckpoint(sh, 0).(CheckpointNoop); !ok {
 		t.Fatal("checkpoint at current floor must return CheckpointNoop")
+	}
+}
+
+func TestRecordCommittedReturnsErrorWithoutSegments(t *testing.T) {
+	s := New(Config{NextSeq: 1, NextShardNum: 1})
+	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil); err == nil {
+		t.Fatal("RecordCommitted on empty segments returned nil error, want non-nil")
+	}
+}
+
+func TestStartRunResultStates(t *testing.T) {
+	s, sh := newTestState(t)
+	if got := s.StartRun(sh); got != StartRunOK {
+		t.Fatalf("first StartRun = %v, want StartRunOK", got)
+	}
+	if got := s.StartRun(sh); got != StartRunAlreadyRunning {
+		t.Fatalf("second StartRun = %v, want StartRunAlreadyRunning", got)
+	}
+	s.StopRun(sh)
+	if got := s.StartRun(sh); got != StartRunOK {
+		t.Fatalf("StartRun after StopRun = %v, want StartRunOK", got)
+	}
+	if _, err := s.BeginClose(); err != nil {
+		t.Fatalf("BeginClose: %v", err)
+	}
+	if got := s.StartRun(sh); got != StartRunClosed {
+		t.Fatalf("StartRun after BeginClose = %v, want StartRunClosed", got)
+	}
+}
+
+func TestNextWriteSealedVariants(t *testing.T) {
+	s, sh := newTestState(t)
+	// First write for unpersisted shard rotates without Full.
+	if _, err := s.Enqueue(sh, []byte("a"), 1024); err != nil {
+		t.Fatal(err)
+	}
+	rw, ok := s.NextWrite(1024).(RotateAndWriteGroup)
+	if !ok || rw.Full {
+		t.Fatalf("unpersisted shard NextWrite = %#v, want RotateAndWriteGroup{Full: false}", rw)
+	}
+	seq, recs := s.PrepareNewSegment()
+	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next write below segmentSize targets the current segment directly.
+	if _, err := s.Enqueue(sh, []byte("b"), 1024); err != nil {
+		t.Fatal(err)
+	}
+	ws, ok := s.NextWrite(1024).(WriteToSegment)
+	if !ok || ws.Seg.Seq != seq {
+		t.Fatalf("in-segment NextWrite = %#v, want WriteToSegment for seq %d", ws, seq)
+	}
+	if err := s.RecordCommitted(int64(len(ws.Group.Buf)), ws.Group.Entries); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next write when segment reached segmentSize rotates with Full=true.
+	if _, err := s.Enqueue(sh, []byte("c"), 1024); err != nil {
+		t.Fatal(err)
+	}
+	rf, ok := s.NextWrite(32).(RotateAndWriteGroup)
+	if !ok || !rf.Full {
+		t.Fatalf("full segment NextWrite = %#v, want RotateAndWriteGroup{Full: true}", rf)
 	}
 }

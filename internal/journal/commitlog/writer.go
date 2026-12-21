@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -55,32 +56,42 @@ func (w *segmentWriter) write() {
 			if err != nil {
 				return
 			}
-		case logstate.WriteGroup:
-			seg := step.Seg
-			if step.NeedRotate {
-				var err error
-				if seg, err = w.startSegment(); err != nil {
-					w.state.Fail(err)
-					return
-				}
-				if step.Full {
-					testport.Scene(sceneSegmentStarted)
-				}
+		case logstate.WriteToSegment:
+			if !w.commitGroup(step.Seg, step.Group) {
+				return
 			}
-			g := step.Group
-			sealFrame(g.Buf, g.Count)
-			frame := g.Buf
-			count := g.Count
-			if testport.Enabled && testport.Defect(defectDropsSecondShard) {
-				frame, count = dropSecondShard(frame)
-			}
-			if err := w.writeFrame(seg, frame, count); err != nil {
+		case logstate.RotateAndWriteGroup:
+			seg, err := w.startSegment()
+			if err != nil {
 				w.state.Fail(err)
 				return
 			}
-			w.state.RecordCommitted(seg.Seq, int64(len(frame)), g.Entries)
+			if step.Full {
+				testport.Scene(sceneSegmentStarted)
+			}
+			if !w.commitGroup(seg, step.Group) {
+				return
+			}
 		}
 	}
+}
+
+func (w *segmentWriter) commitGroup(seg logstate.SegmentMeta, g *logstate.Group) bool {
+	walformat.SealFrame(g.Buf, g.Count)
+	frame := g.Buf
+	count := g.Count
+	if testport.Enabled && testport.Defect(defectDropsSecondShard) {
+		frame, count = dropSecondShard(frame)
+	}
+	if err := w.writeFrame(seg, frame, count); err != nil {
+		w.state.Fail(err)
+		return false
+	}
+	if err := w.state.RecordCommitted(int64(len(frame)), g.Entries); err != nil {
+		w.state.Fail(err)
+		return false
+	}
+	return true
 }
 
 func (w *segmentWriter) writeFrame(seg logstate.SegmentMeta, frame []byte, count int) error {

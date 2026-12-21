@@ -102,7 +102,8 @@ func TestReclaimEligibleStopsBeforeRemoveOnReaderCloseError(t *testing.T) {
 		},
 	})
 	idx := segindex.New(hfs, st, []logstate.SegmentMeta{meta1, meta2})
-	if err := idx.ReadSegment(meta1, func(vfs.File) error { return nil }); err != nil {
+	var buf [1]byte
+	if _, err := idx.ReadAt(meta1, buf[:], 0); err != nil {
 		t.Fatal(err)
 	}
 	rem := New(hfs, "/wal", idx)

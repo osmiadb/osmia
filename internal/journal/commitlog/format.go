@@ -6,13 +6,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/version"
 )
 
@@ -38,17 +38,6 @@ const (
 // formatVersion is the format version that this build writes, and the only
 // one that it reads.
 var formatVersion = version.FormatVersion()
-
-var castagnoli = crc32.MakeTable(crc32.Castagnoli)
-
-// checksum returns the CRC32C of the parts, one after the other.
-func checksum(parts ...[]byte) uint32 {
-	var c uint32
-	for _, p := range parts {
-		c = crc32.Update(c, castagnoli, p)
-	}
-	return c
-}
 
 // segmentName returns the name of the segment with sequence number seq.
 func segmentName(seq uint64) string {
@@ -131,7 +120,7 @@ func encodeSegmentHeader(seq uint64, shards []shardRecord) []byte {
 		binary.LittleEndian.PutUint64(ext[off+8:], uint64(s.checkpointed))
 		off += 16
 	}
-	binary.LittleEndian.PutUint32(b[28:], checksum(b[:28], ext))
+	binary.LittleEndian.PutUint32(b[28:], walformat.Checksum(b[:28], ext))
 	return b
 }
 
@@ -160,7 +149,7 @@ func decodeSegmentHeader(data []byte, expectedSeq uint64) (int64, []shardRecord,
 		return 0, nil, fmt.Errorf("the header of the segment has an extension of %d bytes, and the segment ends before it", extSize)
 	}
 	size := segmentHeaderSize + extSize
-	if got := checksum(data[:28], data[segmentHeaderSize:size]); got != binary.LittleEndian.Uint32(data[28:]) {
+	if got := walformat.Checksum(data[:28], data[segmentHeaderSize:size]); got != binary.LittleEndian.Uint32(data[28:]) {
 		return 0, nil, errors.New("the checksum of the segment header does not match")
 	}
 	if v := binary.LittleEndian.Uint64(data[8:]); v != formatVersion {
@@ -241,10 +230,6 @@ func decodeSegmentHeader(data []byte, expectedSeq uint64) (int64, []shardRecord,
 // Each entry in the payload is encoded as:
 //
 //	[shard_num uint32][shard_lsn uint64][len uint32][bytes]
-const (
-	frameHeaderSize = 20
-	entryHeaderSize = 16
-)
 
 // frameHeader is the fixed part of the header of a frame.
 type frameHeader struct {
@@ -263,15 +248,15 @@ type frameEntry struct {
 
 // size returns the size of the whole frame.
 func (h frameHeader) size() int64 {
-	return frameHeaderSize + int64(h.ext) + int64(h.payload)
+	return walformat.FrameHeaderSize + int64(h.ext) + int64(h.payload)
 }
 
 // decodeFrameHeader decodes the fixed part of the header at the start of b.
 func decodeFrameHeader(b []byte) (frameHeader, error) {
-	if len(b) < frameHeaderSize {
-		return frameHeader{}, fmt.Errorf("%d bytes remain, fewer than the %d bytes of a frame header", len(b), frameHeaderSize)
+	if len(b) < walformat.FrameHeaderSize {
+		return frameHeader{}, fmt.Errorf("%d bytes remain, fewer than the %d bytes of a frame header", len(b), walformat.FrameHeaderSize)
 	}
-	if checksum(b[:16]) != binary.LittleEndian.Uint32(b[16:]) {
+	if walformat.Checksum(b[:16]) != binary.LittleEndian.Uint32(b[16:]) {
 		return frameHeader{}, errors.New("the checksum of the frame header does not match")
 	}
 	h := frameHeader{
@@ -304,9 +289,9 @@ func FrameFirstLSN(b []byte) (first logentry.LSN, count int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	off := frameHeaderSize + int(h.ext)
-	if len(b) < off+entryHeaderSize {
-		return 0, 0, fmt.Errorf("%d bytes remain, fewer than the %d bytes up to the first entry header", len(b), off+entryHeaderSize)
+	off := walformat.FrameHeaderSize + int(h.ext)
+	if len(b) < off+walformat.EntryHeaderSize {
+		return 0, 0, fmt.Errorf("%d bytes remain, fewer than the %d bytes up to the first entry header", len(b), off+walformat.EntryHeaderSize)
 	}
 	lsn := logentry.LSN(binary.LittleEndian.Uint64(b[off+4:]))
 	if lsn == 0 {
@@ -326,25 +311,25 @@ func decodeFrame(b []byte) (frameHeader, []frameEntry, error) {
 	if int64(len(b)) < size {
 		return frameHeader{}, nil, fmt.Errorf("the frame has %d bytes, and %d bytes remain", size, len(b))
 	}
-	body := b[frameHeaderSize:size]
-	if checksum(body) != h.dataCRC {
+	body := b[walformat.FrameHeaderSize:size]
+	if walformat.Checksum(body) != h.dataCRC {
 		return frameHeader{}, nil, errors.New("the checksum of the frame payload does not match")
 	}
 	payload := body[h.ext:]
-	// Bound pre-allocation by entryHeaderSize so a damaged count cannot
+	// Bound pre-allocation by EntryHeaderSize so a damaged count cannot
 	// allocate excessive memory.
-	if uint64(h.count) > uint64(len(payload))/entryHeaderSize {
-		return frameHeader{}, nil, fmt.Errorf("the frame has %d entries, and its payload of %d bytes holds at most %d", h.count, len(payload), len(payload)/entryHeaderSize)
+	if uint64(h.count) > uint64(len(payload))/walformat.EntryHeaderSize {
+		return frameHeader{}, nil, fmt.Errorf("the frame has %d entries, and its payload of %d bytes holds at most %d", h.count, len(payload), len(payload)/walformat.EntryHeaderSize)
 	}
 	entries := make([]frameEntry, 0, h.count)
 	for i := range h.count {
-		if len(payload) < entryHeaderSize {
+		if len(payload) < walformat.EntryHeaderSize {
 			return frameHeader{}, nil, fmt.Errorf("the payload ends in the header of entry %d of %d", i+1, h.count)
 		}
 		shardNum := binary.LittleEndian.Uint32(payload[0:])
 		lsn := logentry.LSN(binary.LittleEndian.Uint64(payload[4:]))
 		n := binary.LittleEndian.Uint32(payload[12:])
-		payload = payload[entryHeaderSize:]
+		payload = payload[walformat.EntryHeaderSize:]
 		if shardNum == 0 {
 			return frameHeader{}, nil, fmt.Errorf("entry %d of %d has shard number 0", i+1, h.count)
 		}
@@ -367,25 +352,6 @@ func decodeFrame(b []byte) (frameHeader, []frameEntry, error) {
 	return h, entries, nil
 }
 
-// appendEntry appends an entry for shardNum at lsn to the payload of a frame.
-func appendEntry(buf []byte, shardNum uint32, lsn logentry.LSN, data []byte) []byte {
-	buf = binary.LittleEndian.AppendUint32(buf, shardNum)
-	buf = binary.LittleEndian.AppendUint64(buf, uint64(lsn))
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(data)))
-	return append(buf, data...)
-}
-
-// sealFrame fills the header of the frame in buf. buf starts with
-// frameHeaderSize bytes for the header, and the payload follows them.
-func sealFrame(buf []byte, count int) {
-	payload := buf[frameHeaderSize:]
-	binary.LittleEndian.PutUint32(buf[0:], 0)
-	binary.LittleEndian.PutUint32(buf[4:], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(buf[8:], uint32(count))
-	binary.LittleEndian.PutUint32(buf[12:], checksum(payload))
-	binary.LittleEndian.PutUint32(buf[16:], checksum(buf[:16]))
-}
-
 // dropSecondShard rebuilds a sealed frame omitting every entry belonging to
 // the second distinct shard present in the frame. Used only when the
 // commitlog_drops_second_shard defect port is enabled.
@@ -406,16 +372,16 @@ func dropSecondShard(buf []byte) ([]byte, int) {
 	if second == 0 {
 		return buf, len(entries)
 	}
-	out := make([]byte, frameHeaderSize, len(buf))
+	out := make([]byte, walformat.FrameHeaderSize, len(buf))
 	kept := 0
 	for _, e := range entries {
 		if e.shardNum == second {
 			continue
 		}
-		out = appendEntry(out, e.shardNum, e.lsn, e.data)
+		out = walformat.AppendEntry(out, walformat.ShardNum(e.shardNum), e.lsn, e.data)
 		kept++
 	}
-	sealFrame(out, kept)
+	walformat.SealFrame(out, kept)
 	return out, kept
 }
 
@@ -435,7 +401,7 @@ const sectorSize = 512
 // as zeros.
 func tornTail(rest []byte, off int64) bool {
 	written := len(bytes.TrimRight(rest, "\x00"))
-	if written < frameHeaderSize {
+	if written < walformat.FrameHeaderSize {
 		return true
 	}
 	h, err := decodeFrameHeader(rest)
@@ -449,7 +415,7 @@ func tornTail(rest []byte, off int64) bool {
 	case size < int64(len(rest)):
 		return false
 	}
-	if checksum(rest[frameHeaderSize:size]) == h.dataCRC {
+	if walformat.Checksum(rest[walformat.FrameHeaderSize:size]) == h.dataCRC {
 		return false
 	}
 	return hasLostSector(rest, off)

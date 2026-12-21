@@ -14,15 +14,16 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/segindex"
 )
 
-// checkpointer owns the outermost CommitLog lock (mu), serializing checkpoint
-// advancement, rotation waits, and segment reclamation against Close teardown.
+// checkpointer owns the outermost CommitLog lock (checkpointer.mu), serializing
+// checkpoint advancement, rotation waits, and segment reclamation against Close
+// teardown.
 //
 // Invariants:
-//   - Lock ordering is strictly checkpointer.mu -> reclaim.Remover.mu ->
+//   - Lock ordering is strictly checkpointer.mu -> reclaim.Remover.sem ->
 //     segindex.Index.readMu -> logstate.State.mu.
 //   - Rotation waits run after state.AdvanceCheckpoint and before
 //     remover.ReclaimEligible, and reclaim.Remover exposes no lock primitives,
-//     so removeMu can never be held across a rotation wait.
+//     so Remover.sem can never be held across a rotation wait.
 //   - close is called strictly after writer.stage.Stop returns, so writer.file
 //     has no concurrent owner and no remover call can run concurrently.
 type checkpointer struct {

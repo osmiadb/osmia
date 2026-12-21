@@ -306,7 +306,7 @@ type seqScope struct {
 
 // seqAt is the sequence number of an event and the LSN of its entry.
 type seqAt struct {
-	seq uint64
+	seq ids.StreamSeq
 	lsn logentry.LSN
 }
 
@@ -1030,11 +1030,11 @@ func (sc *Checker) checkNewEvent(env Env, ce *committedEvent) {
 		sc.byID[ce.event.EventID] = ce
 	}
 	s := seqScope{stream: ce.stream, hasTenant: ce.event.HasTenant, tenant: ce.event.Tenant}
-	if last, ok := sc.lastSeq[s]; ok && uint64(ce.event.Seq) <= last.seq {
+	if last, ok := sc.lastSeq[s]; ok && ce.event.Seq <= last.seq {
 		env.Findings.AddViolation("EV-1", "the event %s of stream %d, %s, of the committed entry at LSN %d has the sequence number %d, and an event of the same Stream and tenant of the committed entry at LSN %d has %d", ce.tag(), ce.stream, checkcore.DescribeTenant(ce.event.HasTenant, ce.event.Tenant), ce.lsn, ce.event.Seq, last.lsn, last.seq)
 	}
-	if last, ok := sc.lastSeq[s]; !ok || uint64(ce.event.Seq) > last.seq {
-		sc.lastSeq[s] = seqAt{seq: uint64(ce.event.Seq), lsn: ce.lsn}
+	if last, ok := sc.lastSeq[s]; !ok || ce.event.Seq > last.seq {
+		sc.lastSeq[s] = seqAt{seq: ce.event.Seq, lsn: ce.lsn}
 	}
 	// NOW() of the statement of an EMIT is at or before its commit time.
 	if ahead := int64(ce.event.VisibleAt - ce.event.EmittedAt); ahead > workload.VisibleLimit.Microseconds() {

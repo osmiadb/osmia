@@ -181,7 +181,7 @@ func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 	}
 	occ.keyErr, occ.rangeErr = nil, nil
 
-	unrec := UnrecordedEstimateScan(tx)
+	unrec := UnrecordedEstimateScan(ov)
 	if _, _, err := unrec.get(nil, []byte("k")); err != nil {
 		t.Fatal(err)
 	}
@@ -197,18 +197,20 @@ func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 	if err := unrec.recordReadReverseBitmap(nil, 1, 1, keyspace.NoTenant(), nil); err != nil {
 		t.Fatal(err)
 	}
+	if rem := unrec.remainingReadRecord(); rem != math.MaxInt64 {
+		t.Fatalf("unrecordedOverlayScan.remainingReadRecord = %d, want MaxInt64", rem)
+	}
 	if ranged, err := unrec.written(nil, opt.None[[]byte](), nil); err != nil || !ranged {
 		t.Fatalf("unrecordedOverlayScan.written = (%t, %v), want (true, nil)", ranged, err)
 	}
 	if ov.lookups != 2 || ov.ranges != 2 || ov.written != 2 {
 		t.Fatalf("unexpected unrecorded overlay calls: %+v", *ov)
 	}
-	if occ.ranges != 3 || occ.keys != 3 || occ.reverse != 1 {
+	if occ.ranges != 3 || occ.keys != 3 || occ.reverse != 1 || occ.remaining != 1 {
 		t.Fatalf("UnrecordedEstimateScan recorded OCC calls: %+v", *occ)
 	}
 
-	evTx := TransactionalEventScan(ov, occ)
-	evUnrec := UnrecordedEstimateEventScan(evTx)
+	evUnrec := UnrecordedEstimateEventScan(ov)
 	if _, _, err := evUnrec.get(nil, []byte("k")); err != nil {
 		t.Fatal(err)
 	}
@@ -226,8 +228,5 @@ func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 	}
 	if occ.ranges != 3 || occ.keys != 3 {
 		t.Fatalf("UnrecordedEstimateEventScan recorded OCC calls: %+v", *occ)
-	}
-	if _, ok := UnrecordedEstimateScan(evTx).(EventScanSource); !ok {
-		t.Fatal("UnrecordedEstimateScan downgraded EventScanSource")
 	}
 }

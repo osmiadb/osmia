@@ -147,27 +147,11 @@ func TransactionalScan(overlay OverlayReader, occ OCCRecorder) ScanSource {
 	return transactionalScan{overlay: overlay, occ: occ}
 }
 
-// UnrecordedEstimateScan returns a ScanSource over the same state as src that
-// records no OCC reads while preserving uncommitted-write visibility for
-// transactional sources. An EventScanSource stays an EventScanSource. Use only
-// for cardinality estimation and non-committed probes.
-func UnrecordedEstimateScan(src ScanSource) ScanSource {
-	switch s := src.(type) {
-	case readOnlyScan:
-		return s
-	case transactionalScan:
-		return unrecordedOverlayScan{overlay: s.overlay}
-	case unrecordedOverlayScan:
-		return s
-	case readOnlyEventScan:
-		return s
-	case transactionalEventScan:
-		return unrecordedEventScan{overlay: s.overlay, ev: s.ev}
-	case unrecordedEventScan:
-		return s
-	default:
-		return nil
-	}
+// UnrecordedEstimateScan returns a ScanSource backed by a transactional overlay
+// reader that records no OCC reads while preserving uncommitted-write
+// visibility. Use only for cardinality estimation and non-committed probes.
+func UnrecordedEstimateScan(overlay OverlayReader) ScanSource {
+	return unrecordedOverlayScan{overlay: overlay}
 }
 
 type readOnlyScan struct{ snap SnapshotReader }
@@ -290,21 +274,12 @@ func TransactionalEventScan(overlay EventOverlayReader, occ OCCRecorder) EventSc
 	return transactionalEventScan{overlay: overlay, occ: occ, ev: overlay}
 }
 
-// UnrecordedEstimateEventScan returns an EventScanSource over the same state
-// as src that records no OCC reads while preserving uncommitted-write
-// visibility for transactional sources. Use only for cardinality estimation
+// UnrecordedEstimateEventScan returns an EventScanSource backed by a
+// transactional event overlay reader that records no OCC reads while
+// preserving uncommitted-write visibility. Use only for cardinality estimation
 // and non-committed probes.
-func UnrecordedEstimateEventScan(src EventScanSource) EventScanSource {
-	switch s := src.(type) {
-	case readOnlyEventScan:
-		return s
-	case transactionalEventScan:
-		return unrecordedEventScan{overlay: s.overlay, ev: s.ev}
-	case unrecordedEventScan:
-		return s
-	default:
-		return nil
-	}
+func UnrecordedEstimateEventScan(overlay EventOverlayReader) EventScanSource {
+	return unrecordedEventOverlayScan{overlay: overlay, ev: overlay}
 }
 
 type readOnlyEventScan struct {
@@ -333,15 +308,15 @@ func (s transactionalEventScan) streamEventAt(streamID logentry.StreamID, key []
 	return s.ev.StreamEventAt(streamID, key, pos)
 }
 
-type unrecordedEventScan struct {
+type unrecordedEventOverlayScan struct {
 	unrecordedOverlayScan
 	ev EventOverlayReader
 }
 
-func (unrecordedEventScan) eventScanSource() {}
-func (s unrecordedEventScan) streamEvent(key []byte, pos uint64) ([]byte, error) {
+func (unrecordedEventOverlayScan) eventScanSource() {}
+func (s unrecordedEventOverlayScan) streamEvent(key []byte, pos uint64) ([]byte, error) {
 	return s.ev.StreamEvent(key, pos)
 }
-func (s unrecordedEventScan) streamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
+func (s unrecordedEventOverlayScan) streamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
 	return s.ev.StreamEventAt(streamID, key, pos)
 }

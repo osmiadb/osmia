@@ -133,12 +133,12 @@ func (c txnContext) unrecorded() ReadContext { return unrecordedContext{tx: c.tx
 type unrecordedContext struct{ txnContext }
 
 func (c unrecordedContext) scanSource() access.ScanSource {
-	return access.UnrecordedEstimateScan(c.txnContext.scanSource())
+	return access.UnrecordedEstimateScan(c.tx)
 }
 func (c unrecordedContext) eventSource() access.EventScanSource {
-	return access.UnrecordedEstimateEventScan(c.txnContext.eventSource())
+	return access.UnrecordedEstimateEventScan(c.tx)
 }
 func (c unrecordedContext) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
-	return access.UnrecordedEstimateScan(c.txnContext.cursorScanSource(cur))
+	return access.UnrecordedEstimateScan(&cursorOverlay{OverlayReader: c.tx, c: cur})
 }
 func (c unrecordedContext) unrecorded() ReadContext { return c }

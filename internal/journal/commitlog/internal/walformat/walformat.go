@@ -50,6 +50,16 @@ func (h FrameHeader) Size() int64 {
 	return FrameHeaderSize + int64(h.Ext) + int64(h.Payload)
 }
 
+// ValidPayload reports whether frame contains the full frame body described by
+// h and its CRC32C matches h.DataCRC.
+func (h FrameHeader) ValidPayload(frame []byte) bool {
+	size := h.Size()
+	if int64(len(frame)) < size {
+		return false
+	}
+	return Checksum(frame[FrameHeaderSize:size]) == h.DataCRC
+}
+
 // FrameEntry is one decoded entry inside a group frame.
 type FrameEntry struct {
 	ShardNum ShardNum
@@ -108,6 +118,24 @@ func DecodeFrameHeader(b []byte) (FrameHeader, error) {
 	return h, nil
 }
 
+// FrameFirstLSN returns the shard LSN of the first entry and the number of
+// entries of the frame at the start of b.
+func FrameFirstLSN(b []byte) (first logentry.LSN, count int, err error) {
+	h, err := DecodeFrameHeader(b)
+	if err != nil {
+		return 0, 0, err
+	}
+	off := int64(FrameHeaderSize) + int64(h.Ext)
+	if int64(len(b)) < off+EntryHeaderSize {
+		return 0, 0, fmt.Errorf("%d bytes remain, fewer than the %d bytes up to the first entry header", len(b), off+EntryHeaderSize)
+	}
+	lsn := logentry.LSN(binary.LittleEndian.Uint64(b[off+4:]))
+	if lsn == 0 {
+		return 0, 0, errors.New("the first entry of the frame has LSN 0")
+	}
+	return lsn, int(h.Count), nil
+}
+
 // DecodeFrame decodes the frame at the start of b, checks both checksums, and
 // returns the header and the entries. The entries share the memory of b.
 func DecodeFrame(b []byte) (FrameHeader, []FrameEntry, error) {
@@ -119,11 +147,10 @@ func DecodeFrame(b []byte) (FrameHeader, []FrameEntry, error) {
 	if int64(len(b)) < size {
 		return FrameHeader{}, nil, fmt.Errorf("the frame has %d bytes, and %d bytes remain", size, len(b))
 	}
-	body := b[FrameHeaderSize:size]
-	if Checksum(body) != h.DataCRC {
+	if !h.ValidPayload(b) {
 		return FrameHeader{}, nil, errors.New("the checksum of the frame payload does not match")
 	}
-	payload := body[h.Ext:]
+	payload := b[FrameHeaderSize+int64(h.Ext) : size]
 	// Bound pre-allocation by EntryHeaderSize so a damaged count cannot
 	// allocate excessive memory.
 	if uint64(h.Count) > uint64(len(payload))/EntryHeaderSize {

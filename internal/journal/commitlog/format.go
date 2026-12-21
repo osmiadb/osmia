@@ -231,19 +231,7 @@ func FrameEntries(b []byte) (count int, err error) {
 // FrameFirstLSN returns the shard LSN of the first entry and the number of
 // entries of the frame at the start of b.
 func FrameFirstLSN(b []byte) (first logentry.LSN, count int, err error) {
-	h, err := walformat.DecodeFrameHeader(b)
-	if err != nil {
-		return 0, 0, err
-	}
-	off := walformat.FrameHeaderSize + int(h.Ext)
-	if len(b) < off+walformat.EntryHeaderSize {
-		return 0, 0, fmt.Errorf("%d bytes remain, fewer than the %d bytes up to the first entry header", len(b), off+walformat.EntryHeaderSize)
-	}
-	lsn := logentry.LSN(binary.LittleEndian.Uint64(b[off+4:]))
-	if lsn == 0 {
-		return 0, 0, errors.New("the first entry of the frame has LSN 0")
-	}
-	return lsn, int(h.Count), nil
+	return walformat.FrameFirstLSN(b)
 }
 
 // dropSecondShard rebuilds a sealed frame omitting every entry belonging to
@@ -309,7 +297,7 @@ func tornTail(rest []byte, off int64) bool {
 	case size < int64(len(rest)):
 		return false
 	}
-	if walformat.Checksum(rest[walformat.FrameHeaderSize:size]) == h.DataCRC {
+	if h.ValidPayload(rest) {
 		return false
 	}
 	return hasLostSector(rest, off)

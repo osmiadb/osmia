@@ -186,7 +186,8 @@ func (tx *Tx) Gaps() map[Counter]NumberGap {
 }
 
 // Wrong returns what the numbers of TxOptions.Number break: a number of a
-// row after the numbers that rows took and then left unused.
+// row after the numbers that rows took and then left unused, or a number at
+// or below a raised counter floor.
 func (tx *Tx) Wrong() []string { return slices.Clone(tx.wrong) }
 
 // Def returns the definition of the table id at the state of tx.
@@ -702,15 +703,15 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 // insertRow is a row that an INSERT writes: the text of its key, its
 // values, the error that ends its write, or nil, the reasons of the errors
 // that its evaluation can end with, the column of a NOT_NULL_VIOLATION that
-// the row breaks, or "", and numbered says that the row took a number of an
-// AUTO_INCREMENT column before it failed.
+// the row breaks, or "", and numbered reports, indexed by column position,
+// which AUTO_INCREMENT columns took a generated number before the row ended.
 type insertRow struct {
 	key      string
 	row      []Value
 	err      error
 	fails    Failures
 	column   string
-	numbered bool
+	numbered []bool
 }
 
 // tupleValue gives the outcome of a value of an input row in a column of a
@@ -750,8 +751,8 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 			continue
 		}
 		tx.put(rowRef{table: t.ID, key: r.key}, write{def: t, row: r.row})
-		if !r.numbered {
-			for _, pos := range w.rules.auto {
+		for _, pos := range w.rules.auto {
+			if !r.numbered[pos] {
 				raiseFloor(stmtFloors, t, pos, r.row)
 			}
 		}
@@ -829,11 +830,14 @@ func (tx *Tx) insertTuples(qr *queryRun, s *syntax.Insert) ([][]tupleValue, erro
 // expression. Then the CHECK constraints run on the row. The row takes the
 // numbers of its AUTO_INCREMENT columns after its values, its tenant, and
 // its defaults, and before its checks: a row whose value fails takes no
-// number.
+// number. stmtFloors holds the intra-statement counter floors already raised
+// by earlier rows so generated numbers enforce both committed and
+// intra-statement floors.
 func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors map[Counter]uint64) insertRow {
 	t, rules := w.def, w.rules
 	r, err := insertRow{}, error(nil)
 	r.row = make([]Value, len(t.Columns))
+	r.numbered = make([]bool, len(t.Columns))
 	given := make([]bool, len(t.Columns))
 	for i := range r.row {
 		r.row[i] = history.NullValue()
@@ -892,7 +896,9 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors 
 	for _, pos := range rules.auto {
 		if err == nil && failed == 0 && !given[pos] {
 			r.row[pos], err = tx.nextNumber(t, pos, r.row, stmtFloors)
-			r.numbered = err == nil
+			if err == nil {
+				r.numbered[pos] = true
+			}
 		}
 	}
 	for i, c := range t.Columns {
@@ -1251,8 +1257,11 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 	touched := map[string]bool{}
 	gaps := map[Counter]*NumberGap{}
 	stmtFloors := map[Counter]uint64{}
-	numbers := func(row []Value, wrote bool) {
+	numbers := func(row []Value, numbered []bool, wrote bool) {
 		for _, pos := range w.rules.auto {
+			if !numbered[pos] {
+				continue
+			}
 			c := counterOf(t, pos, row)
 			g := gaps[c]
 			if g == nil {
@@ -1269,9 +1278,6 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 				if z < a+uint64(g.Gaps)+1 {
 					tx.wrong = append(tx.wrong, fmt.Sprintf("gives the number %d to a row of %s after the number %d, and %d rows between them took numbers that no row has", z, what, a, g.Gaps))
 				}
-			}
-			if floor := max(tx.floors[c], stmtFloors[c]); tx.opts.Number != nil && z <= floor {
-				tx.wrong = append(tx.wrong, fmt.Sprintf("gives the number %d to a row of %s at or below the raised counter floor %d", z, what, floor))
 			}
 			g.Last, g.HasLast, g.Gaps = row[pos], true, 0
 		}
@@ -1294,13 +1300,12 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 		r := tx.rowOfTuple(qr.b, w, in.values, stmtFloors)
 		// unused notes the numbers that the row took, which no row has.
 		unused := func() {
-			if !r.numbered {
-				return
-			}
-			numbers(r.row, false)
+			numbers(r.row, r.numbered, false)
 			if tx.opts.Unused != nil {
 				for _, pos := range w.rules.auto {
-					tx.opts.Unused(t, pos, r.row)
+					if r.numbered[pos] {
+						tx.opts.Unused(t, pos, r.row)
+					}
 				}
 			}
 		}
@@ -1405,10 +1410,9 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			changed++
 		}
 		if ch.old == nil {
-			if r.numbered {
-				numbers(ch.new, true)
-			} else {
-				for _, pos := range w.rules.auto {
+			numbers(ch.new, r.numbered, true)
+			for _, pos := range w.rules.auto {
+				if !r.numbered[pos] {
 					raiseFloor(stmtFloors, t, pos, ch.new)
 				}
 			}

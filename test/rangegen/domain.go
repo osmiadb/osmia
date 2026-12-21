@@ -167,7 +167,8 @@ func Compare(a, b Value) int {
 
 // CompareNullable orders two values of the same Kind with NULL ordered
 // according to nullsFirst and non-nulls ordered ascending (or descending when
-// desc is true), delegating to sqlmodel.SortOrder.
+// desc is true), delegating to sqlmodel.SortOrder. Non-null values must have
+// a generated scalar Kind (INT64, STRING, or DECIMAL).
 func CompareNullable(a, b Value, desc, nullsFirst bool) int {
 	return mustOrder(sqlmodel.SortOrder(a.toHistory(), b.toHistory(), desc, nullsFirst))
 }

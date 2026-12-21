@@ -225,7 +225,8 @@ func ExtractUnique(u UniqueDef, row []Value) []Value {
 
 // CompareTuple compares two value tuples lexicographically (non-null PKs or
 // nullable UNIQUE tuples with NULLs first), delegating to
-// sqlmodel.CompareTuples.
+// sqlmodel.CompareTuples. Non-null elements must have a generated scalar Kind
+// (INT64, STRING, or DECIMAL).
 func CompareTuple(a, b []Value) int {
 	return mustOrder(sqlmodel.CompareTuples(rowToHistory(a), rowToHistory(b), false, true))
 }

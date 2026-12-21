@@ -2,6 +2,7 @@ package sqlmodel
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
@@ -235,6 +236,9 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 			}
 			return x.then(stringToInt64(*x.v.String)), nil
 		}
+		if e.Type.Kind == syntax.TypeNamed || e.Type.Kind == syntax.TypeNullable && e.Type.Elem.Kind == syntax.TypeNamed {
+			return ev.castNominal(e)
+		}
 		if _, ok := e.X.(*syntax.Param); ok {
 			return ev.eval(e.X, want)
 		}
@@ -248,9 +252,6 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 				return outcome{}, err
 			}
 			return withType(o, to), nil
-		}
-		if e.Type.Kind == syntax.TypeNamed || e.Type.Kind == syntax.TypeNullable && e.Type.Elem.Kind == syntax.TypeNamed {
-			return ev.castNominal(e)
 		}
 		return outcome{}, NotRunForm("the expression %T", e)
 	case *syntax.Param:
@@ -322,8 +323,9 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 }
 
 // castNominal evaluates CAST(<expr> AS [Nullable(]<nominal>[)]): permits
-// NULL, the same nominal type, or its base scalar type, and validates tenant
-// ID syntax for STRING-backed tenant types.
+// NULL, the same nominal type, or its base scalar type, validates DECIMAL
+// precision and scale through the base type, and validates tenant ID syntax
+// for STRING-backed tenant types.
 func (ev *evaluator) castNominal(e *syntax.Cast) (outcome, error) {
 	to, err := TypeOfWith(e.Type, ev.b.cat.Type)
 	if err != nil {
@@ -338,7 +340,7 @@ func (ev *evaluator) castNominal(e *syntax.Cast) (outcome, error) {
 			if !x.t.NonNull().Equal(to.NonNull()) {
 				return outcome{}, NotRunForm("a CAST to the nominal type %s of a %s", to, x.t)
 			}
-		} else if !alikeTypes(x.t.ValueType(), to.ValueType()) {
+		} else if (x.t.ValueType().Kind() != types.Decimal || to.ValueType().Kind() != types.Decimal) && !alikeTypes(x.t.ValueType(), to.ValueType()) {
 			return outcome{}, NotRunForm("a CAST to the nominal type %s of a %s", to, x.t)
 		}
 	}
@@ -346,9 +348,21 @@ func (ev *evaluator) castNominal(e *syntax.Cast) (outcome, error) {
 		to = orNull(to)
 	}
 	nt := to.NonNull().NominalTarget()
-	if x.ok && !x.v.IsNull() && nt.IsTenant && x.v.String != nil {
-		if _, err := tenant.ParseOfKind(ids.TenantTypeID(nt.ID), to.ValueType().Kind(), *x.v.String, "the tenant ID"); err != nil {
-			return fail(to, x.fails|FailInvalid), nil
+	if x.ok && !x.v.IsNull() {
+		if to.ValueType().Kind() == types.Decimal {
+			sv, serr := StoreValue(x.v, to.ValueType())
+			if se, ok := errors.AsType[*storeError](serr); ok {
+				return fail(to, x.fails|se.fail), nil
+			}
+			if serr != nil {
+				return outcome{}, serr
+			}
+			x.v = sv
+		}
+		if nt.IsTenant && x.v.String != nil {
+			if _, err := tenant.ParseOfKind(ids.TenantTypeID(nt.ID), to.ValueType().Kind(), *x.v.String, "the tenant ID"); err != nil {
+				return fail(to, x.fails|FailInvalid), nil
+			}
 		}
 	}
 	return withType(x, to), nil
@@ -667,12 +681,16 @@ func (ev *evaluator) unary(e *syntax.Unary, want types.Type) (outcome, error) {
 	return negate(x)
 }
 
+// needsTypeContext reports whether e takes its type from the surrounding
+// operand or expression context.
+func needsTypeContext(e syntax.Expr) bool { return isLiteral(e) || isEmptyMapLit(e) }
+
 // operands returns the outcomes of the two operands l and r of an operator.
-// A literal takes the type of the other operand, which comes first, and two
-// literals keep the types of their forms. rightWant returns what the right
-// operand expects from the type of the left one.
+// A literal or empty MAP[] takes the type of the other operand, which comes
+// first, and two such operands keep the types of their forms. rightWant
+// returns what the right operand expects from the type of the left one.
 func (ev *evaluator) operands(l, r syntax.Expr, rightWant func(types.Type) types.Type) (lo, ro outcome, err error) {
-	if isLiteral(l) && !isLiteral(r) {
+	if needsTypeContext(l) && !needsTypeContext(r) {
 		if ro, err = ev.eval(r, types.Type{}); err != nil {
 			return outcome{}, outcome{}, err
 		}
@@ -683,7 +701,7 @@ func (ev *evaluator) operands(l, r syntax.Expr, rightWant func(types.Type) types
 		return outcome{}, outcome{}, err
 	}
 	want := types.Type{}
-	if !isLiteral(l) {
+	if !needsTypeContext(l) {
 		want = rightWant(lo.t)
 	}
 	ro, err = ev.eval(r, want)
@@ -708,7 +726,7 @@ func (ev *evaluator) binary(e *syntax.Binary) (outcome, error) {
 		}
 		return l.then(r.then(give(history.BoolValue(SameValue(l.v, r.v) == (e.Op == syntax.OpNotDistinct)), boolType))), nil
 	}
-	if (e.Op == syntax.OpEq || e.Op == syntax.OpNe) && (l.t.Kind() == types.Array || r.t.Kind() == types.Array) {
+	if (e.Op == syntax.OpEq || e.Op == syntax.OpNe) && (l.t.Kind() == types.Array || r.t.Kind() == types.Array || l.t.Kind() == types.Map || r.t.Kind() == types.Map) {
 		return strict(boolType, history.NullValue(), []outcome{l, r}, func(vs []Value) outcome {
 			switch eqTruth(vs[0], vs[1]) {
 			case TruthUnknown:
@@ -770,7 +788,7 @@ func comparable(op syntax.BinaryOp, a, b types.Type) error {
 	}
 	k := max(a.Kind(), b.Kind())
 	if op != syntax.OpDistinct && op != syntax.OpNotDistinct && k != 0 && !k.Ordered() {
-		if (op == syntax.OpEq || op == syntax.OpNe) && k == types.Array {
+		if (op == syntax.OpEq || op == syntax.OpNe) && (k == types.Array || k == types.Map) {
 			return nil
 		}
 		return NotRunForm("the comparison %d of %s", op, k)
@@ -980,7 +998,7 @@ func (ev *evaluator) concat(terms []syntax.Expr) (outcome, error) {
 func (ev *evaluator) alike(es []syntax.Expr, want types.Type) ([]outcome, types.Type, error) {
 	t := want
 	for _, e := range es {
-		if isLiteral(e) || isEmptyMapLit(e) {
+		if needsTypeContext(e) {
 			continue
 		}
 		et, err := ev.typeOf(e, types.Type{})

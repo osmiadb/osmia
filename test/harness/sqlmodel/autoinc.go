@@ -1,6 +1,7 @@
 package sqlmodel
 
 import (
+	"fmt"
 	"math"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -90,7 +91,9 @@ func mergeFloors(dst, src map[Counter]uint64) {
 
 // nextNumber returns the number that the AUTO_INCREMENT column at pos of t
 // takes for the new row row, enforcing the highest committed or
-// intra-statement floor recorded in tx.floors and stmtFloors.
+// intra-statement floor recorded in tx.floors and stmtFloors. It records a
+// violation in tx.wrong when TxOptions.Number returns a value at or below that
+// floor.
 func (tx *Tx) nextNumber(t *catalog.Table, pos int, row []Value, stmtFloors map[Counter]uint64) (Value, error) {
 	col := t.Columns[pos]
 	c := counterOf(t, pos, row)
@@ -102,6 +105,11 @@ func (tx *Tx) nextNumber(t *catalog.Table, pos int, row []Value, stmtFloors map[
 	if tx.opts.Number != nil {
 		v, ok, err := tx.opts.Number(t, pos, row)
 		if err != nil || ok {
+			if err == nil {
+				if n, valid := CounterUint64(v); valid && n <= floor {
+					tx.wrong = append(tx.wrong, fmt.Sprintf("gives the number %d to column %s of table %d at or below the raised counter floor %d", n, col.Name, t.ID, floor))
+				}
+			}
 			return v, err
 		}
 	}

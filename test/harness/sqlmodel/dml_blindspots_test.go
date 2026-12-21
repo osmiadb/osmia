@@ -335,11 +335,6 @@ func TestOrderByExpressionOutsideSelectList(t *testing.T) {
 	if !reflect.DeepEqual(res.Rows, want) {
 		t.Fatalf("rows = %v, want %v", res.Rows, want)
 	}
-	// Bound.Order reports an error that is NOT errNotRun when ORDER BY refers
-	// to an expression outside the result columns.
-	if _, err := b.Order(); err == nil || sqlmodel.NotRun(err) {
-		t.Fatalf("b.Order() = %v, want non-NotRun error", err)
-	}
 }
 
 func TestEmptyMapLiteralInTypedContexts(t *testing.T) {
@@ -397,6 +392,24 @@ func TestEmptyMapLiteralInTypedContexts(t *testing.T) {
 	if up.MatchedCount != opt.Some[uint64](1) || up.ChangedCount != opt.Some[uint64](0) {
 		t.Fatalf("no-op DO UPDATE empty MAP[] counts = (m=%v c=%v), want (Some(1) Some(0))", up.MatchedCount, up.ChangedCount)
 	}
+
+	// Empty MAP[] compares symmetrically on both sides of IS [NOT] DISTINCT FROM, =, and <>.
+	if _, err := exec(t, tx, st, "UPDATE docs SET m = MAP['x' => 7] WHERE k = 2"); err != nil {
+		t.Fatalf("restore row 2 non-empty map: %v", err)
+	}
+	cmpRes, err := exec(t, tx, st,
+		"SELECT k, MAP[] IS DISTINCT FROM m AS ld, m IS DISTINCT FROM MAP[] AS rd, MAP[] IS NOT DISTINCT FROM m AS ln, m IS NOT DISTINCT FROM MAP[] AS rn, MAP[] = m AS le, m = MAP[] AS re, MAP[] <> m AS lne, m <> MAP[] AS rne FROM docs ORDER BY k")
+	if err != nil {
+		t.Fatalf("symmetric empty MAP[] comparisons: %v", err)
+	}
+	// Row 1 (k=1) has m = MAP[]; Row 2 (k=2) has m = MAP['x' => 7].
+	wantCmp := [][]sqlmodel.Value{
+		{i64(1), history.BoolValue(false), history.BoolValue(false), history.BoolValue(true), history.BoolValue(true), history.BoolValue(true), history.BoolValue(true), history.BoolValue(false), history.BoolValue(false)},
+		{i64(2), history.BoolValue(true), history.BoolValue(true), history.BoolValue(false), history.BoolValue(false), history.BoolValue(false), history.BoolValue(false), history.BoolValue(true), history.BoolValue(true)},
+	}
+	if !reflect.DeepEqual(cmpRes.Rows, wantCmp) {
+		t.Fatalf("symmetric empty MAP[] comparisons = %v, want %v", cmpRes.Rows, wantCmp)
+	}
 }
 
 func TestTypeOfPropagatesErrNotRun(t *testing.T) {
@@ -430,6 +443,8 @@ func TestCastNominalType(t *testing.T) {
 	cat := sqlmodel.NewCatalog()
 	cat.PutType(sqlmodel.TenantTypeName, &catalog.NominalType{ID: ids.ObjectID(sqlmodel.TenantType), Base: types.Of(types.String), IsTenant: true})
 	cat.PutType("other_s", &catalog.NominalType{ID: ids.ObjectID(sqlmodel.TenantType + 1), Base: types.Of(types.String)})
+	dec41 := must(types.DecimalOf(4, 1))
+	cat.PutType("nom_dec_4_1", &catalog.NominalType{ID: ids.ObjectID(sqlmodel.TenantType + 2), Base: dec41})
 	tbl := catalog.NewTable(403)
 	k := must(tbl.AddColumn("k", types.Of(types.Int64)))
 	must(tbl.AddColumn("s", types.Of(types.String)))
@@ -457,12 +472,198 @@ func TestCastNominalType(t *testing.T) {
 	if _, err := exec(t, tx, st, "SELECT CAST(s AS h_tenant) AS g FROM nc WHERE k = 2"); failsOf(err)&sqlmodel.FailInvalid == 0 {
 		t.Fatalf("invalid tenant ID CAST = %v, want INVALID_VALUE", err)
 	}
+	// Parameter CAST to nominal tenant type must produce nominal type and validate tenant ID.
+	pRes, err := exec(t, tx, st, "SELECT CAST($p1 AS h_tenant) AS g FROM nc WHERE k = 1", history.StringValue("ok-param"))
+	if err != nil {
+		t.Fatalf("valid param CAST to h_tenant: %v", err)
+	}
+	if pRes.Columns[0].Type.Kind() != types.Nominal || *pRes.Rows[0][0].String != "ok-param" {
+		t.Fatalf("param CAST got col=%s rows=%v, want nominal h_tenant 'ok-param'", pRes.Columns[0].Type, pRes.Rows)
+	}
+	if _, err := exec(t, tx, st, "SELECT CAST($p1 AS h_tenant) AS g FROM nc WHERE k = 1", history.StringValue("BAD PARAM!")); failsOf(err)&sqlmodel.FailInvalid == 0 {
+		t.Fatalf("invalid param tenant ID CAST = %v, want INVALID_VALUE", err)
+	}
+	// DECIMAL-backed nominal CAST must enforce base precision and scale.
+	dRes, err := exec(t, tx, st, "SELECT CAST(123.4 AS nom_dec_4_1) AS d FROM nc WHERE k = 1")
+	if err != nil {
+		t.Fatalf("valid CAST to nom_dec_4_1: %v", err)
+	}
+	if dRes.Columns[0].Type.Kind() != types.Nominal || *dRes.Rows[0][0].Decimal != "123.4" {
+		t.Fatalf("got col=%s rows=%v, want nominal nom_dec_4_1 123.4", dRes.Columns[0].Type, dRes.Rows)
+	}
+	if _, err := exec(t, tx, st, "SELECT CAST(12345.6 AS nom_dec_4_1) AS d FROM nc WHERE k = 1"); failsOf(err)&sqlmodel.FailRange == 0 {
+		t.Fatalf("overflow precision CAST to nom_dec_4_1 = %v, want VALUE_OUT_OF_RANGE", err)
+	}
+	if _, err := exec(t, tx, st, "SELECT CAST(12.34 AS nom_dec_4_1) AS d FROM nc WHERE k = 1"); failsOf(err)&sqlmodel.FailRange == 0 {
+		t.Fatalf("overflow scale CAST to nom_dec_4_1 = %v, want VALUE_OUT_OF_RANGE", err)
+	}
 	if _, err := sqlmodel.Bind(cat, parse(t, "SELECT CAST(CAST(s AS other_s) AS h_tenant) FROM nc"), nil); !sqlmodel.NotRun(err) {
 		t.Fatalf("mismatched nominal CAST = %v, want NotRunForm", err)
 	}
 	if _, err := sqlmodel.Bind(cat, parse(t, "SELECT CAST(k AS h_tenant) FROM nc"), nil); !sqlmodel.NotRun(err) {
 		t.Fatalf("mismatched base nominal CAST = %v, want NotRunForm", err)
 	}
+}
+
+func twoAutoState(t *testing.T) *sqlmodel.State {
+	t.Helper()
+	const idTwo catalog.ObjectID = 404
+	tbl := catalog.NewTable(idTwo)
+	k := must(tbl.AddColumn("k", types.Of(types.String)))
+	must(tbl.AddColumn("a", types.Of(types.Int64)))
+	tbl.Columns[1].AutoIncrement = true
+	must(tbl.AddColumn("b", types.Of(types.Int64)))
+	tbl.Columns[2].AutoIncrement = true
+	if err := tbl.SetPrimaryKey("two_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	c := sqlmodel.NewCatalog()
+	if err := c.PutTable("two", tbl); err != nil {
+		t.Fatal(err)
+	}
+	return sqlmodel.NewState(c)
+}
+
+func TestMultiAutoIncrementFloorsAndGapCounting(t *testing.T) {
+	i64 := history.Int64Value
+
+	t.Run("explicit column B raises floor even when column A is numbered", func(t *testing.T) {
+		st := twoAutoState(t)
+		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+		if _, err := exec(t, tx, st, "INSERT INTO two (k, b) VALUES ('x', $p1)", i64(math.MaxInt64)); err != nil {
+			t.Fatalf("insert explicit MaxInt64 on b: %v", err)
+		}
+		if _, err := exec(t, tx, st, "INSERT INTO two (k, a) VALUES ('y', 5)"); failsOf(err)&sqlmodel.FailRange == 0 {
+			t.Fatalf("insert omitting b after b=MaxInt64 = %v, want VALUE_OUT_OF_RANGE", err)
+		}
+	})
+
+	t.Run("FailRange on column B keeps column A taken number in gap count", func(t *testing.T) {
+		st := twoAutoState(t)
+		seqA, seqB := int64(10), int64(10)
+		var unusedCols []int
+		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+			Number: func(_ *catalog.Table, pos int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
+				if pos == 1 {
+					seqA++
+					return i64(seqA), true, nil
+				}
+				seqB++
+				return i64(seqB), true, nil
+			},
+			Unused: func(_ *catalog.Table, pos int, _ []sqlmodel.Value) {
+				unusedCols = append(unusedCols, pos)
+			},
+		})
+		if _, err := exec(t, tx, st, "INSERT INTO two (k, a, b) VALUES ('u', 1, 1)"); err != nil {
+			t.Fatalf("seed u: %v", err)
+		}
+		// Single statement: row 0 writes 'first' (a=11, HasLast=true), row 1 conflicts on 'u'
+		// (takes a=12 unused -> Gaps=1, takes b=12 unused, updates b=MaxInt64 -> raises stmtFloors[b]),
+		// row 2 omits both (takes a=13 unused -> Gaps=2, hits FailRange on b without numbering b).
+		sRes, err := exec(t, tx, st,
+			"INSERT INTO two (k) VALUES ('first'), ('u'), ('y') ON CONFLICT (k) DO UPDATE SET b = $p1 ON ROW ERROR SKIP", i64(math.MaxInt64))
+		if err != nil {
+			t.Fatalf("single-stmt multi-auto skip: %v", err)
+		}
+		if sRes.Outcomes.Failed[2] != sqlmodel.FailRange {
+			t.Fatalf("row 2 outcome = %+v, want FailRange", sRes.Outcomes.Failed)
+		}
+		// Row 1 ('u') took unused numbers on both columns a and b before conflicting;
+		// row 2 ('y') took an unused number only on column a before hitting FailRange on b.
+		if !slices.Equal(unusedCols, []int{1, 2, 1}) {
+			t.Fatalf("unused cols = %v, want [1 2 1]", unusedCols)
+		}
+		var gapA, gapB sqlmodel.NumberGap
+		for c, g := range tx.Gaps() {
+			if c.Column == 2 {
+				gapA = g
+			}
+			if c.Column == 3 {
+				gapB = g
+			}
+		}
+		if !gapA.HasLast || *gapA.Last.Int64 != 11 || gapA.Gaps != 2 || gapB.Gaps != 1 {
+			t.Fatalf("gaps = (a:%+v b:%+v), want (a.HasLast=true a.Last=11 a.Gaps=2 b.Gaps=1)", gapA, gapB)
+		}
+		if len(tx.Wrong()) != 0 {
+			t.Fatalf("unexpected wrong: %v", tx.Wrong())
+		}
+	})
+}
+
+func TestNumberBelowRaisedFloorFlagsWrong(t *testing.T) {
+	i64 := history.Int64Value
+
+	t.Run("cross-statement plain INSERT equal to tx floor", func(t *testing.T) {
+		st := twoAutoState(t)
+		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+			Number: func(_ *catalog.Table, pos int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
+				if pos == 1 {
+					return i64(10), true, nil
+				}
+				return i64(1), true, nil
+			},
+		})
+		if _, err := exec(t, tx, st, "INSERT INTO two (k, a, b) VALUES ('a', 10, 1)"); err != nil {
+			t.Fatalf("explicit insert raising floor to 10: %v", err)
+		}
+		if _, err := exec(t, tx, st, "INSERT INTO two (k, b) VALUES ('b', 2)"); err != nil {
+			t.Fatalf("auto insert: %v", err)
+		}
+		if len(tx.Wrong()) == 0 {
+			t.Fatal("expected tx.Wrong to flag cross-statement number 10 equal to raised floor 10")
+		}
+	})
+
+	t.Run("intra-statement DO UPDATE below stmt floor", func(t *testing.T) {
+		st := autoSeqState(t, types.Of(types.Int64))
+		if err := st.Put(idAutoSeq, []sqlmodel.Value{history.StringValue("u1"), i64(1), i64(1)}); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+			Number: func(_ *catalog.Table, _ int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
+				calls++
+				if calls == 1 {
+					return i64(2), true, nil
+				}
+				return i64(9), true, nil
+			},
+		})
+		if _, err := exec(t, tx, st, "INSERT INTO seqs (k) VALUES ('u1'), ('i1') ON CONFLICT (k) DO UPDATE SET n = 10"); err != nil {
+			t.Fatalf("do update + auto insert: %v", err)
+		}
+		if len(tx.Wrong()) == 0 {
+			t.Fatal("expected tx.Wrong to flag intra-statement number 9 below raised stmtFloor 10")
+		}
+	})
+
+	t.Run("intra-statement DO UPDATE equal to stmt floor", func(t *testing.T) {
+		st := twoAutoState(t)
+		if err := st.Put(404, []sqlmodel.Value{history.StringValue("u1"), i64(1), i64(1)}); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+			Number: func(_ *catalog.Table, pos int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
+				if pos == 1 {
+					calls++
+					if calls == 1 {
+						return i64(2), true, nil
+					}
+					return i64(10), true, nil
+				}
+				return i64(1), true, nil
+			},
+		})
+		if _, err := exec(t, tx, st, "INSERT INTO two (k) VALUES ('u1'), ('i1') ON CONFLICT (k) DO UPDATE SET a = 10"); err != nil {
+			t.Fatalf("do update + auto insert: %v", err)
+		}
+		if len(tx.Wrong()) == 0 {
+			t.Fatal("expected tx.Wrong to flag intra-statement number 10 equal to raised stmtFloor 10")
+		}
+	})
 }
 
 func TestSharedComparatorsNaNNegZeroCollationAndTuples(t *testing.T) {
@@ -496,6 +697,17 @@ func TestSharedComparatorsNaNNegZeroCollationAndTuples(t *testing.T) {
 	}
 	if c, err := sqlmodel.SortOrder(null, posZero, true, false); err != nil || c <= 0 {
 		t.Fatalf("NULLS LAST desc = %d, %v, want > 0", c, err)
+	}
+
+	// String collation uses UTF-8 byte order (uppercase before lowercase, prefix before NUL-extended).
+	if c, err := sqlmodel.SortOrder(history.StringValue("B"), history.StringValue("a"), false, false); err != nil || c >= 0 {
+		t.Fatalf("SortOrder(\"B\", \"a\") = %d, %v, want < 0", c, err)
+	}
+	if c, err := sqlmodel.SortOrder(history.StringValue("b"), history.StringValue("b\x00"), false, false); err != nil || c >= 0 {
+		t.Fatalf("SortOrder(\"b\", \"b\\x00\") = %d, %v, want < 0", c, err)
+	}
+	if c, err := sqlmodel.SortOrder(history.StringValue("b"), history.StringValue("b\x00"), true, false); err != nil || c <= 0 {
+		t.Fatalf("SortOrder(\"b\", \"b\\x00\", desc) = %d, %v, want > 0", c, err)
 	}
 
 	// CompareTuples orders lexicographically with NULL placement and length tiebreak.

@@ -171,36 +171,6 @@ func (b *Bound) Columns() []catalog.Column { return slices.Clone(b.columns) }
 // writes.
 func (b *Bound) Tables() []catalog.ObjectID { return slices.Clone(b.tables) }
 
-// Order returns the positions of the columns of ORDER BY of a query in its
-// result, with their directions, or an error when an item names no single
-// column of the result.
-func (b *Bound) Order() ([]SortKey, error) {
-	q, ok := b.stmt.(*syntax.Query)
-	if !ok {
-		return nil, nil
-	}
-	qb := b.queries[q]
-	if qb.orderErr != nil {
-		return nil, qb.orderErr
-	}
-	out := make([]SortKey, len(qb.order))
-	for i, k := range qb.order {
-		if k.pos >= len(qb.cols) {
-			return nil, fmt.Errorf("ORDER BY item %d is an expression that is not a column of the result", i)
-		}
-		out[i] = SortKey{Pos: k.pos, Desc: k.desc, NullsFirst: k.nullsFirst}
-	}
-	return out, nil
-}
-
-// SortKey is an item of ORDER BY of a query: the position of its column in
-// the result, whether it sorts in the descending order, and whether NULL
-// comes first.
-type SortKey struct {
-	Pos              int
-	Desc, NullsFirst bool
-}
-
 // Whole returns the table of a query SELECT * FROM <table> that returns
 // every row of the table as it is, and false for another statement.
 func (b *Bound) Whole() (catalog.ObjectID, bool) {

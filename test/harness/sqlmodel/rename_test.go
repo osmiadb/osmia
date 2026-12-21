@@ -381,20 +381,6 @@ func TestBindFailsForAMissingColumnOfOrderBy(t *testing.T) {
 	}
 }
 
-func TestOrderGivesThePositionsOfTheColumnsOfTheResult(t *testing.T) {
-	snap := snapshot(t)
-	b := must(sqlmodel.Bind(snap, parse(t, "SELECT v, k AS x FROM t ORDER BY x DESC, v"), nil))
-	got, err := b.Order()
-	want := []sqlmodel.SortKey{{Pos: 1, Desc: true, NullsFirst: true}, {Pos: 0}}
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Errorf("Order = %v, %v, want %v", got, err, want)
-	}
-	hidden := must(sqlmodel.Bind(snap, parse(t, "SELECT v FROM t ORDER BY k"), nil))
-	if got, err := hidden.Order(); err == nil {
-		t.Errorf("Order of a column that the result leaves out = %v, want an error", got)
-	}
-}
-
 // idE is the object ID of the Stream e of eventsCatalogs.
 const idE catalog.ObjectID = 103
 

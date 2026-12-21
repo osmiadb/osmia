@@ -78,14 +78,22 @@ func TestTrackedBitmapTransferToHoldFailure(t *testing.T) {
 	if tb.charged != 0 {
 		t.Fatalf("tb.charged after failed TransferTo = %d, want 0", tb.charged)
 	}
-	if tb.acct != dst {
-		t.Fatalf("tb.acct after failed TransferTo did not switch to dst")
-	}
 	if got := src.Memory(); got != 0 {
 		t.Fatalf("src.Memory after failed TransferTo = %d, want 0", got)
 	}
 	if got := dst.Memory(); got != int64(fill) {
 		t.Fatalf("dst.Memory after failed TransferTo = %d, want %d", got, fill)
+	}
+	// Observable check that tb switched to dst: growing tb charges the full dst
+	// account and fails rather than charging src.
+	if err := tb.Add(100_000); err == nil {
+		t.Fatalf("Add after failed TransferTo succeeded; expected full dst account to reject it")
+	}
+	if got := src.Memory(); got != 0 {
+		t.Fatalf("src.Memory after Add following failed TransferTo = %d, want 0", got)
+	}
+	if got := dst.Memory(); got != int64(fill) {
+		t.Fatalf("dst.Memory after Add following failed TransferTo = %d, want %d", got, fill)
 	}
 	tb.Release()
 	if got := src.Memory(); got != 0 {

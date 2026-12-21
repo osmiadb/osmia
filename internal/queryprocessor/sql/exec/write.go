@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -47,7 +46,7 @@ import (
 // row that fails leaves no write.
 func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
-	r.tx.UseObject(t.Def.ID, txn.UsedTable(), p.Table.Schema, p.Table.Object, p.Table.NameIdent)
+	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
 	if err := r.fillTenant(&p.Table.Def.ColumnSchema, p.Table.NameIdent, p.FillsTenant); err != nil {
 		return Result{}, err
 	}
@@ -638,7 +637,7 @@ func (r *run) returned(ret plan.Returning, base Result, rows []codec.Row, env *b
 // has no count.
 func (r *writeRun) truncateTable(p *plan.TruncateTable) (Result, error) {
 	t := r.table(p.Table.TableRef)
-	r.tx.UseObject(t.Def.ID, txn.UsedTable(), p.Table.Schema, p.Table.Object, p.Table.NameIdent)
+	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
 	if err := rowwrite.TruncateTable(r.tx, t); err != nil {
 		return Result{}, err
 	}
@@ -658,7 +657,7 @@ func (r *writeRun) truncateTable(p *plan.TruncateTable) (Result, error) {
 // else commits nothing, and has no such check. The statement has no count.
 func (r *writeRun) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
-	r.tx.UseObject(t.Def.ID, txn.UsedTable(), p.Table.Schema, p.Table.Object, p.Table.NameIdent)
+	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
 	rowwrite.Wrote(r.tx, t)
 	col := t.Def.Columns[p.Pos]
 	v, err := p.Value.Eval(nil, env)

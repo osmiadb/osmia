@@ -21,22 +21,26 @@ type usedColumns struct {
 	tables int
 }
 
-func (u *usedColumns) UseObject(_ catalog.ObjectID, kind txn.UsedObjectKind, _, _ string, _ dberr.Ident) {
-	if kind == txn.UsedTable() {
-		u.tables++
-	}
-}
+func (u *usedColumns) UseTable(catalog.ObjectID, string, string, dberr.Ident)                { u.tables++ }
+func (u *usedColumns) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
+func (u *usedColumns) UseStream(catalog.ObjectID, string, string, dberr.Ident)               {}
+func (u *usedColumns) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                {}
+func (u *usedColumns) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)             {}
 func (u *usedColumns) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
 func (u *usedColumns) DeferDDLCheck(func(catalog.Reader) error)                              {}
 
-func (u *usedColumns) UseColumns(cols txn.ColumnSet, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
-	if schema != "public" || object != "t" || cols.ID() != 7 {
+func (u *usedColumns) UseColumns(def *catalog.Table, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
+	if schema != "public" || object != "t" || def.ID != 7 {
 		panic("the statement used another table than public.t")
 	}
 	u.use.Read = append(u.use.Read, use.Read...)
 	u.use.Written = append(u.use.Written, use.Written...)
 	u.use.Defaults = append(u.use.Defaults, use.Defaults...)
 	u.use.Generated = append(u.use.Generated, use.Generated...)
+}
+func (u *usedColumns) UseStreamColumns(catalog.StreamRef, string, string, dberr.Ident, txn.ColumnUse) {
+}
+func (u *usedColumns) UseDeadLettersColumns(catalog.DeadLetters, string, string, dberr.Ident, txn.ColumnUse) {
 }
 
 // A statement records the columns of its table that it reads: the columns

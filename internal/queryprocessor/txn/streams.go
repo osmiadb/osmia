@@ -142,40 +142,11 @@ type opSettle struct {
 	settle commitrequest.ConsumerSettle
 }
 
-type truncateKind uint8
-
-const (
-	truncateStream truncateKind = iota + 1
-	truncateQueue
-)
-
-// TruncateKind identifies whether Tx.Truncate clears a Stream or a Queue.
-// Only the constructors in this package produce valid values.
-type TruncateKind struct {
-	kind truncateKind
-}
-
-// TruncateStream identifies a Stream for Tx.Truncate.
-func TruncateStream() TruncateKind { return TruncateKind{kind: truncateStream} }
-
-// TruncateQueue identifies a Queue for Tx.Truncate.
-func TruncateQueue() TruncateKind { return TruncateKind{kind: truncateQueue} }
-
-func (k TruncateKind) objectKind() (catalog.ObjectKind, bool) {
-	switch k.kind {
-	case truncateStream:
-		return catalog.KindStream, true
-	case truncateQueue:
-		return catalog.KindQueue, true
-	}
-	return 0, false
-}
-
 type opTruncate struct {
 	stream     catalog.ObjectID
 	name       string
 	nameIdent  dberr.Ident
-	objectKind TruncateKind
+	objectKind catalog.ObjectKind
 	tenant     tenant.Key
 }
 
@@ -762,10 +733,23 @@ func KeyTenant(tn tenant.Key) keyspace.Tenant {
 	return keyspace.NoTenant()
 }
 
-// Truncate deletes the events of the tenant tn of the Stream or the Queue id,
-// of the kind kind (TruncateStream or TruncateQueue), at the commit of t (or
-// its events with no tenant when tn is the zero Key).
-func (t *Tx) Truncate(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key, kind TruncateKind) {
+// TruncateStream deletes the events of the tenant tn of the Stream id at the
+// commit of t, or its events with no tenant when tn is the zero Key.
+func (t *Tx) TruncateStream(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key) {
+	truncateEvents(t, id, name, nameIdent, tn, catalog.KindStream)
+}
+
+// TruncateQueue deletes the events of the tenant tn of the Queue id at the
+// commit of t, or its events with no tenant when tn is the zero Key, as
+// TruncateStream does for a Stream: the events of a Queue are on the shards
+// as the events of a Stream are.
+func (t *Tx) TruncateQueue(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key) {
+	truncateEvents(t, id, name, nameIdent, tn, catalog.KindQueue)
+}
+
+// truncateEvents deletes the events of the tenant tn of the Stream or the
+// Queue id, of the kind kind, at the commit of t.
+func truncateEvents(t *Tx, id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key, kind catalog.ObjectKind) {
 	t.events.ops = append(t.events.ops, opTruncate{stream: id, name: name, nameIdent: nameIdent, tenant: tn, objectKind: kind})
 	if t.events.dlq.truncated == nil {
 		t.events.dlq.truncated = map[streamTenant]struct{}{}
@@ -788,6 +772,26 @@ func (t *Tx) PurgeStreams(tn tenant.Key, force bool) {
 	}
 	t.sp.recordAddedDLQPurged(t.events.dlq.purged, KeyTenant(tn))
 	t.events.dlq.purged[KeyTenant(tn)] = struct{}{}
+}
+
+// UseStream records that a statement of t used the definition of the Stream
+// id, whose namespace has the name schema, and which has the name object, as
+// UseTable does for a table. The conflict names the Stream.
+func (t *Tx) UseStream(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
+	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: schema, Object: object, FullIdent: nameIdent})
+}
+
+// UseQueue records that a statement of t used the definition of the Queue
+// id, as UseStream does for a Stream. The conflict names the Queue.
+func (t *Tx) UseQueue(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
+	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectQueue, Schema: schema, Object: object, FullIdent: nameIdent})
+}
+
+// UseSchedule records that a statement of t used the definition of the
+// Schedule id, as UseStream does for a Stream. The conflict names the
+// Schedule.
+func (t *Tx) UseSchedule(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
+	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectSchedule, Schema: schema, Object: object, FullIdent: nameIdent})
 }
 
 // StreamEvent returns the bytes of the event at the position pos of the
@@ -864,11 +868,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			return nil
 		},
 		truncate: func(op opTruncate) error {
-			kind, ok := op.objectKind.objectKind()
-			if !ok {
-				return errors.New("truncate operation has an invalid object kind")
-			}
-			if err := objectExists(c, op.stream, kind, op.nameIdent); err != nil {
+			if err := objectExists(c, op.stream, op.objectKind, op.nameIdent); err != nil {
 				return err
 			}
 			ops = append(ops, commitrequest.StreamTruncate{Stream: op.stream, Tenant: KeyTenant(op.tenant)})

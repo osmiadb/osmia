@@ -70,7 +70,7 @@ var legacyReceiverMethods = map[string]int{
 	"internal/queryprocessor/sql/exec.run":       118,
 	"internal/queryprocessor/sql/exec.writeRun":  154,
 	"internal/queryprocessor/sql/syntax.parser":  134,
-	"internal/queryprocessor/txn.Tx":             108,
+	"internal/queryprocessor/txn.Tx":             114,
 	"internal/storage/kv/internal/engine.Engine": 83,
 	"test/harness/check.TxChecker":               158,
 	"test/harness/check/consumercheck.Checker":   83,

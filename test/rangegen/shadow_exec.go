@@ -2715,7 +2715,7 @@ func execInsert(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 		row[t.TenantCol] = StrVal(ten)
 	}
 	pk := ExtractPK(t, row)
-	// INSERT reads PK absence via keyOf(t, PrimaryKey).
+	// INSERT reads PK absence via codec.KeyOf(t, PrimaryKey).
 	rec.add(ReadSpan{
 		Source: ReadSource{
 			Schema:       "public",
@@ -2777,7 +2777,7 @@ func execUpsert(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 	}
 	var matched *ShadowRow
 	if !hasAnyNull(uVals) {
-		// rowwrite.Conflict scans UniqueEntryValuesSpan(u, uVals) under keyOf(t, u).
+		// rowwrite.Conflict scans UniqueEntryValuesSpan(u, uVals) under codec.KeyOf(t, u).
 		rec.add(ReadSpan{
 			Source:           uSrc,
 			Tenant:           ten,
@@ -2799,7 +2799,7 @@ func execUpsert(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 			}
 		}
 		if matched != nil {
-			// rowwrite.Conflict calls tx.Get(keyOf(t, u), matchedRowKey)!
+			// rowwrite.Conflict calls tx.Get(codec.KeyOf(t, u), matchedRowKey)!
 			rec.add(ReadSpan{
 				Source:  uSrc,
 				Tenant:  ten,

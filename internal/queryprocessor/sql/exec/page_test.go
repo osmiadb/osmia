@@ -165,12 +165,16 @@ func (m *pageTestTxn) countRanged(k string) {
 		m.ranged[kind]++
 	}
 }
-func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error                     { return nil }
-func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error                          { return nil }
-func (m *pageTestTxn) CatalogBytes() (int64, error)                                                { return 0, nil }
-func (m *pageTestTxn) TenantTypes() (int, error)                                                   { return 0, nil }
-func (m *pageTestTxn) UseObject(catalog.ObjectID, txn.UsedObjectKind, string, string, dberr.Ident) {}
-func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                                  { return nil, nil }
+func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error   { return nil }
+func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error        { return nil }
+func (m *pageTestTxn) CatalogBytes() (int64, error)                              { return 0, nil }
+func (m *pageTestTxn) TenantTypes() (int, error)                                 { return 0, nil }
+func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string, dberr.Ident)    {}
+func (m *pageTestTxn) UseType(catalog.ObjectID, string, string, dberr.Ident)     {}
+func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string, dberr.Ident)   {}
+func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string, dberr.Ident)    {}
+func (m *pageTestTxn) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
+func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
 }
@@ -198,15 +202,15 @@ func (m *pageTestTxn) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.Consum
 func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string, dberr.Ident) error {
 	return errors.New("the transaction of the test moves no consumer")
 }
-func (m *pageTestTxn) Emits() int { return 0 }
-func (m *pageTestTxn) Truncate(catalog.ObjectID, string, dberr.Ident, tenant.Key, txn.TruncateKind) {
-}
-func (m *pageTestTxn) CheckLive() error                                    { return nil }
-func (m *pageTestTxn) UncommittedDrainOps() []txn.DrainOp                  { return nil }
-func (m *pageTestTxn) PurgeStreams(tenant.Key, bool)                       {}
-func (m *pageTestTxn) FenceTenant(commitrequest.FenceStep, [16]byte) error { return nil }
-func (m *pageTestTxn) UnfenceTenant(commitrequest.UnfenceStep) error       { return nil }
-func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)              { return 100, nil }
+func (m *pageTestTxn) Emits() int                                                       { return 0 }
+func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, dberr.Ident, tenant.Key) {}
+func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, dberr.Ident, tenant.Key)  {}
+func (m *pageTestTxn) CheckLive() error                                                 { return nil }
+func (m *pageTestTxn) UncommittedDrainOps() []txn.DrainOp                               { return nil }
+func (m *pageTestTxn) PurgeStreams(tenant.Key, bool)                                    {}
+func (m *pageTestTxn) FenceTenant(commitrequest.FenceStep, [16]byte) error              { return nil }
+func (m *pageTestTxn) UnfenceTenant(commitrequest.UnfenceStep) error                    { return nil }
+func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)                           { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
 	m.nextNum++
 	return m.nextNum, nil
@@ -247,7 +251,10 @@ func (m *pageTestTxn) Savepoint() (*txn.Savepoint, error) {
 }
 func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
 func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                              {}
-func (m *pageTestTxn) UseColumns(txn.ColumnSet, string, string, dberr.Ident, txn.ColumnUse) {
+func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {}
+func (m *pageTestTxn) UseStreamColumns(catalog.StreamRef, string, string, dberr.Ident, txn.ColumnUse) {
+}
+func (m *pageTestTxn) UseDeadLettersColumns(catalog.DeadLetters, string, string, dberr.Ident, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error   { return nil }
 func (m *pageTestTxn) Tenant() tenant.Key              { return m.tenant }

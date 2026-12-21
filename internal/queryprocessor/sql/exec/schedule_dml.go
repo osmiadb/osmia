@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -30,7 +29,7 @@ import (
 // calls.
 func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Result, error) {
 	s := p.Schedule
-	r.tx.UseObject(s.ID, txn.UsedSchedule(), s.Schema, s.Object, s.NameIdent)
+	r.tx.UseSchedule(s.ID, s.Schema, s.Object, s.NameIdent)
 	e := logentry.StreamEvent{EventID: r.lead.NewV7(), HasTick: true, Trigger: logentry.TickManual}
 	atExpr, hasAt := p.At.Get()
 	atCommit := !hasAt

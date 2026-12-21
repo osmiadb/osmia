@@ -63,10 +63,10 @@ func partsEvents(t *testing.T, kind catalog.ObjectKind, edit func(d *catalog.Tab
 // object 7 of the kind kind, public.ev.
 func useEvents(tx *Tx, kind catalog.ObjectKind) {
 	if kind == catalog.KindQueue {
-		tx.UseObject(7, UsedQueue(), "public", "ev", qualifiedIdent("public.ev"))
+		tx.UseQueue(7, "public", "ev", qualifiedIdent("public.ev"))
 		return
 	}
-	tx.UseObject(7, UsedStream(), "public", "ev", qualifiedIdent("public.ev"))
+	tx.UseStream(7, "public", "ev", qualifiedIdent("public.ev"))
 }
 
 // eventsOfDef returns the events of d, a Stream or a Queue.
@@ -155,7 +155,7 @@ func TestACommitAfterAChangeOfAColumnOfTheEventsThatItUsedConflicts(t *testing.T
 					t.Fatal(err)
 				}
 				useEvents(tx, k.kind)
-				tx.UseColumns(EventColumns(7, eventsOfDef(t, def)), "public", "ev", qualifiedIdent("public.ev"), use)
+				tx.UseStreamColumns(catalog.StreamRef{Kind: k.kind, ID: 7, Events: eventsOfDef(t, def)}, "public", "ev", qualifiedIdent("public.ev"), use)
 			}
 			if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 				t.Fatal(err)
@@ -192,7 +192,7 @@ func TestACommitAfterTheDropOfAColumnOfTheEventsThatItWroteFails(t *testing.T) {
 			t.Fatal(err)
 		}
 		useEvents(tx, k.kind)
-		tx.UseColumns(EventColumns(7, eventsOfDef(t, def)), "public", "ev", qualifiedIdent("public.ev"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
+		tx.UseStreamColumns(catalog.StreamRef{Kind: k.kind, ID: 7, Events: eventsOfDef(t, def)}, "public", "ev", qualifiedIdent("public.ev"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
 		if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 			t.Fatal(err)
 		}
@@ -214,6 +214,35 @@ func TestACommitAfterTheDropOfAColumnOfTheEventsThatItWroteFails(t *testing.T) {
 		if err == nil || !bytes.Contains([]byte(err.Error()), []byte("public.ev.c2")) {
 			t.Errorf("%s: the error %v does not name the column public.ev.c2", k.objectType, err)
 		}
+	}
+}
+
+// UseDeadLettersColumns binds column tracking to EventsObjectID rather than
+// the DLQ owner's own ID (for example, a Consumer whose ID differs from its
+// Stream's ID).
+func TestUseDeadLettersColumnsUsesEventsObjectID(t *testing.T) {
+	def := eventsDef(catalog.KindStream, tableOf(t, 7, 3))
+	tx := New(newSnapshot(3, eventsDescriptor(t, def)...), &counter{}, request(t))
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
+	tx.UseStream(7, "public", "ev", qualifiedIdent("public.ev"))
+	dl := catalog.DeadLetters{Kind: catalog.KindConsumer, ID: 9, EventsObjectID: 7, Events: eventsOfDef(t, def)}
+	tx.UseDeadLettersColumns(dl, "public", "ev", qualifiedIdent("public.ev"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
+	if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	tx.Require(wroteTable{id: 7})
+	req, failure, err := tx.Request()
+	if err != nil || failure != nil {
+		t.Fatalf("Request: %v, %v", failure, err)
+	}
+	d := tableOf(t, 7, 3).Clone()
+	d.Columns = slices.DeleteFunc(d.Columns, func(c catalog.Column) bool { return c.ID == 2 })
+	_, err = tx.BuildAgain(req, newSnapshot(9, eventsDescriptor(t, eventsDef(catalog.KindStream, d))...), catalog.NewVersions().Take(6), &changeRecorder{})
+	wantReason(t, "BuildAgain after drop of written dead-letter event column", err, reasons.ObjectNotFound)
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("public.ev.c2")) {
+		t.Errorf("error %v does not name column public.ev.c2", err)
 	}
 }
 

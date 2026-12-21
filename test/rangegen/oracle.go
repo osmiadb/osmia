@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // BoundaryRole classifies each automated boundary-mutation probe so tests can
@@ -317,24 +319,19 @@ func compareResultRows(got, want [][]Value, ordered bool) string {
 		}
 		return ""
 	}
-	// Multiset comparison via canonical row string sort.
-	gs := canonicalRowStrings(got)
-	ws := canonicalRowStrings(want)
+	// Multiset comparison via sqlmodel's canonical row set.
+	gs := sqlmodel.ResultSet(rowsToHistory(got))
+	ws := sqlmodel.ResultSet(rowsToHistory(want))
 	if !slices.Equal(gs, ws) {
 		return fmt.Sprintf("unordered rows got %v, want %v", gs, ws)
 	}
 	return ""
 }
 
-func canonicalRowStrings(rows [][]Value) []string {
-	out := make([]string, len(rows))
+func rowsToHistory(rows [][]Value) [][]history.Value {
+	out := make([][]history.Value, len(rows))
 	for i, r := range rows {
-		parts := make([]string, len(r))
-		for j, v := range r {
-			parts[j] = v.SQL()
-		}
-		out[i] = "(" + strings.Join(parts, ",") + ")"
+		out[i] = rowToHistory(r)
 	}
-	slices.Sort(out)
 	return out
 }

@@ -812,6 +812,265 @@ func sqlTypeOf(k syntax.TypeKind) (sqltypes.Type, bool) {
 	return sqltypes.Type{}, false
 }
 
+// SortOrder returns the order of the values a and b of one column of
+// ORDER BY with explicit NULL placement.
+func SortOrder(a, b Value, desc, nullsFirst bool) (int, error) {
+	switch {
+	case a.IsNull() && b.IsNull():
+		return 0, nil
+	case a.IsNull():
+		if nullsFirst {
+			return -1, nil
+		}
+		return 1, nil
+	case b.IsNull():
+		if nullsFirst {
+			return 1, nil
+		}
+		return -1, nil
+	}
+	c, err := CompareValues(a, b)
+	if err != nil {
+		return 0, err
+	}
+	if desc {
+		c = -c
+	}
+	return c, nil
+}
+
+// CompareTuples compares value tuples a and b element by element using
+// SortOrder with desc and nullsFirst, then compares their lengths.
+func CompareTuples(a, b []Value, desc, nullsFirst bool) (int, error) {
+	for i := range min(len(a), len(b)) {
+		c, err := SortOrder(a[i], b[i], desc, nullsFirst)
+		if err != nil {
+			return 0, err
+		}
+		if c != 0 {
+			return c, nil
+		}
+	}
+	return cmp.Compare(len(a), len(b)), nil
+}
+
+// SameValue reports whether a and b are the same value, as IS NOT DISTINCT
+// FROM says: two NULLs are the same, and so are the NULLs in the fields of
+// Structs and in Arrays and Maps.
+func SameValue(a, b Value) bool {
+	switch {
+	case a.IsNull() || b.IsNull():
+		return a.IsNull() && b.IsNull()
+	case KindOf(a) != KindOf(b):
+		return false
+	}
+	typ, ok := KindOf(a).SQLType()
+	if !ok {
+		return false
+	}
+	ordered := func() bool {
+		c, err := CompareValues(a, b)
+		return err == nil && c == 0
+	}
+	return typ.Match(sqltypes.Cases[func() bool]{
+		Bool:      ordered,
+		Int64:     ordered,
+		Uint64:    ordered,
+		Decimal:   ordered,
+		Float64:   ordered,
+		String:    ordered,
+		Bytes:     ordered,
+		Uuid:      ordered,
+		Timestamp: ordered,
+		Date:      ordered,
+		Interval:  ordered,
+		Json:      func() bool { return jsonvalue.Equal(canonicalJSON(*a.JSON), canonicalJSON(*b.JSON)) },
+		Array:     func() bool { return sameValues(*a.Array, *b.Array) },
+		Struct:    func() bool { return sameValues(*a.Struct, *b.Struct) },
+		Map: func() bool {
+			x, y := *a.Map, *b.Map
+			if len(x) != len(y) {
+				return false
+			}
+			for i := range x {
+				if !SameValue(x[i].Key, y[i].Key) || !SameValue(x[i].Value, y[i].Value) {
+					return false
+				}
+			}
+			return true
+		},
+	})()
+}
+
+func sameValues(a, b []Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !SameValue(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// SameStoredValue reports whether a and b hold the same canonical stored
+// value observable by a query: both NULL, or values of the same kind whose
+// stored forms match. Non-JSON scalars match SameValue, JSON compares
+// canonical text forms byte-for-byte (so 1 and 1.0, or -0 and 0, differ
+// while reordered object keys match), and Array, Struct, and Map recurse
+// elementwise.
+func SameStoredValue(a, b Value) bool {
+	switch {
+	case a.IsNull() || b.IsNull():
+		return a.IsNull() && b.IsNull()
+	case KindOf(a) != KindOf(b):
+		return false
+	}
+	typ, ok := KindOf(a).SQLType()
+	if !ok {
+		return false
+	}
+	ordered := func() bool {
+		c, err := CompareValues(a, b)
+		return err == nil && c == 0
+	}
+	return typ.Match(sqltypes.Cases[func() bool]{
+		Bool:      ordered,
+		Int64:     ordered,
+		Uint64:    ordered,
+		Decimal:   ordered,
+		Float64:   ordered,
+		String:    ordered,
+		Bytes:     ordered,
+		Uuid:      ordered,
+		Timestamp: ordered,
+		Date:      ordered,
+		Interval:  ordered,
+		Json:      func() bool { return canonicalJSON(*a.JSON) == canonicalJSON(*b.JSON) },
+		Array:     func() bool { return SameStoredValues(*a.Array, *b.Array) },
+		Struct:    func() bool { return SameStoredValues(*a.Struct, *b.Struct) },
+		Map: func() bool {
+			x, y := *a.Map, *b.Map
+			if len(x) != len(y) {
+				return false
+			}
+			for i := range x {
+				if !SameStoredValue(x[i].Key, y[i].Key) || !SameStoredValue(x[i].Value, y[i].Value) {
+					return false
+				}
+			}
+			return true
+		},
+	})()
+}
+
+func canonicalJSON(s string) string {
+	doc, err := jsonvalue.Parse(s)
+	if err != nil {
+		panic("sqlmodel: JSON value does not parse: " + err.Error())
+	}
+	return doc.Text()
+}
+
+// SameStoredValues reports whether a and b have the same length and hold
+// equal values under SameStoredValue at every position.
+func SameStoredValues(a, b []Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !SameStoredValue(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// eqTruth reports the 3-valued result of a = b: NULL gives TruthUnknown,
+// Arrays and Structs of different lengths and Maps with different key sets
+// give TruthFalse, and otherwise elements, fields, and values combine as
+// AND does (TruthFalse beats TruthUnknown, which beats TruthTrue).
+func eqTruth(a, b Value) Truth {
+	switch {
+	case a.IsNull() || b.IsNull():
+		return TruthUnknown
+	case KindOf(a) != KindOf(b):
+		return TruthFalse
+	}
+	typ, ok := KindOf(a).SQLType()
+	if !ok {
+		return TruthFalse
+	}
+	ordered := func() Truth {
+		c, err := CompareValues(a, b)
+		if err == nil && c == 0 {
+			return TruthTrue
+		}
+		return TruthFalse
+	}
+	return typ.Match(sqltypes.Cases[func() Truth]{
+		Bool:      ordered,
+		Int64:     ordered,
+		Uint64:    ordered,
+		Decimal:   ordered,
+		Float64:   ordered,
+		String:    ordered,
+		Bytes:     ordered,
+		Uuid:      ordered,
+		Timestamp: ordered,
+		Date:      ordered,
+		Interval:  ordered,
+		Json: func() Truth {
+			if jsonvalue.Equal(*a.JSON, *b.JSON) {
+				return TruthTrue
+			}
+			return TruthFalse
+		},
+		Array:  func() Truth { return eqAllValues(*a.Array, *b.Array) },
+		Struct: func() Truth { return eqAllValues(*a.Struct, *b.Struct) },
+		Map: func() Truth {
+			x, y := *a.Map, *b.Map
+			if len(x) != len(y) {
+				return TruthFalse
+			}
+			for i := range x {
+				if !SameValue(x[i].Key, y[i].Key) {
+					return TruthFalse
+				}
+			}
+			t := TruthTrue
+			for i := range x {
+				switch eqTruth(x[i].Value, y[i].Value) {
+				case TruthFalse:
+					return TruthFalse
+				case TruthUnknown:
+					t = TruthUnknown
+				case TruthTrue:
+				}
+			}
+			return t
+		},
+	})()
+}
+
+func eqAllValues(a, b []Value) Truth {
+	if len(a) != len(b) {
+		return TruthFalse
+	}
+	t := TruthTrue
+	for i := range a {
+		switch eqTruth(a[i], b[i]) {
+		case TruthFalse:
+			return TruthFalse
+		case TruthUnknown:
+			t = TruthUnknown
+		case TruthTrue:
+		}
+	}
+	return t
+}
+
 // SameType reports whether a and b are the same type, with the same nominal
 // type identity.
 func SameType(a, b types.Type) bool { return a.Equal(b) && a.String() == b.String() }

@@ -171,36 +171,6 @@ func (b *Bound) Columns() []catalog.Column { return slices.Clone(b.columns) }
 // writes.
 func (b *Bound) Tables() []catalog.ObjectID { return slices.Clone(b.tables) }
 
-// Order returns the positions of the columns of ORDER BY of a query in its
-// result, with their directions, or an error when an item names no single
-// column of the result.
-func (b *Bound) Order() ([]SortKey, error) {
-	q, ok := b.stmt.(*syntax.Query)
-	if !ok {
-		return nil, nil
-	}
-	qb := b.queries[q]
-	if qb.orderErr != nil {
-		return nil, qb.orderErr
-	}
-	out := make([]SortKey, len(qb.order))
-	for i, k := range qb.order {
-		if k.pos >= len(qb.cols) {
-			return nil, NotRunForm("ORDER BY of an expression that is no column of the result")
-		}
-		out[i] = SortKey{Pos: k.pos, Desc: k.desc, NullsFirst: k.nullsFirst}
-	}
-	return out, nil
-}
-
-// SortKey is an item of ORDER BY of a query: the position of its column in
-// the result, whether it sorts in the descending order, and whether NULL
-// comes first.
-type SortKey struct {
-	Pos              int
-	Desc, NullsFirst bool
-}
-
 // Whole returns the table of a query SELECT * FROM <table> that returns
 // every row of the table as it is, and false for another statement.
 func (b *Bound) Whole() (catalog.ObjectID, bool) {
@@ -847,13 +817,10 @@ func (bd *binder) selectColumns(s *syntax.Select, sb *selectBind, sc *scope) ([]
 		}
 		c := catalog.NewColumn(0, colName, types.Type{})
 		t, err := bd.typeOf(it.Expr, sc)
-		switch {
-		case errors.Is(err, errNotRun):
-		case err != nil:
+		if err != nil {
 			return nil, err
-		default:
-			c.Type = t
 		}
+		c.Type = t
 		cols = append(cols, c)
 	}
 	return slices.Clip(cols), nil
@@ -896,7 +863,7 @@ func (bd *binder) typeOf(e syntax.Expr, sc *scope) (types.Type, error) {
 		g := &rowGroup{}
 		for _, k := range sc.keys {
 			t, err := bd.typeOf(k.expr, &scope{items: sc.items, outer: sc.outer, ctes: sc.ctes})
-			if err != nil && !errors.Is(err, errNotRun) {
+			if err != nil {
 				return types.Type{}, err
 			}
 			g.keys = append(g.keys, give(history.NullValue(), t))

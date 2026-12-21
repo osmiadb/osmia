@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // KeySpaceKind identifies the physical KV keyspace family of a read or write.
@@ -223,28 +224,17 @@ func ExtractUnique(u UniqueDef, row []Value) []Value {
 }
 
 // CompareTuple compares two value tuples lexicographically (non-null PKs or
-// nullable UNIQUE tuples with NULLs first).
+// nullable UNIQUE tuples with NULLs first), delegating to
+// sqlmodel.CompareTuples. Non-null elements must have a generated scalar Kind
+// (INT64, STRING, or DECIMAL).
 func CompareTuple(a, b []Value) int {
-	n := min(len(a), len(b))
-	for i := range n {
-		if c := CompareNullable(a[i], b[i], false, true); c != 0 {
-			return c
-		}
-	}
-	return len(a) - len(b)
+	return mustOrder(sqlmodel.CompareTuples(rowToHistory(a), rowToHistory(b), false, true))
 }
 
-// TuplesEqual reports whether two value tuples have identical length and values.
+// TuplesEqual reports whether two value tuples have identical length and
+// values, delegating to sqlmodel.SameStoredValues.
 func TuplesEqual(a, b []Value) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !a[i].Equal(b[i]) {
-			return false
-		}
-	}
-	return true
+	return sqlmodel.SameStoredValues(rowToHistory(a), rowToHistory(b))
 }
 
 // FindByPK returns the index and pointer to the row with primary key pk in

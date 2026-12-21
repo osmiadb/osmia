@@ -2,12 +2,14 @@ package sqlmodel
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/operators"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
@@ -15,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -233,8 +236,22 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 			}
 			return x.then(stringToInt64(*x.v.String)), nil
 		}
+		if e.Type.Kind == syntax.TypeNamed || e.Type.Kind == syntax.TypeNullable && e.Type.Elem.Kind == syntax.TypeNamed {
+			return ev.castNominal(e)
+		}
 		if _, ok := e.X.(*syntax.Param); ok {
 			return ev.eval(e.X, want)
+		}
+		if _, ok := e.X.(*syntax.MapLit); ok && (e.Type.Kind == syntax.TypeMap || e.Type.Kind == syntax.TypeNullable && e.Type.Elem.Kind == syntax.TypeMap) {
+			to, err := TypeOfWith(e.Type, ev.b.cat.Type)
+			if err != nil {
+				return outcome{}, err
+			}
+			o, err := ev.eval(e.X, to)
+			if err != nil {
+				return outcome{}, err
+			}
+			return withType(o, to), nil
 		}
 		return outcome{}, NotRunForm("the expression %T", e)
 	case *syntax.Param:
@@ -303,6 +320,52 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		return ev.arrayQuery(e.Query)
 	}
 	return outcome{}, NotRunForm("the expression %T", e)
+}
+
+// castNominal evaluates CAST(<expr> AS [Nullable(]<nominal>[)]): permits
+// NULL, the same nominal type, or its base scalar type, validates DECIMAL
+// precision and scale through the base type, and validates tenant ID syntax
+// for STRING-backed tenant types.
+func (ev *evaluator) castNominal(e *syntax.Cast) (outcome, error) {
+	to, err := TypeOfWith(e.Type, ev.b.cat.Type)
+	if err != nil {
+		return outcome{}, err
+	}
+	x, err := ev.eval(e.X, to.ValueType())
+	if err != nil {
+		return outcome{}, err
+	}
+	if x.t.Kind() != 0 {
+		if x.t.NonNull().Kind() == types.Nominal {
+			if !x.t.NonNull().Equal(to.NonNull()) {
+				return outcome{}, NotRunForm("a CAST to the nominal type %s of a %s", to, x.t)
+			}
+		} else if (x.t.ValueType().Kind() != types.Decimal || to.ValueType().Kind() != types.Decimal) && !alikeTypes(x.t.ValueType(), to.ValueType()) {
+			return outcome{}, NotRunForm("a CAST to the nominal type %s of a %s", to, x.t)
+		}
+	}
+	if x.t.Nullable() || x.t.Kind() == 0 {
+		to = orNull(to)
+	}
+	nt := to.NonNull().NominalTarget()
+	if x.ok && !x.v.IsNull() {
+		if to.ValueType().Kind() == types.Decimal {
+			sv, serr := StoreValue(x.v, to.ValueType())
+			if se, ok := errors.AsType[*storeError](serr); ok {
+				return fail(to, x.fails|se.fail), nil
+			}
+			if serr != nil {
+				return outcome{}, serr
+			}
+			x.v = sv
+		}
+		if nt.IsTenant && x.v.String != nil {
+			if _, err := tenant.ParseOfKind(ids.TenantTypeID(nt.ID), to.ValueType().Kind(), *x.v.String, "the tenant ID"); err != nil {
+				return fail(to, x.fails|FailInvalid), nil
+			}
+		}
+	}
+	return withType(x, to), nil
 }
 
 // filtered returns the outcome of the call e of an aggregate function with
@@ -618,12 +681,16 @@ func (ev *evaluator) unary(e *syntax.Unary, want types.Type) (outcome, error) {
 	return negate(x)
 }
 
+// needsTypeContext reports whether e takes its type from the surrounding
+// operand or expression context.
+func needsTypeContext(e syntax.Expr) bool { return isLiteral(e) || isEmptyMapLit(e) }
+
 // operands returns the outcomes of the two operands l and r of an operator.
-// A literal takes the type of the other operand, which comes first, and two
-// literals keep the types of their forms. rightWant returns what the right
-// operand expects from the type of the left one.
+// A literal or empty MAP[] takes the type of the other operand, which comes
+// first, and two such operands keep the types of their forms. rightWant
+// returns what the right operand expects from the type of the left one.
 func (ev *evaluator) operands(l, r syntax.Expr, rightWant func(types.Type) types.Type) (lo, ro outcome, err error) {
-	if isLiteral(l) && !isLiteral(r) {
+	if needsTypeContext(l) && !needsTypeContext(r) {
 		if ro, err = ev.eval(r, types.Type{}); err != nil {
 			return outcome{}, outcome{}, err
 		}
@@ -634,7 +701,7 @@ func (ev *evaluator) operands(l, r syntax.Expr, rightWant func(types.Type) types
 		return outcome{}, outcome{}, err
 	}
 	want := types.Type{}
-	if !isLiteral(l) {
+	if !needsTypeContext(l) {
 		want = rightWant(lo.t)
 	}
 	ro, err = ev.eval(r, want)
@@ -659,7 +726,7 @@ func (ev *evaluator) binary(e *syntax.Binary) (outcome, error) {
 		}
 		return l.then(r.then(give(history.BoolValue(SameValue(l.v, r.v) == (e.Op == syntax.OpNotDistinct)), boolType))), nil
 	}
-	if (e.Op == syntax.OpEq || e.Op == syntax.OpNe) && (l.t.Kind() == types.Array || r.t.Kind() == types.Array) {
+	if (e.Op == syntax.OpEq || e.Op == syntax.OpNe) && (l.t.Kind() == types.Array || r.t.Kind() == types.Array || l.t.Kind() == types.Map || r.t.Kind() == types.Map) {
 		return strict(boolType, history.NullValue(), []outcome{l, r}, func(vs []Value) outcome {
 			switch eqTruth(vs[0], vs[1]) {
 			case TruthUnknown:
@@ -721,7 +788,7 @@ func comparable(op syntax.BinaryOp, a, b types.Type) error {
 	}
 	k := max(a.Kind(), b.Kind())
 	if op != syntax.OpDistinct && op != syntax.OpNotDistinct && k != 0 && !k.Ordered() {
-		if (op == syntax.OpEq || op == syntax.OpNe) && k == types.Array {
+		if (op == syntax.OpEq || op == syntax.OpNe) && (k == types.Array || k == types.Map) {
 			return nil
 		}
 		return NotRunForm("the comparison %d of %s", op, k)
@@ -931,7 +998,7 @@ func (ev *evaluator) concat(terms []syntax.Expr) (outcome, error) {
 func (ev *evaluator) alike(es []syntax.Expr, want types.Type) ([]outcome, types.Type, error) {
 	t := want
 	for _, e := range es {
-		if isLiteral(e) {
+		if needsTypeContext(e) {
 			continue
 		}
 		et, err := ev.typeOf(e, types.Type{})
@@ -1248,6 +1315,9 @@ func (ev *evaluator) arrayLit(e *syntax.ArrayLit, want types.Type) (outcome, err
 	if err != nil {
 		return outcome{}, NotRunForm("an Array of %s: %v", t, err)
 	}
+	if ev.typing {
+		return outcome{t: at, ok: true, v: history.NullValue()}, nil
+	}
 	out := outcome{t: at, ok: true}
 	elems := make([]Value, len(args))
 	for i, a := range args {
@@ -1264,16 +1334,32 @@ func (ev *evaluator) arrayLit(e *syntax.ArrayLit, want types.Type) (outcome, err
 	return out, nil
 }
 
+// isEmptyMapLit reports whether e is an empty MAP[] literal, which takes its
+// Map type from its context.
+func isEmptyMapLit(e syntax.Expr) bool {
+	m, ok := e.(*syntax.MapLit)
+	return ok && len(m.Keys) == 0
+}
+
 // mapLit returns the outcome of MAP[k => v, ...]: a Map with the entries
-// in the order of their keys. want, when it is a Map, gives the types of the
-// keys and of the values to their literals.
+// in the order of their keys. want, when it is a Map (or Nullable Map), gives
+// the types of the keys and of the values to their literals and to an empty
+// MAP[].
 func (ev *evaluator) mapLit(e *syntax.MapLit, want types.Type) (outcome, error) {
-	if len(e.Keys) == 0 {
-		return outcome{}, NotRunForm("an empty MAP[]")
-	}
+	w := want.NonNull()
 	var kw, vw types.Type
-	if want.Kind() == types.Map {
-		kw, vw = want.Key(), want.Value()
+	if w.Kind() == types.Map {
+		kw, vw = w.Key(), w.Value()
+	}
+	if len(e.Keys) == 0 {
+		if w.Kind() != types.Map || !kw.Complete() || !vw.Complete() {
+			return outcome{}, NotRunForm("an empty MAP[] without a Map type from its place")
+		}
+		mt, err := types.MapOf(kw, vw)
+		if err != nil {
+			return outcome{}, NotRunForm("a Map of %s and %s: %v", kw, vw, err)
+		}
+		return give(history.MapValue(), mt), nil
 	}
 	keys, kt, err := ev.alike(e.Keys, kw)
 	if err != nil {
@@ -1286,6 +1372,9 @@ func (ev *evaluator) mapLit(e *syntax.MapLit, want types.Type) (outcome, error) 
 	mt, err := types.MapOf(kt, vt)
 	if err != nil {
 		return outcome{}, NotRunForm("a Map of %s and %s: %v", kt, vt, err)
+	}
+	if ev.typing {
+		return outcome{t: mt, ok: true, v: history.NullValue()}, nil
 	}
 	out := outcome{t: mt, ok: true}
 	entries := make([]MapEntry, len(keys))
@@ -1373,221 +1462,6 @@ func index(x, y outcome) (outcome, error) {
 		return o, cerr
 	}
 	return outcome{}, NotRunForm("a subscript of %s", x.t)
-}
-
-// SameValue reports whether a and b are the same value, as IS NOT DISTINCT
-// FROM says: two NULLs are the same, and so are the NULLs in the fields of
-// Structs and in Arrays and Maps.
-func SameValue(a, b Value) bool {
-	switch {
-	case a.IsNull() || b.IsNull():
-		return a.IsNull() && b.IsNull()
-	case KindOf(a) != KindOf(b):
-		return false
-	}
-	typ, ok := KindOf(a).SQLType()
-	if !ok {
-		return false
-	}
-	ordered := func() bool {
-		c, err := CompareValues(a, b)
-		return err == nil && c == 0
-	}
-	return typ.Match(sqltypes.Cases[func() bool]{
-		Bool:      ordered,
-		Int64:     ordered,
-		Uint64:    ordered,
-		Decimal:   ordered,
-		Float64:   ordered,
-		String:    ordered,
-		Bytes:     ordered,
-		Uuid:      ordered,
-		Timestamp: ordered,
-		Date:      ordered,
-		Interval:  ordered,
-		Json:      func() bool { return jsonvalue.Equal(canonicalJSON(*a.JSON), canonicalJSON(*b.JSON)) },
-		Array:     func() bool { return sameValues(*a.Array, *b.Array) },
-		Struct:    func() bool { return sameValues(*a.Struct, *b.Struct) },
-		Map: func() bool {
-			x, y := *a.Map, *b.Map
-			if len(x) != len(y) {
-				return false
-			}
-			for i := range x {
-				if !SameValue(x[i].Key, y[i].Key) || !SameValue(x[i].Value, y[i].Value) {
-					return false
-				}
-			}
-			return true
-		},
-	})()
-}
-
-func sameValues(a, b []Value) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !SameValue(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-// SameStoredValue reports whether a and b hold the same canonical stored
-// value observable by a query: both NULL, or values of the same kind whose
-// stored forms match. Non-JSON scalars match SameValue, JSON compares
-// canonical text forms byte-for-byte (so 1 and 1.0, or -0 and 0, differ
-// while reordered object keys match), and Array, Struct, and Map recurse
-// elementwise.
-func SameStoredValue(a, b Value) bool {
-	switch {
-	case a.IsNull() || b.IsNull():
-		return a.IsNull() && b.IsNull()
-	case KindOf(a) != KindOf(b):
-		return false
-	}
-	typ, ok := KindOf(a).SQLType()
-	if !ok {
-		return false
-	}
-	ordered := func() bool {
-		c, err := CompareValues(a, b)
-		return err == nil && c == 0
-	}
-	return typ.Match(sqltypes.Cases[func() bool]{
-		Bool:      ordered,
-		Int64:     ordered,
-		Uint64:    ordered,
-		Decimal:   ordered,
-		Float64:   ordered,
-		String:    ordered,
-		Bytes:     ordered,
-		Uuid:      ordered,
-		Timestamp: ordered,
-		Date:      ordered,
-		Interval:  ordered,
-		Json:      func() bool { return canonicalJSON(*a.JSON) == canonicalJSON(*b.JSON) },
-		Array:     func() bool { return sameStoredValues(*a.Array, *b.Array) },
-		Struct:    func() bool { return sameStoredValues(*a.Struct, *b.Struct) },
-		Map: func() bool {
-			x, y := *a.Map, *b.Map
-			if len(x) != len(y) {
-				return false
-			}
-			for i := range x {
-				if !SameStoredValue(x[i].Key, y[i].Key) || !SameStoredValue(x[i].Value, y[i].Value) {
-					return false
-				}
-			}
-			return true
-		},
-	})()
-}
-
-func canonicalJSON(s string) string {
-	doc, err := jsonvalue.Parse(s)
-	if err != nil {
-		panic("sqlmodel: JSON value does not parse: " + err.Error())
-	}
-	return doc.Text()
-}
-
-func sameStoredValues(a, b []Value) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !SameStoredValue(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-// eqTruth reports the 3-valued result of a = b: NULL gives TruthUnknown,
-// Arrays and Structs of different lengths and Maps with different key sets
-// give TruthFalse, and otherwise elements, fields, and values combine as
-// AND does (TruthFalse beats TruthUnknown, which beats TruthTrue).
-func eqTruth(a, b Value) Truth {
-	switch {
-	case a.IsNull() || b.IsNull():
-		return TruthUnknown
-	case KindOf(a) != KindOf(b):
-		return TruthFalse
-	}
-	typ, ok := KindOf(a).SQLType()
-	if !ok {
-		return TruthFalse
-	}
-	ordered := func() Truth {
-		c, err := CompareValues(a, b)
-		if err == nil && c == 0 {
-			return TruthTrue
-		}
-		return TruthFalse
-	}
-	return typ.Match(sqltypes.Cases[func() Truth]{
-		Bool:      ordered,
-		Int64:     ordered,
-		Uint64:    ordered,
-		Decimal:   ordered,
-		Float64:   ordered,
-		String:    ordered,
-		Bytes:     ordered,
-		Uuid:      ordered,
-		Timestamp: ordered,
-		Date:      ordered,
-		Interval:  ordered,
-		Json: func() Truth {
-			if jsonvalue.Equal(*a.JSON, *b.JSON) {
-				return TruthTrue
-			}
-			return TruthFalse
-		},
-		Array:  func() Truth { return eqAllValues(*a.Array, *b.Array) },
-		Struct: func() Truth { return eqAllValues(*a.Struct, *b.Struct) },
-		Map: func() Truth {
-			x, y := *a.Map, *b.Map
-			if len(x) != len(y) {
-				return TruthFalse
-			}
-			for i := range x {
-				if !SameValue(x[i].Key, y[i].Key) {
-					return TruthFalse
-				}
-			}
-			t := TruthTrue
-			for i := range x {
-				switch eqTruth(x[i].Value, y[i].Value) {
-				case TruthFalse:
-					return TruthFalse
-				case TruthUnknown:
-					t = TruthUnknown
-				case TruthTrue:
-				}
-			}
-			return t
-		},
-	})()
-}
-
-func eqAllValues(a, b []Value) Truth {
-	if len(a) != len(b) {
-		return TruthFalse
-	}
-	t := TruthTrue
-	for i := range a {
-		switch eqTruth(a[i], b[i]) {
-		case TruthFalse:
-			return TruthFalse
-		case TruthUnknown:
-			t = TruthUnknown
-		case TruthTrue:
-		}
-	}
-	return t
 }
 
 // likeMatch reports whether the pattern matches the whole of s: '%' matches

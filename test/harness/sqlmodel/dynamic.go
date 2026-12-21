@@ -14,10 +14,12 @@ import (
 //   - a term OPTIONAL (<cond>) of WHERE or HAVING whose control parameters
 //     the request gives becomes <cond>, and one whose control parameters it
 //     leaves out goes. A WHERE or HAVING whose terms all go goes,
-//   - an item SET OPTIONAL <col> = <expr> stays as a plain item when the
-//     request gives its control parameters, and goes when it leaves them
-//     out. An UPDATE whose items all go keeps an empty SET, which writes
-//     nothing,
+//   - an item SET OPTIONAL <col> = <expr> in UPDATE or INSERT ... ON
+//     CONFLICT DO UPDATE stays as a plain item when the request gives its
+//     control parameters, and goes when it leaves them out. An UPDATE whose
+//     items all go keeps an empty SET, which writes nothing; an INSERT ...
+//     ON CONFLICT DO UPDATE whose items all go keeps DO UPDATE with an empty
+//     SET, which matches the row and writes nothing,
 //   - ORDER BY SWITCH becomes the items of the branch of the label of its
 //     parameter, or of its DEFAULT when the request leaves the parameter
 //     out.
@@ -28,9 +30,9 @@ import (
 // returns a Refusal when the server refuses the request: an OPTIONAL part
 // without control parameters, or with only some of them in the request,
 // and a label of ORDER BY SWITCH that no branch has. It changes the parts of
-// SELECT, UPDATE, and DELETE at the top of the statement, and of the SELECT
-// parts of a query at its top. An OPTIONAL part elsewhere stays, and the
-// model does not run it.
+// SELECT, UPDATE, DELETE, and INSERT ... ON CONFLICT DO UPDATE at the top of
+// the statement, and of the SELECT parts of a query at its top. An OPTIONAL
+// part elsewhere stays, and the model does not run it.
 type optionalPart struct {
 	names    []string
 	controls []string
@@ -54,6 +56,10 @@ func collectDynamicLayout(s syntax.Statement) dynamicLayout {
 			dl.wheres = append(dl.wheres, &sel.Where, &sel.Having)
 		}
 		dl.switchQ = s
+	case *syntax.Insert:
+		if s.OnConflict != nil && !s.OnConflict.DoNothing {
+			dl.wheres, dl.sets = []*syntax.Expr{&s.OnConflict.Where}, &s.OnConflict.Set
+		}
 	case *syntax.Update:
 		dl.wheres, dl.sets = []*syntax.Expr{&s.Where}, &s.Set
 	case *syntax.Delete:

@@ -52,6 +52,9 @@ type Tx struct {
 	// fresh is the number of the numbers that Tx gave beyond
 	// TxOptions.Number.
 	fresh int64
+	// floors holds the highest explicit positive AUTO_INCREMENT value
+	// committed by prior statements in this transaction for each counter.
+	floors map[Counter]uint64
 	// gaps holds what the statements know of the numbers of each counter.
 	gaps map[Counter]*NumberGap
 	// wrong holds what the numbers of TxOptions.Number break.
@@ -148,32 +151,13 @@ func (r *Result) Gives(rows []string) bool {
 // result r returns: the rows, or the rows of its LIMIT.
 func (r *Result) Shown() int { return relation{rows: r.Rows, limit: r.Limit}.shown() }
 
-// Counter names a counter of an AUTO_INCREMENT column: its table, its
-// column, and the tenant ref of its rows, or "" for a table without a tenant
-// column.
-type Counter struct {
-	Table  catalog.ObjectID
-	Column catalog.ColumnID
-	Tenant string
-}
-
-// NumberGap is what a statement with ON ROW ERROR SKIP knows of the
-// numbers of a counter: the last number that a row that it wrote took, and
-// the number of the rows after that row that took a number and then failed,
-// whose numbers no row has.
-type NumberGap struct {
-	Last    Value
-	HasLast bool
-	Gaps    int
-}
-
 // NewTx returns a Tx on the state src for the tenant ref tenant, or for
 // every tenant when it is "".
 func NewTx(src Tables, tenant string, opts TxOptions) *Tx {
 	if opts.Volatile == nil {
 		opts.Volatile = AnyVolatile{}
 	}
-	return &Tx{src: src, tenant: tenant, opts: opts, writes: map[rowRef]*write{}, gaps: map[Counter]*NumberGap{}}
+	return &Tx{src: src, tenant: tenant, opts: opts, writes: map[rowRef]*write{}, floors: map[Counter]uint64{}, gaps: map[Counter]*NumberGap{}}
 }
 
 // Changes returns the writes of the transaction, in the order of the rows
@@ -202,7 +186,8 @@ func (tx *Tx) Gaps() map[Counter]NumberGap {
 }
 
 // Wrong returns what the numbers of TxOptions.Number break: a number of a
-// row after the numbers that rows took and then left unused.
+// row after the numbers that rows took and then left unused, or a number at
+// or below a raised counter floor.
 func (tx *Tx) Wrong() []string { return slices.Clone(tx.wrong) }
 
 // Def returns the definition of the table id at the state of tx.
@@ -402,7 +387,7 @@ func (tx *Tx) Emit(b *Bound) ([]EmitRow, error) {
 	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile})
 	var out []EmitRow
 	row := func(values []tupleValue) error {
-		r := tx.rowOfTuple(b, b.write, values)
+		r := tx.rowOfTuple(b, b.write, values, nil)
 		if fe, ok := errors.AsType[*FailError](r.err); ok {
 			out = append(out, EmitRow{Fails: fe.Fails, Failed: true, Column: r.column})
 			return nil
@@ -673,9 +658,10 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		}
 	}
 	var changes []rowChange
+	stmtFloors := map[Counter]uint64{}
 	for k, row := range next {
 		key := newKeys[k]
-		if key == rows[k].Key && sameStoredValues(rows[k].Values, row) {
+		if key == rows[k].Key && SameStoredValues(rows[k].Values, row) {
 			continue
 		}
 		if key != rows[k].Key {
@@ -689,6 +675,11 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		}
 		tx.put(rowRef{table: t.ID, key: key}, write{def: t, row: row})
 		changes = append(changes, rowChange{old: rows[k].Values, new: row})
+		for _, pos := range w.rules.auto {
+			if slices.Contains(w.set, pos) {
+				raiseFloor(stmtFloors, t, pos, row)
+			}
+		}
 	}
 	if len(changes) > 0 {
 		f, err := tx.applyRules(qr.b, w.rules, changes)
@@ -698,6 +689,7 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		if f != 0 {
 			return nil, &FailError{Fails: f | tx.fails, What: what}
 		}
+		mergeFloors(tx.floors, stmtFloors)
 	}
 	res, err := tx.returning(qr, next)
 	if err != nil {
@@ -711,15 +703,15 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 // insertRow is a row that an INSERT writes: the text of its key, its
 // values, the error that ends its write, or nil, the reasons of the errors
 // that its evaluation can end with, the column of a NOT_NULL_VIOLATION that
-// the row breaks, or "", and numbered says that the row took a number of an
-// AUTO_INCREMENT column before it failed.
+// the row breaks, or "", and numbered reports, indexed by column position,
+// which AUTO_INCREMENT columns took a generated number before the row ended.
 type insertRow struct {
 	key      string
 	row      []Value
 	err      error
 	fails    Failures
 	column   string
-	numbered bool
+	numbered []bool
 }
 
 // tupleValue gives the outcome of a value of an input row in a column of a
@@ -738,8 +730,9 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 	var written [][]Value
 	var changes []rowChange
 	var fails Failures
+	stmtFloors := map[Counter]uint64{}
 	for _, tuple := range tuples {
-		r := tx.rowOfTuple(qr.b, w, tuple)
+		r := tx.rowOfTuple(qr.b, w, tuple, stmtFloors)
 		tx.fails |= r.fails
 		var fe *FailError
 		if errors.As(r.err, &fe) {
@@ -758,6 +751,11 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 			continue
 		}
 		tx.put(rowRef{table: t.ID, key: r.key}, write{def: t, row: r.row})
+		for _, pos := range w.rules.auto {
+			if !r.numbered[pos] {
+				raiseFloor(stmtFloors, t, pos, r.row)
+			}
+		}
 		written = append(written, r.row)
 		changes = append(changes, rowChange{new: r.row})
 	}
@@ -768,6 +766,7 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 	if fails |= f; fails != 0 {
 		return nil, &FailError{Fails: fails | tx.fails, What: "the INSERT into the table " + w.name}
 	}
+	mergeFloors(tx.floors, stmtFloors)
 	res, err := tx.returning(qr, written)
 	if err != nil {
 		return nil, err
@@ -831,11 +830,14 @@ func (tx *Tx) insertTuples(qr *queryRun, s *syntax.Insert) ([][]tupleValue, erro
 // expression. Then the CHECK constraints run on the row. The row takes the
 // numbers of its AUTO_INCREMENT columns after its values, its tenant, and
 // its defaults, and before its checks: a row whose value fails takes no
-// number.
-func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue) insertRow {
+// number. stmtFloors holds the intra-statement counter floors already raised
+// by earlier rows so generated numbers enforce both committed and
+// intra-statement floors.
+func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors map[Counter]uint64) insertRow {
 	t, rules := w.def, w.rules
 	r, err := insertRow{}, error(nil)
 	r.row = make([]Value, len(t.Columns))
+	r.numbered = make([]bool, len(t.Columns))
 	given := make([]bool, len(t.Columns))
 	for i := range r.row {
 		r.row[i] = history.NullValue()
@@ -893,8 +895,10 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue) insertRow {
 	}
 	for _, pos := range rules.auto {
 		if err == nil && failed == 0 && !given[pos] {
-			r.row[pos], err = tx.number(t, pos, r.row)
-			r.numbered = true
+			r.row[pos], err = tx.nextNumber(t, pos, r.row, stmtFloors)
+			if err == nil {
+				r.numbered[pos] = true
+			}
 		}
 	}
 	for i, c := range t.Columns {
@@ -933,47 +937,6 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue) insertRow {
 	}
 	r.err = err
 	return r
-}
-
-// freshNumbers is the first number that the model gives to an
-// AUTO_INCREMENT column where the caller does not know the number of the
-// server: a number far above the numbers of a run, which no row has.
-const freshNumbers = 1 << 40
-
-// number returns the number that the AUTO_INCREMENT column at pos of t takes
-// for the new row row: the number of TxOptions.Number, or a number that no
-// row has.
-func (tx *Tx) number(t *catalog.Table, pos int, row []Value) (Value, error) {
-	if tx.opts.Number != nil {
-		v, ok, err := tx.opts.Number(t, pos, row)
-		if err != nil || ok {
-			return v, err
-		}
-	}
-	tx.fresh++
-	n := int64(freshNumbers + tx.fresh)
-	if t.Columns[pos].Type.Kind() == types.Uint64 {
-		return history.Uint64Value(uint64(n)), nil
-	}
-	return history.Int64Value(n), nil
-}
-
-// counterOf returns the counter of the AUTO_INCREMENT column at pos of t for
-// the row row.
-func counterOf(t *catalog.Table, pos int, row []Value) Counter {
-	tn, _ := RowTenant(t, row)
-	return Counter{Table: t.ID, Column: t.Columns[pos].ID, Tenant: tn}
-}
-
-// CounterUint64 returns the number v of a counter as a UINT64.
-func CounterUint64(v Value) (uint64, bool) {
-	if v.Uint64 != nil {
-		return *v.Uint64, true
-	}
-	if v.Int64 != nil && *v.Int64 >= 0 {
-		return uint64(*v.Int64), true
-	}
-	return 0, false
 }
 
 // inputTuple is the values of one input row of an INSERT, which the
@@ -1293,8 +1256,12 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 	var changes []rowChange
 	touched := map[string]bool{}
 	gaps := map[Counter]*NumberGap{}
-	numbers := func(row []Value, wrote bool) {
+	stmtFloors := map[Counter]uint64{}
+	numbers := func(row []Value, numbered []bool, wrote bool) {
 		for _, pos := range w.rules.auto {
+			if !numbered[pos] {
+				continue
+			}
 			c := counterOf(t, pos, row)
 			g := gaps[c]
 			if g == nil {
@@ -1305,9 +1272,9 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 				g.Gaps++
 				continue
 			}
+			z, _ := CounterUint64(row[pos])
 			if g.HasLast {
 				a, _ := CounterUint64(g.Last)
-				z, _ := CounterUint64(row[pos])
 				if z < a+uint64(g.Gaps)+1 {
 					tx.wrong = append(tx.wrong, fmt.Sprintf("gives the number %d to a row of %s after the number %d, and %d rows between them took numbers that no row has", z, what, a, g.Gaps))
 				}
@@ -1330,16 +1297,15 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			}
 			continue
 		}
-		r := tx.rowOfTuple(qr.b, w, in.values)
+		r := tx.rowOfTuple(qr.b, w, in.values, stmtFloors)
 		// unused notes the numbers that the row took, which no row has.
 		unused := func() {
-			if !r.numbered {
-				return
-			}
-			numbers(r.row, false)
+			numbers(r.row, r.numbered, false)
 			if tx.opts.Unused != nil {
 				for _, pos := range w.rules.auto {
-					tx.opts.Unused(t, pos, r.row)
+					if r.numbered[pos] {
+						tx.opts.Unused(t, pos, r.row)
+					}
 				}
 			}
 		}
@@ -1400,12 +1366,12 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 					return nil, err
 				}
 				if nextKey != ref {
-					return nil, NotRunForm("DO UPDATE that moves the key of a row")
+					return nil, fmt.Errorf("DO UPDATE moved the primary key of table %s from %s to %s", w.name, ref, nextKey)
 				}
 				ch, key = rowChange{old: old, new: next}, ref
 			}
 		}
-		rowChanged := ch.old == nil || !sameStoredValues(ch.old, ch.new)
+		rowChanged := ch.old == nil || !SameStoredValues(ch.old, ch.new)
 		if rowChanged {
 			if s.OnRowErrorSkip {
 				f, link, err := tx.rowFails(qr.b, w, ch, key)
@@ -1444,10 +1410,20 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			changed++
 		}
 		if ch.old == nil {
-			if r.numbered {
-				numbers(ch.new, true)
+			numbers(ch.new, r.numbered, true)
+			for _, pos := range w.rules.auto {
+				if !r.numbered[pos] {
+					raiseFloor(stmtFloors, t, pos, ch.new)
+				}
 			}
 		} else {
+			if rowChanged && s.OnConflict != nil && !s.OnConflict.DoNothing {
+				for _, pos := range w.rules.auto {
+					if slices.Contains(w.conflict.set, pos) {
+						raiseFloor(stmtFloors, t, pos, ch.new)
+					}
+				}
+			}
 			matched++
 		}
 		touched[key] = true
@@ -1466,6 +1442,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			return nil, &FailError{Fails: f | tx.fails, What: what}
 		}
 	}
+	mergeFloors(tx.floors, stmtFloors)
 	for c, g := range gaps {
 		tx.gaps[c] = g
 	}

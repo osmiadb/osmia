@@ -22,7 +22,6 @@
 package rangegen
 
 import (
-	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -32,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // The types of the generated columns are four types of the list of the
@@ -152,53 +152,38 @@ func (v Value) Text() string {
 	return fmt.Sprintf("%s%d.%02d", sign, n/100, n%100)
 }
 
-// Compare compares two non-null scalar values of the same Kind.
-func Compare(a, b Value) int {
-	if a.Kind == sqltypes.String {
-		return strings.Compare(a.Str, b.Str)
-	}
-	return cmp.Compare(a.Int, b.Int)
-}
-
-// CompareNullable orders two values of the same Kind with NULL ordered
-// according to nullsFirst and non-nulls ordered ascending (or descending when
-// desc is true).
-func CompareNullable(a, b Value, desc, nullsFirst bool) int {
-	if a.Null || b.Null {
-		if a.Null && b.Null {
-			return 0
-		}
-		if a.Null {
-			if nullsFirst {
-				return -1
-			}
-			return 1
-		}
-		if nullsFirst {
-			return 1
-		}
-		return -1
-	}
-	c := Compare(a, b)
-	if desc {
-		return -c
+func mustOrder(c int, err error) int {
+	if err != nil {
+		panic(fmt.Sprintf("rangegen: compare values: %v", err))
 	}
 	return c
 }
 
+// Compare compares two non-null scalar values of the same Kind using
+// sqlmodel's canonical value order.
+func Compare(a, b Value) int {
+	return mustOrder(sqlmodel.CompareValues(a.toHistory(), b.toHistory()))
+}
+
+// CompareNullable orders two values of the same Kind with NULL ordered
+// according to nullsFirst and non-nulls ordered ascending (or descending when
+// desc is true), delegating to sqlmodel.SortOrder. Non-null values must have
+// a generated scalar Kind (INT64, STRING, or DECIMAL).
+func CompareNullable(a, b Value, desc, nullsFirst bool) int {
+	return mustOrder(sqlmodel.SortOrder(a.toHistory(), b.toHistory(), desc, nullsFirst))
+}
+
 // Equal reports whether a and b represent the same value (treating two NULLs
-// as equal for state comparison and change detection).
+// as equal for state comparison and change detection), delegating to
+// sqlmodel.SameStoredValue.
 func (a Value) Equal(b Value) bool {
-	if a.Kind == sqltypes.Array || b.Kind == sqltypes.Array {
-		if a.Null || b.Null {
-			return a.Null == b.Null
-		}
-		return a.Kind == b.Kind && slices.Equal(a.Elems, b.Elems)
-	}
 	if a.Null || b.Null {
 		return a.Null == b.Null
 	}
-	return a.Kind == b.Kind && Compare(a, b) == 0
+	if a.Kind != b.Kind {
+		return false
+	}
+	return sqlmodel.SameStoredValue(a.toHistory(), b.toHistory())
 }
 
 // KeyHolds reports whether a DECIMAL(4, 1) (or other scalar) column key can

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -53,14 +54,14 @@ type conflictBind struct {
 }
 
 // bindWrite binds the INSERT, UPDATE, or DELETE s of a table. A write of a
-// generated column, and DO UPDATE SET of a column of the primary key, of an
-// AUTO_INCREMENT column, or of a generated column, are forms that the model
-// does not run.
+// generated column, and DO UPDATE SET of a column of the primary key, of the
+// tenant column, or of a generated column, are forms that the model does not
+// run.
 //
 // An UPDATE and a DELETE can give the table another name with AS, which the
 // row takes in place of the name of the table, and have ORDER BY, whose
-// items read the row, and LIMIT. ORDER BY SWITCH there is a form that the
-// model does not run.
+// items read the row, and LIMIT. ORDER BY SWITCH there is refused with
+// INVALID_REQUEST.
 func (bd *binder) bindWrite(s syntax.Statement) error {
 	var (
 		name      *syntax.ObjectName
@@ -75,12 +76,12 @@ func (bd *binder) bindWrite(s syntax.Statement) error {
 		name, returning = s.Table, s.Returning
 	case *syntax.Update:
 		if s.OrderSwitch != nil {
-			return NotRunForm("ORDER BY SWITCH of an UPDATE")
+			return refused(reasons.InvalidRequest, "ORDER BY SWITCH is only allowed in the top-level query of a SELECT, and not in an UPDATE")
 		}
 		name, alias, where, order, limit, returning = s.Table, s.Alias, s.Where, s.OrderBy, s.Limit, s.Returning
 	case *syntax.Delete:
 		if s.OrderSwitch != nil {
-			return NotRunForm("ORDER BY SWITCH of a DELETE")
+			return refused(reasons.InvalidRequest, "ORDER BY SWITCH is only allowed in the top-level query of a SELECT, and not in a DELETE")
 		}
 		name, alias, where, order, limit, returning = s.Table, s.Alias, s.Where, s.OrderBy, s.Limit, s.Returning
 	}
@@ -242,7 +243,7 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 		if err != nil {
 			return err
 		}
-		if _, generated := w.rules.generated[pos]; generated || def.Columns[pos].AutoIncrement || slices.Contains(def.PrimaryKey.Columns, def.Columns[pos].ID) || a.Optional {
+		if _, generated := w.rules.generated[pos]; generated || (def.HasTenant() && def.Columns[pos].ID == def.TenantColumn) || slices.Contains(def.PrimaryKey.Columns, def.Columns[pos].ID) {
 			return NotRunForm("DO UPDATE SET of the column %s", a.Column.Name)
 		}
 		cb.set = append(cb.set, pos)

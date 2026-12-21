@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -189,12 +190,12 @@ func frameCounts(t *testing.T, fsys vfs.FS, path string) []int {
 	}
 	var out []int
 	for off < int64(len(data)) {
-		h, _, err := decodeFrame(data[off:])
+		h, _, err := walformat.DecodeFrame(data[off:])
 		if err != nil {
 			t.Fatalf("the frame at offset %d of %s: %v", off, path, err)
 		}
-		out = append(out, int(h.count))
-		off += h.size()
+		out = append(out, int(h.Count))
+		off += h.Size()
 	}
 	return out
 }

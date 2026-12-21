@@ -125,6 +125,16 @@ func (idx *Index) ReadAt(seg logstate.SegmentMeta, p []byte, off int64) (int, er
 	return f.ReadAt(p, off)
 }
 
+// WriterPending reports whether a writer currently holds or is waiting for
+// Index.readMu. It does not retain the lock.
+func (idx *Index) WriterPending() bool {
+	if !idx.readMu.TryRLock() {
+		return true
+	}
+	idx.readMu.RUnlock()
+	return false
+}
+
 // InstallSegment acquires readMu for writing, installs meta and records into
 // state, registers meta's reader, and removes and closes any popped empty
 // head segment's reader.

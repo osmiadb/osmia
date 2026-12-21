@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 )
 
 type recovered struct {
@@ -198,7 +199,7 @@ func (rs *recoveryState) recoverSegment(path string, seq logstate.SegmentSeq, is
 	torn := false
 	off := headerEnd
 	for off < int64(len(data)) {
-		h, entries, err := decodeFrame(data[off:])
+		h, entries, err := walformat.DecodeFrame(data[off:])
 		if err != nil {
 			if isLast && tornTail(data[off:], off) {
 				torn = true
@@ -207,23 +208,23 @@ func (rs *recoveryState) recoverSegment(path string, seq logstate.SegmentSeq, is
 			return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s: %w", off, path, err))
 		}
 		for _, e := range entries {
-			num := logstate.ShardNum(e.shardNum)
+			num := e.ShardNum
 			st, ok := rs.shardsByNum[num]
 			if !ok {
-				return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s references unknown shard %d", off, path, e.shardNum))
+				return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s references unknown shard %d", off, path, e.ShardNum))
 			}
-			if e.lsn != st.Committed+1 {
-				return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s has shard %q LSN %d, expected %d", off, path, st.ID, e.lsn, st.Committed+1))
+			if e.LSN != st.Committed+1 {
+				return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s has shard %q LSN %d, expected %d", off, path, st.ID, e.LSN, st.Committed+1))
 			}
-			st.Committed = e.lsn
+			st.Committed = e.LSN
 			span, has := seg.Shards[num]
 			if !has {
-				span.First = e.lsn
+				span.First = e.LSN
 			}
-			span.Last = e.lsn
+			span.Last = e.LSN
 			seg.Shards[num] = span
 		}
-		off += h.size()
+		off += h.Size()
 		seg.Meta.End = off
 	}
 

@@ -3,7 +3,10 @@ package commitlog
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +16,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -367,3 +372,180 @@ func TestCloseJoinsAllOwnerErrors(t *testing.T) {
 type closerFunc func() error
 
 func (f closerFunc) Close() error { return f() }
+
+// TestReadShardReclaimedDuringRead forces concurrent segment reclamation
+// between readShard's frame header ReadAt and frame payload ReadAt after
+// FindShardSegment succeeded, verifying that readShard re-checks
+// FindShardSegment and reports the entry as dropped rather than missing on
+// disk.
+func TestReadShardReclaimedDuringRead(t *testing.T) {
+	mem := vfs.NewMem()
+	tmpSyncEntered := make(chan struct{})
+	tmpSyncRelease := make(chan struct{})
+	releaseTmpSync := sync.OnceFunc(func() { close(tmpSyncRelease) })
+	defer releaseTmpSync()
+
+	headerEntered := make(chan struct{})
+	headerRelease := make(chan struct{})
+	releaseHeader := sync.OnceFunc(func() { close(headerRelease) })
+	defer releaseHeader()
+
+	var armMu sync.Mutex
+	pauseTmpSync := false
+	pauseHeaderPath := ""
+
+	fsys := &vfstest.HookFS{
+		Base: mem,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Create(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{
+				Base: f,
+				OnSync: func(base vfs.File) error {
+					armMu.Lock()
+					hold := pauseTmpSync && filepath.Ext(name) == tmpSuffix
+					if hold {
+						pauseTmpSync = false
+					}
+					armMu.Unlock()
+					if hold {
+						close(tmpSyncEntered)
+						<-tmpSyncRelease
+					}
+					return base.Sync()
+				},
+			}, nil
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Open(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{
+				Base: f,
+				OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+					armMu.Lock()
+					hold := pauseHeaderPath != "" && name == pauseHeaderPath && len(p) == walformat.FrameHeaderSize
+					if hold {
+						pauseHeaderPath = ""
+					}
+					armMu.Unlock()
+					if hold {
+						close(headerEntered)
+						<-headerRelease
+					}
+					return base.ReadAt(p, off)
+				},
+			}, nil
+		},
+	}
+
+	c := mustOpen(t, fsys, Options{SegmentSize: 1 << 20})
+	s0 := mustShard(t, c, "shard_0")
+	s1 := mustShard(t, c, "shard_1")
+
+	// Register both shards in the newest segment header so their next entries
+	// share one segment without triggering a shard-registration rotation.
+	appendCommitted(t, s0, payload("s0", 1))
+	appendCommitted(t, s1, payload("s1", 1))
+	if err := s0.Checkpointed(1); err != nil {
+		t.Fatalf("s0.Checkpointed(1): %v", err)
+	}
+	if err := s1.Checkpointed(1); err != nil {
+		t.Fatalf("s1.Checkpointed(1): %v", err)
+	}
+
+	appendCommitted(t, s0, payload("s0", 2))
+	appendCommitted(t, s1, payload("s1", 2))
+	segs := segments(t, mem)
+	if len(segs) != 1 {
+		t.Fatalf("segments before checkpoint = %v, want 1 shared segment", segs)
+	}
+	targetSeg := filepath.Join(dir, segs[0])
+
+	// Checkpoint s0(2) so targetSeg stays pinned only by s1#2 and s0's
+	// checkpoint floor at 2 is already persisted.
+	if err := s0.Checkpointed(2); err != nil {
+		t.Fatalf("s0.Checkpointed(2): %v", err)
+	}
+
+	// Pause the next rotation segment's .tmp sync so InstallSegment cannot
+	// contend on readMu.Lock while we force TakeReclaimable behind readShard's
+	// header ReadAt.
+	armMu.Lock()
+	pauseTmpSync = true
+	armMu.Unlock()
+
+	step := c.state.AdvanceCheckpoint(s1.shard, 2)
+	adv, ok := step.(logstate.CheckpointAdvanced)
+	if !ok {
+		t.Fatalf("AdvanceCheckpoint(s1, 2) = %T, want CheckpointAdvanced", step)
+	}
+	rot, ok := adv.Rotation.(logstate.PendingRotation)
+	if !ok {
+		t.Fatalf("AdvanceCheckpoint(s1, 2) rotation = %T, want PendingRotation", adv.Rotation)
+	}
+	<-tmpSyncEntered
+
+	armMu.Lock()
+	pauseHeaderPath = targetSeg
+	armMu.Unlock()
+
+	startReclaim := make(chan struct{})
+	var cur cursor
+	var readErr error
+	w := testworkers.Start(3, func(idx int) error {
+		switch idx {
+		case 0:
+			_, readErr = c.readShard(s0.shard, &cur, 2)
+			return nil
+		case 1:
+			<-headerEntered
+			close(startReclaim)
+			return c.cp.remover.ReclaimEligible(s1.shard.ID(), 2)
+		default:
+			<-startReclaim
+			for !c.index.WriterPending() {
+				runtime.Gosched()
+			}
+			releaseHeader()
+			return nil
+		}
+	})
+	if err := w.Wait(); err != nil {
+		t.Fatalf("forced reclamation during read failed: %v", err)
+	}
+	releaseTmpSync()
+	if err := rot.Wait(); err != nil {
+		t.Fatalf("rotation wait: %v", err)
+	}
+
+	want := dropped(s0.shard.ID(), 2, 2).Error()
+	if !errors.Is(readErr, journal.ErrDataCorrupted) || errors.Is(readErr, fs.ErrNotExist) || readErr.Error() != want {
+		t.Fatalf("readShard error = %v, want %q", readErr, want)
+	}
+}
+
+// TestReadShardExternalDeleteReportsCorrupted verifies that an externally
+// deleted segment that is still indexed reports corruption wrapping
+// fs.ErrNotExist instead of a checkpoint drop.
+func TestReadShardExternalDeleteReportsCorrupted(t *testing.T) {
+	mem := vfs.NewMem()
+	c := mustOpen(t, mem, Options{SegmentSize: 1 << 20})
+	s0 := mustShard(t, c, "shard_0")
+	appendCommitted(t, s0, payload("s0", 1))
+	segs := segments(t, mem)
+	if len(segs) != 1 {
+		t.Fatalf("segments = %v, want 1", segs)
+	}
+	if err := mem.Remove(filepath.Join(dir, segs[0])); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	var cur cursor
+	_, err := c.readShard(s0.shard, &cur, 1)
+	if !errors.Is(err, journal.ErrDataCorrupted) || !errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), "checkpoint at LSN") {
+		t.Fatalf("readShard error after external delete = %v, want corrupted wrapping fs.ErrNotExist", err)
+	}
+}

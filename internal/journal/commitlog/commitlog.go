@@ -364,11 +364,11 @@ func (c *CommitLog) readFrameBatch(seg logstate.SegmentMeta, off int64, shardIDs
 			}
 			return nil, nextOff, where(err)
 		}
-		h, err := decodeFrameHeader(header)
+		h, err := walformat.DecodeFrameHeader(header)
 		if err != nil {
 			return nil, nextOff, where(err)
 		}
-		size := h.size()
+		size := h.Size()
 		if nextOff+size > seg.End {
 			return nil, nextOff, where(fmt.Errorf("the frame has %d bytes, and the committed frames of the segment end %d bytes after its start", size, seg.End-nextOff))
 		}
@@ -379,24 +379,23 @@ func (c *CommitLog) readFrameBatch(seg logstate.SegmentMeta, off int64, shardIDs
 			}
 			return nil, nextOff, where(err)
 		}
-		_, entries, err := decodeFrame(buf)
+		_, entries, err := walformat.DecodeFrame(buf)
 		if err != nil {
 			return nil, nextOff, where(err)
 		}
 		var frame []FrameEntry
 		for _, e := range entries {
-			num := logstate.ShardNum(e.shardNum)
-			if e.lsn > targets[num] {
+			if e.LSN > targets[e.ShardNum] {
 				continue
 			}
-			id, ok := shardIDs[num]
+			id, ok := shardIDs[e.ShardNum]
 			if !ok {
-				return nil, nextOff, where(fmt.Errorf("frame entry references unknown shard number %d", e.shardNum))
+				return nil, nextOff, where(fmt.Errorf("frame entry references unknown shard number %d", e.ShardNum))
 			}
 			frame = append(frame, FrameEntry{
 				ShardID: id,
-				LSN:     e.lsn,
-				Data:    bytes.Clone(e.data),
+				LSN:     e.LSN,
+				Data:    bytes.Clone(e.Data),
 			})
 		}
 		if len(frame) > 0 {
@@ -462,11 +461,11 @@ func readShardFrames(idx *segindex.Index, cur *cursor, shardNum logstate.ShardNu
 			}
 			return nil, where(err)
 		}
-		h, err := decodeFrameHeader(header)
+		h, err := walformat.DecodeFrameHeader(header)
 		if err != nil {
 			return nil, where(err)
 		}
-		size := h.size()
+		size := h.Size()
 		if cur.off+size > seg.End {
 			return nil, where(fmt.Errorf("the frame has %d bytes, and the committed frames of the segment end %d bytes after its start", size, seg.End-cur.off))
 		}
@@ -477,19 +476,19 @@ func readShardFrames(idx *segindex.Index, cur *cursor, shardNum logstate.ShardNu
 			}
 			return nil, where(err)
 		}
-		_, entries, err := decodeFrame(buf)
+		_, entries, err := walformat.DecodeFrame(buf)
 		if err != nil {
 			return nil, where(err)
 		}
 		for _, e := range entries {
-			if logstate.ShardNum(e.shardNum) != shardNum || e.lsn < expectedNext {
+			if e.ShardNum != shardNum || e.LSN < expectedNext {
 				continue
 			}
-			if e.lsn != expectedNext {
-				return nil, where(fmt.Errorf("the frame has shard entry at LSN %d, expected %d", e.lsn, expectedNext))
+			if e.LSN != expectedNext {
+				return nil, where(fmt.Errorf("the frame has shard entry at LSN %d, expected %d", e.LSN, expectedNext))
 			}
-			out = append(out, readEntry{lsn: e.lsn, data: e.data})
-			expectedNext = e.lsn + 1
+			out = append(out, readEntry{lsn: e.LSN, data: e.Data})
+			expectedNext = e.LSN + 1
 		}
 		cur.off += size
 		read += size

@@ -13,7 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
-func buildSegment(seq uint64, shards []shardRecord, groups ...[]frameEntry) []byte {
+func buildSegment(seq uint64, shards []shardRecord, groups ...[]walformat.FrameEntry) []byte {
 	data := encodeSegmentHeader(seq, shards)
 	for _, g := range groups {
 		if len(g) == 0 {
@@ -21,7 +21,7 @@ func buildSegment(seq uint64, shards []shardRecord, groups ...[]frameEntry) []by
 		}
 		buf := make([]byte, walformat.FrameHeaderSize)
 		for _, e := range g {
-			buf = walformat.AppendEntry(buf, walformat.ShardNum(e.shardNum), e.lsn, e.data)
+			buf = walformat.AppendEntry(buf, e.ShardNum, e.LSN, e.Data)
 		}
 		walformat.SealFrame(buf, len(g))
 		data = append(data, buf...)
@@ -34,9 +34,9 @@ func FuzzDecodeSegment(f *testing.F) {
 		{shardNum: 1, shardID: "meta", committed: 2, checkpointed: 1},
 		{shardNum: 2, shardID: "shard_0", committed: 0, checkpointed: 0},
 	}
-	valid := buildSegment(5, shards, []frameEntry{
-		{shardNum: 1, lsn: 3, data: []byte("a")},
-		{shardNum: 2, lsn: 1, data: []byte("bc")},
+	valid := buildSegment(5, shards, []walformat.FrameEntry{
+		{ShardNum: 1, LSN: 3, Data: []byte("a")},
+		{ShardNum: 2, LSN: 1, Data: []byte("bc")},
 	})
 	f.Add(valid)
 	f.Add(valid[:len(valid)-3])
@@ -65,23 +65,23 @@ func FuzzDecodeSegment(f *testing.F) {
 		fuzzcheck.SameBytes(t, "segment header", data[:start], encodeSegmentHeader(5, recs))
 		off := start
 		for off < int64(len(data)) {
-			var h frameHeader
-			var entries []frameEntry
+			var h walformat.FrameHeader
+			var entries []walformat.FrameEntry
 			fuzzcheck.Alloc(t, len(data[off:]), func() {
-				h, entries, err = decodeFrame(data[off:])
+				h, entries, err = walformat.DecodeFrame(data[off:])
 			})
 			if err != nil {
 				break
 			}
-			if h.ext == 0 {
+			if h.Ext == 0 {
 				buf := make([]byte, walformat.FrameHeaderSize)
 				for _, e := range entries {
-					buf = walformat.AppendEntry(buf, walformat.ShardNum(e.shardNum), e.lsn, e.data)
+					buf = walformat.AppendEntry(buf, e.ShardNum, e.LSN, e.Data)
 				}
 				walformat.SealFrame(buf, len(entries))
-				fuzzcheck.SameBytes(t, "commitlog frame", data[off:off+h.size()], buf)
+				fuzzcheck.SameBytes(t, "commitlog frame", data[off:off+h.Size()], buf)
 			}
-			off += h.size()
+			off += h.Size()
 		}
 	})
 }
@@ -195,16 +195,16 @@ func FuzzDecodeFrame(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, mode byte, raw []byte) {
 		check := func(b []byte) {
-			var h frameHeader
-			var entries []frameEntry
+			var h walformat.FrameHeader
+			var entries []walformat.FrameEntry
 			var err error
 			fuzzcheck.Alloc(t, len(b), func() {
-				h, entries, err = decodeFrame(b)
+				h, entries, err = walformat.DecodeFrame(b)
 			})
-			var hdr frameHeader
+			var hdr walformat.FrameHeader
 			var hdrErr error
 			fuzzcheck.Alloc(t, len(b), func() {
-				hdr, hdrErr = decodeFrameHeader(b)
+				hdr, hdrErr = walformat.DecodeFrameHeader(b)
 			})
 			_, _ = FrameEntries(b)
 			_, _, _ = FrameFirstLSN(b)
@@ -212,25 +212,25 @@ func FuzzDecodeFrame(f *testing.F) {
 				return
 			}
 			if hdrErr != nil || hdr != h {
-				t.Fatalf("decodeFrame succeeded with header %+v, but decodeFrameHeader gave %+v, %v", h, hdr, hdrErr)
+				t.Fatalf("DecodeFrame succeeded with header %+v, but DecodeFrameHeader gave %+v, %v", h, hdr, hdrErr)
 			}
-			if h.size() > int64(len(b)) {
-				t.Fatalf("decodeFrame size %d exceeds input %d", h.size(), len(b))
+			if h.Size() > int64(len(b)) {
+				t.Fatalf("DecodeFrame size %d exceeds input %d", h.Size(), len(b))
 			}
-			if len(entries) != int(h.count) {
-				t.Fatalf("decodeFrame returned %d entries, header count %d", len(entries), h.count)
+			if len(entries) != int(h.Count) {
+				t.Fatalf("DecodeFrame returned %d entries, header count %d", len(entries), h.Count)
 			}
 			firstLSN, firstCount, firstErr := FrameFirstLSN(b)
-			if firstErr != nil || firstLSN != entries[0].lsn || firstCount != len(entries) {
-				t.Fatalf("FrameFirstLSN = (%d, %d, %v), want (%d, %d, nil)", firstLSN, firstCount, firstErr, entries[0].lsn, len(entries))
+			if firstErr != nil || firstLSN != entries[0].LSN || firstCount != len(entries) {
+				t.Fatalf("FrameFirstLSN = (%d, %d, %v), want (%d, %d, nil)", firstLSN, firstCount, firstErr, entries[0].LSN, len(entries))
 			}
-			if h.ext == 0 {
+			if h.Ext == 0 {
 				buf := make([]byte, walformat.FrameHeaderSize)
 				for _, e := range entries {
-					buf = walformat.AppendEntry(buf, walformat.ShardNum(e.shardNum), e.lsn, e.data)
+					buf = walformat.AppendEntry(buf, e.ShardNum, e.LSN, e.Data)
 				}
 				walformat.SealFrame(buf, len(entries))
-				fuzzcheck.SameBytes(t, "commitlog frame", b[:h.size()], buf)
+				fuzzcheck.SameBytes(t, "commitlog frame", b[:h.Size()], buf)
 			}
 		}
 		check(raw)
@@ -278,12 +278,12 @@ func FuzzTornTail(f *testing.F) {
 	f.Add([]byte("\xff\xff\x00\x00\xfe"), uint16(70))
 	f.Fuzz(func(t *testing.T, input []byte, cut uint16) {
 		shards := []shardRecord{{shardNum: 1, shardID: "shard_0"}}
-		var groups [][]frameEntry
+		var groups [][]walformat.FrameEntry
 		var lsn logentry.LSN = 1
 		for g := range bytes.SplitSeq(input, []byte{0xff}) {
-			var frame []frameEntry
+			var frame []walformat.FrameEntry
 			for e := range bytes.SplitSeq(g, []byte{0xfe}) {
-				frame = append(frame, frameEntry{shardNum: 1, lsn: lsn, data: e})
+				frame = append(frame, walformat.FrameEntry{ShardNum: 1, LSN: lsn, Data: e})
 				lsn++
 			}
 			groups = append(groups, frame)
@@ -295,9 +295,9 @@ func FuzzTornTail(f *testing.F) {
 		}
 		at := hdrLen + int(cut)%(len(data)-hdrLen+1)
 		off := int64(hdrLen)
-		var kept []frameEntry
+		var kept []walformat.FrameEntry
 		for off < int64(at) {
-			h, entries, err := decodeFrame(data[off:at])
+			h, entries, err := walformat.DecodeFrame(data[off:at])
 			if err != nil {
 				if !tornTail(data[off:at], off) {
 					t.Fatalf("cut at %d of %d bytes was not recognized as tornTail (off=%d)", at, len(data), off)
@@ -305,7 +305,7 @@ func FuzzTornTail(f *testing.F) {
 				break
 			}
 			kept = append(kept, entries...)
-			off += h.size()
+			off += h.Size()
 		}
 		if off == int64(at) && len(kept) == 0 && at > hdrLen {
 			t.Fatalf("cut at %d kept no entries without error", at)

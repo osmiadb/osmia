@@ -40,9 +40,6 @@ type tableScanner struct {
 // withWant sets the LIMIT row want for s while fn runs, and restores any
 // previous entry or deletes it on return.
 func (sc *tableScanner) withWant(s *plan.Scan, want uint64, residual bool, fn func() error) error {
-	if sc.wants == nil {
-		sc.wants = map[*plan.Scan]scanWant{}
-	}
 	prev, had := sc.wants[s]
 	sc.wants[s] = scanWant{n: want, residual: residual}
 	defer func() {

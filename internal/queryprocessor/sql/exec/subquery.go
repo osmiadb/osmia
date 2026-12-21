@@ -69,7 +69,7 @@ func (sr *subqueryRunner) Run(q bind.SubqueryRef, row []types.Value, env *bind.E
 //
 //exhaustruct:enforce
 type subRun struct {
-	run     run
+	run     *run
 	queries *queryRunner
 	env     bind.Env
 	frame   bind.Frame

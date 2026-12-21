@@ -596,20 +596,10 @@ func (r *run) shared() runShared {
 	}
 }
 
-// initRunLevel wires dst's level-scoped sub-executors using shared
-// statement-wide state and working-memory account acct. Callers allocate dst
-// at its final address (for example &sr.run) so method values such as dst.rows
-// bind directly to dst.
-func initRunLevel(dst *run, shared runShared, acct *account.Statement) {
-	dst.tx = shared.tx
-	dst.acct = acct
-	dst.lead = shared.lead
-	dst.tables = shared.tables
-	dst.cursors = shared.cursors
-	dst.fences = shared.fences
-	dst.paths = shared.paths
-	dst.semis = shared.semis
-	dst.scanner = &tableScanner{
+// newLevelRun builds a level-scoped run and its sub-executors using shared
+// statement-wide state and working-memory account acct.
+func newLevelRun(shared runShared, acct *account.Statement) *run {
+	scanner := &tableScanner{
 		tx:        shared.tx,
 		acct:      acct,
 		tables:    shared.tables,
@@ -619,40 +609,58 @@ func initRunLevel(dst *run, shared runShared, acct *account.Statement) {
 		wants:     shared.wants,
 		lacksLate: shared.lacksLate,
 	}
-	dst.pages = &pageExecutor{
+	pages := &pageExecutor{
 		tx:      shared.tx,
 		acct:    acct,
 		tables:  shared.tables,
-		scanner: dst.scanner,
+		scanner: scanner,
 		paths:   shared.paths,
 		semis:   shared.semis,
 	}
-	dst.groups = &groupExecutor{
+	groups := &groupExecutor{
 		tx:              shared.tx,
 		acct:            acct,
 		lead:            shared.lead,
-		scanner:         dst.scanner,
+		scanner:         scanner,
 		hasSubqueries:   shared.hasSubqueries,
 		excludingFenced: shared.excludingFenced,
 		bucketsMade:     shared.bucketsMade,
-		runRows:         dst.rows,
+		runRows:         nil,
 	}
-	dst.sorts = &sortExecutor{
+	sorts := &sortExecutor{
 		tx:              shared.tx,
 		acct:            acct,
 		lead:            shared.lead,
 		sorts:           shared.sorts,
 		hasSubqueries:   shared.hasSubqueries,
 		excludingFenced: shared.excludingFenced,
-		runRows:         dst.rows,
+		runRows:         nil,
 	}
-	dst.sub = &subqueryRunner{
+	sub := &subqueryRunner{
 		acct:       acct,
 		subqueries: shared.subqueries,
 		subs:       shared.subs,
 		runs:       shared.runs,
 		newSubRun:  shared.newSubRun,
 	}
+	r := &run{
+		tx:      shared.tx,
+		acct:    acct,
+		lead:    shared.lead,
+		tables:  shared.tables,
+		cursors: shared.cursors,
+		fences:  shared.fences,
+		paths:   shared.paths,
+		semis:   shared.semis,
+		sub:     sub,
+		scanner: scanner,
+		pages:   pages,
+		groups:  groups,
+		sorts:   sorts,
+	}
+	groups.runRows = r.rows
+	sorts.runRows = r.rows
+	return r
 }
 
 // newRun returns the run of the plan p of a statement in tx, with the
@@ -703,7 +711,7 @@ func newIsolatedRun(tx ReadContext, acct *account.Statement, lead Leader, subque
 		return pr.rows(subqueries[subIdx], &penv, nil, fn)
 	}
 	semis := &semiPlanner{tx: tx, acct: acct, tables: tables, semis: nil, owned: nil, pull: pull}
-	r := new(run)
+	var r *run
 	shared := runShared{
 		tx:              tx,
 		lead:            lead,
@@ -723,18 +731,23 @@ func newIsolatedRun(tx ReadContext, acct *account.Statement, lead Leader, subque
 		runs:            make([]*subRun, len(subqueries)),
 		newSubRun:       func(scope *account.Statement) *subRun { return r.newChildSubRun(scope) },
 	}
-	initRunLevel(r, shared, acct)
+	r = newLevelRun(shared, acct)
 	return r
 }
 
 // newChildSubRun creates a child subRun sharing r's statement-scoped caches and
-// planners while binding working-memory accounting to scope. It allocates sr
-// before wiring sr.run so method values bound inside initRunLevel capture
-// &sr.run directly rather than a copied temporary.
+// planners while binding working-memory accounting to scope.
 func (r *run) newChildSubRun(scope *account.Statement) *subRun {
-	sr := new(subRun)
-	initRunLevel(&sr.run, r.shared(), scope)
-	sr.queries = sr.run.queryRunner()
+	child := newLevelRun(r.shared(), scope)
+	sr := &subRun{
+		run:     child,
+		queries: child.queryRunner(),
+		env:     bind.Env{},
+		frame:   bind.Frame{},
+		fn:      nil,
+		hold:    nil,
+		busy:    false,
+	}
 	sr.hold = sr.holdRow
 	return sr
 }

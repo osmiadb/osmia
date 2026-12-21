@@ -271,7 +271,7 @@ func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) 
 // does, by the rows of the page: past the boundary of tok when present, in
 // the reverse order of the key when reverse is true, up to the cutoff
 // scanLimit of the page.
-func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *bind.Env, tok opt.Val[decodedPageToken], reverse bool, scanLimit int64) error {
+func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *bind.Env, tok opt.Val[decodedPageToken], reverse bool, scanLimit access.PageScanLimit) error {
 	s := pp.Scan
 	pending := r.pendingSemis(s)
 	if len(pending) == 0 {
@@ -429,7 +429,7 @@ var pullSeed = maphash.MakeSeed()
 func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
-		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, countScanLimit(o.ScanLimit), 0, false, []int{}, nil
+		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, []int{}, nil
 		_, err := access.ScanBitmapPage(tx, acct, r.table(s.Table.TableRef), o, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
@@ -442,7 +442,7 @@ func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitma
 func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
-		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
+		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columnar = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, nil
 		_, err := access.ScanCrossLinkPage(tx, acct, r.table(s.Table.TableRef), o, func(codec.Row, types.Value, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
@@ -468,9 +468,9 @@ func (r *run) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, 
 // scan whose ScanLimit is limit: the count of a page stops where the page
 // stops, and the count of a scan without a cutoff stops at the cutoff of a
 // page.
-func countScanLimit(limit int64) int64 {
-	if limit == access.PageScanNoLimit {
-		return 0
+func countScanLimit(limit access.PageScanLimit) access.PageScanLimit {
+	if limit.IsUnlimited() {
+		return access.DefaultPageScanLimit()
 	}
 	return limit
 }

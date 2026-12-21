@@ -1318,28 +1318,17 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	where := usedWhere(bp.Where, env)
 
 	if clo := bp.CrossLinkOrder; clo != nil {
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, semis, empty, err := r.splitCrossLinkOrderWhere(where, clo, left, env, getAcct, rowSource)
+		opts, semis, scope, empty, err := crossLinkOrderOptions(r, s, left, env, false)
+		defer scope.release()
 		if err != nil || empty {
 			return err
 		}
-		hop := r.accessLinkHop(clo.Hop)
-		opts := access.CrossLinkPageOptions{
-			Hop:              hop,
-			OrderIndexID:     clo.OrderIndexID,
-			Desc:             clo.Desc,
-			NullsFirst:       clo.NullsFirst,
-			PKDesc:           bp.OrderPKDesc,
-			OrderLower:       orderLower,
-			OrderUpper:       orderUpper,
-			OrderNullOnly:    orderNullOnly,
-			OrderExcludeNull: orderExcludeNull,
-			LazyLinks:        lazyLinks,
-			ScanLimit:        access.PageScanNoLimit,
-			OrderSource:      clo.OrderSource,
-			RowSource:        rowSource,
-		}
-		if opts.Where, err = r.chooseBitmapSemis(s, remWhere, semis, env, r.crossLinkPageCount(s, opts)); err != nil {
+		opts.ScanLimit = access.UnlimitedPageScan()
+		if opts.Where, err = r.chooseBitmapSemis(s, opts.Where, semis, env, r.crossLinkPageCount(s, opts)); err != nil {
 			return err
+		}
+		if w, ok := r.wants[s]; ok {
+			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
 		_, err = access.ScanCrossLinkPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
 			if more, err := fn(row, size); err != nil || !more {
@@ -1361,13 +1350,13 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		if err != nil || empty {
 			return err
 		}
-		opts.ScanLimit = access.PageScanNoLimit
+		opts.ScanLimit = access.UnlimitedPageScan()
 		if opts.Where, err = r.chooseBitmapSemis(s, opts.Where, semis, env, r.bitmapPageCount(s, opts)); err != nil {
 			return err
 		}
 		opts.Columns = s.ColumnsIn(env)
 		if w, ok := r.wants[s]; ok {
-			opts.Want, opts.Residual = w.n, w.residual
+			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
 		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row codec.Row, size int) (access.PageAction, error) {
 			if more, err := fn(row, size); err != nil || !more {

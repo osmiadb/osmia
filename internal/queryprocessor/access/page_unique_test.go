@@ -136,7 +136,7 @@ func TestScanPageInTheOrderOfAUniqueConstraintKeepsWhereAndLinks(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, items, where, lazy, uq := uniqueOrderTables(t)
-			opts := PageScanOptions{Where: where, ScanLimit: PageScanNoLimit}
+			opts := PageScanOptions{Where: where, ScanLimit: UnlimitedPageScan()}
 			if c.links {
 				opts.LazyLinks = lazy
 			}
@@ -169,7 +169,7 @@ func TestScanPageInTheOrderOfAUniqueConstraintKeepsWhereAndLinks(t *testing.T) {
 	t.Run("cutoff at a row out of where", func(t *testing.T) {
 		tx, items, where, _, uq := uniqueOrderTables(t)
 		var got []int64
-		res, err := ScanPage(source.TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, nil, PageScanOptions{Reverse: true, Where: where, ScanLimit: 1}, func(row codec.Row, _ int) (PageAction, error) {
+		res, err := ScanPage(source.TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, nil, PageScanOptions{Reverse: true, Where: where, ScanLimit: BytesPageScanLimit(1)}, func(row codec.Row, _ int) (PageAction, error) {
 			got = append(got, row.Values[0].AsInt64())
 			return PageContinue, nil
 		})

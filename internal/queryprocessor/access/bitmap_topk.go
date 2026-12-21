@@ -70,22 +70,23 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		}
 	}
 	residual := s.opts.Residual || len(s.probes) > 0
+	want, hasWant := s.opts.Want.Get()
 	var (
 		after *topEntry
 		// grown is the capacity of the next selection of a scan whose
 		// caller can drop the rows that it passes.
-		grown = min(s.opts.Want, uint64(maxCapacity))
+		grown = min(want, uint64(maxCapacity))
 	)
 	for {
 		capacity := 0
 		switch {
 		case s.mode == PageLookahead && len(s.probes) == 0:
 			capacity = 1
-		case s.opts.Want == 0 || residual && bm.Cardinality() <= SmallCandidateLimit():
+		case !hasWant || residual && bm.Cardinality() <= SmallCandidateLimit():
 		case residual:
 			capacity = int(grown)
 		default:
-			capacity = int(min(s.opts.Want-min(s.rows, s.opts.Want-1), uint64(maxCapacity)))
+			capacity = int(min(want-min(s.rows, want-1), uint64(maxCapacity)))
 		}
 		sel, err := s.selectTop(bm, g, capacity, after)
 		if err != nil {

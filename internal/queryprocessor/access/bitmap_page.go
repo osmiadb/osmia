@@ -40,22 +40,68 @@ type BitmapPageBoundary struct {
 	SkipOrderValue bool
 }
 
-// PageScanNoLimit disables the per-page scanned-byte cutoff in ScanBitmapPage
-// (used for non-paginated ORDER BY scans over single-column bitmap indexes).
-const PageScanNoLimit int64 = -1
+// NullOrderMode selects whether an index-ordered page scan walks both NULL
+// and non-NULL entries, NULL entries only, or non-NULL entries only. The zero
+// value is invalid and rejected by buildOrderPagePhases.
+type NullOrderMode uint8
 
-// BitmapPageOptions configures ScanBitmapPage.
-type BitmapPageOptions struct {
+const (
+	// NullOrderAll walks both NULL and non-NULL entries.
+	NullOrderAll NullOrderMode = iota + 1
+	// NullOrderOnly restricts the 0x00 walk to NULL entries only.
+	NullOrderOnly
+	// NullOrderExclude excludes NULL entries from the 0x00 walk.
+	NullOrderExclude
+)
+
+// Narrow combines m with constraint. ok is false when m and constraint are
+// disjoint (NullOrderOnly and NullOrderExclude) or when either mode is
+// invalid.
+func (m NullOrderMode) Narrow(constraint NullOrderMode) (next NullOrderMode, ok bool) {
+	switch m {
+	case NullOrderAll:
+		switch constraint {
+		case NullOrderAll, NullOrderOnly, NullOrderExclude:
+			return constraint, true
+		}
+	case NullOrderOnly:
+		switch constraint {
+		case NullOrderAll, NullOrderOnly:
+			return NullOrderOnly, true
+		case NullOrderExclude:
+			return NullOrderOnly, false
+		}
+	case NullOrderExclude:
+		switch constraint {
+		case NullOrderAll, NullOrderExclude:
+			return NullOrderExclude, true
+		case NullOrderOnly:
+			return NullOrderExclude, false
+		}
+	}
+	return 0, false
+}
+
+// OrderPageOptions holds the pagination options shared by ScanBitmapPage and
+// ScanCrossLinkPage.
+//
+// # Invariants
+//   - NullOrder must be NullOrderAll, NullOrderOnly, or NullOrderExclude; the
+//     zero value is rejected.
+//   - ScanLimit's zero value applies the default per-page cutoff; custom byte
+//     cutoffs must be positive.
+//   - When Want is Some(n), n must be positive.
+//   - When Residual is true, scan-layer Want early stopping is disabled
+//     because post-scan residual filter evaluation can discard emitted rows.
+//
+//exhaustruct:enforce
+type OrderPageOptions struct {
 	// OrderIndexID is the single-column scalar/REF bitmap index ID for <col>.
 	OrderIndexID ids.IndexID
 	// Desc is true for ORDER BY <col> DESC.
 	Desc bool
 	// NullsFirst is true for ORDER BY <col> ... NULLS FIRST.
 	NullsFirst bool
-	// ThenBy holds the scalar bitmap indexes of the ORDER BY columns after
-	// <col>, which order the rows of one value of <col> before the primary
-	// key does.
-	ThenBy []scanplan.OrderCol[catalog.ReadSource]
 	// PKDesc is true when the completed <pk...> tie-break is descending.
 	PKDesc bool
 	// Reverse walks in the opposite of the query's ORDER BY direction
@@ -68,26 +114,70 @@ type BitmapPageOptions struct {
 	// OrderIndexID (excluding NULL when non-empty) so single-column WHERE
 	// bounds on the ORDER BY column stay page-scoped for OCC.
 	OrderLower, OrderUpper []scanplan.Bound[types.Value]
-	// OrderNullOnly restricts the 0x00 walk to NULL entries only.
-	OrderNullOnly bool
-	// OrderExcludeNull excludes NULL entries from the 0x00 walk.
-	OrderExcludeNull bool
+	// NullOrder selects whether the 0x00 walk includes NULL entries, non-NULL
+	// entries, or both.
+	NullOrder NullOrderMode
 	// Where optionally filters rows by a 3-valued bitmap predicate.
 	Where BitmapPredicate
 	// LazyLinks optionally filters rows with adaptive cross-link predicates.
 	LazyLinks []AdaptiveLinkPred
+	// OrderSource attributes 0x00 range reads on OrderIndexID for OCC.
+	OrderSource catalog.ReadSource
+	// RowSource attributes row_id_map, table_row, and 0x01 reads for OCC.
+	RowSource catalog.ReadSource
+	// ScanLimit selects the per-page scanned-byte cutoff policy. Its zero
+	// value applies PageScanMaxBytes (or the test-only small cutoff).
+	ScanLimit PageScanLimit
+	// Want is the most rows that the caller takes from the scan, counting
+	// the row after a page that tells it the page has more, or None when it
+	// takes every row.
+	Want opt.Val[uint64]
+	// Residual is true when the caller drops some of the rows that the scan
+	// gives it, so Want disables scan-layer early stopping.
+	Residual bool
+	// Columnar, when it is not nil, serves sealed candidate metadata from the
+	// columnar projection of the table.
+	Columnar source.ColumnarSource
+}
+
+// validate checks NullOrder, ScanLimit, and Want invariants and returns the
+// resolved scanned-byte cutoff.
+func (o OrderPageOptions) validate() (opt.Val[int64], error) {
+	switch o.NullOrder {
+	case NullOrderAll, NullOrderOnly, NullOrderExclude:
+	default:
+		return opt.None[int64](), fmt.Errorf("invalid null order mode %d", o.NullOrder)
+	}
+	if w, ok := o.Want.Get(); ok && w == 0 {
+		return opt.None[int64](), fmt.Errorf("page scan want must be positive when set")
+	}
+	return o.ScanLimit.resolve()
+}
+
+// wantReached reports whether the scan must stop early after emitting emitted
+// rows. It always returns false when Residual is true.
+func (o OrderPageOptions) wantReached(emitted uint64) bool {
+	if o.Residual {
+		return false
+	}
+	want, ok := o.Want.Get()
+	return ok && emitted >= want
+}
+
+// BitmapPageOptions configures ScanBitmapPage.
+//
+//exhaustruct:enforce
+type BitmapPageOptions struct {
+	OrderPageOptions
+	// ThenBy holds the scalar bitmap indexes of the ORDER BY columns after
+	// <col>, which order the rows of one value of <col> before the primary
+	// key does.
+	ThenBy []scanplan.OrderCol[catalog.ReadSource]
 	// ExtraNullWhere optionally identifies additional row IDs that belong to
 	// the NULL group (used for nullable composite PK-shortcut ORDER BY such as
 	// ORDER BY s.milestone.project_id where milestone_no IS NULL short-circuits
 	// the expression to NULL). It takes no ThenBy.
 	ExtraNullWhere BitmapPredicate
-	// OrderSource attributes 0x00 range reads on OrderIndexID for OCC.
-	OrderSource catalog.ReadSource
-	// RowSource attributes row_id_map, table_row, and 0x01 reads for OCC.
-	RowSource catalog.ReadSource
-	// ScanLimit overrides PageScanMaxBytes when positive; PageScanNoLimit
-	// disables the scanned-byte cutoff.
-	ScanLimit int64
 	// Columns holds the positions of the columns that the caller reads, or is
 	// nil for every column, as BitmapScanOptions.Columns says. When the keys
 	// hold each of them, none is a column of the primary key, ThenBy is
@@ -95,16 +185,6 @@ type BitmapPageOptions struct {
 	// <col> in the order of their row IDs instead of their primary keys, and
 	// reads no row_id_map. So a caller that pages gives no Columns.
 	Columns []int
-	// Want is the most rows that the caller takes from the scan, counting
-	// the row after a page that tells it the page has more, or 0 when it
-	// takes every row.
-	Want uint64
-	// Residual is true when the caller drops some of the rows that the scan
-	// gives it, so Want does not bound the rows that the scan reads.
-	Residual bool
-	// Columnar, when it is not nil, gives the values of the ORDER BY columns
-	// of the sealed candidates from the columnar projection of the table.
-	Columnar source.ColumnarSource
 }
 
 // BitmapPageResult reports the outcome of ScanBitmapPage.
@@ -339,7 +419,7 @@ func (s *orderScan) anyMatch(g *bitmap.RoaringBitmap, encVal []byte) (bool, erro
 	return found, loopErr
 }
 
-func orderPhaseOptsFromBitmap(opts BitmapPageOptions) orderPhaseOptions {
+func orderPhaseOptsFromOrder(opts OrderPageOptions) orderPhaseOptions {
 	var b opt.Val[orderBoundary]
 	if opts.Boundary != nil {
 		b = opt.Some(orderBoundary{
@@ -349,10 +429,9 @@ func orderPhaseOptsFromBitmap(opts BitmapPageOptions) orderPhaseOptions {
 		})
 	}
 	return orderPhaseOptions{
-		orderLower:       opts.OrderLower,
-		orderUpper:       opts.OrderUpper,
-		orderNullOnly:    opts.OrderNullOnly,
-		orderExcludeNull: opts.OrderExcludeNull,
-		boundary:         b,
+		orderLower: opts.OrderLower,
+		orderUpper: opts.OrderUpper,
+		nullOrder:  opts.NullOrder,
+		boundary:   b,
 	}
 }

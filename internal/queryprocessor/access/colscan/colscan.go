@@ -504,6 +504,39 @@ func (c *Scan) ReadGroup(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, firs
 	return nil
 }
 
+// ReadPKs iterates the candidates of fileBM in g from the .cpart files,
+// reading only row IDs and encoded primary keys (no data columns), and invokes
+// visit for each clean candidate row.
+func (c *Scan) ReadPKs(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, visit func(rid ids.RowID, pk []byte) error) error {
+	if err := c.acct.Pass(0); err != nil {
+		return err
+	}
+	reader, err := g.Part.RowGroup(g.RowGroup)
+	if err != nil {
+		return err
+	}
+	sys := colpart.SysRowIDs | colpart.SysPKs
+	end := int(g.Span.StartRow + g.Span.RowCount)
+	for start := int(g.Span.StartRow); start < end; start += colpart.MaxBatchRows {
+		n := min(colpart.MaxBatchRows, end-start)
+		if err := reader.Read(&c.batch, start, n, nil, sys); err != nil {
+			return err
+		}
+		b := &c.batch
+		for i := range b.Len {
+			rid := b.RowIDs[i]
+			pk := b.PKs.At(i)
+			if !fileBM.Contains(uint64(rid)) || ct.dirty[string(pk)] {
+				continue
+			}
+			if err := visit(rid, pk); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // HasRows reports whether the tenant of t has a row in the state of tx: a
 // key of its row_id_map. It records no read.
 func HasRows(tx source.ScanSource, t codec.Table) (bool, error) {

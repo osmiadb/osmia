@@ -110,11 +110,26 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 	tx := newSortedTxn(m, prefix)
 	var got []int64
 	res, err := ScanBitmapPage(source.TransactionalScan(tx, tx), statement(t), tbl, BitmapPageOptions{
-		OrderIndexID: idxB,
-		Where:        EqPred{IndexID: idxA, Value: types.Int64Value(1)},
-		ScanLimit:    PageScanNoLimit,
-		Want:         10,
-		Residual:     true,
+		OrderIndexID:   idxB,
+		Desc:           false,
+		NullsFirst:     false,
+		PKDesc:         false,
+		Reverse:        false,
+		Boundary:       nil,
+		OrderLower:     nil,
+		OrderUpper:     nil,
+		NullOrder:      NullOrderAll,
+		Where:          EqPred{IndexID: idxA, Value: types.Int64Value(1)},
+		LazyLinks:      nil,
+		OrderSource:    nil,
+		RowSource:      nil,
+		ScanLimit:      UnlimitedPageScan(),
+		Want:           opt.Some(uint64(10)),
+		Residual:       true,
+		Columnar:       nil,
+		ThenBy:         nil,
+		ExtraNullWhere: nil,
+		Columns:        nil,
 	}, func(row codec.Row, _ int) (PageAction, error) {
 		if id := row.Values[0].AsInt64(); id%1000 == 999 {
 			got = append(got, id)

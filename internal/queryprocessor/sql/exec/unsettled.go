@@ -255,11 +255,12 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageT
 		}
 		opts.Boundary = opt.Some(bnd)
 	}
-	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (pageEnd, error) {
 		opts.Reverse = reverse
-		return access.ScanUnsettled(r.tx.eventSource(), r.acct, owner, false, kt, rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		res, err := access.ScanUnsettled(r.tx.eventSource(), r.acct, owner, false, kt, rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(codec.Row{Values: values}, size)
 		})
+		return scanPageEnd(res), err
 	}
 	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }

@@ -585,7 +585,7 @@ func (r *run) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Wri
 		}
 		return nil
 	}
-	if limit > 0 && s.Bitmap != nil && len(s.Bitmap.OrderBy) > 0 {
+	if limit > 0 && s.Bitmap != nil && (len(s.Bitmap.OrderBy) > 0 || s.Bitmap.CrossLinkOrder != nil) {
 		_, hasWhere := where.Get()
 		r.wants[s] = scanWant{n: uint64(limit), residual: hasWhere && !s.Bitmap.Exact}
 		defer delete(r.wants, s)

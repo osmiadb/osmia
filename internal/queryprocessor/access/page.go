@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -29,6 +30,78 @@ const PageScanMaxBytes int64 = 64 << 20
 // cutoff of the test-only build: a load of small rows then reaches the
 // cutoff, also before the first row of WHERE of a page.
 const smallPageScanBytes = 256
+
+// PageScanLimitMode selects the per-page scanned-byte cutoff policy.
+type PageScanLimitMode uint8
+
+const (
+	// PageScanLimitDefault applies the default per-page cutoff (64 MiB in
+	// production builds).
+	PageScanLimitDefault PageScanLimitMode = iota
+	// PageScanLimitNone disables the per-page scanned-byte cutoff.
+	PageScanLimitNone
+	// PageScanLimitBytes applies an explicit positive byte cutoff.
+	PageScanLimitBytes
+)
+
+// PageScanLimit configures the per-page scanned-byte cutoff without magic
+// numeric sentinels. Its zero value applies PageScanLimitDefault, so omitting
+// it never disables the byte cutoff guard.
+//
+// # Invariants
+//   - PageScanLimitDefault and PageScanLimitNone carry no byte value.
+//   - PageScanLimitBytes carries a positive byte value.
+type PageScanLimit struct {
+	mode  PageScanLimitMode
+	bytes opt.Val[int64]
+}
+
+// DefaultPageScanLimit returns the default per-page scanned-byte cutoff policy.
+func DefaultPageScanLimit() PageScanLimit {
+	return PageScanLimit{mode: PageScanLimitDefault}
+}
+
+// UnlimitedPageScan returns a policy that disables the per-page scanned-byte
+// cutoff.
+func UnlimitedPageScan() PageScanLimit {
+	return PageScanLimit{mode: PageScanLimitNone}
+}
+
+// BytesPageScanLimit returns a policy with an explicit byte cutoff n. Scan
+// callers reject n <= 0.
+func BytesPageScanLimit(n int64) PageScanLimit {
+	return PageScanLimit{mode: PageScanLimitBytes, bytes: opt.Some(n)}
+}
+
+// IsUnlimited reports whether l disables the per-page scanned-byte cutoff.
+func (l PageScanLimit) IsUnlimited() bool {
+	return l.mode == PageScanLimitNone
+}
+
+// resolve validates l and returns the effective byte cutoff, or None when
+// unlimited.
+func (l PageScanLimit) resolve() (opt.Val[int64], error) {
+	switch l.mode {
+	case PageScanLimitDefault:
+		if l.bytes.IsSome() {
+			return opt.None[int64](), fmt.Errorf("default page scan limit must not carry a byte value")
+		}
+		return opt.Some(pageScanLimit()), nil
+	case PageScanLimitNone:
+		if l.bytes.IsSome() {
+			return opt.None[int64](), fmt.Errorf("unlimited page scan limit must not carry a byte value")
+		}
+		return opt.None[int64](), nil
+	case PageScanLimitBytes:
+		n, ok := l.bytes.Get()
+		if !ok || n <= 0 {
+			return opt.None[int64](), fmt.Errorf("page scan limit bytes must be positive, got %d", n)
+		}
+		return opt.Some(n), nil
+	default:
+		return opt.None[int64](), fmt.Errorf("invalid page scan limit mode %d", l.mode)
+	}
+}
 
 // pageScanLimit returns the cutoff of a page whose options set no
 // ScanLimit.
@@ -60,9 +133,9 @@ type PageScanOptions struct {
 	// alongside Where (pull-back when |B_target| <= |B_local|, lazy memoized
 	// probe otherwise).
 	LazyLinks []AdaptiveLinkPred
-	// ScanLimit overrides PageScanMaxBytes when positive; PageScanNoLimit
-	// disables the scanned-byte cutoff.
-	ScanLimit int64
+	// ScanLimit selects the per-page scanned-byte cutoff policy. Its zero
+	// value applies PageScanMaxBytes (or the test-only small cutoff).
+	ScanLimit PageScanLimit
 	// NonNullKey passes over the entries of a UNIQUE constraint that hold
 	// NULL, as it passes over the rows out of Where: no row of the scan
 	// holds NULL in the columns of the constraint. It reads no row of such
@@ -231,10 +304,11 @@ func boundarySpan(t codec.Table, k catalog.Key, b *PageBoundary) (keyspace.Span,
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
 func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
-	scanLimit := opts.ScanLimit
-	if scanLimit == 0 {
-		scanLimit = pageScanLimit()
+	scanLimit, err := opts.ScanLimit.resolve()
+	if err != nil {
+		return PageScanResult{}, err
 	}
+	limitBytes, hasLimit := scanLimit.Get()
 	var clipLower, clipUpper []byte
 	if opts.Boundary != nil {
 		bSpan, err := boundarySpan(t, r.Key, opts.Boundary)
@@ -383,7 +457,7 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		return true, nil
 	}
 
-	err := r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
+	err = r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
 		if !opts.Reverse && clipLower != nil {
 			if s.End != nil && bytes.Compare(s.End, clipLower) <= 0 {
 				return nil
@@ -424,7 +498,7 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 			}
 			if entries == nil {
 				entrySize := int64(len(key) + len(value))
-				if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
+				if hasLimit && scannedEntries > 0 && res.ScannedBytes+entrySize > limitBytes {
 					res.HasMore = true
 					res.CutOff = true
 					return errPageStop
@@ -474,7 +548,7 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 			}
 
 			// An entry of a UNIQUE constraint.
-			if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+int64(len(key)) > scanLimit {
+			if hasLimit && scannedEntries > 0 && res.ScannedBytes+int64(len(key)) > limitBytes {
 				res.HasMore = true
 				res.CutOff = true
 				return errPageStop
@@ -500,7 +574,7 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 				return err
 			}
 			entrySize := int64(len(key) + len(rowKey) + len(rowVal))
-			if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
+			if hasLimit && scannedEntries > 0 && res.ScannedBytes+entrySize > limitBytes {
 				res.HasMore = true
 				res.CutOff = true
 				return errPageStop

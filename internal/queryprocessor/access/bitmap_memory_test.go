@@ -216,9 +216,26 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 		var scanErr error
 		measure(func() {
 			_, scanErr = ScanBitmapPage(source.TransactionalScan(tx, tx), acct, codec.Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapPageOptions{
-				OrderIndexID: idxA,
-				ScanLimit:    PageScanNoLimit,
-				Columns:      []int{1}, // covering (a only) -> byRowID=true
+				OrderIndexID:   idxA,
+				Desc:           false,
+				NullsFirst:     false,
+				PKDesc:         false,
+				Reverse:        false,
+				Boundary:       nil,
+				OrderLower:     nil,
+				OrderUpper:     nil,
+				NullOrder:      NullOrderAll,
+				Where:          nil,
+				LazyLinks:      nil,
+				OrderSource:    nil,
+				RowSource:      nil,
+				ScanLimit:      UnlimitedPageScan(),
+				Want:           opt.None[uint64](),
+				Residual:       false,
+				Columnar:       nil,
+				ThenBy:         nil,
+				ExtraNullWhere: nil,
+				Columns:        []int{1}, // covering (a only) -> byRowID=true
 			}, func(codec.Row, int) (PageAction, error) { return PageStop, nil })
 		})
 		if scanErr != nil {
@@ -466,8 +483,26 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 			var held int64
 			count := 0
 			_, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, at, BitmapPageOptions{
-				OrderIndexID: idxA,
-				ScanLimit:    PageScanNoLimit,
+				OrderIndexID:   idxA,
+				Desc:           false,
+				NullsFirst:     false,
+				PKDesc:         false,
+				Reverse:        false,
+				Boundary:       nil,
+				OrderLower:     nil,
+				OrderUpper:     nil,
+				NullOrder:      NullOrderAll,
+				Where:          nil,
+				LazyLinks:      nil,
+				OrderSource:    nil,
+				RowSource:      nil,
+				ScanLimit:      UnlimitedPageScan(),
+				Want:           opt.None[uint64](),
+				Residual:       false,
+				Columnar:       nil,
+				ThenBy:         nil,
+				ExtraNullWhere: nil,
+				Columns:        nil,
 			}, func(codec.Row, int) (PageAction, error) {
 				if count == 0 {
 					held = acct.Memory()

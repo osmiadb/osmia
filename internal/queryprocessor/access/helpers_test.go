@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -78,14 +79,26 @@ type orderedScan struct {
 func scanOrdered(tx Reader, acct *account.Statement, t codec.Table, o orderedScan, fn func(row codec.Row, size int) (bool, error)) error {
 	oc := o.OrderBy[0]
 	_, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, t, BitmapPageOptions{
-		OrderIndexID: oc.IndexID,
-		Desc:         oc.Desc,
-		NullsFirst:   oc.NullsFirst,
-		ThenBy:       o.OrderBy[1:],
-		Where:        o.Where,
-		OrderSource:  oc.Source,
-		RowSource:    o.RowSource,
-		ScanLimit:    PageScanNoLimit,
+		OrderIndexID:   oc.IndexID,
+		Desc:           oc.Desc,
+		NullsFirst:     oc.NullsFirst,
+		PKDesc:         false,
+		Reverse:        false,
+		Boundary:       nil,
+		OrderLower:     nil,
+		OrderUpper:     nil,
+		NullOrder:      NullOrderAll,
+		Where:          o.Where,
+		LazyLinks:      nil,
+		OrderSource:    oc.Source,
+		RowSource:      o.RowSource,
+		ScanLimit:      UnlimitedPageScan(),
+		Want:           opt.None[uint64](),
+		Residual:       false,
+		Columnar:       nil,
+		ThenBy:         o.OrderBy[1:],
+		ExtraNullWhere: nil,
+		Columns:        nil,
 	}, func(row codec.Row, size int) (PageAction, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {

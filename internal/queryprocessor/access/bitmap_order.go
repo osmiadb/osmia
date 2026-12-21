@@ -290,15 +290,15 @@ func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 	s.indexKT = kt
 	s.orderSource = opts.OrderSource
 	s.fwdPrefixLen = len(s.fwdPrefix)
-	s.scanLimit = opts.ScanLimit
-	if s.scanLimit == 0 {
-		s.scanLimit = pageScanLimit()
+	s.scanLimit, err = opts.validate()
+	if err != nil {
+		return nil, err
 	}
 	if s.bPK, err = encodeBoundaryPK(t, kt, opts.Boundary); err != nil {
 		return nil, err
 	}
 	s.pkInclusive = opts.Boundary != nil && !opts.Boundary.SkipOrderValue && opts.Boundary.Inclusive
-	if s.phases, s.bEnc, err = buildOrderPagePhases(s.indexTableID, s.indexSpec, kt, s.cols[0].desc, s.cols[0].nullsFirst, orderPhaseOptsFromBitmap(opts)); err != nil {
+	if s.phases, s.bEnc, err = buildOrderPagePhases(s.indexTableID, s.indexSpec, kt, s.cols[0].desc, s.cols[0].nullsFirst, orderPhaseOptsFromOrder(opts.OrderPageOptions)); err != nil {
 		return nil, err
 	}
 	if b := opts.Boundary; b != nil && !b.SkipOrderValue && len(opts.ThenBy) > 0 {
@@ -378,7 +378,7 @@ func (s *orderScan) run() error {
 		if top {
 			return s.topK(s.whereBM.Clone(), nil)
 		}
-		if s.opts.Want > 0 {
+		if s.opts.Want.IsSome() {
 			s.walked, s.walkScope = bitmap.NewRoaring(), s.acct.Scope()
 		}
 	}
@@ -591,10 +591,10 @@ func (s *orderScan) process(g *orderGroup) error {
 		return s.groupByRowID(g)
 	case s.opts.ExtraNullWhere != nil || g.bm.Cardinality() <= SmallCandidateLimit():
 		return s.sortGroup(g)
-	case s.key == keyInner && s.scanLimit > 0:
+	case s.key == keyInner && s.scanLimit.IsSome():
 		return s.topK(g.bm, g)
 	}
-	if s.opts.Want > 0 {
+	if s.opts.Want.IsSome() {
 		sparse, err := s.sparse(g.bm.Cardinality())
 		if err != nil {
 			return err
@@ -703,7 +703,7 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 			// The row counts its bytes toward ScanLimit, and a scan with no
 			// limit does not read it.
 			var rowKey, rowVal []byte
-			if s.scanLimit > 0 {
+			if s.scanLimit.IsSome() {
 				if rowKey, rowVal, err = s.tableRow(rid, pk); err != nil {
 					return err
 				}
@@ -783,7 +783,7 @@ func (s *orderScan) emit(g *orderGroup, row codec.Row, size int) error {
 		return err
 	}
 	s.mode = mode
-	if mode == PageStop {
+	if mode == PageStop || s.opts.wantReached(s.rows) {
 		return errPageStop
 	}
 	return nil

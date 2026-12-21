@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -236,11 +235,11 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 }
 
 // tableKeyOrderPage runs the page of pp, of the kind kind, of a table in
-// the order of a key. done is false when the page cannot read in that
-// order, and runs as a heap page: after a token that skips a value of the
-// first item of ORDER BY, which only a page in the order of bitmap indexes
-// gives, or when a condition of WHERE on a column of the key does not give
-// one value.
+// the order of a key through the shared runKeyOrderPage driver. done is false
+// when the page cannot read in that order, and runs as a heap page: after a
+// token that skips a value of the first item of ORDER BY, which only a page
+// in the order of bitmap indexes gives, or when a condition of WHERE on a
+// column of the key does not give one value.
 func (r *run) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (n uint64, tokens PageTokens, done bool, err error) {
 	tok, hasTok := tokOpt.Get()
 	left, skip, err := r.foldRow(pp.Scan, nil, env)
@@ -250,101 +249,48 @@ func (r *run) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, tokOpt opt.Val
 	if skip {
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), true, nil
 	}
-	if kind == tableCrossLinkPage {
-		n, tokens, err = r.runCrossLinkKeyOrderPage(pp, left, tokOpt, page, env, out)
-		return n, tokens, true, err
-	}
-	if kind == tableIndexOrderPage {
-		n, tokens, err = r.runBitmapKeyOrderPage(pp, left, tokOpt, page, env, out)
-		return n, tokens, true, err
-	}
-	if hasTok && tok.skipValue {
+	var (
+		scan  pageScan
+		empty bool
+		clean func()
+	)
+	switch kind {
+	case tableCrossLinkPage:
+		scan, empty, clean, err = crossLinkPageScan(r, pp, left, tokOpt, page, env)
+	case tableIndexOrderPage:
+		scan, empty, clean, err = bitmapPageScan(r, pp, left, tokOpt, page, env)
+	case tableRangePage, tablePrimaryKeyPage, tableUniquePage:
+		if hasTok && tok.skipValue {
+			return 0, PageTokens{}, false, nil
+		}
+		var canKeyOrder bool
+		scan, empty, canKeyOrder, clean, err = keyRangePageScan(r, kind, pp, left, tokOpt, page, env)
+		if err == nil && !canKeyOrder {
+			if clean != nil {
+				clean()
+			}
+			return 0, PageTokens{}, false, nil
+		}
+	case tableHeapPage, streamSeqPage, streamScheduledPage, streamHeapPage, deadLetterKeyPage, deadLetterHeapPage, unsettledKeyPage, unsettledHeapPage, pageKinds:
 		return 0, PageTokens{}, false, nil
 	}
-	var scope *account.Statement
-	defer func() {
-		if scope != nil {
-			scope.Release()
-		}
-	}()
-	getAcct := func() *account.Statement {
-		if scope == nil {
-			scope = r.acct.Scope()
-		}
-		return scope
+	if clean != nil {
+		defer clean()
 	}
-	var (
-		rng               access.Range
-		src               catalog.ReadSource
-		localWhere        access.BitmapPredicate
-		semis             []*semiDriver
-		lazyLinks         []access.AdaptiveLinkPred
-		nonNullKey, empty bool
-	)
-	if bp := pp.Scan.Bitmap; kind != tableRangePage {
-		var whereExpr access.BitmapPredicate
-		if whereExpr, semis, err = r.evalTopLevelBitmap(usedWhere(bp.Where, env), left, env, getAcct, bitmapRowSource(bp)); err != nil {
-			return 0, PageTokens{}, true, err
-		}
-		localWhere, lazyLinks = splitTopLevelAdaptiveLinks(whereExpr)
-		rng = access.Range{Key: bp.OrderKey}
-		keyRange, keyEmpty, rest := splitTopLevelKeyRange(localWhere, bp.OrderKey)
-		if keyRange != nil {
-			rng = *keyRange
-		}
-		localWhere, empty = rest, keyEmpty
-		src, nonNullKey = bp.OrderSource, kind == tableUniquePage
-	} else {
-		var rbuf rangeBuffer
-		var ok bool
-		reverse := (pp.KeyOrder == plan.ReverseKeyOrder) != (hasTok && tok.isPrev)
-		if err = r.choosePageRangeSemis(pp, left, env, tokOpt, reverse, page.ScanLimit); err != nil {
-			return 0, PageTokens{}, true, err
-		}
-		if rng, ok, err = values(pp.Scan.Range, left, env, getAcct, &rbuf); err != nil {
-			return 0, PageTokens{}, true, err
-		}
-		src, empty = pp.Scan, !ok
+	if err != nil {
+		return 0, PageTokens{}, true, err
 	}
 	if empty {
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), true, nil
 	}
-	var boundary *access.PageBoundary
-	if hasTok {
-		var canKeyOrder bool
-		if boundary, canKeyOrder = buildPageBoundary(pp, rng, tok); !canKeyOrder {
-			return 0, PageTokens{}, false, nil
-		}
-	}
-	n, tokens, err = r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, src, localWhere, semis, lazyLinks, boundary, page, nonNullKey, env), tokOpt, page, env, out)
+	n, tokens, err = r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 	return n, tokens, true, err
 }
 
 // pageScan reads the rows of a page in the order of its keys, or in the
-// reverse order when reverse is true, and acts on the PageAction of fn.
-type pageScan func(reverse bool, fn pageRowFunc) (access.PageScanResult, error)
-
-// tablePageScan returns the pageScan of the range rng of the table of pp,
-// through the source src, from boundary. nonNullKey passes over the entries
-// of a UNIQUE constraint that hold NULL, which no row of the page holds.
-// The scan chooses for the semi-joins of where in env, by the rows of the
-// page in its direction.
-func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.ReadSource, where access.BitmapPredicate, semis []*semiDriver, lazyLinks []access.AdaptiveLinkPred, boundary *access.PageBoundary, page PageRequest, nonNullKey bool, env *bind.Env) pageScan {
-	return func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
-		opts := access.PageScanOptions{
-			Reverse:    reverse,
-			Boundary:   boundary,
-			LazyLinks:  lazyLinks,
-			ScanLimit:  page.ScanLimit,
-			NonNullKey: nonNullKey,
-		}
-		var err error
-		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, where, semis, env, r.pageCount(pp.Scan, rng, src, opts)); err != nil {
-			return access.PageScanResult{}, err
-		}
-		return access.ScanPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), rng, src, opts, fn)
-	}
-}
+// reverse order when reverse is true, acts on the PageAction of fn, and
+// reports how the read ended.
+type pageScan func(reverse bool, fn pageRowFunc) (pageEnd, error)
 
 // streamSelectPage runs the paginated SELECT pp of the events of a Stream.
 // A read of the visible events in the order of seq reads a page of the index
@@ -407,11 +353,12 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToke
 	if hasTok {
 		opts.Boundary = opt.Some(access.StreamBoundary{Seq: ids.StreamSeq(tok.values[sp.SeqKey].AsUint64()), Inclusive: tok.inclusive})
 	}
-	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (pageEnd, error) {
 		opts.Reverse = reverse
-		return access.ScanStreamPage(r.tx.eventSource(), sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		res, err := access.ScanStreamPage(r.tx.eventSource(), sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(codec.Row{Values: values}, size)
 		})
+		return scanPageEnd(res), err
 	}
 	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }
@@ -422,11 +369,12 @@ func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, rng access.StreamRange, t
 	if tok, hasTok := tokOpt.Get(); hasTok {
 		opts.Boundary = opt.Some(access.StreamBoundary{Seq: ids.StreamSeq(tok.values[sp.SeqKey].AsUint64()), At: ids.EpochMicros(tok.values[sp.VisibleKey].AsTimestamp().Micros()), Inclusive: tok.inclusive})
 	}
-	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (pageEnd, error) {
 		opts.Reverse = reverse
-		return access.ScanScheduledPage(r.tx.eventSource(), sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		res, err := access.ScanScheduledPage(r.tx.eventSource(), sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(codec.Row{Values: values}, size)
 		})
+		return scanPageEnd(res), err
 	}
 	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }
@@ -525,18 +473,13 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, tokOpt opt.Val[d
 	tok, hasTok := tokOpt.Get()
 	reverse := (pp.KeyOrder == plan.ReverseKeyOrder) != (hasTok && tok.isPrev)
 	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
-		res, err := scan(reverse, fn)
-		return pageEnd{more: res.HasMore, cutOff: res.CutOff, lastRow: res.LastScannedRow}, err
+		return scan(reverse, fn)
 	}, tokOpt, page, env, out)
 }
 
 // pageRowFunc takes one row of a page, of the size size in bytes, and says
 // how the read goes on.
 type pageRowFunc = func(row codec.Row, size int) (access.PageAction, error)
-
-// pageRead reads the rows of a page in the direction of the page, passes
-// each to fn, and says how the read ended.
-type pageRead func(fn pageRowFunc) (pageEnd, error)
 
 // pageEnd is how the read of a page ended: more is true when rows follow
 // the page, and cutOff when the read stopped past ScanLimit. Then the next
@@ -547,6 +490,11 @@ type pageEnd struct {
 	more, cutOff   bool
 	lastRow        []types.Value
 	lastOrderValue opt.Val[types.Value]
+}
+
+// scanPageEnd returns the pageEnd of a key-ordered scan that ended with res.
+func scanPageEnd(res access.PageScanResult) pageEnd {
+	return pageEnd{more: res.HasMore, cutOff: res.CutOff, lastRow: res.LastScannedRow}
 }
 
 // bitmapPageEnd returns the pageEnd of a read of bitmap indexes that ended
@@ -568,7 +516,7 @@ func bitmapPageEnd(res access.BitmapPageResult) pageEnd {
 // in statement_memory until the read ends, and a page whose items project
 // in batches holds the rows that it read; each row leaves statement_memory
 // before it goes to out, which counts it.
-func (r *run) drivePage(pp *plan.PagePlan, read pageRead, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) drivePage(pp *plan.PagePlan, read func(fn pageRowFunc) (pageEnd, error), tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	tok, hasTok := tokOpt.Get()
 	isPrev := hasTok && tok.isPrev
 	batching := needsItemsBatch(pp.Items, pp.StoredItem)
@@ -744,489 +692,6 @@ func pageTokens(pp *plan.PagePlan, isPrev bool, tokOpt opt.Val[decodedPageToken]
 		return PageTokens{Next: back, Prev: ahead}, nil
 	}
 	return PageTokens{Next: ahead, Prev: back}, nil
-}
-
-func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.BitmapPageBoundary {
-	if tok.skipValue {
-		return &access.BitmapPageBoundary{
-			OrderValue:     tok.values[0],
-			Inclusive:      tok.inclusive,
-			SkipOrderValue: true,
-		}
-	}
-	def := pp.Scan.Table.Def
-	valByPos := make([]types.Value, len(def.Columns))
-	for i, k := range pp.Order {
-		if slot, ok := k.DirectSlot.Get(); ok {
-			valByPos[slot] = tok.values[i]
-		} else if lp, ok := k.DirectLinkLocalPos.Get(); ok {
-			valByPos[lp] = tok.values[i]
-		}
-	}
-	pkVals := make([]types.Value, len(def.PrimaryKey.Columns))
-	for i, id := range def.PrimaryKey.Columns {
-		pos, _ := def.ColumnIndex(id)
-		pkVals[i] = valByPos[pos]
-	}
-	var then []types.Value
-	if bp := pp.Scan.Bitmap; bp != nil && len(bp.OrderBy) > 1 {
-		then = tok.values[1:len(bp.OrderBy)]
-	}
-	return &access.BitmapPageBoundary{
-		OrderValue: tok.values[0],
-		ThenValues: then,
-		PKValues:   pkVals,
-		Inclusive:  tok.inclusive,
-	}
-}
-
-// runBitmapKeyOrderPage executes key-order pagination over scalar bitmap
-// indexes via access.ScanBitmapPage, extracting direct WHERE bounds on the
-// first ORDER BY column so OCC spans stay page-scoped.
-func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, left []types.Value, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
-	tok, hasTok := tokOpt.Get()
-	var boundary *access.BitmapPageBoundary
-	if hasTok {
-		boundary = buildBitmapPageBoundary(pp, tok)
-	}
-	opts, semis, scope, empty, err := r.bitmapOrderOptions(pp.Scan, left, env, hasTok && tok.isPrev)
-	defer scope.release()
-	if err != nil {
-		return 0, PageTokens{}, err
-	}
-	if empty {
-		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
-	}
-	opts.Boundary = boundary
-	opts.ScanLimit = page.ScanLimit
-	opts.Want = uint64(page.Size) + 1
-	opts.Residual = pp.Where.IsSome() && !pp.Scan.Bitmap.Exact
-	where := opts.Where
-	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
-		var err error
-		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, where, semis, env, r.bitmapPageCount(pp.Scan, opts)); err != nil {
-			return pageEnd{}, err
-		}
-		res, err := access.ScanBitmapPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
-		return bitmapPageEnd(res), err
-	}, tokOpt, page, env, out)
-}
-
-// lazyScope is a scope of the account of a run that the run takes when it
-// first needs it.
-type lazyScope struct {
-	acct  *account.Statement
-	scope *account.Statement
-}
-
-func (l *lazyScope) get() *account.Statement {
-	if l.scope == nil {
-		l.scope = l.acct.Scope()
-	}
-	return l.scope
-}
-
-func (l *lazyScope) release() {
-	if l.scope != nil {
-		l.scope.Release()
-	}
-}
-
-// bitmapOrderOptions returns the options of access.ScanBitmapPage for the
-// scan s in the order of its bitmap indexes, in the reverse order when
-// reverse is true, with the bounds of WHERE on the first ORDER BY column
-// split from WHERE, and the scope that holds the values of WHERE. empty is
-// true when WHERE holds for no row.
-func (r *run) bitmapOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env, reverse bool) (opts access.BitmapPageOptions, semis []*semiDriver, scope *lazyScope, empty bool, err error) {
-	scope = &lazyScope{acct: r.acct}
-	bp := s.Bitmap
-	oc := bp.OrderBy[0]
-	rowSource := bitmapRowSource(bp)
-	var remExpr access.BitmapPredicate
-	if bp.ExtraNullWhere != nil {
-		// Nullable composite PK-shortcut ORDER BY: keep WHERE predicates on
-		// oc.Key in remWhere so rows with (p_id = X, m_id IS NULL) are still
-		// visited in the merged NULL phase.
-		if remExpr, semis, err = r.evalTopLevelBitmap(usedWhere(bp.Where, env), left, env, scope.get, rowSource); err != nil {
-			return opts, nil, scope, false, err
-		}
-		if opts.ExtraNullWhere, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, scope.get, rowSource); err != nil {
-			return opts, nil, scope, false, err
-		}
-	} else {
-		opts.OrderLower, opts.OrderUpper, opts.OrderNullOnly, opts.OrderExcludeNull, remExpr, semis, empty, err = r.splitOrderWhere(usedWhere(bp.Where, env), oc.IndexID, left, env, scope.get, rowSource)
-		if err != nil || empty {
-			return opts, nil, scope, empty, err
-		}
-	}
-	opts.Where, opts.LazyLinks = splitTopLevelAdaptiveLinks(remExpr)
-	flip := func(desc, nullsFirst bool) (bool, bool) {
-		if reverse {
-			return !desc, !nullsFirst
-		}
-		return desc, nullsFirst
-	}
-	opts.OrderIndexID = oc.IndexID
-	opts.Desc, opts.NullsFirst = flip(oc.Desc, oc.NullsFirst)
-	opts.PKDesc = bp.OrderPKDesc != reverse
-	for _, then := range bp.OrderBy[1:] {
-		c := scanplan.MapOrderCol(then, readSource)
-		c.Desc, c.NullsFirst = flip(c.Desc, c.NullsFirst)
-		opts.ThenBy = append(opts.ThenBy, c)
-	}
-	opts.OrderSource, opts.RowSource = oc.Source, rowSource
-	if opts.Columnar, err = r.columnar(s, true, true); err != nil {
-		return opts, nil, scope, false, err
-	}
-	return opts, semis, scope, false, nil
-}
-
-// runCrossLinkKeyOrderPage executes key-order pagination over a 1-hop link
-// target column s.<link>.<col> via access.ScanCrossLinkPage, merging unset-link
-// rows and target NULL rows into one NULL group tie-broken by S's primary key.
-func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
-	tok, hasTok := tokOpt.Get()
-	bp := pp.Scan.Bitmap
-	clo := bp.CrossLinkOrder
-
-	var scope *account.Statement
-	defer func() {
-		if scope != nil {
-			scope.Release()
-		}
-	}()
-	getAcct := func() *account.Statement {
-		if scope == nil {
-			scope = r.acct.Scope()
-		}
-		return scope
-	}
-
-	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, semis, empty, err := r.splitCrossLinkOrderWhere(usedWhere(bp.Where, env), clo, left, env, getAcct, bitmapRowSource(bp))
-	if err != nil {
-		return 0, PageTokens{}, err
-	}
-	if empty {
-		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
-	}
-
-	var boundary *access.BitmapPageBoundary
-	if hasTok {
-		boundary = buildBitmapPageBoundary(pp, tok)
-	}
-
-	isPrev := hasTok && tok.isPrev
-	desc, nullsFirst, pkDesc := clo.Desc, clo.NullsFirst, bp.OrderPKDesc
-	if isPrev {
-		desc, nullsFirst, pkDesc = !desc, !nullsFirst, !pkDesc
-	}
-	hop := r.accessLinkHop(clo.Hop)
-	opts := access.CrossLinkPageOptions{
-		Hop:              hop,
-		OrderIndexID:     clo.OrderIndexID,
-		Desc:             desc,
-		NullsFirst:       nullsFirst,
-		PKDesc:           pkDesc,
-		Boundary:         boundary,
-		OrderLower:       orderLower,
-		OrderUpper:       orderUpper,
-		OrderNullOnly:    orderNullOnly,
-		OrderExcludeNull: orderExcludeNull,
-		LazyLinks:        lazyLinks,
-		ScanLimit:        page.ScanLimit,
-		OrderSource:      clo.OrderSource,
-		RowSource:        bitmapRowSource(bp),
-	}
-	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
-		var err error
-		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, remWhere, semis, env, r.crossLinkPageCount(pp.Scan, opts)); err != nil {
-			return pageEnd{}, err
-		}
-		res, err := access.ScanCrossLinkPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
-			return fn(row, size)
-		})
-		return bitmapPageEnd(res), err
-	}, tokOpt, page, env, out)
-}
-
-// splitCrossLinkOrderWhere extracts 1-hop cross-link predicates on the
-// ORDER BY column into direct ScanCrossLinkPage span bounds, splitting all
-// remaining predicates into local remWhere, adaptive lazyLinks, and semis.
-func (r *run) splitCrossLinkOrderWhere(
-	where plan.BitmapPredicate,
-	clo *plan.CrossLinkOrderBy,
-	left []types.Value,
-	env *bind.Env,
-	acct func() *account.Statement,
-	baseRowSource catalog.ReadSource,
-) (lower, upper []scanplan.Bound[types.Value], nullOnly, excludeNull bool, remWhere access.BitmapPredicate, lazyLinks []access.AdaptiveLinkPred, semis []*semiDriver, empty bool, err error) {
-	if where == nil {
-		return nil, nil, false, false, nil, nil, nil, false, nil
-	}
-	conjuncts := []plan.BitmapPredicate{where}
-	if and, ok := asPlanAnd(where); ok {
-		conjuncts = and.Children
-	}
-	var remAccess []access.BitmapPredicate
-	for _, ch := range conjuncts {
-		if sj, ok := asPlanSemiJoin(ch); ok {
-			semis = append(semis, &semiDriver{
-				r:         r,
-				s:         sj.Semi,
-				env:       env,
-				leaf:      sj.Leaf,
-				left:      left,
-				acct:      acct,
-				rowSource: baseRowSource,
-			})
-			continue
-		}
-		var handled bool
-		if err := plan.MatchBitmapPredicate(ch, plan.BitmapPredicateCases[error]{
-			Link: func(lp *plan.LinkPred) error {
-				if len(lp.Link.Hops) != 1 || lp.Link.Hops[0].Path.Index != clo.Hop.Path.Index || lp.Link.TargetWhere == nil {
-					return nil
-				}
-				handled = true
-				lo, hi, no, en, remTarget, targetSemis, isEmpty, splitErr := r.splitOrderWhere(lp.Link.TargetWhere, clo.OrderIndexID, left, env, acct, clo.Hop.TargetPKSource)
-				if splitErr != nil {
-					return splitErr
-				}
-				if len(targetSemis) > 0 {
-					return fmt.Errorf("unexpected semi-join inside cross-link target predicate")
-				}
-				if isEmpty {
-					empty = true
-					return nil
-				}
-				lower = append(lower, lo...)
-				upper = append(upper, hi...)
-				nullOnly = nullOnly || no
-				excludeNull = excludeNull || en
-				if remTarget != nil {
-					remAccess = append(remAccess, access.LinkPred{
-						Link: access.BitmapLinkExpr{
-							Hops:   r.accessLinkHops(lp.Link.Hops),
-							Target: access.BitmapTargetPred{Expr: remTarget},
-							IsNull: lp.Link.IsNull,
-						},
-					})
-				}
-				return nil
-			},
-			And:          func(*plan.AndPred) error { return nil },
-			Or:           func(*plan.OrPred) error { return nil },
-			Not:          func(*plan.NotPred) error { return nil },
-			Optional:     func(*plan.OptionalPred) error { return nil },
-			Eq:           func(*plan.EqPred) error { return nil },
-			In:           func(*plan.InPred) error { return nil },
-			InQuery:      func(*plan.InQueryPred) error { return nil },
-			InArray:      func(*plan.InArrayPred) error { return nil },
-			Range:        func(*plan.RangePred) error { return nil },
-			IsNull:       func(*plan.IsNullPred) error { return nil },
-			Has:          func(*plan.HasPred) error { return nil },
-			HasAny:       func(*plan.HasAnyPred) error { return nil },
-			HasAll:       func(*plan.HasAllPred) error { return nil },
-			PK:           func(*plan.PKPred) error { return nil },
-			Unique:       func(*plan.UniquePred) error { return nil },
-			NotDistinct:  func(*plan.NotDistinctPred) error { return nil },
-			TupleInQuery: func(*plan.TupleInQueryPred) error { return nil },
-			SemiJoin:     func(*plan.SemiJoinPred) error { return nil },
-		}); err != nil {
-			return nil, nil, false, false, nil, nil, nil, false, err
-		}
-		if empty {
-			return nil, nil, false, false, nil, nil, nil, true, nil
-		}
-		if handled {
-			continue
-		}
-		ev, evalErr := r.evalBitmapExpr(ch, left, env, acct, baseRowSource)
-		if evalErr != nil {
-			return nil, nil, false, false, nil, nil, nil, false, evalErr
-		}
-		remAccess = append(remAccess, ev)
-	}
-	if nullOnly && excludeNull {
-		return nil, nil, false, false, nil, nil, nil, true, nil
-	}
-	var combined access.BitmapPredicate
-	if len(remAccess) == 1 {
-		combined = remAccess[0]
-	} else if len(remAccess) > 1 {
-		combined = access.AndPred{Children: remAccess}
-	}
-	remWhere, lazyLinks = splitTopLevelAdaptiveLinks(combined)
-	return lower, upper, nullOnly, excludeNull, remWhere, lazyLinks, semis, false, nil
-}
-
-// splitOrderWhere separates top-level AND conjuncts on orderKey (equality,
-// IS NOT DISTINCT FROM, range, IS NULL) into direct ScanBitmapPage span
-// bounds so OCC spans stay page-scoped, leaving all remaining conjuncts in
-// remWhere and top-level semi-joins in remSemis. A conjunct whose value fails
-// to evaluate narrows nothing: the statement evaluates its term on each row.
-func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderIndexID catalog.IndexID, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource) (lower, upper []scanplan.Bound[types.Value], nullOnly, excludeNull bool, remWhere access.BitmapPredicate, remSemis []*semiDriver, empty bool, err error) {
-	if where == nil {
-		return nil, nil, false, false, nil, nil, false, nil
-	}
-	conjuncts := []plan.BitmapPredicate{where}
-	if and, ok := asPlanAnd(where); ok {
-		conjuncts = and.Children
-	}
-	var rem []plan.BitmapPredicate
-	for _, ch := range conjuncts {
-		if sj, ok := asPlanSemiJoin(ch); ok {
-			remSemis = append(remSemis, &semiDriver{
-				r:         r,
-				s:         sj.Semi,
-				env:       env,
-				leaf:      sj.Leaf,
-				left:      left,
-				acct:      acct,
-				rowSource: baseRowSource,
-			})
-			continue
-		}
-		err := plan.MatchBitmapPredicate(ch, plan.BitmapPredicateCases[error]{
-			Eq: func(p *plan.EqPred) error {
-				if p.IndexID != orderIndexID {
-					rem = append(rem, p)
-					return nil
-				}
-				v, evalErr := p.Value.Eval(left, env)
-				if evalErr != nil {
-					return r.acct.Pass(0)
-				}
-				if v.IsNull() {
-					empty = true
-					return nil
-				}
-				lower = append(lower, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
-				upper = append(upper, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
-				excludeNull = true
-				return nil
-			},
-			NotDistinct: func(p *plan.NotDistinctPred) error {
-				idxID, ok := p.IndexID()
-				if !ok || idxID != orderIndexID {
-					rem = append(rem, p)
-					return nil
-				}
-				v, evalErr := p.Value.Eval(left, env)
-				if evalErr != nil {
-					return r.acct.Pass(0)
-				}
-				if v.IsNull() {
-					nullOnly = true
-					return nil
-				}
-				lower = append(lower, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
-				upper = append(upper, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
-				excludeNull = true
-				return nil
-			},
-			Range: func(p *plan.RangePred) error {
-				if p.IndexID != orderIndexID {
-					rem = append(rem, p)
-					return nil
-				}
-				if len(p.Arith) > 0 {
-					within, none := arithWithin(p.Arith, left, env)
-					if none {
-						empty = true
-						return nil
-					}
-					if len(within) != 1 {
-						// The order of the index reads one range: the leaf
-						// keeps the union of the intervals in the bitmap of
-						// its rows, or each row when the comparisons narrow
-						// nothing.
-						rem = append(rem, p)
-						return nil
-					}
-					lower = append(lower, scanplan.Bound[types.Value]{Value: within[0].Lo, Inclusive: true})
-					upper = append(upper, scanplan.Bound[types.Value]{Value: within[0].Hi, Inclusive: true})
-					excludeNull = true
-				}
-				var chLo, chHi []scanplan.Bound[types.Value]
-				for _, b := range p.Lower {
-					v, evalErr := b.Value.Eval(left, env)
-					if evalErr != nil {
-						return r.acct.Pass(0)
-					}
-					if v.IsNull() {
-						empty = true
-						return nil
-					}
-					chLo = append(chLo, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
-				}
-				for _, b := range p.Upper {
-					v, evalErr := b.Value.Eval(left, env)
-					if evalErr != nil {
-						return r.acct.Pass(0)
-					}
-					if v.IsNull() {
-						empty = true
-						return nil
-					}
-					chHi = append(chHi, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
-				}
-				lower = append(lower, chLo...)
-				upper = append(upper, chHi...)
-				excludeNull = true
-				return nil
-			},
-			IsNull: func(p *plan.IsNullPred) error {
-				if p.IndexID != orderIndexID {
-					rem = append(rem, p)
-					return nil
-				}
-				nullOnly = true
-				return nil
-			},
-			And:          func(*plan.AndPred) error { rem = append(rem, ch); return nil },
-			Or:           func(*plan.OrPred) error { rem = append(rem, ch); return nil },
-			Not:          func(*plan.NotPred) error { rem = append(rem, ch); return nil },
-			Optional:     func(*plan.OptionalPred) error { rem = append(rem, ch); return nil },
-			In:           func(*plan.InPred) error { rem = append(rem, ch); return nil },
-			InQuery:      func(*plan.InQueryPred) error { rem = append(rem, ch); return nil },
-			InArray:      func(*plan.InArrayPred) error { rem = append(rem, ch); return nil },
-			Has:          func(*plan.HasPred) error { rem = append(rem, ch); return nil },
-			HasAny:       func(*plan.HasAnyPred) error { rem = append(rem, ch); return nil },
-			HasAll:       func(*plan.HasAllPred) error { rem = append(rem, ch); return nil },
-			PK:           func(*plan.PKPred) error { rem = append(rem, ch); return nil },
-			Unique:       func(*plan.UniquePred) error { rem = append(rem, ch); return nil },
-			Link:         func(*plan.LinkPred) error { rem = append(rem, ch); return nil },
-			TupleInQuery: func(*plan.TupleInQueryPred) error { rem = append(rem, ch); return nil },
-			SemiJoin:     func(*plan.SemiJoinPred) error { rem = append(rem, ch); return nil },
-		})
-		if err != nil {
-			return nil, nil, false, false, nil, nil, false, err
-		}
-		if empty {
-			return nil, nil, false, false, nil, nil, true, nil
-		}
-	}
-	if nullOnly && excludeNull {
-		return nil, nil, false, false, nil, nil, true, nil
-	}
-	if len(rem) == 1 {
-		remWhere, err = r.evalBitmapExpr(rem[0], left, env, acct, baseRowSource)
-		if err != nil {
-			return nil, nil, false, false, nil, nil, false, err
-		}
-	} else if len(rem) > 1 {
-		children := make([]access.BitmapPredicate, len(rem))
-		for i, ch := range rem {
-			ev, evalErr := r.evalBitmapExpr(ch, left, env, acct, baseRowSource)
-			if evalErr != nil {
-				return nil, nil, false, false, nil, nil, false, evalErr
-			}
-			children[i] = ev
-		}
-		remWhere = access.AndPred{Children: children}
-	}
-	return lower, upper, nullOnly, excludeNull, remWhere, remSemis, false, nil
 }
 
 // runHeapPage executes non-key-ordered pagination using a bounded pageHeap of

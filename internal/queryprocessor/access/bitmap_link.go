@@ -276,9 +276,9 @@ func extractPKsFromBitmap(tx Reader, acct, scope *account.Statement, t Table, pk
 	if err != nil {
 		return nil, err
 	}
-	dec := t.rowDecoder()
-	if dec.err != nil {
-		return nil, dec.err
+	dec, err := t.rowDecoder()
+	if err != nil {
+		return nil, err
 	}
 	pkPositions := make([]int, len(t.Def.PrimaryKey.Columns))
 	for i, id := range t.Def.PrimaryKey.Columns {
@@ -344,9 +344,9 @@ func evalUniqueTargetPKs(tx Reader, acct, scope *account.Statement, target Table
 	if err != nil {
 		return nil, nil, err
 	}
-	dec := target.rowDecoder()
-	if dec.err != nil {
-		return nil, nil, dec.err
+	dec, err := target.rowDecoder()
+	if err != nil {
+		return nil, nil, err
 	}
 	pkPositions := make([]int, len(target.Def.PrimaryKey.Columns))
 	for i, id := range target.Def.PrimaryKey.Columns {
@@ -1145,7 +1145,6 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 	for i, id := range origin.Def.PrimaryKey.Columns {
 		pkColPos[i], _ = origin.Def.ColumnIndex(id)
 	}
-	dec := origin.rowDecoder()
 	var out [][]types.Value
 	for _, ps := range spans {
 		err := tx.Scan(hop.PKSource, ps.span.Start, ps.span.End, func(key, value []byte) error {
@@ -1156,7 +1155,7 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 			if err := acct.Pass(n); err != nil {
 				return err
 			}
-			fullRow, err := dec.decodeKey(origin.Def, key)
+			fullRow, err := origin.decodeKey(key)
 			if err != nil {
 				return err
 			}
@@ -1270,7 +1269,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 		rk := make([]byte, len(rowPrefix)+len(pkBytes))
 		copy(rk, rowPrefix)
 		copy(rk[len(rowPrefix):], pkBytes)
-		fullRow, err := origin.rowDecoder().decodeKey(origin.Def, rk)
+		fullRow, err := origin.decodeKey(rk)
 		if err != nil {
 			return false, err
 		}
@@ -1319,7 +1318,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 			rk := make([]byte, len(rowPrefix)+len(pkBytes))
 			copy(rk, rowPrefix)
 			copy(rk[len(rowPrefix):], pkBytes)
-			fullRow, err := origin.rowDecoder().decodeKey(origin.Def, rk)
+			fullRow, err := origin.decodeKey(rk)
 			if err != nil {
 				return false, err
 			}

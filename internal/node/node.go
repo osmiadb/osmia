@@ -470,24 +470,20 @@ func open(o Options) (*Node, error) {
 	shardIDs := AllShardIDs()
 	for _, id := range shardIDs {
 		if o.Journals != nil && o.Journals[id] == nil {
-			_ = pool.Close()
-			return nil, fmt.Errorf("open the node: the options give no journal of shard %q", id)
+			return nil, errors.Join(fmt.Errorf("open the node: the options give no journal of shard %q", id), pool.Close())
 		}
 	}
 	var cl clusterLog
 	var shardLog func(id ids.ShardID) (journal.Log, error)
 	if !o.InMemory {
 		if err := makeDataDir(o.FS, o.Dir); err != nil {
-			_ = pool.Close()
-			return nil, err
+			return nil, errors.Join(err, pool.Close())
 		}
 		if err := makeDataDir(o.FS, filepath.Join(o.Dir, ShardsDir)); err != nil {
-			_ = pool.Close()
-			return nil, err
+			return nil, errors.Join(err, pool.Close())
 		}
 		if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
-			_ = pool.Close()
-			return nil, err
+			return nil, errors.Join(err, pool.Close())
 		}
 	}
 	switch {
@@ -503,8 +499,7 @@ func open(o Options) (*Node, error) {
 			Executor:    o.Executor,
 		})
 		if err != nil {
-			_ = pool.Close()
-			return nil, fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
 		}
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	}
@@ -545,10 +540,9 @@ func open(o Options) (*Node, error) {
 		sl, err := shardLog(id)
 		if err != nil {
 			for _, opened := range logs {
-				_ = opened.Close()
+				err = errors.Join(err, opened.Close())
 			}
-			_ = cl.Close()
-			_ = pool.Close()
+			err = errors.Join(err, cl.Close(), pool.Close())
 			if !o.InMemory {
 				err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 			}
@@ -602,8 +596,12 @@ func open(o Options) (*Node, error) {
 		return nil, cleanup(err)
 	}
 	ref, err := openRefKV(o, opts.Tables, globalView, memory.Reservation())
-	if cerr := globalView.Close(); err == nil && cerr != nil {
-		err = errors.Join(cerr, ref.close())
+	if cerr := globalView.Close(); cerr != nil {
+		if err == nil {
+			err = errors.Join(cerr, ref.close())
+		} else {
+			err = errors.Join(err, cerr)
+		}
 	}
 	if err != nil {
 		if !o.InMemory {
@@ -895,9 +893,7 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 	val, found, gerr := view.Get(key)
 	catVer := view.CatalogVersion()
 	lsn := view.LSN()
-	if cerr := view.Close(); gerr == nil {
-		gerr = cerr
-	}
+	gerr = errors.Join(gerr, view.Close())
 	if gerr != nil {
 		return shardmap.Map{}, gerr
 	}

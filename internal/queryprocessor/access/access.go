@@ -250,6 +250,15 @@ type Table struct {
 // of the primary key is no range of their keys.
 func (t Table) EveryTenant() bool { return t.Def.HasTenant() && t.Tenant == tenant.Key{} }
 
+// decodeKey decodes the primary key and tenant columns from key.
+func (t Table) decodeKey(key []byte) ([]types.Value, error) {
+	d, err := t.rowDecoder()
+	if err != nil {
+		return nil, err
+	}
+	return d.decodeKey(t.Def, key)
+}
+
 // rowMaxBytes is the limit of the size of a row, counted in the bytes of the
 // encoded value of the row. A statement that writes a larger row fails with
 // SIZE_LIMIT_EXCEEDED.

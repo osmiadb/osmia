@@ -1,12 +1,14 @@
 package txn
 
 import (
+	"errors"
 	"iter"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 )
@@ -106,8 +108,10 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if t.writes.stampOnCommit(req.Mutations) {
 		req.Finalize = t.writes.fillStamps(req.Finalize)
 	}
-	req.ChangesCatalog = slices.ContainsFunc(req.Mutations, logentry.ChangesCatalog) ||
-		slices.ContainsFunc(req.Marks, func(m commitrequest.Mark) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: m.Key}) })
+	if slices.ContainsFunc(req.Mutations, logentry.ChangesCatalog) ||
+		slices.ContainsFunc(req.Marks, func(m commitrequest.Mark) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: m.Key}) }) {
+		req.CatalogChange = opt.Some(commitrequest.CatalogChange{})
+	}
 	return req, nil, nil
 }
 
@@ -372,14 +376,22 @@ func (t *Tx) checkPreconditions() (reads []Read, failure, err error) {
 	for _, p := range t.occ.preconditions {
 		r.step = p.Step
 		if failure := p.Check(r); failure != nil {
-			if r.err != nil {
-				return nil, nil, r.err
+			if re, ok := errors.AsType[readError](failure); ok {
+				return nil, nil, re.err
 			}
 			return r.reads, failure, nil
 		}
 	}
 	return r.reads, nil, nil
 }
+
+// readError wraps a snapshot read failure returned through recorder so
+// checkPreconditions can separate state read errors from precondition
+// failures without storing a sticky error field on recorder.
+type readError struct{ err error }
+
+func (e readError) Error() string { return e.err.Error() }
+func (e readError) Unwrap() error { return e.err }
 
 // recorder is the state that the preconditions of a transaction read. It
 // reads the snapshot, and keeps the reads of the checks. Its record has no
@@ -388,15 +400,13 @@ type recorder struct {
 	state Snapshot
 	step  int
 	reads []Read
-	// err is the first failure to read the state.
-	err error
 }
 
 func (r *recorder) Get(key []byte) ([]byte, bool, error) {
 	r.reads = append(r.reads, pointRead(r.step, 0, key))
 	value, found, err := r.state.Get(key)
 	if err != nil {
-		return nil, false, r.failed(err)
+		return nil, false, readError{err: err}
 	}
 	return value, found, nil
 }
@@ -412,15 +422,7 @@ func (r *recorder) Scan(lower, upper []byte, fn func(key, value []byte) error) e
 		return nil
 	})
 	if err != nil && !failed {
-		return r.failed(err)
-	}
-	return err
-}
-
-// failed keeps err as the failure to read the state, and returns it.
-func (r *recorder) failed(err error) error {
-	if r.err == nil {
-		r.err = err
+		return readError{err: err}
 	}
 	return err
 }

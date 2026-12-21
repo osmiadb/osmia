@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -142,5 +144,62 @@ func TestVersionsKeepsOneVersionMoreThanTheHolders(t *testing.T) {
 	}
 	if n := vs.Len(); n != 1 {
 		t.Errorf("after the ends of the holders, Versions keeps %d versions, want 1", n)
+	}
+}
+
+func TestVersionLazyCachesRetryAfterScanErrorAndCacheZeroValues(t *testing.T) {
+	vs := NewVersions()
+	v := vs.Take(1)
+	defer vs.Release(v)
+
+	calls := 0
+	failErr := context.Canceled
+	var scan Scan = func(lower, upper []byte, fn func(key, value []byte) error) error {
+		calls++
+		if failErr != nil {
+			return failErr
+		}
+		return nil
+	}
+
+	if _, err := v.Bytes(scan); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first Bytes err = %v, want context.Canceled", err)
+	}
+	if _, err := v.HasSharedTables(scan); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first HasSharedTables err = %v, want context.Canceled", err)
+	}
+	if _, err := v.TenantTypeIDs(scan); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first TenantTypeIDs err = %v, want context.Canceled", err)
+	}
+	if calls != 3 {
+		t.Fatalf("failed scans called %d times, want 3", calls)
+	}
+
+	failErr = nil
+	if n, err := v.Bytes(scan); err != nil || n != 0 {
+		t.Fatalf("retry Bytes = (%d, %v), want (0, nil)", n, err)
+	}
+	if has, err := v.HasSharedTables(scan); err != nil || has {
+		t.Fatalf("retry HasSharedTables = (%v, %v), want (false, nil)", has, err)
+	}
+	if ids, err := v.TenantTypeIDs(scan); err != nil || len(ids) != 0 {
+		t.Fatalf("retry TenantTypeIDs = (%v, %v), want (empty, nil)", ids, err)
+	}
+	if calls != 6 {
+		t.Fatalf("retry scans called %d times, want 6", calls)
+	}
+
+	// Zero-value successes remain cached and do not invoke scan again.
+	if n, err := v.Bytes(scan); err != nil || n != 0 {
+		t.Fatalf("cached Bytes = (%d, %v), want (0, nil)", n, err)
+	}
+	if has, err := v.HasSharedTables(scan); err != nil || has {
+		t.Fatalf("cached HasSharedTables = (%v, %v), want (false, nil)", has, err)
+	}
+	if ids, err := v.TenantTypeIDs(scan); err != nil || len(ids) != 0 {
+		t.Fatalf("cached TenantTypeIDs = (%v, %v), want (empty, nil)", ids, err)
+	}
+	if calls != 6 {
+		t.Fatalf("cached reads called scan %d times total, want 6", calls)
 	}
 }

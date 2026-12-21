@@ -48,8 +48,8 @@ func cover(p Plan) {
 			roots = append(roots, p.Source)
 		}
 	case *Emit:
-		if p.Source != nil {
-			roots = append(roots, p.Source)
+		if q, ok := p.Input.(EmitQuery); ok {
+			roots = append(roots, q.Source)
 		}
 	case *InsertDeadLetters:
 		if p.Source != nil {

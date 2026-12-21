@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -232,9 +233,7 @@ func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, after time.Time, 
 			}
 			cv := &catalogView{get: catalog.Get(v.Get), version: v.CatalogVersion()}
 			op, ok, err := build(cv)
-			if cerr := v.Close(); err == nil {
-				err = cerr
-			}
+			err = errors.Join(err, v.Close())
 			if err != nil || !ok {
 				return commitrequest.Request{}, false, err
 			}

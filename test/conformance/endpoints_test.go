@@ -3,6 +3,7 @@ package conformance
 import (
 	"context"
 	"debug/buildinfo"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -47,9 +48,7 @@ func endpointsGetCtx(t *testing.T, ctx context.Context, s *osmiaServer, p string
 		t.Fatalf("GET %s: %v", p, err)
 	}
 	body, err := io.ReadAll(res.Body)
-	if cerr := res.Body.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, res.Body.Close())
 	if err != nil {
 		t.Fatalf("read the body of GET %s: %v", p, err)
 	}

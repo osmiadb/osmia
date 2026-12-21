@@ -66,7 +66,7 @@ func (r *consumerDecider) seek(op commitrequest.ConsumerSeek) kvstage.Step[struc
 		backfill.At = op.TimeMicros
 		st.SeekBackfill = opt.Some(backfill)
 	case commitrequest.SeekSeq:
-		st.SeekFloor, st.SeekFloorSeq = consumerkey.SeekFloorSeq, ids.StreamSeq(op.Seq)
+		st.SeekFloor, st.SeekFloorSeq = consumerkey.SeekFloorSeq, op.Seq
 	}
 	if st.SeekBackfill.IsSome() {
 		done, ab, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents()).Unwrap()

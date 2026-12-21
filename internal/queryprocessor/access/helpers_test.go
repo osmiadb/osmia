@@ -112,7 +112,7 @@ func primaryKey(tbl Table, row []types.Value) []types.Value {
 // decodedKey returns the values of the primary key that the key of a row of
 // tbl holds, in the order of the key, as DecodeRow decodes the key.
 func decodedKey(tbl Table, key []byte) ([]types.Value, error) {
-	row, err := tbl.rowDecoder().decodeKey(tbl.Def, key)
+	row, err := tbl.decodeKey(key)
 	if err != nil {
 		return nil, err
 	}

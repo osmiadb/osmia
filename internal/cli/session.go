@@ -716,13 +716,7 @@ func closeStream(stream osmiav1connect.DatabaseServiceTransactionClientStream, e
 		}
 		err = rerr
 	}
-	if err == nil {
-		err = cerr
-	}
-	if closeErr := stream.Close(); err == nil {
-		err = closeErr
-	}
-	return err
+	return errors.Join(err, cerr, stream.Close())
 }
 
 // interrupt returns the failure of a statement that the end of its context
@@ -792,8 +786,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 			break
 		}
 		if err != nil {
-			_ = stream.Close() // the error of the stream is the failure
-			return pageResult{}, &statementError{err: rpcError("", err, sql)}
+			return pageResult{}, &statementError{err: errors.Join(rpcError("", err, sql), stream.Close())}
 		}
 		if !started {
 			started = true

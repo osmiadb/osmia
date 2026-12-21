@@ -121,18 +121,26 @@ func (c batchCols) Vec(slot int) (*colpart.Vec, bool) { return c.b.Vec(slot) }
 func (r *run) batchFilter(s *plan.Scan, cond bind.EvalExpr, env *bind.Env) (*bind.BatchFilter, []access.ZoneBound, error) {
 	def := s.Table.Def
 	fold := r.tenantFold(s, env)
+	var foldErr error
 	f := bind.CompileBatchFilter(cond, env, func(slot int) bool {
 		return slot < len(def.Columns) && access.Projected(def.Columns[slot].Type)
 	}, func(x bind.EvalExpr) (types.Value, bool) {
-		row := fold.row()
+		if foldErr != nil {
+			return types.Value{}, false
+		}
+		row, err := fold.row()
+		if err != nil {
+			foldErr = err
+			return types.Value{}, false
+		}
 		if row == nil || !s.Folded(x) {
 			return types.Value{}, false
 		}
 		v, err := x.Eval(row, env)
 		return v, err == nil
 	})
-	if fold.err != nil {
-		return nil, nil, fold.err
+	if foldErr != nil {
+		return nil, nil, foldErr
 	}
 	var zones []access.ZoneBound
 	n := 0
@@ -192,8 +200,9 @@ func (r *run) arithZone(s *plan.Scan, n int, fold *tenantFoldRow, env *bind.Env)
 		if n > 0 {
 			return access.ZoneBound{}, false, nil
 		}
-		if row = fold.row(); fold.err != nil || row == nil {
-			return access.ZoneBound{}, false, fold.err
+		var err error
+		if row, err = fold.row(); err != nil || row == nil {
+			return access.ZoneBound{}, false, err
 		}
 	}
 	if other, err := ab.Other.Eval(row, env); err != nil || other.IsNull() {
@@ -231,7 +240,6 @@ type tenantFoldRow struct {
 	env  *bind.Env
 	done bool
 	vals []types.Value
-	err  error
 }
 
 // tenantFold returns the tenantFoldRow of the scan s in env.
@@ -239,34 +247,40 @@ func (r *run) tenantFold(s *plan.Scan, env *bind.Env) *tenantFoldRow {
 	return &tenantFoldRow{r: r, s: s, env: env}
 }
 
-// row returns the row, or nil.
-func (f *tenantFoldRow) row() []types.Value {
+// row returns the row, or nil when no row applies. A failed read is returned
+// directly and never cached.
+func (f *tenantFoldRow) row() ([]types.Value, error) {
 	if f.done {
-		return f.vals
+		return f.vals, nil
 	}
-	f.done = true
 	s, def := f.s, f.s.Table.Def
 	if !def.HasTenant() || s.Table.EveryTenant() {
-		return nil
+		f.done = true
+		return nil, nil
 	}
 	if _, skip, err := f.r.foldRow(s, nil, f.env); err != nil || skip {
-		f.err = err
-		return nil
+		if err != nil {
+			return nil, err
+		}
+		f.done = true
+		return nil, nil
 	}
 	has, err := access.HasRows(f.r.tx, f.r.table(s.Table.TableRef))
 	if err != nil || !has {
-		f.err = err
-		return nil
+		if err != nil {
+			return nil, err
+		}
+		f.done = true
+		return nil, nil
 	}
 	pos, _ := def.ColumnIndex(def.TenantColumn)
 	fold := &plan.TenantFold{Width: len(def.Columns), TenantPos: int(pos)}
 	cache := NewTenantConstCache(fold, def.Columns[pos].Type.ValueType().Kind(), nil, f.env, f.r.acct)
 	if _, err := cache.Settle(f.r.table(s.Table.TableRef).Tenant); err != nil {
-		f.err = err
-		return nil
+		return nil, err
 	}
-	f.vals = cache.Row()
-	return f.vals
+	f.vals, f.done = cache.Row(), true
+	return f.vals, nil
 }
 
 // colFilter runs the Filter n over the scan s whose rows it reads from the

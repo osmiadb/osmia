@@ -143,8 +143,8 @@ func TestARequestChangesTheCatalogWhenItWritesAKeyOfTheCatalog(t *testing.T) {
 			if err != nil || failure != nil {
 				t.Fatalf("Request: %v, %v", failure, err)
 			}
-			if req.ChangesCatalog != c.changes {
-				t.Errorf("the request with %s changes the catalog %t, want %t", c.name, req.ChangesCatalog, c.changes)
+			if req.CatalogChange.IsSome() != c.changes {
+				t.Errorf("the request with %s changes the catalog %t, want %t", c.name, req.CatalogChange.IsSome(), c.changes)
 			}
 			if tx.WroteCatalog() != c.own {
 				t.Errorf("the transaction with %s reads its catalog from its writes %t, want %t", c.name, tx.WroteCatalog(), c.own)

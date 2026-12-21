@@ -96,6 +96,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Versions keeps the decoded catalog of each catalog version that a live
@@ -155,6 +156,29 @@ func (vs *Versions) Len() int {
 	return len(vs.kept)
 }
 
+// lazyCache computes and caches a value of type T once per Version. A failed
+// load is never cached so a subsequent call retries. Values must not be copied
+// after first use.
+type lazyCache[T any] struct {
+	mu  sync.Mutex
+	val opt.Val[T]
+}
+
+func (c *lazyCache[T]) get(load func() (T, error)) (T, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v, ok := c.val.Get(); ok {
+		return v, nil
+	}
+	v, err := load()
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	c.val = opt.Some(v)
+	return v, nil
+}
+
 // Version is the decoded catalog of one catalog version. Its methods are
 // safe for concurrent use.
 type Version struct {
@@ -163,24 +187,9 @@ type Version struct {
 	// of Versions guards it.
 	holds int
 
-	// sizeMu guards size and sized, and makes one caller of Bytes scan the
-	// definitions while the others wait.
-	sizeMu sync.Mutex
-	// size is the size of the catalog of the version, when sized is true.
-	size  int64
-	sized bool
-
-	// sharedMu guards hasShared and sharedKnown, caching HasSharedTables once
-	// per catalog version so subsequent checks run in O(1).
-	sharedMu    sync.Mutex
-	hasShared   bool
-	sharedKnown bool
-
-	// tenantTypesMu guards tenantTypes and tenantTypesKnown, caching
-	// TenantTypeIDs once per catalog version.
-	tenantTypesMu    sync.Mutex
-	tenantTypes      []ObjectID
-	tenantTypesKnown bool
+	size        lazyCache[int64]
+	hasShared   lazyCache[bool]
+	tenantTypes lazyCache[[]ObjectID]
 
 	mu sync.RWMutex
 	// names holds the objects of the names that exist, and descriptors the
@@ -203,17 +212,7 @@ func (v *Version) Version() logentry.LSN { return v.version }
 // version is the version of v. The first call reads every definition with
 // scan, and the later calls give the same size without a scan.
 func (v *Version) Bytes(scan Scan) (int64, error) {
-	v.sizeMu.Lock()
-	defer v.sizeMu.Unlock()
-	if v.sized {
-		return v.size, nil
-	}
-	n, err := scan.Bytes()
-	if err != nil {
-		return 0, err
-	}
-	v.size, v.sized = n, true
-	return n, nil
+	return v.size.get(scan.Bytes)
 }
 
 // HasSharedTables reports whether the catalog of v contains any SHARED table.
@@ -221,17 +220,7 @@ func (v *Version) Bytes(scan Scan) (int64, error) {
 // scans descriptor keys with scan (stopping on the first SHARED table), and
 // later calls return the cached result in O(1) without scanning.
 func (v *Version) HasSharedTables(scan Scan) (bool, error) {
-	v.sharedMu.Lock()
-	defer v.sharedMu.Unlock()
-	if v.sharedKnown {
-		return v.hasShared, nil
-	}
-	has, err := scan.HasSharedTables()
-	if err != nil {
-		return false, err
-	}
-	v.hasShared, v.sharedKnown = has, true
-	return has, nil
+	return v.hasShared.get(scan.HasSharedTables)
 }
 
 // TenantTypes returns the number of the tenant types of the catalog of v,
@@ -247,17 +236,7 @@ func (v *Version) TenantTypes(scan Scan) (int, error) {
 // later calls give the same IDs without a scan. The caller does not change
 // the slice.
 func (v *Version) TenantTypeIDs(scan Scan) ([]ObjectID, error) {
-	v.tenantTypesMu.Lock()
-	defer v.tenantTypesMu.Unlock()
-	if v.tenantTypesKnown {
-		return v.tenantTypes, nil
-	}
-	ids, err := scan.TenantTypeIDs()
-	if err != nil {
-		return nil, err
-	}
-	v.tenantTypes, v.tenantTypesKnown = ids, true
-	return ids, nil
+	return v.tenantTypes.get(scan.TenantTypeIDs)
 }
 
 // Reader returns the catalog of v as a statement reads it: get reads the

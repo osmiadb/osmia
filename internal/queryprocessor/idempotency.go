@@ -596,9 +596,7 @@ func (p *Processor) readRecords(ctx context.Context, lower, upper []byte, now ti
 	if errors.Is(err, errChunkFull) {
 		err = nil
 	}
-	if cerr := s.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, s.Close())
 	return expired, next, err
 }
 

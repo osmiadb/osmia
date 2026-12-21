@@ -46,14 +46,16 @@ func (e *engine) write(kind base.FileKind) (NewFile, uint64, error) {
 		return NewFile{}, 0, err
 	}
 	half := len(data) / 2
-	err = w.Write(data[:half])
-	if err == nil {
-		err = w.Write(data[half:])
+	if err := w.Write(data[:half]); err != nil {
+		return NewFile{Temp: w.Name(), Name: base.FileNameOf(kind, data)}, uint64(len(data)), errors.Join(err, w.Close())
 	}
-	if err == nil {
-		err = w.Sync()
+	if err := w.Write(data[half:]); err != nil {
+		return NewFile{Temp: w.Name(), Name: base.FileNameOf(kind, data)}, uint64(len(data)), errors.Join(err, w.Close())
 	}
-	err = errors.Join(err, w.Close())
+	if err := w.Sync(); err != nil {
+		return NewFile{Temp: w.Name(), Name: base.FileNameOf(kind, data)}, uint64(len(data)), errors.Join(err, w.Close())
+	}
+	err = w.Close()
 	return NewFile{Temp: w.Name(), Name: base.FileNameOf(kind, data)}, uint64(len(data)), err
 }
 

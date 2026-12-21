@@ -48,7 +48,11 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 	r := &sharedRefs{cat: cat, objects: map[catalog.ObjectID]sharedObject{}, isOrigin: map[catalog.ObjectID]bool{}}
 	// Check stmt before calling syntax.Walk so an unlisted Statement type
 	// conservatively counts as referencing SHARED tables instead of panicking.
-	if r.visit(stmt) != syntax.WalkContinue {
+	act, err := r.visit(stmt)
+	if err != nil {
+		return false, err
+	}
+	if act != syntax.WalkContinue {
 		return r.result()
 	}
 	first := true
@@ -57,8 +61,16 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 			first = false
 			return syntax.WalkContinue
 		}
-		return r.visit(n)
+		a, visitErr := r.visit(n)
+		if visitErr != nil {
+			err = visitErr
+			return syntax.WalkStop
+		}
+		return a
 	})
+	if err != nil {
+		return false, err
+	}
 	return r.result()
 }
 
@@ -88,9 +100,8 @@ type sharedRefs struct {
 	// paths holds the paths of names of the statement.
 	paths []namePath
 	// shared is true when the walk found that the statement can read a
-	// SHARED table. err is the first error of a read of the catalog.
+	// SHARED table.
 	shared bool
-	err    error
 }
 
 // sharedObject is what sharedRefs needs of a table, a Stream, or a Queue.
@@ -113,76 +124,91 @@ type linkEdge struct{ from, to catalog.ObjectID }
 
 // result reports whether the statement can read a SHARED table.
 func (r *sharedRefs) result() (bool, error) {
-	if r.err != nil || r.shared || len(r.origins) == 0 {
-		return r.shared, r.err
+	if r.shared || len(r.origins) == 0 {
+		return r.shared, nil
 	}
-	edges := r.links()
+	edges, err := r.links()
+	if err != nil {
+		return false, err
+	}
 	for _, p := range r.paths {
-		if r.err != nil || r.follow(p, nil, edges) {
-			break
+		hit, err := r.follow(p, nil, edges)
+		if err != nil {
+			return false, err
+		}
+		if hit {
+			return true, nil
 		}
 	}
-	return r.shared, r.err
+	return r.shared, nil
 }
 
 // links returns the LINKs of the origins and of each object that they lead
 // to, by their names.
-func (r *sharedRefs) links() map[string][]linkEdge {
+func (r *sharedRefs) links() (map[string][]linkEdge, error) {
 	edges := map[string][]linkEdge{}
 	seen := map[catalog.ObjectID]bool{}
-	for next := slices.Clone(r.origins); len(next) > 0 && r.err == nil; {
+	for next := slices.Clone(r.origins); len(next) > 0; {
 		id := next[len(next)-1]
 		next = next[:len(next)-1]
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
-		for _, l := range r.object(id).links {
+		obj, err := r.object(id)
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range obj.links {
 			edges[l.Name] = append(edges[l.Name], linkEdge{from: id, to: l.TargetTable})
 			next = append(next, l.TargetTable)
 		}
 	}
-	return edges
+	return edges, nil
 }
 
 // follow follows the links of the path p from the objects at, and from each
 // origin at each name. It sets shared and returns true when a link leads
 // to a SHARED table.
-func (r *sharedRefs) follow(p namePath, at []catalog.ObjectID, edges map[string][]linkEdge) bool {
+func (r *sharedRefs) follow(p namePath, at []catalog.ObjectID, edges map[string][]linkEdge) (bool, error) {
 	for _, name := range p.names {
 		var next []catalog.ObjectID
 		for _, e := range edges[name] {
 			if !r.isOrigin[e.from] && !slices.Contains(at, e.from) || slices.Contains(next, e.to) {
 				continue
 			}
-			if r.object(e.to).shared {
+			obj, err := r.object(e.to)
+			if err != nil {
+				return false, err
+			}
+			if obj.shared {
 				r.shared = true
-				return true
+				return true, nil
 			}
 			next = append(next, e.to)
 		}
 		at = next
 	}
 	for _, item := range p.items {
-		if r.follow(item, at, edges) {
-			return true
+		hit, err := r.follow(item, at, edges)
+		if err != nil || hit {
+			return hit, err
 		}
 	}
-	return false
+	return false, nil
 }
 
 // object returns the descriptor of id, which the walk reads once.
-func (r *sharedRefs) object(id catalog.ObjectID) sharedObject {
+func (r *sharedRefs) object(id catalog.ObjectID) (sharedObject, error) {
 	if o, ok := r.objects[id]; ok {
-		return o
+		return o, nil
+	}
+	desc, found, err := r.cat.Descriptor(id)
+	if err != nil {
+		return sharedObject{}, err
 	}
 	var o sharedObject
-	desc, found, err := r.cat.Descriptor(id)
-	switch {
-	case err != nil:
-		r.err = err
-	case !found:
-	default:
+	if found {
 		o.found = true
 		switch d := desc.(type) {
 		case *catalog.Table:
@@ -194,122 +220,133 @@ func (r *sharedRefs) object(id catalog.ObjectID) sharedObject {
 		}
 	}
 	r.objects[id] = o
-	return o
+	return o, nil
 }
-
-// done reports whether the walk has decided.
-func (r *sharedRefs) done() bool { return r.shared || r.err != nil }
 
 // origin adds the object id as an origin of the paths, and reads the
 // SHARED table id.
-func (r *sharedRefs) origin(id catalog.ObjectID) {
+func (r *sharedRefs) origin(id catalog.ObjectID) error {
 	if r.isOrigin[id] {
-		return
+		return nil
 	}
-	o := r.object(id)
-	if !o.found {
-		return
+	o, err := r.object(id)
+	if err != nil || !o.found {
+		return err
 	}
 	if o.shared {
 		r.shared = true
-		return
+		return nil
 	}
 	r.origins = append(r.origins, id)
 	r.isOrigin[id] = true
+	return nil
 }
 
 // resolve returns the ID of the table, the Stream, the Queue, or the
 // Consumer that name names, and its kind, or false when it names none of
 // them.
-func (r *sharedRefs) resolve(name *syntax.ObjectName) (catalog.NameTarget, bool) {
-	if r.done() || name == nil || name.Name == nil {
-		return catalog.NameTarget{}, false
+func (r *sharedRefs) resolve(name *syntax.ObjectName) (catalog.NameTarget, bool, error) {
+	if r.shared || name == nil || name.Name == nil {
+		return catalog.NameTarget{}, false, nil
 	}
 	schema := catalog.PublicName
 	if name.Schema != nil {
 		schema = name.Schema.Name
 	}
 	if schema == catalog.SystemName {
-		return catalog.NameTarget{}, false
+		return catalog.NameTarget{}, false, nil
 	}
 	ns, found, err := r.cat.Name(catalog.NoNamespace, schema)
 	if err != nil || !found || ns.Kind != catalog.KindNamespace {
-		r.err = err
-		return catalog.NameTarget{}, false
+		return catalog.NameTarget{}, false, err
 	}
 	target, found, err := r.cat.Name(ns.ID, name.Name.Name)
 	if err != nil || !found {
-		r.err = err
-		return catalog.NameTarget{}, false
+		return catalog.NameTarget{}, false, err
 	}
-	return target, true
+	return target, true, nil
 }
 
 // name adds the object that name names as an origin. A Consumer adds its
 // Stream, whose events it reads.
-func (r *sharedRefs) name(name *syntax.ObjectName) {
-	if target, ok := r.resolve(name); ok {
-		r.target(target)
+func (r *sharedRefs) name(name *syntax.ObjectName) error {
+	target, ok, err := r.resolve(name)
+	if err != nil || !ok {
+		return err
 	}
+	return r.target(target)
 }
 
 // target adds the object target as an origin, as name does.
-func (r *sharedRefs) target(target catalog.NameTarget) {
+func (r *sharedRefs) target(target catalog.NameTarget) error {
 	switch target.Kind {
 	case catalog.KindTable, catalog.KindStream, catalog.KindQueue:
-		r.origin(target.ID)
+		return r.origin(target.ID)
 	case catalog.KindConsumer:
 		desc, found, err := r.cat.Descriptor(target.ID)
 		if err != nil {
-			r.err = err
-			return
+			return err
 		}
 		if c, ok := desc.(*catalog.Consumer); found && ok {
-			r.origin(c.Stream)
+			return r.origin(c.Stream)
 		}
 	case catalog.KindNamespace, catalog.KindType, catalog.KindSchedule:
 	}
+	return nil
 }
 
 // written adds the table that name names as an origin, and reads the SHARED
 // tables that its ENFORCED links point to: the write of a row checks that
 // the row it points to exists.
-func (r *sharedRefs) written(name *syntax.ObjectName) {
-	target, ok := r.resolve(name)
-	if !ok {
-		return
+func (r *sharedRefs) written(name *syntax.ObjectName) error {
+	target, ok, err := r.resolve(name)
+	if err != nil || !ok {
+		return err
 	}
-	r.target(target)
-	if target.Kind != catalog.KindTable || r.done() {
-		return
+	if err := r.target(target); err != nil {
+		return err
 	}
-	for _, l := range r.object(target.ID).links {
-		if l.Enforced && r.object(l.TargetTable).shared {
+	if target.Kind != catalog.KindTable || r.shared {
+		return nil
+	}
+	obj, err := r.object(target.ID)
+	if err != nil {
+		return err
+	}
+	for _, l := range obj.links {
+		if !l.Enforced {
+			continue
+		}
+		dst, err := r.object(l.TargetTable)
+		if err != nil {
+			return err
+		}
+		if dst.shared {
 			r.shared = true
-			return
+			return nil
 		}
 	}
+	return nil
 }
 
 // objectArg adds the object that the argument a of a table function such as
 // dead_letters() names.
-func (r *sharedRefs) objectArg(a syntax.Expr) {
+func (r *sharedRefs) objectArg(a syntax.Expr) error {
 	c, ok := a.(*syntax.ColumnRef)
 	if !ok || len(c.Parts) > 2 {
-		return
+		return nil
 	}
 	if len(c.Parts) == 2 {
-		r.name(syntax.QualifiedObjectName(c.Parts[0], c.Parts[1]))
-		return
+		return r.name(syntax.QualifiedObjectName(c.Parts[0], c.Parts[1]))
 	}
-	r.name(syntax.UnqualifiedObjectName(c.Parts[len(c.Parts)-1]))
+	return r.name(syntax.UnqualifiedObjectName(c.Parts[len(c.Parts)-1]))
 }
 
 // visit records the origins and name paths of node n during syntax.Walk. A
 // statement of a type that it does not list can read any SHARED table.
-func (r *sharedRefs) visit(n syntax.Node) syntax.WalkAction {
-	if r.done() {
-		return syntax.WalkStop
+func (r *sharedRefs) visit(n syntax.Node) (syntax.WalkAction, error) {
+	if r.shared {
+		return syntax.WalkStop, nil
 	}
 	switch n := n.(type) {
 	case syntax.Statement:
@@ -317,17 +354,31 @@ func (r *sharedRefs) visit(n syntax.Node) syntax.WalkAction {
 		case *syntax.Query, *syntax.Cancel, *syntax.Settle, *syntax.SetAutoIncrement,
 			*syntax.SeekConsumer, *syntax.FenceTenant, *syntax.TriggerSchedule, *syntax.DropOutbox:
 		case *syntax.Insert:
-			r.written(s.Table)
-			r.objectArg(s.DeadLetters)
+			if err := r.written(s.Table); err != nil {
+				return syntax.WalkStop, err
+			}
+			if err := r.objectArg(s.DeadLetters); err != nil {
+				return syntax.WalkStop, err
+			}
 		case *syntax.Update:
-			r.written(s.Table)
+			if err := r.written(s.Table); err != nil {
+				return syntax.WalkStop, err
+			}
 		case *syntax.Delete:
-			r.name(s.Table)
-			r.objectArg(s.DeadLetters)
+			if err := r.name(s.Table); err != nil {
+				return syntax.WalkStop, err
+			}
+			if err := r.objectArg(s.DeadLetters); err != nil {
+				return syntax.WalkStop, err
+			}
 		case *syntax.Redrive:
-			r.objectArg(s.DeadLetters)
+			if err := r.objectArg(s.DeadLetters); err != nil {
+				return syntax.WalkStop, err
+			}
 		case *syntax.Emit:
-			r.name(s.Stream)
+			if err := r.name(s.Stream); err != nil {
+				return syntax.WalkStop, err
+			}
 		// EXPLAIN runs nothing, START JOB registers a job, and the others take
 		// no expression that a request of a tenant runs: a tenant runs no DDL.
 		case *syntax.Explain, *syntax.StartJob, *syntax.Unparsed,
@@ -340,40 +391,58 @@ func (r *sharedRefs) visit(n syntax.Node) syntax.WalkAction {
 			*syntax.CreateQueue, *syntax.AlterQueue, *syntax.DropQueue,
 			*syntax.CreateConsumer, *syntax.AlterConsumer, *syntax.DropConsumer,
 			*syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule:
-			return syntax.WalkSkip
+			return syntax.WalkSkip, nil
 		default:
 			r.shared = true
-			return syntax.WalkStop
+			return syntax.WalkStop, nil
 		}
 	case *syntax.TableName:
-		r.name(n.Name)
-		return syntax.WalkSkip
+		if err := r.name(n.Name); err != nil {
+			return syntax.WalkStop, err
+		}
+		return syntax.WalkSkip, nil
 	case *syntax.TableFunc:
 		for _, a := range n.Args {
-			r.objectArg(a)
+			if err := r.objectArg(a); err != nil {
+				return syntax.WalkStop, err
+			}
 		}
 	case *syntax.ColumnRef:
 		r.paths = append(r.paths, namePath{names: identNames(n.Parts)})
-		return syntax.WalkSkip
+		return syntax.WalkSkip, nil
 	case *syntax.Fold:
-		r.fold(n)
-		return syntax.WalkSkip
+		if err := r.fold(n); err != nil {
+			return syntax.WalkStop, err
+		}
+		return syntax.WalkSkip, nil
 	}
-	if r.done() {
-		return syntax.WalkStop
+	if r.shared {
+		return syntax.WalkStop, nil
 	}
-	return syntax.WalkContinue
+	return syntax.WalkContinue, nil
 }
 
 // fold adds the paths of the chain e: the names of its first operand and
 // of the fields after it, up to a projection or another operator, which
 // ends the path.
-func (r *sharedRefs) fold(e *syntax.Fold) {
+func (r *sharedRefs) fold(e *syntax.Fold) error {
+	var err error
+	walk := func(n syntax.Node) syntax.WalkAction {
+		a, visitErr := r.visit(n)
+		if visitErr != nil {
+			err = visitErr
+			return syntax.WalkStop
+		}
+		return a
+	}
 	var p namePath
 	if c, ok := e.First.(*syntax.ColumnRef); ok {
 		p.names = identNames(c.Parts)
 	} else {
-		syntax.Walk(e.First, r.visit)
+		syntax.Walk(e.First, walk)
+		if err != nil {
+			return err
+		}
 	}
 	for _, st := range e.Steps {
 		if st.Op == syntax.OpField {
@@ -383,11 +452,15 @@ func (r *sharedRefs) fold(e *syntax.Fold) {
 		if st.Op == syntax.OpProject {
 			p.items = projectPaths(st.Project)
 		}
-		syntax.Walk(st.Y, r.visit)
+		syntax.Walk(st.Y, walk)
+		if err != nil {
+			return err
+		}
 		r.paths = append(r.paths, p)
 		p = namePath{}
 	}
 	r.paths = append(r.paths, p)
+	return nil
 }
 
 // projectPaths returns the paths of the items of a projection.

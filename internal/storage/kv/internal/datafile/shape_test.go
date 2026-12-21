@@ -186,7 +186,7 @@ func TestAReaderRefusesAFileOfTheWrongShape(t *testing.T) {
 				it := r.Iter(base.Range{Upper: base.NoUpper()})
 				for ok := it.First(); ok; ok = it.Next() {
 				}
-				err = it.Close()
+				err = base.JoinErr(err, it.Close())
 			}
 			if c.want == "" {
 				if err != nil {

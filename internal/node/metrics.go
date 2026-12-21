@@ -241,9 +241,7 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	if err == nil {
 		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
 	}
-	if cerr := meta.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, meta.Close())
 	if err != nil {
 		return nil, err
 	}
@@ -405,9 +403,7 @@ func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	if err == nil {
 		schedules, err = catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
 	}
-	if cerr := meta.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, meta.Close())
 	if err != nil {
 		return nil, err
 	}
@@ -469,9 +465,7 @@ func (n *Node) outboxMetrics() (metrics.Outbox, error) {
 		return metrics.Outbox{}, err
 	}
 	control, err := catalog.Get(meta.Get).ControlState()
-	if cerr := meta.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, meta.Close())
 	if err != nil {
 		return metrics.Outbox{}, err
 	}
@@ -483,9 +477,7 @@ func (n *Node) outboxMetrics() (metrics.Outbox, error) {
 			return metrics.Outbox{}, err
 		}
 		s, err := outboxPending(v, now)
-		if cerr := v.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, v.Close())
 		if err != nil {
 			return metrics.Outbox{}, err
 		}
@@ -561,9 +553,7 @@ func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
 		return nil, err
 	}
 	defs, err := catalog.ListObjects[*catalog.Schedule](meta.Scan, meta.Get)
-	if cerr := meta.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, meta.Close())
 	if err != nil {
 		return nil, err
 	}

@@ -10,6 +10,7 @@ package tzdata
 import (
 	"archive/zip"
 	_ "embed"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -74,9 +75,7 @@ func read(name string, f *zip.File) (*time.Location, error) {
 		return nil, err
 	}
 	data, err := io.ReadAll(rc)
-	if cerr := rc.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, rc.Close())
 	if err != nil {
 		return nil, err
 	}

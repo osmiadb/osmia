@@ -1213,8 +1213,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if req.NoWrite() && !fence.Writes() {
 		return commitrequest.Answer{Kind: commitrequest.Committed}, false, nil
 	}
-	target, hasTarget := req.TargetCatalogVersion.Get()
-	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (req.ChangesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
+	cc, changesCatalog := req.CatalogChange.Get()
+	target, hasTarget := cc.Target.Get()
+	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
 	if retry, err := a.detachDropped(ctx, req, pre, now, !alone); err != nil || retry {
@@ -1324,12 +1325,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			a.fenceChanged(change.tenant, !change.unfence)
 		}
 	}
-	if req.ChangesCatalog {
+	if changesCatalog {
 		a.catalogLSN.Store(uint64(lsn))
+		a.catalog = lsn
 		if hasTarget {
 			a.catalog = logentry.LSN(target)
-		} else {
-			a.catalog = lsn
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
@@ -1347,7 +1347,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 // Consumer stays dropping across the tries, so that no request between
 // them delivers or settles its events, until the request has its answer.
 func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Request, pre *preloaded, now time.Time, yield bool) (retry bool, err error) {
-	if pre.streams == nil || !req.ChangesCatalog {
+	if pre.streams == nil || !req.CatalogChange.IsSome() {
 		return false, nil
 	}
 	ids, streams := droppedConsumers(req.Mutations)

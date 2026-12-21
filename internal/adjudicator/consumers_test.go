@@ -160,7 +160,7 @@ func (e *consumerEnv) changeCatalog(t *testing.T, set *testSet, mutations ...log
 	if len(mutations) == 0 {
 		mutations = []logentry.Mutation{logentry.TablePut{Key: []byte("catalog"), Value: []byte{byte(version)}}}
 	}
-	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, Mutations: mutations, ChangesCatalog: true, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), TargetCatalogVersion: opt.Some(ids.CatalogVersion(version))})
+	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), CatalogChange: opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))})})
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("the change of the catalog = %+v, %v", ans, err)
 	}
@@ -716,7 +716,7 @@ type modelConsumer struct {
 	state    map[[16]byte]string
 	tenantOf map[[16]byte]string
 	keyOf    map[[16]byte]string
-	seqOf    map[[16]byte]uint64
+	seqOf    map[[16]byte]ids.StreamSeq
 	count    map[[16]byte]uint64
 	due      map[[16]byte]int64
 	receipt  map[[16]byte]commitrequest.Delivery
@@ -724,7 +724,7 @@ type modelConsumer struct {
 }
 
 func newModelConsumer() *modelConsumer {
-	return &modelConsumer{state: map[[16]byte]string{}, tenantOf: map[[16]byte]string{}, keyOf: map[[16]byte]string{}, seqOf: map[[16]byte]uint64{}, count: map[[16]byte]uint64{}, due: map[[16]byte]int64{}, receipt: map[[16]byte]commitrequest.Delivery{}}
+	return &modelConsumer{state: map[[16]byte]string{}, tenantOf: map[[16]byte]string{}, keyOf: map[[16]byte]string{}, seqOf: map[[16]byte]ids.StreamSeq{}, count: map[[16]byte]uint64{}, due: map[[16]byte]int64{}, receipt: map[[16]byte]commitrequest.Delivery{}}
 }
 
 // expired reports whether the delivery of the event id, which the model has
@@ -906,7 +906,7 @@ func TestTheTenantsOfAShardTakeTurns(t *testing.T) {
 		e.mustCommit(t, ops...)
 	}
 	got := map[string]int{}
-	last := map[string]uint64{}
+	last := map[string]ids.StreamSeq{}
 	for n := range 21 {
 		ds := e.deliver(t, c, 1)
 		if len(ds) != 1 {
@@ -1555,7 +1555,7 @@ type refEvent struct {
 	orderingKey string
 	hasKey      bool
 	visibleAt   int64
-	seq         uint64
+	seq         ids.StreamSeq
 	status      refEventStatus
 	deliveries  uint64
 	dueAt       int64
@@ -2600,7 +2600,7 @@ func TestARedriveKeepsTheLastError(t *testing.T) {
 
 // seekOf returns the SEEK of the Consumer c for the tenant to the place to,
 // with the time at or the sequence number seq of its place.
-func seekOf(c Consumer, tenant string, to commitrequest.SeekTo, at int64, seq uint64) commitrequest.ConsumerSeek {
+func seekOf(c Consumer, tenant string, to commitrequest.SeekTo, at int64, seq ids.StreamSeq) commitrequest.ConsumerSeek {
 	return commitrequest.ConsumerSeek{Stream: c.Stream, Consumer: c.ID, Tenant: tenantOfParts(tenant != "", testTenantType, tenant), To: to, TimeMicros: ids.EpochMicros(at), Seq: seq}
 }
 
@@ -3110,7 +3110,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 			}
 			return with[pick(len(with))], true
 		}
-		var lastSeq uint64
+		var lastSeq ids.StreamSeq
 		// outHeld returns the first Consumer and tenant with redriven events
 		// whose positions the band out of the Stream holds. A SEEK takes them
 		// in one of two steps, so that it finds events that came back from
@@ -3134,7 +3134,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 			}
 			to := commitrequest.SeekTo(1 + pick(4))
 			at := e.clk.now.Add(time.Duration(pick(20)-15) * time.Second).UnixMicro()
-			e.mustCommit(t, seekOf(c, tenant, to, at, uint64(pick(int(lastSeq)+3))))
+			e.mustCommit(t, seekOf(c, tenant, to, at, ids.StreamSeq(pick(int(lastSeq)+3))))
 			if len(e.readConsumer(t, c).seeking) > 0 {
 				seen["a SEEK with a backfill"]++
 			}

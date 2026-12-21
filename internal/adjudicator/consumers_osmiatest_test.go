@@ -46,7 +46,7 @@ func TestTheSchedulerOverItsBudgetWalksTheTenantsInTurn(t *testing.T) {
 		}
 		e.mustCommit(t, ops...)
 	}
-	got := map[string][]uint64{}
+	got := map[string][]ids.StreamSeq{}
 	total := 0
 	for round := 0; total < tenants*each; round++ {
 		ds := e.deliver(t, c, commitrequest.MaxDeliveredEvents)

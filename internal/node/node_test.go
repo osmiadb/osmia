@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -239,9 +240,7 @@ func readState[T any](t *testing.T, sh *shardUnit, read func(v *statemachine.Vie
 		t.Fatal(err)
 	}
 	got, err := read(v)
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +272,7 @@ func commitMetaCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
 	}
 	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
 		Snapshot: n.meta.log.CommittedLSN(), Writes: writes, Mutations: muts,
-		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()), ChangesCatalog: true,
+		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()), CatalogChange: opt.Some(commitrequest.CatalogChange{}),
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the catalog = %+v, %v", ans, err)

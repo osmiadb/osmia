@@ -662,9 +662,7 @@ func (s *Service) revalidate(id catalog.ObjectID, kind catalog.ObjectKind, schem
 		return false, 0, err
 	}
 	valid, maxDeliver, err = subscriptionState(v.Get, id, kind, schema, object)
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	return valid, maxDeliver, err
 }
 
@@ -707,7 +705,7 @@ func (t eventTarget) checkPartition(tn tenant.Key, message dberr.Msg) error {
 // catalog of Meta: a name with its namespace, or a name in the namespace
 // public. A name that no object of those kinds has fails with
 // OBJECT_NOT_FOUND of the object kind notFound.
-func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ...catalog.ObjectKind) (eventTarget, error) {
+func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ...catalog.ObjectKind) (_ eventTarget, err error) {
 	schema, object, ok := strings.Cut(name, ".")
 	if !ok {
 		schema, object = catalog.PublicName, name
@@ -726,7 +724,7 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 	if err != nil {
 		return eventTarget{}, err
 	}
-	defer func() { _ = v.Close() }()
+	defer func() { err = errors.Join(err, v.Close()) }()
 	get := catalog.Get(v.Get)
 	missing := catalog.NotFoundKind(notFound, qualified)
 	ns, found, err := get.Name(catalog.NoNamespace, schema)
@@ -1018,7 +1016,7 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 		}
 		orderingKey, _ := d.OrderingKey.Get()
 		out = append(out, Delivered{
-			Receipt: d.Receipt, EventID: d.EventID, Seq: ids.StreamSeq(d.Seq), EmittedAt: d.EmittedAt.Time(),
+			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: d.EmittedAt.Time(),
 			Tenant:       tenant,
 			DeliverCount: d.DeliverCount, DeferCount: d.DeferCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Columns: cols, Values: values, CausedBy: ev.CausedBy,

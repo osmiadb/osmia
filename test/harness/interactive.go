@@ -85,8 +85,12 @@ func (c *serverClient) transact(ctx context.Context, p workload.TxOp, sent func(
 	// so that its close does not fail.
 	clean := false
 	defer func() {
-		if cerr := stream.Close(); err == nil && clean && cerr != nil {
-			err = fmt.Errorf("close the stream of a Transaction that ended: %w", cerr)
+		if !clean {
+			_ = stream.Close()
+			return
+		}
+		if cerr := stream.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close the stream of a Transaction that ended: %w", cerr))
 		}
 	}()
 	t := txStream{stream: stream}

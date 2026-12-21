@@ -85,9 +85,9 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where BitmapPredica
 		return nil, err
 	}
 	c := &bitmapCover{t: t, kt: kt, rowPrefix: rowPrefix, tenant: -1}
-	d := t.rowDecoder()
-	if d.err != nil {
-		return nil, d.err
+	d, err := t.rowDecoder()
+	if err != nil {
+		return nil, err
 	}
 	for _, pos := range cols {
 		if v, ok := fixed[pos]; ok {
@@ -253,7 +253,7 @@ func (c *bitmapCover) row(tx KVReader, src catalog.ReadSource, rowID ids.RowID, 
 		copy(key, c.rowPrefix)
 		copy(key[len(c.rowPrefix):], pk)
 		var err error
-		if values, err = t.rowDecoder().decodeKey(t.Def, key); err != nil {
+		if values, err = t.decodeKey(key); err != nil {
 			return Row{}, 0, err
 		}
 	} else {
@@ -333,9 +333,9 @@ func (e *entryKeys) cover(cols []int) (*entryCover, error) {
 	if cols == nil {
 		return nil, nil
 	}
-	d := e.t.rowDecoder()
-	if d.err != nil {
-		return nil, d.err
+	d, err := e.t.rowDecoder()
+	if err != nil {
+		return nil, err
 	}
 	c := &entryCover{none: len(cols) == 0}
 	for _, pos := range cols {
@@ -373,7 +373,7 @@ func (c *entryCover) row(e *entryKeys, key []byte) (Row, error) {
 	}
 	var values []types.Value
 	if c.key {
-		if values, err = t.rowDecoder().decodeKey(t.Def, rowKey); err != nil {
+		if values, err = t.decodeKey(rowKey); err != nil {
 			return Row{}, err
 		}
 	} else {

@@ -101,6 +101,11 @@
 // non-generated Go file line counts and receiver method counts on both default
 // and osmiatest builds.
 //
+// teardown.go forbids conditional Close/close/Release/release/Sync/Flush error
+// overwrites and deferred direct outer-error clobbers repo-wide, and forbids
+// blank-identifier discards of those error-returning calls in non-test
+// production code.
+//
 // archcheck inspects both the release build and the osmiatest build:
 //
 //	go run ./tools/archcheck
@@ -345,12 +350,16 @@ func checkDefsAndIfaceAsserts(rootDir string, buildTags []string) ([]string, err
 		if err != nil {
 			return nil, err
 		}
+		teardownFindings, err := checkTeardownPkgs(rootDir, pkgs)
+		if err != nil {
+			return nil, err
+		}
 		for k, v := range used {
 			if v {
 				usedAllow[k] = true
 			}
 		}
-		for _, f := range slices.Concat(defsFindings, ifaceFindings) {
+		for _, f := range slices.Concat(defsFindings, ifaceFindings, teardownFindings) {
 			if !seen[f] {
 				seen[f] = true
 				findings = append(findings, f)

@@ -128,7 +128,7 @@ func checkStreamOps(req commitrequest.Request, read commitrequest.ReadState) ([]
 		return !ok
 	})
 	for i, m := range req.Mutations {
-		if touchesStreams(m) && (!liquidations || !req.ChangesCatalog) {
+		if touchesStreams(m) && (!liquidations || !req.CatalogChange.IsSome()) {
 			return nil, fmt.Errorf("commit request has %d stream operations, and its mutation %d writes the state of the streams too", len(req.StreamOps), i)
 		}
 	}
@@ -298,7 +298,7 @@ func (c *opCheck) VisitScheduleFire(op commitrequest.ScheduleFire) error {
 }
 
 func (c *opCheck) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
-	if !c.req.ChangesCatalog {
+	if !c.req.CatalogChange.IsSome() {
 		return fmt.Errorf("stream operation %d of %d counts the skipped times of a schedule in a request that does not change the catalog", c.i, c.n)
 	}
 	return c.onStream(op, keyspace.NoTenant())
@@ -870,7 +870,7 @@ func (d *streamDecider) AllocSeq(id logentry.StreamID, ev *logentry.StreamEvent)
 	s.events = append(s.events, record)
 	s.shard.NextSeq = seq + 1
 	s.shardDirty = true
-	d.emits = append(d.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Seq: uint64(seq), EmittedAt: d.at, VisibleAt: d.at})
+	d.emits = append(d.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: d.at, VisibleAt: d.at})
 	return kvstage.Ready(allocatedEvent{seq: seq, ref: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(ev.Size())}})
 }
 

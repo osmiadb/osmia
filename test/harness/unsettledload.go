@@ -335,8 +335,12 @@ func (cw *consumerWorker) transactionPaths(ctx context.Context, t workload.Unset
 	// that its close does not fail.
 	clean := false
 	defer func() {
-		if cerr := stream.Close(); err == nil && clean && cerr != nil && !errors.Is(cerr, io.EOF) {
-			err = cerr
+		if !clean {
+			_ = stream.Close()
+			return
+		}
+		if cerr := stream.Close(); cerr != nil && !errors.Is(cerr, io.EOF) {
+			err = errors.Join(err, cerr)
 		}
 	}()
 	ts := txStream{stream: stream}
@@ -466,11 +470,7 @@ func queryAll(ctx context.Context, db osmiav1connect.DatabaseServiceClient, req 
 	if err != nil {
 		return nil, nil, "", err
 	}
-	defer func() {
-		if cerr := in.Close(); err == nil && cerr != nil {
-			err = cerr
-		}
-	}()
+	defer func() { err = errors.Join(err, in.Close()) }()
 	for {
 		part, err := in.Receive()
 		if errors.Is(err, io.EOF) {
@@ -702,8 +702,12 @@ func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_
 	// that its close does not fail.
 	clean := false
 	defer func() {
-		if cerr := stream.Close(); err == nil && clean && cerr != nil && !errors.Is(cerr, io.EOF) {
-			err = cerr
+		if !clean {
+			_ = stream.Close()
+			return
+		}
+		if cerr := stream.Close(); cerr != nil && !errors.Is(cerr, io.EOF) {
+			err = errors.Join(err, cerr)
 		}
 	}()
 	ts := txStream{stream: stream}

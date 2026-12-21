@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -653,11 +654,7 @@ func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e RangePred) (err
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if cerr := rc.close(); cerr != nil && err == nil {
-			err = cerr
-		}
-	}()
+	defer func() { err = errors.Join(err, rc.close()) }()
 	kept := bitmap.NewRoaring()
 	var loopErr error
 	acc.bm.ForEach(func(rid uint64) bool {

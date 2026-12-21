@@ -84,7 +84,7 @@ func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks [
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{Snapshot: lsn, Mutations: mutations, Marks: marks, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), ChangesCatalog: true})
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{Snapshot: lsn, Mutations: mutations, Marks: marks, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), CatalogChange: opt.Some(commitrequest.CatalogChange{})})
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the change of the catalog = %+v, %v", ans, err)
 	}

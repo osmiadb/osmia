@@ -106,8 +106,8 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 		return nil, err
 	}
 	defer func() {
-		if cerr := stream.Close(); cerr != nil && err == nil {
-			res, err = nil, fmt.Errorf("close the stream of Transaction: %w", cerr)
+		if cerr := stream.Close(); cerr != nil {
+			res, err = nil, errors.Join(err, fmt.Errorf("close the stream of Transaction: %w", cerr))
 		}
 	}()
 	answer, err := exchange(stream, beginMessage(&osmiav1.BeginTx{

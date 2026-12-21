@@ -183,7 +183,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		d.leaveExpiry(lim, visibleAt)
 	}
 	d.added(s, t, wasLive, uint64(ref.Pos))
-	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: uint64(seq), EmittedAt: d.at, VisibleAt: d.at}
+	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: d.at, VisibleAt: d.at}
 	if scheduled {
 		assigned.VisibleAt = visibleAt.Time().In(d.at.Location())
 	}

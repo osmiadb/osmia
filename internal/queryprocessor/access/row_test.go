@@ -320,3 +320,19 @@ func TestBytesSizeIsTheSizeOfAStringOrBytesValue(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareAndDecodeReturnInvalidSchemaErrorDirectly(t *testing.T) {
+	def := accounts(t, 5).Def.Clone()
+	def.PrimaryKey.Columns = []catalog.ColumnID{999}
+	tbl := Prepare(catalog.TableRef{Def: def})
+	if _, _, err := tbl.DecodeRowWithID(nil, nil); err == nil {
+		t.Fatal("DecodeRowWithID with missing primary key column succeeded, want error")
+	}
+	def2 := accounts(t, 5).Def.Clone()
+	def2.TenantColumn = 999
+	def2.TenantType = 1
+	tbl2 := Prepare(catalog.TableRef{Def: def2})
+	if _, _, err := tbl2.DecodeRowWithID(nil, nil); err == nil {
+		t.Fatal("DecodeRowWithID with missing tenant column succeeded, want error")
+	}
+}

@@ -188,9 +188,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 			t.Fatal(err)
 		}
 		meta, found, err := consumerMeta(v, id)
-		if cerr := v.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, v.Close())
 		if err != nil || !found || !meta.BackfillDone {
 			t.Fatalf("after the pass the state of the Consumer on the shard is %+v, %v, %v, want the backfill done", meta, found, err)
 		}

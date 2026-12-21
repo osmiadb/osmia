@@ -382,30 +382,101 @@ type TruncateStream struct{ bind.TruncateStream }
 // range.
 type TruncateQueue struct{ bind.TruncateQueue }
 
-// Emit is the plan of an EMIT. Source gives the parts of each event of a
-// statement with FROM, and reads the ranges of its scans. It is nil for a
-// statement without FROM, whose Rows give the parts.
+// EmitInput is the sealed input shape of an Emit: either literal VALUES tuples
+// or a query plan node.
+type EmitInput interface {
+	emitInput()
+}
+
+// EmitValues supplies literal VALUES tuples for an EMIT statement.
+type EmitValues struct {
+	Rows [][]bind.EvalExpr
+}
+
+func (EmitValues) emitInput() {}
+
+// EmitQuery supplies the query node for an EMIT ... FROM statement.
+type EmitQuery struct {
+	Source Node
+}
+
+func (EmitQuery) emitInput() {}
+
+// EmitInputCases holds exhaustive handlers for EmitInput.
+type EmitInputCases[R any] struct {
+	Values func(EmitValues) R
+	Query  func(EmitQuery) R
+}
+
+// MatchEmitInput calls the handler in c for the concrete EmitInput value in.
+func MatchEmitInput[R any](in EmitInput, c EmitInputCases[R]) R {
+	switch v := in.(type) {
+	case EmitValues:
+		return c.Values(v)
+	case EmitQuery:
+		return c.Query(v)
+	default:
+		panic("plan: unhandled EmitInput")
+	}
+}
+
+// EmitMode is the sealed delivery mode of an Emit: synchronous EMIT INTO or
+// asynchronous EMIT ASYNC INTO.
+type EmitMode interface {
+	emitMode()
+}
+
+// EmitSync describes a synchronous EMIT INTO statement.
+type EmitSync struct {
+	FillsTenant    bool
+	Visible        bind.Visible
+	Named          bool
+	IgnoreConflict bool
+}
+
+func (EmitSync) emitMode() {}
+
+// EmitAsync describes an asynchronous EMIT ASYNC INTO statement.
+type EmitAsync struct{}
+
+func (EmitAsync) emitMode() {}
+
+// EmitModeCases holds exhaustive handlers for EmitMode.
+type EmitModeCases[R any] struct {
+	Sync  func(EmitSync) R
+	Async func(EmitAsync) R
+}
+
+// MatchEmitMode calls the handler in c for the concrete EmitMode value m.
+func MatchEmitMode[R any](m EmitMode, c EmitModeCases[R]) R {
+	switch v := m.(type) {
+	case EmitSync:
+		return c.Sync(v)
+	case EmitAsync:
+		return c.Async(v)
+	default:
+		panic("plan: unhandled EmitMode")
+	}
+}
+
+// Emit is the plan of an EMIT or EMIT ASYNC INTO statement. Input holds
+// either EmitValues or EmitQuery, and Mode holds either EmitSync or EmitAsync.
 type Emit struct {
 	Subplans
 	Stream         bind.Stream
 	Checks         []bind.Check
 	Targets        []int
-	FillsTenant    bool
 	Defaults       []bind.ColumnExpr
 	Generated      []bind.ColumnExpr
-	Rows           [][]bind.EvalExpr
-	Source         Node
+	Input          EmitInput
 	HasOrderingKey bool
 	HasHeaders     bool
-	Visible        bind.Visible
-	Named          bool
-	IgnoreConflict bool
 	Returning
 	Deferred        []bool
 	RowIndexed      bool
 	ErrorRowIndexed bool
 	OnRowErrorSkip  bool
-	Async           bool
+	Mode            EmitMode
 }
 
 // Cancel is the plan of a CANCEL. It reads the ranges of the scans of the

@@ -206,6 +206,10 @@ func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
 		reflect.TypeFor[TruncateStream](),
 		reflect.TypeFor[TruncateQueue](),
 		reflect.TypeFor[Emit](),
+		reflect.TypeFor[EmitValues](),
+		reflect.TypeFor[EmitQuery](),
+		reflect.TypeFor[EmitSync](),
+		reflect.TypeFor[EmitAsync](),
 		reflect.TypeFor[Cancel](),
 		// sysview.go
 		reflect.TypeFor[SystemView](),

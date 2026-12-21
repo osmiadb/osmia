@@ -126,20 +126,23 @@ type Request struct {
 	// whose catalog is older than the last catalog that the Adjudicator
 	// committed gets BuildAgain.
 	BaseCatalogVersion ids.CatalogVersion
-	// ChangesCatalog is true when the mutations change the catalog. The LSN
-	// of the entry is then the catalog version that the later requests
-	// must be built with, unless TargetCatalogVersion is set.
-	ChangesCatalog bool
-	// TargetCatalogVersion, when set, is written to Entry.CatalogVersion and
-	// used as the catalog version checked against subsequent requests when
-	// ChangesCatalog is true.
-	TargetCatalogVersion opt.Val[ids.CatalogVersion]
+	// CatalogChange, when Some, marks that the mutations change the catalog.
+	CatalogChange opt.Val[CatalogChange]
 	// MinCommitTime is the earliest leader time that the entry of the
 	// request can have. The Adjudicator moves its leader time forward to it
 	// when the leader time is before it, so that the entry comes after a
 	// time of another shard that the request carries. The zero Time puts
 	// no bound on the leader time.
 	MinCommitTime time.Time
+}
+
+// CatalogChange marks a commit request that changes the catalog. When Target
+// is None, the entry's own LSN becomes the catalog version that later requests
+// must be built with (and Entry.CatalogVersion is 0). When Target is Some,
+// Target is written to Entry.CatalogVersion and checked against subsequent
+// requests.
+type CatalogChange struct {
+	Target opt.Val[ids.CatalogVersion]
 }
 
 // NoWrite reports whether the outcome of r is no write: r has no mutation,
@@ -560,7 +563,7 @@ type ConsumerSeek struct {
 	// TimeMicros is the visible_at of SeekTime, in microseconds since the
 	// Unix epoch, and Seq the sequence number of SeekSeq.
 	TimeMicros ids.EpochMicros
-	Seq        uint64
+	Seq        ids.StreamSeq
 }
 
 // ConsumerInsertDLQ puts the event Event in the DLQ of the Consumer
@@ -619,7 +622,7 @@ type Delivery struct {
 	Pos     uint64
 	EventID [16]byte
 	Tenant  keyspace.Tenant
-	Seq     uint64
+	Seq     ids.StreamSeq
 	// EmittedAt is the commit time of the event, in microseconds since the
 	// Unix epoch.
 	EmittedAt   ids.EpochMicros
@@ -655,7 +658,7 @@ type AssignedEmit struct {
 	// tenant had a scheduled event with the same name and the StreamEmit
 	// ignores the conflict. The other fields are then zero.
 	Ignored bool
-	Seq     uint64
+	Seq     ids.StreamSeq
 	// EmittedAt is the commit time of the entry, truncated to the
 	// microsecond, and VisibleAt the time from which the event is visible.
 	EmittedAt time.Time

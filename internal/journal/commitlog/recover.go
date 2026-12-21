@@ -3,30 +3,49 @@ package commitlog
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
 )
 
-// recover reads the segments of the directory, checks them, initializes the
-// shard table from segment headers, and replays frames to recover each shard's
-// committed LSN, checkpointed LSN, and next LSN. It removes unfinished .tmp
-// files and truncates any torn tail on the last segment. When the directory
-// has no segment, it creates segment 1.
-func (c *CommitLog) recover() error {
-	names, err := c.fsys.List(c.dir)
+type recovered struct {
+	nextSeq      logstate.SegmentSeq
+	nextShardNum logstate.ShardNum
+	shards       []logstate.ShardRecord
+	segments     []logstate.SegmentInit
+	file         vfs.File
+}
+
+type recoveryState struct {
+	fsys        vfs.FS
+	dir         string
+	shardsByNum map[logstate.ShardNum]*logstate.ShardRecord
+	shardsByID  map[ids.ShardID]*logstate.ShardRecord
+}
+
+// recoverCommitLog reads the segments of the directory, checks them,
+// initializes the shard table from segment headers, and replays frames to
+// recover each shard's committed LSN, checkpointed LSN, and next LSN. It
+// removes unfinished .tmp files and truncates any torn tail on the last
+// segment. When the directory has no segment, it creates segment 1.
+func recoverCommitLog(fsys vfs.FS, dir string) (recovered, error) {
+	names, err := fsys.List(dir)
 	if err != nil {
-		return fmt.Errorf("list the CommitLog directory: %w", err)
+		return recovered{}, fmt.Errorf("list the CommitLog directory: %w", err)
 	}
-	var seqs []uint64
+	var seqs []logstate.SegmentSeq
 	changed := false
 	for _, name := range names {
 		if base, ok := strings.CutSuffix(name, tmpSuffix); ok {
 			if _, seg := parseSegmentName(base); seg {
-				if err := c.fsys.Remove(filepath.Join(c.dir, name)); err != nil {
-					return writeFailed(fmt.Errorf("remove the file %s that the CommitLog did not finish: %w", name, err))
+				if err := fsys.Remove(filepath.Join(dir, name)); err != nil {
+					return recovered{}, writeFailed(fmt.Errorf("remove the file %s that the CommitLog did not finish: %w", name, err))
 				}
 				changed = true
 			}
@@ -35,46 +54,64 @@ func (c *CommitLog) recover() error {
 		if seq, ok := parseSegmentName(name); ok {
 			// List sorts the names, and segment names are zero-padded to 20
 			// digits, so seqs is in ascending sequence order.
-			seqs = append(seqs, seq)
+			seqs = append(seqs, logstate.SegmentSeq(seq))
 		}
 	}
 	if changed {
-		if err := syncDir(c.fsys, c.dir); err != nil {
-			return err
+		if err := reclaim.SyncDir(fsys, dir); err != nil {
+			return recovered{}, err
 		}
 	}
 
 	if len(seqs) == 0 {
-		seg, f, err := c.createSegment(1, nil)
+		meta, f, err := createSegment(fsys, dir, 1, nil)
 		if err != nil {
-			return err
+			return recovered{}, err
 		}
-		c.segments = []*segment{seg}
-		c.file = f
-		c.nextSeq = 2
-		c.nextShardNum = 1
-		return nil
+		return recovered{
+			nextSeq:      2,
+			nextShardNum: 1,
+			segments:     []logstate.SegmentInit{{Meta: meta, Shards: make(map[logstate.ShardNum]logstate.ShardSpan)}},
+			file:         f,
+		}, nil
 	}
 
+	rs := &recoveryState{
+		fsys:        fsys,
+		dir:         dir,
+		shardsByNum: make(map[logstate.ShardNum]*logstate.ShardRecord),
+		shardsByID:  make(map[ids.ShardID]*logstate.ShardRecord),
+	}
 	expectedSeq := seqs[0]
-	var maxShardNum uint32
+	var maxShardNum logstate.ShardNum
+	segments := make([]logstate.SegmentInit, 0, len(seqs))
+	var tailFile vfs.File
 	for i, seq := range seqs {
-		path := c.segmentPath(seq)
+		path := segmentPath(dir, seq)
 		if seq != expectedSeq {
-			return corrupted(fmt.Errorf("the CommitLog segment %s has sequence number %d, expected %d", path, seq, expectedSeq))
+			return recovered{}, corrupted(fmt.Errorf("the CommitLog segment %s has sequence number %d, expected %d", path, seq, expectedSeq))
 		}
 		isLast := i == len(seqs)-1
-		seg, nextMax, err := c.recoverSegment(path, seq, i == 0, isLast, maxShardNum)
+		seg, f, nextMax, err := rs.recoverSegment(path, seq, i == 0, isLast, maxShardNum)
 		if err != nil {
-			return err
+			return recovered{}, err
 		}
 		maxShardNum = nextMax
-		c.segments = append(c.segments, seg)
+		segments = append(segments, seg)
+		tailFile = f
 		expectedSeq++
 	}
-	c.nextSeq = expectedSeq
-	c.nextShardNum = maxShardNum + 1
-	return nil
+	shards := make([]logstate.ShardRecord, 0, len(rs.shardsByNum))
+	for _, r := range rs.shardsByNum {
+		shards = append(shards, *r)
+	}
+	return recovered{
+		nextSeq:      expectedSeq,
+		nextShardNum: maxShardNum + 1,
+		shards:       shards,
+		segments:     segments,
+		file:         tailFile,
+	}, nil
 }
 
 // recoverSegment reads, validates, and scans one segment. For the oldest
@@ -83,92 +120,80 @@ func (c *CommitLog) recover() error {
 // segments, it verifies shard table consistency against the state produced by
 // prior segments. For the last segment, it truncates any torn tail and keeps
 // the segment open for writing.
-func (c *CommitLog) recoverSegment(path string, seq uint64, isFirst, isLast bool, maxShardNum uint32) (*segment, uint32, error) {
-	data, err := vfs.ReadFile(c.fsys, path)
+func (rs *recoveryState) recoverSegment(path string, seq logstate.SegmentSeq, isFirst, isLast bool, maxShardNum logstate.ShardNum) (logstate.SegmentInit, vfs.File, logstate.ShardNum, error) {
+	data, err := vfs.ReadFile(rs.fsys, path)
 	if err != nil {
-		return nil, 0, corrupted(fmt.Errorf("read the CommitLog segment %s: %w", path, err))
+		return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("read the CommitLog segment %s: %w", path, err))
 	}
-	headerEnd, recs, err := decodeSegmentHeader(data, seq)
+	headerEnd, recs, err := decodeSegmentHeader(data, uint64(seq))
 	if err != nil {
-		var ev *errFormatVersion
-		if errors.As(err, &ev) {
-			return nil, 0, err
+		if _, ok := errors.AsType[*errFormatVersion](err); ok {
+			return logstate.SegmentInit{}, nil, 0, err
 		}
-		return nil, 0, corrupted(fmt.Errorf("check the CommitLog segment %s: %w", path, err))
+		return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("check the CommitLog segment %s: %w", path, err))
 	}
 
 	if isFirst {
 		for _, r := range recs {
-			st := &shardState{
-				num:          r.shardNum,
-				id:           r.shardID,
-				committed:    r.committed,
-				checkpointed: r.checkpointed,
-				next:         r.committed + 1,
-				changed:      make(chan struct{}),
+			num := logstate.ShardNum(r.shardNum)
+			rec := &logstate.ShardRecord{
+				Num:          num,
+				ID:           r.shardID,
+				Committed:    r.committed,
+				Checkpointed: r.checkpointed,
 			}
-			c.shardsByNum[r.shardNum] = st
-			c.shardsByID[r.shardID] = st
-			if r.shardNum > maxShardNum {
-				maxShardNum = r.shardNum
-			}
+			rs.shardsByNum[num] = rec
+			rs.shardsByID[r.shardID] = rec
+			maxShardNum = max(maxShardNum, num)
 		}
 	} else {
-		seen := make(map[uint32]bool, len(recs))
+		seen := make(map[logstate.ShardNum]bool, len(recs))
 		for _, r := range recs {
-			seen[r.shardNum] = true
-			if st, ok := c.shardsByNum[r.shardNum]; ok {
-				if st.id != r.shardID {
-					return nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s assigns shard number %d to %q, expected %q", path, r.shardNum, r.shardID, st.id))
+			num := logstate.ShardNum(r.shardNum)
+			seen[num] = true
+			if st, ok := rs.shardsByNum[num]; ok {
+				if st.ID != r.shardID {
+					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s assigns shard number %d to %q, expected %q", path, num, r.shardID, st.ID))
 				}
-				if r.committed != st.committed {
-					return nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s records shard %q committed LSN %d, expected %d", path, r.shardID, r.committed, st.committed))
+				if r.committed != st.Committed {
+					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s records shard %q committed LSN %d, expected %d", path, r.shardID, r.committed, st.Committed))
 				}
-				if r.checkpointed < st.checkpointed || r.checkpointed > st.committed {
-					return nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s records shard %q checkpointed LSN %d outside [%d, %d]", path, r.shardID, r.checkpointed, st.checkpointed, st.committed))
+				if r.checkpointed < st.Checkpointed || r.checkpointed > st.Committed {
+					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s records shard %q checkpointed LSN %d outside [%d, %d]", path, r.shardID, r.checkpointed, st.Checkpointed, st.Committed))
 				}
-				st.checkpointed = r.checkpointed
+				st.Checkpointed = r.checkpointed
 			} else {
-				if _, dup := c.shardsByID[r.shardID]; dup {
-					return nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s registers shard %q under number %d after another number", path, r.shardID, r.shardNum))
+				if _, dup := rs.shardsByID[r.shardID]; dup {
+					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s registers shard %q under number %d after another number", path, r.shardID, num))
 				}
 				if r.committed != 0 || r.checkpointed != 0 {
-					return nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s introduces new shard %q with committed=%d checkpointed=%d", path, r.shardID, r.committed, r.checkpointed))
+					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s introduces new shard %q with committed=%d checkpointed=%d", path, r.shardID, r.committed, r.checkpointed))
 				}
-				st := &shardState{
-					num:     r.shardNum,
-					id:      r.shardID,
-					next:    1,
-					changed: make(chan struct{}),
+				rec := &logstate.ShardRecord{
+					Num: num,
+					ID:  r.shardID,
 				}
-				c.shardsByNum[r.shardNum] = st
-				c.shardsByID[r.shardID] = st
-				if r.shardNum > maxShardNum {
-					maxShardNum = r.shardNum
-				}
+				rs.shardsByNum[num] = rec
+				rs.shardsByID[r.shardID] = rec
+				maxShardNum = max(maxShardNum, num)
 			}
 		}
-		for num, st := range c.shardsByNum {
+		for _, num := range slices.Sorted(maps.Keys(rs.shardsByNum)) {
 			if !seen[num] {
-				return nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s omits shard %q (%d) from its header", path, st.id, num))
+				st := rs.shardsByNum[num]
+				return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s omits shard %q (%d) from its header", path, st.ID, num))
 			}
 		}
 	}
 
-	c.persistedShards = make(map[uint32]bool, len(recs))
-	c.persistedCheckpointed = make(map[uint32]logentry.LSN, len(recs))
-	for _, r := range recs {
-		c.persistedShards[r.shardNum] = true
-		c.persistedCheckpointed[r.shardNum] = r.checkpointed
-	}
-
-	seg := &segment{
-		path:   path,
-		seq:    seq,
-		start:  headerEnd,
-		end:    headerEnd,
-		shards: make(map[uint32]shardSpan),
-		reader: &segReader{},
+	seg := logstate.SegmentInit{
+		Meta: logstate.SegmentMeta{
+			Path:  path,
+			Seq:   seq,
+			Start: headerEnd,
+			End:   headerEnd,
+		},
+		Shards: make(map[logstate.ShardNum]logstate.ShardSpan),
 	}
 	torn := false
 	off := headerEnd
@@ -179,50 +204,49 @@ func (c *CommitLog) recoverSegment(path string, seq uint64, isFirst, isLast bool
 				torn = true
 				break
 			}
-			return nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s: %w", off, path, err))
+			return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s: %w", off, path, err))
 		}
 		for _, e := range entries {
-			st, ok := c.shardsByNum[e.shardNum]
+			num := logstate.ShardNum(e.shardNum)
+			st, ok := rs.shardsByNum[num]
 			if !ok {
-				return nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s references unknown shard %d", off, path, e.shardNum))
+				return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s references unknown shard %d", off, path, e.shardNum))
 			}
-			if e.lsn != st.committed+1 {
-				return nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s has shard %q LSN %d, expected %d", off, path, st.id, e.lsn, st.committed+1))
+			if e.lsn != st.Committed+1 {
+				return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the frame at offset %d of the CommitLog segment %s has shard %q LSN %d, expected %d", off, path, st.ID, e.lsn, st.Committed+1))
 			}
-			st.committed = e.lsn
-			st.next = e.lsn + 1
-			span, has := seg.shards[e.shardNum]
+			st.Committed = e.lsn
+			span, has := seg.Shards[num]
 			if !has {
-				span.first = e.lsn
+				span.First = e.lsn
 			}
-			span.last = e.lsn
-			seg.shards[e.shardNum] = span
+			span.Last = e.lsn
+			seg.Shards[num] = span
 		}
 		off += h.size()
-		seg.end = off
+		seg.Meta.End = off
 	}
 
 	if !isLast {
-		return seg, maxShardNum, nil
+		return seg, nil, maxShardNum, nil
 	}
 
-	f, err := c.fsys.OpenReadWrite(path)
+	f, err := rs.fsys.OpenReadWrite(path)
 	if err != nil {
-		return nil, 0, writeFailed(fmt.Errorf("open the last CommitLog segment %s for writing: %w", path, err))
+		return logstate.SegmentInit{}, nil, 0, writeFailed(fmt.Errorf("open the last CommitLog segment %s for writing: %w", path, err))
 	}
 	if torn {
-		err := f.Truncate(seg.end)
+		err := f.Truncate(seg.Meta.End)
 		if err == nil {
 			err = f.Sync()
 		}
 		if err != nil {
-			err = writeFailed(fmt.Errorf("cut the torn tail of the last CommitLog segment %s at offset %d: %w", path, seg.end, err))
+			err = writeFailed(fmt.Errorf("cut the torn tail of the last CommitLog segment %s at offset %d: %w", path, seg.Meta.End, err))
 			if cerr := f.Close(); cerr != nil {
 				err = errors.Join(err, fmt.Errorf("close the last CommitLog segment %s: %w", path, cerr))
 			}
-			return nil, 0, err
+			return logstate.SegmentInit{}, nil, 0, err
 		}
 	}
-	c.file = f
-	return seg, maxShardNum, nil
+	return seg, f, maxShardNum, nil
 }

@@ -9,6 +9,29 @@ var journalComponents = map[string]Component{
 		MayUse: []string{
 			"journal",
 			"format/logentry",
+			"journal/commitlog/internal/logstate",
+			"journal/commitlog/internal/reclaim",
+			"journal/commitlog/internal/segindex",
+		},
+	},
+	"journal/commitlog/internal/logstate": {
+		MayUse: []string{
+			"journal",
+			"format/logentry",
+		},
+	},
+	"journal/commitlog/internal/reclaim": {
+		MayUse: []string{
+			"format/logentry",
+			"journal/commitlog/internal/logstate",
+			"journal/commitlog/internal/segindex",
+		},
+	},
+	"journal/commitlog/internal/segindex": {
+		MayUse: []string{
+			"journal",
+			"format/logentry",
+			"journal/commitlog/internal/logstate",
 		},
 	},
 	"journal/mem": {

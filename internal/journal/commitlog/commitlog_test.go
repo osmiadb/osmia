@@ -627,7 +627,7 @@ func TestOpenCleansTmpFilesAndConcurrentAppends(t *testing.T) {
 
 	const perShard = 25
 	w := testworkers.Start(len(shards), func(idx int) error {
-		id := shards[idx].state.id
+		id := shards[idx].shard.ID()
 		for i := 1; i <= perShard; i++ {
 			ticket, err := shards[idx].Append(t.Context(), payload(string(id), i))
 			if err != nil {

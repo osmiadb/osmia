@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
@@ -259,14 +260,14 @@ func FuzzParseSegmentName(f *testing.F) {
 }
 
 func TestSegmentHasFrames(t *testing.T) {
-	if (&segment{start: 64, end: 64}).hasFrames() {
-		t.Fatal("empty segment reported hasFrames() = true")
+	if (logstate.SegmentMeta{Start: 64, End: 64}).HasFrames() {
+		t.Fatal("empty segment reported HasFrames() = true")
 	}
-	if !(&segment{start: 64, end: 84}).hasFrames() {
-		t.Fatal("non-empty segment reported hasFrames() = false")
+	if !(logstate.SegmentMeta{Start: 64, End: 84}).HasFrames() {
+		t.Fatal("non-empty segment reported HasFrames() = false")
 	}
-	if (&segment{start: 64, end: 60}).hasFrames() {
-		t.Fatal("segment with end < start reported hasFrames() = true")
+	if (logstate.SegmentMeta{Start: 64, End: 60}).HasFrames() {
+		t.Fatal("segment with end < start reported HasFrames() = true")
 	}
 }
 

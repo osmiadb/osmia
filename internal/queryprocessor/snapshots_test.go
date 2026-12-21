@@ -58,15 +58,6 @@ func fill(t testing.TB, l *Processor, n int) {
 	batch(t, l, step(sql.String()))
 }
 
-// filled returns the first n rows of the table that fill makes.
-func filled(n int) [][]types.Value {
-	rows := make([][]types.Value, n)
-	for i := range rows {
-		rows[i] = row(i64(int64(i+1)), str(fmt.Sprint(i+1)))
-	}
-	return rows
-}
-
 // A batch that holds its snapshot up to the limit commits. A batch that
 // holds it 1 ns longer fails with SNAPSHOT_EXPIRED at its commit, writes
 // nothing, and does not run again, also when it only read. The clock moves

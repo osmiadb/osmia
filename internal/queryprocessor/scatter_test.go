@@ -820,44 +820,6 @@ func TestAnExplainOpensNoDataShard(t *testing.T) {
 	}
 }
 
-func populateMultiItems(e *multiEnv, rowsPerShard int) map[ids.ShardID][]string {
-	e.t.Helper()
-	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE items (tn tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
-	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(e.t, e.query), 1)
-	for _, sid := range shardmap.DefaultDataShardIDs() {
-		tn := byShard[sid][0]
-		for batchStart := 0; batchStart < rowsPerShard; batchStart += 500 {
-			var b strings.Builder
-			b.WriteString("INSERT INTO items (id, body) VALUES ")
-			count := min(500, rowsPerShard-batchStart)
-			for k := 0; k < count; k++ {
-				if k > 0 {
-					b.WriteByte(',')
-				}
-				id := batchStart + k + 1
-				fmt.Fprintf(&b, "(%d, 'row_%04d')", id, id)
-			}
-			e.execTenant(tn, step(b.String()))
-		}
-	}
-	return byShard
-}
-
-type cancelAfterRows struct {
-	limit  int
-	count  int
-	cancel context.CancelFunc
-}
-
-func (c *cancelAfterRows) Columns([]exec.Column) error { return nil }
-func (c *cancelAfterRows) Row([]types.Value) error {
-	c.count++
-	if c.count >= c.limit {
-		c.cancel()
-	}
-	return nil
-}
-
 // A statement of MultiView counts the same working memory as a statement of
 // a single store, and both reach the limit statement_memory at the same
 // byte. Each statement holds all but budget bytes of the limit from its
@@ -1473,13 +1435,6 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 	commitDLQ(targetShard.proc, targetShard.log, targetShard.machine, streamID.ID, consumerID.ID)
 	commitDLQ(e.ref, e.refEnv.log, e.refEnv.machine, refStreamID.ID, refConsumerID.ID)
 }
-
-type callbackRows struct {
-	onRow func([]types.Value) error
-}
-
-func (c *callbackRows) Columns([]exec.Column) error { return nil }
-func (c *callbackRows) Row(v []types.Value) error   { return c.onRow(v) }
 
 // countingRef is a Ref that counts its ReadIndex calls, and whose Check
 // finds a write of a SHARED table after the snapshot moved times.

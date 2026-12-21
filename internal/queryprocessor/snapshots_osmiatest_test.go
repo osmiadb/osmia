@@ -3,6 +3,7 @@
 package queryprocessor
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -94,4 +96,13 @@ func TestACommitEndsTheSnapshotOfAQueryThatWaitsPastTheLimit(t *testing.T) {
 			t.Errorf("the query passed %d rows, want the first %d rows of the result", len(rows.Rows), multiview.ChunkKeys)
 		}
 	})
+}
+
+// filled returns the first n rows of the table that fill makes.
+func filled(n int) [][]types.Value {
+	rows := make([][]types.Value, n)
+	for i := range rows {
+		rows[i] = row(i64(int64(i+1)), str(fmt.Sprint(i+1)))
+	}
+	return rows
 }

@@ -72,10 +72,12 @@ type ShardRole interface {
 
 type singleShardRole struct{}
 
+var noTenantAccess TenantAccess
+
 func (singleShardRole) sealedShardRole()                         {}
 func (singleShardRole) holdsShared() bool                        { return true }
 func (singleShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.None[ids.ShardID]() }
-func (singleShardRole) tenantAccess() (TenantAccess, bool)       { return TenantAccess{}, false }
+func (singleShardRole) tenantAccess() (TenantAccess, bool)       { return noTenantAccess, false }
 func (singleShardRole) crossRef() (Ref, bool)                    { return nil, false }
 
 type metaShardRole struct {
@@ -85,7 +87,7 @@ type metaShardRole struct {
 func (metaShardRole) sealedShardRole()                         {}
 func (metaShardRole) holdsShared() bool                        { return false }
 func (metaShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.None[ids.ShardID]() }
-func (metaShardRole) tenantAccess() (TenantAccess, bool)       { return TenantAccess{}, false }
+func (metaShardRole) tenantAccess() (TenantAccess, bool)       { return noTenantAccess, false }
 func (r metaShardRole) crossRef() (Ref, bool)                  { return r.ref, r.ref != nil }
 
 type globalShardRole struct{}
@@ -93,7 +95,7 @@ type globalShardRole struct{}
 func (globalShardRole) sealedShardRole()                         {}
 func (globalShardRole) holdsShared() bool                        { return true }
 func (globalShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.Some(shardmap.GlobalID) }
-func (globalShardRole) tenantAccess() (TenantAccess, bool)       { return TenantAccess{}, false }
+func (globalShardRole) tenantAccess() (TenantAccess, bool)       { return noTenantAccess, false }
 func (globalShardRole) crossRef() (Ref, bool)                    { return nil, false }
 
 type tenantShardRole struct {

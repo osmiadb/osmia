@@ -202,6 +202,8 @@ func KeyReused(r Record, kind RecordKind) error {
 
 func recordRPCMsg(kind RecordKind) dberr.Msg {
 	switch kind {
+	case RecordOfExecuteTx:
+		return dberr.Sprintf("ExecuteTx")
 	case RecordOfTransaction:
 		return dberr.Sprintf("Transaction")
 	case RecordOfExecuteCatalogTx:

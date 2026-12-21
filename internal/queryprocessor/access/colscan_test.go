@@ -403,9 +403,9 @@ func (l *colLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit, _
 }
 
 func (l *colLeader) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeOutcome, error) {
-	outcome, sim := commitrequest.SimulateCounterTakes(takes, l.counters, nil)
-	if _, ok := outcome.(commitrequest.CounterTakesMatched); ok {
-		for k, n := range sim {
+	outcome := commitrequest.SimulateCounterTakes(takes, l.counters, commitrequest.UseTakeLimit)
+	if matched, ok := outcome.(commitrequest.CounterTakesMatched); ok {
+		for k, n := range matched.Values {
 			l.counters[k] = max(l.counters[k], n)
 		}
 	}

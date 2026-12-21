@@ -368,9 +368,9 @@ func (l *uncommittedLeader) TakeNumbersIfMatch(_ context.Context, takes []commit
 		}
 		base[k] = n
 	}
-	outcome, sim := commitrequest.SimulateCounterTakes(takes, base, nil)
-	if _, ok := outcome.(commitrequest.CounterTakesMatched); ok {
-		for k, n := range sim {
+	outcome := commitrequest.SimulateCounterTakes(takes, base, commitrequest.UseTakeLimit)
+	if matched, ok := outcome.(commitrequest.CounterTakesMatched); ok {
+		for k, n := range matched.Values {
 			l.numbers[k] = max(l.numbers[k], n)
 		}
 	}

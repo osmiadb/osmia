@@ -165,9 +165,9 @@ func (c *counter) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.Co
 	if c.numbers == nil {
 		c.numbers = map[string]uint64{}
 	}
-	outcome, sim := commitrequest.SimulateCounterTakes(takes, c.numbers, nil)
-	if _, ok := outcome.(commitrequest.CounterTakesMatched); ok {
-		for k, n := range sim {
+	outcome := commitrequest.SimulateCounterTakes(takes, c.numbers, commitrequest.UseTakeLimit)
+	if matched, ok := outcome.(commitrequest.CounterTakesMatched); ok {
+		for k, n := range matched.Values {
 			c.numbers[k] = max(c.numbers[k], n)
 		}
 	}

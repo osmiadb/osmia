@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // TakeNumbersIfMatch atomically checks and commits every slot of takes under
@@ -109,19 +110,17 @@ func (cs *counters) takeIfMatchHeld(takes []commitrequest.CounterTake, distinct 
 				return nil, commitrequest.CounterDeleted{Deleted: deleted}
 			}
 		}
-		var missing distinctCounter
-		hasMissing := false
+		var missing opt.Val[distinctCounter]
 		unheld := 0
 		for _, d := range distinct {
 			if _, ok := cs.held[d.key]; !ok {
-				if !hasMissing {
-					missing = d
-					hasMissing = true
+				if !missing.IsSome() {
+					missing = opt.Some(d)
 				}
 				unheld++
 			}
 		}
-		if hasMissing {
+		if d, ok := missing.Get(); ok {
 			if len(cs.held)+unheld > cs.max {
 				cs.evictClean(keep, cs.max-unheld)
 			}
@@ -137,17 +136,17 @@ func (cs *counters) takeIfMatchHeld(takes []commitrequest.CounterTake, distinct 
 			}
 			floor := cs.floor
 			cs.mu.Unlock()
-			value, at, err := read(missing.mark.Key)(floor)
+			value, at, err := read(d.mark.Key)(floor)
 			cs.mu.Lock()
 			if err != nil {
 				return nil, err
 			}
-			if _, ok := cs.held[missing.key]; !ok && at >= cs.floor {
+			if _, ok := cs.held[d.key]; !ok && at >= cs.floor {
 				if len(cs.held) >= cs.max {
 					cs.evictClean(keep, cs.max-1)
 				}
 				if len(cs.held) < cs.max {
-					cs.held[missing.key] = &counter{mark: missing.mark, taken: value, limit: missing.limit, written: value, at: at}
+					cs.held[d.key] = &counter{mark: d.mark, taken: value, limit: d.limit, written: value, at: at}
 				}
 			}
 			continue
@@ -158,13 +157,13 @@ func (cs *counters) takeIfMatchHeld(takes []commitrequest.CounterTake, distinct 
 		for _, d := range distinct {
 			base[d.key] = cs.held[d.key].taken
 		}
-		outcome, sim := commitrequest.SimulateCounterTakes(takes, base, func(k string, takeLimit uint64) uint64 {
+		outcome := commitrequest.SimulateCounterTakes(takes, base, func(k string, takeLimit uint64) uint64 {
 			return min(cs.held[k].limit, takeLimit)
 		})
-		if _, ok := outcome.(commitrequest.CounterTakesMatched); ok {
+		if matched, ok := outcome.(commitrequest.CounterTakesMatched); ok {
 			for _, d := range distinct {
 				c := cs.held[d.key]
-				c.taken = max(c.taken, sim[d.key])
+				c.taken = max(c.taken, matched.Values[d.key])
 			}
 		}
 		return outcome, nil
@@ -233,19 +232,20 @@ func (cs *counters) takeIfMatchOverflow(takes []commitrequest.CounterTake, disti
 					base[d.key] = pre[d.key].value
 				}
 			}
-			outcome, sim := commitrequest.SimulateCounterTakes(takes, base, func(k string, takeLimit uint64) uint64 {
+			outcome := commitrequest.SimulateCounterTakes(takes, base, func(k string, takeLimit uint64) uint64 {
 				if c, ok := cs.held[k]; ok {
 					return min(c.limit, takeLimit)
 				}
 				return takeLimit
 			})
-			if _, ok := outcome.(commitrequest.CounterTakesMatched); !ok {
+			matched, ok := outcome.(commitrequest.CounterTakesMatched)
+			if !ok {
 				res = outcome
 				return nil
 			}
 			mutations := make([]logentry.Mutation, len(distinct))
 			for i, d := range distinct {
-				val := sim[d.key]
+				val := matched.Values[d.key]
 				if c, ok := cs.held[d.key]; ok {
 					val = max(val, c.high())
 				}
@@ -258,15 +258,15 @@ func (cs *counters) takeIfMatchOverflow(takes []commitrequest.CounterTake, disti
 			lsn := ticket.LSN()
 			for _, d := range distinct {
 				if c, ok := cs.held[d.key]; ok {
-					val := max(sim[d.key], c.high())
-					c.taken = max(c.taken, sim[d.key])
+					val := max(matched.Values[d.key], c.high())
+					c.taken = max(c.taken, matched.Values[d.key])
 					c.written, c.at, c.atTicket = val, lsn, ticket
 				}
 			}
 			if lsn > cs.floor {
 				cs.floor, cs.floorTicket = lsn, ticket
 			}
-			res = commitrequest.CounterTakesMatched{}
+			res = matched
 			return nil
 		}
 	})

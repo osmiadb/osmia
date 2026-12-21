@@ -112,35 +112,36 @@ func TestSimulateCounterTakes(t *testing.T) {
 	ma := commitrequest.Mark{Key: []byte("a"), Value: commitrequest.Counter}
 	mb := commitrequest.Mark{Key: []byte("b"), Value: commitrequest.Counter}
 
-	out, sim := commitrequest.SimulateCounterTakes(nil, nil, nil)
-	if _, ok := out.(commitrequest.CounterTakesMatched); !ok || len(sim) != 0 {
-		t.Fatalf("empty = (%T, %v), want CounterTakesMatched and empty sim", out, sim)
+	out := commitrequest.SimulateCounterTakes(nil, nil, commitrequest.UseTakeLimit)
+	if matched, ok := out.(commitrequest.CounterTakesMatched); !ok || len(matched.Values) != 0 {
+		t.Fatalf("empty = %#v, want CounterTakesMatched with empty Values", out)
 	}
 
 	base := map[string]uint64{"a": 1, "b": 4}
-	out, sim = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
+	out = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
 		{Mark: ma, Limit: 100, Floor: 0, Want: 2},
 		{Mark: ma, Limit: 100, Floor: 10, Want: 11},
 		{Mark: mb, Limit: 100, Floor: 0, Want: 5},
-	}, base, nil)
-	if _, ok := out.(commitrequest.CounterTakesMatched); !ok {
+	}, base, commitrequest.UseTakeLimit)
+	matched, ok := out.(commitrequest.CounterTakesMatched)
+	if !ok {
 		t.Fatalf("match outcome = %T, want CounterTakesMatched", out)
 	}
-	if sim["a"] != 11 || sim["b"] != 5 || base["a"] != 1 || base["b"] != 4 {
-		t.Fatalf("sim = %v, base = %v; want sim={a:11 b:5} and unmodified base", sim, base)
+	if matched.Values["a"] != 11 || matched.Values["b"] != 5 || base["a"] != 1 || base["b"] != 4 {
+		t.Fatalf("values = %v, base = %v; want values={a:11 b:5} and unmodified base", matched.Values, base)
 	}
 
-	out, _ = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
+	out = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
 		{Mark: ma, Limit: 100, Floor: 0, Want: 2},
 		{Mark: mb, Limit: 100, Floor: 0, Want: 9},
 		{Mark: ma, Limit: 100, Floor: 0, Want: 3},
-	}, base, nil)
+	}, base, commitrequest.UseTakeLimit)
 	mismatch, ok := out.(commitrequest.CounterTakesMismatch)
 	if !ok || !slices.Equal(mismatch.Observed, []uint64{1, 4, 1}) {
 		t.Fatalf("mismatch outcome = %#v, want Observed=[1 4 1]", out)
 	}
 
-	out, _ = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
+	out = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
 		{Mark: ma, Limit: 100, Floor: 0, Want: 2},
 		{Mark: mb, Limit: 100, Floor: 0, Want: 5},
 	}, base, func(key string, takeLimit uint64) uint64 {

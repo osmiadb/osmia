@@ -884,8 +884,12 @@ type CounterTakeOutcome interface {
 }
 
 // CounterTakesMatched reports that every slot matched its Want and every
-// counter in the batch was committed atomically.
-type CounterTakesMatched struct{}
+// counter in the batch was committed atomically. Values holds the final
+// simulated value of each counter from SimulateCounterTakes (nil when takes
+// is empty).
+type CounterTakesMatched struct {
+	Values map[string]uint64
+}
 
 func (CounterTakesMatched) counterTakeOutcome() {}
 
@@ -906,15 +910,21 @@ type CounterTakesMismatch struct {
 
 func (CounterTakesMismatch) counterTakeOutcome() {}
 
+// UseTakeLimit returns takeLimit unchanged for callers of SimulateCounterTakes
+// that impose no stricter limit than CounterTake.Limit.
+func UseTakeLimit(_ string, takeLimit uint64) uint64 { return takeLimit }
+
 // SimulateCounterTakes evaluates takes against the initial taken values in
-// base without mutating base. For each slot, from is max(current, tk.Floor);
-// if from >= limit it returns CounterTakesFull{Index: i}; if from+1 != tk.Want
-// it returns CounterTakesMismatch with Observed holding base of every slot
-// (len(Observed) == len(takes)). When limitOf is nil, limit is tk.Limit.
-// Otherwise it returns CounterTakesMatched{} and the final simulated values.
-func SimulateCounterTakes(takes []CounterTake, base map[string]uint64, limitOf func(key string, takeLimit uint64) uint64) (CounterTakeOutcome, map[string]uint64) {
+// base without mutating base. limitOf must be non-nil and returns the effective
+// limit for each slot given its counter key and tk.Limit. For each slot i,
+// from is max(current, tk.Floor). If from >= limit, it returns
+// CounterTakesFull{Index: i}. If from+1 != tk.Want, it returns
+// CounterTakesMismatch with Observed holding base of every slot
+// (len(Observed) == len(takes)). If every slot matches, it returns
+// CounterTakesMatched with Values holding the final simulated values.
+func SimulateCounterTakes(takes []CounterTake, base map[string]uint64, limitOf func(key string, takeLimit uint64) uint64) CounterTakeOutcome {
 	if len(takes) == 0 {
-		return CounterTakesMatched{}, nil
+		return CounterTakesMatched{}
 	}
 	sim := maps.Clone(base)
 	if sim == nil {
@@ -922,13 +932,10 @@ func SimulateCounterTakes(takes []CounterTake, base map[string]uint64, limitOf f
 	}
 	for i, tk := range takes {
 		k := string(tk.Mark.Key)
-		limit := tk.Limit
-		if limitOf != nil {
-			limit = limitOf(k, tk.Limit)
-		}
+		limit := limitOf(k, tk.Limit)
 		from := max(sim[k], tk.Floor)
 		if from >= limit {
-			return CounterTakesFull{Index: i}, nil
+			return CounterTakesFull{Index: i}
 		}
 		next := from + 1
 		if next != tk.Want {
@@ -936,11 +943,11 @@ func SimulateCounterTakes(takes []CounterTake, base map[string]uint64, limitOf f
 			for j, ot := range takes {
 				obs[j] = base[string(ot.Mark.Key)]
 			}
-			return CounterTakesMismatch{Observed: obs}, nil
+			return CounterTakesMismatch{Observed: obs}
 		}
 		sim[k] = next
 	}
-	return CounterTakesMatched{}, sim
+	return CounterTakesMatched{Values: sim}
 }
 
 // Save is a number that the counter of a mark must hold in a committed entry

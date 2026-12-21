@@ -316,20 +316,41 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 		t.Fatal("expected wrong entry when counter is missing after explicit write 500")
 	}
 
-	// A covering TableDeleteRange in the same transaction clears the missing
-	// counter expectation, while a non-covering range still flags it.
+	// A covering TableDeleteRange in the same transaction depends on statement
+	// order: an explicit write followed by deleteRanges clears b.counters[key],
+	// whereas deleteRanges followed by an explicit write keeps b.counters[key]
+	// true so the end-of-batch counter check reports the missing counter.
 	spans := catalog.TableSpans(tbl.ID)
 	covering := make([]logentry.TableDeleteRange, len(spans))
 	for i, sp := range spans {
 		covering[i] = logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}
 	}
-	bCovered := newTestBatch(NewModel(), map[string][]byte{}, covering)
-	if err := bCovered.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
-		t.Fatal(err)
-	}
-	if bCovered.counters[key] || len(bCovered.wrong) != 0 {
-		t.Fatalf("range-deleted counter should be skipped: counters=%v wrong=%v", bCovered.counters, bCovered.wrong)
-	}
+	t.Run("explicit_write_then_delete_ranges", func(t *testing.T) {
+		bWriteThenDelete := newTestBatch(NewModel(), map[string][]byte{}, covering)
+		if err := bWriteThenDelete.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
+			t.Fatal(err)
+		}
+		if !bWriteThenDelete.counters[key] {
+			t.Fatalf("explicit write before deleteRanges must record counter key %x", key)
+		}
+		bWriteThenDelete.deleteRanges(spans, func(RowRef, []history.Value) bool { return true })
+		if bWriteThenDelete.counters[key] || len(bWriteThenDelete.wrong) != 0 {
+			t.Fatalf("explicit write then deleteRanges: counters=%v wrong=%v; want cleared and no violation", bWriteThenDelete.counters, bWriteThenDelete.wrong)
+		}
+	})
+	t.Run("delete_ranges_then_explicit_write", func(t *testing.T) {
+		bDeleteThenWrite := newTestBatch(NewModel(), map[string][]byte{}, covering)
+		bDeleteThenWrite.deleteRanges(spans, func(RowRef, []history.Value) bool { return true })
+		if err := bDeleteThenWrite.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
+			t.Fatal(err)
+		}
+		if !bDeleteThenWrite.counters[key] {
+			t.Fatalf("deleteRanges then explicit write must keep counter key %x true for end-of-batch check", key)
+		}
+		if len(bDeleteThenWrite.wrong) != 0 {
+			t.Fatalf("deleteRanges then explicit write unexpected immediate wrong=%v", bDeleteThenWrite.wrong)
+		}
+	})
 	otherSpans := catalog.TableSpans(tbl.ID + 1)
 	nonCovering := make([]logentry.TableDeleteRange, len(otherSpans))
 	for i, sp := range otherSpans {

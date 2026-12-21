@@ -224,6 +224,14 @@ func NewTxLoad(seed uint64) TxLoad {
 // planner so compact scenarios such as newCrashTxLoad can append unique
 // markers and DDL keys without colliding with existing operations.
 func NewTxLoadWithPlanner(seed uint64) (TxLoad, *Planner) {
+	l, p := newBaseTxLoadWithPlanner(seed)
+	AddDMLBlindspotOps(seedRand(seed, StreamDMLBlindspots), p, &l)
+	return l, p
+}
+
+// newBaseTxLoadWithPlanner builds the load and planner through AddKeys,
+// before AddDMLBlindspotOps appends its suffix operations.
+func newBaseTxLoadWithPlanner(seed uint64) (TxLoad, *Planner) {
 	shape := seedRand(seed, StreamShape)
 	tables := 2 + shape.IntN(4)
 	created := 1 + shape.IntN(tables)
@@ -462,7 +470,6 @@ func NewTxLoadWithPlanner(seed uint64) (TxLoad, *Planner) {
 		l.Workers[0].Ops = slices.Insert(l.Workers[0].Ops, mid, BitmapMemProbeOp())
 	}
 	p.AddKeys(seed, &l)
-	AddDMLBlindspotOps(seedRand(seed, StreamDMLBlindspots), p, &l)
 	return l, p
 }
 

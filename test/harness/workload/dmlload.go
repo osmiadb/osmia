@@ -2,7 +2,6 @@ package workload
 
 import (
 	"math/rand/v2"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -41,19 +40,9 @@ func DMLBlindspotFinalReads() []TxOp {
 // operations to the non-planned workers of l using its own PRNG stream so
 // existing worker streams and crash-load prefixes remain unchanged.
 func AddDMLBlindspotOps(rng *rand.Rand, p *Planner, l *TxLoad) {
-	if len(l.Workers) == 0 {
-		return
-	}
-	var targets []int
-	for w := range l.Workers {
-		if !slices.ContainsFunc(l.Workers[w].Ops, func(op TxOp) bool { return op.Planned }) {
-			targets = append(targets, w)
-		}
-	}
+	targets := unplannedWorkerIndices(l.Workers)
 	if len(targets) == 0 {
-		for w := range l.Workers {
-			targets = append(targets, w)
-		}
+		return
 	}
 	nextRaise := upseqRaiseBase
 	takeRaise := func() history.Value {

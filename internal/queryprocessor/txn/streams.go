@@ -542,6 +542,7 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 		if t.events.names.named == nil {
 			t.events.names.named = map[string]namedEvent{}
 		}
+		t.sp.beforeNamed(&t.events, string(nameKey))
 		t.events.names.named[string(nameKey)] = namedEvent{idKey: string(idKey), receipt: rc}
 	}
 	t.events.emits++
@@ -646,6 +647,7 @@ func (t *Tx) Cancel(r streamkey.Receipt) error {
 	if t.events.names.canceled == nil {
 		t.events.names.canceled = map[string]struct{}{}
 	}
+	t.sp.recordAddedCanceled(t.events.names.canceled, string(idKey))
 	t.events.names.canceled[string(idKey)] = struct{}{}
 	t.events.ops = append(t.events.ops, opCancel{cancel: op})
 	return nil
@@ -757,6 +759,7 @@ func (t *Tx) truncate(id catalog.ObjectID, name string, nameIdent dberr.Ident, t
 	if t.events.dlq.truncated == nil {
 		t.events.dlq.truncated = map[streamTenant]struct{}{}
 	}
+	t.sp.recordAddedDLQTrunc(t.events.dlq.truncated, streamTenant{stream: id, tenant: KeyTenant(tn)})
 	t.events.dlq.truncated[streamTenant{stream: id, tenant: KeyTenant(tn)}] = struct{}{}
 }
 
@@ -772,6 +775,7 @@ func (t *Tx) PurgeStreams(tn tenant.Key, force bool) {
 	if t.events.dlq.purged == nil {
 		t.events.dlq.purged = map[keyspace.Tenant]struct{}{}
 	}
+	t.sp.recordAddedDLQPurged(t.events.dlq.purged, KeyTenant(tn))
 	t.events.dlq.purged[KeyTenant(tn)] = struct{}{}
 }
 

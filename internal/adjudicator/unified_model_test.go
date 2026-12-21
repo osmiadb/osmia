@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/adjudicator/adjtest"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -21,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -246,8 +249,11 @@ func (m *unifiedAdjModel) readCounterFn(key []byte) commitrequest.ReadCounter {
 		if len(raw) == 0 {
 			return 0, at, nil
 		}
-		v, _ := binary.Uvarint(raw)
-		return v, at, nil
+		var msg internalv1.AutoIncrementCounter
+		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, &msg); err != nil {
+			return 0, at, err
+		}
+		return msg.GetHighestNumber(), at, nil
 	}
 }
 
@@ -633,11 +639,11 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				}
 
 			case 3, 4:
-				// Counters: TakeNumber, SaveNumbers, RaiseCounter, dirty flush, TableDelete -> CounterDeleted, same-batch delete & restore.
+				// Counters: TakeNumber, SaveNumbers, CounterRaises commit, dirty flush, TableDelete -> CounterDeleted, same-batch delete & restore.
 				idx := rng.IntN(len(ctrKeys))
 				ck := ctrKeys[idx]
 				mc := m.counters[string(ck)]
-				mk := Mark{Key: ck, Value: commitrequest.Counter}
+				mk := Mark{Key: ck, Prefix: []byte{8}, Value: commitrequest.Counter}
 				beforeLSN := m.j.last
 
 				switch rng.IntN(4) {
@@ -686,17 +692,22 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 						// Leave counter dirty (uncommitted) to force deterministic (at, key) WAL flush on eviction.
 					}
 				case 1:
-					// RaiseCounter.
+					// CounterRaises commit.
 					raiseTo := mc.taken + uint64(1+rng.IntN(5))
-					if err := m.a.RaiseCounter(t.Context(), mk, 1_000_000, raiseTo, m.readCounterFn(ck)); err != nil {
-						t.Fatalf("RaiseCounter: %v", err)
+					ans, err := m.a.Commit(t.Context(), Request{
+						Snapshot:           m.j.last,
+						Marks:              []Mark{mk},
+						CounterRaises:      []commitrequest.CounterRaise{{Key: ck, Limit: 1_000_000, Floor: raiseTo}},
+						BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
+					})
+					if err != nil || ans.Kind != Committed {
+						t.Fatalf("counter raise commit: %+v %v", ans, err)
 					}
+					m.a.Release(ans.Ticket)
 					if raiseTo > mc.taken {
 						mc.taken = raiseTo
 					}
-					if m.j.last > beforeLSN {
-						seenCounterFlush++
-					}
+					mc.written = max(mc.taken, mc.reserved)
 				case 2:
 					// Delete counter key -> subsequent stale snapshot TakeNumber gets CounterDeleted.
 					req := Request{
@@ -943,7 +954,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			beforeFlushLSN := m.j.last
 			for i := range 5 {
 				ck := ctrKeys[i]
-				mk := Mark{Key: ck, Value: commitrequest.Counter}
+				mk := Mark{Key: ck, Prefix: []byte{8}, Value: commitrequest.Counter}
 				n, err := m.a.TakeNumber(t.Context(), mk, 1_000_000, 0, m.j.last, m.readCounterFn(ck))
 				if err != nil {
 					t.Fatalf("seed %d dirty flush TakeNumber(%d): %v", seed, i, err)

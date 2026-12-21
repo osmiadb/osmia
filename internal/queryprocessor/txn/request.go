@@ -37,7 +37,7 @@ import (
 // version of the entry with the same function. When t took an object ID, the
 // request has the mark of the counter of the object IDs, so that the counter
 // holds the highest ID at the commit. The request has the mark of each
-// counter of an AUTO_INCREMENT column that t took a number from or raised,
+// counter of an AUTO_INCREMENT column that t took a number from or raises,
 // so that the counter holds each number of t at the commit, and the raise
 // of each counter that t raises at the commit. The key of a counter is no
 // write of the request: no transaction reads it.

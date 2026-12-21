@@ -3,6 +3,7 @@ package commitrequest_test
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"testing"
 	"time"
 
@@ -86,5 +87,70 @@ func TestEncodedLenOfAMarkOfAVarintCountsTheLongestVarint(t *testing.T) {
 	m := commitrequest.Mark{Prefix: []byte("p"), Value: commitrequest.Counter, Plus: []uint64{1, 2}, Suffix: []byte("ss")}
 	if got, want := m.EncodedLen(), 1+3*binary.MaxVarintLen64+2; got != want {
 		t.Fatalf("EncodedLen = %d, want %d", got, want)
+	}
+	got := m.EncodeCounter(300)
+	if len(got) > m.EncodedLen() {
+		t.Fatalf("EncodeCounter length = %d, exceeds EncodedLen %d", len(got), m.EncodedLen())
+	}
+	if !bytes.HasPrefix(got, m.Prefix) || !bytes.HasSuffix(got, m.Suffix) {
+		t.Fatalf("EncodeCounter = %x, want prefix %x and suffix %x", got, m.Prefix, m.Suffix)
+	}
+	rest := got[len(m.Prefix) : len(got)-len(m.Suffix)]
+	for _, want := range []uint64{300, 301, 302} {
+		v, n := binary.Uvarint(rest)
+		if n <= 0 || v != want {
+			t.Fatalf("decoded varint = (%d, %d), want (%d, >0)", v, n, want)
+		}
+		rest = rest[n:]
+	}
+	if len(rest) != 0 {
+		t.Fatalf("trailing bytes after varints: %x", rest)
+	}
+}
+
+func TestSimulateCounterTakes(t *testing.T) {
+	ma := commitrequest.Mark{Key: []byte("a"), Value: commitrequest.Counter}
+	mb := commitrequest.Mark{Key: []byte("b"), Value: commitrequest.Counter}
+
+	out := commitrequest.SimulateCounterTakes(nil, nil, commitrequest.UseTakeLimit)
+	if matched, ok := out.(commitrequest.CounterTakesMatched); !ok || len(matched.Values) != 0 {
+		t.Fatalf("empty = %#v, want CounterTakesMatched with empty Values", out)
+	}
+
+	base := map[string]uint64{"a": 1, "b": 4}
+	out = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
+		{Mark: ma, Limit: 100, Floor: 0, Want: 2},
+		{Mark: ma, Limit: 100, Floor: 10, Want: 11},
+		{Mark: mb, Limit: 100, Floor: 0, Want: 5},
+	}, base, commitrequest.UseTakeLimit)
+	matched, ok := out.(commitrequest.CounterTakesMatched)
+	if !ok {
+		t.Fatalf("match outcome = %T, want CounterTakesMatched", out)
+	}
+	if matched.Values["a"] != 11 || matched.Values["b"] != 5 || base["a"] != 1 || base["b"] != 4 {
+		t.Fatalf("values = %v, base = %v; want values={a:11 b:5} and unmodified base", matched.Values, base)
+	}
+
+	out = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
+		{Mark: ma, Limit: 100, Floor: 0, Want: 2},
+		{Mark: mb, Limit: 100, Floor: 0, Want: 9},
+		{Mark: ma, Limit: 100, Floor: 0, Want: 3},
+	}, base, commitrequest.UseTakeLimit)
+	mismatch, ok := out.(commitrequest.CounterTakesMismatch)
+	if !ok || !slices.Equal(mismatch.Observed, []uint64{1, 4, 1}) {
+		t.Fatalf("mismatch outcome = %#v, want Observed=[1 4 1]", out)
+	}
+
+	out = commitrequest.SimulateCounterTakes([]commitrequest.CounterTake{
+		{Mark: ma, Limit: 100, Floor: 0, Want: 2},
+		{Mark: mb, Limit: 100, Floor: 0, Want: 5},
+	}, base, func(key string, takeLimit uint64) uint64 {
+		if key == "b" {
+			return 4
+		}
+		return takeLimit
+	})
+	if full, ok := out.(commitrequest.CounterTakesFull); !ok || full.Index != 1 {
+		t.Fatalf("full outcome = %#v, want CounterTakesFull{Index: 1}", out)
 	}
 }

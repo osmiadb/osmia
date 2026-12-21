@@ -401,9 +401,15 @@ func (l *colLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit, _
 	l.counters[string(m.Key)]++
 	return l.counters[string(m.Key)], nil
 }
-func (l *colLeader) RaiseCounter(_ context.Context, m commitrequest.Mark, _, n uint64) error {
-	l.counters[string(m.Key)] = max(l.counters[string(m.Key)], n)
-	return nil
+
+func (l *colLeader) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeOutcome, error) {
+	outcome := commitrequest.SimulateCounterTakes(takes, l.counters, commitrequest.UseTakeLimit)
+	if matched, ok := outcome.(commitrequest.CounterTakesMatched); ok {
+		for k, n := range matched.Values {
+			l.counters[k] = max(l.counters[k], n)
+		}
+	}
+	return outcome, nil
 }
 
 // scanned is a row that a scan gave, as text, and its size.

@@ -28,7 +28,7 @@ type leader struct {
 // numbers of the counters.
 type numbers interface {
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
-	RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error
+	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error)
 }
 
 func (l leader) NewObjectID() (uint64, error) { return l.p.adj.NewObjectID() }
@@ -37,8 +37,10 @@ func (l leader) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, flo
 	return l.numbers().TakeNumber(ctx, m, limit, floor, snapshot, l.read(ctx, m.Key))
 }
 
-func (l leader) RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64) error {
-	return l.numbers().RaiseCounter(ctx, m, limit, n, l.read(ctx, m.Key))
+func (l leader) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN) (commitrequest.CounterTakeOutcome, error) {
+	return l.numbers().TakeNumbersIfMatch(ctx, takes, snapshot, func(key []byte) commitrequest.ReadCounter {
+		return l.read(ctx, key)
+	})
 }
 
 // numbers returns the run alone of the transaction, or the Adjudicator.

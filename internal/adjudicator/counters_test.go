@@ -81,36 +81,41 @@ func written(t *testing.T, j *journal, lsn logentry.LSN, key string) (uint64, bo
 }
 
 // A counter gives the numbers after the value that it read, each once, in
-// increasing order, and reads the state once. A value that a writer writes
-// itself raises the counter when it is higher. After the highest number of
-// the counter, TakeNumber gives 0.
+// increasing order, and reads the state once. A CounterRaise commit raises
+// the counter when it is higher. After the highest number of the counter,
+// TakeNumber gives 0.
 func TestACounterGivesEachNumberOnceInIncreasingOrder(t *testing.T) {
-	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
-	s := &state{values: map[string]uint64{"c": 5}}
+	j := newJournal(0)
+	as := &appliedState{j: j, kv: map[string][]byte{}}
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+	key := autoIncrementKey(t, 1)
+	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
+	s := &state{values: map[string]uint64{string(key): 5}}
+	takeKey := func() uint64 {
+		n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.read(string(key)))
+		if err != nil {
+			t.Fatalf("TakeNumber: %v", err)
+		}
+		return n
+	}
 	for want := uint64(6); want <= 8; want++ {
-		if n := take(t, a, s, "c", 100); n != want {
+		if n := takeKey(); n != want {
 			t.Fatalf("TakeNumber gave %d, want %d", n, want)
 		}
 	}
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 20, s.read("c")); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 10, s.read("c")); err != nil {
-		t.Fatal(err)
-	}
-	if n := take(t, a, s, "c", 100); n != 21 {
+	commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 20}}})
+	commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 10}}})
+	if n := takeKey(); n != 21 {
 		t.Fatalf("TakeNumber after the raises to 20 and 10 gave %d, want 21", n)
 	}
 	if len(s.from) != 1 {
 		t.Fatalf("the counter read the state %d times, want once", len(s.from))
 	}
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 99, s.read("c")); err != nil {
-		t.Fatal(err)
-	}
-	if n := take(t, a, s, "c", 100); n != 100 {
+	commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 99}}})
+	if n := takeKey(); n != 100 {
 		t.Fatalf("TakeNumber gave %d, want the highest number 100", n)
 	}
-	if n := take(t, a, s, "c", 100); n != 0 {
+	if n := takeKey(); n != 0 {
 		t.Fatalf("TakeNumber after the highest number gave %d, want 0", n)
 	}
 	s.err = errors.New("the state stopped")
@@ -125,24 +130,29 @@ func TestACounterGivesEachNumberOnceInIncreasingOrder(t *testing.T) {
 // whose key an entry deleted after the number writes nothing.
 func TestTheMarkOfACounterHoldsItsHighestNumberAtTheAppend(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	as := &appliedState{j: j, kv: map[string][]byte{}}
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+	key := autoIncrementKey(t, 1)
+	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	s := &state{values: map[string]uint64{}}
-	take(t, a, s, "c", 100)
-	take(t, a, s, "c", 100)
-	ans := commit(t, a, Request{Mutations: puts("row"), Marks: []Mark{counterMark("c")}})
-	if n, ok := written(t, j, ans.LSN, "c"); !ok || n != 2 {
-		t.Fatalf("the mark wrote %d (%v), want 2", n, ok)
-	}
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 50, s.read("c")); err != nil {
+	if _, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.read(string(key))); err != nil {
 		t.Fatal(err)
 	}
-	ans = commit(t, a, Request{Mutations: puts("row 2"), Marks: []Mark{counterMark("c")}})
-	if n, _ := written(t, j, ans.LSN, "c"); n != 50 {
+	if _, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.read(string(key))); err != nil {
+		t.Fatal(err)
+	}
+	ans := commit(t, a, Request{Mutations: puts("row"), Marks: []Mark{mark}})
+	if n, ok := written(t, j, ans.LSN, string(key)); !ok || n != 2 {
+		t.Fatalf("the mark wrote %d (%v), want 2", n, ok)
+	}
+	commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 50}}})
+	ans = commit(t, a, Request{Mutations: puts("row 2"), Marks: []Mark{mark}})
+	if n, _ := written(t, j, ans.LSN, string(key)); n != 50 {
 		t.Fatalf("the mark after the raise wrote %d, want 50", n)
 	}
-	commit(t, a, Request{Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("a"), Upper: []byte("d")}}})
-	ans = commit(t, a, Request{Mutations: puts("row 3"), Marks: []Mark{counterMark("c")}})
-	if n, ok := written(t, j, ans.LSN, "c"); ok {
+	commit(t, a, Request{Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: key, Upper: append(slices.Clone(key), 0)}}})
+	ans = commit(t, a, Request{Mutations: puts("row 3"), Marks: []Mark{mark}})
+	if n, ok := written(t, j, ans.LSN, string(key)); ok {
 		t.Fatalf("the mark of a deleted counter wrote %d, want nothing", n)
 	}
 }
@@ -353,7 +363,7 @@ func TestSaveNumbersWritesTheNumbersBeforeTheCallerShowsThem(t *testing.T) {
 		t.Fatalf("the journal took %d entries, want no entry for a number that an entry wrote", j.count())
 	}
 
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 90, s.read("c")); err != nil {
+	if _, err := a.TakeNumber(t.Context(), counterMark("c"), 100, 89, fresh, s.read("c")); err != nil {
 		t.Fatal(err)
 	}
 	n = take(t, a, s, "c", 100)
@@ -1044,39 +1054,547 @@ func TestATakeBeforeTheEntryOfARaiseGivesTheNumberBeforeTheRaise(t *testing.T) {
 }
 
 // The Adjudicator lets go of a counter that a request raises after the fill
-// of its entry, before the Journal takes it. The entry holds the counter
-// again, so the counter gives the numbers after the floor, also while the
-// state does not have the entry yet.
+// of its entry, before the Journal takes it. When another held counter is
+// clean, appended evicts the clean counter and keeps the raised counter held
+// within MaxHeldCounters. When every other held counter is dirty, appended
+// evicts the clean raised counter and raises floor so len(held) stays within
+// MaxHeldCounters.
 func TestARaiseHoldsACounterThatTheAdjudicatorLetGoAfterTheFill(t *testing.T) {
+	t.Run("evicts clean non-raised counter to keep raised counter held", func(t *testing.T) {
+		j := newJournal(0)
+		s := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1})
+		key, other := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
+		mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
+		otherMark := Mark{Key: other, Prefix: []byte{8}, Value: commitrequest.Counter}
+		first := commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 10}}})
+		staleCalled := false
+		stale := func(from logentry.LSN) (uint64, logentry.LSN, error) {
+			staleCalled = true
+			if from > first.LSN {
+				return 0, 0, fmt.Errorf("a read from %d, after the state at %d", from, first.LSN)
+			}
+			return 10, first.LSN, nil
+		}
+		ans := commit(t, a, Request{
+			Marks:         []Mark{mark},
+			CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}},
+			Finalize: func(commitrequest.Finalized) ([]logentry.Mutation, error) {
+				// Load other (evicting clean key) and flush it so other is clean in cs.held.
+				if _, err := a.TakeNumber(t.Context(), otherMark, 100, 0, fresh, func(logentry.LSN) (uint64, logentry.LSN, error) { return 5, first.LSN, nil }); err != nil {
+					return nil, err
+				}
+				return nil, a.flush(t.Context(), []Mark{otherMark})
+			},
+		})
+		a.counters.mu.Lock()
+		held := len(a.counters.held)
+		a.counters.mu.Unlock()
+		if held != 1 {
+			t.Fatalf("len(counters.held) = %d, want 1", held)
+		}
+		if n, ok := written(t, j, ans.LSN, string(key)); !ok || n != 40 {
+			t.Fatalf("the entry of the raise wrote %d (%v), want 40", n, ok)
+		}
+		if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, stale); err != nil || n != 41 {
+			t.Fatalf("TakeNumber after the raise = %d, %v, want 41", n, err)
+		}
+		if staleCalled {
+			t.Fatal("expected raised counter to stay held without calling stale reader")
+		}
+	})
+
+	t.Run("evicts clean raised counter when all other held counters are dirty", func(t *testing.T) {
+		j := newJournal(0)
+		s := &appliedState{j: j, kv: map[string][]byte{}}
+		const maxHeld = 2
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: maxHeld})
+		key, d1, d2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
+		mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
+		d1Mark := Mark{Key: d1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		d2Mark := Mark{Key: d2, Prefix: []byte{8}, Value: commitrequest.Counter}
+		first := commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 10}}})
+		if _, err := a.TakeNumber(t.Context(), d1Mark, 100, 0, fresh, s.readCounter(t, d1)); err != nil {
+			t.Fatalf("TakeNumber(d1): %v", err)
+		}
+		if _, err := a.TakeNumber(t.Context(), d2Mark, 100, 0, fresh, s.readCounter(t, d2)); err != nil {
+			t.Fatalf("TakeNumber(d2): %v", err)
+		}
+		ans := commit(t, a, Request{
+			Marks:         []Mark{mark},
+			CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}},
+		})
+		a.counters.mu.Lock()
+		held := len(a.counters.held)
+		floor := a.counters.floor
+		a.counters.mu.Unlock()
+		if held > maxHeld {
+			t.Fatalf("len(counters.held) = %d, want <= %d", held, maxHeld)
+		}
+		if floor < ans.LSN {
+			t.Fatalf("counters.floor = %d, want >= %d", floor, ans.LSN)
+		}
+		stale := func(from logentry.LSN) (uint64, logentry.LSN, error) {
+			if from > first.LSN {
+				return 0, 0, fmt.Errorf("a read from %d, after the state at %d", from, first.LSN)
+			}
+			return 10, first.LSN, nil
+		}
+		if _, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, stale); err == nil {
+			t.Fatal("stale TakeNumber succeeded, want error because floor >= ans.LSN")
+		}
+		freshAtAns := func(from logentry.LSN) (uint64, logentry.LSN, error) {
+			if from < ans.LSN {
+				return 0, 0, fmt.Errorf("expected floor >= %d, got %d", ans.LSN, from)
+			}
+			return 40, from, nil
+		}
+		if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, freshAtAns); err != nil || n != 41 {
+			t.Fatalf("TakeNumber after raise with fresh reader = %d, %v, want 41", n, err)
+		}
+	})
+}
+
+func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
+	readFor := func(s *state) func([]byte) commitrequest.ReadCounter {
+		return func(key []byte) commitrequest.ReadCounter {
+			return s.read(string(key))
+		}
+	}
+
+	t.Run("partial mismatch mutates nothing", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+		k0, k1 := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
+		m0, m1 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}, Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		s := &state{values: map[string]uint64{string(k0): 0, string(k1): 5}}
+
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 104, Want: 105},
+			{Mark: m1, Limit: 200, Floor: 0, Want: 2},
+		}, fresh, readFor(s))
+		if err != nil {
+			t.Fatalf("TakeNumbersIfMatch: %v", err)
+		}
+		mismatch, ok := res.(commitrequest.CounterTakesMismatch)
+		if !ok || !slices.Equal(mismatch.Observed, []uint64{0, 5}) {
+			t.Fatalf("res = %#v, want CounterTakesMismatch{Observed: [0 5]}", res)
+		}
+		if n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil || n != 1 {
+			t.Fatalf("TakeNumber(k0) after partial mismatch = %d, %v, want 1", n, err)
+		}
+		if n, err := a.TakeNumber(t.Context(), m1, 200, 0, fresh, readFor(s)(k1)); err != nil || n != 6 {
+			t.Fatalf("TakeNumber(k1) after partial mismatch = %d, %v, want 6", n, err)
+		}
+	})
+
+	t.Run("overflow mutates nothing", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+		k0, k1 := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
+		m0, m1 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}, Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		s := &state{values: map[string]uint64{string(k0): 0, string(k1): 0}}
+
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 104, Want: 105},
+			{Mark: m1, Limit: 10, Floor: 10, Want: 11},
+		}, fresh, readFor(s))
+		if err != nil {
+			t.Fatalf("TakeNumbersIfMatch overflow: %v", err)
+		}
+		if full, ok := res.(commitrequest.CounterTakesFull); !ok || full.Index != 1 {
+			t.Fatalf("res = %#v, want CounterTakesFull{Index: 1}", res)
+		}
+		if n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil || n != 1 {
+			t.Fatalf("TakeNumber(k0) after overflow = %d, %v, want 1", n, err)
+		}
+	})
+
+	t.Run("all match commits atomically across duplicate and distinct keys", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+		k0, k1 := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
+		m0, m1 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}, Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		s := &state{values: map[string]uint64{string(k0): 1, string(k1): 3}}
+
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 0, Want: 2},
+			{Mark: m0, Limit: 200, Floor: 10, Want: 11},
+			{Mark: m1, Limit: 200, Floor: 0, Want: 4},
+		}, fresh, readFor(s))
+		if err != nil {
+			t.Fatalf("TakeNumbersIfMatch all-match: %v", err)
+		}
+		if _, ok := res.(commitrequest.CounterTakesMatched); !ok {
+			t.Fatalf("res = %#v, want CounterTakesMatched", res)
+		}
+		if n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil || n != 12 {
+			t.Fatalf("TakeNumber(k0) after match = %d, %v, want 12", n, err)
+		}
+		if n, err := a.TakeNumber(t.Context(), m1, 200, 0, fresh, readFor(s)(k1)); err != nil || n != 5 {
+			t.Fatalf("TakeNumber(k1) after match = %d, %v, want 5", n, err)
+		}
+	})
+
+	t.Run("observed reports taken not SaveNumbers reservation", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+		k0 := autoIncrementKey(t, 1)
+		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
+		s := &state{values: map[string]uint64{}}
+		n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0))
+		if err != nil || n != 1 {
+			t.Fatalf("TakeNumber = %d, %v, want 1", n, err)
+		}
+		if err := a.SaveNumbers(t.Context(), []commitrequest.Save{{Mark: m0, Number: 1}}); err != nil {
+			t.Fatalf("SaveNumbers: %v", err)
+		}
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 0, Want: 1},
+		}, fresh, readFor(s))
+		if err != nil {
+			t.Fatalf("TakeNumbersIfMatch: %v", err)
+		}
+		if mismatch, ok := res.(commitrequest.CounterTakesMismatch); !ok || !slices.Equal(mismatch.Observed, []uint64{1}) {
+			t.Fatalf("res = %#v, want CounterTakesMismatch{Observed: [1]} (taken, not reserved)", res)
+		}
+		retry, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 0, Want: 2},
+		}, fresh, readFor(s))
+		if _, ok := retry.(commitrequest.CounterTakesMatched); err != nil || !ok {
+			t.Fatalf("retry TakeNumbersIfMatch = %#v, %v, want CounterTakesMatched", retry, err)
+		}
+	})
+
+	t.Run("distinct keys exceeding MaxHeldCounters stay bounded and atomic", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		const maxHeld = 2
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: maxHeld})
+		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
+		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m2 := Mark{Key: k2, Prefix: []byte{8}, Value: commitrequest.Counter}
+		read := as.readCounter
+
+		// Partial mismatch appends nothing and mutates nothing.
+		if _, err := a.TakeNumber(t.Context(), m1, 200, 0, fresh, read(t, k1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.TakeNumber(t.Context(), m1, 200, 0, fresh, read(t, k1)); err != nil {
+			t.Fatal(err)
+		}
+		beforeEntries := j.count()
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 104, Want: 105},
+			{Mark: m1, Limit: 200, Floor: 0, Want: 1},
+			{Mark: m2, Limit: 200, Floor: 0, Want: 1},
+		}, fresh, func(key []byte) commitrequest.ReadCounter { return read(t, key) })
+		if err != nil {
+			t.Fatalf("overflow TakeNumbersIfMatch mismatch: %v", err)
+		}
+		if mismatch, ok := res.(commitrequest.CounterTakesMismatch); !ok || !slices.Equal(mismatch.Observed, []uint64{0, 2, 0}) {
+			t.Fatalf("res = %#v, want CounterTakesMismatch{Observed: [0 2 0]}", res)
+		}
+		if j.count() != beforeEntries {
+			t.Fatalf("mismatch appended to journal: got %d entries, want %d", j.count(), beforeEntries)
+		}
+
+		// All match flushes cleanly and keeps len(held) <= maxHeld.
+		res, err = a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 104, Want: 105},
+			{Mark: m1, Limit: 200, Floor: 0, Want: 3},
+			{Mark: m2, Limit: 200, Floor: 0, Want: 1},
+		}, fresh, func(key []byte) commitrequest.ReadCounter { return read(t, key) })
+		if _, ok := res.(commitrequest.CounterTakesMatched); err != nil || !ok {
+			t.Fatalf("overflow TakeNumbersIfMatch match = %#v, %v, want CounterTakesMatched", res, err)
+		}
+		a.counters.mu.Lock()
+		held := len(a.counters.held)
+		a.counters.mu.Unlock()
+		if held > maxHeld {
+			t.Fatalf("len(counters.held) = %d, want <= %d", held, maxHeld)
+		}
+		for _, tc := range []struct {
+			mark Mark
+			want uint64
+		}{{m0, 106}, {m1, 4}, {m2, 2}} {
+			if n, err := a.TakeNumber(t.Context(), tc.mark, 200, 0, fresh, read(t, tc.mark.Key)); err != nil || n != tc.want {
+				t.Fatalf("TakeNumber after overflow match = %d, %v, want %d", n, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("deleted counter fails with CounterDeleted without mutating", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+		k0, k1 := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
+		m0, m1 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}, Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		s := &state{values: map[string]uint64{}}
+		if _, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil {
+			t.Fatal(err)
+		}
+		delAns := commit(t, a, Request{Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: k1, Upper: append(slices.Clone(k1), 0)}}})
+		_, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 10, Want: 11},
+			{Mark: m1, Limit: 200, Floor: 0, Want: 1},
+		}, delAns.LSN-1, readFor(s))
+		if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); !deleted {
+			t.Fatalf("err = %v, want CounterDeleted", err)
+		}
+		if n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil || n != 2 {
+			t.Fatalf("TakeNumber(k0) after CounterDeleted = %d, %v, want 2", n, err)
+		}
+	})
+
+	t.Run("overflow deleted counter fails with CounterDeleted without mutating", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2})
+		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
+		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m2 := Mark{Key: k2, Prefix: []byte{8}, Value: commitrequest.Counter}
+		s := &state{values: map[string]uint64{}}
+		if _, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil {
+			t.Fatal(err)
+		}
+		delAns := commit(t, a, Request{Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: k1, Upper: append(slices.Clone(k1), 0)}}})
+		beforeEntries := j.count()
+		_, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 10, Want: 11},
+			{Mark: m1, Limit: 200, Floor: 0, Want: 1},
+			{Mark: m2, Limit: 200, Floor: 0, Want: 1},
+		}, delAns.LSN-1, readFor(s))
+		if d, deleted := errors.AsType[commitrequest.CounterDeleted](err); !deleted || d.Deleted != delAns.LSN {
+			t.Fatalf("err = %v, want CounterDeleted{Deleted: %d}", err, delAns.LSN)
+		}
+		if j.count() != beforeEntries {
+			t.Fatalf("deleted overflow appended to journal: got %d entries, want %d", j.count(), beforeEntries)
+		}
+		if n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil || n != 2 {
+			t.Fatalf("TakeNumber(k0) after overflow CounterDeleted = %d, %v, want 2", n, err)
+		}
+	})
+
+	t.Run("overflow full slot fails with CounterTakesFull without mutating", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2})
+		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
+		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m2 := Mark{Key: k2, Prefix: []byte{8}, Value: commitrequest.Counter}
+		s := &state{values: map[string]uint64{}}
+		if _, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil {
+			t.Fatal(err)
+		}
+		beforeEntries := j.count()
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 10, Want: 11},
+			{Mark: m1, Limit: 10, Floor: 10, Want: 11},
+			{Mark: m2, Limit: 200, Floor: 0, Want: 1},
+		}, fresh, readFor(s))
+		if err != nil {
+			t.Fatalf("overflow full TakeNumbersIfMatch: %v", err)
+		}
+		if full, ok := res.(commitrequest.CounterTakesFull); !ok || full.Index != 1 {
+			t.Fatalf("res = %#v, want CounterTakesFull{Index: 1}", res)
+		}
+		if j.count() != beforeEntries {
+			t.Fatalf("full overflow appended to journal: got %d entries, want %d", j.count(), beforeEntries)
+		}
+		if n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, readFor(s)(k0)); err != nil || n != 2 {
+			t.Fatalf("TakeNumber(k0) after overflow full = %d, %v, want 2", n, err)
+		}
+	})
+
+	t.Run("overflow match raises floor to prevent stale duplicate", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2})
+		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
+		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m2 := Mark{Key: k2, Prefix: []byte{8}, Value: commitrequest.Counter}
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 0, Want: 1},
+			{Mark: m1, Limit: 200, Floor: 0, Want: 1},
+			{Mark: m2, Limit: 200, Floor: 0, Want: 1},
+		}, fresh, func(key []byte) commitrequest.ReadCounter { return as.readCounter(t, key) })
+		if _, ok := res.(commitrequest.CounterTakesMatched); err != nil || !ok {
+			t.Fatalf("overflow TakeNumbersIfMatch = %#v, %v, want CounterTakesMatched", res, err)
+		}
+		writeLSN := j.last
+		var gotFrom []logentry.LSN
+		lagging := func(from logentry.LSN) (uint64, logentry.LSN, error) {
+			gotFrom = append(gotFrom, from)
+			if from < writeLSN {
+				return 0, from, nil
+			}
+			return as.readCounter(t, k0)(from)
+		}
+		n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, lagging)
+		if err != nil || n != 2 {
+			t.Fatalf("TakeNumber(k0) after overflow write = %d, %v (from=%v), want 2", n, err, gotFrom)
+		}
+		if len(gotFrom) == 0 || gotFrom[0] < writeLSN {
+			t.Fatalf("lagging reader asked from %v, want >= %d", gotFrom, writeLSN)
+		}
+	})
+
+	t.Run("overflow stale preloaded counter is reread when floor advances", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2})
+		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
+		k3, k4, k5 := autoIncrementKey(t, 4), autoIncrementKey(t, 5), autoIncrementKey(t, 6)
+		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m2 := Mark{Key: k2, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m3 := Mark{Key: k3, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m4 := Mark{Key: k4, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m5 := Mark{Key: k5, Prefix: []byte{8}, Value: commitrequest.Counter}
+		if _, err := a.TakeNumber(t.Context(), m3, 200, 0, fresh, as.readCounter(t, k3)); err != nil {
+			t.Fatal(err)
+		}
+		// k3 becomes clean at LSN 1 while cs.floor stays 0; k4 fills MaxHeldCounters.
+		commit(t, a, Request{Marks: []Mark{m3}})
+		if _, err := a.TakeNumber(t.Context(), m4, 200, 0, fresh, as.readCounter(t, k4)); err != nil {
+			t.Fatal(err)
+		}
+		var k0From []logentry.LSN
+		triggered := false
+		read := func(key []byte) commitrequest.ReadCounter {
+			return func(from logentry.LSN) (uint64, logentry.LSN, error) {
+				switch string(key) {
+				case string(k0):
+					k0From = append(k0From, from)
+					if from < 1 {
+						return 0, 0, nil
+					}
+					return 5, from, nil
+				case string(k2):
+					if !triggered {
+						triggered = true
+						// Evicting clean k3 advances cs.floor to 1 after k0 was preloaded at 0.
+						if _, err := a.TakeNumber(t.Context(), m5, 200, 0, fresh, as.readCounter(t, k5)); err != nil {
+							return 0, 0, err
+						}
+					}
+					return 0, from, nil
+				default:
+					return 0, from, nil
+				}
+			}
+		}
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 0, Want: 6},
+			{Mark: m1, Limit: 200, Floor: 0, Want: 1},
+			{Mark: m2, Limit: 200, Floor: 0, Want: 1},
+		}, fresh, read)
+		if err != nil {
+			t.Fatalf("overflow stale reread TakeNumbersIfMatch: %v", err)
+		}
+		if !triggered {
+			t.Fatal("expected read of k2 to advance floor")
+		}
+		if _, ok := res.(commitrequest.CounterTakesMatched); !ok {
+			t.Fatalf("res = %#v, want CounterTakesMatched", res)
+		}
+		if !slices.Equal(k0From, []logentry.LSN{0, 1}) {
+			t.Fatalf("k0 read from %v, want [0 1]", k0From)
+		}
+	})
+
+	t.Run("held path discards stale read when floor advances during read", func(t *testing.T) {
+		j := newJournal(0)
+		as := &appliedState{j: j, kv: map[string][]byte{}}
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 3})
+		k0 := autoIncrementKey(t, 1)
+		k2, k3, k4, k5 := autoIncrementKey(t, 2), autoIncrementKey(t, 3), autoIncrementKey(t, 4), autoIncrementKey(t, 5)
+		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m2 := Mark{Key: k2, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m3 := Mark{Key: k3, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m4 := Mark{Key: k4, Prefix: []byte{8}, Value: commitrequest.Counter}
+		m5 := Mark{Key: k5, Prefix: []byte{8}, Value: commitrequest.Counter}
+		if _, err := a.TakeNumber(t.Context(), m2, 200, 0, fresh, as.readCounter(t, k2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.TakeNumber(t.Context(), m3, 200, 0, fresh, as.readCounter(t, k3)); err != nil {
+			t.Fatal(err)
+		}
+		// k2 and k3 are clean at LSN 1 while cs.floor stays 0; room remains for m0 without eviction.
+		commit(t, a, Request{Marks: []Mark{m2, m3}})
+		var k0From []logentry.LSN
+		triggered := false
+		read := func(key []byte) commitrequest.ReadCounter {
+			return func(from logentry.LSN) (uint64, logentry.LSN, error) {
+				if string(key) != string(k0) {
+					return as.readCounter(t, key)(from)
+				}
+				k0From = append(k0From, from)
+				if !triggered {
+					triggered = true
+					// m4 fills MaxHeldCounters; m5 evicts clean k2 (advancing cs.floor to 1) while leaving clean k3.
+					if _, err := a.TakeNumber(t.Context(), m4, 200, 0, fresh, as.readCounter(t, k4)); err != nil {
+						return 0, 0, err
+					}
+					if _, err := a.TakeNumber(t.Context(), m5, 200, 0, fresh, as.readCounter(t, k5)); err != nil {
+						return 0, 0, err
+					}
+					return 0, 0, nil
+				}
+				if from < 1 {
+					return 0, 0, nil
+				}
+				return 5, from, nil
+			}
+		}
+		res, err := a.TakeNumbersIfMatch(t.Context(), []commitrequest.CounterTake{
+			{Mark: m0, Limit: 200, Floor: 0, Want: 6},
+		}, fresh, read)
+		if err != nil {
+			t.Fatalf("held floorcheck TakeNumbersIfMatch: %v", err)
+		}
+		if !triggered {
+			t.Fatal("expected read of k0 to advance floor")
+		}
+		if _, ok := res.(commitrequest.CounterTakesMatched); !ok {
+			t.Fatalf("res = %#v, want CounterTakesMatched", res)
+		}
+		if !slices.Equal(k0From, []logentry.LSN{0, 1}) {
+			t.Fatalf("k0 read from %v, want [0 1]", k0From)
+		}
+		if n, err := a.TakeNumber(t.Context(), m0, 200, 0, fresh, read(k0)); err != nil || n != 7 {
+			t.Fatalf("TakeNumber(k0) after held match = %d, %v, want 7", n, err)
+		}
+	})
+}
+
+func TestCounterRaisesDoNotGrowHeldCountersPastLimit(t *testing.T) {
 	j := newJournal(0)
 	s := &appliedState{j: j, kv: map[string][]byte{}}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1})
-	key, other := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
-	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
-	otherMark := Mark{Key: other, Prefix: []byte{8}, Value: commitrequest.Counter}
-	first := commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 10}}})
-	// The state has the first entry only: the second one has not committed.
-	stale := func(from logentry.LSN) (uint64, logentry.LSN, error) {
-		if from > first.LSN {
-			return 0, 0, fmt.Errorf("a read from %d, after the state at %d", from, first.LSN)
+	const maxHeld = 4
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: maxHeld})
+	for i := range uint64(200) {
+		key := autoIncrementKey(t, i+1)
+		mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
+		ans := commit(t, a, Request{
+			Marks:         []Mark{mark},
+			CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 1000, Floor: i + 1}},
+		})
+		a.Release(ans.Ticket)
+		a.counters.mu.Lock()
+		held := len(a.counters.held)
+		a.counters.mu.Unlock()
+		if held > maxHeld {
+			t.Fatalf("after raise commit %d: len(counters.held) = %d, want <= %d", i+1, held, maxHeld)
 		}
-		return 10, first.LSN, nil
-	}
-	ans := commit(t, a, Request{
-		Marks:         []Mark{mark},
-		CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}},
-		Finalize: func(commitrequest.Finalized) ([]logentry.Mutation, error) {
-			// The Adjudicator holds the raised counter, whose value the first
-			// entry wrote, so the raise of the other counter lets go of it.
-			// The other counter is at 5 already, so it stays as the state
-			// has it, and the floor stays at the first entry.
-			return nil, a.RaiseCounter(t.Context(), otherMark, 100, 5, func(logentry.LSN) (uint64, logentry.LSN, error) { return 5, first.LSN, nil })
-		},
-	})
-	if n, ok := written(t, j, ans.LSN, string(key)); !ok || n != 40 {
-		t.Fatalf("the entry of the raise wrote %d (%v), want 40", n, ok)
-	}
-	if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, stale); err != nil || n != 41 {
-		t.Fatalf("TakeNumber after the raise = %d, %v, want 41", n, err)
 	}
 }

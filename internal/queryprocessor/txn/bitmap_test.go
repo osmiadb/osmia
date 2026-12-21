@@ -411,6 +411,6 @@ func (d *deletedCounterLeader) NewObjectID() (uint64, error) { return 1, nil }
 func (d *deletedCounterLeader) TakeNumber(context.Context, commitrequest.Mark, uint64, uint64, logentry.LSN) (uint64, error) {
 	return 0, commitrequest.CounterDeleted{Deleted: d.deletedAt}
 }
-func (d *deletedCounterLeader) RaiseCounter(context.Context, commitrequest.Mark, uint64, uint64) error {
-	return nil
+func (d *deletedCounterLeader) TakeNumbersIfMatch(context.Context, []commitrequest.CounterTake, logentry.LSN) (commitrequest.CounterTakeOutcome, error) {
+	return nil, commitrequest.CounterDeleted{Deleted: d.deletedAt}
 }

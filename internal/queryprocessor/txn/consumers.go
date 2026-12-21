@@ -42,6 +42,7 @@ func (t *Tx) NameReceipt(r streamkey.Receipt) error {
 		t.events.receipts = map[string]struct{}{}
 	}
 	t.events.receipts[key] = struct{}{}
+	t.sp.recordAddedReceipt(key)
 	return nil
 }
 
@@ -264,7 +265,11 @@ func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
 	if d.t.events.dlq.events == nil {
 		d.t.events.dlq.events = map[string]struct{}{}
 	}
-	d.t.events.dlq.events[string(key)] = struct{}{}
+	ek := string(key)
+	if _, ok := d.t.events.dlq.events[ek]; !ok {
+		d.t.events.dlq.events[ek] = struct{}{}
+		d.t.sp.recordAddedDLQEvent(ek)
+	}
 	return nil
 }
 

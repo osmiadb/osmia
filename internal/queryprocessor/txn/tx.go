@@ -195,6 +195,7 @@ type Tx struct {
 	// step is the index of the statement that runs, in its batch, or -1
 	// before the first statement.
 	step int
+	sp   *Savepoint
 }
 
 // New returns the transaction of the request req that reads s, and takes
@@ -405,12 +406,12 @@ func (t *Tx) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if shared {
-		if err := t.occ.reads.keyShared(t.step, src, key); err != nil {
+		if err := t.occ.reads.keyShared(t.step, src, key, t.sp); err != nil {
 			return nil, false, err
 		}
 		return ss.Get(key)
 	}
-	if err := t.occ.reads.key(t.step, src, key); err != nil {
+	if err := t.occ.reads.key(t.step, src, key, t.sp); err != nil {
 		return nil, false, err
 	}
 	return writesOver{t: t, state: s}.Get(key)
@@ -578,12 +579,12 @@ func (t *Tx) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, valu
 		return err
 	}
 	if shared {
-		if err := t.occ.reads.spanShared(t.step, src, lower, upper); err != nil {
+		if err := t.occ.reads.spanShared(t.step, src, lower, upper, t.sp); err != nil {
 			return err
 		}
 		return ss.Scan(lower, upper, fn)
 	}
-	if err := t.occ.reads.span(t.step, src, lower, upper); err != nil {
+	if err := t.occ.reads.span(t.step, src, lower, upper, t.sp); err != nil {
 		return err
 	}
 	return writesOver{t: t, state: s}.Scan(lower, upper, fn)
@@ -602,12 +603,12 @@ func (t *Tx) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(ke
 		return err
 	}
 	if shared {
-		if err := t.occ.reads.spanShared(t.step, src, lower, upper); err != nil {
+		if err := t.occ.reads.spanShared(t.step, src, lower, upper, t.sp); err != nil {
 			return err
 		}
 		return ss.ScanReverse(lower, upper, fn)
 	}
-	if err := t.occ.reads.span(t.step, src, lower, upper); err != nil {
+	if err := t.occ.reads.span(t.step, src, lower, upper, t.sp); err != nil {
 		return err
 	}
 	return writesOver{t: t, state: s}.ScanReverse(s, lower, upper, fn)
@@ -624,9 +625,9 @@ func (t *Tx) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error 
 		return err
 	}
 	if shared {
-		return t.occ.reads.spanShared(t.step, src, lower, upper)
+		return t.occ.reads.spanShared(t.step, src, lower, upper, t.sp)
 	}
-	return t.occ.reads.span(t.step, src, lower, upper)
+	return t.occ.reads.span(t.step, src, lower, upper, t.sp)
 }
 
 // RecordReadKey records the point read of key through the source src, or
@@ -640,9 +641,9 @@ func (t *Tx) RecordReadKey(src catalog.ReadSource, key []byte) error {
 		return err
 	}
 	if shared {
-		return t.occ.reads.keyShared(t.step, src, key)
+		return t.occ.reads.keyShared(t.step, src, key, t.sp)
 	}
-	return t.occ.reads.key(t.step, src, key)
+	return t.occ.reads.key(t.step, src, key, t.sp)
 }
 
 // RecordReadReverseBitmap records the read of the reverse keys of the index
@@ -665,7 +666,7 @@ func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectI
 	if err != nil {
 		return err
 	}
-	return t.occ.reads.reverseRows(t.step, src, prefix, rows, shared)
+	return t.occ.reads.reverseRows(t.step, src, prefix, rows, shared, t.sp)
 }
 
 // ReadCursor reads ranges one after another, each as the LookupRange or
@@ -923,6 +924,7 @@ func (t *Tx) SetBitmapBit(chunkKey []byte, offset uint16) error {
 	if err := t.CheckLive(); err != nil {
 		return err
 	}
+	t.sp.beforeBitmapKey(t, string(chunkKey))
 	return t.writes.editBitmap(chunkKey, offset, true)
 }
 
@@ -933,12 +935,14 @@ func (t *Tx) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	if err := t.CheckLive(); err != nil {
 		return err
 	}
+	t.sp.beforeBitmapKey(t, string(chunkKey))
 	return t.writes.editBitmap(chunkKey, offset, false)
 }
 
 // Put writes value at key. When the writes of t would grow over their
 // limit, t fails with TX_TOO_LARGE, writes nothing, and Put returns the error.
 func (t *Tx) Put(key, value []byte) error {
+	t.sp.beforeWriteKey(t, string(key))
 	if err := t.writes.put(key, value); err != nil {
 		return err
 	}
@@ -955,6 +959,7 @@ func (t *Tx) Put(key, value []byte) error {
 // value that the commit writes. When it does not, the commit fails. A later
 // Put, PutOnCommit, or Delete of key replaces the write.
 func (t *Tx) PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error {
+	t.sp.beforeWriteKey(t, string(key))
 	if err := t.writes.putOnCommit(key, placeholder, encode); err != nil {
 		return err
 	}
@@ -965,6 +970,7 @@ func (t *Tx) PutOnCommit(key, placeholder []byte, encode func(commitTime time.Ti
 // Delete removes key. When the writes of t would grow over their limit, t
 // fails with TX_TOO_LARGE, deletes nothing, and Delete returns the error.
 func (t *Tx) Delete(key []byte) error {
+	t.sp.beforeWriteKey(t, string(key))
 	if err := t.writes.del(key); err != nil {
 		return err
 	}
@@ -993,11 +999,12 @@ type Rows interface {
 // statements replaced, from the From of rows, or none for a row that a
 // statement of t inserted.
 func (t *Tx) PutRow(key, value []byte, rows Rows) error {
+	t.sp.beforeWriteKey(t, string(key))
 	if err := t.writes.set(key, write{value: value, rows: rows, origin: t.writes.origin(rows.From())}); err != nil {
 		return err
 	}
 	t.schema.wrote(logentry.TablePut{Key: key})
-	t.schema.clearTruncated(key)
+	t.schema.clearTruncated(key, t.sp)
 	return nil
 }
 
@@ -1019,6 +1026,7 @@ func (t *Tx) Truncated(def *catalog.Table, ten tenant.Key) {
 	if !slices.ContainsFunc(t.schema.truncatedDefs, func(d truncatedDef) bool { return d.def.ID == id }) {
 		t.schema.truncatedDefs = append(t.schema.truncatedDefs, truncatedDef{def: def, step: t.step})
 	}
+	t.sp.beforeTruncated(&t.schema, id)
 	if t.schema.truncated == nil {
 		t.schema.truncated = map[catalog.ObjectID]truncation{}
 	}
@@ -1053,6 +1061,7 @@ func (t *Tx) HasTruncated(id catalog.ObjectID, ten tenant.Key) bool {
 // which t keeps with the origin of the row that it removes, as PutRow
 // does.
 func (t *Tx) DeleteRow(key []byte, rows Rows) error {
+	t.sp.beforeWriteKey(t, string(key))
 	if err := t.writes.set(key, write{deleted: true, rows: rows, origin: t.writes.origin(key)}); err != nil {
 		return err
 	}
@@ -1174,6 +1183,7 @@ func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, lin
 		t.schema.usedLinks = map[usedLink]struct{}{}
 	}
 	t.schema.usedLinks[k] = struct{}{}
+	t.sp.recordAddedUsedLink(k)
 	t.schema.linkUses = append(t.schema.linkUses, linkUse{
 		step:      t.step,
 		table:     table,
@@ -1223,6 +1233,7 @@ func (t *Tx) use(id catalog.ObjectID, name catalog.ReadName) {
 		t.schema.used = map[catalog.ObjectID]struct{}{}
 	}
 	t.schema.used[id] = struct{}{}
+	t.sp.recordAddedUsed(id)
 	name.Definition = true
 	t.occ.reads.names = append(t.occ.reads.names, name)
 	t.schema.definitions = append(t.schema.definitions, pointRead(t.step, int32(len(t.occ.reads.names)), catalog.DescriptorKey(id)))
@@ -1243,31 +1254,3 @@ func (t *Tx) NewObjectID() (catalog.ObjectID, error) {
 // Close ends the snapshot of t (and its pinned Shard 0 snapshot when present).
 // A second call does nothing.
 func (t *Tx) Close() error { return t.snaps.Close() }
-
-// Recount counts the writes and the record of the reads of t again from
-// their content, with the rules of the account, and fails when the account
-// of t counts other sizes. Only tests call it: after the operations of a
-// transaction, it finds a change of the content that the account missed.
-func (t *Tx) Recount() error {
-	var writes, reads int64
-	for k, w := range t.writes.writes {
-		writes += account.WriteSize([]byte(k), w.value)
-	}
-	for k := range t.writes.bitmaps {
-		writes += int64(len(k) + bitmap.ChunkBitmapEncodedBytes)
-	}
-	if rec, ok := t.idem.mark.Get(); ok {
-		writes += int64(len(rec.Key) + rec.EncodedLen())
-	}
-	writes += t.events.bytes
-	for _, u := range t.alloc.counterOrder {
-		writes += int64(len(u.mark.Key) + counterSize(u.mark))
-	}
-	for _, r := range t.occ.reads.reads {
-		reads += r.size()
-	}
-	if writes != t.acct.Writes() || reads != t.acct.ReadRecord() {
-		return fmt.Errorf("the account counts %d bytes of writes and %d bytes of the record of the reads, and the content has %d and %d bytes", t.acct.Writes(), t.acct.ReadRecord(), writes, reads)
-	}
-	return nil
-}

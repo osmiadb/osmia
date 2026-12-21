@@ -449,3 +449,37 @@ func (o *keyOrder) remove(s KeySpan) {
 	i, j = bounds(o.recent, s)
 	o.recent = slices.Delete(o.recent, i, j)
 }
+
+// removeAll removes every key in keys in linear time, scanning recent first
+// and compacting base in a single pass only when at least one key was not in
+// recent.
+func (o *keyOrder) removeAll(keys map[string]struct{}) {
+	remaining := len(keys)
+	if remaining == 0 {
+		return
+	}
+	n := 0
+	for _, k := range o.recent {
+		if _, rm := keys[k]; rm {
+			remaining--
+			continue
+		}
+		o.recent[n] = k
+		n++
+	}
+	clear(o.recent[n:])
+	o.recent = o.recent[:n]
+	if remaining == 0 {
+		return
+	}
+	n = 0
+	for _, k := range o.base {
+		if _, rm := keys[k]; rm {
+			continue
+		}
+		o.base[n] = k
+		n++
+	}
+	clear(o.base[n:])
+	o.base = o.base[:n]
+}

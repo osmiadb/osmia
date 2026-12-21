@@ -45,6 +45,7 @@ const (
 // upserted is what an INSERT ... ON CONFLICT keeps of the rows that it
 // accepted, up to its end.
 type upserted struct {
+	acct   *account.Statement
 	checks access.Checks
 	// keys holds the key of each row that the statement inserted or
 	// matched for DO UPDATE, when it has DO UPDATE.
@@ -74,25 +75,31 @@ type upserted struct {
 // says.
 func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
-	u := upserted{returned: r.returnedIndices(p)}
+	if isMixedUpsert(p, env) {
+		return newMixedUpsert(r, p, t, env).execute()
+	}
+	u := upserted{acct: r.acct, returned: r.returnedIndices(p)}
 	if p.OnConflict.Update != nil {
 		u.keys = map[string]bool{}
 	}
+	of := rowsOf(p)
+	var pending pendingRaises
 	decide := func(i int, values []types.Value) error {
-		row, err := r.insertRow(p, values, env)
+		var insertRaises pendingRaises
+		row, err := r.insertRow(p, values, env, &insertRaises)
 		if err != nil {
 			return err
 		}
-		if p.Source != nil {
-			return r.upsertRow(p, &t, &u, row, i, "the rows of the SELECT", env)
-		}
-		return r.upsertRow(p, &t, &u, row, i, "VALUES", env)
+		return r.upsertRow(p, &t, &u, row, i, of, env, insertRaises, &pending, &pending)
 	}
 	rowErrs, err := insertRowPipeline(p).run(r.run, env, decide)
 	if err == nil {
 		// Under ON ROW ERROR SKIP, ApplyRow checks each row immediately so
 		// u.checks remains empty and Finish is a no-op.
 		err = u.checks.Finish(r.tx, r.acct)
+	}
+	if err == nil && !p.OnRowErrorSkip {
+		err = pending.apply(r.tx)
 	}
 	if err != nil {
 		if p.ErrorRowIndexed {
@@ -141,7 +148,7 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // its first change. With ON ROW ERROR SKIP, a row writes through
 // access.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
-func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of dberr.ConstMsg, env *bind.Env) error {
+func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of dberr.ConstMsg, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
 	var old access.Row
 	var key catalog.Key
 	found := false
@@ -159,7 +166,14 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 		if err := r.applyRow(p, t, u, of, access.Change{New: &row, N: n}); err != nil {
 			return err
 		}
-		return u.add(r.run, p, row, n, upsertInserted)
+		if p.OnRowErrorSkip {
+			if err := insertRaises.apply(r.tx); err != nil {
+				return err
+			}
+		} else {
+			insertTarget.merge(insertRaises)
+		}
+		return u.add(p, row, n, upsertInserted)
 	}
 	set := p.OnConflict.Update
 	if set == nil {
@@ -178,7 +192,7 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 	}
 	used := usedAssignments(set.Optional, env)
 	if len(used) == 0 {
-		return u.add(r.run, p, old, n, upsertUnchanged)
+		return u.add(p, old, n, upsertUnchanged)
 	}
 	values := slices.Clone(old.Values)
 	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
@@ -192,15 +206,23 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 		return err
 	}
 	if sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
-		return u.add(r.run, p, old, n, upsertUnchanged)
+		return u.add(p, old, n, upsertUnchanged)
 	}
-	if err := r.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values); err != nil {
+	var updateRaises pendingRaises
+	if err := r.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values, &updateRaises); err != nil {
 		return err
 	}
 	if err := r.applyRow(p, t, u, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
 		return err
 	}
-	return u.add(r.run, p, next, n, upsertUpdated)
+	if p.OnRowErrorSkip {
+		if err := updateRaises.apply(r.tx); err != nil {
+			return err
+		}
+	} else {
+		updateTarget.merge(updateRaises)
+	}
+	return u.add(p, next, n, upsertUpdated)
 }
 
 // applyRow writes the change ch of the INSERT ... ON CONFLICT of the plan p
@@ -242,8 +264,8 @@ func changedTwice(t access.Table, k catalog.Key, which dberr.Msg) error {
 
 // add keeps the row row, which the statement of the plan p accepted for its
 // input row i with outcome, and counts it. It counts what it keeps in the
-// working memory of the statement.
-func (u *upserted) add(r *run, p *plan.Insert, row access.Row, i int, outcome upsertOutcome) error {
+// working memory of u.acct.
+func (u *upserted) add(p *plan.Insert, row access.Row, i int, outcome upsertOutcome) error {
 	switch outcome {
 	case upsertInserted:
 		u.inserted++
@@ -255,7 +277,7 @@ func (u *upserted) add(r *run, p *plan.Insert, row access.Row, i int, outcome up
 		u.matched++
 	}
 	if u.keys != nil {
-		if err := r.acct.Hold(len(row.Key())); err != nil {
+		if err := u.acct.Hold(len(row.Key())); err != nil {
 			return err
 		}
 		u.keys[string(row.Key())] = true
@@ -263,7 +285,7 @@ func (u *upserted) add(r *run, p *plan.Insert, row access.Row, i int, outcome up
 	if p.Items == nil {
 		return nil
 	}
-	if err := r.acct.Hold(account.RowMemorySize(row.Size(), row.Values)); err != nil {
+	if err := u.acct.Hold(account.RowMemorySize(row.Size(), row.Values)); err != nil {
 		return err
 	}
 	u.rows = append(u.rows, row)

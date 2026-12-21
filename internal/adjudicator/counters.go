@@ -188,27 +188,11 @@ func (a *Adjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limi
 	return a.counters.take(m, limit, floor, snapshot, read, a.locked(ctx))
 }
 
-// RaiseCounter raises the counter of the mark m to n when the counter gave
-// no number as high as n, so that it gives the numbers after n. A writer
-// that writes the number n itself raises the counter. The commit of the
-// writer writes the counter with m. When the Adjudicator does not hold the
-// counter, RaiseCounter reads it with read, and makes room as TakeNumber
-// does.
-func (a *Adjudicator) RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
-	return a.counters.raise(m, limit, n, read, a.locked(ctx))
-}
-
 // TakeNumber is Adjudicator.TakeNumber for a statement of the run alone r.
 // The run holds the token of serial, so an entry that makes room is
 // appended at once. It fails after the end of the run.
 func (r *Alone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
 	return r.a.counters.take(m, limit, floor, snapshot, read, r.held(ctx))
-}
-
-// RaiseCounter is Adjudicator.RaiseCounter for a statement of the run alone
-// r, as TakeNumber is.
-func (r *Alone) RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
-	return r.a.counters.raise(m, limit, n, read, r.held(ctx))
 }
 
 // rowIDCounterPrefix is the Protobuf field tag for RowIdCounter.highest_row_id,
@@ -330,11 +314,6 @@ func (cs *counters) deletedAfter(key []byte, snapshot logentry.LSN) logentry.LSN
 	return last
 }
 
-// raise is RaiseCounter on the counters cs, which make room with flush.
-func (cs *counters) raise(m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter, flush flusher) error {
-	return cs.use(m, limit, read, flush, func(c *counter) { c.taken = max(c.taken, min(n, c.limit)) })
-}
-
 // The commit of a request raises the counters of its CounterRaises, as SET
 // AUTO_INCREMENT asks: a request that aborts, a request that fails before
 // the Journal takes its entry, and a run that commits nothing, raise no
@@ -343,11 +322,14 @@ func (cs *counters) raise(m commitrequest.Mark, limit, n uint64, read commitrequ
 // prepareRaises checks the reads and changes no counter, and the marks of
 // the entry write the raised values. Only after the Journal took the entry
 // does appended raise the counters, and hold the counters that it read. It
-// holds them beyond maxHeldCounters, as the raises of one request are few,
-// and their entry writes their values, so the next counter that needs room
-// lets go of them. When the floor rose above the state of a read meanwhile,
-// or the Adjudicator let go of a counter that it held at the preload, the
-// request reads again, and decides again.
+// then lets go of clean counters that this entry did not raise, in key order,
+// until held fits within maxHeldCounters, raising the floor to the LSN of
+// each evicted counter's entry. If held still exceeds maxHeldCounters because
+// all other held counters are dirty, it then lets go of clean counters raised
+// by this entry in key order so held never exceeds maxHeldCounters. When the
+// floor rose above the state of a read meanwhile, or the Adjudicator let go
+// of a counter that it held at the preload, the request reads again, and
+// decides again.
 
 // checkRaises fails when a raise of raises cannot be made: it is not of a
 // counter of an AUTO_INCREMENT column, its floor is not from 1 up to its
@@ -598,7 +580,22 @@ func (cs *counters) room() bool {
 	if len(cs.held) < cs.max {
 		return true
 	}
+	cs.evictClean(nil, cs.max-1)
+	return len(cs.held) < cs.max
+}
+
+// evictClean drops clean counters (high() == written) not present in keep, in
+// sorted key order, raising floor/floorTicket as room requires, until
+// len(cs.held) <= target or no evictable clean counter remains. The caller
+// holds mu.
+func (cs *counters) evictClean(keep map[string]struct{}, target int) {
 	for _, k := range slices.Sorted(maps.Keys(cs.held)) {
+		if len(cs.held) <= target {
+			return
+		}
+		if _, skip := keep[k]; skip {
+			continue
+		}
 		h := cs.held[k]
 		if h.high() == h.written {
 			delete(cs.held, k)
@@ -607,12 +604,17 @@ func (cs *counters) room() bool {
 			}
 		}
 	}
-	return len(cs.held) < cs.max
 }
 
 // unwritten returns the marks of up to flush counters whose numbers no entry
 // wrote, ordered by (at, key) ascending. The caller holds mu.
 func (cs *counters) unwritten() []commitrequest.Mark {
+	return cs.unwrittenExcept(nil)
+}
+
+// unwrittenExcept returns the marks of up to flush dirty counters not in skip,
+// ordered by (at, key) ascending. The caller holds mu.
+func (cs *counters) unwrittenExcept(skip map[string]struct{}) []commitrequest.Mark {
 	type dirty struct {
 		key  string
 		at   logentry.LSN
@@ -620,6 +622,9 @@ func (cs *counters) unwritten() []commitrequest.Mark {
 	}
 	var candidates []dirty
 	for _, k := range slices.Sorted(maps.Keys(cs.held)) {
+		if _, excluded := skip[k]; excluded {
+			continue
+		}
 		c := cs.held[k]
 		if c.high() != c.written {
 			candidates = append(candidates, dirty{key: k, at: c.at, mark: c.mark})
@@ -781,17 +786,25 @@ func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logen
 // each counter of filled with its value, and had the mutations mutations.
 // It raises each counter that the entry raises, and holds it.
 // Then the Adjudicator lets go of each counter whose key a mutation
-// deletes, and raises the floor to the entry when a mutation deletes keys.
+// deletes, raises the floor to the entry when a mutation deletes keys, and
+// evicts clean counters not raised by this entry first, and then clean
+// counters raised by this entry if held still exceeds max, so held never
+// grows past max.
 func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations []logentry.Mutation) {
 	lsn := ticket.LSN()
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	var raised map[string]struct{}
 	for _, f := range filled {
 		c := f.c
 		if f.raise != nil {
 			// The Adjudicator can let go of the counter, and read it again,
 			// after the fill: the entry is the last one that wrote it.
 			k := string(f.mark.Key)
+			if raised == nil {
+				raised = map[string]struct{}{}
+			}
+			raised[k] = struct{}{}
 			var ok bool
 			if c, ok = cs.held[k]; !ok {
 				c = &counter{mark: f.mark, taken: f.value, limit: f.raise.limit}
@@ -816,6 +829,12 @@ func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations 
 	}
 	if all := append(ranges, keys...); len(all) > 0 {
 		cs.keepDeletes(entryDeletes{lsn: lsn, keys: newRangeSet(all)})
+	}
+	if len(cs.held) > cs.max {
+		cs.evictClean(raised, cs.max)
+	}
+	if len(cs.held) > cs.max {
+		cs.evictClean(nil, cs.max)
 	}
 }
 

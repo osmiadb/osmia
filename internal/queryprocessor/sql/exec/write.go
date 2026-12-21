@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -52,12 +53,14 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		return r.upsert(p, env)
 	}
 	var checks access.Checks
+	var pending pendingRaises
 	var written []access.Row
 	of := rowsOf(p)
 	ret := r.returnedIndices(p)
 	n := 0
 	write := func(i int, values []types.Value) error {
-		next, err := r.insertRow(p, values, env)
+		var rowRaises pendingRaises
+		next, err := r.insertRow(p, values, env, &rowRaises)
 		if err != nil {
 			return err
 		}
@@ -69,6 +72,13 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		}
 		if err != nil {
 			return err
+		}
+		if p.OnRowErrorSkip {
+			if err := rowRaises.apply(r.tx); err != nil {
+				return err
+			}
+		} else {
+			pending.merge(rowRaises)
 		}
 		r.forget()
 		if p.Items != nil {
@@ -88,6 +98,9 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		// Under ON ROW ERROR SKIP, ApplyRow checks each row immediately so
 		// checks remains empty and Finish is a no-op.
 		err = checks.Finish(r.tx, r.acct)
+	}
+	if err == nil && !p.OnRowErrorSkip {
+		err = pending.apply(r.tx)
 	}
 	if err != nil {
 		if p.ErrorRowIndexed {
@@ -180,13 +193,17 @@ func atRow(err error) error {
 // fills the tenant column. A column that the INSERT does not write gets its
 // DEFAULT, evaluated for the row, or else NULL. An AUTO_INCREMENT column
 // that the INSERT does not write gets the next number of its counter, and
-// one that it writes raises its counter to the value. Each generated column
-// then gets the value of its expression for the row. It fails with
-// CHECK_VIOLATION when the row breaks a CHECK constraint of the table.
-func (r *writeRun) insertRow(p *plan.Insert, values []types.Value, env *bind.Env) (access.Row, error) {
+// one that it writes records its raise in raises so the caller applies
+// RaiseOnCommit only after row checks succeed. Each generated column then
+// gets the value of its expression for the row. It fails with CHECK_VIOLATION
+// when the row breaks a CHECK constraint of the table.
+func (r *writeRun) insertRow(p *plan.Insert, values []types.Value, env *bind.Env, raises *pendingRaises) (access.Row, error) {
 	t := r.table(p.Table.TableRef)
-	row, err := r.filledRow(p, values, env)
+	row, err := r.fillDefaults(p, values, env)
 	if err != nil {
+		return access.Row{}, err
+	}
+	if err := r.number(t, p.AutoIncrement, row, raises); err != nil {
 		return access.Row{}, err
 	}
 	next, err := encodeRow(t, row, p.Generated, env)
@@ -196,13 +213,11 @@ func (r *writeRun) insertRow(p *plan.Insert, values []types.Value, env *bind.Env
 	return next, checkRow(p.Table, next.Values, env)
 }
 
-// filledRow returns the values of the row that an INSERT writes for the
-// values of its targets, values, before its generated columns: with the
-// tenant ID of the transaction when the INSERT fills the tenant column, the
-// DEFAULT of each column that the INSERT does not write, evaluated for the
-// row, and the next number of each AUTO_INCREMENT column that it does not
-// write.
-func (r *writeRun) filledRow(p *plan.Insert, values []types.Value, env *bind.Env) ([]types.Value, error) {
+// fillDefaults returns the values of the row that an INSERT writes for the
+// values of its targets, values, before AUTO_INCREMENT numbering and generated
+// columns: with the tenant ID of the transaction when the INSERT fills the
+// tenant column and the DEFAULT of each omitted column evaluated once.
+func (r *writeRun) fillDefaults(p *plan.Insert, values []types.Value, env *bind.Env) ([]types.Value, error) {
 	t := r.table(p.Table.TableRef)
 	row := make([]types.Value, len(t.Def.Columns))
 	for j, v := range values {
@@ -218,20 +233,75 @@ func (r *writeRun) filledRow(p *plan.Insert, values []types.Value, env *bind.Env
 		}
 		row[d.Pos] = v
 	}
-	if err := r.number(t, p.AutoIncrement, row); err != nil {
-		return nil, err
-	}
 	return row, nil
+}
+
+// pendingRaise is a deferred RaiseOnCommit call for one counter.
+type pendingRaise struct {
+	mark  commitrequest.Mark
+	limit uint64
+	floor uint64
+}
+
+// pendingRaises collects the highest explicit AUTO_INCREMENT value per counter
+// key so RaiseOnCommit runs only after row checks and deferred link checks
+// succeed. Items stay in first-touch order for deterministic application.
+type pendingRaises struct {
+	byKey map[string]int
+	items []pendingRaise
+}
+
+func (p *pendingRaises) add(m commitrequest.Mark, limit, floor uint64) {
+	if p == nil {
+		return
+	}
+	if p.byKey == nil {
+		p.byKey = map[string]int{}
+	}
+	k := string(m.Key)
+	if idx, ok := p.byKey[k]; ok {
+		p.items[idx].floor = max(p.items[idx].floor, floor)
+		p.items[idx].limit = limit
+		return
+	}
+	p.byKey[k] = len(p.items)
+	p.items = append(p.items, pendingRaise{mark: m, limit: limit, floor: floor})
+}
+
+func (p *pendingRaises) merge(other pendingRaises) {
+	for _, it := range other.items {
+		p.add(it.mark, it.limit, it.floor)
+	}
+}
+
+func (p *pendingRaises) floorOf(key []byte) uint64 {
+	if p == nil {
+		return 0
+	}
+	if idx, ok := p.byKey[string(key)]; ok {
+		return p.items[idx].floor
+	}
+	return 0
+}
+
+func (p *pendingRaises) apply(tx TableDMLContext) error {
+	for _, it := range p.items {
+		if err := tx.RaiseOnCommit(it.mark, it.limit, it.floor); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // number gives each AUTO_INCREMENT column of auto in the row row of the
 // table t its value: the next number of its counter, for a column that the
-// statement does not write. A value that the statement writes raises the
-// counter to it. The counter of a table with a tenant column is the counter
-// of the tenant of the row, so the row has its tenant column already. The
-// number is not a read of the transaction. It fails with VALUE_OUT_OF_RANGE
-// when the counter gave the largest value of the type of the column.
-func (r *writeRun) number(t access.Table, auto []bind.AutoColumn, row []types.Value) error {
+// statement does not write. A value that the statement writes records its
+// raise in raises so RaiseOnCommit runs after the row is accepted. The counter
+// of a table with a tenant column is the counter of the tenant of the row, so
+// the row has its tenant column already. The number is not a read of the
+// transaction. It fails with VALUE_OUT_OF_RANGE when the counter gave the
+// largest value of the type of the column.
+func (r *writeRun) number(t access.Table, auto []bind.AutoColumn, row []types.Value, raises *pendingRaises) error {
 	for _, a := range auto {
 		col := t.Def.Columns[a.Pos]
 		raise, ok := access.Raises(col, row[a.Pos])
@@ -244,9 +314,7 @@ func (r *writeRun) number(t access.Table, auto []bind.AutoColumn, row []types.Va
 		}
 		limit := access.CounterLimit(col)
 		if a.Written {
-			if err := r.tx.RaiseCounter(m, limit, raise); err != nil {
-				return err
-			}
+			raises.add(m, limit, raise)
 			continue
 		}
 		n, err := r.tx.TakeNumber(m, limit)
@@ -304,6 +372,7 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 	}
 	auto := usedAutoColumns(p.AutoIncrement, p.Targets, set)
 	var changes []access.Change
+	var pending pendingRaises
 	var returned []access.Row
 	var matched uint64
 	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
@@ -329,12 +398,14 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 			returned = append(returned, old)
 			return nil
 		}
-		if err := r.number(t, auto, next.Values); err != nil {
+		var rowRaises pendingRaises
+		if err := r.number(t, auto, next.Values, &rowRaises); err != nil {
 			return err
 		}
 		if err := r.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
 			return err
 		}
+		pending.merge(rowRaises)
 		changes = append(changes, access.Change{Old: &old, New: &next, N: len(changes)})
 		if p.Items != nil {
 			returned = append(returned, next)
@@ -346,6 +417,9 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 	}
 	if len(changes) > 0 {
 		if err := access.Apply(r.tx, r.acct, &t, "the rows that the statement changes", changes...); err != nil {
+			return Result{}, err
+		}
+		if err := pending.apply(r.tx); err != nil {
 			return Result{}, err
 		}
 		r.forget()

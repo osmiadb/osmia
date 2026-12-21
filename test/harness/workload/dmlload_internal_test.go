@@ -1,8 +1,6 @@
 package workload
 
 import (
-	"bytes"
-	"encoding/json/jsontext"
 	"fmt"
 	"reflect"
 	"slices"
@@ -173,15 +171,7 @@ func equalValue(a, b reflect.Value) bool {
 		}
 		return true
 	case reflect.Struct:
-		isHistVal := a.Type() == reflect.TypeFor[history.Value]()
-		typ := a.Type()
 		for i := range a.NumField() {
-			if isHistVal && typ.Field(i).Name == "JSON" && !a.Field(i).IsNil() && !b.Field(i).IsNil() {
-				if !jsonEqual(a.Field(i).Elem().String(), b.Field(i).Elem().String()) {
-					return false
-				}
-				continue
-			}
 			if !equalValue(a.Field(i), b.Field(i)) {
 				return false
 			}
@@ -217,19 +207,4 @@ func equalValue(a, b reflect.Value) bool {
 		return a.Equal(b)
 	}
 	return false
-}
-
-func jsonEqual(a, b string) bool {
-	if a == b {
-		return true
-	}
-	va := jsontext.Value(a)
-	vb := jsontext.Value(b)
-	if err := va.Canonicalize(jsontext.CanonicalizeRawInts(false), jsontext.CanonicalizeRawFloats(false)); err != nil {
-		return false
-	}
-	if err := vb.Canonicalize(jsontext.CanonicalizeRawInts(false), jsontext.CanonicalizeRawFloats(false)); err != nil {
-		return false
-	}
-	return bytes.Equal(va, vb)
 }

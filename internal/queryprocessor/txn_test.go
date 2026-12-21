@@ -258,6 +258,14 @@ func (a *testAdjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, 
 	return a.Adjudicator.TakeNumber(ctx, m, limit, floor, snapshot, read)
 }
 
+func (a *testAdjudicator) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error) {
+	if f := a.beforeTake; f != nil {
+		a.beforeTake = nil
+		f()
+	}
+	return a.Adjudicator.TakeNumbersIfMatch(ctx, takes, snapshot, read)
+}
+
 func (a *testAdjudicator) Alone(ctx context.Context) (Alone, error) {
 	r, err := a.Adjudicator.Alone(ctx)
 	if err != nil {
@@ -278,6 +286,11 @@ type testAlone struct {
 func (r *testAlone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
 	r.a.aloneNumbers.Add(1)
 	return r.Alone.TakeNumber(ctx, m, limit, floor, snapshot, read)
+}
+
+func (r *testAlone) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error) {
+	r.a.aloneNumbers.Add(int64(len(takes)))
+	return r.Alone.TakeNumbersIfMatch(ctx, takes, snapshot, read)
 }
 
 func (r *testAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {

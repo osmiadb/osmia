@@ -42,6 +42,9 @@ type Leader interface {
 	// after snapshot deleted the counter, and when ctx ends before it reads
 	// a counter that the leader does not hold.
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN) (uint64, error)
+	// TakeNumbersIfMatch atomically checks and commits every slot of takes,
+	// mutating no counter if any slot overflows its limit or mismatches Want.
+	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN) (commitrequest.CounterTakeResult, error)
 }
 
 // counterUse is a counter that the statements of a transaction took numbers
@@ -87,13 +90,17 @@ func (t *Tx) TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error) {
 	}
 	n, err := t.alloc.lead.TakeNumber(t.acct.Request().Context(), m, limit, u.floor, t.snaps.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
-		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the counter of an AUTO_INCREMENT column, whose numbers the rows of its snapshot can still have; run the transaction again from its begin"), err)
+		return 0, counterDeletedErr(err)
 	}
 	if err != nil {
 		return 0, err
 	}
 	u.taken = max(u.taken, n)
 	return n, nil
+}
+
+func counterDeletedErr(err error) error {
+	return errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the counter of an AUTO_INCREMENT column, whose numbers the rows of its snapshot can still have; run the transaction again from its begin"), err)
 }
 
 // RaiseOnCommit raises the counter of the mark m, whose highest number is

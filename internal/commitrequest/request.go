@@ -856,6 +856,29 @@ type CounterRaise struct {
 	Limit, Floor uint64
 }
 
+// CounterTake is one slot of an atomic compare-and-take batch across counters:
+// Mark writes the counter with the value Counter, Limit is its highest number,
+// Floor is the floor the transaction would apply before taking, and Want is the
+// provisional number the caller expects the take to yield.
+type CounterTake struct {
+	Mark               Mark
+	Limit, Floor, Want uint64
+}
+
+// CounterTakeResult is the outcome of TakeNumbersIfMatch.
+// When Matched is true, every slot matched its Want and every counter in the
+// batch was committed atomically.
+// When FullIndex holds a value, the slot at that index would exceed its Limit
+// and no counter was mutated.
+// When Matched is false and FullIndex is empty, at least one slot did not
+// match its Want, no counter was mutated, and Observed holds the current
+// taken value of each slot's counter before the simulated batch.
+type CounterTakeResult struct {
+	Matched   bool
+	FullIndex opt.Val[int]
+	Observed  []uint64
+}
+
 // Save is a number that the counter of a mark must hold in a committed entry
 // before the caller shows the number: the mark of the counter, of the value
 // Counter, and the number.

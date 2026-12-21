@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
@@ -353,6 +354,42 @@ func (l *uncommittedLeader) TakeNumber(_ context.Context, m commitrequest.Mark, 
 	}
 	l.numbers[string(m.Key)] = n + 1
 	return n + 1, nil
+}
+
+func (l *uncommittedLeader) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeResult, error) {
+	base := make(map[string]uint64, len(takes))
+	sim := make(map[string]uint64, len(takes))
+	for _, tk := range takes {
+		k := string(tk.Mark.Key)
+		if _, ok := base[k]; ok {
+			continue
+		}
+		n, err := l.number(tk.Mark.Key)
+		if err != nil {
+			return commitrequest.CounterTakeResult{}, err
+		}
+		base[k], sim[k] = n, n
+	}
+	for i, tk := range takes {
+		k := string(tk.Mark.Key)
+		from := max(sim[k], tk.Floor)
+		if from >= tk.Limit {
+			return commitrequest.CounterTakeResult{FullIndex: opt.Some(i)}, nil
+		}
+		next := from + 1
+		if next != tk.Want {
+			obs := make([]uint64, len(takes))
+			for j, ot := range takes {
+				obs[j] = base[string(ot.Mark.Key)]
+			}
+			return commitrequest.CounterTakeResult{Matched: false, Observed: obs}, nil
+		}
+		sim[k] = next
+	}
+	for k, n := range sim {
+		l.numbers[k] = max(l.numbers[k], n)
+	}
+	return commitrequest.CounterTakeResult{Matched: true}, nil
 }
 
 // number returns the highest number that the counter at key gave: the

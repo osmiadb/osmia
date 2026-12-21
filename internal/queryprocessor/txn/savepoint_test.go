@@ -697,6 +697,20 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		}
 
 		preOutbox := maps.Clone(tx.events.outbox)
+		preSources := slices.Clone(tx.occ.reads.sources)
+		preSourceStep := tx.occ.reads.sourceStep
+		preSpans := maps.Clone(tx.occ.reads.spans)
+		preSpansStep := tx.occ.reads.step
+		preReverse := maps.Clone(tx.occ.reads.reverse)
+		preReverseStep := tx.occ.reads.reverseStep
+		preDLQTrunc := maps.Clone(tx.events.dlq.truncated)
+		preDLQPurged := maps.Clone(tx.events.dlq.purged)
+
+		// Move to a later statement so stepX triggers savedSources, savedSpans,
+		// and savedReverse resets inside the savepoint.
+		if _, err := tx.BeginStatement(1); err != nil {
+			t.Fatal(err)
+		}
 
 		stepX := func() {
 			if err := tx.Put([]byte("k1"), []byte("v1-updated")); err != nil {
@@ -824,6 +838,21 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			if !maps.Equal(tx.events.outbox, preOutbox) {
 				t.Fatalf("outbox after Rollback = %v, want %v", tx.events.outbox, preOutbox)
 			}
+			if tx.occ.reads.sourceStep != preSourceStep || !slices.Equal(tx.occ.reads.sources, preSources) {
+				t.Fatalf("sources after Rollback = (step=%d %+v), want (step=%d %+v)", tx.occ.reads.sourceStep, tx.occ.reads.sources, preSourceStep, preSources)
+			}
+			if tx.occ.reads.step != preSpansStep || !maps.Equal(tx.occ.reads.spans, preSpans) {
+				t.Fatalf("spans after Rollback = (step=%d %+v), want (step=%d %+v)", tx.occ.reads.step, tx.occ.reads.spans, preSpansStep, preSpans)
+			}
+			if tx.occ.reads.reverseStep != preReverseStep || !maps.Equal(tx.occ.reads.reverse, preReverse) {
+				t.Fatalf("reverse after Rollback = (step=%d %+v), want (step=%d %+v)", tx.occ.reads.reverseStep, tx.occ.reads.reverse, preReverseStep, preReverse)
+			}
+			if !maps.Equal(tx.events.dlq.truncated, preDLQTrunc) {
+				t.Fatalf("dlq.truncated after Rollback = %+v, want %+v", tx.events.dlq.truncated, preDLQTrunc)
+			}
+			if !maps.Equal(tx.events.dlq.purged, preDLQPurged) {
+				t.Fatalf("dlq.purged after Rollback = %+v, want %+v", tx.events.dlq.purged, preDLQPurged)
+			}
 			if err := tx.events.finish(commitrequest.Finalized{}); err != nil {
 				t.Fatal(err)
 			}
@@ -907,6 +936,12 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 	}
 	if !maps.Equal(txA.events.dlq.events, txB.events.dlq.events) {
 		t.Fatalf("dlq events mismatch: A=%+v B=%+v", txA.events.dlq.events, txB.events.dlq.events)
+	}
+	if !maps.Equal(txA.events.dlq.truncated, txB.events.dlq.truncated) {
+		t.Fatalf("dlq truncated mismatch: A=%+v B=%+v", txA.events.dlq.truncated, txB.events.dlq.truncated)
+	}
+	if !maps.Equal(txA.events.dlq.purged, txB.events.dlq.purged) {
+		t.Fatalf("dlq purged mismatch: A=%+v B=%+v", txA.events.dlq.purged, txB.events.dlq.purged)
 	}
 	if !reflect.DeepEqual(txA.writes.keys(everyKey), txB.writes.keys(everyKey)) {
 		t.Fatalf("write keys mismatch: A=%q B=%q", txA.writes.keys(everyKey), txB.writes.keys(everyKey))

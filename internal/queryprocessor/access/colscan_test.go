@@ -402,6 +402,36 @@ func (l *colLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit, _
 	return l.counters[string(m.Key)], nil
 }
 
+func (l *colLeader) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeResult, error) {
+	sim := make(map[string]uint64, len(takes))
+	for _, tk := range takes {
+		k := string(tk.Mark.Key)
+		if _, ok := sim[k]; !ok {
+			sim[k] = l.counters[k]
+		}
+	}
+	for i, tk := range takes {
+		k := string(tk.Mark.Key)
+		from := max(sim[k], tk.Floor)
+		if from >= tk.Limit {
+			return commitrequest.CounterTakeResult{FullIndex: opt.Some(i)}, nil
+		}
+		next := from + 1
+		if next != tk.Want {
+			obs := make([]uint64, len(takes))
+			for j, ot := range takes {
+				obs[j] = l.counters[string(ot.Mark.Key)]
+			}
+			return commitrequest.CounterTakeResult{Matched: false, Observed: obs}, nil
+		}
+		sim[k] = next
+	}
+	for k, n := range sim {
+		l.counters[k] = max(l.counters[k], n)
+	}
+	return commitrequest.CounterTakeResult{Matched: true}, nil
+}
+
 // scanned is a row that a scan gave, as text, and its size.
 type scanned struct {
 	row  string

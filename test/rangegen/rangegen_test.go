@@ -618,6 +618,23 @@ func (l *directLeader) TakeNumber(_ context.Context, _ commitrequest.Mark, _, _ 
 	l.nextRowID++
 	return l.nextRowID, nil
 }
+func (l *directLeader) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeResult, error) {
+	cur := l.nextRowID
+	for _, tk := range takes {
+		from := max(cur, tk.Floor)
+		next := from + 1
+		if next != tk.Want {
+			obs := make([]uint64, len(takes))
+			for j := range obs {
+				obs[j] = l.nextRowID
+			}
+			return commitrequest.CounterTakeResult{Matched: false, Observed: obs}, nil
+		}
+		cur = next
+	}
+	l.nextRowID = cur
+	return commitrequest.CounterTakeResult{Matched: true}, nil
+}
 
 type directExecLeader struct{}
 

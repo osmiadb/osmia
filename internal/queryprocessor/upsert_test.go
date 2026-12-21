@@ -492,18 +492,20 @@ func (s *spyIDsLeader) NewV4() uuid.UUID {
 
 type hookTakeAdjudicator struct {
 	Adjudicator
-	calls int
-	hook  func(call int, ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter)
+	batchCalls int
+	hookBatch  func(call int, ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter)
 }
 
-func (h *hookTakeAdjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
-	if kind, ok := keys.KindOf(m.Key); ok && kind == keys.AutoIncrement {
-		h.calls++
-		if h.hook != nil {
-			h.hook(h.calls, ctx, m, limit, floor, snapshot, read)
+func (h *hookTakeAdjudicator) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error) {
+	if len(takes) > 0 {
+		if kind, ok := keys.KindOf(takes[0].Mark.Key); ok && kind == keys.AutoIncrement {
+			h.batchCalls++
+			if h.hookBatch != nil {
+				h.hookBatch(h.batchCalls, ctx, takes, snapshot, read)
+			}
 		}
 	}
-	return h.Adjudicator.TakeNumber(ctx, m, limit, floor, snapshot, read)
+	return h.Adjudicator.TakeNumbersIfMatch(ctx, takes, snapshot, read)
 }
 
 func execInTxWithLeader(t *testing.T, l *Processor, lead exec.Leader, tx *txn.Tx, seq int, sql string, params ParamMap) (exec.Result, error) {
@@ -686,15 +688,14 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 		bumped := false
 		l.adj = &hookTakeAdjudicator{
 			Adjudicator: origAdj,
-			hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
-				// Call 1 is Row 0's pre-taint TakeNumber; Call 2 is finalizeTainted's TakeNumber for Row 1.
-				if call == 2 && !bumped {
-					if floor != 3 {
-						t.Errorf("finalizeTainted Call 2 floor = %d, want 3", floor)
+			hookBatch: func(call int, ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) {
+				if call == 1 && !bumped {
+					if takes[0].Floor != 3 {
+						t.Errorf("ConfirmNumbers call 1 slot 0 floor = %d, want 3", takes[0].Floor)
 					}
 					bumped = true
 					for range 7 {
-						if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+						if _, err := origAdj.TakeNumber(ctx, takes[0].Mark, takes[0].Limit, 0, snapshot, read(takes[0].Mark.Key)); err != nil {
 							t.Errorf("concurrent TakeNumber: %v", err)
 						}
 					}
@@ -779,14 +780,14 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 		bumped := false
 		l.adj = &hookTakeAdjudicator{
 			Adjudicator: origAdj,
-			hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
-				if call == 2 && !bumped {
-					if floor != 3 {
-						t.Errorf("finalizeTainted Call 2 floor = %d, want 3", floor)
+			hookBatch: func(call int, ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) {
+				if call == 1 && !bumped {
+					if takes[0].Floor != 3 {
+						t.Errorf("ConfirmNumbers call 1 slot 0 floor = %d, want 3", takes[0].Floor)
 					}
 					bumped = true
 					for range 5 {
-						if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+						if _, err := origAdj.TakeNumber(ctx, takes[0].Mark, takes[0].Limit, 0, snapshot, read(takes[0].Mark.Key)); err != nil {
 							t.Errorf("concurrent TakeNumber: %v", err)
 						}
 					}
@@ -813,8 +814,8 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 			name      string
 			bumpCalls map[int]int
 		}{
-			{name: "1-bump", bumpCalls: map[int]int{2: 5}},
-			{name: "2-bump", bumpCalls: map[int]int{2: 5, 4: 5}},
+			{name: "1-bump", bumpCalls: map[int]int{1: 5}},
+			{name: "2-bump", bumpCalls: map[int]int{1: 5, 2: 5}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				l := newEnv(t, true).start(t, &fixedClock{t0})
@@ -825,14 +826,14 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 				fired := map[int]bool{}
 				l.adj = &hookTakeAdjudicator{
 					Adjudicator: origAdj,
-					hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, _ uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
+					hookBatch: func(call int, ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) {
 						bumps, ok := tc.bumpCalls[call]
 						if !ok || fired[call] {
 							return
 						}
 						fired[call] = true
 						for range bumps {
-							if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+							if _, err := origAdj.TakeNumber(ctx, takes[0].Mark, takes[0].Limit, 0, snapshot, read(takes[0].Mark.Key)); err != nil {
 								t.Errorf("concurrent TakeNumber at call %d: %v", call, err)
 							}
 						}
@@ -872,11 +873,11 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 			bumped := false
 			l.adj = &hookTakeAdjudicator{
 				Adjudicator: origAdj,
-				hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, _ uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
-					if call == 2 && !bumped {
+				hookBatch: func(call int, ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) {
+					if call == 1 && !bumped {
 						bumped = true
 						for range 5 {
-							if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+							if _, err := origAdj.TakeNumber(ctx, takes[0].Mark, takes[0].Limit, 0, snapshot, read(takes[0].Mark.Key)); err != nil {
 								t.Errorf("concurrent TakeNumber: %v", err)
 							}
 						}
@@ -886,7 +887,7 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 			defer func() { l.adj = origAdj }()
 
 			// Attempt 0 assigns u1=3 (real), u2 prov=4 (raises stmtFloor to 104, v=1), i1 prov=105.
-			// finalizeTainted mismatches on u2 (gets 9 != 4) and breaks before i1's stale floor 104.
+			// ConfirmNumbers mismatches on u2 (live counter moved) and mutates nothing.
 			// Attempt 1 runs u2 with excluded.seq=9 -> v=-1 -> CHECK_VIOLATION.
 			_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
 				step("INSERT INTO seqs (k, v) VALUES ('u1', 1), ('u2', 1), ('i1', 1) ON CONFLICT (k) DO UPDATE SET seq = CASE WHEN seqs.k = 'u1' THEN 3 ELSE 104 END, v = CASE WHEN seqs.k = 'u2' AND excluded.seq > 4 THEN -1 ELSE 1 END"),
@@ -898,6 +899,59 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 			probe := batch(t, l, step("INSERT INTO seqs (k, v) VALUES ('probe', 1) RETURNING seq"))
 			if got := probe[0].Rows[0][0].AsInt64(); got >= 100 {
 				t.Fatalf("live counter poisoned by skipped tainted floor: probe got %d, want < 100", got)
+			}
+		})
+
+		t.Run("two-counter partial match mismatch never poisons first counter", func(t *testing.T) {
+			l := newEnv(t, true).start(t, &fixedClock{t0})
+			batch(t, l,
+				step("CREATE TABLE seqs (k STRING, seq1 INT64 AUTO_INCREMENT, seq2 INT64 AUTO_INCREMENT, v INT64, PRIMARY KEY (k), CONSTRAINT v_ok CHECK (v >= 0))"),
+			)
+			batch(t, l,
+				step("INSERT INTO seqs (k, seq1, seq2, v) VALUES ('u1', 1, 1, 1), ('u0', 1, 1, 1), ('u2', 2, 2, 1)"),
+			)
+
+			origAdj := l.adj
+			bumped := false
+			l.adj = &hookTakeAdjudicator{
+				Adjudicator: origAdj,
+				hookBatch: func(call int, ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) {
+					if call == 1 && !bumped {
+						seq1Key := string(takes[0].Mark.Key)
+						var other opt.Val[commitrequest.CounterTake]
+						for _, tk := range takes[1:] {
+							if string(tk.Mark.Key) != seq1Key {
+								other = opt.Some(tk)
+								break
+							}
+						}
+						target, ok := other.Get()
+						if !ok {
+							t.Errorf("expected two distinct counters in ConfirmNumbers batch, got %d slots on one counter", len(takes))
+							return
+						}
+						bumped = true
+						// Bump seq2 so seq1 slots (floor=104, want=105/106) match while seq2 mismatches.
+						for range 5 {
+							if _, err := origAdj.TakeNumber(ctx, target.Mark, target.Limit, 0, snapshot, read(target.Mark.Key)); err != nil {
+								t.Errorf("concurrent TakeNumber on seq2: %v", err)
+							}
+						}
+					}
+				},
+			}
+			defer func() { l.adj = origAdj }()
+
+			_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
+				step("INSERT INTO seqs (k, v) VALUES ('u1', 1), ('u0', 1), ('u2', 1), ('i1', 1) ON CONFLICT (k) DO UPDATE SET seq1 = CASE WHEN seqs.k = 'u1' THEN 104 ELSE seqs.seq1 END, seq2 = CASE WHEN seqs.k = 'u0' THEN 4 ELSE seqs.seq2 END, v = CASE WHEN seqs.k = 'u2' AND excluded.seq2 > 5 THEN -1 ELSE 1 END"),
+			}, nil, nil)
+			wantReason(t, "two-counter failed replay after mismatch", err, reasons.CheckViolation)
+			if !bumped {
+				t.Fatal("expected concurrent bump hook on seq2 to fire")
+			}
+			probe := batch(t, l, step("INSERT INTO seqs (k, v) VALUES ('probe', 1) RETURNING seq1"))
+			if got := probe[0].Rows[0][0].AsInt64(); got >= 100 {
+				t.Fatalf("seq1 live counter poisoned by partial match before seq2 mismatch: probe got %d, want < 100", got)
 			}
 		})
 
@@ -932,11 +986,11 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 					bumped := false
 					l.adj = &hookTakeAdjudicator{
 						Adjudicator: origAdj,
-						hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, _ uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
-							if call == 2 && !bumped {
+						hookBatch: func(call int, ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) {
+							if call == 1 && !bumped {
 								bumped = true
 								for range 5 {
-									if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+									if _, err := origAdj.TakeNumber(ctx, takes[0].Mark, takes[0].Limit, 0, snapshot, read(takes[0].Mark.Key)); err != nil {
 										t.Errorf("concurrent TakeNumber: %v", err)
 									}
 								}

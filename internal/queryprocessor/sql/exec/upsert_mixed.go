@@ -56,9 +56,11 @@ type taintedSlot struct {
 // attempts; any slot under an active DO UPDATE floor, invalidated by an
 // earlier higher number, or preceded by a provisional slot on the same counter
 // receives a provisional value locally without touching Leader until
-// checks.Finish succeeds. On the first mismatch in finalizeTainted it records
-// that real number, breaks immediately so later tainted floors never touch
-// Leader, rolls back the savepoint, and retries from preRows.
+// checks.Finish succeeds. After checks.Finish succeeds, finalizeTainted calls
+// Savepoint.ConfirmNumbers to validate and allocate all tainted slots
+// atomically; on mismatch no live counter is mutated, observedBase records the
+// observed counter bases, the savepoint rolls back, and the next attempt
+// replays from preRows.
 type mixedUpsert struct {
 	r            *writeRun
 	p            *plan.Insert
@@ -67,6 +69,7 @@ type mixedUpsert struct {
 	of           dberr.ConstMsg
 	preRows      [][]types.Value
 	fixed        map[autoSlot]uint64
+	observedBase map[string]uint64
 	tainted      []taintedSlot
 	lastAssigned map[string]uint64
 	hasProv      map[string]bool
@@ -82,6 +85,7 @@ func newMixedUpsert(r *writeRun, p *plan.Insert, t access.Table, env *bind.Env) 
 		env:          env,
 		of:           rowsOf(p),
 		fixed:        map[autoSlot]uint64{},
+		observedBase: map[string]uint64{},
 		lastAssigned: map[string]uint64{},
 		hasProv:      map[string]bool{},
 	}
@@ -175,7 +179,7 @@ func (m *mixedUpsert) runAttempt(attempt int, preScope *account.Statement) (Resu
 		}
 	}
 
-	mismatch, err := m.finalizeTainted()
+	mismatch, err := m.finalizeTainted(sp)
 	if err != nil {
 		sp.Rollback()
 		m.r.forget()
@@ -241,7 +245,7 @@ func (m *mixedUpsert) numberRow(sp *txn.Savepoint, rowIdx int, row []types.Value
 			m.lastAssigned[key] = n
 			row[a.Pos] = access.Number(col, n)
 		default:
-			base := max(minPrev, sp.CounterBase(mk))
+			base := max(minPrev, sp.CounterBase(mk), m.observedBase[key])
 			if base >= limit {
 				return access.CounterFull(m.t, col)
 			}
@@ -261,28 +265,38 @@ func (m *mixedUpsert) numberRow(sp *txn.Savepoint, rowIdx int, row []types.Value
 	return nil
 }
 
-func (m *mixedUpsert) finalizeTainted() (bool, error) {
-	for i := range m.tainted {
-		ts := &m.tainted[i]
-		if ts.floor > 0 {
-			if err := m.r.tx.RaiseOnCommit(ts.mark, ts.limit, ts.floor); err != nil {
-				return false, m.rowErr(ts.slot.row, err)
+func (m *mixedUpsert) finalizeTainted(sp *txn.Savepoint) (bool, error) {
+	if len(m.tainted) == 0 {
+		return false, nil
+	}
+	takes := make([]commitrequest.CounterTake, len(m.tainted))
+	for i, ts := range m.tainted {
+		takes[i] = commitrequest.CounterTake{
+			Mark:  ts.mark,
+			Limit: ts.limit,
+			Floor: ts.floor,
+			Want:  ts.prov,
+		}
+	}
+	res, err := sp.ConfirmNumbers(takes)
+	if err != nil {
+		return false, m.stmtErr(err)
+	}
+	if fullIdx, full := res.FullIndex.Get(); full {
+		ts := m.tainted[fullIdx]
+		return false, m.rowErr(ts.slot.row, access.CounterFull(m.t, m.t.Def.Columns[ts.slot.colPos]))
+	}
+	if !res.Matched {
+		for i, ts := range m.tainted {
+			if i < len(res.Observed) {
+				k := string(ts.mark.Key)
+				m.observedBase[k] = max(m.observedBase[k], res.Observed[i])
 			}
 		}
-		n, err := m.r.tx.TakeNumber(ts.mark, ts.limit)
-		if err != nil {
-			return false, m.rowErr(ts.slot.row, err)
-		}
-		if n == 0 {
-			return false, m.rowErr(ts.slot.row, access.CounterFull(m.t, m.t.Def.Columns[ts.slot.colPos]))
-		}
-		m.fixed[ts.slot] = n
-		if n != ts.prov {
-			// A mismatch means Leader already passed ts.floor, so ts.floor did
-			// not raise the live counter. Stop immediately so no later tainted
-			// slot's provisional floor touches Leader before retry.
-			return true, nil
-		}
+		return true, nil
+	}
+	for _, ts := range m.tainted {
+		m.fixed[ts.slot] = ts.prov
 	}
 	return false, nil
 }

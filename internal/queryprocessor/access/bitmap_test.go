@@ -1732,6 +1732,36 @@ func (l *accessTestLeader) TakeNumber(_ context.Context, m commitrequest.Mark, l
 	return cur, nil
 }
 
+func (l *accessTestLeader) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeResult, error) {
+	sim := make(map[string]uint64, len(takes))
+	for _, tk := range takes {
+		k := string(tk.Mark.Key)
+		if _, ok := sim[k]; !ok {
+			sim[k] = l.counters[k]
+		}
+	}
+	for i, tk := range takes {
+		k := string(tk.Mark.Key)
+		from := max(sim[k], tk.Floor)
+		if from >= tk.Limit {
+			return commitrequest.CounterTakeResult{FullIndex: opt.Some(i)}, nil
+		}
+		next := from + 1
+		if next != tk.Want {
+			obs := make([]uint64, len(takes))
+			for j, ot := range takes {
+				obs[j] = l.counters[string(ot.Mark.Key)]
+			}
+			return commitrequest.CounterTakeResult{Matched: false, Observed: obs}, nil
+		}
+		sim[k] = next
+	}
+	for k, n := range sim {
+		l.counters[k] = max(l.counters[k], n)
+	}
+	return commitrequest.CounterTakeResult{Matched: true}, nil
+}
+
 // Multi-hop pull-back through a 0-bitmap intermediate table whose link matches
 // its PK prefix decodes intermediate PKs directly from table_row keys without
 // querying row_id_map.

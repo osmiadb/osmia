@@ -168,6 +168,45 @@ func (s *Savepoint) CounterBase(m commitrequest.Mark) uint64 {
 	return max(u.floor, u.taken)
 }
 
+// ConfirmNumbers atomically verifies and allocates every slot of takes from
+// the leader, updating counterUse.taken only when every slot matches.
+// A CounterDeleted error is mapped to TX_CONFLICT as in Tx.TakeNumber.
+func (s *Savepoint) ConfirmNumbers(takes []commitrequest.CounterTake) (commitrequest.CounterTakeResult, error) {
+	if s == nil || s.done {
+		return commitrequest.CounterTakeResult{}, errors.New("savepoint is not active")
+	}
+	if len(takes) == 0 {
+		return commitrequest.CounterTakeResult{Matched: true}, nil
+	}
+	t := s.tx
+	uses := make(map[string]*counterUse, len(takes))
+	for _, tk := range takes {
+		k := string(tk.Mark.Key)
+		if _, ok := uses[k]; ok {
+			continue
+		}
+		u, err := t.counter(tk.Mark)
+		if err != nil {
+			return commitrequest.CounterTakeResult{}, err
+		}
+		uses[k] = u
+	}
+	res, err := t.alloc.lead.TakeNumbersIfMatch(t.acct.Request().Context(), takes, t.snaps.LSN())
+	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
+		return commitrequest.CounterTakeResult{}, counterDeletedErr(err)
+	}
+	if err != nil {
+		return commitrequest.CounterTakeResult{}, err
+	}
+	if res.Matched {
+		for _, tk := range takes {
+			u := uses[string(tk.Mark.Key)]
+			u.taken = max(u.taken, tk.Want)
+		}
+	}
+	return res, nil
+}
+
 // Commit keeps all mutations made since Savepoint and ends s in O(1).
 // Calling Commit after Commit or Rollback is a no-op.
 func (s *Savepoint) Commit() {

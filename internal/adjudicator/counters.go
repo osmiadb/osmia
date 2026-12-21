@@ -323,13 +323,13 @@ func (cs *counters) deletedAfter(key []byte, snapshot logentry.LSN) logentry.LSN
 // the entry write the raised values. Only after the Journal took the entry
 // does appended raise the counters, and hold the counters that it read. It
 // then lets go of clean counters that this entry did not raise, in key order,
-// until held fits within maxHeldCounters (or no evictable clean counter
-// remains), raising the floor to the LSN of each evicted counter's entry.
-// Counters raised by this entry stay held so an immediate follow-up take sees
-// the raised value even before the state applies the entry. When the floor
-// rose above the state of a read meanwhile, or the Adjudicator let go of a
-// counter that it held at the preload, the request reads again, and decides
-// again.
+// until held fits within maxHeldCounters, raising the floor to the LSN of
+// each evicted counter's entry. If held still exceeds maxHeldCounters because
+// all other held counters are dirty, it then lets go of clean counters raised
+// by this entry in key order so held never exceeds maxHeldCounters. When the
+// floor rose above the state of a read meanwhile, or the Adjudicator let go
+// of a counter that it held at the preload, the request reads again, and
+// decides again.
 
 // checkRaises fails when a raise of raises cannot be made: it is not of a
 // counter of an AUTO_INCREMENT column, its floor is not from 1 up to its
@@ -609,6 +609,12 @@ func (cs *counters) evictClean(keep map[string]struct{}, target int) {
 // unwritten returns the marks of up to flush counters whose numbers no entry
 // wrote, ordered by (at, key) ascending. The caller holds mu.
 func (cs *counters) unwritten() []commitrequest.Mark {
+	return cs.unwrittenExcept(nil)
+}
+
+// unwrittenExcept returns the marks of up to flush dirty counters not in skip,
+// ordered by (at, key) ascending. The caller holds mu.
+func (cs *counters) unwrittenExcept(skip map[string]struct{}) []commitrequest.Mark {
 	type dirty struct {
 		key  string
 		at   logentry.LSN
@@ -616,6 +622,9 @@ func (cs *counters) unwritten() []commitrequest.Mark {
 	}
 	var candidates []dirty
 	for _, k := range slices.Sorted(maps.Keys(cs.held)) {
+		if _, excluded := skip[k]; excluded {
+			continue
+		}
 		c := cs.held[k]
 		if c.high() != c.written {
 			candidates = append(candidates, dirty{key: k, at: c.at, mark: c.mark})
@@ -778,8 +787,9 @@ func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logen
 // It raises each counter that the entry raises, and holds it.
 // Then the Adjudicator lets go of each counter whose key a mutation
 // deletes, raises the floor to the entry when a mutation deletes keys, and
-// evicts clean counters not raised by this entry until held fits within max
-// (or no evictable clean counter remains).
+// evicts clean counters not raised by this entry first, and then clean
+// counters raised by this entry if held still exceeds max, so held never
+// grows past max.
 func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations []logentry.Mutation) {
 	lsn := ticket.LSN()
 	cs.mu.Lock()
@@ -822,6 +832,9 @@ func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations 
 	}
 	if len(cs.held) > cs.max {
 		cs.evictClean(raised, cs.max)
+	}
+	if len(cs.held) > cs.max {
+		cs.evictClean(nil, cs.max)
 	}
 }
 

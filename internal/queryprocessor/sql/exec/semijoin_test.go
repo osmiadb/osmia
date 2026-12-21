@@ -120,19 +120,19 @@ func TestTheCountOfTheCandidatesOfASemiJoinReadsNoMoreThanAPage(t *testing.T) {
 		{
 			name: "a page in the order of the primary key",
 			sql:  "SELECT so.id FROM so WHERE so.f = 1 AND so.x IN (SELECT si.y FROM si) ORDER BY so.id",
-			page: PageRequest{Size: 3, ScanLimit: 2048},
+			page: PageRequest{Size: 3, ScanLimit: pageScanLimit(t, 2048)},
 			want: []int64{0, 1, 2},
 		},
 		{
 			name: "a page of a range of the primary key",
 			sql:  "SELECT sp.id FROM sp WHERE sp.id >= 0 AND sp.id IN (SELECT si.y FROM si) ORDER BY sp.id",
-			page: PageRequest{Size: 3, ScanLimit: 2048},
+			page: PageRequest{Size: 3, ScanLimit: pageScanLimit(t, 2048)},
 			want: []int64{0, 1, 2},
 		},
 		{
 			name: "a page in the order of an index",
 			sql:  "SELECT so.id FROM so WHERE so.f IN (0, 1) AND so.x IN (SELECT si.y FROM si) ORDER BY so.x",
-			page: PageRequest{Size: 3, ScanLimit: 2048},
+			page: PageRequest{Size: 3, ScanLimit: pageScanLimit(t, 2048)},
 			want: []int64{0, 1, 2},
 		},
 	} {

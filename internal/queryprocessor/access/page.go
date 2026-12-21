@@ -31,76 +31,69 @@ const PageScanMaxBytes int64 = 64 << 20
 // cutoff, also before the first row of WHERE of a page.
 const smallPageScanBytes = 256
 
-// PageScanLimitMode selects the per-page scanned-byte cutoff policy.
-type PageScanLimitMode uint8
+// pageScanLimitMode selects the per-page scanned-byte cutoff policy.
+type pageScanLimitMode uint8
 
 const (
-	// PageScanLimitDefault applies the default per-page cutoff (64 MiB in
+	// pageScanLimitDefault applies the default per-page cutoff (64 MiB in
 	// production builds).
-	PageScanLimitDefault PageScanLimitMode = iota
-	// PageScanLimitNone disables the per-page scanned-byte cutoff.
-	PageScanLimitNone
-	// PageScanLimitBytes applies an explicit positive byte cutoff.
-	PageScanLimitBytes
+	pageScanLimitDefault pageScanLimitMode = iota
+	// pageScanLimitNone disables the per-page scanned-byte cutoff.
+	pageScanLimitNone
+	// pageScanLimitBytes applies an explicit positive byte cutoff.
+	pageScanLimitBytes
 )
 
 // PageScanLimit configures the per-page scanned-byte cutoff without magic
-// numeric sentinels. Its zero value applies PageScanLimitDefault, so omitting
-// it never disables the byte cutoff guard.
+// numeric sentinels. Its zero value applies the default per-page cutoff, so
+// omitting it never disables the byte cutoff guard.
 //
 // # Invariants
-//   - PageScanLimitDefault and PageScanLimitNone carry no byte value.
-//   - PageScanLimitBytes carries a positive byte value.
+//   - pageScanLimitDefault and pageScanLimitNone carry no byte value.
+//   - pageScanLimitBytes carries a positive byte value validated by BytesPageScanLimit.
 type PageScanLimit struct {
-	mode  PageScanLimitMode
+	mode  pageScanLimitMode
 	bytes opt.Val[int64]
 }
 
 // DefaultPageScanLimit returns the default per-page scanned-byte cutoff policy.
 func DefaultPageScanLimit() PageScanLimit {
-	return PageScanLimit{mode: PageScanLimitDefault}
+	return PageScanLimit{mode: pageScanLimitDefault}
 }
 
 // UnlimitedPageScan returns a policy that disables the per-page scanned-byte
 // cutoff.
 func UnlimitedPageScan() PageScanLimit {
-	return PageScanLimit{mode: PageScanLimitNone}
+	return PageScanLimit{mode: pageScanLimitNone}
 }
 
-// BytesPageScanLimit returns a policy with an explicit byte cutoff n. Scan
-// callers reject n <= 0.
-func BytesPageScanLimit(n int64) PageScanLimit {
-	return PageScanLimit{mode: PageScanLimitBytes, bytes: opt.Some(n)}
+// BytesPageScanLimit returns a policy with an explicit positive byte cutoff n.
+// It returns an error when n <= 0.
+func BytesPageScanLimit(n int64) (PageScanLimit, error) {
+	if n <= 0 {
+		return PageScanLimit{}, fmt.Errorf("page scan limit bytes must be positive, got %d", n)
+	}
+	return PageScanLimit{mode: pageScanLimitBytes, bytes: opt.Some(n)}, nil
 }
 
 // IsUnlimited reports whether l disables the per-page scanned-byte cutoff.
 func (l PageScanLimit) IsUnlimited() bool {
-	return l.mode == PageScanLimitNone
+	return l.mode == pageScanLimitNone
 }
 
-// resolve validates l and returns the effective byte cutoff, or None when
-// unlimited.
-func (l PageScanLimit) resolve() (opt.Val[int64], error) {
+// resolve returns the effective byte cutoff, or None when unlimited. Because
+// PageScanLimit fields are unexported and BytesPageScanLimit validates n > 0
+// at construction, every constructible PageScanLimit is valid.
+func (l PageScanLimit) resolve() opt.Val[int64] {
 	switch l.mode {
-	case PageScanLimitDefault:
-		if l.bytes.IsSome() {
-			return opt.None[int64](), fmt.Errorf("default page scan limit must not carry a byte value")
-		}
-		return opt.Some(pageScanLimit()), nil
-	case PageScanLimitNone:
-		if l.bytes.IsSome() {
-			return opt.None[int64](), fmt.Errorf("unlimited page scan limit must not carry a byte value")
-		}
-		return opt.None[int64](), nil
-	case PageScanLimitBytes:
-		n, ok := l.bytes.Get()
-		if !ok || n <= 0 {
-			return opt.None[int64](), fmt.Errorf("page scan limit bytes must be positive, got %d", n)
-		}
-		return opt.Some(n), nil
-	default:
-		return opt.None[int64](), fmt.Errorf("invalid page scan limit mode %d", l.mode)
+	case pageScanLimitDefault:
+		return opt.Some(pageScanLimit())
+	case pageScanLimitNone:
+		return opt.None[int64]()
+	case pageScanLimitBytes:
+		return l.bytes
 	}
+	return opt.Some(pageScanLimit())
 }
 
 // pageScanLimit returns the cutoff of a page whose options set no
@@ -304,11 +297,7 @@ func boundarySpan(t codec.Table, k catalog.Key, b *PageBoundary) (keyspace.Span,
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
 func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
-	scanLimit, err := opts.ScanLimit.resolve()
-	if err != nil {
-		return PageScanResult{}, err
-	}
-	limitBytes, hasLimit := scanLimit.Get()
+	limitBytes, hasLimit := opts.ScanLimit.resolve().Get()
 	var clipLower, clipUpper []byte
 	if opts.Boundary != nil {
 		bSpan, err := boundarySpan(t, r.Key, opts.Boundary)
@@ -457,7 +446,7 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		return true, nil
 	}
 
-	err = r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
+	err := r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
 		if !opts.Reverse && clipLower != nil {
 			if s.End != nil && bytes.Compare(s.End, clipLower) <= 0 {
 				return nil

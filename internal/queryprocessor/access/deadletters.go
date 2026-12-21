@@ -242,8 +242,9 @@ type DeadLetterPageOptions struct {
 	Reverse bool
 	// Boundary is the page-token boundary when present.
 	Boundary opt.Val[DeadLetterBoundary]
-	// ScanLimit overrides PageScanMaxBytes when positive.
-	ScanLimit int64
+	// ScanLimit selects the per-page scanned-byte cutoff policy. Its zero
+	// value applies PageScanMaxBytes (or the test-only small cutoff).
+	ScanLimit PageScanLimit
 }
 
 // ScanDeadLetterPage reads a page of the events in the range opts.Range of

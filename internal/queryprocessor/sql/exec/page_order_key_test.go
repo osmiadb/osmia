@@ -155,7 +155,7 @@ func TestARowThatWhereExcludesFailsNoPageByItsOrderKey(t *testing.T) {
 		{"d", 4, 1, 0},
 	})
 	sql := "SELECT u FROM t WHERE p = 1 ORDER BY u" + strings.Repeat(", id", 17)
-	first, run := runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, ScanLimit: 1})
+	first, run := runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, ScanLimit: pageScanLimit(t, 1)})
 	if first.(*plan.Select).Page.KeyOrder == plan.NoKeyOrder {
 		t.Fatalf("%s reads in no order of a key", sql)
 	}
@@ -171,7 +171,7 @@ func TestARowThatWhereExcludesFailsNoPageByItsOrderKey(t *testing.T) {
 		if i > 10 {
 			t.Fatalf("no last page after %d pages", i)
 		}
-		_, last = runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, Token: token, ScanLimit: 1})
+		_, last = runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, Token: token, ScanLimit: pageScanLimit(t, 1)})
 		if last.reason != (reasons.Error{}) {
 			t.Fatalf("the page after %d tokens fails with %v", i+1, last.reason)
 		}
@@ -186,7 +186,7 @@ func TestARowThatWhereExcludesFailsNoPageByItsOrderKey(t *testing.T) {
 		if i > 10 {
 			t.Fatalf("no first page back after %d pages", i)
 		}
-		_, p := runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, Token: token, ScanLimit: 1})
+		_, p := runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, Token: token, ScanLimit: pageScanLimit(t, 1)})
 		if p.reason != (reasons.Error{}) {
 			t.Fatalf("the page back after %d tokens fails with %v", i+1, p.reason)
 		}

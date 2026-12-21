@@ -145,7 +145,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx.recordedKeys = nil
 	tx.lookupCount = 0
 	var got []int64
-	res, err := ScanPage(source.TransactionalScan(tx, tx), acct, tbl, Range{}, nil, PageScanOptions{ScanLimit: BytesPageScanLimit(50)}, func(row codec.Row, _ int) (PageAction, error) {
+	res, err := ScanPage(source.TransactionalScan(tx, tx), acct, tbl, Range{}, nil, PageScanOptions{ScanLimit: mustBytesLimit(t, 50)}, func(row codec.Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())
 		return PageContinue, nil
 	})
@@ -166,7 +166,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx.lookupCount = 0
 	uniqKey := catalog.UniqueKey(tbl.Def.Uniques[0].ID)
 	got = nil
-	res, err = ScanPage(source.TransactionalScan(tx, tx), acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: BytesPageScanLimit(50)}, func(row codec.Row, _ int) (PageAction, error) {
+	res, err = ScanPage(source.TransactionalScan(tx, tx), acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: mustBytesLimit(t, 50)}, func(row codec.Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())
 		return PageLookahead, nil
 	})

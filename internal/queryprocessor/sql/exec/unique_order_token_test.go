@@ -105,7 +105,7 @@ func TestUniqueOrderTokensPastAPassedRowHoldEachItem(t *testing.T) {
 		}
 		for _, limit := range []int64{1, 200, 700} {
 			walkPages(t, fmt.Sprintf("%s limit=%d", q.sql, limit), func(token string) pathRun {
-				return runPath(t, kv, proj, q.sql, nil, PageRequest{Size: 3, Token: token, ScanLimit: limit}, 0)
+				return runPath(t, kv, proj, q.sql, nil, PageRequest{Size: 3, Token: token, ScanLimit: pageScanLimit(t, limit)}, 0)
 			}, want)
 		}
 	}
@@ -222,7 +222,7 @@ func TestUniqueOrderWithExpressionsAfterItEvaluatesThemOnRowsOfWhereOnly(t *test
 		}
 		for _, limit := range []int64{1, 2, 0} {
 			walkPages(t, fmt.Sprintf("%s limit=%d", q.sql, limit), func(token string) pathRun {
-				return runPath(t, kv, proj, q.sql, nil, PageRequest{Size: 3, Token: token, ScanLimit: limit}, 0)
+				return runPath(t, kv, proj, q.sql, nil, PageRequest{Size: 3, Token: token, ScanLimit: pageScanLimit(t, limit)}, 0)
 			}, want)
 		}
 	}
@@ -355,7 +355,7 @@ func TestUniqueOrderPagesOfOneTenantLeaveTheTenantColumnOut(t *testing.T) {
 			}
 			for _, limit := range []int64{0, 1, 150} {
 				walkPages(t, fmt.Sprintf("%s %s limit=%d", c.name, q.sql, limit), func(token string) pathRun {
-					_, run := runTenantPage(t, kv, q.ten, q.sql, PageRequest{Size: 4, Token: token, ScanLimit: limit})
+					_, run := runTenantPage(t, kv, q.ten, q.sql, PageRequest{Size: 4, Token: token, ScanLimit: pageScanLimit(t, limit)})
 					return run
 				}, want)
 			}

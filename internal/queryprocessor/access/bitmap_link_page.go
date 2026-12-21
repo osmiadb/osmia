@@ -2,11 +2,14 @@ package access
 
 import (
 	"bytes"
+	"container/heap"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
@@ -16,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"slices"
 )
 
 // CrossLinkPageOptions configures ScanCrossLinkPage for 1-hop key-ordered
@@ -215,7 +217,139 @@ type crossLinkTieResolver struct {
 	whereBM          *trackedbm.Bitmap
 	lazyProbes       []*lazyLinkProbe
 	fn               func(row codec.Row, orderVal types.Value, size int) (PageAction, error)
-	rows             uint64
+	emitted          uint64
+	colScan          *colscan.Scan
+	colTenant        *colscan.Tenant
+	colGroups        []colscan.Group
+	colChecked       bool
+}
+
+// tieCap returns the maximum number of origin ties to retain for the current
+// target value group when bounded top-K tie collection is safe.
+func (r *crossLinkTieResolver) tieCap() (int, bool) {
+	if r.opts.Residual || len(r.lazyProbes) > 0 {
+		return 0, false
+	}
+	want, ok := r.opts.Want.Get()
+	if !ok || want <= r.emitted {
+		return 0, false
+	}
+	rem := want - r.emitted
+	if rem > uint64(math.MaxInt) {
+		return 0, false
+	}
+	return int(rem), true
+}
+
+func (r *crossLinkTieResolver) ensureColumnar() (bool, error) {
+	if r.colChecked {
+		return r.colTenant != nil, nil
+	}
+	r.colChecked = true
+	if r.opts.Columnar == nil || r.origin.Def.Shared {
+		return false, nil
+	}
+	c, err := colscan.New(r.w.tx, r.w.acct, r.origin, r.opts.RowSource, &colscan.Options{Columnar: r.opts.Columnar, Columns: []int{}})
+	if err != nil {
+		return false, err
+	}
+	ct, err := c.OpenTenant(r.originKT)
+	switch {
+	case errors.Is(err, colscan.ErrNoProjection):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	gs, err := c.Groups(ct)
+	if err != nil {
+		return false, err
+	}
+	r.colScan, r.colTenant, r.colGroups = c, ct, gs
+	return true, nil
+}
+
+type heldOriginTie struct {
+	tie  originTie
+	held int
+}
+
+// tieCollector gathers originTie candidates for one target value group. When
+// cap > 0, it keeps at most cap best candidates in PK order via a max-heap
+// rooted at the worst kept candidate, skipping bytes.Clone and groupScope.Hold
+// for candidates strictly worse than the root.
+type tieCollector struct {
+	scope  *account.Statement
+	pkDesc bool
+	cap    int
+	items  []heldOriginTie
+}
+
+func newTieCollector(scope *account.Statement, pkDesc bool, cap int, bounded bool) *tieCollector {
+	if !bounded {
+		return &tieCollector{scope: scope, pkDesc: pkDesc}
+	}
+	return &tieCollector{scope: scope, pkDesc: pkDesc, cap: cap}
+}
+
+func (c *tieCollector) worse(a, b []byte) bool {
+	cmpPK := bytes.Compare(a, b)
+	if c.pkDesc {
+		return cmpPK < 0
+	}
+	return cmpPK > 0
+}
+
+func (c *tieCollector) Len() int           { return len(c.items) }
+func (c *tieCollector) Less(i, j int) bool { return c.worse(c.items[i].tie.pk(), c.items[j].tie.pk()) }
+func (c *tieCollector) Swap(i, j int)      { c.items[i], c.items[j] = c.items[j], c.items[i] }
+func (c *tieCollector) Push(x any)         { c.items = append(c.items, x.(heldOriginTie)) }
+func (c *tieCollector) Pop() any {
+	last := len(c.items) - 1
+	item := c.items[last]
+	c.items[last] = heldOriginTie{}
+	c.items = c.items[:last]
+	return item
+}
+
+func (c *tieCollector) offer(pk []byte, held int, build func() originTie) error {
+	if c.cap > 0 && len(c.items) == c.cap {
+		if !c.worse(c.items[0].tie.pk(), pk) {
+			return nil
+		}
+		oldHeld := c.items[0].held
+		if delta := held - oldHeld; delta > 0 {
+			if err := c.scope.Hold(delta); err != nil {
+				return err
+			}
+		} else if delta < 0 {
+			c.scope.ReleaseBytes(-delta)
+		}
+		c.items[0] = heldOriginTie{tie: build(), held: held}
+		heap.Fix(c, 0)
+		return nil
+	}
+	if err := c.scope.Hold(held); err != nil {
+		return err
+	}
+	item := heldOriginTie{tie: build(), held: held}
+	if c.cap > 0 {
+		heap.Push(c, item)
+	} else {
+		c.items = append(c.items, item)
+	}
+	return nil
+}
+
+func (c *tieCollector) sorted(sortFn func([]originTie)) []originTie {
+	if len(c.items) == 0 {
+		return nil
+	}
+	out := make([]originTie, len(c.items))
+	for i, it := range c.items {
+		out[i] = it.tie
+	}
+	sortFn(out)
+	return out
 }
 
 func (r *crossLinkTieResolver) beginGroup(_ *groupHeader) *crossLinkGroup {
@@ -435,13 +569,13 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 		}
 	}
 	r.w.setLast(values, h)
-	r.rows++
+	r.emitted++
 	mode, err := r.fn(codec.NewRow(values, rowKey, rid, false, nil), h.orderVal, rowSize)
 	if err != nil {
 		return err
 	}
 	r.w.mode = mode
-	if mode == PageStop || r.opts.wantReached(r.rows) {
+	if mode == PageStop {
 		return errPageStop
 	}
 	return nil
@@ -548,7 +682,8 @@ func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, ne
 	slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
 	spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
 
-	var ties []originTie
+	tieCap, bounded := r.tieCap()
+	collector := newTieCollector(groupScope, r.w.pkDesc, tieCap, bounded)
 	for _, sp := range spans {
 		err := r.w.tx.Scan(r.opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
 			n := len(key) + len(value)
@@ -563,22 +698,20 @@ func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, ne
 				*pullBytes += int64(n)
 				return nil
 			}
-			if err := groupScope.Hold(account.BitmapOrderEntryOverhead + len(key) + len(value)); err != nil {
-				return err
-			}
-			ties = append(ties, rowOriginTie{
-				pkBytes: bytes.Clone(pkBytes),
-				rowKey:  bytes.Clone(key),
-				rowVal:  bytes.Clone(value),
+			held := account.BitmapOrderEntryOverhead + len(key) + len(value)
+			return collector.offer(pkBytes, held, func() originTie {
+				return rowOriginTie{
+					pkBytes: bytes.Clone(pkBytes),
+					rowKey:  bytes.Clone(key),
+					rowVal:  bytes.Clone(value),
+				}
 			})
-			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
-	r.sortTies(ties)
-	return ties, nil
+	return collector.sorted(r.sortTies), nil
 }
 
 func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]types.Value, needPKFilter bool, groupScope *account.Statement, pullBytes *int64) ([]originTie, int64, error) {
@@ -601,8 +734,9 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 		return nil, 0, nil
 	}
 
+	tieCap, bounded := r.tieCap()
+	collector := newTieCollector(groupScope, r.w.pkDesc, tieCap, bounded)
 	var (
-		ties            []originTie
 		skippedMapBytes int64
 		gatherErr       error
 	)
@@ -615,72 +749,79 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 			skippedMapBytes += mb
 			return nil
 		}
-		if err := groupScope.Hold(account.BitmapOrderEntryOverhead + len(mapKey) + len(pkBytes)); err != nil {
-			return err
-		}
-		ties = append(ties, bitmapOriginTie{
-			rowID:   rid,
-			mapKey:  mapKey,
-			pkBytes: bytes.Clone(pkBytes),
+		held := account.BitmapOrderEntryOverhead + len(mapKey) + len(pkBytes)
+		return collector.offer(pkBytes, held, func() originTie {
+			return bitmapOriginTie{
+				rowID:   rid,
+				mapKey:  mapKey,
+				pkBytes: bytes.Clone(pkBytes),
+			}
 		})
-		return nil
 	}
-	kvBM := originBM.Clone()
-	if r.opts.Columnar != nil && !r.origin.Def.Shared {
-		c, err := colscan.New(r.w.tx, r.w.acct, r.origin, r.opts.RowSource, &colscan.Options{Columnar: r.opts.Columnar, Columns: []int{}})
-		if err != nil {
+	forEachKV := func(iter func(func(uint64) bool)) error {
+		iter(func(raw uint64) bool {
+			rid := ids.RowID(raw)
+			mapKey, pkBytes, err := r.w.lookupPK(r.origin.Def.ID, r.originKT, rid, "cross-link page scan")
+			if err != nil {
+				gatherErr = err
+				return false
+			}
+			if err := addTie(rid, mapKey, pkBytes); err != nil {
+				gatherErr = err
+				return false
+			}
+			return true
+		})
+		return gatherErr
+	}
+	useCol, err := r.ensureColumnar()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !useCol {
+		if err := forEachKV(originBM.ForEach); err != nil {
 			return nil, 0, err
 		}
-		ct, err := c.OpenTenant(r.originKT)
-		switch {
-		case errors.Is(err, colscan.ErrNoProjection):
-		case err != nil:
+		return collector.sorted(r.sortTies), skippedMapBytes, nil
+	}
+	rawBytes := int(originBM.ByteSize())
+	if err := groupScope.Hold(rawBytes); err != nil {
+		return nil, 0, err
+	}
+	rawBM := originBM.Clone()
+	fileBM, kvBM, err := r.colScan.FilterInFiles(r.colTenant, r.originRowPrefix, rawBM)
+	groupScope.ReleaseBytes(rawBytes)
+	if err != nil {
+		return nil, 0, err
+	}
+	// originBM is superseded by fileBM and kvBM; release it before holding
+	// the split bitmaps so both copies are not charged simultaneously.
+	originBM.Release()
+	splitBytes := int(fileBM.ByteSize() + kvBM.ByteSize())
+	if err := groupScope.Hold(splitBytes); err != nil {
+		return nil, 0, err
+	}
+	defer groupScope.ReleaseBytes(splitBytes)
+
+	minID, maxID := r.colTenant.SealedRange()
+	for _, g := range r.colGroups {
+		if !fileBM.HasAnyInRange(uint64(max(g.Span.MinRowID, minID)), uint64(min(g.Span.MaxRowID, maxID))) {
+			continue
+		}
+		if err := r.colScan.ReadPKs(r.colTenant, g, fileBM, func(rid ids.RowID, pkBytes []byte) error {
+			mapKey, err := tablekey.RowIdMapKey(r.origin.Def.ID, r.originKT, rid)
+			if err != nil {
+				return err
+			}
+			return addTie(rid, mapKey, pkBytes)
+		}); err != nil {
 			return nil, 0, err
-		default:
-			var fileBM *bitmap.RoaringBitmap
-			fileBM, kvBM, err = c.FilterInFiles(ct, r.originRowPrefix, kvBM)
-			if err != nil {
-				return nil, 0, err
-			}
-			gs, err := c.Groups(ct)
-			if err != nil {
-				return nil, 0, err
-			}
-			minID, maxID := ct.SealedRange()
-			for _, g := range gs {
-				if !fileBM.HasAnyInRange(uint64(max(g.Span.MinRowID, minID)), uint64(min(g.Span.MaxRowID, maxID))) {
-					continue
-				}
-				if err := c.ReadPKs(ct, g, fileBM, func(rid ids.RowID, pkBytes []byte) error {
-					mapKey, err := tablekey.RowIdMapKey(r.origin.Def.ID, r.originKT, rid)
-					if err != nil {
-						return err
-					}
-					return addTie(rid, mapKey, pkBytes)
-				}); err != nil {
-					return nil, 0, err
-				}
-			}
 		}
 	}
-	kvBM.ForEach(func(raw uint64) bool {
-		rid := ids.RowID(raw)
-		mapKey, pkBytes, err := r.w.lookupPK(r.origin.Def.ID, r.originKT, rid, "cross-link page scan")
-		if err != nil {
-			gatherErr = err
-			return false
-		}
-		if err := addTie(rid, mapKey, pkBytes); err != nil {
-			gatherErr = err
-			return false
-		}
-		return true
-	})
-	if gatherErr != nil {
-		return nil, 0, gatherErr
+	if err := forEachKV(kvBM.ForEach); err != nil {
+		return nil, 0, err
 	}
-	r.sortTies(ties)
-	return ties, skippedMapBytes, nil
+	return collector.sorted(r.sortTies), skippedMapBytes, nil
 }
 
 func (r *crossLinkTieResolver) sortTies(ties []originTie) {

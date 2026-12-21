@@ -34,15 +34,6 @@ func (l *lazyScope) release() {
 	}
 }
 
-// pageScanLimitOf converts PageRequest.ScanLimit into an access.PageScanLimit.
-// Non-positive values keep the default per-page cutoff policy.
-func pageScanLimitOf(raw int64) access.PageScanLimit {
-	if raw > 0 {
-		return access.BytesPageScanLimit(raw)
-	}
-	return access.DefaultPageScanLimit()
-}
-
 func flipOrderDir(desc, nullsFirst, reverse bool) (bool, bool) {
 	if reverse {
 		return !desc, !nullsFirst
@@ -54,7 +45,7 @@ func configureOrderPage(opts *access.OrderPageOptions, pp *plan.PagePlan, tokOpt
 	if tok, hasTok := tokOpt.Get(); hasTok {
 		opts.Boundary = buildBitmapPageBoundary(pp, tok)
 	}
-	opts.ScanLimit = pageScanLimitOf(page.ScanLimit)
+	opts.ScanLimit = page.ScanLimit
 	opts.Want = opt.Some(uint64(page.Size) + 1)
 	opts.Residual = pp.Where.IsSome() && !pp.Scan.Bitmap.Exact
 }
@@ -93,10 +84,32 @@ func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.Bi
 	}
 }
 
+// pageScanOutcome is the sealed result of preparing a key-ordered table page scan.
+type pageScanOutcome interface {
+	pageScanOutcome()
+}
+
+type emptyPageScan struct{}
+
+func (emptyPageScan) pageScanOutcome() {}
+
+type heapFallbackPageScan struct{}
+
+func (heapFallbackPageScan) pageScanOutcome() {}
+
+// readyPageScan holds a prepared key-ordered pageScan and its non-nil cleanup.
+type readyPageScan struct {
+	scan  pageScan
+	clean func()
+}
+
+func (readyPageScan) pageScanOutcome() {}
+
 // keyRangePageScan prepares a key-ordered pageScan for primary-key, unique,
-// or range table scans. canKeyOrder is false when a runtime WHERE equality
-// fails to bind a key column and the caller must fall back to runHeapPage.
-func keyRangePageScan(r *run, kind pageKind, pp *plan.PagePlan, left []types.Value, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env) (scan pageScan, empty, canKeyOrder bool, clean func(), err error) {
+// or range table scans. It returns heapFallbackPageScan when a runtime WHERE
+// equality fails to bind a key column and the caller must fall back to
+// runHeapPage.
+func (r *run) keyRangePageScan(kind pageKind, pp *plan.PagePlan, left []types.Value, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env) (pageScanOutcome, error) {
 	tok, hasTok := tokOpt.Get()
 	scope := &lazyScope{acct: r.acct}
 	var (
@@ -106,12 +119,14 @@ func keyRangePageScan(r *run, kind pageKind, pp *plan.PagePlan, left []types.Val
 		semis      []*semiDriver
 		lazyLinks  []access.AdaptiveLinkPred
 		nonNullKey bool
+		empty      bool
+		err        error
 	)
 	if bp := pp.Scan.Bitmap; kind != tableRangePage {
 		var whereExpr access.BitmapPredicate
 		if whereExpr, semis, err = r.evalTopLevelBitmap(usedWhere(bp.Where, env), left, env, scope.get, bitmapRowSource(bp)); err != nil {
 			scope.release()
-			return nil, false, true, nil, err
+			return nil, err
 		}
 		localWhere, lazyLinks = splitTopLevelAdaptiveLinks(whereExpr)
 		rng = access.Range{Key: bp.OrderKey}
@@ -125,34 +140,34 @@ func keyRangePageScan(r *run, kind pageKind, pp *plan.PagePlan, left []types.Val
 		var rbuf rangeBuffer
 		var ok bool
 		reverse := (pp.KeyOrder == plan.ReverseKeyOrder) != (hasTok && tok.isPrev)
-		if err = r.choosePageRangeSemis(pp, left, env, tokOpt, reverse, pageScanLimitOf(page.ScanLimit)); err != nil {
+		if err = r.choosePageRangeSemis(pp, left, env, tokOpt, reverse, page.ScanLimit); err != nil {
 			scope.release()
-			return nil, false, true, nil, err
+			return nil, err
 		}
 		if rng, ok, err = values(pp.Scan.Range, left, env, scope.get, &rbuf); err != nil {
 			scope.release()
-			return nil, false, true, nil, err
+			return nil, err
 		}
 		src, empty = pp.Scan, !ok
 	}
 	if empty {
 		scope.release()
-		return nil, true, true, nil, nil
+		return emptyPageScan{}, nil
 	}
 	var boundary *access.PageBoundary
 	if hasTok {
+		var canKeyOrder bool
 		if boundary, canKeyOrder = buildPageBoundary(pp, rng, tok); !canKeyOrder {
 			scope.release()
-			return nil, false, false, nil, nil
+			return heapFallbackPageScan{}, nil
 		}
 	}
-	limit := pageScanLimitOf(page.ScanLimit)
-	scan = func(reverse bool, fn pageRowFunc) (pageEnd, error) {
+	scan := func(reverse bool, fn pageRowFunc) (pageEnd, error) {
 		opts := access.PageScanOptions{
 			Reverse:    reverse,
 			Boundary:   boundary,
 			LazyLinks:  lazyLinks,
-			ScanLimit:  limit,
+			ScanLimit:  page.ScanLimit,
 			NonNullKey: nonNullKey,
 		}
 		var chooseErr error
@@ -162,55 +177,78 @@ func keyRangePageScan(r *run, kind pageKind, pp *plan.PagePlan, left []types.Val
 		res, scanErr := access.ScanPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), rng, src, opts, fn)
 		return scanPageEnd(res), scanErr
 	}
-	return scan, false, true, scope.release, nil
+	return readyPageScan{scan: scan, clean: scope.release}, nil
 }
 
-// bitmapPageScan prepares a key-ordered pageScan over scalar bitmap indexes
-// via access.ScanBitmapPage, extracting direct WHERE bounds on the first
-// ORDER BY column so OCC spans stay page-scoped.
-func bitmapPageScan(r *run, pp *plan.PagePlan, left []types.Value, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env) (scan pageScan, empty bool, clean func(), err error) {
-	tok, hasTok := tokOpt.Get()
-	opts, semis, scope, empty, err := r.bitmapOrderOptions(pp.Scan, left, env, hasTok && tok.isPrev)
-	if err != nil || empty {
-		scope.release()
-		return nil, empty, nil, err
-	}
-	configureOrderPage(&opts.OrderPageOptions, pp, tokOpt, page)
-	where := opts.Where
-	scan = func(_ bool, fn pageRowFunc) (pageEnd, error) {
-		var chooseErr error
-		if opts.Where, chooseErr = r.chooseBitmapSemis(pp.Scan, where, semis, env, r.bitmapPageCount(pp.Scan, opts)); chooseErr != nil {
-			return pageEnd{}, chooseErr
-		}
-		res, scanErr := access.ScanBitmapPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
-		return bitmapPageEnd(res), scanErr
-	}
-	return scan, false, scope.release, nil
-}
+type orderScanKind uint8
 
-// crossLinkPageScan prepares a key-ordered pageScan over a 1-hop link target
-// column s.<link>.<col> via access.ScanCrossLinkPage, merging unset-link rows
-// and target NULL rows into one NULL group tie-broken by S's primary key.
-func crossLinkPageScan(r *run, pp *plan.PagePlan, left []types.Value, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env) (scan pageScan, empty bool, clean func(), err error) {
+const (
+	orderIndexScan orderScanKind = iota
+	orderCrossLinkScan
+)
+
+// orderPageScan prepares a key-ordered pageScan over scalar bitmap indexes
+// (orderIndexScan) or a 1-hop link target column (orderCrossLinkScan).
+func (r *run) orderPageScan(kind orderScanKind, pp *plan.PagePlan, left []types.Value, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env) (pageScanOutcome, error) {
 	tok, hasTok := tokOpt.Get()
-	opts, semis, scope, empty, err := crossLinkOrderOptions(r, pp.Scan, left, env, hasTok && tok.isPrev)
+	reverse := hasTok && tok.isPrev
+	var (
+		semis []*semiDriver
+		scope *lazyScope
+		empty bool
+		err   error
+		where access.BitmapPredicate
+		setW  func(access.BitmapPredicate)
+		count func() bitmapCount
+		run   func(fn pageRowFunc) (access.BitmapPageResult, error)
+	)
+	switch kind {
+	case orderIndexScan:
+		var opts access.BitmapPageOptions
+		opts, semis, scope, empty, err = r.bitmapOrderOptions(pp.Scan, left, env, reverse)
+		if err != nil || empty {
+			break
+		}
+		configureOrderPage(&opts.OrderPageOptions, pp, tokOpt, page)
+		where = opts.Where
+		setW = func(w access.BitmapPredicate) { opts.Where = w }
+		count = func() bitmapCount { return r.bitmapPageCount(pp.Scan, opts) }
+		run = func(fn pageRowFunc) (access.BitmapPageResult, error) {
+			return access.ScanBitmapPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
+		}
+	case orderCrossLinkScan:
+		var opts access.CrossLinkPageOptions
+		opts, semis, scope, empty, err = r.crossLinkOrderOptions(pp.Scan, left, env, reverse)
+		if err != nil || empty {
+			break
+		}
+		configureOrderPage(&opts.OrderPageOptions, pp, tokOpt, page)
+		where = opts.Where
+		setW = func(w access.BitmapPredicate) { opts.Where = w }
+		count = func() bitmapCount { return r.crossLinkPageCount(pp.Scan, opts) }
+		run = func(fn pageRowFunc) (access.BitmapPageResult, error) {
+			return access.ScanCrossLinkPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
+				return fn(row, size)
+			})
+		}
+	}
 	if err != nil || empty {
 		scope.release()
-		return nil, empty, nil, err
+		if err != nil {
+			return nil, err
+		}
+		return emptyPageScan{}, nil
 	}
-	configureOrderPage(&opts.OrderPageOptions, pp, tokOpt, page)
-	where := opts.Where
-	scan = func(_ bool, fn pageRowFunc) (pageEnd, error) {
-		var chooseErr error
-		if opts.Where, chooseErr = r.chooseBitmapSemis(pp.Scan, where, semis, env, r.crossLinkPageCount(pp.Scan, opts)); chooseErr != nil {
+	scan := func(_ bool, fn pageRowFunc) (pageEnd, error) {
+		chosen, chooseErr := r.chooseBitmapSemis(pp.Scan, where, semis, env, count())
+		if chooseErr != nil {
 			return pageEnd{}, chooseErr
 		}
-		res, scanErr := access.ScanCrossLinkPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
-			return fn(row, size)
-		})
+		setW(chosen)
+		res, scanErr := run(fn)
 		return bitmapPageEnd(res), scanErr
 	}
-	return scan, false, scope.release, nil
+	return readyPageScan{scan: scan, clean: scope.release}, nil
 }
 
 // bitmapOrderOptions returns the options of access.ScanBitmapPage for the
@@ -262,7 +300,7 @@ func (r *run) bitmapOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env
 // the scan s over a 1-hop link target column s.<link>.<col>, in the reverse
 // order when reverse is true, sharing lazyScope and columnar wiring with
 // bitmapOrderOptions. empty is true when WHERE holds for no row.
-func crossLinkOrderOptions(r *run, s *plan.Scan, left []types.Value, env *bind.Env, reverse bool) (opts access.CrossLinkPageOptions, semis []*semiDriver, scope *lazyScope, empty bool, err error) {
+func (r *run) crossLinkOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env, reverse bool) (opts access.CrossLinkPageOptions, semis []*semiDriver, scope *lazyScope, empty bool, err error) {
 	scope = &lazyScope{acct: r.acct}
 	bp := s.Bitmap
 	clo := bp.CrossLinkOrder

@@ -54,22 +54,22 @@ const (
 	NullOrderExclude
 )
 
-// Narrow combines m with constraint. ok is false when m and constraint are
-// disjoint (NullOrderOnly and NullOrderExclude) or when either mode is
-// invalid.
+// Narrow combines m with constraint. ok is false only when m and constraint
+// are disjoint (NullOrderOnly and NullOrderExclude). If either mode is
+// invalid, Narrow returns that invalid mode with ok = true so validate rejects
+// it instead of silently treating it as an empty result.
 func (m NullOrderMode) Narrow(constraint NullOrderMode) (next NullOrderMode, ok bool) {
 	switch m {
 	case NullOrderAll:
-		switch constraint {
-		case NullOrderAll, NullOrderOnly, NullOrderExclude:
-			return constraint, true
-		}
+		return constraint, true
 	case NullOrderOnly:
 		switch constraint {
 		case NullOrderAll, NullOrderOnly:
 			return NullOrderOnly, true
 		case NullOrderExclude:
 			return NullOrderOnly, false
+		default:
+			return constraint, true
 		}
 	case NullOrderExclude:
 		switch constraint {
@@ -77,9 +77,12 @@ func (m NullOrderMode) Narrow(constraint NullOrderMode) (next NullOrderMode, ok 
 			return NullOrderExclude, true
 		case NullOrderOnly:
 			return NullOrderExclude, false
+		default:
+			return constraint, true
 		}
+	default:
+		return m, true
 	}
-	return 0, false
 }
 
 // OrderPageOptions holds the pagination options shared by ScanBitmapPage and
@@ -88,11 +91,10 @@ func (m NullOrderMode) Narrow(constraint NullOrderMode) (next NullOrderMode, ok 
 // # Invariants
 //   - NullOrder must be NullOrderAll, NullOrderOnly, or NullOrderExclude; the
 //     zero value is rejected.
-//   - ScanLimit's zero value applies the default per-page cutoff; custom byte
-//     cutoffs must be positive.
+//   - ScanLimit's zero value applies the default per-page cutoff.
 //   - When Want is Some(n), n must be positive.
-//   - When Residual is true, scan-layer Want early stopping is disabled
-//     because post-scan residual filter evaluation can discard emitted rows.
+//   - When Residual is true, Want does not cap candidate selection because
+//     post-scan residual filter evaluation can discard emitted rows.
 //
 //exhaustruct:enforce
 type OrderPageOptions struct {
@@ -130,18 +132,22 @@ type OrderPageOptions struct {
 	ScanLimit PageScanLimit
 	// Want is the most rows that the caller takes from the scan, counting
 	// the row after a page that tells it the page has more, or None when it
-	// takes every row.
+	// takes every row. For ScanBitmapPage it bounds topK, sparse, and walked
+	// selection. For ScanCrossLinkPage it bounds the top-K tie heap in
+	// collectBitmapTies and collectPKPrefixTies, disabled when Residual is
+	// true or LazyLinks is non-empty.
 	Want opt.Val[uint64]
 	// Residual is true when the caller drops some of the rows that the scan
-	// gives it, so Want disables scan-layer early stopping.
+	// gives it, so Want does not bound candidate selection (disabled in
+	// ScanCrossLinkPage; ScanBitmapPage uses growing rounds in topK).
 	Residual bool
 	// Columnar, when it is not nil, serves sealed candidate metadata from the
 	// columnar projection of the table.
 	Columnar source.ColumnarSource
 }
 
-// validate checks NullOrder, ScanLimit, and Want invariants and returns the
-// resolved scanned-byte cutoff.
+// validate checks NullOrder and Want invariants and returns the resolved
+// scanned-byte cutoff.
 func (o OrderPageOptions) validate() (opt.Val[int64], error) {
 	switch o.NullOrder {
 	case NullOrderAll, NullOrderOnly, NullOrderExclude:
@@ -151,17 +157,7 @@ func (o OrderPageOptions) validate() (opt.Val[int64], error) {
 	if w, ok := o.Want.Get(); ok && w == 0 {
 		return opt.None[int64](), fmt.Errorf("page scan want must be positive when set")
 	}
-	return o.ScanLimit.resolve()
-}
-
-// wantReached reports whether the scan must stop early after emitting emitted
-// rows. It always returns false when Residual is true.
-func (o OrderPageOptions) wantReached(emitted uint64) bool {
-	if o.Residual {
-		return false
-	}
-	want, ok := o.Want.Get()
-	return ok && emitted >= want
+	return o.ScanLimit.resolve(), nil
 }
 
 // BitmapPageOptions configures ScanBitmapPage.

@@ -467,10 +467,7 @@ func (c *Scan) FilterInFiles(ct *Tenant, rowPrefix []byte, bm *bitmap.RoaringBit
 	return fileBM, kvBM, nil
 }
 
-// ReadGroup iterates the candidates of fileBM in g from the .cpart files,
-// invoking visit with each row's ID, the Vec for firstPos (or nil when absent),
-// row index i inside the batch, and the bound ColBatch.
-func (c *Scan) ReadGroup(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, firstPos int, visit func(rid ids.RowID, v *colpart.Vec, i int, cb *ColBatch) error) error {
+func (c *Scan) readGroupRows(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, cols []ids.ColumnID, sys colpart.Sys, bindBatch bool, visit func(rid ids.RowID, b *colpart.ColBatch, i int) error) error {
 	if err := c.acct.Pass(0); err != nil {
 		return err
 	}
@@ -478,25 +475,22 @@ func (c *Scan) ReadGroup(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, firs
 	if err != nil {
 		return err
 	}
-	sys := colpart.SysRowIDs
-	if len(ct.dirty) > 0 {
-		sys |= colpart.SysPKs
-	}
 	end := int(g.Span.StartRow + g.Span.RowCount)
 	for start := int(g.Span.StartRow); start < end; start += colpart.MaxBatchRows {
 		n := min(colpart.MaxBatchRows, end-start)
-		if err := reader.Read(&c.batch, start, n, c.cols, sys); err != nil {
+		if err := reader.Read(&c.batch, start, n, cols, sys); err != nil {
 			return err
 		}
 		b := &c.batch
-		c.cb.bind(ct, b)
+		if bindBatch {
+			c.cb.bind(ct, b)
+		}
 		for i := range b.Len {
 			rid := b.RowIDs[i]
 			if !fileBM.Contains(uint64(rid)) || sys&colpart.SysPKs != 0 && ct.dirty[string(b.PKs.At(i))] {
 				continue
 			}
-			v, _ := c.cb.Vec(firstPos)
-			if err := visit(rid, v, i, &c.cb); err != nil {
+			if err := visit(rid, b, i); err != nil {
 				return err
 			}
 		}
@@ -504,37 +498,27 @@ func (c *Scan) ReadGroup(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, firs
 	return nil
 }
 
+// ReadGroup iterates the candidates of fileBM in g from the .cpart files,
+// invoking visit with each row's ID, the Vec for firstPos (or nil when absent),
+// row index i inside the batch, and the bound ColBatch.
+func (c *Scan) ReadGroup(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, firstPos int, visit func(rid ids.RowID, v *colpart.Vec, i int, cb *ColBatch) error) error {
+	sys := colpart.SysRowIDs
+	if len(ct.dirty) > 0 {
+		sys |= colpart.SysPKs
+	}
+	return c.readGroupRows(ct, g, fileBM, c.cols, sys, true, func(rid ids.RowID, _ *colpart.ColBatch, i int) error {
+		v, _ := c.cb.Vec(firstPos)
+		return visit(rid, v, i, &c.cb)
+	})
+}
+
 // ReadPKs iterates the candidates of fileBM in g from the .cpart files,
 // reading only row IDs and encoded primary keys (no data columns), and invokes
 // visit for each clean candidate row.
 func (c *Scan) ReadPKs(ct *Tenant, g Group, fileBM *bitmap.RoaringBitmap, visit func(rid ids.RowID, pk []byte) error) error {
-	if err := c.acct.Pass(0); err != nil {
-		return err
-	}
-	reader, err := g.Part.RowGroup(g.RowGroup)
-	if err != nil {
-		return err
-	}
-	sys := colpart.SysRowIDs | colpart.SysPKs
-	end := int(g.Span.StartRow + g.Span.RowCount)
-	for start := int(g.Span.StartRow); start < end; start += colpart.MaxBatchRows {
-		n := min(colpart.MaxBatchRows, end-start)
-		if err := reader.Read(&c.batch, start, n, nil, sys); err != nil {
-			return err
-		}
-		b := &c.batch
-		for i := range b.Len {
-			rid := b.RowIDs[i]
-			pk := b.PKs.At(i)
-			if !fileBM.Contains(uint64(rid)) || ct.dirty[string(pk)] {
-				continue
-			}
-			if err := visit(rid, pk); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return c.readGroupRows(ct, g, fileBM, nil, colpart.SysRowIDs|colpart.SysPKs, false, func(rid ids.RowID, b *colpart.ColBatch, i int) error {
+		return visit(rid, b.PKs.At(i))
+	})
 }
 
 // HasRows reports whether the tenant of t has a row in the state of tx: a

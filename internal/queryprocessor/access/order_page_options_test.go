@@ -8,9 +8,11 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 func TestNullOrderModeAndOptionValidation(t *testing.T) {
@@ -28,10 +30,12 @@ func TestNullOrderModeAndOptionValidation(t *testing.T) {
 		{NullOrderExclude, NullOrderAll, NullOrderExclude, true},
 		{NullOrderExclude, NullOrderExclude, NullOrderExclude, true},
 		{NullOrderExclude, NullOrderOnly, NullOrderExclude, false},
-		{0, NullOrderAll, 0, false},
-		{NullOrderAll, 0, 0, false},
-		{NullOrderOnly, 0, 0, false},
-		{NullOrderExclude, 0, 0, false},
+		{0, NullOrderAll, 0, true},
+		{NullOrderAll, 0, 0, true},
+		{NullOrderOnly, 0, 0, true},
+		{NullOrderExclude, 0, 0, true},
+		{NullOrderAll, 99, 99, true},
+		{99, NullOrderAll, 99, true},
 	}
 	for _, tc := range narrowCases {
 		got, ok := tc.cur.Narrow(tc.next)
@@ -42,15 +46,18 @@ func TestNullOrderModeAndOptionValidation(t *testing.T) {
 
 	// Zero-value PageScanLimit resolves to DefaultPageScanLimit (never unlimited).
 	var zeroLimit PageScanLimit
-	resolved, err := zeroLimit.resolve()
-	if err != nil {
-		t.Fatalf("zero PageScanLimit.resolve(): %v", err)
-	}
+	resolved := zeroLimit.resolve()
 	if n, ok := resolved.Get(); !ok || n != pageScanLimit() {
 		t.Fatalf("zero PageScanLimit.resolve() = %v, want Some(%d)", resolved, pageScanLimit())
 	}
-	if !UnlimitedPageScan().IsUnlimited() || DefaultPageScanLimit().IsUnlimited() || BytesPageScanLimit(64).IsUnlimited() {
+	if !UnlimitedPageScan().IsUnlimited() || DefaultPageScanLimit().IsUnlimited() || mustBytesLimit(t, 64).IsUnlimited() {
 		t.Fatalf("unexpected IsUnlimited results")
+	}
+	if _, err := BytesPageScanLimit(0); err == nil {
+		t.Fatalf("BytesPageScanLimit(0): expected error, got nil")
+	}
+	if _, err := BytesPageScanLimit(-1); err == nil {
+		t.Fatalf("BytesPageScanLimit(-1): expected error, got nil")
 	}
 
 	validBase := OrderPageOptions{
@@ -82,9 +89,6 @@ func TestNullOrderModeAndOptionValidation(t *testing.T) {
 		{"zero_null_order", func(o *OrderPageOptions) { o.NullOrder = 0 }},
 		{"invalid_null_order", func(o *OrderPageOptions) { o.NullOrder = 99 }},
 		{"zero_want", func(o *OrderPageOptions) { o.Want = opt.Some(uint64(0)) }},
-		{"zero_bytes_limit", func(o *OrderPageOptions) { o.ScanLimit = BytesPageScanLimit(0) }},
-		{"neg_bytes_limit", func(o *OrderPageOptions) { o.ScanLimit = BytesPageScanLimit(-1) }},
-		{"invalid_limit_mode", func(o *OrderPageOptions) { o.ScanLimit = PageScanLimit{mode: 99} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := validBase
@@ -270,16 +274,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 				}
 			}
 
-			// Residual == false stops early at Want = 2 even when callback returns PageContinue.
-			gotCap, err := run(m.name, m.where, NullOrderAll, opt.Some(uint64(2)), false, func(int64) PageAction { return PageContinue })
-			if err != nil {
-				t.Fatalf("Residual=false Want=2: %v", err)
-			}
-			if !slices.Equal(gotCap, []int64{1, 2}) {
-				t.Fatalf("Residual=false Want=2: got %v, want [1 2]", gotCap)
-			}
-
-			// Residual == true disables Want early stop so callback can discard rows 1 and 2.
+			// Residual == true disables Want bounding so callback can discard rows 1 and 2.
 			gotAll, err := run(m.name, m.where, NullOrderAll, opt.Some(uint64(2)), true, func(int64) PageAction { return PageContinue })
 			if err != nil {
 				t.Fatalf("Residual=true Want=2: %v", err)
@@ -303,6 +298,161 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 			}
 			if !slices.Equal(kept, []int64{3, 4}) {
 				t.Fatalf("Residual=true filter: kept %v, want [3 4]", kept)
+			}
+		})
+	}
+}
+
+// TestCrossLinkTieHeapBoundsPeakMemory verifies that ScanCrossLinkPage bounds
+// tie-group memory with a top-K max-heap when Residual is false and gathers
+// all ties when Residual is true, across both bitmap-indexed and PK-prefix
+// origin tables.
+func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
+	const totalTies = 120
+	i64 := types.Of(types.Int64)
+	str := types.Of(types.String)
+
+	for _, tc := range []struct {
+		name          string
+		indexedOrigin bool
+		pkDesc        bool
+	}{
+		{"bitmap_asc", true, false},
+		{"bitmap_desc", true, true},
+		{"pk_prefix_asc", false, false},
+		{"pk_prefix_desc", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetsDef := catalog.NewTable(651)
+			for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "grp", Type: i64}} {
+				if _, err := targetsDef.AddColumn(c.Name, c.Type); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := targetsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+				t.Fatal(err)
+			}
+			tGrpIdx, err := targetsDef.AddIndex(2)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			originsDef := catalog.NewTable(652)
+			for _, c := range []catalog.Column{{Name: "tid", Type: i64}, {Name: "id", Type: i64}, {Name: "pad", Type: str}} {
+				if _, err := originsDef.AddColumn(c.Name, c.Type); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.indexedOrigin {
+				if err := originsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := originsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var hopCol scanplan.LinkColSource[catalog.ReadSource] = scanplan.LinkColPKPrefix[catalog.ReadSource]{}
+			if tc.indexedOrigin {
+				tidIdx, err := originsDef.AddIndex(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hopCol = scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}
+			}
+
+			targets := codec.Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
+			origins := codec.Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
+			tx := newBitmapMemTxn()
+			setup := statement(t)
+			if err := rowwrite.Apply(tx, setup, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+				t.Fatal(err)
+			}
+			for id := int64(1); id <= totalTies; id++ {
+				if err := rowwrite.Apply(tx, setup, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, []types.Value{types.Int64Value(1), types.Int64Value(id), types.StringValue("x")})}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hop := scanplan.LinkHop[codec.Table, catalog.ReadSource]{
+				Link:     catalog.Link{Columns: []catalog.ColumnID{1}},
+				Origin:   origins,
+				Target:   targets,
+				Nullable: false,
+				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0, Nullable: false, Access: hopCol}},
+			}
+
+			run := func(residual bool, fn func(id int64) PageAction) ([]int64, int64) {
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+				var got []int64
+				_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
+					Hop:          hop,
+					OrderIndexID: tGrpIdx,
+					Desc:         false,
+					NullsFirst:   false,
+					PKDesc:       tc.pkDesc,
+					Reverse:      false,
+					Boundary:     nil,
+					OrderLower:   nil,
+					OrderUpper:   nil,
+					NullOrder:    NullOrderAll,
+					Where:        nil,
+					LazyLinks:    nil,
+					OrderSource:  nil,
+					RowSource:    nil,
+					ScanLimit:    UnlimitedPageScan(),
+					Want:         opt.Some(uint64(3)),
+					Residual:     residual,
+					Columnar:     nil,
+				}, func(row codec.Row, _ types.Value, _ int) (PageAction, error) {
+					id := row.Values[1].AsInt64()
+					got = append(got, id)
+					return fn(id), nil
+				})
+				if err != nil {
+					t.Fatalf("ScanCrossLinkPage(residual=%v): %v", residual, err)
+				}
+				return got, acct.PeakMemory()
+			}
+
+			var wantTop, wantAfterSkip []int64
+			if tc.pkDesc {
+				wantTop = []int64{120, 119, 118}
+				wantAfterSkip = []int64{20, 19, 18}
+			} else {
+				wantTop = []int64{1, 2, 3}
+				wantAfterSkip = []int64{101, 102, 103}
+			}
+
+			seen := 0
+			gotTop, boundedPeak := run(false, func(int64) PageAction {
+				seen++
+				if seen == 3 {
+					return PageStop
+				}
+				return PageContinue
+			})
+			if !slices.Equal(gotTop, wantTop) {
+				t.Fatalf("bounded got %v, want %v", gotTop, wantTop)
+			}
+
+			var kept []int64
+			skipped := 0
+			_, unboundedPeak := run(true, func(id int64) PageAction {
+				if skipped < 100 {
+					skipped++
+					return PageContinue
+				}
+				kept = append(kept, id)
+				if len(kept) == 3 {
+					return PageStop
+				}
+				return PageContinue
+			})
+			if !slices.Equal(kept, wantAfterSkip) {
+				t.Fatalf("unbounded residual got %v, want %v", kept, wantAfterSkip)
+			}
+			if boundedPeak >= unboundedPeak {
+				t.Fatalf("expected bounded tie heap peak memory (%d) < unbounded residual peak memory (%d)", boundedPeak, unboundedPeak)
 			}
 		})
 	}

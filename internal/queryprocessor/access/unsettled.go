@@ -194,22 +194,11 @@ type UnsettledPageOptions struct {
 	Reverse bool
 	// Boundary is the page-token boundary when present.
 	Boundary opt.Val[UnsettledBoundary]
-	// Paged is true for the read of a page, which stops at ScanLimit, or at
-	// PageScanMaxBytes when ScanLimit is not positive. A read that is not
-	// paged reads every event of its range.
+	// Paged is true for the read of a page, which stops at ScanLimit (whose
+	// zero value applies PageScanMaxBytes). A read that is not paged reads
+	// every event of its range.
 	Paged     bool
-	ScanLimit int64
-}
-
-// limit returns the scan bound of a read.
-func (o UnsettledPageOptions) limit() int64 {
-	switch {
-	case !o.Paged:
-		return -1
-	case o.ScanLimit > 0:
-		return o.ScanLimit
-	}
-	return pageScanLimit()
+	ScanLimit PageScanLimit
 }
 
 // ScanUnsettled reads the unsettled events in the range rng of the Consumer
@@ -223,7 +212,11 @@ func (o UnsettledPageOptions) limit() int64 {
 // the bytes of each event through acct. It records no read of the
 // transaction.
 func ScanUnsettled(tx source.EventScanSource, acct *account.Statement, o UnsettledOwner, every bool, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
-	p := &unsettledPage{limit: opts.limit(), mode: PageContinue}
+	var limit opt.Val[int64]
+	if opts.Paged {
+		limit = opts.ScanLimit.resolve()
+	}
+	p := &unsettledPage{limit: limit, mode: PageContinue}
 	if !every {
 		err := p.tenant(tx, acct, o, kt, rng, opts, fn)
 		if errors.Is(err, errPageStop) {
@@ -276,7 +269,7 @@ func ScanUnsettled(tx source.EventScanSource, acct *account.Statement, o Unsettl
 // tenants: the bytes that it scanned, the mode that fn asked for last, and
 // its result.
 type unsettledPage struct {
-	limit   int64
+	limit   opt.Val[int64]
 	mode    PageAction
 	scanned int
 	res     PageScanResult
@@ -340,7 +333,7 @@ func (p *unsettledPage) visit(r *unsettledReader, e *unsettledEntry, fn func(val
 	if ok {
 		size = int64(ev.event.Size)
 	}
-	if p.limit >= 0 && p.scanned > 0 && p.res.ScannedBytes+size > p.limit {
+	if limitBytes, hasLimit := p.limit.Get(); hasLimit && p.scanned > 0 && p.res.ScannedBytes+size > limitBytes {
 		p.res.HasMore, p.res.CutOff = true, true
 		return errPageStop
 	}

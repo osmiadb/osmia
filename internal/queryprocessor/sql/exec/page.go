@@ -249,42 +249,35 @@ func (r *run) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, tokOpt opt.Val
 	if skip {
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), true, nil
 	}
-	var (
-		scan  pageScan
-		empty bool
-		clean func()
-	)
+	var outcome pageScanOutcome
 	switch kind {
 	case tableCrossLinkPage:
-		scan, empty, clean, err = crossLinkPageScan(r, pp, left, tokOpt, page, env)
+		outcome, err = r.orderPageScan(orderCrossLinkScan, pp, left, tokOpt, page, env)
 	case tableIndexOrderPage:
-		scan, empty, clean, err = bitmapPageScan(r, pp, left, tokOpt, page, env)
+		outcome, err = r.orderPageScan(orderIndexScan, pp, left, tokOpt, page, env)
 	case tableRangePage, tablePrimaryKeyPage, tableUniquePage:
 		if hasTok && tok.skipValue {
 			return 0, PageTokens{}, false, nil
 		}
-		var canKeyOrder bool
-		scan, empty, canKeyOrder, clean, err = keyRangePageScan(r, kind, pp, left, tokOpt, page, env)
-		if err == nil && !canKeyOrder {
-			if clean != nil {
-				clean()
-			}
-			return 0, PageTokens{}, false, nil
-		}
+		outcome, err = r.keyRangePageScan(kind, pp, left, tokOpt, page, env)
 	case tableHeapPage, streamSeqPage, streamScheduledPage, streamHeapPage, deadLetterKeyPage, deadLetterHeapPage, unsettledKeyPage, unsettledHeapPage, pageKinds:
 		return 0, PageTokens{}, false, nil
-	}
-	if clean != nil {
-		defer clean()
 	}
 	if err != nil {
 		return 0, PageTokens{}, true, err
 	}
-	if empty {
+	switch o := outcome.(type) {
+	case emptyPageScan:
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), true, nil
+	case heapFallbackPageScan:
+		return 0, PageTokens{}, false, nil
+	case readyPageScan:
+		defer o.clean()
+		n, tokens, err = r.runKeyOrderPage(pp, o.scan, tokOpt, page, env, out)
+		return n, tokens, true, err
+	default:
+		return 0, PageTokens{}, true, errors.New("unexpected page scan outcome")
 	}
-	n, tokens, err = r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
-	return n, tokens, true, err
 }
 
 // pageScan reads the rows of a page in the order of its keys, or in the

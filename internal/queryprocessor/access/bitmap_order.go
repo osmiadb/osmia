@@ -783,7 +783,7 @@ func (s *orderScan) emit(g *orderGroup, row codec.Row, size int) error {
 		return err
 	}
 	s.mode = mode
-	if mode == PageStop || s.opts.wantReached(s.rows) {
+	if mode == PageStop {
 		return errPageStop
 	}
 	return nil

@@ -109,6 +109,15 @@ func scanOrdered(tx Reader, acct *account.Statement, t codec.Table, o orderedSca
 	return err
 }
 
+func mustBytesLimit(t testing.TB, n int64) PageScanLimit {
+	t.Helper()
+	limit, err := BytesPageScanLimit(n)
+	if err != nil {
+		t.Fatalf("BytesPageScanLimit(%d): %v", n, err)
+	}
+	return limit
+}
+
 func arrayOf(t types.Type) types.Type { return typestest.Must(types.ArrayOf(t)) }
 
 func wantReason(t *testing.T, what string, err error, want reasons.Error) {

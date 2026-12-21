@@ -278,3 +278,67 @@ func TestScanColumnarReturnsUncommittedPutOverSealedRow(t *testing.T) {
 		t.Fatalf("FilterInFiles(1): fileBM=%v kvBM=%v, want excluded from fileBM and present in kvBM", fileBM.Contains(1), kvBM.Contains(1))
 	}
 }
+
+func TestReadPKsSkipsDirtyPK(t *testing.T) {
+	tbl := unitTable(t)
+	kt := keyspace.NoTenant()
+	prefix, err := tablekey.TableRowPrefix(tbl.Def.ID, kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key1, _, err := tbl.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, _, err := tbl.EncodeRow([]types.Value{types.Int64Value(2), types.Int64Value(20)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk1 := key1[len(prefix):]
+	pk2 := key2[len(prefix):]
+
+	src := &fakeScanSource{
+		kv: map[string][]byte{},
+		written: map[string]bool{
+			string(key1): true, // uncommitted delete stays in fileBM and must be skipped by ReadPKs
+		},
+	}
+	col := fakeColumnarSource{
+		fakeScanSource: src,
+		reader: &fakeColumnarReader{
+			proj: fakeProjection{parts: []colpart.PartView{
+				fakePart{pk: pk1, rid: 1, val: 10},
+				fakePart{pk: pk2, rid: 2, val: 20},
+			}},
+			sealed: 2,
+		},
+	}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	s, err := New(source.TransactionalScan(src, src), acct, tbl, nil, &Options{Columnar: source.TransactionalColumnar(col)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, err := s.OpenTenant(kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs, err := s.Groups(ct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm := bitmap.NewRoaring()
+	bm.Add(1)
+	bm.Add(2)
+	var got []ids.RowID
+	for _, g := range gs {
+		if err := s.ReadPKs(ct, g, bm, func(rid ids.RowID, _ []byte) error {
+			got = append(got, rid)
+			return nil
+		}); err != nil {
+			t.Fatalf("ReadPKs: %v", err)
+		}
+	}
+	if !slices.Equal(got, []ids.RowID{2}) {
+		t.Fatalf("ReadPKs got row IDs %v, want [2] (dirty row 1 must be skipped)", got)
+	}
+}

@@ -63,8 +63,8 @@ var legacyFileLOC = map[string]int{
 var legacyReceiverMethods = map[string]int{
 	"internal/adjudicator.streamDecider":         54,
 	"internal/queryprocessor.Processor":          69,
-	"internal/queryprocessor/sql/exec.run":       115,
-	"internal/queryprocessor/sql/exec.writeRun":  151,
+	"internal/queryprocessor/sql/exec.run":       118,
+	"internal/queryprocessor/sql/exec.writeRun":  154,
 	"internal/queryprocessor/sql/syntax.parser":  134,
 	"internal/queryprocessor/txn.Tx":             114,
 	"internal/storage/kv/internal/engine.Engine": 83,

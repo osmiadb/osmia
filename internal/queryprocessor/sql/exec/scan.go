@@ -1318,7 +1318,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	where := usedWhere(bp.Where, env)
 
 	if clo := bp.CrossLinkOrder; clo != nil {
-		opts, semis, scope, empty, err := crossLinkOrderOptions(r, s, left, env, false)
+		opts, semis, scope, empty, err := r.crossLinkOrderOptions(s, left, env, false)
 		defer scope.release()
 		if err != nil || empty {
 			return err

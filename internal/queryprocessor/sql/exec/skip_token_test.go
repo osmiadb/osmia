@@ -62,7 +62,7 @@ func TestAPageWithNoRowAfterASkippedValueGoesBackOverItsGroup(t *testing.T) {
 			if i > 200 {
 				t.Fatalf("%s limit=%d: no last page after %d pages", sql, limit, i)
 			}
-			p := runPath(t, kv, proj, sql, nil, PageRequest{Size: 3, Token: token, ScanLimit: limit}, 0)
+			p := runPath(t, kv, proj, sql, nil, PageRequest{Size: 3, Token: token, ScanLimit: pageScanLimit(t, limit)}, 0)
 			if p.reason != "" {
 				t.Fatalf("%s limit=%d: a page fails with %s", sql, limit, p.reason)
 			}

@@ -175,7 +175,7 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 		rawSrc = types.Unalias(rawSrc)
 
 		if isNonEmptyInterface(rawSrc) {
-			if !isDstTP && isSamePackageSealedUnion(rawSrc, dst) {
+			if isSamePackageSealedUnion(rawSrc, dst) {
 				return
 			}
 			srcName, dstName := relTypeName(rawSrc), relTypeName(dst)
@@ -298,7 +298,8 @@ func isNonEmptyInterface(t types.Type) bool {
 
 // isStrictlyConcreteTypeParam reports whether tp's constraint restricts its
 // type set strictly to non-interface concrete types (via an explicit concrete
-// embedded type or a union whose every term is a non-interface type).
+// embedded type, a union whose every term is a non-interface type, or a nested
+// embedded interface that is itself strictly concrete).
 func isStrictlyConcreteTypeParam(tp *types.TypeParam) bool {
 	iface, ok := types.Unalias(tp.Constraint()).Underlying().(*types.Interface)
 	if !ok {

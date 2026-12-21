@@ -242,6 +242,11 @@ func okAllowed(s AllowSrc) {
 func okAllowedTP[S AllowSrc](s AllowSrc) S {
 	return s.(S)
 }
+
+func okNested[T interface{ union.ConcreteSet }](x any) (T, bool) {
+	v, ok := x.(T)
+	return v, ok
+}
 `)
 
 	// Non-anonymous interface-to-interface assertions in tests/helpers are allowed,

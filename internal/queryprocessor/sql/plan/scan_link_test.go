@@ -346,4 +346,110 @@ func TestMultiHopNullableCompositeShortcutAndCrossLinkOrder(t *testing.T) {
 	if !scBP.KeyOrdered || len(scBP.OrderBy) != 1 || scBP.ExtraNullWhere == nil {
 		t.Fatalf("applyCrossLinkOrder shortcut produced unexpected BitmapPlan: %+v", scBP)
 	}
+
+	itemsBMCols := bitmapColumns(items)
+	shortcutLC, ok := selShortcut.Order[0].Value.LinkColumn()
+	if !ok {
+		t.Fatal("expected LinkColumn for items.ms.project_id")
+	}
+	isNullPred := extractLinkIsNull(shortcutLC, itemsTbl, itemsBMCols, true, pkAndUniqueKeyDefs(items)[0], linkMatchExact)
+	if isNullPred == nil || !MatchBitmapPredicate(isNullPred, BitmapPredicateCases[bool]{
+		And:          func(*AndPred) bool { return false },
+		Or:           func(*OrPred) bool { return false },
+		Not:          func(*NotPred) bool { return false },
+		Optional:     func(*OptionalPred) bool { return false },
+		Eq:           func(*EqPred) bool { return false },
+		In:           func(*InPred) bool { return false },
+		InQuery:      func(*InQueryPred) bool { return false },
+		InArray:      func(*InArrayPred) bool { return false },
+		Range:        func(*RangePred) bool { return false },
+		IsNull:       func(p *IsNullPred) bool { return p.Pos == 2 && p.IndexID == itemsBMCols[2].indexID },
+		Has:          func(*HasPred) bool { return false },
+		HasAny:       func(*HasAnyPred) bool { return false },
+		HasAll:       func(*HasAllPred) bool { return false },
+		PK:           func(*PKPred) bool { return false },
+		Unique:       func(*UniquePred) bool { return false },
+		Link:         func(*LinkPred) bool { return false },
+		NotDistinct:  func(*NotDistinctPred) bool { return false },
+		TupleInQuery: func(*TupleInQueryPred) bool { return false },
+		SemiJoin:     func(*SemiJoinPred) bool { return false },
+	}) {
+		t.Fatalf("extractLinkIsNull local shortcut = %#v, want IsNullPred on ms_num (pos 2)", isNullPred)
+	}
+}
+
+func TestCrossLinkOrderCompositePKPagination(t *testing.T) {
+	tgt := catalog.NewTable(60)
+	tgtID, err := tgt.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgtR, err := tgt.AddColumn("r", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tgt.SetPrimaryKey("_pkey", []catalog.ColumnID{tgtID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tgt.AddIndex(tgtR); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := catalog.NewTable(61)
+	origA, err := orig.AddColumn("a", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origB, err := orig.AddColumn("b", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRef, err := orig.AddColumn("ref", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := orig.SetPrimaryKey("_pkey", []catalog.ColumnID{origA, origB}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orig.AddIndex(origRef); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orig.AddLink(catalog.Link{
+		ID:           1,
+		Name:         "l",
+		Columns:      []catalog.ColumnID{origRef},
+		TargetTable:  tgt.ID,
+		TargetSchema: "public",
+		TargetName:   "tgt",
+		Enforced:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cat := tables{"o": orig, "tgt": tgt}
+	origTbl := &bind.Table{TableRef: catalog.TableRef{Def: orig, Name: "public.o"}}
+	bmCols := bitmapColumns(orig)
+
+	for _, tc := range []struct {
+		sql  string
+		mode orderMode
+		want bool
+	}{
+		{sql: "SELECT o.a, o.b FROM o ORDER BY o.l.r, o.a, o.b", mode: orderPaginated, want: true},
+		{sql: "SELECT o.a, o.b FROM o ORDER BY o.l.r, o.a", mode: orderPaginated, want: false},
+		{sql: "SELECT o.a, o.b FROM o ORDER BY o.l.r, o.a", mode: orderRegular, want: true},
+	} {
+		sel := selectOf(t, cat, tc.sql)
+		cl, ok := planCrossLinkOrder(orderRequest{
+			table:   origTbl,
+			at:      Place{},
+			order:   sel.Order,
+			bmCols:  bmCols,
+			nonNull: nil,
+			mode:    tc.mode,
+		})
+		if ok != tc.want {
+			t.Fatalf("planCrossLinkOrder(%q, mode=%v) ok=%v, want %v (plan=%#v)", tc.sql, tc.mode, ok, tc.want, cl)
+		}
+	}
 }

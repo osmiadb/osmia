@@ -45,22 +45,24 @@ func (n *Join) Width() int {
 }
 
 // fromContext passes the query's WHERE clause and (for the first FROM item of
-// a non-grouped, non-DISTINCT, non-UNION query) ORDER BY and pagination hints
+// a non-grouped, non-DISTINCT, non-UNION query) ORDER BY and order mode hints
 // to a source planner.
+//
+//exhaustruct:enforce
 type fromContext struct {
-	where     *bind.Expr
-	order     []bind.SortKey
-	paginated bool
+	where *bind.Expr
+	order []bind.SortKey
+	mode  orderMode
 }
 
 // from returns the node of the rows of FROM of q for which its WHERE
 // holds: the rows of the query level. A query with no FROM has one row with
 // no column.
 func from(q *bind.Query) Node {
-	return fromOpts(q, false)
+	return fromOpts(q, orderRegular)
 }
 
-func fromOpts(q *bind.Query, paginated bool) Node {
+func fromOpts(q *bind.Query, mode orderMode) Node {
 	if len(q.From) == 0 {
 		return filtered(&OneRow{}, q)
 	}
@@ -72,10 +74,11 @@ func fromOpts(q *bind.Query, paginated bool) Node {
 	items := make([]JoinItem, len(q.From))
 	offset := 0
 	for i, item := range q.From {
-		ctx := fromContext{where: q.Where, paginated: paginated}
+		var order []bind.SortKey
 		if i == 0 {
-			ctx.order = scanOrder
+			order = scanOrder
 		}
+		ctx := fromContext{where: q.Where, order: order, mode: mode}
 		items[i] = JoinItem{Input: source(item, Place{Item: i, Offset: offset}, ctx)}
 		offset += len(item.Columns)
 	}
@@ -160,7 +163,7 @@ type Place struct {
 func source(item bind.FromItem, at Place, ctx fromContext) Node {
 	return bind.MatchSource(item.Source, bind.SourceHandlers[Node]{
 		Table: func(t *bind.Table) Node {
-			scan := buildScan(*t, item.At, ctx.where, ctx.order, ctx.paginated, at)
+			scan := buildScan(*t, item.At, ctx.where, ctx.order, ctx.mode, at)
 			return &scan
 		},
 		Stream: func(s *bind.Stream) Node {

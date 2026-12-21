@@ -142,3 +142,36 @@ func TestSelectAccessPathRankingAndFallback(t *testing.T) {
 		t.Fatal("shouldUseBitmap(nil, true) = true, want false")
 	}
 }
+
+func TestOrderOnlyBitmapPlanExactFlag(t *testing.T) {
+	tbl := uniques(t)
+	bt := bind.Table{Scoped: true, Schema: "public", Object: "t"}
+	bt.Def = tbl
+
+	for _, tc := range []struct {
+		sql       string
+		wantExact bool
+	}{
+		{sql: "SELECT * FROM t WHERE x + v > 5 ORDER BY w", wantExact: false},
+		{sql: "SELECT * FROM t ORDER BY w", wantExact: true},
+	} {
+		sel := boundOf(t, tbl, tc.sql, nil).(*bind.Select)
+		ap := selectAccessPath(selectScanRequest{
+			table:   &bt,
+			at:      Place{},
+			conds:   terms(sel.Where),
+			settled: nil,
+			order:   sel.Order,
+			mode:    orderRegular,
+		})
+		if !matchAccessPath(ap, accessPathCases[bool]{
+			FullPK:   func(fullPKAccess) bool { return false },
+			KeyRange: func(keyRangeAccess) bool { return false },
+			Bitmap: func(a bitmapAccess) bool {
+				return a.plan != nil && a.plan.Where == nil && a.plan.Exact == tc.wantExact
+			},
+		}) {
+			t.Fatalf("selectAccessPath(%q) = %#v, want order-only bitmapAccess with Exact=%v", tc.sql, ap, tc.wantExact)
+		}
+	}
+}

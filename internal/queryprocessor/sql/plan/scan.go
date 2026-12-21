@@ -490,14 +490,10 @@ func (s *Scan) ReadName() catalog.ReadName {
 
 // buildScan chooses the access path for reading table t at offset tableAt in
 // the SQL text, given the query's WHERE expression, optional ORDER BY keys,
-// pagination flag, and FROM place at.
-func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
+// order mode, and FROM place at.
+func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, mode orderMode, at Place) Scan {
 	conds := terms(where)
 	f := tenantFold(&t, at, conds)
-	mode := orderRegular
-	if paginated {
-		mode = orderPaginated
-	}
 	scan := Scan{Table: t, At: tableAt}
 	matchAccessPath(selectAccessPath(selectScanRequest{
 		table:   &t,

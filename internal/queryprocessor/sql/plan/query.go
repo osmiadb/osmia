@@ -171,7 +171,7 @@ func (b *builder) switchSelect(s *bind.Select) *Select {
 // pagedRoot returns the node of the rows of the paginated top-level query q
 // of a SELECT, and the plan of its page.
 func (b *builder) pagedRoot(q *bind.Query) (Node, *PagePlan) {
-	rows := fromOpts(q, true)
+	rows := fromOpts(q, orderPaginated)
 	var where *bind.Expr
 	scanNode := rows
 	if f, ok := rows.(*Filter); ok {

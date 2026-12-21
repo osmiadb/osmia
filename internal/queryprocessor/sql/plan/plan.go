@@ -424,7 +424,7 @@ func build(s bind.Statement, b *builder) Plan {
 		Update: func(s *bind.Update) Plan {
 			u := &Update{
 				Subplans:      b.nested(s.Nested),
-				Scan:          buildScan(s.Table, 0, s.Where, s.Order, false, Place{}),
+				Scan:          buildScan(s.Table, 0, s.Where, s.Order, orderRegular, Place{}),
 				Where:         s.Where.AsOptEval(),
 				Targets:       s.Targets,
 				Values:        bind.AsEvalSlice(s.Values),
@@ -439,7 +439,7 @@ func build(s bind.Statement, b *builder) Plan {
 		Delete: func(s *bind.Delete) Plan {
 			d := &Delete{
 				Subplans:  b.nested(s.Nested),
-				Scan:      buildScan(s.Table, 0, s.Where, s.Order, false, Place{}),
+				Scan:      buildScan(s.Table, 0, s.Where, s.Order, orderRegular, Place{}),
 				Where:     s.Where.AsOptEval(),
 				Returning: returningOf(s.Returning),
 			}

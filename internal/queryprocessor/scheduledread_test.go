@@ -88,7 +88,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 			id++
 			runInTenant(t, l, tx, tenant.Key{}, tc.read(), step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			tc.between()
-			err := l.commit(t.Context(), tx, l.adj.Commit)
+			err := commitTx(t.Context(), l, tx, l.adj.Commit)
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("the commit = %v, want no conflict", err)

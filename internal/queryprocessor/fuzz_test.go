@@ -28,6 +28,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -1077,7 +1078,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		proc:    proc,
 		clock:   clk,
 	}
-	sh.inFlightMax.Store(maxInProgress)
+	sh.inFlightMax.Store(slotgate.MaxInProgress)
 	return &cowShardNode{inst: sh, cancel: cancel}
 }
 
@@ -1139,6 +1140,8 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		Clock:       clk,
 		Router:      router,
 		Catalogs:    catalogs,
+		ShardID:     shardmap.MetaID,
+		Ref:         testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
 	})
 	if err != nil {
 		tb.Fatalf("start cow multi query processor: %v", err)
@@ -1250,6 +1253,8 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		Clock:       clk,
 		Router:      router,
 		Catalogs:    catalogs,
+		ShardID:     shardmap.MetaID,
+		Ref:         testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
 	})
 	if err != nil {
 		tb.Fatalf("start cloned cow multi query processor: %v", err)

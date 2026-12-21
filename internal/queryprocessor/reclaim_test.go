@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -382,7 +383,7 @@ const (
 )
 
 // oldVersionsGrowth holds a snapshot of a table of scaleRows rows for the
-// whole limit snapshotHoldMax, while it updates rate rows in each second, one
+// whole limit snapshots.HoldMax, while it updates rate rows in each second, one
 // row in each batch. The leader runs on the clock of the bubble, so the
 // leader time is the virtual time, and the snapshot reads its rows at its
 // limit. It returns the space that the files of the
@@ -423,7 +424,7 @@ func oldVersionsGrowth(t *testing.T, rate int) uint64 {
 			t.Fatalf("the snapshot reads %d rows, want %d", len(res[0].Rows), scaleRows)
 		}
 		n := 0
-		for range snapshotHoldMax / time.Second {
+		for range snapshots.HoldMax / time.Second {
 			for range rate {
 				batch(t, l, step("UPDATE u SET v = $p1 WHERE id = $p2", str(letters(r, scaleValue)), i64(int64(n%scaleRows))))
 				n++
@@ -437,7 +438,7 @@ func oldVersionsGrowth(t *testing.T, rate int) uint64 {
 		if end > start {
 			growth = end - start
 		}
-		t.Logf("%d updates in %s with a held snapshot: the files grew from %d to %d bytes", n, snapshotHoldMax, start, end)
+		t.Logf("%d updates in %s with a held snapshot: the files grew from %d to %d bytes", n, snapshots.HoldMax, start, end)
 	})
 	return growth
 }

@@ -9,11 +9,12 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -50,11 +51,10 @@ type conflictError struct {
 // narrow its range, and its path, as the row of EXPLAIN of the read gives
 // them, and, when b is not nil, the stepIndex of the statement of the batch
 // b that made the read. A batch sends its statements in one request, so the
-// index tells the client which statement it is. An
-// interactive transaction sends one statement at a time, and its errors have
-// no index: b is nil. The read of a definition has the object alone. The
-// read of an event name of a Stream has the kind of its key alone, as
-// EXPLAIN shows no row for it.
+// index tells the client which statement it is. An interactive transaction
+// sends one statement at a time, and its errors have no index: b is nil. The
+// read of a definition has the object alone. The read of an event name of a
+// Stream has the kind of its key alone, as EXPLAIN shows no row for it.
 func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 	var fields []dberr.FieldValue
 	if b != nil && r.InStep {
@@ -191,39 +191,34 @@ func (e conflictError) Unwrap() error {
 // other runs, or in a run alone.
 type send func(context.Context, commitrequest.Request) (commitrequest.Answer, error)
 
-// commit commits tx, and returns when the State Machine applied its entry. It
-// sends the commit request of tx with send. A transaction that wrote nothing
-// sends no request, and never conflicts.
+// commitCatalog commits tx, and returns when the State Machine applied its
+// entry. It sends the commit request of tx with send. A transaction that wrote
+// nothing sends no request, and never conflicts.
 //
 // The request holds the reads of tx and of the checks of its preconditions
-// on its snapshot. commit fails with conflictError when an entry after the
-// snapshot wrote into one of them, or dropped a table that tx used, and when
-// the Adjudicator no longer knows what such an entry wrote. When a
-// precondition does not hold, the request has no write, and commit fails
-// with the error of the precondition only when the request does not
+// on its snapshot. commitCatalog fails with conflictError when an entry after
+// the snapshot wrote into one of them, or dropped a table that tx used, and
+// when the Adjudicator no longer knows what such an entry wrote. When a
+// precondition does not hold, the request has no write, and commitCatalog
+// fails with the error of the precondition only when the request does not
 // conflict. A table that tx used and another transaction dropped makes the
 // statement that used it fail in the commit order, also when the statement
 // read no key of the table. The batch of tx then runs again.
 //
 // When the catalog changed after the snapshot, and the request does not
-// conflict, the Adjudicator answers BuildAgain. commit then builds the writes
-// of tx again from its rows, with the new catalog, and sends the request
-// again. It does not read again. A change of a definition that the writes
-// cannot follow without reads, such as the drop of a column that tx read,
-// makes the commit fail with conflictError, as a drop of the table does.
+// conflict, the Adjudicator answers BuildAgain. commitCatalog then builds the
+// writes of tx again from its rows, with the new catalog, and sends the
+// request again. It does not read again. A change of a definition that the
+// writes cannot follow without reads, such as the drop of a column that tx
+// read, makes the commit fail with conflictError, as a drop of the table does.
 //
 // When the fence of the tenant of tx moved after the checks of the fence of
-// tx, the Adjudicator refuses the request, and commit fails with
+// tx, the Adjudicator refuses the request, and commitCatalog fails with
 // TENANT_FENCED, or INVALID_STATE for an UNFENCE TENANT of a tenant that is
 // no longer fenced.
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
-func (p *Processor) commit(ctx context.Context, tx *txn.Tx, send send) error {
-	_, _, err := p.commitCatalog(ctx, tx, send)
-	return err
-}
-
 func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (ver logentry.LSN, committed bool, err error) {
 	if err := tx.CheckLive(); err != nil {
 		return 0, false, abort(tx, err)
@@ -236,7 +231,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 	if err != nil {
 		return 0, false, abort(tx, err)
 	}
-	req.Tenant = refTenant(tx.Tenant())
+	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
 	if p.holdsShared() {
 		if err = sharedData(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return 0, false, abort(tx, err)
@@ -271,7 +266,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 		}
 		// Each entry keeps more old versions for the live snapshots, so the
 		// snapshots that passed their limit end here.
-		p.snapshots.expire()
+		p.snapshots.Expire()
 		if err := p.applied(ctx, ans.Ticket); err != nil {
 			return 0, false, err
 		}
@@ -306,7 +301,7 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 	}
 	view, err := p.storage.View()
 	if err != nil {
-		return commitrequest.Request{}, stateStopped()
+		return commitrequest.Request{}, snapshots.StateStopped()
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
 	b := rowwrite.Builder{Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
@@ -351,20 +346,21 @@ func abort(tx *txn.Tx, err error) error {
 // tables: the Global Shard, or the one shard of a Query Processor with no
 // router.
 func (p *Processor) holdsShared() bool {
-	return !p.isTenantShard() && p.shardID != shardmap.MetaID
+	return p.sharedRefs.HoldsShared()
 }
 
 // sharedData sets the SharedDataDelta of req, the change of the bytes of
 // the data of the SHARED tables that the mutations of req make on the state
 // that get reads, whose catalog cat is, and marks the BitmapEdits of req on
 // the SHARED tables as Shared: the Adjudicator adds the change of their
-// chunks, which it makes. The change of the mutations is the sizes of the keys and the values of the rows, the row ID maps,
-// and the entries of the indexes and of the unique constraints of the
-// SHARED tables that they write, less the sizes of those that they replace
-// or delete. A deletion of a range counts as no change, and a key that an
-// earlier deletion of a range in mutations holds counts as absent before.
-// So the change is never less than the change that the entry makes. It
-// reads each key that mutations write once.
+// chunks, which it makes. The change of the mutations is the sizes of the
+// keys and the values of the rows, the row ID maps, and the entries of the
+// indexes and of the unique constraints of the SHARED tables that they write,
+// less the sizes of those that they replace or delete. A deletion of a range
+// counts as no change, and a key that an earlier deletion of a range in
+// mutations holds counts as absent before. So the change is never less than
+// the change that the entry makes. It reads each key that mutations write
+// once.
 func sharedData(req *commitrequest.Request, get func([]byte) ([]byte, bool, error), cat catalog.Reader) error {
 	tables := map[catalog.ObjectID]bool{}
 	shared := func(key []byte) (bool, error) {

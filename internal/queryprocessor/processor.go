@@ -7,29 +7,27 @@
 // quorum that the node is the leader, and gives the LSN of the last
 // committed entry. A node that cannot confirm it reads nothing, and the
 // request fails with LEADER_UNAVAILABLE: its state can miss a commit of a
-// new leader. A query reads its snapshot, and ends. A batch runs its statements in
-// a transaction over its snapshot, and sends the commit request of the
-// transaction to the Adjudicator. The Adjudicator decides the commits one at
-// a time, so the transactions are serializable in the order of the LSNs of
-// their entries. A batch that conflicts runs again from a new snapshot. A
-// short batch that keeps conflicting then runs alone, from its snapshot to
-// the append of its entry, so it commits. A long batch that keeps
+// new leader. A query reads its snapshot, and ends. A batch runs its
+// statements in a transaction over its snapshot, and sends the commit request
+// of the transaction to the Adjudicator. The Adjudicator decides the commits
+// one at a time, so the transactions are serializable in the order of the
+// LSNs of their entries. A batch that conflicts runs again from a new
+// snapshot. A short batch that keeps conflicting then runs alone, from its
+// snapshot to the append of its entry, so it commits. A long batch that keeps
 // conflicting fails with TX_CONFLICT.
 //
 // An interactive transaction lives across the messages of its client. The
 // server calls Transaction with the begin, and a function that reads the
 // messages. Transaction counts the transaction in progress, takes its
 // snapshot, and calls the function with an Interactive. The function runs
-// each statement as it arrives with Execute, which runs it as a statement
-// of a batch, and returns Commit or Rollback. Transaction then commits or
-// rolls back. So the API has no begin of a transaction in progress, and no
-// statement after the commit: the server refuses such messages. A failed
-// statement aborts the transaction, and a conflict at the commit fails it
-// with TX_CONFLICT: the server does not run the statements of the client
-// again. While the function waits for the next message, the end of the
-// context of the request aborts the transaction at once, and the commit of
-// another transaction aborts it when it held its snapshot past
-// snapshotHoldMax. Whatever ends the transaction, it ends once, and then
+// each statement as it arrives with Execute, which runs it as a statement of
+// a batch, and returns Commit or Rollback. Transaction then commits or rolls
+// back. A failed statement aborts the transaction, and a conflict at the
+// commit fails it with TX_CONFLICT: the server does not run the statements of
+// the client again. While the function waits for the next message, the end of
+// the context of the request aborts the transaction at once, and the commit
+// of another transaction aborts it when it held its snapshot past the
+// snapshot hold limit. Whatever ends the transaction, it ends once, and then
 // releases its snapshot and its count in progress.
 //
 // A commit returns after the State Machine applied its entry. So a
@@ -38,112 +36,98 @@
 //
 // A batch runs its structured Emits after its statements, in the same
 // transaction. The commit gives the events of a transaction their seq and
-// their times, so the results that show them are complete only at the
-// commit: the request of the commit completes the rows of RETURNING of each
-// EMIT, the events of the structured Emits, and the events of an
-// interactive transaction, when the Adjudicator decided it, and then writes
-// the record of the idempotency key with the completed response. An
-// interactive transaction returns the result of a statement before its
-// commit, so its RETURNING cannot read those values.
+// their times, so the results that show them are complete only at the commit:
+// the request of the commit completes the rows of RETURNING of each EMIT, the
+// events of the structured Emits, and the events of an interactive
+// transaction, when the Adjudicator decided it, and then writes the record of
+// the idempotency key with the completed response. An interactive transaction
+// returns the result of a statement before its commit, so its RETURNING
+// cannot read those values.
 //
 // A batch with an idempotency key holds its key on the leader while it is in
 // progress, so a second request with the key waits for it. Each run reads the
-// record of the key before its statements. A valid record ends the batch
-// with the first response, or with IDEMPOTENCY_KEY_REUSED. Otherwise the
-// commit writes the record in the entry of the batch: the hash of the
-// request, the commit time, the expiry time, and the response. The leader
-// removes the expired records every removalInterval, with ordinary deletes,
-// and counts the records. idempotency.go has the bytes of a record.
+// record of the key before its statements. A valid record ends the batch with
+// the first response, or with IDEMPOTENCY_KEY_REUSED. Otherwise the commit
+// writes the record in the entry of the batch: the hash of the request, the
+// commit time, the expiry time, and the response. The leader removes the
+// expired records periodically with ordinary deletes, and counts the records.
+// The internal/idempotency package owns the record codec, in-progress key
+// waits, record counter, and removal task.
 //
-// A snapshot gives its catalog version with its data. The statements read
-// the names and the definitions that they use from the decoded catalog of
-// that version, which the package catalog keeps, so a statement on an object
-// whose definition did not change decodes no definition.
+// A snapshot gives its catalog version with its data. The statements read the
+// names and the definitions that they use from the decoded catalog of that
+// version, which package catalog keeps, so a statement on an object whose
+// definition did not change decodes no definition.
 //
-// The Query Processor keeps the plans of the statements that it bound, in a
-// cache keyed by the catalog version, the TenantScope of the request, the
-// kind of the request, and the text of the statement (plancache.go). A plan
-// holds no tenant ID and nothing of the principal of the request: the run
-// of a statement takes the tenant of its transaction, and the values of its
-// parameters, from the request. So a request of each tenant of a tenant
-// type takes the plan that the first request bound, and skips the parse of
-// its names, the bind, and the planner. A new catalog version is a new key,
-// so a request never takes a plan of an older catalog. The cache keeps no
-// plan of DDL, of the statements of authentication, of the jobs, or of the
-// control statements, and no plan of a transaction that wrote the catalog.
-// It evicts the plans used least recently, in the goroutine of the request
-// that passes a bound. A batch that runs again after a conflict, on the same
-// catalog version, takes the plans of its run before. The key names a
-// whole catalog version: a key of the catalog keys that the bind read in
-// place of the version would keep the plans of a statement across a change
-// of an object that it does not use.
+// The Query Processor caches bound and planned statements in
+// internal/plancache, keyed by the catalog version, the TenantScope of the
+// request, the kind of the request, and the text of the statement. A plan
+// holds no tenant ID and nothing of the principal of the request. A new
+// catalog version is a new key, so a request never takes a plan of an older
+// catalog. The cache keeps no plan of DDL, authentication, job, or control
+// statements, and no plan of a transaction that wrote the catalog. It evicts
+// the plans used least recently in the caller's goroutine when a shard passes
+// its bound.
 //
-// A request of a tenant on a Tenant Shard reads the SHARED tables on a
-// snapshot of the projection of the Global Shard that the node keeps (Ref).
-// Each snapshot of a tenant on a Tenant Shard first waits for the commits of
-// the tenant whose reads of SHARED tables the node was checking. A Query and
-// a batch pin the snapshot of the projection first, after the projection
-// caught up with the Global Shard, then wait for those commits, and then pin
-// the snapshot of the Tenant Shard at or after its last committed entry. A
-// tenant write that read a SHARED row before a write of the Global Shard
-// comes before that write, so a request that reads the write of the Global
-// Shard reads the tenant write too. An interactive transaction records the
-// LSN of the projection when it begins, and pins the snapshot of the
-// projection at its first read of a SHARED table, as lazyShared says. A
-// request that reads no SHARED table pins no snapshot of the projection.
+// A request of a tenant on a Tenant Shard reads SHARED tables from a snapshot
+// of the projection of the Global Shard that the node keeps (Ref). The
+// internal/sharedrefs package determines whether a statement can read a
+// SHARED table and coordinates RefKV ticket barriers and aligned snapshots.
 //
-// The Query Processor of the Global Shard gives each commit request the
-// change of the bytes of the data of the SHARED tables that its mutations
-// make, and the Adjudicator keeps their limit with it.
+// A CROSS TENANT read-only Query runs over internal/multiview, which opens
+// linearizable snapshots in parallel across only the shards needed by the
+// bound query, fans out range scans in bounded chunks with a key-ordered
+// k-way merge, and routes point reads and REF path hops in O(1) to the owning
+// shard.
 //
-// A CROSS TENANT read-only Query (tenant == "") runs over MultiView, which
-// opens linearizable snapshots in parallel across only the shards needed by
-// the bound query (Meta for the catalog, Shard 0 for shared tables, and the
-// Data Shards for TENANT KEY tables or system.table_tenants), fans out range
-// scans in bounded chunks with a key-ordered k-way merge, and routes point
-// reads and REF path hops in O(1) to the owning shard. router.go holds the
-// routing of the shards, the catch-up of the catalog to
-// min_catalog_version, and the shards that a plan reads. multiview.go holds
-// the lifecycle of the snapshots of MultiView, opened in parallel, and the
-// routing of each key to its shard. multiscan.go holds the scans over
-// several shards: a heap merge of the forward scans, and a reverse scan in
-// chunks. multicol.go holds the columnar projection over the shards.
+// A query only reads. internal/multiview provides SingleView (implementing
+// exec.SnapshotContext) and MultiView (implementing
+// exec.ShardedSnapshotContext), using Snapshot-prefixed read methods with no
+// uncommitted-write overlay, no OCC read-set recording, and no write methods.
 //
-// A query only reads. queryRead implements exec.SnapshotContext and MultiView
-// implements exec.ShardedSnapshotContext, using Snapshot-prefixed read methods
-// with no uncommitted-write overlay, no OCC read-set recording, and no write
-// methods, so a read-write transaction cannot enter the pure-snapshot path and
-// the executor of a query cannot write. bind reads a narrower bindSource, so
-// the bind of a query over several shards reads the catalog of Meta through
-// metaBindView before the other snapshots open.
+// The Adjudicator is segregated into narrow caller-side role interfaces
+// (ObjectIDAllocator, NumberAllocator, NumberSaver, Committer, SerialRunner,
+// CommitWaiter, ClockSource, SharedRefBarrier, and FenceReader) composed by
+// Adjudicator for wiring at Start. Processor holds one Adjudicator so commits,
+// releases, and serial runs stay bound to the same instance, while internal
+// subsystems accept only the narrow role interfaces they call.
 //
-// Each batch, interactive transaction, and query has the account of its
-// request, of the class account.User. Each run of a batch, an interactive
-// transaction, and the read of a query, has the account of a transaction in
-// it, which ends the run when it holds its snapshot past snapshotHoldMax.
+// The packages under internal/ own the stateful subsystems:
+//   - internal/holdcounter: batch_hold and batch_hold_all test-port stalling
+//     flag shared across shards or owned privately.
+//   - internal/snapshots: View/Storage/Journal contracts, live snapshot
+//     registry, Handle lifecycle, and the stale-view defect switch.
+//   - internal/slotgate: in-flight slot accounting and drain coordination.
+//   - internal/plancache: sharded bounded LRU cache of bound plans.
+//   - internal/idempotency: record codec, key wait registry, record counter,
+//     response finalization, and background expired-record removal.
+//   - internal/sharedrefs: sealed shard topology roles, static SHARED-table
+//     reachability analysis, RefKV ticket barriers, and aligned shared
+//     snapshot opening.
+//   - internal/multiview: single-shard and multi-shard snapshot views,
+//     chunked scans, merge heaps, key routing, and columnar wrappers.
+//   - internal/interactive: interactive session lifecycle, cancellation hook,
+//     fence admission/rechecks, and lazy SHARED-table pinning.
+//   - internal/keyroute and internal/stepbind: key placement and step-result
+//     parameter binding.
 //
-// The packages under this one hold the parts of the Query Processor, each
-// above the next: sql runs the statements, txn holds a transaction over its
-// snapshot, catalog encodes and decodes the catalog, account counts what a
-// request holds and checks its time, and types holds the types of SQL and
-// their values.
+// The sibling packages under this one hold the SQL layers: sql runs the
+// statements, txn holds a transaction over its snapshot, catalog encodes and
+// decodes the catalog, account counts what a request holds and checks its
+// time, and types holds the types of SQL and their values.
 package queryprocessor
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 	"uuid"
 
-	"github.com/osmiadb/osmia/internal/closeonce"
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -152,6 +136,13 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/holdcounter"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
@@ -160,148 +151,118 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// Storage is the State Machine as the Query Processor asks it for
-// snapshots: the state at an LSN. The node passes it.
-type Storage interface {
-	// View returns a view of the last state that the State Machine applied.
-	// It fails after the State Machine stopped.
-	View() (View, error)
-	// Wait returns a channel that closes when the State Machine applied the
-	// entry at lsn, or stopped.
-	Wait(lsn logentry.LSN) <-chan struct{}
-	// Applied returns the LSN of the last entry that the State Machine
-	// applied. It fails after the State Machine stopped.
-	Applied() (logentry.LSN, error)
-}
+// Storage is the State Machine as the Query Processor asks it for snapshots.
+type Storage = snapshots.Storage
 
 // View is the state at one LSN. The caller closes it.
-type View interface {
-	// Get returns the value at key.
-	Get(key []byte) (value []byte, found bool, err error)
-	// Scan calls fn with each key from lower up to upper and its value, in
-	// the order of the keys. A nil upper is after every key.
-	Scan(lower, upper []byte, fn func(key, value []byte) error) error
-	// ScanReverse calls fn with each key from lower up to upper and its
-	// value, in the reverse order of the keys. A nil upper is after every
-	// key.
-	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
-	// Cursor returns a RangeCursor of the state. The caller closes it
-	// before the view.
-	Cursor() (cursor.RangeCursor, error)
-	// StreamEvent returns the bytes of the event at the position pos of the
-	// Stream id in the state.
-	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
-	// LSN returns the LSN of the state.
-	LSN() logentry.LSN
-	// CatalogVersion returns the catalog version of the state: the LSN of
-	// the last entry up to LSN that wrote or deleted a key of a kind of the
-	// catalog. The view reads it with LSN, from the state that it reads, so
-	// two views with one catalog version read the same catalog.
-	CatalogVersion() logentry.LSN
-	// Columnar returns the columnar projection of the state, and false when
-	// the view has none. The view holds the projection until it closes.
-	Columnar() (colpart.State, bool)
-	// Close ends the view.
-	Close() error
-}
+type View = snapshots.View
 
-// Journal is the Journal as a read asks it: for the LSN that the read must
-// see. The node passes it.
-type Journal interface {
-	// ReadLSN confirms with a quorum that the node is the leader, and
-	// returns the LSN of the last committed entry. A request reads the
-	// state at it or after it, so it reads every commit that returned
-	// before it started. It fails when the node cannot confirm the
-	// leadership, and the request must not read then.
-	ReadLSN(ctx context.Context) (logentry.LSN, error)
-}
+// Journal is the Journal as a read asks it for the LSN that the read must see.
+type Journal = snapshots.Journal
 
-// Adjudicator is the Adjudicator as a batch asks it: for an object ID, a
-// commit, and a run alone. The node passes it.
-type Adjudicator interface {
+// Snapshots is the registry of the live snapshots.
+type Snapshots = snapshots.Registry
+
+// Ref is the projection of the SHARED tables of the Global Shard on the node.
+type Ref = sharedrefs.Ref
+
+// ObjectIDAllocator allocates globally unique object IDs.
+type ObjectIDAllocator interface {
 	// NewObjectID returns an object ID that the instance never gave.
 	NewObjectID() (uint64, error)
+}
+
+// NumberAllocator allocates AUTO_INCREMENT and row ID counter numbers.
+type NumberAllocator interface {
 	// TakeNumber returns the next number of the counter of an
-	// AUTO_INCREMENT column that the mark m writes, a number that the
-	// counter never gave, or 0 when the counter gave limit, its highest
-	// number, to a transaction whose snapshot is at the LSN snapshot. The
-	// number is above floor, the number to which the transaction raises the
-	// counter at its commit. It fails with commitrequest.CounterDeleted
-	// when an entry after snapshot deleted the counter. It reads a counter
-	// that it does not hold with read. A statement of a run alone takes its
-	// numbers through the run.
+	// AUTO_INCREMENT column that the mark m writes, or 0 when the counter
+	// gave limit, to a transaction whose snapshot is at snapshot.
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
 	// TakeNumbersIfMatch atomically checks and commits every slot of takes,
 	// mutating no counter if any slot overflows its limit or mismatches Want.
 	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error)
-	// SaveNumbers returns when a committed entry holds the counter of each
-	// save at the number of the save or above it, so that no later term
-	// gives the number again.
+}
+
+// NumberSaver persists allocated AUTO_INCREMENT numbers before an interactive
+// statement returns its result.
+type NumberSaver interface {
+	// SaveNumbers returns when a committed entry holds each counter at or
+	// above the saved number.
 	SaveNumbers(ctx context.Context, saves []commitrequest.Save) error
-	// Commit decides the request, and answers it. It returns an error when
-	// the request did not run.
+}
+
+// Committer decides commit requests.
+type Committer interface {
+	// Commit decides req and answers it. It returns an error when the
+	// request did not run.
 	Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error)
+}
+
+// SerialRunner begins exclusive commit runs.
+type SerialRunner interface {
 	// Alone begins a run alone: until it ends, the Adjudicator decides no
 	// other request.
 	Alone(ctx context.Context) (Alone, error)
-	// Release records that the caller of the commit of the entry of ticket
-	// no longer waits for the entry.
+}
+
+// CommitWaiter coordinates waiting for committed entries and stopping waits on
+// shutdown.
+type CommitWaiter interface {
+	// Release records that the caller no longer waits for ticket's entry.
 	Release(ticket logentry.Ticket)
-	// StopWaiting ends the waits of the commits for the Journal, and
-	// returns the contexts of the commits that wait.
+	// StopWaiting ends the waits of commits for the Journal and returns
+	// their contexts.
 	StopWaiting() []context.Context
 	// Stopped returns a channel that closes when StopWaiting is called.
 	Stopped() <-chan struct{}
+}
+
+// ClockSource supplies monotonic leader time.
+type ClockSource interface {
 	// LeaderTime returns the leader time now. It does not go back.
 	LeaderTime() time.Time
-	// NewV7 returns a UUID of version 7 on the leader time. It is greater
-	// than every UUID that NewV7 returned before, and every UUID that a
-	// committed transaction of an earlier term wrote.
-	NewV7() uuid.UUID
-	// WaitRefTickets waits until each commit of the tenant tn whose reads
-	// of SHARED tables the node began to check before the call ended, or
-	// the State Machine applied its entry. It fails when ctx ends first.
+}
+
+// SharedRefBarrier waits for in-flight RefKV commit checks on a Tenant Shard.
+type SharedRefBarrier interface {
+	// WaitRefTickets waits until each commit of tn whose reads of SHARED
+	// tables the node began to check before the call ended or applied.
 	WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error
-	// WaitAllRefTickets waits as WaitRefTickets does, for the commits of
-	// every tenant.
+	// WaitAllRefTickets waits as WaitRefTickets does for every tenant.
 	WaitAllRefTickets(ctx context.Context) error
-	// TenantFence returns the fence of the tenant t as of the last entry
-	// that the Adjudicator appended, and whether t is fenced. It fails with
-	// LEADER_UNAVAILABLE when the node does not lead the shard.
+}
+
+// FenceReader reads the latest tenant fence from the Adjudicator.
+type FenceReader interface {
+	// TenantFence returns the fence of t as of the last appended entry and
+	// whether t is fenced.
 	TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error)
 }
 
-// Ref is the projection of the SHARED tables of the Global Shard on the
-// node, from which a Tenant Shard reads them. The node passes it.
-type Ref interface {
-	// ReadIndex confirms the leadership of the Global Shard, waits until
-	// the projection holds every entry that the Global Shard committed
-	// before the call, and returns the LSN that it then holds.
-	ReadIndex(ctx context.Context) (logentry.LSN, error)
-	// View returns a view of the last state of the projection.
-	View() (View, error)
-	// PublishedLSN returns the LSN of the last entry of the Global Shard
-	// that the projection holds. It does not wait.
-	PublishedLSN() logentry.LSN
-	// Wait waits until the projection holds the entry at lsn.
-	Wait(ctx context.Context, lsn logentry.LSN) error
-	// Check checks reads of the state of the projection at snapshot
-	// against the writes of the SHARED tables after it, as the
-	// CommitHistory of the Adjudicator does.
-	Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool)
+// Adjudicator composes the narrow leader roles backed by the Adjudicator.
+// Internal subsystems accept only the narrow role interfaces they call.
+type Adjudicator interface {
+	ObjectIDAllocator
+	NumberAllocator
+	NumberSaver
+	Committer
+	SerialRunner
+	CommitWaiter
+	ClockSource
+	SharedRefBarrier
+	FenceReader
+	// NewV7 returns a UUID of version 7 on the leader time.
+	NewV7() uuid.UUID
 }
 
 // Alone is a run alone.
 type Alone interface {
+	NumberAllocator
 	// LSN returns the LSN of the last entry before the run. The run reads
 	// the state at it.
 	LSN() logentry.LSN
 	// Commit decides the request of the run, and ends the run.
 	Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error)
-	// TakeNumber is that of the Adjudicator, for a statement of the run.
-	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
-	// TakeNumbersIfMatch is that of the Adjudicator, for a statement of the run.
-	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error)
 	// End ends the run. A call after the end does nothing.
 	End()
 }
@@ -338,53 +299,53 @@ type Config struct {
 	// Holding, when non-nil, shares the batch_hold active flag across shards
 	// so holding one batch does not block other shards.
 	Holding *atomic.Bool
-	// Ref is the projection of the SHARED tables, from which a Tenant Shard
-	// reads them. Only a Tenant Shard has it.
+	// Ref is the projection of the SHARED tables, from which Meta and Tenant
+	// Shards read them. Multi-shard Meta and Tenant Shards require a non-nil
+	// Ref.
 	Ref Ref
 }
 
-// Processor runs the batches and the queries. Its methods are safe for
+// Processor wires requests on the leader to the domain subsystems owning
+// snapshots, slots, plan caching, idempotency, shared refs, multi-shard views,
+// hold coordination, and interactive sessions. Its methods are safe for
 // concurrent use.
 type Processor struct {
-	// reader takes the snapshots. A query uses only it.
 	*reader
-	// adj decides the commits of the batches.
 	adj        Adjudicator
 	wall       clock.Clock
 	metrics    Metrics
 	router     ShardRouter
-	shardID    ids.ShardID
-	multiShard bool
-	// ref is the projection of the SHARED tables, or nil.
-	ref Ref
-	// holding points to the active batch_hold flag (either ownHolding or shared).
-	holding    *atomic.Bool
-	ownHolding atomic.Bool
-	// inProgress holds the keys of the records of the idempotency keys in
-	// progress.
-	inProgress keysInProgress
-	// records counts the records of the idempotency keys.
-	records *recordCount
+	sharedRefs *sharedrefs.Coordinator
+	batchHold  *holdcounter.Counter
+	inProgress idempotency.Keys
+	records    *idempotency.Counter
+	slots      *slotgate.Gate
+}
 
-	// mu guards the fields of the drain.
-	mu sync.Mutex
-	// active counts the transactions and the queries in progress.
-	active int
-	// kinds counts the transactions and the queries in progress of each
-	// kind of the metrics.
-	kinds map[string]int
-	// draining is true after Drain began. The Query Processor then starts
-	// no new transaction and no new query.
-	draining bool
-	// idle closes when active reaches 0 while Drain waits.
-	idle chan struct{}
+func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
+	switch {
+	case !multiShard:
+		return sharedrefs.SingleShard(), nil
+	case shardID == "":
+		return nil, errors.New("multi-shard processor requires non-empty shard ID")
+	case shardID == shardmap.MetaID:
+		return sharedrefs.MetaShard(ref)
+	case shardID == shardmap.GlobalID:
+		return sharedrefs.GlobalShard(), nil
+	default:
+		return sharedrefs.TenantShard(sharedrefs.TenantAccess{
+			ShardID: shardID,
+			Barrier: barrier,
+			Ref:     ref,
+		})
+	}
 }
 
 // Start starts the Query Processor of a leader. The State Machine must have
 // applied every entry that the Journal committed. When the state has no
 // catalog, Start commits the entry that starts it.
 func Start(ctx context.Context, c Config) (*Processor, error) {
-	committed, err := readLSN(ctx, c.Journal)
+	committed, err := snapshots.ReadLSN(ctx, c.Journal)
 	if err != nil {
 		return nil, fmt.Errorf("start the leader: %w", err)
 	}
@@ -403,34 +364,50 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	if catalogs == nil {
 		catalogs = catalog.NewVersions()
 	}
+	metrics := c.Metrics
+	if metrics == nil {
+		metrics = noMetrics{}
+	}
+	adj := c.Adjudicator
+	multiShard := c.Router != nil
+	role, err := shardRoleOf(multiShard, c.ShardID, adj, c.Ref)
+	if err != nil {
+		return nil, fmt.Errorf("start the leader: %w", err)
+	}
 	p := &Processor{
-		adj:        c.Adjudicator,
-		wall:       c.Clock,
-		metrics:    c.Metrics,
-		router:     c.Router,
-		shardID:    c.ShardID,
-		multiShard: c.Router != nil,
-		ref:        c.Ref,
-		holding:    c.Holding,
-		kinds:      map[string]int{},
+		adj:       adj,
+		wall:      c.Clock,
+		metrics:   metrics,
+		router:    c.Router,
+		batchHold: holdcounter.New(c.Holding),
+		records:   idempotency.NewCounter(metrics.IdempotencyRecords),
+		slots:     slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
 	}
-	if p.holding == nil {
-		p.holding = &p.ownHolding
-	}
-	p.reader = newReader(c.Journal, c.Storage, c.Adjudicator.LeaderTime, services{
-		v7:        c.Adjudicator.NewV7,
-		server:    c.Server,
-		sysLookup: p.systemLookup,
-		sysShard:  p.systemShardLookup,
+	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
+		v7:     adj.NewV7,
+		server: c.Server,
+		sysLookup: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
+			return multiview.SystemLookupFunc(mvRouterAdapter{p.router}, ctx, tn, localLook)
+		},
+		sysShard: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
+			return multiview.SystemShardLookupFunc(mvRouterAdapter{p.router}, ctx, tn, localLook)
+		},
 	})
 	p.catalogs = catalogs
 	if p.router == nil {
 		p.router = singleShardRouter{shard: singleShard{reader: p.reader}}
 	}
-	if p.metrics == nil {
-		p.metrics = noMetrics{}
-	}
-	p.records = &recordCount{metrics: p.metrics}
+	p.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+		Role:              role,
+		Snapshots:         p.snapshots,
+		Catalogs:          p.catalogs,
+		Now:               p.now,
+		ReadLSN:           p.readLSN,
+		ConfirmedSnapshot: p.confirmedSnapshot,
+		SnapshotAt:        p.snapshot,
+		CatchUpCatalog:    p.router.CatchUpCatalog,
+		MinCatalogVersion: minCatalogVersion,
+	})
 	if !found && !c.SkipBootstrap {
 		if err := p.bootstrap(ctx, committed); err != nil {
 			return nil, fmt.Errorf("start the leader: %w", err)
@@ -441,8 +418,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 
 // HighestObjectID returns the highest object ID that the instance gave, from
 // the last state of s. When the state has no catalog, it returns the ID that
-// the entry that starts the catalog gives. The Adjudicator of a term starts
-// at it.
+// the entry that starts the catalog gives.
 func HighestObjectID(s Storage) (ids.ObjectID, error) {
 	highest, found, err := idCounter(s)
 	if err != nil {
@@ -454,8 +430,6 @@ func HighestObjectID(s Storage) (ids.ObjectID, error) {
 	return highest, nil
 }
 
-// idCounter returns the highest object ID that the id_counter key of the last
-// state holds, and false when the state has no such key.
 func idCounter(s Storage) (catalog.ObjectID, bool, error) {
 	view, err := s.View()
 	if err != nil {
@@ -470,10 +444,6 @@ func idCounter(s Storage) (catalog.ObjectID, bool, error) {
 	return highest, err == nil, err
 }
 
-// bootstrap commits the entry that starts the catalog, on the empty state at
-// lsn, and waits until the State Machine applied it. The entry writes the
-// counter of the object IDs at catalog.PublicID, which HighestObjectID gives
-// for the empty state.
 func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
 	mutations, err := catalog.Bootstrap()
 	if err != nil {
@@ -501,18 +471,15 @@ func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
 func (p *Processor) Snapshots() *Snapshots { return p.snapshots }
 
 // CatalogVersions returns the number of the catalog versions whose decoded
-// catalog the Query Processor keeps: the newest version that a snapshot
-// took, and each version that a live snapshot holds.
+// catalog the Query Processor keeps.
 func (p *Processor) CatalogVersions() int { return p.catalogs.Len() }
 
 // CatalogBytes returns the size of the catalog of the last state that the
-// State Machine applied: the sum of the sizes of the encoded definitions of
-// its objects. It reads every definition once for each catalog version, and
-// gives the size that it read before for a version that it read before.
+// State Machine applied.
 func (p *Processor) CatalogBytes() (int64, error) {
 	view, err := p.storage.View()
 	if err != nil {
-		return 0, stateStopped()
+		return 0, snapshots.StateStopped()
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
 	n, err := v.Bytes(view.Scan)
@@ -520,217 +487,70 @@ func (p *Processor) CatalogBytes() (int64, error) {
 	return n, errors.Join(err, view.Close())
 }
 
-// newTx returns the transaction of the request req that reads s.
-func (p *Processor) newTx(s *snapshot, req *account.Request) *txn.Tx {
-	return txn.New(s, leader{p: p}, req)
+// RecountIdempotencyRecords tells p that its state changed in a way that its
+// commits do not track, invalidating any in-progress removal scan count.
+func (p *Processor) RecountIdempotencyRecords() { p.records.Invalidate() }
+
+// Removal returns the background expired-record removal task across all shards
+// of p. wake wakes the executor that drives Step.
+func (p *Processor) Removal(wake func()) *idempotency.Removal {
+	return idempotency.NewRemoval(idempotency.RemovalDeps{
+		Shards: func() []idempotency.RemovalShard {
+			procs := p.allShardProcessors()
+			out := make([]idempotency.RemovalShard, len(procs))
+			for i, sp := range procs {
+				out[i] = idempotency.RemovalShard{
+					Clock:     sp.adj,
+					Committer: sp.adj,
+					Keys:      &sp.inProgress,
+					Records:   sp.records,
+					ReadLSN:   sp.readLSN,
+					ViewAt:    sp.view,
+					Applied:   sp.applied,
+				}
+			}
+			return out
+		},
+		Now:  p.wall.Now,
+		Wake: wake,
+	})
 }
 
-// newTxWithShared returns the transaction of the request req that reads Data
-// Shard keys from s and SHARED-table keys from shared (when non-nil).
-func (p *Processor) newTxWithShared(s, shared *snapshot, req *account.Request) *txn.Tx {
+func (p *Processor) newTxWithShared(s, shared *snapshots.Handle, req *account.Request) *txn.Tx {
 	if shared == nil {
-		return txn.New(s, leader{p: p}, req)
+		return txn.New(s, p.txLeader(nil), req)
 	}
-	return txn.NewWithShared(s, shared, leader{p: p}, req)
+	return txn.NewWithShared(s, shared, p.txLeader(nil), req)
 }
 
-// isTenantShard reports whether p is a multi-shard Tenant Shard (neither
-// Meta nor the Global Shard), which reads SHARED tables from the projection.
-func (p *Processor) isTenantShard() bool {
-	return p.multiShard && p.shardID != "" && p.shardID != shardmap.GlobalID && p.shardID != shardmap.MetaID
-}
-
-// refTenant returns the tenant of the keys of tn.
-func refTenant(tn tenant.Key) keyspace.Tenant {
-	if id, ok := tn.Get(); ok {
-		return keyspace.ForTenant(tn.TypeID(), id)
-	}
-	return keyspace.NoTenant()
-}
-
-// tenantSnapshot returns the snapshot of a request of the tenant tn, as
-// confirmedSnapshot does. On a Tenant Shard, it first waits for each commit
-// of tn whose reads of SHARED tables the node was checking, so that the
-// snapshot holds the entry of each such commit that read a state of the
-// SHARED tables before a later write of the Global Shard. It talks to no
-// other shard.
-func (p *Processor) tenantSnapshot(ctx context.Context, tn tenant.Key, minLSN logentry.LSN) (*snapshot, error) {
-	if p.isTenantShard() {
-		if err := p.adj.WaitRefTickets(ctx, refTenant(tn)); err != nil {
-			return nil, err
-		}
-	}
-	return p.confirmedSnapshot(ctx, minLSN)
-}
-
-// openRefSnapshot catches the projection of the SHARED tables up with the
-// Global Shard, and returns a snapshot of it, in the registry of the live
-// snapshots of p.
-func (p *Processor) openRefSnapshot(ctx context.Context) (*snapshot, error) {
-	if _, err := p.ref.ReadIndex(ctx); err != nil {
-		return nil, err
-	}
-	return p.refSnapshot()
-}
-
-// refSnapshot returns a snapshot of the last state of the projection of the
-// SHARED tables, in the registry of the live snapshots of p.
-func (p *Processor) refSnapshot() (*snapshot, error) {
-	view, err := p.ref.View()
-	if err != nil {
-		return nil, stateStopped()
-	}
-	return &snapshot{
-		View:      view,
-		entry:     p.snapshots.add(view.LSN(), p.now()),
-		snapshots: p.snapshots,
-		catalog:   p.catalogs.Take(view.CatalogVersion()),
-		catalogs:  p.catalogs,
-	}, nil
-}
-
-// alignSharedSnapshot returns the snapshots of a request of the tenant tn
-// on a Tenant Shard that s pinned: the snapshot of the Tenant Shard, and
-// the snapshot of the projection of the SHARED tables when need(s) returns
-// true. When need(s) returns false, it reads no SHARED table, and returns
-// s. Otherwise it pins the snapshot of the projection first, and then the
-// snapshot of the Tenant Shard with afterShared, with the catalog_version
-// of the snapshot that need decided on, respecting min_catalog_version and
-// catching up whichever shard lags. When the catalog_versions differ, it
-// pins both again, and need decides again. minLSN is the LSN that the
-// snapshot of the Tenant Shard must be at or after. On error, s is closed.
-func (p *Processor) alignSharedSnapshot(ctx context.Context, tn tenant.Key, s *snapshot, minLSN logentry.LSN, need func(*snapshot) (bool, error)) (*snapshot, *snapshot, error) {
-	if !p.isTenantShard() {
-		return s, nil, nil
-	}
-	for {
-		ok, err := need(s)
-		if err != nil {
-			return nil, nil, errors.Join(err, s.Close())
-		}
-		if !ok {
-			return s, nil, nil
-		}
-		sVer := s.CatalogVersion()
-		minVer, _ := minCatalogVersion(ctx)
-		targetVer := max(minVer, sVer)
-		if err := p.router.CatchUpCatalog(ctx, targetVer, shardmap.GlobalID); err != nil {
-			return nil, nil, errors.Join(err, s.Close())
-		}
-		shared, err := p.openRefSnapshot(ctx)
-		if err != nil {
-			return nil, nil, errors.Join(err, s.Close())
-		}
-		s, err = p.afterShared(ctx, tn, s, minLSN)
-		if err != nil {
-			return nil, nil, errors.Join(err, shared.Close())
-		}
-		// need decided on the catalog at sVer, which both snapshots must have.
-		gVer, dVer := shared.CatalogVersion(), s.CatalogVersion()
-		if gVer == sVer && dVer == sVer {
-			return s, shared, nil
-		}
-		target := max(targetVer, sVer, gVer, dVer)
-		if cerr := errors.Join(s.Close(), shared.Close()); cerr != nil {
-			return nil, nil, cerr
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		if err := p.router.CatchUpCatalog(ctx, target, p.shardID, shardmap.GlobalID); err != nil {
-			return nil, nil, err
-		}
-		s, err = p.tenantSnapshot(ctx, tn, minLSN)
-		if err != nil {
-			return nil, nil, err
-		}
+func (p *Processor) txLeader(alone Alone) leader {
+	return leader{
+		ids:         p.adj,
+		num:         p.adj,
+		alone:       alone,
+		waitApplied: p.waitApplied,
+		storage:     p.storage,
 	}
 }
 
-// afterShared returns the snapshot of the Tenant Shard of a request of the
-// tenant tn that pinned its snapshot of the projection before the call: it
-// waits for the commits of tn whose reads of SHARED tables the node was
-// checking, and returns a snapshot at or after minLSN and the last
-// committed entry. It returns s when s is at or after them, and closes s
-// otherwise. On error, s is closed.
-func (p *Processor) afterShared(ctx context.Context, tn tenant.Key, s *snapshot, minLSN logentry.LSN) (*snapshot, error) {
-	if err := p.adj.WaitRefTickets(ctx, refTenant(tn)); err != nil {
-		return nil, errors.Join(err, s.Close())
-	}
-	committed, err := p.readLSN(ctx)
-	if err != nil {
-		return nil, errors.Join(err, s.Close())
-	}
-	lsn := max(committed, minLSN)
-	if s.LSN() >= lsn {
-		return s, nil
-	}
-	if err := s.Close(); err != nil {
-		return nil, err
-	}
-	return p.snapshot(ctx, lsn, false)
-}
-
-// newRequest returns the account of a request of a client with the tenant
-// ID tn, which ctx cancels.
 func newRequest(ctx context.Context, tn tenant.Key) *account.Request {
 	return account.NewRequest(ctx, tn, account.User)
 }
 
-// stateStopped is the error of a transaction or a query that cannot read
-// the state, because the State Machine stopped after a failed write or
-// closed.
-// readLSN returns the LSN of the last committed entry of j, after j
-// confirmed with a quorum that the node is the leader. It fails with the
-// error of ctx when ctx ends first, and with LEADER_UNAVAILABLE when j
-// cannot confirm the leadership: a read on the state of the node then can
-// miss a commit of another leader, so the request reads nothing.
-func readLSN(ctx context.Context, j Journal) (logentry.LSN, error) {
-	lsn, err := j.ReadLSN(ctx)
-	switch {
-	case err == nil:
-		return lsn, nil
-	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
-		return 0, err
-	}
-	return 0, dberr.New(reasons.LeaderUnavailable, "the node could not confirm with a quorum that it is the leader, so it reads no state that can miss a commit")
-}
-
-func stateStopped() error {
-	return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transaction and no query")
-}
-
-// reader takes the snapshots that the requests read: the state of the State
-// Machine at an LSN that the Journal committed. It does not use the
-// Adjudicator, so a query runs without it.
+// reader takes snapshots of storage at LSNs committed by journal without
+// touching the Adjudicator.
 type reader struct {
-	journal Journal
-	storage Storage
-	// now gives the leader time of the snapshots.
-	now func() time.Time
-	// lead gives the UUIDs of uuidv7() and uuidv4(), and the state of the
-	// server, to the statements of the leader: the statements of every
-	// transaction and every query.
+	journal   Journal
+	storage   Storage
+	now       func() time.Time
 	lead      exec.Leader
-	snapshots *Snapshots
-	// catalogs keeps the decoded catalog of the catalog versions of the
-	// snapshots.
-	catalogs *catalog.Versions
-	// stale is the view that a defect of the test-only build gives to the
-	// next snapshot, or nil. staleMu guards it.
-	staleMu sync.Mutex
-	stale   View
-	// plans is the cache of the plans of the statements of the Processor.
-	plans *planCache
-	// held is the working memory in bytes that each statement of a query
-	// holds from its start. It is 0 in the server. A test of the package
-	// sets it, so that a query reaches the limit of the working memory with
-	// small rows.
-	held int
+	snapshots *snapshots.Registry
+	catalogs  *catalog.Versions
+	stale     snapshots.StaleDefect
+	plans     *plancache.Cache
+	held      int
 }
 
-// statement returns the account of the statement of a query in tx, which
-// holds r.held bytes of working memory from its start.
 func (r *reader) statement(tx *account.Transaction) (*account.Statement, error) {
 	st := tx.Statement()
 	if r.held > 0 {
@@ -741,17 +561,18 @@ func (r *reader) statement(tx *account.Transaction) (*account.Statement, error) 
 	return st, nil
 }
 
-// newReader returns the reader of the snapshots of storage at the LSNs that
-// journal committed, which measures the limit of a snapshot in the leader
-// time that now gives. Its statements take their UUIDs and the state of
-// the server from lead.
 func newReader(journal Journal, storage Storage, now func() time.Time, lead exec.Leader) *reader {
-	return &reader{journal: journal, storage: storage, now: now, lead: lead, snapshots: newSnapshots(now), catalogs: catalog.NewVersions(), plans: &planCache{}}
+	return &reader{
+		journal:   journal,
+		storage:   storage,
+		now:       now,
+		lead:      lead,
+		snapshots: snapshots.NewRegistry(now),
+		catalogs:  catalog.NewVersions(),
+		plans:     &plancache.Cache{},
+	}
 }
 
-// services is what the leader gives the statements: the UUIDs of version 7
-// from v7, those of version 4 from the random bytes of the operating
-// system, and the state of the server.
 type services struct {
 	v7        func() uuid.UUID
 	server    sysview.Server
@@ -759,10 +580,8 @@ type services struct {
 	sysShard  func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc
 }
 
-func (s services) NewV7() uuid.UUID { return s.v7() }
-
-func (services) NewV4() uuid.UUID { return uuid.NewV4() }
-
+func (s services) NewV7() uuid.UUID       { return s.v7() }
+func (services) NewV4() uuid.UUID         { return uuid.NewV4() }
 func (s services) Server() sysview.Server { return s.server }
 
 func (s services) SystemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
@@ -779,86 +598,22 @@ func (s services) SystemShardLookup(ctx context.Context, tn tenant.Key, localLoo
 	return s.sysShard(ctx, tn, localLook)
 }
 
-// snapshot is a view of the state at one LSN, its entry in the registry of
-// the live snapshots, and the decoded catalog of its catalog version, which
-// it holds. It is the txn.Snapshot of a transaction.
-type snapshot struct {
-	View
-	entry     *Snapshot
-	snapshots *Snapshots
-	catalog   *catalog.Version
-	catalogs  *catalog.Versions
-	// closed makes the release of Close run once.
-	closed closeonce.Once
-}
-
-// Taken returns the leader time at which the leader took the snapshot.
-func (s *snapshot) Taken() time.Time { return s.entry.Taken }
-
-// Catalog returns the decoded catalog of the catalog version of the state.
-func (s *snapshot) Catalog() *catalog.Version { return s.catalog }
-
-// Check returns SNAPSHOT_EXPIRED when the transaction held the snapshot past
-// its limit.
-func (s *snapshot) Check() error { return s.snapshots.check(s.entry, holderTransaction) }
-
-var _ txn.Snapshot = (*snapshot)(nil)
-
-// Columnar returns the columnar projection of the state of the view of s,
-// and false when the view has none.
-func (s *snapshot) Columnar() (txn.ColumnarReader, bool) {
-	state, ok := s.View.Columnar()
-	if !ok {
-		return nil, false
-	}
-	return txn.StateReader(state), true
-}
-
-// snapshotView is the snapshot s as a View, whose Close closes s.
-type snapshotView struct{ *snapshot }
-
-// Columnar returns the columnar projection of the view of s.
-func (v snapshotView) Columnar() (colpart.State, bool) { return v.View.Columnar() }
-
-// Close removes the snapshot from the registry, releases its catalog, and
-// closes its view. A second Close does nothing, and returns nil, so that it
-// releases no entry, catalog, or view of another snapshot.
-func (s *snapshot) Close() error {
-	return s.closed.Do(func() error {
-		s.snapshots.release(s.entry)
-		s.catalogs.Release(s.catalog)
-		return s.View.Close()
-	})
-}
-
-// snapshot waits until the State Machine applied the entries up to lsn, and
-// returns a view of the state with its entry in the registry. alone is true
-// for the snapshot of a run alone. The caller closes the snapshot.
-func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*snapshot, error) {
+func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*snapshots.Handle, error) {
 	view, err := r.view(ctx, lsn)
 	if err != nil {
 		return nil, err
 	}
 	if !alone {
-		view = r.staleView(view)
+		view = r.stale.Apply(r.storage, view)
 	}
-	return &snapshot{
-		View:      view,
-		entry:     r.snapshots.add(view.LSN(), r.now()),
-		snapshots: r.snapshots,
-		catalog:   r.catalogs.Take(view.CatalogVersion()),
-		catalogs:  r.catalogs,
-	}, nil
+	return snapshots.OpenHandle(view, r.snapshots, r.now(), r.catalogs), nil
 }
 
-// readLSN returns the LSN of the last committed entry, which the Journal
-// confirmed with a quorum, as readLSN of the Journal of r does.
-func (r *reader) readLSN(ctx context.Context) (logentry.LSN, error) { return readLSN(ctx, r.journal) }
+func (r *reader) readLSN(ctx context.Context) (logentry.LSN, error) {
+	return snapshots.ReadLSN(ctx, r.journal)
+}
 
-// confirmedSnapshot confirms the leadership with readLSN, and returns a
-// snapshot at the LSN that readLSN gives, or at minLSN when it is later. It
-// opens no snapshot when readLSN fails.
-func (r *reader) confirmedSnapshot(ctx context.Context, minLSN logentry.LSN) (*snapshot, error) {
+func (r *reader) confirmedSnapshot(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 	lsn, err := r.readLSN(ctx)
 	if err != nil {
 		return nil, err
@@ -866,23 +621,17 @@ func (r *reader) confirmedSnapshot(ctx context.Context, minLSN logentry.LSN) (*s
 	return r.snapshot(ctx, max(lsn, minLSN), false)
 }
 
-// view waits until the State Machine applied the entries up to lsn, and
-// returns a view of the state. The view is not a snapshot of a transaction
-// or a query: it has no entry in the registry of the live snapshots, and no
-// limit. The caller closes it.
 func (r *reader) view(ctx context.Context, lsn logentry.LSN) (View, error) {
 	if err := r.waitApplied(ctx, lsn); err != nil {
 		return nil, err
 	}
 	view, err := r.storage.View()
 	if err != nil {
-		return nil, stateStopped()
+		return nil, snapshots.StateStopped()
 	}
 	return view, nil
 }
 
-// waitApplied waits until the State Machine applied the entries up to lsn.
-// It fails when ctx ends first, and when the State Machine stopped.
 func (r *reader) waitApplied(ctx context.Context, lsn logentry.LSN) error {
 	select {
 	case <-r.storage.Wait(lsn):
@@ -890,13 +639,11 @@ func (r *reader) waitApplied(ctx context.Context, lsn logentry.LSN) error {
 		return ctx.Err()
 	}
 	if _, err := r.storage.Applied(); err != nil {
-		return stateStopped()
+		return snapshots.StateStopped()
 	}
 	return nil
 }
 
-// checkPageStatement validates request-level pagination parameters and statement
-// shape without computing the query fingerprint.
 func checkPageStatement(parsed *syntax.Parsed, pageSize uint32, pageToken string) error {
 	if pageSize == 0 {
 		if pageToken != "" {
@@ -914,8 +661,6 @@ func checkPageStatement(parsed *syntax.Parsed, pageSize uint32, pageToken string
 	return nil
 }
 
-// buildPageRequest validates request-level pagination parameters and computes
-// the query fingerprint when pageSize > 0.
 func buildPageRequest(parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pageSize uint32, pageToken string) (exec.PageRequest, error) {
 	if err := checkPageStatement(parsed, pageSize, pageToken); err != nil {
 		return exec.PageRequest{}, err
@@ -930,13 +675,8 @@ func buildPageRequest(parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pag
 	}, nil
 }
 
-// ResolveTenant returns the tenant that a request names with the name of a
-// tenant type typ and the tenant ID id, as tenant.Resolve does: the zero
-// Key when both are empty. It finds the tenant type in the catalog of Meta,
-// after Meta applied each entry that it committed before the call: the
-// named type, or the only tenant type of the catalog when typ is empty. It
-// reads only the catalog, and not whether the tenant has data. of names the
-// field of the request in the messages.
+// ResolveTenant resolves typ and id in Meta's catalog after Meta applied its
+// committed entries.
 func (p *Processor) ResolveTenant(ctx context.Context, typ, id string, of dberr.Msg) (tenant.Key, error) {
 	if typ == "" && id == "" {
 		return tenant.Key{}, nil
@@ -946,7 +686,7 @@ func (p *Processor) ResolveTenant(ctx context.Context, typ, id string, of dberr.
 	}
 	v, err := p.router.Meta().Storage().View()
 	if err != nil {
-		return tenant.Key{}, stateStopped()
+		return tenant.Key{}, snapshots.StateStopped()
 	}
 	cv := p.catalogs.Take(v.CatalogVersion())
 	k, err := tenant.Resolve(catalogTypes{c: cv.Reader(v.Get), v: cv, scan: v.Scan}, typ, id, of)
@@ -957,16 +697,12 @@ func (p *Processor) ResolveTenant(ctx context.Context, typ, id string, of dberr.
 	return k, err
 }
 
-// catalogTypes finds the types of the catalog c for tenant.Resolve. v is
-// the catalog version of c, and scan reads its state.
 type catalogTypes struct {
 	c    catalog.Reader
 	v    *catalog.Version
 	scan catalog.Scan
 }
 
-// OnlyTenantType returns the number of the tenant types of the catalog, and
-// the tenant type when the catalog has one.
 func (t catalogTypes) OnlyTenantType() (tenant.Type, int, error) {
 	ids, err := t.v.TenantTypeIDs(t.scan)
 	if err != nil || len(ids) != 1 {
@@ -983,7 +719,6 @@ func (t catalogTypes) OnlyTenantType() (tenant.Type, int, error) {
 	return tenant.Type{ID: nt.ID, Tenant: nt.IsTenant, Base: nt.Base.Kind()}, 1, nil
 }
 
-// Type returns the type name in the namespace schema.
 func (t catalogTypes) Type(schema, name types.ValidName) (tenant.Type, error) {
 	ns, found, err := t.c.Name(catalog.NoNamespace, schema.String())
 	if err != nil {

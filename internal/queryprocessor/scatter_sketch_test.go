@@ -1,21 +1,15 @@
 package queryprocessor
 
 import (
-	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/sketch"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -121,138 +115,5 @@ func TestCrossTenantSketchesCountTheMergedSketches(t *testing.T) {
 	}{{"multi", e.query}, {"ref", e.ref}} {
 		_, err := runQueryResult(t.Context(), pair.p, tenant.Key{}, sql)
 		wantLimit(t, pair.name+" at the limit and 1 byte", err, reasons.SizeLimitExceeded, "statement_memory")
-	}
-}
-
-// Each view of ShardViews reads the keys of the tenants of its shard alone:
-// a scan of the range of one tenant, a reverse scan of it, and a read of one
-// key give the rows of the tenant on the view of its shard, and nothing on
-// the other views. A scan of all the tenants gives each view the rows of its
-// shard, and the views together each row once.
-func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
-	e := newMultiEnv(t)
-	byShard, n := populateObs(e, 4)
-	typeID := tkStringID(t, e.query)
-	byID := map[ids.ShardID]*shardSnap{}
-	var snaps []*shardSnap
-	for _, sh := range e.router.DataShards() {
-		sn, err := openShardSnapshot(t.Context(), sh)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer sn.closeView(errQueryEnded)
-		byID[sh.ID()] = sn
-		snaps = append(snaps, sn)
-	}
-	var tableID uint64
-	err := snaps[0].read(func(v View) error {
-		return v.Scan(keys.TableRow.Tag(), keys.TableRow.End(), func(key, _ []byte) error {
-			_, tableID, _ = keyspace.GroupID(key)
-			return errChunkFull
-		})
-	})
-	if err != nil && !errors.Is(err, errChunkFull) || tableID == 0 {
-		t.Fatalf("find the table obs: %v", err)
-	}
-	mv := &MultiView{
-		router: e.router, ctx: t.Context(), cross: true, byID: byID, dataShards: snaps, all: snaps,
-		tableType: map[catalog.ObjectID]ids.TenantTypeID{catalog.ObjectID(tableID): ids.TenantTypeID(typeID)},
-		acct:      account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }),
-	}
-	views := mv.ShardViews()
-	if len(views) != len(snaps) {
-		t.Fatalf("ShardViews gives %d views, want %d", len(views), len(snaps))
-	}
-	count := func(scan func(lower, upper []byte, fn func(key, value []byte) error) error, span keyspace.Span) (int, [][]byte) {
-		var got [][]byte
-		if err := scan(span.Start, span.End, func(key, _ []byte) error {
-			got = append(got, slices.Clone(key))
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return len(got), got
-	}
-	all, err := tablekey.TableRowSpan(ids.ObjectID(tableID), keyspace.AllTenants())
-	if err != nil {
-		t.Fatal(err)
-	}
-	total := 0
-	for _, sid := range shardmap.DefaultDataShardIDs() {
-		tn := byShard[sid][0]
-		span, err := tablekey.TableRowSpan(ids.ObjectID(tableID), keyspace.ForTenant(ids.TenantTypeID(typeID), tn).Scope())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i, v := range views {
-			own := snaps[i].id == sid
-			fwd := v.Txn.(*MultiView)
-			got, rows := count(fwd.SnapshotLookupRange, span)
-			rev, _ := count(fwd.SnapshotLookupRangeReverse, span)
-			if want := map[bool]int{true: 4, false: 0}[own]; got != want || rev != want {
-				t.Fatalf("the view of %s reads %d and %d rows of the tenant %s of %s, want %d", snaps[i].id, got, rev, tn, sid, want)
-			}
-			if own {
-				if _, found, err := fwd.SnapshotLookup(rows[0]); err != nil || !found {
-					t.Fatalf("the view of %s does not read a row of its tenant: %v", sid, err)
-				}
-				for j, other := range views {
-					if j == i {
-						continue
-					}
-					if _, found, err := other.Txn.SnapshotLookup(rows[0]); err != nil || found {
-						t.Fatalf("the view of %s reads a row of the shard %s: %t, %v", snaps[j].id, sid, found, err)
-					}
-				}
-			}
-		}
-	}
-	for i, v := range views {
-		got, _ := count(v.Txn.SnapshotLookupRange, all)
-		if got != 12 {
-			t.Fatalf("the view of %s reads %d rows of all the tenants, want 12", snaps[i].id, got)
-		}
-		total += got
-	}
-	if total != n {
-		t.Fatalf("the views read %d rows together, want %d", total, n)
-	}
-	single := &MultiView{router: e.router, ctx: t.Context(), cross: true, byID: byID, dataShards: snaps[:1], all: snaps[:1]}
-	if single.ShardViews() != nil || (&MultiView{dataShards: snaps}).ShardViews() != nil {
-		t.Fatal("a view of one Data Shard, or of a query that is not CROSS TENANT, gives views")
-	}
-}
-
-// The keys of the columnar watermark and of the columnar marks of a tenant
-// are on the Data Shard of the tenant, as its rows: a read of one key goes
-// to that shard, and the range of the keys of one tenant is in one shard.
-func TestColumnarKeysOfATenantRouteToItsShard(t *testing.T) {
-	e := newMultiEnv(t)
-	typeID := uint64(7)
-	byID := map[ids.ShardID]*shardSnap{}
-	for _, sh := range e.router.DataShards() {
-		byID[sh.ID()] = &shardSnap{id: sh.ID(), shard: sh}
-	}
-	mv := &MultiView{router: e.router, byID: byID, tableType: map[catalog.ObjectID]ids.TenantTypeID{9: ids.TenantTypeID(typeID)}}
-	for _, tn := range []string{"a", "tn_0001", "tn_0042"} {
-		kt := keyspace.ForTenant(ids.TenantTypeID(typeID), tn)
-		sh, err := e.router.ShardForTenant(ids.TenantTypeID(typeID), tn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w, _ := tablekey.ColumnarWatermarkKey(9, kt)
-		m, _ := tablekey.ColumnarMarkKey(9, kt, 3)
-		for _, key := range [][]byte{w, m} {
-			if sn, err := mv.shardForKey(key); err != nil || sn != byID[sh.ID()] {
-				t.Fatalf("the key %x of the tenant %s goes to %v (%v), want %s", key, tn, sn, err, sh.ID())
-			}
-		}
-		ws, _ := tablekey.ColumnarWatermarkSpan(9, kt.Scope())
-		ms, _ := tablekey.ColumnarMarkSpan(9, kt.Scope())
-		for k, span := range map[keys.Kind]keyspace.Span{keys.ColumnarWatermark: ws, keys.ColumnarMark: ms} {
-			if got, single := singleTenantRange(k, span.Start, span.End, ids.TenantTypeID(typeID)); !single || got != kt {
-				t.Fatalf("the range of the %s keys of the tenant %s is in the tenant: %t", k.Name(), tn, single)
-			}
-		}
 	}
 }

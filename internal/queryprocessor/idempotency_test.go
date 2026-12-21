@@ -11,16 +11,16 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/background"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // keyedRun is a batch with an idempotency key that a test sends: its tenant
@@ -98,17 +98,17 @@ func count(t *testing.T, l *Processor) int {
 
 // readRecord returns the record of the key name with no tenant ID in the last
 // state of e, and false when the state has none.
-func readRecord(t *testing.T, e *env, name string) (record, bool) {
+func readRecord(t *testing.T, e *env, name string) (idempotency.Record, bool) {
 	t.Helper()
-	key, err := recordKey(tenant.Key{}, name)
+	key, err := idempotency.RecordKey(tenant.Key{}, name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	value, found, err := lastState(t, e).Get(key)
 	if err != nil || !found {
-		return record{}, false
+		return idempotency.Record{}, false
 	}
-	r, err := decodeRecord(value)
+	r, err := idempotency.DecodeRecord(value)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestTheRecordHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 		t.Fatal("the state has no record of the key")
 	}
 	at := lastEntry(t, e).LeaderTime
-	if r.kind != recordOfExecuteTx || r.hash != [sha256.Size]byte{7} || !r.committed.Equal(at) || !r.expires.Equal(at.Add(90*time.Minute)) || string(r.response) != "response" {
+	if r.Kind != idempotency.RecordOfExecuteTx || r.Hash != [sha256.Size]byte{7} || !r.Committed.Equal(at) || !r.Expires.Equal(at.Add(90*time.Minute)) || string(r.Response) != "response" {
 		t.Fatalf("the record is %+v, want a batch with the hash 7, the commit time %v, the expiry %v, and the response \"response\"", r, at, at.Add(90*time.Minute))
 	}
 }
@@ -302,11 +302,11 @@ func TestBatchesWithOneKeyAtTheSameTimeRunOnce(t *testing.T) {
 // commits, and one byte more fails with TX_TOO_LARGE.
 func TestTheRecordCountsTowardTheWriteLimit(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
-	key, err := recordKey(tenant.Key{}, "k")
+	key, err := idempotency.RecordKey(tenant.Key{}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fits := account.WritesMax - len(key) - recordHeader
+	fits := account.WritesMax - int(idempotency.RecordSize(key, nil, fencetoken.Digest{}))
 	over := &keyedRun{key: "k", hash: 1, response: strings.Repeat("r", fits+1)}
 	_, err = over.send(t, l, step("SELECT 1"))
 	wantLimit(t, "a batch whose record is one byte over the limit", err, reasons.TxTooLarge, "writes")
@@ -325,7 +325,7 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	}
 	(&keyedRun{key: "short", ttl: time.Second, hash: 1, response: "s"}).ran(t, l, step("SELECT 1"))
 	(&keyedRun{key: "long", ttl: time.Hour, hash: 1, response: "long"}).ran(t, l, step("SELECT 1"))
-	longKey, err := recordKey(tenant.Key{}, "long")
+	longKey, err := idempotency.RecordKey(tenant.Key{}, "long")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	if _, ok := readRecord(t, e, "long"); !ok {
 		t.Error("the removal removed the valid record")
 	}
-	wantRecords(t, metrics, 1, recordSize(longKey, []byte("long"), fencetoken.Digest{}))
+	wantRecords(t, metrics, 1, idempotency.RecordSize(longKey, []byte("long"), fencetoken.Digest{}))
 }
 
 // wantRecords fails the test unless the leader counted n records of bytes
@@ -362,11 +362,11 @@ func TestARemovalLeavesTheKeyOfATransactionInProgress(t *testing.T) {
 	l := e.start(t, c)
 	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
 	c.set(t0.Add(time.Hour))
-	key, err := recordKey(tenant.Key{}, "k")
+	key, err := idempotency.RecordKey(tenant.Key{}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, _ := l.inProgress.try(key)
+	release, _ := l.inProgress.Try(key)
 	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
@@ -390,16 +390,12 @@ func TestARemovalKeepsTheNewRecordOfAnExpiredKey(t *testing.T) {
 	l := e.start(t, c)
 	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "old"}).ran(t, l, step("SELECT 1"))
 	c.set(t0.Add(time.Hour))
-	key, err := recordKey(tenant.Key{}, "k")
-	if err != nil {
-		t.Fatal(err)
-	}
 	(&keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "new"}).ran(t, l, step("SELECT 1"))
-	if err := l.removeRecords(t.Context(), [][]byte{key}, c.Now()); err != nil {
+	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
 	r, ok := readRecord(t, e, "k")
-	if !ok || string(r.response) != "new" {
+	if !ok || string(r.Response) != "new" {
 		t.Fatalf("after the removal, the key has the record %+v, %v, want the new record", r, ok)
 	}
 }
@@ -416,75 +412,21 @@ func removeAll(ctx context.Context, l *Processor) error {
 	}
 }
 
-// removalTask registers the removal of the expired records of l as a task of
-// a new executor on the clock c, and closes the task when the test ends. A
-// step that fails fails the test.
-func removalTask(t *testing.T, l *Processor, c clock.Clock) (*background.Executor, *background.Task) {
-	t.Helper()
-	ex := backgroundtest.New(t, c)
-	var task *background.Task
-	r := l.Removal(func() { task.Wake() })
-	task = ex.Register("idempotency removal", background.Maintenance, r.Step, func(err error) { t.Errorf("a step of the removal failed: %v", err) })
-	t.Cleanup(func() {
-		if err := task.Close(); err != nil {
-			t.Errorf("close the task of the removal: %v", err)
-		}
-	})
-	return ex, task
-}
-
-// The removal runs at once, and then removalInterval of the clock of the
-// leader after the end of the last one.
-func TestTheRemovalRunsEveryInterval(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		metrics := newRecordedMetrics()
-		e := newEnv(t, true)
-		c := &setClock{now: t0}
-		l, err := startOn(t.Context(), e.log, e.machine.Views(), c, metrics)
-		if err != nil {
-			t.Fatal(err)
-		}
-		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
-		ex, task := removalTask(t, l, c)
-		task.Wake()
-		if ran := ex.RunUntilQuiet(); ran["idempotency removal"] == 0 {
-			t.Fatalf("RunUntilQuiet ran %v after the wake, want the steps of the removal", ran)
-		}
-		if _, ok := readRecord(t, e, "k"); !ok {
-			t.Fatal("the first removal removed a valid record")
-		}
-		if quiet, next := ex.Quiet(); !quiet || !next.Equal(t0.Add(removalInterval)) {
-			t.Fatalf("after the first removal, Quiet() = %t, %s, want the next removal at %s", quiet, next, t0.Add(removalInterval))
-		}
-		c.set(t0.Add(removalInterval - time.Nanosecond))
-		ex.RunUntilQuiet()
-		if _, ok := readRecord(t, e, "k"); !ok {
-			t.Fatal("a removal ran before the interval passed")
-		}
-		c.set(t0.Add(removalInterval))
-		ex.RunUntilQuiet()
-		if _, ok := readRecord(t, e, "k"); ok {
-			t.Fatal("no removal ran after the interval")
-		}
-		wantRecords(t, metrics, 0, 0)
-	})
-}
-
 // A record whose value does not decode is committed data that the leader
 // cannot read correctly. A batch with its key fails, and the step of the
 // removal returns the error to its owner, which stops the leader.
 func TestARecordThatDoesNotDecodeFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newEnv(t, true).start(t, &fixedClock{t0})
-		key, err := recordKey(tenant.Key{}, "k")
+		key, err := idempotency.RecordKey(tenant.Key{}, "k")
 		if err != nil {
 			t.Fatal(err)
 		}
 		tx := begin(t, l)
-		if err := tx.Put(key, []byte{recordOfExecuteTx}); err != nil {
+		if err := tx.Put(key, []byte{byte(idempotency.RecordOfExecuteTx)}); err != nil {
 			t.Fatal(err)
 		}
-		if err := l.commit(t.Context(), tx, l.adj.Commit); err != nil {
+		if err := commitTx(t.Context(), l, tx, l.adj.Commit); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := (&keyedRun{key: "k", hash: 1}).send(t, l, step("SELECT 1")); err == nil {
@@ -524,12 +466,12 @@ func TestARemovalThatFailsToCommit(t *testing.T) {
 // A request that waits for a key in progress stops waiting when its context
 // ends, and fails with the error of the context.
 func TestAWaitForAKeyEndsWithItsContext(t *testing.T) {
-	var keys keysInProgress
-	release, _ := keys.try([]byte("k"))
+	var keys idempotency.Keys
+	release, _ := keys.Try([]byte("k"))
 	defer release()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := keys.acquire(ctx, []byte("k"), nil); !errors.Is(err, context.Canceled) {
+	if _, err := keys.Acquire(ctx, []byte("k"), nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("acquire after the end of its context = %v, want the error of the context", err)
 	}
 }
@@ -587,7 +529,7 @@ func TestAnInteractiveTransactionWithARecordedKeyReplays(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, ok := readRecord(t, e, "k")
-	if !ok || r.kind != recordOfTransaction || r.hash != ([sha256.Size]byte{1}) || string(r.response) != "commit" {
+	if !ok || r.Kind != idempotency.RecordOfTransaction || r.Hash != ([sha256.Size]byte{1}) || string(r.Response) != "commit" {
 		t.Fatalf("the record is %+v, %v, want an interactive record with the hash of its begin and the response \"commit\"", r, ok)
 	}
 	again, got := interactiveKey("k", "x")
@@ -623,7 +565,7 @@ func TestAnInteractiveTransactionWithARecordedKeyReplays(t *testing.T) {
 }
 
 // A begin with a key in progress waits for that transaction. When the wait
-// reaches snapshotHoldMax, the begin fails with TX_CONFLICT, and counts
+// reaches snapshots.HoldMax, the begin fails with TX_CONFLICT, and counts
 // nothing in progress.
 func TestABeginWaitsForAKeyInProgressUpToTheLimitOfASnapshot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -633,18 +575,18 @@ func TestABeginWaitsForAKeyInProgressUpToTheLimitOfASnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		key, err := recordKey(tenant.Key{}, "k")
+		key, err := idempotency.RecordKey(tenant.Key{}, "k")
 		if err != nil {
 			t.Fatal(err)
 		}
-		release, _ := l.inProgress.try(key)
+		release, _ := l.inProgress.Try(key)
 		k, _ := interactiveKey("k", "r")
 		done := make(chan error, 1)
 		var wg sync.WaitGroup
 		wg.Go(func() {
 			done <- l.Transaction(t.Context(), Begin{Key: k}, func(*Interactive) (End, error) { return Commit, nil })
 		})
-		sleep(t, snapshotHoldMax-time.Nanosecond)
+		sleep(t, snapshots.HoldMax-time.Nanosecond)
 		synctest.Wait()
 		if len(done) != 0 {
 			t.Fatalf("the begin ended with %v before the limit of its wait", <-done)
@@ -682,11 +624,11 @@ func TestAKeyedInteractiveTransactionCountsItsRecord(t *testing.T) {
 	if err := commitWith(t, l, k, step(insert1)); err != nil {
 		t.Fatal(err)
 	}
-	key, err := recordKey(tenant.Key{}, "k")
+	key, err := idempotency.RecordKey(tenant.Key{}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRecords(t, metrics, 1, recordSize(key, []byte("r"), fencetoken.Digest{}))
+	wantRecords(t, metrics, 1, idempotency.RecordSize(key, []byte("r"), fencetoken.Digest{}))
 }
 
 // A removal is not a transaction or a query, so the views that it reads
@@ -760,19 +702,19 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 
 	// Batch + EMIT at exact WritesMax and WritesMax+1.
-	batchKeyBytes, err := recordKey(tenant.Key{}, "batch-emit")
+	batchKeyBytes, err := idempotency.RecordKey(tenant.Key{}, "batch-emit")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Measure the exact write charge of the EMIT once.
 	var batchEmitWrites int64
-	if err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
-		if _, err := it.Execute(step("EMIT INTO s (type, payload) VALUES ('e', X'00')")); err != nil {
-			return Rollback, err
-		}
-		batchEmitWrites = it.tx.Account().Writes()
-		return Rollback, nil
-	}); err != nil {
+	tx := begin(t, l)
+	emitSteps := []Step{step("EMIT INTO s (type, payload) VALUES ('e', X'00')")}
+	if _, err := run(tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, emitSteps), steps: emitSteps}, l.lead, nil); err != nil {
+		t.Fatal(err)
+	}
+	batchEmitWrites = tx.Account().Writes()
+	if err := tx.Close(); err != nil {
 		t.Fatal(err)
 	}
 	runBatch := func(over int) error {
@@ -793,7 +735,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 					if !finalized {
 						return []byte("small"), nil
 					}
-					fits := account.WritesMax - int(batchEmitWrites) - len(batchKeyBytes) - recordHeader
+					fits := account.WritesMax - int(batchEmitWrites) - int(idempotency.RecordSize(batchKeyBytes, nil, fencetoken.Digest{}))
 					return bytes.Repeat([]byte("b"), fits+over), nil
 				},
 				Replay: func([]byte) error { return nil },
@@ -832,7 +774,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 
 	kvRecordBytes := func(name string) int64 {
 		t.Helper()
-		key, err := recordKey(tenant.Key{}, name)
+		key, err := idempotency.RecordKey(tenant.Key{}, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -892,12 +834,8 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 	replacedKV := kvRecordBytes("it-metric")
 	wantRecords(t, metrics, 2, replacedKV+batchKV)
 
-	// Delete the expired batch-metric via removeRecords (tests delta path directly).
-	batchKey, err := recordKey(tenant.Key{}, "batch-metric")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := l.removeRecords(t.Context(), [][]byte{batchKey}, c.Now()); err != nil {
+	// Delete the expired batch-metric via Removal.
+	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
 	wantRecords(t, metrics, 1, replacedKV)

@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package queryprocessor
 
 import (
@@ -10,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 )
 
 // StreamEventAt of a MultiView reads the event on the shard of the tenant of
@@ -86,8 +89,7 @@ func TestShardViewsReadTheEventsOfTheTenantsOfTheirShardAlone(t *testing.T) {
 	const stream = 41
 	r.emit(t, r.shA, stream, r.tA, "of a")
 	r.emit(t, r.shB, stream, r.tB, "of b")
-	mv := r.multiView(t)
-	mv.cross = true
+	mv := r.multiViewWith(t, func(cfg *multiview.OpenConfig) { cfg.Cross = true })
 	views := mv.ShardViews()
 	if len(views) < 2 {
 		t.Fatalf("ShardViews gives %d views, want one for each of the Data Shards", len(views))
@@ -112,35 +114,42 @@ func TestShardViewsReadTheEventsOfTheTenantsOfTheirShardAlone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, v := range views {
-			view := v.Txn.(*MultiView)
-			mine := view.only == mv.byID[tc.sh.ID()]
+		owners := 0
+		for i, v := range views {
+			view := v.Txn.(*multiview.MultiView)
+			_, mine, err := view.SnapshotLookup(all[0])
+			if err != nil {
+				t.Fatalf("view %d get failed: %v", i, err)
+			}
+			if mine {
+				owners++
+			}
 			want := 0
 			if mine {
 				want = len(all)
 			}
 			var n, reverse int
 			if err := view.SnapshotLookupRange(span.Start, span.End, func(_, _ []byte) error { n++; return nil }); err != nil || n != want {
-				t.Errorf("the scan of the events of %s on the view of %s found %d keys, %v; want %d", tc.tenant, view.only.id, n, err, want)
+				t.Errorf("the scan of the events of %s on view %d found %d keys, %v; want %d", tc.tenant, i, n, err, want)
 			}
 			if err := view.SnapshotLookupRangeReverse(span.Start, span.End, func(_, _ []byte) error { reverse++; return nil }); err != nil || reverse != want {
-				t.Errorf("the reverse scan of the events of %s on the view of %s found %d keys, %v; want %d", tc.tenant, view.only.id, reverse, err, want)
-			}
-			if _, found, err := view.SnapshotLookup(all[0]); err != nil || found != mine {
-				t.Errorf("the get of a key of the events of %s on the view of %s found %v, %v; want %v", tc.tenant, view.only.id, found, err, mine)
+				t.Errorf("the reverse scan of the events of %s on view %d found %d keys, %v; want %d", tc.tenant, i, reverse, err, want)
 			}
 			for _, key := range [][]byte{eventKey, dlqKey(t, kt)} {
 				raw, err := view.StreamEventAt(stream, key, 0)
 				if !mine {
 					if err == nil {
-						t.Errorf("StreamEventAt with a key of %s on the view of %s read %q, want a failure", tc.tenant, view.only.id, raw)
+						t.Errorf("StreamEventAt with a key of %s on view %d read %q, want a failure", tc.tenant, i, raw)
 					}
 					continue
 				}
 				if ev, err2 := logentry.DecodeStreamEvent(raw); err != nil || err2 != nil || string(ev.Payload.Bytes()) != tc.payload {
-					t.Errorf("StreamEventAt with a key of %s on the view of %s = %q, %v, %v; want %q", tc.tenant, view.only.id, ev.Payload, err, err2, tc.payload)
+					t.Errorf("StreamEventAt with a key of %s on view %d = %q, %v, %v; want %q", tc.tenant, i, ev.Payload, err, err2, tc.payload)
 				}
 			}
+		}
+		if owners != 1 {
+			t.Errorf("events of %s visible on %d shard views, want 1", tc.tenant, owners)
 		}
 	}
 }

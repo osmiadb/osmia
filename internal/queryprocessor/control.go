@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -75,7 +76,7 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 		return ControlResult{}, err
 	}
 	meta := p
-	if p.multiShard {
+	if p.sharedRefs.IsMultiShard() {
 		if m := p.router.Meta(); m != nil {
 			if sp, ok := m.Processor(); ok {
 				meta = sp
@@ -130,12 +131,12 @@ func (p *Processor) setOutboxPaused(ctx context.Context, pause bool) (ControlRes
 // catalog version that holds the state: the version of the commit, or of
 // the snapshot when the state is the one that it asks for.
 func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen logentry.LSN) (ControlResult, logentry.LSN, error) {
-	s, err := p.tenantSnapshot(ctx, tenant.Key{}, seen)
+	s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return ControlResult{}, 0, err
 	}
 	snapCatalog := s.Catalog().Version()
-	tx := p.newTx(s, newRequest(ctx, tenant.Key{}))
+	tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
 	state, err := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }).ControlState()
 	if err != nil {
 		return ControlResult{}, 0, abort(tx, err)
@@ -187,10 +188,9 @@ func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, par
 	if err != nil {
 		return OutboxDrop{}, err
 	}
-	q := &queryRead{snapshot: s, view: s.View}
-	q.acct = newRequest(ctx, tenant.Key{}).Transaction(func() error { return p.snapshots.check(s.entry, holderQuery) })
+	q := multiview.NewSingleView(s, nil, newRequest(ctx, tenant.Key{}))
 	d, err := p.evalOutboxDrop(q, parsed, params)
-	if cerr := q.close(); cerr != nil {
+	if cerr := q.Close(); cerr != nil {
 		return OutboxDrop{}, errors.Join(err, cerr)
 	}
 	return d, err
@@ -198,7 +198,7 @@ func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, par
 
 // evalOutboxDrop binds the DROP OUTBOX parsed in the catalog of q, and
 // evaluates its tenant ID with the named parameters params.
-func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params ParamMap) (OutboxDrop, error) {
+func (p *Processor) evalOutboxDrop(q *multiview.SingleView, parsed *syntax.Parsed, params ParamMap) (OutboxDrop, error) {
 	reads := catalog.Get(q.SnapshotLookup)
 	st, paramTable, err := bind.BindDropOutbox(parsed, bind.Catalog{Uses: q.Catalog(), Reads: reads, Snapshot: q.SnapshotCatalog()})
 	if err != nil {
@@ -215,7 +215,7 @@ func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params P
 	if st.Tenant == nil {
 		return d, nil
 	}
-	env := &bind.Env{Params: values, Now: q.snapshot.Taken().Truncate(time.Microsecond), IDs: p.lead, Work: q.acct}
+	env := &bind.Env{Params: values, Now: q.Time().Truncate(time.Microsecond), IDs: p.lead, Work: q.Account()}
 	v, err := st.Tenant.Eval(nil, env)
 	if err != nil {
 		return OutboxDrop{}, err
@@ -283,12 +283,12 @@ func (p *Processor) setPaused(ctx context.Context, t pauseTarget) (ControlResult
 // the catalog version that holds the state: the version of the commit, or
 // of the snapshot when the object is in the state already.
 func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logentry.LSN) (ControlResult, []ids.ShardID, logentry.LSN, error) {
-	s, err := p.tenantSnapshot(ctx, tenant.Key{}, seen)
+	s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return ControlResult{}, nil, 0, err
 	}
 	snapCatalog := s.Catalog().Version()
-	tx := p.newTx(s, newRequest(ctx, tenant.Key{}))
+	tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
 	d, full, err := controlTarget(catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }), t)
 	if err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)

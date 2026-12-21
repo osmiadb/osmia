@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -308,7 +309,7 @@ func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *t
 		t.Fatalf("snapshot: %v", err)
 	}
 	oldVer := s.CatalogVersion()
-	data, shared, err := tProc.alignSharedSnapshot(t.Context(), tn, s, 0, func(*snapshot) (bool, error) { return true, nil })
+	data, shared, err := tProc.sharedRefs.Align(t.Context(), tn, s, 0, func(*snapshots.Handle) (bool, error) { return true, nil })
 	if err != nil {
 		t.Fatalf("alignSharedSnapshot: %v", err)
 	}

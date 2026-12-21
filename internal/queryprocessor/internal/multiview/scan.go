@@ -1,4 +1,4 @@
-package queryprocessor
+package multiview
 
 import (
 	"bytes"
@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -67,14 +68,14 @@ func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, f
 		if err := mv.acct.Check(); err != nil {
 			return err
 		}
-		chunk, err := scanReverseChunkFromSnap(mv.ctx, sn, lower, upper, getScanner)
+		c, err := scanReverseChunkFromSnap(mv.ctx, sn, lower, upper, getScanner)
 		if err != nil {
 			return err
 		}
-		if err := chunk.emit(fn); err != nil {
+		if err := c.Emit(fn); err != nil {
 			return err
 		}
-		next, ok := chunk.next.Get()
+		next, ok := c.Next.Get()
 		if !ok {
 			return nil
 		}
@@ -82,9 +83,9 @@ func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, f
 	}
 }
 
-func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (scanner, error)) (scanChunk, error) {
-	var chunk scanChunk
-	err := sn.read(func(View) error {
+func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (scanner, error)) (chunk, error) {
+	var c chunk
+	err := sn.read(func(snapshots.View) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -92,11 +93,11 @@ func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper [
 		if err != nil {
 			return err
 		}
-		cs := chunkedScanner{mode: scanReverse}
-		chunk, err = cs.finish(sc.ScanReverse(lower, upper, cs.visitor(ctx)))
+		cs := chunkedScanner{Mode: scanReverse}
+		c, err = cs.Finish(sc.ScanReverse(lower, upper, cs.Visitor(ctx)))
 		return err
 	})
-	return chunk, err
+	return c, err
 }
 
 func (mv *MultiView) scanSingleWith(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
@@ -110,14 +111,14 @@ func emitChunks(ctx context.Context, check func() error, sn *shardSnap, lower, u
 				return err
 			}
 		}
-		chunk, err := scanChunkFromSnap(ctx, sn, lower, upper, false, getScanner)
+		c, err := scanChunkFromSnap(ctx, sn, lower, upper, false, getScanner)
 		if err != nil {
 			return err
 		}
-		if err := chunk.emit(fn); err != nil {
+		if err := c.Emit(fn); err != nil {
 			return err
 		}
-		next, ok := chunk.next.Get()
+		next, ok := c.Next.Get()
 		if !ok {
 			return nil
 		}
@@ -125,18 +126,13 @@ func emitChunks(ctx context.Context, check func() error, sn *shardSnap, lower, u
 	}
 }
 
-// scanChunkFromSnap reads up to queryChunkKeys keys and queryChunkBytes bytes
-// from sn in [lower, upper). When deferLarge is true and the first key+value
-// exceeds queryChunkBytes, only the key is buffered (chunk.lazy = true) so
-// multi-shard merge heaps do not retain multiple large values simultaneously;
-// the value is loaded on demand when that key reaches the head of the merge.
-func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, deferLarge bool, getScanner func(*shardSnap) (scanner, error)) (scanChunk, error) {
-	var chunk scanChunk
+func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, deferLarge bool, getScanner func(*shardSnap) (scanner, error)) (chunk, error) {
+	var c chunk
 	mode := scanForward
 	if deferLarge {
 		mode = scanForwardDeferLarge
 	}
-	err := sn.read(func(View) error {
+	err := sn.read(func(snapshots.View) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -144,50 +140,49 @@ func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, 
 		if err != nil {
 			return err
 		}
-		cs := chunkedScanner{mode: mode}
-		chunk, err = cs.finish(sc.Scan(lower, upper, cs.visitor(ctx)))
+		cs := chunkedScanner{Mode: mode}
+		c, err = cs.Finish(sc.Scan(lower, upper, cs.Visitor(ctx)))
 		return err
 	})
-	return chunk, err
+	return c, err
 }
 
-// shardStream is one shard's cursor in the k-way key-ordered merge heap.
 type shardStream struct {
 	sn    *shardSnap
-	chunk scanChunk
+	chunk chunk
 	idx   int
 	start int
 }
 
 func (s *shardStream) key() []byte {
-	return s.chunk.buf[s.start:s.chunk.ends[s.idx]:s.chunk.ends[s.idx]]
+	return s.chunk.Buf[s.start:s.chunk.Ends[s.idx]:s.chunk.Ends[s.idx]]
 }
 
 func (s *shardStream) value() []byte {
-	return s.chunk.buf[s.chunk.ends[s.idx]:s.chunk.ends[s.idx+1]:s.chunk.ends[s.idx+1]]
+	return s.chunk.Buf[s.chunk.Ends[s.idx]:s.chunk.Ends[s.idx+1]:s.chunk.Ends[s.idx+1]]
 }
 
 func (s *shardStream) advance(ctx context.Context, upper []byte, getScanner func(*shardSnap) (scanner, error)) (bool, error) {
-	s.start = s.chunk.ends[s.idx+1]
+	s.start = s.chunk.Ends[s.idx+1]
 	s.idx += 2
-	if s.idx < len(s.chunk.ends) {
+	if s.idx < len(s.chunk.Ends) {
 		return true, nil
 	}
-	next, ok := s.chunk.next.Get()
-	s.chunk = scanChunk{}
+	next, ok := s.chunk.Next.Get()
+	s.chunk = chunk{}
 	if !ok {
 		return false, nil
 	}
 	for {
-		chunk, err := scanChunkFromSnap(ctx, s.sn, next, upper, true, getScanner)
+		c, err := scanChunkFromSnap(ctx, s.sn, next, upper, true, getScanner)
 		if err != nil {
 			return false, err
 		}
-		if len(chunk.ends) > 0 {
-			s.chunk, s.idx, s.start = chunk, 0, 0
+		if len(c.Ends) > 0 {
+			s.chunk, s.idx, s.start = c, 0, 0
 			return true, nil
 		}
-		next, ok = chunk.next.Get()
+		next, ok = c.Next.Get()
 		if !ok {
 			return false, nil
 		}
@@ -212,10 +207,6 @@ func siftDown(h []*shardStream, i int) {
 	}
 }
 
-// scanMerged fetches the initial bounded chunk from each shard in parallel and
-// merges results in exact key order via a binary min-heap in O(N log S),
-// refilling each shard on demand so at most one chunk per shard is live and
-// large values (> queryChunkBytes) are materialized only at the merge head.
 func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	if len(shards) == 0 {
 		return nil
@@ -227,31 +218,31 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 	scanCtx, cancelScan := context.WithCancel(mv.ctx)
 	defer cancelScan()
 
-	initChunks := make([]scanChunk, len(shards))
+	initChunks := make([]chunk, len(shards))
 	background.ForkJoin(len(shards), func(i int) {
-		chunk, err := scanChunkFromSnap(scanCtx, shards[i], lower, upper, true, getScanner)
+		c, err := scanChunkFromSnap(scanCtx, shards[i], lower, upper, true, getScanner)
 		if err != nil {
-			chunk.err = err
+			c.Err = err
 			cancelScan()
 		}
-		initChunks[i] = chunk
+		initChunks[i] = c
 	})
 
 	heap := make([]*shardStream, 0, len(shards))
-	for i, chunk := range initChunks {
+	for i, c := range initChunks {
 		if err := mv.acct.Check(); err != nil {
 			return err
 		}
-		if chunk.err != nil {
+		if c.Err != nil {
 			if aerr := mv.acct.Check(); aerr != nil {
 				return aerr
 			}
-			return chunk.err
+			return c.Err
 		}
-		if len(chunk.ends) == 0 {
+		if len(c.Ends) == 0 {
 			continue
 		}
-		heap = append(heap, &shardStream{sn: shards[i], chunk: chunk})
+		heap = append(heap, &shardStream{sn: shards[i], chunk: c})
 	}
 	for i := len(heap)/2 - 1; i >= 0; i-- {
 		siftDown(heap, i)
@@ -264,10 +255,10 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 		top := heap[0]
 		key := top.key()
 		var val []byte
-		if top.chunk.lazy {
+		if top.chunk.Lazy {
 			var found bool
 			var gerr error
-			if err := top.sn.read(func(v View) error {
+			if err := top.sn.read(func(v snapshots.View) error {
 				val, found, gerr = v.Get(key)
 				return gerr
 			}); err != nil {
@@ -311,7 +302,7 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 }
 
 // SnapshotCursor returns a multi-shard ReadCursor that lazily opens per-shard
-// cursors on demand and closes all of them on Close or snapshot expiry.
+// cursors and closes them on Close or snapshot expiry.
 func (mv *MultiView) SnapshotCursor() (txn.ReadCursor, error) {
 	if err := mv.acct.Check(); err != nil {
 		return nil, err
@@ -379,8 +370,6 @@ func (mc *multiCursor) Close() error {
 	return errors.Join(errs...)
 }
 
-// viewLeader is the leader of a query of the MultiView mv: the views of the
-// namespace system read the keys of every shard through mv.
 type viewLeader struct {
 	exec.Leader
 	mv *MultiView
@@ -394,12 +383,8 @@ func (l viewLeader) SystemShardLookup(context.Context, tenant.Key, catalog.Scan)
 	return l.mv.SystemShardLookup
 }
 
-// SystemLookup scans the data keys of t across the owning shards ("global"
-// for the tables without a tenant column, "shard_1".."shard_8" for TENANT
-// KEY tables), or of the events of the Streams on every shard for a nil t,
-// without recording conflict reads. The views of the namespace system that
-// read every shard read through it: the views of totals of a Query without
-// a tenant.
+// SystemLookup scans data keys of t across the owning shards without recording
+// conflict reads.
 func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
 	switch {
 	case t == nil:
@@ -413,10 +398,8 @@ func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func
 	return mv.lookupDataShards(lower, upper, fn, "")
 }
 
-// SystemShardLookup scans [lower, upper) on the Global Shard and then on
-// each Data Shard, without recording conflict reads, and passes each key
-// with the ID of its shard. It is the sysview.ShardLookupFunc of the views
-// that read the keys that each shard holds under the same bytes.
+// SystemShardLookup scans [lower, upper) on Global and each Data Shard,
+// tagging each key with its shard ID.
 func (mv *MultiView) SystemShardLookup(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
 	global := mv.router.Global().ID()
 	if err := mv.lookupGlobal(lower, upper, func(key, value []byte) error { return fn(global, key, value) }); err != nil {
@@ -427,8 +410,6 @@ func (mv *MultiView) SystemShardLookup(lower, upper []byte, fn func(shardID ids.
 	})
 }
 
-// lookupGlobal scans [lower, upper) on the Global Shard, as SystemLookup
-// does.
 func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte) error) error {
 	if mv.global != nil {
 		return mv.scanSingle(mv.global, lower, upper, fn)
@@ -436,15 +417,10 @@ func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte
 	return scanTempShard(mv.ctx, mv.acct, mv.router.Global(), lower, upper, fn)
 }
 
-// lookupDataShards scans [lower, upper) on each Data Shard but the shard
-// skip, one after another, as SystemLookup does.
 func (mv *MultiView) lookupDataShards(lower, upper []byte, fn func(key, value []byte) error, skip ids.ShardID) error {
 	return mv.lookupEachDataShard(lower, upper, skip, func(ids.ShardID) func(key, value []byte) error { return fn })
 }
 
-// lookupEachDataShard scans [lower, upper) on each Data Shard but the shard
-// skip, one after another, with the function that fnOf returns for the ID
-// of the shard.
 func (mv *MultiView) lookupEachDataShard(lower, upper []byte, skip ids.ShardID, fnOf func(shardID ids.ShardID) func(key, value []byte) error) error {
 	if len(mv.dataShards) == len(mv.router.DataShards()) {
 		for _, sn := range mv.dataShards {
@@ -486,14 +462,14 @@ func scanTempShard(ctx context.Context, acct *account.Transaction, sh Shard, low
 	if err != nil {
 		return err
 	}
-	defer sn.closeView(errQueryEnded)
+	defer sn.CloseView(errQueryEnded)
 	return emitChunks(ctx, check, sn, lower, upper, func(s *shardSnap) (scanner, error) {
 		return s.view, nil
 	}, fn)
 }
 
 func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
-	lsn, err := readLSN(ctx, sh.Journal())
+	lsn, err := snapshots.ReadLSN(ctx, sh.Journal())
 	if err != nil {
 		return nil, err
 	}
@@ -503,29 +479,27 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 		return nil, ctx.Err()
 	}
 	if _, err := sh.Storage().Applied(); err != nil {
-		return nil, stateStopped()
+		return nil, snapshots.StateStopped()
 	}
 	view, err := sh.Storage().View()
 	if err != nil {
-		return nil, stateStopped()
+		return nil, snapshots.StateStopped()
 	}
 	return &shardSnap{shard: sh, view: view, taken: sh.LeaderTime()}, nil
 }
 
-// systemShardLookup returns a sysview.ShardLookupFunc for single-shard
-// transactions and queries: it reads the shard of the tenant tn, or the
-// Global Shard for no tenant, with localLook, and each other shard from a
-// snapshot of its own.
-func (p *Processor) systemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
-	localID := p.router.Global().ID()
+// SystemShardLookupFunc builds a sysview.ShardLookupFunc reading tn's local
+// shard via localLook and all other shards via temporary snapshots.
+func SystemShardLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
+	localID := router.Global().ID()
 	if id, ok := tn.Get(); ok {
-		if sh, err := p.router.ShardForTenant(tn.TypeID(), id); err == nil {
+		if sh, err := router.ShardForTenant(tn.TypeID(), id); err == nil {
 			localID = sh.ID()
 		}
 	}
 	return func(lower, upper []byte, fn func(shardID ids.ShardID, key, value []byte) error) error {
 		seen := map[ids.ShardID]bool{}
-		for _, sh := range append([]Shard{p.router.Global()}, p.router.DataShards()...) {
+		for _, sh := range append([]Shard{router.Global()}, router.DataShards()...) {
 			id := sh.ID()
 			if seen[id] {
 				continue
@@ -546,13 +520,12 @@ func (p *Processor) systemShardLookup(ctx context.Context, tn tenant.Key, localL
 	}
 }
 
-// systemLookup returns a sysview.LookupFunc for single-shard transactions and
-// queries so system.tables aggregates table sizes across all relevant shards
-// without recording conflict reads.
-func (p *Processor) systemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
-	localID := p.router.Global().ID()
+// SystemLookupFunc builds a sysview.LookupFunc aggregating table sizes across
+// relevant shards without recording conflict reads.
+func SystemLookupFunc(router Router, ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
+	localID := router.Global().ID()
 	if id, ok := tn.Get(); ok {
-		if sh, err := p.router.ShardForTenant(tn.TypeID(), id); err == nil {
+		if sh, err := router.ShardForTenant(tn.TypeID(), id); err == nil {
 			localID = sh.ID()
 		}
 	}
@@ -560,11 +533,11 @@ func (p *Processor) systemLookup(ctx context.Context, tn tenant.Key, localLook c
 		var targets []Shard
 		switch {
 		case t == nil:
-			targets = append([]Shard{p.router.Global()}, p.router.DataShards()...)
+			targets = append([]Shard{router.Global()}, router.DataShards()...)
 		case !t.HasTenant():
-			targets = []Shard{p.router.Global()}
+			targets = []Shard{router.Global()}
 		default:
-			targets = p.router.DataShards()
+			targets = router.DataShards()
 		}
 		seen := map[ids.ShardID]bool{}
 		for _, sh := range targets {

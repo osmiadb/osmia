@@ -63,7 +63,7 @@ var legacyFileLOC = map[string]int{
 // defaultMaxReceiverMethods.
 var legacyReceiverMethods = map[string]int{
 	"internal/adjudicator.streamDecider":         54,
-	"internal/queryprocessor.Processor":          91,
+	"internal/queryprocessor.Processor":          69,
 	"internal/queryprocessor/sql/exec.run":       118,
 	"internal/queryprocessor/sql/exec.writeRun":  154,
 	"internal/queryprocessor/sql/syntax.parser":  134,

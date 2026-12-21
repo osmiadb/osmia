@@ -18,6 +18,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -34,7 +36,7 @@ func stateReader(s Storage) commitrequest.ReadState {
 		<-s.Wait(from)
 		view, err := s.View()
 		if err != nil {
-			return nil, stateStopped()
+			return nil, snapshots.StateStopped()
 		}
 		return stateRead{view}, nil
 	}
@@ -95,7 +97,7 @@ func beginIn(t testing.TB, l *Processor, tn tenant.Key) *txn.Tx {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := l.newTx(s, newRequest(t.Context(), tn))
+	tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tn))
 	t.Cleanup(func() {
 		if err := tx.Close(); err != nil {
 			t.Error(err)
@@ -116,7 +118,7 @@ func runInTenant(t testing.TB, l *Processor, tx *txn.Tx, tn tenant.Key, steps ..
 		}
 		parsed[i] = p
 	}
-	res, err := run(tx, &batchRun{plans: &planCache{}, parsed: parsed, steps: steps}, l.lead, nil)
+	res, err := run(tx, &batchRun{plans: &plancache.Cache{}, parsed: parsed, steps: steps}, l.lead, nil)
 	if err != nil {
 		t.Fatalf("run %v: %v", steps, err)
 	}
@@ -194,7 +196,7 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 			} else {
 				emit(c.emit)
 			}
-			err := l.commit(t.Context(), tx, l.adj.Commit)
+			err := commitTx(t.Context(), l, tx, l.adj.Commit)
 			if c.want == nil {
 				if err != nil {
 					t.Fatalf("the commit = %v, want no conflict", err)
@@ -275,7 +277,7 @@ func TestPurgeTenantDeletesTheEventsOfAStreamCreatedAfterItsSnapshot(t *testing.
 	if n := eventCount(t, l, tn, "SELECT * FROM s"); n != 1 {
 		t.Fatalf("the stream has %d events of the tenant before PURGE TENANT commits, want 1", n)
 	}
-	if err := l.commit(t.Context(), purge, l.adj.Commit); err != nil {
+	if err := commitTx(t.Context(), l, purge, l.adj.Commit); err != nil {
 		t.Fatalf("the commit of PURGE TENANT = %v, want nil", err)
 	}
 	if n := eventCount(t, l, tn, "SELECT * FROM s"); n != 0 {
@@ -297,7 +299,7 @@ func TestAnEmitCommitsAfterAnotherChangeOfTheCatalog(t *testing.T) {
 	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE TABLE x (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.commit(t.Context(), tx, l.adj.Commit); err != nil {
+	if err := commitTx(t.Context(), l, tx, l.adj.Commit); err != nil {
 		t.Fatalf("the commit of the EMIT = %v, want nil", err)
 	}
 	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s"); n != 1 {

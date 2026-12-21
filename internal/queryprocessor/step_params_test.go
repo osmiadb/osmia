@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -366,11 +367,11 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		step("SELECT note FROM items WHERE id = 1"),
 		{SQL: "SELECT CAST($n AS Nullable(STRING))", StepParams: map[string]StepRef{"n": refCol(0, "note")}},
 	}
-	aloneRes, err := l.runAlone(t.Context(), batchRun{
+	aloneRes, err := l.runAloneBatch(t.Context(), &batchRun{
 		req:    newRequest(t.Context(), tenant.Key{}),
 		parsed: parseSteps(t, aloneSteps),
 		steps:  aloneSteps,
-		plans:  &planCache{},
+		plans:  &plancache.Cache{},
 	})
 	if err != nil {
 		t.Fatalf("runAlone with step_params = %v", err)

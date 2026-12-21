@@ -1,0 +1,763 @@
+// Package interactive owns the per-session lifecycle, mutex guard,
+// context-cancellation hook, lazy SHARED-table snapshot pinning, fence
+// admission/rechecks, and idempotency record checks/writes for interactive
+// transactions.
+//
+// # Invariants
+//
+//   - Session.end runs its cleanup (closing tx, storing err, releasing the
+//     slotgate slot) at most once under Session.mu; subsequent calls leave
+//     Session.err untouched.
+//   - Session.expire uses TryLock so it never blocks a concurrent statement or
+//     commit holding Session.mu; in-flight operations observe expiration on
+//     their own snapshot checks.
+//   - lazyShared pins a SHARED-table snapshot at most once, verifies its
+//     CatalogVersion matches the local snapshot's CatalogVersion, and checks
+//     each accessed table ID at most once against Ref.Check.
+//   - FenceAt is the single owner for reading and decoding a tenant fence from
+//     any KV lookup function.
+//   - Deps.CatchUpShard carries the shard ID needing pre-commit catalog
+//     catch-up as opt.Val[ids.ShardID], or None when no pre-commit catch-up
+//     is required.
+package interactive
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+// Key is the idempotency key specification of an interactive transaction.
+type Key struct {
+	Key      string
+	TTL      time.Duration
+	Hash     [sha256.Size]byte
+	Response func() ([]byte, error)
+	Replay   func(response []byte, catalogVersion logentry.LSN) error
+}
+
+// End is how the client ends an interactive transaction. The zero End is
+// Rollback.
+type End bool
+
+const (
+	Rollback End = false
+	Commit   End = true
+)
+
+// NumberSaver persists allocated AUTO_INCREMENT numbers before returning
+// statement results to an interactive client.
+type NumberSaver interface {
+	SaveNumbers(ctx context.Context, saves []commitrequest.Save) error
+}
+
+// FenceReader reads the latest tenant fence from the Adjudicator.
+type FenceReader interface {
+	TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error)
+}
+
+// StepHooks runs fence checks around one interactive statement under the
+// session lock.
+//
+//exhaustruct:enforce
+type StepHooks struct {
+	Before func() error
+	After  func(changesFence bool) error
+}
+
+// Deps supplies the narrow roles and callbacks used by Run and Session.
+//
+//exhaustruct:enforce
+type Deps[S any] struct {
+	Kind              slotgate.Kind
+	CatchUpShard      opt.Val[ids.ShardID]
+	Wall              clock.Clock
+	Clock             idempotency.ClockSource
+	Saver             NumberSaver
+	Fences            FenceReader
+	Slots             *slotgate.Gate
+	Snapshots         *snapshots.Registry
+	SharedRefs        *sharedrefs.Coordinator
+	Keys              *idempotency.Keys
+	Records           *idempotency.Counter
+	ConfirmedSnapshot func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error)
+	CatchUpRequested  func(ctx context.Context, shardIDs ...ids.ShardID) error
+	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
+	NewTx             func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx
+	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
+	CommitTx          func(ctx context.Context, tx *txn.Tx) error
+	FenceError        func(tn tenant.Key, err error) error
+	RunStep           func(tx *txn.Tx, absStmtNum int, s S, readOnly bool, deferred error, hooks StepHooks) (exec.Result, error)
+	PrepareCommitRun  func(steps []S) func(tx *txn.Tx, absStmtNum, stepIndex int, s S, readOnly bool, results []exec.Result, hooks StepHooks) (exec.Result, error)
+	Complete          func(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Result) error) error
+	AtStep            func(step int, err error) error
+	TxCommitted       func()
+}
+
+// Begin holds the shard-local inputs needed to start one interactive session.
+//
+//exhaustruct:enforce
+type Begin struct {
+	Tenant      tenant.Key
+	Key         *Key
+	ReadOnly    bool
+	Fence       fencetoken.Digest
+	TargetShard ids.ShardID
+}
+
+var (
+	errEnded               = errors.New("the interactive transaction ended")
+	errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in an interactive transaction before its commit cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives; send the statement in the steps of CommitTx to read them")
+)
+
+// Run executes one interactive transaction on the owning shard's dependencies.
+func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]) (End, error)) error {
+	if err := deps.Slots.Begin(deps.Kind); err != nil {
+		return err
+	}
+	if err := deps.CatchUpRequested(ctx, b.TargetShard); err != nil {
+		deps.Slots.End(deps.Kind)
+		return err
+	}
+	var key *keyOfInteractive
+	if b.Key != nil {
+		var err error
+		if key, err = holdKey(ctx, deps.Wall, deps.Keys, b.Tenant, b.Key); err != nil {
+			deps.Slots.End(deps.Kind)
+			return err
+		}
+		key.fence = b.Fence
+		defer key.release()
+	}
+	var floor logentry.LSN
+	ta, isTenant := deps.SharedRefs.TenantAccess()
+	if isTenant {
+		if err := ta.Barrier.WaitRefTickets(ctx, sharedrefs.RefTenant(b.Tenant)); err != nil {
+			deps.Slots.End(deps.Kind)
+			return err
+		}
+		floor = ta.Ref().PublishedLSN()
+	}
+	s, err := deps.ConfirmedSnapshot(ctx, 0)
+	if err != nil {
+		deps.Slots.End(deps.Kind)
+		return err
+	}
+	var shared *lazyShared
+	if isTenant {
+		has, err := s.Catalog().HasSharedTables(s.Scan)
+		if err != nil {
+			deps.Slots.End(deps.Kind)
+			return errors.Join(err, s.Close())
+		}
+		if has {
+			shared = &lazyShared{
+				ref:    ta.RefAccess,
+				snaps:  deps.Snapshots,
+				catch:  deps.CatchUpCatalog,
+				ctx:    ctx,
+				local:  s,
+				floor:  floor,
+				expire: nil,
+			}
+		}
+	}
+	req := account.NewRequest(ctx, b.Tenant, account.User)
+	var tx *txn.Tx
+	if shared != nil {
+		tx = deps.NewTxCustomShared(s, shared, req)
+	} else {
+		tx = deps.NewTx(s, nil, req)
+	}
+	it := &Session[S]{
+		deps:     deps,
+		ctx:      ctx,
+		tx:       tx,
+		key:      key,
+		readOnly: b.ReadOnly,
+		catalog:  s.Catalog().Version(),
+	}
+	if shared != nil {
+		shared.expire = it.expire
+	}
+	if b.ReadOnly {
+		it.tx.ReadOnly()
+	}
+	if err := it.admit(s, b.Fence); err != nil {
+		return err
+	}
+	if key != nil && !it.takeOver {
+		if done, err := it.recorded(); done || err != nil {
+			return err
+		}
+	}
+	deps.Snapshots.Watch(s.Entry(), snapshots.HolderTransaction, it.expire)
+	stop := context.AfterFunc(ctx, func() { it.abort(ctx.Err()) })
+	defer stop()
+	end, err := run(it)
+	switch {
+	case err != nil:
+		return it.fail(err)
+	case end == Rollback:
+		return it.rollback()
+	}
+	return it.commit(ctx)
+}
+
+// Session holds one interactive transaction over one snapshot from begin until
+// end. Its methods are safe for concurrent use.
+type Session[S any] struct {
+	deps Deps[S]
+	ctx  context.Context
+
+	mu       sync.Mutex
+	tx       *txn.Tx
+	err      error
+	steps    int
+	key      *keyOfInteractive
+	readOnly bool
+	catalog  logentry.LSN
+	takeOver bool
+}
+
+// CatalogVersion returns the catalog version of the snapshot of the session.
+func (it *Session[S]) CatalogVersion() logentry.LSN { return it.catalog }
+
+// Execute runs step s in the session and saves any newly allocated
+// AUTO_INCREMENT numbers before returning the result.
+func (it *Session[S]) Execute(s S) (exec.Result, error) {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.tx == nil {
+		return exec.Result{}, it.err
+	}
+	absStmtNum := it.steps
+	it.steps++
+	res, err := it.deps.RunStep(it.tx, absStmtNum, s, it.readOnly, errInteractiveDeferred, it.stepHooks())
+	if saves := it.tx.Unsaved(); err == nil && len(saves) > 0 {
+		err = it.deps.Saver.SaveNumbers(it.ctx, saves)
+	}
+	if err != nil {
+		it.end(err)
+		return exec.Result{}, it.err
+	}
+	return res, nil
+}
+
+// CommitSteps runs the statements carried by CommitTx after the earlier
+// interactive statements.
+func (it *Session[S]) CommitSteps(steps []S, fit func([]exec.Result) error) error {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.tx == nil {
+		return it.err
+	}
+	if it.readOnly {
+		it.end(dberr.New(reasons.InvalidRequest, "the commit of a read-only transaction carries a statement; a read-only transaction runs SELECT before its commit, and its commit carries no statement"))
+		return it.err
+	}
+	results := make([]exec.Result, len(steps))
+	runStep := it.deps.PrepareCommitRun(steps)
+	hooks := it.stepHooks()
+	for j, s := range steps {
+		absStmtNum := it.steps
+		it.steps++
+		res, err := runStep(it.tx, absStmtNum, j, s, it.readOnly, results[:j], hooks)
+		if err != nil {
+			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxConflict {
+				err = it.deps.AtStep(j, err)
+			}
+			it.end(err)
+			return it.err
+		}
+		results[j] = res
+	}
+	err := it.tx.CheckLive()
+	if err == nil && fit != nil {
+		err = fit(results)
+	}
+	if err != nil {
+		it.end(err)
+		return it.err
+	}
+	it.tx.Finish(func(f commitrequest.Finalized) error { return it.deps.Complete(results, f, fit) })
+	return nil
+}
+
+func (it *Session[S]) stepHooks() StepHooks {
+	return StepHooks{
+		Before: it.checkFence,
+		After: func(changes bool) error {
+			if changes {
+				if err := it.checkFence(); err != nil {
+					return err
+				}
+			}
+			if it.takeOver {
+				return it.recordedAfterTakeOver()
+			}
+			return nil
+		},
+	}
+}
+
+func (it *Session[S]) commit(ctx context.Context) error {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.tx == nil {
+		return it.err
+	}
+	tx := it.tx
+	if err := it.checkFence(); err != nil {
+		it.end(err)
+		return it.err
+	}
+	wroteBeforeRecord := !tx.WroteNothing()
+	err := it.writeRecord()
+	if shardID, ok := it.deps.CatchUpShard.Get(); err == nil && wroteBeforeRecord && ok {
+		err = it.deps.CatchUpRequested(ctx, shardID)
+	}
+	if err == nil {
+		err = it.deps.CommitTx(ctx, tx)
+	}
+	if err != nil {
+		it.end(err)
+		return it.err
+	}
+	it.deps.TxCommitted()
+	it.key.committed(it.deps.Records)
+	it.end(errEnded)
+	return nil
+}
+
+func (it *Session[S]) rollback() error {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.tx == nil {
+		return it.err
+	}
+	err := it.tx.Close()
+	it.end(errEnded)
+	return err
+}
+
+func (it *Session[S]) fail(err error) error {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.tx == nil {
+		return err
+	}
+	it.end(err)
+	return it.err
+}
+
+func (it *Session[S]) abort(err error) {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.end(err)
+}
+
+func (it *Session[S]) expire(err error) {
+	if !it.mu.TryLock() {
+		return
+	}
+	defer it.mu.Unlock()
+	it.end(err)
+}
+
+func (it *Session[S]) end(err error) {
+	if it.tx == nil {
+		return
+	}
+	if cerr := it.tx.Close(); cerr != nil {
+		err = errors.Join(err, cerr)
+	}
+	it.tx, it.err = nil, err
+	it.deps.Slots.End(it.deps.Kind)
+}
+
+type keyOfInteractive struct {
+	Key
+	record   []byte
+	release  func()
+	fence    fencetoken.Digest
+	replaced int64
+	size     int64
+}
+
+func holdKey(ctx context.Context, wall clock.Clock, keys *idempotency.Keys, tn tenant.Key, k *Key) (*keyOfInteractive, error) {
+	key, err := idempotency.RecordKey(tn, k.Key)
+	if err != nil {
+		return nil, err
+	}
+	limit := clock.NewTimer(wall, snapshots.HoldMax)
+	defer limit.Stop()
+	release, err := keys.Acquire(ctx, key, limit.C())
+	if errors.Is(err, idempotency.ErrWaitLimit) {
+		return nil, dberr.New(reasons.TxConflict, fmt.Sprintf("the transaction did not begin, because another transaction with its idempotency key was still in progress after a wait of %s, the limit of the wait of a begin; begin the transaction again", snapshots.HoldMax))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &keyOfInteractive{Key: *k, record: key, release: release}, nil
+}
+
+func (it *Session[S]) recorded() (bool, error) {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	k := it.key
+	value, found, err := it.tx.Get(nil, k.record)
+	if err == nil && found {
+		var r idempotency.Record
+		if r, err = idempotency.DecodeRecord(value); err == nil {
+			switch {
+			case !r.Valid(it.deps.Clock.LeaderTime()):
+				k.replaced = int64(len(k.record) + len(value))
+			case r.Kind != idempotency.RecordOfTransaction || r.Hash != k.Hash:
+				err = idempotency.KeyReused(r, idempotency.RecordOfTransaction)
+			default:
+				if err = k.Replay(r.Response, it.catalog); err == nil {
+					err = errEnded
+				}
+			}
+		}
+	}
+	if err == nil {
+		return false, nil
+	}
+	it.end(err)
+	if errors.Is(it.err, errEnded) {
+		return true, nil
+	}
+	return true, it.err
+}
+
+func (it *Session[S]) writeRecord() error {
+	k := it.key
+	if k == nil {
+		return nil
+	}
+	response, err := k.Response()
+	if err != nil {
+		return err
+	}
+	txAcct := it.tx.Account()
+	accounted := len(response)
+	completed := func() ([]byte, error) {
+		return idempotency.FinalizeResponse(txAcct, k.record, k.fence, &accounted, &k.size, k.Response)
+	}
+	if err := it.tx.Record(idempotency.RecordMark(k.record, idempotency.RecordOfTransaction, k.fence, k.Hash, k.TTL, response), completed); err != nil {
+		return err
+	}
+	k.size = idempotency.RecordSize(k.record, response, k.fence)
+	return nil
+}
+
+func (k *keyOfInteractive) committed(c *idempotency.Counter) {
+	if k == nil {
+		return
+	}
+	c.Change(1, k.size)
+	if k.replaced > 0 {
+		c.Change(-1, -k.replaced)
+	}
+}
+
+func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest) error {
+	tn := it.tx.Tenant()
+	if _, ok := tn.Get(); !ok {
+		return nil
+	}
+	it.tx.RequireFence(token)
+	cur, fenced, err := FenceAt(s.Get, tn)
+	if err == nil {
+		_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: token}, commitrequest.FenceTransition{})
+	}
+	r, refused := errors.AsType[*commitrequest.FenceRejected](err)
+	switch {
+	case refused && !it.readOnly && r.Fenced:
+		it.takeOver = true
+		return nil
+	case refused && !it.readOnly:
+		var mine bool
+		if mine, err = it.recordFencedBy(s, token); err == nil {
+			it.takeOver = !mine
+			return nil
+		}
+	case err == nil:
+		return nil
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.end(it.deps.FenceError(tn, err))
+	return it.err
+}
+
+// FenceAt returns the fence of the tenant tn in the state that get reads,
+// and whether tn is fenced there.
+func FenceAt(get func(key []byte) ([]byte, bool, error), tn tenant.Key) (keyspace.TenantFence, bool, error) {
+	key, err := keyspace.TenantFenceKey(sharedrefs.RefTenant(tn))
+	if err != nil {
+		return keyspace.TenantFence{}, false, err
+	}
+	value, found, err := get(key)
+	if err != nil || !found {
+		return keyspace.TenantFence{}, false, err
+	}
+	f, err := keyspace.DecodeTenantFence(value)
+	return f, err == nil, err
+}
+
+func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Digest) (bool, error) {
+	k := it.key
+	if k == nil {
+		return false, nil
+	}
+	value, found, err := s.Get(k.record)
+	if err != nil || !found {
+		return false, err
+	}
+	r, err := idempotency.DecodeRecord(value)
+	if err != nil {
+		return false, err
+	}
+	return r.Valid(it.deps.Clock.LeaderTime()) && r.FencedBy(token), nil
+}
+
+func (it *Session[S]) checkFence() error {
+	pre, ok := it.tx.FencePrecondition()
+	if !ok {
+		return nil
+	}
+	tn := it.tx.Tenant()
+	cur, fenced, err := it.deps.Fences.TenantFence(sharedrefs.RefTenant(tn))
+	if err != nil {
+		return err
+	}
+	_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: pre.Token}, it.tx.FenceTransition())
+	return it.deps.FenceError(tn, err)
+}
+
+func (it *Session[S]) recordedAfterTakeOver() error {
+	it.takeOver = false
+	k := it.key
+	if k == nil {
+		return nil
+	}
+	value, found, err := it.tx.Get(nil, k.record)
+	if err != nil || !found {
+		return err
+	}
+	r, err := idempotency.DecodeRecord(value)
+	if err != nil {
+		return err
+	}
+	if !r.Valid(it.deps.Clock.LeaderTime()) {
+		k.replaced = int64(len(k.record) + len(value))
+		return nil
+	}
+	return idempotency.KeyReused(r, idempotency.RecordOfTransaction)
+}
+
+// lazyShared pins the SHARED-table projection snapshot on first SHARED-table
+// read inside an interactive transaction.
+type lazyShared struct {
+	ref      sharedrefs.RefAccess
+	snaps    *snapshots.Registry
+	catch    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
+	ctx      context.Context
+	local    *snapshots.Handle
+	floor    logentry.LSN
+	pinned   *snapshots.Handle
+	verified map[ids.ObjectID]struct{}
+	expire   func(error)
+}
+
+var _ txn.Snapshot = (*lazyShared)(nil)
+
+func (l *lazyShared) Columnar() (txn.ColumnarReader, bool) { return nil, false }
+
+func errSharedMoved() error {
+	return dberr.New(reasons.TxConflict, "the transaction read a SHARED table that a transaction that committed after its begin changed, or whose definition changed; run the transaction again from its begin")
+}
+
+func (l *lazyShared) verify(key []byte) error {
+	id, ok := keyroute.RowDataTable(key)
+	if l.pinned == nil {
+		if err := l.ref.Ref().Wait(l.ctx, l.floor); err != nil {
+			return err
+		}
+		pinned, err := l.ref.RefSnapshot()
+		if err != nil {
+			return err
+		}
+		if ver := l.local.CatalogVersion(); pinned.CatalogVersion() < ver {
+			if err := pinned.Close(); err != nil {
+				return err
+			}
+			if pinned, err = l.catchUp(ver); err != nil {
+				return err
+			}
+		}
+		if pinned.CatalogVersion() != l.local.CatalogVersion() {
+			return errors.Join(errSharedMoved(), pinned.Close())
+		}
+		l.pinned = pinned
+		if l.expire != nil {
+			l.snaps.Watch(pinned.Entry(), snapshots.HolderTransaction, l.expire)
+		}
+	}
+	if !ok {
+		return nil
+	}
+	if _, done := l.verified[id]; done {
+		return nil
+	}
+	spans := []keyspace.Span{tablekey.TableRowGroupSpan(id), tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)}
+	reads := make([]commitrequest.Range, len(spans))
+	for i, sp := range spans {
+		reads[i] = commitrequest.Range{Lower: sp.Start, Upper: sp.End}
+	}
+	if _, _, conflict := l.ref.Ref().Check(l.floor, reads); conflict {
+		return errSharedMoved()
+	}
+	if l.verified == nil {
+		l.verified = map[ids.ObjectID]struct{}{}
+	}
+	l.verified[id] = struct{}{}
+	return nil
+}
+
+func (l *lazyShared) catchUp(ver logentry.LSN) (*snapshots.Handle, error) {
+	if err := l.catch(l.ctx, ver, shardmap.GlobalID); err != nil {
+		return nil, err
+	}
+	if _, err := l.ref.Ref().ReadIndex(l.ctx); err != nil {
+		return nil, err
+	}
+	return l.ref.RefSnapshot()
+}
+
+func (l *lazyShared) Get(key []byte) ([]byte, bool, error) {
+	if err := l.verify(key); err != nil {
+		return nil, false, err
+	}
+	return l.pinned.Get(key)
+}
+
+func (l *lazyShared) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := l.verify(lower); err != nil {
+		return err
+	}
+	return l.pinned.Scan(lower, upper, fn)
+}
+
+func (l *lazyShared) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := l.verify(lower); err != nil {
+		return err
+	}
+	return l.pinned.ScanReverse(lower, upper, fn)
+}
+
+func (l *lazyShared) Cursor() (cursor.RangeCursor, error) { return &lazyCursor{l: l}, nil }
+
+func (l *lazyShared) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
+	return nil, fmt.Errorf("read the event at position %d of the stream %d: the snapshot of the SHARED tables holds no event", pos, id)
+}
+
+func (l *lazyShared) LSN() logentry.LSN {
+	if l.pinned == nil {
+		return l.floor
+	}
+	return l.pinned.LSN()
+}
+
+func (l *lazyShared) Taken() time.Time {
+	if l.pinned == nil {
+		return l.local.Taken()
+	}
+	return l.pinned.Taken()
+}
+
+func (l *lazyShared) Catalog() *catalog.Version { return l.local.Catalog() }
+
+func (l *lazyShared) Check() error {
+	if l.pinned == nil {
+		return nil
+	}
+	return l.pinned.Check()
+}
+
+func (l *lazyShared) Close() error {
+	if l.pinned == nil {
+		return nil
+	}
+	return l.pinned.Close()
+}
+
+type lazyCursor struct {
+	l *lazyShared
+	c cursor.RangeCursor
+}
+
+func (c *lazyCursor) open(lower []byte) error {
+	if err := c.l.verify(lower); err != nil {
+		return err
+	}
+	if c.c != nil {
+		return nil
+	}
+	cur, err := c.l.pinned.Cursor()
+	if err != nil {
+		return err
+	}
+	c.c = cur
+	return nil
+}
+
+func (c *lazyCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := c.open(lower); err != nil {
+		return err
+	}
+	return c.c.Scan(lower, upper, fn)
+}
+
+func (c *lazyCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := c.open(lower); err != nil {
+		return err
+	}
+	return c.c.ScanReverse(lower, upper, fn)
+}
+
+func (c *lazyCursor) Close() error {
+	if c.c == nil {
+		return nil
+	}
+	return c.c.Close()
+}

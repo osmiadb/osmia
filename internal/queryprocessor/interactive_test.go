@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -59,14 +60,11 @@ func (w *waitingTx) finish() error {
 // interactive transactions.
 func wantEnded(t *testing.T, what string, l *Processor, m *recordedMetrics) {
 	t.Helper()
-	l.mu.Lock()
-	active := l.active
-	l.mu.Unlock()
 	m.mu.Lock()
 	n := m.inProgress[kindInteractive]
 	m.mu.Unlock()
-	if active != 0 || n != 0 {
-		t.Errorf("%s: %d transactions in progress, and the metrics record %d interactive ones, want 0 and 0", what, active, n)
+	if n != 0 {
+		t.Errorf("%s: metrics record %d interactive transactions in progress, want 0", what, n)
 	}
 	if n := l.Snapshots().Len(); n != 0 {
 		t.Errorf("%s: %d snapshots live, want 0", what, n)
@@ -121,14 +119,14 @@ func TestACommitPastTheLimitAbortsAWaitingInteractiveTransaction(t *testing.T) {
 		w := newWaiting(1, Commit)
 		go func() { w.done <- l.Transaction(t.Context(), Begin{}, w.run) }()
 		<-w.waiting
-		c.set(t0.Add(snapshotHoldMax + time.Nanosecond))
+		c.set(t0.Add(snapshots.HoldMax + time.Nanosecond))
 		batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (2, 'b', NULL)"))
 		wantEnded(t, "after a commit past the limit of the waiting transaction", l, metrics)
 		err = w.finish()
 		wantReason(t, "the commit of the transaction past the limit", err, reasons.SnapshotExpired)
 		wantReason(t, "the SELECT of the transaction past the limit", w.selected, reasons.SnapshotExpired)
-		if e, ok := errors.AsType[*dberr.Error](err); !ok || !strings.HasPrefix(e.Error(), holderTransaction+" ") {
-			t.Errorf("the error of the transaction past the limit is %q, want a message that begins with %q", err, holderTransaction)
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || !strings.HasPrefix(e.Error(), snapshots.HolderTransaction.String()+" ") {
+			t.Errorf("the error of the transaction past the limit is %q, want a message that begins with %q", err, snapshots.HolderTransaction.String())
 		}
 		wantEnded(t, "after the transaction", l, metrics)
 		checkRows(t, "SELECT after the transaction", query(t, l, "SELECT * FROM t"), [][]types.Value{row(i64(2), str("b"), types.Null())})
@@ -170,8 +168,7 @@ func TestDrainWaitsForAnInteractiveTransactionInProgress(t *testing.T) {
 // the requests.
 type abortingAdjudicator struct {
 	Adjudicator
-	reason commitrequest.Reason
-	// last gives the LSN of the answer: the last committed entry.
+	reason   commitrequest.Reason
 	last     func() logentry.LSN
 	requests int
 }

@@ -44,11 +44,11 @@ func TestASecondCloseOfASnapshotKeepsTheHoldsOfAnother(t *testing.T) {
 	if got := l.catalogs.Len(); got != 2 {
 		t.Errorf("after the second Close of a snapshot the reader keeps %d catalog versions, want 2: the other snapshot still holds its version", got)
 	}
-	l.snapshots.mu.Lock()
-	_, live := l.snapshots.live[s2.entry]
-	l.snapshots.mu.Unlock()
-	if !live {
-		t.Error("after the second Close of a snapshot the other snapshot is not in the registry")
+	if got := l.Snapshots().Len(); got != 1 {
+		t.Errorf("after the second Close of a snapshot the registry has %d live entries, want 1", got)
+	}
+	if oldest, ok := l.Snapshots().Oldest(); !ok || oldest.LSN() != s2.Entry().LSN() {
+		t.Errorf("oldest snapshot = (%+v, %t), want LSN %d", oldest, ok, s2.Entry().LSN())
 	}
 	if err := s2.Close(); err != nil {
 		t.Fatal(err)

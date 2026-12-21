@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -135,8 +136,8 @@ func TestAnUpsertCountsTheKeysOfItsRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
-		p := pr.plan
+		pr, err := (&plancache.Cache{}).Prepare(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil, boundParamValues(nil))
+		p := pr.Plan
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
@@ -191,11 +192,11 @@ func execInTx(t *testing.T, l *Processor, tx *txn.Tx, seq int, sql string, param
 	if err != nil {
 		t.Fatalf("BeginStatement %q: %v", sql, err)
 	}
-	pr, err := (&planCache{}).prepare(tx, parsed, params, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+	pr, err := (&plancache.Cache{}).Prepare(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil, boundParamValues(params))
 	if err != nil {
 		t.Fatalf("prepare %q: %v", sql, err)
 	}
-	res, err := exec.Execute(tx, st, pr.plan, pr.values, l.lead)
+	res, err := exec.Execute(tx, st, pr.Plan, pr.Values, l.lead)
 	return res, st.Memory(), err
 }
 
@@ -518,11 +519,11 @@ func execInTxWithLeader(t *testing.T, l *Processor, lead exec.Leader, tx *txn.Tx
 	if err != nil {
 		t.Fatalf("BeginStatement %q: %v", sql, err)
 	}
-	pr, err := (&planCache{}).prepare(tx, parsed, params, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+	pr, err := (&plancache.Cache{}).Prepare(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil, boundParamValues(params))
 	if err != nil {
 		t.Fatalf("prepare %q: %v", sql, err)
 	}
-	return exec.Execute(tx, st, pr.plan, pr.values, lead)
+	return exec.Execute(tx, st, pr.Plan, pr.Values, lead)
 }
 
 func TestAutoIncrementExplicitRaiseDoesNotPoisonOnFailedOrSkippedStatements(t *testing.T) {

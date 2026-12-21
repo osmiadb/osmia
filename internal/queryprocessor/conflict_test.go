@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -38,7 +39,7 @@ func begin(t testing.TB, l *Processor) *txn.Tx {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := l.newTx(s, newRequest(t.Context(), tenant.Key{}))
+	tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
 	t.Cleanup(func() {
 		if err := tx.Close(); err != nil {
 			t.Error(err)
@@ -74,7 +75,7 @@ func parseSteps(t testing.TB, steps []Step) []*syntax.Parsed {
 // record of the reads.
 func runIn(t testing.TB, tx *txn.Tx, steps ...Step) []exec.Result {
 	t.Helper()
-	res, err := run(tx, &batchRun{plans: &planCache{}, parsed: parseSteps(t, steps), steps: steps}, nil, nil)
+	res, err := run(tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps}, nil, nil)
 	if err != nil {
 		t.Fatalf("run %v: %v", steps, err)
 	}
@@ -135,7 +136,7 @@ func TestTheRecordKeepsEachReadWithItsStatementAndObject(t *testing.T) {
 	if n := len(create.Writes()); n != 2 {
 		t.Errorf("CREATE TABLE wrote %d keys, want 2: the descriptor and the name", n)
 	}
-	if err := l.commit(t.Context(), create, l.adj.Commit); err != nil {
+	if err := commitTx(t.Context(), l, create, l.adj.Commit); err != nil {
 		t.Fatal(err)
 	}
 
@@ -199,7 +200,7 @@ func TestAConflictNeedsAWriteIntoARangeThatTheTransactionRead(t *testing.T) {
 			a := begin(t, l)
 			runIn(t, a, c.a...)
 			batch(t, l, c.b...)
-			err := l.commit(t.Context(), a, l.adj.Commit)
+			err := commitTx(t.Context(), l, a, l.adj.Commit)
 			switch {
 			case c.conflict && !errors.Is(err, errConflict):
 				t.Errorf("the commit of A = %v, want a conflict", err)
@@ -226,10 +227,10 @@ func TestAConflictingBatchRunsAgainAlone(t *testing.T) {
 		t.Fatalf("the first run of A read %d rows, want 1", len(res[0].Rows))
 	}
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (2, 'b', NULL)"))
-	if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
+	if err := commitTx(t.Context(), l, a, l.adj.Commit); !errors.Is(err, errConflict) {
 		t.Fatalf("the commit of A = %v, want a conflict", err)
 	}
-	res, err := l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
+	res, err := l.runAloneBatch(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
 	if err != nil {
 		t.Fatalf("the run of A alone: %v", err)
 	}
@@ -253,7 +254,7 @@ func TestTwoTransactionsThatCreateTablesDoNotGiveOneIDTwice(t *testing.T) {
 	a := begin(t, l)
 	runIn(t, a, step("CREATE TABLE y (id INT64, PRIMARY KEY (id))"))
 	batch(t, l, step("CREATE TABLE x (id INT64, PRIMARY KEY (id))"))
-	if err := l.commit(t.Context(), a, l.adj.Commit); err != nil {
+	if err := commitTx(t.Context(), l, a, l.adj.Commit); err != nil {
 		t.Fatalf("the commit of A = %v, want no conflict", err)
 	}
 	x, y := tableOf(t, l, "x").ID, tableOf(t, l, "y").ID
@@ -310,10 +311,10 @@ func TestAPreconditionIsCheckedOnTheSnapshotAndItsReadsJoinTheConflicts(t *testi
 					t.Fatal(err)
 				}
 			}
-			if err := l.commit(t.Context(), b, l.adj.Commit); err != nil {
+			if err := commitTx(t.Context(), l, b, l.adj.Commit); err != nil {
 				t.Fatal(err)
 			}
-			err := l.commit(t.Context(), a, l.adj.Commit)
+			err := commitTx(t.Context(), l, a, l.adj.Commit)
 			if r, hasReason := c.reason.Get(); hasReason {
 				wantReason(t, "the commit of A", err, r)
 			} else if !errors.Is(err, c.err) || (c.err == nil) != (err == nil) {
@@ -332,7 +333,7 @@ func TestTheCommitOfAFailedTransactionAppendsNothing(t *testing.T) {
 	before := e.log.CommittedLSN()
 	tx := begin(t, l)
 	wantReason(t, "the put of writes over the limit", tx.Put(catalog.NameKey(catalog.PublicID, "big"), make([]byte, 64<<20)), reasons.TxTooLarge)
-	wantReason(t, "the commit of writes over the limit", l.commit(t.Context(), tx, l.adj.Commit), reasons.TxTooLarge)
+	wantReason(t, "the commit of writes over the limit", commitTx(t.Context(), l, tx, l.adj.Commit), reasons.TxTooLarge)
 	if after := e.log.CommittedLSN(); after != before {
 		t.Errorf("the failed commit appended the entries up to LSN %d after LSN %d, want none", after, before)
 	}
@@ -376,7 +377,7 @@ func TestACommitAfterAChangeOfTheCatalogIsBuiltAgain(t *testing.T) {
 				mutations = append(mutations, req.Mutations)
 				return ans, err
 			}
-			err := l.commit(t.Context(), a, send)
+			err := commitTx(t.Context(), l, a, send)
 			if c.conflict {
 				if !errors.Is(err, errConflict) || len(answers) != 1 {
 					t.Fatalf("the commit of A = %v after %d requests, want a conflict after one", err, len(answers))
@@ -413,7 +414,7 @@ func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
-	if err := r.query(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, res); err != nil {
+	if _, err := r.queryPage(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, exec.PageRequest{}, res); err != nil {
 		t.Fatalf("the query of the reader: %v", err)
 	}
 	res.MatchedCount = opt.Some(uint64(len(res.Rows)))
@@ -497,7 +498,7 @@ func TestANewDefaultLinkDoesNotConflictWithTheRemovalOfTheRowsOfItsTarget(t *tes
 				a := begin(t, global)
 				runIn(t, a, step(removal))
 				ddlSyncedAsNode(t, e, step(link.sql))
-				err := global.commit(t.Context(), a, global.adj.Commit)
+				err := commitTx(t.Context(), global, a, global.adj.Commit)
 				if link.enforced {
 					c, ok := errors.AsType[conflictError](err)
 					if !ok || !c.read.Named || c.read.Name.Object != "p" || !c.read.Name.Definition {
@@ -523,7 +524,7 @@ func TestScheduledEventsConflictMetadataReportsAliasPath(t *testing.T) {
 	runIn(t, tx, step("SELECT s._seq FROM scheduled_events(ev) AS s"))
 	runIn(t, tx, step("INSERT INTO t (id) VALUES (1)"))
 	batch(t, l, step("EMIT INTO ev (body) VALUES ('x') VISIBLE AFTER INTERVAL '1 minute'"))
-	err := l.commit(t.Context(), tx, l.adj.Commit)
+	err := commitTx(t.Context(), l, tx, l.adj.Commit)
 	ce, ok := errors.AsType[conflictError](err)
 	if !ok {
 		t.Fatalf("commit = %v, want conflictError", err)

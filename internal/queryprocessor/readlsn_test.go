@@ -12,6 +12,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -92,7 +94,7 @@ func (f failedRead) ReadLSN(context.Context) (logentry.LSN, error) { return 0, f
 func TestReadLSNTellsTheEndOfTheContextFromALostLeadership(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := readLSN(ctx, failedRead{err: fmt.Errorf("confirm the leadership: %w", ctx.Err())})
+	_, err := snapshots.ReadLSN(ctx, failedRead{err: fmt.Errorf("confirm the leadership: %w", ctx.Err())})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("readLSN whose context ended = %v, want the end of the context", err)
 	}
@@ -100,7 +102,7 @@ func TestReadLSNTellsTheEndOfTheContextFromALostLeadership(t *testing.T) {
 		t.Fatalf("readLSN whose context ended = %v, want no error of the DB", err)
 	}
 	for _, cause := range []error{journal.ErrNotLeader, journal.ErrClosed, errors.New("the replicas did not answer")} {
-		_, err := readLSN(t.Context(), failedRead{err: cause})
+		_, err := snapshots.ReadLSN(t.Context(), failedRead{err: cause})
 		wantReason(t, fmt.Sprintf("readLSN that failed with %v", cause), err, reasons.LeaderUnavailable)
 	}
 }
@@ -148,20 +150,20 @@ func TestRecountIdempotencyRecordsVoidsTheCountInProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.records.change(2, 20)
-	l.records.begin()
-	l.records.change(1, 10)
+	l.records.Change(2, 20)
+	l.records.Begin()
+	l.records.Change(1, 10)
 	l.RecountIdempotencyRecords()
-	l.records.counted(7, 70)
+	l.records.Counted(7, 70)
 	wantRecords(t, metrics, 3, 30)
 
-	l.records.begin()
-	l.records.counted(7, 70)
+	l.records.Begin()
+	l.records.Counted(7, 70)
 	wantRecords(t, metrics, 7, 70)
 
 	l.RecountIdempotencyRecords()
-	l.records.begin()
-	l.records.counted(5, 50)
+	l.records.Begin()
+	l.records.Counted(5, 50)
 	wantRecords(t, metrics, 5, 50)
 }
 
@@ -223,11 +225,11 @@ func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
 	if err := commitWith(t, l, k, step(insert1)); err != nil {
 		t.Fatal(err)
 	}
-	key1, err := recordKey(tenant.Key{}, "k1")
+	key1, err := idempotency.RecordKey(tenant.Key{}, "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	size1 := recordSize(key1, []byte("r"), fencetoken.Digest{})
+	size1 := idempotency.RecordSize(key1, []byte("r"), fencetoken.Digest{})
 	wantRecords(t, metrics, 1, size1)
 
 	e.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
@@ -241,9 +243,9 @@ func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
 	if err := commitWith(t, l, k, step(insert2)); err != nil {
 		t.Fatal(err)
 	}
-	key2, err := recordKey(tenant.Key{}, "k2")
+	key2, err := idempotency.RecordKey(tenant.Key{}, "k2")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRecords(t, metrics, 2, size1+recordSize(key2, []byte("r"), fencetoken.Digest{}))
+	wantRecords(t, metrics, 2, size1+idempotency.RecordSize(key2, []byte("r"), fencetoken.Digest{}))
 }

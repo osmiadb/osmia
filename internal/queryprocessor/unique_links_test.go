@@ -97,7 +97,7 @@ func TestAPathAcrossALinkToAUniqueConstraintReadsItsEntries(t *testing.T) {
 			a := begin(t, l)
 			runIn(t, a, c.a...)
 			batch(t, l, c.b...)
-			err := l.commit(t.Context(), a, l.adj.Commit)
+			err := commitTx(t.Context(), l, a, l.adj.Commit)
 			switch {
 			case c.conflict && !errors.Is(err, errConflict):
 				t.Errorf("the commit of A = %v, want a conflict", err)

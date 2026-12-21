@@ -10,6 +10,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -61,28 +64,6 @@ import (
 // on the fence of the last entry, so a fence that moved after the checks
 // fails the commit with TENANT_FENCED.
 
-// fenceAt returns the fence of the tenant tn in the state that get reads,
-// and whether tn is fenced there.
-func fenceAt(get func(key []byte) ([]byte, bool, error), tn tenant.Key) (keyspace.TenantFence, bool, error) {
-	key, err := keyspace.TenantFenceKey(refTenant(tn))
-	if err != nil {
-		return keyspace.TenantFence{}, false, err
-	}
-	value, found, err := get(key)
-	if err != nil || !found {
-		return keyspace.TenantFence{}, false, err
-	}
-	f, err := keyspace.DecodeTenantFence(value)
-	return f, err == nil, err
-}
-
-// liveFence returns the fence of the tenant tn as of the last entry that the
-// Adjudicator of p appended, and whether tn is fenced. It fails with
-// LEADER_UNAVAILABLE when the node does not lead the shard of p.
-func (p *Processor) liveFence(tn tenant.Key) (keyspace.TenantFence, bool, error) {
-	return p.adj.TenantFence(refTenant(tn))
-}
-
 // decideFence decides the fence check of a request of the tenant tn with
 // the token token, whose statements make the transition tr, on the fence
 // cur, which fenced tells. It returns the error of the API when the fence
@@ -99,7 +80,7 @@ func (p *Processor) admitRead(get func(key []byte) ([]byte, bool, error), tn ten
 	if _, ok := tn.Get(); !ok {
 		return nil
 	}
-	cur, fenced, err := fenceAt(get, tn)
+	cur, fenced, err := interactive.FenceAt(get, tn)
 	if err != nil {
 		return err
 	}
@@ -136,7 +117,7 @@ func (p *Processor) fenceError(tn tenant.Key, err error) error {
 func (p *Processor) tenantTypeName(id ids.TenantTypeID) (dberr.Ident, error) {
 	v, err := p.router.Meta().Storage().View()
 	if err != nil {
-		return dberr.Ident{}, stateStopped()
+		return dberr.Ident{}, snapshots.StateStopped()
 	}
 	names, err := catalog.Scan(v.Scan).TenantTypeNames()
 	err = errors.Join(err, v.Close())
@@ -199,7 +180,7 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 		return nil, done, err
 	}
 	tx.RequireFence(b.fence)
-	cur, fenced, err := fenceAt(tx.Lookup, tn)
+	cur, fenced, err := interactive.FenceAt(tx.Lookup, tn)
 	if err != nil {
 		return nil, false, err
 	}
@@ -245,118 +226,14 @@ func (p *Processor) recordedFenced(tx keyGetter, b batchRun) (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
-	r, err := decodeRecord(value)
+	r, err := idempotency.DecodeRecord(value)
 	if err != nil {
 		return false, err
 	}
-	if !r.valid(p.adj.LeaderTime()) || !r.fencedBy(b.fence) {
+	if !r.Valid(p.adj.LeaderTime()) || !r.FencedBy(b.fence) {
 		return false, nil
 	}
 	return p.recorded(tx, b)
-}
-
-// admit checks the fence of the tenant of the interactive transaction it at
-// its snapshot s, with the digest token of the fence_token of its begin,
-// and makes its commit check the fence. A read-only transaction that the
-// fence refuses ends with the error of the fence. A write transaction that
-// the fence of a fenced tenant refuses can still take the fence over with
-// its first statement: it runs, with takeOver. A write transaction with a
-// token that the fence refuses because the tenant is not fenced runs too:
-// its first statement FENCE TENANT can fence the tenant with the token.
-// It reads the record of its key at its begin only when a request with the
-// same token wrote the valid record, which then replays, and with takeOver
-// otherwise, so that the record of another request shows only after the
-// first statement passed the fence. A transaction without a tenant checks
-// no fence.
-func (it *Interactive) admit(s *snapshot, token fencetoken.Digest) error {
-	tn := it.tx.Tenant()
-	if _, ok := tn.Get(); !ok {
-		return nil
-	}
-	it.tx.RequireFence(token)
-	cur, fenced, err := fenceAt(s.Get, tn)
-	if err == nil {
-		_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: token}, commitrequest.FenceTransition{})
-	}
-	r, refused := errors.AsType[*commitrequest.FenceRejected](err)
-	switch {
-	case refused && !it.readOnly && r.Fenced:
-		it.takeOver = true
-		return nil
-	case refused && !it.readOnly:
-		var mine bool
-		if mine, err = it.recordFencedBy(s, token); err == nil {
-			it.takeOver = !mine
-			return nil
-		}
-	case err == nil:
-		return nil
-	}
-	it.mu.Lock()
-	defer it.mu.Unlock()
-	it.end(it.p.fenceError(tn, err))
-	return it.err
-}
-
-// recordFencedBy reports whether the key of the interactive transaction it
-// has, at its snapshot s, a valid record that a request with the digest
-// token of a fence_token wrote. It reports false when it has no key.
-func (it *Interactive) recordFencedBy(s *snapshot, token fencetoken.Digest) (bool, error) {
-	k := it.key
-	if k == nil {
-		return false, nil
-	}
-	value, found, err := s.Get(k.record)
-	if err != nil || !found {
-		return false, err
-	}
-	r, err := decodeRecord(value)
-	if err != nil {
-		return false, err
-	}
-	return r.valid(it.p.adj.LeaderTime()) && r.fencedBy(token), nil
-}
-
-// checkFence checks the fence of the last entry for the interactive
-// transaction it, with what its statements did to the fence. The caller
-// holds mu.
-func (it *Interactive) checkFence() error {
-	pre, ok := it.tx.FencePrecondition()
-	if !ok {
-		return nil
-	}
-	tn := it.tx.Tenant()
-	cur, fenced, err := it.p.liveFence(tn)
-	if err != nil {
-		return err
-	}
-	return it.p.decideFence(tn, cur, fenced, pre.Token, it.tx.FenceTransition())
-}
-
-// recordedAfterTakeOver reads the record of the key of the interactive
-// transaction it after its first statement took the fence over, as a read
-// of the transaction. A valid record fails the transaction with
-// IDEMPOTENCY_KEY_REUSED: the fence refused the request that the record
-// would replay. The caller holds mu.
-func (it *Interactive) recordedAfterTakeOver() error {
-	it.takeOver = false
-	k := it.key
-	if k == nil {
-		return nil
-	}
-	value, found, err := it.tx.Get(nil, k.record)
-	if err != nil || !found {
-		return err
-	}
-	r, err := decodeRecord(value)
-	if err != nil {
-		return err
-	}
-	if !r.valid(it.p.adj.LeaderTime()) {
-		k.replaced = int64(len(k.record) + len(value))
-		return nil
-	}
-	return keyReused(r, recordOfTransaction)
 }
 
 // checkFencePlace checks the places of FENCE TENANT and UNFENCE TENANT in

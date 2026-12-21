@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -880,7 +881,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = s.Close() }()
-		tx := p.newTx(s, newRequest(t.Context(), tenant.Key{}))
+		tx := p.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
 
 		dmlSteps := []string{
 			"INSERT INTO rc_t (id, code, v) VALUES (3, 'c', 30)",
@@ -899,8 +900,8 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse %q: %v", sql, err)
 			}
-			pr, err := (&planCache{}).prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
-			pl := pr.plan
+			pr, err := (&plancache.Cache{}).Prepare(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil, boundParamValues(nil))
+			pl := pr.Plan
 			if err != nil {
 				t.Fatalf("prepare %q: %v", sql, err)
 			}

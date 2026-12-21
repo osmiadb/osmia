@@ -17,6 +17,11 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -38,13 +43,22 @@ type Step struct {
 	PageToken  string
 }
 
+// TxMeta describes metadata about a batch that ran.
+type TxMeta struct {
+	// DDL is true when the batch ran DDL or auth statements.
+	DDL bool
+	// CatalogVersion is the catalog version that the batch made final when
+	// it changed the catalog, and otherwise the catalog version of the
+	// snapshot of the run that ended the batch.
+	CatalogVersion logentry.LSN
+}
+
 // ExecuteTx runs steps as one batch transaction with the tenant ID tn, or
 // with none for the zero ID, and returns the result of each step, in the
-// order of steps. It returns after the State Machine
-// applied the entry of the batch, so a later transaction reads its writes.
-// When a step fails, or its count does not meet its assertion, the batch
-// commits nothing, and ExecuteTx returns the error alone, with the index of
-// the step in the metadata.
+// order of steps. It returns after the State Machine applied the entry of the
+// batch, so a later transaction reads its writes. When a step fails, or its
+// count does not meet its assertion, the batch commits nothing, and ExecuteTx
+// returns the error alone, with the index of the step in the metadata.
 //
 // When fit is not nil, ExecuteTx calls it with the results after the last
 // step and before the commit. When fit fails, the batch commits nothing, and
@@ -67,16 +81,6 @@ type Step struct {
 // the record holds the same request, fails with IDEMPOTENCY_KEY_REUSED when
 // it holds another one, and returns no result either way. Otherwise the
 // commit of the run writes the record, with the response of key.Response.
-// TxMeta describes metadata about a batch that ran.
-type TxMeta struct {
-	// DDL is true when the batch ran DDL or auth statements.
-	DDL bool
-	// CatalogVersion is the catalog version that the batch made final when
-	// it changed the catalog, and otherwise the catalog version of the
-	// snapshot of the run that ended the batch.
-	CatalogVersion logentry.LSN
-}
-
 func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.Key, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
 	results, _, err := p.ExecuteBatch(ctx, Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key})
 	return results, err
@@ -91,6 +95,8 @@ func (p *Processor) ExecuteCatalogTx(ctx context.Context, steps []Step, fit func
 }
 
 // Batch is a batch transaction: its statements, which run in their order.
+// A batch with ReadOnly or DryRun has no Key: the server refuses a key on it,
+// as such a batch commits nothing that a record could replay.
 type Batch struct {
 	// Tenant is the tenant ID of the batch, or the zero ID for none.
 	Tenant tenant.Key
@@ -117,12 +123,9 @@ type Batch struct {
 	DryRun bool
 	// Fence is the digest of the fence_token of the request, or the zero
 	// Digest when it has none. A batch of a tenant passes the fence of the
-	// tenant with it (fences.go).
+	// tenant with it.
 	Fence fencetoken.Digest
 }
-
-// A batch with ReadOnly or DryRun has no Key: the server refuses a key on
-// it, as such a batch commits nothing that a record could replay.
 
 // ExecuteBatch runs the batch b as one transaction, as ExecuteTx runs its
 // statements, and returns its results.
@@ -158,7 +161,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	targetShard := shardmap.GlobalID
 	if hasDDL {
 		targetShard = shardmap.MetaID
-		if p.multiShard {
+		if p.sharedRefs.IsMultiShard() {
 			target = p.router.Meta()
 		}
 	} else if id, ok := tn.Get(); ok {
@@ -168,7 +171,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 		}
 		target = sh
 		targetShard = sh.ID()
-	} else if p.multiShard {
+	} else if p.sharedRefs.IsMultiShard() {
 		target = p.router.Global()
 	}
 	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence}
@@ -181,10 +184,10 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 }
 
 func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchRun, hasDDL bool, targetShard ids.ShardID, key *Idempotency) ([]exec.Result, TxMeta, error) {
-	if err := p.begin(kindBatch); err != nil {
+	if err := p.slots.Begin(slotgate.KindBatch); err != nil {
 		return nil, TxMeta{}, err
 	}
-	defer p.end(kindBatch)
+	defer p.slots.End(slotgate.KindBatch)
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return nil, TxMeta{}, err
 	}
@@ -198,18 +201,18 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 		return results, TxMeta{DDL: hasDDL, CatalogVersion: ver}, nil
 	}
 	if key != nil {
-		k, err := recordKey(tn, key.Key)
+		k, err := idempotency.RecordKey(tn, key.Key)
 		if err != nil {
 			return nil, TxMeta{}, err
 		}
-		release, err := p.inProgress.acquire(ctx, k, nil)
+		release, err := p.inProgress.Acquire(ctx, k, nil)
 		if err != nil {
 			return nil, TxMeta{}, err
 		}
 		defer release()
-		kind := recordOfExecuteTx
+		kind := idempotency.RecordOfExecuteTx
 		if hasDDL {
-			kind = recordOfExecuteCatalogTx
+			kind = idempotency.RecordOfExecuteCatalogTx
 		}
 		b.key = &keyOfBatch{Idempotency: *key, record: k, kind: kind, fence: b.fence}
 	}
@@ -223,9 +226,9 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 	}
 	p.metrics.TxCommitted(kindBatch)
 	if b.key != nil {
-		p.records.change(1, b.key.size)
+		p.records.Change(1, b.key.size)
 		if b.key.replaced > 0 {
-			p.records.change(-1, -b.key.replaced)
+			p.records.Change(-1, -b.key.replaced)
 		}
 	}
 	return results, meta, nil
@@ -245,7 +248,7 @@ type batchRun struct {
 	// plans is the cache of plans of the Processor that runs the batch,
 	// and reuse holds the plan of each step in the last run, which a run
 	// on the same catalog version takes again.
-	plans *planCache
+	plans *plancache.Cache
 	reuse []reusedPlan
 	// conflicted holds the preconditions of the run that conflicted, which
 	// the next run checks before it runs the batch again.
@@ -295,21 +298,21 @@ func (b *batchRun) page(i int) exec.PageRequest {
 // of the statements, and the checks of the end of a transaction of the
 // catalog, as a commit would.
 func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Result, logentry.LSN, error) {
-	s, err := p.tenantSnapshot(ctx, b.req.Tenant(), 0)
+	s, err := p.sharedRefs.TenantSnapshot(ctx, b.req.Tenant(), 0)
 	if err != nil {
 		return nil, 0, err
 	}
-	var shared *snapshot
-	if p.isTenantShard() {
-		s, shared, err = p.alignSharedSnapshot(ctx, b.req.Tenant(), s, 0, func(sn *snapshot) (bool, error) {
-			return batchReferencesShared(b, sn)
+	var shared *snapshots.Handle
+	if p.sharedRefs.IsTenantShard() {
+		s, shared, err = p.sharedRefs.Align(ctx, b.req.Tenant(), s, 0, func(sn *snapshots.Handle) (bool, error) {
+			return sharedrefs.BatchReferences(b.parsed, sn)
 		})
 		if err != nil {
 			return nil, 0, err
 		}
 	}
 	ver := s.Catalog().Version()
-	lead := &uncommittedLeader{ids: leader{p: p}, state: s, numbers: map[string]uint64{}}
+	lead := &uncommittedLeader{ids: p.adj, state: s, numbers: map[string]uint64{}}
 	var tx *txn.Tx
 	if shared == nil {
 		tx = txn.New(s, lead, b.req)
@@ -333,14 +336,14 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Res
 // uncommittedLeader is the txn.Leader of a run that commits nothing. It
 // gives the numbers of the counters of AUTO_INCREMENT columns and of row IDs
 // from the values of the counters in the state that the run reads, and
-// keeps what the run takes to itself: the counters of the
-// Adjudicator do not change, so a dry run uses up no number that a later
-// commit could take. The numbers are above every number of a row of the
-// state, as the commits write the counters with their rows. It takes object
-// IDs from the Adjudicator, which never gives an object ID twice.
+// keeps what the run takes to itself: the counters of the Adjudicator do not
+// change, so a dry run uses up no number that a later commit could take. The
+// numbers are above every number of a row of the state, as the commits write
+// the counters with their rows. It takes object IDs from the Adjudicator,
+// which never gives an object ID twice.
 type uncommittedLeader struct {
-	ids   leader
-	state *snapshot
+	ids   ObjectIDAllocator
+	state *snapshots.Handle
 	// numbers holds, by the key of each counter that the run used, the
 	// highest number that the run took from the counter.
 	numbers map[string]uint64
@@ -400,11 +403,6 @@ func (l *uncommittedLeader) number(key []byte) (uint64, error) {
 // commit, so it has no such value to return.
 var errDryRunDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in a dry run cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives, and a dry run does not commit; leave them out of RETURNING")
 
-// errInteractiveDeferred is the failure of a statement of an interactive
-// transaction before its commit whose RETURNING reads a value that only the
-// commit gives. Its result goes to the client before the commit.
-var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in an interactive transaction before its commit cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives; send the statement in the steps of CommitTx to read them")
-
 // readOnlyStatement returns INVALID_REQUEST when parsed is not a statement
 // that a read-only transaction runs: SELECT, or EXPLAIN of a SELECT.
 func readOnlyStatement(parsed *syntax.Parsed) error {
@@ -425,14 +423,14 @@ func readOnlyStatement(parsed *syntax.Parsed) error {
 // errConflict when the batch conflicts, and then keeps in b the
 // preconditions of the run and the LSN to read from.
 func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Result, error) {
-	s, err := p.tenantSnapshot(ctx, b.req.Tenant(), b.seen)
+	s, err := p.sharedRefs.TenantSnapshot(ctx, b.req.Tenant(), b.seen)
 	if err != nil {
 		return nil, err
 	}
-	var shared *snapshot
-	if p.isTenantShard() {
-		s, shared, err = p.alignSharedSnapshot(ctx, b.req.Tenant(), s, b.seen, func(sn *snapshot) (bool, error) {
-			return batchReferencesShared(b, sn)
+	var shared *snapshots.Handle
+	if p.sharedRefs.IsTenantShard() {
+		s, shared, err = p.sharedRefs.Align(ctx, b.req.Tenant(), s, b.seen, func(sn *snapshots.Handle) (bool, error) {
+			return sharedrefs.BatchReferences(b.parsed, sn)
 		})
 		if err != nil {
 			return nil, err
@@ -469,9 +467,9 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	if err != nil {
 		return nil, abort(tx, err)
 	}
-	p.hold()
-	if p.multiShard && p.shardID != "" && p.shardID != shardmap.MetaID && !tx.WroteNothing() {
-		if err := p.catchUpCatalog(ctx, p.shardID); err != nil {
+	p.batchHold.Wait()
+	if shardID, ok := p.sharedRefs.CommitCatchUpShard().Get(); ok && !tx.WroteNothing() {
+		if err := p.catchUpCatalog(ctx, shardID); err != nil {
 			return nil, abort(tx, err)
 		}
 	}
@@ -493,28 +491,25 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	return results, nil
 }
 
-// runAlone runs the batch b alone, from its snapshot to the append of its
-// entry, and commits it. No other entry comes between its snapshot and its
-// entry, so it does not conflict, unless it reads SHARED tables on a Tenant
-// Shard: its commit then catches up with the Global Shard, lets other
+// runAloneBatch runs the batch b alone, from its snapshot to the append of
+// its entry, and commits it. No other entry comes between its snapshot and
+// its entry, so it does not conflict, unless it reads SHARED tables on a
+// Tenant Shard: its commit then catches up with the Global Shard, lets other
 // commits run meanwhile, and conflicts with the writes of those commits and
-// of the Global Shard into what it read. When a precondition of the run of b that
-// conflicted does not hold on the snapshot, runAlone fails with its error,
-// and does not run b. Otherwise it counts the conflict. The statements take
-// the numbers of the counters through the run, which holds the token that
-// an entry of the Adjudicator needs.
-func (p *Processor) runAlone(ctx context.Context, b batchRun) ([]exec.Result, error) {
-	return p.runAloneBatch(ctx, &b)
-}
-
+// of the Global Shard into what it read. When a precondition of the run of b
+// that conflicted does not hold on the snapshot, runAloneBatch fails with its
+// error, and does not run b. Otherwise it counts the conflict. The statements
+// take the numbers of the counters through the run, which holds the token
+// that an entry of the Adjudicator needs.
 func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Result, error) {
+	ta, isTenant := p.sharedRefs.TenantAccess()
 	for {
-		if p.isTenantShard() && b.usesShared {
-			if err := p.catchUpCatalog(ctx, p.shardID, shardmap.GlobalID); err != nil {
+		if isTenant && b.usesShared {
+			if err := p.catchUpCatalog(ctx, ta.ShardID, shardmap.GlobalID); err != nil {
 				return nil, err
 			}
-		} else if p.multiShard && p.shardID != "" && p.shardID != shardmap.MetaID {
-			if err := p.catchUpCatalog(ctx, p.shardID); err != nil {
+		} else if shardID, ok := p.sharedRefs.CommitCatchUpShard().Get(); ok {
+			if err := p.catchUpCatalog(ctx, shardID); err != nil {
 				return nil, err
 			}
 		}
@@ -524,37 +519,37 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err != nil {
 			return nil, err
 		}
-		// On a Tenant Shard, the run pins the projection of the SHARED
-		// tables, and then waits for the commits of its tenant whose reads
-		// of SHARED tables the node was checking, before it takes the
-		// token of serial: such a commit takes the token after its check.
-		var shared *snapshot
-		if p.isTenantShard() {
+		var shared *snapshots.Handle
+		if isTenant {
+			// On a Tenant Shard, the run pins the projection of the SHARED
+			// tables, and then waits for the commits of its tenant whose reads
+			// of SHARED tables the node was checking, before it takes the
+			// token of serial: such a commit takes the token after its check.
 			if b.usesShared {
-				if shared, err = p.openRefSnapshot(ctx); err != nil {
+				if shared, err = ta.OpenRefSnapshot(ctx); err != nil {
 					return nil, err
 				}
 			}
-			if err := p.adj.WaitRefTickets(ctx, refTenant(b.req.Tenant())); err != nil {
-				return nil, errors.Join(err, closeSnapshot(shared))
+			if err := ta.Barrier.WaitRefTickets(ctx, sharedrefs.RefTenant(b.req.Tenant())); err != nil {
+				return nil, errors.Join(err, snapshots.CloseIfOpen(shared))
 			}
+		}
+		alone, err := p.adj.Alone(ctx)
+		if err != nil {
+			return nil, errors.Join(err, snapshots.CloseIfOpen(shared))
 		}
 		// The run alone begins once the shard applied its LSN, so the
 		// snapshot does not wait while the run stops every other commit.
-		alone, err := p.adj.Alone(ctx)
-		if err != nil {
-			return nil, errors.Join(err, closeSnapshot(shared))
-		}
 		s, err := p.snapshot(ctx, max(confirmed, alone.LSN()), true)
 		if err != nil {
 			alone.End()
-			return nil, errors.Join(err, closeSnapshot(shared))
+			return nil, errors.Join(err, snapshots.CloseIfOpen(shared))
 		}
-		if p.isTenantShard() {
-			need, nerr := batchReferencesShared(b, s)
+		if isTenant {
+			need, nerr := sharedrefs.BatchReferences(b.parsed, s)
 			if nerr != nil {
 				alone.End()
-				return nil, errors.Join(nerr, s.Close(), closeSnapshot(shared))
+				return nil, errors.Join(nerr, s.Close(), snapshots.CloseIfOpen(shared))
 			}
 			if need && shared == nil {
 				b.usesShared = true
@@ -582,7 +577,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 					if err := ctx.Err(); err != nil {
 						return nil, err
 					}
-					if err := p.router.CatchUpCatalog(ctx, target, p.shardID, shardmap.GlobalID); err != nil {
+					if err := p.router.CatchUpCatalog(ctx, target, ta.ShardID, shardmap.GlobalID); err != nil {
 						return nil, err
 					}
 					continue
@@ -593,9 +588,9 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		snapCatalog := s.Catalog().Version()
 		var tx *txn.Tx
 		if shared != nil {
-			tx = txn.NewWithShared(s, shared, leader{p: p, alone: alone}, b.req)
+			tx = txn.NewWithShared(s, shared, p.txLeader(alone), b.req)
 		} else {
-			tx = txn.New(s, leader{p: p, alone: alone}, b.req)
+			tx = txn.New(s, p.txLeader(alone), b.req)
 		}
 		first, done, err := p.admitBatch(tx, b)
 		if done || err != nil {
@@ -660,14 +655,22 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.
 		txAcct := tx.Account()
 		accounted := len(response)
 		completed := func() ([]byte, error) {
-			return finalizeRecordResponse(txAcct, b.key.record, b.key.fence, &accounted, &b.key.size, b.key.Response)
+			return idempotency.FinalizeResponse(txAcct, b.key.record, b.key.fence, &accounted, &b.key.size, b.key.Response)
 		}
-		if err := tx.Record(recordMark(b.key.record, b.key.kind, b.key.fence, b.key.Hash, b.key.TTL, response), completed); err != nil {
+		if err := tx.Record(idempotency.RecordMark(b.key.record, b.key.kind, b.key.fence, b.key.Hash, b.key.TTL, response), completed); err != nil {
 			return nil, err
 		}
-		b.key.size = recordSize(b.key.record, response, b.key.fence)
+		b.key.size = idempotency.RecordSize(b.key.record, response, b.key.fence)
 	}
 	return results, nil
+}
+
+func newStepBinder(steps []Step) *stepbind.Resolver {
+	refs := make([]map[string]StepRef, len(steps))
+	for i, s := range steps {
+		refs[i] = s.StepParams
+	}
+	return stepbind.New(refs)
 }
 
 // runSteps runs the steps of the batch b in tx, with the leader lead, and
@@ -678,14 +681,6 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.
 // commit gives, or nil when the commit completes the results. first is the
 // result of the first step when it ran before, as admitBatch runs FENCE
 // TENANT, or nil.
-func newStepBinder(steps []Step) *stepbind.Resolver {
-	refs := make([]map[string]StepRef, len(steps))
-	for i, s := range steps {
-		refs[i] = s.StepParams
-	}
-	return stepbind.New(refs)
-}
-
 func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result) ([]exec.Result, error) {
 	results := make([]exec.Result, len(b.steps))
 	if len(b.reuse) != len(b.steps) {
@@ -748,7 +743,7 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // goes to the client without the values that the commit gives the events of an
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
-func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
+func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum, stepIndex int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
 	if tx.FenceTransition().HasUnfence() {
 		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
@@ -756,7 +751,7 @@ func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *synta
 	if err != nil {
 		return exec.Result{}, err
 	}
-	cp, err := plans.lookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
+	cp, err := plans.LookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 	if err != nil {
 		return exec.Result{}, err
 	}
@@ -765,34 +760,34 @@ func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *synta
 		if binder == nil {
 			binder = stepbind.New(nil)
 		}
-		mergedParams, err = binder.Resolve(stepIndex, s.Params, s.StepParams, results, cp.bound.Params, cp.bound.Optionals, acct)
+		mergedParams, err = binder.Resolve(stepIndex, s.Params, s.StepParams, results, cp.Bound.Params, cp.Bound.Optionals, acct)
 		if err != nil {
 			return exec.Result{}, err
 		}
 	}
-	resolved, ready, err := s.Assert.resolve(parsed.Statement, cp.bound.Params, mergedParams)
+	resolved, ready, err := s.Assert.resolve(parsed.Statement, cp.Bound.Params, mergedParams)
 	if err != nil {
 		return exec.Result{}, err
 	}
-	values, err := cp.bound.values(mergedParams)
+	values, err := boundParamValues(mergedParams)(cp.Bound.Params, cp.Bound.Optionals)
 	if err != nil {
 		return exec.Result{}, err
 	}
 	if !ready {
 		return exec.Result{}, dberr.Internal(errors.New("the assertion target parameter could not be resolved after parameter validation"))
 	}
-	pr := prepared{plan: cp.bound.Plan, params: cp.bound.Params, values: values, crossed: cp.crossed, filler: cp.filler}
-	if deferred != nil && readsCommitted(pr.plan) {
+	pr := prepared{Plan: cp.Bound.Plan, Params: cp.Bound.Params, Values: values, Crossed: cp.Crossed, Filler: cp.Filler}
+	if deferred != nil && readsCommitted(pr.Plan) {
 		return exec.Result{}, deferred
 	}
 	if page.Size > 0 {
 		page.Fingerprint = exec.QueryFingerprint(parsed, mergedParams, tx.Tenant())
 	}
 	var runTx exec.Txn = tx
-	if pr.crossed {
-		runTx = crossedTx{Tx: tx, tn: pr.filler}
+	if pr.Crossed {
+		runTx = crossedTx{Tx: tx, tn: pr.Filler}
 	}
-	res, err := exec.ExecutePage(runTx, acct, pr.plan, pr.values, lead, page)
+	res, err := exec.ExecutePage(runTx, acct, pr.Plan, pr.Values, lead, page)
 	if err == nil {
 		err = tx.CheckLive()
 	}
@@ -851,12 +846,4 @@ func parseCore(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap, s
 		}
 	}
 	return p, nil
-}
-
-// closeSnapshot closes s, when it is not nil.
-func closeSnapshot(s *snapshot) error {
-	if s == nil {
-		return nil
-	}
-	return s.Close()
 }

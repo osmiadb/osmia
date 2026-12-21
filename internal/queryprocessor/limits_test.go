@@ -13,14 +13,39 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
+func commitTx(ctx context.Context, l *Processor, tx *txn.Tx, send send) error {
+	_, _, err := l.commitCatalog(ctx, tx, send)
+	return err
+}
+
 // idleLeader returns a leader that runs nothing, with no transaction in
 // progress: enough for begin, end, and Drain.
-func idleLeader() *Processor { return &Processor{metrics: noMetrics{}, kinds: map[string]int{}} }
+func idleLeader() *Processor {
+	return &Processor{
+		metrics: noMetrics{},
+		sharedRefs: sharedrefs.NewCoordinator(sharedrefs.Deps{
+			Role:              sharedrefs.SingleShard(),
+			Snapshots:         nil,
+			Catalogs:          nil,
+			Now:               nil,
+			ReadLSN:           nil,
+			ConfirmedSnapshot: nil,
+			SnapshotAt:        nil,
+			CatchUpCatalog:    nil,
+			MinCatalogVersion: nil,
+		}),
+		slots: slotgate.New(func(slotgate.Kind, int) {}),
+	}
+}
 
 // startWith starts a leader on a new env, with the metrics m.
 func startWith(t *testing.T, m testMetrics) *Processor {
@@ -70,13 +95,13 @@ func TestTheTransactionsAndQueriesInProgressHaveALimit(t *testing.T) {
 	m := newRecordedMetrics()
 	l := startWith(t, m)
 	batch(t, l, step("CREATE TABLE n (id INT64, PRIMARY KEY (id))"))
-	kinds := []string{kindBatch, kindQuery}
-	for i := range maxInProgress {
-		if err := l.begin(kinds[i%2]); err != nil {
-			t.Fatalf("begin %d of %d: %v", i+1, maxInProgress, err)
+	kinds := []slotgate.Kind{slotgate.KindBatch, slotgate.KindQuery}
+	for i := range slotgate.MaxInProgress {
+		if err := l.slots.Begin(kinds[i%2]); err != nil {
+			t.Fatalf("begin %d of %d: %v", i+1, slotgate.MaxInProgress, err)
 		}
 	}
-	want := map[string]int{kindBatch: maxInProgress / 2, kindQuery: maxInProgress / 2}
+	want := map[string]int{kindBatch: slotgate.MaxInProgress / 2, kindQuery: slotgate.MaxInProgress / 2}
 	if !maps.Equal(m.inProgress, want) {
 		t.Errorf("the metrics have %v in progress at the limit, want %v", m.inProgress, want)
 	}
@@ -88,11 +113,11 @@ func TestTheTransactionsAndQueriesInProgressHaveALimit(t *testing.T) {
 		t.Errorf("the metrics have %v in progress after the refusals, want %v", m.inProgress, want)
 	}
 
-	l.end(kindQuery)
+	l.slots.End(slotgate.KindQuery)
 	batch(t, l, step("INSERT INTO n (id) VALUES (2)"))
-	for i := range maxInProgress {
+	for i := range slotgate.MaxInProgress {
 		if i != 1 {
-			l.end(kinds[i%2])
+			l.slots.End(kinds[i%2])
 		}
 	}
 	checkIDs(t, "n after the batches", query(t, l, "SELECT * FROM n"), 2)
@@ -114,18 +139,18 @@ func TestABatchAbortedAtTheBudgetOfTheHistoryRunsAgain(t *testing.T) {
 	runIn(t, a, step("INSERT INTO x (id) VALUES (1)"))
 	r := begin(t, l)
 	runIn(t, r, step("SELECT * FROM x"))
-	if err := l.commit(t.Context(), r, l.adj.Commit); err != nil {
+	if err := commitTx(t.Context(), l, r, l.adj.Commit); err != nil {
 		t.Errorf("the commit of the reader R = %v, want nil", err)
 	}
 	limit := func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
 		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.HistoryLimit, LSN: mustReadLSN(t, l.journal)}, nil
 	}
-	err := l.commit(t.Context(), a, limit)
+	err := commitTx(t.Context(), l, a, limit)
 	if !errors.Is(err, errHistoryLimit) || !errors.Is(err, errConflict) {
 		t.Fatalf("the commit of A at the budget of the history = %v, want errHistoryLimit, which is a conflict", err)
 	}
 	writes := []Step{step("INSERT INTO x (id) VALUES (1)")}
-	if _, err := l.runConcurrent(t.Context(), &batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, writes), steps: writes, limited: true, runs: 1}); err != nil {
+	if _, err := l.runConcurrent(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, writes), steps: writes, limited: true, runs: 1}); err != nil {
 		t.Fatalf("the run of A again: %v", err)
 	}
 	if m.conflicts[kindBatch] != 1 || m.limited[kindBatch] != 1 {

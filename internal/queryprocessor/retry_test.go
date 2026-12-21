@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -38,7 +39,7 @@ type aRun struct {
 	// alone is true when the run was a run alone.
 	alone bool
 	// snapshot is the snapshot of the run.
-	snapshot Snapshot
+	snapshot snapshots.Snapshot
 }
 
 // contender is the fit of batch A. In the run i of A at the same time as
@@ -125,11 +126,11 @@ func TestABatchRunsAgainFromANewSnapshotAtTheTimeOfItsStart(t *testing.T) {
 		t.Fatalf("A ran %+v, want two runs at the same time as the others", c.runs)
 	}
 	first, second := c.runs[0].snapshot, c.runs[1].snapshot
-	if second.LSN < c.committed[0] {
-		t.Errorf("the second run of A read the state at LSN %d, before the entry of the batch that it conflicted with at LSN %d", second.LSN, c.committed[0])
+	if second.LSN() < c.committed[0] {
+		t.Errorf("the second run of A read the state at LSN %d, before the entry of the batch that it conflicted with at LSN %d", second.LSN(), c.committed[0])
 	}
-	if want := first.Taken.Add(c.took); !second.Taken.Equal(want) {
-		t.Errorf("the snapshot of the second run of A has the leader time %s, want %s, the time of the start of that run", second.Taken, want)
+	if want := first.Taken().Add(c.took); !second.Taken().Equal(want) {
+		t.Errorf("the snapshot of the second run of A has the leader time %s, want %s, the time of the start of that run", second.Taken(), want)
 	}
 	if res[0].MatchedCount != opt.Some[uint64](1) || res[0].ChangedCount != opt.Some[uint64](1) {
 		t.Errorf("the UPDATE of A = %+v, want matched_count 1 and changed_count 1", res[0])
@@ -177,8 +178,8 @@ func TestABatchThatKeepsConflictingRunsAloneWhenShortAndFailsWhenLong(t *testing
 				t.Errorf("A ran %+v, want %d runs, the last %d of them alone", a.runs, wantRuns, wantAlone)
 			}
 			for i, r := range a.runs[1:] {
-				if r.snapshot.LSN < a.committed[i] {
-					t.Errorf("the run %d of A read the state at LSN %d, before the entry at LSN %d that the run before it conflicted with", i+1, r.snapshot.LSN, a.committed[i])
+				if r.snapshot.LSN() < a.committed[i] {
+					t.Errorf("the run %d of A read the state at LSN %d, before the entry at LSN %d that the run before it conflicted with", i+1, r.snapshot.LSN(), a.committed[i])
 				}
 			}
 			if got := nOfW(t, l); !types.Equal(got, wantN) {

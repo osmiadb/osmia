@@ -95,7 +95,7 @@ func TestReadChunkAndRowIDCounterThroughProcessor(t *testing.T) {
 
 	// 3. leader.TakeNumber with RowIDCounterMark reads persisted 41 via
 	//    DecodeRowIDCounter and allocates 42!
-	l := leader{p: p}
+	l := p.txLeader(nil)
 	nextID, err := l.TakeNumber(t.Context(), txn.RowIDCounterMark(ctrKey), ^uint64(0), 0, ans2.LSN)
 	if err != nil || nextID != 42 {
 		t.Fatalf("leader.TakeNumber(RowIDCounterMark) = %d, %v, want 42, nil", nextID, err)

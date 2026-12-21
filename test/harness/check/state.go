@@ -93,7 +93,8 @@ func RuleViolations(m history.Model) []history.Violation {
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	streams := map[catalog.ObjectID]*catalog.Stream{}
 	nomTypes := map[catalog.ObjectID]*catalog.NominalType{}
-	for key, value := range m.Tables {
+	for _, key := range slices.Sorted(maps.Keys(m.Tables)) {
+		value := m.Tables[key]
 		if !bytes.HasPrefix([]byte(key), keys.Descriptor.Tag()) {
 			continue
 		}
@@ -427,8 +428,7 @@ func RuleViolations(m history.Model) []history.Violation {
 				vs = append(vs, stateViolation("the nominal type %d lists stale user column %d of table %d, whose type does not reference it", id, u.Column, u.Table))
 			}
 		}
-		expected := slices.Collect(maps.Keys(expectedNomUsers[id]))
-		slices.SortFunc(expected, func(a, b [2]uint64) int {
+		expected := slices.SortedFunc(maps.Keys(expectedNomUsers[id]), func(a, b [2]uint64) int {
 			if a[0] != b[0] {
 				if a[0] < b[0] {
 					return -1

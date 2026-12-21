@@ -1,6 +1,7 @@
 package consumercheck
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -165,13 +166,14 @@ func (cc *Checker) countAlterScene(env Env, i int) {
 		if !ok {
 			continue
 		}
-		for _, sh := range cc.shards {
-			for g, st := range sh.groups {
+		for _, shID := range slices.Sorted(maps.Keys(cc.shards)) {
+			sh := cc.shards[shID]
+			for _, g := range slices.SortedFunc(maps.Keys(sh.groups), compareCGroups) {
 				if cc.names[g.consumer] != a.Name.Name.Name {
 					continue
 				}
-				for _, v := range st.inflight {
-					if v.inflight.Delivering() {
+				for _, eid := range slices.SortedFunc(maps.Keys(sh.groups[g].inflight), checkcore.CompareEventID) {
+					if sh.groups[g].inflight[eid].inflight.Delivering() {
 						cc.scenes[SceneAlterWhileDelivering]++
 						return
 					}
@@ -186,15 +188,15 @@ func (cc *Checker) countAlterScene(env Env, i int) {
 // firsts.
 func (cc *Checker) countGroupScenes(env Env, shard ids.ShardID, delivered map[cgroup]int, firsts map[cgroup][]firstDelivery) {
 	s := cc.shards[shard]
-	for g := range delivered {
-		for o, st := range s.groups {
-			if o.consumer == g.consumer && o != g && len(st.pending) >= floodPending {
+	for _, g := range slices.SortedFunc(maps.Keys(delivered), compareCGroups) {
+		for _, o := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
+			if o.consumer == g.consumer && o != g && len(s.groups[o].pending) >= floodPending {
 				cc.scenes[SceneTenantFlood]++
 				break
 			}
 		}
 	}
-	for g := range firsts {
+	for _, g := range slices.SortedFunc(maps.Keys(firsts), compareCGroups) {
 		st := s.groups[g]
 		if d := cc.def(g.consumer); g.tenant.HasTenant() && d != nil && d.MaxInflightPerTenant == opt.Some(uint64(len(st.inflight))) && len(st.pending) > 0 {
 			cc.scenes[SceneTenantAtMaxInflight]++
@@ -207,7 +209,7 @@ func (cc *Checker) countGroupScenes(env Env, shard ids.ShardID, delivered map[cg
 // on the shard s deleted or wrote, when the entry ended the backfill of the
 // last SEEK of the tenant after that backfill gave events.
 func (cc *Checker) countSeekBackfillScene(env Env, s *cshard, stmts entryDLQStmts, seekLeft map[cgroup]bool) {
-	for g := range seekLeft {
+	for _, g := range slices.SortedFunc(maps.Keys(seekLeft), compareCGroups) {
 		key, err := consumerkey.ConsumerSeekKey(g.consumer, g.tenant)
 		if err != nil || s.kv[string(key)] != nil || has(stmts.seeks, g) || !s.hasStats(g) {
 			continue
@@ -230,8 +232,8 @@ func (cc *Checker) countMoveScenes(env Env, shard ids.ShardID, g cgroup, ev ceve
 		if st == nil || !hasKey {
 			return false
 		}
-		for _, p := range st.pending {
-			if p.event.OrderingKey == opt.Some(key) {
+		for _, eid := range slices.SortedFunc(maps.Keys(st.pending), checkcore.CompareEventID) {
+			if st.pending[eid].event.OrderingKey == opt.Some(key) {
 				return true
 			}
 		}

@@ -2,8 +2,7 @@ package check
 
 import (
 	"bytes"
-	"encoding/binary"
-	"errors"
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -15,8 +14,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
-	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -30,7 +27,6 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
 func ShardViolation(invariant, format string, args ...any) history.Violation {
@@ -97,17 +93,17 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 	var vs []history.Violation
 	meta, hasMeta := byShard[shardmap.MetaID]
 	if hasMeta {
-		for k, v := range meta.Tables {
+		for _, k := range slices.Sorted(maps.Keys(meta.Tables)) {
 			kb := []byte(k)
 			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) {
-				out.Tables[k] = v
+				out.Tables[k] = meta.Tables[k]
 			}
 		}
-		for sid, evs := range meta.Streams {
-			if len(evs) > 0 {
-				vs = append(vs, ShardViolation("SH-1", "stream %d has %d events on %q", sid, len(evs), shardmap.MetaID))
+		for _, sid := range slices.Sorted(maps.Keys(meta.Streams)) {
+			if len(meta.Streams[sid]) > 0 {
+				vs = append(vs, ShardViolation("SH-1", "stream %d has %d events on %q", sid, len(meta.Streams[sid]), shardmap.MetaID))
 			}
-			out.Streams[sid] = slices.Clone(evs)
+			out.Streams[sid] = slices.Clone(meta.Streams[sid])
 		}
 	}
 	dataOwner := make(map[string]string)
@@ -128,7 +124,8 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 		var pendingDropSpans []keyspace.Span
 		pendingDropStreams := map[uint64]bool{}
 		if hasMeta {
-			for k, v := range m.Tables {
+			for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
+				v := m.Tables[k]
 				kb := []byte(k)
 				if !bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
 					continue
@@ -155,7 +152,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 				}
 			}
 		}
-		for k, v := range m.Tables {
+		for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
 			kb := []byte(k)
 			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) {
 				continue
@@ -170,14 +167,14 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 				continue
 			}
 			dataOwner[k] = string(shardID)
-			out.Tables[k] = v
+			out.Tables[k] = m.Tables[k]
 		}
-		for sid, evs := range m.Streams {
+		for _, sid := range slices.Sorted(maps.Keys(m.Streams)) {
 			if pendingDropStreams[uint64(sid)] {
 				continue
 			}
-			if len(evs) > 0 {
-				out.Streams[sid] = append(out.Streams[sid], evs...)
+			if len(m.Streams[sid]) > 0 {
+				out.Streams[sid] = append(out.Streams[sid], m.Streams[sid]...)
 			}
 		}
 	}
@@ -256,7 +253,7 @@ func pendingAlterSpans(id catalog.ObjectID, shard, meta []byte) []keyspace.Span 
 func collectTableDescriptors(layersByShard map[ids.ShardID]history.Model, commitsByShard map[ids.ShardID][]history.Commit) map[catalog.ObjectID]*catalog.Table {
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	scanKV := func(kv map[string]string) {
-		for k, v := range kv {
+		for _, k := range slices.Sorted(maps.Keys(kv)) {
 			kb := []byte(k)
 			if !bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
 				continue
@@ -265,7 +262,7 @@ func collectTableDescriptors(layersByShard map[ids.ShardID]history.Model, commit
 			if err != nil {
 				continue
 			}
-			if d, err := catalog.DecodeDescriptor(id, []byte(v)); err == nil {
+			if d, err := catalog.DecodeDescriptor(id, []byte(kv[k])); err == nil {
 				if tbl, ok := d.(*catalog.Table); ok {
 					tables[id] = tbl
 				}
@@ -275,8 +272,8 @@ func collectTableDescriptors(layersByShard map[ids.ShardID]history.Model, commit
 	if meta, ok := layersByShard[shardmap.MetaID]; ok {
 		scanKV(meta.Tables)
 	} else {
-		for _, m := range layersByShard {
-			scanKV(m.Tables)
+		for _, sid := range slices.Sorted(maps.Keys(layersByShard)) {
+			scanKV(layersByShard[sid].Tables)
 		}
 	}
 	if metaCommits, ok := commitsByShard[shardmap.MetaID]; ok {
@@ -303,6 +300,11 @@ func collectTableDescriptors(layersByShard map[ids.ShardID]history.Model, commit
 		}
 	}
 	return tables
+}
+
+// compareShardTenant orders pins by tenant type ID and then by tenant ID.
+func compareShardTenant(a, b shardmap.Tenant) int {
+	return cmp.Or(cmp.Compare(a.TypeID, b.TypeID), strings.Compare(a.ID, b.ID))
 }
 
 // CheckShardPlacement verifies SH-1 across all shard KV layers and CommitLog
@@ -335,9 +337,9 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			vs = append(vs, ShardViolation("SH-1", "ShardMap range references unknown shard %q", r.ShardID))
 		}
 	}
-	for tn, sid := range sm.Pins {
-		if !knownShards[sid] {
-			vs = append(vs, ShardViolation("SH-1", "ShardMap pin for %d:%q references unknown shard %q", tn.TypeID, tn.ID, sid))
+	for _, tn := range slices.SortedFunc(maps.Keys(sm.Pins), compareShardTenant) {
+		if !knownShards[sm.Pins[tn]] {
+			vs = append(vs, ShardViolation("SH-1", "ShardMap pin for %d:%q references unknown shard %q", tn.TypeID, tn.ID, sm.Pins[tn]))
 		}
 	}
 
@@ -645,7 +647,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 
 	for _, sid := range shardIDs() {
 		if m, ok := layersByShard[sid]; ok {
-			for k := range m.Tables {
+			for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
 				checkKey(sid, []byte(k), "state")
 			}
 			for _, streamID := range slices.Sorted(maps.Keys(m.Streams)) {
@@ -1053,8 +1055,7 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		epochSet[it.epoch] = true
 		byEpochData[it.epoch] = append(byEpochData[it.epoch], it)
 	}
-	epochs := slices.Collect(maps.Keys(epochSet))
-	slices.Sort(epochs)
+	epochs := slices.Sorted(maps.Keys(epochSet))
 
 	shardOf = make(map[logentry.LSN]ids.ShardID)
 	localOf = make(map[logentry.LSN]logentry.LSN)
@@ -1082,127 +1083,6 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		}
 	}
 	return commits, shardOf, localOf, shardLSNToGlobal, nil
-}
-
-// refKVRootBytes is the size of the root of the projection of the SHARED
-// tables (RefKV), which its store keeps as its applied record: the LSNs of
-// the last entry that changed its keys, of the last entry of the Global
-// Shard that it holds, and of the catalog version there, and the bytes of
-// the data of the SHARED tables, each in 8 bytes, big-endian.
-const refKVRootBytes = 32
-
-// RefKVKey reports whether the key of the state of the Global Shard is a
-// key of the projection of the SHARED tables: a key of the catalog, or of
-// the rows, the entries of the indexes and of the unique constraints, or
-// the row ID map of a table of shared.
-func RefKVKey(key []byte, shared map[uint64]bool) bool {
-	kind, found := keys.KindOf(key)
-	if !found {
-		return false
-	}
-	if kind.Catalog() {
-		return true
-	}
-	if kind != keys.TableRow && kind != keys.IndexEntry && kind != keys.UniqueEntry && kind != keys.RowIdMap {
-		return false
-	}
-	_, id, ok := keyspace.GroupID(key)
-	return ok && shared[id]
-}
-
-// CheckRefKV checks OP-3 on the projection of the SHARED tables (RefKV)
-// that a server keeps in the directory dir at its stop, against
-// global, the state of the Global Shard at globalLSN from the committed
-// entries. A projection whose root is at globalLSN holds, byte for byte,
-// the keys and the values of the catalog and of the SHARED tables of
-// global, and the bytes of the data of the SHARED tables in its root. A
-// root before globalLSN is no violation, as the next start rebuilds the
-// projection from the Global Shard, and matched is then false; a root
-// after it is a violation. It returns an error when the store of the
-// projection does not open or read.
-func CheckRefKV(dir string, global history.Model, globalLSN logentry.LSN) (vs []history.Violation, matched bool, err error) {
-	store, err := kv.Open(vfs.OS{}, dir, kv.Options{Clock: clock.Real{}, Group: keyspace.Group})
-	if err != nil {
-		return nil, false, fmt.Errorf("open the projection of the SHARED tables: %w", err)
-	}
-	defer func() { err = errors.Join(err, store.Close()) }()
-	root, err := store.Applied()
-	if err != nil {
-		return nil, false, fmt.Errorf("read the root of the projection of the SHARED tables: %w", err)
-	}
-	if len(root) != refKVRootBytes {
-		return []history.Violation{ShardViolation("OP-3", "the root of the projection of the SHARED tables has %d bytes, and a root has %d", len(root), refKVRootBytes)}, false, nil
-	}
-	published := logentry.LSN(binary.BigEndian.Uint64(root[8:]))
-	rootBytes := int64(binary.BigEndian.Uint64(root[24:]))
-	switch {
-	case published > globalLSN:
-		return []history.Violation{ShardViolation("OP-3", "the projection of the SHARED tables holds the Global Shard up to LSN %d, and the Global Shard is at LSN %d", published, globalLSN)}, false, nil
-	case published < globalLSN:
-		return nil, false, nil
-	}
-	shared := map[uint64]bool{}
-	scan := func(lower, upper []byte, fn func(key, value []byte) error) error {
-		for _, k := range slices.Sorted(maps.Keys(global.Tables)) {
-			if k >= string(lower) && (upper == nil || k < string(upper)) {
-				if err := fn([]byte(k), []byte(global.Tables[k])); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if err := catalog.Scan(scan).SharedTables(func(id catalog.ObjectID) error {
-		shared[uint64(id)] = true
-		return nil
-	}); err != nil {
-		return nil, false, fmt.Errorf("read the SHARED tables of the Global Shard: %w", err)
-	}
-	want := map[string]string{}
-	var dataBytes int64
-	for k, v := range global.Tables {
-		if !RefKVKey([]byte(k), shared) {
-			continue
-		}
-		want[k] = v
-		if kind, _ := keys.KindOf([]byte(k)); !kind.Catalog() {
-			dataBytes += int64(len(k) + len(v))
-		}
-	}
-	got := map[string]string{}
-	if err := store.Scan([]byte{0}, nil, func(key, value []byte) error {
-		got[string(key)] = string(value)
-		return nil
-	}); err != nil {
-		return nil, false, fmt.Errorf("read the projection of the SHARED tables: %w", err)
-	}
-	var missing, extra, differ []string
-	for _, k := range slices.Sorted(maps.Keys(want)) {
-		v, ok := got[k]
-		switch {
-		case !ok:
-			missing = append(missing, fmt.Sprintf("%x", k))
-		case v != want[k]:
-			differ = append(differ, fmt.Sprintf("%x", k))
-		}
-	}
-	for _, k := range slices.Sorted(maps.Keys(got)) {
-		if _, ok := want[k]; !ok {
-			extra = append(extra, fmt.Sprintf("%x", k))
-		}
-	}
-	report := func(what string, ks []string) {
-		if len(ks) > 0 {
-			vs = append(vs, ShardViolation("OP-3", "the projection of the SHARED tables at LSN %d %s: %d keys, such as %s", globalLSN, what, len(ks), ks[0]))
-		}
-	}
-	report("lacks keys of the catalog and of the SHARED tables of the Global Shard", missing)
-	report("has other values than the Global Shard at keys of the catalog and of the SHARED tables", differ)
-	report("has keys that the catalog and the SHARED tables of the Global Shard do not have", extra)
-	if rootBytes != dataBytes {
-		vs = append(vs, ShardViolation("OP-3", "the root of the projection of the SHARED tables at LSN %d counts %d bytes of their data, and the SHARED tables of the Global Shard hold %d", globalLSN, rootBytes, dataBytes))
-	}
-	return vs, len(vs) == 0, nil
 }
 
 // shardIDs returns the IDs of the shards of a run: Meta, the Global Shard,

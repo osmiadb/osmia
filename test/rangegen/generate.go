@@ -2,6 +2,7 @@ package rangegen
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -960,11 +961,7 @@ func CoverageTags(sc *Scenario) []string {
 	if stmt.CrossTenant {
 		tags["cross_tenant"] = true
 	}
-	out := make([]string, 0, len(tags))
-	for tag := range tags {
-		out = append(out, tag)
-	}
-	slices.Sort(out)
+	out := slices.Sorted(maps.Keys(tags))
 	return out
 }
 

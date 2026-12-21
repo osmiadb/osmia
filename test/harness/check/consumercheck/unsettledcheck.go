@@ -343,10 +343,10 @@ func (cc *Checker) checkReconcile(env Env, rc history.ConsumeRecord) {
 	}
 	if !r.Global {
 		tenants := map[string]bool{}
-		for tn := range r.Unsettled {
+		for _, tn := range slices.Sorted(maps.Keys(r.Unsettled)) {
 			tenants[tn] = true
 		}
-		for tn := range r.Tenants {
+		for _, tn := range slices.Sorted(maps.Keys(r.Tenants)) {
 			tenants[tn] = true
 		}
 		for _, tn := range slices.Sorted(maps.Keys(tenants)) {

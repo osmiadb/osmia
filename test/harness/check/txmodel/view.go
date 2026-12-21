@@ -89,9 +89,7 @@ func (m *Model) Changes(obs []checkcore.Observation, lower, upper logentry.LSN) 
 			}
 		}
 	}
-	out := slices.Collect(maps.Keys(set))
-	slices.Sort(out)
-	return out
+	return slices.Sorted(maps.Keys(set))
 }
 
 // Linked returns the names, and the names of the tables that the tables of
@@ -152,14 +150,14 @@ func (m *Model) MatchesWithSource(
 				return false, err
 			}
 			maxStep := max(0, o.StepIdx-o.Base)
-			for _, ref := range o.Step.StepParams {
-				maxStep = max(maxStep, int(ref.Step)+1)
+			for _, key := range slices.Sorted(maps.Keys(o.Step.StepParams)) {
+				maxStep = max(maxStep, int(o.Step.StepParams[key].Step)+1)
 			}
 			pList := make([]sqlmodel.Result, maxStep)
-			for idx, r := range prior {
+			for _, idx := range slices.Sorted(maps.Keys(prior)) {
 				rel := idx - o.Base
 				if rel >= 0 && rel < len(pList) {
-					pList[rel] = r
+					pList[rel] = prior[idx]
 				}
 			}
 			p := o.Parsed
@@ -396,7 +394,8 @@ func orderExprMatches(view checkcore.ModelView, src checkcore.Source, spec check
 			total[rowKeyOf(row[:origCols])]++
 		}
 		lastKey := keysByRow[rowKeyOf(result.Rows[len(result.Rows)-1])]
-		for rk, tot := range total {
+		for _, rk := range slices.Sorted(maps.Keys(total)) {
+			tot := total[rk]
 			if returned[rk] >= tot {
 				continue
 			}
@@ -605,7 +604,7 @@ func (v modelView) CatalogAt(lsn logentry.LSN) (*sqlmodel.Catalog, error) {
 }
 
 func (v modelView) TypeNames() iter.Seq[string] {
-	return maps.Keys(v.m.typeNames)
+	return slices.Values(slices.Sorted(maps.Keys(v.m.typeNames)))
 }
 
 func (v modelView) TypeByName(name string) (catalog.NominalType, bool) {
@@ -649,17 +648,17 @@ func (v modelView) LatestTable(name string) (catalog.Table, bool) {
 }
 
 func (v modelView) NamedTableIDs() iter.Seq[catalog.ObjectID] {
-	return maps.Values(v.m.names)
+	return slices.Values(slices.Sorted(maps.Values(v.m.names)))
 }
 
 func (v modelView) TableIDs() iter.Seq[catalog.ObjectID] {
-	return maps.Keys(v.m.rows)
+	return slices.Values(slices.Sorted(maps.Keys(v.m.rows)))
 }
 
 func (v modelView) NamedTables(id catalog.ObjectID) []string {
 	var out []string
-	for name, tid := range v.m.names {
-		if tid == id {
+	for _, name := range slices.Sorted(maps.Keys(v.m.names)) {
+		if v.m.names[name] == id {
 			out = append(out, name)
 		}
 	}
@@ -667,7 +666,7 @@ func (v modelView) NamedTables(id catalog.ObjectID) []string {
 }
 
 func (v modelView) IDsNamed(name string) []catalog.ObjectID {
-	return slices.Collect(maps.Keys(v.m.ids[name]))
+	return slices.Sorted(maps.Keys(v.m.ids[name]))
 }
 
 func (v modelView) Linked(names []string) []string {
@@ -684,7 +683,7 @@ func (v modelView) Version(name string, lsn logentry.LSN) (checkcore.TableVersio
 }
 
 func (v modelView) VersionOf(id catalog.ObjectID, lsn logentry.LSN) (checkcore.TableVersionView, bool) {
-	for name := range v.m.named[id] {
+	for _, name := range slices.Sorted(maps.Keys(v.m.named[id])) {
 		vs := v.m.versions[name]
 		k := sort.Search(len(vs), func(k int) bool { return vs[k].LSN > lsn })
 		if k > 0 && vs[k-1].Table != nil && vs[k-1].Table.ID == id {
@@ -717,8 +716,8 @@ func (v modelView) FwdChunk(key string) ([]byte, bool) {
 
 func (v modelView) Rows(id catalog.ObjectID) iter.Seq2[string, uint64] {
 	return func(yield func(string, uint64) bool) {
-		for rawKey, sr := range v.m.rows[id] {
-			if !yield(rawKey, sr.RowID) {
+		for _, rawKey := range slices.Sorted(maps.Keys(v.m.rows[id])) {
+			if !yield(rawKey, v.m.rows[id][rawKey].RowID) {
 				return
 			}
 		}

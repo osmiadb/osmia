@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -596,9 +597,9 @@ func ProjectSerialSteps(steps []history.Step, leftOut func(sql string) bool) ([]
 		if !keep[j] || len(steps[j].StepParams) == 0 {
 			continue
 		}
-		for _, ref := range steps[j].StepParams {
-			if int(ref.Step) < j {
-				keep[int(ref.Step)] = true
+		for _, k := range slices.Sorted(maps.Keys(steps[j].StepParams)) {
+			if int(steps[j].StepParams[k].Step) < j {
+				keep[int(steps[j].StepParams[k].Step)] = true
 			}
 		}
 	}
@@ -615,7 +616,8 @@ func ProjectSerialSteps(steps []history.Step, leftOut func(sql string) bool) ([]
 		cp := st
 		if len(st.StepParams) > 0 {
 			cp.StepParams = make(map[string]history.StepRef, len(st.StepParams))
-			for k, ref := range st.StepParams {
+			for _, k := range slices.Sorted(maps.Keys(st.StepParams)) {
+				ref := st.StepParams[k]
 				mapped := ref
 				if int(ref.Step) < len(oldToNew) && oldToNew[int(ref.Step)] >= 0 {
 					mapped.Step = uint32(oldToNew[int(ref.Step)])
@@ -645,8 +647,8 @@ func CloseStepDependencies(steps []history.Step, base int, selected []int) []int
 		if !keep[j] || len(steps[j].StepParams) == 0 {
 			continue
 		}
-		for _, ref := range steps[j].StepParams {
-			prod := base + int(ref.Step)
+		for _, k := range slices.Sorted(maps.Keys(steps[j].StepParams)) {
+			prod := base + int(steps[j].StepParams[k].Step)
 			if prod >= base && prod < j {
 				keep[prod] = true
 			}

@@ -1,7 +1,6 @@
 package consumercheck
 
 import (
-	"bytes"
 	"cmp"
 	"fmt"
 	"maps"
@@ -222,7 +221,7 @@ type queuePlace struct {
 
 // compareQueuePlaces orders the places of the events of a queue.
 func compareQueuePlaces(a, b queuePlace) int {
-	return cmp.Or(a.pos.Compare(b.pos), bytes.Compare(a.id[:], b.id[:]))
+	return cmp.Or(a.pos.Compare(b.pos), checkcore.CompareEventID(a.id, b.id))
 }
 
 // placeOf returns the place of v, a key of an event that waits.
@@ -550,8 +549,8 @@ func (cc *Checker) dlqStatements(env Env, i int) entryDLQStmts {
 		tenant = sqlmodel.TenantKeyspace(tn)
 	}
 	group := func(name string) (cgroup, bool) {
-		for id, n := range cc.names {
-			if n == name {
+		for _, id := range slices.Sorted(maps.Keys(cc.names)) {
+			if cc.names[id] == name {
 				return cgroup{consumer: id, tenant: tenant}, true
 			}
 		}
@@ -1101,16 +1100,16 @@ func (cc *Checker) def(id ids.ObjectID) *catalog.Consumer { return cc.defs[id] }
 // each move of an event that the entry makes.
 func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) error {
 	shard := env.History.ShardOf[lsn]
-	for id, d := range ch.Consumers {
-		cc.defs[id] = d
+	for _, id := range slices.Sorted(maps.Keys(ch.Consumers)) {
+		cc.defs[id] = ch.Consumers[id]
 	}
-	for id, q := range ch.Queues {
-		cc.queues[id], cc.defs[id] = q, queueAsConsumer(q)
+	for _, id := range slices.Sorted(maps.Keys(ch.Queues)) {
+		cc.queues[id], cc.defs[id] = ch.Queues[id], queueAsConsumer(ch.Queues[id])
 	}
-	for id, d := range ch.Schedules {
+	for _, id := range slices.Sorted(maps.Keys(ch.Schedules)) {
 		// The ticks of a Schedule wait for their deliveries as the events of
 		// a Queue without TENANT KEY do.
-		q := checkcore.ScheduleQueue(d)
+		q := checkcore.ScheduleQueue(ch.Schedules[id])
 		cc.queues[id], cc.defs[id] = q, queueAsConsumer(q)
 	}
 	namedIDs := map[ids.ObjectID]bool{}
@@ -1186,7 +1185,7 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	stmts := cc.dlqStatements(env, i)
 	s := cc.shard(string(shard))
 	capBefore := map[cgroup]int{}
-	for g := range s.groups {
+	for _, g := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
 		capBefore[g] = cc.capacity(env, shard, g, ids.EpochMicros(env.History.LeaderTime[lsn].UnixMicro()))
 	}
 	before := map[cevent]cstate{}
@@ -1196,8 +1195,8 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	// count on the shard and for each tenant, as checkDLQSizes counts them,
 	// before the entry.
 	dlqBefore := dlqHeld{shard: map[ids.ObjectID]uint64{}, tenant: map[cgroup]uint64{}}
-	for g, st := range s.groups {
-		dlqBefore.add(g, cc.heldBytes(g, st))
+	for _, g := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
+		dlqBefore.add(g, cc.heldBytes(g, s.groups[g]))
 	}
 	touched := map[cgroup]bool{}
 	// counted holds the tenants whose counts the entry deletes or writes, and
@@ -1309,9 +1308,10 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	// those that INSERT INTO dead_letters() puts in the DLQ, in the entry go
 	// to the DLQ before it deletes its oldest events for its limit. An event
 	// that a REDRIVE moved back out of the Stream counts in the DLQ already.
-	for ev, b := range before {
+	for _, ev := range slices.SortedFunc(maps.Keys(before), compareCEvents) {
 		g := groupOf[ev]
 		a := s.StateOf(g, ev.id)
+		b := before[ev]
 		switch {
 		case b.kind == ckInflight && !cc.heldOutOfDLQ(ev.consumer, b.val) && (a.kind == ckDLQ || a.kind == ckOther):
 			dlqBefore.add(g, uint64(b.val.inflight.Event.Size))
@@ -1375,7 +1375,7 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		cc.checkGroup(env, lsn, shard, g)
 	}
 	cc.checkDLQSizes(env, lsn, shard, touched)
-	for g := range touched {
+	for _, g := range slices.SortedFunc(maps.Keys(touched), compareCGroups) {
 		if cc.queues[g.consumer] != nil {
 			queues[g.consumer] = true
 		}
@@ -1401,7 +1401,7 @@ func (cc *Checker) checkFencedDeliveries(env Env, lsn logentry.LSN, s *cshard) {
 			continue
 		}
 		st := s.groups[g]
-		for _, id := range slices.SortedFunc(maps.Keys(st.inflight), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		for _, id := range slices.SortedFunc(maps.Keys(st.inflight), checkcore.CompareEventID) {
 			if st.inflight[id].inflight.Delivering() {
 				env.Findings.AddViolation("TN-4", "the FENCE TENANT at LSN %d leaves the event %s of the Consumer %s %s in process with a delivery", lsn, eventTagOf(env.Streams, id), cc.consumerName(g.consumer), describeGroupTenant(g))
 				continue
@@ -1439,8 +1439,8 @@ func (cc *Checker) countSeekKeptScene(env Env, s *cshard, stmts entryDLQStmts) {
 		}
 		kept := false
 		for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
-			for _, v := range m {
-				kept = kept || v.band == consumerkey.BandOutOfStream
+			for _, id := range slices.SortedFunc(maps.Keys(m), checkcore.CompareEventID) {
+				kept = kept || m[id].band == consumerkey.BandOutOfStream
 			}
 		}
 		if kept {
@@ -1451,25 +1451,13 @@ func (cc *Checker) countSeekKeptScene(env Env, s *cshard, stmts entryDLQStmts) {
 
 // compareCEvents orders events of Consumers by their Consumers and IDs.
 func compareCEvents(a, b cevent) int {
-	return cmp.Or(cmp.Compare(a.consumer, b.consumer), bytes.Compare(a.id[:], b.id[:]))
+	return cmp.Or(cmp.Compare(a.consumer, b.consumer), checkcore.CompareEventID(a.id, b.id))
 }
 
-// compareCGroups orders tenants of Consumers by their Consumers and tenant
-// IDs, with no tenant first.
+// compareCGroups orders tenants of Consumers by their Consumers, with no
+// tenant first, then by tenant type ID and tenant ID.
 func compareCGroups(a, b cgroup) int {
-	return cmp.Or(cmp.Compare(a.consumer, b.consumer), compareTenants(a.tenant, b.tenant))
-}
-
-func compareTenants(a, b keyspace.Tenant) int {
-	ia, ha := a.ID()
-	ib, hb := b.ID()
-	if ha != hb {
-		if !ha {
-			return -1
-		}
-		return 1
-	}
-	return strings.Compare(ia, ib)
+	return cmp.Or(cmp.Compare(a.consumer, b.consumer), checkcore.CompareTenant(a.tenant, b.tenant))
 }
 
 // takeAct returns the settlement of the delivery of ev with the token token
@@ -1932,10 +1920,10 @@ func (cc *Checker) checkSeeksGave(env Env) {
 	for _, g := range slices.SortedFunc(maps.Keys(cc.owed), compareCGroups) {
 		owed := cc.owed[g]
 		key, err := consumerkey.ConsumerSeekKey(g.consumer, g.tenant)
-		if err != nil || slices.ContainsFunc(slices.Collect(maps.Values(cc.shards)), func(s *cshard) bool { return s.kv[string(key)] != nil }) {
+		if err != nil || slices.ContainsFunc(slices.Sorted(maps.Keys(cc.shards)), func(sh ids.ShardID) bool { return cc.shards[sh].kv[string(key)] != nil }) {
 			continue
 		}
-		for _, id := range slices.SortedFunc(maps.Keys(owed.ids), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		for _, id := range slices.SortedFunc(maps.Keys(owed.ids), checkcore.CompareEventID) {
 			if ce, ok := env.Streams.EventByID(id); !ok || ce.RemovedAt.IsSome() {
 				continue
 			}
@@ -2135,12 +2123,12 @@ func (cc *Checker) checkDLQCounts(env Env) {
 // consumerDelivering reports whether the Consumer id has an event in
 // delivery on the shard s.
 func (cc *Checker) consumerDelivering(env Env, s *cshard, id ids.ObjectID) bool {
-	for g, st := range s.groups {
+	for _, g := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
 		if g.consumer != id {
 			continue
 		}
-		for _, v := range st.inflight {
-			if v.inflight.Delivering() {
+		for _, eid := range slices.SortedFunc(maps.Keys(s.groups[g].inflight), checkcore.CompareEventID) {
+			if s.groups[g].inflight[eid].inflight.Delivering() {
 				return true
 			}
 		}
@@ -2167,7 +2155,7 @@ func (cc *Checker) checkRedrivePlaces(env Env, s *cshard, g cgroup, moved []cval
 	for _, v := range moved {
 		isMoved[v.id] = true
 	}
-	for _, id := range slices.SortedFunc(maps.Keys(st.pending), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+	for _, id := range slices.SortedFunc(maps.Keys(st.pending), checkcore.CompareEventID) {
 		if p := st.pending[id]; !isMoved[id] && compareQueuePlaces(p.placeOf(), first) > 0 {
 			env.Findings.AddViolation("EV-6", "%s puts the event %s before the event %s, which waited before it", at, eventTagOf(env.Streams, first.id), eventTagOf(env.Streams, id))
 			return
@@ -2200,7 +2188,7 @@ func (cc *Checker) checkDLQSelection(env Env, s *cshard, d dlqStmt, moved []cval
 		return
 	}
 	full := d.sel.limit > 0 && uint64(len(moved)) >= d.sel.limit
-	for _, id := range slices.SortedFunc(maps.Keys(st.dlq), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+	for _, id := range slices.SortedFunc(maps.Keys(st.dlq), checkcore.CompareEventID) {
 		v := st.dlq[id]
 		if !d.sel.matches(v.dlq, eventTypeOf(env.Streams, v.id)) || full && compareDeadLetters(v, last) > 0 {
 			continue
@@ -2213,7 +2201,7 @@ func (cc *Checker) checkDLQSelection(env Env, s *cshard, d dlqStmt, moved []cval
 // compareDeadLetters orders events of a DLQ by the time at which they moved
 // there, and then by their event IDs.
 func compareDeadLetters(a, b *cval) int {
-	return cmp.Or(cmp.Compare(a.deadAt, b.deadAt), bytes.Compare(a.id[:], b.id[:]))
+	return cmp.Or(cmp.Compare(a.deadAt, b.deadAt), checkcore.CompareEventID(a.id, b.id))
 }
 
 // checkEntering checks EV-5 and TN-2 on the event ev of the tenant g that
@@ -2327,7 +2315,8 @@ func (cc *Checker) checkFirstDeliveries(env Env, lsn logentry.LSN, shard ids.Sha
 	name := cc.consumerName(g.consumer)
 	for _, fd := range firsts {
 		f := fd.val
-		for _, p := range st.pending {
+		for _, eid := range slices.SortedFunc(maps.Keys(st.pending), checkcore.CompareEventID) {
+			p := st.pending[eid]
 			if compareQueuePlaces(p.placeOf(), fd.place) >= 0 {
 				continue
 			}
@@ -2399,13 +2388,13 @@ func (cc *Checker) heldOutOfDLQ(id ids.ObjectID, v cval) bool {
 // (heldOutOfDLQ).
 func (cc *Checker) heldBytes(g cgroup, st *cgroupState) uint64 {
 	var n uint64
-	for _, v := range st.dlq {
-		n += uint64(v.dlq.Event.Size)
+	for _, eid := range slices.SortedFunc(maps.Keys(st.dlq), checkcore.CompareEventID) {
+		n += uint64(st.dlq[eid].dlq.Event.Size)
 	}
 	for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
-		for _, v := range m {
-			if cc.heldOutOfDLQ(g.consumer, *v) {
-				n += uint64(v.event.Size)
+		for _, eid := range slices.SortedFunc(maps.Keys(m), checkcore.CompareEventID) {
+			if cc.heldOutOfDLQ(g.consumer, *m[eid]) {
+				n += uint64(m[eid].event.Size)
 			}
 		}
 	}
@@ -2437,21 +2426,21 @@ func (cc *Checker) checkGroup(env Env, lsn logentry.LSN, shard ids.ShardID, g cg
 	}
 	held := map[string][][16]byte{}
 	deferred := map[string]bool{}
-	for id, v := range st.inflight {
-		if key, ok := v.inflight.Event.OrderingKey.Get(); ok {
+	for _, id := range slices.SortedFunc(maps.Keys(st.inflight), checkcore.CompareEventID) {
+		if key, ok := st.inflight[id].inflight.Event.OrderingKey.Get(); ok {
 			held[key] = append(held[key], id)
-			deferred[key] = deferred[key] || v.inflight.State == consumerkey.StateDeferred
+			deferred[key] = deferred[key] || st.inflight[id].inflight.State == consumerkey.StateDeferred
 		}
 	}
-	for _, v := range st.pending {
-		if key, ok := v.event.OrderingKey.Get(); ok && deferred[key] {
+	for _, id := range slices.SortedFunc(maps.Keys(st.pending), checkcore.CompareEventID) {
+		if key, ok := st.pending[id].event.OrderingKey.Get(); ok && deferred[key] {
 			cc.scenes[SceneDeferredHoldsKey]++
 			break
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(held)) {
 		if evs := held[key]; len(evs) > 1 {
-			slices.SortFunc(evs, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
+			slices.SortFunc(evs, checkcore.CompareEventID)
 			env.Findings.AddViolation("EV-6", "after the committed entry at LSN %d, the Consumer %s has %d events of one ordering key %s in process, such as %s and %s", lsn, cc.consumerName(g.consumer), len(evs), describeGroupTenant(g), eventTagOf(env.Streams, evs[0]), eventTagOf(env.Streams, evs[1]))
 		}
 	}
@@ -2462,7 +2451,7 @@ func (cc *Checker) checkGroup(env Env, lsn logentry.LSN, shard ids.ShardID, g cg
 func (cc *Checker) checkDLQSizes(env Env, lsn logentry.LSN, shard ids.ShardID, touched map[cgroup]bool) {
 	s := cc.shards[shard]
 	seen := map[ids.ObjectID]bool{}
-	for g := range touched {
+	for _, g := range slices.SortedFunc(maps.Keys(touched), compareCGroups) {
 		seen[g.consumer] = true
 	}
 	for _, id := range slices.Sorted(maps.Keys(seen)) {
@@ -2530,14 +2519,14 @@ func (cc *Checker) checkQueueSizes(env Env, lsn logentry.LSN, shard ids.ShardID,
 			all += n
 			perTenant[tn] += n
 		}
-		for g, st := range groups {
+		for _, g := range slices.SortedFunc(maps.Keys(groups), compareCGroups) {
 			if g.consumer != id {
 				continue
 			}
 			tn, _ := tenantOfGroup(g)
-			for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
-				for _, v := range m {
-					add(tn, uint64(v.event.Size))
+			for _, m := range []map[[16]byte]*cval{groups[g].pending, groups[g].inflight} {
+				for _, eid := range slices.SortedFunc(maps.Keys(m), checkcore.CompareEventID) {
+					add(tn, uint64(m[eid].event.Size))
 				}
 			}
 		}
@@ -2570,18 +2559,18 @@ func (cc *Checker) capacity(env Env, shard ids.ShardID, g cgroup, now ids.EpochM
 		return 0
 	}
 	due := 0
-	for _, v := range st.inflight {
-		if !v.inflight.Delivering() && v.inflight.DueAt <= now {
+	for _, eid := range slices.SortedFunc(maps.Keys(st.inflight), checkcore.CompareEventID) {
+		if !st.inflight[eid].inflight.Delivering() && st.inflight[eid].inflight.DueAt <= now {
 			due++
 		}
 	}
 	firsts := 0
 	keys := map[string]bool{}
 	gate, gated := cc.seekGate(env, shard, g)
-	for id, v := range st.pending {
-		key, hasKey := v.event.OrderingKey.Get()
+	for _, id := range slices.SortedFunc(maps.Keys(st.pending), checkcore.CompareEventID) {
+		key, hasKey := st.pending[id].event.OrderingKey.Get()
 		switch _, held := st.locks[key]; {
-		case gated && compareQueuePlaces(v.placeOf(), gate) > 0:
+		case gated && compareQueuePlaces(st.pending[id].placeOf(), gate) > 0:
 		case st.inflight[id] != nil:
 		case !hasKey:
 			firsts++
@@ -2659,14 +2648,14 @@ func (cc *Checker) checkFairness(env Env, lsn logentry.LSN, shard ids.ShardID, c
 	s := cc.shards[shard]
 	now := env.History.LeaderTime[lsn].UnixMicro()
 	consumers := map[ids.ObjectID]bool{}
-	for g := range delivered {
+	for _, g := range slices.SortedFunc(maps.Keys(delivered), compareCGroups) {
 		if !cc.oneTenant[cc.consumerName(g.consumer)] {
 			consumers[g.consumer] = true
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(consumers)) {
 		var groups []cgroup
-		for g := range s.groups {
+		for _, g := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
 			if g.consumer == id {
 				groups = append(groups, g)
 			}
@@ -2969,8 +2958,8 @@ func (cc *Checker) checkSubscriptions(env Env) {
 // the ordering key, and the tag of the payload of the committed event.
 func (cc *Checker) checkDeliveries(env Env) {
 	consumerIDs := map[string]ids.ObjectID{}
-	for id, name := range cc.names {
-		consumerIDs[name] = id
+	for _, id := range slices.Sorted(maps.Keys(cc.names)) {
+		consumerIDs[cc.names[id]] = id
 	}
 	resolveID := func(name string, lsn logentry.LSN) (ids.ObjectID, bool) {
 		if list := cc.policies[canonicalTargetName(name)]; len(list) > 0 {
@@ -3070,8 +3059,8 @@ func isReceiptInvalid(reason string) bool { return reason == reasons.ReceiptInva
 // it holds at some LSN from lo to hi.
 func (cc *Checker) CheckReads(env Env) {
 	consumerIDs := map[string]ids.ObjectID{}
-	for id, name := range cc.names {
-		consumerIDs[name] = id
+	for _, id := range slices.Sorted(maps.Keys(cc.names)) {
+		consumerIDs[cc.names[id]] = id
 	}
 	quiet := env.Hooks.QuietWindows()
 	for i, op := range env.History.Ops {

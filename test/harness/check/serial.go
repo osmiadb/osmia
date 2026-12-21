@@ -443,8 +443,8 @@ func CheckSerialState(state, serial history.Model) []history.Violation {
 
 // unionKeys returns the keys of a and of b, sorted, each once.
 func unionKeys[V any](a, b map[string]V) []string {
-	out := slices.Collect(maps.Keys(a))
-	for k := range b {
+	out := slices.Sorted(maps.Keys(a))
+	for _, k := range slices.Sorted(maps.Keys(b)) {
 		if _, ok := a[k]; !ok {
 			out = append(out, k)
 		}

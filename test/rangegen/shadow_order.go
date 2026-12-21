@@ -1,6 +1,7 @@
 package rangegen
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -461,12 +462,11 @@ func (s *orderShadow) forward(whereSet map[uint64]bool) {
 			if i > 0 && s.walked != nil && s.probed >= orderStreamProbeLimit() {
 				bound := vals[i-1]
 				pr.bound = &bound
-				for id := range whereSet {
+				for _, id := range slices.Sorted(maps.Keys(whereSet)) {
 					if !s.walked[id] {
 						rest = append(rest, id)
 					}
 				}
-				slices.Sort(rest)
 				stopped, pivoted = true, true
 				break
 			}

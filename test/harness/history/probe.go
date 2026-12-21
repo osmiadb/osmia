@@ -126,7 +126,7 @@ func (p ExecuteTxProbe) MarshalJSON() ([]byte, error) {
 		Refusal:     func() string { return wireProbeRefusal },
 		StepRefusal: func() string { return wireProbeStepRefusal },
 	})
-	return json.Marshal(tag)
+	return json.Marshal(tag, json.Deterministic(true))
 }
 
 // UnmarshalJSON decodes a wire tag written by MarshalJSON, rejecting unknown
@@ -263,7 +263,7 @@ func (p QueryProbe) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(wire)
+	return json.Marshal(wire, json.Deterministic(true))
 }
 
 // UnmarshalJSON decodes a query probe JSON object written by MarshalJSON,
@@ -373,7 +373,7 @@ func (p TransactionProbe) MarshalJSON() ([]byte, error) {
 		KeyReuse:    func() string { return wireProbeKeyReuse },
 		StepRefusal: func() string { return wireProbeStepRefusal },
 	})
-	return json.Marshal(tag)
+	return json.Marshal(tag, json.Deterministic(true))
 }
 
 // UnmarshalJSON decodes a wire tag written by MarshalJSON, rejecting unknown

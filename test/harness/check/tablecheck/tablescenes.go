@@ -1,6 +1,7 @@
 package tablecheck
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -130,11 +131,12 @@ func CountRuleScenes(ops []history.Op, parsed [][]syntax.Statement, events int) 
 				}
 			}
 		}
-		for name, ok := range map[string]bool{
+		sceneFlags := map[string]bool{
 			SceneUniqueContention: unique, SceneIndexedUpdates: indexed, SceneGeneratedUpdates: generated, SceneTenantNumbers: numbered,
 			SceneParentDeleteChildInsert: child, SceneParentDeleteChildInsertNoTenant: plainChild,
-		} {
-			if ok {
+		}
+		for _, name := range slices.Sorted(maps.Keys(sceneFlags)) {
+			if sceneFlags[name] {
 				s[name]++
 			}
 		}

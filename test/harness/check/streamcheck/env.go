@@ -2,6 +2,8 @@ package streamcheck
 
 import (
 	"iter"
+	"maps"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -114,8 +116,8 @@ func (sc *Checker) EventByID(id [16]byte) (checkcore.StreamEventView, bool) {
 // Events yields a read-only snapshot of every committed event.
 func (sc *Checker) Events() iter.Seq[checkcore.StreamEventView] {
 	return func(yield func(checkcore.StreamEventView) bool) {
-		for _, ce := range sc.byID {
-			if !yield(streamEventView(ce)) {
+		for _, id := range slices.SortedFunc(maps.Keys(sc.byID), checkcore.CompareEventID) {
+			if !yield(streamEventView(sc.byID[id])) {
 				return
 			}
 		}
@@ -136,8 +138,8 @@ func (sc *Checker) AppendedAt(lsn logentry.LSN) iter.Seq[checkcore.StreamEventVi
 // ScheduledOn yields read-only snapshots of the currently scheduled events on shard.
 func (sc *Checker) ScheduledOn(shard ids.ShardID) iter.Seq[checkcore.StreamEventView] {
 	return func(yield func(checkcore.StreamEventView) bool) {
-		for _, ce := range sc.sched[shard] {
-			if !yield(streamEventView(ce)) {
+		for _, key := range slices.Sorted(maps.Keys(sc.sched[shard])) {
+			if !yield(streamEventView(sc.sched[shard][key])) {
 				return
 			}
 		}
@@ -204,8 +206,8 @@ func (sc *Checker) StreamID(name string) (logentry.StreamID, bool) {
 // StreamIDsOf yields every historical and current Stream ID named name.
 func (sc *Checker) StreamIDsOf(name string) iter.Seq[logentry.StreamID] {
 	return func(yield func(logentry.StreamID) bool) {
-		for id, n := range sc.names {
-			if n == name && !yield(id) {
+		for _, id := range slices.Sorted(maps.Keys(sc.names)) {
+			if sc.names[id] == name && !yield(id) {
 				return
 			}
 		}
@@ -230,7 +232,7 @@ func (sc *Checker) StreamTable(name string) (catalog.Table, bool) {
 // StreamTableNames yields all Stream and Queue names with known event-table shapes.
 func (sc *Checker) StreamTableNames() iter.Seq[string] {
 	return func(yield func(string) bool) {
-		for name := range sc.tables {
+		for _, name := range slices.Sorted(maps.Keys(sc.tables)) {
 			if !yield(name) {
 				return
 			}

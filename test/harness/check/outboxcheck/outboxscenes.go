@@ -1,6 +1,8 @@
 package outboxcheck
 
 import (
+	"cmp"
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -14,6 +16,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
+
+func compareOutboxGroupID(a, b outboxGroupID) int {
+	return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.hour, b.hour), checkcore.CompareTenant(a.tenant, b.tenant))
+}
 
 // The scenes of the events of EMIT ASYNC INTO. The checks of the outbox
 // count them on the committed entries and on the requests of the history,
@@ -309,7 +315,8 @@ func (o *Checker) checkDropCounts(h *checkcore.HistoryIndex, schema checkcore.Ev
 		}
 		stored := o.storedIDs()
 		var n uint64
-		for id, ev := range o.events {
+		for _, id := range slices.SortedFunc(maps.Keys(o.events), checkcore.CompareEventID) {
+			ev := o.events[id]
 			rm := ev.removal
 			if rm == nil || rm.acked && stored[id] || rm.purge != nil || rm.at < ids.EpochMicros(start) || rm.at > ids.EpochMicros(end) {
 				continue
@@ -371,13 +378,16 @@ func (o *Checker) countOutboxScenes(h *checkcore.HistoryIndex, schema checkcore.
 			paused[group{ev.g, st.resets}]++
 		}
 	}
-	for _, n := range paused {
-		if n >= 2 {
+	for _, pg := range slices.SortedFunc(maps.Keys(paused), func(a, b group) int {
+		return cmp.Or(checkcore.CompareTenant(a.g.Src, b.g.Src), checkcore.CompareTenant(a.g.Dst, b.g.Dst), cmp.Compare(a.g.Target, b.g.Target), cmp.Compare(a.resets, b.resets))
+	}) {
+		if paused[pg] >= 2 {
 			s[SceneOutboxPausedGroup]++
 		}
 	}
 	stored := o.storedIDs()
-	for id, ev := range o.events {
+	for _, id := range slices.SortedFunc(maps.Keys(o.events), checkcore.CompareEventID) {
+		ev := o.events[id]
 		if ev.payloadGone > 0 && ev.removal != nil {
 			s[SceneOutboxPayloadSwept]++
 		}
@@ -390,8 +400,8 @@ func (o *Checker) countOutboxScenes(h *checkcore.HistoryIndex, schema checkcore.
 			s[SceneOutboxTargetDropped]++
 		}
 	}
-	for _, r := range o.retired {
-		if r.gone > 0 && !r.purged {
+	for _, k := range slices.Sorted(maps.Keys(o.retired)) {
+		if r := o.retired[k]; r.gone > 0 && !r.purged {
 			s[SceneOutboxRetiredSwept]++
 		}
 	}
@@ -485,7 +495,8 @@ func (o *Checker) fannedOut(h *checkcore.HistoryIndex, i int) bool {
 		return false
 	}
 	dsts := map[keyspace.Tenant]bool{}
-	for _, ev := range o.events {
+	for _, id := range slices.SortedFunc(maps.Keys(o.events), checkcore.CompareEventID) {
+		ev := o.events[id]
 		if slices.Contains(h.Committed[i], ev.lsn) {
 			dsts[ev.g.Dst] = true
 		}

@@ -47,6 +47,11 @@ type TransientKey struct {
 	Tenant string
 }
 
+// compareTransientKey orders TransientKey values by table and tenant.
+func compareTransientKey(a, b TransientKey) int {
+	return cmp.Or(cmp.Compare(a.Table, b.Table), strings.Compare(a.Tenant, b.Tenant))
+}
+
 // SharedTableRows serves read-only rows of a SHARED table from a Shard 0
 // snapshot other than the batch's pre-commit state.
 type SharedTableRows interface {
@@ -313,19 +318,20 @@ func (b *BatchRun) AlteredConsumers() []*syntax.AlterConsumer {
 // WriteSnapshot returns a cloned snapshot of the auxiliary writes recorded on b.
 func (b *BatchRun) WriteSnapshot() BatchWriteSnapshot {
 	deltas := make(map[string]*checkcore.BitmapDeltaEdit, len(b.bitmapDeltas))
-	for k, v := range b.bitmapDeltas {
+	for _, k := range slices.Sorted(maps.Keys(b.bitmapDeltas)) {
+		v := b.bitmapDeltas[k]
 		cp := *v
 		cp.Set = slices.Clone(v.Set)
 		cp.Clear = slices.Clone(v.Clear)
 		deltas[k] = &cp
 	}
 	raises := make(map[string][]checkcore.CounterRaise, len(b.raises))
-	for k, rs := range b.raises {
-		raises[k] = slices.Clone(rs)
+	for _, k := range slices.Sorted(maps.Keys(b.raises)) {
+		raises[k] = slices.Clone(b.raises[k])
 	}
 	recorded := make(map[string][]history.Value, len(b.recorded))
-	for k, vals := range b.recorded {
-		recorded[k] = slices.Clone(vals)
+	for _, k := range slices.Sorted(maps.Keys(b.recorded)) {
+		recorded[k] = slices.Clone(b.recorded[k])
 	}
 	return BatchWriteSnapshot{
 		Entries:        maps.Clone(b.entries),
@@ -528,45 +534,45 @@ func (b *BatchRun) deleteRanges(spans []keyspace.Span, covers func(ref RowRef, r
 	}
 	for _, span := range spans {
 		b.ranges = append(b.ranges, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
-		for key := range b.entries {
+		for _, key := range slices.Sorted(maps.Keys(b.entries)) {
 			if span.Contains([]byte(key)) {
 				delete(b.entries, key)
 				delete(b.rowIDMapValues, key)
 				delete(b.revValues, key)
 			}
 		}
-		for key := range b.counters {
+		for _, key := range slices.Sorted(maps.Keys(b.counters)) {
 			if span.Contains([]byte(key)) {
 				delete(b.counters, key)
 			}
 		}
-		for key := range b.rowIDCounters {
+		for _, key := range slices.Sorted(maps.Keys(b.rowIDCounters)) {
 			if span.Contains([]byte(key)) {
 				delete(b.rowIDCounters, key)
 			}
 		}
-		for key := range b.expectedRowIDs {
+		for _, key := range slices.Sorted(maps.Keys(b.expectedRowIDs)) {
 			if span.Contains([]byte(key)) {
 				delete(b.expectedRowIDs, key)
 			}
 		}
-		for key := range b.rowIDs {
+		for _, key := range slices.Sorted(maps.Keys(b.rowIDs)) {
 			if span.Contains([]byte(key)) {
 				delete(b.rowIDs, key)
 			}
 		}
-		for tid := range b.newRowIDsInit {
+		for _, tid := range slices.Sorted(maps.Keys(b.newRowIDsInit)) {
 			if span.Contains(tablekey.RowIdMapGroupSpan(tid).Start) ||
 				tablekey.RowIdMapGroupSpan(tid).Contains(span.Start) {
 				delete(b.newRowIDsInit, tid)
-				for tk := range b.newRowIDs {
+				for _, tk := range slices.SortedFunc(maps.Keys(b.newRowIDs), compareTransientKey) {
 					if tk.Table == tid {
 						delete(b.newRowIDs, tk)
 					}
 				}
 			}
 		}
-		for key := range b.bitmapDeltas {
+		for _, key := range slices.Sorted(maps.Keys(b.bitmapDeltas)) {
 			if span.Contains([]byte(key)) {
 				delete(b.bitmapDeltas, key)
 			}

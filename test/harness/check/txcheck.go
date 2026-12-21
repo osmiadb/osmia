@@ -2,6 +2,7 @@ package check
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -380,8 +381,8 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		})
 	}
 	gen := tablecheck.GenRows(c.modelView(), func(yield func(*catalog.Table, []history.Value) bool) {
-		for k, r := range ch.Stored {
-			if !yield(ch.RowTables[k], r.Values) {
+		for _, k := range slices.Sorted(maps.Keys(ch.Stored)) {
+			if !yield(ch.RowTables[k], ch.Stored[k].Values) {
 				return
 			}
 		}
@@ -412,8 +413,8 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		Tables:        ch.Tables,
 		RowIDCounters: ch.RowIDCounters,
 		StoredRowIDs: func(yield func(string, tablecheck.RowIDEntry) bool) {
-			for k, r := range ch.Stored {
-				if !yield(k, tablecheck.RowIDEntry{Table: ch.RowTables[k], RowID: r.RowID}) {
+			for _, k := range slices.Sorted(maps.Keys(ch.Stored)) {
+				if !yield(k, tablecheck.RowIDEntry{Table: ch.RowTables[k], RowID: ch.Stored[k].RowID}) {
 					return
 				}
 			}

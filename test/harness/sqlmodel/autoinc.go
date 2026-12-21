@@ -1,8 +1,12 @@
 package sqlmodel
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
+	"strings"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -82,10 +86,15 @@ func raiseFloor(floors map[Counter]uint64, t *catalog.Table, pos int, row []Valu
 	floors[c] = max(floors[c], n)
 }
 
+// compareCounter orders Counter values by table, column, and tenant.
+func compareCounter(a, b Counter) int {
+	return cmp.Or(cmp.Compare(a.Table, b.Table), cmp.Compare(a.Column, b.Column), strings.Compare(a.Tenant, b.Tenant))
+}
+
 // mergeFloors raises each counter in dst to at least its value in src.
 func mergeFloors(dst, src map[Counter]uint64) {
-	for c, n := range src {
-		dst[c] = max(dst[c], n)
+	for _, c := range slices.SortedFunc(maps.Keys(src), compareCounter) {
+		dst[c] = max(dst[c], src[c])
 	}
 }
 

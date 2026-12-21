@@ -228,11 +228,11 @@ func (h *EventHistory) Apply(lsn logentry.LSN, deletedKeys [][]byte, streamNames
 		}
 	}
 	defs := map[catalog.ObjectID]EventDef{}
-	for id, s := range streams {
-		defs[id] = EventDef{Stream: s}
+	for _, id := range slices.Sorted(maps.Keys(streams)) {
+		defs[id] = EventDef{Stream: streams[id]}
 	}
-	for id, q := range queues {
-		defs[id] = EventDef{Queue: q}
+	for _, id := range slices.Sorted(maps.Keys(queues)) {
+		defs[id] = EventDef{Queue: queues[id]}
 	}
 	for _, id := range slices.Sorted(maps.Keys(defs)) {
 		if _, ours := h.versions[id]; ours {
@@ -258,8 +258,8 @@ func (h *EventHistory) RenamesOf(lsn logentry.LSN, deletedKeys [][]byte, streamN
 		if !ok || ns != catalog.PublicID {
 			continue
 		}
-		for to, toID := range streamNames {
-			if toID == id && to != name {
+		for _, to := range slices.Sorted(maps.Keys(streamNames)) {
+			if streamNames[to] == id && to != name {
 				out = append(out, Rename{LSN: lsn, From: name, To: to})
 			}
 		}

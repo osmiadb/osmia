@@ -282,17 +282,17 @@ func ScopesOverlap(commit, meta *ObjectScope) bool {
 	if commit == nil || meta == nil || commit.All || meta.All {
 		return true
 	}
-	for name := range commit.Tables {
+	for _, name := range slices.Sorted(maps.Keys(commit.Tables)) {
 		if meta.Tables[name] || meta.Streams[name] {
 			return true
 		}
 	}
-	for name := range commit.Streams {
+	for _, name := range slices.Sorted(maps.Keys(commit.Streams)) {
 		if meta.Streams[name] {
 			return true
 		}
 	}
-	for name := range commit.Types {
+	for _, name := range slices.Sorted(maps.Keys(commit.Types)) {
 		if meta.Types[name] {
 			return true
 		}
@@ -345,10 +345,11 @@ func ExtractMetaScope(model checkcore.ModelView, ch MetaScopeChanges) *ObjectSco
 			}
 		}
 	}
-	for name := range ch.Names {
+	for _, name := range slices.Sorted(maps.Keys(ch.Names)) {
 		s.Tables[name] = true
 	}
-	for id, t := range ch.Tables {
+	for _, id := range slices.Sorted(maps.Keys(ch.Tables)) {
+		t := ch.Tables[id]
 		var beforePtr *catalog.Table
 		if before, ok := model.TableByID(id); ok {
 			beforePtr = &before
@@ -357,22 +358,22 @@ func ExtractMetaScope(model checkcore.ModelView, ch MetaScopeChanges) *ObjectSco
 			addTableID(id)
 		}
 	}
-	for name := range ch.StreamNames {
+	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
 		s.Streams[name] = true
 	}
-	for id := range ch.Streams {
+	for _, id := range slices.Sorted(maps.Keys(ch.Streams)) {
 		addStreamID(id)
 	}
-	for name := range ch.TypeNames {
+	for _, name := range slices.Sorted(maps.Keys(ch.TypeNames)) {
 		s.Types[name] = true
 	}
-	for id := range ch.Types {
+	for _, id := range slices.Sorted(maps.Keys(ch.Types)) {
 		addTypeID(id)
 	}
 	if len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 {
 		s.HasConsumer = true
-		for _, d := range ch.Consumers {
-			if d != nil {
+		for _, id := range slices.Sorted(maps.Keys(ch.Consumers)) {
+			if d := ch.Consumers[id]; d != nil {
 				addStreamID(d.Stream)
 			}
 		}
@@ -671,8 +672,8 @@ func ExtractCommitScope(env Env, i int, stmts []syntax.Statement, ch CommitScope
 			addTable(name)
 		}
 	}
-	for _, t := range ch.RowTables {
-		if t != nil {
+	for _, k := range slices.Sorted(maps.Keys(ch.RowTables)) {
+		if t := ch.RowTables[k]; t != nil {
 			addTableID(t.ID)
 		}
 	}
@@ -833,7 +834,7 @@ func LinearizesBefore(t *Tracker, env Env, lsn logentry.LSN, i int, sid ids.Shar
 		return false
 	}
 	own := &ObjectScope{Tables: map[string]bool{}, Streams: cs.Streams, Types: cs.Types, HasStream: cs.HasStream, HasConsumer: cs.HasConsumer}
-	for name := range cs.Tables {
+	for _, name := range slices.Sorted(maps.Keys(cs.Tables)) {
 		if !SharedName(env.Model, name, at) {
 			own.Tables[name] = true
 		}
@@ -884,8 +885,7 @@ func Shard0States(t *Tracker, floor, below logentry.LSN) []logentry.LSN {
 			set[gLSN] = true
 		}
 	}
-	out := slices.Collect(maps.Keys(set))
-	slices.Sort(out)
+	out := slices.Sorted(maps.Keys(set))
 	slices.Reverse(out)
 	return out
 }
@@ -1617,7 +1617,7 @@ func TableScopes(stmts [][]syntax.Statement) map[string]TableScope {
 			out[name] = sc
 		}
 	}
-	for name := range mixed {
+	for _, name := range slices.Sorted(maps.Keys(mixed)) {
 		delete(out, name)
 	}
 	return out

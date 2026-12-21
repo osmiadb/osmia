@@ -102,7 +102,8 @@ func RecordNumbers(m *Model, ch *EntryChanges) (map[string][]history.Value, erro
 		}
 		return nil
 	}
-	for key, r := range ch.Stored {
+	for _, key := range slices.Sorted(maps.Keys(ch.Stored)) {
+		r := ch.Stored[key]
 		t := ch.RowTables[key]
 		if _, old := m.rows[t.ID][key]; old || !slices.ContainsFunc(t.Columns, func(c catalog.Column) bool { return c.AutoIncrement }) {
 			continue
@@ -111,7 +112,7 @@ func RecordNumbers(m *Model, ch *EntryChanges) (map[string][]history.Value, erro
 			return nil, err
 		}
 	}
-	for key := range ch.DeletedRows {
+	for _, key := range slices.Sorted(maps.Keys(ch.DeletedRows)) {
 		id, err := checkcore.RowTable([]byte(key))
 		if err != nil {
 			return nil, err
@@ -131,7 +132,8 @@ func RecordNumbers(m *Model, ch *EntryChanges) (map[string][]history.Value, erro
 			return nil, err
 		}
 	}
-	for key, ns := range out {
+	for _, key := range slices.Sorted(maps.Keys(out)) {
+		ns := out[key]
 		slices.SortFunc(ns, func(a, b history.Value) int {
 			c, _ := sqlmodel.CompareValues(a, b)
 			return c
@@ -249,12 +251,12 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 		if err != nil {
 			return err
 		}
-		for k := range oldU {
+		for _, k := range slices.Sorted(maps.Keys(oldU)) {
 			if !nextU[k] {
 				b.entries[k] = false
 			}
 		}
-		for k := range nextU {
+		for _, k := range slices.Sorted(maps.Keys(nextU)) {
 			if !oldU[k] {
 				b.entries[k] = true
 			}
@@ -361,12 +363,12 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 			for _, fk := range newBE.ForwardKeys {
 				newFwd[string(fk)] = true
 			}
-			for k := range oldFwd {
+			for _, k := range slices.Sorted(maps.Keys(oldFwd)) {
 				if !newFwd[k] {
 					b.editBitmap(k, off, false, isTransient)
 				}
 			}
-			for k := range newFwd {
+			for _, k := range slices.Sorted(maps.Keys(newFwd)) {
 				if !oldFwd[k] {
 					b.editBitmap(k, off, true, isTransient)
 				}
@@ -388,7 +390,8 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			rowID  uint64
 		}
 		preExisting := map[tenantRowID]bool{}
-		for rawKey, sr := range b.model.rows[t.ID] {
+		for _, rawKey := range slices.Sorted(maps.Keys(b.model.rows[t.ID])) {
+			sr := b.model.rows[t.ID][rawKey]
 			if sr.RowID == 0 {
 				continue
 			}
@@ -405,7 +408,8 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			preExisting[tenantRowID{tenant: tnID, rowID: sr.RowID}] = true
 		}
 		seen := map[tenantRowID]bool{}
-		for rawKey, sr := range b.ch.Stored {
+		for _, rawKey := range slices.Sorted(maps.Keys(b.ch.Stored)) {
+			sr := b.ch.Stored[rawKey]
 			if sr.RowID == 0 || b.ch.RowTables[rawKey] != t {
 				continue
 			}
@@ -422,7 +426,8 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			tk := TransientKey{Table: t.ID, Tenant: tnID}
 			b.newRowIDs[tk] = append(b.newRowIDs[tk], sr.RowID)
 		}
-		for k, written := range b.ch.Entries {
+		for _, k := range slices.Sorted(maps.Keys(b.ch.Entries)) {
+			written := b.ch.Entries[k]
 			if written || !bytes.HasPrefix([]byte(k), keys.RowIdMap.Tag()) {
 				continue
 			}
@@ -439,7 +444,7 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			tk := TransientKey{Table: t.ID, Tenant: tnID}
 			b.newRowIDs[tk] = append(b.newRowIDs[tk], uint64(rid))
 		}
-		for tk := range b.newRowIDs {
+		for _, tk := range slices.SortedFunc(maps.Keys(b.newRowIDs), compareTransientKey) {
 			slices.Sort(b.newRowIDs[tk])
 		}
 	}
@@ -623,7 +628,8 @@ func typedValue(v history.Value, t types.Type) (types.Value, error) {
 // numbers of the committed entry, by the keys of their counters, gave has the
 // key of a row of another tenant on the state of m after the entry.
 func EqualNumbers(m *Model, numbers map[string][]history.Value) bool {
-	for _, t := range m.tables {
+	for _, tid := range slices.Sorted(maps.Keys(m.tables)) {
+		t := m.tables[tid]
 		pk := t.PrimaryKey.Columns
 		if !t.HasTenant() || len(pk) != 1 {
 			continue
@@ -633,7 +639,8 @@ func EqualNumbers(m *Model, numbers map[string][]history.Value) bool {
 			continue
 		}
 		tenants := map[string]map[string]bool{}
-		for _, r := range m.rows[t.ID] {
+		for _, rawKey := range slices.Sorted(maps.Keys(m.rows[t.ID])) {
+			r := m.rows[t.ID][rawKey]
 			tn, _ := sqlmodel.RowTenant(t, r.Values)
 			text := history.RowText([]history.Value{r.Values[pos]})
 			if tenants[text] == nil {
@@ -659,7 +666,8 @@ func EqualNumbers(m *Model, numbers map[string][]history.Value) bool {
 // tenantsOf returns the tenants of the rows of t on the state of m.
 func (m *Model) tenantsOf(t *catalog.Table) []string {
 	set := map[string]bool{}
-	for _, r := range m.rows[t.ID] {
+	for _, rawKey := range slices.Sorted(maps.Keys(m.rows[t.ID])) {
+		r := m.rows[t.ID][rawKey]
 		tn, _ := sqlmodel.RowTenant(t, r.Values)
 		set[tn] = true
 	}

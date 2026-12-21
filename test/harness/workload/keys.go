@@ -2,6 +2,7 @@ package workload
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -450,8 +451,8 @@ func (p *Planner) addReuseProbes(rng *rand.Rand, l *TxLoad, workers []int) {
 func keyFor(rng *rand.Rand, m int64, tn string, tenants map[string][]string) string {
 	if rng.IntN(otherTenantOneIn) == 0 {
 		var others []string
-		for key, used := range tenants {
-			if !slices.Contains(used, tn) {
+		for _, key := range slices.Sorted(maps.Keys(tenants)) {
+			if !slices.Contains(tenants[key], tn) {
 				others = append(others, key)
 			}
 		}

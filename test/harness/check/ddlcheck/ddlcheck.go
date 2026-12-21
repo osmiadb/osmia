@@ -329,7 +329,7 @@ func (c *Checker) CheckEventAlters(
 			add("TX-2", "gives the object %d the name %s, which no statement of the batch gives it", id, name)
 		}
 	}
-	written := slices.Concat(slices.Collect(maps.Keys(ch.Queues)), slices.Collect(maps.Keys(ch.Streams)))
+	written := slices.Concat(slices.Sorted(maps.Keys(ch.Queues)), slices.Sorted(maps.Keys(ch.Streams)))
 	slices.Sort(written)
 	for _, id := range written {
 		if _, isQueue := ch.Queues[id]; (isQueue || c.hist.Owns(id)) && !explained[id] && !createdLoadQueue(ddl, ch, id) {
@@ -342,7 +342,7 @@ func (c *Checker) CheckEventAlters(
 // (streamSpecOf) of the batch ddl, whose entry has the changes ch, creates the
 // object id: the checks of the Streams compare its definition (SameQueue).
 func createdLoadQueue(ddl *sqlmodel.DDLBatch, ch AlterChanges, id catalog.ObjectID) bool {
-	for name := range ddl.CreatedQueues() {
+	for _, name := range slices.Sorted(maps.Keys(ddl.CreatedQueues())) {
 		if ch.StreamNames[name] == id {
 			return true
 		}
@@ -361,7 +361,8 @@ func EventsLinkTo(
 	links := func(e catalog.EventSchema) bool {
 		return slices.ContainsFunc(e.Links, func(l catalog.Link) bool { return l.TargetTable == target })
 	}
-	for name, id := range ch.StreamNames {
+	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
+		id := ch.StreamNames[name]
 		if d := ch.Streams[id]; d != nil && links(d.Schema) {
 			return true
 		}
@@ -369,7 +370,7 @@ func EventsLinkTo(
 			return true
 		}
 	}
-	for name := range ddl.DroppedStreams() {
+	for _, name := range slices.Sorted(maps.Keys(ddl.DroppedStreams())) {
 		if t, ok := streamTable(name); ok && slices.ContainsFunc(t.Links, func(l catalog.Link) bool { return l.TargetTable == target }) {
 			return true
 		}

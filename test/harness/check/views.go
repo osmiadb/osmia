@@ -2,6 +2,8 @@ package check
 
 import (
 	"iter"
+	"maps"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -201,8 +203,8 @@ func extractCommitScope(env sharedcheck.Env, i int, stmts []syntax.Statement, ch
 		ConsumerOps: len(ch.CState),
 		RowTables:   ch.RowTables,
 		DeletedTables: func(yield func(catalog.ObjectID) bool) {
-			for _, ref := range ch.DeletedRows {
-				if !yield(ref.Table) {
+			for _, k := range slices.Sorted(maps.Keys(ch.DeletedRows)) {
+				if !yield(ch.DeletedRows[k].Table) {
 					return
 				}
 			}

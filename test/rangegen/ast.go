@@ -127,11 +127,16 @@ type DynInSet struct {
 	HasNull bool
 }
 
+type inQueryBinding struct {
+	node *syntax.In
+	expr *Expr
+}
+
 // compiledPred holds a pre-bound sqlmodel.Pred tree for repeated 3-valued
 // evaluation without re-parsing SQL text per row.
 type compiledPred struct {
 	pred    *sqlmodel.Pred
-	inQuery map[*syntax.In]*Expr
+	inQuery []inQueryBinding
 }
 
 // toHistory converts a rangegen Value to history.Value for sqlmodel evaluation.
@@ -289,7 +294,7 @@ func (o Operand) toSyntax(outer *TableDef) syntax.Expr {
 	return valueToSyntax(o.FixedVal)
 }
 
-func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax.Expr {
+func (e *Expr) toSyntax(t, outer *TableDef, inQuery *[]inQueryBinding) syntax.Expr {
 	colRef := func() syntax.Expr {
 		return &syntax.ColumnRef{Parts: []*syntax.Ident{
 			ident(sqlmodel.PredInnerAlias),
@@ -348,7 +353,7 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 		return &syntax.In{X: colRef(), Not: e.Kind == ExprNotIn, List: list}
 	case ExprInQuery:
 		node := &syntax.In{X: colRef()}
-		inQuery[node] = e
+		*inQuery = append(*inQuery, inQueryBinding{node: node, expr: e})
 		return node
 	case ExprRange:
 		b := e.Bounds[0]
@@ -400,12 +405,11 @@ func (e *Expr) toSyntax(t, outer *TableDef, inQuery map[*syntax.In]*Expr) syntax
 
 func (e *Expr) compile(t, outer *TableDef) *compiledPred {
 	var syn syntax.Expr
-	var inQuery map[*syntax.In]*Expr
+	var inQuery []inQueryBinding
 	if e == nil {
 		syn = &syntax.Literal{Kind: syntax.LiteralBool, Text: syntax.NewLiteralText("true")}
 	} else {
-		inQuery = map[*syntax.In]*Expr{}
-		syn = e.toSyntax(t, outer, inQuery)
+		syn = e.toSyntax(t, outer, &inQuery)
 	}
 	var (
 		pred *sqlmodel.Pred
@@ -434,7 +438,8 @@ func (p *compiledPred) prepareInSets(dynSets map[*Expr]*DynInSet) map[*syntax.In
 		return nil
 	}
 	out := make(map[*syntax.In]sqlmodel.InSet, len(p.inQuery))
-	for node, expr := range p.inQuery {
+	for _, b := range p.inQuery {
+		node, expr := b.node, b.expr
 		dyn := dynSets[expr]
 		if dyn == nil {
 			out[node] = sqlmodel.InSet{}

@@ -2,6 +2,7 @@ package rangegen
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
@@ -476,9 +477,8 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 			} else if len(target.MainScan.BMOrderCols) > 0 {
 				covCol = target.MainScan.BMOrderCols[0].Col
 			} else {
-				for col := range cov.FixedCols {
-					covCol = col
-					break
+				if fixedCols := slices.Sorted(maps.Keys(cov.FixedCols)); len(fixedCols) > 0 {
+					covCol = fixedCols[0]
 				}
 			}
 			if covCol >= 0 {
@@ -603,8 +603,8 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 	if len(stmt.Paths) > 0 {
 		pTbl := cluster.Tables["p"]
 		visitedIDs := map[int64]bool{}
-		for _, pks := range targetStep.VisitedPaths {
-			for _, pk := range pks {
+		for _, key := range slices.Sorted(maps.Keys(targetStep.VisitedPaths)) {
+			for _, pk := range targetStep.VisitedPaths[key] {
 				visitedIDs[pk[0].Int] = true
 			}
 		}
@@ -988,11 +988,10 @@ func omittedOnlyCols(t *TableDef, stmt *StmtSpec) []int {
 		}
 	}
 	var out []int
-	for col := range omitted {
+	for _, col := range slices.Sorted(maps.Keys(omitted)) {
 		if !read[col] && !t.IsPKCol(col) && col != t.TenantCol {
 			out = append(out, col)
 		}
 	}
-	slices.Sort(out)
 	return out
 }

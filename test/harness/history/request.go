@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -405,7 +406,7 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					Steps:             b.Steps,
 					Emits:             b.Emits,
 					Settlements:       b.Settlements,
-				})
+				}, json.Deterministic(true))
 			}
 		},
 		Query: func(b QueryRequest) func() ([]byte, error) {
@@ -415,7 +416,7 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					Step:              b.Step,
 					PageChain:         b.PageChain,
 					Probe:             b.Probe,
-				})
+				}, json.Deterministic(true))
 			}
 		},
 		Transaction: func(b TransactionRequest) func() ([]byte, error) {
@@ -432,7 +433,7 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					Straddle:          b.Straddle,
 					CommitSteps:       b.CommitSteps,
 					Steps:             b.Steps,
-				})
+				}, json.Deterministic(true))
 			}
 		},
 	})()
@@ -676,7 +677,7 @@ func (r StepRef) MarshalJSON() ([]byte, error) {
 				return json.Marshal(struct {
 					Step   uint32 `json:"step"`
 					Column string `json:"column"`
-				}{Step: r.Step, Column: p.Name})
+				}{Step: r.Step, Column: p.Name}, json.Deterministic(true))
 			}
 		},
 		RowSetColumns: func(p RowSetColumns) func() ([]byte, error) {
@@ -687,7 +688,7 @@ func (r StepRef) MarshalJSON() ([]byte, error) {
 				return json.Marshal(struct {
 					Step    uint32   `json:"step"`
 					Columns []string `json:"columns"`
-				}{Step: r.Step, Columns: p.Names})
+				}{Step: r.Step, Columns: p.Names}, json.Deterministic(true))
 			}
 		},
 	})()
@@ -711,7 +712,8 @@ func (r *StepRef) UnmarshalJSON(data []byte) error {
 		col     string
 		cols    []string
 	)
-	for k, v := range raw {
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		v := raw[k]
 		isNull := bytes.Equal(bytes.TrimSpace(v), []byte("null"))
 		switch k {
 		case "step":
@@ -877,7 +879,7 @@ func (b CountBound) MarshalJSON() ([]byte, error) {
 				return json.Marshal(struct {
 					Op string `json:"op"`
 					N  uint64 `json:"n"`
-				}{Op: b.Op, N: t.N})
+				}{Op: b.Op, N: t.N}, json.Deterministic(true))
 			}
 		},
 		Param: func(t ParamTarget) func() ([]byte, error) {
@@ -888,7 +890,7 @@ func (b CountBound) MarshalJSON() ([]byte, error) {
 				return json.Marshal(struct {
 					Op    string `json:"op"`
 					Param string `json:"param"`
-				}{Op: b.Op, Param: t.Name})
+				}{Op: b.Op, Param: t.Name}, json.Deterministic(true))
 			}
 		},
 		ParamLen: func(t ParamLenTarget) func() ([]byte, error) {
@@ -899,7 +901,7 @@ func (b CountBound) MarshalJSON() ([]byte, error) {
 				return json.Marshal(struct {
 					Op       string `json:"op"`
 					ParamLen string `json:"param_len"`
-				}{Op: b.Op, ParamLen: t.Name})
+				}{Op: b.Op, ParamLen: t.Name}, json.Deterministic(true))
 			}
 		},
 	})()
@@ -922,7 +924,8 @@ func (b *CountBound) UnmarshalJSON(data []byte) error {
 		targetCount int
 		target      BoundTarget
 	)
-	for k, v := range raw {
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		v := raw[k]
 		isNull := bytes.Equal(bytes.TrimSpace(v), []byte("null"))
 		switch k {
 		case "op":
@@ -992,7 +995,7 @@ func (a Assert) MarshalJSON() ([]byte, error) {
 		Matched opt.Val[CountBound] `json:"matched,omitzero"`
 		Changed opt.Val[CountBound] `json:"changed,omitzero"`
 	}
-	return json.Marshal(assertWire(a))
+	return json.Marshal(assertWire(a), json.Deterministic(true))
 }
 
 // UnmarshalJSON decodes an Assert object, rejecting unknown fields, missing
@@ -1016,7 +1019,8 @@ func (a *Assert) UnmarshalJSON(data []byte) error {
 		return b, nil
 	}
 	var out Assert
-	for k, v := range raw {
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		v := raw[k]
 		switch k {
 		case "matched":
 			b, err := decode("matched", v)

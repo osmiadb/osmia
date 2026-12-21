@@ -3,6 +3,7 @@ package ddlcheck
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -196,7 +197,9 @@ func checkReadEvent(findings *checkcore.Findings, op history.Op, j int, row []hi
 	if k, ok := rc.System["_seq"]; ok && (row[k].Uint64 == nil || *row[k].Uint64 != ce.Seq) {
 		findings.AddViolation("EV-1", "statement %d of operation %d reads the event %s with the _seq %s, and its entry gives it %d", j, op.ID, tag, history.RowText([]history.Value{row[k]}), ce.Seq)
 	}
-	for col, want := range map[string]int64{"_emitted_at": ce.EmittedAt, "_visible_at": ce.VisibleAt} {
+	sysWant := map[string]int64{"_emitted_at": ce.EmittedAt, "_visible_at": ce.VisibleAt}
+	for _, col := range slices.Sorted(maps.Keys(sysWant)) {
+		want := sysWant[col]
 		k, ok := rc.System[col]
 		if !ok {
 			continue

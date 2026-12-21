@@ -362,12 +362,12 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 	}
 	for _, r := range ch.Ranges {
 		span := keyspace.Span{Start: r.Lower, End: r.Upper}
-		for key := range state.Counters {
+		for _, key := range slices.Sorted(maps.Keys(state.Counters)) {
 			if span.Contains([]byte(key)) {
 				delete(state.Counters, key)
 			}
 		}
-		for key := range state.Used {
+		for _, key := range slices.Sorted(maps.Keys(state.Used)) {
 			if span.Contains([]byte(key)) {
 				delete(state.Used, key)
 			}
@@ -585,17 +585,18 @@ func CheckNumbers(state *NumberState, f *checkcore.Findings, lsn logentry.LSN, n
 	}
 	for _, r := range ranges {
 		span := keyspace.Span{Start: r.Lower, End: r.Upper}
-		for key := range state.Given {
+		for _, key := range slices.Sorted(maps.Keys(state.Given)) {
 			if span.Contains([]byte(key)) {
 				delete(state.Given, key)
 			}
 		}
-		for key := range state.AutoCounters {
+		for _, key := range slices.Sorted(maps.Keys(state.AutoCounters)) {
 			if span.Contains([]byte(key)) {
 				delete(state.AutoCounters, key)
 			}
 		}
-		for key, log := range state.CounterLog {
+		for _, key := range slices.Sorted(maps.Keys(state.CounterLog)) {
+			log := state.CounterLog[key]
 			if span.Contains([]byte(key)) && log[len(log)-1].Value != 0 {
 				state.CounterLog[key] = append(log, checkcore.CounterAt{LSN: lsn, Value: 0})
 			}
@@ -645,7 +646,7 @@ func EntrySkips(entryReads []checkcore.EntryReadCheck, lsn logentry.LSN, j int) 
 			continue
 		}
 		skipped := map[int]bool{}
-		for k := range rc.Rows.Failed {
+		for _, k := range slices.Sorted(maps.Keys(rc.Rows.Failed)) {
 			skipped[k] = true
 		}
 		return skipped, true
@@ -823,7 +824,7 @@ func IsAutoIncrementsRead(stmt syntax.Statement) (cross, ok bool) {
 func CheckAutoIncrementRows(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, counterLog map[string][]checkcore.CounterAt, f *checkcore.Findings, i int, op history.Op, done []int, t *catalog.Table, pos int, res history.StepResult, tn string, cross bool) {
 	scope := map[string]string{}
 	if cross {
-		for key := range counterLog {
+		for _, key := range slices.Sorted(maps.Keys(counterLog)) {
 			tid, cid, kt, err := tablekey.DecodeAutoIncrementKey([]byte(key), t.TenantTypeID())
 			if err != nil || tid != ids.ObjectID(uint64(t.ID)) || cid != ids.ColumnID(uint64(t.Columns[pos].ID)) {
 				continue

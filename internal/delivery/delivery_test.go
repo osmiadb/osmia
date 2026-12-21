@@ -345,7 +345,8 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d.Receipt != "live" || d.Seq != ids.StreamSeq(2) || !d.HasTenant || d.TenantTypeID != fakeTenantType || d.TenantType != "public.tk" || d.Tenant != "acme" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || d.MaxDeliver != 7 || len(d.Values) != 1 || string(d.Values[0].AsBytes()) != "ok" {
+		dt, hasTenant := d.Tenant.Get()
+		if d.Receipt != "live" || d.Seq != ids.StreamSeq(2) || !hasTenant || dt.TypeID != fakeTenantType || dt.TypeName != "public.tk" || dt.ID != "acme" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || d.MaxDeliver != 7 || len(d.Values) != 1 || string(d.Values[0].AsBytes()) != "ok" {
 			t.Fatalf("unexpected delivery: %+v", d)
 		}
 	})

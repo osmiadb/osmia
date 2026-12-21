@@ -356,7 +356,8 @@ func (s *scaleNode) take(name string, n int) ([]delivery.Delivered, error) {
 func (s *scaleNode) settle(consumer string, ds []delivery.Delivered, kind func(delivery.Delivered) string) error {
 	for i, d := range ds {
 		step := queryprocessor.Step{SQL: kind(d) + " ON " + consumer + " $p1", Params: paramsOf(types.StringValue(d.Receipt))}
-		if err := s.run(d.Tenant, step); err != nil {
+		dt, _ := d.Tenant.Get()
+		if err := s.run(dt.ID, step); err != nil {
 			return fmt.Errorf("settle the delivery %d of %d: %w", i, len(ds), err)
 		}
 	}

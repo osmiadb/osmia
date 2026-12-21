@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -249,15 +250,23 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	out := make([]metrics.Buffer, 0, len(streams)+len(queues)+len(schedules))
 	objects := make([]ids.ObjectID, 0, len(streams)+len(queues)+len(schedules))
 	for _, d := range streams {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.Namespace, ObjectName: d.Name, HasMaxSize: d.Def.HasMaxSize, MaxSizeBytes: d.Def.MaxSizeBytes})
+		maxSize := opt.None[uint64]()
+		if d.Def.HasMaxSize {
+			maxSize = opt.Some(d.Def.MaxSizeBytes)
+		}
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: maxSize})
 		objects = append(objects, d.Def.ID)
 	}
 	for _, q := range queues {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, HasMaxSize: q.Def.HasMaxSize, MaxSizeBytes: q.Def.MaxSizeBytes})
+		maxSize := opt.None[uint64]()
+		if q.Def.HasMaxSize {
+			maxSize = opt.Some(q.Def.MaxSizeBytes)
+		}
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, MaxSizeBytes: maxSize})
 		objects = append(objects, q.Def.ID)
 	}
 	for _, d := range schedules {
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.Namespace, ObjectName: d.Name, HasMaxSize: true, MaxSizeBytes: d.Def.MaxSizeBytes})
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: opt.Some(d.Def.MaxSizeBytes)})
 		objects = append(objects, d.Def.ID)
 	}
 	n.metricsAgg.forgetDroppedStreams(objects, highest)
@@ -668,8 +677,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 	now := n.o.Clock.Now()
 	for i := range out {
 		if oldest[i] != math.MaxInt64 {
-			out[i].HasOldestPending = true
-			out[i].OldestPendingAge = max(0, now.Sub(oldest[i].Time()))
+			out[i].OldestPendingAge = opt.Some(max(0, now.Sub(oldest[i].Time())))
 		}
 	}
 	return out, nil

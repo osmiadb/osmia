@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Delivery is the numbers of the metrics osmia_delivery_* and of the
@@ -20,11 +21,9 @@ type Delivery struct {
 	// Workers is the number of the Consume streams connected to it.
 	Workers uint64
 	// PendingEvents is the number of the events that wait for a delivery,
-	// and OldestPendingAge how long the oldest of them has waited, when
-	// HasOldestPending is true.
+	// and OldestPendingAge how long the oldest of them has waited, when set.
 	PendingEvents    uint64
-	HasOldestPending bool
-	OldestPendingAge time.Duration
+	OldestPendingAge opt.Val[time.Duration]
 	// Inflight is the number of the events in process on each shard, in
 	// each of their states.
 	Inflight []ShardInflight
@@ -126,7 +125,8 @@ func (r *Registry) registerDeliveries() error {
 		{"osmia_delivery_workers", r.reg.RegisterOsmiaDeliveryWorkersFunc, func(d Delivery) (float64, bool) { return float64(d.Workers), true }},
 		{"osmia_delivery_pending_events", r.reg.RegisterOsmiaDeliveryPendingEventsFunc, func(d Delivery) (float64, bool) { return float64(d.PendingEvents), true }},
 		{"osmia_delivery_oldest_pending_age_seconds", r.reg.RegisterOsmiaDeliveryOldestPendingAgeSecondsFunc, func(d Delivery) (float64, bool) {
-			return d.OldestPendingAge.Seconds(), d.HasOldestPending
+			age, ok := d.OldestPendingAge.Get()
+			return age.Seconds(), ok
 		}},
 		{"osmia_delivery_blocked_ordering_keys", r.reg.RegisterOsmiaDeliveryBlockedOrderingKeysFunc, func(d Delivery) (float64, bool) { return float64(d.BlockedOrderingKeys), true }},
 		{"osmia_delivery_paused", r.reg.RegisterOsmiaDeliveryPausedFunc, func(d Delivery) (float64, bool) {

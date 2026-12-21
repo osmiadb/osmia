@@ -803,28 +803,54 @@ func TestDLQTakesTheFenceTokenFromTheEnvironment(t *testing.T) {
 }
 
 func TestDLQWhereFormatsCutoffAST(t *testing.T) {
-	parsed, err := syntax.ParseExpression("_dead_lettered_at <= $cutoff")
-	if err != nil {
-		t.Fatalf("ParseExpression: %v", err)
-	}
 	var r dlqRun
-	if got := r.where(false); got != "" {
-		t.Errorf("where(false) without conds = %q, want empty", got)
+	if got := r.where(); got != "" {
+		t.Errorf("where() without conds = %q, want empty", got)
 	}
-	if got, want := r.where(true), " WHERE "+syntax.FormatExpr(parsed); got != want {
-		t.Errorf("where(true) without conds = %q, want %q", got, want)
-	}
-	if got, want := r.where(true), " WHERE _dead_lettered_at <= $cutoff"; got != want {
-		t.Errorf("where(true) without conds = %q, want %q", got, want)
-	}
-	cond, err := syntax.ParseExpression("a = 1 OR b = 2")
+	got, err := r.whereWithCutoff()
 	if err != nil {
-		t.Fatalf("ParseExpression cond: %v", err)
+		t.Fatalf("whereWithCutoff without conds: %v", err)
 	}
-	r.conds = []syntax.Expr{cond}
-	if got, want := r.where(true), " WHERE _dead_lettered_at <= $cutoff AND (a = 1 OR b = 2)"; got != want {
-		t.Errorf("where(true) with OR cond = %q, want %q", got, want)
+	if want := " WHERE _dead_lettered_at <= $cutoff"; got != want {
+		t.Errorf("whereWithCutoff() without conds = %q, want %q", got, want)
 	}
+
+	orCond := mustParseExpr(t, "a = 1 OR b = 2")
+	r.conds = []syntax.Expr{orCond}
+	if got, want := r.where(), " WHERE a = 1 OR b = 2"; got != want {
+		t.Errorf("where() with OR cond = %q, want %q", got, want)
+	}
+	got, err = r.whereWithCutoff()
+	if err != nil {
+		t.Fatalf("whereWithCutoff with OR cond: %v", err)
+	}
+	if want := " WHERE _dead_lettered_at <= $cutoff AND (a = 1 OR b = 2)"; got != want {
+		t.Errorf("whereWithCutoff() with OR cond = %q, want %q", got, want)
+	}
+
+	andCond := mustParseExpr(t, "a = 1 AND b = 2")
+	r.conds = []syntax.Expr{andCond}
+	got, err = r.whereWithCutoff()
+	if err != nil {
+		t.Fatalf("whereWithCutoff with AND cond: %v", err)
+	}
+	if want := " WHERE _dead_lettered_at <= $cutoff AND (a = 1 AND b = 2)"; got != want {
+		t.Errorf("whereWithCutoff() with AND cond = %q, want %q", got, want)
+	}
+
+	r.conds = []syntax.Expr{orCond, andCond}
+	if got, want := r.where(), " WHERE (a = 1 OR b = 2) AND (a = 1 AND b = 2)"; got != want {
+		t.Errorf("where() with multiple conds = %q, want %q", got, want)
+	}
+}
+
+func mustParseExpr(t *testing.T, s string) syntax.Expr {
+	t.Helper()
+	e, perr := syntax.ParseExpression(s)
+	if perr != nil {
+		t.Fatalf("ParseExpression(%q): %v", s, perr)
+	}
+	return e
 }
 
 func TestDLQLimitOptValPresentAndAbsent(t *testing.T) {

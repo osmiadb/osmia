@@ -438,11 +438,11 @@ func (r *consumerDecider) redrive(op commitrequest.ConsumerRedrive) kvstage.Step
 			return ab.Into[struct{}]()
 		}
 	}
-	at, next := r.now, uint64(0)
+	at, next := r.now, consumerkey.EnqueueSeq(0)
 	if at <= t.stats.LastQueuedAt {
-		at, next = t.stats.LastQueuedAt, uint64(t.stats.NextEnqueueSeq)
+		at, next = t.stats.LastQueuedAt, t.stats.NextEnqueueSeq
 	}
-	if uint64(len(items)) > math.MaxUint64-next {
+	if uint64(len(items)) > math.MaxUint64-uint64(next) {
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has given every enqueue_seq at the time %d", c.id, at))
 	}
 	for _, it := range items {
@@ -492,7 +492,7 @@ func (r *consumerDecider) redrive(op commitrequest.ConsumerRedrive) kvstage.Step
 		if defectOn(defectRedriveKeepsCount) {
 			p.RedriveCount = d.RedriveCount
 		}
-		pos := consumerkey.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: consumerkey.EnqueueSeq(next)}
+		pos := consumerkey.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: next}
 		next++
 		notePlace(&t.stats, pos)
 		if _, ab, ok := r.queue(c, t, band, it.id, pos, p).Unwrap(); !ok {

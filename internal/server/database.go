@@ -112,7 +112,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	if err := refuseUncommitted(txCommitModeOf(req.GetReadOnly(), req.GetDryRun()), txIdempotencyModeOf(req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil), "ExecuteTxRequest"); err != nil {
+	if err := refuseUncommitted(executeTxCommitMode(req), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteTxRequest"); err != nil {
 		return nil, err
 	}
 	var res *osmiav1.ExecuteTxResponse
@@ -159,32 +159,36 @@ const (
 	txCommitReadOnlyDryRun
 )
 
-func txCommitModeOf(readOnly, dryRun bool) txCommitMode {
+func executeTxCommitMode(req *osmiav1.ExecuteTxRequest) txCommitMode {
 	switch {
-	case readOnly && dryRun:
+	case req.GetReadOnly() && req.GetDryRun():
 		return txCommitReadOnlyDryRun
-	case readOnly:
+	case req.GetReadOnly():
 		return txCommitReadOnly
-	case dryRun:
+	case req.GetDryRun():
 		return txCommitDryRun
 	default:
 		return txCommitWrite
 	}
 }
 
-// txIdempotencyMode records whether a request carries an idempotency key or TTL.
-type txIdempotencyMode uint8
-
-const (
-	txIdempotencyAbsent txIdempotencyMode = iota
-	txIdempotencyPresent
-)
-
-func txIdempotencyModeOf(present bool) txIdempotencyMode {
-	if present {
-		return txIdempotencyPresent
+func executeCatalogTxCommitMode(req *osmiav1.ExecuteCatalogTxRequest) txCommitMode {
+	if req.GetDryRun() {
+		return txCommitDryRun
 	}
-	return txIdempotencyAbsent
+	return txCommitWrite
+}
+
+func (m txCommitMode) field() dberr.ConstMsg {
+	switch m {
+	case txCommitReadOnly:
+		return "read_only"
+	case txCommitDryRun:
+		return "dry_run"
+	case txCommitWrite, txCommitReadOnlyDryRun:
+		return ""
+	}
+	return ""
 }
 
 // refuseUncommitted returns INVALID_REQUEST when a request of the message
@@ -192,20 +196,15 @@ func txIdempotencyModeOf(present bool) txIdempotencyMode {
 // read_only with dry_run, and read_only or dry_run with an idempotency key or
 // TTL. A request with read_only or dry_run commits nothing, so a record of a
 // key would replay nothing.
-func refuseUncommitted(commit txCommitMode, idempotency txIdempotencyMode, message dberr.ConstMsg) error {
+func refuseUncommitted(commit txCommitMode, keyed bool, message dberr.ConstMsg) error {
 	switch commit {
 	case txCommitWrite:
 		return nil
 	case txCommitReadOnlyDryRun:
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the fields read_only and dry_run of %s are both set; a read-only transaction commits nothing already, so set one of them", dberr.Const(message)))
-	case txCommitReadOnly:
-		if idempotency == txIdempotencyPresent {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field read_only of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", dberr.Const(message)))
-		}
-		return nil
-	case txCommitDryRun:
-		if idempotency == txIdempotencyPresent {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field dry_run of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", dberr.Const(message)))
+	case txCommitReadOnly, txCommitDryRun:
+		if keyed {
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", dberr.Const(commit.field()), dberr.Const(message)))
 		}
 		return nil
 	}
@@ -225,11 +224,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if req.GetTag() != "" {
 		return nil, unbuilt("tag", "ExecuteCatalogTxRequest")
 	}
-	commit := txCommitWrite
-	if req.GetDryRun() {
-		commit = txCommitDryRun
-	}
-	if err := refuseUncommitted(commit, txIdempotencyModeOf(req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil), "ExecuteCatalogTxRequest"); err != nil {
+	if err := refuseUncommitted(executeCatalogTxCommitMode(req), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteCatalogTxRequest"); err != nil {
 		return nil, err
 	}
 	var res *osmiav1.ExecuteCatalogTxResponse

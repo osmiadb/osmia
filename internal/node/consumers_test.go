@@ -564,7 +564,7 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !d.HasTick || d.Trigger != logentry.TickManual || !d.ScheduledAt.Equal(d.EmittedAt) || d.HasTenant || len(d.Columns) != 0 {
+		if tk, ok := d.Tick.Get(); !ok || tk.Trigger != logentry.TickManual || !tk.ScheduledAt.Equal(d.EmittedAt) || d.Tenant.IsSome() || len(d.Columns) != 0 {
 			t.Fatalf("the delivery of the paused Schedule = %+v, want its tick of TRIGGER SCHEDULE at the commit time", d)
 		}
 		for name, span := range map[string]keyspace.Span{

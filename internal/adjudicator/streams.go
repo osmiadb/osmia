@@ -755,22 +755,22 @@ func (d *streamDecider) CheckCapacity(id logentry.StreamID, queue bool, tn keysp
 }
 
 // AppendDelivered stores item into target id for receiver tn, making room
-// when DropOldest is enabled, and returns its assigned sequence number.
-func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspace.Tenant, item outbox.DeliveredEvent) kvstage.Step[uint64] {
+// when DropOldest is enabled.
+func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspace.Tenant, item outbox.DeliveredEvent) kvstage.Step[struct{}] {
 	s := d.stream(id)
 	var initG kvstage.PreloadGather
 	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {
-		return ab.Into[uint64]()
+		return ab.Into[struct{}]()
 	}
 	if _, ab, ok := kvstage.Gather(&initG, d.streamEnd(s)); !ok && ab.IsFault() {
-		return ab.Into[uint64]()
+		return ab.Into[struct{}]()
 	}
 	t, ab, ok := kvstage.Gather(&initG, d.tenant(s, tn))
 	if !ok && ab.IsFault() {
-		return ab.Into[uint64]()
+		return ab.Into[struct{}]()
 	}
 	if _, ab, ok := initG.Done().Unwrap(); !ok {
-		return ab.Into[uint64]()
+		return ab.Into[struct{}]()
 	}
 	ev, lim := item.Event, item.Limits
 	size := ev.Size()
@@ -778,7 +778,7 @@ func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspac
 		tenantBytes := func() uint64 { _, b := t.stats.Events(); return b }
 		for lim.DropOldest && lim.MaxSizePerTenant.IsSome() && t.tenant.HasTenant() && t.stats.VisibleCount > 0 && !fitsLimit(tenantBytes(), size, lim.MaxSizePerTenant) {
 			if _, ab, ok := d.removeOldest(s, t).Unwrap(); !ok {
-				return ab.Into[uint64]()
+				return ab.Into[struct{}]()
 			}
 			d.dropped = true
 		}
@@ -787,13 +787,13 @@ func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspac
 			u, _, step := d.oldestTenant(s)
 			found, ab, ok := step.Unwrap()
 			if !ok {
-				return ab.Into[uint64]()
+				return ab.Into[struct{}]()
 			}
 			if !found {
-				return kvstage.Fault[uint64](fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount))
+				return kvstage.Fault[struct{}](fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount))
 			}
 			if _, ab, ok := d.removeOldest(s, u).Unwrap(); !ok {
-				return ab.Into[uint64]()
+				return ab.Into[struct{}]()
 			}
 			d.dropped = true
 		}
@@ -802,18 +802,18 @@ func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspac
 	wasLive := t.live()
 	ref, err := d.place(s, &ev, emittedAt, d.now)
 	if err != nil {
-		return kvstage.Fault[uint64](err)
+		return kvstage.Fault[struct{}](err)
 	}
 	visible := streamkey.StreamByVisibleAtValue{
 		StreamEventRef: ref, EmittedAt: emittedAt, EventID: ev.EventID,
 		OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 	}
 	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, d.now, visible).Unwrap(); !ok {
-		return ab.Into[uint64]()
+		return ab.Into[struct{}]()
 	}
 	d.leaveExpiry(lim, d.now)
 	d.added(s, t, wasLive, uint64(ref.Pos))
-	return kvstage.Ready(uint64(ev.Seq))
+	return kvstage.Ready(struct{}{})
 }
 
 // deliveryFits returns how many leading events of sizes fit under lim.

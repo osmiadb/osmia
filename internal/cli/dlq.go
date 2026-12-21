@@ -234,33 +234,33 @@ func parseTargetName(name string) (*syntax.ObjectName, error) {
 	return n, nil
 }
 
-// where returns the WHERE clause of the statements of the run on the events
-// of the DLQ, with the latest _dead_lettered_at as its parameter $cutoff
-// when cutoff is true, or "" for no condition.
-func (r *dlqRun) where(cutoff bool) string {
-	var cond syntax.Expr
+// where returns the WHERE clause of the summary statements of the run on
+// the events of the DLQ, or "" for no condition.
+func (r *dlqRun) where() string {
 	switch len(r.conds) {
 	case 0:
+		return ""
 	case 1:
-		cond = r.conds[0]
+		return " WHERE " + syntax.FormatExpr(r.conds[0])
 	default:
-		cond = &syntax.Chain{Op: syntax.OpAnd, Terms: r.conds}
+		return " WHERE " + syntax.FormatExpr(&syntax.Chain{Op: syntax.OpAnd, Terms: r.conds})
 	}
-	if !cutoff {
-		if cond == nil {
-			return ""
-		}
-		return " WHERE " + syntax.FormatExpr(cond)
+}
+
+// whereWithCutoff returns the WHERE clause of the execute statements of the
+// run on the events of the DLQ, with the latest _dead_lettered_at as $cutoff.
+func (r *dlqRun) whereWithCutoff() (string, error) {
+	cutoffExpr, perr := syntax.ParseExpression("_dead_lettered_at <= $cutoff")
+	if perr != nil {
+		return "", perr
 	}
-	const cutoffExpr = "_dead_lettered_at <= $cutoff"
-	if cond == nil {
-		return " WHERE " + cutoffExpr
+	if len(r.conds) == 0 {
+		return " WHERE " + syntax.FormatExpr(cutoffExpr), nil
 	}
-	formatted := syntax.FormatExpr(cond)
-	if ch, ok := cond.(*syntax.Chain); ok && (ch.Op == syntax.OpOr || ch.Op == syntax.OpAnd) {
-		formatted = "(" + formatted + ")"
-	}
-	return " WHERE " + cutoffExpr + " AND " + formatted
+	terms := make([]syntax.Expr, 0, len(r.conds)+1)
+	terms = append(terms, cutoffExpr)
+	terms = append(terms, r.conds...)
+	return " WHERE " + syntax.FormatExpr(&syntax.Chain{Op: syntax.OpAnd, Terms: terms}), nil
 }
 
 // summary reads the count of the matching events of each tenant and
@@ -461,7 +461,7 @@ func tenantIDOf(v *osmiav1.Value) (string, error) {
 // summarySQL returns the Query of the summary of one tenant.
 func (r *dlqRun) summarySQL() string {
 	return "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(" + syntax.FormatObjectName(r.targetName) + ")" +
-		r.where(false) + " GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
+		r.where() + " GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
 }
 
 // crossSummarySQL returns the CROSS TENANT Query of the summary of every
@@ -470,7 +470,7 @@ func (r *dlqRun) summarySQL() string {
 func (r *dlqRun) crossSummarySQL(column *syntax.Ident) string {
 	tenant := syntax.FormatIdent(column)
 	return "CROSS TENANT SELECT " + tenant + ", _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(" + syntax.FormatObjectName(r.targetName) + ")" +
-		r.where(false) + " GROUP BY " + tenant + ", _dead_letter_reason ORDER BY " + tenant + ", _dead_letter_reason"
+		r.where() + " GROUP BY " + tenant + ", _dead_letter_reason ORDER BY " + tenant + ", _dead_letter_reason"
 }
 
 // query runs req, and calls row with the values of each row. what names the
@@ -561,6 +561,10 @@ func (r *dlqRun) confirm(sys IO, plan dlqPlan) (bool, error) {
 // execute sends the chunks of each tenant of the plan, and returns the count
 // of the events that they took. When ctx ends, it sends no more chunks.
 func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
+	where, err := r.whereWithCutoff()
+	if err != nil {
+		return 0, err
+	}
 	var processed uint64
 	chunk := uint64(dlqChunk)
 	stopped := func(err error) error {
@@ -572,7 +576,7 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 			n := min(chunk, remaining)
 			resp, err := r.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 				Steps: []*osmiav1.SqlStep{{
-					Sql:    r.action.statement(syntax.FormatObjectName(r.targetName), r.where(true), n),
+					Sql:    r.action.statement(syntax.FormatObjectName(r.targetName), where, n),
 					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
 				Tenant:     tn.tenant,

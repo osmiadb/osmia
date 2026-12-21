@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The metrics of the deliveries read the Consumers and the Queues at each
@@ -34,7 +35,7 @@ func TestTheMetricsOfTheDeliveriesReadTheConsumersAndTheQueues(t *testing.T) {
 	}
 	deliveries := []Delivery{
 		{
-			ObjectType: ObjectConsumer, SchemaName: "public", ObjectName: "w", Workers: 2, PendingEvents: 3, HasOldestPending: true, OldestPendingAge: 4 * time.Second,
+			ObjectType: ObjectConsumer, SchemaName: "public", ObjectName: "w", Workers: 2, PendingEvents: 3, OldestPendingAge: opt.Some(4 * time.Second),
 			Inflight:            []ShardInflight{{ShardID: ids.ShardID("shard_0"), Delivering: 1, RetryWaiting: 2, Deferred: 3}, {ShardID: ids.ShardID("shard_1"), Delivering: 5}},
 			BlockedOrderingKeys: 1, DeadLetterEvents: 6, DeadLetterSizeBytes: 60, Delivered: 7, Acked: 8, Naked: 9, Deferred: 17, Termed: 10, Expired: 11,
 			DeadLetteredMaxDeliver: 12, DeadLetteredMaxDefer: 18, DeadLetteredTerm: 13, DroppedUnconsumed: 14, DeadLetterDropped: 15, Redriven: 16,

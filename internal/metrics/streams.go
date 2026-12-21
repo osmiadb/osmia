@@ -1,6 +1,10 @@
 package metrics
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/opt"
+)
 
 // The values of the label object_type of the metrics of the Streams, the
 // Queues, the Consumers, and the Schedules.
@@ -21,9 +25,8 @@ type Buffer struct {
 	// Events is the number of the events that the Stream or the Queue
 	// keeps, and SizeBytes their size.
 	Events, SizeBytes uint64
-	// MaxSizeBytes is the setting max_size, when HasMaxSize is true.
-	HasMaxSize   bool
-	MaxSizeBytes uint64
+	// MaxSizeBytes is the setting max_size, when set.
+	MaxSizeBytes opt.Val[uint64]
 	// EmittedEvents is the number of the events that entries emitted since
 	// the node began to lead. An event that an INSERT INTO dead_letters()
 	// puts in a DLQ is not emitted.
@@ -62,7 +65,10 @@ func (r *Registry) registerBuffers() error {
 	}{
 		{"osmia_buffer_events", r.reg.RegisterOsmiaBufferEventsFunc, func(b Buffer) (float64, bool) { return float64(b.Events), true }},
 		{"osmia_buffer_size_bytes", r.reg.RegisterOsmiaBufferSizeBytesFunc, func(b Buffer) (float64, bool) { return float64(b.SizeBytes), true }},
-		{"osmia_buffer_max_size_bytes", r.reg.RegisterOsmiaBufferMaxSizeBytesFunc, func(b Buffer) (float64, bool) { return float64(b.MaxSizeBytes), b.HasMaxSize }},
+		{"osmia_buffer_max_size_bytes", r.reg.RegisterOsmiaBufferMaxSizeBytesFunc, func(b Buffer) (float64, bool) {
+			n, ok := b.MaxSizeBytes.Get()
+			return float64(n), ok
+		}},
 		{"osmia_emitted_events_total", r.reg.RegisterOsmiaEmittedEventsTotalFunc, func(b Buffer) (float64, bool) { return float64(b.EmittedEvents), true }},
 	}
 	for _, g := range gauges {

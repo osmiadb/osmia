@@ -231,14 +231,10 @@ func readStreamTimes(v *statemachine.View, id ids.ObjectID) (streamTimes, error)
 	return st, nil
 }
 
-// nextExpiry returns the time at which the next event of the stream d
-// expires, or becomes visible and can expire, as st shows them. ok is false
-// when no event can expire.
-func (st streamTimes) nextExpiry(d eventObject) (at ids.EpochMicros, ok bool) {
-	maxAge, hasMaxAge := d.maxAge.Get()
-	if !hasMaxAge {
-		return 0, false
-	}
+// nextExpiry returns the time at which the next event expires, or becomes
+// visible and can expire, for maxAge as st shows it. ok is false when no
+// event can expire.
+func (st streamTimes) nextExpiry(maxAge ids.DurationMicros) (at ids.EpochMicros, ok bool) {
 	first, ok := st.oldest.Get()
 	if next, hasNext := st.next.Get(); hasNext && (!ok || next < first) {
 		first, ok = next, true
@@ -399,15 +395,15 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 		if err != nil {
 			return false, err
 		}
-		if w := (passWork{promoteWork, id}); st.next.IsSome() && !p.finished(w) && !promotionHeld() {
-			if nextAt, _ := st.next.Get(); nextAt <= now {
-				return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
-			}
+		w := passWork{promoteWork, id}
+		if nextAt, ok := st.next.Get(); ok && nextAt <= now && !p.finished(w) && !promotionHeld() {
+			return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
 		}
-		if at, ok := st.nextExpiry(d); ok && at <= now {
-			if w := (passWork{expireWork, id}); !p.finished(w) {
-				maxAge, _ := d.maxAge.Get()
-				return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w)
+		if maxAge, ok := d.maxAge.Get(); ok {
+			if at, ok := st.nextExpiry(maxAge); ok && at <= now {
+				if w := (passWork{expireWork, id}); !p.finished(w) {
+					return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w)
+				}
 			}
 		}
 	}
@@ -663,8 +659,10 @@ func setNextTransition(sh *shardUnit, v *statemachine.View, defs []eventObject, 
 		if nextAt, hasNext := st.next.Get(); hasNext {
 			next = min(next, nextAt)
 		}
-		if at, ok := st.nextExpiry(d); ok {
-			next = min(next, at)
+		if maxAge, ok := d.maxAge.Get(); ok {
+			if at, ok := st.nextExpiry(maxAge); ok {
+				next = min(next, at)
+			}
 		}
 	}
 	if next <= now {

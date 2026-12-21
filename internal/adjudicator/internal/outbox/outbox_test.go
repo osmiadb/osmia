@@ -97,9 +97,9 @@ func (f *fakeTarget) CheckCapacity(_ logentry.StreamID, _ bool, _ keyspace.Tenan
 	return kvstage.Ready(TargetRoom{Fit: fit})
 }
 
-func (f *fakeTarget) AppendDelivered(_ logentry.StreamID, _ bool, _ keyspace.Tenant, item DeliveredEvent) kvstage.Step[uint64] {
+func (f *fakeTarget) AppendDelivered(_ logentry.StreamID, _ bool, _ keyspace.Tenant, item DeliveredEvent) kvstage.Step[struct{}] {
 	f.appended = append(f.appended, item.Event)
-	return kvstage.Ready(uint64(len(f.appended)))
+	return kvstage.Ready(struct{}{})
 }
 
 func TestConfigLimitsAndHeldDelivery(t *testing.T) {

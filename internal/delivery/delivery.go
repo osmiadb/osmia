@@ -558,49 +558,6 @@ func (w *Worker) refreshMaxDeliver(maxDeliver uint64) (closed bool, closeErr err
 	return w.closed, w.closeErr
 }
 
-// Delivered is a delivery of an event to a worker.
-type Delivered struct {
-	Receipt   string
-	EventID   [16]byte
-	Seq       ids.StreamSeq
-	EmittedAt time.Time
-	// HasTenant is true for an event of a tenant: of the tenant type
-	// TenantTypeID, whose name with its namespace is TenantType, and the
-	// tenant ID Tenant. TenantType is empty when the catalog no longer has
-	// the tenant type.
-	HasTenant    bool
-	TenantTypeID ids.TenantTypeID
-	TenantType   string
-	Tenant       string
-	// DeliverCount counts the deliveries of the event without the
-	// deliveries after a DEFER, DeferCount its DEFERs, and RedriveCount the
-	// times that the event came back from the DLQ.
-	DeliverCount uint64
-	DeferCount   uint64
-	RedriveCount uint64
-	Headers      []logentry.StreamHeader
-	// Columns are the columns of the events of the Stream or the Queue at
-	// the catalog version of the delivery, in the order of their
-	// definition, and Values the values of the event in them. A column that
-	// ALTER added after the event was written has the value that ADD
-	// COLUMN gave to the events before it.
-	Columns []catalog.Column
-	Values  []types.Value
-	// CausedBy are the event IDs of the deliveries that the transaction of
-	// the event settled.
-	CausedBy [][16]byte
-	// OrderingKey is the ordering key of the event, or empty when it has
-	// none.
-	OrderingKey string
-	AckWait     time.Duration
-	MaxDeliver  uint64
-	// HasTick is true for a tick of a Schedule, with its scheduled time
-	// ScheduledAt and what added it, Trigger.
-	HasTick     bool
-	ScheduledAt time.Time
-	Trigger     logentry.TickTrigger
-}
-
 // Subscribe attaches a worker to the Consumer, the Queue, or the Schedule
 // name: a name with its namespace, or a name in the namespace public. With a
 // tenant, the worker takes only the events of the tenant, from the shard of
@@ -1051,15 +1008,22 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 		if err := access.DecodeEventColumnsInto(cols, nil, ev.Payload.Bytes(), values); err != nil {
 			return false, errors.Join(fmt.Errorf("the event %d of the stream %d: %w", d.Seq, d.Stream, err), v.Close())
 		}
-		tenantID, hasTenant := d.Tenant.ID()
+		tenant := opt.None[DeliveredTenant]()
+		if tenantID, hasTenant := d.Tenant.ID(); hasTenant {
+			tenant = opt.Some(DeliveredTenant{TypeID: d.Tenant.TypeID(), TypeName: typeName, ID: tenantID})
+		}
+		tick := opt.None[DeliveredTick]()
+		if ev.HasTick {
+			tick = opt.Some(DeliveredTick{ScheduledAt: time.UnixMicro(ev.ScheduledAt).UTC(), Trigger: ev.Trigger})
+		}
 		orderingKey, _ := d.OrderingKey.Get()
 		out = append(out, Delivered{
 			Receipt: d.Receipt, EventID: d.EventID, Seq: ids.StreamSeq(d.Seq), EmittedAt: d.EmittedAt.Time(),
-			HasTenant: hasTenant, TenantTypeID: d.Tenant.TypeID(), TenantType: typeName, Tenant: tenantID,
+			Tenant:       tenant,
 			DeliverCount: d.DeliverCount, DeferCount: d.DeferCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Columns: cols, Values: values, CausedBy: ev.CausedBy,
 			OrderingKey: orderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond, MaxDeliver: d.MaxDeliver,
-			HasTick: ev.HasTick, ScheduledAt: time.UnixMicro(ev.ScheduledAt).UTC(), Trigger: ev.Trigger,
+			Tick: tick,
 		})
 	}
 	if err := v.Close(); err != nil {

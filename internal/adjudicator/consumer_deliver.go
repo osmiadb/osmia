@@ -764,9 +764,9 @@ func (r *consumerDecider) deliverWalking(c *runConsumer, limit int) kvstage.Step
 	if isMid {
 		roundStart = tenantStartCursor(c.id, midPart)
 	}
-	idle, idleWrapped := s.idle, s.idleWrapped
-	if len(idle) == 0 {
-		idle, idleWrapped = from, false
+	idle, idleWrapped := from, false
+	if orig, ok := s.idle.Get(); ok {
+		idle, idleWrapped = orig.key, orig.wrapped
 	}
 	shardCap := r.cons.maxShardInflight
 	pos, wrapped, busy, round := from, false, false, false
@@ -888,9 +888,7 @@ func (r *consumerDecider) deliverWalking(c *runConsumer, limit int) kvstage.Step
 		r.setMore(false)
 	default:
 		r.setMore(true)
-		if len(idle) > 0 {
-			plan.idle = opt.Some(idleOrigin{key: idle, wrapped: idleWrapped})
-		}
+		plan.idle = opt.Some(idleOrigin{key: idle, wrapped: idleWrapped})
 	}
 	c.plan = plan
 	return kvstage.Ready(struct{}{})

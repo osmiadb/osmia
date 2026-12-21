@@ -129,7 +129,7 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	case syntax.AlterSetDataType:
 		err = b.setDataType(act, a)
 	case syntax.AlterDropExpression:
-		err = b.dropExpression(act, a)
+		err = dropExpression(act, a)
 	case syntax.AlterAddField:
 		err = b.addField(act, a)
 	case syntax.AlterRenameField:
@@ -171,7 +171,7 @@ func ColumnDefault(t *catalog.Table, col catalog.Column, now time.Time, ids IDs)
 		return types.Null(), nil
 	}
 	b := newBinder(bindConfig{}, nil, 0)
-	x, err := dmlBinder(b).keptExpr(writeRow{def: tableDef{t}}, col, col.Default, ddlBinder(b).columnDefault)
+	x, err := keptExpr(writeRow{def: tableDef{t}}, col, col.Default, ddlBinder(b).columnDefault)
 	if err != nil {
 		return types.Value{}, err
 	}

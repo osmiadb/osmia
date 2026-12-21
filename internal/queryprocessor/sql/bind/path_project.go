@@ -14,6 +14,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// projectLink compiles a multi-field projection h.(...) starting from a
+// linkHandle h. When h is nullable, an unset/NULL link short-circuits the whole
+// Struct to NULL without reading the target table. When h is ENFORCED and all
+// projected items touch only target primary key columns, no target table read
+// or Path is added. A default LINK always reads the target row, and its
+// missing row makes the whole Struct NULL.
 func (b pathBinder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (*Expr, error) {
 	compiled, err := b.compileLinkProject(h, items, at, depth, sc)
 	if err != nil {
@@ -63,6 +69,8 @@ func (b pathBinder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, 
 	return x, nil
 }
 
+// compiledLinkProject holds the compiled result of projecting a linkHandle
+// given its already-evaluated non-NULL key values.
 type compiledLinkProject struct {
 	typ        types.Type
 	eval       func(keyVals, row []types.Value, env *Env) (types.Value, error)
@@ -71,8 +79,13 @@ type compiledLinkProject struct {
 	prefetches []relPrefetch
 }
 
+// linkItemEval evaluates one field of a link projection given the link's
+// non-NULL keyVals and (if the projection reads the target table) its
+// targetRow.
 type linkItemEval func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error)
 
+// compileLinkProject compiles items against linkHandle h. The returned eval
+// function expects keyVals to be non-NULL values matching h.keys.
 func (b pathBinder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (compiledLinkProject, error) {
 	if len(items) > types.MaxFields {
 		return compiledLinkProject{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("a Struct has %d fields, more than the limit of %d", len(items), types.MaxFields))
@@ -239,6 +252,8 @@ type itemPrefetch struct {
 	keyFn func(keyVals, targetRow, row []types.Value, env *Env) ([]types.Value, string, bool, error)
 }
 
+// compileLinkProjectItem compiles one item inside h.(...), starting from the
+// target row of h, which exists when the item is evaluated.
 func (b pathBinder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, depth int, sc *scope) (
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
@@ -257,7 +272,7 @@ func (b pathBinder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectIt
 				return targetRow[pos], nil
 			}
 		}
-		typ, fn, err = b.finishStructItem(colType, baseEval, item.Parts[1:], item.Items, item.Parts[len(item.Parts)-1].At)
+		typ, fn, err = finishStructItem(colType, baseEval, item.Parts[1:], item.Items, item.Parts[len(item.Parts)-1].At)
 		return typ, fn, needsRow, readAt, false, nil, nil, err
 	}
 	nextLnk, ok := h.targetDef.LinkByName(first.Name)
@@ -267,6 +282,13 @@ func (b pathBinder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectIt
 	return b.compileNestedLinkProjectItem(h, &nextLnk, item, depth, sc)
 }
 
+// compileNestedLinkProjectItem resolves a relative item inside h.(...) whose
+// first part names a LINK on h.targetDef. It takes each further step that
+// reads no row, a step to an ENFORCED link whose columns are all in the
+// primary key of the previous target, in one loop that maps the keys, and
+// recurses only at a step that reads a row. It checks the limit of nesting
+// before it recurses, so its recursion and its evaluation stay within the
+// limit however long the item is.
 func (b pathBinder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Link, item *syntax.ProjectItem, depth int, sc *scope) (
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
@@ -488,6 +510,10 @@ func (b pathBinder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog
 	}, needsRow, readAt, childQueries, childTenant, outPfs, nil
 }
 
+// projectStep checks and records a step of an item inside h.(...) to the LINK
+// lnk of h.targetDef at the offset at, and returns its handle, whose keys
+// come from the item: it has hops row-reading steps before its target, and
+// can be NULL when nullable or when lnk is not ENFORCED.
 func (b pathBinder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nullable bool) (*linkHandle, error) {
 	if err := b.s.ec.rule.path(at); err != nil {
 		return nil, err
@@ -522,7 +548,9 @@ func (b pathBinder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, 
 	}, nil
 }
 
-func (b pathBinder) finishStructItem(baseType types.Type, baseEval linkItemEval, rest []*syntax.Ident, nested []*syntax.ProjectItem, nestedAt int) (types.Type, linkItemEval, error) {
+// finishStructItem applies remaining .field parts and an optional nested .(...)
+// projection to a value produced by baseEval of type baseType.
+func finishStructItem(baseType types.Type, baseEval linkItemEval, rest []*syntax.Ident, nested []*syntax.ProjectItem, nestedAt int) (types.Type, linkItemEval, error) {
 	typ := baseType
 	var getters []func(types.Value) types.Value
 	for _, name := range rest {
@@ -559,6 +587,9 @@ func (b pathBinder) finishStructItem(baseType types.Type, baseEval linkItemEval,
 	}, nil
 }
 
+// compileStructProject compiles items against a Struct or Nullable(Struct)
+// type t. If t is Nullable(Struct(...)), a NULL input short-circuits to NULL
+// and the result type is Nullable(Struct(...)).
 func compileStructProject(t types.Type, items []*syntax.ProjectItem, at int) (types.Type, func(types.Value, *Env) (types.Value, error), error) {
 	if t.Kind() != types.Struct {
 		return types.Type{}, nil, typerule.Mismatch(at, dberr.Sprintf("the projection .(...) takes a LINK path or a Struct, and its operand has the type %s", dberr.IdentOf(t)))
@@ -624,6 +655,8 @@ func compileStructProject(t types.Type, items []*syntax.ProjectItem, at int) (ty
 	}, nil
 }
 
+// compileStructProjectItem compiles one item inside a non-NULL Struct
+// projection.
 func compileStructProjectItem(base types.Type, item *syntax.ProjectItem) (types.Type, func(types.Value, *Env) (types.Value, error), error) {
 	typ := base
 	getters := make([]func(types.Value) types.Value, len(item.Parts))

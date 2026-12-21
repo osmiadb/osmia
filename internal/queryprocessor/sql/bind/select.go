@@ -18,7 +18,15 @@ type selectItemsResult struct {
 	deferred []deferredParam
 }
 
-func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope, deferParams bool) (selectItemsResult, error) {
+// selectItems checks the items of a SELECT in the scope sc. It returns the
+// columns of the result, the expression of each column, the items with AS by
+// the name that AS gives, and any bare '?' items deferred for UNION or
+// parameter resolution. '*' is every column of every relation of FROM, and
+// <name>.* every column of the relation that the name refers to. An item that
+// is a column alone, without AS, has the name of the column, and another item
+// without AS has no name. A name that AS gives follows types.CheckOutputName,
+// which keeps the case of a name in quotes.
+func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope) (selectItemsResult, error) {
 	res := selectItemsResult{aliases: map[string]*Expr{}}
 	for _, item := range list {
 		if item.Star {
@@ -46,7 +54,7 @@ func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope, deferPara
 			}
 			continue
 		}
-		x, target, deferred, err := b.selectItem(item.Expr, sc, len(res.cols), deferParams)
+		x, target, deferred, err := b.selectItem(item.Expr, sc, len(res.cols))
 		if err != nil {
 			return selectItemsResult{}, err
 		}
@@ -55,6 +63,7 @@ func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope, deferPara
 		} else {
 			switch {
 			case target:
+				// The column gives the type, and the statement checks it.
 			case typerule.IsNull(x.typ):
 				return selectItemsResult{}, typerule.Mismatch(item.Expr.Pos(), dberr.Sprintf("the item of the SELECT is NULL alone, which has no type; write CAST(NULL AS <type>)"))
 			case !x.typ.Complete():
@@ -78,7 +87,11 @@ func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope, deferPara
 	return res, nil
 }
 
-func (b queryBinder) selectItem(e syntax.Expr, sc *scope, col int, deferParams bool) (x *Expr, target bool, deferred *syntax.Param, err error) {
+// selectItem checks the expression e of the item of a SELECT that gives the
+// column at the index col of the result, in the scope sc. An item that is
+// written to a column of a table takes the type of that column, as a value of
+// VALUES does: target is then true.
+func (b queryBinder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target bool, deferred *syntax.Param, err error) {
 	eb := exprBinder(b)
 	if sc.level != nil && col < len(sc.level.targets) {
 		x, err = eb.compileAs(e, sc, typerule.Expect{T: sc.level.targets[col]})
@@ -92,7 +105,10 @@ func (b queryBinder) selectItem(e syntax.Expr, sc *scope, col int, deferParams b
 			x, err = eb.compileParam(p, typerule.Expect{T: b.s.ec.inTarget.t, Compare: true})
 			return x, false, nil, err
 		}
-		if deferParams && sc.level != nil {
+		if !b.s.ec.returning && sc.level != nil {
+			// Defer resolution until the binder sees every SELECT part of the
+			// query and its LIMIT; a parameter that neither gives a type fails
+			// then with TYPE_MISMATCH.
 			return &Expr{form: OtherForm{}}, false, p, nil
 		}
 	}
@@ -100,6 +116,7 @@ func (b queryBinder) selectItem(e syntax.Expr, sc *scope, col int, deferParams b
 	return x, false, nil, err
 }
 
+// objectParts returns the names of n, with the namespace first.
 func objectParts(n *syntax.ObjectName) []*syntax.Ident {
 	if n.Schema != nil {
 		return []*syntax.Ident{n.Schema, n.Name}
@@ -107,9 +124,15 @@ func objectParts(n *syntax.ObjectName) []*syntax.Ident {
 	return []*syntax.Ident{n.Name}
 }
 
-// MaxOrderItems is the most items that one ORDER BY has, as the user writes it.
+// MaxOrderItems is the most items that one ORDER BY has, as the user writes
+// it: the primary key that completes the order of a page or of a write does
+// not count.
 const MaxOrderItems = 64
 
+// orderBy checks the items of ORDER BY of a query whose SELECT part is sel.
+// An item that is a name alone, and the name of an item of the SELECT with
+// AS, sorts by that item. Another item is an expression in the scope of sel.
+// An ORDER BY with more than MaxOrderItems items is INVALID_VALUE.
 func (b queryBinder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, error) {
 	if len(order) > MaxOrderItems {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY has %d items, more than the limit of %d", len(order), MaxOrderItems))
@@ -132,6 +155,8 @@ func (b queryBinder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortK
 		if !typerule.IsNull(x.typ) && !x.typ.Kind().Ordered() {
 			return nil, typerule.Mismatch(o.Expr.Pos(), dberr.Sprintf("ORDER BY takes values of a type with an order, and the expression has the type %s", dberr.IdentOf(x.typ)))
 		}
+		// NULL is after every value in an ascending order, and before every
+		// value in a descending one, unless NULLS says where it is.
 		nullsFirst := o.Desc
 		switch o.Nulls {
 		case syntax.NullsFirst:
@@ -144,6 +169,9 @@ func (b queryBinder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortK
 	return keys, nil
 }
 
+// count checks the expression e of LIMIT. It reads no column, and its type
+// is INT64. It returns nil when e is nil. The statement checks its value when
+// it runs.
 func (b queryBinder) count(e syntax.Expr) (*Expr, error) {
 	if e == nil {
 		return nil, nil

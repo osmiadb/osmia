@@ -71,7 +71,7 @@
 //   - literal.go: the literals, their types, and CAST.
 //   - scope.go: the names of the columns.
 //   - arith.go: the unary '-', the arithmetic operators, and the numeric
-//     functions. arithExpect gives what a literal operand expects.
+//     functions. typerule.ArithExpect gives what a literal operand expects.
 //   - cond.go: BETWEEN, IN, LIKE, CASE, ||, and the conditional functions.
 //   - fold.go and postfix.go: the chains of operators of one level, and the
 //     rules of the postfix operators, which are in composite.go ([i]) and
@@ -103,7 +103,8 @@
 //   - Bind-only gating maps (subqueryGates, pathGates, pathByKey, and
 //     optionalAt) live on passGates for the duration of one Bind call, and
 //     top-level WHERE semi-join candidate closures live on a local semiScope
-//     inside where. Neither is stored on stmtOutput or cleared manually.
+//     inside where (passed only to bindWhereTerm). Neither is stored on
+//     stmtOutput or cleared manually.
 //   - EvalExpr is a one-pointer runtime evaluation wrapper around *Expr with no
 //     exported fields and no method exposing the bound AST. Optional runtime
 //     expressions use opt.Val[EvalExpr].
@@ -466,17 +467,16 @@ func (*Nothing) bound()       {}
 
 // bindState holds the immutable configuration, statement-wide outputs, local
 // bind-pass gating maps, and lexical expression context shared across the
-// phase-segregated binder receivers.
+// phase-segregated binder receivers. It is a small value: a method that
+// changes the context of the expressions that it checks changes its own copy,
+// and passes the copy on to the methods that it calls. So the context of an
+// expression reaches the expressions inside it, and goes back to its value
+// when the method returns, without a save and a restore.
 type bindState struct {
 	cfg  bindConfig
 	out  *stmtOutput
 	pass *passGates
 	ec   exprCtx
-}
-
-func (s bindState) withoutSemis() bindState {
-	s.ec.semis = nil
-	return s
 }
 
 // Phase-segregated binder receivers share bindState layout without embedding
@@ -505,8 +505,9 @@ type bindConfig struct {
 	readOnly bool
 }
 
-// stmtOutput holds only outputs that belong to the bound statement. It grows
-// monotonically while binding proceeds and holds no bind-only scratch maps.
+// stmtOutput holds only outputs that belong to the bound statement. It only
+// grows while the binder binds the statement: each part of the text, which
+// the binder checks once, adds to it once. It holds no bind-only scratch maps.
 type stmtOutput struct {
 	// paramIDs holds the ParamID of each '$<name>' of the statement by its
 	// name: the index of the name in the order of the first occurrences of
@@ -519,30 +520,37 @@ type stmtOutput struct {
 	crossTargets int
 	// subqueries holds the subqueries of the statement so far, paths its
 	// paths, usedTypes the nominal types referenced directly (CAST, unnest),
-	// and usedLinks the table-level LINKs traversed by the statement.
+	// and usedLinks the table-level LINKs traversed by the statement. A
+	// subquery or a path that no place of the statement runs, as one of a
+	// query of WITH that no item of FROM names, leaves them when the
+	// statement ends.
 	subqueries []*BoundSubquery
 	paths      []*Path
 	usedTypes  []UsedType
 	usedLinks  []UsedLink
 	// params holds the spec of each occurrence of a parameter, by its
 	// index, itemOf the OPTIONAL item of the occurrence (or None outside every
-	// item), and met whether binding met the occurrence. occurrences holds
-	// the indexes of the occurrences of each name met so far, once each, by
-	// its ParamID.
+	// item), and met whether the binder met the occurrence. occurrences holds
+	// the indexes of the occurrences of each name that the binder met, once
+	// each, by its ParamID. The binder can check an occurrence again, as the
+	// key of a GROUP BY: the occurrence then takes the spec and the item of
+	// the last check.
 	params      []ParamSpec
 	itemOf      []opt.Val[OptionalID]
 	met         []bool
 	occurrences [][]int
 	// optionals holds the offset of each OPTIONAL item of the statement, in
-	// the order met.
+	// the order in which the binder meets them.
 	optionals []int
 	// nextSemi counts SemiJoinIDs assigned within this statement.
 	nextSemi SemiJoinID
 }
 
 // passGates holds bind-only reachability gating maps, path deduplication
-// indexes, and OPTIONAL-item offset lookup for a single statement bind. It is
-// discarded when the bind call returns.
+// indexes, and OPTIONAL-item offset lookup for a single statement bind.
+// optionalAt holds the 0-based OptionalID of each item by its offset: an item
+// that the binder checks again stays one item. It is discarded when the bind
+// call returns.
 type passGates struct {
 	subqueryGates map[*BoundSubquery][]gate
 	pathGates     map[*Path][]gate
@@ -550,16 +558,18 @@ type passGates struct {
 	optionalAt    map[int]OptionalID
 }
 
-// exprCtx is the lexically scoped context of the expression currently being
-// bound. Methods that enter a nested context modify their own copy and pass it
-// downward without saving or restoring state.
+// exprCtx is the context of the part of the statement that the binder checks.
+// A method that checks a part inside another sets it on its copy of the
+// binder, without saving or restoring state.
 //
 //exhaustruct:enforce
 type exprCtx struct {
-	// cross is true while binding a CROSS TENANT query, and excludingFenced
-	// while binding a CROSS TENANT EXCLUDING FENCED query.
+	// cross is true while the binder checks a CROSS TENANT query, and
+	// excludingFenced while it checks a CROSS TENANT EXCLUDING FENCED query.
 	cross           bool
 	excludingFenced bool
+	// returning is true while binding a RETURNING list, which has no UNION.
+	returning bool
 	// insertLevel and insertSelects record the top-level query of an INSERT
 	// ... SELECT or of an EMIT, so that a standalone FROM unnest(...) with
 	// omitted column types can reverse-infer column types from the target
@@ -569,27 +579,24 @@ type exprCtx struct {
 	// inTarget is the static type of X of X IN (<query>) for the level of
 	// the query, when X was compiled before the query.
 	inTarget inTarget
-	// job is true while binding the statement of START JOB.
+	// job is true while the binder checks the statement of START JOB.
 	job bool
-	// deferRowLiteral is true while binding the expressions of an input row
-	// of a statement with ON ROW ERROR SKIP: a literal value failure fails
-	// the row rather than the statement.
+	// deferRowLiteral is true while the binder checks the expressions of an
+	// input row of a statement with ON ROW ERROR SKIP: the failure of the
+	// value of a literal there fails the row, and not the statement.
 	deferRowLiteral bool
-	// optional is the 0-based OptionalID of the OPTIONAL item being bound, or
-	// None outside every item.
+	// optional is the 0-based OptionalID of the OPTIONAL item that the binder
+	// checks, or None outside every item.
 	optional opt.Val[OptionalID]
-	// in is the subquery whose query is being bound, or nil outside every
+	// in is the subquery whose query the binder checks, or nil outside every
 	// subquery.
 	in *BoundSubquery
-	// valueRow is the row of a multi-row VALUES, counted from 1, while
-	// binding it, and 0 otherwise.
+	// valueRow is the row of a multi-row VALUES, counted from 1, while the
+	// binder checks it, and 0 otherwise.
 	valueRow int
-	// rule is the rule of the expression kept by a table definition while
-	// binding one, and nil otherwise.
+	// rule is the rule of the expression that the definition of a table
+	// keeps, while the binder checks one, and nil otherwise.
 	rule *exprRule
-	// semis collects pure semi-join candidate closures for the top-level AND
-	// terms of the active WHERE clause, and is nil everywhere else.
-	semis *semiScope
 }
 
 // inTarget is the static type t of X of X IN (<query>) for the query level
@@ -618,6 +625,20 @@ func newBinder(cfg bindConfig, paramNames []string, params int) stmtBinder {
 			occurrences: make([][]int, len(paramNames)),
 		},
 		pass: &passGates{},
+		ec: exprCtx{
+			cross:           false,
+			excludingFenced: false,
+			returning:       false,
+			insertLevel:     nil,
+			insertSelects:   nil,
+			inTarget:        inTarget{},
+			job:             false,
+			deferRowLiteral: false,
+			optional:        opt.None[OptionalID](),
+			in:              nil,
+			valueRow:        0,
+			rule:            nil,
+		},
 	}}
 }
 

@@ -15,9 +15,23 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// testCalls holds functions added by package tests, by name.
+// The functions of SQL are the functions of the list of the functions. Every
+// call is checked in one way: callForm chooses its form, and bindCall the
+// first signature of the form whose types the arguments have, with the type
+// of the result. argTypeOf implements each type of a parameter, and
+// typerule.ResultType each type of a result. The kernel of the signature
+// builds the call, so a signature without a kernel does not compile. COALESCE
+// and NULLIF are conditional expressions, and no functions of the list.
+
+// testCalls holds the functions that the tests of the package add, by name.
 var testCalls = map[string]func(b exprBinder, e *syntax.Call, sc *scope) (*Expr, error){}
 
+// compileCall checks the call e of a function in the scope sc. A name that no
+// function has fails with SQL_SYNTAX, as a name that the grammar does not
+// have. A table function gives rows, which FROM reads: this server does not
+// run a call of it in an expression, which fails with UNIMPLEMENTED. The call
+// of a volatile function is Volatile. FILTER follows only a call of an
+// aggregate function: after another call, it fails with INVALID_REQUEST.
 func (b callBinder) compileCall(e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error) {
 	name := typerule.LowerASCII(e.Name.Name)
 	if compile, ok := testCalls[name]; ok {
@@ -82,18 +96,26 @@ func (b callBinder) compileCall(e *syntax.Call, sc *scope, want typerule.Expect)
 	return x, nil
 }
 
+// volatileCall records that the place that the binder checks calls a volatile
+// function: the subquery that holds the place is Volatile.
 func (b callBinder) volatileCall() {
 	if b.s.ec.in != nil {
 		b.s.ec.in.Meta.Volatile = true
 	}
 }
 
+// scalarKernel is the kernel of a signature of a scalar function: it returns
+// the expression of the call c. The files of the areas have the methods of
+// scalars.
 type scalarKernel func(c *call) (*Expr, error)
 
 type scalars struct{}
 
 var scalarKernels = functions.ScalarKernels[scalarKernel](scalars{})
 
+// NonNull is the kernel of non_null(x): it unwraps Nullable(T) to
+// non-Nullable T, failing with NOT_NULL_VIOLATION (without table or column
+// metadata) if x evaluates to NULL.
 func (scalars) NonNull(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		if typerule.IsNull(c.args[0].typ) {
@@ -109,6 +131,11 @@ func (scalars) NonNull(functions.Signature) scalarKernel {
 	}
 }
 
+// callForm returns the form of the function f with the * and the DISTINCT of
+// the call e that takes the number of its arguments: the first of them, in
+// the order of the list. The forms of a function with the same * take
+// different numbers of arguments, such as date_trunc of a TIMESTAMP and of a
+// DATE. It fails with SQL_SYNTAX at the call.
 func callForm(f functions.Function, e *syntax.Call) (functions.Form, error) {
 	n, shaped := len(e.Args), false
 	var takes []dberr.Msg
@@ -129,10 +156,14 @@ func callForm(f functions.Function, e *syntax.Call) (functions.Form, error) {
 	return functions.Form{}, countError(dberr.Sprintf("%s", dberr.IdentOf(f)), n, typerule.OrMsgList(takes), e.Pos())
 }
 
+// filterError returns the INVALID_REQUEST error of the call e of the function
+// name, which is no aggregate function, with FILTER.
 func filterError(name dberr.Msg, e *syntax.Call) error {
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the call of the function %s at the offset %d has FILTER, which follows only a call of an aggregate function", name, e.Pos()))
 }
 
+// shapeError returns the SQL_SYNTAX error of the call e of the function name,
+// which has no form with the * or the DISTINCT of e.
 func shapeError(name dberr.Msg, e *syntax.Call) error {
 	what := dberr.Sprintf("DISTINCT")
 	if e.Star {
@@ -141,10 +172,17 @@ func shapeError(name dberr.Msg, e *syntax.Call) error {
 	return typerule.At(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the function %s takes no %s", name, what)), e.Pos())
 }
 
+// countError returns the SQL_SYNTAX error of a call, at the offset pos, of
+// the function name with n arguments, where the function takes takes.
 func countError(name dberr.Msg, n int, takes dberr.Msg, pos int) error {
 	return typerule.At(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the call of the function %s has %d arguments, and the function takes %s", name, n, takes)), pos)
 }
 
+// call is a call of a function after its check, at the offset at. written
+// holds the arguments as the statement writes them, and args as expressions:
+// nil for a name. typ is the type of the result that the signature gives.
+// nominal is true when an argument of a base type takes a nominal type over
+// it (typerule.NominalArgs).
 type call struct {
 	fn      functions.Function
 	name    string
@@ -157,6 +195,9 @@ type call struct {
 	typ     types.Type
 }
 
+// bindCall checks each argument of the call e, of the form form, in the scope
+// sc, against the signatures that the arguments before it left. Then the
+// first signature left gives the type of the result.
 func (b callBinder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call, error) {
 	c := &call{
 		fn:      form.Function(),
@@ -178,6 +219,7 @@ func (b callBinder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*c
 		}
 		switch {
 		case i == 1 && t.lead != nil:
+			// compilePair read it with the first argument.
 		case i == 0 && len(e.Args) > 1 && c.param(sigs, 1).lead != nil:
 			err = b.compilePair(c, t, c.param(sigs, 1), sc)
 		default:
@@ -216,6 +258,10 @@ func (b callBinder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*c
 	return c, err
 }
 
+// retype reads again the argument i of c, a numeric literal, when no
+// signature of sigs takes the type of its form: with the type of the first
+// signature that takes it, as round(2, 0) reads 2 as a DECIMAL. It returns
+// the signatures that take the argument, or err when none does.
 func (b callBinder) retype(c *call, sigs []functions.Signature, i int, sc *scope, err error) ([]functions.Signature, error) {
 	for _, s := range sigs {
 		t := c.argType(s.Args()[c.arity.Param(i)])
@@ -229,6 +275,8 @@ func (b callBinder) retype(c *call, sigs []functions.Signature, i int, sc *scope
 	return nil, err
 }
 
+// param returns the type of the parameter of the argument i when sigs is one
+// signature, and otherwise the type of any expression.
 func (c *call) param(sigs []functions.Signature, i int) argType {
 	if len(sigs) > 1 {
 		return argType{}
@@ -236,10 +284,13 @@ func (c *call) param(sigs []functions.Signature, i int) argType {
 	return c.argType(sigs[0].Args()[c.arity.Param(i)])
 }
 
+// compilePair reads the first two arguments of c, of the types t0 and t1,
+// where the type of the second comes from the first, as the operands of a
+// comparison: the one of the lower rank first.
 func (b callBinder) compilePair(c *call, t0, t1 argType, sc *scope) error {
 	e0, e1 := c.written[0], c.written[1]
 	var err error
-	if typerule.Rank(e0) > typerule.Rank(e1) {
+	if typerule.RankOf(e0) > typerule.RankOf(e1) {
 		if c.args[1], err = t1.read(b, e1, sc, typerule.Expect{}); err == nil {
 			c.args[0], err = t0.read(b, e0, sc, t1.lead(c.args[1].typ))
 		}
@@ -249,13 +300,14 @@ func (b callBinder) compilePair(c *call, t0, t1 argType, sc *scope) error {
 		return err
 	}
 	var want typerule.Expect
-	if typerule.Rank(e0) < typerule.TakesAll || typerule.Rank(e1) == typerule.ParamOnly {
+	if typerule.RankOf(e0) < typerule.TakesAll || typerule.RankOf(e1) == typerule.ParamOnly {
 		want = t1.expects(c.args[0].typ)
 	}
 	c.args[1], err = t1.read(b, e1, sc, want)
 	return err
 }
 
+// first returns the type of the first argument of c, or NULL alone.
 func (c *call) first() types.Type {
 	if len(c.args) == 0 || c.args[0] == nil {
 		return types.Type{}
@@ -263,6 +315,9 @@ func (c *call) first() types.Type {
 	return c.args[0].typ
 }
 
+// check returns the signatures of sigs whose parameter takes the argument i
+// of c. NULL alone takes every parameter. It fails with TYPE_MISMATCH at the
+// argument when none takes it.
 func (c *call) check(sigs []functions.Signature, i int) ([]functions.Signature, error) {
 	x := c.args[i]
 	if x != nil && typerule.IsNull(x.typ) {
@@ -288,12 +343,21 @@ func (c *call) check(sigs []functions.Signature, i int) ([]functions.Signature, 
 	return nil, typerule.Mismatch(c.written[i].Pos(), msg)
 }
 
+// argValues holds the values of the arguments of a call, at most maxArgs:
+// each form whose parameters do not repeat has no more. An array passes them
+// by value, so that an evaluation allocates nothing.
 type argValues [maxArgs]types.Value
 
 const maxArgs = 3
 
+// valueFunc computes the value of a call from the values vs of its arguments.
+// A lenient argument can be NULL.
 type valueFunc func(vs argValues, env *Env) (types.Value, error)
 
+// expr returns the expression of the call c, whose arguments are expressions,
+// with the value that f computes. It evaluates the arguments in their order.
+// Its value is NULL, without f, when an argument that is not lenient is NULL,
+// and its type is then Nullable.
 func (c *call) expr(f valueFunc) (*Expr, error) {
 	if len(c.args) > maxArgs {
 		return nil, fmt.Errorf("bind: the call of %s has %d arguments, and expr evaluates %d at most", c.name, len(c.args), maxArgs)
@@ -303,6 +367,7 @@ func (c *call) expr(f valueFunc) (*Expr, error) {
 	for i, x := range args {
 		lenient[i] = c.argType(c.sig.Args()[c.arity.Param(i)]).lenient
 		if !lenient[i] && typerule.IsNullable(x.typ) && !typerule.IsNull(typ) {
+			// The results of the scalar functions can be Nullable.
 			typ, _ = types.NullableOf(typ.NonNull())
 		}
 	}
@@ -334,6 +399,8 @@ func (c *call) expr(f valueFunc) (*Expr, error) {
 	return x, nil
 }
 
+// formed returns the expression of the call c, as expr does, with HasForm of
+// kind over c's two arguments.
 func (c *call) formed(kind HasKind, f valueFunc) (*Expr, error) {
 	x, err := c.expr(f)
 	if err != nil {
@@ -343,6 +410,17 @@ func (c *call) formed(kind HasKind, f valueFunc) (*Expr, error) {
 	return x, nil
 }
 
+// argType is what the type of a parameter does to its argument. Each field
+// can be its zero value:
+//   - readWritten reads an argument that is no expression: an integer
+//     literal, or a name, which it reads as nil.
+//   - want returns what a literal argument expects, where the first argument
+//     has the type t. lead returns what a literal first argument expects,
+//     where the argument has the type t, when the type of the parameter comes
+//     from the first argument.
+//   - check reports whether the parameter takes the argument x, which is not
+//     NULL alone, and text says what it takes.
+//   - lenient is true when a NULL argument does not make the call NULL.
 type argType struct {
 	readWritten func(e syntax.Expr) (*Expr, error)
 	want, lead  func(t types.Type) typerule.Expect
@@ -351,6 +429,7 @@ type argType struct {
 	lenient     bool
 }
 
+// read reads the argument e in the scope sc, where a literal expects want.
 func (t argType) read(b callBinder, e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
 	if t.readWritten != nil {
 		return t.readWritten(e)
@@ -362,14 +441,22 @@ func (t argType) read(b callBinder, e syntax.Expr, sc *scope, want typerule.Expe
 	return exprBinder(b).compileAs(e, sc, want)
 }
 
+// argWant returns what the argument e expects where its parameter expects
+// want. A parameter where a function takes a base type B has the nominal type
+// M over B that its earlier places fix, so that the result of a function that
+// keeps the type of its argument has the type M.
 func (b callBinder) argWant(e syntax.Expr, want typerule.Expect) (typerule.Expect, error) {
 	p, ok := e.(*syntax.Param)
 	if !ok || !want.BaseArg {
 		return want, nil
 	}
-	known, ok, err := b.s.out.knownParam(p)
-	if err != nil || !ok {
+	knownSpec, err := b.s.out.knownParam(p)
+	if err != nil {
 		return want, err
+	}
+	known, ok := knownSpec.Get()
+	if !ok {
+		return want, nil
 	}
 	if m := known.Type.NonNull(); typerule.OverBase(m, want.T) {
 		return typerule.Expect{T: m}, nil
@@ -377,10 +464,18 @@ func (b callBinder) argWant(e syntax.Expr, want typerule.Expect) (typerule.Expec
 	return want, nil
 }
 
+// knownArgType returns the type of the parameter of the argument i of c, the
+// parameter p, where the signatures sigs take different types there: the type
+// of the first signature that takes the type that the earlier places of p
+// fix, or the type of any expression when they fix none.
 func (b callBinder) knownArgType(c *call, sigs []functions.Signature, i int, p *syntax.Param) (argType, error) {
-	known, ok, err := b.s.out.knownParam(p)
-	if err != nil || !ok {
+	knownSpec, err := b.s.out.knownParam(p)
+	if err != nil {
 		return argType{}, err
+	}
+	known, ok := knownSpec.Get()
+	if !ok {
+		return argType{}, nil
 	}
 	m := known.Type.NonNull()
 	for _, s := range sigs {
@@ -393,6 +488,7 @@ func (b callBinder) knownArgType(c *call, sigs []functions.Signature, i int, p *
 	return argType{}, nil
 }
 
+// expects returns what a literal argument expects, as want says.
 func (t argType) expects(first types.Type) typerule.Expect {
 	if t.want == nil {
 		return typerule.Expect{}
@@ -400,8 +496,13 @@ func (t argType) expects(first types.Type) typerule.Expect {
 	return t.want(first)
 }
 
+// argType returns what the type a of a parameter of c does to its argument.
 func (c *call) argType(a sqltypes.Arg) argType { return argTypeOf(a, c.nominal) }
 
+// argTypeOf returns what the type a of a parameter does to its argument. A
+// literal takes a type without arguments, and a number a DECIMAL of its own
+// digits. When nominal is true, an argument of a base type takes a nominal
+// type over it, and a parameter there unifies with one.
 func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 	if t, ok := a.Type(); ok {
 		k := types.KindOf(t)
@@ -441,6 +542,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			text: dberr.Sprintf("a value of a type with an order"),
 		}
 	case sqltypes.ArgRuleIntegerLiteral:
+		// The INT64 constant of an integer literal with an optional sign -.
 		return argType{
 			readWritten: func(e syntax.Expr) (*Expr, error) {
 				l, negative := typerule.NumberOf(e)
@@ -453,6 +555,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			text:  dberr.Sprintf("an integer literal"),
 		}
 	case sqltypes.ArgRuleFloat64Literal:
+		// The FLOAT64 constant of a numeric literal with an optional sign -.
 		return argType{
 			readWritten: func(e syntax.Expr) (*Expr, error) {
 				l, negative := typerule.NumberOf(e)
@@ -465,6 +568,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			text:  dberr.Sprintf("a numeric literal"),
 		}
 	case sqltypes.ArgRuleStringLiteral:
+		// The STRING constant of a string literal.
 		return argType{
 			readWritten: func(e syntax.Expr) (*Expr, error) {
 				l, _ := e.(*syntax.Literal)
@@ -477,6 +581,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			text:  dberr.Sprintf("a string literal"),
 		}
 	case sqltypes.ArgRuleElement:
+		// A number keeps its digits, as in a comparison with the elements.
 		return argType{
 			want: func(first types.Type) typerule.Expect {
 				if first.Kind() != types.Array {
@@ -498,6 +603,7 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			text: dberr.Sprintf("an element of its argument 1"),
 		}
 	case sqltypes.ArgRuleKey:
+		// A number keeps its digits, as in m[k].
 		return argType{
 			want: func(first types.Type) typerule.Expect {
 				if first.Kind() != types.Map {
@@ -525,12 +631,15 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 			text: dberr.Sprintf("an Array of the type of its argument 1"),
 		}
 	case sqltypes.ArgRuleJsonValue:
+		// cast.AppendJSON gives the value of JSON: NULL is the null of JSON.
 		return argType{
 			check:   func(x *Expr, _ types.Type) bool { return opkernel.NoJSON(x.typ) == "" },
 			text:    dberr.Sprintf("a value of a type that JSON holds: no Map with keys other than STRING, and no Struct with fields without names"),
 			lenient: true,
 		}
 	case sqltypes.ArgRuleConsumerOrQueue, sqltypes.ArgRuleConsumerOrQueueOrSchedule, sqltypes.ArgRuleStreamOrQueue:
+		// The argument is a name, which the kernel of the function reads
+		// from the text of the call.
 		return argType{readWritten: func(syntax.Expr) (*Expr, error) { return nil, nil }}
 	case sqltypes.ArgRuleNullable:
 		return argType{

@@ -240,7 +240,7 @@ func (b ddlBinder) tableSteps() []tableStep {
 	checks := func(t *catalog.Table, s *syntax.CreateTable, full string) error {
 		return b.checkConstraints(tableDef{t}, s.Constraints, full)
 	}
-	return []tableStep{b.uniqueConstraints, b.links, expressions, b.autoIncrementColumns, b.indexes, b.linkIndexes, checks}
+	return []tableStep{uniqueConstraints, b.links, expressions, autoIncrementColumns, indexes, linkIndexes, checks}
 }
 
 // maxEntrySets is the limit of the indexes and unique constraints of a table,

@@ -71,6 +71,8 @@ func valueResult(found jsonvalue.Doc, ok bool) readResult {
 	return r
 }
 
+// queryResult is the result of json_query: the value found, and NULL for no
+// match.
 func queryResult(found jsonvalue.Doc, ok bool) readResult {
 	r := readResult{typ: typerule.Scalar(types.JSON, true)}
 	if ok {
@@ -79,6 +81,8 @@ func queryResult(found jsonvalue.Doc, ok bool) readResult {
 	return r
 }
 
+// compileJSONParamPostfix compiles a postfix chain whose first operand is '?'
+// followed by '->' or '->>', inferring JSON for '?'.
 func (b exprBinder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 	rules := make([]postfixRule, len(e.Steps))
 	for i := len(e.Steps) - 1; i >= 0; i-- {

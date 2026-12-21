@@ -53,7 +53,7 @@ func (b ddlBinder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	if err := types.CheckName("type", name); err != nil {
 		return nil, err
 	}
-	base, err := typerule.BindType(s.Base, b.nominalType(b.s.cfg.catalog.Reads))
+	base, err := typerule.BindType(s.Base, b.s.out.nominalType(b.s.cfg.catalog.Reads))
 	if err != nil {
 		return nil, err
 	}
@@ -158,10 +158,10 @@ func nominalTypeDesc(name *syntax.ObjectName, c catalog.Reader) (*catalog.Nomina
 	return nt, ns, nsName, nil
 }
 
-// nominalType returns a namedType resolver that looks up nominal types in c
-// and records each resolved nominal type in b.usedTypes so the executor calls
-// UseType on the transaction.
-func (b ddlBinder) nominalType(c catalog.Reader) typerule.NamedType {
+// nominalType returns a typerule.NamedType resolver that looks up nominal
+// types in c and records each resolved nominal type in o.usedTypes so the
+// executor calls UseType on the transaction.
+func (o *stmtOutput) nominalType(c catalog.Reader) typerule.NamedType {
 	return func(st *syntax.Type) (types.Type, error) {
 		nt, _, nsName, err := nominalTypeDesc(st.Name, c)
 		if err != nil {
@@ -173,7 +173,7 @@ func (b ddlBinder) nominalType(c catalog.Reader) typerule.NamedType {
 			Name:     st.Name.Name.Name,
 			IsTenant: nt.IsTenant,
 		}
-		b.s.out.recordUsedType(nt.ID, nsName, st.Name.Name.Name)
+		o.recordUsedType(nt.ID, nsName, st.Name.Name.Name)
 		return types.NominalOf(target, nt.Base), nil
 	}
 }
@@ -182,5 +182,5 @@ func (b ddlBinder) nominalType(c catalog.Reader) typerule.NamedType {
 // resolving nominal types through Reads so DDL conflicts with concurrent DROP
 // TYPE.
 func (b ddlBinder) bindColumnType(st *syntax.Type) (types.Type, error) {
-	return typerule.BindType(st, b.nominalType(b.s.cfg.catalog.Reads))
+	return typerule.BindType(st, b.s.out.nominalType(b.s.cfg.catalog.Reads))
 }

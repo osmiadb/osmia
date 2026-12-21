@@ -47,6 +47,14 @@ func (b stmtBinder) bindExplain(e *syntax.Explain) (Statement, error) {
 	return &Explain{Statement: s}, nil
 }
 
+// bindStartJob binds START JOB <statement>. The statement binds as it binds
+// alone, with the rules of a statement of a job, and fails where it fails to
+// bind. This server runs no job, so a statement that binds fails with
+// UNIMPLEMENTED, and so does START JOB CROSS TENANT, which reads the tables
+// across the tenants as no statement of this server does. An UPDATE or a
+// DELETE of a job takes no ORDER BY, LIMIT, or RETURNING: the job applies the
+// statement to each row once, a chunk at a time, so it has no order of all
+// the rows to cut, and no result to return.
 func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if err := jobRows(s.Statement); err != nil {
 		return nil, err

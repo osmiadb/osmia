@@ -22,6 +22,8 @@ type LiteralResult interface {
 }
 
 // LiteralOK holds a successfully parsed literal value and static type.
+//
+//exhaustruct:enforce
 type LiteralOK struct {
 	Value types.Value
 	Type  types.Type
@@ -29,12 +31,16 @@ type LiteralOK struct {
 
 // LiteralValueErr holds a value-level failure for a literal with a known type,
 // which ON ROW ERROR SKIP defers until row evaluation.
+//
+//exhaustruct:enforce
 type LiteralValueErr struct {
 	Type types.Type
 	Err  error
 }
 
 // LiteralFatalErr holds a failure with no deferrable typed expression.
+//
+//exhaustruct:enforce
 type LiteralFatalErr struct {
 	Err error
 }
@@ -80,13 +86,19 @@ func MatchLiteralResult[R any](r LiteralResult, c LiteralResultCases[R]) R {
 
 const hexDigits = "0123456789abcdefABCDEF"
 
-// TypedLiterals maps each typed-literal syntax kind to its types.Kind.
-var TypedLiterals = map[syntax.TypeKind]types.Kind{
+// typedLiterals holds the kind of each type of a typed literal.
+var typedLiterals = map[syntax.TypeKind]types.Kind{
 	syntax.TypeUUID:      types.UUID,
 	syntax.TypeTimestamp: types.Timestamp,
 	syntax.TypeDate:      types.Date,
 	syntax.TypeInterval:  types.Interval,
 	syntax.TypeJSON:      types.JSON,
+}
+
+// TypedLiteralKind returns the types.Kind of typed-literal syntax kind k.
+func TypedLiteralKind(k syntax.TypeKind) (types.Kind, bool) {
+	kind, ok := typedLiterals[k]
+	return kind, ok
 }
 
 var textTypes = map[types.Kind]bool{
@@ -126,6 +138,9 @@ func ParseLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
 	return LiteralFatalErr{Err: fmt.Errorf("the literal at the offset %d has the kind %d, which bind does not know", l.At, l.Kind)}
 }
 
+// badBytes returns the INVALID_VALUE error of the bytes literal l, whose
+// digits hex.DecodeString refuses: a character that is not a hexadecimal
+// digit, or an odd number of digits.
 func badBytes(l *syntax.Literal) error {
 	raw := l.Text.Raw()
 	for i := range len(raw) {
@@ -155,7 +170,7 @@ func ParseTextLiteral(at int, text string, kind types.Kind, want Expect) Literal
 		}
 		v := types.StringValue(text)
 		if err := types.CheckTenantValue(resType, v); err != nil {
-			return LiteralValueErr{Type: resType, Err: LiteralError(err, at)}
+			return LiteralValueErr{Type: resType, Err: literalError(err, at)}
 		}
 		return LiteralOK{Value: v, Type: resType}
 	}
@@ -165,7 +180,7 @@ func ParseTextLiteral(at int, text string, kind types.Kind, want Expect) Literal
 	}
 	v, err := cast.Parse(text, types.Of(kind))
 	if err != nil {
-		return LiteralValueErr{Type: resType, Err: LiteralError(err, at)}
+		return LiteralValueErr{Type: resType, Err: literalError(err, at)}
 	}
 	return LiteralOK{Value: v, Type: resType}
 }
@@ -202,7 +217,7 @@ func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralRe
 	case types.Uint64:
 		u, err := n.Uint64()
 		if err != nil {
-			return wrapNominal(LiteralValueErr{Type: types.Of(types.Uint64), Err: LiteralError(types.ValueError(err), l.At)})
+			return wrapNominal(LiteralValueErr{Type: types.Of(types.Uint64), Err: literalError(types.ValueError(err), l.At)})
 		}
 		return wrapNominal(LiteralOK{Value: types.Uint64Value(u), Type: types.Of(types.Uint64)})
 	case types.Float64:
@@ -239,7 +254,7 @@ func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralRe
 func int64Literal(n numeric.Number, at int) LiteralResult {
 	i, err := n.Int64()
 	if err != nil {
-		return LiteralValueErr{Type: types.Of(types.Int64), Err: LiteralError(types.ValueError(err), at)}
+		return LiteralValueErr{Type: types.Of(types.Int64), Err: literalError(types.ValueError(err), at)}
 	}
 	return LiteralOK{Value: types.Int64Value(i), Type: types.Of(types.Int64)}
 }
@@ -247,11 +262,14 @@ func int64Literal(n numeric.Number, at int) LiteralResult {
 func float64Literal(n numeric.Number, at int) LiteralResult {
 	f, err := n.Float64()
 	if err != nil {
-		return LiteralValueErr{Type: types.Of(types.Float64), Err: LiteralError(types.ValueError(err), at)}
+		return LiteralValueErr{Type: types.Of(types.Float64), Err: literalError(types.ValueError(err), at)}
 	}
 	return LiteralOK{Value: types.Float64Value(f), Type: types.Of(types.Float64)}
 }
 
+// decimalOf returns the literal of the number n, at the offset at, as a
+// value of DECIMAL(precision, scale). It returns LiteralValueErr when the type
+// does not hold n, and LiteralFatalErr when the DB has no such type.
 func decimalOf(n numeric.Number, precision, scale int64, at int) LiteralResult {
 	if precision > decimal.MaxDigits {
 		return LiteralFatalErr{Err: dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the numeric literal at the offset %d has more than the %d digits of DECIMAL", at, decimal.MaxDigits))}
@@ -262,11 +280,15 @@ func decimalOf(n numeric.Number, precision, scale int64, at int) LiteralResult {
 	}
 	d, err := n.Decimal(int(precision), int(scale))
 	if err != nil {
-		return LiteralValueErr{Type: t, Err: LiteralError(types.ValueError(err), at)}
+		return LiteralValueErr{Type: t, Err: literalError(types.ValueError(err), at)}
 	}
 	return LiteralOK{Value: types.DecimalValue(d), Type: t}
 }
 
+// decimalLiteral returns the literal text, the digits of a number with a
+// point and an optional sign, at the offset at, as a DECIMAL. Its scale is
+// the number of the digits that it writes after the point, and its precision
+// the digits of its integer part and its scale.
 func decimalLiteral(text string, at int) LiteralResult {
 	n, err := numeric.ParseNumber(text)
 	if err != nil {
@@ -280,9 +302,10 @@ func decimalLiteral(text string, at int) LiteralResult {
 	return decimalOf(n, max(integer+scale, 1), scale, at)
 }
 
-// LiteralError wraps err with the literal offset while keeping reason and
-// metadata.
-func LiteralError(err error, at int) error {
+// literalError returns err, the failure of the value of the literal at the
+// offset at, with the offset in its message. It keeps the reason and the
+// metadata of err.
+func literalError(err error, at int) error {
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok {
 		return fmt.Errorf("the literal at the offset %d: %w", at, err)
@@ -290,7 +313,9 @@ func LiteralError(err error, at int) error {
 	return e.Within(fmt.Sprintf("the literal at the offset %d", at))
 }
 
-// InLiteral wraps err with the composite literal or CAST label and offset.
+// InLiteral returns err, an error of the value of the literal what at the
+// offset at, with the literal in front of its message. It keeps the reason
+// and the metadata of err.
 func InLiteral(err error, what dberr.ConstMsg, at int) error {
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok {

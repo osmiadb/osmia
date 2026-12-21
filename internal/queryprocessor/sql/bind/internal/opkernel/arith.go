@@ -22,18 +22,25 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// ComputedMax is the limit of the size of a value that an expression computes,
-// in the bytes that account.ValueMemorySize counts for the value.
-const ComputedMax = 32 << 20
+// computedMax is the limit of the size of a value that an expression
+// computes, in the bytes that account.ValueMemorySize counts for the value. An
+// operator, a function, a composite literal, and a CAST check each value that
+// they build with CheckComputed: a value in the middle of an expression, and
+// the value of the whole expression. A value of a column or of a parameter is
+// not built by the expression, so the limits of a row and of a request hold it.
+const computedMax = 32 << 20
 
 // CheckComputed returns nil when size, the size of a value that what at the
-// offset at of the statement computes, is at most ComputedMax. Otherwise it
-// returns SIZE_LIMIT_EXCEEDED with the limit computed_value.
+// offset at of the statement computes, is at most computedMax. Otherwise it
+// returns SIZE_LIMIT_EXCEEDED with the limit computed_value. what names the
+// operator or the function, such as "the operator ||". size comes from
+// account.ValueMemorySize, or from account.BytesMemorySize for a value of STRING
+// or BYTES, which a caller can check before it builds the value.
 func CheckComputed(size int, what dberr.Msg, at int) error {
-	if size <= ComputedMax {
+	if size <= computedMax {
 		return nil
 	}
-	return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("%s at the offset %d computes a value of %d bytes, over the limit of %d bytes of a value that an expression computes", what, at, size, ComputedMax),
+	return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("%s at the offset %d computes a value of %d bytes, over the limit of %d bytes of a value that an expression computes", what, at, size, computedMax),
 		dberr.Field(reasons.MetadataLimit, "computed_value"))
 }
 
@@ -99,6 +106,7 @@ func FormOf(op operators.Operator, ts ...types.Type) (operators.Form, bool) {
 	return op.Form(operands...)
 }
 
+// int64Op returns the kernel of a form of INT64 that f computes.
 func int64Op(f func(x, y int64) (int64, Fault)) Kernel {
 	return func(v, w types.Value, _ types.Type) (types.Value, Fault) {
 		r, ft := f(v.AsInt64(), w.AsInt64())
@@ -106,6 +114,7 @@ func int64Op(f func(x, y int64) (int64, Fault)) Kernel {
 	}
 }
 
+// uint64Op returns the kernel of a form of UINT64 that f computes.
 func uint64Op(f func(x, y uint64) (uint64, Fault)) Kernel {
 	return func(v, w types.Value, _ types.Type) (types.Value, Fault) {
 		r, ft := f(v.AsUint64(), w.AsUint64())
@@ -113,6 +122,9 @@ func uint64Op(f func(x, y uint64) (uint64, Fault)) Kernel {
 	}
 }
 
+// float64Op returns the kernel of a form of FLOAT64 that f computes. The
+// operands are finite, so the result is NaN or infinite only when it
+// overflows.
 func float64Op(f func(x, y float64) float64) Kernel {
 	return func(v, w types.Value, _ types.Type) (types.Value, Fault) {
 		r := f(v.AsFloat64(), w.AsFloat64())
@@ -123,6 +135,8 @@ func float64Op(f func(x, y float64) float64) Kernel {
 	}
 }
 
+// exactDecimal returns the kernel of a form of DECIMAL whose result is
+// exact: the result of op, which the type of the result holds.
 func exactDecimal(op func(d, e decimal.Decimal) (decimal.Decimal, bool)) Kernel {
 	return func(v, w types.Value, t types.Type) (types.Value, Fault) {
 		r, ok := op(v.AsDecimal(), w.AsDecimal())
@@ -133,6 +147,7 @@ func exactDecimal(op func(d, e decimal.Decimal) (decimal.Decimal, bool)) Kernel 
 	}
 }
 
+// intervalResult returns the INTERVAL i, or Outside when ok is false.
 func intervalResult(i timeval.Interval, ok bool) (types.Value, Fault) {
 	if !ok {
 		return types.Value{}, Outside
@@ -218,6 +233,8 @@ func (opForms) NegateFloat64(operators.Form) Kernel {
 	}
 }
 
+// moveTimestamp returns the kernel of TIMESTAMP + INTERVAL, or of
+// TIMESTAMP - INTERVAL when sign is negative.
 func moveTimestamp(sign int64) Kernel {
 	return func(v, w types.Value, _ types.Type) (types.Value, Fault) {
 		i := w.AsInterval()
@@ -232,6 +249,8 @@ func moveTimestamp(sign int64) Kernel {
 	}
 }
 
+// moveDate returns the kernel of DATE + INTERVAL, or of DATE - INTERVAL when
+// sign is negative.
 func moveDate(sign int64) Kernel {
 	return func(v, w types.Value, _ types.Type) (types.Value, Fault) {
 		days, whole := w.AsInterval().Days()
@@ -246,6 +265,8 @@ func moveDate(sign int64) Kernel {
 	}
 }
 
+// addInterval returns the kernel of INTERVAL + INTERVAL, or of
+// INTERVAL - INTERVAL when sign is negative.
 func addInterval(sign int64) Kernel {
 	return func(v, w types.Value, _ types.Type) (types.Value, Fault) {
 		j := w.AsInterval()
@@ -296,6 +317,9 @@ func (opForms) DivideIntervalInt64(operators.Form) Kernel {
 	}
 }
 
+// DivideIntervalInterval is the number of times that the second INTERVAL
+// fits in the first, cut toward 0. Both lie in a range far inside INT64, so
+// the quotient does too.
 func (opForms) DivideIntervalInterval(operators.Form) Kernel {
 	return func(v, w types.Value, _ types.Type) (types.Value, Fault) {
 		d := w.AsInterval().Micros()
@@ -312,8 +336,10 @@ func (opForms) NegateInterval(operators.Form) Kernel {
 	}
 }
 
-// AND, OR, NOT, ||, and LIKE evaluate in their own expression code. Their
-// forms have no arithmetic kernel.
+// AND, OR, NOT, ||, and LIKE check their operands, and compute their values,
+// in their own code: the logic of three values that stops at the operand that
+// decides it, a chain of || that joins its operands in one pass, and the
+// ESCAPE of LIKE. Their forms have no kernel.
 
 func (opForms) AndBoolBool(operators.Form) Kernel        { return nil }
 func (opForms) OrBoolBool(operators.Form) Kernel         { return nil }
@@ -322,6 +348,9 @@ func (opForms) ConcatStringString(operators.Form) Kernel { return nil }
 func (opForms) ConcatBytesBytes(operators.Form) Kernel   { return nil }
 func (opForms) LikeStringString(operators.Form) Kernel   { return nil }
 
+// The operations on INT64 and UINT64. Each returns Outside for a result out
+// of the range of its type, and ByZero for a division or % by 0. Go's / and %
+// round toward 0, and % has the sign of x.
 func addInt64(x, y int64) (int64, Fault) {
 	r := x + y
 	if (x^r)&(y^r) < 0 {
@@ -401,9 +430,13 @@ func modUint64(x, y uint64) (uint64, Fault) {
 	return x % y, NoFault
 }
 
-// RoundFloat returns x rounded to s digits after the point using the shortest
-// decimal representation of x. Half rounds to even when halfEven is true, and
-// away from zero otherwise.
+// RoundFloat returns x rounded to s digits after the point. It rounds the
+// shortest decimal number that gives x back, the text form of FLOAT64, so
+// that 2.675 rounds to 2.68 although the binary value of 2.675 is a little
+// less. Half rounds to even when halfEven is true, and away from zero
+// otherwise. The result is the nearest FLOAT64 to the rounded number. A
+// finite x gives a finite result: s is not negative, so a number large enough
+// to carry into a new digit has no digits after the point to round.
 func RoundFloat(x float64, s int, halfEven bool) float64 {
 	if x == 0 {
 		return 0

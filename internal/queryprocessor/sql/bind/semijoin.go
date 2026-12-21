@@ -47,9 +47,11 @@ import (
 // a constant, or a parameter: Pull and Probe evaluate them on different
 // rows, or not at all. A CROSS TENANT query has no semi-join.
 //
-// WHERE binds its condition with a local semiScope that collects pure
-// semiMaker closures for top-level AND terms of IN and EXISTS; semiTerms
-// materializes them immediately before where returns.
+// The binder checks a term of WHERE before it knows that the term is in the
+// top-level AND, so bindWhereTerm passes a local semiScope that collects pure
+// semiMaker closures returned by compileExistsTerm, compileInQueryTerm, and
+// compileTupleInQueryTerm; semiTerms materializes them immediately before
+// where returns. Non-top-level expression sites never receive semiScope.
 
 // SemiJoinRef identifies a SemiJoin for QueryRunner and sql/exec without
 // exposing *Expr or *Query.
@@ -132,12 +134,14 @@ type semiDraft interface {
 	accept(v semiDraftVisitor)
 }
 
+//exhaustruct:enforce
 type inSemiDraft struct {
 	outer []*Expr
 	pull  *BoundSubquery
 	probe *Query
 }
 
+//exhaustruct:enforce
 type existsSemiDraft struct {
 	outer      []*Expr
 	probe      *BoundSubquery
@@ -200,9 +204,6 @@ func (m *semiMaterializer) exists(d existsSemiDraft) {
 func newSemiScope() *semiScope { return &semiScope{} }
 
 func (ss *semiScope) record(x *Expr, makeSemi semiMaker) {
-	if ss == nil {
-		return
-	}
 	if ss.makers == nil {
 		ss.makers = map[*Expr]semiMaker{}
 	}
@@ -210,7 +211,7 @@ func (ss *semiScope) record(x *Expr, makeSemi semiMaker) {
 }
 
 func (ss *semiScope) take(x *Expr) (semiMaker, bool) {
-	if ss == nil || ss.makers == nil {
+	if ss.makers == nil {
 		return nil, false
 	}
 	fn, ok := ss.makers[x]
@@ -417,8 +418,8 @@ func equalOf(l, r *Expr) *Expr {
 // another condition.
 func residual(x *Expr) *Expr { return newExpr(x.typ, x.eval, x) }
 
-// addSubquery adds a subquery of query to out at the gates of q, reading deps
-// outside itself.
+// addSubquery adds a subquery of the query query to the subqueries of out,
+// at the places of q, which reads what deps says outside itself.
 func (g *passGates) addSubquery(out *stmtOutput, q *BoundSubquery, query *Query, deps Deps) *BoundSubquery {
 	sq := &BoundSubquery{Meta: SubqueryMeta{Index: len(out.subqueries), Deps: deps}, Query: query}
 	out.subqueries = append(out.subqueries, sq)
@@ -431,12 +432,15 @@ func (g *passGates) addSubquery(out *stmtOutput, q *BoundSubquery, query *Query,
 	return sq
 }
 
-// planSemiIn constructs the pure semiDraft for a positive IN over xs and q,
-// or false when it cannot become a semi-join.
+// planSemiIn returns the pure semiDraft of the positive IN of the expressions
+// xs and the subquery q, or false when it is none.
 func planSemiIn(cross bool, xs []*Expr, q *BoundSubquery, sc *scope) (semiDraft, bool) {
 	if cross || !q.Fixed() || !scanned(xs, sc) {
 		return nil, false
 	}
+	// Pull evaluates the conditions of the query on every inner row, and
+	// Probe on the inner rows of the probed keys alone, so each is one
+	// whose evaluation cannot fail.
 	t, ok := semiInner(q.Query)
 	if !ok || slices.ContainsFunc(andTerms(q.Query.Where), func(x *Expr) bool { return !safeTerm(x) }) {
 		return nil, false
@@ -525,6 +529,9 @@ func planSemiExists(cross bool, q *BoundSubquery, sc *scope) (semiDraft, bool) {
 		}
 		rest = append(rest, x)
 	}
+	// Pull reads the inner keys in place of the items, and Probe evaluates
+	// the items on the rows that it finds, so each item is one whose
+	// evaluation cannot fail.
 	if len(outer) == 0 || !scanned(outer, sc) || !semiCovered(t, cols) || slices.ContainsFunc(q.Query.Items, func(x *Expr) bool { return !safeOperand(x) }) {
 		return nil, false
 	}
@@ -643,10 +650,11 @@ func (x *Expr) lazySemi(env *Env) (bool, error) {
 	return mode == SemiLazy, err
 }
 
-// semiTerms materializes the semi-join of each term of the top-level AND of
-// where using candidates recorded in semis.
+// semiTerms makes the semi-join of each term of the top-level AND of the
+// condition where of WHERE that can be one, using candidates recorded in
+// semis.
 func (b queryBinder) semiTerms(where *Expr, semis *semiScope) {
-	if semis == nil || len(semis.makers) == 0 {
+	if len(semis.makers) == 0 {
 		return
 	}
 	for _, x := range andTerms(where) {

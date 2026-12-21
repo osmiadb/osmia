@@ -46,7 +46,7 @@ func (b ddlBinder) links(t *catalog.Table, s *syntax.CreateTable, full string) e
 // linkIndexes checks that each ENFORCED link of CREATE TABLE s has the
 // indexes that it needs, after the step of the indexes: the order of LINK and
 // INDEX in the statement does not matter.
-func (ddlBinder) linkIndexes(t *catalog.Table, _ *syntax.CreateTable, full string) error {
+func linkIndexes(t *catalog.Table, _ *syntax.CreateTable, full string) error {
 	for _, l := range t.Links {
 		if err := checkLinkIndexes(t, l, full); err != nil {
 			return err

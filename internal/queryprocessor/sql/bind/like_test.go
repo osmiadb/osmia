@@ -16,7 +16,7 @@ import (
 // likeRegexp returns the regular expression of the pattern p of LIKE with
 // the escape character escape, or "" for none, and false when p is not
 // valid. It reads the pattern on its own, so that the regular expressions
-// of package regexp are an independent check of likeRule.
+// of package regexp are an independent check of opkernel.LikeRule.
 func likeRegexp(p, escape string) (*regexp.Regexp, bool) {
 	var b strings.Builder
 	b.WriteString(`(?s)\A`)
@@ -61,7 +61,7 @@ func TestLikeMatchesAsTheRegularExpressionOfItsPattern(t *testing.T) {
 	}
 	matched, refused := 0, 0
 	for _, escape := range []string{"", `\`, "%", "_", "é"} {
-		rule := opkernel.LikeRule{At: 3}
+		rule := opkernel.PlainLike(3)
 		if escape != "" {
 			var err error
 			if rule, err = opkernel.NewLikeRule(escape, 3); err != nil {

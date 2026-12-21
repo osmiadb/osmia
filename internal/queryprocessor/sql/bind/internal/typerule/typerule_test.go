@@ -2,13 +2,53 @@ package typerule
 
 import (
 	"errors"
+	"maps"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/dberr/dberrtest"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
+
+// The error of the value of a literal puts the literal and its offset in
+// front of the message, and keeps the reason and the metadata of the error.
+func TestLiteralErrorKeepsTheMetadata(t *testing.T) {
+	inner := dberr.New(reasons.SizeLimitExceeded, "the value is too large", dberr.Field(reasons.MetadataLimit, "computed_value"))
+	err := literalError(inner, 5)
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.SizeLimitExceeded || !strings.HasPrefix(err.Error(), "the literal at the offset 5: ") {
+		t.Errorf("the error = %q, want SIZE_LIMIT_EXCEEDED that begins with %q", err, "the literal at the offset 5: ")
+	}
+	if got := dberrtest.Metadata(t, err); !maps.Equal(got, map[string]string{"limit": "computed_value"}) {
+		t.Errorf("the error %q has the metadata %v, want limit=computed_value", err, got)
+	}
+}
+
+func TestArithParamCandidatesSealedVariants(t *testing.T) {
+	classify := func(r ArithParamResult) string {
+		return MatchArithParamResult(r, ArithParamResultCases[string]{
+			Fixed:     func(ArithParamFixed) string { return "fixed" },
+			Ambiguous: func(ArithParamAmbiguous) string { return "ambiguous" },
+			None:      func(ArithParamNone) string { return "none" },
+		})
+	}
+	if got := classify(ArithParamCandidates(syntax.OpAdd, types.Of(types.Int64), true)); got != "fixed" {
+		t.Fatalf("INT64 + ? classified as %q, want fixed", got)
+	}
+	if got := classify(ArithParamCandidates(syntax.OpSub, types.Of(types.Timestamp), true)); got != "ambiguous" {
+		t.Fatalf("TIMESTAMP - ? classified as %q, want ambiguous", got)
+	}
+	dec, err := types.DecimalOf(10, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := classify(ArithParamCandidates(syntax.OpAdd, dec, true)); got != "none" {
+		t.Fatalf("DECIMAL + ? classified as %q, want none", got)
+	}
+}
 
 func TestParseLiteralSealedVariants(t *testing.T) {
 	classify := func(r LiteralResult) string {

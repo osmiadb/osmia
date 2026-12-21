@@ -326,6 +326,9 @@ func (b queryBinder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 		},
 		Branches: make([]SwitchBranch, len(sw.Branches)),
 	}
+	// The checks compare the labels one by one: a switch has at most
+	// MaxSwitchBranches branches, and an index that a map of the labels gave
+	// would make the errors derive from the literals.
 	branchOf := func(label string, n int) int {
 		for j, w := range sw.Branches[:n] {
 			if w.Label.Text.Raw() == label {
@@ -368,6 +371,9 @@ func (b queryBinder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 	return out, err
 }
 
+// switchOrders binds the order of each branch of ORDER BY SWITCH sw into out,
+// which switchParam gave, for the top-level query whose ORDER BY reads sel.
+// complete, when it is not nil, completes the order of each branch.
 func (b queryBinder) switchOrders(out *OrderSwitch, sw *syntax.OrderSwitch, sel selectPart, complete func([]SortKey) []SortKey) error {
 	for i, w := range sw.Branches {
 		order, err := b.orderBy(w.OrderBy, sel)
@@ -569,6 +575,8 @@ func (b queryBinder) bindQuery(q *syntax.Query, sc *scope) (*Query, error) {
 	return b.bindQueryAt(q, sc, false)
 }
 
+// bindQueryAt binds the query q as bindQuery does. top is true for the
+// top-level query of a SELECT, which alone can have ORDER BY SWITCH.
 func (b queryBinder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, error) {
 	if q.OrderSwitch != nil && !top {
 		return nil, topOnlySwitch()
@@ -609,6 +617,13 @@ func (b queryBinder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, 
 	return out, nil
 }
 
+// bindSelectPart binds one SELECT part of a query: SELECT [DISTINCT] <items>
+// [FROM <item> [<join> ...]] [WHERE <condition>] [GROUP BY ...] [HAVING ...].
+// sc is the scope of the query level, with no relation.
+//
+// The clauses bind in this order, each in the step of its area: FROM, WHERE,
+// GROUP BY and HAVING, the items, and DISTINCT. A step that changes the names
+// that the clauses after it read returns their scope.
 func (b queryBinder) bindSelectPart(s *syntax.Select, sc *scope) (selectPart, error) {
 	out := &Query{}
 	var err error
@@ -624,12 +639,12 @@ func (b queryBinder) bindSelectPart(s *syntax.Select, sc *scope) (selectPart, er
 		return selectPart{}, err
 	}
 	sel := selectPart{query: out, sc: sc}
-	res, err := b.selectItems(s.Items, sc, true)
+	res, err := b.selectItems(s.Items, sc)
 	if err != nil {
 		return selectPart{}, err
 	}
 	out.Columns, out.colIDs, out.Items, sel.aliases, sel.deferred = res.cols, res.colIDs, res.items, res.aliases, res.deferred
-	if err := b.bindDistinct(s, &sel); err != nil {
+	if err := bindDistinct(s, &sel); err != nil {
 		return selectPart{}, err
 	}
 	return sel, nil

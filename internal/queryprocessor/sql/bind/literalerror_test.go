@@ -17,19 +17,13 @@ import (
 // front of the message, and keeps the reason and the metadata of the error.
 func TestTheErrorOfALiteralKeepsTheMetadata(t *testing.T) {
 	inner := dberr.New(reasons.SizeLimitExceeded, "the value is too large", dberr.Field(reasons.MetadataLimit, "computed_value"))
-	for _, c := range []struct {
-		err    error
-		prefix string
-	}{
-		{typerule.LiteralError(inner, 5), "the literal at the offset 5: "},
-		{typerule.InLiteral(inner, "CAST", 5), "the CAST at the offset 5: "},
-	} {
-		if reasonOf(c.err) != reasons.SizeLimitExceeded || !strings.HasPrefix(c.err.Error(), c.prefix) {
-			t.Errorf("the error = %q, want SIZE_LIMIT_EXCEEDED that begins with %q", c.err, c.prefix)
-		}
-		if got := dberrtest.Metadata(t, c.err); !maps.Equal(got, map[string]string{"limit": "computed_value"}) {
-			t.Errorf("the error %q has the metadata %v, want limit=computed_value", c.err, got)
-		}
+	err := typerule.InLiteral(inner, "CAST", 5)
+	prefix := "the CAST at the offset 5: "
+	if reasonOf(err) != reasons.SizeLimitExceeded || !strings.HasPrefix(err.Error(), prefix) {
+		t.Errorf("the error = %q, want SIZE_LIMIT_EXCEEDED that begins with %q", err, prefix)
+	}
+	if got := dberrtest.Metadata(t, err); !maps.Equal(got, map[string]string{"limit": "computed_value"}) {
+		t.Errorf("the error %q has the metadata %v, want limit=computed_value", err, got)
 	}
 }
 

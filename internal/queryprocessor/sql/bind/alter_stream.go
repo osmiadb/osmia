@@ -250,7 +250,7 @@ func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEve
 	case syntax.AlterSetDataType:
 		err = b.setDataType(s.Alter, a)
 	case syntax.AlterDropExpression:
-		err = b.dropExpression(s.Alter, a)
+		err = dropExpression(s.Alter, a)
 	case syntax.AlterAddField:
 		err = b.addField(s.Alter, a)
 	case syntax.AlterRenameField:

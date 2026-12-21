@@ -44,6 +44,9 @@ func index(b exprBinder, t types.Type, s syntax.Step, sc *scope) (foldStep, type
 	return foldStep{}, types.Type{}, typerule.Mismatch(s.At, dberr.Sprintf("the operator [] takes an Array or a Map, and its operand has the type %s", dberr.IdentOf(t)))
 }
 
+// element checks the subscript [i] of an Array of the type t. i is an INT64,
+// and counts from 1. A NULL Array and a NULL i give NULL, before the check of
+// the range of i.
 func (b exprBinder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
 	i, err := b.compileAs(s.Y, sc, typerule.Expect{T: types.Of(types.Int64)})
 	if err != nil {
@@ -69,7 +72,11 @@ func (b exprBinder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, t
 	}}, typ, nil
 }
 
+// entry checks the key [k] of a Map of the type t. k has the type of the
+// keys. A missing key, a NULL Map, and a NULL k give NULL.
 func (b exprBinder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
+	// k is compared with the keys and is not stored, so a number keeps its
+	// own digits, as in a comparison.
 	k, err := b.compileAs(s.Y, sc, typerule.Expect{T: t.Key(), Compare: true})
 	if err != nil {
 		return foldStep{}, types.Type{}, err
@@ -89,6 +96,7 @@ func (b exprBinder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, typ
 	}}, typ, nil
 }
 
+// fieldRule is the rule of the postfix operator .name: the field of a Struct.
 func fieldRule(_ exprBinder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
 	read, typ, err := field(t, s.Name)
 	if err != nil {
@@ -97,6 +105,12 @@ func fieldRule(_ exprBinder, t types.Type, s syntax.Step, _ *scope) (foldStep, t
 	return foldStep{apply: func(v, _ types.Value, _ *Env) (types.Value, error) { return read(v), nil }}, typ, nil
 }
 
+// field returns the function that reads the field name from a value of the
+// type t, a Struct, and the type of the field. A field of a Nullable Struct
+// has the type that typerule.OrNone gives, and a NULL Struct gives NULL. The
+// field of NULL alone is NULL alone. A name that the type does not have fails
+// with TYPE_MISMATCH: a field is a part of the type, not an object of the
+// catalog.
 func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, types.Type, error) {
 	switch t.Kind() {
 	case 0:
@@ -156,6 +170,8 @@ func (scalars) MapContainsKey(functions.Signature) scalarKernel {
 	}
 }
 
+// MapKeys is the kernel of map_keys(m): the keys of the Map m, in their
+// order.
 func (scalars) MapKeys(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		return c.expr(func(vs argValues, env *Env) (types.Value, error) {

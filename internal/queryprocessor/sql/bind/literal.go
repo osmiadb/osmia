@@ -14,6 +14,32 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
 )
 
+// A literal has a type by its form: a number INT64, DECIMAL, or FLOAT64 by
+// its point and its exponent, a string STRING, X'...' BYTES, and a typed
+// literal its type. Where the place of a literal expects a type, the literal
+// takes that type instead when the type holds its value:
+//
+//   - A number takes INT64, UINT64, and DECIMAL(p, s) when the type holds it
+//     exactly, and fails with VALUE_OUT_OF_RANGE when it does not. It takes
+//     the FLOAT64 nearest to it.
+//   - A string takes UUID, TIMESTAMP, DATE, INTERVAL, and JSON, and fails
+//     with INVALID_VALUE when it is not in the form of the type.
+//   - ARRAY[...], STRUCT(...), and MAP[...] take the type, and their parts
+//     expect its parts. ARRAY[] and MAP[] have no other type, and STRUCT(...)
+//     without names takes the names of the fields from it.
+//
+// The value that a statement writes to a column expects the type of the
+// column, LIMIT expects INT64, and CAST expects its type for ARRAY[...],
+// STRUCT(...), and MAP[...]. NULL alone takes the type of its place, also in
+// CAST. An operand of a comparison expects the type of the other operand,
+// when that operand is not a literal that takes its type from its place too.
+// There a number for a DECIMAL keeps its own digits, as a comparison of
+// DECIMAL values does not depend on the arguments of their types. An operand
+// of an arithmetic operator expects a type as typerule.ArithExpect says, and
+// a number for a DECIMAL keeps its own digits there too, as the result type
+// of the arithmetic comes from the digits of both operands. No other
+// expression converts to the type that its place expects.
+
 // constantOf returns the expression whose value is v, of the type t.
 func constantOf(v types.Value, t types.Type) *Expr {
 	x := newExpr(t, func([]types.Value, *Env) (types.Value, error) { return v, nil })
@@ -21,7 +47,8 @@ func constantOf(v types.Value, t types.Type) *Expr {
 	return x
 }
 
-// Constant returns the value of x when x is a constant leaf.
+// Constant returns the value of x when x is a constant, such as a literal,
+// whose value the text of the statement gives: no parameter and no column.
 func (x *Expr) Constant() (types.Value, bool) {
 	type res struct {
 		v  types.Value
@@ -50,8 +77,8 @@ func (x *Expr) Constant() (types.Value, bool) {
 	return r.v, r.ok
 }
 
-// failing returns err with an expression of type typ whose evaluation fails
-// with err.
+// failing returns err, the failure of the value of a literal of the type typ,
+// with the expression of the type typ whose evaluation fails with err.
 func failing(typ types.Type, err error) (*Expr, error) {
 	return newExpr(typ, func([]types.Value, *Env) (types.Value, error) { return types.Value{}, err }), err
 }
@@ -69,8 +96,12 @@ func literalExpr(res typerule.LiteralResult) (*Expr, error) {
 	return o.x, o.err
 }
 
-// rowLiteral defers a typed literal value failure while binding an input row
-// of a statement with ON ROW ERROR SKIP.
+// rowLiteral returns x, the expression of a literal, and err, its failure, as
+// the binder checks them. While the binder checks the expressions of an input
+// row of a statement with ON ROW ERROR SKIP, the failure of the value of a
+// literal of a known type is an error of the row: it returns the expression
+// that fails with it, and the statement skips the row when it evaluates the
+// expression. Another failure fails the statement.
 func (b exprBinder) rowLiteral(x *Expr, err error) (*Expr, error) {
 	if err == nil {
 		return x, nil
@@ -217,7 +248,9 @@ func (b exprBinder) compileMap(e *syntax.MapLit, sc *scope, want typerule.Expect
 	}, slices.Concat(keys, values)...), nil
 }
 
-// compileStruct checks STRUCT(...), where its place expects want.
+// compileStruct checks STRUCT(...), where its place expects want. A
+// STRUCT(...) without names takes the names from the Struct that its place
+// expects, which has as many fields.
 func (b exprBinder) compileStruct(e *syntax.StructLit, sc *scope, want typerule.Expect) (*Expr, error) {
 	w := want.T.NonNull()
 	named := e.Fields[0].Name != nil
@@ -292,6 +325,14 @@ func (b exprBinder) compileStruct(e *syntax.StructLit, sc *scope, want typerule.
 	}, fields...), nil
 }
 
+// literalType returns the type of ARRAY[...], STRUCT(...), or MAP[...], of
+// the kind kind, where its place expects want, whose type without Nullable is
+// w. The literal takes w when w is a whole type of the kind, and fits reports
+// that w takes the types of the parts of the literal. Otherwise own returns
+// the type from the types of its parts. check is true when the value of the
+// literal needs a check against w: a part can have more digits of a DECIMAL
+// than w holds, or NULL where w has none, and the literal is not an operand
+// of a comparison.
 func literalType(w types.Type, kind types.Kind, want typerule.Expect, fits func(types.Type) bool, own func() (types.Type, error)) (typ types.Type, check bool, err error) {
 	if w.Kind() == kind && w.Complete() && fits(w) {
 		return w, !want.Compare, nil
@@ -303,6 +344,9 @@ func literalType(w types.Type, kind types.Kind, want typerule.Expect, fits func(
 	return typ, false, nil
 }
 
+// checked returns v, the value of the literal what at the offset at, of the
+// type typ. When check is true, it checks v against typ first. It also
+// enforces the computed-value size limit on the constructed composite value.
 func checked(v types.Value, typ types.Type, check bool, what dberr.ConstMsg, at int) (types.Value, error) {
 	if check {
 		if err := typ.Check(v); err != nil {
@@ -315,16 +359,20 @@ func checked(v types.Value, typ types.Type, check bool, what dberr.ConstMsg, at 
 	return v, nil
 }
 
+// compileRanked compiles es in rank order (OwnType, ZoneOnly, TakesAll,
+// ParamOnly), propagating the unified non-null type to lower-priority ranks.
+// Non-parameter literals keep Compare: true so DECIMAL literals retain their
+// own digits for unification, while '?' uses paramCompare.
 func (b exprBinder) compileRanked(es []syntax.Expr, sc *scope, paramCompare bool) ([]*Expr, error) {
 	xs := make([]*Expr, len(es))
 	var want types.Type
-	for _, r := range []int{typerule.OwnType, typerule.ZoneOnly, typerule.TakesAll, typerule.ParamOnly} {
+	for _, r := range []typerule.OperandRank{typerule.OwnType, typerule.ZoneOnly, typerule.TakesAll, typerule.ParamOnly} {
 		cmp := true
 		if r == typerule.ParamOnly {
 			cmp = paramCompare
 		}
 		for i, e := range es {
-			if typerule.Rank(e) != r {
+			if typerule.RankOf(e) != r {
 				continue
 			}
 			x, err := b.compileAs(e, sc, typerule.Expect{T: want, Compare: cmp})
@@ -345,6 +393,10 @@ func (b exprBinder) compileRanked(es []syntax.Expr, sc *scope, paramCompare bool
 	return xs, nil
 }
 
+// unifyAll returns the type of the values of the expressions xs together,
+// without Nullable: the parts of an ARRAY[...] or a MAP[...], which es write.
+// It fails with TYPE_MISMATCH, whose message is the format msg with two
+// types, when no type holds the values of all.
 func unifyAll(xs []*Expr, es []syntax.Expr, msg dberr.ConstMsg) (types.Type, error) {
 	var t types.Type
 	for i, x := range xs {
@@ -357,8 +409,13 @@ func unifyAll(xs []*Expr, es []syntax.Expr, msg dberr.ConstMsg) (types.Type, err
 	return t, nil
 }
 
+// compileCast checks CAST(<expression> AS <type>). The expression expects the
+// type when it is ARRAY[...], STRUCT(...), or MAP[...], so that CAST gives
+// them a type. Any other expression keeps its type, and CAST converts its
+// value: a CAST between two types that CAST does not convert fails with
+// TYPE_MISMATCH. The result has the type that cast.Compile gives.
 func (b exprBinder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
-	to, err := typerule.BindType(e.Type, ddlBinder(b).nominalType(b.s.cfg.catalog.Uses))
+	to, err := typerule.BindType(e.Type, b.s.out.nominalType(b.s.cfg.catalog.Uses))
 	if err != nil {
 		return nil, err
 	}

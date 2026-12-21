@@ -147,7 +147,7 @@ func (b alterBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) erro
 			return err
 		}
 	}
-	if err := b.checkLinkedKey(a.def, col, c.to, c.nominalSwitch, a.full); err != nil {
+	if err := checkLinkedKey(a.def, col, c.to, c.nominalSwitch, a.full); err != nil {
 		return err
 	}
 	if c.nominalSwitch {
@@ -185,7 +185,7 @@ func keepsNotNull(d schemaDef, col catalog.Column, full string) error {
 // d, or a column of the key of a table d that a link names. For
 // nominal-to-base switches (nominalSwitch == true), LINK agreement is
 // checked at the end of the DDL ExecuteTx instead of immediately.
-func (b alterBinder) checkLinkedKey(d schemaDef, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
+func checkLinkedKey(d schemaDef, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
 	if nominalSwitch || col.Type.NonNull().Equal(to.NonNull()) {
 		return nil
 	}
@@ -258,7 +258,7 @@ func (b alterBinder) checkDependents(a *alteration, column dberr.Ident) error {
 	for _, c := range t.Columns {
 		cID := dberr.IdentOf(c)
 		if c.Default != nil {
-			x, err := b.keptAgain(a.def, a.full, c, c.Default, ddlBinder(b).columnDefault)
+			x, err := keptAgain(a.def, a.full, c, c.Default, ddlBinder(b).columnDefault)
 			if err == nil && typerule.IsNull(x.typ) && !c.Type.Nullable() {
 				err = dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the DEFAULT is NULL, and the column %s does not allow NULL", cID))
 			}
@@ -267,7 +267,7 @@ func (b alterBinder) checkDependents(a *alteration, column dberr.Ident) error {
 			}
 		}
 		if c.Generated != nil {
-			if _, err := b.keptAgain(a.def, a.full, c, c.Generated, ddlBinder(b).generatedValue); err != nil {
+			if _, err := keptAgain(a.def, a.full, c, c.Generated, ddlBinder(b).generatedValue); err != nil {
 				return dependent(err, objColumn, dberr.Qualified(fullID, cID), dberr.Sprintf("the generated column %s", cID), column, fullID)
 			}
 		}
@@ -289,7 +289,7 @@ func (b alterBinder) checkDependents(a *alteration, column dberr.Ident) error {
 // for the column col, as check binds it. A text that does not parse is a
 // defect, which fails with INTERNAL. An error of the bind is the error of
 // check.
-func (b alterBinder) keptAgain(d schemaDef, full string, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
+func keptAgain(d schemaDef, full string, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
 	e, err := parseKept(d, x.SQL)
 	if err != nil {
 		return nil, err
@@ -316,7 +316,7 @@ func dependent(cause error, objectType bindObjectType, name dberr.Ident, what db
 // column becomes a column that a statement writes, with no DEFAULT. The
 // stored values stay. A column that is not generated fails with
 // INVALID_REQUEST.
-func (b alterBinder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
+func dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
 	pos, err := alteredColumn(s, a)
 	if err != nil {
 		return err

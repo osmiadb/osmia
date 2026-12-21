@@ -68,6 +68,14 @@ func tupleLen(a types.Value) int {
 	return n
 }
 
+// inOpName returns the error-message label for IN or NOT IN.
+func inOpName(not bool) dberr.Msg {
+	if not {
+		return dberr.Sprintf("the operator NOT IN")
+	}
+	return dberr.Sprintf("the operator IN")
+}
+
 // compileTupleIn checks (X1, ..., Xk) [NOT] IN (...) with a tuple on the
 // left, in the scope sc: with a list of tuples of k expressions, or with a
 // query of k columns. The expressions at one place of the tuples, and the
@@ -84,15 +92,12 @@ func (b exprBinder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	if err := checkTupleSize(left); err != nil {
 		return nil, err
 	}
-	name := dberr.Sprintf("the operator IN")
-	if e.Not {
-		name = dberr.Sprintf("the operator NOT IN")
-	}
+	name := inOpName(e.Not)
 	k := len(left.Elems)
 	if e.Query != nil {
-		return b.compileTupleInQuery(e, left, name, sc)
+		x, _, err := b.compileTupleInQueryTerm(e, left, name, sc)
+		return x, err
 	}
-	eb := exprBinder{s: b.s.withoutSemis()}
 	rows := make([][]syntax.Expr, len(e.List))
 	for i, el := range e.List {
 		t, ok := el.(*syntax.Tuple)
@@ -115,7 +120,7 @@ func (b exprBinder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 		for _, r := range rows {
 			es = append(es, r[j])
 		}
-		group, err := eb.compileAlike(es, sc)
+		group, err := b.compileAlike(es, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -169,42 +174,43 @@ func (b exprBinder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	return x, nil
 }
 
-// compileTupleInQuery checks (X1, ..., Xk) [NOT] IN (<query>), as
-// compileInQuery checks X [NOT] IN (<query>): the query has k columns, and
-// the column at each place compares with the expression at that place.
-func (b exprBinder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name dberr.Msg, sc *scope) (*Expr, error) {
+// compileTupleInQueryTerm checks (X1, ..., Xk) [NOT] IN (<query>) and returns
+// the expression together with its pure semi-join candidate maker (nil for
+// NOT IN), as compileInQueryTerm checks X [NOT] IN (<query>): the query has k
+// columns, and the column at each place compares with the expression at that
+// place.
+func (b exprBinder) compileTupleInQueryTerm(e *syntax.In, left *syntax.Tuple, name dberr.Msg, sc *scope) (*Expr, semiMaker, error) {
 	k := len(left.Elems)
-	eb := exprBinder{s: b.s.withoutSemis()}
 	xs := make([]*Expr, k)
 	for j, el := range left.Elems {
-		if typerule.Rank(el) != typerule.OwnType {
+		if typerule.RankOf(el) != typerule.OwnType {
 			continue
 		}
-		x, err := eb.compile(el, sc)
+		x, err := b.compile(el, sc)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		xs[j] = x
 	}
 	q, err := queryBinder(b).subquery(e.Query, sc)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cols := q.Query.Columns
 	if len(cols) != k {
-		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the subquery at the offset %d of %s has %d columns, and the tuple on its left has %d", e.Query.At, name, len(cols), k))
+		return nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the subquery at the offset %d of %s has %d columns, and the tuple on its left has %d", e.Query.At, name, len(cols), k))
 	}
 	nullable := false
 	for j, el := range left.Elems {
 		if xs[j] == nil {
-			x, err := eb.compileAs(el, sc, typerule.Expect{T: cols[j].Type, Compare: true})
+			x, err := b.compileAs(el, sc, typerule.Expect{T: cols[j].Type, Compare: true})
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			xs[j] = x
 		}
 		if !typerule.Alike(xs[j].typ, cols[j].Type) {
-			return nil, typerule.Mismatch(el.Pos(), dberr.Sprintf("%s compares the values of the types %s and %s at the place %d of its tuples", name, dberr.IdentOf(xs[j].typ), dberr.IdentOf(cols[j].Type), j+1))
+			return nil, nil, typerule.Mismatch(el.Pos(), dberr.Sprintf("%s compares the values of the types %s and %s at the place %d of its tuples", name, dberr.IdentOf(xs[j].typ), dberr.IdentOf(cols[j].Type), j+1))
 		}
 		nullable = nullable || typerule.HoldsNull(xs[j].typ) || typerule.HoldsNull(cols[j].Type)
 	}
@@ -230,10 +236,11 @@ func (b exprBinder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name d
 		}
 		return opkernel.TruthValue(t), nil
 	}, xs...)
+	var makeSemi semiMaker
 	if !e.Not {
 		in.form = TupleInQueryForm{Left: xs, Query: q}
 		cross := b.s.ec.cross
-		b.s.ec.semis.record(in, func() (semiDraft, bool) { return planSemiIn(cross, xs, q, sc) })
+		makeSemi = func() (semiDraft, bool) { return planSemiIn(cross, xs, q, sc) }
 	}
-	return in, nil
+	return in, makeSemi, nil
 }

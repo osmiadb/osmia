@@ -82,11 +82,15 @@ type gate struct {
 	optional bool
 }
 
-// gateOf returns the place represented by ec.
+// gateOf returns the place that the binder checks.
 func gateOf(ec exprCtx) gate { return gate{in: ec.in, optional: ec.optional.IsSome()} }
 
-// prune drops the subqueries and paths of out that no gate reaches, and gives
-// the remaining ones their Index in discovery order.
+// prune drops the subqueries and the paths of out that no place of the
+// statement runs, and gives the others their Index in the order in which the
+// binder met them. A place runs when it is outside every subquery, or in a
+// subquery that a place runs. The subquery of a query of WITH that no item of
+// FROM names has no gate, so no place runs it, or the subqueries and the
+// paths inside it.
 func (g *passGates) prune(out *stmtOutput) {
 	memo := map[*BoundSubquery]bool{}
 	var runs func(gs []gate) bool
@@ -111,9 +115,10 @@ func (g *passGates) prune(out *stmtOutput) {
 	}
 }
 
-// resolveOptional sets Optional on each live subquery and path of out after
-// prune: a place runs only under an OPTIONAL item when every live gate reaching
-// it is optional or inside an optional subquery.
+// resolveOptional sets Optional of each subquery and of each path of out,
+// after prune: a place runs only under an OPTIONAL item when it is inside
+// one, or when its subquery runs only under such items. A place in a subquery
+// that prune dropped runs nothing.
 func (g *passGates) resolveOptional(out *stmtOutput) {
 	live := make(map[*BoundSubquery]bool, len(out.subqueries))
 	for _, q := range out.subqueries {
@@ -210,8 +215,9 @@ func (b queryBinder) subqueryWithInTarget(q *syntax.Query, sc *scope, target typ
 	return sq, nil
 }
 
-// runs records that the place described by ec runs sq, and propagates
-// volatility to the enclosing subquery.
+// runs records that the place that ec represents runs the subquery sq: the
+// place is a gate of sq, and the subquery that holds the place is Volatile
+// when sq is.
 func (g *passGates) runs(sq *BoundSubquery, ec exprCtx) {
 	if g.subqueryGates == nil {
 		g.subqueryGates = map[*BoundSubquery][]gate{}
@@ -230,7 +236,7 @@ func (b queryBinder) bindSubquery(q *syntax.Query, sc *scope, target types.Type)
 	}
 	sq := &BoundSubquery{}
 	b.s.out.subqueries = append(b.s.out.subqueries, sq)
-	subB := queryBinder{s: b.s.withoutSemis()}
+	subB := b
 	subB.s.ec.in = sq
 	inner := newScope(sc)
 	if target.NonNull().Complete() {
@@ -288,15 +294,16 @@ func oneColumn(q *BoundSubquery, what dberr.Msg, at int) (Column, error) {
 	return q.Query.Columns[0], nil
 }
 
-// compileExists checks EXISTS (subquery) in the scope sc. EXISTS is TRUE
+// compileExistsTerm checks EXISTS (subquery) in the scope sc and returns the
+// expression together with its pure semi-join candidate maker. EXISTS is TRUE
 // when the subquery has a row, and FALSE otherwise: it is never NULL. The
-// subquery stops at its first row, and can have any number of columns. It
-// has ExistsForm, and a semi-join reads its rows when the check of WHERE
-// makes one (semijoin.go).
-func (b queryBinder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
+// subquery stops at its first row, and can have any number of columns. It has
+// ExistsForm, and a semi-join reads its rows when the check of WHERE makes
+// one (semijoin.go).
+func (b queryBinder) compileExistsTerm(e *syntax.Exists, sc *scope) (*Expr, semiMaker, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var x *Expr
 	x = q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
@@ -318,8 +325,8 @@ func (b queryBinder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 	})
 	x.form = ExistsForm{}
 	cross := b.s.ec.cross
-	b.s.ec.semis.record(x, func() (semiDraft, bool) { return planSemiExists(cross, q, sc) })
-	return x, nil
+	makeSemi := func() (semiDraft, bool) { return planSemiExists(cross, q, sc) }
+	return x, makeSemi, nil
 }
 
 // columnsStruct constructs Struct(<col> <T>, ...) from a multi-column query's
@@ -342,7 +349,7 @@ func columnsStruct(cols []Column, colIDs []dberr.Ident, what dberr.Msg, at int) 
 }
 
 // compileScalarQuery checks a subquery that gives one value, in the scope sc.
-// A 1-column query of type T returns orNone(T) (NULL on 0 rows; the value on
+// A 1-column query of type T returns typerule.OrNone(T) (NULL on 0 rows; the value on
 // 1 row). A 2+-column query returns Nullable(Struct(...))
 // (NULL on 0 rows; a Struct of all columns on 1 row, charged against
 // computed_value and statement_memory). A second row fails with
@@ -397,29 +404,27 @@ func (b queryBinder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, e
 	return x, nil
 }
 
-// compileInQuery checks X [NOT] IN (subquery) in the scope sc. The
-// subquery has one column, whose values compare with X as the operands of
-// =, and IN follows the rule of IN with a list of those values: TRUE when X
-// = a value is TRUE, else UNKNOWN when X = a value is UNKNOWN, and FALSE
-// otherwise, also when the subquery has no row. NOT IN is its negation. X is
-// checked first unless it is a literal, which takes the type of the column.
-// The expression evaluates X, and then runs the subquery.
+// compileInQueryTerm checks X [NOT] IN (subquery) in the scope sc and returns
+// the expression together with its pure semi-join candidate maker (nil for
+// NOT IN). The subquery has one column, whose values compare with X as the
+// operands of =, and IN follows the rule of IN with a list of those values:
+// TRUE when X = a value is TRUE, else UNKNOWN when X = a value is UNKNOWN,
+// and FALSE otherwise, also when the subquery has no row. NOT IN is its
+// negation. X is checked first unless it is a literal, which takes the type
+// of the column. The expression evaluates X, and then runs the subquery.
 //
 // A fixed subquery gives the set of its values, which the statement keeps,
 // and IN looks X up in it. Another subquery runs at each evaluation, and
 // stops at the first value that X equals. A semi-join of IN that the
 // statement probes lazily runs its Probe instead (semijoin.go).
-func (b queryBinder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
-	name := dberr.Sprintf("the operator IN")
-	if e.Not {
-		name = dberr.Sprintf("the operator NOT IN")
-	}
-	eb := exprBinder{s: b.s.withoutSemis()}
+func (b queryBinder) compileInQueryTerm(e *syntax.In, sc *scope) (*Expr, semiMaker, error) {
+	name := inOpName(e.Not)
+	eb := exprBinder(b)
 	var x *Expr
 	var err error
-	if typerule.Rank(e.X) == typerule.OwnType {
+	if typerule.RankOf(e.X) == typerule.OwnType {
 		if x, err = eb.compile(e.X, sc); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var inTarget types.Type
@@ -428,19 +433,19 @@ func (b queryBinder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	}
 	q, err := b.subqueryWithInTarget(e.Query, sc, inTarget)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	col, err := oneColumn(q, dberr.Sprintf("the subquery of %s", name), e.Query.At)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if x == nil {
 		if x, err = eb.compileAs(e.X, sc, typerule.Expect{T: col.Type, Compare: true}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if !typerule.Alike(x.typ, col.Type) {
-		return nil, typerule.Mismatch(e.Query.At, dberr.Sprintf("%s compares values of the types %s and %s", name, dberr.IdentOf(x.typ), dberr.IdentOf(col.Type)))
+		return nil, nil, typerule.Mismatch(e.Query.At, dberr.Sprintf("%s compares values of the types %s and %s", name, dberr.IdentOf(x.typ), dberr.IdentOf(col.Type)))
 	}
 	var in *Expr
 	in = q.expr(typerule.Scalar(types.Bool, typerule.HoldsNull(x.typ) || typerule.HoldsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
@@ -464,12 +469,13 @@ func (b queryBinder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 		}
 		return opkernel.TruthValue(t), nil
 	}, x)
+	var makeSemi semiMaker
 	if !e.Not {
 		in.form = InQueryForm{X: x, Query: q}
 		cross := b.s.ec.cross
-		b.s.ec.semis.record(in, func() (semiDraft, bool) { return planSemiIn(cross, []*Expr{x}, q, sc) })
+		makeSemi = func() (semiDraft, bool) { return planSemiIn(cross, []*Expr{x}, q, sc) }
 	}
-	return in, nil
+	return in, makeSemi, nil
 }
 
 // in returns a IN the values of the rows of the subquery q, which runs for

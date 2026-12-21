@@ -279,7 +279,7 @@ func (b dmlBinder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, erro
 		if col.Default == nil || slices.Contains(targets, pos) {
 			continue
 		}
-		x, err := b.keptExpr(w, col, col.Default, ddlBinder(b).columnDefault)
+		x, err := keptExpr(w, col, col.Default, ddlBinder(b).columnDefault)
 		if err != nil {
 			return nil, err
 		}
@@ -298,7 +298,7 @@ func (b dmlBinder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 		if col.Generated == nil {
 			continue
 		}
-		x, err := b.keptExpr(w, col, col.Generated, func(d schemaDef, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+		x, err := keptExpr(w, col, col.Generated, func(d schemaDef, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
 			return ddlBinder(b).generatedReading(d, name, col, e, w.reads)
 		})
 		if err != nil {
@@ -313,7 +313,7 @@ func (b dmlBinder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 // row w keeps for the column col, with check. The statement that made the
 // column checked the expression, so a text that does not parse or bind is a
 // defect, which fails with INTERNAL.
-func (b dmlBinder) keptExpr(w writeRow, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
+func keptExpr(w writeRow, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
 	e, perr := syntax.ParseExpression(x.SQL)
 	if perr != nil {
 		return nil, dberr.Internal(fmt.Errorf("the object %d keeps an expression of the column %q that does not parse: %w", w.def.objectID(), col.Name, perr))

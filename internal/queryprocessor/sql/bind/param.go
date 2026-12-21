@@ -280,15 +280,19 @@ func (o *stmtOutput) unified(id int, occ []int) (ParamSpec, error) {
 	return spec, nil
 }
 
-// knownParam returns the unification of the specs of the occurrences of
-// the named parameter p met so far, and false when none was met.
-func (o *stmtOutput) knownParam(p *syntax.Param) (ParamSpec, bool, error) {
+// knownParam returns the unification of the specs of the occurrences of the
+// named parameter p that the binder met so far, or opt.None[ParamSpec]() when
+// it met none.
+func (o *stmtOutput) knownParam(p *syntax.Param) (opt.Val[ParamSpec], error) {
 	id, ok := o.paramIDs[p.Name]
 	if !ok || len(o.occurrences[id]) == 0 {
-		return ParamSpec{}, false, nil
+		return opt.None[ParamSpec](), nil
 	}
 	spec, err := o.unified(id, o.sortedOccurrences(id))
-	return spec, err == nil, err
+	if err != nil {
+		return opt.None[ParamSpec](), err
+	}
+	return opt.Some(spec), nil
 }
 
 // unifyParam returns the spec of the parameter $name that both the spec a of
@@ -346,7 +350,7 @@ func unifySpecs(name string, a, b ParamSpec) (ParamSpec, error) {
 // compileForParam checks e in sc, providing Expect{T: typ} only when e is a
 // parameter placeholder so literal typing rules for the clause are unchanged.
 func (b exprBinder) compileForParam(e syntax.Expr, sc *scope, typ types.Type) (*Expr, error) {
-	if typerule.Rank(e) == typerule.ParamOnly {
+	if typerule.RankOf(e) == typerule.ParamOnly {
 		return b.compileAs(e, sc, typerule.Expect{T: typ})
 	}
 	return b.compile(e, sc)

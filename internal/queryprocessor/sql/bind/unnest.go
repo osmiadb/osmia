@@ -178,10 +178,10 @@ func (b queryBinder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg sy
 		if ierr != nil {
 			return nil, ierr
 		}
-		if inferred && typerule.Rank(arg) >= typerule.TakesAll {
+		if inferred && typerule.RankOf(arg) >= typerule.TakesAll {
 			t0 := colTypes[0]
 			if types.CheckElement(t0) != nil {
-				if typerule.Rank(arg) == typerule.ParamOnly {
+				if typerule.RankOf(arg) == typerule.ParamOnly {
 					fieldName := colName
 					if _, perr := types.ParseName("field", fieldName); perr != nil {
 						fieldName = "_col0"
@@ -254,7 +254,7 @@ func (b queryBinder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc
 	if f.Columns[0].Type != nil {
 		colTypes = make([]types.Type, len(f.Columns))
 		for i, c := range f.Columns {
-			t, err := typerule.BindType(c.Type, ddlBinder(b).nominalType(b.s.cfg.catalog.Uses))
+			t, err := typerule.BindType(c.Type, b.s.out.nominalType(b.s.cfg.catalog.Uses))
 			if err != nil {
 				return nil, err
 			}
@@ -328,7 +328,7 @@ func (b queryBinder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc
 	// cannot be an Array element (Nullable, Array, or JSON), in which case
 	// the parameter is inferred as 1-field Array(Struct(<col1> <T1>)).
 	c0, t0 := colNames[0], colTypes[0]
-	if typerule.Rank(arg) < typerule.TakesAll {
+	if typerule.RankOf(arg) < typerule.TakesAll {
 		x, err := exprBinder(b).compile(arg, sc)
 		if err != nil {
 			return nil, false, err
@@ -355,7 +355,7 @@ func (b queryBinder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc
 	}
 
 	if types.CheckElement(t0) != nil {
-		if typerule.Rank(arg) == typerule.ParamOnly {
+		if typerule.RankOf(arg) == typerule.ParamOnly {
 			x, err := b.compileUnnestWrappedSingle(arg, sc, c0, t0)
 			if err != nil {
 				return nil, false, err

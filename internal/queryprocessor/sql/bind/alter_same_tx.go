@@ -26,7 +26,7 @@ func (b alterBinder) addIndex(s *syntax.SchemaAlteration, a *alteration) error {
 		return err
 	}
 	decl := &syntax.CreateTable{Name: a.name, Indexes: []*syntax.IndexDef{{At: s.ActionAt, Column: s.Column}}}
-	return ddlBinder(b).indexes(t, decl, a.full)
+	return indexes(t, decl, a.full)
 }
 
 // addTableConstraint binds ADD CONSTRAINT ... CHECK or UNIQUE on a table that
@@ -40,7 +40,7 @@ func (b alterBinder) addTableConstraint(s *syntax.SchemaAlteration, a *alteratio
 		return err
 	}
 	decl := &syntax.CreateTable{Name: a.name, Constraints: []*syntax.Constraint{s.Constraint}}
-	return ddlBinder(b).uniqueConstraints(t, decl, a.full)
+	return uniqueConstraints(t, decl, a.full)
 }
 
 // rebuildIndex binds REBUILD INDEX (<column>) into the table of a: the

@@ -80,16 +80,24 @@ type LinkHop struct {
 // LinkColumn describes a column of a target table reached by traversing one or
 // more LINK hops from a base table in the current query level.
 type LinkColumn struct {
+	// RelOffset is the starting slot offset of the origin relation in the
+	// current query level's row.
 	RelOffset int
-	RelAt     int
-	Hops      []LinkHop
-	ColPos    catalog.ColPos
-	Key       opt.Val[int]
+	// RelAt is the SQL byte offset of the origin relation.
+	RelAt int
+	// Hops are the LINK hops from the origin table to the target table.
+	Hops []LinkHop
+	// ColPos is the column position in the final hop's Target.Def.
+	ColPos catalog.ColPos
+	// Key is the index of ColPos in the key of the final hop's Target.Def
+	// that its link names when the final hop takes the key shortcut without
+	// reading Target.Def.
+	Key opt.Val[int]
 }
 
 // DirectLocalPos returns the local column position in the origin table when lc
 // is a 1-hop key-shortcut link column whose nullability cannot diverge from
-// that local column.
+// that local column (no other constituent column of the link is Nullable).
 func (lc LinkColumn) DirectLocalPos(relOffset int) (catalog.ColPos, bool) {
 	if lc.RelOffset != relOffset || len(lc.Hops) != 1 {
 		return 0, false
@@ -142,6 +150,9 @@ func newPrefetchSet(initial []PathPrefetch) prefetchSet {
 }
 
 func (s *prefetchSet) add(pf PathPrefetch) {
+	if s.seen == nil {
+		s.seen = map[int]bool{}
+	}
 	if s.seen[pf.Path.Index] {
 		return
 	}
@@ -160,6 +171,9 @@ func newRelPrefetchSet() relPrefetchSet {
 }
 
 func (s *relPrefetchSet) add(pf relPrefetch) {
+	if s.seen == nil {
+		s.seen = map[int]bool{}
+	}
 	if s.seen[pf.path.Index] {
 		return
 	}
@@ -169,6 +183,7 @@ func (s *relPrefetchSet) add(pf relPrefetch) {
 
 // linkHandle represents a resolved LINK step in a path or projection, before a
 // target column, further LINK, or multi-field projection .(...) is chosen.
+// A linkHandle is not a value expression by itself.
 type linkHandle struct {
 	rel          *relation
 	relScope     *scope
@@ -189,6 +204,13 @@ type linkHandle struct {
 	prefetches   []PathPrefetch
 }
 
+// shortcut returns the position of the column col in the key of the target
+// of h that its link names when a read of col takes its value from the keys
+// of h without the read of the target row, and opt.None[int]() otherwise.
+// Only an ENFORCED link takes the shortcut: its target row exists, with the
+// values of the keys of h in the columns of that key. The target row of a
+// default LINK can be missing, and then each column of it is NULL, so a read
+// of any column of it reads the row.
 func (h *linkHandle) shortcut(col catalog.ColumnID) opt.Val[int] {
 	if !h.link.Enforced {
 		return opt.None[int]()
@@ -200,8 +222,14 @@ func (h *linkHandle) shortcut(col catalog.ColumnID) opt.Val[int] {
 	return opt.None[int]()
 }
 
+// orNull reports whether a value that h reaches can be NULL for h alone: a
+// constituent column of h can be NULL, or the target row of a default LINK
+// can be missing.
 func (h *linkHandle) orNull() bool { return h.nullable || !h.link.Enforced }
 
+// missing returns the result of a read of the path p of h whose target row
+// is missing: NULL for a default LINK, and for an ENFORCED one the error that
+// missingTarget gives.
 func missing(enforced bool, p *Path) error {
 	if enforced {
 		return missingTarget(p)
@@ -209,6 +237,9 @@ func missing(enforced bool, p *Path) error {
 	return nil
 }
 
+// nesting returns the number of levels of nesting around a step of a path in
+// the scope s, whose name is at the level of nesting depth: depth, plus the
+// items of FROM of the query of each enclosing level.
 func (s *scope) nesting(depth int) int {
 	for sc := s; sc != nil && sc.level != nil; sc = sc.parent {
 		depth += sc.level.items
@@ -216,10 +247,17 @@ func (s *scope) nesting(depth int) int {
 	return depth
 }
 
+// bareLinkError returns INVALID_REQUEST when a LINK is used directly as a
+// value without following a column, further LINK, or multi-field projection
+// .(...).
 func bareLinkError(h *linkHandle) error {
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s at the offset %d is not a value; follow it with .<column>, .<link>, or .(...)", h.pathIdent, h.at))
 }
 
+// startLink resolves a table-level LINK lnk on relation rel (at scope
+// defScope, nesting level lvl) into a linkHandle. It enforces kept-expression
+// rules, table access checks, constituent column resolution (including GROUP
+// BY), and records UseLink.
 func (b pathBinder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.Link, at int) (*linkHandle, error) {
 	if rel.asyncEvent {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d follows the LINK %s of the event, whose rows are in the partition of the receiver; read them in a transaction of the receiver", at, dberr.IdentOf(*lnk)))
@@ -292,6 +330,9 @@ func (b pathBinder) startLink(defScope *scope, lvl int, rel *relation, lnk *cata
 	}, nil
 }
 
+// resolveTenant returns the expression reading the origin row's tenant column
+// when a cross-tenant query traverses into a TENANT KEY target table, or nil
+// otherwise.
 func (b pathBinder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, error) {
 	if !target.EveryTenant() {
 		return nil, nil
@@ -310,6 +351,9 @@ func (b pathBinder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, e
 	return txExpr, nil
 }
 
+// followLinkStep advances a linkHandle h by one name: either a column on the
+// target table (returning an *Expr) or a further LINK on the target table
+// (returning the next *linkHandle).
 func (b pathBinder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc *scope) (*Expr, *linkHandle, error) {
 	if pos, ok := h.targetDef.ColumnIndexByName(name.Name); ok {
 		x, err := b.linkColumn(h, pos, name.At, depth, sc)
@@ -322,6 +366,12 @@ func (b pathBinder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int,
 	return nil, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(h.targetSchema+"."+h.targetObject), dberr.IdentOf(name)))
 }
 
+// linkColumn resolves column pos of h.targetDef from linkHandle h. The
+// columns of the key of the target that an ENFORCED link names take the key
+// shortcut without reading the target table, while still checking all
+// constituent columns of a nullable link and short-circuiting to NULL if any
+// constituent column is NULL. Every other column reads the target row, and a
+// missing row of a default LINK gives NULL.
 func (b pathBinder) linkColumn(h *linkHandle, pos catalog.ColPos, at, depth int, sc *scope) (*Expr, error) {
 	col := h.targetDef.Columns[pos]
 	typ := col.Type
@@ -420,11 +470,24 @@ func (b pathBinder) linkColumn(h *linkHandle, pos catalog.ColPos, at, depth int,
 	return x, nil
 }
 
+// keyShortcut is the key of an expression that a step to a primary key column
+// of the target of an ENFORCED link takes from the keys of the link. key is
+// the expression whose value it takes, which is no shortcut itself. checks,
+// for a link with a Nullable constituent column, are the expressions whose
+// NULL makes it NULL, none of them a shortcut, key among them; it is nil for
+// a link without one.
 type keyShortcut struct {
 	key    *Expr
 	checks []*Expr
 }
 
+// shortcutKey returns the expression of the type typ that takes the value of
+// keys[pkIdx], the keys of an ENFORCED link, and NULL when nullable and one
+// of keys is NULL. A run of such steps, as x.l.l.l.id through tables whose
+// primary keys link each to the next, never nests: the expression takes the
+// value of the key below the run, and checks the flat list of the expressions
+// below it, so its evaluation and each walk of its operands use a bounded
+// stack and time, however long the run is.
 func shortcutKey(typ types.Type, keys []*Expr, pkIdx int, nullable bool) *Expr {
 	key := keys[pkIdx]
 	if sk, ok := key.shortcut.Get(); ok {
@@ -471,6 +534,8 @@ func shortcutKey(typ types.Type, keys []*Expr, pkIdx int, nullable bool) *Expr {
 	return x
 }
 
+// stepLink advances linkHandle h through a further LINK nextLnk defined on
+// h.targetDef.
 func (b pathBinder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc *scope) (*linkHandle, error) {
 	if err := b.s.ec.rule.path(at); err != nil {
 		return nil, err
@@ -556,6 +621,9 @@ func (b pathBinder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int
 	}, nil
 }
 
+// evalTenantID evaluates tenantExpr (when non-nil), the tenant column of the
+// row that follows the path p, and validates it as a tenant ID of the tenant
+// type of the target of p, which is the tenant type of the row.
 func evalTenantID(p *Path, tenantExpr *Expr, relIdent dberr.Ident, row []types.Value, env *Env) (string, error) {
 	if tenantExpr == nil {
 		return "", nil
@@ -572,6 +640,8 @@ func evalTenantID(p *Path, tenantExpr *Expr, relIdent dberr.Ident, row []types.V
 	return s, nil
 }
 
+// missingTarget returns the REFERENCE_VIOLATION error of the path p, whose
+// target has no row of the value of its last LINK.
 func missingTarget(p *Path) error {
 	originID := qualifiedIdent(p.OriginTable)
 	linkID := nameIdent("link", p.LinkName)
@@ -580,6 +650,8 @@ func missingTarget(p *Path) error {
 		dberr.FieldIdent(reasons.MetadataLink, linkID))
 }
 
+// linkTarget returns the definition of the target table of lnk, and the names
+// of its namespace and of the table.
 func (b pathBinder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, string, error) {
 	def, err := b.linkDefinition(lnk.TargetTable)
 	if err != nil {
@@ -592,6 +664,7 @@ func (b pathBinder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, strin
 	return def, schema, lnk.TargetName, nil
 }
 
+// linkDefinition returns the definition of the target table id of a LINK.
 func (b pathBinder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 	if b.s.ec.rule != nil {
 		if t, ok := b.s.ec.rule.def.table(); ok && t.ID == id {
@@ -609,6 +682,8 @@ func (b pathBinder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) 
 	return def, nil
 }
 
+// pathTable returns the table def, the target of a path, in the TenantScope
+// of the request, as useTable gives a table that a statement names.
 func (b pathBinder) pathTable(def *catalog.Table, schema, object string) Table {
 	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("table", object))}, Scoped: b.s.cfg.scope.TenantType.IsSome(), Schema: schema, Object: object, As: object}
 }
@@ -620,6 +695,8 @@ func (g *passGates) addPathGate(p *Path, ec exprCtx) {
 	g.pathGates[p] = append(g.pathGates[p], gateOf(ec))
 }
 
+// path returns the deduplicated Path of the statement for linkHandle h,
+// updating First to the earliest SQL offset that reads h's target table.
 func (b pathBinder) path(h *linkHandle, at int) *Path {
 	key := pathKey{at: h.rel.at, name: h.pathName}
 	if p, ok := b.s.pass.pathByKey[key]; ok {
@@ -648,6 +725,8 @@ func (b pathBinder) path(h *linkHandle, at int) *Path {
 	return p
 }
 
+// reads records that the statement reads the column at the position pos of
+// the target of p through p, or every column for a negative pos.
 func (p *Path) reads(pos int) {
 	switch {
 	case p.AllColumns:

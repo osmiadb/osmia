@@ -35,7 +35,9 @@ func (b dmlBinder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning
 	if items == nil {
 		return Returning{}, nil
 	}
-	res, err := queryBinder(b).selectItems(items, sc, false)
+	qb := queryBinder(b)
+	qb.s.ec.returning = true
+	res, err := qb.selectItems(items, sc)
 	if err != nil {
 		return Returning{}, err
 	}

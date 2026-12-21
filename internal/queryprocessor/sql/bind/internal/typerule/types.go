@@ -7,6 +7,8 @@
 //     bound expressions, or evaluation environments.
 //   - LiteralResult is a sealed union dispatched via MatchLiteralResult and
 //     LiteralResultCases.
+//   - ArithParamResult is a sealed union dispatched via MatchArithParamResult
+//     and ArithParamResultCases.
 package typerule
 
 import (
@@ -39,17 +41,30 @@ type Expect struct {
 	BaseArg bool
 }
 
-// Operand ranks control how strongly an expression adopts its sibling's type.
+// OperandRank controls how strongly an expression adopts its sibling's type.
 // Lower ranks bind first and provide expected types to higher ranks.
+type OperandRank uint8
+
+// The ranks of the operands of a comparison: how much of its type an operand
+// takes from the other. The operand of the lower rank is checked first, and
+// the other expects its type.
 const (
-	OwnType = iota
+	// OwnType is an operand with a type of its own: a column or a general
+	// expression.
+	OwnType OperandRank = iota
+	// ZoneOnly is a typed literal or a zero-argument generator call
+	// (uuidv7, uuidv4, NOW): it takes only a matching nominal type from its
+	// place.
 	ZoneOnly
+	// TakesAll is a literal that takes its type from its place.
 	TakesAll
+	// ParamOnly is a '?' parameter placeholder, which always takes its type
+	// from its static context.
 	ParamOnly
 )
 
-// Rank returns the operand rank of e.
-func Rank(e syntax.Expr) int {
+// RankOf returns the operand rank of e.
+func RankOf(e syntax.Expr) OperandRank {
 	switch e := e.(type) {
 	case *syntax.Param:
 		return ParamOnly
@@ -268,15 +283,16 @@ func Unify(a, b types.Type) (types.Type, bool) {
 		}
 		return types.Type{}, false
 	}
-	t, ok := UnifyNonNull(a.NonNull(), b.NonNull())
+	t, ok := unifyNonNull(a.NonNull(), b.NonNull())
 	if ok && (a.Nullable() || b.Nullable()) && types.CheckNullable(t) == nil {
 		t, _ = types.NullableOf(t)
 	}
 	return t, ok
 }
 
-// UnifyNonNull unifies two complete non-Nullable types of the same kind.
-func UnifyNonNull(a, b types.Type) (types.Type, bool) {
+// unifyNonNull is Unify of the whole types a and b of one kind, neither of
+// them Nullable.
+func unifyNonNull(a, b types.Type) (types.Type, bool) {
 	switch a.Kind() {
 	case types.Nominal:
 		if !a.Equal(b) {
@@ -436,8 +452,9 @@ func OrMsgList(ws []dberr.Msg) dberr.Msg {
 	return dberr.Sprintf("%s, or %s", out, ws[len(ws)-1])
 }
 
-// Arity holds the parameter count structure of a function form.
-type Arity struct{ Fixed, Optional, Group int }
+// Arity is the numbers of the parameters of a form: fixed ones, and then one
+// optional parameter or a group that repeats.
+type Arity struct{ fixed, optional, group int }
 
 // ArityOf computes the Arity of form.
 func ArityOf(form functions.Form) Arity {
@@ -445,38 +462,38 @@ func ArityOf(form functions.Form) Arity {
 	for _, p := range form.Params() {
 		switch {
 		case p.Optional():
-			a.Optional++
+			a.optional++
 		case p.Variadic():
-			a.Group++
+			a.group++
 		default:
-			a.Fixed++
+			a.fixed++
 		}
 	}
 	return a
 }
 
-// TakesMsg reports whether n arguments fit a, returning the expected count
-// description when false.
+// TakesMsg reports whether a call with n arguments fits a; when it does not,
+// it returns the numbers of arguments that a takes.
 func (a Arity) TakesMsg(n int) (dberr.Msg, bool) {
 	switch {
-	case a.Group == 1 && n < a.Fixed:
-		return dberr.Sprintf("%d or more", a.Fixed), false
-	case a.Group > 1 && (n < a.Fixed || (n-a.Fixed)%a.Group != 0):
-		return dberr.Sprintf("groups of %d", a.Group), false
-	case a.Group == 0 && a.Optional > 0 && (n < a.Fixed || n > a.Fixed+a.Optional):
-		return dberr.Sprintf("%d to %d", a.Fixed, a.Fixed+a.Optional), false
-	case a.Group == 0 && a.Optional == 0 && n != a.Fixed:
-		return dberr.Sprintf("%d", a.Fixed), false
+	case a.group == 1 && n < a.fixed:
+		return dberr.Sprintf("%d or more", a.fixed), false
+	case a.group > 1 && (n < a.fixed || (n-a.fixed)%a.group != 0):
+		return dberr.Sprintf("groups of %d", a.group), false
+	case a.group == 0 && a.optional > 0 && (n < a.fixed || n > a.fixed+a.optional):
+		return dberr.Sprintf("%d to %d", a.fixed, a.fixed+a.optional), false
+	case a.group == 0 && a.optional == 0 && n != a.fixed:
+		return dberr.Sprintf("%d", a.fixed), false
 	}
 	return dberr.Msg{}, true
 }
 
-// Param returns the parameter index matching argument i.
+// Param returns the index of the parameter of the argument i.
 func (a Arity) Param(i int) int {
-	if a.Group == 0 || i < a.Fixed {
+	if a.group == 0 || i < a.fixed {
 		return i
 	}
-	return a.Fixed + (i-a.Fixed)%a.Group
+	return a.fixed + (i-a.fixed)%a.group
 }
 
 // NominalArgs reports which scalar functions accept nominal types over their
@@ -521,8 +538,8 @@ var NominalArgs = functions.NewFunctionTable(functions.Cases[bool]{
 	UnsettledEvents:     false,
 })
 
-// QuotientScale is the least scale of a DECIMAL quotient for / and avg.
-const QuotientScale = 9
+// quotientScale is the least scale of a DECIMAL quotient, of / and of avg.
+const quotientScale = 9
 
 var maxDecimalTable = sync.OnceValue(func() [decimal.MaxDigits + 1]types.Type {
 	var tbl [decimal.MaxDigits + 1]types.Type
@@ -565,7 +582,7 @@ func ResultType(r sqltypes.Result, ts []types.Type, roundScale func() (int, erro
 	case sqltypes.ResultRuleSum:
 		typ = DecimalType(ts[0].Scale())
 	case sqltypes.ResultRuleAvg:
-		typ = DecimalType(max(ts[0].Scale(), QuotientScale))
+		typ = DecimalType(max(ts[0].Scale(), quotientScale))
 		if ts[0].Kind() == types.Float64 {
 			typ = ts[0]
 		}
@@ -574,7 +591,7 @@ func ResultType(r sqltypes.Result, ts []types.Type, roundScale func() (int, erro
 	case sqltypes.ResultRuleDecimalMultiply:
 		typ = DecimalType(min(ts[0].Scale()+ts[1].Scale(), decimal.MaxDigits))
 	case sqltypes.ResultRuleDecimalDivide:
-		typ = DecimalType(max(ts[0].Scale(), ts[1].Scale(), QuotientScale))
+		typ = DecimalType(max(ts[0].Scale(), ts[1].Scale(), quotientScale))
 	case sqltypes.ResultRuleNonNull:
 		typ = ts[0].NonNull()
 	}
@@ -584,14 +601,21 @@ func ResultType(r sqltypes.Result, ts []types.Type, roundScale func() (int, erro
 	return typ, nil
 }
 
-// ArithOperators maps each binary arithmetic syntax operator to its generated
-// operators.Operator.
-var ArithOperators = map[syntax.BinaryOp]operators.Operator{
+// arithOperators holds the operator of the list of the operators of each
+// binary arithmetic operator of the syntax.
+var arithOperators = map[syntax.BinaryOp]operators.Operator{
 	syntax.OpAdd: operators.Add,
 	syntax.OpSub: operators.Subtract,
 	syntax.OpMul: operators.Multiply,
 	syntax.OpDiv: operators.Divide,
 	syntax.OpMod: operators.Modulo,
+}
+
+// ArithOperator returns the generated operators.Operator for arithmetic
+// syntax operator op.
+func ArithOperator(op syntax.BinaryOp) (operators.Operator, bool) {
+	o, ok := arithOperators[op]
+	return o, ok
 }
 
 // ArithOpMsg returns the SQL symbol message for an arithmetic binary operator.
@@ -665,31 +689,104 @@ func ArithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) Expect {
 	return Expect{}
 }
 
-// ArithParamCandidates returns the unique candidate operand types for a
-// parameter operand of op when the sibling operand has type known.
-func ArithParamCandidates(op syntax.BinaryOp, known types.Type, knownFirst bool) (fixed Expect, cands []sqltypes.Type, ok bool) {
+// ArithParamResult is the sealed outcome of inferring candidate operand types
+// for a parameter operand of a binary arithmetic operator.
+type ArithParamResult interface {
+	arithParamResult()
+	accept(v arithParamResultVisitor)
+}
+
+// ArithParamFixed holds the single uniquely determined expected type.
+//
+//exhaustruct:enforce
+type ArithParamFixed struct {
+	Expect Expect
+}
+
+// ArithParamAmbiguous holds multiple candidate SQL types that a parameter may
+// unify with based on its occurrences elsewhere.
+//
+//exhaustruct:enforce
+type ArithParamAmbiguous struct {
+	Candidates []sqltypes.Type
+}
+
+// ArithParamNone indicates the operator places no usable type constraint on
+// the parameter.
+//
+//exhaustruct:enforce
+type ArithParamNone struct{}
+
+func (ArithParamFixed) arithParamResult()     {}
+func (ArithParamAmbiguous) arithParamResult() {}
+func (ArithParamNone) arithParamResult()      {}
+
+func (r ArithParamFixed) accept(v arithParamResultVisitor)     { v.fixed(r) }
+func (r ArithParamAmbiguous) accept(v arithParamResultVisitor) { v.ambiguous(r) }
+func (r ArithParamNone) accept(v arithParamResultVisitor)      { v.none(r) }
+
+type arithParamResultVisitor interface {
+	fixed(ArithParamFixed)
+	ambiguous(ArithParamAmbiguous)
+	none(ArithParamNone)
+}
+
+type arithParamResultMatcher[R any] struct {
+	cases ArithParamResultCases[R]
+	out   R
+}
+
+func (m *arithParamResultMatcher[R]) fixed(r ArithParamFixed)         { m.out = m.cases.Fixed(r) }
+func (m *arithParamResultMatcher[R]) ambiguous(r ArithParamAmbiguous) { m.out = m.cases.Ambiguous(r) }
+func (m *arithParamResultMatcher[R]) none(r ArithParamNone)           { m.out = m.cases.None(r) }
+
+// ArithParamResultCases holds one handler for each ArithParamResult variant.
+//
+//exhaustruct:enforce
+type ArithParamResultCases[R any] struct {
+	Fixed     func(ArithParamFixed) R
+	Ambiguous func(ArithParamAmbiguous) R
+	None      func(ArithParamNone) R
+}
+
+// MatchArithParamResult runs the handler in c matching r.
+func MatchArithParamResult[R any](r ArithParamResult, c ArithParamResultCases[R]) R {
+	m := &arithParamResultMatcher[R]{cases: c}
+	r.accept(m)
+	return m.out
+}
+
+// ArithParamCandidates returns the sealed candidate operand types for a
+// parameter operand of op when the sibling operand has type known (before the
+// parameter when knownFirst is true).
+func ArithParamCandidates(op syntax.BinaryOp, known types.Type, knownFirst bool) ArithParamResult {
 	t := known.NonNull()
 	if t.Kind() == 0 || t.Kind() == types.Decimal {
-		return Expect{}, nil, false
+		return ArithParamNone{}
 	}
 	if t.Kind() == types.Nominal {
 		base, hasBase := t.BaseType()
 		if !hasBase || base.Kind() != types.Timestamp && base.Kind() != types.Date {
-			return Expect{}, nil, false
+			return ArithParamNone{}
 		}
 		if !knownFirst {
 			if op != syntax.OpSub {
-				return Expect{}, nil, false
+				return ArithParamNone{}
 			}
-			return Expect{T: t}, nil, true
+			return ArithParamFixed{Expect: Expect{T: t}}
 		}
 		t = base
 	}
 	k, hasSQL := t.Kind().SQLType()
 	if !hasSQL {
-		return Expect{}, nil, false
+		return ArithParamNone{}
 	}
-	for _, f := range ArithOperators[op].Forms() {
+	arithOp, ok := ArithOperator(op)
+	if !ok {
+		return ArithParamNone{}
+	}
+	var cands []sqltypes.Type
+	for _, f := range arithOp.Forms() {
 		ts := f.Operands()
 		switch {
 		case knownFirst && ts[0] == k:
@@ -699,10 +796,14 @@ func ArithParamCandidates(op syntax.BinaryOp, known types.Type, knownFirst bool)
 		}
 	}
 	cands = slices.Compact(cands)
-	if len(cands) == 1 {
-		return Expect{T: TypeOf(cands[0])}, nil, true
+	switch len(cands) {
+	case 0:
+		return ArithParamNone{}
+	case 1:
+		return ArithParamFixed{Expect: Expect{T: TypeOf(cands[0])}}
+	default:
+		return ArithParamAmbiguous{Candidates: cands}
 	}
-	return Expect{}, cands, false
 }
 
 // NominalOperands unwraps nominal types on step s to their base types where

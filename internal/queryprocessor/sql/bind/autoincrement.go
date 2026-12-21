@@ -16,7 +16,7 @@ import (
 // value of the column. It is not the tenant column: an INSERT fills the
 // tenant column with the tenant ID of the transaction, and the counter of a
 // table with a tenant column is a counter of each tenant.
-func (b ddlBinder) autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, full string) error {
+func autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	for i, c := range s.Columns {
 		if !c.AutoIncrement {
 			continue

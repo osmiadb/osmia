@@ -912,12 +912,14 @@ func (b eventBinder) committedReturning(items []*syntax.SelectItem, r *relation,
 func (b eventBinder) returningOf(items []*syntax.SelectItem, r *relation, committed, refused []int) (Returning, []bool, error) {
 	sc := newScope(nil)
 	sc.put(r)
+	qb := queryBinder(b)
+	qb.s.ec.returning = true
 	var out Returning
 	var deferred []bool
 	for _, item := range items {
 		sc.level.reads = map[int]bool{}
 		subqueries, paths := len(b.s.out.subqueries), len(b.s.out.paths)
-		res, err := queryBinder(b).selectItems([]*syntax.SelectItem{item}, sc, false)
+		res, err := qb.selectItems([]*syntax.SelectItem{item}, sc)
 		if err != nil {
 			return Returning{}, nil, err
 		}

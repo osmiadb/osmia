@@ -272,7 +272,7 @@ func (b callBinder) compileAggregate(form functions.Form, e *syntax.Call, sc *sc
 		deps = a.Arg.Deps
 	}
 	if e.Filter != nil {
-		if a.Filter, err = (exprBinder{s: b.s.withoutSemis()}).condition(e.Filter, g.rows, "FILTER"); err != nil {
+		if a.Filter, err = exprBinder(b).condition(e.Filter, g.rows, "FILTER"); err != nil {
 			return nil, err
 		}
 		deps = deps.and(a.Filter.Deps)

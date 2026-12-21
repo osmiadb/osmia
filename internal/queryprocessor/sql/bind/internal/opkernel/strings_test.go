@@ -1,4 +1,4 @@
-package bind
+package opkernel
 
 import (
 	"errors"
@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
 )
 
 // A case mapping whose result has exactly the size of the limit succeeds,
@@ -19,23 +18,23 @@ import (
 func TestACaseMappingThatGrowsOverTheLimitFails(t *testing.T) {
 	// The result of k characters has 3k bytes, and a STRING of n bytes
 	// takes account.BytesMemorySize(n).
-	k := (opkernel.ComputedMax - account.ValueSlotBytes) / 3
-	pad := opkernel.ComputedMax - account.ValueSlotBytes - 3*k
-	if account.BytesMemorySize(3*k+pad) != opkernel.ComputedMax {
-		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", 3*k+pad, account.BytesMemorySize(3*k+pad), opkernel.ComputedMax)
+	k := (computedMax - account.ValueSlotBytes) / 3
+	pad := computedMax - account.ValueSlotBytes - 3*k
+	if account.BytesMemorySize(3*k+pad) != computedMax {
+		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", 3*k+pad, account.BytesMemorySize(3*k+pad), computedMax)
 	}
 	s := strings.Repeat("Ⱥ", k) + strings.Repeat("a", pad)
-	got, err := opkernel.MapCase(s, unicode.ToLower, dberr.Sprintf("the function lower"), 7)
+	got, err := MapCase(s, unicode.ToLower, dberr.Sprintf("the function lower"), 7)
 	if err != nil {
-		t.Fatalf("a result of exactly %d bytes: %v, want no error", opkernel.ComputedMax, err)
+		t.Fatalf("a result of exactly %d bytes: %v, want no error", computedMax, err)
 	}
 	if want := strings.Repeat("ⱥ", k) + strings.Repeat("a", pad); got != want {
 		t.Errorf("the result of %d bytes is not the lower case of the argument", len(got))
 	}
-	_, err = opkernel.MapCase(s+"a", unicode.ToLower, dberr.Sprintf("the function lower"), 7)
+	_, err = MapCase(s+"a", unicode.ToLower, dberr.Sprintf("the function lower"), 7)
 	var e *dberr.Error
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded {
-		t.Fatalf("a result of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", opkernel.ComputedMax+1, err)
+		t.Fatalf("a result of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", computedMax+1, err)
 	}
 	if !strings.Contains(e.Error(), "the function lower at the offset 7") {
 		t.Errorf("the message %q does not name the function and its offset", e.Error())
@@ -60,7 +59,7 @@ func TestSubstringCountsCharacters(t *testing.T) {
 		{"日本語", 2, 0, ""},
 		{"", 1, 1, ""},
 	} {
-		if got := opkernel.SubstringOf(c.s, c.start, c.length); got != c.want {
+		if got := SubstringOf(c.s, c.start, c.length); got != c.want {
 			t.Errorf("SubstringOf(%q, %d, %d) = %q, want %q", c.s, c.start, c.length, got, c.want)
 		}
 	}

@@ -12,10 +12,10 @@
 //     callback decrements changes and wakes a waiting Fail instead of
 //     deadlocking.
 //   - Lock hierarchy and non-reentrancy: callers of Fail may hold an outer
-//     lock (such as a store mutex). Therefore Begin, End, Run, and onBroken
-//     must never acquire any outer lock held by a caller of Fail, and callers
-//     must never call Fail while inside Begin/End or Run (which would wait
-//     forever for changes to drop to zero).
+//     lock (such as a store mutex). Therefore the operation between Begin and
+//     End (fn of Run) and onBroken must never acquire any outer lock held by a
+//     caller of Fail, and callers must never call Fail while inside Begin/End
+//     or Run (which would wait forever for changes to drop to zero).
 package iogate
 
 import (

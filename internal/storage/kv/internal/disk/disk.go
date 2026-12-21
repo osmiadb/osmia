@@ -77,20 +77,22 @@ func (d *FS) Fail(err error) error {
 
 // runWrite runs fn as an operation that changes the disk. If the FS is
 // already broken, runWrite returns the first error without calling fn or
-// writeFailed.
-func (d *FS) runWrite(what string, fn func() error) error {
-	ran := false
-	err := d.gate.Run(func() error {
-		ran = true
-		return fn()
-	})
-	if !ran {
+// what. End runs in callGated before writeFailed so Fail can drain in-flight
+// operations without deadlocking.
+func (d *FS) runWrite(fn func() error, what func() string) error {
+	if err := d.gate.Begin(); err != nil {
 		return err
 	}
+	err := d.callGated(fn)
 	if err != nil {
-		return d.writeFailed(what, err)
+		return d.writeFailed(what(), err)
 	}
 	return nil
+}
+
+func (d *FS) callGated(fn func() error) error {
+	defer d.gate.End()
+	return fn()
 }
 
 // writeFailed breaks the FS with the failure of an operation that changes
@@ -116,11 +118,11 @@ func (d *FS) readFailed(what string, err error) error {
 // Create makes a new file at name, and returns a Writer of it.
 func (d *FS) Create(name string) (*Writer, error) {
 	var f vfs.File
-	err := d.runWrite("create the file "+name, func() error {
+	err := d.runWrite(func() error {
 		var cerr error
 		f, cerr = d.fs.Create(name)
 		return cerr
-	})
+	}, func() string { return "create the file " + name })
 	if err != nil {
 		return nil, err
 	}
@@ -129,50 +131,45 @@ func (d *FS) Create(name string) (*Writer, error) {
 
 // Mkdir makes the directory at name.
 func (d *FS) Mkdir(name string) error {
-	return d.runWrite("make the directory "+name, func() error {
+	return d.runWrite(func() error {
 		return d.fs.Mkdir(name)
-	})
+	}, func() string { return "make the directory " + name })
 }
 
 // Rename renames the file at oldname to newname.
 func (d *FS) Rename(oldname, newname string) error {
-	return d.runWrite("rename the file "+oldname+" to "+newname, func() error {
+	return d.runWrite(func() error {
 		return d.fs.Rename(oldname, newname)
-	})
+	}, func() string { return "rename the file " + oldname + " to " + newname })
 }
 
 // Remove removes the file or the empty directory at name.
 func (d *FS) Remove(name string) error {
-	return d.runWrite("remove "+name, func() error {
+	return d.runWrite(func() error {
 		return d.fs.Remove(name)
-	})
+	}, func() string { return "remove " + name })
 }
 
 // SyncDir makes the names in the directory at name durable.
 func (d *FS) SyncDir(name string) error {
-	ran := false
-	what := ""
-	err := d.gate.Run(func() error {
-		ran = true
-		dir, oerr := d.fs.OpenDir(name)
-		if oerr != nil {
-			what = "open the directory " + name + " to sync it"
-			return oerr
+	openFailed := false
+	return d.runWrite(func() error {
+		dir, err := d.fs.OpenDir(name)
+		if err != nil {
+			openFailed = true
+			return err
 		}
 		serr := dir.Sync()
 		if cerr := dir.Close(); serr == nil {
 			serr = cerr
 		}
-		what = "sync the directory " + name
 		return serr
+	}, func() string {
+		if openFailed {
+			return "open the directory " + name + " to sync it"
+		}
+		return "sync the directory " + name
 	})
-	if !ran {
-		return err
-	}
-	if err != nil {
-		return d.writeFailed(what, err)
-	}
-	return nil
 }
 
 // Open opens the file at name to read it.
@@ -243,30 +240,23 @@ func (w *Writer) Size() int64 { return w.size }
 
 // Write writes all of p at the end of the file.
 func (w *Writer) Write(p []byte) error {
-	ran := false
 	var n int
-	err := w.d.gate.Run(func() error {
-		ran = true
+	return w.d.runWrite(func() error {
 		var werr error
 		n, werr = w.f.Write(p)
+		w.size += int64(n)
+		if werr == nil && n < len(p) {
+			return io.ErrShortWrite
+		}
 		return werr
+	}, func() string {
+		return fmt.Sprintf("write %d bytes at the offset %d of the file %s", len(p), w.size-int64(n), w.name)
 	})
-	if !ran {
-		return err
-	}
-	w.size += int64(n)
-	if err == nil && n < len(p) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
-		return w.d.writeFailed(fmt.Sprintf("write %d bytes at the offset %d of the file %s", len(p), w.size-int64(n), w.name), err)
-	}
-	return nil
 }
 
 // Sync makes the bytes of the file durable.
 func (w *Writer) Sync() error {
-	return w.d.runWrite("sync the file "+w.name, w.f.Sync)
+	return w.d.runWrite(w.f.Sync, func() string { return "sync the file " + w.name })
 }
 
 // Close closes the file. After the FS broke, Close still closes the file, so

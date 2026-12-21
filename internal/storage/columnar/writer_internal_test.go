@@ -64,6 +64,17 @@ func TestRowGroupBuilderResetRetainsCapacityAndClearsState(t *testing.T) {
 			bufCap, rawBufCap, spansCap, rowIDsCap, pksStrsCap, pksDataCap, kvCap, col0Cap, col1StrsCap, col1DataCap)
 	}
 
+	bufPtr := &rg.buf[0]
+	rawBufPtr := &rg.rawBuf[0]
+	spansPtr := &rg.spans[0]
+	rowIDsPtr := &rg.rowIDs.rowIDs[0]
+	pksStrsPtr := &rg.pks.strs[0]
+	pksDataPtr := &rg.pks.strData[0]
+	kvPtr := &rg.kv.u64[0]
+	col0Ptr := &rg.cols[0].blk.i64[0]
+	col1StrsPtr := &rg.cols[1].blk.strs[0]
+	col1DataPtr := &rg.cols[1].blk.strData[0]
+
 	rg.reset()
 
 	if rg.rows != 0 || rg.spanBytes != 0 || len(rg.spans) != 0 || len(rg.buf) != 0 || len(rg.rawBuf) != 0 {
@@ -94,12 +105,89 @@ func TestRowGroupBuilderResetRetainsCapacityAndClearsState(t *testing.T) {
 		t.Fatalf("repeated reset dropped scratch capacity: buf=%d/%d rawBuf=%d/%d", cap(rg.buf), bufCap, cap(rg.rawBuf), rawBufCap)
 	}
 
-	// Refilling after reset reuses retained backing slices without allocating.
+	// Refilling after reset reuses retained backing arrays for spans and all
+	// column blocks (addRow still clones r.EncTenant on a new tenant).
 	if err := rg.addRow(row, true); err != nil {
 		t.Fatalf("addRow after reset: %v", err)
 	}
-	if cap(rg.buf) != bufCap || cap(rg.rawBuf) != rawBufCap {
-		t.Fatalf("scratch capacities changed unexpectedly: buf=%d/%d rawBuf=%d/%d", cap(rg.buf), bufCap, cap(rg.rawBuf), rawBufCap)
+	if err := rg.addRow(oversized, false); err != nil {
+		t.Fatalf("addRow oversized after reset: %v", err)
+	}
+	if &rg.spans[0] != spansPtr || &rg.rowIDs.rowIDs[0] != rowIDsPtr ||
+		&rg.pks.strs[0] != pksStrsPtr || &rg.pks.strData[0] != pksDataPtr ||
+		&rg.kv.u64[0] != kvPtr || &rg.cols[0].blk.i64[0] != col0Ptr ||
+		&rg.cols[1].blk.strs[0] != col1StrsPtr || &rg.cols[1].blk.strData[0] != col1DataPtr {
+		t.Fatalf("refill after reset replaced backing arrays")
+	}
+	if cap(rg.spans) != spansCap || cap(rg.rowIDs.rowIDs) != rowIDsCap ||
+		cap(rg.pks.strs) != pksStrsCap || cap(rg.pks.strData) != pksDataCap ||
+		cap(rg.kv.u64) != kvCap || cap(rg.cols[0].blk.i64) != col0Cap ||
+		cap(rg.cols[1].blk.strs) != col1StrsCap || cap(rg.cols[1].blk.strData) != col1DataCap {
+		t.Fatalf("refill after reset changed block capacities: spans=%d/%d rowIDs=%d/%d pks=(%d/%d,%d/%d) kv=%d/%d col0=%d/%d col1=(%d/%d,%d/%d)",
+			cap(rg.spans), spansCap, cap(rg.rowIDs.rowIDs), rowIDsCap,
+			cap(rg.pks.strs), pksStrsCap, cap(rg.pks.strData), pksDataCap,
+			cap(rg.kv.u64), kvCap, cap(rg.cols[0].blk.i64), col0Cap,
+			cap(rg.cols[1].blk.strs), col1StrsCap, cap(rg.cols[1].blk.strData), col1DataCap)
+	}
+
+	// Re-encoding reuses the retained buf and rawBuf scratch backing arrays.
+	if _, _, err := rg.encode(&cs, 0); err != nil {
+		t.Fatalf("encode after refill: %v", err)
+	}
+	if &rg.buf[0] != bufPtr || &rg.rawBuf[0] != rawBufPtr || cap(rg.buf) != bufCap || cap(rg.rawBuf) != rawBufCap {
+		t.Fatalf("encode after refill replaced or resized scratch buffers: buf=%d/%d rawBuf=%d/%d",
+			cap(rg.buf), bufCap, cap(rg.rawBuf), rawBufCap)
+	}
+
+	// Flushing a second Row Group through writer.flush reuses rg.buf, rg.rawBuf,
+	// and the block backing arrays without reallocating them.
+	store, err := Open(vfs.NewMem(), "col", nil, Options{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	w, err := newWriter(store, ids.ObjectID(1), cols)
+	if err != nil {
+		t.Fatalf("newWriter: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := w.abort(); err != nil {
+			t.Errorf("abort: %v", err)
+		}
+	})
+	if err := w.add(row); err != nil {
+		t.Fatalf("w.add row 1: %v", err)
+	}
+	if err := w.flush(); err != nil {
+		t.Fatalf("w.flush 1: %v", err)
+	}
+	wBufCap, wRawBufCap := cap(w.rg.buf), cap(w.rg.rawBuf)
+	wBufPtr, wRawBufPtr := &w.rg.buf[:1][0], &w.rg.rawBuf[:1][0]
+	wRowIDsPtr := &w.rg.rowIDs.rowIDs[:1][0]
+	row2 := &colpart.Row{
+		EncTenant: []byte("tenant-a"),
+		RowID:     ids.RowID(3),
+		PK:        []byte("pk-3"),
+		KVBytes:   32,
+		Values: []colpart.Value{
+			{Int64: 99},
+			{String: []byte("world")},
+		},
+	}
+	if err := w.add(row2); err != nil {
+		t.Fatalf("w.add row 2: %v", err)
+	}
+	if err := w.flush(); err != nil {
+		t.Fatalf("w.flush 2: %v", err)
+	}
+	if &w.rg.buf[:1][0] != wBufPtr || &w.rg.rawBuf[:1][0] != wRawBufPtr || &w.rg.rowIDs.rowIDs[:1][0] != wRowIDsPtr ||
+		cap(w.rg.buf) != wBufCap || cap(w.rg.rawBuf) != wRawBufCap {
+		t.Fatalf("second flush replaced or resized writer scratch buffers: buf=%d/%d rawBuf=%d/%d",
+			cap(w.rg.buf), wBufCap, cap(w.rg.rawBuf), wRawBufCap)
 	}
 }
 
@@ -120,7 +208,9 @@ func TestWriterPreservesOrderAcrossRowGroupsAndEmptyTenants(t *testing.T) {
 		t.Fatalf("newWriter: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = w.abort()
+		if err := w.abort(); err != nil {
+			t.Errorf("abort: %v", err)
+		}
 	})
 
 	for i := range colpart.RowGroupRows {

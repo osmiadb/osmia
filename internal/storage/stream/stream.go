@@ -233,7 +233,6 @@ type Store struct {
 	// holds holds the LSN of each Hold that is not released.
 	holds    map[*Hold]logentry.LSN
 	closed   bool
-	broken   error
 	reported bool
 }
 
@@ -585,10 +584,11 @@ func (s *Store) check() error {
 	if s.closed {
 		return ErrClosed
 	}
-	if err := s.closeFailed.Load(); err != nil && s.broken == nil {
+	berr := s.gate.Err()
+	if err := s.closeFailed.Load(); err != nil && berr == nil {
 		return s.failLocked(*err)
 	}
-	return s.broken
+	return berr
 }
 
 // failLocked breaks the store with err, unless it broke before, and returns
@@ -596,11 +596,7 @@ func (s *Store) check() error {
 // that the mark holds the text around it, such as the name of the file. The
 // caller holds mu.
 func (s *Store) failLocked(err error) error {
-	first := s.gate.Fail(diskerr.Outside(err))
-	if s.broken == nil {
-		s.broken = first
-	}
-	return s.broken
+	return s.gate.Fail(diskerr.Outside(err))
 }
 
 // failCloseLocked breaks the Store with cerr, the error of a close of a
@@ -627,7 +623,8 @@ func (s *Store) reportIfBroken(err error) {
 		return
 	}
 	s.mu.Lock()
-	berr, call := s.broken, s.broken != nil && !s.reported && s.onBroken != nil
+	berr := s.gate.Err()
+	call := berr != nil && !s.reported && s.onBroken != nil
 	if call {
 		s.reported = true
 	}

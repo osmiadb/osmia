@@ -483,28 +483,30 @@ func TestAnFSWithNoFunctionOfTheBreakBreaks(t *testing.T) {
 }
 
 func TestAPanicInsideWriteDoesNotDeadlockFail(t *testing.T) {
-	var calls int
-	ffs := newFaultFS()
-	ffs.OnMkdir = func(vfs.FS, string) error {
-		panic("mkdir panic")
-	}
-	d := New(ffs, func(error) { calls++ })
-	var panicked any
-	func() {
-		defer func() { panicked = recover() }()
-		_ = d.Mkdir("boom")
-	}()
-	if panicked != "mkdir panic" {
-		t.Fatalf("panic = %v, want %q", panicked, "mkdir panic")
-	}
-	errBoom := errors.New("after panic")
-	got := d.Fail(errBoom)
-	if !errors.Is(got, errBoom) || !errors.Is(got, diskerr.ErrDefect) {
-		t.Fatalf("Fail = %v, want %v with ErrDefect", got, errBoom)
-	}
-	if calls != 1 {
-		t.Fatalf("onBroken called %d times, want 1", calls)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		ffs := newFaultFS()
+		ffs.OnMkdir = func(vfs.FS, string) error {
+			panic("mkdir panic")
+		}
+		d := New(ffs, func(error) { calls++ })
+		var panicked any
+		func() {
+			defer func() { panicked = recover() }()
+			_ = d.Mkdir("boom")
+		}()
+		if panicked != "mkdir panic" {
+			t.Fatalf("panic = %v, want %q", panicked, "mkdir panic")
+		}
+		errBoom := errors.New("after panic")
+		got := d.Fail(errBoom)
+		if !errors.Is(got, errBoom) || !errors.Is(got, diskerr.ErrDefect) {
+			t.Fatalf("Fail = %v, want %v with ErrDefect", got, errBoom)
+		}
+		if calls != 1 {
+			t.Fatalf("onBroken called %d times, want 1", calls)
+		}
+	})
 }
 
 // slowRemoveFS is a vfs.FS whose Remove waits for a second of the time of the

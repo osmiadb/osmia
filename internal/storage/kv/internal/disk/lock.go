@@ -18,11 +18,11 @@ type Lock struct {
 // FS refuses it with the first error.
 func (d *FS) Lock(name string) (*Lock, error) {
 	var c io.Closer
-	err := d.runWrite("lock the file "+name, func() error {
+	err := d.runWrite(func() error {
 		var lerr error
 		c, lerr = d.fs.Lock(name)
 		return lerr
-	})
+	}, func() string { return "lock the file " + name })
 	if err != nil {
 		return nil, err
 	}

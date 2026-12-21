@@ -1441,7 +1441,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 		{sharedCtrKey, "\x08\x01"},
 		{sharedMapKey, "pk-shared-1"},
 	} {
-		val, found, err := mv.Get(nil, tc.key)
+		val, found, err := mv.SnapshotLookup(tc.key)
 		if err != nil || !found || string(val) != tc.want {
 			t.Fatalf("shared Get(%x) = %q (%v), %v, want %q", tc.key, val, found, err, tc.want)
 		}
@@ -1457,11 +1457,11 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 
 	// 2. TENANT KEY Get routes in O(1) strictly to the single owning Data Shard.
 	e.resetCounters()
-	val, found, err := mv.Get(nil, tACtrKey)
+	val, found, err := mv.SnapshotLookup(tACtrKey)
 	if err != nil || !found || string(val) != "\x08\x02" {
 		t.Fatalf("tA RowIdCounter Get = %x (%v), %v", val, found, err)
 	}
-	val, found, err = mv.Get(nil, tAMap2)
+	val, found, err = mv.SnapshotLookup(tAMap2)
 	if err != nil || !found || string(val) != "pk-a-2" {
 		t.Fatalf("tA RowIdMap Get = %q (%v), %v", val, found, err)
 	}
@@ -1500,7 +1500,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	} {
 		e.resetCounters()
 		count := 0
-		if err := mv.Scan(nil, sc.lo, sc.hi, func(_, _ []byte) error {
+		if err := mv.SnapshotLookupRange(sc.lo, sc.hi, func(_, _ []byte) error {
 			count++
 			return nil
 		}); err != nil {
@@ -1523,7 +1523,7 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	// 4. Cross-tenant RowIdMapGroupSpan scatters across Data Shards and collects both tenants.
 	groupSpan := tablekey.RowIdMapGroupSpan(ids.ObjectID(tenantID))
 	var vals []string
-	if err := mv.Scan(nil, groupSpan.Start, groupSpan.End, func(_, v []byte) error {
+	if err := mv.SnapshotLookupRange(groupSpan.Start, groupSpan.End, func(_, v []byte) error {
 		vals = append(vals, string(v))
 		return nil
 	}); err != nil {
@@ -1569,11 +1569,11 @@ func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
 	scans := func(s *instrumentedShard) int64 { return s.scansCalled.Load() }
 
 	r.e.resetCounters()
-	if v, found, err := mv.Get(nil, key(b)); err != nil || !found || string(v) != "fence-b" {
+	if v, found, err := mv.SnapshotLookup(key(b)); err != nil || !found || string(v) != "fence-b" {
 		t.Fatalf("Get of the fence of b = %q, %t, %v", v, found, err)
 	}
 	onlyOn("Get of the fence of b", r.shB, gets)
-	if _, _, err := mv.Get(nil, key(keyspace.NoTenant())); err == nil {
+	if _, _, err := mv.SnapshotLookup(key(keyspace.NoTenant())); err == nil {
 		t.Fatal("Get of a fence with no tenant gave no error")
 	}
 
@@ -1583,12 +1583,12 @@ func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
 	}
 	for _, reverse := range []bool{false, true} {
 		r.e.resetCounters()
-		scan := mv.Scan
+		scan := mv.SnapshotLookupRange
 		if reverse {
-			scan = mv.ScanReverse
+			scan = mv.SnapshotLookupRangeReverse
 		}
 		var vals []string
-		if err := scan(nil, one.Start, one.End, func(_, v []byte) error {
+		if err := scan(one.Start, one.End, func(_, v []byte) error {
 			vals = append(vals, string(v))
 			return nil
 		}); err != nil || !slices.Equal(vals, []string{"fence-a"}) {
@@ -1612,7 +1612,7 @@ func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
 	for _, sp := range []keyspace.Span{typeSpan, all} {
 		r.e.resetCounters()
 		var vals []string
-		if err := mv.Scan(nil, sp.Start, sp.End, func(_, v []byte) error {
+		if err := mv.SnapshotLookupRange(sp.Start, sp.End, func(_, v []byte) error {
 			vals = append(vals, string(v))
 			return nil
 		}); err != nil {
@@ -1630,7 +1630,7 @@ func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
 				t.Fatalf("Scan of [%x, %x): shard %s got %d scans, want 1", sp.Start, sp.End, s.id, s.scansCalled.Load())
 			}
 		}
-		if err := mv.ScanReverse(nil, sp.Start, sp.End, func(_, _ []byte) error { return nil }); err == nil {
+		if err := mv.SnapshotLookupRangeReverse(sp.Start, sp.End, func(_, _ []byte) error { return nil }); err == nil {
 			t.Fatalf("ScanReverse of [%x, %x) across the shards gave no error", sp.Start, sp.End)
 		}
 	}
@@ -1676,7 +1676,7 @@ func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testi
 		want string
 	}{{auto, global, "auto"}, {rowID, global, "row-id"}, {rowMap, projection, "row-map"}} {
 		r.e.resetCounters()
-		if v, found, err := mv.Get(nil, tc.key); err != nil || !found || string(v) != tc.want {
+		if v, found, err := mv.SnapshotLookup(tc.key); err != nil || !found || string(v) != tc.want {
 			t.Fatalf("Get(%x) = %q, %t, %v, want %q", tc.key, v, found, err, tc.want)
 		}
 		if tc.on.getsCalled.Load() != 1 {
@@ -1695,10 +1695,10 @@ func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testi
 		span keyspace.Span
 		want string
 	}{{autoSpan, "auto"}, {rowIDSpan, "row-id"}} {
-		for i, scan := range []func(catalog.ReadSource, []byte, []byte, func(key, value []byte) error) error{mv.Scan, mv.ScanReverse} {
+		for i, scan := range []func([]byte, []byte, func(key, value []byte) error) error{mv.SnapshotLookupRange, mv.SnapshotLookupRangeReverse} {
 			r.e.resetCounters()
 			var vals []string
-			if err := scan(nil, tc.span.Start, tc.span.End, func(_, v []byte) error {
+			if err := scan(tc.span.Start, tc.span.End, func(_, v []byte) error {
 				vals = append(vals, string(v))
 				return nil
 			}); err != nil || !slices.Equal(vals, []string{tc.want}) {
@@ -1782,13 +1782,13 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 		{"the counts of the events with no tenant", statsNone, global, "none"},
 	} {
 		r.e.resetCounters()
-		val, found, err := mv.Get(nil, tc.key)
+		val, found, err := mv.SnapshotLookup(tc.key)
 		if err != nil || !found || string(val) != tc.want {
 			t.Fatalf("Get of %s = %q, %v, %v, want %q", tc.name, val, found, err, tc.want)
 		}
 		wantCalls("Get of "+tc.name, tc.on, 1, gets)
 	}
-	if _, _, err := mv.Get(nil, meta); err == nil || !strings.Contains(err.Error(), "belongs to each shard") {
+	if _, _, err := mv.SnapshotLookup(meta); err == nil || !strings.Contains(err.Error(), "belongs to each shard") {
 		t.Fatalf("Get of the counts of a shard: the error is %v, want one that it belongs to each shard", err)
 	}
 
@@ -1806,7 +1806,7 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 	} {
 		r.e.resetCounters()
 		var vals []string
-		if err := mv.Scan(nil, tc.span.Start, tc.span.End, func(_, v []byte) error {
+		if err := mv.SnapshotLookupRange(tc.span.Start, tc.span.End, func(_, v []byte) error {
 			vals = append(vals, string(v))
 			return nil
 		}); err != nil {
@@ -1824,14 +1824,14 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 	}
 	tenantSpan := span(streamkey.StreamEventSpan(stream, a.Scope()))
 	var reversed []string
-	if err := mv.ScanReverse(nil, tenantSpan.Start, tenantSpan.End, func(k, _ []byte) error {
+	if err := mv.SnapshotLookupRangeReverse(tenantSpan.Start, tenantSpan.End, func(k, _ []byte) error {
 		reversed = append(reversed, string(k))
 		return nil
 	}); err != nil || len(reversed) != 3 {
 		t.Fatalf("ScanReverse of the events of a tenant gave %d keys, %v, want 3", len(reversed), err)
 	}
 	all := streamkey.StreamEventGroupSpan(stream)
-	if err := mv.ScanReverse(nil, all.Start, all.End, func(_, _ []byte) error { return nil }); err == nil {
+	if err := mv.SnapshotLookupRangeReverse(all.Start, all.End, func(_, _ []byte) error { return nil }); err == nil {
 		t.Fatal("ScanReverse of the events of the Stream across the shards gave no error")
 	}
 }
@@ -2174,7 +2174,7 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	} {
 		r.e.resetCounters()
 		var got int
-		if err := mv.Scan(nil, tc.span.Start, tc.span.End, func(_, _ []byte) error {
+		if err := mv.SnapshotLookupRange(tc.span.Start, tc.span.End, func(_, _ []byte) error {
 			got++
 			return nil
 		}); err != nil {
@@ -2194,7 +2194,7 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 
 		r.e.resetCounters()
 		got = 0
-		if err := mv.ScanReverse(nil, tc.span.Start, tc.span.End, func(_, _ []byte) error {
+		if err := mv.SnapshotLookupRangeReverse(tc.span.Start, tc.span.End, func(_, _ []byte) error {
 			got++
 			return nil
 		}); err != nil {
@@ -2209,7 +2209,7 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	ageSpan := consumerkey.ConsumerDLQAgeSpan(consumerID)
 	r.e.resetCounters()
 	var ageCount int
-	if err := mv.Scan(nil, ageSpan.Start, ageSpan.End, func(_, _ []byte) error {
+	if err := mv.SnapshotLookupRange(ageSpan.Start, ageSpan.End, func(_, _ []byte) error {
 		ageCount++
 		return nil
 	}); err != nil {

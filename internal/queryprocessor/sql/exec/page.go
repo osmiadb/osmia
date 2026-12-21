@@ -23,7 +23,7 @@ func ExecutePage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.Para
 	if page.Size == 0 {
 		return Execute(tx, acct, p, params, lead)
 	}
-	r, env := newRun(tx, tx, acct, p, params, lead)
+	r, env := newRun(Transactional(tx), tx, acct, p, params, lead)
 	w := &writeRun{run: r, tx: tx}
 	res, err := w.executePage(p, env, page)
 	if cerr := r.closeCursors(); cerr != nil {
@@ -342,7 +342,7 @@ func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.Rea
 		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, where, semis, env, r.pageCount(pp.Scan, rng, src, opts)); err != nil {
 			return access.PageScanResult{}, err
 		}
-		return access.ScanPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), rng, src, opts, fn)
+		return access.ScanPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), rng, src, opts, fn)
 	}
 }
 
@@ -409,7 +409,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToke
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanStreamPage(r.tx, sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanStreamPage(r.tx.eventSource(), sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}
@@ -424,7 +424,7 @@ func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, rng access.StreamRange, t
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanScheduledPage(r.tx, sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanScheduledPage(r.tx.eventSource(), sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}
@@ -807,7 +807,7 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, left []types.Value, tokOp
 		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, where, semis, env, r.bitmapPageCount(pp.Scan, opts)); err != nil {
 			return pageEnd{}, err
 		}
-		res, err := access.ScanBitmapPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
+		res, err := access.ScanBitmapPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
 		return bitmapPageEnd(res), err
 	}, tokOpt, page, env, out)
 }
@@ -942,7 +942,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, to
 		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, remWhere, semis, env, r.crossLinkPageCount(pp.Scan, opts)); err != nil {
 			return pageEnd{}, err
 		}
-		res, err := access.ScanCrossLinkPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
+		res, err := access.ScanCrossLinkPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
 			return fn(row, size)
 		})
 		return bitmapPageEnd(res), err

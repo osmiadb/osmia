@@ -206,7 +206,7 @@ func (e *entryKeys) cursorValues(values []types.Value, entryVals []tablekey.Entr
 // the reverse order when reverse is true. It passes each entry through acct,
 // as a turn of the loop over the entries. The reads of the entries and of
 // the rows have the source src.
-func scanEntries(tx Reader, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row Row, size int) (bool, error)) error {
+func scanEntries(tx ScanSource, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row Row, size int) (bool, error)) error {
 	e, err := t.entryKeysOf(r.Key)
 	if err != nil {
 		return err
@@ -230,7 +230,7 @@ func scanEntries(tx Reader, acct *account.Statement, t Table, r Range, cols []in
 		if err != nil {
 			return false, err
 		}
-		value, found, err := tx.Get(src, rowKey)
+		value, found, err := tx.get(src, rowKey)
 		if err != nil {
 			return false, err
 		}

@@ -99,7 +99,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 	}
 
 	var pkIDs []int64
-	if err := ScanReverse(tx, acct, tbl, Range{}, nil, nil, func(row Row, _ int) (bool, error) {
+	if err := ScanReverse(TransactionalScan(tx, tx), acct, tbl, Range{}, nil, nil, func(row Row, _ int) (bool, error) {
 		pkIDs = append(pkIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -111,7 +111,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 
 	var uniqIDs []int64
 	uniqKey := catalog.UniqueKey(tbl.Def.Uniques[0].ID)
-	if err := ScanReverse(tx, acct, tbl, Range{Key: uniqKey}, nil, nil, func(row Row, _ int) (bool, error) {
+	if err := ScanReverse(TransactionalScan(tx, tx), acct, tbl, Range{Key: uniqKey}, nil, nil, func(row Row, _ int) (bool, error) {
 		uniqIDs = append(uniqIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -142,7 +142,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx.recordedKeys = nil
 	tx.lookupCount = 0
 	var got []int64
-	res, err := ScanPage(tx, acct, tbl, Range{}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
+	res, err := ScanPage(TransactionalScan(tx, tx), acct, tbl, Range{}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())
 		return PageContinue, nil
 	})
@@ -163,7 +163,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx.lookupCount = 0
 	uniqKey := catalog.UniqueKey(tbl.Def.Uniques[0].ID)
 	got = nil
-	res, err = ScanPage(tx, acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
+	res, err = ScanPage(TransactionalScan(tx, tx), acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())
 		return PageLookahead, nil
 	})

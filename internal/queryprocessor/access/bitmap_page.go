@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -102,7 +101,7 @@ type BitmapPageOptions struct {
 	Residual bool
 	// Columnar, when it is not nil, gives the values of the ORDER BY columns
 	// of the sealed candidates from the columnar projection of the table.
-	Columnar txn.Columnar
+	Columnar ColumnarSource
 }
 
 // BitmapPageResult reports the outcome of ScanBitmapPage.
@@ -139,7 +138,7 @@ type bitmapPagePhase struct {
 // the keys of the scan hold every column of opts.Columns, it gives each row
 // from them without fetching table_row, and counts the bytes of those keys
 // alone.
-func ScanBitmapPage(tx Reader, acct *account.Statement, t Table, opts BitmapPageOptions, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
+func ScanBitmapPage(tx ScanSource, acct *account.Statement, t Table, opts BitmapPageOptions, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
 	adaptScope := acct.Scope()
 	defer adaptScope.Release()
 
@@ -166,7 +165,7 @@ func ScanBitmapPage(tx Reader, acct *account.Statement, t Table, opts BitmapPage
 	return scanBitmapPageWithProbes(tx, acct, t, opts, whereBM, lazyProbes, extraBytes, fn)
 }
 
-func scanBitmapPageWithProbes(tx Reader, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, lazyProbes []*lazyLinkProbe, initialScannedBytes int64, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
+func scanBitmapPageWithProbes(tx ScanSource, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, lazyProbes []*lazyLinkProbe, initialScannedBytes int64, fn func(row Row, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}

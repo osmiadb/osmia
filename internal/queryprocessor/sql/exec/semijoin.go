@@ -4,9 +4,6 @@ import (
 	"hash/maphash"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -261,7 +258,7 @@ func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) 
 		if err != nil || !ok {
 			return err
 		}
-		return access.Scan(unrecordedTxn{r.tx}, scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {
+		return access.Scan(r.tx.scanSource().WithoutOCC(), scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {
 			return row(), nil
 		})
 	}))
@@ -291,7 +288,7 @@ func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *b
 				opts.Boundary = b
 			}
 		}
-		_, err = access.ScanPage(unrecordedTxn{r.tx}, scope, r.table(s.Table.TableRef), rng, s, opts, func(access.Row, int) (access.PageAction, error) {
+		_, err = access.ScanPage(r.tx.scanSource().WithoutOCC(), scope, r.table(s.Table.TableRef), rng, s, opts, func(access.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
@@ -299,15 +296,15 @@ func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *b
 }
 
 // bitmapCount counts the candidates of a scan in a bitmap plan with the
-// predicate where, through the transaction tx, whose reads record nothing,
+// predicate where, through the ScanSource tx, whose reads record nothing,
 // in the account acct, as a semiCount does.
-type bitmapCount func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, limit uint64) (n uint64, exact bool, err error)
+type bitmapCount func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, limit uint64) (n uint64, exact bool, err error)
 
 // scanCount returns the bitmapCount of the scan scan of the access layer with
 // a predicate, which calls row for each row, and stops when row returns
 // false.
-func scanCount(scan func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error) bitmapCount {
-	return func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
+func scanCount(scan func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error) bitmapCount {
+	return func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
 		return rowCount(func(row func() bool) error { return scan(tx, acct, where, row) })(limit)
 	}
 }
@@ -328,7 +325,7 @@ func (r *run) chooseBitmapSemis(s *plan.Scan, local access.BitmapPredicate, semi
 			if err != nil {
 				return 0, false, err
 			}
-			return count(unrecordedTxn{r.tx}, scope, w, limit)
+			return count(r.tx.scanSource().WithoutOCC(), scope, w, limit)
 		})
 		if err != nil {
 			return nil, err
@@ -383,7 +380,7 @@ func (r *run) semiWhere(local access.BitmapPredicate, semis []*semiDriver) (acce
 // the account of r, which it releases.
 func (r *run) pullUpTo(s bind.SemiJoinRef, limit uint64, env *bind.Env) (bool, error) {
 	st := *r.statement
-	st.tx = unrecordedTxn{r.tx}
+	st.tx = r.tx.unrecorded()
 	pr := &run{statement: &st, acct: r.acct.Scope()}
 	st.subs, st.followed, st.cursors = bind.NewSubqueryCache(pr.acct), map[int]*followed{}, map[CursorKey]*cursor{}
 	st.runs, st.sorts, st.wants = make([]*subRun, len(st.subqueries)), map[*plan.Sort]*sortBuffer{}, map[*plan.Scan]scanWant{}
@@ -425,34 +422,10 @@ func (r *run) pullUpTo(s bind.SemiJoinRef, limit uint64, env *bind.Env) (bool, e
 // hash only finds the keys to compare, so the seed changes no count.
 var pullSeed = maphash.MakeSeed()
 
-// unrecordedTxn is the transaction of a statement whose reads record nothing:
-// each read is a read through LookupRange or Lookup.
-type unrecordedTxn struct{ ReadContext }
-
-func (t unrecordedTxn) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
-	return t.Lookup(key)
-}
-
-func (t unrecordedTxn) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return t.LookupRange(lower, upper, fn)
-}
-
-func (t unrecordedTxn) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return t.LookupRangeReverse(lower, upper, fn)
-}
-
-func (unrecordedTxn) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
-
-func (unrecordedTxn) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
-
-func (unrecordedTxn) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
-	return nil
-}
-
 // bitmapPageCount returns the scan of chooseBitmapSemis for the scan s by
 // access.ScanBitmapPage with the options opts.
 func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
-	return scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
+	return scanCount(func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, countScanLimit(o.ScanLimit), 0, false, []int{}, nil
 		_, err := access.ScanBitmapPage(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, int) (access.PageAction, error) {
@@ -465,7 +438,7 @@ func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitma
 // crossLinkPageCount returns the scan of chooseBitmapSemis for the scan s by
 // access.ScanCrossLinkPage with the options opts.
 func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions) bitmapCount {
-	return scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
+	return scanCount(func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
 		_, err := access.ScanCrossLinkPage(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, types.Value, int) (access.PageAction, error) {
@@ -479,7 +452,7 @@ func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions)
 // access.ScanPage of the range rng through the source src, with the
 // options opts.
 func (r *run) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
-	return scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
+	return scanCount(func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
 		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, o, func(access.Row, int) (access.PageAction, error) {

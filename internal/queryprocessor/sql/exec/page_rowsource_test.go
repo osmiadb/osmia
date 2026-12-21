@@ -35,7 +35,7 @@ func TestAPageInTheOrderOfAnIndexReadsItsRowsUnderItsRowRead(t *testing.T) {
 		t.Fatalf("%s reads in the order of no index", sql)
 	}
 	acct := account.NewRequest(t.Context(), c.tx.tenant, account.User).Transaction(func() error { return nil }).Statement()
-	r, env := newRun(c.tx, c.tx, acct, p, nil, &pageTestLeader{})
+	r, env := newRun(Transactional(c.tx), c.tx, acct, p, nil, &pageTestLeader{})
 	opts, _, scope, empty, err := r.bitmapOrderOptions(s, nil, env, false)
 	if err != nil || empty {
 		t.Fatalf("the options of %s: empty %t, %v", sql, empty, err)

@@ -61,7 +61,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		}
 	default:
 		for _, c := range s.cols {
-			if err := s.tx.RecordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, bm); err != nil {
+			if err := s.tx.recordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, bm); err != nil {
 				return err
 			}
 		}
@@ -302,8 +302,8 @@ type reverseCursor struct {
 
 // openReverseCursor returns a reverseCursor of the index spec of the table
 // tableID and the tenant kt. The caller closes it.
-func openReverseCursor(tx Reader, tableID catalog.ObjectID, spec bitmapIndexSpec, kt keyspace.Tenant) (*reverseCursor, error) {
-	cur, err := tx.Cursor()
+func openReverseCursor(tx ScanSource, tableID catalog.ObjectID, spec bitmapIndexSpec, kt keyspace.Tenant) (*reverseCursor, error) {
+	cur, err := tx.cursor()
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +348,7 @@ func (s *orderScan) reverseValue(c orderCol, rid ids.RowID) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	val, found, err := s.tx.Lookup(key)
+	val, found, err := s.tx.lookup(key)
 	if err != nil {
 		return nil, err
 	}
@@ -820,7 +820,7 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 	inFiles.AddRange(uint64(ct.purgedUpTo+1), uint64(ct.sealed+1))
 	inFiles.AndNot(ct.marks)
 	for _, pk := range ct.puts {
-		value, found, err := s.tx.Lookup(append(slices.Clip(s.rowPrefix), pk...))
+		value, found, err := s.tx.lookup(append(slices.Clip(s.rowPrefix), pk...))
 		if err != nil {
 			return nil, err
 		}

@@ -645,7 +645,7 @@ var errRecorded = errors.New("the range is recorded")
 // The scan passes each range after the first through the account acct, as
 // a turn of the loop over its ranges. Each read of the scan has the source
 // src, the read of the statement that the scan is.
-func Scan(tx Reader, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+func Scan(tx ScanSource, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
 	return scanRows(tx, acct, t, r, cols, src, false, fn)
 }
 
@@ -655,13 +655,13 @@ func Scan(tx Reader, acct *account.Statement, t Table, r Range, cols []int, src 
 // of Scan, with the part of the range in which fn stopped it from the key
 // that fn stopped at up to the end of the range. A scan of every tenant of
 // t calls Keep only for the tenants of r.Tenants.Keys.
-func ScanReverse(tx Reader, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+func ScanReverse(tx ScanSource, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
 	return scanRows(tx, acct, t, r, cols, src, true, fn)
 }
 
 // scanRows reads the rows of t in the ranges of r through tx as Scan does,
 // in the reverse order when reverse is true.
-func scanRows(tx Reader, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row Row, size int) (bool, error)) error {
+func scanRows(tx ScanSource, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row Row, size int) (bool, error)) error {
 	if r.Key.Kind() != catalog.PrimaryKeyKind {
 		return scanEntries(tx, acct, t, r, cols, src, reverse, fn)
 	}
@@ -679,7 +679,7 @@ func scanRows(tx Reader, acct *account.Statement, t Table, r Range, cols []int, 
 // order when reverse is true. fn returns false to stop the scan. The scan
 // adds the keys that it read to the reads of tx, with the source src, as
 // Scan does.
-func scanKeys(tx Reader, acct *account.Statement, t Table, r Range, src catalog.ReadSource, reverse bool, fn func(key, value []byte) (bool, error)) error {
+func scanKeys(tx ScanSource, acct *account.Statement, t Table, r Range, src catalog.ReadSource, reverse bool, fn func(key, value []byte) (bool, error)) error {
 	if !reverse && t.EveryTenant() && !r.Tenants.Listed && r.Tenants.Keep != nil {
 		return scanKept(tx, acct, t, r.Tenants.Keep, src, fn)
 	}
@@ -709,7 +709,7 @@ func scanKeys(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 // whole when it read s to its end, and otherwise the keys from the start of s
 // up to and including the key at which fn stopped or failed, or from that key
 // up to the end of s in reverse.
-func scanSpan(tx Reader, src catalog.ReadSource, s keyspace.Span, reverse bool, fn func(key, value []byte) (bool, error)) (more bool, err error) {
+func scanSpan(tx ScanSource, src catalog.ReadSource, s keyspace.Span, reverse bool, fn func(key, value []byte) (bool, error)) (more bool, err error) {
 	cs := NewClippedScan(tx, src, s, reverse)
 	more = true
 	stopped, err := cs.Walk(func(key, value []byte) error {
@@ -736,7 +736,7 @@ func scanSpan(tx Reader, src catalog.ReadSource, s keyspace.Span, reverse bool, 
 // in the order of the keys. It delegates tenant enumeration, boundary-key
 // cloning, intra-transaction tenant merging, and TableRow gap OCC recording
 // to TenantEnumerator.
-func scanKept(tx Reader, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
+func scanKept(tx ScanSource, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
 	enum, err := NewTenantEnumerator(tx, acct, t, src)
 	if err != nil {
 		return err

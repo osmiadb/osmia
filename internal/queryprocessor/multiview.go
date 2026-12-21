@@ -172,11 +172,12 @@ func openShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	}, nil
 }
 
-// MultiView is the exec.Txn and sysview lookup implementation of a Query over
-// several shards: a CROSS TENANT query over Meta, the Data Shards, and the
-// projection of the SHARED tables, and a Query with a tenant, or without
-// one, whose shard has no Processor of its own, over Meta and the shards of
-// its scope. It routes each key to its shard, without SQL AST rewriting.
+// MultiView is the exec.ShardedSnapshotContext and sysview lookup
+// implementation of a Query over several shards: a CROSS TENANT query over
+// Meta, the Data Shards, and the projection of the SHARED tables, and a Query
+// with a tenant, or without one, whose shard has no Processor of its own, over
+// Meta and the shards of its scope. It routes each key to its shard, without
+// SQL AST rewriting.
 type MultiView struct {
 	router ShardRouter
 	ctx    context.Context
@@ -222,10 +223,7 @@ type MultiView struct {
 	expiredErr error
 }
 
-var (
-	_ exec.ReadContext = (*MultiView)(nil)
-	_ exec.ShardedTxn  = (*MultiView)(nil)
-)
+var _ exec.ShardedSnapshotContext = (*MultiView)(nil)
 
 // ShardViews returns a view of each Data Shard of a CROSS TENANT query that
 // reads several, in the order of mv.dataShards, and nil otherwise. A view is
@@ -453,7 +451,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		st, err := p.statement(mv.acct)
 		var tokens exec.PageTokens
 		if err == nil {
-			tokens, err = exec.StreamPage(mv, st, pl, values, viewLeader{Leader: p.lead, mv: mv}, page, out)
+			tokens, err = exec.StreamPage(exec.ShardedReadOnly(mv), st, pl, values, viewLeader{Leader: p.lead, mv: mv}, page, out)
 		}
 		if cerr := mv.close(); cerr != nil {
 			return exec.PageTokens{}, errors.Join(err, cerr)
@@ -848,10 +846,9 @@ func singleTenantRange(k keys.Kind, lower, upper []byte, typeID ids.TenantTypeID
 	return keyspace.Tenant{}, false
 }
 
-// Get returns the value at key, routing in O(1) to the single owning shard.
-func (mv *MultiView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
-	return mv.get(key)
-}
+// SnapshotLookup returns the value at key, routing in O(1) to the single
+// owning shard.
+func (mv *MultiView) SnapshotLookup(key []byte) ([]byte, bool, error) { return mv.get(key) }
 
 func (mv *MultiView) get(key []byte) (value []byte, found bool, err error) {
 	if err := mv.acct.Check(); err != nil {
@@ -867,8 +864,6 @@ func (mv *MultiView) get(key []byte) (value []byte, found bool, err error) {
 	})
 	return value, found, err
 }
-
-func (mv *MultiView) Lookup(key []byte) ([]byte, bool, error) { return mv.get(key) }
 
 func (mv *MultiView) Catalog() catalog.Reader { return mv.catalog.Reader(mv.metaGet) }
 

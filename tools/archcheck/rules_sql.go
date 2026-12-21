@@ -18,7 +18,6 @@ var sqlComponents = map[string]Component{
 			"commitrequest",
 			"format/colpart",
 			"format/keyspace",
-			"format/keyspace/bitmap",
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
 			"format/keyspace/tablekey",
@@ -27,7 +26,10 @@ var sqlComponents = map[string]Component{
 			"queryprocessor/types/tenant",
 			"queryprocessor/types/timeval",
 		},
-		MayTestUse: []string{"queryprocessor/types/wirevalue"},
+		MayTestUse: []string{
+			"format/keyspace/bitmap",
+			"queryprocessor/types/wirevalue",
+		},
 	},
 	"queryprocessor/sql/sysview": {
 		MayUse: []string{

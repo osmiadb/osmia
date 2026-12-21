@@ -57,21 +57,22 @@ func (t *lookupTxn) RecordReadRange(catalog.ReadSource, []byte, []byte) error {
 }
 
 // A read of a range inside the fn of a read through the cursor of a
-// cursorTxn reads through the Txn: the cursor reads one range at a time.
-// The read after them reads through the cursor again, also after an error.
+// cursorOverlay reads through the overlay: the cursor reads one range at a
+// time. The read after them reads through the cursor again, also after an
+// error.
 func TestCursorTxnReadsARangeInsideAReadThroughTheTxn(t *testing.T) {
-	type read func(tx *cursorTxn, fn func(key, value []byte) error) error
+	type read func(tx *cursorOverlay, fn func(key, value []byte) error) error
 	reads := map[string]read{
-		"Scan": func(tx *cursorTxn, fn func(key, value []byte) error) error {
+		"Scan": func(tx *cursorOverlay, fn func(key, value []byte) error) error {
 			return tx.Scan(nil, nil, nil, fn)
 		},
-		"ScanReverse": func(tx *cursorTxn, fn func(key, value []byte) error) error {
+		"ScanReverse": func(tx *cursorOverlay, fn func(key, value []byte) error) error {
 			return tx.ScanReverse(nil, nil, nil, fn)
 		},
-		"LookupRange": func(tx *cursorTxn, fn func(key, value []byte) error) error {
+		"LookupRange": func(tx *cursorOverlay, fn func(key, value []byte) error) error {
 			return tx.LookupRange(nil, nil, fn)
 		},
-		"LookupRangeReverse": func(tx *cursorTxn, fn func(key, value []byte) error) error {
+		"LookupRangeReverse": func(tx *cursorOverlay, fn func(key, value []byte) error) error {
 			return tx.LookupRangeReverse(nil, nil, fn)
 		},
 	}
@@ -82,7 +83,7 @@ func TestCursorTxnReadsARangeInsideAReadThroughTheTxn(t *testing.T) {
 			for _, fail := range []bool{false, true} {
 				c := &reentryCursor{}
 				base := &lookupTxn{}
-				tx := &cursorTxn{ReadContext: base, c: c}
+				tx := &cursorOverlay{OverlayReader: base, occ: base, c: c}
 				var keys []string
 				collect := func(key, _ []byte) error {
 					keys = append(keys, string(key))

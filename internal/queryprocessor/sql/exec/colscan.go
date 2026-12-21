@@ -8,7 +8,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -58,7 +57,7 @@ type colHook struct {
 // rows by the size of the row in the table, or needProjected and the table
 // has no projection file. It propagates failures from Txn.Columnar and
 // Columnar.Projected.
-func (r *run) columnar(s *plan.Scan, allowSized, needProjected bool) (txn.Columnar, error) {
+func (r *run) columnar(s *plan.Scan, allowSized, needProjected bool) (access.ColumnarSource, error) {
 	col, ok, err := r.tx.Columnar()
 	if err != nil || !ok || s.Table.Def.Shared || !allowSized && s.SizedColumns {
 		return nil, err
@@ -83,7 +82,7 @@ func (r *run) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *b
 	if err != nil || col == nil {
 		return err != nil, err
 	}
-	return true, access.ScanColumnar(r.tx, r.acct, r.table(s.Table.TableRef), rng, s, colOpts(col, s, hook, env), func(row access.Row, size int) (bool, error) {
+	return true, access.ScanColumnar(r.tx.scanSource(), r.acct, r.table(s.Table.TableRef), rng, s, colOpts(col, s, hook, env), func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err
@@ -94,7 +93,7 @@ func (r *run) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *b
 
 // colOpts returns the columns that the scan s reads from the projection of
 // col in a run in env, or nil when col is nil.
-func colOpts(col txn.Columnar, s *plan.Scan, hook *colHook, env *bind.Env) *access.ColumnarScan {
+func colOpts(col access.ColumnarSource, s *plan.Scan, hook *colHook, env *bind.Env) *access.ColumnarScan {
 	if col == nil {
 		return nil
 	}
@@ -265,7 +264,7 @@ func (f *tenantFoldRow) row() ([]types.Value, error) {
 		f.done = true
 		return nil, nil
 	}
-	has, err := access.HasRows(f.r.tx, f.r.table(s.Table.TableRef))
+	has, err := access.HasRows(f.r.tx.scanSource(), f.r.table(s.Table.TableRef))
 	if err != nil || !has {
 		if err != nil {
 			return nil, err
@@ -371,7 +370,7 @@ func (r *run) materialize(n *plan.Materialize, env *bind.Env, left []types.Value
 	t := r.table(n.Scan.Table.TableRef)
 	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		if r.lacksLate[n.Scan] {
-			if err := access.Materialize(r.tx, t, row, n.Late); err != nil {
+			if err := access.Materialize(r.tx.scanSource(), t, row, n.Late); err != nil {
 				return false, err
 			}
 		}

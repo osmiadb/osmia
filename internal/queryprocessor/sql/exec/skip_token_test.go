@@ -39,7 +39,7 @@ func TestAHeapPageReadsATokenThatSkipsAValueAtTheEdgeOfItsGroup(t *testing.T) {
 	} {
 		sink := &pageStreamSink{}
 		tok := encodeSkipPageToken(c.isPrev, c.inclusive, fp, types.Int64Value(20))
-		if _, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 5, Token: tok, Fingerprint: fp}, sink); err != nil {
+		if _, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 5, Token: tok, Fingerprint: fp}, sink); err != nil {
 			t.Fatal(err)
 		}
 		if got := idList(sink.rows); !slices.Equal(got, c.want) {

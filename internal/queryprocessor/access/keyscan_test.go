@@ -151,7 +151,7 @@ func TestAScanByAnEntryKeyPassesEachRowOfItsRangesOnce(t *testing.T) {
 				}
 			}
 			var got []int64
-			err := Scan(m, statement(t), read, rng, nil, nil, func(row Row, _ int) (bool, error) {
+			err := Scan(TransactionalScan(m, m), statement(t), read, rng, nil, nil, func(row Row, _ int) (bool, error) {
 				got = append(got, row.Values[0].AsInt64())
 				return true, nil
 			})
@@ -184,19 +184,19 @@ func TestAScanOfABrokenKeyFails(t *testing.T) {
 	}
 	pass := func(Row, int) (bool, error) { return true, nil }
 	byUnique := Range{Key: catalog.UniqueKey(2), Columns: []Column{{Equal: [][]types.Value{{types.Int64Value(0)}}}}}
-	if err := Scan(m, statement(t), tbl, byUnique, nil, nil, pass); err != nil {
+	if err := Scan(TransactionalScan(m, m), statement(t), tbl, byUnique, nil, nil, pass); err != nil {
 		t.Fatalf("the scan by the unique constraint of a row = %v, want nil", err)
 	}
 	for name, r := range map[string]Range{
 		"an index key (not supported by Scan)":             {Key: catalog.IndexKey(1)},
 		"a unique constraint that the table does not have": {Key: catalog.UniqueKey(9)},
 	} {
-		if err := Scan(m, statement(t), tbl, r, nil, nil, pass); err == nil {
+		if err := Scan(TransactionalScan(m, m), statement(t), tbl, r, nil, nil, pass); err == nil {
 			t.Errorf("the scan by %s = nil, want an error", name)
 		}
 	}
 	every := docs(t, 9, true)
-	if err := Scan(m, statement(t), every, Range{Key: catalog.UniqueKey(2)}, nil, nil, pass); err == nil {
+	if err := Scan(TransactionalScan(m, m), statement(t), every, Range{Key: catalog.UniqueKey(2)}, nil, nil, pass); err == nil {
 		t.Errorf("the scan of every tenant by a unique constraint = nil, want an error")
 	}
 	key, err := tbl.RowKey([]types.Value{types.Int64Value(1)})
@@ -206,7 +206,7 @@ func TestAScanOfABrokenKeyFails(t *testing.T) {
 	if err := m.Delete(key); err != nil {
 		t.Fatal(err)
 	}
-	if err := Scan(m, statement(t), tbl, byUnique, nil, nil, pass); err == nil {
+	if err := Scan(TransactionalScan(m, m), statement(t), tbl, byUnique, nil, nil, pass); err == nil {
 		t.Errorf("the scan of an entry without its row = nil, want an error")
 	}
 }

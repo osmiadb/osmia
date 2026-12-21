@@ -187,24 +187,20 @@ func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
 		for i, v := range views {
 			own := snaps[i].id == sid
 			fwd := v.Txn.(*MultiView)
-			got, rows := count(func(lower, upper []byte, fn func(key, value []byte) error) error {
-				return fwd.Scan(nil, lower, upper, fn)
-			}, span)
-			rev, _ := count(func(lower, upper []byte, fn func(key, value []byte) error) error {
-				return fwd.ScanReverse(nil, lower, upper, fn)
-			}, span)
+			got, rows := count(fwd.SnapshotLookupRange, span)
+			rev, _ := count(fwd.SnapshotLookupRangeReverse, span)
 			if want := map[bool]int{true: 4, false: 0}[own]; got != want || rev != want {
 				t.Fatalf("the view of %s reads %d and %d rows of the tenant %s of %s, want %d", snaps[i].id, got, rev, tn, sid, want)
 			}
 			if own {
-				if _, found, err := fwd.Get(nil, rows[0]); err != nil || !found {
+				if _, found, err := fwd.SnapshotLookup(rows[0]); err != nil || !found {
 					t.Fatalf("the view of %s does not read a row of its tenant: %v", sid, err)
 				}
 				for j, other := range views {
 					if j == i {
 						continue
 					}
-					if _, found, err := other.Txn.Get(nil, rows[0]); err != nil || found {
+					if _, found, err := other.Txn.SnapshotLookup(rows[0]); err != nil || found {
 						t.Fatalf("the view of %s reads a row of the shard %s: %t, %v", snaps[j].id, sid, found, err)
 					}
 				}
@@ -212,9 +208,7 @@ func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
 		}
 	}
 	for i, v := range views {
-		got, _ := count(func(lower, upper []byte, fn func(key, value []byte) error) error {
-			return v.Txn.Scan(nil, lower, upper, fn)
-		}, all)
+		got, _ := count(v.Txn.SnapshotLookupRange, all)
 		if got != 12 {
 			t.Fatalf("the view of %s reads %d rows of all the tenants, want 12", snaps[i].id, got)
 		}

@@ -42,7 +42,7 @@ func (ev *bitmapEvaluator) evalUnique(p UniquePred, needTrue, needFalse bool) (b
 			var covered []keyspace.Span
 			if err := m.Range.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
 				covered = append(covered, span)
-				return ev.tx.Scan(p.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
+				return ev.tx.scan(p.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
 			}); err != nil {
 				trueBM.release()
 				return err
@@ -132,7 +132,7 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 		return nil, err
 	}
 	if err := WalkComplementarySpans(all, covered, func(gap keyspace.Span) error {
-		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
+		return ev.tx.recordReadRange(src, gap.Start, gap.End)
 	}); err != nil {
 		return nil, err
 	}
@@ -149,7 +149,7 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 		// The read of the span is in the reads already: covered holds it, or
 		// the ranges recorded above do.
 		if !inTrue {
-			if err := ev.tx.LookupRange(nullSpan.Start, nullSpan.End, ev.uniqueRowsInto(ent, nulls)); err != nil {
+			if err := ev.tx.lookupRange(nullSpan.Start, nullSpan.End, ev.uniqueRowsInto(ent, nulls)); err != nil {
 				return nil, err
 			}
 		}
@@ -175,7 +175,7 @@ func (ev *bitmapEvaluator) uniqueRowsInto(ent *entryKeys, dst *trackedBitmap) fu
 		if err != nil {
 			return err
 		}
-		row, found, err := ev.tx.Lookup(rowKey)
+		row, found, err := ev.tx.lookup(rowKey)
 		if err != nil {
 			return err
 		}

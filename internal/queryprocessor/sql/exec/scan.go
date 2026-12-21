@@ -1432,7 +1432,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	// rows counts the candidates of the scan in the order of its key, or of
 	// the primary key for a scan in another order, up to the cutoff of a
 	// page: the candidates are the same in each order.
-	rows := scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
+	rows := scanCount(func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		rng, src := access.Range{Key: catalog.PKKey()}, rowSource
 		if bp.OrderByKey {
 			rng = keyRange
@@ -1446,7 +1446,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		})
 		return err
 	})
-	chosen, err := r.chooseBitmapSemis(s, localWhere, semis, env, func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
+	chosen, err := r.chooseBitmapSemis(s, localWhere, semis, env, func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
 		if !baseHasBM || where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
 			return rows(tx, acct, where, limit)
 		}

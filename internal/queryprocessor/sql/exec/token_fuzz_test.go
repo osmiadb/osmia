@@ -397,7 +397,7 @@ func FuzzDecodePageToken(f *testing.F) {
 			if pPlan != nil && candidate != "" {
 				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				sink := &pageStreamSink{}
-				_, serr := StreamPage(pPlan.tx, acct, pPlan.plan, nil, &pageTestLeader{}, PageRequest{
+				_, serr := StreamPage(Transactional(pPlan.tx), acct, pPlan.plan, nil, &pageTestLeader{}, PageRequest{
 					Size:        2,
 					Token:       candidate,
 					Fingerprint: wantFP,

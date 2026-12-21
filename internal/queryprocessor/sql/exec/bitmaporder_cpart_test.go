@@ -149,7 +149,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 	}
 	for _, id := range changed {
 		var old access.Row
-		if err := access.Scan(kv, acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
+		if err := access.Scan(access.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == id {
 				old = r
 				return false, nil
@@ -209,7 +209,7 @@ func runOrderedPage(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *acc
 		p, fp := compilePaginated(t, tbl, sql, nil)
 		sink := &pageStreamSink{}
 		req.Fingerprint = fp
-		tokens, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, req, sink)
+		tokens, err := StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, req, sink)
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}

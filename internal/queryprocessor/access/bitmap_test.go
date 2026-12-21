@@ -1079,7 +1079,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 
 	for name, expr := range exprs {
 		acct := statement(t)
-		res, err := EvalBitmap(m, acct, tbl, expr)
+		res, err := EvalBitmap(TransactionalScan(m, m), acct, tbl, expr)
 		if err != nil {
 			t.Fatalf("%s: EvalBitmap: %v", name, err)
 		}
@@ -1132,7 +1132,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	resAll, err := EvalBitmap(m, statement(t), notNullArrTbl, HasAllPred{IndexID: 1, Source: s3, Values: opt.Some([]types.Value{})})
+	resAll, err := EvalBitmap(TransactionalScan(m, m), statement(t), notNullArrTbl, HasAllPred{IndexID: 1, Source: s3, Values: opt.Some([]types.Value{})})
 	if err != nil || resAll.Rows.Cardinality() != 5 {
 		t.Fatalf("has_all(not_null, ARRAY[]) = card %d, err %v, want 5, nil", resAll.Rows.Cardinality(), err)
 	}
@@ -1151,7 +1151,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	// 'closed' (< 'open') and 'pending' (> 'open'), plus NULL and row_id_map.
 	m.resetCounters()
 	notOpen := NotPred{Child: EqPred{IndexID: 1, Source: s1, Value: types.StringValue("open")}}
-	resNot, err := EvalBitmap(m, statement(t), tbl, notOpen)
+	resNot, err := EvalBitmap(TransactionalScan(m, m), statement(t), tbl, notOpen)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1175,7 +1175,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	// Verify 64 MiB statement_memory limit (SIZE_LIMIT_EXCEEDED, limit=statement_memory)
 	// charged on RoaringBitmap containers.
 	probeAcct := statement(t)
-	probeRes, err := EvalBitmap(m, probeAcct, tbl, EqPred{IndexID: 1, Source: s1, Value: types.StringValue("open")})
+	probeRes, err := EvalBitmap(TransactionalScan(m, m), probeAcct, tbl, EqPred{IndexID: 1, Source: s1, Value: types.StringValue("open")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1190,7 +1190,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 		if err := acct.Hold(int(account.MemoryMax - needBytes + over)); err != nil {
 			t.Fatal(err)
 		}
-		res, err := EvalBitmap(m, acct, tbl, EqPred{IndexID: 1, Source: s1, Value: types.StringValue("open")})
+		res, err := EvalBitmap(TransactionalScan(m, m), acct, tbl, EqPred{IndexID: 1, Source: s1, Value: types.StringValue("open")})
 		if over == 0 {
 			if err != nil {
 				t.Fatalf("EvalBitmap at exact MemoryMax failed: %v", err)
@@ -1419,7 +1419,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 				var boundary *BitmapPageBoundary
 				for pageNum := 0; ; pageNum++ {
 					var pageRows []Row
-					res, err := ScanBitmapPage(m, statement(t), tbl, BitmapPageOptions{
+					res, err := ScanBitmapPage(TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
 						OrderIndexID: 2,
 						Desc:         desc,
 						NullsFirst:   nullsFirst,
@@ -1461,7 +1461,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 				boundary = nil
 				for pageNum := 0; ; pageNum++ {
 					var pageRows []Row
-					res, err := ScanBitmapPage(m, statement(t), tbl, BitmapPageOptions{
+					res, err := ScanBitmapPage(TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
 						OrderIndexID: 2,
 						Desc:         desc,
 						NullsFirst:   nullsFirst,
@@ -1506,7 +1506,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 	//    and page-scoped OCC span excludes later values (score = 30, NULL).
 	m.resetCounters()
 	var firstTwo []Row
-	resLA, err := ScanBitmapPage(m, statement(t), tbl, BitmapPageOptions{
+	resLA, err := ScanBitmapPage(TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
 		OrderIndexID: 2,
 		Desc:         false,
 		NullsFirst:   false,
@@ -1558,7 +1558,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 	cutoffs := 0
 	for {
 		var pageRows []Row
-		res, err := ScanBitmapPage(m, statement(t), tbl, BitmapPageOptions{
+		res, err := ScanBitmapPage(TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
 			OrderIndexID: 2,
 			Desc:         false,
 			NullsFirst:   false,
@@ -1856,7 +1856,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 	}
 
 	// 1. Direct EvalBitmap (evalLink pull-back path).
-	res, err := EvalBitmap(tx, acct, tasks, LinkPred{Link: linkPred})
+	res, err := EvalBitmap(TransactionalScan(tx, tx), acct, tasks, LinkPred{Link: linkPred})
 	if err != nil {
 		t.Fatalf("EvalBitmap: %v", err)
 	}
@@ -1867,7 +1867,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 
 	// 2. ScanBitmap with adaptive LazyLinks (pullBackChainFromTarget path).
 	var gotIDs []int64
-	err = ScanBitmap(tx, acct, tasks, BitmapScanOptions{
+	err = ScanBitmap(TransactionalScan(tx, tx), acct, tasks, BitmapScanOptions{
 		LazyLinks: []AdaptiveLinkPred{{Link: linkPred}},
 	}, func(row Row, _ int) (bool, error) {
 		gotIDs = append(gotIDs, row.Values[0].AsInt64())
@@ -1947,7 +1947,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			ScanLimit:    2600,
 		}
 		var emitted int
-		res, err := ScanCrossLinkPage(tx, acct, milestones, opts, func(_ Row, _ types.Value, _ int) (PageAction, error) {
+		res, err := ScanCrossLinkPage(TransactionalScan(tx, tx), acct, milestones, opts, func(_ Row, _ types.Value, _ int) (PageAction, error) {
 			emitted++
 			return PageContinue, nil
 		})
@@ -2048,7 +2048,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		// Non-paginated (ScanLimit = PageScanNoLimit): rejected items must not trigger table_row lookups.
 		tx.resetCounters()
 		var gotIDs []int64
-		_, err = ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+		_, err = ScanBitmapPage(TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
 			OrderIndexID: grpIdx,
 			LazyLinks:    lazy,
 			ScanLimit:    PageScanNoLimit,
@@ -2073,7 +2073,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		}
 
 		// Paginated lookahead: probeBytes from the lookahead row must not be charged into ScannedBytes.
-		res1, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+		res1, err := ScanBitmapPage(TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
 			OrderIndexID: grpIdx,
 			LazyLinks:    lazy,
 			ScanLimit:    64 << 20,
@@ -2083,7 +2083,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ScanBitmapPage lookahead: %v", err)
 		}
-		resStop, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+		resStop, err := ScanBitmapPage(TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
 			OrderIndexID: grpIdx,
 			LazyLinks:    lazy,
 			ScanLimit:    64 << 20,
@@ -2103,7 +2103,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		// A lookahead after the last item that passes the probes finds no
 		// more: the items after it fail the probes.
 		var passed int
-		resLast, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+		resLast, err := ScanBitmapPage(TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
 			OrderIndexID: grpIdx,
 			LazyLinks:    lazy,
 			ScanLimit:    64 << 20,

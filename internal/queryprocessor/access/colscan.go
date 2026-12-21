@@ -72,7 +72,7 @@ import (
 
 // ColumnarScan says what ScanColumnar reads.
 type ColumnarScan struct {
-	Columnar txn.Columnar
+	Columnar ColumnarSource
 	// Columns holds the positions of the columns that the caller reads, or
 	// is nil for every column. A row holds NULL in each other column.
 	Columns []int
@@ -213,8 +213,8 @@ const (
 
 // colScan is one columnar scan of a table.
 type colScan struct {
-	tx   Reader
-	col  txn.Columnar
+	tx   ScanSource
+	col  ColumnarSource
 	acct *account.Statement
 	t    Table
 	d    *rowDecoder
@@ -251,7 +251,7 @@ type spanIndex struct {
 }
 
 // newColScan returns the columnar scan of t through tx and col.
-func newColScan(tx Reader, acct *account.Statement, t Table, src catalog.ReadSource, opts *ColumnarScan) (*colScan, error) {
+func newColScan(tx ScanSource, acct *account.Statement, t Table, src catalog.ReadSource, opts *ColumnarScan) (*colScan, error) {
 	d, err := t.rowDecoder()
 	if err != nil {
 		return nil, err
@@ -325,7 +325,7 @@ func RowMemorySize(encodedBytes int, values []types.Value) int {
 // no condition on its columns: each range is every row of a tenant, or of
 // every tenant. The rows of a range are in no order. The reads of the scan
 // are the ranges of r, as for Scan.
-func ScanColumnar(tx Reader, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts *ColumnarScan, fn func(row Row, size int) (bool, error)) error {
+func ScanColumnar(tx ScanSource, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts *ColumnarScan, fn func(row Row, size int) (bool, error)) error {
 	if r.Key.Kind() != catalog.PrimaryKeyKind || len(r.Columns) > 0 {
 		return fmt.Errorf("a columnar scan of the table %d reads every row of a tenant, and its ranges have conditions on %d columns of the key %+v", t.Def.ID, len(r.Columns), r.Key)
 	}
@@ -335,7 +335,7 @@ func ScanColumnar(tx Reader, acct *account.Statement, t Table, r Range, src cata
 	}
 	more := true
 	span := func(s keyspace.Span) error {
-		if err := tx.RecordReadRange(src, s.Start, s.End); err != nil || !more {
+		if err := tx.recordReadRange(src, s.Start, s.End); err != nil || !more {
 			return err
 		}
 		tenants, kv, err := c.tenantsOf(s)
@@ -359,7 +359,7 @@ func ScanColumnar(tx Reader, acct *account.Statement, t Table, r Range, src cata
 			return err
 		}
 		return enum.Each(r.Tenants.Keep, func(kt keyspace.Tenant, rows keyspace.Span) (bool, error) {
-			if err := tx.RecordReadRange(src, rows.Start, rows.End); err != nil || !more {
+			if err := tx.recordReadRange(src, rows.Start, rows.End); err != nil || !more {
 				return false, err
 			}
 			if more, err = c.tenant(kt, fn); err != nil || !more {
@@ -429,7 +429,7 @@ var errNoProjection = errors.New("the tenant has no projection that the scan rea
 // projection, or errNoProjection when it reads the KV Store alone.
 func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
 	id := c.t.Def.ID
-	view, ok, err := c.col.ColumnarView(id, kt)
+	view, ok, err := c.col.columnarView(id, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +452,7 @@ func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
 	if err != nil {
 		return nil, err
 	}
-	ranged, err := c.col.Written(span.Start, opt.Some(span.End), func(key []byte, deleted bool) error {
+	ranged, err := c.col.written(span.Start, opt.Some(span.End), func(key []byte, deleted bool) error {
 		if ct.dirty == nil {
 			ct.dirty = map[string]bool{}
 		}
@@ -477,7 +477,7 @@ func (c *colScan) openTenant(kt keyspace.Tenant) (*colTenant, error) {
 
 // HasRows reports whether the tenant of t has a row in the state of tx: a
 // key of its row_id_map. It records no read.
-func HasRows(tx Reader, t Table) (bool, error) {
+func HasRows(tx ScanSource, t Table) (bool, error) {
 	kt, err := keyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return false, err
@@ -487,7 +487,7 @@ func HasRows(tx Reader, t Table) (bool, error) {
 		return false, err
 	}
 	found := false
-	err = tx.LookupRange(span.Start, span.End, func(_, _ []byte) error {
+	err = tx.lookupRange(span.Start, span.End, func(_, _ []byte) error {
 		found = true
 		return errRecorded
 	})
@@ -555,9 +555,9 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 	if err != nil {
 		return false, err
 	}
-	err = c.tx.LookupRange(lower, maps.End, func(_, pk []byte) error {
+	err = c.tx.lookupRange(lower, maps.End, func(_, pk []byte) error {
 		key := append(slices.Clip(ct.prefix), pk...)
-		value, found, err := c.tx.Lookup(key)
+		value, found, err := c.tx.lookup(key)
 		if err != nil {
 			return err
 		}
@@ -578,7 +578,7 @@ func (c *colScan) tenant(kt keyspace.Tenant, fn func(row Row, size int) (bool, e
 	// The rows that the transaction wrote, whose Row IDs the files hold.
 	for _, pk := range ct.puts {
 		key := append(slices.Clip(ct.prefix), pk...)
-		value, found, err := c.tx.Lookup(key)
+		value, found, err := c.tx.lookup(key)
 		if err != nil {
 			return false, err
 		}
@@ -613,7 +613,7 @@ func (c *colScan) kvTenant(kt keyspace.Tenant, fn func(row Row, size int) (bool,
 // writes of the transaction, without a record of a read.
 func (c *colScan) kvSpan(span keyspace.Span, fn func(row Row, size int) (bool, error)) (bool, error) {
 	more := true
-	err := c.tx.LookupRange(span.Start, span.End, func(key, value []byte) error {
+	err := c.tx.lookupRange(span.Start, span.End, func(key, value []byte) error {
 		var err error
 		if more, err = c.kvRow(key, value, fn); err == nil && !more {
 			return errRecorded
@@ -644,12 +644,12 @@ func (c *colScan) mapped(ct *colTenant, r ids.RowID, fn func(row Row, size int) 
 	if err != nil {
 		return false, err
 	}
-	pk, found, err := c.tx.Lookup(mapKey)
+	pk, found, err := c.tx.lookup(mapKey)
 	if err != nil || !found {
 		return err == nil, err
 	}
 	key := append(slices.Clip(ct.prefix), pk...)
-	value, found, err := c.tx.Lookup(key)
+	value, found, err := c.tx.lookup(key)
 	if err != nil {
 		return false, err
 	}
@@ -904,7 +904,7 @@ func (cb *ColBatch) Row(i int) (Row, int, error) {
 // kv returns the row i of the batch, whose key is key, from the KV Store.
 func (cb *ColBatch) kv(key []byte, i int) (Row, int, error) {
 	c := cb.scan
-	value, found, err := c.tx.Lookup(key)
+	value, found, err := c.tx.lookup(key)
 	if err != nil {
 		return Row{}, 0, err
 	}
@@ -982,7 +982,7 @@ func VecValue(t types.Type, v *colpart.Vec, i int) (types.Value, error) {
 // row holds the values of the primary key, as each row of a columnar scan
 // does: the caller reads rows again only for a scan that gave a row that
 // LacksLate.
-func Materialize(tx KVReader, t Table, row []types.Value, late []int) error {
+func Materialize(tx ScanSource, t Table, row []types.Value, late []int) error {
 	def := t.Def
 	if !slices.ContainsFunc(late, func(pos int) bool { return row[pos].IsNull() }) {
 		return nil
@@ -1004,7 +1004,7 @@ func Materialize(tx KVReader, t Table, row []types.Value, late []int) error {
 	if err != nil {
 		return err
 	}
-	value, found, err := tx.Lookup(key)
+	value, found, err := tx.lookup(key)
 	if err != nil {
 		return err
 	}
@@ -1034,7 +1034,7 @@ const wideKVRows = 64
 // the others with fetch, in the order of their Row IDs, or, when opts is
 // Unordered and they are many, in one pass over the rows of the tenant in
 // the KV Store, in the order of the keys.
-func scanBitmapColumnar(tx Reader, acct *account.Statement, t Table, kt keyspace.Tenant, opts BitmapScanOptions, bm *bitmap.RoaringBitmap, probe func(rowID ids.RowID) (bool, error), fetch func(rowID ids.RowID) (bool, error), fn func(row Row, size int) (bool, error)) error {
+func scanBitmapColumnar(tx ScanSource, acct *account.Statement, t Table, kt keyspace.Tenant, opts BitmapScanOptions, bm *bitmap.RoaringBitmap, probe func(rowID ids.RowID) (bool, error), fetch func(rowID ids.RowID) (bool, error), fn func(row Row, size int) (bool, error)) error {
 	c, err := newColScan(tx, acct, t, opts.RowSource, opts.Columnar)
 	if err != nil {
 		return err
@@ -1082,7 +1082,7 @@ func scanBitmapColumnar(tx Reader, acct *account.Statement, t Table, kt keyspace
 	if err != nil {
 		return err
 	}
-	err = tx.LookupRange(span.Start, span.End, func(key, value []byte) error {
+	err = tx.lookupRange(span.Start, span.End, func(key, value []byte) error {
 		r, _, err := decodeRowIDPrefix(t.Def.ID, value)
 		if err != nil {
 			return err
@@ -1123,7 +1123,7 @@ func (c *colScan) wide(ct *colTenant, kt keyspace.Tenant, bm *bitmap.RoaringBitm
 	if err != nil {
 		return false, err
 	}
-	value, found, err := c.tx.Lookup(counter)
+	value, found, err := c.tx.lookup(counter)
 	if err != nil || !found {
 		return false, err
 	}
@@ -1163,8 +1163,8 @@ func (c *colScan) recordRow(kt keyspace.Tenant, r ids.RowID, key []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := c.tx.RecordReadKey(c.src, mapKey); err != nil {
+	if err := c.tx.recordReadKey(c.src, mapKey); err != nil {
 		return err
 	}
-	return c.tx.RecordReadKey(c.src, key)
+	return c.tx.recordReadKey(c.src, key)
 }

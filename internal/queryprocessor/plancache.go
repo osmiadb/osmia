@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -256,3 +257,8 @@ type crossedRead struct {
 }
 
 func (c crossedRead) Tenant() tenant.Key { return c.tn }
+
+var (
+	_ exec.Txn             = crossedTx{}
+	_ exec.SnapshotContext = crossedRead{}
+)

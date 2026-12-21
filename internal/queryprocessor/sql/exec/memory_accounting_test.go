@@ -212,7 +212,7 @@ func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
 	const pageSQL = "SELECT id FROM t ORDER BY ($p1 || CAST(id AS STRING)), id"
 	p := planSQL(t, pageTx, pageSQL, []types.Value{pageChunk}, true)
 	acct = newMemAcct(t, nil)
-	_, err = StreamPage(pageTx, acct, p, bind.Values([]types.Value{pageChunk}...), &pageTestLeader{}, PageRequest{Size: 1199}, &sinkRows{})
+	_, err = StreamPage(Transactional(pageTx), acct, p, bind.Values([]types.Value{pageChunk}...), &pageTestLeader{}, PageRequest{Size: 1199}, &sinkRows{})
 	wantStatementMemoryLimit(t, "runHeapPage computed ORDER BY key 70 MiB", err)
 	if acct.Memory() != 0 {
 		t.Fatalf("runHeapPage leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory())
@@ -222,7 +222,7 @@ func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
 	// succeeds via eviction and releases all held bytes when done.
 	acct = newMemAcct(t, nil)
 	sink = &sinkRows{}
-	tokens, err := StreamPage(pageTx, acct, p, bind.Values([]types.Value{pageChunk}...), &pageTestLeader{}, PageRequest{Size: 3}, sink)
+	tokens, err := StreamPage(Transactional(pageTx), acct, p, bind.Values([]types.Value{pageChunk}...), &pageTestLeader{}, PageRequest{Size: 3}, sink)
 	if err != nil {
 		t.Fatalf("runHeapPage computed ORDER BY key page_size=3 failed: %v", err)
 	}
@@ -458,11 +458,11 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 				// First fetch forward page 1 of size smallN-1 so we get a valid
 				// Next token, then request 1 row after it and take its Prev token.
 				acctSetup := newMemAcct(t, nil)
-				tok1, err := StreamPage(tc.tx, acctSetup, p, nil, &pageTestLeader{}, PageRequest{Size: tc.pageSize}, &sinkRows{})
+				tok1, err := StreamPage(Transactional(tc.tx), acctSetup, p, nil, &pageTestLeader{}, PageRequest{Size: tc.pageSize}, &sinkRows{})
 				if err != nil || tok1.Next == "" {
 					t.Fatalf("setup forward page 1: tok=%+v err=%v", tok1, err)
 				}
-				tok2, err := StreamPage(tc.tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok1.Next}, &sinkRows{})
+				tok2, err := StreamPage(Transactional(tc.tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok1.Next}, &sinkRows{})
 				if err != nil || tok2.Prev == "" {
 					t.Fatalf("setup forward page 2: tok=%+v err=%v", tok2, err)
 				}
@@ -501,7 +501,7 @@ func TestWorkingMemoryHeapAmplificationByOperator(t *testing.T) {
 						return nil
 					},
 				}
-				_, err := StreamPage(tc.tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: tc.pageSize, Token: prevToken}, sink)
+				_, err := StreamPage(Transactional(tc.tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: tc.pageSize, Token: prevToken}, sink)
 				if err != nil {
 					t.Fatalf("StreamPage failed: %v", err)
 				}
@@ -578,7 +578,7 @@ func TestWorkingMemoryZeroLeakOnMidStreamAbortAndError(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := planSQL(t, tx, "SELECT id FROM t ORDER BY 100 / (id - 10), id", nil, true)
-		_, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15}, &sinkRows{})
+		_, err := StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15}, &sinkRows{})
 		if reasonOf(err) != reasons.DivisionByZero {
 			t.Fatalf("err = %v, want DIVISION_BY_ZERO", err)
 		}
@@ -599,7 +599,7 @@ func TestWorkingMemoryZeroLeakOnMidStreamAbortAndError(t *testing.T) {
 			}
 			return nil
 		}}
-		_, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15}, sink)
+		_, err := StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15}, sink)
 		if !errors.Is(err, boom) {
 			t.Fatalf("err = %v, want %v", err, boom)
 		}
@@ -609,11 +609,11 @@ func TestWorkingMemoryZeroLeakOnMidStreamAbortAndError(t *testing.T) {
 	// 3. prev_page_token reverse buffer aborted mid-emission and on SIZE_LIMIT_EXCEEDED.
 	t.Run("prevPageToken/emit-error-and-limit", func(t *testing.T) {
 		p := planSQL(t, tx, "SELECT id FROM t ORDER BY id", nil, true)
-		tok1, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 15}, &sinkRows{})
+		tok1, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 15}, &sinkRows{})
 		if err != nil || tok1.Next == "" {
 			t.Fatalf("setup page 1: tok=%+v err=%v", tok1, err)
 		}
-		tok2, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok1.Next}, &sinkRows{})
+		tok2, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok1.Next}, &sinkRows{})
 		if err != nil || tok2.Prev == "" {
 			t.Fatalf("setup page 2: tok=%+v err=%v", tok2, err)
 		}
@@ -630,7 +630,7 @@ func TestWorkingMemoryZeroLeakOnMidStreamAbortAndError(t *testing.T) {
 			}
 			return nil
 		}}
-		_, err = StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15, Token: tok2.Prev}, sink)
+		_, err = StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15, Token: tok2.Prev}, sink)
 		if !errors.Is(err, boom) {
 			t.Fatalf("prevPage emit-error = %v, want %v", err, boom)
 		}
@@ -642,7 +642,7 @@ func TestWorkingMemoryZeroLeakOnMidStreamAbortAndError(t *testing.T) {
 		if err := acct.Hold(pre); err != nil {
 			t.Fatal(err)
 		}
-		_, err = StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15, Token: tok2.Prev}, &sinkRows{})
+		_, err = StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: 15, Token: tok2.Prev}, &sinkRows{})
 		wantStatementMemoryLimit(t, "prevPageToken over limit", err)
 		if acct.Memory() != int64(pre) {
 			t.Errorf("prevPageToken over limit: acct.Memory() = %d, want %d", acct.Memory(), pre)

@@ -16,7 +16,7 @@ import (
 // error.
 func sortRun(t *testing.T, end func() error) *run {
 	tx := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(end)
-	return &run{statement: newStatement(nil, nil, nil, nil), acct: tx.Statement()}
+	return &run{statement: newStatement(ReadContext{}, nil, nil, nil), acct: tx.Statement()}
 }
 
 // heldRows returns n rows, each with one key from 0 up to 9 in a seeded

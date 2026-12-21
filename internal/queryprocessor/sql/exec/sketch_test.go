@@ -7,9 +7,10 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -108,7 +109,7 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 	if err := acct.Hold(others); err != nil {
 		t.Fatal(err)
 	}
-	r := &run{statement: newStatement(tx, nil, &pageTestLeader{}, nil), acct: acct}
+	r := &run{statement: newStatement(Transactional(tx), nil, &pageTestLeader{}, nil), acct: acct}
 	env := &bind.Env{Work: acct, Queries: r}
 	scope := acct.Scope()
 	defer scope.Release()
@@ -144,7 +145,7 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 func viewsOf(t *testing.T, parts []*pageTestTxn) []ShardView {
 	views := make([]ShardView, len(parts))
 	for i, p := range parts {
-		views[i] = ShardView{Txn: p, Account: account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })}
+		views[i] = ShardView{Txn: testSnap{tx: p}, Account: account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })}
 	}
 	return views
 }
@@ -237,30 +238,47 @@ func withTenant(g *plan.Group) *plan.Group {
 	}
 }
 
-// shardedTxn is a Txn that gives views of its shards.
-type shardedTxn struct {
-	*pageTestTxn
+// testSnap adapts a pageTestTxn to SnapshotContext inside tests only.
+type testSnap struct{ tx *pageTestTxn }
+
+func (s testSnap) SnapshotLookup(key []byte) ([]byte, bool, error) { return s.tx.Lookup(key) }
+func (s testSnap) SnapshotLookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return s.tx.LookupRange(lower, upper, fn)
+}
+func (s testSnap) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return s.tx.LookupRangeReverse(lower, upper, fn)
+}
+func (s testSnap) SnapshotCursor() (txn.ReadCursor, error)               { return s.tx.Cursor() }
+func (s testSnap) SnapshotColumnar() (txn.ColumnarSnapshot, bool, error) { return nil, false, nil }
+func (s testSnap) StreamEvent(key []byte, pos uint64) ([]byte, error) {
+	return s.tx.StreamEvent(key, pos)
+}
+func (s testSnap) StreamEventAt(id logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
+	return s.tx.StreamEventAt(id, key, pos)
+}
+func (s testSnap) Tenant() tenant.Key      { return s.tx.Tenant() }
+func (s testSnap) Time() time.Time         { return s.tx.Time() }
+func (s testSnap) Catalog() catalog.Reader { return s.tx.Catalog() }
+
+// shardedTestSnap is a ShardedSnapshotContext that exposes views of its shards.
+type shardedTestSnap struct {
+	testSnap
 	views []ShardView
 }
 
-func (shardedTxn) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
-func (shardedTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
-	return false, nil
-}
-
-func (s shardedTxn) ShardViews() []ShardView { return s.views }
+func (s shardedTestSnap) ShardViews() []ShardView { return s.views }
 
 // A Group runs on the shards apart only when its input reads one table with
 // a tenant column through Filters, the statement has no subquery, no
 // expression follows a path or is Volatile, each aggregate is Mergeable and
-// has no DISTINCT, no key has a part of JSON, and the Txn gives two views or
-// more.
+// has no DISTINCT, no key has a part of JSON, and the context gives two views
+// or more.
 func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 	r := rand.New(rand.NewPCG(25, 26))
 	all, parts := sketchTable(t, r, sketchRows(r), 2)
 	views := viewsOf(t, parts)
-	runOn := func(tx Txn) *run { return &run{statement: newStatement(tx, nil, nil, nil)} }
-	sharded := shardedTxn{pageTestTxn: all, views: views}
+	runOn := func(ctx ReadContext) *run { return &run{statement: newStatement(ctx, nil, nil, nil)} }
+	sharded := ShardedReadOnly(shardedTestSnap{testSnap: testSnap{tx: all}, views: views})
 	for _, c := range []struct {
 		name   string
 		run    *run
@@ -271,8 +289,8 @@ func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 		{"a table with a tenant column", runOn(sharded), withTenant(groupNode(t, all, sketchSQL)), nil, true},
 		{"a Filter", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(*) AS c FROM t WHERE x > 0")), nil, true},
 		{"a table without a tenant column", runOn(sharded), groupNode(t, all, sketchSQL), nil, false},
-		{"a Txn of one shard", runOn(all), withTenant(groupNode(t, all, sketchSQL)), nil, false},
-		{"one view", runOn(shardedTxn{pageTestTxn: all, views: views[:1]}), withTenant(groupNode(t, all, sketchSQL)), nil, false},
+		{"a Txn of one shard", runOn(Transactional(all)), withTenant(groupNode(t, all, sketchSQL)), nil, false},
+		{"one view", runOn(ShardedReadOnly(shardedTestSnap{testSnap: testSnap{tx: all}, views: views[:1]})), withTenant(groupNode(t, all, sketchSQL)), nil, false},
 		{"DISTINCT", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(DISTINCT s) AS c FROM t")), nil, false},
 		{"a row of an item before", runOn(sharded), withTenant(groupNode(t, all, sketchSQL)), []types.Value{types.Int64Value(1)}, false},
 		{"a subquery", &run{statement: newStatement(sharded, nil, nil, []plan.Node{&plan.OneRow{}})}, withTenant(groupNode(t, all, sketchSQL)), nil, false},

@@ -52,12 +52,6 @@ var ifaceAssertAllowlist = []ifaceAssertAllowEntry{
 		why:  "dispatches each statement kind to the binder method taking its concrete syntax tree type",
 	},
 	{
-		file: "internal/queryprocessor/sql/exec/group_scatter.go",
-		src:  "internal/queryprocessor/sql/exec.ReadContext",
-		dst:  "internal/queryprocessor/sql/exec.ShardedTxn",
-		why:  "optional capability checked on ReadContext to scatter group reads across tenant shard views",
-	},
-	{
 		file: "internal/server/conns.go",
 		src:  "any",
 		dst:  "net.Conn",

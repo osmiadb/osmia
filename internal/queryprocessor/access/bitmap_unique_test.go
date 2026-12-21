@@ -179,7 +179,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 				e, want = NotPred{Child: leaf}, isFalse
 			}
 			m.resetCounters()
-			res, err := EvalBitmap(m, statement(t), tbl, e)
+			res, err := EvalBitmap(TransactionalScan(m, m), statement(t), tbl, e)
 			if err != nil {
 				t.Fatalf("%s (NOT %v): %v", c.name, not, err)
 			}
@@ -242,7 +242,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 		}},
 	} {
 		m.resetCounters()
-		res, err := EvalBitmap(m, statement(t), tbl, UniquePred{Key: ab, Source: namedSource("uq_ab"), Match: KeyMatchRange{Range: c.rng}})
+		res, err := EvalBitmap(TransactionalScan(m, m), statement(t), tbl, UniquePred{Key: ab, Source: namedSource("uq_ab"), Match: KeyMatchRange{Range: c.rng}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,7 +262,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 	}
 
 	// A leaf of several columns under NOT is a defect of the plan.
-	_, err := EvalBitmap(m, statement(t), tbl, NotPred{Child: UniquePred{
+	_, err := EvalBitmap(TransactionalScan(m, m), statement(t), tbl, NotPred{Child: UniquePred{
 		Key:    ab,
 		Source: namedSource("uq_ab"),
 		Match:  KeyMatchRange{Range: Range{Key: ab, Columns: []Column{{Equal: [][]types.Value{{i64(1)}}}, {Equal: [][]types.Value{{i64(2)}}}}}},
@@ -387,7 +387,7 @@ func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
 		{name: "an empty range", pred: UniqueTargetPred{Key: key, Match: KeyMatchEmptyNullUnknown{}}, want: []int64{1, 3}},
 	} {
 		scope := acct.Scope()
-		truePKs, falsePKs, err := evalUniqueTargetPKs(m, acct, scope, tbl, c.pred, true, true, nil)
+		truePKs, falsePKs, err := evalUniqueTargetPKs(TransactionalScan(m, m), acct, scope, tbl, c.pred, true, true, nil)
 		scope.Release()
 		if err != nil {
 			t.Fatal(err)

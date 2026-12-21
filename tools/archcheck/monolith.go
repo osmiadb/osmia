@@ -71,7 +71,6 @@ var legacyReceiverMethods = map[string]int{
 	"internal/adjudicator.consumerDecider":       111,
 	"internal/adjudicator.streamDecider":         54,
 	"internal/node.Node":                         76,
-	"internal/queryprocessor.MultiView":          55,
 	"internal/queryprocessor.Processor":          91,
 	"internal/queryprocessor/sql/bind.binder":    265,
 	"internal/queryprocessor/sql/exec.run":       118,

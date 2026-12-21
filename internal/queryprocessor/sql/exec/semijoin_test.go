@@ -146,7 +146,7 @@ func TestTheCountOfTheCandidatesOfASemiJoinReadsNoMoreThanAPage(t *testing.T) {
 				p, fp := compilePaginatedIn(t, cat, c.sql)
 				c.page.Fingerprint = fp
 				sink := &pageStreamSink{}
-				if _, err := StreamPage(tx, newMemAcct(t, nil), p, bind.Values(), &pageTestLeader{}, c.page, sink); err != nil {
+				if _, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, bind.Values(), &pageTestLeader{}, c.page, sink); err != nil {
 					t.Fatal(err)
 				}
 				got = idList(sink.rows)

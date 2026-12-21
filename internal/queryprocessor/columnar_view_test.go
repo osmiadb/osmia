@@ -71,9 +71,9 @@ func TestProjectedOfAMultiViewGivesTheFailureOfTheReadOfTheFiles(t *testing.T) {
 		{"no file", []*shardSnap{noFile, snap(closingView{})}, false, nil},
 	} {
 		mv := &MultiView{dataShards: c.snaps}
-		got, err := mv.Projected(7)
+		got, err := mv.SnapshotProjected(7)
 		if got != c.want || !errors.Is(err, c.err) || (c.err == nil) != (err == nil) {
-			t.Errorf("%s: Projected = %v, %v; want %v, %v", c.name, got, err, c.want, c.err)
+			t.Errorf("%s: SnapshotProjected = %v, %v; want %v, %v", c.name, got, err, c.want, c.err)
 		}
 	}
 }

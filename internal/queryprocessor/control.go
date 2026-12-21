@@ -200,7 +200,7 @@ func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, par
 // evalOutboxDrop binds the DROP OUTBOX parsed in the catalog of q, and
 // evaluates its tenant ID with the named parameters params.
 func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params ParamMap) (OutboxDrop, error) {
-	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return q.Get(nil, key) })
+	reads := catalog.Get(q.SnapshotLookup)
 	st, paramTable, err := bind.BindDropOutbox(parsed, bind.Catalog{Uses: q.Catalog(), Reads: reads, Snapshot: q.SnapshotCatalog()})
 	if err != nil {
 		return OutboxDrop{}, err

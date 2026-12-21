@@ -141,7 +141,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 	}
 	for _, id := range changed {
 		var old access.Row
-		if err := access.Scan(kv, acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
+		if err := access.Scan(access.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == id {
 				old = r
 				return false, nil
@@ -214,7 +214,7 @@ func runPath(t *testing.T, kv *pageTestTxn, proj *accesstest.Projection, sql str
 		sink := &pageStreamSink{}
 		req.Fingerprint = fp
 		var tokens PageTokens
-		tokens, err = StreamPage(tx, acct, p, params, &pageTestLeader{}, req, sink)
+		tokens, err = StreamPage(Transactional(tx), acct, p, params, &pageTestLeader{}, req, sink)
 		out.rows, out.next, out.prev = idList(sink.rows), tokens.Next, tokens.Prev
 	}
 	if err != nil {
@@ -556,7 +556,7 @@ func TestPivotAndNarrowingRecordTheReadsOfTheirRows(t *testing.T) {
 			tx := &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: p}, reverse: map[string]*bitmap.RoaringBitmap{}}
 			plan, fp := compilePaginated(t, tbl, c.sql, nil)
 			sink := &pageStreamSink{}
-			if _, err := StreamPage(tx, newMemAcct(t, nil), plan, bind.Values(), &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, sink); err != nil {
+			if _, err := StreamPage(Transactional(tx), newMemAcct(t, nil), plan, bind.Values(), &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, sink); err != nil {
 				t.Fatal(err)
 			}
 			page := idList(sink.rows)
@@ -722,7 +722,7 @@ func TestPivotFitsTheSpanOfTheWalkInTheRecord(t *testing.T) {
 			pivots := testport.SceneCount("bitmap_order_stream_pivot")
 			plan, fp := compilePaginated(t, tbl, sql, nil)
 			sink := &pageStreamSink{}
-			_, err = StreamPage(tx, newMemAcct(t, nil), plan, bind.Values(), &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, sink)
+			_, err = StreamPage(Transactional(tx), newMemAcct(t, nil), plan, bind.Values(), &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, sink)
 			return tx, idList(sink.rows), testport.SceneCount("bitmap_order_stream_pivot") > pivots, err
 		}
 		free, want, pivoted, err := run(math.MaxInt64)
@@ -843,7 +843,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 	}
 	for _, id := range changed {
 		var old access.Row
-		if err := access.Scan(kv, acct, it, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
+		if err := access.Scan(access.TransactionalScan(kv, kv), acct, it, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == id {
 				old = r
 				return false, nil

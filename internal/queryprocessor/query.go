@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -211,9 +209,9 @@ func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *
 	if err == nil {
 		var st *account.Statement
 		if st, err = r.statement(q.acct); err == nil {
-			var runTx exec.ReadContext = q
+			runTx := exec.ReadOnly(q)
 			if pr.crossed {
-				runTx = crossedRead{queryRead: q, tn: pr.filler}
+				runTx = exec.ReadOnly(crossedRead{queryRead: q, tn: pr.filler})
 			}
 			tokens, err = exec.StreamPage(runTx, st, pr.plan, pr.values, r.lead, page, out)
 		}
@@ -235,7 +233,7 @@ const (
 // errChunkFull stops the scan of one chunk.
 var errChunkFull = errors.New("the chunk of the scan is full")
 
-// queryRead is the exec.ReadContext of a query. It reads the view of the
+// queryRead is the exec.SnapshotContext of a query. It reads the view of the
 // query at its snapshot, and records no read.
 //
 // It scans in chunks: it copies the keys and the values of a chunk, and
@@ -274,7 +272,7 @@ type queryRead struct {
 	cv *viewColumnar
 }
 
-var _ exec.ReadContext = (*queryRead)(nil)
+var _ exec.SnapshotContext = (*queryRead)(nil)
 
 // isSharedKey reports whether key targets table data of a SHARED table when
 // q holds a pinned snapshot of the SHARED tables. Called outside q.mu.
@@ -306,16 +304,16 @@ func (q *queryRead) isSharedKey(key []byte) (bool, error) {
 	return shared, nil
 }
 
-var _ txn.Columnar = (*queryRead)(nil)
+var _ txn.ColumnarSnapshot = (*queryRead)(nil)
 
-// Columnar returns the columnar projection of the view of the query.
-func (q *queryRead) Columnar() (txn.Columnar, bool, error) { return q, true, nil }
+// SnapshotColumnar returns the columnar projection of the view of the query.
+func (q *queryRead) SnapshotColumnar() (txn.ColumnarSnapshot, bool, error) { return q, true, nil }
 
-// ColumnarView returns the columnar projection of the view of the query,
-// which holds the rows of the tenant kt of the table tableID, and false
+// SnapshotColumnarView returns the columnar projection of the view of the
+// query, which holds the rows of the tenant kt of the table tableID, and false
 // when the view has none, or when the query reads the table from its
 // snapshot of the SHARED tables.
-func (q *queryRead) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarReader, bool, error) {
+func (q *queryRead) SnapshotColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarReader, bool, error) {
 	prefix, err := tablekey.TableRowPrefix(tableID, kt)
 	if err != nil {
 		return nil, false, err
@@ -330,11 +328,11 @@ func (q *queryRead) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.
 	return cv, true, nil
 }
 
-// Projected reports whether the projection of the view of the query holds a
-// file of the table tableID. It fails when the view fails to read the
+// SnapshotProjected reports whether the projection of the view of the query
+// holds a file of the table tableID. It fails when the view fails to read the
 // files, as the view of a query that ended does.
-func (q *queryRead) Projected(tableID ids.ObjectID) (bool, error) {
-	cv, ok, err := q.ColumnarView(tableID, keyspace.NoTenant())
+func (q *queryRead) SnapshotProjected(tableID ids.ObjectID) (bool, error) {
+	cv, ok, err := q.SnapshotColumnarView(tableID, keyspace.NoTenant())
 	if err != nil || !ok {
 		return false, err
 	}
@@ -343,11 +341,6 @@ func (q *queryRead) Projected(tableID ids.ObjectID) (bool, error) {
 		return false, err
 	}
 	return len(proj.Parts()) > 0, nil
-}
-
-// Written calls fn with no key: a query writes nothing.
-func (q *queryRead) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
-	return false, nil
 }
 
 // columnar returns the columnar projection of the view of q, and false
@@ -393,8 +386,8 @@ func (q *queryRead) readView(shared bool, fn func(v View) error) error {
 	return fn(q.view)
 }
 
-// Get returns the value at key: a query records no read, so it has no use
-// for the source of the read.
+// Get returns the value at key for bindSource. A query records no read, so it
+// has no use for the source of the read.
 func (q *queryRead) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) { return q.get(key) }
 
 // get returns the value at key.
@@ -425,37 +418,10 @@ func (q *queryRead) CatalogVersion() logentry.LSN { return q.snapshot.catalog.Ve
 // WroteCatalog is false: a query writes no key of the catalog.
 func (q *queryRead) WroteCatalog() bool { return false }
 
-// LookupRange calls fn with each key from lower up to upper and its value,
-// as Scan does: a query records no read.
-func (q *queryRead) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return q.Scan(nil, lower, upper, fn)
-}
-
-// LookupRangeReverse calls fn with each key from lower up to upper and its
-// value, in reverse key order, as ScanReverse does: a query records no read.
-func (q *queryRead) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	return q.ScanReverse(nil, lower, upper, fn)
-}
-
-// RecordReadRange is a no-op because a query records no read.
-func (q *queryRead) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
-
-// RecordReadKey is a no-op because a query records no read.
-func (q *queryRead) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
-
-// RecordReadReverseBitmap is a no-op because a query records no read.
-func (q *queryRead) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
-	return nil
-}
-
-// RemainingReadRecord has no limit because a query records no read.
-func (q *queryRead) RemainingReadRecord() int64 { return math.MaxInt64 }
-
-// Scan calls fn with each key from lower up to upper and its value. It reads
-// the keys in chunks, and calls fn for the keys of a chunk after it has
-// read the chunk. A query records no read, so it has no use for the source
-// of the read.
-func (q *queryRead) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+// SnapshotLookupRange calls fn with each key from lower up to upper and its
+// value. It reads the keys in chunks, and calls fn for the keys of a chunk
+// after it has read the chunk.
+func (q *queryRead) SnapshotLookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	shared, err := q.isSharedKey(lower)
 	if err != nil {
 		return err
@@ -463,9 +429,10 @@ func (q *queryRead) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key,
 	return q.chunks(shared, lower, upper, fn, func(v View) (scanner, error) { return v, nil })
 }
 
-// ScanReverse calls fn with each key from lower up to upper and its value, in
-// reverse key order, chunked by queryChunkKeys and queryChunkBytes.
-func (q *queryRead) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+// SnapshotLookupRangeReverse calls fn with each key from lower up to upper and
+// its value, in reverse key order, chunked by queryChunkKeys and
+// queryChunkBytes.
+func (q *queryRead) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	shared, err := q.isSharedKey(lower)
 	if err != nil {
 		return err
@@ -626,10 +593,10 @@ func (q *queryRead) chunksReverse(shared bool, lower, upper []byte, fn func(key,
 	}
 }
 
-// Cursor returns a cursor that reads its ranges in chunks, as Scan does,
-// through one cursor of the view. The close of the view closes it, so a
-// read after that fails as Scan does.
-func (q *queryRead) Cursor() (txn.ReadCursor, error) {
+// SnapshotCursor returns a cursor that reads its ranges in chunks, as
+// SnapshotLookupRange does, through one cursor of the view. The close of the
+// view closes it, so a read after that fails as SnapshotLookupRange does.
+func (q *queryRead) SnapshotCursor() (txn.ReadCursor, error) {
 	var c *queryCursor
 	err := q.read(func(v View) error {
 		vc, err := v.Cursor()
@@ -711,8 +678,8 @@ func (c *queryCursor) Close() error {
 	return err
 }
 
-// Lookup returns the value at key, as Get does: a query records no read.
-func (q *queryRead) Lookup(key []byte) ([]byte, bool, error) { return q.get(key) }
+// SnapshotLookup returns the value at key.
+func (q *queryRead) SnapshotLookup(key []byte) ([]byte, bool, error) { return q.get(key) }
 
 // Tenant returns the tenant ID of the request of the query.
 func (q *queryRead) Tenant() tenant.Key { return q.acct.Request().Tenant() }

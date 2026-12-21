@@ -5,13 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -20,31 +17,13 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-func (mv *MultiView) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return mv.Scan(nil, lower, upper, fn)
-}
-
-func (mv *MultiView) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	return mv.ScanReverse(nil, lower, upper, fn)
-}
-
-func (mv *MultiView) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
-
-func (mv *MultiView) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
-
-func (mv *MultiView) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
-	return nil
-}
-
-func (mv *MultiView) RemainingReadRecord() int64 { return math.MaxInt64 }
-
-func (mv *MultiView) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+func (mv *MultiView) SnapshotLookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	return mv.scanWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {
 		return sn.view, nil
 	})
 }
 
-func (mv *MultiView) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+func (mv *MultiView) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	return mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {
 		return sn.view, nil
 	})
@@ -331,9 +310,9 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 	return nil
 }
 
-// Cursor returns a multi-shard ReadCursor that lazily opens per-shard cursors
-// on demand and closes all of them on Close or snapshot expiry.
-func (mv *MultiView) Cursor() (txn.ReadCursor, error) {
+// SnapshotCursor returns a multi-shard ReadCursor that lazily opens per-shard
+// cursors on demand and closes all of them on Close or snapshot expiry.
+func (mv *MultiView) SnapshotCursor() (txn.ReadCursor, error) {
 	if err := mv.acct.Check(); err != nil {
 		return nil, err
 	}

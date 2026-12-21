@@ -44,7 +44,7 @@ type CrossLinkPageOptions struct {
 // and rows whose target has <col> IS NULL are merged into a single NULL group,
 // and equal parents and the merged NULL group are tie-broken by S's primary
 // key in the ORDER BY direction.
-func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLinkPageOptions, fn func(row Row, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
+func ScanCrossLinkPage(tx ScanSource, acct *account.Statement, t Table, opts CrossLinkPageOptions, fn func(row Row, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
@@ -337,7 +337,7 @@ func (r *crossLinkTieResolver) recordTieLookaheadRead(h *groupHeader, tie origin
 		return err
 	}
 	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
-		return r.w.tx.RecordReadKey(r.opts.RowSource, mapKey)
+		return r.w.tx.recordReadKey(r.opts.RowSource, mapKey)
 	}
 	return nil
 }
@@ -379,7 +379,7 @@ func (r *crossLinkTieResolver) lookupOriginRow(rowID ids.RowID, pkBytes []byte) 
 	rowKey = make([]byte, len(r.originRowPrefix)+len(pkBytes))
 	copy(rowKey, r.originRowPrefix)
 	copy(rowKey[len(r.originRowPrefix):], pkBytes)
-	rowVal, found, err := r.w.tx.Lookup(rowKey)
+	rowVal, found, err := r.w.tx.lookup(rowKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -440,12 +440,12 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 		return err
 	}
 	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
-		if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
+		if err := r.w.tx.recordReadKey(r.opts.RowSource, mapKey); err != nil {
 			return err
 		}
 	}
 	if passRow {
-		if err := r.w.tx.RecordReadKey(r.opts.RowSource, rowKey); err != nil {
+		if err := r.w.tx.recordReadKey(r.opts.RowSource, rowKey); err != nil {
 			return err
 		}
 	}
@@ -494,7 +494,7 @@ func (r *crossLinkTieResolver) skipUnmatchedTie(h *groupHeader, tie originTie, d
 		return err
 	}
 	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
-		if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
+		if err := r.w.tx.recordReadKey(r.opts.RowSource, mapKey); err != nil {
 			return err
 		}
 	}
@@ -575,7 +575,7 @@ func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, ne
 
 	var ties []originTie
 	for _, sp := range spans {
-		err := r.w.tx.Scan(r.opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
+		err := r.w.tx.scan(r.opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
 			n := len(key) + len(value)
 			if err := r.w.acct.Pass(n); err != nil {
 				return err
@@ -641,7 +641,7 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 		}
 		mb := int64(len(mapKey) + len(pkBytes))
 		if needPKFilter && !r.w.pkPasses(pkBytes) {
-			if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
+			if err := r.w.tx.recordReadKey(r.opts.RowSource, mapKey); err != nil {
 				gatherErr = err
 				return false
 			}

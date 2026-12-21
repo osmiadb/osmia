@@ -451,7 +451,7 @@ func (r StreamRange) span(id ids.ObjectID) (lower, upper []byte, ok bool, err er
 // those at the snapshot of the transaction: no write of the transaction is
 // in them. A read of every tenant reads the ranges of the keys between the
 // tenants of r.Fenced, and none of their keys.
-func ScanStream(tx EventReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
+func ScanStream(tx EventScanSource, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
 	id := s.ID
 	if defectOn(defectStreamIgnoresTenant) {
 		r = StreamRange{Every: true}
@@ -498,7 +498,7 @@ func ScanStream(tx EventReader, src catalog.ReadSource, acct *account.Statement,
 			}
 			pos = uint64(v.Pos)
 		}
-		data, err := tx.StreamEvent(key, pos)
+		data, err := tx.streamEvent(key, pos)
 		if err != nil {
 			return err
 		}
@@ -516,12 +516,12 @@ func ScanStream(tx EventReader, src catalog.ReadSource, acct *account.Statement,
 		return fn(values)
 	}
 	if !r.Every || r.Fenced.Len() == 0 {
-		return tx.Scan(src, lower, upper, visit)
+		return tx.scan(src, lower, upper, visit)
 	}
 	return r.Fenced.outside(lower, upper, func(kt keyspace.Tenant) (keyspace.Span, error) {
 		return streamkey.StreamEventSpan(id, kt.Scope())
 	}, func(lower, upper []byte) error {
-		return tx.Scan(src, lower, upper, visit)
+		return tx.scan(src, lower, upper, visit)
 	})
 }
 

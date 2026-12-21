@@ -37,7 +37,7 @@ func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types
 		return nil
 	}
 	rng.Fenced = fenced
-	err = access.ScanDeadLetters(r.tx, n, r.acct, n.Source.DeadLetters, every, kt, rng, func(values []types.Value) error {
+	err = access.ScanDeadLetters(r.tx.eventSource(), n, r.acct, n.Source.DeadLetters, every, kt, rng, func(values []types.Value) error {
 		more, err := out(values, access.ValuesSize(values))
 		switch {
 		case err != nil:
@@ -112,7 +112,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPage
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
 		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
-			err := access.ScanDeadLetters(r.tx, dp.Scan, r.acct, d, false, kt, rng, func(values []types.Value) error {
+			err := access.ScanDeadLetters(r.tx.eventSource(), dp.Scan, r.acct, d, false, kt, rng, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return err
@@ -139,7 +139,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPage
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanDeadLetterPage(r.tx, dp.Scan, r.acct, d, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanDeadLetterPage(r.tx.eventSource(), dp.Scan, r.acct, d, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}

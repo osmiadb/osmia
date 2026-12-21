@@ -74,13 +74,13 @@ func (r *run) fencedSet(typeID ids.TenantTypeID, ts tenantSet, acct func() *acco
 		for i, id := range ts.ids {
 			ids[i], _ = id.Get()
 		}
-		return access.ReadFencedTenants(r.tx, acct(), typeID, ids)
+		return access.ReadFencedTenants(r.tx.scanSource(), acct(), typeID, ids)
 	}
 	whole := r.fences.acct
 	if whole == nil {
 		whole = r.acct
 	}
-	set, err := access.ReadFencedTenants(r.tx, whole, typeID, nil)
+	set, err := access.ReadFencedTenants(r.tx.scanSource(), whole, typeID, nil)
 	if err != nil {
 		return access.FencedSet{}, err
 	}

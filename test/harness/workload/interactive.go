@@ -89,8 +89,9 @@ func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
 		BoundaryProbe: func() bool { return false },
 		RefusalProbe:  func() bool { return false },
 		StepRefusal:   func() bool { return false },
+		KeyReuse:      func() bool { return false },
 	})
-	if !isConvertible || len(ex.Emits) > 0 || IsDDLOp(op) || HasStepParams(ex.Steps) {
+	if !isConvertible || len(ex.Emits) > 0 || len(ex.Settlements) > 0 || IsDDLOp(op) || HasStepParams(ex.Steps) {
 		return op
 	}
 	readOnly := ex.Mode.Match(ExecuteTxModeCases[bool]{
@@ -102,10 +103,16 @@ func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
 		BoundaryProbe: func() bool { return false },
 		RefusalProbe:  func() bool { return false },
 		StepRefusal:   func() bool { return false },
+		KeyReuse:      func() bool { return false },
 	})
 	switch k := rng.IntN(100); {
 	case k < SameStatementsPercent:
-		rollback := rng.IntN(rollbackOneIn) == 0
+		mode := TxReadOnly()
+		rollback := false
+		if !readOnly {
+			rollback = rng.IntN(rollbackOneIn) == 0
+			mode = TxReadWrite(rollback)
+		}
 		commit := opt.None[TxCommitSteps]()
 		if !rollback && rng.IntN(commitStepsOneIn) == 0 {
 			commit = opt.Some(TxCommitSteps{Count: 1 + rng.IntN(len(ex.Steps)), Only: false})
@@ -115,17 +122,13 @@ func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
 			idemp = opt.Some(TxIdempotency{Key: bid.Key, TTLSeconds: bid.TTLSeconds, Fingerprint: ""})
 		}
 		op.Body = TransactionBody{
-			Steps:       ex.Steps,
-			Decide:      nil,
-			Rollback:    rollback,
-			ReadOnly:    readOnly,
-			StepRefusal: false,
-			Idempotency: idemp,
-			Commit:      commit,
-			Cut:         opt.None[TxStreamCut](),
-			Sched:       ex.Sched,
-			Settlements: ex.Settlements,
-			Between:     opt.None[TxBetween](),
+			Mode:         mode,
+			Steps:        ex.Steps,
+			Continuation: opt.None[TxContinuation](),
+			Idempotency:  idemp,
+			Commit:       commit,
+			Cut:          opt.None[TxStreamCut](),
+			Sched:        ex.Sched,
 		}
 	case k < SameStatementsPercent+decidesPercent:
 		tx := p.ReadThenWrite(rng, op.Tenant)
@@ -209,17 +212,16 @@ func (p *Planner) ReadThenWrite(rng *rand.Rand, tn string) TxOp {
 	return TxOp{
 		Tenant: tn,
 		Body: TransactionBody{
-			Steps:       reads,
-			Decide:      decide,
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
+			Mode:  TxCommit(),
+			Steps: reads,
+			Continuation: opt.Some(TxContinuation{
+				Decide:  decide,
+				Between: opt.None[TxBetween](),
+			}),
 			Idempotency: opt.None[TxIdempotency](),
 			Commit:      opt.None[TxCommitSteps](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
-			Settlements: nil,
-			Between:     opt.None[TxBetween](),
 		},
 	}
 }
@@ -321,10 +323,11 @@ func (l TxLoad) WithCuts(s uint64, kind int) []TxWorker {
 					c, hasCommit := b.Commit.Get()
 					tail := max(0, n-c.Count)
 					commitStepParams := hasCommit && c.Count > 0 && HasStepParams(b.Steps[tail:])
+					hasCont := b.Continuation.IsSome()
 					switch {
-					case hasCommit && (c.Only || commitStepParams) && b.Decide == nil:
+					case hasCommit && (c.Only || commitStepParams) && !hasCont:
 						n -= c.Count
-					case b.Decide != nil && (!hasCommit || (!c.Only && !commitStepParams)):
+					case hasCont && (!hasCommit || (!c.Only && !commitStepParams)):
 						n++
 					}
 					if n <= 0 {

@@ -501,7 +501,10 @@ func TestWithCutsNeverCutsInsideCommitStepsWithStepParams(t *testing.T) {
 		history.Step{SQL: "SELECT k FROM t WHERE k = 2"},
 		history.Step{SQL: "UPDATE t SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("a"), history.OmittedValue()}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}},
 	)
-	body, _ := tx.Transaction()
+	body, ok := tx.Transaction()
+	if !ok {
+		t.Fatal("InteractiveTxOp did not produce a TransactionBody")
+	}
 	body.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: false})
 	tx.Body = body
 	load := workload.TxLoad{Workers: []workload.TxWorker{{
@@ -510,7 +513,10 @@ func TestWithCutsNeverCutsInsideCommitStepsWithStepParams(t *testing.T) {
 	}}}
 	for seed := range uint64(64) {
 		ws := load.WithCuts(seed, workload.CutInRequest)
-		got, _ := ws[0].Ops[0].Transaction()
+		got, ok := ws[0].Ops[0].Transaction()
+		if !ok {
+			t.Fatalf("seed %d: WithCuts did not preserve TransactionBody", seed)
+		}
 		cut, hasCut := got.Cut.Get()
 		if !hasCut {
 			continue

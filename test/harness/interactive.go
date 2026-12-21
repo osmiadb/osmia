@@ -46,72 +46,98 @@ func cutFiller(i, kind int) workload.TxOp {
 	return op
 }
 
-type txWalk struct {
-	backward bool
-	maxPages int
-	yield    bool
-	trailing []history.Step
-}
-
-type txCall struct {
+type txRunSpec struct {
 	tenant            string
 	fenceToken        string
 	minCatalogVersion string
-	steps             []history.Step
-	decide            func([]history.StepResult) ([]history.Step, bool)
-	rollback          bool
-	readOnly          bool
-	stepRefusal       bool
-	idempotency       opt.Val[workload.TxIdempotency]
-	commit            opt.Val[workload.TxCommitSteps]
-	cut               opt.Val[workload.TxStreamCut]
-	walk              opt.Val[txWalk]
+	body              txRunBody
 }
 
-func txCallOf(p workload.TxOp, minCatalogVersion string, body workload.TransactionBody) txCall {
-	return txCall{
+type txRunBody interface {
+	accept(txRunBodyVisitor)
+}
+
+//exhaustruct:enforce
+type txDirectRun struct {
+	mode        workload.TransactionMode
+	steps       []history.Step
+	decide      func([]history.StepResult) ([]history.Step, bool)
+	idempotency opt.Val[workload.TxIdempotency]
+	commit      opt.Val[workload.TxCommitSteps]
+	cut         opt.Val[workload.TxStreamCut]
+}
+
+//exhaustruct:enforce
+type txPageWalkRun struct {
+	walk workload.TransactionPageWalkBody
+}
+
+//exhaustruct:enforce
+type txRunBodyCases[R any] struct {
+	direct   func(txDirectRun) R
+	pageWalk func(txPageWalkRun) R
+}
+
+type txRunBodyVisitor interface {
+	direct(txDirectRun)
+	pageWalk(txPageWalkRun)
+}
+
+type txRunBodyMatcher[R any] struct {
+	cases txRunBodyCases[R]
+	out   R
+}
+
+func (m *txRunBodyMatcher[R]) direct(d txDirectRun)     { m.out = m.cases.direct(d) }
+func (m *txRunBodyMatcher[R]) pageWalk(w txPageWalkRun) { m.out = m.cases.pageWalk(w) }
+
+func (d txDirectRun) accept(v txRunBodyVisitor)   { v.direct(d) }
+func (w txPageWalkRun) accept(v txRunBodyVisitor) { v.pageWalk(w) }
+
+func (p txRunSpec) match[R any](c txRunBodyCases[R]) R {
+	m := &txRunBodyMatcher[R]{cases: c}
+	p.body.accept(m)
+	return m.out
+}
+
+type txWalkState struct {
+	base     history.Step
+	phase    int // 0=forward, 1=backward, 2=done
+	fwdPages int
+	bwdPages int
+	maxPages int
+	backward bool
+	yield    bool
+	trailing []history.Step
+	lastPrev string
+}
+
+func txDirectRunOf(p workload.TxOp, minCatalogVersion string, body workload.TransactionBody) txRunSpec {
+	var decide func([]history.StepResult) ([]history.Step, bool)
+	if cont, ok := body.Continuation.Get(); ok {
+		decide = cont.Decide
+	}
+	return txRunSpec{
 		tenant:            p.Tenant,
 		fenceToken:        p.FenceToken,
 		minCatalogVersion: minCatalogVersion,
-		steps:             body.Steps,
-		decide:            body.Decide,
-		rollback:          body.Rollback,
-		readOnly:          body.ReadOnly,
-		stepRefusal:       body.StepRefusal,
-		idempotency:       body.Idempotency,
-		commit:            body.Commit,
-		cut:               body.Cut,
-		walk:              opt.None[txWalk](),
+		body: txDirectRun{
+			mode:        body.Mode,
+			steps:       body.Steps,
+			decide:      decide,
+			idempotency: body.Idempotency,
+			commit:      body.Commit,
+			cut:         body.Cut,
+		},
 	}
 }
 
-func txWalkCallOf(p workload.TxOp, minCatalogVersion string, body workload.TransactionPageWalkBody) txCall {
-	type finishInfo struct {
-		readOnly bool
-		trailing []history.Step
-	}
-	fin := body.Finish.Match(workload.PageWalkFinishCases[finishInfo]{
-		ReadOnly:  func() finishInfo { return finishInfo{readOnly: true, trailing: nil} },
-		ReadWrite: func(ts []history.Step) finishInfo { return finishInfo{readOnly: false, trailing: ts} },
-	})
-	return txCall{
+func txPageWalkRunOf(p workload.TxOp, minCatalogVersion string, body workload.TransactionPageWalkBody) txRunSpec {
+	return txRunSpec{
 		tenant:            p.Tenant,
 		fenceToken:        p.FenceToken,
 		minCatalogVersion: minCatalogVersion,
-		steps:             []history.Step{body.Step},
-		decide:            nil,
-		rollback:          body.Rollback,
-		readOnly:          fin.readOnly,
-		stepRefusal:       false,
-		idempotency:       opt.None[workload.TxIdempotency](),
-		commit:            opt.None[workload.TxCommitSteps](),
-		cut:               body.Cut,
-		walk: opt.Some(txWalk{
-			backward: body.Backward,
-			maxPages: body.MaxPages,
-			yield:    body.Yield,
-			trailing: fin.trailing,
-		}),
+		body:              txPageWalkRun{walk: body},
 	}
 }
 
@@ -144,7 +170,74 @@ type txRun struct {
 // returns an error only when sent fails, when the client cannot cut its
 // connection, or when the server answers out of the order of Transaction: a
 // defect in the harness or in the server.
-func (c *serverClient) transact(ctx context.Context, p txCall, sent func(history.Step, bool) error, between func() error) (run txRun, err error) {
+func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(history.Step, bool) error, between func() error) (run txRun, err error) {
+	if p.body == nil {
+		return run, errors.New("transaction run has no body")
+	}
+	type txSetup struct {
+		readOnly    bool
+		rollback    bool
+		steps       []history.Step
+		decide      func([]history.StepResult) ([]history.Step, bool)
+		idempotency opt.Val[workload.TxIdempotency]
+		commit      opt.Val[workload.TxCommitSteps]
+		cut         opt.Val[workload.TxStreamCut]
+		walk        opt.Val[txWalkState]
+		err         error
+	}
+	setup := p.match(txRunBodyCases[txSetup]{
+		direct: func(d txDirectRun) txSetup {
+			if !d.mode.IsValid() {
+				return txSetup{err: errors.New("transaction has an uninitialized mode")}
+			}
+			return txSetup{
+				readOnly:    d.mode.IsReadOnly(),
+				rollback:    d.mode.IsRollback(),
+				steps:       slices.Clone(d.steps),
+				decide:      d.decide,
+				idempotency: d.idempotency,
+				commit:      d.commit,
+				cut:         d.cut,
+				walk:        opt.None[txWalkState](),
+			}
+		},
+		pageWalk: func(w txPageWalkRun) txSetup {
+			type finishInfo struct {
+				readOnly bool
+				trailing []history.Step
+			}
+			fin := w.walk.Finish.Match(workload.PageWalkFinishCases[finishInfo]{
+				ReadOnly:  func() finishInfo { return finishInfo{readOnly: true, trailing: nil} },
+				ReadWrite: func(ts []history.Step) finishInfo { return finishInfo{readOnly: false, trailing: ts} },
+			})
+			step := w.walk.Step
+			if step.PageDir == "" {
+				step.PageDir = history.PageForward
+			}
+			maxPages := w.walk.MaxPages
+			if maxPages <= 0 {
+				maxPages = 8
+			}
+			return txSetup{
+				readOnly:    fin.readOnly,
+				rollback:    w.walk.Rollback,
+				steps:       []history.Step{step},
+				idempotency: opt.None[workload.TxIdempotency](),
+				commit:      opt.None[workload.TxCommitSteps](),
+				cut:         w.walk.Cut,
+				walk: opt.Some(txWalkState{
+					base:     step,
+					maxPages: maxPages,
+					backward: w.walk.Backward,
+					yield:    w.walk.Yield,
+					trailing: fin.trailing,
+				}),
+			}
+		},
+	})
+	if setup.err != nil {
+		return run, setup.err
+	}
 	if p.minCatalogVersion != "" {
 		cctx, info := connect.NewClientContext(ctx)
 		info.RequestHeader().Set("x-osmia-min-catalog-version", p.minCatalogVersion)
@@ -170,10 +263,10 @@ func (c *serverClient) transact(ctx context.Context, p txCall, sent func(history
 	t := txStream{stream: stream}
 	var key, fingerprint string
 	var ttl int64
-	if id, ok := p.idempotency.Get(); ok {
+	if id, ok := setup.idempotency.Get(); ok {
 		key, ttl, fingerprint = id.Key, id.TTLSeconds, id.Fingerprint
 	}
-	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(p.tenant), FenceToken: p.fenceToken, IdempotencyKey: key, IdempotencyTtl: protoTTL(ttl), ReadOnly: p.readOnly, IdempotencyFingerprint: []byte(fingerprint)}
+	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(p.tenant), FenceToken: p.fenceToken, IdempotencyKey: key, IdempotencyTtl: protoTTL(ttl), ReadOnly: setup.readOnly, IdempotencyFingerprint: []byte(fingerprint)}
 	res, end, err := t.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: begin}})
 	switch {
 	case err != nil:
@@ -200,31 +293,13 @@ func (c *serverClient) transact(ctx context.Context, p txCall, sent func(history
 	case end || res.GetBegun() == nil:
 		return run, outOfOrder("BeginTx", "begun", res)
 	}
-	steps, rollback, decided := slices.Clone(p.steps), p.rollback, p.decide == nil
-	pw, hasWalk := p.walk.Get()
-	var (
-		pwBase     history.Step
-		pwPhase    int // 0=forward, 1=backward, 2=done
-		pwFwdPages int
-		pwBwdPages int
-		pwMaxPages int
-		pwLastPrev string
-	)
-	if hasWalk && len(steps) > 0 {
-		pwBase = steps[0]
-		if steps[0].PageDir == "" {
-			steps[0].PageDir = history.PageForward
-		}
-		pwMaxPages = pw.maxPages
-		if pwMaxPages <= 0 {
-			pwMaxPages = 8
-		}
-	}
+	steps, rollback, decided := setup.steps, setup.rollback, setup.decide == nil
+	pw, hasWalk := setup.walk.Get()
 	commitSteps := 0
-	if cs, ok := p.commit.Get(); ok {
+	if cs, ok := setup.commit.Get(); ok {
 		commitSteps = cs.Count
 	}
-	cut, hasCut := p.cut.Get()
+	cut, hasCut := setup.cut.Get()
 	// commitAt is the index of the first statement that goes in
 	// CommitTx.steps, or -1 when none does.
 	commitAt, placed := -1, false
@@ -235,7 +310,7 @@ func (c *serverClient) transact(ctx context.Context, p txCall, sent func(history
 					return run, err
 				}
 			}
-			more, rb := p.decide(run.results)
+			more, rb := setup.decide(run.results)
 			steps, rollback, decided = append(steps, more...), rollback || rb, true
 		}
 		if !placed && decided {
@@ -261,7 +336,7 @@ func (c *serverClient) transact(ctx context.Context, p txCall, sent func(history
 		if len(steps[i].StepParams) > 0 {
 			return run, fmt.Errorf("statement %d of a Transaction cannot send step_params via TransactionRequest.execute", i)
 		}
-		if hasWalk && i > 0 && pwPhase < 2 && pw.yield {
+		if hasWalk && i > 0 && pw.phase < 2 && pw.yield {
 			runtime.Gosched()
 		}
 		if sent != nil {
@@ -310,35 +385,35 @@ func (c *serverClient) transact(ctx context.Context, p txCall, sent func(history
 		if at {
 			return c.cutRun(run)
 		}
-		if hasWalk && pwPhase < 2 {
-			switch pwPhase {
+		if hasWalk && pw.phase < 2 {
+			switch pw.phase {
 			case 0:
-				pwFwdPages++
-				pwLastPrev = sr.PrevPageToken
-				if sr.NextPageToken != "" && pwFwdPages < pwMaxPages {
-					next := pwBase
+				pw.fwdPages++
+				pw.lastPrev = sr.PrevPageToken
+				if sr.NextPageToken != "" && pw.fwdPages < pw.maxPages {
+					next := pw.base
 					next.PageToken = sr.NextPageToken
 					next.PageDir = history.PageForward
 					steps = append(steps, next)
-				} else if pw.backward && pwLastPrev != "" {
-					pwPhase = 1
-					next := pwBase
-					next.PageToken = pwLastPrev
+				} else if pw.backward && pw.lastPrev != "" {
+					pw.phase = 1
+					next := pw.base
+					next.PageToken = pw.lastPrev
 					next.PageDir = history.PageBackward
 					steps = append(steps, next)
 				} else {
-					pwPhase = 2
+					pw.phase = 2
 					steps = append(steps, pw.trailing...)
 				}
 			case 1:
-				pwBwdPages++
-				if sr.PrevPageToken != "" && pwBwdPages < pwMaxPages {
-					next := pwBase
+				pw.bwdPages++
+				if sr.PrevPageToken != "" && pw.bwdPages < pw.maxPages {
+					next := pw.base
 					next.PageToken = sr.PrevPageToken
 					next.PageDir = history.PageBackward
 					steps = append(steps, next)
 				} else {
-					pwPhase = 2
+					pw.phase = 2
 					steps = append(steps, pw.trailing...)
 				}
 			}
@@ -467,7 +542,7 @@ func outOfOrder(sent, want string, res *osmiav1.TransactionResponse) error {
 // sendTransaction runs the Transaction p as the operation op of worker w,
 // records each statement in rec before it sends it, and returns the end of
 // the operation.
-func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txCall, rec *recorder, between func() error) (history.EndRequestEvent, error) {
+func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txRunSpec, rec *recorder, between func() error) (history.EndRequestEvent, error) {
 	run, err := c.transact(ctx, p, func(s history.Step, commitStep bool) error {
 		if err := rec.step(op, w, s, commitStep); err != nil {
 			return fmt.Errorf("record a statement of a Transaction: %w", err)
@@ -477,8 +552,15 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txCall,
 	if err != nil {
 		return history.EndRequestEvent{}, err
 	}
-	tenantPaged := p.tenant != "" && (p.walk.IsSome() || workload.HasPagedStep(p.steps))
-	o, code, info, err := transactionOutcome(run, tenantPaged, p.stepRefusal)
+	tenantPaged := p.match(txRunBodyCases[bool]{
+		direct:   func(d txDirectRun) bool { return p.tenant != "" && workload.HasPagedStep(d.steps) },
+		pageWalk: func(txPageWalkRun) bool { return p.tenant != "" },
+	})
+	stepRefusal := p.match(txRunBodyCases[bool]{
+		direct:   func(d txDirectRun) bool { return d.mode.IsValid() && d.mode.IsStepRefusal() },
+		pageWalk: func(txPageWalkRun) bool { return false },
+	})
+	o, code, info, err := transactionOutcome(run, tenantPaged, stepRefusal)
 	if err != nil {
 		return history.EndRequestEvent{}, err
 	}

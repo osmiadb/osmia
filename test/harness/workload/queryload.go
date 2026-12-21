@@ -65,7 +65,7 @@ func (p *Planner) QueryOp(rng *rand.Rand) TxOp {
 	if rng.IntN(100) < SameStatementsPercent {
 		op := InteractiveTxOp(tn, steps...)
 		if tb, ok := op.Transaction(); ok {
-			tb.Rollback = rng.IntN(rollbackOneIn) == 0
+			tb.Mode = TxReadWrite(rng.IntN(rollbackOneIn) == 0)
 			op.Body = tb
 		}
 		return op

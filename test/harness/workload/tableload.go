@@ -361,25 +361,24 @@ func (p *Planner) RuleOp(rng *rand.Rand) TxOp {
 		return TxOp{
 			Tenant: tn,
 			Body: TransactionBody{
+				Mode:  TxCommit(),
 				Steps: []history.Step{{SQL: "SELECT k, v, tag FROM " + ShCfgTable + " WHERE k = $p1", Params: []history.Value{cfgK}}},
-				Decide: func(res []history.StepResult) ([]history.Step, bool) {
-					seenV := history.Int64Value(0)
-					if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
-						seenV = history.Int64Value(*res[0].Rows[0][1].Int64)
-					}
-					steps := slices.Clone(rest)
-					steps[0].Params = []history.Value{outK, cfgK, seenV, w}
-					return steps, false
-				},
-				Rollback:    false,
-				ReadOnly:    false,
-				StepRefusal: false,
+				Continuation: opt.Some(TxContinuation{
+					Decide: func(res []history.StepResult) ([]history.Step, bool) {
+						seenV := history.Int64Value(0)
+						if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
+							seenV = history.Int64Value(*res[0].Rows[0][1].Int64)
+						}
+						steps := slices.Clone(rest)
+						steps[0].Params = []history.Value{outK, cfgK, seenV, w}
+						return steps, false
+					},
+					Between: opt.None[TxBetween](),
+				}),
 				Idempotency: opt.None[TxIdempotency](),
 				Commit:      opt.None[TxCommitSteps](),
 				Cut:         opt.None[TxStreamCut](),
 				Sched:       opt.None[SchedFill](),
-				Settlements: nil,
-				Between:     opt.None[TxBetween](),
 			},
 		}
 	case k < 42:
@@ -983,34 +982,26 @@ func (p *Planner) skipOp(rng *rand.Rand, tn string) TxOp {
 			return TxOp{
 				Tenant: tn,
 				Body: TransactionBody{
-					Steps:       marked,
-					Decide:      nil,
-					Rollback:    false,
-					ReadOnly:    false,
-					StepRefusal: false,
-					Idempotency: opt.None[TxIdempotency](),
-					Commit:      opt.Some(TxCommitSteps{Count: len(marked), Only: true}),
-					Cut:         opt.None[TxStreamCut](),
-					Sched:       opt.None[SchedFill](),
-					Settlements: nil,
-					Between:     opt.None[TxBetween](),
+					Mode:         TxCommit(),
+					Steps:        marked,
+					Continuation: opt.None[TxContinuation](),
+					Idempotency:  opt.None[TxIdempotency](),
+					Commit:       opt.Some(TxCommitSteps{Count: len(marked), Only: true}),
+					Cut:          opt.None[TxStreamCut](),
+					Sched:        opt.None[SchedFill](),
 				},
 			}
 		default:
 			return TxOp{
 				Tenant: tn,
 				Body: TransactionBody{
-					Steps:       marked,
-					Decide:      nil,
-					Rollback:    rollback,
-					ReadOnly:    false,
-					StepRefusal: false,
-					Idempotency: opt.None[TxIdempotency](),
-					Commit:      opt.None[TxCommitSteps](),
-					Cut:         opt.None[TxStreamCut](),
-					Sched:       opt.None[SchedFill](),
-					Settlements: nil,
-					Between:     opt.None[TxBetween](),
+					Mode:         TxReadWrite(rollback),
+					Steps:        marked,
+					Continuation: opt.None[TxContinuation](),
+					Idempotency:  opt.None[TxIdempotency](),
+					Commit:       opt.None[TxCommitSteps](),
+					Cut:          opt.None[TxStreamCut](),
+					Sched:        opt.None[SchedFill](),
 				},
 			}
 		}

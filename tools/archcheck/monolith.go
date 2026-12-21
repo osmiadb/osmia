@@ -45,7 +45,7 @@ var legacyFileLOC = map[string]int{
 	"test/harness/serverfault.go":                       1384,
 	"test/harness/workload/alterload.go":                1430,
 	"test/harness/workload/load.go":                     1258,
-	"test/harness/workload/txload.go":                   1415,
+	"test/harness/workload/txload.go":                   1406,
 	"test/harness/workload/typeload.go":                 1350,
 	"test/querygen/index.go":                            2701,
 	"test/rangegen/plan_shadow.go":                      1841,

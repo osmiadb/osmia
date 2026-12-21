@@ -540,15 +540,17 @@ func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
 			stStep = true
 		}
 		if tx, ok := op.Transaction(); ok {
-			if btw, has := tx.Between.Get(); has {
-				btw.Match(workload.TxBetweenCases[struct{}]{
-					FenceRace: func(workload.BetweenFenceRace) struct{} { return struct{}{} },
-					Forced:    func(workload.BetweenForced) struct{} { return struct{}{} },
-					Straddle:  func(workload.BetweenStraddle) struct{} { hasStraddle = true; return struct{}{} },
-					Plain:     func(workload.BetweenPlain) struct{} { return struct{}{} },
-				})
-				for _, b := range btw.Ops() {
-					visit(b)
+			if cont, hasCont := tx.Continuation.Get(); hasCont {
+				if btw, has := cont.Between.Get(); has {
+					btw.Match(workload.TxBetweenCases[struct{}]{
+						FenceRace: func(workload.BetweenFenceRace) struct{} { return struct{}{} },
+						Forced:    func(workload.BetweenForced) struct{} { return struct{}{} },
+						Straddle:  func(workload.BetweenStraddle) struct{} { hasStraddle = true; return struct{}{} },
+						Plain:     func(workload.BetweenPlain) struct{} { return struct{}{} },
+					})
+					for _, b := range btw.Ops() {
+						visit(b)
+					}
 				}
 			}
 		}
@@ -642,7 +644,11 @@ func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
 				return struct{}{}
 			},
 			Transaction: func(b workload.TransactionBody) struct{} {
-				if btw, has := b.Between.Get(); has {
+				cont, hasCont := b.Continuation.Get()
+				if !hasCont {
+					return struct{}{}
+				}
+				if btw, has := cont.Between.Get(); has {
 					if op.Tenant == workload.AltOwnTenant {
 						btw.Match(workload.TxBetweenCases[struct{}]{
 							FenceRace: func(workload.BetweenFenceRace) struct{} { return struct{}{} },
@@ -1008,18 +1014,20 @@ func TestEventsPlanReadsOneEventInItsTransactions(t *testing.T) {
 		straddleKind := ""
 		var children []workload.TxOp
 		if tx, ok := op.Transaction(); ok {
-			if btw, has := tx.Between.Get(); has {
-				children = btw.Ops()
-				btw.Match(workload.TxBetweenCases[struct{}]{
-					FenceRace: func(workload.BetweenFenceRace) struct{} { return struct{}{} },
-					Forced:    func(workload.BetweenForced) struct{} { return struct{}{} },
-					Plain:     func(workload.BetweenPlain) struct{} { return struct{}{} },
-					Straddle:  func(v workload.BetweenStraddle) struct{} { straddleKind = v.Kind; return struct{}{} },
-				})
-			}
-			if straddleKind != "" && tx.Decide != nil {
-				rest, _ := tx.Decide(nil)
-				steps = append(steps, rest...)
+			if cont, hasCont := tx.Continuation.Get(); hasCont {
+				if btw, has := cont.Between.Get(); has {
+					children = btw.Ops()
+					btw.Match(workload.TxBetweenCases[struct{}]{
+						FenceRace: func(workload.BetweenFenceRace) struct{} { return struct{}{} },
+						Forced:    func(workload.BetweenForced) struct{} { return struct{}{} },
+						Plain:     func(workload.BetweenPlain) struct{} { return struct{}{} },
+						Straddle:  func(v workload.BetweenStraddle) struct{} { straddleKind = v.Kind; return struct{}{} },
+					})
+				}
+				if straddleKind != "" && cont.Decide != nil {
+					rest, _ := cont.Decide(nil)
+					steps = append(steps, rest...)
+				}
 			}
 		}
 		for _, st := range steps {
@@ -1065,7 +1073,11 @@ func TestEventsPlanCoversEachChange(t *testing.T) {
 		if !ok {
 			return "", nil
 		}
-		btw, has := tx.Between.Get()
+		cont, hasCont := tx.Continuation.Get()
+		if !hasCont {
+			return "", nil
+		}
+		btw, has := cont.Between.Get()
 		if !has {
 			return "", nil
 		}

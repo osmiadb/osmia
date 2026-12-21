@@ -299,7 +299,7 @@ func TestCheckSerialTakesAPageThatStoppedAtTheLimitOfItsScanAtOtherRowIDs(t *tes
 	ddlOp.Body = exDDL
 	roTx := workload.InteractiveTxOp(tn, page)
 	roBody, _ := roTx.Transaction()
-	roBody.ReadOnly = true
+	roBody.Mode = workload.TxReadOnly()
 	roTx.Body = roBody
 	reqs := []workload.TxOp{
 		ddlOp,

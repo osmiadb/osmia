@@ -227,7 +227,7 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 		Tenant: "ta",
 		Body: workload.QueryPageWalkBody{
 			Step:     history.Step{SQL: "SELECT s.id, s.l1.rank, s.w FROM cc AS s ORDER BY s.l1.rank ASC NULLS LAST", PageSize: 2, PageDir: history.PageForward},
-			ChainID:  1,
+			ChainID:  opt.Some(1),
 			Backward: true,
 			MaxPages: 10,
 			Yield:    false,

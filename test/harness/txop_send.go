@@ -3,8 +3,11 @@ package harness
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 
+	"connectrpc.com/connect/v2"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -24,6 +27,7 @@ func execModeRequest(m workload.ExecuteTxMode) (readOnly, dryRun bool, probe opt
 		BoundaryProbe: func() out { return out{pr: opt.Some(history.BoundaryExecuteTxProbe())} },
 		RefusalProbe:  func() out { return out{pr: opt.Some(history.RefusalExecuteTxProbe())} },
 		StepRefusal:   func() out { return out{pr: opt.Some(history.StepRefusalExecuteTxProbe())} },
+		KeyReuse:      func() out { return out{pr: opt.Some(history.KeyReuseExecuteTxProbe())} },
 	})
 	return g.ro, g.dr, g.pr
 }
@@ -44,32 +48,54 @@ func requestOfTxOp(entry string, life int, p workload.TxOp, minCatalogVersion st
 		err      error
 	}
 	txReq := func(b workload.TransactionBody) built {
+		if !b.Mode.IsValid() {
+			return built{err: errors.New("transaction has an uninitialized mode")}
+		}
 		var key, fp string
 		var ttl int64
 		if id, ok := b.Idempotency.Get(); ok {
 			key, ttl, fp = id.Key, id.TTLSeconds, id.Fingerprint
 		}
 		var fenceRace, forced, straddle string
-		if btw, ok := b.Between.Get(); ok {
-			btw.Match(workload.TxBetweenCases[struct{}]{
-				FenceRace: func(v workload.BetweenFenceRace) struct{} { fenceRace = v.Kind; return struct{}{} },
-				Forced:    func(v workload.BetweenForced) struct{} { forced = v.Kind; return struct{}{} },
-				Straddle:  func(v workload.BetweenStraddle) struct{} { straddle = v.Kind; return struct{}{} },
-				Plain:     func(workload.BetweenPlain) struct{} { return struct{}{} },
-			})
+		if cont, ok := b.Continuation.Get(); ok {
+			if cont.Decide == nil {
+				return built{err: errors.New("transaction continuation requires a non-nil Decide callback")}
+			}
+			if btw, hasBetween := cont.Between.Get(); hasBetween {
+				btw.Match(workload.TxBetweenCases[struct{}]{
+					FenceRace: func(v workload.BetweenFenceRace) struct{} { fenceRace = v.Kind; return struct{}{} },
+					Forced:    func(v workload.BetweenForced) struct{} { forced = v.Kind; return struct{}{} },
+					Straddle:  func(v workload.BetweenStraddle) struct{} { straddle = v.Kind; return struct{}{} },
+					Plain:     func(workload.BetweenPlain) struct{} { return struct{}{} },
+				})
+			}
 		}
-		probe := opt.None[history.TransactionProbe]()
-		if b.StepRefusal {
-			probe = opt.Some(history.StepRefusalTransactionProbe())
+		type modeInfo struct {
+			readOnly bool
+			probe    opt.Val[history.TransactionProbe]
 		}
+		mi := b.Mode.Match(workload.TransactionModeCases[modeInfo]{
+			ReadWrite: func(workload.TxReadWriteMode) modeInfo {
+				return modeInfo{readOnly: false, probe: opt.None[history.TransactionProbe]()}
+			},
+			ReadOnly: func(workload.TxReadOnlyMode) modeInfo {
+				return modeInfo{readOnly: true, probe: opt.None[history.TransactionProbe]()}
+			},
+			StepRefusal: func(workload.TxStepRefusalMode) modeInfo {
+				return modeInfo{readOnly: false, probe: opt.Some(history.StepRefusalTransactionProbe())}
+			},
+			KeyReuseProbe: func(workload.TxKeyReuseProbeMode) modeInfo {
+				return modeInfo{readOnly: false, probe: opt.Some(history.KeyReuseTransactionProbe())}
+			},
+		})
 		return built{
 			straddle: straddle != "",
 			body: history.TransactionRequest{
 				Key:         optString(key),
 				TTLSeconds:  optInt64(ttl),
 				Fingerprint: optString(fp),
-				Probe:       probe,
-				ReadOnly:    b.ReadOnly,
+				Probe:       mi.probe,
+				ReadOnly:    mi.readOnly,
 				FenceRace:   optString(fenceRace),
 				Forced:      optString(forced),
 				Straddle:    optString(straddle),
@@ -156,10 +182,6 @@ func (c *serverClient) sendQueryPageWalk(ctx context.Context, life, w int, p wor
 	step.PageDir = history.PageForward
 	var lastPrev, sampleTok string
 	betweenOp, hasBetween := pw.Between.Get()
-	optChain := opt.None[int]()
-	if pw.ChainID > 0 {
-		optChain = opt.Some(pw.ChainID)
-	}
 	betweenRan := false
 	runBetween := func() error {
 		if !hasBetween || betweenRan {
@@ -186,7 +208,7 @@ func (c *serverClient) sendQueryPageWalk(ctx context.Context, life, w int, p wor
 		cur := workload.TxOp{
 			Tenant:  p.Tenant,
 			Planned: p.Planned,
-			Body:    workload.QueryBody{Step: step, PageChain: optChain, Limit: 0, Probe: opt.None[history.QueryProbe]()},
+			Body:    workload.QueryBody{Step: step, PageChain: pw.ChainID, Limit: 0, Probe: opt.None[history.QueryProbe]()},
 		}
 		o, ver, res, err := c.sendOp(ctx, life, w, cur, latestVer, rec)
 		if err != nil {
@@ -228,7 +250,7 @@ func (c *serverClient) sendQueryPageWalk(ctx context.Context, life, w int, p wor
 			cur := workload.TxOp{
 				Tenant:  p.Tenant,
 				Planned: p.Planned,
-				Body:    workload.QueryBody{Step: step, PageChain: optChain, Limit: 0, Probe: opt.None[history.QueryProbe]()},
+				Body:    workload.QueryBody{Step: step, PageChain: pw.ChainID, Limit: 0, Probe: opt.None[history.QueryProbe]()},
 			}
 			o, ver, res, err := c.sendOp(ctx, life, w, cur, latestVer, rec)
 			if err != nil {
@@ -325,40 +347,100 @@ func (c *serverClient) sendExecPageWalk(ctx context.Context, life, w int, p work
 	return latestVer, err
 }
 
-type reqProbeFlags struct {
-	probe, refusal, stepRefusal, pageProbe bool
-	sizeLimit                              string
+// probeAdmitsRemoteFailure reports whether req's sealed probe descriptor
+// allows a remote Connect error with info to be recorded as Fail.
+func probeAdmitsRemoteFailure(req *history.Request, info errorInfo) bool {
+	return req.Match(history.RequestBodyCases[bool]{
+		ExecuteTx: func(b history.ExecuteTxRequest) bool {
+			p, ok := b.Probe.Get()
+			if !ok {
+				return false
+			}
+			return p.Match(history.ExecuteTxProbeCases[bool]{
+				KeyReuse:    func() bool { return false },
+				Redrive:     func() bool { return false },
+				FoldPair:    func() bool { return false },
+				Boundary:    func() bool { return false },
+				Refusal:     func() bool { return info.reason == reasons.InvalidRequest.Reason() },
+				StepRefusal: func() bool { return isStepRefusalReason(info.reason) },
+			})
+		},
+		Query: func(b history.QueryRequest) bool {
+			p, ok := b.Probe.Get()
+			if !ok {
+				return false
+			}
+			return p.Match(history.QueryProbeCases[bool]{
+				Page: func() bool { return false },
+				BitmapMem: func() bool {
+					return info.reason == reasons.SizeLimitExceeded.Reason() && info.limit == "statement_memory"
+				},
+				Boundary: func() bool { return false },
+				Refusal:  func() bool { return info.reason == reasons.InvalidRequest.Reason() },
+				Limit:    func(lim string) bool { return info.reason == reasons.SizeLimitExceeded.Reason() && info.limit == lim },
+			})
+		},
+		Transaction: func(history.TransactionRequest) bool { return false },
+	})
 }
 
-func probeFlagsOf(req *history.Request) reqProbeFlags {
-	return req.Match(history.RequestBodyCases[reqProbeFlags]{
-		ExecuteTx: func(b history.ExecuteTxRequest) reqProbeFlags {
+// probeEndAfterOutcome enforces post-outcome expectations for boundary probes
+// (accepting non-remote Connect errors carrying INVALID_REQUEST and rejecting
+// OK) and page token probes (rejecting OK).
+func probeEndAfterOutcome(req *history.Request, sendErr error, o history.Outcome, cut bool) (history.EndRequestEvent, bool, error) {
+	boundaryEnd := func() (history.EndRequestEvent, bool, error) {
+		if ce, ok := errors.AsType[*connect.Error](sendErr); ok {
+			pinfo, ierr := errorInfoOf(ce)
+			if ierr != nil {
+				return history.EndRequestEvent{}, false, ierr
+			}
+			if pinfo.reason == reasons.InvalidRequest.Reason() {
+				end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(pinfo.reason), Cut: cut, Error: optString(sendErr.Error())}
+				applyErrorInfo(&end, pinfo)
+				return end, true, nil
+			}
+		}
+		if o == history.OK {
+			return history.EndRequestEvent{}, false, fmt.Errorf("a boundary probe succeeded instead of failing with INVALID_REQUEST")
+		}
+		return history.EndRequestEvent{}, false, nil
+	}
+	pageEnd := func() (history.EndRequestEvent, bool, error) {
+		if o == history.OK {
+			return history.EndRequestEvent{}, false, fmt.Errorf("a page token probe succeeded instead of failing with INVALID_VALUE")
+		}
+		return history.EndRequestEvent{}, false, nil
+	}
+	type checkFn func() (history.EndRequestEvent, bool, error)
+	noop := func() (history.EndRequestEvent, bool, error) { return history.EndRequestEvent{}, false, nil }
+	return req.Match(history.RequestBodyCases[checkFn]{
+		ExecuteTx: func(b history.ExecuteTxRequest) checkFn {
 			p, ok := b.Probe.Get()
 			if !ok {
-				return reqProbeFlags{}
+				return noop
 			}
-			return p.Match(history.ExecuteTxProbeCases[reqProbeFlags]{
-				KeyReuse:    func() reqProbeFlags { return reqProbeFlags{} },
-				Redrive:     func() reqProbeFlags { return reqProbeFlags{} },
-				FoldPair:    func() reqProbeFlags { return reqProbeFlags{} },
-				Boundary:    func() reqProbeFlags { return reqProbeFlags{probe: true} },
-				Refusal:     func() reqProbeFlags { return reqProbeFlags{refusal: true} },
-				StepRefusal: func() reqProbeFlags { return reqProbeFlags{stepRefusal: true} },
+			return p.Match(history.ExecuteTxProbeCases[checkFn]{
+				KeyReuse:    func() checkFn { return noop },
+				Redrive:     func() checkFn { return noop },
+				FoldPair:    func() checkFn { return noop },
+				Boundary:    func() checkFn { return boundaryEnd },
+				Refusal:     func() checkFn { return noop },
+				StepRefusal: func() checkFn { return noop },
 			})
 		},
-		Query: func(b history.QueryRequest) reqProbeFlags {
+		Query: func(b history.QueryRequest) checkFn {
 			p, ok := b.Probe.Get()
 			if !ok {
-				return reqProbeFlags{}
+				return noop
 			}
-			return p.Match(history.QueryProbeCases[reqProbeFlags]{
-				Page:      func() reqProbeFlags { return reqProbeFlags{pageProbe: true} },
-				BitmapMem: func() reqProbeFlags { return reqProbeFlags{sizeLimit: "statement_memory"} },
-				Boundary:  func() reqProbeFlags { return reqProbeFlags{probe: true} },
-				Refusal:   func() reqProbeFlags { return reqProbeFlags{refusal: true} },
-				Limit:     func(lim string) reqProbeFlags { return reqProbeFlags{sizeLimit: lim} },
+			return p.Match(history.QueryProbeCases[checkFn]{
+				Page:      func() checkFn { return pageEnd },
+				BitmapMem: func() checkFn { return noop },
+				Boundary:  func() checkFn { return boundaryEnd },
+				Refusal:   func() checkFn { return noop },
+				Limit:     func(string) checkFn { return noop },
 			})
 		},
-		Transaction: func(history.TransactionRequest) reqProbeFlags { return reqProbeFlags{} },
-	})
+		Transaction: func(history.TransactionRequest) checkFn { return noop },
+	})()
 }

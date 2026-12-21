@@ -825,3 +825,107 @@ func TestStepRefMatchClonesRowSetColumns(t *testing.T) {
 		t.Fatalf("original StepRef mutated to %v, want [k w]", again)
 	}
 }
+
+func TestOpsPreservesProbesOnTruncatedInvokeOnlyRequests(t *testing.T) {
+	execProbes := []struct {
+		name      string
+		probe     history.ExecuteTxProbe
+		wantReuse bool
+	}{
+		{"exec_key_reuse", history.KeyReuseExecuteTxProbe(), true},
+		{"exec_redrive", history.RedriveExecuteTxProbe(), false},
+		{"exec_fold_pair", history.FoldPairExecuteTxProbe(), false},
+		{"exec_boundary", history.BoundaryExecuteTxProbe(), false},
+		{"exec_refusal", history.RefusalExecuteTxProbe(), false},
+		{"exec_step_refusal", history.StepRefusalExecuteTxProbe(), false},
+	}
+	queryProbes := []struct {
+		name  string
+		probe history.QueryProbe
+	}{
+		{"query_page", history.PageQueryProbe()},
+		{"query_bitmap_mem", history.BitmapMemQueryProbe()},
+		{"query_boundary", history.BoundaryQueryProbe()},
+		{"query_refusal", history.RefusalQueryProbe()},
+		{"query_limit", history.LimitQueryProbe("fill_buckets")},
+	}
+	txProbes := []struct {
+		name      string
+		probe     history.TransactionProbe
+		wantReuse bool
+	}{
+		{"tx_key_reuse", history.KeyReuseTransactionProbe(), true},
+		{"tx_step_refusal", history.StepRefusalTransactionProbe(), false},
+	}
+
+	var events []history.Event
+	add := func(req history.Request) {
+		events = append(events, history.Event{
+			Index:  len(events),
+			Op:     len(events),
+			Worker: 0,
+			Kind:   history.InvokeRequestEvent{Request: req},
+		})
+	}
+	for _, tc := range execProbes {
+		add(history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Key: opt.Some("k"), Probe: opt.Some(tc.probe)}})
+	}
+	for _, tc := range queryProbes {
+		add(history.Request{EntryPoint: history.EntryGRPC, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}, Probe: opt.Some(tc.probe)}})
+	}
+	for _, tc := range txProbes {
+		add(history.Request{EntryPoint: history.EntryGRPC, Body: history.TransactionRequest{Key: opt.Some("k"), Probe: opt.Some(tc.probe)}})
+	}
+	// FailsWith alone without a sealed KeyReuse*Probe must not classify as key reuse.
+	add(history.Request{EntryPoint: history.EntryGRPC, FailsWith: opt.Some("IDEMPOTENCY_KEY_REUSED"), Body: history.ExecuteTxRequest{Key: opt.Some("k")}})
+	add(history.Request{EntryPoint: history.EntryGRPC, FailsWith: opt.Some("IDEMPOTENCY_KEY_REUSED"), Body: history.TransactionRequest{Key: opt.Some("k")}})
+
+	ops, err := history.Ops(events)
+	if err != nil {
+		t.Fatalf("Ops: %v", err)
+	}
+	if len(ops) != len(events) {
+		t.Fatalf("len(ops) = %d, want %d", len(ops), len(events))
+	}
+	idx := 0
+	for _, tc := range execProbes {
+		op := ops[idx]
+		idx++
+		ex, ok := op.Request.ExecuteTx()
+		if !ok || op.Outcome != history.Unknown || op.Error != history.ErrNoEnd || op.Ended != -1 || ex.Probe != opt.Some(tc.probe) {
+			t.Errorf("%s: op = %+v (req=%+v), want Unknown with preserved probe %+v", tc.name, op, op.Request, tc.probe)
+		}
+		if got := op.Request.IsKeyReuseProbe(); got != tc.wantReuse {
+			t.Errorf("%s: IsKeyReuseProbe() = %t, want %t", tc.name, got, tc.wantReuse)
+		}
+	}
+	for _, tc := range queryProbes {
+		op := ops[idx]
+		idx++
+		q, ok := op.Request.Query()
+		if !ok || op.Outcome != history.Unknown || op.Error != history.ErrNoEnd || op.Ended != -1 || q.Probe != opt.Some(tc.probe) {
+			t.Errorf("%s: op = %+v (req=%+v), want Unknown with preserved probe %+v", tc.name, op, op.Request, tc.probe)
+		}
+		if op.Request.IsKeyReuseProbe() {
+			t.Errorf("%s: IsKeyReuseProbe() = true, want false", tc.name)
+		}
+	}
+	for _, tc := range txProbes {
+		op := ops[idx]
+		idx++
+		tx, ok := op.Request.Transaction()
+		if !ok || op.Outcome != history.Unknown || op.Error != history.ErrNoEnd || op.Ended != -1 || tx.Probe != opt.Some(tc.probe) {
+			t.Errorf("%s: op = %+v (req=%+v), want Unknown with preserved probe %+v", tc.name, op, op.Request, tc.probe)
+		}
+		if got := op.Request.IsKeyReuseProbe(); got != tc.wantReuse {
+			t.Errorf("%s: IsKeyReuseProbe() = %t, want %t", tc.name, got, tc.wantReuse)
+		}
+	}
+	for _, label := range []string{"exec_fails_with_only", "tx_fails_with_only"} {
+		op := ops[idx]
+		idx++
+		if op.Request.IsKeyReuseProbe() {
+			t.Errorf("%s: IsKeyReuseProbe() = true without sealed probe", label)
+		}
+	}
+}

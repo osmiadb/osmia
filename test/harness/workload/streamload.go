@@ -150,17 +150,13 @@ func (p *Planner) StreamOp(rng *rand.Rand) TxOp {
 			return TxOp{
 				Tenant: tn,
 				Body: TransactionBody{
-					Steps:       steps,
-					Decide:      nil,
-					Rollback:    rng.IntN(rollbackOneIn) == 0,
-					ReadOnly:    false,
-					StepRefusal: false,
-					Idempotency: opt.None[TxIdempotency](),
-					Commit:      opt.None[TxCommitSteps](),
-					Cut:         opt.None[TxStreamCut](),
-					Sched:       opt.None[SchedFill](),
-					Settlements: nil,
-					Between:     opt.None[TxBetween](),
+					Mode:         TxReadWrite(rng.IntN(rollbackOneIn) == 0),
+					Steps:        steps,
+					Continuation: opt.None[TxContinuation](),
+					Idempotency:  opt.None[TxIdempotency](),
+					Commit:       opt.None[TxCommitSteps](),
+					Cut:          opt.None[TxStreamCut](),
+					Sched:        opt.None[SchedFill](),
 				},
 			}
 		}

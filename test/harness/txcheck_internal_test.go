@@ -100,11 +100,11 @@ func scriptRequests() []workload.TxOp {
 	}
 	opG := workload.InteractiveTxOp("", keys(1, 2))
 	gBody, _ := opG.Transaction()
-	gBody.Decide = decideG
+	gBody.Continuation = opt.Some(workload.TxContinuation{Decide: decideG, Between: opt.None[workload.TxBetween]()})
 	opG.Body = gBody
 	opH := workload.InteractiveTxOp("", workload.SelectAll("t0"), insert("t0", row(4, "h", history.NullValue())), marker(13))
 	hBody, _ := opH.Transaction()
-	hBody.Rollback = true
+	hBody.Mode = workload.TxRollback()
 	opH.Body = hBody
 	opI := workload.InteractiveTxOp("", insert("t0", row(5, "i", history.NullValue())), marker(14))
 	iBody, _ := opI.Transaction()
@@ -1713,7 +1713,7 @@ func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
 	stepRefTx := func(commitCount int, steps ...history.Step) workload.TxOp {
 		op := workload.InteractiveTxOp("", steps...)
 		tx, _ := op.Transaction()
-		tx.StepRefusal = true
+		tx.Mode = workload.TxStepRefusal()
 		if commitCount > 0 {
 			tx.Commit = opt.Some(workload.TxCommitSteps{Count: commitCount, Only: true})
 		}

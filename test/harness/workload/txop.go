@@ -200,7 +200,8 @@ func (op TxOp) Transaction() (TransactionBody, bool) {
 
 // ExecuteTxMode is the sealed mode/probe classification of an ExecuteTxBody.
 // Mutually exclusive flags (read_only, dry_run, fold pair, boundary probe,
-// static refusal, step refusal, redrive probe) cannot be combined.
+// static refusal, step refusal, redrive probe, key reuse probe) cannot be
+// combined.
 type ExecuteTxMode struct {
 	impl executeTxModeImpl
 }
@@ -221,6 +222,7 @@ type ExecuteTxModeCases[R any] struct {
 	BoundaryProbe func() R
 	RefusalProbe  func() R
 	StepRefusal   func() R
+	KeyReuse      func() R
 }
 
 type executeTxModeVisitor interface {
@@ -232,6 +234,7 @@ type executeTxModeVisitor interface {
 	boundaryProbe()
 	refusalProbe()
 	stepRefusal()
+	keyReuse()
 }
 
 type executeTxModeMatcher[R any] struct {
@@ -247,6 +250,7 @@ func (m *executeTxModeMatcher[R]) redriveProbe()  { m.out = m.cases.RedriveProbe
 func (m *executeTxModeMatcher[R]) boundaryProbe() { m.out = m.cases.BoundaryProbe() }
 func (m *executeTxModeMatcher[R]) refusalProbe()  { m.out = m.cases.RefusalProbe() }
 func (m *executeTxModeMatcher[R]) stepRefusal()   { m.out = m.cases.StepRefusal() }
+func (m *executeTxModeMatcher[R]) keyReuse()      { m.out = m.cases.KeyReuse() }
 
 type (
 	batchModeReadWrite     struct{}
@@ -257,6 +261,7 @@ type (
 	batchModeBoundaryProbe struct{}
 	batchModeRefusalProbe  struct{}
 	batchModeStepRefusal   struct{}
+	batchModeKeyReuse      struct{}
 )
 
 func (batchModeReadWrite) accept(v executeTxModeVisitor)     { v.readWrite() }
@@ -267,35 +272,45 @@ func (batchModeRedriveProbe) accept(v executeTxModeVisitor)  { v.redriveProbe() 
 func (batchModeBoundaryProbe) accept(v executeTxModeVisitor) { v.boundaryProbe() }
 func (batchModeRefusalProbe) accept(v executeTxModeVisitor)  { v.refusalProbe() }
 func (batchModeStepRefusal) accept(v executeTxModeVisitor)   { v.stepRefusal() }
+func (batchModeKeyReuse) accept(v executeTxModeVisitor)      { v.keyReuse() }
 
 // BatchReadWrite returns the mode for a normal read-write batch.
 func BatchReadWrite() ExecuteTxMode { return ExecuteTxMode{impl: batchModeReadWrite{}} }
 
-// BatchReadOnly returns the mode for a read_only snapshot batch.
+// BatchReadOnly returns the mode for a read_only snapshot batch: it reads one
+// snapshot, and records no read.
 func BatchReadOnly() ExecuteTxMode { return ExecuteTxMode{impl: batchModeReadOnly{}} }
 
-// BatchDryRun returns the mode for a dry_run batch that commits nothing.
+// BatchDryRun returns the mode for a dry_run batch: it commits nothing.
 func BatchDryRun() ExecuteTxMode { return ExecuteTxMode{impl: batchModeDryRun{}} }
 
 // BatchFoldPair returns the mode for a two-step read_only batch comparing a
 // tenant-folded link condition with its equivalent subquery form.
 func BatchFoldPair() ExecuteTxMode { return ExecuteTxMode{impl: batchModeFoldPair{}} }
 
-// BatchRedriveProbe returns the mode for a REDRIVE batch near the transaction
-// write limit expecting TX_TOO_LARGE with limit=writes.
+// BatchRedriveProbe returns the mode for a batch that REDRIVEs the events of a
+// DLQ after writes just under the limit of the writes of a transaction, which
+// the REDRIVE passes.
 func BatchRedriveProbe() ExecuteTxMode { return ExecuteTxMode{impl: batchModeRedriveProbe{}} }
 
-// BatchBoundaryProbe returns the mode for a boundary probe expecting
-// INVALID_REQUEST.
+// BatchBoundaryProbe returns the mode for an intentional boundary test that
+// expects INVALID_REQUEST.
 func BatchBoundaryProbe() ExecuteTxMode { return ExecuteTxMode{impl: batchModeBoundaryProbe{}} }
 
-// BatchRefusalProbe returns the mode for a static rule refusal expecting
-// INVALID_REQUEST.
+// BatchRefusalProbe returns the mode for a request that breaks a rule that
+// refuses it with INVALID_REQUEST before it runs, whose answer the checks
+// judge, so that its client records a success as it records any other.
 func BatchRefusalProbe() ExecuteTxMode { return ExecuteTxMode{impl: batchModeRefusalProbe{}} }
 
-// BatchStepRefusalProbe returns the mode for a step_params or CountBound
-// refusal probe.
+// BatchStepRefusalProbe returns the mode for a request that exercises
+// intentional step_params or dynamic CountBound refusal semantics
+// (INVALID_STATE, INVALID_REQUEST, TYPE_MISMATCH, INVALID_VALUE, or
+// ASSERTION_FAILED).
 func BatchStepRefusalProbe() ExecuteTxMode { return ExecuteTxMode{impl: batchModeStepRefusal{}} }
+
+// BatchKeyReuse returns the mode for an intentional idempotency-key reuse
+// probe expecting IDEMPOTENCY_KEY_REUSED.
+func BatchKeyReuse() ExecuteTxMode { return ExecuteTxMode{impl: batchModeKeyReuse{}} }
 
 // Match runs the handler in c for m.
 func (m ExecuteTxMode) Match[R any](c ExecuteTxModeCases[R]) R {
@@ -315,11 +330,154 @@ func (m ExecuteTxMode) IsRefusal() bool {
 		BoundaryProbe: func() bool { return false },
 		RefusalProbe:  func() bool { return true },
 		StepRefusal:   func() bool { return false },
+		KeyReuse:      func() bool { return false },
+	})
+}
+
+// TransactionMode is the sealed mode/probe classification of a
+// TransactionBody. Mutually exclusive flags (read_only, rollback,
+// step refusal, and key reuse probe) cannot be combined.
+type TransactionMode struct {
+	impl transactionModeImpl
+}
+
+type transactionModeImpl interface {
+	accept(transactionModeVisitor)
+}
+
+// TxReadWriteMode is the normal read-write mode of an interactive Transaction.
+// Rollback says that the Transaction ends with RollbackTx after its
+// statements, and not with CommitTx.
+//
+//exhaustruct:enforce
+type TxReadWriteMode struct {
+	Rollback bool
+}
+
+// TxReadOnlyMode is the read_only mode of an interactive Transaction: it reads
+// one snapshot, and records no read.
+//
+//exhaustruct:enforce
+type TxReadOnlyMode struct{}
+
+// TxStepRefusalMode marks an interactive Transaction that exercises
+// intentional step_params or dynamic CountBound refusal semantics
+// (INVALID_STATE, INVALID_REQUEST, TYPE_MISMATCH, INVALID_VALUE, or
+// ASSERTION_FAILED).
+//
+//exhaustruct:enforce
+type TxStepRefusalMode struct{}
+
+// TxKeyReuseProbeMode marks an interactive Transaction that intentionally
+// reuses an idempotency key expecting IDEMPOTENCY_KEY_REUSED.
+//
+//exhaustruct:enforce
+type TxKeyReuseProbeMode struct{}
+
+// TransactionModeCases holds one handler for each TransactionMode variant.
+//
+//exhaustruct:enforce
+type TransactionModeCases[R any] struct {
+	ReadWrite     func(TxReadWriteMode) R
+	ReadOnly      func(TxReadOnlyMode) R
+	StepRefusal   func(TxStepRefusalMode) R
+	KeyReuseProbe func(TxKeyReuseProbeMode) R
+}
+
+type transactionModeVisitor interface {
+	readWrite(TxReadWriteMode)
+	readOnly(TxReadOnlyMode)
+	stepRefusal(TxStepRefusalMode)
+	keyReuseProbe(TxKeyReuseProbeMode)
+}
+
+type transactionModeMatcher[R any] struct {
+	cases TransactionModeCases[R]
+	out   R
+}
+
+func (m *transactionModeMatcher[R]) readWrite(v TxReadWriteMode)     { m.out = m.cases.ReadWrite(v) }
+func (m *transactionModeMatcher[R]) readOnly(v TxReadOnlyMode)       { m.out = m.cases.ReadOnly(v) }
+func (m *transactionModeMatcher[R]) stepRefusal(v TxStepRefusalMode) { m.out = m.cases.StepRefusal(v) }
+func (m *transactionModeMatcher[R]) keyReuseProbe(v TxKeyReuseProbeMode) {
+	m.out = m.cases.KeyReuseProbe(v)
+}
+
+func (v TxReadWriteMode) accept(vis transactionModeVisitor)     { vis.readWrite(v) }
+func (v TxReadOnlyMode) accept(vis transactionModeVisitor)      { vis.readOnly(v) }
+func (v TxStepRefusalMode) accept(vis transactionModeVisitor)   { vis.stepRefusal(v) }
+func (v TxKeyReuseProbeMode) accept(vis transactionModeVisitor) { vis.keyReuseProbe(v) }
+
+// TxReadWrite returns a read-write TransactionMode that rolls back when
+// rollback is true and commits otherwise.
+func TxReadWrite(rollback bool) TransactionMode {
+	return TransactionMode{impl: TxReadWriteMode{Rollback: rollback}}
+}
+
+// TxCommit returns the mode for a normal committing interactive Transaction.
+func TxCommit() TransactionMode { return TxReadWrite(false) }
+
+// TxRollback returns the mode for an interactive Transaction ending with
+// RollbackTx after its statements, and not with CommitTx.
+func TxRollback() TransactionMode { return TxReadWrite(true) }
+
+// TxReadOnly returns the mode for a read_only interactive Transaction.
+func TxReadOnly() TransactionMode { return TransactionMode{impl: TxReadOnlyMode{}} }
+
+// TxStepRefusal returns the mode for an interactive Transaction exercising
+// step_params or dynamic CountBound refusal semantics.
+func TxStepRefusal() TransactionMode { return TransactionMode{impl: TxStepRefusalMode{}} }
+
+// TxKeyReuseProbe returns the mode for an interactive Transaction
+// intentionally reusing an idempotency key expecting IDEMPOTENCY_KEY_REUSED.
+func TxKeyReuseProbe() TransactionMode { return TransactionMode{impl: TxKeyReuseProbeMode{}} }
+
+// Match runs the handler in c for m.
+func (m TransactionMode) Match[R any](c TransactionModeCases[R]) R {
+	mt := &transactionModeMatcher[R]{cases: c}
+	m.impl.accept(mt)
+	return mt.out
+}
+
+// IsValid reports whether m was created by a TransactionMode constructor.
+func (m TransactionMode) IsValid() bool { return m.impl != nil }
+
+// IsRollback reports whether m is a read-write mode that ends with RollbackTx.
+func (m TransactionMode) IsRollback() bool {
+	return m.Match(TransactionModeCases[bool]{
+		ReadWrite:     func(v TxReadWriteMode) bool { return v.Rollback },
+		ReadOnly:      func(TxReadOnlyMode) bool { return false },
+		StepRefusal:   func(TxStepRefusalMode) bool { return false },
+		KeyReuseProbe: func(TxKeyReuseProbeMode) bool { return false },
+	})
+}
+
+// IsReadOnly reports whether m is a read_only mode.
+func (m TransactionMode) IsReadOnly() bool {
+	return m.Match(TransactionModeCases[bool]{
+		ReadWrite:     func(TxReadWriteMode) bool { return false },
+		ReadOnly:      func(TxReadOnlyMode) bool { return true },
+		StepRefusal:   func(TxStepRefusalMode) bool { return false },
+		KeyReuseProbe: func(TxKeyReuseProbeMode) bool { return false },
+	})
+}
+
+// IsStepRefusal reports whether m is a step refusal probe mode.
+func (m TransactionMode) IsStepRefusal() bool {
+	return m.Match(TransactionModeCases[bool]{
+		ReadWrite:     func(TxReadWriteMode) bool { return false },
+		ReadOnly:      func(TxReadOnlyMode) bool { return false },
+		StepRefusal:   func(TxStepRefusalMode) bool { return true },
+		KeyReuseProbe: func(TxKeyReuseProbeMode) bool { return false },
 	})
 }
 
 // BatchIdempotency holds the idempotency key and optional TTL seconds for an
-// ExecuteTx batch. Fingerprints belong exclusively to interactive transactions.
+// ExecuteTx batch. Key, when it is not "", is the idempotency key of the
+// batch, and TTLSeconds its TTL in seconds, or 0 to leave the TTL out. The
+// client sends a request with a key again, with the same key, while its
+// outcome is unknown (keys.go). Fingerprints belong exclusively to interactive
+// transactions.
 //
 //exhaustruct:enforce
 type BatchIdempotency struct {
@@ -328,7 +486,12 @@ type BatchIdempotency struct {
 }
 
 // TxIdempotency holds the idempotency key, optional TTL seconds, and optional
-// BeginTx fingerprint for an interactive Transaction.
+// BeginTx fingerprint for an interactive Transaction. Key, when it is not "",
+// is the idempotency key of the Transaction, and TTLSeconds its TTL in
+// seconds, or 0 to leave the TTL out. The client sends a request with a key
+// again, with the same key, while its outcome is unknown (keys.go).
+// Fingerprint is the idempotency_fingerprint of the BeginTx of a Transaction
+// with a key, or "" for none.
 //
 //exhaustruct:enforce
 type TxIdempotency struct {
@@ -346,8 +509,9 @@ type BatchCut struct {
 }
 
 // TxCommitSteps describes the tail statements sent inside CommitTx.steps of
-// an interactive Transaction. Only reports that those statements go nowhere
-// else, so a cut in an earlier statement precedes them.
+// an interactive Transaction. Count is the number of the last statements of a
+// Transaction that go in CommitTx.steps, or 0 for none. Only says that they
+// go nowhere else: a cut of the connection in a statement comes before them.
 //
 //exhaustruct:enforce
 type TxCommitSteps struct {
@@ -493,8 +657,9 @@ type InvalidSQLProbe struct {
 	SQL string
 }
 
-// LabelProbe sends the base SQL with an ORDER BY SWITCH label that no branch
-// matches.
+// LabelProbe holds the parameters of the first statement with a label of
+// ORDER BY SWITCH that no branch has, which a Query sends after the walk, and
+// which the server refuses with INVALID_VALUE.
 //
 //exhaustruct:enforce
 type LabelProbe struct {
@@ -564,7 +729,8 @@ type txBetweenImpl interface {
 	accept(txBetweenVisitor)
 }
 
-// BetweenFenceRace runs requests changing the tenant's fence mid-transaction.
+// BetweenFenceRace carries the kind and requests of a Transaction whose
+// between request changes the fence of its tenant (history.Request.FenceRace).
 //
 //exhaustruct:enforce
 type BetweenFenceRace struct {
@@ -573,7 +739,8 @@ type BetweenFenceRace struct {
 	More  []TxOp
 }
 
-// BetweenForced runs a batch that commits while the transaction runs.
+// BetweenForced carries the kind and requests of a Transaction whose between
+// batch commits while it runs (history.Request.Forced).
 //
 //exhaustruct:enforce
 type BetweenForced struct {
@@ -582,8 +749,10 @@ type BetweenForced struct {
 	More  []TxOp
 }
 
-// BetweenStraddle runs a schema/index/object change or nested straddle
-// mid-transaction.
+// BetweenStraddle carries the kind and requests of a Transaction across a
+// change of a definition, where the between requests are sent after the first
+// statements of the Transaction and before the statements that it decides:
+// the change, or another such Transaction.
 //
 //exhaustruct:enforce
 type BetweenStraddle struct {
@@ -592,7 +761,8 @@ type BetweenStraddle struct {
 	More  []TxOp
 }
 
-// BetweenPlain runs untagged requests mid-transaction.
+// BetweenPlain carries untagged requests that the client sends after the first
+// statements of the Transaction and before the statements that it decides.
 //
 //exhaustruct:enforce
 type BetweenPlain struct {
@@ -669,18 +839,47 @@ func (b TxBetween) Ops() []TxOp {
 	})
 }
 
+// TxContinuation bundles the continuation callback of an interactive
+// Transaction with the optional requests sent before it runs. Decide must be
+// non-nil so Between cannot be configured without a continuation.
+//
+//exhaustruct:enforce
+type TxContinuation struct {
+	// Decide gives the statements of a Transaction after its first statements,
+	// from their results, and says whether the client then ends the
+	// transaction with RollbackTx. A Transaction whose statement fails does
+	// not decide.
+	Decide func(results []history.StepResult) (steps []history.Step, rollback bool)
+	// Between, when present, is the request (and optional follow-up requests)
+	// that its client sends after the first statements of the Transaction and
+	// before the statements that it decides: the change, or another such
+	// Transaction.
+	Between opt.Val[TxBetween]
+}
+
 // ExecuteTxBody is the payload of a non-paginated ExecuteTx batch.
 //
 //exhaustruct:enforce
 type ExecuteTxBody struct {
-	Mode        ExecuteTxMode
-	Steps       []history.Step
-	Emits       []history.Emit
+	// Mode is the mutually exclusive mode/probe classification of the batch.
+	Mode ExecuteTxMode
+	// Steps are the statements of a batch.
+	Steps []history.Step
+	// Emits are the structured EmitMutations of a batch.
+	Emits []history.Emit
+	// Settlements are the structured Settlements of a batch.
 	Settlements []history.Settlement
+	// Idempotency, when present, holds the idempotency key and optional TTL
+	// seconds of the batch.
 	Idempotency opt.Val[BatchIdempotency]
-	Limit       time.Duration
-	Cut         opt.Val[BatchCut]
-	Sched       opt.Val[SchedFill]
+	// Limit, when it is not 0, is the time after which the client gives up on
+	// a batch, so that its outcome is unknown.
+	Limit time.Duration
+	// Cut, when present, is where the client cuts its connection.
+	Cut opt.Val[BatchCut]
+	// Sched, when present, is what the client sets in the request at its send,
+	// and keeps of its answer (schedload.go).
+	Sched opt.Val[SchedFill]
 }
 
 func (b ExecuteTxBody) accept(v txOpBodyVisitor) { v.executeTx(b) }
@@ -689,11 +888,16 @@ func (b ExecuteTxBody) accept(v txOpBodyVisitor) { v.executeTx(b) }
 //
 //exhaustruct:enforce
 type ExecuteTxPageWalkBody struct {
-	Step     history.Step
+	// Step is the seed paginated query statement fetched via Query before
+	// replaying its pages inside one ExecuteTx snapshot.
+	Step history.Step
+	// Backward requests a backward page step after the forward page.
 	Backward bool
-	MaxPages int
-	Finish   PageWalkFinish
-	Cut      opt.Val[BatchCut]
+	// Finish selects read_only mode or read-write mode with optional trailing
+	// statements appended after the paginated scan.
+	Finish PageWalkFinish
+	// Cut, when present, is where the client cuts its connection.
+	Cut opt.Val[BatchCut]
 }
 
 func (b ExecuteTxPageWalkBody) accept(v txOpBodyVisitor) { v.executeTxPageWalk(b) }
@@ -702,10 +906,18 @@ func (b ExecuteTxPageWalkBody) accept(v txOpBodyVisitor) { v.executeTxPageWalk(b
 //
 //exhaustruct:enforce
 type QueryBody struct {
-	Step      history.Step
+	// Step is the one statement of a Query.
+	Step history.Step
+	// PageChain identifies a multi-request Query pagination walk, or None.
 	PageChain opt.Val[int]
-	Limit     time.Duration
-	Probe     opt.Val[history.QueryProbe]
+	// Limit, when it is not 0, is the time after which the client gives up on
+	// a Query, so that its outcome is unknown.
+	Limit time.Duration
+	// Probe, when present, marks the Query as an intentional page,
+	// bitmap-memory, boundary, static refusal, or SIZE_LIMIT_EXCEEDED probe
+	// (the limit probe names the limit with which a Query fails by its plan,
+	// columnar_load.go).
+	Probe opt.Val[history.QueryProbe]
 }
 
 func (b QueryBody) accept(v txOpBodyVisitor) { v.query(b) }
@@ -714,12 +926,22 @@ func (b QueryBody) accept(v txOpBodyVisitor) { v.query(b) }
 //
 //exhaustruct:enforce
 type QueryPageWalkBody struct {
-	Step     history.Step
-	ChainID  int
+	// Step is the initial paginated query statement of the walk.
+	Step history.Step
+	// ChainID identifies the multi-request Query pagination walk, or None.
+	ChainID opt.Val[int]
+	// Backward requests a backward pagination walk after forward pagination.
 	Backward bool
+	// MaxPages bounds the number of forward and backward pages fetched.
 	MaxPages int
-	Yield    bool
-	Between  opt.Val[TxOp]
+	// Yield yields the goroutine between pages.
+	Yield bool
+	// Between, when present, is executed once after page 0 succeeds and
+	// before page 1 resumes with NextPageToken (or right after the forward
+	// loop if page 0 returned no NextPageToken).
+	Between opt.Val[TxOp]
+	// FollowUp, when present, appends one invalid-token, invalid-SQL, or
+	// unknown-label probe after the walk completes.
 	FollowUp opt.Val[QueryPageFollowUp]
 }
 
@@ -729,17 +951,25 @@ func (b QueryPageWalkBody) accept(v txOpBodyVisitor) { v.queryPageWalk(b) }
 //
 //exhaustruct:enforce
 type TransactionBody struct {
-	Steps       []history.Step
-	Decide      func(results []history.StepResult) (steps []history.Step, rollback bool)
-	Rollback    bool
-	ReadOnly    bool
-	StepRefusal bool
+	// Mode is the mutually exclusive mode/probe classification of the
+	// Transaction (commit/rollback, read_only, step refusal, or key reuse).
+	Mode TransactionMode
+	// Steps are the first statements of a Transaction.
+	Steps []history.Step
+	// Continuation, when present, runs optional between-requests after Steps
+	// and calls non-nil Decide to produce the remaining statements and whether
+	// the client then ends the transaction with RollbackTx.
+	Continuation opt.Val[TxContinuation]
+	// Idempotency, when present, holds the idempotency key, optional TTL
+	// seconds, and optional BeginTx fingerprint of the Transaction.
 	Idempotency opt.Val[TxIdempotency]
-	Commit      opt.Val[TxCommitSteps]
-	Cut         opt.Val[TxStreamCut]
-	Sched       opt.Val[SchedFill]
-	Settlements []history.Settlement
-	Between     opt.Val[TxBetween]
+	// Commit, when present, names the tail statements sent in CommitTx.steps.
+	Commit opt.Val[TxCommitSteps]
+	// Cut, when present, is where the client cuts its connection.
+	Cut opt.Val[TxStreamCut]
+	// Sched, when present, is what the client sets in the request at its send,
+	// and keeps of its answer (schedload.go).
+	Sched opt.Val[SchedFill]
 }
 
 func (b TransactionBody) accept(v txOpBodyVisitor) { v.transaction(b) }
@@ -748,13 +978,22 @@ func (b TransactionBody) accept(v txOpBodyVisitor) { v.transaction(b) }
 //
 //exhaustruct:enforce
 type TransactionPageWalkBody struct {
-	Step     history.Step
+	// Step is the initial paginated query statement of the walk.
+	Step history.Step
+	// Backward requests a backward pagination walk after forward pagination.
 	Backward bool
+	// MaxPages bounds the number of forward and backward pages fetched.
 	MaxPages int
-	Yield    bool
-	Finish   PageWalkFinish
+	// Yield yields the goroutine between pages.
+	Yield bool
+	// Finish selects read_only mode or read-write mode with optional trailing
+	// statements appended after the paginated scan.
+	Finish PageWalkFinish
+	// Rollback says that the Transaction ends with RollbackTx after its
+	// statements, and not with CommitTx.
 	Rollback bool
-	Cut      opt.Val[TxStreamCut]
+	// Cut, when present, is where the client cuts its connection.
+	Cut opt.Val[TxStreamCut]
 }
 
 func (b TransactionPageWalkBody) accept(v txOpBodyVisitor) { v.transactionPageWalk(b) }
@@ -877,17 +1116,13 @@ func InteractiveTxOp(tenant string, steps ...history.Step) TxOp {
 	return TxOp{
 		Tenant: tenant,
 		Body: TransactionBody{
-			Steps:       steps,
-			Decide:      nil,
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
-			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.None[TxCommitSteps](),
-			Cut:         opt.None[TxStreamCut](),
-			Sched:       opt.None[SchedFill](),
-			Settlements: nil,
-			Between:     opt.None[TxBetween](),
+			Mode:         TxCommit(),
+			Steps:        steps,
+			Continuation: opt.None[TxContinuation](),
+			Idempotency:  opt.None[TxIdempotency](),
+			Commit:       opt.None[TxCommitSteps](),
+			Cut:          opt.None[TxStreamCut](),
+			Sched:        opt.None[SchedFill](),
 		},
 	}
 }
@@ -898,17 +1133,16 @@ func BetweenTxOp(tenant string, steps []history.Step, between TxBetween, decide 
 	return TxOp{
 		Tenant: tenant,
 		Body: TransactionBody{
-			Steps:       steps,
-			Decide:      decide,
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
+			Mode:  TxCommit(),
+			Steps: steps,
+			Continuation: opt.Some(TxContinuation{
+				Decide:  decide,
+				Between: opt.Some(between),
+			}),
 			Idempotency: opt.None[TxIdempotency](),
 			Commit:      opt.None[TxCommitSteps](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
-			Settlements: nil,
-			Between:     opt.Some(between),
 		},
 	}
 }

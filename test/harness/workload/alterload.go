@@ -491,12 +491,12 @@ func (p *Planner) altGenOp(rng *rand.Rand) TxOp {
 // about one in rollbackOneIn.
 func (p *Planner) altMode(rng *rand.Rand, op TxOp) TxOp {
 	ex, ok := op.ExecuteTx()
-	if !ok || rng.IntN(4) != 0 {
+	if !ok || len(ex.Settlements) > 0 || rng.IntN(4) != 0 {
 		return op
 	}
 	tx := InteractiveTxOp(op.Tenant, ex.Steps...)
 	body, _ := tx.Transaction()
-	body.Rollback, body.Sched, body.Settlements = rng.IntN(rollbackOneIn) == 0, ex.Sched, ex.Settlements
+	body.Mode, body.Sched = TxReadWrite(rng.IntN(rollbackOneIn) == 0), ex.Sched
 	if bid, ok := ex.Idempotency.Get(); ok {
 		body.Idempotency = opt.Some(TxIdempotency{Key: bid.Key, TTLSeconds: bid.TTLSeconds, Fingerprint: ""})
 	}
@@ -807,7 +807,7 @@ func (p *Planner) pageStraddle(tn, sql string, pageSize uint32, alterSQL string)
 		MinLatestCatalog: true,
 		Body: QueryPageWalkBody{
 			Step:     history.Step{SQL: sql, PageSize: pageSize},
-			ChainID:  p.PageChains,
+			ChainID:  opt.Some(p.PageChains),
 			Backward: true,
 			MaxPages: 6,
 			Yield:    false,

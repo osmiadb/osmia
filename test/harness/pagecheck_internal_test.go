@@ -56,7 +56,7 @@ func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Mod
 		// Multi-page Query chain on shared table (non-key-order with ties & NULLS FIRST) + marker token probe.
 		{Body: workload.QueryPageWalkBody{
 			Step:     history.Step{SQL: "SELECT k, n, b, w FROM t0 ORDER BY b ASC NULLS FIRST, n DESC", PageSize: 2, PageDir: history.PageForward},
-			ChainID:  1,
+			ChainID:  opt.Some(1),
 			Backward: true,
 			MaxPages: 10,
 			Yield:    false,
@@ -66,7 +66,7 @@ func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Mod
 		// Multi-page Query chain on indexed shared table np (key-order via np_by_c) + mismatched token probe.
 		{Body: workload.QueryPageWalkBody{
 			Step:     history.Step{SQL: "SELECT id, c, u, w FROM np ORDER BY c ASC", PageSize: 2, PageDir: history.PageForward},
-			ChainID:  2,
+			ChainID:  opt.Some(2),
 			Backward: true,
 			MaxPages: 10,
 			Yield:    false,
@@ -76,7 +76,7 @@ func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Mod
 		// Multi-page Query chain on indexed tenant table ap (key-order via ap_by_d).
 		{Tenant: "ta", Body: workload.QueryPageWalkBody{
 			Step:     history.Step{SQL: "SELECT g, id, n, d, w FROM ap ORDER BY d DESC", PageSize: 2, PageDir: history.PageForward},
-			ChainID:  3,
+			ChainID:  opt.Some(3),
 			Backward: true,
 			MaxPages: 10,
 			Yield:    false,
@@ -107,7 +107,6 @@ func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Mod
 		{Tenant: "ta", Body: workload.ExecuteTxPageWalkBody{
 			Step:     history.Step{SQL: "SELECT g, k, n, b, w FROM tn0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward},
 			Backward: true,
-			MaxPages: 3,
 			Finish: workload.PageWalkReadWrite([]history.Step{
 				step("INSERT INTO tn0 (k, w, b, n) VALUES (10, 'ta10', true, 110)"),
 				workload.MarkerStepIn("ta", 4),
@@ -214,16 +213,19 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 			var concurrentErr error
 			tx1 := workload.InteractiveTxOp(tn, page1)
 			tx1Body, _ := tx1.Transaction()
-			tx1Body.Decide = func(results []history.StepResult) ([]history.Step, bool) {
-				_, _, _, concurrentErr = c2.sendOp(Context(t), 0, 1, workload.ExecuteTxOp(tn,
-					history.Step{SQL: concurrentSQL},
-					workload.MarkerStepIn(tn, markerBase),
-				), "", rec)
-				return []history.Step{
-					{SQL: "INSERT INTO " + table + " (k, w, b, n) VALUES ($p1, 'tx1', NULL, 999)", Params: []history.Value{history.Int64Value(100 + markerBase)}},
-					workload.MarkerStepIn(tn, markerBase+1),
-				}, false
-			}
+			tx1Body.Continuation = opt.Some(workload.TxContinuation{
+				Decide: func(results []history.StepResult) ([]history.Step, bool) {
+					_, _, _, concurrentErr = c2.sendOp(Context(t), 0, 1, workload.ExecuteTxOp(tn,
+						history.Step{SQL: concurrentSQL},
+						workload.MarkerStepIn(tn, markerBase),
+					), "", rec)
+					return []history.Step{
+						{SQL: "INSERT INTO " + table + " (k, w, b, n) VALUES ($p1, 'tx1', NULL, 999)", Params: []history.Value{history.Int64Value(100 + markerBase)}},
+						workload.MarkerStepIn(tn, markerBase+1),
+					}, false
+				},
+				Between: opt.None[workload.TxBetween](),
+			})
 			tx1.Body = tx1Body
 			o, _, _, err := c1.sendOp(Context(t), 0, 0, tx1, "", rec)
 			if err != nil {
@@ -332,15 +334,18 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 		var page2Tok string
 		tx := workload.InteractiveTxOp("", history.Step{SQL: baseSQL, PageSize: 2, PageDir: history.PageForward})
 		txBody, _ := tx.Transaction()
-		txBody.Decide = func(results []history.StepResult) ([]history.Step, bool) {
-			page2Tok = results[0].NextPageToken
-			_, _, _, w1Err = c2.sendOp(Context(t), 0, 1, workload.ExecuteTxOp("",
-				history.Step{SQL: "DELETE FROM t0 WHERE k = 4"},
-				history.Step{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (5, 'w1', NULL, 50)"},
-				workload.MarkerStep(3),
-			), "", rec)
-			return []history.Step{{SQL: baseSQL, PageSize: 2, PageToken: page2Tok, PageDir: history.PageForward}}, false
-		}
+		txBody.Continuation = opt.Some(workload.TxContinuation{
+			Decide: func(results []history.StepResult) ([]history.Step, bool) {
+				page2Tok = results[0].NextPageToken
+				_, _, _, w1Err = c2.sendOp(Context(t), 0, 1, workload.ExecuteTxOp("",
+					history.Step{SQL: "DELETE FROM t0 WHERE k = 4"},
+					history.Step{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (5, 'w1', NULL, 50)"},
+					workload.MarkerStep(3),
+				), "", rec)
+				return []history.Step{{SQL: baseSQL, PageSize: 2, PageToken: page2Tok, PageDir: history.PageForward}}, false
+			},
+			Between: opt.None[workload.TxBetween](),
+		})
 		tx.Body = txBody
 		o, _, res, err := c1.sendOp(Context(t), 0, 0, tx, "", rec)
 		if err != nil {

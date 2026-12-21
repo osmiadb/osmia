@@ -102,7 +102,7 @@ func (p *Planner) PageOp(rng *rand.Rand) TxOp {
 			Tenant: tn,
 			Body: QueryPageWalkBody{
 				Step:     step,
-				ChainID:  p.PageChains,
+				ChainID:  opt.Some(p.PageChains),
 				Backward: rng.IntN(3) != 0,
 				MaxPages: 12,
 				Yield:    true,
@@ -161,7 +161,6 @@ func (p *Planner) PageOp(rng *rand.Rand) TxOp {
 			Body: ExecuteTxPageWalkBody{
 				Step:     step,
 				Backward: rng.IntN(2) == 0,
-				MaxPages: 3,
 				Finish:   finish,
 				Cut:      opt.None[BatchCut](),
 			},

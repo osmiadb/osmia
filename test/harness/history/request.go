@@ -9,7 +9,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -249,14 +248,10 @@ func (r *Request) IsKeyReuseProbe() bool {
 	if r == nil {
 		return false
 	}
-	failsWith, hasFail := r.FailsWith.Get()
-	plannedReuse := !r.Planned && hasFail && failsWith == reasons.IdempotencyKeyReused.Reason()
 	return r.Match(RequestBodyCases[bool]{
-		ExecuteTx: func(b ExecuteTxRequest) bool { return b.Probe == opt.Some(KeyReuseExecuteTxProbe()) || plannedReuse },
-		Query:     func(QueryRequest) bool { return false },
-		Transaction: func(b TransactionRequest) bool {
-			return b.Probe == opt.Some(KeyReuseTransactionProbe()) || plannedReuse
-		},
+		ExecuteTx:   func(b ExecuteTxRequest) bool { return b.Probe == opt.Some(KeyReuseExecuteTxProbe()) },
+		Query:       func(QueryRequest) bool { return false },
+		Transaction: func(b TransactionRequest) bool { return b.Probe == opt.Some(KeyReuseTransactionProbe()) },
 	})
 }
 

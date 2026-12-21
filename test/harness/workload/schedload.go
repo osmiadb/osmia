@@ -353,17 +353,13 @@ func (p *Planner) schedEmitOp(rng *rand.Rand, tn string, keep bool, vis func(*ra
 		return TxOp{
 			Tenant: tn,
 			Body: TransactionBody{
-				Steps:       p.MarkedIn(tn, steps),
-				Decide:      nil,
-				Rollback:    false,
-				ReadOnly:    false,
-				StepRefusal: false,
-				Idempotency: opt.None[TxIdempotency](),
-				Commit:      opt.None[TxCommitSteps](),
-				Cut:         opt.None[TxStreamCut](),
-				Sched:       opt.Some(sched),
-				Settlements: nil,
-				Between:     opt.None[TxBetween](),
+				Mode:         TxCommit(),
+				Steps:        p.MarkedIn(tn, steps),
+				Continuation: opt.None[TxContinuation](),
+				Idempotency:  opt.None[TxIdempotency](),
+				Commit:       opt.None[TxCommitSteps](),
+				Cut:          opt.None[TxStreamCut](),
+				Sched:        opt.Some(sched),
 			},
 		}
 	}
@@ -421,23 +417,22 @@ func (p *Planner) emitCancelOn(rng *rand.Rand, tn, target string, vis Visibility
 	return TxOp{
 		Tenant: tn,
 		Body: TransactionBody{
+			Mode:  TxCommit(),
 			Steps: steps,
-			Decide: func(res []history.StepResult) ([]history.Step, bool) {
-				r, ok := FirstReceipt(res)
-				if !ok {
-					return nil, true
-				}
-				return []history.Step{{SQL: "CANCEL ON " + target + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
-			},
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
+			Continuation: opt.Some(TxContinuation{
+				Decide: func(res []history.StepResult) ([]history.Step, bool) {
+					r, ok := FirstReceipt(res)
+					if !ok {
+						return nil, true
+					}
+					return []history.Step{{SQL: "CANCEL ON " + target + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
+				},
+				Between: opt.None[TxBetween](),
+			}),
 			Idempotency: opt.None[TxIdempotency](),
 			Commit:      opt.None[TxCommitSteps](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
-			Settlements: nil,
-			Between:     opt.None[TxBetween](),
 		},
 	}
 }
@@ -461,17 +456,13 @@ func (p *Planner) emitCommitOp(rng *rand.Rand, tn string) TxOp {
 	return TxOp{
 		Tenant: tn,
 		Body: TransactionBody{
-			Steps:       p.MarkedIn(tn, steps),
-			Decide:      nil,
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
-			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.Some(TxCommitSteps{Count: 2, Only: true}),
-			Cut:         opt.None[TxStreamCut](),
-			Sched:       opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
-			Settlements: nil,
-			Between:     opt.None[TxBetween](),
+			Mode:         TxCommit(),
+			Steps:        p.MarkedIn(tn, steps),
+			Continuation: opt.None[TxContinuation](),
+			Idempotency:  opt.None[TxIdempotency](),
+			Commit:       opt.Some(TxCommitSteps{Count: 2, Only: true}),
+			Cut:          opt.None[TxStreamCut](),
+			Sched:        opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
 		},
 	}
 }
@@ -522,17 +513,16 @@ func (p *Planner) renameOn(rng *rand.Rand, tn, target string, named bool) TxOp {
 	return TxOp{
 		Tenant: tn,
 		Body: TransactionBody{
-			Steps:       steps[:1],
-			Decide:      decide,
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
+			Mode:  TxCommit(),
+			Steps: steps[:1],
+			Continuation: opt.Some(TxContinuation{
+				Decide:  decide,
+				Between: opt.None[TxBetween](),
+			}),
 			Idempotency: opt.None[TxIdempotency](),
 			Commit:      opt.Some(TxCommitSteps{Count: 3, Only: true}),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
-			Settlements: nil,
-			Between:     opt.None[TxBetween](),
 		},
 	}
 }
@@ -547,23 +537,22 @@ func (p *Planner) readCancelOp(tn string) TxOp {
 	return TxOp{
 		Tenant: tn,
 		Body: TransactionBody{
+			Mode:  TxCommit(),
 			Steps: []history.Step{read},
-			Decide: func(res []history.StepResult) ([]history.Step, bool) {
-				r, ok := FirstReceipt(res)
-				if !ok {
-					return nil, true
-				}
-				return []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
-			},
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
+			Continuation: opt.Some(TxContinuation{
+				Decide: func(res []history.StepResult) ([]history.Step, bool) {
+					r, ok := FirstReceipt(res)
+					if !ok {
+						return nil, true
+					}
+					return []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
+				},
+				Between: opt.None[TxBetween](),
+			}),
 			Idempotency: opt.None[TxIdempotency](),
 			Commit:      opt.None[TxCommitSteps](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
-			Settlements: nil,
-			Between:     opt.None[TxBetween](),
 		},
 	}
 }
@@ -596,7 +585,7 @@ func (p *Planner) scheduledReadOp(rng *rand.Rand, tn string) TxOp {
 			Tenant: tn,
 			Body: QueryPageWalkBody{
 				Step:     step,
-				ChainID:  0,
+				ChainID:  opt.None[int](),
 				Backward: false,
 				MaxPages: 4,
 				Yield:    false,

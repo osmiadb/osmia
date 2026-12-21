@@ -54,4 +54,19 @@ func TestAnalyticsCheckReportsTheWrongAnswersOfRefusedAndPairedReads(t *testing.
 	if vs := CheckAnalytics([]history.Op{untaggedComment}); len(vs) > 0 {
 		t.Errorf("CheckAnalytics treated SQL comment without FoldPairExecuteTxProbe as a fold pair: %v", vs)
 	}
+	otherProbe := history.Op{ID: 4, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Probe: opt.Some(history.BoundaryExecuteTxProbe()), ReadOnly: true, Steps: []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 1"}}}},
+		Response: &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.Int64Value(1)}}}, {Rows: nil}}}}
+	if vs := CheckAnalytics([]history.Op{otherProbe}); len(vs) > 0 {
+		t.Errorf("CheckAnalytics treated BoundaryExecuteTxProbe as a fold pair: %v", vs)
+	}
+	truncatedOps, err := history.Ops([]history.Event{{
+		Index: 0, Op: 0, Worker: 0,
+		Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Probe: opt.Some(history.FoldPairExecuteTxProbe()), ReadOnly: true, Steps: []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 1"}}}}},
+	}})
+	if err != nil {
+		t.Fatalf("history.Ops truncated FoldPair: %v", err)
+	}
+	if vs := CheckAnalytics(truncatedOps); len(vs) > 0 {
+		t.Errorf("CheckAnalytics reported %v on truncated invoke-only FoldPairExecuteTxProbe, want none", vs)
+	}
 }

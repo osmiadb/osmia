@@ -937,7 +937,7 @@ func (cw *consumerWorker) sendSettleOp(ctx context.Context, msg *osmiav1.Deliver
 	}
 	tx, isTx := op.Transaction()
 	switch {
-	case o != history.OK || isTx && tx.Rollback:
+	case o != history.OK || isTx && tx.Mode.IsRollback():
 	case action == history.SettleAck:
 		cw.acked[ackKey(msg.GetReceipt())]++
 	case action == history.SettleTerm:
@@ -1020,7 +1020,7 @@ func (cw *consumerWorker) settleOp(msg *osmiav1.DeliveredMessage, action, method
 	if method == history.MethodTransaction {
 		op := workload.InteractiveTxOp(tn, steps...)
 		tx, _ := op.Transaction()
-		tx.Settlements, tx.Rollback = settlements, rollback
+		tx.Mode = workload.TxReadWrite(rollback)
 		op.Body = tx
 		return op
 	}

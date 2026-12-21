@@ -248,19 +248,18 @@ func (p *Planner) CLOpenView(rng *rand.Rand, lo int64) TxOp {
 	return TxOp{
 		Wait: CLStepWait,
 		Body: TransactionBody{
+			Mode:  TxCommit(),
 			Steps: []history.Step{{SQL: "SELECT n, w FROM " + CLGlob + " WHERE id = $p1", Params: []history.Value{history.Int64Value(lo)}}},
-			Decide: func([]history.StepResult) ([]history.Step, bool) {
-				return []history.Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, count(*) FILTER (WHERE e.s = 'a') AS a FROM " + CLGlob + " AS e"}}, true
-			},
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
+			Continuation: opt.Some(TxContinuation{
+				Decide: func([]history.StepResult) ([]history.Step, bool) {
+					return []history.Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, count(*) FILTER (WHERE e.s = 'a') AS a FROM " + CLGlob + " AS e"}}, true
+				},
+				Between: opt.Some(NewBetweenPlain(mark, after, settle)),
+			}),
 			Idempotency: opt.None[TxIdempotency](),
 			Commit:      opt.None[TxCommitSteps](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
-			Settlements: nil,
-			Between:     opt.Some(NewBetweenPlain(mark, after, settle)),
 		},
 	}
 }

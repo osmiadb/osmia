@@ -709,7 +709,7 @@ func (d *scheduleDrive) step(ctx context.Context) error {
 		base := d.triggerOp(name, time.Time{})
 		op := workload.InteractiveTxOp(base.Tenant, base.Steps()...)
 		tx, _ := op.Transaction()
-		tx.Rollback = d.rng.IntN(3) == 0
+		tx.Mode = workload.TxReadWrite(d.rng.IntN(3) == 0)
 		op.Body = tx
 		return d.sendAll(ctx, op)
 	case k < 60:

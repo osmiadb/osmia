@@ -335,19 +335,27 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			if b.CommitSteps > 0 {
 				commit = opt.Some(workload.TxCommitSteps{Count: b.CommitSteps, Only: false})
 			}
-			run, err := c.transact(ctx, txCall{
+			mode := workload.TxCommit()
+			if b.ReadOnly {
+				mode = workload.TxReadOnly()
+			} else if pr, ok := b.Probe.Get(); ok {
+				mode = pr.Match(history.TransactionProbeCases[workload.TransactionMode]{
+					KeyReuse:    func() workload.TransactionMode { return workload.TxKeyReuseProbe() },
+					StepRefusal: func() workload.TransactionMode { return workload.TxStepRefusal() },
+				})
+			}
+			run, err := c.transact(ctx, txRunSpec{
 				tenant:            tenant,
 				fenceToken:        fenceToken,
 				minCatalogVersion: minCat,
-				steps:             b.Steps,
-				decide:            nil,
-				rollback:          false,
-				readOnly:          b.ReadOnly,
-				stepRefusal:       b.Probe == opt.Some(history.StepRefusalTransactionProbe()),
-				idempotency:       idemp,
-				commit:            commit,
-				cut:               opt.None[workload.TxStreamCut](),
-				walk:              opt.None[txWalk](),
+				body: txDirectRun{
+					mode:        mode,
+					steps:       b.Steps,
+					decide:      nil,
+					idempotency: idemp,
+					commit:      commit,
+					cut:         opt.None[workload.TxStreamCut](),
+				},
 			}, nil, nil)
 			if err != nil {
 				return sendResult{err: err}
@@ -797,7 +805,7 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 		ver string
 		err error
 	}
-	runTx := func(call txCall, btw opt.Val[workload.TxBetween]) sendOut {
+	runTx := func(spec txRunSpec, btw opt.Val[workload.TxBetween]) sendOut {
 		var ver string
 		between := func() error { return nil }
 		if b, ok := btw.Get(); ok {
@@ -819,7 +827,7 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 				return nil
 			}
 		}
-		end, terr := c.sendTransaction(ctx, op, w, call, rec, between)
+		end, terr := c.sendTransaction(ctx, op, w, spec, rec, between)
 		return sendOut{end: end, ver: ver, err: terr}
 	}
 	res := p.Match(workload.TxOpBodyCases[sendOut]{
@@ -838,10 +846,14 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 			return sendOut{err: errors.New("QueryPageWalkBody must be dispatched via trySendPageWalk")}
 		},
 		Transaction: func(b workload.TransactionBody) sendOut {
-			return runTx(txCallOf(p, minCatalogVersion, b), b.Between)
+			btw := opt.None[workload.TxBetween]()
+			if cont, ok := b.Continuation.Get(); ok {
+				btw = cont.Between
+			}
+			return runTx(txDirectRunOf(p, minCatalogVersion, b), btw)
 		},
 		TransactionPageWalk: func(b workload.TransactionPageWalkBody) sendOut {
-			return runTx(txWalkCallOf(p, minCatalogVersion, b), opt.None[workload.TxBetween]())
+			return runTx(txPageWalkRunOf(p, minCatalogVersion, b), opt.None[workload.TxBetween]())
 		},
 	})
 	if res.err != nil {
@@ -901,57 +913,21 @@ func (c *serverClient) sendRequest(ctx context.Context, req *history.Request, li
 // ended with the response res or the error sendErr. cut says that the client
 // cut its connection while the request ran.
 func requestEnd(res *history.Response, sendErr error, cut bool, req *history.Request, tenantPaged bool) (history.EndRequestEvent, error) {
-	pf := probeFlagsOf(req)
-	probe, refusal, stepRefusal, pageProbe, sizeLimit := pf.probe, pf.refusal, pf.stepRefusal, pf.pageProbe, pf.sizeLimit
 	var info errorInfo
 	if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
 		var ierr error
 		if info, ierr = errorInfoOf(ce); ierr != nil {
 			return history.EndRequestEvent{}, ierr
 		}
-		if sizeLimit != "" && info.reason == reasons.SizeLimitExceeded.Reason() && info.limit == sizeLimit {
-			end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
-			applyErrorInfo(&end, info)
-			return end, nil
-		}
-		if stepRefusal && isStepRefusalReason(info.reason) {
-			end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
-			applyErrorInfo(&end, info)
-			return end, nil
-		}
-		if refusal && info.reason == reasons.InvalidRequest.Reason() {
-			end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
-			applyErrorInfo(&end, info)
-			return end, nil
-		}
-		if tenantPaged && info.reason == reasons.InvalidRequest.Reason() {
-			// A tenant-scoped paginated request rejected with INVALID_REQUEST is
-			// recorded as Fail so the checker can report TN-1 rather than aborting
-			// the worker when a defect drops the tenant ID from the statement.
+		if probeAdmitsRemoteFailure(req, info) || (tenantPaged && info.reason == reasons.InvalidRequest.Reason()) {
 			end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(info.reason), Cut: cut, Error: optString(sendErr.Error())}
 			applyErrorInfo(&end, info)
 			return end, nil
 		}
 	}
 	o, code, reason, err := outcomeOf(sendErr)
-	if probe {
-		if ce, ok := errors.AsType[*connect.Error](sendErr); ok {
-			pinfo, ierr := errorInfoOf(ce)
-			if ierr != nil {
-				return history.EndRequestEvent{}, ierr
-			}
-			if pinfo.reason == reasons.InvalidRequest.Reason() {
-				end := history.EndRequestEvent{Outcome: history.Fail, Code: optString(ce.Code().String()), Reason: optString(pinfo.reason), Cut: cut, Error: optString(sendErr.Error())}
-				applyErrorInfo(&end, pinfo)
-				return end, nil
-			}
-		}
-		if o == history.OK {
-			return history.EndRequestEvent{}, fmt.Errorf("a boundary probe succeeded instead of failing with INVALID_REQUEST")
-		}
-	}
-	if pageProbe && o == history.OK {
-		return history.EndRequestEvent{}, fmt.Errorf("a page token probe succeeded instead of failing with INVALID_VALUE")
+	if end, handled, perr := probeEndAfterOutcome(req, sendErr, o, cut); handled || perr != nil {
+		return end, perr
 	}
 	if err != nil {
 		return history.EndRequestEvent{}, err

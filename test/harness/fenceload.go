@@ -727,7 +727,8 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 	}
 	if id, ok := ids[f]; ok {
 		tx1, _ := pl.race1.Transaction()
-		btw, _ := tx1.Between.Get()
+		cont, _ := tx1.Continuation.Get()
+		btw, _ := cont.Between.Get()
 		btw.Ops()[0].Steps()[0].Params = []history.Value{history.UUIDValue(id)}
 	}
 	for _, op := range []workload.TxOp{pl.race1, pl.race2} {

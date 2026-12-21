@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Enabled reports whether this build has the ports. It is true in the
@@ -53,14 +55,14 @@ func checkName(p PortKind, what, name string) error {
 // unknownNameResponse returns a structured error response for a name that port
 // p does not accept, with reason unknownNameReason and metadata naming the
 // port, the requested name, and (for fault ports) the fault kind.
-func unknownNameResponse(p PortKind, what, port string, kind FaultKind, name string) (response, bool) {
+func unknownNameResponse(p PortKind, what, port string, kind opt.Val[FaultKind], name string) (response, bool) {
 	err := checkName(p, what, name)
 	if err == nil {
 		return response{}, false
 	}
 	md := map[string]string{"port": port, "name": name}
-	if kind != "" {
-		md["kind"] = string(kind)
+	if k, ok := kind.Get(); ok {
+		md["kind"] = string(k)
 	}
 	return response{Error: err.Error(), Reason: unknownNameReason, Metadata: md}, true
 }
@@ -555,7 +557,7 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the fault request has no name"}
 		}
-		if resp, bad := unknownNameResponse(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", "fault", req.Kind, req.Name); bad {
+		if resp, bad := unknownNameResponse(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", "fault", opt.Some(req.Kind), req.Name); bad {
 			return resp
 		}
 		if req.Kind == Clock && req.Name == OsClock {
@@ -570,7 +572,7 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the defect request has no name"}
 		}
-		if resp, bad := unknownNameResponse(PortDefect, "the defect", "defect", "", req.Name); bad {
+		if resp, bad := unknownNameResponse(PortDefect, "the defect", "defect", opt.None[FaultKind](), req.Name); bad {
 			return resp
 		}
 		mu.Lock()
@@ -584,7 +586,7 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the stalled request has no name"}
 		}
-		if resp, bad := unknownNameResponse(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", "fault", req.Kind, req.Name); bad {
+		if resp, bad := unknownNameResponse(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", "fault", opt.Some(req.Kind), req.Name); bad {
 			return resp
 		}
 		if req.Kind == Clock && req.Name == OsClock {
@@ -608,7 +610,7 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the pass request has no name"}
 		}
-		if resp, bad := unknownNameResponse(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", "fault", req.Kind, req.Name); bad {
+		if resp, bad := unknownNameResponse(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", "fault", opt.Some(req.Kind), req.Name); bad {
 			return resp
 		}
 		p := faultPoint{req.Kind, req.Name}
@@ -626,7 +628,7 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the scene request has no name"}
 		}
-		if resp, bad := unknownNameResponse(PortScene, "the scene", "scene", "", req.Name); bad {
+		if resp, bad := unknownNameResponse(PortScene, "the scene", "scene", opt.None[FaultKind](), req.Name); bad {
 			return resp
 		}
 		mu.Lock()
@@ -642,7 +644,7 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the clock request has no name"}
 		}
-		if resp, bad := unknownNameResponse(PortClockFault, "the clock fault", "fault", Clock, req.Name); bad {
+		if resp, bad := unknownNameResponse(PortClockFault, "the clock fault", "fault", opt.Some(Clock), req.Name); bad {
 			return resp
 		}
 		if req.Name != OsClock {

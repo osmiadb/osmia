@@ -124,56 +124,19 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 		var ops []TxOp
 		for _, op := range l.Workers[w].Ops {
 			if op.Planned {
-				replayed, isStraddle := op.Match(TxOpBodyCases[struct {
-					ops []TxOp
-					ok  bool
-				}]{
-					ExecuteTx: func(ExecuteTxBody) struct {
-						ops []TxOp
-						ok  bool
-					} {
-						return struct {
-							ops []TxOp
-							ok  bool
-						}{}
-					},
-					ExecuteTxPageWalk: func(ExecuteTxPageWalkBody) struct {
-						ops []TxOp
-						ok  bool
-					} {
-						return struct {
-							ops []TxOp
-							ok  bool
-						}{}
-					},
-					Query: func(QueryBody) struct {
-						ops []TxOp
-						ok  bool
-					} {
-						return struct {
-							ops []TxOp
-							ok  bool
-						}{}
-					},
-					QueryPageWalk: func(QueryPageWalkBody) struct {
-						ops []TxOp
-						ok  bool
-					} {
-						return struct {
-							ops []TxOp
-							ok  bool
-						}{}
-					},
-					Transaction: func(b TransactionBody) struct {
-						ops []TxOp
-						ok  bool
-					} {
-						bt, hasBetween := b.Between.Get()
-						if !hasBetween || b.Idempotency.IsSome() {
-							return struct {
-								ops []TxOp
-								ok  bool
-							}{}
+				replayed := op.Match(TxOpBodyCases[[]TxOp]{
+					ExecuteTx:         func(ExecuteTxBody) []TxOp { return nil },
+					ExecuteTxPageWalk: func(ExecuteTxPageWalkBody) []TxOp { return nil },
+					Query:             func(QueryBody) []TxOp { return nil },
+					QueryPageWalk:     func(QueryPageWalkBody) []TxOp { return nil },
+					Transaction: func(b TransactionBody) []TxOp {
+						cont, hasCont := b.Continuation.Get()
+						if !hasCont || b.Idempotency.IsSome() {
+							return nil
+						}
+						bt, hasBetween := cont.Between.Get()
+						if !hasBetween {
+							return nil
 						}
 						isCommitting := bt.Match(TxBetweenCases[bool]{
 							FenceRace: func(BetweenFenceRace) bool { return false },
@@ -182,10 +145,7 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 							Plain:     func(BetweenPlain) bool { return false },
 						})
 						if !isCommitting {
-							return struct {
-								ops []TxOp
-								ok  bool
-							}{}
+							return nil
 						}
 						b.Idempotency = opt.Some(TxIdempotency{
 							Key:         fmt.Sprintf("key-straddle-%d-%d", w, len(ops)),
@@ -196,28 +156,15 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 						first.Body = b
 						replay := op
 						rb := b
-						rb.Between = opt.None[TxBetween]()
+						cont.Between = opt.None[TxBetween]()
+						rb.Continuation = opt.Some(cont)
 						rb.Cut = opt.None[TxStreamCut]()
 						replay.Body = rb
-						return struct {
-							ops []TxOp
-							ok  bool
-						}{ops: []TxOp{first, replay}, ok: true}
+						return []TxOp{first, replay}
 					},
-					TransactionPageWalk: func(TransactionPageWalkBody) struct {
-						ops []TxOp
-						ok  bool
-					} {
-						return struct {
-							ops []TxOp
-							ok  bool
-						}{}
-					},
-				}).ops, false
+					TransactionPageWalk: func(TransactionPageWalkBody) []TxOp { return nil },
+				})
 				if len(replayed) > 0 {
-					isStraddle = true
-				}
-				if isStraddle {
 					ops = append(ops, replayed...)
 					continue
 				}
@@ -225,29 +172,50 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 				continue
 			}
 			m, marked := OpMarker(op)
-			if !marked || rng.IntN(keyedOneIn) != 0 {
+			if !marked {
 				ops = append(ops, op)
 				continue
 			}
-			type keyOut struct {
-				seq []TxOp
+			type elig struct {
+				ok    bool
+				isDDL bool
 			}
-			emitTwin := false
-			var twinOp TxOp
-			res := op.Match(TxOpBodyCases[keyOut]{
-				ExecuteTx: func(b ExecuteTxBody) keyOut {
+			// A request whose client sets values at its send would send
+			// other content with its key again.
+			el := op.Match(TxOpBodyCases[elig]{
+				ExecuteTx: func(b ExecuteTxBody) elig {
 					bid, hasKey := b.Idempotency.Get()
 					_, isDDL := ParseDDLMarker(bid.Key)
 					if isDDL && op.Tenant != "" {
 						isDDL = false
 					}
-					// A request whose client sets values at its send would send
-					// other content with its key again.
 					if b.Sched.IsSome() || (hasKey && bid.Key != "" && !isDDL) {
-						return keyOut{seq: []TxOp{op}}
+						return elig{}
 					}
+					return elig{ok: true, isDDL: isDDL}
+				},
+				ExecuteTxPageWalk: func(ExecuteTxPageWalkBody) elig { return elig{} },
+				Query:             func(QueryBody) elig { return elig{} },
+				QueryPageWalk:     func(QueryPageWalkBody) elig { return elig{} },
+				Transaction: func(b TransactionBody) elig {
+					if b.Continuation.IsSome() || b.Sched.IsSome() || b.Idempotency.IsSome() {
+						return elig{}
+					}
+					return elig{ok: true}
+				},
+				TransactionPageWalk: func(TransactionPageWalkBody) elig { return elig{} },
+			})
+			if !el.ok || rng.IntN(keyedOneIn) != 0 {
+				ops = append(ops, op)
+				continue
+			}
+			emitTwin := false
+			var twinOp TxOp
+			seq := op.Match(TxOpBodyCases[[]TxOp]{
+				ExecuteTx: func(b ExecuteTxBody) []TxOp {
+					bid, _ := b.Idempotency.Get()
 					key := bid.Key
-					if !isDDL {
+					if !el.isDDL {
 						key = keyFor(rng, m, op.Tenant, tenants)
 					}
 					tenants[key] = append(tenants[key], op.Tenant)
@@ -261,7 +229,7 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 						first := op
 						first.Body = b
 						probe := p.ttlProbeFor(first)
-						if !isDDL && rng.IntN(2) == 0 {
+						if !el.isDDL && rng.IntN(2) == 0 {
 							var steps2 []history.Step
 							if op.Tenant != "" {
 								steps2 = p.MarkedIn(op.Tenant, nil)
@@ -273,28 +241,25 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 								b2.Idempotency = opt.Some(BatchIdempotency{Key: key, TTLSeconds: LongTTLSeconds})
 								op2.Body = b2
 							}
-							return keyOut{seq: []TxOp{first, probe, op2, op2}}
+							return []TxOp{first, probe, op2, op2}
 						}
-						return keyOut{seq: []TxOp{first, probe, first}}
+						return []TxOp{first, probe, first}
 					}
 					b.Idempotency = opt.Some(BatchIdempotency{Key: key, TTLSeconds: ttl})
 					first := op
 					first.Body = b
 					switch rng.IntN(duplicateOneIn + twinOneIn) {
 					case 0:
-						return keyOut{seq: []TxOp{first, first}}
+						return []TxOp{first, first}
 					case 1:
 						emitTwin, twinOp = true, first
 					}
-					return keyOut{seq: []TxOp{first}}
+					return []TxOp{first}
 				},
-				ExecuteTxPageWalk: func(ExecuteTxPageWalkBody) keyOut { return keyOut{seq: []TxOp{op}} },
-				Query:             func(QueryBody) keyOut { return keyOut{seq: []TxOp{op}} },
-				QueryPageWalk:     func(QueryPageWalkBody) keyOut { return keyOut{seq: []TxOp{op}} },
-				Transaction: func(b TransactionBody) keyOut {
-					if b.Decide != nil || b.Sched.IsSome() || b.Idempotency.IsSome() {
-						return keyOut{seq: []TxOp{op}}
-					}
+				ExecuteTxPageWalk: func(ExecuteTxPageWalkBody) []TxOp { return []TxOp{op} },
+				Query:             func(QueryBody) []TxOp { return []TxOp{op} },
+				QueryPageWalk:     func(QueryPageWalkBody) []TxOp { return []TxOp{op} },
+				Transaction: func(b TransactionBody) []TxOp {
 					key := keyFor(rng, m, op.Tenant, tenants)
 					var fp string
 					if rng.IntN(2) == 0 {
@@ -305,7 +270,7 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 					if rng.IntN(2) == 0 {
 						ttl = LongTTLSeconds
 					}
-					if late && !b.Rollback {
+					if late && !b.Mode.IsRollback() {
 						late = false
 						b.Idempotency = opt.Some(TxIdempotency{Key: key, TTLSeconds: ShortTTLSeconds, Fingerprint: fp})
 						first := op
@@ -323,24 +288,24 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 								b2.Idempotency = opt.Some(TxIdempotency{Key: key, TTLSeconds: LongTTLSeconds, Fingerprint: ""})
 								op2.Body = b2
 							}
-							return keyOut{seq: []TxOp{first, probe, op2, op2}}
+							return []TxOp{first, probe, op2, op2}
 						}
-						return keyOut{seq: []TxOp{first, probe, first}}
+						return []TxOp{first, probe, first}
 					}
 					b.Idempotency = opt.Some(TxIdempotency{Key: key, TTLSeconds: ttl, Fingerprint: fp})
 					first := op
 					first.Body = b
 					switch rng.IntN(duplicateOneIn + twinOneIn) {
 					case 0:
-						return keyOut{seq: []TxOp{first, first}}
+						return []TxOp{first, first}
 					case 1:
 						emitTwin, twinOp = true, first
 					}
-					return keyOut{seq: []TxOp{first}}
+					return []TxOp{first}
 				},
-				TransactionPageWalk: func(TransactionPageWalkBody) keyOut { return keyOut{seq: []TxOp{op}} },
+				TransactionPageWalk: func(TransactionPageWalkBody) []TxOp { return []TxOp{op} },
 			})
-			ops = append(ops, res.seq...)
+			ops = append(ops, seq...)
 			if emitTwin && len(nonPlannedWorkers) > 0 {
 				target := nonPlannedWorkers[(w+1)%len(nonPlannedWorkers)]
 				twins = append(twins, twin{w: target, at: len(ops) - 1, op: twinOp})
@@ -364,12 +329,12 @@ func (p *Planner) addReuseProbes(rng *rand.Rand, l *TxLoad, workers []int) {
 	reused := reasons.IdempotencyKeyReused.Reason()
 	var pairs [][]TxOp
 
-	batchWithKey := func(tenant, key string, ttl int64, steps []history.Step, failsWith string) TxOp {
+	batchWithKey := func(tenant, key string, ttl int64, mode ExecuteTxMode, steps []history.Step, failsWith string) TxOp {
 		return TxOp{
 			Tenant:    tenant,
 			FailsWith: failsWith,
 			Body: ExecuteTxBody{
-				Mode:        BatchReadWrite(),
+				Mode:        mode,
 				Steps:       steps,
 				Emits:       nil,
 				Settlements: nil,
@@ -380,22 +345,18 @@ func (p *Planner) addReuseProbes(rng *rand.Rand, l *TxLoad, workers []int) {
 			},
 		}
 	}
-	txWithKey := func(tenant, key string, ttl int64, fp string, steps []history.Step, failsWith string) TxOp {
+	txWithKey := func(tenant, key string, ttl int64, fp string, mode TransactionMode, steps []history.Step, failsWith string) TxOp {
 		return TxOp{
 			Tenant:    tenant,
 			FailsWith: failsWith,
 			Body: TransactionBody{
-				Steps:       steps,
-				Decide:      nil,
-				Rollback:    false,
-				ReadOnly:    false,
-				StepRefusal: false,
-				Idempotency: opt.Some(TxIdempotency{Key: key, TTLSeconds: ttl, Fingerprint: fp}),
-				Commit:      opt.None[TxCommitSteps](),
-				Cut:         opt.None[TxStreamCut](),
-				Sched:       opt.None[SchedFill](),
-				Settlements: nil,
-				Between:     opt.None[TxBetween](),
+				Mode:         mode,
+				Steps:        steps,
+				Continuation: opt.None[TxContinuation](),
+				Idempotency:  opt.Some(TxIdempotency{Key: key, TTLSeconds: ttl, Fingerprint: fp}),
+				Commit:       opt.None[TxCommitSteps](),
+				Cut:          opt.None[TxStreamCut](),
+				Sched:        opt.None[SchedFill](),
 			},
 		}
 	}
@@ -414,16 +375,16 @@ func (p *Planner) addReuseProbes(rng *rand.Rand, l *TxLoad, workers []int) {
 	}
 	sqlKey := fmt.Sprintf("key-reuse-sql-%d", p.Markers)
 	pairs = append(pairs, []TxOp{
-		batchWithKey(sqlTenant, sqlKey, LongTTLSeconds, sqlBaseSteps, ""),
-		batchWithKey(sqlTenant, sqlKey, LongTTLSeconds, sqlReuseSteps, reused),
+		batchWithKey(sqlTenant, sqlKey, LongTTLSeconds, BatchReadWrite(), sqlBaseSteps, ""),
+		batchWithKey(sqlTenant, sqlKey, LongTTLSeconds, BatchKeyReuse(), sqlReuseSteps, reused),
 	})
 
 	// 2. Different TTLSeconds on ExecuteTx (shard_0 marker-only batch).
 	ttlSteps := p.Marked(nil)
 	ttlKey := fmt.Sprintf("key-reuse-ttl-%d", p.Markers)
 	pairs = append(pairs, []TxOp{
-		batchWithKey("", ttlKey, LongTTLSeconds, ttlSteps, ""),
-		batchWithKey("", ttlKey, LongTTLSeconds+60, ttlSteps, reused),
+		batchWithKey("", ttlKey, LongTTLSeconds, BatchReadWrite(), ttlSteps, ""),
+		batchWithKey("", ttlKey, LongTTLSeconds+60, BatchKeyReuse(), ttlSteps, reused),
 	})
 
 	// 3. ExecuteTx against an interactive-recorded (MethodTransaction) key.
@@ -441,15 +402,15 @@ func (p *Planner) addReuseProbes(rng *rand.Rand, l *TxLoad, workers []int) {
 	}
 	txKey := fmt.Sprintf("key-reuse-tx-%d", p.Markers)
 	pairs = append(pairs, []TxOp{
-		txWithKey(txTenant, txKey, LongTTLSeconds, "", txBaseSteps, ""),
-		batchWithKey(txTenant, txKey, LongTTLSeconds, txReuseSteps, reused),
+		txWithKey(txTenant, txKey, LongTTLSeconds, "", TxCommit(), txBaseSteps, ""),
+		batchWithKey(txTenant, txKey, LongTTLSeconds, BatchKeyReuse(), txReuseSteps, reused),
 	})
 
 	// 4. Meta-shard DDL key reuse (different TTL or different conditional DDL SQL).
 	ddlBase := p.DDLOp([]history.Step{{SQL: "CREATE TABLE IF NOT EXISTS " + MarkerTable + " (id INT64, PRIMARY KEY (id))"}})
 	ddlBody, _ := ddlBase.ExecuteTx()
 	ddlID, _ := ddlBody.Idempotency.Get()
-	ddlBase = batchWithKey("", ddlID.Key, LongTTLSeconds, ddlBody.Steps, "")
+	ddlBase = batchWithKey("", ddlID.Key, LongTTLSeconds, BatchReadWrite(), ddlBody.Steps, "")
 	ddlReuseTTL := int64(LongTTLSeconds)
 	ddlReuseSteps := ddlBody.Steps
 	if rng.IntN(2) == 0 {
@@ -457,7 +418,7 @@ func (p *Planner) addReuseProbes(rng *rand.Rand, l *TxLoad, workers []int) {
 	} else {
 		ddlReuseSteps = []history.Step{{SQL: "CREATE TABLE IF NOT EXISTS t0 (k INT64, PRIMARY KEY (k))"}}
 	}
-	pairs = append(pairs, []TxOp{ddlBase, batchWithKey("", ddlID.Key, ddlReuseTTL, ddlReuseSteps, reused)})
+	pairs = append(pairs, []TxOp{ddlBase, batchWithKey("", ddlID.Key, ddlReuseTTL, BatchKeyReuse(), ddlReuseSteps, reused)})
 
 	// 5. A Transaction with another idempotency_fingerprint than the
 	// Transaction that recorded the key.
@@ -466,8 +427,8 @@ func (p *Planner) addReuseProbes(rng *rand.Rand, l *TxLoad, workers []int) {
 		fpTenant = p.Tenants[rng.IntN(len(p.Tenants))]
 	}
 	fpKey := fmt.Sprintf("key-reuse-fp-%d", p.Markers)
-	fpBase := txWithKey(fpTenant, fpKey, LongTTLSeconds, FingerprintFor(fpKey, 0), p.MarkedIn(fpTenant, nil), "")
-	fpReuse := txWithKey(fpTenant, fpKey, LongTTLSeconds, FingerprintFor(fpKey, 1), p.MarkedIn(fpTenant, nil), reused)
+	fpBase := txWithKey(fpTenant, fpKey, LongTTLSeconds, FingerprintFor(fpKey, 0), TxCommit(), p.MarkedIn(fpTenant, nil), "")
+	fpReuse := txWithKey(fpTenant, fpKey, LongTTLSeconds, FingerprintFor(fpKey, 1), TxKeyReuseProbe(), p.MarkedIn(fpTenant, nil), reused)
 	pairs = append(pairs, []TxOp{fpBase, fpReuse})
 
 	for idx, pair := range pairs {

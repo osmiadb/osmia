@@ -2,11 +2,12 @@ package check
 
 import (
 	"fmt"
+	"slices"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
-	"slices"
 )
 
 // The checks of the analytic queries compare the rows of GROUP BY ... FILL,

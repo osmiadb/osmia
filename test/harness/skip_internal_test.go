@@ -43,6 +43,7 @@ func safeStepParamsErrors(op workload.TxOp) []string {
 				BoundaryProbe: func() []string { return nil },
 				RefusalProbe:  func() []string { return nil },
 				StepRefusal:   func() []string { return nil },
+				KeyReuse:      func() []string { return nil },
 			})
 		},
 		ExecuteTxPageWalk: func(workload.ExecuteTxPageWalkBody) []string { return nil },
@@ -50,7 +51,7 @@ func safeStepParamsErrors(op workload.TxOp) []string {
 		QueryPageWalk:     func(workload.QueryPageWalkBody) []string { return nil },
 		Transaction: func(b workload.TransactionBody) []string {
 			var errs []string
-			if b.Rollback {
+			if b.Mode.IsRollback() {
 				errs = append(errs, "rollback Transaction contains step_params")
 			}
 			cs, hasCommit := b.Commit.Get()
@@ -169,8 +170,8 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 						commitSplitTail++
 					}
 					modes[workload.SkipMixCommitSteps]++
-				case (isTx && tx.Rollback) || steps[0].Assert.IsSome():
-					if isTx && tx.Rollback && workload.HasStepParams(steps) {
+				case (isTx && tx.Mode.IsRollback()) || steps[0].Assert.IsSome():
+					if isTx && tx.Mode.IsRollback() && workload.HasStepParams(steps) {
 						t.Errorf("seed %d: SkipMixAborted rollback unexpectedly has step_params", seed)
 					}
 					modes[workload.SkipMixAborted]++
@@ -286,6 +287,7 @@ func isDryRunOp(op workload.TxOp) bool {
 		BoundaryProbe: func() bool { return false },
 		RefusalProbe:  func() bool { return false },
 		StepRefusal:   func() bool { return false },
+		KeyReuse:      func() bool { return false },
 	})
 }
 

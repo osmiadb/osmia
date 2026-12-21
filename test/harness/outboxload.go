@@ -493,7 +493,7 @@ func (d *outboxDrive) basic(ctx context.Context) error {
 	rbBase := d.batch(obA, d.emitTo(workload.OrgStream, []string{obOrgID}, ""))
 	rolledBack := workload.InteractiveTxOp(obA, rbBase.Steps()...)
 	rbBody, _ := rolledBack.Transaction()
-	rbBody.Rollback = true
+	rbBody.Mode = workload.TxRollback()
 	rolledBack.Body = rbBody
 	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + workload.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k RETURNING _event_id, g", Params: []history.Value{d.payload(0)}}
 	ops := []workload.TxOp{

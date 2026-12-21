@@ -419,7 +419,7 @@ func NewTxLoadWithPlanner(seed uint64) (TxLoad, *Planner) {
 						PageSize: 1,
 						PageDir:  history.PageForward,
 					},
-					ChainID:  p.PageChains,
+					ChainID:  opt.Some(p.PageChains),
 					Backward: true,
 					MaxPages: 10,
 					Yield:    true,
@@ -1156,17 +1156,16 @@ func (p *Planner) ForcedOptional(rng *rand.Rand) []TxOp {
 	}})
 	tx := TxOp{
 		Body: TransactionBody{
-			Steps:       firstSteps,
-			Decide:      func([]history.StepResult) ([]history.Step, bool) { return rest, false },
-			Rollback:    false,
-			ReadOnly:    false,
-			StepRefusal: false,
+			Mode:  TxCommit(),
+			Steps: firstSteps,
+			Continuation: opt.Some(TxContinuation{
+				Decide:  func([]history.StepResult) ([]history.Step, bool) { return rest, false },
+				Between: opt.Some(NewBetweenForced(forcedKind, between)),
+			}),
 			Idempotency: opt.None[TxIdempotency](),
 			Commit:      opt.None[TxCommitSteps](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
-			Settlements: nil,
-			Between:     opt.Some(NewBetweenForced(forcedKind, between)),
 		},
 	}
 	return []TxOp{insert, tx}
@@ -1250,17 +1249,13 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 		return []TxOp{{
 			Tenant: tn,
 			Body: TransactionBody{
-				Steps:       steps,
-				Decide:      nil,
-				Rollback:    false,
-				ReadOnly:    false,
-				StepRefusal: false,
-				Idempotency: opt.None[TxIdempotency](),
-				Commit:      opt.Some(commit),
-				Cut:         opt.None[TxStreamCut](),
-				Sched:       opt.None[SchedFill](),
-				Settlements: nil,
-				Between:     opt.None[TxBetween](),
+				Mode:         TxCommit(),
+				Steps:        steps,
+				Continuation: opt.None[TxContinuation](),
+				Idempotency:  opt.None[TxIdempotency](),
+				Commit:       opt.Some(commit),
+				Cut:          opt.None[TxStreamCut](),
+				Sched:        opt.None[SchedFill](),
 			},
 		}}
 	case SkipMixAborted:
@@ -1269,17 +1264,13 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 			return []TxOp{{
 				Tenant: tn,
 				Body: TransactionBody{
-					Steps:       p.MarkedIn(tn, steps),
-					Decide:      nil,
-					Rollback:    true,
-					ReadOnly:    false,
-					StepRefusal: false,
-					Idempotency: opt.None[TxIdempotency](),
-					Commit:      opt.None[TxCommitSteps](),
-					Cut:         opt.None[TxStreamCut](),
-					Sched:       opt.None[SchedFill](),
-					Settlements: nil,
-					Between:     opt.None[TxBetween](),
+					Mode:         TxRollback(),
+					Steps:        p.MarkedIn(tn, steps),
+					Continuation: opt.None[TxContinuation](),
+					Idempotency:  opt.None[TxIdempotency](),
+					Commit:       opt.None[TxCommitSteps](),
+					Cut:          opt.None[TxStreamCut](),
+					Sched:        opt.None[SchedFill](),
 				},
 			}}
 		}

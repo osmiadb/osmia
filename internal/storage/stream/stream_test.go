@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -830,4 +831,50 @@ func TestAFailedCloseForAnotherStoreBreaksTheStore(t *testing.T) {
 	if err := a.Close(); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("Close of the broken Store = %v, want the error that broke it", err)
 	}
+}
+
+func TestAPanicInsideGateRunDoesNotDeadlockFail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		panicOnce := false
+		failMkdir := false
+		fsys := &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnMkdir: func(base vfs.FS, name string) error {
+				if panicOnce {
+					panicOnce = false
+					panic("mkdir panic")
+				}
+				if failMkdir {
+					return syscall.EIO
+				}
+				return base.Mkdir(name)
+			},
+		}
+		var calls int
+		opts := small
+		opts.OnBroken = func(error) { calls++ }
+		s, err := stream.Open(fsys, "streams", nil, opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+
+		panicOnce = true
+		var panicked any
+		func() {
+			defer func() { panicked = recover() }()
+			_ = s.Append(1, 0, events("e0"))
+		}()
+		if panicked != "mkdir panic" {
+			t.Fatalf("panic = %v, want %q", panicked, "mkdir panic")
+		}
+
+		failMkdir = true
+		if err := s.Append(2, 0, events("e0")); !errors.Is(err, diskerr.ErrWriteFailed) || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("Append after panic = %v, want ErrWriteFailed with EIO", err)
+		}
+		if calls != 1 {
+			t.Fatalf("OnBroken called %d times, want 1", calls)
+		}
+	})
 }

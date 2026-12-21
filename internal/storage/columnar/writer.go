@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // DefaultTargetFileBytes is the bytes of a .cpart file after which a writer
@@ -54,17 +55,73 @@ type colBuilder struct {
 	lo, hi []byte
 }
 
+// rowKey tracks the ordering key of the last row accepted by a writer.
+type rowKey struct {
+	encTenant []byte
+	rowID     ids.RowID
+}
+
+// rowGroupBuilder holds per-Row-Group state and reusable scratch buffers.
+// reset clears logical contents while retaining slice capacities across Row
+// Groups.
+type rowGroupBuilder struct {
+	rows int
+	// spanBytes is the bytes of the tenants of spans in the directory.
+	spanBytes int64
+	rowIDs    block
+	pks       block
+	kv        block
+	cols      []colBuilder
+	spans     []colpart.TenantSpan
+	buf       []byte
+	rawBuf    []byte
+}
+
+func newRowGroupBuilder(cols []colpart.Column) rowGroupBuilder {
+	rg := rowGroupBuilder{cols: make([]colBuilder, len(cols))}
+	for i, c := range cols {
+		rg.cols[i] = colBuilder{col: c}
+	}
+	rg.reset()
+	return rg
+}
+
+// reset clears the current Row Group while retaining backing slice capacities
+// for spans, column blocks, and scratch buffers.
+func (rg *rowGroupBuilder) reset() {
+	rg.rows = 0
+	rg.spans = rg.spans[:0]
+	rg.spanBytes = 0
+	rg.buf = rg.buf[:0]
+	rg.rawBuf = rg.rawBuf[:0]
+	resetBlock(&rg.rowIDs, codecRowID, 0)
+	resetBlock(&rg.pks, codecPK, 0)
+	resetBlock(&rg.kv, codecKVBytes, 0)
+	for i := range rg.cols {
+		c := &rg.cols[i]
+		resetBlock(&c.blk, codec(c.col.Kind), c.col.Scale)
+		c.lo, c.hi = nil, nil
+	}
+}
+
+func (rg *rowGroupBuilder) estimatedBytes() int64 {
+	return 8 + rg.spanBytes + int64(sysChunks+len(rg.cols))*chunkRefSize + int64(len(rg.cols))*zoneFixed
+}
+
 // writer writes rows into .cpart files of one table. It starts a new file at
 // a tenant when the file has its target bytes, or at a Row Group when one
 // tenant has the target bytes in the file. The bytes of a file count its
 // directory and its footer, so that a file of many small tenants, whose
 // directory names each tenant, ends near its target too.
 type writer struct {
+	// Writer-lifetime state.
 	s      *Store
 	h      header
 	target int64
+	last   opt.Val[rowKey]
+	out    []PartInfo
 
-	// The file that the writer fills, or nil.
+	// File-lifetime state: the file that the writer fills, or nil.
 	f   vfs.File
 	tmp string
 	sum hash.Hash
@@ -78,20 +135,8 @@ type writer struct {
 	// Group that the writer fills holds rows of other tenants.
 	tenantAt int64
 
-	// The Row Group that the writer fills.
-	rows int
-	// spanBytes is the bytes of the tenants of spans in the directory.
-	spanBytes int64
-	rowIDs    block
-	pks       block
-	kv        block
-	cols      []colBuilder
-	spans     []colpart.TenantSpan
-	last      colpart.Row
-	has       bool
-	out       []PartInfo
-	buf       []byte
-	rawBuf    []byte
+	// Per-Row-Group state and reusable scratch buffers.
+	rg rowGroupBuilder
 }
 
 // newWriter returns a writer of the table tableID with the columns cols, in
@@ -100,7 +145,6 @@ func newWriter(s *Store, tableID ids.ObjectID, cols []colpart.Column) (*writer, 
 	if len(cols) > columnsMax {
 		return nil, fmt.Errorf("%w: %d columns, more than %d", errWriterUse, len(cols), columnsMax)
 	}
-	w := &writer{s: s, h: header{table: tableID, cols: slices.Clone(cols)}, target: s.targetBytes}
 	for i, c := range cols {
 		if c.Kind <= colpart.KindInvalid || c.Kind > colpart.KindString || c.ID >= sysColumnFirst {
 			return nil, fmt.Errorf("%w: the column %d has the kind %d", errWriterUse, c.ID, c.Kind)
@@ -108,24 +152,13 @@ func newWriter(s *Store, tableID ids.ObjectID, cols []colpart.Column) (*writer, 
 		if i > 0 && c.ID <= cols[i-1].ID {
 			return nil, fmt.Errorf("%w: the column %d follows the column %d", errWriterUse, c.ID, cols[i-1].ID)
 		}
-		w.cols = append(w.cols, colBuilder{col: c})
 	}
-	w.resetRowGroup()
-	return w, nil
-}
-
-func (w *writer) resetRowGroup() {
-	w.rows = 0
-	w.spans = w.spans[:0]
-	w.spanBytes = 0
-	resetBlock(&w.rowIDs, codecRowID, 0)
-	resetBlock(&w.pks, codecPK, 0)
-	resetBlock(&w.kv, codecKVBytes, 0)
-	for i := range w.cols {
-		c := &w.cols[i]
-		resetBlock(&c.blk, codec(c.col.Kind), c.col.Scale)
-		c.lo, c.hi = nil, nil
-	}
+	return &writer{
+		s:      s,
+		h:      header{table: tableID, cols: slices.Clone(cols)},
+		target: s.targetBytes,
+		rg:     newRowGroupBuilder(cols),
+	}, nil
 }
 
 func resetBlock(b *block, c codec, scale uint8) {
@@ -141,16 +174,17 @@ func appendStr(b *block, v []byte) {
 // add adds r to the file. Rows come in increasing order of their tenant
 // part and their Row ID.
 func (w *writer) add(r *colpart.Row) error {
-	if len(r.Values) != len(w.cols) {
-		return fmt.Errorf("%w: a row has %d values for %d columns", errWriterUse, len(r.Values), len(w.cols))
+	if len(r.Values) != len(w.rg.cols) {
+		return fmt.Errorf("%w: a row has %d values for %d columns", errWriterUse, len(r.Values), len(w.rg.cols))
 	}
 	if r.RowID == 0 || len(r.PK) > maxKeyBytes || len(r.EncTenant) > maxKeyBytes {
 		return fmt.Errorf("%w: a row has the Row ID %d, a key of %d bytes, and a tenant part of %d bytes", errWriterUse, r.RowID, len(r.PK), len(r.EncTenant))
 	}
-	newTenant := !w.has || !bytes.Equal(w.last.EncTenant, r.EncTenant)
-	if w.has {
-		if c := bytes.Compare(w.last.EncTenant, r.EncTenant); c > 0 || (c == 0 && r.RowID <= w.last.RowID) {
-			return fmt.Errorf("%w: the row with the Row ID %d does not follow the row with the Row ID %d", errWriterUse, r.RowID, w.last.RowID)
+	prev, hasPrev := w.last.Get()
+	newTenant := !hasPrev || !bytes.Equal(prev.encTenant, r.EncTenant)
+	if hasPrev {
+		if c := bytes.Compare(prev.encTenant, r.EncTenant); c > 0 || (c == 0 && r.RowID <= prev.rowID) {
+			return fmt.Errorf("%w: the row with the Row ID %d does not follow the row with the Row ID %d", errWriterUse, r.RowID, prev.rowID)
 		}
 	}
 	if newTenant && w.f != nil && w.size() >= w.target {
@@ -170,17 +204,18 @@ func (w *writer) add(r *colpart.Row) error {
 		// The bytes of a tenant count from the first Row Group that holds
 		// only its rows.
 		w.tenantAt = w.size()
-		if w.rows > 0 {
+		if w.rg.rows > 0 {
 			w.tenantAt = -1
 		}
 	}
-	if err := w.addRow(r, newTenant); err != nil {
+	if err := w.rg.addRow(r, newTenant); err != nil {
 		return err
 	}
-	w.last.EncTenant = append(w.last.EncTenant[:0], r.EncTenant...)
-	w.last.RowID = r.RowID
-	w.has = true
-	if w.rows == colpart.RowGroupRows {
+	w.last = opt.Some(rowKey{
+		encTenant: append(prev.encTenant[:0], r.EncTenant...),
+		rowID:     r.RowID,
+	})
+	if w.rg.rows == colpart.RowGroupRows {
 		if err := w.flush(); err != nil {
 			return err
 		}
@@ -194,22 +229,22 @@ func (w *writer) add(r *colpart.Row) error {
 }
 
 // addRow adds r to the Row Group.
-func (w *writer) addRow(r *colpart.Row, newTenant bool) error {
-	if newTenant || len(w.spans) == 0 {
-		w.spans = append(w.spans, colpart.TenantSpan{EncTenant: bytes.Clone(r.EncTenant), StartRow: uint32(w.rows), MinRowID: r.RowID})
-		w.spanBytes += int64(spanFixed + len(r.EncTenant))
+func (rg *rowGroupBuilder) addRow(r *colpart.Row, newTenant bool) error {
+	if newTenant || len(rg.spans) == 0 {
+		rg.spans = append(rg.spans, colpart.TenantSpan{EncTenant: bytes.Clone(r.EncTenant), StartRow: uint32(rg.rows), MinRowID: r.RowID})
+		rg.spanBytes += int64(spanFixed + len(r.EncTenant))
 	}
-	s := &w.spans[len(w.spans)-1]
+	s := &rg.spans[len(rg.spans)-1]
 	s.RowCount++
 	s.MaxRowID = r.RowID
-	w.rowIDs.rowIDs = append(w.rowIDs.rowIDs, r.RowID)
-	appendStr(&w.pks, r.PK)
-	w.kv.u64 = append(w.kv.u64, uint64(r.KVBytes))
-	for i := range w.cols {
-		c := &w.cols[i]
+	rg.rowIDs.rowIDs = append(rg.rowIDs.rowIDs, r.RowID)
+	appendStr(&rg.pks, r.PK)
+	rg.kv.u64 = append(rg.kv.u64, uint64(r.KVBytes))
+	for i := range rg.cols {
+		c := &rg.cols[i]
 		v := &r.Values[i]
 		b := &c.blk
-		row := w.rows
+		row := rg.rows
 		if v.Null {
 			b.nulls.set(row)
 			b.nullCount++
@@ -255,7 +290,7 @@ func (w *writer) addRow(r *colpart.Row, newTenant bool) error {
 		case colpart.KindInvalid:
 		}
 	}
-	w.rows++
+	rg.rows++
 	return nil
 }
 
@@ -276,7 +311,8 @@ func (w *writer) start() error {
 	}
 	w.f, w.sum, w.off, w.dirBytes, w.rgs, w.tenantAt = f, sha256.New(), 0, 0, nil, 0
 	w.info = PartInfo{}
-	return w.write(appendHeader(w.buf[:0], &w.h))
+	w.rg.buf = appendHeader(w.rg.buf[:0], &w.h)
+	return w.write(w.rg.buf)
 }
 
 // write writes b at the end of the file.
@@ -289,34 +325,44 @@ func (w *writer) write(b []byte) error {
 	return nil
 }
 
-// flush writes the chunks of the Row Group, when it has a row.
-func (w *writer) flush() error {
-	if w.rows == 0 {
-		return nil
-	}
-	rg := rowGroupMeta{rows: w.rows, spans: slices.Clone(w.spans)}
-	buf := w.buf[:0]
-	blocks := make([]*block, 0, sysChunks+len(w.cols))
-	blocks = append(blocks, &w.rowIDs, &w.pks, &w.kv)
-	for i := range w.cols {
-		blocks = append(blocks, &w.cols[i].blk)
+// encode compresses the blocks of rg into rg.buf and returns its metadata and
+// the encoded bytes referencing rg.buf.
+func (rg *rowGroupBuilder) encode(cs *codecs, fileOff int64) (rowGroupMeta, []byte, error) {
+	meta := rowGroupMeta{rows: rg.rows, spans: slices.Clone(rg.spans)}
+	buf := rg.buf[:0]
+	blocks := make([]*block, 0, sysChunks+len(rg.cols))
+	blocks = append(blocks, &rg.rowIDs, &rg.pks, &rg.kv)
+	for i := range rg.cols {
+		blocks = append(blocks, &rg.cols[i].blk)
 	}
 	for _, b := range blocks {
-		b.rows = w.rows
-		raw, err := appendBlock(w.rawBuf[:0], b)
+		b.rows = rg.rows
+		raw, err := appendBlock(rg.rawBuf[:0], b)
 		if err != nil {
-			return err
+			return rowGroupMeta{}, nil, err
 		}
-		w.rawBuf = raw
+		rg.rawBuf = raw
 		start := len(buf)
-		buf = w.s.codecs.compress(buf, raw)
+		buf = cs.compress(buf, raw)
 		buf = binary.LittleEndian.AppendUint32(buf, crc32.Checksum(buf[start:], crcTable))
-		rg.chunks = append(rg.chunks, chunkRef{off: uint64(w.off) + uint64(start), size: uint32(len(buf) - start), raw: uint32(len(raw))})
+		meta.chunks = append(meta.chunks, chunkRef{off: uint64(fileOff) + uint64(start), size: uint32(len(buf) - start), raw: uint32(len(raw))})
 	}
-	for i := range w.cols {
-		rg.zones = append(rg.zones, zoneOf(&w.cols[i]))
+	for i := range rg.cols {
+		meta.zones = append(meta.zones, zoneOf(&rg.cols[i]))
 	}
-	w.buf = buf
+	rg.buf = buf
+	return meta, buf, nil
+}
+
+// flush writes the chunks of the Row Group, when it has a row.
+func (w *writer) flush() error {
+	if w.rg.rows == 0 {
+		return nil
+	}
+	rg, buf, err := w.rg.encode(&w.s.codecs, w.off)
+	if err != nil {
+		return err
+	}
 	if err := w.write(buf); err != nil {
 		return err
 	}
@@ -335,8 +381,8 @@ func (w *writer) flush() error {
 		w.info.MaxRowID = max(w.info.MaxRowID, s.MaxRowID)
 		w.info.MaxTenant = s.EncTenant
 	}
-	w.info.RowCount += uint64(w.rows)
-	w.resetRowGroup()
+	w.info.RowCount += uint64(w.rg.rows)
+	w.rg.reset()
 	return nil
 }
 
@@ -346,8 +392,8 @@ func (w *writer) flush() error {
 // the footer.
 func (w *writer) size() int64 {
 	n := w.off + w.dirBytes + 4 + footerSize
-	if w.rows > 0 {
-		n += 8 + w.spanBytes + int64(sysChunks+len(w.cols))*chunkRefSize + int64(len(w.cols))*zoneFixed
+	if w.rg.rows > 0 {
+		n += w.rg.estimatedBytes()
 	}
 	return n
 }
@@ -359,9 +405,9 @@ func (w *writer) finish() error {
 		return nil
 	}
 	dirOff := w.off
-	b := appendDirectory(w.buf[:0], w.rgs)
+	b := appendDirectory(w.rg.buf[:0], w.rgs)
 	b = appendFooter(b, footer{dirOff: uint64(dirOff), dirLen: uint64(len(b)), rowGroups: uint32(len(w.rgs))})
-	w.buf = b
+	w.rg.buf = b
 	if err := w.write(b); err != nil {
 		return err
 	}

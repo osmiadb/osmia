@@ -36,42 +36,28 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/storage/internal/iogate"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // FS is a vfs.FS that marks its errors, and that the first failure breaks.
 type FS struct {
-	fs       vfs.FS
-	onBroken func(err error)
-
-	mu  sync.Mutex
-	err error // the first error, or nil
-	// changes is the number of the operations that change the disk and run
-	// now. breaking is true while the break waits for them to end.
-	changes  int
-	breaking bool
-	// changed is signaled when changes falls to 0 and when the break ends.
-	// Its lock is mu.
-	changed sync.Cond
+	fs   vfs.FS
+	gate *iogate.Gate
 }
 
 // New returns an FS on fsys. onBroken is the function that the goroutine that
 // breaks the FS calls, once, with the first error. It can be nil.
 func New(fsys vfs.FS, onBroken func(err error)) *FS {
-	d := &FS{fs: fsys, onBroken: onBroken}
-	d.changed.L = &d.mu
-	return d
+	return &FS{fs: fsys, gate: iogate.New(onBroken)}
 }
 
 // Err returns the first error, or nil when the FS is not broken.
 func (d *FS) Err() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.err
+	return d.gate.Err()
 }
 
 // Fail breaks the FS with err, unless it is broken, and returns the first
@@ -86,53 +72,27 @@ func (d *FS) Fail(err error) error {
 	if !errors.Is(err, diskerr.ErrWriteFailed) && !errors.Is(err, diskerr.ErrDataCorrupted) && !errors.Is(err, diskerr.ErrDefect) {
 		err = diskerr.Defect(err)
 	}
-	err = diskerr.Outside(err)
-	d.mu.Lock()
-	for d.breaking {
-		d.changed.Wait()
-	}
-	if d.err != nil {
-		first := d.err
-		d.mu.Unlock()
-		return first
-	}
-	d.breaking = true
-	for d.changes > 0 {
-		d.changed.Wait()
-	}
-	d.err, d.breaking = err, false
-	d.changed.Broadcast()
-	d.mu.Unlock()
-	if d.onBroken != nil {
-		d.onBroken(err)
-	}
-	return err
+	return d.gate.Fail(diskerr.Outside(err))
 }
 
-// begin starts an operation that changes the disk. It returns the first
-// error when the FS is broken, and waits while the FS breaks. When it
-// returns nil, the caller runs the operation and then calls end.
-func (d *FS) begin() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for d.breaking {
-		d.changed.Wait()
+// runWrite runs fn as an operation that changes the disk. If the FS is
+// already broken, runWrite returns the first error without calling fn or
+// what. End runs in callGated before writeFailed so Fail can drain in-flight
+// operations without deadlocking.
+func (d *FS) runWrite(fn func() error, what func() string) error {
+	if err := d.gate.Begin(); err != nil {
+		return err
 	}
-	if d.err != nil {
-		return d.err
+	err := d.callGated(fn)
+	if err != nil {
+		return d.writeFailed(what(), err)
 	}
-	d.changes++
 	return nil
 }
 
-// end ends an operation that begin started.
-func (d *FS) end() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.changes--
-	if d.changes == 0 {
-		d.changed.Broadcast()
-	}
+func (d *FS) callGated(fn func() error) error {
+	defer d.gate.End()
+	return fn()
 }
 
 // writeFailed breaks the FS with the failure of an operation that changes
@@ -157,75 +117,59 @@ func (d *FS) readFailed(what string, err error) error {
 
 // Create makes a new file at name, and returns a Writer of it.
 func (d *FS) Create(name string) (*Writer, error) {
-	if err := d.begin(); err != nil {
-		return nil, err
-	}
-	f, err := d.fs.Create(name)
-	d.end()
+	var f vfs.File
+	err := d.runWrite(func() error {
+		var cerr error
+		f, cerr = d.fs.Create(name)
+		return cerr
+	}, func() string { return "create the file " + name })
 	if err != nil {
-		return nil, d.writeFailed("create the file "+name, err)
+		return nil, err
 	}
 	return &Writer{d: d, f: f, name: name}, nil
 }
 
 // Mkdir makes the directory at name.
 func (d *FS) Mkdir(name string) error {
-	if err := d.begin(); err != nil {
-		return err
-	}
-	err := d.fs.Mkdir(name)
-	d.end()
-	if err != nil {
-		return d.writeFailed("make the directory "+name, err)
-	}
-	return nil
+	return d.runWrite(func() error {
+		return d.fs.Mkdir(name)
+	}, func() string { return "make the directory " + name })
 }
 
 // Rename renames the file at oldname to newname.
 func (d *FS) Rename(oldname, newname string) error {
-	if err := d.begin(); err != nil {
-		return err
-	}
-	err := d.fs.Rename(oldname, newname)
-	d.end()
-	if err != nil {
-		return d.writeFailed("rename the file "+oldname+" to "+newname, err)
-	}
-	return nil
+	return d.runWrite(func() error {
+		return d.fs.Rename(oldname, newname)
+	}, func() string { return "rename the file " + oldname + " to " + newname })
 }
 
 // Remove removes the file or the empty directory at name.
 func (d *FS) Remove(name string) error {
-	if err := d.begin(); err != nil {
-		return err
-	}
-	err := d.fs.Remove(name)
-	d.end()
-	if err != nil {
-		return d.writeFailed("remove "+name, err)
-	}
-	return nil
+	return d.runWrite(func() error {
+		return d.fs.Remove(name)
+	}, func() string { return "remove " + name })
 }
 
 // SyncDir makes the names in the directory at name durable.
 func (d *FS) SyncDir(name string) error {
-	if err := d.begin(); err != nil {
-		return err
-	}
-	dir, err := d.fs.OpenDir(name)
-	if err != nil {
-		d.end()
-		return d.writeFailed("open the directory "+name+" to sync it", err)
-	}
-	err = dir.Sync()
-	if cerr := dir.Close(); err == nil {
-		err = cerr
-	}
-	d.end()
-	if err != nil {
-		return d.writeFailed("sync the directory "+name, err)
-	}
-	return nil
+	openFailed := false
+	return d.runWrite(func() error {
+		dir, err := d.fs.OpenDir(name)
+		if err != nil {
+			openFailed = true
+			return err
+		}
+		serr := dir.Sync()
+		if cerr := dir.Close(); serr == nil {
+			serr = cerr
+		}
+		return serr
+	}, func() string {
+		if openFailed {
+			return "open the directory " + name + " to sync it"
+		}
+		return "sync the directory " + name
+	})
 }
 
 // Open opens the file at name to read it.
@@ -296,32 +240,23 @@ func (w *Writer) Size() int64 { return w.size }
 
 // Write writes all of p at the end of the file.
 func (w *Writer) Write(p []byte) error {
-	if err := w.d.begin(); err != nil {
-		return err
-	}
-	n, err := w.f.Write(p)
-	w.d.end()
-	w.size += int64(n)
-	if err == nil && n < len(p) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
-		return w.d.writeFailed(fmt.Sprintf("write %d bytes at the offset %d of the file %s", len(p), w.size-int64(n), w.name), err)
-	}
-	return nil
+	var n int
+	return w.d.runWrite(func() error {
+		var werr error
+		n, werr = w.f.Write(p)
+		w.size += int64(n)
+		if werr == nil && n < len(p) {
+			return io.ErrShortWrite
+		}
+		return werr
+	}, func() string {
+		return fmt.Sprintf("write %d bytes at the offset %d of the file %s", len(p), w.size-int64(n), w.name)
+	})
 }
 
 // Sync makes the bytes of the file durable.
 func (w *Writer) Sync() error {
-	if err := w.d.begin(); err != nil {
-		return err
-	}
-	err := w.f.Sync()
-	w.d.end()
-	if err != nil {
-		return w.d.writeFailed("sync the file "+w.name, err)
-	}
-	return nil
+	return w.d.runWrite(w.f.Sync, func() string { return "sync the file " + w.name })
 }
 
 // Close closes the file. After the FS broke, Close still closes the file, so

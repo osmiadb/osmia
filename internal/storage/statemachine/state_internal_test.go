@@ -3,11 +3,13 @@ package statemachine
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -284,5 +286,63 @@ func writeRecord(t *testing.T, fsys vfs.FS, path string, off int64, pos uint64, 
 	}()
 	if _, err := f.WriteAt(record, off); err != nil {
 		t.Fatalf("WriteAt: %v", err)
+	}
+}
+
+// TestMachineFailedAndBrokenRemainDistinct verifies that broken (a layer break
+// reported by another goroutine) stops writes while leaving Digest readable,
+// whereas failed (a failed write of an entry) stops Digest with the failed
+// write error and takes precedence in failure().
+func TestMachineFailedAndBrokenRemainDistinct(t *testing.T) {
+	m, err := Open(vfs.NewMem(), "state", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	errFailed := errors.New("write failed")
+	t.Cleanup(func() {
+		if err := m.Close(); !errors.Is(err, errFailed) {
+			t.Errorf("Close = %v, want %v", err, errFailed)
+		}
+	})
+	data, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime:     time.Date(2026, 12, 1, 9, 0, 0, 5, time.UTC),
+		CatalogVersion: 1,
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeEntry: %v", err)
+	}
+	if err := m.Apply(1, data); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	base := stateDigest(t, m)
+
+	errBroken := errors.New("layer broke")
+	m.onBroken(errBroken)
+	if got := m.failure(); !errors.Is(got, errBroken) {
+		t.Fatalf("failure() with broken only = %v, want %v", got, errBroken)
+	}
+	if got := stateDigest(t, m); got != base {
+		t.Fatalf("Digest() with broken only = %s, want %s", got, base)
+	}
+	entryData, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime: time.Date(2026, 12, 1, 9, 0, 1, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("EncodeEntry: %v", err)
+	}
+	if err := m.Apply(2, entryData); !errors.Is(err, errBroken) {
+		t.Fatalf("Apply() with broken only = %v, want %v", err, errBroken)
+	}
+
+	m.fail(errFailed)
+	if got := m.failure(); !errors.Is(got, errFailed) {
+		t.Fatalf("failure() with failed and broken = %v, want %v", got, errFailed)
+	}
+	_, derr := m.Digest()
+	if !errors.Is(derr, errFailed) || !strings.Contains(derr.Error(), "a write of the entry at LSN") {
+		t.Fatalf("Digest() with failed set = %v, want %v mentioning failed write", derr, errFailed)
 	}
 }

@@ -183,7 +183,7 @@ func (s *Store) removeStream(st *stream) error {
 	if err := s.evictStream(st); err != nil {
 		return err
 	}
-	if err := s.gate.run(func() error { return vfs.RemoveAll(s.fs, st.dir) }); err != nil {
+	if err := s.gate.Run(func() error { return vfs.RemoveAll(s.fs, st.dir) }); err != nil {
 		return err
 	}
 	s.rootDirty = true
@@ -196,7 +196,7 @@ func (s *Store) evictRemove(path string) error {
 	if err := s.files.Evict(path); err != nil {
 		return err
 	}
-	return s.gate.run(func() error { return s.fs.Remove(path) })
+	return s.gate.Run(func() error { return s.fs.Remove(path) })
 }
 
 // evictStream evicts the segment files of st from the files of the Store,
@@ -240,7 +240,7 @@ func (s *Store) compact(job compaction) error {
 		s.mu.Unlock()
 	}
 	if err == nil {
-		err = diskerr.WriteFailed(s.gate.run(w.Sync))
+		err = diskerr.WriteFailed(s.gate.Run(w.Sync))
 	}
 	if cerr := w.Close(); err == nil {
 		err = diskerr.WriteFailed(cerr)
@@ -268,7 +268,7 @@ func (s *Store) openCompaction(job compaction, next *segFile) (r filepool.Handle
 	}
 	tmp := next.path + tmpSuffix
 	stepStarts(tmp, "compact")
-	if err = s.gate.run(func() error {
+	if err = s.gate.Run(func() error {
 		var cerr error
 		w, cerr = s.fs.Create(tmp)
 		return cerr
@@ -285,7 +285,7 @@ func (s *Store) copyLive(job compaction, r, w vfs.File, next *segFile) error {
 	buf := appendSegmentHeader(make([]byte, 0, readBufferSize), segmentHeader{end: job.end, compacted: job.compacted})
 	next.size = 0
 	flush := func() error {
-		if err := s.gate.run(func() error {
+		if err := s.gate.Run(func() error {
 			_, werr := w.WriteAt(buf, next.size)
 			return werr
 		}); err != nil {
@@ -332,10 +332,10 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 		return nil
 	}
 	if err == nil {
-		err = diskerr.WriteFailed(s.gate.run(func() error { return s.fs.Rename(next.path+tmpSuffix, next.path) }))
+		err = diskerr.WriteFailed(s.gate.Run(func() error { return s.fs.Rename(next.path+tmpSuffix, next.path) }))
 	}
 	if err == nil {
-		err = diskerr.WriteFailed(s.gate.run(func() error { return syncDir(s.fs, job.dir) }))
+		err = diskerr.WriteFailed(s.gate.Run(func() error { return syncDir(s.fs, job.dir) }))
 	}
 	if err != nil {
 		return s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))

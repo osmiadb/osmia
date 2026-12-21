@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -29,7 +30,21 @@ func commitTx(ctx context.Context, l *Processor, tx *txn.Tx, send send) error {
 // idleLeader returns a leader that runs nothing, with no transaction in
 // progress: enough for begin, end, and Drain.
 func idleLeader() *Processor {
-	return &Processor{metrics: noMetrics{}, slots: slotgate.New(func(slotgate.Kind, int) {})}
+	return &Processor{
+		metrics: noMetrics{},
+		sharedRefs: sharedrefs.NewCoordinator(sharedrefs.Deps{
+			Role:              sharedrefs.SingleShard(),
+			Snapshots:         nil,
+			Catalogs:          nil,
+			Now:               nil,
+			ReadLSN:           nil,
+			ConfirmedSnapshot: nil,
+			SnapshotAt:        nil,
+			CatchUpCatalog:    nil,
+			MinCatalogVersion: nil,
+		}),
+		slots: slotgate.New(func(slotgate.Kind, int) {}),
+	}
 }
 
 // startWith starts a leader on a new env, with the metrics m.

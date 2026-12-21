@@ -10,7 +10,7 @@ func (p *Processor) BeginSlot() (func(), error) {
 }
 
 func (p *Processor) allShardProcessors() []*Processor {
-	if !isMultiShard(p.router) {
+	if !p.sharedRefs.IsMultiShard() {
 		return []*Processor{p}
 	}
 	seen := map[*Processor]bool{p: true}

@@ -52,7 +52,7 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoke
 	switch id, ok := tn.Get(); {
 	case meta:
 		targetShard = shardmap.MetaID
-		if isMultiShard(p.router) {
+		if p.sharedRefs.IsMultiShard() {
 			target = p.router.Meta()
 		}
 	case ok:
@@ -61,7 +61,7 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoke
 			return err
 		}
 		target, targetShard = sh, sh.ID()
-	case isMultiShard(p.router):
+	case p.sharedRefs.IsMultiShard():
 		target = p.router.Global()
 	}
 	req := newRequest(ctx, tn)

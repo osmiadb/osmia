@@ -125,7 +125,7 @@ func TestTenantSnapshotPropagatesBarrierError(t *testing.T) {
 		Role: TenantShard(TenantAccess{
 			ShardID: "shard_1",
 			Barrier: &stubBarrier{err: want},
-			Ref:     nil,
+			Ref:     &stubRef{},
 		}),
 		Snapshots: nil,
 		Catalogs:  nil,
@@ -141,6 +141,62 @@ func TestTenantSnapshotPropagatesBarrierError(t *testing.T) {
 	})
 	if _, err := coord.TenantSnapshot(t.Context(), tenant.Key{}, 0); !errors.Is(err, want) {
 		t.Fatalf("TenantSnapshot = %v, want %v", err, want)
+	}
+}
+
+func TestShardRoleTopologyAndRefAccess(t *testing.T) {
+	ref := &stubRef{}
+	barrier := &stubBarrier{}
+	cases := []struct {
+		name      string
+		role      ShardRole
+		multi     bool
+		hasCross  bool
+		hasTenant bool
+	}{
+		{"single", SingleShard(), false, false, false},
+		{"global", GlobalShard(), true, false, false},
+		{"meta", MetaShard(ref), true, true, false},
+		{"tenant", TenantShard(TenantAccess{ShardID: "shard_1", Barrier: barrier, Ref: ref}), true, true, true},
+	}
+	for _, tc := range cases {
+		coord := NewCoordinator(Deps{
+			Role:              tc.role,
+			Snapshots:         nil,
+			Catalogs:          nil,
+			Now:               nil,
+			ReadLSN:           nil,
+			ConfirmedSnapshot: nil,
+			SnapshotAt:        nil,
+			CatchUpCatalog:    nil,
+			MinCatalogVersion: nil,
+		})
+		if got := coord.IsMultiShard(); got != tc.multi {
+			t.Errorf("%s: IsMultiShard = %t, want %t", tc.name, got, tc.multi)
+		}
+		if ra, ok := coord.CrossRef(); ok != tc.hasCross || (ok && ra.Ref() != ref) {
+			t.Errorf("%s: CrossRef = (%v, %t), want has=%t", tc.name, ra, ok, tc.hasCross)
+		}
+		if ta, ok := coord.TenantAccess(); ok != tc.hasTenant || (ok && (ta.Barrier != barrier || ta.Ref() != ref)) {
+			t.Errorf("%s: TenantAccess = (%v, %t), want has=%t", tc.name, ta, ok, tc.hasTenant)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"meta nil ref", func() { MetaShard(nil) }},
+		{"tenant nil barrier", func() { TenantShard(TenantAccess{ShardID: "shard_1", Barrier: nil, Ref: ref}) }},
+		{"tenant nil ref", func() { TenantShard(TenantAccess{ShardID: "shard_1", Barrier: barrier, Ref: nil}) }},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: expected panic", tc.name)
+				}
+			}()
+			tc.fn()
+		}()
 	}
 }
 

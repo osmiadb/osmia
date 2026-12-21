@@ -171,17 +171,9 @@ func (a mvRouterAdapter) CatchUpCatalog(ctx context.Context, minVersion logentry
 	return a.r.CatchUpCatalog(ctx, minVersion, shardIDs...)
 }
 
-func isMultiShard(r ShardRouter) bool {
-	if r == nil {
-		return false
-	}
-	_, single := r.(singleShardRouter)
-	return !single
-}
-
 func (p *Processor) catchUpCatalog(ctx context.Context, shardIDs ...ids.ShardID) error {
 	minVer, set := minCatalogVersion(ctx)
-	if !set && !isMultiShard(p.router) {
+	if !set && !p.sharedRefs.IsMultiShard() {
 		return nil
 	}
 	if !set && len(shardIDs) == 1 && shardIDs[0] == shardmap.MetaID {

@@ -76,7 +76,7 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 		return ControlResult{}, err
 	}
 	meta := p
-	if isMultiShard(p.router) {
+	if p.sharedRefs.IsMultiShard() {
 		if m := p.router.Meta(); m != nil {
 			if sp, ok := m.Processor(); ok {
 				meta = sp

@@ -40,6 +40,11 @@ func (v *stubView) LSN() logentry.LSN            { return v.lsn }
 func (v *stubView) CatalogVersion() logentry.LSN { return v.catVer }
 func (v *stubView) Close() error                 { return nil }
 
+type stubBarrier struct{}
+
+func (stubBarrier) WaitRefTickets(context.Context, keyspace.Tenant) error { return nil }
+func (stubBarrier) WaitAllRefTickets(context.Context) error               { return nil }
+
 func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
 	cats := catalog.NewVersions()
@@ -54,11 +59,11 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	coord := func(ref sharedrefs.Ref) *sharedrefs.Coordinator {
-		return sharedrefs.NewCoordinator(sharedrefs.Deps{
+	refAccess := func(ref sharedrefs.Ref) sharedrefs.RefAccess {
+		coord := sharedrefs.NewCoordinator(sharedrefs.Deps{
 			Role: sharedrefs.TenantShard(sharedrefs.TenantAccess{
 				ShardID: "shard_1",
-				Barrier: nil,
+				Barrier: stubBarrier{},
 				Ref:     ref,
 			}),
 			Snapshots:         reg,
@@ -70,12 +75,16 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 			CatchUpCatalog:    nil,
 			MinCatalogVersion: nil,
 		})
+		ta, ok := coord.TenantAccess()
+		if !ok {
+			t.Fatal("tenant coordinator has no TenantAccess")
+		}
+		return ta.RefAccess
 	}
 
 	mismatchRef := &stubRef{view: &stubView{lsn: 2, catVer: 6}}
 	mismatch := &lazyShared{
-		sr:    coord(mismatchRef),
-		ref:   mismatchRef,
+		ref:   refAccess(mismatchRef),
 		snaps: reg,
 		ctx:   t.Context(),
 		local: local,
@@ -87,8 +96,7 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 
 	conflictRef := &stubRef{conflict: true, view: &stubView{lsn: 2, catVer: 5}}
 	conflict := &lazyShared{
-		sr:    coord(conflictRef),
-		ref:   conflictRef,
+		ref:   refAccess(conflictRef),
 		snaps: reg,
 		ctx:   t.Context(),
 		local: local,

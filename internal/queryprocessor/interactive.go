@@ -58,7 +58,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 		}
 		target = sh
 		targetShard = sh.ID()
-	} else if isMultiShard(p.router) {
+	} else if p.sharedRefs.IsMultiShard() {
 		target = p.router.Global()
 	}
 	owner := p

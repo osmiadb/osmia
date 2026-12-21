@@ -5,10 +5,15 @@
 // # Invariants
 //
 //   - ShardRole is a closed set of four topology roles (SingleShard, MetaShard,
-//     GlobalShard, TenantShard); only TenantShard carries a ShardID, Barrier,
-//     and Ref, and callers construct it with non-nil Barrier and Ref.
-//   - HoldsShared is true only for SingleShard and GlobalShard; MetaShard and
-//     TenantShard hold no authoritative SHARED table data.
+//     GlobalShard, TenantShard). MetaShard carries a non-nil Ref; TenantShard
+//     carries a ShardID, non-nil Barrier, and non-nil Ref. MetaShard and
+//     TenantShard panic at construction if a required dependency is nil.
+//   - IsMultiShard is false only for SingleShard. HoldsShared is true only for
+//     SingleShard and GlobalShard; MetaShard and TenantShard hold no
+//     authoritative SHARED table data.
+//   - RefAccess is constructed only by Coordinator.CrossRef and
+//     Coordinator.TenantAccess, so its Ref is always non-nil and
+//     OpenRefSnapshot and RefSnapshot perform no nil checks.
 //   - On any error returned by Align or afterShared, the input snapshot handle
 //     s (and any temporary shared snapshot opened during alignment) is closed.
 //   - Align returns (data, shared, nil) with shared != nil only when need(data)
@@ -50,6 +55,38 @@ type Ref interface {
 	Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool)
 }
 
+// RefAccess pairs a non-nil SHARED-table projection with the snapshot
+// registry, catalog cache, and clock needed to open tracked snapshots over it.
+// Construct it via Coordinator.CrossRef or Coordinator.TenantAccess.
+type RefAccess struct {
+	ref      Ref
+	snaps    *snapshots.Registry
+	catalogs *catalog.Versions
+	now      func() time.Time
+}
+
+// Ref returns the underlying non-nil SHARED-table projection.
+func (a RefAccess) Ref() Ref { return a.ref }
+
+// OpenRefSnapshot catches Ref up to the Global Shard and returns a tracked
+// snapshot handle over the projection.
+func (a RefAccess) OpenRefSnapshot(ctx context.Context) (*snapshots.Handle, error) {
+	if _, err := a.ref.ReadIndex(ctx); err != nil {
+		return nil, err
+	}
+	return a.RefSnapshot()
+}
+
+// RefSnapshot returns a tracked snapshot handle over the latest local state of
+// Ref without calling ReadIndex.
+func (a RefAccess) RefSnapshot() (*snapshots.Handle, error) {
+	view, err := a.ref.View()
+	if err != nil {
+		return nil, snapshots.StateStopped()
+	}
+	return snapshots.OpenHandle(view, a.snaps, a.now(), a.catalogs), nil
+}
+
 // TenantAccess holds the topology identity and non-nil SHARED-table
 // dependencies of a Tenant Shard.
 //
@@ -60,10 +97,19 @@ type TenantAccess struct {
 	Ref     Ref
 }
 
+// TenantRef holds the verified topology identity, non-nil ticket barrier, and
+// typed SHARED-table projection access of a Tenant Shard.
+type TenantRef struct {
+	ShardID ids.ShardID
+	Barrier Barrier
+	RefAccess
+}
+
 // ShardRole is the closed union of shard topology roles. Only SingleShard,
 // MetaShard, GlobalShard, and TenantShard construct valid values.
 type ShardRole interface {
 	sealedShardRole()
+	isMultiShard() bool
 	holdsShared() bool
 	commitCatchUpShard() opt.Val[ids.ShardID]
 	tenantAccess() (TenantAccess, bool)
@@ -75,6 +121,7 @@ type singleShardRole struct{}
 var noTenantAccess TenantAccess
 
 func (singleShardRole) sealedShardRole()                         {}
+func (singleShardRole) isMultiShard() bool                       { return false }
 func (singleShardRole) holdsShared() bool                        { return true }
 func (singleShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.None[ids.ShardID]() }
 func (singleShardRole) tenantAccess() (TenantAccess, bool)       { return noTenantAccess, false }
@@ -85,14 +132,16 @@ type metaShardRole struct {
 }
 
 func (metaShardRole) sealedShardRole()                         {}
+func (metaShardRole) isMultiShard() bool                       { return true }
 func (metaShardRole) holdsShared() bool                        { return false }
 func (metaShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.None[ids.ShardID]() }
 func (metaShardRole) tenantAccess() (TenantAccess, bool)       { return noTenantAccess, false }
-func (r metaShardRole) crossRef() (Ref, bool)                  { return r.ref, r.ref != nil }
+func (r metaShardRole) crossRef() (Ref, bool)                  { return r.ref, true }
 
 type globalShardRole struct{}
 
 func (globalShardRole) sealedShardRole()                         {}
+func (globalShardRole) isMultiShard() bool                       { return true }
 func (globalShardRole) holdsShared() bool                        { return true }
 func (globalShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.Some(shardmap.GlobalID) }
 func (globalShardRole) tenantAccess() (TenantAccess, bool)       { return noTenantAccess, false }
@@ -103,17 +152,23 @@ type tenantShardRole struct {
 }
 
 func (tenantShardRole) sealedShardRole()                           {}
+func (tenantShardRole) isMultiShard() bool                         { return true }
 func (tenantShardRole) holdsShared() bool                          { return false }
 func (r tenantShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.Some(r.access.ShardID) }
 func (r tenantShardRole) tenantAccess() (TenantAccess, bool)       { return r.access, true }
-func (r tenantShardRole) crossRef() (Ref, bool)                    { return r.access.Ref, r.access.Ref != nil }
+func (r tenantShardRole) crossRef() (Ref, bool)                    { return r.access.Ref, true }
 
 // SingleShard returns the role of a standalone single-shard processor.
 func SingleShard() ShardRole { return singleShardRole{} }
 
-// MetaShard returns the role of the Meta Shard processor carrying ref (or nil
-// when no SHARED-table projection is attached) for CROSS TENANT scatter reads.
-func MetaShard(ref Ref) ShardRole { return metaShardRole{ref: ref} }
+// MetaShard returns the role of the Meta Shard processor carrying a non-nil
+// SHARED-table projection for CROSS TENANT scatter reads.
+func MetaShard(ref Ref) ShardRole {
+	if ref == nil {
+		panic("sharedrefs: MetaShard requires non-nil Ref")
+	}
+	return metaShardRole{ref: ref}
+}
 
 // GlobalShard returns the role of the Global Shard processor in a multi-shard
 // node.
@@ -121,7 +176,15 @@ func GlobalShard() ShardRole { return globalShardRole{} }
 
 // TenantShard returns the role of a tenant Data Shard processor carrying its
 // shard ID, non-nil ticket barrier, and non-nil SHARED-table projection.
-func TenantShard(access TenantAccess) ShardRole { return tenantShardRole{access: access} }
+func TenantShard(access TenantAccess) ShardRole {
+	if access.Barrier == nil {
+		panic("sharedrefs: TenantShard requires non-nil Barrier")
+	}
+	if access.Ref == nil {
+		panic("sharedrefs: TenantShard requires non-nil Ref")
+	}
+	return tenantShardRole{access: access}
+}
 
 // RefTenant converts tn to its keyspace tenant key.
 func RefTenant(tn tenant.Key) keyspace.Tenant {
@@ -158,6 +221,11 @@ func NewCoordinator(deps Deps) *Coordinator {
 	return &Coordinator{deps: deps}
 }
 
+// IsMultiShard reports whether the shard belongs to a multi-shard node.
+func (c *Coordinator) IsMultiShard() bool {
+	return c.deps.Role.isMultiShard()
+}
+
 // IsTenantShard reports whether the shard reads SHARED tables from Ref.
 func (c *Coordinator) IsTenantShard() bool {
 	_, ok := c.deps.Role.tenantAccess()
@@ -175,16 +243,39 @@ func (c *Coordinator) CommitCatchUpShard() opt.Val[ids.ShardID] {
 	return c.deps.Role.commitCatchUpShard()
 }
 
-// TenantAccess returns the TenantAccess of a Tenant Shard, or false on other
+// TenantAccess returns the TenantRef of a Tenant Shard, or false on other
 // shard roles.
-func (c *Coordinator) TenantAccess() (TenantAccess, bool) {
-	return c.deps.Role.tenantAccess()
+func (c *Coordinator) TenantAccess() (TenantRef, bool) {
+	ta, ok := c.deps.Role.tenantAccess()
+	if !ok {
+		return TenantRef{}, false
+	}
+	return TenantRef{
+		ShardID: ta.ShardID,
+		Barrier: ta.Barrier,
+		RefAccess: RefAccess{
+			ref:      ta.Ref,
+			snaps:    c.deps.Snapshots,
+			catalogs: c.deps.Catalogs,
+			now:      c.deps.Now,
+		},
+	}, true
 }
 
-// CrossRef returns the SHARED-table projection used by CROSS TENANT scatter
-// reads on Meta or Tenant Shards, or false when none is attached.
-func (c *Coordinator) CrossRef() (Ref, bool) {
-	return c.deps.Role.crossRef()
+// CrossRef returns the typed SHARED-table projection access used by CROSS
+// TENANT scatter reads on Meta or Tenant Shards, or false when the shard has
+// no Ref projection.
+func (c *Coordinator) CrossRef() (RefAccess, bool) {
+	ref, ok := c.deps.Role.crossRef()
+	if !ok {
+		return RefAccess{}, false
+	}
+	return RefAccess{
+		ref:      ref,
+		snaps:    c.deps.Snapshots,
+		catalogs: c.deps.Catalogs,
+		now:      c.deps.Now,
+	}, true
 }
 
 // WaitAllRefTickets waits for every tenant's in-flight RefKV checks on a
@@ -208,42 +299,11 @@ func (c *Coordinator) TenantSnapshot(ctx context.Context, tn tenant.Key, minLSN 
 	return c.deps.ConfirmedSnapshot(ctx, minLSN)
 }
 
-// OpenRefSnapshot catches Ref up to the Global Shard and returns a tracked
-// snapshot handle over the projection.
-func (c *Coordinator) OpenRefSnapshot(ctx context.Context) (*snapshots.Handle, error) {
-	ref, ok := c.deps.Role.crossRef()
-	if !ok {
-		return nil, errors.New("sharedrefs: OpenRefSnapshot called without a Ref projection")
-	}
-	if _, err := ref.ReadIndex(ctx); err != nil {
-		return nil, err
-	}
-	return c.refSnapshot(ref)
-}
-
-// RefSnapshot returns a tracked snapshot handle over the latest local state of
-// Ref without calling ReadIndex.
-func (c *Coordinator) RefSnapshot() (*snapshots.Handle, error) {
-	ref, ok := c.deps.Role.crossRef()
-	if !ok {
-		return nil, errors.New("sharedrefs: RefSnapshot called without a Ref projection")
-	}
-	return c.refSnapshot(ref)
-}
-
-func (c *Coordinator) refSnapshot(ref Ref) (*snapshots.Handle, error) {
-	view, err := ref.View()
-	if err != nil {
-		return nil, snapshots.StateStopped()
-	}
-	return snapshots.OpenHandle(view, c.deps.Snapshots, c.deps.Now(), c.deps.Catalogs), nil
-}
-
 // Align returns the Tenant Shard snapshot and, when need(s) returns true, an
 // aligned snapshot of the SHARED-table projection at the same catalog version.
 // On error, s is closed.
 func (c *Coordinator) Align(ctx context.Context, tn tenant.Key, s *snapshots.Handle, minLSN logentry.LSN, need func(*snapshots.Handle) (bool, error)) (*snapshots.Handle, *snapshots.Handle, error) {
-	ta, isTenant := c.deps.Role.tenantAccess()
+	ta, isTenant := c.TenantAccess()
 	if !isTenant {
 		return s, nil, nil
 	}
@@ -261,7 +321,7 @@ func (c *Coordinator) Align(ctx context.Context, tn tenant.Key, s *snapshots.Han
 		if err := c.deps.CatchUpCatalog(ctx, targetVer, shardmap.GlobalID); err != nil {
 			return nil, nil, errors.Join(err, s.Close())
 		}
-		shared, err := c.OpenRefSnapshot(ctx)
+		shared, err := ta.OpenRefSnapshot(ctx)
 		if err != nil {
 			return nil, nil, errors.Join(err, s.Close())
 		}

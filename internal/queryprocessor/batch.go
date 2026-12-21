@@ -161,7 +161,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	targetShard := shardmap.GlobalID
 	if hasDDL {
 		targetShard = shardmap.MetaID
-		if isMultiShard(p.router) {
+		if p.sharedRefs.IsMultiShard() {
 			target = p.router.Meta()
 		}
 	} else if id, ok := tn.Get(); ok {
@@ -171,7 +171,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 		}
 		target = sh
 		targetShard = sh.ID()
-	} else if isMultiShard(p.router) {
+	} else if p.sharedRefs.IsMultiShard() {
 		target = p.router.Global()
 	}
 	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence}
@@ -526,7 +526,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			// of SHARED tables the node was checking, before it takes the
 			// token of serial: such a commit takes the token after its check.
 			if b.usesShared {
-				if shared, err = p.sharedRefs.OpenRefSnapshot(ctx); err != nil {
+				if shared, err = ta.OpenRefSnapshot(ctx); err != nil {
 					return nil, err
 				}
 			}

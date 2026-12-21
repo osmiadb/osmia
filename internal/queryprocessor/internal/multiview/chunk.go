@@ -7,7 +7,7 @@
 //   - SingleView and MultiView expose only Snapshot-prefixed read methods:
 //     no uncommitted-write overlay, no OCC read-set recording, and no write
 //     methods.
-//   - ShardSnap.mu synchronizes view access with close: key reads and metadata
+//   - shardSnap.mu synchronizes view access with close: key reads and metadata
 //     calls take Lock, columnar row-group decodes take RLock so decodes run
 //     concurrently while excluding CloseView, and expire uses TryLock so it
 //     never deadlocks with an active read.

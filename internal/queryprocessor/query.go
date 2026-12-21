@@ -58,7 +58,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		return exec.PageTokens{}, err
 	}
 	req := newRequest(ctx, tn)
-	if isMultiShard(p.router) {
+	if p.sharedRefs.IsMultiShard() {
 		scope, target, err := p.queryTarget(tn, parsed.Statement)
 		if err != nil {
 			return exec.PageTokens{}, err
@@ -74,10 +74,9 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		defer p.slots.End(slotgate.KindQuery)
 		return multiview.Scatter(ctx, multiview.ScatterDeps{
 			Router:     mvRouterAdapter{p.router},
-			MultiShard: isMultiShard(p.router),
+			MultiShard: true,
 			Snapshots:  p.snapshots,
 			Catalogs:   p.catalogs,
-			SharedRefs: p.sharedRefs,
 			Now:        p.now,
 			Lead:       p.lead,
 			Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {
@@ -118,12 +117,16 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.QueryScope, Shard, error) {
 	if id, ok := tn.Get(); ok {
 		sh, err := p.router.ShardForTenant(tn.TypeID(), id)
-		return multiview.ScopeTenant, sh, err
+		return multiview.TenantScope(), sh, err
 	}
 	if crossTenant(s) {
-		return multiview.ScopeCross, nil, nil
+		ref, ok := p.sharedRefs.CrossRef()
+		if !ok {
+			panic("queryprocessor: CROSS TENANT query requires a Meta or Tenant shard with Ref")
+		}
+		return multiview.CrossScope(ref), nil, nil
 	}
-	return multiview.ScopeGlobal, nil, nil
+	return multiview.GlobalScope(), nil, nil
 }
 
 // queryLocalPage runs the query of the request req of a tenant on the shard

@@ -327,7 +327,7 @@ func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrie
 		return sharedrefs.SingleShard()
 	case shardID == shardmap.MetaID:
 		return sharedrefs.MetaShard(ref)
-	case shardID == shardmap.GlobalID, shardID == "":
+	case shardID == shardmap.GlobalID:
 		return sharedrefs.GlobalShard()
 	default:
 		return sharedrefs.TenantShard(sharedrefs.TenantAccess{

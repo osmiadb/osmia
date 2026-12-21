@@ -1140,6 +1140,8 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		Clock:       clk,
 		Router:      router,
 		Catalogs:    catalogs,
+		ShardID:     shardmap.MetaID,
+		Ref:         testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
 	})
 	if err != nil {
 		tb.Fatalf("start cow multi query processor: %v", err)
@@ -1251,6 +1253,8 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		Clock:       clk,
 		Router:      router,
 		Catalogs:    catalogs,
+		ShardID:     shardmap.MetaID,
+		Ref:         testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
 	})
 	if err != nil {
 		tb.Fatalf("start cloned cow multi query processor: %v", err)

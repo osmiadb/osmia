@@ -17,7 +17,8 @@
 //   - FenceAt is the single owner for reading and decoding a tenant fence from
 //     any KV lookup function.
 //   - Deps.CatchUpShard carries the shard ID needing pre-commit catalog
-//     catch-up as opt.Val[ids.ShardID], replacing boolean+empty-ID sentinels.
+//     catch-up as opt.Val[ids.ShardID], or None when no pre-commit catch-up
+//     is required.
 package interactive
 
 import (
@@ -161,7 +162,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 			deps.Slots.End(deps.Kind)
 			return err
 		}
-		floor = ta.Ref.PublishedLSN()
+		floor = ta.Ref().PublishedLSN()
 	}
 	s, err := deps.ConfirmedSnapshot(ctx, 0)
 	if err != nil {
@@ -177,8 +178,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		}
 		if has {
 			shared = &lazyShared{
-				sr:     deps.SharedRefs,
-				ref:    ta.Ref,
+				ref:    ta.RefAccess,
 				snaps:  deps.Snapshots,
 				catch:  deps.CatchUpCatalog,
 				ctx:    ctx,
@@ -588,8 +588,7 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 // lazyShared pins the SHARED-table projection snapshot on first SHARED-table
 // read inside an interactive transaction.
 type lazyShared struct {
-	sr       *sharedrefs.Coordinator
-	ref      sharedrefs.Ref
+	ref      sharedrefs.RefAccess
 	snaps    *snapshots.Registry
 	catch    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	ctx      context.Context
@@ -611,10 +610,10 @@ func errSharedMoved() error {
 func (l *lazyShared) verify(key []byte) error {
 	id, ok := keyroute.RowDataTable(key)
 	if l.pinned == nil {
-		if err := l.ref.Wait(l.ctx, l.floor); err != nil {
+		if err := l.ref.Ref().Wait(l.ctx, l.floor); err != nil {
 			return err
 		}
-		pinned, err := l.sr.RefSnapshot()
+		pinned, err := l.ref.RefSnapshot()
 		if err != nil {
 			return err
 		}
@@ -645,7 +644,7 @@ func (l *lazyShared) verify(key []byte) error {
 	for i, sp := range spans {
 		reads[i] = commitrequest.Range{Lower: sp.Start, Upper: sp.End}
 	}
-	if _, _, conflict := l.ref.Check(l.floor, reads); conflict {
+	if _, _, conflict := l.ref.Ref().Check(l.floor, reads); conflict {
 		return errSharedMoved()
 	}
 	if l.verified == nil {
@@ -659,10 +658,10 @@ func (l *lazyShared) catchUp(ver logentry.LSN) (*snapshots.Handle, error) {
 	if err := l.catch(l.ctx, ver, shardmap.GlobalID); err != nil {
 		return nil, err
 	}
-	if _, err := l.ref.ReadIndex(l.ctx); err != nil {
+	if _, err := l.ref.Ref().ReadIndex(l.ctx); err != nil {
 		return nil, err
 	}
-	return l.sr.RefSnapshot()
+	return l.ref.RefSnapshot()
 }
 
 func (l *lazyShared) Get(key []byte) ([]byte, bool, error) {

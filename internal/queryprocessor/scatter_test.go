@@ -1478,7 +1478,7 @@ func TestACrossTenantQueryOfASharedTableTakesItsSnapshotsAgainAfterAWrite(t *tes
 	if !ok {
 		t.Fatal("meta query processor has no CrossRef")
 	}
-	ref := &countingRef{testRef: baseRef.(testRef)}
+	ref := &countingRef{testRef: baseRef.Ref().(testRef)}
 	e.query.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
 		Role:              sharedrefs.MetaShard(ref),
 		Snapshots:         e.query.snapshots,

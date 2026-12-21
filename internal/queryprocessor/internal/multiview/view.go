@@ -56,14 +56,34 @@ type Router interface {
 	CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error
 }
 
-// QueryScope selects which shard groups a scatter query reads.
-type QueryScope int
+// QueryScope selects which shard groups a scatter query reads. Only
+// TenantScope, GlobalScope, and CrossScope construct valid values.
+type QueryScope interface {
+	sealedQueryScope()
+	isCross() bool
+}
 
-const (
-	ScopeTenant QueryScope = iota
-	ScopeGlobal
-	ScopeCross
-)
+type tenantScope struct{}
+type globalScope struct{}
+type crossScope struct{ ref sharedrefs.RefAccess }
+
+func (tenantScope) sealedQueryScope() {}
+func (tenantScope) isCross() bool     { return false }
+func (globalScope) sealedQueryScope() {}
+func (globalScope) isCross() bool     { return false }
+func (crossScope) sealedQueryScope()  {}
+func (crossScope) isCross() bool      { return true }
+
+// TenantScope selects a single tenant's Data Shard (and Global when SHARED
+// tables are read).
+func TenantScope() QueryScope { return tenantScope{} }
+
+// GlobalScope selects the Global Shard (and all Data Shards when needed).
+func GlobalScope() QueryScope { return globalScope{} }
+
+// CrossScope selects every Data Shard for a CROSS TENANT query, reading SHARED
+// tables from ref.
+func CrossScope(ref sharedrefs.RefAccess) QueryScope { return crossScope{ref: ref} }
 
 // shardSnap holds the open linearizable snapshot of a single shard inside
 // MultiView. Each shardSnap has its own lock so scans across different shards
@@ -295,7 +315,6 @@ type ScatterDeps struct {
 	MultiShard           bool
 	Snapshots            *snapshots.Registry
 	Catalogs             *catalog.Versions
-	SharedRefs           *sharedrefs.Coordinator
 	Now                  func() time.Time
 	Lead                 exec.Leader
 	Prepare              func(tx *MetaBindView) (PreparedScatter, error)
@@ -352,7 +371,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			catalog:   catVer,
 			catalogs:  deps.Catalogs,
 			tableType: map[catalog.ObjectID]ids.TenantTypeID{},
-			cross:     scope == ScopeCross,
+			cross:     scope.isCross(),
 		}
 		mv.acct = req.Transaction(mv.checkExpired)
 
@@ -368,8 +387,11 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 
 		var targetShards []Shard
 		var tenantShard Shard
-		switch tn := req.Tenant(); scope {
-		case ScopeTenant:
+		var crossRef sharedrefs.RefAccess
+		var shared bool
+		tn := req.Tenant()
+		switch sc := scope.(type) {
+		case tenantScope:
 			id, _ := tn.Get()
 			if needs.dataShards {
 				sh, serr := deps.Router.ShardForTenant(tn.TypeID(), id)
@@ -384,7 +406,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			if needs.global && deps.Router.Global().ID() != metaSnap.id {
 				targetShards = append(targetShards, deps.Router.Global())
 			}
-		case ScopeGlobal:
+		case globalScope:
 			if !needs.catalogOnly && deps.Router.Global().ID() != metaSnap.id {
 				targetShards = append(targetShards, deps.Router.Global())
 			}
@@ -395,7 +417,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 					}
 				}
 			}
-		case ScopeCross:
+		case crossScope:
 			if needs.dataShards {
 				for _, sh := range deps.Router.DataShards() {
 					if sh.ID() != metaSnap.id {
@@ -406,8 +428,9 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			if needs.globalShard && deps.Router.Global().ID() != metaSnap.id {
 				targetShards = append(targetShards, deps.Router.Global())
 			}
+			crossRef = sc.ref
+			shared = needs.global
 		}
-		shared := scope == ScopeCross && needs.global
 
 		minVer, set := deps.MinCatalogVersion(ctx)
 		if set || (deps.MultiShard && len(targetShards) > 0) || shared {
@@ -431,8 +454,8 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		var opened []*shardSnap
 		var ref *shardSnap
 		if shared {
-			ref, opened, err = openCrossShards(ctx, deps.SharedRefs, deps.Now, targetShards, sharedTables(pl), metaCatVer)
-		} else if scope == ScopeCross && len(targetShards) > 0 {
+			ref, opened, err = openCrossShards(ctx, crossRef, deps.Now, targetShards, sharedTables(pl), metaCatVer)
+		} else if scope.isCross() && len(targetShards) > 0 {
 			opened, err = openTenantShards(ctx, targetShards)
 		} else if len(targetShards) > 0 {
 			opened, err = openShardsParallel(ctx, targetShards)
@@ -484,7 +507,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		switch {
 		case tenantShard != nil:
 			mv.dataShards = []*shardSnap{mv.byID[tenantShard.ID()]}
-		case scope == ScopeCross, needs.allShards:
+		case scope.isCross(), needs.allShards:
 			for _, sh := range deps.Router.DataShards() {
 				if snap, ok := mv.byID[sh.ID()]; ok {
 					mv.dataShards = append(mv.dataShards, snap)
@@ -515,22 +538,18 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 
 var errCatalogAdvanced = errors.New("the projection of the SHARED tables has a later catalog than the query")
 
-func openCrossShards(ctx context.Context, sr *sharedrefs.Coordinator, now func() time.Time, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
-	ref, ok := sr.CrossRef()
-	if !ok {
-		return nil, nil, errors.New("multiview: openCrossShards requires a coordinator with Ref")
-	}
+func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, now func() time.Time, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
 	reads := make([]commitrequest.Range, 0, 4*len(tables))
 	for _, id := range tables {
 		for _, sp := range []keyspace.Span{tablekey.TableRowGroupSpan(id), tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)} {
 			reads = append(reads, commitrequest.Range{Lower: sp.Start, Upper: sp.End})
 		}
 	}
-	if _, err := ref.ReadIndex(ctx); err != nil {
+	if _, err := ref.Ref().ReadIndex(ctx); err != nil {
 		return nil, nil, err
 	}
 	for {
-		g1, err := sr.RefSnapshot()
+		g1, err := ref.RefSnapshot()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -541,13 +560,13 @@ func openCrossShards(ctx context.Context, sr *sharedrefs.Coordinator, now func()
 		if err != nil {
 			return nil, nil, errors.Join(err, g1.Close())
 		}
-		if _, err := ref.ReadIndex(ctx); err != nil {
+		if _, err := ref.Ref().ReadIndex(ctx); err != nil {
 			for _, sn := range opened {
 				sn.CloseView(errQueryEnded)
 			}
 			return nil, nil, errors.Join(err, g1.Close())
 		}
-		if _, _, moved := ref.Check(g1.LSN(), reads); !moved {
+		if _, _, moved := ref.Ref().Check(g1.LSN(), reads); !moved {
 			snap := &shardSnap{id: "ref", now: now, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), taken: g1.Taken()}
 			return snap, opened, nil
 		}

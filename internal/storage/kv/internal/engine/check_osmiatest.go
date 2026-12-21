@@ -226,7 +226,7 @@ func refRules(e *Engine, s *manifest.State) error {
 		return err
 	})
 	for _, src := range srcs {
-		err = joinErr(err, src.Close())
+		err = base.JoinErr(err, src.Close())
 	}
 	return err
 }

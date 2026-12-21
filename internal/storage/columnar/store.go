@@ -730,12 +730,21 @@ func (s *Store) BuildRewrite(tableID ids.ObjectID, cols []colpart.Column, olds [
 		srcs = append(srcs, &rewriteSource{p: p, want: cols})
 	}
 	s.mu.Unlock()
-	defer func() {
+	releaseSrcs := func() error {
+		if len(srcs) == 0 {
+			return nil
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		var rerr error
 		for _, src := range srcs {
-			err = errors.Join(err, s.release(src.p))
+			rerr = errors.Join(rerr, s.release(src.p))
 		}
+		srcs = nil
+		return rerr
+	}
+	defer func() {
+		err = errors.Join(err, releaseSrcs())
 	}()
 	if err != nil {
 		return nil, err
@@ -790,6 +799,9 @@ func (s *Store) BuildRewrite(tableID ids.ObjectID, cols []colpart.Column, olds [
 		if err != nil {
 			return nil, errors.Join(err, w.abort())
 		}
+	}
+	if rerr := releaseSrcs(); rerr != nil {
+		return nil, errors.Join(rerr, w.abort())
 	}
 	return w.close()
 }

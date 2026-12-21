@@ -82,7 +82,7 @@ func (c *Cursor) Scan(r base.Range, fn func(key, value []byte) error) error {
 	err := c.w.walk(c.m, r.Upper)
 	for _, src := range c.m.srcs {
 		if serr := src.Err(); serr != nil {
-			c.err = joinErr(c.err, serr)
+			c.err = base.JoinErr(c.err, serr)
 		}
 	}
 	return err
@@ -140,7 +140,7 @@ func (c *Cursor) ScanReverse(r base.Range, fn func(key, value []byte) error) err
 	err := c.w.walkReverse(c.m, r.Lower)
 	for _, src := range c.m.srcs {
 		if serr := src.Err(); serr != nil {
-			c.err = joinErr(c.err, serr)
+			c.err = base.JoinErr(c.err, serr)
 		}
 	}
 	return err
@@ -154,7 +154,7 @@ func (c *Cursor) Close() error {
 	}
 	var err error
 	for _, src := range c.m.srcs {
-		err = joinErr(err, src.Close())
+		err = base.JoinErr(err, src.Close())
 	}
 	c.closed = true
 	c.w.buf = nil

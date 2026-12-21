@@ -154,7 +154,7 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 		}
 		return src.Err()
 	}()
-	err = joinErr(err, src.Close())
+	err = base.JoinErr(err, src.Close())
 	if err == nil {
 		err = out.finishAll()
 	}

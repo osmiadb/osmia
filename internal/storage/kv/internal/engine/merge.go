@@ -460,7 +460,7 @@ func (e *Engine) writeMerge(cur *manifest.State, p *mergePlan, gen uint64, stats
 		return out.add(it)
 	})
 	for _, src := range srcs {
-		err = joinErr(err, src.Close())
+		err = base.JoinErr(err, src.Close())
 	}
 	if err == nil {
 		err = out.finishAll()

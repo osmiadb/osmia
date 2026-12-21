@@ -194,18 +194,19 @@ func TestScanReverseHandlesEmptyKeyAndNilBounds(t *testing.T) {
 }
 
 type stubIter struct {
-	seekErr  error
+	items    []base.Item
+	err      error
 	closeErr error
 }
 
-func (s *stubIter) First() bool        { return false }
-func (s *stubIter) Last() bool         { return false }
-func (s *stubIter) SeekGE([]byte) bool { return false }
-func (s *stubIter) SeekLT([]byte) bool { return false }
+func (s *stubIter) First() bool        { return len(s.items) > 0 }
+func (s *stubIter) Last() bool         { return len(s.items) > 0 }
+func (s *stubIter) SeekGE([]byte) bool { return len(s.items) > 0 }
+func (s *stubIter) SeekLT([]byte) bool { return len(s.items) > 0 }
 func (s *stubIter) Next() bool         { return false }
 func (s *stubIter) Prev() bool         { return false }
-func (s *stubIter) Item() base.Item    { return base.Item{} }
-func (s *stubIter) Err() error         { return s.seekErr }
+func (s *stubIter) Item() base.Item    { return s.items[0] }
+func (s *stubIter) Err() error         { return s.err }
 func (s *stubIter) Close() error       { return s.closeErr }
 
 // TestCursorDoubleClosePreservesErrAndJoinsCloseErrors verifies that closed is
@@ -250,7 +251,7 @@ func TestCursorDoubleClosePreservesErrAndJoinsCloseErrors(t *testing.T) {
 		s: snap,
 		w: walker{e: e, state: snap.state},
 		m: newMerge([]base.Iterator{
-			&stubIter{seekErr: errIO, closeErr: errClose1},
+			&stubIter{err: errIO, closeErr: errClose1},
 			&stubIter{closeErr: errClose2},
 		}, false),
 	}
@@ -272,5 +273,56 @@ func TestCursorDoubleClosePreservesErrAndJoinsCloseErrors(t *testing.T) {
 	}
 	if err := broken.Scan(all, func([]byte, []byte) error { return nil }); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Scan after Close on failed cursor = %v, want %v", err, ErrClosed)
+	}
+}
+
+func TestCursorScanJoinsMultipleSourceErrors(t *testing.T) {
+	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
+	snap := mustView(t, e)
+	defer func() {
+		if err := snap.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	cases := []struct {
+		name string
+		rev  bool
+		scan func(*Cursor) error
+	}{
+		{
+			name: "Scan",
+			scan: func(c *Cursor) error { return c.Scan(all, func([]byte, []byte) error { return nil }) },
+		},
+		{
+			name: "ScanReverse",
+			rev:  true,
+			scan: func(c *Cursor) error { return c.ScanReverse(all, func([]byte, []byte) error { return nil }) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err1 := errors.New("source 1 failed")
+			err2 := errors.New("source 2 failed")
+			c := &Cursor{
+				s: snap,
+				w: walker{e: e, state: snap.state},
+				m: newMerge([]base.Iterator{
+					&stubIter{items: []base.Item{{Key: []byte("a"), Kind: base.KindValue}}, err: err1},
+					&stubIter{items: []base.Item{{Key: []byte("b"), Kind: base.KindValue}}, err: err2},
+				}, tc.rev),
+			}
+			if err := tc.scan(c); err == nil {
+				t.Fatalf("%s = nil, want a source error", tc.name)
+			}
+			if !errors.Is(c.err, err1) || !errors.Is(c.err, err2) {
+				t.Fatalf("%s recorded c.err = %v, want both %v and %v", tc.name, c.err, err1, err2)
+			}
+			if err := tc.scan(c); !errors.Is(err, err1) || !errors.Is(err, err2) {
+				t.Fatalf("second %s = %v, want both %v and %v", tc.name, err, err1, err2)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close = %v, want nil", err)
+			}
+		})
 	}
 }

@@ -1445,6 +1445,103 @@ func TestBuildRewriteJoinsReleaseErrorOntoPrimaryError(t *testing.T) {
 	}
 }
 
+func TestBuildRewriteAbortsOutputWhenReleaseFails(t *testing.T) {
+	errRemove := errors.New("remove old part failed")
+	failPath := ""
+	fsys := &vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnRemove: func(base vfs.FS, name string) error {
+			if failPath != "" && name == failPath {
+				return errRemove
+			}
+			return base.Remove(name)
+		},
+	}
+	var h halts
+	opts := h.options()
+	// A 1-byte target commits the rewritten tenant "a" part before extra adds
+	// tenant "b", so both a finalized .cpart file and a .cpart.tmp file exist
+	// when releasing the retired old source fails.
+	opts.TargetFileBytes = 1
+	s := openStore(t, fsys, nil, opts)
+	cols := []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}
+	rows := []colpart.Row{{EncTenant: []byte("a"), RowID: 1, PK: []byte("pk-a"), Values: []colpart.Value{{Int64: 7}}}}
+	old := seal(t, s, 10, cols, rows)
+	oldPath := filepath.Join(testDir, fileName(old[0].Hash))
+	extraRows := []colpart.Row{{EncTenant: []byte("b"), RowID: 2, PK: []byte("pk-b"), Values: []colpart.Value{{Int64: 9}}}}
+
+	infos, err := s.BuildRewrite(10, cols, hashesOf(old), func(r *colpart.Row, _ []bool) (bool, error) {
+		if ierr := s.Install(10, nil, hashesOf(old)); ierr != nil {
+			return false, ierr
+		}
+		failPath = oldPath
+		// Change the row value so the new part has a different hash than old.
+		r.Values[0].Int64++
+		return true, nil
+	}, rowsOf(extraRows))
+	if infos != nil {
+		t.Fatalf("BuildRewrite returned %d infos on release error, want nil", len(infos))
+	}
+	if !errors.Is(err, errRemove) || !errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Fatalf("BuildRewrite err = %v, want %v (%v)", err, errRemove, diskerr.ErrWriteFailed)
+	}
+	if st := s.Stats(); st.PinnedBytes != 0 {
+		t.Fatalf("Stats.PinnedBytes = %d, want 0", st.PinnedBytes)
+	}
+	names, lerr := fsys.List(testDir)
+	if lerr != nil {
+		t.Fatalf("List: %v", lerr)
+	}
+	if want := []string{fileName(old[0].Hash)}; !slices.Equal(names, want) {
+		t.Fatalf("directory entries = %v, want only %v", names, want)
+	}
+	if len(h.fatal) != 1 || !errors.Is(h.fatal[0], errRemove) {
+		t.Fatalf("OnFatalIO = %v, want one call with %v", h.fatal, errRemove)
+	}
+}
+
+func TestSnapshotCloseFatalRemoveBreaksStore(t *testing.T) {
+	errRemove := errors.New("remove retired part failed")
+	failRemove := false
+	fsys := &vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnRemove: func(base vfs.FS, name string) error {
+			if failRemove {
+				return errRemove
+			}
+			return base.Remove(name)
+		},
+	}
+	var h halts
+	s := openStore(t, fsys, nil, h.options())
+	cols := []colpart.Column{{ID: 1, Kind: colpart.KindInt64}}
+	rows := []colpart.Row{{RowID: 1, PK: []byte("pk"), Values: []colpart.Value{{Int64: 7}}}}
+	old := seal(t, s, 10, cols, rows)
+
+	snap := s.Snapshot()
+	if err := s.Install(10, nil, hashesOf(old)); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	failRemove = true
+	snap.Close()
+	if len(h.fatal) != 1 || !errors.Is(h.fatal[0], errRemove) || !errors.Is(h.fatal[0], diskerr.ErrWriteFailed) {
+		t.Fatalf("OnFatalIO = %v, want one call with %v (%v)", h.fatal, errRemove, diskerr.ErrWriteFailed)
+	}
+	if st := s.Stats(); st.PinnedBytes != 0 {
+		t.Fatalf("Stats.PinnedBytes = %d, want 0", st.PinnedBytes)
+	}
+	snap.Close()
+	if len(h.fatal) != 1 {
+		t.Fatalf("second Close called OnFatalIO %d times, want 1", len(h.fatal))
+	}
+	if _, err := s.BuildSeal(10, cols, rowsOf(nil)); !errors.Is(err, errRemove) || !errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Fatalf("BuildSeal after fatal unpin = %v, want %v (%v)", err, errRemove, diskerr.ErrWriteFailed)
+	}
+	if _, err := s.BuildRewrite(10, cols, nil, nil, nil); !errors.Is(err, errRemove) || !errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Fatalf("BuildRewrite after fatal unpin = %v, want %v (%v)", err, errRemove, diskerr.ErrWriteFailed)
+	}
+}
+
 // zoneRange returns the Min and the Max of z, or none when it has none.
 func zoneRange(z colpart.ZoneMap) colpart.ZoneRange {
 	r, _ := z.MinMax.Get()

@@ -22,19 +22,6 @@ import (
 // ErrClosed is the error of the engine and of its snapshots after Close.
 var ErrClosed = errors.New("the storage engine is closed")
 
-// joinErr combines err and next with errors.Join, keeping err unchanged when
-// next is nil or already matched by err (such as the same sticky disk error).
-func joinErr(err, next error) error {
-	switch {
-	case err == nil:
-		return next
-	case next == nil || errors.Is(err, next):
-		return err
-	default:
-		return errors.Join(err, next)
-	}
-}
-
 // Options are what the owner gives the engine when it opens it.
 type Options struct {
 	// FS is the file system, and Dir is the directory of the engine on it.
@@ -637,9 +624,9 @@ func (e *Engine) Close() error {
 	moved := e.versions.prepareClose()
 	e.spill.lock()
 	defer e.spill.unlock()
-	err = joinErr(err, e.removeMoved(moved))
-	err = joinErr(err, e.dir.Close())
-	return joinErr(err, e.files.Close())
+	err = base.JoinErr(err, e.removeMoved(moved))
+	err = base.JoinErr(err, e.dir.Close())
+	return base.JoinErr(err, e.files.Close())
 }
 
 // flushAll runs the steps until each batch is durable: the flushes, and the

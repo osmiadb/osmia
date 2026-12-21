@@ -367,10 +367,7 @@ func (w *Writer) Finish() (Result, error) {
 // closeAfter closes the file after the failure err, and returns err and the
 // failure of the close, unless the close returned err again.
 func (w *Writer) closeAfter(err error) error {
-	if cerr := w.close(); cerr != nil && !errors.Is(err, cerr) {
-		return errors.Join(err, cerr)
-	}
-	return err
+	return base.JoinErr(err, w.close())
 }
 
 func (w *Writer) finish() (Result, error) {
@@ -448,9 +445,7 @@ func (w *Writer) Abort() error {
 	}
 	w.state = writerAborted
 	err := w.close()
-	if err != nil && !errors.Is(w.err, err) {
-		w.err = errors.Join(w.err, err)
-	}
+	w.err = base.JoinErr(w.err, err)
 	return err
 }
 

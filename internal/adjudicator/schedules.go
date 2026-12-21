@@ -105,7 +105,7 @@ type scheduleDecider struct {
 	now   ids.EpochMicros
 	set   ConsumerSet
 	newID func() uuid.UUID
-	str   *streamDecider
+	str   scheduleStreamHooks
 	leave func(DeadlineKind, ids.EpochMicros)
 
 	firings  map[ids.ObjectID]*runFiring

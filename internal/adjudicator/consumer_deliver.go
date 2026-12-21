@@ -562,7 +562,7 @@ func (r *consumerDecider) deliver(op commitrequest.ConsumerDeliver) kvstage.Step
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	if !found || c.sched.dropping || !c.metaHas || !c.meta.BackfillDone {
+	if !found || c.sched.dropFence.Active() || !c.metaHas || !c.meta.BackfillDone {
 		return kvstage.Ready(struct{}{})
 	}
 	s := c.sched

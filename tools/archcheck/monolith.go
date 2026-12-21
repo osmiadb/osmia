@@ -26,12 +26,10 @@ const (
 // legacyFileLOC holds exact non-increasing LOC ceilings for existing non-test,
 // non-generated Go files above defaultMaxFileLOC.
 var legacyFileLOC = map[string]int{
-	"internal/adjudicator/adjudicator.go":               1929,
+	"internal/adjudicator/adjudicator.go":               1924,
 	"internal/adjudicator/consumers.go":                 1335,
-	"internal/adjudicator/internal/outbox/outbox.go":    1445,
-	"internal/adjudicator/streams.go":                   1602,
+	"internal/adjudicator/streams.go":                   1600,
 	"internal/delivery/delivery.go":                     1204,
-	"internal/format/keyspace/consumerkey/consumer.go":  1731,
 	"internal/node/node.go":                             1580,
 	"internal/outbox/outbox.go":                         1572,
 	"internal/queryprocessor/access/bitmap_eval.go":     1434,

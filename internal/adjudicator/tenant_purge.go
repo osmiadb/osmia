@@ -88,7 +88,7 @@ func (r *runCoord) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID) 
 			}
 			continue
 		}
-		if !hasC || c.sched.dropping {
+		if !hasC || c.sched.dropFence.Active() {
 			continue
 		}
 		t, ab, ok := kvstage.Gather(&g, r.con.ctenant(c, tn))

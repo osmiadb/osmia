@@ -319,7 +319,7 @@ func TestADropOfAConsumerThatFailsBeforeItsEntryLeavesTheConsumerServing(t *test
 	if !errors.Is(err, failure) || retries != 1 {
 		t.Fatalf("the drop = %v after %d tries again, want the failure of the reads after 1", err, retries)
 	}
-	if s := e.a.streams.cons.scheds[drop.ID]; s == nil || s.dropping {
+	if s := e.a.streams.cons.scheds[drop.ID]; s == nil || s.dropFence.Active() {
 		t.Fatalf("after the drop that failed, the scheduler of the Consumer is %+v, want one that is not dropping", s)
 	}
 	if got := e.deliver(t, drop, 1); len(got) != 1 {

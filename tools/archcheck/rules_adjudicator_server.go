@@ -3,10 +3,11 @@ package main
 var adjudicatorServerComponents = map[string]Component{
 	"adjudicator": {
 		MayUse: []string{
+			"adjudicator/internal/dropfence",
 			"adjudicator/internal/ring",
 			"adjudicator/internal/kvcache",
 			"adjudicator/internal/kvstage",
-			"adjudicator/internal/outbox",
+			"adjudicator/internal/outboxstage",
 			"commitrequest",
 			"format/keyspace",
 			"format/keyspace/bitmap",
@@ -19,7 +20,8 @@ var adjudicatorServerComponents = map[string]Component{
 			"format/keyspace/outboxkey",
 		},
 	},
-	"adjudicator/internal/ring": {},
+	"adjudicator/internal/dropfence": {},
+	"adjudicator/internal/ring":      {},
 	"adjudicator/internal/kvcache": {
 		MayUse: []string{
 			"commitrequest",
@@ -35,7 +37,7 @@ var adjudicatorServerComponents = map[string]Component{
 			"format/logentry",
 		},
 	},
-	"adjudicator/internal/outbox": {
+	"adjudicator/internal/outboxstage": {
 		MayUse: []string{
 			"adjudicator/internal/kvcache",
 			"adjudicator/internal/kvstage",

@@ -9,7 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
@@ -44,7 +44,7 @@ type streamCache struct {
 	// Schedules: UUIDs of version 7 of the leader clock.
 	newID func() uuid.UUID
 	// outbox is what the operations of EMIT ASYNC INTO need of the shard.
-	outbox outbox.Config
+	outbox outboxstage.Config
 }
 
 func newStreamCache(floor logentry.LSN, maxBytes int64) streamCache {

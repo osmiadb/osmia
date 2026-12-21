@@ -152,7 +152,7 @@ func (r *consumerDecider) eachFenced(tenant keyspace.Tenant, fn func(c *runConsu
 			}
 			continue
 		}
-		if !hasC || c.sched.dropping {
+		if !hasC || c.sched.dropFence.Active() {
 			continue
 		}
 		t, ab, ok := kvstage.Gather(&g, r.ctenant(c, tenant))

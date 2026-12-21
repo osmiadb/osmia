@@ -446,7 +446,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -776,7 +776,7 @@ func Start(c Config) *Adjudicator {
 	a.streams.cons = newConsumers(source, ready, c.CatalogVersion)
 	a.streams.cons.fences = a.fences
 	a.streams.newID = lc.NewV7
-	a.streams.outbox = outbox.NewConfig(c.ShardID, c.ShardMapEpoch, commitrequest.OutboxQuotas())
+	a.streams.outbox = outboxstage.NewConfig(c.ShardID, c.ShardMapEpoch, commitrequest.OutboxQuotas())
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes
 	}
@@ -1100,9 +1100,9 @@ func checkMarks(marks []commitrequest.Mark) error {
 // before the caller takes the token of serial. Its streams lives across the
 // tries of the request, and gathers what each try asked for.
 //
-// promoted and dropping live across the tries too: promoted is the Ticket
-// of the last entry that promoteDue appended for the request, or the zero
-// Ticket, and dropping holds the Consumers whose drop detachDropped began
+// promoted and drops live across the tries too: promoted is the Ticket of
+// the last entry that promoteDue appended for the request, or the zero
+// Ticket, and drops holds the drop fence leases acquired by detachDropped
 // for the request.
 type preloaded struct {
 	chunks   map[string]loadedChunk
@@ -1110,31 +1110,32 @@ type preloaded struct {
 	raised   map[string]loadedCounter
 	streams  *streamLoads
 	promoted logentry.Ticket
-	dropping []ids.ObjectID
+	drops    []dropLease
 }
 
 // end ends what the tries of the request left once the request has its
 // answer ans, or none: no one waits for the last promotion unless it is the
-// entry of ans, and the Consumers whose drop the request began take
-// requests again. The caller holds the token of serial.
+// entry of ans, and the drop fence leases acquired by the request are
+// released. The caller holds the token of serial.
 func (a *Adjudicator) end(pre *preloaded, ans commitrequest.Answer) {
 	if !pre.promoted.IsZero() && (ans.Kind != commitrequest.Committed || ans.Ticket != pre.promoted) {
 		a.waits.done(pre.promoted)
 	}
 	pre.promoted = logentry.Ticket{}
-	for _, id := range pre.dropping {
-		if s, ok := a.streams.cons.scheds[id]; ok {
-			s.dropping = false
+	for i := range pre.drops {
+		h := &pre.drops[i]
+		if s, ok := a.streams.cons.scheds[h.id]; ok {
+			s.dropFence.Release(&h.lease)
 		}
 	}
-	pre.dropping = nil
+	pre.drops = nil
 }
 
 // endUnlocked is end for a caller that does not hold the token of serial:
 // it takes the token for it, also when ctx ended, when the tries left
 // something to end.
 func (a *Adjudicator) endUnlocked(ctx context.Context, pre *preloaded) {
-	if pre.promoted.IsZero() && len(pre.dropping) == 0 {
+	if pre.promoted.IsZero() && len(pre.drops) == 0 {
 		return
 	}
 	if err := a.lock(context.WithoutCancel(ctx)); err != nil {
@@ -1353,13 +1354,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 	ids, streams := droppedConsumers(req.Mutations)
 	for _, id := range ids {
 		for {
-			run, done, err := a.streams.prepareDetach(id, pre.streams, now, streams)
-			// The step marks the Consumer dropping also when it then needs
-			// more state or fails, so the request ends the mark with the
-			// other tries.
-			if s, ok := a.streams.cons.scheds[id]; ok && s.dropping && !slices.Contains(pre.dropping, id) {
-				pre.dropping = append(pre.dropping, id)
-			}
+			run, done, err := a.streams.prepareDetach(id, pre.streams, now, streams, &pre.drops)
 			if err != nil || run == nil {
 				return run == nil && err == nil, err
 			}

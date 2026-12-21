@@ -1,6 +1,6 @@
-// Package outbox decides the persistent state of EMIT ASYNC INTO operations
-// over a kvstage.Stage and isolates all outboxkey, inbox_dedup, and
-// retired_dedup encodings behind a unidirectional DeliverTarget boundary.
+// Package outboxstage decides the persistent state of EMIT ASYNC INTO
+// operations over a kvstage.Stage and isolates all outboxkey, inbox_dedup,
+// and retired_dedup encodings behind a unidirectional DeliverTarget boundary.
 //
 // # Boundary
 //
@@ -30,4 +30,4 @@
 //     references while keeping up to commitrequest.MaxOutboxEvents IDs per
 //     group to retire. PurgeReceiver removes inbox_dedup and retired_dedup
 //     keys for the receiver while keeping its fence.
-package outbox
+package outboxstage

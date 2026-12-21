@@ -34,7 +34,7 @@ func (r *consumerDecider) routeVisible(sid logentry.StreamID, tn keyspace.Tenant
 			}
 			continue
 		}
-		if !hasC || c.sched.dropping {
+		if !hasC || c.sched.dropFence.Active() {
 			continue
 		}
 		r.ensureMeta(c)

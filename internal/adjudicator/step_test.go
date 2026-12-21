@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/outbox"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -114,7 +114,7 @@ func newStepCache(set ConsumerSet) *streamCache {
 	c.cons.maxShardInflight = 100
 	c.cons.maxVisits = 100
 	c.cons.maxScan = 1000
-	c.outbox = outbox.NewConfig("shard-a", func() ids.ShardMapEpoch { return 1 }, commitrequest.OutboxLimits{Group: 1 << 20, Sender: 1 << 20, Global: 1 << 20})
+	c.outbox = outboxstage.NewConfig("shard-a", func() ids.ShardMapEpoch { return 1 }, commitrequest.OutboxLimits{Group: 1 << 20, Sender: 1 << 20, Global: 1 << 20})
 	return &c
 }
 

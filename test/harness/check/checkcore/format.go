@@ -460,10 +460,11 @@ func EntryReadDiff(method string, rc EntryReadCheck, got history.StepResult) str
 // ReadSpec is a query of the load, with what the checks need to compare the
 // rows that it returned, from its text alone.
 type ReadSpec struct {
-	Q      *syntax.Query
-	Tables []string
-	Whole  string
-	Order  []SortColumn
+	Q            *syntax.Query
+	Tables       []string
+	Whole        string
+	Order        []SortColumn
+	OrderHasExpr bool
 }
 
 // SortColumn is a column of ORDER BY: the name of a column of the result,
@@ -487,7 +488,9 @@ func ReadOf(q *syntax.Query) (ReadSpec, error) {
 	for _, o := range q.OrderBy {
 		ref, ok := o.Expr.(*syntax.ColumnRef)
 		if !ok || len(ref.Parts) == 0 {
-			return ReadSpec{}, sqlmodel.NotRunForm("an item of ORDER BY that is not the name of a column or path of the result")
+			spec.Order = nil
+			spec.OrderHasExpr = true
+			break
 		}
 		nullsFirst := o.Desc
 		switch o.Nulls {

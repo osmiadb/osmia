@@ -251,7 +251,144 @@ func (m *Model) MatchesWithSource(
 		if !o.Exists || !res.Gives(o.Rows) {
 			return false, nil
 		}
+		if spec.OrderHasExpr {
+			ok, err := orderExprMatches(view, srcOf(o.Tenant), o, params)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return false, nil
+			}
+		}
 		prior[o.StepIdx] = *res
+	}
+	return true, nil
+}
+
+// orderExprMatches verifies that o.Result.Rows follows q.OrderBy when at least
+// one ORDER BY item is an expression outside the SELECT list. It re-evaluates
+// the query with the ORDER BY expressions appended so each projected row maps
+// to its sort-key tuple, then checks non-decreasing order (and LIMIT cutoff
+// when present). Rows whose identical projected text maps to distinct sort keys
+// are skipped because duplicate non-key rows are indistinguishable.
+func orderExprMatches(view checkcore.ModelView, src checkcore.Source, o checkcore.Observation, params []history.Value) (bool, error) {
+	q := o.Spec.Q
+	if len(q.Selects) != 1 || q.Selects[0].Distinct || len(q.Selects[0].GroupBy) > 0 || len(q.OrderBy) == 0 || len(o.Result.Rows) == 0 {
+		return true, nil
+	}
+	origCols := len(o.Result.Columns)
+	if origCols == 0 {
+		return true, nil
+	}
+	sel := *q.Selects[0]
+	sel.Items = slices.Clone(sel.Items)
+	for _, item := range q.OrderBy {
+		sel.Items = append(sel.Items, &syntax.SelectItem{
+			Expr: item.Expr,
+		})
+	}
+	cq := *q
+	cq.Selects = []*syntax.Select{&sel}
+	cq.OrderBy = nil
+	cq.Limit = nil
+	st, err := checkcore.StateOf(view, src, o.Spec.Tables)
+	if err != nil {
+		return false, err
+	}
+	bound, err := sqlmodel.Bind(st.Catalog(), &cq, params)
+	if sqlmodel.MissingName(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	keyRes, err := sqlmodel.NewTx(st, o.Tenant, sqlmodel.TxOptions{}).Run(bound)
+	if sqlmodel.MissingName(err) {
+		return false, nil
+	}
+	if _, failed := errors.AsType[*sqlmodel.FailError](err); failed {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	keysByRow := make(map[string][]history.Value, len(keyRes.Rows))
+	ambiguous := map[string]bool{}
+	rowKeyOf := func(row []history.Value) string {
+		return sqlmodel.ResultSet([][]history.Value{row})[0]
+	}
+	for _, row := range keyRes.Rows {
+		if len(row) < origCols+len(q.OrderBy) {
+			return true, nil
+		}
+		rk := rowKeyOf(row[:origCols])
+		sk := row[origCols : origCols+len(q.OrderBy)]
+		if prev, exists := keysByRow[rk]; exists {
+			if !sqlmodel.SameStoredValues(prev, sk) {
+				ambiguous[rk] = true
+			}
+			continue
+		}
+		keysByRow[rk] = sk
+	}
+	cmpKeys := func(a, b []history.Value) (int, bool) {
+		for k, item := range q.OrderBy {
+			nullsFirst := item.Desc
+			switch item.Nulls {
+			case syntax.NullsFirst:
+				nullsFirst = true
+			case syntax.NullsLast:
+				nullsFirst = false
+			}
+			c, cerr := sqlmodel.SortOrder(a[k], b[k], item.Desc, nullsFirst)
+			if cerr != nil {
+				return 0, false
+			}
+			if c != 0 {
+				return c, true
+			}
+		}
+		return 0, true
+	}
+	for _, row := range o.Result.Rows {
+		rk := rowKeyOf(row)
+		if ambiguous[rk] {
+			return true, nil
+		}
+		if _, ok := keysByRow[rk]; !ok {
+			return false, nil
+		}
+	}
+	for r := 1; r < len(o.Result.Rows); r++ {
+		prev := keysByRow[rowKeyOf(o.Result.Rows[r-1])]
+		cur := keysByRow[rowKeyOf(o.Result.Rows[r])]
+		c, ok := cmpKeys(prev, cur)
+		if !ok || c > 0 {
+			return false, nil
+		}
+	}
+	if q.Limit != nil {
+		returned := map[string]int{}
+		for _, row := range o.Result.Rows {
+			returned[rowKeyOf(row)]++
+		}
+		total := map[string]int{}
+		for _, row := range keyRes.Rows {
+			total[rowKeyOf(row[:origCols])]++
+		}
+		lastKey := keysByRow[rowKeyOf(o.Result.Rows[len(o.Result.Rows)-1])]
+		for rk, tot := range total {
+			if returned[rk] >= tot {
+				continue
+			}
+			if ambiguous[rk] {
+				return true, nil
+			}
+			c, ok := cmpKeys(keysByRow[rk], lastKey)
+			if !ok || c < 0 {
+				return false, nil
+			}
+		}
 	}
 	return true, nil
 }

@@ -113,3 +113,28 @@ func TestIndexes(t *testing.T) {
 		t.Error("PurgeAfter(t2, 0) unexpectedly matched")
 	}
 }
+
+func TestReadOfHandlesOrderByExpressionOutsideSelectList(t *testing.T) {
+	p, perr := syntax.Parse("SELECT k FROM t0 ORDER BY n + 1 DESC, k ASC")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	spec, err := checkcore.ReadOf(p.Statement.(*syntax.Query))
+	if err != nil {
+		t.Fatalf("ReadOf returned error: %v", err)
+	}
+	if !spec.OrderHasExpr || len(spec.Order) != 0 {
+		t.Fatalf("ReadOf = (OrderHasExpr=%t Order=%v), want (true, nil)", spec.OrderHasExpr, spec.Order)
+	}
+	pPlain, perr := syntax.Parse("SELECT k FROM t0 ORDER BY k ASC")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	plain, err := checkcore.ReadOf(pPlain.Statement.(*syntax.Query))
+	if err != nil {
+		t.Fatalf("ReadOf plain returned error: %v", err)
+	}
+	if plain.OrderHasExpr || len(plain.Order) != 1 || plain.Order[0].Name != "k" {
+		t.Fatalf("ReadOf plain = (OrderHasExpr=%t Order=%v), want (false, [k])", plain.OrderHasExpr, plain.Order)
+	}
+}

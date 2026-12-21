@@ -299,6 +299,36 @@ func TestDoUpdateOptionalAssignmentsAndWhere(t *testing.T) {
 		t.Fatalf("shared optional given changed = %v, want Some(1)", applied.ChangedCount)
 	}
 
+	// Resolving before Bind must clear Assignment.Optional so a shared control
+	// parameter across SET OPTIONAL and WHERE OPTIONAL stays bindable and
+	// unparses without OPTIONAL (matching both DO UPDATE and UPDATE paths).
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"do update resolve then bind", "INSERT INTO w (k, x) VALUES (1, 10) ON CONFLICT (k) DO UPDATE SET OPTIONAL x = $p1 WHERE OPTIONAL (w.x <> $p1)"},
+		{"update resolve then bind", "UPDATE w SET OPTIONAL x = $p1 WHERE OPTIONAL (w.x <> $p1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := []sqlmodel.Value{i64(42)}
+			resolved, rerr := sqlmodel.Resolve(parse(t, tc.sql), params)
+			if rerr != nil {
+				t.Fatalf("Resolve: %v", rerr)
+			}
+			rb, berr := sqlmodel.Bind(st.Catalog(), resolved, params)
+			if berr != nil {
+				t.Fatalf("Bind after Resolve: %v", berr)
+			}
+			ut, uerr := sqlmodel.Unparse(rb, st.Catalog())
+			if uerr != nil {
+				t.Fatalf("Unparse: %v", uerr)
+			}
+			if strings.Contains(ut, "OPTIONAL") {
+				t.Fatalf("Unparse retained OPTIONAL after Resolve: %q", ut)
+			}
+		})
+	}
+
 	// Control param validation: required param reused inside OPTIONAL and partial control group fail with INVALID_REQUEST.
 	for _, tc := range []struct {
 		name   string

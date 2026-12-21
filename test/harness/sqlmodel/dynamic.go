@@ -182,6 +182,9 @@ func resolveDynamic(s syntax.Statement, params []Value) error {
 		var kept []*syntax.Assignment
 		for k, a := range *dl.sets {
 			if pt := dl.setParts[k]; pt == nil || pt.keep {
+				if pt != nil {
+					a.Optional = false
+				}
 				kept = append(kept, a)
 			}
 		}

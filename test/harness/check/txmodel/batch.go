@@ -1111,6 +1111,9 @@ func (b *BatchRun) runWrite(s syntax.Statement, params []history.Value, returnin
 		}
 		k = n
 	}
+	if err := b.noteExplicitAutoRaises(s, res.Writes); err != nil {
+		return nil, err
+	}
 	if _, ok := s.(*syntax.Delete); ok && len(res.Writes) > 0 && sqlmodel.SelfLinked(res.Writes[0].Def, deleted) {
 		b.selfDeletes++
 	}

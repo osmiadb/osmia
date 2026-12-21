@@ -71,6 +71,8 @@ const (
 	StreamAnalytics      uint64 = 1 << 57
 )
 
+const StreamDMLBlindspots uint64 = 1 << 58
+
 func seedRand(seed, stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(seed, stream))
 }

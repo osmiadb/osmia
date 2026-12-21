@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -663,4 +664,66 @@ func (m *Model) tenantsOf(t *catalog.Table) []string {
 		set[tn] = true
 	}
 	return slices.Sorted(maps.Keys(set))
+}
+
+// noteExplicitAutoRaises marks the AUTO_INCREMENT counters touched by explicit
+// positive writes in INSERT, DO UPDATE SET, or UPDATE statements and checks
+// that the committed entry wrote each counter at or above that value.
+func (b *BatchRun) noteExplicitAutoRaises(s syntax.Statement, writes []sqlmodel.Write) error {
+	if len(writes) == 0 {
+		return nil
+	}
+	hasCol := func(t *catalog.Table, names []*syntax.Ident, pos int) bool {
+		return slices.ContainsFunc(names, func(n *syntax.Ident) bool { return n.Name == t.Columns[pos].Name })
+	}
+	hasSet := func(t *catalog.Table, set []*syntax.Assignment, pos int) bool {
+		return slices.ContainsFunc(set, func(a *syntax.Assignment) bool { return a.Column.Name == t.Columns[pos].Name })
+	}
+	for _, w := range writes {
+		if w.New == nil || w.Def == nil {
+			continue
+		}
+		for pos, col := range w.Def.Columns {
+			if !col.AutoIncrement {
+				continue
+			}
+			written := false
+			switch st := s.(type) {
+			case *syntax.Insert:
+				if w.Old == nil {
+					written = hasCol(w.Def, st.Columns, pos)
+				} else if st.OnConflict != nil && !st.OnConflict.DoNothing {
+					written = hasSet(w.Def, st.OnConflict.Set, pos)
+				}
+			case *syntax.Update:
+				written = hasSet(w.Def, st.Set, pos)
+			}
+			if !written {
+				continue
+			}
+			val, ok := sqlmodel.CounterUint64(w.New[pos])
+			if !ok || val == 0 {
+				continue
+			}
+			tn, _ := sqlmodel.RowTenant(w.Def, w.New)
+			key, err := checkcore.CounterKey(w.Def, pos, tn)
+			if err != nil {
+				return err
+			}
+			b.counters[key] = true
+			raw, ok := b.ch.Counters[key]
+			if !ok {
+				b.wrong = append(b.wrong, fmt.Sprintf("does not write the counter %x of AUTO_INCREMENT column %s after an explicit write of %d", key, col.Name, val))
+				continue
+			}
+			highest, err := codec.DecodeCounter(raw)
+			if err != nil {
+				return err
+			}
+			if highest < val {
+				b.wrong = append(b.wrong, fmt.Sprintf("writes the counter %x of AUTO_INCREMENT column %s at %d, below the explicit write of %d", key, col.Name, highest, val))
+			}
+		}
+	}
+	return nil
 }

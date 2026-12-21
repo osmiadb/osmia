@@ -311,7 +311,7 @@ type mergeStats struct {
 
 // merge runs the merge of level 0, or the push-down that st names, on the
 // state cur. It writes the new data files under temporary names, and
-// switches the manifest. The caller holds stepMu. A failure breaks the
+// switches the manifest. The caller holds e.steps. A failure breaks the
 // engine, and merge returns the first error.
 func (e *Engine) merge(cur *manifest.State, st step) error {
 	gen := cur.Generation() + 1
@@ -347,9 +347,7 @@ func (e *Engine) merge(cur *manifest.State, st step) error {
 	var checkErr error
 	err = e.dir.Switch(next, out.news, func() {
 		checkErr = e.checkStep(cur, next)
-		e.mu.Lock()
-		e.state = next
-		e.mu.Unlock()
+		e.versions.swapState(next)
 	})
 	if err != nil {
 		return err
@@ -357,7 +355,7 @@ func (e *Engine) merge(cur *manifest.State, st step) error {
 	if checkErr != nil {
 		return e.fs.Fail(fmt.Errorf("%s: %w", what, checkErr))
 	}
-	e.done = stepBytes{read: stats.readFrom + stats.readTo, written: stats.written, files: len(out.news)}
+	e.steps.setDone(stepBytes{read: stats.readFrom + stats.readTo, written: stats.written, files: len(out.news)})
 	stepDone(stats)
 	return nil
 }
@@ -695,7 +693,7 @@ func (e *Engine) mergeState(cur *manifest.State, p *mergePlan, out *outputs, dro
 	case StepNone, StepFlush, StepRewrite, StepRewriteValue:
 		return nil, errors.New("a merge has the kind of another step")
 	}
-	return e.build(b)
+	return e.versions.build(b)
 }
 
 // setRun sets the run of the level, from 1 to 6, to the slices ss, in any
@@ -716,7 +714,7 @@ func setRun(b *manifest.Builder, level int, ss []base.Slice, facts []manifest.Da
 
 // largestKey returns the largest key of the data file, from its properties.
 func (e *Engine) largestKey(f manifest.DataFile) ([]byte, error) {
-	rd, err := e.reader(f)
+	rd, err := e.tables.reader(f)
 	if err != nil {
 		return nil, err
 	}

@@ -68,7 +68,8 @@
 // hold a lock that its readers take while it calls Insert, and take that
 // lock only after ReserveWrite returned. The lock order is Engine.writeMu ->
 // the lock of the owner around Insert (the store lock of the Views of the
-// State Machine) -> Engine.mu -> memPool.mu. No owner calls ReserveWrite or
+// State Machine) -> stepGate.mu -> spillGate.mu -> versionState.mu ->
+// pinPool.mu / memPool.mu. No owner calls ReserveWrite or
 // Write while it holds that lock. While a Reservation is open, the active
 // memtable takes no other batch and does not freeze, so Insert finds the room
 // that ReserveWrite waited for: an active memtable that changed or is full
@@ -555,9 +556,9 @@
 // the values only to dissolve or copy them.
 //
 // The check of the liveness only reads, and can take long, so it runs
-// without stepMu: the rewrite holds the state of the step with a hold of the
-// manifest, so that its files stay on the disk, gives up stepMu, checks the
-// values, and takes stepMu again. A flush, and the steps of the other owner,
+// without stepGate.mu: the rewrite holds the state of the step with a hold of the
+// manifest, so that its files stay on the disk, gives up stepGate.mu, checks the
+// values, and takes stepGate.mu again. A flush, and the steps of the other owner,
 // run meanwhile. A value that is not live stays not live in a later state: a
 // later flush adds newer items, and a merge or a rewrite changes no read. So
 // when the state changed, the rewrite looks up again only the keys of the
@@ -566,7 +567,7 @@
 // with no change. The steps that ran meanwhile can fill level 0, so when
 // the rewrite would dissolve the value file and level 0 has Level0RunsMax
 // runs, it also ends with no change, and the row 8 waits for room again. It checks the free space of the disk after the check of
-// the liveness, and writes its files and switches the manifest with stepMu
+// the liveness, and writes its files and switches the manifest with stepGate.mu
 // held, as each step does. One rewrite of a value file checks its values at
 // a time: a step that chooses another one waits for it, and so does Close
 // (valueScan).

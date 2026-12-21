@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
@@ -18,10 +19,28 @@ import (
 // reads the blocks through the cache of blocks. Both read the file through
 // the cache of open files, so a table keeps no file open. A table leaves
 // when its file leaves the disk.
+//
+// tables acquires no Engine lock while holding mu.
 type tables struct {
+	fs      *disk.FS
+	files   *filepool.Group[*disk.Reader]
+	blocks  *cache.Cache
+	storeID uint32
+
 	mu sync.Mutex
 	m  map[base.FileName]*table
 	v  map[base.FileName]*valueTable
+}
+
+func newTables(fs *disk.FS, files *filepool.Group[*disk.Reader], blocks *cache.Cache, storeID uint32) tables {
+	return tables{
+		fs:      fs,
+		files:   files,
+		blocks:  blocks,
+		storeID: storeID,
+		m:       map[base.FileName]*table{},
+		v:       map[base.FileName]*valueTable{},
+	}
 }
 
 // table is the Reader of one data file, which the first read opens once.
@@ -42,17 +61,17 @@ type valueTable struct {
 // reader returns the Reader of the data file f, and opens it on the first
 // call. Readers that ask at the same time wait for one open. A failed open
 // broke the engine, so the table keeps its error.
-func (e *Engine) reader(f manifest.DataFile) (*datafile.Reader, error) {
-	e.tables.mu.Lock()
-	t := e.tables.m[f.Name]
+func (ts *tables) reader(f manifest.DataFile) (*datafile.Reader, error) {
+	ts.mu.Lock()
+	t := ts.m[f.Name]
 	if t == nil {
 		t = &table{}
-		e.tables.m[f.Name] = t
+		ts.m[f.Name] = t
 	}
-	e.tables.mu.Unlock()
+	ts.mu.Unlock()
 	t.once.Do(func() {
-		file := &openFile{files: e.files, name: f.Name, size: int64(f.Size)}
-		t.r, t.err = datafile.Open(e.fs, file, e.storeID, f.Name, f.TailChecksum, e.blocks)
+		file := &openFile{files: ts.files, name: f.Name, size: int64(f.Size)}
+		t.r, t.err = datafile.Open(ts.fs, file, ts.storeID, f.Name, f.TailChecksum, ts.blocks)
 	})
 	return t.r, t.err
 }
@@ -60,27 +79,27 @@ func (e *Engine) reader(f manifest.DataFile) (*datafile.Reader, error) {
 // valueReader returns the Reader of the value file f, and opens it on the
 // first call. Readers that ask at the same time wait for one open. A failed
 // open broke the engine, so the table keeps its error.
-func (e *Engine) valueReader(f manifest.ValueFile) (*valuefile.Reader, error) {
-	e.tables.mu.Lock()
-	t := e.tables.v[f.Name]
+func (ts *tables) valueReader(f manifest.ValueFile) (*valuefile.Reader, error) {
+	ts.mu.Lock()
+	t := ts.v[f.Name]
 	if t == nil {
 		t = &valueTable{}
-		e.tables.v[f.Name] = t
+		ts.v[f.Name] = t
 	}
-	e.tables.mu.Unlock()
+	ts.mu.Unlock()
 	t.once.Do(func() {
-		file := &openFile{files: e.files, name: f.Name, size: int64(f.Size)}
-		t.r, t.err = valuefile.OpenFile(e.fs, file, f.Name.String(), f.TailChecksum)
+		file := &openFile{files: ts.files, name: f.Name, size: int64(f.Size)}
+		t.r, t.err = valuefile.OpenFile(ts.fs, file, f.Name.String(), f.TailChecksum)
 	})
 	return t.r, t.err
 }
 
 // forget drops the table of the name.
-func (t *tables) forget(name base.FileName) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.m, name)
-	delete(t.v, name)
+func (ts *tables) forget(name base.FileName) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	delete(ts.m, name)
+	delete(ts.v, name)
 }
 
 // openFile is a datafile.File and a valuefile.File that opens the file through the cache of open

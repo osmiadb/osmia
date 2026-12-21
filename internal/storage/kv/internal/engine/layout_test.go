@@ -61,9 +61,7 @@ type names [manifest.NumLevels][][]base.FileName
 // keeps the rest of the state.
 func layout(t testing.TB, e *Engine, specs levelSpecs) names {
 	t.Helper()
-	e.mu.Lock()
-	gen := e.state.Generation() + 1
-	e.mu.Unlock()
+	gen := e.versions.current().Generation() + 1
 	var out names
 	var news []manifest.NewFile
 	var runs [manifest.NumLevels][]*manifest.Run
@@ -143,11 +141,9 @@ func setPosition(t testing.TB, e *Engine, level int, key string) {
 // runStep runs the step st on the current state, as Step does after it
 // chose st, and returns its error.
 func runStep(e *Engine, st step) error {
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
-	e.mu.Lock()
-	cur := e.state
-	e.mu.Unlock()
+	e.steps.lock()
+	defer e.steps.unlock()
+	cur := e.versions.current()
 	if err := e.merge(cur, st); err != nil {
 		return err
 	}
@@ -161,11 +157,7 @@ func pushDown(level int) step { return step{kind: StepPushDown, row: 4, level: l
 var mergeLevel0 = step{kind: StepMergeLevel0, row: 5}
 
 // current returns the current state of the engine.
-func (e *Engine) current() *manifest.State {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.state
-}
+func (e *Engine) current() *manifest.State { return e.versions.current() }
 
 // runNames returns the names of the data files of the run of the level, in
 // the order of their slices, with a name once.

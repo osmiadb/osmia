@@ -91,8 +91,8 @@ func TestASnapshotThatClosesWhileItsMemtableMovesLeavesNoFile(t *testing.T) {
 		t.Fatalf("the move wrote %q, and removed it %d times, want one file removed once", inArea, fsys.count(inArea[0]))
 	}
 	mustCheck(t, e, nil)
-	if memory, disk := e.PinnedBytes(); memory != 0 || disk != 0 || len(e.pins.list) != 0 {
-		t.Fatalf("PinnedBytes = %d, %d with %d pinned memtables, want none", memory, disk, len(e.pins.list))
+	if memory, disk := e.PinnedBytes(); memory != 0 || disk != 0 || len(e.versions.pins.list) != 0 {
+		t.Fatalf("PinnedBytes = %d, %d with %d pinned memtables, want none", memory, disk, len(e.versions.pins.list))
 	}
 }
 

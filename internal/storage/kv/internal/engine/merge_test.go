@@ -497,9 +497,8 @@ func TestReadersOnSnapshotsSeeWholeBatchesWhileTheStepsMerge(t *testing.T) {
 	var kinds [StepMergeLevel0 + 1]int
 	readWhileWriting(t, e, func() (bool, error) {
 		for {
-			e.mu.Lock()
-			st := nextStep(e.state, e.frozen != nil, noTime, noTime, &e.fixed)
-			e.mu.Unlock()
+			cur, frozen, _ := e.versions.planSnapshot()
+			st := nextStep(cur, frozen, noTime, noTime, &e.fixed)
 			kinds[st.kind]++
 			ran, err := e.Step()
 			if err != nil || !ran {
@@ -542,7 +541,7 @@ func TestAMergeCutsItsFilesAtTheTarget(t *testing.T) {
 		if !last && int64(in.file.Size) < f.DataFileSizeTarget || int64(in.file.Size) > 2*f.DataFileSizeTarget {
 			t.Errorf("the new file %d of %d has %d bytes, want from the target %d up to twice the target", i, len(files), in.file.Size, f.DataFileSizeTarget)
 		}
-		rd, err := e.reader(in.file)
+		rd, err := e.tables.reader(in.file)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -559,7 +558,7 @@ func TestAMergeCutsItsFilesAtTheTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, in := range filesOf(runOf(e2.current(), 5), func(base.FileName) bool { return true }) {
-		rd, err := e2.reader(in.file)
+		rd, err := e2.tables.reader(in.file)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -763,7 +762,7 @@ func TestSuRFPrunesAbsentScansAndCursorsWithoutReadingBlocks(t *testing.T) {
 		// Open the reader once (tail/root/filter/properties) before measuring
 		// block reads during scans.
 		for _, in := range filesOf(runOf(e.current(), level), func(base.FileName) bool { return true }) {
-			rd, err := e.reader(in.file)
+			rd, err := e.tables.reader(in.file)
 			if err != nil {
 				t.Fatal(err)
 			}

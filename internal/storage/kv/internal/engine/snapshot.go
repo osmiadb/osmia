@@ -36,37 +36,12 @@ type Snapshot struct {
 // View takes the number of the last batch, the memtables, the state, and the
 // applied record under the lock that the switch of a flush takes, so they
 // are of one moment. It does not wait for a step.
-func (e *Engine) View() (*Snapshot, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err := e.usable(); err != nil {
-		return nil, err
-	}
-	h, err := e.dir.Hold(e.state)
-	if err != nil {
-		return nil, err
-	}
-	s := &Snapshot{e: e, seq: e.seq, applied: e.applied, state: e.state, hold: h, mems: []*heldMem{e.active.h}, cache: datafile.FillCache{}}
-	if e.frozen != nil {
-		s.mems = append(s.mems, e.frozen.h)
-	}
-	for _, m := range s.mems {
-		m.refs++
-	}
-	return s, nil
-}
+func (e *Engine) View() (*Snapshot, error) { return e.versions.takeView(e.dir) }
 
 // HoldCopy returns a hold of the durable state, as manifest.Dir.HoldCopy
 // does: its manifest, and the data files and the value files that it names,
 // which stay on the disk until the caller releases the copy.
-func (e *Engine) HoldCopy() (*manifest.Copy, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err := e.usable(); err != nil {
-		return nil, err
-	}
-	return e.dir.HoldCopy()
-}
+func (e *Engine) HoldCopy() (*manifest.Copy, error) { return e.versions.holdCopy(e.dir) }
 
 // readSeq returns the number of the last batch that the snapshot reads from
 // its memtables: its own number, or the largest number with the defect of
@@ -84,7 +59,7 @@ func (s *Snapshot) usable() error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	return s.e.usable()
+	return s.e.versions.usable()
 }
 
 // Applied returns the applied record of the engine when View made the
@@ -146,7 +121,7 @@ func (s *Snapshot) Close() error {
 		return ErrClosed
 	}
 	closed := s.e.closed.Load()
-	err := s.e.release(s.mems)
+	err := s.e.removeMoved(s.e.versions.release(s.mems))
 	if herr := s.hold.Release(); err == nil {
 		err = herr
 	}

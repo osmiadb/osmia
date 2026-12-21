@@ -62,8 +62,8 @@ func TestFlushReturnsTheBreakThatCameWhileItWaited(t *testing.T) {
 		<-woke
 		close(release)
 		stepErr := <-stepped
-		if e.reported < e.seq {
-			t.Fatalf("the flush reported the batch %d, want %d", e.reported, e.seq)
+		if e.versions.reported < e.versions.seq {
+			t.Fatalf("the flush reported the batch %d, want %d", e.versions.reported, e.versions.seq)
 		}
 		close(resume)
 		err := <-flushed

@@ -63,7 +63,7 @@ func (e *Engine) getRun(r *manifest.Run, key []byte, src datafile.BlockCache) (b
 	if !ok {
 		return base.Item{}, false, e.fs.Fail(fmt.Errorf("a slice of a run shows the data file %s, which the run does not hold", s.File))
 	}
-	rd, err := e.reader(f)
+	rd, err := e.tables.reader(f)
 	if err != nil {
 		return base.Item{}, false, err
 	}
@@ -637,7 +637,7 @@ func (r *runIter) settle(key []byte) bool {
 		if !ok {
 			return r.fail(r.e.fs.Fail(fmt.Errorf("a slice of a run shows the data file %s, which the run does not hold", ss[r.i].File)))
 		}
-		rd, err := r.e.reader(f)
+		rd, err := r.e.tables.reader(f)
 		if err != nil {
 			return r.fail(err)
 		}
@@ -699,7 +699,7 @@ func (r *runIter) settleBack(key []byte, hasKey bool) bool {
 		if !ok {
 			return r.fail(r.e.fs.Fail(fmt.Errorf("a slice of a run shows the data file %s, which the run does not hold", ss[r.i].File)))
 		}
-		rd, err := r.e.reader(f)
+		rd, err := r.e.tables.reader(f)
 		if err != nil {
 			return r.fail(err)
 		}

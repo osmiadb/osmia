@@ -220,7 +220,7 @@ func referenced(t *testing.T, e *Engine, s *manifest.State) uint64 {
 				if !ok {
 					continue
 				}
-				vr, err := e.valueReader(f)
+				vr, err := e.tables.valueReader(f)
 				if err != nil {
 					t.Fatal(err)
 				}

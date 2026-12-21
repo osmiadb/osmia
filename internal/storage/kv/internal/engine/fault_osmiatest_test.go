@@ -468,7 +468,7 @@ func TestCursorScanReverseDoesNotLoadSlicesOutsideBounds(t *testing.T) {
 		}
 		mustWrite(t, e, "batch", ops...)
 		mustFlush(t, e)
-		runs := e.state.Runs(0)
+		runs := e.versions.state.Runs(0)
 		if len(runs) != 1 || len(runs[0].Slices()) < 3 {
 			t.Fatalf("expected 1 run with >= 3 slices, got %d runs", len(runs))
 		}

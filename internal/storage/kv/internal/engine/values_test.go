@@ -127,8 +127,8 @@ func bigValues(want map[string]string, ops ...memtable.Op) map[string]string {
 // runValueRewrite runs the rewrite of the value file of the ID as the row
 // row chose it, as Step does, and returns its error.
 func runValueRewrite(e *Engine, id base.ValueFileID, row int) error {
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
+	e.steps.lock()
+	defer e.steps.unlock()
 	if err := e.rewriteValue(e.current(), step{kind: StepRewriteValue, row: row, value: id}, false, &Result{}); err != nil {
 		return err
 	}
@@ -185,7 +185,7 @@ func TestTheFlushSplitsTheGroupsThatReachTheLeastAmount(t *testing.T) {
 		if f.ReferencedBytes != f.ValueBytes || !f.RangeDeleted.IsZero() {
 			t.Errorf("the new value file %d has the estimate %d of %d bytes and the time %v, want all its bytes and no time", f.ID, f.ReferencedBytes, f.ValueBytes, f.RangeDeleted)
 		}
-		vr, err := e.valueReader(f)
+		vr, err := e.tables.valueReader(f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -212,7 +212,7 @@ func TestTheFlushSplitsTheGroupsThatReachTheLeastAmount(t *testing.T) {
 	// group b, and not the references.
 	var g []datafile.GroupBytes
 	for _, f := range e.current().Runs(0)[0].Files() {
-		rd, err := e.reader(f)
+		rd, err := e.tables.reader(f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -594,7 +594,7 @@ func TestTheRewriteOfAValueFileHasFourOutcomes(t *testing.T) {
 				if onDisk(t, mem, old.Name) {
 					t.Fatal("the old value file stayed on the disk")
 				}
-				vr, err := e.valueReader(nf)
+				vr, err := e.tables.valueReader(nf)
 				if err != nil {
 					t.Fatal(err)
 				}

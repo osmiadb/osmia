@@ -16,7 +16,7 @@ import (
 // names in the directory of the engine.
 func (e *Engine) checkTemp(names []string, open []*Snapshot) error {
 	want := map[string]bool{}
-	e.mu.Lock()
+	e.versions.mu.Lock()
 	for _, s := range open {
 		for _, h := range s.mems {
 			if h.state == moved {
@@ -24,7 +24,7 @@ func (e *Engine) checkTemp(names []string, open []*Snapshot) error {
 			}
 		}
 	}
-	e.mu.Unlock()
+	e.versions.mu.Unlock()
 	var in []string
 	if slices.Contains(names, manifest.TempDir) {
 		var err error
@@ -43,9 +43,7 @@ func (e *Engine) checkTemp(names []string, open []*Snapshot) error {
 // memory is not above PinnedMemtableMemoryMax, and the bytes of their moved
 // files are the bytes of the files in the temporary area.
 func CheckPinned(e *Engine) error {
-	e.mu.Lock()
-	memory, disk := e.pins.memory, e.pins.disk
-	e.mu.Unlock()
+	memory, disk := e.versions.pinnedBytes()
 	if limit := e.fixed.PinnedMemtableMemoryMax; memory > limit {
 		return fmt.Errorf("the pinned memtables in memory use %d bytes, above the limit of %d", memory, limit)
 	}

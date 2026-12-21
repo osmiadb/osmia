@@ -51,9 +51,7 @@ func (c *TestClock) Set(t time.Time) {
 func CheckFiles(e *Engine, open []*Snapshot) error { return e.checkFiles(open) }
 
 func (e *Engine) checkFiles(open []*Snapshot) error {
-	e.mu.Lock()
-	cur := e.state
-	e.mu.Unlock()
+	cur := e.versions.current()
 	names, err := e.fs.List(e.path)
 	if err != nil {
 		return err

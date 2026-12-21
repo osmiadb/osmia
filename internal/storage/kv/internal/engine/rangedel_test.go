@@ -59,7 +59,7 @@ func TestADeleteOfARangeIsReadAtOnceAndWaitsForTheNextFreeze(t *testing.T) {
 	mustWrite(t, e, "r2", delRange("d", "c"))
 	mustWrite(t, e, "r3", delRange("b", "c"), set("x", "3"))
 	mustWrite(t, e, "r4", set("y", "4"))
-	if e.frozen != nil || e.active.m.Last() != 4 {
+	if e.versions.frozen != nil || e.versions.active.m.Last() != 4 {
 		t.Fatal("a batch with a delete of a range froze its memtable")
 	}
 	mustContain(t, e, map[string]string{"a": "1", "c": "1", "x": "3", "y": "4"}, "b")
@@ -137,20 +137,20 @@ func TestAFreezeOfAMemtableWithADeleteOfARangeRunsAtTheEndOfTheFlushThatWaits(t 
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	waiting := e.frozen
+	waiting := e.versions.frozen
 	mustWrite(t, e, "", delRange("a", "b"))
-	second := e.active
+	second := e.versions.active
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	if e.frozen != waiting {
+	if e.versions.frozen != waiting {
 		t.Fatal("a memtable with a delete of a range froze while another memtable waited for its flush")
 	}
 	ran, err := e.Step()
 	if err != nil || !ran {
 		t.Fatalf("Step = %t, %v", ran, err)
 	}
-	if e.frozen != second {
+	if e.versions.frozen != second {
 		t.Fatal("the memtable with a delete of a range did not freeze at the end of the flush that it waited for")
 	}
 	mustSteps(t, e)
@@ -214,7 +214,7 @@ func TestTheFlushAppliesTheDeletedRangeToEachSlice(t *testing.T) {
 			t.Fatalf("Step = %t, %v", ran, err)
 		}
 	}
-	if e.frozen != nil || e.active.m.Last() != 0 {
+	if e.versions.frozen != nil || e.versions.active.m.Last() != 0 {
 		t.Fatal("the two flushes did not flush both memtables")
 	}
 
@@ -374,8 +374,8 @@ func TestAfterTheOpenAnOldTimeCountsFromTheOpen(t *testing.T) {
 // runRewrite runs the rewrite of the data file of the name, as Step does
 // after it chose it, and returns its error.
 func runRewrite(e *Engine, name base.FileName) error {
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
+	e.steps.lock()
+	defer e.steps.unlock()
 	if err := e.rewrite(e.current(), step{kind: StepRewrite, row: 7, file: name}); err != nil {
 		return err
 	}
@@ -460,9 +460,7 @@ func rewriteLevelZero(t *testing.T) error {
 	}
 	rewrites := 0
 	for {
-		e.mu.Lock()
-		cur, frozen := e.state, e.frozen != nil
-		e.mu.Unlock()
+		cur, frozen, _ := e.versions.planSnapshot()
 		st := nextStep(cur, frozen, e.tick(), e.floor, &e.fixed)
 		if st.kind == StepRewrite {
 			if st.row != 6 {

@@ -201,7 +201,7 @@ func TestAWriteWakesTheOwnerWhenItFreezes(t *testing.T) {
 	e := mustOpen(t, o)
 	value := string(make([]byte, 1000))
 	i := 0
-	for e.frozen == nil {
+	for e.versions.frozen == nil {
 		if wakes != 0 {
 			t.Fatalf("%d Writes that froze no memtable woke the owner %d times", i, wakes)
 		}
@@ -213,8 +213,8 @@ func TestAWriteWakesTheOwnerWhenItFreezes(t *testing.T) {
 	}
 	mustSteps(t, e)
 	mustWrite(t, e, "", delRange("a", "b"))
-	if wakes != 1 || e.frozen != nil {
-		t.Fatalf("after a Write with a delete of a range, Wake ran %d times, want once, and the memtable froze: %t", wakes, e.frozen != nil)
+	if wakes != 1 || e.versions.frozen != nil {
+		t.Fatalf("after a Write with a delete of a range, Wake ran %d times, want once, and the memtable froze: %t", wakes, e.versions.frozen != nil)
 	}
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
@@ -225,12 +225,12 @@ func TestAWriteWakesTheOwnerWhenItFreezes(t *testing.T) {
 	mustSteps(t, e)
 	// A Freeze that runs while a Write inserts its batch asks for a freeze
 	// that the end of the Write runs. That Write wakes the owner.
-	e.mu.Lock()
-	e.freezeWanted = true
-	e.mu.Unlock()
+	e.versions.mu.Lock()
+	e.versions.freezeWanted = true
+	e.versions.mu.Unlock()
 	mustWrite(t, e, "", set("after", "1"))
-	if e.frozen == nil || wakes != 3 {
-		t.Fatalf("after a Write that ran the freeze that a Freeze asked for, the frozen memtable is %v and Wake ran %d times, want a frozen memtable and 3", e.frozen, wakes)
+	if e.versions.frozen == nil || wakes != 3 {
+		t.Fatalf("after a Write that ran the freeze that a Freeze asked for, the frozen memtable is %v and Wake ran %d times, want a frozen memtable and 3", e.versions.frozen, wakes)
 	}
 }
 
@@ -258,7 +258,7 @@ func TestAWriteThatWaitsForAFlushTellsTheOwner(t *testing.T) {
 		e := mustOpen(t, o)
 		value := string(make([]byte, 1000))
 		i := 0
-		for e.frozen == nil || !e.active.m.Full() {
+		for e.versions.frozen == nil || !e.versions.active.m.Full() {
 			mustWrite(t, e, "", set(fmt.Sprintf("key %05d", i), value))
 			i++
 		}
@@ -305,7 +305,7 @@ func TestStatsCountTheState(t *testing.T) {
 	}
 	mustWrite(t, e, "", delRange("key 002", "key 004"), delRange("key 032", "key 034"))
 	st, err = e.Stats()
-	if err != nil || st.RangeDeletions != 2 || st.MemtableBytes <= e.active.m.Size() {
+	if err != nil || st.RangeDeletions != 2 || st.MemtableBytes <= e.versions.active.m.Size() {
 		t.Fatalf("Stats with two range deletions in the active memtable and a frozen memtable = %+v, %v", st, err)
 	}
 	if err := e.Freeze(); err != nil {

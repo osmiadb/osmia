@@ -118,7 +118,7 @@ func TestFlushWaitsForTheStepOfTheOwner(t *testing.T) {
 // fill writes batches into the active memtable until it is full.
 func fill(t *testing.T, e *Engine, prefix string) {
 	t.Helper()
-	for i := 0; !e.active.m.Full(); i++ {
+	for i := 0; !e.versions.active.m.Full(); i++ {
 		mustWrite(t, e, "", set(fmt.Sprintf("%s%04d", prefix, i), "value"))
 	}
 }
@@ -138,7 +138,7 @@ func TestAWriteWaitsWhileAMemtableWaitsForItsFlush(t *testing.T) {
 		fill(t, e, "a")
 		mustWrite(t, e, "", set("b", "1")) // freezes the full memtable
 		fill(t, e, "c")
-		full := e.active
+		full := e.versions.active
 		var writeErr error
 		written := make(chan struct{})
 		go func() {
@@ -154,7 +154,7 @@ func TestAWriteWaitsWhileAMemtableWaitsForItsFlush(t *testing.T) {
 		if !returned(written) || writeErr != nil {
 			t.Fatalf("after the flush, the Write returned: %t, with %v", returned(written), writeErr)
 		}
-		if e.frozen != nil && e.frozen != full {
+		if e.versions.frozen != nil && e.versions.frozen != full {
 			t.Fatal("the Write froze another memtable than the full one")
 		}
 		if rec, _ := e.Applied(); string(rec) != "last" {
@@ -187,20 +187,20 @@ func TestAMemtableWithTheMostRangeDeletionsFreezesBeforeTheNextWrite(t *testing.
 		}
 		go o.run(e)
 		mustWrite(t, e, "r1", set("a", "1"), delRange("x", "y"))
-		if e.frozen != nil {
+		if e.versions.frozen != nil {
 			t.Fatal("the memtable with a delete of a range froze before the next freeze")
 		}
 		if err := e.Freeze(); err != nil {
 			t.Fatal(err)
 		}
-		first := e.frozen
+		first := e.versions.frozen
 		if first == nil {
 			t.Fatal("Freeze did not freeze the memtable")
 		}
 		mustWrite(t, e, "r2", delRange("b", "c"), delRange("d", "e"), delRange("f", "g"), delRange("h", "i"), delRange("j", "k"))
-		second := e.active
-		if second.m.RangeDeletions() != 5 || e.frozen != first {
-			t.Fatalf("the batch of 5 range deletions left %d in the active memtable, and the frozen memtable changed: %t", second.m.RangeDeletions(), e.frozen != first)
+		second := e.versions.active
+		if second.m.RangeDeletions() != 5 || e.versions.frozen != first {
+			t.Fatalf("the batch of 5 range deletions left %d in the active memtable, and the frozen memtable changed: %t", second.m.RangeDeletions(), e.versions.frozen != first)
 		}
 		var writeErr error
 		written := make(chan struct{})
@@ -217,7 +217,7 @@ func TestAMemtableWithTheMostRangeDeletionsFreezesBeforeTheNextWrite(t *testing.
 		if !returned(written) || writeErr != nil {
 			t.Fatalf("after the flush, the Write returned: %t, with %v", returned(written), writeErr)
 		}
-		if e.active == second || e.active.m.Last() != 3 {
+		if e.versions.active == second || e.versions.active.m.Last() != 3 {
 			t.Fatal("the Write did not go into a new memtable")
 		}
 		if rec, _ := e.DurableApplied(); string(rec) != "r2" {

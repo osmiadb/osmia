@@ -109,10 +109,10 @@ func TestInsertIntoAFullMemtableBreaksTheEngineWithNoWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.m.m.Insert(e.seq+1, []memtable.Op{set("x", "1")}); err != nil {
+	if err := r.m.m.Insert(e.versions.seq+1, []memtable.Op{set("x", "1")}); err != nil {
 		t.Fatal(err)
 	}
-	e.seq++
+	e.versions.seq++
 	if err := r.Insert([]memtable.Op{set("a", "1")}, nil, nil); err == nil || e.fs.Err() == nil {
 		t.Fatalf("Insert into a full memtable = %v with the engine error %v, want a defect that breaks the engine", err, e.fs.Err())
 	}
@@ -141,9 +141,9 @@ func TestInsertAfterABreakTakesNoBatch(t *testing.T) {
 	if err := r.Insert([]memtable.Op{set("b", "1")}, []byte("rec"), func() { called = true }); !errors.Is(err, disk) {
 		t.Fatalf("Insert after the break = %v, want the error of the break", err)
 	}
-	if e.seq != 1 || r.m.m.Last() != 1 || len(r.m.onDurable) != 0 || e.writing || string(e.applied) != "" {
+	if e.versions.seq != 1 || r.m.m.Last() != 1 || len(r.m.onDurable) != 0 || e.versions.writing || string(e.versions.applied) != "" {
 		t.Errorf("after the refused Insert the engine has the batch %d, the memtable the batch %d, %d functions, writing %t, and the record %q, want the batch 1, no function, no write, and no record",
-			e.seq, r.m.m.Last(), len(r.m.onDurable), e.writing, e.applied)
+			e.versions.seq, r.m.m.Last(), len(r.m.onDurable), e.versions.writing, e.versions.applied)
 	}
 	if !e.Unflushed() {
 		t.Error("Unflushed is false while the batch 1 is not durable")
@@ -165,7 +165,7 @@ func TestUnflushedHoldsUntilTheFlushEndsItsCalls(t *testing.T) {
 	var e *Engine
 	var inAfterFlush bool
 	o.AfterFlush = func(uint64) {
-		inAfterFlush = e.seq > e.reported
+		inAfterFlush = e.versions.seq > e.versions.reported
 	}
 	e = mustOpen(t, o)
 	r, err := e.ReserveWrite()

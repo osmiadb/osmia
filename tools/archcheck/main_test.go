@@ -874,22 +874,71 @@ func TestTheChecksOfTheHarnessListTheirLiveImports(t *testing.T) {
 	}
 }
 
-// TestComponentEdgesAndSuiteListsMatchLiveImports ensures no unused MayUse,
-// MayTestUse, cmdInternal, generatorInternal, or checkOracles entry and no
-// rule for a missing internal/ package remains in either build tag.
-func TestComponentEdgesAndSuiteListsMatchLiveImports(t *testing.T) {
-	livePkgs := map[string]bool{}
-	liveProd := map[string]map[string]bool{}
-	liveTest := map[string]map[string]bool{}
-	liveCmd := map[string]bool{}
-	liveGenerator := map[string]bool{}
-	liveOracles := map[string]bool{}
-	add := func(m map[string]map[string]bool, owner, target string) {
-		if m[owner] == nil {
-			m[owner] = map[string]bool{}
-		}
-		m[owner][target] = true
+// TestSuiteAllowlistsAndDenyListsMatchLiveImports ensures every exact and
+// subtree entry across cmd, suite allowlists, checkOracles, and genImports
+// matches at least one live import across the default and osmiatest builds,
+// and every forbiddenLiveServer entry names a registered live component.
+func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
+	type suiteSpec struct {
+		name     string
+		matchPkg func(importPath string) bool
+		prodOnly bool
+		mapImp   func(rel string) string
+		allow    internalAllowlist
 	}
+	suites := []suiteSpec{
+		{
+			name:     "cmd",
+			matchPkg: func(ip string) bool { return isUnder(ip, "cmd") },
+			mapImp:   imported,
+			allow:    cmdAllowlist,
+		},
+		{
+			name:     "generator",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/querygen") },
+			prodOnly: true,
+			allow:    generatorAllowlist,
+		},
+		{
+			name:     "rangegen",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/rangegen") },
+			prodOnly: true,
+			allow:    rangegenInternal,
+		},
+		{
+			name:     "workload",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/harness/workload") },
+			allow:    workloadInternal,
+		},
+		{
+			name:     "history",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/harness/history") },
+			allow:    historyInternal,
+		},
+		{
+			name:     "sqlmodel",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/harness/sqlmodel") },
+			allow:    sqlmodelInternal,
+		},
+		{
+			name:     "conformance",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/conformance") },
+			allow:    conformanceInternal,
+		},
+		{
+			name:     "boundary",
+			matchPkg: func(ip string) bool { return isUnder(ip, "test/boundary") },
+			allow:    boundaryInternal,
+		},
+	}
+
+	liveSuite := make(map[string]map[string]bool, len(suites))
+	for _, s := range suites {
+		liveSuite[s.name] = map[string]bool{}
+	}
+	liveOracles := map[string]bool{}
+	liveGenImports := map[string]map[string]bool{}
+	liveInternalPkgs := map[string]bool{}
 
 	for _, tag := range tags {
 		pkgs, err := list("../..", tag)
@@ -897,85 +946,94 @@ func TestComponentEdgesAndSuiteListsMatchLiveImports(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, p := range pkgs {
-			switch {
-			case isUnder(p.ImportPath, "cmd"):
-				for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
-					if to, ok := strings.CutPrefix(imp, prefix); ok {
-						liveCmd[imported(to)] = true
+			if rel, ok := strings.CutPrefix(p.ImportPath, prefix); ok {
+				liveInternalPkgs[rel] = true
+				if isGen(rel) {
+					if liveGenImports[rel] == nil {
+						liveGenImports[rel] = map[string]bool{}
+					}
+					for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
+						if to, ok := strings.CutPrefix(imp, prefix); ok {
+							liveGenImports[rel][imported(to)] = true
+						}
 					}
 				}
-			case isUnder(p.ImportPath, "test/querygen"):
-				for _, imp := range p.Imports {
-					if to, ok := strings.CutPrefix(imp, prefix); ok {
-						liveGenerator[to] = true
-					}
-				}
-			case p.ImportPath == module+"/"+checkRootPkg:
+			}
+			if p.ImportPath == module+"/"+checkRootPkg {
 				for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
 					if to, ok := strings.CutPrefix(imp, module+"/"); ok && strings.HasPrefix(to, checkRootPkg+"/") && to != checkCorePkg {
 						liveOracles[to] = true
 					}
 				}
-			default:
-				rel, ok := strings.CutPrefix(p.ImportPath, prefix)
-				if !ok {
+			}
+			for _, s := range suites {
+				if !s.matchPkg(p.ImportPath) {
 					continue
 				}
-				livePkgs[rel] = true
-				if isTestOnly(rel) {
-					owner := imported(rel)
-					for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
-						if to, ok := strings.CutPrefix(imp, prefix); ok {
-							add(liveTest, owner, imported(to))
+				imps := p.Imports
+				if !s.prodOnly {
+					imps = slices.Concat(p.Imports, p.TestImports, p.XTestImports)
+				}
+				for _, imp := range imps {
+					if to, ok := strings.CutPrefix(imp, prefix); ok {
+						if s.mapImp != nil {
+							to = s.mapImp(to)
 						}
-					}
-					continue
-				}
-				for _, imp := range p.Imports {
-					if to, ok := strings.CutPrefix(imp, prefix); ok {
-						add(liveProd, rel, imported(to))
-					}
-				}
-				for _, imp := range slices.Concat(p.TestImports, p.XTestImports) {
-					if to, ok := strings.CutPrefix(imp, prefix); ok {
-						add(liveTest, rel, imported(to))
+						liveSuite[s.name][to] = true
 					}
 				}
 			}
 		}
 	}
 
-	for _, name := range slices.Sorted(maps.Keys(defaultRules.Components)) {
-		if !livePkgs[name] {
-			t.Errorf("component %q has no live package in either build", name)
-		}
-		comp := defaultRules.Components[name]
-		for _, target := range comp.MayUse {
-			if !liveProd[name][target] {
-				t.Errorf("component %q MayUse contains unused edge %q", name, target)
+	for _, s := range suites {
+		t.Run(s.name, func(t *testing.T) {
+			live := liveSuite[s.name]
+			for _, entry := range s.allow.exact {
+				if !live[entry] {
+					t.Errorf("%s allowlist exact entry %q matches no live import", s.name, entry)
+				}
+			}
+			for _, sub := range s.allow.subtrees {
+				if !slices.ContainsFunc(slices.Collect(maps.Keys(live)), func(imp string) bool {
+					return under(imp, []string{sub})
+				}) {
+					t.Errorf("%s allowlist subtree entry %q matches no live import", s.name, sub)
+				}
+			}
+		})
+	}
+	t.Run("checkOracles", func(t *testing.T) {
+		for _, entry := range checkOracles {
+			if !liveOracles[entry] {
+				t.Errorf("checkOracles contains unused entry %q", entry)
 			}
 		}
-		for _, target := range comp.MayTestUse {
-			if !liveTest[name][target] {
-				t.Errorf("component %q MayTestUse contains unused edge %q", name, target)
+	})
+	t.Run("genImports", func(t *testing.T) {
+		for _, genPkg := range slices.Sorted(maps.Keys(genImports)) {
+			live, ok := liveGenImports[genPkg]
+			if !ok {
+				t.Errorf("genImports references missing package %q", genPkg)
+				continue
+			}
+			for _, target := range genImports[genPkg] {
+				if !live[target] {
+					t.Errorf("genImports[%q] contains unused entry %q", genPkg, target)
+				}
 			}
 		}
-	}
-	for _, entry := range cmdInternal {
-		if !liveCmd[entry] {
-			t.Errorf("cmdInternal contains unused entry %q", entry)
+	})
+	t.Run("forbiddenLiveServer", func(t *testing.T) {
+		for _, bad := range forbiddenLiveServer {
+			if _, ok := defaultRules.Components[bad]; !ok {
+				t.Errorf("forbiddenLiveServer entry %q is not a registered component", bad)
+			}
+			if !liveInternalPkgs[bad] {
+				t.Errorf("forbiddenLiveServer entry %q has no live package in either build", bad)
+			}
 		}
-	}
-	for _, entry := range generatorInternal {
-		if !liveGenerator[entry] {
-			t.Errorf("generatorInternal contains unused entry %q", entry)
-		}
-	}
-	for _, entry := range checkOracles {
-		if !liveOracles[entry] {
-			t.Errorf("checkOracles contains unused entry %q", entry)
-		}
-	}
+	})
 }
 
 func TestDriftFindsMissingAndStaleEntries(t *testing.T) {
@@ -1103,7 +1161,8 @@ func TestHarnessIsolationDetectsDirectAndTransitiveReaches(t *testing.T) {
 		`check-allowed component "node" reaches forbidden component "node"`,
 		`check-allowed component "queryprocessor/auth" reaches forbidden component "queryprocessor/auth"`,
 	}
-	if got := harnessIsolationViolations(directRules, directAllow, forbiddenLiveServer); !slices.Equal(got, wantDirect) {
+	directForbidden := []string{"node", "queryprocessor/auth"}
+	if got := harnessIsolationViolations(directRules, directAllow, directForbidden); !slices.Equal(got, wantDirect) {
 		t.Errorf("direct violations =\n%q\nwant\n%q", got, wantDirect)
 	}
 

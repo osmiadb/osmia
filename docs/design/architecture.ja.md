@@ -533,13 +533,13 @@ osmia/
 ├── proto/                          # 公開 osmia/v1・定義 osmia/defs/v1・内部永続化 internal/v1
 ├── cmd/osmia/                      # 単一バイナリ entrypoint（サーバー / CLI）
 ├── internal/
-│   ├── format/                     # 別の版のバイナリが読む永続バイト列（colpart / ids / keyspace / logentry / shardmap）
+│   ├── format/                     # 別の版のバイナリが読む永続バイト列（colpart / keyspace / logentry / shardmap）と共通 ID 型（ids）
 │   ├── commitrequest/              # Query Processor と Adjudicator が受け渡す commit request
 │   ├── queryprocessor/             # Query Processor（sql / access / txn / catalog / account / ddl / scanplan / types / internal）
 │   ├── adjudicator/                # Adjudicator（競合検証・conflict history・mark・リーダー時計・internal）
 │   ├── journal/                    # Journal インターフェースと実装（commitlog / mem）
 │   ├── storage/                    # Storage（statemachine / kv / stream / columnar / filepool / internal）
-│   ├── delivery/                   # Stream / Queue 配送キューと公平スケジューラの配線
+│   ├── delivery/                   # Consumer / Queue / Schedule の購読・クレジット配送・リース延長
 │   ├── outbox/                     # パーティション横断の非同期 Outbox 配送配線
 │   ├── node/                       # シャードの 4 責務を束ねて起動・停止するノード配線（internal 配下に各ドメインの所有者）
 │   ├── server/                     # 単一ポート HTTP/gRPC/Connect 多重化（boot / internal）
@@ -554,7 +554,7 @@ osmia/
 │   └── gen/                        # buf・defgen の生成コード（osmia/v1 / internalv1 / defs）
 ├── spec/                           # 検証の基準データ（SDK 契約テスト spec/sdk-contract/ を含む）
 ├── tools/                          # コード生成と静的検査コマンド群
-└── test/                           # conformance / boundary / querygen / rangegen / harness（history / sqlmodel / workload / check）
+└── test/                           # conformance / boundary / querygen / rangegen / recovery / applybench / leadertime / harness（history / sqlmodel / workload / check）等
 ```
 
 * リポジトリ全体は単一の `go.mod`（`github.com/osmiadb/osmia`）で構成し、`osmia.v1` を含む Protobuf 生成コードもすべて `internal/gen` の下に置く。公式 SDK は Go（`osmiadb/osmia-go`）を含めすべて言語ごとの専用リポジトリに分離し、サーバーリポジトリから SDK への依存も、外部アプリからサーバーモジュールへの Go パッケージ依存も持たない。
@@ -566,8 +566,8 @@ osmia/
   * `internal/queryprocessor/internal/`（`holdcounter`、`idempotency`、`interactive`、`keyroute`、`multiview`、`plancache`、`sharedrefs`、`slotgate`、`snapshots`、`stepbind`）および `access/`・`sql/bind/internal/`・`txn/internal/` のサブパッケージがセッション・実行枠・計画キャッシュ・スナップショット・キー経路・型判定規則を所有する。
   * `internal/journal/commitlog/internal/`（`logstate`、`reclaim`、`segindex`、`walformat`）および `internal/storage/kv/internal/`・`internal/storage/internal/`・`internal/format/keyspace/internal/` も同様に永続化内部状態を非公開サブパッケージに閉じ込める。
   * `test/harness/check/` は共通の読み取り索引と収集器を `checkcore` に、トランザクションモデルとドメイン別検査を `txmodel`、`consumercheck`、`ddlcheck`、`fencecheck`、`idempotency`、`outboxcheck`、`probecheck`、`schedulecheck`、`sharedcheck`、`streamcheck`、`tablecheck` のサブオラクルに分離する。
-* `format` は、別の版のバイナリが読む、または書いたバイト列の定義をまとめる。WAL のエントリ（`format/logentry`）、KV Store のキー（`format/keyspace`）、列投影（`format/colpart`）、ドメイン ID 型（`format/ids`）、シャード配置表（`format/shardmap`）である。`format` の下を変えるときは、互換性を確かめる。
-* パッケージ間の依存境界、ハブの無状態性上限、ファイル行数・レシーバメソッド数上限、禁止ディレクティブ、定義テーブル網羅、インターフェース型アサーション規則、および終了処理のエラー保持規則は、文書とコードの両方に一覧を持たず、[`tools/archcheck`](../../tools/archcheck) の型付きルールと単体テストを正本として通常のビルドと `osmiatest` のビルドの両方で検査する。
+* `format` は、別の版のバイナリが読む、または書いたバイト列の定義をまとめる。WAL のエントリ（`format/logentry`）、KV Store のキー（`format/keyspace`）、列投影（`format/colpart`）、シャード配置表（`format/shardmap`）である。`format` の下を変えるときは、互換性を確かめる。なお `format/ids` は永続バイト列ではなく、パッケージをまたぐ ID・版・単位の Go 型を収める（[`tools/archcheck`](../../tools/archcheck) の Leaf 層）。
+* [`tools/archcheck`](../../tools/archcheck) が強制する各規則（[技術選定](#実装言語と最初の公式-sdk)）は、文書とコードの両方に一覧を持たず、[`tools/archcheck`](../../tools/archcheck) の型付きルールと単体テストを正本として通常のビルドと `osmiatest` のビルドの両方で検査する。
   * [責務と、その境界](#責務とその境界)で定めた 4 つの責務（Query Processor、Adjudicator、Journal、Storage）は互いのパッケージを参照せず、境界の値（`commitrequest`、`format`）だけを介して `node` が結び付ける。永続バイト列を定める `format` はどの責務にも `commitrequest` にも依存せず、キーと値を不透明なバイト列として扱う `storage/kv` は `format` に依存しない。
   * `internal/testkit`（`testkit/testport` を除く）および末尾が `test` の補助パッケージはテスト専用とし、製品コードからの参照を禁じる。またブラックボックス検証である `test/conformance` と Journal 境界検証である `test/boundary` についても、`internal/` への参照範囲を `tools/archcheck` で制限する。
 * 外部モジュールの許可リストと `CGO_ENABLED=0` の制約は、[`tools/depcheck`](../../tools/depcheck) を正本として検査する。

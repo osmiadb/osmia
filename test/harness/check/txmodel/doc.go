@@ -7,7 +7,7 @@
 //     consumer, schedule, fence, and outbox changes without mutating Model.
 //   - Model.Apply applies range deletes before point deletes and writes,
 //     projects existing rows across ALTER TABLE descriptor updates by column
-//     and struct-field IDs, and records a new tableVersion for every changed
+//     and struct-field IDs, and records a new TableVersion for every changed
 //     public table name in LSN order.
 //   - BatchRun evaluates one batch against the pre-commit snapshot without
 //     mutating Model; failed or speculative probe runs leave Model unchanged.

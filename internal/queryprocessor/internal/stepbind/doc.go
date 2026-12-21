@@ -4,7 +4,7 @@
 // Invariants:
 //   - A Resolver belongs to a single runSteps or CommitSteps attempt and is not
 //     safe for concurrent use; a new Resolver is created for each OCC retry,
-//     runAlone fallback, and CommitSteps call so no cached value escapes across
+//     runAloneBatch fallback, and CommitSteps call so no cached value escapes across
 //     attempts or snapshots.
 //   - Cached entries hold only immutable projected types.Value objects and their
 //     deterministic account.ValueMemorySize byte count, keyed by comparable

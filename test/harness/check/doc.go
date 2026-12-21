@@ -153,7 +153,7 @@
 //  1. attribute decodes each commit, finds its marker, gives it to the
 //     operation of the marker and to each send of its key, and matches the
 //     sends of each key that committed more than once to its commits
-//     (assignMultiCommitOps).
+//     (idempotency.Tracker.AssignMultiCommitOps).
 //  2. apply builds the state of the commits in their order and checks each
 //     entry against the statements of its batch, on the state before it. The
 //     floor of the reads of the SHARED tables of a commit starts at the send
@@ -162,8 +162,9 @@
 //     outbox, of the Consumers, and of the Schedules, and the plan of the
 //     serial run (SerialPlan), read the state of every commit.
 //
-// The checks of the outbox (outboxcheck.go) read the entries only of a run
-// whose history holds a request of the outbox (usesOutbox): the second pass
+// The checks of the outbox (package outboxcheck) read the entries only of a
+// run whose history holds a request of the outbox (outboxcheck.UsesOutbox):
+// the second pass
 // applies each entry to them, and the third gives them the DROP OUTBOX
 // statements of the history, each with the commit times of the requests
 // around it, and the commit time after which the history says that the
@@ -180,10 +181,10 @@
 // by AS. A commit on a Data Shard that reads a SHARED table runs so on the
 // latest Shard 0 state, or on a Shard 0 state with the names of the
 // snapshot (checkEntry), whose rows it reads by the ID of the table in the
-// columns of the state before its entry (sharedAt). When the Meta commits
-// after the snapshot change no object of the commit but the SHARED tables
-// that it reads, the commit comes before them in the serial order with its
-// own statements (linearizesBefore).
+// columns of the state before its entry (sharedcheck.SharedAt). When the
+// Meta commits after the snapshot change no object of the commit but the
+// SHARED tables that it reads, the commit comes before them in the serial
+// order with its own statements (sharedcheck.LinearizesBefore).
 //
 // The fixtures of testdata/scripts are histories of runs of scripts on a
 // server, which test/harness writes (TestCheckScriptFixtures), for the

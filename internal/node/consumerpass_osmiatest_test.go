@@ -29,12 +29,12 @@ func TestThePassEndsWhileTheFaultHoldsAnExpiry(t *testing.T) {
 		if err != nil || !st.Due || deadLetters(t, n, id) != 0 {
 			t.Fatalf("while the fault holds the expiry, the state of the deliveries is %+v, %v, and the DLQ has %d events, want a due delivery and none", st, err, deadLetters(t, n, id))
 		}
-		n.transitions.wake()
+		n.streamUpkeep.WakeTransitions()
 		if got := boundedQuiet(t, ex); got != len(n.dataShards)+1 {
 			t.Errorf("a pass with a held expiry took %d steps, want %d: one request for the Consumer", got, len(n.dataShards)+1)
 		}
 		testport.SetFault(testport.Clock, "delivery_expiry_hold", false)
-		n.transitions.wake()
+		n.streamUpkeep.WakeTransitions()
 		boundedQuiet(t, ex)
 		if got := deadLetters(t, n, id); got != 1 {
 			t.Errorf("after the fault, the DLQ has %d events, want 1", got)

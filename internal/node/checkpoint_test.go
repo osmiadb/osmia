@@ -144,7 +144,7 @@ func TestASlowSyncOfACheckpointHoldsNoApply(t *testing.T) {
 		var checkpointErr error
 		workers := testworkers.Start(2, func(i int) error {
 			if i == 0 {
-				checkpointErr = s.n.checkpoint()
+				checkpointErr = s.n.checkpointer.Checkpoint()
 				return nil
 			}
 			<-s.holding
@@ -219,7 +219,7 @@ func TestAnInstallAndACloseWaitForACheckpoint(t *testing.T) {
 				var checkpointErr, otherErr error
 				workers := testworkers.Start(2, func(i int) error {
 					if i == 0 {
-						checkpointErr = dst.n.checkpoint()
+						checkpointErr = dst.n.checkpointer.Checkpoint()
 						return nil
 					}
 					<-dst.holding
@@ -291,7 +291,7 @@ func TestADeleteOfARangeWaitsForTheNextCheckpoint(t *testing.T) {
 		}()
 		entries, _ := sizedEntries(t, 21)
 		applyEach(t, n, entries[:20])
-		if err := n.checkpoint(); err != nil {
+		if err := n.checkpointer.Checkpoint(); err != nil {
 			t.Fatalf("make a checkpoint: %v", err)
 		}
 		del, err := logentry.EncodeEntry(logentry.Entry{
@@ -313,13 +313,13 @@ func TestADeleteOfARangeWaitsForTheNextCheckpoint(t *testing.T) {
 		if err != nil || st.WriteBufferRangeDeletions != 1 || st.DeletedDataFiles != 0 {
 			t.Fatalf("before the checkpoint, the KV Store of the Global Shard has %+v, %v, want the delete in its memtable", st, err)
 		}
-		if err := n.checkpoint(); err != nil {
+		if err := n.checkpointer.Checkpoint(); err != nil {
 			t.Fatalf("make a checkpoint: %v", err)
 		}
 		if n.global.saved != 22 {
 			t.Fatalf("the checkpoint is at LSN %d, want 22", n.global.saved)
 		}
-		agg, err := n.aggregateStorageStats()
+		agg, err := n.metricsCol.Storage()
 		if err != nil || agg.WriteBufferRangeDeletions != 0 || agg.DeletedDataFiles != 1 || agg.DeletedDataOldestAge < wait || agg.DeletedDataOldestAge > wait+time.Minute {
 			t.Fatalf("after the checkpoint, the storage has %+v, %v, want one narrowed file with the age %v of the apply of the delete", agg, err, wait)
 		}

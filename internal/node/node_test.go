@@ -617,11 +617,11 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 			if err != nil {
 				t.Fatalf("open the node: %v", err)
 			}
-			if got := s.pending(); got != 0 {
+			if got := s.checkpointer.Pending(); got != 0 {
 				t.Fatalf("initial pending() = %d, want 0", got)
 			}
 			applyEach(t, s, entries[:3])
-			after3 := s.pending()
+			after3 := s.checkpointer.Pending()
 			if after3 <= 0 {
 				t.Fatalf("pending() after 3 entries = %d, want > 0", after3)
 			}
@@ -636,18 +636,18 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 			if saved != 4 {
 				t.Fatalf("saved after entry 4 = %d, want 4", saved)
 			}
-			if got := s.pending(); got != 0 {
+			if got := s.checkpointer.Pending(); got != 0 {
 				t.Fatalf("pending() after checkpoint at entry 4 = %d, want 0", got)
 			}
 			applyEach(t, s, entries[4:5])
-			if got := s.pending(); got <= 0 || got >= after3 {
+			if got := s.checkpointer.Pending(); got <= 0 || got >= after3 {
 				t.Fatalf("pending() after entry 5 = %d (after 3 = %d), want in (0, %d)", got, after3, after3)
 			}
 			if err := s.Close(t.Context(), true); err != nil {
 				t.Fatalf("close the node: %v", err)
 			}
 			if !inMem {
-				if got := s.pending(); got != 0 {
+				if got := s.checkpointer.Pending(); got != 0 {
 					t.Fatalf("pending() after Close(..., true) = %d, want 0", got)
 				}
 			}

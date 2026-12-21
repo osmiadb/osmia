@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -168,7 +169,7 @@ func TestTenShardTopologyAndDiskLayout(t *testing.T) {
 	if st := n.meta.machine.ColumnarStats(); st.Parts != 0 || st.DeletedDataParts != 0 {
 		t.Fatalf("the Columnar Store of the catalog shard has %+v, want nothing", st)
 	}
-	if _, err := n.aggregateStorageStats(); err != nil {
+	if _, err := n.metricsCol.Storage(); err != nil {
 		t.Fatalf("the metrics of the storage: %v", err)
 	}
 	if _, err := n.meta.machine.Digest(); err != nil {
@@ -411,10 +412,10 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 			t.Fatalf("insert %s #%d: %v", shardB, i, err)
 		}
 	}
-	if err := n.checkpoint(); err != nil {
+	if err := n.checkpointer.Checkpoint(); err != nil {
 		t.Fatalf("explicit checkpoint: %v", err)
 	}
-	if got := n.pending(); got != 0 {
+	if got := n.checkpointer.Pending(); got != 0 {
 		t.Fatalf("PendingBytes after checkpoint = %d, want 0", got)
 	}
 	if err := n.Close(t.Context(), true); err != nil {
@@ -653,7 +654,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	}
 
 	// Flush shard data to SSTables and read back so the shared KV pool reports non-zero cache and open files.
-	if err := n.checkpoint(); err != nil {
+	if err := n.checkpointer.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint: %v", err)
 	}
 	if _, err := executeTx(lead, t.Context(), tenantA, []queryprocessor.Step{
@@ -690,11 +691,11 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 
 	// Verify max aggregation for tx_history_bytes and snapshot_oldest_age_seconds
 	// plus sum aggregation for in-progress counters.
-	n.metricsAgg.forShard("shard_1").TxHistorySize(1024)
-	n.metricsAgg.forShard("shard_2").TxHistorySize(4096)
-	n.metricsAgg.forShard("shard_3").TxHistorySize(512)
-	n.metricsAgg.forShard("shard_1").InProgress("batch", 2)
-	n.metricsAgg.forShard("shard_2").InProgress("batch", 3)
+	n.metricsAgg.ForShard("shard_1").TxHistorySize(1024)
+	n.metricsAgg.ForShard("shard_2").TxHistorySize(4096)
+	n.metricsAgg.ForShard("shard_3").TxHistorySize(512)
+	n.metricsAgg.ForShard("shard_1").InProgress("batch", 2)
+	n.metricsAgg.ForShard("shard_2").InProgress("batch", 3)
 	lines = scrapeMetricLines(t, reg)
 	if got := lines["osmia_tx_history_bytes"]; got != "osmia_tx_history_bytes 4096" {
 		t.Errorf("osmia_tx_history_bytes = %q, want max 4096", got)
@@ -754,10 +755,10 @@ func TestNodeMetricsAggConcurrentUpdatesMatchFinalState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new metrics registry: %v", err)
 	}
-	agg := newNodeMetricsAgg(reg)
+	agg := nodemetrics.NewAggregator(reg)
 	ids := AllShardIDs()
 	if err := testworkers.Each(len(ids), func(i int) error {
-		sm := agg.forShard(ids[i])
+		sm := agg.ForShard(ids[i])
 		for iter := range 200 {
 			sm.TxHistorySize(int64((iter%5 + 1) * (i + 1) * 100))
 			sm.InProgress("QUERY", iter%4+1)

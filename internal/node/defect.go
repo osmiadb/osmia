@@ -7,16 +7,6 @@ import "github.com/osmiadb/osmia/internal/testkit/testport"
 // promise of the node, so that a test shows that a check reports the break.
 // The release build has none of them.
 const (
-	// defectConsumerColdStartIgnoresInflight makes the pass of the
-	// transitions skip the expiry of the deliveries of a Consumer whose
-	// state it has not loaded since a restart.
-	defectConsumerColdStartIgnoresInflight = "consumer_cold_start_ignores_inflight"
-	// defectScheduleFiresBeforeScheduledAt makes the pass of the
-	// transitions fire a Schedule whose next scheduled time did not come.
-	defectScheduleFiresBeforeScheduledAt = "schedule_fires_before_scheduled_at"
-	// defectScheduleFiresWhilePaused makes the pass of the transitions fire
-	// a paused Schedule.
-	defectScheduleFiresWhilePaused = "schedule_fires_while_paused"
 	// defectRouteWrongShard routes a request with a tenant ID to another
 	// Data Shard than the ShardMap gives the tenant.
 	defectRouteWrongShard = "route_tenant_to_wrong_shard"

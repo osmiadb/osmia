@@ -290,7 +290,7 @@ func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 		wakes := func(sh *shardUnit, op commitrequest.StreamOp) (map[ids.ShardID]uint64, uint64) {
 			t.Helper()
 			before, upkeep := e.WakeCounts()
-			n.wakeForWork(sh, commitrequest.Request{StreamOps: []commitrequest.StreamOp{op}}, committed, nil)
+			n.streamUpkeep.WakeForCommit(sh.id, commitrequest.Request{StreamOps: []commitrequest.StreamOp{op}}, committed, nil)
 			after, upkeepAfter := e.WakeCounts()
 			woken := map[ids.ShardID]uint64{}
 			for id, w := range after {

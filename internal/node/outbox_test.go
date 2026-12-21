@@ -555,7 +555,7 @@ func TestTheDropOfTheTargetDiscardsItsEvents(t *testing.T) {
 		if got := countKeys(t, sh, outboxkey.OutboxDestIndexAllSpan()); got != 0 {
 			t.Errorf("the sender holds %d groups after the drop of their target, want 0", got)
 		}
-		if _, discarded := n.metricsAgg.outboxOf(sh.id); discarded[metrics.OutboxTargetDropped] != 3 {
+		if _, discarded := n.metricsAgg.OutboxOf(sh.id); discarded[metrics.OutboxTargetDropped] != 3 {
 			t.Errorf("the shard counts %v discarded events, want 3 of the cause target_dropped", discarded)
 		}
 		lines := strings.Count(buf.String(), `"event":"outbox_event_discarded"`)

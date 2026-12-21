@@ -21,6 +21,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -201,7 +203,7 @@ func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, 
 	for i := range count {
 		var eid [16]byte
 		eid[0], eid[14], eid[15] = 0x01, byte(i>>8), byte(i)
-		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{
+		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{
 			EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: logentry.NewEventBytes(eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("event %d", i)))),
 		}})
 	}
@@ -219,7 +221,7 @@ func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Strea
 		var eid [16]byte
 		eid[0], eid[1], eid[14], eid[15] = 0x02, byte(at.Unix()), byte(i>>8), byte(i)
 		ops = append(ops, commitrequest.StreamEmit{
-			Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()),
+			Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()),
 			Event:    logentry.StreamEvent{EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: logentry.NewEventBytes(eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("later %d", i))))},
 			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(at.UnixMicro()), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})
@@ -267,7 +269,7 @@ func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
 		}
 	}()
 	var s streamOn
-	if s.stats, err = shardStats(v, id); err != nil {
+	if s.stats, err = streamupkeep.ShardStats(v, id); err != nil {
 		t.Fatal(err)
 	}
 	root, found, err := v.StreamRoot(logentry.StreamID(id))
@@ -405,7 +407,7 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 		if got := readStream(t, n.global, id); got.stats.VisibleCount != 3 {
 			t.Fatalf("before a snapshot, the Global Shard has %d events, want 3: the pass ran before the test woke it", got.stats.VisibleCount)
 		}
-		v, err := expiringViews{stateViews: stateViews{n.global.machine.Views()}, n: n, sh: n.global}.View()
+		v, err := expiringViews{stateViews: stateViews{n.global.machine.Views()}, wake: func() { n.streamUpkeep.WakeIfDue(n.global.id) }}.View()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -544,7 +546,7 @@ func checkDropOfAStreamDeletesItsState(t *testing.T, beforeDrop func(*Node)) {
 				t.Errorf("the stream that was not dropped has the events at %v on the shard of %q, want 2", got.live, tenant)
 			}
 		}
-		if err := n.checkpoint(); err != nil {
+		if err := n.checkpointer.Checkpoint(); err != nil {
 			t.Fatalf("checkpoint: %v", err)
 		}
 		// The stages of the Table / State layers remove the files
@@ -592,7 +594,7 @@ func TestReadStateReadsOneState(t *testing.T) {
 	}
 	mutations = append(mutations, logentry.TablePut{Key: []byte("e"), Value: []byte{}})
 	apply(1, mutations...)
-	read := stateReader(m.Views())
+	read := streamupkeep.StateReader(m.Views())
 	r, err := read(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
@@ -732,7 +734,7 @@ func TestTheMetricsOfTheDeliveriesOfAQueue(t *testing.T) {
 		if _, err := w.Next(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		got, err := n.deliveryMetrics()
+		got, err := n.metricsCol.Deliveries()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -806,7 +808,7 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := n.global.nextTransition.Load(), due.UnixMicro(); got != want {
+		if got, want := n.streamUpkeep.NextTransition(n.global.id), due.UnixMicro(); got != want {
 			t.Fatalf("the next transition of the Global Shard is at %d, want the visible_at %d", got, want)
 		}
 		before := committed(n)
@@ -820,7 +822,7 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 		if visibleOn(t, n, id, "", 1) {
 			t.Fatal("the event is visible before a pass ran")
 		}
-		v, err := expiringViews{stateViews: stateViews{n.global.machine.Views()}, n: n, sh: n.global}.View()
+		v, err := expiringViews{stateViews: stateViews{n.global.machine.Views()}, wake: func() { n.streamUpkeep.WakeIfDue(n.global.id) }}.View()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -858,7 +860,7 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 		if got := committed(n); fmt.Sprint(got) != fmt.Sprint(after) {
 			t.Errorf("a pass with no due event wrote entries: the shards are at %v, and were at %v", got, after)
 		}
-		if got := n.global.nextTransition.Load(); got != noTransition {
+		if got := n.streamUpkeep.NextTransition(n.global.id); got != streamupkeep.NoTransition {
 			t.Errorf("the next transition of the Global Shard is at %d, want none", got)
 		}
 	})

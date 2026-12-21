@@ -73,8 +73,8 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 		if _, err := clk.Advance(60 * time.Second); err != nil {
 			t.Fatal(err)
 		}
-		n.metricsAgg.forShard(sh.id).OutboxDelivered(4)
-		n.metricsAgg.forShard(sh.id).OutboxDiscarded(metrics.OutboxManualDrop, 2)
+		n.metricsAgg.ForShard(sh.id).OutboxDelivered(4)
+		n.metricsAgg.ForShard(sh.id).OutboxDiscarded(metrics.OutboxManualDrop, 2)
 		v, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: true})
 		if err != nil {
 			t.Fatal(err)

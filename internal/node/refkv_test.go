@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -684,7 +685,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 		views := sh.machine.Views()
 		ended := adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
-			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerSource(sh)),
+			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: streamupkeep.StateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
 		})
 		live := sh.adj.Swap(ended)
 		snapshot, sharedSnapshot := sh.log.CommittedLSN(), n.ref.PublishedLSN()

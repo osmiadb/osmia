@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -62,7 +63,7 @@ func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
 		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 			Stream: logentry.StreamID(q.ID),
-			Limits: adjudicatorLimits(q.Limits()),
+			Limits: consumerupkeep.AdjudicatorLimits(q.Limits()),
 			Event:  logentry.StreamEvent{EventID: [16]byte{0x07, 15: b}, Payload: logentry.NewEventBytes(eventPayload(t, q.Schema, "", bytes.Repeat([]byte{b}, size)))},
 		}},
 	})

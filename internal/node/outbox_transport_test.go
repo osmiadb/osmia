@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -13,6 +14,25 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 )
+
+type stubCommitLeader struct {
+	answers  []commitrequest.Answer
+	commits  int
+	released []logentry.Ticket
+}
+
+func (s *stubCommitLeader) Commit(_ context.Context, _ commitrequest.Request) (commitrequest.Answer, error) {
+	i := s.commits
+	s.commits++
+	if i < len(s.answers) {
+		return s.answers[i], nil
+	}
+	return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+}
+
+func (s *stubCommitLeader) Release(t logentry.Ticket) {
+	s.released = append(s.released, t)
+}
 
 func TestCommitOutboxRetriesOnAbortedAndBuildAgain(t *testing.T) {
 	for _, tc := range []struct {

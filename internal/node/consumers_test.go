@@ -25,6 +25,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -187,7 +190,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		meta, found, err := consumerMeta(v, id)
+		meta, found, err := consumerupkeep.ConsumerMeta(v, id)
 		err = errors.Join(err, v.Close())
 		if err != nil || !found || !meta.BackfillDone {
 			t.Fatalf("after the pass the state of the Consumer on the shard is %+v, %v, %v, want the backfill done", meta, found, err)
@@ -269,7 +272,7 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		views := sh.machine.Views()
 		live := sh.adj.Swap(adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clk, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
-			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerSource(sh)),
+			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: streamupkeep.StateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
 		}))
 		t.Cleanup(func() { sh.adj.Store(live) })
 		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
@@ -308,10 +311,10 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.Close()
-		if _, err := n.deliveryMetrics(); err != nil {
+		if _, err := n.metricsCol.Deliveries(); err != nil {
 			t.Fatal(err)
 		}
-		if got := n.metricsAgg.counted(id); got.Delivered != 1 {
+		if got := n.metricsAgg.Counted(id); got.Delivered != 1 {
 			t.Fatalf("the counters of the Consumer = %+v, want 1 delivery", got)
 		}
 		def.Consumers = nil
@@ -324,13 +327,10 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 			logentry.TableDelete{Key: catalog.DescriptorKey(id)},
 			logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: sdesc},
 		}, nil)
-		if _, err := n.deliveryMetrics(); err != nil {
+		if _, err := n.metricsCol.Deliveries(); err != nil {
 			t.Fatal(err)
 		}
-		n.metricsAgg.mu.Lock()
-		left := len(n.metricsAgg.consumerCounts)
-		n.metricsAgg.mu.Unlock()
-		if left != 0 {
+		if left := n.metricsAgg.ConsumerCountLen(); left != 0 {
 			t.Errorf("after the drop, the node keeps the counters of %d Consumers, want none", left)
 		}
 	})
@@ -348,23 +348,20 @@ func TestTheEmittedCounterOfADroppedStreamGoes(t *testing.T) {
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		emitEvents(t, n, def.ID, *def, "", 2)
-		if _, err := n.bufferMetrics(); err != nil {
+		if _, err := n.metricsCol.Buffers(); err != nil {
 			t.Fatal(err)
 		}
-		if got := n.metricsAgg.emittedInto(def.ID); got != 2 {
+		if got := n.metricsAgg.EmittedInto(def.ID); got != 2 {
 			t.Fatalf("the counter of the emitted events of the Stream = %d, want 2", got)
 		}
 		changeCatalog(t, n, []logentry.Mutation{
 			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "jobs")},
 			logentry.TableDelete{Key: catalog.DescriptorKey(def.ID)},
 		}, nil)
-		if _, err := n.bufferMetrics(); err != nil {
+		if _, err := n.metricsCol.Buffers(); err != nil {
 			t.Fatal(err)
 		}
-		n.metricsAgg.mu.Lock()
-		left := len(n.metricsAgg.emitted)
-		n.metricsAgg.mu.Unlock()
-		if left != 0 {
+		if left := n.metricsAgg.EmittedLen(); left != 0 {
 			t.Errorf("after the drop, the node keeps the counters of %d Streams, want none", left)
 		}
 	})
@@ -434,7 +431,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 		}
 		pausedMetric := func() bool {
 			t.Helper()
-			ds, err := n.deliveryMetrics()
+			ds, err := n.metricsCol.Deliveries()
 			if err != nil || len(ds) != 1 {
 				t.Fatalf("deliveryMetrics = %+v, %v, want the consumer", ds, err)
 			}
@@ -500,7 +497,7 @@ func pausedScheduleDef() catalog.Schedule {
 }
 
 // consumerSetOf returns the Consumers of the catalog of sh.
-func consumerSetOf(t *testing.T, sh *shardUnit) *consumerSet {
+func consumerSetOf(t *testing.T, n *Node, sh *shardUnit) *consumerupkeep.ConsumerSet {
 	t.Helper()
 	waitTestShardCatalogApplied(t, sh)
 	v, err := sh.machine.Views().View()
@@ -508,7 +505,7 @@ func consumerSetOf(t *testing.T, sh *shardUnit) *consumerSet {
 		t.Fatal(err)
 	}
 	defer func() { _ = v.Close() }()
-	set, err := sh.consumers.at(v)
+	set, err := n.consumerUpkeep.SetAt(sh.id, v)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,12 +522,12 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
 		id := createSchedule(t, n, "billing", pausedScheduleDef())
-		c, ok := consumerSetOf(t, n.global).Consumer(id)
+		c, ok := consumerSetOf(t, n, n.global).Consumer(id)
 		if !ok || !c.IsQueue || !c.Limits.IsSchedule || c.Paused || c.Name.String() != "public.billing" {
 			t.Fatalf("the Global Shard has the Schedule as %+v, %v, want a Queue of ticks that is not paused", c, ok)
 		}
 		for _, sh := range n.dataShards {
-			if _, ok := consumerSetOf(t, sh).Consumer(id); ok != (sh == n.global) {
+			if _, ok := consumerSetOf(t, n, sh).Consumer(id); ok != (sh == n.global) {
 				t.Errorf("the shard %q has the Schedule: %v, want it on the Global Shard alone", sh.id, ok)
 			}
 		}
@@ -606,7 +603,7 @@ func TestTheConsumerSetOfEachDataShardHasThePauseOfTheOutbox(t *testing.T) {
 		paused := func() map[string]bool {
 			got := map[string]bool{}
 			for _, sh := range n.dataShards {
-				set, err := n.consumerSource(sh)(t.Context(), 0)
+				set, err := n.consumerUpkeep.Source(sh.id)(t.Context(), 0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -641,21 +638,21 @@ func TestTheOutboxCountersAddUpTheEntriesOfEachShard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agg := newNodeMetricsAgg(reg)
-	one, two := agg.forShard("shard_1"), agg.forShard("global")
+	agg := nodemetrics.NewAggregator(reg)
+	one, two := agg.ForShard("shard_1"), agg.ForShard("global")
 	one.OutboxDelivered(2)
 	one.OutboxDelivered(3)
 	one.OutboxDiscarded("target_dropped", 4)
 	one.OutboxDiscarded("manual_drop", 1)
 	one.OutboxDiscarded("target_dropped", 1)
 	two.OutboxDelivered(7)
-	if d, x := agg.outboxOf("shard_1"); d != 5 || !maps.Equal(x, map[string]uint64{"target_dropped": 5, "manual_drop": 1}) {
+	if d, x := agg.OutboxOf("shard_1"); d != 5 || !maps.Equal(x, map[string]uint64{"target_dropped": 5, "manual_drop": 1}) {
 		t.Errorf("the counters of shard_1 = %d delivered, %v discarded, want 5 and target_dropped 5, manual_drop 1", d, x)
 	}
-	if d, x := agg.outboxOf("global"); d != 7 || len(x) != 0 {
+	if d, x := agg.OutboxOf("global"); d != 7 || len(x) != 0 {
 		t.Errorf("the counters of global = %d delivered, %v discarded, want 7 and none", d, x)
 	}
-	if d, x := agg.outboxOf("shard_2"); d != 0 || len(x) != 0 {
+	if d, x := agg.OutboxOf("shard_2"); d != 0 || len(x) != 0 {
 		t.Errorf("the counters of shard_2, which recorded nothing, = %d delivered, %v discarded, want none", d, x)
 	}
 }

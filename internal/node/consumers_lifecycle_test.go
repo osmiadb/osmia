@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -366,7 +367,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		meta, found, err := consumerMeta(v, cid)
+		meta, found, err := consumerupkeep.ConsumerMeta(v, cid)
 		_ = v.Close()
 		if err != nil || !found || meta.ShardInProcessCount != 1 {
 			t.Fatalf("after orphan w1: meta=%+v found=%v err=%v, want ShardInProcessCount=1", meta, found, err)
@@ -611,7 +612,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m, found, err := consumerMeta(v, id)
+			m, found, err := consumerupkeep.ConsumerMeta(v, id)
 			_ = v.Close()
 			if err != nil || !found {
 				t.Fatalf("consumerMeta(%d) = %+v, %v, %v", id, m, found, err)

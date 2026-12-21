@@ -34,11 +34,12 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		var hookErr error
 		emitted := false
-		hook := func(sh *shardUnit, _ commitrequest.Answer) {
-			if sh != n.global || emitted {
+		n.consumerUpkeep.SetAfterDeliverHook(func(shID ids.ShardID, _ commitrequest.Answer) {
+			if shID != n.global.id || emitted {
 				return
 			}
 			emitted = true
+			sh := n.byID[shID]
 			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Payload: logentry.NewEventBytes(eventPayload(t, def.Schema, "", []byte("late")))}}
 			ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
 			if err == nil && ans.Kind == commitrequest.Committed {
@@ -46,9 +47,8 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 			} else {
 				hookErr = fmt.Errorf("emit in the hook = %+v: %w", ans, err)
 			}
-		}
-		n.hooks.afterConsumerDeliver.Store(&hook)
-		t.Cleanup(func() { n.hooks.afterConsumerDeliver.Store(nil) })
+		})
+		t.Cleanup(func() { n.consumerUpkeep.SetAfterDeliverHook(nil) })
 		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)

@@ -10,6 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -38,12 +40,12 @@ func TestAScheduledEventAfterAPromoteThatAnotherRequestRanBecomesVisible(t *test
 		ex.RunUntilQuiet()
 		advance(t, clk, 1100*time.Millisecond)
 		stepBehindClient(t, n, ex, sh, clientEmit(sh, def.ID, *def))
-		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.transitions.finished(passWork{promoteWork, def.ID}) {
-			t.Fatalf("after the step, the stream has %d visible events, and the promote is finished: %t; want the event of the client and the first scheduled event, and a finished promote", got, n.transitions.finished(passWork{promoteWork, def.ID}))
+		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.streamUpkeep.TransitionsPass().Finished(streamupkeep.Work{Kind: streamupkeep.PromoteWork, ID: def.ID}) {
+			t.Fatalf("after the step, the stream has %d visible events, and the promote is finished: %t; want the event of the client and the first scheduled event, and a finished promote", got, n.streamUpkeep.TransitionsPass().Finished(streamupkeep.Work{Kind: streamupkeep.PromoteWork, ID: def.ID}))
 		}
 		advance(t, clk, 500*time.Millisecond)
 		ex.RunUntilQuiet()
-		n.wakeTransitions(sh)
+		n.streamUpkeep.WakeIfDue(sh.id)
 		ex.RunUntilQuiet()
 		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 3 {
 			t.Errorf("the second scheduled event came at T0+1.5s, and the stream has %d visible events at T0+1.6s, want 3", got)
@@ -69,12 +71,12 @@ func TestAnEventThatExpiresAfterAnExpiryThatAnotherRequestRanLeaves(t *testing.T
 		ex.RunUntilQuiet()
 		advance(t, clk, 600*time.Millisecond)
 		stepBehindClient(t, n, ex, sh, clientEmit(sh, def.ID, def))
-		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.transitions.finished(passWork{expireWork, def.ID}) {
-			t.Fatalf("after the step, the stream has %d visible events, and the expiry is finished: %t; want the second event and the event of the client, and a finished expiry", got, n.transitions.finished(passWork{expireWork, def.ID}))
+		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 2 || !n.streamUpkeep.TransitionsPass().Finished(streamupkeep.Work{Kind: streamupkeep.ExpireWork, ID: def.ID}) {
+			t.Fatalf("after the step, the stream has %d visible events, and the expiry is finished: %t; want the second event and the event of the client, and a finished expiry", got, n.streamUpkeep.TransitionsPass().Finished(streamupkeep.Work{Kind: streamupkeep.ExpireWork, ID: def.ID}))
 		}
 		advance(t, clk, 500*time.Millisecond)
 		ex.RunUntilQuiet()
-		n.wakeTransitions(sh)
+		n.streamUpkeep.WakeIfDue(sh.id)
 		ex.RunUntilQuiet()
 		if got := readStream(t, sh, def.ID).stats.VisibleCount; got != 1 {
 			t.Errorf("the second event was too old at T0+1.4s, and the stream has %d visible events at T0+1.5s, want the event of the client alone", got)
@@ -106,8 +108,8 @@ func stepBehindClient(t *testing.T, n *Node, ex *background.Executor, sh *shardU
 		t.Fatalf("the request of the client = %+v, %v", ans, err)
 	}
 	sh.adj.Load().Release(ans.Ticket)
-	if name := <-ran; name != n.transitions.name {
-		t.Fatalf("the step that ran is of %q, want %q", name, n.transitions.name)
+	if name := <-ran; name != n.streamUpkeep.TransitionsPass().Name() {
+		t.Fatalf("the step that ran is of %q, want %q", name, n.streamUpkeep.TransitionsPass().Name())
 	}
 	if err := n.waitShardApplied(t.Context(), sh); err != nil {
 		t.Fatal(err)
@@ -121,7 +123,7 @@ func clientEmit(sh *shardUnit, id catalog.ObjectID, def catalog.Stream) func(lsn
 		var eid [16]byte
 		eid[0] = 0x05
 		return commitrequest.Request{Snapshot: lsn, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, Payload: logentry.NewEventBytes([]byte("client"))}},
+			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, Payload: logentry.NewEventBytes([]byte("client"))}},
 		}}
 	}
 }
@@ -133,7 +135,7 @@ func emitOne(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 	var eid [16]byte
 	eid[0], eid[15] = 0x07, i
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
-		commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, Payload: logentry.NewEventBytes([]byte("event"))}},
+		commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, Payload: logentry.NewEventBytes([]byte("event"))}},
 	}})
 }
 
@@ -147,31 +149,10 @@ func emitAt(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Stream
 		var eid [16]byte
 		eid[0], eid[15] = 0x06, byte(i)
 		ops = append(ops, commitrequest.StreamEmit{
-			Stream: logentry.StreamID(id), Limits: adjudicatorLimits(def.Limits()),
+			Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()),
 			Event:    logentry.StreamEvent{EventID: eid, Payload: logentry.NewEventBytes([]byte("later"))},
 			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(at.UnixMicro()), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
-}
-
-func TestStreamTimesNextExpiryWithOptVal(t *testing.T) {
-	const maxAge = ids.DurationMicros(500)
-
-	st := streamTimes{oldest: opt.Some(ids.EpochMicros(1000)), next: opt.Some(ids.EpochMicros(400))}
-	if at, ok := st.nextExpiry(maxAge); !ok || at != 900 {
-		t.Errorf("nextExpiry with oldest=1000, next=400, maxAge=500 = (%d, %t), want (900, true)", at, ok)
-	}
-	if at, ok := (streamTimes{oldest: opt.Some(ids.EpochMicros(1000))}).nextExpiry(maxAge); !ok || at != 1500 {
-		t.Errorf("nextExpiry with oldest=1000 only = (%d, %t), want (1500, true)", at, ok)
-	}
-	if at, ok := (streamTimes{next: opt.Some(ids.EpochMicros(700))}).nextExpiry(maxAge); !ok || at != 1200 {
-		t.Errorf("nextExpiry with next=700 only = (%d, %t), want (1200, true)", at, ok)
-	}
-	if at, ok := (streamTimes{}).nextExpiry(maxAge); ok || at != 0 {
-		t.Errorf("nextExpiry with no timestamps = (%d, %t), want (0, false)", at, ok)
-	}
-	if at, ok := (streamTimes{oldest: opt.Some(ids.EpochMicros(math.MaxInt64 - 100))}).nextExpiry(maxAge); ok || at != 0 {
-		t.Errorf("nextExpiry overflowing MaxInt64 = (%d, %t), want (0, false)", at, ok)
-	}
 }

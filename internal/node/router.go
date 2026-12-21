@@ -2,15 +2,20 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
@@ -167,4 +172,90 @@ func (r *nodeRouter) DropOutbox(ctx context.Context, d queryprocessor.OutboxDrop
 		out[i] = queryprocessor.ShardDiscardCount{ShardID: c.ShardID, Count: c.Count}
 	}
 	return out, nil
+}
+
+func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
+	view, err := n.meta.machine.Views().View()
+	if err != nil {
+		return shardmap.Map{}, err
+	}
+	key := keyspace.ShardMapKey()
+	val, found, gerr := view.Get(key)
+	catVer := view.CatalogVersion()
+	lsn := view.LSN()
+	gerr = errors.Join(gerr, view.Close())
+	if gerr != nil {
+		return shardmap.Map{}, gerr
+	}
+	if found {
+		sm, err := shardmap.Unmarshal(val)
+		if err != nil {
+			return shardmap.Map{}, diskerr.Corrupted(fmt.Errorf("decode shard map from meta: %w", err))
+		}
+		if err := n.validateShardMapOwnership(sm); err != nil {
+			return shardmap.Map{}, diskerr.Corrupted(err)
+		}
+		return sm, nil
+	}
+	sm := shardmap.Default()
+	data, err := shardmap.Marshal(sm)
+	if err != nil {
+		return shardmap.Map{}, err
+	}
+	if err := n.validateShardMapOwnership(sm); err != nil {
+		return shardmap.Map{}, err
+	}
+	unexpected := func(ans commitrequest.Answer) error {
+		if ans.Err != nil {
+			return ans.Err
+		}
+		return fmt.Errorf("persist initial shard map got answer %d", ans.Kind)
+	}
+	if _, err := (shardcommit.Committer{
+		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
+		Build: func(context.Context) (commitrequest.Request, error) {
+			return commitrequest.Request{
+				Snapshot:           lsn,
+				Reads:              []commitrequest.Range{commitrequest.Point(key)},
+				Writes:             []commitrequest.Range{commitrequest.Point(key)},
+				Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
+				BaseCatalogVersion: ids.CatalogVersion(catVer),
+			}, nil
+		},
+		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
+			select {
+			case <-n.meta.machine.Views().Wait(ans.LSN):
+				return nil
+			case <-n.stopCh:
+				return n.failureErr()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+		Unknown:      shardcommit.UnknownErr,
+		BeforeCommit: nil,
+	}).CommitOnce(ctx, shardcommit.SingleShot{
+		OnAborted:    unexpected,
+		OnBuildAgain: func(_ context.Context, ans commitrequest.Answer) error { return unexpected(ans) },
+	}); err != nil {
+		return shardmap.Map{}, err
+	}
+	return sm, nil
+}
+
+func (n *Node) validateShardMapOwnership(sm shardmap.Map) error {
+	if err := sm.Validate(); err != nil {
+		return err
+	}
+	for _, r := range sm.Ranges {
+		if n.byID[r.ShardID] == nil {
+			return fmt.Errorf("shard map range [%d, %d) references missing shard %q", r.Start, r.End, r.ShardID)
+		}
+	}
+	for _, sid := range sm.Pins {
+		if n.byID[sid] == nil {
+			return fmt.Errorf("shard map pin for a tenant references missing shard %q", sid)
+		}
+	}
+	return nil
 }

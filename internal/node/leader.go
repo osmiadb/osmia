@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
@@ -181,7 +182,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		return err
 	}
 	var adjM adjudicator.Metrics
-	if sm := n.metricsAgg.forShard(sh.id); sm != nil {
+	if sm := n.metricsAgg.ForShard(sh.id); sm != nil {
 		adjM = sm
 	}
 	c := adjudicator.Config{
@@ -201,13 +202,14 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		FenceChanged:   n.fenceChanged(sh),
 		Metrics:        adjM,
 		ReadChunk:      queryprocessor.ReadChunk(state),
-		ReadState:      stateReader(views),
+		ReadState:      streamupkeep.StateReader(views),
 	}
 	if sh != n.meta {
+		shID := sh.id
 		c.Consumers = opt.Some(adjudicator.ConsumersConfig{
-			Source:  n.consumerSource(sh),
-			Ready:   n.consumersReady(sh),
-			NextDue: func(at ids.EpochMicros) { n.noteTransition(sh, at) },
+			Source:  n.consumerUpkeep.Source(shID),
+			Ready:   func(consumers []ids.ObjectID) { n.consumers.Ready(shID, consumers) },
+			NextDue: func(at ids.EpochMicros) { n.streamUpkeep.NoteTransition(shID, at) },
 		})
 	}
 	if sh == n.global {
@@ -272,8 +274,8 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
 				return err
 			}
 			n.outbox.Reset(sh.id)
-			n.transitions.wake()
-			n.retirement.wake()
+			n.streamUpkeep.WakeTransitions()
+			n.streamUpkeep.WakeRetirement()
 			n.removal.Wake()
 			n.outbox.WakeShard(sh.id)
 		}
@@ -469,4 +471,73 @@ func (n *Node) waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target lo
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// shardAdjudicator is the Adjudicator of a shard as its Query Processor uses
+// it: a commit of a Tenant Shard that read SHARED tables checks its reads
+// of them against the projection first, and a commit that leaves work for the
+// pass of the transitions wakes it.
+type shardAdjudicator struct {
+	termAdjudicator
+}
+
+func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	release, err := a.n.outboxGate.Quiesce(ctx, req)
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
+	defer release()
+	var ans commitrequest.Answer
+	if len(req.SharedReads) > 0 && a.sh != a.n.global {
+		var adj *adjudicator.Adjudicator
+		if adj, err = a.sh.leading(); err == nil {
+			ans, err = a.n.refSrc.CommitShared(ctx, a.sh.machine.Views().Wait, adj, req, adj.Commit, a.n.refSrc.CatchUp)
+		}
+	} else {
+		ans, err = a.termAdjudicator.Commit(ctx, req)
+	}
+	a.n.streamUpkeep.WakeForCommit(a.sh.id, req, ans, err)
+	a.n.outboxGate.InvalidateCommit(req, ans, err)
+	return ans, err
+}
+
+func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return nil, err
+	}
+	r, err := adj.Alone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return shardAlone{Alone: r, adj: adj, a: a}, nil
+}
+
+// shardAlone is a run alone of a shard: its commit checks the reads of
+// SHARED tables as a commit of shardAdjudicator does, and its commit that
+// leaves work for the pass of the transitions wakes it.
+//
+// A run alone holds the Adjudicator's serial token, so a commit that read
+// SHARED tables catches up the projection through Alone.Outside and rechecks
+// its reads against the shard's entries after reacquiring the token; waiting
+// for the Global Shard while holding the token would deadlock.
+type shardAlone struct {
+	*adjudicator.Alone
+	adj *adjudicator.Adjudicator
+	a   shardAdjudicator
+}
+
+func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	var ans commitrequest.Answer
+	var err error
+	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
+		catchUp := func(ctx context.Context) error { return r.Outside(ctx, r.a.n.refSrc.CatchUp) }
+		ans, err = r.a.n.refSrc.CommitShared(ctx, r.a.sh.machine.Views().Wait, r.adj, req, r.Alone.Commit, catchUp)
+		r.End()
+	} else {
+		ans, err = r.Alone.Commit(ctx, req)
+	}
+	r.a.n.streamUpkeep.WakeForCommit(r.a.sh.id, req, ans, err)
+	r.a.n.outboxGate.InvalidateCommit(req, ans, err)
+	return ans, err
 }

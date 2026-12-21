@@ -66,7 +66,7 @@ func lagAndCatchUp(c *simCluster) lagged {
 	if err != nil || !meta.DDL {
 		t.Fatalf("the last DDL = %+v, %v", meta, err)
 	}
-	if err := c.nodes[1].n.checkpoint(); err != nil {
+	if err := c.nodes[1].n.checkpointer.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint node 1: %v", err)
 	}
 
@@ -229,7 +229,7 @@ func TestANewNodeCatchesUpByASnapshotAndLeads(t *testing.T) {
 		ta, tb, _, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
 		c.mustExec(p1, tb, "INSERT INTO kv (id, v) VALUES (2, 20)")
-		if err := c.nodes[1].n.checkpoint(); err != nil {
+		if err := c.nodes[1].n.checkpointer.Checkpoint(); err != nil {
 			t.Fatalf("checkpoint node 1: %v", err)
 		}
 		const added = sim.NodeID(4)

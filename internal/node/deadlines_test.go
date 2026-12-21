@@ -14,6 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -46,7 +48,7 @@ func settleOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id 
 		Stream: stream, Consumer: ids.ObjectID(id), Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 		Action: action, Delay: delayOf(delay), LatestMicros: testLatestTimestampMicros,
 	}
-	if _, err := n.consumerCommit(t.Context(), sh, op); err != nil {
+	if _, err := n.consumerUpkeep.Commit(t.Context(), sh.id, op); err != nil {
 		t.Fatal(err)
 	}
 	waitTestShardApplied(t, sh, sh.log.CommittedLSN())
@@ -161,7 +163,9 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		id := createSchedule(t, n, "tick", s)
 		at := clk.Now().Truncate(time.Minute).Add(time.Minute)
 		return at, func() bool {
-			st := readState(t, n.global, func(v *statemachine.View) (streamkey.ScheduleState, error) { return readScheduleState(v, id) })
+			st := readState(t, n.global, func(v *statemachine.View) (streamkey.ScheduleState, error) {
+				return consumerupkeep.ReadScheduleState(v, id)
+			})
 			return st.HasLastScheduled && st.LastScheduledMicros == ids.EpochMicros(at.UnixMicro())
 		}
 	},
@@ -204,8 +208,8 @@ func TestThePassRunsAtEachKindOfDeadline(t *testing.T) {
 				if ran() {
 					t.Fatalf("the transition of the deadline at %s ran before it", at)
 				}
-				if n.transitions.after(sweepInterval).Before(at.Add(time.Microsecond)) {
-					t.Fatalf("the last pass started at %s, so the sweep comes before the deadline at %s", n.transitions.started, at)
+				if n.streamUpkeep.TransitionsPass().After(streamupkeep.SweepInterval).Before(at.Add(time.Microsecond)) {
+					t.Fatalf("the last pass started at %s, so the sweep comes before the deadline at %s", n.streamUpkeep.TransitionsPass().Started(), at)
 				}
 				advance(t, clk, time.Microsecond)
 				boundedQuiet(t, ex)

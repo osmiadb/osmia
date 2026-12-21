@@ -418,7 +418,7 @@ func (n *Node) columnarMustStats(t *testing.T) metrics.Columnar {
 // checkpointNow makes a checkpoint of each shard of n.
 func (n *Node) checkpointNow(t *testing.T) {
 	t.Helper()
-	if err := n.checkpoint(); err != nil {
+	if err := n.checkpointer.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
 }

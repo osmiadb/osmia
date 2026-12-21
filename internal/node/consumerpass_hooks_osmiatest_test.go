@@ -52,12 +52,11 @@ func TestARequestOfAConsumerCommitsAtASnapshotBeforeTheTerm(t *testing.T) {
 		n := reopenedNode(t, Options{Clock: hooked, Executor: ex})
 		stream, id := deliveryConsumer(t, n, consumerDef().AckWait, consumerDef().MaxDeliver, 2)
 		var reads []commitrequest.Range
-		hook := func(_ *shardUnit, req *commitrequest.Request) { req.Snapshot, req.Reads = 0, reads }
-		n.hooks.beforeConsumerCommit.Store(&hook)
-		t.Cleanup(func() { n.hooks.beforeConsumerCommit.Store(nil) })
+		n.consumerUpkeep.SetBeforeCommitHook(func(_ ids.ShardID, req *commitrequest.Request) { req.Snapshot, req.Reads = 0, reads })
+		t.Cleanup(func() { n.consumerUpkeep.SetBeforeCommitHook(nil) })
 		deliverOne(t, n, stream, id)
 		reads = []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}}
-		_, err := n.consumerCommit(t.Context(), n.global, commitrequest.ConsumerDeliver{Stream: stream, Consumer: ids.ObjectID(id), Max: 1})
+		_, err := n.consumerUpkeep.Commit(t.Context(), n.global.id, commitrequest.ConsumerDeliver{Stream: stream, Consumer: ids.ObjectID(id), Max: 1})
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.LeaderUnavailable {
 			t.Fatalf("a request of a consumer that aborts = %v, want LEADER_UNAVAILABLE", err)
 		}

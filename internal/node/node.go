@@ -162,7 +162,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -171,14 +170,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
-	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -189,9 +186,13 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
+	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -294,22 +295,6 @@ type shardUnit struct {
 	// Lead.
 	watch *background.Stage
 	proc  *queryprocessor.Processor
-	// nextTransition is the time, in microseconds since the Unix epoch, of
-	// the next transition of the shard, as the last pass of the transitions
-	// saw it, or noTransition. noted is the earliest deadline that a commit
-	// on the shard left since the pass last read the shard, or
-	// noTransition.
-	nextTransition atomic.Int64
-	noted          atomic.Int64
-	// consumers keeps the Consumers of the catalog of the shard.
-	consumers shardConsumers
-}
-
-// transitionAt returns the time of the next transition of sh, in
-// microseconds since the Unix epoch: the earlier of nextTransition and
-// noted.
-func (sh *shardUnit) transitionAt() int64 {
-	return min(sh.nextTransition.Load(), sh.noted.Load())
 }
 
 func (sh *shardUnit) catalogVersion() logentry.LSN {
@@ -351,9 +336,13 @@ type Node struct {
 	syncer     *catsync.Syncer
 	metaAdj    *catsync.MetaAdjudicator
 	// ref is the projection of the SHARED tables of the Global Shard.
-	ref        *refkv.Store
-	refSrc     refkv.Source
-	metricsAgg *nodeMetricsAgg
+	ref            *refkv.Store
+	refSrc         refkv.Source
+	metricsAgg     *nodemetrics.Aggregator
+	metricsCol     *nodemetrics.Collector
+	checkpointer   *checkpointer.Checkpointer
+	streamUpkeep   *streamupkeep.Runner
+	consumerUpkeep *consumerupkeep.Runner
 	// clock is the LeaderClock of the terms of the shards, as termClock
 	// gives it.
 	clockMu sync.Mutex
@@ -379,27 +368,11 @@ type Node struct {
 	// gave one.
 	ownExecutor *background.Executor
 
-	// The tasks of the node, as tasks.go says: checkpointTask makes the
-	// checkpoint by time, removal removes the expired records of the
-	// idempotency keys, and transitions and retirement run the passes of the
-	// Streams. Lead registers removal and the passes.
-	checkpointTask          *background.Task
-	removal                 *background.Task
-	transitions, retirement shardPass
+	// removal removes expired records of idempotency keys. Lead registers it.
+	removal *background.Task
 
-	// streamDefs keeps the Streams of the catalog for the passes of the
-	// transitions and of the retirement.
-	streamDefs streamCatalog
-
-	// checkpointTurn holds a token while a checkpoint runs, or an install
-	// of a snapshot replaces the State Machine. It is a channel and not a
-	// mutex, so that a test in a bubble of testing/synctest sees a wait for
-	// it as durable.
-	checkpointTurn chan struct{}
 	// hooks holds test-only hooks (zero bytes in release builds).
 	hooks faultHooks
-	dueMu sync.Mutex
-	due   time.Time
 }
 
 // Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines
@@ -556,11 +529,10 @@ func open(o Options) (*Node, error) {
 			saved = machines[i].AppliedLSN()
 		}
 		shards = append(shards, &shardUnit{
-			id:        id,
-			log:       StopOnFailure(logs[i], o.Stop),
-			machine:   machines[i],
-			saved:     saved,
-			consumers: shardConsumers{global: id == shardmap.GlobalID},
+			id:      id,
+			log:     StopOnFailure(logs[i], o.Stop),
+			machine: machines[i],
+			saved:   saved,
 		})
 	}
 	if firstErr != nil {
@@ -628,29 +600,22 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		}
 	}
 	n := &Node{
-		cluster:        cl,
-		pool:           pool,
-		memory:         memory,
-		colCache:       colCache,
-		catalogs:       catalog.NewVersions(),
-		shards:         shards,
-		byID:           byID,
-		meta:           byID[shardmap.MetaID],
-		global:         byID[shardmap.GlobalID],
-		ref:            ref,
-		dataShards:     dataShards,
-		durable:        durable,
-		amount:         o.CheckpointAmount,
-		failed:         failed,
-		stopCh:         make(chan struct{}),
-		o:              o,
-		transitions:    shardPass{name: "stream transitions"},
-		retirement:     shardPass{name: "position retirement"},
-		checkpointTurn: make(chan struct{}, 1),
-	}
-	for _, sh := range shards {
-		sh.nextTransition.Store(noTransition)
-		sh.noted.Store(noTransition)
+		cluster:    cl,
+		pool:       pool,
+		memory:     memory,
+		colCache:   colCache,
+		catalogs:   catalog.NewVersions(),
+		shards:     shards,
+		byID:       byID,
+		meta:       byID[shardmap.MetaID],
+		global:     byID[shardmap.GlobalID],
+		ref:        ref,
+		dataShards: dataShards,
+		durable:    durable,
+		amount:     o.CheckpointAmount,
+		failed:     failed,
+		stopCh:     make(chan struct{}),
+		o:          o,
 	}
 	n.router = newNodeRouter(n)
 	n.consumers = delivery.New(delivery.Config{
@@ -693,9 +658,38 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	})
 	catShards := make([]catsync.Shard, len(n.dataShards))
 	colShards := make([]colbuild.Shard, len(n.dataShards))
+	streamShards := make([]streamupkeep.Shard, len(n.dataShards))
+	consumerShards := make([]consumerupkeep.Shard, len(n.dataShards))
+	metricDataShards := make([]nodemetrics.Shard, len(n.dataShards))
+	cpShards := make([]checkpointer.Shard, len(n.shards))
+	metricAllShards := make([]nodemetrics.Shard, len(n.shards))
 	allMachines := make([]*statemachine.Machine, len(n.shards))
 	for i, sh := range n.shards {
 		allMachines[i] = sh.machine
+		cpShards[i] = checkpointer.Shard{
+			ID:           sh.id,
+			IsGlobal:     sh == n.global,
+			Machine:      sh.machine,
+			CommittedLSN: sh.log.CommittedLSN,
+			Checkpointed: sh.log.Checkpointed,
+			LockApply: func() func() {
+				sh.applyMu.Lock()
+				return sh.applyMu.Unlock
+			},
+			Saved:    func() logentry.LSN { return sh.saved },
+			SetSaved: func(lsn logentry.LSN) { sh.saved = lsn },
+		}
+		metricAllShards[i] = nodemetrics.Shard{
+			ID:             sh.id,
+			Machine:        sh.machine,
+			CatalogVersion: sh.catalogVersion,
+			OldestSnapshotAge: func() time.Duration {
+				if sh.proc == nil {
+					return 0
+				}
+				return sh.proc.Snapshots().OldestAge()
+			},
+		}
 	}
 	for i, sh := range n.dataShards {
 		catShards[i] = catsync.Shard{
@@ -707,6 +701,49 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			View:               sh.machine.Views().View,
 			WaitCatalogApplied: func(ctx context.Context) error { return n.waitShardCatalogApplied(ctx, sh) },
 			WaitAppliedLSN:     func(ctx context.Context, target logentry.LSN) error { return n.waitShardAppliedLSN(ctx, sh, target) },
+		}
+		streamShards[i] = streamupkeep.Shard{
+			ID:           sh.id,
+			IsGlobal:     sh == n.global,
+			Machine:      sh.machine,
+			CommittedLSN: sh.log.CommittedLSN,
+			Leading:      func() (shardcommit.Leader, error) { return sh.leading() },
+			LeaderTime: func() (time.Time, error) {
+				adj, err := sh.leading()
+				if err != nil {
+					return time.Time{}, err
+				}
+				return adj.LeaderTime(), nil
+			},
+			HasLeader:   func() bool { return sh.adj.Load() != nil },
+			WaitApplied: func(ctx context.Context) error { return n.waitShardApplied(ctx, sh) },
+		}
+		consumerShards[i] = consumerupkeep.Shard{
+			ID:             sh.id,
+			IsGlobal:       sh == n.global,
+			Machine:        sh.machine,
+			CommittedLSN:   sh.log.CommittedLSN,
+			CatalogVersion: sh.catalogVersion,
+			Leading:        func() (shardcommit.Leader, error) { return sh.leading() },
+			ConsumerState: func(ctx context.Context, id ids.ObjectID) (adjudicator.ConsumerState, error) {
+				adj, err := sh.leading()
+				if err != nil {
+					return adjudicator.ConsumerState{}, err
+				}
+				return adj.ConsumerState(ctx, id)
+			},
+			WaitCatalogApplied: func(ctx context.Context) error { return n.waitShardCatalogApplied(ctx, sh) },
+		}
+		metricDataShards[i] = nodemetrics.Shard{
+			ID:             sh.id,
+			Machine:        sh.machine,
+			CatalogVersion: sh.catalogVersion,
+			OldestSnapshotAge: func() time.Duration {
+				if sh.proc == nil {
+					return 0
+				}
+				return sh.proc.Snapshots().OldestAge()
+			},
 		}
 		freeSpace := func() (opt.Val[uint64], error) { return opt.None[uint64](), nil }
 		if !o.InMemory {
@@ -732,13 +769,52 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			FreeSpace: freeSpace,
 		}
 	}
+	n.consumerUpkeep = consumerupkeep.New(consumerupkeep.Config{
+		DataShards: consumerShards,
+		CatchUpCatalog: func(ctx context.Context, shardID ids.ShardID) error {
+			return n.router.CatchUpCatalog(ctx, 0, shardID)
+		},
+		ConsumersReady: n.consumers.Ready,
+	})
+	n.streamUpkeep = streamupkeep.New(streamupkeep.Config{
+		Clock:         o.Clock,
+		Executor:      o.Executor,
+		DataShards:    streamShards,
+		StopOnFailure: n.stopOnFailure,
+		WakeRoom:      n.outbox.WakeRoom,
+		WakeUpkeep:    n.outbox.WakeUpkeep,
+		WakeEmit:      n.outbox.WakeEmit,
+		SyncSchedules: func(ctx context.Context) error {
+			target := n.syncer.ScheduleVersion()
+			if n.global.catalogVersion() >= target {
+				return nil
+			}
+			return n.syncer.SyncShardsTo(ctx, target, n.global.id)
+		},
+		RunConsumers: n.consumerUpkeep.RunConsumers,
+		RunSchedules: n.consumerUpkeep.RunSchedules,
+	})
 	n.syncer = catsync.New(catsync.Config{
 		BaseVersion:     n.meta.catalogVersion(),
 		Meta:            metaSyncShard(n),
 		DataShards:      catShards,
-		WakeTransitions: n.transitions.wake,
+		WakeTransitions: n.streamUpkeep.WakeTransitions,
 		WakeOutboxRetry: n.outbox.WakeRetry,
 		ConsumersReady:  n.consumers.Ready,
+	})
+	n.checkpointer = checkpointer.New(checkpointer.Config{
+		Clock:    o.Clock,
+		Executor: o.Executor,
+		Interval: checkpointTime,
+		PendingBytes: func() int64 {
+			if n.cluster == nil {
+				return 0
+			}
+			return n.cluster.PendingBytes()
+		},
+		FlushRef:      n.ref.Flush,
+		Shards:        cpShards,
+		StopOnFailure: n.stopOnFailure,
 	})
 	n.columnar = colbuild.New(colbuild.Config{
 		Clock:         o.Clock,
@@ -747,18 +823,31 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		Cache:         colCache,
 		AllMachines:   allMachines,
 		DataShards:    colShards,
-		Checkpoint:    n.checkpoint,
-		SetDue:        n.setDue,
+		Checkpoint:    n.checkpointer.Checkpoint,
+		SetDue:        n.checkpointer.SetDue,
 		StopOnFailure: n.stopOnFailure,
 	})
-	n.metricsAgg = newNodeMetricsAgg(o.Metrics)
+	n.metricsAgg = nodemetrics.NewAggregator(o.Metrics)
+	n.metricsCol = nodemetrics.NewCollector(nodemetrics.Config{
+		Clock:           o.Clock,
+		Pool:            pool,
+		Meta:            metricAllShards[slices.IndexFunc(n.shards, func(sh *shardUnit) bool { return sh == n.meta })],
+		Global:          metricAllShards[slices.IndexFunc(n.shards, func(sh *shardUnit) bool { return sh == n.global })],
+		AllShards:       metricAllShards,
+		DataShards:      metricDataShards,
+		Agg:             n.metricsAgg,
+		RouterEpoch:     func() ids.ShardMapEpoch { return n.router.currentMap().Epoch },
+		LagVersions:     n.syncer.LagVersions,
+		ConsumerWorkers: n.consumers.Workers,
+		ScheduleOverdue: consumerupkeep.ScheduleOverdue,
+	})
 	if o.Metrics != nil {
-		o.Metrics.ObserveStorage(n.aggregateStorageStats)
-		o.Metrics.ObserveCheckpoint(n.pending)
-		o.Metrics.ObserveShards(n.shardMetrics)
+		o.Metrics.ObserveStorage(n.metricsCol.Storage)
+		o.Metrics.ObserveCheckpoint(n.checkpointer.Pending)
+		o.Metrics.ObserveShards(n.metricsCol.Shards)
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
 	}
-	n.checkpointTask = o.Executor.Register("checkpoint by time", background.Maintenance, n.checkpointStep, n.stopOnFailure)
+	n.checkpointer.Start()
 	n.columnar.Start()
 	for _, sh := range n.shards {
 		sh.run = startJournalRun(n, sh)
@@ -791,25 +880,28 @@ func (n *Node) failureErr() error {
 	return dberr.New(reasons.LeaderUnavailable, "the node stopped")
 }
 
-// checkpointStep is the step of the checkpoint by time. It makes a
-// checkpoint when the time due came, and returns the time due, a time on
-// the clock of the node, or no time while no entry waits for a checkpoint.
-func (n *Node) checkpointStep(context.Context) (background.Next, error) {
-	if due := n.checkpointDue(); due.IsZero() || n.o.Clock.Now().Before(due) {
-		return background.Next{At: due}, nil
+func (n *Node) stopOnFailure(err error) { _ = n.o.Stop(context.Background(), err) }
+
+func closeTask(name string, t *background.Task) error {
+	if err := t.Close(); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("close the background task %s: %w", name, err)
 	}
-	if err := n.checkpoint(); err != nil {
-		return background.Next{}, err
-	}
-	return background.Next{At: n.checkpointDue()}, nil
+	return nil
 }
 
-// checkpointDue returns the time at which the checkpoint by time is due, or
-// the zero time while no entry waits for a checkpoint.
-func (n *Node) checkpointDue() time.Time {
-	n.dueMu.Lock()
-	defer n.dueMu.Unlock()
-	return n.due
+// AdvanceTransitions runs due stream transitions, position retirement,
+// columnar maintenance, and outbox delivery/upkeep, then waits until the
+// executor is quiet.
+func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
+	if n.leader == nil {
+		return nil
+	}
+	n.streamUpkeep.WakeTransitions()
+	n.streamUpkeep.WakeRetirement()
+	n.columnar.Wake()
+	n.outbox.WakeRetry()
+	n.o.Executor.RunUntilQuiet()
+	return nil
 }
 
 // Failed receives the error of a stop triggered by a shard Journal before Close.
@@ -852,7 +944,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		return nil, err
 	}
 	var metaQPM queryprocessor.Metrics
-	if sm := n.metricsAgg.forShard(n.meta.id); sm != nil {
+	if sm := n.metricsAgg.ForShard(n.meta.id); sm != nil {
 		metaQPM = sm
 	}
 	n.metaAdj = catsync.NewMetaAdjudicator(termAdjudicator{n: n, sh: n.meta}, n.syncer, metaSyncShard(n))
@@ -892,16 +984,17 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 
 	for _, sh := range n.dataShards {
 		var qpM queryprocessor.Metrics
-		if sm := n.metricsAgg.forShard(sh.id); sm != nil {
+		if sm := n.metricsAgg.ForShard(sh.id); sm != nil {
 			qpM = sm
 		}
 		var ref queryprocessor.Ref
 		if sh != n.global {
 			ref = n.refSrc
 		}
+		shID := sh.id
 		proc, err := queryprocessor.Start(ctx, queryprocessor.Config{
 			Ref:           ref,
-			Storage:       expiringViews{stateViews: stateViews{sh.machine.Views()}, n: n, sh: sh},
+			Storage:       expiringViews{stateViews: stateViews{sh.machine.Views()}, wake: func() { n.streamUpkeep.WakeIfDue(shID) }},
 			Journal:       sh.log,
 			Adjudicator:   shardAdjudicator{termAdjudicator{n: n, sh: sh}},
 			Clock:         n.o.Clock,
@@ -920,109 +1013,22 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	}
 
 	if n.o.Metrics != nil {
-		n.o.Metrics.ObserveSnapshots(n.oldestSnapshotAge)
+		n.o.Metrics.ObserveSnapshots(n.metricsCol.OldestSnapshotAge)
 		n.o.Metrics.ObserveCatalog(metaProc.CatalogVersions, metaProc.CatalogBytes)
-		n.o.Metrics.ObserveBuffers(n.bufferMetrics)
-		n.o.Metrics.ObserveDeliveries(n.deliveryMetrics)
-		n.o.Metrics.ObserveSchedules(n.scheduleMetrics)
-		n.o.Metrics.ObserveOutbox(n.outboxMetrics)
+		n.o.Metrics.ObserveBuffers(n.metricsCol.Buffers)
+		n.o.Metrics.ObserveDeliveries(n.metricsCol.Deliveries)
+		n.o.Metrics.ObserveSchedules(n.metricsCol.Schedules)
+		n.o.Metrics.ObserveOutbox(n.metricsCol.Outbox)
 		n.o.Metrics.ObserveFencedTenants(n.FencedTenantCount)
 	}
 	n.leader = metaProc
 	r := metaProc.Removal(func() { n.removal.Wake() })
 	n.removal = n.o.Executor.Register("idempotency removal", background.Maintenance, r.Step, n.stopOnFailure)
 	n.removal.Wake()
-	n.transitions.register(n, background.Autonomous, n.transitionStep)
-	n.retirement.register(n, background.Maintenance, n.retireStep)
+	n.streamUpkeep.Start()
 	n.outbox.Register()
 	n.watchLeaderships()
 	return metaProc, nil
-}
-
-func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
-	view, err := n.meta.machine.Views().View()
-	if err != nil {
-		return shardmap.Map{}, err
-	}
-	key := keyspace.ShardMapKey()
-	val, found, gerr := view.Get(key)
-	catVer := view.CatalogVersion()
-	lsn := view.LSN()
-	gerr = errors.Join(gerr, view.Close())
-	if gerr != nil {
-		return shardmap.Map{}, gerr
-	}
-	if found {
-		sm, err := shardmap.Unmarshal(val)
-		if err != nil {
-			return shardmap.Map{}, diskerr.Corrupted(fmt.Errorf("decode shard map from meta: %w", err))
-		}
-		if err := n.validateShardMapOwnership(sm); err != nil {
-			return shardmap.Map{}, diskerr.Corrupted(err)
-		}
-		return sm, nil
-	}
-	sm := shardmap.Default()
-	data, err := shardmap.Marshal(sm)
-	if err != nil {
-		return shardmap.Map{}, err
-	}
-	if err := n.validateShardMapOwnership(sm); err != nil {
-		return shardmap.Map{}, err
-	}
-	unexpected := func(ans commitrequest.Answer) error {
-		if ans.Err != nil {
-			return ans.Err
-		}
-		return fmt.Errorf("persist initial shard map got answer %d", ans.Kind)
-	}
-	if _, err := (shardcommit.Committer{
-		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
-		Build: func(context.Context) (commitrequest.Request, error) {
-			return commitrequest.Request{
-				Snapshot:           lsn,
-				Reads:              []commitrequest.Range{commitrequest.Point(key)},
-				Writes:             []commitrequest.Range{commitrequest.Point(key)},
-				Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
-				BaseCatalogVersion: ids.CatalogVersion(catVer),
-			}, nil
-		},
-		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
-			select {
-			case <-n.meta.machine.Views().Wait(ans.LSN):
-				return nil
-			case <-n.stopCh:
-				return n.failureErr()
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		},
-		Unknown:      shardcommit.UnknownErr,
-		BeforeCommit: nil,
-	}).CommitOnce(ctx, shardcommit.SingleShot{
-		OnAborted:    unexpected,
-		OnBuildAgain: func(_ context.Context, ans commitrequest.Answer) error { return unexpected(ans) },
-	}); err != nil {
-		return shardmap.Map{}, err
-	}
-	return sm, nil
-}
-
-func (n *Node) validateShardMapOwnership(sm shardmap.Map) error {
-	if err := sm.Validate(); err != nil {
-		return err
-	}
-	for _, r := range sm.Ranges {
-		if n.byID[r.ShardID] == nil {
-			return fmt.Errorf("shard map range [%d, %d) references missing shard %q", r.Start, r.End, r.ShardID)
-		}
-	}
-	for _, sid := range sm.Pins {
-		if n.byID[sid] == nil {
-			return fmt.Errorf("shard map pin for a tenant references missing shard %q", sid)
-		}
-	}
-	return nil
 }
 
 type stateViews struct{ *statemachine.Views }
@@ -1033,6 +1039,16 @@ func (s stateViews) View() (queryprocessor.View, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+type expiringViews struct {
+	stateViews
+	wake func()
+}
+
+func (e expiringViews) View() (queryprocessor.View, error) {
+	e.wake()
+	return e.stateViews.View()
 }
 
 // Close stops the watch of the leadership of each shard, closes the tasks of
@@ -1052,7 +1068,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	if n.leader != nil {
-		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.outbox.Close(), n.consumers.Stop())
+		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.streamUpkeep.Close(), n.outbox.Close(), n.consumers.Stop())
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
@@ -1080,12 +1096,12 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	err = errors.Join(err, closeTask("checkpoint by time", n.checkpointTask), n.columnar.Close())
+	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close())
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr
 		} else {
-			err = n.checkpoint()
+			err = n.checkpointer.Checkpoint()
 		}
 	}
 	for _, sh := range n.shards {
@@ -1122,229 +1138,6 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	return err
 }
 
-type shardApplier struct {
-	n  *Node
-	sh *shardUnit
-}
-
-func (a shardApplier) AppliedLSN() logentry.LSN {
-	a.sh.applyMu.Lock()
-	defer a.sh.applyMu.Unlock()
-	return a.sh.machine.AppliedLSN()
-}
-
-func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
-	sh := a.sh
-	n := a.n
-	var schedules bool
-	if sh.id == shardmap.MetaID {
-		e, err := logentry.DecodeEntry(lsn, data)
-		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
-			var rerr error
-			schedules, rerr = n.syncer.RecordDelta(lsn, e.Mutations)
-			if rerr != nil {
-				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
-			}
-		}
-	}
-	n.hooks.onBeforeApply(sh, lsn)
-	pendingBefore := n.pending()
-	sh.applyMu.Lock()
-	catalogBefore := sh.machine.CatalogVersion()
-	var err error
-	if sh == n.global {
-		err = n.ref.ApplyEntry(lsn, data, sh.machine.Apply)
-	} else {
-		err = sh.machine.Apply(lsn, data)
-	}
-	catalogChanged := sh.machine.CatalogVersion() != catalogBefore
-	sh.applyMu.Unlock()
-	if err != nil {
-		return err
-	}
-	if sh.id == shardmap.MetaID && catalogChanged {
-		n.hooks.onBeforeDetachInvalid(sh, lsn)
-		if err := n.detachInvalidSubscriptions(sh); err != nil {
-			n.stopOnFailure(err)
-			return err
-		}
-	}
-	if schedules {
-		// The pass of the transitions catches the Global Shard up with the
-		// change of a Schedule, which Meta applied now.
-		n.transitions.wake()
-	}
-	if catalogChanged && sh != n.meta {
-		if err := n.syncer.WakeUnpaused(sh.id, lsn, data); err != nil {
-			return fmt.Errorf("find the Consumers and the Queues that the entry at LSN %d on shard %q puts not paused: %w", lsn, sh.id, err)
-		}
-	}
-	n.hooks.onAfterApply(lsn)
-	if sh != n.meta {
-		n.columnar.Applied()
-	}
-	n.setDue()
-	if pendingBefore < n.amount || n.pending() < n.amount {
-		return nil
-	}
-	return n.checkpoint()
-}
-
-// detachInvalidSubscriptions detaches active subscriptions whose name binding
-// no longer resolves to (kind, id) in Meta's committed catalog, closing the
-// Meta view before closing their dispatchers so no KV view is pinned across
-// dispatcher shutdown.
-func (n *Node) detachInvalidSubscriptions(sh *shardUnit) error {
-	v, err := sh.machine.Views().View()
-	if err != nil {
-		return fmt.Errorf("open the catalog view of shard %q to detach invalid subscriptions: %w", sh.id, err)
-	}
-	gone, derr := n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
-		return delivery.SubscriptionValid(v.Get, id, kind, schema, object)
-	})
-	cerr := v.Close()
-	return errors.Join(derr, cerr, delivery.CloseDispatchers(gone))
-}
-
-func (n *Node) setDue() {
-	n.dueMu.Lock()
-	defer n.dueMu.Unlock()
-	if !n.due.IsZero() {
-		return
-	}
-	n.due = n.o.Clock.Now().Add(checkpointTime)
-	n.checkpointTask.Wake()
-}
-
-// checkpoint makes a checkpoint of each shard that applied an entry after
-// its last checkpoint, or whose Table / State layer holds a batch that is not
-// durable: the batch of an install of the Columnar Store, which lets go of
-// the files that it retired at its flush. It holds the lock of the apply of a shard only to read
-// the LSN that the shard applied and to freeze its memtable, so the shard
-// applies its next entries while the flush syncs. The flush holds that LSN
-// or a later one, and the journal of the shard drops the entries up to the
-// LSN that the flush made durable. checkpointTurn orders the checkpoints with
-// each other, with an install of a snapshot, and with Close.
-func (n *Node) checkpoint() error {
-	n.checkpointTurn <- struct{}{}
-	defer func() { <-n.checkpointTurn }()
-	n.dueMu.Lock()
-	n.due = time.Time{}
-	n.dueMu.Unlock()
-
-	flushed := make([]logentry.LSN, len(n.shards))
-	errs := make([]error, len(n.shards))
-	background.ForkJoin(len(n.shards), func(i int) {
-		sh := n.shards[i]
-		flushed[i], errs[i] = n.checkpointShard(sh)
-	})
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-
-	pendingCommit := false
-	for i, sh := range n.shards {
-		sh.applyMu.Lock()
-		if flushed[i] > sh.saved {
-			if err := sh.log.Checkpointed(flushed[i]); err != nil {
-				sh.applyMu.Unlock()
-				return fmt.Errorf("pass the checkpoint on shard %q at LSN %d to the journal: %w", sh.id, flushed[i], err)
-			}
-			sh.saved = flushed[i]
-		}
-		if sh.log.CommittedLSN() > sh.saved {
-			pendingCommit = true
-		}
-		sh.applyMu.Unlock()
-	}
-	if pendingCommit {
-		n.setDue()
-	}
-	return nil
-}
-
-// checkpointShard makes the checkpoint of the shard sh, as checkpoint says,
-// and returns the LSN that the flush made durable, or 0 when the shard needs
-// no checkpoint. The caller holds checkpointTurn.
-func (n *Node) checkpointShard(sh *shardUnit) (logentry.LSN, error) {
-	sh.applyMu.Lock()
-	target := sh.machine.AppliedLSN()
-	// A flush also lets go of the .cpart files that an install of the
-	// Columnar Store retired, whose batch waits for it while no entry
-	// comes.
-	if target <= sh.saved && !sh.machine.Unflushed() {
-		sh.applyMu.Unlock()
-		return 0, nil
-	}
-	c, err := sh.machine.Freeze()
-	sh.applyMu.Unlock()
-	if err != nil {
-		return 0, fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
-	}
-	if err := c.Wait(); err != nil {
-		return 0, fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
-	}
-	if sh == n.global {
-		if err := n.ref.Flush(); err != nil {
-			return 0, fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
-		}
-	}
-	cp, err := sh.machine.CheckpointLSN()
-	if err != nil {
-		return 0, fmt.Errorf("read the checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
-	}
-	return cp, nil
-}
-
-func (n *Node) applyCommitted() error {
-	for _, sh := range n.shards {
-		target := sh.log.CommittedLSN()
-		if sh.machine.AppliedLSN() >= target {
-			continue
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		err := sh.log.Run(ctx, &untilApplied{applier: shardApplier{n: n, sh: sh}, target: target, done: cancel})
-		cancel()
-		if !errors.Is(err, context.Canceled) || sh.machine.AppliedLSN() < target {
-			return fmt.Errorf("pass the committed entries on shard %q up to LSN %d to the state machine before the checkpoint: %w", sh.id, target, err)
-		}
-	}
-	return nil
-}
-
-type untilApplied struct {
-	applier shardApplier
-	target  logentry.LSN
-	done    func()
-}
-
-func (u *untilApplied) AppliedLSN() logentry.LSN { return u.applier.AppliedLSN() }
-
-func (u *untilApplied) TakeSnapshot() (journal.Snapshot, error) { return u.applier.TakeSnapshot() }
-
-func (u *untilApplied) InstallSnapshot(snap journal.Snapshot) error {
-	return u.applier.InstallSnapshot(snap)
-}
-
-func (u *untilApplied) Apply(lsn logentry.LSN, data []byte) error {
-	err := u.applier.Apply(lsn, data)
-	if u.AppliedLSN() >= u.target {
-		u.done()
-	}
-	return err
-}
-
-// pending returns the bytes of the Journals of the shards that wait for a
-// checkpoint, or 0 when the Journals of the options replace the cluster.
-func (n *Node) pending() int64 {
-	if n.cluster == nil {
-		return 0
-	}
-	return n.cluster.PendingBytes()
-}
-
 // Machine returns Shard 0's State Machine for tests and diagnostics.
 func (n *Node) Machine() *statemachine.Machine { return n.global.machine }
 
@@ -1376,79 +1169,8 @@ func (n *Node) ShardJournal(shardID ids.ShardID) journal.Log {
 	return nil
 }
 
-func makeShardDirs(fsys vfs.FS, dir string, shardIDs []ids.ShardID) error {
-	shardsRoot := filepath.Join(dir, ShardsDir)
-	created := false
-	for _, id := range shardIDs {
-		sdir := ShardDir(dir, id)
-		info, err := fsys.Stat(sdir)
-		switch {
-		case err == nil && !info.IsDir():
-			return fmt.Errorf("the data directory %s (%s) is a file that is not a directory", sdir, serverflags.DataDir.Name())
-		case err == nil:
-			continue
-		case !errors.Is(err, fs.ErrNotExist):
-			return fmt.Errorf("read the data directory %s (%s): %w", sdir, serverflags.DataDir.Name(), err)
-		}
-		if err := fsys.Mkdir(sdir); err != nil {
-			return fmt.Errorf("make the data directory %s (%s): %w", sdir, serverflags.DataDir.Name(), err)
-		}
-		created = true
-	}
-	if !created {
-		return nil
-	}
-	d, err := fsys.OpenDir(shardsRoot)
-	if err != nil {
-		return fmt.Errorf("open the directory %s to sync the new shard directories: %w", shardsRoot, err)
-	}
-	serr := d.Sync()
-	cerr := d.Close()
-	if serr != nil {
-		return fmt.Errorf("sync the directory %s after it got the new shard directories: %w", shardsRoot, serr)
-	}
-	if cerr != nil {
-		return fmt.Errorf("close the directory %s after its sync: %w", shardsRoot, cerr)
-	}
-	return nil
-}
-
-func makeDataDir(fsys vfs.FS, dir string) error {
-	info, err := fsys.Stat(dir)
-	switch {
-	case err == nil && !info.IsDir():
-		return fmt.Errorf("the data directory %s (%s) is a file that is not a directory", dir, serverflags.DataDir.Name())
-	case err == nil:
-		return nil
-	case !errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("read the data directory %s (%s): %w", dir, serverflags.DataDir.Name(), err)
-	}
-	parent := filepath.Dir(dir)
-	if parent != dir {
-		if err := makeDataDir(fsys, parent); err != nil {
-			return err
-		}
-	}
-	if err := fsys.Mkdir(dir); err != nil {
-		return fmt.Errorf("make the data directory %s (%s): %w", dir, serverflags.DataDir.Name(), err)
-	}
-	d, err := fsys.OpenDir(parent)
-	if err != nil {
-		return fmt.Errorf("open the directory %s to sync the new data directory %s: %w", parent, dir, err)
-	}
-	serr := d.Sync()
-	cerr := d.Close()
-	if serr != nil {
-		return fmt.Errorf("sync the directory %s after it got the data directory %s: %w", parent, dir, serr)
-	}
-	if cerr != nil {
-		return fmt.Errorf("close the directory %s after its sync: %w", parent, cerr)
-	}
-	return nil
-}
-
 func (n *Node) server() sysview.Server {
-	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumerWorkers, OutboxLastError: n.outbox.LastError}
+	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumers.Workers, OutboxLastError: n.outbox.LastError}
 	if !n.o.InMemory {
 		fsys, dir := n.o.FS, n.o.Dir
 		s.DiskFree = func() (uint64, error) {
@@ -1460,74 +1182,4 @@ func (n *Node) server() sysview.Server {
 		}
 	}
 	return s
-}
-
-// shardAdjudicator is the Adjudicator of a shard as its Query Processor uses
-// it: a commit of a Tenant Shard that read SHARED tables checks its reads
-// of them against the projection first, and a commit that leaves work for the
-// pass of the transitions wakes it.
-type shardAdjudicator struct {
-	termAdjudicator
-}
-
-func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-	release, err := a.n.outboxGate.Quiesce(ctx, req)
-	if err != nil {
-		return commitrequest.Answer{}, err
-	}
-	defer release()
-	var ans commitrequest.Answer
-	if len(req.SharedReads) > 0 && a.sh != a.n.global {
-		var adj *adjudicator.Adjudicator
-		if adj, err = a.sh.leading(); err == nil {
-			ans, err = a.n.refSrc.CommitShared(ctx, a.sh.machine.Views().Wait, adj, req, adj.Commit, a.n.refSrc.CatchUp)
-		}
-	} else {
-		ans, err = a.termAdjudicator.Commit(ctx, req)
-	}
-	a.n.wakeForWork(a.sh, req, ans, err)
-	a.n.outboxGate.InvalidateCommit(req, ans, err)
-	return ans, err
-}
-
-func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
-	adj, err := a.sh.leading()
-	if err != nil {
-		return nil, err
-	}
-	r, err := adj.Alone(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return shardAlone{Alone: r, adj: adj, a: a}, nil
-}
-
-// shardAlone is a run alone of a shard: its commit checks the reads of
-// SHARED tables as a commit of shardAdjudicator does, and its commit that
-// leaves work for the pass of the transitions wakes it.
-//
-// A run alone holds the Adjudicator's serial token, so a commit that read
-// SHARED tables catches up the projection through Alone.Outside and rechecks
-// its reads against the shard's entries after reacquiring the token; waiting
-// for the Global Shard while holding the token would deadlock.
-type shardAlone struct {
-	*adjudicator.Alone
-	// adj is the Adjudicator of the term that began the run.
-	adj *adjudicator.Adjudicator
-	a   shardAdjudicator
-}
-
-func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-	var ans commitrequest.Answer
-	var err error
-	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
-		catchUp := func(ctx context.Context) error { return r.Outside(ctx, r.a.n.refSrc.CatchUp) }
-		ans, err = r.a.n.refSrc.CommitShared(ctx, r.a.sh.machine.Views().Wait, r.adj, req, r.Alone.Commit, catchUp)
-		r.End()
-	} else {
-		ans, err = r.Alone.Commit(ctx, req)
-	}
-	r.a.n.wakeForWork(r.a.sh, req, ans, err)
-	r.a.n.outboxGate.InvalidateCommit(req, ans, err)
-	return ans, err
 }

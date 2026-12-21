@@ -32,11 +32,17 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 		}
 	}
 
-	// Concrete Journal implementations stay mutually isolated.
+	// Concrete Journal implementations (including their private internal
+	// subpackages) stay mutually isolated.
 	for _, impl := range []string{"journal/commitlog", "journal/mem"} {
-		for _, target := range defaultRules.Components[impl].MayUse {
-			if target != "journal" && strings.HasPrefix(target, "journal/") {
-				t.Errorf("%s MayUse includes sibling implementation %s", impl, target)
+		for name, comp := range defaultRules.Components {
+			if name != impl && !strings.HasPrefix(name, impl+"/internal/") {
+				continue
+			}
+			for _, target := range comp.MayUse {
+				if target != "journal" && strings.HasPrefix(target, "journal/") && !strings.HasPrefix(target, impl+"/internal/") {
+					t.Errorf("%s MayUse includes sibling implementation %s", name, target)
+				}
 			}
 		}
 	}

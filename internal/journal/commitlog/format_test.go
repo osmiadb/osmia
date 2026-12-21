@@ -8,20 +8,22 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
+	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
-func buildSegment(seq uint64, shards []shardRecord, groups ...[]frameEntry) []byte {
+func buildSegment(seq uint64, shards []shardRecord, groups ...[]walformat.FrameEntry) []byte {
 	data := encodeSegmentHeader(seq, shards)
 	for _, g := range groups {
 		if len(g) == 0 {
 			continue
 		}
-		buf := make([]byte, frameHeaderSize)
+		buf := make([]byte, walformat.FrameHeaderSize)
 		for _, e := range g {
-			buf = appendEntry(buf, e.shardNum, e.lsn, e.data)
+			buf = walformat.AppendEntry(buf, e.ShardNum, e.LSN, e.Data)
 		}
-		sealFrame(buf, len(g))
+		walformat.SealFrame(buf, len(g))
 		data = append(data, buf...)
 	}
 	return data
@@ -32,9 +34,9 @@ func FuzzDecodeSegment(f *testing.F) {
 		{shardNum: 1, shardID: "meta", committed: 2, checkpointed: 1},
 		{shardNum: 2, shardID: "shard_0", committed: 0, checkpointed: 0},
 	}
-	valid := buildSegment(5, shards, []frameEntry{
-		{shardNum: 1, lsn: 3, data: []byte("a")},
-		{shardNum: 2, lsn: 1, data: []byte("bc")},
+	valid := buildSegment(5, shards, []walformat.FrameEntry{
+		{ShardNum: 1, LSN: 3, Data: []byte("a")},
+		{ShardNum: 2, LSN: 1, Data: []byte("bc")},
 	})
 	f.Add(valid)
 	f.Add(valid[:len(valid)-3])
@@ -43,8 +45,8 @@ func FuzzDecodeSegment(f *testing.F) {
 	f.Add([]byte{})
 
 	// A frame with valid checksums whose count exceeds what the payload can hold.
-	badFrame := appendEntry(make([]byte, frameHeaderSize), 1, 3, nil)
-	sealFrame(badFrame, 1<<20)
+	badFrame := walformat.AppendEntry(make([]byte, walformat.FrameHeaderSize), 1, 3, nil)
+	walformat.SealFrame(badFrame, 1<<20)
 	f.Add(append(encodeSegmentHeader(5, shards), badFrame...))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -63,23 +65,23 @@ func FuzzDecodeSegment(f *testing.F) {
 		fuzzcheck.SameBytes(t, "segment header", data[:start], encodeSegmentHeader(5, recs))
 		off := start
 		for off < int64(len(data)) {
-			var h frameHeader
-			var entries []frameEntry
+			var h walformat.FrameHeader
+			var entries []walformat.FrameEntry
 			fuzzcheck.Alloc(t, len(data[off:]), func() {
-				h, entries, err = decodeFrame(data[off:])
+				h, entries, err = walformat.DecodeFrame(data[off:])
 			})
 			if err != nil {
 				break
 			}
-			if h.ext == 0 {
-				buf := make([]byte, frameHeaderSize)
+			if h.Ext == 0 {
+				buf := make([]byte, walformat.FrameHeaderSize)
 				for _, e := range entries {
-					buf = appendEntry(buf, e.shardNum, e.lsn, e.data)
+					buf = walformat.AppendEntry(buf, e.ShardNum, e.LSN, e.Data)
 				}
-				sealFrame(buf, len(entries))
-				fuzzcheck.SameBytes(t, "commitlog frame", data[off:off+h.size()], buf)
+				walformat.SealFrame(buf, len(entries))
+				fuzzcheck.SameBytes(t, "commitlog frame", data[off:off+h.Size()], buf)
 			}
-			off += h.size()
+			off += h.Size()
 		}
 	})
 }
@@ -105,7 +107,7 @@ func withValidSegmentHeader(mode byte, raw []byte, expectedSeq uint64) []byte {
 	}
 	binary.LittleEndian.PutUint32(buf[24:], extSize)
 	if int64(segmentHeaderSize)+int64(extSize) <= int64(len(buf)) {
-		binary.LittleEndian.PutUint32(buf[28:], checksum(buf[:28], buf[segmentHeaderSize:segmentHeaderSize+int(extSize)]))
+		binary.LittleEndian.PutUint32(buf[28:], walformat.Checksum(buf[:28], buf[segmentHeaderSize:segmentHeaderSize+int(extSize)]))
 	}
 	return buf
 }
@@ -144,100 +146,6 @@ func FuzzDecodeSegmentHeader(f *testing.F) {
 	})
 }
 
-// withValidFrameCRCs recomputes both the payload CRC-32C and the header
-// CRC-32C so fuzz mutations bypass both 32-bit checksum walls and explore
-// frame extensions and multi-entry payload decoding.
-func withValidFrameCRCs(mode byte, raw []byte) []byte {
-	if len(raw) < frameHeaderSize {
-		return nil
-	}
-	buf := bytes.Clone(raw)
-	avail := uint32(len(buf) - frameHeaderSize)
-	var ext, payload uint32
-	if mode&1 == 0 {
-		ext = 0
-		payload = avail
-	} else {
-		if avail > 0 {
-			ext = binary.LittleEndian.Uint32(buf[0:]) % (avail + 1)
-		}
-		payload = avail - ext
-	}
-	binary.LittleEndian.PutUint32(buf[0:], ext)
-	binary.LittleEndian.PutUint32(buf[4:], payload)
-	if mode&2 != 0 {
-		// Bias count into a small valid range so multi-entry frames are hit frequently.
-		binary.LittleEndian.PutUint32(buf[8:], uint32(mode>>2)%5+1)
-	}
-	body := buf[frameHeaderSize : frameHeaderSize+int(ext)+int(payload)]
-	binary.LittleEndian.PutUint32(buf[12:], checksum(body))
-	binary.LittleEndian.PutUint32(buf[16:], checksum(buf[:16]))
-	return buf
-}
-
-func FuzzDecodeFrame(f *testing.F) {
-	single := make([]byte, frameHeaderSize)
-	single = appendEntry(single, 1, 1, []byte("a"))
-	sealFrame(single, 1)
-	f.Add(byte(0), single)
-
-	multi := make([]byte, frameHeaderSize)
-	multi = appendEntry(multi, 1, 7, []byte("a"))
-	multi = appendEntry(multi, 2, 1, nil)
-	multi = appendEntry(multi, 1, 8, []byte("bc"))
-	sealFrame(multi, 3)
-	f.Add(byte(0), multi)
-	f.Add(byte(1), multi)
-	f.Add(byte(2), multi)
-	f.Add(byte(0), []byte{})
-
-	f.Fuzz(func(t *testing.T, mode byte, raw []byte) {
-		check := func(b []byte) {
-			var h frameHeader
-			var entries []frameEntry
-			var err error
-			fuzzcheck.Alloc(t, len(b), func() {
-				h, entries, err = decodeFrame(b)
-			})
-			var hdr frameHeader
-			var hdrErr error
-			fuzzcheck.Alloc(t, len(b), func() {
-				hdr, hdrErr = decodeFrameHeader(b)
-			})
-			_, _ = FrameEntries(b)
-			_, _, _ = FrameFirstLSN(b)
-			if err != nil {
-				return
-			}
-			if hdrErr != nil || hdr != h {
-				t.Fatalf("decodeFrame succeeded with header %+v, but decodeFrameHeader gave %+v, %v", h, hdr, hdrErr)
-			}
-			if h.size() > int64(len(b)) {
-				t.Fatalf("decodeFrame size %d exceeds input %d", h.size(), len(b))
-			}
-			if len(entries) != int(h.count) {
-				t.Fatalf("decodeFrame returned %d entries, header count %d", len(entries), h.count)
-			}
-			firstLSN, firstCount, firstErr := FrameFirstLSN(b)
-			if firstErr != nil || firstLSN != entries[0].lsn || firstCount != len(entries) {
-				t.Fatalf("FrameFirstLSN = (%d, %d, %v), want (%d, %d, nil)", firstLSN, firstCount, firstErr, entries[0].lsn, len(entries))
-			}
-			if h.ext == 0 {
-				buf := make([]byte, frameHeaderSize)
-				for _, e := range entries {
-					buf = appendEntry(buf, e.shardNum, e.lsn, e.data)
-				}
-				sealFrame(buf, len(entries))
-				fuzzcheck.SameBytes(t, "commitlog frame", b[:h.size()], buf)
-			}
-		}
-		check(raw)
-		if patched := withValidFrameCRCs(mode, raw); patched != nil {
-			check(patched)
-		}
-	})
-}
-
 func FuzzParseSegmentName(f *testing.F) {
 	f.Add(segmentName(1))
 	f.Add(segmentName(42))
@@ -259,14 +167,14 @@ func FuzzParseSegmentName(f *testing.F) {
 }
 
 func TestSegmentHasFrames(t *testing.T) {
-	if (&segment{start: 64, end: 64}).hasFrames() {
-		t.Fatal("empty segment reported hasFrames() = true")
+	if (logstate.SegmentMeta{Start: 64, End: 64}).HasFrames() {
+		t.Fatal("empty segment reported HasFrames() = true")
 	}
-	if !(&segment{start: 64, end: 84}).hasFrames() {
-		t.Fatal("non-empty segment reported hasFrames() = false")
+	if !(logstate.SegmentMeta{Start: 64, End: 84}).HasFrames() {
+		t.Fatal("non-empty segment reported HasFrames() = false")
 	}
-	if (&segment{start: 64, end: 60}).hasFrames() {
-		t.Fatal("segment with end < start reported hasFrames() = true")
+	if (logstate.SegmentMeta{Start: 64, End: 60}).HasFrames() {
+		t.Fatal("segment with end < start reported HasFrames() = true")
 	}
 }
 
@@ -276,12 +184,12 @@ func FuzzTornTail(f *testing.F) {
 	f.Add([]byte("\xff\xff\x00\x00\xfe"), uint16(70))
 	f.Fuzz(func(t *testing.T, input []byte, cut uint16) {
 		shards := []shardRecord{{shardNum: 1, shardID: "shard_0"}}
-		var groups [][]frameEntry
+		var groups [][]walformat.FrameEntry
 		var lsn logentry.LSN = 1
 		for g := range bytes.SplitSeq(input, []byte{0xff}) {
-			var frame []frameEntry
+			var frame []walformat.FrameEntry
 			for e := range bytes.SplitSeq(g, []byte{0xfe}) {
-				frame = append(frame, frameEntry{shardNum: 1, lsn: lsn, data: e})
+				frame = append(frame, walformat.FrameEntry{ShardNum: 1, LSN: lsn, Data: e})
 				lsn++
 			}
 			groups = append(groups, frame)
@@ -293,9 +201,9 @@ func FuzzTornTail(f *testing.F) {
 		}
 		at := hdrLen + int(cut)%(len(data)-hdrLen+1)
 		off := int64(hdrLen)
-		var kept []frameEntry
+		var kept []walformat.FrameEntry
 		for off < int64(at) {
-			h, entries, err := decodeFrame(data[off:at])
+			h, entries, err := walformat.DecodeFrame(data[off:at])
 			if err != nil {
 				if !tornTail(data[off:at], off) {
 					t.Fatalf("cut at %d of %d bytes was not recognized as tornTail (off=%d)", at, len(data), off)
@@ -303,7 +211,7 @@ func FuzzTornTail(f *testing.F) {
 				break
 			}
 			kept = append(kept, entries...)
-			off += h.size()
+			off += h.Size()
 		}
 		if off == int64(at) && len(kept) == 0 && at > hdrLen {
 			t.Fatalf("cut at %d kept no entries without error", at)
@@ -312,16 +220,16 @@ func FuzzTornTail(f *testing.F) {
 }
 
 func TestFrameEntries(t *testing.T) {
-	frame := make([]byte, frameHeaderSize)
-	frame = appendEntry(frame, 1, 7, []byte("a"))
-	frame = appendEntry(frame, 2, 1, nil)
-	frame = appendEntry(frame, 1, 8, []byte("bc"))
-	sealFrame(frame, 3)
+	frame := make([]byte, walformat.FrameHeaderSize)
+	frame = walformat.AppendEntry(frame, 1, 7, []byte("a"))
+	frame = walformat.AppendEntry(frame, 2, 1, nil)
+	frame = walformat.AppendEntry(frame, 1, 8, []byte("bc"))
+	walformat.SealFrame(frame, 3)
 
 	if count, err := FrameEntries(frame); err != nil || count != 3 {
 		t.Errorf("FrameEntries = %d, %v, want 3, nil", count, err)
 	}
-	if _, err := FrameEntries(frame[:frameHeaderSize-1]); err == nil {
+	if _, err := FrameEntries(frame[:walformat.FrameHeaderSize-1]); err == nil {
 		t.Error("FrameEntries of short header returned nil error")
 	}
 	changed := bytes.Clone(frame)
@@ -332,23 +240,23 @@ func TestFrameEntries(t *testing.T) {
 }
 
 func TestFrameFirstLSN(t *testing.T) {
-	single := make([]byte, frameHeaderSize)
-	single = appendEntry(single, 1, 1, []byte("a"))
-	sealFrame(single, 1)
+	single := make([]byte, walformat.FrameHeaderSize)
+	single = walformat.AppendEntry(single, 1, 1, []byte("a"))
+	walformat.SealFrame(single, 1)
 	if first, count, err := FrameFirstLSN(single); err != nil || first != 1 || count != 1 {
 		t.Errorf("FrameFirstLSN(single) = %d, %d, %v, want 1, 1, nil", first, count, err)
 	}
 
-	multi := make([]byte, frameHeaderSize)
-	multi = appendEntry(multi, 1, 7, []byte("a"))
-	multi = appendEntry(multi, 2, 1, nil)
-	multi = appendEntry(multi, 1, 8, []byte("bc"))
-	sealFrame(multi, 3)
+	multi := make([]byte, walformat.FrameHeaderSize)
+	multi = walformat.AppendEntry(multi, 1, 7, []byte("a"))
+	multi = walformat.AppendEntry(multi, 2, 1, nil)
+	multi = walformat.AppendEntry(multi, 1, 8, []byte("bc"))
+	walformat.SealFrame(multi, 3)
 	if first, count, err := FrameFirstLSN(multi); err != nil || first != 7 || count != 3 {
 		t.Errorf("FrameFirstLSN(multi) = %d, %d, %v, want 7, 3, nil", first, count, err)
 	}
 
-	if _, _, err := FrameFirstLSN(multi[:frameHeaderSize+entryHeaderSize-1]); err == nil {
+	if _, _, err := FrameFirstLSN(multi[:walformat.FrameHeaderSize+walformat.EntryHeaderSize-1]); err == nil {
 		t.Error("FrameFirstLSN of truncated first entry returned nil error")
 	}
 	changed := bytes.Clone(multi)
@@ -392,7 +300,7 @@ func TestSegmentHeaderValidation(t *testing.T) {
 		ext[off+8] = 'a'
 		off += 9 + 16
 	}
-	binary.LittleEndian.PutUint32(bad[28:], checksum(bad[:28], ext))
+	binary.LittleEndian.PutUint32(bad[28:], walformat.Checksum(bad[:28], ext))
 	if _, _, err := decodeSegmentHeader(bad, 1); err == nil || errors.Is(err, journal.ErrClosed) {
 		t.Fatalf("expected error on duplicate shard ID, got %v", err)
 	}

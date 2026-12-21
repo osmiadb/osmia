@@ -93,7 +93,6 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			_, err := tx.TakeNumber(autoMark, 100)
 			return err
 		}},
-		{"RaiseCounter", func(_ *testing.T, tx *Tx) error { return tx.RaiseCounter(autoMark, 100, 5) }},
 		{"RaiseOnCommit", func(_ *testing.T, tx *Tx) error { return tx.RaiseOnCommit(autoMark, 100, 5) }},
 		{"TakeRowID", func(_ *testing.T, tx *Tx) error {
 			_, err := tx.TakeRowID(7, keyspace.NoTenant())

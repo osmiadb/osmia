@@ -190,8 +190,9 @@ func (t *Tx) DeleteRange(lower []byte, upper opt.Val[[]byte]) error {
 	if err != nil {
 		return err
 	}
+	t.sp.beforeDelRanges(t, []KeySpan{r})
 	t.writes.delRanges(deletion{ranges: []KeySpan{r}})
-	t.alloc.dropFloors([]KeySpan{r})
+	t.alloc.dropFloors([]KeySpan{r}, t.sp)
 	t.schema.wrote(r.deleteRange())
 	return nil
 }
@@ -219,8 +220,9 @@ func (t *Tx) DeleteRanges(r Ranges) error {
 	if err != nil {
 		return err
 	}
+	t.sp.beforeDelRanges(t, ranges)
 	t.writes.delRanges(deletion{ranges: ranges, of: r})
-	t.alloc.dropFloors(ranges)
+	t.alloc.dropFloors(ranges, t.sp)
 	for _, m := range ranges {
 		t.schema.wrote(m.deleteRange())
 	}

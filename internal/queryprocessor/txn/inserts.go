@@ -42,23 +42,16 @@ type Leader interface {
 	// after snapshot deleted the counter, and when ctx ends before it reads
 	// a counter that the leader does not hold.
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN) (uint64, error)
-	// RaiseCounter raises the counter of the mark m to n, when the counter
-	// gave no number as high as n, so that it gives the numbers after n. It
-	// fails as TakeNumber does.
-	RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64) error
 }
 
 // counterUse is a counter that the statements of a transaction took numbers
-// from or raised.
+// from or raise at its commit.
 type counterUse struct {
 	// mark is the mark that writes the counter at the commit.
 	mark commitrequest.Mark
 	// taken is the highest number that the transaction took from the
 	// counter, and saved the highest one of those that Unsaved returned.
 	taken, saved uint64
-	// raised is true when a statement raised the counter through the
-	// leader, as a value that it wrote does.
-	raised bool
 	// floor is the number to which the commit raises the counter, or 0, and
 	// limit the highest number of the counter when floor is not 0.
 	floor, limit uint64
@@ -69,9 +62,9 @@ type counterUse struct {
 }
 
 // idle reports whether the commit writes nothing for u: the transaction took
-// no number, raised nothing, and raises nothing at the commit, such as after
-// a PURGE TENANT that deleted the counter took its floor away.
-func (u *counterUse) idle() bool { return u.taken == 0 && !u.raised && u.floor == 0 }
+// no number and raises nothing at the commit, such as after a PURGE TENANT
+// that deleted the counter took its floor away.
+func (u *counterUse) idle() bool { return u.taken == 0 && u.floor == 0 }
 
 // TakeNumber returns the next number of the counter of the mark m, which
 // writes a counter with the value commitrequest.Counter, or 0 when the
@@ -103,24 +96,13 @@ func (t *Tx) TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error) {
 	return n, nil
 }
 
-// RaiseCounter raises the counter of the mark m to n, as Leader.RaiseCounter
-// does. A statement of t writes the number n itself. The commit of t writes
-// the counter with m, as for TakeNumber.
-func (t *Tx) RaiseCounter(m commitrequest.Mark, limit, n uint64) error {
-	u, err := t.counter(m)
-	if err != nil {
-		return err
-	}
-	u.raised = true
-	return t.alloc.lead.RaiseCounter(t.acct.Request().Context(), m, limit, n)
-}
-
 // RaiseOnCommit raises the counter of the mark m, whose highest number is
 // limit, to n at the commit of t, when the counter gave no number as high as
-// n: SET AUTO_INCREMENT. n is from 1 up to limit. The counter of the leader
-// stays as it is until the commit, so a transaction that does not commit
-// raises nothing. The numbers that t takes from the counter after it are
-// above n. The commit of t writes the counter with m, as for TakeNumber.
+// n: SET AUTO_INCREMENT or an explicit AUTO_INCREMENT value that a statement
+// commits. n is from 1 up to limit. The counter of the leader stays as it is
+// until the commit, so a transaction that does not commit raises nothing. The
+// numbers that t takes from the counter after it are above n. The commit of t
+// writes the counter with m, as for TakeNumber.
 func (t *Tx) RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error {
 	if n == 0 || n > limit {
 		return fmt.Errorf("raise a counter to %d, outside 1 to its highest number %d", n, limit)
@@ -129,6 +111,7 @@ func (t *Tx) RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error {
 	if err != nil {
 		return err
 	}
+	t.sp.beforeCounterFloor(u)
 	u.floor, u.limit = max(u.floor, n), limit
 	return nil
 }
@@ -137,13 +120,14 @@ func (t *Tx) RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error {
 // ranges of the deletes deletes: the entry deletes the counter, so the
 // commit does not raise it. A delete of PURGE TENANT deletes the counters of
 // its tenant, and a TRUNCATE TABLE deletes no counter.
-func (a *leaderAllocator) dropFloors(deletes []KeySpan) {
+func (a *leaderAllocator) dropFloors(deletes []KeySpan, sp *Savepoint) {
 	for _, u := range a.counterOrder {
 		if u.floor == 0 {
 			continue
 		}
 		for _, d := range deletes {
 			if d.Contains(u.mark.Key) {
+				sp.beforeCounterFloor(u)
 				u.floor = 0
 				break
 			}

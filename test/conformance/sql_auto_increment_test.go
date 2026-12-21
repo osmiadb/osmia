@@ -387,3 +387,64 @@ func TestSetAutoIncrementOfAFencedTenantNeedsItsFenceToken(t *testing.T) {
 		},
 	})
 }
+
+// Explicit AUTO_INCREMENT values raise the counter only for accepted rows of
+// committed statements. Failed statements, skipped rows under ON ROW ERROR
+// SKIP, and ignored or unchanged conflict rows leave the counter unchanged.
+// In an INSERT ... ON CONFLICT DO UPDATE statement that both updates an
+// AUTO_INCREMENT column to a higher value and omits it for later inserted
+// rows, the inserted rows receive numbers above the raised value, and a
+// failure later in the statement leaves the counter unchanged.
+func TestAutoIncrementExplicitRaisesCommitOnlyOnAcceptedRows(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE seq_items (k STRING, id INT64 AUTO_INCREMENT, pid INT64, v INT64, PRIMARY KEY (k), INDEX (pid), CONSTRAINT v_ok CHECK (v >= 0), LINK p (pid) TO parents ENFORCED)"),
+			)
+			cl.batch(t,
+				sqlStep("INSERT INTO parents (id) VALUES (1)"),
+				sqlStep("INSERT INTO seq_items (k, id, pid, v) VALUES ('u1', 1, 1, 10)"),
+			)
+			checkErr := failure{code: connect.CodeFailedPrecondition, reason: "CHECK_VIOLATION", metadata: map[string]string{"constraint": "v_ok", "objectName": "public.seq_items", "objectType": "TABLE"}}
+			refErr := failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"link": "p", "objectName": "public.seq_items", "objectType": "TABLE"}}
+			refErrRow2 := failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"link": "p", "objectName": "public.seq_items", "objectType": "TABLE", "rowIndex": "2"}}
+			cl.fails(t, checkErr, sqlStep("INSERT INTO seq_items (k, id, pid, v) VALUES ('bad', 100, 1, -1)"))
+			cl.fails(t, refErr, sqlStep("INSERT INTO seq_items (k, id, pid, v) VALUES ('badlink', 100, 999, 1)"))
+			cl.fails(t, checkErr, sqlStep("UPDATE seq_items SET id = 100, v = -1 WHERE k = 'u1'"))
+			cl.fails(t, refErrRow2, sqlStep("INSERT INTO seq_items (k, pid, v) VALUES ('u1', 1, 1), ('auto', 1, 1), ('badlink', 999, 1) ON CONFLICT (k) DO UPDATE SET id = 100"))
+			cl.batch(t,
+				sqlStep("INSERT INTO seq_items (k, id, pid, v) VALUES ('u1', 100, 1, 1) ON CONFLICT (k) DO NOTHING"),
+				sqlStep("INSERT INTO seq_items (k, id, pid, v) VALUES ('u1', 100, 1, 1) ON CONFLICT (k) DO UPDATE SET v = 10"),
+				sqlStep("INSERT INTO seq_items (k, id, pid, v) VALUES ('skip1', 200, 1, -1), ('skip2', 300, 999, 1) ON ROW ERROR SKIP"),
+			)
+			r := cl.batch(t, sqlStep("INSERT INTO seq_items (k, pid, v) VALUES ('probe', 1, 1) RETURNING id"))
+			if got := r[0].GetRows().GetRows()[0].GetValues()[0].GetInt64Value(); got >= 100 {
+				t.Fatalf("counter poisoned after failed/skipped/ignored writes: got %d, want < 100", got)
+			}
+
+			r = cl.batch(t, sqlStep("INSERT INTO seq_items (k, pid, v) VALUES ('u1', 1, 1), ('i1', 1, 1), ('probe', 1, 1), ('i2', 1, 1) ON CONFLICT (k) DO UPDATE SET id = CASE WHEN seq_items.k = 'u1' THEN 50 ELSE 80 END RETURNING k, id"))
+			rows := r[0].GetRows().GetRows()
+			if len(rows) != 4 {
+				t.Fatalf("mixed upsert returned %d rows, want 4", len(rows))
+			}
+			got0 := rows[0].GetValues()[1].GetInt64Value()
+			got1 := rows[1].GetValues()[1].GetInt64Value()
+			got2 := rows[2].GetValues()[1].GetInt64Value()
+			got3 := rows[3].GetValues()[1].GetInt64Value()
+			if got0 != 50 || got1 <= 50 || got2 != 80 || got3 <= 80 {
+				t.Fatalf("mixed upsert ids = [%d %d %d %d], want [50, >50, 80, >80]", got0, got1, got2, got3)
+			}
+			after := cl.batch(t, sqlStep("INSERT INTO seq_items (k, pid, v) VALUES ('after', 1, 1) RETURNING id"))
+			if got := after[0].GetRows().GetRows()[0].GetValues()[0].GetInt64Value(); got <= got3 {
+				t.Fatalf("next INSERT id = %d, want > %d", got, got3)
+			}
+		},
+	})
+}

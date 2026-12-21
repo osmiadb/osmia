@@ -355,15 +355,6 @@ func (l *uncommittedLeader) TakeNumber(_ context.Context, m commitrequest.Mark, 
 	return n + 1, nil
 }
 
-func (l *uncommittedLeader) RaiseCounter(_ context.Context, m commitrequest.Mark, limit, n uint64) error {
-	cur, err := l.number(m.Key)
-	if err != nil {
-		return err
-	}
-	l.numbers[string(m.Key)] = max(cur, min(n, limit))
-	return nil
-}
-
 // number returns the highest number that the counter at key gave: the
 // number that the run took or raised it to, or else its value in the state.
 func (l *uncommittedLeader) number(key []byte) (uint64, error) {

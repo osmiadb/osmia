@@ -449,3 +449,14 @@ func (o *keyOrder) remove(s KeySpan) {
 	i, j = bounds(o.recent, s)
 	o.recent = slices.Delete(o.recent, i, j)
 }
+
+// removeString removes k if present without allocating a KeySpan.
+func (o *keyOrder) removeString(k string) {
+	if i, found := slices.BinarySearch(o.base, k); found {
+		o.base = slices.Delete(o.base, i, i+1)
+		return
+	}
+	if i, found := slices.BinarySearch(o.recent, k); found {
+		o.recent = slices.Delete(o.recent, i, i+1)
+	}
+}

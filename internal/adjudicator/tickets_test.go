@@ -260,7 +260,7 @@ func TestSaveNumbersWaitsForTheEntryOfTheTermByItsTicket(t *testing.T) {
 		j := newTermJournal(2, 5)
 		a := startTermAdjudicator(j, 5)
 		s := &state{values: map[string]uint64{"read": 7}, lsn: 9}
-		if err := a.RaiseCounter(t.Context(), counterMark("read"), 100, 0, s.read("read")); err != nil {
+		if err := a.counters.use(counterMark("read"), 100, s.read("read"), a.locked(t.Context()), func(*counter) {}); err != nil {
 			t.Fatal(err)
 		}
 		if err := a.SaveNumbers(t.Context(), []commitrequest.Save{{Mark: counterMark("read"), Number: 7}}); err != nil {

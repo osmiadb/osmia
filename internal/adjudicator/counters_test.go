@@ -81,36 +81,41 @@ func written(t *testing.T, j *journal, lsn logentry.LSN, key string) (uint64, bo
 }
 
 // A counter gives the numbers after the value that it read, each once, in
-// increasing order, and reads the state once. A value that a writer writes
-// itself raises the counter when it is higher. After the highest number of
-// the counter, TakeNumber gives 0.
+// increasing order, and reads the state once. A CounterRaise commit raises
+// the counter when it is higher. After the highest number of the counter,
+// TakeNumber gives 0.
 func TestACounterGivesEachNumberOnceInIncreasingOrder(t *testing.T) {
-	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
-	s := &state{values: map[string]uint64{"c": 5}}
+	j := newJournal(0)
+	as := &appliedState{j: j, kv: map[string][]byte{}}
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+	key := autoIncrementKey(t, 1)
+	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
+	s := &state{values: map[string]uint64{string(key): 5}}
+	takeKey := func() uint64 {
+		n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.read(string(key)))
+		if err != nil {
+			t.Fatalf("TakeNumber: %v", err)
+		}
+		return n
+	}
 	for want := uint64(6); want <= 8; want++ {
-		if n := take(t, a, s, "c", 100); n != want {
+		if n := takeKey(); n != want {
 			t.Fatalf("TakeNumber gave %d, want %d", n, want)
 		}
 	}
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 20, s.read("c")); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 10, s.read("c")); err != nil {
-		t.Fatal(err)
-	}
-	if n := take(t, a, s, "c", 100); n != 21 {
+	commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 20}}})
+	commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 10}}})
+	if n := takeKey(); n != 21 {
 		t.Fatalf("TakeNumber after the raises to 20 and 10 gave %d, want 21", n)
 	}
 	if len(s.from) != 1 {
 		t.Fatalf("the counter read the state %d times, want once", len(s.from))
 	}
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 99, s.read("c")); err != nil {
-		t.Fatal(err)
-	}
-	if n := take(t, a, s, "c", 100); n != 100 {
+	commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 99}}})
+	if n := takeKey(); n != 100 {
 		t.Fatalf("TakeNumber gave %d, want the highest number 100", n)
 	}
-	if n := take(t, a, s, "c", 100); n != 0 {
+	if n := takeKey(); n != 0 {
 		t.Fatalf("TakeNumber after the highest number gave %d, want 0", n)
 	}
 	s.err = errors.New("the state stopped")
@@ -125,24 +130,29 @@ func TestACounterGivesEachNumberOnceInIncreasingOrder(t *testing.T) {
 // whose key an entry deleted after the number writes nothing.
 func TestTheMarkOfACounterHoldsItsHighestNumberAtTheAppend(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	as := &appliedState{j: j, kv: map[string][]byte{}}
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t)})
+	key := autoIncrementKey(t, 1)
+	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	s := &state{values: map[string]uint64{}}
-	take(t, a, s, "c", 100)
-	take(t, a, s, "c", 100)
-	ans := commit(t, a, Request{Mutations: puts("row"), Marks: []Mark{counterMark("c")}})
-	if n, ok := written(t, j, ans.LSN, "c"); !ok || n != 2 {
-		t.Fatalf("the mark wrote %d (%v), want 2", n, ok)
-	}
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 50, s.read("c")); err != nil {
+	if _, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.read(string(key))); err != nil {
 		t.Fatal(err)
 	}
-	ans = commit(t, a, Request{Mutations: puts("row 2"), Marks: []Mark{counterMark("c")}})
-	if n, _ := written(t, j, ans.LSN, "c"); n != 50 {
+	if _, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.read(string(key))); err != nil {
+		t.Fatal(err)
+	}
+	ans := commit(t, a, Request{Mutations: puts("row"), Marks: []Mark{mark}})
+	if n, ok := written(t, j, ans.LSN, string(key)); !ok || n != 2 {
+		t.Fatalf("the mark wrote %d (%v), want 2", n, ok)
+	}
+	commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 50}}})
+	ans = commit(t, a, Request{Mutations: puts("row 2"), Marks: []Mark{mark}})
+	if n, _ := written(t, j, ans.LSN, string(key)); n != 50 {
 		t.Fatalf("the mark after the raise wrote %d, want 50", n)
 	}
-	commit(t, a, Request{Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("a"), Upper: []byte("d")}}})
-	ans = commit(t, a, Request{Mutations: puts("row 3"), Marks: []Mark{counterMark("c")}})
-	if n, ok := written(t, j, ans.LSN, "c"); ok {
+	commit(t, a, Request{Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: key, Upper: append(slices.Clone(key), 0)}}})
+	ans = commit(t, a, Request{Mutations: puts("row 3"), Marks: []Mark{mark}})
+	if n, ok := written(t, j, ans.LSN, string(key)); ok {
 		t.Fatalf("the mark of a deleted counter wrote %d, want nothing", n)
 	}
 }
@@ -353,7 +363,7 @@ func TestSaveNumbersWritesTheNumbersBeforeTheCallerShowsThem(t *testing.T) {
 		t.Fatalf("the journal took %d entries, want no entry for a number that an entry wrote", j.count())
 	}
 
-	if err := a.RaiseCounter(t.Context(), counterMark("c"), 100, 90, s.read("c")); err != nil {
+	if _, err := a.TakeNumber(t.Context(), counterMark("c"), 100, 89, fresh, s.read("c")); err != nil {
 		t.Fatal(err)
 	}
 	n = take(t, a, s, "c", 100)
@@ -1067,10 +1077,11 @@ func TestARaiseHoldsACounterThatTheAdjudicatorLetGoAfterTheFill(t *testing.T) {
 		CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}},
 		Finalize: func(commitrequest.Finalized) ([]logentry.Mutation, error) {
 			// The Adjudicator holds the raised counter, whose value the first
-			// entry wrote, so the raise of the other counter lets go of it.
-			// The other counter is at 5 already, so it stays as the state
-			// has it, and the floor stays at the first entry.
-			return nil, a.RaiseCounter(t.Context(), otherMark, 100, 5, func(logentry.LSN) (uint64, logentry.LSN, error) { return 5, first.LSN, nil })
+			// entry wrote, so taking the other counter lets go of it. The
+			// other counter starts at 5 in the state and takes 6, while the
+			// floor stays at the first entry.
+			_, err := a.TakeNumber(t.Context(), otherMark, 100, 0, fresh, func(logentry.LSN) (uint64, logentry.LSN, error) { return 5, first.LSN, nil })
+			return nil, err
 		},
 	})
 	if n, ok := written(t, j, ans.LSN, string(key)); !ok || n != 40 {

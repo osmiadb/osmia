@@ -618,9 +618,6 @@ func (l *directLeader) TakeNumber(_ context.Context, _ commitrequest.Mark, _, _ 
 	l.nextRowID++
 	return l.nextRowID, nil
 }
-func (l *directLeader) RaiseCounter(_ context.Context, _ commitrequest.Mark, _, _ uint64) error {
-	return nil
-}
 
 type directExecLeader struct{}
 

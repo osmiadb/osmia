@@ -316,14 +316,6 @@ func (a termAdjudicator) TakeNumber(ctx context.Context, mark commitrequest.Mark
 	return adj.TakeNumber(ctx, mark, limit, floor, snapshot, read)
 }
 
-func (a termAdjudicator) RaiseCounter(ctx context.Context, mark commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
-	adj, err := a.sh.leading()
-	if err != nil {
-		return err
-	}
-	return adj.RaiseCounter(ctx, mark, limit, n, read)
-}
-
 func (a termAdjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Save) error {
 	adj, err := a.sh.leading()
 	if err != nil {

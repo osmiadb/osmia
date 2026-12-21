@@ -175,7 +175,6 @@ func TestLiveSnapshotGuardsAllReadsBeforeOCC(t *testing.T) {
 			return err
 		}},
 		{"TakeNumber", func(tx *Tx) error { _, err := tx.TakeNumber(cntMark, 100); return err }},
-		{"RaiseCounter", func(tx *Tx) error { return tx.RaiseCounter(cntMark, 100, 1) }},
 		{"RaiseOnCommit", func(tx *Tx) error { return tx.RaiseOnCommit(cntMark, 100, 1) }},
 		{"TakeRowID", func(tx *Tx) error { _, err := tx.TakeRowID(sharedTbl.ID, keyspace.NoTenant()); return err }},
 		{"DeleteRange", func(tx *Tx) error { return tx.DeleteRange([]byte("a"), opt.Some([]byte("z"))) }},

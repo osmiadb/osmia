@@ -315,9 +315,10 @@ func (s *schemaUseTracker) wrote(m logentry.Mutation) {
 
 // clearTruncated forgets the truncation record of any table whose row span
 // holds key.
-func (s *schemaUseTracker) clearTruncated(key []byte) {
+func (s *schemaUseTracker) clearTruncated(key []byte, sp *Savepoint) {
 	for id := range s.truncated {
 		if span := tablekey.TableRowGroupSpan(id); bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0 {
+			sp.beforeTruncated(s, id)
 			delete(s.truncated, id)
 		}
 	}
@@ -332,6 +333,7 @@ func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string,
 	if len(use.Written) == 0 {
 		return
 	}
+	t.sp.beforeWritten(&t.schema, id)
 	if t.schema.written == nil {
 		t.schema.written = map[catalog.ObjectID]*columnsWritten{}
 	}
@@ -369,6 +371,7 @@ func (t *Tx) useParts(id catalog.ObjectID, cols []catalog.Column, p part, ids []
 			t.schema.usedParts = map[usedPart]struct{}{}
 		}
 		t.schema.usedParts[k] = struct{}{}
+		t.sp.recordAddedUsedPart(k)
 		t.schema.columnUses = append(t.schema.columnUses, columnUse{step: t.step, table: id, column: cols[pos], part: p})
 	}
 }

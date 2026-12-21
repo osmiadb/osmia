@@ -240,8 +240,10 @@ func (m *pageTestTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	}
 	return m.Put(chunkKey, ch.Encode())
 }
-func (m *pageTestTxn) RaiseCounter(commitrequest.Mark, uint64, uint64) error                 { return nil }
-func (m *pageTestTxn) RaiseOnCommit(commitrequest.Mark, uint64, uint64) error                { return nil }
+func (m *pageTestTxn) RaiseOnCommit(commitrequest.Mark, uint64, uint64) error { return nil }
+func (m *pageTestTxn) Savepoint() (*txn.Savepoint, error) {
+	return nil, errors.New("savepoint not supported in pageTestTxn")
+}
 func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string, dberr.Ident)                {}
 func (m *pageTestTxn) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
 func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}

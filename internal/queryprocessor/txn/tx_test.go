@@ -161,14 +161,6 @@ func (c *counter) TakeNumber(_ context.Context, m commitrequest.Mark, limit, flo
 	return n + 1, nil
 }
 
-func (c *counter) RaiseCounter(_ context.Context, m commitrequest.Mark, _, n uint64) error {
-	if c.numbers == nil {
-		c.numbers = map[string]uint64{}
-	}
-	c.numbers[string(m.Key)] = max(c.numbers[string(m.Key)], n)
-	return nil
-}
-
 // wantReason fails the test when err is not the error want of the list.
 func wantReason(t *testing.T, what string, err error, want reasons.Error) {
 	t.Helper()
@@ -654,7 +646,7 @@ func TestAStatementRecordsARangeThatItReadsAgainOnce(t *testing.T) {
 	recount(t, "the reads", tx)
 	lower, upper := []byte("a"), []byte("c")
 	if n := testing.AllocsPerRun(100, func() {
-		if err := tx.occ.reads.span(1, nil, lower, upper); err != nil {
+		if err := tx.occ.reads.span(1, nil, lower, upper, nil); err != nil {
 			t.Fatal(err)
 		}
 	}); n != 0 {

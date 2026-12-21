@@ -186,11 +186,12 @@ type sourced struct {
 // nameOf returns the index of the name of the source src of a read by the
 // statement step, plus 1, or 0 when src is nil. It adds the name at the
 // first read of the statement through src.
-func (s *readSet) nameOf(step int, src catalog.ReadSource) int32 {
+func (s *readSet) nameOf(step int, src catalog.ReadSource, sp *Savepoint) int32 {
 	if src == nil {
 		return 0
 	}
 	if s.sourceStep != step {
+		sp.recordSourcesReset(s)
 		clear(s.sources)
 		s.sources, s.sourceStep = s.sources[:0], step
 	}
@@ -199,6 +200,7 @@ func (s *readSet) nameOf(step int, src catalog.ReadSource) int32 {
 			return e.name
 		}
 	}
+	sp.recordSourcesReset(s)
 	s.names = append(s.names, src.ReadName())
 	name := int32(len(s.names))
 	s.sources = append(s.sources, sourced{source: src, name: name})
@@ -235,24 +237,24 @@ func (s *readSet) laterTable(step int, key []byte) bool {
 // key records the read of key by the statement step through the source src,
 // or with no source for nil. It fails when the account refuses the read,
 // and then records nothing.
-func (s *readSet) key(step int, src catalog.ReadSource, key []byte) error {
-	return s.addKey(step, src, key, false)
+func (s *readSet) key(step int, src catalog.ReadSource, key []byte, sp *Savepoint) error {
+	return s.addKey(step, src, key, false, sp)
 }
 
 // keyShared records a point read on Shard 0 for a SHARED table, charging the
 // same transaction read_record budget and preserving unified statement order.
-func (s *readSet) keyShared(step int, src catalog.ReadSource, key []byte) error {
-	return s.addKey(step, src, key, true)
+func (s *readSet) keyShared(step int, src catalog.ReadSource, key []byte, sp *Savepoint) error {
+	return s.addKey(step, src, key, true, sp)
 }
 
-func (s *readSet) addKey(step int, src catalog.ReadSource, key []byte, shared bool) error {
+func (s *readSet) addKey(step int, src catalog.ReadSource, key []byte, shared bool, sp *Savepoint) error {
 	if s.off || s.laterTable(step, key) {
 		return nil
 	}
 	if err := s.acct.ReadKey(key); err != nil {
 		return err
 	}
-	r := pointRead(step, s.nameOf(step, src), key)
+	r := pointRead(step, s.nameOf(step, src, sp), key)
 	r.shared = shared
 	if shared {
 		s.hasShared = true
@@ -265,21 +267,22 @@ func (s *readSet) addKey(step int, src catalog.ReadSource, key []byte, shared bo
 // statement step through the source src, unless the statement recorded the
 // same range before: the range keeps the source of its first read. It fails
 // as key does.
-func (s *readSet) span(step int, src catalog.ReadSource, lower, upper []byte) error {
-	return s.addSpan(step, src, lower, upper, false)
+func (s *readSet) span(step int, src catalog.ReadSource, lower, upper []byte, sp *Savepoint) error {
+	return s.addSpan(step, src, lower, upper, false, sp)
 }
 
 // spanShared records a range read on Shard 0 for a SHARED table, charging the
 // same transaction read_record budget and preserving unified statement order.
-func (s *readSet) spanShared(step int, src catalog.ReadSource, lower, upper []byte) error {
-	return s.addSpan(step, src, lower, upper, true)
+func (s *readSet) spanShared(step int, src catalog.ReadSource, lower, upper []byte, sp *Savepoint) error {
+	return s.addSpan(step, src, lower, upper, true, sp)
 }
 
-func (s *readSet) addSpan(step int, src catalog.ReadSource, lower, upper []byte, shared bool) error {
+func (s *readSet) addSpan(step int, src catalog.ReadSource, lower, upper []byte, shared bool, sp *Savepoint) error {
 	if s.off || s.laterTable(step, lower) {
 		return nil
 	}
 	if s.spans == nil || s.step != step {
+		sp.recordSpansReset(s)
 		s.step, s.spans = step, map[string]struct{}{}
 	}
 	s.buf = spanKey(s.buf[:0], lower, upper)
@@ -289,8 +292,10 @@ func (s *readSet) addSpan(step int, src catalog.ReadSource, lower, upper []byte,
 	if err := s.acct.ReadRange(lower, upper); err != nil {
 		return err
 	}
-	s.spans[string(s.buf)] = struct{}{}
-	r := spanRead(step, s.nameOf(step, src), lower, upper)
+	sk := string(s.buf)
+	s.spans[sk] = struct{}{}
+	sp.recordAddedSpan(sk)
+	r := spanRead(step, s.nameOf(step, src, sp), lower, upper)
 	r.shared = shared
 	if shared {
 		s.hasShared = true
@@ -314,11 +319,12 @@ func spanKey(dst, lower, upper []byte) []byte {
 // for nil. When the statement recorded such a read before, the union of the
 // two replaces it. It records nothing for an empty rows. It fails as key
 // does, and then changes nothing. The record keeps a copy of rows.
-func (s *readSet) reverseRows(step int, src catalog.ReadSource, prefix []byte, rows *bitmap.RoaringBitmap, shared bool) error {
+func (s *readSet) reverseRows(step int, src catalog.ReadSource, prefix []byte, rows *bitmap.RoaringBitmap, shared bool, sp *Savepoint) error {
 	if s.off || rows == nil || rows.IsEmpty() || s.laterTable(step, prefix) {
 		return nil
 	}
 	if s.reverse == nil || s.reverseStep != step {
+		sp.recordReverseReset(s)
 		s.reverseStep, s.reverse = step, map[reverseKey]int{}
 	}
 	k := reverseKey{source: src, prefix: string(prefix), shared: shared}
@@ -332,6 +338,7 @@ func (s *readSet) reverseRows(step int, src catalog.ReadSource, prefix []byte, r
 		if err := s.acct.AddReadRecord(r.size() - old.size()); err != nil {
 			return err
 		}
+		sp.beforeReadOverwrite(s, i)
 		s.reads[i] = r
 		return nil
 	}
@@ -340,12 +347,13 @@ func (s *readSet) reverseRows(step int, src catalog.ReadSource, prefix []byte, r
 	if err := s.acct.AddReadRecord(account.ReverseBitmapReadSize(prefix, own.EncodedLen())); err != nil {
 		return err
 	}
-	r := reverseRead(step, s.nameOf(step, src), bytes.Clone(prefix), own)
+	r := reverseRead(step, s.nameOf(step, src, sp), bytes.Clone(prefix), own)
 	r.shared = shared
 	if shared {
 		s.hasShared = true
 	}
 	s.reverse[k] = len(s.reads)
+	sp.recordAddedReverse(k)
 	s.reads = append(s.reads, r)
 	return nil
 }

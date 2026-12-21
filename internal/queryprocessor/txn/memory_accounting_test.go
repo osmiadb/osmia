@@ -86,7 +86,7 @@ func TestTransactionMemoryHeapAmplificationAndLimits(t *testing.T) {
 		rs := readSet{acct: acct}
 		for i := range n {
 			k := fmt.Appendf(nil, "k%09d", i) // 10-byte key
-			if err := rs.key(0, nil, k); err != nil {
+			if err := rs.key(0, nil, k, nil); err != nil {
 				t.Fatalf("read key %d: %v", i, err)
 			}
 		}
@@ -107,7 +107,7 @@ func TestTransactionMemoryHeapAmplificationAndLimits(t *testing.T) {
 		}
 
 		over := make([]byte, account.ReadRecordMax-int(peakAcct)+1)
-		err := rs.key(0, nil, over)
+		err := rs.key(0, nil, over, nil)
 		wantTxTooLarge(t, "txn.readSet over ReadRecordMax", err, "read_record")
 		if acct.ReadRecord() != peakAcct {
 			t.Errorf("ReadRecord() after refused key = %d, want %d", acct.ReadRecord(), peakAcct)
@@ -121,7 +121,7 @@ func TestTransactionMemoryHeapAmplificationAndLimits(t *testing.T) {
 		for i := range n {
 			lo := fmt.Appendf(nil, "a%09d", i)
 			hi := fmt.Appendf(nil, "b%09d", i)
-			if err := rs.span(0, nil, lo, hi); err != nil {
+			if err := rs.span(0, nil, lo, hi, nil); err != nil {
 				t.Fatalf("read span %d: %v", i, err)
 			}
 		}

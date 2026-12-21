@@ -188,27 +188,11 @@ func (a *Adjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limi
 	return a.counters.take(m, limit, floor, snapshot, read, a.locked(ctx))
 }
 
-// RaiseCounter raises the counter of the mark m to n when the counter gave
-// no number as high as n, so that it gives the numbers after n. A writer
-// that writes the number n itself raises the counter. The commit of the
-// writer writes the counter with m. When the Adjudicator does not hold the
-// counter, RaiseCounter reads it with read, and makes room as TakeNumber
-// does.
-func (a *Adjudicator) RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
-	return a.counters.raise(m, limit, n, read, a.locked(ctx))
-}
-
 // TakeNumber is Adjudicator.TakeNumber for a statement of the run alone r.
 // The run holds the token of serial, so an entry that makes room is
 // appended at once. It fails after the end of the run.
 func (r *Alone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
 	return r.a.counters.take(m, limit, floor, snapshot, read, r.held(ctx))
-}
-
-// RaiseCounter is Adjudicator.RaiseCounter for a statement of the run alone
-// r, as TakeNumber is.
-func (r *Alone) RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
-	return r.a.counters.raise(m, limit, n, read, r.held(ctx))
 }
 
 // rowIDCounterPrefix is the Protobuf field tag for RowIdCounter.highest_row_id,
@@ -328,11 +312,6 @@ func (cs *counters) deletedAfter(key []byte, snapshot logentry.LSN) logentry.LSN
 		}
 	}
 	return last
-}
-
-// raise is RaiseCounter on the counters cs, which make room with flush.
-func (cs *counters) raise(m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter, flush flusher) error {
-	return cs.use(m, limit, read, flush, func(c *counter) { c.taken = max(c.taken, min(n, c.limit)) })
 }
 
 // The commit of a request raises the counters of its CounterRaises, as SET

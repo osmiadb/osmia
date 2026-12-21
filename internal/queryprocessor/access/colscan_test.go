@@ -401,10 +401,6 @@ func (l *colLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit, _
 	l.counters[string(m.Key)]++
 	return l.counters[string(m.Key)], nil
 }
-func (l *colLeader) RaiseCounter(_ context.Context, m commitrequest.Mark, _, n uint64) error {
-	l.counters[string(m.Key)] = max(l.counters[string(m.Key)], n)
-	return nil
-}
 
 // scanned is a row that a scan gave, as text, and its size.
 type scanned struct {

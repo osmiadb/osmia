@@ -234,6 +234,13 @@ func (t *Transaction) Unwrite(key, value []byte) { t.writes -= WriteSize(key, va
 // writes.
 func (t *Transaction) UnwriteOfSize(key []byte, size int) { t.writes -= int64(len(key) + size) }
 
+// RestoreCounts sets the byte counts of the writes and of the record of the
+// reads back to writes and reads when rolling back a savepoint. It does not
+// clear a prior failure recorded on t.
+func (t *Transaction) RestoreCounts(writes, reads int64) {
+	t.writes, t.reads = writes, reads
+}
+
 // changeWrites removes the size removed from the count of the writes, and
 // adds the size added, unless the count grows over WritesMax, or grows when
 // t failed before.

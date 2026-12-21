@@ -228,9 +228,6 @@ type Adjudicator interface {
 	// that it does not hold with read. A statement of a run alone takes its
 	// numbers through the run.
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
-	// RaiseCounter raises the counter of the mark m to n, when the counter
-	// gave no number as high as n. It reads the counter as TakeNumber does.
-	RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error
 	// SaveNumbers returns when a committed entry holds the counter of each
 	// save at the number of the save or above it, so that no later term
 	// gives the number again.
@@ -295,10 +292,8 @@ type Alone interface {
 	LSN() logentry.LSN
 	// Commit decides the request of the run, and ends the run.
 	Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error)
-	// TakeNumber and RaiseCounter are those of the Adjudicator, for a
-	// statement of the run.
+	// TakeNumber is that of the Adjudicator, for a statement of the run.
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
-	RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error
 	// End ends the run. A call after the end does nothing.
 	End()
 }

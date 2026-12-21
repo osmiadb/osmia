@@ -137,15 +137,15 @@ type TableDMLContext interface {
 	// transactions that insert at the same time do not conflict on it. The
 	// commit of the transaction writes the counter with m.
 	TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error)
-	// RaiseCounter raises the counter of the mark m to n, when the counter
-	// gave no number as high as n, as TakeNumber takes a number.
-	RaiseCounter(m commitrequest.Mark, limit, n uint64) error
 	// RaiseOnCommit raises the counter of the mark m to n at the commit of
 	// the transaction, when the counter gave no number as high as n. n is
 	// from 1 up to limit, the highest number of the counter. The numbers
 	// that the transaction takes from the counter after it are above n. A
 	// transaction that does not commit raises nothing.
 	RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error
+	// Savepoint begins an in-place undo savepoint for one statement on the
+	// transaction. Only one savepoint may be active at a time.
+	Savepoint() (*txn.Savepoint, error)
 }
 
 // EventDMLContext is the write capability for Stream, Queue, and Schedule

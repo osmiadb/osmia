@@ -1731,12 +1731,6 @@ func (l *accessTestLeader) TakeNumber(_ context.Context, m commitrequest.Mark, l
 	l.counters[string(m.Key)] = cur
 	return cur, nil
 }
-func (l *accessTestLeader) RaiseCounter(_ context.Context, m commitrequest.Mark, _, n uint64) error {
-	if n > l.counters[string(m.Key)] {
-		l.counters[string(m.Key)] = n
-	}
-	return nil
-}
 
 // Multi-hop pull-back through a 0-bitmap intermediate table whose link matches
 // its PK prefix decodes intermediate PKs directly from table_row keys without

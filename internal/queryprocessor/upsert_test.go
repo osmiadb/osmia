@@ -1,8 +1,14 @@
 package queryprocessor
 
 import (
+	"context"
+	"slices"
 	"testing"
+	"uuid"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -267,7 +273,7 @@ func TestNoOpUpdateAndUpsertElideWritesAndKeepTwoAxisCounts(t *testing.T) {
 	}
 	checkCounts(t, "all-optional omitted UPDATE zero-row", resOptZero, opt.Some[uint64](0), opt.Some[uint64](0))
 
-	// Unchanged UPDATE and DO UPDATE on an AUTO_INCREMENT column skip RaiseCounter;
+	// Unchanged UPDATE and DO UPDATE on an AUTO_INCREMENT column skip RaiseOnCommit;
 	// tx.WroteNothing covers both row writes and counter raises (counterOrder).
 	tx = begin(t, l)
 	res, _, err = execInTx(t, l, tx, 0, "UPDATE seqs SET n = 10 WHERE k = 'a'", nil)
@@ -464,4 +470,341 @@ func TestTwoAxisCountsAcrossStatementKindsAndZeroRowEarlyReturns(t *testing.T) {
 		}
 		checkCounts(t, c.name, res, c.matched, c.changed)
 	}
+}
+
+type spyIDsLeader struct {
+	exec.Leader
+	v7 []uuid.UUID
+	v4 []uuid.UUID
+}
+
+func (s *spyIDsLeader) NewV7() uuid.UUID {
+	u := s.Leader.NewV7()
+	s.v7 = append(s.v7, u)
+	return u
+}
+
+func (s *spyIDsLeader) NewV4() uuid.UUID {
+	u := s.Leader.NewV4()
+	s.v4 = append(s.v4, u)
+	return u
+}
+
+type hookTakeAdjudicator struct {
+	Adjudicator
+	calls int
+	hook  func(call int, ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter)
+}
+
+func (h *hookTakeAdjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	if kind, ok := keys.KindOf(m.Key); ok && kind == keys.AutoIncrement {
+		h.calls++
+		if h.hook != nil {
+			h.hook(h.calls, ctx, m, limit, floor, snapshot, read)
+		}
+	}
+	return h.Adjudicator.TakeNumber(ctx, m, limit, floor, snapshot, read)
+}
+
+func execInTxWithLeader(t *testing.T, l *Processor, lead exec.Leader, tx *txn.Tx, seq int, sql string, params ParamMap) (exec.Result, error) {
+	t.Helper()
+	parsed, err := parse(sql, statements.RpcExecuteTx, tx.Tenant(), nil, false)
+	if err != nil {
+		t.Fatalf("parse %q: %v", sql, err)
+	}
+	st, err := tx.BeginStatement(seq)
+	if err != nil {
+		t.Fatalf("BeginStatement %q: %v", sql, err)
+	}
+	pr, err := (&planCache{}).prepare(tx, parsed, params, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
+	if err != nil {
+		t.Fatalf("prepare %q: %v", sql, err)
+	}
+	return exec.Execute(tx, st, pr.plan, pr.values, lead)
+}
+
+func TestAutoIncrementExplicitRaiseDoesNotPoisonOnFailedOrSkippedStatements(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l,
+		step("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE items (k STRING, seq INT64 AUTO_INCREMENT, pid INT64, v INT64, PRIMARY KEY (k), INDEX (pid), CONSTRAINT v_ok CHECK (v >= 0), LINK p (pid) TO parents ENFORCED)"),
+	)
+	batch(t, l,
+		step("INSERT INTO parents (id) VALUES (1)"),
+		step("INSERT INTO items (k, seq, pid, v) VALUES ('existing', 1, 1, 10)"),
+	)
+	nextSeq := func(what string, want int64) {
+		t.Helper()
+		tx := begin(t, l)
+		res, _, err := execInTx(t, l, tx, 0, "INSERT INTO items (k, pid, v) VALUES ('probe', 1, 1) RETURNING seq", nil)
+		if err != nil {
+			t.Fatalf("%s probe: %v", what, err)
+		}
+		wantRows(t, what+" next seq", res, [][]types.Value{{i64(want)}})
+	}
+
+	// Failed strict INSERT, UPDATE, and UPSERT (CHECK, UNIQUE, deferred LINK ENFORCED) never raise live counter.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want opt.Val[reasons.Error]
+	}{
+		{"INSERT CHECK failure", "INSERT INTO items (k, seq, pid, v) VALUES ('bad', 100, 1, -1)", opt.Some(reasons.CheckViolation)},
+		{"INSERT UNIQUE failure", "INSERT INTO items (k, seq, pid, v) VALUES ('existing', 100, 1, 1)", opt.Some(reasons.UniqueViolation)},
+		{"INSERT deferred LINK failure", "INSERT INTO items (k, seq, pid, v) VALUES ('badlink', 100, 999, 1)", opt.Some(reasons.ReferenceViolation)},
+		{"UPDATE CHECK failure", "UPDATE items SET seq = 100, v = -1 WHERE k = 'existing'", opt.Some(reasons.CheckViolation)},
+		{"UPDATE deferred LINK failure", "UPDATE items SET seq = 100, pid = 999 WHERE k = 'existing'", opt.Some(reasons.ReferenceViolation)},
+		{"UPSERT insert CHECK failure", "INSERT INTO items (k, seq, pid, v) VALUES ('bad', 100, 1, -1) ON CONFLICT (k) DO NOTHING", opt.Some(reasons.CheckViolation)},
+		{"UPSERT insert deferred LINK failure", "INSERT INTO items (k, seq, pid, v) VALUES ('badlink', 100, 999, 1) ON CONFLICT (k) DO UPDATE SET v = 2", opt.Some(reasons.ReferenceViolation)},
+		{"UPSERT DO UPDATE CHECK failure", "INSERT INTO items (k, seq, pid, v) VALUES ('existing', 1, 1, 1) ON CONFLICT (k) DO UPDATE SET seq = 100, v = -1", opt.Some(reasons.CheckViolation)},
+		{"UPSERT DO UPDATE deferred LINK failure", "INSERT INTO items (k, seq, pid, v) VALUES ('existing', 1, 1, 1) ON CONFLICT (k) DO UPDATE SET seq = 100, pid = 999", opt.Some(reasons.ReferenceViolation)},
+		{"UPSERT DO NOTHING conflict", "INSERT INTO items (k, seq, pid, v) VALUES ('existing', 100, 1, 1) ON CONFLICT (k) DO NOTHING", opt.None[reasons.Error]()},
+		{"UPSERT DO UPDATE non-auto conflict", "INSERT INTO items (k, seq, pid, v) VALUES ('existing', 100, 1, 1) ON CONFLICT (k) DO UPDATE SET v = 10", opt.None[reasons.Error]()},
+	} {
+		tx := begin(t, l)
+		_, _, err := execInTx(t, l, tx, 0, tc.sql, nil)
+		if want, has := tc.want.Get(); has {
+			wantReason(t, tc.name, err, want)
+		} else if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if req, _, rerr := tx.Request(); rerr != nil {
+			t.Fatalf("%s tx.Request: %v", tc.name, rerr)
+		} else if len(req.CounterRaises) != 0 {
+			t.Fatalf("%s leaked CounterRaises onto tx: %+v", tc.name, req.CounterRaises)
+		}
+		if got := query(t, l, "SELECT k FROM items WHERE k = 'probe'"); len(got.Rows) != 0 {
+			t.Fatalf("unexpected probe row")
+		}
+	}
+	// Leader counter is 1 (from the committed 'existing' row with seq=1), so probe gets 2.
+	nextSeq("after failed and ignored statements", 2)
+
+	// ON ROW ERROR SKIP skips high explicit value without raising live counter, while accepted row raises to 50.
+	batch(t, l,
+		step("INSERT INTO items (k, seq, pid, v) VALUES ('skip1', 200, 1, -1), ('skip2', 300, 999, 1), ('ok1', 50, 1, 1) ON ROW ERROR SKIP"),
+		step("INSERT INTO items (k, seq, pid, v) VALUES ('existing', 1, 1, 1), ('ok1', 1, 1, 1) ON CONFLICT (k) DO UPDATE SET seq = CASE WHEN items.k = 'existing' THEN 400 ELSE 60 END, v = CASE WHEN items.k = 'existing' THEN -1 ELSE 2 END ON ROW ERROR SKIP"),
+	)
+	nextSeq("after ON ROW ERROR SKIP", 61)
+}
+
+func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
+	t.Run("uncontended and multi-step floors", func(t *testing.T) {
+		l := newEnv(t, true).start(t, &fixedClock{t0})
+		batch(t, l, step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, PRIMARY KEY (k))"))
+		batch(t, l, step("INSERT INTO seqs (k, seq) VALUES ('u1', 1), ('u2', 2)"))
+		res, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO seqs (k) VALUES ('u1'), ('i1'), ('u2'), ('i2') ON CONFLICT (k) DO UPDATE SET seq = CASE WHEN seqs.k = 'u1' THEN 3 ELSE 10 END RETURNING k, seq"),
+		}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkCounts(t, "multi-step mixed upsert", res[0], opt.Some[uint64](2), opt.Some[uint64](4))
+		wantRows(t, "multi-step mixed upsert RETURNING", res[0], [][]types.Value{
+			{str("u1"), i64(3)},
+			{str("i1"), i64(4)},
+			{str("u2"), i64(10)},
+			{str("i2"), i64(11)},
+		})
+		if !slices.Equal(res[0].ReturnedRowIndices, []uint32{0, 1, 2, 3}) {
+			t.Fatalf("ReturnedRowIndices = %v, want [0 1 2 3]", res[0].ReturnedRowIndices)
+		}
+		after := batch(t, l, step("INSERT INTO seqs (k) VALUES ('after') RETURNING seq"))
+		wantRows(t, "next tx after multi-step mixed upsert", after[0], [][]types.Value{{i64(12)}})
+	})
+
+	t.Run("failure isolation preserves prior bitmap and live counter", func(t *testing.T) {
+		l := newEnv(t, true).start(t, &fixedClock{t0})
+		batch(t, l,
+			step("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
+			step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, tag INT64, pid INT64, v INT64, PRIMARY KEY (k), INDEX (tag), INDEX (pid), CONSTRAINT v_ok CHECK (v >= 0), LINK p (pid) TO parents ENFORCED)"),
+		)
+		batch(t, l,
+			step("INSERT INTO parents (id) VALUES (1)"),
+			step("INSERT INTO seqs (k, seq, tag, pid, v) VALUES ('u1', 1, 7, 1, 1)"),
+		)
+
+		for _, tc := range []struct {
+			name string
+			sql  string
+			want reasons.Error
+		}{
+			{
+				name: "CHECK failure",
+				sql:  "INSERT INTO seqs (k, tag, pid, v) VALUES ('u1', 7, 1, 1), ('auto', 7, 1, 1), ('bad', 7, 1, -1) ON CONFLICT (k) DO UPDATE SET seq = 100",
+				want: reasons.CheckViolation,
+			},
+			{
+				name: "deferred LINK ENFORCED failure",
+				sql:  "INSERT INTO seqs (k, tag, pid, v) VALUES ('u1', 7, 1, 1), ('auto', 7, 1, 1), ('badlink', 7, 999, 1) ON CONFLICT (k) DO UPDATE SET seq = 100",
+				want: reasons.ReferenceViolation,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tx := begin(t, l)
+				if _, _, err := execInTx(t, l, tx, 0, "INSERT INTO seqs (k, seq, tag, pid, v) VALUES ('prior', 2, 7, 1, 1)", nil); err != nil {
+					t.Fatal(err)
+				}
+				before, _, err := execInTx(t, l, tx, 1, "SELECT k FROM seqs WHERE tag = 7 ORDER BY k", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantRows(t, "prior bitmap read", before, [][]types.Value{{str("prior")}, {str("u1")}})
+
+				_, _, err = execInTx(t, l, tx, 2, tc.sql, nil)
+				wantReason(t, tc.name, err, tc.want)
+				if err := tx.Recount(); err != nil {
+					t.Fatalf("tx.Recount after rollback: %v", err)
+				}
+				if req, _, rerr := tx.Request(); rerr != nil {
+					t.Fatalf("tx.Request after rollback: %v", rerr)
+				} else if len(req.CounterRaises) != 1 || req.CounterRaises[0].Floor != 2 {
+					t.Fatalf("mixed upsert failure changed CounterRaises: %+v, want only prior Floor=2", req.CounterRaises)
+				}
+				after, _, err := execInTx(t, l, tx, 3, "SELECT k FROM seqs WHERE tag = 7 ORDER BY k", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantRows(t, "prior bitmap intact after rollback", after, [][]types.Value{{str("prior")}, {str("u1")}})
+
+				probe := batch(t, l, step("INSERT INTO seqs (k, tag, pid, v) VALUES ('probe', 9, 1, 1) RETURNING seq"))
+				want := probe[0].Rows[0][0].AsInt64()
+				if want >= 100 {
+					t.Fatalf("live counter poisoned: probe got %d, want < 100", want)
+				}
+				batch(t, l, step("DELETE FROM seqs WHERE k = 'probe'"))
+			})
+		}
+	})
+
+	t.Run("concurrent race replay preserves defaults and prior bitmap", func(t *testing.T) {
+		l := newEnv(t, true).start(t, &fixedClock{t0})
+		batch(t, l, step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, tag INT64, u7 UUID DEFAULT uuidv7(), u4 UUID DEFAULT uuidv4(), PRIMARY KEY (k), INDEX (tag))"))
+		batch(t, l, step("INSERT INTO seqs (k, seq, tag) VALUES ('u1', 1, 7)"))
+
+		origAdj := l.adj
+		bumped := false
+		l.adj = &hookTakeAdjudicator{
+			Adjudicator: origAdj,
+			hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
+				// Call 1 is Row 0's pre-taint TakeNumber; Call 2 is finalizeTainted's TakeNumber for Row 1.
+				if call == 2 && !bumped {
+					if floor != 3 {
+						t.Errorf("finalizeTainted Call 2 floor = %d, want 3", floor)
+					}
+					bumped = true
+					for range 7 {
+						if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+							t.Errorf("concurrent TakeNumber: %v", err)
+						}
+					}
+				}
+			},
+		}
+		defer func() { l.adj = origAdj }()
+
+		tx := begin(t, l)
+		if _, _, err := execInTx(t, l, tx, 0, "INSERT INTO seqs (k, seq, tag) VALUES ('prior', 2, 7)", nil); err != nil {
+			t.Fatal(err)
+		}
+		spy := &spyIDsLeader{Leader: l.lead}
+		res, err := execInTxWithLeader(t, l, spy, tx, 1,
+			"INSERT INTO seqs (k, tag) VALUES ('u1', 7), ('i1', 7), ('i2', 7) ON CONFLICT (k) DO UPDATE SET seq = 3 RETURNING k, seq, u7, u4",
+			nil)
+		if err != nil {
+			t.Fatalf("race replay mixed upsert: %v", err)
+		}
+		if !bumped {
+			t.Fatal("expected concurrent race hook to fire")
+		}
+		checkCounts(t, "race replay mixed upsert", res, opt.Some[uint64](1), opt.Some[uint64](3))
+		if !slices.Equal(res.ReturnedRowIndices, []uint32{0, 1, 2}) || len(res.RowErrors) != 0 {
+			t.Fatalf("RowErrors=%v ReturnedRowIndices=%v, want nil and [0 1 2]", res.RowErrors, res.ReturnedRowIndices)
+		}
+		// prior took floor 2; u1 candidate took 3; hook took 4..10; replayed real numbers for i1/i2 are 11/12.
+		if res.Rows[0][1].AsInt64() != 3 || res.Rows[1][1].AsInt64() != 11 || res.Rows[2][1].AsInt64() != 12 {
+			t.Fatalf("race replay seqs = [%d %d %d], want [3 11 12]", res.Rows[0][1].AsInt64(), res.Rows[1][1].AsInt64(), res.Rows[2][1].AsInt64())
+		}
+		// DEFAULT uuidv7() and uuidv4() must be evaluated exactly once per input row (never re-evaluated on replay).
+		if len(spy.v7) != 3 || len(spy.v4) != 3 {
+			t.Fatalf("UUID default calls = (v7:%d v4:%d), want (3, 3)", len(spy.v7), len(spy.v4))
+		}
+		for i, rowIdx := range []int{1, 2} {
+			if got := res.Rows[rowIdx][2].AsUUID(); got != spy.v7[i+1] {
+				t.Errorf("row %d u7 = %s, want first-eval %s", rowIdx, got, spy.v7[i+1])
+			}
+			if got := res.Rows[rowIdx][3].AsUUID(); got != spy.v4[i+1] {
+				t.Errorf("row %d u4 = %s, want first-eval %s", rowIdx, got, spy.v4[i+1])
+			}
+		}
+		if err := tx.Recount(); err != nil {
+			t.Fatalf("tx.Recount after race replay: %v", err)
+		}
+		got, _, err := execInTx(t, l, tx, 2, "SELECT k FROM seqs WHERE tag = 7 ORDER BY k", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRows(t, "prior and replayed bitmap entries", got, [][]types.Value{{str("i1")}, {str("i2")}, {str("prior")}, {str("u1")}})
+	})
+
+	t.Run("prior SET AUTO_INCREMENT floor and excluded auto_col race", func(t *testing.T) {
+		l := newEnv(t, true).start(t, &fixedClock{t0})
+		batch(t, l, step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, PRIMARY KEY (k))"))
+		batch(t, l, step("INSERT INTO seqs (k, seq) VALUES ('u1', 1)"))
+		res := batch(t, l,
+			step("SET AUTO_INCREMENT ON seqs (seq) = 50"),
+			step("INSERT INTO seqs (k) VALUES ('u1'), ('i1') ON CONFLICT (k) DO UPDATE SET seq = 3 RETURNING k, seq"),
+		)
+		// u1 candidate took 51 (above floor 50), so i1 receives 52.
+		wantRows(t, "mixed upsert honoring prior SET AUTO_INCREMENT", res[1], [][]types.Value{{str("u1"), i64(3)}, {str("i1"), i64(52)}})
+
+		// Overflow when DO UPDATE raises to MaxInt64 before an auto row leaves counter untouched.
+		batch(t, l, step("CREATE TABLE max_seqs (k STRING, seq INT64 AUTO_INCREMENT, PRIMARY KEY (k))"))
+		batch(t, l, step("INSERT INTO max_seqs (k, seq) VALUES ('u1', 1)"))
+		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO max_seqs (k) VALUES ('u1'), ('i1') ON CONFLICT (k) DO UPDATE SET seq = 9223372036854775807"),
+		}, nil, nil)
+		wantReason(t, "mixed upsert overflow", err, reasons.ValueOutOfRange)
+		after := batch(t, l, step("INSERT INTO max_seqs (k) VALUES ('ok') RETURNING seq"))
+		if after[0].Rows[0][0].AsInt64() >= 100 {
+			t.Fatalf("live counter poisoned on overflow: got %d", after[0].Rows[0][0].AsInt64())
+		}
+	})
+
+	t.Run("replay preserves monotonicity when DO UPDATE reads excluded auto column", func(t *testing.T) {
+		l := newEnv(t, true).start(t, &fixedClock{t0})
+		batch(t, l, step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, PRIMARY KEY (k))"))
+		batch(t, l, step("INSERT INTO seqs (k, seq) VALUES ('u1', 1), ('u2', 2)"))
+		origAdj := l.adj
+		bumped := false
+		l.adj = &hookTakeAdjudicator{
+			Adjudicator: origAdj,
+			hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
+				if call == 2 && !bumped {
+					if floor != 3 {
+						t.Errorf("finalizeTainted Call 2 floor = %d, want 3", floor)
+					}
+					bumped = true
+					for range 5 {
+						if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+							t.Errorf("concurrent TakeNumber: %v", err)
+						}
+					}
+				}
+			},
+		}
+		defer func() { l.adj = origAdj }()
+
+		res, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO seqs (k) VALUES ('u1'), ('u2'), ('i1') ON CONFLICT (k) DO UPDATE SET seq = CASE WHEN seqs.k = 'u1' THEN 3 ELSE excluded.seq + 100 END RETURNING k, seq"),
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("excluded auto replay: %v", err)
+		}
+		u2Seq := res[0].Rows[1][1].AsInt64()
+		i1Seq := res[0].Rows[2][1].AsInt64()
+		if i1Seq <= u2Seq {
+			t.Fatalf("monotonicity broken on excluded auto replay: i1=%d <= u2=%d (rows=%v)", i1Seq, u2Seq, res[0].Rows)
+		}
+	})
 }

@@ -56,6 +56,7 @@ func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name string
 		t.events.outbox = map[string]uint64{}
 	}
 	for _, key := range counted {
+		t.sp.beforeOutbox(&t.events, key)
 		t.events.outbox[key] += size
 	}
 	t.events.ops = append(t.events.ops, op)

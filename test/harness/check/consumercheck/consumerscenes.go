@@ -1,8 +1,6 @@
 package consumercheck
 
 import (
-	"bytes"
-	"cmp"
 	"maps"
 	"slices"
 
@@ -17,13 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
-
-func compareEventID(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }
-
-// compareCEvents orders events of Consumers by their Consumers and IDs.
-func compareCEvents(a, b cevent) int {
-	return cmp.Or(cmp.Compare(a.consumer, b.consumer), bytes.Compare(a.id[:], b.id[:]))
-}
 
 // The scenes of the Consumers of a run on a server. The harness counts them
 // from the history, the record of the Consumers, the committed entries, and
@@ -181,7 +172,7 @@ func (cc *Checker) countAlterScene(env Env, i int) {
 				if cc.names[g.consumer] != a.Name.Name.Name {
 					continue
 				}
-				for _, eid := range slices.SortedFunc(maps.Keys(sh.groups[g].inflight), compareEventID) {
+				for _, eid := range slices.SortedFunc(maps.Keys(sh.groups[g].inflight), checkcore.CompareEventID) {
 					if sh.groups[g].inflight[eid].inflight.Delivering() {
 						cc.scenes[SceneAlterWhileDelivering]++
 						return
@@ -241,7 +232,7 @@ func (cc *Checker) countMoveScenes(env Env, shard ids.ShardID, g cgroup, ev ceve
 		if st == nil || !hasKey {
 			return false
 		}
-		for _, eid := range slices.SortedFunc(maps.Keys(st.pending), compareEventID) {
+		for _, eid := range slices.SortedFunc(maps.Keys(st.pending), checkcore.CompareEventID) {
 			if st.pending[eid].event.OrderingKey == opt.Some(key) {
 				return true
 			}

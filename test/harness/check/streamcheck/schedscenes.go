@@ -1,7 +1,6 @@
 package streamcheck
 
 import (
-	"bytes"
 	"maps"
 	"slices"
 
@@ -71,7 +70,7 @@ var ScheduledSceneNames = []string{
 // history and the committed entries show.
 func (sc *Checker) CountScheduledScenes(env Env) error {
 	s := checkcore.Scenes{SceneTimeAtCommit: 0, SceneCancelAndVisibility: 0, SceneNamedEmitsOverlap: 0, SceneVisibleAtLimit: 0, SceneVisibleBeyondLimit: 0, SceneEventCheckRejected: 0, SceneCancelNamed: sc.namedCancels}
-	for _, id := range slices.SortedFunc(maps.Keys(sc.byID), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+	for _, id := range slices.SortedFunc(maps.Keys(sc.byID), checkcore.CompareEventID) {
 		ce := sc.byID[id]
 		if int64(ce.event.VisibleAt-ce.event.EmittedAt) == workload.VisibleLimit.Microseconds() {
 			s[SceneVisibleAtLimit]++
@@ -226,7 +225,7 @@ func (sc *Checker) namedEmitsOverlap(env Env) uint64 {
 // ends show, with the history and the committed entries that c checked.
 func (sc *Checker) CountLifeScheduledScenes(h *checkcore.HistoryIndex, ends workload.LifeEnds) checkcore.Scenes {
 	s := checkcore.Scenes{SceneVisibleAfterKill: 0, SceneClockBackWhileScheduled: 0}
-	for _, id := range slices.SortedFunc(maps.Keys(sc.byID), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+	for _, id := range slices.SortedFunc(maps.Keys(sc.byID), checkcore.CompareEventID) {
 		ce := sc.byID[id]
 		i, ok := h.CommitOp[ce.lsn]
 		if !ok || ce.schedAt == 0 || ce.heldAt == 0 {
@@ -279,7 +278,7 @@ func (sc *Checker) scheduledAcross(h *checkcore.HistoryIndex, at int) bool {
 	if after == 0 {
 		return false
 	}
-	for _, id := range slices.SortedFunc(maps.Keys(sc.byID), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+	for _, id := range slices.SortedFunc(maps.Keys(sc.byID), checkcore.CompareEventID) {
 		ce := sc.byID[id]
 		i, ok := h.CommitOp[ce.lsn]
 		if ok && h.Ops[i].Ended >= 0 && h.Ops[i].Ended < at && ce.scheduledAtLSN(after) {

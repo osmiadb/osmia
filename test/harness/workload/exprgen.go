@@ -125,9 +125,6 @@ func init() {
 		c := exprColumns[name]
 		leafColumns[c.kind] = append(leafColumns[c.kind], name)
 	}
-	for _, k := range slices.SortedFunc(maps.Keys(leafColumns), func(a, b sqltypes.Type) int { return strings.Compare(a.Name(), b.Name()) }) {
-		slices.Sort(leafColumns[k])
-	}
 	intLit := func(g *exprGen) string { return strconv.Itoa(g.r.IntN(11) - 5) }
 	smallLit := func(g *exprGen) string { return strconv.Itoa(1 + g.r.IntN(5)) }
 	uintLit := func(g *exprGen) string { return strconv.Itoa(g.r.IntN(11)) }

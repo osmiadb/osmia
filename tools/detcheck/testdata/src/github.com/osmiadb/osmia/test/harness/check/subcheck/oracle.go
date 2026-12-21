@@ -108,12 +108,16 @@ func mapAPIs(m map[string]int, sm *sync.Map, rv reflect.Value) {
 	fDel := maps.DeleteFunc[map[string]int] // want `an oracle package uses no maps.DeleteFunc`
 	fRange := sm.Range                      // want `an oracle package uses no sync.Map.Range`
 	fMapRange := rv.MapRange                // want `an oracle package uses no reflect.Value.MapRange`
-	_, _, _, _, _ = fKeys, fAll, fDel, fRange, fMapRange
+	fSeq := rv.Seq                          // want `an oracle package uses no reflect.Value.Seq`
+	fSeq2 := rv.Seq2                        // want `an oracle package uses no reflect.Value.Seq2`
+	_, _, _, _, _, _, _ = fKeys, fAll, fDel, fRange, fMapRange, fSeq, fSeq2
 	maps.DeleteFunc(m, func(string, int) bool { return false })     // want `an oracle package calls no maps.DeleteFunc`
 	_ = maps.EqualFunc(m, m, func(a, b int) bool { return a == b }) // want `an oracle package calls no maps.EqualFunc`
 	sm.Range(func(any, any) bool { return true })                   // want `an oracle package calls no sync.Map.Range`
 	_ = rv.MapRange()                                               // want `an oracle package calls no reflect.Value.MapRange`
 	_ = rv.MapKeys()                                                // want `an oracle package calls no reflect.Value.MapKeys`
+	_ = rv.Seq()                                                    // want `an oracle package calls no reflect.Value.Seq`
+	_ = rv.Seq2()                                                   // want `an oracle package calls no reflect.Value.Seq2`
 }
 
 func marshaling(m map[string]int, w io.Writer, enc *jsontext.Encoder, opaque json.Options, raw []byte, msg proto.Message, opts proto.MarshalOptions) {
@@ -123,36 +127,46 @@ func marshaling(m map[string]int, w io.Writer, enc *jsontext.Encoder, opaque jso
 	_ = json.Unmarshal(raw, &m)
 	_, _ = proto.MarshalOptions{Deterministic: true}.Marshal(msg)
 	_, _ = proto.MarshalOptions{Deterministic: true}.MarshalAppend(nil, msg)
+	_, _ = proto.MarshalOptions{Deterministic: true}.MarshalState(proto.MarshalInput{})
 
-	_, _ = json.Marshal(m)                                         // want `an oracle package calls encoding/json/v2.Marshal only with json.Deterministic\(true\)`
-	_, _ = json.Marshal(m, json.Deterministic(false))              // want `an oracle package calls encoding/json/v2.Marshal only with json.Deterministic\(true\)`
-	_, _ = json.Marshal(m, json.Deterministic(true), opaque)       // want `an oracle package calls encoding/json/v2.Marshal only with json.Deterministic\(true\)`
-	_ = json.MarshalWrite(w, m)                                    // want `an oracle package calls encoding/json/v2.MarshalWrite only with json.Deterministic\(true\)`
-	_ = json.MarshalEncode(enc, m)                                 // want `an oracle package calls encoding/json/v2.MarshalEncode only with json.Deterministic\(true\)`
-	jf := json.Marshal                                             // want `an oracle package uses encoding/json/v2.Marshal only in a direct call with json.Deterministic\(true\)`
-	_, _ = proto.Marshal(msg)                                      // want `an oracle package calls no proto.Marshal`
-	pf := proto.Marshal                                            // want `an oracle package uses no proto.Marshal`
-	_, _ = proto.MarshalOptions{}.Marshal(msg)                     // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
-	_, _ = proto.MarshalOptions{Deterministic: false}.Marshal(msg) // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
-	_, _ = opts.Marshal(msg)                                       // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
-	pmf := opts.Marshal                                            // want `an oracle package uses proto.MarshalOptions.Marshal only in a direct call with Deterministic: true`
-	_, _, _ = jf, pf, pmf
+	_, _ = json.Marshal(m)                                                               // want `an oracle package calls encoding/json/v2.Marshal only with json.Deterministic\(true\)`
+	_, _ = json.Marshal(m, json.Deterministic(false))                                    // want `an oracle package calls encoding/json/v2.Marshal only with json.Deterministic\(true\)`
+	_, _ = json.Marshal(m, json.Deterministic(true), opaque)                             // want `an oracle package calls encoding/json/v2.Marshal only with json.Deterministic\(true\)`
+	_ = json.MarshalWrite(w, m)                                                          // want `an oracle package calls encoding/json/v2.MarshalWrite only with json.Deterministic\(true\)`
+	_ = json.MarshalEncode(enc, m)                                                       // want `an oracle package calls encoding/json/v2.MarshalEncode only with json.Deterministic\(true\)`
+	jf := json.Marshal                                                                   // want `an oracle package uses encoding/json/v2.Marshal only in a direct call with json.Deterministic\(true\)`
+	_, _ = proto.Marshal(msg)                                                            // want `an oracle package calls no proto.Marshal`
+	pf := proto.Marshal                                                                  // want `an oracle package uses no proto.Marshal`
+	_, _ = proto.MarshalOptions{}.Marshal(msg)                                           // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
+	_, _ = proto.MarshalOptions{Deterministic: false}.Marshal(msg)                       // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
+	_, _ = opts.Marshal(msg)                                                             // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
+	pmf := opts.Marshal                                                                  // want `an oracle package uses proto.MarshalOptions.Marshal only in a direct call with Deterministic: true`
+	_, _ = proto.MarshalOptions{}.MarshalState(proto.MarshalInput{})                     // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
+	_, _ = proto.MarshalOptions{Deterministic: false}.MarshalState(proto.MarshalInput{}) // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
+	_, _ = opts.MarshalState(proto.MarshalInput{})                                       // want `an oracle package calls proto.MarshalOptions only with Deterministic: true`
+	pmsf := opts.MarshalState                                                            // want `an oracle package uses proto.MarshalOptions.MarshalState only in a direct call with Deterministic: true`
+	_, _, _, _ = jf, pf, pmf, pmsf
 }
 
 func randomness(buf []byte, seed maphash.Seed) {
 	var pcg *randv2.PCG = randv2.NewPCG(1, 2)
 	r := randv2.New(pcg)
 	_ = r.IntN(10)
-	_ = rand.New(rand.NewSource(1)) // want `an oracle package calls no math/rand.NewSource`
-	_ = randv2.IntN(10)             // want `an oracle package calls no math/rand/v2.IntN`
-	fnv2 := randv2.IntN             // want `an oracle package uses no math/rand/v2.IntN`
-	_ = rand.Intn(10)               // want `an oracle package calls no math/rand.Intn`
-	fnv1 := rand.Int                // want `an oracle package uses no math/rand.Int`
-	_, _ = crand.Read(buf)          // want `an oracle package calls no crypto/rand.Read`
-	fnc := crand.Read               // want `an oracle package uses no crypto/rand.Read`
-	_ = maphash.MakeSeed()          // want `an oracle package calls no hash/maphash.MakeSeed`
-	_ = maphash.Bytes(seed, buf)    // want `an oracle package calls no hash/maphash.Bytes`
-	fnm := maphash.MakeSeed         // want `an oracle package uses no hash/maphash.MakeSeed`
+	_ = rand.New(rand.NewSource(1))       // want `an oracle package calls no math/rand.NewSource`
+	_ = randv2.IntN(10)                   // want `an oracle package calls no math/rand/v2.IntN`
+	fnv2 := randv2.IntN                   // want `an oracle package uses no math/rand/v2.IntN`
+	_ = rand.Intn(10)                     // want `an oracle package calls no math/rand.Intn`
+	fnv1 := rand.Int                      // want `an oracle package uses no math/rand.Int`
+	_, _ = crand.Read(buf)                // want `an oracle package calls no crypto/rand.Read`
+	fnc := crand.Read                     // want `an oracle package uses no crypto/rand.Read`
+	_, _ = crand.Reader.Read(buf)         // want `an oracle package uses no crypto/rand.Reader`
+	_, _ = io.ReadFull(crand.Reader, buf) // want `an oracle package uses no crypto/rand.Reader`
+	_ = maphash.MakeSeed()                // want `an oracle package calls no hash/maphash.MakeSeed`
+	_ = maphash.Bytes(seed, buf)          // want `an oracle package calls no hash/maphash.Bytes`
+	fnm := maphash.MakeSeed               // want `an oracle package uses no hash/maphash.MakeSeed`
+	var h maphash.Hash
+	_, _ = h.WriteString("x") // want `an oracle package calls no hash/maphash.WriteString`
+	_ = h.Sum64()             // want `an oracle package calls no hash/maphash.Sum64`
 	_, _, _, _ = fnv2, fnv1, fnc, fnm
 }
 

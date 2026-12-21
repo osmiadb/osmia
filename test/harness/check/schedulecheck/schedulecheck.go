@@ -727,7 +727,7 @@ func (sc *Checker) CheckEnds(env Env) {
 			continue
 		}
 		for _, ts := range sc.byName[rc.Consumer] {
-			if slices.ContainsFunc(slices.SortedFunc(maps.Keys(ts.manualWhilePaused), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }), func(id [16]byte) bool { return checkcore.EventIDText(id) == rc.Delivery.EventID }) {
+			if slices.ContainsFunc(slices.SortedFunc(maps.Keys(ts.manualWhilePaused), checkcore.CompareEventID), func(id [16]byte) bool { return checkcore.EventIDText(id) == rc.Delivery.EventID }) {
 				sc.scenes[SceneScheduleTriggerWhilePaused]++
 			}
 		}

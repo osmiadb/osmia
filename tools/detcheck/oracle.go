@@ -44,19 +44,23 @@ func isOraclePkg(pkgPath string) bool {
 	})
 }
 
-// isDisallowedOracleRandFunc reports whether fn is a package-level function
-// from randPkgs other than the explicit seeded constructors in math/rand and
-// math/rand/v2. Methods on *rand.Rand are allowed.
+// isDisallowedOracleRandFunc reports whether fn is a disallowed function or
+// method from randPkgs. For math/rand and math/rand/v2, methods and the
+// explicit seeded constructors (oracleAllowedRandFuncs) are allowed; for
+// crypto/rand and hash/maphash, every function and method is disallowed.
 func isDisallowedOracleRandFunc(fn *types.Func) bool {
-	if fn.Pkg() == nil || fn.Signature().Recv() != nil {
+	if fn.Pkg() == nil {
 		return false
 	}
 	pkg := fn.Pkg().Path()
 	if !slices.Contains(randPkgs, pkg) {
 		return false
 	}
-	if (pkg == "math/rand" || pkg == "math/rand/v2") && slices.Contains(oracleAllowedRandFuncs, fn.Name()) {
-		return false
+	if pkg == "math/rand" || pkg == "math/rand/v2" {
+		if fn.Signature().Recv() != nil {
+			return false
+		}
+		return !slices.Contains(oracleAllowedRandFuncs, fn.Name())
 	}
 	return true
 }
@@ -115,13 +119,13 @@ func checkOracle(pass *analysis.Pass) error {
 			case isMethod(pass, id, "sync", "Map", []string{"Range"}):
 				checkedCallIdent[id] = true
 				pass.Reportf(n.Pos(), "an oracle package calls no sync.Map.Range, because its iteration order changes from run to run")
-			case isMethod(pass, id, "reflect", "Value", []string{"MapRange", "MapKeys"}):
+			case isMethod(pass, id, "reflect", "Value", reflectMapMethods):
 				checkedCallIdent[id] = true
 				pass.Reportf(n.Pos(), "an oracle package calls no reflect.Value.%s, because the order of a map changes from run to run", id.Name)
 			case isFunc(pass, id, "google.golang.org/protobuf/proto", []string{"Marshal"}):
 				checkedCallIdent[id] = true
 				pass.Reportf(n.Pos(), "an oracle package calls no proto.Marshal, because its output can change from run to run; use proto.MarshalOptions{Deterministic: true}.Marshal")
-			case isMethod(pass, id, "google.golang.org/protobuf/proto", "MarshalOptions", []string{"Marshal", "MarshalAppend"}):
+			case isMethod(pass, id, "google.golang.org/protobuf/proto", "MarshalOptions", protoMarshalMethods):
 				checkedCallIdent[id] = true
 				if !hasDeterministicMarshalOption(pass, n.Fun) {
 					pass.Reportf(n.Pos(), "an oracle package calls proto.MarshalOptions only with Deterministic: true, because otherwise its output can change from run to run")
@@ -148,14 +152,16 @@ func checkOracle(pass *analysis.Pass) error {
 				pass.Reportf(n.Pos(), "an oracle package uses no maps.%s, because it visits entries in map order", n.Name)
 			case isMethod(pass, n, "sync", "Map", []string{"Range"}):
 				pass.Reportf(n.Pos(), "an oracle package uses no sync.Map.Range, because its iteration order changes from run to run")
-			case isMethod(pass, n, "reflect", "Value", []string{"MapRange", "MapKeys"}):
+			case isMethod(pass, n, "reflect", "Value", reflectMapMethods):
 				pass.Reportf(n.Pos(), "an oracle package uses no reflect.Value.%s, because the order of a map changes from run to run", n.Name)
 			case isFunc(pass, n, "encoding/json/v2", jsonMarshalers):
 				pass.Reportf(n.Pos(), "an oracle package uses encoding/json/v2.%s only in a direct call with json.Deterministic(true), because otherwise map key order can change from run to run", n.Name)
 			case isFunc(pass, n, "google.golang.org/protobuf/proto", []string{"Marshal"}):
 				pass.Reportf(n.Pos(), "an oracle package uses no proto.Marshal, because its output can change from run to run; use proto.MarshalOptions{Deterministic: true}.Marshal")
-			case isMethod(pass, n, "google.golang.org/protobuf/proto", "MarshalOptions", []string{"Marshal", "MarshalAppend"}):
+			case isMethod(pass, n, "google.golang.org/protobuf/proto", "MarshalOptions", protoMarshalMethods):
 				pass.Reportf(n.Pos(), "an oracle package uses proto.MarshalOptions.%s only in a direct call with Deterministic: true, because otherwise its output can change from run to run", n.Name)
+			case isCryptoRandVar(pass, n):
+				pass.Reportf(n.Pos(), "an oracle package uses no crypto/rand.%s, because its result changes from run to run", n.Name)
 			default:
 				if fn, ok := pass.TypesInfo.Uses[n].(*types.Func); ok && isDisallowedOracleRandFunc(fn) {
 					pass.Reportf(n.Pos(), "an oracle package uses no %s.%s, because its result changes from run to run", fn.Pkg().Path(), fn.Name())

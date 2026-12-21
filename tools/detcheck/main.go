@@ -10,7 +10,7 @@
 //     channel case and a default, which has no choice to make and does not
 //     block,
 //   - a range over a map, maps.DeleteFunc, maps.EqualFunc, sync.Map.Range, or
-//     reflect.Value.MapRange/MapKeys,
+//     reflect.Value.MapRange/MapKeys/Seq/Seq2,
 //   - a use of maps.Keys, maps.Values, or maps.All, except
 //     slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or
 //     slices.Sorted(maps.Values(m)),
@@ -20,8 +20,8 @@
 //   - runtime.SetFinalizer, runtime.AddCleanup, or weak.Make,
 //   - reflect.Value.Pointer, reflect.Value.UnsafeAddr, or
 //     runtime.NumGoroutine,
-//   - calls to math/rand, math/rand/v2, crypto/rand, hash/maphash, or
-//     uuid.New*.
+//   - calls to math/rand, math/rand/v2, crypto/rand (including package-level
+//     variables such as crypto/rand.Reader), hash/maphash, or uuid.New*.
 //
 // In the other packages of internal/ and cmd/, other than test helpers
 // (internal/testkit and *test packages),
@@ -54,7 +54,7 @@
 //   - every range over a map (identifiers, selectors, index expressions, call
 //     results, composite literals, named map types, and map-constrained type
 //     parameters), maps.DeleteFunc, maps.EqualFunc, sync.Map.Range, and
-//     reflect.Value.MapRange/MapKeys,
+//     reflect.Value.MapRange/MapKeys/Seq/Seq2,
 //   - every use of maps.Keys, maps.Values, or maps.All, except
 //     slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp),
 //     slices.Sorted(maps.Values(m)), or
@@ -62,9 +62,9 @@
 //   - proto.Marshal or proto.MarshalOptions without Deterministic: true,
 //   - encoding/json/v2 Marshal, MarshalWrite, or MarshalEncode without an
 //     effective json.Deterministic(true) option,
-//   - crypto/rand, hash/maphash, and package-level functions of math/rand or
-//     math/rand/v2 other than New and NewPCG (methods on *rand.Rand and
-//     rand.PCG are allowed).
+//   - crypto/rand (including crypto/rand.Reader), hash/maphash (functions and
+//     methods), and package-level functions of math/rand or math/rand/v2 other
+//     than New and NewPCG (methods on *rand.Rand and rand.PCG are allowed).
 //
 // It skips test files, which tools/testcheck checks. Outside
 // internal/storage/statemachine and internal/format, an async coordination

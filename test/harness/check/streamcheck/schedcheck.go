@@ -1,7 +1,6 @@
 package streamcheck
 
 import (
-	"bytes"
 	"fmt"
 	"maps"
 	"slices"
@@ -170,7 +169,7 @@ func (sc *Checker) checkExtended(env Env, lsn logentry.LSN, ce *committedEvent, 
 // scheduled event that succeeded extended it in a committed entry.
 // CheckExtends checks EV-5 that each succeeded lone extension extended its scheduled event.
 func (sc *Checker) CheckExtends(env Env) {
-	for _, id := range slices.SortedFunc(maps.Keys(sc.extends), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+	for _, id := range slices.SortedFunc(maps.Keys(sc.extends), checkcore.CompareEventID) {
 		if sc.extended[id] < sc.extends[id] {
 			env.Findings.AddViolation("EV-5", "%d lone extensions with Extend of the scheduled event %s succeeded, and %d committed entries extended it", sc.extends[id], sc.eventTagOf(id), sc.extended[id])
 		}

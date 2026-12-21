@@ -3,7 +3,6 @@ package check
 import (
 	"bytes"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -303,23 +302,4 @@ func checkPlanned(ops []history.Op) []history.Violation {
 		}
 	}
 	return vs
-}
-
-// unenforcedMissing reports whether the result r of a read of the load of
-// the tenant types has a row whose link without ENFORCED names a row that
-// does not exist: a column of the link, cfg or p, that is not NULL, and a
-// column label of the path that is NULL. A row of a target of such a link
-// always has a label.
-func unenforcedMissing(r history.StepResult) bool {
-	link := slices.IndexFunc(r.Columns, func(c history.Column) bool { return c.Name == "cfg" || c.Name == "p" })
-	label := slices.IndexFunc(r.Columns, func(c history.Column) bool { return c.Name == "label" })
-	if link < 0 || label < 0 {
-		return false
-	}
-	for _, row := range r.Rows {
-		if link < len(row) && label < len(row) && !row[link].IsNull() && row[label].IsNull() {
-			return true
-		}
-	}
-	return false
 }

@@ -350,7 +350,8 @@ func run(pass *analysis.Pass) (any, error) {
 				checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls no maps.%s, because it visits entries in map order", id.Name), false)
 			case isFunc(pass, id, "google.golang.org/protobuf/proto", []string{"Marshal"}):
 				checkAndRecord(n.Pos(), "the state machine calls no proto.Marshal, because its output can change from run to run; use proto.MarshalOptions{Deterministic: true}.Marshal", false)
-			case isMethod(pass, id, "google.golang.org/protobuf/proto", "MarshalOptions", []string{"Marshal", "MarshalAppend"}):
+			case isMethod(pass, id, "google.golang.org/protobuf/proto", "MarshalOptions", protoMarshalMethods):
+				checkedCallIdent[id] = true
 				if !hasDeterministicMarshalOption(pass, n.Fun) {
 					checkAndRecord(n.Pos(), "the state machine calls proto.MarshalOptions only with Deterministic: true, because otherwise its output can change from run to run", false)
 				}
@@ -370,7 +371,8 @@ func run(pass *analysis.Pass) (any, error) {
 				checkAndRecord(n.Pos(), "the state machine calls no runtime.NumGoroutine, because the number of goroutines changes from run to run", false)
 			case isMethod(pass, id, "sync", "Map", []string{"Range"}):
 				checkAndRecord(n.Pos(), "the state machine calls no sync.Map.Range, because its iteration order changes from run to run", false)
-			case isMethod(pass, id, "reflect", "Value", []string{"MapRange", "MapKeys"}):
+			case isMethod(pass, id, "reflect", "Value", reflectMapMethods):
+				checkedCallIdent[id] = true
 				checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls no reflect.Value.%s, because the order of a map changes from run to run", id.Name), false)
 			case isMethod(pass, id, "reflect", "Value", reflectAddrMethods):
 				checkedCallIdent[id] = true
@@ -399,8 +401,14 @@ func run(pass *analysis.Pass) (any, error) {
 					checkAndRecord(n.Pos(), "the state machine uses no weak.Make, because garbage collection timing changes from run to run", false)
 				case isFunc(pass, n, "runtime", []string{"NumGoroutine"}):
 					checkAndRecord(n.Pos(), "the state machine uses no runtime.NumGoroutine, because the number of goroutines changes from run to run", false)
+				case isMethod(pass, n, "google.golang.org/protobuf/proto", "MarshalOptions", protoMarshalMethods):
+					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses proto.MarshalOptions.%s only in a direct call with Deterministic: true, because otherwise its output can change from run to run", n.Name), false)
+				case isMethod(pass, n, "reflect", "Value", reflectMapMethods):
+					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses no reflect.Value.%s, because the order of a map changes from run to run", n.Name), false)
 				case isMethod(pass, n, "reflect", "Value", reflectAddrMethods):
 					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses no reflect.Value.%s, because memory addresses change from run to run", n.Name), false)
+				case isCryptoRandVar(pass, n):
+					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses no crypto/rand.%s, because its result changes from run to run", n.Name), leaderRand)
 				}
 			}
 			if im, ok := pass.TypesInfo.Uses[n].(*types.Func); ok && isTrackedIfaceMethod(im) {

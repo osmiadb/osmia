@@ -687,8 +687,8 @@ func (o *Checker) removedKey(e outboxEntry, w *entryWork, key string, value []by
 
 // emitted checks the events that the entry e emitted, and adds them.
 func (o *Checker) emitted(e outboxEntry, w *entryWork) {
-	ids := slices.SortedFunc(maps.Keys(w.entryPuts), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
-	for _, id := range slices.SortedFunc(maps.Keys(w.payloads), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+	ids := slices.SortedFunc(maps.Keys(w.entryPuts), checkcore.CompareEventID)
+	for _, id := range slices.SortedFunc(maps.Keys(w.payloads), checkcore.CompareEventID) {
 		if _, ok := w.entryPuts[id]; !ok {
 			o.add("EV-11", "the committed entry at LSN %d on %s writes the payload of the event %x, and not its key in the order of its group", e.lsn, e.shard, id)
 		}
@@ -965,7 +965,7 @@ func (o *Checker) finish() []history.Violation {
 	events := make([]*outboxEvent, 0, len(o.events))
 	for _, id := range slices.SortedFunc(maps.Keys(o.events), func(a, b [16]byte) int {
 		ea, eb := o.events[a], o.events[b]
-		return cmp.Or(cmp.Compare(ea.lsn, eb.lsn), bytes.Compare(a[:], b[:]))
+		return cmp.Or(cmp.Compare(ea.lsn, eb.lsn), checkcore.CompareEventID(a, b))
 	}) {
 		events = append(events, o.events[id])
 	}
@@ -1102,7 +1102,7 @@ func (o *Checker) droppedOut(ev *outboxEvent) bool {
 // deletions of the retired records: a retirement comes after the ack of its
 // event, and a deletion that is not a PURGE TENANT two hours after it.
 func (o *Checker) checkRetired() {
-	for _, id := range slices.SortedFunc(maps.Keys(o.retires), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+	for _, id := range slices.SortedFunc(maps.Keys(o.retires), checkcore.CompareEventID) {
 		ev := o.events[id]
 		for _, at := range o.retires[id] {
 			if ev == nil || ev.removal == nil || !ev.removal.acked || ev.removal.at > ids.EpochMicros(at) {

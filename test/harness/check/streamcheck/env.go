@@ -1,7 +1,6 @@
 package streamcheck
 
 import (
-	"bytes"
 	"iter"
 	"maps"
 	"slices"
@@ -14,23 +13,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
-
-// describeTxTenant returns the tenant ID tn of a transaction, or "" for
-// none, for a message.
-func describeTxTenant(tn string) string {
-	if tn == "" {
-		return "no tenant ID"
-	}
-	return "the tenant ID " + tn
-}
-
-// describeReadTenant returns the tenant of a read for a message.
-func describeReadTenant(tnOpt opt.Val[string]) string {
-	if tn, ok := tnOpt.Get(); ok && tn != "" {
-		return "of the tenant " + tn
-	}
-	return "of every tenant"
-}
 
 // Hooks supplies root TxChecker callbacks that streamcheck calls while
 // applying commits and checking Stream invariants.
@@ -134,7 +116,7 @@ func (sc *Checker) EventByID(id [16]byte) (checkcore.StreamEventView, bool) {
 // Events yields a read-only snapshot of every committed event.
 func (sc *Checker) Events() iter.Seq[checkcore.StreamEventView] {
 	return func(yield func(checkcore.StreamEventView) bool) {
-		for _, id := range slices.SortedFunc(maps.Keys(sc.byID), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		for _, id := range slices.SortedFunc(maps.Keys(sc.byID), checkcore.CompareEventID) {
 			if !yield(streamEventView(sc.byID[id])) {
 				return
 			}

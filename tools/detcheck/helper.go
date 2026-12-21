@@ -128,7 +128,7 @@ func checkHelper(pass *analysis.Pass) error {
 				mapOrder(n, "calls maps."+id.Name)
 			case isMethod(pass, id, "sync", "Map", []string{"Range"}):
 				mapOrder(n, "calls sync.Map.Range")
-			case isMethod(pass, id, "reflect", "Value", []string{"MapRange", "MapKeys"}):
+			case isMethod(pass, id, "reflect", "Value", reflectMapMethods):
 				mapOrder(n, "calls reflect.Value."+id.Name)
 			case isFunc(pass, id, "reflect", []string{"Select"}):
 				report(n, "a test helper calls reflect.Select, which picks among the ready cases at random")

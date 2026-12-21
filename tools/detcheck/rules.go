@@ -19,8 +19,16 @@ var mapIterators = []string{"Keys", "Values", "All"}
 // function in map iteration order.
 var mapCallbacks = []string{"DeleteFunc", "EqualFunc"}
 
-// randPkgs are standard library packages whose functions draw from random or
-// process-seeded sources.
+// protoMarshalMethods are methods of proto.MarshalOptions whose output can
+// depend on map iteration order unless Deterministic: true is set.
+var protoMarshalMethods = []string{"Marshal", "MarshalAppend", "MarshalState"}
+
+// reflectMapMethods are methods of reflect.Value that visit map entries in
+// map iteration order.
+var reflectMapMethods = []string{"MapRange", "MapKeys", "Seq", "Seq2"}
+
+// randPkgs are standard library packages whose functions or methods draw from
+// random or process-seeded sources.
 var randPkgs = []string{"math/rand", "math/rand/v2", "crypto/rand", "hash/maphash"}
 
 // jsonMarshalers are the functions of encoding/json/v2 that serialize Go
@@ -231,6 +239,16 @@ func funcIdent(fun ast.Expr) *ast.Ident {
 		return funcIdent(f.X)
 	}
 	return nil
+}
+
+// isCryptoRandVar reports whether id refers to a package-level variable of
+// crypto/rand (such as crypto/rand.Reader).
+func isCryptoRandVar(pass *analysis.Pass, id *ast.Ident) bool {
+	if id == nil {
+		return false
+	}
+	v, ok := pass.TypesInfo.Uses[id].(*types.Var)
+	return ok && v.Pkg() != nil && v.Pkg().Path() == "crypto/rand" && v.Parent() == v.Pkg().Scope()
 }
 
 // isFunc reports whether id refers to one of the package-level functions

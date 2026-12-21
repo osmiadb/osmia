@@ -224,7 +224,7 @@ func TableUsesType(t *catalog.Table, id catalog.ObjectID) bool {
 	uses = func(typ types.Type) bool {
 		switch typ.Kind() {
 		case types.Nominal:
-			return catalog.ObjectID(typ.NominalTarget().ID) == id
+			return typ.NominalTarget().ID == id
 		case types.Array:
 			return uses(typ.Elem())
 		case types.Map:

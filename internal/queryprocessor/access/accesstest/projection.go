@@ -188,7 +188,7 @@ func (p *Projection) copyRows(t access.Table, tn keyspace.Tenant, upTo uint64, c
 	}
 	var rows []row
 	err = state.Scan(lower, upper, func(key, pk []byte) error {
-		_, _, r, err := tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(def.TenantTypeID()))
+		_, _, r, err := tablekey.DecodeRowIdMapKey(key, def.TenantTypeID())
 		if err != nil {
 			return err
 		}

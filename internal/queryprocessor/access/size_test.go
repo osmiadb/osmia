@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -35,18 +34,18 @@ func wantSizes(t *testing.T, m *memTxn, tbl Table) (Size, map[string]Size) {
 		)
 		switch {
 		case tablekey.TableRowGroupSpan(id).Contains(key):
-			_, kt, _, err = tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+			_, kt, _, err = tablekey.DecodeTableRowPrefix(key, tbl.Def.TenantTypeID())
 			row = true
 		case tablekey.IndexEntryGroupSpan(id).Contains(key):
-			_, _, kt, _, err = tablekey.DecodeIndexEntryPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+			_, _, kt, _, err = tablekey.DecodeIndexEntryPrefix(key, tbl.Def.TenantTypeID())
 		case tablekey.UniqueEntryGroupSpan(id).Contains(key):
-			_, _, kt, _, err = tablekey.DecodeUniqueEntryPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+			_, _, kt, _, err = tablekey.DecodeUniqueEntryPrefix(key, tbl.Def.TenantTypeID())
 		case tablekey.AutoIncrementGroupSpan(id).Contains(key):
-			_, _, kt, err = tablekey.DecodeAutoIncrementKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+			_, _, kt, err = tablekey.DecodeAutoIncrementKey(key, tbl.Def.TenantTypeID())
 		case tablekey.RowIdMapGroupSpan(id).Contains(key):
-			_, kt, _, err = tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+			_, kt, _, err = tablekey.DecodeRowIdMapKey(key, tbl.Def.TenantTypeID())
 		case tablekey.RowIdCounterGroupSpan(id).Contains(key):
-			_, kt, err = tablekey.DecodeRowIdCounterKey(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+			_, kt, err = tablekey.DecodeRowIdCounterKey(key, tbl.Def.TenantTypeID())
 		default:
 			continue
 		}

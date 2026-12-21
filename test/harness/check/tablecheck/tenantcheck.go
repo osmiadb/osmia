@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -109,7 +108,7 @@ func KeyTenant(t *catalog.Table, key string) (ref string, ok bool) {
 	if t == nil || !t.HasTenant() {
 		return "", false
 	}
-	_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
+	_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(key), t.TenantTypeID())
 	if err != nil {
 		return "", false
 	}

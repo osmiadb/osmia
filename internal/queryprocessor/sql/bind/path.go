@@ -61,7 +61,7 @@ type LinkHop struct {
 	Link      *catalog.Link
 	OriginDef *catalog.Table
 	Target    Table
-	// ColPos holds the positions of Link.Columns in OriginDef.
+	// ColPos holds Link.Columns positions in OriginDef (or event schema if nil).
 	ColPos []catalog.ColPos
 	// Nullable is true when any constituent column of Link in OriginDef is
 	// Nullable.
@@ -229,17 +229,17 @@ func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.
 	colPos := make([]catalog.ColPos, len(lnk.Columns))
 	nullable := false
 	for i, colID := range lnk.Columns {
-		pos, ok := rel.linkColumn(colID)
+		cp, slot, ok := rel.linkColumn(colID)
 		if !ok {
 			return nil, dberr.Internal(fmt.Errorf("the link %s of %s.%s references missing column %d", lnk.Name, rel.schema, rel.object, colID))
 		}
-		x, err := defScope.read(columnRef{rel: rel, pos: pos}, lvl, at, b.optional)
+		x, err := defScope.read(columnRef{rel: rel, pos: slot}, lvl, at, b.optional)
 		if err != nil {
 			return nil, err
 		}
 		keys[i] = x
-		colPos[i] = catalog.ColPos(pos)
-		if rel.columns[pos].Type.Nullable() {
+		colPos[i] = cp
+		if rel.columns[slot].Type.Nullable() {
 			nullable = true
 		}
 	}

@@ -176,10 +176,13 @@ func (rng UnsettledRange) seqIn(seq ids.StreamSeq) bool {
 }
 
 // UnsettledBoundary is the page-token boundary of a read of unsettled events:
-// the sequence number Seq, and for a read by state the _due_at Due.
+// the sequence number Seq, and for a read by state the _due_at Due. The page
+// starts after the boundary in the order of the read, or at it when Inclusive
+// is true.
 type UnsettledBoundary struct {
-	Seq ids.StreamSeq
-	Due ids.EpochMicros
+	Seq       ids.StreamSeq
+	Due       ids.EpochMicros
+	Inclusive bool
 }
 
 // UnsettledPageOptions configures ScanUnsettled.
@@ -187,11 +190,8 @@ type UnsettledPageOptions struct {
 	// Reverse reads the events from the last key of the order of the
 	// read to the first.
 	Reverse bool
-	// Boundary is the page-token boundary when present. The page starts
-	// after the boundary in the order of the read, or at it when Inclusive
-	// is true.
-	Boundary  opt.Val[UnsettledBoundary]
-	Inclusive bool
+	// Boundary is the page-token boundary when present.
+	Boundary opt.Val[UnsettledBoundary]
 	// Paged is true for the read of a page, which stops at ScanLimit, or at
 	// PageScanMaxBytes when ScanLimit is not positive. A read that is not
 	// paged reads every event of its range.
@@ -393,31 +393,35 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 	// one group end with the sequence number: from lower up to upper.
 	seqKeys := func(whole keyspace.Span, key func(seq ids.StreamSeq) ([]byte, error)) (lower, upper []byte, err error) {
 		lower, upper = whole.Start, whole.End
-		lo, hasLo := rng.SeqLower.Get()
-		hi, hasHi := rng.SeqUpper.Get()
+		lo, hi := rng.SeqLower, rng.SeqUpper
+		lowerAt := func(b ids.StreamSeq) {
+			if prev, has := lo.Get(); !has || b > prev {
+				lo = opt.Some(b)
+			}
+		}
 		if bnd, hasBnd := opts.Boundary.Get(); hasBnd {
 			b := bnd.Seq
 			after := b + 1
 			switch {
-			case !opts.Reverse && opts.Inclusive:
-				lo, hasLo = max(lo, b), true
+			case !opts.Reverse && bnd.Inclusive:
+				lowerAt(b)
 			case !opts.Reverse && after == 0:
 				return nil, nil, nil
 			case !opts.Reverse:
-				lo, hasLo = max(lo, after), true
-			case !opts.Inclusive:
-				hi, hasHi = minBound(hi, hasHi, b), true
+				lowerAt(after)
+			case !bnd.Inclusive:
+				hi = opt.Some(minBound(hi, b))
 			case after != 0:
-				hi, hasHi = minBound(hi, hasHi, after), true
+				hi = opt.Some(minBound(hi, after))
 			}
 		}
-		if hasLo {
-			if lower, err = key(lo); err != nil {
+		if v, has := lo.Get(); has {
+			if lower, err = key(v); err != nil {
 				return nil, nil, err
 			}
 		}
-		if hasHi {
-			if upper, err = key(hi); err != nil {
+		if v, has := hi.Get(); has {
+			if upper, err = key(v); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -474,11 +478,11 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 	return groups, nil
 }
 
-// minBound returns the lower of the exclusive upper bounds a, when has is
-// true, and b.
-func minBound(a ids.StreamSeq, has bool, b ids.StreamSeq) ids.StreamSeq {
-	if has && a < b {
-		return a
+// minBound returns the lower of the exclusive upper bounds a, when present,
+// and b.
+func minBound(a opt.Val[ids.StreamSeq], b ids.StreamSeq) ids.StreamSeq {
+	if prev, has := a.Get(); has && prev < b {
+		return prev
 	}
 	return b
 }
@@ -514,11 +518,11 @@ func (r *unsettledReader) stateKeys(b consumerkey.ConsumerBand, state consumerke
 		// The keys of one state have one length, so the key right after at
 		// is before the key of the next event.
 		switch {
-		case !opts.Reverse && opts.Inclusive:
+		case !opts.Reverse && bnd.Inclusive:
 			lower = maxKey(lower, at)
 		case !opts.Reverse:
 			lower = maxKey(lower, keyAfter(at))
-		case opts.Inclusive:
+		case bnd.Inclusive:
 			upper = minKey(upper, keyAfter(at))
 		default:
 			upper = minKey(upper, at)

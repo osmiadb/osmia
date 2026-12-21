@@ -228,23 +228,21 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		HasDeadLetterMaxSizePerTenant:   c.DeadLetterMaxSizePerTenant.IsSome(),
 		DeadLetterMaxSizePerTenantBytes: orZero(c.DeadLetterMaxSizePerTenant),
 	}
-	if c.Start != nil {
-		MatchConsumerStart(c.Start, ConsumerStartCases[struct{}]{
-			Earliest: func(StartEarliest) struct{} {
-				msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST
-				return struct{}{}
-			},
-			Latest: func(StartLatest) struct{} {
-				msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST
-				return struct{}{}
-			},
-			Time: func(s StartTime) struct{} {
-				msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME
-				msg.StartAtMicros = int64(s.At)
-				return struct{}{}
-			},
-		})
-	}
+	MatchConsumerStart(c.Start, ConsumerStartCases[struct{}]{
+		Earliest: func(StartEarliest) struct{} {
+			msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST
+			return struct{}{}
+		},
+		Latest: func(StartLatest) struct{} {
+			msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST
+			return struct{}{}
+		},
+		Time: func(s StartTime) struct{} {
+			msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME
+			msg.StartAtMicros = int64(s.At)
+			return struct{}{}
+		},
+	})
 	return msg
 }
 
@@ -275,16 +273,15 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error
 		PausedAt:             pausedAt,
 	}
 	switch msg.GetStartAtKind() {
-	case internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST:
+	case internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST:
 		if msg.GetStartAtMicros() != 0 {
 			return nil, fmt.Errorf("%s starts at no time and has the time %d", owner, msg.GetStartAtMicros())
 		}
-		c.Start = StartEarliest{}
-	case internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST:
-		if msg.GetStartAtMicros() != 0 {
-			return nil, fmt.Errorf("%s starts at no time and has the time %d", owner, msg.GetStartAtMicros())
+		if msg.GetStartAtKind() == internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST {
+			c.Start = StartEarliest{}
+		} else {
+			c.Start = StartLatest{}
 		}
-		c.Start = StartLatest{}
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME:
 		c.Start = StartTime{At: ids.EpochMicros(msg.GetStartAtMicros())}
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_UNSPECIFIED:

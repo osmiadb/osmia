@@ -812,7 +812,7 @@ func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 	case types.Nominal:
 		target := t.NominalTarget()
 		if target.ID != 0 {
-			tx.UseType(catalog.ObjectID(target.ID), target.Schema, target.Name, t.NominalIdent())
+			tx.UseType(target.ID, target.Schema, target.Name, t.NominalIdent())
 		}
 	case types.Array:
 		useTypeNominal(tx, t.Elem())

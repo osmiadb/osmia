@@ -244,7 +244,7 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageT
 		if seq.IsNull() || seq.Kind() != types.Uint64 {
 			return 0, PageTokens{}, invalidPageToken()
 		}
-		bnd := access.UnsettledBoundary{Seq: ids.StreamSeq(seq.AsUint64())}
+		bnd := access.UnsettledBoundary{Seq: ids.StreamSeq(seq.AsUint64()), Inclusive: tok.inclusive}
 		if up.ByDue {
 			due := tok.values[up.DueKey]
 			if due.IsNull() || due.Kind() != types.Timestamp {
@@ -252,7 +252,7 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageT
 			}
 			bnd.Due = ids.EpochMicros(due.AsTimestamp().Micros())
 		}
-		opts.Boundary, opts.Inclusive = opt.Some(bnd), tok.inclusive
+		opts.Boundary = opt.Some(bnd)
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse

@@ -445,8 +445,9 @@ type StreamRange struct {
 	Fenced FencedSet
 }
 
-// boundedSeq returns the range of the seq index whole of r: from SeqLower up
-// to SeqUpper. ok is false when the bounds leave nothing.
+// boundedSpan returns the range of the index span whole from lowerOpt up to
+// upperOpt, encoding each bound with key. ok is false when the bounds leave
+// nothing.
 func boundedSpan[T any](whole keyspace.Span, lowerOpt, upperOpt opt.Val[T], key func(v T) ([]byte, error)) (lower, upper []byte, ok bool, err error) {
 	lower, upper = whole.Start, whole.End
 	if lo, has := lowerOpt.Get(); has {

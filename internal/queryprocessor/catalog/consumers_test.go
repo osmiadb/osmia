@@ -126,8 +126,9 @@ func TestTheCatalogRefusesAConsumerThatABuildCannotUse(t *testing.T) {
 		if value, err := EncodeDescriptor(def); err == nil {
 			t.Errorf("%s: EncodeDescriptor = %x, want an error", c.name, value)
 		}
-		if def.ID == 0 {
-			// The ID is in the key, not in the value.
+		if def.ID == 0 || def.Start == nil {
+			// The ID is in the key, not in the value; a missing start is
+			// tested on the wire message below.
 			continue
 		}
 		msg := consumerMessage(def)
@@ -140,7 +141,13 @@ func TestTheCatalogRefusesAConsumerThatABuildCannotUse(t *testing.T) {
 		name   string
 		change func(*internalv1.ConsumerDescriptor)
 	}{
+		{"no start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_UNSPECIFIED
+		}},
 		{"an unknown start", func(m *internalv1.ConsumerDescriptor) { m.StartAtKind = 9 }},
+		{"a time with earliest start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, 1
+		}},
 		{"a time with no time to start", func(m *internalv1.ConsumerDescriptor) { m.StartAtMicros = 1 }},
 		{"a paused time with no pause", func(m *internalv1.ConsumerDescriptor) { m.PausedAtMicros = 1 }},
 	} {

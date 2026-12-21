@@ -223,13 +223,13 @@ func TestScanStreamPageRecordsTheTouchedSpan(t *testing.T) {
 		lower []byte
 		upper []byte
 	}{
-		{"forward after a boundary", StreamPageOptions{HasBoundary: true, Boundary: 2}, 2, []uint64{3, 4}, key(3), keyAfter(key(5))},
-		{"forward at a boundary", StreamPageOptions{HasBoundary: true, Boundary: 2, Inclusive: true}, 2, []uint64{2, 3}, key(2), keyAfter(key(4))},
-		{"forward to the end", StreamPageOptions{HasBoundary: true, Boundary: 4}, 5, []uint64{5, 6}, key(5), whole.End},
-		{"forward cut off", StreamPageOptions{HasBoundary: true, Boundary: 1, ScanLimit: 128}, 5, []uint64{2, 3}, key(2), keyAfter(key(3))},
-		{"reverse before a boundary", StreamPageOptions{Reverse: true, HasBoundary: true, Boundary: 5}, 2, []uint64{4, 3}, key(2), key(5)},
-		{"reverse at a boundary", StreamPageOptions{Reverse: true, HasBoundary: true, Boundary: 5, Inclusive: true}, 2, []uint64{5, 4}, key(3), key(6)},
-		{"reverse to the start", StreamPageOptions{Reverse: true, HasBoundary: true, Boundary: 3}, 5, []uint64{2, 1}, whole.Start, key(3)},
+		{"forward after a boundary", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 2})}, 2, []uint64{3, 4}, key(3), keyAfter(key(5))},
+		{"forward at a boundary", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 2, Inclusive: true})}, 2, []uint64{2, 3}, key(2), keyAfter(key(4))},
+		{"forward to the end", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 4})}, 5, []uint64{5, 6}, key(5), whole.End},
+		{"forward cut off", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 1}), ScanLimit: 128}, 5, []uint64{2, 3}, key(2), keyAfter(key(3))},
+		{"reverse before a boundary", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 5})}, 2, []uint64{4, 3}, key(2), key(5)},
+		{"reverse at a boundary", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 5, Inclusive: true})}, 2, []uint64{5, 4}, key(3), key(6)},
+		{"reverse to the start", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 3})}, 5, []uint64{2, 1}, whole.Start, key(3)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := pageStream(t, kt, 6, 10)
@@ -474,11 +474,16 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := func(seq uint64) StreamPageOptions {
-		return StreamPageOptions{HasBoundary: true, Boundary: seq, BoundaryAt: scheduledVisibleAt[seq]}
+		return StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: ids.StreamSeq(seq), At: ids.EpochMicros(scheduledVisibleAt[seq])})}
 	}
 	with := func(o StreamPageOptions, f func(*StreamPageOptions)) StreamPageOptions {
 		f(&o)
 		return o
+	}
+	incl := func(o *StreamPageOptions) {
+		b, _ := o.Boundary.Get()
+		b.Inclusive = true
+		o.Boundary = opt.Some(b)
 	}
 	timeKey := func(at int64) []byte {
 		k, err := streamkey.StreamSchedByTimeKey(pageStreamID, kt, ids.EpochMicros(at), 0)
@@ -502,18 +507,18 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 	}{
 		{"forward from the start", all, StreamPageOptions{}, 100, scheduledOrder, whole.Start, whole.End},
 		{"forward after a boundary", all, at(2), 2, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(6))},
-		{"forward at a boundary", all, with(at(4), func(o *StreamPageOptions) { o.Inclusive = true }), 2, []uint64{4, 3}, key(4), keyAfter(key(6))},
+		{"forward at a boundary", all, with(at(4), incl), 2, []uint64{4, 3}, key(4), keyAfter(key(6))},
 		{"forward to the end", all, at(1), 5, []uint64{5}, keyAfter(key(1)), whole.End},
 		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 128 }), 5, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(3))},
 		{"reverse before a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true }), 2, []uint64{6, 3}, key(4), key(1)},
-		{"reverse at a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{1, 6}, key(3), keyAfter(key(1))},
+		{"reverse at a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true; incl(o) }), 2, []uint64{1, 6}, key(3), keyAfter(key(1))},
 		{"reverse to the start", all, with(at(3), func(o *StreamPageOptions) { o.Reverse = true }), 5, []uint64{4, 2}, whole.Start, key(3)},
 		{"forward between bounds", between, StreamPageOptions{}, 100, []uint64{3, 6}, timeKey(2000), timeKey(3000)},
 		{"forward from a lower bound after a boundary", from2000, at(2), 100, []uint64{3, 6, 1, 5}, timeKey(2000), whole.End},
 		{"forward from a boundary after a lower bound", from2000, at(3), 1, []uint64{6}, keyAfter(key(3)), keyAfter(key(1))},
 		{"forward from a boundary after the upper bound", to3000, at(1), 100, nil, nil, nil},
 		{"reverse from an upper bound before a boundary", between, with(at(5), func(o *StreamPageOptions) { o.Reverse = true }), 100, []uint64{6, 3}, timeKey(2000), timeKey(3000)},
-		{"reverse from a boundary before an upper bound", to3000, with(at(6), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{6, 3}, key(4), keyAfter(key(6))},
+		{"reverse from a boundary before an upper bound", to3000, with(at(6), func(o *StreamPageOptions) { o.Reverse = true; incl(o) }), 2, []uint64{6, 3}, key(4), keyAfter(key(6))},
 		{"reverse from a boundary before the lower bound", from2000, with(at(4), func(o *StreamPageOptions) { o.Reverse = true }), 100, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {

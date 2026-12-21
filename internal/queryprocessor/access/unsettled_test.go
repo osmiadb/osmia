@@ -314,7 +314,7 @@ func TestScanUnsettledPagesGoOnFromTheirBoundary(t *testing.T) {
 				continue
 			}
 			b := want[1]
-			incl := UnsettledPageOptions{Paged: true, Reverse: reverse, Inclusive: true, Boundary: opt.Some(UnsettledBoundary{Seq: ids.StreamSeq(b.seq), Due: ids.EpochMicros(b.due)})}
+			incl := UnsettledPageOptions{Paged: true, Reverse: reverse, Boundary: opt.Some(UnsettledBoundary{Seq: ids.StreamSeq(b.seq), Due: ids.EpochMicros(b.due), Inclusive: true})}
 			var first uint64
 			if _, err := ScanUnsettled(tx, pageStatement(t), o, false, kt, rng, incl, func(v []types.Value, _ int) (PageAction, error) {
 				first = v[catalog.SeqColumn].AsUint64()

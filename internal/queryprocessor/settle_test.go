@@ -50,7 +50,7 @@ func receiptOfKind(t *testing.T, kind streamkey.ReceiptKind, object uint64, tn t
 	t.Helper()
 	r := streamkey.Receipt{Kind: kind, ObjectID: ids.ObjectID(object), EventID: [16]byte{1}, SeekEpoch: 1, Token: streamkey.NewReceiptToken(7)}
 	if id, ok := tn.Get(); ok {
-		r.Tenant = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
+		r.Tenant = keyspace.ForTenant(tn.TypeID(), id)
 	}
 	s, err := streamkey.EncodeReceipt(r)
 	if err != nil {

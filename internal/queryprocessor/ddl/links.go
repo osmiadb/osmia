@@ -237,7 +237,7 @@ func collectNominalTypes(t types.Type, out map[catalog.ObjectID]string) {
 	case types.Nominal:
 		target := t.NominalTarget()
 		if target.ID != 0 {
-			out[catalog.ObjectID(target.ID)] = target.FullName()
+			out[target.ID] = target.FullName()
 		}
 	case types.Array:
 		collectNominalTypes(t.Elem(), out)

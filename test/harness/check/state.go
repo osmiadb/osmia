@@ -33,7 +33,7 @@ import (
 func visitNominalTypes(tp types.Type, fn func(catalog.ObjectID, types.Type)) {
 	switch tp.Kind() {
 	case types.Nominal:
-		fn(catalog.ObjectID(tp.NominalTarget().ID), tp)
+		fn(tp.NominalTarget().ID, tp)
 	case types.Array:
 		visitNominalTypes(tp.Elem(), fn)
 	case types.Map:

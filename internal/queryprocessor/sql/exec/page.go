@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -404,7 +405,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToke
 	}
 	opts := access.StreamPageOptions{ScanLimit: page.ScanLimit}
 	if hasTok {
-		opts.HasBoundary, opts.Boundary, opts.Inclusive = true, tok.values[sp.SeqKey].AsUint64(), tok.inclusive
+		opts.Boundary = opt.Some(access.StreamBoundary{Seq: ids.StreamSeq(tok.values[sp.SeqKey].AsUint64()), Inclusive: tok.inclusive})
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
@@ -419,8 +420,7 @@ func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, rng access.StreamRange, t
 	sp := pp.Stream
 	opts := access.StreamPageOptions{ScanLimit: page.ScanLimit}
 	if tok, hasTok := tokOpt.Get(); hasTok {
-		opts.HasBoundary, opts.Inclusive = true, tok.inclusive
-		opts.BoundaryAt, opts.Boundary = tok.values[sp.VisibleKey].AsTimestamp().Micros(), tok.values[sp.SeqKey].AsUint64()
+		opts.Boundary = opt.Some(access.StreamBoundary{Seq: ids.StreamSeq(tok.values[sp.SeqKey].AsUint64()), At: ids.EpochMicros(tok.values[sp.VisibleKey].AsTimestamp().Micros()), Inclusive: tok.inclusive})
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse

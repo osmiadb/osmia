@@ -92,7 +92,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 				t.Errorf("%s: two rows of %s have the row ID map key %x", when, name, be.RowIDMapKey)
 			}
 			wantMap[string(be.RowIDMapKey)] = be.PKBytes
-			_, kt, _, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(def.TenantTypeID()))
+			_, kt, _, err := tablekey.DecodeTableRowPrefix(key, def.TenantTypeID())
 			if err != nil {
 				return err
 			}
@@ -450,7 +450,7 @@ func TestATableWithoutAnIndexGivesEachRowARowID(t *testing.T) {
 	run(t2, "notes", "INSERT INTO notes (id, body) VALUES (100, 'x')", map[int64]uint64{1: 4, 100: 1})
 	run(t1, "notes", "PURGE TENANT", map[int64]uint64{100: 1})
 	def := definitionIn(t, lastState(t, e), "notes")
-	ctr, err := tablekey.RowIdCounterKey(def.ID, keyspace.ForTenant(ids.TenantTypeID(def.TenantTypeID()), "t1"))
+	ctr, err := tablekey.RowIdCounterKey(def.ID, keyspace.ForTenant(def.TenantTypeID(), "t1"))
 	if err != nil {
 		t.Fatal(err)
 	}

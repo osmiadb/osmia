@@ -68,7 +68,7 @@ func distinctShardTenants(t testing.TB, p *queryprocessor.Processor) (tenantA, t
 		if err != nil {
 			t.Fatal(err)
 		}
-		sid := sm.ShardForTenant(ids.TenantTypeID(typeID), raw)
+		sid := sm.ShardForTenant(typeID, raw)
 		if shardA == "" {
 			tenantA, shardA = cand, string(sid)
 			continue

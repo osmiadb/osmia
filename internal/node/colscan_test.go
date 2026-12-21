@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -90,7 +91,7 @@ func (c *colNode) sealAll(sh *shardUnit, rows uint64) {
 		if sealed() == rows {
 			return
 		}
-		backgroundtest.RunFor(c.t, c.n.o.Executor, c.vc, columnarPassInterval)
+		backgroundtest.RunFor(c.t, c.n.o.Executor, c.vc, colbuild.PassInterval)
 		if len(*c.codes) != 0 {
 			c.t.Fatalf("the process stopped with the exit codes %v", *c.codes)
 		}
@@ -270,7 +271,7 @@ func TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads(t *testing.T) {
 			values = append(values, fmt.Sprintf("(%d, 1)", id))
 		}
 		c.exec(tns[0], "INSERT INTO ev (id, v) VALUES "+strings.Join(values, ", "))
-		if c.n.columnar.sealRows < 300 {
+		if c.n.columnar.SealRows() < 300 {
 			c.sealAll(shards[0], 300)
 		} else {
 			c.run()

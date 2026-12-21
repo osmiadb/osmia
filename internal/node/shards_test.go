@@ -343,8 +343,7 @@ func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
 
 		// Acquire syncGate on one Data Shard to force deterministic ordering:
 		// DDL V_2 must block until syncGate is released so every Data Shard applies V_1.
-		blockedShard := n.byID["shard_3"]
-		blockedShard.syncGate <- struct{}{}
+		releaseGate := n.syncer.AcquireGate("shard_3")
 
 		calls := testworkers.Start(1, func(int) error {
 			_, _, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
@@ -356,12 +355,12 @@ func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
 		synctest.Wait()
 
 		if got := n.meta.catalogVersion(); got != v1 {
-			<-blockedShard.syncGate
+			releaseGate()
 			_ = calls.Wait()
 			t.Fatalf("meta advanced to %d while shard_3 was held below %d", got, v1)
 		}
 
-		<-blockedShard.syncGate
+		releaseGate()
 		if err := calls.Wait(); err != nil {
 			t.Fatalf("CREATE TABLE t2: %v", err)
 		}
@@ -861,10 +860,10 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 	// Invoking syncFromDiff, Adjudicator.Commit, or applyDelta for the
 	// already-committed version (even with stale or equal req.Catalog) must not
 	// append a second CatalogVersion v1 frame to the Global Shard.
-	if err := n.syncer.syncFromDiff(t.Context(), sh, v1); err != nil {
+	if err := n.syncer.SyncFromDiff(t.Context(), sh.id); err != nil {
 		t.Fatalf("syncFromDiff after already synced: %v", err)
 	}
-	muts := n.syncer.deltas[len(n.syncer.deltas)-1].mutations
+	muts := n.syncer.LastDeltaMutations()
 	writes := make([]commitrequest.Range, 0, len(muts))
 	for _, m := range muts {
 		if p, ok := m.(logentry.TablePut); ok {
@@ -884,7 +883,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 	if ans.Kind != commitrequest.BuildAgain {
 		t.Fatalf("duplicate CatalogVersion Commit kind = %d, want BuildAgain", ans.Kind)
 	}
-	if err := n.syncer.applyDelta(t.Context(), sh, v1, muts); err != nil {
+	if err := n.syncer.ApplyDelta(t.Context(), sh.id, v1, muts); err != nil {
 		t.Fatalf("applyDelta after already-committed version: %v", err)
 	}
 

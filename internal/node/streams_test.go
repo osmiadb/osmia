@@ -518,9 +518,7 @@ func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
 				if path == "diff" {
 					// The deltas are gone, so the sync reads the diff of
 					// the catalogs.
-					n.syncer.mu.Lock()
-					n.syncer.deltas, n.syncer.baseVersion = nil, 1<<40
-					n.syncer.mu.Unlock()
+					n.syncer.DropDeltas(1 << 40)
 				}
 				changeCatalog(t, n, drop, nil)
 				for _, sh := range n.dataShards {

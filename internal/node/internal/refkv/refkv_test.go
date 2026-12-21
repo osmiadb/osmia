@@ -1,0 +1,206 @@
+package refkv
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
+	"github.com/osmiadb/osmia/internal/storage/kv"
+)
+
+type fakeGlobal struct {
+	lsn     logentry.LSN
+	catalog logentry.LSN
+	rows    []kvPair
+}
+
+type kvPair struct{ k, v []byte }
+
+func (f fakeGlobal) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	for _, r := range f.rows {
+		if len(lower) > 0 && string(r.k) < string(lower) {
+			continue
+		}
+		if len(upper) > 0 && string(r.k) >= string(upper) {
+			continue
+		}
+		if err := fn(r.k, r.v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f fakeGlobal) LSN() logentry.LSN            { return f.lsn }
+func (f fakeGlobal) CatalogVersion() logentry.LSN { return f.catalog }
+
+func TestRootEncodeDecodeRoundTrip(t *testing.T) {
+	want := Root{LastRef: 11, Published: 19, Catalog: 7, Bytes: 4096}
+	got, ok := DecodeRoot(want.Encode())
+	if !ok || got != want {
+		t.Fatalf("DecodeRoot = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+	if _, ok := DecodeRoot([]byte{1, 2, 3}); ok {
+		t.Fatal("DecodeRoot accepted truncated bytes")
+	}
+}
+
+func TestStoreApplyOrderWaitAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget := memlimit.NewBudget(0)
+		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 5, catalog: 2}, budget.Reservation())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if got := store.Root(); got.Published != 5 || got.Catalog != 2 {
+			t.Fatalf("initial Root = %+v, want Published=5 Catalog=2", got)
+		}
+
+		// Out-of-order LSN must be rejected without advancing Root.
+		if err := store.Apply(7, logentry.Entry{}, Change{}); err == nil {
+			t.Fatal("out-of-order Apply succeeded, want error")
+		}
+		if got := store.PublishedLSN(); got != 5 {
+			t.Fatalf("PublishedLSN after rejected apply = %d, want 5", got)
+		}
+
+		// Wait(6) stays blocked until LSN 6 is applied.
+		wait6 := store.Wait(6)
+		select {
+		case <-wait6:
+			t.Fatal("Wait(6) closed before LSN 6 was applied")
+		default:
+		}
+		if err := store.Apply(6, logentry.Entry{}, Change{}); err != nil {
+			t.Fatalf("Apply(6): %v", err)
+		}
+		select {
+		case <-wait6:
+		default:
+			t.Fatal("Wait(6) did not close after LSN 6 was applied")
+		}
+
+		// Wait(10) wakes with kv.ErrClosed behavior once Close is called.
+		wait10 := store.Wait(10)
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		select {
+		case <-wait10:
+		default:
+			t.Fatal("Wait(10) did not close on Store.Close")
+		}
+		if err := store.Apply(7, logentry.Entry{}, Change{}); !errors.Is(err, kv.ErrClosed) {
+			t.Fatalf("Apply after Close = %v, want kv.ErrClosed", err)
+		}
+		if _, err := store.View(); !errors.Is(err, kv.ErrClosed) {
+			t.Fatalf("View after Close = %v, want kv.ErrClosed", err)
+		}
+	})
+}
+
+type fakeTicketLeader struct {
+	acquired int
+	released []struct {
+		gen   uint64
+		entry bool
+	}
+	appended logentry.LSN
+	stopped  chan struct{}
+}
+
+func (f *fakeTicketLeader) AcquireRefTicket(keyspace.Tenant) uint64 {
+	f.acquired++
+	return uint64(f.acquired)
+}
+
+func (f *fakeTicketLeader) ReleaseRefTicket(_ keyspace.Tenant, gen uint64, entry bool) {
+	f.released = append(f.released, struct {
+		gen   uint64
+		entry bool
+	}{gen: gen, entry: entry})
+}
+
+func (f *fakeTicketLeader) AppendedLSN() logentry.LSN { return f.appended }
+func (f *fakeTicketLeader) Stopped() <-chan struct{}  { return f.stopped }
+
+func TestSourceCommitSharedReleasesTicketAndOrdersConflicts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget := memlimit.NewBudget(0)
+		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 1, catalog: 1}, budget.Reservation())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if cerr := store.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		stopCh := make(chan struct{})
+		src := NewSource(SourceConfig{
+			Store:       store,
+			ReadLSN:     func(context.Context) (logentry.LSN, error) { return 1, nil },
+			AppendedLSN: func() logentry.LSN { return 1 },
+			StopCh:      stopCh,
+			FailureErr:  func() error { return errors.New("stopped") },
+		})
+
+		// Catch-up failure releases ticket with entry=false.
+		tl := &fakeTicketLeader{stopped: make(chan struct{})}
+		catchErr := errors.New("catchup failed")
+		_, err = src.CommitShared(t.Context(), func(logentry.LSN) <-chan struct{} {
+			ch := make(chan struct{})
+			close(ch)
+			return ch
+		}, tl, commitrequest.Request{}, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			t.Fatal("commit called despite catch-up failure")
+			return commitrequest.Answer{}, nil
+		}, func(context.Context) error { return catchErr })
+		if !errors.Is(err, catchErr) || len(tl.released) != 1 || tl.released[0].entry {
+			t.Fatalf("catch-up err=%v released=%+v, want catchErr and entry=false release", err, tl.released)
+		}
+
+		// Local non-conflict abort takes precedence over shared conflict.
+		store.History().Add(2, []commitrequest.Range{commitrequest.Point([]byte("k"))})
+		tl2 := &fakeTicketLeader{appended: 5, stopped: make(chan struct{})}
+		ans, err := src.CommitShared(t.Context(), func(logentry.LSN) <-chan struct{} {
+			ch := make(chan struct{})
+			close(ch)
+			return ch
+		}, tl2, commitrequest.Request{
+			SharedSnapshot: 1,
+			SharedReads:    []commitrequest.Range{commitrequest.Point([]byte("k"))},
+		}, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.BeforeFloor, LSN: 9, Read: 3}, nil
+		}, func(context.Context) error { return nil })
+		if err != nil || ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.BeforeFloor || ans.SharedConflict || ans.Read != 0 || ans.LSN != 9 {
+			t.Fatalf("shared conflict precedence = (%+v, %v), want local BeforeFloor Read=0 LSN=9", ans, err)
+		}
+		if len(tl2.released) != 1 || tl2.released[0].entry {
+			t.Fatalf("conflict release = %+v, want single entry=false release", tl2.released)
+		}
+
+		// Shared conflict with smaller read index wins over local conflict with larger index.
+		tl3 := &fakeTicketLeader{appended: 5, stopped: make(chan struct{})}
+		ans, err = src.CommitShared(t.Context(), func(logentry.LSN) <-chan struct{} {
+			ch := make(chan struct{})
+			close(ch)
+			return ch
+		}, tl3, commitrequest.Request{
+			SharedSnapshot: 1,
+			SharedReads:    []commitrequest.Range{commitrequest.Point([]byte("k"))},
+		}, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: 10, Read: 2}, nil
+		}, func(context.Context) error { return nil })
+		if err != nil || !ans.SharedConflict || ans.Reason != commitrequest.Conflict || ans.Read != 0 || ans.LSN != 10 {
+			t.Fatalf("shared read precedence = (%+v, %v), want SharedConflict Read=0 LSN=10", ans, err)
+		}
+	})
+}

@@ -1,6 +1,6 @@
 //go:build !osmiatest
 
-package node
+package colbuild
 
 import (
 	"testing"
@@ -13,12 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
-// TestASealOfTheReleaseBuildRunsNoDefectCode makes the fill of a seal and
-// the fill of a build of the same table, and fills a row of a tenant with
-// each. The release build has no defect switch, so the seal keeps no count
-// and no copy of the tenant: it allocates as much as the build. The row
-// decodes, so that no error is made: the race detector drops items of the
-// pools of package fmt at random, so the allocations of an error vary.
+// TestASealOfTheReleaseBuildRunsNoDefectCode confirms sealFill in release
+// builds allocates identically to p.Fill.
 func TestASealOfTheReleaseBuildRunsNoDefectCode(t *testing.T) {
 	def := &catalog.Table{
 		ID: 31,
@@ -41,12 +37,12 @@ func TestASealOfTheReleaseBuildRunsNoDefectCode(t *testing.T) {
 			fill := newFill(p)
 			r := &colpart.Row{RowID: 1, EncTenant: []byte("a tenant of the seal")}
 			if ok, err := fill(r, key, value); !ok || err != nil {
-				t.Fatalf("the fill of the row returned %t, %v, want true and no error", ok, err)
+				t.Fatalf("fill returned %t, %v, want true, nil", ok, err)
 			}
 		})
 	}
 	build := func(p *colproj.Projection) statemachine.RowFill { return p.Fill }
 	if seal, build := allocs(sealFill), allocs(build); seal != build {
-		t.Errorf("the fill of a seal and a row allocates %v times, want %v, as the fill of a build", seal, build)
+		t.Errorf("sealFill allocates %v times, want %v (same as p.Fill)", seal, build)
 	}
 }

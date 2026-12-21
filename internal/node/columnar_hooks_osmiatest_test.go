@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -38,17 +40,17 @@ func TestASnapshotInstallsWhileAStepBuilds(t *testing.T) {
 			t.Fatalf("the snapshot is at LSN %d, and the shard applied up to LSN %d", snap.LSN(), sh.machine.AppliedLSN())
 		}
 		built, proceed := make(chan struct{}), make(chan struct{})
-		hook := func(*shardUnit) {
+		hook := func(ids.ShardID) {
 			close(built)
 			<-proceed
 		}
-		dst.n.hooks.afterBuild.Store(&hook)
+		dst.n.columnar.SetAfterBuildHook(hook)
 		workers := testworkers.Start(2, func(i int) error {
 			if i == 0 {
-				if _, err := dst.vc.Advance(columnarPassInterval); err != nil {
+				if _, err := dst.vc.Advance(colbuild.PassInterval); err != nil {
 					return err
 				}
-				dst.n.columnar.task.Wake()
+				dst.n.columnar.Wake()
 				dst.n.o.Executor.RunUntilQuiet()
 				return nil
 			}
@@ -62,7 +64,7 @@ func TestASnapshotInstallsWhileAStepBuilds(t *testing.T) {
 		if err := workers.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		dst.n.hooks.afterBuild.Store(nil)
+		dst.n.columnar.SetAfterBuildHook(nil)
 		if got := sh.machine.AppliedLSN(); got != snap.LSN() {
 			t.Fatalf("after the install the shard is at LSN %d, want %d", got, snap.LSN())
 		}
@@ -78,13 +80,13 @@ func TestASnapshotInstallsWhileAStepBuilds(t *testing.T) {
 func (c *colNode) beforeViewOnce(sh *shardUnit, fn func() error) chan error {
 	done := make(chan error, 1)
 	var ran atomic.Bool
-	hook := func(at *shardUnit) {
-		if at == sh && ran.CompareAndSwap(false, true) {
+	hook := func(at ids.ShardID) {
+		if at == sh.id && ran.CompareAndSwap(false, true) {
 			done <- fn()
 		}
 	}
-	c.n.hooks.beforeView.Store(&hook)
-	c.t.Cleanup(func() { c.n.hooks.beforeView.Store(nil) })
+	c.n.columnar.SetBeforeViewHook(hook)
+	c.t.Cleanup(func() { c.n.columnar.SetBeforeViewHook(nil) })
 	return done
 }
 

@@ -5,20 +5,8 @@ import "github.com/osmiadb/osmia/internal/testkit/testport"
 // The defect switches of the test-only build that a test turns on through
 // the port of the defects, also in a server process. Each one breaks one
 // promise of the node, so that a test shows that a check reports the break.
-// The release build has none of them. The switch defectAlterRewritesRows
-// and its scan of the rows, and the switches of a seal, are only in the
-// test-only build. The code of another switch whose break takes more than
-// one line is only in the test-only build too, and the release build has a
-// stub in its place.
+// The release build has none of them.
 const (
-	// defectSyncFromDiffSkipsDroppedSpans makes a sync of the catalog by the
-	// difference of two catalogs leave out the range deletions of the
-	// dropped and changed objects.
-	defectSyncFromDiffSkipsDroppedSpans = "sync_from_diff_skips_dropped_spans"
-	// defectReadSkipsChecksums makes a read of a .cpart file that failed
-	// its checksum not stop the process, and the State Machine then retires
-	// the file in a rewrite.
-	defectReadSkipsChecksums = "cpart_read_skips_checksums"
 	// defectConsumerColdStartIgnoresInflight makes the pass of the
 	// transitions skip the expiry of the deliveries of a Consumer whose
 	// state it has not loaded since a restart.

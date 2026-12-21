@@ -178,7 +178,7 @@ func runProjectionChecks(t *testing.T, src *draw.Source) (sealed, rewritten uint
 		}
 		summaries()
 	})
-	return c.n.columnar.sealBytes.Load(), c.n.columnar.rewriteBytes.Load()
+	return c.n.columnar.SealBytes(), c.n.columnar.RewriteBytes()
 }
 
 // projectionCheckSeeds is the number of seeds of

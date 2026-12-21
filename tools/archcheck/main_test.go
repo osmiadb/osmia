@@ -27,7 +27,7 @@ func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
 		if !slices.Contains(comp.MayUse, "commitrequest") {
 			continue
 		}
-		if name != "node" && name != "delivery" && name != "outbox" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
+		if root(name) != "node" && name != "delivery" && name != "outbox" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
 			t.Errorf("component %q may use commitrequest; only node, delivery, outbox, Query Processor, and Adjudicator may use it", name)
 		}
 	}

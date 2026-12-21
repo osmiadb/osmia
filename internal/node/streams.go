@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -393,12 +394,12 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 		}
 		w := passWork{promoteWork, id}
 		if nextAt, ok := st.next.Get(); ok && nextAt <= now && !p.finished(w) && !promotionHeld() {
-			return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
+			return true, n.transition(ctx, sh, func() (shardcommit.Leader, error) { return sh.leading() }, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
 		}
 		if maxAge, ok := d.maxAge.Get(); ok {
 			if at, ok := st.nextExpiry(maxAge); ok && at <= now {
 				if w := (passWork{expireWork, id}); !p.finished(w) {
-					return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w)
+					return true, n.transition(ctx, sh, func() (shardcommit.Leader, error) { return sh.leading() }, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w)
 				}
 			}
 		}
@@ -414,32 +415,27 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 // nothing. The pass finishes the work w when the request changes no event
 // and writes no entry, or does not commit. An entry of an expiry wakes the
 // delivery of the outboxes for the room that it leaves.
-func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, op commitrequest.StreamOp, w passWork) error {
-	adj, err := sh.leading()
-	if err != nil {
-		return err
-	}
-	ans, err := adj.Commit(ctx, commitrequest.Request{
-		Snapshot:           sh.log.CommittedLSN(),
-		StreamOps:          []commitrequest.StreamOp{op},
-		BaseCatalogVersion: ids.CatalogVersion(catalogVersion),
-	})
-	if err != nil {
-		return err
-	}
+func (n *Node) transition(ctx context.Context, sh *shardUnit, leading func() (shardcommit.Leader, error), catalogVersion logentry.LSN, op commitrequest.StreamOp, w passWork) error {
 	finish := func(commitrequest.Answer) error {
 		// The catalog changed, or the request lost to another: the next
 		// pass reads the state again.
 		n.transitions.finish(w)
 		return nil
 	}
-	return ans.Match(commitrequest.AnswerCases[error]{
-		Committed: func(ans commitrequest.Answer) error {
+	_, err := shardcommit.Committer{
+		Leading: leading,
+		Build: func(context.Context) (commitrequest.Request, bool, error) {
+			return commitrequest.Request{
+				Snapshot:           sh.log.CommittedLSN(),
+				StreamOps:          []commitrequest.StreamOp{op},
+				BaseCatalogVersion: ids.CatalogVersion(catalogVersion),
+			}, true, nil
+		},
+		Committed: func(_ context.Context, ans commitrequest.Answer) error {
 			if due, ok := ans.NextDue.Get(); ok {
 				n.transitions.pend(due)
 			}
 			if ans.LSN != 0 {
-				adj.Release(ans.Ticket)
 				if room, ok := outbox.RoomOf(sh.id, op); ok {
 					n.outbox.WakeRoom(room)
 				}
@@ -448,10 +444,13 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 			n.transitions.finish(w)
 			return nil
 		},
-		Aborted:    finish,
-		BuildAgain: finish,
-		Unknown:    unknownErr,
+		Unknown:      shardcommit.UnknownErr,
+		BeforeCommit: nil,
+	}.CommitOnce(ctx, shardcommit.SingleShot{
+		OnAborted:    finish,
+		OnBuildAgain: func(_ context.Context, ans commitrequest.Answer) error { return finish(ans) },
 	})
+	return err
 }
 
 // retireStep is the step of the pass of the retirement of the positions,
@@ -527,7 +526,7 @@ func (n *Node) retireFirst(ctx context.Context, sh *shardUnit, v *statemachine.V
 			below = logentry.StreamPos(minPos)
 		}
 		if ranges := deadRanges(root, uint64(below), maxRetiredRanges); len(ranges) > 0 {
-			return true, n.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
+			return true, n.retire(ctx, sh, func() (shardcommit.Leader, error) { return sh.leading() }, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
 		}
 	}
 	return false, nil
@@ -547,7 +546,7 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	}
 	n.transitions.wake()
 	n.retirement.wake()
-	n.columnar.task.Wake()
+	n.columnar.Wake()
 	n.outbox.WakeRetry()
 	n.o.Executor.RunUntilQuiet()
 	return nil
@@ -601,38 +600,36 @@ func (n *Node) wakeForWork(sh *shardUnit, req commitrequest.Request, ans commitr
 // built from the state v. The pass finishes the work w when d deletes every
 // dead position of the stream. When the entry does not commit, the pass
 // tries again later.
-func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, d logentry.StreamDelete, w passWork) error {
-	adj, err := sh.leading()
-	if err != nil {
-		return err
-	}
-	ans, err := adj.Commit(ctx, commitrequest.Request{
-		Snapshot:           v.LSN(),
-		Writes:             []commitrequest.Range{commitrequest.Point(streamkey.StreamEndKey(d.Stream))},
-		Mutations:          []logentry.Mutation{d},
-		BaseCatalogVersion: ids.CatalogVersion(v.CatalogVersion()),
-	})
-	if err != nil {
-		return err
-	}
+func (n *Node) retire(ctx context.Context, sh *shardUnit, leading func() (shardcommit.Leader, error), v *statemachine.View, d logentry.StreamDelete, w passWork) error {
 	retry := func(commitrequest.Answer) error {
 		n.retirement.retry = true
 		n.retirement.finish(w)
 		return nil
 	}
-	return ans.Match(commitrequest.AnswerCases[error]{
-		Committed: func(ans commitrequest.Answer) error {
-			adj.Release(ans.Ticket)
+	_, err := shardcommit.Committer{
+		Leading: leading,
+		Build: func(context.Context) (commitrequest.Request, bool, error) {
+			return commitrequest.Request{
+				Snapshot:           v.LSN(),
+				Writes:             []commitrequest.Range{commitrequest.Point(streamkey.StreamEndKey(d.Stream))},
+				Mutations:          []logentry.Mutation{d},
+				BaseCatalogVersion: ids.CatalogVersion(v.CatalogVersion()),
+			}, true, nil
+		},
+		Committed: func(_ context.Context, _ commitrequest.Answer) error {
 			if len(d.Ranges) == maxRetiredRanges {
 				return nil
 			}
 			n.retirement.finish(w)
 			return nil
 		},
-		Aborted:    retry,
-		BuildAgain: retry,
-		Unknown:    unknownErr,
+		Unknown:      shardcommit.UnknownErr,
+		BeforeCommit: nil,
+	}.CommitOnce(ctx, shardcommit.SingleShot{
+		OnAborted:    retry,
+		OnBuildAgain: func(_ context.Context, ans commitrequest.Answer) error { return retry(ans) },
 	})
+	return err
 }
 
 // setNextTransition sets the time of the next transition of sh, after the

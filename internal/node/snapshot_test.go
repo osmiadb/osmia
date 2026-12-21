@@ -34,7 +34,7 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 		before := n.meta.catalogVersion()
 		execSQLTenant(t, lead, "", "CREATE TABLE b (id INT64, PRIMARY KEY (id))")
 		after := n.meta.catalogVersion()
-		if _, ok := n.syncer.deltasFor(before, after); !ok {
+		if !n.syncer.HasDeltasFor(before, after) {
 			t.Fatalf("before the install, the CatalogSyncer has no changes from %d to %d", before, after)
 		}
 		oldMeta, err := n.meta.machine.Views().View()
@@ -53,7 +53,7 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 		if err = errors.Join(err, delivery.CloseDispatchers(gone)); err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := n.syncer.deltasFor(before, after); ok {
+		if n.syncer.HasDeltasFor(before, after) {
 			t.Errorf("after the install, the CatalogSyncer gives the changes from %d to %d, which it must not trust", before, after)
 		}
 		if _, err := w.Next(t.Context()); reasonOf(err) != reasons.ObjectNotFound {

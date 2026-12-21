@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -463,9 +464,9 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 	if err := n.router.CatchUpCatalog(ctx, 0, sh.id); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	return shardCommitter{
-		sh: sh,
-		build: func(context.Context) (commitrequest.Request, bool, error) {
+	return shardcommit.Committer{
+		Leading: func() (shardcommit.Leader, error) { return sh.leading() },
+		Build: func(context.Context) (commitrequest.Request, bool, error) {
 			req := commitrequest.Request{
 				Snapshot:           sh.log.CommittedLSN(),
 				StreamOps:          []commitrequest.StreamOp{op},
@@ -476,15 +477,16 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 			}
 			return req, true, nil
 		},
-		aborted: func(commitrequest.Answer) error {
+		Committed:    shardcommit.CommittedOnly,
+		Unknown:      shardcommit.UnknownErr,
+		BeforeCommit: n.hooks.consumerCommitHook(sh),
+	}.CommitRetry(ctx, shardcommit.RetryLoop{
+		OnAborted: func(commitrequest.Answer) (shardcommit.Outcome, error) {
 			// The request did not run, so it is safe to send again.
-			return dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the leader of shard %s aborted a request of a consumer; send the request again", shardMsg(sh.id)))
+			return shardcommit.Stop, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the leader of shard %s aborted a request of a consumer; send the request again", shardMsg(sh.id)))
 		},
-		buildAgain:   waitCatalog(n, sh),
-		committed:    committedOnly,
-		unknown:      unknownErr,
-		beforeCommit: n.hooks.consumerCommitHook(sh),
-	}.commit(ctx)
+		OnBuildAgain: waitCatalog(n, sh),
+	})
 }
 
 // consumerStream returns the Stream of the Consumer id in the catalog of sh.

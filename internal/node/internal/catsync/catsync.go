@@ -1,0 +1,776 @@
+// Package catsync replicates committed Meta catalog mutations to Data Shards
+// and enforces the schema lease around catalog-changing commits on Meta.
+//
+// Invariants:
+//   - RecordDelta keeps catalog mutations (excluding unrelated Meta keys) in
+//     increasing catalog version order, adding drop mutations for deleted
+//     Streams, Consumers, Queues, and Schedules read from Meta before apply.
+//   - SyncShard serializes catalog synchronization per Data Shard through a
+//     single-slot gate channel owned by Syncer.
+//   - ApplyDelta commits at most one entry per catalog version through
+//     shardcommit.Committer with RetryLoop, skipping definition puts in the
+//     conflict write set so concurrent DML rebuilds instead of aborting.
+//   - Reset drops deltas up to the installed Meta snapshot version and raises
+//     baseVersion and schedules to that version so lagging Data Shards catch
+//     up via catalog.Diff.
+//   - MetaAdjudicator serializes catalog-changing commits and Alone runs on
+//     Meta through ddlGate, waiting for every Data Shard to apply V_k before
+//     Meta commits V_{k+1}.
+package catsync
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"sync"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+)
+
+type catalogDelta struct {
+	version   logentry.LSN
+	mutations []logentry.Mutation
+}
+
+// Shard exposes the Data Shard operations that Syncer needs without importing
+// node internals.
+type Shard struct {
+	ID                 ids.ShardID
+	IsGlobal           bool
+	CatalogVersion     func() logentry.LSN
+	CommittedLSN       func() logentry.LSN
+	Leading            func() (shardcommit.Leader, error)
+	View               func() (*statemachine.View, error)
+	WaitCatalogApplied func(ctx context.Context) error
+	WaitAppliedLSN     func(ctx context.Context, target logentry.LSN) error
+}
+
+// MetaShard exposes the Meta Shard operations that Syncer and MetaAdjudicator
+// need.
+type MetaShard struct {
+	View               func() (*statemachine.View, error)
+	WaitApplied        func(ctx context.Context) error
+	WaitCatalogApplied func(ctx context.Context) error
+	CatalogVersion     func() logentry.LSN
+}
+
+// Config configures a Syncer. Every field except BaseVersion is required.
+//
+//exhaustruct:enforce
+type Config struct {
+	BaseVersion     logentry.LSN
+	Meta            MetaShard
+	DataShards      []Shard
+	WakeTransitions func()
+	WakeOutboxRetry func()
+	ConsumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
+}
+
+// Syncer replicates committed Meta catalog mutations (NameKey, DescriptorKey,
+// IdCounter, auth keys, and the TableDeleteRange spans of dropped tables and
+// of keys removed by table alterations) to Data Shards through each Data
+// Shard's Adjudicator and Journal.
+type Syncer struct {
+	meta            MetaShard
+	dataShards      []Shard
+	byID            map[ids.ShardID]Shard
+	gates           map[ids.ShardID]chan struct{}
+	wakeTransitions func()
+	wakeOutboxRetry func()
+	consumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
+
+	mu          sync.Mutex
+	baseVersion logentry.LSN
+	deltas      []catalogDelta
+	// schedules is the last catalog version that changed the definition of
+	// a Schedule, or a version at or after it: the Global Shard fires the
+	// Schedules of its own catalog, so the pass of the transitions catches
+	// it up to this version.
+	schedules logentry.LSN
+}
+
+// New constructs a Syncer rooted at cfg.BaseVersion.
+func New(cfg Config) *Syncer {
+	byID := make(map[ids.ShardID]Shard, len(cfg.DataShards))
+	gates := make(map[ids.ShardID]chan struct{}, len(cfg.DataShards))
+	for _, sh := range cfg.DataShards {
+		byID[sh.ID] = sh
+		gates[sh.ID] = make(chan struct{}, 1)
+	}
+	return &Syncer{
+		meta:            cfg.Meta,
+		dataShards:      slices.Clone(cfg.DataShards),
+		byID:            byID,
+		gates:           gates,
+		wakeTransitions: cfg.WakeTransitions,
+		wakeOutboxRetry: cfg.WakeOutboxRetry,
+		consumersReady:  cfg.ConsumersReady,
+		baseVersion:     cfg.BaseVersion,
+	}
+}
+
+// AcquireGate acquires the per-shard sync gate for id and returns a release
+// function. It panics if id is not a configured Data Shard.
+func (s *Syncer) AcquireGate(id ids.ShardID) func() {
+	g := s.gates[id]
+	g <- struct{}{}
+	return func() { <-g }
+}
+
+// RecordDelta records a committed Meta catalog-changing entry at version,
+// before Meta applies it. Mutations unrelated to catalog sync (such as Meta
+// idempotency keys or ShardMap) are excluded while catalog keys and
+// dropped-table TableDeleteRange spans are preserved. Deletions of Streams,
+// Consumers, Queues, and Schedules read from Meta before apply receive their
+// corresponding drop mutations. It returns whether the entry puts or deletes
+// the definition of a Schedule.
+func (s *Syncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) (schedules bool, err error) {
+	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
+		return false, nil
+	}
+	var kept []logentry.Mutation
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			if logentry.ChangesCatalog(m) {
+				kept = append(kept, logentry.TablePut{
+					Key:   bytes.Clone(m.Key),
+					Value: bytes.Clone(m.Value),
+				})
+				put, err := putsSchedule(m)
+				if err != nil {
+					return false, err
+				}
+				schedules = schedules || put
+			}
+		case logentry.TableDelete:
+			if logentry.ChangesCatalog(m) {
+				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
+				drop, err := s.droppedObject(m.Key)
+				if err != nil {
+					return false, err
+				}
+				schedules = schedules || slices.ContainsFunc(drop, deletesScheduleState)
+				kept = append(kept, drop...)
+			}
+		case logentry.TableDeleteRange:
+			kept = append(kept, logentry.TableDeleteRange{
+				Lower: bytes.Clone(m.Lower),
+				Upper: bytes.Clone(m.Upper),
+			})
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.deltas) == 0 || s.deltas[len(s.deltas)-1].version < version {
+		s.deltas = append(s.deltas, catalogDelta{version: version, mutations: kept})
+	}
+	if schedules {
+		s.schedules = max(s.schedules, version)
+	}
+	return schedules, nil
+}
+
+func putsSchedule(m logentry.TablePut) (bool, error) {
+	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
+		return false, nil
+	}
+	id, err := catalog.DecodeDescriptorKey(m.Key)
+	if err != nil {
+		return false, err
+	}
+	d, err := catalog.DecodeDescriptor(id, m.Value)
+	if err != nil {
+		return false, err
+	}
+	_, ok := d.(*catalog.Schedule)
+	return ok, nil
+}
+
+func deletesScheduleState(m logentry.Mutation) bool {
+	d, ok := m.(logentry.TableDelete)
+	return ok && bytes.HasPrefix(d.Key, keys.ScheduleState.Tag())
+}
+
+// ScheduleVersion returns the catalog version that the Global Shard needs to
+// fire the Schedules of the catalog of Meta.
+func (s *Syncer) ScheduleVersion() logentry.LSN {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.schedules
+}
+
+func (s *Syncer) droppedObject(key []byte) ([]logentry.Mutation, error) {
+	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
+		return nil, nil
+	}
+	id, err := catalog.DecodeDescriptorKey(key)
+	if err != nil {
+		return nil, err
+	}
+	v, err := s.meta.View()
+	if err != nil {
+		return nil, err
+	}
+	d, found, err := catalog.Get(v.Get).Descriptor(id)
+	err = errors.Join(err, v.Close())
+	if err != nil || !found {
+		return nil, err
+	}
+	return catalog.DropMutations(d), nil
+}
+
+func (s *Syncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur < s.baseVersion {
+		return nil, false
+	}
+	var out []catalogDelta
+	for _, d := range s.deltas {
+		if d.version > cur && d.version <= target {
+			out = append(out, d)
+		}
+	}
+	if len(out) > 0 && out[len(out)-1].version < target {
+		return nil, false
+	}
+	return out, true
+}
+
+// HasDeltasFor reports whether recorded deltas cover (cur, target].
+func (s *Syncer) HasDeltasFor(cur, target logentry.LSN) bool {
+	_, ok := s.deltasFor(cur, target)
+	return ok
+}
+
+// LastDeltaMutations returns a clone of the mutations in the latest recorded
+// delta, or nil if no delta is retained.
+func (s *Syncer) LastDeltaMutations() []logentry.Mutation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.deltas) == 0 {
+		return nil
+	}
+	return slices.Clone(s.deltas[len(s.deltas)-1].mutations)
+}
+
+// Reset drops catalog changes up to version and sets version as the base.
+// Meta installed a snapshot at version, so Data Shards behind version catch up
+// via catalog.Diff.
+func (s *Syncer) Reset(version logentry.LSN) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for n < len(s.deltas) && s.deltas[n].version <= version {
+		n++
+	}
+	s.deltas = slices.Clone(s.deltas[n:])
+	s.baseVersion = version
+	s.schedules = max(s.schedules, version)
+}
+
+// DropDeltas discards retained deltas and raises baseVersion without changing
+// the recorded schedule version.
+func (s *Syncer) DropDeltas(baseVersion logentry.LSN) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deltas = nil
+	s.baseVersion = baseVersion
+}
+
+// LagVersions returns the number of committed Meta catalog versions after
+// applied up to metaVer.
+func (s *Syncer) LagVersions(applied, metaVer logentry.LSN) uint64 {
+	if applied >= metaVer {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if applied >= s.baseVersion {
+		var lag uint64
+		for _, d := range s.deltas {
+			if d.version > applied && d.version <= metaVer {
+				lag++
+			}
+		}
+		if lag == 0 {
+			return 1
+		}
+		return lag
+	}
+	lag := uint64(1)
+	for _, d := range s.deltas {
+		if d.version <= metaVer {
+			lag++
+		}
+	}
+	return lag
+}
+
+func (s *Syncer) prune() {
+	if len(s.dataShards) == 0 {
+		return
+	}
+	minVer := s.dataShards[0].CatalogVersion()
+	for _, sh := range s.dataShards[1:] {
+		if v := sh.CatalogVersion(); v < minVer {
+			minVer = v
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for n < len(s.deltas) && s.deltas[n].version <= minVer {
+		s.baseVersion = s.deltas[n].version
+		n++
+	}
+	if n > 0 {
+		s.deltas = slices.Clone(s.deltas[n:])
+	}
+}
+
+// SyncAllTo ensures every Data Shard has applied at least catalog version
+// target.
+func (s *Syncer) SyncAllTo(ctx context.Context, target logentry.LSN) error {
+	if target == 0 {
+		return nil
+	}
+	return s.syncShards(ctx, target, s.dataShards)
+}
+
+// SyncShardsTo ensures each named Data Shard has applied at least target.
+func (s *Syncer) SyncShardsTo(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error {
+	if target == 0 || len(shardIDs) == 0 {
+		return nil
+	}
+	var targets []Shard
+	seen := make(map[ids.ShardID]bool, len(shardIDs))
+	for _, id := range shardIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		sh, ok := s.byID[id]
+		if !ok || sh.CatalogVersion() >= target {
+			continue
+		}
+		targets = append(targets, sh)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	return s.syncShards(ctx, target, targets)
+}
+
+func (s *Syncer) syncShards(ctx context.Context, target logentry.LSN, shards []Shard) error {
+	var needed []Shard
+	for _, sh := range shards {
+		if sh.CatalogVersion() < target {
+			needed = append(needed, sh)
+		}
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+	if len(needed) == 1 {
+		return s.syncShard(ctx, needed[0], target)
+	}
+	errs := make([]error, len(needed))
+	background.ForkJoin(len(needed), func(i int) {
+		errs[i] = s.syncShard(ctx, needed[i], target)
+	})
+	return errors.Join(errs...)
+}
+
+func (s *Syncer) syncShard(ctx context.Context, sh Shard, target logentry.LSN) error {
+	if sh.CatalogVersion() >= target {
+		return nil
+	}
+	gate := s.gates[sh.ID]
+	select {
+	case gate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-gate }()
+
+	if err := sh.WaitCatalogApplied(ctx); err != nil {
+		return err
+	}
+	cur := sh.CatalogVersion()
+	if cur >= target {
+		return nil
+	}
+
+	deltas, ok := s.deltasFor(cur, target)
+	if !ok {
+		if err := s.syncFromDiff(ctx, sh); err != nil {
+			return err
+		}
+		s.prune()
+		return nil
+	}
+	for _, d := range deltas {
+		if err := s.applyDelta(ctx, sh, d.version, d.mutations); err != nil {
+			return err
+		}
+	}
+	if sh.CatalogVersion() < target {
+		if err := s.syncFromDiff(ctx, sh); err != nil {
+			return err
+		}
+	}
+	s.prune()
+	return nil
+}
+
+// ApplyDelta commits mutations as catalog version version on shardID.
+func (s *Syncer) ApplyDelta(ctx context.Context, shardID ids.ShardID, version logentry.LSN, mutations []logentry.Mutation) error {
+	sh, ok := s.byID[shardID]
+	if !ok {
+		return nil
+	}
+	return s.applyDelta(ctx, sh, version, mutations)
+}
+
+// applyDelta commits the catalog mutations of Meta catalog version version on
+// sh. Definition puts are excluded from the conflict write set so DML that
+// used a definition rebuilds on the new definition instead of aborting.
+func (s *Syncer) applyDelta(ctx context.Context, sh Shard, version logentry.LSN, mutations []logentry.Mutation) error {
+	writes := make([]commitrequest.Range, 0, len(mutations))
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			def, err := isDefinition(m)
+			if err != nil {
+				return err
+			}
+			if !def {
+				writes = append(writes, commitrequest.Point(m.Key))
+			}
+		case logentry.TableDelete:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDeleteRange:
+			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+		case logentry.StreamDelete:
+			writes = append(writes, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
+		}
+	}
+	curCatalog := sh.CatalogVersion()
+	if curCatalog >= version {
+		return nil
+	}
+	rewritten, err := rewrittenRows(sh, mutations)
+	if err != nil {
+		return err
+	}
+	var liquidations []commitrequest.StreamOp
+	if sh.IsGlobal {
+		if liquidations, err = scheduleLiquidations(sh, mutations); err != nil {
+			return err
+		}
+	}
+	req := commitrequest.Request{
+		Snapshot:           sh.CommittedLSN(),
+		Writes:             writes,
+		Mutations:          slices.Concat(mutations, rewritten),
+		StreamOps:          liquidations,
+		BaseCatalogVersion: ids.CatalogVersion(curCatalog),
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
+	}
+	_, err = shardcommit.Committer{
+		Leading: sh.Leading,
+		Build:   func(context.Context) (commitrequest.Request, bool, error) { return req, true, nil },
+		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
+			if err := sh.WaitAppliedLSN(ctx, ans.LSN); err != nil {
+				return err
+			}
+			// The change can add a Consumer or move where it starts, and the
+			// transition pass backfills it.
+			s.wakeTransitions()
+			return nil
+		},
+		Unknown:      shardcommit.UnknownErr,
+		BeforeCommit: nil,
+	}.CommitRetry(ctx, shardcommit.RetryLoop{
+		OnAborted: func(ans commitrequest.Answer) (shardcommit.Outcome, error) {
+			req.Snapshot = ans.LSN
+			return shardcommit.Again, nil
+		},
+		OnBuildAgain: func(ctx context.Context, ans commitrequest.Answer) (shardcommit.Outcome, error) {
+			if err := sh.WaitAppliedLSN(ctx, max(sh.CommittedLSN(), ans.Catalog)); err != nil {
+				return shardcommit.Stop, err
+			}
+			cur := sh.CatalogVersion()
+			req.BaseCatalogVersion = ids.CatalogVersion(cur)
+			if cur < version {
+				return shardcommit.Again, nil
+			}
+			return shardcommit.Stop, nil
+		},
+	})
+	return err
+}
+
+func scheduleLiquidations(sh Shard, mutations []logentry.Mutation) ([]commitrequest.StreamOp, error) {
+	v, err := sh.View()
+	if err != nil {
+		return nil, err
+	}
+	ls, err := catalog.ScheduleLiquidations(v.Get, mutations)
+	err = errors.Join(err, v.Close())
+	if err != nil {
+		return nil, err
+	}
+	ops := make([]commitrequest.StreamOp, len(ls))
+	for i, l := range ls {
+		ops[i] = commitrequest.ScheduleLiquidate{
+			Schedule:        l.Schedule,
+			OldCron:         l.OldCron,
+			OldTimeZone:     l.OldTimeZone,
+			OldAnchorMicros: l.OldAnchorMicros,
+			UpToMicros:      l.UpToMicros,
+		}
+	}
+	return ops, nil
+}
+
+// WakeUnpaused wakes outbox retry, unpaused Consumer/Queue workers, and the
+// transition pass after a Data Shard applies a catalog-changing entry.
+func (s *Syncer) WakeUnpaused(shardID ids.ShardID, lsn logentry.LSN, data []byte) error {
+	e, err := logentry.DecodeEntry(lsn, data)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(e.Mutations, changesOutboxTargets) {
+		s.wakeOutboxRetry()
+	}
+	consumers, schedules, err := unpausedDeliveries(e.Mutations)
+	if err != nil {
+		return err
+	}
+	if len(consumers) > 0 {
+		s.consumersReady(shardID, consumers)
+	}
+	if schedules {
+		s.wakeTransitions()
+	}
+	return nil
+}
+
+func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID, schedules bool, err error) {
+	for _, m := range mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+			continue
+		}
+		id, err := catalog.DecodeDescriptorKey(put.Key)
+		if err != nil {
+			return nil, false, err
+		}
+		d, err := catalog.DecodeDescriptor(id, put.Value)
+		if err != nil {
+			return nil, false, err
+		}
+		if paused, ok := deliveryPaused(d); ok && !paused {
+			consumers = append(consumers, id)
+		}
+		if _, ok := d.(*catalog.Schedule); ok {
+			schedules = true
+		}
+	}
+	return consumers, schedules, nil
+}
+
+func changesOutboxTargets(m logentry.Mutation) bool {
+	var key []byte
+	switch m := m.(type) {
+	case logentry.TablePut:
+		key = m.Key
+	case logentry.TableDelete:
+		key = m.Key
+	default:
+		return false
+	}
+	return bytes.HasPrefix(key, keys.ControlState.Tag()) || bytes.HasPrefix(key, keys.Descriptor.Tag())
+}
+
+func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
+	switch d := d.(type) {
+	case *catalog.Consumer:
+		return d.PausedAt.IsSome(), true
+	case *catalog.Queue:
+		return d.PausedAt.IsSome(), true
+	case *catalog.Schedule:
+		return false, true
+	}
+	return false, false
+}
+
+func isDefinition(m logentry.TablePut) (bool, error) {
+	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
+		return false, nil
+	}
+	id, err := catalog.DecodeDescriptorKey(m.Key)
+	if err != nil {
+		return false, err
+	}
+	d, err := catalog.DecodeDescriptor(id, m.Value)
+	if err != nil {
+		return false, err
+	}
+	switch d.(type) {
+	case *catalog.Table, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.Schedule, *catalog.NominalType:
+		return true, nil
+	}
+	return false, nil
+}
+
+// SyncFromDiff brings shardID up to Meta's current catalog version via
+// catalog.Diff.
+func (s *Syncer) SyncFromDiff(ctx context.Context, shardID ids.ShardID) error {
+	sh, ok := s.byID[shardID]
+	if !ok {
+		return nil
+	}
+	return s.syncFromDiff(ctx, sh)
+}
+
+func (s *Syncer) syncFromDiff(ctx context.Context, sh Shard) (err error) {
+	if err := s.meta.WaitApplied(ctx); err != nil {
+		return err
+	}
+	metaView, err := s.meta.View()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, metaView.Close()) }()
+
+	if err := sh.WaitCatalogApplied(ctx); err != nil {
+		return err
+	}
+	shView, err := sh.View()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, shView.Close()) }()
+
+	metaVer := metaView.CatalogVersion()
+	shVer := shView.CatalogVersion()
+	if metaVer == 0 || shVer >= metaVer {
+		return nil
+	}
+
+	changes, err := catalog.Diff(metaView.Scan, shView.Scan)
+	if err != nil {
+		return err
+	}
+	skipDropped := defectOn(defectSyncFromDiffSkipsDroppedSpans)
+	var mutations []logentry.Mutation
+	for _, c := range changes {
+		mutations = append(mutations, c.Change)
+		if !skipDropped {
+			mutations = append(mutations, c.Dropped...)
+		}
+	}
+	return s.applyDelta(ctx, sh, metaVer, mutations)
+}
+
+// MetaAdjudicator enforces the schema lease around catalog-changing commits on
+// Meta: before Meta commits catalog version V_{k+1}, every Data Shard must have
+// applied at least V_k. Waiting on WaitCatalogApplied ensures an appended
+// catalog entry whose caller disconnected still commits, applies to Meta, and
+// syncs to every Data Shard before the next catalog change runs.
+type MetaAdjudicator struct {
+	queryprocessor.Adjudicator
+	syncer  *Syncer
+	meta    MetaShard
+	ddlGate chan struct{}
+}
+
+// NewMetaAdjudicator wraps base with the schema-lease ddlGate backed by syncer.
+func NewMetaAdjudicator(base queryprocessor.Adjudicator, syncer *Syncer, meta MetaShard) *MetaAdjudicator {
+	return &MetaAdjudicator{
+		Adjudicator: base,
+		syncer:      syncer,
+		meta:        meta,
+		ddlGate:     make(chan struct{}, 1),
+	}
+}
+
+func (m *MetaAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if !req.CatalogChange.IsSome() {
+		return m.Adjudicator.Commit(ctx, req)
+	}
+	select {
+	case m.ddlGate <- struct{}{}:
+	case <-ctx.Done():
+		return commitrequest.Answer{}, ctx.Err()
+	}
+	defer func() { <-m.ddlGate }()
+
+	if err := m.syncPrevVersion(ctx); err != nil {
+		return commitrequest.Answer{}, err
+	}
+	return m.Adjudicator.Commit(ctx, req)
+}
+
+func (m *MetaAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
+	select {
+	case m.ddlGate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := m.syncPrevVersion(ctx); err != nil {
+		<-m.ddlGate
+		return nil, err
+	}
+	alone, err := m.Adjudicator.Alone(ctx)
+	if err != nil {
+		<-m.ddlGate
+		return nil, err
+	}
+	return &metaAlone{
+		Alone:   alone,
+		release: sync.OnceFunc(func() { <-m.ddlGate }),
+	}, nil
+}
+
+func (m *MetaAdjudicator) syncPrevVersion(ctx context.Context) error {
+	if err := m.meta.WaitCatalogApplied(ctx); err != nil {
+		return err
+	}
+	v := m.meta.CatalogVersion()
+	if v == 0 {
+		return nil
+	}
+	return m.syncer.SyncAllTo(ctx, v)
+}
+
+type metaAlone struct {
+	queryprocessor.Alone
+	release func()
+}
+
+func (a *metaAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	ans, err := a.Alone.Commit(ctx, req)
+	a.release()
+	return ans, err
+}
+
+func (a *metaAlone) End() {
+	a.Alone.End()
+	a.release()
+}

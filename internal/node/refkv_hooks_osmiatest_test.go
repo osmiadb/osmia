@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -26,14 +27,14 @@ type refPublish struct {
 func recordRefPublishes(t *testing.T, n *Node) func() []refPublish {
 	var mu sync.Mutex
 	var seen []refPublish
-	hook := func(root refRoot) {
+	hook := func(root refkv.Root) {
 		applied, _ := n.global.machine.Views().Applied()
 		mu.Lock()
 		defer mu.Unlock()
-		seen = append(seen, refPublish{lsn: root.published, floor: n.ref.history.Floor(), applied: applied})
+		seen = append(seen, refPublish{lsn: root.Published, floor: n.ref.History().Floor(), applied: applied})
 	}
-	n.ref.hooks.beforePublish.Store(&hook)
-	t.Cleanup(func() { n.ref.hooks.beforePublish.Store(nil) })
+	n.ref.SetBeforePublishHook(hook)
+	t.Cleanup(func() { n.ref.SetBeforePublishHook(nil) })
 	return func() []refPublish {
 		mu.Lock()
 		defer mu.Unlock()
@@ -51,10 +52,10 @@ func TestTheProjectionPublishesAnEntryBeforeTheStateMachine(t *testing.T) {
 	ta, _, _, _ := distinctShardTenants(t, p)
 	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
 	publishes := recordRefPublishes(t, n)
-	_, before := n.ref.sharedData()
+	_, before := n.ref.SharedData()
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
 	lsn := n.global.adj.Load().AppendedLSN()
-	if published, bytes := n.ref.sharedData(); published < lsn || bytes <= before {
+	if published, bytes := n.ref.SharedData(); published < lsn || bytes <= before {
 		t.Fatalf("after the INSERT at LSN %d, the projection is at LSN %d with %d bytes, want the LSN and more than %d bytes", lsn, published, bytes, before)
 	}
 	for _, seen := range publishes() {

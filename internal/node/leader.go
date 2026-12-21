@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/node/internal/catsync"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
@@ -210,7 +211,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		})
 	}
 	if sh == n.global {
-		c.SharedData = opt.Some(adjudicator.SharedDataConfig{MaxBytes: n.o.MaxSharedDataBytes, Applied: n.ref.sharedData})
+		c.SharedData = opt.Some(adjudicator.SharedDataConfig{MaxBytes: n.o.MaxSharedDataBytes, Applied: n.ref.SharedData})
 	}
 	c.WaitApplied = views.Wait
 	c.Memory = n.memory
@@ -426,4 +427,46 @@ func (a termAdjudicator) TenantFence(t keyspace.Tenant) (keyspace.TenantFence, b
 	}
 	f, ok := adj.TenantFence(t)
 	return f, ok, nil
+}
+
+func metaSyncShard(n *Node) catsync.MetaShard {
+	return catsync.MetaShard{
+		View:               n.meta.machine.Views().View,
+		WaitApplied:        func(ctx context.Context) error { return n.waitShardApplied(ctx, n.meta) },
+		WaitCatalogApplied: func(ctx context.Context) error { return n.waitShardCatalogApplied(ctx, n.meta) },
+		CatalogVersion:     n.meta.catalogVersion,
+	}
+}
+
+func (n *Node) waitShardApplied(ctx context.Context, sh *shardUnit) error {
+	return n.waitShardAppliedLSN(ctx, sh, sh.log.CommittedLSN())
+}
+
+func (n *Node) waitShardCatalogApplied(ctx context.Context, sh *shardUnit) error {
+	target := sh.log.CommittedLSN()
+	if adj := sh.adj.Load(); adj != nil {
+		target = max(target, adj.CatalogLSN())
+	}
+	return n.waitShardAppliedLSN(ctx, sh, target)
+}
+
+func (n *Node) waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
+	var stopped <-chan struct{}
+	if adj := sh.adj.Load(); adj != nil {
+		stopped = adj.Stopped()
+	}
+	select {
+	case <-sh.machine.Views().Wait(target):
+		applied, err := sh.machine.Views().Applied()
+		if err != nil || applied < target {
+			return dberr.New(reasons.LeaderUnavailable, "the shard state machine stopped before applying the target entry")
+		}
+		return nil
+	case <-stopped:
+		return dberr.New(reasons.LeaderUnavailable, "the server is stopping, so catalog sync did not wait for apply")
+	case <-n.stopCh:
+		return n.failureErr()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

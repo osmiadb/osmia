@@ -190,7 +190,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "INSERT INTO orders (id, note) VALUES (1, 'a')"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		n.ref.history.ResetFloor(n.global.machine.AppliedLSN() + 10)
+		n.ref.History().ResetFloor(n.global.machine.AppliedLSN() + 10)
 		return queryprocessor.Commit, nil
 	})
 	if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.TxConflict {
@@ -200,19 +200,19 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	}
 
 	// Restore floor to current Shard 0 AppliedLSN for subsequent checks.
-	n.ref.history.ResetFloor(n.global.machine.AppliedLSN())
+	n.ref.History().ResetFloor(n.global.machine.AppliedLSN())
 
 	// Read-only tenanted transaction survives floor bump without conflict.
 	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		n.ref.history.ResetFloor(n.global.machine.AppliedLSN() + 10)
+		n.ref.History().ResetFloor(n.global.machine.AppliedLSN() + 10)
 		return queryprocessor.Commit, nil
 	}); err != nil {
 		t.Fatalf("read-only tx after floor bump = %v, want nil", err)
 	}
-	n.ref.history.ResetFloor(n.global.machine.AppliedLSN())
+	n.ref.History().ResetFloor(n.global.machine.AppliedLSN())
 
 	// 2. Unrelated DDL sync on Shard 0 does NOT cause false conflict because
 	// shard0Writes skips catalog descriptor keys.

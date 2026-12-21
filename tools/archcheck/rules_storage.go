@@ -46,7 +46,9 @@ var storageComponents = map[string]Component{
 			"storage/kv/internal/disk",
 		},
 	},
-	"storage/kv/internal/disk": {},
+	"storage/kv/internal/disk": {
+		MayUse: []string{"storage/internal/iogate"},
+	},
 	"storage/kv/internal/engine": {
 		MayUse: []string{
 			"storage/filepool",
@@ -86,6 +88,7 @@ var storageComponents = map[string]Component{
 	"storage/stream": {
 		MayUse: []string{
 			"storage/filepool",
+			"storage/internal/iogate",
 			"format/keyspace/bitmap",
 			"format/logentry",
 		},
@@ -97,6 +100,7 @@ var storageComponents = map[string]Component{
 		},
 	},
 	"storage/internal/binaryfuse": {},
+	"storage/internal/iogate":     {},
 	"format/colpart": {
 		MayUse: []string{"format/keyspace", "format/keyspace/bitmap"},
 	},

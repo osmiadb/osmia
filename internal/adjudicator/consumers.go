@@ -181,6 +181,8 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (Consu
 
 // consumerDecider holds the per-run Consumer state map and shared KV/record
 // primitives used by the focused Consumer domain units.
+//
+//exhaustruct:enforce
 type consumerDecider struct {
 	kv       *kvstage.Stage
 	cons     *consumers
@@ -190,7 +192,7 @@ type consumerDecider struct {
 	sch      scheduleHooks
 	leave    func(DeadlineKind, ids.EpochMicros)
 	setMore  func(bool)
-	isFenced func(keyspace.Tenant) bool
+	fence    *runFenceState
 	consMap  map[ids.ObjectID]*runConsumer
 	consList []*runConsumer
 	scanned  int
@@ -198,6 +200,8 @@ type consumerDecider struct {
 
 // runTenantChanges holds the tenant lifecycle flags and delivery timer updates
 // recorded for one Consumer during a run.
+//
+//exhaustruct:enforce
 type runTenantChanges struct {
 	touched   map[string]bool
 	truncated map[string]bool
@@ -207,6 +211,8 @@ type runTenantChanges struct {
 
 // runDeliveryState holds per-run delivery scheduling, scan cursor, and
 // loader-walk state for one Consumer.
+//
+//exhaustruct:enforce
 type runDeliveryState struct {
 	waitDue  *kvcache.Window
 	notify   bool
@@ -219,6 +225,8 @@ type runDeliveryState struct {
 
 // runDLQState holds per-run DLQ age index and per-tenant quota walk state for
 // one Consumer.
+//
+//exhaustruct:enforce
 type runDLQState struct {
 	age    *kvcache.Window
 	walk   opt.Val[dlqWalkUpdate]
@@ -312,15 +320,21 @@ func (r *consumerDecider) consumerOf(id ids.ObjectID, stream logentry.StreamID) 
 			touched:   map[string]bool{},
 			truncated: map[string]bool{},
 			forgotten: map[string]bool{},
+			timers:    nil,
 		},
 		delivery: runDeliveryState{
 			waitDue:  kvcache.NewWindow(consumerkey.ConsumerWaitDueSpan(id)),
+			notify:   false,
 			skips:    map[string][]byte{},
 			released: map[string]bool{},
 			inserted: map[string][]byte{},
+			plan:     nil,
+			walk:     nil,
 		},
 		dlq: runDLQState{
-			age: kvcache.NewWindow(consumerkey.ConsumerDLQAgeSpan(id)),
+			age:    kvcache.NewWindow(consumerkey.ConsumerDLQAgeSpan(id)),
+			walk:   opt.None[dlqWalkUpdate](),
+			rewind: nil,
 		},
 	}
 	if v, found := val.Get(); found {
@@ -906,7 +920,7 @@ func (r *consumerDecider) moveWait(c *runConsumer, t *runCTenant, had, has bool,
 		return nil
 	}
 	t.stats.WaitDueAt = at
-	if r.isFenced(t.tenant) {
+	if r.fence.fenced(t.tenant) {
 		return nil
 	}
 	return r.putWait(c, t)

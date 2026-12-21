@@ -75,12 +75,12 @@ func notDrained(d commitrequest.TenantDrain) error {
 func (r *runCoord) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID) kvstage.Step[commitrequest.TenantDrain] {
 	var d commitrequest.TenantDrain
 	var g kvstage.PreloadGather
-	for _, id := range r.con.set.OfTenantType(tn.TypeID()) {
-		def, found := r.con.set.Consumer(id)
+	for _, id := range r.con.decider.set.OfTenantType(tn.TypeID()) {
+		def, found := r.con.decider.set.Consumer(id)
 		if !found {
 			continue
 		}
-		c, step := r.con.consumerOf(id, def.Stream)
+		c, step := r.con.decider.consumerOf(id, def.Stream)
 		hasC, ab, ok := kvstage.Gather(&g, step)
 		if !ok {
 			if ab.IsFault() {
@@ -91,7 +91,7 @@ func (r *runCoord) tenantDrain(tn keyspace.Tenant, streams []logentry.StreamID) 
 		if !hasC || c.sched.dropFence.Active() {
 			continue
 		}
-		t, ab, ok := kvstage.Gather(&g, r.con.ctenant(c, tn))
+		t, ab, ok := kvstage.Gather(&g, r.con.decider.ctenant(c, tn))
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[commitrequest.TenantDrain]()

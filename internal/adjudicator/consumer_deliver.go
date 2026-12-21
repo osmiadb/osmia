@@ -47,21 +47,13 @@ type walkTenant struct {
 	timers []*timer
 }
 
-// deliverHooks holds the unidirectional callback from consumerDeliverer to
-// consumerSettler for expiring overdue deliveries before delivering.
-//
-//exhaustruct:enforce
-type deliverHooks struct {
-	expireDeliveries func(c *runConsumer, limit int) kvstage.Step[struct{}]
-}
-
 // consumerDeliverer decides pending-event scans, redeliveries, ring/walk
 // scheduling, and delivery output during a run.
 //
 //exhaustruct:enforce
 type consumerDeliverer struct {
 	core       *consumerDecider
-	hooks      deliverHooks
+	settle     *consumerSettler
 	deliveries []commitrequest.Delivery
 }
 
@@ -476,7 +468,7 @@ const (
 // (unlockedHead). The caller checked that c has room for one more delivery
 // on the shard.
 func (d *consumerDeliverer) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byte) (nextSkip []byte, step kvstage.Step[pickResult]) {
-	if d.core.isFenced(tenant) {
+	if d.core.fence.fenced(tenant) {
 		return startSkip, kvstage.Ready(blocked)
 	}
 	t, ab, ok := d.core.ctenant(c, tenant).Unwrap()
@@ -593,7 +585,7 @@ func (d *consumerDeliverer) deliver(op commitrequest.ConsumerDeliver) kvstage.St
 			return kvstage.Ready(struct{}{})
 		}
 		d.core.setMore(true)
-		return d.hooks.expireDeliveries(c, maxConsumerChanges)
+		return d.settle.expireDeliveries(c, maxConsumerChanges)
 	}
 	if c.def.Paused && !defectOn(defectDeliversWhilePaused) {
 		return kvstage.Ready(struct{}{})

@@ -49,6 +49,8 @@ type runFence struct {
 // runFenceState holds the per-run tenant fence transition independently of
 // consumerDecider so other units can query fenced without creating a pointer
 // cycle back to consumerFencer.
+//
+//exhaustruct:enforce
 type runFenceState struct {
 	cons   *consumers
 	change opt.Val[runFence]

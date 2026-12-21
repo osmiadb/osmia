@@ -194,7 +194,7 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 		}
 	}
 	if r.con != nil {
-		for _, rc := range r.con.consList {
+		for _, rc := range r.con.decider.consList {
 			for _, t := range rc.tenants {
 				for _, w := range t.windows {
 					if w != nil {

@@ -83,18 +83,27 @@ type scheduleStreamHooks struct {
 
 var _ outboxstage.DeliverTarget = (*streamDecider)(nil)
 
+// consumerUnits bundles the per-run Consumer domain units and fence transition
+// state so runCoord holds all Consumer state under one non-partial pointer.
+//
+//exhaustruct:enforce
+type consumerUnits struct {
+	decider    *consumerDecider
+	holds      *consumerHolds
+	dlq        *consumerDLQ
+	fence      *consumerFencer
+	fenceState *runFenceState
+	seek       *consumerSeeker
+	route      *consumerRouter
+	settle     *consumerSettler
+	deliver    *consumerDeliverer
+}
+
 // runCoord coordinates the domain deciders of one request run over a shared
 // kvstage.Stage without modifying the cache until commit:
 //
 //   - str decides Stream/Queue state and implements outboxstage.DeliverTarget.
-//   - con holds per-run Consumer state and KV/record primitives.
-//   - holds tracks positions held by DLQ and out-of-Stream events.
-//   - dlq decides DLQ mutations, redrive, and size/age/per-tenant limits.
-//   - fence decides tenant fence/unfence give-back and wait-due updates.
-//   - seek decides SEEK, Consumer backfill, and SEEK backfill steps.
-//   - route decides visible-event routing, purge/truncate, migration, and drop detach.
-//   - settle decides ACK/NAK/TERM/DEFER/EXTEND and expiry transitions.
-//   - deliver decides pending scans, ring/walk delivery, and delivery output.
+//   - con bundles the Consumer domain units and run fence transition state.
 //   - sch decides automatic Schedule firing and liquidation state.
 //   - ob decides EMIT ASYNC INTO outbox and inbox/retired dedup state.
 type runCoord struct {
@@ -103,17 +112,10 @@ type runCoord struct {
 	at    time.Time
 	sched TransitionSchedule
 
-	str     *streamDecider
-	con     *consumerDecider
-	holds   *consumerHolds
-	dlq     *consumerDLQ
-	fence   *consumerFencer
-	seek    *consumerSeeker
-	route   *consumerRouter
-	settle  *consumerSettler
-	deliver *consumerDeliverer
-	sch     *scheduleDecider
-	ob      *outboxstage.Decider
+	str *streamDecider
+	con *consumerUnits
+	sch *scheduleDecider
+	ob  *outboxstage.Decider
 }
 
 // noStreamRun is the run of a request with no StreamOps. It writes nothing.
@@ -158,10 +160,10 @@ func (r *runCoord) emits() []commitrequest.AssignedEmit {
 }
 
 func (r *runCoord) deliveries() []commitrequest.Delivery {
-	if r.deliver == nil {
+	if r.con == nil {
 		return nil
 	}
-	return r.deliver.deliveries
+	return r.con.deliver.deliveries
 }
 
 func (r *runCoord) more() bool {
@@ -286,7 +288,7 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		},
 		leave: r.leave,
 	}
-	fenceState := &runFenceState{cons: &c.cons}
+	fenceState := &runFenceState{cons: &c.cons, change: opt.None[runFence]()}
 	con := &consumerDecider{
 		kv:   stage,
 		cons: &c.cons,
@@ -307,8 +309,10 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		},
 		leave:    r.leave,
 		setMore:  r.setMore,
-		isFenced: fenceState.fenced,
+		fence:    fenceState,
 		consMap:  map[ids.ObjectID]*runConsumer{},
+		consList: nil,
+		scanned:  0,
 	}
 	holds := &consumerHolds{core: con}
 	dlq := &consumerDLQ{core: con, holds: holds}
@@ -317,10 +321,8 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 	route := &consumerRouter{core: con, holds: holds}
 	settle := &consumerSettler{core: con, holds: holds, dlq: dlq}
 	deliver := &consumerDeliverer{
-		core: con,
-		hooks: deliverHooks{
-			expireDeliveries: settle.expireDeliveries,
-		},
+		core:       con,
+		settle:     settle,
 		deliveries: nil,
 	}
 	str.con = consumerHooks{
@@ -336,14 +338,17 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		blockingTick: sch.blockingTick,
 	}
 	r.str = str
-	r.con = con
-	r.holds = holds
-	r.dlq = dlq
-	r.fence = fence
-	r.seek = seek
-	r.route = route
-	r.settle = settle
-	r.deliver = deliver
+	r.con = &consumerUnits{
+		decider:    con,
+		holds:      holds,
+		dlq:        dlq,
+		fence:      fence,
+		fenceState: fenceState,
+		seek:       seek,
+		route:      route,
+		settle:     settle,
+		deliver:    deliver,
+	}
 	r.sch = sch
 	r.ob = outboxstage.NewDecider(&c.outbox, stage, str, nextLSN, epochNow, at)
 	return r, true
@@ -380,7 +385,7 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		return nil, nil
 	}
 	if fence.out.Fenced {
-		if _, ab, ok := r.fence.fenceTenant(fence.tenant).Unwrap(); !ok {
+		if _, ab, ok := r.con.fence.fenceTenant(fence.tenant).Unwrap(); !ok {
 			return nil, ab.Err()
 		}
 	}
@@ -442,7 +447,7 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		return nil, ab.Err()
 	}
 	if fence.out.Unfenced {
-		if _, ab, ok := r.fence.unfenceTenant(fence.tenant).Unwrap(); !ok {
+		if _, ab, ok := r.con.fence.unfenceTenant(fence.tenant).Unwrap(); !ok {
 			return nil, ab.Err()
 		}
 	}
@@ -460,16 +465,16 @@ func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, now tim
 	if !ok {
 		return nil, false, nil
 	}
-	def, found := r.con.set.Consumer(id)
+	def, found := r.con.decider.set.Consumer(id)
 	if !found || slices.Contains(droppedStreams, def.Stream) {
 		return r, true, nil
 	}
 	// Acquire before detach so a subsequent preload miss or fault still keeps
 	// the Consumer fenced until the request ends.
 	if !slices.ContainsFunc(*drops, func(h dropLease) bool { return h.id == id }) {
-		*drops = append(*drops, dropLease{id: id, lease: r.con.cons.sched(id).dropFence.Acquire()})
+		*drops = append(*drops, dropLease{id: id, lease: r.con.decider.cons.sched(id).dropFence.Acquire()})
 	}
-	done, ab, ok := r.route.detach(id).Unwrap()
+	done, ab, ok := r.con.route.detach(id).Unwrap()
 	if !ok {
 		return nil, false, ab.Err()
 	}
@@ -529,35 +534,35 @@ func (o *opRun) VisitStreamExtend(op commitrequest.StreamExtend) error {
 }
 
 func (o *opRun) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
-	return o.set(o.r.deliver.deliver(op))
+	return o.set(o.r.con.deliver.deliver(op))
 }
 
 func (o *opRun) VisitConsumerSettle(op commitrequest.ConsumerSettle) error {
-	return o.set(o.r.settle.settle(op))
+	return o.set(o.r.con.settle.settle(op))
 }
 
 func (o *opRun) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
-	return o.set(o.r.settle.expireConsumer(op))
+	return o.set(o.r.con.settle.expireConsumer(op))
 }
 
 func (o *opRun) VisitConsumerBackfill(op commitrequest.ConsumerBackfill) error {
-	return o.set(o.r.seek.backfill(op))
+	return o.set(o.r.con.seek.backfill(op))
 }
 
 func (o *opRun) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error {
-	return o.set(o.r.dlq.redrive(op))
+	return o.set(o.r.con.dlq.redrive(op))
 }
 
 func (o *opRun) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
-	return o.set(o.r.dlq.deleteDLQ(op))
+	return o.set(o.r.con.dlq.deleteDLQ(op))
 }
 
 func (o *opRun) VisitConsumerSeek(op commitrequest.ConsumerSeek) error {
-	return o.set(o.r.seek.seek(op))
+	return o.set(o.r.con.seek.seek(op))
 }
 
 func (o *opRun) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
-	return o.set(o.r.dlq.insertDLQ(op))
+	return o.set(o.r.con.dlq.insertDLQ(op))
 }
 
 func (o *opRun) VisitScheduleFire(op commitrequest.ScheduleFire) error {

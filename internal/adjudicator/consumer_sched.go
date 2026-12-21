@@ -749,7 +749,7 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 			readySet[id] = true
 		}
 	}
-	for _, rc := range r.con.consList {
+	for _, rc := range r.con.decider.consList {
 		if rc.counts != (ConsumerCounts{}) {
 			cs.metrics.ConsumerCounted(rc.id, rc.counts)
 		}
@@ -851,12 +851,10 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 		if rc.dlq.walk.IsSome() || rc.dlq.rewind != nil {
 			cs.fit(s)
 		}
-		if r.fence != nil {
-			if f, ok := r.fence.state.change.Get(); ok && rc.def.TenantType == f.tenant.TypeID() {
-				cs.applyFence(s, &f)
-				if t, ok := rc.byPart[f.part]; ok && t.has && f.unfenced {
-					rc.delivery.notify = true
-				}
+		if f, ok := r.con.fenceState.change.Get(); ok && rc.def.TenantType == f.tenant.TypeID() {
+			cs.applyFence(s, &f)
+			if t, ok := rc.byPart[f.part]; ok && t.has && f.unfenced {
+				rc.delivery.notify = true
 			}
 		}
 		if rc.delivery.notify {

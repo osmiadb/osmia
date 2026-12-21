@@ -841,3 +841,167 @@ func main() {
 	}
 	assertFindings(t, findings, wantSubstrings)
 }
+
+func TestCheckTeardownR2(t *testing.T) {
+	files := map[string]string{
+		"internal/storage/kv/sample/sample.go": `package sample
+
+import "errors"
+
+type res struct {
+	err error
+}
+
+func (res) Close() error { return nil }
+func (res) CloseNoErr()  {}
+func (res) Other() error { return nil }
+func invoke(fn func())   { _ = fn }
+
+func badTaintedIf(r res, c bool) error {
+	var err error
+	var cerr error
+	if c {
+		cerr = r.Close()
+	}
+	if err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func badTaintedIfInDefer(r res, c bool) (err error) {
+	defer func() {
+		var cerr error
+		if c {
+			cerr = r.Close()
+		}
+		err = cerr
+	}()
+	return nil
+}
+
+func badTaintedRange(rs []res) error {
+	var err error
+	var cerr error
+	for _, r := range rs {
+		cerr = r.Close()
+	}
+	if err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func badTaggedSwitchNil(r res) error {
+	var err error
+	switch err {
+	case nil:
+		err = r.Close()
+	}
+	return err
+}
+
+func badTaggedSwitchSelector(s *res, r res) error {
+	switch s.err {
+	case nil:
+		s.err = r.Close()
+	}
+	return s.err
+}
+
+func badGoDiscard(r res) {
+	go r.Close()
+}
+
+func badIIFEGuarded(r res) error {
+	var err error
+	if err == nil {
+		func() {
+			err = r.Close()
+		}()
+	}
+	return err
+}
+
+func okR2(r res, c bool, otherErr error) error {
+	var err error
+	var cerr error
+	if c {
+		cerr = r.Other()
+	}
+	if err == nil {
+		err = cerr
+	}
+	switch err {
+	case otherErr:
+		err = r.Close()
+	case nil, otherErr:
+		err = r.Close()
+	}
+	switch err {
+	case nil:
+		err = errors.Join(err, r.Close())
+	}
+	switch err := r.Close(); err {
+	case nil:
+		err = r.Close()
+	}
+	{
+		var nil error
+		switch err {
+		case nil:
+			err = r.Close()
+		}
+		_ = nil
+	}
+	go r.CloseNoErr()
+	go func() {
+		if err := r.Close(); err != nil {
+			_ = err
+		}
+	}()
+	if err == nil {
+		go func() {
+			err = r.Close()
+		}()
+	}
+	if err == nil {
+		fn := func() {
+			err = r.Close()
+		}
+		_ = fn
+	}
+	if err == nil {
+		invoke(func() {
+			err = r.Close()
+		})
+	}
+	return err
+}
+`,
+		"internal/storage/kv/sample/sample_test.go": `package sample
+
+import "testing"
+
+func TestGoCloseAllowedInTest(t *testing.T) {
+	var r res
+	go r.Close()
+}
+`,
+	}
+
+	findings, err := loadSyntheticModule(t, files)
+	if err != nil {
+		t.Fatalf("checkTeardownPkgs: %v", err)
+	}
+	wantSubstrings := []string{
+		"internal/storage/kv/sample/sample.go:20: guarded Close",
+		"internal/storage/kv/sample/sample.go:32: deferred direct assignment from Close overwrites outer error err",
+		"internal/storage/kv/sample/sample.go:43: guarded Close",
+		"internal/storage/kv/sample/sample.go:51: guarded Close",
+		"internal/storage/kv/sample/sample.go:59: guarded Close",
+		"internal/storage/kv/sample/sample.go:67: production code starts goroutine without handling Close",
+		"internal/storage/kv/sample/sample.go:72: guarded Close",
+	}
+	assertFindings(t, findings, wantSubstrings)
+}

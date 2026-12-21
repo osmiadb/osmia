@@ -81,14 +81,16 @@ func deferGuard(fl *ast.FuncLit, info *types.Info) teardownGuard {
 //
 //  1. Repo-wide (cmd/, internal/, tools/, test/): reject conditional error
 //     overwrites guarding an outer error == nil check (in if body, else branch,
-//     or single-condition tagless switch case) for both identifier and selector
-//     lvalues, including intra-scope or enclosing-scope variable indirection.
+//     single-condition tagless switch case, or tagged switch case nil) for both
+//     identifier and selector lvalues, including intra-scope or enclosing-scope
+//     variable indirection and immediately-invoked function literals.
 //  2. Repo-wide: reject assignment from a teardown call (or tainted variable)
 //     to an outer error lvalue inside any defer function literal outside
 //     errors.Join/base.JoinErr.
 //  3. Non-test production code (cmd/, internal/ excluding *_test.go): reject
-//     blank-identifier discards (_ =, var _ =), bare defer statements, and bare
-//     expression statements for error-returning teardown calls.
+//     blank-identifier discards (_ =, var _ =), bare defer statements, bare go
+//     statements, and bare expression statements for error-returning teardown
+//     calls.
 func checkTeardownPkgs(rootDir string, pkgs []*packages.Package) ([]string, error) {
 	files, err := collectLoadedFiles(rootDir, pkgs)
 	if err != nil {
@@ -125,7 +127,7 @@ func checkTeardownFile(lf loadedFile, prod bool) []string {
 				continue
 			}
 			for _, spec := range d.Specs {
-				w.walkValueSpec(spec.(*ast.ValueSpec), map[lvalue]string{})
+				w.walkValueSpec(spec.(*ast.ValueSpec), nil, map[lvalue]string{})
 			}
 		}
 	}
@@ -147,14 +149,14 @@ func (w *teardownWalker) walkStmts(stmts []ast.Stmt, guards []teardownGuard, tai
 func (w *teardownWalker) walkStmt(s ast.Stmt, guards []teardownGuard, tainted map[lvalue]string) {
 	switch x := s.(type) {
 	case *ast.BlockStmt:
-		w.walkStmts(x.List, guards, maps.Clone(tainted))
+		w.walkStmts(x.List, guards, tainted)
 	case *ast.DeclStmt:
 		gd, ok := x.Decl.(*ast.GenDecl)
 		if !ok || gd.Tok != token.VAR {
 			return
 		}
 		for _, spec := range gd.Specs {
-			w.walkValueSpec(spec.(*ast.ValueSpec), tainted)
+			w.walkValueSpec(spec.(*ast.ValueSpec), guards, tainted)
 		}
 	case *ast.AssignStmt:
 		w.checkAssign(x, guards, tainted)
@@ -162,7 +164,7 @@ func (w *teardownWalker) walkStmt(s ast.Stmt, guards []teardownGuard, tainted ma
 		if w.prod {
 			w.checkDiscard(x.Pos(), x.X, "ignores")
 		}
-		w.walkExpr(x.X)
+		w.walkExpr(x.X, guards, tainted)
 	case *ast.DeferStmt:
 		if fl, ok := ast.Unparen(x.Call.Fun).(*ast.FuncLit); ok {
 			w.walkStmts(fl.Body.List, []teardownGuard{deferGuard(fl, w.info)}, maps.Clone(tainted))
@@ -171,53 +173,57 @@ func (w *teardownWalker) walkStmt(s ast.Stmt, guards []teardownGuard, tainted ma
 		if w.prod {
 			w.checkDiscard(x.Pos(), x.Call, "defers without handling")
 		}
-		w.walkExpr(x.Call)
+		w.walkExpr(x.Call, guards, tainted)
 	case *ast.GoStmt:
-		w.walkExpr(x.Call)
+		if w.prod {
+			w.checkDiscard(x.Pos(), x.Call, "starts goroutine without handling")
+		}
+		if fl, ok := ast.Unparen(x.Call.Fun).(*ast.FuncLit); ok {
+			w.walkStmts(fl.Body.List, nil, map[lvalue]string{})
+			return
+		}
+		w.walkExpr(x.Call, nil, map[lvalue]string{})
 	case *ast.IfStmt:
-		w.checkIf(x, guards, maps.Clone(tainted))
+		w.checkIf(x, guards, tainted)
 	case *ast.SwitchStmt:
-		w.checkSwitch(x, guards, maps.Clone(tainted))
+		w.checkSwitch(x, guards, tainted)
 	case *ast.TypeSwitchStmt:
-		t := maps.Clone(tainted)
 		if x.Init != nil {
-			w.walkStmt(x.Init, guards, t)
+			w.walkStmt(x.Init, guards, tainted)
 		}
-		w.walkStmt(x.Assign, guards, t)
-		w.walkStmt(x.Body, guards, t)
+		w.walkStmt(x.Assign, guards, tainted)
+		w.walkStmt(x.Body, guards, tainted)
 	case *ast.SelectStmt:
-		w.walkStmt(x.Body, guards, maps.Clone(tainted))
+		w.walkStmt(x.Body, guards, tainted)
 	case *ast.CaseClause:
-		w.walkStmts(x.Body, guards, maps.Clone(tainted))
+		w.walkStmts(x.Body, guards, tainted)
 	case *ast.CommClause:
-		t := maps.Clone(tainted)
 		if x.Comm != nil {
-			w.walkStmt(x.Comm, guards, t)
+			w.walkStmt(x.Comm, guards, tainted)
 		}
-		w.walkStmts(x.Body, guards, t)
+		w.walkStmts(x.Body, guards, tainted)
 	case *ast.ForStmt:
-		t := maps.Clone(tainted)
 		if x.Init != nil {
-			w.walkStmt(x.Init, guards, t)
+			w.walkStmt(x.Init, guards, tainted)
 		}
 		if x.Post != nil {
-			w.walkStmt(x.Post, guards, t)
+			w.walkStmt(x.Post, guards, tainted)
 		}
-		w.walkStmt(x.Body, guards, t)
+		w.walkStmt(x.Body, guards, tainted)
 	case *ast.RangeStmt:
-		w.walkStmt(x.Body, guards, maps.Clone(tainted))
+		w.walkStmt(x.Body, guards, tainted)
 	case *ast.LabeledStmt:
 		w.walkStmt(x.Stmt, guards, tainted)
 	case *ast.ReturnStmt:
 		for _, e := range x.Results {
-			w.walkExpr(e)
+			w.walkExpr(e, guards, tainted)
 		}
 	case *ast.SendStmt:
-		w.walkExpr(x.Value)
+		w.walkExpr(x.Value, guards, tainted)
 	}
 }
 
-func (w *teardownWalker) walkValueSpec(vs *ast.ValueSpec, tainted map[lvalue]string) {
+func (w *teardownWalker) walkValueSpec(vs *ast.ValueSpec, guards []teardownGuard, tainted map[lvalue]string) {
 	if len(vs.Values) == 0 {
 		return
 	}
@@ -234,7 +240,7 @@ func (w *teardownWalker) walkValueSpec(vs *ast.ValueSpec, tainted map[lvalue]str
 		}
 	}
 	for _, val := range vs.Values {
-		w.walkExpr(val)
+		w.walkExpr(val, guards, tainted)
 	}
 }
 
@@ -269,7 +275,7 @@ func (w *teardownWalker) checkAssign(as *ast.AssignStmt, guards []teardownGuard,
 		}
 	}
 	for _, rhs := range as.Rhs {
-		w.walkExpr(rhs)
+		w.walkExpr(rhs, guards, tainted)
 	}
 }
 
@@ -283,7 +289,7 @@ func (w *teardownWalker) checkIf(s *ast.IfStmt, guards []teardownGuard, tainted 
 	if s.Init != nil {
 		w.walkStmt(s.Init, guards, tainted)
 	}
-	w.walkExpr(s.Cond)
+	w.walkExpr(s.Cond, guards, tainted)
 	initDeclared := declaredInStmt(s.Init, w.info)
 	bodyNil := collectOuterNilErrorVars(s.Cond, initDeclared, w.info, true)
 	elseNil := collectOuterNilErrorVars(s.Cond, initDeclared, w.info, false)
@@ -295,7 +301,7 @@ func (w *teardownWalker) checkIf(s *ast.IfStmt, guards []teardownGuard, tainted 
 	} else if len(bodyNil) > 0 {
 		bodyGuards = append(slices.Clip(guards), guardedNilGuard(s.If, bodyNil))
 	}
-	w.walkStmt(s.Body, bodyGuards, maps.Clone(tainted))
+	w.walkStmt(s.Body, bodyGuards, tainted)
 
 	if s.Else == nil {
 		return
@@ -306,33 +312,49 @@ func (w *teardownWalker) checkIf(s *ast.IfStmt, guards []teardownGuard, tainted 
 	} else if len(elseNil) > 0 {
 		elseGuards = append(slices.Clip(guards), guardedNilGuard(s.If, elseNil))
 	}
-	w.walkStmt(s.Else, elseGuards, maps.Clone(tainted))
+	w.walkStmt(s.Else, elseGuards, tainted)
 }
 
 func (w *teardownWalker) checkSwitch(s *ast.SwitchStmt, guards []teardownGuard, tainted map[lvalue]string) {
 	if s.Init != nil {
 		w.walkStmt(s.Init, guards, tainted)
 	}
-	if s.Tag != nil {
-		w.walkExpr(s.Tag)
-		w.walkStmt(s.Body, guards, tainted)
-		return
-	}
 	initDeclared := declaredInStmt(s.Init, w.info)
+	var tagTarget lvalue
+	hasTagTarget := false
+	if s.Tag != nil {
+		w.walkExpr(s.Tag, guards, tainted)
+		if lv, ok := errorLvalue(s.Tag, w.info); ok && !initDeclared[lv.root] {
+			tagTarget, hasTagTarget = lv, true
+		}
+	}
 	for _, stmt := range s.Body.List {
 		cc := stmt.(*ast.CaseClause)
 		caseGuards := guards
 		if len(cc.List) == 1 {
-			if nilVars := collectOuterNilErrorVars(cc.List[0], initDeclared, w.info, true); len(nilVars) > 0 {
-				caseGuards = append(slices.Clip(guards), guardedNilGuard(s.Switch, nilVars))
+			if s.Tag == nil {
+				if nilVars := collectOuterNilErrorVars(cc.List[0], initDeclared, w.info, true); len(nilVars) > 0 {
+					caseGuards = append(slices.Clip(guards), guardedNilGuard(s.Switch, nilVars))
+				}
+			} else if hasTagTarget && isNilIdent(ast.Unparen(cc.List[0]), w.info) {
+				caseGuards = append(slices.Clip(guards), guardedNilGuard(s.Switch, map[lvalue]bool{tagTarget: true}))
 			}
 		}
-		w.walkStmts(cc.Body, caseGuards, maps.Clone(tainted))
+		w.walkStmts(cc.Body, caseGuards, tainted)
 	}
 }
 
-func (w *teardownWalker) walkExpr(e ast.Expr) {
+func (w *teardownWalker) walkExpr(e ast.Expr, guards []teardownGuard, tainted map[lvalue]string) {
 	ast.Inspect(e, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if fl, ok := ast.Unparen(call.Fun).(*ast.FuncLit); ok {
+				w.walkStmts(fl.Body.List, guards, tainted)
+				for _, arg := range call.Args {
+					w.walkExpr(arg, guards, tainted)
+				}
+				return false
+			}
+		}
 		if fl, ok := n.(*ast.FuncLit); ok {
 			w.walkStmts(fl.Body.List, nil, map[lvalue]string{})
 			return false

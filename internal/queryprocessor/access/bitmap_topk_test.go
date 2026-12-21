@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 )
@@ -44,7 +45,7 @@ func TestTheFixedWidthOfATypeBoundsTheEncodingOfEachValue(t *testing.T) {
 			t.Fatalf("%s has no fixed width", typ)
 		}
 		for _, v := range tc.values {
-			kv, err := keyValue(typ, v)
+			kv, err := codec.KeyValue(typ, v)
 			if err != nil {
 				t.Fatal(err)
 			}

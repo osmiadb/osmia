@@ -18,7 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -282,7 +282,7 @@ func encodeTestEvent(t *testing.T, cols []catalog.Column, payload []byte, tick b
 	var buf []byte
 	var err error
 	if len(cols) > 0 {
-		buf, err = access.EncodeEventColumns(cols, vals)
+		buf, err = codec.EncodeEventColumns(cols, vals)
 		if err != nil {
 			t.Fatal(err)
 		}

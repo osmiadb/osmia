@@ -9,6 +9,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -48,7 +51,7 @@ func tsWorld(t *testing.T, n int, seed uint64) (*pageTestTxn, *colTestTxn) {
 		t.Fatal(err)
 	}
 	kv := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	r := rand.New(rand.NewPCG(seed, 9))
 	big := func() int64 {
 		if r.IntN(200) == 0 {
@@ -72,27 +75,27 @@ func tsWorld(t *testing.T, n int, seed uint64) (*pageTestTxn, *colTestTxn) {
 		return vals
 	}
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	apply := func(c access.Change) {
-		if err := access.Apply(kv, acct, &at, "VALUES", c); err != nil {
+	apply := func(c rowwrite.Change) {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", c); err != nil {
 			t.Fatal(err)
 		}
 	}
-	encode := func(vals []types.Value) *access.Row {
-		row, err := access.Encode(at, vals)
+	encode := func(vals []types.Value) *codec.Row {
+		row, err := codec.Encode(at, vals)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return &row
 	}
 	for id := range int64(n) {
-		apply(access.Change{New: encode(row(id))})
+		apply(rowwrite.Change{New: encode(row(id))})
 	}
 	proj := accesstest.New()
 	if err := proj.Seal(at, keyspace.NoTenant(), kv.nextNum, 700, colState{kv}); err != nil {
 		t.Fatal(err)
 	}
-	var rows []access.Row
-	if err := access.Scan(access.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row access.Row, _ int) (bool, error) {
+	var rows []codec.Row
+	if err := access.Scan(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row codec.Row, _ int) (bool, error) {
 		rows = append(rows, row)
 		return true, nil
 	}); err != nil {
@@ -101,11 +104,11 @@ func tsWorld(t *testing.T, n int, seed uint64) (*pageTestTxn, *colTestTxn) {
 	for i := range n / 20 {
 		old := rows[r.IntN(len(rows))]
 		if i%2 == 0 {
-			apply(access.Change{Old: &old, New: encode(row(old.Values[0].AsInt64()))})
+			apply(rowwrite.Change{Old: &old, New: encode(row(old.Values[0].AsInt64()))})
 		} else {
-			apply(access.Change{Old: &old})
+			apply(rowwrite.Change{Old: &old})
 		}
-		rows = slices.DeleteFunc(rows, func(r access.Row) bool { return r.Values[0].AsInt64() == old.Values[0].AsInt64() })
+		rows = slices.DeleteFunc(rows, func(r codec.Row) bool { return r.Values[0].AsInt64() == old.Values[0].AsInt64() })
 	}
 	if err := proj.MarkChanged(at, keyspace.NoTenant(), colState{kv}); err != nil {
 		t.Fatal(err)

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -101,35 +104,39 @@ type keyLayout interface {
 	between(vs []types.Value, lower, upper []scanplan.Bound[types.Value]) (keyspace.Span, error)
 }
 
-// layout returns the layout of the keys of the key k of t.
-func (t Table) layout(k catalog.Key) (keyLayout, error) {
+// tableKeyLayout returns the layout of the keys of the key k of t.
+func tableKeyLayout(t codec.Table, k catalog.Key) (keyLayout, error) {
 	if k.Kind() == catalog.PrimaryKeyKind {
 		return rowKeys{t}, nil
 	}
-	return t.entryKeysOf(k)
+	e, err := t.EntryKeysOf(k)
+	if err != nil {
+		return nil, err
+	}
+	return entryKeyLayout{EntryKeys: e}, nil
 }
 
 // rowKeys is the primary key of a table as the keys of its rows hold it.
-type rowKeys struct{ t Table }
+type rowKeys struct{ t codec.Table }
 
 func (k rowKeys) width() int { return len(k.t.Def.PrimaryKey.Columns) }
 
 func (k rowKeys) column(i int) (types.Type, error) {
-	c, err := keyColumn(k.t.Def, i)
+	c, err := codec.KeyColumn(k.t.Def, i)
 	return c.Type, err
 }
 
 func (rowKeys) nulls() bool { return false }
 
-func (k rowKeys) span(vs []types.Value) (keyspace.Span, error) { return k.t.keySpan(vs) }
+func (k rowKeys) span(vs []types.Value) (keyspace.Span, error) { return k.t.KeySpan(vs) }
 
 func (k rowKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.Value]) (keyspace.Span, error) {
-	s, err := k.t.keySpan(vs)
+	s, err := k.t.KeySpan(vs)
 	if err != nil {
 		return keyspace.Span{}, err
 	}
 	key := func(b scanplan.Bound[types.Value]) (keyspace.Span, error) {
-		return k.t.keySpan(append(vs[:len(vs):len(vs)], b.Value))
+		return k.t.KeySpan(append(vs[:len(vs):len(vs)], b.Value))
 	}
 	for _, b := range lower {
 		ks, err := key(b)
@@ -180,11 +187,22 @@ func (k rowKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.V
 // large for the column. No row has such a value, and a bound of such a
 // value bounds the column at the closest value that a key can hold inside
 // the range, so that the ranges hold the rows of r and no other row.
-func (r Range) ranges(t Table, acct *account.Statement, fn func(keyspace.Span) error) error {
+// SpanRequest returns the colscan.SpanRequest selecting the rows of r in t.
+func (r Range) SpanRequest(t codec.Table, acct *account.Statement) colscan.SpanRequest {
+	return colscan.SpanRequest{
+		Listed: r.Tenants.Listed,
+		Keep:   r.Tenants.Keep,
+		Ranges: func(fn func(keyspace.Span) error) error {
+			return r.ranges(t, acct, fn)
+		},
+	}
+}
+
+func (r Range) ranges(t codec.Table, acct *account.Statement, fn func(keyspace.Span) error) error {
 	return r.rangesOrder(t, acct, false, fn)
 }
 
-func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn func(keyspace.Span) error) error {
+func (r Range) rangesOrder(t codec.Table, acct *account.Statement, reverse bool, fn func(keyspace.Span) error) error {
 	if t.EveryTenant() {
 		if r.Key.Kind() != catalog.PrimaryKeyKind {
 			return fmt.Errorf("a read of the rows of every tenant of the table %d reads by the key %+v, and such a read reads by the primary key", t.Def.ID, r.Key)
@@ -198,7 +216,7 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 		}
 		return fn(all)
 	}
-	lay, err := t.layout(r.Key)
+	lay, err := tableKeyLayout(t, r.Key)
 	if err != nil {
 		return err
 	}
@@ -404,14 +422,14 @@ func (c Column) within(lay keyLayout, vs []types.Value, i int, reverse bool, fn 
 // spans calls fn with the keys of the rows of each tenant of ts.Keys in t
 // that ts.Keep keeps, each tenant once, in the order of the keys or its
 // reverse. It passes each tenant through acct.
-func (ts Tenants) spans(t Table, acct *account.Statement, reverse bool, fn func(keyspace.Span) error) error {
+func (ts Tenants) spans(t codec.Table, acct *account.Statement, reverse bool, fn func(keyspace.Span) error) error {
 	type keyed struct {
 		span keyspace.Span
 		id   tenant.Key
 	}
 	list := make([]keyed, 0, len(ts.Keys))
 	for _, id := range ts.Keys {
-		kt, err := keyTenant(t.Def, id)
+		kt, err := codec.KeyTenant(t.Def, id)
 		if err != nil {
 			return err
 		}
@@ -645,7 +663,7 @@ var errRecorded = errors.New("the range is recorded")
 // The scan passes each range after the first through the account acct, as
 // a turn of the loop over its ranges. Each read of the scan has the source
 // src, the read of the statement that the scan is.
-func Scan(tx ScanSource, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+func Scan(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, src catalog.ReadSource, fn func(row codec.Row, size int) (bool, error)) error {
 	return scanRows(tx, acct, t, r, cols, src, false, fn)
 }
 
@@ -655,13 +673,13 @@ func Scan(tx ScanSource, acct *account.Statement, t Table, r Range, cols []int, 
 // of Scan, with the part of the range in which fn stopped it from the key
 // that fn stopped at up to the end of the range. A scan of every tenant of
 // t calls Keep only for the tenants of r.Tenants.Keys.
-func ScanReverse(tx ScanSource, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+func ScanReverse(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, src catalog.ReadSource, fn func(row codec.Row, size int) (bool, error)) error {
 	return scanRows(tx, acct, t, r, cols, src, true, fn)
 }
 
 // scanRows reads the rows of t in the ranges of r through tx as Scan does,
 // in the reverse order when reverse is true.
-func scanRows(tx ScanSource, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row Row, size int) (bool, error)) error {
+func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row codec.Row, size int) (bool, error)) error {
 	if r.Key.Kind() != catalog.PrimaryKeyKind {
 		return scanEntries(tx, acct, t, r, cols, src, reverse, fn)
 	}
@@ -670,7 +688,7 @@ func scanRows(tx ScanSource, acct *account.Statement, t Table, r Range, cols []i
 		if err != nil {
 			return false, err
 		}
-		return fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, len(key)+len(value))
+		return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), len(key)+len(value))
 	})
 }
 
@@ -679,7 +697,7 @@ func scanRows(tx ScanSource, acct *account.Statement, t Table, r Range, cols []i
 // order when reverse is true. fn returns false to stop the scan. The scan
 // adds the keys that it read to the reads of tx, with the source src, as
 // Scan does.
-func scanKeys(tx ScanSource, acct *account.Statement, t Table, r Range, src catalog.ReadSource, reverse bool, fn func(key, value []byte) (bool, error)) error {
+func scanKeys(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, src catalog.ReadSource, reverse bool, fn func(key, value []byte) (bool, error)) error {
 	if !reverse && t.EveryTenant() && !r.Tenants.Listed && r.Tenants.Keep != nil {
 		return scanKept(tx, acct, t, r.Tenants.Keep, src, fn)
 	}
@@ -709,7 +727,7 @@ func scanKeys(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 // whole when it read s to its end, and otherwise the keys from the start of s
 // up to and including the key at which fn stopped or failed, or from that key
 // up to the end of s in reverse.
-func scanSpan(tx ScanSource, src catalog.ReadSource, s keyspace.Span, reverse bool, fn func(key, value []byte) (bool, error)) (more bool, err error) {
+func scanSpan(tx source.ScanSource, src catalog.ReadSource, s keyspace.Span, reverse bool, fn func(key, value []byte) (bool, error)) (more bool, err error) {
 	cs := NewClippedScan(tx, src, s, reverse)
 	more = true
 	stopped, err := cs.Walk(func(key, value []byte) error {
@@ -736,8 +754,8 @@ func scanSpan(tx ScanSource, src catalog.ReadSource, s keyspace.Span, reverse bo
 // in the order of the keys. It delegates tenant enumeration, boundary-key
 // cloning, intra-transaction tenant merging, and TableRow gap OCC recording
 // to TenantEnumerator.
-func scanKept(tx ScanSource, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
-	enum, err := NewTenantEnumerator(tx, acct, t, src)
+func scanKept(tx source.ScanSource, acct *account.Statement, t codec.Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
+	enum, err := colscan.NewTenantEnumerator(tx, acct, t, src)
 	if err != nil {
 		return err
 	}

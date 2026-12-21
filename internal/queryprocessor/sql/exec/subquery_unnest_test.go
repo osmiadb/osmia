@@ -11,7 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -42,13 +43,13 @@ func execTableWithNullable(t *testing.T, rows [][]types.Value) (*catalog.Table, 
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acct := newMemAcct(t, nil)
-	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	atbl := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	for _, vals := range rows {
-		row, err := access.Encode(atbl, vals)
+		row, err := codec.Encode(atbl, vals)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acct, &atbl, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

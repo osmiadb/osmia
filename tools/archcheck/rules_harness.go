@@ -18,7 +18,7 @@ const (
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/ids, internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
 	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload; test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
-	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/fencetoken, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/... (except internal/testkit/backgroundtest)"
+	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/fencetoken, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access/codec, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/... (except internal/testkit/backgroundtest)"
 	workloadModulePolicy    = "test/harness/workload may import of the module only test/harness/history and test/harness/sqlmodel"
 	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	historyModulePolicy     = "test/harness/history may import no package of the module outside internal/"
@@ -65,7 +65,7 @@ func workloadAllowedInternal(to string) bool {
 		to == "opt" ||
 		to == "fencetoken" ||
 		to == "queryprocessor/catalog" ||
-		to == "queryprocessor/access"
+		to == "queryprocessor/access/codec"
 }
 
 // workloadAllowedModule reports whether test/harness/workload may import the
@@ -105,7 +105,8 @@ var checkInternal = []string{
 	"gen/osmia/v1",
 	"journal/commitlog",
 	"opt",
-	"queryprocessor/access",
+	"queryprocessor/access/codec",
+	"queryprocessor/account",
 	"queryprocessor/catalog",
 	"queryprocessor/sql/syntax",
 	"queryprocessor/types",

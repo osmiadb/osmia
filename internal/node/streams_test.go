@@ -24,7 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -176,7 +176,7 @@ func eventPayload(t *testing.T, e catalog.EventSchema, tenant string, p []byte) 
 			values[i] = types.Null()
 		}
 	}
-	data, err := access.EncodeEventColumns(e.Columns, values)
+	data, err := codec.EncodeEventColumns(e.Columns, values)
 	if err != nil {
 		t.Fatal(err)
 	}

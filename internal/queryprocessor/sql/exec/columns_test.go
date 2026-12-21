@@ -21,13 +21,16 @@ type usedColumns struct {
 	tables int
 }
 
-func (u *usedColumns) UseTable(catalog.ObjectID, string, string, dberr.Ident)                { u.tables++ }
-func (u *usedColumns) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
+func (u *usedColumns) UseObject(_ catalog.ObjectID, kind catalog.ObjectKind, _, _ string, _ dberr.Ident) {
+	if kind == catalog.KindTable {
+		u.tables++
+	}
+}
 func (u *usedColumns) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
 func (u *usedColumns) DeferDDLCheck(func(catalog.Reader) error)                              {}
 
-func (u *usedColumns) UseColumns(def *catalog.Table, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
-	if schema != "public" || object != "t" || def.ID != 7 {
+func (u *usedColumns) UseColumns(id catalog.ObjectID, _ []catalog.Column, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
+	if schema != "public" || object != "t" || id != 7 {
 		panic("the statement used another table than public.t")
 	}
 	u.use.Read = append(u.use.Read, use.Read...)

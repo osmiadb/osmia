@@ -13,7 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -252,7 +252,7 @@ func EventColumns(data []byte) (typ, payload string, err error) {
 		return "", "", nil
 	}
 	vals := make([]types.Value, len(EventDecodeColumns))
-	if err := access.DecodeEventColumnsInto(EventDecodeColumns, nil, data, vals); err != nil {
+	if err := codec.DecodeEventColumnsInto(EventDecodeColumns, nil, data, vals); err != nil {
 		return "", "", err
 	}
 	switch {

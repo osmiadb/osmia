@@ -5,7 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -34,7 +34,7 @@ func (r *writeRun) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, erro
 			return Result{}, fmt.Errorf("the ALTER of the events of %s holds the definition of a %s", p.Full, def.Object().Kind)
 		}
 		c := &e.Columns[o.Pos]
-		if c.OriginDefault, err = access.OriginDefaultIdent(p.Kind, p.Full, p.FullIdent, *c, v); err != nil {
+		if c.OriginDefault, err = codec.OriginDefaultIdent(p.Kind, p.Full, p.FullIdent, *c, v); err != nil {
 			return Result{}, err
 		}
 	}
@@ -81,7 +81,7 @@ func (r *run) checkOrigin(p *plan.AlterStream, def catalog.Descriptor, env *bind
 	}
 	if len(ck.Columns) > 0 {
 		vals := make([]types.Value, len(ck.Columns))
-		if err := access.DecodeEventColumnsInto(cols, ck.Columns, nil, vals); err != nil {
+		if err := codec.DecodeEventColumnsInto(cols, ck.Columns, nil, vals); err != nil {
 			return err
 		}
 		for i, pos := range ck.Columns {

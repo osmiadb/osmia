@@ -13,7 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -64,7 +65,7 @@ func orderedTable(t *testing.T, rng *rand.Rand, n int, used uint64) (*catalog.Ta
 		}
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	maybeInt := func(k int) *int64 {
 		if rng.IntN(5) == 0 {
@@ -93,11 +94,11 @@ func orderedTable(t *testing.T, rng *rand.Rand, n int, used uint64) (*catalog.Ta
 		if r.b != nil {
 			b = types.StringValue(*r.b)
 		}
-		row, err := access.Encode(at, []types.Value{types.Int64Value(r.id), val(r.a), b, val(r.c), types.Int64Value(r.w)})
+		row, err := codec.Encode(at, []types.Value{types.Int64Value(r.id), val(r.a), b, val(r.c), types.Int64Value(r.w)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -405,7 +406,7 @@ func keyOrderTable(t *testing.T, pk []string) (*catalog.Table, *pageTestTxn, []k
 		t.Fatal(err)
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	var rows []keyOrderRow
 	for b := range int64(10) {
@@ -419,11 +420,11 @@ func keyOrderTable(t *testing.T, pk []string) (*catalog.Table, *pageTestTxn, []k
 	rng := rand.New(rand.NewPCG(5, 9))
 	rng.Shuffle(len(rows), func(i, j int) { rows[i], rows[j] = rows[j], rows[i] })
 	for _, r := range rows {
-		row, err := access.Encode(at, []types.Value{types.Int64Value(r.id()), types.Int64Value(r.a), types.Int64Value(r.b), types.Int64Value(r.c)})
+		row, err := codec.Encode(at, []types.Value{types.Int64Value(r.id()), types.Int64Value(r.a), types.Int64Value(r.b), types.Int64Value(r.c)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

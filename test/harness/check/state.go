@@ -22,7 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -67,7 +67,7 @@ func visitNominalTypes(tp types.Type, fn func(catalog.ObjectID, types.Type)) {
 //     the target of the link, in the tenant of its own row.
 //   - The entries of the indexes, of the unique constraints, and of the keys
 //     of the links of a table are the entries that its rows give
-//     (access.Table.EntryKeys): each row has each of its entries, and each
+//     (codec.Table.EntryKeys): each row has each of its entries, and each
 //     entry is an entry of a row. So a read through an index finds the rows
 //     of a read without it.
 //
@@ -309,7 +309,7 @@ func RuleViolations(m history.Model) []history.Violation {
 				vs = append(vs, stateViolation("the table %d row_id_counter key %x does not decode: %v", id, key, err))
 				continue
 			}
-			highest, err := access.DecodeRowIDCounter([]byte(m.Tables[key]))
+			highest, err := codec.DecodeRowIDCounter([]byte(m.Tables[key]))
 			if err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_counter entry %x does not decode: %v", id, key, err))
 				continue
@@ -511,7 +511,7 @@ func rulesOf(t *catalog.Table) (*stateRules, error) {
 // its entries. It returns the violations of the row.
 func (s *tableState) row(r *stateRules, key string) []history.Violation {
 	t := s.t
-	typed, rowID, err := access.Table{Def: Nullable(t)}.DecodeRowWithID([]byte(key), []byte(s.m.Tables[key]))
+	typed, rowID, err := codec.Table{Def: Nullable(t)}.DecodeRowWithID([]byte(key), []byte(s.m.Tables[key]))
 	if err != nil {
 		return nil
 	}
@@ -556,7 +556,7 @@ func (s *tableState) row(r *stateRules, key string) []history.Violation {
 		}
 	}
 	vs = append(vs, s.links(key, row, typed, ten)...)
-	if ks, err := (access.Table{Def: t}).UniqueKeys(typed); err == nil {
+	if ks, err := (codec.Table{Def: t}).UniqueKeys(typed); err == nil {
 		for _, k := range ks {
 			s.entries[string(k)] = key
 		}
@@ -565,7 +565,7 @@ func (s *tableState) row(r *stateRules, key string) []history.Violation {
 		if rowID == 0 {
 			vs = append(vs, stateViolation("the row %x of the table %d has no internal row ID", key, t.ID))
 		} else {
-			be, err := (access.Table{Def: t}).BitmapRowEntries(typed, rowID)
+			be, err := (codec.Table{Def: t}).BitmapRowEntries(typed, rowID)
 			if err != nil {
 				vs = append(vs, stateViolation("the bitmap entries of row %x of the table %d do not encode: %v", key, t.ID, err))
 			} else {
@@ -642,7 +642,7 @@ func (s *tableState) links(key string, row []history.Value, typed []types.Value,
 			of = tenant.Key{}
 		}
 		if lnk.TargetUnique != 0 {
-			span, err := access.Table{Def: target, Tenant: of}.EntrySpan(lnk.TargetKeyOf(), keyVals)
+			span, err := codec.Table{Def: target, Tenant: of}.EntrySpan(lnk.TargetKeyOf(), keyVals)
 			if err != nil {
 				vs = append(vs, stateViolation("the link %s of the row %x of the table %d holds no values of a unique constraint of the table %d: %v", lnk.Name, key, t.ID, target.ID, err))
 			} else if len(s.within(span)) == 0 {
@@ -650,7 +650,7 @@ func (s *tableState) links(key string, row []history.Value, typed []types.Value,
 			}
 			continue
 		}
-		named, err := access.Table{Def: target, Tenant: of}.RowKey(keyVals)
+		named, err := codec.Table{Def: target, Tenant: of}.RowKey(keyVals)
 		if err != nil {
 			vs = append(vs, stateViolation("the link %s of the row %x of the table %d holds no key of the table %d: %v", lnk.Name, key, t.ID, target.ID, err))
 			continue
@@ -902,7 +902,7 @@ func checkRow(t *catalog.Table, key, value []byte) (storedRow, string) {
 // decodeRow decodes the row of t with the key and the value. The row keeps a
 // NULL in a column that does not allow NULL, which CheckState reports.
 func decodeRow(t *catalog.Table, key, value []byte) (storedRow, error) {
-	typed, rowID, err := access.Table{Def: Nullable(t)}.DecodeRowWithID(key, value)
+	typed, rowID, err := codec.Table{Def: Nullable(t)}.DecodeRowWithID(key, value)
 	if err != nil {
 		return storedRow{}, err
 	}

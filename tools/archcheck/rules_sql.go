@@ -9,7 +9,11 @@ var sqlComponents = map[string]Component{
 			"queryprocessor/sql/sysview",
 			"queryprocessor/ddl",
 			"queryprocessor/access",
+			"queryprocessor/access/codec",
+			"queryprocessor/access/colscan",
 			"queryprocessor/access/drain",
+			"queryprocessor/access/rowwrite",
+			"queryprocessor/access/source",
 			"queryprocessor/scanplan",
 			"queryprocessor/txn",
 			"queryprocessor/catalog",
@@ -34,6 +38,7 @@ var sqlComponents = map[string]Component{
 	"queryprocessor/sql/sysview": {
 		MayUse: []string{
 			"queryprocessor/access",
+			"queryprocessor/access/codec",
 			"queryprocessor/catalog",
 			"queryprocessor/account",
 			"queryprocessor/types",
@@ -47,6 +52,7 @@ var sqlComponents = map[string]Component{
 		},
 		MayTestUse: []string{
 			"format/keyspace/bitmap",
+			"queryprocessor/access/rowwrite",
 			"queryprocessor/txn",
 		},
 	},

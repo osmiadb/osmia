@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -207,7 +208,7 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 // returns the number of the events, and their rows when keep is true, which
 // count in the working memory of the statement. It reads the bytes of an
 // event only for WHERE and for the rows.
-func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []access.Row, error) {
+func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []codec.Row, error) {
 	src := m.Source
 	limit, err := count(m.Limit, env)
 	if err != nil {
@@ -223,7 +224,7 @@ func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, 
 	}
 	kt := txn.KeyTenant(r.tx.Tenant())
 	var n uint64
-	var rows []access.Row
+	var rows []codec.Row
 	err = access.MatchDeadLetters(r.run.tx.eventSource(), m, r.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
 		taken, err := take.Taken(it.EventID)
 		if err != nil || taken {
@@ -242,10 +243,10 @@ func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, 
 			return false, err
 		}
 		if keep {
-			if err := r.acct.Hold(account.RowMemorySize(access.ValuesSize(row), row)); err != nil {
+			if err := r.acct.Hold(account.RowMemorySize(codec.ValuesSize(row), row)); err != nil {
 				return false, err
 			}
-			rows = append(rows, access.Row{Values: row})
+			rows = append(rows, codec.Row{Values: row})
 		}
 		n++
 		return limit < 0 || n < uint64(limit), nil

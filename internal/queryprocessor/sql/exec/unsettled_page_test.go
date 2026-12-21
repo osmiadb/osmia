@@ -10,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -81,7 +81,7 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 		if e.HasTenant() {
 			values = append(values, types.StringValue(tid))
 		}
-		payload, err := access.EncodeEventColumns(e.Columns, values)
+		payload, err := codec.EncodeEventColumns(e.Columns, values)
 		if err != nil {
 			t.Fatal(err)
 		}

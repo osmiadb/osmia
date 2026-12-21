@@ -5,6 +5,9 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"math"
 	"slices"
 
@@ -61,7 +64,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		}
 	default:
 		for _, c := range s.cols {
-			if err := s.tx.recordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, bm); err != nil {
+			if err := s.tx.RecordReadReverseBitmap(c.src, s.tableID, c.spec.ID, s.kt, bm); err != nil {
 				return err
 			}
 		}
@@ -187,7 +190,7 @@ func (s *orderScan) selectTop(bm *bitmap.RoaringBitmap, g *orderGroup, capacity 
 	}
 	sel := &selector{s: s, g: g, cols: s.cols[first:], after: after, capacity: capacity, scope: s.acct.Scope(), fixed: true}
 	for _, c := range sel.cols {
-		if _, ok := fixedWidth(c.spec.colType); !ok {
+		if _, ok := fixedWidth(c.spec.ColType); !ok {
 			sel.fixed = false
 		}
 	}
@@ -296,14 +299,14 @@ func (sel *selector) kvCandidates(kv *bitmap.RoaringBitmap) (err error) {
 type reverseCursor struct {
 	cur     txn.ReadCursor
 	tableID catalog.ObjectID
-	spec    bitmapIndexSpec
+	spec    codec.BitmapIndexSpec
 	kt      keyspace.Tenant
 }
 
 // openReverseCursor returns a reverseCursor of the index spec of the table
 // tableID and the tenant kt. The caller closes it.
-func openReverseCursor(tx ScanSource, tableID catalog.ObjectID, spec bitmapIndexSpec, kt keyspace.Tenant) (*reverseCursor, error) {
-	cur, err := tx.cursor()
+func openReverseCursor(tx source.ScanSource, tableID catalog.ObjectID, spec codec.BitmapIndexSpec, kt keyspace.Tenant) (*reverseCursor, error) {
+	cur, err := tx.Cursor()
 	if err != nil {
 		return nil, err
 	}
@@ -316,12 +319,12 @@ func (rc *reverseCursor) close() error { return rc.cur.Close() }
 // the bytes of the key and the value of the entry. rid is larger than the
 // row ID of the call before.
 func (rc *reverseCursor) value(rid ids.RowID) (enc []byte, n int, err error) {
-	key, err := tablekey.BitmapReverseKey(rc.tableID, rc.spec.id, rc.kt, rid)
+	key, err := tablekey.BitmapReverseKey(rc.tableID, rc.spec.ID, rc.kt, rid)
 	if err != nil {
 		return nil, 0, err
 	}
 	found := false
-	err = rc.cur.LookupRange(key, keyAfter(key), func(_, v []byte) error {
+	err = rc.cur.LookupRange(key, codec.KeyAfter(key), func(_, v []byte) error {
 		enc, found = bytes.Clone(v), true
 		return nil
 	})
@@ -336,19 +339,19 @@ func (rc *reverseCursor) value(rid ids.RowID) (enc []byte, n int, err error) {
 
 // missingReverse is the error of a candidate rid with no 0x01 entry in the
 // index spec of the table tableID.
-func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid ids.RowID) error {
-	return fmt.Errorf("the row ID %d of the table %d has no 0x01 entry in the index %s", rid, tableID, spec.what)
+func missingReverse(tableID catalog.ObjectID, spec codec.BitmapIndexSpec, rid ids.RowID) error {
+	return fmt.Errorf("the row ID %d of the table %d has no 0x01 entry in the index %s", rid, tableID, spec.What)
 }
 
 // reverseValue returns the encoded value of the column c of the row rid from
 // its 0x01 entry, without a record of a read: the scan records the reverse
 // bitmap read of the candidates.
 func (s *orderScan) reverseValue(c orderCol, rid ids.RowID) ([]byte, error) {
-	key, err := tablekey.BitmapReverseKey(s.tableID, c.spec.id, s.kt, rid)
+	key, err := tablekey.BitmapReverseKey(s.tableID, c.spec.ID, s.kt, rid)
 	if err != nil {
 		return nil, err
 	}
-	val, found, err := s.tx.lookup(key)
+	val, found, err := s.tx.Lookup(key)
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +449,7 @@ func (sel *selector) size(e *topEntry) int {
 	n := account.BitmapOrderEntryOverhead + len(e.pk)
 	for i, c := range sel.cols {
 		n += account.BitmapOrderKeyOverhead
-		if w, ok := fixedWidth(c.spec.colType); ok {
+		if w, ok := fixedWidth(c.spec.ColType); ok {
 			n += w
 		} else {
 			n += len(e.vals[i])
@@ -500,7 +503,7 @@ type rawKey struct {
 
 // rawKeyOf returns the raw key of the encoded value enc of the column c.
 func rawKeyOf(c orderCol, enc []byte) (rawKey, bool) {
-	if bytes.Equal(enc, bitmapNullEncoded) {
+	if bytes.Equal(enc, codec.BitmapNullEncoded()) {
 		return rawKey{null: true}, true
 	}
 	bv, rest, err := tablekey.DecodeBitmapValue(enc, c.valKind)
@@ -686,7 +689,7 @@ func fixedWidth(t types.Type) (int, bool) {
 	case types.UUID:
 		v = types.UUIDValue([16]byte{})
 	case types.Timestamp, types.Date, types.Interval:
-		zero, err := timeValue(t.ValueType(), 0)
+		zero, err := codec.TimeValue(t.ValueType(), 0)
 		if err != nil {
 			return 0, false
 		}
@@ -698,7 +701,7 @@ func fixedWidth(t types.Type) (int, bool) {
 	case types.String, types.Bytes, types.JSON, types.Array, types.Struct, types.Map, types.Nominal:
 		return 0, false
 	}
-	kv, err := keyValue(t, v)
+	kv, err := codec.KeyValue(t, v)
 	if err != nil {
 		return 0, false
 	}
@@ -766,92 +769,67 @@ func zoneEnds(c orderCol, zm colpart.ZoneMap) (best, worst zoneKey) {
 // zoneOf returns the key of the encoded value enc of the column c in the
 // bounds of the ZoneMaps, and false when the ZoneMaps hold no such value.
 func zoneOf(c orderCol, enc []byte) (zoneKey, bool) {
-	if len(enc) == 1 && enc[0] == bitmapNullEncoded[0] {
+	if len(enc) == 1 && enc[0] == codec.BitmapNullEncoded()[0] {
 		return zoneKey{null: true}, true
 	}
 	v, err := reverseValue(c.spec, enc)
 	if err != nil {
 		return zoneKey{}, false
 	}
-	z, ok := ZoneValue(c.spec.colType, v)
+	z, ok := colscan.ZoneValue(c.spec.ColType, v)
 	return zoneKey{v: z}, ok
 }
 
-// fileGroup is a Row Group of the files that holds candidates, with the
+// fileGroup is a codec.Row Group of the files that holds candidates, with the
 // first and the last keys of its ZoneMap of the first column of the
 // selection.
 type fileGroup struct {
-	colGroup
+	colscan.Group
 	zoned       bool
 	best, worst zoneKey
 }
 
-// files takes the candidates of bm that the .cpart files of the tenant hold,
-// from the files, and returns the other candidates, which the KV Store
-// holds: the rows after sealed_row_id, the marked rows, and the rows that
-// the transaction wrote. It reads the Row Groups that hold a candidate, in
-// the order of the first key of their ZoneMap of the first column of the
-// selection, and skips a Row Group whose keys all come before the boundary,
-// or, when each candidate has the same size, after the worst candidate of a
-// full heap.
 func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, error) {
 	s := sel.s
 	positions := make([]int, len(sel.cols))
 	for i, c := range sel.cols {
-		positions[i] = c.spec.colPos
+		positions[i] = c.spec.ColPos
 	}
-	c, err := newColScan(s.tx, s.acct, s.t, s.opts.RowSource, &ColumnarScan{Columnar: s.opts.Columnar, Columns: positions})
+	c, err := colscan.New(s.tx, s.acct, s.t, s.opts.RowSource, &colscan.Options{Columnar: s.opts.Columnar, Columns: positions})
 	if err != nil {
 		return nil, err
 	}
 	for _, pos := range positions {
-		if c.kinds[pos] == colpart.KindInvalid {
+		if c.Kind(pos) == colpart.KindInvalid {
 			return bm, nil
 		}
 	}
-	ct, err := c.openTenant(s.kt)
-	if errors.Is(err, errNoProjection) {
+	ct, err := c.OpenTenant(s.kt)
+	if errors.Is(err, colscan.ErrNoProjection) {
 		return bm, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	inFiles := bitmap.NewRoaring()
-	inFiles.AddRange(uint64(ct.purgedUpTo+1), uint64(ct.sealed+1))
-	inFiles.AndNot(ct.marks)
-	for _, pk := range ct.puts {
-		value, found, err := s.tx.lookup(append(slices.Clip(s.rowPrefix), pk...))
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			continue
-		}
-		r, _, err := decodeRowIDPrefix(s.t.Def.ID, value)
-		if err != nil {
-			return nil, err
-		}
-		inFiles.Remove(uint64(r))
-	}
-	fileBM := bm.Clone()
-	fileBM.And(inFiles)
-	kv := bm.Clone()
-	kv.AndNot(fileBM)
-
-	gs, err := c.groups(ct)
+	fileBM, kv, err := c.FilterInFiles(ct, s.rowPrefix, bm)
 	if err != nil {
 		return nil, err
 	}
+	gs, err := c.Groups(ct)
+	if err != nil {
+		return nil, err
+	}
+	minID, maxID := ct.SealedRange()
 	first := sel.cols[0]
-	colID := s.t.Def.Columns[first.spec.colPos].ID
+	colID := s.t.Def.Columns[first.spec.ColPos].ID
 	var groups []fileGroup
 	for _, g := range gs {
-		if !fileBM.HasAnyInRange(uint64(max(g.sp.MinRowID, ct.purgedUpTo+1)), uint64(min(g.sp.MaxRowID, ct.sealed))) {
+		if !fileBM.HasAnyInRange(uint64(max(g.Span.MinRowID, minID)), uint64(min(g.Span.MaxRowID, maxID))) {
 			testport.Scene(sceneGroupSkipped)
 			continue
 		}
-		fg := fileGroup{colGroup: g}
-		if zm, ok := g.p.ZoneMap(g.rg, colID); ok && (zm.MinMax.IsSome() || zm.NullCount > 0) {
+		fg := fileGroup{Group: g}
+		if zm, ok := g.Part.ZoneMap(g.RowGroup, colID); ok && (zm.MinMax.IsSome() || zm.NullCount > 0) {
 			fg.zoned = true
 			fg.best, fg.worst = zoneEnds(first, zm)
 		}
@@ -866,7 +844,7 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 		case b.zoned:
 			return -1
 		}
-		return cmp.Compare(a.sp.MinRowID, b.sp.MinRowID)
+		return cmp.Compare(a.Span.MinRowID, b.Span.MinRowID)
 	})
 	low, hasLow := sel.lowZone()
 	for _, g := range groups {
@@ -875,7 +853,7 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 			continue
 		}
 		testport.Scene(sceneGroupRead)
-		if err := sel.readGroup(c, ct, g.colGroup, fileBM); err != nil {
+		if err := sel.readGroup(c, ct, g.Group, fileBM); err != nil {
 			return nil, err
 		}
 	}
@@ -915,59 +893,27 @@ func (sel *selector) dominated(best zoneKey) bool {
 	return ok && zoneCmp(sel.cols[0], best, worst) > 0
 }
 
-// readGroup takes the candidates of fileBM in the Row Group g from the
-// files, a batch at a time.
-func (sel *selector) readGroup(c *colScan, ct *colTenant, g colGroup, fileBM *bitmap.RoaringBitmap) error {
+func (sel *selector) readGroup(c *colscan.Scan, ct *colscan.Tenant, g colscan.Group, fileBM *bitmap.RoaringBitmap) error {
 	s := sel.s
-	if err := s.acct.Pass(0); err != nil {
-		return err
-	}
-	reader, err := g.p.RowGroup(g.rg)
-	if err != nil {
-		return err
-	}
-	// fileBM holds no row that the transaction put, and no row that it
-	// deleted, so only a key that it wrote of another row needs the primary
-	// keys of the batch.
-	sys := colpart.SysRowIDs
-	if len(ct.dirty) > 0 {
-		sys |= colpart.SysPKs
-	}
-	end := int(g.sp.StartRow + g.sp.RowCount)
-	for start := int(g.sp.StartRow); start < end; start += colpart.MaxBatchRows {
-		n := min(colpart.MaxBatchRows, end-start)
-		if err := reader.Read(&c.batch, start, n, c.cols, sys); err != nil {
-			return err
+	return c.ReadGroup(ct, g, fileBM, sel.cols[0].spec.ColPos, func(rid ids.RowID, v *colpart.Vec, i int, cb *colscan.ColBatch) error {
+		if v != nil && sel.rawSkips(v, i) {
+			return nil
 		}
-		b := &c.batch
-		c.cb.bind(ct, b)
-		for i := range b.Len {
-			rid := b.RowIDs[i]
-			if !fileBM.Contains(uint64(rid)) || sys&colpart.SysPKs != 0 && ct.dirty[string(b.PKs.At(i))] {
-				continue
+		vals := make([][]byte, len(sel.cols))
+		for j, col := range sel.cols {
+			val, err := cb.Value(col.spec.ColPos, i)
+			if err != nil {
+				return err
 			}
-			if v, ok := c.cb.Vec(sel.cols[0].spec.colPos); ok && sel.rawSkips(v, i) {
-				continue
+			if held, ok := val.Get(); ok {
+				vals[j], err = encodedValue(col.spec, held)
+			} else {
+				vals[j], err = s.reverseValue(col, rid)
 			}
-			vals := make([][]byte, len(sel.cols))
-			for j, col := range sel.cols {
-				v, err := c.cb.value(col.spec.colPos, i)
-				if err != nil {
-					return err
-				}
-				if held, ok := v.Get(); ok {
-					vals[j], err = encodedValue(col.spec, held)
-				} else {
-					vals[j], err = s.reverseValue(col, rid)
-				}
-				if err != nil {
-					return err
-				}
-			}
-			if err := sel.consider(rid, vals); err != nil {
+			if err != nil {
 				return err
 			}
 		}
-	}
-	return nil
+		return sel.consider(rid, vals)
+	})
 }

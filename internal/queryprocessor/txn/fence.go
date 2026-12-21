@@ -43,10 +43,6 @@ func (t *Tx) FencePrecondition() (p commitrequest.FencePrecondition, ok bool) {
 // tenant.
 func (t *Tx) FenceTransition() commitrequest.FenceTransition { return t.fence.transition }
 
-// Unfenced reports whether a statement of t was UNFENCE TENANT: no
-// statement runs after it.
-func (t *Tx) Unfenced() bool { return t.fence.transition.Unfence != commitrequest.NoUnfenceStep }
-
 // FenceTenant records the FENCE TENANT of the first statement of t, in the
 // form step with the fence ID replace of REPLACE.
 func (t *Tx) FenceTenant(step commitrequest.FenceStep, replace [16]byte) error {

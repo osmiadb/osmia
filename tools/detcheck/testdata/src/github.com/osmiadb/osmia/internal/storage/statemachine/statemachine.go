@@ -132,18 +132,18 @@ func transitiveCalls(m map[string]int, ch chan struct{}, xs []int) { // want tra
 }
 
 func jsonV2Invalid(v map[string]int, w io.Writer, enc *jsontext.Encoder, flag bool, opaque json.Options, spread []json.Options) { // want jsonV2Invalid:`calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
-	_, _ = json.Marshal(v)                                                               // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
-	_, _ = json.Marshal(v, json.Deterministic(false))                                    // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
-	_, _ = json.Marshal(v, json.Deterministic(flag))                                     // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
-	_, _ = json.Marshal(v, spread...)                                                    // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
-	_, _ = json.Marshal(v, json.Deterministic(true), opaque)                             // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
-	_, _ = json.Marshal(v, json.Deterministic(true), json.DefaultOptionsV2())            // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
-	_, _ = json.Marshal(v, json.JoinOptions(json.Deterministic(true), opaque))           // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
-	_ = json.MarshalWrite(w, v)                                                          // want `calls encoding/json/v2\.MarshalWrite only with json\.Deterministic\(true\)`
-	_ = json.MarshalEncode(enc, v, json.OmitZeroStructFields(true))                      // want `calls encoding/json/v2\.MarshalEncode only with json\.Deterministic\(true\)`
-	fn1 := json.Marshal                                                                  // want `uses encoding/json/v2\.Marshal only in a direct call with json\.Deterministic\(true\)`
-	fn2 := json.MarshalWrite                                                             // want `uses encoding/json/v2\.MarshalWrite only in a direct call with json\.Deterministic\(true\)`
-	fn3 := json.MarshalEncode                                                            // want `uses encoding/json/v2\.MarshalEncode only in a direct call with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v)                                                     // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.Deterministic(false))                          // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.Deterministic(flag))                           // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, spread...)                                          // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.Deterministic(true), opaque)                   // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.Deterministic(true), json.DefaultOptionsV2())  // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.JoinOptions(json.Deterministic(true), opaque)) // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_ = json.MarshalWrite(w, v)                                                // want `calls encoding/json/v2\.MarshalWrite only with json\.Deterministic\(true\)`
+	_ = json.MarshalEncode(enc, v, json.OmitZeroStructFields(true))            // want `calls encoding/json/v2\.MarshalEncode only with json\.Deterministic\(true\)`
+	fn1 := json.Marshal                                                        // want `uses encoding/json/v2\.Marshal only in a direct call with json\.Deterministic\(true\)`
+	fn2 := json.MarshalWrite                                                   // want `uses encoding/json/v2\.MarshalWrite only in a direct call with json\.Deterministic\(true\)`
+	fn3 := json.MarshalEncode                                                  // want `uses encoding/json/v2\.MarshalEncode only in a direct call with json\.Deterministic\(true\)`
 	_, _, _ = fn1, fn2, fn3
 }
 
@@ -160,19 +160,19 @@ func jsonV2Valid(v map[string]int, w io.Writer, enc *jsontext.Encoder, opaque js
 }
 
 func gcAndEnvInspection(p *int, rv reflect.Value) { // want gcAndEnvInspection:"calls no runtime.SetFinalizer"
-	runtime.SetFinalizer(p, func(*int) {})   // want `calls no runtime\.SetFinalizer`
+	runtime.SetFinalizer(p, func(*int) {})     // want `calls no runtime\.SetFinalizer`
 	_ = runtime.AddCleanup(p, func(int) {}, 1) // want `calls no runtime\.AddCleanup`
-	_ = weak.Make(p)                         // want `calls no weak\.Make`
-	_ = weak.Make[int](p)                    // want `calls no weak\.Make`
-	_ = runtime.NumGoroutine()               // want `calls no runtime\.NumGoroutine`
-	_ = rv.Pointer()                         // want `calls no reflect\.Value\.Pointer`
-	_ = rv.UnsafeAddr()                      // want `calls no reflect\.Value\.UnsafeAddr`
+	_ = weak.Make(p)                           // want `calls no weak\.Make`
+	_ = weak.Make[int](p)                      // want `calls no weak\.Make`
+	_ = runtime.NumGoroutine()                 // want `calls no runtime\.NumGoroutine`
+	_ = rv.Pointer()                           // want `calls no reflect\.Value\.Pointer`
+	_ = rv.UnsafeAddr()                        // want `calls no reflect\.Value\.UnsafeAddr`
 
-	f1 := runtime.SetFinalizer        // want `uses no runtime\.SetFinalizer`
+	f1 := runtime.SetFinalizer         // want `uses no runtime\.SetFinalizer`
 	f2 := runtime.AddCleanup[int, int] // want `uses no runtime\.AddCleanup`
-	f3 := weak.Make[int]              // want `uses no weak\.Make`
-	f4 := runtime.NumGoroutine        // want `uses no runtime\.NumGoroutine`
-	f5 := rv.Pointer                  // want `uses no reflect\.Value\.Pointer`
-	f6 := (reflect.Value).UnsafeAddr  // want `uses no reflect\.Value\.UnsafeAddr`
+	f3 := weak.Make[int]               // want `uses no weak\.Make`
+	f4 := runtime.NumGoroutine         // want `uses no runtime\.NumGoroutine`
+	f5 := rv.Pointer                   // want `uses no reflect\.Value\.Pointer`
+	f6 := (reflect.Value).UnsafeAddr   // want `uses no reflect\.Value\.UnsafeAddr`
 	_, _, _, _, _, _ = f1, f2, f3, f4, f5, f6
 }

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -44,7 +46,7 @@ type phaseWalk struct {
 
 // mark extends the recorded span of pw's phase to cover the value encVal.
 func (pw *phaseWalk) mark(w *GroupOrderWalker, encVal []byte) error {
-	gSpan, err := tablekey.BitmapForwardValueEncodedSpan(w.indexTableID, w.indexSpec.id, w.indexKT, encVal)
+	gSpan, err := tablekey.BitmapForwardValueEncodedSpan(w.indexTableID, w.indexSpec.ID, w.indexKT, encVal)
 	if err != nil {
 		return err
 	}
@@ -117,10 +119,10 @@ type GroupTieResolver[G any] interface {
 // orderScan's lastKey, lastVal, and lastOrder for table_row walks that visit
 // non-member rows) stays in each resolver.
 type GroupOrderWalker struct {
-	tx           ScanSource
+	tx           source.ScanSource
 	acct         *account.Statement
 	indexTableID ids.ObjectID
-	indexSpec    bitmapIndexSpec
+	indexSpec    codec.BitmapIndexSpec
 	indexValKind tablekey.ValueKind
 	indexKT      keyspace.Tenant
 	fwdPrefixLen int
@@ -245,12 +247,12 @@ func (w *GroupOrderWalker) walkPhase[G any](phase bitmapPagePhase, r GroupTieRes
 					stopped = true
 				}
 			case wholeGroupLookahead:
-				cur = startGroup(bitmapNullEncoded, types.Null())
+				cur = startGroup(codec.BitmapNullEncoded(), types.Null())
 			default:
 				return false, false, fmt.Errorf("unexpected group lookahead %T", lookahead)
 			}
 		} else {
-			cur = startGroup(bitmapNullEncoded, types.Null())
+			cur = startGroup(codec.BitmapNullEncoded(), types.Null())
 		}
 	}
 	if !stopped && cur != nil {
@@ -276,9 +278,9 @@ func (w *GroupOrderWalker) parseChunkKey(key []byte) (encVal []byte, orderVal ty
 		return nil, types.Value{}, 0, err
 	}
 	if bv.IsNull() {
-		return bitmapNullEncoded, types.Null(), cid, nil
+		return codec.BitmapNullEncoded(), types.Null(), cid, nil
 	}
-	v, err := keyValueOf(w.indexSpec.colType, bv.Value())
+	v, err := codec.KeyValueOf(w.indexSpec.ColType, bv.Value())
 	if err != nil {
 		return nil, types.Value{}, 0, err
 	}
@@ -319,7 +321,7 @@ func (w *GroupOrderWalker) lookupPK(tableID ids.ObjectID, kt keyspace.Tenant, ri
 	if err != nil {
 		return nil, nil, err
 	}
-	pk, found, err := w.tx.lookup(mapKey)
+	pk, found, err := w.tx.Lookup(mapKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -406,7 +408,7 @@ func (w *GroupOrderWalker) take(h *groupHeader, scanBytes, passBytes int64) erro
 
 // encodeBoundaryPK validates and encodes the origin table's primary key bytes
 // from b when b is non-nil and does not skip its OrderValue group.
-func encodeBoundaryPK(origin Table, originKT keyspace.Tenant, b *BitmapPageBoundary) ([]byte, error) {
+func encodeBoundaryPK(origin codec.Table, originKT keyspace.Tenant, b *BitmapPageBoundary) ([]byte, error) {
 	if b == nil || b.SkipOrderValue {
 		return nil, nil
 	}
@@ -419,7 +421,7 @@ func encodeBoundaryPK(origin Table, originKT keyspace.Tenant, b *BitmapPageBound
 			return nil, invalidPageBoundary()
 		}
 	}
-	rk, err := rowKey(origin.Def, originKT, b.PKValues)
+	rk, err := codec.BuildRowKey(origin.Def, originKT, b.PKValues)
 	if err != nil {
 		return nil, invalidPageBoundary()
 	}
@@ -438,7 +440,7 @@ func encodeBoundaryPK(origin Table, originKT keyspace.Tenant, b *BitmapPageBound
 // is kept and boundaryEncVal holds its encoded value.
 func buildOrderPagePhases(
 	tableID ids.ObjectID,
-	spec bitmapIndexSpec,
+	spec codec.BitmapIndexSpec,
 	kt keyspace.Tenant,
 	effDesc, effNullsFirst bool,
 	opts orderPhaseOptions,
@@ -450,13 +452,13 @@ func buildOrderPagePhases(
 	if includeNonNull {
 		if len(opts.orderLower) > 0 || len(opts.orderUpper) > 0 {
 			includeNull = false
-			lo, ok := keyBounds(spec.colType, opts.orderLower, false)
+			lo, ok := keyBounds(spec.ColType, opts.orderLower, false)
 			if !ok {
 				includeNonNull = false
 			}
 			var hi []scanplan.Bound[types.Value]
 			if includeNonNull {
-				hi, ok = keyBounds(spec.colType, opts.orderUpper, true)
+				hi, ok = keyBounds(spec.ColType, opts.orderUpper, true)
 				if !ok {
 					includeNonNull = false
 				}
@@ -465,7 +467,7 @@ func buildOrderPagePhases(
 				toKeyBounds := func(bs []scanplan.Bound[types.Value]) ([]tablekey.EntryBound, error) {
 					out := make([]tablekey.EntryBound, len(bs))
 					for i, eb := range bs {
-						kv, err := keyValue(spec.colType, eb.Value)
+						kv, err := codec.KeyValue(spec.ColType, eb.Value)
 						if err != nil {
 							return nil, err
 						}
@@ -481,7 +483,7 @@ func buildOrderPagePhases(
 				if err != nil {
 					return nil, nil, err
 				}
-				nonNullSpan, err = tablekey.BitmapForwardRangeSpan(tableID, spec.id, kt, klo, khi)
+				nonNullSpan, err = tablekey.BitmapForwardRangeSpan(tableID, spec.ID, kt, klo, khi)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -490,13 +492,13 @@ func buildOrderPagePhases(
 				}
 			}
 		} else {
-			nonNullSpan, err = tablekey.BitmapForwardRangeSpan(tableID, spec.id, kt, nil, nil)
+			nonNullSpan, err = tablekey.BitmapForwardRangeSpan(tableID, spec.ID, kt, nil, nil)
 			if err != nil {
 				return nil, nil, err
 			}
 		}
 	}
-	nullSpan, err := tablekey.BitmapForwardValueSpan(tableID, spec.id, kt, tablekey.BitmapNull())
+	nullSpan, err := tablekey.BitmapForwardValueSpan(tableID, spec.ID, kt, tablekey.BitmapNull())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -510,15 +512,15 @@ func buildOrderPagePhases(
 			case b.skipOrderValue && !b.inclusive:
 				includeNull = false
 			case !b.skipOrderValue:
-				boundaryEncVal = bitmapNullEncoded
+				boundaryEncVal = codec.BitmapNullEncoded()
 			}
 		} else {
 			if effNullsFirst {
 				includeNull = false
 			}
 			if includeNonNull {
-				if keyHolds(spec.colType, b.orderValue) {
-					kv, err := keyValue(spec.colType, b.orderValue)
+				if keyHolds(spec.ColType, b.orderValue) {
+					kv, err := codec.KeyValue(spec.ColType, b.orderValue)
 					if err != nil {
 						return nil, nil, invalidPageBoundary()
 					}
@@ -526,7 +528,7 @@ func buildOrderPagePhases(
 					if err != nil {
 						return nil, nil, invalidPageBoundary()
 					}
-					bSpan, err := tablekey.BitmapForwardValueEncodedSpan(tableID, spec.id, kt, encVal)
+					bSpan, err := tablekey.BitmapForwardValueEncodedSpan(tableID, spec.ID, kt, encVal)
 					if err != nil {
 						return nil, nil, invalidPageBoundary()
 					}
@@ -562,15 +564,15 @@ func buildOrderPagePhases(
 						}
 					}
 				} else {
-					kb, ok, past := keyBound(spec.colType, scanplan.Bound[types.Value]{Value: b.orderValue, Inclusive: b.inclusive}, effDesc)
+					kb, ok, past := keyBound(spec.ColType, scanplan.Bound[types.Value]{Value: b.orderValue, Inclusive: b.inclusive}, effDesc)
 					if past {
 						includeNonNull = false
 					} else if ok {
-						kv, err := keyValue(spec.colType, kb.Value)
+						kv, err := codec.KeyValue(spec.ColType, kb.Value)
 						if err != nil {
 							return nil, nil, invalidPageBoundary()
 						}
-						bSpan, err := tablekey.BitmapForwardValueSpan(tableID, spec.id, kt, tablekey.BitmapOf(kv))
+						bSpan, err := tablekey.BitmapForwardValueSpan(tableID, spec.ID, kt, tablekey.BitmapOf(kv))
 						if err != nil {
 							return nil, nil, invalidPageBoundary()
 						}

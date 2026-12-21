@@ -63,10 +63,10 @@ func partsEvents(t *testing.T, kind catalog.ObjectKind, edit func(d *catalog.Tab
 // object 7 of the kind kind, public.ev.
 func useEvents(tx *Tx, kind catalog.ObjectKind) {
 	if kind == catalog.KindQueue {
-		tx.UseQueue(7, "public", "ev", qualifiedIdent("public.ev"))
+		tx.UseObject(7, catalog.KindQueue, "public", "ev", qualifiedIdent("public.ev"))
 		return
 	}
-	tx.UseStream(7, "public", "ev", qualifiedIdent("public.ev"))
+	tx.UseObject(7, catalog.KindStream, "public", "ev", qualifiedIdent("public.ev"))
 }
 
 // eventsOfDef returns the events of d, a Stream or a Queue.
@@ -155,7 +155,7 @@ func TestACommitAfterAChangeOfAColumnOfTheEventsThatItUsedConflicts(t *testing.T
 					t.Fatal(err)
 				}
 				useEvents(tx, k.kind)
-				tx.UseEventColumns(7, eventsOfDef(t, def), "public", "ev", qualifiedIdent("public.ev"), use)
+				tx.UseColumns(7, eventsOfDef(t, def).Columns, "public", "ev", qualifiedIdent("public.ev"), use)
 			}
 			if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 				t.Fatal(err)
@@ -192,7 +192,7 @@ func TestACommitAfterTheDropOfAColumnOfTheEventsThatItWroteFails(t *testing.T) {
 			t.Fatal(err)
 		}
 		useEvents(tx, k.kind)
-		tx.UseEventColumns(7, eventsOfDef(t, def), "public", "ev", qualifiedIdent("public.ev"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
+		tx.UseColumns(7, eventsOfDef(t, def).Columns, "public", "ev", qualifiedIdent("public.ev"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
 		if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 			t.Fatal(err)
 		}

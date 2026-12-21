@@ -15,7 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -56,7 +56,7 @@ func seedDocs(t *testing.T, l *Processor) {
 func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name string) {
 	t.Helper()
 	def := definitionIn(t, state, name)
-	tbl := access.Table{TableRef: catalog.TableRef{Def: def, Name: "public." + name}}
+	tbl := codec.Table{TableRef: catalog.TableRef{Def: def, Name: "public." + name}}
 
 	wantMap := map[string][]byte{}
 	wantFwd := map[string][]uint16{}
@@ -125,7 +125,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 			t.Errorf("%s: %s, which has no row IDs, has the row_id_counter key %x", when, name, key)
 			return nil
 		}
-		highest, err := access.DecodeRowIDCounter(value)
+		highest, err := codec.DecodeRowIDCounter(value)
 		if err != nil {
 			return err
 		}
@@ -379,7 +379,7 @@ func TestTheIndexesSurviveACheckpointAndAReplay(t *testing.T) {
 func rowIDsOf(t *testing.T, state kv.Reader, name string) map[int64]uint64 {
 	t.Helper()
 	def := definitionIn(t, state, name)
-	tbl := access.Table{TableRef: catalog.TableRef{Def: def, Name: "public." + name}}
+	tbl := codec.Table{TableRef: catalog.TableRef{Def: def, Name: "public." + name}}
 	pos := slices.IndexFunc(def.Columns, func(c catalog.Column) bool { return c.Name == "id" })
 	got := map[int64]uint64{}
 	rows := tablekey.TableRowGroupSpan(def.ID)

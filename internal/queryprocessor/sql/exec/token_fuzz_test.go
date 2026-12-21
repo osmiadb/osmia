@@ -15,7 +15,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -90,13 +91,13 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 
 	stdTx := newPageTestTxn(oneTable{t: stdTbl})
 	acctSetup := account.NewRequest(tb.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	atbl := access.Prepare(catalog.TableRef{Def: stdTbl, Name: "public.t"})
+	atbl := codec.Prepare(catalog.TableRef{Def: stdTbl, Name: "public.t"})
 	for i := range int64(4) {
 		note := types.Null()
 		if i%2 == 0 {
 			note = types.StringValue(fmt.Sprintf("n%d", i))
 		}
-		row, err := access.Encode(atbl, []types.Value{
+		row, err := codec.Encode(atbl, []types.Value{
 			types.Int64Value(i + 1),
 			types.StringValue(fmt.Sprintf("t%d", i%2)),
 			note,
@@ -104,7 +105,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 		if err != nil {
 			tb.Fatal(err)
 		}
-		if err := access.Apply(stdTx, acctSetup, &atbl, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(stdTx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			tb.Fatal(err)
 		}
 	}

@@ -31,7 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -607,7 +607,7 @@ func preCrashAutoInc(m history.Model, tableID, colID uint64, kt keyspace.Tenant)
 	if !ok {
 		return 0
 	}
-	n, err := access.DecodeCounter([]byte(raw))
+	n, err := codec.DecodeCounter([]byte(raw))
 	if err != nil {
 		return 0
 	}
@@ -618,7 +618,7 @@ func preCrashRowID(m history.Model, tableID uint64, kt keyspace.Tenant) uint64 {
 	var best uint64
 	if k, err := tablekey.RowIdCounterKey(ids.ObjectID(tableID), kt); err == nil {
 		if raw, ok := m.Tables[string(k)]; ok {
-			if n, derr := access.DecodeRowIDCounter([]byte(raw)); derr == nil && n > best {
+			if n, derr := codec.DecodeRowIDCounter([]byte(raw)); derr == nil && n > best {
 				best = n
 			}
 		}
@@ -651,7 +651,7 @@ func readViewRowIDCounter(m *statemachine.Machine, tableID uint64, kt keyspace.T
 	if err != nil || !found {
 		return 0, err
 	}
-	return access.DecodeRowIDCounter(raw)
+	return codec.DecodeRowIDCounter(raw)
 }
 
 func preCrashStreamSeq(m history.Model, streamID uint64) uint64 {

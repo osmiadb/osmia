@@ -175,8 +175,8 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 		t.Fatal(err)
 	}
 	tx.Require(spTestPrecondition{id: "p1"})
-	tx.UseTable(def1.ID, "public", "t1", dberr.Ident{})
-	tx.UseColumns(def1, "public", "t1", dberr.Ident{}, ColumnUse{Written: []catalog.ColumnID{def1.Columns[0].ID}})
+	tx.UseObject(def1.ID, catalog.KindTable, "public", "t1", dberr.Ident{})
+	tx.UseColumns(def1.ID, def1.Columns, "public", "t1", dberr.Ident{}, ColumnUse{Written: []catalog.ColumnID{def1.Columns[0].ID}})
 	tx.UseLink(def1.ID, 1, "public.t1", "l1", dberr.Ident{})
 	tx.Truncated(def1, tn)
 	tx.DeferDDLCheck(func(catalog.Reader) error { return nil })
@@ -253,9 +253,9 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 		t.Fatal(err)
 	}
 	tx.Require(spTestPrecondition{id: "p2"})
-	tx.UseTable(def2.ID, "public", "t2", dberr.Ident{})
-	tx.UseColumns(def1, "public", "t1", dberr.Ident{}, ColumnUse{Read: []catalog.ColumnID{def1.Columns[0].ID}})
-	tx.UseColumns(def2, "public", "t2", dberr.Ident{}, ColumnUse{Written: []catalog.ColumnID{def2.Columns[0].ID}})
+	tx.UseObject(def2.ID, catalog.KindTable, "public", "t2", dberr.Ident{})
+	tx.UseColumns(def1.ID, def1.Columns, "public", "t1", dberr.Ident{}, ColumnUse{Read: []catalog.ColumnID{def1.Columns[0].ID}})
+	tx.UseColumns(def2.ID, def2.Columns, "public", "t2", dberr.Ident{}, ColumnUse{Written: []catalog.ColumnID{def2.Columns[0].ID}})
 	tx.UseLink(def2.ID, 2, "public.t2", "l2", dberr.Ident{})
 	rowKey1, err := tablekey.TableRowKey(def1.ID, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
 	if err != nil {
@@ -673,8 +673,8 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			t.Fatal(err)
 		}
 		tx.Require(spTestPrecondition{id: "p1"})
-		tx.UseTable(def1.ID, "public", "t1", dberr.Ident{})
-		tx.UseColumns(def1, "public", "t1", dberr.Ident{}, ColumnUse{
+		tx.UseObject(def1.ID, catalog.KindTable, "public", "t1", dberr.Ident{})
+		tx.UseColumns(def1.ID, def1.Columns, "public", "t1", dberr.Ident{}, ColumnUse{
 			Read:    []catalog.ColumnID{def1.Columns[0].ID},
 			Written: []catalog.ColumnID{def1.Columns[0].ID},
 		})
@@ -768,9 +768,9 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			tx.Require(spTestPrecondition{id: "p2"})
-			tx.UseTable(def2.ID, "public", "t2", dberr.Ident{})
-			tx.UseType(30, "public", "ty", dberr.Ident{})
-			tx.UseColumns(def1, "public", "t1", dberr.Ident{}, ColumnUse{
+			tx.UseObject(def2.ID, catalog.KindTable, "public", "t2", dberr.Ident{})
+			tx.UseObject(30, catalog.KindType, "public", "ty", dberr.Ident{})
+			tx.UseColumns(def1.ID, def1.Columns, "public", "t1", dberr.Ident{}, ColumnUse{
 				Read:    []catalog.ColumnID{def1.Columns[1].ID},
 				Written: []catalog.ColumnID{def1.Columns[1].ID},
 			})
@@ -811,7 +811,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			if err := tx.Seek(commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: kt, To: commitrequest.SeekSeq, Seq: 1}, "public.c", qualifiedIdent("public.c")); err != nil {
 				t.Fatal(err)
 			}
-			tx.TruncateStream(3, "public.s", qualifiedIdent("public.s"), tn2)
+			tx.Truncate(3, "public.s", qualifiedIdent("public.s"), tn2, catalog.KindStream)
 			tx.PurgeStreams(tn2, false)
 			tx.Finish(spFinish)
 			if err := tx.RaiseOnCommit(mPre, 100, 50); err != nil {

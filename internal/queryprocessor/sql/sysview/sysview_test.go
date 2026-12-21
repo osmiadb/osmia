@@ -19,6 +19,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -33,7 +35,7 @@ import (
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
 // state is a state in memory: the keys of the catalog and of the tables.
-// It is the access.TableWriter through which a test writes rows.
+// It is the rowwrite.TableWriter through which a test writes rows.
 type state struct {
 	keys   map[string][]byte
 	rowIDs map[string]uint64
@@ -176,13 +178,13 @@ func (s *state) object(t *testing.T, ns catalog.ObjectID, name string, d catalog
 // rows writes the rows of the table def.
 func (s *state) rows(t *testing.T, def *catalog.Table, rows ...[]types.Value) {
 	t.Helper()
-	tbl := access.Table{TableRef: catalog.TableRef{Def: def, Name: "the table of the test"}}
+	tbl := codec.Table{TableRef: catalog.TableRef{Def: def, Name: "the table of the test"}}
 	for _, values := range rows {
-		row, err := access.Encode(tbl, values)
+		row, err := codec.Encode(tbl, values)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(s, statementOf(t, nil), &tbl, "the rows", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(s, statementOf(t, nil), &tbl, "the rows", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

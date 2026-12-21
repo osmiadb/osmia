@@ -2,6 +2,9 @@ package access
 
 import (
 	"bytes"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 	"strings"
 	"testing"
@@ -57,7 +60,7 @@ func (m *pageMemTxn) RecordReadKey(_ catalog.ReadSource, key []byte) error {
 	return nil
 }
 
-func pageTestTable(t *testing.T) Table {
+func pageTestTable(t *testing.T) codec.Table {
 	t.Helper()
 	def := catalog.NewTable(42)
 	if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {
@@ -75,7 +78,7 @@ func pageTestTable(t *testing.T) Table {
 	if _, err := def.AddUnique("_k_key", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
-	return Prepare(catalog.TableRef{Def: def, Name: "public.t"})
+	return codec.Prepare(catalog.TableRef{Def: def, Name: "public.t"})
 }
 
 func TestScanReversePrimaryAndUnique(t *testing.T) {
@@ -89,17 +92,17 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 		{types.Int64Value(3), types.Int64Value(25), types.StringValue("c")},
 		{types.Int64Value(4), types.Int64Value(30), types.StringValue("d")},
 	} {
-		row, err := Encode(tbl, r)
+		row, err := codec.Encode(tbl, r)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := Apply(tx, acct, &tbl, "VALUES", Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	var pkIDs []int64
-	if err := ScanReverse(TransactionalScan(tx, tx), acct, tbl, Range{}, nil, nil, func(row Row, _ int) (bool, error) {
+	if err := ScanReverse(source.TransactionalScan(tx, tx), acct, tbl, Range{}, nil, nil, func(row codec.Row, _ int) (bool, error) {
 		pkIDs = append(pkIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -111,7 +114,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 
 	var uniqIDs []int64
 	uniqKey := catalog.UniqueKey(tbl.Def.Uniques[0].ID)
-	if err := ScanReverse(TransactionalScan(tx, tx), acct, tbl, Range{Key: uniqKey}, nil, nil, func(row Row, _ int) (bool, error) {
+	if err := ScanReverse(source.TransactionalScan(tx, tx), acct, tbl, Range{Key: uniqKey}, nil, nil, func(row codec.Row, _ int) (bool, error) {
 		uniqIDs = append(uniqIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -128,11 +131,11 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tbl := pageTestTable(t)
 
 	for i := int64(1); i <= 5; i++ {
-		row, err := Encode(tbl, []types.Value{types.Int64Value(i), types.Int64Value(i * 10), types.StringValue(strings.Repeat("x", 200))})
+		row, err := codec.Encode(tbl, []types.Value{types.Int64Value(i), types.Int64Value(i * 10), types.StringValue(strings.Repeat("x", 200))})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := Apply(tx, acct, &tbl, "VALUES", Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -142,7 +145,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx.recordedKeys = nil
 	tx.lookupCount = 0
 	var got []int64
-	res, err := ScanPage(TransactionalScan(tx, tx), acct, tbl, Range{}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
+	res, err := ScanPage(source.TransactionalScan(tx, tx), acct, tbl, Range{}, nil, PageScanOptions{ScanLimit: 50}, func(row codec.Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())
 		return PageContinue, nil
 	})
@@ -163,7 +166,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx.lookupCount = 0
 	uniqKey := catalog.UniqueKey(tbl.Def.Uniques[0].ID)
 	got = nil
-	res, err = ScanPage(TransactionalScan(tx, tx), acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
+	res, err = ScanPage(source.TransactionalScan(tx, tx), acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: 50}, func(row codec.Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())
 		return PageLookahead, nil
 	})
@@ -180,7 +183,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 		t.Fatalf("recordedRanges = %d, want 1", len(tx.recordedRanges))
 	}
 	// Verify key 2 (lookahead) is inside recorded range and key 3 is outside.
-	e, err := tbl.entryKeysOf(uniqKey)
+	e, err := tbl.EntryKeysOf(uniqKey)
 	if err != nil {
 		t.Fatal(err)
 	}

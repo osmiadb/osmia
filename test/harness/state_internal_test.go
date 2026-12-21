@@ -13,7 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -47,7 +47,7 @@ func tableOf(t *testing.T, m history.Model, name string) *catalog.Table {
 // with NULL in the column col.
 func withNull(t *testing.T, tbl *catalog.Table, key, value []byte, col string) []byte {
 	t.Helper()
-	row, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
+	row, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func withNull(t *testing.T, tbl *catalog.Table, key, value []byte, col string) [
 		t.Fatalf("the table %d has no column %s", tbl.ID, col)
 	}
 	row[i] = types.Null()
-	_, out, err := access.Table{TableRef: catalog.TableRef{Def: check.Nullable(tbl)}}.EncodeRow(row)
+	_, out, err := codec.Table{TableRef: catalog.TableRef{Def: check.Nullable(tbl)}}.EncodeRow(row)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestCheckStateFindsNoViolationInTheScript(t *testing.T) {
 func TestCheckStateReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 	m := scriptState(t)
 	t0 := tableOf(t, m, "t0")
-	key, err := access.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
+	key, err := codec.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestCheckStateReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 func TestCheckStateReportsARowWhoseKeyIsNotAPrimaryKey(t *testing.T) {
 	m := scriptState(t)
 	t0 := tableOf(t, m, "t0")
-	key, err := access.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
+	key, err := codec.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}

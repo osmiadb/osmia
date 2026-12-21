@@ -3,7 +3,7 @@ package exec
 import (
 	"time"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -11,10 +11,10 @@ import (
 
 // SnapshotContext is a pure immutable snapshot execution context with no
 // uncommitted writes and no OCC read-set recording. Its Snapshot-prefixed
-// read methods (via access.EventSnapshotReader) prevent read-write
+// read methods (via source.EventSnapshotReader) prevent read-write
 // transactions from satisfying SnapshotContext directly.
 type SnapshotContext interface {
-	access.EventSnapshotReader
+	source.EventSnapshotReader
 	Tenant() tenant.Key
 	Time() time.Time
 	Catalog() catalog.Reader
@@ -45,11 +45,11 @@ type ReadContext interface {
 	Catalog() catalog.Reader
 	ShardViews() []ShardView
 	LookupRange(lower, upper []byte, fn func(key, value []byte) error) error
-	Columnar() (access.ColumnarSource, bool, error)
+	Columnar() (source.ColumnarSource, bool, error)
 	Cursor() (txn.ReadCursor, error)
-	scanSource() access.ScanSource
-	eventSource() access.EventScanSource
-	cursorScanSource(cur txn.ReadCursor) access.ScanSource
+	scanSource() source.ScanSource
+	eventSource() source.EventScanSource
+	cursorScanSource(cur txn.ReadCursor) source.ScanSource
 	unrecorded() ReadContext
 }
 
@@ -80,18 +80,18 @@ func (snapshotContext) ShardViews() []ShardView   { return nil }
 func (c snapshotContext) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	return c.s.SnapshotLookupRange(lower, upper, fn)
 }
-func (c snapshotContext) Columnar() (access.ColumnarSource, bool, error) {
+func (c snapshotContext) Columnar() (source.ColumnarSource, bool, error) {
 	cs, ok, err := c.s.SnapshotColumnar()
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	return access.ReadOnlyColumnar(cs), true, nil
+	return source.ReadOnlyColumnar(cs), true, nil
 }
 func (c snapshotContext) Cursor() (txn.ReadCursor, error)     { return c.s.SnapshotCursor() }
-func (c snapshotContext) scanSource() access.ScanSource       { return access.ReadOnlyScan(c.s) }
-func (c snapshotContext) eventSource() access.EventScanSource { return access.ReadOnlyEventScan(c.s) }
-func (c snapshotContext) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
-	return access.ReadOnlyScan(&cursorSnapshot{SnapshotReader: c.s, c: cur})
+func (c snapshotContext) scanSource() source.ScanSource       { return source.ReadOnlyScan(c.s) }
+func (c snapshotContext) eventSource() source.EventScanSource { return source.ReadOnlyEventScan(c.s) }
+func (c snapshotContext) cursorScanSource(cur txn.ReadCursor) source.ScanSource {
+	return source.ReadOnlyScan(&cursorSnapshot{SnapshotReader: c.s, c: cur})
 }
 func (c snapshotContext) unrecorded() ReadContext { return c }
 
@@ -113,32 +113,32 @@ func (txnContext) ShardViews() []ShardView   { return nil }
 func (c txnContext) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	return c.tx.LookupRange(lower, upper, fn)
 }
-func (c txnContext) Columnar() (access.ColumnarSource, bool, error) {
+func (c txnContext) Columnar() (source.ColumnarSource, bool, error) {
 	col, ok, err := c.tx.Columnar()
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	return access.TransactionalColumnar(col), true, nil
+	return source.TransactionalColumnar(col), true, nil
 }
 func (c txnContext) Cursor() (txn.ReadCursor, error) { return c.tx.Cursor() }
-func (c txnContext) scanSource() access.ScanSource   { return access.TransactionalScan(c.tx, c.tx) }
-func (c txnContext) eventSource() access.EventScanSource {
-	return access.TransactionalEventScan(c.tx, c.tx)
+func (c txnContext) scanSource() source.ScanSource   { return source.TransactionalScan(c.tx, c.tx) }
+func (c txnContext) eventSource() source.EventScanSource {
+	return source.TransactionalEventScan(c.tx, c.tx)
 }
-func (c txnContext) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
-	return access.TransactionalScan(&cursorOverlay{OverlayReader: c.tx, c: cur}, c.tx)
+func (c txnContext) cursorScanSource(cur txn.ReadCursor) source.ScanSource {
+	return source.TransactionalScan(&cursorOverlay{OverlayReader: c.tx, c: cur}, c.tx)
 }
 func (c txnContext) unrecorded() ReadContext { return unrecordedContext{tx: c.tx} }
 
 type unrecordedContext struct{ txnContext }
 
-func (c unrecordedContext) scanSource() access.ScanSource {
-	return access.UnrecordedEstimateScan(c.tx)
+func (c unrecordedContext) scanSource() source.ScanSource {
+	return source.UnrecordedEstimateScan(c.tx)
 }
-func (c unrecordedContext) eventSource() access.EventScanSource {
-	return access.UnrecordedEstimateEventScan(c.tx)
+func (c unrecordedContext) eventSource() source.EventScanSource {
+	return source.UnrecordedEstimateEventScan(c.tx)
 }
-func (c unrecordedContext) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
-	return access.UnrecordedEstimateScan(&cursorOverlay{OverlayReader: c.tx, c: cur})
+func (c unrecordedContext) cursorScanSource(cur txn.ReadCursor) source.ScanSource {
+	return source.UnrecordedEstimateScan(&cursorOverlay{OverlayReader: c.tx, c: cur})
 }
 func (c unrecordedContext) unrecorded() ReadContext { return c }

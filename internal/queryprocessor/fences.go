@@ -240,7 +240,7 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 // recorded does, when the record is valid and a request with the
 // fence_token of b wrote it. It reports false when there is no such
 // record.
-func (p *Processor) recordedFenced(tx *txn.Tx, b batchRun) (bool, error) {
+func (p *Processor) recordedFenced(tx keyGetter, b batchRun) (bool, error) {
 	value, found, err := tx.Get(nil, b.key.record)
 	if err != nil || !found {
 		return false, err

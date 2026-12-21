@@ -181,8 +181,8 @@ func TestACommitAfterTheDropOfAColumnThatItWroteFails(t *testing.T) {
 	if _, err := tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
-	tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
+	tx.UseObject(7, catalog.KindTable, "public", "t", qualifiedIdent("public.t"))
+	tx.UseColumns(def.ID, def.Columns, "public", "t", qualifiedIdent("public.t"), ColumnUse{Written: []catalog.ColumnID{1, 2}})
 	if err := tx.PutRow([]byte("\x7fr"), []byte("v"), fromRows{def: def}); err != nil {
 		t.Fatal(err)
 	}
@@ -222,13 +222,13 @@ func TestACommitAfterTheDropOfAColumnThatItReadConflicts(t *testing.T) {
 	if _, err := tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
-	tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{1}})
+	tx.UseObject(7, catalog.KindTable, "public", "t", qualifiedIdent("public.t"))
+	tx.UseColumns(def.ID, def.Columns, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{1}})
 	if _, err := tx.BeginStatement(1); err != nil {
 		t.Fatal(err)
 	}
-	tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
-	tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{1, 2}})
+	tx.UseObject(7, catalog.KindTable, "public", "t", qualifiedIdent("public.t"))
+	tx.UseColumns(def.ID, def.Columns, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{1, 2}})
 	if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 		t.Fatal(err)
 	}
@@ -316,8 +316,8 @@ func usesParts(t *testing.T) (*Tx, commitrequest.Request) {
 		if _, err := tx.BeginStatement(step); err != nil {
 			t.Fatal(err)
 		}
-		tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
-		tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), use)
+		tx.UseObject(7, catalog.KindTable, "public", "t", qualifiedIdent("public.t"))
+		tx.UseColumns(def.ID, def.Columns, "public", "t", qualifiedIdent("public.t"), use)
 	}
 	if err := tx.Put([]byte("\x7felsewhere"), []byte("v")); err != nil {
 		t.Fatal(err)
@@ -449,8 +449,8 @@ func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T
 		if _, err := tx.BeginStatement(0); err != nil {
 			t.Fatal(err)
 		}
-		tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
-		tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{4}})
+		tx.UseObject(7, catalog.KindTable, "public", "t", qualifiedIdent("public.t"))
+		tx.UseColumns(def.ID, def.Columns, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{4}})
 		if err := tx.Record(commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.LeaderTime}, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -535,7 +535,7 @@ func TestACommitAfterANewLinkOnATruncatedTableConflicts(t *testing.T) {
 		if _, err := tx.BeginStatement(0); err != nil {
 			t.Fatal(err)
 		}
-		tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
+		tx.UseObject(7, catalog.KindTable, "public", "t", qualifiedIdent("public.t"))
 		tx.Truncated(def, tenant.Key{})
 		rows := tablekey.TableRowGroupSpan(7)
 		deleteRange(t, tx, rows.Start, rows.End)

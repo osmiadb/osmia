@@ -12,7 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -599,7 +599,7 @@ func TestCompositeLinkPullBackEliminatesCrossProductFalsePositives(t *testing.T)
 	r, env := newRun(Transactional(tx), tx, acct, p, nil, &pageTestLeader{})
 	defer func() { _ = r.closeCursors() }()
 	var rawIDs []int64
-	if err := r.scan(scans[0], env, nil, func(row access.Row, _ int) (bool, error) {
+	if err := r.scan(scans[0], env, nil, func(row codec.Row, _ int) (bool, error) {
 		rawIDs = append(rawIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -1063,7 +1063,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		rNP, envNP := newRun(Transactional(tx), tx, acctNP, pNP, nil, &pageTestLeader{})
 		defer func() { _ = rNP.closeCursors() }()
 		var rawNP []int64
-		if err := rNP.scan(scansNP[0], envNP, nil, func(row access.Row, _ int) (bool, error) {
+		if err := rNP.scan(scansNP[0], envNP, nil, func(row codec.Row, _ int) (bool, error) {
 			rawNP = append(rawNP, row.Values[0].AsInt64()*10+row.Values[1].AsInt64())
 			return true, nil
 		}); err != nil {
@@ -1135,7 +1135,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		rNP, envNP := newRun(Transactional(tx), tx, acctNP, pNP, nil, &pageTestLeader{})
 		defer func() { _ = rNP.closeCursors() }()
 		var rawNP []int64
-		if err := rNP.scan(scansNP[0], envNP, nil, func(row access.Row, _ int) (bool, error) {
+		if err := rNP.scan(scansNP[0], envNP, nil, func(row codec.Row, _ int) (bool, error) {
 			rawNP = append(rawNP, row.Values[0].AsInt64()*10+row.Values[1].AsInt64())
 			return true, nil
 		}); err != nil {

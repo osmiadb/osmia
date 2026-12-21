@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -22,7 +25,7 @@ import (
 type BitmapEvalResult struct {
 	Rows         *bitmap.RoaringBitmap
 	ScannedBytes int64
-	tracked      *trackedBitmap
+	tracked      *trackedbm.Bitmap
 }
 
 // Release frees the statement working-memory charge held by r.
@@ -30,73 +33,24 @@ func (r *BitmapEvalResult) Release() {
 	if r == nil {
 		return
 	}
-	r.tracked.release()
+	r.tracked.Release()
 	r.Rows = nil
 }
 
-// trackedBitmap pairs a RoaringBitmap with its exact ByteSize charge in an
-// account.Statement.
-type trackedBitmap struct {
-	bm      *bitmap.RoaringBitmap
-	acct    *account.Statement
-	charged int64
-}
-
-func newTrackedBitmap(acct *account.Statement) *trackedBitmap {
-	return &trackedBitmap{bm: bitmap.NewRoaring(), acct: acct}
-}
-
-func (tb *trackedBitmap) sync() error {
-	if tb == nil || tb.acct == nil {
-		return nil
-	}
-	cur := tb.bm.ByteSize()
-	delta := cur - tb.charged
-	if delta > 0 {
-		if err := tb.acct.Hold(int(delta)); err != nil {
-			return err
-		}
-		tb.charged = cur
-	} else if delta < 0 {
-		tb.acct.ReleaseBytes(int(-delta))
-		tb.charged = cur
-	}
-	return nil
-}
-
-func (tb *trackedBitmap) cloneInto(acct *account.Statement) (*trackedBitmap, error) {
-	cp := &trackedBitmap{bm: tb.bm.Clone(), acct: acct}
-	if err := cp.sync(); err != nil {
-		return nil, err
-	}
-	return cp, nil
-}
-
-func (tb *trackedBitmap) release() {
-	if tb == nil {
-		return
-	}
-	if tb.acct != nil && tb.charged > 0 {
-		tb.acct.ReleaseBytes(int(tb.charged))
-		tb.charged = 0
-	}
-	tb.bm = nil
-}
-
 type bitmapEvalPair struct {
-	trueBM  *trackedBitmap
-	falseBM *trackedBitmap
+	trueBM  *trackedbm.Bitmap
+	falseBM *trackedbm.Bitmap
 }
 
 type bitmapEvaluator struct {
-	tx           ScanSource
+	tx           source.ScanSource
 	acct         *account.Statement
 	scope        *account.Statement
-	t            Table
+	t            codec.Table
 	kt           keyspace.Tenant
-	specs        map[ids.IndexID]bitmapIndexSpec
-	liveRows     *trackedBitmap
-	nullRows     map[ids.IndexID]*trackedBitmap
+	specs        map[ids.IndexID]codec.BitmapIndexSpec
+	liveRows     *trackedbm.Bitmap
+	nullRows     map[ids.IndexID]*trackedbm.Bitmap
 	scannedBytes int64
 }
 
@@ -106,24 +60,24 @@ type bitmapEvaluator struct {
 // Leaves reachable under NOT compute FalseBitmap using LiveRows (row_id_map)
 // and NullRows (0x00 || 0x01) and record complementary 0x00 spans in tx OCC
 // Reads.
-func EvalBitmap(tx ScanSource, acct *account.Statement, t Table, expr BitmapPredicate) (*BitmapEvalResult, error) {
+func EvalBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, expr BitmapPredicate) (*BitmapEvalResult, error) {
 	if expr == nil {
 		return nil, fmt.Errorf("evaluate bitmap expression on table %d: expression is nil", t.Def.ID)
 	}
 	if t.EveryTenant() {
 		return nil, fmt.Errorf("evaluate bitmap expression on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
-	kt, err := keyTenant(t.Def, t.Tenant)
+	kt, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	specList, err := bitmapIndexSpecs(t.Def)
+	specList, err := codec.BitmapIndexSpecs(t.Def)
 	if err != nil {
 		return nil, err
 	}
-	specs := make(map[ids.IndexID]bitmapIndexSpec, len(specList))
+	specs := make(map[ids.IndexID]codec.BitmapIndexSpec, len(specList))
 	for _, s := range specList {
-		specs[s.id] = s
+		specs[s.ID] = s
 	}
 
 	scope := acct.Scope()
@@ -136,7 +90,7 @@ func EvalBitmap(tx ScanSource, acct *account.Statement, t Table, expr BitmapPred
 		t:        t,
 		kt:       kt,
 		specs:    specs,
-		nullRows: map[ids.IndexID]*trackedBitmap{},
+		nullRows: map[ids.IndexID]*trackedbm.Bitmap{},
 	}
 
 	pair, err := ev.eval(expr, true, false)
@@ -144,64 +98,57 @@ func EvalBitmap(tx ScanSource, acct *account.Statement, t Table, expr BitmapPred
 		return nil, err
 	}
 	if pair.falseBM != nil {
-		pair.falseBM.release()
+		pair.falseBM.Release()
 	}
 	out := pair.trueBM
 	if out == nil {
-		out = newTrackedBitmap(acct)
+		out = trackedbm.New(acct)
 	} else {
-		// Transfer the returned bitmap's memory charge from scope to acct
-		// before scope.Release() runs.
-		n := out.charged
-		if n > 0 {
-			scope.ReleaseBytes(int(n))
-			if err := acct.Hold(int(n)); err != nil {
-				return nil, err
-			}
+		if err := out.TransferTo(acct); err != nil {
+			return nil, err
 		}
-		out.acct = acct
 	}
 	return &BitmapEvalResult{
-		Rows:         out.bm,
+		Rows:         out.BM,
 		ScannedBytes: ev.scannedBytes,
 		tracked:      out,
 	}, nil
 }
 
-func (ev *bitmapEvaluator) specOf(indexID ids.IndexID) (bitmapIndexSpec, error) {
+func (ev *bitmapEvaluator) specOf(indexID ids.IndexID) (codec.BitmapIndexSpec, error) {
 	s, ok := ev.specs[indexID]
 	if !ok {
-		return bitmapIndexSpec{}, fmt.Errorf("evaluate bitmap expression on table %d: unknown bitmap index ID %d", ev.t.Def.ID, indexID)
+		return codec.BitmapIndexSpec{}, fmt.Errorf("evaluate bitmap expression on table %d: unknown bitmap index ID %d", ev.t.Def.ID, indexID)
 	}
 	return s, nil
 }
 
-func (ev *bitmapEvaluator) valueKind(spec bitmapIndexSpec) (tablekey.ValueKind, error) {
-	typ := spec.colType
-	if spec.isArray {
+func (ev *bitmapEvaluator) valueKind(spec codec.BitmapIndexSpec) (tablekey.ValueKind, error) {
+	typ := spec.ColType
+	if spec.IsArray {
 		typ = typ.Elem()
 	}
-	kind, ok := keyKinds[typ.ValueType().Kind()]
+	kind, ok := codec.KeyKindOf(typ.ValueType().Kind())
 	if !ok {
-		return 0, fmt.Errorf("bitmap index %s of table %d has unsupported type %s", spec.what, ev.t.Def.ID, spec.colType)
+		return 0, fmt.Errorf("bitmap index %s of table %d has unsupported type %s", spec.What, ev.t.Def.ID, spec.ColType)
 	}
 	return kind, nil
 }
 
-func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, error) {
+func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedbm.Bitmap, error) {
 	span, err := tablekey.RowIdMapSpan(ev.t.Def.ID, ev.kt.Scope())
 	if err != nil {
 		return nil, err
 	}
 	if ev.liveRows != nil {
 		// Record the OCC span under src too (deduplicated per statement in tx).
-		if err := ev.tx.recordReadRange(src, span.Start, span.End); err != nil {
+		if err := ev.tx.RecordReadRange(src, span.Start, span.End); err != nil {
 			return nil, err
 		}
 		return ev.liveRows, nil
 	}
-	tb := newTrackedBitmap(ev.scope)
-	err = ev.tx.scan(src, span.Start, span.End, func(key, value []byte) error {
+	tb := trackedbm.New(ev.scope)
+	err = ev.tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
 		n := len(key) + len(value)
 		ev.scannedBytes += int64(n)
 		if err := ev.acct.Pass(n); err != nil {
@@ -211,43 +158,43 @@ func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, 
 		if err != nil {
 			return err
 		}
-		tb.bm.Add(uint64(rowID))
-		return tb.sync()
+		tb.BM.Add(uint64(rowID))
+		return tb.Sync()
 	})
 	if err != nil {
-		tb.release()
+		tb.Release()
 		return nil, err
 	}
 	ev.liveRows = tb
 	return tb, nil
 }
 
-func (ev *bitmapEvaluator) getNullRows(spec bitmapIndexSpec, src catalog.ReadSource) (*trackedBitmap, error) {
-	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, tablekey.BitmapNull())
+func (ev *bitmapEvaluator) getNullRows(spec codec.BitmapIndexSpec, src catalog.ReadSource) (*trackedbm.Bitmap, error) {
+	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.ID, ev.kt, tablekey.BitmapNull())
 	if err != nil {
 		return nil, err
 	}
-	if cached, ok := ev.nullRows[spec.id]; ok {
-		if err := ev.tx.recordReadRange(src, span.Start, span.End); err != nil {
+	if cached, ok := ev.nullRows[spec.ID]; ok {
+		if err := ev.tx.RecordReadRange(src, span.Start, span.End); err != nil {
 			return nil, err
 		}
 		return cached, nil
 	}
-	tb := newTrackedBitmap(ev.scope)
+	tb := trackedbm.New(ev.scope)
 	if err := ev.scanForwardSpanInto(spec, src, span, tb); err != nil {
-		tb.release()
+		tb.Release()
 		return nil, err
 	}
-	ev.nullRows[spec.id] = tb
+	ev.nullRows[spec.ID] = tb
 	return tb, nil
 }
 
-func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src catalog.ReadSource, span keyspace.Span, dst *trackedBitmap) error {
+func (ev *bitmapEvaluator) scanForwardSpanInto(spec codec.BitmapIndexSpec, src catalog.ReadSource, span keyspace.Span, dst *trackedbm.Bitmap) error {
 	valKind, err := ev.valueKind(spec)
 	if err != nil {
 		return err
 	}
-	return ev.tx.scan(src, span.Start, span.End, func(key, value []byte) error {
+	return ev.tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
 		n := len(key) + len(value)
 		ev.scannedBytes += int64(n)
 		if err := ev.acct.Pass(n); err != nil {
@@ -257,28 +204,28 @@ func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src catalog
 		if err != nil {
 			return err
 		}
-		if err := dst.bm.AddChunk(uint64(chunkID), value); err != nil {
+		if err := dst.BM.AddChunk(uint64(chunkID), value); err != nil {
 			return err
 		}
-		return dst.sync()
+		return dst.Sync()
 	})
 }
 
 // recordComplementaryNonNullSpans records the complementary 0x00 value spans
 // within [nonNull.Start, nonNull.End) not covered by covered (which must be
 // sorted and non-overlapping sub-spans of nonNull).
-func (ev *bitmapEvaluator) recordComplementaryNonNullSpans(spec bitmapIndexSpec, src catalog.ReadSource, covered []keyspace.Span) error {
-	nonNull, err := tablekey.BitmapForwardRangeSpan(ev.t.Def.ID, spec.id, ev.kt, nil, nil)
+func (ev *bitmapEvaluator) recordComplementaryNonNullSpans(spec codec.BitmapIndexSpec, src catalog.ReadSource, covered []keyspace.Span) error {
+	nonNull, err := tablekey.BitmapForwardRangeSpan(ev.t.Def.ID, spec.ID, ev.kt, nil, nil)
 	if err != nil {
 		return err
 	}
 	return WalkComplementarySpans(nonNull, covered, func(gap keyspace.Span) error {
-		return ev.tx.recordReadRange(src, gap.Start, gap.End)
+		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
 	})
 }
 
 // nonNullRows returns (LiveRows \ NullRows) as a fresh trackedBitmap in scope.
-func (ev *bitmapEvaluator) nonNullRows(spec bitmapIndexSpec, src catalog.ReadSource) (*trackedBitmap, error) {
+func (ev *bitmapEvaluator) nonNullRows(spec codec.BitmapIndexSpec, src catalog.ReadSource) (*trackedbm.Bitmap, error) {
 	live, err := ev.getLiveRows(src)
 	if err != nil {
 		return nil, err
@@ -287,13 +234,13 @@ func (ev *bitmapEvaluator) nonNullRows(spec bitmapIndexSpec, src catalog.ReadSou
 	if err != nil {
 		return nil, err
 	}
-	out, err := live.cloneInto(ev.scope)
+	out, err := live.CloneInto(ev.scope)
 	if err != nil {
 		return nil, err
 	}
-	out.bm.AndNot(nulls.bm)
-	if err := out.sync(); err != nil {
-		out.release()
+	out.BM.AndNot(nulls.BM)
+	if err := out.Sync(); err != nil {
+		out.Release()
 		return nil, err
 	}
 	return out, nil
@@ -301,7 +248,7 @@ func (ev *bitmapEvaluator) nonNullRows(spec bitmapIndexSpec, src catalog.ReadSou
 
 // deriveFalseFromTrue computes FalseBitmap = (LiveRows \ NullRows) \ trueBM
 // and records complementary 0x00 value spans in OCC Reads.
-func (ev *bitmapEvaluator) deriveFalseFromTrue(spec bitmapIndexSpec, src catalog.ReadSource, trueBM *trackedBitmap, covered []keyspace.Span) (*trackedBitmap, error) {
+func (ev *bitmapEvaluator) deriveFalseFromTrue(spec codec.BitmapIndexSpec, src catalog.ReadSource, trueBM *trackedbm.Bitmap, covered []keyspace.Span) (*trackedbm.Bitmap, error) {
 	if err := ev.recordComplementaryNonNullSpans(spec, src, covered); err != nil {
 		return nil, err
 	}
@@ -309,10 +256,10 @@ func (ev *bitmapEvaluator) deriveFalseFromTrue(spec bitmapIndexSpec, src catalog
 	if err != nil {
 		return nil, err
 	}
-	if trueBM != nil && !trueBM.bm.IsEmpty() {
-		falseBM.bm.AndNot(trueBM.bm)
-		if err := falseBM.sync(); err != nil {
-			falseBM.release()
+	if trueBM != nil && !trueBM.BM.IsEmpty() {
+		falseBM.BM.AndNot(trueBM.BM)
+		if err := falseBM.Sync(); err != nil {
+			falseBM.Release()
 			return nil, err
 		}
 	}
@@ -394,13 +341,13 @@ func (ev *bitmapEvaluator) eval(e BitmapPredicate, needTrue, needFalse bool) (bi
 				return err
 			}
 			if needTrue {
-				if pair.trueBM, err = live.cloneInto(ev.scope); err != nil {
+				if pair.trueBM, err = live.CloneInto(ev.scope); err != nil {
 					return err
 				}
 			}
 			if needFalse {
-				if pair.falseBM, err = live.cloneInto(ev.scope); err != nil {
-					pair.trueBM.release()
+				if pair.falseBM, err = live.CloneInto(ev.scope); err != nil {
+					pair.trueBM.Release()
 					pair.trueBM = nil
 					return err
 				}
@@ -445,32 +392,32 @@ func (ev *bitmapEvaluator) evalAnd(children []BitmapPredicate, needTrue, needFal
 	for _, ch := range children[1:] {
 		next, err := ev.eval(ch, needTrue, needFalse)
 		if err != nil {
-			acc.trueBM.release()
-			acc.falseBM.release()
+			acc.trueBM.Release()
+			acc.falseBM.Release()
 			return bitmapEvalPair{}, err
 		}
 		if needTrue {
-			acc.trueBM.bm.And(next.trueBM.bm)
-			next.trueBM.release()
-			if err := acc.trueBM.sync(); err != nil {
-				acc.trueBM.release()
-				acc.falseBM.release()
-				next.falseBM.release()
+			acc.trueBM.BM.And(next.trueBM.BM)
+			next.trueBM.Release()
+			if err := acc.trueBM.Sync(); err != nil {
+				acc.trueBM.Release()
+				acc.falseBM.Release()
+				next.falseBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		} else {
-			next.trueBM.release()
+			next.trueBM.Release()
 		}
 		if needFalse {
-			acc.falseBM.bm.Or(next.falseBM.bm)
-			next.falseBM.release()
-			if err := acc.falseBM.sync(); err != nil {
-				acc.trueBM.release()
-				acc.falseBM.release()
+			acc.falseBM.BM.Or(next.falseBM.BM)
+			next.falseBM.Release()
+			if err := acc.falseBM.Sync(); err != nil {
+				acc.trueBM.Release()
+				acc.falseBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		} else {
-			next.falseBM.release()
+			next.falseBM.Release()
 		}
 	}
 	return acc, nil
@@ -493,7 +440,7 @@ func (ev *bitmapEvaluator) evalAndTrue(children []BitmapPredicate) (bitmapEvalPa
 			narrow = append(narrow, ch)
 		}
 	}
-	var acc *trackedBitmap
+	var acc *trackedbm.Bitmap
 	fold := func(e BitmapPredicate) error {
 		next, err := ev.eval(e, true, false)
 		if err != nil {
@@ -503,24 +450,24 @@ func (ev *bitmapEvaluator) evalAndTrue(children []BitmapPredicate) (bitmapEvalPa
 			acc = next.trueBM
 			return nil
 		}
-		acc.bm.And(next.trueBM.bm)
-		next.trueBM.release()
-		return acc.sync()
+		acc.BM.And(next.trueBM.BM)
+		next.trueBM.Release()
+		return acc.Sync()
 	}
 	for _, ch := range narrow {
 		if err := fold(ch); err != nil {
-			acc.release()
+			acc.Release()
 			return bitmapEvalPair{}, err
 		}
-		if acc.bm.IsEmpty() {
+		if acc.BM.IsEmpty() {
 			return bitmapEvalPair{trueBM: acc}, nil
 		}
 	}
 	reverse := false
 	if acc != nil {
 		var err error
-		if reverse, err = ev.narrowReverse(acc.bm, wide); err != nil {
-			acc.release()
+		if reverse, err = ev.narrowReverse(acc.BM, wide); err != nil {
+			acc.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
@@ -532,10 +479,10 @@ func (ev *bitmapEvaluator) evalAndTrue(children []BitmapPredicate) (bitmapEvalPa
 			err = fold(ch)
 		}
 		if err != nil {
-			acc.release()
+			acc.Release()
 			return bitmapEvalPair{}, err
 		}
-		if acc.bm.IsEmpty() {
+		if acc.BM.IsEmpty() {
 			break
 		}
 	}
@@ -552,7 +499,7 @@ func (ev *bitmapEvaluator) wideRange(p BitmapPredicate) (RangePred, bool) {
 	ok := MatchBitmapPredicate(p, BitmapPredicateCases[bool]{
 		Range: func(r RangePred) bool {
 			spec, err := ev.specOf(r.IndexID)
-			if err != nil || spec.isArray {
+			if err != nil || spec.IsArray {
 				return false
 			}
 			out = r
@@ -594,11 +541,11 @@ func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []RangeP
 		if err != nil {
 			return false, err
 		}
-		value, found, err := ev.tx.lookup(key)
+		value, found, err := ev.tx.Lookup(key)
 		if err != nil || !found {
 			return false, err
 		}
-		used, err := DecodeRowIDCounter(value)
+		used, err := codec.DecodeRowIDCounter(value)
 		if err != nil || used == 0 || n > (used-1)/SparseOrderDenom {
 			return false, err
 		}
@@ -613,14 +560,14 @@ func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []RangeP
 		}
 		size += account.ReverseBitmapReadSize(prefix, enc.EncodedLen())
 	}
-	return size <= ev.tx.remainingReadRecord(), nil
+	return size <= ev.tx.RemainingReadRecord(), nil
 }
 
 // narrowByReverse keeps the rows of acc that the range e matches, from
 // the values of the index of e that their 0x01 entries hold. It records the
 // read of those entries as a reverse bitmap read of the rows, and counts
 // the bytes of each entry that it reads, which each replica has alike.
-func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e RangePred) (err error) {
+func (ev *bitmapEvaluator) narrowByReverse(acc *trackedbm.Bitmap, e RangePred) (err error) {
 	spec, err := ev.specOf(e.IndexID)
 	if err != nil {
 		return err
@@ -632,22 +579,22 @@ func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e RangePred) (err
 		}
 	}
 	if empty {
-		acc.bm = bitmap.NewRoaring()
-		return acc.sync()
+		acc.BM = bitmap.NewRoaring()
+		return acc.Sync()
 	}
-	prefix, err := tablekey.IndexEntryPrefix(ev.t.Def.ID, spec.id, ev.kt)
+	prefix, err := tablekey.IndexEntryPrefix(ev.t.Def.ID, spec.ID, ev.kt)
 	if err != nil {
 		return err
 	}
 	prefix = append(prefix, 0x00) // the mark of a forward entry
 	keep := func(enc []byte) bool {
-		if bytes.Equal(enc, bitmapNullEncoded) {
+		if bytes.Equal(enc, codec.BitmapNullEncoded()) {
 			return false
 		}
 		key := append(slices.Clip(prefix), enc...)
 		return bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0
 	}
-	if err := ev.tx.recordReadReverseBitmap(e.Source, ev.t.Def.ID, spec.id, ev.kt, acc.bm); err != nil {
+	if err := ev.tx.RecordReadReverseBitmap(e.Source, ev.t.Def.ID, spec.ID, ev.kt, acc.BM); err != nil {
 		return err
 	}
 	rc, err := openReverseCursor(ev.tx, ev.t.Def.ID, spec, ev.kt)
@@ -657,7 +604,7 @@ func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e RangePred) (err
 	defer func() { err = errors.Join(err, rc.close()) }()
 	kept := bitmap.NewRoaring()
 	var loopErr error
-	acc.bm.ForEach(func(rid uint64) bool {
+	acc.BM.ForEach(func(rid uint64) bool {
 		var (
 			enc []byte
 			n   int
@@ -677,8 +624,8 @@ func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e RangePred) (err
 	if loopErr != nil {
 		return loopErr
 	}
-	acc.bm = kept
-	return acc.sync()
+	acc.BM = kept
+	return acc.Sync()
 }
 
 func (ev *bitmapEvaluator) evalOr(children []BitmapPredicate, needTrue, needFalse bool) (bitmapEvalPair, error) {
@@ -692,32 +639,32 @@ func (ev *bitmapEvaluator) evalOr(children []BitmapPredicate, needTrue, needFals
 	for _, ch := range children[1:] {
 		next, err := ev.eval(ch, needTrue, needFalse)
 		if err != nil {
-			acc.trueBM.release()
-			acc.falseBM.release()
+			acc.trueBM.Release()
+			acc.falseBM.Release()
 			return bitmapEvalPair{}, err
 		}
 		if needTrue {
-			acc.trueBM.bm.Or(next.trueBM.bm)
-			next.trueBM.release()
-			if err := acc.trueBM.sync(); err != nil {
-				acc.trueBM.release()
-				acc.falseBM.release()
-				next.falseBM.release()
+			acc.trueBM.BM.Or(next.trueBM.BM)
+			next.trueBM.Release()
+			if err := acc.trueBM.Sync(); err != nil {
+				acc.trueBM.Release()
+				acc.falseBM.Release()
+				next.falseBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		} else {
-			next.trueBM.release()
+			next.trueBM.Release()
 		}
 		if needFalse {
-			acc.falseBM.bm.And(next.falseBM.bm)
-			next.falseBM.release()
-			if err := acc.falseBM.sync(); err != nil {
-				acc.trueBM.release()
-				acc.falseBM.release()
+			acc.falseBM.BM.And(next.falseBM.BM)
+			next.falseBM.Release()
+			if err := acc.falseBM.Sync(); err != nil {
+				acc.trueBM.Release()
+				acc.falseBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		} else {
-			next.falseBM.release()
+			next.falseBM.Release()
 		}
 	}
 	return acc, nil
@@ -726,10 +673,10 @@ func (ev *bitmapEvaluator) evalOr(children []BitmapPredicate, needTrue, needFals
 func (ev *bitmapEvaluator) emptyPair(needTrue, needFalse bool) bitmapEvalPair {
 	var p bitmapEvalPair
 	if needTrue {
-		p.trueBM = newTrackedBitmap(ev.scope)
+		p.trueBM = trackedbm.New(ev.scope)
 	}
 	if needFalse {
-		p.falseBM = newTrackedBitmap(ev.scope)
+		p.falseBM = trackedbm.New(ev.scope)
 	}
 	return p
 }
@@ -739,56 +686,56 @@ func (ev *bitmapEvaluator) evalEq(e EqPred, needTrue, needFalse bool) (bitmapEva
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	if spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("EqPred cannot target Array index %s", spec.what)
+	if spec.IsArray {
+		return bitmapEvalPair{}, fmt.Errorf("EqPred cannot target Array index %s", spec.What)
 	}
 	if e.Value.IsNull() {
 		// col = NULL is UNKNOWN for every row.
 		return ev.emptyPair(needTrue, needFalse), nil
 	}
-	if !keyHolds(spec.colType, e.Value) {
+	if !keyHolds(spec.ColType, e.Value) {
 		var p bitmapEvalPair
 		if needTrue {
-			p.trueBM = newTrackedBitmap(ev.scope)
+			p.trueBM = trackedbm.New(ev.scope)
 		}
 		if needFalse {
 			p.falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, nil, nil)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
 		return p, nil
 	}
-	kv, err := keyValue(spec.colType, e.Value)
+	kv, err := codec.KeyValue(spec.ColType, e.Value)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, tablekey.BitmapOf(kv))
+	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.ID, ev.kt, tablekey.BitmapOf(kv))
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	trueBM := newTrackedBitmap(ev.scope)
+	trueBM := trackedbm.New(ev.scope)
 	if err := ev.scanForwardSpanInto(spec, e.Source, span, trueBM); err != nil {
-		trueBM.release()
+		trueBM.Release()
 		return bitmapEvalPair{}, err
 	}
-	var falseBM *trackedBitmap
+	var falseBM *trackedbm.Bitmap
 	if needFalse {
 		falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, trueBM, []keyspace.Span{span})
 		if err != nil {
-			trueBM.release()
+			trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
 	if !needTrue {
-		trueBM.release()
+		trueBM.Release()
 		trueBM = nil
 	}
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
 }
 
-func (ev *bitmapEvaluator) sortedDistinctValueSpans(spec bitmapIndexSpec, valType types.Type, values []types.Value) (spans []keyspace.Span, hasNull bool, hasOutOfRange bool, err error) {
+func (ev *bitmapEvaluator) sortedDistinctValueSpans(spec codec.BitmapIndexSpec, valType types.Type, values []types.Value) (spans []keyspace.Span, hasNull bool, hasOutOfRange bool, err error) {
 	for _, v := range values {
 		if v.IsNull() {
 			hasNull = true
@@ -798,11 +745,11 @@ func (ev *bitmapEvaluator) sortedDistinctValueSpans(spec bitmapIndexSpec, valTyp
 			hasOutOfRange = true
 			continue
 		}
-		kv, err := keyValue(valType, v)
+		kv, err := codec.KeyValue(valType, v)
 		if err != nil {
 			return nil, false, false, err
 		}
-		sp, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, tablekey.BitmapOf(kv))
+		sp, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.ID, ev.kt, tablekey.BitmapOf(kv))
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -818,30 +765,30 @@ func (ev *bitmapEvaluator) evalIn(e InPred, needTrue, needFalse bool) (bitmapEva
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	if spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("InPred cannot target Array index %s", spec.what)
+	if spec.IsArray {
+		return bitmapEvalPair{}, fmt.Errorf("InPred cannot target Array index %s", spec.What)
 	}
 	if len(e.Values) == 0 {
 		// SQL x IN () is FALSE for every live row (including NULL).
 		var p bitmapEvalPair
 		if needTrue {
-			p.trueBM = newTrackedBitmap(ev.scope)
+			p.trueBM = trackedbm.New(ev.scope)
 		}
 		if needFalse {
 			live, err := ev.getLiveRows(e.Source)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
-			p.falseBM, err = live.cloneInto(ev.scope)
+			p.falseBM, err = live.CloneInto(ev.scope)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
 		return p, nil
 	}
-	spans, hasNull, _, err := ev.sortedDistinctValueSpans(spec, spec.colType, e.Values)
+	spans, hasNull, _, err := ev.sortedDistinctValueSpans(spec, spec.ColType, e.Values)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
@@ -850,27 +797,27 @@ func (ev *bitmapEvaluator) evalIn(e InPred, needTrue, needFalse bool) (bitmapEva
 	if hasNull && !needTrue {
 		return ev.emptyPair(false, needFalse), nil
 	}
-	trueBM := newTrackedBitmap(ev.scope)
+	trueBM := trackedbm.New(ev.scope)
 	for _, sp := range spans {
 		if err := ev.scanForwardSpanInto(spec, e.Source, sp, trueBM); err != nil {
-			trueBM.release()
+			trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
-	var falseBM *trackedBitmap
+	var falseBM *trackedbm.Bitmap
 	if needFalse {
 		if hasNull {
-			falseBM = newTrackedBitmap(ev.scope)
+			falseBM = trackedbm.New(ev.scope)
 		} else {
 			falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, trueBM, spans)
 			if err != nil {
-				trueBM.release()
+				trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
 	}
 	if !needTrue {
-		trueBM.release()
+		trueBM.Release()
 		trueBM = nil
 	}
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
@@ -881,20 +828,20 @@ func (ev *bitmapEvaluator) evalInEmptyArray(e InEmptyArrayPred, needTrue, needFa
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	if spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("InEmptyArrayPred cannot target Array index %s", spec.what)
+	if spec.IsArray {
+		return bitmapEvalPair{}, fmt.Errorf("InEmptyArrayPred cannot target Array index %s", spec.What)
 	}
 	var p bitmapEvalPair
 	if needTrue {
-		p.trueBM = newTrackedBitmap(ev.scope)
+		p.trueBM = trackedbm.New(ev.scope)
 	}
 	if needFalse {
 		if err := ev.recordComplementaryNonNullSpans(spec, e.Source, nil); err != nil {
-			p.trueBM.release()
+			p.trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 		if p.falseBM, err = ev.nonNullRows(spec, e.Source); err != nil {
-			p.trueBM.release()
+			p.trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
@@ -906,8 +853,8 @@ func (ev *bitmapEvaluator) evalRange(e RangePred, needTrue, needFalse bool) (bit
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	if spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("RangePred cannot target Array index %s", spec.what)
+	if spec.IsArray {
+		return bitmapEvalPair{}, fmt.Errorf("RangePred cannot target Array index %s", spec.What)
 	}
 	// Any NULL bound makes SQL comparison UNKNOWN for every row.
 	if rangeHasNull(e) {
@@ -920,32 +867,32 @@ func (ev *bitmapEvaluator) evalRange(e RangePred, needTrue, needFalse bool) (bit
 	if emptyRange {
 		var p bitmapEvalPair
 		if needTrue {
-			p.trueBM = newTrackedBitmap(ev.scope)
+			p.trueBM = trackedbm.New(ev.scope)
 		}
 		if needFalse {
 			p.falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, nil, nil)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
 		return p, nil
 	}
-	trueBM := newTrackedBitmap(ev.scope)
+	trueBM := trackedbm.New(ev.scope)
 	if err := ev.scanForwardSpanInto(spec, e.Source, span, trueBM); err != nil {
-		trueBM.release()
+		trueBM.Release()
 		return bitmapEvalPair{}, err
 	}
-	var falseBM *trackedBitmap
+	var falseBM *trackedbm.Bitmap
 	if needFalse {
 		falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, trueBM, []keyspace.Span{span})
 		if err != nil {
-			trueBM.release()
+			trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
 	if !needTrue {
-		trueBM.release()
+		trueBM.Release()
 		trueBM = nil
 	}
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
@@ -970,16 +917,16 @@ func rangeHasNull(e RangePred) bool {
 // rangeSpan returns the span of the 0x00 entries of the index spec that the
 // RangePred e, whose bounds are not NULL, matches, and whether it matches
 // no value.
-func (ev *bitmapEvaluator) rangeSpan(spec bitmapIndexSpec, e RangePred) (span keyspace.Span, empty bool, err error) {
-	lo, okLo := keyBounds(spec.colType, e.Lower, false)
-	hi, okHi := keyBounds(spec.colType, e.Upper, true)
+func (ev *bitmapEvaluator) rangeSpan(spec codec.BitmapIndexSpec, e RangePred) (span keyspace.Span, empty bool, err error) {
+	lo, okLo := keyBounds(spec.ColType, e.Lower, false)
+	hi, okHi := keyBounds(spec.ColType, e.Upper, true)
 	if !okLo || !okHi {
 		return keyspace.Span{}, true, nil
 	}
 	toEntryBounds := func(bs []scanplan.Bound[types.Value]) ([]tablekey.EntryBound, error) {
 		out := make([]tablekey.EntryBound, len(bs))
 		for i, b := range bs {
-			kv, err := keyValue(spec.colType, b.Value)
+			kv, err := codec.KeyValue(spec.ColType, b.Value)
 			if err != nil {
 				return nil, err
 			}
@@ -995,7 +942,7 @@ func (ev *bitmapEvaluator) rangeSpan(spec bitmapIndexSpec, e RangePred) (span ke
 	if err != nil {
 		return keyspace.Span{}, false, err
 	}
-	span, err = tablekey.BitmapForwardRangeSpan(ev.t.Def.ID, spec.id, ev.kt, loEB, hiEB)
+	span, err = tablekey.BitmapForwardRangeSpan(ev.t.Def.ID, spec.ID, ev.kt, loEB, hiEB)
 	if err != nil {
 		return keyspace.Span{}, false, err
 	}
@@ -1013,19 +960,19 @@ func (ev *bitmapEvaluator) evalIsNull(e IsNullPred, needTrue, needFalse bool) (b
 		if err != nil {
 			return bitmapEvalPair{}, err
 		}
-		p.trueBM, err = nulls.cloneInto(ev.scope)
+		p.trueBM, err = nulls.CloneInto(ev.scope)
 		if err != nil {
 			return bitmapEvalPair{}, err
 		}
 	}
 	if needFalse {
 		if err := ev.recordComplementaryNonNullSpans(spec, e.Source, nil); err != nil {
-			p.trueBM.release()
+			p.trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 		p.falseBM, err = ev.nonNullRows(spec, e.Source)
 		if err != nil {
-			p.trueBM.release()
+			p.trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
@@ -1052,22 +999,22 @@ func (ev *bitmapEvaluator) evalIsTrue(e IsTruePred, needTrue, needFalse bool) (b
 	if needFalse {
 		live, err := ev.getLiveRows(e.Source)
 		if err != nil {
-			p.trueBM.release()
+			p.trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
-		if p.falseBM, err = live.cloneInto(ev.scope); err != nil {
-			p.trueBM.release()
+		if p.falseBM, err = live.CloneInto(ev.scope); err != nil {
+			p.trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
-		p.falseBM.bm.AndNot(p.trueBM.bm)
-		if err := p.falseBM.sync(); err != nil {
-			p.trueBM.release()
-			p.falseBM.release()
+		p.falseBM.BM.AndNot(p.trueBM.BM)
+		if err := p.falseBM.Sync(); err != nil {
+			p.trueBM.Release()
+			p.falseBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
 	if !needTrue {
-		p.trueBM.release()
+		p.trueBM.Release()
 		p.trueBM = nil
 	}
 	return p, nil
@@ -1078,50 +1025,50 @@ func (ev *bitmapEvaluator) evalHas(e HasPred, needTrue, needFalse bool) (bitmapE
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	if !spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("HasPred requires an Array index, got %s", spec.what)
+	if !spec.IsArray {
+		return bitmapEvalPair{}, fmt.Errorf("HasPred requires an Array index, got %s", spec.What)
 	}
 	if e.Value.IsNull() {
 		return ev.emptyPair(needTrue, needFalse), nil
 	}
-	elemType := spec.colType.Elem()
+	elemType := spec.ColType.Elem()
 	if !keyHolds(elemType, e.Value) {
 		var p bitmapEvalPair
 		if needTrue {
-			p.trueBM = newTrackedBitmap(ev.scope)
+			p.trueBM = trackedbm.New(ev.scope)
 		}
 		if needFalse {
 			p.falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, nil, nil)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
 		return p, nil
 	}
-	kv, err := keyValue(elemType, e.Value)
+	kv, err := codec.KeyValue(elemType, e.Value)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.id, ev.kt, tablekey.BitmapOf(kv))
+	span, err := tablekey.BitmapForwardValueSpan(ev.t.Def.ID, spec.ID, ev.kt, tablekey.BitmapOf(kv))
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	trueBM := newTrackedBitmap(ev.scope)
+	trueBM := trackedbm.New(ev.scope)
 	if err := ev.scanForwardSpanInto(spec, e.Source, span, trueBM); err != nil {
-		trueBM.release()
+		trueBM.Release()
 		return bitmapEvalPair{}, err
 	}
-	var falseBM *trackedBitmap
+	var falseBM *trackedbm.Bitmap
 	if needFalse {
 		falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, trueBM, []keyspace.Span{span})
 		if err != nil {
-			trueBM.release()
+			trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
 	if !needTrue {
-		trueBM.release()
+		trueBM.Release()
 		trueBM = nil
 	}
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
@@ -1132,8 +1079,8 @@ func (ev *bitmapEvaluator) evalHasAny(e HasAnyPred, needTrue, needFalse bool) (b
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	if !spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("HasAnyPred requires an Array index, got %s", spec.what)
+	if !spec.IsArray {
+		return bitmapEvalPair{}, fmt.Errorf("HasAnyPred requires an Array index, got %s", spec.What)
 	}
 	values, ok := e.Values.Get()
 	if !ok {
@@ -1143,38 +1090,38 @@ func (ev *bitmapEvaluator) evalHasAny(e HasAnyPred, needTrue, needFalse bool) (b
 		// has_any(col, ARRAY[]) is FALSE for every non-NULL array, UNKNOWN for NULL.
 		var p bitmapEvalPair
 		if needTrue {
-			p.trueBM = newTrackedBitmap(ev.scope)
+			p.trueBM = trackedbm.New(ev.scope)
 		}
 		if needFalse {
 			p.falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, nil, nil)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
 		return p, nil
 	}
-	spans, _, _, err := ev.sortedDistinctValueSpans(spec, spec.colType.Elem(), values)
+	spans, _, _, err := ev.sortedDistinctValueSpans(spec, spec.ColType.Elem(), values)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	trueBM := newTrackedBitmap(ev.scope)
+	trueBM := trackedbm.New(ev.scope)
 	for _, sp := range spans {
 		if err := ev.scanForwardSpanInto(spec, e.Source, sp, trueBM); err != nil {
-			trueBM.release()
+			trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
-	var falseBM *trackedBitmap
+	var falseBM *trackedbm.Bitmap
 	if needFalse {
 		falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, trueBM, spans)
 		if err != nil {
-			trueBM.release()
+			trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
 	if !needTrue {
-		trueBM.release()
+		trueBM.Release()
 		trueBM = nil
 	}
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
@@ -1185,8 +1132,8 @@ func (ev *bitmapEvaluator) evalHasAll(e HasAllPred, needTrue, needFalse bool) (b
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	if !spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("HasAllPred requires an Array index, got %s", spec.what)
+	if !spec.IsArray {
+		return bitmapEvalPair{}, fmt.Errorf("HasAllPred requires an Array index, got %s", spec.What)
 	}
 	values, ok := e.Values.Get()
 	if !ok {
@@ -1197,13 +1144,13 @@ func (ev *bitmapEvaluator) evalHasAll(e HasAllPred, needTrue, needFalse bool) (b
 		// when col is NOT NULL) and UNKNOWN for NULL, never FALSE.
 		var p bitmapEvalPair
 		if needTrue {
-			if spec.colType.Nullable() {
+			if spec.ColType.Nullable() {
 				p.trueBM, err = ev.nonNullRows(spec, e.Source)
 			} else {
-				var live *trackedBitmap
+				var live *trackedbm.Bitmap
 				live, err = ev.getLiveRows(e.Source)
 				if err == nil {
-					p.trueBM, err = live.cloneInto(ev.scope)
+					p.trueBM, err = live.CloneInto(ev.scope)
 				}
 			}
 			if err != nil {
@@ -1211,11 +1158,11 @@ func (ev *bitmapEvaluator) evalHasAll(e HasAllPred, needTrue, needFalse bool) (b
 			}
 		}
 		if needFalse {
-			p.falseBM = newTrackedBitmap(ev.scope)
+			p.falseBM = trackedbm.New(ev.scope)
 		}
 		return p, nil
 	}
-	spans, _, hasOutOfRange, err := ev.sortedDistinctValueSpans(spec, spec.colType.Elem(), values)
+	spans, _, hasOutOfRange, err := ev.sortedDistinctValueSpans(spec, spec.ColType.Elem(), values)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
@@ -1223,49 +1170,49 @@ func (ev *bitmapEvaluator) evalHasAll(e HasAllPred, needTrue, needFalse bool) (b
 		// At least one required element cannot exist in any row of the column.
 		var p bitmapEvalPair
 		if needTrue {
-			p.trueBM = newTrackedBitmap(ev.scope)
+			p.trueBM = trackedbm.New(ev.scope)
 		}
 		if needFalse {
 			p.falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, nil, nil)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
 		return p, nil
 	}
-	var trueBM *trackedBitmap
+	var trueBM *trackedbm.Bitmap
 	for i, sp := range spans {
-		cur := newTrackedBitmap(ev.scope)
+		cur := trackedbm.New(ev.scope)
 		if err := ev.scanForwardSpanInto(spec, e.Source, sp, cur); err != nil {
-			cur.release()
-			trueBM.release()
+			cur.Release()
+			trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 		if i == 0 {
 			trueBM = cur
 		} else {
-			trueBM.bm.And(cur.bm)
-			cur.release()
-			if err := trueBM.sync(); err != nil {
-				trueBM.release()
+			trueBM.BM.And(cur.BM)
+			cur.Release()
+			if err := trueBM.Sync(); err != nil {
+				trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
 	}
 	if trueBM == nil {
-		trueBM = newTrackedBitmap(ev.scope)
+		trueBM = trackedbm.New(ev.scope)
 	}
-	var falseBM *trackedBitmap
+	var falseBM *trackedbm.Bitmap
 	if needFalse {
 		falseBM, err = ev.deriveFalseFromTrue(spec, e.Source, trueBM, spans)
 		if err != nil {
-			trueBM.release()
+			trueBM.Release()
 			return bitmapEvalPair{}, err
 		}
 	}
 	if !needTrue {
-		trueBM.release()
+		trueBM.Release()
 		trueBM = nil
 	}
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
@@ -1277,26 +1224,26 @@ func (ev *bitmapEvaluator) evalPK(e PKPred, needTrue, needFalse bool) (bitmapEva
 	emptyAllFalse := func() (bitmapEvalPair, error) {
 		var p bitmapEvalPair
 		if needTrue {
-			p.trueBM = newTrackedBitmap(ev.scope)
+			p.trueBM = trackedbm.New(ev.scope)
 		}
 		if needFalse {
 			fullSpan, err := tablekey.TableRowSpan(ev.t.Def.ID, ev.kt.Scope())
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
-			if err := ev.tx.recordReadRange(e.Source, fullSpan.Start, fullSpan.End); err != nil {
-				p.trueBM.release()
+			if err := ev.tx.RecordReadRange(e.Source, fullSpan.Start, fullSpan.End); err != nil {
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 			live, err := ev.getLiveRows(e.Source)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
-			p.falseBM, err = live.cloneInto(ev.scope)
+			p.falseBM, err = live.CloneInto(ev.scope)
 			if err != nil {
-				p.trueBM.release()
+				p.trueBM.Release()
 				return bitmapEvalPair{}, err
 			}
 		}
@@ -1319,64 +1266,64 @@ func (ev *bitmapEvaluator) evalPK(e PKPred, needTrue, needFalse bool) (bitmapEva
 			return err
 		},
 		Range: func(m KeyMatchRange) error {
-			trueBM := newTrackedBitmap(ev.scope)
+			trueBM := trackedbm.New(ev.scope)
 			var covered []keyspace.Span
 			err := m.Range.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
 				if needFalse && !m.NonMatchUnknown {
 					covered = append(covered, span)
 				}
-				return ev.tx.scan(e.Source, span.Start, span.End, func(key, value []byte) error {
+				return ev.tx.Scan(e.Source, span.Start, span.End, func(key, value []byte) error {
 					n := len(key) + len(value)
 					ev.scannedBytes += int64(n)
 					if err := ev.acct.Pass(n); err != nil {
 						return err
 					}
-					rowID, _, err := decodeRowIDPrefix(ev.t.Def.ID, value)
+					rowID, _, err := codec.DecodeRowIDPrefix(ev.t.Def.ID, value)
 					if err != nil {
 						return err
 					}
 					if rowID == 0 {
 						return fmt.Errorf("PKPred on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
 					}
-					trueBM.bm.Add(uint64(rowID))
-					return trueBM.sync()
+					trueBM.BM.Add(uint64(rowID))
+					return trueBM.Sync()
 				})
 			})
 			if err != nil {
-				trueBM.release()
+				trueBM.Release()
 				return err
 			}
-			var falseBM *trackedBitmap
+			var falseBM *trackedbm.Bitmap
 			if needFalse {
 				if m.NonMatchUnknown {
-					falseBM = newTrackedBitmap(ev.scope)
+					falseBM = trackedbm.New(ev.scope)
 				} else {
 					if err := ev.recordComplementaryTableRowSpans(e.Source, covered); err != nil {
-						trueBM.release()
+						trueBM.Release()
 						return err
 					}
 					live, err := ev.getLiveRows(e.Source)
 					if err != nil {
-						trueBM.release()
+						trueBM.Release()
 						return err
 					}
-					falseBM, err = live.cloneInto(ev.scope)
+					falseBM, err = live.CloneInto(ev.scope)
 					if err != nil {
-						trueBM.release()
+						trueBM.Release()
 						return err
 					}
-					if !trueBM.bm.IsEmpty() {
-						falseBM.bm.AndNot(trueBM.bm)
-						if err := falseBM.sync(); err != nil {
-							trueBM.release()
-							falseBM.release()
+					if !trueBM.BM.IsEmpty() {
+						falseBM.BM.AndNot(trueBM.BM)
+						if err := falseBM.Sync(); err != nil {
+							trueBM.Release()
+							falseBM.Release()
 							return err
 						}
 					}
 				}
 			}
 			if !needTrue {
-				trueBM.release()
+				trueBM.Release()
 				trueBM = nil
 			}
 			p = bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}
@@ -1392,30 +1339,30 @@ func (ev *bitmapEvaluator) recordComplementaryTableRowSpans(src catalog.ReadSour
 		return err
 	}
 	return WalkComplementarySpans(full, covered, func(gap keyspace.Span) error {
-		return ev.tx.recordReadRange(src, gap.Start, gap.End)
+		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
 	})
 }
 
 // evalBitmapPairOnTable evaluates expr on target table t returning (trueBM, falseBM)
 // tracked in scope and updating *scannedBytes.
-func evalBitmapPairOnTable(tx ScanSource, acct, scope *account.Statement, t Table, expr BitmapPredicate, needTrue, needFalse bool, scannedBytes *int64) (bitmapEvalPair, error) {
+func evalBitmapPairOnTable(tx source.ScanSource, acct, scope *account.Statement, t codec.Table, expr BitmapPredicate, needTrue, needFalse bool, scannedBytes *int64) (bitmapEvalPair, error) {
 	if expr == nil {
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression on table %d: expression is nil", t.Def.ID)
 	}
 	if t.EveryTenant() {
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
-	kt, err := keyTenant(t.Def, t.Tenant)
+	kt, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	specList, err := bitmapIndexSpecs(t.Def)
+	specList, err := codec.BitmapIndexSpecs(t.Def)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	specs := make(map[ids.IndexID]bitmapIndexSpec, len(specList))
+	specs := make(map[ids.IndexID]codec.BitmapIndexSpec, len(specList))
 	for _, s := range specList {
-		specs[s.id] = s
+		specs[s.ID] = s
 	}
 	sub := &bitmapEvaluator{
 		tx:       tx,
@@ -1424,7 +1371,7 @@ func evalBitmapPairOnTable(tx ScanSource, acct, scope *account.Statement, t Tabl
 		t:        t,
 		kt:       kt,
 		specs:    specs,
-		nullRows: map[ids.IndexID]*trackedBitmap{},
+		nullRows: map[ids.IndexID]*trackedbm.Bitmap{},
 	}
 	pair, err := sub.eval(expr, needTrue, needFalse)
 	if scannedBytes != nil {

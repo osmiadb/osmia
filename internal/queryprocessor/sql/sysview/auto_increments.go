@@ -4,7 +4,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -52,7 +52,7 @@ func readAutoIncrements(c *Context, yield func(row systemviews.AutoIncrementsRow
 				return err
 			}
 			err = c.names()(span.Start, span.End, func(key, value []byte) error {
-				n, err := access.DecodeCounter(value)
+				n, err := codec.DecodeCounter(value)
 				if err != nil || n == 0 {
 					return err
 				}

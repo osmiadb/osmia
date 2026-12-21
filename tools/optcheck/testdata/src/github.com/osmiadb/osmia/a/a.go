@@ -86,24 +86,24 @@ type intersectAnyPtr interface {
 	~*int
 }
 
-func ptrParam[P ~*int](p P) (_ opt.Val[P])                 { return } // want "uses a pointer type"
-func namedPtrParam[P ptrConstraint](p P) (_ opt.Val[P])    { return } // want "uses a pointer type"
-func mixedParam[P mixedNilable](p P) (_ opt.Val[P])        { return } // want "uses a nilable type"
-func intersectParam[P intersectAnyPtr](p P) (_ opt.Val[P]) { return } // want "uses a pointer type"
+func ptrParam[P ~*int](p P) (_ opt.Val[P])                 { return }          // want "uses a pointer type"
+func namedPtrParam[P ptrConstraint](p P) (_ opt.Val[P])    { return }          // want "uses a pointer type"
+func mixedParam[P mixedNilable](p P) (_ opt.Val[P])        { return }          // want "uses a nilable type"
+func intersectParam[P intersectAnyPtr](p P) (_ opt.Val[P]) { return }          // want "uses a pointer type"
 func ptrSome[P ~*int](p P)                                 { _ = opt.Some(p) } // want "uses a pointer type"
 func maybePtrParam[P okOrPtr](p P) (_ opt.Val[P])          { return }
 func anyOrPtrParam[P anyOrPtr](p P) (_ opt.Val[P])         { return }
 func ifaceParam[P myIface](p P) (_ opt.Val[P])             { return }
 func sliceParam[P ~[]byte](p P) (_ opt.Val[P])             { return }
 
-func wrap[T any](v T) opt.Val[T]                    { return opt.Some(v) }
-func wrapSlice[T any](v T) []opt.Val[T]             { return []opt.Val[T]{opt.Some(v)} }
-func wrapPtr[T any](v T) *opt.Val[T]                { return new(opt.Some(v)) }
-func wrapMap[T any](v T) map[string]opt.Val[T]      { return map[string]opt.Val[T]{"k": opt.Some(v)} }
-func wrapChan[T any](v T) chan opt.Val[T]           { return nil }
-func wrapFunc[T any](v T) func() opt.Val[T]         { return func() opt.Val[T] { return opt.Some(v) } }
-func wrapStruct[T any](v T) struct{ V opt.Val[T] }  { return struct{ V opt.Val[T] }{V: opt.Some(v)} }
-func makeBadSlice() []opt.Val[*int]                 { return nil } // want "uses a pointer type"
+func wrap[T any](v T) opt.Val[T]                   { return opt.Some(v) }
+func wrapSlice[T any](v T) []opt.Val[T]            { return []opt.Val[T]{opt.Some(v)} }
+func wrapPtr[T any](v T) *opt.Val[T]               { return new(opt.Some(v)) }
+func wrapMap[T any](v T) map[string]opt.Val[T]     { return map[string]opt.Val[T]{"k": opt.Some(v)} }
+func wrapChan[T any](v T) chan opt.Val[T]          { return nil }
+func wrapFunc[T any](v T) func() opt.Val[T]        { return func() opt.Val[T] { return opt.Some(v) } }
+func wrapStruct[T any](v T) struct{ V opt.Val[T] } { return struct{ V opt.Val[T] }{V: opt.Some(v)} }
+func makeBadSlice() []opt.Val[*int]                { return nil } // want "uses a pointer type"
 
 func calls(p *int, f myFunc, b []byte) {
 	_ = opt.Some(p)        // want "uses a pointer type"

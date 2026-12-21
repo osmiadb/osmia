@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -15,7 +15,7 @@ import (
 func shardTable(t *testing.T, cols []catalog.Column, rows [][]types.Value, n int, shard func(i int) int) (*pageTestTxn, []*pageTestTxn) {
 	t.Helper()
 	tbl, all := memTable(t, cols, rows)
-	at := access.Table{TableRef: catalog.TableRef{Def: tbl}}
+	at := codec.Table{TableRef: catalog.TableRef{Def: tbl}}
 	parts := make([]*pageTestTxn, n)
 	for i := range parts {
 		parts[i] = newPageTestTxn(oneTable{t: tbl})

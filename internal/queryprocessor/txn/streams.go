@@ -511,7 +511,7 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 		if idKey, err = streamkey.StreamSchedByIDKey(id, tn, e.EventID); err != nil {
 			return Emitted{}, err
 		}
-		taken, err := t.nameTaken(id, tn, nameKey, eventNameOf(kind, name, nameIdent))
+		_, _, taken, err := t.namedEvent(id, tn, nameKey, eventNameOf(kind, name, nameIdent))
 		switch {
 		case err != nil:
 			return Emitted{}, err
@@ -582,20 +582,10 @@ func (t *Tx) mayBeScheduled(sch commitrequest.Schedule) bool {
 	return false
 }
 
-// nameTaken reports whether a scheduled event of the tenant tn of the Stream
-// id has the name whose key is key, as t sees it: an event of an EMIT of t
-// with the name, or else the event of the snapshot with the name, unless a
-// CANCEL of t names the event. It reads the key on the snapshot when no
-// event of t holds the name, through the source src.
-func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src catalog.ReadSource) (bool, error) {
-	_, _, taken, err := t.namedEvent(id, tn, key, src)
-	return taken, err
-}
-
 // namedEvent returns the scheduled event of the tenant tn of the Stream id
-// with the name whose key is key, as nameTaken finds it. own is true when t
-// emitted the event; otherwise the receipt of ev has no token. found is
-// false when no such event is scheduled, as t sees it.
+// with the name whose key is key. own is true when t emitted the event;
+// otherwise the receipt of ev has no token. found is false when no such event
+// is scheduled, as t sees it.
 func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src catalog.ReadSource) (ev namedEvent, own, found bool, err error) {
 	if ev, ok := t.events.names.named[string(key)]; ok {
 		if _, gone := t.events.names.canceled[ev.idKey]; !gone {
@@ -743,23 +733,10 @@ func KeyTenant(tn tenant.Key) keyspace.Tenant {
 	return keyspace.NoTenant()
 }
 
-// TruncateStream deletes the events of the tenant tn of the Stream id at the
-// commit of t, or its events with no tenant when tn is the zero Key.
-func (t *Tx) TruncateStream(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key) {
-	t.truncate(id, name, nameIdent, tn, catalog.KindStream)
-}
-
-// TruncateQueue deletes the events of the tenant tn of the Queue id at the
-// commit of t, or its events with no tenant when tn is the zero Key, as
-// TruncateStream does for a Stream: the events of a Queue are on the shards
-// as the events of a Stream are.
-func (t *Tx) TruncateQueue(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key) {
-	t.truncate(id, name, nameIdent, tn, catalog.KindQueue)
-}
-
-// truncate deletes the events of the tenant tn of the Stream or the Queue
-// id, of the kind kind, at the commit of t.
-func (t *Tx) truncate(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key, kind catalog.ObjectKind) {
+// Truncate deletes the events of the tenant tn of the Stream or the Queue id,
+// of the kind kind, at the commit of t (or its events with no tenant when tn
+// is the zero Key).
+func (t *Tx) Truncate(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key, kind catalog.ObjectKind) {
 	t.events.ops = append(t.events.ops, opTruncate{stream: id, name: name, nameIdent: nameIdent, tenant: tn, objectKind: kind})
 	if t.events.dlq.truncated == nil {
 		t.events.dlq.truncated = map[streamTenant]struct{}{}
@@ -782,26 +759,6 @@ func (t *Tx) PurgeStreams(tn tenant.Key, force bool) {
 	}
 	t.sp.recordAddedDLQPurged(t.events.dlq.purged, KeyTenant(tn))
 	t.events.dlq.purged[KeyTenant(tn)] = struct{}{}
-}
-
-// UseStream records that a statement of t used the definition of the Stream
-// id, whose namespace has the name schema, and which has the name object, as
-// UseTable does for a table. The conflict names the Stream.
-func (t *Tx) UseStream(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
-	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: schema, Object: object, FullIdent: nameIdent})
-}
-
-// UseQueue records that a statement of t used the definition of the Queue
-// id, as UseStream does for a Stream. The conflict names the Queue.
-func (t *Tx) UseQueue(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
-	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectQueue, Schema: schema, Object: object, FullIdent: nameIdent})
-}
-
-// UseSchedule records that a statement of t used the definition of the
-// Schedule id, as UseStream does for a Stream. The conflict names the
-// Schedule.
-func (t *Tx) UseSchedule(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
-	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectSchedule, Schema: schema, Object: object, FullIdent: nameIdent})
 }
 
 // StreamEvent returns the bytes of the event at the position pos of the

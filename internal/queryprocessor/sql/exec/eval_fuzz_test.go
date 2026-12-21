@@ -16,7 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -114,7 +114,7 @@ func newEvalFuzzFixture(t testing.TB) (*catalog.Table, *pageTestTxn) {
 		t.Fatal(err)
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
-	at := access.Table{TableRef: catalog.TableRef{Def: tbl}}
+	at := codec.Table{TableRef: catalog.TableRef{Def: tbl}}
 	for _, row := range rows {
 		k, v, err := at.EncodeRow(row)
 		if err != nil {

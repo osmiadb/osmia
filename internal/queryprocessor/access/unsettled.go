@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -220,7 +222,7 @@ func (o UnsettledPageOptions) limit() int64 {
 // of a page, as ScanStreamPage does. It passes each key, each value, and
 // the bytes of each event through acct. It records no read of the
 // transaction.
-func ScanUnsettled(tx EventScanSource, acct *account.Statement, o UnsettledOwner, every bool, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanUnsettled(tx source.EventScanSource, acct *account.Statement, o UnsettledOwner, every bool, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	p := &unsettledPage{limit: opts.limit(), mode: PageContinue}
 	if !every {
 		err := p.tenant(tx, acct, o, kt, rng, opts, fn)
@@ -237,7 +239,7 @@ func ScanUnsettled(tx EventScanSource, acct *account.Statement, o UnsettledOwner
 	}
 	for from := whole.Start; bytes.Compare(from, end) < 0; {
 		var next []byte
-		err := tx.lookupRange(from, end, func(key, _ []byte) error {
+		err := tx.LookupRange(from, end, func(key, _ []byte) error {
 			next = bytes.Clone(key)
 			return errPageStop
 		})
@@ -282,7 +284,7 @@ type unsettledPage struct {
 
 // tenant reads the unsettled events of the tenant kt, as ScanUnsettled
 // says. It returns errPageStop when the read stops.
-func (p *unsettledPage) tenant(tx EventScanSource, acct *account.Statement, o UnsettledOwner, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) error {
+func (p *unsettledPage) tenant(tx source.EventScanSource, acct *account.Statement, o UnsettledOwner, kt keyspace.Tenant, rng UnsettledRange, opts UnsettledPageOptions, fn func(values []types.Value, size int) (PageAction, error)) error {
 	keys, err := consumerkey.NewConsumerTenantKeys(o.ID, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
@@ -364,7 +366,7 @@ func (p *unsettledPage) visit(r *unsettledReader, e *unsettledEntry, fn func(val
 
 // unsettledReader reads the unsettled events of one tenant.
 type unsettledReader struct {
-	tx   EventScanSource
+	tx   source.EventScanSource
 	acct *account.Statement
 	o    UnsettledOwner
 	kt   keyspace.Tenant
@@ -521,9 +523,9 @@ func (r *unsettledReader) stateKeys(b consumerkey.ConsumerBand, state consumerke
 		case !opts.Reverse && bnd.Inclusive:
 			lower = maxKey(lower, at)
 		case !opts.Reverse:
-			lower = maxKey(lower, keyAfter(at))
+			lower = maxKey(lower, codec.KeyAfter(at))
 		case bnd.Inclusive:
-			upper = minKey(upper, keyAfter(at))
+			upper = minKey(upper, codec.KeyAfter(at))
 		default:
 			upper = minKey(upper, at)
 		}
@@ -607,7 +609,7 @@ func (r *unsettledReader) decodeByOrd(b consumerkey.ConsumerBand, key, value []b
 // without a read of the transaction, and the bytes of the key and the value
 // that it read.
 func (r *unsettledReader) lookup(key []byte) (value []byte, read int, err error) {
-	v, found, err := r.tx.lookup(key)
+	v, found, err := r.tx.Lookup(key)
 	if err != nil || !found {
 		return nil, 0, err
 	}
@@ -725,7 +727,7 @@ func (o UnsettledOwner) tenantColumn(kt keyspace.Tenant) (int, types.Value, erro
 // values in the order of UnsettledSystemColumns and then the columns of the
 // events.
 func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.Value, error) {
-	data, err := r.tx.streamEventAt(logentry.StreamID(r.o.Stream), e.key, uint64(ev.event.Pos))
+	data, err := r.tx.StreamEventAt(logentry.StreamID(r.o.Stream), e.key, uint64(ev.event.Pos))
 	if err != nil {
 		return nil, err
 	}
@@ -779,7 +781,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 // chunk is one read of the keys, which starts after the last key of the
 // chunk before.
 type unsettledCursor struct {
-	tx           EventScanSource
+	tx           source.EventScanSource
 	acct         *account.Statement
 	lower, upper []byte
 	reverse      bool
@@ -828,9 +830,9 @@ func (c *unsettledCursor) fill() error {
 	}
 	var err error
 	if c.reverse {
-		err = c.tx.lookupRangeReverse(c.lower, c.upper, visit)
+		err = c.tx.LookupRangeReverse(c.lower, c.upper, visit)
 	} else {
-		err = c.tx.lookupRange(c.lower, c.upper, visit)
+		err = c.tx.LookupRange(c.lower, c.upper, visit)
 	}
 	switch {
 	case err != nil && !errors.Is(err, errChunkFull):
@@ -840,7 +842,7 @@ func (c *unsettledCursor) fill() error {
 	case c.reverse:
 		c.upper = last
 	default:
-		c.lower = keyAfter(last)
+		c.lower = codec.KeyAfter(last)
 	}
 	return nil
 }

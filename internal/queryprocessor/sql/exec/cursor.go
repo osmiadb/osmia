@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -25,7 +26,7 @@ import (
 type cursor struct {
 	// tx is the ScanSource whose scans read through the cursor c, or nil
 	// before the first read.
-	tx access.ScanSource
+	tx source.ScanSource
 	c  txn.ReadCursor
 	// ranges holds the slices of the ranges of a read of a scan. A read
 	// reuses the slices of the read before it.
@@ -40,7 +41,7 @@ type cursor struct {
 // cursorSnapshot is a SnapshotReader whose range reads use the cursor c.
 // A re-entrant read inside the callback falls back to SnapshotReader.
 type cursorSnapshot struct {
-	access.SnapshotReader
+	source.SnapshotReader
 	c    txn.ReadCursor
 	busy bool
 }
@@ -68,7 +69,7 @@ func (s *cursorSnapshot) idle() { s.busy = false }
 // cursorOverlay is an OverlayReader whose range reads use the cursor c.
 // A re-entrant read inside the callback falls back to OverlayReader.
 type cursorOverlay struct {
-	access.OverlayReader
+	source.OverlayReader
 	c    txn.ReadCursor
 	busy bool
 }
@@ -134,7 +135,7 @@ func (c *cursor) release() {
 // reader returns the ScanSource through which the read that claimed c reads:
 // the cursor, which the first read opens, or the ReadContext of the statement
 // when c is nil.
-func (r *run) reader(c *cursor) (access.ScanSource, error) {
+func (r *run) reader(c *cursor) (source.ScanSource, error) {
 	if c == nil {
 		return r.tx.scanSource(), nil
 	}

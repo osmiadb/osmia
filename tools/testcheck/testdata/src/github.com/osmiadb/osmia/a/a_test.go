@@ -57,16 +57,16 @@ func TestErrGroup(t *testing.T) {
 }
 
 func TestTimeWaits(t *testing.T) {
-	time.Sleep(time.Millisecond)                        // want `waits on no real time`
-	<-time.After(time.Millisecond)                      // want `waits on no real time`
-	<-time.Tick(time.Millisecond)                       // want `waits on no real time`
-	tm := time.NewTimer(time.Millisecond)               // want `waits on no real time`
+	time.Sleep(time.Millisecond)          // want `waits on no real time`
+	<-time.After(time.Millisecond)        // want `waits on no real time`
+	<-time.Tick(time.Millisecond)         // want `waits on no real time`
+	tm := time.NewTimer(time.Millisecond) // want `waits on no real time`
 	tm.Stop()
-	tk := time.NewTicker(time.Millisecond)              // want `waits on no real time`
+	tk := time.NewTicker(time.Millisecond) // want `waits on no real time`
 	tk.Stop()
-	af := time.AfterFunc(time.Millisecond, func() {})   // want `waits on no real time`
+	af := time.AfterFunc(time.Millisecond, func() {}) // want `waits on no real time`
 	af.Stop()
-	sleepFn := time.Sleep                               // want `waits on no real time`
+	sleepFn := time.Sleep // want `waits on no real time`
 	_ = sleepFn
 
 	// Method Time.After is a timestamp comparison, not a real-time wait.

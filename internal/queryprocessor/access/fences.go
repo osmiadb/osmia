@@ -3,6 +3,7 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -44,7 +45,7 @@ type FencedSet struct {
 // tenant the keys of the fences of the type, on each Data Shard. It reads
 // the keys without adding them to the reads of tx, passes each key and
 // value through acct, and holds each tenant of the set in acct.
-func ReadFencedTenants(tx ScanSource, acct *account.Statement, typeID ids.TenantTypeID, tenants []string) (FencedSet, error) {
+func ReadFencedTenants(tx source.ScanSource, acct *account.Statement, typeID ids.TenantTypeID, tenants []string) (FencedSet, error) {
 	var set FencedSet
 	add := func(key, value []byte) error {
 		if err := acct.Pass(len(key) + len(value)); err != nil {
@@ -77,7 +78,7 @@ func ReadFencedTenants(tx ScanSource, acct *account.Statement, typeID ids.Tenant
 		if err != nil {
 			return FencedSet{}, err
 		}
-		if err := tx.lookupRange(span.Start, span.End, add); err != nil {
+		if err := tx.LookupRange(span.Start, span.End, add); err != nil {
 			return FencedSet{}, err
 		}
 		return set, nil
@@ -97,7 +98,7 @@ func ReadFencedTenants(tx ScanSource, acct *account.Statement, typeID ids.Tenant
 	slices.SortFunc(keys, bytes.Compare)
 	keys = slices.CompactFunc(keys, bytes.Equal)
 	for _, key := range keys {
-		value, found, err := tx.lookup(key)
+		value, found, err := tx.Lookup(key)
 		if err != nil {
 			return FencedSet{}, err
 		}

@@ -6,7 +6,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -46,13 +47,13 @@ const (
 // accepted, up to its end.
 type upserted struct {
 	acct   *account.Statement
-	checks access.Checks
+	checks rowwrite.Checks
 	// keys holds the key of each row that the statement inserted or
 	// matched for DO UPDATE, when it has DO UPDATE.
 	keys map[string]bool
 	// rows holds the rows that the statement accepted, in their order, when
 	// it has RETURNING.
-	rows []access.Row
+	rows []codec.Row
 	// inserted counts newly inserted rows, matched counts conflicted rows
 	// that passed DO UPDATE WHERE (including unchanged rows), and changed
 	// counts inserted rows plus DO UPDATE rows whose stored values changed.
@@ -108,7 +109,7 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if u.wrote {
-		access.Wrote(r.tx, t)
+		rowwrite.Wrote(r.tx, t)
 	}
 	counts := Result{ChangedCount: opt.Some(u.changed)}
 	if p.OnConflict.Update != nil {
@@ -148,13 +149,13 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // its first change. With ON ROW ERROR SKIP, a row writes through
 // access.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
-func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of dberr.ConstMsg, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
-	var old access.Row
+func (r *writeRun) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row codec.Row, n int, of dberr.ConstMsg, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
+	var old codec.Row
 	var key catalog.Key
 	found := false
 	for _, k := range p.OnConflict.Keys {
 		var err error
-		if old, found, err = access.Conflict(r.tx, r.acct, *t, k, row); err != nil {
+		if old, found, err = rowwrite.Conflict(r.tx, r.acct, *t, k, row); err != nil {
 			return err
 		}
 		if found {
@@ -163,7 +164,7 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 		}
 	}
 	if !found {
-		if err := r.applyRow(p, t, u, of, access.Change{New: &row, N: n}); err != nil {
+		if err := r.applyRow(p, t, u, of, rowwrite.Change{New: &row, N: n}); err != nil {
 			return err
 		}
 		if p.OnRowErrorSkip {
@@ -181,7 +182,7 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 	}
 	if u.keys[string(old.Key())] {
 		if p.OnRowErrorSkip {
-			return changedTwice(*t, key, access.RowName(n, of))
+			return changedTwice(*t, key, codec.RowName(n, of))
 		}
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, dberr.Const(of), t.NameIdent))
 	}
@@ -212,7 +213,7 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 	if err := r.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values, &updateRaises); err != nil {
 		return err
 	}
-	if err := r.applyRow(p, t, u, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
+	if err := r.applyRow(p, t, u, of, rowwrite.Change{Old: &old, New: &next, N: n}); err != nil {
 		return err
 	}
 	if p.OnRowErrorSkip {
@@ -226,13 +227,13 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row a
 }
 
 // applyRow writes the change ch of the INSERT ... ON CONFLICT of the plan p
-// into the table t: through access.ApplyRow with ON ROW ERROR SKIP, and
+// into the table t: through rowwrite.ApplyRow with ON ROW ERROR SKIP, and
 // otherwise through the checks of u, which keep the checks of the links
 // until the end of the statement.
-func (r *writeRun) applyRow(p *plan.Insert, t *access.Table, u *upserted, of dberr.ConstMsg, ch access.Change) error {
+func (r *writeRun) applyRow(p *plan.Insert, t *codec.Table, u *upserted, of dberr.ConstMsg, ch rowwrite.Change) error {
 	var err error
 	if p.OnRowErrorSkip {
-		err = access.ApplyRow(r.tx, r.acct, t, of, ch)
+		err = rowwrite.ApplyRow(r.tx, r.acct, t, of, ch)
 	} else {
 		err = u.checks.Apply(r.tx, r.acct, t, of, ch)
 	}
@@ -248,7 +249,7 @@ func (r *writeRun) applyRow(p *plan.Insert, t *access.Table, u *upserted, of dbe
 // INSERT ... ON CONFLICT DO UPDATE with ON ROW ERROR SKIP that conflicts on
 // the key k of the table t with a row that the statement inserted or
 // changed.
-func changedTwice(t access.Table, k catalog.Key, which dberr.Msg) error {
+func changedTwice(t codec.Table, k catalog.Key, which dberr.Msg) error {
 	name := dberr.IdentOf(t.Def.PrimaryKey)
 	if cid, ok := k.Unique(); ok {
 		for _, c := range t.Def.Uniques {
@@ -265,7 +266,7 @@ func changedTwice(t access.Table, k catalog.Key, which dberr.Msg) error {
 // add keeps the row row, which the statement of the plan p accepted for its
 // input row i with outcome, and counts it. It counts what it keeps in the
 // working memory of u.acct.
-func (u *upserted) add(p *plan.Insert, row access.Row, i int, outcome upsertOutcome) error {
+func (u *upserted) add(p *plan.Insert, row codec.Row, i int, outcome upsertOutcome) error {
 	switch outcome {
 	case upsertInserted:
 		u.inserted++

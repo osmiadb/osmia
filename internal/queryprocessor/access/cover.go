@@ -2,6 +2,8 @@ package access
 
 import (
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -45,14 +47,14 @@ type fixedColumn struct {
 // gives. given is the place of the encoded value in the values that the scan
 // passes to bitmapCover.row, or -1 when the scan reads the entry.
 type reverseColumn struct {
-	spec  bitmapIndexSpec
+	spec  codec.BitmapIndexSpec
 	given int
 }
 
 // bitmapCover is how a scan of t through single-column bitmap indexes gives
 // the columns that the statement reads without the table_row of a row.
 type bitmapCover struct {
-	t         Table
+	t         codec.Table
 	kt        keyspace.Tenant
 	rowPrefix []byte
 	// pk is true when a column is in the primary key: the row decodes its
@@ -71,11 +73,11 @@ type bitmapCover struct {
 // the positions cols. given holds the IDs of the indexes whose encoded values
 // the scan has for each row. It returns nil when cols is nil, the scan of
 // every column, or when no key of the scan holds a column of cols.
-func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where BitmapPredicate, given []ids.IndexID) (*bitmapCover, error) {
+func newBitmapCover(t codec.Table, kt keyspace.Tenant, cols []int, where BitmapPredicate, given []ids.IndexID) (*bitmapCover, error) {
 	if cols == nil {
 		return nil, nil
 	}
-	specs, err := bitmapIndexSpecs(t.Def)
+	specs, err := codec.BitmapIndexSpecs(t.Def)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +87,7 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where BitmapPredica
 		return nil, err
 	}
 	c := &bitmapCover{t: t, kt: kt, rowPrefix: rowPrefix, tenant: -1}
-	d, err := t.rowDecoder()
+	d, err := t.Layout()
 	if err != nil {
 		return nil, err
 	}
@@ -98,11 +100,11 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where BitmapPredica
 			c.reverse = append(c.reverse, reverseColumn{spec: spec, given: at})
 			continue
 		}
-		if d.inKey[pos] && pos != d.tenant {
+		if d.InKey(pos) && pos != d.TenantPos() {
 			c.pk = true
 			continue
 		}
-		if pos == d.tenant {
+		if pos == d.TenantPos() {
 			v, ok := t.Tenant.Value(t.Def.Columns[pos].Type.ValueType().Kind())
 			if !ok {
 				// No row has a tenant ID that is no value of its tenant
@@ -126,7 +128,7 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where BitmapPredica
 // outermost AND of where gives every row of the scan, by the position of its
 // column. A leaf '=' of a NULL, or of a value that no key holds, gives the
 // scan no row.
-func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where BitmapPredicate) map[int]types.Value {
+func fixedColumns(def *catalog.Table, specs []codec.BitmapIndexSpec, where BitmapPredicate) map[int]types.Value {
 	out := map[int]types.Value{}
 	var walk func(p BitmapPredicate)
 	walk = func(p BitmapPredicate) {
@@ -139,13 +141,13 @@ func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where BitmapPredi
 			},
 			IsNull: func(p IsNullPred) struct{} {
 				if spec, ok := specByID(specs, p.IndexID); ok {
-					out[spec.colPos] = types.Null()
+					out[spec.ColPos] = types.Null()
 				}
 				return struct{}{}
 			},
 			Eq: func(p EqPred) struct{} {
-				if spec, ok := specByID(specs, p.IndexID); ok && !spec.isArray {
-					out[spec.colPos] = p.Value
+				if spec, ok := specByID(specs, p.IndexID); ok && !spec.IsArray {
+					out[spec.ColPos] = p.Value
 				}
 				return struct{}{}
 			},
@@ -193,35 +195,35 @@ func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where BitmapPredi
 }
 
 // specByID returns the index of specs with the ID id.
-func specByID(specs []bitmapIndexSpec, id ids.IndexID) (bitmapIndexSpec, bool) {
+func specByID(specs []codec.BitmapIndexSpec, id ids.IndexID) (codec.BitmapIndexSpec, bool) {
 	for _, s := range specs {
-		if s.id == id {
+		if s.ID == id {
 			return s, true
 		}
 	}
-	return bitmapIndexSpec{}, false
+	return codec.BitmapIndexSpec{}, false
 }
 
 // scalarSpecOn returns the index of specs on the column at pos, when the
 // column is not an Array.
-func scalarSpecOn(specs []bitmapIndexSpec, pos int) (bitmapIndexSpec, bool) {
+func scalarSpecOn(specs []codec.BitmapIndexSpec, pos int) (codec.BitmapIndexSpec, bool) {
 	for _, s := range specs {
-		if s.colPos == pos && !s.isArray {
+		if s.ColPos == pos && !s.IsArray {
 			return s, true
 		}
 	}
-	return bitmapIndexSpec{}, false
+	return codec.BitmapIndexSpec{}, false
 }
 
 // givenSpec returns the place in given of the index on the column at pos,
 // and the index, when given has it.
-func givenSpec(specs []bitmapIndexSpec, given []ids.IndexID, pos int) (int, bitmapIndexSpec, bool) {
+func givenSpec(specs []codec.BitmapIndexSpec, given []ids.IndexID, pos int) (int, codec.BitmapIndexSpec, bool) {
 	for i, id := range given {
-		if s, ok := specByID(specs, id); ok && s.colPos == pos && !s.isArray {
+		if s, ok := specByID(specs, id); ok && s.ColPos == pos && !s.IsArray {
 			return i, s, true
 		}
 	}
-	return 0, bitmapIndexSpec{}, false
+	return 0, codec.BitmapIndexSpec{}, false
 }
 
 // row returns the row with the row ID rowID and the columns of c, and the
@@ -230,7 +232,7 @@ func givenSpec(specs []bitmapIndexSpec, given []ids.IndexID, pos int) (int, bitm
 // it, through src, when c needs it. given holds the encoded values of the
 // indexes of the given of newBitmapCover, and src is the source of the reads
 // of the keys.
-func (c *bitmapCover) row(tx ScanSource, src catalog.ReadSource, rowID ids.RowID, pk []byte, given [][]byte) (Row, int, error) {
+func (c *bitmapCover) row(tx source.ScanSource, src catalog.ReadSource, rowID ids.RowID, pk []byte, given [][]byte) (codec.Row, int, error) {
 	t := c.t
 	size := 0
 	var key []byte
@@ -239,13 +241,13 @@ func (c *bitmapCover) row(tx ScanSource, src catalog.ReadSource, rowID ids.RowID
 		if pk == nil {
 			mapKey, err := tablekey.RowIdMapKey(t.Def.ID, c.kt, rowID)
 			if err != nil {
-				return Row{}, 0, err
+				return codec.Row{}, 0, err
 			}
 			var found bool
-			if pk, found, err = tx.get(src, mapKey); err != nil {
-				return Row{}, 0, err
+			if pk, found, err = tx.Get(src, mapKey); err != nil {
+				return codec.Row{}, 0, err
 			} else if !found {
-				return Row{}, 0, fmt.Errorf("bitmap scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rowID)
+				return codec.Row{}, 0, fmt.Errorf("bitmap scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rowID)
 			}
 			size += len(mapKey) + len(pk)
 		}
@@ -253,8 +255,8 @@ func (c *bitmapCover) row(tx ScanSource, src catalog.ReadSource, rowID ids.RowID
 		copy(key, c.rowPrefix)
 		copy(key[len(c.rowPrefix):], pk)
 		var err error
-		if values, err = t.decodeKey(key); err != nil {
-			return Row{}, 0, err
+		if values, err = t.DecodeKey(key); err != nil {
+			return codec.Row{}, 0, err
 		}
 	} else {
 		values = make([]types.Value, len(t.Def.Columns))
@@ -270,44 +272,44 @@ func (c *bitmapCover) row(tx ScanSource, src catalog.ReadSource, rowID ids.RowID
 		if r.given >= 0 {
 			enc = given[r.given]
 		} else {
-			revKey, err := tablekey.BitmapReverseKey(t.Def.ID, r.spec.id, c.kt, rowID)
+			revKey, err := tablekey.BitmapReverseKey(t.Def.ID, r.spec.ID, c.kt, rowID)
 			if err != nil {
-				return Row{}, 0, err
+				return codec.Row{}, 0, err
 			}
 			var found bool
-			if enc, found, err = tx.get(src, revKey); err != nil {
-				return Row{}, 0, err
+			if enc, found, err = tx.Get(src, revKey); err != nil {
+				return codec.Row{}, 0, err
 			} else if !found {
-				return Row{}, 0, fmt.Errorf("bitmap scan on table %d: row ID %d missing 0x01 entry in %s", t.Def.ID, rowID, r.spec.what)
+				return codec.Row{}, 0, fmt.Errorf("bitmap scan on table %d: row ID %d missing 0x01 entry in %s", t.Def.ID, rowID, r.spec.What)
 			}
 			size += len(revKey) + len(enc)
 		}
 		v, err := reverseValue(r.spec, enc)
 		if err != nil {
-			return Row{}, 0, err
+			return codec.Row{}, 0, err
 		}
-		values[r.spec.colPos] = v
+		values[r.spec.ColPos] = v
 	}
-	return Row{Values: values, key: key, rowID: rowID}, size, nil
+	return codec.NewRow(values, key, rowID, false, nil), size, nil
 }
 
 // reverseValue returns the value that enc, the encoded value of a 0x01 entry
 // of spec, an index on a column that is not an Array, holds.
-func reverseValue(spec bitmapIndexSpec, enc []byte) (types.Value, error) {
-	kind, ok := keyKinds[spec.colType.ValueType().Kind()]
+func reverseValue(spec codec.BitmapIndexSpec, enc []byte) (types.Value, error) {
+	kind, ok := codec.KeyKindOf(spec.ColType.ValueType().Kind())
 	if !ok {
-		return types.Value{}, fmt.Errorf("%s has a column of the type %s, which a key does not hold", spec.what, spec.colType)
+		return types.Value{}, fmt.Errorf("%s has a column of the type %s, which a key does not hold", spec.What, spec.ColType)
 	}
 	bv, err := tablekey.DecodeBitmapScalarValue(enc, kind)
 	if err != nil {
-		return types.Value{}, fmt.Errorf("%s: %w", spec.what, err)
+		return types.Value{}, fmt.Errorf("%s: %w", spec.What, err)
 	}
 	if bv.IsNull() {
 		return types.Null(), nil
 	}
-	v, err := keyValueOf(spec.colType, bv.Value())
+	v, err := codec.KeyValueOf(spec.ColType, bv.Value())
 	if err != nil {
-		return types.Value{}, fmt.Errorf("%s: %w", spec.what, err)
+		return types.Value{}, fmt.Errorf("%s: %w", spec.What, err)
 	}
 	return v, nil
 }
@@ -329,21 +331,21 @@ type entryCover struct {
 // cover returns how a scan of the entries of e gives the columns at the
 // positions cols, or nil when cols is nil or no part of the entries holds a
 // column of cols.
-func (e *entryKeys) cover(cols []int) (*entryCover, error) {
+func newEntryCover(e *codec.EntryKeys, cols []int) (*entryCover, error) {
 	if cols == nil {
 		return nil, nil
 	}
-	d, err := e.t.rowDecoder()
+	d, err := e.Table().Layout()
 	if err != nil {
 		return nil, err
 	}
 	c := &entryCover{none: len(cols) == 0}
 	for _, pos := range cols {
-		if i := entryColumnAt(e.columns, pos); i >= 0 {
+		if i := e.ColumnAt(pos); i >= 0 {
 			c.columns = append(c.columns, i)
 			continue
 		}
-		if !d.inKey[pos] {
+		if !d.InKey(pos) {
 			return nil, nil
 		}
 		c.key = true
@@ -351,45 +353,35 @@ func (e *entryKeys) cover(cols []int) (*entryCover, error) {
 	return c, nil
 }
 
-// entryColumnAt returns the place in columns of the column at pos, or -1.
-func entryColumnAt(columns []entryColumn, pos int) int {
-	for i, c := range columns {
-		if c.pos == pos {
-			return i
-		}
-	}
-	return -1
-}
-
 // row returns the row of the entry with the key key, with the columns of c.
-func (c *entryCover) row(e *entryKeys, key []byte) (Row, error) {
-	t := e.t
+func (c *entryCover) row(e *codec.EntryKeys, key []byte) (codec.Row, error) {
+	t := e.Table()
 	if c.none {
-		return Row{Values: make([]types.Value, len(t.Def.Columns))}, nil
+		return codec.Row{Values: make([]types.Value, len(t.Def.Columns))}, nil
 	}
-	rowKey, entryVals, err := e.decodeEntry(key)
+	rowKey, entryVals, err := e.DecodeEntry(key)
 	if err != nil {
-		return Row{}, err
+		return codec.Row{}, err
 	}
 	var values []types.Value
 	if c.key {
-		if values, err = t.decodeKey(rowKey); err != nil {
-			return Row{}, err
+		if values, err = t.DecodeKey(rowKey); err != nil {
+			return codec.Row{}, err
 		}
 	} else {
 		values = make([]types.Value, len(t.Def.Columns))
 	}
 	for _, i := range c.columns {
-		col := e.columns[i]
+		col := e.Column(i)
 		if entryVals[i].IsNull() {
-			values[col.pos] = types.Null()
+			values[col.Pos] = types.Null()
 			continue
 		}
-		v, err := keyValueOf(col.typ, entryVals[i].Value())
+		v, err := codec.KeyValueOf(col.Typ, entryVals[i].Value())
 		if err != nil {
-			return Row{}, fmt.Errorf("the value of the column %d of the key %+v of the table %d: %w", i+1, e.key, t.Def.ID, err)
+			return codec.Row{}, fmt.Errorf("the value of the column %d of the key %+v of the table %d: %w", i+1, e.Key(), t.Def.ID, err)
 		}
-		values[col.pos] = v
+		values[col.Pos] = v
 	}
-	return Row{Values: values, key: rowKey}, nil
+	return codec.NewRow(values, rowKey, 0, false, nil), nil
 }

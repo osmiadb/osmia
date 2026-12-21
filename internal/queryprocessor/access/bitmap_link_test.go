@@ -1,6 +1,9 @@
 package access
 
 import (
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 	"testing"
 
@@ -47,11 +50,11 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 	if err != nil {
 		t.Fatal(err)
 	}
-	targets := Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
-	sources := Prepare(catalog.TableRef{Def: sourcesDef, Name: "public.sources"})
+	targets := codec.Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
+	sources := codec.Prepare(catalog.TableRef{Def: sourcesDef, Name: "public.sources"})
 	tx := newBitmapMemTxn()
 	acct := statement(t)
-	if err := Apply(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+	if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
 		t.Fatal(err)
 	}
 	// The source 1 names the target 1, and 2 no target.
@@ -59,7 +62,7 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 		{types.Int64Value(1), types.Int64Value(1)},
 		{types.Int64Value(2), types.Null()},
 	} {
-		if err := Apply(tx, acct, &sources, "VALUES", Change{New: encoded(t, sources, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &sources, "VALUES", rowwrite.Change{New: encoded(t, sources, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -72,7 +75,7 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 		{name: "NOT has(ARRAY[], id)", match: KeyMatchEmptyNullUnknown{}, want: []uint64{1}},
 	} {
 		link := BitmapLinkExpr{
-			Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
+			Hops: []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{
 				Origin:   sources,
 				Target:   targets,
 				Nullable: true,
@@ -80,7 +83,7 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 			}},
 			Target: BitmapTargetPred{Expr: PKPred{Match: c.match}},
 		}
-		res, err := EvalBitmap(TransactionalScan(tx, tx), acct, sources, NotPred{Child: LinkPred{Link: link}})
+		res, err := EvalBitmap(source.TransactionalScan(tx, tx), acct, sources, NotPred{Child: LinkPred{Link: link}})
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}

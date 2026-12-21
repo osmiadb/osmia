@@ -77,10 +77,10 @@ func Draw() {
 }
 
 func ClockAndDeadlines(ctx context.Context) {
-	t := time.Now()             // want `a test helper uses time.Now, which reads or waits on the clock`
-	_ = time.Since(t)           // want `a test helper uses time.Since, which reads or waits on the clock`
-	_ = time.Until(t)           // want `a test helper uses time.Until, which reads or waits on the clock`
-	_ = time.After(time.Second) // want `a test helper uses time.After, which reads or waits on the clock`
+	t := time.Now()                            // want `a test helper uses time.Now, which reads or waits on the clock`
+	_ = time.Since(t)                          // want `a test helper uses time.Since, which reads or waits on the clock`
+	_ = time.Until(t)                          // want `a test helper uses time.Until, which reads or waits on the clock`
+	_ = time.After(time.Second)                // want `a test helper uses time.After, which reads or waits on the clock`
 	_ = time.AfterFunc(time.Second, func() {}) // want `a test helper uses time.AfterFunc, which reads or waits on the clock`
 	_ = time.NewTimer(time.Second)             // want `a test helper uses time.NewTimer, which reads or waits on the clock`
 	_ = time.NewTicker(time.Second)            // want `a test helper uses time.NewTicker, which reads or waits on the clock`

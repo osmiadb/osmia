@@ -15,7 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -103,12 +103,12 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 	if catalog.HasRowIDs(def) {
 		rowID = ids.RowID(values[0].AsInt64())
 	}
-	key, value, err := access.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID(values, rowID)
+	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID(values, rowID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.Tables[string(key)] = string(value)
-	ukeys, err := access.Table{TableRef: catalog.TableRef{Def: def}}.UniqueKeys(values)
+	ukeys, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.UniqueKeys(values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 		m.Tables[string(k)] = ""
 	}
 	if catalog.HasRowIDs(def) {
-		be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, rowID)
+		be, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, rowID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +146,7 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 		}
 		highest := uint64(rowID)
 		if prevRaw, ok := m.Tables[string(ctrKey)]; ok {
-			prev, err := access.DecodeRowIDCounter([]byte(prevRaw))
+			prev, err := codec.DecodeRowIDCounter([]byte(prevRaw))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -242,7 +242,7 @@ func TestCheckStateReportsARowThatBreaksACheckConstraint(t *testing.T) {
 func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	m, def := ruledState(t)
 	values := []types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(0), types.Int64Value(5)}
-	ukeys, err := access.Table{TableRef: catalog.TableRef{Def: def}}.UniqueKeys(values)
+	ukeys, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.UniqueKeys(values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 		stateReports(t, CheckState(m), "has no entry", "of the row")
 		m.Tables[string(k)] = ""
 	}
-	be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, 1)
+	be, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	stateReports(t, CheckState(m), "has no row_id_map entry")
 	m.Tables[string(be.RowIDMapKey)] = savedMap
 
-	key, value, err := access.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)}, 1)
+	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestCheckStateReportsALinkToNoRow(t *testing.T) {
 	if vs := CheckState(m); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on a link to a row, want none", vs)
 	}
-	key, err := access.Table{TableRef: catalog.TableRef{Def: customers}}.RowKey([]types.Value{types.Int64Value(1)})
+	key, err := codec.Table{TableRef: catalog.TableRef{Def: customers}}.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func bitmapArrayState(t *testing.T) (history.Model, *catalog.Table, *catalog.Tab
 func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 	base, plain, notes, items := bitmapArrayState(t)
 	row1 := []types.Value{types.Int64Value(1), types.Int64Value(7), types.ArrayValue([]types.Value{types.StringValue("a"), types.StringValue("b")})}
-	be1, err := access.Table{TableRef: catalog.TableRef{Def: items}}.BitmapRowEntries(row1, 1)
+	be1, err := codec.Table{TableRef: catalog.TableRef{Def: items}}.BitmapRowEntries(row1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +461,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 
 	t.Run("unindexed SHARED table row carrying non-zero row_id tag", func(t *testing.T) {
 		m := clone()
-		k, v, err := access.Table{TableRef: catalog.TableRef{Def: plain}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(10)}, 1)
+		k, v, err := codec.Table{TableRef: catalog.TableRef{Def: plain}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(10)}, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -493,7 +493,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 
 	t.Run("unindexed GLOBAL table row without a row_id tag", func(t *testing.T) {
 		m := clone()
-		k, v, err := access.Table{TableRef: catalog.TableRef{Def: notes}}.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(10)})
+		k, v, err := codec.Table{TableRef: catalog.TableRef{Def: notes}}.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(10)})
 		if err != nil {
 			t.Fatal(err)
 		}

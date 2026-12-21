@@ -16,6 +16,9 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -113,7 +116,7 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 	t.Helper()
 	tbl := colTable(t)
 	kv := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	r := rand.New(rand.NewPCG(seed, 3))
 	row := func(id int64) []types.Value {
 		vals := []types.Value{types.Int64Value(id), types.Int64Value(int64(r.IntN(10))), types.Null(), types.Null(), types.Null(), types.Null()}
@@ -132,27 +135,27 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 		return vals
 	}
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	apply := func(c access.Change) {
-		if err := access.Apply(kv, acct, &at, "VALUES", c); err != nil {
+	apply := func(c rowwrite.Change) {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", c); err != nil {
 			t.Fatal(err)
 		}
 	}
-	encode := func(vals []types.Value) *access.Row {
-		row, err := access.Encode(at, vals)
+	encode := func(vals []types.Value) *codec.Row {
+		row, err := codec.Encode(at, vals)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return &row
 	}
 	for id := range int64(n) {
-		apply(access.Change{New: encode(row(id))})
+		apply(rowwrite.Change{New: encode(row(id))})
 	}
 	proj := accesstest.New()
 	if err := proj.Seal(at, keyspace.NoTenant(), kv.nextNum, 700, colState{kv}); err != nil {
 		t.Fatal(err)
 	}
-	var rows []access.Row
-	if err := access.Scan(access.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row access.Row, _ int) (bool, error) {
+	var rows []codec.Row
+	if err := access.Scan(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row codec.Row, _ int) (bool, error) {
 		rows = append(rows, row)
 		return true, nil
 	}); err != nil {
@@ -162,13 +165,13 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 		old := rows[r.IntN(len(rows))]
 		switch i % 3 {
 		case 0:
-			apply(access.Change{Old: &old, New: encode(row(old.Values[0].AsInt64()))})
+			apply(rowwrite.Change{Old: &old, New: encode(row(old.Values[0].AsInt64()))})
 		case 1:
-			apply(access.Change{Old: &old})
+			apply(rowwrite.Change{Old: &old})
 		default:
-			apply(access.Change{New: encode(row(int64(n + i)))})
+			apply(rowwrite.Change{New: encode(row(int64(n + i)))})
 		}
-		rows = slices.DeleteFunc(rows, func(r access.Row) bool { return r.Values[0].AsInt64() == old.Values[0].AsInt64() })
+		rows = slices.DeleteFunc(rows, func(r codec.Row) bool { return r.Values[0].AsInt64() == old.Values[0].AsInt64() })
 	}
 	if err := proj.MarkChanged(at, keyspace.NoTenant(), colState{kv}); err != nil {
 		t.Fatal(err)
@@ -387,18 +390,18 @@ func arrWorld(t *testing.T, n, elems int) (*pageTestTxn, *colTestTxn) {
 		t.Fatal(err)
 	}
 	kv := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	es := make([]types.Value, elems)
 	for i := range es {
 		es[i] = types.Int64Value(int64(i))
 	}
 	for id := range int64(n) {
-		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(id % 97), types.ArrayValue(es)})
+		row, err := codec.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(id % 97), types.ArrayValue(es)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -628,14 +631,14 @@ func TestABatchOfItemsHoldsTheSizeOfTheRowsOfTheKVStore(t *testing.T) {
 func arrivalWorld(t *testing.T, tbl *catalog.Table, vals ...[]types.Value) (*pageTestTxn, *colTestTxn) {
 	t.Helper()
 	kv := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	for _, v := range vals {
-		row, err := access.Encode(at, v)
+		row, err := codec.Encode(at, v)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -994,7 +997,7 @@ func TestTenantFoldRowReturnsErrorWithoutCachingFailure(t *testing.T) {
 	want := errors.New("has rows failed")
 	tx := &failingHasRowsTxn{pageTestTxn: kv, failErr: want}
 	acct := account.NewRequest(t.Context(), tn, account.User).Transaction(func() error { return nil }).Statement()
-	r := &run{statement: &statement{tx: Transactional(tx), tables: map[*catalog.Table]access.Table{}}, acct: acct}
+	r := &run{statement: &statement{tx: Transactional(tx), tables: map[*catalog.Table]codec.Table{}}, acct: acct}
 	fold := r.tenantFold(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}, Scoped: true}}, &bind.Env{})
 
 	if row, err := fold.row(); row != nil || !errors.Is(err, want) {

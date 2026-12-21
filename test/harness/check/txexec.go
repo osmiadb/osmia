@@ -12,7 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -772,7 +772,7 @@ func (b *batchRun) checkCounters(what string) error {
 		if !ok {
 			continue
 		}
-		highest, err := access.DecodeCounter(raw)
+		highest, err := codec.DecodeCounter(raw)
 		if err != nil {
 			return err
 		}

@@ -449,7 +449,7 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			if _, err := tx.BeginStatement(1); err != nil {
 				t.Fatal(err)
 			}
-			tx.UseTable(9, "public", "t", qualifiedIdent("public.t"))
+			tx.UseObject(9, catalog.KindTable, "public", "t", qualifiedIdent("public.t"))
 			want := []byte("yes")
 			if !c.holds {
 				want = []byte("no")

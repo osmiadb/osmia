@@ -3,6 +3,8 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -11,7 +13,7 @@ import (
 )
 
 // A BitmapUnique leaf reads the entries of a UNIQUE constraint in its ranges,
-// and the Row ID of the row of each entry from the header of the row. The
+// and the codec.Row ID of the row of each entry from the header of the row. The
 // read of the row adds nothing to the reads of the transaction: the read of
 // the entries conflicts with each write that adds, removes, or changes an
 // entry in the ranges, and the primary key of a row, which the entry holds,
@@ -28,7 +30,7 @@ import (
 
 // evalUnique evaluates the UniquePred p into its TRUE and FALSE rows.
 func (ev *bitmapEvaluator) evalUnique(p UniquePred, needTrue, needFalse bool) (bitmapEvalPair, error) {
-	ent, err := ev.t.entryKeysOf(p.Key)
+	ent, err := ev.t.EntryKeysOf(p.Key)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
@@ -38,30 +40,30 @@ func (ev *bitmapEvaluator) evalUnique(p UniquePred, needTrue, needFalse bool) (b
 			if needFalse && len(m.Range.Columns) > 1 {
 				return fmt.Errorf("evaluate UniquePred on table %d under NOT: the leaf narrows %d columns of the key %+v, and a leaf under NOT narrows one", ev.t.Def.ID, len(m.Range.Columns), p.Key)
 			}
-			trueBM := newTrackedBitmap(ev.scope)
+			trueBM := trackedbm.New(ev.scope)
 			var covered []keyspace.Span
 			if err := m.Range.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
 				covered = append(covered, span)
-				return ev.tx.scan(p.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
+				return ev.tx.Scan(p.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
 			}); err != nil {
-				trueBM.release()
+				trueBM.Release()
 				return err
 			}
-			var falseBM *trackedBitmap
+			var falseBM *trackedbm.Bitmap
 			if needFalse {
 				if m.NonMatchUnknown {
-					falseBM = newTrackedBitmap(ev.scope)
+					falseBM = trackedbm.New(ev.scope)
 				} else {
 					var err error
 					falseBM, err = ev.uniqueFalseRows(ent, p.Source, trueBM, covered)
 					if err != nil {
-						trueBM.release()
+						trueBM.Release()
 						return err
 					}
 				}
 			}
 			if !needTrue {
-				trueBM.release()
+				trueBM.Release()
 				trueBM = nil
 			}
 			pair = bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}
@@ -73,31 +75,31 @@ func (ev *bitmapEvaluator) evalUnique(p UniquePred, needTrue, needFalse bool) (b
 		},
 		EmptyFalse: func(KeyMatchEmptyFalse) error {
 			if needTrue {
-				pair.trueBM = newTrackedBitmap(ev.scope)
+				pair.trueBM = trackedbm.New(ev.scope)
 			}
 			if needFalse {
 				var err error
 				pair.falseBM, err = ev.liveRowsCopy(p.Source)
 				if err != nil {
-					pair.trueBM.release()
+					pair.trueBM.Release()
 					return err
 				}
 			}
 			return nil
 		},
 		EmptyNullUnknown: func(KeyMatchEmptyNullUnknown) error {
-			trueBM := newTrackedBitmap(ev.scope)
-			var falseBM *trackedBitmap
+			trueBM := trackedbm.New(ev.scope)
+			var falseBM *trackedbm.Bitmap
 			if needFalse {
 				var err error
 				falseBM, err = ev.uniqueFalseRows(ent, p.Source, trueBM, nil)
 				if err != nil {
-					trueBM.release()
+					trueBM.Release()
 					return err
 				}
 			}
 			if !needTrue {
-				trueBM.release()
+				trueBM.Release()
 				trueBM = nil
 			}
 			pair = bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}
@@ -108,12 +110,12 @@ func (ev *bitmapEvaluator) evalUnique(p UniquePred, needTrue, needFalse bool) (b
 }
 
 // liveRowsCopy returns a copy of the live rows under src.
-func (ev *bitmapEvaluator) liveRowsCopy(src catalog.ReadSource) (*trackedBitmap, error) {
+func (ev *bitmapEvaluator) liveRowsCopy(src catalog.ReadSource) (*trackedbm.Bitmap, error) {
 	live, err := ev.getLiveRows(src)
 	if err != nil {
 		return nil, err
 	}
-	return live.cloneInto(ev.scope)
+	return live.CloneInto(ev.scope)
 }
 
 // uniqueFalseRows returns the live rows that are not in trueBM and whose
@@ -121,10 +123,10 @@ func (ev *bitmapEvaluator) liveRowsCopy(src catalog.ReadSource) (*trackedBitmap,
 // ent for the tenant under src: the spans covered, which the caller scanned,
 // and the others, of which it scans the entries of NULL when the first
 // column can be NULL and covered does not hold them.
-func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSource, trueBM *trackedBitmap, covered []keyspace.Span) (*trackedBitmap, error) {
-	constraintID, ok := ent.key.Unique()
+func (ev *bitmapEvaluator) uniqueFalseRows(ent *codec.EntryKeys, src catalog.ReadSource, trueBM *trackedbm.Bitmap, covered []keyspace.Span) (*trackedbm.Bitmap, error) {
+	constraintID, ok := ent.Key().Unique()
 	if !ok {
-		return nil, fmt.Errorf("uniqueFalseRows: key is not a unique constraint (kind %d)", ent.key.Kind())
+		return nil, fmt.Errorf("uniqueFalseRows: key is not a unique constraint (kind %d)", ent.Key().Kind())
 	}
 	tableID := ev.t.Def.ID
 	all, err := tablekey.UniqueEntryValuesSpan(tableID, constraintID, ev.kt, nil)
@@ -132,13 +134,13 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 		return nil, err
 	}
 	if err := WalkComplementarySpans(all, covered, func(gap keyspace.Span) error {
-		return ev.tx.recordReadRange(src, gap.Start, gap.End)
+		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
 	}); err != nil {
 		return nil, err
 	}
-	nulls := newTrackedBitmap(ev.scope)
-	defer nulls.release()
-	if typ, _ := ent.column(0); typ.Nullable() {
+	nulls := trackedbm.New(ev.scope)
+	defer nulls.Release()
+	if ent.Column(0).Typ.Nullable() {
 		nullSpan, err := tablekey.UniqueEntryValuesSpan(tableID, constraintID, ev.kt, []tablekey.EntryValue{tablekey.EntryNull(false)})
 		if err != nil {
 			return nil, err
@@ -149,7 +151,7 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 		// The read of the span is in the reads already: covered holds it, or
 		// the ranges recorded above do.
 		if !inTrue {
-			if err := ev.tx.lookupRange(nullSpan.Start, nullSpan.End, ev.uniqueRowsInto(ent, nulls)); err != nil {
+			if err := ev.tx.LookupRange(nullSpan.Start, nullSpan.End, ev.uniqueRowsInto(ent, nulls)); err != nil {
 				return nil, err
 			}
 		}
@@ -158,43 +160,43 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 	if err != nil {
 		return nil, err
 	}
-	out.bm.AndNot(trueBM.bm)
-	out.bm.AndNot(nulls.bm)
-	if err := out.sync(); err != nil {
-		out.release()
+	out.BM.AndNot(trueBM.BM)
+	out.BM.AndNot(nulls.BM)
+	if err := out.Sync(); err != nil {
+		out.Release()
 		return nil, err
 	}
 	return out, nil
 }
 
 // uniqueRowsInto returns the function of a scan of the entries of the
-// constraint ent that adds the Row ID of the row of each entry to dst.
-func (ev *bitmapEvaluator) uniqueRowsInto(ent *entryKeys, dst *trackedBitmap) func(key, value []byte) error {
+// constraint ent that adds the codec.Row ID of the row of each entry to dst.
+func (ev *bitmapEvaluator) uniqueRowsInto(ent *codec.EntryKeys, dst *trackedbm.Bitmap) func(key, value []byte) error {
 	return func(key, value []byte) error {
-		rowKey, err := ent.rowKey(key)
+		rowKey, err := ent.RowKey(key)
 		if err != nil {
 			return err
 		}
-		row, found, err := ev.tx.lookup(rowKey)
+		row, found, err := ev.tx.Lookup(rowKey)
 		if err != nil {
 			return err
 		}
 		if !found {
-			return fmt.Errorf("UniquePred on table %d: the entry %x of the key %+v has no row at %x", ev.t.Def.ID, key, ent.key, rowKey)
+			return fmt.Errorf("UniquePred on table %d: the entry %x of the key %+v has no row at %x", ev.t.Def.ID, key, ent.Key(), rowKey)
 		}
 		n := len(key) + len(value) + len(rowKey) + len(row)
 		ev.scannedBytes += int64(n)
 		if err := ev.acct.Pass(n); err != nil {
 			return err
 		}
-		rowID, _, err := decodeRowIDPrefix(ev.t.Def.ID, row)
+		rowID, _, err := codec.DecodeRowIDPrefix(ev.t.Def.ID, row)
 		if err != nil {
 			return err
 		}
 		if rowID == 0 {
 			return fmt.Errorf("UniquePred on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
 		}
-		dst.bm.Add(uint64(rowID))
-		return dst.sync()
+		dst.BM.Add(uint64(rowID))
+		return dst.Sync()
 	}
 }

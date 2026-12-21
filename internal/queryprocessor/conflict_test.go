@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -112,7 +112,7 @@ func tableOf(t *testing.T, l *Processor, name string) *catalog.Table {
 // id.
 func rowKey(t *testing.T, tab *catalog.Table, id int64) []byte {
 	t.Helper()
-	key, err := access.Table{TableRef: catalog.TableRef{Def: tab}}.RowKey(row(i64(id)))
+	key, err := codec.Table{TableRef: catalog.TableRef{Def: tab}}.RowKey(row(i64(id)))
 	if err != nil {
 		t.Fatal(err)
 	}

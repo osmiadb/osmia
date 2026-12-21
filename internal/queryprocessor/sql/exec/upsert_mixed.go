@@ -7,7 +7,8 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -65,7 +66,7 @@ type taintedSlot struct {
 type mixedUpsert struct {
 	r            *writeRun
 	p            *plan.Insert
-	t            access.Table
+	t            codec.Table
 	env          *bind.Env
 	of           dberr.ConstMsg
 	preRows      [][]types.Value
@@ -78,7 +79,7 @@ type mixedUpsert struct {
 	stmtFloor    pendingRaises
 }
 
-func newMixedUpsert(r *writeRun, p *plan.Insert, t access.Table, env *bind.Env) *mixedUpsert {
+func newMixedUpsert(r *writeRun, p *plan.Insert, t codec.Table, env *bind.Env) *mixedUpsert {
 	return &mixedUpsert{
 		r:            r,
 		p:            p,
@@ -212,15 +213,15 @@ func (m *mixedUpsert) newUpserted(acct *account.Statement) upserted {
 func (m *mixedUpsert) numberRow(sp *txn.Savepoint, rowIdx int, row []types.Value, raises *pendingRaises) error {
 	for _, a := range m.p.AutoIncrement {
 		col := m.t.Def.Columns[a.Pos]
-		raise, ok := access.Raises(col, row[a.Pos])
+		raise, ok := rowwrite.Raises(col, row[a.Pos])
 		if a.Written && !ok {
 			continue
 		}
-		mk, err := access.Counter(m.t, col, row)
+		mk, err := rowwrite.Counter(m.t, col, row)
 		if err != nil {
 			return err
 		}
-		limit := access.CounterLimit(col)
+		limit := rowwrite.CounterLimit(col)
 		if a.Written {
 			raises.add(mk, limit, raise)
 			continue
@@ -233,22 +234,22 @@ func (m *mixedUpsert) numberRow(sp *txn.Savepoint, rowIdx int, row []types.Value
 		switch {
 		case fixed && n > minPrev:
 			m.lastAssigned[key] = n
-			row[a.Pos] = access.Number(col, n)
+			row[a.Pos] = rowwrite.Number(col, n)
 		case floor == 0 && !fixed && !m.hasProv[key]:
 			n, err := m.r.tx.TakeNumber(mk, limit)
 			switch {
 			case err != nil:
 				return err
 			case n == 0:
-				return access.CounterFull(m.t, col)
+				return rowwrite.CounterFull(m.t, col)
 			}
 			m.fixed[slot] = n
 			m.lastAssigned[key] = n
-			row[a.Pos] = access.Number(col, n)
+			row[a.Pos] = rowwrite.Number(col, n)
 		default:
 			base := max(minPrev, sp.CounterBase(mk), m.observedBase[key])
 			if base >= limit {
-				return access.CounterFull(m.t, col)
+				return rowwrite.CounterFull(m.t, col)
 			}
 			prov := base + 1
 			m.hasProv[key] = true
@@ -260,7 +261,7 @@ func (m *mixedUpsert) numberRow(sp *txn.Savepoint, rowIdx int, row []types.Value
 				floor: floor,
 				prov:  prov,
 			})
-			row[a.Pos] = access.Number(col, prov)
+			row[a.Pos] = rowwrite.Number(col, prov)
 		}
 	}
 	return nil
@@ -291,7 +292,7 @@ func (m *mixedUpsert) finalizeTainted(sp *txn.Savepoint) (bool, error) {
 		return false, nil
 	case commitrequest.CounterTakesFull:
 		ts := m.tainted[res.Index]
-		return false, m.rowErr(ts.slot.row, access.CounterFull(m.t, m.t.Def.Columns[ts.slot.colPos]))
+		return false, m.rowErr(ts.slot.row, rowwrite.CounterFull(m.t, m.t.Def.Columns[ts.slot.colPos]))
 	case commitrequest.CounterTakesMismatch:
 		for i, ts := range m.tainted {
 			k := string(ts.mark.Key)
@@ -311,7 +312,7 @@ func (m *mixedUpsert) commitAttempt(sp *txn.Savepoint, u *upserted) error {
 		return err
 	}
 	if u.wrote {
-		access.Wrote(m.r.tx, m.t)
+		rowwrite.Wrote(m.r.tx, m.t)
 	}
 	sp.Commit()
 	return nil
@@ -338,5 +339,5 @@ func (m *mixedUpsert) stmtErr(err error) error {
 }
 
 func (m *mixedUpsert) rowErr(row int, err error) error {
-	return m.stmtErr(&access.RowError{Row: row, Err: err})
+	return m.stmtErr(&rowwrite.RowError{Row: row, Err: err})
 }

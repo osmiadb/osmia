@@ -17,7 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -220,7 +220,7 @@ func EventAlters(steps []history.Step) bool {
 // whose columns are the bytes data.
 func DecodeEventValues(cols []catalog.Column, data []byte) ([]history.Value, error) {
 	typed := make([]types.Value, len(cols))
-	if err := access.DecodeEventColumnsInto(cols, nil, data, typed); err != nil {
+	if err := codec.DecodeEventColumnsInto(cols, nil, data, typed); err != nil {
 		return nil, err
 	}
 	out := make([]history.Value, len(cols))
@@ -886,7 +886,7 @@ func Nullable(t *catalog.Table) *catalog.Table {
 // DecodeRowValues decodes the key text, column values, and internal row ID of
 // a row of t.
 func DecodeRowValues(t *catalog.Table, key, value []byte) (string, []history.Value, uint64, error) {
-	typed, rowID, err := access.Table{Def: Nullable(t)}.DecodeRowWithID(key, value)
+	typed, rowID, err := codec.Table{Def: Nullable(t)}.DecodeRowWithID(key, value)
 	if err != nil {
 		return "", nil, 0, err
 	}
@@ -926,7 +926,7 @@ func OriginValue(c catalog.Column) (history.Value, error) {
 		PrimaryKey: catalog.NewPrimaryKey([]catalog.ColumnID{key.ID}),
 		KeyVersion: catalog.NewTableKeyVersion,
 	}
-	k, err := access.Table{Def: def}.RowKey([]types.Value{types.Int64Value(0)})
+	k, err := codec.Table{Def: def}.RowKey([]types.Value{types.Int64Value(0)})
 	if err != nil {
 		return history.Value{}, err
 	}

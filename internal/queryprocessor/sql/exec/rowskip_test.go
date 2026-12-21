@@ -8,7 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -17,7 +17,7 @@ import (
 
 // ON ROW ERROR SKIP catches the errors of the value, of the size, and of
 // the constraints and the links of one input row, also inside an
-// access.RowError, and no
+// rowwrite.RowError, and no
 // error of a limit of the statement or of the transaction, of the request,
 // of a conflict, or of a defect.
 func TestTheErrorsThatARowCatches(t *testing.T) {
@@ -41,7 +41,7 @@ func TestTheErrorsThatARowCatches(t *testing.T) {
 		{limit("computed_value"), true},
 		{limit("row"), true},
 		{limit("event"), true},
-		{&access.RowError{Row: 3, Err: dberr.New(reasons.CheckViolation, "m")}, true},
+		{&rowwrite.RowError{Row: 3, Err: dberr.New(reasons.CheckViolation, "m")}, true},
 		{fmt.Errorf("evaluate: %w", dberr.New(reasons.DivisionByZero, "m")), true},
 		{limit("statement_memory"), false},
 		{limit("request"), false},
@@ -75,7 +75,7 @@ func TestTheRowErrorCollectorKeepsTheRowsInOrder(t *testing.T) {
 	acct := newMemAcct(t, nil)
 	c := rowErrorCollector{acct: acct}
 	failures := []error{
-		&access.RowError{Row: 1, Err: dberr.New(reasons.CheckViolation, "the row breaks the CHECK constraint c", dberr.Field(reasons.MetadataConstraint, "c"), dberr.Field(reasons.MetadataRowIndex, "1"))},
+		&rowwrite.RowError{Row: 1, Err: dberr.New(reasons.CheckViolation, "the row breaks the CHECK constraint c", dberr.Field(reasons.MetadataConstraint, "c"), dberr.Field(reasons.MetadataRowIndex, "1"))},
 		dberr.New(reasons.DivisionByZero, "the division at the offset 3 divides by 0", dberr.Field(reasons.MetadataStepIndex, "0")),
 	}
 	for i, err := range failures {

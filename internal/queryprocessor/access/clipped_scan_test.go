@@ -2,6 +2,8 @@ package access
 
 import (
 	"bytes"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -14,7 +16,7 @@ func TestClippedScanWidenEdgeCases(t *testing.T) {
 
 	t.Run("forward unbounded group clamps to bounded span", func(t *testing.T) {
 		tx := newTenantEnumTxn()
-		cs := NewClippedScan(TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: []byte{0x50}}, false)
+		cs := NewClippedScan(source.TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: []byte{0x50}}, false)
 		cs.Widen(keyspace.Span{Start: []byte{0x20}, End: nil})
 		lo, hi, ok := cs.StoppedBounds()
 		if !ok || !bytes.Equal(lo, []byte{0x10}) || !bytes.Equal(hi, []byte{0x50}) {
@@ -30,7 +32,7 @@ func TestClippedScanWidenEdgeCases(t *testing.T) {
 
 	t.Run("forward unbounded group stays unbounded on unbounded span", func(t *testing.T) {
 		tx := newTenantEnumTxn()
-		cs := NewClippedScan(TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: nil}, false)
+		cs := NewClippedScan(source.TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: nil}, false)
 		cs.Widen(keyspace.Span{Start: []byte{0x20}, End: nil})
 		// A later bounded Widen and Touch must not shrink the unbounded upper bound.
 		cs.Widen(keyspace.Span{Start: []byte{0x20}, End: []byte{0x30}})
@@ -49,7 +51,7 @@ func TestClippedScanWidenEdgeCases(t *testing.T) {
 
 	t.Run("forward bounded then unbounded group on unbounded span", func(t *testing.T) {
 		tx := newTenantEnumTxn()
-		cs := NewClippedScan(TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: nil}, false)
+		cs := NewClippedScan(source.TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: nil}, false)
 		cs.Widen(keyspace.Span{Start: []byte{0x10}, End: []byte{0x20}})
 		cs.Widen(keyspace.Span{Start: []byte{0x30}, End: nil})
 		lo, hi, ok := cs.StoppedBounds()
@@ -60,7 +62,7 @@ func TestClippedScanWidenEdgeCases(t *testing.T) {
 
 	t.Run("forward unbounded group on empty bounded span records nothing", func(t *testing.T) {
 		tx := newTenantEnumTxn()
-		cs := NewClippedScan(TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x20}, End: []byte{0x20}}, false)
+		cs := NewClippedScan(source.TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x20}, End: []byte{0x20}}, false)
 		cs.Widen(keyspace.Span{Start: []byte{0x20}, End: nil})
 		if _, _, ok := cs.StoppedBounds(); ok {
 			t.Fatalf("StoppedBounds() reported ok=true on empty span")
@@ -75,7 +77,7 @@ func TestClippedScanWidenEdgeCases(t *testing.T) {
 
 	t.Run("forward bounded widening and clamping with touch", func(t *testing.T) {
 		tx := newTenantEnumTxn()
-		cs := NewClippedScan(TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: []byte{0x50}}, false)
+		cs := NewClippedScan(source.TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: []byte{0x50}}, false)
 		cs.Widen(keyspace.Span{Start: []byte{0x05}, End: []byte{0x09}})
 		if _, _, ok := cs.StoppedBounds(); ok {
 			t.Fatalf("expected ok=false when widen ends before span.Start")
@@ -83,7 +85,7 @@ func TestClippedScanWidenEdgeCases(t *testing.T) {
 		cs.Widen(keyspace.Span{Start: []byte{0x10}, End: []byte{0x20}})
 		cs.Touch([]byte{0x25})
 		lo, hi, ok := cs.StoppedBounds()
-		wantHi := keyAfter([]byte{0x25})
+		wantHi := codec.KeyAfter([]byte{0x25})
 		if !ok || !bytes.Equal(lo, []byte{0x10}) || !bytes.Equal(hi, wantHi) {
 			t.Fatalf("StoppedBounds() = (%x, %x, %v), want (10, %x, true)", lo, hi, ok, wantHi)
 		}
@@ -96,7 +98,7 @@ func TestClippedScanWidenEdgeCases(t *testing.T) {
 
 	t.Run("reverse widening and clamping", func(t *testing.T) {
 		tx := newTenantEnumTxn()
-		cs := NewClippedScan(TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: nil}, true)
+		cs := NewClippedScan(source.TransactionalScan(tx, tx), nil, keyspace.Span{Start: []byte{0x10}, End: nil}, true)
 		cs.Widen(keyspace.Span{Start: []byte{0x30}, End: []byte{0x40}})
 		cs.Touch([]byte{0x20})
 		lo, hi, ok := cs.StoppedBounds()

@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -18,11 +18,11 @@ import (
 )
 
 // keyValues returns n STRING values, each larger in a token than the value
-// of any one column of a key can be: a key holds at most access.KeyMaxBytes
+// of any one column of a key can be: a key holds at most codec.KeyMaxBytes
 // bytes, and it holds each byte of a STRING value, and the value of another
 // type is at most 18 bytes in a token.
 func keyValues(n int) []types.Value {
-	v := types.StringValue(strings.Repeat("k", access.KeyMaxBytes))
+	v := types.StringValue(strings.Repeat("k", codec.KeyMaxBytes))
 	out := make([]types.Value, n)
 	for i := range out {
 		out[i] = v
@@ -38,8 +38,8 @@ func keyValues(n int) []types.Value {
 // is 16 bytes of a key and 18 of a token, and a STRING or BYTES of n bytes
 // is at least n+2 bytes of a key and at most n+3 of a token. A primary key
 // has each column of the table at most once, so it has at most
-// catalog.ColumnsMax columns, and its values hold at most access.KeyMaxBytes
-// bytes of the key. So its values give at most access.KeyMaxBytes + 8 *
+// catalog.ColumnsMax columns, and its values hold at most codec.KeyMaxBytes
+// bytes of the key. So its values give at most codec.KeyMaxBytes + 8 *
 // catalog.ColumnsMax bytes of a token. These values give more: a UINT64 of
 // 1 for each of catalog.ColumnsMax columns, and a STRING with the rest of
 // the bytes of the key.
@@ -48,7 +48,7 @@ func primaryKeyValues() []types.Value {
 	for i := range out {
 		out[i] = types.Uint64Value(1)
 	}
-	rest := access.KeyMaxBytes - catalog.ColumnsMax - 2
+	rest := codec.KeyMaxBytes - catalog.ColumnsMax - 2
 	return append(out, types.StringValue(strings.Repeat("k", rest)))
 }
 

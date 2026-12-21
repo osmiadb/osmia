@@ -18,7 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -36,12 +36,12 @@ import (
 // the model gives a number that no row has.
 //
 // The entries of the indexes, of the unique constraints, and of the keys of
-// the links of a row are the keys that access.Table gives for the row. A
+// the links of a row are the keys that codec.Table gives for the row. A
 // statement that changes a row removes the entries of the old row that the
 // new row does not have, and writes those of the new row that the old row
 // does not have (writeEntries). The checks of the reads compare the rows
 // that a read through an index returns with the rows of the model, so an
-// entry that access.Table derives wrongly gives other rows than the model.
+// entry that codec.Table derives wrongly gives other rows than the model.
 
 // rowChange is the change of one row by a statement: the row before it and
 // the row after it, either nil for an insert or a delete.
@@ -241,7 +241,7 @@ func (b *batchRun) dropped(t *catalog.Table) bool {
 // rows of t.
 func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 	hasRowIDs := catalog.HasRowIDs(t)
-	tbl := access.Table{Def: t}
+	tbl := codec.Table{Def: t}
 	// Pre-resolve old row IDs before updating b.rowIDs so multi-row PK swaps
 	// read each row's pre-statement row ID.
 	type preparedEntry struct {
@@ -359,7 +359,7 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 				isTransient = true
 			}
 		}
-		var oldBE, newBE access.BitmapRowEntries
+		var oldBE, newBE codec.BitmapRowEntries
 		if ch.old != nil && oldRowID != 0 {
 			oldBE, err = rowIDEntries(tbl, oldTyped, oldRawKey, oldRowID)
 			if err != nil {
@@ -540,7 +540,7 @@ func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error
 	if typed == nil {
 		return out, nil
 	}
-	ks, err := access.Table{Def: t}.UniqueKeys(typed)
+	ks, err := codec.Table{Def: t}.UniqueKeys(typed)
 	if err != nil {
 		return nil, fmt.Errorf("the unique entries of a row of the table %d: %w", t.ID, err)
 	}
@@ -554,19 +554,19 @@ func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error
 // rawKey, the row ID rowID, and the values typed: with the entries of its
 // bitmap indexes when the table has them, and otherwise its row ID map
 // entry alone, which the key gives.
-func rowIDEntries(tbl access.Table, typed []types.Value, rawKey []byte, rowID uint64) (access.BitmapRowEntries, error) {
+func rowIDEntries(tbl codec.Table, typed []types.Value, rawKey []byte, rowID uint64) (codec.BitmapRowEntries, error) {
 	if catalog.HasBitmapIndexes(tbl.Def) {
 		return tbl.BitmapRowEntries(typed, ids.RowID(rowID))
 	}
 	_, kt, pk, err := tablekey.DecodeTableRowPrefix(rawKey, tbl.Def.TenantTypeID())
 	if err != nil {
-		return access.BitmapRowEntries{}, err
+		return codec.BitmapRowEntries{}, err
 	}
 	mapKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(rowID))
 	if err != nil {
-		return access.BitmapRowEntries{}, err
+		return codec.BitmapRowEntries{}, err
 	}
-	return access.BitmapRowEntries{RowIDMapKey: mapKey, PKBytes: pk}, nil
+	return codec.BitmapRowEntries{RowIDMapKey: mapKey, PKBytes: pk}, nil
 }
 
 // RowRawKey returns the key of the row row of t in the state, from the
@@ -601,7 +601,7 @@ func RowRawKey(t *catalog.Table, row []history.Value) ([]byte, error) {
 		}
 		pk[i] = v
 	}
-	return access.Table{Def: t, Tenant: ten}.RowKey(pk)
+	return codec.Table{Def: t, Tenant: ten}.RowKey(pk)
 }
 
 // typedRow returns the row row of t as the values of the types of its

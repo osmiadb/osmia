@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
@@ -36,12 +37,12 @@ func TestPureSnapshotTypesCarryNoDummyMethods(t *testing.T) {
 			typ  reflect.Type
 			want bool
 		}{
-			{"access.SnapshotReader", reflect.TypeFor[access.SnapshotReader](), true},
-			{"access.EventSnapshotReader", reflect.TypeFor[access.EventSnapshotReader](), true},
+			{"source.SnapshotReader", reflect.TypeFor[source.SnapshotReader](), true},
+			{"source.EventSnapshotReader", reflect.TypeFor[source.EventSnapshotReader](), true},
 			{"txn.ColumnarSnapshot", reflect.TypeFor[txn.ColumnarSnapshot](), true},
 			{"exec.SnapshotContext", reflect.TypeFor[exec.SnapshotContext](), true},
-			{"access.OverlayReader", reflect.TypeFor[access.OverlayReader](), false},
-			{"access.OCCRecorder", reflect.TypeFor[access.OCCRecorder](), false},
+			{"source.OverlayReader", reflect.TypeFor[source.OverlayReader](), false},
+			{"source.OCCRecorder", reflect.TypeFor[source.OCCRecorder](), false},
 			{"access.Reader", reflect.TypeFor[access.Reader](), false},
 			{"txn.Columnar", reflect.TypeFor[txn.Columnar](), false},
 			{"exec.Txn", reflect.TypeFor[exec.Txn](), false},

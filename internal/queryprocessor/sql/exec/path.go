@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -48,15 +49,15 @@ func sameKey(a, b []types.Value) bool {
 	return true
 }
 
-func (r *run) resolvePathTarget(p *bind.Path, tenantID string) (access.Table, error) {
+func (r *run) resolvePathTarget(p *bind.Path, tenantID string) (codec.Table, error) {
 	t := r.table(p.Target.TableRef)
 	if t.EveryTenant() {
 		if tenantID == "" {
-			return access.Table{}, fmt.Errorf("the path %s reads the table %s of every tenant with no tenant ID", p.Name, t.Name)
+			return codec.Table{}, fmt.Errorf("the path %s reads the table %s of every tenant with no tenant ID", p.Name, t.Name)
 		}
 		id, err := tenant.Parse(p.Target.Def.TenantTypeID(), tenantID, "the tenant ID")
 		if err != nil {
-			return access.Table{}, err
+			return codec.Table{}, err
 		}
 		t.Tenant = id
 	}
@@ -103,7 +104,7 @@ func (r *run) Follow(ref bind.PathRef, key []types.Value, tenantID string) ([]ty
 	c := r.claim(pathCursor(p.Index))
 	tx, err := r.reader(c)
 	if err == nil {
-		err = access.Scan(tx, r.acct, t, rng, pathColumns(p), plan.PathSource(p), func(read access.Row, n int) (bool, error) {
+		err = access.Scan(tx, r.acct, t, rng, pathColumns(p), plan.PathSource(p), func(read codec.Row, n int) (bool, error) {
 			row, size, found = read.Values, n, true
 			return false, nil
 		})
@@ -202,7 +203,7 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedI
 
 	type targetSeek struct {
 		rk   []byte
-		t    access.Table
+		t    codec.Table
 		vals []types.Value
 	}
 
@@ -253,7 +254,7 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedI
 			rng := access.Range{Key: p.Key, Columns: cols}
 			var targetRow []types.Value
 			size, found := 0, false
-			err = access.Scan(tx, r.acct, sk.t, rng, pathColumns(p), src, func(read access.Row, n int) (bool, error) {
+			err = access.Scan(tx, r.acct, sk.t, rng, pathColumns(p), src, func(read codec.Row, n int) (bool, error) {
 				targetRow, size, found = read.Values, n, true
 				return false, nil
 			})

@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -368,7 +367,15 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 // pause, or the anchor of a RESUME SCHEDULE. When stamped is true, the
 // definition gets the commit time: until the commit, the transaction holds
 // the definition with its own time, which encodes to the same length.
-func putPaused(tx *txn.Tx, next func(at ids.EpochMicros) catalog.Descriptor, full dberr.Ident, stamped bool) error {
+type catalogMutator interface {
+	Time() time.Time
+	Lookup(key []byte) (value []byte, found bool, err error)
+	CatalogBytes() (int64, error)
+	Put(key, value []byte) error
+	PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error
+}
+
+func putPaused(tx catalogMutator, next func(at ids.EpochMicros) catalog.Descriptor, full dberr.Ident, stamped bool) error {
 	var at ids.EpochMicros
 	if stamped {
 		at = ids.EpochMicrosOf(tx.Time())

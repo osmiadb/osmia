@@ -3,6 +3,8 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 	"strings"
 	"testing"
@@ -70,7 +72,7 @@ func testPayload(t *testing.T, kt keyspace.Tenant, n int) []byte {
 	if id, has := kt.ID(); has {
 		tn = types.StringValue(id)
 	}
-	head, err := EncodeEventColumns(testEvents.Columns[:1], []types.Value{tn})
+	head, err := codec.EncodeEventColumns(testEvents.Columns[:1], []types.Value{tn})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +81,7 @@ func testPayload(t *testing.T, kt keyspace.Tenant, n int) []byte {
 	if k < 0 || k > 120 {
 		t.Fatalf("no payload of %d bytes for the tenant %v", n, kt)
 	}
-	data, err := EncodeEventColumns(testEvents.Columns, []types.Value{tn, types.BytesValue(strings.Repeat("p", k))})
+	data, err := codec.EncodeEventColumns(testEvents.Columns, []types.Value{tn, types.BytesValue(strings.Repeat("p", k))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +139,7 @@ func pageStatement(t *testing.T) *account.Statement {
 func pageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
-	res, err := ScanStreamPage(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, seq, time, opts, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanStreamPage(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), s, seq, time, opts, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
@@ -223,10 +225,10 @@ func TestScanStreamPageRecordsTheTouchedSpan(t *testing.T) {
 		lower []byte
 		upper []byte
 	}{
-		{"forward after a boundary", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 2})}, 2, []uint64{3, 4}, key(3), keyAfter(key(5))},
-		{"forward at a boundary", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 2, Inclusive: true})}, 2, []uint64{2, 3}, key(2), keyAfter(key(4))},
+		{"forward after a boundary", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 2})}, 2, []uint64{3, 4}, key(3), codec.KeyAfter(key(5))},
+		{"forward at a boundary", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 2, Inclusive: true})}, 2, []uint64{2, 3}, key(2), codec.KeyAfter(key(4))},
 		{"forward to the end", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 4})}, 5, []uint64{5, 6}, key(5), whole.End},
-		{"forward cut off", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 1}), ScanLimit: 128}, 5, []uint64{2, 3}, key(2), keyAfter(key(3))},
+		{"forward cut off", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 1}), ScanLimit: 128}, 5, []uint64{2, 3}, key(2), codec.KeyAfter(key(3))},
 		{"reverse before a boundary", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 5})}, 2, []uint64{4, 3}, key(2), key(5)},
 		{"reverse at a boundary", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 5, Inclusive: true})}, 2, []uint64{5, 4}, key(3), key(6)},
 		{"reverse to the start", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 3})}, 5, []uint64{2, 1}, whole.Start, key(3)},
@@ -370,7 +372,7 @@ func newScheduledTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (*s
 func scheduledPageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, rng StreamRange, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
-	res, err := ScanScheduledPage(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, rng, opts, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanScheduledPage(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), s, rng, opts, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
@@ -428,7 +430,7 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	tx, s := newScheduledTxn(t, 10, kt)
 	var rows [][]types.Value
-	err := ScanScheduled(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{Tenant: kt}, func(values []types.Value) error {
+	err := ScanScheduled(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{Tenant: kt}, func(values []types.Value) error {
 		rows = append(rows, values)
 		return nil
 	})
@@ -506,19 +508,19 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		upper []byte
 	}{
 		{"forward from the start", all, StreamPageOptions{}, 100, scheduledOrder, whole.Start, whole.End},
-		{"forward after a boundary", all, at(2), 2, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(6))},
-		{"forward at a boundary", all, with(at(4), incl), 2, []uint64{4, 3}, key(4), keyAfter(key(6))},
-		{"forward to the end", all, at(1), 5, []uint64{5}, keyAfter(key(1)), whole.End},
-		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 128 }), 5, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(3))},
+		{"forward after a boundary", all, at(2), 2, []uint64{4, 3}, codec.KeyAfter(key(2)), codec.KeyAfter(key(6))},
+		{"forward at a boundary", all, with(at(4), incl), 2, []uint64{4, 3}, key(4), codec.KeyAfter(key(6))},
+		{"forward to the end", all, at(1), 5, []uint64{5}, codec.KeyAfter(key(1)), whole.End},
+		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 128 }), 5, []uint64{4, 3}, codec.KeyAfter(key(2)), codec.KeyAfter(key(3))},
 		{"reverse before a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true }), 2, []uint64{6, 3}, key(4), key(1)},
-		{"reverse at a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true; incl(o) }), 2, []uint64{1, 6}, key(3), keyAfter(key(1))},
+		{"reverse at a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true; incl(o) }), 2, []uint64{1, 6}, key(3), codec.KeyAfter(key(1))},
 		{"reverse to the start", all, with(at(3), func(o *StreamPageOptions) { o.Reverse = true }), 5, []uint64{4, 2}, whole.Start, key(3)},
 		{"forward between bounds", between, StreamPageOptions{}, 100, []uint64{3, 6}, timeKey(2000), timeKey(3000)},
 		{"forward from a lower bound after a boundary", from2000, at(2), 100, []uint64{3, 6, 1, 5}, timeKey(2000), whole.End},
-		{"forward from a boundary after a lower bound", from2000, at(3), 1, []uint64{6}, keyAfter(key(3)), keyAfter(key(1))},
+		{"forward from a boundary after a lower bound", from2000, at(3), 1, []uint64{6}, codec.KeyAfter(key(3)), codec.KeyAfter(key(1))},
 		{"forward from a boundary after the upper bound", to3000, at(1), 100, nil, nil, nil},
 		{"reverse from an upper bound before a boundary", between, with(at(5), func(o *StreamPageOptions) { o.Reverse = true }), 100, []uint64{6, 3}, timeKey(2000), timeKey(3000)},
-		{"reverse from a boundary before an upper bound", to3000, with(at(6), func(o *StreamPageOptions) { o.Reverse = true; incl(o) }), 2, []uint64{6, 3}, key(4), keyAfter(key(6))},
+		{"reverse from a boundary before an upper bound", to3000, with(at(6), func(o *StreamPageOptions) { o.Reverse = true; incl(o) }), 2, []uint64{6, 3}, key(4), codec.KeyAfter(key(6))},
 		{"reverse from a boundary before the lower bound", from2000, with(at(4), func(o *StreamPageOptions) { o.Reverse = true }), 100, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -582,7 +584,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := newScheduledTxn(t, 10, a, none)
 			var got []uint64
-			err := ScanScheduled(TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), s, c.r, func(values []types.Value) error {
+			err := ScanScheduled(source.TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), s, c.r, func(values []types.Value) error {
 				got = append(got, values[catalog.SeqColumn].AsUint64())
 				return nil
 			})
@@ -603,7 +605,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 
 	tx, s := newScheduledTxn(t, 10, a, none, keyspace.ForTenant(typestest.TenantTypeID, "b"))
 	got := map[string][]uint64{}
-	err := ScanScheduled(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{Every: true}, func(values []types.Value) error {
+	err := ScanScheduled(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{Every: true}, func(values []types.Value) error {
 		tenant := "none"
 		if v := values[testTenantColumn(catalog.ReceiptColumn+1)]; !v.IsNull() {
 			tenant = v.AsString()
@@ -628,7 +630,7 @@ func TestScanScheduledFailsOnAnEventWithNoKeyByEventID(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(tx.keys, string(byID))
-	err = ScanScheduled(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{}, func([]types.Value) error { return nil })
+	err = ScanScheduled(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{}, func([]types.Value) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "has no key by event ID") {
 		t.Errorf("the read = %v, want the error of an event with no key by event ID", err)
 	}

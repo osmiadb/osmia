@@ -3,6 +3,8 @@ package access
 import (
 	"bytes"
 	"errors"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"maps"
 	"slices"
 	"strings"
@@ -74,31 +76,30 @@ func (w *writeCounter) HasTruncated(catalog.ObjectID, tenant.Key) bool { return 
 // writes of small rows, and returns the error of the end.
 func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 	tbl := accounts(t, 9)
-	rows := make([]Row, 3000)
+	rows := make([]codec.Row, 3000)
 	for i := range rows {
-		row, err := Encode(tbl, []types.Value{types.Int64Value(int64(i)), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.Null()})
+		row, err := codec.Encode(tbl, []types.Value{types.Int64Value(int64(i)), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.Null()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		row.rowID = ids.RowID(i + 1)
-		rows[i] = row
+		rows[i] = row.WithRowID(ids.RowID(i + 1))
 	}
 	for _, c := range []struct {
 		name   string
-		change func(i int) Change
+		change func(i int) rowwrite.Change
 		writes func(w *writeCounter) int
 	}{
-		{"inserts", func(i int) Change { return Change{New: &rows[i], N: i} }, func(w *writeCounter) int { return w.puts }},
-		{"removals", func(i int) Change { return Change{Old: &rows[i], N: i} }, func(w *writeCounter) int { return w.deletes }},
+		{"inserts", func(i int) rowwrite.Change { return rowwrite.Change{New: &rows[i], N: i} }, func(w *writeCounter) int { return w.puts }},
+		{"removals", func(i int) rowwrite.Change { return rowwrite.Change{Old: &rows[i], N: i} }, func(w *writeCounter) int { return w.deletes }},
 	} {
 		end := errors.New("the snapshot ended")
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return end }).Statement()
-		changes := make([]Change, len(rows))
+		changes := make([]rowwrite.Change, len(rows))
 		for i := range changes {
 			changes[i] = c.change(i)
 		}
 		w := &writeCounter{}
-		err := Apply(w, acct, &tbl, "the rows", changes...)
+		err := rowwrite.Apply(w, acct, &tbl, "the rows", changes...)
 		if !errors.Is(err, end) || c.writes(w) != 1024 {
 			t.Errorf("Apply of %d %s = %v after %d writes, want the end after 1024", len(rows), c.name, err, c.writes(w))
 		}
@@ -111,7 +112,7 @@ func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 //	id INT64 (1), code STRING (2), name STRING (3), parent Nullable(INT64) (4),
 //	PRIMARY KEY (id), UNIQUE (code), INDEX (name), INDEX (parent),
 //	LINK p (parent) TO the table itself ENFORCED
-func selfLinked(t *testing.T) Table {
+func selfLinked(t *testing.T) codec.Table {
 	t.Helper()
 	def := catalog.NewTable(30)
 	for _, c := range []catalog.Column{{Name: "id", Type: int64Type}, {Name: "code", Type: stringType}, {Name: "name", Type: stringType}, {Name: "parent", Type: nullInt64}} {
@@ -133,14 +134,14 @@ func selfLinked(t *testing.T) Table {
 	if _, err := def.AddLink(catalog.Link{Name: "p", Columns: []catalog.ColumnID{4}, TargetTable: 30, TargetSchema: "public", TargetName: "nodes", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
-	return Prepare(catalog.TableRef{Def: def, Name: "public.nodes", Links: &catalog.Links{
+	return codec.Prepare(catalog.TableRef{Def: def, Name: "public.nodes", Links: &catalog.Links{
 		TableTargets: []catalog.TableTarget{{Def: def, Name: "public.nodes", Link: def.Links[0], Columns: []int{3}}},
 	}})
 }
 
 // node returns the row of selfLinked with the values, and no parent for a
 // parent of 0.
-func node(t *testing.T, tbl Table, id int64, code, name string, parent int64) *Row {
+func node(t *testing.T, tbl codec.Table, id int64, code, name string, parent int64) *codec.Row {
 	p := types.Null()
 	if parent != 0 {
 		p = types.Int64Value(parent)
@@ -159,25 +160,25 @@ func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 	tbl := selfLinked(t)
 	m := newBitmapMemTxn()
 	acct := statement(t)
-	if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: node(t, tbl, 1, "a", "n", 0)}); err != nil {
+	if err := rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{New: node(t, tbl, 1, "a", "n", 0)}); err != nil {
 		t.Fatal(err)
 	}
-	long := strings.Repeat("x", KeyMaxBytes)
+	long := strings.Repeat("x", codec.KeyMaxBytes)
 	for _, c := range []struct {
 		name string
-		row  *Row
+		row  *codec.Row
 		want reasons.Error
 		read []byte
 	}{
-		{"the primary key of another row", node(t, tbl, 1, "b", "n", 0), reasons.UniqueViolation, node(t, tbl, 1, "b", "n", 0).key},
+		{"the primary key of another row", node(t, tbl, 1, "b", "n", 0), reasons.UniqueViolation, node(t, tbl, 1, "b", "n", 0).Key()},
 		{"the code of another row", node(t, tbl, 2, "a", "n", 0), reasons.UniqueViolation, nil},
 		{"a code over the limit of a key", node(t, tbl, 2, long, "n", 0), reasons.InvalidValue, nil},
 		{"a name over the limit of a key", node(t, tbl, 2, "b", long, 0), reasons.InvalidValue, nil},
-		{"a parent that does not exist", node(t, tbl, 2, "b", "n", 9), reasons.ReferenceViolation, node(t, tbl, 9, "z", "n", 0).key},
+		{"a parent that does not exist", node(t, tbl, 2, "b", "n", 9), reasons.ReferenceViolation, node(t, tbl, 9, "z", "n", 0).Key()},
 	} {
 		keys, counters := maps.Clone(m.keys), maps.Clone(m.counters)
 		m.resetCounters()
-		err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: c.row, N: 3})
+		err := rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{New: c.row, N: 3})
 		wantReason(t, c.name, err, c.want)
 		if !maps.EqualFunc(keys, m.keys, bytes.Equal) || !maps.Equal(counters, m.counters) || len(m.puts) != 0 || len(m.bitmapOps) != 0 {
 			t.Errorf("%s: ApplyRow wrote %d keys and %d bits, and the counters went from %v to %v", c.name, len(m.puts), len(m.bitmapOps), counters, m.counters)
@@ -188,24 +189,24 @@ func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 	}
 	// A change of a row that would take the code of another row leaves the
 	// row with its entries and its bits.
-	if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: node(t, tbl, 2, "b", "n", 0)}); err != nil {
+	if err := rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{New: node(t, tbl, 2, "b", "n", 0)}); err != nil {
 		t.Fatal(err)
 	}
 	keys := maps.Clone(m.keys)
 	m.resetCounters()
 	old := storedRow(t, m, tbl, node(t, tbl, 2, "b", "n", 0).Values)
-	wantReason(t, "a change to the code of another row", ApplyRow(m, acct, &tbl, "VALUES", Change{Old: old, New: node(t, tbl, 2, "a", "m", 0)}), reasons.UniqueViolation)
+	wantReason(t, "a change to the code of another row", rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{Old: old, New: node(t, tbl, 2, "a", "m", 0)}), reasons.UniqueViolation)
 	if !maps.EqualFunc(keys, m.keys, bytes.Equal) || len(m.bitmapOps) != 0 {
 		t.Errorf("a change that failed edited %d bits, and the keys changed: %v", len(m.bitmapOps), !maps.EqualFunc(keys, m.keys, bytes.Equal))
 	}
 	for _, c := range []struct {
 		name string
-		row  *Row
+		row  *codec.Row
 	}{
 		{"a row that names itself", node(t, tbl, 5, "e", "n", 5)},
 		{"a row that names an earlier row", node(t, tbl, 6, "f", "n", 1)},
 	} {
-		if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: c.row}); err != nil {
+		if err := rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{New: c.row}); err != nil {
 			t.Errorf("%s: ApplyRow = %v, want nil", c.name, err)
 		}
 	}

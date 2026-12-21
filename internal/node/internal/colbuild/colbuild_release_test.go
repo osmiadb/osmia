@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -28,7 +28,7 @@ func TestASealOfTheReleaseBuildRunsNoDefectCode(t *testing.T) {
 		PrimaryKey: catalog.PrimaryKey{Name: "t_pkey", Columns: []catalog.ColumnID{1}},
 	}
 	p := colproj.New(def)
-	key, value, err := access.Prepare(catalog.TableRef{Def: def}).EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(2)}, 1)
+	key, value, err := codec.Prepare(catalog.TableRef{Def: def}).EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(2)}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

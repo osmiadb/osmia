@@ -14,6 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -57,16 +59,16 @@ func statusTableOf(t *testing.T, n int, used uint64, status func(id int64) int64
 		}
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	for i := range n {
 		// The row IDs go in another order than the ids.
 		id := int64((i * 7919) % n)
-		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(status(id)), types.Int64Value(int64(n) - id), types.StringValue("pad")})
+		row, err := codec.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(status(id)), types.Int64Value(int64(n) - id), types.StringValue("pad")})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

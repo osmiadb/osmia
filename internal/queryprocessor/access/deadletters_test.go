@@ -3,6 +3,8 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 	"strings"
 	"testing"
@@ -94,7 +96,7 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	tx, d := newDLQTxn(t, 10, kt)
 	var rows [][]types.Value
-	err := ScanDeadLetters(TransactionalEventScan(tx, tx), nil, pageStatement(t), d, false, kt, DeadLetterRange{}, func(values []types.Value) error {
+	err := ScanDeadLetters(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), d, false, kt, DeadLetterRange{}, func(values []types.Value) error {
 		rows = append(rows, values)
 		return nil
 	})
@@ -139,7 +141,7 @@ func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 	a, none := keyspace.ForTenant(typestest.TenantTypeID, "a"), keyspace.NoTenant()
 	tx, d := newDLQTxn(t, 10, a, none)
 	var got []string
-	err := ScanDeadLetters(TransactionalEventScan(tx, tx), nil, pageStatement(t), d, true, keyspace.Tenant{}, DeadLetterRange{}, func(values []types.Value) error {
+	err := ScanDeadLetters(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), d, true, keyspace.Tenant{}, DeadLetterRange{}, func(values []types.Value) error {
 		tn := "NULL"
 		if v := values[testTenantColumn(len(catalog.DeadLetterSystemColumns()))]; !v.IsNull() {
 			tn = v.AsString()
@@ -164,7 +166,7 @@ func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 func dlqPageOf(t *testing.T, tx schedMemTxn, d catalog.DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
-	res, err := ScanDeadLetterPage(TransactionalEventScan(tx, tx), nil, pageStatement(t), d, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanDeadLetterPage(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), d, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
@@ -244,12 +246,12 @@ func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
 		upper []byte
 	}{
 		{"forward from the start", DeadLetterPageOptions{}, 100, dlqOrder, whole.Start, whole.End},
-		{"forward after a boundary", at(2), 2, []uint64{3, 5}, keyAfter(key(2)), keyAfter(key(1))},
-		{"forward at a boundary", DeadLetterPageOptions{Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[3], ID: dlqEventID(3), Inclusive: true})}, 2, []uint64{3, 5}, key(3), keyAfter(key(1))},
-		{"forward to the end", at(5), 5, []uint64{1}, keyAfter(key(5)), whole.End},
-		{"forward cut off", with(at(4), func(o *DeadLetterPageOptions) { o.ScanLimit = 128 }), 5, []uint64{2, 3}, keyAfter(key(4)), keyAfter(key(3))},
+		{"forward after a boundary", at(2), 2, []uint64{3, 5}, codec.KeyAfter(key(2)), codec.KeyAfter(key(1))},
+		{"forward at a boundary", DeadLetterPageOptions{Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[3], ID: dlqEventID(3), Inclusive: true})}, 2, []uint64{3, 5}, key(3), codec.KeyAfter(key(1))},
+		{"forward to the end", at(5), 5, []uint64{1}, codec.KeyAfter(key(5)), whole.End},
+		{"forward cut off", with(at(4), func(o *DeadLetterPageOptions) { o.ScanLimit = 128 }), 5, []uint64{2, 3}, codec.KeyAfter(key(4)), codec.KeyAfter(key(3))},
 		{"reverse before a boundary", with(at(1), func(o *DeadLetterPageOptions) { o.Reverse = true }), 2, []uint64{5, 3}, key(2), key(1)},
-		{"reverse at a boundary", DeadLetterPageOptions{Reverse: true, Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[1], ID: dlqEventID(1), Inclusive: true})}, 2, []uint64{1, 5}, key(3), keyAfter(key(1))},
+		{"reverse at a boundary", DeadLetterPageOptions{Reverse: true, Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[1], ID: dlqEventID(1), Inclusive: true})}, 2, []uint64{1, 5}, key(3), codec.KeyAfter(key(1))},
 		{"reverse to the start", with(at(3), func(o *DeadLetterPageOptions) { o.Reverse = true }), 5, []uint64{2, 4}, whole.Start, key(3)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -348,8 +350,8 @@ func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 		want         []uint64
 		lower, upper []byte
 	}{
-		{"by event ID", DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, []uint64{3}, idKey(3), keyAfter(idKey(3))},
-		{"by an event ID that the DLQ does not have", DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(9)}, nil, idKey(9), keyAfter(idKey(9))},
+		{"by event ID", DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, []uint64{3}, idKey(3), codec.KeyAfter(idKey(3))},
+		{"by an event ID that the DLQ does not have", DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(9)}, nil, idKey(9), codec.KeyAfter(idKey(9))},
 		{"by ordering key", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1"}, []uint64{3, 1}, k1.Start, k1.End},
 		{"by ordering key from a time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Lower: opt.Some[ids.EpochMicros](3001)}, []uint64{1}, ordKey("k1", 3001), k1.End},
 		{"by ordering key up to a time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Upper: opt.Some[ids.EpochMicros](5000)}, []uint64{3}, k1.Start, ordKey("k1", 5000)},
@@ -365,7 +367,7 @@ func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 				var err error
 				switch read {
 				case "scan":
-					err = ScanDeadLetters(TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), d, false, kt, c.rng, func(values []types.Value) error {
+					err = ScanDeadLetters(source.TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), d, false, kt, c.rng, func(values []types.Value) error {
 						got = append(got, values[catalog.SeqColumn].AsUint64())
 						if seq := values[catalog.SeqColumn].AsUint64(); !types.Identical(values[catalog.OrderingKeyColumn], orderingKeyOf(seq)) {
 							t.Errorf("the event %d has the ordering key %v", seq, values[catalog.OrderingKeyColumn])
@@ -373,7 +375,7 @@ func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 						return nil
 					})
 				case "match":
-					err = MatchDeadLetters(TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), d, kt, c.rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
+					err = MatchDeadLetters(source.TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), d, kt, c.rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
 						v, err := values()
 						if err != nil {
 							return false, err
@@ -479,7 +481,7 @@ func TestAPageOfTheDLQAfterItsRangeRecordsNoRead(t *testing.T) {
 		{"by time before the lower bound", at(DeadLetterRange{Lower: opt.Some[ids.EpochMicros](4000)}, 4, true), nil},
 		{"by ordering key after the upper bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Upper: opt.Some[ids.EpochMicros](3001)}, 1, false), nil},
 		{"by ordering key before the lower bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", Lower: opt.Some[ids.EpochMicros](4000)}, 3, true), nil},
-		{"by event ID after the event", at(DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, 5, false), [][2][]byte{{idKey, keyAfter(idKey)}}},
+		{"by event ID after the event", at(DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, 5, false), [][2][]byte{{idKey, codec.KeyAfter(idKey)}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}

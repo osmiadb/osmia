@@ -29,7 +29,7 @@ import (
 // calls.
 func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Result, error) {
 	s := p.Schedule
-	r.tx.UseSchedule(s.ID, s.Schema, s.Object, s.NameIdent)
+	r.tx.UseObject(s.ID, catalog.KindSchedule, s.Schema, s.Object, s.NameIdent)
 	e := logentry.StreamEvent{EventID: r.lead.NewV7(), HasTick: true, Trigger: logentry.TickManual}
 	atExpr, hasAt := p.At.Get()
 	atCommit := !hasAt

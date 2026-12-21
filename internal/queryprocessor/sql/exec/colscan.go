@@ -6,6 +6,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -47,8 +50,8 @@ import (
 // place of the function of the rows. zones skip Row Groups.
 type colHook struct {
 	unordered bool
-	batch     func(b *access.ColBatch) (bool, error)
-	zones     []access.ZoneBound
+	batch     func(b *colscan.ColBatch) (bool, error)
+	zones     []colscan.ZoneBound
 }
 
 // columnar returns the columnar projection of r.tx for s when s is eligible
@@ -57,7 +60,7 @@ type colHook struct {
 // rows by the size of the row in the table, or needProjected and the table
 // has no projection file. It propagates failures from Txn.Columnar and
 // Columnar.Projected.
-func (r *run) columnar(s *plan.Scan, allowSized, needProjected bool) (access.ColumnarSource, error) {
+func (r *run) columnar(s *plan.Scan, allowSized, needProjected bool) (source.ColumnarSource, error) {
 	col, ok, err := r.tx.Columnar()
 	if err != nil || !ok || s.Table.Def.Shared || !allowSized && s.SizedColumns {
 		return nil, err
@@ -74,7 +77,7 @@ func (r *run) columnar(s *plan.Scan, allowSized, needProjected bool) (access.Col
 
 // scanColumnar runs the columnar scan for s when eligible, and reports
 // whether it handled the scan or failed while checking eligibility.
-func (r *run) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *bind.Env, fn func(row access.Row, size int) (bool, error)) (bool, error) {
+func (r *run) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *bind.Env, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
 	if len(rng.Columns) > 0 || !s.Unordered && (hook == nil || !hook.unordered) {
 		return false, nil
 	}
@@ -82,7 +85,8 @@ func (r *run) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *b
 	if err != nil || col == nil {
 		return err != nil, err
 	}
-	return true, access.ScanColumnar(r.tx.scanSource(), r.acct, r.table(s.Table.TableRef), rng, s, colOpts(col, s, hook, env), func(row access.Row, size int) (bool, error) {
+	t := r.table(s.Table.TableRef)
+	return true, colscan.ScanColumnar(r.tx.scanSource(), r.acct, t, rng.SpanRequest(t, r.acct), s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err
@@ -93,11 +97,11 @@ func (r *run) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *b
 
 // colOpts returns the columns that the scan s reads from the projection of
 // col in a run in env, or nil when col is nil.
-func colOpts(col access.ColumnarSource, s *plan.Scan, hook *colHook, env *bind.Env) *access.ColumnarScan {
+func colOpts(col source.ColumnarSource, s *plan.Scan, hook *colHook, env *bind.Env) *colscan.Options {
 	if col == nil {
 		return nil
 	}
-	opts := &access.ColumnarScan{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil}
+	opts := &colscan.Options{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil}
 	if needed, ok := s.Needed(env); ok {
 		opts.Columns = needed
 		opts.Late = slices.DeleteFunc(opts.Late, func(pos int) bool { return !slices.Contains(needed, pos) })
@@ -110,19 +114,19 @@ func colOpts(col access.ColumnarSource, s *plan.Scan, hook *colHook, env *bind.E
 
 // batchCols gives the batch terms of a condition the values of a batch of
 // a scan whose row is the row of the table.
-type batchCols struct{ b *access.ColBatch }
+type batchCols struct{ b *colscan.ColBatch }
 
 func (c batchCols) Vec(slot int) (*colpart.Vec, bool) { return c.b.Vec(slot) }
 
 // batchFilter returns the batch terms of the condition cond of the rows of
 // the scan s, or nil when cond has none, and the bounds of the ZoneMaps
 // that they and the first term of arithmetic after them give.
-func (r *run) batchFilter(s *plan.Scan, cond bind.EvalExpr, env *bind.Env) (*bind.BatchFilter, []access.ZoneBound, error) {
+func (r *run) batchFilter(s *plan.Scan, cond bind.EvalExpr, env *bind.Env) (*bind.BatchFilter, []colscan.ZoneBound, error) {
 	def := s.Table.Def
 	fold := r.tenantFold(s, env)
 	var foldErr error
 	f := bind.CompileBatchFilter(cond, env, func(slot int) bool {
-		return slot < len(def.Columns) && access.Projected(def.Columns[slot].Type)
+		return slot < len(def.Columns) && colscan.Projected(def.Columns[slot].Type)
 	}, func(x bind.EvalExpr) (types.Value, bool) {
 		if foldErr != nil {
 			return types.Value{}, false
@@ -141,22 +145,22 @@ func (r *run) batchFilter(s *plan.Scan, cond bind.EvalExpr, env *bind.Env) (*bin
 	if foldErr != nil {
 		return nil, nil, foldErr
 	}
-	var zones []access.ZoneBound
+	var zones []colscan.ZoneBound
 	n := 0
 	if f != nil {
 		n = f.Terms()
 		for _, b := range f.Bounds() {
 			t := def.Columns[b.Slot].Type
-			z := access.ZoneBound{Pos: b.Slot, NoNulls: f.Rest}
+			z := colscan.ZoneBound{Pos: b.Slot, NoNulls: f.Rest}
 			var ok bool
 			if b.Lo != nil {
-				if z.Lo, ok = access.ZoneValue(t, *b.Lo); !ok {
+				if z.Lo, ok = colscan.ZoneValue(t, *b.Lo); !ok {
 					continue
 				}
 				z.LoIncl = b.LoIncl
 			}
 			if b.Hi != nil {
-				if z.Hi, ok = access.ZoneValue(t, *b.Hi); !ok {
+				if z.Hi, ok = colscan.ZoneValue(t, *b.Hi); !ok {
 					continue
 				}
 				z.HiIncl = b.HiIncl
@@ -181,15 +185,15 @@ func (r *run) batchFilter(s *plan.Scan, cond bind.EvalExpr, env *bind.Env) (*bin
 // false when it gives none: when the value of an operand is NULL, for which
 // the term is NULL and not FALSE outside the intervals, or when it reads the
 // row of the tenant and is not the first term.
-func (r *run) arithZone(s *plan.Scan, n int, fold *tenantFoldRow, env *bind.Env) (access.ZoneBound, bool, error) {
+func (r *run) arithZone(s *plan.Scan, n int, fold *tenantFoldRow, env *bind.Env) (colscan.ZoneBound, bool, error) {
 	if n >= len(s.TermBounds) || s.TermBounds[n] == nil {
-		return access.ZoneBound{}, false, nil
+		return colscan.ZoneBound{}, false, nil
 	}
 	ab := s.TermBounds[n]
 	def := s.Table.Def
 	pos := ab.Slot
-	if pos >= len(def.Columns) || !access.Projected(def.Columns[pos].Type) {
-		return access.ZoneBound{}, false, nil
+	if pos >= len(def.Columns) || !colscan.Projected(def.Columns[pos].Type) {
+		return colscan.ZoneBound{}, false, nil
 	}
 	row := make([]types.Value, len(def.Columns))
 	for i := range row {
@@ -197,29 +201,29 @@ func (r *run) arithZone(s *plan.Scan, n int, fold *tenantFoldRow, env *bind.Env)
 	}
 	if !ab.PlainOperands {
 		if n > 0 {
-			return access.ZoneBound{}, false, nil
+			return colscan.ZoneBound{}, false, nil
 		}
 		var err error
 		if row, err = fold.row(); err != nil || row == nil {
-			return access.ZoneBound{}, false, err
+			return colscan.ZoneBound{}, false, err
 		}
 	}
 	if other, err := ab.Other.Eval(row, env); err != nil || other.IsNull() {
-		return access.ZoneBound{}, false, nil
+		return colscan.ZoneBound{}, false, nil
 	}
 	ivs, ok := ab.Solve(row, env)
 	if !ok || len(ivs) == 0 {
-		return access.ZoneBound{}, false, nil
+		return colscan.ZoneBound{}, false, nil
 	}
 	t := def.Columns[pos].Type
-	var bounds []access.ZoneBound
+	var bounds []colscan.ZoneBound
 	for _, iv := range ivs {
-		lo, ok1 := access.ZoneValue(t, iv.Lo)
-		hi, ok2 := access.ZoneValue(t, iv.Hi)
+		lo, ok1 := colscan.ZoneValue(t, iv.Lo)
+		hi, ok2 := colscan.ZoneValue(t, iv.Hi)
 		if !ok1 || !ok2 {
-			return access.ZoneBound{}, false, nil
+			return colscan.ZoneBound{}, false, nil
 		}
-		bounds = append(bounds, access.ZoneBound{Pos: pos, Lo: lo, Hi: hi, LoIncl: true, HiIncl: true})
+		bounds = append(bounds, colscan.ZoneBound{Pos: pos, Lo: lo, Hi: hi, LoIncl: true, HiIncl: true})
 	}
 	z := bounds[0]
 	z.NoNulls, z.Also = ab.HasMoreTerms, bounds[1:]
@@ -264,7 +268,7 @@ func (f *tenantFoldRow) row() ([]types.Value, error) {
 		f.done = true
 		return nil, nil
 	}
-	has, err := access.HasRows(f.r.tx.scanSource(), f.r.table(s.Table.TableRef))
+	has, err := colscan.HasRows(f.r.tx.scanSource(), f.r.table(s.Table.TableRef))
 	if err != nil || !has {
 		if err != nil {
 			return nil, err
@@ -304,7 +308,7 @@ func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []type
 	}
 	hook := &colHook{unordered: true, zones: zones}
 	var eval colpart.Bitset
-	hook.batch = func(b *access.ColBatch) (bool, error) {
+	hook.batch = func(b *colscan.ColBatch) (bool, error) {
 		if f != nil {
 			f.Apply(batchCols{b}, &b.Sel, &eval)
 		} else {
@@ -340,7 +344,7 @@ func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []type
 		}
 		return true, nil
 	}
-	return true, r.scanCols(s, env, left, hook, func(row access.Row, size int) (bool, error) {
+	return true, r.scanCols(s, env, left, hook, func(row codec.Row, size int) (bool, error) {
 		ok, err := holds(opt.Some(cond), row.Values, env)
 		if err != nil || !ok {
 			return err == nil, err
@@ -352,7 +356,7 @@ func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []type
 
 // markLate records that the scan s gave a row without the value of a late
 // column, when row is one.
-func (r *run) markLate(s *plan.Scan, row access.Row) {
+func (r *run) markLate(s *plan.Scan, row codec.Row) {
 	if row.LacksLate() {
 		r.lacksLate[s] = true
 	}
@@ -363,14 +367,14 @@ func (r *run) markLate(s *plan.Scan, row access.Row) {
 // for a row of a .cpart file that does not hold them. A scan marks such a
 // row before the row reaches the Materialize, and the rows lose the mark on
 // the way, so the Materialize reads each row with NULL in a late column
-// once the scan marked one (access.Materialize). A scan that marked none,
+// once the scan marked one (colscan.Materialize). A scan that marked none,
 // such as a scan of the KV Store or of the keys of an index, which can
 // leave out the primary key, gives each row with its values.
 func (r *run) materialize(n *plan.Materialize, env *bind.Env, left []types.Value, out emit) error {
 	t := r.table(n.Scan.Table.TableRef)
 	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		if r.lacksLate[n.Scan] {
-			if err := access.Materialize(r.tx.scanSource(), t, row, n.Late); err != nil {
+			if err := colscan.Materialize(r.tx.scanSource(), t, row, n.Late); err != nil {
 				return false, err
 			}
 		}

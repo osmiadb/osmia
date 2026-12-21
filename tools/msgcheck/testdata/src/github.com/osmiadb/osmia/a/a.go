@@ -270,7 +270,7 @@ func bypassRegressionChecks(ctx context.Context, v types.Value, sec config.Secre
 	// Field-taint whole-struct, method receiver, pointer aliasing, and error-to-any.
 	b := box{safe: 7, bad: v.AsInt64()}
 	_ = dberr.New(1, fmt.Sprintf("safe %d", b.safe))
-	_ = fmt.Errorf("box %+v", b)                        // want `is not the data of a value`
+	_ = fmt.Errorf("box %+v", b)                         // want `is not the data of a value`
 	_ = dberr.New(1, fmt.Sprintf("boxm %d", b.GetBad())) // want `is not the data of a value`
 	p := &b
 	_ = dberr.New(1, fmt.Sprintf("ptr safe %d", p.safe))
@@ -300,10 +300,10 @@ func bypassRegressionChecks(ctx context.Context, v types.Value, sec config.Secre
 	eh.err = badErr
 	eh.safeErr = errors.New("safe")
 	_ = dberr.Internal(eh.safeErr)
-	_ = dberr.Internal(&myErr{msg: v.AsString()}) // want `is not the data of a value`
-	_ = diskerr.Defect(eh.err)                    // want `is not the data of a value`
-	_ = diskerr.Outside(errs[0])                  // want `is not the data of a value`
-	_ = h.Stop(ctx, strErr(v.AsString()))         // want `is not the data of a value`
+	_ = dberr.Internal(&myErr{msg: v.AsString()})             // want `is not the data of a value`
+	_ = diskerr.Defect(eh.err)                                // want `is not the data of a value`
+	_ = diskerr.Outside(errs[0])                              // want `is not the data of a value`
+	_ = h.Stop(ctx, strErr(v.AsString()))                     // want `is not the data of a value`
 	errFn := func() error { return errors.New(v.AsString()) } // want `is not the data of a value`
 	_ = halt.Record(errFn())                                  // want `is not the data of a value`
 	_ = fmt.Errorf("wrap custom: %w", strErr(v.AsString()))   // want `is not the data of a value`
@@ -327,10 +327,10 @@ func bypassRegressionChecks(ctx context.Context, v types.Value, sec config.Secre
 	fnVar(1, 2, v.AsInt64())
 
 	// StreamHeader.Name and net/http.Header.
-	_ = fmt.Errorf("hdr name %s", ev.Headers[0].Name)          // want `is not the data of a value`
-	_ = fmt.Errorf("hdr val %v", hdr.Values("Authorization"))  // want `is not the data of a value`
-	_ = fmt.Errorf("hdr map %v", hdr["Authorization"])         // want `is not the data of a value`
-	_ = fmt.Errorf("hdr get %s", hdr.Get("Authorization"))     // want `is not the data of a value`
+	_ = fmt.Errorf("hdr name %s", ev.Headers[0].Name)         // want `is not the data of a value`
+	_ = fmt.Errorf("hdr val %v", hdr.Values("Authorization")) // want `is not the data of a value`
+	_ = fmt.Errorf("hdr map %v", hdr["Authorization"])        // want `is not the data of a value`
+	_ = fmt.Errorf("hdr get %s", hdr.Get("Authorization"))    // want `is not the data of a value`
 	_ = bdata
 }
 

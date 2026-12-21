@@ -1,6 +1,7 @@
 package access
 
 import (
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -10,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -27,7 +29,7 @@ func (r *countingLookupReader) Lookup(key []byte) ([]byte, bool, error) {
 
 func TestOrderScanUsedRowIDsCachesMissingCounterAndValue(t *testing.T) {
 	missing := &countingLookupReader{data: map[string][]byte{}}
-	sMissing := &orderScan{tx: TransactionalScan(missing, missing), tableID: 11, kt: keyspace.NoTenant()}
+	sMissing := &orderScan{tx: source.TransactionalScan(missing, missing), tableID: 11, kt: keyspace.NoTenant()}
 	got, err := sMissing.usedRowIDs()
 	if err != nil || got != 0 || missing.lookups != 1 {
 		t.Fatalf("first missing usedRowIDs = (%d, %v), lookups=%d; want (0, nil), 1", got, err, missing.lookups)
@@ -46,7 +48,7 @@ func TestOrderScanUsedRowIDsCachesMissingCounterAndValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	present := &countingLookupReader{data: map[string][]byte{string(key): rawCounter}}
-	sPresent := &orderScan{tx: TransactionalScan(present, present), tableID: 11, kt: keyspace.NoTenant()}
+	sPresent := &orderScan{tx: source.TransactionalScan(present, present), tableID: 11, kt: keyspace.NoTenant()}
 	got, err = sPresent.usedRowIDs()
 	if err != nil || got != 9 || present.lookups != 1 {
 		t.Fatalf("first present usedRowIDs = (%d, %v), lookups=%d; want (9, nil), 1", got, err, present.lookups)
@@ -58,9 +60,10 @@ func TestOrderScanUsedRowIDsCachesMissingCounterAndValue(t *testing.T) {
 }
 
 func TestSelectorRawSkipsOptionalAfterAndWorstCache(t *testing.T) {
+	vk, _ := codec.KeyKindOf(types.Int64)
 	col := orderCol{
-		spec:    bitmapIndexSpec{colType: types.Of(types.Int64)},
-		valKind: keyKinds[types.Int64],
+		spec:    codec.BitmapIndexSpec{ColType: types.Of(types.Int64)},
+		valKind: vk,
 	}
 	enc := func(n int64) []byte {
 		t.Helper()

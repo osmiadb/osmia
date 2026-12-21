@@ -532,6 +532,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 		"test/harness/sqlmodel imports internal/node; " + sqlmodelPolicy,
 		"test/harness/sqlmodel imports internal/server; " + sqlmodelPolicy,
 		"test/harness/sqlmodel imports test/harness; " + sqlmodelModulePolicy,
+		"test/harness/workload imports internal/queryprocessor/access; " + workloadPolicy,
 		"test/harness/workload imports internal/server; " + workloadPolicy,
 		"test/harness/workload imports internal/server/boot; " + workloadPolicy,
 		"test/harness/workload imports internal/node; " + workloadPolicy,
@@ -711,6 +712,7 @@ func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
 		},
 	}
 	want := []string{
+		"test/harness/check imports internal/queryprocessor/access; " + checkPolicy,
 		"test/harness/check imports internal/node; " + checkPolicy,
 		"test/harness/check imports internal/server; " + checkPolicy,
 		"test/harness/check imports internal/adjudicator; " + checkPolicy,

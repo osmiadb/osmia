@@ -3,6 +3,7 @@ package access
 import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -106,7 +107,7 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 // entries, of the row ID map, and of the counters of the tenant kt in the
 // table t.
 func tenantExtra(look catalog.Scan, acct *account.Statement, t *catalog.Table, kt keyspace.Tenant) (uint64, error) {
-	spans, err := tenantKeySpans(t, kt)
+	spans, err := codec.TenantKeySpans(t, kt)
 	if err != nil {
 		return 0, err
 	}

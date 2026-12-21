@@ -535,6 +535,11 @@ func (b *BatchRun) deleteRanges(spans []keyspace.Span, covers func(ref RowRef, r
 				delete(b.revValues, key)
 			}
 		}
+		for key := range b.counters {
+			if span.Contains([]byte(key)) {
+				delete(b.counters, key)
+			}
+		}
 		for key := range b.rowIDCounters {
 			if span.Contains([]byte(key)) {
 				delete(b.rowIDCounters, key)

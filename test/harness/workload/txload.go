@@ -405,7 +405,6 @@ func NewTxLoadWithPlanner(seed uint64) (TxLoad, *Planner) {
 		l.Workers = append(l.Workers, tw)
 	}
 	p.AddSkipMixOps(seedRand(seed, StreamSkipMix), &l)
-	AddDMLBlindspotOps(seedRand(seed, StreamDMLBlindspots), p, &l)
 	if len(l.Workers) >= 2 && len(p.Tenants) > 0 {
 		// Pair concurrent composite-LINK parent delete vs child insert and
 		// cross-link ORDER BY pagination vs concurrent mutations across workers
@@ -463,6 +462,7 @@ func NewTxLoadWithPlanner(seed uint64) (TxLoad, *Planner) {
 		l.Workers[0].Ops = slices.Insert(l.Workers[0].Ops, mid, BitmapMemProbeOp())
 	}
 	p.AddKeys(seed, &l)
+	AddDMLBlindspotOps(seedRand(seed, StreamDMLBlindspots), p, &l)
 	return l, p
 }
 

@@ -246,7 +246,13 @@ func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 				}
 			}
 			spec, err := checkcore.ReadOf(q)
-			if err != nil || len(spec.Order) == 0 {
+			var orderCols []checkcore.SortColumn
+			switch ord := spec.Order.(type) {
+			case checkcore.ColumnOrder:
+				orderCols = ord.Columns
+			case checkcore.NoOrder, checkcore.ExprOrder:
+			}
+			if err != nil || len(orderCols) == 0 {
 				// Observations reports a read of another form.
 				continue
 			}
@@ -254,7 +260,7 @@ func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 				// Paginated queries may omit ORDER BY columns from SELECT;
 				// their full order is verified against the reference model.
 				allPresent := true
-				for _, o := range spec.Order {
+				for _, o := range orderCols {
 					if slices.IndexFunc(res[j].Columns, func(col history.Column) bool { return col.Name == o.Name }) < 0 {
 						allPresent = false
 						break
@@ -264,7 +270,7 @@ func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 					continue
 				}
 			}
-			if problem := orderProblem(res[j], spec.Order); problem != "" {
+			if problem := orderProblem(res[j], orderCols); problem != "" {
 				findings.AddViolation("TX-3", "statement %d of operation %d returned its rows out of the order of its ORDER BY: %s", j, op.ID, problem)
 			}
 		}

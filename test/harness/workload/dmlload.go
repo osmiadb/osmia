@@ -2,6 +2,7 @@ package workload
 
 import (
 	"math/rand/v2"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -37,11 +38,22 @@ func DMLBlindspotFinalReads() []TxOp {
 }
 
 // AddDMLBlindspotOps appends deterministic DML and expression workload
-// operations to the data workers of l using its own PRNG stream so existing
-// worker streams and crash-load prefixes remain unchanged.
+// operations to the non-planned workers of l using its own PRNG stream so
+// existing worker streams and crash-load prefixes remain unchanged.
 func AddDMLBlindspotOps(rng *rand.Rand, p *Planner, l *TxLoad) {
 	if len(l.Workers) == 0 {
 		return
+	}
+	var targets []int
+	for w := range l.Workers {
+		if !slices.ContainsFunc(l.Workers[w].Ops, func(op TxOp) bool { return op.Planned }) {
+			targets = append(targets, w)
+		}
+	}
+	if len(targets) == 0 {
+		for w := range l.Workers {
+			targets = append(targets, w)
+		}
 	}
 	nextRaise := upseqRaiseBase
 	takeRaise := func() history.Value {
@@ -56,7 +68,7 @@ func AddDMLBlindspotOps(rng *rand.Rand, p *Planner, l *TxLoad) {
 	groups = append(groups, dmlOrderByExprOps(p))
 	groups = append(groups, dmlEmptyMapOps(p))
 	for i, ops := range groups {
-		w := i % len(l.Workers)
+		w := targets[i%len(targets)]
 		l.Workers[w].Ops = append(l.Workers[w].Ops, ops...)
 	}
 }

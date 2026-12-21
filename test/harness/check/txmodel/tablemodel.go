@@ -710,12 +710,18 @@ func (b *BatchRun) noteExplicitAutoRaises(s syntax.Statement, writes []sqlmodel.
 			if err != nil {
 				return err
 			}
-			b.counters[key] = true
 			raw, ok := b.ch.Counters[key]
 			if !ok {
+				if slices.ContainsFunc(b.ch.Ranges, func(dr logentry.TableDeleteRange) bool {
+					return (keyspace.Span{Start: dr.Lower, End: dr.Upper}).Contains([]byte(key))
+				}) {
+					continue
+				}
+				b.counters[key] = true
 				b.wrong = append(b.wrong, fmt.Sprintf("does not write the counter %x of AUTO_INCREMENT column %s after an explicit write of %d", key, col.Name, val))
 				continue
 			}
+			b.counters[key] = true
 			highest, err := codec.DecodeCounter(raw)
 			if err != nil {
 				return err

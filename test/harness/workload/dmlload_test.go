@@ -3,6 +3,9 @@ package workload_test
 import (
 	"errors"
 	"math/rand/v2"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -246,4 +249,209 @@ func TestDMLBlindspotOpsEvaluateInSQLModel(t *testing.T) {
 	if ex, ok := isolated.Workers[4].Ops[4].ExecuteTx(); !ok || ex.Mode != workload.BatchReadOnly() {
 		t.Fatalf("expected ReadOnlyExecuteTxOp for empty MAP[] read")
 	}
+
+	// Shape assertions: group 0's mixedRaise must pass a positive INT64
+	// DO UPDATE raise value (> 0) for seq, and every query in group 3 must
+	// order by at least one non-column expression.
+	mixedRaiseStep := isolated.Workers[0].Ops[0].Steps()[0]
+	parsedRaise, perr := syntax.Parse(mixedRaiseStep.SQL)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	ins, ok := parsedRaise.Statement.(*syntax.Insert)
+	if !ok || ins.OnConflict == nil {
+		t.Fatalf("group 0 op 0 is not INSERT ... ON CONFLICT: %q", mixedRaiseStep.SQL)
+	}
+	sawPositiveSeqRaise := false
+	for _, a := range ins.OnConflict.Set {
+		if a.Column.Name != "seq" {
+			continue
+		}
+		param, isParam := a.Value.(*syntax.Param)
+		if !isParam {
+			t.Fatalf("group 0 op 0 seq assignment = %T, want *syntax.Param", a.Value)
+		}
+		val, given := sqlmodel.ParamOf(mixedRaiseStep.Params, param)
+		if !given || val.Int64 == nil || *val.Int64 <= 0 {
+			t.Fatalf("group 0 op 0 seq raise param = (given=%t val=%#v), want INT64 > 0", given, val)
+		}
+		sawPositiveSeqRaise = true
+	}
+	if !sawPositiveSeqRaise {
+		t.Fatalf("group 0 op 0 has no positive seq raise assignment: %q", mixedRaiseStep.SQL)
+	}
+	for oi, op := range isolated.Workers[3].Ops {
+		step := op.Steps()[0]
+		pq, qerr := syntax.Parse(step.SQL)
+		if qerr != nil {
+			t.Fatal(qerr)
+		}
+		q, isQ := pq.Statement.(*syntax.Query)
+		if !isQ || len(q.OrderBy) == 0 {
+			t.Fatalf("group 3 op %d has no ORDER BY: %q", oi, step.SQL)
+		}
+		hasExprOrder := false
+		for _, item := range q.OrderBy {
+			if _, isCol := item.Expr.(*syntax.ColumnRef); !isCol {
+				hasExprOrder = true
+				break
+			}
+		}
+		if !hasExprOrder {
+			t.Fatalf("group 3 op %d ORDER BY has only column references, want an expression: %q", oi, step.SQL)
+		}
+	}
+}
+
+func TestAddDMLBlindspotOpsAppendsSuffixOnly(t *testing.T) {
+	l, p := workload.NewTxLoadWithPlanner(7)
+	// Setup must create and seed UpseqTable before workers run.
+	var sawCreate, sawSeed bool
+	for _, op := range l.Setup {
+		for _, step := range op.Steps() {
+			if step.SQL == workload.CreateUpseqTable {
+				sawCreate = true
+			}
+			if strings.Contains(step.SQL, "INSERT INTO "+workload.UpseqTable) {
+				sawSeed = true
+			}
+		}
+	}
+	if !sawCreate || !sawSeed {
+		t.Fatalf("Setup missing UpseqTable initialization: create=%t seed=%t", sawCreate, sawSeed)
+	}
+	// Verify NewTxLoadWithPlanner runs AddDMLBlindspotOps after AddKeys so no
+	// planned worker receives UpseqTable ops and no UpseqTable op receives an
+	// AddKeys idempotency key.
+	for wi, w := range l.Workers {
+		isPlanned := slices.ContainsFunc(w.Ops, func(op workload.TxOp) bool { return op.Planned })
+		for oi, op := range w.Ops {
+			touchesUpseq := slices.ContainsFunc(op.Steps(), func(step history.Step) bool {
+				return strings.Contains(step.SQL, workload.UpseqTable)
+			})
+			if !touchesUpseq {
+				continue
+			}
+			if isPlanned {
+				t.Fatalf("planned worker %d op %d unexpectedly touches %s", wi, oi, workload.UpseqTable)
+			}
+			if ex, ok := op.ExecuteTx(); ok && ex.Idempotency.IsSome() {
+				t.Fatalf("worker %d op %d on %s unexpectedly received ExecuteTx idempotency key", wi, oi, workload.UpseqTable)
+			}
+			if tx, ok := op.Transaction(); ok && tx.Idempotency.IsSome() {
+				t.Fatalf("worker %d op %d on %s unexpectedly received Transaction idempotency key", wi, oi, workload.UpseqTable)
+			}
+		}
+	}
+
+	// Capture every worker's ops and planner marker before calling
+	// AddDMLBlindspotOps directly, then assert exact prefix parity, untouched
+	// planned workers, and strictly newer markers on appended ops.
+	beforeOps := make([][]workload.TxOp, len(l.Workers))
+	isPlanned := make([]bool, len(l.Workers))
+	for wi, w := range l.Workers {
+		beforeOps[wi] = slices.Clone(w.Ops)
+		isPlanned[wi] = slices.ContainsFunc(w.Ops, func(op workload.TxOp) bool { return op.Planned })
+	}
+	beforeMarkers := p.Markers
+	rng := rand.New(rand.NewPCG(7, workload.StreamDMLBlindspots))
+	workload.AddDMLBlindspotOps(rng, p, &l)
+
+	appendedTotal := 0
+	for wi, w := range l.Workers {
+		prev := beforeOps[wi]
+		if len(w.Ops) < len(prev) {
+			t.Fatalf("worker %d shrank from %d to %d ops", wi, len(prev), len(w.Ops))
+		}
+		if !txOpsEqual(w.Ops[:len(prev)], prev) {
+			t.Fatalf("worker %d prefix was mutated by AddDMLBlindspotOps", wi)
+		}
+		if isPlanned[wi] && len(w.Ops) != len(prev) {
+			t.Fatalf("planned worker %d had %d ops appended by AddDMLBlindspotOps", wi, len(w.Ops)-len(prev))
+		}
+		for oi, op := range w.Ops[len(prev):] {
+			appendedTotal++
+			if m, marked := workload.OpMarker(op); marked && m <= beforeMarkers {
+				t.Fatalf("worker %d appended op %d has marker %d <= prior max %d", wi, oi, m, beforeMarkers)
+			}
+		}
+	}
+	if appendedTotal != 27 {
+		t.Fatalf("appended %d ops, want 27", appendedTotal)
+	}
+}
+
+func txOpsEqual(a, b []workload.TxOp) bool {
+	return equalValue(reflect.ValueOf(a), reflect.ValueOf(b))
+}
+
+func equalValue(a, b reflect.Value) bool {
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Func:
+		return a.IsNil() == b.IsNil() && a.Pointer() == b.Pointer()
+	case reflect.Interface, reflect.Pointer:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() == b.IsNil()
+		}
+		return equalValue(a.Elem(), b.Elem())
+	case reflect.Slice:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		for i := range a.Len() {
+			if !equalValue(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := range a.Len() {
+			if !equalValue(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !equalValue(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		iter := a.MapRange()
+		for iter.Next() {
+			bv := b.MapIndex(iter.Key())
+			if !bv.IsValid() || !equalValue(iter.Value(), bv) {
+				return false
+			}
+		}
+		return true
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return a.Float() == b.Float()
+	case reflect.Complex64, reflect.Complex128:
+		return a.Complex() == b.Complex()
+	case reflect.String:
+		return a.String() == b.String()
+	case reflect.Invalid:
+		return false
+	case reflect.Chan, reflect.UnsafePointer:
+		return a.Equal(b)
+	}
+	return false
 }

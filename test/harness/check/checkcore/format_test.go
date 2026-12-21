@@ -123,8 +123,8 @@ func TestReadOfHandlesOrderByExpressionOutsideSelectList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadOf returned error: %v", err)
 	}
-	if !spec.OrderHasExpr || len(spec.Order) != 0 {
-		t.Fatalf("ReadOf = (OrderHasExpr=%t Order=%v), want (true, nil)", spec.OrderHasExpr, spec.Order)
+	if _, ok := spec.Order.(checkcore.ExprOrder); !ok {
+		t.Fatalf("ReadOf.Order = %#v, want ExprOrder{}", spec.Order)
 	}
 	pPlain, perr := syntax.Parse("SELECT k FROM t0 ORDER BY k ASC")
 	if perr != nil {
@@ -134,7 +134,19 @@ func TestReadOfHandlesOrderByExpressionOutsideSelectList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadOf plain returned error: %v", err)
 	}
-	if plain.OrderHasExpr || len(plain.Order) != 1 || plain.Order[0].Name != "k" {
-		t.Fatalf("ReadOf plain = (OrderHasExpr=%t Order=%v), want (false, [k])", plain.OrderHasExpr, plain.Order)
+	colOrder, ok := plain.Order.(checkcore.ColumnOrder)
+	if !ok || len(colOrder.Columns) != 1 || colOrder.Columns[0].Name != "k" {
+		t.Fatalf("ReadOf plain.Order = %#v, want ColumnOrder{[k]}", plain.Order)
+	}
+	pNone, perr := syntax.Parse("SELECT k FROM t0")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	noneSpec, err := checkcore.ReadOf(pNone.Statement.(*syntax.Query))
+	if err != nil {
+		t.Fatalf("ReadOf none returned error: %v", err)
+	}
+	if _, ok := noneSpec.Order.(checkcore.NoOrder); !ok {
+		t.Fatalf("ReadOf none.Order = %#v, want NoOrder{}", noneSpec.Order)
 	}
 }

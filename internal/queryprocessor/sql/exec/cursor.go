@@ -4,7 +4,6 @@ import (
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -70,23 +69,8 @@ func (s *cursorSnapshot) idle() { s.busy = false }
 // A re-entrant read inside the callback falls back to OverlayReader.
 type cursorOverlay struct {
 	access.OverlayReader
-	occ  access.OCCRecorder
 	c    txn.ReadCursor
 	busy bool
-}
-
-func (t *cursorOverlay) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.occ.RecordReadRange(src, lower, upper); err != nil {
-		return err
-	}
-	return t.LookupRange(lower, upper, fn)
-}
-
-func (t *cursorOverlay) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := t.occ.RecordReadRange(src, lower, upper); err != nil {
-		return err
-	}
-	return t.LookupRangeReverse(lower, upper, fn)
 }
 
 func (t *cursorOverlay) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {

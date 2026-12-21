@@ -32,154 +32,113 @@ type ShardedSnapshotContext interface {
 	ShardViews() []ShardView
 }
 
-// ReadContext is the read context in which a statement runs: its scan and
-// event source, tenant, transaction time, catalog, and optional cross-shard
-// scatter views. It is constructed only by ReadOnly, ShardedReadOnly, or
-// Transactional, so a read-write transaction cannot enter the pure-snapshot
-// path and cross-shard scatter requires no runtime type assertion.
-type ReadContext struct {
-	backend readBackend
+// ReadContext is the sealed read context in which a statement runs: its scan
+// and event source, tenant, transaction time, catalog, and optional
+// cross-shard scatter views. It is constructed only by ReadOnly,
+// ShardedReadOnly, or Transactional, so a read-write transaction cannot enter
+// the pure-snapshot path and cross-shard scatter requires no runtime type
+// assertion.
+type ReadContext interface {
+	readContext()
+	Tenant() tenant.Key
+	Time() time.Time
+	Catalog() catalog.Reader
+	ShardViews() []ShardView
+	LookupRange(lower, upper []byte, fn func(key, value []byte) error) error
+	Columnar() (access.ColumnarSource, bool, error)
+	Cursor() (txn.ReadCursor, error)
+	scanSource() access.ScanSource
+	eventSource() access.EventScanSource
+	cursorScanSource(cur txn.ReadCursor) access.ScanSource
+	unrecorded() ReadContext
 }
 
 // ReadOnly returns a ReadContext backed by a pure immutable snapshot.
-// It panics if s is nil.
 func ReadOnly(s SnapshotContext) ReadContext {
-	if s == nil {
-		panic("exec.ReadOnly: snapshot context is nil")
-	}
-	return ReadContext{backend: snapshotBackend{s: s}}
+	return snapshotContext{s: s}
 }
 
 // ShardedReadOnly returns a ReadContext backed by a pure immutable snapshot
 // that may scatter cross-tenant work across per-shard views.
-// It panics if s is nil.
 func ShardedReadOnly(s ShardedSnapshotContext) ReadContext {
-	if s == nil {
-		panic("exec.ShardedReadOnly: sharded snapshot context is nil")
-	}
-	return ReadContext{backend: shardedSnapshotBackend{snapshotBackend: snapshotBackend{s: s}, shards: s}}
+	return shardedSnapshotContext{s: s, shards: s}
 }
 
 // Transactional returns a ReadContext backed by a read-write transaction with
 // uncommitted-write visibility and mandatory OCC read-set recording.
-// It panics if tx is nil.
 func Transactional(tx Txn) ReadContext {
-	if tx == nil {
-		panic("exec.Transactional: transaction is nil")
-	}
-	return ReadContext{backend: txnBackend{tx: tx}}
+	return txnContext{tx: tx}
 }
 
-func (c ReadContext) Tenant() tenant.Key      { return c.backend.tenant() }
-func (c ReadContext) Time() time.Time         { return c.backend.txTime() }
-func (c ReadContext) Catalog() catalog.Reader { return c.backend.catalog() }
-func (c ReadContext) ShardViews() []ShardView { return c.backend.shardViews() }
-func (c ReadContext) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.backend.lookupRange(lower, upper, fn)
-}
-func (c ReadContext) Columnar() (access.ColumnarSource, bool, error) { return c.backend.columnar() }
-func (c ReadContext) Cursor() (txn.ReadCursor, error)                { return c.backend.cursor() }
-func (c ReadContext) scanSource() access.ScanSource                  { return c.backend.scanSource() }
-func (c ReadContext) eventSource() access.EventScanSource            { return c.backend.eventSource() }
-func (c ReadContext) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
-	return c.backend.cursorScanSource(cur)
-}
-func (c ReadContext) unrecorded() ReadContext { return ReadContext{backend: c.backend.unrecorded()} }
+type snapshotContext struct{ s SnapshotContext }
 
-type readBackend interface {
-	readBackend()
-	tenant() tenant.Key
-	txTime() time.Time
-	catalog() catalog.Reader
-	shardViews() []ShardView
-	lookupRange(lower, upper []byte, fn func(key, value []byte) error) error
-	columnar() (access.ColumnarSource, bool, error)
-	cursor() (txn.ReadCursor, error)
-	scanSource() access.ScanSource
-	eventSource() access.EventScanSource
-	cursorScanSource(cur txn.ReadCursor) access.ScanSource
-	unrecorded() readBackend
+func (snapshotContext) readContext()              {}
+func (c snapshotContext) Tenant() tenant.Key      { return c.s.Tenant() }
+func (c snapshotContext) Time() time.Time         { return c.s.Time() }
+func (c snapshotContext) Catalog() catalog.Reader { return c.s.Catalog() }
+func (snapshotContext) ShardViews() []ShardView   { return nil }
+func (c snapshotContext) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.s.SnapshotLookupRange(lower, upper, fn)
 }
-
-type snapshotBackend struct{ s SnapshotContext }
-
-func (snapshotBackend) readBackend()              {}
-func (b snapshotBackend) tenant() tenant.Key      { return b.s.Tenant() }
-func (b snapshotBackend) txTime() time.Time       { return b.s.Time() }
-func (b snapshotBackend) catalog() catalog.Reader { return b.s.Catalog() }
-func (snapshotBackend) shardViews() []ShardView   { return nil }
-func (b snapshotBackend) lookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return b.s.SnapshotLookupRange(lower, upper, fn)
-}
-func (b snapshotBackend) columnar() (access.ColumnarSource, bool, error) {
-	cs, ok, err := b.s.SnapshotColumnar()
+func (c snapshotContext) Columnar() (access.ColumnarSource, bool, error) {
+	cs, ok, err := c.s.SnapshotColumnar()
 	if err != nil || !ok {
 		return nil, false, err
 	}
 	return access.ReadOnlyColumnar(cs), true, nil
 }
-func (b snapshotBackend) cursor() (txn.ReadCursor, error)     { return b.s.SnapshotCursor() }
-func (b snapshotBackend) scanSource() access.ScanSource       { return access.ReadOnlyScan(b.s) }
-func (b snapshotBackend) eventSource() access.EventScanSource { return access.ReadOnlyEventScan(b.s) }
-func (b snapshotBackend) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
-	return access.ReadOnlyScan(&cursorSnapshot{SnapshotReader: b.s, c: cur})
+func (c snapshotContext) Cursor() (txn.ReadCursor, error)     { return c.s.SnapshotCursor() }
+func (c snapshotContext) scanSource() access.ScanSource       { return access.ReadOnlyScan(c.s) }
+func (c snapshotContext) eventSource() access.EventScanSource { return access.ReadOnlyEventScan(c.s) }
+func (c snapshotContext) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
+	return access.ReadOnlyScan(&cursorSnapshot{SnapshotReader: c.s, c: cur})
 }
-func (b snapshotBackend) unrecorded() readBackend { return b }
+func (c snapshotContext) unrecorded() ReadContext { return c }
 
-type shardedSnapshotBackend struct {
-	snapshotBackend
+type shardedSnapshotContext struct {
+	snapshotContext
 	shards ShardedSnapshotContext
 }
 
-func (b shardedSnapshotBackend) shardViews() []ShardView { return b.shards.ShardViews() }
-func (b shardedSnapshotBackend) unrecorded() readBackend { return b }
+func (c shardedSnapshotContext) ShardViews() []ShardView { return c.shards.ShardViews() }
+func (c shardedSnapshotContext) unrecorded() ReadContext { return c }
 
-type txnBackend struct{ tx Txn }
+type txnContext struct{ tx Txn }
 
-func (txnBackend) readBackend()              {}
-func (b txnBackend) tenant() tenant.Key      { return b.tx.Tenant() }
-func (b txnBackend) txTime() time.Time       { return b.tx.Time() }
-func (b txnBackend) catalog() catalog.Reader { return b.tx.Catalog() }
-func (txnBackend) shardViews() []ShardView   { return nil }
-func (b txnBackend) lookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return b.tx.LookupRange(lower, upper, fn)
+func (txnContext) readContext()              {}
+func (c txnContext) Tenant() tenant.Key      { return c.tx.Tenant() }
+func (c txnContext) Time() time.Time         { return c.tx.Time() }
+func (c txnContext) Catalog() catalog.Reader { return c.tx.Catalog() }
+func (txnContext) ShardViews() []ShardView   { return nil }
+func (c txnContext) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.tx.LookupRange(lower, upper, fn)
 }
-func (b txnBackend) columnar() (access.ColumnarSource, bool, error) {
-	col, ok, err := b.tx.Columnar()
+func (c txnContext) Columnar() (access.ColumnarSource, bool, error) {
+	col, ok, err := c.tx.Columnar()
 	if err != nil || !ok {
 		return nil, false, err
 	}
 	return access.TransactionalColumnar(col), true, nil
 }
-func (b txnBackend) cursor() (txn.ReadCursor, error) { return b.tx.Cursor() }
-func (b txnBackend) scanSource() access.ScanSource   { return access.TransactionalScan(b.tx, b.tx) }
-func (b txnBackend) eventSource() access.EventScanSource {
-	return access.TransactionalEventScan(b.tx, b.tx)
+func (c txnContext) Cursor() (txn.ReadCursor, error) { return c.tx.Cursor() }
+func (c txnContext) scanSource() access.ScanSource   { return access.TransactionalScan(c.tx, c.tx) }
+func (c txnContext) eventSource() access.EventScanSource {
+	return access.TransactionalEventScan(c.tx, c.tx)
 }
-func (b txnBackend) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
-	return access.TransactionalScan(&cursorOverlay{OverlayReader: b.tx, occ: b.tx, c: cur}, b.tx)
+func (c txnContext) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
+	return access.TransactionalScan(&cursorOverlay{OverlayReader: c.tx, c: cur}, c.tx)
 }
-func (b txnBackend) unrecorded() readBackend { return unrecordedBackend{inner: b} }
+func (c txnContext) unrecorded() ReadContext { return unrecordedContext{tx: c.tx} }
 
-type unrecordedBackend struct{ inner txnBackend }
+type unrecordedContext struct{ txnContext }
 
-func (unrecordedBackend) readBackend()              {}
-func (b unrecordedBackend) tenant() tenant.Key      { return b.inner.tenant() }
-func (b unrecordedBackend) txTime() time.Time       { return b.inner.txTime() }
-func (b unrecordedBackend) catalog() catalog.Reader { return b.inner.catalog() }
-func (unrecordedBackend) shardViews() []ShardView   { return nil }
-func (b unrecordedBackend) lookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return b.inner.lookupRange(lower, upper, fn)
+func (c unrecordedContext) scanSource() access.ScanSource {
+	return access.UnrecordedEstimateScan(c.txnContext.scanSource())
 }
-func (b unrecordedBackend) columnar() (access.ColumnarSource, bool, error) {
-	return b.inner.columnar()
+func (c unrecordedContext) eventSource() access.EventScanSource {
+	return access.UnrecordedEstimateEventScan(c.txnContext.eventSource())
 }
-func (b unrecordedBackend) cursor() (txn.ReadCursor, error) { return b.inner.cursor() }
-func (b unrecordedBackend) scanSource() access.ScanSource   { return b.inner.scanSource().WithoutOCC() }
-func (b unrecordedBackend) eventSource() access.EventScanSource {
-	return b.inner.eventSource().WithoutEventOCC()
+func (c unrecordedContext) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
+	return access.UnrecordedEstimateScan(c.txnContext.cursorScanSource(cur))
 }
-func (b unrecordedBackend) cursorScanSource(cur txn.ReadCursor) access.ScanSource {
-	return b.inner.cursorScanSource(cur).WithoutOCC()
-}
-func (b unrecordedBackend) unrecorded() readBackend { return b }
+func (c unrecordedContext) unrecorded() ReadContext { return c }

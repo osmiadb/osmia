@@ -1,6 +1,7 @@
 package access
 
 import (
+	"errors"
 	"math"
 	"reflect"
 	"testing"
@@ -67,24 +68,12 @@ func (s *stubSnap) SnapshotColumnar() (txn.ColumnarSnapshot, bool, error) {
 }
 
 type spyOverlay struct {
-	gets, lookups, scans, ranges, revScans, revRanges, written int
+	lookups, ranges, revRanges, written, events, eventsAt int
 }
 
-func (o *spyOverlay) Get(catalog.ReadSource, []byte) ([]byte, bool, error) {
-	o.gets++
-	return nil, false, nil
-}
-func (o *spyOverlay) Scan(catalog.ReadSource, []byte, []byte, func(key, value []byte) error) error {
-	o.scans++
-	return nil
-}
 func (o *spyOverlay) Lookup([]byte) ([]byte, bool, error) {
 	o.lookups++
 	return nil, false, nil
-}
-func (o *spyOverlay) ScanReverse(catalog.ReadSource, []byte, []byte, func(key, value []byte) error) error {
-	o.revScans++
-	return nil
 }
 func (o *spyOverlay) LookupRange([]byte, []byte, func(key, value []byte) error) error {
 	o.ranges++
@@ -101,45 +90,32 @@ func (o *spyOverlay) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) 
 }
 func (o *spyOverlay) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
 func (o *spyOverlay) StreamEvent([]byte, uint64) ([]byte, error) {
+	o.events++
 	return nil, nil
 }
 func (o *spyOverlay) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
+	o.eventsAt++
 	return nil, nil
 }
 
 type spyOCC struct {
 	ranges, keys, reverse, remaining int
+	rangeErr, keyErr                 error
 }
 
-func (o *spyOCC) RecordReadRange(catalog.ReadSource, []byte, []byte) error { o.ranges++; return nil }
-func (o *spyOCC) RecordReadKey(catalog.ReadSource, []byte) error           { o.keys++; return nil }
+func (o *spyOCC) RecordReadRange(catalog.ReadSource, []byte, []byte) error {
+	o.ranges++
+	return o.rangeErr
+}
+func (o *spyOCC) RecordReadKey(catalog.ReadSource, []byte) error {
+	o.keys++
+	return o.keyErr
+}
 func (o *spyOCC) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	o.reverse++
 	return nil
 }
 func (o *spyOCC) RemainingReadRecord() int64 { o.remaining++; return 42 }
-
-func TestScanSourceConstructorsRejectNil(t *testing.T) {
-	ov := &spyOverlay{}
-	occ := &spyOCC{}
-	mustPanic := func(name string, fn func()) {
-		t.Helper()
-		defer func() {
-			if recover() == nil {
-				t.Errorf("%s did not panic on nil input", name)
-			}
-		}()
-		fn()
-	}
-	mustPanic("ReadOnlyScan(nil)", func() { ReadOnlyScan(nil) })
-	mustPanic("TransactionalScan(nil, occ)", func() { TransactionalScan(nil, occ) })
-	mustPanic("TransactionalScan(ov, nil)", func() { TransactionalScan(ov, nil) })
-	mustPanic("ReadOnlyEventScan(nil)", func() { ReadOnlyEventScan(nil) })
-	mustPanic("TransactionalEventScan(nil, occ)", func() { TransactionalEventScan(nil, occ) })
-	mustPanic("TransactionalEventScan(ov, nil)", func() { TransactionalEventScan(ov, nil) })
-	mustPanic("ReadOnlyColumnar(nil)", func() { ReadOnlyColumnar(nil) })
-	mustPanic("TransactionalColumnar(nil)", func() { TransactionalColumnar(nil) })
-}
 
 func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 	snap := &stubSnap{}
@@ -150,16 +126,13 @@ func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 	if err := ro.scan(nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := ro.scanReverse(nil, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
 	if ranged, err := ro.written(nil, opt.None[[]byte](), nil); err != nil || ranged {
 		t.Fatalf("readOnlyScan.written = (%t, %v), want (false, nil)", ranged, err)
 	}
 	if rem := ro.remainingReadRecord(); rem != math.MaxInt64 {
 		t.Fatalf("readOnlyScan.remainingReadRecord = %d, want MaxInt64", rem)
 	}
-	if snap.lookups != 1 || snap.ranges != 1 || snap.revRanges != 1 {
+	if snap.lookups != 1 || snap.ranges != 1 {
 		t.Fatalf("unexpected snapshot calls: %+v", *snap)
 	}
 
@@ -170,9 +143,6 @@ func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := tx.scan(nil, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.scanReverse(nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.recordReadRange(nil, nil, nil); err != nil {
@@ -190,21 +160,32 @@ func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 	if ranged, err := tx.written(nil, opt.None[[]byte](), nil); err != nil || !ranged {
 		t.Fatalf("transactionalScan.written = (%t, %v), want (true, nil)", ranged, err)
 	}
-	if ov.gets != 1 || ov.scans != 1 || ov.revScans != 1 || ov.written != 1 {
+	if ov.lookups != 1 || ov.ranges != 1 || ov.written != 1 {
 		t.Fatalf("unexpected overlay calls: %+v", *ov)
 	}
-	if occ.ranges != 1 || occ.keys != 1 || occ.reverse != 1 || occ.remaining != 1 {
+	if occ.keys != 2 || occ.ranges != 2 || occ.reverse != 1 || occ.remaining != 1 {
 		t.Fatalf("unexpected occ calls: %+v", *occ)
 	}
 
-	unrec := tx.WithoutOCC()
+	errKey := errors.New("key record failed")
+	errRange := errors.New("range record failed")
+	occ.keyErr, occ.rangeErr = errKey, errRange
+	if _, _, err := tx.get(nil, []byte("k")); !errors.Is(err, errKey) {
+		t.Fatalf("tx.get error = %v, want %v", err, errKey)
+	}
+	if err := tx.scan(nil, nil, nil, nil); !errors.Is(err, errRange) {
+		t.Fatalf("tx.scan error = %v, want %v", err, errRange)
+	}
+	if ov.lookups != 1 || ov.ranges != 1 {
+		t.Fatalf("overlay read ran after RecordRead error: %+v", *ov)
+	}
+	occ.keyErr, occ.rangeErr = nil, nil
+
+	unrec := UnrecordedEstimateScan(tx)
 	if _, _, err := unrec.get(nil, []byte("k")); err != nil {
 		t.Fatal(err)
 	}
 	if err := unrec.scan(nil, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := unrec.scanReverse(nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := unrec.recordReadRange(nil, nil, nil); err != nil {
@@ -219,10 +200,34 @@ func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 	if ranged, err := unrec.written(nil, opt.None[[]byte](), nil); err != nil || !ranged {
 		t.Fatalf("unrecordedOverlayScan.written = (%t, %v), want (true, nil)", ranged, err)
 	}
-	if ov.lookups != 1 || ov.ranges != 1 || ov.revRanges != 1 || ov.written != 2 {
+	if ov.lookups != 2 || ov.ranges != 2 || ov.written != 2 {
 		t.Fatalf("unexpected unrecorded overlay calls: %+v", *ov)
 	}
-	if occ.ranges != 1 || occ.keys != 1 || occ.reverse != 1 {
-		t.Fatalf("WithoutOCC recorded OCC calls: %+v", *occ)
+	if occ.ranges != 3 || occ.keys != 3 || occ.reverse != 1 {
+		t.Fatalf("UnrecordedEstimateScan recorded OCC calls: %+v", *occ)
+	}
+
+	evTx := TransactionalEventScan(ov, occ)
+	evUnrec := UnrecordedEstimateEventScan(evTx)
+	if _, _, err := evUnrec.get(nil, []byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	if err := evUnrec.scan(nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evUnrec.streamEvent([]byte("k"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evUnrec.streamEventAt(1, []byte("k"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if ov.lookups != 3 || ov.ranges != 3 || ov.events != 1 || ov.eventsAt != 1 {
+		t.Fatalf("unexpected unrecorded event overlay calls: %+v", *ov)
+	}
+	if occ.ranges != 3 || occ.keys != 3 {
+		t.Fatalf("UnrecordedEstimateEventScan recorded OCC calls: %+v", *occ)
+	}
+	if _, ok := UnrecordedEstimateScan(evTx).(EventScanSource); !ok {
+		t.Fatal("UnrecordedEstimateScan downgraded EventScanSource")
 	}
 }

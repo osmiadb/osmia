@@ -216,6 +216,7 @@ type OCCRecorder interface {
 // Reader is a transactional read view combining uncommitted-write overlay
 // reads with OCC read-set recording. A Reader has no method that writes.
 type Reader interface {
+	KVReader
 	OverlayReader
 	OCCRecorder
 }

@@ -98,7 +98,7 @@ func slot(k int) bind.EvalExpr { return new(bind.Expr).Stored(k).AsEval() }
 // newRunOf returns a statement with the nodes subqueries of its subqueries.
 func newRunOf(t *testing.T, subqueries ...plan.Node) *run {
 	r := sortRun(t, func() error { return nil })
-	r.statement = newStatement(ReadContext{}, nil, nil, subqueries)
+	r.statement = newStatement(nil, nil, nil, subqueries)
 	return r
 }
 

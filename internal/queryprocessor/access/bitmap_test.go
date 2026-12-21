@@ -2062,14 +2062,18 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		if want := []int64{4, 5}; !slices.Equal(gotIDs, want) {
 			t.Fatalf("gotIDs = %v, want %v", gotIDs, want)
 		}
+		itemsRowPrefix, err := tablekey.TableRowPrefix(items.Def.ID, keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
 		tableRowLookups := 0
 		for k, cnt := range tx.lookupCounts {
-			if kind, ok := keys.KindOf([]byte(k)); ok && kind == keys.TableRow {
+			if bytes.HasPrefix([]byte(k), itemsRowPrefix) {
 				tableRowLookups += cnt
 			}
 		}
 		if tableRowLookups != 2 {
-			t.Fatalf("table_row lookups = %d, want 2 (only matched items, not rejected items)", tableRowLookups)
+			t.Fatalf("items table_row lookups = %d, want 2 (only matched items, not rejected items)", tableRowLookups)
 		}
 
 		// Paginated lookahead: probeBytes from the lookahead row must not be charged into ScannedBytes.

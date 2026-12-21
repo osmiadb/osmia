@@ -258,7 +258,7 @@ func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) 
 		if err != nil || !ok {
 			return err
 		}
-		return access.Scan(r.tx.scanSource().WithoutOCC(), scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {
+		return access.Scan(r.tx.unrecorded().scanSource(), scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {
 			return row(), nil
 		})
 	}))
@@ -288,7 +288,7 @@ func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *b
 				opts.Boundary = b
 			}
 		}
-		_, err = access.ScanPage(r.tx.scanSource().WithoutOCC(), scope, r.table(s.Table.TableRef), rng, s, opts, func(access.Row, int) (access.PageAction, error) {
+		_, err = access.ScanPage(r.tx.unrecorded().scanSource(), scope, r.table(s.Table.TableRef), rng, s, opts, func(access.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
@@ -325,7 +325,7 @@ func (r *run) chooseBitmapSemis(s *plan.Scan, local access.BitmapPredicate, semi
 			if err != nil {
 				return 0, false, err
 			}
-			return count(r.tx.scanSource().WithoutOCC(), scope, w, limit)
+			return count(r.tx.unrecorded().scanSource(), scope, w, limit)
 		})
 		if err != nil {
 			return nil, err

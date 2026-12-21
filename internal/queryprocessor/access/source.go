@@ -34,7 +34,20 @@ type EventSnapshotReader interface {
 // OverlayReader reads transactional snapshot state overlaid with the
 // transaction's uncommitted writes, without OCC read-set recording.
 type OverlayReader interface {
-	KVReader
+	// Lookup returns the value at key, as Txn.Lookup does, and adds nothing
+	// to the reads of the transaction.
+	Lookup(key []byte) (value []byte, found bool, err error)
+	// LookupRange calls fn with each key from lower up to upper and its
+	// value, in key order, without adding the range to the reads of the
+	// transaction.
+	LookupRange(lower, upper []byte, fn func(key, value []byte) error) error
+	// LookupRangeReverse calls fn with each key from lower up to upper and
+	// its value, in reverse key order, without adding the range to the reads
+	// of the transaction.
+	LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error
+	// Cursor returns a ReadCursor whose reads are LookupRange reads of the
+	// transaction. The caller closes it.
+	Cursor() (txn.ReadCursor, error)
 	// Written calls fn with each key from lower up to upper that the
 	// transaction wrote, as txn.Tx.Written does.
 	Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error)
@@ -68,21 +81,14 @@ type ColumnarSource interface {
 }
 
 // ReadOnlyColumnar returns a ColumnarSource backed by an immutable snapshot
-// projection. It panics if snap is nil.
+// projection.
 func ReadOnlyColumnar(snap txn.ColumnarSnapshot) ColumnarSource {
-	if snap == nil {
-		panic("access.ReadOnlyColumnar: columnar snapshot is nil")
-	}
 	return readOnlyColumnar{snap: snap}
 }
 
 // TransactionalColumnar returns a ColumnarSource backed by a transactional
-// columnar projection with uncommitted-write visibility. It panics if col is
-// nil.
+// columnar projection with uncommitted-write visibility.
 func TransactionalColumnar(col txn.Columnar) ColumnarSource {
-	if col == nil {
-		panic("access.TransactionalColumnar: transactional columnar is nil")
-	}
 	return txColumnar{col: col}
 }
 
@@ -123,39 +129,45 @@ type ScanSource interface {
 	cursor() (txn.ReadCursor, error)
 	get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
 	scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
-	scanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
 	recordReadRange(src catalog.ReadSource, lower, upper []byte) error
 	recordReadKey(src catalog.ReadSource, key []byte) error
 	recordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error
 	remainingReadRecord() int64
 	written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error)
-	columnar() (ColumnarSource, bool, error)
-	// WithoutOCC returns a ScanSource over the same state that records no OCC
-	// reads while preserving uncommitted-write visibility for transactional
-	// sources. Use only for cardinality estimation and non-committed probes.
-	WithoutOCC() ScanSource
 }
 
 // ReadOnlyScan returns a ScanSource backed by an immutable snapshot reader.
-// It panics if snap is nil.
 func ReadOnlyScan(snap SnapshotReader) ScanSource {
-	if snap == nil {
-		panic("access.ReadOnlyScan: snapshot reader is nil")
-	}
 	return readOnlyScan{snap: snap}
 }
 
 // TransactionalScan returns a ScanSource backed by a transactional overlay
-// reader paired with a mandatory OCC read-set recorder. It panics if overlay
-// or occ is nil.
+// reader paired with a mandatory OCC read-set recorder.
 func TransactionalScan(overlay OverlayReader, occ OCCRecorder) ScanSource {
-	if overlay == nil {
-		panic("access.TransactionalScan: overlay reader is nil")
-	}
-	if occ == nil {
-		panic("access.TransactionalScan: OCC recorder is nil")
-	}
 	return transactionalScan{overlay: overlay, occ: occ}
+}
+
+// UnrecordedEstimateScan returns a ScanSource over the same state as src that
+// records no OCC reads while preserving uncommitted-write visibility for
+// transactional sources. An EventScanSource stays an EventScanSource. Use only
+// for cardinality estimation and non-committed probes.
+func UnrecordedEstimateScan(src ScanSource) ScanSource {
+	switch s := src.(type) {
+	case readOnlyScan:
+		return s
+	case transactionalScan:
+		return unrecordedOverlayScan{overlay: s.overlay}
+	case unrecordedOverlayScan:
+		return s
+	case readOnlyEventScan:
+		return s
+	case transactionalEventScan:
+		return unrecordedEventScan{overlay: s.overlay, ev: s.ev}
+	case unrecordedEventScan:
+		return s
+	default:
+		return nil
+	}
 }
 
 type readOnlyScan struct{ snap SnapshotReader }
@@ -177,9 +189,6 @@ func (s readOnlyScan) get(_ catalog.ReadSource, key []byte) ([]byte, bool, error
 func (s readOnlyScan) scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return s.snap.SnapshotLookupRange(lower, upper, fn)
 }
-func (s readOnlyScan) scanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return s.snap.SnapshotLookupRangeReverse(lower, upper, fn)
-}
 func (readOnlyScan) recordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
 func (readOnlyScan) recordReadKey(catalog.ReadSource, []byte) error           { return nil }
 func (readOnlyScan) recordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
@@ -189,14 +198,6 @@ func (readOnlyScan) remainingReadRecord() int64 { return math.MaxInt64 }
 func (readOnlyScan) written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
-func (s readOnlyScan) columnar() (ColumnarSource, bool, error) {
-	cs, ok, err := s.snap.SnapshotColumnar()
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	return ReadOnlyColumnar(cs), true, nil
-}
-func (s readOnlyScan) WithoutOCC() ScanSource { return s }
 
 type transactionalScan struct {
 	overlay OverlayReader
@@ -215,13 +216,16 @@ func (s transactionalScan) lookupRangeReverse(lower, upper []byte, fn func(key, 
 }
 func (s transactionalScan) cursor() (txn.ReadCursor, error) { return s.overlay.Cursor() }
 func (s transactionalScan) get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
-	return s.overlay.Get(src, key)
+	if err := s.occ.RecordReadKey(src, key); err != nil {
+		return nil, false, err
+	}
+	return s.overlay.Lookup(key)
 }
 func (s transactionalScan) scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return s.overlay.Scan(src, lower, upper, fn)
-}
-func (s transactionalScan) scanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return s.overlay.ScanReverse(src, lower, upper, fn)
+	if err := s.occ.RecordReadRange(src, lower, upper); err != nil {
+		return err
+	}
+	return s.overlay.LookupRange(lower, upper, fn)
 }
 func (s transactionalScan) recordReadRange(src catalog.ReadSource, lower, upper []byte) error {
 	return s.occ.RecordReadRange(src, lower, upper)
@@ -235,16 +239,6 @@ func (s transactionalScan) recordReadReverseBitmap(src catalog.ReadSource, table
 func (s transactionalScan) remainingReadRecord() int64 { return s.occ.RemainingReadRecord() }
 func (s transactionalScan) written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (bool, error) {
 	return s.overlay.Written(lower, upper, fn)
-}
-func (s transactionalScan) columnar() (ColumnarSource, bool, error) {
-	col, ok, err := s.overlay.Columnar()
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	return TransactionalColumnar(col), true, nil
-}
-func (s transactionalScan) WithoutOCC() ScanSource {
-	return unrecordedOverlayScan{overlay: s.overlay}
 }
 
 type unrecordedOverlayScan struct{ overlay OverlayReader }
@@ -266,9 +260,6 @@ func (s unrecordedOverlayScan) get(_ catalog.ReadSource, key []byte) ([]byte, bo
 func (s unrecordedOverlayScan) scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return s.overlay.LookupRange(lower, upper, fn)
 }
-func (s unrecordedOverlayScan) scanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return s.overlay.LookupRangeReverse(lower, upper, fn)
-}
 func (unrecordedOverlayScan) recordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
 func (unrecordedOverlayScan) recordReadKey(catalog.ReadSource, []byte) error           { return nil }
 func (unrecordedOverlayScan) recordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
@@ -278,14 +269,6 @@ func (unrecordedOverlayScan) remainingReadRecord() int64 { return math.MaxInt64 
 func (s unrecordedOverlayScan) written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (bool, error) {
 	return s.overlay.Written(lower, upper, fn)
 }
-func (s unrecordedOverlayScan) columnar() (ColumnarSource, bool, error) {
-	col, ok, err := s.overlay.Columnar()
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	return TransactionalColumnar(col), true, nil
-}
-func (s unrecordedOverlayScan) WithoutOCC() ScanSource { return s }
 
 // EventScanSource extends ScanSource with Stream event reads.
 type EventScanSource interface {
@@ -293,34 +276,34 @@ type EventScanSource interface {
 	eventScanSource()
 	streamEvent(key []byte, pos uint64) ([]byte, error)
 	streamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
-	// WithoutEventOCC returns an EventScanSource over the same state that
-	// records no OCC reads while preserving uncommitted-write visibility for
-	// transactional sources.
-	WithoutEventOCC() EventScanSource
 }
 
 // ReadOnlyEventScan returns an EventScanSource backed by an immutable
-// snapshot event reader. It panics if snap is nil.
+// snapshot event reader.
 func ReadOnlyEventScan(snap EventSnapshotReader) EventScanSource {
-	if snap == nil {
-		panic("access.ReadOnlyEventScan: event snapshot reader is nil")
-	}
 	return readOnlyEventScan{readOnlyScan: readOnlyScan{snap: snap}, snap: snap}
 }
 
 // TransactionalEventScan returns an EventScanSource backed by a
 // transactional event overlay paired with a mandatory OCC read-set recorder.
-// It panics if overlay or occ is nil.
 func TransactionalEventScan(overlay EventOverlayReader, occ OCCRecorder) EventScanSource {
-	if overlay == nil {
-		panic("access.TransactionalEventScan: event overlay reader is nil")
-	}
-	if occ == nil {
-		panic("access.TransactionalEventScan: OCC recorder is nil")
-	}
-	return transactionalEventScan{
-		transactionalScan: transactionalScan{overlay: overlay, occ: occ},
-		ev:                overlay,
+	return transactionalEventScan{overlay: overlay, occ: occ, ev: overlay}
+}
+
+// UnrecordedEstimateEventScan returns an EventScanSource over the same state
+// as src that records no OCC reads while preserving uncommitted-write
+// visibility for transactional sources. Use only for cardinality estimation
+// and non-committed probes.
+func UnrecordedEstimateEventScan(src EventScanSource) EventScanSource {
+	switch s := src.(type) {
+	case readOnlyEventScan:
+		return s
+	case transactionalEventScan:
+		return unrecordedEventScan{overlay: s.overlay, ev: s.ev}
+	case unrecordedEventScan:
+		return s
+	default:
+		return nil
 	}
 }
 
@@ -336,7 +319,6 @@ func (s readOnlyEventScan) streamEvent(key []byte, pos uint64) ([]byte, error) {
 func (s readOnlyEventScan) streamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
 	return s.snap.StreamEventAt(streamID, key, pos)
 }
-func (s readOnlyEventScan) WithoutEventOCC() EventScanSource { return s }
 
 type transactionalEventScan struct {
 	transactionalScan
@@ -349,12 +331,6 @@ func (s transactionalEventScan) streamEvent(key []byte, pos uint64) ([]byte, err
 }
 func (s transactionalEventScan) streamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
 	return s.ev.StreamEventAt(streamID, key, pos)
-}
-func (s transactionalEventScan) WithoutEventOCC() EventScanSource {
-	return unrecordedEventScan{
-		unrecordedOverlayScan: unrecordedOverlayScan{overlay: s.overlay},
-		ev:                    s.ev,
-	}
 }
 
 type unrecordedEventScan struct {
@@ -369,4 +345,3 @@ func (s unrecordedEventScan) streamEvent(key []byte, pos uint64) ([]byte, error)
 func (s unrecordedEventScan) streamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
 	return s.ev.StreamEventAt(streamID, key, pos)
 }
-func (s unrecordedEventScan) WithoutEventOCC() EventScanSource { return s }

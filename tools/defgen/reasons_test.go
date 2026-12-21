@@ -5,31 +5,30 @@ import (
 	"os"
 	"testing"
 
-	"google.golang.org/protobuf/reflect/protoregistry"
+	"github.com/osmiadb/osmia/tools/defgen/internal/emitspec"
 )
 
-const reasonsSchemaFile = "proto/osmia/defs/v1/reasons.proto"
+const (
+	reasonsPath       = "defs/reasons.txtpb"
+	reasonsSchemaFile = "proto/osmia/defs/v1/reasons.proto"
+)
 
 func TestChangeInTheListOfErrors(t *testing.T) {
 	t.Parallel()
 	dir := generatedTree(t)
-	before, err := exportOutputs(os.DirFS(dir), func() (*protoregistry.Files, error) {
-		files, _ := schemasOf(t, dir)
-		return files, nil
-	})
+	files, _ := schemasOf(t, dir)
+	_, before, err := emitBundle(os.DirFS(dir), files)
 	if err != nil {
-		t.Fatalf("exportOutputs before edit: %v", err)
+		t.Fatalf("emitBundle before edit: %v", err)
 	}
 	replace(t, dir, reasonsPath, "retry: RETRY_IF_IDEMPOTENCY_KEY", "retry: RETRY_NEVER")
-	after, err := exportOutputs(os.DirFS(dir), func() (*protoregistry.Files, error) {
-		files, _ := schemasOf(t, dir)
-		return files, nil
-	})
+	files, _ = schemasOf(t, dir)
+	_, after, err := emitBundle(os.DirFS(dir), files)
 	if err != nil {
-		t.Fatalf("exportOutputs after retry edit: %v", err)
+		t.Fatalf("emitBundle after retry edit: %v", err)
 	}
-	if bytes.Equal(before[specJSONFile], after[specJSONFile]) {
-		t.Errorf("%s did not change after a retry change in %s", specJSONFile, reasonsPath)
+	if bytes.Equal(before[emitspec.FileName], after[emitspec.FileName]) {
+		t.Errorf("%s did not change after a retry change in %s", emitspec.FileName, reasonsPath)
 	}
 
 	replace(t, dir, reasonsPath, "code: ABORTED", "code: UNAVAILABLE")

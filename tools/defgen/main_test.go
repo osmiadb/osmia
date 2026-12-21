@@ -17,6 +17,7 @@ import (
 
 	"github.com/bufbuild/protocompile"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -133,7 +134,7 @@ func setUp(dir string) (err error) {
 	if err := bufGenerate(tmp, bufOutputs); err != nil {
 		return err
 	}
-	want, err := listOutputs(root, func() (*protoregistry.Files, error) { return repoSchemas, nil })
+	want, _, err := emitBundle(root, repoSchemas)
 	if err != nil {
 		return err
 	}
@@ -163,7 +164,7 @@ func newTree(t *testing.T) string {
 func sourceTree(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	for _, sub := range []string{defsDir, protoDir} {
+	for _, sub := range []string{model.DefsDir, protoDir} {
 		if err := copyDir(filepath.Join(repoDir, sub), filepath.Join(dir, sub)); err != nil {
 			t.Fatal(err)
 		}
@@ -306,15 +307,13 @@ func compile(ctx context.Context, protos map[string][]byte) (*protoregistry.File
 	return protodesc.NewFiles(&set)
 }
 
-// listOutputsOf calls the code of defgen that reads and checks the lists and
-// the documents of the tree in dir. It returns the outputs that they give,
-// or the error.
+// listOutputsOf calls the production emit path on the sources in dir and
+// returns its Go outputs or error.
 func listOutputsOf(t *testing.T, dir string) (outputs, error) {
 	t.Helper()
-	return listOutputs(os.DirFS(dir), func() (*protoregistry.Files, error) {
-		files, _ := schemasOf(t, dir)
-		return files, nil
-	})
+	files, _ := schemasOf(t, dir)
+	want, _, err := emitBundle(os.DirFS(dir), files)
+	return want, err
 }
 
 // wantRefused fails the test unless the code of defgen refuses the sources of
@@ -1579,4 +1578,99 @@ func takeLocations(fd *descriptorpb.FileDescriptorProto) []*descriptorpb.SourceC
 		return slices.Compare(a.GetSpan(), b.GetSpan())
 	})
 	return locations
+}
+
+type countingFS struct {
+	fsys  fs.FS
+	reads map[string]int
+}
+
+func (c *countingFS) Open(name string) (fs.File, error) {
+	if strings.HasPrefix(name, model.DefsDir+"/") && strings.HasSuffix(name, ".txtpb") {
+		c.reads[name]++
+	}
+	return c.fsys.Open(name)
+}
+
+func (c *countingFS) Glob(pattern string) ([]string, error) {
+	return fs.Glob(c.fsys, pattern)
+}
+
+func TestLoadReadsEachDefFileOnce(t *testing.T) {
+	t.Parallel()
+	cfs := &countingFS{fsys: os.DirFS(repoDir), reads: map[string]int{}}
+	bundle, err := model.Load(cfs, repoSchemas)
+	if err != nil {
+		t.Fatalf("model.Load: %v", err)
+	}
+	if len(bundle.Docs()) == 0 {
+		t.Fatal("model.Load returned no docs")
+	}
+	for _, doc := range bundle.Docs() {
+		if got := cfs.reads[doc.Path()]; got != 1 {
+			t.Errorf("%s was opened %d times during model.Load, want 1", doc.Path(), got)
+		}
+	}
+	if len(cfs.reads) != len(bundle.Docs()) {
+		t.Errorf("opened %d distinct def files, bundle has %d docs", len(cfs.reads), len(bundle.Docs()))
+	}
+}
+
+func TestBundleImmutability(t *testing.T) {
+	t.Parallel()
+	bundle, err := model.Load(os.DirFS(repoDir), repoSchemas)
+	if err != nil {
+		t.Fatalf("model.Load: %v", err)
+	}
+
+	wantPath := bundle.Docs()[0].Path()
+	docsCopy := bundle.Docs()
+	docsCopy[0] = model.SourceDoc{}
+	if got := bundle.Docs()[0].Path(); got != wantPath {
+		t.Errorf("mutating Docs slice changed Bundle: got %q, want %q", got, wantPath)
+	}
+
+	// Clearing retired on one cloned message must not disturb another clone or emit.
+	var docWithRetired model.SourceDoc
+	for _, d := range bundle.Docs() {
+		if d.Name() == "keys" {
+			docWithRetired = d
+			break
+		}
+	}
+	if docWithRetired.Name() == "" {
+		t.Fatal("keys doc missing")
+	}
+	msg1 := docWithRetired.CloneMessage()
+	rf := docWithRetired.Descriptor().Fields().ByName(model.RetiredField)
+	beforeLen := msg1.Get(rf).List().Len()
+	if beforeLen == 0 {
+		t.Fatal("keys doc has no retired entries; cannot test CloneMessage isolation")
+	}
+	msg1.Clear(rf)
+	msg2 := docWithRetired.CloneMessage()
+	if got := msg2.Get(rf).List().Len(); got != beforeLen {
+		t.Errorf("clearing retired on CloneMessage affected another clone: got %d, want %d", got, beforeLen)
+	}
+
+	// Mutating KeyKind slices returned by Tag() must not mutate either the
+	// KeyKind value itself or Bundle.
+	keys, ok := bundle.Keys()
+	if !ok {
+		t.Fatal("keys list missing from Bundle")
+	}
+	kind := keys.Kinds()[0]
+	wantTag := bytes.Clone(kind.Tag())
+	kMut := kind.Tag()
+	kMut[0] ^= 0xff
+	if got := kind.Tag(); !bytes.Equal(got, wantTag) {
+		t.Errorf("mutating KeyKind.Tag changed KeyKind: got %x, want %x", got, wantTag)
+	}
+	keysAfter, ok := bundle.Keys()
+	if !ok {
+		t.Fatal("keys list missing from Bundle after mutation")
+	}
+	if got := keysAfter.Kinds()[0].Tag(); !bytes.Equal(got, wantTag) {
+		t.Errorf("mutating KeyKind.Tag changed Bundle: got %x, want %x", got, wantTag)
+	}
 }

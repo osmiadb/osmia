@@ -3,9 +3,14 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/osmiadb/osmia/tools/defgen/internal/model"
 )
 
-const sqlTypesSchemaFile = "proto/osmia/defs/v1/sqltypes.proto"
+const (
+	sqlTypesPath       = model.SQLTypesPath
+	sqlTypesSchemaFile = "proto/osmia/defs/v1/sqltypes.proto"
+)
 
 // edit returns an edit of a tree that replaces old with new in the file
 // name. old is the first match in the file.

@@ -41,7 +41,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/tools/defgen/internal/emitgo"
+	"github.com/osmiadb/osmia/tools/defgen/internal/emitspec"
+	"github.com/osmiadb/osmia/tools/defgen/internal/emittm"
+	"github.com/osmiadb/osmia/tools/defgen/internal/model"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 const (
@@ -55,6 +62,10 @@ var generatedDirs = []string{"internal/gen"}
 
 // generatedRE matches the line that marks a generated Go file.
 var generatedRE = regexp.MustCompile(`^// Code generated .* DO NOT EDIT\.$`)
+
+// outputs maps the slash-separated path of each output, from the root, to the
+// content that the file must have.
+type outputs map[string][]byte
 
 func main() {
 	var out strings.Builder
@@ -114,10 +125,6 @@ func generateChanges() ([]change, error) {
 	return changes(root, want)
 }
 
-// outputs maps the slash-separated path of each output, from the root, to the
-// content that the file must have.
-type outputs map[string][]byte
-
 // generate makes every output in memory, from the sources in root. It writes
 // only to a temporary directory, which it removes.
 func generate(root fs.FS) (_ outputs, err error) {
@@ -131,22 +138,12 @@ func generate(root fs.FS) (_ outputs, err error) {
 		}
 	}()
 
-	var cached *protoregistry.Files
-	schemas := func() (*protoregistry.Files, error) {
-		if cached == nil {
-			var serr error
-			cached, serr = buildSchemas(tmp)
-			if serr != nil {
-				return nil, serr
-			}
-		}
-		return cached, nil
-	}
-	want, err := listOutputs(root, schemas)
+	files, err := buildSchemas(tmp)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := exportOutputs(root, schemas); err != nil {
+	want, _, err := emitBundle(root, files)
+	if err != nil {
 		return nil, err
 	}
 	if err := bufGenerate(tmp, want); err != nil {
@@ -155,23 +152,88 @@ func generate(root fs.FS) (_ outputs, err error) {
 	return want, nil
 }
 
-// listOutputs reads and checks every list of root, and returns the Go code of
-// each list. When root has a list, listOutputs calls schemas for the compiled
-// Protobuf files of the buf workspace.
-func listOutputs(root fs.FS, schemas func() (*protoregistry.Files, error)) (outputs, error) {
-	lists, err := readLists(root, schemas)
+// writeExport validates all sources in the current repository directory and
+// writes osmia-sql.tmLanguage.json and osmia-spec.json into dir.
+func writeExport(dir string, out *strings.Builder) (err error) {
+	tmp, err := os.MkdirTemp("", "defgen-export-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := os.RemoveAll(tmp); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
+
+	schemas, err := buildSchemas(tmp)
+	if err != nil {
+		return err
+	}
+	_, files, err := emitBundle(os.DirFS("."), schemas)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		dst := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.WriteFile(dst, files[name], 0o644); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(out, "defgen: wrote %s\n", filepath.ToSlash(dst))
+	}
+	return nil
+}
+
+// emitBundle reads and validates every list and Protobuf schema of root,
+// returning the generated Go outputs and the release export JSON files.
+func emitBundle(root fs.FS, files *protoregistry.Files) (goOut, exportOut outputs, err error) {
+	bundle, err := model.Load(root, files)
+	if err != nil {
+		return nil, nil, err
+	}
+	goOut, err = emitgo.Emit(bundle)
+	if err != nil {
+		return nil, nil, err
+	}
+	exportOut, err = exportFromBundle(bundle)
+	if err != nil {
+		return nil, nil, err
+	}
+	return goOut, exportOut, nil
+}
+
+func exportFromBundle(bundle *model.Bundle) (outputs, error) {
+	tmData, err := emittm.Emit(bundle)
 	if err != nil {
 		return nil, err
 	}
-	want := outputs{}
-	for _, l := range lists {
-		files, err := l.goFiles()
-		if err != nil {
-			return nil, err
-		}
-		maps.Copy(want, files)
+	specData, err := emitspec.Emit(bundle)
+	if err != nil {
+		return nil, err
 	}
-	return want, nil
+	return outputs{
+		emittm.FileName:   tmData,
+		emitspec.FileName: specData,
+	}, nil
+}
+
+// buildSchemas compiles every Protobuf file of the buf workspace.
+func buildSchemas(tmp string) (*protoregistry.Files, error) {
+	out := filepath.Join(tmp, "schemas.binpb")
+	if err := goTool("buf", "build", "--as-file-descriptor-set", "--output", out); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		return nil, err
+	}
+	var set descriptorpb.FileDescriptorSet
+	if err := proto.Unmarshal(data, &set); err != nil {
+		return nil, fmt.Errorf("read the output of buf build: %w", err)
+	}
+	return protodesc.NewFiles(&set)
 }
 
 // bufGenerate runs "buf generate" into a temporary directory, and adds every
@@ -213,8 +275,8 @@ func goTool(args ...string) error {
 // change is a file whose content differs from a fresh generation.
 type change struct {
 	path  string
-	data  []byte // the content that the file must have
-	stale bool   // no source generates the file, so it must be removed
+	data  []byte
+	stale bool
 }
 
 // changes compares want with the files of root.

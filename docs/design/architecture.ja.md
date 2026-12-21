@@ -405,9 +405,9 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
 * `internal/storage` と `internal/format`（テストとテスト用の補助パッケージを除く）から、`os`、`net`、`runtime`、`math/rand`、`math/rand/v2`、`crypto/rand` を参照することを禁止する（`depguard`）。
 * 時計の抽象を通さない時刻の取得と待ち（`time.Now`、`time.Since`、`time.Until`、`time.After`、`time.AfterFunc`、`time.NewTimer`、`time.NewTicker`、`time.Tick`、`time.Sleep`）と、`fmt.Print*` を禁止する（`forbidigo`）。`time.Time` と `time.Duration` の型は使ってよい。
 * `internal/storage` と `internal/format` で、UUID の生成（`uuid.New*`）を禁止する（`forbidigo`）。生成はリーダーの前処理で行う。
-* `internal/storage`、`internal/format`、`internal/adjudicator`（およびそれらが推移的に呼ぶ内部パッケージ）で、`map` の巡回順に依存する処理、決定論オプションのない Protobuf・`encoding/json/v2` の直列化、goroutine の起動、`select`、GC タイミング依存（`runtime.SetFinalizer`・`runtime.AddCleanup`・`weak.Make`）、ポインタアドレス（`reflect.Value.Pointer`・`UnsafeAddr`）や `runtime.NumGoroutine` の参照を禁止し、その他の製品パッケージでも `internal/background` の外での管理外 goroutine 起動を禁止する。`map` を巡回するときは、キーを並べ替えてから巡回する。これらは実行ごとに結果が変わり、`golangci-lint` の既存の検査では防げないため、自作の analyzer（[`tools/detcheck`](../../tools/detcheck)）で検査する。
+* `internal/storage`、`internal/format`、`internal/adjudicator`（およびそれらが推移的に呼ぶ内部パッケージ）で、`map` の巡回順に依存する処理、決定論オプションのない Protobuf・`encoding/json/v2` の直列化、goroutine の起動、`select`、GC タイミング依存（`runtime.SetFinalizer`・`runtime.AddCleanup`・`weak.Make`）、ポインタアドレス（`reflect.Value.Pointer`・`UnsafeAddr`）や `runtime.NumGoroutine` の参照を禁止し、その他の製品パッケージでも `internal/background` の外での管理外 goroutine 起動を禁止する。あわせて検証ハーネスのオラクルと生成器（`test/harness/sqlmodel`、`test/harness/history`、`test/harness/workload`、`test/harness/check`、`test/rangegen`、`test/querygen`）にも決定論検査を課す。`map` を巡回するときは、キーを並べ替えてから巡回する。これらは実行ごとに結果が変わり、`golangci-lint` の既存の検査では防げないため、自作の analyzer（[`tools/detcheck`](../../tools/detcheck)）で検査する。
 * エラーとログを組み立てる呼び出し（`dberr.New`、`dberr.Field`、`logging` の `Debug`、生成した `event` の関数）で、`message` を定数に限り、引数を定数と整数・浮動小数点数・真偽値の型に限る（自作の analyzer [`tools/msgcheck`](../../tools/msgcheck)）。データの値が入らないことを、テストが通らない経路も含めて確かめるためである（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。名前など書いてよい値を渡す場所には、理由を添えた印（`//msgcheck:allow`）を付ける。
-* パッケージ間の依存境界と外部モジュールの許可リストは、それぞれ [`tools/archcheck`](../../tools/archcheck) と [`tools/depcheck`](../../tools/depcheck) の Go コードと単体テストを正本として強制する（[ディレクトリ構成](#ディレクトリ構成)）。
+* パッケージ間の依存境界、ハブの無状態性上限、ファイル行数・レシーバメソッド数上限、禁止ディレクティブ、定義テーブル網羅、インターフェース型アサーション規則、終了処理のエラー保持規則、および外部モジュールの許可リストは、それぞれ [`tools/archcheck`](../../tools/archcheck) と [`tools/depcheck`](../../tools/depcheck) の Go コードと単体テストを正本として強制する（[ディレクトリ構成](#ディレクトリ構成)）。
 
 ### 主要な部品
 
@@ -533,31 +533,41 @@ osmia/
 ├── proto/                          # 公開 osmia/v1・定義 osmia/defs/v1・内部永続化 internal/v1
 ├── cmd/osmia/                      # 単一バイナリ entrypoint（サーバー / CLI）
 ├── internal/
-│   ├── format/                     # 別の版のバイナリが読む永続バイト列（logentry / keyspace / shardmap）
+│   ├── format/                     # 別の版のバイナリが読む永続バイト列（colpart / ids / keyspace / logentry / shardmap）
 │   ├── commitrequest/              # Query Processor と Adjudicator が受け渡す commit request
-│   ├── queryprocessor/             # Query Processor（sql / access / txn / catalog / account / types）
-│   ├── adjudicator/                # Adjudicator（競合検証・conflict history・mark・リーダー時計）
-│   ├── journal/                    # Journal インターフェースと実装（commitlog / mem / raft）
-│   ├── storage/                    # Storage（statemachine / kv / stream / columnar）
-│   ├── node/                       # シャードの 4 責務を束ねて起動・停止するノード配線
-│   ├── server/                     # 単一ポート HTTP/gRPC/Connect 多重化
+│   ├── queryprocessor/             # Query Processor（sql / access / txn / catalog / account / ddl / scanplan / types / internal）
+│   ├── adjudicator/                # Adjudicator（競合検証・conflict history・mark・リーダー時計・internal）
+│   ├── journal/                    # Journal インターフェースと実装（commitlog / mem）
+│   ├── storage/                    # Storage（statemachine / kv / stream / columnar / filepool / internal）
+│   ├── delivery/                   # Stream / Queue 配送キューと公平スケジューラの配線
+│   ├── outbox/                     # パーティション横断の非同期 Outbox 配送配線
+│   ├── node/                       # シャードの 4 責務を束ねて起動・停止するノード配線（internal 配下に各ドメインの所有者）
+│   ├── server/                     # 単一ポート HTTP/gRPC/Connect 多重化（boot / internal）
 │   ├── cli/                        # CLI サブコマンド群
 │   ├── environment/                # DB の外の抽象（clock / vfs / diskerr）
 │   ├── process/                    # プロセス設定・停止・メモリ上限（config / halt / memlimit）
 │   ├── background/                 # バックグラウンド実行器と要求内 fork-join
 │   ├── dberr/ logging/ metrics/    # 構造化エラー・監査/イベントログ・独自 Prometheus Registry
+│   ├── closeonce/ cron/ cursor/ fencetoken/ heapx/ opt/ # リーフ基盤パッケージ群
 │   ├── tzdata/ version/            # 同梱タイムゾーンデータ・ビルド版と機能水準
 │   ├── testkit/                    # テスト基盤（sim の決定論的な模擬を含む）と osmiatest 制御口（testport）
 │   └── gen/                        # buf・defgen の生成コード（osmia/v1 / internalv1 / defs）
 ├── spec/                           # 検証の基準データ（SDK 契約テスト spec/sdk-contract/ を含む）
 ├── tools/                          # コード生成と静的検査コマンド群
-└── test/                           # conformance / boundary / harness / recovery 等
+└── test/                           # conformance / boundary / querygen / rangegen / harness（history / sqlmodel / workload / check）
 ```
 
 * リポジトリ全体は単一の `go.mod`（`github.com/osmiadb/osmia`）で構成し、`osmia.v1` を含む Protobuf 生成コードもすべて `internal/gen` の下に置く。公式 SDK は Go（`osmiadb/osmia-go`）を含めすべて言語ごとの専用リポジトリに分離し、サーバーリポジトリから SDK への依存も、外部アプリからサーバーモジュールへの Go パッケージ依存も持たない。
 * `internal/` のディレクトリは、パッケージか、パッケージをまとめるだけのディレクトリである。子の名前だけでは、何を共有するのかが分からないときに、子をまとめるディレクトリを作る。まとめるだけのディレクトリには、Go のファイルを置かない。よく知られた名前（`server`、`logging` など）は、`internal/` の直下に置く。
-* `format` は、別の版のバイナリが読む、または書いたバイト列の定義をまとめる。WAL のエントリ（`format/logentry`）、KV Store のキー（`format/keyspace`）、シャード配置表（`format/shardmap`）である。`format` の下を変えるときは、互換性を確かめる。
-* パッケージ間の依存境界の規則は、文書とコードの両方に一覧を持たず、[`tools/archcheck`](../../tools/archcheck) の型付きルールと単体テストを正本として通常のビルドと `osmiatest` のビルドの両方で検査する。
+* 配線や調停を担うハブパッケージは、状態・ロック・バックグラウンドループ・ライフサイクル・キー符号化を `<hub>/internal/<owner>` の非公開サブパッケージへ分離する。
+  * `internal/node/internal/`（`catsync`、`checkpointer`、`colbuild`、`consumerupkeep`、`nodemetrics`、`refkv`、`shardcommit`、`streamupkeep`）がシャード横断の同期・保守・メトリクス・投影を所有する。
+  * `internal/adjudicator/internal/`（`dropfence`、`kvcache`、`kvstage`、`outboxstage`、`ring`）が削除フェンス・決定論的 KV キャッシュ／段階実行・Outbox 判定・巡回木を所有する。
+  * `internal/server/internal/`（`conns`、`consumegate`、`idempotency`、`lifecycle`）が接続追跡・Consume 枠制御・冪等性ハッシュ検証・起動停止遷移を所有し、`internal/server/boot` が `node` と `server` の起動配線を担う。
+  * `internal/queryprocessor/internal/`（`holdcounter`、`idempotency`、`interactive`、`keyroute`、`multiview`、`plancache`、`sharedrefs`、`slotgate`、`snapshots`、`stepbind`）および `access/`・`sql/bind/internal/`・`txn/internal/` のサブパッケージがセッション・実行枠・計画キャッシュ・スナップショット・キー経路・型判定規則を所有する。
+  * `internal/journal/commitlog/internal/`（`logstate`、`reclaim`、`segindex`、`walformat`）および `internal/storage/kv/internal/`・`internal/storage/internal/`・`internal/format/keyspace/internal/` も同様に永続化内部状態を非公開サブパッケージに閉じ込める。
+  * `test/harness/check/` は共通の読み取り索引と収集器を `checkcore` に、トランザクションモデルとドメイン別検査を `txmodel`、`consumercheck`、`ddlcheck`、`fencecheck`、`idempotency`、`outboxcheck`、`probecheck`、`schedulecheck`、`sharedcheck`、`streamcheck`、`tablecheck` のサブオラクルに分離する。
+* `format` は、別の版のバイナリが読む、または書いたバイト列の定義をまとめる。WAL のエントリ（`format/logentry`）、KV Store のキー（`format/keyspace`）、列投影（`format/colpart`）、ドメイン ID 型（`format/ids`）、シャード配置表（`format/shardmap`）である。`format` の下を変えるときは、互換性を確かめる。
+* パッケージ間の依存境界、ハブの無状態性上限、ファイル行数・レシーバメソッド数上限、禁止ディレクティブ、定義テーブル網羅、インターフェース型アサーション規則、および終了処理のエラー保持規則は、文書とコードの両方に一覧を持たず、[`tools/archcheck`](../../tools/archcheck) の型付きルールと単体テストを正本として通常のビルドと `osmiatest` のビルドの両方で検査する。
   * [責務と、その境界](#責務とその境界)で定めた 4 つの責務（Query Processor、Adjudicator、Journal、Storage）は互いのパッケージを参照せず、境界の値（`commitrequest`、`format`）だけを介して `node` が結び付ける。永続バイト列を定める `format` はどの責務にも `commitrequest` にも依存せず、キーと値を不透明なバイト列として扱う `storage/kv` は `format` に依存しない。
   * `internal/testkit`（`testkit/testport` を除く）および末尾が `test` の補助パッケージはテスト専用とし、製品コードからの参照を禁じる。またブラックボックス検証である `test/conformance` と Journal 境界検証である `test/boundary` についても、`internal/` への参照範囲を `tools/archcheck` で制限する。
 * 外部モジュールの許可リストと `CGO_ENABLED=0` の制約は、[`tools/depcheck`](../../tools/depcheck) を正本として検査する。

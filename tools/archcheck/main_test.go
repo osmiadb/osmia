@@ -532,6 +532,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 		"test/harness/sqlmodel imports internal/node; " + sqlmodelPolicy,
 		"test/harness/sqlmodel imports internal/server; " + sqlmodelPolicy,
 		"test/harness/sqlmodel imports test/harness; " + sqlmodelModulePolicy,
+		"test/harness/workload imports internal/fencetoken; " + workloadPolicy,
 		"test/harness/workload imports internal/queryprocessor/access; " + workloadPolicy,
 		"test/harness/workload imports internal/server; " + workloadPolicy,
 		"test/harness/workload imports internal/server/boot; " + workloadPolicy,
@@ -870,6 +871,110 @@ func TestTheChecksOfTheHarnessListTheirLiveImports(t *testing.T) {
 	}
 	for _, s := range stale {
 		t.Errorf("checkInternal lists internal/%s, which test/harness/check does not import", s)
+	}
+}
+
+// TestComponentEdgesAndSuiteListsMatchLiveImports ensures no unused MayUse,
+// MayTestUse, cmdInternal, generatorInternal, or checkOracles entry and no
+// rule for a missing internal/ package remains in either build tag.
+func TestComponentEdgesAndSuiteListsMatchLiveImports(t *testing.T) {
+	livePkgs := map[string]bool{}
+	liveProd := map[string]map[string]bool{}
+	liveTest := map[string]map[string]bool{}
+	liveCmd := map[string]bool{}
+	liveGenerator := map[string]bool{}
+	liveOracles := map[string]bool{}
+	add := func(m map[string]map[string]bool, owner, target string) {
+		if m[owner] == nil {
+			m[owner] = map[string]bool{}
+		}
+		m[owner][target] = true
+	}
+
+	for _, tag := range tags {
+		pkgs, err := list("../..", tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range pkgs {
+			switch {
+			case isUnder(p.ImportPath, "cmd"):
+				for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
+					if to, ok := strings.CutPrefix(imp, prefix); ok {
+						liveCmd[imported(to)] = true
+					}
+				}
+			case isUnder(p.ImportPath, "test/querygen"):
+				for _, imp := range p.Imports {
+					if to, ok := strings.CutPrefix(imp, prefix); ok {
+						liveGenerator[to] = true
+					}
+				}
+			case p.ImportPath == module+"/"+checkRootPkg:
+				for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
+					if to, ok := strings.CutPrefix(imp, module+"/"); ok && strings.HasPrefix(to, checkRootPkg+"/") && to != checkCorePkg {
+						liveOracles[to] = true
+					}
+				}
+			default:
+				rel, ok := strings.CutPrefix(p.ImportPath, prefix)
+				if !ok {
+					continue
+				}
+				livePkgs[rel] = true
+				if isTestOnly(rel) {
+					owner := imported(rel)
+					for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
+						if to, ok := strings.CutPrefix(imp, prefix); ok {
+							add(liveTest, owner, imported(to))
+						}
+					}
+					continue
+				}
+				for _, imp := range p.Imports {
+					if to, ok := strings.CutPrefix(imp, prefix); ok {
+						add(liveProd, rel, imported(to))
+					}
+				}
+				for _, imp := range slices.Concat(p.TestImports, p.XTestImports) {
+					if to, ok := strings.CutPrefix(imp, prefix); ok {
+						add(liveTest, rel, imported(to))
+					}
+				}
+			}
+		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(defaultRules.Components)) {
+		if !livePkgs[name] {
+			t.Errorf("component %q has no live package in either build", name)
+		}
+		comp := defaultRules.Components[name]
+		for _, target := range comp.MayUse {
+			if !liveProd[name][target] {
+				t.Errorf("component %q MayUse contains unused edge %q", name, target)
+			}
+		}
+		for _, target := range comp.MayTestUse {
+			if !liveTest[name][target] {
+				t.Errorf("component %q MayTestUse contains unused edge %q", name, target)
+			}
+		}
+	}
+	for _, entry := range cmdInternal {
+		if !liveCmd[entry] {
+			t.Errorf("cmdInternal contains unused entry %q", entry)
+		}
+	}
+	for _, entry := range generatorInternal {
+		if !liveGenerator[entry] {
+			t.Errorf("generatorInternal contains unused entry %q", entry)
+		}
+	}
+	for _, entry := range checkOracles {
+		if !liveOracles[entry] {
+			t.Errorf("checkOracles contains unused entry %q", entry)
+		}
 	}
 }
 

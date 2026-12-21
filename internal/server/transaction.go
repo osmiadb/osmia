@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
 )
 
 // Transaction runs one interactive transaction over the stream. The client
@@ -39,7 +40,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if err != nil {
 		return err
 	}
-	l, err := s.running()
+	l, err := s.gate.Leader()
 	if err != nil {
 		return err
 	}
@@ -52,7 +53,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	}
 	var end queryprocessor.End
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
-		setCatalogVersionHeader(ctx, uint64(tx.CatalogVersion()))
+		setCatalogVersionHeader(ctx, tx.CatalogVersion())
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
 		if err := stream.Send(begun); err != nil {
 			return queryprocessor.Rollback, err
@@ -99,7 +100,7 @@ func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransaction
 	if b.GetReadOnly() && (b.GetIdempotencyKey() != "" || b.GetIdempotencyTtl() != nil || len(b.GetIdempotencyFingerprint()) > 0) {
 		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the field read_only of BeginTx is set with an idempotency key, TTL, or fingerprint; a read-only transaction commits nothing, so it has no record to replay")
 	}
-	key, err := interactiveIdempotency(ctx, b, fence, replayed, committed)
+	key, err := idempotency.Interactive(b, fence, replayed, committed, func(ver queryprocessor.LSN) { setCatalogVersionHeader(ctx, ver) })
 	if err != nil {
 		return queryprocessor.Begin{}, nil, err
 	}

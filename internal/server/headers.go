@@ -62,8 +62,8 @@ func withMinCatalogVersion(ctx context.Context) (context.Context, error) {
 	return queryprocessor.WithMinCatalogVersion(ctx, ver), nil
 }
 
-func setCatalogVersionHeader(ctx context.Context, ver uint64) {
+func setCatalogVersionHeader(ctx context.Context, ver queryprocessor.LSN) {
 	if info, ok := connect.CallInfoForServerContext(ctx); ok {
-		info.ResponseHeader().Set(catalogVersionHeader, strconv.FormatUint(ver, 10))
+		info.ResponseHeader().Set(catalogVersionHeader, strconv.FormatUint(uint64(ver), 10))
 	}
 }

@@ -56,6 +56,26 @@ var adjudicatorServerComponents = map[string]Component{
 			"process/halt",
 			"queryprocessor/types/tenant",
 			"queryprocessor/types/wirevalue",
+			"server/internal/conns",
+			"server/internal/consumegate",
+			"server/internal/idempotency",
+			"server/internal/lifecycle",
+		},
+	},
+	"server/internal/conns":       {},
+	"server/internal/consumegate": {},
+	"server/internal/idempotency": {
+		MayUse: []string{
+			"queryprocessor",
+		},
+	},
+	"server/internal/lifecycle": {
+		MayUse: []string{
+			"delivery",
+			"process/config",
+			"process/halt",
+			"queryprocessor",
+			"server/internal/conns",
 		},
 	},
 	"server/boot": {

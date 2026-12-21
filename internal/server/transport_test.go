@@ -32,16 +32,19 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/process/config"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
+	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 )
 
-func newTestHTTPServer(t *testing.T, logOut io.Writer) (*http.Server, *state) {
+func newTestHTTPServer(t *testing.T, logOut io.Writer) (*http.Server, *lifecycle.PhaseGate) {
 	t.Helper()
 	return newTestHTTPServerReading(t, logOut, readMaxBytes)
 }
 
 // newTestHTTPServerReading is newTestHTTPServer with the read limit readMax
 // of one request message.
-func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*http.Server, *state) {
+func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*http.Server, *lifecycle.PhaseGate) {
 	t.Helper()
 	h, _, _ := testHalter()
 	d := Deps{
@@ -54,9 +57,11 @@ func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*htt
 	if err != nil {
 		t.Fatalf("make the registry of the metrics: %v", err)
 	}
-	st := newState(d)
-	hs := newHTTPServerReading(d, reg, st, newDatabaseService(d, st.conns), newTestService(d), readMax)
-	return hs, st
+	cs := conns.New()
+	cg := consumegate.New(d.MaxConsumeStreams)
+	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
+	hs := newHTTPServerReading(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg), newTestService(d, gate), readMax)
+	return hs, gate
 }
 
 func TestTransportServerDefaults(t *testing.T) {
@@ -96,7 +101,7 @@ func TestTransportServerDefaults(t *testing.T) {
 func TestReadHeaderTimeoutClosesStalledConnection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
-		st.serving(t.Context(), "127.0.0.1:0")
+		st.Serving(t.Context(), "127.0.0.1:0")
 		var called atomic.Bool
 		orig := hs.Handler
 		hs.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +142,7 @@ func TestReadHeaderTimeoutClosesStalledConnection(t *testing.T) {
 func TestIdleTimeoutClosesKeepAliveConnection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
-		st.serving(t.Context(), "127.0.0.1:0")
+		st.Serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)
@@ -179,7 +184,7 @@ func TestHTTP2PingClosesSilentPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
 		hs.ErrorLog = log.New(io.Discard, "", 0)
-		st.serving(t.Context(), "127.0.0.1:0")
+		st.Serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)
@@ -219,7 +224,7 @@ func TestHTTP2PingClosesSilentPeer(t *testing.T) {
 func TestMaxHeaderBytesRejectsOversizedHeadersBeforeHandler(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
-		st.serving(t.Context(), "127.0.0.1:0")
+		st.Serving(t.Context(), "127.0.0.1:0")
 		var called atomic.Bool
 		orig := hs.Handler
 		hs.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -392,7 +397,7 @@ func TestGzipDecompressionBombRejected(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logBuf bytes.Buffer
 		hs, st := newTestHTTPServerReading(t, &logBuf, readMax)
-		st.serving(t.Context(), "127.0.0.1:0")
+		st.Serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)
@@ -501,7 +506,7 @@ func TestMalformedEnvelopesReturnInvalidRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logBuf bytes.Buffer
 		hs, st := newTestHTTPServer(t, &logBuf)
-		st.serving(t.Context(), "127.0.0.1:0")
+		st.Serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)
@@ -637,7 +642,7 @@ func TestBidirectionalStreamsRequireGRPC(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logBuf bytes.Buffer
 		hs, st := newTestHTTPServer(t, &logBuf)
-		st.serving(t.Context(), "127.0.0.1:0")
+		st.Serving(t.Context(), "127.0.0.1:0")
 
 		ln := newPipeListener()
 		served := make(chan error, 1)

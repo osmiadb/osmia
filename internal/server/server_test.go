@@ -21,6 +21,9 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
+	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 )
 
 // testHalter returns a Halter whose exit function records the codes instead
@@ -162,10 +165,12 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		}
 
 		ln := newPipeListener()
-		st := newState(d)
-		hs := newHTTPServer(d, reg, st, newDatabaseService(d, st.conns), newTestService(d))
-		served := make(chan error, 1)
-		go func() { served <- hs.Serve(ln) }()
+		cs := conns.New()
+		cg := consumegate.New(d.MaxConsumeStreams)
+		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
+		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg), newTestService(d, gate))
+		lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
+		lc.Start(ln)
 		for p, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusServiceUnavailable} {
 			if got := pipeGet(t, ln, p); got != want {
 				t.Errorf("GET %s while the server starts = %d, want %d", p, got, want)
@@ -175,7 +180,7 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stopped := make(chan error, 1)
-		go func() { stopped <- serve(ctx, d, st, hs, ln, served, nil, func() []context.Context { return nil }) }()
+		go func() { stopped <- lc.Serve(ctx, nil, func() []context.Context { return nil }) }()
 		for {
 			var fields map[string]any
 			line := <-log.lines
@@ -263,10 +268,12 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 			t.Fatalf("make the registry of the metrics: %v", err)
 		}
 		ln := newPipeListener()
-		st := newState(d)
-		hs := newHTTPServer(d, reg, st, newDatabaseService(d, st.conns), newTestService(d))
-		served := make(chan error, 1)
-		go func() { served <- hs.Serve(ln) }()
+		cs := conns.New()
+		cg := consumegate.New(d.MaxConsumeStreams)
+		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
+		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg), newTestService(d, gate))
+		lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
+		lc.Start(ln)
 
 		read := fmt.Errorf("read the block at the offset 9578 of the data file 1.data: %w", errors.Join(diskerr.ErrDataCorrupted, errors.New("checksum")))
 		err = h.Stop(t.Context(), read)
@@ -277,8 +284,8 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stopped := make(chan error, 1)
-		go func() { stopped <- serve(ctx, d, st, hs, ln, served, nil, func() []context.Context { return nil }) }()
-		<-st.started
+		go func() { stopped <- lc.Serve(ctx, nil, func() []context.Context { return nil }) }()
+		<-gate.Started()
 		cancel()
 		if err := <-stopped; err != nil {
 			t.Errorf("serve returned %v after the end of its context, want nil", err)
@@ -299,22 +306,6 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 			t.Errorf("the exit codes are %v, want [1]", codes)
 		}
 	})
-}
-
-// TestCreditReadersStartNoReaderAfterTheWait waits for the readers of
-// credits, and then starts one: it does not run, and the start reports
-// false, so that the handler of the stream ends it.
-func TestCreditReadersStartNoReaderAfterTheWait(t *testing.T) {
-	var rs creditReaders
-	rs.wait()
-	ran := false
-	if rs.start(func() { ran = true }) {
-		t.Error("start after wait reported true, want false")
-	}
-	rs.wait()
-	if ran {
-		t.Error("start after wait ran the reader")
-	}
 }
 
 // A host name of --listen must resolve to at least one address, and only to
@@ -361,4 +352,152 @@ func TestCheckLoopbackResolvesTheHostName(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFinishClosesNodeBeforeWaitingCreditReaders forces a credit reader to
+// block until closeNode closes nodeClosed and then until releaseReader closes.
+// It verifies Finish calls closeNode before waiting for credit readers, waits
+// for the reader after closeNode returns, passes ok accurately, logs
+// server_stopped only on a clean stop, and halts when closeNode fails after a
+// clean stop.
+func TestFinishClosesNodeBeforeWaitingCreditReaders(t *testing.T) {
+	t.Run("clean stop drains node before credit readers", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h, logBuf, codes := testHalter()
+			d := Deps{Config: config.Config{Listen: "127.0.0.1:0"}, Logger: logging.New(logBuf, slog.LevelInfo), Clock: clock.Real{}, Halt: h}
+			reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
+			if err != nil {
+				t.Fatalf("metrics.NewRegistry: %v", err)
+			}
+			srv := New(d, reg)
+
+			readerWaiting := make(chan struct{})
+			nodeClosed := make(chan struct{})
+			readerAfterNode := make(chan struct{})
+			releaseReader := make(chan struct{})
+			closeNodeCh := sync.OnceFunc(func() { close(nodeClosed) })
+			closeRelease := sync.OnceFunc(func() { close(releaseReader) })
+			defer func() {
+				closeNodeCh()
+				closeRelease()
+			}()
+
+			if !srv.cg.StartReader(func() {
+				close(readerWaiting)
+				<-nodeClosed
+				close(readerAfterNode)
+				<-releaseReader
+			}) {
+				t.Fatal("StartReader before Finish = false, want true")
+			}
+			<-readerWaiting
+
+			done := make(chan error, 1)
+			go func() {
+				done <- srv.Finish(t.Context(), nil, func(ok bool) error {
+					if !ok {
+						t.Error("closeNode ok = false, want true")
+					}
+					closeNodeCh()
+					return nil
+				})
+			}()
+			synctest.Wait()
+
+			select {
+			case <-nodeClosed:
+			default:
+				closeNodeCh()
+				closeRelease()
+				if err := <-done; err != nil {
+					t.Errorf("Finish during cleanup: %v", err)
+				}
+				t.Fatal("Finish waited for credit readers before calling closeNode")
+			}
+			select {
+			case <-readerAfterNode:
+			default:
+				closeRelease()
+				if err := <-done; err != nil {
+					t.Errorf("Finish during cleanup: %v", err)
+				}
+				t.Fatal("credit reader did not resume after closeNode returned")
+			}
+			if len(done) != 0 {
+				closeRelease()
+				if err := <-done; err != nil {
+					t.Errorf("Finish during cleanup: %v", err)
+				}
+				t.Fatal("Finish returned while credit reader was still running")
+			}
+
+			closeRelease()
+			if err := <-done; err != nil {
+				t.Fatalf("Finish = %v, want nil", err)
+			}
+			if len(*codes) != 0 {
+				t.Fatalf("exit codes = %v, want empty", *codes)
+			}
+			if !strings.Contains(logBuf.String(), `"server_stopped"`) {
+				t.Fatalf("log missing server_stopped:\n%s", logBuf.String())
+			}
+		})
+	})
+
+	t.Run("close error after clean stop halts without server_stopped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h, logBuf, codes := testHalter()
+			d := Deps{Config: config.Config{Listen: "127.0.0.1:0"}, Logger: logging.New(logBuf, slog.LevelInfo), Clock: clock.Real{}, Halt: h}
+			reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
+			if err != nil {
+				t.Fatalf("metrics.NewRegistry: %v", err)
+			}
+			srv := New(d, reg)
+			closeErr := errors.New("close failed")
+			err = srv.Finish(t.Context(), nil, func(ok bool) error {
+				if !ok {
+					t.Error("closeNode ok = false, want true")
+				}
+				return closeErr
+			})
+			if !errors.Is(err, closeErr) {
+				t.Fatalf("Finish = %v, want %v", err, closeErr)
+			}
+			if len(*codes) != 1 || (*codes)[0] != 1 {
+				t.Fatalf("exit codes = %v, want [1]", *codes)
+			}
+			if strings.Contains(logBuf.String(), `"server_stopped"`) {
+				t.Fatalf("log unexpectedly contains server_stopped:\n%s", logBuf.String())
+			}
+		})
+	})
+
+	t.Run("serve error skips checkpointing and joins close error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h, logBuf, codes := testHalter()
+			d := Deps{Config: config.Config{Listen: "127.0.0.1:0"}, Logger: logging.New(logBuf, slog.LevelInfo), Clock: clock.Real{}, Halt: h}
+			reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
+			if err != nil {
+				t.Fatalf("metrics.NewRegistry: %v", err)
+			}
+			srv := New(d, reg)
+			serveErr := errors.New("serve failed")
+			closeErr := errors.New("close failed")
+			err = srv.Finish(t.Context(), serveErr, func(ok bool) error {
+				if ok {
+					t.Error("closeNode ok = true, want false")
+				}
+				return closeErr
+			})
+			if !errors.Is(err, serveErr) || !errors.Is(err, closeErr) {
+				t.Fatalf("Finish = %v, want both %v and %v", err, serveErr, closeErr)
+			}
+			if len(*codes) != 0 {
+				t.Fatalf("exit codes = %v, want empty", *codes)
+			}
+			if strings.Contains(logBuf.String(), `"server_stopped"`) {
+				t.Fatalf("log unexpectedly contains server_stopped:\n%s", logBuf.String())
+			}
+		})
+	})
 }

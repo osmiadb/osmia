@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"uuid"
 
@@ -36,24 +35,17 @@ import (
 // are not Consume streams ended, also a stream that has not sent SubscribeInit
 // yet.
 //
-// The node has at most maxConsumeStreams streams of Consume open. A stream
-// past them fails at once with SERVER_BUSY, before it reads a message.
+// The node has at most Deps.MaxConsumeStreams streams of Consume open (10,000
+// when 0 or less). A stream past the limit fails at once with SERVER_BUSY,
+// before it reads a message.
 func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.DatabaseServiceConsumeServerStream) error {
-	if err := s.openConsumeStream(); err != nil {
+	slot, err := s.cg.Open()
+	if err != nil {
 		return err
 	}
-	defer s.consumeStreams.Add(-1)
-	stopped := s.conns.consume(ctx)
-	ctx, cancel := context.WithCancelCause(ctx)
+	defer slot.Close()
+	ctx, cancel, stopped := s.conns.AttachConsume(ctx, errStopsConsume)
 	defer cancel(nil)
-	//detcheck:allow the watch of the stop for a Consume stream, which ends with the stream
-	go func() {
-		select {
-		case <-stopped:
-			cancel(errStopsConsume)
-		case <-ctx.Done():
-		}
-	}()
 	msg, err := stream.Receive()
 	switch {
 	case err != nil && isClosed(stopped):
@@ -71,11 +63,11 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if err != nil {
 		return err
 	}
-	l, err := s.running()
+	l, err := s.gate.Leader()
 	if err != nil {
 		return err
 	}
-	n, err := s.consumers()
+	n, err := s.gate.Delivery()
 	if err != nil {
 		return err
 	}
@@ -92,18 +84,18 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 	defer w.Close()
 	info := w.Info()
-	if !s.conns.beginConsumeSend(ctx) {
+	if !s.conns.BeginConsumeSend(ctx) {
 		return errStopsConsume
 	}
 	err = stream.Send(&osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}})
-	s.conns.endConsumeSend(ctx)
+	s.conns.EndConsumeSend(ctx)
 	if err != nil {
 		if isClosed(stopped) {
 			return errStopsConsume
 		}
 		return err
 	}
-	if !s.creditReaders.start(func() {
+	if !s.cg.StartReader(func() {
 		if err := receiveCredits(stream, w, stopped); err != nil {
 			cancel(err)
 		}
@@ -118,32 +110,16 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			}
 			return err
 		}
-		if !s.conns.beginConsumeSend(ctx) {
+		if !s.conns.BeginConsumeSend(ctx) {
 			return errStopsConsume
 		}
 		err = stream.Send(&osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}})
-		s.conns.endConsumeSend(ctx)
+		s.conns.EndConsumeSend(ctx)
 		if err != nil {
 			if isClosed(stopped) {
 				return errStopsConsume
 			}
 			return err
-		}
-	}
-}
-
-// openConsumeStream counts a new stream of Consume among the open streams of
-// the node. It fails with SERVER_BUSY, and counts nothing, when the node has
-// maxConsumeStreams open. The end of the stream takes it from the count.
-func (s *databaseService) openConsumeStream() error {
-	for {
-		open := s.consumeStreams.Load()
-		if open >= int64(s.maxConsumeStreams) {
-			return dberr.New(reasons.ServerBusy, fmt.Sprintf("the server did not open the stream of Consume, because %d streams of Consume are open on the node, at the limit of %d; retry later or connect to another node", open, s.maxConsumeStreams),
-				dberr.Field(reasons.MetadataLimit, "consume_streams_in_progress"))
-		}
-		if s.consumeStreams.CompareAndSwap(open, open+1) {
-			return nil
 		}
 	}
 }

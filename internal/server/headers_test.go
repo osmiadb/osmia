@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -23,6 +24,9 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/process/config"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
+	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 )
 
 func TestParseMinCatalogVersionHeader(t *testing.T) {
@@ -87,9 +91,12 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 	}
 	h, _, _ := testHalter()
 	d := Deps{Config: config.Config{InMemory: true}, Logger: logging.New(io.Discard, slog.LevelInfo), Halt: h}
-	st := newState(d)
-	db := newDatabaseService(d, st.conns)
-	hs := newHTTPServer(d, reg, st, db, newTestService(d))
+	cs := conns.New()
+	cg := consumegate.New(d.MaxConsumeStreams)
+	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
+	db := newDatabaseService(d, gate, cs, cg)
+	hs := newHTTPServer(d, reg, cs, cg, gate, db, newTestService(d, gate))
+	lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 	ts := httptest.NewServer(hs.Handler)
 	t.Cleanup(ts.Close)
 
@@ -122,12 +129,17 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 		}
 	}
 
-	// Phase starting (st.starting() == true, leader == nil).
+	// Starting phase (leader == nil).
 	check("starting")
 
-	// Phase stopping.
-	st.serving(t.Context(), "127.0.0.1:0")
-	st.conns.stop()
-	st.stopping(t.Context())
+	// Stopping phase: drive Serve through a canceled context so both
+	// conns.Stop and the stopping phase run through the production shutdown path.
+	ln := newPipeListener()
+	lc.Start(ln)
+	stopCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := lc.Serve(stopCtx, nil, func() []context.Context { return nil }); err != nil {
+		t.Fatalf("Serve(canceled) = %v, want nil", err)
+	}
 	check("stopping")
 }

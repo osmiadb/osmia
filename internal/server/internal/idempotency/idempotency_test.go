@@ -1,4 +1,4 @@
-package server
+package idempotency
 
 import (
 	"bytes"
@@ -16,7 +16,15 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
+
+func tenantKey(id string) *osmiav1.TenantKey {
+	if id == "" {
+		return nil
+	}
+	return &osmiav1.TenantKey{Type: "tk_string", Id: id}
+}
 
 // An idempotency key has 1 to 255 printable ASCII characters, and its TTL is
 // from 1 second to 7 days, or 1 hour when the request omits it.
@@ -42,15 +50,16 @@ func TestTheRulesOfAnIdempotencyKeyAndItsTTL(t *testing.T) {
 		{"a negative TTL", "k", durationpb.New(-time.Hour), &reasons.InvalidValue, 0},
 		{"a TTL that is not a valid duration", "k", &durationpb.Duration{Seconds: 1, Nanos: -1}, &reasons.InvalidValue, 0},
 	} {
-		key, ttl, ok, err := idempotencyKey(tc.key, tc.ttl, "ExecuteTxRequest")
+		parsed, err := ParseKey(tc.key, tc.ttl, "ExecuteTxRequest")
 		if tc.want != nil {
 			if e, isDB := errors.AsType[*dberr.Error](err); !isDB || e.Reason() != *tc.want {
-				t.Errorf("%s: idempotencyKey = %v, want the error %s", tc.name, err, tc.want.Reason())
+				t.Errorf("%s: ParseKey = %v, want the error %s", tc.name, err, tc.want.Reason())
 			}
 			continue
 		}
-		if err != nil || ok != (tc.key != "") || key != tc.key || ttl != tc.wantTTL {
-			t.Errorf("%s: idempotencyKey = %q, %s, %v, %v, want %q, %s, %v", tc.name, key, ttl, ok, err, tc.key, tc.wantTTL, tc.key != "")
+		spec, ok := parsed.Get()
+		if err != nil || ok != (tc.key != "") || spec.Key != tc.key || spec.TTL != tc.wantTTL {
+			t.Errorf("%s: ParseKey = %+v, %v, %v, want %q, %s, %v", tc.name, spec, ok, err, tc.key, tc.wantTTL, tc.key != "")
 		}
 	}
 }
@@ -246,7 +255,7 @@ func TestTheHashHasTheDigestOfTheFenceToken(t *testing.T) {
 // that does not decode fails the request.
 func TestTheReplayOfTheFirstResponse(t *testing.T) {
 	var res *osmiav1.ExecuteTxResponse
-	key, err := batchIdempotency(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, fencetoken.Digest{}, &res)
+	key, err := Batch(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, fencetoken.Digest{}, &res)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,12 +277,16 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 }
 
 // A BeginTx with a recorded key gets the first response of the commit,
-// with the results of the steps of CommitTx, and replayed. A first response
-// of a commit that does not decode fails the begin.
+// with the results of the steps of CommitTx, replayed, and the catalog
+// version passed to onReplay. A first response of a commit that does not
+// decode fails the begin.
 func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	var replayed *osmiav1.CommitTxResult
 	committed := &osmiav1.CommitTxResult{}
-	key, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed)
+	var gotVer queryprocessor.LSN
+	key, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed, func(ver queryprocessor.LSN) {
+		gotVer = ver
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,8 +295,8 @@ func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := key.Replay(first, 0); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 1 || replayed.GetResults()[0].GetMatchedCount() != 2 || replayed.GetResults()[0].GetChangedCount() != 1 {
-		t.Fatalf("the replay of the first commit = %v, %v, want the CommitTxResult with its result and replayed", replayed, err)
+	if err := key.Replay(first, 42); err != nil || gotVer != 42 || !replayed.GetReplayed() || len(replayed.GetResults()) != 1 || replayed.GetResults()[0].GetMatchedCount() != 2 || replayed.GetResults()[0].GetChangedCount() != 1 {
+		t.Fatalf("the replay of the first commit = %v, ver=%d, err=%v, want ver=42 and CommitTxResult with replayed", replayed, gotVer, err)
 	}
 	if err := key.Replay([]byte{0xff}, 0); err == nil {
 		t.Error("the replay of bytes that are no response succeeded")
@@ -295,10 +308,11 @@ func TestTheReplayOfTheFirstCommit(t *testing.T) {
 // 64 bytes fails with INVALID_VALUE, and a fingerprint with no key with
 // INVALID_REQUEST.
 func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
+	noop := func(queryprocessor.LSN) {}
 	hash := func(b *osmiav1.BeginTx) [32]byte {
 		t.Helper()
 		var replayed, committed *osmiav1.CommitTxResult
-		key, err := interactiveIdempotency(t.Context(), b, fencetoken.Digest{}, &replayed, &committed)
+		key, err := Interactive(b, fencetoken.Digest{}, &replayed, &committed, noop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -322,11 +336,11 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 		t.Error("a fingerprint of 64 bytes has the hash of another begin")
 	}
 	var replayed, committed *osmiav1.CommitTxResult
-	_, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, fencetoken.Digest{}, &replayed, &committed)
+	_, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, fencetoken.Digest{}, &replayed, &committed, noop)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue {
 		t.Errorf("a fingerprint of 65 bytes = %v, want INVALID_VALUE", err)
 	}
-	_, err = interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, fencetoken.Digest{}, &replayed, &committed)
+	_, err = Interactive(&osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, fencetoken.Digest{}, &replayed, &committed, noop)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 		t.Errorf("a fingerprint with no key = %v, want INVALID_REQUEST", err)
 	}
@@ -351,17 +365,17 @@ func rowErrorResults() []*osmiav1.StepResult {
 // rows of the first response.
 func TestTheRecordOfAResponseIsTheSameBytesEachTime(t *testing.T) {
 	var batch *osmiav1.ExecuteTxResponse
-	batchKey, err := batchIdempotency(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, fencetoken.Digest{}, &batch)
+	batchKey, err := Batch(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, fencetoken.Digest{}, &batch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var catalogRes *osmiav1.ExecuteCatalogTxResponse
-	catalogKey, err := catalogIdempotency(&osmiav1.ExecuteCatalogTxRequest{IdempotencyKey: "k"}, &catalogRes)
+	catalogKey, err := Catalog(&osmiav1.ExecuteCatalogTxRequest{IdempotencyKey: "k"}, &catalogRes)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var replayed, committed *osmiav1.CommitTxResult
-	commitKey, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed)
+	commitKey, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed, func(queryprocessor.LSN) {})
 	if err != nil {
 		t.Fatal(err)
 	}

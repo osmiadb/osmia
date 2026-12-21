@@ -195,9 +195,11 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 		t.Fatalf("metrics.NewRegistry: %v", err)
 	}
 	ln := newPipeListener()
-	srv := server.New(d, reg)
+	var srv *server.Server
 	if wrap != nil {
-		srv.SetHandler(wrap(srv.Handler()))
+		srv = server.NewWrapped(d, reg, wrap)
+	} else {
+		srv = server.New(d, reg)
 	}
 	srv.Start(ln)
 
@@ -221,14 +223,9 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 	done := make(chan error, 1)
 	go func() {
 		err := srv.Serve(ctx, n.Failed(), lead.StopWaiting)
-		if cerr := n.Close(context.WithoutCancel(ctx), err == nil); cerr != nil {
-			err = errors.Join(err, cerr)
-		}
-		srv.WaitCreditReaders()
-		if err == nil {
-			srv.Stopped(context.WithoutCancel(ctx))
-		}
-		done <- err
+		done <- srv.Finish(ctx, err, func(ok bool) error {
+			return n.Close(context.WithoutCancel(ctx), ok)
+		})
 	}()
 	<-srv.Started()
 

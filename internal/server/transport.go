@@ -3,6 +3,8 @@ package server
 import (
 	"net/http"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
 )
 
 // Internal transport bounds of the HTTP/1.1 and HTTP/2 server. The server
@@ -49,15 +51,15 @@ func defaultTransportConfig() transportConfig {
 // server returns an *http.Server serving handler over HTTP/1.1 and
 // unencrypted HTTP/2, tracking connections in cs and enforcing the bounds of
 // c.
-func (c transportConfig) server(cs *conns, handler http.Handler) *http.Server {
+func (c transportConfig) server(cs *conns.Conns, handler http.Handler) *http.Server {
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
 	return &http.Server{
-		Handler:           cs.handler(handler),
+		Handler:           cs.Handler(handler),
 		Protocols:         &protocols,
-		ConnContext:       cs.connContext,
-		ConnState:         cs.connState,
+		ConnContext:       cs.ConnContext,
+		ConnState:         cs.ConnState,
 		ReadHeaderTimeout: c.readHeaderTimeout,
 		MaxHeaderBytes:    c.maxHeaderBytes,
 		IdleTimeout:       c.idleTimeout,

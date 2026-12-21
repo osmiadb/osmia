@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -16,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 )
 
 // testService serves TestService. A method that it does not define returns
@@ -26,21 +26,16 @@ type testService struct {
 	// clock is the virtual clock of the server. It is nil when the server
 	// did not start with --in-memory.
 	clock *clock.Virtual
-	// transitions runs the changes of the state that the time makes, such as
-	// the deletion of the events whose max_age passed. It is nil until the
-	// node leads.
-	transitions atomic.Pointer[Transitioner]
+	gate  *lifecycle.PhaseGate
 }
 
 // Transitioner runs the changes of the state that the time makes, after the
 // clock moved to now, and returns after they committed.
-type Transitioner interface {
-	AdvanceTransitions(ctx context.Context, now time.Time) error
-}
+type Transitioner = lifecycle.Transitioner
 
-func newTestService(d Deps) *testService {
+func newTestService(d Deps, gate *lifecycle.PhaseGate) *testService {
 	v, _ := d.Clock.(*clock.Virtual)
-	return &testService{d: d, clock: v}
+	return &testService{d: d, clock: v, gate: gate}
 }
 
 // AdvanceClock advances the virtual clock by the delta of the request. Then
@@ -114,9 +109,9 @@ func notInMemory(what dberr.ConstMsg) error {
 // transition runs the changes of the state that the time made up to now,
 // once the node leads.
 func (s *testService) transition(ctx context.Context, now time.Time) error {
-	t := s.transitions.Load()
-	if t == nil {
+	t, ok := s.gate.Transitions()
+	if !ok {
 		return nil
 	}
-	return (*t).AdvanceTransitions(ctx, now)
+	return t.AdvanceTransitions(ctx, now)
 }

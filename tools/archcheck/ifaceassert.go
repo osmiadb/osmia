@@ -52,7 +52,7 @@ var ifaceAssertAllowlist = []ifaceAssertAllowEntry{
 		why:  "dispatches each statement kind to the binder method taking its concrete syntax tree type",
 	},
 	{
-		file: "internal/server/conns.go",
+		file: "internal/server/internal/conns/conns.go",
 		src:  "any",
 		dst:  "net.Conn",
 		why:  "context.Context.Value returns any for the HTTP connection stored in ConnContext",

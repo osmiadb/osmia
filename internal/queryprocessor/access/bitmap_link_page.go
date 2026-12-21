@@ -11,7 +11,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -59,7 +58,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
-	if spec.IsArray {
+	if spec.IsArray() {
 		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on target table %d: index %s is an Array column", target.Def.ID, spec.What)
 	}
 	valKind, ok := codec.KeyKindOf(spec.ColType.ValueType().Kind())
@@ -121,7 +120,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 	defer adaptScope.Release()
 	var (
 		initialBytes int64
-		whereBM      *bitmap.RoaringBitmap
+		whereBM      *trackedbm.Bitmap
 		lazyProbes   []*lazyLinkProbe
 	)
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
@@ -136,7 +135,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 				return BitmapPageResult{ScannedBytes: initialBytes}, nil
 			}
 			if st.localBM != nil {
-				whereBM = st.localBM.BM
+				whereBM = st.localBM
 			}
 			lazyProbes = st.probes
 		} else if len(opts.LazyLinks) > 0 {
@@ -239,7 +238,7 @@ type crossLinkTieResolver struct {
 	originHasBitmaps bool
 	target           codec.Table
 	opts             CrossLinkPageOptions
-	whereBM          *bitmap.RoaringBitmap
+	whereBM          *trackedbm.Bitmap
 	lazyProbes       []*lazyLinkProbe
 	fn               func(row codec.Row, orderVal types.Value, size int) (PageAction, error)
 }
@@ -525,15 +524,12 @@ func (r *crossLinkTieResolver) collectOriginTies(h *groupHeader, chunks []crossL
 	targetBM := trackedbm.New(groupScope)
 	defer targetBM.Release()
 	for _, gc := range chunks {
-		if err := targetBM.BM.AddChunk(uint64(gc.chunkID), gc.data); err != nil {
+		if err := targetBM.AddChunk(uint64(gc.chunkID), gc.data); err != nil {
 			return nil, 0, 0, err
 		}
 	}
-	if err := targetBM.Sync(); err != nil {
-		return nil, 0, 0, err
-	}
 	var pullBytes int64
-	targetPKs, err := extractPKsFromBitmap(r.w.tx, r.w.acct, groupScope, r.target, r.opts.Hop.TargetPKSource, targetBM.BM, &pullBytes)
+	targetPKs, err := extractPKsFromBitmap(r.w.tx, r.w.acct, groupScope, r.target, r.opts.Hop.TargetPKSource, targetBM, &pullBytes)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -621,12 +617,11 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 		}
 	}
 	if r.whereBM != nil {
-		originBM.BM.And(r.whereBM)
-		if err := originBM.Sync(); err != nil {
+		if err := originBM.And(r.whereBM); err != nil {
 			return nil, 0, err
 		}
 	}
-	if originBM.BM.IsEmpty() {
+	if originBM.IsEmpty() {
 		return nil, 0, nil
 	}
 
@@ -635,7 +630,7 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 		skippedMapBytes int64
 		gatherErr       error
 	)
-	originBM.BM.ForEach(func(raw uint64) bool {
+	originBM.ForEach(func(raw uint64) bool {
 		rid := ids.RowID(raw)
 		mapKey, pkBytes, err := r.w.lookupPK(r.origin.Def.ID, r.originKT, rid, "cross-link page scan")
 		if err != nil {

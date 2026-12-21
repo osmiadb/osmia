@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -118,21 +117,6 @@ func encoded(t *testing.T, tbl codec.Table, values []types.Value) *codec.Row {
 		t.Fatalf("Encode(%v): %v", values, err)
 	}
 	return &row
-}
-
-func storedRow(t *testing.T, tx rowwrite.TableWriter, tbl codec.Table, values []types.Value) *codec.Row {
-	t.Helper()
-	r := encoded(t, tbl, values)
-	v, found, err := tx.Get(nil, r.Key())
-	if err != nil || !found {
-		t.Fatalf("the row %x is not stored: %v", r.Key(), err)
-	}
-	_, rowID, err := tbl.DecodeRowWithID(r.Key(), v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := r.WithRowID(rowID)
-	return &out
 }
 
 func docs(t testing.TB, id catalog.ObjectID, tenanted bool) codec.Table {

@@ -263,9 +263,12 @@ func TestCheckTransactionsReportsAGeneratedColumnOfAnotherValue(t *testing.T) {
 				t.Fatal(err)
 			}
 			row[d] = types.Int64Value(row[d].AsInt64() + 1)
-			_, value, err := codec.Table{TableRef: catalog.TableRef{Def: ap}}.EncodeRowWithID(row, rowID)
+			_, value, err := codec.Table{TableRef: catalog.TableRef{Def: ap}}.EncodeRow(row)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if rowID != 0 {
+				value = codec.PrependRowID(value, rowID)
 			}
 			ms[j] = logentry.TablePut{Key: p.Key, Value: value}
 			break

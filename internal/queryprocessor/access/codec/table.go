@@ -7,10 +7,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// RowMaxBytes is the limit of the size of a row, counted in the bytes of the
+// rowMaxBytes is the limit of the size of a row, counted in the bytes of the
 // encoded value of the row. A statement that writes a larger row fails with
 // SIZE_LIMIT_EXCEEDED.
-const RowMaxBytes = 32 << 20
+const rowMaxBytes = 32 << 20
 
 // KeyMaxBytes is the limit of the size of the primary key of a row, counted
 // in the bytes of the encoded key of the row: the tag of its kind, the ID of

@@ -28,8 +28,10 @@ type BitmapIndexSpec struct {
 	What    dberr.Msg
 	ColPos  int
 	ColType types.Type
-	IsArray bool
 }
+
+// IsArray reports whether the indexed column has an ARRAY type.
+func (spec BitmapIndexSpec) IsArray() bool { return spec.ColType.Kind() == types.Array }
 
 // BitmapIndexSpecs builds the bitmap index descriptors for def.
 func BitmapIndexSpecs(def *catalog.Table) ([]BitmapIndexSpec, error) {
@@ -49,7 +51,6 @@ func BitmapIndexSpecs(def *catalog.Table) ([]BitmapIndexSpec, error) {
 			What:    dberr.Sprintf("the index %s", dberr.IdentOf(col)),
 			ColPos:  int(pos),
 			ColType: col.Type,
-			IsArray: col.Type.Kind() == types.Array,
 		})
 	}
 	return specs, nil
@@ -81,7 +82,7 @@ type BitmapEncodedValue struct {
 // value encodings and reverse (0x01) payload.
 func (spec BitmapIndexSpec) Encode(row []types.Value) (BitmapEncodedValue, error) {
 	v := row[spec.ColPos]
-	if !spec.IsArray {
+	if !spec.IsArray() {
 		if v.IsNull() {
 			nullEnc := BitmapNullEncoded()
 			return BitmapEncodedValue{

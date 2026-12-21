@@ -1177,10 +1177,11 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, newVal, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.EncodeRowWithID(vals, ids.RowID(newRID))
+				_, newVal, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.EncodeRow(vals)
 				if err != nil {
 					t.Fatal(err)
 				}
+				newVal = codec.PrependRowID(newVal, ids.RowID(newRID))
 				out[i] = logentry.TablePut{Key: p.Key, Value: newVal}
 			}
 			return out

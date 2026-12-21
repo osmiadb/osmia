@@ -121,7 +121,11 @@ func scanAll(t *testing.T, w *world, tx *txn.Tx, col txn.Columnar) []scanned {
 	if col == nil {
 		err = access.Scan(source.TransactionalScan(tx, tx), stmt, w.tbl, rng, nil, colSource("rows"), fn)
 	} else {
-		err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, rng.SpanRequest(w.tbl, stmt), colSource("rows"), &colscan.Options{Columnar: source.TransactionalColumnar(col)}, fn)
+		var req colscan.SpanRequest
+		req, err = rng.SpanRequest(w.tbl, stmt)
+		if err == nil {
+			err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), &colscan.Options{Columnar: source.TransactionalColumnar(col)}, fn)
+		}
 	}
 	if err != nil {
 		t.Fatal(err)

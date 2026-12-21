@@ -270,8 +270,8 @@ func (r *writeRun) createQueue(p *plan.CreateQueue) (Result, error) {
 // a TRUNCATE STREAM. The commit fails with OBJECT_NOT_FOUND when the Queue
 // is gone.
 func (r *writeRun) truncateQueue(p *plan.TruncateQueue) (Result, error) {
-	r.tx.UseObject(p.ID, catalog.KindQueue, p.Schema, p.Object, p.NameIdent)
-	r.tx.Truncate(p.ID, p.Name, p.NameIdent, r.tx.Tenant(), catalog.KindQueue)
+	r.tx.UseObject(p.ID, txn.UsedQueue(), p.Schema, p.Object, p.NameIdent)
+	r.tx.Truncate(p.ID, p.Name, p.NameIdent, r.tx.Tenant(), txn.TruncateQueue())
 	access.WroteQueue(r.tx, p.ID, p.NameIdent)
 	return Result{}, nil
 }
@@ -282,8 +282,8 @@ func (r *writeRun) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 // events. The statement has no count.
 func (r *writeRun) truncateStream(p *plan.TruncateStream) (Result, error) {
 	s := p.Stream
-	r.tx.UseObject(s.ID, catalog.KindStream, s.Schema, s.Object, s.NameIdent)
-	r.tx.Truncate(s.ID, s.Name, s.NameIdent, r.tx.Tenant(), catalog.KindStream)
+	r.tx.UseObject(s.ID, txn.UsedStream(), s.Schema, s.Object, s.NameIdent)
+	r.tx.Truncate(s.ID, s.Name, s.NameIdent, r.tx.Tenant(), txn.TruncateStream())
 	access.WroteStream(r.tx, s.StreamRef)
 	return Result{}, nil
 }
@@ -292,10 +292,10 @@ func (r *writeRun) truncateStream(p *plan.TruncateStream) (Result, error) {
 // Stream or the Queue s.
 func useEvents(tx SchemaUseRecorder, s bind.Stream) {
 	if s.Kind == catalog.KindQueue {
-		tx.UseObject(s.ID, catalog.KindQueue, s.Schema, s.Object, s.NameIdent)
+		tx.UseObject(s.ID, txn.UsedQueue(), s.Schema, s.Object, s.NameIdent)
 		return
 	}
-	tx.UseObject(s.ID, catalog.KindStream, s.Schema, s.Object, s.NameIdent)
+	tx.UseObject(s.ID, txn.UsedStream(), s.Schema, s.Object, s.NameIdent)
 }
 
 // visibleMaxMicros is the longest period of VISIBLE AFTER, and the latest
@@ -809,10 +809,10 @@ func (r *writeRun) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 // Stream or the Queue t.
 func useTarget(tx SchemaUseRecorder, t bind.EventTarget) {
 	if t.Kind == catalog.KindQueue {
-		tx.UseObject(t.ID, catalog.KindQueue, t.Schema, t.Object, t.NameIdent)
+		tx.UseObject(t.ID, txn.UsedQueue(), t.Schema, t.Object, t.NameIdent)
 		return
 	}
-	tx.UseObject(t.ID, catalog.KindStream, t.Schema, t.Object, t.NameIdent)
+	tx.UseObject(t.ID, txn.UsedStream(), t.Schema, t.Object, t.NameIdent)
 }
 
 // cancelReceipt gives tx the deletion of the scheduled event of the Stream

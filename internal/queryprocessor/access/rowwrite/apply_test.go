@@ -1,10 +1,8 @@
-package access
+package rowwrite
 
 import (
 	"bytes"
 	"errors"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"maps"
 	"slices"
 	"strings"
@@ -12,9 +10,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -22,8 +21,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// writeCounter is a Txn with no row. It counts the puts and the deletes,
-// and gives the row IDs in order.
+// writeCounter is a TableWriter with no row. It counts puts and deletes, and
+// hands out row IDs in order.
 type writeCounter struct{ puts, deletes, rowIDs int }
 
 func (w *writeCounter) TakeRowID(catalog.ObjectID, keyspace.Tenant) (uint64, error) {
@@ -32,30 +31,8 @@ func (w *writeCounter) TakeRowID(catalog.ObjectID, keyspace.Tenant) (uint64, err
 }
 
 func (w *writeCounter) Get(catalog.ReadSource, []byte) ([]byte, bool, error) { return nil, false, nil }
-func (w *writeCounter) Scan(_ catalog.ReadSource, _, _ []byte, _ func(key, value []byte) error) error {
+func (w *writeCounter) Scan(catalog.ReadSource, []byte, []byte, func(key, value []byte) error) error {
 	return nil
-}
-func (w *writeCounter) ScanReverse(_ catalog.ReadSource, _, _ []byte, _ func(key, value []byte) error) error {
-	return nil
-}
-func (w *writeCounter) LookupRange(_, _ []byte, _ func(key, value []byte) error) error {
-	return nil
-}
-func (w *writeCounter) LookupRangeReverse(_, _ []byte, _ func(key, value []byte) error) error {
-	return nil
-}
-func (w *writeCounter) Cursor() (txn.ReadCursor, error) {
-	return nil, errors.New("writeCounter has no cursor")
-}
-func (w *writeCounter) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
-func (w *writeCounter) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
-func (w *writeCounter) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, ids.IndexID, keyspace.Tenant, *bitmap.RoaringBitmap) error {
-	return nil
-}
-func (w *writeCounter) RemainingReadRecord() int64            { return account.ReadRecordMax }
-func (w *writeCounter) Columnar() (txn.Columnar, bool, error) { return nil, false, nil }
-func (w *writeCounter) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
-	return false, nil
 }
 func (w *writeCounter) Put(_, _ []byte) error                     { w.puts++; return nil }
 func (w *writeCounter) Delete([]byte) error                       { w.deletes++; return nil }
@@ -65,11 +42,51 @@ func (w *writeCounter) DeleteRange([]byte, opt.Val[[]byte]) error { return nil }
 func (w *writeCounter) SetBitmapBit([]byte, uint16) error         { return nil }
 func (w *writeCounter) ClearBitmapBit([]byte, uint16) error       { return nil }
 func (w *writeCounter) Wrote([]byte) bool                         { return false }
+func (w *writeCounter) Require(txn.Precondition)                  {}
+func (w *writeCounter) Truncated(*catalog.Table, tenant.Key)      {}
+func (w *writeCounter) HasTruncated(catalog.ObjectID, tenant.Key) bool {
+	return false
+}
 
-func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)        { return w.Get(nil, key) }
-func (w *writeCounter) Require(_ txn.Precondition)                     {}
-func (w *writeCounter) Truncated(*catalog.Table, tenant.Key)           {}
-func (w *writeCounter) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
+// recordingBitmapMemTxn wraps bitmapMemTxn and records point reads so tests
+// can verify which keys decided a failure.
+type recordingBitmapMemTxn struct {
+	*bitmapMemTxn
+	readKeys [][]byte
+}
+
+func newRecordingBitmapMemTxn() *recordingBitmapMemTxn {
+	return &recordingBitmapMemTxn{bitmapMemTxn: newBitmapMemTxn()}
+}
+
+func (m *recordingBitmapMemTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+	m.readKeys = append(m.readKeys, bytes.Clone(key))
+	return m.bitmapMemTxn.Get(src, key)
+}
+
+func (m *recordingBitmapMemTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
+	key, err := tablekey.RowIdCounterKey(tableID, ten)
+	if err != nil {
+		return 0, err
+	}
+	next := m.counters[string(key)] + 1
+	m.counters[string(key)] = next
+	return next, nil
+}
+
+func (m *recordingBitmapMemTxn) resetCounters() {
+	m.readKeys = nil
+	m.bitmapMemTxn.resetCounters()
+}
+
+func (m *recordingBitmapMemTxn) readKey(key []byte) bool {
+	for _, k := range m.readKeys {
+		if bytes.Equal(k, key) {
+			return true
+		}
+	}
+	return false
+}
 
 // The loops of Apply pass each write through the account of the statement.
 // When the transaction ended, Apply stops at the first check, after 1024
@@ -86,20 +103,20 @@ func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name   string
-		change func(i int) rowwrite.Change
+		change func(i int) Change
 		writes func(w *writeCounter) int
 	}{
-		{"inserts", func(i int) rowwrite.Change { return rowwrite.Change{New: &rows[i], N: i} }, func(w *writeCounter) int { return w.puts }},
-		{"removals", func(i int) rowwrite.Change { return rowwrite.Change{Old: &rows[i], N: i} }, func(w *writeCounter) int { return w.deletes }},
+		{"inserts", func(i int) Change { return Change{New: &rows[i], N: i} }, func(w *writeCounter) int { return w.puts }},
+		{"removals", func(i int) Change { return Change{Old: &rows[i], N: i} }, func(w *writeCounter) int { return w.deletes }},
 	} {
 		end := errors.New("the snapshot ended")
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return end }).Statement()
-		changes := make([]rowwrite.Change, len(rows))
+		changes := make([]Change, len(rows))
 		for i := range changes {
 			changes[i] = c.change(i)
 		}
 		w := &writeCounter{}
-		err := rowwrite.Apply(w, acct, &tbl, "the rows", changes...)
+		err := Apply(w, acct, &tbl, "the rows", changes...)
 		if !errors.Is(err, end) || c.writes(w) != 1024 {
 			t.Errorf("Apply of %d %s = %v after %d writes, want the end after 1024", len(rows), c.name, err, c.writes(w))
 		}
@@ -158,9 +175,9 @@ func node(t *testing.T, tbl codec.Table, id int64, code, name string, parent int
 // earlier call wrote, passes.
 func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 	tbl := selfLinked(t)
-	m := newBitmapMemTxn()
+	m := newRecordingBitmapMemTxn()
 	acct := statement(t)
-	if err := rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{New: node(t, tbl, 1, "a", "n", 0)}); err != nil {
+	if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: node(t, tbl, 1, "a", "n", 0)}); err != nil {
 		t.Fatal(err)
 	}
 	long := strings.Repeat("x", codec.KeyMaxBytes)
@@ -178,24 +195,24 @@ func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 	} {
 		keys, counters := maps.Clone(m.keys), maps.Clone(m.counters)
 		m.resetCounters()
-		err := rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{New: c.row, N: 3})
+		err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: c.row, N: 3})
 		wantReason(t, c.name, err, c.want)
 		if !maps.EqualFunc(keys, m.keys, bytes.Equal) || !maps.Equal(counters, m.counters) || len(m.puts) != 0 || len(m.bitmapOps) != 0 {
 			t.Errorf("%s: ApplyRow wrote %d keys and %d bits, and the counters went from %v to %v", c.name, len(m.puts), len(m.bitmapOps), counters, m.counters)
 		}
-		if c.read != nil && !m.readsOverlapKey(c.read) {
+		if c.read != nil && !m.readKey(c.read) {
 			t.Errorf("%s: the transaction did not read the key %x that decided the failure", c.name, c.read)
 		}
 	}
 	// A change of a row that would take the code of another row leaves the
 	// row with its entries and its bits.
-	if err := rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{New: node(t, tbl, 2, "b", "n", 0)}); err != nil {
+	if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: node(t, tbl, 2, "b", "n", 0)}); err != nil {
 		t.Fatal(err)
 	}
 	keys := maps.Clone(m.keys)
 	m.resetCounters()
 	old := storedRow(t, m, tbl, node(t, tbl, 2, "b", "n", 0).Values)
-	wantReason(t, "a change to the code of another row", rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{Old: old, New: node(t, tbl, 2, "a", "m", 0)}), reasons.UniqueViolation)
+	wantReason(t, "a change to the code of another row", ApplyRow(m, acct, &tbl, "VALUES", Change{Old: old, New: node(t, tbl, 2, "a", "m", 0)}), reasons.UniqueViolation)
 	if !maps.EqualFunc(keys, m.keys, bytes.Equal) || len(m.bitmapOps) != 0 {
 		t.Errorf("a change that failed edited %d bits, and the keys changed: %v", len(m.bitmapOps), !maps.EqualFunc(keys, m.keys, bytes.Equal))
 	}
@@ -206,7 +223,7 @@ func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 		{"a row that names itself", node(t, tbl, 5, "e", "n", 5)},
 		{"a row that names an earlier row", node(t, tbl, 6, "f", "n", 1)},
 	} {
-		if err := rowwrite.ApplyRow(m, acct, &tbl, "VALUES", rowwrite.Change{New: c.row}); err != nil {
+		if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: c.row}); err != nil {
 			t.Errorf("%s: ApplyRow = %v, want nil", c.name, err)
 		}
 	}

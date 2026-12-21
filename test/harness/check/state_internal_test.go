@@ -103,9 +103,12 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 	if catalog.HasRowIDs(def) {
 		rowID = ids.RowID(values[0].AsInt64())
 	}
-	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID(values, rowID)
+	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRow(values)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if rowID != 0 {
+		value = codec.PrependRowID(value, rowID)
 	}
 	m.Tables[string(key)] = string(value)
 	ukeys, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.UniqueKeys(values)
@@ -272,10 +275,11 @@ func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	stateReports(t, CheckState(m), "has no row_id_map entry")
 	m.Tables[string(be.RowIDMapKey)] = savedMap
 
-	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)}, 1)
+	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	value = codec.PrependRowID(value, 1)
 	m.Tables[string(key)] = string(value)
 	stateReports(t, CheckState(m), "has no entry", "of the row")
 }
@@ -461,10 +465,11 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 
 	t.Run("unindexed SHARED table row carrying non-zero row_id tag", func(t *testing.T) {
 		m := clone()
-		k, v, err := codec.Table{TableRef: catalog.TableRef{Def: plain}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(10)}, 1)
+		k, v, err := codec.Table{TableRef: catalog.TableRef{Def: plain}}.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(10)})
 		if err != nil {
 			t.Fatal(err)
 		}
+		v = codec.PrependRowID(v, 1)
 		m.Tables[string(k)] = string(v)
 		stateReports(t, CheckState(m), "table 10, which has no row IDs, has non-zero internal row ID 1")
 	})

@@ -169,7 +169,7 @@ func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error  
 func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error                          { return nil }
 func (m *pageTestTxn) CatalogBytes() (int64, error)                                                { return 0, nil }
 func (m *pageTestTxn) TenantTypes() (int, error)                                                   { return 0, nil }
-func (m *pageTestTxn) UseObject(catalog.ObjectID, catalog.ObjectKind, string, string, dberr.Ident) {}
+func (m *pageTestTxn) UseObject(catalog.ObjectID, txn.UsedObjectKind, string, string, dberr.Ident) {}
 func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                                  { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
@@ -199,7 +199,7 @@ func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string, dberr.Ident) erro
 	return errors.New("the transaction of the test moves no consumer")
 }
 func (m *pageTestTxn) Emits() int { return 0 }
-func (m *pageTestTxn) Truncate(catalog.ObjectID, string, dberr.Ident, tenant.Key, catalog.ObjectKind) {
+func (m *pageTestTxn) Truncate(catalog.ObjectID, string, dberr.Ident, tenant.Key, txn.TruncateKind) {
 }
 func (m *pageTestTxn) CheckLive() error                                    { return nil }
 func (m *pageTestTxn) UncommittedDrainOps() []txn.DrainOp                  { return nil }
@@ -247,7 +247,7 @@ func (m *pageTestTxn) Savepoint() (*txn.Savepoint, error) {
 }
 func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
 func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                              {}
-func (m *pageTestTxn) UseColumns(catalog.ObjectID, []catalog.Column, string, string, dberr.Ident, txn.ColumnUse) {
+func (m *pageTestTxn) UseColumns(txn.ColumnSet, string, string, dberr.Ident, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error   { return nil }
 func (m *pageTestTxn) Tenant() tenant.Key              { return m.tenant }

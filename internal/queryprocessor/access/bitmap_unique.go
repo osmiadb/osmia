@@ -160,9 +160,11 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *codec.EntryKeys, src catalog.Rea
 	if err != nil {
 		return nil, err
 	}
-	out.BM.AndNot(trueBM.BM)
-	out.BM.AndNot(nulls.BM)
-	if err := out.Sync(); err != nil {
+	if err := out.AndNot(trueBM); err != nil {
+		out.Release()
+		return nil, err
+	}
+	if err := out.AndNot(nulls); err != nil {
 		out.Release()
 		return nil, err
 	}
@@ -196,7 +198,6 @@ func (ev *bitmapEvaluator) uniqueRowsInto(ent *codec.EntryKeys, dst *trackedbm.B
 		if rowID == 0 {
 			return fmt.Errorf("UniquePred on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
 		}
-		dst.BM.Add(uint64(rowID))
-		return dst.Sync()
+		return dst.Add(uint64(rowID))
 	}
 }

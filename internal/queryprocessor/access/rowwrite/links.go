@@ -669,10 +669,10 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			if err != nil {
 				return err
 			}
-			if err := cur.BM.AddChunk(uint64(chunkID), value); err != nil {
+			if err := cur.AddChunk(uint64(chunkID), value); err != nil {
 				return err
 			}
-			return cur.Sync()
+			return nil
 		})
 		if err != nil {
 			cur.Release()
@@ -681,20 +681,22 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 		if i == 0 {
 			acc = cur
 			if skip != nil {
-				acc.BM.Remove(uint64(skip.RowID()))
+				if err := acc.Remove(uint64(skip.RowID())); err != nil {
+					return err
+				}
 			}
 		} else {
-			acc.BM.And(cur.BM)
+			err := acc.And(cur)
 			cur.Release()
-			if err := acc.Sync(); err != nil {
+			if err != nil {
 				return err
 			}
 		}
-		if acc.BM.IsEmpty() {
+		if acc.IsEmpty() {
 			return nil
 		}
 	}
-	if !acc.BM.IsEmpty() {
+	if !acc.IsEmpty() {
 		return tableLinkedRow(r.t.NameIdent, *in)
 	}
 	return nil

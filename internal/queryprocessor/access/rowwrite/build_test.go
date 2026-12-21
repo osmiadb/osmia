@@ -132,13 +132,14 @@ func buildRowsErr(tbl codec.Table, def *catalog.Table, before map[string][]byte,
 
 // originOf returns the bytes of the value v of the column c of the rows
 // before ADD COLUMN added it, as the catalog keeps them.
-func originOf(c catalog.Column, v types.Value) []byte {
+func originOf(t testing.TB, c catalog.Column, v types.Value) []byte {
+	t.Helper()
 	if v.IsNull() {
 		return nil
 	}
 	b, err := codec.OriginDefaultIdent(catalog.KindTable, "public.t", identOf("public", "t"), c, v)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
 	return b
 }
@@ -146,11 +147,12 @@ func originOf(c catalog.Column, v types.Value) []byte {
 // withAdded returns a copy of the definition of tbl without its column note
 // (ID 5), and with the column extra (ID 6) of the type typ, which ADD COLUMN
 // added with the value origin of the rows before it and a DEFAULT.
-func withAdded(tbl codec.Table, typ types.Type, origin types.Value) *catalog.Table {
+func withAdded(t testing.TB, tbl codec.Table, typ types.Type, origin types.Value) *catalog.Table {
+	t.Helper()
 	def := tbl.Def.Clone()
 	def.Columns = def.Columns[:4]
 	c := catalog.Column{ID: 6, Name: "extra", Type: typ, Default: &catalog.Expression{SQL: "8"}, HasOriginDefault: true}
-	c.OriginDefault = originOf(c, origin)
+	c.OriginDefault = originOf(t, c, origin)
 	def.Columns = append(def.Columns, c)
 	def.MaxColumnID = 6
 	return def
@@ -176,7 +178,7 @@ func TestBuilderBuildsEachRowWithTheDefinitionOfTheCommit(t *testing.T) {
 	inserted := encoded(t, tbl, row(2, "inserted"))
 	removed := encoded(t, tbl, row(3, "before"))
 	gone := encoded(t, tbl, row(4, "gone"))
-	def := withAdded(tbl, nullInt64, types.Int64Value(7))
+	def := withAdded(t, tbl, nullInt64, types.Int64Value(7))
 	got := buildRows(t, tbl, def, before,
 		txn.RowChange{Key: updated.Key(), Value: stored(updated, 1), Origin: updated.Key()},
 		txn.RowChange{Key: inserted.Key(), Value: stored(inserted, 2)},
@@ -206,7 +208,7 @@ func TestBuilderBuildsEachRowWithTheDefinitionOfTheCommit(t *testing.T) {
 		t.Errorf("the origins are %x, want the key of the update and of the delete, and none for the insert", got.origins)
 	}
 
-	strict := withAdded(tbl, int64Type, types.Int64Value(7))
+	strict := withAdded(t, tbl, int64Type, types.Int64Value(7))
 	strict.Columns[4].Default = nil
 	_, err := buildRowsErr(tbl, strict, before, txn.RowChange{Key: inserted.Key(), Value: stored(inserted, 2)})
 	wantReason(t, "an INSERT with no value of an added column that does not allow NULL", err, reasons.NotNullViolation)
@@ -230,7 +232,7 @@ func TestARowWithoutAFieldOfAnAddedColumnReadsTheValueOfTheRowsBeforeIt(t *testi
 		{"NULL", nullInt64, types.Null()},
 		{"an empty STRING", nullString, types.StringValue("")},
 	} {
-		next := codec.Prepare(catalog.TableRef{Def: withAdded(tbl, c.typ, c.origin), Name: tbl.Name})
+		next := codec.Prepare(catalog.TableRef{Def: withAdded(t, tbl, c.typ, c.origin), Name: tbl.Name})
 		got, err := next.DecodeRow(row.Key(), row.Value())
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
@@ -239,12 +241,12 @@ func TestARowWithoutAFieldOfAnAddedColumnReadsTheValueOfTheRowsBeforeIt(t *testi
 			t.Errorf("%s: the added column reads %v, want %v", c.name, got[4], c.origin)
 		}
 	}
-	next := codec.Table{TableRef: catalog.TableRef{Def: withAdded(tbl, nullInt64, types.Int64Value(7)), Name: tbl.Name}}
+	next := codec.Table{TableRef: catalog.TableRef{Def: withAdded(t, tbl, nullInt64, types.Int64Value(7)), Name: tbl.Name}}
 	explicit := encoded(t, next, append(values[:4:4], types.Null()))
 	if got, err := next.DecodeRow(explicit.Key(), explicit.Value()); err != nil || !got[4].IsNull() {
 		t.Errorf("a row with an explicit NULL reads %v, %v, want NULL", got, err)
 	}
-	broken := withAdded(tbl, int64Type, types.Int64Value(7))
+	broken := withAdded(t, tbl, int64Type, types.Int64Value(7))
 	broken.Columns[4].OriginDefault = []byte{3, 1}
 	if _, err := (codec.Table{TableRef: catalog.TableRef{Def: broken}}).DecodeRow(row.Key(), row.Value()); err == nil {
 		t.Error("DecodeRow with broken bytes of the rows before a column: no error")
@@ -709,7 +711,7 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 	def := tbl.Def.Clone()
 	def.Columns = def.Columns[:4]
 	extra := catalog.Column{ID: 6, Name: "extra", Type: nullInt64, Default: &catalog.Expression{SQL: "8"}, HasOriginDefault: true}
-	extra.OriginDefault = originOf(extra, types.Int64Value(7))
+	extra.OriginDefault = originOf(t, extra, types.Int64Value(7))
 	def.Columns = append(def.Columns, extra)
 	def.MaxColumnID = 6
 	_, again, err := w.commit(t, def)
@@ -764,7 +766,7 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	if _, err := w.tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	w.tx.UseObject(tbl.Def.ID, catalog.KindTable, "public", "items", identOf("public", "items"))
+	w.tx.UseObject(tbl.Def.ID, txn.UsedTable(), "public", "items", identOf("public", "items"))
 	w.apply(t, Change{Old: w.current(t, 1)})
 	_, _, err := w.commit(t, linked(tbl.Def, true))
 	d, ok := errors.AsType[txn.DefinitionChanged](err)
@@ -776,7 +778,7 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	if _, err := w.tx.BeginStatement(0); err != nil {
 		t.Fatal(err)
 	}
-	w.tx.UseObject(tbl.Def.ID, catalog.KindTable, "public", "items", identOf("public", "items"))
+	w.tx.UseObject(tbl.Def.ID, txn.UsedTable(), "public", "items", identOf("public", "items"))
 	w.apply(t, Change{Old: w.current(t, 1)})
 	if _, _, err := w.commit(t, linked(tbl.Def, false)); err != nil {
 		t.Errorf("BuildAgain after a delete and a new default link: %v", err)
@@ -823,7 +825,7 @@ func TestANewLinkToAUniqueConstraintConflictsWithAChangeOfItsTuple(t *testing.T)
 		if _, err := w.tx.BeginStatement(0); err != nil {
 			t.Fatal(err)
 		}
-		w.tx.UseObject(tbl.Def.ID, catalog.KindTable, "public", "items", identOf("public", "items"))
+		w.tx.UseObject(tbl.Def.ID, txn.UsedTable(), "public", "items", identOf("public", "items"))
 		w.apply(t, c.change(w.current(t, 1)))
 		_, _, err := w.commit(t, c.def)
 		if _, ok := errors.AsType[txn.DefinitionChanged](err); c.conflict != ok || !c.conflict && err != nil {

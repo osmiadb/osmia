@@ -146,7 +146,7 @@ func fixedColumns(def *catalog.Table, specs []codec.BitmapIndexSpec, where Bitma
 				return struct{}{}
 			},
 			Eq: func(p EqPred) struct{} {
-				if spec, ok := specByID(specs, p.IndexID); ok && !spec.IsArray {
+				if spec, ok := specByID(specs, p.IndexID); ok && !spec.IsArray() {
 					out[spec.ColPos] = p.Value
 				}
 				return struct{}{}
@@ -208,7 +208,7 @@ func specByID(specs []codec.BitmapIndexSpec, id ids.IndexID) (codec.BitmapIndexS
 // column is not an Array.
 func scalarSpecOn(specs []codec.BitmapIndexSpec, pos int) (codec.BitmapIndexSpec, bool) {
 	for _, s := range specs {
-		if s.ColPos == pos && !s.IsArray {
+		if s.ColPos == pos && !s.IsArray() {
 			return s, true
 		}
 	}
@@ -219,7 +219,7 @@ func scalarSpecOn(specs []codec.BitmapIndexSpec, pos int) (codec.BitmapIndexSpec
 // and the index, when given has it.
 func givenSpec(specs []codec.BitmapIndexSpec, given []ids.IndexID, pos int) (int, codec.BitmapIndexSpec, bool) {
 	for i, id := range given {
-		if s, ok := specByID(specs, id); ok && s.ColPos == pos && !s.IsArray {
+		if s, ok := specByID(specs, id); ok && s.ColPos == pos && !s.IsArray() {
 			return i, s, true
 		}
 	}

@@ -226,6 +226,8 @@ func (p *Processor) recorded(tx keyGetter, b batchRun) (bool, error) {
 	return done, err
 }
 
+// keyGetter is the read-only lookup capability used to check recorded
+// idempotency keys.
 type keyGetter interface {
 	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
 }

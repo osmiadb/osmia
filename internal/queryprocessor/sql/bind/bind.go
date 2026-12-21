@@ -661,7 +661,7 @@ func (b binder) statement(s syntax.Statement) (Statement, error) {
 }
 
 // recordUsedType records a nominal type referenced directly by the statement
-// so execution marks it via tx.UseType for concurrent DROP TYPE conflict checks.
+// so execution marks it via tx.UseObject with txn.UsedType() for concurrent DROP TYPE conflict checks.
 func (b binder) recordUsedType(id catalog.ObjectID, schema, name string) {
 	if id == 0 {
 		return

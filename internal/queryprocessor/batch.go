@@ -749,7 +749,7 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
 func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
-	if tx.FenceTransition().Unfence != commitrequest.NoUnfenceStep {
+	if tx.FenceTransition().HasUnfence() {
 		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
 	acct, err := tx.BeginStatement(stmtNum)

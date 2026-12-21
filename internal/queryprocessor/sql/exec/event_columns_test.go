@@ -105,8 +105,8 @@ type usedEvents struct {
 	defs int
 }
 
-func (u *usedEvents) UseObject(id catalog.ObjectID, kind catalog.ObjectKind, schema, object string, _ dberr.Ident) {
-	if kind == catalog.KindStream || kind == catalog.KindQueue {
+func (u *usedEvents) UseObject(id catalog.ObjectID, kind txn.UsedObjectKind, schema, object string, _ dberr.Ident) {
+	if kind == txn.UsedStream() || kind == txn.UsedQueue() {
 		u.useDef(id, schema, object)
 	}
 }
@@ -124,11 +124,11 @@ func (u *usedEvents) useDef(id catalog.ObjectID, schema, object string) {
 	u.defs++
 }
 
-func (u *usedEvents) UseColumns(id catalog.ObjectID, cols []catalog.Column, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
-	if id != 7 {
+func (u *usedEvents) UseColumns(cols txn.ColumnSet, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
+	if cols.ID() != 7 {
 		return
 	}
-	if schema != "public" || object != "ev" || len(cols) != 5 {
+	if schema != "public" || object != "ev" || len(cols.Columns()) != 5 {
 		panic("the statement used the columns of another object than public.ev")
 	}
 	u.use.Read = append(u.use.Read, use.Read...)

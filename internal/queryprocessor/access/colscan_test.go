@@ -509,7 +509,11 @@ func TestAColumnarScanGivesTheRowsOfAScanOfTheKVStore(t *testing.T) {
 			}
 			opts := &colscan.Options{Columnar: source.TransactionalColumnar(colTx)}
 			stmt := beginColStmt(t, colTx, 1)
-			if err := colscan.ScanColumnar(source.TransactionalScan(colTx, colTx), stmt, tbl, rng.SpanRequest(tbl, stmt), colSource("rows"), opts, func(row codec.Row, size int) (bool, error) {
+			req, err := rng.SpanRequest(tbl, stmt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := colscan.ScanColumnar(source.TransactionalScan(colTx, colTx), stmt, tbl, req, colSource("rows"), opts, func(row codec.Row, size int) (bool, error) {
 				got = append(got, scanned{rowText(row.Values), size})
 				return true, nil
 			}); err != nil {
@@ -652,7 +656,11 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	n := 0
 	opts := &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: []int{colTenant, colID, colScore, colRatio}}
 	stmt := beginColStmt(t, tx, 0)
-	if err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, rng.SpanRequest(w.tbl, stmt), colSource("rows"), opts, func(codec.Row, int) (bool, error) {
+	req, err := rng.SpanRequest(w.tbl, stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), opts, func(codec.Row, int) (bool, error) {
 		n++
 		return true, nil
 	}); err != nil {
@@ -677,7 +685,11 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	readOf := map[int64]int{}
 	opts = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Late: []int{colNote, colDoc}}
 	stmt = beginColStmt(t, tx, 0)
-	err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, rng.SpanRequest(w.tbl, stmt), colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
+	req, err = rng.SpanRequest(w.tbl, stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
 		before := points[keys.TableRow]
 		id := row.Values[colID].AsInt64()
 		if row.Values[colNote].IsNull() || row.Values[colDoc].IsNull() {
@@ -713,7 +725,11 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	tx = w.tx(true, nil)
 	opts = &colscan.Options{Columnar: source.TransactionalColumnar(tx), Columns: []int{colTenant, colID, colScore}, Zones: []colscan.ZoneBound{{Pos: colScore, Lo: zone(t, 2000), LoIncl: true}}}
 	stmt = beginColStmt(t, tx, 0)
-	if err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, rng.SpanRequest(w.tbl, stmt), colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
+	req, err = rng.SpanRequest(w.tbl, stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
 		if v := row.Values[colScore]; !v.IsNull() && v.AsInt64() >= 2000 {
 			t.Errorf("a scan of a Row Group whose zone is out of the bound gives %v", row.Values)
 		}
@@ -747,7 +763,11 @@ func TestAColumnarScanFailsWithTheErrorOfAFile(t *testing.T) {
 	tbl.Tenant = w.tenants[0]
 	opts := &colscan.Options{Columnar: source.TransactionalColumnar(tx)}
 	stmt := beginColStmt(t, tx, 0)
-	err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, tbl, (access.Range{Key: catalog.PKKey()}).SpanRequest(tbl, stmt), colSource("rows"), opts, func(codec.Row, int) (bool, error) {
+	req, err := (access.Range{Key: catalog.PKKey()}).SpanRequest(tbl, stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, tbl, req, colSource("rows"), opts, func(codec.Row, int) (bool, error) {
 		return true, nil
 	})
 	if !errors.Is(err, corrupt) {
@@ -924,7 +944,11 @@ func TestAColumnarScanFailsWithTheErrorOfTheProjection(t *testing.T) {
 	for _, col := range []txn.Columnar{failingView{tx, failure}, failingFiles{tx, failure}} {
 		opts := &colscan.Options{Columnar: source.TransactionalColumnar(col), Columns: []int{colTenant, colID}}
 		stmt := beginColStmt(t, tx, 0)
-		err := colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, tbl, (access.Range{Key: catalog.PKKey()}).SpanRequest(tbl, stmt), colSource("rows"), opts, func(codec.Row, int) (bool, error) {
+		req, err := (access.Range{Key: catalog.PKKey()}).SpanRequest(tbl, stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, tbl, req, colSource("rows"), opts, func(codec.Row, int) (bool, error) {
 			return true, nil
 		})
 		if !errors.Is(err, failure) {
@@ -975,7 +999,11 @@ func TestAColumnarScanAfterADeleteOfARangeGivesTheNewTenants(t *testing.T) {
 	}
 	opts := &colscan.Options{Columnar: source.TransactionalColumnar(colTx), Columns: cols}
 	stmt := beginColStmt(t, colTx, 1)
-	if err := colscan.ScanColumnar(source.TransactionalScan(colTx, colTx), stmt, w.tbl, rng.SpanRequest(w.tbl, stmt), colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
+	req, err := rng.SpanRequest(w.tbl, stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := colscan.ScanColumnar(source.TransactionalScan(colTx, colTx), stmt, w.tbl, req, colSource("rows"), opts, func(row codec.Row, _ int) (bool, error) {
 		got = append(got, scanned{row: colsText(row.Values, cols)})
 		return true, nil
 	}); err != nil {
@@ -983,5 +1011,16 @@ func TestAColumnarScanAfterADeleteOfARangeGivesTheNewTenants(t *testing.T) {
 	}
 	if len(want) != 601 || !slices.Equal(sortedRows(got), sortedRows(want)) {
 		t.Errorf("the columnar scan gives %d rows, and the scan of the KV Store %d rows, of which one of d", len(got), len(want))
+	}
+}
+
+func TestRangeSpanRequestRejectsNonPKAndColumnConditions(t *testing.T) {
+	w := newWorld(t, 16)
+	stmt := beginColStmt(t, w.tx(true, nil), 0)
+	if _, err := (access.Range{Key: catalog.UniqueKey(1)}).SpanRequest(w.tbl, stmt); err == nil {
+		t.Errorf("SpanRequest accepted a unique-key range")
+	}
+	if _, err := (access.Range{Key: catalog.PKKey(), Columns: []access.Column{{}}}).SpanRequest(w.tbl, stmt); err == nil {
+		t.Errorf("SpanRequest accepted a range with column conditions")
 	}
 }

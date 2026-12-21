@@ -46,7 +46,7 @@ func columnError(err error, t Table, c catalog.Column) error {
 // of the tenant column breaks the rule of tenant IDs, TENANT_MISMATCH when
 // the row is of another tenant than the transaction, INVALID_VALUE when the
 // key of the row is larger than KeyMaxBytes, and SIZE_LIMIT_EXCEEDED when the
-// value of the row is larger than RowMaxBytes.
+// value of the row is larger than rowMaxBytes.
 func Encode(t Table, values []types.Value) (Row, error) {
 	def := t.Def
 	if len(values) != len(def.Columns) {
@@ -77,8 +77,8 @@ func Encode(t Table, values []types.Value) (Row, error) {
 	if len(key) > KeyMaxBytes {
 		return Row{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the primary key %s of a row of the table %s has %d bytes, more than the limit of %d bytes of a key", dberr.IdentOf(def.PrimaryKey), t.NameIdent, len(key), KeyMaxBytes))
 	}
-	if len(value) > RowMaxBytes {
-		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, len(value), RowMaxBytes),
+	if len(value) > rowMaxBytes {
+		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, len(value), rowMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "row"))
 	}
 	return Row{Values: values, key: key, value: value}, nil
@@ -101,16 +101,6 @@ func (tbl Table) EncodeRow(row []types.Value) (key, value []byte, err error) {
 		return nil, nil, err
 	}
 	return encodeRow(t, id, row)
-}
-
-// EncodeRowWithID encodes a row as EncodeRow does and prepends the internal
-// [0x00, uvarint(rowID)] prefix when rowID > 0.
-func (tbl Table) EncodeRowWithID(row []types.Value, rowID ids.RowID) (key, value []byte, err error) {
-	key, value, err = tbl.EncodeRow(row)
-	if err != nil || rowID == 0 {
-		return key, value, err
-	}
-	return key, PrependRowID(value, rowID), nil
 }
 
 // encodeRow returns the key and the value of the row row of t, whose tenant

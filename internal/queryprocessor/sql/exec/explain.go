@@ -4,9 +4,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -25,21 +25,21 @@ func explain(tx SchemaUseRecorder, acct *account.Statement, p *plan.Explain) (Re
 	useTables(tx, p.Of)
 	switch of := p.Of.(type) {
 	case *plan.Insert:
-		tx.UseObject(of.Table.Def.ID, catalog.KindTable, of.Table.Schema, of.Table.Object, of.Table.NameIdent)
+		tx.UseObject(of.Table.Def.ID, txn.UsedTable(), of.Table.Schema, of.Table.Object, of.Table.NameIdent)
 	case *plan.TruncateTable:
-		tx.UseObject(of.Table.Def.ID, catalog.KindTable, of.Table.Schema, of.Table.Object, of.Table.NameIdent)
+		tx.UseObject(of.Table.Def.ID, txn.UsedTable(), of.Table.Schema, of.Table.Object, of.Table.NameIdent)
 	case *plan.SetAutoIncrement:
-		tx.UseObject(of.Table.Def.ID, catalog.KindTable, of.Table.Schema, of.Table.Object, of.Table.NameIdent)
+		tx.UseObject(of.Table.Def.ID, txn.UsedTable(), of.Table.Schema, of.Table.Object, of.Table.NameIdent)
 	case *plan.Emit:
 		useEvents(tx, of.Stream)
 	case *plan.Cancel:
 		useTarget(tx, of.Target)
 	case *plan.TriggerSchedule:
-		tx.UseObject(of.Schedule.ID, catalog.KindSchedule, of.Schedule.Schema, of.Schedule.Object, of.Schedule.NameIdent)
+		tx.UseObject(of.Schedule.ID, txn.UsedSchedule(), of.Schedule.Schema, of.Schedule.Object, of.Schedule.NameIdent)
 	case *plan.TruncateStream:
 		useEvents(tx, of.Stream)
 	case *plan.TruncateQueue:
-		tx.UseObject(of.ID, catalog.KindQueue, of.Schema, of.Object, of.NameIdent)
+		tx.UseObject(of.ID, txn.UsedQueue(), of.Schema, of.Object, of.NameIdent)
 	}
 	res := collected{acct: acct, rows: [][]types.Value{}}
 	for _, r := range plan.Reads(p.Of) {

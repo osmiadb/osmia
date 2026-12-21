@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -193,10 +194,10 @@ type orderScan struct {
 	keyLead []types.Value
 	// bThen holds the encoded boundary values of ThenBy.
 	bThen       [][]byte
-	whereBM     *bitmap.RoaringBitmap
+	whereBM     *trackedbm.Bitmap
 	probes      []*lazyLinkProbe
 	extraBM     *BitmapEvalResult
-	extraNullBM *bitmap.RoaringBitmap
+	extraNullBM *trackedbm.Bitmap
 	cover       *bitmapCover
 	byRowID     bool
 	fn          func(row codec.Row, size int) (PageAction, error)
@@ -224,7 +225,7 @@ type orderScan struct {
 	lastOrder        types.Value
 }
 
-func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row codec.Row, size int) (PageAction, error)) (*orderScan, error) {
+func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *trackedbm.Bitmap, probes []*lazyLinkProbe, initial int64, fn func(row codec.Row, size int) (PageAction, error)) (*orderScan, error) {
 	if opts.ExtraNullWhere != nil && len(opts.ThenBy) > 0 {
 		return nil, fmt.Errorf("bitmap page scan on table %d: a scan with ExtraNullWhere orders by one index", t.Def.ID)
 	}
@@ -250,7 +251,7 @@ func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 		if err != nil {
 			return err
 		}
-		if spec.IsArray {
+		if spec.IsArray() {
 			return fmt.Errorf("bitmap page scan on table %d: index %s is an Array column", t.Def.ID, spec.What)
 		}
 		valKind, ok := codec.KeyKindOf(spec.ColType.ValueType().Kind())
@@ -375,7 +376,7 @@ func (s *orderScan) run() error {
 			return err
 		}
 		if top {
-			return s.topK(s.whereBM, nil)
+			return s.topK(s.whereBM.Clone(), nil)
 		}
 		if s.opts.Want > 0 {
 			s.walked, s.walkScope = bitmap.NewRoaring(), s.acct.Scope()

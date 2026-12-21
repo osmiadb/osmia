@@ -2777,7 +2777,7 @@ func execUpsert(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 	}
 	var matched *ShadowRow
 	if !hasAnyNull(uVals) {
-		// access.Conflict scans UniqueEntryValuesSpan(u, uVals) under keyOf(t, u).
+		// rowwrite.Conflict scans UniqueEntryValuesSpan(u, uVals) under keyOf(t, u).
 		rec.add(ReadSpan{
 			Source:           uSrc,
 			Tenant:           ten,
@@ -2799,7 +2799,7 @@ func execUpsert(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 			}
 		}
 		if matched != nil {
-			// access.Conflict calls tx.Get(keyOf(t, u), matchedRowKey)!
+			// rowwrite.Conflict calls tx.Get(keyOf(t, u), matchedRowKey)!
 			rec.add(ReadSpan{
 				Source:  uSrc,
 				Tenant:  ten,

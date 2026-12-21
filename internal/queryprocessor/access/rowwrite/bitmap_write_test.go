@@ -304,9 +304,10 @@ func TestAnInsertAfterTheLastRowIDFails(t *testing.T) {
 }
 
 // TestBitmapRowIDPrefixAnd32MiBLimit verifies [0x00, uvarint(row_id)] prefixing
-// after the 32 MiB codec.RowMaxBytes check, DecodeRow projection, DecodeRowWithID,
+// after the 32 MiB row-size check, DecodeRow projection, DecodeRowWithID,
 // and rejection of invalid tag 0 prefixes.
 func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
+	const rowMaxBytes = 32 << 20
 	tbl := bitmapItemsTable(t, 21, false)
 	m := newBitmapMemTxn()
 
@@ -316,17 +317,17 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 	baseRow := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("open"), types.Int64Value(10), strArray("a"), types.Null(), types.StringValue("")))
 	emptyNoteLen := len(baseRow.Value())
 	// Account for uvarint header growth when note grows from 0 to ~32 MiB (header grows from 1 byte to 4 bytes).
-	padLen := codec.RowMaxBytes - emptyNoteLen - 3
+	padLen := rowMaxBytes - emptyNoteLen - 3
 	maxRow := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue("open"), types.Int64Value(10), strArray("a"), types.Null(), types.StringValue(strings.Repeat("x", padLen))))
-	if len(maxRow.Value()) != codec.RowMaxBytes {
-		t.Fatalf("maxRow user value = %d bytes, want %d", len(maxRow.Value()), codec.RowMaxBytes)
+	if len(maxRow.Value()) != rowMaxBytes {
+		t.Fatalf("maxRow user value = %d bytes, want %d", len(maxRow.Value()), rowMaxBytes)
 	}
 	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: maxRow}); err != nil {
 		t.Fatalf("Apply at exact 32 MiB user row: %v", err)
 	}
 	stored := m.keys[string(maxRow.Key())]
-	if len(stored) != codec.RowMaxBytes+2 || stored[0] != 0x00 || stored[1] != 1 {
-		t.Fatalf("stored value len=%d prefix=%x, want len=%d prefix=0001", len(stored), stored[:min(4, len(stored))], codec.RowMaxBytes+2)
+	if len(stored) != rowMaxBytes+2 || stored[0] != 0x00 || stored[1] != 1 {
+		t.Fatalf("stored value len=%d prefix=%x, want len=%d prefix=0001", len(stored), stored[:min(4, len(stored))], rowMaxBytes+2)
 	}
 	vals, rid, err := tbl.DecodeRowWithID(maxRow.Key(), stored)
 	if err != nil || rid != 1 || len(vals[5].AsString()) != padLen {

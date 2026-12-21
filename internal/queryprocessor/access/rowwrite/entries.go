@@ -27,11 +27,11 @@ import (
 // of a unique constraint does not conflict with the reads of that constraint.
 //
 // Single-column secondary indexes and REF column keys use bitmap entries
-// maintained in bitmap_write.go.
+// maintained in codec/bitmap_spec.go.
 //
 // The entries are writes of the transaction like any other key. When the
 // definition of the table changed after the snapshot, the commit builds the
-// rows and their entries again with the new definition (changes.go).
+// rows and their entries again with the new definition (rebuild.go).
 
 // entrySet is the entries of one unique constraint of a table.
 type entrySet struct {

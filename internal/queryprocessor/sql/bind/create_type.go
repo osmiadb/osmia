@@ -159,7 +159,7 @@ func nominalTypeDesc(name *syntax.ObjectName, c catalog.Reader) (*catalog.Nomina
 
 // nominalType returns a namedType resolver that looks up nominal types in c
 // and records each resolved nominal type in b.usedTypes so the executor calls
-// UseType on the transaction.
+// UseObject with txn.UsedType() on the transaction.
 func (b binder) nominalType(c catalog.Reader) namedType {
 	return func(st *syntax.Type) (types.Type, error) {
 		nt, _, nsName, err := nominalTypeDesc(st.Name, c)

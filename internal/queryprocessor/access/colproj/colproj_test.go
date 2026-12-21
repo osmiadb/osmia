@@ -177,10 +177,11 @@ func TestFillGivesTheValuesOfARowInTheLayoutsOfTheProjection(t *testing.T) {
 		types.Int64Value(-3), types.BoolValue(true), types.TimestampValue(ts), types.DateValue(date), types.IntervalValue(iv),
 		types.Uint64Value(1 << 63), types.Float64Value(0.25), types.DecimalValue(d), types.StringValue("text"), types.Null(), types.Null(),
 	}
-	key, value, err := codec.Prepare(catalog.TableRef{Def: def}).EncodeRowWithID(row, 5)
+	key, value, err := codec.Prepare(catalog.TableRef{Def: def}).EncodeRow(row)
 	if err != nil {
 		t.Fatal(err)
 	}
+	value = codec.PrependRowID(value, 5)
 	p := colproj.New(def)
 	r := &colpart.Row{RowID: 5, Values: []colpart.Value{{Int64: 99}}}
 	if ok, err := p.Fill(r, key, value); !ok || err != nil {

@@ -15,16 +15,16 @@ import (
 
 // The limits of an event's columns and headers.
 const (
-	// EventMaxBytes is the most bytes of the typed columns and of the names
+	// eventMaxBytes is the most bytes of the typed columns and of the names
 	// and the values of the headers of one event.
-	EventMaxBytes = 1 << 20
-	// HeadersMax is the most headers of an event.
-	HeadersMax = 64
-	// HeaderNameMaxBytes is the longest name of a header.
-	HeaderNameMaxBytes = 64
-	// HeadersMaxBytes is the most bytes of the names and the values of the
+	eventMaxBytes = 1 << 20
+	// headersMax is the most headers of an event.
+	headersMax = 64
+	// headerNameMaxBytes is the longest name of a header.
+	headerNameMaxBytes = 64
+	// headersMaxBytes is the most bytes of the names and the values of the
 	// headers of an event.
-	HeadersMaxBytes = 16 << 10
+	headersMaxBytes = 16 << 10
 )
 
 // CheckEventColumns checks values, the values of the columns of an event of
@@ -64,10 +64,10 @@ func CheckEventColumns(s catalog.StreamRef, values []types.Value) error {
 }
 
 // CheckEventSize fails with SIZE_LIMIT_EXCEEDED when size, the bytes of the
-// typed columns and of the headers of an event of s, is over EventMaxBytes.
+// typed columns and of the headers of an event of s, is over eventMaxBytes.
 func CheckEventSize(s catalog.StreamRef, size int) error {
-	if size > EventMaxBytes {
-		return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("an event of the %s %s has %d bytes of columns and headers, more than the limit of %d bytes of an event", dberr.IdentOf(s.Kind), s.NameIdent, size, EventMaxBytes),
+	if size > eventMaxBytes {
+		return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("an event of the %s %s has %d bytes of columns and headers, more than the limit of %d bytes of an event", dberr.IdentOf(s.Kind), s.NameIdent, size, eventMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "event"))
 	}
 	return nil
@@ -77,7 +77,7 @@ func nameChar(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-'
 }
 
-// headerName is a validated event header name (1..HeaderNameMaxBytes bytes of
+// headerName is a validated event header name (1..headerNameMaxBytes bytes of
 // [a-z0-9_-]) that an error message may hold.
 type headerName struct {
 	s string
@@ -86,7 +86,7 @@ type headerName struct {
 func (h headerName) IdentName() string { return h.s }
 
 func parseHeaderName(s string) (headerName, bool) {
-	if s == "" || len(s) > HeaderNameMaxBytes {
+	if s == "" || len(s) > headerNameMaxBytes {
 		return headerName{}, false
 	}
 	if strings.IndexFunc(s, func(r rune) bool { return !nameChar(r) }) >= 0 {
@@ -98,12 +98,12 @@ func parseHeaderName(s string) (headerName, bool) {
 // CheckHeaders checks the headers of an event, which are in the order of
 // their names, and returns the bytes of their names and values. Two headers
 // of one name fail with INVALID_REQUEST, and the other rules with
-// INVALID_VALUE: at most HeadersMax headers, each name of 1 to
-// HeaderNameMaxBytes bytes of [a-z0-9_-], and at most HeadersMaxBytes bytes in
+// INVALID_VALUE: at most headersMax headers, each name of 1 to
+// headerNameMaxBytes bytes of [a-z0-9_-], and at most headersMaxBytes bytes in
 // all.
 func CheckHeaders(headers []logentry.StreamHeader) (int, error) {
-	if len(headers) > HeadersMax {
-		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has %d headers, more than the limit of %d headers", len(headers), HeadersMax))
+	if len(headers) > headersMax {
+		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has %d headers, more than the limit of %d headers", len(headers), headersMax))
 	}
 	n := 0
 	for i, h := range headers {
@@ -113,8 +113,8 @@ func CheckHeaders(headers []logentry.StreamHeader) (int, error) {
 			return 0, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the event has two headers of the name %s; a header has one value", dberr.IdentOf(hn)))
 		case h.Name == "":
 			return 0, dberr.New(reasons.InvalidValue, "the event has a header with an empty name")
-		case len(h.Name) > HeaderNameMaxBytes:
-			return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has a header whose name has %d bytes, more than the limit of %d bytes", len(h.Name), HeaderNameMaxBytes))
+		case len(h.Name) > headerNameMaxBytes:
+			return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has a header whose name has %d bytes, more than the limit of %d bytes", len(h.Name), headerNameMaxBytes))
 		case !valid:
 			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose name has a character that a name of a header does not take; a name has the lower case letters, the digits, _, and -")
 		case !utf8.ValidString(h.Value.Raw()):
@@ -122,8 +122,8 @@ func CheckHeaders(headers []logentry.StreamHeader) (int, error) {
 		}
 		n += len(h.Name) + h.Value.Len()
 	}
-	if n > HeadersMaxBytes {
-		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the headers of the event have %d bytes, more than the limit of %d bytes", n, HeadersMaxBytes))
+	if n > headersMaxBytes {
+		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the headers of the event have %d bytes, more than the limit of %d bytes", n, headersMaxBytes))
 	}
 	return n, nil
 }

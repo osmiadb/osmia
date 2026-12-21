@@ -28,9 +28,9 @@ func forbiddenLeaderOps(m map[string]int, msg proto.Message, sm *sync.Map, rv re
 	//detcheck:allow maps cannot be silenced // want `allows nothing here`
 	for range m { // want `ranges over no map`
 	}
-	_, _ = proto.Marshal(msg)                     // want `calls no proto.Marshal`
-	sm.Range(func(any, any) bool { return true }) // want `calls no sync.Map.Range`
-	_ = rv.MapRange()                             // want `calls no reflect.Value.MapRange`
+	_, _ = proto.Marshal(msg)                      // want `calls no proto.Marshal`
+	sm.Range(func(any, any) bool { return true })  // want `calls no sync.Map.Range`
+	_ = rv.MapRange()                              // want `calls no reflect.Value.MapRange`
 }
 
 func probe(ch chan struct{}) bool {

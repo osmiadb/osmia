@@ -10,6 +10,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -152,4 +153,14 @@ func originOf(c catalog.Column, v types.Value) []byte {
 		return nil
 	}
 	return appendField(nil, c, v)[uvarintLen(uint64(c.ID)):]
+}
+
+// encodeRowWithID encodes a row as EncodeRow does and prepends the internal
+// [0x00, uvarint(rowID)] prefix when rowID > 0.
+func (tbl Table) encodeRowWithID(row []types.Value, rowID ids.RowID) (key, value []byte, err error) {
+	key, value, err = tbl.EncodeRow(row)
+	if err != nil || rowID == 0 {
+		return key, value, err
+	}
+	return key, PrependRowID(value, rowID), nil
 }

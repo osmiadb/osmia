@@ -188,14 +188,15 @@ func (k rowKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.V
 // value bounds the column at the closest value that a key can hold inside
 // the range, so that the ranges hold the rows of r and no other row.
 // SpanRequest returns the colscan.SpanRequest selecting the rows of r in t.
-func (r Range) SpanRequest(t codec.Table, acct *account.Statement) colscan.SpanRequest {
-	return colscan.SpanRequest{
-		Listed: r.Tenants.Listed,
-		Keep:   r.Tenants.Keep,
-		Ranges: func(fn func(keyspace.Span) error) error {
-			return r.ranges(t, acct, fn)
-		},
+// r must read by the primary key with no conditions on its columns.
+func (r Range) SpanRequest(t codec.Table, acct *account.Statement) (colscan.SpanRequest, error) {
+	ranges := func(fn func(keyspace.Span) error) error {
+		return r.ranges(t, acct, fn)
 	}
+	if !r.Tenants.Listed && r.Tenants.Keep != nil {
+		return colscan.NewFilteredSpanRequest(t.Def.ID, r.Key, len(r.Columns), r.Tenants.Keep, ranges)
+	}
+	return colscan.NewSpanRequest(t.Def.ID, r.Key, len(r.Columns), ranges)
 }
 
 func (r Range) ranges(t codec.Table, acct *account.Statement, fn func(keyspace.Span) error) error {

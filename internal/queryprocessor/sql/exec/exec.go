@@ -104,19 +104,20 @@ type SchemaUseRecorder interface {
 	// whose namespace and name are schema and object. A transaction that
 	// wrote conflicts at its commit when a transaction that committed after
 	// its snapshot dropped the object, and the conflict names it.
-	UseObject(id catalog.ObjectID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident)
+	UseObject(id catalog.ObjectID, kind txn.UsedObjectKind, schema, object string, nameIdent dberr.Ident)
 	// UseLink records that a statement traversed or checked the LINK link of
 	// table, a table, a Stream, or a Queue, whose name with its namespace is
 	// tableName, and whose link name is linkName.
 	UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string, nameIdent dberr.Ident)
-	// UseColumns records that a statement used the columns cols of the table,
-	// Stream, or Queue id, whose namespace and name are schema and object, as
+	// UseColumns records that a statement used the columns of cols (a table
+	// from txn.TableColumns or the events of a Stream or Queue from
+	// txn.EventColumns), whose namespace and name are schema and object, as
 	// use says. The commit of a transaction that wrote a column by its name
 	// that a transaction that committed after its snapshot dropped fails with
 	// OBJECT_NOT_FOUND. The commit of a transaction that wrote, and that
 	// read such a column, or used a part of the definition of a column that
 	// such a transaction changed, conflicts on the definition of the object.
-	UseColumns(id catalog.ObjectID, cols []catalog.Column, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse)
+	UseColumns(cols txn.ColumnSet, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse)
 }
 
 // CounterAllocator allocates and raises AUTO_INCREMENT counter values on the
@@ -179,7 +180,7 @@ type StreamStager interface {
 	// Truncate deletes the events of the tenant tn of the Stream or Queue
 	// id of kind at the commit, or its events with no tenant when tn is the
 	// zero Key.
-	Truncate(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key, kind catalog.ObjectKind)
+	Truncate(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key, kind txn.TruncateKind)
 }
 
 // ConsumerDMLContext is the write capability for Consumer settlement, DLQ, and
@@ -439,7 +440,7 @@ type statement struct {
 	// of bitmap indexes under it, while the Limit runs.
 	wants map[*plan.Scan]scanWant
 	// lacksLate holds each scan that gave a row without the value of a late
-	// column, which a Materialize above the scan reads (colscan.go).
+	// column, which a Materialize above the scan reads (access/colscan).
 	lacksLate map[*plan.Scan]bool
 	// fences is what the reads of every tenant of the statement know of
 	// the fences of the tenants.
@@ -565,10 +566,9 @@ type writeRun struct {
 // so it records no use.
 type queryOnly struct{}
 
-func (queryOnly) UseObject(catalog.ObjectID, catalog.ObjectKind, string, string, dberr.Ident) {}
+func (queryOnly) UseObject(catalog.ObjectID, txn.UsedObjectKind, string, string, dberr.Ident) {}
 func (queryOnly) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident)       {}
-func (queryOnly) UseColumns(catalog.ObjectID, []catalog.Column, string, string, dberr.Ident, txn.ColumnUse) {
-}
+func (queryOnly) UseColumns(txn.ColumnSet, string, string, dberr.Ident, txn.ColumnUse)        {}
 
 // transactionTime returns the transaction time of tx, to the microsecond
 // of a TIMESTAMP.
@@ -592,9 +592,9 @@ func transactionTime(tx ReadContext) time.Time {
 // columns whose expressions an INSERT, an UPDATE, or an EMIT computes.
 func useTables(tx SchemaUseRecorder, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
-		tx.UseObject(s.Table.Def.ID, catalog.KindTable, s.Table.Schema, s.Table.Object, s.Table.NameIdent)
+		tx.UseObject(s.Table.Def.ID, txn.UsedTable(), s.Table.Schema, s.Table.Object, s.Table.NameIdent)
 		read := readColumns(s.Table)
-		tx.UseColumns(s.Table.Def.ID, s.Table.Def.Columns, s.Table.Schema, s.Table.Object, s.Table.NameIdent, txn.ColumnUse{Read: read})
+		tx.UseColumns(txn.TableColumns(s.Table.Def), s.Table.Schema, s.Table.Object, s.Table.NameIdent, txn.ColumnUse{Read: read})
 		useColumnNominalTypes(tx, s.Table.Def.Columns, read)
 	}
 	for _, s := range plan.StreamScans(p) {
@@ -608,13 +608,13 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		useDeadLetterColumns(tx, &u.Source.EventOwner, txn.ColumnUse{})
 	}
 	for _, path := range plan.Paths(p) {
-		tx.UseObject(path.Target.Def.ID, catalog.KindTable, path.Target.Schema, path.Target.Object, path.Target.NameIdent)
+		tx.UseObject(path.Target.Def.ID, txn.UsedTable(), path.Target.Schema, path.Target.Object, path.Target.NameIdent)
 		read := readColumns(path.Target)
-		tx.UseColumns(path.Target.Def.ID, path.Target.Def.Columns, path.Target.Schema, path.Target.Object, path.Target.NameIdent, txn.ColumnUse{Read: read})
+		tx.UseColumns(txn.TableColumns(path.Target.Def), path.Target.Schema, path.Target.Object, path.Target.NameIdent, txn.ColumnUse{Read: read})
 		useColumnNominalTypes(tx, path.Target.Def.Columns, read)
 	}
 	for _, ut := range plan.UsedTypes(p) {
-		tx.UseObject(ut.ID, catalog.KindType, ut.Schema, ut.Name, ut.NameIdent)
+		tx.UseObject(ut.ID, txn.UsedType(), ut.Schema, ut.Name, ut.NameIdent)
 	}
 	for _, ul := range plan.UsedLinks(p) {
 		tx.UseLink(ul.TableID, ul.LinkID, ul.Table, ul.LinkName, ul.NameIdent)
@@ -632,7 +632,7 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 			Defaults:  leftOut(&def.ColumnSchema, p.Targets),
 			Generated: generatedIDs(&def.ColumnSchema, p.Generated),
 		}
-		tx.UseColumns(def.ID, def.Columns, p.Table.Schema, p.Table.Object, p.Table.NameIdent, use)
+		tx.UseColumns(txn.TableColumns(def), p.Table.Schema, p.Table.Object, p.Table.NameIdent, use)
 		useColumnsUseNominalTypes(tx, def.Columns, use)
 		if p.Table.Links != nil {
 			for i := range p.Table.Links.TableTargets {
@@ -647,7 +647,7 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		def := p.Scan.Table.Def
 		written := columnIDs(&def.ColumnSchema, p.Targets)
 		generated := generatedIDs(&def.ColumnSchema, p.Generated)
-		tx.UseColumns(def.ID, def.Columns, p.Scan.Table.Schema, p.Scan.Table.Object, p.Scan.Table.NameIdent, txn.ColumnUse{Written: written, Generated: generated})
+		tx.UseColumns(txn.TableColumns(def), p.Scan.Table.Schema, p.Scan.Table.Object, p.Scan.Table.NameIdent, txn.ColumnUse{Written: written, Generated: generated})
 		useColumnNominalTypes(tx, def.Columns, written)
 		useColumnNominalTypes(tx, def.Columns, generated)
 		if p.Scan.Table.Links != nil {
@@ -676,7 +676,7 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 	case *plan.SetAutoIncrement:
 		def := p.Table.Def
 		written := []catalog.ColumnID{def.Columns[p.Pos].ID}
-		tx.UseColumns(def.ID, def.Columns, p.Table.Schema, p.Table.Object, p.Table.NameIdent, txn.ColumnUse{Written: written})
+		tx.UseColumns(txn.TableColumns(def), p.Table.Schema, p.Table.Object, p.Table.NameIdent, txn.ColumnUse{Written: written})
 		useColumnNominalTypes(tx, def.Columns, written)
 	case *plan.Emit:
 		s := p.Stream
@@ -727,7 +727,7 @@ func useColumnsNominalTypes(tx SchemaUseRecorder, cols []catalog.Column) {
 // the events of the Stream or the Queue id, as use says, with the nominal
 // types of those columns.
 func useEventColumns(tx SchemaUseRecorder, id catalog.ObjectID, events *catalog.EventSchema, schema, object string, objectIdent dberr.Ident, use txn.ColumnUse) {
-	tx.UseColumns(id, events.Columns, schema, object, objectIdent, use)
+	tx.UseColumns(txn.EventColumns(id, events), schema, object, objectIdent, use)
 	useColumnsUseNominalTypes(tx, events.Columns, use)
 }
 
@@ -739,11 +739,11 @@ func useEventColumns(tx SchemaUseRecorder, id catalog.ObjectID, events *catalog.
 func useDeadLetterColumns(tx SchemaUseRecorder, d *bind.EventOwner, use txn.ColumnUse) {
 	switch d.Kind {
 	case catalog.KindQueue:
-		tx.UseObject(d.EventsObjectID, catalog.KindQueue, d.EventsSchema, d.EventsObject, d.EventsIdent)
+		tx.UseObject(d.EventsObjectID, txn.UsedQueue(), d.EventsSchema, d.EventsObject, d.EventsIdent)
 	case catalog.KindSchedule:
-		tx.UseObject(d.EventsObjectID, catalog.KindSchedule, d.EventsSchema, d.EventsObject, d.EventsIdent)
+		tx.UseObject(d.EventsObjectID, txn.UsedSchedule(), d.EventsSchema, d.EventsObject, d.EventsIdent)
 	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType:
-		tx.UseObject(d.EventsObjectID, catalog.KindStream, d.EventsSchema, d.EventsObject, d.EventsIdent)
+		tx.UseObject(d.EventsObjectID, txn.UsedStream(), d.EventsSchema, d.EventsObject, d.EventsIdent)
 	}
 	use.Read = readEventColumns(d.Events, d.Reads)
 	useEventColumns(tx, d.EventsObjectID, d.Events, d.EventsSchema, d.EventsObject, d.EventsIdent, use)
@@ -793,7 +793,7 @@ func useTypeNominal(tx SchemaUseRecorder, t types.Type) {
 	case types.Nominal:
 		target := t.NominalTarget()
 		if target.ID != 0 {
-			tx.UseObject(target.ID, catalog.KindType, target.Schema, target.Name, t.NominalIdent())
+			tx.UseObject(target.ID, txn.UsedType(), target.Schema, target.Name, t.NominalIdent())
 		}
 	case types.Array:
 		useTypeNominal(tx, t.Elem())

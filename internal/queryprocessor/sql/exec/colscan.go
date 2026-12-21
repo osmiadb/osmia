@@ -16,7 +16,7 @@ import (
 
 // A scan of a table that is not SHARED reads the sealed rows of the
 // columnar projection of the table, when the transaction has one
-// (access/colscan.go). A scan through the candidates of a bitmap without an
+// (access/colscan). A scan through the candidates of a bitmap without an
 // order reads them in the order of their Row IDs, as it does from the KV
 // Store, so any scan does so. A scan of every row of a tenant reads them in
 // the order of their Row IDs, not of their keys: only a scan that the plan
@@ -86,7 +86,11 @@ func (r *run) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *b
 		return err != nil, err
 	}
 	t := r.table(s.Table.TableRef)
-	return true, colscan.ScanColumnar(r.tx.scanSource(), r.acct, t, rng.SpanRequest(t, r.acct), s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
+	req, err := rng.SpanRequest(t, r.acct)
+	if err != nil {
+		return true, err
+	}
+	return true, colscan.ScanColumnar(r.tx.scanSource(), r.acct, t, req, s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err

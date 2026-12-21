@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -270,7 +270,7 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		mode           = PageContinue
 		scannedEntries int
 		spanCount      int
-		whereBM        *bitmap.RoaringBitmap
+		whereBM        *trackedbm.Bitmap
 		lazyProbes     []*lazyLinkProbe
 		// passed is the key of the entry of a UNIQUE constraint whose row
 		// the scan passed over last, when no later entry gave
@@ -306,7 +306,7 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 				return res, nil
 			}
 			if st.localBM != nil {
-				whereBM = st.localBM.BM
+				whereBM = st.localBM
 			}
 			lazyProbes = st.probes
 		}

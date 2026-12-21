@@ -171,10 +171,11 @@ func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 	batch(t, l, step("TRUNCATE TABLE t"), step("INSERT INTO t (id, name, ok) VALUES (3, 'c', NULL)"))
 
 	spans := catalog.TableSpans(tbl.ID)
-	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRowWithID(row(i64(3), str("c"), types.Null()), 3)
+	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRow(row(i64(3), str("c"), types.Null()))
 	if err != nil {
 		t.Fatal(err)
 	}
+	value = codec.PrependRowID(value, 3)
 	_, _, pk, err := tablekey.DecodeTableRowPrefix(key, tbl.TenantTypeID())
 	if err != nil {
 		t.Fatal(err)

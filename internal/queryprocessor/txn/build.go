@@ -236,23 +236,89 @@ func sameExpression(a, b *catalog.Expression) bool {
 	return a.SQL == b.SQL
 }
 
-// UseColumns records that the statement that runs uses the columns of the
-// table def, whose namespace has the name schema, and which has the name
-// object, as use says. The statement also uses the definition of the table,
-// as UseTable records it.
-//
-// When t wrote, its commit conflicts on the definition of the table when a
-// change of the definition after the snapshot took away a column that a
-// statement read or wrote by its name, or changed a part of the definition
-// of a column that a statement used: its type, the DEFAULT that the
-// statement used, or the expression of the generated column that the
-// statement used. In the order of the commits, the statement runs after the
+type usedObjectKind uint8
+
+const (
+	usedObjectTable usedObjectKind = iota + 1
+	usedObjectType
+	usedObjectStream
+	usedObjectQueue
+	usedObjectSchedule
+)
+
+// UsedObjectKind identifies a catalog object kind whose definition a statement
+// may record with Tx.UseObject. Only the constructors in this package produce
+// valid values.
+type UsedObjectKind struct {
+	kind usedObjectKind
+}
+
+// UsedTable identifies a table for Tx.UseObject.
+func UsedTable() UsedObjectKind { return UsedObjectKind{kind: usedObjectTable} }
+
+// UsedType identifies a nominal type for Tx.UseObject.
+func UsedType() UsedObjectKind { return UsedObjectKind{kind: usedObjectType} }
+
+// UsedStream identifies a Stream for Tx.UseObject.
+func UsedStream() UsedObjectKind { return UsedObjectKind{kind: usedObjectStream} }
+
+// UsedQueue identifies a Queue for Tx.UseObject.
+func UsedQueue() UsedObjectKind { return UsedObjectKind{kind: usedObjectQueue} }
+
+// UsedSchedule identifies a Schedule for Tx.UseObject.
+func UsedSchedule() UsedObjectKind { return UsedObjectKind{kind: usedObjectSchedule} }
+
+func (k UsedObjectKind) objectType() (string, bool) {
+	switch k.kind {
+	case usedObjectTable:
+		return catalog.ObjectTable, true
+	case usedObjectType:
+		return catalog.ObjectNominalType, true
+	case usedObjectStream:
+		return catalog.ObjectStream, true
+	case usedObjectQueue:
+		return catalog.ObjectQueue, true
+	case usedObjectSchedule:
+		return catalog.ObjectSchedule, true
+	}
+	return "", false
+}
+
+// ColumnSet binds a catalog object ID to the columns of that object so callers
+// cannot mix an object ID with another object's columns.
+type ColumnSet struct {
+	id      catalog.ObjectID
+	columns []catalog.Column
+}
+
+// TableColumns returns the ColumnSet of the table def.
+func TableColumns(def *catalog.Table) ColumnSet {
+	return ColumnSet{id: def.ID, columns: def.Columns}
+}
+
+// EventColumns returns the ColumnSet of events, the event schema of the Stream
+// or Queue id.
+func EventColumns(id catalog.ObjectID, events *catalog.EventSchema) ColumnSet {
+	return ColumnSet{id: id, columns: events.Columns}
+}
+
+// ID returns the catalog object ID of cs.
+func (cs ColumnSet) ID() catalog.ObjectID { return cs.id }
+
+// Columns returns a copy of the columns of cs.
+func (cs ColumnSet) Columns() []catalog.Column { return slices.Clone(cs.columns) }
+
 // UseObject records that a statement of t used the definition of the object
-// id of the kind kind (KindTable, KindType, KindStream, KindQueue, or
-// KindSchedule), whose namespace has the name schema and whose name is object.
-// The commit of t conflicts when an entry after the snapshot dropped or
-// altered the object and t wrote.
-func (t *Tx) UseObject(id catalog.ObjectID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident) {
+// id of the kind kind (UsedTable, UsedType, UsedStream, UsedQueue, or
+// UsedSchedule), whose namespace has the name schema and whose name is object.
+// The commit of t conflicts when an entry after the snapshot of t dropped or
+// altered the object and t wrote. The conflict names the object (for a nominal
+// type, objectType="TYPE", objectName="<schema>.<object>").
+func (t *Tx) UseObject(id catalog.ObjectID, kind UsedObjectKind, schema, object string, nameIdent dberr.Ident) {
+	objType, ok := kind.objectType()
+	if !ok {
+		return
+	}
 	if _, ok := t.schema.used[id]; ok {
 		return
 	}
@@ -262,7 +328,7 @@ func (t *Tx) UseObject(id catalog.ObjectID, kind catalog.ObjectKind, schema, obj
 	t.schema.used[id] = struct{}{}
 	t.sp.recordAddedUsed(id)
 	name := catalog.ReadName{
-		ObjectType: kind.ObjectType(),
+		ObjectType: objType,
 		Schema:     schema,
 		Object:     object,
 		FullIdent:  nameIdent,
@@ -273,8 +339,11 @@ func (t *Tx) UseObject(id catalog.ObjectID, kind catalog.ObjectKind, schema, obj
 }
 
 // UseLink records that a statement of t traversed or checked the LINK link
-// of table, whose name with its namespace is tableName and link name is
-// linkName.
+// of table, a table, a Stream, or a Queue, whose name with its namespace is
+// tableName and link name is linkName. When t wrote and a commit after the
+// snapshot dropped the link, BuildAgain conflicts naming the link
+// (objectType="LINK", objectName="<tableName>.<linkName>", with the namespace
+// of the table).
 func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string, nameIdent dberr.Ident) {
 	k := usedLink{table: table, link: link}
 	if _, ok := t.schema.usedLinks[k]; ok {
@@ -295,6 +364,8 @@ func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, lin
 	})
 }
 
+// ddlCheck is an end-of-DDL-transaction validation registered by a DDL
+// statement.
 type ddlCheck struct {
 	step int
 	fn   func(catalog.Reader) error
@@ -379,13 +450,30 @@ func (s *schemaUseTracker) clearTruncated(key []byte, sp *Savepoint) {
 	}
 }
 
-// UseColumns records the use of the columns cols of the table, Stream, or
-// Queue id, whose namespace has the name schema and whose name is object.
-func (t *Tx) UseColumns(id catalog.ObjectID, cols []catalog.Column, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
+// UseColumns records that the statement that runs uses the columns of cols
+// (a table from TableColumns, or the events of a Stream or Queue from
+// EventColumns), whose namespace has the name schema and whose name is object,
+// as use says. The statement also uses the definition of the object, as
+// UseObject records it.
+//
+// When t wrote, its commit conflicts on the definition of the object when a
+// change of the definition after the snapshot took away a column that a
+// statement read or wrote by its name, or changed a part of the definition
+// of a column that a statement used: its type, the DEFAULT that the
+// statement used, or the expression of the generated column that the
+// statement used. In the order of the commits, the statement runs after the
+// change, and fails, or gives another result. When t wrote rows of the
+// table or events of the Stream or Queue, the condition of the commit that
+// the object still exists, which a WriteCondition is, also requires the
+// columns that t wrote by their names: the commit after a drop of one fails
+// with OBJECT_NOT_FOUND, which names the column, as the statement would, and
+// t does not run again.
+func (t *Tx) UseColumns(cols ColumnSet, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
+	id := cols.id
 	name := schema + "." + object
-	t.useParts(id, cols, byName, slices.Concat(use.Read, use.Written))
-	t.useParts(id, cols, byDefault, use.Defaults)
-	t.useParts(id, cols, byGenerated, use.Generated)
+	t.useParts(id, cols.columns, byName, slices.Concat(use.Read, use.Written))
+	t.useParts(id, cols.columns, byDefault, use.Defaults)
+	t.useParts(id, cols.columns, byGenerated, use.Generated)
 	if len(use.Written) == 0 {
 		return
 	}
@@ -399,13 +487,13 @@ func (t *Tx) UseColumns(id catalog.ObjectID, cols []catalog.Column, schema, obje
 		t.schema.written[id] = w
 	}
 	for _, c := range use.Written {
-		pos, found := columnIndex(cols, c)
+		pos, found := columnIndex(cols.columns, c)
 		if !found || slices.Contains(w.columns, c) {
 			continue
 		}
 		w.columns = append(w.columns, c)
-		w.names = append(w.names, cols[pos].Name)
-		w.idents = append(w.idents, dberr.IdentOf(cols[pos]))
+		w.names = append(w.names, cols.columns[pos].Name)
+		w.idents = append(w.idents, dberr.IdentOf(cols.columns[pos]))
 	}
 }
 
@@ -544,9 +632,9 @@ func (c withColumns) Check(state State) error {
 	return nil
 }
 
-// definitionRead returns the read of the definition of the table id by the
-// statement step, as a conflict names it: the name that UseTable recorded
-// for the table.
+// definitionRead returns the read of the definition of the object id by the
+// statement step, as a conflict names it: the name that UseObject recorded
+// for the object.
 func (t *Tx) definitionRead(id catalog.ObjectID, step int) Conflicted {
 	key := catalog.DescriptorKey(id)
 	for _, r := range t.schema.definitions {

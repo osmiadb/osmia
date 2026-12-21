@@ -44,11 +44,11 @@ type BitmapScanOptions struct {
 	RowSource catalog.ReadSource
 	// Columns holds the positions of the columns that the caller reads, or is
 	// nil for every column. When the keys of the scan hold each of them, a
-	// row holds their values and NULL in each other column, and the scan
+	// Row holds their values and NULL in each other column, and the scan
 	// reads no table_row (cover.go).
 	Columns []int
 	// Columnar, when it is not nil, reads the rows of the candidates from
-	// the columnar projection, for a scan that reads the rows (colscan.go). Its Columns are the Columns of the scan.
+	// the columnar projection, for a scan that reads the rows (access/colscan). Its Columns are the Columns of the scan.
 	Columnar *colscan.Options
 	// Unordered is true when the caller does not need the rows in the order
 	// of their codec.Row IDs: the scan can then read many candidates of the KV
@@ -234,10 +234,10 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 	}
 
 	if cover == nil && opts.Columnar != nil {
-		return colscan.ScanBitmapColumnar(tx, acct, t, kt, opts.RowSource, opts.Columnar, opts.Unordered, st.localBM.BM, probesMatchRowID, fetchAndEmit, fn)
+		return colscan.ScanBitmapColumnar(tx, acct, t, kt, opts.RowSource, opts.Columnar, opts.Unordered, st.localBM, probesMatchRowID, fetchAndEmit, fn)
 	}
 	var loopErr error
-	st.localBM.BM.ForEach(func(raw uint64) bool {
+	st.localBM.ForEach(func(raw uint64) bool {
 		rowID := ids.RowID(raw)
 		ok, err := probesMatchRowID(rowID)
 		if err != nil {

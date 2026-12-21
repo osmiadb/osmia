@@ -1241,7 +1241,7 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 // the columnar projection of its table, when the transaction has one: for
 // each candidate of a bitmap that it reads without an order, and for each
 // row of a scan of every row of a tenant when the caller does not need the
-// order of the keys, which hook can say (colscan.go).
+// order of the keys, which hook can say (access/colscan).
 func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
 	c := r.claim(scanCursor{s})
 	defer c.release()

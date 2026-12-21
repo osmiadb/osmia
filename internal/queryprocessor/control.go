@@ -360,13 +360,8 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 	return ControlResult{Changed: true}, shards, ver, nil
 }
 
-// putPaused writes the definition that next gives in tx, after it checks the
-// limits of one definition and of the catalog on it, as a DDL statement
-// checks a definition that it changes. next gives the definition with the
-// time at, in microseconds since the Unix epoch: the paused time of a
-// pause, or the anchor of a RESUME SCHEDULE. When stamped is true, the
-// definition gets the commit time: until the commit, the transaction holds
-// the definition with its own time, which encodes to the same length.
+// catalogMutator is the subset of a transaction used by putPaused to read,
+// size-check, and write catalog descriptors.
 type catalogMutator interface {
 	Time() time.Time
 	Lookup(key []byte) (value []byte, found bool, err error)
@@ -375,6 +370,13 @@ type catalogMutator interface {
 	PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error
 }
 
+// putPaused writes the definition that next gives in tx, after it checks the
+// limits of one definition and of the catalog on it, as a DDL statement
+// checks a definition that it changes. next gives the definition with the
+// time at, in microseconds since the Unix epoch: the paused time of a
+// pause, or the anchor of a RESUME SCHEDULE. When stamped is true, the
+// definition gets the commit time: until the commit, the transaction holds
+// the definition with its own time, which encodes to the same length.
 func putPaused(tx catalogMutator, next func(at ids.EpochMicros) catalog.Descriptor, full dberr.Ident, stamped bool) error {
 	var at ids.EpochMicros
 	if stamped {

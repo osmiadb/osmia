@@ -83,10 +83,10 @@ func NewTenantEnumerator(tx source.ScanSource, acct *account.Statement, t codec.
 	}, nil
 }
 
-// ListAll returns every tenant that may have rows in TableRow key-prefix order
+// listAll returns every tenant that may have rows in TableRow key-prefix order
 // without recording OCC reads. ranged is true when a DeleteRange in the
 // transaction overlaps TableRowSpan.
-func (e TenantEnumerator) ListAll() (tenants []keyspace.Tenant, ranged bool, err error) {
+func (e TenantEnumerator) listAll() (tenants []keyspace.Tenant, ranged bool, err error) {
 	written, ranged, err := e.writtenTenants()
 	if err != nil || ranged {
 		return nil, ranged, err

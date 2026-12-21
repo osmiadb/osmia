@@ -94,6 +94,6 @@
 // # Names for errors and logs
 //
 // headerName is an unexported type implementing dberr.Named. Its string field
-// is unexported and parseHeaderName accepts only 1..HeaderNameMaxBytes bytes of
+// is unexported and parseHeaderName accepts only 1..headerNameMaxBytes bytes of
 // [a-z0-9_-], so no external package can build one holding arbitrary text.
 package codec

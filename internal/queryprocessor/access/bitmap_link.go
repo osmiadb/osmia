@@ -13,7 +13,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -149,7 +148,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 				return err
 			}
 			if needTrue && pair.trueBM != nil {
-				truePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.trueBM.BM, &ev.scannedBytes)
+				truePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.trueBM, &ev.scannedBytes)
 				pair.trueBM.Release()
 				if err != nil {
 					pair.falseBM.Release()
@@ -159,7 +158,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 				pair.trueBM.Release()
 			}
 			if needFalse && pair.falseBM != nil {
-				falsePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.falseBM.BM, &ev.scannedBytes)
+				falsePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, target, lastHop.TargetPKSource, pair.falseBM, &ev.scannedBytes)
 				pair.falseBM.Release()
 				if err != nil {
 					return err
@@ -243,7 +242,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 		prevTargetPKSource := le.Hops[i-1].TargetPKSource
 		truePKs, falsePKs = nil, nil
 		if needTrue && hopTrue != nil {
-			truePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, hop.Origin, prevTargetPKSource, hopTrue.BM, &ev.scannedBytes)
+			truePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, hop.Origin, prevTargetPKSource, hopTrue, &ev.scannedBytes)
 			hopTrue.Release()
 			if err != nil {
 				hopFalse.Release()
@@ -252,7 +251,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 			}
 		}
 		if needFalse && hopFalse != nil {
-			falsePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, hop.Origin, prevTargetPKSource, hopFalse.BM, &ev.scannedBytes)
+			falsePKs, err = extractPKsFromBitmap(ev.tx, ev.acct, ev.scope, hop.Origin, prevTargetPKSource, hopFalse, &ev.scannedBytes)
 			hopFalse.Release()
 			if err != nil {
 				hopScope.Release()
@@ -266,7 +265,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 
 // extractPKsFromBitmap converts each row_id in bm on table t into its decoded
 // primary-key value tuple via row_id_map, charging held tuples against scope.
-func extractPKsFromBitmap(tx source.ScanSource, acct, scope *account.Statement, t codec.Table, pkSrc catalog.ReadSource, bm *bitmap.RoaringBitmap, scannedBytes *int64) ([][]types.Value, error) {
+func extractPKsFromBitmap(tx source.ScanSource, acct, scope *account.Statement, t codec.Table, pkSrc catalog.ReadSource, bm *trackedbm.Bitmap, scannedBytes *int64) ([][]types.Value, error) {
 	if bm == nil || bm.IsEmpty() {
 		return nil, nil
 	}
@@ -723,8 +722,7 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 				if err != nil {
 					return err
 				}
-				out.BM.Add(uint64(rowID))
-				return out.Sync()
+				return out.Add(uint64(rowID))
 			})
 			if err != nil {
 				out.Release()
@@ -825,8 +823,7 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 				continue
 			}
 			if _, match := targetSet[encodeLinkTupleKey(enc)]; match {
-				out.BM.Add(uint64(rowID))
-				if err := out.Sync(); err != nil {
+				if err := out.Add(uint64(rowID)); err != nil {
 					out.Release()
 					return nil, err
 				}
@@ -892,10 +889,10 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 				if err != nil {
 					return err
 				}
-				if err := cur.BM.AddChunk(uint64(chunkID), value); err != nil {
+				if err := cur.AddChunk(uint64(chunkID), value); err != nil {
 					return err
 				}
-				return cur.Sync()
+				return nil
 			})
 			if err != nil {
 				cur.Release()
@@ -906,14 +903,14 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 		if acc == nil {
 			acc = cur
 		} else {
-			acc.BM.And(cur.BM)
+			err := acc.And(cur)
 			cur.Release()
-			if err := acc.Sync(); err != nil {
+			if err != nil {
 				out.Release()
 				return nil, err
 			}
 		}
-		if acc.BM.IsEmpty() {
+		if acc.IsEmpty() {
 			return out, nil
 		}
 	}
@@ -943,7 +940,7 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 		}
 		encVals := make([][]byte, len(hop.Cols))
 		var verifyErr error
-		acc.BM.ForEach(func(raw uint64) bool {
+		acc.ForEach(func(raw uint64) bool {
 			rowID := ids.RowID(raw)
 			for j, col := range hop.Cols {
 				idxCol, isIdx := linkColIndex(col)
@@ -978,8 +975,7 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 				encVals[j] = val
 			}
 			if _, match := targetSet[encodeLinkTupleKey(encVals)]; match {
-				out.BM.Add(raw)
-				if err := out.Sync(); err != nil {
+				if err := out.Add(raw); err != nil {
 					verifyErr = err
 					return false
 				}
@@ -993,8 +989,7 @@ func pullBackHop(tx source.ScanSource, acct, scope *account.Statement, hop scanp
 		return out, nil
 	}
 
-	out.BM.Or(acc.BM)
-	if err := out.Sync(); err != nil {
+	if err := out.Or(acc); err != nil {
 		out.Release()
 		return nil, err
 	}
@@ -1039,10 +1034,7 @@ func unionUnsetLinkRows(tx source.ScanSource, acct *account.Statement, hop scanp
 			if err != nil {
 				return err
 			}
-			if err := dst.BM.AddChunk(uint64(chunkID), value); err != nil {
-				return err
-			}
-			return dst.Sync()
+			return dst.AddChunk(uint64(chunkID), value)
 		})
 		if err != nil {
 			return err
@@ -1460,7 +1452,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx source.ScanSource, acct *account.St
 			if err != nil {
 				return false, err
 			}
-			hit = p.targetBM.BM.Contains(uint64(rowID))
+			hit = p.targetBM.Contains(uint64(rowID))
 		}
 	}
 	if err := p.scope.Hold(account.HashEntryOverhead + len(memoKey) + 1); err != nil {
@@ -1570,7 +1562,7 @@ func (b *bitmapHopTarget) targetCard() uint64 {
 	if b.bm == nil {
 		return 0
 	}
-	return b.bm.BM.Cardinality()
+	return b.bm.Cardinality()
 }
 
 func (b *bitmapHopTarget) release() {
@@ -1579,7 +1571,7 @@ func (b *bitmapHopTarget) release() {
 }
 
 func (b *bitmapHopTarget) targetPKs(tx source.ScanSource, acct, scope *account.Statement, hop scanplan.LinkHop[codec.Table, catalog.ReadSource], scannedBytes *int64) ([][]types.Value, error) {
-	return extractPKsFromBitmap(tx, acct, scope, hop.Target, hop.TargetPKSource, b.bm.BM, scannedBytes)
+	return extractPKsFromBitmap(tx, acct, scope, hop.Target, hop.TargetPKSource, b.bm, scannedBytes)
 }
 
 func (b *bitmapHopTarget) pullBack(tx source.ScanSource, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedbm.Bitmap, error) {
@@ -1642,7 +1634,7 @@ func evalHopChainTarget(
 			}
 			var card uint64
 			if bm != nil {
-				card = bm.BM.Cardinality()
+				card = bm.Cardinality()
 			}
 			if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
 				bm.Release()
@@ -1671,7 +1663,7 @@ func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, 
 			return nil, err
 		}
 		st.localBM = pair.trueBM
-		if st.localBM == nil || st.localBM.BM.IsEmpty() {
+		if st.localBM == nil || st.localBM.IsEmpty() {
 			st.release()
 			st.empty = true
 			return st, nil
@@ -1723,7 +1715,7 @@ func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, 
 			pullBack = true
 		case *bitmapHopTarget:
 			if st.localBM != nil {
-				pullBack = el.targetCard() <= st.localBM.BM.Cardinality()
+				pullBack = el.targetCard() <= st.localBM.Cardinality()
 			} else {
 				pullBack = el.targetCard() <= crossLinkNoLocalPullLimit
 			}
@@ -1739,15 +1731,15 @@ func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, 
 			if st.localBM == nil {
 				st.localBM = pulled
 			} else {
-				st.localBM.BM.And(pulled.BM)
+				err := st.localBM.And(pulled)
 				pulled.Release()
-				if err := st.localBM.Sync(); err != nil {
+				if err != nil {
 					cleanupEvals()
 					st.release()
 					return nil, err
 				}
 			}
-			if st.localBM.BM.IsEmpty() {
+			if st.localBM.IsEmpty() {
 				cleanupEvals()
 				st.release()
 				st.empty = true
@@ -1783,7 +1775,7 @@ func pullBackChainFromTarget(tx source.ScanSource, acct, scope *account.Statemen
 	pks := uniquePKs
 	var err error
 	if targetBM != nil {
-		pks, err = extractPKsFromBitmap(tx, acct, scope, lastHop.Target, lastHop.TargetPKSource, targetBM.BM, scannedBytes)
+		pks, err = extractPKsFromBitmap(tx, acct, scope, lastHop.Target, lastHop.TargetPKSource, targetBM, scannedBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -1820,7 +1812,7 @@ func pullBackChainFromTarget(tx source.ScanSource, acct, scope *account.Statemen
 		if i == 0 {
 			return cur, nil
 		}
-		pks, err = extractPKsFromBitmap(tx, acct, scope, hop.Origin, hops[i-1].TargetPKSource, cur.BM, scannedBytes)
+		pks, err = extractPKsFromBitmap(tx, acct, scope, hop.Origin, hops[i-1].TargetPKSource, cur, scannedBytes)
 		cur.Release()
 		hopScope.Release()
 		if err != nil {

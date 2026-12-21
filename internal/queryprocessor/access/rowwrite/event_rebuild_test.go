@@ -43,7 +43,7 @@ func rebuiltEvents(t *testing.T, typ types.Type, origin types.Value) (old, def *
 		t.Fatal(err)
 	}
 	x := catalog.Column{ID: 4, Name: "x", Type: typ, Default: &catalog.Expression{SQL: "'default'"}, HasOriginDefault: true}
-	x.OriginDefault = originOf(x, origin)
+	x.OriginDefault = originOf(t, x, origin)
 	e.Columns = append(e.Columns, x)
 	e.MaxColumnID = 4
 	return old, &e
@@ -118,7 +118,7 @@ func TestBuilderRefusesAnEventThatANewRuleOrTheLimitWouldCheck(t *testing.T) {
 	}
 	def.Checks = def.Checks[:1]
 	big := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) {
-		return types.StringValue(strings.Repeat("x", codec.EventMaxBytes)), nil
+		return types.StringValue(strings.Repeat("x", 1<<20)), nil
 	}}
 	_, err = big.Event(old, s, logentry.StreamEvent{Payload: logentry.NewEventBytes(payload)})
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.SizeLimitExceeded {

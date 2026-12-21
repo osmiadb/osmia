@@ -19,7 +19,7 @@ import (
 // builds each row as INSERT does, with its defaults, its numbers, its
 // generated columns, and the checks of its values and of its CHECK
 // constraints, and then reads the row of the table that the row conflicts
-// with, through access.Conflict. It inserts a row that conflicts with no
+// with, through rowwrite.Conflict. It inserts a row that conflicts with no
 // row. DO NOTHING leaves a row that conflicts, and DO UPDATE changes the
 // row of the table with the row as excluded. A row can conflict with a row
 // that an earlier row of the statement wrote, so the statement writes each
@@ -147,7 +147,7 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // UNIQUE_VIOLATION of the key of ON CONFLICT on which it conflicts, before
 // WHERE: the statement then skips it, and the row of t keeps the values of
 // its first change. With ON ROW ERROR SKIP, a row writes through
-// access.ApplyRow, so a failure of the row after SET leaves the row of t as
+// rowwrite.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
 func (r *writeRun) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row codec.Row, n int, of dberr.ConstMsg, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
 	var old codec.Row

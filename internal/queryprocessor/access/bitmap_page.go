@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -145,7 +146,7 @@ func ScanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table
 	defer adaptScope.Release()
 
 	var (
-		whereBM    *bitmap.RoaringBitmap
+		whereBM    *trackedbm.Bitmap
 		lazyProbes []*lazyLinkProbe
 		extraBytes int64
 	)
@@ -160,14 +161,14 @@ func ScanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table
 			return BitmapPageResult{ScannedBytes: extraBytes}, nil
 		}
 		if st.localBM != nil {
-			whereBM = st.localBM.BM
+			whereBM = st.localBM
 		}
 		lazyProbes = st.probes
 	}
 	return scanBitmapPageWithProbes(tx, acct, t, opts, whereBM, lazyProbes, extraBytes, fn)
 }
 
-func scanBitmapPageWithProbes(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, lazyProbes []*lazyLinkProbe, initialScannedBytes int64, fn func(row codec.Row, size int) (PageAction, error)) (BitmapPageResult, error) {
+func scanBitmapPageWithProbes(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *trackedbm.Bitmap, lazyProbes []*lazyLinkProbe, initialScannedBytes int64, fn func(row codec.Row, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}

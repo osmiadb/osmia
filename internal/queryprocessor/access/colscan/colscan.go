@@ -151,11 +151,51 @@ const (
 )
 
 // SpanRequest supplies the tenant filter and primary-key spans for
-// ScanColumnar without coupling colscan to access.Range.
+// ScanColumnar. Construct one with NewSpanRequest or NewFilteredSpanRequest.
 type SpanRequest struct {
-	Listed bool
-	Keep   func(tenant.Key) (bool, error)
-	Ranges func(fn func(keyspace.Span) error) error
+	keep   func(tenant.Key) (bool, error)
+	ranges func(fn func(keyspace.Span) error) error
+}
+
+func checkSpanRequest(tableID catalog.ObjectID, key catalog.Key, colCount int, ranges func(fn func(keyspace.Span) error) error) error {
+	if key.Kind() != catalog.PrimaryKeyKind || colCount > 0 {
+		return fmt.Errorf("a columnar scan of the table %d reads every row of a tenant, and its ranges have conditions on %d columns of the key %+v", tableID, colCount, key)
+	}
+	if ranges == nil {
+		return errors.New("a columnar span request requires a ranges function")
+	}
+	return nil
+}
+
+// NewSpanRequest returns a SpanRequest for a full primary-key scan with no
+// column conditions. It fails for non-primary keys, positive colCount, or a nil
+// ranges callback.
+func NewSpanRequest(tableID catalog.ObjectID, key catalog.Key, colCount int, ranges func(fn func(keyspace.Span) error) error) (SpanRequest, error) {
+	if err := checkSpanRequest(tableID, key, colCount, ranges); err != nil {
+		return SpanRequest{}, err
+	}
+	return SpanRequest{ranges: ranges}, nil
+}
+
+// NewFilteredSpanRequest returns a SpanRequest that filters every tenant via
+// keep, falling back to ranges when the table is not scanned across every
+// tenant. It fails for non-primary keys, positive colCount, or a nil callback.
+func NewFilteredSpanRequest(tableID catalog.ObjectID, key catalog.Key, colCount int, keep func(tenant.Key) (bool, error), ranges func(fn func(keyspace.Span) error) error) (SpanRequest, error) {
+	if err := checkSpanRequest(tableID, key, colCount, ranges); err != nil {
+		return SpanRequest{}, err
+	}
+	if keep == nil {
+		return SpanRequest{}, errors.New("a filtered columnar span request requires a tenant filter")
+	}
+	return SpanRequest{keep: keep, ranges: ranges}, nil
+}
+
+// RowIDSet is a read-only view of candidate row IDs for ScanBitmapColumnar.
+type RowIDSet interface {
+	Contains(uint64) bool
+	Cardinality() uint64
+	CountRange(lo, hi uint64) uint64
+	ForEach(func(uint64) bool)
 }
 
 // Scan reads the sealed rows of a table from its .cpart files and falls back
@@ -252,6 +292,9 @@ var ErrNoProjection = errors.New("the tenant has no projection that the scan rea
 // columnar projection of opts.Columnar and the KV Store, calling fn with each
 // row and its size. The rows of a range are in no order.
 func ScanColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, req SpanRequest, src catalog.ReadSource, opts *Options, fn func(row codec.Row, size int) (bool, error)) error {
+	if req.ranges == nil {
+		return errors.New("a columnar scan requires a SpanRequest constructed by NewSpanRequest or NewFilteredSpanRequest")
+	}
 	c, err := New(tx, acct, t, src, opts)
 	if err != nil {
 		return err
@@ -276,12 +319,12 @@ func ScanColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 		}
 		return nil
 	}
-	if t.EveryTenant() && !req.Listed && req.Keep != nil {
+	if t.EveryTenant() && req.keep != nil {
 		enum, err := NewTenantEnumerator(tx, acct, t, src)
 		if err != nil {
 			return err
 		}
-		return enum.Each(req.Keep, func(kt keyspace.Tenant, rows keyspace.Span) (bool, error) {
+		return enum.Each(req.keep, func(kt keyspace.Tenant, rows keyspace.Span) (bool, error) {
 			if err := tx.RecordReadRange(src, rows.Start, rows.End); err != nil || !more {
 				return false, err
 			}
@@ -292,7 +335,7 @@ func ScanColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 		})
 	}
 	n := 0
-	return req.Ranges(func(s keyspace.Span) error {
+	return req.ranges(func(s keyspace.Span) error {
 		if n++; n > 1 {
 			if err := acct.Pass(len(s.Start) + len(s.End)); err != nil {
 				return err
@@ -317,7 +360,7 @@ func (c *Scan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool, e
 	if err != nil {
 		return nil, false, err
 	}
-	return enum.ListAll()
+	return enum.listAll()
 }
 
 // Tenant holds the opened columnar projection state of one tenant during a
@@ -962,7 +1005,7 @@ const wideKVRows = 64
 
 // ScanBitmapColumnar reads the rows of the candidates bm of a bitmap scan of
 // the tenant kt of t using .cpart files where clean and KV Store otherwise.
-func ScanBitmapColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, kt keyspace.Tenant, rowSrc catalog.ReadSource, opts *Options, unordered bool, bm *bitmap.RoaringBitmap, probe func(rowID ids.RowID) (bool, error), fetch func(rowID ids.RowID) (bool, error), fn func(row codec.Row, size int) (bool, error)) error {
+func ScanBitmapColumnar(tx source.ScanSource, acct *account.Statement, t codec.Table, kt keyspace.Tenant, rowSrc catalog.ReadSource, opts *Options, unordered bool, bm RowIDSet, probe func(rowID ids.RowID) (bool, error), fetch func(rowID ids.RowID) (bool, error), fn func(row codec.Row, size int) (bool, error)) error {
 	c, err := New(tx, acct, t, rowSrc, opts)
 	if err != nil {
 		return err
@@ -1038,7 +1081,7 @@ func ScanBitmapColumnar(tx source.ScanSource, acct *account.Statement, t codec.T
 	return err
 }
 
-func (c *Scan) wide(ct *Tenant, kt keyspace.Tenant, bm *bitmap.RoaringBitmap) (bool, error) {
+func (c *Scan) wide(ct *Tenant, kt keyspace.Tenant, bm RowIDSet) (bool, error) {
 	counter, err := tablekey.RowIdCounterKey(c.t.Def.ID, kt)
 	if err != nil {
 		return false, err

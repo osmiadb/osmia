@@ -171,16 +171,22 @@ func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
 				t.Errorf("request missing from context")
 				return
 			}
+			isSending := func() bool {
+				cs.mu.Lock()
+				defer cs.mu.Unlock()
+				st, ok := req.state.(*consumeState)
+				return ok && st.sending
+			}
 			if !cs.BeginConsumeSend(r.Context()) {
 				t.Errorf("BeginConsumeSend before EndConsumes = false, want true")
 				return
 			}
-			if !req.sending {
-				t.Errorf("req.sending after BeginConsumeSend = false, want true")
+			if !isSending() {
+				t.Errorf("consumeState.sending after BeginConsumeSend = false, want true")
 			}
 			cs.EndConsumeSend(r.Context())
-			if req.sending {
-				t.Errorf("req.sending after EndConsumeSend = true, want false")
+			if isSending() {
+				t.Errorf("consumeState.sending after EndConsumeSend = true, want false")
 			}
 			close(entered)
 			<-release
@@ -195,8 +201,8 @@ func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
 			if cs.BeginConsumeSend(r.Context()) {
 				t.Errorf("BeginConsumeSend after EndConsumes = true, want false")
 			}
-			if req.sending {
-				t.Errorf("req.sending after rejected BeginConsumeSend = true, want false")
+			if isSending() {
+				t.Errorf("consumeState.sending after rejected BeginConsumeSend = true, want false")
 			}
 			if _, err := io.WriteString(w, connsAnswer); err != nil {
 				t.Errorf("write response after rejected BeginConsumeSend: %v", err)
@@ -329,6 +335,78 @@ func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
 		if got := <-streamRes; got.err != nil {
 			t.Fatalf("stream request failed: %v", got.err)
 		}
+		if err := hs.Close(); err != nil {
+			t.Errorf("close the server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}
+
+// TestStopWaitsUntilNormalRequestReturns verifies that remove decrements
+// accepted and closes the channel returned by Stop once an in-flight normal
+// request returns.
+func TestStopWaitsUntilNormalRequestReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /normal", func(w http.ResponseWriter, _ *http.Request) {
+			close(entered)
+			<-release
+			if _, err := io.WriteString(w, connsAnswer); err != nil {
+				t.Errorf("write normal response: %v", err)
+			}
+		})
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+		ln := newPipeListener()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+		closed := false
+		defer func() {
+			if !closed {
+				if err := hs.Close(); err != nil {
+					t.Errorf("close the server: %v", err)
+				}
+				if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+					t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+				}
+			}
+		}()
+
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{Protocols: &h2, DialContext: func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }}
+		defer tr.CloseIdleConnections()
+
+		resCh := make(chan connsResult, 1)
+		go connsGet(tr, "/normal", resCh)
+		<-entered
+		synctest.Wait()
+
+		ended := cs.Stop()
+		select {
+		case <-ended:
+			t.Fatal("ended closed while a normal request was still active")
+		default:
+		}
+
+		close(release)
+		if got := <-resCh; got.err != nil || got.body != connsAnswer {
+			t.Fatalf("normal request = %+v, want %q and nil err", got, connsAnswer)
+		}
+		synctest.Wait()
+		select {
+		case <-ended:
+		default:
+			t.Fatal("ended stayed open after the normal request returned")
+		}
+		closed = true
 		if err := hs.Close(); err != nil {
 			t.Errorf("close the server: %v", err)
 		}

@@ -37,14 +37,14 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 )
 
-func newTestHTTPServer(t *testing.T, logOut io.Writer) (*http.Server, *lifecycle.Lifecycle) {
+func newTestHTTPServer(t *testing.T, logOut io.Writer) (*http.Server, *lifecycle.PhaseGate) {
 	t.Helper()
 	return newTestHTTPServerReading(t, logOut, readMaxBytes)
 }
 
 // newTestHTTPServerReading is newTestHTTPServer with the read limit readMax
 // of one request message.
-func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*http.Server, *lifecycle.Lifecycle) {
+func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*http.Server, *lifecycle.PhaseGate) {
 	t.Helper()
 	h, _, _ := testHalter()
 	d := Deps{
@@ -59,10 +59,9 @@ func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*htt
 	}
 	cs := conns.New()
 	cg := consumegate.New(d.MaxConsumeStreams)
-	lc := lifecycle.New(lifecycle.Deps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
-	hs := newHTTPServerReading(d, reg, cs, cg, lc, newDatabaseService(d, lc, cs, cg), newTestService(d, lc), readMax)
-	lc.SetHTTPServer(hs)
-	return hs, lc
+	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
+	hs := newHTTPServerReading(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg), newTestService(d, gate), readMax)
+	return hs, gate
 }
 
 func TestTransportServerDefaults(t *testing.T) {

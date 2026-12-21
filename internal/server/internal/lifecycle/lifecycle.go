@@ -1,9 +1,12 @@
-// Package lifecycle owns the HTTP server instance, its serving phase,
-// startup readiness barrier, defect channel, attached runtime services, and
-// SIGTERM drain sequence.
+// Package lifecycle owns the serving phase gate, startup readiness barrier,
+// defect channel, attached runtime services, HTTP server instance, and SIGTERM
+// drain sequence.
 //
 // # Invariants
 //
+//   - PhaseGate is constructed before *http.Server so PhaseInterceptor,
+//     Healthz, and Readyz are wired without two-phase initialization.
+//     Lifecycle requires both PhaseGate and *http.Server at construction.
 //   - phase moves from phaseStarting to phaseServing via compare-and-swap in
 //     Serving; any other transition into phaseServing stops the process via
 //     Halt and records the error on bugs.
@@ -50,14 +53,22 @@ type Transitioner interface {
 	AdvanceTransitions(ctx context.Context, now time.Time) error
 }
 
-// Deps holds the process dependencies needed by Lifecycle.
+// PhaseDeps holds the process dependencies needed by PhaseGate.
 //
 //exhaustruct:enforce
-type Deps struct {
+type PhaseDeps struct {
 	Config config.Config
 	Logger *logging.Logger
 	Halt   *halt.Halter
 	Conns  *conns.Conns
+}
+
+// Deps holds the dependencies required to construct a Lifecycle.
+//
+//exhaustruct:enforce
+type Deps struct {
+	Phase *PhaseGate
+	HTTP  *http.Server
 }
 
 //exhaustruct:enforce
@@ -110,10 +121,10 @@ func StopWait() time.Duration {
 	return stopWaitLimit
 }
 
-// Lifecycle owns the HTTP server, serving phase, startup readiness barrier,
-// defect channel, and attached runtime services of one server instance.
-type Lifecycle struct {
-	d     Deps
+// PhaseGate owns the serving phase, startup readiness barrier, defect channel,
+// and attached runtime services of one server instance.
+type PhaseGate struct {
+	d     PhaseDeps
 	phase atomic.Int32
 	// started is closed after the server tried to write the line of
 	// server_started.
@@ -123,28 +134,33 @@ type Lifecycle struct {
 	// returns. Serve then stops serving.
 	bugs        chan error
 	attachments atomic.Pointer[attachments]
-	hs          *http.Server
-	ln          net.Listener
-	served      chan error
 }
 
-// New returns a Lifecycle in phaseStarting.
-func New(d Deps) *Lifecycle {
-	return &Lifecycle{
+// NewPhaseGate returns a PhaseGate in phaseStarting.
+func NewPhaseGate(d PhaseDeps) *PhaseGate {
+	return &PhaseGate{
 		d:       d,
 		started: make(chan struct{}),
 		bugs:    make(chan error, 1),
 	}
 }
 
-// SetHTTPServer attaches the HTTP server before Start is called.
-func (l *Lifecycle) SetHTTPServer(hs *http.Server) { l.hs = hs }
+// Lifecycle owns the HTTP server instance and drives its Start, Close,
+// StopStarting, and Serve loops against a PhaseGate.
+type Lifecycle struct {
+	phase  *PhaseGate
+	hs     *http.Server
+	ln     net.Listener
+	served chan error
+}
 
-// Handler returns the HTTP handler serving RPCs and operational endpoints.
-func (l *Lifecycle) Handler() http.Handler { return l.hs.Handler }
-
-// SetHandler replaces the HTTP handler before Start is called.
-func (l *Lifecycle) SetHandler(h http.Handler) { l.hs.Handler = h }
+// New returns a Lifecycle wired to d.Phase and d.HTTP.
+func New(d Deps) *Lifecycle {
+	return &Lifecycle{
+		phase: d.Phase,
+		hs:    d.HTTP,
+	}
+}
 
 // Start begins serving HTTP/gRPC traffic on ln in a background goroutine.
 func (l *Lifecycle) Start(ln net.Listener) {
@@ -154,21 +170,15 @@ func (l *Lifecycle) Start(ln net.Listener) {
 	go func() { l.served <- l.hs.Serve(ln) }()
 }
 
-// Attach publishes lead, del, and tr together as the active services. When tr
-// is nil, any previously attached Transitioner is retained.
-func (l *Lifecycle) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner) {
-	if tr == nil {
-		if prev := l.attachments.Load(); prev != nil {
-			tr = prev.transitions
-		}
-	}
-	l.attachments.Store(&attachments{leader: lead, delivery: del, transitions: tr})
+// Attach publishes lead, del, and tr together as a single immutable snapshot.
+func (g *PhaseGate) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner) {
+	g.attachments.Store(&attachments{leader: lead, delivery: del, transitions: tr})
 }
 
 // Leader returns the attached Query Processor, or LEADER_UNAVAILABLE before
 // storage is open.
-func (l *Lifecycle) Leader() (*queryprocessor.Processor, error) {
-	att := l.attachments.Load()
+func (g *PhaseGate) Leader() (*queryprocessor.Processor, error) {
+	att := g.attachments.Load()
 	if att == nil || att.leader == nil {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
@@ -177,8 +187,8 @@ func (l *Lifecycle) Leader() (*queryprocessor.Processor, error) {
 
 // Delivery returns the attached delivery service, or LEADER_UNAVAILABLE before
 // storage is open.
-func (l *Lifecycle) Delivery() (*delivery.Service, error) {
-	att := l.attachments.Load()
+func (g *PhaseGate) Delivery() (*delivery.Service, error) {
+	att := g.attachments.Load()
 	if att == nil || att.delivery == nil {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
@@ -186,8 +196,8 @@ func (l *Lifecycle) Delivery() (*delivery.Service, error) {
 }
 
 // Transitions returns the attached Transitioner and whether one is attached.
-func (l *Lifecycle) Transitions() (Transitioner, bool) {
-	att := l.attachments.Load()
+func (g *PhaseGate) Transitions() (Transitioner, bool) {
+	att := g.attachments.Load()
 	if att == nil || att.transitions == nil {
 		return nil, false
 	}
@@ -196,102 +206,116 @@ func (l *Lifecycle) Transitions() (Transitioner, bool) {
 
 // Started returns a channel closed once the server tried to write the line of
 // server_started.
-func (l *Lifecycle) Started() <-chan struct{} { return l.started }
+func (g *PhaseGate) Started() <-chan struct{} { return g.started }
 
 // move changes the phase from to the phase to. It fails, and leaves the phase
 // as it is, when the phase is not from.
-func (l *Lifecycle) move(from, to phase) error {
-	if l.phase.CompareAndSwap(int32(from), int32(to)) {
+func (g *PhaseGate) move(from, to phase) error {
+	if g.phase.CompareAndSwap(int32(from), int32(to)) {
 		return nil
 	}
-	return fmt.Errorf("the server cannot move to the phase %s from the phase %s; it moves to %s only from %s", to, phase(l.phase.Load()), to, from)
+	return fmt.Errorf("the server cannot move to the phase %s from the phase %s; it moves to %s only from %s", to, phase(g.phase.Load()), to, from)
 }
 
 // Serving records that the server accepts requests on addr. It moves to
 // phaseServing before writing server_started so a client reading that line
 // finds RPCs served, then closes started when the write returns.
-func (l *Lifecycle) Serving(ctx context.Context, addr string) {
-	if err := l.move(phaseStarting, phaseServing); err != nil {
-		l.found(ctx, err)
+func (g *PhaseGate) Serving(ctx context.Context, addr string) {
+	if err := g.move(phaseStarting, phaseServing); err != nil {
+		g.found(ctx, err)
 		return
 	}
-	if l.d.Config.InMemory {
-		l.d.Logger.Log(ctx, events.InMemoryMode())
+	if g.d.Config.InMemory {
+		g.d.Logger.Log(ctx, events.InMemoryMode())
 	}
 	addrMsg := dberr.Sprintf("invalid")
 	if na, ok := config.ParseNodeAddr(addr); ok {
 		addrMsg = dberr.Sprintf("%s", dberr.IdentOf(na))
 	}
-	l.d.Logger.Log(ctx, events.ServerStarted(dberr.Sprintf("%s", dberr.IdentOf(version.Current())), addrMsg, l.d.Config.Settings()))
-	close(l.started)
+	g.d.Logger.Log(ctx, events.ServerStarted(dberr.Sprintf("%s", dberr.IdentOf(version.Current())), addrMsg, g.d.Config.Settings()))
+	close(g.started)
 	if testport.Enabled && testport.Defect(defectServeTwice) {
-		l.Serving(ctx, addr)
+		g.Serving(ctx, addr)
 	}
 }
 
-func (l *Lifecycle) found(ctx context.Context, err error) {
-	err = l.bug(ctx, err)
+func (g *PhaseGate) found(ctx context.Context, err error) {
+	err = g.bug(ctx, err)
 	select {
-	case l.bugs <- err:
+	case g.bugs <- err:
 	default:
 	}
 }
 
-func (l *Lifecycle) bug(ctx context.Context, err error) error {
-	return l.d.Halt.Stop(ctx, err)
+func (g *PhaseGate) bug(ctx context.Context, err error) error {
+	return g.d.Halt.Stop(ctx, err)
 }
 
-func (l *Lifecycle) stopping(ctx context.Context) {
-	l.phase.Store(int32(phaseStopping))
-	l.d.Logger.Log(ctx, events.ServerStopping())
+// Halt stops the process for err through the configured Halter and returns its
+// error only when the exit function returns.
+func (g *PhaseGate) Halt(ctx context.Context, err error) error {
+	return g.d.Halt.Stop(ctx, err)
+}
+
+func (g *PhaseGate) stopping(ctx context.Context) {
+	g.phase.Store(int32(phaseStopping))
+	g.d.Logger.Log(ctx, events.ServerStopping())
 }
 
 // Stopped records that the server finished stopping.
-func (l *Lifecycle) Stopped(ctx context.Context) {
-	l.d.Logger.Log(ctx, events.ServerStopped())
+func (g *PhaseGate) Stopped(ctx context.Context) {
+	g.d.Logger.Log(ctx, events.ServerStopped())
 }
 
 // Healthz answers 200 while the process runs.
-func (*Lifecycle) Healthz(w http.ResponseWriter, _ *http.Request) {
+func (*PhaseGate) Healthz(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// Readyz answers 200 while the server accepts requests and has tried to write
-// server_started, and 503 otherwise.
-func (l *Lifecycle) Readyz(w http.ResponseWriter, r *http.Request) {
-	if phase(l.phase.Load()) == phaseServing {
+// Readyz answers 200 while the server accepts requests and has tried to
+// write the line of server_started, and 503 otherwise. A reader of the log
+// can have the line before its write returns, so a request that comes while
+// the server writes the line waits for the end of the write. A client that
+// read the line then gets 200, and a client that gets 200 knows that the
+// write of the line ended.
+func (g *PhaseGate) Readyz(w http.ResponseWriter, r *http.Request) {
+	if phase(g.phase.Load()) == phaseServing {
 		select {
-		case <-l.started:
+		case <-g.started:
 		case <-r.Context().Done():
 		}
 	}
-	if phase(l.phase.Load()) != phaseServing || !l.wroteStarted() {
+	if phase(g.phase.Load()) != phaseServing || !g.wroteStarted() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
-func (l *Lifecycle) wroteStarted() bool {
+func (g *PhaseGate) wroteStarted() bool {
 	select {
-	case <-l.started:
+	case <-g.started:
 		return true
 	default:
 		return false
 	}
 }
 
-func (l *Lifecycle) starting() bool { return phase(l.phase.Load()) == phaseStarting }
+func (g *PhaseGate) starting() bool { return phase(g.phase.Load()) == phaseStarting }
 
-// PhaseInterceptor refuses each RPC with LEADER_UNAVAILABLE while the server
-// starts and each RPC that arrives after the server began to stop.
-func (l *Lifecycle) PhaseInterceptor() connect.ServerInterceptor {
+// PhaseInterceptor refuses each RPC with LEADER_UNAVAILABLE while the
+// server starts, and each RPC that comes after the server began to stop.
+// While the server starts, the port is open, but the storage is not. While
+// it stops, the port is closed, and a connection that the server accepted
+// before can still bring a request. The refused request did not run. A
+// request that came before the stop goes on.
+func (g *PhaseGate) PhaseInterceptor() connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
 			switch {
-			case l.starting():
+			case g.starting():
 				return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
-			case l.d.Conns.Refused(ctx):
+			case g.d.Conns.Refused(ctx):
 				return dberr.New(reasons.LeaderUnavailable, "the server is stopping, and serves no new request")
 			}
 			return next(ctx, spec, stream)
@@ -303,10 +327,10 @@ func (l *Lifecycle) PhaseInterceptor() connect.ServerInterceptor {
 func (l *Lifecycle) Close() error {
 	err := l.hs.Close()
 	if serr := <-l.served; !errors.Is(serr, http.ErrServerClosed) {
-		err = errors.Join(err, fmt.Errorf("serve on %s: %w", l.d.Config.Listen, serr))
+		err = errors.Join(err, fmt.Errorf("serve on %s: %w", l.phase.d.Config.Listen, serr))
 	}
 	if err != nil {
-		return fmt.Errorf("close the listener on %s: %w", l.d.Config.Listen, err)
+		return fmt.Errorf("close the listener on %s: %w", l.phase.d.Config.Listen, err)
 	}
 	return nil
 }
@@ -320,11 +344,11 @@ func (l *Lifecycle) StopStarting(ctx context.Context, err error) error {
 		if cerr := l.Close(); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
-		return l.d.Halt.Stop(stopCtx, err)
+		return l.phase.d.Halt.Stop(stopCtx, err)
 	}
-	l.stopping(stopCtx)
+	l.phase.stopping(stopCtx)
 	if err := l.Close(); err != nil {
-		return l.bug(stopCtx, err)
+		return l.phase.bug(stopCtx, err)
 	}
 	return nil
 }
@@ -332,50 +356,72 @@ func (l *Lifecycle) StopStarting(ctx context.Context, err error) error {
 // Serve marks the server as serving on l.ln.Addr(), serves until ctx ends or a
 // fatal error arrives, and then drains active requests and Consume streams.
 func (l *Lifecycle) Serve(ctx context.Context, failed <-chan error, stopWaiting func() []context.Context) error {
-	l.Serving(ctx, l.ln.Addr().String())
+	// The server writes the line of server_started before it answers 200 on
+	// /readyz, and before it runs any RPC. So a client that gets such an
+	// answer knows that the server already wrote that line, counted it as a
+	// line that it could not write, or dropped it because a stop of the
+	// process wrote the last line before it.
+	l.phase.Serving(ctx, l.ln.Addr().String())
 
+	// Serve returns only after Shutdown, Close, or the close of ln below.
+	// Any other return, and any failure to stop, is a defect.
 	select {
 	case err := <-l.served:
-		return l.bug(ctx, fmt.Errorf("serve on %s: %w", l.d.Config.Listen, err))
-	case err := <-l.bugs:
+		return l.phase.bug(ctx, fmt.Errorf("serve on %s: %w", l.phase.d.Config.Listen, err))
+	case err := <-l.phase.bugs:
+		// Close ends the requests in progress by closing their connections.
 		if cerr := l.hs.Close(); cerr != nil {
-			return errors.Join(err, fmt.Errorf("close the listener on %s: %w", l.d.Config.Listen, cerr))
+			return errors.Join(err, fmt.Errorf("close the listener on %s: %w", l.phase.d.Config.Listen, cerr))
 		}
 		return err
 	case err := <-failed:
 		if cerr := l.hs.Close(); cerr != nil {
-			return errors.Join(err, fmt.Errorf("close the listener on %s: %w", l.d.Config.Listen, cerr))
+			return errors.Join(err, fmt.Errorf("close the listener on %s: %w", l.phase.d.Config.Listen, cerr))
 		}
 		return err
 	case <-ctx.Done():
 	}
 	stopCtx := context.WithoutCancel(ctx)
-	inProgress := l.d.Conns.Stop()
+	// From here on, the server refuses each new request with
+	// LEADER_UNAVAILABLE, and each new connection, because it closes its
+	// listener. A request that came before goes on. The connections stay
+	// open, so a request that comes on one of them gets the refusal.
+	inProgress := l.phase.d.Conns.Stop()
 	if err := l.ln.Close(); err != nil {
-		return l.bug(stopCtx, fmt.Errorf("close the listener on %s: %w", l.d.Config.Listen, err))
+		return l.phase.bug(stopCtx, fmt.Errorf("close the listener on %s: %w", l.phase.d.Config.Listen, err))
 	}
 	if err := <-l.served; !errors.Is(err, net.ErrClosed) {
-		return l.bug(stopCtx, fmt.Errorf("serve on %s: %w", l.d.Config.Listen, err))
+		return l.phase.bug(stopCtx, fmt.Errorf("serve on %s: %w", l.phase.d.Config.Listen, err))
 	}
-	l.stopping(stopCtx)
+	l.phase.stopping(stopCtx)
+	// The server waits for the requests in progress, up to the limit. Then
+	// Shutdown makes each connection close after its request: it closes each
+	// idle connection at once, and waits for the others, up to the same
+	// limit. A request that came after the stop is refused, so it ends soon.
 	waitCtx, cancel := context.WithTimeout(stopCtx, StopWait())
 	defer cancel()
 	select {
 	case <-inProgress:
 	case <-waitCtx.Done():
 	}
-	if err := l.d.Conns.EndConsumes(); err != nil {
-		return l.bug(stopCtx, err)
+	// The streams of Consume end after the other requests, so that a worker
+	// settles what it processed, and then connects again.
+	if err := l.phase.d.Conns.EndConsumes(); err != nil {
+		return l.phase.bug(stopCtx, err)
 	}
 	err := l.hs.Shutdown(waitCtx)
 	if errors.Is(err, context.DeadlineExceeded) {
-		err = l.d.Conns.CloseAfter(stopWaiting())
+		// After the limit, a commit that waits for the Journal gets
+		// COMMIT_RESULT_UNKNOWN, and its connection closes after that
+		// answer. The other connections close at once, and that ends the
+		// remaining requests.
+		err = l.phase.d.Conns.CloseAfter(stopWaiting())
 		if cerr := l.hs.Close(); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
 	}
 	if err != nil {
-		return l.bug(stopCtx, fmt.Errorf("stop serving on %s: %w", l.d.Config.Listen, err))
+		return l.phase.bug(stopCtx, fmt.Errorf("stop serving on %s: %w", l.phase.d.Config.Listen, err))
 	}
 	return nil
 }

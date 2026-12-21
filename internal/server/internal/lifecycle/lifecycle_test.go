@@ -73,50 +73,49 @@ func newTestHalter() (*halt.Halter, *[]int) {
 func TestAttachmentsLifecycle(t *testing.T) {
 	cs := conns.New()
 	h, _ := newTestHalter()
-	lc := New(Deps{
+	gate := NewPhaseGate(PhaseDeps{
 		Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
 		Logger: logging.New(&bytes.Buffer{}, slog.LevelInfo),
 		Halt:   h,
 		Conns:  cs,
 	})
 
-	if _, err := lc.Leader(); err == nil {
+	if _, err := gate.Leader(); err == nil {
 		t.Fatal("Leader before Attach = nil err, want LEADER_UNAVAILABLE")
 	} else if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.LeaderUnavailable {
 		t.Fatalf("Leader before Attach = %v, want LEADER_UNAVAILABLE", err)
 	}
-	if _, err := lc.Delivery(); err == nil {
+	if _, err := gate.Delivery(); err == nil {
 		t.Fatal("Delivery before Attach = nil err, want LEADER_UNAVAILABLE")
 	} else if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.LeaderUnavailable {
 		t.Fatalf("Delivery before Attach = %v, want LEADER_UNAVAILABLE", err)
 	}
-	if _, ok := lc.Transitions(); ok {
+	if _, ok := gate.Transitions(); ok {
 		t.Fatal("Transitions before Attach = true, want false")
 	}
 
 	lead := &queryprocessor.Processor{}
 	del := &delivery.Service{}
 	tr := &stubTransitioner{}
-	lc.Attach(lead, del, tr)
+	gate.Attach(lead, del, tr)
 
-	gotLead, err := lc.Leader()
+	gotLead, err := gate.Leader()
 	if err != nil || gotLead != lead {
 		t.Fatalf("Leader after Attach = (%p, %v), want (%p, nil)", gotLead, err, lead)
 	}
-	gotDel, err := lc.Delivery()
+	gotDel, err := gate.Delivery()
 	if err != nil || gotDel != del {
 		t.Fatalf("Delivery after Attach = (%p, %v), want (%p, nil)", gotDel, err, del)
 	}
-	gotTr, ok := lc.Transitions()
+	gotTr, ok := gate.Transitions()
 	if !ok || gotTr != tr {
 		t.Fatalf("Transitions after Attach = (%v, %v), want (%v, true)", gotTr, ok, tr)
 	}
 
-	// Passing nil tr retains the previously attached Transitioner.
-	lc.Attach(lead, del, nil)
-	gotTr, ok = lc.Transitions()
-	if !ok || gotTr != tr {
-		t.Fatalf("Transitions after nil Attach = (%v, %v), want retained %v", gotTr, ok, tr)
+	// Attach replaces the full snapshot atomically; nil tr clears Transitions.
+	gate.Attach(lead, del, nil)
+	if gotTr, ok = gate.Transitions(); ok || gotTr != nil {
+		t.Fatalf("Transitions after nil Attach = (%v, %v), want (nil, false)", gotTr, ok)
 	}
 }
 
@@ -124,19 +123,19 @@ func TestDoubleServingHaltsAndReportsBug(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cs := conns.New()
 		h, codes := newTestHalter()
-		lc := New(Deps{
+		gate := NewPhaseGate(PhaseDeps{
 			Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
 			Logger: logging.New(&bytes.Buffer{}, slog.LevelInfo),
 			Halt:   h,
 			Conns:  cs,
 		})
-		lc.Serving(t.Context(), "127.0.0.1:0")
-		lc.Serving(t.Context(), "127.0.0.1:0")
+		gate.Serving(t.Context(), "127.0.0.1:0")
+		gate.Serving(t.Context(), "127.0.0.1:0")
 		if len(*codes) != 1 || (*codes)[0] != 1 {
 			t.Fatalf("exit codes after double Serving = %v, want [1]", *codes)
 		}
 		select {
-		case err := <-lc.bugs:
+		case err := <-gate.bugs:
 			if err == nil {
 				t.Fatal("bugs channel received nil error")
 			}
@@ -150,7 +149,7 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cs := conns.New()
 		h, codes := newTestHalter()
-		lc := New(Deps{
+		gate := NewPhaseGate(PhaseDeps{
 			Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
 			Logger: logging.New(&bytes.Buffer{}, slog.LevelInfo),
 			Halt:   h,
@@ -177,7 +176,7 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
 		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
-		lc.SetHTTPServer(hs)
+		lc := New(Deps{Phase: gate, HTTP: hs})
 		ln := newPipeListener()
 		lc.Start(ln)
 
@@ -185,7 +184,7 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 		defer cancel()
 		served := make(chan error, 1)
 		go func() { served <- lc.Serve(ctx, nil, func() []context.Context { return nil }) }()
-		<-lc.Started()
+		<-gate.Started()
 
 		var h2 http.Protocols
 		h2.SetUnencryptedHTTP2(true)

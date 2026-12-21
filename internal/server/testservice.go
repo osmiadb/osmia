@@ -26,16 +26,16 @@ type testService struct {
 	// clock is the virtual clock of the server. It is nil when the server
 	// did not start with --in-memory.
 	clock *clock.Virtual
-	lc    *lifecycle.Lifecycle
+	gate  *lifecycle.PhaseGate
 }
 
 // Transitioner runs the changes of the state that the time makes, after the
 // clock moved to now, and returns after they committed.
 type Transitioner = lifecycle.Transitioner
 
-func newTestService(d Deps, lc *lifecycle.Lifecycle) *testService {
+func newTestService(d Deps, gate *lifecycle.PhaseGate) *testService {
 	v, _ := d.Clock.(*clock.Virtual)
-	return &testService{d: d, clock: v, lc: lc}
+	return &testService{d: d, clock: v, gate: gate}
 }
 
 // AdvanceClock advances the virtual clock by the delta of the request. Then
@@ -109,7 +109,7 @@ func notInMemory(what dberr.ConstMsg) error {
 // transition runs the changes of the state that the time made up to now,
 // once the node leads.
 func (s *testService) transition(ctx context.Context, now time.Time) error {
-	t, ok := s.lc.Transitions()
+	t, ok := s.gate.Transitions()
 	if !ok {
 		return nil
 	}

@@ -15,8 +15,8 @@ import (
 // handler of the stream ends it.
 func TestStartReaderRefusedAfterWait(t *testing.T) {
 	g := New(0)
-	if g.max != DefaultMaxConsumeStreams {
-		t.Fatalf("New(0).max = %d, want %d", g.max, DefaultMaxConsumeStreams)
+	if g.max != defaultMaxConsumeStreams {
+		t.Fatalf("New(0).max = %d, want %d", g.max, defaultMaxConsumeStreams)
 	}
 	g.WaitReaders()
 	ran := false
@@ -77,16 +77,18 @@ func TestWaitReadersWaitsForActiveReader(t *testing.T) {
 
 func TestOpenLimitReturnsServerBusyAndCloseReleases(t *testing.T) {
 	g := New(2)
-	if err := g.Open(); err != nil {
+	s1, err := g.Open()
+	if err != nil {
 		t.Fatalf("first Open: %v", err)
 	}
-	if err := g.Open(); err != nil {
+	s2, err := g.Open()
+	if err != nil {
 		t.Fatalf("second Open: %v", err)
 	}
 	if got := g.OpenCount(); got != 2 {
 		t.Fatalf("OpenCount = %d, want 2", got)
 	}
-	err := g.Open()
+	_, err = g.Open()
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok || e.Reason() != reasons.ServerBusy {
 		t.Fatalf("third Open = %v, want SERVER_BUSY", err)
@@ -98,15 +100,21 @@ func TestOpenLimitReturnsServerBusyAndCloseReleases(t *testing.T) {
 		t.Fatalf("OpenCount after rejected Open = %d, want 2", got)
 	}
 
-	g.Close()
+	s1.Close()
 	if got := g.OpenCount(); got != 1 {
 		t.Fatalf("OpenCount after Close = %d, want 1", got)
 	}
-	if err := g.Open(); err != nil {
+	// Closing the same Slot again must not release another stream's slot.
+	s1.Close()
+	if got := g.OpenCount(); got != 1 {
+		t.Fatalf("OpenCount after duplicate Close = %d, want 1", got)
+	}
+	s3, err := g.Open()
+	if err != nil {
 		t.Fatalf("Open after Close: %v", err)
 	}
-	g.Close()
-	g.Close()
+	s2.Close()
+	s3.Close()
 	if got := g.OpenCount(); got != 0 {
 		t.Fatalf("OpenCount after closing all = %d, want 0", got)
 	}

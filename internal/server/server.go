@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -63,28 +64,42 @@ func (e *StartupError) Error() string { return e.err.Error() }
 
 func (e *StartupError) Unwrap() error { return e.err }
 
-// Server connects the HTTP/gRPC handlers with the Consume stream gate and
-// lifecycle controller of one OsmiaDB server instance.
+// Server connects the HTTP/gRPC handlers with the Consume stream gate,
+// phase gate, and lifecycle controller of one OsmiaDB server instance.
 type Server struct {
-	cg *consumegate.Gate
-	lc *lifecycle.Lifecycle
+	cg      *consumegate.Gate
+	gate    *lifecycle.PhaseGate
+	lc      *lifecycle.Lifecycle
+	handler http.Handler
 }
 
 // New builds a Server using d and reg without starting its listener.
 func New(d Deps, reg *metrics.Registry) *Server {
+	return NewWrapped(d, reg, nil)
+}
+
+// NewWrapped builds a Server like New and applies wrap to the HTTP handler
+// before constructing the *http.Server and Lifecycle when wrap is non-nil.
+func NewWrapped(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handler) *Server {
 	cs := conns.New()
 	cg := consumegate.New(d.MaxConsumeStreams)
-	lc := lifecycle.New(lifecycle.Deps{
+	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
 		Config: d.Config,
 		Logger: d.Logger,
 		Halt:   d.Halt,
 		Conns:  cs,
 	})
-	db := newDatabaseService(d, lc, cs, cg)
-	ts := newTestService(d, lc)
-	hs := newHTTPServer(d, reg, cs, cg, lc, db, ts)
-	lc.SetHTTPServer(hs)
-	return &Server{cg: cg, lc: lc}
+	db := newDatabaseService(d, gate, cs, cg)
+	ts := newTestService(d, gate)
+	hs := newHTTPServer(d, reg, cs, cg, gate, db, ts)
+	if wrap != nil {
+		hs.Handler = wrap(hs.Handler)
+	}
+	lc := lifecycle.New(lifecycle.Deps{
+		Phase: gate,
+		HTTP:  hs,
+	})
+	return &Server{cg: cg, gate: gate, lc: lc, handler: hs.Handler}
 }
 
 // StopWait returns how long the server waits for the requests in progress
@@ -92,10 +107,7 @@ func New(d Deps, reg *metrics.Registry) *Server {
 func StopWait() time.Duration { return lifecycle.StopWait() }
 
 // Handler returns the HTTP handler serving RPCs and operational endpoints.
-func (s *Server) Handler() http.Handler { return s.lc.Handler() }
-
-// SetHandler replaces the HTTP handler before Start is called.
-func (s *Server) SetHandler(h http.Handler) { s.lc.SetHandler(h) }
+func (s *Server) Handler() http.Handler { return s.handler }
 
 // Start begins serving HTTP/gRPC traffic on ln in a background goroutine.
 func (s *Server) Start(ln net.Listener) { s.lc.Start(ln) }
@@ -103,14 +115,14 @@ func (s *Server) Start(ln net.Listener) { s.lc.Start(ln) }
 // Attach wires the leading Query Processor, delivery service, and transition
 // runner into the RPC handlers.
 func (s *Server) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner) {
-	s.lc.Attach(lead, del, tr)
+	s.gate.Attach(lead, del, tr)
 }
 
 // Serving records that the server is serving on addr.
-func (s *Server) Serving(ctx context.Context, addr string) { s.lc.Serving(ctx, addr) }
+func (s *Server) Serving(ctx context.Context, addr string) { s.gate.Serving(ctx, addr) }
 
 // Started returns a channel closed once the server begins serving.
-func (s *Server) Started() <-chan struct{} { return s.lc.Started() }
+func (s *Server) Started() <-chan struct{} { return s.gate.Started() }
 
 // Serve runs until ctx ends or a fatal failure arrives, then drains active
 // requests and Consume streams.
@@ -128,18 +140,41 @@ func (s *Server) Close() error {
 	return s.lc.Close()
 }
 
-// WaitCreditReaders prevents new Consume credit readers from starting and
-// waits for existing readers to finish. Callers end all active RPC and Consume
-// handlers first.
-func (s *Server) WaitCreditReaders() { s.cg.WaitReaders() }
-
-// Stopped records that the server finished stopping cleanly.
-func (s *Server) Stopped(ctx context.Context) { s.lc.Stopped(ctx) }
+// Finish runs the post-Serve shutdown sequence: it calls closeNode(err == nil)
+// so a clean stop checkpoints while a self-stop skips checkpointing, waits for
+// Consume credit readers to finish after active handlers return, halts when
+// closeNode fails after a clean stop, and records server_stopped when both err
+// and the close error are nil.
+//
+// Close of the HTTP server ends the requests in progress, and does not wait
+// for their handlers. A handler that still runs ends when its request ends.
+// The node waits for them before its stores close. The node writes out the
+// WAL after the server stopped serving, also when the server stops itself.
+// After a stop that SIGTERM began, it also makes a checkpoint. A server that
+// stops itself makes none, because its state can be wrong. The close of the
+// node ends the handlers of the streams of Consume that still run, and the
+// readers of their credits end after them.
+func (s *Server) Finish(ctx context.Context, err error, closeNode func(ok bool) error) error {
+	stopCtx := context.WithoutCancel(ctx)
+	cerr := closeNode(err == nil)
+	s.cg.WaitReaders()
+	if cerr != nil {
+		if err != nil {
+			return errors.Join(err, cerr)
+		}
+		return s.gate.Halt(stopCtx, cerr)
+	}
+	if err != nil {
+		return err
+	}
+	s.gate.Stopped(stopCtx)
+	return nil
+}
 
 // newHTTPServer returns the server of gRPC, Connect, /metrics, /healthz,
 // and /readyz. db serves DatabaseService, and ts TestService.
-func newHTTPServer(d Deps, reg *metrics.Registry, cs *conns.Conns, cg *consumegate.Gate, lc *lifecycle.Lifecycle, db *databaseService, ts *testService) *http.Server {
-	return newHTTPServerReading(d, reg, cs, cg, lc, db, ts, readMaxBytes)
+func newHTTPServer(d Deps, reg *metrics.Registry, cs *conns.Conns, cg *consumegate.Gate, gate *lifecycle.PhaseGate, db *databaseService, ts *testService) *http.Server {
+	return newHTTPServerReading(d, reg, cs, cg, gate, db, ts, readMaxBytes)
 }
 
 // newHTTPServerReading is newHTTPServer that reads at most readMax bytes of
@@ -147,17 +182,17 @@ func newHTTPServer(d Deps, reg *metrics.Registry, cs *conns.Conns, cg *consumega
 // message after the server decompresses it. Reaching readMaxBytes costs the
 // server more than 256 MiB of memory, so a test of the limit uses a smaller
 // readMax.
-func newHTTPServerReading(d Deps, reg *metrics.Registry, cs *conns.Conns, cg *consumegate.Gate, lc *lifecycle.Lifecycle, db *databaseService, ts *testService, readMax int) *http.Server {
+func newHTTPServerReading(d Deps, reg *metrics.Registry, cs *conns.Conns, cg *consumegate.Gate, gate *lifecycle.PhaseGate, db *databaseService, ts *testService, readMax int) *http.Server {
 	// The first interceptor is the outermost one.
-	rpc := connect.NewServer(traceInterceptor(d), metricsInterceptor(d, reg), errorsInterceptor(d), protocolInterceptor(), lc.PhaseInterceptor(), sizeInterceptor())
+	rpc := connect.NewServer(traceInterceptor(d), metricsInterceptor(d, reg), errorsInterceptor(d), protocolInterceptor(), gate.PhaseInterceptor(), sizeInterceptor())
 	osmiav1connect.RegisterDatabaseServiceHandler(rpc, db)
 	reg.ObserveConsumeStreams(cg.OpenCount)
 	osmiav1connect.RegisterTestServiceHandler(rpc, ts)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpc, connecthttp.WithReadMaxBytes(readMax))
 	mux.Handle("GET /metrics", reg.Handler())
-	mux.HandleFunc("GET /healthz", lc.Healthz)
-	mux.HandleFunc("GET /readyz", lc.Readyz)
+	mux.HandleFunc("GET /healthz", gate.Healthz)
+	mux.HandleFunc("GET /readyz", gate.Readyz)
 
 	return defaultTransportConfig().server(cs, mux)
 }

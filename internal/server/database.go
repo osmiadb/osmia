@@ -30,13 +30,13 @@ import (
 type databaseService struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
 	d     Deps
-	lc    *lifecycle.Lifecycle
+	gate  *lifecycle.PhaseGate
 	conns *conns.Conns
 	cg    *consumegate.Gate
 }
 
-func newDatabaseService(d Deps, lc *lifecycle.Lifecycle, cs *conns.Conns, cg *consumegate.Gate) *databaseService {
-	return &databaseService{d: d, lc: lc, conns: cs, cg: cg}
+func newDatabaseService(d Deps, gate *lifecycle.PhaseGate, cs *conns.Conns, cg *consumegate.Gate) *databaseService {
+	return &databaseService{d: d, gate: gate, conns: cs, cg: cg}
 }
 
 // GetServerInfo returns the version of this build and the level of the
@@ -72,7 +72,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.lc.Leader()
+	l, err := s.gate.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +92,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	setCatalogVersionHeader(ctx, uint64(meta.CatalogVersion))
+	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil
 }
 
@@ -180,7 +180,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.lc.Leader()
+	l, err := s.gate.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +196,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if err != nil {
 		return nil, err
 	}
-	setCatalogVersionHeader(ctx, uint64(meta.CatalogVersion))
+	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil
 }
 
@@ -222,7 +222,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.lc.Leader()
+	l, err := s.gate.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +250,7 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.lc.Leader()
+	l, err := s.gate.Leader()
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +268,7 @@ func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlReque
 	if err != nil {
 		return nil, err
 	}
-	l, err := s.lc.Leader()
+	l, err := s.gate.Leader()
 	if err != nil {
 		return nil, err
 	}

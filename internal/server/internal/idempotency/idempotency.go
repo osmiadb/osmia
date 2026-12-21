@@ -1,6 +1,21 @@
 // Package idempotency validates request idempotency keys, TTLs, and
 // fingerprints, computes canonical Protobuf request hashes, and builds the
 // queryprocessor idempotency callbacks that record and replay responses.
+//
+// # Invariants
+//
+//   - requestHash encodes canonical Protobuf wire bytes independent of library
+//     serialization order, so a record that a server of one version wrote
+//     compares with a request that a server of the next version reads, within
+//     the TTL of the record. A field that a later version adds is absent from
+//     the requests of the clients that do not set it, and does not change
+//     their hash.
+//   - requestHash never reads raw fence_token text; it hashes only the
+//     fencetoken.Digest bytes so fence tokens never leave their digest.
+//   - Fingerprint error messages name the size of the fingerprint alone, as
+//     its bytes can be a value of the data of the client.
+//   - recordBytes encodes responses deterministically so map field ordering
+//     never changes the stored record bytes.
 package idempotency
 
 import (
@@ -42,6 +57,8 @@ const (
 const fingerprintMaxBytes = 64
 
 // Spec holds a validated idempotency key and its record TTL.
+//
+//exhaustruct:enforce
 type Spec struct {
 	Key string
 	TTL time.Duration
@@ -96,7 +113,7 @@ func Batch(req *osmiav1.ExecuteTxRequest, fence fencetoken.Digest, res **osmiav1
 	return &queryprocessor.Idempotency{
 		Key:  spec.Key,
 		TTL:  spec.TTL,
-		Hash: RequestHash(req.ProtoReflect(), fence),
+		Hash: requestHash(req.ProtoReflect(), fence),
 		Response: func() ([]byte, error) {
 			return recordBytes(*res)
 		},
@@ -126,7 +143,7 @@ func Catalog(req *osmiav1.ExecuteCatalogTxRequest, res **osmiav1.ExecuteCatalogT
 	return &queryprocessor.Idempotency{
 		Key:  spec.Key,
 		TTL:  spec.TTL,
-		Hash: RequestHash(req.ProtoReflect(), fencetoken.Digest{}),
+		Hash: requestHash(req.ProtoReflect(), fencetoken.Digest{}),
 		Response: func() ([]byte, error) {
 			return recordBytes(*res)
 		},
@@ -147,8 +164,10 @@ func Catalog(req *osmiav1.ExecuteCatalogTxRequest, res **osmiav1.ExecuteCatalogT
 // that record committed and replay the first response into replayed, and
 // onReplay to publish the snapshot catalog version header. It returns nil when
 // b has no key. A fingerprint over fingerprintMaxBytes fails with
-// INVALID_VALUE, and a fingerprint with no key with INVALID_REQUEST.
-func Interactive(b *osmiav1.BeginTx, fence fencetoken.Digest, replayed, committed **osmiav1.CommitTxResult, onReplay func(catalogVersion uint64)) (*queryprocessor.InteractiveKey, error) {
+// INVALID_VALUE, and a fingerprint with no key with INVALID_REQUEST. The
+// messages name the size of the fingerprint alone, as its bytes can be a
+// value of the data of the client.
+func Interactive(b *osmiav1.BeginTx, fence fencetoken.Digest, replayed, committed **osmiav1.CommitTxResult, onReplay func(catalogVersion queryprocessor.LSN)) (*queryprocessor.InteractiveKey, error) {
 	parsed, err := ParseKey(b.GetIdempotencyKey(), b.GetIdempotencyTtl(), "BeginTx")
 	if err != nil {
 		return nil, err
@@ -166,7 +185,7 @@ func Interactive(b *osmiav1.BeginTx, fence fencetoken.Digest, replayed, committe
 	return &queryprocessor.InteractiveKey{
 		Key:  spec.Key,
 		TTL:  spec.TTL,
-		Hash: RequestHash(b.ProtoReflect(), fence),
+		Hash: requestHash(b.ProtoReflect(), fence),
 		Response: func() ([]byte, error) {
 			return recordBytes(*committed)
 		},
@@ -177,7 +196,7 @@ func Interactive(b *osmiav1.BeginTx, fence fencetoken.Digest, replayed, committe
 			}
 			r.Replayed = true
 			*replayed = r
-			onReplay(uint64(catalogVersion))
+			onReplay(catalogVersion)
 			return nil
 		},
 	}, nil
@@ -191,7 +210,7 @@ func recordBytes(m proto.Message) ([]byte, error) {
 	return proto.MarshalOptions{Deterministic: true}.Marshal(m)
 }
 
-// RequestHash returns the SHA-256 hash of the canonical bytes of the request
+// requestHash returns the SHA-256 hash of the canonical bytes of the request
 // m without its fields tag and fence_token, and then, when fence is the
 // digest of a token, the field fence_token with the digest in place of the
 // token. Two requests with the same fields and values have the same hash,
@@ -203,8 +222,12 @@ func recordBytes(m proto.Message) ([]byte, error) {
 // field, the entries of a map in the order of their keys, each message in
 // the canonical bytes, and no unknown field. They depend only on the fields
 // and on the Protobuf wire format, and not on the order in which a version
-// of the Protobuf library writes the fields.
-func RequestHash(m protoreflect.Message, fence fencetoken.Digest) [sha256.Size]byte {
+// of the Protobuf library writes the fields. So a record that a server of
+// one version wrote compares with a request that a server of the next
+// version reads, within the TTL of the record. A field that a later version
+// adds is absent from the requests of the clients that do not set it, and
+// does not change their hash.
+func requestHash(m protoreflect.Message, fence fencetoken.Digest) [sha256.Size]byte {
 	b := appendCanonical(nil, m, "tag", "fence_token")
 	if fd := m.Descriptor().Fields().ByName("fence_token"); fd != nil && fence.Has() {
 		sum := fence.Sum()

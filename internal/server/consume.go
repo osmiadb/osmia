@@ -35,14 +35,15 @@ import (
 // are not Consume streams ended, also a stream that has not sent SubscribeInit
 // yet.
 //
-// The node has at most consumegate.DefaultMaxConsumeStreams streams of Consume
-// open unless Deps.MaxConsumeStreams overrides it. A stream past the limit
-// fails at once with SERVER_BUSY, before it reads a message.
+// The node has at most Deps.MaxConsumeStreams streams of Consume open (10,000
+// when 0 or less). A stream past the limit fails at once with SERVER_BUSY,
+// before it reads a message.
 func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.DatabaseServiceConsumeServerStream) error {
-	if err := s.cg.Open(); err != nil {
+	slot, err := s.cg.Open()
+	if err != nil {
 		return err
 	}
-	defer s.cg.Close()
+	defer slot.Close()
 	ctx, cancel, stopped := s.conns.AttachConsume(ctx, errStopsConsume)
 	defer cancel(nil)
 	msg, err := stream.Receive()
@@ -62,11 +63,11 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if err != nil {
 		return err
 	}
-	l, err := s.lc.Leader()
+	l, err := s.gate.Leader()
 	if err != nil {
 		return err
 	}
-	n, err := s.lc.Delivery()
+	n, err := s.gate.Delivery()
 	if err != nil {
 		return err
 	}

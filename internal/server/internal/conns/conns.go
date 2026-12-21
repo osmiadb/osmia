@@ -3,14 +3,18 @@
 //
 // # Invariants
 //
+//   - request.state is guarded by mu and holds one of normalState,
+//     refusedState, or *consumeState (assigned once in add and optionally
+//     transitioned from normalState to *consumeState in AttachConsume).
 //   - ended is nil until Stop runs and non-nil afterward. While ended is
-//     non-nil, every arriving request is marked requestRefused and is excluded
+//     non-nil, every arriving request is assigned refusedState and is excluded
 //     from accepted. ended closes once accepted reaches 0 after Stop.
 //   - consumes closes at most once in EndConsumes (guarded by consumesDone).
-//     EndConsumes closes consumes before expiring deadlines and before calling
-//     per-stream stop callbacks (after releasing mu), so every unblocked
-//     Receive, Send, or Worker.Next observes consumes closed without lock
-//     inversion.
+//     consumeReqs holds every active *consumeState registered before
+//     EndConsumes; EndConsumes closes consumes, expires deadlines, snapshots
+//     cancellation callbacks, clears consumeReqs, and invokes the callbacks
+//     after releasing mu, so every unblocked Receive, Send, or Worker.Next
+//     observes consumes closed without lock inversion.
 //   - While consumesDone is true, BeginConsumeSend returns false without
 //     marking the request sending or expiring its write deadline, and
 //     AttachConsume expires the read deadline and cancels the consume context
@@ -41,10 +45,10 @@ type Conns struct {
 	// Stop.
 	ended chan struct{}
 	// consumes is closed when the server ends the streams of Consume, and
-	// consumeReqs holds the streams of Consume in progress.
+	// consumeReqs holds the streams of Consume in progress before EndConsumes.
 	consumes     chan struct{}
 	consumesDone bool
-	consumeReqs  map[*request]struct{}
+	consumeReqs  map[*request]*consumeState
 }
 
 // connection is a connection of the HTTP server.
@@ -55,25 +59,36 @@ type connection struct {
 	closed chan struct{}
 }
 
-type requestKind uint8
+// requestState is the sealed state of one tracked HTTP request. Reads and
+// transitions of request.state happen under Conns.mu.
+type requestState interface {
+	isRequestState()
+}
 
-const (
-	requestNormal requestKind = iota
-	requestRefused
-	requestConsume
-)
+type normalState struct{}
+
+func (normalState) isRequestState() {}
+
+type refusedState struct{}
+
+func (refusedState) isRequestState() {}
+
+type consumeState struct {
+	// sending is true while a stream of Consume is inside stream.Send.
+	sending bool
+	// stop cancels the Consume context with stopCause when EndConsumes runs.
+	stop      context.CancelCauseFunc
+	stopCause error
+}
+
+func (*consumeState) isRequestState() {}
 
 // request is a request in progress.
 type request struct {
 	// cancel ends the context of the request.
 	cancel context.CancelFunc
 	rc     *http.ResponseController
-	kind   requestKind
-	// sending is true while a stream of Consume is inside stream.Send.
-	sending bool
-	// stopConsume cancels the Consume context with its stop cause when
-	// EndConsumes runs.
-	stopConsume func()
+	state  requestState
 }
 
 // The keys of the values that Conns puts in the contexts of a connection
@@ -83,23 +98,19 @@ type (
 	requestKey struct{}
 )
 
-type connRef struct {
-	conn net.Conn
-}
-
 // New returns an empty Conns tracker.
 func New() *Conns {
 	return &Conns{
 		open:        map[net.Conn]*connection{},
 		consumes:    make(chan struct{}),
-		consumeReqs: map[*request]struct{}{},
+		consumeReqs: map[*request]*consumeState{},
 	}
 }
 
 // ConnContext is the ConnContext of the HTTP server. It puts the connection
 // c in the context of each request on c.
 func (*Conns) ConnContext(ctx context.Context, c net.Conn) context.Context {
-	return context.WithValue(ctx, connKey{}, &connRef{conn: c})
+	return context.WithValue(ctx, connKey{}, c)
 }
 
 // ConnState is the ConnState of the HTTP server. The server reports each
@@ -126,10 +137,7 @@ func (cs *Conns) Handler(next http.Handler) http.Handler {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		req := &request{cancel: cancel, rc: http.NewResponseController(w)}
-		var c net.Conn
-		if ref, ok := ctx.Value(connKey{}).(*connRef); ok {
-			c = ref.conn
-		}
+		c, _ := ctx.Value(connKey{}).(net.Conn)
 		cs.add(c, req)
 		defer cs.remove(c, req)
 		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, requestKey{}, req)))
@@ -140,8 +148,9 @@ func (cs *Conns) add(c net.Conn, req *request) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	if cs.ended != nil {
-		req.kind = requestRefused
+		req.state = refusedState{}
 	} else {
+		req.state = normalState{}
 		cs.accepted++
 	}
 	if cn, ok := cs.open[c]; ok {
@@ -152,7 +161,7 @@ func (cs *Conns) add(c net.Conn, req *request) {
 func (cs *Conns) remove(c net.Conn, req *request) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if req.kind == requestNormal {
+	if _, isNormal := req.state.(normalState); isNormal {
 		cs.accepted--
 		if cs.accepted == 0 && cs.ended != nil {
 			close(cs.ended)
@@ -188,41 +197,28 @@ func (cs *Conns) Stop() <-chan struct{} {
 // returns.
 func (cs *Conns) AttachConsume(ctx context.Context, stopCause error) (consumeCtx context.Context, cancel context.CancelCauseFunc, stopped <-chan struct{}) {
 	consumeCtx, rawCancel := context.WithCancelCause(ctx)
-	var (
-		req         *request
-		registered  bool
-		alreadyDone bool
-	)
 	cs.mu.Lock()
-	alreadyDone = cs.consumesDone
-	if r, ok := ctx.Value(requestKey{}).(*request); ok && r.kind == requestNormal {
-		req = r
-		registered = true
-		req.kind = requestConsume
-		cs.consumeReqs[req] = struct{}{}
-		cs.accepted--
-		if cs.accepted == 0 && cs.ended != nil {
-			close(cs.ended)
-		}
-		if cs.consumesDone {
-			_ = req.rc.SetReadDeadline(past)
-		} else {
-			req.stopConsume = func() { rawCancel(stopCause) }
+	alreadyDone := cs.consumesDone
+	if req, ok := ctx.Value(requestKey{}).(*request); ok {
+		if _, isNormal := req.state.(normalState); isNormal {
+			st := &consumeState{stop: rawCancel, stopCause: stopCause}
+			req.state = st
+			cs.accepted--
+			if cs.accepted == 0 && cs.ended != nil {
+				close(cs.ended)
+			}
+			if cs.consumesDone {
+				_ = req.rc.SetReadDeadline(past)
+			} else {
+				cs.consumeReqs[req] = st
+			}
 		}
 	}
 	cs.mu.Unlock()
 	if alreadyDone {
 		rawCancel(stopCause)
 	}
-	cancel = func(cause error) {
-		if registered {
-			cs.mu.Lock()
-			req.stopConsume = nil
-			cs.mu.Unlock()
-		}
-		rawCancel(cause)
-	}
-	return consumeCtx, cancel, cs.consumes
+	return consumeCtx, rawCancel, cs.consumes
 }
 
 // BeginConsumeSend records that the stream of Consume of ctx is entering
@@ -235,8 +231,10 @@ func (cs *Conns) BeginConsumeSend(ctx context.Context) bool {
 	if cs.consumesDone {
 		return false
 	}
-	if req, ok := ctx.Value(requestKey{}).(*request); ok && req.kind == requestConsume {
-		req.sending = true
+	if req, ok := ctx.Value(requestKey{}).(*request); ok {
+		if st, isConsume := req.state.(*consumeState); isConsume {
+			st.sending = true
+		}
 	}
 	return true
 }
@@ -249,7 +247,9 @@ func (cs *Conns) EndConsumeSend(ctx context.Context) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	if req, ok := ctx.Value(requestKey{}).(*request); ok {
-		req.sending = false
+		if st, isConsume := req.state.(*consumeState); isConsume {
+			st.sending = false
+		}
 	}
 }
 
@@ -259,6 +259,10 @@ func (cs *Conns) EndConsumeSend(ctx context.Context) {
 // control unblock without breaking LEADER_UNAVAILABLE trailers on idle or
 // pre-SubscribeInit streams, and cancels each registered Consume context.
 func (cs *Conns) EndConsumes() error {
+	type consumeStop struct {
+		cancel context.CancelCauseFunc
+		cause  error
+	}
 	cs.mu.Lock()
 	if cs.consumesDone {
 		cs.mu.Unlock()
@@ -268,33 +272,37 @@ func (cs *Conns) EndConsumes() error {
 	close(cs.consumes)
 	var (
 		errs  []error
-		stops []func()
+		stops []consumeStop
 	)
-	for req := range cs.consumeReqs {
+	for req, st := range cs.consumeReqs {
 		if err := req.rc.SetReadDeadline(past); err != nil {
 			errs = append(errs, fmt.Errorf("end the reads of a stream of Consume: %w", err))
 		}
-		if req.sending {
+		if st.sending {
 			if err := req.rc.SetWriteDeadline(past); err != nil {
 				errs = append(errs, fmt.Errorf("end the writes of a stream of Consume: %w", err))
 			}
 		}
-		if req.stopConsume != nil {
-			stops = append(stops, req.stopConsume)
-			req.stopConsume = nil
-		}
+		stops = append(stops, consumeStop{cancel: st.stop, cause: st.stopCause})
 	}
+	clear(cs.consumeReqs)
 	cs.mu.Unlock()
 	for _, stop := range stops {
-		stop()
+		stop.cancel(stop.cause)
 	}
 	return errors.Join(errs...)
 }
 
 // Refused reports whether the request of ctx came after Stop.
-func (*Conns) Refused(ctx context.Context) bool {
+func (cs *Conns) Refused(ctx context.Context) bool {
 	req, ok := ctx.Value(requestKey{}).(*request)
-	return ok && req.kind == requestRefused
+	if !ok {
+		return false
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	_, refused := req.state.(refusedState)
+	return refused
 }
 
 // past is a deadline that has passed. A read or a write with it ends at
@@ -316,8 +324,8 @@ func (cs *Conns) CloseAfter(answers []context.Context) error {
 	keepConn := map[net.Conn]bool{}
 	keepReq := map[*request]bool{}
 	for _, ctx := range answers {
-		if ref, ok := ctx.Value(connKey{}).(*connRef); ok {
-			keepConn[ref.conn] = true
+		if c, ok := ctx.Value(connKey{}).(net.Conn); ok {
+			keepConn[c] = true
 		}
 		if req, ok := ctx.Value(requestKey{}).(*request); ok {
 			keepReq[req] = true

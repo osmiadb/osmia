@@ -96,14 +96,17 @@ func TestTheStopWaitsForTheReaderOfCreditsOfAnEndedConsume(t *testing.T) {
 }
 
 // orderedBody blocks a Read that began before hold until handlerDone closes,
-// recording reader_blocked and reader_released in the shared event log.
+// signals afterHandler, and then waits until releaseReader closes before
+// recording reader_released in the shared event log.
 type orderedBody struct {
 	io.ReadCloser
-	hold        atomic.Bool
-	blockedOnce atomic.Bool
-	blocked     chan struct{}
-	handlerDone <-chan struct{}
-	record      func(string)
+	hold          atomic.Bool
+	blockedOnce   atomic.Bool
+	blocked       chan struct{}
+	handlerDone   <-chan struct{}
+	afterHandler  chan struct{}
+	releaseReader <-chan struct{}
+	record        func(string)
 }
 
 func (b *orderedBody) Read(p []byte) (int, error) {
@@ -115,6 +118,14 @@ func (b *orderedBody) Read(p []byte) (int, error) {
 			close(b.blocked)
 		}
 		<-b.handlerDone
+		if b.blockedOnce.Load() {
+			select {
+			case <-b.afterHandler:
+			default:
+				close(b.afterHandler)
+			}
+		}
+		<-b.releaseReader
 		b.record("reader_released")
 	}
 	return n, err
@@ -123,8 +134,9 @@ func (b *orderedBody) Read(p []byte) (int, error) {
 // TestShutdownDrainsQueueRenameHandlerBeforeCreditReaders forces a Consume
 // stream detached by ALTER QUEUE ... RENAME TO (OBJECT_NOT_FOUND) to wait in
 // its HTTP handler wrapper before closing handlerDone while its credit reader
-// waits on handlerDone. Shutdown must not complete until the handler returns,
-// unblocking the credit reader, and WaitCreditReaders finishes afterward.
+// waits on handlerDone and then on releaseReader. Shutdown must not complete
+// until the handler returns, unblocking the credit reader, and Finish waits
+// for the credit reader to return after releaseReader closes.
 func TestShutdownDrainsQueueRenameHandlerBeforeCreditReaders(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
@@ -139,16 +151,26 @@ func TestShutdownDrainsQueueRenameHandlerBeforeCreditReaders(t *testing.T) {
 		releaseHandler := make(chan struct{})
 		handlerDone := make(chan struct{})
 		readerBlocked := make(chan struct{})
+		readerAfterHandler := make(chan struct{})
+		releaseReader := make(chan struct{})
+		closeHandler := sync.OnceFunc(func() { close(releaseHandler) })
+		closeReader := sync.OnceFunc(func() { close(releaseReader) })
+		defer func() {
+			closeHandler()
+			closeReader()
+		}()
 		var body atomic.Pointer[orderedBody]
 
 		env := startTestServerWith(t, nil, nil, func(h http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasSuffix(r.URL.Path, "/Consume") {
 					b := &orderedBody{
-						ReadCloser:  r.Body,
-						blocked:     readerBlocked,
-						handlerDone: handlerDone,
-						record:      record,
+						ReadCloser:    r.Body,
+						blocked:       readerBlocked,
+						handlerDone:   handlerDone,
+						afterHandler:  readerAfterHandler,
+						releaseReader: releaseReader,
+						record:        record,
 					}
 					body.Store(b)
 					r.Body = b
@@ -215,10 +237,20 @@ func TestShutdownDrainsQueueRenameHandlerBeforeCreditReaders(t *testing.T) {
 		default:
 		}
 
-		close(releaseHandler)
+		closeHandler()
 		if got := connectErrorReason(t, <-recvErr); got != reasons.ObjectNotFound.Reason() {
 			t.Fatalf("detached Queue stream reason = %q, want %q", got, reasons.ObjectNotFound.Reason())
 		}
+		<-readerAfterHandler
+		sleepBubble(server.StopWait() + time.Second)
+		if len(stopped) != 0 {
+			closeReader()
+			if err := <-stopped; err != nil {
+				t.Errorf("stop during cleanup: %v", err)
+			}
+			t.Fatal("server stopped while credit reader was still running after handler returned")
+		}
+		closeReader()
 		if err := <-stopped; err != nil {
 			t.Fatalf("stop: %v", err)
 		}

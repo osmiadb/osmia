@@ -72,31 +72,13 @@ func Run(ctx context.Context, d server.Deps) error {
 	} else {
 		err = srv.StopStarting(ctx, err)
 	}
-	// Close of the HTTP server ends the requests in progress, and does not
-	// wait for their handlers. A handler that still runs ends when its
-	// request ends. The node waits for them before its stores close. The
-	// node writes out the WAL after the server stopped serving, also when
-	// the server stops itself. After a stop that SIGTERM began, it also makes
-	// a checkpoint. A server that stops itself makes none, because its state
-	// can be wrong. The close of the node ends the handlers of the streams of
-	// Consume that still run, and the readers of their credits end after
-	// them.
-	cerr := n.Close(context.WithoutCancel(ctx), err == nil)
-	srv.WaitCreditReaders()
-	if xerr := ex.Close(); xerr != nil {
-		cerr = errors.Join(cerr, xerr)
-	}
-	if cerr != nil {
-		if err != nil {
-			return errors.Join(err, cerr)
+	return srv.Finish(ctx, err, func(ok bool) error {
+		cerr := n.Close(context.WithoutCancel(ctx), ok)
+		if xerr := ex.Close(); xerr != nil {
+			cerr = errors.Join(cerr, xerr)
 		}
-		return d.Halt.Stop(ctx, cerr)
-	}
-	if err != nil {
-		return err
-	}
-	srv.Stopped(context.WithoutCancel(ctx))
-	return nil
+		return cerr
+	})
 }
 
 // openNode opens the node of the settings of d on fsys, which records its

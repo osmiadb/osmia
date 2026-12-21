@@ -5,8 +5,8 @@
 //
 //   - Open increments the open-stream count with compare-and-swap only when
 //     open < max; otherwise it returns SERVER_BUSY with limit
-//     consume_streams_in_progress without changing the count. Every successful
-//     Open is paired with one Close.
+//     consume_streams_in_progress without changing the count. Only the Slot
+//     returned by Open can decrement the count, and Slot.Close is idempotent.
 //   - A credit reader can outlive the handler of its stream because the stream
 //     read ends only after the handler returns. WaitReaders prevents any
 //     subsequent StartReader from running and blocks until every started
@@ -23,9 +23,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
-// DefaultMaxConsumeStreams is the most streams of Consume that one node has
+// defaultMaxConsumeStreams is the most streams of Consume that one node has
 // open when the caller does not configure a positive limit.
-const DefaultMaxConsumeStreams = 10_000
+const defaultMaxConsumeStreams = 10_000
 
 // Gate enforces the per-node Consume stream limit and waits for Consume
 // credit-reader goroutines during shutdown.
@@ -38,33 +38,44 @@ type Gate struct {
 	wg      sync.WaitGroup
 }
 
+// Slot represents one active Consume stream counted by Gate.Open. Call Close
+// when the stream handler returns to release the slot.
+type Slot struct {
+	gate   *Gate
+	closed atomic.Bool
+}
+
+// Close releases the stream slot counted by Open. Calling Close more than once
+// has no additional effect.
+func (s *Slot) Close() {
+	if s.closed.CompareAndSwap(false, true) {
+		s.gate.open.Add(-1)
+	}
+}
+
 // New returns a Gate allowing at most maxStreams open Consume streams. A
-// non-positive maxStreams selects DefaultMaxConsumeStreams.
+// non-positive maxStreams selects defaultMaxConsumeStreams.
 func New(maxStreams int) *Gate {
 	if maxStreams <= 0 {
-		maxStreams = DefaultMaxConsumeStreams
+		maxStreams = defaultMaxConsumeStreams
 	}
 	return &Gate{max: maxStreams}
 }
 
-// Open counts a new stream of Consume among the open streams of the node. It
-// fails with SERVER_BUSY, and counts nothing, when the node is at its limit.
-func (g *Gate) Open() error {
+// Open counts a new stream of Consume among the open streams of the node and
+// returns a Slot that releases it on Close. It fails with SERVER_BUSY, and
+// counts nothing, when the node is at its limit.
+func (g *Gate) Open() (*Slot, error) {
 	for {
 		open := g.open.Load()
 		if open >= int64(g.max) {
-			return dberr.New(reasons.ServerBusy, fmt.Sprintf("the server did not open the stream of Consume, because %d streams of Consume are open on the node, at the limit of %d; retry later or connect to another node", open, g.max),
+			return nil, dberr.New(reasons.ServerBusy, fmt.Sprintf("the server did not open the stream of Consume, because %d streams of Consume are open on the node, at the limit of %d; retry later or connect to another node", open, g.max),
 				dberr.Field(reasons.MetadataLimit, "consume_streams_in_progress"))
 		}
 		if g.open.CompareAndSwap(open, open+1) {
-			return nil
+			return &Slot{gate: g}, nil
 		}
 	}
-}
-
-// Close removes one open stream counted by Open.
-func (g *Gate) Close() {
-	g.open.Add(-1)
 }
 
 // OpenCount returns the current number of open Consume streams.

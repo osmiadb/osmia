@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
 func tenantKey(id string) *osmiav1.TenantKey {
@@ -84,10 +85,17 @@ func hashedRequest() *osmiav1.ExecuteTxRequest {
 	}
 }
 
-// The hash of a request is the SHA-256 hash of its canonical bytes.
+// The hash of a request is the SHA-256 hash of its canonical bytes. The bytes
+// depend on the fields and on the Protobuf wire format alone, so the hash of
+// a request stays the same across versions of the server and of the
+// Protobuf library. A change to the canonical bytes changes this hash, and
+// a record that an earlier version wrote would then not match its resend.
+// The hash below is of the bytes written out by hand from the field numbers
+// of the schema: the fields 1, 2, 6, 9, and 10 of the request, each message
+// as its canonical bytes, and the entries of the map in the order a, b, c.
 func TestTheHashOfARequestIsStable(t *testing.T) {
 	const want = "5116dd26029fda192c23e8722e06876292894c9924edb4cfa80c80745eec0083"
-	got := RequestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
+	got := requestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("the hash of the request is %x, want %s", got, want)
 	}
@@ -97,7 +105,7 @@ func TestTheHashOfARequestIsStable(t *testing.T) {
 // of a map, have the same hash. Requests that differ in another field have
 // different hashes.
 func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
-	base := RequestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
+	base := requestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
 	for _, tc := range []struct {
 		name   string
 		change func(*osmiav1.ExecuteTxRequest)
@@ -157,7 +165,7 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 	} {
 		r := proto.CloneOf(hashedRequest())
 		tc.change(r)
-		if same := RequestHash(r.ProtoReflect(), fencetoken.Digest{}) == base; same != tc.same {
+		if same := requestHash(r.ProtoReflect(), fencetoken.Digest{}) == base; same != tc.same {
 			t.Errorf("%s: the hash is the same: %v, want %v", tc.name, same, tc.same)
 		}
 	}
@@ -173,7 +181,7 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 		})
 		return r
 	}
-	stepBase := RequestHash(stepBaseReq().ProtoReflect(), fencetoken.Digest{})
+	stepBase := requestHash(stepBaseReq().ProtoReflect(), fencetoken.Digest{})
 	for _, tc := range []struct {
 		name   string
 		change func(*osmiav1.ExecuteTxRequest)
@@ -205,7 +213,7 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 	} {
 		r := stepBaseReq()
 		tc.change(r)
-		if same := RequestHash(r.ProtoReflect(), fencetoken.Digest{}) == stepBase; same != tc.same {
+		if same := requestHash(r.ProtoReflect(), fencetoken.Digest{}) == stepBase; same != tc.same {
 			t.Errorf("%s: the hash is the same: %v, want %v", tc.name, same, tc.same)
 		}
 	}
@@ -232,9 +240,9 @@ func TestTheHashHasTheDigestOfTheFenceToken(t *testing.T) {
 	with := func(raw string, d fencetoken.Digest) [32]byte {
 		r := proto.CloneOf(hashedRequest())
 		r.FenceToken = raw
-		return RequestHash(r.ProtoReflect(), d)
+		return requestHash(r.ProtoReflect(), d)
 	}
-	none := RequestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
+	none := requestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
 	if with(rawA, a) != with("", a) {
 		t.Error("the hash reads the text of the fence_token")
 	}
@@ -275,8 +283,8 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	var replayed *osmiav1.CommitTxResult
 	committed := &osmiav1.CommitTxResult{}
-	var gotVer uint64
-	key, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed, func(ver uint64) {
+	var gotVer queryprocessor.LSN
+	key, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed, func(ver queryprocessor.LSN) {
 		gotVer = ver
 	})
 	if err != nil {
@@ -300,7 +308,7 @@ func TestTheReplayOfTheFirstCommit(t *testing.T) {
 // 64 bytes fails with INVALID_VALUE, and a fingerprint with no key with
 // INVALID_REQUEST.
 func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
-	noop := func(uint64) {}
+	noop := func(queryprocessor.LSN) {}
 	hash := func(b *osmiav1.BeginTx) [32]byte {
 		t.Helper()
 		var replayed, committed *osmiav1.CommitTxResult
@@ -367,7 +375,7 @@ func TestTheRecordOfAResponseIsTheSameBytesEachTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	var replayed, committed *osmiav1.CommitTxResult
-	commitKey, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed, func(uint64) {})
+	commitKey, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed, func(queryprocessor.LSN) {})
 	if err != nil {
 		t.Fatal(err)
 	}

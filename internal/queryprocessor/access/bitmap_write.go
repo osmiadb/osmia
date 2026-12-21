@@ -39,7 +39,7 @@ func bitmapIndexSpecs(def *catalog.Table) ([]bitmapIndexSpec, error) {
 		specs = append(specs, bitmapIndexSpec{
 			id:      ix.ID,
 			what:    dberr.Sprintf("the index %s", dberr.IdentOf(col)),
-			colPos:  pos,
+			colPos:  int(pos),
 			colType: col.Type,
 			isArray: col.Type.Kind() == types.Array,
 		})

@@ -451,9 +451,11 @@ func eventsCases() []eventsCase {
 	}
 	otherSize := func(_ *testing.T, d sqlmodel.EventDef) {
 		if d.Stream != nil {
-			d.Stream.MaxSizeBytes++
+			n, _ := d.Stream.MaxSize.Get()
+			d.Stream.MaxSize = opt.Some(n + 1)
 		} else {
-			d.Queue.MaxSizeBytes++
+			n, _ := d.Queue.MaxSize.Get()
+			d.Queue.MaxSize = opt.Some(n + 1)
 		}
 	}
 	setOrigin := func(name string, v types.Value) func(t *testing.T, d sqlmodel.EventDef) {
@@ -464,22 +466,22 @@ func eventsCases() []eventsCase {
 	}
 	return []eventsCase{
 		{name: "lower max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_size = '1 MiB')"},
-			edit:   func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxSizeBytes = 1 << 20 },
+			edit:   func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxSize = opt.Some[uint64](1 << 20) },
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
 		{name: "lower max_size_per_tenant and DROP_OLDEST", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
-				d.Stream.MaxSizePerTenantBytes, d.Stream.OnFull = 1<<20, catalog.OnFullDropOldest
+				d.Stream.MaxSizePerTenant, d.Stream.OnFull = opt.Some[uint64](1<<20), catalog.OnFullDropOldest
 			},
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.OnFull = catalog.OnFullReject }}},
 		{name: "max_age and no max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_age = '720 hours', max_size = NULL)"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
-				d.Stream.HasMaxAge, d.Stream.MaxAgeMicros = true, ids.DurationMicrosOf(720*time.Hour)
-				d.Stream.HasMaxSize, d.Stream.MaxSizeBytes = false, 0
+				d.Stream.MaxAge = opt.Some(ids.DurationMicrosOf(720 * time.Hour))
+				d.Stream.MaxSize = opt.None[uint64]()
 			},
-			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.HasMaxAge = false }}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxAge = opt.None[ids.DurationMicros]() }}},
 		{name: "queue settings", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q SET (max_inflight = 8, ack_wait = '10 seconds', max_deliver = 5, max_size = '1 MiB')"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
-				d.Queue.MaxInflight, d.Queue.AckWait, d.Queue.MaxDeliver, d.Queue.MaxSizeBytes = opt.Some[uint64](8), workload.Micros(10*time.Second), 5, 1<<20
+				d.Queue.MaxInflight, d.Queue.AckWait, d.Queue.MaxDeliver, d.Queue.MaxSize = opt.Some[uint64](8), workload.Micros(10*time.Second), 5, opt.Some[uint64](1<<20)
 			},
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
 		{name: "ADD COLUMN Nullable", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN c1 Nullable(INT64)"},
@@ -653,7 +655,7 @@ func TestEventCreateFollowsItsStatement(t *testing.T) {
 		t.Fatalf("SameCreatedEvents = %v on the definition of the statement, want nil", err)
 	}
 	other := d.Clone()
-	other.Stream.MaxSizePerTenantBytes = 1
+	other.Stream.MaxSizePerTenant = opt.Some[uint64](1)
 	if err := sqlmodel.SameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "settings") {
 		t.Errorf("SameCreatedEvents = %v on other settings, want an error of the settings", err)
 	}

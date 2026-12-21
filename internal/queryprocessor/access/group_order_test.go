@@ -86,7 +86,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 		Origin:   origins,
 		Target:   targets,
 		Nullable: true,
-		Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Nullable: true, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
+		Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Nullable: true, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
 	}
 
 	cases := []struct {
@@ -315,7 +315,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			Link:   catalog.Link{Columns: []catalog.ColumnID{2}},
 			Origin: origins,
 			Target: targets,
-			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
+			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
 		}
 		opts = CrossLinkPageOptions{
 			Hop:          hop,
@@ -331,7 +331,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 					Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
 						Origin: origins,
 						Target: filters,
-						Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(fidIdx)}}}},
+						Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: fidIdx}}},
 					}},
 					Target: BitmapTargetPred{Expr: EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}},
 				},

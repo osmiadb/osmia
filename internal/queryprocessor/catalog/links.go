@@ -134,12 +134,12 @@ func (t *Table) TargetKey(id ConstraintID) ([]ColumnID, bool) {
 // KeyPositions returns the positions in the columns of t of the columns of
 // the key that a link with the TargetUnique id names, in their order, and
 // false when t has no such key.
-func (t *Table) KeyPositions(id ConstraintID) ([]int, bool) {
+func (t *Table) KeyPositions(id ConstraintID) ([]ColPos, bool) {
 	cols, found := t.TargetKey(id)
 	if !found {
 		return nil, false
 	}
-	out := make([]int, len(cols))
+	out := make([]ColPos, len(cols))
 	for i, c := range cols {
 		pos, found := t.ColumnIndex(c)
 		if !found {

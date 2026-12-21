@@ -28,7 +28,7 @@ import (
 // each key that it reads through acct.
 func Conflict(tx TableWriter, acct *account.Statement, t Table, k catalog.Key, row Row) (old Row, found bool, err error) {
 	key := row.key
-	if k.Kind != catalog.PrimaryKeyKind {
+	if k.Kind() != catalog.PrimaryKeyKind {
 		if key, err = uniqueRowKey(tx, acct, t, k, row); key == nil || err != nil {
 			return Row{}, false, err
 		}

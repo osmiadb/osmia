@@ -152,7 +152,7 @@ func tenantConstant(x *bind.Expr, t *bind.Table, at Place) bool {
 		return false
 	}
 	tenantPos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
-	return readsTenantOnly(x, at, at.Offset+tenantPos)
+	return readsTenantOnly(x, at, at.Offset+int(tenantPos))
 }
 
 // readsTenantOnly reports whether x, which reads no item after the item at,
@@ -193,7 +193,8 @@ func tenantFold(t *bind.Table, at Place, conds []*bind.Expr) *TenantFold {
 	if !t.Def.HasTenant() {
 		return f
 	}
-	f.TenantPos, _ = t.Def.ColumnIndex(t.Def.TenantColumn)
+	tp, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
+	f.TenantPos = int(tp)
 	for _, x := range conds {
 		isOpt := bind.MatchExprForm(x.Form(), bind.ExprFormCases[bool]{
 			Optional:     func(bind.OptionalForm) bool { return true },

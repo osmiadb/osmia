@@ -435,7 +435,7 @@ func modeTables(t *testing.T) tables {
 	t.Helper()
 	tenantOf := func(name string) types.Type {
 		nt := testTenantTypes[name]
-		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name, IsTenant: true}, nt.Base)
+		return types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: catalog.PublicName, Name: name, IsTenant: true}, nt.Base)
 	}
 	build := func(id catalog.ObjectID, cols []catalog.Column, pk catalog.ColumnID) *catalog.Table {
 		tbl := catalog.NewTable(id)

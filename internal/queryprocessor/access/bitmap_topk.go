@@ -346,7 +346,7 @@ func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid ids.RowI
 // its 0x01 entry, without a record of a read: the scan records the reverse
 // bitmap read of the candidates.
 func (s *orderScan) reverseValue(c orderCol, rid ids.RowID) ([]byte, error) {
-	key, err := tablekey.BitmapReverseKey(ids.ObjectID(s.tableID), c.spec.id, s.kt, rid)
+	key, err := tablekey.BitmapReverseKey(s.tableID, c.spec.id, s.kt, rid)
 	if err != nil {
 		return nil, err
 	}

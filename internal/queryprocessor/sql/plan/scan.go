@@ -334,12 +334,12 @@ func queryConstraintOf(x *bind.Expr) QueryConstraint {
 	return QueryConstraint{Expr: x.AsEval(), Semi: semi}
 }
 
-func eqPredOf(key catalog.Key, pos int, val *bind.Expr) *EqPred {
+func eqPredOf(indexID catalog.IndexID, pos catalog.ColPos, val *bind.Expr) *EqPred {
 	var outer opt.Val[int]
 	if slot, ok := val.OuterSlot(); ok {
 		outer = opt.Some(slot)
 	}
-	return &EqPred{Key: key, Pos: pos, Value: val.AsEval(), outerSlot: outer}
+	return &EqPred{IndexID: indexID, Pos: pos, Value: val.AsEval(), outerSlot: outer}
 }
 
 // TupleEq is a condition (<columns>) IN (...) on columns of a key: the
@@ -382,7 +382,7 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 		cols = append(cols, c)
 		seen[c.pos] = true
 	}
-	if k.key.Kind != catalog.PrimaryKeyKind {
+	if k.key.Kind() != catalog.PrimaryKeyKind {
 		for _, c := range keys[0].columns {
 			if !seen[c.pos] {
 				cols = append(cols, c)
@@ -535,15 +535,15 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []bind.Eval
 	rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x.AsEval()) })
 	plain, semis := splitSemis(rest, &t, at, bmCols, hasBM, pkKey)
 	if len(plain) == 1 {
-		bmWhere = extractBitmapExpr(plain[0], &t, at, bmCols, hasBM, pkKey, false)
+		bmWhere = extractBitmapExpr(plain[0], &t, at, bmCols, hasBM, pkKey, linkMatchOverApprox)
 	} else {
-		bmWhere = extractAnd(plain, &t, at, bmCols, hasBM, pkKey, false)
+		bmWhere = extractAnd(plain, &t, at, bmCols, hasBM, pkKey, linkMatchOverApprox)
 	}
 	bmWhere = withSemis(bmWhere, semis)
 	// Each term that extracts as under NOT holds exactly on the rows of its
 	// bitmap. A semi-join that the run probes lazily narrows nothing.
 	exact := !slices.ContainsFunc(rest, func(x *bind.Expr) bool {
-		return x.Semi().IsSome() || extractBitmapExpr(x, &t, at, bmCols, hasBM, pkKey, true) == nil
+		return x.Semi().IsSome() || extractBitmapExpr(x, &t, at, bmCols, hasBM, pkKey, linkMatchExact) == nil
 	})
 	hasOrderBM := orderUsesBitmap(&t, order, at, bmCols, paginated)
 	nonNull := nonNullColumns(conds, &t, at)
@@ -606,31 +606,31 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []bind.Eval
 
 // colPos returns the column position in t when x is a direct reference to a
 // column of t at place at.
-func colPos(x *bind.Expr, t *bind.Table, at Place) (int, bool) {
+func colPos(x *bind.Expr, t *bind.Table, at Place) (catalog.ColPos, bool) {
 	slot, ok := x.LocalSlot()
 	if !ok {
 		return 0, false
 	}
 	pos := slot - at.Offset
-	return pos, pos >= 0 && pos < len(t.Def.Columns)
+	return catalog.ColPos(pos), pos >= 0 && pos < len(t.Def.Columns)
 }
 
 // directColPos returns the local column position in t when x is either a
 // direct column reference of t or a 1-hop PK-shortcut link column whose
 // nullability cannot diverge from that local column.
-func directColPos(x *bind.Expr, t *bind.Table, at Place) (int, bool) {
+func directColPos(x *bind.Expr, t *bind.Table, at Place) (catalog.ColPos, bool) {
 	o, ok := x.Origin.Get()
 	if !ok {
 		return 0, false
 	}
 	type res struct {
-		pos int
+		pos catalog.ColPos
 		ok  bool
 	}
 	r := bind.MatchColumnOrigin(o, bind.ColumnOriginCases[res]{
 		Local: func(slot int) res {
 			pos := slot - at.Offset
-			return res{pos: pos, ok: pos >= 0 && pos < len(t.Def.Columns)}
+			return res{pos: catalog.ColPos(pos), ok: pos >= 0 && pos < len(t.Def.Columns)}
 		},
 		Outer: func(int) res { return res{} },
 		Link: func(lc bind.LinkColumn) res {

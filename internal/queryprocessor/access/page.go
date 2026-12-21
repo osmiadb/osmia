@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -129,7 +128,7 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 			b.ColValues[pos], b.HasCol[pos] = v, true
 		}
 	}
-	if k.Kind == catalog.PrimaryKeyKind {
+	if k.Kind() == catalog.PrimaryKeyKind {
 		pk := make([]types.Value, len(t.Def.PrimaryKey.Columns))
 		for i, id := range t.Def.PrimaryKey.Columns {
 			pos, found := t.Def.ColumnIndex(id)
@@ -218,7 +217,11 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
-	key, err := tablekey.UniqueEntryKey(t.Def.ID, ids.ConstraintID(k.ID), e.kt, entryVals, pkKeyVals)
+	cid, ok := k.Unique()
+	if !ok {
+		return keyspace.Span{}, invalidPageBoundary()
+	}
+	key, err := tablekey.UniqueEntryKey(t.Def.ID, cid, e.kt, entryVals, pkKeyVals)
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
@@ -258,7 +261,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 	}
 
 	var entries *entryKeys
-	if r.Key.Kind != catalog.PrimaryKeyKind {
+	if r.Key.Kind() != catalog.PrimaryKeyKind {
 		var err error
 		entries, err = t.entryKeysOf(r.Key)
 		if err != nil {

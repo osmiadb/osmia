@@ -14,7 +14,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -176,7 +175,7 @@ func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, pk, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
+	_, _, pk, err := tablekey.DecodeTableRowPrefix(key, tbl.TenantTypeID())
 	if err != nil {
 		t.Fatal(err)
 	}

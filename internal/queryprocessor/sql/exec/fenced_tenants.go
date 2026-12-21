@@ -102,8 +102,8 @@ type tenantColumn struct {
 // tenantColumnOf returns the tenantColumn of the column c, whose type is a
 // tenant type.
 func tenantColumnOf(c catalog.Column) tenantColumn {
-	target := c.Type.NominalTarget()
-	return tenantColumn{typeID: ids.TenantTypeID(target.ID), typeIdent: c.Type.NominalIdent(), kind: c.Type.ValueType().Kind()}
+	typeID, _ := c.Type.NominalTarget().TenantType()
+	return tenantColumn{typeID: typeID, typeIdent: c.Type.NominalIdent(), kind: c.Type.ValueType().Kind()}
 }
 
 // tenantSet is a TenantRange that a run evaluated: the tenants that a read

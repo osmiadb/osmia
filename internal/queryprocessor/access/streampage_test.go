@@ -253,12 +253,12 @@ func TestScanStreamPageNarrowsBySeqWithEmittedAt(t *testing.T) {
 		time StreamRange
 		want []uint64
 	}{
-		{"from the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 300}, []uint64{3, 4, 5, 6}},
-		{"after the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 301}, []uint64{5, 6}},
-		{"before the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, HasUpper: true, TimeUpper: 300}, []uint64{1, 2}},
-		{"up to the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, HasUpper: true, TimeUpper: 301}, []uint64{1, 2, 3, 4}},
-		{"after every event", StreamRange{Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 601}, nil},
-		{"between", StreamRange{Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 150, HasUpper: true, TimeUpper: 550}, []uint64{2, 3, 4, 5}},
+		{"from the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](300)}, []uint64{3, 4, 5, 6}},
+		{"after the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](301)}, []uint64{5, 6}},
+		{"before the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, TimeUpper: opt.Some[ids.EpochMicros](300)}, []uint64{1, 2}},
+		{"up to the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, TimeUpper: opt.Some[ids.EpochMicros](301)}, []uint64{1, 2, 3, 4}},
+		{"after every event", StreamRange{Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](601)}, nil},
+		{"between", StreamRange{Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](150), TimeUpper: opt.Some[ids.EpochMicros](550)}, []uint64{2, 3, 4, 5}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := pageStream(t, keyspace.NoTenant(), 6, 10)
@@ -488,9 +488,9 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		return k
 	}
 	all := StreamRange{Tenant: kt}
-	from2000 := StreamRange{Tenant: kt, HasLower: true, TimeLower: 2000}
-	to3000 := StreamRange{Tenant: kt, HasUpper: true, TimeUpper: 3000}
-	between := StreamRange{Tenant: kt, HasLower: true, TimeLower: 2000, HasUpper: true, TimeUpper: 3000}
+	from2000 := StreamRange{Tenant: kt, TimeLower: opt.Some[ids.EpochMicros](2000)}
+	to3000 := StreamRange{Tenant: kt, TimeUpper: opt.Some[ids.EpochMicros](3000)}
+	between := StreamRange{Tenant: kt, TimeLower: opt.Some[ids.EpochMicros](2000), TimeUpper: opt.Some[ids.EpochMicros](3000)}
 	for _, c := range []struct {
 		name  string
 		rng   StreamRange
@@ -566,13 +566,13 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		lower, upper []byte
 	}{
 		{"no bound", StreamRange{Tenant: a, Index: catalog.IndexVisibleAt}, scheduledOrder, byTime.Start, byTime.End},
-		{"bounds of visible_at", StreamRange{Tenant: a, Index: catalog.IndexVisibleAt, HasLower: true, TimeLower: 2000, HasUpper: true, TimeUpper: 3000}, []uint64{3, 6}, key(streamkey.StreamSchedByTimeKey(pageStreamID, a, 2000, 0)), key(streamkey.StreamSchedByTimeKey(pageStreamID, a, 3000, 0))},
+		{"bounds of visible_at", StreamRange{Tenant: a, Index: catalog.IndexVisibleAt, TimeLower: opt.Some[ids.EpochMicros](2000), TimeUpper: opt.Some[ids.EpochMicros](3000)}, []uint64{3, 6}, key(streamkey.StreamSchedByTimeKey(pageStreamID, a, 2000, 0)), key(streamkey.StreamSchedByTimeKey(pageStreamID, a, 3000, 0))},
 		{"a name", StreamRange{Tenant: a, Index: catalog.IndexEventName, Name: "n4"}, []uint64{4}, key(streamkey.StreamSchedByNameKey(pageStreamID, a, "n4")), append(key(streamkey.StreamSchedByNameKey(pageStreamID, a, "n4")), 0)},
 		{"a name of no event", StreamRange{Tenant: a, Index: catalog.IndexEventName, Name: "n9"}, nil, key(streamkey.StreamSchedByNameKey(pageStreamID, a, "n9")), append(key(streamkey.StreamSchedByNameKey(pageStreamID, a, "n9")), 0)},
 		{"an event ID", StreamRange{Tenant: a, Index: catalog.IndexEventID, EventID: scheduledEventID(5)}, []uint64{5}, key(streamkey.StreamSchedByIDKey(pageStreamID, a, scheduledEventID(5))), append(key(streamkey.StreamSchedByIDKey(pageStreamID, a, scheduledEventID(5))), 0)},
-		{"bounds of seq", StreamRange{Tenant: a, HasLower: true, SeqLower: 2, HasUpper: true, SeqUpper: 5}, []uint64{2, 3, 4}, key(streamkey.StreamSchedBySeqKey(pageStreamID, a, 2)), key(streamkey.StreamSchedBySeqKey(pageStreamID, a, 5))},
-		{"a bound of emitted_at", StreamRange{Tenant: a, Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 300}, []uint64{3, 4, 5, 6}, key(streamkey.StreamSchedByEmittedAtKey(pageStreamID, a, 300, 0)), byEmitted.End},
-		{"bounds that leave nothing", StreamRange{Tenant: a, HasLower: true, SeqLower: 5, HasUpper: true, SeqUpper: 5}, nil, nil, nil},
+		{"bounds of seq", StreamRange{Tenant: a, SeqLower: opt.Some[ids.StreamSeq](2), SeqUpper: opt.Some[ids.StreamSeq](5)}, []uint64{2, 3, 4}, key(streamkey.StreamSchedBySeqKey(pageStreamID, a, 2)), key(streamkey.StreamSchedBySeqKey(pageStreamID, a, 5))},
+		{"a bound of emitted_at", StreamRange{Tenant: a, Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](300)}, []uint64{3, 4, 5, 6}, key(streamkey.StreamSchedByEmittedAtKey(pageStreamID, a, 300, 0)), byEmitted.End},
+		{"bounds that leave nothing", StreamRange{Tenant: a, SeqLower: opt.Some[ids.StreamSeq](5), SeqUpper: opt.Some[ids.StreamSeq](5)}, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := newScheduledTxn(t, 10, a, none)

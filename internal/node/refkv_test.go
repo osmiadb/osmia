@@ -494,7 +494,7 @@ func TestACrossTenantQueryWaitsForTheRefTicketsOfEveryTenant(t *testing.T) {
 // refTenantOf returns the tenant of the keys of tn.
 func refTenantOf(tn tenant.Key) keyspace.Tenant {
 	id, _ := tn.Get()
-	return keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
+	return keyspace.ForTenant(tn.TypeID(), id)
 }
 
 // An interactive Transaction of a tenant reads the SHARED tables at its

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/reservedwords"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -66,10 +67,18 @@ type Type struct {
 // CREATE TENANT TYPE defines: each value of a tenant type over STRING
 // follows the rule of tenant IDs.
 type NominalTarget struct {
-	ID       uint64
+	ID       ids.ObjectID
 	Schema   string
 	Name     string
 	IsTenant bool
+}
+
+// TenantType returns the TenantTypeID of n when n is a tenant type.
+func (n NominalTarget) TenantType() (ids.TenantTypeID, bool) {
+	if !n.IsTenant {
+		return ids.NoTenantType, false
+	}
+	return ids.TenantTypeID(n.ID), true
 }
 
 // FullName returns "<schema>.<name>", or "<name>" when Schema is empty.

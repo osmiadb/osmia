@@ -102,9 +102,9 @@ func (t *TableTarget) ReadName() ReadName {
 // key, or the UNIQUE constraint TargetUnique.
 func (l Link) TargetKeyOf() Key {
 	if l.TargetUnique == 0 {
-		return Key{Kind: PrimaryKeyKind}
+		return PKKey()
 	}
-	return Key{Kind: UniqueKeyKind, ID: uint32(l.TargetUnique)}
+	return UniqueKey(l.TargetUnique)
 }
 
 // ReadNames returns the EXPLAIN / OCC read names for checking an incoming

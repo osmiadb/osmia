@@ -947,7 +947,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 	t.Run("unique_forward", func(t *testing.T) {
 		tbl, tx := setupStale(t, 20, 5, 20, 5)
 		p, fp := compilePaginated(t, tbl, "SELECT id, u FROM t WHERE u >= 0 ORDER BY u ASC", nil)
-		if p.(*plan.Select).Page.KeyOrder != plan.ForwardKeyOrder || p.(*plan.Select).Page.Scan.Range.Key.Kind != catalog.UniqueKeyKind {
+		if p.(*plan.Select).Page.KeyOrder != plan.ForwardKeyOrder || p.(*plan.Select).Page.Scan.Range.Key.Kind() != catalog.UniqueKeyKind {
 			t.Fatalf("expected forward UniqueKey key-order page plan, got %+v", p.(*plan.Select).Page)
 		}
 		seen := map[string]bool{}
@@ -1030,7 +1030,7 @@ func TestPageTokensLastOrderValueOptionality(t *testing.T) {
 	tbl := makePageTestTable(t)
 	p, fp := compilePaginated(t, tbl, "SELECT id, v FROM t ORDER BY v ASC", nil)
 	pp := p.(*plan.Select).Page
-	withVal, err := pageTokens(pp, false, false, decodedPageToken{}, PageRequest{Size: 1, Fingerprint: fp}, &bind.Env{}, 0, nil, nil, pageEnd{
+	withVal, err := pageTokens(pp, false, opt.None[decodedPageToken](), PageRequest{Size: 1, Fingerprint: fp}, &bind.Env{}, 0, nil, nil, pageEnd{
 		more:           true,
 		cutOff:         true,
 		lastOrderValue: opt.Some(types.Int64Value(42)),
@@ -1041,7 +1041,7 @@ func TestPageTokensLastOrderValueOptionality(t *testing.T) {
 	if withVal.Next == "" {
 		t.Fatal("expected skip token when lastOrderValue is present")
 	}
-	withoutVal, err := pageTokens(pp, false, false, decodedPageToken{}, PageRequest{Size: 1, Fingerprint: fp}, &bind.Env{}, 0, nil, nil, pageEnd{
+	withoutVal, err := pageTokens(pp, false, opt.None[decodedPageToken](), PageRequest{Size: 1, Fingerprint: fp}, &bind.Env{}, 0, nil, nil, pageEnd{
 		more:           true,
 		cutOff:         true,
 		lastOrderValue: opt.None[types.Value](),

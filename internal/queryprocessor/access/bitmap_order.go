@@ -265,7 +265,7 @@ func newOrderScan(tx Reader, acct *account.Statement, t Table, opts BitmapPageOp
 		return nil, err
 	}
 	for _, oc := range opts.ThenBy {
-		if err := col(ids.IndexID(oc.Key.ID), oc.Desc, oc.NullsFirst, oc.Source); err != nil {
+		if err := col(oc.IndexID, oc.Desc, oc.NullsFirst, oc.Source); err != nil {
 			return nil, err
 		}
 	}

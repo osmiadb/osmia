@@ -92,7 +92,7 @@ type LinkColumn struct {
 // DirectLocalPos returns the local column position in the origin table when lc
 // is a 1-hop key-shortcut link column whose nullability cannot diverge from
 // that local column (no other constituent column of the link is Nullable).
-func (lc LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
+func (lc LinkColumn) DirectLocalPos(relOffset int) (catalog.ColPos, bool) {
 	if lc.RelOffset != relOffset || len(lc.Hops) != 1 {
 		return 0, false
 	}
@@ -106,7 +106,7 @@ func (lc LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
 			return 0, false
 		}
 	}
-	return int(hop.ColPos[keyIdx]), true
+	return hop.ColPos[keyIdx], true
 }
 
 // PathPrefetch describes an unconditional LINK path read made when evaluating
@@ -315,7 +315,7 @@ func (b binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc 
 // nullable link and short-circuiting to NULL if any constituent column is
 // NULL. Every other column reads the target row, and a missing row of a
 // default LINK gives NULL.
-func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr, error) {
+func (b binder) linkColumn(h *linkHandle, pos catalog.ColPos, at, depth int, sc *scope) (*Expr, error) {
 	col := h.targetDef.Columns[pos]
 	typ := col.Type
 	if h.orNull() {
@@ -334,7 +334,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 			RelOffset: h.rel.offset,
 			RelAt:     h.rel.at,
 			Hops:      hops,
-			ColPos:    catalog.ColPos(pos),
+			ColPos:    pos,
 			Key:       key,
 		}))
 	}
@@ -348,7 +348,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
 	}
 	p := b.path(h, at)
-	p.reads(pos)
+	p.reads(int(pos))
 	tenantExpr, err := b.resolveTenant(h, p.Target, at)
 	if err != nil {
 		return nil, err
@@ -515,7 +515,7 @@ func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc
 			return nil, err
 		}
 		nextKeys[i] = x
-		nextColPos[i] = catalog.ColPos(pos)
+		nextColPos[i] = pos
 		for _, pf := range x.Prefetches {
 			nextPrefetches = appendPrefetch(nextPrefetches, pf)
 		}

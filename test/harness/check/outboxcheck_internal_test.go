@@ -82,7 +82,7 @@ func TestStreamChecksTakeAStoreAgainAfterAPurgeOfTheReceiver(t *testing.T) {
 // does not run, such as a FROM of a table, gives no prediction.
 func TestTheChecksPredictTheFailuresOfEmitAsync(t *testing.T) {
 	c := goodStreamHistory(t).checker()
-	tenantType := types.NominalOf(types.NominalTarget{ID: sqlmodel.TenantType, Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
+	tenantType := types.NominalOf(types.NominalTarget{ID: ids.ObjectID(sqlmodel.TenantType), Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
 	cols := append([]catalog.Column{{ID: 9, Name: "g", Type: tenantType}}, workload.EventDecodeColumns...)
 	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{StreamNames: map[string]catalog.ObjectID{"ten_ev": 77}, Streams: map[catalog.ObjectID]*catalog.Stream{77: {ID: 77, Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: cols, MaxColumnID: 9, TenantColumn: 9, TenantType: ids.TenantTypeID(sqlmodel.TenantType)}}}}}); err != nil {
 		t.Fatal(err)

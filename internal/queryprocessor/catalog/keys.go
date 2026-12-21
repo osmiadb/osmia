@@ -32,18 +32,18 @@ const (
 // returns no kind when def has no such key.
 func KeyName(def *Table, k Key, n int) (kind, name string, columns []string) {
 	var ids []ColumnID
-	switch k.Kind {
+	switch k.kind {
 	case PrimaryKeyKind:
 		kind, ids = KeyTypePrimaryKey, def.PrimaryKey.Columns
 	case UniqueKeyKind:
 		for _, u := range def.Uniques {
-			if uint32(u.ID) == k.ID {
+			if u.ID == k.constraint {
 				kind, name, ids = KeyTypeUnique, u.Name, u.Columns
 			}
 		}
 	case IndexKeyKind:
 		for _, ix := range def.Indexes {
-			if uint32(ix.ID) == k.ID {
+			if ix.ID == k.index {
 				kind, ids = KeyTypeIndex, []ColumnID{ix.Column}
 				name = columnName(def, ix.Column)
 			}
@@ -65,18 +65,18 @@ func KeyName(def *Table, k Key, n int) (kind, name string, columns []string) {
 // first n range columns of key k of table def (or all columns when n < 0).
 func KeyNameIdent(def *Table, k Key, n int) (name dberr.Ident, columns []dberr.Ident) {
 	var ids []ColumnID
-	switch k.Kind {
+	switch k.kind {
 	case PrimaryKeyKind:
 		ids = def.PrimaryKey.Columns
 	case UniqueKeyKind:
 		for _, u := range def.Uniques {
-			if uint32(u.ID) == k.ID {
+			if u.ID == k.constraint {
 				name, ids = dberr.IdentOf(u), u.Columns
 			}
 		}
 	case IndexKeyKind:
 		for _, ix := range def.Indexes {
-			if uint32(ix.ID) == k.ID {
+			if ix.ID == k.index {
 				ids = []ColumnID{ix.Column}
 				if pos, found := def.ColumnIndex(ix.Column); found {
 					name = dberr.IdentOf(def.Columns[pos])
@@ -130,13 +130,31 @@ const (
 	IndexKeyKind
 )
 
-// Key is a key of a table that a scan reads the rows with. ID is the ID of
-// the unique constraint or of the index, and 0 for the primary key. The zero
-// Key is the primary key.
+// Key is a key of a table that a scan reads the rows with. Construct it with
+// PKKey, UniqueKey, or IndexKey; the zero Key is the primary key.
 type Key struct {
-	Kind KeyKind
-	ID   uint32
+	kind       KeyKind
+	constraint ConstraintID
+	index      IndexID
 }
+
+// PKKey returns the primary key.
+func PKKey() Key { return Key{kind: PrimaryKeyKind} }
+
+// UniqueKey returns the key for the unique constraint id.
+func UniqueKey(id ConstraintID) Key { return Key{kind: UniqueKeyKind, constraint: id} }
+
+// IndexKey returns the key for the single-column index id.
+func IndexKey(id IndexID) Key { return Key{kind: IndexKeyKind, index: id} }
+
+// Kind returns the kind of k.
+func (k Key) Kind() KeyKind { return k.kind }
+
+// Unique returns the constraint ID of k when k is a unique constraint key.
+func (k Key) Unique() (ConstraintID, bool) { return k.constraint, k.kind == UniqueKeyKind }
+
+// Index returns the index ID of k when k is a single-column index key.
+func (k Key) Index() (IndexID, bool) { return k.index, k.kind == IndexKeyKind }
 
 // HasRowIDs reports whether def gives each row an internal row ID: the
 // prefix of the value of the row, the row ID counter of each tenant, and

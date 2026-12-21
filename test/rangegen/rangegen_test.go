@@ -311,7 +311,7 @@ func (e *testNodeEnv) shardMachine(t *testing.T, ten string) *statemachine.Machi
 	if ten == "" {
 		return e.n.Machine()
 	}
-	shardID := shardmap.Default().ShardForTenant(ids.TenantTypeID(e.tenant(t, ten).TypeID()), ten)
+	shardID := shardmap.Default().ShardForTenant(e.tenant(t, ten).TypeID(), ten)
 	return e.n.ShardMachine(shardID)
 }
 

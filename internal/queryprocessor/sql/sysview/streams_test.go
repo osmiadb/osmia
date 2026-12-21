@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -77,7 +78,7 @@ func putShard(t *testing.T, s *state, id catalog.ObjectID, e events) {
 func TestSystemStreamStatsSumsTheShards(t *testing.T) {
 	meta, shard0, shard1 := newState(), newState(), newState()
 	def := catalog.NewStream(10)
-	def.HasMaxSize, def.MaxSizeBytes = true, 1<<20
+	def.MaxSize = opt.Some[uint64](1 << 20)
 	meta.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
 	meta.object(t, catalog.PublicID, "jobs", def)
 	now := time.Unix(1000, 0)

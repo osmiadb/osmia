@@ -229,7 +229,7 @@ func ScheduleLiquidations(old Get, mutations []logentry.Mutation) ([]ScheduleLiq
 			return nil, err
 		}
 		prev, ok := d.(*Schedule)
-		if !found || !ok || prev.Paused {
+		if !found || !ok || prev.PausedAt.IsSome() {
 			continue
 		}
 		prevAnchor, err := prev.CommittedAnchor()
@@ -245,9 +245,9 @@ func ScheduleLiquidations(old Get, mutations []logentry.Mutation) ([]ScheduleLiq
 				Schedule: id, OldCron: prev.Cron, OldTimeZone: prev.TimeZone, OldAnchorMicros: prevAnchor, UpToMicros: nextAnchor,
 			})
 		}
-		if next.Paused {
+		if pausedAt, ok := next.PausedAt.Get(); ok {
 			out = append(out, ScheduleLiquidation{
-				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: next.PausedAtMicros,
+				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: pausedAt,
 			})
 		}
 	}

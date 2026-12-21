@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -268,10 +269,10 @@ func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) 
 
 // choosePageRangeSemis makes the statement choose for each semi-join of the
 // scan of the page pp by a key, when it has not chosen, as chooseRangeSemis
-// does, by the rows of the page: past the boundary of the token tok when
-// hasTok, in the reverse order of the key when reverse is true, up to the
-// cutoff scanLimit of the page.
-func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *bind.Env, hasTok bool, tok decodedPageToken, reverse bool, scanLimit int64) error {
+// does, by the rows of the page: past the boundary of tok when present, in
+// the reverse order of the key when reverse is true, up to the cutoff
+// scanLimit of the page.
+func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *bind.Env, tok opt.Val[decodedPageToken], reverse bool, scanLimit int64) error {
 	s := pp.Scan
 	pending := r.pendingSemis(s)
 	if len(pending) == 0 {
@@ -285,8 +286,8 @@ func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *b
 			return err
 		}
 		opts := access.PageScanOptions{Reverse: reverse, ScanLimit: scanLimit}
-		if hasTok {
-			if b, ok := buildPageBoundary(pp, rng, tok); ok {
+		if t, has := tok.Get(); has {
+			if b, ok := buildPageBoundary(pp, rng, t); ok {
 				opts.Boundary = b
 			}
 		}

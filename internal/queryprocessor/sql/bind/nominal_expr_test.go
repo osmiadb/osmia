@@ -8,6 +8,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -24,7 +25,7 @@ func nominalTable(t *testing.T) *catalog.Table {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nom := func(id uint64, name string, base types.Type) types.Type {
+	nom := func(id ids.ObjectID, name string, base types.Type) types.Type {
 		return types.NominalOf(types.NominalTarget{ID: id, Schema: "public", Name: name}, base)
 	}
 	nBool := nom(101, "flag", types.Of(types.Bool))

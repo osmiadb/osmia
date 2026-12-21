@@ -32,7 +32,7 @@ func TestMapHopConvertsTablesAndSourcesAndKeepsTheRest(t *testing.T) {
 		PKSource: pk,
 		Cols: []LinkCol[*source]{
 			{ColPos: 2, Access: LinkColSolePK[*source]{Source: pk}},
-			{ColPos: 3, Nullable: true, Access: LinkColIndex[*source]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 4}, Source: idx}},
+			{ColPos: 3, Nullable: true, Access: LinkColIndex[*source]{IndexID: 4, Source: idx}},
 			{ColPos: 4, Access: LinkColTenant[*source]{}},
 			{ColPos: 5, Access: LinkColPKPrefix[*source]{}},
 		},
@@ -71,23 +71,23 @@ func TestMapHopConvertsTablesAndSourcesAndKeepsTheRest(t *testing.T) {
 	if !ok0 || named(s0) != "pk" || !ok1 || named(s1) != "idx" || ok2 || ok3 {
 		t.Errorf("the sources of Cols = (%v, %t), (%v, %t), (_, %t), (_, %t), want (pk, true), (idx, true), (_, false), (_, false)", s0, ok0, s1, ok1, ok2, ok3)
 	}
-	gotKey := MatchLinkColSource(got.Cols[1].Access, LinkColSourceCases[catalog.ReadSource, catalog.Key]{
-		Tenant:   func(LinkColTenant[catalog.ReadSource]) catalog.Key { return catalog.Key{} },
-		PKPrefix: func(LinkColPKPrefix[catalog.ReadSource]) catalog.Key { return catalog.Key{} },
-		SolePK:   func(LinkColSolePK[catalog.ReadSource]) catalog.Key { return catalog.Key{} },
-		Index:    func(c LinkColIndex[catalog.ReadSource]) catalog.Key { return c.Key },
+	gotID := MatchLinkColSource(got.Cols[1].Access, LinkColSourceCases[catalog.ReadSource, catalog.IndexID]{
+		Tenant:   func(LinkColTenant[catalog.ReadSource]) catalog.IndexID { return 0 },
+		PKPrefix: func(LinkColPKPrefix[catalog.ReadSource]) catalog.IndexID { return 0 },
+		SolePK:   func(LinkColSolePK[catalog.ReadSource]) catalog.IndexID { return 0 },
+		Index:    func(c LinkColIndex[catalog.ReadSource]) catalog.IndexID { return c.IndexID },
 	})
-	if gotKey != (catalog.Key{Kind: catalog.IndexKeyKind, ID: 4}) {
-		t.Errorf("Cols[1] index key = %+v, want IndexKeyKind 4", gotKey)
+	if gotID != 4 {
+		t.Errorf("Cols[1] index ID = %d, want 4", gotID)
 	}
 }
 
 // MapOrderCol converts the source of an order column and keeps every other
 // field.
 func TestMapOrderColConvertsTheSourceAndKeepsTheRest(t *testing.T) {
-	c := OrderCol[*source]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 9}, Pos: 5, Desc: true, NullsFirst: true, Source: &source{"score"}}
+	c := OrderCol[*source]{IndexID: 9, Pos: 5, Desc: true, NullsFirst: true, Source: &source{"score"}}
 	got := MapOrderCol(c, func(s *source) catalog.ReadSource { return s })
-	if got.Key != c.Key || got.Pos != 5 || !got.Desc || !got.NullsFirst || named(got.Source) != "score" {
+	if got.IndexID != c.IndexID || got.Pos != 5 || !got.Desc || !got.NullsFirst || named(got.Source) != "score" {
 		t.Errorf("MapOrderCol = %+v, want %+v", got, c)
 	}
 }

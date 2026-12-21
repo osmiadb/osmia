@@ -453,7 +453,7 @@ func (cw *changeWriter) free(tx TableWriter, c Change, which dberr.Msg) error {
 	if _, _, free := writes(c); !free {
 		return nil
 	}
-	_, found, err := tx.Get(keyOf(*cw.t, catalog.Key{Kind: catalog.PrimaryKeyKind}), c.New.key)
+	_, found, err := tx.Get(keyOf(*cw.t, catalog.PKKey()), c.New.key)
 	if err != nil {
 		return err
 	}

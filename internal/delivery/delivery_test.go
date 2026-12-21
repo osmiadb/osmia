@@ -131,7 +131,7 @@ func newFakeShards(t *testing.T) *fakeShards {
 	s.Schema = catalog.EventSchema{Columns: streamCols, MaxColumnID: 1}
 	policy := catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}
 	tenLimits := catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)}
-	c := &catalog.Consumer{ID: fakeConsumerID, Stream: fakeStreamID, StreamSchema: catalog.PublicName, StreamName: "s", StartAt: catalog.StartLatest, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
+	c := &catalog.Consumer{ID: fakeConsumerID, Stream: fakeStreamID, StreamSchema: catalog.PublicName, StreamName: "s", Start: catalog.StartLatest{}, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
 	schedPolicy := policy
 	schedPolicy.MaxInflight = opt.Some[uint64](1)
 	sc := &catalog.Schedule{ID: fakeSchedID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20, Anchor: catalog.StampAt(ids.EpochMicros(1)), DeliveryPolicy: schedPolicy}
@@ -142,7 +142,7 @@ func newFakeShards(t *testing.T) *fakeShards {
 	f.consStreams[fakeConsumerID] = fakeStreamID
 	f.consStreams[fakeSchedID] = fakeSchedID
 
-	ws := types.NominalOf(types.NominalTarget{ID: uint64(fakeTenantType), Schema: catalog.PublicName, Name: "tk", IsTenant: true}, types.Of(types.String))
+	ws := types.NominalOf(types.NominalTarget{ID: ids.ObjectID(fakeTenantType), Schema: catalog.PublicName, Name: "tk", IsTenant: true}, types.Of(types.String))
 	ts := catalog.NewStream(fakeTenStream)
 	ts.Schema = catalog.EventSchema{
 		Columns:      []catalog.Column{{ID: 1, Name: "tn", Type: ws}, {ID: 2, Name: "payload", Type: types.Of(types.Bytes)}},
@@ -150,7 +150,7 @@ func newFakeShards(t *testing.T) *fakeShards {
 		TenantColumn: 1,
 		TenantType:   fakeTenantType,
 	}
-	tc := &catalog.Consumer{ID: fakeTenCons, Stream: fakeTenStream, StreamSchema: catalog.PublicName, StreamName: "ts", StartAt: catalog.StartLatest, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
+	tc := &catalog.Consumer{ID: fakeTenCons, Stream: fakeTenStream, StreamSchema: catalog.PublicName, StreamName: "ts", Start: catalog.StartLatest{}, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
 	f.putObject(t, fakeTenStream, "ts", ts)
 	f.putObject(t, fakeTenCons, "tc", tc)
 	f.columns[fakeTenStream] = ts.Schema.Columns
@@ -346,7 +346,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 			t.Fatal(err)
 		}
 		dt, hasTenant := d.Tenant.Get()
-		if d.Receipt != "live" || d.Seq != ids.StreamSeq(2) || !hasTenant || dt.TypeID != fakeTenantType || dt.TypeName != "public.tk" || dt.ID != "acme" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || d.MaxDeliver != 7 || len(d.Values) != 1 || string(d.Values[0].AsBytes()) != "ok" {
+		if d.Receipt != "live" || d.Seq != ids.StreamSeq(2) || !hasTenant || dt.TypeID != fakeTenantType || dt.TypeName != "public.tk" || dt.ID != "acme" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || d.MaxDeliver != 7 || len(d.Values) != 1 || d.Values[0].AsBytes() != "ok" {
 			t.Fatalf("unexpected delivery: %+v", d)
 		}
 	})
@@ -623,8 +623,7 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 		q := &catalog.Queue{
 			ID:             qID,
 			Schema:         catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "payload", Type: types.Of(types.Bytes)}}, MaxColumnID: 1},
-			HasMaxSize:     true,
-			MaxSizeBytes:   catalog.StreamMaxSizeMinBytes,
+			MaxSize:        opt.Some[uint64](catalog.StreamMaxSizeMinBytes),
 			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 9, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 		}
 		fs.putObject(t, qID, "q", q)
@@ -783,7 +782,7 @@ func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
 			fs.mu.Lock()
 			defer fs.mu.Unlock()
 			c := &catalog.Consumer{
-				ID: fakeConsumerID, Stream: fakeStreamID, StreamSchema: catalog.PublicName, StreamName: "s", StartAt: catalog.StartLatest,
+				ID: fakeConsumerID, Stream: fakeStreamID, StreamSchema: catalog.PublicName, StreamName: "s", Start: catalog.StartLatest{},
 				DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 42, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 				TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 			}

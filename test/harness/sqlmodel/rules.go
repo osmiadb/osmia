@@ -145,7 +145,7 @@ func positions(t *catalog.Table, ids []catalog.ColumnID, what string) ([]int, er
 		if !ok {
 			return nil, fmt.Errorf("%s of the table %d has the column ID %d, which the table does not have", what, t.ID, id)
 		}
-		pos[i] = p
+		pos[i] = int(p)
 	}
 	return pos, nil
 }

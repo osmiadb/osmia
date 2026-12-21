@@ -262,10 +262,10 @@ func TestATableGivesIDsAboveTheHighestIDs(t *testing.T) {
 func TestATableFindsItsColumns(t *testing.T) {
 	tbl := gaps(5)
 	for pos, c := range tbl.Columns {
-		if got, found := tbl.ColumnIndex(c.ID); !found || got != pos {
+		if got, found := tbl.ColumnIndex(c.ID); !found || got != ColPos(pos) {
 			t.Errorf("ColumnIndex(%d) = %d, %v, want %d", c.ID, got, found, pos)
 		}
-		if got, found := tbl.ColumnIndexByName(c.Name); !found || got != pos {
+		if got, found := tbl.ColumnIndexByName(c.Name); !found || got != ColPos(pos) {
 			t.Errorf("ColumnIndexByName(%q) = %d, %v, want %d", c.Name, got, found, pos)
 		}
 	}

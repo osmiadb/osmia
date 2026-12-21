@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -84,26 +85,26 @@ func (o StreamPageOptions) limit() int64 {
 // the index by emitted_at that bound the range.
 func ScanStreamPage(tx EventReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	id := s.ID
-	r := StreamRange{Tenant: seq.Tenant, HasLower: seq.HasLower, HasUpper: seq.HasUpper, SeqLower: seq.SeqLower, SeqUpper: seq.SeqUpper}
-	lowerAt := func(v uint64) {
-		if !r.HasLower || v > r.SeqLower {
-			r.HasLower, r.SeqLower = true, v
+	r := StreamRange{Tenant: seq.Tenant, SeqLower: seq.SeqLower, SeqUpper: seq.SeqUpper}
+	lowerAt := func(v ids.StreamSeq) {
+		if prev, has := r.SeqLower.Get(); !has || v > prev {
+			r.SeqLower = opt.Some(v)
 		}
 	}
-	upperAt := func(v uint64) {
-		if !r.HasUpper || v < r.SeqUpper {
-			r.HasUpper, r.SeqUpper = true, v
+	upperAt := func(v ids.StreamSeq) {
+		if prev, has := r.SeqUpper.Get(); !has || v < prev {
+			r.SeqUpper = opt.Some(v)
 		}
 	}
-	if time.HasLower {
-		v, found, err := firstSeqFrom(tx, src, acct, id, seq.Tenant, time.TimeLower)
+	if lo, has := time.TimeLower.Get(); has {
+		v, found, err := firstSeqFrom(tx, src, acct, id, seq.Tenant, lo)
 		if err != nil || !found {
 			return PageScanResult{}, err
 		}
 		lowerAt(v)
 	}
-	if time.HasUpper {
-		v, found, err := firstSeqFrom(tx, src, acct, id, seq.Tenant, time.TimeUpper)
+	if hi, has := time.TimeUpper.Get(); has {
+		v, found, err := firstSeqFrom(tx, src, acct, id, seq.Tenant, hi)
 		if err != nil {
 			return PageScanResult{}, err
 		}
@@ -112,7 +113,7 @@ func ScanStreamPage(tx EventReader, src catalog.ReadSource, acct *account.Statem
 		}
 	}
 	if opts.HasBoundary {
-		b := opts.Boundary
+		b := ids.StreamSeq(opts.Boundary)
 		switch {
 		case !opts.Reverse && opts.Inclusive:
 			lowerAt(b)
@@ -419,47 +420,47 @@ func scanScheduled(tx EventReader, src catalog.ReadSource, acct *account.Stateme
 // when r holds no key: its tenant is no tenant ID that a key holds, or its
 // bounds leave nothing.
 func (r StreamRange) scheduledSpan(id ids.ObjectID) (lower, upper []byte, ok bool, err error) {
-	var (
-		whole keyspace.Span
-		key   func(seq uint64, at int64) ([]byte, error)
-	)
 	switch r.Index {
 	case catalog.IndexEmittedAt:
-		whole, err = streamkey.StreamSchedByEmittedAtSpan(id, r.Tenant)
-		key = func(_ uint64, at int64) ([]byte, error) {
-			return streamkey.StreamSchedByEmittedAtKey(id, r.Tenant, ids.EpochMicros(at), 0)
+		whole, err := streamkey.StreamSchedByEmittedAtSpan(id, r.Tenant)
+		if err != nil {
+			return nil, nil, false, nil
 		}
+		return boundedSpan(whole, r.TimeLower, r.TimeUpper, func(at ids.EpochMicros) ([]byte, error) {
+			return streamkey.StreamSchedByEmittedAtKey(id, r.Tenant, at, 0)
+		})
 	case catalog.IndexEventSeq:
-		whole, err = streamkey.StreamSchedBySeqSpan(id, r.Tenant)
-		key = func(seq uint64, _ int64) ([]byte, error) {
-			return streamkey.StreamSchedBySeqKey(id, r.Tenant, ids.StreamSeq(seq))
+		whole, err := streamkey.StreamSchedBySeqSpan(id, r.Tenant)
+		if err != nil {
+			return nil, nil, false, nil
 		}
+		return boundedSpan(whole, r.SeqLower, r.SeqUpper, func(seq ids.StreamSeq) ([]byte, error) {
+			return streamkey.StreamSchedBySeqKey(id, r.Tenant, seq)
+		})
 	case catalog.IndexVisibleAt, catalog.IndexEventName, catalog.IndexEventID:
-		whole, err = streamkey.StreamSchedByTimeSpan(id, r.Tenant)
-		key = func(_ uint64, at int64) ([]byte, error) {
-			return streamkey.StreamSchedByTimeKey(id, r.Tenant, ids.EpochMicros(at), 0)
+		whole, err := streamkey.StreamSchedByTimeSpan(id, r.Tenant)
+		if err != nil {
+			return nil, nil, false, nil
 		}
+		return boundedSpan(whole, r.TimeLower, r.TimeUpper, func(at ids.EpochMicros) ([]byte, error) {
+			return streamkey.StreamSchedByTimeKey(id, r.Tenant, at, 0)
+		})
 	}
-	if err != nil {
-		// A tenant ID with the byte that ends a tenant ID in a key has no
-		// event.
-		return nil, nil, false, nil
-	}
-	return r.bounded(whole, key)
+	return nil, nil, false, nil
 }
 
 // firstSeqFrom returns the sequence number of the first event of the tenant
 // kt of the Stream id whose emitted_at is at or after t, in microseconds.
 // found is false when no event is. It records the read of the keys of the
 // index by emitted_at from t up to that event, or up to the end of the index.
-func firstSeqFrom(tx EventReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, kt keyspace.Tenant, t int64) (seq uint64, found bool, err error) {
+func firstSeqFrom(tx EventReader, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, kt keyspace.Tenant, t ids.EpochMicros) (seq ids.StreamSeq, found bool, err error) {
 	whole, err := streamkey.StreamByEmittedAtSpan(id, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
 		// event.
 		return 0, false, nil
 	}
-	start, err := streamkey.StreamByEmittedAtKey(id, kt, ids.EpochMicros(t), 0)
+	start, err := streamkey.StreamByEmittedAtKey(id, kt, t, 0)
 	if err != nil {
 		return 0, false, err
 	}
@@ -472,7 +473,7 @@ func firstSeqFrom(tx EventReader, src catalog.ReadSource, acct *account.Statemen
 		if err != nil {
 			return err
 		}
-		seq, found, end = uint64(s), true, keyAfter(key)
+		seq, found, end = s, true, keyAfter(key)
 		return errPageStop
 	})
 	if err != nil && !errors.Is(err, errPageStop) {

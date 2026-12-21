@@ -4,7 +4,6 @@ import (
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -72,7 +71,7 @@ func PurgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 	if !ok {
 		return nil, errors.New("PURGE TENANT has no tenant ID")
 	}
-	scope := keyspace.ForTenant(ids.TenantTypeID(id.TypeID()), s).Scope()
+	scope := keyspace.ForTenant(id.TypeID(), s).Scope()
 	idempotency, err := keyspace.IdempotencyKeySpan(scope)
 	if err != nil {
 		return nil, err

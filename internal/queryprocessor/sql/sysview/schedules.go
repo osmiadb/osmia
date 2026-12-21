@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -99,7 +100,7 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 		if err != nil {
 			return err
 		}
-		state, pausedAt, err := pauseState(s.ID, s.Paused, s.PausedAtMicros)
+		state, pausedAt, err := pauseState(s.ID, s.PausedAt)
 		if err != nil {
 			return err
 		}
@@ -124,7 +125,7 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 			RetryWaitingCount:      types.Uint64Value(counts.retryWaiting),
 			DeferredCount:          types.Uint64Value(counts.deferred),
 			SizeBytes:              types.Uint64Value(events.SizeBytes),
-			UtilizationPct:         utilization(true, events.SizeBytes, s.MaxSizeBytes),
+			UtilizationPct:         utilization(events.SizeBytes, opt.Some(s.MaxSizeBytes)),
 			OldestPendingAge:       oldest,
 			DeadLetterCount:        types.Uint64Value(t.DLQCount),
 			DeadLetterSizeBytes:    types.Uint64Value(t.DLQBytes),
@@ -142,7 +143,7 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 		case streamkey.SkipStillRunning:
 			row.LastSkipReason = types.StringValue(skipStillRunning)
 		}
-		if s.Paused {
+		if s.PausedAt.IsSome() {
 			return yield(row)
 		}
 		switch st.BlockedReason {

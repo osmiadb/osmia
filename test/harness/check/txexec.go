@@ -764,7 +764,7 @@ func (b *batchRun) checkCounters(what string) error {
 		if !ok {
 			continue
 		}
-		key, err := CounterKey(t, pos, c.Tenant)
+		key, err := CounterKey(t, int(pos), c.Tenant)
 		if err != nil {
 			return err
 		}

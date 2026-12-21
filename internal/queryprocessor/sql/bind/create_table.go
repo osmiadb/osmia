@@ -320,13 +320,18 @@ func setTenantColumn(t *catalog.ColumnSchema, name *syntax.Ident, full string) e
 	}
 	col := t.Columns[pos]
 	nominal := col.Type.NonNull()
+	var tenantType ids.TenantTypeID
+	var isTenant bool
+	if nominal.Kind() == types.Nominal {
+		tenantType, isTenant = nominal.NominalTarget().TenantType()
+	}
 	switch {
-	case nominal.Kind() != types.Nominal || !nominal.NominalTarget().IsTenant:
+	case !isTenant:
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s has the type %s; the column of TENANT KEY has a tenant type, which CREATE TENANT TYPE defines", dberr.IdentOf(col), qualifiedIdent(full), dberr.IdentOf(col.Type)))
 	case col.Type.Nullable():
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s allows NULL; the column of TENANT KEY does not allow NULL", dberr.IdentOf(col), qualifiedIdent(full)))
 	}
 	t.TenantColumn = col.ID
-	t.TenantType = ids.TenantTypeID(nominal.NominalTarget().ID)
+	t.TenantType = tenantType
 	return nil
 }

@@ -148,7 +148,7 @@ func checkCorrelated(sq *BoundSubquery) error {
 					break
 				}
 				pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
-				if !pinsTenantColumn(part.Where, offset+pos, t.Def.TenantType) {
+				if !pinsTenantColumn(part.Where, offset+int(pos), t.Def.TenantType) {
 					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the correlated subquery of the CROSS TENANT query reads the TENANT KEY table %s.%s at offset %d, and the outermost AND of its WHERE has no term %s = <expression> whose expression reads no item of its FROM and has the tenant type %s; such a subquery would read every tenant for each row of the query", nameIdent("schema", t.Schema), nameIdent("table", t.Object), item.At, dberr.IdentOf(t.Def.Columns[pos]), tenantTypeIdent(t.Def)))
 				}
 			case *WithRef:
@@ -204,8 +204,11 @@ func pinsTenantColumn(where *Expr, slot int, typ ids.TenantTypeID) bool {
 	pinned := func(col, other *Expr) bool {
 		cs, ok := col.LocalSlot()
 		t := other.typ.NonNull()
-		return ok && cs == slot && other.Deps.Items == 0 && !other.Volatile &&
-			t.Kind() == types.Nominal && ids.TenantTypeID(t.NominalTarget().ID) == typ
+		if !ok || cs != slot || other.Deps.Items != 0 || other.Volatile || t.Kind() != types.Nominal {
+			return false
+		}
+		got, isTenant := t.NominalTarget().TenantType()
+		return isTenant && got == typ
 	}
 	for _, x := range andTerms(where) {
 		isPinned := MatchExprForm(x.Form(), ExprFormCases[bool]{
@@ -428,7 +431,7 @@ func (b binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	case *Table:
 		for _, colID := range src.Def.PrimaryKey.Columns {
 			pos, _ := src.Def.ColumnIndex(colID)
-			unique = append(unique, pos)
+			unique = append(unique, int(pos))
 		}
 	case *Stream, *ScheduledEvents, *UnsettledEvents:
 		unique = []int{catalog.SeqColumn}
@@ -469,7 +472,7 @@ func completeOrder(order []SortKey, unique []int, rel *relation) []SortKey {
 				Outer: func(int) bool { return false },
 				Link: func(lc LinkColumn) bool {
 					lp, ok := lc.DirectLocalPos(0)
-					return ok && lp == pos
+					return ok && int(lp) == pos
 				},
 			})
 		}) {

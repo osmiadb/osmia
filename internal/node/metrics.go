@@ -250,19 +250,11 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	out := make([]metrics.Buffer, 0, len(streams)+len(queues)+len(schedules))
 	objects := make([]ids.ObjectID, 0, len(streams)+len(queues)+len(schedules))
 	for _, d := range streams {
-		maxSize := opt.None[uint64]()
-		if d.Def.HasMaxSize {
-			maxSize = opt.Some(d.Def.MaxSizeBytes)
-		}
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: maxSize})
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.Namespace, ObjectName: d.Name, MaxSizeBytes: d.Def.MaxSize})
 		objects = append(objects, d.Def.ID)
 	}
 	for _, q := range queues {
-		maxSize := opt.None[uint64]()
-		if q.Def.HasMaxSize {
-			maxSize = opt.Some(q.Def.MaxSizeBytes)
-		}
-		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, MaxSizeBytes: maxSize})
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.Namespace, ObjectName: q.Name, MaxSizeBytes: q.Def.MaxSize})
 		objects = append(objects, q.Def.ID)
 	}
 	for _, d := range schedules {
@@ -421,10 +413,10 @@ func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	}
 	defs := make([]deliveryTarget, 0, len(consumers)+len(queues)+len(schedules))
 	for _, d := range consumers {
-		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.Namespace, name: d.Name, id: d.Def.ID, stream: d.Def.Stream, paused: d.Def.Paused})
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.Namespace, name: d.Name, id: d.Def.ID, stream: d.Def.Stream, paused: d.Def.PausedAt.IsSome()})
 	}
 	for _, q := range queues {
-		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.Namespace, name: q.Name, id: q.Def.ID, stream: q.Def.ID, paused: q.Def.Paused})
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.Namespace, name: q.Name, id: q.Def.ID, stream: q.Def.ID, paused: q.Def.PausedAt.IsSome()})
 	}
 	for _, d := range schedules {
 		defs = append(defs, deliveryTarget{objectType: metrics.ObjectSchedule, schema: d.Namespace, name: d.Name, id: d.Def.ID, stream: d.Def.ID})

@@ -106,17 +106,17 @@ func (b binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error) 
 		return nil, err
 	}
 	def := catalog.NewConsumer(st.ID, streamSchema, s.Stream.Name.Name)
-	def.StartAt = catalog.StartLatest
+	def.Start = catalog.StartLatest{}
 	switch s.StartAt {
 	case syntax.ConsumerStartNone, syntax.ConsumerStartLatest:
 	case syntax.ConsumerStartEarliest:
-		def.StartAt = catalog.StartEarliest
+		def.Start = catalog.StartEarliest{}
 	case syntax.ConsumerStartTimestamp:
 		ts, err := ddlsettings.StartTime(s.StartValue)
 		if err != nil {
 			return nil, err
 		}
-		def.StartAt, def.StartAtMicros = catalog.StartTime, ids.EpochMicros(ts.Micros())
+		def.Start = catalog.StartTime{At: ids.EpochMicros(ts.Micros())}
 	}
 	if err := setConsumer(def, values); err != nil {
 		return nil, err

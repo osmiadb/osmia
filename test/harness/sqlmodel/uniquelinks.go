@@ -54,7 +54,11 @@ func OwnedKey(t *catalog.Table, unique catalog.ConstraintID, row []Value) (strin
 	if !ok {
 		return "", false, fmt.Errorf("the table %d has no unique constraint %d", t.ID, unique)
 	}
-	vals := linkVals(row, pos)
+	posInts := make([]int, len(pos))
+	for i, p := range pos {
+		posInts[i] = int(p)
+	}
+	vals := linkVals(row, posInts)
 	if slices.ContainsFunc(vals, func(v Value) bool { return v.IsNull() }) {
 		return "", false, nil
 	}

@@ -350,7 +350,7 @@ func TestUniqueOrderPagesOfOneTenantLeaveTheTenantColumnOut(t *testing.T) {
 				}
 			}
 			p, _ := runTenantPage(t, kv, q.ten, q.sql, PageRequest{Size: 4})
-			if s := plan.Scans(p)[0]; s.Bitmap == nil || !s.Bitmap.OrderByKey || s.Bitmap.OrderKey.Kind != catalog.UniqueKeyKind {
+			if s := plan.Scans(p)[0]; s.Bitmap == nil || !s.Bitmap.OrderByKey || s.Bitmap.OrderKey.Kind() != catalog.UniqueKeyKind {
 				t.Fatalf("%s %s reads in another order than the order of uq_w", c.name, q.sql)
 			}
 			for _, limit := range []int64{0, 1, 150} {

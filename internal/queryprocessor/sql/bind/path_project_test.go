@@ -43,7 +43,7 @@ func (c linkTestCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bo
 
 func TestCrossTenantLinkQuotedUppercaseAliasDoesNotPanic(t *testing.T) {
 	orgType := &catalog.NominalType{ID: 200, Base: types.Of(types.String), IsTenant: true}
-	orgNom := types.NominalOf(types.NominalTarget{ID: uint64(orgType.ID), Schema: catalog.PublicName, Name: "org", IsTenant: true}, types.Of(types.String))
+	orgNom := types.NominalOf(types.NominalTarget{ID: orgType.ID, Schema: catalog.PublicName, Name: "org", IsTenant: true}, types.Of(types.String))
 	orgs := catalog.NewTable(20)
 	oTenant, _ := orgs.AddColumn("tenant_id", orgNom)
 	oID, _ := orgs.AddColumn("id", types.Of(types.Int64))
@@ -133,8 +133,8 @@ func newLinkTestCatalog(t *testing.T) linkTestCatalog {
 
 	projIDType := &catalog.NominalType{ID: 100, Base: types.Of(types.Int64)}
 	taskIDType := &catalog.NominalType{ID: 101, Base: types.Of(types.Int64)}
-	projNom := types.NominalOf(types.NominalTarget{ID: uint64(projIDType.ID), Schema: catalog.PublicName, Name: "project_id"}, types.Of(types.Int64))
-	taskNom := types.NominalOf(types.NominalTarget{ID: uint64(taskIDType.ID), Schema: catalog.PublicName, Name: "task_id"}, types.Of(types.Int64))
+	projNom := types.NominalOf(types.NominalTarget{ID: projIDType.ID, Schema: catalog.PublicName, Name: "project_id"}, types.Of(types.Int64))
+	taskNom := types.NominalOf(types.NominalTarget{ID: taskIDType.ID, Schema: catalog.PublicName, Name: "task_id"}, types.Of(types.Int64))
 
 	nullableInt, _ := types.NullableOf(types.Of(types.Int64))
 	strArr, _ := types.ArrayOf(types.Of(types.String))

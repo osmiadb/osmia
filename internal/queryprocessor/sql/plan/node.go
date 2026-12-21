@@ -43,7 +43,7 @@ func orderKeyOf(k bind.SortKey) OrderKey {
 	}
 	if lc, link := k.Value.LinkColumn(); link {
 		if lp, direct := lc.DirectLocalPos(0); direct {
-			ok.DirectLinkLocalPos = opt.Some(lp)
+			ok.DirectLinkLocalPos = opt.Some(int(lp))
 		}
 	}
 	return ok

@@ -45,7 +45,7 @@ func uniqueCheck(def *catalog.Table, u catalog.Unique) func(tx TableWriter, acct
 		if err != nil {
 			return err
 		}
-		err = tx.Scan(keyOf(t, catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)}), span.Start, span.End, func(key, _ []byte) error {
+		err = tx.Scan(keyOf(t, catalog.UniqueKey(u.ID)), span.Start, span.End, func(key, _ []byte) error {
 			if err := acct.Pass(len(key)); err != nil {
 				return err
 			}

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -271,7 +270,7 @@ func (h *harness) syncRowIDs(ten string) bool {
 		}
 		kt := keyspace.NoTenant()
 		if h.cluster.Tables[name].HasTenant {
-			kt = keyspace.ForTenant(ids.TenantTypeID(h.env.tenant(t, ten).TypeID()), ten)
+			kt = keyspace.ForTenant(h.env.tenant(t, ten).TypeID(), ten)
 		}
 		key, err := tablekey.RowIdCounterKey(def.ID, kt)
 		if err != nil {

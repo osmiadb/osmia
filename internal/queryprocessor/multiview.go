@@ -440,10 +440,10 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 			}
 		}
 		for _, s := range plan.Scans(pl) {
-			mv.tableType[s.Table.Def.ID] = ids.TenantTypeID(s.Table.Def.TenantTypeID())
+			mv.tableType[s.Table.Def.ID] = s.Table.Def.TenantTypeID()
 		}
 		for _, path := range plan.Paths(pl) {
-			mv.tableType[path.Target.Def.ID] = ids.TenantTypeID(path.Target.Def.TenantTypeID())
+			mv.tableType[path.Target.Def.ID] = path.Target.Def.TenantTypeID()
 		}
 
 		mv.snapEntry = p.snapshots.add(metaSnap.lsn, metaSnap.taken)
@@ -704,7 +704,7 @@ func (mv *MultiView) tenantType(id catalog.ObjectID) (ids.TenantTypeID, error) {
 	if !ok {
 		return 0, fmt.Errorf("descriptor %d is not a table", id)
 	}
-	typ := ids.TenantTypeID(t.TenantTypeID())
+	typ := t.TenantTypeID()
 	mv.tableType[id] = typ
 	return typ, nil
 }

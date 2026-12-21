@@ -29,8 +29,7 @@ func TestSystemSchedulesListsTheSchedulesWithTheirSettings(t *testing.T) {
 		Cron:           "0 9 * * *",
 		TimeZone:       "Asia/Tokyo",
 		MaxSizeBytes:   64 << 20,
-		Paused:         true,
-		PausedAtMicros: 2,
+		PausedAt:       opt.Some[ids.EpochMicros](2),
 		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
 	})
@@ -80,7 +79,7 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 		}
 		if paused {
-			d.Paused, d.PausedAtMicros = true, ids.EpochMicrosOf(start.Add(10*time.Minute))
+			d.PausedAt = opt.Some(ids.EpochMicrosOf(start.Add(10 * time.Minute)))
 		}
 		s.object(t, catalog.PublicID, name, d)
 	}

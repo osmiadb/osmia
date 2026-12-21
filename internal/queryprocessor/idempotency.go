@@ -153,7 +153,7 @@ func (r record) valid(now time.Time) bool {
 func recordKey(tn tenant.Key, name string) ([]byte, error) {
 	kt := keyspace.NoTenant()
 	if s, ok := tn.Get(); ok {
-		kt = keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), s)
+		kt = keyspace.ForTenant(tn.TypeID(), s)
 	}
 	prefix, err := keyspace.IdempotencyKeyPrefix(kt)
 	if err != nil {

@@ -90,19 +90,19 @@ type projItem struct {
 func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.ProjectItem) (*path, error) {
 	p := &path{col: -1, last: -1, pk: -1}
 	if i, ok := t.ColumnIndexByName(names[0]); ok {
-		p.col = i
-		b.name(t, i)
+		p.col = int(i)
+		b.name(t, int(i))
 		ft, fields, ids, err := fieldsOf(t.Columns[i].Type.ValueType(), names[1:])
 		if err != nil {
 			return nil, err
 		}
 		p.fields, p.fieldIDs, p.fieldNames, p.t = fields, ids, names[1:], ft
-		b.nameFields(t, i, ids)
+		b.nameFields(t, int(i), ids)
 		if items != nil {
 			if p.proj, p.t, err = b.bindStructProjection(ft, items); err != nil {
 				return nil, err
 			}
-			b.nameProjection(t, i, ids, p.proj)
+			b.nameProjection(t, int(i), ids, p.proj)
 		}
 		return p, nil
 	}
@@ -147,8 +147,8 @@ func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.Proj
 		if !ok {
 			return nil, fmt.Errorf("%w %s: the target %d of the link %s has no column or link of the name", ErrNoColumn, name, h.target.ID, h.link.Name)
 		}
-		p.last = at
-		b.name(h.target, at)
+		p.last = int(at)
+		b.name(h.target, int(at))
 		ct := h.target.Columns[at].Type.ValueType()
 		if nullable {
 			ct = orNull(ct)
@@ -165,12 +165,12 @@ func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.Proj
 			ft = orNull(ft)
 		}
 		p.fields, p.fieldIDs, p.fieldNames, p.t = fields, ids, rest, ft
-		b.nameFields(h.target, at, ids)
+		b.nameFields(h.target, int(at), ids)
 		if items != nil {
 			if p.proj, p.t, err = b.bindStructProjection(ft, items); err != nil {
 				return nil, err
 			}
-			b.nameProjection(h.target, at, ids, p.proj)
+			b.nameProjection(h.target, int(at), ids, p.proj)
 		}
 		return p, nil
 	}
@@ -187,8 +187,8 @@ func (b *binder) hopOf(t *catalog.Table, lnk catalog.Link, nullable bool) (hop, 
 		if !ok {
 			return hop{}, NotRunForm("link %s column %d not found", lnk.Name, id)
 		}
-		h.cols[i] = pos
-		b.name(t, pos)
+		h.cols[i] = int(pos)
+		b.name(t, int(pos))
 		h.nullable = h.nullable || t.Columns[pos].Type.Nullable()
 	}
 	target, _, ok := b.cat.TableByID(lnk.TargetTable)

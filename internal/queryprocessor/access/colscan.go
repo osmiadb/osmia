@@ -327,7 +327,7 @@ func RowMemorySize(encodedBytes int, values []types.Value) int {
 // every tenant. The rows of a range are in no order. The reads of the scan
 // are the ranges of r, as for Scan.
 func ScanColumnar(tx Reader, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts *ColumnarScan, fn func(row Row, size int) (bool, error)) error {
-	if r.Key.Kind != catalog.PrimaryKeyKind || len(r.Columns) > 0 {
+	if r.Key.Kind() != catalog.PrimaryKeyKind || len(r.Columns) > 0 {
 		return fmt.Errorf("a columnar scan of the table %d reads every row of a tenant, and its ranges have conditions on %d columns of the key %+v", t.Def.ID, len(r.Columns), r.Key)
 	}
 	c := newColScan(tx, acct, t, src, opts)
@@ -392,7 +392,7 @@ func (c *colScan) tenantsOf(s keyspace.Span) (tenants []keyspace.Tenant, kv bool
 		return nil, false, err
 	}
 	if !def.HasTenant() || !bytes.Equal(s.Start, all.Start) {
-		_, kt, _, err := tablekey.DecodeTableRowPrefix(s.Start, ids.TenantTypeID(typeID))
+		_, kt, _, err := tablekey.DecodeTableRowPrefix(s.Start, typeID)
 		return []keyspace.Tenant{kt}, false, err
 	}
 	enum, err := NewTenantEnumerator(c.tx, c.acct, c.t, c.src)

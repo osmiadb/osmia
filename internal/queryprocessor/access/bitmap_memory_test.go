@@ -163,7 +163,7 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 		measure(func() {
 			scanErr = scanOrdered(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, orderedScan{
 				Where:   EqPred{IndexID: idxA, Value: types.Int64Value(1)},
-				OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
+				OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{IndexID: idxB}},
 			}, func(Row, int) (bool, error) { return true, nil })
 		})
 		wantBitmapMemoryLimit(t, "CandidateTopK over 2M-row span", scanErr)
@@ -420,7 +420,7 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 			count := 0
 			err := scanOrdered(tx, acct, at, orderedScan{
 				Where:   EqPred{IndexID: idxA, Value: types.Int64Value(0)},
-				OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
+				OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{IndexID: idxB}},
 			}, func(Row, int) (bool, error) {
 				if count == 0 {
 					held = acct.Memory()
@@ -446,7 +446,7 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		acct := newBitmapAcct(t)
 		err := scanOrdered(tx, acct, at, orderedScan{
 			Where:   EqPred{IndexID: idxA, Value: types.Int64Value(0)},
-			OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
+			OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{IndexID: idxB}},
 		}, func(Row, int) (bool, error) { return false, boom })
 		if !errors.Is(err, boom) || acct.Memory() != 0 {
 			t.Fatalf("ScanBitmap mid-stream error: err=%v memory=%d, want %v and 0", err, acct.Memory(), boom)

@@ -41,7 +41,7 @@ func eventCatalog(t *testing.T, s *state) *catalog.Queue {
 	s.object(t, catalog.PublicID, "accounts", accounts)
 
 	audit := catalog.NewStream(31)
-	audit.HasMaxAge, audit.MaxAgeMicros = true, ids.DurationMicrosOf(time.Hour)
+	audit.MaxAge = opt.Some(ids.DurationMicrosOf(time.Hour))
 	audit.Schema = catalog.EventSchema{
 		ColumnSchema: catalog.ColumnSchema{
 			Columns:         []catalog.Column{{ID: 1, Name: "note", Type: types.Of(types.String)}},
@@ -70,12 +70,10 @@ func eventCatalog(t *testing.T, s *state) *catalog.Queue {
 				Links:           []catalog.Link{{ID: 1, Name: "acct", Columns: []catalog.ColumnID{2}, TargetTable: accounts.ID, TargetSchema: "public", TargetName: "accounts"}},
 			},
 		},
-		HasMaxSize:            true,
-		MaxSizeBytes:          2 << 20,
-		HasMaxSizePerTenant:   true,
-		MaxSizePerTenantBytes: 1 << 20,
-		DeliveryPolicy:        catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxAge: opt.Some(ids.DurationMicrosOf(24 * time.Hour))},
-		TenantDeliveryLimits:  catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4)},
+		MaxSize:              opt.Some[uint64](2 << 20),
+		MaxSizePerTenant:     opt.Some[uint64](1 << 20),
+		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxAge: opt.Some(ids.DurationMicrosOf(24 * time.Hour))},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4)},
 	}
 	s.object(t, catalog.PublicID, "jobs", jobs)
 	return jobs

@@ -542,7 +542,7 @@ func (p *Processor) isTenantShard() bool {
 // refTenant returns the tenant of the keys of tn.
 func refTenant(tn tenant.Key) keyspace.Tenant {
 	if id, ok := tn.Get(); ok {
-		return keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
+		return keyspace.ForTenant(tn.TypeID(), id)
 	}
 	return keyspace.NoTenant()
 }

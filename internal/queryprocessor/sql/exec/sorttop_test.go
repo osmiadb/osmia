@@ -235,7 +235,7 @@ func TestABitmapScanReadsItsRowsUnderItsUniqueRead(t *testing.T) {
 		if bp == nil {
 			t.Fatalf("%s reads by no bitmap", sql)
 		}
-		if got := bitmapRowSource(bp); got == nil || got.Key.Kind != want {
+		if got := bitmapRowSource(bp); got == nil || got.Key.Kind() != want {
 			t.Errorf("%s reads its rows under %+v, want a read of the kind %v", sql, got, want)
 		}
 	}

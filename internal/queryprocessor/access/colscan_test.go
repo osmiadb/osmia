@@ -250,7 +250,7 @@ func (w *world) apply(tx *txn.Tx, acct *account.Statement, c access.Change) {
 func (w *world) change(tx *txn.Tx, acct *account.Statement, n int) {
 	w.t.Helper()
 	var rows []access.Row
-	err := access.Scan(tx, acct, w.tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
+	err := access.Scan(tx, acct, w.tbl, access.Range{Key: catalog.PKKey()}, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
 		rows = append(rows, row)
 		return true, nil
 	})
@@ -495,7 +495,7 @@ func TestAColumnarScanGivesTheRowsOfAScanOfTheKVStore(t *testing.T) {
 			w.pending(seed, kvTx, colTx)
 			tbl := w.tbl
 			tbl.Tenant = ten
-			rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+			rng := access.Range{Key: catalog.PKKey()}
 			var want, got []scanned
 			if err := access.Scan(kvTx, beginColStmt(t, kvTx, 1), tbl, rng, nil, colSource("rows"), func(row access.Row, size int) (bool, error) {
 				want = append(want, scanned{rowText(row.Values), size})
@@ -640,7 +640,7 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 		w.apply(tx, acct, access.Change{New: w.encode([]types.Value{types.StringValue(name), types.Int64Value(nullID), types.Null(), types.Int64Value(1), types.Null(), types.Null(), types.Null()})})
 		w.apply(tx, acct, access.Change{New: w.encode([]types.Value{types.StringValue(name), types.Int64Value(fullID), types.Null(), types.Int64Value(1), types.StringValue(strings.Repeat("n", 900)), typestest.JSON(`{"k":1}`), types.Null()})})
 	})
-	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+	rng := access.Range{Key: catalog.PKKey()}
 
 	points := map[keys.Kind]int{}
 	tx := w.tx(true, points)
@@ -738,7 +738,7 @@ func TestAColumnarScanFailsWithTheErrorOfAFile(t *testing.T) {
 	tbl := w.tbl
 	tbl.Tenant = w.tenants[0]
 	opts := &access.ColumnarScan{Columnar: tx}
-	err := access.ScanColumnar(tx, beginColStmt(t, tx, 0), tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
+	err := access.ScanColumnar(tx, beginColStmt(t, tx, 0), tbl, access.Range{Key: catalog.PKKey()}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
 		return true, nil
 	})
 	if !errors.Is(err, corrupt) {
@@ -765,7 +765,7 @@ func TestAWideBitmapScanGivesAChangedSealedRowOnce(t *testing.T) {
 		t.Helper()
 		acct := beginColStmt(t, tx, 0)
 		var old *access.Row
-		if err := access.Scan(tx, acct, tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
+		if err := access.Scan(tx, acct, tbl, access.Range{Key: catalog.PKKey()}, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
 			v := row.Values[colScore]
 			if uint64(row.RowID()) <= sealed && !v.IsNull() && v.AsInt64() >= 100 && v.AsInt64() < 700 {
 				old = &row
@@ -914,7 +914,7 @@ func TestAColumnarScanFailsWithTheErrorOfTheProjection(t *testing.T) {
 	tbl.Tenant = w.tenants[0]
 	for _, col := range []txn.Columnar{failingView{tx, failure}, failingFiles{tx, failure}} {
 		opts := &access.ColumnarScan{Columnar: col, Columns: []int{colTenant, colID}}
-		err := access.ScanColumnar(tx, beginColStmt(t, tx, 0), tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
+		err := access.ScanColumnar(tx, beginColStmt(t, tx, 0), tbl, access.Range{Key: catalog.PKKey()}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
 			return true, nil
 		})
 		if !errors.Is(err, failure) {
@@ -951,7 +951,7 @@ func TestAColumnarScanAfterADeleteOfARangeGivesTheNewTenants(t *testing.T) {
 		}
 		w.apply(tx, acct, access.Change{New: w.encode(dRow)})
 	}
-	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+	rng := access.Range{Key: catalog.PKKey()}
 	kvTx, colTx := w.tx(false, nil), w.tx(true, nil)
 	write(kvTx)
 	write(colTx)

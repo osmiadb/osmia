@@ -98,9 +98,9 @@ func (b binder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error) {
 func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 	def := t.Def
 	if names == nil {
-		keys := []catalog.Key{{Kind: catalog.PrimaryKeyKind}}
+		keys := []catalog.Key{catalog.PKKey()}
 		for _, u := range def.Uniques {
-			keys = append(keys, catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)})
+			keys = append(keys, catalog.UniqueKey(u.ID))
 		}
 		return keys, nil
 	}
@@ -124,11 +124,11 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 	}
 	want := keyed(ids)
 	if slices.Equal(keyed(def.PrimaryKey.Columns), want) {
-		return []catalog.Key{{Kind: catalog.PrimaryKeyKind}}, nil
+		return []catalog.Key{catalog.PKKey()}, nil
 	}
 	for _, u := range def.Uniques {
 		if slices.Equal(keyed(u.Columns), want) {
-			return []catalog.Key{{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)}}, nil
+			return []catalog.Key{catalog.UniqueKey(u.ID)}, nil
 		}
 	}
 	list := dberr.Sprintf("%s", dberr.IdentOf(names[0]))

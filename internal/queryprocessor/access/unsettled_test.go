@@ -158,11 +158,11 @@ func newUnsettledTxn(t *testing.T, es []modelEvent, kts ...keyspace.Tenant) (noR
 func (rng UnsettledRange) want(es []modelEvent, reverse bool) []modelEvent {
 	var out []modelEvent
 	for _, e := range es {
-		ok := rng.seqIn(e.seq)
+		ok := rng.seqIn(ids.StreamSeq(e.seq))
 		if e.state == 0 {
-			ok = ok && (rng.AllStates || rng.Pending) && !rng.HasDueLower && !rng.HasDueUpper
+			ok = ok && (rng.AllStates || rng.Pending) && !rng.DueLower.IsSome() && !rng.DueUpper.IsSome()
 		} else {
-			ok = ok && (rng.AllStates || slices.Contains(rng.States, e.state)) && rng.dueIn(e.due)
+			ok = ok && (rng.AllStates || slices.Contains(rng.States, e.state)) && rng.dueIn(ids.EpochMicros(e.due))
 		}
 		switch rng.Index {
 		case UnsettledByOrderingKey:
@@ -194,15 +194,15 @@ func (rng UnsettledRange) want(es []modelEvent, reverse bool) []modelEvent {
 // unsettledRanges are the ranges of the tests.
 var unsettledRanges = []UnsettledRange{
 	{AllStates: true},
-	{AllStates: true, HasSeqLower: true, SeqLower: 20, HasSeqUpper: true, SeqUpper: 150},
+	{AllStates: true, SeqLower: opt.Some[ids.StreamSeq](20), SeqUpper: opt.Some[ids.StreamSeq](150)},
 	{Pending: true},
-	{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateDeferred}, HasSeqUpper: true, SeqUpper: 100},
-	{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateRetryWaiting}, HasDueLower: true, DueLower: 1005},
+	{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateDeferred}, SeqUpper: opt.Some[ids.StreamSeq](100)},
+	{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateRetryWaiting}, DueLower: opt.Some[ids.EpochMicros](1005)},
 	{Index: UnsettledByOrderingKey, AllStates: true, OrderingKeys: []string{"a"}},
-	{Index: UnsettledByOrderingKey, AllStates: true, OrderingKeys: []string{"a", "c"}, HasSeqLower: true, SeqLower: 9},
+	{Index: UnsettledByOrderingKey, AllStates: true, OrderingKeys: []string{"a", "c"}, SeqLower: opt.Some[ids.StreamSeq](9)},
 	{Index: UnsettledByOrderingKey, Pending: true, OrderingKeys: []string{"b"}},
 	{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering, consumerkey.StateRetryWaiting, consumerkey.StateDeferred}},
-	{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateRetryWaiting, consumerkey.StateDeferred}, HasDueLower: true, DueLower: 1003, HasDueUpper: true, DueUpper: 1015, HasSeqLower: true, SeqLower: 30},
+	{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateRetryWaiting, consumerkey.StateDeferred}, DueLower: opt.Some[ids.EpochMicros](1003), DueUpper: opt.Some[ids.EpochMicros](1015), SeqLower: opt.Some[ids.StreamSeq](30)},
 }
 
 // A read of the unsettled events of a tenant gives the events of the range
@@ -297,10 +297,11 @@ func TestScanUnsettledPagesGoOnFromTheirBoundary(t *testing.T) {
 				if !res.HasMore {
 					break
 				}
-				opts.HasBoundary, opts.BoundarySeq = true, last[catalog.SeqColumn].AsUint64()
+				b := UnsettledBoundary{Seq: ids.StreamSeq(last[catalog.SeqColumn].AsUint64())}
 				if rng.Index == UnsettledByState {
-					opts.BoundaryDue = last[catalog.EventSystemColumnCount+2].AsTimestamp().Micros()
+					b.Due = ids.EpochMicros(last[catalog.EventSystemColumnCount+2].AsTimestamp().Micros())
 				}
+				opts.Boundary = opt.Some(b)
 			}
 			var wantSeqs []uint64
 			for _, e := range want {
@@ -313,7 +314,7 @@ func TestScanUnsettledPagesGoOnFromTheirBoundary(t *testing.T) {
 				continue
 			}
 			b := want[1]
-			incl := UnsettledPageOptions{Paged: true, Reverse: reverse, HasBoundary: true, Inclusive: true, BoundarySeq: b.seq, BoundaryDue: b.due}
+			incl := UnsettledPageOptions{Paged: true, Reverse: reverse, Inclusive: true, Boundary: opt.Some(UnsettledBoundary{Seq: ids.StreamSeq(b.seq), Due: ids.EpochMicros(b.due)})}
 			var first uint64
 			if _, err := ScanUnsettled(tx, pageStatement(t), o, false, kt, rng, incl, func(v []types.Value, _ int) (PageAction, error) {
 				first = v[catalog.SeqColumn].AsUint64()
@@ -457,7 +458,7 @@ func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 			return 0
 		}, func(seq uint64) int64 { return 1000 + int64(seq%7) }), UnsettledRange{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering}}},
 		{"by due_at", filteredModel(300, func(uint64) consumerkey.ConsumerDeliveryState { return consumerkey.StateDeferred }, func(seq uint64) int64 { return 1000 + int64(seq%5) }),
-			UnsettledRange{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDeferred}, HasSeqLower: true, SeqLower: 290}},
+			UnsettledRange{Index: UnsettledByState, States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDeferred}, SeqLower: opt.Some[ids.StreamSeq](290)}},
 	} {
 		tx, o := newUnsettledTxn(t, c.es, kt)
 		o.Events = &tenantEvents
@@ -503,10 +504,11 @@ func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 							}
 						}
 					}
-					opts.HasBoundary, opts.BoundarySeq = true, last[catalog.SeqColumn].AsUint64()
+					b := UnsettledBoundary{Seq: ids.StreamSeq(last[catalog.SeqColumn].AsUint64())}
 					if c.rng.Index == UnsettledByState {
-						opts.BoundaryDue = last[catalog.UnsettledDueAtColumn].AsTimestamp().Micros()
+						b.Due = ids.EpochMicros(last[catalog.UnsettledDueAtColumn].AsTimestamp().Micros())
 					}
+					opts.Boundary = opt.Some(b)
 				}
 				if !slices.Equal(got, want) {
 					t.Errorf("%s, the limit %d, reverse %v: the pages gave %v, want %v", c.what, limit, reverse, got, want)

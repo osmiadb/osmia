@@ -35,7 +35,7 @@ const testConsumer = 77
 func testConsumerDef() *catalog.Consumer {
 	return &catalog.Consumer{
 		ID:                   catalog.ObjectID(testConsumer),
-		StartAt:              catalog.StartEarliest,
+		Start:                catalog.StartEarliest{},
 		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: ids.DurationMicros(1e6), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
 	}
@@ -1625,14 +1625,19 @@ func TestTheChecksOfTheConsumersTakeTheEventsAfterTheCursorOfABackfillForWaiting
 // bytes, or none for 0, and the limit max of the events in process of its
 // events of no tenant.
 func (h *consumerHistory) asQueue(size, perTenant, max uint64) {
+	var maxSize, maxPerTenant opt.Val[uint64]
+	if size > 0 {
+		maxSize = opt.Some(size)
+	}
+	if perTenant > 0 {
+		maxPerTenant = opt.Some(perTenant)
+	}
 	q := &catalog.Queue{
-		ID:                    catalog.ObjectID(testConsumer),
-		HasMaxSize:            size > 0,
-		MaxSizeBytes:          size,
-		HasMaxSizePerTenant:   perTenant > 0,
-		MaxSizePerTenantBytes: perTenant,
-		DeliveryPolicy:        catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](max), AckWait: ids.DurationMicros(1e6), MaxDeliver: 3, MaxDefer: 2},
-		TenantDeliveryLimits:  catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
+		ID:                   catalog.ObjectID(testConsumer),
+		MaxSize:              maxSize,
+		MaxSizePerTenant:     maxPerTenant,
+		DeliveryPolicy:       catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](max), AckWait: ids.DurationMicros(1e6), MaxDeliver: 3, MaxDefer: 2},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
 	}
 	h.cc.queues[testConsumer], h.cc.defs[testConsumer] = q, queueAsConsumer(q)
 }

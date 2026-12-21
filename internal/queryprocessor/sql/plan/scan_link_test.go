@@ -6,17 +6,11 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 func TestLinkMatchKindControlsResolveLinkChainAndExtractLinkEqual(t *testing.T) {
-	if got := linkMatchOf(true); got != linkMatchExact {
-		t.Fatalf("linkMatchOf(true) = %d, want linkMatchExact (%d)", got, linkMatchExact)
-	}
-	if got := linkMatchOf(false); got != linkMatchOverApprox {
-		t.Fatalf("linkMatchOf(false) = %d, want linkMatchOverApprox (%d)", got, linkMatchOverApprox)
-	}
-
 	target := catalog.NewTable(2)
 	targetIDCol, err := target.AddColumn("id", types.Of(types.Int64))
 	if err != nil {
@@ -74,8 +68,8 @@ func TestLinkMatchKindControlsResolveLinkChainAndExtractLinkEqual(t *testing.T) 
 		ColPos: 0,
 		Key:    opt.Some(0),
 	}
-	leaf := func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
-		return &EqPred{Key: bmCols[pos].key, Pos: pos}
+	leaf := func(pos catalog.ColPos, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+		return &EqPred{IndexID: bmCols[pos].indexID, Pos: pos}
 	}
 	if got := extractLinkEqual(shortcutLC, originTbl, bmCols, true, pkKey, linkMatchExact, Column{}, leaf); got != nil {
 		t.Fatalf("extractLinkEqual accepted local shortcut under linkMatchExact: %#v", got)
@@ -94,5 +88,43 @@ func TestLinkMatchKindControlsResolveLinkChainAndExtractLinkEqual(t *testing.T) 
 	}
 	if got := extractLinkEqual(enforcedUniqueLC, originTbl, bmCols, true, pkKey, linkMatchOverApprox, col, leaf); got == nil {
 		t.Fatal("extractLinkEqual rejected target UNIQUE under linkMatchOverApprox")
+	}
+
+	val := &bind.Expr{}
+	for _, tc := range []struct {
+		name string
+		call func(lc bind.LinkColumn, mode linkMatchKind) BitmapPredicate
+	}{
+		{
+			name: "extractLinkCompare",
+			call: func(lc bind.LinkColumn, mode linkMatchKind) BitmapPredicate {
+				return extractLinkCompare(lc, syntax.OpGt, val, originTbl, bmCols, true, pkKey, mode)
+			},
+		},
+		{
+			name: "extractLinkInQuery",
+			call: func(lc bind.LinkColumn, mode linkMatchKind) BitmapPredicate {
+				return extractLinkInQuery(lc, val, originTbl, bmCols, true, pkKey, mode)
+			},
+		},
+		{
+			name: "extractLinkBetween",
+			call: func(lc bind.LinkColumn, mode linkMatchKind) BitmapPredicate {
+				return extractLinkBetween(lc, val, val, originTbl, bmCols, true, pkKey, mode)
+			},
+		},
+	} {
+		if got := tc.call(shortcutLC, linkMatchExact); got != nil {
+			t.Fatalf("%s accepted local shortcut under linkMatchExact: %#v", tc.name, got)
+		}
+		if got := tc.call(shortcutLC, linkMatchOverApprox); got == nil {
+			t.Fatalf("%s rejected local shortcut under linkMatchOverApprox", tc.name)
+		}
+		if got := tc.call(enforcedUniqueLC, linkMatchExact); got != nil {
+			t.Fatalf("%s accepted target UNIQUE under linkMatchExact: %#v", tc.name, got)
+		}
+		if got := tc.call(enforcedUniqueLC, linkMatchOverApprox); got == nil {
+			t.Fatalf("%s rejected target UNIQUE under linkMatchOverApprox", tc.name)
+		}
 	}
 }

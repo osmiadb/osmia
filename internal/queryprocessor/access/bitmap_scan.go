@@ -107,7 +107,7 @@ func ScanBitmap(tx Reader, acct *account.Statement, t Table, opts BitmapScanOpti
 				Reverse:    opts.OrderPKDesc,
 				LazyLinks:  opts.LazyLinks,
 				ScanLimit:  PageScanNoLimit,
-				NonNullKey: opts.KeyRange.Key.Kind == catalog.UniqueKeyKind,
+				NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
 			}, func(row Row, size int) (PageAction, error) {
 				more, err := fn(row, size)
 				if err != nil || !more {
@@ -129,7 +129,7 @@ func ScanBitmap(tx Reader, acct *account.Statement, t Table, opts BitmapScanOpti
 			Where:      opts.Where,
 			LazyLinks:  opts.LazyLinks,
 			ScanLimit:  PageScanNoLimit,
-			NonNullKey: opts.KeyRange.Key.Kind == catalog.UniqueKeyKind,
+			NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
 		}, func(row Row, size int) (PageAction, error) {
 			more, err := fn(row, size)
 			if err != nil || !more {
@@ -325,7 +325,7 @@ func streamLazyLinkOrigin(
 	if !ok {
 		return fmt.Errorf("stream lazy link on table %d: the link %q leading column %d has no bitmap index", t.Def.ID, hop0.Link.Name, col0.ColPos)
 	}
-	spec, err := bitmapIndexByID(t.Def, ids.IndexID(idxCol0.Key.ID))
+	spec, err := bitmapIndexByID(t.Def, idxCol0.IndexID)
 	if err != nil {
 		return err
 	}
@@ -354,7 +354,7 @@ func streamLazyLinkOrigin(
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			_, _, _, bv, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(t.Def.TenantTypeID()), valKind)
+			_, _, _, bv, chunkID, err := tablekey.DecodeBitmapForwardKey(key, t.Def.TenantTypeID(), valKind)
 			if err != nil {
 				return err
 			}

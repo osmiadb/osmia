@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -25,11 +26,12 @@ import (
 // extractTupleInList returns the bitmap predicate of a TupleInForm, or nil
 // when it narrows nothing. Under NOT (exact), every column of the tuples must
 // have a leaf so the OR of the ANDs holds the three-valued logic.
-func extractTupleInList(left []*bind.Expr, tuples [][]*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractTupleInList(left []*bind.Expr, tuples [][]*bind.Expr, t *bind.Table, at Place, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef, mode linkMatchKind) BitmapPredicate {
 	cols, ok := tupleColumns(left, t, at)
 	if !ok || !hasBM || slices.ContainsFunc(tuples, func(xs []*bind.Expr) bool { return !boundExprs(t, at, xs...) }) {
 		return nil
 	}
+	exact := mode == linkMatchExact
 	if !exact {
 		if leaf := keyTupleLeaf(t, cols, &TupleEq{List: evalMatrix(tuples)}); leaf != nil {
 			return leaf
@@ -65,9 +67,9 @@ func extractTupleInList(left []*bind.Expr, tuples [][]*bind.Expr, t *bind.Table,
 
 // extractTupleInQuery returns the bitmap predicate of a TupleInQueryForm, or
 // nil when it narrows nothing.
-func extractTupleInQuery(left []*bind.Expr, x *bind.Expr, query *bind.BoundSubquery, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractTupleInQuery(left []*bind.Expr, x *bind.Expr, query *bind.BoundSubquery, t *bind.Table, at Place, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef, mode linkMatchKind) BitmapPredicate {
 	cols, ok := tupleColumns(left, t, at)
-	if !ok || !hasBM || !query.Fixed() || exact {
+	if !ok || !hasBM || !query.Fixed() || mode == linkMatchExact {
 		return nil
 	}
 	var semi opt.Val[bind.SemiJoinID]
@@ -80,7 +82,7 @@ func extractTupleInQuery(left []*bind.Expr, x *bind.Expr, query *bind.BoundSubqu
 	leaf := &TupleInQueryPred{Query: x.AsEval()}
 	for j, pos := range cols {
 		if bm, ok := bmCols[pos]; ok && !bm.isArray {
-			leaf.Cols = append(leaf.Cols, TupleInCol{Key: bm.key, Pos: pos, TupleAt: j})
+			leaf.Cols = append(leaf.Cols, TupleInCol{IndexID: bm.indexID, Pos: pos, TupleAt: j})
 		}
 	}
 	if len(leaf.Cols) == 0 {
@@ -94,7 +96,7 @@ func extractTupleInQuery(left []*bind.Expr, x *bind.Expr, query *bind.BoundSubqu
 // key or of a UNIQUE constraint, in any order: of the primary key first,
 // and of the constraints in the UTF-8 byte order of their names. It is nil
 // when they are of no key.
-func keyTupleLeaf(t *bind.Table, cols []int, te *TupleEq) BitmapPredicate {
+func keyTupleLeaf(t *bind.Table, cols []catalog.ColPos, te *TupleEq) BitmapPredicate {
 	w := len(cols)
 	keys := pkAndUniqueKeyDefs(t.Def)
 	for _, k := range keys {
@@ -115,7 +117,7 @@ func keyTupleLeaf(t *bind.Table, cols []int, te *TupleEq) BitmapPredicate {
 		key := &TupleEq{Order: order, List: te.List, Query: te.Query, Semi: te.Semi}
 		r := Range{Key: k.key, Columns: make([]Column, w)}
 		r.Columns[0].Tuple = key
-		if k.key.Kind == keys[0].key.Kind {
+		if k.key.Kind() == keys[0].key.Kind() {
 			return &PKPred{KeyRange: r, KeyRangeCols: w}
 		}
 		return &UniquePred{Key: k.key, Pos: k.columns[0].pos, KeyRange: r, KeyRangeCols: w}

@@ -152,7 +152,7 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 		t.Fatal(err)
 	}
 	var rows []access.Row
-	if err := access.Scan(kv, acct, at, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, nil, func(row access.Row, _ int) (bool, error) {
+	if err := access.Scan(kv, acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row access.Row, _ int) (bool, error) {
 		rows = append(rows, row)
 		return true, nil
 	}); err != nil {

@@ -203,6 +203,14 @@ type Type struct {
 	Base   types.Kind
 }
 
+// TenantType returns the TenantTypeID of t when t is a tenant type.
+func (t Type) TenantType() (ids.TenantTypeID, bool) {
+	if !t.Tenant {
+		return ids.NoTenantType, false
+	}
+	return ids.TenantTypeID(t.ID), true
+}
+
 // Types finds the types of the catalog for Resolve.
 type Types interface {
 	// Type returns the type that has the name name in the namespace
@@ -241,7 +249,11 @@ func Resolve(cat Types, rawType, rawID string, of dberr.Msg) (Key, error) {
 		if n != 1 {
 			return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has an id and no type, and the instance has %d tenant types, so the id names no one tenant type; set the type", of, n))
 		}
-		return parseOfKind(ids.TenantTypeID(t.ID), t.Base, rawID, dberr.Sprintf("the id of %s", of))
+		tid, ok := t.TenantType()
+		if !ok {
+			return Key{}, fmt.Errorf("the only type %d returned by catalog is not a tenant type", t.ID)
+		}
+		return parseOfKind(tid, t.Base, rawID, dberr.Sprintf("the id of %s", of))
 	case rawID == "":
 		return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has a type and no id; a tenant has both", of))
 	}
@@ -264,11 +276,12 @@ func Resolve(cat Types, rawType, rawID string, of dberr.Msg) (Key, error) {
 	if err != nil {
 		return Key{}, err
 	}
-	if !t.Tenant {
+	tid, ok := t.TenantType()
+	if !ok {
 		fullID := dberr.Qualified(dberr.IdentOf(schemaName), dberr.IdentOf(typeName))
 		return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s of %s is not a tenant type; name a tenant type, which CREATE TENANT TYPE defines", fullID, of))
 	}
-	return parseOfKind(ids.TenantTypeID(t.ID), t.Base, rawID, dberr.Sprintf("the id of %s", of))
+	return parseOfKind(tid, t.Base, rawID, dberr.Sprintf("the id of %s", of))
 }
 
 // builtIn reports whether name is the name of a built-in type, or

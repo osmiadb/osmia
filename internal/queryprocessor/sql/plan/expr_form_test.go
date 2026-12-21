@@ -19,7 +19,7 @@ func TestExistsFormIsNeverPushedDownDirectly(t *testing.T) {
 	if _, ok := semiBound.Where.Form().(bind.ExistsForm); !ok {
 		t.Fatalf("expected ExistsForm, got %T", semiBound.Where.Form())
 	}
-	if pred := extractBitmapExpr(semiBound.Where, &bt, Place{}, bmCols, true, pkKey, false); pred != nil {
+	if pred := extractBitmapExpr(semiBound.Where, &bt, Place{}, bmCols, true, pkKey, linkMatchOverApprox); pred != nil {
 		t.Fatalf("extractBitmapExpr pushed down ExistsForm directly: %#v", pred)
 	}
 	semiPlan := Build(semiBound).(*Select)

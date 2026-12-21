@@ -50,12 +50,12 @@ func newFuzzCatalog(t testing.TB) fuzzCatalog {
 		workerID   catalog.ObjectID = 30
 		schedID    catalog.ObjectID = 40
 	)
-	tkType := types.NominalOf(types.NominalTarget{ID: uint64(tkID), Schema: "public", Name: "tk_string", IsTenant: true}, types.Of(types.String))
+	tkType := types.NominalOf(types.NominalTarget{ID: tkID, Schema: "public", Name: "tk_string", IsTenant: true}, types.Of(types.String))
 	dec122, err := types.DecimalOf(12, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	amountType := types.NominalOf(types.NominalTarget{ID: uint64(amountID), Schema: "public", Name: "amount"}, dec122)
+	amountType := types.NominalOf(types.NominalTarget{ID: amountID, Schema: "public", Name: "amount"}, dec122)
 	nullInt, err := types.NullableOf(types.Of(types.Int64))
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +245,7 @@ func newFuzzCatalog(t testing.TB) fuzzCatalog {
 		Stream:               evID,
 		StreamSchema:         "public",
 		StreamName:           "ev",
-		StartAt:              catalog.StartEarliest,
+		Start:                catalog.StartEarliest{},
 		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}

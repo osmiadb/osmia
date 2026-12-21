@@ -1,7 +1,6 @@
 package access
 
 import (
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -57,7 +56,7 @@ func TableSize(look catalog.Scan, acct *account.Statement, t *catalog.Table) (Si
 func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, id tenant.Key, fn func(id string, s Size) error) error {
 	scope := keyspace.AllTenants()
 	if s, ok := id.Get(); ok {
-		scope = keyspace.ForTenant(ids.TenantTypeID(id.TypeID()), s).Scope()
+		scope = keyspace.ForTenant(id.TypeID(), s).Scope()
 	}
 	rows, err := tablekey.TableRowSpan(t.ID, scope)
 	if err != nil {
@@ -82,7 +81,7 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 		return fn(s, size)
 	}
 	err = look(rows.Start, rows.End, func(key, value []byte) error {
-		_, kt, _, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(t.TenantTypeID()))
+		_, kt, _, err := tablekey.DecodeTableRowPrefix(key, t.TenantTypeID())
 		if err != nil {
 			return err
 		}

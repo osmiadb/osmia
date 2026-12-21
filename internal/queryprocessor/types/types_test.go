@@ -13,6 +13,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	formatids "github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -758,7 +759,7 @@ func TestNominalType(t *testing.T) {
 		types.Of(types.Interval),
 	}
 	for i, base := range orderedBases {
-		id := uint64(100 + i)
+		id := formatids.ObjectID(100 + i)
 		nt := types.NominalOf(types.NominalTarget{ID: id, Schema: "public", Name: "t"}, base)
 		if nt.Kind() != types.Nominal || !nt.Kind().Ordered() || !nt.Keyable() || !nt.Complete() {
 			t.Errorf("Nominal(%s): kind=%v ordered=%v keyable=%v complete=%v", base, nt.Kind(), nt.Kind().Ordered(), nt.Keyable(), nt.Complete())

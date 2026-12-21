@@ -74,3 +74,32 @@ func TestReadSetFirstTableSavepointRollback(t *testing.T) {
 		t.Fatalf("after rollback, reads = %+v, want single read of table 8", got)
 	}
 }
+
+func TestReadSetFirstTableResetsOnNextStatementStep(t *testing.T) {
+	testport.SetDefect(defectFirstTableOnly, true)
+	t.Cleanup(func() { testport.SetDefect(defectFirstTableOnly, false) })
+	tx := New(newSnapshot(1), &counter{}, request(t))
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
+	row7, err := tablekey.TableRowKey(7, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.RecordReadKey(nil, row7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.BeginStatement(1); err != nil {
+		t.Fatal(err)
+	}
+	row8, err := tablekey.TableRowKey(8, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.RecordReadKey(nil, row8); err != nil {
+		t.Fatal(err)
+	}
+	if got := tx.Reads(); len(got) != 2 || got[0].Object != 7 || got[1].Object != 8 {
+		t.Fatalf("after BeginStatement(1), reads = %+v, want reads of tables 7 and 8", got)
+	}
+}

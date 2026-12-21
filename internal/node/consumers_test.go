@@ -66,7 +66,7 @@ func createConsumer(t *testing.T, n *Node, name string, stream *catalog.Stream, 
 // consumerDef returns a Consumer with the default settings.
 func consumerDef() catalog.Consumer {
 	return catalog.Consumer{
-		StartAt:              catalog.StartLatest,
+		Start:                catalog.StartLatest{},
 		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
@@ -177,7 +177,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		def.ID = createStream(t, n, "jobs", *def)
 		emitEvents(t, n, def.ID, *def, "tenant-a", 2)
 		c := consumerDef()
-		c.StartAt = catalog.StartEarliest
+		c.Start = catalog.StartEarliest{}
 		id := createConsumer(t, n, "w", def, "jobs", c)
 		sh := shardOf(n, "tenant-a")
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
@@ -495,8 +495,7 @@ func pausedScheduleDef() catalog.Schedule {
 		Cron:           "0 9 * * *",
 		TimeZone:       "UTC",
 		MaxSizeBytes:   64 << 20,
-		Paused:         true,
-		PausedAtMicros: 1,
+		PausedAt:       opt.Some[ids.EpochMicros](1),
 		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: 100, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
 	}

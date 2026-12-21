@@ -111,7 +111,7 @@ func (t Table) RowKey(pk []types.Value) ([]byte, error) {
 // at most one entry. The keys of two calls with other values differ, and
 // their order is the order of the reads of the rows.
 func (t Table) ValuesKey(k catalog.Key, vals []types.Value) ([]byte, error) {
-	if k.Kind == catalog.PrimaryKeyKind {
+	if k.Kind() == catalog.PrimaryKeyKind {
 		return t.RowKey(vals)
 	}
 	span, err := t.EntrySpan(k, vals)
@@ -157,7 +157,7 @@ func keyTenant(t *catalog.Table, id tenant.Key) (keyspace.Tenant, error) {
 	if id.TypeID() != t.TenantTypeID() {
 		return keyspace.Tenant{}, fmt.Errorf("encode the key of a row of the table %d: the table has the tenant type %d, and the tenant has the tenant type %d", t.ID, t.TenantTypeID(), id.TypeID())
 	}
-	return keyspace.ForTenant(ids.TenantTypeID(t.TenantTypeID()), s), nil
+	return keyspace.ForTenant(t.TenantTypeID(), s), nil
 }
 
 // rowTenant returns the tenant ID of the row row of t, which has a value for
@@ -418,7 +418,7 @@ func newRowDecoder(t *catalog.Table) *rowDecoder {
 			return d
 		}
 		pos, _ := t.ColumnIndex(id)
-		d.pk, d.kinds, d.values = append(d.pk, pos), append(d.kinds, kind), append(d.values, c.Type.ValueType())
+		d.pk, d.kinds, d.values = append(d.pk, int(pos)), append(d.kinds, kind), append(d.values, c.Type.ValueType())
 		d.inKey[pos] = true
 	}
 	if t.HasTenant() {
@@ -427,7 +427,7 @@ func newRowDecoder(t *catalog.Table) *rowDecoder {
 			d.err = fmt.Errorf("decode the key of a row of the table %d: the tenant column ID %d is no column of the table", t.ID, t.TenantColumn)
 			return d
 		}
-		d.tenant, d.inKey[pos] = pos, true
+		d.tenant, d.inKey[pos] = int(pos), true
 	}
 	return d
 }
@@ -455,7 +455,7 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	if d.err != nil {
 		return nil, d.err
 	}
-	id, kt, values, err := tablekey.DecodeTableRowKey(key, ids.TenantTypeID(t.TenantTypeID()), d.kinds)
+	id, kt, values, err := tablekey.DecodeTableRowKey(key, t.TenantTypeID(), d.kinds)
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: %w", t.ID, err)
 	}

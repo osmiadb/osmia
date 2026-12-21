@@ -141,7 +141,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 	}
 	for _, id := range changed {
 		var old access.Row
-		if err := access.Scan(kv, acct, at, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, nil, func(r access.Row, _ int) (bool, error) {
+		if err := access.Scan(kv, acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == id {
 				old = r
 				return false, nil
@@ -843,7 +843,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 	}
 	for _, id := range changed {
 		var old access.Row
-		if err := access.Scan(kv, acct, it, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, nil, func(r access.Row, _ int) (bool, error) {
+		if err := access.Scan(kv, acct, it, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == id {
 				old = r
 				return false, nil

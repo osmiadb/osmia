@@ -46,14 +46,16 @@ import (
 // keys of the index by sequence number alone.
 
 // EventTenant returns the tenant of an event that the transaction of the
-// Stream s emits: the tenant ID of the transaction, or none when the
-// transaction has no tenant ID.
-func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID ids.TenantTypeID, tenantID string) {
+// Stream s emits, or none when the transaction has no tenant ID.
+func EventTenant(s catalog.StreamRef) opt.Val[keyspace.Tenant] {
 	if defectOn(defectStreamIgnoresTenant) {
-		return false, 0, ""
+		return opt.None[keyspace.Tenant]()
 	}
-	tenantID, hasTenant = s.Tenant.Get()
-	return hasTenant, s.Tenant.TypeID(), tenantID
+	id, ok := s.Tenant.Get()
+	if !ok {
+		return opt.None[keyspace.Tenant]()
+	}
+	return opt.Some(keyspace.ForTenant(s.Tenant.TypeID(), id))
 }
 
 // WroteStream adds to the transaction the condition that the Stream or the
@@ -176,7 +178,10 @@ func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, 
 		if err := checkEventTenant(s, e.Values); err != nil {
 			return err
 		}
-		out.HasTenant, out.TenantTypeID, out.Tenant = EventTenant(s)
+		if kt, ok := EventTenant(s).Get(); ok {
+			tid, _ := kt.ID()
+			out.HasTenant, out.TenantTypeID, out.Tenant = true, kt.TypeID(), tid
+		}
 		return nil
 	})
 }
@@ -428,11 +433,10 @@ type StreamRange struct {
 	// SeqLower and SeqUpper bound the sequence numbers of a read by
 	// sequence number, and TimeLower and TimeUpper the emitted_at or the
 	// visible_at, in microseconds, of a read by time. The lower bound is in
-	// the range, and the upper one is not. A bound whose Has field is false
-	// does not bound the range.
-	HasLower, HasUpper   bool
-	SeqLower, SeqUpper   uint64
-	TimeLower, TimeUpper int64
+	// the range, and the upper one is not. A missing bound does not bound
+	// the range.
+	SeqLower, SeqUpper   opt.Val[ids.StreamSeq]
+	TimeLower, TimeUpper opt.Val[ids.EpochMicros]
 	// Name is the name of the event of a read by name, and EventID the ID
 	// of the event of a read by event ID.
 	Name    string
@@ -441,19 +445,17 @@ type StreamRange struct {
 	Fenced FencedSet
 }
 
-// bounded returns the range of the index whole of the range r, whose keys
-// key gives for a sequence number or a time: from the key of the lower
-// bound up to the key of the upper bound. ok is false when the bounds leave
-// nothing.
-func (r StreamRange) bounded(whole keyspace.Span, key func(seq uint64, at int64) ([]byte, error)) (lower, upper []byte, ok bool, err error) {
+// boundedSeq returns the range of the seq index whole of r: from SeqLower up
+// to SeqUpper. ok is false when the bounds leave nothing.
+func boundedSpan[T any](whole keyspace.Span, lowerOpt, upperOpt opt.Val[T], key func(v T) ([]byte, error)) (lower, upper []byte, ok bool, err error) {
 	lower, upper = whole.Start, whole.End
-	if r.HasLower {
-		if lower, err = key(r.SeqLower, r.TimeLower); err != nil {
+	if lo, has := lowerOpt.Get(); has {
+		if lower, err = key(lo); err != nil {
 			return nil, nil, false, err
 		}
 	}
-	if r.HasUpper {
-		if upper, err = key(r.SeqUpper, r.TimeUpper); err != nil {
+	if hi, has := upperOpt.Get(); has {
+		if upper, err = key(hi); err != nil {
 			return nil, nil, false, err
 		}
 	}
@@ -480,16 +482,16 @@ func (r StreamRange) span(id ids.ObjectID) (lower, upper []byte, ok bool, err er
 			// no event.
 			return nil, nil, false, nil
 		}
-		return r.bounded(whole, func(_ uint64, at int64) ([]byte, error) {
-			return streamkey.StreamByEmittedAtKey(id, r.Tenant, ids.EpochMicros(at), 0)
+		return boundedSpan(whole, r.TimeLower, r.TimeUpper, func(at ids.EpochMicros) ([]byte, error) {
+			return streamkey.StreamByEmittedAtKey(id, r.Tenant, at, 0)
 		})
 	}
 	whole, err := streamkey.StreamBySeqSpan(id, r.Tenant)
 	if err != nil {
 		return nil, nil, false, nil
 	}
-	return r.bounded(whole, func(seq uint64, _ int64) ([]byte, error) {
-		return streamkey.StreamBySeqKey(id, r.Tenant, ids.StreamSeq(seq))
+	return boundedSpan(whole, r.SeqLower, r.SeqUpper, func(seq ids.StreamSeq) ([]byte, error) {
+		return streamkey.StreamBySeqKey(id, r.Tenant, seq)
 	})
 }
 
@@ -782,12 +784,12 @@ type TenantStreamStats struct {
 	// scheduled events alone.
 	EventCount, SizeBytes uint64
 	ScheduledCount        uint64
-	// OldestVisibleAt is the visible_at of the oldest visible event, in
-	// microseconds, when the tenant has a visible event.
-	OldestVisibleAt ids.EpochMicros
-	// NextScheduledAt is the visible_at of the next scheduled event, in
-	// microseconds, when ScheduledCount is more than 0.
-	NextScheduledAt ids.EpochMicros
+	// OldestVisibleAt is the visible_at of the oldest visible event, when
+	// the tenant has a visible event.
+	OldestVisibleAt opt.Val[ids.EpochMicros]
+	// NextScheduledAt is the visible_at of the next scheduled event, when
+	// the tenant has a scheduled event.
+	NextScheduledAt opt.Val[ids.EpochMicros]
 }
 
 // ReadTenantStreamStats calls fn with what look reads of each tenant of the
@@ -861,8 +863,15 @@ func readTenantStreamStats(look Look, acct *account.Statement, id catalog.Object
 		tenant = opt.Some(kt)
 	}
 	count, size := stats.Events()
+	var oldestVisible, nextScheduled opt.Val[ids.EpochMicros]
+	if stats.VisibleCount > 0 {
+		oldestVisible = opt.Some(stats.OldestVisibleAt)
+	}
+	if stats.ScheduledCount > 0 {
+		nextScheduled = opt.Some(stats.NextScheduledAt)
+	}
 	return TenantStreamStats{
 		Tenant: tenant, EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
-		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt,
+		OldestVisibleAt: oldestVisible, NextScheduledAt: nextScheduled,
 	}, true, nil
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -125,8 +126,8 @@ const (
 )
 
 // UnsettledRange is what a read of the unsettled events of a tenant reads.
-// The lower bounds are in the range, and the upper ones are not. A bound
-// whose Has field is false bounds nothing.
+// The lower bounds are in the range, and the upper ones are not. A missing
+// bound bounds nothing.
 type UnsettledRange struct {
 	Index UnsettledIndex
 	// OrderingKeys are the ordering keys of a read by ordering key, in
@@ -143,10 +144,8 @@ type UnsettledRange struct {
 	// SeqLower and SeqUpper bound _seq, and DueLower and DueUpper bound
 	// _due_at, in microseconds. A bound of _due_at takes no event that
 	// waits for a delivery, whose _due_at is NULL.
-	HasSeqLower, HasSeqUpper bool
-	SeqLower, SeqUpper       uint64
-	HasDueLower, HasDueUpper bool
-	DueLower, DueUpper       int64
+	SeqLower, SeqUpper opt.Val[ids.StreamSeq]
+	DueLower, DueUpper opt.Val[ids.EpochMicros]
 	// Fenced holds the tenants that a read of every tenant leaves out.
 	Fenced FencedSet
 }
@@ -156,20 +155,31 @@ type UnsettledRange struct {
 // otherwise.
 func (rng UnsettledRange) takes(inProcess bool, state consumerkey.ConsumerDeliveryState) bool {
 	if !inProcess {
-		return (rng.AllStates || rng.Pending) && !rng.HasDueLower && !rng.HasDueUpper
+		return (rng.AllStates || rng.Pending) && !rng.DueLower.IsSome() && !rng.DueUpper.IsSome()
 	}
 	return rng.AllStates || slices.Contains(rng.States, state)
 }
 
 // dueIn reports whether the time due is in the bounds of _due_at of rng.
-func (rng UnsettledRange) dueIn(due int64) bool {
-	return (!rng.HasDueLower || due >= rng.DueLower) && (!rng.HasDueUpper || due < rng.DueUpper)
+func (rng UnsettledRange) dueIn(due ids.EpochMicros) bool {
+	lo, hasLo := rng.DueLower.Get()
+	hi, hasHi := rng.DueUpper.Get()
+	return (!hasLo || due >= lo) && (!hasHi || due < hi)
 }
 
 // seqIn reports whether the sequence number seq is in the bounds of _seq of
 // rng.
-func (rng UnsettledRange) seqIn(seq uint64) bool {
-	return (!rng.HasSeqLower || seq >= rng.SeqLower) && (!rng.HasSeqUpper || seq < rng.SeqUpper)
+func (rng UnsettledRange) seqIn(seq ids.StreamSeq) bool {
+	lo, hasLo := rng.SeqLower.Get()
+	hi, hasHi := rng.SeqUpper.Get()
+	return (!hasLo || seq >= lo) && (!hasHi || seq < hi)
+}
+
+// UnsettledBoundary is the page-token boundary of a read of unsettled events:
+// the sequence number Seq, and for a read by state the _due_at Due.
+type UnsettledBoundary struct {
+	Seq ids.StreamSeq
+	Due ids.EpochMicros
 }
 
 // UnsettledPageOptions configures ScanUnsettled.
@@ -177,14 +187,11 @@ type UnsettledPageOptions struct {
 	// Reverse reads the events from the last key of the order of the
 	// read to the first.
 	Reverse bool
-	// HasBoundary is true when a page token gives the boundary of the page:
-	// the sequence number BoundarySeq, and for a read by state the
-	// _due_at BoundaryDue, in microseconds. The page starts after the
-	// boundary in the order of the read, or at it when Inclusive is true.
-	HasBoundary bool
-	BoundarySeq uint64
-	BoundaryDue int64
-	Inclusive   bool
+	// Boundary is the page-token boundary when present. The page starts
+	// after the boundary in the order of the read, or at it when Inclusive
+	// is true.
+	Boundary  opt.Val[UnsettledBoundary]
+	Inclusive bool
 	// Paged is true for the read of a page, which stops at ScanLimit, or at
 	// PageScanMaxBytes when ScanLimit is not positive. A read that is not
 	// paged reads every event of its range.
@@ -384,11 +391,12 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 	// seqKeys returns the keys of the bounds of _seq of a read, and of the
 	// boundary of its page in the order of seq, in an index whose keys of
 	// one group end with the sequence number: from lower up to upper.
-	seqKeys := func(whole keyspace.Span, key func(seq uint64) ([]byte, error)) (lower, upper []byte, err error) {
+	seqKeys := func(whole keyspace.Span, key func(seq ids.StreamSeq) ([]byte, error)) (lower, upper []byte, err error) {
 		lower, upper = whole.Start, whole.End
-		lo, hasLo, hi, hasHi := rng.SeqLower, rng.HasSeqLower, rng.SeqUpper, rng.HasSeqUpper
-		if opts.HasBoundary {
-			b := opts.BoundarySeq
+		lo, hasLo := rng.SeqLower.Get()
+		hi, hasHi := rng.SeqUpper.Get()
+		if bnd, hasBnd := opts.Boundary.Get(); hasBnd {
+			b := bnd.Seq
 			after := b + 1
 			switch {
 			case !opts.Reverse && opts.Inclusive:
@@ -419,8 +427,8 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 	case UnsettledBySeq:
 		var g []*unsettledCursor
 		for _, b := range r.o.bands() {
-			lower, upper, err := seqKeys(r.keys.BySeqSpan(b), func(seq uint64) ([]byte, error) {
-				return consumerkey.ConsumerUnsettledKey(id, kt, b, ids.StreamSeq(seq))
+			lower, upper, err := seqKeys(r.keys.BySeqSpan(b), func(seq ids.StreamSeq) ([]byte, error) {
+				return consumerkey.ConsumerUnsettledKey(id, kt, b, seq)
 			})
 			if err != nil {
 				return nil, err
@@ -440,8 +448,8 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 				if err != nil {
 					return nil, err
 				}
-				lower, upper, err := seqKeys(whole, func(seq uint64) ([]byte, error) {
-					return consumerkey.ConsumerUnsettledByOrdKey(id, kt, b, ok, ids.StreamSeq(seq))
+				lower, upper, err := seqKeys(whole, func(seq ids.StreamSeq) ([]byte, error) {
+					return consumerkey.ConsumerUnsettledByOrdKey(id, kt, b, ok, seq)
 				})
 				if err != nil {
 					return nil, err
@@ -468,7 +476,7 @@ func (r *unsettledReader) groups(opts UnsettledPageOptions) ([][]*unsettledCurso
 
 // minBound returns the lower of the exclusive upper bounds a, when has is
 // true, and b.
-func minBound(a uint64, has bool, b uint64) uint64 {
+func minBound(a ids.StreamSeq, has bool, b ids.StreamSeq) ids.StreamSeq {
 	if has && a < b {
 		return a
 	}
@@ -488,18 +496,18 @@ func (r *unsettledReader) stateKeys(b consumerkey.ConsumerBand, state consumerke
 	lower, upper = whole.Start, whole.End
 	// The key of a time with the sequence number 0 is before every key of
 	// that time.
-	if rng.HasDueLower {
-		if lower, err = consumerkey.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(rng.DueLower), 0); err != nil {
+	if lo, has := rng.DueLower.Get(); has {
+		if lower, err = consumerkey.ConsumerStateDueKey(id, kt, b, state, lo, 0); err != nil {
 			return nil, nil, err
 		}
 	}
-	if rng.HasDueUpper {
-		if upper, err = consumerkey.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(rng.DueUpper), 0); err != nil {
+	if hi, has := rng.DueUpper.Get(); has {
+		if upper, err = consumerkey.ConsumerStateDueKey(id, kt, b, state, hi, 0); err != nil {
 			return nil, nil, err
 		}
 	}
-	if opts.HasBoundary {
-		at, err := consumerkey.ConsumerStateDueKey(id, kt, b, state, ids.EpochMicros(opts.BoundaryDue), ids.StreamSeq(opts.BoundarySeq))
+	if bnd, has := opts.Boundary.Get(); has {
+		at, err := consumerkey.ConsumerStateDueKey(id, kt, b, state, bnd.Due, bnd.Seq)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -526,8 +534,8 @@ func (r *unsettledReader) stateKeys(b consumerkey.ConsumerBand, state consumerke
 // the bytes of the keys and the values that the read of the entry read.
 type unsettledEntry struct {
 	band consumerkey.ConsumerBand
-	seq  uint64
-	due  int64
+	seq  ids.StreamSeq
+	due  ids.EpochMicros
 	key  []byte
 	u    consumerkey.ConsumerUnsettled
 	size int
@@ -544,7 +552,7 @@ func decodeBySeq(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntry,
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	return unsettledEntry{band: b, seq: uint64(seq), u: u}, nil
+	return unsettledEntry{band: b, seq: seq, u: u}, nil
 }
 
 // decodeByState reads the key of an event in process by state in the band
@@ -558,7 +566,7 @@ func decodeByState(b consumerkey.ConsumerBand, key, value []byte) (unsettledEntr
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	return unsettledEntry{band: b, seq: uint64(seq), due: int64(due), u: u}, nil
+	return unsettledEntry{band: b, seq: seq, due: due, u: u}, nil
 }
 
 // decodeByOrd reads the key of an event that is not settled by ordering
@@ -588,7 +596,7 @@ func (r *unsettledReader) decodeByOrd(b consumerkey.ConsumerBand, key, value []b
 	if !bytes.Equal(u.EventID[:], value) {
 		return unsettledEntry{}, fmt.Errorf("the index of the unsettled events of the consumer %d by ordering key names the event %d with another event ID", r.o.ID, seq)
 	}
-	return unsettledEntry{band: b, seq: uint64(seq), u: u, size: read}, nil
+	return unsettledEntry{band: b, seq: seq, u: u, size: read}, nil
 }
 
 // lookup returns the value of the key key, or nil when there is no such key,
@@ -637,7 +645,7 @@ func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, 
 		if err != nil {
 			return unsettledEvent{}, false, 0, err
 		}
-		ok := r.rng.takes(true, f.State) && r.rng.dueIn(int64(f.DueAt))
+		ok := r.rng.takes(true, f.State) && r.rng.dueIn(f.DueAt)
 		return unsettledEvent{event: f.Event, inProcess: true, flight: f}, ok, read, nil
 	}
 	if !r.rng.takes(false, 0) {
@@ -673,12 +681,12 @@ func (r *unsettledReader) orderValues(e *unsettledEntry) ([]types.Value, error) 
 	}
 	base := len(catalog.UnsettledSystemColumns()) + shift
 	values := make([]types.Value, base+len(r.o.Events.Columns))
-	values[catalog.SeqColumn] = types.Uint64Value(e.seq)
+	values[catalog.SeqColumn] = types.Uint64Value(uint64(e.seq))
 	if r.tenantPos >= 0 {
 		values[base+r.tenantPos] = r.tenantValue
 	}
 	if r.rng.Index == UnsettledByState {
-		due, ok := timeval.TimestampFromMicros(e.due)
+		due, ok := timeval.TimestampFromMicros(int64(e.due))
 		if !ok {
 			return nil, fmt.Errorf("the event %d is due at %d microseconds, outside the range of TIMESTAMP", e.seq, e.due)
 		}
@@ -706,7 +714,7 @@ func (o UnsettledOwner) tenantColumn(kt keyspace.Tenant) (int, types.Value, erro
 	if err != nil || !ok {
 		return 0, types.Value{}, fmt.Errorf("the tenant of a key of the unsettled events of the consumer %d is no value of the tenant column %q of the type %s", o.ID, c.Name, c.Type)
 	}
-	return pos, v, nil
+	return int(pos), v, nil
 }
 
 // values reads the bytes of the event ev of the entry e, and returns its

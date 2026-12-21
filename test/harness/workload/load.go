@@ -570,7 +570,7 @@ var LoadQueues = []StreamSpec{
 		MaxSize: 1536 << 10, MaxSizePerTenant: 1 << 20,
 		QDef: func() catalog.Queue {
 			q := queueDef(2, 0, 1536<<10)
-			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, q.AckWait = true, 1<<20, Micros(30*time.Second)
+			q.MaxSizePerTenant, q.AckWait = opt.Some[uint64](1<<20), Micros(30*time.Second)
 			return q
 		}(),
 	},
@@ -599,7 +599,7 @@ var ConsumerSpecs = []ConsumerSpec{
 		Name: CwWorkName, Stream: CwWorkStream, Start: " START AT EARLIEST",
 		Settings: "max_inflight_per_tenant = 2, ack_wait = '1 second', max_deliver = 3, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_age = '1 second', dead_letter_max_size = '1 MiB'",
 		Def: catalog.Consumer{
-			StartAt: catalog.StartEarliest,
+			Start: catalog.StartEarliest{},
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				AckWait: Micros(time.Second), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
 				RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),
@@ -612,7 +612,7 @@ var ConsumerSpecs = []ConsumerSpec{
 		Name: CwFanName, Stream: CwFanStream,
 		Settings: "max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '2 MiB', dead_letter_max_size_per_tenant = '1 MiB'",
 		Def: catalog.Consumer{
-			StartAt: catalog.StartLatest,
+			Start: catalog.StartLatest{},
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				AckWait: Micros(time.Second), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
 				RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),
@@ -624,7 +624,7 @@ var ConsumerSpecs = []ConsumerSpec{
 	{
 		Name: CwIdleName, Stream: CwFanStream,
 		Def: catalog.Consumer{
-			StartAt: catalog.StartLatest,
+			Start: catalog.StartLatest{},
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				AckWait: Micros(30 * time.Second), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 				RetryDelayMin: Micros(time.Second), RetryDelayMax: Micros(5 * time.Minute),
@@ -828,7 +828,7 @@ const queueSettings = "ack_wait = '1 second', max_deliver = 3, max_defer = 2, re
 // 0 is one that the Queue does not have.
 func queueDef(perTenant, global, size uint64) catalog.Queue {
 	return catalog.Queue{
-		HasMaxSize: size > 0, MaxSizeBytes: size,
+		MaxSize: countOf(size),
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight: countOf(global), AckWait: Micros(time.Second), MaxDeliver: 3, MaxDefer: 2,
 			RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),

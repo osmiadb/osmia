@@ -799,7 +799,7 @@ func (c *TxChecker) checkReadEvent(i, j int, row []history.Value, rc readColumns
 // each column of t.
 func (c *TxChecker) readValuesDiff(t *catalog.Table, rc readColumns, rows [][]history.Value, read []checkcore.StreamEventView, all bool) string {
 	var cols []catalog.Column
-	last := -1
+	last := catalog.ColPos(-1)
 	for _, name := range rc.names {
 		pos, ok := t.ColumnIndexByName(name)
 		switch {

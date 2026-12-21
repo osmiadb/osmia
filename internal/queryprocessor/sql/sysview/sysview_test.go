@@ -717,9 +717,9 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 	s.object(t, billingID, "amount", amount)
 	s.tenantType(t)
 
-	planType := types.NominalOf(types.NominalTarget{ID: uint64(planID.ID), Schema: "public", Name: "plan_id"}, planID.Base)
-	taskType := types.NominalOf(types.NominalTarget{ID: uint64(taskID.ID), Schema: "public", Name: "task_id"}, taskID.Base)
-	amountType := types.NominalOf(types.NominalTarget{ID: uint64(amount.ID), Schema: "billing", Name: "amount"}, amount.Base)
+	planType := types.NominalOf(types.NominalTarget{ID: planID.ID, Schema: "public", Name: "plan_id"}, planID.Base)
+	taskType := types.NominalOf(types.NominalTarget{ID: taskID.ID, Schema: "public", Name: "task_id"}, taskID.Base)
+	amountType := types.NominalOf(types.NominalTarget{ID: amount.ID, Schema: "billing", Name: "amount"}, amount.Base)
 
 	plans := catalog.NewTable(20)
 	plans.Shared = true

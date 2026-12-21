@@ -62,7 +62,7 @@ func TestObjectAndRowDataTableReadTheIDAtTheStartOfAKey(t *testing.T) {
 			t.Errorf("Object of %s = %s, %d, want %s, %d", tc.name, kind.Name(), object, tc.kind.Name(), tc.object)
 		}
 		table, ok := keyroute.RowDataTable(tc.key)
-		if ok != tc.rowData || (ok && table != ids.ObjectID(tc.object)) {
+		if ok != tc.rowData || (ok && table != tc.object) {
 			t.Errorf("RowDataTable of %s = %d, %v, want %d, %v", tc.name, table, ok, tc.object, tc.rowData)
 		}
 	}

@@ -215,7 +215,7 @@ func (b binder) eventPeer(a *alteration, id catalog.ObjectID, name string) (*cat
 
 // columnOf returns the position of the column name in def, the columns of
 // the object full, whose name has its namespace, or OBJECT_NOT_FOUND.
-func columnOf(def *catalog.ColumnSchema, name *syntax.Ident, full string) (int, error) {
+func columnOf(def *catalog.ColumnSchema, name *syntax.Ident, full string) (catalog.ColPos, error) {
 	pos, found := def.ColumnIndexByName(name.Name)
 	if !found {
 		return 0, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(name)))
@@ -270,7 +270,7 @@ func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	}
 	use := nameUse{table: a.def.objectID(), column: col.ID}
 	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
-		if k.col == pos || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
+		if k.col == int(pos) || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
 			return nil
 		}
 		if k.check >= 0 {
@@ -284,7 +284,7 @@ func (b binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	if isTable {
 		t.Indexes = slices.DeleteFunc(t.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
 	}
-	def.Columns = slices.Delete(def.Columns, pos, pos+1)
+	def.Columns = slices.Delete(def.Columns, int(pos), int(pos)+1)
 	return nil
 }
 

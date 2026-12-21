@@ -60,7 +60,7 @@ func TestAnEventThatExpiresAfterAnExpiryThatAnotherRequestRanLeaves(t *testing.T
 	synctest.Test(t, func(t *testing.T) {
 		clk, hooked := hookedClock()
 		n, ex := steppedNode(t, hooked)
-		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, MaxAge: opt.Some[ids.DurationMicros](1_000_000)}
 		def.ID = createStream(t, n, "jobs", def)
 		sh := n.global
 		emitOne(t, sh, def.ID, def, 0)

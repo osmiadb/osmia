@@ -224,7 +224,7 @@ func FirstSealable(s State, threshold int64) (def *catalog.Table, found bool, er
 // increasing order of the tenant part of their keys, or none when the
 // table has fewer unsealed live rows than threshold.
 func Sealable(s State, def *catalog.Table, threshold int64) ([]SealTenant, error) {
-	id, typeID := def.ID, ids.TenantTypeID(def.TenantTypeID())
+	id, typeID := def.ID, def.TenantTypeID()
 	type unsealed struct {
 		tenant   keyspace.Tenant
 		from, to ids.RowID

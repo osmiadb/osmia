@@ -298,9 +298,15 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 		// paused time of a pause, and the anchor of a RESUME SCHEDULE.
 		stamped = t.pause
 	)
+	pausedAt := func(at ids.EpochMicros) opt.Val[ids.EpochMicros] {
+		if t.pause {
+			return opt.Some(at)
+		}
+		return opt.None[ids.EpochMicros]()
+	}
 	switch d := d.(type) {
 	case *catalog.Consumer:
-		paused = d.Paused
+		paused = d.PausedAt.IsSome()
 		st, found, err := tx.Catalog().Descriptor(d.Stream)
 		if err != nil {
 			return ControlResult{}, nil, 0, abort(tx, err)
@@ -312,29 +318,24 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 		tenanted = stream.Schema.HasTenant()
 		next = func(at ids.EpochMicros) catalog.Descriptor {
 			c := d.Clone()
-			c.Paused, c.PausedAtMicros = t.pause, at
+			c.PausedAt = pausedAt(at)
 			return c
 		}
 	case *catalog.Queue:
-		paused, tenanted = d.Paused, d.Schema.HasTenant()
+		paused, tenanted = d.PausedAt.IsSome(), d.Schema.HasTenant()
 		next = func(at ids.EpochMicros) catalog.Descriptor {
 			q := d.Clone()
-			q.Paused, q.PausedAtMicros = t.pause, at
+			q.PausedAt = pausedAt(at)
 			return q
 		}
 	case *catalog.Schedule:
-		paused, stamped = d.Paused, true
+		paused, stamped = d.PausedAt.IsSome(), true
 		keepAnchor := defectOn(defectResumeKeepsAnchor)
 		next = func(at ids.EpochMicros) catalog.Descriptor {
 			s := d.Clone()
-			switch {
-			case t.pause:
-				s.Paused, s.PausedAtMicros = true, at
-			default:
-				s.Paused, s.PausedAtMicros = false, 0
-				if !keepAnchor {
-					s.Anchor = catalog.StampAt(at)
-				}
+			s.PausedAt = pausedAt(at)
+			if !t.pause && !keepAnchor {
+				s.Anchor = catalog.StampAt(at)
 			}
 			return s
 		}

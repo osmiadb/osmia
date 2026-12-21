@@ -311,7 +311,7 @@ func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 	}
 	targets := make([]statemachine.SealTarget, len(tenants))
 	for i, tn := range tenants {
-		targets[i] = statemachine.SealTarget{Tenant: tn.Tenant, RowID: ids.RowID(tn.UpTo)}
+		targets[i] = statemachine.SealTarget{Tenant: tn.Tenant, RowID: tn.UpTo}
 	}
 	p := colproj.New(def)
 	b, err := v.BuildSeal(id, typeID, targets, p.Columns(), sealFill(p))

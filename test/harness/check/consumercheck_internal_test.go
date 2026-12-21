@@ -31,7 +31,7 @@ const dlqTestConsumer = 77
 func dlqTestConsumerDef(id catalog.ObjectID) *catalog.Consumer {
 	return &catalog.Consumer{
 		ID:                   id,
-		StartAt:              catalog.StartEarliest,
+		Start:                catalog.StartEarliest{},
 		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: ids.DurationMicros(1e6), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
 	}

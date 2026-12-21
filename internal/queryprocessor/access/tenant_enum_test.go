@@ -230,7 +230,7 @@ func scanKeptNames(t *testing.T, tx *tenantEnumTxn, tbl Table, keep func(tenant.
 	t.Helper()
 	var got []string
 	rng := Range{
-		Key:     catalog.Key{Kind: catalog.PrimaryKeyKind},
+		Key:     catalog.PKKey(),
 		Tenants: Tenants{Keep: keep},
 	}
 	err := Scan(tx, statementAccount(t), tbl, rng, nil, nil, func(row Row, _ int) (bool, error) {

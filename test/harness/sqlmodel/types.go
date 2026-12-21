@@ -716,7 +716,7 @@ func TypeOfWith(st *syntax.Type, resolve TypeResolver) (types.Type, error) {
 		if !ok || nt == nil {
 			return types.Type{}, fmt.Errorf("no nominal type has the name %s", name)
 		}
-		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name, IsTenant: nt.IsTenant}, nt.Base), nil
+		return types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: catalog.PublicName, Name: name, IsTenant: nt.IsTenant}, nt.Base), nil
 	}
 	typ, ok := sqlTypeOf(st.Kind)
 	if !ok {

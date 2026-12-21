@@ -145,7 +145,7 @@ func (p *Processor) tenantTypeName(id ids.TenantTypeID) (dberr.Ident, error) {
 	if err != nil {
 		return dberr.Ident{}, err
 	}
-	name, ok := names[ids.ObjectID(id)]
+	name, ok := names[id]
 	if !ok {
 		return dberr.Ident{}, errors.New("the tenant type of the request has no name in the catalog")
 	}

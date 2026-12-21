@@ -81,7 +81,7 @@ func NewTenantEnumerator(tx Reader, acct *account.Statement, t Table, src catalo
 		src:      src,
 		all:      all,
 		counters: counters,
-		typeID:   ids.TenantTypeID(t.Def.TenantTypeID()),
+		typeID:   t.Def.TenantTypeID(),
 		base:     base,
 	}, nil
 }

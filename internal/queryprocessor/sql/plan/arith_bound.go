@@ -5,6 +5,7 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -78,9 +79,9 @@ func arithPlainOperands(sum, other *bind.Expr, slot int) bool {
 // arithBound returns the position of the column and the ArithBound of the
 // comparison x when x is a comparison of arithmetic that bounds a column of
 // t, in a scan at at.
-func arithBound(x *bind.Expr, t *bind.Table, at Place) (int, *ArithBound, bool) {
+func arithBound(x *bind.Expr, t *bind.Table, at Place) (catalog.ColPos, *ArithBound, bool) {
 	type res struct {
-		pos int
+		pos catalog.ColPos
 		ab  *ArithBound
 		ok  bool
 	}
@@ -99,7 +100,8 @@ func arithBound(x *bind.Expr, t *bind.Table, at Place) (int, *ArithBound, bool) 
 				if !ok || !boundExprs(t, at, s.other) {
 					continue
 				}
-				pos, rising := 0, true
+				var pos catalog.ColPos
+				rising := true
 				switch {
 				case colOf(add.X, t, at, &pos) && boundExprs(t, at, add.Y):
 				case add.Op == syntax.OpAdd && colOf(add.Y, t, at, &pos) && boundExprs(t, at, add.X):
@@ -112,7 +114,7 @@ func arithBound(x *bind.Expr, t *bind.Table, at Place) (int, *ArithBound, bool) 
 				if _, ok := domainOf(typ); !ok {
 					continue
 				}
-				slot := at.Offset + pos
+				slot := at.Offset + int(pos)
 				return res{pos: pos, ab: &ArithBound{
 					Sum:           s.sum.AsEval(),
 					Other:         s.other.AsEval(),
@@ -148,7 +150,7 @@ func arithBound(x *bind.Expr, t *bind.Table, at Place) (int, *ArithBound, bool) 
 
 // colOf reports whether x is a column of t alone, and puts its position in
 // pos.
-func colOf(x *bind.Expr, t *bind.Table, at Place, pos *int) bool {
+func colOf(x *bind.Expr, t *bind.Table, at Place, pos *catalog.ColPos) bool {
 	p, ok := colPos(x, t, at)
 	if ok {
 		*pos = p

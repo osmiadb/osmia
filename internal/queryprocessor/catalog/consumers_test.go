@@ -18,7 +18,7 @@ import (
 // with the default settings.
 func newConsumer(id ObjectID) *Consumer {
 	return &Consumer{
-		ID: id, Stream: 5, StreamSchema: "public", StreamName: "jobs", StartAt: StartLatest,
+		ID: id, Stream: 5, StreamSchema: "public", StreamName: "jobs", Start: StartLatest{},
 		DeliveryPolicy: DeliveryPolicy{
 			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: ConsumerMaxDeferDefault,
 			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
@@ -33,14 +33,14 @@ func newConsumer(id ObjectID) *Consumer {
 // one of a Stream without TENANT KEY at the highest max_inflight.
 func someConsumers() []*Consumer {
 	lowest := newConsumer(8)
-	lowest.StartAt = StartEarliest
+	lowest.Start = StartEarliest{}
 	lowest.MaxInflightPerTenant, lowest.AckWait, lowest.MaxDeliver = opt.Some[uint64](ConsumerMaxInflightMin), ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin
 	lowest.MaxDefer = ConsumerMaxDeferMin
 	lowest.RetryDelayMin, lowest.RetryDelayMax = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
 	lowest.DeadLetterMaxAge, lowest.DeadLetterMaxSize = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros), opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	lowest.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	highest := newConsumer(math.MaxUint64)
-	highest.StartAt, highest.StartAtMicros = StartTime, -1
+	highest.Start = StartTime{At: -1}
 	highest.MaxInflightPerTenant, highest.AckWait, highest.MaxDeliver = opt.Some[uint64](ConsumerMaxInflightPerTenantMax), ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
 	highest.MaxDefer = ConsumerMaxDeferMax
 	highest.RetryDelayMin, highest.RetryDelayMax = ConsumerRetryDelayMaxMicros, ConsumerRetryDelayMaxMicros
@@ -50,7 +50,7 @@ func someConsumers() []*Consumer {
 	globalLowest := newConsumer(10)
 	globalLowest.MaxInflightPerTenant, globalLowest.MaxInflight = opt.None[uint64](), opt.Some[uint64](ConsumerMaxInflightMin)
 	paused := newConsumer(11)
-	paused.Paused, paused.PausedAtMicros = true, 1_796_115_600_000_000
+	paused.PausedAt = opt.Some[ids.EpochMicros](1_796_115_600_000_000)
 	return []*Consumer{newConsumer(7), lowest, highest, global, globalLowest, paused}
 }
 
@@ -92,9 +92,7 @@ var invalidConsumers = []struct {
 	{"no stream", func(c *Consumer) { c.Stream = 0 }},
 	{"no name of the stream", func(c *Consumer) { c.StreamName = "" }},
 	{"no namespace of the stream", func(c *Consumer) { c.StreamSchema = "" }},
-	{"no start", func(c *Consumer) { c.StartAt = 0 }},
-	{"an unknown start", func(c *Consumer) { c.StartAt = 9 }},
-	{"a time with no time to start", func(c *Consumer) { c.StartAtMicros = 1 }},
+	{"no start", func(c *Consumer) { c.Start = nil }},
 	{"neither max_inflight_per_tenant nor max_inflight", func(c *Consumer) { c.MaxInflightPerTenant = opt.None[uint64]() }},
 	{"both max_inflight_per_tenant and max_inflight", func(c *Consumer) { c.MaxInflight = opt.Some[uint64](1) }},
 	{"a max_inflight_per_tenant over 1000", func(c *Consumer) { c.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax + 1) }},
@@ -112,7 +110,6 @@ var invalidConsumers = []struct {
 	{"a retry_delay_min over retry_delay_max", func(c *Consumer) { c.RetryDelayMin = c.RetryDelayMax + 1 }},
 	{"a dead_letter_max_age under one second", func(c *Consumer) { c.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros - 1) }},
 	{"a dead_letter_max_size under 1 MiB", func(c *Consumer) { c.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
-	{"a paused time with no pause", func(c *Consumer) { c.PausedAtMicros = 1 }},
 	{"a dead_letter_max_size_per_tenant under 1 MiB", func(c *Consumer) {
 		c.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1)
 	}},
@@ -134,12 +131,24 @@ func TestTheCatalogRefusesAConsumerThatABuildCannotUse(t *testing.T) {
 			continue
 		}
 		msg := consumerMessage(def)
-		if def.StartAt != 0 && (def.StartAt < StartEarliest || def.StartAt > StartTime) {
-			msg.StartAtKind = internalv1.ConsumerStartAt(def.StartAt)
-		}
 		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Consumer{Consumer: msg}})
 		if got, err := DecodeDescriptor(5, value); err == nil {
 			t.Errorf("%s: DecodeDescriptor = %+v, want an error", c.name, got)
+		}
+	}
+	for _, w := range []struct {
+		name   string
+		change func(*internalv1.ConsumerDescriptor)
+	}{
+		{"an unknown start", func(m *internalv1.ConsumerDescriptor) { m.StartAtKind = 9 }},
+		{"a time with no time to start", func(m *internalv1.ConsumerDescriptor) { m.StartAtMicros = 1 }},
+		{"a paused time with no pause", func(m *internalv1.ConsumerDescriptor) { m.PausedAtMicros = 1 }},
+	} {
+		msg := consumerMessage(newConsumer(5))
+		w.change(msg)
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Consumer{Consumer: msg}})
+		if got, err := DecodeDescriptor(5, value); err == nil {
+			t.Errorf("%s: DecodeDescriptor = %+v, want an error", w.name, got)
 		}
 	}
 }
@@ -249,9 +258,9 @@ func TestThePausedTimeHasAFixedSize(t *testing.T) {
 	sizes := map[string]map[int]bool{"consumer": {}, "queue": {}}
 	for _, at := range []ids.EpochMicros{1, 1_796_115_600_000_000, math.MaxInt64, -1} {
 		c := newConsumer(7)
-		c.Paused, c.PausedAtMicros = true, at
+		c.PausedAt = opt.Some(at)
 		q := newQueue(7)
-		q.Paused, q.PausedAtMicros = true, at
+		q.PausedAt = opt.Some(at)
 		for kind, d := range map[string]Descriptor{"consumer": c, "queue": q} {
 			value, err := EncodeDescriptor(d)
 			if err != nil {

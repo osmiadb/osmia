@@ -305,7 +305,7 @@ func RuleViolations(m history.Model) []history.Violation {
 				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_counter entry %x", id, key))
 				continue
 			}
-			if _, _, err := tablekey.DecodeRowIdCounterKey([]byte(key), ids.TenantTypeID(t.TenantTypeID())); err != nil {
+			if _, _, err := tablekey.DecodeRowIdCounterKey([]byte(key), t.TenantTypeID()); err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_counter key %x does not decode: %v", id, key, err))
 				continue
 			}
@@ -331,7 +331,7 @@ func RuleViolations(m history.Model) []history.Violation {
 				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_map entry %x", id, key))
 				continue
 			}
-			if _, _, _, err := tablekey.DecodeRowIdMapKey([]byte(key), ids.TenantTypeID(t.TenantTypeID())); err != nil {
+			if _, _, _, err := tablekey.DecodeRowIdMapKey([]byte(key), t.TenantTypeID()); err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_map key %x does not decode: %v", id, key, err))
 				continue
 			}
@@ -493,7 +493,7 @@ func rulesOf(t *catalog.Table) (*stateRules, error) {
 			if !ok {
 				return nil, fmt.Errorf("the unique constraint %s has the column ID %d, which the table does not have", u.Name, id)
 			}
-			pos[k] = p
+			pos[k] = int(p)
 		}
 		r.uniques = append(r.uniques, pos)
 	}
@@ -576,7 +576,7 @@ func (s *tableState) row(r *stateRules, key string) []history.Violation {
 				s.rowIDMaps[mapKey] = be.PKBytes
 				kt := keyspace.NoTenant()
 				if t.HasTenant() {
-					kt = keyspace.ForTenant(ids.TenantTypeID(t.TenantTypeID()), tn)
+					kt = keyspace.ForTenant(t.TenantTypeID(), tn)
 				}
 				if ctrKey, cerr := tablekey.RowIdCounterKey(t.ID, kt); cerr == nil {
 					ck := string(ctrKey)
@@ -963,7 +963,7 @@ func entryRowViolations(lsn logentry.LSN, ch *entryChanges) []history.Violation 
 func isLiveStreamEvent(m history.Model, sid logentry.StreamID, ev logentry.StreamEvent) bool {
 	kt := keyspace.NoTenant()
 	if ev.HasTenant {
-		kt = keyspace.ForTenant(ids.TenantTypeID(ev.TenantTypeID), ev.Tenant)
+		kt = keyspace.ForTenant(ev.TenantTypeID, ev.Tenant)
 	}
 	if k, err := streamkey.StreamBySeqKey(sid, kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {

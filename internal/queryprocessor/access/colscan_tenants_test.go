@@ -105,7 +105,7 @@ func (w *world) sealFiles(proj *accesstest.Projection, tns []tenant.Key, rgRows 
 // the Columnar col, or of the KV Store when col is nil.
 func scanAll(t *testing.T, w *world, tx *txn.Tx, col txn.Columnar) []scanned {
 	t.Helper()
-	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+	rng := access.Range{Key: catalog.PKKey()}
 	var out []scanned
 	fn := func(row access.Row, size int) (bool, error) {
 		out = append(out, scanned{rowText(row.Values), size})

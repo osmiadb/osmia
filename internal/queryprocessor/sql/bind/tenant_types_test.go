@@ -215,7 +215,7 @@ func tenantItems(t *testing.T) *catalog.Table {
 	tk := testTenantTypes["tk_string"]
 	tbl := catalog.NewTable(7)
 	for _, c := range []catalog.Column{
-		{Name: "tn", Type: types.NominalOf(types.NominalTarget{ID: uint64(tk.ID), Schema: catalog.PublicName, Name: "tk_string", IsTenant: true}, tk.Base)},
+		{Name: "tn", Type: types.NominalOf(types.NominalTarget{ID: tk.ID, Schema: catalog.PublicName, Name: "tk_string", IsTenant: true}, tk.Base)},
 		{Name: "id", Type: types.Of(types.Int64)},
 	} {
 		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {

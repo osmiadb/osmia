@@ -35,23 +35,20 @@ const (
 )
 
 // Stream is the definition of a Stream. A limit that the Stream does not
-// have has its Has field false and its value 0.
+// have holds no value.
 type Stream struct {
 	// ID is the object ID of the Stream. It is the part of the descriptor
 	// key, and not a part of the value.
 	ID ObjectID
-	// MaxAgeMicros is the longest time that the Stream keeps an event after
-	// it became visible, at least StreamMaxAgeMinMicros.
-	HasMaxAge    bool
-	MaxAgeMicros ids.DurationMicros
-	// MaxSizeBytes is the most bytes of events that the Stream keeps on one
-	// shard, and MaxSizePerTenantBytes the most that it keeps for one
-	// tenant, each at least StreamMaxSizeMinBytes.
-	HasMaxSize            bool
-	MaxSizeBytes          uint64
-	HasMaxSizePerTenant   bool
-	MaxSizePerTenantBytes uint64
-	OnFull                StreamOnFull
+	// MaxAge is the longest time that the Stream keeps an event after it
+	// became visible, at least StreamMaxAgeMinMicros.
+	MaxAge opt.Val[ids.DurationMicros]
+	// MaxSize is the most bytes of events that the Stream keeps on one
+	// shard, and MaxSizePerTenant the most that it keeps for one tenant,
+	// each at least StreamMaxSizeMinBytes.
+	MaxSize          opt.Val[uint64]
+	MaxSizePerTenant opt.Val[uint64]
+	OnFull           StreamOnFull
 	// Consumers are the Consumers of the Stream, in the order of their IDs.
 	Consumers []AttachedConsumer
 	// Schema is the definition of the events of the Stream.
@@ -87,24 +84,12 @@ type Limits struct {
 
 // Limits returns the limits of the events of s.
 func (s *Stream) Limits() Limits {
-	l := Limits{
-		MaxSize:          sizeLimit(s.HasMaxSize, s.MaxSizeBytes),
-		MaxSizePerTenant: sizeLimit(s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes),
+	return Limits{
+		MaxAge:           s.MaxAge,
+		MaxSize:          s.MaxSize,
+		MaxSizePerTenant: s.MaxSizePerTenant,
 		DropOldest:       s.OnFull == OnFullDropOldest,
 	}
-	if s.HasMaxAge {
-		l.MaxAge = opt.Some(s.MaxAgeMicros)
-	}
-	return l
-}
-
-// sizeLimit returns the size limit bytes when has is true, and no limit
-// otherwise.
-func sizeLimit(has bool, bytes uint64) opt.Val[uint64] {
-	if !has {
-		return opt.None[uint64]()
-	}
-	return opt.Some(bytes)
 }
 
 // Clone returns a copy of s that a change can edit while s stays as it is.
@@ -117,29 +102,24 @@ func (s *Stream) Clone() *Stream {
 
 // validate checks that s is a definition that a build can read and write:
 // it has an object ID and a known on_full, and each limit
-// that it has is at least its lowest value, and each that it does not have
-// is 0, its Consumers are valid, and its events have a valid EventSchema.
+// that it has is at least its lowest value, its Consumers are valid, and its
+// events have a valid EventSchema.
 func (s *Stream) validate() error {
 	switch {
 	case s.ID == 0:
 		return fmt.Errorf("the stream has the object ID 0")
 	case s.OnFull != OnFullReject && s.OnFull != OnFullDropOldest:
 		return fmt.Errorf("the stream %d has an on_full that this build does not know", s.ID)
-	case s.HasMaxAge && s.MaxAgeMicros < StreamMaxAgeMinMicros:
-		return fmt.Errorf("the stream %d has a max_age of %d microseconds, less than the lowest %d", s.ID, s.MaxAgeMicros, StreamMaxAgeMinMicros)
-	case !s.HasMaxAge && s.MaxAgeMicros != 0:
-		return fmt.Errorf("the stream %d has no max_age and a max_age of %d microseconds", s.ID, s.MaxAgeMicros)
+	}
+	if age, ok := s.MaxAge.Get(); ok && age < StreamMaxAgeMinMicros {
+		return fmt.Errorf("the stream %d has a max_age of %d microseconds, less than the lowest %d", s.ID, age, StreamMaxAgeMinMicros)
 	}
 	for _, l := range []struct {
-		name  string
-		has   bool
-		bytes uint64
-	}{{"max_size", s.HasMaxSize, s.MaxSizeBytes}, {"max_size_per_tenant", s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes}} {
-		switch {
-		case l.has && l.bytes < StreamMaxSizeMinBytes:
-			return fmt.Errorf("the stream %d has a %s of %d bytes, less than the lowest %d", s.ID, l.name, l.bytes, StreamMaxSizeMinBytes)
-		case !l.has && l.bytes != 0:
-			return fmt.Errorf("the stream %d has no %s and a %s of %d bytes", s.ID, l.name, l.name, l.bytes)
+		name string
+		val  opt.Val[uint64]
+	}{{"max_size", s.MaxSize}, {"max_size_per_tenant", s.MaxSizePerTenant}} {
+		if bytes, ok := l.val.Get(); ok && bytes < StreamMaxSizeMinBytes {
+			return fmt.Errorf("the stream %d has a %s of %d bytes, less than the lowest %d", s.ID, l.name, bytes, StreamMaxSizeMinBytes)
 		}
 	}
 	if err := s.Schema.validate(fmt.Sprintf("the stream %d", s.ID)); err != nil {
@@ -155,12 +135,12 @@ func streamMessage(s *Stream) (*internalv1.StreamDescriptor, error) {
 		return nil, err
 	}
 	msg := &internalv1.StreamDescriptor{
-		HasMaxAge:             s.HasMaxAge,
-		MaxAgeMicros:          int64(s.MaxAgeMicros),
-		HasMaxSize:            s.HasMaxSize,
-		MaxSizeBytes:          s.MaxSizeBytes,
-		HasMaxSizePerTenant:   s.HasMaxSizePerTenant,
-		MaxSizePerTenantBytes: s.MaxSizePerTenantBytes,
+		HasMaxAge:             s.MaxAge.IsSome(),
+		MaxAgeMicros:          int64(orZero(s.MaxAge)),
+		HasMaxSize:            s.MaxSize.IsSome(),
+		MaxSizeBytes:          orZero(s.MaxSize),
+		HasMaxSizePerTenant:   s.MaxSizePerTenant.IsSome(),
+		MaxSizePerTenantBytes: orZero(s.MaxSizePerTenant),
 		OnFull:                internalv1.StreamOnFull_STREAM_ON_FULL_REJECT,
 		Consumers:             attachedMessages(s.Consumers),
 		Schema:                schema,
@@ -174,22 +154,32 @@ func streamMessage(s *Stream) (*internalv1.StreamDescriptor, error) {
 // stream returns the definition of the Stream id in msg. An on_full that
 // this build does not know stays 0, which validate refuses. It
 // fails when a column of its events has a type that this build does not
-// know.
+// know, or when msg has the value of a limit that it marks as missing.
 func stream(id ObjectID, msg *internalv1.StreamDescriptor) (*Stream, error) {
-	schema, err := eventSchema(fmt.Sprintf("the stream %d", id), msg.GetSchema())
+	owner := fmt.Sprintf("the stream %d", id)
+	schema, err := eventSchema(owner, msg.GetSchema())
+	if err != nil {
+		return nil, err
+	}
+	maxAge, err := present(owner, "max_age", msg.GetHasMaxAge(), ids.DurationMicros(msg.GetMaxAgeMicros()))
+	if err != nil {
+		return nil, err
+	}
+	maxSize, err := present(owner, "max_size", msg.GetHasMaxSize(), msg.GetMaxSizeBytes())
+	if err != nil {
+		return nil, err
+	}
+	maxSizePerTenant, err := present(owner, "max_size_per_tenant", msg.GetHasMaxSizePerTenant(), msg.GetMaxSizePerTenantBytes())
 	if err != nil {
 		return nil, err
 	}
 	s := &Stream{
-		ID:                    id,
-		HasMaxAge:             msg.GetHasMaxAge(),
-		MaxAgeMicros:          ids.DurationMicros(msg.GetMaxAgeMicros()),
-		HasMaxSize:            msg.GetHasMaxSize(),
-		MaxSizeBytes:          msg.GetMaxSizeBytes(),
-		HasMaxSizePerTenant:   msg.GetHasMaxSizePerTenant(),
-		MaxSizePerTenantBytes: msg.GetMaxSizePerTenantBytes(),
-		Consumers:             attached(msg.GetConsumers()),
-		Schema:                schema,
+		ID:               id,
+		MaxAge:           maxAge,
+		MaxSize:          maxSize,
+		MaxSizePerTenant: maxSizePerTenant,
+		Consumers:        attached(msg.GetConsumers()),
+		Schema:           schema,
 	}
 	switch msg.GetOnFull() {
 	case internalv1.StreamOnFull_STREAM_ON_FULL_REJECT:

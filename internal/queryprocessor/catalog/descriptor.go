@@ -719,7 +719,7 @@ func typeMessage(t types.Type) (*internalv1.ColumnType, error) {
 		if err != nil {
 			return nil, err
 		}
-		msg.NominalTypeId = target.ID
+		msg.NominalTypeId = uint64(target.ID)
 		msg.NominalSchemaName = target.Schema
 		msg.NominalTypeName = target.Name
 		msg.NominalIsTenant = target.IsTenant
@@ -785,7 +785,7 @@ func columnType(msg *internalv1.ColumnType) (types.Type, error) {
 // the nominal type has no identity or an invalid base scalar type.
 func nominalColumnType(msg *internalv1.ColumnType) (types.Type, error) {
 	target := types.NominalTarget{
-		ID:       msg.GetNominalTypeId(),
+		ID:       ObjectID(msg.GetNominalTypeId()),
 		Schema:   msg.GetNominalSchemaName(),
 		Name:     msg.GetNominalTypeName(),
 		IsTenant: msg.GetNominalIsTenant(),

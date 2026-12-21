@@ -161,7 +161,7 @@ func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where BitmapPredi
 								break
 							}
 							if pos, found := def.ColumnIndex(def.PrimaryKey.Columns[i]); found {
-								out[pos] = v
+								out[int(pos)] = v
 							}
 						}
 						return struct{}{}

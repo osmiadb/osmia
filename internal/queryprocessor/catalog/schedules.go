@@ -28,11 +28,9 @@ type Schedule struct {
 	// least StreamMaxSizeMinBytes.
 	MaxSizeBytes uint64
 	DeliveryPolicy
-	// Paused is true when PAUSE SCHEDULE stopped the automatic firing, and
-	// PausedAtMicros is then the commit time of that statement since the
-	// Unix epoch. PausedAtMicros is 0 when Paused is false.
-	Paused         bool
-	PausedAtMicros ids.EpochMicros
+	// PausedAt is the commit time of PAUSE SCHEDULE since the Unix epoch
+	// when the automatic firing is stopped, and missing otherwise.
+	PausedAt opt.Val[ids.EpochMicros]
 	// Anchor is the commit time of the CREATE SCHEDULE, of the last ALTER
 	// SCHEDULE that changed Cron or TimeZone, or of the last RESUME
 	// SCHEDULE. The automatic firing counts the instants after it. A
@@ -104,8 +102,6 @@ func (s *Schedule) validate() error {
 		return fmt.Errorf("%s has a max_size of %d bytes, less than the lowest %d", owner, s.MaxSizeBytes, StreamMaxSizeMinBytes)
 	case !s.MaxInflight.IsSome():
 		return fmt.Errorf("%s has no max_inflight", owner)
-	case !s.Paused && s.PausedAtMicros != 0:
-		return fmt.Errorf("%s is not paused and has the paused time %d", owner, s.PausedAtMicros)
 	}
 	return s.DeliveryPolicy.validate(owner)
 }
@@ -126,8 +122,8 @@ func scheduleMessage(s *Schedule) *internalv1.ScheduleDescriptor {
 		DeadLetterMaxAgeMicros: int64(orZero(s.DeadLetterMaxAge)),
 		HasDeadLetterMaxSize:   s.DeadLetterMaxSize.IsSome(),
 		DeadLetterMaxSizeBytes: orZero(s.DeadLetterMaxSize),
-		Paused:                 s.Paused,
-		PausedAtMicros:         int64(s.PausedAtMicros),
+		Paused:                 s.PausedAt.IsSome(),
+		PausedAtMicros:         int64(orZero(s.PausedAt)),
 		AnchorMicros:           s.Anchor.micros(),
 	}
 }
@@ -135,7 +131,12 @@ func scheduleMessage(s *Schedule) *internalv1.ScheduleDescriptor {
 // schedule returns the definition of the Schedule id in msg. It fails
 // when msg has the value of a setting that it marks as missing.
 func schedule(id ObjectID, msg *internalv1.ScheduleDescriptor) (*Schedule, error) {
-	policy, err := deliveryPolicy(fmt.Sprintf("the schedule %d", id), msg)
+	owner := fmt.Sprintf("the schedule %d", id)
+	policy, err := deliveryPolicy(owner, msg)
+	if err != nil {
+		return nil, err
+	}
+	pausedAt, err := present(owner, "paused_at", msg.GetPaused(), ids.EpochMicros(msg.GetPausedAtMicros()))
 	if err != nil {
 		return nil, err
 	}
@@ -145,8 +146,7 @@ func schedule(id ObjectID, msg *internalv1.ScheduleDescriptor) (*Schedule, error
 		TimeZone:       msg.GetTimeZone(),
 		MaxSizeBytes:   msg.GetMaxSizeBytes(),
 		DeliveryPolicy: policy,
-		Paused:         msg.GetPaused(),
-		PausedAtMicros: ids.EpochMicros(msg.GetPausedAtMicros()),
+		PausedAt:       pausedAt,
 		Anchor:         commitStamp(msg.GetAnchorMicros()),
 	}, nil
 }

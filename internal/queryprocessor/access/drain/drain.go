@@ -436,14 +436,17 @@ func consumerMeta(r Reader, c *catalog.Consumer, now ids.EpochMicros) (consumerk
 	if found {
 		return consumerkey.DecodeConsumerShardMeta(v)
 	}
-	switch c.StartAt {
-	case catalog.StartLatest:
-		return consumerkey.ConsumerShardMeta{StartVisibleAt: now, LatestMode: true}, nil
-	case catalog.StartTime:
-		return consumerkey.ConsumerShardMeta{StartVisibleAt: ids.EpochMicros(c.StartAtMicros)}, nil
-	case catalog.StartEarliest:
-	}
-	return consumerkey.ConsumerShardMeta{StartVisibleAt: math.MinInt64}, nil
+	return catalog.MatchConsumerStart(c.Start, catalog.ConsumerStartCases[consumerkey.ConsumerShardMeta]{
+		Latest: func(catalog.StartLatest) consumerkey.ConsumerShardMeta {
+			return consumerkey.ConsumerShardMeta{StartVisibleAt: now, LatestMode: true}
+		},
+		Time: func(s catalog.StartTime) consumerkey.ConsumerShardMeta {
+			return consumerkey.ConsumerShardMeta{StartVisibleAt: s.At}
+		},
+		Earliest: func(catalog.StartEarliest) consumerkey.ConsumerShardMeta {
+			return consumerkey.ConsumerShardMeta{StartVisibleAt: math.MinInt64}
+		},
+	}), nil
 }
 
 // promoteDue makes the scheduled events of the tenant kt in the Stream or

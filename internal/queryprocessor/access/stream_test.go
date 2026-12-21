@@ -99,10 +99,11 @@ func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 		slices.Sort(out)
 		return fmt.Sprint(out)
 	}
-	of := func(tid string, n, size, scheduled uint64, oldest, next ids.EpochMicros) string {
+	of := func(tid string, n, size, scheduled uint64, oldest, next opt.Val[ids.EpochMicros]) string {
 		return fmt.Sprintf("%+v", TenantStreamStats{Tenant: opt.Some(keyspace.ForTenant(typestest.TenantTypeID, tid)), EventCount: n, SizeBytes: size, ScheduledCount: scheduled, OldestVisibleAt: oldest, NextScheduledAt: next})
 	}
-	all := []string{of("a", 3, 25, 1, 100, 500), of("b", 2, 8, 2, 0, 300), of("c", 1, 7, 0, 50, 0)}
+	none := opt.None[ids.EpochMicros]()
+	all := []string{of("a", 3, 25, 1, opt.Some[ids.EpochMicros](100), opt.Some[ids.EpochMicros](500)), of("b", 2, 8, 2, none, opt.Some[ids.EpochMicros](300)), of("c", 1, 7, 0, opt.Some[ids.EpochMicros](50), none)}
 	slices.Sort(all)
 	if got, want := read(tenant.Key{}), fmt.Sprint(all); got != want {
 		t.Errorf("the tenants are %s, want %s", got, want)
@@ -111,7 +112,7 @@ func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := read(pinned), fmt.Sprint([]string{of("b", 2, 8, 2, 0, 300)}); got != want {
+	if got, want := read(pinned), fmt.Sprint([]string{of("b", 2, 8, 2, none, opt.Some[ids.EpochMicros](300))}); got != want {
 		t.Errorf("the tenant b is %s, want %s", got, want)
 	}
 }

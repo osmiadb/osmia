@@ -250,9 +250,9 @@ func (r *writeRun) applyRow(p *plan.Insert, t *access.Table, u *upserted, of dbe
 // changed.
 func changedTwice(t access.Table, k catalog.Key, which dberr.Msg) error {
 	name := dberr.IdentOf(t.Def.PrimaryKey)
-	if k.Kind != catalog.PrimaryKeyKind {
+	if cid, ok := k.Unique(); ok {
 		for _, c := range t.Def.Uniques {
-			if uint32(c.ID) == k.ID {
+			if c.ID == cid {
 				name = dberr.IdentOf(c)
 			}
 		}

@@ -406,7 +406,7 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 			f.AddViolation("TX-2", "the committed entry at LSN %d writes row_id_counter %x for table %d, which has no row IDs", lsn, ctrKey, id)
 			continue
 		}
-		if _, _, err := tablekey.DecodeRowIdCounterKey([]byte(ctrKey), ids.TenantTypeID(t.TenantTypeID())); err != nil {
+		if _, _, err := tablekey.DecodeRowIdCounterKey([]byte(ctrKey), t.TenantTypeID()); err != nil {
 			f.AddViolation("TX-2", "the committed entry at LSN %d writes malformed row_id_counter key %x for table %d: %v", lsn, ctrKey, id, err)
 			continue
 		}
@@ -423,7 +423,7 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 	}
 
 	rowCtrKey := func(t *catalog.Table, rawKey []byte) (string, bool) {
-		_, kt, _, err := tablekey.DecodeTableRowPrefix(rawKey, ids.TenantTypeID(t.TenantTypeID()))
+		_, kt, _, err := tablekey.DecodeTableRowPrefix(rawKey, t.TenantTypeID())
 		if err != nil {
 			return "", false
 		}
@@ -494,7 +494,7 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 			f.AddViolation("TX-5", "the committed entry at LSN %d writes row %x of table %d, which has row IDs, without an internal row_id", lsn, rawKey, t.ID)
 			continue
 		}
-		_, kt, _, kerr := tablekey.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
+		_, kt, _, kerr := tablekey.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
 		if kerr != nil {
 			continue
 		}
@@ -558,7 +558,7 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 		if t == nil || !catalog.HasRowIDs(t) {
 			continue
 		}
-		_, kt, rid, err := tablekey.DecodeRowIdMapKey([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
+		_, kt, rid, err := tablekey.DecodeRowIdMapKey([]byte(key), t.TenantTypeID())
 		if err != nil || rid == 0 {
 			continue
 		}
@@ -787,7 +787,7 @@ func CheckAutoIncrementReads(h *checkcore.HistoryIndex, idx *checkcore.Idempoten
 				}
 				continue
 			}
-			CheckAutoIncrementRows(h, idx, counterLog, f, i, op, done, &t, pos, res[j], tn, cross)
+			CheckAutoIncrementRows(h, idx, counterLog, f, i, op, done, &t, int(pos), res[j], tn, cross)
 		}
 	}
 }
@@ -831,7 +831,7 @@ func CheckAutoIncrementRows(h *checkcore.HistoryIndex, idx *checkcore.Idempotenc
 	scope := map[string]string{}
 	if cross {
 		for key := range counterLog {
-			tid, cid, kt, err := tablekey.DecodeAutoIncrementKey([]byte(key), ids.TenantTypeID(t.TenantTypeID()))
+			tid, cid, kt, err := tablekey.DecodeAutoIncrementKey([]byte(key), t.TenantTypeID())
 			if err != nil || tid != ids.ObjectID(uint64(t.ID)) || cid != ids.ColumnID(uint64(t.Columns[pos].ID)) {
 				continue
 			}

@@ -276,7 +276,7 @@ func TestAStoppedScanOfThePrimaryKeyReadsThePrefixThatItPassed(t *testing.T) {
 		}
 		return ids
 	}
-	pk := Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+	pk := Range{Key: catalog.PKKey()}
 	if ids := scan(pk, false, 5); !slices.Equal(ids, []int64{1, 2, 3, 4, 5}) || len(m.recordedRanges) != 1 || !covered(key(1)) || !covered(key(5)) || covered(key(6)) || covered(keyAfter(key(5))) {
 		t.Errorf("ORDER BY id LIMIT 5 gives %v, and reads %x", ids, m.recordedRanges)
 	}
@@ -318,7 +318,7 @@ func TestAStoppedScanOfAUniqueConstraintReadsThePrefixThatItPassed(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	e, err := tbl.entryKeysOf(catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)})
+	e, err := tbl.entryKeysOf(catalog.UniqueKey(tbl.Def.Uniques[0].ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +333,7 @@ func TestAStoppedScanOfAUniqueConstraintReadsThePrefixThatItPassed(t *testing.T)
 			return bytes.Compare(r[0], sp.End) < 0 && (r[1] == nil || bytes.Compare(sp.Start, r[1]) < 0)
 		})
 	}
-	r := Range{Key: catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)}}
+	r := Range{Key: catalog.UniqueKey(tbl.Def.Uniques[0].ID)}
 	for _, c := range []struct {
 		reverse bool
 		cols    []int

@@ -192,7 +192,7 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 		if e.Distinct && name == "approx_percentile" {
 			return outcome{}, NotRunForm("%s with DISTINCT", name)
 		}
-		return outcome{t: orNull(float64Type)}, nil
+		return give(history.NullValue(), orNull(float64Type)), nil
 	}
 	var t types.Type
 	var vs []Value

@@ -170,7 +170,7 @@ func dateTruncFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 		}
 		t := typeOfArg(x, types.Date)
 		if ev.typing {
-			return outcome{t: t}, nil
+			return give(history.NullValue(), t), nil
 		}
 		return strict(t, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 			y, m, d := civilOf(vs[0])
@@ -185,7 +185,7 @@ func dateTruncFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 	}
 	t := typeOfArg(x, types.Timestamp)
 	if ev.typing {
-		return outcome{t: t}, nil
+		return give(history.NullValue(), t), nil
 	}
 	return strict(t, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 		return timestampOutcome(truncInstant(unit, loc, timestampMicros(vs[0])), t)
@@ -313,7 +313,7 @@ func datePartFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, err
 		return outcome{}, NotRunForm("date_part of the unit %q with %d arguments", unit, len(args))
 	}
 	if ev.typing {
-		return outcome{t: int64Type}, nil
+		return give(history.NullValue(), int64Type), nil
 	}
 	return strict(int64Type, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 		var l time.Time
@@ -343,7 +343,7 @@ func toDateFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 	}
 	t := types.Of(types.Date)
 	if ev.typing {
-		return outcome{t: t}, nil
+		return give(history.NullValue(), t), nil
 	}
 	return strict(t, history.NullValue(), []outcome{ts}, func(vs []Value) outcome {
 		y, m, d := time.UnixMicro(timestampMicros(vs[0])).In(loc).Date()
@@ -367,7 +367,7 @@ func toTimestampFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, 
 	}
 	t := types.Of(types.Timestamp)
 	if ev.typing {
-		return outcome{t: t}, nil
+		return give(history.NullValue(), t), nil
 	}
 	var problem error
 	out := strict(t, history.NullValue(), []outcome{d}, func(vs []Value) outcome {
@@ -417,7 +417,7 @@ func parseTimestampFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcom
 	}
 	t := types.Of(types.Timestamp)
 	if ev.typing {
-		return outcome{t: t}, nil
+		return give(history.NullValue(), t), nil
 	}
 	var problem error
 	out := strict(t, history.NullValue(), []outcome{s}, func(vs []Value) outcome {
@@ -603,7 +603,7 @@ func addMonthsFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 	}
 	t := typeOfArg(d, types.Date)
 	if ev.typing {
-		return outcome{t: t}, nil
+		return give(history.NullValue(), t), nil
 	}
 	return strict(t, history.NullValue(), []outcome{d, n}, func(vs []Value) outcome {
 		months := *vs[1].Int64
@@ -642,7 +642,7 @@ func timeBucketFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, e
 		xs = append(xs, origin)
 	}
 	if ev.typing {
-		return outcome{t: t}, nil
+		return give(history.NullValue(), t), nil
 	}
 	return strict(t, history.NullValue(), xs, func(vs []Value) outcome {
 		w := intervalMicros(vs[0])

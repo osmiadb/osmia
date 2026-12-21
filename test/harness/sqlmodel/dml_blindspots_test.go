@@ -4,6 +4,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -881,5 +882,31 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 	}
 	if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(tbBind); failsOf(err)&sqlmodel.FailInvalid == 0 {
 		t.Fatalf("Run negative time_bucket = %v, want %s", err, sqlmodel.FailInvalid)
+	}
+}
+
+func TestTypeOfDoesNotShortCircuitLaterArms(t *testing.T) {
+	st := analyticsProbeState(t)
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"case date_trunc date", "SELECT CASE WHEN date_trunc('month', DATE '2026-01-01') = DATE '2026-01-02' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case date_trunc timestamp", "SELECT CASE WHEN date_trunc('hour', e.at, 'UTC') = TIMESTAMP '2026-01-01T00:00:00Z' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case date_part", "SELECT CASE WHEN date_part('hour', e.at, 'UTC') = 0 THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case to_date", "SELECT CASE WHEN to_date(e.at, 'UTC') = DATE '2026-01-01' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case to_timestamp", "SELECT CASE WHEN to_timestamp(DATE '2026-01-01', 'UTC') = TIMESTAMP '2026-01-01T00:00:00Z' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case parse_timestamp", "SELECT CASE WHEN parse_timestamp('2026-01-01', 'UTC') = TIMESTAMP '2026-01-01T00:00:00Z' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case add_months", "SELECT CASE WHEN add_months(DATE '2026-01-01', 1) = DATE '2026-02-01' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case time_bucket", "SELECT CASE WHEN time_bucket(INTERVAL '1 hour', e.at) = TIMESTAMP '2026-01-01T00:00:00Z' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case coalesce percentile", "SELECT CASE WHEN COALESCE(percentile(e.n, 0.5), 1.5) = 0.0 THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case in approx_percentile", "SELECT CASE WHEN approx_percentile(e.f, 0.5) IN (0.0, 1.0) THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := sqlmodel.Bind(st.Catalog(), parse(t, tc.sql), nil)
+			if !sqlmodel.NotRun(err) || !strings.Contains(err.Error(), "millennium") {
+				t.Fatalf("Bind(%s) = %v, want NotRunForm for millennium", tc.sql, err)
+			}
+		})
 	}
 }

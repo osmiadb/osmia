@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -46,12 +47,12 @@ func fillError(at int, msg dberr.Msg) error {
 
 // bindFill checks f, FILL of the GROUP BY of g, in the scope sc of the row
 // of FROM. The keys of g are bound.
-func (b binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) {
+func (b queryBinder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) {
 	if n := len(g.query.Keys); n != 1 {
 		return nil, fillError(f.At, dberr.Sprintf("GROUP BY has %d keys, and FILL takes a GROUP BY of one key", n))
 	}
 	kt := g.query.Keys[0].typ.NonNull()
-	if kt.Kind() != types.Timestamp && !overKind(kt, types.Timestamp) {
+	if kt.Kind() != types.Timestamp && !typerule.OverKind(kt, types.Timestamp) {
 		return nil, fillError(f.At, dberr.Sprintf("the key of GROUP BY has the type %s, and FILL takes a key of the type TIMESTAMP", dberr.IdentOf(kt)))
 	}
 	out := &Fill{At: f.At}
@@ -67,12 +68,12 @@ func (b binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) 
 	out.To = to.AsEval()
 	step, ok := f.Step.(*syntax.Literal)
 	if !ok || step.Kind != syntax.LiteralString {
-		return nil, mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL takes a string literal"))
+		return nil, typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL takes a string literal"))
 	}
 	key, _ := g.keys[0].(*syntax.Call)
 	name := ""
 	if key != nil {
-		name = lowerASCII(key.Name.Name)
+		name = typerule.LowerASCII(key.Name.Name)
 	}
 	switch name {
 	case "date_trunc":
@@ -88,17 +89,13 @@ func (b binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) 
 	return out, nil
 }
 
-// fillBound checks the bound e of FILL, which clause names: an expression
-// of the type kt of the key, or of TIMESTAMP, that reads no column: of
-// FROM, or of a query that encloses it. A
-// parameter there has the type kt.
-func (b binder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause dberr.Msg) (*Expr, error) {
-	x, err := b.compileAs(e, sc, expect{t: kt})
+func (b queryBinder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause dberr.Msg) (*Expr, error) {
+	x, err := exprBinder(b).compileAs(e, sc, typerule.Expect{T: kt})
 	if err != nil {
 		return nil, err
 	}
-	if t := x.typ.NonNull(); !isNull(x.typ) && !t.Equal(kt) && t.Kind() != types.Timestamp {
-		return nil, mismatch(e.Pos(), dberr.Sprintf("%s of FILL takes a value of the type %s of the key of GROUP BY, or of TIMESTAMP, and the expression has the type %s", clause, dberr.IdentOf(kt), dberr.IdentOf(x.typ)))
+	if t := x.typ.NonNull(); !typerule.IsNull(x.typ) && !t.Equal(kt) && t.Kind() != types.Timestamp {
+		return nil, typerule.Mismatch(e.Pos(), dberr.Sprintf("%s of FILL takes a value of the type %s of the key of GROUP BY, or of TIMESTAMP, and the expression has the type %s", clause, dberr.IdentOf(kt), dberr.IdentOf(x.typ)))
 	}
 	if !x.Deps.None() {
 		return nil, fillError(e.Pos(), dberr.Sprintf("%s of FILL reads a column, and takes an expression that reads none", clause))
@@ -106,22 +103,17 @@ func (b binder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause dberr.
 	return x, nil
 }
 
-// fillArg checks the expression e that FILL reads with the key of GROUP
-// BY, in the scope sc: TIME ZONE, or an argument of time_bucket. It takes
-// the type kind, or a nominal type over it, as an argument of a scalar
-// function does, and reads no column: of FROM, or of a query that encloses
-// it. what names e in an error.
-func (b binder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what dberr.Msg) (*Expr, error) {
-	want, err := b.argWant(e, expect{t: types.Of(kind), baseArg: true})
+func (b queryBinder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what dberr.Msg) (*Expr, error) {
+	want, err := callBinder(b).argWant(e, typerule.Expect{T: types.Of(kind), BaseArg: true})
 	if err != nil {
 		return nil, err
 	}
-	x, err := b.compileAs(e, sc, want)
+	x, err := exprBinder(b).compileAs(e, sc, want)
 	if err != nil {
 		return nil, err
 	}
-	if t := x.typ.NonNull(); !isNull(x.typ) && t.Kind() != kind && !overKind(t, kind) {
-		return nil, mismatch(e.Pos(), dberr.Sprintf("%s takes a value of the type %s, and the expression has the type %s", what, dberr.IdentOf(types.Of(kind)), dberr.IdentOf(x.typ)))
+	if t := x.typ.NonNull(); !typerule.IsNull(x.typ) && t.Kind() != kind && !typerule.OverKind(t, kind) {
+		return nil, typerule.Mismatch(e.Pos(), dberr.Sprintf("%s takes a value of the type %s, and the expression has the type %s", what, dberr.IdentOf(types.Of(kind)), dberr.IdentOf(x.typ)))
 	}
 	if !x.Deps.None() {
 		return nil, fillError(e.Pos(), dberr.Sprintf("%s reads a column, and FILL takes an expression that reads none", what))
@@ -129,10 +121,7 @@ func (b binder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what dberr.Ms
 	return x, nil
 }
 
-// fillDateTrunc checks STEP and TIME ZONE of f for the key key, a call of
-// date_trunc of a TIMESTAMP. STEP is one unit of the call, as '1 day' or
-// '1 days', and TIME ZONE is the time zone of the call.
-func (b binder) fillDateTrunc(f *syntax.Fill, key *syntax.Call, step *syntax.Literal, sc *scope, out *Fill) error {
+func (b queryBinder) fillDateTrunc(f *syntax.Fill, key *syntax.Call, step *syntax.Literal, sc *scope, out *Fill) error {
 	// The check of the key read its unit, a string literal.
 	out.Unit, _ = timeval.ParseTruncUnit(key.Args[0].(*syntax.Literal).Text.Raw())
 	u, ok := stepUnit(step.Text.Raw())
@@ -170,7 +159,7 @@ func stepUnit(text string) (timeval.Unit, bool) {
 // fillTimeBucket checks STEP of f for the key key, a call of time_bucket:
 // a positive INTERVAL, which the width of the call has when the query runs.
 // f has no TIME ZONE.
-func (b binder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, step *syntax.Literal, sc *scope, out *Fill) error {
+func (b queryBinder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, step *syntax.Literal, sc *scope, out *Fill) error {
 	if f.TimeZone != nil {
 		return fillError(f.TimeZone.Pos(), dberr.Sprintf("FILL of a key of time_bucket takes no TIME ZONE"))
 	}

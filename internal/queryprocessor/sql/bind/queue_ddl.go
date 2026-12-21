@@ -76,13 +76,13 @@ func queue(name *syntax.ObjectName, c catalog.Reader) (*catalog.Queue, string, e
 // through Reads, so the transaction reads that the name is not used. With
 // IF NOT EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
-func (b binder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
+func (b ddlBinder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 	n, err := b.newObject(s.Name, s.IfNotExists, objQueue)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
 	}
 	def := &catalog.Queue{}
-	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindQueue); err != nil {
+	if def.Schema, err = alterBinder(b).eventSchema(&s.EventDef, n.full, catalog.KindQueue); err != nil {
 		return nil, err
 	}
 	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
@@ -120,7 +120,7 @@ func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 
 // bindAlterQueue binds ALTER QUEUE <queue> SET (<setting> = <value>, ...)
 // and ALTER QUEUE <queue> <action>, as bindAlterEvents does.
-func (b binder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
+func (b alterBinder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
 	return b.bindAlterEvents(catalog.KindQueue, &s.AlterEvents)
 }
 
@@ -129,15 +129,15 @@ func (b binder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
 // through Reads, so the transaction reads the definition that it changes.
 // Nothing depends on a Queue, so CASCADE binds to the same. With IF EXISTS,
 // a Queue that does not exist binds to Nothing.
-func (b binder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
-	def, nsName, err := queue(s.Name, b.catalog.Reads)
+func (b ddlBinder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
+	def, nsName, err := queue(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
 			return &Nothing{}, nil
 		}
 		return nil, err
 	}
-	ns, _, err := namespace(s.Name.Schema, b.catalog.Uses)
+	ns, _, err := namespace(s.Name.Schema, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return nil, err
 	}
@@ -150,13 +150,13 @@ func (b binder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
 // type of the transaction, and of the Queue for a Queue without TENANT KEY
 // in a transaction without a tenant ID. Another pair fails with
 // INVALID_REQUEST: the statement truncates no other partition.
-func (b binder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
-	q, nsName, err := queue(s.Queue, b.catalog.Uses)
+func (b ddlBinder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
+	q, nsName, err := queue(s.Queue, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return nil, err
 	}
 	full := nsName + "." + s.Queue.Name.Name
-	typeID, has := b.scope.TenantType.Get()
+	typeID, has := b.s.cfg.scope.TenantType.Get()
 	fullID := dberr.Qualified(schemaIdent(s.Queue.Schema), dberr.IdentOf(s.Queue.Name))
 	switch {
 	case q.Schema.HasTenant() && !has:

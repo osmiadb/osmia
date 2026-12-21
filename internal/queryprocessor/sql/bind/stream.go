@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -236,8 +237,8 @@ func stream(name *syntax.ObjectName, c catalog.Reader) (*catalog.Stream, string,
 // that no object of kinds has fails with OBJECT_NOT_FOUND of the type
 // notFoundType, and a request out of the partition of the events of the
 // object with INVALID_REQUEST.
-func (b binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ...catalog.ObjectKind) (Stream, error) {
-	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
+func (b eventBinder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ...catalog.ObjectKind) (Stream, error) {
+	target, nsName, found, err := lookupObject(name, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return Stream{}, err
 	}
@@ -245,7 +246,7 @@ func (b binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ..
 	if !found || !slices.Contains(kinds, target.Kind) {
 		return Stream{}, notFoundIdent(notFoundType, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
-	d, found, err := b.catalog.Uses.Descriptor(target.ID)
+	d, found, err := b.s.cfg.catalog.Uses.Descriptor(target.ID)
 	if err != nil {
 		return Stream{}, err
 	}
@@ -256,12 +257,12 @@ func (b binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ..
 	if !ok {
 		return Stream{}, fmt.Errorf("the name of the object %d names no definition of a stream or a queue", target.ID)
 	}
-	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, NameIdent: qualifiedIdent(full), Every: b.cross}
+	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, NameIdent: qualifiedIdent(full), Every: b.s.ec.cross}
 	across, err := b.checkEventsAccess(ref)
 	if err != nil {
 		return Stream{}, err
 	}
-	b.readsAcross(across)
+	b.s.out.readsAcross(across)
 	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, SchemaIdent: schemaIdent(name.Schema), ObjectIdent: dberr.IdentOf(name.Name), As: name.Name.Name, AsIdent: dberr.IdentOf(name.Name), Reads: newColumnSet(len(events.Columns))}, nil
 }
 
@@ -272,11 +273,11 @@ func (b binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ..
 // object without TENANT KEY, and a CROSS TENANT query those of an object
 // with TENANT KEY. across reports whether s is a target of a CROSS TENANT
 // query.
-func (b binder) checkEventsAccess(s catalog.StreamRef) (across bool, err error) {
+func (b eventBinder) checkEventsAccess(s catalog.StreamRef) (across bool, err error) {
 	word := objectKindWord(s.Kind)
 	sID := qualifiedIdent(s.Name)
 	tenantKey := s.Events.HasTenant()
-	typeID, has := b.scope.TenantType.Get()
+	typeID, has := b.s.cfg.scope.TenantType.Get()
 	switch {
 	case has && !tenantKey:
 		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot access the %s %s without TENANT KEY; send it without a tenant ID", word, sID))
@@ -284,9 +285,9 @@ func (b binder) checkEventsAccess(s catalog.StreamRef) (across bool, err error) 
 		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY %s %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", word, sID))
 	case has:
 		return false, nil
-	case b.cross && !tenantKey:
+	case b.s.ec.cross && !tenantKey:
 		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a CROSS TENANT query cannot read the %s %s without TENANT KEY; read it with a query without CROSS TENANT", word, sID))
-	case b.cross:
+	case b.s.ec.cross:
 		return true, nil
 	case tenantKey:
 		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request without a tenant cannot access the TENANT KEY %s %s; specify the tenant on the request, or read the events of every tenant with CROSS TENANT on Query", word, sID))
@@ -295,7 +296,7 @@ func (b binder) checkEventsAccess(s catalog.StreamRef) (across bool, err error) 
 }
 
 // useStream returns the Stream name, as useEvents does.
-func (b binder) useStream(name *syntax.ObjectName) (Stream, error) {
+func (b eventBinder) useStream(name *syntax.ObjectName) (Stream, error) {
 	return b.useEvents(name, catalog.ObjectStream, catalog.KindStream)
 }
 
@@ -351,7 +352,7 @@ func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alia
 
 // streamSource binds the item name of FROM, which names a Stream, and adds
 // its relation to the scope sc.
-func (b binder) streamSource(name *syntax.TableName, sc *scope) (Source, error) {
+func (b eventBinder) streamSource(name *syntax.TableName, sc *scope) (Source, error) {
 	s, err := b.useStream(name.Name)
 	if err != nil {
 		return nil, err
@@ -398,13 +399,13 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 // and of the Stream through Reads, so the transaction reads that the name is
 // not used. With IF NOT EXISTS, a name that an object already has binds to
 // Nothing, and the statement does not check its definition.
-func (b binder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
+func (b ddlBinder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 	n, err := b.newObject(s.Name, s.IfNotExists, objStream)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
 	}
 	def := catalog.NewStream(0)
-	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindStream); err != nil {
+	if def.Schema, err = alterBinder(b).eventSchema(&s.EventDef, n.full, catalog.KindStream); err != nil {
 		return nil, err
 	}
 	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
@@ -427,13 +428,13 @@ type newName struct {
 // A name that an object already has fails with OBJECT_ALREADY_EXISTS
 // without IF NOT EXISTS, and a name that breaks the rules of names fails
 // with INVALID_VALUE.
-func (b binder) newObject(name *syntax.ObjectName, ifNotExists bool, objectType bindObjectType) (*newName, error) {
-	ns, nsName, err := namespace(name.Schema, b.catalog.Reads)
+func (b ddlBinder) newObject(name *syntax.ObjectName, ifNotExists bool, objectType bindObjectType) (*newName, error) {
+	ns, nsName, err := namespace(name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
 	}
 	n := &newName{ns: ns, schema: nsName, name: name.Name.Name, full: nsName + "." + name.Name.Name}
-	_, found, err := b.catalog.Reads.Name(ns, n.name)
+	_, found, err := b.s.cfg.catalog.Reads.Name(ns, n.name)
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +465,7 @@ func nothingOr(n *newName, err error) (Statement, error) {
 
 // bindAlterStream binds ALTER STREAM <stream> SET (<setting> = <value>,
 // ...) and ALTER STREAM <stream> <action>, as bindAlterEvents does.
-func (b binder) bindAlterStream(s *syntax.AlterStream) (Statement, error) {
+func (b alterBinder) bindAlterStream(s *syntax.AlterStream) (Statement, error) {
 	return b.bindAlterEvents(catalog.KindStream, &s.AlterEvents)
 }
 
@@ -507,15 +508,15 @@ func setStream(def *catalog.Stream, values map[string]ddlsettings.Value) error {
 // the names of the namespace and of the Stream, and the definition of the
 // Stream, through Reads, so the transaction reads the definition that it
 // changes. With IF EXISTS, a Stream that does not exist binds to Nothing.
-func (b binder) bindDropStream(s *syntax.DropStream) (Statement, error) {
-	def, nsName, err := stream(s.Name, b.catalog.Reads)
+func (b ddlBinder) bindDropStream(s *syntax.DropStream) (Statement, error) {
+	def, nsName, err := stream(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
 			return &Nothing{}, nil
 		}
 		return nil, err
 	}
-	ns, _, err := namespace(s.Name.Schema, b.catalog.Uses)
+	ns, _, err := namespace(s.Name.Schema, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return nil, err
 	}
@@ -526,8 +527,8 @@ func (b binder) bindDropStream(s *syntax.DropStream) (Statement, error) {
 // the definition of the Stream. It truncates the events of the tenant of the
 // transaction, or the events with no tenant in a transaction without a
 // tenant ID.
-func (b binder) bindTruncateStream(s *syntax.TruncateStream) (Statement, error) {
-	st, err := b.useStream(s.Stream)
+func (b ddlBinder) bindTruncateStream(s *syntax.TruncateStream) (Statement, error) {
+	st, err := eventBinder(b).useStream(s.Stream)
 	if err != nil {
 		return nil, err
 	}
@@ -562,7 +563,7 @@ var committedColumns = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog
 // (Emit.RowIndexed), and fails with INVALID_REQUEST on another statement.
 // The value of a literal of a tuple of VALUES of a statement with ON ROW
 // ERROR SKIP that fails fails its row, and not the statement.
-func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
+func (b eventBinder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if err := b.noScheduleEvents(s.Stream, "EMIT"); err != nil {
 		return nil, err
 	}
@@ -579,7 +580,7 @@ func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	}
 	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, OnRowErrorSkip: s.OnRowErrorSkip, Async: s.Async}
 	t := eventRow(st)
-	if out.Checks, err = b.rowChecks(t); err != nil {
+	if out.Checks, err = dmlBinder(b).rowChecks(t); err != nil {
 		return nil, err
 	}
 	targets, err := insertColumns(s.Columns, t)
@@ -621,12 +622,12 @@ func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	}
 	out.Targets = targets
 	if !s.Async {
-		out.Targets, out.FillsTenant = b.fillTenant(t, targets)
+		out.Targets, out.FillsTenant = dmlBinder(b).fillTenant(t, targets)
 	}
-	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
+	if out.Defaults, err = dmlBinder(b).insertDefaults(t, out.Targets); err != nil {
 		return nil, err
 	}
-	if out.Generated, err = b.generatedColumns(t); err != nil {
+	if out.Generated, err = dmlBinder(b).generatedColumns(t); err != nil {
 		return nil, err
 	}
 	bindReturning := b.bindEmitReturning
@@ -645,8 +646,8 @@ func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
 // StreamRef has no tenant. It reads the names and the definition from the
 // catalog Uses, and fails as useEvents does on a name that no object of
 // kinds has.
-func (b binder) asyncTarget(name *syntax.ObjectName, notFoundType string, kinds ...catalog.ObjectKind) (Stream, error) {
-	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
+func (b eventBinder) asyncTarget(name *syntax.ObjectName, notFoundType string, kinds ...catalog.ObjectKind) (Stream, error) {
+	target, nsName, found, err := lookupObject(name, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return Stream{}, err
 	}
@@ -654,7 +655,7 @@ func (b binder) asyncTarget(name *syntax.ObjectName, notFoundType string, kinds 
 	if !found || !slices.Contains(kinds, target.Kind) {
 		return Stream{}, notFoundIdent(notFoundType, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name)))
 	}
-	d, found, err := b.catalog.Uses.Descriptor(target.ID)
+	d, found, err := b.s.cfg.catalog.Uses.Descriptor(target.ID)
 	if err != nil {
 		return Stream{}, err
 	}
@@ -715,7 +716,7 @@ func emitParts(s *syntax.Emit, out *Emit) ([]syntax.Expr, []types.Type) {
 // without VALUES, each with the values of the tuple and then the parts
 // parts of the event, which take the types partTargets. With two or more
 // tuples, an error of a tuple names it by rowIndex.
-func (b binder) emitRows(s *syntax.Emit, t writeRow, targets []int, parts []syntax.Expr, partTargets []types.Type) ([][]*Expr, error) {
+func (b eventBinder) emitRows(s *syntax.Emit, t writeRow, targets []int, parts []syntax.Expr, partTargets []types.Type) ([][]*Expr, error) {
 	tail := make([]*Expr, len(parts))
 	for i, e := range parts {
 		x, err := b.emitPart(e, &scope{}, partTargets[i])
@@ -727,9 +728,9 @@ func (b binder) emitRows(s *syntax.Emit, t writeRow, targets []int, parts []synt
 	if len(s.Values) == 0 {
 		return [][]*Expr{tail}, nil
 	}
-	rowBinder := b
-	rowBinder.deferRowLiteralErr = s.OnRowErrorSkip
-	values, err := rowBinder.insertValues(s.Values, t, targets)
+	rowB := dmlBinder(b)
+	rowB.s.ec.deferRowLiteral = s.OnRowErrorSkip
+	values, err := rowB.insertValues(s.Values, t, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -743,8 +744,8 @@ func (b binder) emitRows(s *syntax.Emit, t writeRow, targets []int, parts []synt
 // emitPart binds the expression e of a part of an event, in the scope sc,
 // which takes the type target. A part of another type fails with
 // TYPE_MISMATCH.
-func (b binder) emitPart(e syntax.Expr, sc *scope, target types.Type) (*Expr, error) {
-	x, err := b.compileAs(e, sc, expect{t: target})
+func (b eventBinder) emitPart(e syntax.Expr, sc *scope, target types.Type) (*Expr, error) {
+	x, err := exprBinder(b).compileAs(e, sc, typerule.Expect{T: target})
 	if err != nil {
 		return nil, err
 	}
@@ -757,17 +758,17 @@ func (b binder) emitPart(e syntax.Expr, sc *scope, target types.Type) (*Expr, er
 // checkPartType fails with TYPE_MISMATCH when the expression e of a part of
 // an event, of the type typ, does not have the type target of the part.
 func checkPartType(e syntax.Expr, typ, target types.Type) error {
-	if isNull(typ) {
+	if typerule.IsNull(typ) {
 		return nil
 	}
 	if target.Kind() == types.Map {
 		if !typ.NonNull().Equal(target) {
-			return mismatch(e.Pos(), dberr.Sprintf("HEADERS takes %s, and the expression has the type %s", dberr.IdentOf(target), dberr.IdentOf(typ)))
+			return typerule.Mismatch(e.Pos(), dberr.Sprintf("HEADERS takes %s, and the expression has the type %s", dberr.IdentOf(target), dberr.IdentOf(typ)))
 		}
 		return nil
 	}
 	if typ.Kind() != target.Kind() {
-		return mismatch(e.Pos(), dberr.Sprintf("the clause takes %s, and the expression has the type %s", dberr.IdentOf(target), dberr.IdentOf(typ)))
+		return typerule.Mismatch(e.Pos(), dberr.Sprintf("the clause takes %s, and the expression has the type %s", dberr.IdentOf(target), dberr.IdentOf(typ)))
 	}
 	return nil
 }
@@ -777,7 +778,7 @@ func checkPartType(e syntax.Expr, typ, target types.Type) error {
 // event t, and then the parts parts of the event, which take the types
 // partTargets. A query with no item gets the item 1, which no event reads.
 // It also reports whether the query is row-indexed, as bindRowQuery does.
-func (b binder) emitQuery(s *syntax.Emit, t writeRow, targets []int, parts []syntax.Expr, partTargets []types.Type) (*Query, bool, error) {
+func (b eventBinder) emitQuery(s *syntax.Emit, t writeRow, targets []int, parts []syntax.Expr, partTargets []types.Type) (*Query, bool, error) {
 	var items []*syntax.SelectItem
 	var want []types.Type
 	if len(s.Values) == 1 {
@@ -797,7 +798,7 @@ func (b binder) emitQuery(s *syntax.Emit, t writeRow, targets []int, parts []syn
 	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy, OrderSwitch: s.OrderSwitch}
 	sc := newScope(nil)
 	sc.level.targets = want
-	out, indexed, _, err := b.bindRowQuery(q, sc)
+	out, indexed, _, err := dmlBinder(b).bindRowQuery(q, sc)
 	if err != nil {
 		return nil, false, err
 	}
@@ -810,7 +811,7 @@ func (b binder) emitQuery(s *syntax.Emit, t writeRow, targets []int, parts []syn
 	}
 	for i := range n {
 		if col := t.cols[targets[i]]; !col.Type.Accepts(out.Columns[i].Type) {
-			return nil, false, mismatch(items[i].At, dberr.Sprintf("the expression has the type %s, and the column %s has the type %s", dberr.IdentOf(out.Columns[i].Type), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
+			return nil, false, typerule.Mismatch(items[i].At, dberr.Sprintf("the expression has the type %s, and the column %s has the type %s", dberr.IdentOf(out.Columns[i].Type), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
 		}
 	}
 	for i, e := range parts {
@@ -827,7 +828,7 @@ func headersType() types.Type { return catalog.EventSystemColumns()[catalog.Head
 // bindCancel binds CANCEL ON <target> { RECEIPT <receipt> | NAMED <name> }.
 // The target is a Stream or a Queue whose events are in the partition of
 // the transaction. The receipt and the name take STRING.
-func (b binder) bindCancel(s *syntax.Cancel) (Statement, error) {
+func (b eventBinder) bindCancel(s *syntax.Cancel) (Statement, error) {
 	if err := b.noScheduleEvents(s.Target, "CANCEL"); err != nil {
 		return nil, err
 	}
@@ -839,12 +840,12 @@ func (b binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 	if expr == nil {
 		what, expr = dberr.Sprintf("NAMED"), s.Name
 	}
-	x, err := b.compileForParam(expr, &scope{}, types.Of(types.String))
+	x, err := exprBinder(b).compileForParam(expr, &scope{}, types.Of(types.String))
 	if err != nil {
 		return nil, err
 	}
-	if !isNull(x.typ) && x.typ.Kind() != types.String {
-		return nil, mismatch(expr.Pos(), dberr.Sprintf("%s of CANCEL takes STRING, and the expression has the type %s", what, dberr.IdentOf(x.typ)))
+	if !typerule.IsNull(x.typ) && x.typ.Kind() != types.String {
+		return nil, typerule.Mismatch(expr.Pos(), dberr.Sprintf("%s of CANCEL takes STRING, and the expression has the type %s", what, dberr.IdentOf(x.typ)))
 	}
 	if s.Receipt != nil {
 		return &Cancel{Target: target, Receipt: x}, nil
@@ -858,7 +859,7 @@ func (b binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 // the event, by the rules of the items of a SELECT. It returns, for each
 // item, whether it reads a column whose value the commit gives, as
 // committedReturning says.
-func (b binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Returning, []bool, error) {
+func (b eventBinder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Returning, []bool, error) {
 	if items == nil {
 		return Returning{}, nil, nil
 	}
@@ -881,7 +882,7 @@ var (
 // INVALID_REQUEST too: the LINK leads to the rows of the partition of the
 // receiver, and the transaction reads its own partition. An item that reads
 // _emitted_at or _caused_by reads a value that the commit gives.
-func (b binder) bindAsyncReturning(items []*syntax.SelectItem, s Stream) (Returning, []bool, error) {
+func (b eventBinder) bindAsyncReturning(items []*syntax.SelectItem, s Stream) (Returning, []bool, error) {
 	if items == nil {
 		return Returning{}, nil, nil
 	}
@@ -901,23 +902,22 @@ func (b binder) bindAsyncReturning(items []*syntax.SelectItem, s Stream) (Return
 // commit gives. The statement evaluates such an item at the commit, when no
 // statement runs, so it must not run a subquery, follow a path, or call a
 // volatile function: such an item fails with INVALID_REQUEST.
-func (b binder) committedReturning(items []*syntax.SelectItem, r *relation, committed []int) (Returning, []bool, error) {
+func (b eventBinder) committedReturning(items []*syntax.SelectItem, r *relation, committed []int) (Returning, []bool, error) {
 	return b.returningOf(items, r, committed, nil)
 }
 
 // returningOf binds the items of RETURNING as committedReturning does, and
 // fails with INVALID_REQUEST on an item that reads one of the columns
 // refused, whose values the statement does not have.
-func (b binder) returningOf(items []*syntax.SelectItem, r *relation, committed, refused []int) (Returning, []bool, error) {
+func (b eventBinder) returningOf(items []*syntax.SelectItem, r *relation, committed, refused []int) (Returning, []bool, error) {
 	sc := newScope(nil)
 	sc.put(r)
-	b.returning = true
 	var out Returning
 	var deferred []bool
 	for _, item := range items {
 		sc.level.reads = map[int]bool{}
-		subqueries, paths := len(b.subqueries), len(b.paths)
-		c, _, xs, _, err := b.selectItems([]*syntax.SelectItem{item}, sc)
+		subqueries, paths := len(b.s.out.subqueries), len(b.s.out.paths)
+		res, err := queryBinder(b).selectItems([]*syntax.SelectItem{item}, sc, false)
 		if err != nil {
 			return Returning{}, nil, err
 		}
@@ -926,7 +926,7 @@ func (b binder) returningOf(items []*syntax.SelectItem, r *relation, committed, 
 				return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d reads _seq, _visible_at, or _receipt, which the receiver of the event gives later or the event does not have", item.At))
 			}
 		}
-		for _, x := range xs {
+		for _, x := range res.items {
 			d := false
 			for _, slot := range committed {
 				localSlot, isLocal := x.LocalSlot()
@@ -934,13 +934,13 @@ func (b binder) returningOf(items []*syntax.SelectItem, r *relation, committed, 
 					d = true
 				}
 			}
-			if d && (x.Volatile || len(b.subqueries) > subqueries || len(b.paths) > paths) {
+			if d && (x.Volatile || len(b.s.out.subqueries) > subqueries || len(b.s.out.paths) > paths) {
 				return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the item of RETURNING at the offset %d reads a column whose value the commit gives, such as _seq, with a subquery, a path, or a volatile function; compute it from the values that the statement returns", item.At))
 			}
 			deferred = append(deferred, d)
 		}
-		out.Columns = append(out.Columns, c...)
-		out.Items = append(out.Items, xs...)
+		out.Columns = append(out.Columns, res.cols...)
+		out.Items = append(out.Items, res.items...)
 	}
 	sc.level.reads = nil
 	return out, deferred, nil

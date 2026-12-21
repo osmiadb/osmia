@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -221,7 +222,7 @@ func (scalars) TimeBucket(functions.Signature) scalarKernel {
 		if hasOrigin {
 			o, ts := c.args[2].typ.NonNull(), c.args[1].typ.NonNull()
 			if o.Kind() == types.Nominal && !o.Equal(ts) {
-				return nil, mismatch(c.written[2].Pos(), dberr.Sprintf("the function time_bucket takes an origin of the type of its argument 2 or TIMESTAMP, and the origin has the type %s and the argument 2 the type %s", dberr.IdentOf(o), dberr.IdentOf(ts)))
+				return nil, typerule.Mismatch(c.written[2].Pos(), dberr.Sprintf("the function time_bucket takes an origin of the type of its argument 2 or TIMESTAMP, and the origin has the type %s and the argument 2 the type %s", dberr.IdentOf(o), dberr.IdentOf(ts)))
 			}
 		}
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
@@ -241,7 +242,7 @@ func (scalars) TimeBucket(functions.Signature) scalarKernel {
 // originParam reads again the argument 2 of the call c of time_bucket, a
 // parameter of the base type TIMESTAMP, with the nominal type of the origin
 // of c, so that the parameter and the result have the type of the origin.
-func (b binder) originParam(c *call, sc *scope) error {
+func (b callBinder) originParam(c *call, sc *scope) error {
 	if len(c.args) < 3 || c.args[1] == nil || c.args[2] == nil {
 		return nil
 	}
@@ -249,7 +250,7 @@ func (b binder) originParam(c *call, sc *scope) error {
 	if _, ok := c.written[1].(*syntax.Param); !ok || o.Kind() != types.Nominal || c.args[1].typ.NonNull().Kind() != types.Timestamp {
 		return nil
 	}
-	x, err := b.compileAs(c.written[1], sc, expect{t: o})
+	x, err := exprBinder(b).compileAs(c.written[1], sc, typerule.Expect{T: o})
 	if err != nil {
 		return err
 	}

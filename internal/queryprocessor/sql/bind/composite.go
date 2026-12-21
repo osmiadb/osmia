@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"hash/maphash"
 	"slices"
-	"sort"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -23,23 +24,8 @@ import (
 // Struct, the part is NULL, also when it is an Array or a Map. NULL alone
 // has NULL parts.
 
-// orNone returns the type of a value of the type t, or of NULL: Nullable(t),
-// and t for a Nullable type. A type with a part without a type, of a
-// parameter, stays t, as Nullable takes only whole types.
-func orNone(t types.Type) types.Type {
-	if t.Complete() && !t.Nullable() {
-		t, _ = types.NullableOf(t)
-	}
-	return t
-}
-
-// indexRule returns the rule of the postfix operator []: [i] of an Array,
-// and [k] of a Map.
-func indexRule() (postfixRule, error) { return index, nil }
-
 // index checks the step s, [i] or [k], after a value of the type t.
-func index(b binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
-	// The other kinds have no [].
+func index(b exprBinder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
 	switch t.Kind() {
 	case types.Array:
 		return b.element(t, s, sc)
@@ -55,23 +41,20 @@ func index(b binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.Ty
 		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
 		types.Interval, types.JSON, types.Struct, types.Nominal:
 	}
-	return foldStep{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator [] takes an Array or a Map, and its operand has the type %s", dberr.IdentOf(t)))
+	return foldStep{}, types.Type{}, typerule.Mismatch(s.At, dberr.Sprintf("the operator [] takes an Array or a Map, and its operand has the type %s", dberr.IdentOf(t)))
 }
 
-// element checks the subscript [i] of an Array of the type t. i is an
-// INT64, and counts from 1. A NULL Array and a NULL i give NULL, before the
-// check of the range of i.
-func (b binder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
-	i, err := b.compileAs(s.Y, sc, expect{t: types.Of(types.Int64)})
+func (b exprBinder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
+	i, err := b.compileAs(s.Y, sc, typerule.Expect{T: types.Of(types.Int64)})
 	if err != nil {
 		return foldStep{}, types.Type{}, err
 	}
-	if !isNull(i.typ) && i.typ.Kind() != types.Int64 {
-		return foldStep{}, types.Type{}, mismatch(s.Y.Pos(), dberr.Sprintf("the subscript of an Array has the type %s, and this subscript has the type %s", dberr.IdentOf(types.Of(types.Int64)), dberr.IdentOf(i.typ)))
+	if !typerule.IsNull(i.typ) && i.typ.Kind() != types.Int64 {
+		return foldStep{}, types.Type{}, typerule.Mismatch(s.Y.Pos(), dberr.Sprintf("the subscript of an Array has the type %s, and this subscript has the type %s", dberr.IdentOf(types.Of(types.Int64)), dberr.IdentOf(i.typ)))
 	}
 	typ := t.Elem()
-	if t.Nullable() || i.typ.Nullable() || isNull(i.typ) {
-		typ = orNone(typ)
+	if t.Nullable() || i.typ.Nullable() || typerule.IsNull(i.typ) {
+		typ = typerule.OrNone(typ)
 	}
 	at := s.At
 	return foldStep{y: i, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
@@ -86,22 +69,18 @@ func (b binder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, types
 	}}, typ, nil
 }
 
-// entry checks the key [k] of a Map of the type t. k has the type of the
-// keys. A missing key, a NULL Map, and a NULL k give NULL.
-func (b binder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
-	// k is compared with the keys and is not stored, so a number keeps its
-	// own digits, as in a comparison.
-	k, err := b.compileAs(s.Y, sc, expect{t: t.Key(), compare: true})
+func (b exprBinder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
+	k, err := b.compileAs(s.Y, sc, typerule.Expect{T: t.Key(), Compare: true})
 	if err != nil {
 		return foldStep{}, types.Type{}, err
 	}
-	if !isNull(k.typ) && !alike(t.Key(), k.typ) {
-		return foldStep{}, types.Type{}, mismatch(s.Y.Pos(), dberr.Sprintf("the key has the type %s, and the Map has keys of the type %s", dberr.IdentOf(k.typ), dberr.IdentOf(t.Key())))
+	if !typerule.IsNull(k.typ) && !typerule.Alike(t.Key(), k.typ) {
+		return foldStep{}, types.Type{}, typerule.Mismatch(s.Y.Pos(), dberr.Sprintf("the key has the type %s, and the Map has keys of the type %s", dberr.IdentOf(k.typ), dberr.IdentOf(t.Key())))
 	}
-	typ := orNone(t.Value())
+	typ := typerule.OrNone(t.Value())
 	return foldStep{y: k, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
 		if !v.IsNull() && !w.IsNull() {
-			if i, ok := findKey(v, w); ok {
+			if i, ok := opkernel.FindKey(v, w); ok {
 				_, value := v.Entry(i)
 				return value, nil
 			}
@@ -110,25 +89,7 @@ func (b binder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.T
 	}}, typ, nil
 }
 
-// findKey returns the index of the entry of the Map m whose key is k, and
-// whether m has the key. It searches the entries, which are in the order of
-// their keys.
-func findKey(m, k types.Value) (int, bool) {
-	n := m.Entries()
-	i := sort.Search(n, func(i int) bool {
-		key, _ := m.Entry(i)
-		return types.Compare(key, k) >= 0
-	})
-	if i < n {
-		key, _ := m.Entry(i)
-		return i, types.Compare(key, k) == 0
-	}
-	return i, false
-}
-
-// fieldRule is the rule of the postfix operator .name: the field of a
-// Struct.
-func fieldRule(_ binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
+func fieldRule(_ exprBinder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
 	read, typ, err := field(t, s.Name)
 	if err != nil {
 		return foldStep{}, types.Type{}, err
@@ -136,14 +97,7 @@ func fieldRule(_ binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types
 	return foldStep{apply: func(v, _ types.Value, _ *Env) (types.Value, error) { return read(v), nil }}, typ, nil
 }
 
-// field returns the function that reads the field name from a value of the
-// type t, a Struct, and the type of the field. A field of a Nullable Struct
-// has the type that orNone gives, and a NULL Struct gives NULL. The field
-// of NULL alone is NULL alone. A name that the type
-// does not have fails with TYPE_MISMATCH: a field is a part of the type,
-// not an object of the catalog.
 func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, types.Type, error) {
-	// The other kinds have no field.
 	switch t.Kind() {
 	case 0:
 		return func(types.Value) types.Value { return types.Null() }, types.Type{}, nil
@@ -151,7 +105,7 @@ func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, typ
 	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
 		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
 		types.Interval, types.JSON, types.Array, types.Map, types.Nominal:
-		return nil, types.Type{}, mismatch(name.At, dberr.Sprintf("the operator . takes a Struct, and its operand has the type %s", dberr.IdentOf(t)))
+		return nil, types.Type{}, typerule.Mismatch(name.At, dberr.Sprintf("the operator . takes a Struct, and its operand has the type %s", dberr.IdentOf(t)))
 	}
 	for i, f := range t.Fields() {
 		if f.Name != name.Name {
@@ -159,7 +113,7 @@ func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, typ
 		}
 		typ := f.Type
 		if t.Nullable() {
-			typ = orNone(typ)
+			typ = typerule.OrNone(typ)
 		}
 		return func(v types.Value) types.Value {
 			if v.IsNull() {
@@ -168,7 +122,7 @@ func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, typ
 			return v.Fields()[i]
 		}, typ, nil
 	}
-	return nil, types.Type{}, mismatch(name.At, dberr.Sprintf("the type %s has no field %s", dberr.IdentOf(t), dberr.IdentOf(name)))
+	return nil, types.Type{}, typerule.Mismatch(name.At, dberr.Sprintf("the type %s has no field %s", dberr.IdentOf(t), dberr.IdentOf(name)))
 }
 
 // LengthArray is the kernel of length(arr): the number of the elements of
@@ -196,14 +150,12 @@ func (scalars) LengthMap(functions.Signature) scalarKernel {
 func (scalars) MapContainsKey(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
-			_, ok := findKey(vs[0], vs[1])
+			_, ok := opkernel.FindKey(vs[0], vs[1])
 			return types.BoolValue(ok), nil
 		})
 	}
 }
 
-// MapKeys is the kernel of map_keys(m): the keys of the Map m, in their
-// order.
 func (scalars) MapKeys(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		return c.expr(func(vs argValues, env *Env) (types.Value, error) {
@@ -216,7 +168,7 @@ func (scalars) MapKeys(functions.Signature) scalarKernel {
 				keys[i], _ = m.Entry(i)
 			}
 			out := types.ArrayValue(keys)
-			if err := checkComputed(account.ValueMemorySize(out), dberr.Sprintf("the function map_keys"), c.at); err != nil {
+			if err := opkernel.CheckComputed(account.ValueMemorySize(out), dberr.Sprintf("the function map_keys"), c.at); err != nil {
 				return types.Value{}, err
 			}
 			return out, nil

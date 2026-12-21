@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -553,7 +554,7 @@ func TestABareNamedItemTakesTheTypeOfItsName(t *testing.T) {
 			t.Errorf("bind %q (paginated %t): $x is %+v and the columns %v, want %s and %v", c.sql, c.paginated, b.Params, cols, c.typ, c.cols)
 		}
 		for i, k := range q.Order {
-			if k.Value.eval == nil && isNull(k.Value.typ) {
+			if k.Value.eval == nil && typerule.IsNull(k.Value.typ) {
 				t.Errorf("bind %q (paginated %t): the key %d of ORDER BY is the unbound item %+v", c.sql, c.paginated, i, k.Value)
 			}
 		}

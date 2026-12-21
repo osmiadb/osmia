@@ -7,6 +7,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
@@ -31,9 +33,9 @@ func jsonRule(op syntax.BinaryOp) (postfixRule, error) {
 		name, read = dberr.Sprintf("->>"), valueResult
 	}
 	typ := read(jsonvalue.Doc{}, false).typ
-	return func(_ binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
-		if !isNull(t) && t.Kind() != types.JSON {
-			return foldStep{}, types.Type{}, mismatch(s.At, dberr.Sprintf("the operator %s takes a JSON, and its operand has the type %s", name, dberr.IdentOf(t)))
+	return func(_ exprBinder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
+		if !typerule.IsNull(t) && t.Kind() != types.JSON {
+			return foldStep{}, types.Type{}, typerule.Mismatch(s.At, dberr.Sprintf("the operator %s takes a JSON, and its operand has the type %s", name, dberr.IdentOf(t)))
 		}
 		// The parser takes only a string literal after the operator.
 		path := jsonvalue.Path{{Key: s.Y.(*syntax.Literal).Text.Raw()}}
@@ -60,7 +62,7 @@ type readResult struct {
 // valueResult is the result of json_value: the text of the scalar found,
 // and NULL for null, an object, an array, and no match.
 func valueResult(found jsonvalue.Doc, ok bool) readResult {
-	r := readResult{typ: scalar(types.String, true)}
+	r := readResult{typ: typerule.Scalar(types.String, true)}
 	if ok {
 		if text, scalar := jsonvalue.Scalar(found.Text()); scalar {
 			r.v = types.StringValue(text)
@@ -69,19 +71,15 @@ func valueResult(found jsonvalue.Doc, ok bool) readResult {
 	return r
 }
 
-// queryResult is the result of json_query: the value found, and NULL for
-// no match.
 func queryResult(found jsonvalue.Doc, ok bool) readResult {
-	r := readResult{typ: scalar(types.JSON, true)}
+	r := readResult{typ: typerule.Scalar(types.JSON, true)}
 	if ok {
 		r.v = types.JSONValue(found)
 	}
 	return r
 }
 
-// compileJSONParamPostfix compiles a postfix chain whose first operand is '?'
-// followed by '->' or '->>', inferring JSON for '?'.
-func (b binder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
+func (b exprBinder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error) {
 	rules := make([]postfixRule, len(e.Steps))
 	for i := len(e.Steps) - 1; i >= 0; i-- {
 		rule, err := postfixRuleOf(e.Steps[i].Op)
@@ -90,7 +88,7 @@ func (b binder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error
 		}
 		rules[i] = rule
 	}
-	first, err := b.compileAs(e.First, sc, expect{t: types.Of(types.JSON)})
+	first, err := b.compileAs(e.First, sc, typerule.Expect{T: types.Of(types.JSON)})
 	if err != nil {
 		return nil, err
 	}
@@ -103,34 +101,6 @@ func (b binder) compileJSONParamPostfix(e *syntax.Fold, sc *scope) (*Expr, error
 		}
 	}
 	return folded(typ, first, steps), nil
-}
-
-// noJSON says why a value of the type t has no value of JSON, or returns
-// "" when it has one. A part without a type, such as the elements of
-// ARRAY[], has no value, so it needs none.
-func noJSON(t types.Type) string {
-	switch t.Kind() {
-	case types.Array:
-		return noJSON(t.Elem())
-	case types.Map:
-		if k := t.Key().ValueType().Kind(); k != 0 && k != types.String {
-			return "only a Map with STRING keys has a value of JSON, an object"
-		}
-		return noJSON(t.Value())
-	case types.Struct:
-		for _, f := range t.Fields() {
-			if f.Name == "" {
-				return "the fields of the Struct have no names, the keys of the object"
-			}
-			if why := noJSON(f.Type); why != "" {
-				return why
-			}
-		}
-	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
-		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
-		types.Interval, types.JSON, types.Nominal:
-	}
-	return ""
 }
 
 // pathOf returns the function that reads the path of the argument i of the
@@ -233,7 +203,7 @@ func (scalars) JsonSet(functions.Signature) scalarKernel {
 			if perr != nil {
 				return types.Value{}, perr.DBError(dberr.Sprintf("the function json_set at the offset %d cannot set the value: the path", at))
 			}
-			if err := checkComputed(account.BytesMemorySize(len(out.Text())), dberr.Sprintf("the function json_set"), at); err != nil {
+			if err := opkernel.CheckComputed(account.BytesMemorySize(len(out.Text())), dberr.Sprintf("the function json_set"), at); err != nil {
 				return types.Value{}, err
 			}
 			return types.JSONValue(out), nil
@@ -278,7 +248,7 @@ type builder struct {
 func (bd *builder) value(v types.Value, t types.Type) error {
 	n := len(bd.buf)
 	bd.buf = cast.AppendJSON(bd.buf, v, t)
-	if err := checkComputed(account.BytesMemorySize(len(bd.buf)), dberr.Sprintf("the function %s", bd.name), bd.at); err != nil {
+	if err := opkernel.CheckComputed(account.BytesMemorySize(len(bd.buf)), dberr.Sprintf("the function %s", bd.name), bd.at); err != nil {
 		return err
 	}
 	return bd.env.Step(len(bd.buf) - n)

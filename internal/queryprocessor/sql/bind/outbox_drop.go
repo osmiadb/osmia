@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -31,12 +32,12 @@ func BindDropOutbox(p *syntax.Parsed, c Catalog) (*DropOutbox, ParamTable, error
 	if !ok {
 		return nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("expected %s, found %s", dberr.IdentOf(statements.DropOutbox), dberr.IdentOf(p.Statement.Kind())))
 	}
-	b := newBinder(configOf(p, c, Request{}), p.Params)
-	out, err := b.bindDropOutbox(s)
+	b := newBinder(configOf(c, Request{}), p.ParamNames, p.Params)
+	out, err := ddlBinder(b).bindDropOutbox(s)
 	if err != nil {
 		return nil, nil, err
 	}
-	params, err := b.paramTable()
+	params, err := b.s.out.paramTable()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -56,17 +57,17 @@ func BindDropOutbox(p *syntax.Parsed, c Catalog) (*DropOutbox, ParamTable, error
 // TO, it is a Stream or a Queue of the receiver: one without TENANT KEY for
 // GLOBAL, and one with TENANT KEY of the tenant type for TENANT. Another
 // target fails with INVALID_REQUEST.
-func (b binder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
+func (b ddlBinder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 	out := &DropOutbox{To: s.To}
 	if s.TenantType != nil {
-		if _, _, err := namespace(s.TenantType.Schema, b.catalog.Uses); err != nil {
+		if _, _, err := namespace(s.TenantType.Schema, b.s.cfg.catalog.Uses); err != nil {
 			return nil, err
 		}
 		if name := s.TenantType.Name.Name; isBuiltInTypeName(name) {
 			upper, _ := builtInTypeUpperMsg(name)
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type of DROP OUTBOX is the built-in type %s; name a tenant type, which CREATE TENANT TYPE defines", upper))
 		}
-		nt, _, nsName, err := nominalTypeDesc(s.TenantType, b.catalog.Uses)
+		nt, _, nsName, err := nominalTypeDesc(s.TenantType, b.s.cfg.catalog.Uses)
 		if err != nil {
 			return nil, err
 		}
@@ -75,7 +76,7 @@ func (b binder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s of DROP OUTBOX is not a tenant type; name a tenant type, which CREATE TENANT TYPE defines", fullID))
 		}
 		typ := types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: nsName, Name: s.TenantType.Name.Name, IsTenant: true}, nt.Base)
-		x, err := b.compileAs(s.Tenant, &scope{}, expect{t: typ})
+		x, err := exprBinder(b).compileAs(s.Tenant, &scope{}, typerule.Expect{T: typ})
 		if err != nil {
 			return nil, err
 		}
@@ -83,14 +84,14 @@ func (b binder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the tenant of DROP OUTBOX at the offset %d has a subquery; write a constant expression or a parameter", s.Tenant.Pos()))
 		}
 		if !typ.Accepts(x.typ) {
-			return nil, mismatch(s.Tenant.Pos(), dberr.Sprintf("the tenant of DROP OUTBOX takes the tenant type %s, and the expression has the type %s", fullID, dberr.IdentOf(x.typ)))
+			return nil, typerule.Mismatch(s.Tenant.Pos(), dberr.Sprintf("the tenant of DROP OUTBOX takes the tenant type %s, and the expression has the type %s", fullID, dberr.IdentOf(x.typ)))
 		}
 		out.TenantType, out.Tenant = ids.TenantTypeID(nt.ID), x
 	}
 	if s.On == nil {
 		return out, nil
 	}
-	target, err := b.asyncTarget(s.On, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
+	target, err := eventBinder(b).asyncTarget(s.On, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err
 	}

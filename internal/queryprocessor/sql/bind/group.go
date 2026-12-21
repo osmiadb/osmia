@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -69,7 +70,7 @@ type grouping struct {
 // after AS: the key is the expression of the item, and the name reads the
 // key in the clauses after GROUP BY. Two items with the name fail with
 // INVALID_REQUEST.
-func (b binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, error) {
+func (b queryBinder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, error) {
 	aggregates := slices.ContainsFunc(s.Items, func(item *syntax.SelectItem) bool {
 		return item.Expr != nil && callsAggregate(item.Expr)
 	})
@@ -90,7 +91,7 @@ func (b binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, erro
 				g.keys[i], g.aliases[i] = item.Expr, ref.Parts[0].Name
 			}
 		}
-		x, err := b.compile(g.keys[i], sc)
+		x, err := exprBinder(b).compile(g.keys[i], sc)
 		if err != nil {
 			return nil, err
 		}
@@ -106,7 +107,7 @@ func (b binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, erro
 	grouped.group = g
 	if s.Having != nil {
 		var err error
-		if out.Having, err = b.condition(s.Having, &grouped, "HAVING"); err != nil {
+		if out.Having, err = exprBinder(b).condition(s.Having, &grouped, "HAVING"); err != nil {
 			return nil, err
 		}
 	}
@@ -250,7 +251,7 @@ func callsAggregate(e syntax.Expr) bool {
 		case *syntax.Query:
 			return syntax.WalkSkip
 		case *syntax.Call:
-			f, ok := functions.Lookup(lowerASCII(n.Name.Name))
+			f, ok := functions.Lookup(typerule.LowerASCII(n.Name.Name))
 			if ok && f.Kind() == functions.KindAggregate {
 				found = true
 				return syntax.WalkStop

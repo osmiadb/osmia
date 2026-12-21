@@ -48,7 +48,8 @@
 //     namespace system in FROM.
 //   - subquery.go: the subqueries, how an expression runs one, ARRAY(<query>),
 //     and IN (<query>).
-//   - path.go: LINK path traversal and multi-field projections .(...).
+//   - path.go and path_project.go: LINK path traversal and multi-field
+//     projections .(...).
 //   - returning.go: RETURNING, and the query of INSERT ... SELECT.
 //   - stream.go: the Streams in FROM, the DDL of the Streams, TRUNCATE
 //     STREAM, and EMIT, whose parts are the items of a query.
@@ -77,6 +78,10 @@
 //     json.go (-> and ->>).
 //   - composite.go, json.go, strings.go, and timeid.go: the functions of
 //     their areas.
+//   - internal/opkernel: stateless arithmetic, comparison, string, and LIKE
+//     kernels and operator form tables.
+//   - internal/typerule: stateless literal parsing, type coercion,
+//     unification, operator-operand rules, and function arity/result rules.
 //   - call.go: the check of a call, and the rules of the types of the
 //     arguments and of the results. kinds.go: the types of the lists.
 //   - aggregate.go: the kernels of the aggregate functions.
@@ -95,9 +100,10 @@
 //   - OptionalID is a 0-based index into Bound.Optionals. An absent optional
 //     item is opt.None[OptionalID]().
 //   - SemiJoinID uniquely identifies a SemiJoin within one bound statement.
-//   - Bind-only working maps in bindAccumulator (subqueryGates, pathGates,
-//     and semiMakers) are cleared before Bind returns. statement clears
-//     semiMakers, and resolveOptional clears subqueryGates and pathGates.
+//   - Bind-only gating maps (subqueryGates, pathGates, pathByKey, and
+//     optionalAt) live on passGates for the duration of one Bind call, and
+//     top-level WHERE semi-join candidate closures live on a local semiScope
+//     inside where. Neither is stored on stmtOutput or cleared manually.
 //   - EvalExpr is a one-pointer runtime evaluation wrapper around *Expr with no
 //     exported fields and no method exposing the bound AST. Optional runtime
 //     expressions use opt.Val[EvalExpr].
@@ -458,20 +464,38 @@ func (*CreateType) bound()    {}
 func (*DropType) bound()      {}
 func (*Nothing) bound()       {}
 
-// binder binds one statement. It is a small value: a method that changes
-// the context of the expressions that it checks changes its own copy, and
-// passes the copy on to the methods that it calls. So the context of an
-// expression reaches the expressions inside it, and goes back to its value
-// when the method returns, without a save and a restore.
-type binder struct {
-	bindConfig
-	*bindAccumulator
-	exprCtx
+// bindState holds the immutable configuration, statement-wide outputs, local
+// bind-pass gating maps, and lexical expression context shared across the
+// phase-segregated binder receivers.
+type bindState struct {
+	cfg  bindConfig
+	out  *stmtOutput
+	pass *passGates
+	ec   exprCtx
 }
 
+func (s bindState) withoutSemis() bindState {
+	s.ec.semis = nil
+	return s
+}
+
+// Phase-segregated binder receivers share bindState layout without embedding
+// so each domain keeps a narrow method namespace.
+type (
+	stmtBinder  struct{ s bindState }
+	ddlBinder   struct{ s bindState }
+	alterBinder struct{ s bindState }
+	dmlBinder   struct{ s bindState }
+	eventBinder struct{ s bindState }
+	queryBinder struct{ s bindState }
+	exprBinder  struct{ s bindState }
+	callBinder  struct{ s bindState }
+	pathBinder  struct{ s bindState }
+)
+
 // bindConfig is what the request and the parser give the bind of a
-// statement. Only query and readOnly change, on a copy of the binder for
-// the statement inside EXPLAIN.
+// statement. Only query and readOnly change, on a copy for the statement
+// inside EXPLAIN.
 type bindConfig struct {
 	catalog   Catalog
 	scope     TenantScope
@@ -479,73 +503,63 @@ type bindConfig struct {
 	paginated bool
 	// readOnly is the ReadOnly of the request.
 	readOnly bool
+}
+
+// stmtOutput holds only outputs that belong to the bound statement. It grows
+// monotonically while binding proceeds and holds no bind-only scratch maps.
+type stmtOutput struct {
 	// paramIDs holds the ParamID of each '$<name>' of the statement by its
 	// name: the index of the name in the order of the first occurrences of
 	// the names in the text. paramNames holds the names by their ParamIDs.
 	paramIDs   map[string]int
 	paramNames []string
-}
-
-// bindAccumulator holds what the bind of a statement collects from its
-// parts. It only grows while the binder binds the statement: each part of
-// the text, which the binder checks once, adds to it once.
-type bindAccumulator struct {
 	// crossTargets counts the objects that a CROSS TENANT query reads
 	// across tenants: the TENANT KEY tables, the Streams, the DLQs, and the
 	// system views of the tenants.
 	crossTargets int
-	// deferred holds bare '?' SELECT items keyed by query level until
-	// bindUnion resolves or rejects them.
-	deferred map[*level][]deferredParam
 	// subqueries holds the subqueries of the statement so far, paths its
 	// paths, usedTypes the nominal types referenced directly (CAST, unnest),
-	// and usedLinks the table-level LINKs traversed by the statement. A
-	// subquery or a path that no place of the statement runs, as one of a
-	// query of WITH that no item of FROM names, leaves them when the
-	// statement ends.
+	// and usedLinks the table-level LINKs traversed by the statement.
 	subqueries []*BoundSubquery
 	paths      []*Path
 	usedTypes  []UsedType
 	usedLinks  []UsedLink
 	// params holds the spec of each occurrence of a parameter, by its
 	// index, itemOf the OPTIONAL item of the occurrence (or None outside every
-	// item), and met whether the binder met the occurrence. occurrences holds
-	// the indexes of the occurrences of each name that the binder met, once
-	// each, by its ParamID. The binder can check an occurrence again, as the
-	// key of a GROUP BY: the occurrence then takes the spec and the item of
-	// the last check.
+	// item), and met whether binding met the occurrence. occurrences holds
+	// the indexes of the occurrences of each name met so far, once each, by
+	// its ParamID.
 	params      []ParamSpec
 	itemOf      []opt.Val[OptionalID]
 	met         []bool
 	occurrences [][]int
 	// optionals holds the offset of each OPTIONAL item of the statement, in
-	// the order in which the binder meets them. optionalAt holds the 0-based
-	// OptionalID of each item by its offset: an item that the binder checks
-	// again stays one item.
-	optionals  []int
-	optionalAt map[int]OptionalID
-	// subqueryGates and pathGates hold bind-only reachability gates until
-	// resolveOptional discards them.
-	subqueryGates map[*BoundSubquery][]gate
-	pathGates     map[*Path][]gate
-	// semiMakers holds bind-only semi-join constructors until statement
-	// binding completes and discards them.
-	semiMakers map[*Expr]func() opt.Val[SemiJoin]
+	// the order met.
+	optionals []int
 	// nextSemi counts SemiJoinIDs assigned within this statement.
 	nextSemi SemiJoinID
 }
 
-// exprCtx is the context of the part of the statement that the binder
-// checks. A method that checks a part inside another sets it on its copy
-// of the binder.
+// passGates holds bind-only reachability gating maps, path deduplication
+// indexes, and OPTIONAL-item offset lookup for a single statement bind. It is
+// discarded when the bind call returns.
+type passGates struct {
+	subqueryGates map[*BoundSubquery][]gate
+	pathGates     map[*Path][]gate
+	pathByKey     map[pathKey]*Path
+	optionalAt    map[int]OptionalID
+}
+
+// exprCtx is the lexically scoped context of the expression currently being
+// bound. Methods that enter a nested context modify their own copy and pass it
+// downward without saving or restoring state.
+//
+//exhaustruct:enforce
 type exprCtx struct {
-	// cross is true while the binder checks a CROSS TENANT query, and
-	// excludingFenced while it checks a CROSS TENANT EXCLUDING FENCED
-	// query.
+	// cross is true while binding a CROSS TENANT query, and excludingFenced
+	// while binding a CROSS TENANT EXCLUDING FENCED query.
 	cross           bool
 	excludingFenced bool
-	// returning is true while binding a RETURNING list, which has no UNION.
-	returning bool
 	// insertLevel and insertSelects record the top-level query of an INSERT
 	// ... SELECT or of an EMIT, so that a standalone FROM unnest(...) with
 	// omitted column types can reverse-infer column types from the target
@@ -555,24 +569,27 @@ type exprCtx struct {
 	// inTarget is the static type of X of X IN (<query>) for the level of
 	// the query, when X was compiled before the query.
 	inTarget inTarget
-	// job is true while the binder checks the statement of START JOB.
+	// job is true while binding the statement of START JOB.
 	job bool
-	// deferRowLiteralErr is true while the binder checks the expressions of
-	// an input row of a statement with ON ROW ERROR SKIP: the failure of the
-	// value of a literal there fails the row, and not the statement.
-	deferRowLiteralErr bool
-	// optional is the 0-based OptionalID of the OPTIONAL item that the binder
-	// checks, or None outside every item.
+	// deferRowLiteral is true while binding the expressions of an input row
+	// of a statement with ON ROW ERROR SKIP: a literal value failure fails
+	// the row rather than the statement.
+	deferRowLiteral bool
+	// optional is the 0-based OptionalID of the OPTIONAL item being bound, or
+	// None outside every item.
 	optional opt.Val[OptionalID]
-	// in is the subquery whose query the binder checks, or nil outside
-	// every subquery.
+	// in is the subquery whose query is being bound, or nil outside every
+	// subquery.
 	in *BoundSubquery
-	// valueRow is the row of a multi-row VALUES, counted from 1, while the
-	// binder checks it, and 0 otherwise.
+	// valueRow is the row of a multi-row VALUES, counted from 1, while
+	// binding it, and 0 otherwise.
 	valueRow int
-	// rule is the rule of the expression that the definition of a table
-	// keeps, while the binder checks one, and nil otherwise.
+	// rule is the rule of the expression kept by a table definition while
+	// binding one, and nil otherwise.
 	rule *exprRule
+	// semis collects pure semi-join candidate closures for the top-level AND
+	// terms of the active WHERE clause, and is nil everywhere else.
+	semis *semiScope
 }
 
 // inTarget is the static type t of X of X IN (<query>) for the query level
@@ -582,32 +599,37 @@ type inTarget struct {
 	t  types.Type
 }
 
-// newBinder returns a binder of the configuration cfg with an empty
-// accumulator for a statement with params occurrences of parameters.
-func newBinder(cfg bindConfig, params int) binder {
-	return binder{bindConfig: cfg, bindAccumulator: &bindAccumulator{
-		params:      make([]ParamSpec, params),
-		itemOf:      make([]opt.Val[OptionalID], params),
-		met:         make([]bool, params),
-		occurrences: make([][]int, len(cfg.paramNames)),
+// newBinder returns a stmtBinder of configuration cfg with an empty statement
+// output accumulator and local passGates for a statement with params
+// parameter occurrences.
+func newBinder(cfg bindConfig, paramNames []string, params int) stmtBinder {
+	ids := make(map[string]int, len(paramNames))
+	for id, name := range paramNames {
+		ids[name] = id
+	}
+	return stmtBinder{s: bindState{
+		cfg: cfg,
+		out: &stmtOutput{
+			paramIDs:    ids,
+			paramNames:  paramNames,
+			params:      make([]ParamSpec, params),
+			itemOf:      make([]opt.Val[OptionalID], params),
+			met:         make([]bool, params),
+			occurrences: make([][]int, len(paramNames)),
+		},
+		pass: &passGates{},
 	}}
 }
 
-// configOf returns the configuration of the bind of the statement p in the
-// catalog c, with the request req.
-func configOf(p *syntax.Parsed, c Catalog, req Request) bindConfig {
-	ids := make(map[string]int, len(p.ParamNames))
-	for id, name := range p.ParamNames {
-		ids[name] = id
-	}
+// configOf returns the immutable request configuration for binding in catalog
+// c with request req.
+func configOf(c Catalog, req Request) bindConfig {
 	return bindConfig{
-		catalog:    c,
-		scope:      req.Scope,
-		query:      req.Query,
-		paginated:  req.Paginated,
-		readOnly:   req.ReadOnly,
-		paramIDs:   ids,
-		paramNames: p.ParamNames,
+		catalog:   c,
+		scope:     req.Scope,
+		query:     req.Query,
+		paginated: req.Paginated,
+		readOnly:  req.ReadOnly,
 	}
 }
 
@@ -625,7 +647,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 			return Bound{}, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
 		}
 	}
-	b := newBinder(configOf(p, c, req), p.Params)
+	b := newBinder(configOf(c, req), p.ParamNames, p.Params)
 	st, err := b.statement(p.Statement)
 	if err != nil {
 		return Bound{}, err
@@ -633,11 +655,11 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	if _, ok := st.(*Nothing); ok {
 		return Bound{Statement: st}, nil
 	}
-	params, err := b.paramTable()
+	params, err := b.s.out.paramTable()
 	if err != nil {
 		return Bound{}, err
 	}
-	optionals, err := b.optionalItems(params)
+	optionals, err := b.s.out.optionalItems(params)
 	if err != nil {
 		return Bound{}, err
 	}
@@ -646,54 +668,53 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 
 // statement binds the statement s with the function of its kind, and gives
 // it the subqueries, paths, used nominal types, and used links of the statement.
-func (b binder) statement(s syntax.Statement) (Statement, error) {
+func (b stmtBinder) statement(s syntax.Statement) (Statement, error) {
 	st, err := binders.Get(s.Kind())(b, s)
 	if err != nil {
 		return nil, err
 	}
 	st.nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink) {
-		b.semiMakers = nil
-		b.prune()
-		b.resolveOptional()
-		return b.subqueries, b.paths, b.usedTypes, b.usedLinks
+		b.s.pass.prune(b.s.out)
+		b.s.pass.resolveOptional(b.s.out)
+		return b.s.out.subqueries, b.s.out.paths, b.s.out.usedTypes, b.s.out.usedLinks
 	})
 	return st, nil
 }
 
 // recordUsedType records a nominal type referenced directly by the statement
 // so execution marks it via tx.UseType for concurrent DROP TYPE conflict checks.
-func (b binder) recordUsedType(id catalog.ObjectID, schema, name string) {
+func (o *stmtOutput) recordUsedType(id catalog.ObjectID, schema, name string) {
 	if id == 0 {
 		return
 	}
-	for _, ut := range b.usedTypes {
+	for _, ut := range o.usedTypes {
 		if ut.ID == id {
 			return
 		}
 	}
-	b.usedTypes = append(b.usedTypes, UsedType{ID: id, Schema: schema, Name: name, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("type", name))})
+	o.usedTypes = append(o.usedTypes, UsedType{ID: id, Schema: schema, Name: name, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("type", name))})
 }
 
 // recordUsedLink records a LINK of a table, a Stream, or a Queue traversed by
 // the statement so execution marks it via tx.UseLink for concurrent DROP
 // LINK conflict checks.
-func (b binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, table, linkName string) {
+func (o *stmtOutput) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, table, linkName string) {
 	if tableID == 0 || linkID == 0 {
 		return
 	}
-	for _, ul := range b.usedLinks {
+	for _, ul := range o.usedLinks {
 		if ul.TableID == tableID && ul.LinkID == linkID {
 			return
 		}
 	}
-	b.usedLinks = append(b.usedLinks, UsedLink{TableID: tableID, LinkID: linkID, Table: table, LinkName: linkName, NameIdent: dberr.Qualified(qualifiedIdent(table), nameIdent("link", linkName))})
+	o.usedLinks = append(o.usedLinks, UsedLink{TableID: tableID, LinkID: linkID, Table: table, LinkName: linkName, NameIdent: dberr.Qualified(qualifiedIdent(table), nameIdent("link", linkName))})
 }
 
 // useTable returns the table name, which the statement only uses, in the
 // TenantScope of the request. It reads the names and the definition from
 // the catalog Uses. The definition is shared, so no stage changes it.
-func (b binder) useTable(name *syntax.ObjectName) (Table, error) {
-	t, schema, err := table(name, b.catalog.Uses)
+func (b stmtBinder) useTable(name *syntax.ObjectName) (Table, error) {
+	t, schema, err := table(name, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return Table{}, err
 	}
@@ -702,10 +723,10 @@ func (b binder) useTable(name *syntax.ObjectName) (Table, error) {
 	if err != nil {
 		return Table{}, err
 	}
-	b.readsAcross(across)
+	b.s.out.readsAcross(across)
 	return Table{
 		TableRef: catalog.TableRef{Def: t, Name: full, NameIdent: qualifiedIdent(full)},
-		Scoped:   b.scope.TenantType.IsSome(),
+		Scoped:   b.s.cfg.scope.TenantType.IsSome(),
 		Schema:   schema,
 		Object:   name.Name.Name,
 		As:       name.Name.Name,

@@ -8,7 +8,7 @@ import (
 )
 
 // bindFunc binds a statement of one kind.
-type bindFunc func(b binder, s syntax.Statement) (Statement, error)
+type bindFunc func(b stmtBinder, s syntax.Statement) (Statement, error)
 
 // binders holds the function that binds each kind of statement. A kind that
 // this server does not run binds with unbuilt. init sets it, because the
@@ -17,48 +17,48 @@ var binders statements.Table[bindFunc]
 
 func init() {
 	binders = statements.NewTable(statements.Cases[bindFunc]{
-		Select:                 typed(binder.bindSelect),
-		Explain:                typed(binder.bindExplain),
-		Insert:                 typed(binder.bindInsertAccess),
-		Update:                 typed(binder.bindUpdateAccess),
-		Delete:                 typed(binder.bindDeleteAccess),
-		TruncateTable:          typed(binder.bindTruncateTableAccess),
-		SetAutoIncrement:       typed(binder.bindSetAutoIncrement),
-		Emit:                   typed(binder.bindEmit),
-		Cancel:                 typed(binder.bindCancel),
-		Ack:                    typed(binder.bindSettle),
-		Nak:                    typed(binder.bindSettle),
-		Defer:                  typed(binder.bindSettle),
-		Term:                   typed(binder.bindSettle),
-		InsertIntoDeadLetters:  typed(binder.bindInsertDeadLetters),
-		RedriveFromDeadLetters: typed(binder.bindRedrive),
-		DeleteFromDeadLetters:  typed(binder.bindDeleteDeadLetters),
-		SeekConsumer:           typed(binder.bindSeek),
-		TruncateStream:         typed(binder.bindTruncateStream),
-		TruncateQueue:          typed(binder.bindTruncateQueue),
-		TriggerSchedule:        typed(binder.bindTriggerSchedule),
-		PurgeTenant:            typed(binder.bindPurgeTenant),
-		FenceTenant:            typed(binder.bindFenceTenant),
-		UnfenceTenant:          typed(binder.bindUnfenceTenant),
-		CreateSchema:           typed(binder.bindCreateSchema),
-		DropSchema:             typed(binder.bindDropSchema),
-		CreateType:             typed(binder.bindCreateType),
-		DropType:               typed(binder.bindDropType),
-		CreateTable:            typed(binder.bindCreateTable),
-		AlterTable:             typed(binder.bindAlterTable),
-		DropTable:              typed(binder.bindDropTable),
-		CreateStream:           typed(binder.bindCreateStream),
-		AlterStream:            typed(binder.bindAlterStream),
-		DropStream:             typed(binder.bindDropStream),
-		CreateQueue:            typed(binder.bindCreateQueue),
-		AlterQueue:             typed(binder.bindAlterQueue),
-		DropQueue:              typed(binder.bindDropQueue),
-		CreateConsumer:         typed(binder.bindCreateConsumer),
-		AlterConsumer:          typed(binder.bindAlterConsumer),
-		DropConsumer:           typed(binder.bindDropConsumer),
-		CreateSchedule:         typed(binder.bindCreateSchedule),
-		AlterSchedule:          typed(binder.bindAlterSchedule),
-		DropSchedule:           typed(binder.bindDropSchedule),
+		Select:                 queryStmt(queryBinder.bindSelect),
+		Explain:                topStmt(stmtBinder.bindExplain),
+		Insert:                 dmlStmt(dmlBinder.bindInsertAccess),
+		Update:                 dmlStmt(dmlBinder.bindUpdateAccess),
+		Delete:                 dmlStmt(dmlBinder.bindDeleteAccess),
+		TruncateTable:          dmlStmt(dmlBinder.bindTruncateTableAccess),
+		SetAutoIncrement:       dmlStmt(dmlBinder.bindSetAutoIncrement),
+		Emit:                   eventStmt(eventBinder.bindEmit),
+		Cancel:                 eventStmt(eventBinder.bindCancel),
+		Ack:                    eventStmt(eventBinder.bindSettle),
+		Nak:                    eventStmt(eventBinder.bindSettle),
+		Defer:                  eventStmt(eventBinder.bindSettle),
+		Term:                   eventStmt(eventBinder.bindSettle),
+		InsertIntoDeadLetters:  eventStmt(eventBinder.bindInsertDeadLetters),
+		RedriveFromDeadLetters: eventStmt(eventBinder.bindRedrive),
+		DeleteFromDeadLetters:  eventStmt(eventBinder.bindDeleteDeadLetters),
+		SeekConsumer:           eventStmt(eventBinder.bindSeek),
+		TruncateStream:         ddlStmt(ddlBinder.bindTruncateStream),
+		TruncateQueue:          ddlStmt(ddlBinder.bindTruncateQueue),
+		TriggerSchedule:        eventStmt(eventBinder.bindTriggerSchedule),
+		PurgeTenant:            dmlStmt(dmlBinder.bindPurgeTenant),
+		FenceTenant:            ddlStmt(ddlBinder.bindFenceTenant),
+		UnfenceTenant:          ddlStmt(ddlBinder.bindUnfenceTenant),
+		CreateSchema:           ddlStmt(ddlBinder.bindCreateSchema),
+		DropSchema:             ddlStmt(ddlBinder.bindDropSchema),
+		CreateType:             ddlStmt(ddlBinder.bindCreateType),
+		DropType:               ddlStmt(ddlBinder.bindDropType),
+		CreateTable:            ddlStmt(ddlBinder.bindCreateTable),
+		AlterTable:             alterStmt(alterBinder.bindAlterTable),
+		DropTable:              ddlStmt(ddlBinder.bindDropTable),
+		CreateStream:           ddlStmt(ddlBinder.bindCreateStream),
+		AlterStream:            alterStmt(alterBinder.bindAlterStream),
+		DropStream:             ddlStmt(ddlBinder.bindDropStream),
+		CreateQueue:            ddlStmt(ddlBinder.bindCreateQueue),
+		AlterQueue:             alterStmt(alterBinder.bindAlterQueue),
+		DropQueue:              ddlStmt(ddlBinder.bindDropQueue),
+		CreateConsumer:         ddlStmt(ddlBinder.bindCreateConsumer),
+		AlterConsumer:          ddlStmt(ddlBinder.bindAlterConsumer),
+		DropConsumer:           ddlStmt(ddlBinder.bindDropConsumer),
+		CreateSchedule:         ddlStmt(ddlBinder.bindCreateSchedule),
+		AlterSchedule:          ddlStmt(ddlBinder.bindAlterSchedule),
+		DropSchedule:           ddlStmt(ddlBinder.bindDropSchedule),
 		CreateRole:             unbuilt,
 		DropRole:               unbuilt,
 		Grant:                  unbuilt,
@@ -68,7 +68,7 @@ func init() {
 		CreateTokenIssuer:      unbuilt,
 		AlterTokenIssuer:       unbuilt,
 		DropTokenIssuer:        unbuilt,
-		StartJob:               typed(binder.bindStartJob),
+		StartJob:               topStmt(stmtBinder.bindStartJob),
 		PauseJob:               unbuilt,
 		ResumeJob:              unbuilt,
 		KillJob:                unbuilt,
@@ -90,20 +90,38 @@ func init() {
 	})
 }
 
-// typed returns the function that passes the statement to f as the type of
-// the syntax tree of its kind.
-func typed[S syntax.Statement](f func(b binder, s S) (Statement, error)) bindFunc {
-	return func(b binder, s syntax.Statement) (Statement, error) { return f(b, s.(S)) }
+func topStmt[S syntax.Statement](f func(b stmtBinder, s S) (Statement, error)) bindFunc {
+	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(b, s.(S)) }
+}
+
+func queryStmt[S syntax.Statement](f func(b queryBinder, s S) (Statement, error)) bindFunc {
+	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(queryBinder(b), s.(S)) }
+}
+
+func dmlStmt[S syntax.Statement](f func(b dmlBinder, s S) (Statement, error)) bindFunc {
+	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(dmlBinder(b), s.(S)) }
+}
+
+func eventStmt[S syntax.Statement](f func(b eventBinder, s S) (Statement, error)) bindFunc {
+	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(eventBinder(b), s.(S)) }
+}
+
+func ddlStmt[S syntax.Statement](f func(b ddlBinder, s S) (Statement, error)) bindFunc {
+	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(ddlBinder(b), s.(S)) }
+}
+
+func alterStmt[S syntax.Statement](f func(b alterBinder, s S) (Statement, error)) bindFunc {
+	return func(b stmtBinder, s syntax.Statement) (Statement, error) { return f(alterBinder(b), s.(S)) }
 }
 
 // unbuilt fails with UNIMPLEMENTED. It binds the statements of the kinds
 // that this server does not run.
-func unbuilt(_ binder, s syntax.Statement) (Statement, error) {
+func unbuilt(_ stmtBinder, s syntax.Statement) (Statement, error) {
 	return nil, notBuilt(dberr.Sprintf("this server does not run %s", dberr.IdentOf(s.Kind())))
 }
 
 // controlOnly fails with INVALID_REQUEST for operational control statements
 // bound outside Bind (for example, DROP OUTBOX via BindDropOutbox).
-func controlOnly(_ binder, s syntax.Statement) (Statement, error) {
+func controlOnly(_ stmtBinder, s syntax.Statement) (Statement, error) {
 	return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s is a statement of the class %s; send it with Control", dberr.IdentOf(s.Kind()), dberr.IdentOf(s.Kind().Class())))
 }

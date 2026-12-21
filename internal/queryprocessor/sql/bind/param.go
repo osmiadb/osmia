@@ -6,6 +6,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -70,7 +72,7 @@ func compatibleNonNull(dst, src types.Type, anyDecimal, baseArg bool) bool {
 		return true
 	case anyDecimal && dst.Kind() == types.Decimal && src.Kind() == types.Decimal:
 		return true
-	case baseArg && overBase(src, dst):
+	case baseArg && typerule.OverBase(src, dst):
 		return true
 	default:
 		return false
@@ -132,25 +134,25 @@ type deferredParam struct {
 // compileParam checks the parameter placeholder e where its place expects
 // want. It rejects any '?' whose complete type is not uniquely fixed from
 // static context with TYPE_MISMATCH at e.Pos().
-func (b binder) compileParam(e *syntax.Param, want expect) (*Expr, error) {
-	if err := b.rule.param(e.Pos()); err != nil {
+func (b exprBinder) compileParam(e *syntax.Param, want typerule.Expect) (*Expr, error) {
+	if err := b.s.ec.rule.param(e.Pos()); err != nil {
 		return nil, err
 	}
-	t := want.t.NonNull()
+	t := want.T.NonNull()
 	if !t.Complete() {
-		return nil, mismatch(e.Pos(), dberr.Sprintf("the parameter $%s has no type from its static context; write CAST($%s AS <type>)", dberr.IdentOf(e), dberr.IdentOf(e)))
+		return nil, typerule.Mismatch(e.Pos(), dberr.Sprintf("the parameter $%s has no type from its static context; write CAST($%s AS <type>)", dberr.IdentOf(e), dberr.IdentOf(e)))
 	}
 	if t.Kind() == types.Timestamp {
 		t = types.Of(types.Timestamp)
 	}
-	typ := orNone(t)
-	return b.bindParam(e, ParamSpec{Type: typ, anyDecimal: want.compare, baseArg: want.baseArg})
+	typ := typerule.OrNone(t)
+	return b.bindParam(e, ParamSpec{Type: typ, anyDecimal: want.Compare, baseArg: want.BaseArg})
 }
 
 // compileExactParam binds '?' directly inside CAST(? AS <type>) to to with
 // Exact: true, preserving nullability, DECIMAL digits, and TIMESTAMP zone.
-func (b binder) compileExactParam(p *syntax.Param, to types.Type) (*Expr, error) {
-	if err := b.rule.param(p.Pos()); err != nil {
+func (b exprBinder) compileExactParam(p *syntax.Param, to types.Type) (*Expr, error) {
+	if err := b.s.ec.rule.param(p.Pos()); err != nil {
 		return nil, err
 	}
 	return b.bindParam(p, ParamSpec{Type: to, Exact: true})
@@ -159,15 +161,15 @@ func (b binder) compileExactParam(p *syntax.Param, to types.Type) (*Expr, error)
 // bindParam records spec for the occurrence p of a parameter and returns its
 // bound expression, which reads the value of the parameter by its ParamID:
 // the index of its name in the order of the first occurrences of the names
-// in the text. An occurrence that the binder checks again replaces its spec.
-func (b binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
-	if p.Index < 0 || p.Index >= len(b.params) {
-		return nil, fmt.Errorf("bind: parameter index %d out of range (%d)", p.Index, len(b.params))
+// in the text. An occurrence that binding visits again replaces its spec.
+func (b exprBinder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
+	if p.Index < 0 || p.Index >= len(b.s.out.params) {
+		return nil, fmt.Errorf("bind: parameter index %d out of range (%d)", p.Index, len(b.s.out.params))
 	}
 	spec.Pos = p.Pos()
-	spec.ValueRow = b.valueRow
-	b.params[p.Index] = spec
-	id, err := b.paramOccurrence(p)
+	spec.ValueRow = b.s.ec.valueRow
+	b.s.out.params[p.Index] = spec
+	id, err := b.s.out.paramOccurrence(p, b.s.ec.optional)
 	if err != nil {
 		return nil, err
 	}
@@ -181,20 +183,20 @@ func (b binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 // paramOccurrence records the occurrence p of a named parameter, and
 // returns its ParamID. The name follows the rule of the names of objects,
 // or the statement fails with INVALID_VALUE.
-func (b binder) paramOccurrence(p *syntax.Param) (int, error) {
-	id, ok := b.paramIDs[p.Name]
+func (o *stmtOutput) paramOccurrence(p *syntax.Param, optional opt.Val[OptionalID]) (int, error) {
+	id, ok := o.paramIDs[p.Name]
 	if !ok {
 		return 0, fmt.Errorf("bind: the parameter at the offset %d has a name that the parser did not record", p.Pos())
 	}
-	if len(b.occurrences[id]) == 0 {
+	if len(o.occurrences[id]) == 0 {
 		if err := types.CheckName("parameter", p.Name); err != nil {
 			return 0, err
 		}
 	}
-	b.itemOf[p.Index] = b.optional
-	if !b.met[p.Index] {
-		b.met[p.Index] = true
-		b.occurrences[id] = append(b.occurrences[id], p.Index)
+	o.itemOf[p.Index] = optional
+	if !o.met[p.Index] {
+		o.met[p.Index] = true
+		o.occurrences[id] = append(o.occurrences[id], p.Index)
 	}
 	return id, nil
 }
@@ -203,28 +205,27 @@ func (b binder) paramOccurrence(p *syntax.Param) (int, error) {
 // by its ParamID, the unification of the specs of its occurrences in the
 // order of the text. A parameter with an occurrence outside every OPTIONAL
 // item is required: the request sends it.
-func (b binder) paramTable() (ParamTable, error) {
-	t := make(ParamTable, len(b.paramNames))
-	for id, name := range b.paramNames {
-		occ := b.sortedOccurrences(id)
+func (o *stmtOutput) paramTable() (ParamTable, error) {
+	t := make(ParamTable, len(o.paramNames))
+	for id, name := range o.paramNames {
+		occ := o.sortedOccurrences(id)
 		if len(occ) == 0 {
 			return nil, fmt.Errorf("bind: the binder met no occurrence of the parameter %d", id)
 		}
-		spec, err := b.unified(id, occ)
+		spec, err := o.unified(id, occ)
 		if err != nil {
 			return nil, err
 		}
-		required := slices.ContainsFunc(occ, func(i int) bool { return !b.itemOf[i].IsSome() })
+		required := slices.ContainsFunc(occ, func(i int) bool { return !o.itemOf[i].IsSome() })
 		t[id] = ParamEntry{Name: name, Ident: nameIdent("parameter", name), ParamSpec: spec, Required: required}
 	}
 	return t, nil
 }
 
 // sortedOccurrences returns the indexes of the occurrences of the
-// parameter of the ParamID id that the binder met, in the order of the
-// text.
-func (b binder) sortedOccurrences(id int) []int {
-	return slices.Sorted(slices.Values(b.occurrences[id]))
+// parameter of the ParamID id met so far, in the order of the text.
+func (o *stmtOutput) sortedOccurrences(id int) []int {
+	return slices.Sorted(slices.Values(o.occurrences[id]))
 }
 
 // optionalItems returns the OPTIONAL items of the statement, with the
@@ -234,22 +235,22 @@ func (b binder) sortedOccurrences(id int) []int {
 // omitted, and fails with INVALID_REQUEST. The item of ORDER BY SWITCH has
 // no control when the statement also requires its parameter: a request then
 // never omits it.
-func (b binder) optionalItems(t ParamTable) ([]OptionalItem, error) {
-	if len(b.optionals) == 0 {
+func (o *stmtOutput) optionalItems(t ParamTable) ([]OptionalItem, error) {
+	if len(o.optionals) == 0 {
 		return nil, nil
 	}
-	items := make([]OptionalItem, len(b.optionals))
-	for i, pos := range b.optionals {
+	items := make([]OptionalItem, len(o.optionals))
+	for i, pos := range o.optionals {
 		items[i].Pos = pos
 	}
-	for id, occ := range b.occurrences {
+	for id, occ := range o.occurrences {
 		for _, i := range occ {
-			item, ok := b.itemOf[i].Get()
+			item, ok := o.itemOf[i].Get()
 			if !ok {
 				continue
 			}
 			it := &items[item]
-			if b.params[i].sortSwitch {
+			if o.params[i].sortSwitch {
 				it.Switch = true
 			}
 			if !t[id].Required && !slices.Contains(it.Controls, id) {
@@ -268,11 +269,11 @@ func (b binder) optionalItems(t ParamTable) ([]OptionalItem, error) {
 
 // unified returns the unification of the specs of the occurrences occ, in
 // the order of the text, of the named parameter of the ParamID id.
-func (b binder) unified(id int, occ []int) (ParamSpec, error) {
-	spec := b.params[occ[0]]
+func (o *stmtOutput) unified(id int, occ []int) (ParamSpec, error) {
+	spec := o.params[occ[0]]
 	for _, i := range occ[1:] {
 		var err error
-		if spec, err = unifyParam(b.paramNames[id], spec, b.params[i]); err != nil {
+		if spec, err = unifyParam(o.paramNames[id], spec, o.params[i]); err != nil {
 			return ParamSpec{}, err
 		}
 	}
@@ -280,14 +281,13 @@ func (b binder) unified(id int, occ []int) (ParamSpec, error) {
 }
 
 // knownParam returns the unification of the specs of the occurrences of
-// the named parameter p that the binder met so far, and false when it met
-// none.
-func (b binder) knownParam(p *syntax.Param) (ParamSpec, bool, error) {
-	id, ok := b.paramIDs[p.Name]
-	if !ok || len(b.occurrences[id]) == 0 {
+// the named parameter p met so far, and false when none was met.
+func (o *stmtOutput) knownParam(p *syntax.Param) (ParamSpec, bool, error) {
+	id, ok := o.paramIDs[p.Name]
+	if !ok || len(o.occurrences[id]) == 0 {
 		return ParamSpec{}, false, nil
 	}
-	spec, err := b.unified(id, b.sortedOccurrences(id))
+	spec, err := o.unified(id, o.sortedOccurrences(id))
 	return spec, err == nil, err
 }
 
@@ -326,15 +326,15 @@ func unifySpecs(name string, a, b ParamSpec) (ParamSpec, error) {
 	case compatibleNonNull(bt, at, false, b.baseArg):
 		out.baseArg = false
 	default:
-		return ParamSpec{}, mismatch(b.Pos, dberr.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", nameIdent("parameter", name), dberr.IdentOf(b.Type), dberr.IdentOf(a.Type)))
+		return ParamSpec{}, typerule.Mismatch(b.Pos, dberr.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", nameIdent("parameter", name), dberr.IdentOf(b.Type), dberr.IdentOf(a.Type)))
 	}
 	switch {
 	case a.Exact && b.Exact && a.Type.Nullable() != b.Type.Nullable():
-		return ParamSpec{}, mismatch(b.Pos, dberr.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", nameIdent("parameter", name), dberr.IdentOf(b.Type), dberr.IdentOf(a.Type)))
+		return ParamSpec{}, typerule.Mismatch(b.Pos, dberr.Sprintf("the parameter $%s has the type %s here, and the type %s at an earlier place; one parameter has one type", nameIdent("parameter", name), dberr.IdentOf(b.Type), dberr.IdentOf(a.Type)))
 	case b.Exact:
-		out.Type, out.Exact = withNull(out.Type, b.Type.Nullable()), true
+		out.Type, out.Exact = typerule.WithNull(out.Type, b.Type.Nullable()), true
 	case a.Exact:
-		out.Type = withNull(out.Type, a.Type.Nullable())
+		out.Type = typerule.WithNull(out.Type, a.Type.Nullable())
 	}
 	out.RowIndexed = a.RowIndexed || b.RowIndexed
 	if a.ValueRow != b.ValueRow {
@@ -343,31 +343,11 @@ func unifySpecs(name string, a, b ParamSpec) (ParamSpec, error) {
 	return out, nil
 }
 
-// overBase reports whether m is a nominal type over the base type base.
-func overBase(m, base types.Type) bool {
-	if m.Kind() != types.Nominal {
-		return false
-	}
-	b, ok := m.BaseType()
-	return ok && b.Equal(base.NonNull())
-}
-
-// withNull returns t, Nullable when null is true and Nullable can wrap t.
-func withNull(t types.Type, null bool) types.Type {
-	if !null {
-		return t.NonNull()
-	}
-	if n, err := types.NullableOf(t.NonNull()); err == nil {
-		return n
-	}
-	return t
-}
-
-// compileForParam checks e in sc, providing expect{t: typ} only when e is a
+// compileForParam checks e in sc, providing Expect{T: typ} only when e is a
 // parameter placeholder so literal typing rules for the clause are unchanged.
-func (b binder) compileForParam(e syntax.Expr, sc *scope, typ types.Type) (*Expr, error) {
-	if rank(e) == paramOnly {
-		return b.compileAs(e, sc, expect{t: typ})
+func (b exprBinder) compileForParam(e syntax.Expr, sc *scope, typ types.Type) (*Expr, error) {
+	if typerule.Rank(e) == typerule.ParamOnly {
+		return b.compileAs(e, sc, typerule.Expect{T: typ})
 	}
 	return b.compile(e, sc)
 }

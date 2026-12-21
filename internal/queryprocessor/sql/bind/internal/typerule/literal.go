@@ -1,0 +1,358 @@
+package typerule
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
+)
+
+// LiteralResult is the sealed outcome of parsing a scalar literal.
+type LiteralResult interface {
+	literalResult()
+	accept(v literalResultVisitor)
+}
+
+// LiteralOK holds a successfully parsed literal value and static type.
+type LiteralOK struct {
+	Value types.Value
+	Type  types.Type
+}
+
+// LiteralValueErr holds a value-level failure for a literal with a known type,
+// which ON ROW ERROR SKIP defers until row evaluation.
+type LiteralValueErr struct {
+	Type types.Type
+	Err  error
+}
+
+// LiteralFatalErr holds a failure with no deferrable typed expression.
+type LiteralFatalErr struct {
+	Err error
+}
+
+func (LiteralOK) literalResult()       {}
+func (LiteralValueErr) literalResult() {}
+func (LiteralFatalErr) literalResult() {}
+
+func (r LiteralOK) accept(v literalResultVisitor)       { v.ok(r) }
+func (r LiteralValueErr) accept(v literalResultVisitor) { v.valueErr(r) }
+func (r LiteralFatalErr) accept(v literalResultVisitor) { v.fatalErr(r) }
+
+type literalResultVisitor interface {
+	ok(LiteralOK)
+	valueErr(LiteralValueErr)
+	fatalErr(LiteralFatalErr)
+}
+
+type literalResultMatcher[R any] struct {
+	cases LiteralResultCases[R]
+	out   R
+}
+
+func (m *literalResultMatcher[R]) ok(r LiteralOK)             { m.out = m.cases.OK(r) }
+func (m *literalResultMatcher[R]) valueErr(r LiteralValueErr) { m.out = m.cases.ValueErr(r) }
+func (m *literalResultMatcher[R]) fatalErr(r LiteralFatalErr) { m.out = m.cases.FatalErr(r) }
+
+// LiteralResultCases holds one handler for each LiteralResult variant.
+//
+//exhaustruct:enforce
+type LiteralResultCases[R any] struct {
+	OK       func(LiteralOK) R
+	ValueErr func(LiteralValueErr) R
+	FatalErr func(LiteralFatalErr) R
+}
+
+// MatchLiteralResult runs the handler in c matching r.
+func MatchLiteralResult[R any](r LiteralResult, c LiteralResultCases[R]) R {
+	m := &literalResultMatcher[R]{cases: c}
+	r.accept(m)
+	return m.out
+}
+
+const hexDigits = "0123456789abcdefABCDEF"
+
+// TypedLiterals maps each typed-literal syntax kind to its types.Kind.
+var TypedLiterals = map[syntax.TypeKind]types.Kind{
+	syntax.TypeUUID:      types.UUID,
+	syntax.TypeTimestamp: types.Timestamp,
+	syntax.TypeDate:      types.Date,
+	syntax.TypeInterval:  types.Interval,
+	syntax.TypeJSON:      types.JSON,
+}
+
+var textTypes = map[types.Kind]bool{
+	types.UUID: true, types.Timestamp: true, types.Date: true, types.Interval: true, types.JSON: true,
+}
+
+// ParseLiteral parses literal l under contextual expectation want.
+func ParseLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
+	switch l.Kind {
+	case syntax.LiteralNull:
+		return LiteralOK{Value: types.Null(), Type: types.Type{}}
+	case syntax.LiteralBool:
+		t := types.Of(types.Bool)
+		if w := want.T.NonNull(); w.Kind() == types.Nominal {
+			if base, ok := w.BaseType(); ok && base.Kind() == types.Bool {
+				t = w
+			}
+		}
+		return LiteralOK{Value: types.BoolValue(l.Text.Raw() == "TRUE"), Type: t}
+	case syntax.LiteralString:
+		return ParseTextLiteral(l.At, l.Text.Raw(), types.String, want)
+	case syntax.LiteralBytes:
+		t := types.Of(types.Bytes)
+		if w := want.T.NonNull(); w.Kind() == types.Nominal {
+			if base, ok := w.BaseType(); ok && base.Kind() == types.Bytes {
+				t = w
+			}
+		}
+		b, err := hex.DecodeString(l.Text.Raw())
+		if err != nil {
+			return LiteralValueErr{Type: t, Err: badBytes(l)}
+		}
+		return LiteralOK{Value: types.BytesValue(string(b)), Type: t}
+	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
+		return parseNumberLiteral(l, negative, want)
+	}
+	return LiteralFatalErr{Err: fmt.Errorf("the literal at the offset %d has the kind %d, which bind does not know", l.At, l.Kind)}
+}
+
+func badBytes(l *syntax.Literal) error {
+	raw := l.Text.Raw()
+	for i := range len(raw) {
+		if !strings.ContainsRune(hexDigits, rune(raw[i])) {
+			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the bytes literal at the offset %d has a character at the position %d of its digits that is not a hexadecimal digit", l.At, i))
+		}
+	}
+	return dberr.New(reasons.InvalidValue, fmt.Sprintf("the bytes literal at the offset %d has an odd number of hexadecimal digits; each byte has two", l.At))
+}
+
+// ParseTextLiteral parses a string or typed literal under want.
+func ParseTextLiteral(at int, text string, kind types.Kind, want Expect) LiteralResult {
+	w := want.T.NonNull()
+	var nom types.Type
+	if w.Kind() == types.Nominal {
+		if base, ok := w.BaseType(); ok {
+			nom, w = w, base
+		}
+	}
+	if kind == types.String && textTypes[w.Kind()] {
+		kind = w.Kind()
+	}
+	if kind == types.String {
+		resType := types.Of(types.String)
+		if nom.Kind() == types.Nominal && w.Kind() == types.String {
+			resType = nom
+		}
+		v := types.StringValue(text)
+		if err := types.CheckTenantValue(resType, v); err != nil {
+			return LiteralValueErr{Type: resType, Err: LiteralError(err, at)}
+		}
+		return LiteralOK{Value: v, Type: resType}
+	}
+	resType := types.Of(kind)
+	if nom.Kind() == types.Nominal && w.Kind() == kind {
+		resType = nom
+	}
+	v, err := cast.Parse(text, types.Of(kind))
+	if err != nil {
+		return LiteralValueErr{Type: resType, Err: LiteralError(err, at)}
+	}
+	return LiteralOK{Value: v, Type: resType}
+}
+
+func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
+	text := l.Text.Raw()
+	if negative {
+		text = "-" + text
+	}
+	n, err := numeric.ParseNumber(text)
+	if err != nil {
+		return LiteralFatalErr{Err: fmt.Errorf("read the numeric literal at the offset %d: %w", l.At, err)}
+	}
+	w := want.T.NonNull()
+	var nom types.Type
+	if w.Kind() == types.Nominal {
+		if base, ok := w.BaseType(); ok {
+			nom, w = w, base
+		}
+	}
+	wrapNominal := func(res LiteralResult) LiteralResult {
+		if nom.Kind() != types.Nominal {
+			return res
+		}
+		return MatchLiteralResult(res, LiteralResultCases[LiteralResult]{
+			OK:       func(r LiteralOK) LiteralResult { r.Type = nom; return r },
+			ValueErr: func(r LiteralValueErr) LiteralResult { r.Type = nom; return r },
+			FatalErr: func(r LiteralFatalErr) LiteralResult { return r },
+		})
+	}
+	switch w.Kind() {
+	case types.Int64:
+		return wrapNominal(int64Literal(n, l.At))
+	case types.Uint64:
+		u, err := n.Uint64()
+		if err != nil {
+			return wrapNominal(LiteralValueErr{Type: types.Of(types.Uint64), Err: LiteralError(types.ValueError(err), l.At)})
+		}
+		return wrapNominal(LiteralOK{Value: types.Uint64Value(u), Type: types.Of(types.Uint64)})
+	case types.Float64:
+		return wrapNominal(float64Literal(n, l.At))
+	case types.Decimal:
+		if want.Compare {
+			if l.Kind == syntax.LiteralDecimal {
+				return wrapNominal(decimalLiteral(text, l.At))
+			}
+			integer, scale := n.Digits()
+			return wrapNominal(decimalOf(n, max(integer+scale, 1), scale, l.At))
+		}
+		return wrapNominal(decimalOf(n, int64(w.Precision()), int64(w.Scale()), l.At))
+	case types.Bool, types.String, types.Bytes, types.UUID, types.Timestamp,
+		types.Date, types.Interval, types.JSON, types.Array, types.Struct,
+		types.Map, types.Nominal:
+	}
+	var res LiteralResult
+	switch l.Kind {
+	case syntax.LiteralDecimal:
+		res = decimalLiteral(text, l.At)
+	case syntax.LiteralFloat:
+		res = float64Literal(n, l.At)
+	case syntax.LiteralInt, syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull:
+		res = int64Literal(n, l.At)
+	}
+	return MatchLiteralResult(res, LiteralResultCases[LiteralResult]{
+		OK:       func(r LiteralOK) LiteralResult { return r },
+		ValueErr: func(r LiteralValueErr) LiteralResult { return LiteralFatalErr{Err: r.Err} },
+		FatalErr: func(r LiteralFatalErr) LiteralResult { return r },
+	})
+}
+
+func int64Literal(n numeric.Number, at int) LiteralResult {
+	i, err := n.Int64()
+	if err != nil {
+		return LiteralValueErr{Type: types.Of(types.Int64), Err: LiteralError(types.ValueError(err), at)}
+	}
+	return LiteralOK{Value: types.Int64Value(i), Type: types.Of(types.Int64)}
+}
+
+func float64Literal(n numeric.Number, at int) LiteralResult {
+	f, err := n.Float64()
+	if err != nil {
+		return LiteralValueErr{Type: types.Of(types.Float64), Err: LiteralError(types.ValueError(err), at)}
+	}
+	return LiteralOK{Value: types.Float64Value(f), Type: types.Of(types.Float64)}
+}
+
+func decimalOf(n numeric.Number, precision, scale int64, at int) LiteralResult {
+	if precision > decimal.MaxDigits {
+		return LiteralFatalErr{Err: dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the numeric literal at the offset %d has more than the %d digits of DECIMAL", at, decimal.MaxDigits))}
+	}
+	t, err := types.DecimalOf(int(precision), int(scale))
+	if err != nil {
+		return LiteralFatalErr{Err: err}
+	}
+	d, err := n.Decimal(int(precision), int(scale))
+	if err != nil {
+		return LiteralValueErr{Type: t, Err: LiteralError(types.ValueError(err), at)}
+	}
+	return LiteralOK{Value: types.DecimalValue(d), Type: t}
+}
+
+func decimalLiteral(text string, at int) LiteralResult {
+	n, err := numeric.ParseNumber(text)
+	if err != nil {
+		return LiteralFatalErr{Err: fmt.Errorf("read the decimal literal at the offset %d: %w", at, err)}
+	}
+	integer, _ := n.Digits()
+	scale := int64(0)
+	for i := len(text) - 1; i >= 0 && text[i] != '.'; i-- {
+		scale++
+	}
+	return decimalOf(n, max(integer+scale, 1), scale, at)
+}
+
+// LiteralError wraps err with the literal offset while keeping reason and
+// metadata.
+func LiteralError(err error, at int) error {
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return fmt.Errorf("the literal at the offset %d: %w", at, err)
+	}
+	return e.Within(fmt.Sprintf("the literal at the offset %d", at))
+}
+
+// InLiteral wraps err with the composite literal or CAST label and offset.
+func InLiteral(err error, what dberr.ConstMsg, at int) error {
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return fmt.Errorf("the %s at the offset %d: %w", what, at, err)
+	}
+	return e.WithinMsg(dberr.Sprintf("the %s at the offset %d", dberr.Const(what), at))
+}
+
+func notRowValueReason(*dberr.Error) bool { return false }
+
+var rowValueReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) bool]{
+	InvalidValue:    func(*dberr.Error) bool { return true },
+	ValueOutOfRange: func(*dberr.Error) bool { return true },
+	SizeLimitExceeded: func(e *dberr.Error) bool {
+		limit, _ := e.Value(reasons.MetadataLimit)
+		return limit == "computed_value"
+	},
+	TxConflict:            notRowValueReason,
+	LeaderUnavailable:     notRowValueReason,
+	IssuerKeysUnavailable: notRowValueReason,
+	CommitResultUnknown:   notRowValueReason,
+	QueryKilled:           notRowValueReason,
+	AssertionFailed:       notRowValueReason,
+	ReceiptInvalid:        notRowValueReason,
+	IdempotencyKeyReused:  notRowValueReason,
+	CheckViolation:        notRowValueReason,
+	NotNullViolation:      notRowValueReason,
+	ReferenceViolation:    notRowValueReason,
+	DependentsExist:       notRowValueReason,
+	JobInProgress:         notRowValueReason,
+	InvalidState:          notRowValueReason,
+	TenantNotDrained:      notRowValueReason,
+	TenantFenced:          notRowValueReason,
+	UniqueViolation:       notRowValueReason,
+	NamedEventExists:      notRowValueReason,
+	ObjectAlreadyExists:   notRowValueReason,
+	ObjectNotFound:        notRowValueReason,
+	SqlSyntax:             notRowValueReason,
+	TypeMismatch:          notRowValueReason,
+	TenantMismatch:        notRowValueReason,
+	InvalidRequest:        notRowValueReason,
+	DivisionByZero:        notRowValueReason,
+	BufferFull:            notRowValueReason,
+	TenantQuotaExceeded:   notRowValueReason,
+	DiskFull:              notRowValueReason,
+	TxTooLarge:            notRowValueReason,
+	SnapshotExpired:       notRowValueReason,
+	ServerBusy:            notRowValueReason,
+	DeadlineExceeded:      notRowValueReason,
+	Cancelled:             notRowValueReason,
+	PermissionDenied:      notRowValueReason,
+	Unauthenticated:       notRowValueReason,
+	Unimplemented:         notRowValueReason,
+	Internal:              notRowValueReason,
+})
+
+// RowValueError reports whether err is a per-row value failure:
+// INVALID_VALUE, VALUE_OUT_OF_RANGE, or computed_value SIZE_LIMIT_EXCEEDED.
+func RowValueError(err error) bool {
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return false
+	}
+	return rowValueReasonChecks.Get(e.Reason())(e)
+}

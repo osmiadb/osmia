@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -24,22 +25,21 @@ type Returning struct {
 // DELETE of the table t. items is nil when the statement has no RETURNING.
 // The items read the columns of t by the rules of the items of a SELECT,
 // and the columns of the rows have their names by the same rules.
-func (b binder) bindReturning(items []*syntax.SelectItem, t Table) (Returning, error) {
+func (b dmlBinder) bindReturning(items []*syntax.SelectItem, t Table) (Returning, error) {
 	return b.returningIn(items, tableScope(t, nil))
 }
 
 // returningIn binds the items of RETURNING in the scope sc, the relation of
 // the rows that the statement writes, as bindReturning does.
-func (b binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, error) {
+func (b dmlBinder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, error) {
 	if items == nil {
 		return Returning{}, nil
 	}
-	b.returning = true
-	cols, _, xs, _, err := b.selectItems(items, sc)
+	res, err := queryBinder(b).selectItems(items, sc, false)
 	if err != nil {
 		return Returning{}, err
 	}
-	return Returning{Columns: cols, Items: xs}, nil
+	return Returning{Columns: res.cols, Items: res.items}, nil
 }
 
 // bindInsertQuery binds the query q of INSERT ... SELECT into the columns
@@ -49,7 +49,7 @@ func (b binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, e
 // each column is one that the target takes: no value changes its type. It
 // also reports whether the query is row-indexed and direct, as bindRowQuery
 // does.
-func (b binder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
+func (b dmlBinder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
 	sc := newScope(nil)
 	sc.level.targets = make([]types.Type, len(targets))
 	for i, pos := range targets {
@@ -64,7 +64,7 @@ func (b binder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Qu
 	}
 	for i, pos := range targets {
 		if col := w.cols[pos]; !col.Type.Accepts(out.Columns[i].Type) {
-			return nil, false, false, mismatch(itemAt(q.Selects[0].Items, i), dberr.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, dberr.IdentOf(out.Columns[i].Type), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
+			return nil, false, false, typerule.Mismatch(itemAt(q.Selects[0].Items, i), dberr.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, dberr.IdentOf(out.Columns[i].Type), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
 		}
 	}
 	return out, indexed, direct, nil

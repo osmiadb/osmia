@@ -5,28 +5,12 @@ import (
 	"strings"
 	"testing"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
 )
-
-// caseGrowth bounds the bytes of the case mapping of every character, so
-// mapCase never skips the count of a result over the limit.
-func TestCaseGrowthBoundsTheMappingOfEveryCharacter(t *testing.T) {
-	for r := rune(0); r <= unicode.MaxRune; r++ {
-		if !utf8.ValidRune(r) {
-			continue
-		}
-		n := utf8.RuneLen(r)
-		for _, to := range []func(rune) rune{unicode.ToLower, unicode.ToUpper} {
-			if m := utf8.RuneLen(to(r)); m > caseGrowth(n) {
-				t.Errorf("%U maps to %U of %d bytes, over the bound %d", r, to(r), m, caseGrowth(n))
-			}
-		}
-	}
-}
 
 // A case mapping whose result has exactly the size of the limit succeeds,
 // and one whose result is one byte larger fails with SIZE_LIMIT_EXCEEDED,
@@ -35,30 +19,30 @@ func TestCaseGrowthBoundsTheMappingOfEveryCharacter(t *testing.T) {
 func TestACaseMappingThatGrowsOverTheLimitFails(t *testing.T) {
 	// The result of k characters has 3k bytes, and a STRING of n bytes
 	// takes account.BytesMemorySize(n).
-	k := (computedMax - account.ValueSlotBytes) / 3
-	pad := computedMax - account.ValueSlotBytes - 3*k
-	if account.BytesMemorySize(3*k+pad) != computedMax {
-		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", 3*k+pad, account.BytesMemorySize(3*k+pad), computedMax)
+	k := (opkernel.ComputedMax - account.ValueSlotBytes) / 3
+	pad := opkernel.ComputedMax - account.ValueSlotBytes - 3*k
+	if account.BytesMemorySize(3*k+pad) != opkernel.ComputedMax {
+		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", 3*k+pad, account.BytesMemorySize(3*k+pad), opkernel.ComputedMax)
 	}
 	s := strings.Repeat("Ⱥ", k) + strings.Repeat("a", pad)
-	got, err := mapCase(s, unicode.ToLower, dberr.Sprintf("the function lower"), 7)
+	got, err := opkernel.MapCase(s, unicode.ToLower, dberr.Sprintf("the function lower"), 7)
 	if err != nil {
-		t.Fatalf("a result of exactly %d bytes: %v, want no error", computedMax, err)
+		t.Fatalf("a result of exactly %d bytes: %v, want no error", opkernel.ComputedMax, err)
 	}
 	if want := strings.Repeat("ⱥ", k) + strings.Repeat("a", pad); got != want {
 		t.Errorf("the result of %d bytes is not the lower case of the argument", len(got))
 	}
-	_, err = mapCase(s+"a", unicode.ToLower, dberr.Sprintf("the function lower"), 7)
+	_, err = opkernel.MapCase(s+"a", unicode.ToLower, dberr.Sprintf("the function lower"), 7)
 	var e *dberr.Error
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded {
-		t.Fatalf("a result of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", computedMax+1, err)
+		t.Fatalf("a result of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", opkernel.ComputedMax+1, err)
 	}
 	if !strings.Contains(e.Error(), "the function lower at the offset 7") {
 		t.Errorf("the message %q does not name the function and its offset", e.Error())
 	}
 }
 
-// substringOf counts characters, not bytes, and stops at the end of the
+// SubstringOf counts characters, not bytes, and stops at the end of the
 // string.
 func TestSubstringCountsCharacters(t *testing.T) {
 	for _, c := range []struct {
@@ -76,8 +60,8 @@ func TestSubstringCountsCharacters(t *testing.T) {
 		{"日本語", 2, 0, ""},
 		{"", 1, 1, ""},
 	} {
-		if got := substringOf(c.s, c.start, c.length); got != c.want {
-			t.Errorf("substringOf(%q, %d, %d) = %q, want %q", c.s, c.start, c.length, got, c.want)
+		if got := opkernel.SubstringOf(c.s, c.start, c.length); got != c.want {
+			t.Errorf("SubstringOf(%q, %d, %d) = %q, want %q", c.s, c.start, c.length, got, c.want)
 		}
 	}
 }

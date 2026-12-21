@@ -6,7 +6,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -78,7 +79,7 @@ func tupleLen(a types.Value) int {
 // FALSE otherwise. NOT IN is its negation.
 //
 // IN without NOT has TupleInForm, or TupleInQueryForm with the subquery.
-func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
+func (b exprBinder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	left := e.X.(*syntax.Tuple)
 	if err := checkTupleSize(left); err != nil {
 		return nil, err
@@ -91,6 +92,7 @@ func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	if e.Query != nil {
 		return b.compileTupleInQuery(e, left, name, sc)
 	}
+	eb := exprBinder{s: b.s.withoutSemis()}
 	rows := make([][]syntax.Expr, len(e.List))
 	for i, el := range e.List {
 		t, ok := el.(*syntax.Tuple)
@@ -113,7 +115,7 @@ func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 		for _, r := range rows {
 			es = append(es, r[j])
 		}
-		group, err := b.compileAlike(es, sc)
+		group, err := eb.compileAlike(es, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -125,14 +127,14 @@ func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 			cells[i][j] = group[i+1]
 		}
 		for _, x := range group {
-			nullable = nullable || holdsNull(x.typ)
+			nullable = nullable || typerule.HoldsNull(x.typ)
 		}
 	}
 	operands := slices.Clone(xs)
 	for _, r := range cells {
 		operands = append(operands, r...)
 	}
-	x := newExpr(scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
+	x := newExpr(typerule.Scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
 		a, err := evalTuple(xs, row, env)
 		if err != nil {
 			return types.Value{}, err
@@ -157,9 +159,9 @@ func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 			}
 		}
 		if e.Not {
-			t = not(t)
+			t = opkernel.Not(t)
 		}
-		return truthValue(t), nil
+		return opkernel.TruthValue(t), nil
 	}, operands...)
 	if !e.Not {
 		x.form = TupleInForm{Left: xs, Tuples: cells}
@@ -170,20 +172,21 @@ func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 // compileTupleInQuery checks (X1, ..., Xk) [NOT] IN (<query>), as
 // compileInQuery checks X [NOT] IN (<query>): the query has k columns, and
 // the column at each place compares with the expression at that place.
-func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name dberr.Msg, sc *scope) (*Expr, error) {
+func (b exprBinder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name dberr.Msg, sc *scope) (*Expr, error) {
 	k := len(left.Elems)
+	eb := exprBinder{s: b.s.withoutSemis()}
 	xs := make([]*Expr, k)
 	for j, el := range left.Elems {
-		if rank(el) != ownType {
+		if typerule.Rank(el) != typerule.OwnType {
 			continue
 		}
-		x, err := b.compile(el, sc)
+		x, err := eb.compile(el, sc)
 		if err != nil {
 			return nil, err
 		}
 		xs[j] = x
 	}
-	q, err := b.subquery(e.Query, sc)
+	q, err := queryBinder(b).subquery(e.Query, sc)
 	if err != nil {
 		return nil, err
 	}
@@ -194,19 +197,19 @@ func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name dberr
 	nullable := false
 	for j, el := range left.Elems {
 		if xs[j] == nil {
-			x, err := b.compileAs(el, sc, expect{t: cols[j].Type, compare: true})
+			x, err := eb.compileAs(el, sc, typerule.Expect{T: cols[j].Type, Compare: true})
 			if err != nil {
 				return nil, err
 			}
 			xs[j] = x
 		}
-		if !alike(xs[j].typ, cols[j].Type) {
-			return nil, mismatch(el.Pos(), dberr.Sprintf("%s compares the values of the types %s and %s at the place %d of its tuples", name, dberr.IdentOf(xs[j].typ), dberr.IdentOf(cols[j].Type), j+1))
+		if !typerule.Alike(xs[j].typ, cols[j].Type) {
+			return nil, typerule.Mismatch(el.Pos(), dberr.Sprintf("%s compares the values of the types %s and %s at the place %d of its tuples", name, dberr.IdentOf(xs[j].typ), dberr.IdentOf(cols[j].Type), j+1))
 		}
-		nullable = nullable || holdsNull(xs[j].typ) || holdsNull(cols[j].Type)
+		nullable = nullable || typerule.HoldsNull(xs[j].typ) || typerule.HoldsNull(cols[j].Type)
 	}
 	var in *Expr
-	in = q.expr(scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
+	in = q.expr(typerule.Scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
 		if lazy, err := in.lazySemi(env); err != nil || lazy {
 			if err != nil {
 				return types.Value{}, err
@@ -223,13 +226,14 @@ func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name dberr
 			return types.Value{}, err
 		}
 		if e.Not {
-			t = not(t)
+			t = opkernel.Not(t)
 		}
-		return truthValue(t), nil
+		return opkernel.TruthValue(t), nil
 	}, xs...)
 	if !e.Not {
 		in.form = TupleInQueryForm{Left: xs, Query: q}
-		b.recordSemiMaker(in, func() opt.Val[SemiJoin] { return b.semiIn(xs, q, sc) })
+		cross := b.s.ec.cross
+		b.s.ec.semis.record(in, func() (semiDraft, bool) { return planSemiIn(cross, xs, q, sc) })
 	}
 	return in, nil
 }

@@ -47,7 +47,7 @@ func cloneEvents(d catalog.Descriptor) (catalog.Descriptor, *catalog.EventSchema
 // creates the Stream or the Queue full, of the kind kind, whose name has
 // its namespace: the columns, the CHECK constraints, the LINKs, and TENANT
 // KEY of d.
-func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.ObjectKind) (catalog.EventSchema, error) {
+func (b alterBinder) eventSchema(d *syntax.EventDef, full string, kind catalog.ObjectKind) (catalog.EventSchema, error) {
 	if err := refuseEventElements(d, full, kind); err != nil {
 		return catalog.EventSchema{}, err
 	}
@@ -55,7 +55,7 @@ func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.Object
 		return catalog.EventSchema{}, err
 	}
 	var e catalog.EventSchema
-	if err := b.declaredColumns(&e.ColumnSchema, d.Columns, full); err != nil {
+	if err := ddlBinder(b).declaredColumns(&e.ColumnSchema, d.Columns, full); err != nil {
 		return catalog.EventSchema{}, err
 	}
 	if d.TenantKey != nil {
@@ -66,7 +66,7 @@ func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.Object
 	def := eventsDef{e: &e}
 	// The links come after the expressions, which give each generated
 	// column its expression: a link takes no generated column.
-	if err := b.columnExpressions(def, d.Columns, full); err != nil {
+	if err := ddlBinder(b).columnExpressions(def, d.Columns, full); err != nil {
 		return catalog.EventSchema{}, err
 	}
 	counts := map[uint64]int{}
@@ -74,11 +74,11 @@ func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.Object
 		if err := checkEventLinkName(ld.Name, kind); err != nil {
 			return catalog.EventSchema{}, err
 		}
-		if err := b.addTableLink(def, ld, nil, full, counts, nil); err != nil {
+		if err := ddlBinder(b).addTableLink(def, ld, nil, full, counts, nil); err != nil {
 			return catalog.EventSchema{}, err
 		}
 	}
-	if err := b.checkConstraints(def, d.Constraints, full); err != nil {
+	if err := ddlBinder(b).checkConstraints(def, d.Constraints, full); err != nil {
 		return catalog.EventSchema{}, err
 	}
 	return e, nil
@@ -197,8 +197,8 @@ func eventObject(kind catalog.ObjectKind, name *syntax.ObjectName, c catalog.Rea
 // reads the names and the definition of the object through Reads, so the
 // transaction reads the definition that it changes, and conflicts with
 // another change of it.
-func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) (Statement, error) {
-	old, nsName, err := eventObject(kind, s.Name, b.catalog.Reads)
+func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) (Statement, error) {
+	old, nsName, err := eventObject(kind, s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +245,7 @@ func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) 
 			return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("ENFORCED link"))
 		}
 		if err = checkEventLinkName(s.Alter.Link.Name, kind); err == nil {
-			err = b.addTableLink(a.def, s.Alter.Link, nil, full, map[uint64]int{}, a)
+			err = ddlBinder(b).addTableLink(a.def, s.Alter.Link, nil, full, map[uint64]int{}, a)
 		}
 	case syntax.AlterSetDataType:
 		err = b.setDataType(s.Alter, a)
@@ -288,12 +288,12 @@ func refuseEvent(s *syntax.SchemaAlteration, full string, kind catalog.ObjectKin
 // constraint, which the statement checks on those values. A condition that
 // reads a column that was there before fails with INVALID_REQUEST: the
 // statement would check each event.
-func (b binder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*OriginCheck, error) {
-	if err := b.checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
+func (b alterBinder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*OriginCheck, error) {
+	if err := ddlBinder(b).checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
 		return nil, err
 	}
 	id := a.def.objectID()
-	d, existed, err := b.catalog.Snapshot.Descriptor(id)
+	d, existed, err := b.s.cfg.catalog.Snapshot.Descriptor(id)
 	if err != nil || !existed {
 		return nil, err
 	}
@@ -302,7 +302,7 @@ func (b binder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*Origi
 		return nil, fmt.Errorf("the object %d of the ALTER of the events %s has no events at the snapshot", id, a.full)
 	}
 	reads := map[int]bool{}
-	x, err := b.checkCondition(s.Constraint.Check, defRow(a.def, a.full), reads)
+	x, err := ddlBinder(b).checkCondition(s.Constraint.Check, defRow(a.def, a.full), reads)
 	if err != nil {
 		return nil, err
 	}

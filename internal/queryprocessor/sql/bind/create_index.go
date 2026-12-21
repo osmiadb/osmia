@@ -13,7 +13,7 @@ import (
 // indexes binds the inline INDEX (<column>) declarations of CREATE TABLE s
 // into t, whose columns, primary key, REF keys, and unique constraints are
 // already bound. full is the name of the table with its namespace.
-func (binder) indexes(t *catalog.Table, s *syntax.CreateTable, full string) error {
+func (ddlBinder) indexes(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	if len(s.Indexes) == 0 {
 		return nil
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
 )
 
 // likeRegexp returns the regular expression of the pattern p of LIKE with
@@ -60,17 +61,17 @@ func TestLikeMatchesAsTheRegularExpressionOfItsPattern(t *testing.T) {
 	}
 	matched, refused := 0, 0
 	for _, escape := range []string{"", `\`, "%", "_", "é"} {
-		rule := likeRule{at: 3}
+		rule := opkernel.LikeRule{At: 3}
 		if escape != "" {
 			var err error
-			if rule, err = newLikeRule(escape, 3); err != nil {
-				t.Fatalf("newLikeRule(%q): %v", escape, err)
+			if rule, err = opkernel.NewLikeRule(escape, 3); err != nil {
+				t.Fatalf("NewLikeRule(%q): %v", escape, err)
 			}
 		}
 		for range 8000 {
 			s, p := word(8), word(6)
 			re, valid := likeRegexp(p, escape)
-			err := rule.check(p)
+			err := rule.Check(p)
 			if !valid {
 				var e *dberr.Error
 				if !errors.As(err, &e) || e.Reason() != reasons.InvalidValue {
@@ -82,7 +83,7 @@ func TestLikeMatchesAsTheRegularExpressionOfItsPattern(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the pattern %q with the escape %q: %v, want no error", p, escape, err)
 			}
-			got, err := rule.match(s, p, &Env{Work: unlimited{}})
+			got, err := rule.Match(s, p, func(int) error { return nil })
 			if want := re.MatchString(s); err != nil || got != want {
 				t.Errorf("%q LIKE %q ESCAPE %q = %v, %v, want %v", s, p, escape, got, err, want)
 			}
@@ -106,7 +107,7 @@ func TestTheEscapeOfLikeIsOneCharacter(t *testing.T) {
 	}{
 		{"", false}, {"ab", false}, {"é", true}, {"日", true}, {"日本", false}, {`\`, true},
 	} {
-		_, err := newLikeRule(c.escape, 0)
+		_, err := opkernel.NewLikeRule(c.escape, 0)
 		var e *dberr.Error
 		switch {
 		case c.ok && err != nil:

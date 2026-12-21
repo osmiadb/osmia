@@ -233,26 +233,6 @@ func alterActionMsg(a syntax.AlterAction) dberr.Msg {
 	panic(fmt.Sprintf("bind: unknown syntax.AlterAction %d", a)) // unreachable: exhaustive switch covers all syntax.AlterAction values
 }
 
-func arithOpMsg(op syntax.BinaryOp) dberr.Msg {
-	switch op {
-	case syntax.OpAdd:
-		return dberr.Sprintf("+")
-	case syntax.OpSub:
-		return dberr.Sprintf("-")
-	case syntax.OpMul:
-		return dberr.Sprintf("*")
-	case syntax.OpDiv:
-		return dberr.Sprintf("/")
-	case syntax.OpMod:
-		return dberr.Sprintf("%%")
-	case syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
-		syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText,
-		syntax.OpIndex, syntax.OpField, syntax.OpProject:
-		panic(fmt.Sprintf("bind: non-arithmetic syntax.BinaryOp %d", op)) // unreachable: callers pass only OpAdd, OpSub, OpMul, OpDiv, or OpMod
-	}
-	panic(fmt.Sprintf("bind: unknown syntax.BinaryOp %d", op)) // unreachable: exhaustive switch covers all syntax.BinaryOp values
-}
-
 func joinIdents(parts []*syntax.Ident) dberr.Ident {
 	out := dberr.IdentOf(parts[0])
 	for _, p := range parts[1:] {

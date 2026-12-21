@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -117,7 +118,7 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 // DEPENDENTS_EXIST. A REF that turns into the type of its key loses its key
 // and its place among the links that point to its target. A REF that stops
 // allowing NULL closes no cycle of such links (alter_same_tx.go).
-func (b binder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
 	pos, err := alteredColumn(s, a)
 	if err != nil {
 		return err
@@ -127,7 +128,7 @@ func (b binder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
 	if col.ID == def.TenantColumn {
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY, whose type cannot change", dberr.IdentOf(col), qualifiedIdent(a.full)))
 	}
-	to, err := b.bindColumnType(s.Type)
+	to, err := ddlBinder(b).bindColumnType(s.Type)
 	if err != nil {
 		return err
 	}
@@ -184,7 +185,7 @@ func keepsNotNull(d schemaDef, col catalog.Column, full string) error {
 // d, or a column of the key of a table d that a link names. For
 // nominal-to-base switches (nominalSwitch == true), LINK agreement is
 // checked at the end of the DDL ExecuteTx instead of immediately.
-func (b binder) checkLinkedKey(d schemaDef, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
+func (b alterBinder) checkLinkedKey(d schemaDef, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
 	if nominalSwitch || col.Type.NonNull().Equal(to.NonNull()) {
 		return nil
 	}
@@ -226,7 +227,7 @@ func checkLinkedTarget(d schemaDef, col catalog.Column) error {
 
 // checkNotNullTableLinks checks that making colID non-Nullable on the
 // definition of a does not close a cycle of mandatory LINKs.
-func (b binder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) error {
+func (b alterBinder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) error {
 	def, full, id := a.def.columns(), a.full, a.def.objectID()
 	for _, l := range def.Links {
 		if !slices.Contains(l.Columns, colID) || !isMandatoryLink(def, l) {
@@ -251,14 +252,14 @@ func (b binder) checkNotNullTableLinks(a *alteration, colID catalog.ColumnID) er
 // with the definition after the change: each DEFAULT, each generated
 // column, and each CHECK constraint. The first that does not bind fails the
 // statement, which changes the column column, with DEPENDENTS_EXIST.
-func (b binder) checkDependents(a *alteration, column dberr.Ident) error {
+func (b alterBinder) checkDependents(a *alteration, column dberr.Ident) error {
 	t := a.def.columns()
 	fullID := qualifiedIdent(a.full)
 	for _, c := range t.Columns {
 		cID := dberr.IdentOf(c)
 		if c.Default != nil {
-			x, err := b.keptAgain(a.def, a.full, c, c.Default, b.columnDefault)
-			if err == nil && isNull(x.typ) && !c.Type.Nullable() {
+			x, err := b.keptAgain(a.def, a.full, c, c.Default, ddlBinder(b).columnDefault)
+			if err == nil && typerule.IsNull(x.typ) && !c.Type.Nullable() {
 				err = dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the DEFAULT is NULL, and the column %s does not allow NULL", cID))
 			}
 			if err != nil {
@@ -266,7 +267,7 @@ func (b binder) checkDependents(a *alteration, column dberr.Ident) error {
 			}
 		}
 		if c.Generated != nil {
-			if _, err := b.keptAgain(a.def, a.full, c, c.Generated, b.generatedValue); err != nil {
+			if _, err := b.keptAgain(a.def, a.full, c, c.Generated, ddlBinder(b).generatedValue); err != nil {
 				return dependent(err, objColumn, dberr.Qualified(fullID, cID), dberr.Sprintf("the generated column %s", cID), column, fullID)
 			}
 		}
@@ -276,7 +277,7 @@ func (b binder) checkDependents(a *alteration, column dberr.Ident) error {
 		if err != nil {
 			return err
 		}
-		if _, err := b.checkCondition(e, defRow(a.def, a.full), nil); err != nil {
+		if _, err := ddlBinder(b).checkCondition(e, defRow(a.def, a.full), nil); err != nil {
 			ckID := dberr.IdentOf(ck)
 			return dependent(err, objConstraint, dberr.Qualified(fullID, ckID), dberr.Sprintf("the CHECK constraint %s", ckID), column, fullID)
 		}
@@ -288,7 +289,7 @@ func (b binder) checkDependents(a *alteration, column dberr.Ident) error {
 // for the column col, as check binds it. A text that does not parse is a
 // defect, which fails with INTERNAL. An error of the bind is the error of
 // check.
-func (b binder) keptAgain(d schemaDef, full string, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
+func (b alterBinder) keptAgain(d schemaDef, full string, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
 	e, err := parseKept(d, x.SQL)
 	if err != nil {
 		return nil, err
@@ -315,7 +316,7 @@ func dependent(cause error, objectType bindObjectType, name dberr.Ident, what db
 // column becomes a column that a statement writes, with no DEFAULT. The
 // stored values stay. A column that is not generated fails with
 // INVALID_REQUEST.
-func (b binder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error {
 	pos, err := alteredColumn(s, a)
 	if err != nil {
 		return err
@@ -329,9 +330,9 @@ func (b binder) dropExpression(s *syntax.SchemaAlteration, a *alteration) error 
 }
 
 // addField binds ALTER COLUMN <column> ADD FIELD <field> <type>.
-func (b binder) addField(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) addField(s *syntax.SchemaAlteration, a *alteration) error {
 	return b.alterField(s, a, func(col *catalog.Column, path []string, _ string) error {
-		typ, err := b.bindColumnType(s.Type)
+		typ, err := ddlBinder(b).bindColumnType(s.Type)
 		if err != nil {
 			return err
 		}
@@ -348,7 +349,7 @@ func (b binder) addField(s *syntax.SchemaAlteration, a *alteration) error {
 }
 
 // renameFieldAction binds ALTER COLUMN <column> RENAME FIELD <field> TO <name>.
-func (b binder) renameFieldAction(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) renameFieldAction(s *syntax.SchemaAlteration, a *alteration) error {
 	return b.alterField(s, a, func(col *catalog.Column, path []string, short string) error {
 		to, err := col.Type.RenameStructField(path, s.NewName.Name)
 		if err != nil {
@@ -363,7 +364,7 @@ func (b binder) renameFieldAction(s *syntax.SchemaAlteration, a *alteration) err
 }
 
 // dropField binds ALTER COLUMN <column> DROP FIELD <field>.
-func (b binder) dropField(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) dropField(s *syntax.SchemaAlteration, a *alteration) error {
 	return b.alterField(s, a, func(col *catalog.Column, path []string, _ string) error {
 		to, err := col.Type.DropStructField(path)
 		if err != nil {
@@ -379,7 +380,7 @@ func (b binder) dropField(s *syntax.SchemaAlteration, a *alteration) error {
 // gave, and a renamed field keeps its ID, so the stored values keep their
 // bytes. RENAME FIELD also renames the field in each expression of the table
 // that reads it.
-func (b binder) alterField(s *syntax.SchemaAlteration, a *alteration, apply func(col *catalog.Column, path []string, short string) error) error {
+func (b alterBinder) alterField(s *syntax.SchemaAlteration, a *alteration, apply func(col *catalog.Column, path []string, short string) error) error {
 	pos, err := alteredColumn(s, a)
 	if err != nil {
 		return err

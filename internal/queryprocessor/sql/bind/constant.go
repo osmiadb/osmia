@@ -3,6 +3,7 @@ package bind
 import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -27,7 +28,7 @@ func Constant(e syntax.Expr) (types.Value, types.Type, error) {
 	if err := checkConstant(e); err != nil {
 		return types.Value{}, types.Type{}, err
 	}
-	b := newBinder(bindConfig{}, 0)
+	b := exprBinder(newBinder(bindConfig{}, nil, 0))
 	x, err := b.compile(e, &scope{})
 	if err != nil {
 		return types.Value{}, types.Type{}, err
@@ -52,7 +53,7 @@ func checkConstant(e syntax.Expr) error {
 	case *syntax.Literal, *syntax.TypedLiteral:
 		return nil
 	case *syntax.Unary:
-		if _, ok := negativeNumber(e); ok {
+		if _, ok := typerule.NegativeNumber(e); ok {
 			return nil
 		}
 		return notConstant(e.At, dberr.Sprintf("an operator"))

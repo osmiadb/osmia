@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/dberr/dberrtest"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -20,8 +21,8 @@ func TestTheErrorOfALiteralKeepsTheMetadata(t *testing.T) {
 		err    error
 		prefix string
 	}{
-		{literalError(inner, 5), "the literal at the offset 5: "},
-		{inLiteral(inner, "CAST", 5), "the CAST at the offset 5: "},
+		{typerule.LiteralError(inner, 5), "the literal at the offset 5: "},
+		{typerule.InLiteral(inner, "CAST", 5), "the CAST at the offset 5: "},
 	} {
 		if reasonOf(c.err) != reasons.SizeLimitExceeded || !strings.HasPrefix(c.err.Error(), c.prefix) {
 			t.Errorf("the error = %q, want SIZE_LIMIT_EXCEEDED that begins with %q", c.err, c.prefix)
@@ -103,9 +104,9 @@ func compileLiteral(t *testing.T, sql string, want types.Type, deferred bool) (*
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	b := newBinder(bindConfig{}, 0)
-	b.deferRowLiteralErr = deferred
-	return b.compileAs(e, newScope(nil), expect{t: want})
+	b := newBinder(bindConfig{}, nil, 0)
+	b.s.ec.deferRowLiteral = deferred
+	return exprBinder(b).compileAs(e, newScope(nil), typerule.Expect{T: want})
 }
 
 // compileLiteralRow is compileLiteral that fails the test when the binding

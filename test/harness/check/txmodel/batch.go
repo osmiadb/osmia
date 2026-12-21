@@ -880,6 +880,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 	return nil, sqlmodel.NotRunForm("the statement %T", s)
 }
 
+// alterTable runs the ALTER TABLE statement s.
 func (b *BatchRun) alterTable(s *syntax.AlterTable) error {
 	oldName, newName, renamed, err := b.ddl.AlterTable(s, checkcore.OriginValue)
 	if err != nil {
@@ -892,6 +893,8 @@ func (b *BatchRun) alterTable(s *syntax.AlterTable) error {
 	return nil
 }
 
+// createEvents runs the CREATE STREAM or the CREATE QUEUE s of the object of
+// the changes name.
 func (b *BatchRun) createEvents(name string, s syntax.Statement) error {
 	if _, _, ok := b.ddl.Events().Object(name, b.eventHist); ok {
 		return fmt.Errorf("an object of the changes has the name %s", name)
@@ -905,6 +908,7 @@ func (b *BatchRun) createEvents(name string, s syntax.Statement) error {
 	return nil
 }
 
+// alterEvents runs the ALTER STREAM or the ALTER QUEUE s, of the kind kind.
 func (b *BatchRun) alterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) error {
 	oldName, newName, renamed, err := b.ddl.Events().Alter(kind, s, b.eventHist, checkcore.OriginValue, b.ResolveType, b.table)
 	if err != nil {

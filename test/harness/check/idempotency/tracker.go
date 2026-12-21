@@ -18,17 +18,27 @@ import (
 //
 //exhaustruct:enforce
 type Tracker struct {
-	idem          checkcore.IdempotencyIndex
+	idem checkcore.IdempotencyIndex
+	// committed holds the LSNs of the commits of the marker of each
+	// operation, and commitOp the operation of each commit with a marker.
 	committed     map[int][]logentry.LSN
 	commitOp      map[logentry.LSN]int
 	multiAssigned map[logentry.LSN]bool
 	skipSerial    map[logentry.LSN]bool
-	sendsOf       map[logentry.LSN][]int
-	lsns          []logentry.LSN
-	leaderTime    map[logentry.LSN]time.Time
-	boundSteps    map[logentry.LSN][]history.Step
-	purges        *checkcore.PurgeIndex
-	hist          checkcore.HistoryIndex
+	// sendsOf holds the sends that can have made each commit of a key that
+	// committed more than once, when the history does not tell which send
+	// made which commit (AssignMultiCommitOps).
+	sendsOf map[logentry.LSN][]int
+	// lsns are the LSNs of the commits, in order, and leaderTime holds the
+	// leader time of each.
+	lsns       []logentry.LSN
+	leaderTime map[logentry.LSN]time.Time
+	// boundSteps holds the statements, with the names before the renames
+	// after its start put in place, of each commit of a transaction that
+	// ran across RENAME TO or RENAME COLUMN.
+	boundSteps map[logentry.LSN][]history.Step
+	purges     *checkcore.PurgeIndex
+	hist       checkcore.HistoryIndex
 }
 
 // NewTracker returns an initialized Tracker sized for numOps operations.

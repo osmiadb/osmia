@@ -112,7 +112,7 @@ func (c *Checker) checkAlterEventRead(env Env, i, j int, name string, scheduled 
 			why = d
 		}
 		if matched {
-			c.CountReadScenes(env.History, env.Findings, op, versions[k].Table, rc, all, read, scheduled)
+			c.countReadScenes(env.History, env.Findings, op, versions[k].Table, rc, all, read, scheduled)
 		}
 	}
 	if !matched {
@@ -262,13 +262,13 @@ func (c *Checker) readValuesDiff(t *catalog.Table, rc ReadColumns, rows [][]hist
 	return ""
 }
 
-// CountReadScenes counts the scenes of a read by op of the events read with
+// countReadScenes counts the scenes of a read by op of the events read with
 // the definition t, which returned the columns rc, and every column of t
 // when all says so: an event from before a column that ADD COLUMN added and
 // the read returned, an event from before the drop of a column that it had,
 // read with every column, and an event that a life of the server before the
 // read committed, from before a column that the read returned.
-func (c *Checker) CountReadScenes(hist *checkcore.HistoryIndex, findings *checkcore.Findings, op history.Op, t *catalog.Table, rc ReadColumns, all bool, read []checkcore.StreamEventView, scheduled bool) {
+func (c *Checker) countReadScenes(hist *checkcore.HistoryIndex, findings *checkcore.Findings, op history.Op, t *catalog.Table, rc ReadColumns, all bool, read []checkcore.StreamEventView, scheduled bool) {
 	for _, ce := range read {
 		ev := c.values[ce.ID]
 		added := slices.ContainsFunc(t.Columns, func(col catalog.Column) bool {

@@ -54,8 +54,16 @@ type Env struct {
 //
 //exhaustruct:enforce
 type Checker struct {
-	statements        [][]syntax.Statement
-	parsed            [][]*syntax.Parsed
+	// statements holds the parsed statements of the request of each
+	// operation, and parsed holds the original *syntax.Parsed records (with
+	// ParamNames and unresolved dynamic SQL).
+	statements [][]syntax.Statement
+	parsed     [][]*syntax.Parsed
+	// refused holds the operations with a statement that the server
+	// refuses before it runs for the parameters of the request
+	// (sqlmodel.Resolve), or by the rules of staticRefusal.
+	// staticRefused holds why the rules of staticRefusal refuse each of the
+	// latter.
 	refused           map[int]bool
 	staticRefused     map[int]Refusal
 	entryReads        []checkcore.EntryReadCheck
@@ -233,12 +241,6 @@ func (c *Checker) ReadRequests(
 // reason is not, as the rules do not say which error wins when a statement
 // before it fails. apply reports a commit.
 func (c *Checker) checkStaticRefused(findings *checkcore.Findings, i int, op history.Op, why, inv string) {
-	if c.refused == nil {
-		c.refused = map[int]bool{}
-	}
-	if c.staticRefused == nil {
-		c.staticRefused = map[int]Refusal{}
-	}
 	c.refused[i] = true
 	c.staticRefused[i] = Refusal{Why: why, Inv: inv}
 	if op.Outcome != history.OK || checkcore.Replayed(op) {
@@ -256,9 +258,6 @@ func (c *Checker) checkStaticRefused(findings *checkcore.Findings, i int, op his
 // of an error of a run of a statement, is a violation of TX-4. An error
 // that comes before the server reads the statement, as of a leader, is not.
 func (c *Checker) checkRefused(findings *checkcore.Findings, i int, op history.Op, j int, err error) {
-	if c.refused == nil {
-		c.refused = map[int]bool{}
-	}
 	c.refused[i] = true
 	if op.Response != nil && op.Response.Replayed {
 		return

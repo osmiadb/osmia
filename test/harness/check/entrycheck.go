@@ -87,10 +87,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *txmodel.EntryChanges
 		}
 		if cand.Clean() && sharedcheck.EntryReadsMatch(c.historyIndex(), cand, i) {
 			c.probes.CommitProbe(&c.findings, lsn, cand)
-			c.idem.SetBoundSteps(lsn, rsteps)
-			if c.shared.HasCommitScope(lsn) {
-				c.shared.RecordCommitScope(lsn, extractCommitScope(c.sharedEnv(), i, rstmts, ch))
-			}
+			c.bindRenamed(lsn, i, ch, rsteps, rstmts)
 			return sharedcheck.RecordSharedSeen(&c.shared, c.sharedEnv(), lsn, rstmts, 0, c.sameResultsAt(lsn, i, ch, rstmts, rsteps, cand))
 		}
 		if sid == "" || !sharedcheck.ReadsShared(c.modelView(), rstmts) {
@@ -106,10 +103,7 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *txmodel.EntryChanges
 				if sharedcheck.LinearizesBefore(&c.shared, c.sharedEnv(), lsn, i, ids.ShardID(sid), at) {
 					c.shared.RecordBeforeMeta(lsn, at)
 				} else {
-					c.idem.SetBoundSteps(lsn, rsteps)
-					if c.shared.HasCommitScope(lsn) {
-						c.shared.RecordCommitScope(lsn, extractCommitScope(c.sharedEnv(), i, rstmts, ch))
-					}
+					c.bindRenamed(lsn, i, ch, rsteps, rstmts)
 				}
 				return sharedcheck.RecordSharedSeen(&c.shared, c.sharedEnv(), lsn, rstmts, s0, nil)
 			}
@@ -117,6 +111,17 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *txmodel.EntryChanges
 	}
 	c.probes.CommitProbe(&c.findings, lsn, primary)
 	return nil
+}
+
+// bindRenamed keeps the statements stmts, whose steps are steps, with which
+// the commit at lsn of operation i with the changes ch ran across a rename:
+// the serial run sends them, and the scope of the commit is that of their
+// names.
+func (c *TxChecker) bindRenamed(lsn logentry.LSN, i int, ch *txmodel.EntryChanges, steps []history.Step, stmts []syntax.Statement) {
+	c.idem.SetBoundSteps(lsn, steps)
+	if c.shared.HasCommitScope(lsn) {
+		c.shared.RecordCommitScope(lsn, extractCommitScope(c.sharedEnv(), i, stmts, ch))
+	}
 }
 
 // sameResultsAt returns a function that reports whether the statements stmts

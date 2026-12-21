@@ -77,8 +77,8 @@ type NumberState struct {
 	CounterLog   map[string][]checkcore.CounterAt
 }
 
-// NewNumberState returns an initialized NumberState.
-func NewNumberState() NumberState {
+// newNumberState returns an initialized NumberState.
+func newNumberState() NumberState {
 	return NumberState{
 		Given:        map[string]map[string]logentry.LSN{},
 		AutoCounters: map[string]uint64{},
@@ -92,8 +92,8 @@ type RowIDState struct {
 	Used     map[string]map[uint64]logentry.LSN
 }
 
-// NewRowIDState returns an initialized RowIDState.
-func NewRowIDState() RowIDState {
+// newRowIDState returns an initialized RowIDState.
+func newRowIDState() RowIDState {
 	return RowIDState{
 		Counters: map[string]uint64{},
 		Used:     map[string]map[uint64]logentry.LSN{},

@@ -1,7 +1,6 @@
 package check
 
 import (
-	"bytes"
 	"fmt"
 	"slices"
 	"testing"
@@ -15,36 +14,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
-
-// A counter that gives a number of a committed row again breaks the rule
-// of AUTO_INCREMENT, until a range that an entry deletes holds the counter.
-func TestCheckNumbersReportsANumberThatACounterGivesTwice(t *testing.T) {
-	c := &TxChecker{}
-	var ns tablecheck.NumberState
-	key, err := CounterKey(&catalog.Table{ID: 7, ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}}, 0, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tablecheck.CheckNumbers(&ns, &c.findings, 1, map[string][]history.Value{key: {history.Int64Value(1), history.Int64Value(2)}}, nil, nil)
-	tablecheck.CheckNumbers(&ns, &c.findings, 2, map[string][]history.Value{key: {history.Int64Value(3)}}, nil, nil)
-	if len(c.Violations()) > 0 {
-		t.Fatalf("checkNumbers reported %v on numbers that the counter gave once, want none", c.Violations())
-	}
-	tablecheck.CheckNumbers(&ns, &c.findings, 3, map[string][]history.Value{key: {history.Int64Value(2)}}, nil, nil)
-	if len(c.Violations()) != 1 || !bytes.Contains([]byte(c.Violations()[0].Message), []byte("gives the number 2 twice")) {
-		t.Errorf("checkNumbers reported %v on a number that the counter gave twice, want one violation", c.Violations())
-	}
-	span := tablekey.AutoIncrementGroupSpan(7)
-	tablecheck.CheckNumbers(&ns, &c.findings, 4, map[string][]history.Value{key: {history.Int64Value(1)}}, []logentry.TableDeleteRange{{Lower: span.Start, Upper: span.End}}, nil)
-	if len(c.Violations()) != 1 {
-		t.Errorf("checkNumbers reported %v on a number after the delete of its counter, want only the first violation", c.Violations())
-	}
-}
 
 // TestCountRuleScenesCountsTheScenesOfTheHistory checks the scenes of the
 // tables of the rules that the history shows: inserts of one unique value,

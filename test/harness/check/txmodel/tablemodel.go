@@ -463,6 +463,8 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 	return rid, isTransient
 }
 
+// uniqueKeySet returns the unique entry keys of the row typed of t, or none
+// for a nil row.
 func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error) {
 	out := map[string]bool{}
 	if typed == nil {
@@ -478,6 +480,10 @@ func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error
 	return out, nil
 }
 
+// rowIDEntries returns the row ID entries of the row of tbl with the key
+// rawKey, the row ID rowID, and the values typed: with the entries of its
+// bitmap indexes when the table has them, and otherwise its row ID map
+// entry alone, which the key gives.
 func rowIDEntries(tbl codec.Table, typed []types.Value, rawKey []byte, rowID uint64) (codec.BitmapRowEntries, error) {
 	if catalog.HasBitmapIndexes(tbl.Def) {
 		return tbl.BitmapRowEntries(typed, ids.RowID(rowID))
@@ -528,6 +534,8 @@ func RowRawKey(t *catalog.Table, row []history.Value) ([]byte, error) {
 	return codec.Table{Def: t, Tenant: ten}.RowKey(pk)
 }
 
+// typedRow returns the row row of t as the values of the types of its
+// columns.
 func typedRow(t *catalog.Table, row []history.Value) ([]types.Value, error) {
 	out := make([]types.Value, len(row))
 	for i, v := range row {
@@ -540,6 +548,9 @@ func typedRow(t *catalog.Table, row []history.Value) ([]types.Value, error) {
 	return out, nil
 }
 
+// typedValue returns v as a value of the type t. It takes the kinds of the
+// columns of the tables with entries of the load, and the scalar kinds of
+// the columns of a primary key.
 func typedValue(v history.Value, t types.Type) (types.Value, error) {
 	if v.IsNull() {
 		return types.Null(), nil
@@ -644,6 +655,7 @@ func EqualNumbers(m *Model, numbers map[string][]history.Value) bool {
 	return false
 }
 
+// tenantsOf returns the tenants of the rows of t on the state of m.
 func (m *Model) tenantsOf(t *catalog.Table) []string {
 	set := map[string]bool{}
 	for _, r := range m.rows[t.ID] {

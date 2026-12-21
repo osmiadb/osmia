@@ -15,17 +15,21 @@ import (
 //
 //exhaustruct:enforce
 type Tracker struct {
-	numbers       NumberState
-	rowIDs        RowIDState
-	genRows       map[logentry.LSN][]GenRow
+	numbers NumberState
+	rowIDs  RowIDState
+	// genRows holds the rows of genTable that each committed entry writes,
+	// in the order of their numbers.
+	genRows map[logentry.LSN][]GenRow
+	// commitNumbers holds the numbers of the counters of the AUTO_INCREMENT
+	// columns that each committed entry of a batch gave (RecordNumbers).
 	commitNumbers map[logentry.LSN]map[string][]history.Value
 }
 
 // NewTracker returns an initialized Tracker.
 func NewTracker() Tracker {
 	return Tracker{
-		numbers:       NewNumberState(),
-		rowIDs:        NewRowIDState(),
+		numbers:       newNumberState(),
+		rowIDs:        newRowIDState(),
 		genRows:       map[logentry.LSN][]GenRow{},
 		commitNumbers: map[logentry.LSN]map[string][]history.Value{},
 	}
@@ -52,12 +56,6 @@ func (t *Tracker) RecordNumbers(lsn logentry.LSN, nums map[string][]history.Valu
 func (t *Tracker) Numbers(lsn logentry.LSN) map[string][]history.Value {
 	return maps.Clone(t.commitNumbers[lsn])
 }
-
-// NumberState returns the current AUTO_INCREMENT NumberState snapshot.
-func (t *Tracker) NumberState() NumberState { return t.numbers }
-
-// RowIDState returns the current RowIDState snapshot.
-func (t *Tracker) RowIDState() RowIDState { return t.rowIDs }
 
 // CheckEntryWrites validates index, bitmap, counter, and row_id_counter writes.
 func (t *Tracker) CheckEntryWrites(model checkcore.ModelView, lsn logentry.LSN, b BatchWrites, ch WriteChanges, add func(invariant, format string, args ...any), addScene func(string, uint64)) {

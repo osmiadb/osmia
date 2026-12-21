@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // A fenced tenant (FENCE TENANT) takes no delivery. The entry that sets a
@@ -45,18 +46,50 @@ type runFence struct {
 	unfenced bool
 }
 
+// runFenceState holds the per-run tenant fence transition independently of
+// consumerDecider so other units can query fenced without creating a pointer
+// cycle back to consumerFencer.
+type runFenceState struct {
+	cons   *consumers
+	change opt.Val[runFence]
+}
+
+// fenced reports whether the tenant is fenced at this point of the run: the
+// run sets a new fence before its operations, and removes a fence after
+// them.
+func (s *runFenceState) fenced(tenant keyspace.Tenant) bool {
+	if f, ok := s.change.Get(); ok && f.tenant == tenant {
+		if f.unfenced {
+			return false
+		}
+		if f.fenced {
+			return true
+		}
+	}
+	return s.cons.fenced(tenant)
+}
+
+// consumerFencer applies tenant fence and unfence transitions across the
+// Consumers of a tenant type during a run.
+//
+//exhaustruct:enforce
+type consumerFencer struct {
+	core  *consumerDecider
+	state *runFenceState
+}
+
 // fenceTenant gives back the events of the tenant in delivery of each
 // Consumer of the shard, and deletes the keys of the tenant among the
 // earliest waiting events, in the entry that sets a new fence of the
 // tenant.
-func (r *consumerDecider) fenceTenant(tenant keyspace.Tenant) kvstage.Step[struct{}] {
-	if err := r.noteFence(tenant, true); err != nil {
+func (f *consumerFencer) fenceTenant(tenant keyspace.Tenant) kvstage.Step[struct{}] {
+	if err := f.noteFence(tenant, true); err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	return r.eachFenced(tenant, func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
+	return f.eachFenced(tenant, func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
 		var g kvstage.PreloadGather
 		for _, b := range bands {
-			if _, ab, ok := kvstage.Gather(&g, r.giveBack(c, t, b)); !ok && ab.IsFault() {
+			if _, ab, ok := kvstage.Gather(&g, f.giveBack(c, t, b)); !ok && ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
 		}
@@ -64,7 +97,7 @@ func (r *consumerDecider) fenceTenant(tenant keyspace.Tenant) kvstage.Step[struc
 			return ab.Into[struct{}]()
 		}
 		if t.stats.Waiting() > 0 {
-			if err := r.dropWait(c, t); err != nil {
+			if err := f.core.dropWait(c, t); err != nil {
 				return kvstage.Fault[struct{}](err)
 			}
 		}
@@ -77,14 +110,14 @@ func (r *consumerDecider) fenceTenant(tenant keyspace.Tenant) kvstage.Step[struc
 // fence of the tenant, and leaves the time of each such key: the fence
 // deleted the key, so no deadline that the pass of the transitions knows
 // brings it.
-func (r *consumerDecider) unfenceTenant(tenant keyspace.Tenant) kvstage.Step[struct{}] {
-	if err := r.noteFence(tenant, false); err != nil {
+func (f *consumerFencer) unfenceTenant(tenant keyspace.Tenant) kvstage.Step[struct{}] {
+	if err := f.noteFence(tenant, false); err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	return r.eachFenced(tenant, func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
+	return f.eachFenced(tenant, func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
 		if t.stats.Waiting() > 0 {
-			r.leave(DeadlineRedelivery, t.stats.WaitDueAt)
-			if err := r.putWait(c, t); err != nil {
+			f.core.leave(DeadlineRedelivery, t.stats.WaitDueAt)
+			if err := f.core.putWait(c, t); err != nil {
 				return kvstage.Fault[struct{}](err)
 			}
 		}
@@ -92,35 +125,22 @@ func (r *consumerDecider) unfenceTenant(tenant keyspace.Tenant) kvstage.Step[str
 	})
 }
 
-// fenced reports whether the tenant is fenced at this point of the run: the
-// run sets a new fence before its operations, and removes a fence after
-// them.
-func (r *consumerDecider) fenced(tenant keyspace.Tenant) bool {
-	if f := r.fence; f != nil && f.tenant == tenant {
-		if f.unfenced {
-			return false
-		}
-		if f.fenced {
-			return true
-		}
-	}
-	return r.cons.fenced(tenant)
-}
-
 // noteFence records the change of the fence of the tenant in the run.
-func (r *consumerDecider) noteFence(tenant keyspace.Tenant, fenced bool) error {
+func (f *consumerFencer) noteFence(tenant keyspace.Tenant, fenced bool) error {
 	part, err := streamkey.EncodeStreamTenantPart(tenant)
 	if err != nil {
 		return err
 	}
-	if r.fence == nil {
-		r.fence = &runFence{tenant: tenant, part: string(part)}
+	rf, ok := f.state.change.Get()
+	if !ok {
+		rf = runFence{tenant: tenant, part: string(part)}
 	}
 	if fenced {
-		r.fence.fenced = true
+		rf.fenced = true
 	} else {
-		r.fence.unfenced = true
+		rf.unfenced = true
 	}
+	f.state.change = opt.Some(rf)
 	return nil
 }
 
@@ -128,14 +148,14 @@ func (r *consumerDecider) noteFence(tenant keyspace.Tenant, fenced bool) error {
 // that has state of the tenant on the shard. It reads the state of every
 // such Consumer before it stops at one that the run does not have, so that
 // the next try of the request reads them all at once.
-func (r *consumerDecider) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}]) kvstage.Step[struct{}] {
+func (f *consumerFencer) eachFenced(tenant keyspace.Tenant, fn func(c *runConsumer, t *runCTenant) kvstage.Step[struct{}]) kvstage.Step[struct{}] {
 	var g kvstage.PreloadGather
-	for _, id := range r.set.OfTenantType(tenant.TypeID()) {
-		def, found := r.set.Consumer(id)
+	for _, id := range f.core.set.OfTenantType(tenant.TypeID()) {
+		def, found := f.core.set.Consumer(id)
 		if !found {
 			continue
 		}
-		c, step := r.consumerOf(id, def.Stream)
+		c, step := f.core.consumerOf(id, def.Stream)
 		hasC, ab, ok := kvstage.Gather(&g, step)
 		if !ok {
 			if ab.IsFault() {
@@ -147,7 +167,7 @@ func (r *consumerDecider) eachFenced(tenant keyspace.Tenant, fn func(c *runConsu
 			if err != nil {
 				return kvstage.Fault[struct{}](err)
 			}
-			if _, ab, ok := kvstage.Gather(&g, r.kv.Lookup(key)); !ok && ab.IsFault() {
+			if _, ab, ok := kvstage.Gather(&g, f.core.kv.Lookup(key)); !ok && ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
 			continue
@@ -155,7 +175,7 @@ func (r *consumerDecider) eachFenced(tenant keyspace.Tenant, fn func(c *runConsu
 		if !hasC || c.sched.dropFence.Active() {
 			continue
 		}
-		t, ab, ok := kvstage.Gather(&g, r.ctenant(c, tenant))
+		t, ab, ok := kvstage.Gather(&g, f.core.ctenant(c, tenant))
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[struct{}]()
@@ -175,7 +195,7 @@ func (r *consumerDecider) eachFenced(tenant keyspace.Tenant, fn func(c *runConsu
 // giveBack makes each event of t, a tenant of c, in delivery in the band b
 // wait for a delivery again. It reads the keys of all of them first, which
 // MaxShardInflight bounds.
-func (r *consumerDecider) giveBack(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand) kvstage.Step[struct{}] {
+func (f *consumerFencer) giveBack(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand) kvstage.Step[struct{}] {
 	n := t.stats.Band(b).DeliveringCount
 	if n == 0 {
 		return kvstage.Ready(struct{}{})
@@ -184,8 +204,8 @@ func (r *consumerDecider) giveBack(c *runConsumer, t *runCTenant, b consumerkey.
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a tenant with %d events in delivery, more than %d", c.id, n, MaxShardInflight))
 	}
 	w := t.state(b, consumerkey.StateDelivering)
-	r.kv.WantWindow(w.Span(), int(n)+1)
-	if _, ab, ok := r.kv.Load(w).Unwrap(); !ok {
+	f.core.kv.WantWindow(w.Span(), int(n)+1)
+	if _, ab, ok := f.core.kv.Load(w).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	entries := w.Peek(int(n) + 1)
@@ -206,24 +226,24 @@ func (r *consumerDecider) giveBack(c *runConsumer, t *runCTenant, b consumerkey.
 	records := make([]consumerkey.ConsumerInflight, len(ids))
 	var g kvstage.PreloadGather
 	for i, id := range ids {
-		fv, ab, ok := kvstage.Gather(&g, r.activeIn(c, t, b, id))
+		fv, ab, ok := kvstage.Gather(&g, f.core.activeIn(c, t, b, id))
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
 			continue
 		}
-		f, found := fv.Get()
-		if !found || !f.Delivering() {
+		rec, found := fv.Get()
+		if !found || !rec.Delivering() {
 			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a key by state of an event in delivery with no such record", c.id))
 		}
-		records[i] = f
-		if orderingKey, ok := f.Event.OrderingKey.Get(); ok {
-			lock, err := r.lockOf(c, t, b, orderingKey)
+		records[i] = rec
+		if orderingKey, ok := rec.Event.OrderingKey.Get(); ok {
+			lock, err := consumerkey.ConsumerOrderingKey(c.id, t.tenant, b, orderingKey)
 			if err != nil {
 				return kvstage.Fault[struct{}](err)
 			}
-			if _, ab, ok := kvstage.Gather(&g, r.kv.Lookup(lock)); !ok && ab.IsFault() {
+			if _, ab, ok := kvstage.Gather(&g, f.core.kv.Lookup(lock)); !ok && ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
 		}
@@ -232,56 +252,56 @@ func (r *consumerDecider) giveBack(c *runConsumer, t *runCTenant, b consumerkey.
 		return ab.Into[struct{}]()
 	}
 	for i, id := range ids {
-		if _, ab, ok := r.undeliver(c, t, b, id, records[i]).Unwrap(); !ok {
+		if _, ab, ok := f.undeliver(c, t, b, id, records[i]).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	}
-	r.putMeta(c)
-	r.putCStats(c, t)
+	f.core.putMeta(c)
+	f.core.putCStats(c, t)
 	return kvstage.Ready(struct{}{})
 }
 
-// undeliver makes the event id of t, a tenant of c, with the record f in
+// undeliver makes the event id of t, a tenant of c, with the record rec in
 // delivery in the band b wait for a delivery again at its place, with one
 // delivery less. Its place may be before the cursor of the scan of the
 // tenant, which noteInserted moves back. It does not write the counts.
-func (r *consumerDecider) undeliver(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
+func (f *consumerFencer) undeliver(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, rec consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
 	n := t.stats.Band(b)
-	if f.DeliverCount == 0 || n.DeliveringCount == 0 || c.meta.ShardInProcessCount == 0 || c.meta.ShardDeliveringCount == 0 {
+	if rec.DeliverCount == 0 || n.DeliveringCount == 0 || c.meta.ShardInProcessCount == 0 || c.meta.ShardDeliveringCount == 0 {
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d gives back an event in delivery, and its counts hold none", c.id))
 	}
 	key, err := consumerkey.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	stateKey, err := r.stateKey(c, t, b, f)
+	stateKey, err := consumerkey.ConsumerStateDueKey(c.id, t.tenant, b, rec.State, rec.DueAt, rec.Event.Seq)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	if _, ab, ok := r.releaseKey(c, t, b, id, f.Event).Unwrap(); !ok {
+	if _, ab, ok := f.core.releaseKey(c, t, b, id, rec.Event).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	r.cdel(key)
-	r.cdel(stateKey)
+	f.core.kv.DelConflict(key)
+	f.core.kv.DelConflict(stateKey)
 	t.active(b).Remove(key)
 	t.state(b, consumerkey.StateDelivering).Remove(stateKey)
 	n.Add(consumerkey.StateDelivering, -1)
 	c.meta.ShardInProcessCount--
 	c.meta.ShardDeliveringCount--
-	c.timers = append(c.timers, timerOp{id: id, band: b})
-	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, b, f.Place, id)
+	c.changes.timers = append(c.changes.timers, timerOp{id: id, band: b})
+	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, b, rec.Place, id)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
 	value := consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{
-		Event: f.Event, DeliverCount: f.DeliverCount - 1, DeferCount: f.DeferCount,
-		RedriveCount: f.RedriveCount, FromRedrive: f.FromRedrive, LastError: f.LastError,
+		Event: rec.Event, DeliverCount: rec.DeliverCount - 1, DeferCount: rec.DeferCount,
+		RedriveCount: rec.RedriveCount, FromRedrive: rec.FromRedrive, LastError: rec.LastError,
 	})
-	r.cput(pkey, value)
+	f.core.kv.PutConflict(pkey, value, false)
 	t.pending(b).Insert(pkey, value)
-	r.noteInserted(c, t, pkey)
-	if n.PendingCount == 0 || f.Place.QueuedAt < n.OldestPendingAt {
-		n.OldestPendingAt = f.Place.QueuedAt
+	f.core.noteInserted(c, t, pkey)
+	if n.PendingCount == 0 || rec.Place.QueuedAt < n.OldestPendingAt {
+		n.OldestPendingAt = rec.Place.QueuedAt
 	}
 	n.PendingCount++
 	return kvstage.Ready(struct{}{})

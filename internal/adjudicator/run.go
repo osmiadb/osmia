@@ -202,7 +202,7 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 					}
 				}
 			}
-			e.Windows = append(e.Windows, rc.dlqAge)
+			e.Windows = append(e.Windows, rc.dlq.age)
 		}
 	}
 	c.cache.ApplyCommit(e)

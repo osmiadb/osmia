@@ -2,11 +2,14 @@ package adjudicator
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"slices"
 	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/dropfence"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -651,6 +654,84 @@ func (s *consumerSched) nextDue() (ids.EpochMicros, bool) {
 	return t.due, true
 }
 
+// walkConsumer takes a step of the walk over the tenants of c, which loads
+// its scheduler: it reads the counts of the tenants and the deadlines of
+// their deliveries, by state in each band. The run applies the step after
+// it ends, so More is true: the next run of the operation goes on with the
+// walk, or with the operation on the loaded scheduler.
+func (r *consumerDecider) walkConsumer(c *runConsumer) kvstage.Step[struct{}] {
+	r.setMore(true)
+	s := c.sched
+	group := consumerkey.ConsumerStateGroupSpan(c.id)
+	pos := s.walk
+	if pos == nil {
+		pos = group.Start
+	}
+	res := &walkResult{}
+	for reads := 0; ; reads++ {
+		if reads == walkReads {
+			res.next = pos
+			r.setMore(true)
+			break
+		}
+		w := kvcache.NewWindow(keyspace.Span{Start: pos, End: group.End})
+		r.kv.WantLoose(w.Span(), walkWindow)
+		if _, ab, ok := r.kv.Load(w).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+		entries := w.Peek(walkWindow)
+		next, tenants, err := walkStep(c.id, entries, pos, !w.Complete() || len(entries) == walkWindow)
+		if err != nil {
+			return kvstage.Fault[struct{}](err)
+		}
+		var g kvstage.PreloadGather
+		for _, wt := range tenants {
+			obs := walkTenant{part: wt.part, lag: wt.stats.PendingCount() > 0}
+			for _, b := range bands {
+				delivering := wt.stats.Band(b).DeliveringCount
+				if delivering == 0 {
+					continue
+				}
+				span, err := consumerkey.ConsumerStateDueStateSpan(c.id, wt.tenant, b, consumerkey.StateDelivering)
+				if err != nil {
+					return kvstage.Fault[struct{}](err)
+				}
+				iw := kvcache.NewWindow(span)
+				n := int(min(delivering, MaxShardInflight)) + 1
+				r.kv.WantWindow(span, n)
+				if _, ab, ok := kvstage.Gather(&g, r.kv.Load(iw)); !ok {
+					if ab.IsFault() {
+						return ab.Into[struct{}]()
+					}
+					continue
+				}
+				for _, e := range iw.Peek(n) {
+					_, _, _, _, due, seq, err := consumerkey.DecodeConsumerStateDueKey(e.Key)
+					if err != nil {
+						return kvstage.Fault[struct{}](err)
+					}
+					u, err := consumerkey.DecodeConsumerUnsettled(e.Value)
+					if err != nil {
+						return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
+					}
+					obs.timers = append(obs.timers, &timer{id: u.EventID, part: wt.part, band: b, due: due, seq: seq, index: -1})
+				}
+			}
+			res.tenants = append(res.tenants, obs)
+		}
+		if _, ab, ok := g.Done().Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+		if next == nil {
+			res.done = true
+			break
+		}
+		pos = next
+	}
+	c.delivery.walk = res
+	return kvstage.Ready(struct{}{})
+}
+
 // applyConsumers applies what the run r did to the schedulers of the
 // Consumers, after its entry or when it made none: the steps of the walks,
 // the changes of the state of the tenants and of the deadlines, and the
@@ -676,7 +757,7 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 		if !ok {
 			continue
 		}
-		if w := rc.walk; w != nil {
+		if w := rc.delivery.walk; w != nil {
 			for _, obs := range w.tenants {
 				cs.removeTenantTimers(s, obs.part, false)
 				for _, t := range obs.timers {
@@ -688,11 +769,11 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 			if w.done {
 				s.loaded = true
 				cs.setBytes(s, &s.walk, nil)
-				rc.notify = true
+				rc.delivery.notify = true
 			}
 			cs.fit(s)
 		}
-		for _, part := range slices.Sorted(maps.Keys(rc.truncated)) {
+		for _, part := range slices.Sorted(maps.Keys(rc.changes.truncated)) {
 			cs.removeTenantTimers(s, part, false)
 			if st := cs.member(s, part, false); st != nil {
 				st.lag = false
@@ -700,18 +781,18 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 			}
 			cs.truncateCursor(s, part)
 		}
-		for _, part := range slices.Sorted(maps.Keys(rc.forgotten)) {
+		for _, part := range slices.Sorted(maps.Keys(rc.changes.forgotten)) {
 			cs.removeTenantTimers(s, part, true)
 			cs.truncateCursor(s, part)
 			cs.resetSkip(s, part, nil)
 		}
-		for _, part := range slices.Sorted(maps.Keys(rc.released)) {
+		for _, part := range slices.Sorted(maps.Keys(rc.delivery.released)) {
 			cs.resetSkip(s, part, nil)
 		}
-		for _, part := range slices.Sorted(maps.Keys(rc.inserted)) {
-			cs.resetSkip(s, part, rc.inserted[part])
+		for _, part := range slices.Sorted(maps.Keys(rc.delivery.inserted)) {
+			cs.resetSkip(s, part, rc.delivery.inserted[part])
 		}
-		for _, op := range rc.timers {
+		for _, op := range rc.changes.timers {
 			if op.t == nil {
 				if tm := s.timers[op.id]; tm != nil && tm.band == op.band {
 					cs.removeTimer(s, op.id)
@@ -720,30 +801,30 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 				cs.addTimer(s, op.t)
 			}
 		}
-		for _, part := range slices.Sorted(maps.Keys(rc.touched)) {
+		for _, part := range slices.Sorted(maps.Keys(rc.changes.touched)) {
 			lag := false
 			if t, ok := rc.byPart[part]; ok {
 				lag = t.has && t.stats.PendingCount() > 0
 			}
 			cs.setLag(s, part, lag)
 		}
-		if p := rc.plan; p != nil {
+		if p := rc.delivery.plan; p != nil {
 			if cur, ok := p.cursor.Get(); ok {
 				cs.setBytes(s, &s.cursor, cur)
 			}
 			if s.overflow {
 				cs.setIdle(s, p.idle)
 			} else {
-				for _, part := range slices.Sorted(maps.Keys(rc.skips)) {
-					if rc.released[part] || rc.truncated[part] || rc.forgotten[part] {
+				for _, part := range slices.Sorted(maps.Keys(rc.delivery.skips)) {
+					if rc.delivery.released[part] || rc.changes.truncated[part] || rc.changes.forgotten[part] {
 						continue
 					}
 					st := s.members[part]
 					if st == nil || !st.lag {
 						continue
 					}
-					skip := rc.skips[part]
-					if ins, ok := rc.inserted[part]; ok && len(skip) > 0 && bytes.Compare(ins, skip) < 0 {
+					skip := rc.delivery.skips[part]
+					if ins, ok := rc.delivery.inserted[part]; ok && len(skip) > 0 && bytes.Compare(ins, skip) < 0 {
 						skip = nil
 					}
 					cs.setSkip(s, st, skip)
@@ -756,27 +837,29 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 			}
 			cs.fit(s)
 		}
-		if rc.backfilled {
-			cs.setBytes(s, &s.backfill, rc.backfill)
+		if bf, ok := rc.backfill.Get(); ok {
+			cs.setBytes(s, &s.backfill, bf.next)
 			cs.fit(s)
 		}
-		if rc.dlqWalked {
-			cs.setBytes(s, &s.dlqWalk, rc.dlqWalk)
-			s.dlqWalkLimit = rc.dlqWalkLimit
+		if dw, ok := rc.dlq.walk.Get(); ok {
+			cs.setBytes(s, &s.dlqWalk, dw.next)
+			s.dlqWalkLimit = dw.limit
 		}
-		if rc.dlqRewind != nil && s.dlqWalk != nil && bytes.Compare(rc.dlqRewind, s.dlqWalk) < 0 {
-			cs.setBytes(s, &s.dlqWalk, rc.dlqRewind)
+		if rc.dlq.rewind != nil && s.dlqWalk != nil && bytes.Compare(rc.dlq.rewind, s.dlqWalk) < 0 {
+			cs.setBytes(s, &s.dlqWalk, rc.dlq.rewind)
 		}
-		if rc.dlqWalked || rc.dlqRewind != nil {
+		if rc.dlq.walk.IsSome() || rc.dlq.rewind != nil {
 			cs.fit(s)
 		}
-		if f := r.con.fence; f != nil && rc.def.TenantType == f.tenant.TypeID() {
-			cs.applyFence(s, f)
-			if t, ok := rc.byPart[f.part]; ok && t.has && f.unfenced {
-				rc.notify = true
+		if r.fence != nil {
+			if f, ok := r.fence.state.change.Get(); ok && rc.def.TenantType == f.tenant.TypeID() {
+				cs.applyFence(s, &f)
+				if t, ok := rc.byPart[f.part]; ok && t.has && f.unfenced {
+					rc.delivery.notify = true
+				}
 			}
 		}
-		if rc.notify {
+		if rc.delivery.notify {
 			cs.wakeWalk(s)
 			readySet[rc.id] = true
 		}

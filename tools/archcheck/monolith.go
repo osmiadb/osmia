@@ -27,7 +27,6 @@ const (
 // non-generated Go files above defaultMaxFileLOC.
 var legacyFileLOC = map[string]int{
 	"internal/adjudicator/adjudicator.go":               1924,
-	"internal/adjudicator/consumers.go":                 1335,
 	"internal/adjudicator/streams.go":                   1600,
 	"internal/delivery/delivery.go":                     1204,
 	"internal/node/node.go":                             1533,
@@ -68,7 +67,6 @@ var legacyFileLOC = map[string]int{
 // existing receiver types ("<relPkgPath>.<TypeName>") above
 // defaultMaxReceiverMethods.
 var legacyReceiverMethods = map[string]int{
-	"internal/adjudicator.consumerDecider":       111,
 	"internal/adjudicator.streamDecider":         54,
 	"internal/node.Node":                         76,
 	"internal/queryprocessor.MultiView":          55,

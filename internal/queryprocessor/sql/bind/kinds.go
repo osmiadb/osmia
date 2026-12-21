@@ -3,14 +3,9 @@ package bind
 import (
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
-
-// typeOf returns the type t of the list of the types, which has no
-// arguments, as a types.Type: TIMESTAMP without a time zone. A type of the
-// list with arguments, such as DECIMAL, stands for every type of its kind,
-// so the lists give such a result by a rule, and not by the type.
-func typeOf(t sqltypes.Type) types.Type { return types.Of(types.KindOf(t)) }
 
 // ListColumns returns the columns cols of a view or of the rows of a
 // statement of the list of the system views, with their types. The list
@@ -34,11 +29,11 @@ func listColumnType(c systemviews.Column) (types.Type, error) {
 	var t types.Type
 	if c.Type() == sqltypes.Array {
 		var err error
-		if t, err = types.ArrayOf(typeOf(c.Element())); err != nil {
+		if t, err = types.ArrayOf(typerule.TypeOf(c.Element())); err != nil {
 			return types.Type{}, err
 		}
 	} else {
-		t = typeOf(c.Type())
+		t = typerule.TypeOf(c.Type())
 	}
 	if c.Nullable() {
 		return types.NullableOf(t)

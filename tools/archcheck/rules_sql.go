@@ -70,6 +70,8 @@ var sqlComponents = map[string]Component{
 	},
 	"queryprocessor/sql/bind": {
 		MayUse: []string{
+			"queryprocessor/sql/bind/internal/opkernel",
+			"queryprocessor/sql/bind/internal/typerule",
 			"queryprocessor/sql/ddlsettings",
 			"queryprocessor/sql/syntax",
 			"queryprocessor/catalog",
@@ -83,6 +85,24 @@ var sqlComponents = map[string]Component{
 			"queryprocessor/types/sketch",
 			"queryprocessor/types/tenant",
 			"queryprocessor/types/timeval",
+		},
+	},
+	"queryprocessor/sql/bind/internal/opkernel": {
+		MayUse: []string{
+			"queryprocessor/account",
+			"queryprocessor/types",
+			"queryprocessor/types/decimal",
+			"queryprocessor/types/timeval",
+		},
+	},
+	"queryprocessor/sql/bind/internal/typerule": {
+		MayUse: []string{
+			"queryprocessor/sql/bind/internal/opkernel",
+			"queryprocessor/sql/syntax",
+			"queryprocessor/types",
+			"queryprocessor/types/cast",
+			"queryprocessor/types/decimal",
+			"queryprocessor/types/numeric",
 		},
 	},
 	"queryprocessor/sql/ddlsettings": {

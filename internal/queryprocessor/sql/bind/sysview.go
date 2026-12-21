@@ -36,7 +36,7 @@ func (*SystemView) source() {}
 // without CROSS TENANT the views of the mode 2, and a CROSS TENANT query
 // the views of the mode 3. Each view of the mode 3 is a target of the
 // CROSS TENANT query.
-func (b binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
+func (b queryBinder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	object := name.Name.Name.Name
 	v, ok := systemviews.Lookup(object)
 	if !ok {
@@ -47,23 +47,23 @@ func (b binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	if !spec.Built {
 		return nil, notBuilt(dberr.Sprintf("this server does not build the view %s", fullViewID))
 	}
-	if !b.query && (!b.readOnly || !spec.AllowReadOnlyTx) {
+	if !b.s.cfg.query && (!b.s.cfg.readOnly || !spec.AllowReadOnlyTx) {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a transaction cannot read the view %s, which has no history of conflicts; read it with Query", fullViewID))
 	}
-	if b.excludingFenced {
+	if b.s.ec.excludingFenced {
 		return nil, dberr.New(reasons.InvalidRequest, "CROSS TENANT EXCLUDING FENCED cannot read a view of the namespace system; send the query with CROSS TENANT alone")
 	}
 	mode := catalog.ModeNoTenant
-	if b.scope.TenantType.IsSome() {
+	if b.s.cfg.scope.TenantType.IsSome() {
 		mode = catalog.ModeTenant
 	}
-	if b.cross {
+	if b.s.ec.cross {
 		mode = catalog.ModeCrossTenant
 	}
 	if !spec.Allows(mode) {
 		return nil, viewMode(v, spec, mode)
 	}
-	b.readsAcross(mode == catalog.ModeCrossTenant)
+	b.s.out.readsAcross(mode == catalog.ModeCrossTenant)
 	nameID := dberr.IdentOf(v)
 	if name.Alias != nil {
 		nameID = dberr.IdentOf(name.Alias)

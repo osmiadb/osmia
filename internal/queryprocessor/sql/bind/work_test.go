@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -161,31 +160,6 @@ func TestALongLoopStopsWithTheAccount(t *testing.T) {
 		stopped := &stopAt{at: 2}
 		if _, err := evalWith(t, c.expr, c.params, stopped); !errors.Is(err, errStopped) || stopped.passes != 2 {
 			t.Errorf("%s in an account that stops at the second pass = %v after %d passes, want the error of the account at once", c.expr, err, stopped.passes)
-		}
-	}
-}
-
-// trim removes the characters of a long cutset as it removes those of a
-// short one, which strings.Trim takes.
-func TestTrimWithALongCutset(t *testing.T) {
-	r := rand.New(rand.NewPCG(1, 2))
-	alphabet := []rune("abcé日本\u0000 ")
-	word := func(n int) string {
-		w := make([]rune, n)
-		for i := range w {
-			w[i] = alphabet[r.IntN(len(alphabet))]
-		}
-		return string(w)
-	}
-	for range 2000 {
-		s, cut := word(r.IntN(12)), word(r.IntN(40))
-		// x is in no word, so the long cutset removes what cut removes.
-		longCut := cut + strings.Repeat("x", shortCut)
-		if got, want := trimmed(s, longCut), strings.Trim(s, cut); got != want {
-			t.Fatalf("trimmed(%q, %q) = %q, want %q", s, longCut, got, want)
-		}
-		if got, want := trimmed(s, cut), strings.Trim(s, cut); got != want {
-			t.Fatalf("trimmed(%q, %q) = %q, want %q", s, cut, got, want)
 		}
 	}
 }

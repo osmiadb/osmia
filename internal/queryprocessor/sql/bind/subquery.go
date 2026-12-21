@@ -7,9 +7,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -81,47 +82,46 @@ type gate struct {
 	optional bool
 }
 
-// gate returns the place that the binder checks.
-func (b binder) gate() gate { return gate{in: b.in, optional: b.optional.IsSome()} }
+// gateOf returns the place that the binder checks.
+func gateOf(ec exprCtx) gate { return gate{in: ec.in, optional: ec.optional.IsSome()} }
 
-// prune drops the subqueries and the paths of the statement that no place
-// of the statement runs, and gives the others their Index in the order in
-// which the binder met them. A place runs when it is outside every
-// subquery, or in a subquery that a place runs. The subquery of a query of
-// WITH that no item of FROM names has no gate, so no place runs it, or the
-// subqueries and the paths inside it.
-func (b binder) prune() {
+// prune drops the subqueries and the paths of out that no place of the
+// statement runs, and gives the others their Index in the order in which the
+// binder met them. A place runs when it is outside every subquery, or in a
+// subquery that a place runs. The subquery of a query of WITH that no item of
+// FROM names has no gate, so no place runs it, or the subqueries and the
+// paths inside it.
+func (g *passGates) prune(out *stmtOutput) {
 	memo := map[*BoundSubquery]bool{}
 	var runs func(gs []gate) bool
 	run := func(q *BoundSubquery) bool {
 		v, ok := memo[q]
 		if !ok {
-			v = runs(b.subqueryGates[q])
+			v = runs(g.subqueryGates[q])
 			memo[q] = v
 		}
 		return v
 	}
 	runs = func(gs []gate) bool {
-		return slices.ContainsFunc(gs, func(g gate) bool { return g.in == nil || run(g.in) })
+		return slices.ContainsFunc(gs, func(gt gate) bool { return gt.in == nil || run(gt.in) })
 	}
-	b.subqueries = slices.DeleteFunc(b.subqueries, func(q *BoundSubquery) bool { return !run(q) })
-	for i, q := range b.subqueries {
+	out.subqueries = slices.DeleteFunc(out.subqueries, func(q *BoundSubquery) bool { return !run(q) })
+	for i, q := range out.subqueries {
 		q.Meta.Index = i
 	}
-	b.paths = slices.DeleteFunc(b.paths, func(p *Path) bool { return !runs(b.pathGates[p]) })
-	for i, p := range b.paths {
+	out.paths = slices.DeleteFunc(out.paths, func(p *Path) bool { return !runs(g.pathGates[p]) })
+	for i, p := range out.paths {
 		p.Index = i
 	}
 }
 
-// resolveOptional sets Optional of each subquery and of each path of the
-// statement, after prune: a place runs only under an OPTIONAL item when it
-// is inside one, or when its subquery runs only under such items. A place
-// in a subquery that prune dropped runs nothing. It discards the bind-only
-// gate maps before returning.
-func (b binder) resolveOptional() {
-	live := make(map[*BoundSubquery]bool, len(b.subqueries))
-	for _, q := range b.subqueries {
+// resolveOptional sets Optional of each subquery and of each path of out,
+// after prune: a place runs only under an OPTIONAL item when it is inside
+// one, or when its subquery runs only under such items. A place in a subquery
+// that prune dropped runs nothing.
+func (g *passGates) resolveOptional(out *stmtOutput) {
+	live := make(map[*BoundSubquery]bool, len(out.subqueries))
+	for _, q := range out.subqueries {
 		live[q] = true
 	}
 	memo := map[*BoundSubquery]bool{}
@@ -129,32 +129,30 @@ func (b binder) resolveOptional() {
 	optional := func(q *BoundSubquery) bool {
 		v, ok := memo[q]
 		if !ok {
-			v = gated(b.subqueryGates[q])
+			v = gated(g.subqueryGates[q])
 			memo[q] = v
 		}
 		return v
 	}
 	gated = func(gs []gate) bool {
 		seen := false
-		for _, g := range gs {
-			if g.in != nil && !live[g.in] {
+		for _, gt := range gs {
+			if gt.in != nil && !live[gt.in] {
 				continue
 			}
-			if !g.optional && (g.in == nil || !optional(g.in)) {
+			if !gt.optional && (gt.in == nil || !optional(gt.in)) {
 				return false
 			}
 			seen = true
 		}
 		return seen
 	}
-	for _, q := range b.subqueries {
+	for _, q := range out.subqueries {
 		q.Meta.Optional = optional(q)
 	}
-	for _, p := range b.paths {
-		p.Optional = gated(b.pathGates[p])
+	for _, p := range out.paths {
+		p.Optional = gated(g.pathGates[p])
 	}
-	b.subqueryGates = nil
-	b.pathGates = nil
 }
 
 // UsedType is a nominal type referenced directly by a statement (such as in
@@ -201,49 +199,50 @@ func (n *Nested) nest(prepare func() ([]*BoundSubquery, []*Path, []UsedType, []U
 // it to the subqueries of the statement. The query reads the columns of sc
 // and of the levels that enclose it by their names, after the columns of
 // its own FROM.
-func (b binder) subquery(q *syntax.Query, sc *scope) (*BoundSubquery, error) {
+func (b queryBinder) subquery(q *syntax.Query, sc *scope) (*BoundSubquery, error) {
 	return b.subqueryWithInTarget(q, sc, types.Type{})
 }
 
 // subqueryWithInTarget binds the query q of X IN (<query>) as subquery
 // does, where target is the static type of X when X was compiled before
 // the query, and the zero Type otherwise.
-func (b binder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
+func (b queryBinder) subqueryWithInTarget(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
 	sq, err := b.bindSubquery(q, sc, target)
 	if err != nil {
 		return nil, err
 	}
-	b.runs(sq)
+	b.s.pass.runs(sq, b.s.ec)
 	return sq, nil
 }
 
-// runs records that the place that the binder checks runs the subquery sq:
-// the place is a gate of sq, and the subquery that holds the place is
-// Volatile when sq is.
-func (b binder) runs(sq *BoundSubquery) {
-	if b.subqueryGates == nil {
-		b.subqueryGates = map[*BoundSubquery][]gate{}
+// runs records that the place that ec represents runs the subquery sq: the
+// place is a gate of sq, and the subquery that holds the place is Volatile
+// when sq is.
+func (g *passGates) runs(sq *BoundSubquery, ec exprCtx) {
+	if g.subqueryGates == nil {
+		g.subqueryGates = map[*BoundSubquery][]gate{}
 	}
-	b.subqueryGates[sq] = append(b.subqueryGates[sq], b.gate())
-	if sq.Meta.Volatile && b.in != nil {
-		b.in.Meta.Volatile = true
+	g.subqueryGates[sq] = append(g.subqueryGates[sq], gateOf(ec))
+	if sq.Meta.Volatile && ec.in != nil {
+		ec.in.Meta.Volatile = true
 	}
 }
 
 // bindSubquery binds the query q in the scope sc as a subquery of the
 // statement that no place runs yet, as subqueryWithInTarget does.
-func (b binder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
-	if err := b.rule.subquery(q.At); err != nil {
+func (b queryBinder) bindSubquery(q *syntax.Query, sc *scope, target types.Type) (*BoundSubquery, error) {
+	if err := b.s.ec.rule.subquery(q.At); err != nil {
 		return nil, err
 	}
 	sq := &BoundSubquery{}
-	b.subqueries = append(b.subqueries, sq)
-	b.in = sq
+	b.s.out.subqueries = append(b.s.out.subqueries, sq)
+	subB := b
+	subB.s.ec.in = sq
 	inner := newScope(sc)
 	if target.NonNull().Complete() {
-		b.inTarget = inTarget{at: inner.level, t: target}
+		subB.s.ec.inTarget = inTarget{at: inner.level, t: target}
 	}
-	bound, err := b.bindQuery(q, inner)
+	bound, err := subB.bindQuery(q, inner)
 	if err != nil {
 		return nil, err
 	}
@@ -290,20 +289,21 @@ func keep[R any](q *BoundSubquery, slot SubquerySlot[R], env *Env, build func(ho
 // with TYPE_MISMATCH: its rows are not values of one type.
 func oneColumn(q *BoundSubquery, what dberr.Msg, at int) (Column, error) {
 	if n := len(q.Query.Columns); n != 1 {
-		return Column{}, mismatch(at, dberr.Sprintf("%s has one column, and this subquery has %d", what, n))
+		return Column{}, typerule.Mismatch(at, dberr.Sprintf("%s has one column, and this subquery has %d", what, n))
 	}
 	return q.Query.Columns[0], nil
 }
 
-// compileExists checks EXISTS (subquery) in the scope sc. EXISTS is TRUE
+// compileExistsTerm checks EXISTS (subquery) in the scope sc and returns the
+// expression together with its pure semi-join candidate maker. EXISTS is TRUE
 // when the subquery has a row, and FALSE otherwise: it is never NULL. The
-// subquery stops at its first row, and can have any number of columns. It
-// has ExistsForm, and a semi-join reads its rows when the check of WHERE
-// makes one (semijoin.go).
-func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
+// subquery stops at its first row, and can have any number of columns. It has
+// ExistsForm, and a semi-join reads its rows when the check of WHERE makes
+// one (semijoin.go).
+func (b queryBinder) compileExistsTerm(e *syntax.Exists, sc *scope) (*Expr, semiMaker, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var x *Expr
 	x = q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
@@ -324,8 +324,9 @@ func (b binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 		return types.BoolValue(found), nil
 	})
 	x.form = ExistsForm{}
-	b.recordSemiMaker(x, func() opt.Val[SemiJoin] { return b.semiExists(q, sc) })
-	return x, nil
+	cross := b.s.ec.cross
+	makeSemi := func() (semiDraft, bool) { return planSemiExists(cross, q, sc) }
+	return x, makeSemi, nil
 }
 
 // columnsStruct constructs Struct(<col> <T>, ...) from a multi-column query's
@@ -348,12 +349,12 @@ func columnsStruct(cols []Column, colIDs []dberr.Ident, what dberr.Msg, at int) 
 }
 
 // compileScalarQuery checks a subquery that gives one value, in the scope sc.
-// A 1-column query of type T returns orNone(T) (NULL on 0 rows; the value on
+// A 1-column query of type T returns typerule.OrNone(T) (NULL on 0 rows; the value on
 // 1 row). A 2+-column query returns Nullable(Struct(...))
 // (NULL on 0 rows; a Struct of all columns on 1 row, charged against
 // computed_value and statement_memory). A second row fails with
 // VALUE_OUT_OF_RANGE.
-func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error) {
+func (b queryBinder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err
@@ -362,7 +363,7 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 	one := len(cols) == 1
 	var typ types.Type
 	if one {
-		typ = orNone(cols[0].Type)
+		typ = typerule.OrNone(cols[0].Type)
 	} else {
 		st, err := columnsStruct(cols, q.Query.colIDs, dberr.Sprintf("a scalar subquery"), e.At)
 		if err != nil {
@@ -388,7 +389,7 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 					return true, nil
 				}
 				v = types.StructValue(slices.Clone(r))
-				if err := checkComputed(account.ValueMemorySize(v), dberr.Sprintf("a scalar subquery"), e.Query.At); err != nil {
+				if err := opkernel.CheckComputed(account.ValueMemorySize(v), dberr.Sprintf("a scalar subquery"), e.Query.At); err != nil {
 					return false, err
 				}
 				return true, nil
@@ -403,28 +404,27 @@ func (b binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error)
 	return x, nil
 }
 
-// compileInQuery checks X [NOT] IN (subquery) in the scope sc. The
-// subquery has one column, whose values compare with X as the operands of
-// =, and IN follows the rule of IN with a list of those values: TRUE when X
-// = a value is TRUE, else UNKNOWN when X = a value is UNKNOWN, and FALSE
-// otherwise, also when the subquery has no row. NOT IN is its negation. X is
-// checked first unless it is a literal, which takes the type of the column.
-// The expression evaluates X, and then runs the subquery.
+// compileInQueryTerm checks X [NOT] IN (subquery) in the scope sc and returns
+// the expression together with its pure semi-join candidate maker (nil for
+// NOT IN). The subquery has one column, whose values compare with X as the
+// operands of =, and IN follows the rule of IN with a list of those values:
+// TRUE when X = a value is TRUE, else UNKNOWN when X = a value is UNKNOWN,
+// and FALSE otherwise, also when the subquery has no row. NOT IN is its
+// negation. X is checked first unless it is a literal, which takes the type
+// of the column. The expression evaluates X, and then runs the subquery.
 //
 // A fixed subquery gives the set of its values, which the statement keeps,
 // and IN looks X up in it. Another subquery runs at each evaluation, and
 // stops at the first value that X equals. A semi-join of IN that the
 // statement probes lazily runs its Probe instead (semijoin.go).
-func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
-	name := dberr.Sprintf("the operator IN")
-	if e.Not {
-		name = dberr.Sprintf("the operator NOT IN")
-	}
+func (b queryBinder) compileInQueryTerm(e *syntax.In, sc *scope) (*Expr, semiMaker, error) {
+	name := inOpName(e.Not)
+	eb := exprBinder(b)
 	var x *Expr
 	var err error
-	if rank(e.X) == ownType {
-		if x, err = b.compile(e.X, sc); err != nil {
-			return nil, err
+	if typerule.RankOf(e.X) == typerule.OwnType {
+		if x, err = eb.compile(e.X, sc); err != nil {
+			return nil, nil, err
 		}
 	}
 	var inTarget types.Type
@@ -433,22 +433,22 @@ func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	}
 	q, err := b.subqueryWithInTarget(e.Query, sc, inTarget)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	col, err := oneColumn(q, dberr.Sprintf("the subquery of %s", name), e.Query.At)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if x == nil {
-		if x, err = b.compileAs(e.X, sc, expect{t: col.Type, compare: true}); err != nil {
-			return nil, err
+		if x, err = eb.compileAs(e.X, sc, typerule.Expect{T: col.Type, Compare: true}); err != nil {
+			return nil, nil, err
 		}
 	}
-	if !alike(x.typ, col.Type) {
-		return nil, mismatch(e.Query.At, dberr.Sprintf("%s compares values of the types %s and %s", name, dberr.IdentOf(x.typ), dberr.IdentOf(col.Type)))
+	if !typerule.Alike(x.typ, col.Type) {
+		return nil, nil, typerule.Mismatch(e.Query.At, dberr.Sprintf("%s compares values of the types %s and %s", name, dberr.IdentOf(x.typ), dberr.IdentOf(col.Type)))
 	}
 	var in *Expr
-	in = q.expr(scalar(types.Bool, holdsNull(x.typ) || holdsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
+	in = q.expr(typerule.Scalar(types.Bool, typerule.HoldsNull(x.typ) || typerule.HoldsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
 		if lazy, err := in.lazySemi(env); err != nil || lazy {
 			if err != nil {
 				return types.Value{}, err
@@ -465,15 +465,17 @@ func (b binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 			return types.Value{}, err
 		}
 		if e.Not {
-			t = not(t)
+			t = opkernel.Not(t)
 		}
-		return truthValue(t), nil
+		return opkernel.TruthValue(t), nil
 	}, x)
+	var makeSemi semiMaker
 	if !e.Not {
 		in.form = InQueryForm{X: x, Query: q}
-		b.recordSemiMaker(in, func() opt.Val[SemiJoin] { return b.semiIn([]*Expr{x}, q, sc) })
+		cross := b.s.ec.cross
+		makeSemi = func() (semiDraft, bool) { return planSemiIn(cross, []*Expr{x}, q, sc) }
 	}
-	return in, nil
+	return in, makeSemi, nil
 }
 
 // in returns a IN the values of the rows of the subquery q, which runs for
@@ -567,7 +569,7 @@ func (x *Expr) ValuesWithNull(env *Env) ([]types.Value, bool, error) {
 // their values, as the rows of DISTINCT do: the run of the subquery holds
 // them until it ends, and a Fixed subquery, whose Array the statement
 // keeps, holds them until the statement ends.
-func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error) {
+func (b queryBinder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err
@@ -576,7 +578,7 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 	elem := cols[0].Type
 	if len(cols) == 1 {
 		if err := types.CheckElement(elem); err != nil {
-			return nil, mismatch(e.Query.At, dberr.Sprintf("ARRAY(<query>) of one column is an Array of the values of the column, and an Array has no element of the type %s", dberr.IdentOf(elem)))
+			return nil, typerule.Mismatch(e.Query.At, dberr.Sprintf("ARRAY(<query>) of one column is an Array of the values of the column, and an Array has no element of the type %s", dberr.IdentOf(elem)))
 		}
 	} else {
 		if elem, err = columnsStruct(cols, q.Query.colIDs, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
@@ -606,7 +608,7 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 					v = types.StructValue(r)
 				}
 				size += account.ValueMemorySize(v)
-				if err := checkComputed(size, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
+				if err := opkernel.CheckComputed(size, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
 					return false, err
 				}
 				elems = append(elems, v)
@@ -616,7 +618,7 @@ func (b binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, error
 				return types.Value{}, err
 			}
 			v := types.ArrayValue(elems)
-			return v, checkComputed(account.ValueMemorySize(v), dberr.Sprintf("ARRAY(<query>)"), e.At)
+			return v, opkernel.CheckComputed(account.ValueMemorySize(v), dberr.Sprintf("ARRAY(<query>)"), e.At)
 		})
 	})
 	x.form = SubqueryForm{Query: q}

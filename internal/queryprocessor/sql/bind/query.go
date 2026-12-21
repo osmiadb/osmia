@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -57,6 +58,8 @@ type selectPart struct {
 	// aliases holds the items of the SELECT with AS, by the name that AS
 	// gives. The first item of a name has it.
 	aliases map[string]*Expr
+	// deferred holds bare '?' SELECT items pending UNION or parameter resolution.
+	deferred []deferredParam
 }
 
 // orderByResult makes ORDER BY of the query of sel read the rows of its
@@ -72,11 +75,11 @@ func (sel *selectPart) orderByResult() {
 }
 
 // bindSelect binds the statement SELECT.
-func (b binder) bindSelect(q *syntax.Query) (Statement, error) {
+func (b queryBinder) bindSelect(q *syntax.Query) (Statement, error) {
 	if q.CrossTenant {
 		return b.bindCrossTenant(q)
 	}
-	if b.paginated {
+	if b.s.cfg.paginated {
 		return b.bindPaginatedSelect(q)
 	}
 	bound, err := b.bindQueryAt(q, newScope(nil), true)
@@ -94,26 +97,26 @@ func (b binder) bindSelect(q *syntax.Query) (Statement, error) {
 // and systemView check. EXCLUDING FENCED fails with INVALID_REQUEST for a
 // query that reads a view, which takes no EXCLUDING FENCED, as systemView
 // checks. Each correlated subquery of the query obeys checkCorrelated.
-func (b binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
-	tenanted := b.scope.TenantType.IsSome()
+func (b queryBinder) bindCrossTenant(q *syntax.Query) (Statement, error) {
+	tenanted := b.s.cfg.scope.TenantType.IsSome()
 	switch {
-	case !b.query:
+	case !b.s.cfg.query:
 		return nil, dberr.New(reasons.InvalidRequest, "a transaction cannot run a CROSS TENANT query; send it with Query")
 	case tenanted:
 		return nil, dberr.New(reasons.InvalidRequest, "a request with a tenant cannot send a CROSS TENANT query, which reads every tenant; send it without a tenant")
-	case b.paginated:
+	case b.s.cfg.paginated:
 		return nil, dberr.New(reasons.InvalidRequest, "a CROSS TENANT query cannot be paginated; send it with page_size 0")
 	}
-	b.cross, b.excludingFenced = true, q.ExcludingFenced
+	b.s.ec.cross, b.s.ec.excludingFenced = true, q.ExcludingFenced
 	bound, err := b.bindQueryAt(q, newScope(nil), true)
 	if err != nil {
 		return nil, err
 	}
-	b.prune()
-	if b.crossTargets == 0 {
+	b.s.pass.prune(b.s.out)
+	if b.s.out.crossTargets == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "a CROSS TENANT query reads no TENANT KEY table, Stream, DLQ, or view of the tenants; send a query that reads no tenant without CROSS TENANT")
 	}
-	for _, sq := range b.subqueries {
+	for _, sq := range b.s.out.subqueries {
 		if err := checkCorrelated(sq); err != nil {
 			return nil, err
 		}
@@ -312,7 +315,7 @@ type SwitchBranch struct {
 // a label is a literal of the statement. The parameter takes the type
 // STRING. With DEFAULT, the parameter controls an item of the omission mask,
 // so a request can omit it unless the statement also requires it elsewhere.
-func (b binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
+func (b queryBinder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 	if len(sw.Branches) > MaxSwitchBranches {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY SWITCH has %d WHEN branches, more than the limit of %d", len(sw.Branches), MaxSwitchBranches))
 	}
@@ -345,33 +348,33 @@ func (b binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 		out.Labels[i] = label
 		out.Branches[i].Label = label
 	}
-	bindParam := func(b binder) (err error) {
-		p, err := b.compileParam(sw.Param, expect{t: types.Of(types.String)})
+	bindParam := func(eb exprBinder) (err error) {
+		p, err := eb.compileParam(sw.Param, typerule.Expect{T: types.Of(types.String)})
 		if err == nil {
 			out.Param = p.AsEval()
-			b.params[sw.Param.Index].sortSwitch = true
+			eb.s.out.params[sw.Param.Index].sortSwitch = true
 		}
 		return err
 	}
 	if sw.Default == nil {
-		return out, bindParam(b)
+		return out, bindParam(exprBinder(b))
 	}
 	d := branchOf(sw.Default.Text.Raw(), len(sw.Branches))
 	if d < 0 {
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT label at offset %d of ORDER BY SWITCH is the label of no WHEN branch; name one of its labels", sw.Default.At))
 	}
 	out.Default = d
-	item, err := b.inOptional(sw.At, bindParam)
+	item, err := exprBinder(b).inOptional(sw.At, bindParam)
 	if err == nil {
 		out.Item = opt.Some(item)
 	}
 	return out, err
 }
 
-// switchOrders binds the order of each branch of ORDER BY SWITCH sw into
-// out, which switchParam gave, for the top-level query whose ORDER BY reads
-// sel. complete, when it is not nil, completes the order of each branch.
-func (b binder) switchOrders(out *OrderSwitch, sw *syntax.OrderSwitch, sel selectPart, complete func([]SortKey) []SortKey) error {
+// switchOrders binds the order of each branch of ORDER BY SWITCH sw into out,
+// which switchParam gave, for the top-level query whose ORDER BY reads sel.
+// complete, when it is not nil, completes the order of each branch.
+func (b queryBinder) switchOrders(out *OrderSwitch, sw *syntax.OrderSwitch, sel selectPart, complete func([]SortKey) []SortKey) error {
 	for i, w := range sw.Branches {
 		order, err := b.orderBy(w.OrderBy, sel)
 		if err != nil {
@@ -395,7 +398,7 @@ func topOnlySwitch() error {
 // binds it, and auto-completes the missing columns of the unique key of its
 // target at the end of ORDER BY using the direction of the last explicit ORDER
 // BY item.
-func (b binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
+func (b queryBinder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	if len(q.OrderBy) == 0 && q.OrderSwitch == nil {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires ORDER BY")
 	}
@@ -417,7 +420,7 @@ func (b binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 			return nil, err
 		}
 	}
-	if err := b.resolveOwnDeferred(sc.level, out); err != nil {
+	if err := b.resolveOwnDeferred(sel.deferred, out); err != nil {
 		return nil, err
 	}
 	if len(out.From) != 1 {
@@ -538,7 +541,7 @@ func CheckPageShape(q *syntax.Query) error {
 	}
 	switch first := sel.From.First.(type) {
 	case *syntax.TableFunc:
-		fn, ok := functions.Lookup(lowerASCII(first.Name.Name))
+		fn, ok := functions.Lookup(typerule.LowerASCII(first.Name.Name))
 		if !ok || fn.Kind() != functions.KindTable {
 			return nil
 		}
@@ -568,13 +571,13 @@ func CheckPageShape(q *syntax.Query) error {
 // first SELECT part, UNION, LIMIT, and ORDER BY. A bare parameter that is an
 // item of a single SELECT part takes its type after LIMIT, which can give
 // it, and before ORDER BY, which reads the item.
-func (b binder) bindQuery(q *syntax.Query, sc *scope) (*Query, error) {
+func (b queryBinder) bindQuery(q *syntax.Query, sc *scope) (*Query, error) {
 	return b.bindQueryAt(q, sc, false)
 }
 
 // bindQueryAt binds the query q as bindQuery does. top is true for the
 // top-level query of a SELECT, which alone can have ORDER BY SWITCH.
-func (b binder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, error) {
+func (b queryBinder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, error) {
 	if q.OrderSwitch != nil && !top {
 		return nil, topOnlySwitch()
 	}
@@ -602,7 +605,7 @@ func (b binder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, error
 			return nil, err
 		}
 	}
-	if err := b.resolveOwnDeferred(sc.level, out); err != nil {
+	if err := b.resolveOwnDeferred(sel.deferred, out); err != nil {
 		return nil, err
 	}
 	if q.OrderSwitch != nil {
@@ -614,21 +617,21 @@ func (b binder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, error
 	return out, nil
 }
 
-// bindSelectPart binds one SELECT part of a query: SELECT [DISTINCT]
-// <items> [FROM <item> [<join> ...]] [WHERE <condition>] [GROUP BY ...]
-// [HAVING ...]. sc is the scope of the query level, with no relation.
+// bindSelectPart binds one SELECT part of a query: SELECT [DISTINCT] <items>
+// [FROM <item> [<join> ...]] [WHERE <condition>] [GROUP BY ...] [HAVING ...].
+// sc is the scope of the query level, with no relation.
 //
 // The clauses bind in this order, each in the step of its area: FROM, WHERE,
-// GROUP BY and HAVING, the items, and DISTINCT. A step that changes the
-// names that the clauses after it read returns their scope.
-func (b binder) bindSelectPart(s *syntax.Select, sc *scope) (selectPart, error) {
+// GROUP BY and HAVING, the items, and DISTINCT. A step that changes the names
+// that the clauses after it read returns their scope.
+func (b queryBinder) bindSelectPart(s *syntax.Select, sc *scope) (selectPart, error) {
 	out := &Query{}
 	var err error
 	if out.From, err = b.bindFrom(s.From, sc); err != nil {
 		return selectPart{}, err
 	}
 	if s.Where != nil {
-		if out.Where, err = b.where(s.Where, sc); err != nil {
+		if out.Where, err = exprBinder(b).where(s.Where, sc); err != nil {
 			return selectPart{}, err
 		}
 	}
@@ -636,10 +639,12 @@ func (b binder) bindSelectPart(s *syntax.Select, sc *scope) (selectPart, error) 
 		return selectPart{}, err
 	}
 	sel := selectPart{query: out, sc: sc}
-	if out.Columns, out.colIDs, out.Items, sel.aliases, err = b.selectItems(s.Items, sc); err != nil {
+	res, err := b.selectItems(s.Items, sc)
+	if err != nil {
 		return selectPart{}, err
 	}
-	if err := b.bindDistinct(s, &sel); err != nil {
+	out.Columns, out.colIDs, out.Items, sel.aliases, sel.deferred = res.cols, res.colIDs, res.items, res.aliases, res.deferred
+	if err := bindDistinct(s, &sel); err != nil {
 		return selectPart{}, err
 	}
 	return sel, nil

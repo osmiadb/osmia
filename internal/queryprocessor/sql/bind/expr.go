@@ -1,10 +1,13 @@
 package bind
 
 import (
+	"fmt"
+
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -22,20 +25,6 @@ import (
 // parameter is the type that its value gives, from types.TypeOf, and can
 // have parts without a type: where the expression takes the place of a
 // column, it takes the type of the column.
-
-// isNull reports whether t is the type of NULL written alone.
-func isNull(t types.Type) bool { return t.Kind() == 0 }
-
-// scalar returns the type of the kind k, which has no argument, as Nullable
-// when nullable is true.
-func scalar(k types.Kind, nullable bool) types.Type {
-	t := types.Of(k)
-	if nullable {
-		// A type of a kind without arguments can be Nullable.
-		t, _ = types.NullableOf(t)
-	}
-	return t
-}
 
 // Expr is an expression after bind. It holds no value of a parameter: Eval
 // takes them in its Env.
@@ -285,8 +274,8 @@ func newExpr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
 
 // compile checks the expression e in the scope sc, where its place expects
 // no type, and returns it.
-func (b binder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
-	return b.compileAs(e, sc, expect{})
+func (b exprBinder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
+	return b.compileAs(e, sc, typerule.Expect{})
 }
 
 // compileAs checks the expression e in the scope sc, where its place
@@ -294,7 +283,7 @@ func (b binder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
 // expects. Each form of expression has its check in the file of its area.
 // In a scope of a grouped query, an expression that is a key of GROUP BY
 // reads the key from the row of a group.
-func (b binder) compileAs(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
+func (b exprBinder) compileAs(e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
 	if x := sc.group.key(e); x != nil {
 		return x, nil
 	}
@@ -302,12 +291,16 @@ func (b binder) compileAs(e syntax.Expr, sc *scope, want expect) (*Expr, error) 
 }
 
 // compileForm checks the expression e by its form.
-func (b binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
+func (b exprBinder) compileForm(e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
 	switch e := e.(type) {
 	case *syntax.Literal:
-		return b.rowLiteral(literal(e, false, want))
+		return b.rowLiteral(literalExpr(typerule.ParseLiteral(e, false, want)))
 	case *syntax.TypedLiteral:
-		return b.rowLiteral(textLiteral(e.At, e.Text.Raw(), typedLiterals[e.Type], want))
+		kind, ok := typerule.TypedLiteralKind(e.Type)
+		if !ok {
+			return nil, fmt.Errorf("bind: the typed literal at the offset %d has the kind %d, which bind does not know", e.At, e.Type)
+		}
+		return b.rowLiteral(literalExpr(typerule.ParseTextLiteral(e.At, e.Text.Raw(), kind, want)))
 	case *syntax.ArrayLit:
 		return b.compileArray(e, sc, want)
 	case *syntax.StructLit:
@@ -315,10 +308,10 @@ func (b binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error
 	case *syntax.MapLit:
 		return b.compileMap(e, sc, want)
 	case *syntax.Unary:
-		if l, ok := negativeNumber(e); ok {
+		if l, ok := typerule.NegativeNumber(e); ok {
 			// The literal is read with its sign, so that the smallest INT64
 			// can be written.
-			return b.rowLiteral(literal(l, true, want))
+			return b.rowLiteral(literalExpr(typerule.ParseLiteral(l, true, want)))
 		}
 		if e.Op == syntax.OpNot {
 			return b.compileNot(e, sc)
@@ -338,12 +331,12 @@ func (b binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error
 		}
 		return b.compileLogic(e, sc)
 	case *syntax.Fold:
-		if len(e.Steps) > 0 && (e.Steps[0].Op == syntax.OpJSON || e.Steps[0].Op == syntax.OpJSONText) && rank(e.First) == paramOnly {
+		if len(e.Steps) > 0 && (e.Steps[0].Op == syntax.OpJSON || e.Steps[0].Op == syntax.OpJSONText) && typerule.RankOf(e.First) == typerule.ParamOnly {
 			return b.compileJSONParamPostfix(e, sc)
 		}
 		return b.compileFold(e, sc)
 	case *syntax.Call:
-		return b.compileCall(e, sc, want)
+		return callBinder(b).compileCall(e, sc, want)
 	case *syntax.IsNull:
 		return b.compileIsNull(e, sc)
 	case *syntax.Between:
@@ -359,25 +352,14 @@ func (b binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error
 	case *syntax.Optional:
 		return b.compileOptional(e, sc)
 	case *syntax.Exists:
-		return b.compileExists(e, sc)
+		x, _, err := queryBinder(b).compileExistsTerm(e, sc)
+		return x, err
 	case *syntax.Subquery:
-		return b.compileScalarQuery(e, sc)
+		return queryBinder(b).compileScalarQuery(e, sc)
 	case *syntax.ArrayQuery:
-		return b.compileArrayQuery(e, sc)
+		return queryBinder(b).compileArrayQuery(e, sc)
 	}
 	return nil, notBuilt(dberr.Sprintf("this server does not run this expression"))
-}
-
-// constant returns the expression whose value is v. v is the value of a
-// literal, which the text of the statement gives, or the value that an
-// INSERT fills in a column that it does not name: NULL, or a value of a kind
-// without arguments.
-func constant(v types.Value) *Expr {
-	var t types.Type
-	if !v.IsNull() {
-		t = types.Of(v.Kind())
-	}
-	return constantOf(v, t)
 }
 
 // column returns the expression that reads the column name of the type t at
@@ -429,15 +411,15 @@ func outerColumn(level, slot int, name string, nameID dberr.Ident, t types.Type)
 
 // compileNot checks NOT. Its operand is a BOOL, and NOT of UNKNOWN is
 // UNKNOWN.
-func (b binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
-	x, err := b.compileAs(e.X, sc, expect{t: types.Of(types.Bool)})
+func (b exprBinder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
+	x, err := b.compileAs(e.X, sc, typerule.Expect{T: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
 	}
-	if !isNull(x.typ) && x.typ.Kind() != types.Bool {
-		return nil, mismatch(e.At, dberr.Sprintf("the operator NOT takes %s, and its operand has the type %s", dberr.IdentOf(types.Of(types.Bool)), dberr.IdentOf(x.typ)))
+	if !typerule.IsNull(x.typ) && x.typ.Kind() != types.Bool {
+		return nil, typerule.Mismatch(e.At, dberr.Sprintf("the operator NOT takes %s, and its operand has the type %s", dberr.IdentOf(types.Of(types.Bool)), dberr.IdentOf(x.typ)))
 	}
-	res := newExpr(scalar(types.Bool, x.typ.Nullable() || isNull(x.typ)), func(row []types.Value, env *Env) (types.Value, error) {
+	res := newExpr(typerule.Scalar(types.Bool, x.typ.Nullable() || typerule.IsNull(x.typ)), func(row []types.Value, env *Env) (types.Value, error) {
 		v, err := x.eval(row, env)
 		if err != nil || v.IsNull() {
 			return v, err
@@ -448,44 +430,13 @@ func (b binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
 	return res, nil
 }
 
-// binaryNameMsg returns the name in SQL of each comparison binary operator
-// that this server runs.
-func binaryNameMsg(op syntax.BinaryOp) (dberr.Msg, bool) {
-	switch op {
-	case syntax.OpAdd:
-		return dberr.Sprintf("+"), true
-	case syntax.OpSub:
-		return dberr.Sprintf("-"), true
-	case syntax.OpEq:
-		return dberr.Sprintf("="), true
-	case syntax.OpNe:
-		return dberr.Sprintf("!="), true
-	case syntax.OpLt:
-		return dberr.Sprintf("<"), true
-	case syntax.OpLe:
-		return dberr.Sprintf("<="), true
-	case syntax.OpGt:
-		return dberr.Sprintf(">"), true
-	case syntax.OpGe:
-		return dberr.Sprintf(">="), true
-	case syntax.OpDistinct:
-		return dberr.Sprintf("IS DISTINCT FROM"), true
-	case syntax.OpNotDistinct:
-		return dberr.Sprintf("IS NOT DISTINCT FROM"), true
-	case syntax.OpMul, syntax.OpDiv, syntax.OpMod, syntax.OpJSON, syntax.OpJSONText,
-		syntax.OpIndex, syntax.OpField, syntax.OpProject:
-		return dberr.Msg{}, false
-	}
-	return dberr.Msg{}, false
-}
-
 // notBuiltBinary is the message of UNIMPLEMENTED for a binary operator that
 // this server does not run.
 const notBuiltBinary = "this server runs only the binary operators +, -, =, !=, <, <=, >, >=, IS DISTINCT FROM, and IS NOT DISTINCT FROM"
 
 // compileBinary checks the comparison e.
-func (b binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
-	name, ok := binaryNameMsg(e.Op)
+func (b exprBinder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
+	name, ok := typerule.BinaryNameMsg(e.Op)
 	test := comparisons[e.Op]
 	if !ok || test == nil {
 		return nil, notBuilt(dberr.Sprintf(notBuiltBinary))
@@ -498,7 +449,7 @@ func (b binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 		return nil, err
 	}
 	distinct := e.Op == syntax.OpDistinct || e.Op == syntax.OpNotDistinct
-	x := newExpr(scalar(types.Bool, !distinct && (holdsNull(l.typ) || holdsNull(rt.typ))), func(row []types.Value, env *Env) (types.Value, error) {
+	x := newExpr(typerule.Scalar(types.Bool, !distinct && (typerule.HoldsNull(l.typ) || typerule.HoldsNull(rt.typ))), func(row []types.Value, env *Env) (types.Value, error) {
 		a, err := l.eval(row, env)
 		if err != nil {
 			return types.Value{}, err
@@ -510,7 +461,7 @@ func (b binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 		if err := env.Step(a.Len() + b.Len()); err != nil {
 			return types.Value{}, err
 		}
-		return truthValue(test(a, b)), nil
+		return opkernel.TruthValue(test(a, b)), nil
 	}, l, rt)
 	x.form = CompareForm{Op: e.Op, Left: l, Right: rt}
 	return x, nil
@@ -519,8 +470,8 @@ func (b binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 // operands checks the operands l and r of a comparison in the scope sc. The
 // operand of the lower rank is checked first, and the other expects its
 // type, unless both are literals that take their types from their place.
-func (b binder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) {
-	if rank(r) < rank(l) {
+func (b exprBinder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) {
+	if typerule.RankOf(r) < typerule.RankOf(l) {
 		y, x, err := b.ordered(r, l, sc)
 		return x, y, err
 	}
@@ -529,113 +480,47 @@ func (b binder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) {
 
 // ordered checks first, and then second, which expects the type of first
 // unless first takes its type from its place.
-func (b binder) ordered(first, second syntax.Expr, sc *scope) (*Expr, *Expr, error) {
+func (b exprBinder) ordered(first, second syntax.Expr, sc *scope) (*Expr, *Expr, error) {
 	x, err := b.compile(first, sc)
 	if err != nil {
 		return nil, nil, err
 	}
-	var want expect
-	if rank(first) < takesAll || rank(second) == paramOnly {
-		want = expect{t: x.typ, compare: true}
+	var want typerule.Expect
+	if typerule.RankOf(first) < typerule.TakesAll || typerule.RankOf(second) == typerule.ParamOnly {
+		want = typerule.Expect{T: x.typ, Compare: true}
 	}
 	y, err := b.compileAs(second, sc, want)
 	return x, y, err
 }
 
 // comparisons holds the result of each comparison of the values a and b in
-// the three-valued logic. = and != compare values of every type: NULL
-// inside an Array, a Struct, or a Map counts as types.Eq says. The order
-// comparisons take values of the types with an order, and give UNKNOWN for
-// NULL. IS [NOT] DISTINCT FROM is never UNKNOWN: NULL is the same as NULL,
-// also inside the values.
+// the three-valued logic. = and != compare values of every type: NULL inside
+// an Array, a Struct, or a Map counts as types.Eq says. The order comparisons
+// take values of the types with an order, and give UNKNOWN for NULL. IS [NOT]
+// DISTINCT FROM is never UNKNOWN: NULL is the same as NULL, also inside the
+// values.
 var comparisons = map[syntax.BinaryOp]func(a, b types.Value) types.Truth{
 	syntax.OpEq:          types.Eq,
-	syntax.OpNe:          func(a, b types.Value) types.Truth { return not(types.Eq(a, b)) },
-	syntax.OpLt:          order(func(c int) bool { return c < 0 }),
-	syntax.OpLe:          order(func(c int) bool { return c <= 0 }),
-	syntax.OpGt:          order(func(c int) bool { return c > 0 }),
-	syntax.OpGe:          order(func(c int) bool { return c >= 0 }),
-	syntax.OpDistinct:    func(a, b types.Value) types.Truth { return truth(!types.Equal(a, b)) },
-	syntax.OpNotDistinct: func(a, b types.Value) types.Truth { return truth(types.Equal(a, b)) },
-}
-
-// order returns the comparison that takes the result of types.Compare to
-// test, and gives UNKNOWN for NULL.
-func order(test func(c int) bool) func(a, b types.Value) types.Truth {
-	return func(a, b types.Value) types.Truth {
-		if a.IsNull() || b.IsNull() {
-			return types.Unknown
-		}
-		return truth(test(types.Compare(a, b)))
-	}
-}
-
-// truth returns TRUE for true, and FALSE for false.
-func truth(b bool) types.Truth {
-	if b {
-		return types.True
-	}
-	return types.False
-}
-
-// not returns NOT t in the three-valued logic.
-func not(t types.Truth) types.Truth {
-	switch t {
-	case types.True:
-		return types.False
-	case types.False:
-		return types.True
-	case types.Unknown:
-	}
-	return types.Unknown
-}
-
-// truthValue returns t as a value of BOOL: NULL for UNKNOWN.
-func truthValue(t types.Truth) types.Value {
-	if t == types.Unknown {
-		return types.Null()
-	}
-	return types.BoolValue(t == types.True)
-}
-
-// holdsNull reports whether a value of the type t can be NULL, or hold NULL
-// in an element, a field, or a value of a Map. NULL alone, and a part
-// without a type, can.
-func holdsNull(t types.Type) bool {
-	if t.Nullable() {
-		return true
-	}
-	switch t.Kind() {
-	case 0:
-		return true
-	case types.Array:
-		return holdsNull(t.Elem())
-	case types.Map:
-		return holdsNull(t.Value())
-	case types.Struct:
-		for _, f := range t.Fields() {
-			if holdsNull(f.Type) {
-				return true
-			}
-		}
-	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
-		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
-		types.Interval, types.JSON, types.Nominal:
-	}
-	return false
+	syntax.OpNe:          func(a, b types.Value) types.Truth { return opkernel.Not(types.Eq(a, b)) },
+	syntax.OpLt:          opkernel.Order(func(c int) bool { return c < 0 }),
+	syntax.OpLe:          opkernel.Order(func(c int) bool { return c <= 0 }),
+	syntax.OpGt:          opkernel.Order(func(c int) bool { return c > 0 }),
+	syntax.OpGe:          opkernel.Order(func(c int) bool { return c >= 0 }),
+	syntax.OpDistinct:    func(a, b types.Value) types.Truth { return opkernel.Truth(!types.Equal(a, b)) },
+	syntax.OpNotDistinct: func(a, b types.Value) types.Truth { return opkernel.Truth(types.Equal(a, b)) },
 }
 
 // comparable checks that the comparison e, whose operator has the name
-// name, can compare values of the types a and b, as alike says, or NULL
-// alone. It fails with TYPE_MISMATCH for types that are not alike, and for
-// a type without an order and an operator other than =, !=, and IS [NOT]
+// name, can compare values of the types a and b, as typerule.Alike says, or
+// NULL alone. It fails with TYPE_MISMATCH for types that are not alike, and
+// for a type without an order and an operator other than =, !=, and IS [NOT]
 // DISTINCT FROM.
 func comparable(e *syntax.Binary, name dberr.Msg, a, b types.Type) error {
 	switch {
-	case isNull(a) || isNull(b):
+	case typerule.IsNull(a) || typerule.IsNull(b):
 		return nil
-	case !alike(a, b):
-		return mismatch(e.At, dberr.Sprintf("the operator %s has the operands of the types %s and %s", name, dberr.IdentOf(a), dberr.IdentOf(b)))
+	case !typerule.Alike(a, b):
+		return typerule.Mismatch(e.At, dberr.Sprintf("the operator %s has the operands of the types %s and %s", name, dberr.IdentOf(a), dberr.IdentOf(b)))
 	case a.Kind().Ordered():
 		return nil
 	}
@@ -646,54 +531,16 @@ func comparable(e *syntax.Binary, name dberr.Msg, a, b types.Type) error {
 		syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex, syntax.OpField, syntax.OpProject:
 	}
 	if k, ok := a.Kind().SQLType(); ok {
-		return mismatch(e.At, dberr.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, dberr.IdentOf(k)))
+		return typerule.Mismatch(e.At, dberr.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, dberr.IdentOf(k)))
 	}
-	return mismatch(e.At, dberr.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, dberr.IdentOf(a)))
-}
-
-// alike reports whether a comparison takes values of the types a and b:
-// types of one kind, whose parts are alike. Two Structs have the same names
-// of their fields in the same order. Nullable and the arguments of DECIMAL
-// and TIMESTAMP do not count, at any level: a value does not depend on them.
-// A part without a type, of a parameter, is alike any type, and a field of
-// a Struct of a parameter has no name, so it takes the name of the other
-// field.
-func alike(a, b types.Type) bool {
-	switch {
-	case a.Kind() == 0 || b.Kind() == 0:
-		return true
-	case a.Kind() != b.Kind():
-		return false
-	}
-	switch a.Kind() {
-	case types.Nominal:
-		return a.NonNull().Equal(b.NonNull())
-	case types.Array:
-		return alike(a.Elem(), b.Elem())
-	case types.Map:
-		return alike(a.Key(), b.Key()) && alike(a.Value(), b.Value())
-	case types.Struct:
-		af, bf := a.Fields(), b.Fields()
-		if len(af) != len(bf) {
-			return false
-		}
-		for i := range af {
-			if af[i].Name != "" && bf[i].Name != "" && af[i].Name != bf[i].Name || !alike(af[i].Type, bf[i].Type) {
-				return false
-			}
-		}
-	case types.Bool, types.Int64, types.Uint64, types.Decimal, types.Float64,
-		types.String, types.Bytes, types.UUID, types.Timestamp, types.Date,
-		types.Interval, types.JSON:
-	}
-	return true
+	return typerule.Mismatch(e.At, dberr.Sprintf("the operator %s takes values of a type with an order, and its operands have the type %s", name, dberr.IdentOf(a)))
 }
 
 // compileIsNull checks X IS [NOT] NULL. It takes a value of any type, and
 // looks only at the value as a whole: a Struct whose fields are NULL is not
-// NULL. Its result is never NULL. IS NULL has IsNullForm, and IS NOT NULL
-// has NegatedForm with NegatedIsNull.
-func (b binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
+// NULL. Its result is never NULL. IS NULL has IsNullForm, and IS NOT NULL has
+// NegatedForm with NegatedIsNull.
+func (b exprBinder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 	x, err := b.compile(e.X, sc)
 	if err != nil {
 		return nil, err
@@ -714,17 +561,23 @@ func (b binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 }
 
 // compileLogic checks AND and OR. Each operand is a BOOL. The operands are
-// evaluated from left to right, and an operand that decides the result
-// stops the evaluation: FALSE for AND, and TRUE for OR. NULL is UNKNOWN, in
-// the three-valued logic of SQL.
+// evaluated from left to right, and an operand that decides the result stops
+// the evaluation: FALSE for AND, and TRUE for OR. NULL is UNKNOWN, in the
+// three-valued logic of SQL.
 //
 // An operand that is itself a chain of the same operator gives its terms to
 // the chain in its place, so that a AND (b AND c) has the terms a, b, and c,
 // as a AND b AND c has. The two give the same value and evaluate their terms
 // in the same order, and the planner narrows a scan by the terms of the
-// outermost chain of AND: parentheses do not change the range that a
-// statement reads.
-func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
+// outermost chain of AND: parentheses do not change the range that a statement
+// reads.
+func (b exprBinder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
+	return compileLogicWith(e, func(t syntax.Expr) (*Expr, error) {
+		return b.compileAs(t, sc, typerule.Expect{T: types.Of(types.Bool)})
+	})
+}
+
+func compileLogicWith(e *syntax.Chain, compileTerm func(syntax.Expr) (*Expr, error)) (*Expr, error) {
 	stop, name := e.Op == syntax.OpOr, dberr.Sprintf("AND")
 	if stop {
 		name = dberr.Sprintf("OR")
@@ -732,14 +585,14 @@ func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 	terms := make([]*Expr, 0, len(e.Terms))
 	nullable := false
 	for i, t := range e.Terms {
-		x, err := b.compileAs(t, sc, expect{t: types.Of(types.Bool)})
+		x, err := compileTerm(t)
 		if err != nil {
 			return nil, err
 		}
-		if !isNull(x.typ) && x.typ.Kind() != types.Bool {
-			return nil, mismatch(t.Pos(), dberr.Sprintf("the operator %s takes BOOL, and its operand %d has the type %s", name, i+1, dberr.IdentOf(x.typ)))
+		if !typerule.IsNull(x.typ) && x.typ.Kind() != types.Bool {
+			return nil, typerule.Mismatch(t.Pos(), dberr.Sprintf("the operator %s takes BOOL, and its operand %d has the type %s", name, i+1, dberr.IdentOf(x.typ)))
 		}
-		nullable = nullable || x.typ.Nullable() || isNull(x.typ)
+		nullable = nullable || x.typ.Nullable() || typerule.IsNull(x.typ)
 		terms = append(terms, MatchExprForm(x.Form(), ExprFormCases[[]*Expr]{
 			And: func(f AndForm) []*Expr {
 				if !stop {
@@ -771,7 +624,7 @@ func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 			Param:        func(ParamLeaf) []*Expr { return []*Expr{x} },
 		})...)
 	}
-	x := newExpr(scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
+	x := newExpr(typerule.Scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
 		unknown := false
 		for _, x := range terms {
 			v, err := x.eval(row, env)
@@ -799,44 +652,89 @@ func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 	return x, nil
 }
 
+// bindWhereTerm compiles one top-level AND term of WHERE, recording semi-join
+// candidate closures only for top-level EXISTS and subquery IN terms.
+func (b exprBinder) bindWhereTerm(e syntax.Expr, sc *scope, semis *semiScope) (*Expr, error) {
+	if x := sc.group.key(e); x != nil {
+		return x, nil
+	}
+	switch e := e.(type) {
+	case *syntax.Chain:
+		if e.Op == syntax.OpAnd {
+			return compileLogicWith(e, func(t syntax.Expr) (*Expr, error) {
+				return b.bindWhereTerm(t, sc, semis)
+			})
+		}
+	case *syntax.Exists:
+		x, makeSemi, err := queryBinder(b).compileExistsTerm(e, sc)
+		if err != nil {
+			return nil, err
+		}
+		semis.record(x, makeSemi)
+		return x, nil
+	case *syntax.In:
+		if e.Query != nil {
+			var x *Expr
+			var makeSemi semiMaker
+			var err error
+			if left, ok := e.X.(*syntax.Tuple); ok {
+				if err := checkTupleSize(left); err != nil {
+					return nil, err
+				}
+				x, makeSemi, err = b.compileTupleInQueryTerm(e, left, inOpName(e.Not), sc)
+			} else {
+				x, makeSemi, err = queryBinder(b).compileInQueryTerm(e, sc)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if makeSemi != nil {
+				semis.record(x, makeSemi)
+			}
+			return x, nil
+		}
+	}
+	return b.compileForm(e, sc, typerule.Expect{T: types.Of(types.Bool)})
+}
+
 // condition checks the expression e of the clause clause, WHERE or ON, in
 // the scope sc. Its type is BOOL.
-func (b binder) condition(e syntax.Expr, sc *scope, clause dberr.ConstMsg) (*Expr, error) {
-	x, err := b.compileAs(e, sc, expect{t: types.Of(types.Bool)})
+func (b exprBinder) condition(e syntax.Expr, sc *scope, clause dberr.ConstMsg) (*Expr, error) {
+	x, err := b.compileAs(e, sc, typerule.Expect{T: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
 	}
-	if !isNull(x.typ) && x.typ.Kind() != types.Bool {
-		return nil, mismatch(e.Pos(), dberr.Sprintf("%s takes a condition of the type BOOL, and the expression has the type %s", dberr.Const(clause), dberr.IdentOf(x.typ)))
+	if !typerule.IsNull(x.typ) && x.typ.Kind() != types.Bool {
+		return nil, typerule.Mismatch(e.Pos(), dberr.Sprintf("%s takes a condition of the type BOOL, and the expression has the type %s", dberr.Const(clause), dberr.IdentOf(x.typ)))
 	}
 	return x, nil
 }
 
 // where checks the condition e of the WHERE of a scan of the tables of the
-// scope sc, as condition does, and makes the semi-joins of its terms.
-func (b binder) where(e syntax.Expr, sc *scope) (*Expr, error) {
-	x, err := b.condition(e, sc, "WHERE")
-	if err == nil {
-		b.semiTerms(x)
+// scope sc, as condition does, and makes the semi-joins of its terms using a
+// local semiScope so semi-join candidate closures never outlive this call.
+func (b exprBinder) where(e syntax.Expr, sc *scope) (*Expr, error) {
+	semis := newSemiScope()
+	x, err := b.bindWhereTerm(e, sc, semis)
+	if err != nil {
+		return nil, err
 	}
-	return x, err
+	if !typerule.IsNull(x.typ) && x.typ.Kind() != types.Bool {
+		return nil, typerule.Mismatch(e.Pos(), dberr.Sprintf("WHERE takes a condition of the type BOOL, and the expression has the type %s", dberr.IdentOf(x.typ)))
+	}
+	queryBinder(b).semiTerms(x, semis)
+	return x, nil
 }
 
 // assigned checks the expression e, whose value a statement writes to the
 // column col of a table. sc is the scope of the expression.
-func (b binder) assigned(e syntax.Expr, col catalog.Column, sc *scope) (*Expr, error) {
-	x, err := b.compileAs(e, sc, expect{t: col.Type})
+func (b exprBinder) assigned(e syntax.Expr, col catalog.Column, sc *scope) (*Expr, error) {
+	x, err := b.compileAs(e, sc, typerule.Expect{T: col.Type})
 	if err != nil {
 		return nil, err
 	}
 	if !col.Type.Accepts(x.typ) {
-		return nil, mismatch(e.Pos(), dberr.Sprintf("the expression has the type %s, and the column %s has the type %s", dberr.IdentOf(x.typ), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
+		return nil, typerule.Mismatch(e.Pos(), dberr.Sprintf("the expression has the type %s, and the column %s has the type %s", dberr.IdentOf(x.typ), dberr.IdentOf(col), dberr.IdentOf(col.Type)))
 	}
 	return x, nil
-}
-
-// mismatch returns the TYPE_MISMATCH error at the offset at of the
-// statement.
-func mismatch(at int, msg dberr.Msg) error {
-	return dberr.NewMsg(reasons.TypeMismatch, msg, dberr.FieldInt(reasons.MetadataSqlOffset, int64(at)))
 }

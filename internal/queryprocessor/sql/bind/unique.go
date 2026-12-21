@@ -14,7 +14,7 @@ import (
 // of t, each at most once, of a type that a primary key takes, and a name:
 // the name of CONSTRAINT, or the name that t gives. The table has at most
 // maxEntrySets indexes and unique constraints.
-func (b binder) uniqueConstraints(t *catalog.Table, s *syntax.CreateTable, full string) error {
+func uniqueConstraints(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	for _, c := range s.Constraints {
 		if c.Kind != syntax.ConstraintUnique {
 			continue

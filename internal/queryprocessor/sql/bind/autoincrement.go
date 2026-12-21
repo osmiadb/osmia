@@ -16,7 +16,7 @@ import (
 // value of the column. It is not the tenant column: an INSERT fills the
 // tenant column with the tenant ID of the transaction, and the counter of a
 // table with a tenant column is a counter of each tenant.
-func (b binder) autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, full string) error {
+func autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	for i, c := range s.Columns {
 		if !c.AutoIncrement {
 			continue
@@ -103,11 +103,11 @@ func (*SetAutoIncrement) bound() {}
 // expression has its type, as a value that an INSERT writes to the column
 // does: a literal and a bare parameter take the type of the column, also a
 // nominal type, and an expression of another type fails with TYPE_MISMATCH.
-func (b binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, error) {
+func (b dmlBinder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}
-	t, err := b.useTable(s.Table)
+	t, err := stmtBinder(b).useTable(s.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +119,7 @@ func (b binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, err
 	if !col.AutoIncrement {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is not an AUTO_INCREMENT column, so it has no counter that SET AUTO_INCREMENT raises", dberr.IdentOf(col), qualifiedIdent(t.Name)))
 	}
-	value, err := b.assigned(s.Value, col, &scope{})
+	value, err := exprBinder(b).assigned(s.Value, col, &scope{})
 	if err != nil {
 		return nil, err
 	}

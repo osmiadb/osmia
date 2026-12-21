@@ -14,22 +14,22 @@ import (
 
 // bindParts binds sql in the catalog c with the request req as Bind does,
 // and returns the binder after the statement, and the result.
-func bindParts(t *testing.T, sql string, c catalog.Reader, req Request) (binder, Bound, error) {
+func bindParts(t *testing.T, sql string, c catalog.Reader, req Request) (stmtBinder, Bound, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	b := newBinder(configOf(p, Catalog{Uses: c, Reads: c}, req), p.Params)
+	b := newBinder(configOf(Catalog{Uses: c, Reads: c}, req), p.ParamNames, p.Params)
 	st, err := b.statement(p.Statement)
 	if err != nil {
 		return b, Bound{}, err
 	}
-	params, err := b.paramTable()
+	params, err := b.s.out.paramTable()
 	if err != nil {
 		return b, Bound{}, err
 	}
-	optionals, err := b.optionalItems(params)
+	optionals, err := b.s.out.optionalItems(params)
 	if err != nil {
 		return b, Bound{}, err
 	}
@@ -39,18 +39,18 @@ func bindParts(t *testing.T, sql string, c catalog.Reader, req Request) (binder,
 // checkOnce fails t unless the binder b met each occurrence of a parameter
 // of the statement once, and the subqueries of the statement are distinct
 // and have the Index of their places.
-func checkOnce(t *testing.T, sql string, b binder) {
+func checkOnce(t *testing.T, sql string, b stmtBinder) {
 	t.Helper()
 	var all []int
-	for _, occ := range b.occurrences {
+	for _, occ := range b.s.out.occurrences {
 		all = append(all, occ...)
 	}
 	slices.Sort(all)
 	if len(slices.Compact(slices.Clone(all))) != len(all) {
-		t.Errorf("%s: the occurrences of the parameters %v hold an occurrence twice", sql, b.occurrences)
+		t.Errorf("%s: the occurrences of the parameters %v hold an occurrence twice", sql, b.s.out.occurrences)
 	}
-	for i, q := range b.subqueries {
-		if q.Meta.Index != i || slices.Index(b.subqueries, q) != i {
+	for i, q := range b.s.out.subqueries {
+		if q.Meta.Index != i || slices.Index(b.s.out.subqueries, q) != i {
 			t.Errorf("%s: the subquery at %d has the Index %d", sql, i, q.Meta.Index)
 		}
 	}
@@ -141,8 +141,8 @@ func TestAQueryOfWithCountsItsTargetsAcrossTenantsOnce(t *testing.T) {
 			t.Errorf("bind %q: %v, want the reason %v", c.sql, err, c.want)
 			continue
 		}
-		if err == nil && b.crossTargets != c.targets {
-			t.Errorf("%s reads %d targets across tenants, want %d", c.sql, b.crossTargets, c.targets)
+		if err == nil && b.s.out.crossTargets != c.targets {
+			t.Errorf("%s reads %d targets across tenants, want %d", c.sql, b.s.out.crossTargets, c.targets)
 		}
 	}
 }
@@ -195,7 +195,7 @@ func TestAQueryOfWithThatNoItemNamesReadsNothingOutsideItself(t *testing.T) {
 // FROM names the query.
 func TestAQueryOfWithIsVolatileOnlyWhereAnItemNamesIt(t *testing.T) {
 	existsForTest(t)
-	registerForTest(t, function{name: "test_volatile", volatile: true, compile: func(binder, *syntax.Call, *scope) (*Expr, error) {
+	registerForTest(t, function{name: "test_volatile", volatile: true, compile: func(exprBinder, *syntax.Call, *scope) (*Expr, error) {
 		return constantOf(types.Int64Value(1), types.Of(types.Int64)), nil
 	}})
 	c := twoTables(t)

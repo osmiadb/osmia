@@ -26,7 +26,7 @@ func (*Explain) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))
 // job of ALTER TABLE. A statement that Query does not send binds as in a
 // request that may write, as it binds alone, even when the EXPLAIN is sent
 // with Query or in a read-only transaction.
-func (b binder) bindExplain(e *syntax.Explain) (Statement, error) {
+func (b stmtBinder) bindExplain(e *syntax.Explain) (Statement, error) {
 	kind := e.Statement.Kind()
 	if kind == statements.Explain {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no EXPLAIN")
@@ -38,7 +38,7 @@ func (b binder) bindExplain(e *syntax.Explain) (Statement, error) {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no START JOB ALTER TABLE: the job of a DDL statement reads no rows that EXPLAIN shows")
 	}
 	if !kind.Class().Sends(statements.RpcQuery) {
-		b.query, b.readOnly = false, false
+		b.s.cfg.query, b.s.cfg.readOnly = false, false
 	}
 	s, err := b.statement(e.Statement)
 	if err != nil {
@@ -52,25 +52,25 @@ func (b binder) bindExplain(e *syntax.Explain) (Statement, error) {
 // bind. This server runs no job, so a statement that binds fails with
 // UNIMPLEMENTED, and so does START JOB CROSS TENANT, which reads the tables
 // across the tenants as no statement of this server does. An UPDATE or a
-// DELETE of a job takes no ORDER BY, LIMIT, or RETURNING: the job applies
-// the statement to each row once, a chunk at a time, so it has no order of
-// all the rows to cut, and no result to return.
-func (b binder) bindStartJob(s *syntax.StartJob) (Statement, error) {
+// DELETE of a job takes no ORDER BY, LIMIT, or RETURNING: the job applies the
+// statement to each row once, a chunk at a time, so it has no order of all
+// the rows to cut, and no result to return.
+func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if err := jobRows(s.Statement); err != nil {
 		return nil, err
 	}
 	if s.CrossTenant {
 		return nil, notBuilt(dberr.Sprintf("this server does not build START JOB CROSS TENANT"))
 	}
-	b.job = true
+	b.s.ec.job = true
 	if _, err := b.statement(s.Statement); err != nil {
 		return nil, err
 	}
-	params, err := b.paramTable()
+	params, err := b.s.out.paramTable()
 	if err != nil {
 		return nil, err
 	}
-	if _, err := b.optionalItems(params); err != nil {
+	if _, err := b.s.out.optionalItems(params); err != nil {
 		return nil, err
 	}
 	return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB %s", dberr.IdentOf(s.Statement.Kind())))

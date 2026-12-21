@@ -5,6 +5,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -45,9 +47,11 @@ import (
 // a constant, or a parameter: Pull and Probe evaluate them on different
 // rows, or not at all. A CROSS TENANT query has no semi-join.
 //
-// The binder checks a term of WHERE before it knows that the term is in
-// the top-level AND, so IN and EXISTS record their semi-join constructor in
-// bindAccumulator.semiMakers, and b.semiTerms runs it for the top-level terms.
+// The binder checks a term of WHERE before it knows that the term is in the
+// top-level AND, so bindWhereTerm passes a local semiScope that collects pure
+// semiMaker closures returned by compileExistsTerm, compileInQueryTerm, and
+// compileTupleInQueryTerm; semiTerms materializes them immediately before
+// where returns. Non-top-level expression sites never receive semiScope.
 
 // SemiJoinRef identifies a SemiJoin for QueryRunner and sql/exec without
 // exposing *Expr or *Query.
@@ -115,16 +119,111 @@ func (s SemiJoin) Ref() SemiJoinRef {
 	}
 }
 
-func (b binder) nextSemiID() SemiJoinID {
-	b.nextSemi++
-	return b.nextSemi
+// semiScope collects pure semi-join candidate closures for the top-level AND
+// terms of a single WHERE clause.
+type semiScope struct {
+	makers map[*Expr]semiMaker
 }
 
-func (b binder) recordSemiMaker(x *Expr, makeSemi func() opt.Val[SemiJoin]) {
-	if b.semiMakers == nil {
-		b.semiMakers = map[*Expr]func() opt.Val[SemiJoin]{}
+// semiMaker computes a candidate semiDraft purely from immutable bound inputs
+// without mutating any statement state or capturing a binder.
+type semiMaker func() (semiDraft, bool)
+
+type semiDraft interface {
+	semiDraft()
+	accept(v semiDraftVisitor)
+}
+
+//exhaustruct:enforce
+type inSemiDraft struct {
+	outer []*Expr
+	pull  *BoundSubquery
+	probe *Query
+}
+
+//exhaustruct:enforce
+type existsSemiDraft struct {
+	outer      []*Expr
+	probe      *BoundSubquery
+	pull       *Query
+	probeWhere *Expr
+}
+
+func (inSemiDraft) semiDraft()     {}
+func (existsSemiDraft) semiDraft() {}
+
+func (d inSemiDraft) accept(v semiDraftVisitor)     { v.in(d) }
+func (d existsSemiDraft) accept(v semiDraftVisitor) { v.exists(d) }
+
+type semiDraftVisitor interface {
+	in(inSemiDraft)
+	exists(existsSemiDraft)
+}
+
+type semiMaterializer struct {
+	out  *stmtOutput
+	pass *passGates
+	sj   SemiJoin
+}
+
+func (m *semiMaterializer) in(d inSemiDraft) {
+	m.sj = SemiJoin{
+		ID:       m.out.nextSemiID(),
+		Outer:    d.outer,
+		Pull:     d.pull,
+		Probe:    m.pass.addSubquery(m.out, d.pull, d.probe, Deps{Outer: true}),
+		keyFrame: true,
 	}
-	b.semiMakers[x] = makeSemi
+}
+
+func (m *semiMaterializer) exists(d existsSemiDraft) {
+	d.probe.Query.Where = d.probeWhere
+	s := SemiJoin{
+		ID:    m.out.nextSemiID(),
+		Outer: d.outer,
+		Pull:  m.pass.addSubquery(m.out, d.probe, d.pull, Deps{}),
+		Probe: d.probe,
+	}
+	in := s.Pull.expr(typerule.Scalar(types.Bool, true), func(row []types.Value, env *Env) (types.Value, error) {
+		key, null, err := s.key(row, env)
+		if err != nil || null {
+			return types.BoolValue(false), err
+		}
+		found, err := s.pulled(key, env)
+		return types.BoolValue(found), err
+	}, d.outer...)
+	s.In = in
+	if len(d.outer) > 1 {
+		in.form = TupleInQueryForm{Left: d.outer, Query: s.Pull, Semi: opt.Some(s)}
+	} else {
+		in.form = InQueryForm{X: d.outer[0], Query: s.Pull, Semi: opt.Some(s)}
+	}
+	m.sj = s
+}
+
+func newSemiScope() *semiScope { return &semiScope{} }
+
+func (ss *semiScope) record(x *Expr, makeSemi semiMaker) {
+	if ss.makers == nil {
+		ss.makers = map[*Expr]semiMaker{}
+	}
+	ss.makers[x] = makeSemi
+}
+
+func (ss *semiScope) take(x *Expr) (semiMaker, bool) {
+	if ss.makers == nil {
+		return nil, false
+	}
+	fn, ok := ss.makers[x]
+	if ok {
+		delete(ss.makers, x)
+	}
+	return fn, ok
+}
+
+func (o *stmtOutput) nextSemiID() SemiJoinID {
+	o.nextSemi++
+	return o.nextSemi
 }
 
 // SemiMode is the way that the scan of the level of a semi-join reads its
@@ -267,8 +366,8 @@ func andOf(terms []*Expr) *Expr {
 	case 1:
 		return terms[0]
 	}
-	nullable := slices.ContainsFunc(terms, func(x *Expr) bool { return isNullable(x.typ) })
-	x := newExpr(scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
+	nullable := slices.ContainsFunc(terms, func(x *Expr) bool { return typerule.IsNullable(x.typ) })
+	x := newExpr(typerule.Scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
 		unknown := false
 		for _, x := range terms {
 			v, err := x.eval(row, env)
@@ -294,7 +393,7 @@ func andOf(terms []*Expr) *Expr {
 
 // equalOf returns the condition l = r, of CompareForm.
 func equalOf(l, r *Expr) *Expr {
-	x := newExpr(scalar(types.Bool, holdsNull(l.typ) || holdsNull(r.typ)), func(row []types.Value, env *Env) (types.Value, error) {
+	x := newExpr(typerule.Scalar(types.Bool, typerule.HoldsNull(l.typ) || typerule.HoldsNull(r.typ)), func(row []types.Value, env *Env) (types.Value, error) {
 		a, err := l.eval(row, env)
 		if err != nil {
 			return types.Value{}, err
@@ -306,7 +405,7 @@ func equalOf(l, r *Expr) *Expr {
 		if err := env.Step(a.Len() + b.Len()); err != nil {
 			return types.Value{}, err
 		}
-		return truthValue(types.Eq(a, b)), nil
+		return opkernel.TruthValue(types.Eq(a, b)), nil
 	}, l, r)
 	x.form = CompareForm{Op: syntax.OpEq, Left: l, Right: r}
 	return x
@@ -319,39 +418,38 @@ func equalOf(l, r *Expr) *Expr {
 // another condition.
 func residual(x *Expr) *Expr { return newExpr(x.typ, x.eval, x) }
 
-// addSubquery adds a subquery of the query query to the subqueries of the
-// statement, at the places of q, which reads what deps says outside
-// itself.
-func (b binder) addSubquery(q *BoundSubquery, query *Query, deps Deps) *BoundSubquery {
-	sq := &BoundSubquery{Meta: SubqueryMeta{Index: len(b.subqueries), Deps: deps}, Query: query}
-	b.subqueries = append(b.subqueries, sq)
-	if gs := b.subqueryGates[q]; len(gs) > 0 {
-		if b.subqueryGates == nil {
-			b.subqueryGates = map[*BoundSubquery][]gate{}
+// addSubquery adds a subquery of the query query to the subqueries of out,
+// at the places of q, which reads what deps says outside itself.
+func (g *passGates) addSubquery(out *stmtOutput, q *BoundSubquery, query *Query, deps Deps) *BoundSubquery {
+	sq := &BoundSubquery{Meta: SubqueryMeta{Index: len(out.subqueries), Deps: deps}, Query: query}
+	out.subqueries = append(out.subqueries, sq)
+	if gs := g.subqueryGates[q]; len(gs) > 0 {
+		if g.subqueryGates == nil {
+			g.subqueryGates = map[*BoundSubquery][]gate{}
 		}
-		b.subqueryGates[sq] = slices.Clone(gs)
+		g.subqueryGates[sq] = slices.Clone(gs)
 	}
 	return sq
 }
 
-// semiIn returns the semi-join of the positive IN of the expressions xs and
-// the subquery q, or None when it is none.
-func (b binder) semiIn(xs []*Expr, q *BoundSubquery, sc *scope) opt.Val[SemiJoin] {
-	if b.cross || !q.Fixed() || !scanned(xs, sc) {
-		return opt.None[SemiJoin]()
+// planSemiIn returns the pure semiDraft of the positive IN of the expressions
+// xs and the subquery q, or false when it is none.
+func planSemiIn(cross bool, xs []*Expr, q *BoundSubquery, sc *scope) (semiDraft, bool) {
+	if cross || !q.Fixed() || !scanned(xs, sc) {
+		return nil, false
 	}
 	// Pull evaluates the conditions of the query on every inner row, and
 	// Probe on the inner rows of the probed keys alone, so each is one
 	// whose evaluation cannot fail.
 	t, ok := semiInner(q.Query)
 	if !ok || slices.ContainsFunc(andTerms(q.Query.Where), func(x *Expr) bool { return !safeTerm(x) }) {
-		return opt.None[SemiJoin]()
+		return nil, false
 	}
 	cols := make([]int, len(q.Query.Items))
 	var terms []*Expr
 	for j, y := range q.Query.Items {
 		if cols[j], ok = innerColumn(y); !ok {
-			return opt.None[SemiJoin]()
+			return nil, false
 		}
 		terms = append(terms, equalOf(y, outerColumn(1, j, "", dberr.Ident{}, xs[j].typ)))
 	}
@@ -359,28 +457,22 @@ func (b binder) semiIn(xs []*Expr, q *BoundSubquery, sc *scope) opt.Val[SemiJoin
 		terms = append(terms, residual(x))
 	}
 	if !semiCovered(t, cols) {
-		return opt.None[SemiJoin]()
+		return nil, false
 	}
 	probe := *q.Query
 	probe.Where = andOf(terms)
-	return opt.Some(SemiJoin{
-		ID:       b.nextSemiID(),
-		Outer:    xs,
-		Pull:     q,
-		Probe:    b.addSubquery(q, &probe, Deps{Outer: true}),
-		keyFrame: true,
-	})
+	return inSemiDraft{outer: xs, pull: q, probe: &probe}, true
 }
 
-// semiExists returns the semi-join of EXISTS with the subquery q in the
-// scope sc, or None when it is none.
-func (b binder) semiExists(q *BoundSubquery, sc *scope) opt.Val[SemiJoin] {
-	if b.cross || q.Fixed() || q.Meta.Volatile || q.Meta.Opaque {
-		return opt.None[SemiJoin]()
+// planSemiExists constructs the pure semiDraft for EXISTS over q in sc without
+// mutating q.Query, or false when it cannot become a semi-join.
+func planSemiExists(cross bool, q *BoundSubquery, sc *scope) (semiDraft, bool) {
+	if cross || q.Fixed() || q.Meta.Volatile || q.Meta.Opaque {
+		return nil, false
 	}
 	t, ok := semiInner(q.Query)
 	if !ok {
-		return opt.None[SemiJoin]()
+		return nil, false
 	}
 	var outer, inner, rest, probe []*Expr
 	var cols []int
@@ -433,7 +525,7 @@ func (b binder) semiExists(q *BoundSubquery, sc *scope) opt.Val[SemiJoin] {
 			continue
 		}
 		if !safeTerm(x) {
-			return opt.None[SemiJoin]()
+			return nil, false
 		}
 		rest = append(rest, x)
 	}
@@ -441,7 +533,7 @@ func (b binder) semiExists(q *BoundSubquery, sc *scope) opt.Val[SemiJoin] {
 	// the items on the rows that it finds, so each item is one whose
 	// evaluation cannot fail.
 	if len(outer) == 0 || !scanned(outer, sc) || !semiCovered(t, cols) || slices.ContainsFunc(q.Query.Items, func(x *Expr) bool { return !safeOperand(x) }) {
-		return opt.None[SemiJoin]()
+		return nil, false
 	}
 	pull := *q.Query
 	pull.Where, pull.Items, pull.Order, pull.Distinct, pull.OrderByResult = andOf(rest), inner, nil, false, false
@@ -454,23 +546,7 @@ func (b binder) semiExists(q *BoundSubquery, sc *scope) opt.Val[SemiJoin] {
 	for _, x := range rest {
 		probe = append(probe, residual(x))
 	}
-	q.Query.Where = andOf(probe)
-	s := SemiJoin{ID: b.nextSemiID(), Outer: outer, Pull: b.addSubquery(q, &pull, Deps{}), Probe: q}
-	in := s.Pull.expr(scalar(types.Bool, true), func(row []types.Value, env *Env) (types.Value, error) {
-		key, null, err := s.key(row, env)
-		if err != nil || null {
-			return types.BoolValue(false), err
-		}
-		found, err := s.pulled(key, env)
-		return types.BoolValue(found), err
-	}, outer...)
-	s.In = in
-	if len(outer) > 1 {
-		in.form = TupleInQueryForm{Left: outer, Query: s.Pull, Semi: opt.Some(s)}
-	} else {
-		in.form = InQueryForm{X: outer[0], Query: s.Pull, Semi: opt.Some(s)}
-	}
-	return opt.Some(s)
+	return existsSemiDraft{outer: outer, probe: q, pull: &pull, probeWhere: andOf(probe)}, true
 }
 
 // scanned reports whether the expressions xs of the level of the scope sc
@@ -575,18 +651,24 @@ func (x *Expr) lazySemi(env *Env) (bool, error) {
 }
 
 // semiTerms makes the semi-join of each term of the top-level AND of the
-// condition where of WHERE that can be one.
-func (b binder) semiTerms(where *Expr) {
+// condition where of WHERE that can be one, using candidates recorded in
+// semis.
+func (b queryBinder) semiTerms(where *Expr, semis *semiScope) {
+	if len(semis.makers) == 0 {
+		return
+	}
 	for _, x := range andTerms(where) {
-		makeSemi, ok := b.semiMakers[x]
+		makeSemi, ok := semis.take(x)
 		if !ok || x.Semi().IsSome() {
 			continue
 		}
-		delete(b.semiMakers, x)
-		sj, ok := makeSemi().Get()
+		draft, ok := makeSemi()
 		if !ok {
 			continue
 		}
+		m := &semiMaterializer{out: b.s.out, pass: b.s.pass}
+		draft.accept(m)
+		sj := m.sj
 		x.form = MatchExprForm(x.Form(), ExprFormCases[ExprForm]{
 			Exists: func(f ExistsForm) ExprForm {
 				f.Semi = opt.Some(sj)

@@ -2,14 +2,13 @@ package bind
 
 import (
 	"fmt"
-	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -28,10 +27,6 @@ import (
 // Each function returns NULL when an argument is NULL, before it checks the
 // values of the other arguments. So substring(NULL, 0) is NULL, and not an
 // error.
-
-// asciiSpace holds the characters that trim removes without its second
-// argument.
-const asciiSpace = " \t\n\v\f\r"
 
 // stringCall returns the expression of the call c whose value f computes from
 // the values of its arguments, none of which is NULL, in a time that grows
@@ -59,34 +54,13 @@ func caseMapping(to func(rune) rune) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		what, pos := dberr.Sprintf("the function %s", dberr.IdentOf(c.fn)), c.at
 		return stringCall(c, func(vs argValues) (types.Value, error) {
-			s, err := mapCase(vs[0].AsString(), to, what, pos)
+			s, err := opkernel.MapCase(vs[0].AsString(), to, what, pos)
 			if err != nil {
 				return types.Value{}, err
 			}
 			return types.StringValue(s), nil
 		})
 	}
-}
-
-// caseGrowth returns a bound of the bytes of the case mapping of a string of
-// n bytes in UTF-8. The mapping of a character of k bytes has at most
-// k + k/2 bytes: a character of two bytes can map to one of three.
-func caseGrowth(n int) int { return n + n/2 }
-
-// mapCase maps each character of s with to. The result can be longer than
-// s, so mapCase checks its size before it builds it, as the value that what
-// at the offset pos computes.
-func mapCase(s string, to func(rune) rune, what dberr.Msg, pos int) (string, error) {
-	if account.BytesMemorySize(caseGrowth(len(s))) > computedMax {
-		n := 0
-		for _, r := range s {
-			n += utf8.RuneLen(to(r))
-		}
-		if err := checkComputed(account.BytesMemorySize(n), what, pos); err != nil {
-			return "", err
-		}
-	}
-	return strings.Map(to, s), nil
 }
 
 // CharLength is the kernel of char_length(s): the number of the
@@ -124,34 +98,13 @@ func (scalars) Trim(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		chars := len(c.args) == 2
 		return stringCall(c, func(vs argValues) (types.Value, error) {
-			cut := asciiSpace
+			cut := opkernel.ASCIISpace
 			if chars {
 				cut = vs[1].AsString()
 			}
-			return types.StringValue(trimmed(vs[0].AsString(), cut)), nil
+			return types.StringValue(opkernel.Trimmed(vs[0].AsString(), cut)), nil
 		})
 	}
-}
-
-// shortCut is the most bytes of a cutset that trimmed searches for each
-// character. A longer cutset becomes a set, so that the time of trim grows
-// with the sum of the lengths of s and of the cutset, and not with their
-// product.
-const shortCut = 64
-
-// trimmed returns s without the characters of cut at its start and its end.
-func trimmed(s, cut string) string {
-	if len(cut) <= shortCut {
-		return strings.Trim(s, cut)
-	}
-	set := make(map[rune]struct{})
-	for _, r := range cut {
-		set[r] = struct{}{}
-	}
-	return strings.TrimFunc(s, func(r rune) bool {
-		_, ok := set[r]
-		return ok
-	})
 }
 
 // Substring is the kernel of substring(s, start [, len]). start counts the
@@ -171,29 +124,7 @@ func (scalars) Substring(functions.Signature) scalarKernel {
 					return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the function substring at the offset %d takes a length of 0 or more", pos))
 				}
 			}
-			return types.StringValue(substringOf(s, start, length)), nil
+			return types.StringValue(opkernel.SubstringOf(s, start, length)), nil
 		})
 	}
-}
-
-// substringOf returns the characters of s from the character start, counted
-// from 1, and at most length of them, or all of them when length is -1.
-func substringOf(s string, start, length int64) string {
-	i := 0
-	for n := int64(1); n < start; n++ {
-		if i >= len(s) {
-			return ""
-		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		i += size
-	}
-	if length < 0 {
-		return s[i:]
-	}
-	j := i
-	for n := int64(0); n < length && j < len(s); n++ {
-		_, size := utf8.DecodeRuneInString(s[j:])
-		j += size
-	}
-	return s[i:j]
 }

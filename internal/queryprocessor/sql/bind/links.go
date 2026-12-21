@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -32,7 +33,7 @@ func sameName(a, b *syntax.ObjectName) bool {
 }
 
 // links binds the table-level LINK declarations of CREATE TABLE s into t.
-func (b binder) links(t *catalog.Table, s *syntax.CreateTable, full string) error {
+func (b ddlBinder) links(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	counts := map[uint64]int{}
 	for _, ld := range s.Links {
 		if err := b.addTableLink(tableDef{t}, ld, s, full, counts, nil); err != nil {
@@ -45,7 +46,7 @@ func (b binder) links(t *catalog.Table, s *syntax.CreateTable, full string) erro
 // linkIndexes checks that each ENFORCED link of CREATE TABLE s has the
 // indexes that it needs, after the step of the indexes: the order of LINK and
 // INDEX in the statement does not matter.
-func (binder) linkIndexes(t *catalog.Table, _ *syntax.CreateTable, full string) error {
+func linkIndexes(t *catalog.Table, _ *syntax.CreateTable, full string) error {
 	for _, l := range t.Links {
 		if err := checkLinkIndexes(t, l, full); err != nil {
 			return err
@@ -117,7 +118,7 @@ func linkScopeAllowed(child schemaDef, target *catalog.Table, enforced bool) boo
 // without a Nullable column, and per-table and incoming link limits. ALTER
 // TABLE also checks the indexes of an ENFORCED link, which CREATE TABLE checks
 // after its INDEX elements.
-func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTable, full string, counts map[uint64]int, a *alteration) error {
+func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTable, full string, counts map[uint64]int, a *alteration) error {
 	t, isTable := d.table()
 	cs := d.columns()
 	name := ld.Name.Name
@@ -149,7 +150,7 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 		targetFull = full
 	} else {
 		var err error
-		targetDef, targetSchema, err = table(ld.Target, b.catalog.Reads)
+		targetDef, targetSchema, err = table(ld.Target, b.s.cfg.catalog.Reads)
 		if err != nil {
 			return err
 		}
@@ -203,7 +204,7 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; make at least one constituent column Nullable", linkID, fullID))
 		}
 		if a != nil {
-			closes, err := b.reaches(targetDef.ID, d.objectID())
+			closes, err := alterBinder(b).reaches(targetDef.ID, d.objectID())
 			if err != nil {
 				return err
 			}
@@ -238,7 +239,7 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 	if self {
 		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: newLinkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	} else if a != nil {
-		peer, err := b.peer(a, targetDef.ID, targetFull)
+		peer, err := alterBinder(b).peer(a, targetDef.ID, targetFull)
 		if err != nil {
 			return err
 		}
@@ -311,7 +312,7 @@ func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax
 		srcType := t.Columns[srcPos].Type.NonNull()
 		keyType := targetDef.Columns[keyPos].Type.NonNull()
 		if !srcType.Equal(keyType) {
-			return 0, nil, mismatch(ld.Columns[j].At, dberr.Sprintf("the column %s of the link %s of the table %s has the type %s, and the column %s of the key of %s has the type %s", dberr.IdentOf(t.Columns[srcPos]), name, fullID, dberr.IdentOf(srcType), dberr.IdentOf(targetDef.Columns[keyPos]), targetFullID, dberr.IdentOf(keyType)))
+			return 0, nil, typerule.Mismatch(ld.Columns[j].At, dberr.Sprintf("the column %s of the link %s of the table %s has the type %s, and the column %s of the key of %s has the type %s", dberr.IdentOf(t.Columns[srcPos]), name, fullID, dberr.IdentOf(srcType), dberr.IdentOf(targetDef.Columns[keyPos]), targetFullID, dberr.IdentOf(keyType)))
 		}
 	}
 	return targetUnique, out, nil
@@ -336,8 +337,8 @@ func sameColumns(a, b []catalog.ColumnID) bool {
 // read: the target of each ENFORCED link of the table, and the table of each
 // ENFORCED link that points to it. The statement only uses them. A default
 // LINK has no check.
-func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
-	t, err := b.useTable(name)
+func (b dmlBinder) writtenTable(name *syntax.ObjectName) (Table, error) {
+	t, err := stmtBinder(b).useTable(name)
 	if err != nil {
 		return Table{}, err
 	}
@@ -412,11 +413,11 @@ func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 
 // usedTable returns the definition of the table id, which the statement
 // only uses: self when id is its ID.
-func (b binder) usedTable(id catalog.ObjectID, self *catalog.Table) (*catalog.Table, error) {
+func (b dmlBinder) usedTable(id catalog.ObjectID, self *catalog.Table) (*catalog.Table, error) {
 	if id == self.ID {
 		return self, nil
 	}
-	d, found, err := b.catalog.Uses.Descriptor(id)
+	d, found, err := b.s.cfg.catalog.Uses.Descriptor(id)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package bind
 
 import (
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -29,17 +30,17 @@ func (*UnfenceTenant) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []Used
 // and names none itself. The expression of REPLACE takes UUID, or a nominal
 // type over UUID, and a bare parameter takes UUID. It also takes NULL,
 // which the statement checks when it runs.
-func (b binder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
+func (b ddlBinder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 	out := &FenceTenant{Force: s.Force}
 	if s.Replace == nil {
 		return out, nil
 	}
-	x, err := b.compileAs(s.Replace, &scope{}, expect{t: types.Of(types.UUID)})
+	x, err := exprBinder(b).compileAs(s.Replace, &scope{}, typerule.Expect{T: types.Of(types.UUID)})
 	if err != nil {
 		return nil, err
 	}
-	if t := x.typ.ValueType(); !isNull(x.typ) && t.Kind() != types.UUID {
-		return nil, mismatch(s.Replace.Pos(), dberr.Sprintf("FENCE TENANT REPLACE takes the fence ID, a UUID, and the expression has the type %s", dberr.IdentOf(x.typ)))
+	if t := x.typ.ValueType(); !typerule.IsNull(x.typ) && t.Kind() != types.UUID {
+		return nil, typerule.Mismatch(s.Replace.Pos(), dberr.Sprintf("FENCE TENANT REPLACE takes the fence ID, a UUID, and the expression has the type %s", dberr.IdentOf(x.typ)))
 	}
 	out.Replace = x
 	return out, nil
@@ -47,6 +48,6 @@ func (b binder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 
 // bindUnfenceTenant binds UNFENCE TENANT [FORCE], which removes the fence
 // of the tenant of the request.
-func (b binder) bindUnfenceTenant(s *syntax.UnfenceTenant) (Statement, error) {
+func (b ddlBinder) bindUnfenceTenant(s *syntax.UnfenceTenant) (Statement, error) {
 	return &UnfenceTenant{Force: s.Force}, nil
 }

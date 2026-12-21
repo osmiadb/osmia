@@ -94,8 +94,8 @@ func (*AlterTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLin
 // defaults, and the drops of indexes, links, and constraints in
 // alter_columns.go; the types and fields in alter_types.go; and the indexes,
 // links, and constraints added or rebuilt in alter_same_tx.go.
-func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
-	t, nsName, err := table(s.Name, b.catalog.Reads)
+func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
+	t, nsName, err := table(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +129,7 @@ func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	case syntax.AlterSetDataType:
 		err = b.setDataType(act, a)
 	case syntax.AlterDropExpression:
-		err = b.dropExpression(act, a)
+		err = dropExpression(act, a)
 	case syntax.AlterAddField:
 		err = b.addField(act, a)
 	case syntax.AlterRenameField:
@@ -145,7 +145,7 @@ func (b binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	case syntax.AlterRebuildConstraint:
 		err = rebuildConstraint(act, a)
 	case syntax.AlterAddLink:
-		err = b.addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
+		err = ddlBinder(b).addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
 	}
 	if err != nil {
 		return nil, err
@@ -170,8 +170,8 @@ func ColumnDefault(t *catalog.Table, col catalog.Column, now time.Time, ids IDs)
 	if col.Default == nil {
 		return types.Null(), nil
 	}
-	b := newBinder(bindConfig{}, 0)
-	x, err := b.keptExpr(writeRow{def: tableDef{t}}, col, col.Default, b.columnDefault)
+	b := newBinder(bindConfig{}, nil, 0)
+	x, err := keptExpr(writeRow{def: tableDef{t}}, col, col.Default, ddlBinder(b).columnDefault)
 	if err != nil {
 		return types.Value{}, err
 	}

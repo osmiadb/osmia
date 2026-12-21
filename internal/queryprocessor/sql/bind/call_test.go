@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -172,18 +173,18 @@ func nullableOf(t *testing.T, typ types.Type) types.Type {
 // a call of a volatile function is Volatile.
 type function struct {
 	name     string
-	compile  func(b binder, e *syntax.Call, sc *scope) (*Expr, error)
+	compile  func(b exprBinder, e *syntax.Call, sc *scope) (*Expr, error)
 	volatile bool
 }
 
 // registerForTest adds f for the test t, and removes it at the end of t.
 func registerForTest(t *testing.T, f function) {
 	t.Helper()
-	testCalls[f.name] = func(b binder, e *syntax.Call, sc *scope) (*Expr, error) {
+	testCalls[f.name] = func(b exprBinder, e *syntax.Call, sc *scope) (*Expr, error) {
 		x, err := f.compile(b, e, sc)
 		if err == nil && f.volatile {
 			x.Volatile = true
-			b.volatileCall()
+			callBinder(b).volatileCall()
 		}
 		return x, err
 	}
@@ -296,7 +297,7 @@ func TestRoundFloatRoundsTheDecimalNumberOfTheText(t *testing.T) {
 			halfEven bool
 			want     float64
 		}{{false, c.away}, {true, c.ev}} {
-			got := roundFloat(c.x, c.s, r.halfEven)
+			got := opkernel.RoundFloat(c.x, c.s, r.halfEven)
 			if got != r.want || math.Signbit(got) != math.Signbit(r.want) {
 				t.Errorf("roundFloat(%v, %d, %t) = %v, want %v", c.x, c.s, r.halfEven, got, r.want)
 			}

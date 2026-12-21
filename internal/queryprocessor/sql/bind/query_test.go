@@ -195,8 +195,8 @@ func TestANameThatDoesNotNameOneColumnOfFromFails(t *testing.T) {
 // subquery does.
 func existsForTest(t *testing.T) {
 	t.Helper()
-	registerForTest(t, function{name: "test_exists", compile: func(b binder, e *syntax.Call, sc *scope) (*Expr, error) {
-		q, err := b.subquery(e.Args[0].(*syntax.Subquery).Query, sc)
+	registerForTest(t, function{name: "test_exists", compile: func(b exprBinder, e *syntax.Call, sc *scope) (*Expr, error) {
+		q, err := queryBinder(b).subquery(e.Args[0].(*syntax.Subquery).Query, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -365,7 +365,7 @@ func TestAnExpressionRunsItsSubqueryForTheRowOfItsEvaluation(t *testing.T) {
 // subquery does not make the subquery Volatile.
 func TestASubqueryWithAVolatileExpressionIsVolatile(t *testing.T) {
 	existsForTest(t)
-	registerForTest(t, function{name: "test_volatile", volatile: true, compile: func(binder, *syntax.Call, *scope) (*Expr, error) {
+	registerForTest(t, function{name: "test_volatile", volatile: true, compile: func(exprBinder, *syntax.Call, *scope) (*Expr, error) {
 		return constantOf(types.Int64Value(1), types.Of(types.Int64)), nil
 	}})
 	c := twoTables(t)
@@ -405,8 +405,8 @@ func TestOrderByReadsTheRowsOfTheResultWhenAStepSaysSo(t *testing.T) {
 		t.Fatal(perr)
 	}
 	q := parsed.Statement.(*syntax.Query)
-	bindPart := func() (binder, selectPart) {
-		b := newBinder(bindConfig{catalog: Catalog{Uses: c, Reads: c}}, 0)
+	bindPart := func() (queryBinder, selectPart) {
+		b := queryBinder(newBinder(bindConfig{catalog: Catalog{Uses: c, Reads: c}}, nil, 0))
 		sel, err := b.bindSelectPart(q.Selects[0], newScope(nil))
 		if err != nil {
 			t.Fatal(err)

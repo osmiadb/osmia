@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -22,8 +23,8 @@ import (
 // built-in ordered scalar types, or of STRING, UUID, INT64, and UINT64 for
 // a tenant type. The executor checks the limit of the number of the tenant
 // types, after IF NOT EXISTS finds no type.
-func (b binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
-	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
+func (b ddlBinder) bindCreateType(s *syntax.CreateType) (Statement, error) {
+	ns, nsName, err := namespace(s.Name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +38,7 @@ func (b binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	if isBuiltInTypeName(name) {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type name %s is a built-in type name and cannot be used for %s", dberr.IdentOf(s.Name.Name), stmtMsg))
 	}
-	_, found, err := b.catalog.Reads.Name(ns, name)
+	_, found, err := b.s.cfg.catalog.Reads.Name(ns, name)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +53,7 @@ func (b binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	if err := types.CheckName("type", name); err != nil {
 		return nil, err
 	}
-	base, err := bindType(s.Base, b.nominalType(b.catalog.Reads))
+	base, err := typerule.BindType(s.Base, b.s.out.nominalType(b.s.cfg.catalog.Reads))
 	if err != nil {
 		return nil, err
 	}
@@ -74,8 +75,8 @@ func (b binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 // namespace, the name, and the descriptor through Reads so the transaction
 // conflicts with a concurrent table creation or alteration using the type.
 // With IF EXISTS, a missing namespace or type binds to Nothing.
-func (b binder) bindDropType(s *syntax.DropType) (Statement, error) {
-	nt, ns, nsName, err := nominalTypeDesc(s.Name, b.catalog.Reads)
+func (b ddlBinder) bindDropType(s *syntax.DropType) (Statement, error) {
+	nt, ns, nsName, err := nominalTypeDesc(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
 			return &Nothing{}, nil
@@ -157,10 +158,10 @@ func nominalTypeDesc(name *syntax.ObjectName, c catalog.Reader) (*catalog.Nomina
 	return nt, ns, nsName, nil
 }
 
-// nominalType returns a namedType resolver that looks up nominal types in c
-// and records each resolved nominal type in b.usedTypes so the executor calls
-// UseType on the transaction.
-func (b binder) nominalType(c catalog.Reader) namedType {
+// nominalType returns a typerule.NamedType resolver that looks up nominal
+// types in c and records each resolved nominal type in o.usedTypes so the
+// executor calls UseType on the transaction.
+func (o *stmtOutput) nominalType(c catalog.Reader) typerule.NamedType {
 	return func(st *syntax.Type) (types.Type, error) {
 		nt, _, nsName, err := nominalTypeDesc(st.Name, c)
 		if err != nil {
@@ -172,7 +173,7 @@ func (b binder) nominalType(c catalog.Reader) namedType {
 			Name:     st.Name.Name.Name,
 			IsTenant: nt.IsTenant,
 		}
-		b.recordUsedType(nt.ID, nsName, st.Name.Name.Name)
+		o.recordUsedType(nt.ID, nsName, st.Name.Name.Name)
 		return types.NominalOf(target, nt.Base), nil
 	}
 }
@@ -180,6 +181,6 @@ func (b binder) nominalType(c catalog.Reader) namedType {
 // bindColumnType binds st as the type of a table column or Struct field,
 // resolving nominal types through Reads so DDL conflicts with concurrent DROP
 // TYPE.
-func (b binder) bindColumnType(st *syntax.Type) (types.Type, error) {
-	return bindType(st, b.nominalType(b.catalog.Reads))
+func (b ddlBinder) bindColumnType(st *syntax.Type) (types.Type, error) {
+	return typerule.BindType(st, b.s.out.nominalType(b.s.cfg.catalog.Reads))
 }

@@ -39,12 +39,12 @@ func (*DropSchema) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLin
 // used. The namespace system has no name key and still exists, so its name
 // is taken as a name that a namespace has. With IF NOT EXISTS, a name that a
 // namespace has binds to Nothing.
-func (b binder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
+func (b ddlBinder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 	name := s.Name.Name
 	found := name == catalog.SystemName
 	if !found {
 		var err error
-		if _, found, err = b.catalog.Reads.Name(catalog.NoNamespace, name); err != nil {
+		if _, found, err = b.s.cfg.catalog.Reads.Name(catalog.NoNamespace, name); err != nil {
 			return nil, err
 		}
 	}
@@ -68,12 +68,12 @@ func (b binder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 // INVALID_REQUEST, also with IF EXISTS. It reads the name through Reads, so
 // the transaction reads the namespace that it drops. With IF EXISTS, a
 // namespace that does not exist binds to Nothing.
-func (b binder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
+func (b ddlBinder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 	name := s.Name.Name
 	if catalog.BuiltIn(name) {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the namespace %s is built in, and cannot be dropped", dberr.IdentOf(s.Name)))
 	}
-	ns, _, err := namespace(s.Name, b.catalog.Reads)
+	ns, _, err := namespace(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
 			return &Nothing{}, nil

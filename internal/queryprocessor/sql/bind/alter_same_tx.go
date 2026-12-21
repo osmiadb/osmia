@@ -20,27 +20,27 @@ import (
 // created.
 
 // addIndex binds ADD INDEX (<column>) on a table that the transaction created.
-func (b binder) addIndex(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) addIndex(s *syntax.SchemaAlteration, a *alteration) error {
 	t, err := alteredTable(a)
 	if err != nil {
 		return err
 	}
 	decl := &syntax.CreateTable{Name: a.name, Indexes: []*syntax.IndexDef{{At: s.ActionAt, Column: s.Column}}}
-	return b.indexes(t, decl, a.full)
+	return indexes(t, decl, a.full)
 }
 
 // addTableConstraint binds ADD CONSTRAINT ... CHECK or UNIQUE on a table that
 // the transaction created.
-func (b binder) addTableConstraint(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) addTableConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 	if s.Constraint.Kind == syntax.ConstraintCheck {
-		return b.checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full)
+		return ddlBinder(b).checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full)
 	}
 	t, err := alteredTable(a)
 	if err != nil {
 		return err
 	}
 	decl := &syntax.CreateTable{Name: a.name, Constraints: []*syntax.Constraint{s.Constraint}}
-	return b.uniqueConstraints(t, decl, a.full)
+	return uniqueConstraints(t, decl, a.full)
 }
 
 // rebuildIndex binds REBUILD INDEX (<column>) into the table of a: the

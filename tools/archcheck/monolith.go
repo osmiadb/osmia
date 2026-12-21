@@ -32,7 +32,6 @@ var legacyFileLOC = map[string]int{
 	"internal/outbox/outbox.go":                         1572,
 	"internal/queryprocessor/access/bitmap_eval.go":     1355,
 	"internal/queryprocessor/access/bitmap_link.go":     1861,
-	"internal/queryprocessor/sql/bind/path.go":          1378,
 	"internal/queryprocessor/sql/exec/page.go":          1387,
 	"internal/queryprocessor/sql/exec/scan.go":          1502,
 	"test/harness/check/consumercheck/consumercheck.go": 3162,
@@ -65,7 +64,6 @@ var legacyFileLOC = map[string]int{
 var legacyReceiverMethods = map[string]int{
 	"internal/adjudicator.streamDecider":         54,
 	"internal/queryprocessor.Processor":          91,
-	"internal/queryprocessor/sql/bind.binder":    265,
 	"internal/queryprocessor/sql/exec.run":       118,
 	"internal/queryprocessor/sql/exec.writeRun":  154,
 	"internal/queryprocessor/sql/syntax.parser":  134,

@@ -60,16 +60,16 @@ func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
 // It reads whether the table existed from the snapshot of the transaction,
 // which the transaction does not read, only when the class or START JOB
 // needs it.
-func (b binder) checkAlterClass(s *syntax.SchemaAlteration, a *alteration, class alterClass) error {
+func (b alterBinder) checkAlterClass(s *syntax.SchemaAlteration, a *alteration, class alterClass) error {
 	action := alterActionMsg(s.Action)
 	what := dberr.Sprintf("ALTER TABLE ... %s", action)
-	if class == immediate && !b.job {
+	if class == immediate && !b.s.ec.job {
 		return nil
 	}
 	if class == immediate {
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s of the table %s changes the definition alone and runs in no job; send it without START JOB with ExecuteCatalogTx", what, qualifiedIdent(a.full)))
 	}
-	_, existed, err := b.catalog.Snapshot.Descriptor(a.old.objectID())
+	_, existed, err := b.s.cfg.catalog.Snapshot.Descriptor(a.old.objectID())
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func (b binder) checkAlterClass(s *syntax.SchemaAlteration, a *alteration, class
 	case !isTable:
 		word := objectKindWord(a.kind)
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ALTER %s ... %s of the %s %s would process the events that it keeps, and the events of a %s do not change; only a %s that the same transaction created takes it", objectKindUpper(a.kind), action, word, qualifiedIdent(a.full), word, word))
-	case !b.job:
+	case !b.s.ec.job:
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s of the table %s processes the rows of the table in a job; send it as START JOB ALTER TABLE with StartJob", what, qualifiedIdent(a.full)))
 	}
 	return notBuilt(dberr.Sprintf("this server does not run the job of START JOB %s", what))

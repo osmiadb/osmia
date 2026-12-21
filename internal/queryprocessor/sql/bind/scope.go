@@ -426,7 +426,7 @@ func (s *scope) named(parts []*syntax.Ident) (*relation, error) {
 
 // resolveRef resolves a dot-separated reference ref in scope sc to either a
 // value expression *Expr or an active *linkHandle (when ref ends at a LINK).
-func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle, error) {
+func (b exprBinder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle, error) {
 	if x := sc.group.key(ref); x != nil {
 		return x, nil, nil
 	}
@@ -444,14 +444,15 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 	}
 	if m.link != nil {
 		linkIdent := ref.Parts[len(ref.Parts)-len(fields)-1]
-		h, err := b.startLink(defScope, lvl, m.rel, m.link, linkIdent.At)
+		pb := pathBinder(b)
+		h, err := pb.startLink(defScope, lvl, m.rel, m.link, linkIdent.At)
 		if err != nil {
 			return nil, nil, err
 		}
 		var x *Expr
 		for i, name := range fields {
 			if h != nil {
-				nextExpr, nextH, err := b.followLinkStep(h, name, ref.Depth, sc)
+				nextExpr, nextH, err := pb.followLinkStep(h, name, ref.Depth, sc)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -471,14 +472,14 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 		x.name, x.nameID = ref.Parts[len(ref.Parts)-1].Name, dberr.IdentOf(ref.Parts[len(ref.Parts)-1])
 		return x, nil, nil
 	}
-	x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, ref.Parts[0].At, b.optional)
+	x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, ref.Parts[0].At, b.s.ec.optional)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := b.rule.column(x, ref.Parts[0].At); err != nil {
+	if err := b.s.ec.rule.column(x, ref.Parts[0].At); err != nil {
 		return nil, nil, err
 	}
-	b.rule.columnNames(ref.Parts[:len(ref.Parts)-len(fields)], x)
+	b.s.ec.rule.columnNames(ref.Parts[:len(ref.Parts)-len(fields)], x)
 	if len(fields) == 0 {
 		return x, nil, nil
 	}
@@ -491,7 +492,7 @@ func (b binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandle
 }
 
 // applyStructFields applies a sequence of .field steps to a Struct expression x.
-func (b binder) applyStructFields(x *Expr, fields []*syntax.Ident, sc *scope) (*Expr, error) {
+func (b exprBinder) applyStructFields(x *Expr, fields []*syntax.Ident, sc *scope) (*Expr, error) {
 	if len(fields) == 0 {
 		return x, nil
 	}
@@ -509,7 +510,7 @@ func (b binder) applyStructFields(x *Expr, fields []*syntax.Ident, sc *scope) (*
 // compileColumnRef checks the reference ref to a column, Struct field, or
 // LINK path in scope sc. A bare LINK without a trailing column or .(...) fails
 // with INVALID_REQUEST.
-func (b binder) compileColumnRef(ref *syntax.ColumnRef, sc *scope) (*Expr, error) {
+func (b exprBinder) compileColumnRef(ref *syntax.ColumnRef, sc *scope) (*Expr, error) {
 	x, h, err := b.resolveRef(ref, sc)
 	if err != nil {
 		return nil, err

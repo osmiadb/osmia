@@ -1,4 +1,4 @@
-package bind
+package opkernel
 
 import (
 	"errors"
@@ -22,10 +22,10 @@ func TestAComputedValueOverTheLimitFails(t *testing.T) {
 	if account.BytesMemorySize(n) != computedMax {
 		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", n, account.BytesMemorySize(n), computedMax)
 	}
-	if err := checkComputed(account.BytesMemorySize(n), dberr.Sprintf("the operator ||"), 7); err != nil {
+	if err := CheckComputed(account.BytesMemorySize(n), dberr.Sprintf("the operator ||"), 7); err != nil {
 		t.Errorf("a value of exactly %d bytes: %v, want no error", computedMax, err)
 	}
-	err := checkComputed(account.BytesMemorySize(n+1), dberr.Sprintf("the operator ||"), 7)
+	err := CheckComputed(account.BytesMemorySize(n+1), dberr.Sprintf("the operator ||"), 7)
 	var e *dberr.Error
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded {
 		t.Fatalf("a value of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", computedMax+1, err)

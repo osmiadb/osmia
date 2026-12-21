@@ -44,6 +44,9 @@ type TruncateQueue struct {
 func (*CreateQueue) bound()   {}
 func (*TruncateQueue) bound() {}
 
+func (*CreateQueue) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
+func (*TruncateQueue) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
+
 // queue returns the definition of the Queue name, and the name of its
 // namespace. It reads the names and the definition from c. It returns
 // OBJECT_NOT_FOUND when the namespace or the Queue does not exist, also when

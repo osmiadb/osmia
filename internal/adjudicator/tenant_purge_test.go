@@ -22,6 +22,66 @@ func purgeOf(tn keyspace.Tenant, requireDrained bool) commitrequest.TenantPurge 
 	return commitrequest.TenantPurge{TenantTypeID: tn.TypeID(), Tenant: id, RequireDrained: requireDrained}
 }
 
+var tenantKeyChecks = keys.NewTable(keys.Cases[func(t *testing.T, key []byte, tn keyspace.Tenant) bool]{
+	OutboxMeta: func(t *testing.T, key []byte, tn keyspace.Tenant) bool {
+		span, err := outboxkey.OutboxSenderMetaSpan(tn.Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return span.Contains(key)
+	},
+	OutboxPayload: func(t *testing.T, key []byte, tn keyspace.Tenant) bool {
+		_, g, _, err := outboxkey.DecodeOutboxPayloadKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g.Src == tn
+	},
+	InboxDedup: func(t *testing.T, key []byte, tn keyspace.Tenant) bool {
+		k, err := outboxkey.DecodeInboxDedupKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.Dst == tn
+	},
+	RetiredDedup: func(t *testing.T, key []byte, tn keyspace.Tenant) bool {
+		_, dst, _, err := outboxkey.DecodeRetiredDedupKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dst == tn
+	},
+	TableRow:          nil,
+	IndexEntry:        nil,
+	UniqueEntry:       nil,
+	AutoIncrement:     nil,
+	IdempotencyKey:    nil,
+	Job:               nil,
+	StatementStats:    nil,
+	Descriptor:        nil,
+	Name:              nil,
+	IdCounter:         nil,
+	ConsumerState:     nil,
+	Role:              nil,
+	Grant:             nil,
+	Token:             nil,
+	Issuer:            nil,
+	TokenHash:         nil,
+	ClusterState:      nil,
+	StreamEnd:         nil,
+	ColumnarPart:      nil,
+	ColumnarWatermark: nil,
+	ShardMap:          nil,
+	RowIdCounter:      nil,
+	RowIdMap:          nil,
+	ColumnarMark:      nil,
+	StreamEvent:       nil,
+	StreamMeta:        nil,
+	ScheduleState:     nil,
+	TenantFence:       nil,
+	ControlState:      nil,
+})
+
 // ofTenant reports whether the key of the state of EMIT ASYNC INTO is a key
 // of tn: a key of its outbox as a sender, a payload of an event of it, a
 // record of an event that it received, or a record of a retired event of
@@ -29,31 +89,8 @@ func purgeOf(tn keyspace.Tenant, requireDrained bool) commitrequest.TenantPurge 
 func ofTenant(t *testing.T, key []byte, tn keyspace.Tenant) bool {
 	t.Helper()
 	kind, _ := keys.KindOf(key)
-	switch kind {
-	case keys.OutboxMeta:
-		span, err := outboxkey.OutboxSenderMetaSpan(tn.Scope())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return span.Contains(key)
-	case keys.OutboxPayload:
-		_, g, _, err := outboxkey.DecodeOutboxPayloadKey(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return g.Src == tn
-	case keys.InboxDedup:
-		k, err := outboxkey.DecodeInboxDedupKey(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return k.Dst == tn
-	case keys.RetiredDedup:
-		_, dst, _, err := outboxkey.DecodeRetiredDedupKey(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return dst == tn
+	if check := tenantKeyChecks.Get(kind); check != nil {
+		return check(t, key, tn)
 	}
 	return false
 }

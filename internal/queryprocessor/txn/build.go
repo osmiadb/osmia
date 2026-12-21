@@ -390,6 +390,23 @@ func hasLink(d catalog.Descriptor, id catalog.LinkID) bool {
 	return ok && slices.ContainsFunc(s.Links, func(l catalog.Link) bool { return l.ID == id })
 }
 
+// Precondition is a sealed condition on the state at the commit of a
+// transaction. The commit checks each condition of the transaction on the last
+// committed state, and fails with the error of the first condition that does
+// not hold.
+type Precondition interface {
+	precondition()
+	Check(state State) error
+}
+
+// Required is a precondition that the commit of a transaction requires, and
+// the statement that added it.
+type Required struct {
+	Precondition
+	// Step is the index of the statement that added the condition.
+	Step int
+}
+
 // WriteCondition is the condition of the commit of a transaction that wrote
 // rows of the table Object, or events of the Stream or the Queue Object:
 // that the object still exists.
@@ -397,6 +414,48 @@ type WriteCondition interface {
 	Precondition
 	Object() catalog.ObjectID
 }
+
+// ObjectExists returns a WriteCondition that checks that the descriptor
+// descID still exists at commit, reporting OBJECT_NOT_FOUND with kind and name
+// when missing, while attributing column write checks to object.
+func ObjectExists(object, descID catalog.ObjectID, kind catalog.ObjectKind, name dberr.Ident) WriteCondition {
+	return objectExistsCond{object: object, descID: descID, kind: kind, name: name}
+}
+
+type objectExistsCond struct {
+	object catalog.ObjectID
+	descID catalog.ObjectID
+	kind   catalog.ObjectKind
+	name   dberr.Ident
+}
+
+func (objectExistsCond) precondition() {}
+
+func (c objectExistsCond) Object() catalog.ObjectID { return c.object }
+
+func (c objectExistsCond) Check(state State) error {
+	_, found, err := state.Get(catalog.DescriptorKey(c.descID))
+	if err != nil {
+		return err
+	}
+	if !found {
+		return catalog.NotFoundKind(c.kind, c.name)
+	}
+	return nil
+}
+
+// NewPrecondition returns a Precondition backed by check.
+func NewPrecondition(check func(state State) error) Precondition {
+	return checkPrecondition{check: check}
+}
+
+type checkPrecondition struct {
+	check func(state State) error
+}
+
+func (checkPrecondition) precondition() {}
+
+func (p checkPrecondition) Check(state State) error { return p.check(state) }
 
 // columnsWritten is the columns of a table, a Stream, or a Queue that the
 // statements of a transaction wrote, with their names at the snapshot.

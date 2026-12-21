@@ -199,6 +199,16 @@ func (*DropQueue) Kind() statements.Kind { return statements.DropQueue }
 // Kind returns statements.TruncateStream.
 func (*TruncateStream) Kind() statements.Kind { return statements.TruncateStream }
 
+func (*CreateStream) syntaxNode()   {}
+func (*CreateQueue) syntaxNode()    {}
+func (*AlterEvents) syntaxNode()    {}
+func (*DropStream) syntaxNode()     {}
+func (*DropQueue) syntaxNode()      {}
+func (*TruncateStream) syntaxNode() {}
+func (*TruncateQueue) syntaxNode()  {}
+func (*Emit) syntaxNode()           {}
+func (*Cancel) syntaxNode()         {}
+
 // Kind returns statements.TruncateQueue.
 func (*TruncateQueue) Kind() statements.Kind { return statements.TruncateQueue }
 

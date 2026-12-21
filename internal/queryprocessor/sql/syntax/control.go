@@ -131,6 +131,11 @@ func (n *DropOutbox) Pos() int { return n.At }
 // Kind returns statements.DropOutbox.
 func (*DropOutbox) Kind() statements.Kind { return statements.DropOutbox }
 
+func (*PauseTarget) syntaxNode()  {}
+func (*ResumeTarget) syntaxNode() {}
+func (*PauseOutbox) syntaxNode()  {}
+func (*DropOutbox) syntaxNode()   {}
+
 // pauseOutbox parses PAUSE OUTBOX or RESUME OUTBOX.
 func (p *parser) pauseOutbox() *PauseOutbox {
 	n := &PauseOutbox{At: p.peek().pos, Resume: isWord(p.advance(), "RESUME")}

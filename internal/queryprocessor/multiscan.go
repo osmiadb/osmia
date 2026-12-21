@@ -45,7 +45,7 @@ func (mv *MultiView) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key
 }
 
 func (mv *MultiView) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (reverseScanner, error) {
+	return mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {
 		return sn.view, nil
 	})
 }
@@ -67,7 +67,7 @@ func (mv *MultiView) scanSingle(sn *shardSnap, lower, upper []byte, fn func(key,
 	})
 }
 
-func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (reverseScanner, error)) error {
+func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	if err := mv.acct.Check(); err != nil {
 		return err
 	}
@@ -83,7 +83,7 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 	return mv.scanSingleReverseWith(shards[0], lower, upper, fn, getScanner)
 }
 
-func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (reverseScanner, error)) error {
+func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	for {
 		if err := mv.acct.Check(); err != nil {
 			return err
@@ -103,7 +103,7 @@ func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, f
 	}
 }
 
-func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (reverseScanner, error)) (scanChunk, error) {
+func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (scanner, error)) (scanChunk, error) {
 	var chunk scanChunk
 	err := sn.read(func(View) error {
 		if err := ctx.Err(); err != nil {
@@ -377,13 +377,7 @@ func (mc *multiCursor) LookupRange(lower, upper []byte, fn func(key, value []byt
 }
 
 func (mc *multiCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	return mc.mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (reverseScanner, error) {
-		sc, err := mc.scannerFor(sn)
-		if err != nil {
-			return nil, err
-		}
-		return sc.(reverseScanner), nil
-	})
+	return mc.mv.scanReverseWith(lower, upper, fn, mc.scannerFor)
 }
 
 func (mc *multiCursor) Close() error {

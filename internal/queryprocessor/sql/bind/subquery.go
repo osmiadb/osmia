@@ -191,10 +191,10 @@ type Nested struct {
 	Links []UsedLink
 }
 
-// nest keeps the subqueries, paths, used nominal types, and used links of the
-// statement.
-func (n *Nested) nest(qs []*BoundSubquery, ps []*Path, ts []UsedType, ls []UsedLink) {
-	n.Subqueries, n.Paths, n.Types, n.Links = qs, ps, ts, ls
+// nest keeps the subqueries, paths, used nominal types, and used links
+// produced by prepare for statements that accept nested state.
+func (n *Nested) nest(prepare func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {
+	n.Subqueries, n.Paths, n.Types, n.Links = prepare()
 }
 
 // subquery binds the query q inside an expression of the scope sc, and adds

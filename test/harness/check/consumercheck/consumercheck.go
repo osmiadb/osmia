@@ -22,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -1037,13 +1036,8 @@ func deliveryOf(receipt string) (deliveryKey, bool) {
 
 // settleActionOf returns the action of a settlement statement.
 func settleActionOf(s *syntax.Settle) string {
-	switch s.Action {
-	case statements.Ack:
-		return history.SettleAck
-	case statements.Nak:
-		return history.SettleNak
-	case statements.Defer:
-		return history.SettleDefer
+	if act := settleActionNames.Get(s.Action); act != "" {
+		return act
 	}
 	return history.SettleTerm
 }

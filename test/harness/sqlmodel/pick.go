@@ -234,20 +234,68 @@ func (ev *evaluator) otherPaths(t *catalog.Table, where syntax.Expr) bool {
 			if !ok {
 				continue
 			}
-			switch fn {
-			case functions.Has, functions.HasAny:
-				if onPath(e.Args[1]) && fixed(e.Args[0]) || onPath(e.Args[0]) && fixed(e.Args[1]) {
-					return true
-				}
-			case functions.HasAll:
-				if onPath(e.Args[0]) && fixed(e.Args[1]) {
-					return true
-				}
+			if check := pathMembershipChecks.Get(fn); check != nil && check(e, onPath, fixed) {
+				return true
 			}
 		}
 	}
 	return false
 }
+
+var pathMembershipChecks = functions.NewFunctionTable(functions.Cases[func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool]{
+	Has: func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool {
+		return onPath(e.Args[1]) && fixed(e.Args[0]) || onPath(e.Args[0]) && fixed(e.Args[1])
+	},
+	HasAny: func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool {
+		return onPath(e.Args[1]) && fixed(e.Args[0]) || onPath(e.Args[0]) && fixed(e.Args[1])
+	},
+	HasAll: func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool {
+		return onPath(e.Args[0]) && fixed(e.Args[1])
+	},
+	NonNull:             nil,
+	Lower:               nil,
+	Upper:               nil,
+	CharLength:          nil,
+	ByteLength:          nil,
+	Trim:                nil,
+	Substring:           nil,
+	Abs:                 nil,
+	Round:               nil,
+	RoundHalfEven:       nil,
+	Now:                 nil,
+	ToDate:              nil,
+	ToTimestamp:         nil,
+	ParseTimestamp:      nil,
+	DateTrunc:           nil,
+	TimeBucket:          nil,
+	DatePart:            nil,
+	AddMonths:           nil,
+	JsonValue:           nil,
+	JsonQuery:           nil,
+	JsonExists:          nil,
+	JsonObject:          nil,
+	JsonArray:           nil,
+	JsonContains:        nil,
+	JsonSet:             nil,
+	JsonRemove:          nil,
+	Length:              nil,
+	MapContainsKey:      nil,
+	MapKeys:             nil,
+	Uuidv7:              nil,
+	Uuidv4:              nil,
+	Count:               nil,
+	Sum:                 nil,
+	Avg:                 nil,
+	Min:                 nil,
+	Max:                 nil,
+	Percentile:          nil,
+	ApproxCountDistinct: nil,
+	ApproxPercentile:    nil,
+	Unnest:              nil,
+	DeadLetters:         nil,
+	ScheduledEvents:     nil,
+	UnsettledEvents:     nil,
+})
 
 // lookupCall2 returns the built-in function of a plain two-argument call.
 func lookupCall2(e *syntax.Call) (functions.Function, bool) {

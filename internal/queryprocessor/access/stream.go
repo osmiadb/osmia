@@ -64,14 +64,14 @@ func EventTenant(s catalog.StreamRef) opt.Val[keyspace.Tenant] {
 // emitted events to an object, which another transaction dropped after its
 // snapshot, fails with OBJECT_NOT_FOUND.
 func WroteStream(tx TableWriter, s catalog.StreamRef) {
-	tx.Require(eventsExist{id: s.ID, kind: s.Kind, name: s.NameIdent})
+	tx.Require(txn.ObjectExists(s.ID, s.ID, s.Kind, s.NameIdent))
 }
 
 // WroteQueue adds to the transaction the condition that the Queue id, whose
 // name with its namespace is name, still exists at the commit, as
 // WroteStream does for a Stream.
 func WroteQueue(tx TableWriter, id catalog.ObjectID, name dberr.Ident) {
-	tx.Require(eventsExist{id: id, kind: catalog.KindQueue, name: name})
+	tx.Require(txn.ObjectExists(id, id, catalog.KindQueue, name))
 }
 
 // WroteDeadLetters adds to the transaction the condition that the Consumer
@@ -81,59 +81,7 @@ func WroteQueue(tx TableWriter, id catalog.ObjectID, name dberr.Ident) {
 // Queue of o, so it also requires the columns of the events that the
 // transaction wrote by their names.
 func WroteDeadLetters(tx TableWriter, o txn.DeadLetterOwner) {
-	tx.Require(dlqOwnerExists{o: o})
-}
-
-// dlqOwnerExists is the condition that the Consumer or the Queue o still
-// exists at the commit.
-type dlqOwnerExists struct {
-	o txn.DeadLetterOwner
-}
-
-var _ txn.WriteCondition = dlqOwnerExists{}
-
-// Object returns the object ID of the Stream or the Queue of the events of
-// the DLQ.
-func (c dlqOwnerExists) Object() catalog.ObjectID { return c.o.Stream }
-
-// Check returns OBJECT_NOT_FOUND, which names the Consumer or the Queue,
-// when state has no definition of it.
-func (c dlqOwnerExists) Check(state txn.State) error {
-	_, found, err := state.Get(catalog.DescriptorKey(c.o.ID))
-	if err != nil {
-		return err
-	}
-	if !found {
-		return catalog.NotFoundKind(c.o.Kind, c.o.NameIdent)
-	}
-	return nil
-}
-
-// eventsExist is the condition that the Stream or the Queue with the object
-// ID id, of the kind kind, whose name with its namespace is name, still
-// exists at the commit.
-type eventsExist struct {
-	id   catalog.ObjectID
-	kind catalog.ObjectKind
-	name dberr.Ident
-}
-
-var _ txn.WriteCondition = eventsExist{}
-
-// Object returns the object ID of the Stream or the Queue.
-func (c eventsExist) Object() catalog.ObjectID { return c.id }
-
-// Check returns OBJECT_NOT_FOUND when state has no definition of the
-// object.
-func (c eventsExist) Check(state txn.State) error {
-	_, found, err := state.Get(catalog.DescriptorKey(c.id))
-	if err != nil {
-		return err
-	}
-	if !found {
-		return catalog.NotFoundKind(c.kind, c.name)
-	}
-	return nil
+	tx.Require(txn.ObjectExists(o.Stream, o.ID, o.Kind, o.NameIdent))
 }
 
 // The limits of an event.

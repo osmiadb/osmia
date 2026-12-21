@@ -186,6 +186,11 @@ func (*TruncateStream) bound() {}
 func (*Emit) bound()           {}
 func (*Cancel) bound()         {}
 
+func (*CreateStream) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
+func (*AlterStream) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))    {}
+func (*DropStream) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))     {}
+func (*TruncateStream) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
+
 // lookupObject returns the object that name names, and the name of its
 // namespace. found is false when the namespace has no such name. It reads
 // the names from c, and fails with OBJECT_NOT_FOUND when the namespace does

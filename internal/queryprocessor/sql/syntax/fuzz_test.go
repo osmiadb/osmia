@@ -11,6 +11,49 @@ import (
 // never panics. An error is one of the errors of a statement, and its
 // position is in the statement. For a statement that parses, ScanParamNames
 // finds the parameters that Parse finds.
+var expectedParseReasons = reasons.NewTable(reasons.Cases[bool]{
+	SqlSyntax:             true,
+	InvalidRequest:        true,
+	InvalidValue:          true,
+	TxConflict:            false,
+	LeaderUnavailable:     false,
+	IssuerKeysUnavailable: false,
+	CommitResultUnknown:   false,
+	QueryKilled:           false,
+	AssertionFailed:       false,
+	ReceiptInvalid:        false,
+	IdempotencyKeyReused:  false,
+	CheckViolation:        false,
+	NotNullViolation:      false,
+	ReferenceViolation:    false,
+	DependentsExist:       false,
+	JobInProgress:         false,
+	InvalidState:          false,
+	TenantNotDrained:      false,
+	TenantFenced:          false,
+	UniqueViolation:       false,
+	NamedEventExists:      false,
+	ObjectAlreadyExists:   false,
+	ObjectNotFound:        false,
+	TypeMismatch:          false,
+	TenantMismatch:        false,
+	ValueOutOfRange:       false,
+	DivisionByZero:        false,
+	BufferFull:            false,
+	TenantQuotaExceeded:   false,
+	DiskFull:              false,
+	TxTooLarge:            false,
+	SnapshotExpired:       false,
+	SizeLimitExceeded:     false,
+	ServerBusy:            false,
+	DeadlineExceeded:      false,
+	Cancelled:             false,
+	PermissionDenied:      false,
+	Unauthenticated:       false,
+	Unimplemented:         false,
+	Internal:              false,
+})
+
 func FuzzParse(f *testing.F) {
 	for _, sql := range []string{
 		"SELECT a, t.*, count(*) AS n FROM s.t AS t, unnest(t.tags) AS u WHERE a BETWEEN $p1 AND 2 GROUP BY a HAVING n > 1 ORDER BY a DESC LIMIT 10",
@@ -87,9 +130,7 @@ func FuzzParse(f *testing.F) {
 			}
 			return
 		}
-		switch err.Reason() {
-		case reasons.SqlSyntax, reasons.InvalidRequest, reasons.InvalidValue:
-		default:
+		if !expectedParseReasons.Get(err.Reason()) {
 			t.Fatalf("Parse(%q) failed with %s", sql, err.Reason().Reason())
 		}
 		if off, ok := err.Offset(); ok && (off < 0 || off > len(sql)) {

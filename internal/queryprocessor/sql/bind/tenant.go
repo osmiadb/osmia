@@ -20,8 +20,9 @@ type UnfenceTenant struct {
 	Force bool
 }
 
-func (*FenceTenant) bound()   {}
-func (*UnfenceTenant) bound() {}
+func (*FenceTenant) bound()                                                            {}
+func (*UnfenceTenant) bound()                                                          {}
+func (*UnfenceTenant) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 
 // bindFenceTenant binds FENCE TENANT [REPLACE <expr> | FORCE]. The
 // statement fences the tenant of the request, which exec.Check requires,

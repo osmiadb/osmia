@@ -1131,21 +1131,6 @@ type State interface {
 	Scan(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
-// Precondition is a condition on the state at the commit of a transaction.
-// The commit checks each condition of the transaction on the last committed
-// state, and fails with the error of the first condition that does not hold.
-type Precondition interface {
-	Check(state State) error
-}
-
-// Required is a precondition that the commit of a transaction requires, and
-// the statement that added it.
-type Required struct {
-	Precondition
-	// Step is the index of the statement that added the condition.
-	Step int
-}
-
 // Require adds the precondition p of the commit.
 func (t *Tx) Require(p Precondition) {
 	t.occ.preconditions = append(t.occ.preconditions, Required{Precondition: p, Step: t.step})

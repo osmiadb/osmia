@@ -35,8 +35,8 @@ import (
 // nothing holds by their size.
 func cover(p Plan) {
 	var subqueries []Node
-	if s, ok := p.(interface{ subplans() *Subplans }); ok {
-		subqueries = s.subplans().Subqueries
+	if s := p.subplans(); s != nil {
+		subqueries = s.Subqueries
 	}
 	var roots []Node
 	switch p := p.(type) {

@@ -254,7 +254,7 @@ type call struct {
 // scope sc, against the signatures that the arguments before it left. Then
 // the first signature left gives the type of the result.
 func (b binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call, error) {
-	c := &call{fn: form.Function(), name: form.Function().Name(), nominal: nominalArgs[form.Function()], at: e.Pos(), arity: arityOf(form), args: make([]*Expr, len(e.Args)), written: e.Args}
+	c := &call{fn: form.Function(), name: form.Function().Name(), nominal: nominalArgs.Get(form.Function()), at: e.Pos(), arity: arityOf(form), args: make([]*Expr, len(e.Args)), written: e.Args}
 	sigs := form.Signatures()
 	for i, arg := range e.Args {
 		t := c.param(sigs, i)
@@ -556,12 +556,45 @@ func (t argType) expects(first types.Type) expect {
 // unify with a nominal type over B: the functions of strings and of times.
 // Their names say what they do, so a CAST would not make the intent clearer.
 // The numeric functions take no nominal type, as arithmetic takes none.
-var nominalArgs = map[functions.Function]bool{
-	functions.Lower: true, functions.Upper: true, functions.Trim: true, functions.Substring: true,
-	functions.CharLength: true, functions.ByteLength: true,
-	functions.ToDate: true, functions.ToTimestamp: true, functions.ParseTimestamp: true,
-	functions.DateTrunc: true, functions.DatePart: true, functions.AddMonths: true, functions.TimeBucket: true,
-}
+var nominalArgs = functions.NewFunctionTable(functions.Cases[bool]{
+	Lower: true, Upper: true, Trim: true, Substring: true,
+	CharLength: true, ByteLength: true,
+	ToDate: true, ToTimestamp: true, ParseTimestamp: true,
+	DateTrunc: true, DatePart: true, AddMonths: true, TimeBucket: true,
+	NonNull:             false,
+	Abs:                 false,
+	Round:               false,
+	RoundHalfEven:       false,
+	Now:                 false,
+	JsonValue:           false,
+	JsonQuery:           false,
+	JsonExists:          false,
+	JsonObject:          false,
+	JsonArray:           false,
+	JsonContains:        false,
+	JsonSet:             false,
+	JsonRemove:          false,
+	Has:                 false,
+	HasAny:              false,
+	HasAll:              false,
+	Length:              false,
+	MapContainsKey:      false,
+	MapKeys:             false,
+	Uuidv7:              false,
+	Uuidv4:              false,
+	Count:               false,
+	Sum:                 false,
+	Avg:                 false,
+	Min:                 false,
+	Max:                 false,
+	Percentile:          false,
+	ApproxCountDistinct: false,
+	ApproxPercentile:    false,
+	Unnest:              false,
+	DeadLetters:         false,
+	ScheduledEvents:     false,
+	UnsettledEvents:     false,
+})
 
 // argType returns what the type a of a parameter of c does to its argument.
 func (c *call) argType(a sqltypes.Arg) argType { return argTypeOf(a, c.nominal) }

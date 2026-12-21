@@ -447,8 +447,8 @@ func columnar(root Node, q *bind.Query, b *builder) Node {
 // in p using the Build-local builder state b.
 func attachCorrelated(p Plan, b *builder) {
 	var subqueries []Node
-	if sp, ok := p.(interface{ subplans() *Subplans }); ok {
-		subqueries = sp.subplans().Subqueries
+	if sp := p.subplans(); sp != nil {
+		subqueries = sp.Subqueries
 	}
 	subMeta := b.subMeta
 	var roots []Node

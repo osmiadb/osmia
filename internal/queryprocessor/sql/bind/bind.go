@@ -177,6 +177,7 @@ type Request struct {
 type Statement interface {
 	bound()
 	accept(v statementVisitor)
+	nest(prepare func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))
 }
 
 // Table is a table that a statement reads or writes.
@@ -437,6 +438,14 @@ type DropType struct {
 // EXISTS of an object that does not exist.
 type Nothing struct{}
 
+func (*TruncateTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
+func (*PurgeTenant) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
+func (*CreateTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
+func (*DropTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))     {}
+func (*CreateType) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))    {}
+func (*DropType) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))      {}
+func (*Nothing) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))       {}
+
 func (*Select) bound()        {}
 func (*Insert) bound()        {}
 func (*Update) bound()        {}
@@ -642,14 +651,12 @@ func (b binder) statement(s syntax.Statement) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n, ok := st.(interface {
-		nest([]*BoundSubquery, []*Path, []UsedType, []UsedLink)
-	}); ok {
+	st.nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink) {
 		b.semiMakers = nil
 		b.prune()
 		b.resolveOptional()
-		n.nest(b.subqueries, b.paths, b.usedTypes, b.usedLinks)
-	}
+		return b.subqueries, b.paths, b.usedTypes, b.usedLinks
+	})
 	return st, nil
 }
 

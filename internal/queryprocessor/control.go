@@ -76,8 +76,12 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 		return ControlResult{}, err
 	}
 	meta := p
-	if sp, ok := p.router.Meta().(ShardProcessor); ok && p.multiShard {
-		meta = sp.Processor()
+	if p.multiShard {
+		if m := p.router.Meta(); m != nil {
+			if sp := m.Processor(); sp != nil {
+				meta = sp
+			}
+		}
 	}
 	var t pauseTarget
 	switch s := parsed.Statement.(type) {

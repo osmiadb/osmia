@@ -386,6 +386,8 @@ type keyIs struct {
 	key, want []byte
 }
 
+func (keyIs) precondition() {}
+
 func (p keyIs) Check(state State) error {
 	value, found, err := state.Get(p.key)
 	if err != nil {

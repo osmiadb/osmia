@@ -660,6 +660,43 @@ func TestStaleHubCeilingFindingsReportsRetiredKeys(t *testing.T) {
 	}
 }
 
+func TestStatelessDefsTableImmutability(t *testing.T) {
+	got := loadOverlayHub(t, "internal/archcheckprobe_defstbl", map[string]string{
+		"defstbl.go": `package archcheckprobe_defstbl
+
+import "` + module + `/internal/gen/defs/keys"
+
+func makeClosure() func() int { return func() int { return 1 } }
+
+var (
+	okBoolTable = keys.NewTable(keys.Cases[bool]{TableRow: true})
+	okFuncTable = keys.NewTable(keys.Cases[func() int]{
+		TableRow: func() int { return 1 },
+	})
+	badSliceTable = keys.NewTable(keys.Cases[[]int]{
+		TableRow: []int{1},
+	})
+	badMapTable = keys.NewTable(keys.Cases[map[string]int]{
+		TableRow: map[string]int{"a": 1},
+	})
+	badCallTable = keys.NewTable(keys.Cases[func() int]{
+		TableRow: makeClosure(),
+	})
+	badReassigned = keys.NewTable(keys.Cases[bool]{TableRow: true})
+	ExportedTable = keys.NewTable(keys.Cases[bool]{TableRow: true})
+)
+
+func Use() bool {
+	badReassigned = keys.NewTable(keys.Cases[bool]{})
+	return okBoolTable.Get(keys.TableRow) && okFuncTable.Get(keys.TableRow)() == 1 && badSliceTable.Get(keys.TableRow)[0] == 1 && badMapTable.Get(keys.TableRow)["a"] == 1 && badCallTable.Get(keys.TableRow)() == 1 && badReassigned.Get(keys.TableRow) && ExportedTable.Get(keys.TableRow)
+}
+`,
+	})
+	if got.MutablePkgVars != 5 {
+		t.Errorf("MutablePkgVars = %d, want 5 (badSliceTable, badMapTable, badCallTable, badReassigned, ExportedTable; got %+v)", got.MutablePkgVars, got)
+	}
+}
+
 func TestLiveHubsMatchStatelessCeilings(t *testing.T) {
 	findings, err := checkHubStateless("../..", tags)
 	if err != nil {

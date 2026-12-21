@@ -10,8 +10,12 @@ import (
 )
 
 func (aggregates) ApproxCountDistinct(functions.Signature) aggregateKernel {
-	return func(*call) (func() accumulator, error) {
-		return func() accumulator { return new(distinctSketch) }, nil
+	return func(*call) (accumulatorSpec, error) {
+		return newAccumulatorSpec(
+			func() *distinctSketch { return new(distinctSketch) },
+			(*distinctSketch).keptBytes,
+			(*distinctSketch).merge,
+		), nil
 	}
 }
 
@@ -49,8 +53,8 @@ func (s *distinctSketch) result() (types.Value, error) {
 	return types.Int64Value(s.h.Estimate()), nil
 }
 
-func (s *distinctSketch) merge(o accumulator) error {
-	s.h.Merge(&o.(*distinctSketch).h)
+func (s *distinctSketch) merge(o *distinctSketch) error {
+	s.h.Merge(&o.h)
 	return nil
 }
 
@@ -60,12 +64,16 @@ func (s *distinctSketch) keptBytes() int { return s.h.KeptBytes() }
 // whose state is the histogram of each value of x as the FLOAT64 that
 // toFloat gives. The literal p is checked as percentile checks it.
 func approxPercentileKernel(toFloat func(types.Value) float64) aggregateKernel {
-	return func(c *call) (func() accumulator, error) {
+	return func(c *call) (accumulatorSpec, error) {
 		p, err := quantileOf(c)
 		if err != nil {
-			return nil, err
+			return accumulatorSpec{}, err
 		}
-		return func() accumulator { return &percentileSketch{p: p, toFloat: toFloat, call: c} }, nil
+		return newAccumulatorSpec(
+			func() *percentileSketch { return &percentileSketch{p: p, toFloat: toFloat, call: c} },
+			(*percentileSketch).keptBytes,
+			(*percentileSketch).merge,
+		), nil
 	}
 }
 
@@ -89,8 +97,8 @@ func (s *percentileSketch) result() (types.Value, error) {
 	return types.Float64Value(s.h.Quantile(s.p)), nil
 }
 
-func (s *percentileSketch) merge(o accumulator) error {
-	s.h.Merge(&o.(*percentileSketch).h)
+func (s *percentileSketch) merge(o *percentileSketch) error {
+	s.h.Merge(&o.h)
 	return nil
 }
 

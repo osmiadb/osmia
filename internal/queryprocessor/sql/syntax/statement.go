@@ -30,6 +30,79 @@ var statementKinds = func() []statementKind {
 	return out
 }()
 
+var issuerToTokenKind = statements.NewTable(statements.Cases[statements.Kind]{
+	CreateTokenIssuer:      statements.CreateToken,
+	DropTokenIssuer:        statements.DropToken,
+	Select:                 statements.Kind{},
+	Explain:                statements.Kind{},
+	Insert:                 statements.Kind{},
+	Update:                 statements.Kind{},
+	Delete:                 statements.Kind{},
+	TruncateTable:          statements.Kind{},
+	SetAutoIncrement:       statements.Kind{},
+	Emit:                   statements.Kind{},
+	Cancel:                 statements.Kind{},
+	Ack:                    statements.Kind{},
+	Nak:                    statements.Kind{},
+	Defer:                  statements.Kind{},
+	Term:                   statements.Kind{},
+	InsertIntoDeadLetters:  statements.Kind{},
+	RedriveFromDeadLetters: statements.Kind{},
+	DeleteFromDeadLetters:  statements.Kind{},
+	SeekConsumer:           statements.Kind{},
+	TruncateStream:         statements.Kind{},
+	TruncateQueue:          statements.Kind{},
+	TriggerSchedule:        statements.Kind{},
+	PurgeTenant:            statements.Kind{},
+	FenceTenant:            statements.Kind{},
+	UnfenceTenant:          statements.Kind{},
+	CreateSchema:           statements.Kind{},
+	DropSchema:             statements.Kind{},
+	CreateType:             statements.Kind{},
+	DropType:               statements.Kind{},
+	CreateTable:            statements.Kind{},
+	AlterTable:             statements.Kind{},
+	DropTable:              statements.Kind{},
+	CreateStream:           statements.Kind{},
+	AlterStream:            statements.Kind{},
+	DropStream:             statements.Kind{},
+	CreateQueue:            statements.Kind{},
+	AlterQueue:             statements.Kind{},
+	DropQueue:              statements.Kind{},
+	CreateConsumer:         statements.Kind{},
+	AlterConsumer:          statements.Kind{},
+	DropConsumer:           statements.Kind{},
+	CreateSchedule:         statements.Kind{},
+	AlterSchedule:          statements.Kind{},
+	DropSchedule:           statements.Kind{},
+	CreateRole:             statements.Kind{},
+	DropRole:               statements.Kind{},
+	Grant:                  statements.Kind{},
+	Revoke:                 statements.Kind{},
+	CreateToken:            statements.Kind{},
+	DropToken:              statements.Kind{},
+	AlterTokenIssuer:       statements.Kind{},
+	StartJob:               statements.Kind{},
+	PauseJob:               statements.Kind{},
+	ResumeJob:              statements.Kind{},
+	KillJob:                statements.Kind{},
+	PauseConsumer:          statements.Kind{},
+	ResumeConsumer:         statements.Kind{},
+	PauseQueue:             statements.Kind{},
+	ResumeQueue:            statements.Kind{},
+	PauseSchedule:          statements.Kind{},
+	ResumeSchedule:         statements.Kind{},
+	PauseOutbox:            statements.Kind{},
+	ResumeOutbox:           statements.Kind{},
+	DropOutbox:             statements.Kind{},
+	KillQuery:              statements.Kind{},
+	AlterCluster:           statements.Kind{},
+	Begin:                  statements.Kind{},
+	Commit:                 statements.Kind{},
+	Rollback:               statements.Kind{},
+	ExtendOn:               statements.Kind{},
+})
+
 // otherKind returns the kind of a statement that the parser does not parse
 // further, by its first keywords: the kind with the longest name that they
 // spell.
@@ -48,11 +121,8 @@ func (p *parser) otherKind() (statements.Kind, bool) {
 	// TOKEN name a token, which can itself be named "issuer": the word
 	// after the name tells the two apart.
 	if after := p.peekAt(3); isKeyword(after, "FOR") || isKeyword(after, "WITH") || after.kind == tEOF || after.kind == tSemicolon {
-		switch kind {
-		case statements.CreateTokenIssuer:
-			return statements.CreateToken, true
-		case statements.DropTokenIssuer:
-			return statements.DropToken, true
+		if tok := issuerToTokenKind.Get(kind); tok != (statements.Kind{}) {
+			return tok, true
 		}
 	}
 	return kind, true

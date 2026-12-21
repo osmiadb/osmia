@@ -149,6 +149,50 @@ type held struct {
 	entry outboxkey.OutboxEntry
 }
 
+type outboxCheckKind uint8
+
+const (
+	outboxCheckIgnore outboxCheckKind = iota
+	outboxCheckPayload
+	outboxCheckMeta
+)
+
+var outboxCheckKinds = keys.NewTable(keys.Cases[outboxCheckKind]{
+	OutboxPayload:     outboxCheckPayload,
+	OutboxMeta:        outboxCheckMeta,
+	TableRow:          outboxCheckIgnore,
+	IndexEntry:        outboxCheckIgnore,
+	UniqueEntry:       outboxCheckIgnore,
+	AutoIncrement:     outboxCheckIgnore,
+	IdempotencyKey:    outboxCheckIgnore,
+	Job:               outboxCheckIgnore,
+	StatementStats:    outboxCheckIgnore,
+	Descriptor:        outboxCheckIgnore,
+	Name:              outboxCheckIgnore,
+	IdCounter:         outboxCheckIgnore,
+	ConsumerState:     outboxCheckIgnore,
+	Role:              outboxCheckIgnore,
+	Grant:             outboxCheckIgnore,
+	Token:             outboxCheckIgnore,
+	Issuer:            outboxCheckIgnore,
+	TokenHash:         outboxCheckIgnore,
+	ClusterState:      outboxCheckIgnore,
+	StreamEnd:         outboxCheckIgnore,
+	ColumnarPart:      outboxCheckIgnore,
+	ColumnarWatermark: outboxCheckIgnore,
+	ShardMap:          outboxCheckIgnore,
+	RowIdCounter:      outboxCheckIgnore,
+	RowIdMap:          outboxCheckIgnore,
+	ColumnarMark:      outboxCheckIgnore,
+	StreamEvent:       outboxCheckIgnore,
+	StreamMeta:        outboxCheckIgnore,
+	ScheduleState:     outboxCheckIgnore,
+	TenantFence:       outboxCheckIgnore,
+	InboxDedup:        outboxCheckIgnore,
+	RetiredDedup:      outboxCheckIgnore,
+	ControlState:      outboxCheckIgnore,
+})
+
 // checkOutbox checks that the keys of the outbox of the shard agree: every
 // key of counts, of a group, of an index of the groups, and of a payload
 // follows from the keys of the events that the outbox holds. It returns
@@ -161,10 +205,11 @@ func checkOutbox(t *testing.T, kv map[string][]byte) []held {
 	for k, v := range kv {
 		key := []byte(k)
 		kind, _ := keys.KindOf(key)
-		switch kind {
-		case keys.OutboxPayload:
+		switch outboxCheckKinds.Get(kind) {
+		case outboxCheckIgnore:
+		case outboxCheckPayload:
 			payloads[k] = true
-		case keys.OutboxMeta:
+		case outboxCheckMeta:
 			mk, err := outboxkey.DecodeOutboxMetaKey(key)
 			if err != nil {
 				t.Fatalf("an outbox_meta key %x: %v", key, err)

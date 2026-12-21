@@ -67,13 +67,15 @@ func closeChecked(m interface{ Close() error }, corrupted bool) error {
 	return withoutCorruption(err)
 }
 
+type multiUnwrapper interface{ Unwrap() []error }
+
 // withoutCorruption returns err without its parts that are
 // diskerr.ErrDataCorrupted. It splits the errors that join others.
 func withoutCorruption(err error) error {
 	if err == nil {
 		return nil
 	}
-	if j, ok := err.(interface{ Unwrap() []error }); ok {
+	if j, ok := err.(multiUnwrapper); ok {
 		var rest []error
 		for _, e := range j.Unwrap() {
 			if e = withoutCorruption(e); e != nil {

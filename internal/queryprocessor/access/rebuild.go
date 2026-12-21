@@ -272,21 +272,58 @@ func newLinks(old, def *catalog.Table) []catalog.IncomingTableLink {
 	return out
 }
 
-// Counter reports whether the table def keeps the counter at key: a counter
-// of an AUTO_INCREMENT column that def has, or the counter of the row IDs of
-// a table with row IDs. It keeps every other counter.
-func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
-	kind, _, _ := keyspace.GroupID(key)
-	switch kind {
-	case keys.RowIdCounter:
+var counterKeyChecks = keys.NewTable(keys.Cases[func(def *catalog.Table, key []byte) (bool, error)]{
+	RowIdCounter: func(def *catalog.Table, _ []byte) (bool, error) {
 		return catalog.HasRowIDs(def), nil
-	case keys.AutoIncrement:
+	},
+	AutoIncrement: func(def *catalog.Table, key []byte) (bool, error) {
 		_, col, _, err := tablekey.DecodeAutoIncrementKey(key, def.TenantTypeID())
 		if err != nil {
 			return false, err
 		}
 		pos, found := def.ColumnIndex(catalog.ColumnID(col))
 		return found && def.Columns[pos].AutoIncrement, nil
+	},
+	TableRow:          nil,
+	IndexEntry:        nil,
+	UniqueEntry:       nil,
+	IdempotencyKey:    nil,
+	Job:               nil,
+	StatementStats:    nil,
+	Descriptor:        nil,
+	Name:              nil,
+	IdCounter:         nil,
+	ConsumerState:     nil,
+	Role:              nil,
+	Grant:             nil,
+	Token:             nil,
+	Issuer:            nil,
+	TokenHash:         nil,
+	ClusterState:      nil,
+	StreamEnd:         nil,
+	ColumnarPart:      nil,
+	ColumnarWatermark: nil,
+	ShardMap:          nil,
+	RowIdMap:          nil,
+	ColumnarMark:      nil,
+	StreamEvent:       nil,
+	StreamMeta:        nil,
+	ScheduleState:     nil,
+	TenantFence:       nil,
+	OutboxMeta:        nil,
+	OutboxPayload:     nil,
+	InboxDedup:        nil,
+	RetiredDedup:      nil,
+	ControlState:      nil,
+})
+
+// Counter reports whether the table def keeps the counter at key: a counter
+// of an AUTO_INCREMENT column that def has, or the counter of the row IDs of
+// a table with row IDs. It keeps every other counter.
+func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
+	kind, _, _ := keyspace.GroupID(key)
+	if check := counterKeyChecks.Get(kind); check != nil {
+		return check(def, key)
 	}
 	return true, nil
 }

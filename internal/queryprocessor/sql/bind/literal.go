@@ -293,6 +293,52 @@ func (b binder) rowLiteral(x *Expr, err error) (*Expr, error) {
 	return nil, err
 }
 
+var rowValueReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) bool]{
+	InvalidValue:    func(*dberr.Error) bool { return true },
+	ValueOutOfRange: func(*dberr.Error) bool { return true },
+	SizeLimitExceeded: func(e *dberr.Error) bool {
+		limit, _ := e.Value(reasons.MetadataLimit)
+		return limit == "computed_value"
+	},
+	TxConflict:            nil,
+	LeaderUnavailable:     nil,
+	IssuerKeysUnavailable: nil,
+	CommitResultUnknown:   nil,
+	QueryKilled:           nil,
+	AssertionFailed:       nil,
+	ReceiptInvalid:        nil,
+	IdempotencyKeyReused:  nil,
+	CheckViolation:        nil,
+	NotNullViolation:      nil,
+	ReferenceViolation:    nil,
+	DependentsExist:       nil,
+	JobInProgress:         nil,
+	InvalidState:          nil,
+	TenantNotDrained:      nil,
+	TenantFenced:          nil,
+	UniqueViolation:       nil,
+	NamedEventExists:      nil,
+	ObjectAlreadyExists:   nil,
+	ObjectNotFound:        nil,
+	SqlSyntax:             nil,
+	TypeMismatch:          nil,
+	TenantMismatch:        nil,
+	InvalidRequest:        nil,
+	DivisionByZero:        nil,
+	BufferFull:            nil,
+	TenantQuotaExceeded:   nil,
+	DiskFull:              nil,
+	TxTooLarge:            nil,
+	SnapshotExpired:       nil,
+	ServerBusy:            nil,
+	DeadlineExceeded:      nil,
+	Cancelled:             nil,
+	PermissionDenied:      nil,
+	Unauthenticated:       nil,
+	Unimplemented:         nil,
+	Internal:              nil,
+})
+
 // rowValueError reports whether err is the failure of a value that an input
 // row of a statement gives: INVALID_VALUE, VALUE_OUT_OF_RANGE, or
 // SIZE_LIMIT_EXCEEDED of a computed value.
@@ -301,14 +347,8 @@ func rowValueError(err error) bool {
 	if !ok {
 		return false
 	}
-	switch e.Reason() {
-	case reasons.InvalidValue, reasons.ValueOutOfRange:
-		return true
-	case reasons.SizeLimitExceeded:
-		limit, _ := e.Value(reasons.MetadataLimit)
-		return limit == "computed_value"
-	}
-	return false
+	check := rowValueReasonChecks.Get(e.Reason())
+	return check != nil && check(e)
 }
 
 // numberLiteral returns the expression of the numeric literal l, where its

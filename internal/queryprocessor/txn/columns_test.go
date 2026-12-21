@@ -158,6 +158,8 @@ func TestBuildAgainGivesTheBuilderTheOriginOfEachRow(t *testing.T) {
 // the state has a definition of the table.
 type wroteTable struct{ id catalog.ObjectID }
 
+func (wroteTable) precondition() {}
+
 func (c wroteTable) Object() catalog.ObjectID { return c.id }
 
 func (c wroteTable) Check(state State) error {

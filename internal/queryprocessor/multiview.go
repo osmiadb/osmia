@@ -527,8 +527,11 @@ func (p *Processor) openCrossShards(ctx context.Context, shards []Shard, tables 
 // Shard. It talks to no other shard.
 func openTenantShards(ctx context.Context, shards []Shard) ([]*shardSnap, error) {
 	for _, sh := range shards {
-		if sp, ok := sh.(ShardProcessor); ok && sp.Processor() != nil {
-			if err := sp.Processor().adj.WaitAllRefTickets(ctx); err != nil {
+		if sh == nil {
+			continue
+		}
+		if sp := sh.Processor(); sp != nil {
+			if err := sp.adj.WaitAllRefTickets(ctx); err != nil {
 				return nil, err
 			}
 		}
@@ -640,11 +643,10 @@ type shardEntry struct {
 // the Processor ends mv when its shard stops leading.
 func (mv *MultiView) watchShards() {
 	for _, sn := range mv.all {
-		sp, ok := sn.shard.(ShardProcessor)
-		if !ok || sn.shard == nil {
+		if sn.shard == nil {
 			continue
 		}
-		sub := sp.Processor()
+		sub := sn.shard.Processor()
 		if sub == nil || sub.snapshots == mv.snapshots {
 			continue
 		}
@@ -709,6 +711,121 @@ func (mv *MultiView) tenantType(id catalog.ObjectID) (ids.TenantTypeID, error) {
 	return typ, nil
 }
 
+type singleTenantDecoder func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error)
+
+var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
+	TableRow: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		id, kt, _, err := tablekey.DecodeTableRowPrefix(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := tablekey.TableRowSpan(id, kt.Scope())
+		return kt, span, err
+	},
+	IndexEntry: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		tableID, indexID, kt, _, err := tablekey.DecodeIndexEntryPrefix(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := tablekey.IndexEntrySpan(tableID, indexID, kt.Scope())
+		return kt, span, err
+	},
+	UniqueEntry: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		tableID, constraintID, kt, _, err := tablekey.DecodeUniqueEntryPrefix(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := tablekey.UniqueEntrySpan(tableID, constraintID, kt.Scope())
+		return kt, span, err
+	},
+	AutoIncrement: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		tableID, colID, kt, err := tablekey.DecodeAutoIncrementKey(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := tablekey.AutoIncrementSpan(tableID, colID, kt.Scope())
+		return kt, span, err
+	},
+	RowIdCounter: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		tableID, kt, err := tablekey.DecodeRowIdCounterKey(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := tablekey.RowIdCounterSpan(tableID, kt.Scope())
+		return kt, span, err
+	},
+	RowIdMap: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		tableID, kt, _, err := tablekey.DecodeRowIdMapPrefix(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := tablekey.RowIdMapSpan(tableID, kt.Scope())
+		return kt, span, err
+	},
+	ColumnarWatermark: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		tableID, kt, err := tablekey.DecodeColumnarWatermarkKey(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := tablekey.ColumnarWatermarkSpan(tableID, kt.Scope())
+		return kt, span, err
+	},
+	ColumnarMark: func(lower []byte, typeID ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		tableID, kt, _, err := tablekey.DecodeColumnarMarkPrefix(lower, typeID)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := tablekey.ColumnarMarkSpan(tableID, kt.Scope())
+		return kt, span, err
+	},
+	StreamEvent: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		streamID, kt, _, err := streamkey.DecodeStreamEventPrefix(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := streamkey.StreamEventSpan(streamID, kt.Scope())
+		return kt, span, err
+	},
+	ConsumerState: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		consumerID, kt, _, err := consumerkey.DecodeConsumerStatePrefix(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := consumerkey.ConsumerStateSpan(consumerID, kt.Scope())
+		return kt, span, err
+	},
+	TenantFence: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, error) {
+		kt, err := keyspace.DecodeTenantFenceKey(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := keyspace.TenantFenceSpan(kt.Scope())
+		return kt, span, err
+	},
+	IdempotencyKey: nil,
+	Job:            nil,
+	StatementStats: nil,
+	Descriptor:     nil,
+	Name:           nil,
+	IdCounter:      nil,
+	Role:           nil,
+	Grant:          nil,
+	Token:          nil,
+	Issuer:         nil,
+	TokenHash:      nil,
+	ClusterState:   nil,
+	StreamEnd:      nil,
+	ColumnarPart:   nil,
+	ShardMap:       nil,
+	StreamMeta:     nil,
+	ScheduleState:  nil,
+	OutboxMeta:     nil,
+	OutboxPayload:  nil,
+	InboxDedup:     nil,
+	RetiredDedup:   nil,
+	ControlState:   nil,
+})
+
 // singleTenantRange checks whether [lower, upper) falls strictly within one
 // tenant's span of a TENANT KEY table of the tenant type typeID, of a
 // Stream, or of the fences, returning that tenant in O(1). typeID is 0 for
@@ -717,83 +834,11 @@ func singleTenantRange(k keys.Kind, lower, upper []byte, typeID ids.TenantTypeID
 	if upper == nil {
 		return keyspace.Tenant{}, false
 	}
-	var (
-		kt   keyspace.Tenant
-		span keyspace.Span
-		err  error
-	)
-	switch k {
-	case keys.TableRow:
-		var tableID ids.ObjectID
-		tableID, kt, _, err = tablekey.DecodeTableRowPrefix(lower, typeID)
-		if err == nil && kt.HasTenant() {
-			span, err = tablekey.TableRowSpan(tableID, kt.Scope())
-		}
-	case keys.IndexEntry:
-		var tableID ids.ObjectID
-		var indexID ids.IndexID
-		tableID, indexID, kt, _, err = tablekey.DecodeIndexEntryPrefix(lower, typeID)
-		if err == nil && kt.HasTenant() {
-			span, err = tablekey.IndexEntrySpan(tableID, indexID, kt.Scope())
-		}
-	case keys.UniqueEntry:
-		var tableID ids.ObjectID
-		var constraintID ids.ConstraintID
-		tableID, constraintID, kt, _, err = tablekey.DecodeUniqueEntryPrefix(lower, typeID)
-		if err == nil && kt.HasTenant() {
-			span, err = tablekey.UniqueEntrySpan(tableID, constraintID, kt.Scope())
-		}
-	case keys.AutoIncrement:
-		var tableID ids.ObjectID
-		var colID ids.ColumnID
-		tableID, colID, kt, err = tablekey.DecodeAutoIncrementKey(lower, typeID)
-		if err == nil && kt.HasTenant() {
-			span, err = tablekey.AutoIncrementSpan(tableID, colID, kt.Scope())
-		}
-	case keys.RowIdCounter:
-		var tableID ids.ObjectID
-		tableID, kt, err = tablekey.DecodeRowIdCounterKey(lower, typeID)
-		if err == nil && kt.HasTenant() {
-			span, err = tablekey.RowIdCounterSpan(tableID, kt.Scope())
-		}
-	case keys.RowIdMap:
-		var tableID ids.ObjectID
-		tableID, kt, _, err = tablekey.DecodeRowIdMapPrefix(lower, typeID)
-		if err == nil && kt.HasTenant() {
-			span, err = tablekey.RowIdMapSpan(tableID, kt.Scope())
-		}
-	case keys.ColumnarWatermark:
-		var tableID ids.ObjectID
-		tableID, kt, err = tablekey.DecodeColumnarWatermarkKey(lower, typeID)
-		if err == nil && kt.HasTenant() {
-			span, err = tablekey.ColumnarWatermarkSpan(tableID, kt.Scope())
-		}
-	case keys.ColumnarMark:
-		var tableID ids.ObjectID
-		tableID, kt, _, err = tablekey.DecodeColumnarMarkPrefix(lower, typeID)
-		if err == nil && kt.HasTenant() {
-			span, err = tablekey.ColumnarMarkSpan(tableID, kt.Scope())
-		}
-	case keys.StreamEvent:
-		var streamID ids.ObjectID
-		streamID, kt, _, err = streamkey.DecodeStreamEventPrefix(lower)
-		if err == nil && kt.HasTenant() {
-			span, err = streamkey.StreamEventSpan(streamID, kt.Scope())
-		}
-	case keys.ConsumerState:
-		var consumerID ids.ObjectID
-		consumerID, kt, _, err = consumerkey.DecodeConsumerStatePrefix(lower)
-		if err == nil && kt.HasTenant() {
-			span, err = consumerkey.ConsumerStateSpan(consumerID, kt.Scope())
-		}
-	case keys.TenantFence:
-		kt, err = keyspace.DecodeTenantFenceKey(lower)
-		if err == nil && kt.HasTenant() {
-			span, err = keyspace.TenantFenceSpan(kt.Scope())
-		}
-	default:
+	dec := singleTenantDecoders.Get(k)
+	if dec == nil {
 		return keyspace.Tenant{}, false
 	}
+	kt, span, err := dec(lower, typeID)
 	if err != nil || !kt.HasTenant() {
 		return keyspace.Tenant{}, false
 	}

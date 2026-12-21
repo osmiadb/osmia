@@ -76,30 +76,12 @@ func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err erro
 	if !found {
 		return keyspace.Tenant{}, false, false, nil
 	}
-	switch kind {
-	case keys.OutboxMeta:
-		k, err := outboxkey.DecodeOutboxMetaKey(key)
-		if err != nil {
-			return keyspace.Tenant{}, false, true, err
-		}
-		switch k.Kind {
-		case outboxkey.OutboxShardStats, outboxkey.OutboxHourRefCount, outboxkey.OutboxPendingRetire:
-			return keyspace.Tenant{}, true, true, nil
-		case outboxkey.OutboxSenderStats, outboxkey.OutboxGroupStats, outboxkey.OutboxEntryKind, outboxkey.OutboxSenderHourCount,
-			outboxkey.OutboxGroupAge, outboxkey.OutboxDestIndex:
-		}
-		return k.Group.Src, false, true, nil
-	case keys.OutboxPayload:
-		_, g, _, err := outboxkey.DecodeOutboxPayloadKey(key)
-		return g.Src, false, true, err
-	case keys.InboxDedup:
-		k, err := outboxkey.DecodeInboxDedupKey(key)
-		return k.Dst, false, true, err
-	case keys.RetiredDedup:
-		_, dst, _, err := outboxkey.DecodeRetiredDedupKey(key)
-		return dst, false, true, err
+	fn := outboxPartyOf.Get(kind)
+	if fn == nil {
+		return keyspace.Tenant{}, false, false, nil
 	}
-	return keyspace.Tenant{}, false, false, nil
+	party, shard, err = fn(key)
+	return party, shard, true, err
 }
 
 // checkOutboxPlacement returns the violations of SH-1 of key, a key of
@@ -279,12 +261,12 @@ func checkColumnarPlacement(sm shardmap.Map, tables map[catalog.ObjectID]*catalo
 	}
 	var tn keyspace.Tenant
 	var err error
-	switch kind {
-	case keys.ColumnarPart:
-		return nil
-	case keys.ColumnarWatermark:
-		_, tn, err = tablekey.DecodeColumnarWatermarkKey(key, tbl.TenantTypeID())
-	default:
+	if dec := columnarTenantOf.Get(kind); dec != nil {
+		var skip bool
+		if tn, skip, err = dec(key, tbl.TenantTypeID()); skip {
+			return nil
+		}
+	} else {
 		_, tn, _, err = tablekey.DecodeColumnarMarkKey(key, tbl.TenantTypeID())
 	}
 	if err != nil {

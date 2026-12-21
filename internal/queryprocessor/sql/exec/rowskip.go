@@ -9,6 +9,55 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
+var rowCatchableReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) bool]{
+	InvalidValue:       func(*dberr.Error) bool { return true },
+	ValueOutOfRange:    func(*dberr.Error) bool { return true },
+	DivisionByZero:     func(*dberr.Error) bool { return true },
+	TenantMismatch:     func(*dberr.Error) bool { return true },
+	NotNullViolation:   func(*dberr.Error) bool { return true },
+	CheckViolation:     func(*dberr.Error) bool { return true },
+	UniqueViolation:    func(*dberr.Error) bool { return true },
+	ReferenceViolation: func(*dberr.Error) bool { return true },
+	NamedEventExists:   func(*dberr.Error) bool { return true },
+	DependentsExist:    func(*dberr.Error) bool { return true },
+	SizeLimitExceeded: func(e *dberr.Error) bool {
+		switch limit, _ := e.Value(reasons.MetadataLimit); limit {
+		case "computed_value", "row", "event":
+			return true
+		}
+		return false
+	},
+	TxConflict:            nil,
+	LeaderUnavailable:     nil,
+	IssuerKeysUnavailable: nil,
+	CommitResultUnknown:   nil,
+	QueryKilled:           nil,
+	AssertionFailed:       nil,
+	ReceiptInvalid:        nil,
+	IdempotencyKeyReused:  nil,
+	JobInProgress:         nil,
+	InvalidState:          nil,
+	TenantNotDrained:      nil,
+	TenantFenced:          nil,
+	ObjectAlreadyExists:   nil,
+	ObjectNotFound:        nil,
+	SqlSyntax:             nil,
+	TypeMismatch:          nil,
+	InvalidRequest:        nil,
+	BufferFull:            nil,
+	TenantQuotaExceeded:   nil,
+	DiskFull:              nil,
+	TxTooLarge:            nil,
+	SnapshotExpired:       nil,
+	ServerBusy:            nil,
+	DeadlineExceeded:      nil,
+	Cancelled:             nil,
+	PermissionDenied:      nil,
+	Unauthenticated:       nil,
+	Unimplemented:         nil,
+	Internal:              nil,
+})
+
 // isRowCatchableError reports whether err is an error of one input row of a
 // statement, which ON ROW ERROR SKIP catches: an error of the value, of the
 // size, or of a constraint of the row. DEPENDENTS_EXIST is the error of a
@@ -21,18 +70,8 @@ func isRowCatchableError(err error) bool {
 	if !ok {
 		return false
 	}
-	switch e.Reason() {
-	case reasons.InvalidValue, reasons.ValueOutOfRange, reasons.DivisionByZero, reasons.TenantMismatch,
-		reasons.NotNullViolation, reasons.CheckViolation, reasons.UniqueViolation, reasons.ReferenceViolation,
-		reasons.NamedEventExists, reasons.DependentsExist:
-		return true
-	case reasons.SizeLimitExceeded:
-		switch limit, _ := e.Value(reasons.MetadataLimit); limit {
-		case "computed_value", "row", "event":
-			return true
-		}
-	}
-	return false
+	check := rowCatchableReasonChecks.Get(e.Reason())
+	return check != nil && check(e)
 }
 
 // rowErrorCollector collects the RowErrors of a statement with ON ROW ERROR

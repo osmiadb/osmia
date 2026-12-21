@@ -117,8 +117,10 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 	} else if p.multiShard {
 		target = p.router.Global()
 	}
-	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
-		return sp.Processor().transactionLocal(ctx, b, targetShard, run)
+	if target != nil {
+		if sp := target.Processor(); sp != nil && sp != p {
+			return sp.transactionLocal(ctx, b, targetShard, run)
+		}
 	}
 	return p.transactionLocal(ctx, b, targetShard, run)
 }

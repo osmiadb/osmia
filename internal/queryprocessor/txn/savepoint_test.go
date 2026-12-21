@@ -26,6 +26,7 @@ import (
 
 type spTestPrecondition struct{ id string }
 
+func (spTestPrecondition) precondition()     {}
 func (spTestPrecondition) Check(State) error { return nil }
 
 type spTestSource struct{ name string }

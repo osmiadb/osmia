@@ -269,21 +269,19 @@ func TestTwoTransactionsThatCreateTablesDoNotGiveOneIDTwice(t *testing.T) {
 	}
 }
 
-// keyIs is a precondition that holds when the state has the value want at
-// key, or has no value at key when want is nil.
-type keyIs struct {
-	key, want []byte
-}
-
-func (p keyIs) Check(state txn.State) error {
-	value, found, err := state.Get(p.key)
-	if err != nil {
-		return err
-	}
-	if found != (p.want != nil) || !bytes.Equal(value, p.want) {
-		return errPreconditionFailed
-	}
-	return nil
+// keyIsPrecondition returns a precondition that holds when the state has the
+// value want at key, or has no value at key when want is nil.
+func keyIsPrecondition(key, want []byte) txn.Precondition {
+	return txn.NewPrecondition(func(state txn.State) error {
+		value, found, err := state.Get(key)
+		if err != nil {
+			return err
+		}
+		if found != (want != nil) || !bytes.Equal(value, want) {
+			return errPreconditionFailed
+		}
+		return nil
+	})
 }
 
 var errPreconditionFailed = errors.New("the precondition does not hold")
@@ -309,7 +307,7 @@ func TestAPreconditionIsCheckedOnTheSnapshotAndItsReadsJoinTheConflicts(t *testi
 		t.Run(c.name, func(t *testing.T) {
 			l := newEnv(t, true).start(t, &fixedClock{t0})
 			a := begin(t, l)
-			a.Require(keyIs{key: key, want: c.want})
+			a.Require(keyIsPrecondition(key, c.want))
 			if err := a.Put(catalog.NameKey(catalog.PublicID, "other"), []byte("a")); err != nil {
 				t.Fatal(err)
 			}

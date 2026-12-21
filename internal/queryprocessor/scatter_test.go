@@ -62,6 +62,7 @@ func (s *instrumentedShard) ID() ids.ShardID       { return ids.ShardID(s.id) }
 func (s *instrumentedShard) Storage() Storage      { return instrumentedStorage{s: s} }
 func (s *instrumentedShard) Journal() Journal      { return s.log }
 func (s *instrumentedShard) LeaderTime() time.Time { return s.clock.Now() }
+func (s *instrumentedShard) Processor() *Processor { return nil }
 
 func (s *instrumentedShard) BeginInFlight() (func(), error) {
 	if s.stopped.Load() {

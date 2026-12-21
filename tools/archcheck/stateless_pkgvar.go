@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"strings"
 )
 
 type readOnlyMode int
@@ -505,6 +506,8 @@ func classifyImmutableInit(t types.Type, pkg *types.Package, expr ast.Expr, info
 			return initMutable
 		case pp == "strings" && name == "Split":
 			return initImmutableValue
+		case isImmutableDefsTableCall(t, pp, name, e, info):
+			return initImmutableHandle
 		}
 		return initMutable
 	case *ast.BasicLit:
@@ -516,4 +519,113 @@ func classifyImmutableInit(t types.Type, pkg *types.Package, expr ast.Expr, info
 		return initImmutableValue
 	}
 	return initMutable
+}
+
+// isImmutableDefsTableCall reports whether call constructs a package-level
+// generated defs table or kernel table from a composite literal with no direct
+// call expressions and an element type containing no mutable data. Function
+// literals and function-typed table slots are allowed because code values are
+// immutable and any mutable package var they touch is tracked separately.
+func isImmutableDefsTableCall(t types.Type, pkgPath, name string, call *ast.CallExpr, info *types.Info) bool {
+	if !strings.HasPrefix(pkgPath, defsPkgPrefix) {
+		return false
+	}
+	isTable := strings.HasPrefix(name, "New") && strings.HasSuffix(name, "Table")
+	isKernels := strings.HasSuffix(name, "Kernels")
+	if !isTable && !isKernels {
+		return false
+	}
+	if len(call.Args) != 1 {
+		return false
+	}
+	lit, ok := ast.Unparen(call.Args[0]).(*ast.CompositeLit)
+	if !ok || !compositeLitFreeOfInitCalls(lit) {
+		return false
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.TypeArgs().Len() != 1 {
+		return false
+	}
+	if containsMutableData(named.TypeArgs().At(0), map[*types.Named]bool{}) {
+		return false
+	}
+	return info.TypeOf(lit) != nil
+}
+
+func compositeLitFreeOfInitCalls(lit *ast.CompositeLit) bool {
+	hasCall := false
+	for _, elt := range lit.Elts {
+		val := elt
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			val = kv.Value
+		}
+		ast.Inspect(val, func(n ast.Node) bool {
+			if n == nil || hasCall {
+				return false
+			}
+			if _, ok := n.(*ast.FuncLit); ok {
+				return false
+			}
+			if _, ok := n.(*ast.CallExpr); ok {
+				hasCall = true
+				return false
+			}
+			return true
+		})
+		if hasCall {
+			return false
+		}
+	}
+	return true
+}
+
+// containsMutableData matches containsMutableOrPointerType except that
+// *types.Signature is permitted for immutable code-dispatch table slots.
+func containsMutableData(t types.Type, seen map[*types.Named]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	switch u := t.(type) {
+	case *types.Signature:
+		return false
+	case *types.Map, *types.Slice, *types.Pointer, *types.Chan, *types.Interface:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	case *types.Array:
+		return containsMutableData(u.Elem(), seen)
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if containsMutableData(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Tuple:
+		for i := range u.Len() {
+			if containsMutableData(u.At(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Named:
+		if seen[u] {
+			return false
+		}
+		seen[u] = true
+		defer delete(seen, u)
+		base := u
+		if u.TypeArgs().Len() > 0 {
+			args := u.TypeArgs()
+			for i := range args.Len() {
+				if containsMutableData(args.At(i), seen) {
+					return true
+				}
+			}
+			base = u.Origin()
+		}
+		return containsMutableData(base.Underlying(), seen)
+	}
+	return false
 }

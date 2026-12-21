@@ -28,6 +28,87 @@ func (n *Settle) Pos() int { return n.At }
 // Kind returns the action of the statement.
 func (n *Settle) Kind() statements.Kind { return n.Action }
 
+type settleDelayMode uint8
+
+const (
+	settleDelayNone settleDelayMode = iota
+	settleDelayOptional
+	settleDelayRequired
+)
+
+var settleDelayModes = statements.NewTable(statements.Cases[settleDelayMode]{
+	Nak:                    settleDelayOptional,
+	Defer:                  settleDelayRequired,
+	Select:                 settleDelayNone,
+	Explain:                settleDelayNone,
+	Insert:                 settleDelayNone,
+	Update:                 settleDelayNone,
+	Delete:                 settleDelayNone,
+	TruncateTable:          settleDelayNone,
+	SetAutoIncrement:       settleDelayNone,
+	Emit:                   settleDelayNone,
+	Cancel:                 settleDelayNone,
+	Ack:                    settleDelayNone,
+	Term:                   settleDelayNone,
+	InsertIntoDeadLetters:  settleDelayNone,
+	RedriveFromDeadLetters: settleDelayNone,
+	DeleteFromDeadLetters:  settleDelayNone,
+	SeekConsumer:           settleDelayNone,
+	TruncateStream:         settleDelayNone,
+	TruncateQueue:          settleDelayNone,
+	TriggerSchedule:        settleDelayNone,
+	PurgeTenant:            settleDelayNone,
+	FenceTenant:            settleDelayNone,
+	UnfenceTenant:          settleDelayNone,
+	CreateSchema:           settleDelayNone,
+	DropSchema:             settleDelayNone,
+	CreateType:             settleDelayNone,
+	DropType:               settleDelayNone,
+	CreateTable:            settleDelayNone,
+	AlterTable:             settleDelayNone,
+	DropTable:              settleDelayNone,
+	CreateStream:           settleDelayNone,
+	AlterStream:            settleDelayNone,
+	DropStream:             settleDelayNone,
+	CreateQueue:            settleDelayNone,
+	AlterQueue:             settleDelayNone,
+	DropQueue:              settleDelayNone,
+	CreateConsumer:         settleDelayNone,
+	AlterConsumer:          settleDelayNone,
+	DropConsumer:           settleDelayNone,
+	CreateSchedule:         settleDelayNone,
+	AlterSchedule:          settleDelayNone,
+	DropSchedule:           settleDelayNone,
+	CreateRole:             settleDelayNone,
+	DropRole:               settleDelayNone,
+	Grant:                  settleDelayNone,
+	Revoke:                 settleDelayNone,
+	CreateToken:            settleDelayNone,
+	DropToken:              settleDelayNone,
+	CreateTokenIssuer:      settleDelayNone,
+	AlterTokenIssuer:       settleDelayNone,
+	DropTokenIssuer:        settleDelayNone,
+	StartJob:               settleDelayNone,
+	PauseJob:               settleDelayNone,
+	ResumeJob:              settleDelayNone,
+	KillJob:                settleDelayNone,
+	PauseConsumer:          settleDelayNone,
+	ResumeConsumer:         settleDelayNone,
+	PauseQueue:             settleDelayNone,
+	ResumeQueue:            settleDelayNone,
+	PauseSchedule:          settleDelayNone,
+	ResumeSchedule:         settleDelayNone,
+	PauseOutbox:            settleDelayNone,
+	ResumeOutbox:           settleDelayNone,
+	DropOutbox:             settleDelayNone,
+	KillQuery:              settleDelayNone,
+	AlterCluster:           settleDelayNone,
+	Begin:                  settleDelayNone,
+	Commit:                 settleDelayNone,
+	Rollback:               settleDelayNone,
+	ExtendOn:               settleDelayNone,
+})
+
 // settle parses ACK ON <target> <expression>, NAK ON <target> <expression>
 // [DELAY <expression>] [REASON <expression>], DEFER ON <target>
 // <expression> DELAY <expression> [REASON <expression>], or TERM ON
@@ -37,12 +118,13 @@ func (p *parser) settle(action statements.Kind) *Settle {
 	p.expectKeyword("ON")
 	s.Target = p.objectName("the name of a consumer or a queue")
 	s.Receipt = p.expr()
-	switch action {
-	case statements.Nak:
+	switch settleDelayModes.Get(action) {
+	case settleDelayNone:
+	case settleDelayOptional:
 		if p.acceptKeyword("DELAY") {
 			s.Delay = p.expr()
 		}
-	case statements.Defer:
+	case settleDelayRequired:
 		p.expectKeyword("DELAY")
 		s.Delay = p.expr()
 	}
@@ -164,6 +246,11 @@ func (n *SeekConsumer) Pos() int { return n.At }
 
 // Kind returns statements.SeekConsumer.
 func (*SeekConsumer) Kind() statements.Kind { return statements.SeekConsumer }
+
+func (*Settle) syntaxNode()       {}
+func (*ExtendOn) syntaxNode()     {}
+func (*Redrive) syntaxNode()      {}
+func (*SeekConsumer) syntaxNode() {}
 
 // seekConsumer parses SEEK CONSUMER <consumer> TO { EARLIEST | LATEST |
 // TIMESTAMP <expression> | SEQ <expression> }. In TIMESTAMP '<string>', the

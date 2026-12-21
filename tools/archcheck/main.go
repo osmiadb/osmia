@@ -297,6 +297,11 @@ func run(w io.Writer) (int, error) {
 		return 0, err
 	}
 	findings = append(findings, monolithFindings...)
+	typedFindings, err := checkDefsAndIfaceAsserts(".", tags)
+	if err != nil {
+		return 0, err
+	}
+	findings = append(findings, typedFindings...)
 	for _, f := range findings {
 		if _, err := fmt.Fprintln(w, f); err != nil {
 			return 0, err
@@ -306,6 +311,40 @@ func run(w io.Writer) (int, error) {
 		return 3, nil
 	}
 	return 0, nil
+}
+
+func checkDefsAndIfaceAsserts(rootDir string, buildTags []string) ([]string, error) {
+	var findings []string
+	seen := map[string]bool{}
+	usedAllow := map[ifaceAssertKey]bool{}
+	for _, tag := range buildTags {
+		pkgs, err := loadModulePackages(rootDir, tag)
+		if err != nil {
+			return nil, err
+		}
+		defsFindings, err := checkDefsTablesPkgs(rootDir, pkgs)
+		if err != nil {
+			return nil, err
+		}
+		ifaceFindings, used, err := checkIfaceAssertsPkgs(rootDir, pkgs, ifaceAssertAllowlist)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range used {
+			if v {
+				usedAllow[k] = true
+			}
+		}
+		for _, f := range slices.Concat(defsFindings, ifaceFindings) {
+			if !seen[f] {
+				seen[f] = true
+				findings = append(findings, f)
+			}
+		}
+	}
+	findings = append(findings, staleIfaceAssertAllowlistFindings(ifaceAssertAllowlist, usedAllow)...)
+	slices.Sort(findings)
+	return findings, nil
 }
 
 // root returns the first element of the path rel.

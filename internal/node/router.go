@@ -20,7 +20,7 @@ type nodeShard struct {
 	unit *shardUnit
 }
 
-var _ queryprocessor.ShardProcessor = nodeShard{}
+var _ queryprocessor.Shard = nodeShard{}
 
 func (s nodeShard) ID() ids.ShardID                 { return s.unit.id }
 func (s nodeShard) Storage() queryprocessor.Storage { return stateViews{s.unit.machine.Views()} }

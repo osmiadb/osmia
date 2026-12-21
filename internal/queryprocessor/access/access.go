@@ -439,32 +439,6 @@ func duplicateKey(t Table, which dberr.Msg) error {
 // definition of such a table.
 func Wrote(tx TableWriter, t Table) {
 	if !tx.Wrote(catalog.DescriptorKey(t.Def.ID)) {
-		tx.Require(tableExists{id: t.Def.ID, name: t.NameIdent})
+		tx.Require(txn.ObjectExists(t.Def.ID, t.Def.ID, catalog.KindTable, t.NameIdent))
 	}
-}
-
-// tableExists is the condition that the table with the object ID id, whose
-// name with its namespace is name, still exists at the commit. A
-// transaction that wrote rows of the table, which another transaction
-// dropped after its snapshot, fails with OBJECT_NOT_FOUND.
-type tableExists struct {
-	id   catalog.ObjectID
-	name dberr.Ident
-}
-
-var _ txn.WriteCondition = tableExists{}
-
-// Object returns the object ID of the table.
-func (c tableExists) Object() catalog.ObjectID { return c.id }
-
-// Check returns OBJECT_NOT_FOUND when state has no definition of the table.
-func (c tableExists) Check(state txn.State) error {
-	_, found, err := state.Get(catalog.DescriptorKey(c.id))
-	if err != nil {
-		return err
-	}
-	if !found {
-		return catalog.NotFound(catalog.ObjectTable, c.name)
-	}
-	return nil
 }

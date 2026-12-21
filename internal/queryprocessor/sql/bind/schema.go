@@ -31,6 +31,9 @@ type DropSchema struct {
 func (*CreateSchema) bound() {}
 func (*DropSchema) bound()   {}
 
+func (*CreateSchema) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
+func (*DropSchema) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
+
 // bindCreateSchema binds CREATE SCHEMA [IF NOT EXISTS] <namespace>. It reads
 // the name through Reads, so the transaction reads that the name is not
 // used. The namespace system has no name key and still exists, so its name

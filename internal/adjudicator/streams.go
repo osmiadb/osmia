@@ -1,7 +1,6 @@
 package adjudicator
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -599,38 +598,6 @@ func wantDLQ(l *kvstage.Loads, c ids.ObjectID, tenant keyspace.Tenant, items []c
 			l.WantPoint(key)
 		}
 	}
-}
-
-// droppedConsumers returns the Consumers whose state on the shard the
-// mutations delete with one range each, as the sync of the catalog writes the
-// drop of a Consumer, and the Streams whose events they delete with one range
-// each, as it writes the drop of a Stream.
-func droppedConsumers(mutations []logentry.Mutation) (out, streams []ids.ObjectID) {
-	for _, m := range mutations {
-		r, ok := m.(logentry.TableDeleteRange)
-		if !ok {
-			continue
-		}
-		kind, group, ok := keyspace.GroupID(r.Lower)
-		if !ok {
-			continue
-		}
-		id := ids.ObjectID(group)
-		switch kind {
-		case keys.ConsumerState:
-			span := consumerkey.ConsumerStateGroupSpan(id)
-			if bytes.Equal(r.Lower, span.Start) && bytes.Equal(r.Upper, span.End) {
-				out = append(out, id)
-			}
-		case keys.StreamEvent:
-			span := streamkey.StreamEventGroupSpan(id)
-			if bytes.Equal(r.Lower, span.Start) && bytes.Equal(r.Upper, span.End) {
-				streams = append(streams, id)
-			}
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out), streams
 }
 
 type runStream struct {

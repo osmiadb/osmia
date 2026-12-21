@@ -990,7 +990,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 				t.Fatalf("bitmap cutoff pagination did not terminate after %d pages (last token %q)", pages, tok)
 			}
 			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: 1})
+			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: pageScanLimit(t, 1)})
 			if err != nil {
 				t.Fatalf("page %d: %v", pages, err)
 			}
@@ -1004,6 +1004,20 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 			tok = res.NextPageToken
 		}
 	})
+}
+
+// pageScanLimit returns an access.PageScanLimit for tests, mapping n <= 0 to
+// DefaultPageScanLimit and validating positive byte cutoffs.
+func pageScanLimit(t testing.TB, n int64) access.PageScanLimit {
+	t.Helper()
+	if n <= 0 {
+		return access.DefaultPageScanLimit()
+	}
+	limit, err := access.BytesPageScanLimit(n)
+	if err != nil {
+		t.Fatalf("BytesPageScanLimit(%d): %v", n, err)
+	}
+	return limit
 }
 
 // paramSlots returns the named parameters of a request that sends the

@@ -350,7 +350,7 @@ func TestPagesReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 			for _, limit := range []int64{0, 4 << 10} {
 				name := fmt.Sprintf("%s used=%d limit=%d", sql, used, limit)
 				run := func(token string) orderRun {
-					req := PageRequest{Size: size, Token: token, ScanLimit: limit}
+					req := PageRequest{Size: size, Token: token, ScanLimit: pageScanLimit(t, limit)}
 					files := runOrderedPage(t, tbl, kv, proj, sql, req)
 					kvOnly := runOrderedPage(t, tbl, kv, empty, sql, req)
 					if !slices.Equal(files.rows, kvOnly.rows) || files.next != kvOnly.next || files.prev != kvOnly.prev {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -57,8 +58,9 @@ type PageRequest struct {
 	Size        uint32
 	Token       string
 	Fingerprint [sha256.Size]byte
-	// ScanLimit overrides access.PageScanMaxBytes when positive (used by unit tests).
-	ScanLimit int64
+	// ScanLimit configures the per-page scanned-byte cutoff policy; its zero
+	// value applies access.PageScanMaxBytes.
+	ScanLimit access.PageScanLimit
 }
 
 // PageTokens holds the opaque pagination tokens emitted by a paginated SELECT.

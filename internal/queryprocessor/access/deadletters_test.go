@@ -195,7 +195,7 @@ func TestScanDeadLetterPageCountsTheSizeOfEachEvent(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
 			tx, d := newDLQTxn(t, 10, keyspace.NoTenant())
-			got, res := dlqPageOf(t, tx, d, keyspace.NoTenant(), DeadLetterPageOptions{ScanLimit: c.limit}, 100)
+			got, res := dlqPageOf(t, tx, d, keyspace.NoTenant(), DeadLetterPageOptions{ScanLimit: mustBytesLimit(t, c.limit)}, 100)
 			if !slices.Equal(got, c.want) {
 				t.Errorf("the page has the events %v, want %v", got, c.want)
 			}
@@ -249,7 +249,7 @@ func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
 		{"forward after a boundary", at(2), 2, []uint64{3, 5}, codec.KeyAfter(key(2)), codec.KeyAfter(key(1))},
 		{"forward at a boundary", DeadLetterPageOptions{Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[3], ID: dlqEventID(3), Inclusive: true})}, 2, []uint64{3, 5}, key(3), codec.KeyAfter(key(1))},
 		{"forward to the end", at(5), 5, []uint64{1}, codec.KeyAfter(key(5)), whole.End},
-		{"forward cut off", with(at(4), func(o *DeadLetterPageOptions) { o.ScanLimit = 128 }), 5, []uint64{2, 3}, codec.KeyAfter(key(4)), codec.KeyAfter(key(3))},
+		{"forward cut off", with(at(4), func(o *DeadLetterPageOptions) { o.ScanLimit = mustBytesLimit(t, 128) }), 5, []uint64{2, 3}, codec.KeyAfter(key(4)), codec.KeyAfter(key(3))},
 		{"reverse before a boundary", with(at(1), func(o *DeadLetterPageOptions) { o.Reverse = true }), 2, []uint64{5, 3}, key(2), key(1)},
 		{"reverse at a boundary", DeadLetterPageOptions{Reverse: true, Boundary: opt.Some(DeadLetterBoundary{At: dlqAt[1], ID: dlqEventID(1), Inclusive: true})}, 2, []uint64{1, 5}, key(3), codec.KeyAfter(key(1))},
 		{"reverse to the start", with(at(3), func(o *DeadLetterPageOptions) { o.Reverse = true }), 5, []uint64{2, 4}, whole.Start, key(3)},

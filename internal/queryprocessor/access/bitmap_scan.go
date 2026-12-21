@@ -109,7 +109,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 			_, err := ScanPage(tx, acct, t, opts.KeyRange, src, PageScanOptions{
 				Reverse:    opts.OrderPKDesc,
 				LazyLinks:  opts.LazyLinks,
-				ScanLimit:  PageScanNoLimit,
+				ScanLimit:  UnlimitedPageScan(),
 				NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
 			}, func(row codec.Row, size int) (PageAction, error) {
 				more, err := fn(row, size)
@@ -131,7 +131,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 			Reverse:    opts.OrderPKDesc,
 			Where:      opts.Where,
 			LazyLinks:  opts.LazyLinks,
-			ScanLimit:  PageScanNoLimit,
+			ScanLimit:  UnlimitedPageScan(),
 			NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
 		}, func(row codec.Row, size int) (PageAction, error) {
 			more, err := fn(row, size)

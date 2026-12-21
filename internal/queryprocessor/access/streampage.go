@@ -67,16 +67,9 @@ type StreamPageOptions struct {
 	Reverse bool
 	// Boundary is the page-token boundary when present.
 	Boundary opt.Val[StreamBoundary]
-	// ScanLimit overrides PageScanMaxBytes when positive.
-	ScanLimit int64
-}
-
-// limit returns the scan bound of a page.
-func (o StreamPageOptions) limit() int64 {
-	if o.ScanLimit > 0 {
-		return o.ScanLimit
-	}
-	return pageScanLimit()
+	// ScanLimit selects the per-page scanned-byte cutoff policy. Its zero
+	// value applies PageScanMaxBytes (or the test-only small cutoff).
+	ScanLimit PageScanLimit
 }
 
 // ScanStreamPage reads a page of the events of the Stream s in the order of
@@ -215,9 +208,9 @@ type eventReader interface {
 // ScanStreamPage says. It records the read of the keys that it touched
 // through the source src.
 func scanEventPage(tx source.EventScanSource, src catalog.ReadSource, lower, upper []byte, opts StreamPageOptions, er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+	limitBytes, hasLimit := opts.ScanLimit.resolve().Get()
 	var (
 		res     PageScanResult
-		limit   = opts.limit()
 		mode    = PageContinue
 		scanned int
 	)
@@ -232,7 +225,7 @@ func scanEventPage(tx source.EventScanSource, src catalog.ReadSource, lower, upp
 		if err != nil {
 			return err
 		}
-		if scanned > 0 && res.ScannedBytes+size > limit {
+		if hasLimit && scanned > 0 && res.ScannedBytes+size > limitBytes {
 			res.HasMore, res.CutOff = true, true
 			return errPageStop
 		}

@@ -138,11 +138,12 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPage
 			Inclusive: tok.inclusive,
 		})
 	}
-	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (pageEnd, error) {
 		opts.Reverse = reverse
-		return access.ScanDeadLetterPage(r.tx.eventSource(), dp.Scan, r.acct, d, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		res, err := access.ScanDeadLetterPage(r.tx.eventSource(), dp.Scan, r.acct, d, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(codec.Row{Values: values}, size)
 		})
+		return scanPageEnd(res), err
 	}
 	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }

@@ -1006,15 +1006,26 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 				for pageNum := 0; ; pageNum++ {
 					var pageRows []codec.Row
 					res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
-						OrderIndexID: 2,
-						Desc:         desc,
-						NullsFirst:   nullsFirst,
-						PKDesc:       pkDesc,
-						Reverse:      false,
-						Boundary:     boundary,
-						Where:        where,
-						OrderSource:  namedSource("score"),
-						RowSource:    namedSource("rows"),
+						OrderIndexID:   2,
+						Desc:           desc,
+						NullsFirst:     nullsFirst,
+						PKDesc:         pkDesc,
+						Reverse:        false,
+						Boundary:       boundary,
+						OrderLower:     nil,
+						OrderUpper:     nil,
+						NullOrder:      NullOrderAll,
+						Where:          where,
+						LazyLinks:      nil,
+						OrderSource:    namedSource("score"),
+						RowSource:      namedSource("rows"),
+						ScanLimit:      DefaultPageScanLimit(),
+						Want:           opt.None[uint64](),
+						Residual:       false,
+						Columnar:       nil,
+						ThenBy:         nil,
+						ExtraNullWhere: nil,
+						Columns:        nil,
 					}, func(row codec.Row, _ int) (PageAction, error) {
 						pageRows = append(pageRows, row)
 						if len(pageRows) == pageSize {
@@ -1048,15 +1059,26 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 				for pageNum := 0; ; pageNum++ {
 					var pageRows []codec.Row
 					res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
-						OrderIndexID: 2,
-						Desc:         desc,
-						NullsFirst:   nullsFirst,
-						PKDesc:       pkDesc,
-						Reverse:      true,
-						Boundary:     boundary,
-						Where:        where,
-						OrderSource:  namedSource("score"),
-						RowSource:    namedSource("rows"),
+						OrderIndexID:   2,
+						Desc:           desc,
+						NullsFirst:     nullsFirst,
+						PKDesc:         pkDesc,
+						Reverse:        true,
+						Boundary:       boundary,
+						OrderLower:     nil,
+						OrderUpper:     nil,
+						NullOrder:      NullOrderAll,
+						Where:          where,
+						LazyLinks:      nil,
+						OrderSource:    namedSource("score"),
+						RowSource:      namedSource("rows"),
+						ScanLimit:      DefaultPageScanLimit(),
+						Want:           opt.None[uint64](),
+						Residual:       false,
+						Columnar:       nil,
+						ThenBy:         nil,
+						ExtraNullWhere: nil,
+						Columns:        nil,
 					}, func(row codec.Row, _ int) (PageAction, error) {
 						pageRows = append(pageRows, row)
 						if len(pageRows) == pageSize {
@@ -1093,12 +1115,26 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 	m.resetCounters()
 	var firstTwo []codec.Row
 	resLA, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
-		OrderIndexID: 2,
-		Desc:         false,
-		NullsFirst:   false,
-		PKDesc:       false,
-		OrderSource:  namedSource("score"),
-		RowSource:    namedSource("rows"),
+		OrderIndexID:   2,
+		Desc:           false,
+		NullsFirst:     false,
+		PKDesc:         false,
+		Reverse:        false,
+		Boundary:       nil,
+		OrderLower:     nil,
+		OrderUpper:     nil,
+		NullOrder:      NullOrderAll,
+		Where:          nil,
+		LazyLinks:      nil,
+		OrderSource:    namedSource("score"),
+		RowSource:      namedSource("rows"),
+		ScanLimit:      DefaultPageScanLimit(),
+		Want:           opt.None[uint64](),
+		Residual:       false,
+		Columnar:       nil,
+		ThenBy:         nil,
+		ExtraNullWhere: nil,
+		Columns:        nil,
 	}, func(row codec.Row, _ int) (PageAction, error) {
 		firstTwo = append(firstTwo, row)
 		if len(firstTwo) == 2 {
@@ -1145,15 +1181,26 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 	for {
 		var pageRows []codec.Row
 		res, err := ScanBitmapPage(source.TransactionalScan(m, m), statement(t), tbl, BitmapPageOptions{
-			OrderIndexID: 2,
-			Desc:         false,
-			NullsFirst:   false,
-			PKDesc:       false,
-			Boundary:     boundary,
-			Where:        whereOpen,
-			OrderSource:  namedSource("score"),
-			RowSource:    namedSource("rows"),
-			ScanLimit:    150, // tiny limit forcing multiple cutoffs (first row always processed)
+			OrderIndexID:   2,
+			Desc:           false,
+			NullsFirst:     false,
+			PKDesc:         false,
+			Reverse:        false,
+			Boundary:       boundary,
+			OrderLower:     nil,
+			OrderUpper:     nil,
+			NullOrder:      NullOrderAll,
+			Where:          whereOpen,
+			LazyLinks:      nil,
+			OrderSource:    namedSource("score"),
+			RowSource:      namedSource("rows"),
+			ScanLimit:      mustBytesLimit(t, 150), // tiny limit forcing multiple cutoffs (first row always processed)
+			Want:           opt.None[uint64](),
+			Residual:       false,
+			Columnar:       nil,
+			ThenBy:         nil,
+			ExtraNullWhere: nil,
+			Columns:        nil,
 		}, func(row codec.Row, _ int) (PageAction, error) {
 			pageRows = append(pageRows, row)
 			return PageContinue, nil
@@ -1471,7 +1518,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 // Verifies exact per-page byte accounting without double-counting 0-bitmap
 // table_row bytes, without charging lookahead probeBytes into ScannedBytes,
 // and without looking up table_row on rejected lazyProbes rows when
-// ScanLimit <= 0.
+// ScanLimit is UnlimitedPageScan.
 func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 	i64 := types.Of(types.Int64)
 	str := types.Of(types.String)
@@ -1530,7 +1577,22 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0, Access: scanplan.LinkColPKPrefix[catalog.ReadSource]{}}},
 			},
 			OrderIndexID: nameIdx,
-			ScanLimit:    2600,
+			Desc:         false,
+			NullsFirst:   false,
+			PKDesc:       false,
+			Reverse:      false,
+			Boundary:     nil,
+			OrderLower:   nil,
+			OrderUpper:   nil,
+			NullOrder:    NullOrderAll,
+			Where:        nil,
+			LazyLinks:    nil,
+			OrderSource:  nil,
+			RowSource:    nil,
+			ScanLimit:    mustBytesLimit(t, 2600),
+			Want:         opt.None[uint64](),
+			Residual:     false,
+			Columnar:     nil,
 		}
 		var emitted int
 		res, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, milestones, opts, func(_ codec.Row, _ types.Value, _ int) (PageAction, error) {
@@ -1631,13 +1693,30 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			},
 		}}
 
-		// Non-paginated (ScanLimit = PageScanNoLimit): rejected items must not trigger table_row lookups.
+		// Non-paginated (ScanLimit = UnlimitedPageScan()): rejected items must not trigger table_row lookups.
 		tx.resetCounters()
 		var gotIDs []int64
 		_, err = ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
-			OrderIndexID: grpIdx,
-			LazyLinks:    lazy,
-			ScanLimit:    PageScanNoLimit,
+			OrderIndexID:   grpIdx,
+			Desc:           false,
+			NullsFirst:     false,
+			PKDesc:         false,
+			Reverse:        false,
+			Boundary:       nil,
+			OrderLower:     nil,
+			OrderUpper:     nil,
+			NullOrder:      NullOrderAll,
+			Where:          nil,
+			LazyLinks:      lazy,
+			OrderSource:    nil,
+			RowSource:      nil,
+			ScanLimit:      UnlimitedPageScan(),
+			Want:           opt.None[uint64](),
+			Residual:       false,
+			Columnar:       nil,
+			ThenBy:         nil,
+			ExtraNullWhere: nil,
+			Columns:        nil,
 		}, func(row codec.Row, _ int) (PageAction, error) {
 			gotIDs = append(gotIDs, row.Values[0].AsInt64())
 			return PageContinue, nil
@@ -1664,9 +1743,26 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 
 		// Paginated lookahead: probeBytes from the lookahead row must not be charged into ScannedBytes.
 		res1, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
-			OrderIndexID: grpIdx,
-			LazyLinks:    lazy,
-			ScanLimit:    64 << 20,
+			OrderIndexID:   grpIdx,
+			Desc:           false,
+			NullsFirst:     false,
+			PKDesc:         false,
+			Reverse:        false,
+			Boundary:       nil,
+			OrderLower:     nil,
+			OrderUpper:     nil,
+			NullOrder:      NullOrderAll,
+			Where:          nil,
+			LazyLinks:      lazy,
+			OrderSource:    nil,
+			RowSource:      nil,
+			ScanLimit:      mustBytesLimit(t, 64<<20),
+			Want:           opt.None[uint64](),
+			Residual:       false,
+			Columnar:       nil,
+			ThenBy:         nil,
+			ExtraNullWhere: nil,
+			Columns:        nil,
 		}, func(_ codec.Row, _ int) (PageAction, error) {
 			return PageLookahead, nil
 		})
@@ -1674,9 +1770,26 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			t.Fatalf("ScanBitmapPage lookahead: %v", err)
 		}
 		resStop, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
-			OrderIndexID: grpIdx,
-			LazyLinks:    lazy,
-			ScanLimit:    64 << 20,
+			OrderIndexID:   grpIdx,
+			Desc:           false,
+			NullsFirst:     false,
+			PKDesc:         false,
+			Reverse:        false,
+			Boundary:       nil,
+			OrderLower:     nil,
+			OrderUpper:     nil,
+			NullOrder:      NullOrderAll,
+			Where:          nil,
+			LazyLinks:      lazy,
+			OrderSource:    nil,
+			RowSource:      nil,
+			ScanLimit:      mustBytesLimit(t, 64<<20),
+			Want:           opt.None[uint64](),
+			Residual:       false,
+			Columnar:       nil,
+			ThenBy:         nil,
+			ExtraNullWhere: nil,
+			Columns:        nil,
 		}, func(_ codec.Row, _ int) (PageAction, error) {
 			return PageStop, nil
 		})
@@ -1694,9 +1807,26 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		// more: the items after it fail the probes.
 		var passed int
 		resLast, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, items, BitmapPageOptions{
-			OrderIndexID: grpIdx,
-			LazyLinks:    lazy,
-			ScanLimit:    64 << 20,
+			OrderIndexID:   grpIdx,
+			Desc:           false,
+			NullsFirst:     false,
+			PKDesc:         false,
+			Reverse:        false,
+			Boundary:       nil,
+			OrderLower:     nil,
+			OrderUpper:     nil,
+			NullOrder:      NullOrderAll,
+			Where:          nil,
+			LazyLinks:      lazy,
+			OrderSource:    nil,
+			RowSource:      nil,
+			ScanLimit:      mustBytesLimit(t, 64<<20),
+			Want:           opt.None[uint64](),
+			Residual:       false,
+			Columnar:       nil,
+			ThenBy:         nil,
+			ExtraNullWhere: nil,
+			Columns:        nil,
 		}, func(_ codec.Row, _ int) (PageAction, error) {
 			if passed++; passed == 2 {
 				return PageLookahead, nil

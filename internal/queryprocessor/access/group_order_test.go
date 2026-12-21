@@ -2,16 +2,16 @@ package access
 
 import (
 	"bytes"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
-	"slices"
-	"testing"
-
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"slices"
+	"testing"
 )
 
 func TestCrossLinkPageSkipOrderValue(t *testing.T) {
@@ -192,7 +192,17 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 				PKDesc:       tc.pkDesc,
 				Reverse:      tc.reverse,
 				Boundary:     tc.boundary,
-				ScanLimit:    PageScanNoLimit,
+				OrderLower:   nil,
+				OrderUpper:   nil,
+				NullOrder:    NullOrderAll,
+				Where:        nil,
+				LazyLinks:    nil,
+				OrderSource:  nil,
+				RowSource:    nil,
+				ScanLimit:    UnlimitedPageScan(),
+				Want:         opt.None[uint64](),
+				Residual:     false,
+				Columnar:     nil,
 			}, func(row codec.Row, _ types.Value, _ int) (PageAction, error) {
 				got = append(got, row.Values[0].AsInt64())
 				return PageContinue, nil
@@ -323,11 +333,34 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 		opts = CrossLinkPageOptions{
 			Hop:          hop,
 			OrderIndexID: grpIdx,
-			ScanLimit:    PageScanNoLimit,
+			Desc:         false,
+			NullsFirst:   false,
+			PKDesc:       false,
+			Reverse:      false,
+			Boundary:     nil,
+			OrderLower:   nil,
+			OrderUpper:   nil,
+			NullOrder:    NullOrderAll,
+			Where:        nil,
+			LazyLinks:    nil,
+			OrderSource:  nil,
+			RowSource:    nil,
+			ScanLimit:    UnlimitedPageScan(),
+			Want:         opt.None[uint64](),
+			Residual:     false,
+			Columnar:     nil,
 		}
 		lazyOpts = CrossLinkPageOptions{
 			Hop:          hop,
 			OrderIndexID: grpIdx,
+			Desc:         false,
+			NullsFirst:   false,
+			PKDesc:       false,
+			Reverse:      false,
+			Boundary:     nil,
+			OrderLower:   nil,
+			OrderUpper:   nil,
+			NullOrder:    NullOrderAll,
 			Where:        EqPred{IndexID: keepIdx, Value: types.Int64Value(1)},
 			LazyLinks: []AdaptiveLinkPred{{
 				Link: BitmapLinkExpr{
@@ -339,7 +372,12 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 					Target: BitmapTargetPred{Expr: EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}},
 				},
 			}},
-			ScanLimit: PageScanNoLimit,
+			OrderSource: nil,
+			RowSource:   nil,
+			ScanLimit:   UnlimitedPageScan(),
+			Want:        opt.None[uint64](),
+			Residual:    false,
+			Columnar:    nil,
 		}
 		return tx, origins, originRowPrefix, opts, lazyOpts
 	}

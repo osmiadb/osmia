@@ -975,7 +975,7 @@ func execScanWithPred(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, pred 
 
 	case PlanBitmap:
 		// A scan in the order of bitmap indexes (ScanBitmapPage with
-		// PageScanNoLimit), which takes the rows that a LIMIT wants.
+		// UnlimitedPageScan), which takes the rows that a LIMIT wants.
 		if len(sp.BMOrderCols) > 0 && !sp.OrderByKey {
 			res := shadowOrderScan(db, ten, sp, orderScanReq{
 				where:    where,
@@ -2492,7 +2492,7 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 	}, nil
 }
 
-// execBitmapKeyOrderPage models access.ScanBitmapPage + exec.runBitmapKeyOrderPage
+// execBitmapKeyOrderPage models access.ScanBitmapPage + exec.runKeyOrderPage
 // for a page of a scan in the order of bitmap indexes.
 func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[*Expr]*DynInSet, pageReq *ShadowPageReq, rec *readRecorder) (StepResult, error) {
 	stmt := ps.Spec

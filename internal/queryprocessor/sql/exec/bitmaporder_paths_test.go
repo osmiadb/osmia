@@ -337,7 +337,7 @@ func TestOrderPathsReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 			for _, limit := range []int64{0, cmp.Or(q.limit, 3<<10)} {
 				name := fmt.Sprintf("%s used=%d limit=%d", q.sql, used, limit)
 				run := func(token string) pathRun {
-					req := PageRequest{Size: 7, Token: token, ScanLimit: limit}
+					req := PageRequest{Size: 7, Token: token, ScanLimit: pageScanLimit(t, limit)}
 					files := runPath(t, kv, proj, q.sql, q.params, req, 0)
 					kvOnly := runPath(t, kv, empty, q.sql, q.params, req, 0)
 					if !slices.Equal(files.rows, kvOnly.rows) || files.next != kvOnly.next || files.prev != kvOnly.prev || files.reason != kvOnly.reason {
@@ -913,7 +913,7 @@ func TestResidualAndLinkScansReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 			for _, limit := range []int64{0, 2 << 10} {
 				name := fmt.Sprintf("%s used=%d limit=%d", q.sql, used, limit)
 				run := func(token string) pathRun {
-					req := PageRequest{Size: 7, Token: token, ScanLimit: limit}
+					req := PageRequest{Size: 7, Token: token, ScanLimit: pageScanLimit(t, limit)}
 					files := runPath(t, kv, proj, q.sql, nil, req, 0)
 					kvOnly := runPath(t, kv, empty, q.sql, nil, req, 0)
 					if !slices.Equal(files.rows, kvOnly.rows) || files.next != kvOnly.next || files.prev != kvOnly.prev || files.reason != kvOnly.reason {

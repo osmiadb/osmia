@@ -197,7 +197,7 @@ func TestTheTokenOfTheLargestKeysIsWithinItsKind(t *testing.T) {
 	id := strings.Repeat("y", 4000)
 	kv := orderKeyTable(t, []orderKeyRow{{id, 1, 0, 0}, {"b", 2, 1, 0}})
 	sql := "SELECT u FROM t WHERE p = 1 ORDER BY u" + strings.Repeat(", id", bind.MaxOrderItems-1)
-	p, run := runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, ScanLimit: 1})
+	p, run := runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, ScanLimit: pageScanLimit(t, 1)})
 	if kind := kindOfPage(p.(*plan.Select).Page); kind != tableUniquePage {
 		t.Fatalf("%s reads pages of the kind %d, want %d", sql, kind, tableUniquePage)
 	}
@@ -207,7 +207,7 @@ func TestTheTokenOfTheLargestKeysIsWithinItsKind(t *testing.T) {
 	if limit := largestTokenOf(largestTokens[tableUniquePage]...); len(run.next) > limit || len(run.next) < limit/2 {
 		t.Fatalf("the token has %d bytes, want at most the %d bytes of the largest token of its kind and more than half", len(run.next), limit)
 	}
-	_, last := runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, Token: run.next, ScanLimit: 1})
+	_, last := runOrderKeyPage(t, kv, sql, PageRequest{Size: 1, Token: run.next, ScanLimit: pageScanLimit(t, 1)})
 	if len(last.us) != 1 || last.us[0] != 2 || last.reason != (reasons.Error{}) {
 		t.Fatalf("the page after the token gives %v and fails with %v, want [2]", last.us, last.reason)
 	}

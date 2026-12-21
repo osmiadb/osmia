@@ -28,11 +28,10 @@ type orderBoundary struct {
 // orderPhaseOptions configures buildOrderPagePhases for one scalar bitmap
 // index column.
 type orderPhaseOptions struct {
-	orderLower       []scanplan.Bound[types.Value]
-	orderUpper       []scanplan.Bound[types.Value]
-	orderNullOnly    bool
-	orderExcludeNull bool
-	boundary         opt.Val[orderBoundary]
+	orderLower []scanplan.Bound[types.Value]
+	orderUpper []scanplan.Bound[types.Value]
+	nullOrder  NullOrderMode
+	boundary   opt.Val[orderBoundary]
 }
 
 // phaseWalk tracks one phase of the 0x00 forward entries of the ORDER BY
@@ -128,7 +127,7 @@ type GroupOrderWalker struct {
 	fwdPrefixLen int
 	orderSource  catalog.ReadSource
 	phases       []bitmapPagePhase
-	scanLimit    int64
+	scanLimit    opt.Val[int64]
 	// bEnc is the encoded boundary value of the first ORDER BY column, or nil
 	// when there is no boundary or the boundary skips its value group.
 	bEnc []byte
@@ -334,7 +333,7 @@ func (w *GroupOrderWalker) lookupPK(tableID ids.ObjectID, kt keyspace.Tenant, ri
 // checkGroupLimit returns errPageStop and marks CutOff when processing h's
 // 0x00 entry bytes would exceed scanLimit after at least one unit.
 func (w *GroupOrderWalker) checkGroupLimit(h *groupHeader) error {
-	if w.scanLimit > 0 && w.units > 0 && w.res.ScannedBytes+h.bytes > w.scanLimit {
+	if limit, limited := w.scanLimit.Get(); limited && w.units > 0 && w.res.ScannedBytes+h.bytes > limit {
 		w.res.HasMore, w.res.CutOff = true, true
 		return errPageStop
 	}
@@ -383,7 +382,7 @@ func (w *GroupOrderWalker) take(h *groupHeader, scanBytes, passBytes int64) erro
 		scanBytes += h.bytes + h.skipped + h.extraScan
 		passBytes += h.bytes + h.skipped + h.extraPass
 	}
-	if w.scanLimit > 0 && w.units > 0 && w.res.ScannedBytes+scanBytes > w.scanLimit {
+	if limit, limited := w.scanLimit.Get(); limited && w.units > 0 && w.res.ScannedBytes+scanBytes > limit {
 		if h != nil && h.charged {
 			if err := h.mark(w); err != nil {
 				return err
@@ -445,8 +444,17 @@ func buildOrderPagePhases(
 	effDesc, effNullsFirst bool,
 	opts orderPhaseOptions,
 ) (phases []bitmapPagePhase, boundaryEncVal []byte, err error) {
-	includeNull := !opts.orderExcludeNull
-	includeNonNull := !opts.orderNullOnly
+	var includeNull, includeNonNull bool
+	switch opts.nullOrder {
+	case NullOrderAll:
+		includeNull, includeNonNull = true, true
+	case NullOrderOnly:
+		includeNull = true
+	case NullOrderExclude:
+		includeNonNull = true
+	default:
+		return nil, nil, fmt.Errorf("invalid null order mode %d", opts.nullOrder)
+	}
 
 	var nonNullSpan keyspace.Span
 	if includeNonNull {

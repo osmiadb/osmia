@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -381,7 +382,12 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 				Fingerprint: exec.QueryFingerprint(parsed, params, tx.Tenant()),
 			}
 			if pageReq.CutoffAfter > 0 {
-				pr.ScanLimit = 1
+				limit, err := access.BytesPageScanLimit(1)
+				if err != nil {
+					_ = tx.Close()
+					return nil, exec.Result{}, fmt.Errorf("direct page scan limit: %w", err)
+				}
+				pr.ScanLimit = limit
 			}
 		}
 		res, err := exec.ExecutePage(tx, acct, p, &bind.ParamValues{Values: values, Omitted: omitted}, directExecLeader{}, pr)

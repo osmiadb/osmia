@@ -167,7 +167,7 @@ func TestScanStreamPageCountsPayloadAndHeaderBytes(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
 			tx, s := pageStream(t, keyspace.NoTenant(), 6, 10)
-			got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: c.limit}, 100)
+			got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: mustBytesLimit(t, c.limit)}, 100)
 			if !slices.Equal(got, c.want) {
 				t.Errorf("the page has the events %v, want %v", got, c.want)
 			}
@@ -189,7 +189,7 @@ func TestScanStreamPageCountsPayloadAndHeaderBytes(t *testing.T) {
 // limit exactly still ends with the lookahead, not with a cut off.
 func TestScanStreamPageLookaheadIsNotCounted(t *testing.T) {
 	tx, s := pageStream(t, keyspace.NoTenant(), 6, 10)
-	got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: 128}, 2)
+	got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: mustBytesLimit(t, 128)}, 2)
 	if !slices.Equal(got, []uint64{1, 2}) {
 		t.Fatalf("the page has the events %v, want [1 2]", got)
 	}
@@ -228,7 +228,7 @@ func TestScanStreamPageRecordsTheTouchedSpan(t *testing.T) {
 		{"forward after a boundary", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 2})}, 2, []uint64{3, 4}, key(3), codec.KeyAfter(key(5))},
 		{"forward at a boundary", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 2, Inclusive: true})}, 2, []uint64{2, 3}, key(2), codec.KeyAfter(key(4))},
 		{"forward to the end", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 4})}, 5, []uint64{5, 6}, key(5), whole.End},
-		{"forward cut off", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 1}), ScanLimit: 128}, 5, []uint64{2, 3}, key(2), codec.KeyAfter(key(3))},
+		{"forward cut off", StreamPageOptions{Boundary: opt.Some(StreamBoundary{Seq: 1}), ScanLimit: mustBytesLimit(t, 128)}, 5, []uint64{2, 3}, key(2), codec.KeyAfter(key(3))},
 		{"reverse before a boundary", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 5})}, 2, []uint64{4, 3}, key(2), key(5)},
 		{"reverse at a boundary", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 5, Inclusive: true})}, 2, []uint64{5, 4}, key(3), key(6)},
 		{"reverse to the start", StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 3})}, 5, []uint64{2, 1}, whole.Start, key(3)},
@@ -403,7 +403,7 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
 			tx, s := newScheduledTxn(t, 10, keyspace.NoTenant())
-			got, res := scheduledPageOf(t, tx, s, StreamRange{Tenant: keyspace.NoTenant()}, StreamPageOptions{ScanLimit: c.limit}, 100)
+			got, res := scheduledPageOf(t, tx, s, StreamRange{Tenant: keyspace.NoTenant()}, StreamPageOptions{ScanLimit: mustBytesLimit(t, c.limit)}, 100)
 			if !slices.Equal(got, c.want) {
 				t.Errorf("the page has the events %v, want %v", got, c.want)
 			}
@@ -511,7 +511,7 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		{"forward after a boundary", all, at(2), 2, []uint64{4, 3}, codec.KeyAfter(key(2)), codec.KeyAfter(key(6))},
 		{"forward at a boundary", all, with(at(4), incl), 2, []uint64{4, 3}, key(4), codec.KeyAfter(key(6))},
 		{"forward to the end", all, at(1), 5, []uint64{5}, codec.KeyAfter(key(1)), whole.End},
-		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 128 }), 5, []uint64{4, 3}, codec.KeyAfter(key(2)), codec.KeyAfter(key(3))},
+		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = mustBytesLimit(t, 128) }), 5, []uint64{4, 3}, codec.KeyAfter(key(2)), codec.KeyAfter(key(3))},
 		{"reverse before a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true }), 2, []uint64{6, 3}, key(4), key(1)},
 		{"reverse at a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true; incl(o) }), 2, []uint64{1, 6}, key(3), codec.KeyAfter(key(1))},
 		{"reverse to the start", all, with(at(3), func(o *StreamPageOptions) { o.Reverse = true }), 5, []uint64{4, 2}, whole.Start, key(3)},

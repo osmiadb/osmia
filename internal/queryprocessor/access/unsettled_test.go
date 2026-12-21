@@ -338,7 +338,7 @@ func TestScanUnsettledEndsAPageAtItsLimit(t *testing.T) {
 	tx, o := newUnsettledTxn(t, es, kt)
 	size := int64(len(tx.events[1001]))
 	var got int
-	res, err := ScanUnsettled(source.TransactionalEventScan(tx, tx), pageStatement(t), o, false, kt, UnsettledRange{AllStates: true}, UnsettledPageOptions{Paged: true, ScanLimit: 3*size + size/2}, func([]types.Value, int) (PageAction, error) {
+	res, err := ScanUnsettled(source.TransactionalEventScan(tx, tx), pageStatement(t), o, false, kt, UnsettledRange{AllStates: true}, UnsettledPageOptions{Paged: true, ScanLimit: mustBytesLimit(t, 3*size+size/2)}, func([]types.Value, int) (PageAction, error) {
 		got++
 		return PageContinue, nil
 	})
@@ -472,7 +472,7 @@ func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 				}
 				var got []uint64
 				emptyCutOff := 0
-				opts := UnsettledPageOptions{Paged: true, Reverse: reverse, ScanLimit: limit}
+				opts := UnsettledPageOptions{Paged: true, Reverse: reverse, ScanLimit: mustBytesLimit(t, limit)}
 				for pages := 0; ; pages++ {
 					if pages > len(c.es) {
 						t.Fatalf("%s, the limit %d, reverse %v: the pages do not end", c.what, limit, reverse)

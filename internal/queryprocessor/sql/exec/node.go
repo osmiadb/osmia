@@ -161,7 +161,7 @@ func orderedScanUnder(n plan.Node) (s *plan.Scan, residual bool) {
 		case *plan.Filter:
 			n, residual = x.Input, true
 		case *plan.Scan:
-			if x.Bitmap == nil || len(x.Bitmap.OrderBy) == 0 {
+			if x.Bitmap == nil || (len(x.Bitmap.OrderBy) == 0 && x.Bitmap.CrossLinkOrder == nil) {
 				return nil, false
 			}
 			return x, residual && !x.Bitmap.Exact

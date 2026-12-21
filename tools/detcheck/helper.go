@@ -84,6 +84,9 @@ func checkHelper(pass *analysis.Pass) error {
 	// sorted holds the identifiers of map iterators that sortedIterator
 	// finds.
 	sorted := map[*ast.Ident]bool{}
+	// checkedCallIdent holds callee identifiers already inspected as direct
+	// call expressions so *ast.Ident reports only uncalled method values.
+	checkedCallIdent := map[*ast.Ident]bool{}
 	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	filter := []ast.Node{(*ast.File)(nil), (*ast.GoStmt)(nil), (*ast.SelectStmt)(nil), (*ast.RangeStmt)(nil), (*ast.CallExpr)(nil), (*ast.Ident)(nil)}
 	insp.Nodes(filter, func(n ast.Node, push bool) bool {
@@ -110,9 +113,16 @@ func checkHelper(pass *analysis.Pass) error {
 				mapOrder(n.X, "ranges over a map")
 			}
 		case *ast.Ident:
+			if checkedCallIdent[n] {
+				break
+			}
 			switch {
 			case isFunc(pass, n, "maps", mapIterators) && !sorted[n]:
 				mapOrder(n, "uses maps."+n.Name+" other than as slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or slices.Sorted(maps.Values(m))")
+			case isMethod(pass, n, "reflect", "Value", reflectMapMethods):
+				mapOrder(n, "uses reflect.Value."+n.Name)
+			case isCryptoRandVar(pass, n):
+				report(n, "a test helper uses crypto/rand."+n.Name+", whose result no seed of the test fixes; draw from a rand.Rand that the seed of the test makes")
 			case !exemptRealTime && isFunc(pass, n, "time", realTimeFuncs):
 				report(n, "a test helper uses time."+n.Name+", which reads or waits on the clock")
 			case !exemptRealTime && isFunc(pass, n, "context", contextDeadlineFuncs):
@@ -129,6 +139,7 @@ func checkHelper(pass *analysis.Pass) error {
 			case isMethod(pass, id, "sync", "Map", []string{"Range"}):
 				mapOrder(n, "calls sync.Map.Range")
 			case isMethod(pass, id, "reflect", "Value", reflectMapMethods):
+				checkedCallIdent[id] = true
 				mapOrder(n, "calls reflect.Value."+id.Name)
 			case isFunc(pass, id, "reflect", []string{"Select"}):
 				report(n, "a test helper calls reflect.Select, which picks among the ready cases at random")

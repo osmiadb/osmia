@@ -44,16 +44,32 @@ type rowErrorStrict struct {
 	bufferQuery bool
 }
 
+// rowRunner supplies the working-memory account and query-node execution
+// callback needed by rowPipeline and writeEvents without exposing run.
+//
+//exhaustruct:enforce
+type rowRunner struct {
+	acct    *account.Statement
+	runNode func(n plan.Node, env *bind.Env, left []types.Value, out emit) error
+}
+
 // rowErrorSkipStream evaluates and applies each row in one pass, skipping
 // catchable row errors via rowErrorCollector. It is used when a statement with
-// ON ROW ERROR SKIP has no subqueries and no path expressions.
+// ON ROW ERROR SKIP cannot observe earlier writes from the same statement:
+//   - writeEvents (EMIT, EMIT ASYNC, and INSERT INTO dead_letters()) always
+//     selects rowErrorSkipStream{} because uncommitted stream, outbox, and
+//     DLQ events are invisible to SQL subqueries and path expressions before
+//     commit.
+//   - insertRowPipeline (INSERT and UPSERT) selects rowErrorSkipStream{} only
+//     when the statement has no subqueries and no path expressions.
 type rowErrorSkipStream struct{}
 
 // rowErrorSkipStaged evaluates every input row on the starting snapshot before
 // applying passing candidates in order, merging row errors from both passes.
-// It is used when a statement with ON ROW ERROR SKIP contains a subquery or a
-// path expression, so evaluating a row never reads rows written by the same
-// statement; buffered candidates count toward working memory.
+// It is used when insertRowPipeline (INSERT or UPSERT) with ON ROW ERROR SKIP
+// contains a subquery or a path expression, because SQL subqueries and paths
+// can observe uncommitted table rows written earlier by the same statement;
+// buffered candidates count toward working memory.
 type rowErrorSkipStaged struct{}
 
 func (rowErrorStrict) rowErrorMode()     {}
@@ -63,6 +79,17 @@ func (rowErrorSkipStaged) rowErrorMode() {}
 // rowPipeline unifies input row evaluation (operating on []bind.EvalExpr) and
 // ON ROW ERROR SKIP handling across INSERT, UPSERT, EMIT, EMIT ASYNC, and
 // INSERT INTO dead_letters().
+//
+// # Invariants
+//
+//   - Callers targeting uncommitted table rows (insertRowPipeline) must select
+//     rowErrorSkipStaged{} whenever subqueries or path expressions can observe
+//     earlier rows written by the same statement.
+//   - Callers targeting commit-staged event logs (writeEvents) always select
+//     rowErrorSkipStream{} because uncommitted stream, outbox, and DLQ events
+//     are invisible to SQL queries before commit.
+//
+//exhaustruct:enforce
 type rowPipeline struct {
 	input  rowInputSource
 	errors rowErrorMode
@@ -73,8 +100,8 @@ func noCommit(int, struct{}) error { return nil }
 // run evaluates each input row in order and passes it to apply. Errors from a
 // row or its input query are returned as *rowwrite.RowError carrying the input
 // row index (except structural plan mismatches, which return directly).
-func (p rowPipeline) run(r *run, env *bind.Env, apply func(index int, values []types.Value) error) ([]dberr.RowError, error) {
-	return p.runCommit(r, env, func(index int, values []types.Value) (opt.Val[struct{}], error) {
+func (p rowPipeline) run(rr rowRunner, env *bind.Env, apply func(index int, values []types.Value) error) ([]dberr.RowError, error) {
+	return p.runCommit(rr, env, func(index int, values []types.Value) (opt.Val[struct{}], error) {
 		return opt.None[struct{}](), apply(index, values)
 	}, noCommit)
 }
@@ -85,20 +112,20 @@ func (p rowPipeline) run(r *run, env *bind.Env, apply func(index int, values []t
 // statement. Errors from a row or its input query are returned as
 // *rowwrite.RowError carrying the input row index (except structural plan
 // mismatches, which return directly).
-func (p rowPipeline) runCommit[T any](r *run, env *bind.Env, apply func(index int, values []types.Value) (opt.Val[T], error), commit func(index int, val T) error) ([]dberr.RowError, error) {
+func (p rowPipeline) runCommit[T any](rr rowRunner, env *bind.Env, apply func(index int, values []types.Value) (opt.Val[T], error), commit func(index int, val T) error) ([]dberr.RowError, error) {
 	switch m := p.errors.(type) {
 	case rowErrorStrict:
-		return nil, p.runStrict(r, env, m.bufferQuery, apply, commit)
+		return nil, p.runStrict(rr, env, m.bufferQuery, apply, commit)
 	case rowErrorSkipStream:
-		return p.runSkipStream(r, env, apply, commit)
+		return p.runSkipStream(rr, env, apply, commit)
 	case rowErrorSkipStaged:
-		return p.runSkipStaged(r, env, apply, commit)
+		return p.runSkipStaged(rr, env, apply, commit)
 	default:
 		return nil, fmt.Errorf("unexpected row error mode %T", p.errors)
 	}
 }
 
-func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, apply func(int, []types.Value) (opt.Val[T], error), commit func(int, T) error) error {
+func (p rowPipeline) runStrict[T any](rr rowRunner, env *bind.Env, bufferQuery bool, apply func(int, []types.Value) (opt.Val[T], error), commit func(int, T) error) error {
 	n := 0
 	next := func(values []types.Value) error {
 		out, err := apply(n, values)
@@ -110,7 +137,7 @@ func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, a
 				return &rowwrite.RowError{Row: n, Err: err}
 			}
 		}
-		if err := r.acct.Pass(0); err != nil {
+		if err := rr.acct.Pass(0); err != nil {
 			return &rowwrite.RowError{Row: n, Err: err}
 		}
 		n++
@@ -130,7 +157,7 @@ func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, a
 		return nil
 	case queryRowSource:
 		if !bufferQuery {
-			err := r.rows(src.node, env, nil, func(values []types.Value, _ int) (bool, error) {
+			err := rr.runNode(src.node, env, nil, func(values []types.Value, _ int) (bool, error) {
 				if err := next(values); err != nil {
 					return false, err
 				}
@@ -141,10 +168,10 @@ func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, a
 			}
 			return err
 		}
-		held := r.acct.Scope()
+		held := rr.acct.Scope()
 		defer held.Release()
 		var rows [][]types.Value
-		err := r.rows(src.node, env, nil, func(values []types.Value, _ int) (bool, error) {
+		err := rr.runNode(src.node, env, nil, func(values []types.Value, _ int) (bool, error) {
 			if err := held.Hold(account.RowMemorySize(0, values)); err != nil {
 				return false, err
 			}
@@ -165,9 +192,9 @@ func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, a
 	}
 }
 
-func (p rowPipeline) runSkipStream[T any](r *run, env *bind.Env, apply func(int, []types.Value) (opt.Val[T], error), commit func(int, T) error) ([]dberr.RowError, error) {
-	evaluated := rowErrorCollector{acct: r.acct}
-	err := p.eachEvaluated(r, env, func(i int, values []types.Value, err error) error {
+func (p rowPipeline) runSkipStream[T any](rr rowRunner, env *bind.Env, apply func(int, []types.Value) (opt.Val[T], error), commit func(int, T) error) ([]dberr.RowError, error) {
+	evaluated := rowErrorCollector{acct: rr.acct}
+	err := p.eachEvaluated(rr, env, func(i int, values []types.Value, err error) error {
 		var out opt.Val[T]
 		if err == nil {
 			out, err = apply(i, values)
@@ -181,21 +208,21 @@ func (p rowPipeline) runSkipStream[T any](r *run, env *bind.Env, apply func(int,
 				return err
 			}
 		}
-		return r.acct.Pass(0)
+		return rr.acct.Pass(0)
 	})
 	return evaluated.recorded, err
 }
 
-func (p rowPipeline) runSkipStaged[T any](r *run, env *bind.Env, apply func(int, []types.Value) (opt.Val[T], error), commit func(int, T) error) ([]dberr.RowError, error) {
-	evaluated := rowErrorCollector{acct: r.acct}
-	held := r.acct.Scope()
+func (p rowPipeline) runSkipStaged[T any](rr rowRunner, env *bind.Env, apply func(int, []types.Value) (opt.Val[T], error), commit func(int, T) error) ([]dberr.RowError, error) {
+	evaluated := rowErrorCollector{acct: rr.acct}
+	held := rr.acct.Scope()
 	defer held.Release()
 	type candidate struct {
 		row    int
 		values []types.Value
 	}
 	var candidates []candidate
-	err := p.eachEvaluated(r, env, func(i int, values []types.Value, err error) error {
+	err := p.eachEvaluated(rr, env, func(i int, values []types.Value, err error) error {
 		if err != nil {
 			return evaluated.Add(uint32(i), err)
 		}
@@ -203,12 +230,12 @@ func (p rowPipeline) runSkipStaged[T any](r *run, env *bind.Env, apply func(int,
 			return err
 		}
 		candidates = append(candidates, candidate{row: i, values: values})
-		return r.acct.Pass(0)
+		return rr.acct.Pass(0)
 	})
 	if err != nil {
 		return nil, err
 	}
-	applied := rowErrorCollector{acct: r.acct}
+	applied := rowErrorCollector{acct: rr.acct}
 	for _, c := range candidates {
 		out, err := apply(c.row, c.values)
 		if err != nil {
@@ -226,7 +253,7 @@ func (p rowPipeline) runSkipStaged[T any](r *run, env *bind.Env, apply func(int,
 	return mergeRowErrors(evaluated.recorded, applied.recorded)
 }
 
-func (p rowPipeline) eachEvaluated(r *run, env *bind.Env, fn func(int, []types.Value, error) error) error {
+func (p rowPipeline) eachEvaluated(rr rowRunner, env *bind.Env, fn func(int, []types.Value, error) error) error {
 	switch src := p.input.(type) {
 	case valuesRowSource:
 		for i, exprs := range src.rows {
@@ -242,7 +269,7 @@ func (p rowPipeline) eachEvaluated(r *run, env *bind.Env, fn func(int, []types.V
 			return fmt.Errorf("the query of a statement with ON ROW ERROR SKIP is the node %T, and not a Project of the elements of an unnest", src.node)
 		}
 		i := 0
-		err := r.rows(proj.Input, env, nil, func(elem []types.Value, _ int) (bool, error) {
+		err := rr.runNode(proj.Input, env, nil, func(elem []types.Value, _ int) (bool, error) {
 			values, err := evalRowValues(proj.Items, elem, env)
 			if err := fn(i, values, err); err != nil {
 				return false, err

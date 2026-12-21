@@ -13,11 +13,15 @@
 // A statement reads through a ReadContext, which has no method that writes
 // and is constructed only from a pure SnapshotContext (ReadOnly), a
 // multi-shard ShardedSnapshotContext (ShardedReadOnly), or a read-write Txn
-// (Transactional). The functions that run the nodes of a plan are methods of
-// run, which holds the ReadContext alone, so a node cannot write: a write
-// that a node calls fails to compile. A statement that writes runs through
-// writeRun, which Execute and ExecutePage make, and which holds the Txn as
-// well. A query runs through StreamPage, which takes a ReadContext alone.
+// (Transactional). Query nodes run on run, which holds the ReadContext and
+// delegates domain state to dedicated sub-executors (tableScanner,
+// pageExecutor, groupExecutor, sortExecutor, pathFollower, semiPlanner,
+// fenceState, cursorPool, subqueryRunner, and tableCache), so a node cannot
+// write: a write that a node calls fails to compile. Statements that write
+// dispatch from Execute and ExecutePage to narrow capability executors
+// (tableDML, eventDML, consumerDML, tenantAdmin, and ddlExecutor), each
+// holding only its own transaction capability interface. A query runs through
+// StreamPage, which takes a ReadContext alone.
 //
 // The plan holds no tenant ID: the requests of every tenant of a tenant
 // type share it. The executor gives each table, Stream, Queue, and DLQ
@@ -43,12 +47,16 @@
 // The plan of a query is a tree of nodes, and node.go dispatches each node
 // type at compile time via plan.NodeHandlers and plan.MatchNode. The functions
 // are in node.go (the dispatcher, and the nodes that no area owns),
-// scan.go, stream.go, join.go, and sort.go. row_pipeline.go unifies DML input
-// evaluation and ON ROW ERROR SKIP across INSERT, UPSERT, EMIT, EMIT ASYNC,
-// and INSERT INTO dead_letters(). stream.go also runs the
-// statements on the Streams, consumer_dml.go the settlements of the
-// deliveries. fenced_tenants.go checks the fences of the tenants that a read
-// of every tenant reads.
+// scan.go and scan_pred.go (tableScanner), page.go and page_order.go
+// (pageExecutor), stream.go (eventDML and stream scans), join.go, group.go
+// and colgroup.go (groupExecutor), and sort.go (sortExecutor).
+// row_pipeline.go unifies DML input evaluation and ON ROW ERROR SKIP across
+// INSERT, UPSERT, EMIT, EMIT ASYNC, and INSERT INTO dead_letters().
+// write.go and upsert.go hold tableDML, stream.go and schedule_dml.go hold
+// eventDML, consumer_dml.go and deadletters.go hold consumerDML, tenant.go
+// holds tenantAdmin, and ddlExecutor handles catalog DDL statements.
+// fenced_tenants.go checks the fences of the tenants that a read of every
+// tenant reads.
 //
 // A statement counts the rows that it holds in the account of the
 // statement: the rows that it sorts, the changes of an UPDATE, the rows that
@@ -428,55 +436,67 @@ func notSendable(kind statements.Kind, rpc statements.Rpc) error {
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s cannot send %s, which is a statement of the class %s%s", rpcMsg(rpc), dberr.IdentOf(kind), dberr.IdentOf(class), why))
 }
 
-// statement is one statement as it runs: what the runs of the statement
-// and of its subqueries share.
-type statement struct {
-	tx   ReadContext
-	lead Leader
-	// subqueries holds the node of each subquery of the statement, at the
-	// Index of its bind.SubqueryRef.
-	subqueries []plan.Node
-	// paths holds the LINK paths of the statement, at the Index of their
-	// bind.PathRef.
-	paths []*bind.Path
-	// subs holds what the statement keeps of its subqueries, and followed
-	// the last row of each of its paths, by the Index of their bind.PathRef.
-	subs      *bind.SubqueryCache
-	followed  map[int]*followed
-	pathBatch map[int]map[string]batchFollowed
-	// cursors holds the cursor of each scan, by the scanCursor of its node,
-	// and of each path, by the pathCursor of its Index.
-	cursors map[CursorKey]*cursor
-	// runs holds the run of each subquery that ran, at the Index of its
-	// bind.SubqueryRef, and sorts the buffers of each Sort that ran. A later
-	// run of the subquery or the Sort resets them.
-	runs  []*subRun
-	sorts map[*plan.Sort]*sortBuffer
-	// tables holds the Table of each definition of a table that the
-	// statement reads or writes, which Prepare made once for the
-	// statement, by the definition.
+// tableCache prepares and caches the codec.Table decoder for each table
+// definition used within one statement, scoped to the transaction tenant.
+//
+// # Invariants
+//
+//   - Each table definition is prepared once per statement cache; callers receive
+//     a value copy whose TableRef and Tenant match the request.
+//   - tableCache is not shared across concurrent shard workers.
+//
+//exhaustruct:enforce
+type tableCache struct {
+	tenant tenant.Key
 	tables map[*catalog.Table]codec.Table
-	// bucketsMade is the number of the buckets that the runs of the Groups
-	// with FILL of the statement made, which MaxFillBuckets bounds.
-	bucketsMade int
-	// wants holds the rows that a Limit takes from each scan in the order
-	// of bitmap indexes under it, while the Limit runs.
-	wants map[*plan.Scan]scanWant
-	// lacksLate holds each scan that gave a row without the value of a late
-	// column, which a Materialize above the scan reads (access/colscan).
-	lacksLate map[*plan.Scan]bool
-	// fences is what the reads of every tenant of the statement know of
-	// the fences of the tenants.
-	fences *fences
-	// semis holds the choice of the statement for each semi-join that it
-	// met, and owned the semi-joins of its scans, which it chooses for
-	// (semijoin.go).
-	semis map[bind.SemiJoinID]*semiState
-	owned map[bind.SemiJoinID]bool
-	// tenantFill is the value of the tenant column that an INSERT, an EMIT,
-	// or an INSERT INTO dead_letters() fills with the tenant ID of the
-	// transaction, which fillTenant sets before the statement writes.
-	tenantFill types.Value
+}
+
+func newTableCache(tn tenant.Key) *tableCache {
+	return &tableCache{tenant: tn, tables: map[*catalog.Table]codec.Table{}}
+}
+
+// table returns the Table of t with the decoder of its rows, in the tenant
+// of the transaction: the plan holds no tenant, so that it serves the
+// requests of every tenant. The statement prepares the decoder once for
+// each definition, and each scan and write of the statement, and each run
+// of its subqueries, uses it.
+func (tc *tableCache) table(t catalog.TableRef) codec.Table {
+	p, ok := tc.tables[t.Def]
+	if !ok {
+		p = codec.Prepare(t)
+		tc.tables[t.Def] = p
+	}
+	p.TableRef = t
+	p.Tenant = tc.tenant
+	if defectOn(defectIgnoresTenant) {
+		p.Tenant = tenant.Key{}
+	}
+	return p
+}
+
+// streamInTenant returns ref scoped to tn, as tableCache.table does for a
+// table.
+func streamInTenant(ref catalog.StreamRef, tn tenant.Key) catalog.StreamRef {
+	ref.Tenant = tn
+	return ref
+}
+
+// fillTenant returns the value of the tenant column of def, the columns of
+// the table or of the events name, that has the tenant ID tn, when fills is
+// true: the statement fills that column in each row that it writes. It fails
+// with TENANT_MISMATCH when no value of the column has the tenant ID, such as
+// "007" for an INT64 column, before the statement writes a row.
+func fillTenant(tn tenant.Key, def *catalog.ColumnSchema, name dberr.Ident, fills bool) (opt.Val[types.Value], error) {
+	if !fills {
+		return opt.None[types.Value](), nil
+	}
+	pos, _ := def.ColumnIndex(def.TenantColumn)
+	col := def.Columns[pos]
+	v, ok := tn.Value(col.Type.ValueType().Kind())
+	if !ok {
+		return opt.None[types.Value](), dberr.NewMsg(reasons.TenantMismatch, dberr.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", dberr.IdentOf(col), dberr.IdentOf(col.Type), name))
+	}
+	return opt.Some(v), nil
 }
 
 // scanWant is the most rows that a Limit takes from a scan under it, and
@@ -486,73 +506,41 @@ type scanWant struct {
 	residual bool
 }
 
-// newStatement returns the statement that runs in tx, with the leader
-// lead, and whose subqueries have the nodes subqueries. The results that it
-// keeps of its subqueries count in the account acct of the statement.
-func newStatement(tx ReadContext, acct *account.Statement, lead Leader, subqueries []plan.Node) *statement {
-	return &statement{
-		tx: tx, lead: lead, subqueries: subqueries,
-		subs: bind.NewSubqueryCache(acct), followed: map[int]*followed{}, cursors: map[CursorKey]*cursor{},
-		runs: make([]*subRun, len(subqueries)), sorts: map[*plan.Sort]*sortBuffer{},
-		tables:    map[*catalog.Table]codec.Table{},
-		wants:     map[*plan.Scan]scanWant{},
-		lacksLate: map[*plan.Scan]bool{},
-		fences:    &fences{},
-	}
-}
-
-// table returns the Table of t with the decoder of its rows, in the tenant
-// of the transaction: the plan holds no tenant, so that it serves the
-// requests of every tenant. The statement prepares the decoder once for
-// each definition, and each scan and write of the statement, and each run
-// of its subqueries, uses it.
-func (s *statement) table(t catalog.TableRef) codec.Table {
-	p, ok := s.tables[t.Def]
-	if !ok {
-		p = codec.Prepare(t)
-		s.tables[t.Def] = p
-	}
-	p.TableRef = t
-	p.Tenant = s.tx.Tenant()
-	if defectOn(defectIgnoresTenant) {
-		p.Tenant = tenant.Key{}
-	}
-	return p
-}
-
-// stream returns s in the tenant of the transaction, as table does for a
-// table.
-func (s *statement) stream(ref catalog.StreamRef) catalog.StreamRef {
-	ref.Tenant = s.tx.Tenant()
-	return ref
-}
-
-// fillTenant sets tenantFill to the value of the tenant column of def, the
-// columns of the table or of the events name, that has the tenant ID of the
-// transaction, when fills is true: the statement fills that column in each
-// row that it writes. It fails with TENANT_MISMATCH when no value of the
-// column has the tenant ID, such as "007" for an INT64 column, before the
-// statement writes a row.
-func (s *statement) fillTenant(def *catalog.ColumnSchema, name dberr.Ident, fills bool) error {
-	if !fills {
-		return nil
-	}
-	pos, _ := def.ColumnIndex(def.TenantColumn)
-	col := def.Columns[pos]
-	v, ok := s.tx.Tenant().Value(col.Type.ValueType().Kind())
-	if !ok {
-		return dberr.NewMsg(reasons.TenantMismatch, dberr.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", dberr.IdentOf(col), dberr.IdentOf(col.Type), name))
-	}
-	s.tenantFill = v
-	return nil
-}
-
-// run is a run of a statement, or of a subquery of it: the statement, and
-// the account of the run.
+// run coordinates the execution of query plan nodes for a statement or one of
+// its subqueries. Each piece of mutable domain state is owned by its narrow
+// sub-executor rather than stored directly on run.
+//
+// # Invariants
+//
+//   - run holds only ReadContext and cannot issue writes.
+//   - acct is the working-memory account of this query level (the root statement
+//     account or a child scope released when a subquery finishes).
+//   - All sub-executors sharing statement-wide state (tables, cursors, fences,
+//     paths, semis, scanner.wants, scanner.lacksLate, groups.bucketsMade,
+//     sorts.sorts, sub.subs, sub.runs) run on a single goroutine; cross-shard
+//     workers build isolated runs via newIsolatedRun.
+//
+//exhaustruct:enforce
 type run struct {
-	*statement
-	// acct is the account of the statement, or of the run of the subquery.
-	acct *account.Statement
+	tx      ReadContext
+	acct    *account.Statement
+	lead    Leader
+	tables  *tableCache
+	cursors *cursorPool
+	fences  *fenceState
+	paths   *pathFollower
+	semis   *semiPlanner
+	sub     *subqueryRunner
+	scanner *tableScanner
+	pages   *pageExecutor
+	groups  *groupExecutor
+	sorts   *sortExecutor
+}
+
+// rowRunner returns the narrow row-source runner needed by rowPipeline and
+// writeEvents without exposing run to DML executors.
+func (r *run) rowRunner() rowRunner {
+	return rowRunner{acct: r.acct, runNode: r.rows}
 }
 
 // newRun returns the run of the plan p of a statement in tx, with the
@@ -565,24 +553,184 @@ type run struct {
 // table that a path reads.
 func newRun(tx ReadContext, uses SchemaUseRecorder, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
 	useTables(uses, p)
-	r := &run{statement: newStatement(tx, acct, lead, plan.Subqueries(p)), acct: acct}
-	r.paths = plan.Paths(p)
-	r.fences.setPlan(p, acct)
-	r.ownSemis(p)
-	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r}
+	excluding := false
+	if s, ok := p.(*plan.Select); ok {
+		excluding = s.ExcludingFenced
+	}
+	r := newIsolatedRun(tx, acct, lead, plan.Subqueries(p), plan.Paths(p), newTableCache(tx.Tenant()), excluding)
+	r.semis.own(p)
+	queries := &queryRunner{subqueryRunner: r.sub, pathFollower: r.paths, semiPlanner: r.semis}
+	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: queries}
 	if params != nil {
 		env.Params, env.Omitted = params.Values, params.Omitted
 	}
 	return r, env
 }
 
-// writeRun is the run of a statement that can write: its run, which reads,
-// and the Txn through which it writes. Only Execute and ExecutePage make one,
-// so the functions that run the nodes of a query, which are methods of run,
-// cannot write.
-type writeRun struct {
-	*run
-	tx Txn
+// newIsolatedRun builds a fresh run whose sub-executors own clean statement
+// state scoped to tx and acct. tables may be shared only when called on the
+// same goroutine with the same tenant.
+func newIsolatedRun(tx ReadContext, acct *account.Statement, lead Leader, subqueries []plan.Node, paths []*bind.Path, tables *tableCache, excludingFenced bool) *run {
+	cursors := &cursorPool{tx: tx, cursors: map[CursorKey]*cursor{}}
+	fences := &fenceState{tx: tx, acct: acct, excluding: excludingFenced, sets: nil}
+	pathFollow := &pathFollower{
+		tx:        tx,
+		acct:      acct,
+		tables:    tables,
+		cursors:   cursors,
+		paths:     paths,
+		followed:  map[int]*followed{},
+		pathBatch: nil,
+	}
+	r := &run{
+		tx:      tx,
+		acct:    acct,
+		lead:    lead,
+		tables:  tables,
+		cursors: cursors,
+		fences:  fences,
+		paths:   pathFollow,
+		semis:   nil,
+		sub:     nil,
+		scanner: nil,
+		pages:   nil,
+		groups:  nil,
+		sorts:   nil,
+	}
+	pull := func(subIdx int, env *bind.Env, scope *account.Statement, fn func(row []types.Value, size int) (bool, error)) (err error) {
+		pr := newIsolatedRun(tx.unrecorded(), scope, lead, subqueries, paths, tables, excludingFenced)
+		defer func() {
+			err = errors.Join(err, pr.cursors.close())
+		}()
+		penv := *env
+		penv.Outer, penv.Queries, penv.Work = nil, &queryRunner{subqueryRunner: pr.sub, pathFollower: pr.paths, semiPlanner: pr.semis}, scope
+		return pr.rows(subqueries[subIdx], &penv, nil, fn)
+	}
+	r.semis = &semiPlanner{tx: tx, acct: acct, tables: tables, semis: nil, owned: nil, pull: pull}
+	r.scanner = &tableScanner{
+		tx:        tx,
+		acct:      acct,
+		tables:    tables,
+		cursors:   cursors,
+		fences:    fences,
+		semis:     r.semis,
+		wants:     map[*plan.Scan]scanWant{},
+		lacksLate: map[*plan.Scan]bool{},
+	}
+	r.pages = &pageExecutor{
+		tx:      tx,
+		acct:    acct,
+		tables:  tables,
+		scanner: r.scanner,
+		paths:   pathFollow,
+		semis:   r.semis,
+	}
+	bucketsMade := 0
+	hasSubqueries := len(subqueries) > 0
+	r.groups = &groupExecutor{
+		tx:              tx,
+		acct:            acct,
+		lead:            lead,
+		scanner:         r.scanner,
+		hasSubqueries:   hasSubqueries,
+		excludingFenced: excludingFenced,
+		bucketsMade:     &bucketsMade,
+		runRows:         r.rows,
+	}
+	sortBuffers := map[*plan.Sort]*sortBuffer{}
+	r.sorts = &sortExecutor{
+		tx:              tx,
+		acct:            acct,
+		lead:            lead,
+		sorts:           sortBuffers,
+		hasSubqueries:   hasSubqueries,
+		excludingFenced: excludingFenced,
+		runRows:         r.rows,
+	}
+	r.sub = &subqueryRunner{
+		acct:       acct,
+		subqueries: subqueries,
+		subs:       bind.NewSubqueryCache(acct),
+		runs:       make([]*subRun, len(subqueries)),
+		newSubRun:  func(scope *account.Statement) *subRun { return r.newChildSubRun(scope) },
+	}
+	return r
+}
+
+// newChildSubRun creates a child run sharing r's statement-scoped caches and
+// planners while binding working-memory accounting to scope.
+func (r *run) newChildSubRun(scope *account.Statement) *subRun {
+	child := &run{
+		tx:      r.tx,
+		acct:    scope,
+		lead:    r.lead,
+		tables:  r.tables,
+		cursors: r.cursors,
+		fences:  r.fences,
+		paths:   r.paths,
+		semis:   r.semis,
+		sub:     nil,
+		scanner: nil,
+		pages:   nil,
+		groups:  nil,
+		sorts:   nil,
+	}
+	child.scanner = &tableScanner{
+		tx:        r.tx,
+		acct:      scope,
+		tables:    r.tables,
+		cursors:   r.cursors,
+		fences:    r.fences,
+		semis:     r.semis,
+		wants:     r.scanner.wants,
+		lacksLate: r.scanner.lacksLate,
+	}
+	child.pages = &pageExecutor{
+		tx:      r.tx,
+		acct:    scope,
+		tables:  r.tables,
+		scanner: child.scanner,
+		paths:   r.paths,
+		semis:   r.semis,
+	}
+	child.groups = &groupExecutor{
+		tx:              r.tx,
+		acct:            scope,
+		lead:            r.lead,
+		scanner:         child.scanner,
+		hasSubqueries:   r.groups.hasSubqueries,
+		excludingFenced: r.groups.excludingFenced,
+		bucketsMade:     r.groups.bucketsMade,
+		runRows:         child.rows,
+	}
+	child.sorts = &sortExecutor{
+		tx:              r.tx,
+		acct:            scope,
+		lead:            r.lead,
+		sorts:           r.sorts.sorts,
+		hasSubqueries:   r.sorts.hasSubqueries,
+		excludingFenced: r.sorts.excludingFenced,
+		runRows:         child.rows,
+	}
+	child.sub = &subqueryRunner{
+		acct:       scope,
+		subqueries: r.sub.subqueries,
+		subs:       r.sub.subs,
+		runs:       r.sub.runs,
+		newSubRun:  r.sub.newSubRun,
+	}
+	queries := &queryRunner{subqueryRunner: child.sub, pathFollower: r.paths, semiPlanner: r.semis}
+	sr := &subRun{
+		run:     *child,
+		queries: queries,
+		env:     bind.Env{},
+		frame:   bind.Frame{},
+		fn:      nil,
+		hold:    nil,
+		busy:    false,
+	}
+	sr.hold = sr.holdRow
+	return sr
 }
 
 // queryOnly is the record of the uses of a query: a query does not commit,
@@ -911,18 +1059,17 @@ func columnIDs(def *catalog.ColumnSchema, pos []int) []catalog.ColumnID {
 // transaction must not commit.
 func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (Result, error) {
 	r, env := newRun(Transactional(tx), tx, acct, p, params, lead)
-	w := &writeRun{run: r, tx: tx}
-	res, err := w.execute(p, env)
-	if cerr := r.closeCursors(); cerr != nil {
+	res, err := execute(tx, r, p, env)
+	if cerr := r.cursors.close(); cerr != nil {
 		return Result{}, errors.Join(err, cerr)
 	}
 	return res, err
 }
 
-// execute runs the plan p of the statement of r in the Env env, as Execute
-// does.
-func (r *writeRun) execute(p plan.Plan, env *bind.Env) (Result, error) {
-	tx, acct := r.tx, r.acct
+// execute runs the plan p of the statement in tx and r in the Env env,
+// constructing the narrow write sub-executor for each statement kind.
+func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
+	acct := r.acct
 	switch p := p.(type) {
 	case *plan.Select:
 		res := collected{acct: acct, rows: [][]types.Value{}}
@@ -934,82 +1081,82 @@ func (r *writeRun) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.Explain:
 		return explain(tx, acct, p)
 	case *plan.Insert:
-		return r.insert(p, env)
+		return newTableDML(tx, r).insert(p, env)
 	case *plan.Update:
-		return r.update(p, env)
+		return newTableDML(tx, r).update(p, env)
 	case *plan.Delete:
-		return r.delete(p, env)
+		return newTableDML(tx, r).delete(p, env)
 	case *plan.TruncateTable:
-		return r.truncateTable(p)
+		return newTableDML(tx, r).truncateTable(p)
 	case *plan.SetAutoIncrement:
-		return r.setAutoIncrement(p, env)
+		return newTableDML(tx, r).setAutoIncrement(p, env)
 	case *plan.PurgeTenant:
-		return r.purgeTenant(p)
+		return newTenantAdmin(tx).purgeTenant(p)
 	case *plan.FenceTenant:
-		return r.fenceTenant(p, env)
+		return newTenantAdmin(tx).fenceTenant(p, env)
 	case *plan.UnfenceTenant:
-		return r.unfenceTenant(p)
+		return newTenantAdmin(tx).unfenceTenant(p)
 	case *plan.CreateSchema:
-		return r.createSchema(p)
+		return ddlExecutor{tx: tx}.createSchema(p)
 	case *plan.DropSchema:
 		return Result{}, ddl.DropNamespace(tx, acct, p.ID, p.Name, p.Cascade)
 	case *plan.CreateType:
-		return r.createType(p)
+		return ddlExecutor{tx: tx}.createType(p)
 	case *plan.DropType:
 		return Result{}, ddl.DropType(tx, p.Namespace, p.Name, p.Full, p.ID)
 	case *plan.CreateTable:
-		return r.createTable(p)
+		return ddlExecutor{tx: tx}.createTable(p)
 	case *plan.DropTable:
 		return Result{}, ddl.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID)
 	case *plan.AlterTable:
-		return r.alterTable(p, env)
+		return ddlExecutor{tx: tx}.alterTable(p, env)
 	case *plan.CreateStream:
-		return r.createStream(p)
+		return ddlExecutor{tx: tx}.createStream(p)
 	case *plan.AlterStream:
-		return r.alterEvents(p, env)
+		return ddlExecutor{tx: tx}.alterEvents(p, env)
 	case *plan.DropStream:
 		if p.Kind == catalog.KindQueue {
 			return Result{}, ddl.DropQueue(tx, p.Namespace, p.Name, p.Full, p.ID)
 		}
 		return Result{}, ddl.DropStream(tx, p.Namespace, p.Name, p.Full, p.ID, p.Cascade)
 	case *plan.TruncateStream:
-		return r.truncateStream(p)
+		return newEventDML(tx, r).truncateStream(p)
 	case *plan.CreateQueue:
-		return r.createQueue(p)
+		return ddlExecutor{tx: tx}.createQueue(p)
 	case *plan.TruncateQueue:
-		return r.truncateQueue(p)
+		return newEventDML(tx, r).truncateQueue(p)
 	case *plan.Emit:
-		return r.emit(p, env)
+		return newEventDML(tx, r).emit(p, env)
 	case *plan.Cancel:
-		return r.cancel(p, env)
+		return newEventDML(tx, r).cancel(p, env)
 	case *plan.TriggerSchedule:
-		return r.triggerSchedule(p, env)
+		return newEventDML(tx, r).triggerSchedule(p, env)
 	case *plan.Settle:
-		return Result{}, r.settle(p, env)
+		return Result{}, newConsumerDML(tx, r).settle(p, env)
 	case *plan.InsertDeadLetters:
-		return r.insertDeadLetters(p, env)
+		return newConsumerDML(tx, r).insertDeadLetters(p, env)
 	case *plan.Redrive:
-		n, rows, err := r.takeDeadLetters(&p.DeadLetterMatch, true, p.Items != nil, env)
+		n, rows, err := newConsumerDML(tx, r).takeDeadLetters(&p.DeadLetterMatch, true, p.Items != nil, env)
 		if err != nil {
 			return Result{}, err
 		}
-		return r.returned(p.Returning, Result{MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, rows, env)
+		return returnedRows(acct, p.Returning, Result{MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, rows, env)
 	case *plan.DeleteDeadLetters:
-		n, rows, err := r.takeDeadLetters(&p.DeadLetterMatch, false, p.Items != nil, env)
+		n, rows, err := newConsumerDML(tx, r).takeDeadLetters(&p.DeadLetterMatch, false, p.Items != nil, env)
 		if err != nil {
 			return Result{}, err
 		}
-		return r.returned(p.Returning, Result{MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, rows, env)
+		return returnedRows(acct, p.Returning, Result{MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, rows, env)
 	case *plan.SeekConsumer:
-		return Result{}, r.seek(p, env)
+		return Result{}, newConsumerDML(tx, r).seek(p, env)
 	case *plan.CreateConsumer:
-		return r.createConsumer(p)
+		return ddlExecutor{tx: tx}.createConsumer(p)
 	case *plan.AlterConsumer:
 		return Result{}, ddl.AlterConsumer(tx, p.Full, p.Def)
 	case *plan.DropConsumer:
 		return Result{}, ddl.DropConsumer(tx, p.Namespace, p.Name, p.ID)
 	case *plan.CreateSchedule:
-		return r.createSchedule(p)
+		return ddlExecutor{tx: tx}.createSchedule(p)
 	case *plan.AlterSchedule:
 		return Result{}, ddl.AlterSchedule(tx, p.Full, p.Def)
 	case *plan.DropSchedule:

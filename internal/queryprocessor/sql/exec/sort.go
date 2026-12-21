@@ -34,17 +34,37 @@ type sortBuffer struct {
 	busy bool
 }
 
+// sortExecutor runs Sort and top-K Sort plan nodes, owns reusable per-node
+// sortBuffers, and coordinates cross-shard top-K scatter-merge.
+//
+// # Invariants
+//
+//   - Each Sort node holds at most one idle cached sortBuffer; recursive calls
+//     while busy allocate a separate buffer.
+//   - sortExecutor holds only ReadContext and never writes.
+//
+//exhaustruct:enforce
+type sortExecutor struct {
+	tx              ReadContext
+	acct            *account.Statement
+	lead            Leader
+	sorts           map[*plan.Sort]*sortBuffer
+	hasSubqueries   bool
+	excludingFenced bool
+	runRows         func(n plan.Node, env *bind.Env, left []types.Value, out emit) error
+}
+
 // sortBufferRows is the most rows for which a sortBuffer keeps its slices
 // for the next run.
 const sortBufferRows = 1024
 
 // sortBuffer returns the buffer of a run of the Sort n.
-func (r *run) sortBuffer(n *plan.Sort) *sortBuffer {
-	b := r.sorts[n]
+func (se *sortExecutor) sortBuffer(n *plan.Sort) *sortBuffer {
+	b := se.sorts[n]
 	if b == nil || b.busy {
 		b = &sortBuffer{}
-		if r.sorts[n] == nil {
-			r.sorts[n] = b
+		if se.sorts[n] == nil {
+			se.sorts[n] = b
 		}
 	}
 	b.busy = true
@@ -69,10 +89,10 @@ func (b *sortBuffer) release() {
 // when n stores them. It counts each row that it holds, plus fixed per-row
 // sort overhead and the keys of ORDER BY, in the working memory of the
 // statement.
-func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) error {
-	b := r.sortBuffer(n)
+func (se *sortExecutor) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) error {
+	b := se.sortBuffer(n)
 	defer b.release()
-	err := r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
+	err := se.runRows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		at := len(b.keys)
 		keySize := 0
 		computedKeySize := 0
@@ -94,7 +114,7 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 		}
 		rowSize := account.RowMemorySize(size, row)
 		heldSize := account.SortRowOverhead + rowSize + keySize
-		if err := r.acct.Hold(heldSize); err != nil {
+		if err := se.acct.Hold(heldSize); err != nil {
 			clear(b.keys[at:])
 			b.keys = b.keys[:at]
 			return false, err
@@ -106,7 +126,7 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 		return err
 	}
 	b.tmp = slices.Grow(b.tmp[:0], len(b.all))[:len(b.all)]
-	err = r.sortStable(b.all, b.tmp, func(a, b held) int {
+	err = sortStable(se.acct, b.all, b.tmp, func(a, b held) int {
 		return compareTuple(a.keys, b.keys, n.Keys)
 	})
 	if err != nil {
@@ -121,7 +141,7 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 		if err != nil || !more {
 			return err
 		}
-		if err := r.acct.Pass(0); err != nil {
+		if err := se.acct.Pass(0); err != nil {
 			return err
 		}
 	}
@@ -185,7 +205,7 @@ func (h *orderHeap[T]) take() []topRow[T]      { return h.rows.Take() }
 // heap, so the count ends at the same bytes for each input order.
 type topHeap[T any] struct {
 	orderHeap[T]
-	r     *run
+	acct  *account.Statement
 	scope *account.Statement
 	// sizes is a min-heap of the k largest sizes of the rows that came.
 	sizes heapx.Heap[int]
@@ -194,10 +214,10 @@ type topHeap[T any] struct {
 
 // newTopHeap returns the topHeap of the first k rows of the order of keys,
 // or of every row when k is negative, which counts its rows in scope.
-func newTopHeap[T any](r *run, keys []plan.OrderKey, k int64, scope *account.Statement) *topHeap[T] {
+func newTopHeap[T any](acct *account.Statement, keys []plan.OrderKey, k int64, scope *account.Statement) *topHeap[T] {
 	return &topHeap[T]{
 		orderHeap: newOrderHeap[T](keys, k, false),
-		r:         r,
+		acct:      acct,
 		scope:     scope,
 		sizes:     heapx.New(cmp.Less[int]),
 		vals:      make([]types.Value, len(keys)),
@@ -224,7 +244,7 @@ func (t *topHeap[T]) count(size int) error {
 // offer evaluates the keys for the row row, of the size size, and holds the
 // row with item when it is one of the first k rows of those that came.
 func (t *topHeap[T]) offer(item T, row []types.Value, size int, env *bind.Env) error {
-	if err := t.r.acct.Pass(0); err != nil {
+	if err := t.acct.Pass(0); err != nil {
 		return err
 	}
 	t.seq++
@@ -266,7 +286,7 @@ func (t *topHeap[T]) offer(item T, row []types.Value, size int, env *bind.Env) e
 func (t *topHeap[T]) sorted() ([]topRow[T], error) {
 	all := make([]topRow[T], t.rows.Len())
 	for i := len(all) - 1; i >= 0; i-- {
-		if err := t.r.acct.Pass(0); err != nil {
+		if err := t.acct.Pass(0); err != nil {
 			return nil, err
 		}
 		all[i], _ = t.rows.Pop()
@@ -324,15 +344,15 @@ func (p *pageHeap[T]) offer(item T, row, keys []types.Value, size int, admit fun
 // which a scan of a columnar projection changes, and the k largest rows do
 // not: the count only grows, and ends at the same bytes for each order, so
 // the statement fails at the limit for each order of its rows or for none.
-func (r *run) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, out emit) error {
-	scope := r.acct.Scope()
+func (se *sortExecutor) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, out emit) error {
+	scope := se.acct.Scope()
 	defer scope.Release()
 	var rows []held
 	var err error
-	if views := r.topShardViews(n, env, left); views != nil {
-		rows, err = r.topShards(n, k, env, views, scope)
+	if views := se.topShardViews(n, env, left); views != nil {
+		rows, err = se.topShards(n, k, env, views, scope)
 	} else {
-		rows, _, err = r.topRows(n, k, env, left, scope)
+		rows, _, err = se.topRows(n, k, env, left, scope)
 	}
 	if err != nil {
 		return err
@@ -346,7 +366,7 @@ func (r *run) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, 
 		if err != nil || !more {
 			return err
 		}
-		if err := r.acct.Pass(0); err != nil {
+		if err := se.acct.Pass(0); err != nil {
 			return err
 		}
 	}
@@ -356,9 +376,9 @@ func (r *run) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, 
 // topRows reads the rows of the input of the Sort n, and returns the first
 // k of the order of the sort, in that order, as sortTop says, and the sizes
 // of the k largest rows that it read, which it counts in scope.
-func (r *run) topRows(n *plan.Sort, k int64, env *bind.Env, left []types.Value, scope *account.Statement) ([]held, []int, error) {
-	top := newTopHeap[struct{}](r, n.Keys, k, scope)
-	err := r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
+func (se *sortExecutor) topRows(n *plan.Sort, k int64, env *bind.Env, left []types.Value, scope *account.Statement) ([]held, []int, error) {
+	top := newTopHeap[struct{}](se.acct, n.Keys, k, scope)
+	err := se.runRows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		return true, top.offer(struct{}{}, row, size, env)
 	})
 	if err != nil {
@@ -376,17 +396,17 @@ func (r *run) topRows(n *plan.Sort, k int64, env *bind.Env, left []types.Value, 
 }
 
 // sortStable sorts rows by cmp, and keeps the order of the rows that cmp
-// finds equal. It is a merge sort, which passes each comparison through the
-// account of the statement, and stops at the first failure of the account.
-// It uses tmp, a slice of the length of rows, for the merges.
-func (r *run) sortStable(rows, tmp []held, cmp func(a, b held) int) error {
+// finds equal. It is a merge sort, which passes each comparison through acct,
+// and stops at the first failure of acct. It uses tmp, a slice of the length
+// of rows, for the merges.
+func sortStable(acct *account.Statement, rows, tmp []held, cmp func(a, b held) int) error {
 	src, dst := rows, tmp
 	for width := 1; width < len(rows); width *= 2 {
 		for lo := 0; lo < len(rows); lo += 2 * width {
 			mid, hi := min(lo+width, len(rows)), min(lo+2*width, len(rows))
 			i, j, k := lo, mid, lo
 			for ; i < mid && j < hi; k++ {
-				if err := r.acct.Pass(0); err != nil {
+				if err := acct.Pass(0); err != nil {
 					return err
 				}
 				if cmp(src[j], src[i]) < 0 {

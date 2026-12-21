@@ -84,7 +84,16 @@ func TestAGroupOfShardsGivesTheResultOfOneShardWhereAPartDiffers(t *testing.T) {
 		if want.err != nil {
 			t.Fatalf("%s: the Group on one shard fails: %v", c.name, want.err)
 		}
-		sharded := &run{statement: newStatement(ShardedReadOnly(shardedTestSnap{testSnap: testSnap{tx: all}, views: viewsOf(t, parts)}), nil, nil, nil)}
+		sharded := &groupExecutor{
+			tx:              ShardedReadOnly(shardedTestSnap{testSnap: testSnap{tx: all}, views: viewsOf(t, parts)}),
+			acct:            nil,
+			lead:            nil,
+			scanner:         nil,
+			hasSubqueries:   false,
+			excludingFenced: false,
+			bucketsMade:     nil,
+			runRows:         nil,
+		}
 		views, _ := sharded.shardViews(withTenant(groupNode(t, all, c.sql)), nil)
 		got := runGroupOn(t, all, g, views, 0)
 		if got.err != nil {

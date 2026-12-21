@@ -116,7 +116,7 @@ func (c *TenantConstCache) Row() []types.Value { return c.row }
 // in the account that acct gives. Without EXCLUDING FENCED, it fails with
 // TENANT_FENCED when a fenced tenant is in the range. ok is false when the
 // scan reads no tenant.
-func (r *run) foldTenants(s *plan.Scan, left []types.Value, env *bind.Env, acct func() *account.Statement) (ts access.Tenants, ok bool, err error) {
+func (sc *tableScanner) foldTenants(s *plan.Scan, left []types.Value, env *bind.Env, acct func() *account.Statement) (ts access.Tenants, ok bool, err error) {
 	def := s.Table.Def
 	pos, _ := def.ColumnIndex(def.TenantColumn)
 	col := tenantColumnOf(def.Columns[pos])
@@ -124,18 +124,18 @@ func (r *run) foldTenants(s *plan.Scan, left []types.Value, env *bind.Env, acct 
 	if s.Fold != nil {
 		tr = s.Fold.Tenant
 	}
-	set, err := r.evalTenantRange(tr, col, left, env, acct)
+	set, err := sc.fences.evalTenantRange(tr, col, left, env, acct)
 	if err != nil || set.none {
 		return access.Tenants{}, false, err
 	}
-	fenced, err := r.admitTenants(col, set, acct)
+	fenced, err := sc.fences.admitTenants(col, set, acct)
 	if err != nil {
 		return access.Tenants{}, false, err
 	}
 	ts.Listed, ts.Keys = set.listed, set.ids
 	var cache *TenantConstCache
 	if s.Fold != nil && len(s.Fold.Filter) > 0 {
-		cache = NewTenantConstCache(s.Fold, col.kind, left, env, r.acct)
+		cache = NewTenantConstCache(s.Fold, col.kind, left, env, sc.acct)
 	}
 	bounded := len(set.lower)+len(set.upper) > 0
 	if cache == nil && !bounded && fenced.Len() == 0 {
@@ -208,12 +208,12 @@ func inBounds(v types.Value, lower, upper []scanplan.Bound[types.Value]) bool {
 // bounds of its ranges, for the row left: left itself when s settles
 // nothing for its tenant. skip is true when s reads no row: a term that is
 // constant within the tenant is FALSE or NULL.
-func (r *run) foldRow(s *plan.Scan, left []types.Value, env *bind.Env) (row []types.Value, skip bool, err error) {
+func (sc *tableScanner) foldRow(s *plan.Scan, left []types.Value, env *bind.Env) (row []types.Value, skip bool, err error) {
 	if s.Fold == nil {
 		return left, false, nil
 	}
-	cache := NewTenantConstCache(s.Fold, tenantKind(s), left, env, r.acct)
-	verdict, err := cache.Settle(r.table(s.Table.TableRef).Tenant)
+	cache := NewTenantConstCache(s.Fold, tenantKind(s), left, env, sc.acct)
+	verdict, err := cache.Settle(sc.tables.table(s.Table.TableRef).Tenant)
 	if err != nil || verdict == TenantSkip {
 		return nil, true, err
 	}

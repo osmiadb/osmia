@@ -27,10 +27,10 @@ import (
 // _emitted_at, _visible_at, _caused_by, or _scheduled_at without AT gets
 // its value from the commit: the result has Complete, which the commit
 // calls.
-func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Result, error) {
+func (d *eventDML) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Result, error) {
 	s := p.Schedule
-	r.tx.UseSchedule(s.ID, s.Schema, s.Object, s.NameIdent)
-	e := logentry.StreamEvent{EventID: r.lead.NewV7(), HasTick: true, Trigger: logentry.TickManual}
+	d.uses.UseSchedule(s.ID, s.Schema, s.Object, s.NameIdent)
+	e := logentry.StreamEvent{EventID: d.lead.NewV7(), HasTick: true, Trigger: logentry.TickManual}
 	atExpr, hasAt := p.At.Get()
 	atCommit := !hasAt
 	scheduledAt := types.Null()
@@ -43,7 +43,7 @@ func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Resu
 			return Result{}, dberr.New(reasons.InvalidValue, "AT of TRIGGER SCHEDULE is NULL; write the scheduled time of the tick, or leave AT out for the commit time")
 		}
 	}
-	first := r.tx.Emits()
+	first := d.tx.Emits()
 	var ret *eventReturning
 	var values []types.Value
 	if p.Items != nil {
@@ -51,16 +51,16 @@ func (r *writeRun) triggerSchedule(p *plan.TriggerSchedule, env *bind.Env) (Resu
 		if atCommit {
 			committed, slots = tickCommittedValues, tickCommitted
 		}
-		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, slots, committed, r.acct))
+		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, slots, committed, d.acct))
 		values = tickRow(e.EventID, scheduledAt)
 	}
 	if !atCommit {
 		e.ScheduledAt = scheduledAt.AsTimestamp().Micros()
 	}
-	if _, err := r.tx.Trigger(s.ID, s.Name, s.NameIdent, e, atCommit, access.EventWriteSize(e)); err != nil {
+	if _, err := d.tx.Trigger(s.ID, s.Name, s.NameIdent, e, atCommit, access.EventWriteSize(e)); err != nil {
 		return Result{}, err
 	}
-	access.WroteStream(r.tx, s.StreamRef)
+	access.WroteStream(d.precond, s.StreamRef)
 	res := Result{ChangedCount: opt.Some[uint64](1)}
 	if ret != nil {
 		if err := ret.add(values, env); err != nil {

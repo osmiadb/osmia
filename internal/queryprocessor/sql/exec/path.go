@@ -49,8 +49,29 @@ func sameKey(a, b []types.Value) bool {
 	return true
 }
 
-func (r *run) resolvePathTarget(p *bind.Path, tenantID string) (codec.Table, error) {
-	t := r.table(p.Target.TableRef)
+// pathFollower owns per-statement LINK path traversal caches (last followed
+// row per path and active multi-seek prefetch batch) and batched projection.
+//
+// # Invariants
+//
+//   - followed holds at most one cached target row per path index, accounted in
+//     a child scope of acct (the statement root account).
+//   - forget releases every cached row in followed and clears pathBatch after any
+//     table write so subsequent traversals observe uncommitted writes.
+//
+//exhaustruct:enforce
+type pathFollower struct {
+	tx        ReadContext
+	acct      *account.Statement
+	tables    *tableCache
+	cursors   *cursorPool
+	paths     []*bind.Path
+	followed  map[int]*followed
+	pathBatch map[int]map[string]batchFollowed
+}
+
+func (pf *pathFollower) resolvePathTarget(p *bind.Path, tenantID string) (codec.Table, error) {
+	t := pf.tables.table(p.Target.TableRef)
 	if t.EveryTenant() {
 		if tenantID == "" {
 			return codec.Table{}, fmt.Errorf("the path %s reads the table %s of every tenant with no tenant ID", p.Name, t.Name)
@@ -75,10 +96,10 @@ func (r *run) resolvePathTarget(p *bind.Path, tenantID string) (codec.Table, err
 // for its subqueries, so the expressions of one row that follow one path read
 // it once, and a later row with the same key reads nothing. The kept row
 // counts in the working memory of the statement.
-func (r *run) Follow(ref bind.PathRef, key []types.Value, tenantID string) ([]types.Value, bool, error) {
-	p := r.paths[ref.Index]
-	if batch := r.pathBatch[p.Index]; batch != nil {
-		if t, err := r.resolvePathTarget(p, tenantID); err == nil {
+func (pf *pathFollower) Follow(ref bind.PathRef, key []types.Value, tenantID string) ([]types.Value, bool, error) {
+	p := pf.paths[ref.Index]
+	if batch := pf.pathBatch[p.Index]; batch != nil {
+		if t, err := pf.resolvePathTarget(p, tenantID); err == nil {
 			if rk, err := t.ValuesKey(p.Key, key); err == nil {
 				if bf, ok := batch[string(rk)]; ok {
 					return bf.row, bf.found, nil
@@ -86,11 +107,11 @@ func (r *run) Follow(ref bind.PathRef, key []types.Value, tenantID string) ([]ty
 			}
 		}
 	}
-	last := r.followed[p.Index]
+	last := pf.followed[p.Index]
 	if last != nil && last.tenant == tenantID && sameKey(last.key, key) {
 		return last.row, last.found, nil
 	}
-	t, err := r.resolvePathTarget(p, tenantID)
+	t, err := pf.resolvePathTarget(p, tenantID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -101,10 +122,10 @@ func (r *run) Follow(ref bind.PathRef, key []types.Value, tenantID string) ([]ty
 	rng := access.Range{Key: p.Key, Columns: cols}
 	var row []types.Value
 	size, found := 0, false
-	c := r.claim(pathCursor(p.Index))
-	tx, err := r.reader(c)
+	c := pf.cursors.claim(pathCursor(p.Index))
+	tx, err := pf.cursors.reader(c)
 	if err == nil {
-		err = access.Scan(tx, r.acct, t, rng, pathColumns(p), plan.PathSource(p), func(read codec.Row, n int) (bool, error) {
+		err = access.Scan(tx, pf.acct, t, rng, pathColumns(p), plan.PathSource(p), func(read codec.Row, n int) (bool, error) {
 			row, size, found = read.Values, n, true
 			return false, nil
 		})
@@ -113,12 +134,12 @@ func (r *run) Follow(ref bind.PathRef, key []types.Value, tenantID string) ([]ty
 	if err != nil {
 		return nil, false, err
 	}
-	if err := r.acct.Pass(size); err != nil {
+	if err := pf.acct.Pass(size); err != nil {
 		return nil, false, err
 	}
 	if last == nil {
-		last = &followed{held: r.acct.Scope()}
-		r.followed[p.Index] = last
+		last = &followed{held: pf.acct.Scope()}
+		pf.followed[p.Index] = last
 	}
 	last.held.Release()
 	last.key, last.tenant, last.row, last.found = nil, "", nil, false
@@ -142,12 +163,12 @@ func pathColumns(p *bind.Path) []int {
 // forget drops the rows that the statement keeps of its paths, after it
 // writes: a later step of a path reads the row again, with the writes of
 // the statement.
-func (r *run) forget() {
-	for i, last := range r.followed {
+func (pf *pathFollower) forget() {
+	for i, last := range pf.followed {
 		last.held.Release()
-		delete(r.followed, i)
+		delete(pf.followed, i)
 	}
-	r.pathBatch = nil
+	pf.pathBatch = nil
 }
 
 func needsItemsBatch(items []bind.EvalExpr, storedItem []int) bool {
@@ -165,8 +186,8 @@ func needsItemsBatch(items []bind.EvalExpr, storedItem []int) bool {
 // prefetchPaths collects unconditional link-path targets across finalized rows,
 // groups by hop depth (shallow to deep), deduplicates and sorts distinct target
 // KV keys in ascending byte order, and reads each path in one forward cursor
-// multi-seek pass into r.pathBatch.
-func (r *run) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedItem []int, env *bind.Env, batchScope *account.Statement) (map[int]map[string]batchFollowed, bool, error) {
+// multi-seek pass into pf.pathBatch.
+func (pf *pathFollower) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedItem []int, env *bind.Env, batchScope *account.Statement) (map[int]map[string]batchFollowed, bool, error) {
 	if len(rows) == 0 {
 		return nil, false, nil
 	}
@@ -176,12 +197,12 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedI
 		if storedItem != nil && storedItem[j] >= 0 {
 			continue
 		}
-		for _, pf := range x.Prefetches() {
-			if pf.Path == nil || seenPath[pf.Path.Index] {
+		for _, pfe := range x.Prefetches() {
+			if pfe.Path == nil || seenPath[pfe.Path.Index] {
 				continue
 			}
-			seenPath[pf.Path.Index] = true
-			pfs = append(pfs, pf)
+			seenPath[pfe.Path.Index] = true
+			pfs = append(pfs, pfe)
 		}
 	}
 	if len(pfs) == 0 {
@@ -194,12 +215,12 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedI
 		return cmp.Compare(a.Path.Index, b.Path.Index)
 	})
 
-	prevBatch := r.pathBatch
+	prevBatch := pf.pathBatch
 	batch := make(map[int]map[string]batchFollowed, len(pfs))
 	for k, v := range prevBatch {
 		batch[k] = v
 	}
-	r.pathBatch = batch
+	pf.pathBatch = batch
 
 	type targetSeek struct {
 		rk   []byte
@@ -207,16 +228,16 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedI
 		vals []types.Value
 	}
 
-	for _, pf := range pfs {
-		p := pf.Path
+	for _, pfe := range pfs {
+		p := pfe.Path
 		seenKey := map[string]struct{}{}
 		seeks := make([]targetSeek, 0, len(rows))
 		for _, row := range rows {
-			keyVals, tenantID, ok, err := pf.KeyFn(row, env)
+			keyVals, tenantID, ok, err := pfe.KeyFn(row, env)
 			if err != nil || !ok {
 				continue
 			}
-			t, err := r.resolvePathTarget(p, tenantID)
+			t, err := pf.resolvePathTarget(p, tenantID)
 			if err != nil {
 				continue
 			}
@@ -238,11 +259,11 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedI
 			return bytes.Compare(a.rk, b.rk)
 		})
 		pathMap := make(map[string]batchFollowed, len(seeks))
-		c := r.claim(pathCursor(p.Index))
-		tx, err := r.reader(c)
+		c := pf.cursors.claim(pathCursor(p.Index))
+		tx, err := pf.cursors.reader(c)
 		if err != nil {
 			c.release()
-			r.pathBatch = prevBatch
+			pf.pathBatch = prevBatch
 			return nil, false, err
 		}
 		src := plan.PathSource(p)
@@ -254,24 +275,24 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []bind.EvalExpr, storedI
 			rng := access.Range{Key: p.Key, Columns: cols}
 			var targetRow []types.Value
 			size, found := 0, false
-			err = access.Scan(tx, r.acct, sk.t, rng, pathColumns(p), src, func(read codec.Row, n int) (bool, error) {
+			err = access.Scan(tx, pf.acct, sk.t, rng, pathColumns(p), src, func(read codec.Row, n int) (bool, error) {
 				targetRow, size, found = read.Values, n, true
 				return false, nil
 			})
 			if err != nil {
 				c.release()
-				r.pathBatch = prevBatch
+				pf.pathBatch = prevBatch
 				return nil, false, err
 			}
-			if err := r.acct.Pass(size); err != nil {
+			if err := pf.acct.Pass(size); err != nil {
 				c.release()
-				r.pathBatch = prevBatch
+				pf.pathBatch = prevBatch
 				return nil, false, err
 			}
 			charge := account.HashEntryOverhead + len(sk.rk) + account.RowMemorySize(size, targetRow)
 			if err := batchScope.Hold(charge); err != nil {
 				c.release()
-				r.pathBatch = prevBatch
+				pf.pathBatch = prevBatch
 				return nil, false, err
 			}
 			pathMap[string(sk.rk)] = batchFollowed{row: targetRow, found: found}
@@ -294,7 +315,7 @@ type batchSubResult struct {
 // query is not Volatile, so it gives them the same rows. It runs once for
 // them, unless it reads the row in a way that DedupSlots does not name, or a
 // value of one of the slots has more than one form, such as a JSON value.
-func (r *run) evalCorrelatedSubqueryBatch(item bind.EvalExpr, spec plan.CorrelatedBatchSpec, rows [][]types.Value, env *bind.Env, batchScope *account.Statement) ([]batchSubResult, error) {
+func (pf *pathFollower) evalCorrelatedSubqueryBatch(item bind.EvalExpr, spec plan.CorrelatedBatchSpec, rows [][]types.Value, env *bind.Env, batchScope *account.Statement) ([]batchSubResult, error) {
 	n := len(rows)
 	results := make([]batchSubResult, n)
 	if n == 0 {
@@ -347,7 +368,7 @@ func (r *run) evalCorrelatedSubqueryBatch(item bind.EvalExpr, spec plan.Correlat
 		}
 		prev = idx
 		if res.err != nil {
-			if perr := r.acct.Pass(0); perr != nil {
+			if perr := pf.acct.Pass(0); perr != nil {
 				return nil, perr
 			}
 			results[idx] = res
@@ -391,19 +412,19 @@ func sameSlots(a, b []types.Value, slots []int) bool {
 // projectBatch evaluates items over a finalized slice of input rows after
 // prefetching all unconditional link paths and correlated subqueries in
 // ascending key order, calling emitRow for each projected row in original order.
-func (r *run) projectBatch(rows [][]types.Value, sizes []int, orderVals [][]types.Value, items []bind.EvalExpr, correlated []opt.Val[plan.CorrelatedBatchSpec], storedItem []int, env *bind.Env, emitRow func(i int, vals []types.Value, size int) (bool, error)) (bool, error) {
+func (pf *pathFollower) projectBatch(rows [][]types.Value, sizes []int, orderVals [][]types.Value, items []bind.EvalExpr, correlated []opt.Val[plan.CorrelatedBatchSpec], storedItem []int, env *bind.Env, emitRow func(i int, vals []types.Value, size int) (bool, error)) (bool, error) {
 	if len(rows) == 0 {
 		return true, nil
 	}
-	batchScope := r.acct.Scope()
+	batchScope := pf.acct.Scope()
 	defer batchScope.Release()
 
-	prevBatch, installed, err := r.prefetchPaths(rows, items, storedItem, env, batchScope)
+	prevBatch, installed, err := pf.prefetchPaths(rows, items, storedItem, env, batchScope)
 	if err != nil {
 		return false, err
 	}
 	if installed {
-		defer func() { r.pathBatch = prevBatch }()
+		defer func() { pf.pathBatch = prevBatch }()
 	}
 
 	var subResults map[int][]batchSubResult
@@ -415,7 +436,7 @@ func (r *run) projectBatch(rows [][]types.Value, sizes []int, orderVals [][]type
 		if !ok {
 			continue
 		}
-		res, err := r.evalCorrelatedSubqueryBatch(x, spec, rows, env, batchScope)
+		res, err := pf.evalCorrelatedSubqueryBatch(x, spec, rows, env, batchScope)
 		if err != nil {
 			return false, err
 		}

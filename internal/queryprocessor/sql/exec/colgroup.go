@@ -32,8 +32,8 @@ import (
 // orderFree reports whether the run of the Group n, whose input reads the
 // rows of one table, gives the same groups and holds the same working
 // memory in any order of its rows: as shardViews says.
-func (r *run) orderFree(n *plan.Group) bool {
-	if len(r.subqueries) > 0 {
+func (ge *groupExecutor) orderFree(n *plan.Group) bool {
+	if ge.hasSubqueries {
 		return false
 	}
 	for _, k := range n.Keys {
@@ -54,7 +54,7 @@ func (r *run) orderFree(n *plan.Group) bool {
 // group of all, as feed does. done is false when it reads nothing: the
 // Group depends on the order of its rows, its input is another node, or
 // the transaction has no projection.
-func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *groups) (done bool, err error) {
+func (ge *groupExecutor) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *groups) (done bool, err error) {
 	if len(left) > 0 {
 		return false, nil
 	}
@@ -67,24 +67,24 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		s, _ = in.Input.(*plan.Scan)
 		cond = in.Cond
 	}
-	if s == nil || !n.InputFoldedPlain || !r.orderFree(n) || s.Bitmap == nil && len(s.Range.Columns) > 0 {
+	if s == nil || !n.InputFoldedPlain || !ge.orderFree(n) || s.Bitmap == nil && len(s.Range.Columns) > 0 {
 		return false, nil
 	}
-	if col, err := r.columnar(s, false, true); err != nil || col == nil {
+	if col, err := ge.scanner.columnar(s, false, true); err != nil || col == nil {
 		return err != nil, err
 	}
 	hook := &colHook{unordered: true}
 	var where *bind.BatchFilter
 	condExpr, hasCond := cond.Get()
 	if hasCond && s.Bitmap == nil {
-		if where, hook.zones, err = r.batchFilter(s, condExpr, env); err != nil {
+		if where, hook.zones, err = ge.scanner.batchFilter(s, condExpr, env); err != nil {
 			return true, err
 		}
 	}
-	fd := newColFeeder(r, n, env, all, s)
+	fd := newColFeeder(ge, n, env, all, s)
 	var eval colpart.Bitset
 	hook.batch = func(b *colscan.ColBatch) (bool, error) {
-		if err := r.acct.Pass(0); err != nil {
+		if err := ge.acct.Pass(0); err != nil {
 			return false, err
 		}
 		switch {
@@ -100,19 +100,19 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		}
 		return true, fd.batch(b, cond, &eval)
 	}
-	return true, r.scanCols(s, env, nil, hook, func(row codec.Row, _ int) (bool, error) {
+	return true, ge.scanner.scanCols(s, env, nil, hook, func(row codec.Row, _ int) (bool, error) {
 		ok, err := holds(cond, row.Values, env)
 		if err != nil || !ok {
 			return err == nil, err
 		}
-		return true, r.feedRow(n, env, all, row.Values)
+		return true, ge.feedRow(n, env, all, row.Values)
 	})
 }
 
 // colFeeder adds the rows of the batches of a columnar scan to the groups
 // of a Group.
 type colFeeder struct {
-	r   *run
+	ge  *groupExecutor
 	n   *plan.Group
 	env *bind.Env
 	all *groups
@@ -137,8 +137,8 @@ type colFeeder struct {
 }
 
 // newColFeeder returns the feeder of the Group n over the scan s.
-func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Scan) *colFeeder {
-	fd := &colFeeder{r: r, n: n, env: env, all: all, fast: true}
+func newColFeeder(ge *groupExecutor, n *plan.Group, env *bind.Env, all *groups, s *plan.Scan) *colFeeder {
+	fd := &colFeeder{ge: ge, n: n, env: env, all: all, fast: true}
 	for _, c := range s.Table.Def.Columns {
 		fd.def = append(fd.def, c.Type)
 	}
@@ -183,7 +183,7 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 // takes from the batch first, for all of them, and then adds each row of
 // Sel in order, so that a row that fails fails at its place.
 func (fd *colFeeder) batch(b *colscan.ColBatch, cond opt.Val[bind.EvalExpr], eval *colpart.Bitset) error {
-	r, n, env := fd.r, fd.n, fd.env
+	ge, n, env := fd.ge, fd.n, fd.env
 	fast := fd.load(b)
 	var taken colpart.Selection
 	if fast {
@@ -221,7 +221,7 @@ func (fd *colFeeder) batch(b *colscan.ColBatch, cond opt.Val[bind.EvalExpr], eva
 					continue
 				}
 			}
-			if err := r.feedRow(n, env, fd.all, values.Values); err != nil {
+			if err := ge.feedRow(n, env, fd.all, values.Values); err != nil {
 				return err
 			}
 			continue
@@ -312,7 +312,7 @@ func (fd *colFeeder) needsRow(i int) bool {
 // take adds the row i of the batch, whose keys and arguments compute
 // computed, to its group, as feedRow does.
 func (fd *colFeeder) take(i int) error {
-	r, n, env := fd.r, fd.n, fd.env
+	ge, n, env := fd.ge, fd.n, fd.env
 	keys := make([]types.Value, len(n.Keys))
 	for j, k := range fd.keys {
 		v, err := k.At(i)
@@ -321,7 +321,7 @@ func (fd *colFeeder) take(i int) error {
 		}
 		keys[j] = v
 	}
-	g, err := fd.all.find(r, keys, n.Aggregates)
+	g, err := fd.all.find(ge.acct, keys, n.Aggregates)
 	if err != nil {
 		return err
 	}
@@ -341,7 +341,7 @@ func (fd *colFeeder) take(i int) error {
 				continue
 			}
 		}
-		if err := g.take(r, fd.all.acct, j, a, v, env); err != nil {
+		if err := g.take(ge.acct, fd.all.acct, j, a, v, env); err != nil {
 			return err
 		}
 	}

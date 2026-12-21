@@ -109,8 +109,8 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 	if err := acct.Hold(others); err != nil {
 		t.Fatal(err)
 	}
-	r := &run{statement: newStatement(Transactional(tx), nil, &pageTestLeader{}, nil), acct: acct}
-	env := &bind.Env{Work: acct, Queries: r}
+	r := newIsolatedRun(Transactional(tx), acct, &pageTestLeader{}, nil, nil, newTableCache(tx.Tenant()), false)
+	env := &bind.Env{Work: acct, Queries: testQueriesOf(r)}
 	scope := acct.Scope()
 	defer scope.Release()
 	all := newGroups(scope)
@@ -124,15 +124,15 @@ func runGroupOn(t *testing.T, tx *pageTestTxn, n *plan.Group, views []ShardView,
 			}
 			mergers[j] = m
 		}
-		res.err = r.groupShards(n, env, views, mergers, &all)
+		res.err = r.groups.groupShards(n, env, views, mergers, &all)
 	} else {
-		res.err = r.feed(n, env, nil, &all)
+		res.err = r.groups.feed(n, env, nil, &all)
 	}
 	res.memory = scope.Memory()
 	if res.err != nil {
 		return res
 	}
-	res.err = r.passGroups(n, &all, func(row []types.Value, _ int) (bool, error) {
+	res.err = r.groups.passGroups(n, &all, func(row []types.Value, _ int) (bool, error) {
 		res.rows = append(res.rows, row)
 		return true, nil
 	})
@@ -277,11 +277,22 @@ func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 	r := rand.New(rand.NewPCG(25, 26))
 	all, parts := sketchTable(t, r, sketchRows(r), 2)
 	views := viewsOf(t, parts)
-	runOn := func(ctx ReadContext) *run { return &run{statement: newStatement(ctx, nil, nil, nil)} }
+	runOn := func(ctx ReadContext) *groupExecutor {
+		return &groupExecutor{
+			tx:              ctx,
+			acct:            nil,
+			lead:            nil,
+			scanner:         nil,
+			hasSubqueries:   false,
+			excludingFenced: false,
+			bucketsMade:     nil,
+			runRows:         nil,
+		}
+	}
 	sharded := ShardedReadOnly(shardedTestSnap{testSnap: testSnap{tx: all}, views: views})
 	for _, c := range []struct {
 		name   string
-		run    *run
+		run    *groupExecutor
 		g      *plan.Group
 		left   []types.Value
 		sharde bool
@@ -293,7 +304,16 @@ func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 		{"one view", runOn(ShardedReadOnly(shardedTestSnap{testSnap: testSnap{tx: all}, views: views[:1]})), withTenant(groupNode(t, all, sketchSQL)), nil, false},
 		{"DISTINCT", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(DISTINCT s) AS c FROM t")), nil, false},
 		{"a row of an item before", runOn(sharded), withTenant(groupNode(t, all, sketchSQL)), []types.Value{types.Int64Value(1)}, false},
-		{"a subquery", &run{statement: newStatement(sharded, nil, nil, []plan.Node{&plan.OneRow{}})}, withTenant(groupNode(t, all, sketchSQL)), nil, false},
+		{"a subquery", &groupExecutor{
+			tx:              sharded,
+			acct:            nil,
+			lead:            nil,
+			scanner:         nil,
+			hasSubqueries:   true,
+			excludingFenced: false,
+			bucketsMade:     nil,
+			runRows:         nil,
+		}, withTenant(groupNode(t, all, sketchSQL)), nil, false},
 		{"a sum of FLOAT64", runOn(sharded), withTenant(groupNode(t, all, "SELECT sum(x) AS s FROM t")), nil, false},
 		{"a min of STRING", runOn(sharded), withTenant(groupNode(t, all, "SELECT min(s) AS m FROM t")), nil, false},
 		{"a key of JSON", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(*) AS c FROM t GROUP BY CAST(s AS JSON)")), nil, false},

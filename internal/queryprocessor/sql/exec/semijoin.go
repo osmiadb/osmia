@@ -54,40 +54,62 @@ type semiState struct {
 	memo *access.SemiJoinMemo
 }
 
-// semi returns the state of the semi-join id in the statement of r.
-func (r *run) semi(id bind.SemiJoinID) *semiState {
-	if r.semis == nil {
-		r.semis = map[bind.SemiJoinID]*semiState{}
+// semiPlanner owns the per-statement semi-join strategy decisions and lazy
+// probe memos, and chooses between pullback and lazy probing before scans read
+// rows.
+//
+// # Invariants
+//
+//   - Each semi-join ID is decided at most once per statement and kept in semis.
+//   - Unowned semi-joins return SemiUnchosen; owned unchosen semi-joins transition
+//     to SemiLazy with a memo allocated in acct (the statement root account).
+//   - Candidate counts and PullUpTo always read through tx.unrecorded() so
+//     strategy selection records no OCC read.
+//
+//exhaustruct:enforce
+type semiPlanner struct {
+	tx     ReadContext
+	acct   *account.Statement
+	tables *tableCache
+	semis  map[bind.SemiJoinID]*semiState
+	owned  map[bind.SemiJoinID]bool
+	pull   func(subIdx int, env *bind.Env, scope *account.Statement, fn func(row []types.Value, size int) (bool, error)) error
+}
+
+// state returns the state of the semi-join id in the statement of sp.
+func (sp *semiPlanner) state(id bind.SemiJoinID) *semiState {
+	if sp.semis == nil {
+		sp.semis = map[bind.SemiJoinID]*semiState{}
 	}
-	st := r.semis[id]
+	st := sp.semis[id]
 	if st == nil {
 		st = &semiState{}
-		r.semis[id] = st
+		sp.semis[id] = st
 	}
 	return st
 }
 
-// ownSemis records the semi-joins of the scans of the plan p, which the
-// statement chooses for.
-func (r *run) ownSemis(p plan.Plan) {
+// own records the semi-joins of the scans of the plan p, which the statement
+// chooses for.
+func (sp *semiPlanner) own(p plan.Plan) {
 	for _, sc := range plan.Scans(p) {
 		for _, s := range sc.Semis {
-			if r.owned == nil {
-				r.owned = map[bind.SemiJoinID]bool{}
+			if sp.owned == nil {
+				sp.owned = map[bind.SemiJoinID]bool{}
 			}
-			r.owned[s.ID] = true
+			sp.owned[s.ID] = true
 		}
 	}
 }
 
-// setSemiLazy marks id as lazily probed with a memo unless the statement
-// already chose a mode for it.
-func (r *run) setSemiLazy(id bind.SemiJoinID) error {
-	st := r.semi(id)
+// setLazy marks id as lazily probed with a memo unless the statement already
+// chose a mode for it.
+func (sp *semiPlanner) setLazy(id bind.SemiJoinID) error {
+	st := sp.state(id)
 	if st.mode != bind.SemiUnchosen {
 		return nil
 	}
-	memo, err := access.NewSemiJoinMemo(r.acct)
+	memo, err := access.NewSemiJoinMemo(sp.acct)
 	if err != nil {
 		return err
 	}
@@ -99,31 +121,31 @@ func (r *run) setSemiLazy(id bind.SemiJoinID) error {
 // semi-join of a scan of the statement that has not chosen probes lazily,
 // which reads no inner row of a key that no row probes. A semi-join of no
 // scan of the statement has no choice.
-func (r *run) SemiMode(id bind.SemiJoinID, _ *bind.Env) (bind.SemiMode, error) {
-	st := r.semi(id)
-	if st.mode != bind.SemiUnchosen || !r.owned[id] {
+func (sp *semiPlanner) SemiMode(id bind.SemiJoinID, _ *bind.Env) (bind.SemiMode, error) {
+	st := sp.state(id)
+	if st.mode != bind.SemiUnchosen || !sp.owned[id] {
 		return st.mode, nil
 	}
-	err := r.setSemiLazy(id)
+	err := sp.setLazy(id)
 	return st.mode, err
 }
 
 // ProbeSemi reports whether the inner rows of the semi-join s have the key
 // key, through a run of its Probe for the row row in env. A statement that
 // probes s lazily keeps what each probe found in its memo.
-func (r *run) ProbeSemi(s bind.SemiJoinRef, key, row []types.Value, env *bind.Env) (bool, error) {
-	mode, err := r.SemiMode(s.ID, env)
+func (sp *semiPlanner) ProbeSemi(s bind.SemiJoinRef, key, row []types.Value, env *bind.Env) (bool, error) {
+	mode, err := sp.SemiMode(s.ID, env)
 	if err != nil {
 		return false, err
 	}
-	st := r.semi(s.ID)
+	st := sp.state(s.ID)
 	if mode == bind.SemiLazy {
 		if found, ok := st.memo.Get(key); ok {
-			return found, r.acct.Pass(0)
+			return found, sp.acct.Pass(0)
 		}
 	}
 	found := false
-	err = r.Run(s.Probe, s.ProbeFrame(key, row), env, func([]types.Value, int) (bool, error) {
+	err = env.Queries.Run(s.Probe, s.ProbeFrame(key, row), env, func([]types.Value, int) (bool, error) {
 		found = true
 		return false, nil
 	})
@@ -137,46 +159,46 @@ func (r *run) ProbeSemi(s bind.SemiJoinRef, key, row []types.Value, env *bind.En
 }
 
 // semiDriver is the access.SemiJoinDriver of the semi-join s of a scan,
-// whose leaf narrows the rows of the scan by the keys of its inner rows, or
-// is nil when the scan does not narrow by them. env is the Env of the level
-// of the scan, and left, acct, and rowSource what evalBitmapExpr takes for
-// leaf. pulled is the leaf of Pullback, which the scan holds in acct once,
-// whichever count or read of the scan asks for it.
+// whose evalLeaf lowers the leaf that narrows the rows of the scan by the keys
+// of its inner rows, or hasLeaf is false when the scan does not narrow by
+// them. env is the Env of the level of the scan. pulled is the leaf of
+// Pullback, which the scan holds in its scope once, whichever count or read of
+// the scan asks for it.
+//
+//exhaustruct:enforce
 type semiDriver struct {
-	r         *run
-	s         bind.SemiJoinRef
-	env       *bind.Env
-	leaf      plan.BitmapPredicate
-	left      []types.Value
-	acct      func() *account.Statement
-	rowSource catalog.ReadSource
-	pulled    access.BitmapPredicate
+	semis    *semiPlanner
+	s        bind.SemiJoinRef
+	env      *bind.Env
+	evalLeaf func() (access.BitmapPredicate, error)
+	hasLeaf  bool
+	pulled   access.BitmapPredicate
 }
 
 // PullUpTo counts the inner keys of the semi-join, up to limit + 1, in a
 // statement of its own whose reads record nothing. A statement that chose
 // before answers by its choice.
 func (d *semiDriver) PullUpTo(limit uint64) (bool, error) {
-	if mode := d.r.semi(d.s.ID).mode; mode != bind.SemiUnchosen {
+	if mode := d.semis.state(d.s.ID).mode; mode != bind.SemiUnchosen {
 		return mode == bind.SemiPullback, nil
 	}
-	return d.r.pullUpTo(d.s, limit, d.env)
+	return d.semis.pullUpTo(d.s, limit, d.env, d.semis.acct)
 }
 
 // Pullback makes the statement read the inner keys by Pull, which records
 // the read once, and returns the leaf of the scan for them.
 func (d *semiDriver) Pullback() (access.BitmapPredicate, error) {
-	st := d.r.semi(d.s.ID)
+	st := d.semis.state(d.s.ID)
 	if st.mode == bind.SemiUnchosen {
 		st.mode = bind.SemiPullback
 	}
 	if _, err := d.s.In.Values(d.env); err != nil {
 		return nil, err
 	}
-	if d.leaf == nil || d.pulled != nil {
+	if !d.hasLeaf || d.pulled != nil {
 		return d.pulled, nil
 	}
-	leaf, err := d.r.evalBitmapExpr(d.leaf, d.left, d.env, d.acct, d.rowSource)
+	leaf, err := d.evalLeaf()
 	d.pulled = leaf
 	return leaf, err
 }
@@ -184,15 +206,15 @@ func (d *semiDriver) Pullback() (access.BitmapPredicate, error) {
 // Lazy makes the statement probe the semi-join lazily, with a memo, unless
 // it chose before.
 func (d *semiDriver) Lazy() error {
-	return d.r.setSemiLazy(d.s.ID)
+	return d.semis.setLazy(d.s.ID)
 }
 
-// pendingSemis returns the semi-joins of the scan s that the statement has
-// not chosen for.
-func (r *run) pendingSemis(s *plan.Scan) []bind.SemiJoinRef {
+// pending returns the semi-joins of the scan s that the statement has not
+// chosen for.
+func (sp *semiPlanner) pending(s *plan.Scan) []bind.SemiJoinRef {
 	var pending []bind.SemiJoinRef
 	for _, sj := range s.Semis {
-		if r.semi(sj.ID).mode == bind.SemiUnchosen {
+		if sp.state(sj.ID).mode == bind.SemiUnchosen {
 			pending = append(pending, sj)
 		}
 	}
@@ -206,24 +228,25 @@ func (r *run) pendingSemis(s *plan.Scan) []bind.SemiJoinRef {
 // reads them all gives the candidates that it read.
 type semiCount func(limit uint64) (n uint64, known bool, err error)
 
-// chooseSemis makes the statement choose for the semi-joins pending, one by
-// one, in env: count counts the candidates of the scan with the pending
-// semi-joins that it has not chosen for left out, which it probes lazily
-// while it counts. A Pullback can narrow the candidates of the next
-// semi-join, so it counts them again for each.
-func (r *run) chooseSemis(pending []bind.SemiJoinRef, env *bind.Env, count semiCount) error {
+// choose makes the statement choose for the semi-joins pending, one by one,
+// in env: count counts the candidates of the scan with the pending semi-joins
+// that it has not chosen for left out, which it probes lazily while it counts.
+// A Pullback can narrow the candidates of the next semi-join, so it counts
+// them again for each.
+func (sp *semiPlanner) choose(pending []bind.SemiJoinRef, env *bind.Env, count semiCount) error {
 	for i, sj := range pending {
 		for _, p := range pending[i:] {
-			r.semi(p.ID).mode = bind.SemiLazy
+			sp.state(p.ID).mode = bind.SemiLazy
 		}
 		n, known, err := count(access.SemiNoLocalPullLimit)
 		for _, p := range pending[i:] {
-			r.semi(p.ID).mode = bind.SemiUnchosen
+			sp.state(p.ID).mode = bind.SemiUnchosen
 		}
 		if err != nil {
 			return err
 		}
-		if _, _, err := access.ChooseSemiJoin(&semiDriver{r: r, s: sj, env: env}, n, known); err != nil {
+		driver := &semiDriver{semis: sp, s: sj, env: env, evalLeaf: nil, hasLeaf: false, pulled: nil}
+		if _, _, err := access.ChooseSemiJoin(driver, n, known); err != nil {
 			return err
 		}
 	}
@@ -243,42 +266,41 @@ func rowCount(scan func(row func() bool) error) semiCount {
 	}
 }
 
-// chooseRangeSemis makes the statement choose for each semi-join of the
-// scan s by a key, when it has not chosen: by the number of the rows of s
-// in the ranges of its other conditions, for the row left of the items
-// before s in env. It counts them through a transaction whose reads record
-// nothing.
-func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) error {
-	pending := r.pendingSemis(s)
+// chooseRange makes the statement choose for each semi-join of the scan s by
+// a key, when it has not chosen: by the number of the rows of s in the ranges
+// of its other conditions, for the row left of the items before s in env. It
+// counts them through a transaction whose reads record nothing.
+func (sp *semiPlanner) chooseRange(s *plan.Scan, left []types.Value, env *bind.Env, acct *account.Statement) error {
+	pending := sp.pending(s)
 	if len(pending) == 0 {
 		return nil
 	}
-	return r.chooseSemis(pending, env, rowCount(func(row func() bool) error {
-		scope := r.acct.Scope()
+	return sp.choose(pending, env, rowCount(func(row func() bool) error {
+		scope := acct.Scope()
 		defer scope.Release()
 		rng, ok, err := values(s.Range, left, env, func() *account.Statement { return scope }, &rangeBuffer{})
 		if err != nil || !ok {
 			return err
 		}
-		return access.Scan(r.tx.unrecorded().scanSource(), scope, r.table(s.Table.TableRef), rng, []int{}, s, func(codec.Row, int) (bool, error) {
+		return access.Scan(sp.tx.unrecorded().scanSource(), scope, sp.tables.table(s.Table.TableRef), rng, []int{}, s, func(codec.Row, int) (bool, error) {
 			return row(), nil
 		})
 	}))
 }
 
-// choosePageRangeSemis makes the statement choose for each semi-join of the
-// scan of the page pp by a key, when it has not chosen, as chooseRangeSemis
-// does, by the rows of the page: past the boundary of tok when present, in
-// the reverse order of the key when reverse is true, up to the cutoff
-// scanLimit of the page.
-func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *bind.Env, tok opt.Val[decodedPageToken], reverse bool, scanLimit access.PageScanLimit) error {
+// choosePageRange makes the statement choose for each semi-join of the scan
+// of the page pp by a key, when it has not chosen, as chooseRange does, by
+// the rows of the page: past the boundary of tok when present, in the reverse
+// order of the key when reverse is true, up to the cutoff scanLimit of the
+// page.
+func (sp *semiPlanner) choosePageRange(pp *plan.PagePlan, left []types.Value, env *bind.Env, acct *account.Statement, tok opt.Val[decodedPageToken], reverse bool, scanLimit access.PageScanLimit) error {
 	s := pp.Scan
-	pending := r.pendingSemis(s)
+	pending := sp.pending(s)
 	if len(pending) == 0 {
 		return nil
 	}
-	return r.chooseSemis(pending, env, rowCount(func(row func() bool) error {
-		scope := r.acct.Scope()
+	return sp.choose(pending, env, rowCount(func(row func() bool) error {
+		scope := acct.Scope()
 		defer scope.Release()
 		rng, ok, err := values(s.Range, left, env, func() *account.Statement { return scope }, &rangeBuffer{})
 		if err != nil || !ok {
@@ -290,7 +312,7 @@ func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *b
 				opts.Boundary = b
 			}
 		}
-		_, err = access.ScanPage(r.tx.unrecorded().scanSource(), scope, r.table(s.Table.TableRef), rng, s, opts, func(codec.Row, int) (access.PageAction, error) {
+		_, err = access.ScanPage(sp.tx.unrecorded().scanSource(), scope, sp.tables.table(s.Table.TableRef), rng, s, opts, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
@@ -311,34 +333,34 @@ func scanCount(scan func(tx source.ScanSource, acct *account.Statement, where ac
 	}
 }
 
-// chooseBitmapSemis makes the statement choose for each semi-join of the
-// scan s in a bitmap plan, when it has not chosen, and returns the predicate
-// of the scan for the access layer, as semiWhere does. count counts the
-// candidates of the scan with a predicate.
-func (r *run) chooseBitmapSemis(s *plan.Scan, local access.BitmapPredicate, semis []*semiDriver, env *bind.Env, count bitmapCount) (access.BitmapPredicate, error) {
+// chooseBitmap makes the statement choose for each semi-join of the scan s in
+// a bitmap plan, when it has not chosen, and returns the predicate of the scan
+// for the access layer, as semiWhere does. count counts the candidates of the
+// scan with a predicate.
+func (sp *semiPlanner) chooseBitmap(s *plan.Scan, local access.BitmapPredicate, semis []*semiDriver, env *bind.Env, acct *account.Statement, count bitmapCount) (access.BitmapPredicate, error) {
 	if len(semis) == 0 {
 		return local, nil
 	}
-	if pending := r.pendingSemis(s); len(pending) > 0 {
-		err := r.chooseSemis(pending, env, func(limit uint64) (uint64, bool, error) {
-			scope := r.acct.Scope()
+	if pending := sp.pending(s); len(pending) > 0 {
+		err := sp.choose(pending, env, func(limit uint64) (uint64, bool, error) {
+			scope := acct.Scope()
 			defer scope.Release()
-			w, err := r.semiWhere(local, semis)
+			w, err := sp.semiWhere(local, semis, env)
 			if err != nil {
 				return 0, false, err
 			}
-			return count(r.tx.unrecorded().scanSource(), scope, w, limit)
+			return count(sp.tx.unrecorded().scanSource(), scope, w, limit)
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
-	return r.semiWhere(local, semis)
+	return sp.semiWhere(local, semis, env)
 }
 
 // semiWhere returns the AND of local and the leaf of each semi-join in semis
 // that the statement pulls back, or nil when nothing is left.
-func (r *run) semiWhere(local access.BitmapPredicate, semis []*semiDriver) (access.BitmapPredicate, error) {
+func (sp *semiPlanner) semiWhere(local access.BitmapPredicate, semis []*semiDriver, env *bind.Env) (access.BitmapPredicate, error) {
 	if len(semis) == 0 {
 		return local, nil
 	}
@@ -351,7 +373,7 @@ func (r *run) semiWhere(local access.BitmapPredicate, semis []*semiDriver) (acce
 		}
 	}
 	for _, d := range semis {
-		mode, err := r.SemiMode(d.s.ID, d.env)
+		mode, err := sp.SemiMode(d.s.ID, env)
 		if err != nil {
 			return nil, err
 		}
@@ -379,21 +401,14 @@ func (r *run) semiWhere(local access.BitmapPredicate, semis []*semiDriver) (acce
 // records no read, and reports whether its rows have at most limit keys
 // without NULL, which an outer key can equal, that hold at most
 // access.SemiPullMaxBytes. It holds the keys that it counts in a scope of
-// the account of r, which it releases.
-func (r *run) pullUpTo(s bind.SemiJoinRef, limit uint64, env *bind.Env) (bool, error) {
-	st := *r.statement
-	st.tx = r.tx.unrecorded()
-	pr := &run{statement: &st, acct: r.acct.Scope()}
-	st.subs, st.followed, st.cursors = bind.NewSubqueryCache(pr.acct), map[int]*followed{}, map[CursorKey]*cursor{}
-	st.runs, st.sorts, st.wants = make([]*subRun, len(st.subqueries)), map[*plan.Sort]*sortBuffer{}, map[*plan.Scan]scanWant{}
-	st.pathBatch, st.semis, st.owned = nil, nil, nil
-	defer pr.acct.Release()
-	penv := *env
-	penv.Outer, penv.Queries, penv.Work = nil, pr, pr.acct
+// acct, which it releases.
+func (sp *semiPlanner) pullUpTo(s bind.SemiJoinRef, limit uint64, env *bind.Env, acct *account.Statement) (bool, error) {
+	scope := acct.Scope()
+	defer scope.Release()
 	seen := map[uint64][]types.Value{}
 	var n uint64
 	held := 0
-	err := pr.rows(pr.subqueries[s.Pull.Index], &penv, nil, func(row []types.Value, _ int) (bool, error) {
+	err := sp.pull(s.Pull.Index, env, scope, func(row []types.Value, _ int) (bool, error) {
 		v := s.RowKey(row)
 		if types.Eq(v, v) != types.True {
 			return true, nil
@@ -410,7 +425,7 @@ func (r *run) pullUpTo(s bind.SemiJoinRef, limit uint64, env *bind.Env) (bool, e
 			n = limit + 1
 			return false, nil
 		}
-		if err := pr.acct.Hold(size); err != nil {
+		if err := scope.Hold(size); err != nil {
 			return false, err
 		}
 		seen[sum] = append(seen[sum], v)
@@ -424,40 +439,40 @@ func (r *run) pullUpTo(s bind.SemiJoinRef, limit uint64, env *bind.Env) (bool, e
 // hash only finds the keys to compare, so the seed changes no count.
 var pullSeed = maphash.MakeSeed()
 
-// bitmapPageCount returns the scan of chooseBitmapSemis for the scan s by
+// bitmapPageCount returns the scan of chooseBitmap for the scan s by
 // access.ScanBitmapPage with the options opts.
-func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
+func (sp *semiPlanner) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, []int{}, nil
-		_, err := access.ScanBitmapPage(tx, acct, r.table(s.Table.TableRef), o, func(codec.Row, int) (access.PageAction, error) {
+		_, err := access.ScanBitmapPage(tx, acct, sp.tables.table(s.Table.TableRef), o, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
 	})
 }
 
-// crossLinkPageCount returns the scan of chooseBitmapSemis for the scan s by
+// crossLinkPageCount returns the scan of chooseBitmap for the scan s by
 // access.ScanCrossLinkPage with the options opts.
-func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions) bitmapCount {
+func (sp *semiPlanner) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columnar = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, nil
-		_, err := access.ScanCrossLinkPage(tx, acct, r.table(s.Table.TableRef), o, func(codec.Row, types.Value, int) (access.PageAction, error) {
+		_, err := access.ScanCrossLinkPage(tx, acct, sp.tables.table(s.Table.TableRef), o, func(codec.Row, types.Value, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
 	})
 }
 
-// pageCount returns the scan of chooseBitmapSemis for the scan s by
+// pageCount returns the scan of chooseBitmap for the scan s by
 // access.ScanPage of the range rng through the source src, with the
 // options opts.
-func (r *run) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
+func (sp *semiPlanner) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
-		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, o, func(codec.Row, int) (access.PageAction, error) {
+		_, err := access.ScanPage(tx, acct, sp.tables.table(s.Table.TableRef), rng, src, o, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err

@@ -959,8 +959,17 @@ func TestColumnarErrorPropagates(t *testing.T) {
 			for _, allowSized := range []bool{false, true} {
 				tx := &failingColumnarTxn{pageTestTxn: kv, err: want, failProj: mode.failProj}
 				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-				r := &run{statement: &statement{tx: Transactional(tx)}, acct: acct}
-				if _, err := r.columnar(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl}}}, allowSized, true); !errors.Is(err, want) {
+				sc := &tableScanner{
+					tx:        Transactional(tx),
+					acct:      acct,
+					tables:    nil,
+					cursors:   nil,
+					fences:    nil,
+					semis:     nil,
+					wants:     nil,
+					lacksLate: nil,
+				}
+				if _, err := sc.columnar(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl}}}, allowSized, true); !errors.Is(err, want) {
 					t.Errorf("columnar(allowSized=%v, needProjected=true) = %v, want %v", allowSized, err, want)
 				}
 			}
@@ -997,8 +1006,17 @@ func TestTenantFoldRowReturnsErrorWithoutCachingFailure(t *testing.T) {
 	want := errors.New("has rows failed")
 	tx := &failingHasRowsTxn{pageTestTxn: kv, failErr: want}
 	acct := account.NewRequest(t.Context(), tn, account.User).Transaction(func() error { return nil }).Statement()
-	r := &run{statement: &statement{tx: Transactional(tx), tables: map[*catalog.Table]codec.Table{}}, acct: acct}
-	fold := r.tenantFold(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}, Scoped: true}}, &bind.Env{})
+	sc := &tableScanner{
+		tx:        Transactional(tx),
+		acct:      acct,
+		tables:    newTableCache(tn),
+		cursors:   nil,
+		fences:    nil,
+		semis:     nil,
+		wants:     nil,
+		lacksLate: nil,
+	}
+	fold := sc.tenantFold(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}, Scoped: true}}, &bind.Env{})
 
 	if row, err := fold.row(); row != nil || !errors.Is(err, want) {
 		t.Fatalf("first row() = (%v, %v), want (nil, %v)", row, err, want)

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -19,8 +20,52 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
+
+// receiptNamer records receipts named within a transaction so duplicate names
+// fail with INVALID_REQUEST across settlements and cancellations.
+type receiptNamer interface {
+	NameReceipt(r streamkey.Receipt) error
+}
+
+// consumerDML executes Consumer settlement, DLQ, and seek statements using
+// only ConsumerDMLContext, receiptNamer, PreconditionRecorder, and event-scan
+// capabilities.
+//
+// # Invariants
+//
+//   - consumerDML holds no Table, DDL, or TenantAdmin capability.
+//   - insertDeadLetters shares writeEvents with eventDML because uncommitted DLQ
+//     events are invisible to SQL subqueries before commit.
+//
+//exhaustruct:enforce
+type consumerDML struct {
+	tx       ConsumerDMLContext
+	receipts receiptNamer
+	emits    func() int
+	precond  access.PreconditionRecorder
+	events   source.EventScanSource
+	lead     Leader
+	tenant   tenant.Key
+	acct     *account.Statement
+	rows     rowRunner
+}
+
+func newConsumerDML(tx Txn, r *run) *consumerDML {
+	return &consumerDML{
+		tx:       tx,
+		receipts: tx,
+		emits:    tx.Emits,
+		precond:  tx,
+		events:   r.tx.eventSource(),
+		lead:     r.lead,
+		tenant:   tx.Tenant(),
+		acct:     r.acct,
+		rows:     r.rowRunner(),
+	}
+}
 
 // settlement is one settlement of a transaction by a statement: an ACK, a
 // NAK, a DEFER, or a TERM of the receipt of a delivery of its target.
@@ -40,7 +85,7 @@ type settlement struct {
 // settles as settleReceipt does. A NULL receipt, and a NULL DELAY of a
 // DEFER, fail with INVALID_VALUE. A NULL DELAY of a NAK, and a NULL REASON,
 // are no DELAY and no REASON.
-func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
+func (d *consumerDML) settle(p *plan.Settle, env *bind.Env) error {
 	s := settlement{Action: p.Action, Target: p.Target}
 	if delayExpr, ok := p.Delay.Get(); ok {
 		v, err := delayExpr.Eval(nil, env)
@@ -71,7 +116,7 @@ func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the receipt is NULL; %s takes the receipt of a delivery", dberr.IdentOf(p.Action)))
 	}
 	s.Receipt = receipt.AsString()
-	return settleReceipt(r.tx, s)
+	return settleReceipt(d.tx, d.receipts, d.tenant, s)
 }
 
 // settleReceipt gives tx the settlement s of the delivery of the Consumer
@@ -82,14 +127,14 @@ func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 //
 // It checks DELAY and REASON before the receipt: a DELAY outside the range
 // from 0 to 24 hours, and a REASON longer than 1 KiB, fail with
-// INVALID_VALUE. Then the receipt of an event of another tenant than the
-// transaction fails with TENANT_MISMATCH, as receiptTenant says, a receipt
+// INVALID_VALUE. Then the receipt of an event of another tenant than
+// txTenant fails with TENANT_MISMATCH, as receiptTenant says, a receipt
 // that a statement of the transaction named before, whatever its kind, with
 // INVALID_REQUEST, and a string that is not the receipt of a delivery of the
 // target with RECEIPT_INVALID. The Stream of a Consumer does not change, nor the
 // retention of a Stream, so the settlement counts in the writes of tx the
 // most that it writes on that Stream.
-func settleReceipt(tx Txn, s settlement) error {
+func settleReceipt(tx ConsumerDMLContext, receipts receiptNamer, txTenant tenant.Key, s settlement) error {
 	if delay, ok := s.Delay.Get(); ok && (delay.Micros() < 0 || delay.Micros() > commitrequest.MaxNakDelayMicros) {
 		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the DELAY of %s is outside the range from 0 to 24 hours", dberr.IdentOf(s.Action)))
 	}
@@ -100,10 +145,10 @@ func settleReceipt(tx Txn, s settlement) error {
 	if err != nil {
 		return dberr.NewMsg(reasons.ReceiptInvalid, dberr.Sprintf("the receipt is not a receipt; %s takes the receipt of a delivery", dberr.IdentOf(s.Action)))
 	}
-	if err := receiptTenant(tx, rc.Tenant); err != nil {
+	if err := receiptTenant(txTenant, rc.Tenant); err != nil {
 		return err
 	}
-	if err := tx.NameReceipt(rc); err != nil {
+	if err := receipts.NameReceipt(rc); err != nil {
 		return err
 	}
 	if rc.Kind != streamkey.ReceiptDelivery || catalog.ObjectID(rc.ObjectID) != s.Target.ID {
@@ -208,13 +253,13 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 // returns the number of the events, and their rows when keep is true, which
 // count in the working memory of the statement. It reads the bytes of an
 // event only for WHERE and for the rows.
-func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []codec.Row, error) {
+func (d *consumerDML) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []codec.Row, error) {
 	src := m.Source
 	limit, err := count(m.Limit, env)
 	if err != nil {
 		return 0, nil, err
 	}
-	take, err := r.tx.TakeDeadLetters(deadLetterOwner(src), redrive)
+	take, err := d.tx.TakeDeadLetters(deadLetterOwner(src), redrive)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -222,10 +267,10 @@ func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, 
 	if limit == 0 || take.Gone() || !ok {
 		return 0, nil, nil
 	}
-	kt := txn.KeyTenant(r.tx.Tenant())
+	kt := txn.KeyTenant(d.tenant)
 	var n uint64
 	var rows []codec.Row
-	err = access.MatchDeadLetters(r.run.tx.eventSource(), m, r.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
+	err = access.MatchDeadLetters(d.events, m, d.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
 		taken, err := take.Taken(it.EventID)
 		if err != nil || taken {
 			return true, err
@@ -243,7 +288,7 @@ func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, 
 			return false, err
 		}
 		if keep {
-			if err := r.acct.Hold(account.RowMemorySize(codec.ValuesSize(row), row)); err != nil {
+			if err := d.acct.Hold(account.RowMemorySize(codec.ValuesSize(row), row)); err != nil {
 				return false, err
 			}
 			rows = append(rows, codec.Row{Values: row})
@@ -314,8 +359,8 @@ func deadLetterRange(k plan.DeadLetterKeys, left []types.Value, env *bind.Env) (
 // gives the transaction the SEEK, which takes effect at the commit for the
 // tenant of the transaction. A NULL place fails with INVALID_VALUE, and a
 // negative SEQ with VALUE_OUT_OF_RANGE.
-func (r *writeRun) seek(p *plan.SeekConsumer, env *bind.Env) error {
-	op := commitrequest.ConsumerSeek{Stream: p.Consumer.Stream, Consumer: p.Consumer.ID, Tenant: txn.KeyTenant(r.tx.Tenant())}
+func (d *consumerDML) seek(p *plan.SeekConsumer, env *bind.Env) error {
+	op := commitrequest.ConsumerSeek{Stream: p.Consumer.Stream, Consumer: p.Consumer.ID, Tenant: txn.KeyTenant(d.tenant)}
 	switch p.To {
 	case syntax.SeekEarliest:
 		op.To = commitrequest.SeekEarliest
@@ -348,5 +393,5 @@ func (r *writeRun) seek(p *plan.SeekConsumer, env *bind.Env) error {
 	default:
 		return fmt.Errorf("a SEEK CONSUMER has the place %d, which has no meaning", p.To)
 	}
-	return r.tx.Seek(op, p.Schema+"."+p.Object, p.NameIdent)
+	return d.tx.Seek(op, p.Schema+"."+p.Object, p.NameIdent)
 }

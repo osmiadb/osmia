@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // probe is a node of the tests. It passes its rows, each with the size
@@ -95,11 +96,14 @@ func init() {
 // slot returns the expression that reads the slot k of a row.
 func slot(k int) bind.EvalExpr { return new(bind.Expr).Stored(k).AsEval() }
 
+func testQueriesOf(r *run) bind.QueryRunner {
+	return &queryRunner{subqueryRunner: r.sub, pathFollower: r.paths, semiPlanner: r.semis}
+}
+
 // newRunOf returns a statement with the nodes subqueries of its subqueries.
 func newRunOf(t *testing.T, subqueries ...plan.Node) *run {
-	r := sortRun(t, func() error { return nil })
-	r.statement = newStatement(nil, nil, nil, subqueries)
-	return r
+	acct := sortRun(t, func() error { return nil }).acct
+	return newIsolatedRun(nil, acct, nil, subqueries, nil, newTableCache(tenant.Key{}), false)
 }
 
 // collect runs the node n in r, and returns its rows, each as the text of
@@ -108,7 +112,7 @@ func collect(t *testing.T, r *run, n plan.Node) []string {
 	t.Helper()
 	var got []string
 	var kept [][]types.Value
-	err := r.rows(n, &bind.Env{Work: r.acct, Queries: r}, nil, func(row []types.Value, size int) (bool, error) {
+	err := r.rows(n, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, nil, func(row []types.Value, size int) (bool, error) {
 		kept = append(kept, row)
 		got = append(got, fmt.Sprintf("%s/%d", text(row), size))
 		return true, nil
@@ -495,12 +499,12 @@ func TestTheExecutorRunsASubqueryForARowInARunOfItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	far := &bind.Frame{Row: []types.Value{types.Int64Value(99)}}
-	env := &bind.Env{Params: []types.Value{types.Int64Value(42)}, Work: r.acct, Outer: far, Queries: r}
+	env := &bind.Env{Params: []types.Value{types.Int64Value(42)}, Work: r.acct, Outer: far, Queries: testQueriesOf(r)}
 	row := []types.Value{types.Int64Value(11)}
 	for call := 1; call <= 3; call++ {
 		var got []string
 		var during int64
-		err := r.Run(bind.SubqueryRef{Index: 0}, row, env, func(row []types.Value, _ int) (bool, error) {
+		err := r.sub.Run(bind.SubqueryRef{Index: 0}, row, env, func(row []types.Value, _ int) (bool, error) {
 			got = append(got, text(row))
 			during = r.acct.Memory()
 			return len(got) < 2, nil
@@ -518,7 +522,7 @@ func TestTheExecutorRunsASubqueryForARowInARunOfItsOwn(t *testing.T) {
 		t.Errorf("the nodes of the subqueries ran %d and %d times, want 3 each", outer.starts, inner.starts)
 	}
 	e, f := outer.envs[0], outer.frames[0]
-	if e.Outer == nil || e.Outer == env.Outer || text(f.Row) != "11" || f.Outer != far || e.Params[0].AsInt64() != 42 || e.Work != env.Work || e.Queries == bind.QueryRunner(r) || outer.lefts[0] != nil {
+	if e.Outer == nil || e.Outer == env.Outer || text(f.Row) != "11" || f.Outer != far || e.Params[0].AsInt64() != 42 || e.Work != env.Work || e.Queries == env.Queries || outer.lefts[0] != nil {
 		t.Errorf("the Env of the run is %+v with the frame %+v, want the row 11, then the frames of the Env of the expression, and its parameters and its account of the work", e, f)
 	}
 	// The run of the subquery 1 has the left row of the node that ran it as
@@ -527,13 +531,13 @@ func TestTheExecutorRunsASubqueryForARowInARunOfItsOwn(t *testing.T) {
 		t.Errorf("the Env of the run inside a run has the frame %+v, want the frames of the run around it after its own", in)
 	}
 	failed := errors.New("the receiver failed")
-	if err := r.Run(bind.SubqueryRef{Index: 0}, row, env, func([]types.Value, int) (bool, error) { return false, failed }); !errors.Is(err, failed) || r.acct.Memory() != 7 {
+	if err := r.sub.Run(bind.SubqueryRef{Index: 0}, row, env, func([]types.Value, int) (bool, error) { return false, failed }); !errors.Is(err, failed) || r.acct.Memory() != 7 {
 		t.Errorf("the run with a receiver that fails = %v, and the statement holds %d bytes; want the error, and 7", err, r.acct.Memory())
 	}
 	// A run over the limit of the working memory fails, and the statement
 	// then holds what it held before the run.
 	outer.hold = account.MemoryMax
-	err := r.Run(bind.SubqueryRef{Index: 0}, row, env, func([]types.Value, int) (bool, error) { return true, nil })
+	err := r.sub.Run(bind.SubqueryRef{Index: 0}, row, env, func([]types.Value, int) (bool, error) { return true, nil })
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.SizeLimitExceeded || r.acct.Memory() != 7 {
 		t.Errorf("the run over the limit = %v, and the statement holds %d bytes; want SIZE_LIMIT_EXCEEDED, and 7", err, r.acct.Memory())
 	}

@@ -92,7 +92,7 @@ func groupText(r []types.Value) string {
 func runGroup(t *testing.T, r *run, n *plan.Group) ([]string, error) {
 	t.Helper()
 	var got []string
-	err := r.rows(n, &bind.Env{Work: r.acct, Queries: r}, nil, func(row []types.Value, size int) (bool, error) {
+	err := r.rows(n, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, nil, func(row []types.Value, size int) (bool, error) {
 		got = append(got, groupText(row)+"/"+strconv.Itoa(size))
 		return true, nil
 	})
@@ -121,7 +121,7 @@ func TestAGroupGivesARowForEachGroup(t *testing.T) {
 	r := newRunOf(t)
 	var peakMem int64
 	var got []string
-	err := r.rows(n, &bind.Env{Work: r.acct, Queries: r}, nil, func(row []types.Value, size int) (bool, error) {
+	err := r.rows(n, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, nil, func(row []types.Value, size int) (bool, error) {
 		if len(got) == 0 {
 			peakMem = r.acct.Memory()
 		}
@@ -300,7 +300,7 @@ func TestAGroupCountsTheValuesThatPercentileKeeps(t *testing.T) {
 			t.Fatal(err)
 		}
 		var got []float64
-		err := r.rows(n, &bind.Env{Work: r.acct, Queries: r}, nil, func(row []types.Value, _ int) (bool, error) {
+		err := r.rows(n, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, nil, func(row []types.Value, _ int) (bool, error) {
 			got = append(got, row[0].AsFloat64())
 			return true, nil
 		})

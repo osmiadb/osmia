@@ -14,7 +14,7 @@ import (
 // nodes hold in the working memory of the statement until it ends, and
 // then releases them, as the run of a subquery does.
 func (r *run) withScan(n *plan.WithScan, env *bind.Env, _ []types.Value, out emit) error {
-	s := r.enter(n.Query)
+	s := r.sub.enter(n.Query)
 	defer s.exit()
 	s.env = *env
 	if n.Up > 0 {
@@ -27,6 +27,6 @@ func (r *run) withScan(n *plan.WithScan, env *bind.Env, _ []types.Value, out emi
 		s.frame = bind.Frame{Outer: env.Outer}
 		s.env.Outer = &s.frame
 	}
-	s.env.Queries = &s.run
-	return s.run.rows(r.subqueries[n.Query], &s.env, nil, out)
+	s.env.Queries = s.queries
+	return s.run.rows(r.sub.subqueries[n.Query], &s.env, nil, out)
 }

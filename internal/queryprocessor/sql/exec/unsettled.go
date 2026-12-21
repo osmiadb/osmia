@@ -21,7 +21,7 @@ import (
 // fenced tenants out (fenced_tenants.go).
 func (r *run) unsettledScan(n *plan.UnsettledScan, env *bind.Env, left []types.Value, out emit) error {
 	every, kt, tenantOK := ownerTenant(n.Source.EventOwner, r.tx.Tenant(), n.Keys.Tenant, left, env)
-	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
+	fenced, ok, err := r.fences.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
 	if err != nil || !ok || !tenantOK {
 		return err
 	}
@@ -211,21 +211,21 @@ func keySetValues(s plan.KeySet, left []types.Value, env *bind.Env) (values []st
 // process. A read in another order reads every event of the range, as
 // runHeapPage does. A paginated SELECT reads one tenant, or the events with
 // no tenant.
-func (r *run) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (pe *pageExecutor) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	tok, hasTok := tokOpt.Get()
 	if hasTok && tok.skipValue {
 		return 0, PageTokens{}, invalidPageToken()
 	}
 	up := pp.Unsettled
-	_, kt, _ := ownerTenant(up.Scan.Source.EventOwner, r.tx.Tenant(), up.Scan.Keys.Tenant, nil, env)
+	_, kt, _ := ownerTenant(up.Scan.Source.EventOwner, pe.tx.Tenant(), up.Scan.Keys.Tenant, nil, env)
 	owner := unsettledOwner(up.Scan)
 	rng, ok := unsettledRange(up.Scan.Keys, pp.KeyOrder != plan.NoKeyOrder && !up.ByDue, nil, env)
 	if !ok {
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
-		return r.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
-			_, err := access.ScanUnsettled(r.tx.eventSource(), r.acct, owner, false, kt, rng, access.UnsettledPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
+		return pe.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
+			_, err := access.ScanUnsettled(pe.tx.eventSource(), pe.acct, owner, false, kt, rng, access.UnsettledPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return access.PageContinue, err
@@ -257,10 +257,10 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageT
 	}
 	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (pageEnd, error) {
 		opts.Reverse = reverse
-		res, err := access.ScanUnsettled(r.tx.eventSource(), r.acct, owner, false, kt, rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		res, err := access.ScanUnsettled(pe.tx.eventSource(), pe.acct, owner, false, kt, rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(codec.Row{Values: values}, size)
 		})
 		return scanPageEnd(res), err
 	}
-	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
+	return pe.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }

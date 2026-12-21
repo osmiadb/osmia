@@ -81,7 +81,7 @@ func runFill(t *testing.T, n *plan.Group, params ...types.Value) ([]string, erro
 	t.Helper()
 	r := newRunOf(t)
 	var got []string
-	err := r.rows(n, &bind.Env{Work: r.acct, Queries: r, Params: params}, nil, func(row []types.Value, _ int) (bool, error) {
+	err := r.rows(n, &bind.Env{Work: r.acct, Queries: testQueriesOf(r), Params: params}, nil, func(row []types.Value, _ int) (bool, error) {
 		parts := make([]string, len(row))
 		for i, v := range row {
 			switch {
@@ -213,7 +213,7 @@ func TestFillFailsOverTheLimitOfTheBuckets(t *testing.T) {
 	}
 	n, in := eventsGroupOf(t, query, event(t, 1, "2026-01-01T00:00:05Z", nil))
 	r := newRunOf(t)
-	err = r.rows(n, &bind.Env{Work: r.acct, Queries: r, Params: []types.Value{end(MaxFillBuckets + 1)}}, nil, func([]types.Value, int) (bool, error) { return true, nil })
+	err = r.rows(n, &bind.Env{Work: r.acct, Queries: testQueriesOf(r), Params: []types.Value{end(MaxFillBuckets + 1)}}, nil, func([]types.Value, int) (bool, error) { return true, nil })
 	if reasonOf(err) != reasons.SizeLimitExceeded || dberrtest.Metadata(t, err)["limit"] != "fill_buckets" || in.starts != 0 || r.acct.Memory() != 0 {
 		t.Errorf("FILL of %d buckets = %v after %d runs of the input with %d bytes held, want SIZE_LIMIT_EXCEEDED with the limit fill_buckets before the input", MaxFillBuckets+1, err, in.starts, r.acct.Memory())
 	}

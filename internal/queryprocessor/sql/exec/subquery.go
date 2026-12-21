@@ -3,8 +3,39 @@ package exec
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
+
+// subqueryRunner owns the subquery nodes, cache, and reusable child subRuns
+// for one query level.
+//
+// # Invariants
+//
+//   - Each subRun index holds at most one idle cached subRun; recursive calls
+//     while busy allocate a fresh child subRun scoped to acct.Scope().
+//   - exit releases the child scope and clears frame/fn before returning.
+//
+//exhaustruct:enforce
+type subqueryRunner struct {
+	acct       *account.Statement
+	subqueries []plan.Node
+	subs       *bind.SubqueryCache
+	runs       []*subRun
+	newSubRun  func(scope *account.Statement) *subRun
+}
+
+// queryRunner composes subqueryRunner, pathFollower, and semiPlanner to
+// satisfy bind.QueryRunner for expression evaluation.
+//
+//exhaustruct:enforce
+type queryRunner struct {
+	*subqueryRunner
+	*pathFollower
+	*semiPlanner
+}
+
+var _ bind.QueryRunner = (*queryRunner)(nil)
 
 // Run runs the subquery q of the statement for the row row of the query
 // level that holds q, whose Env is env: it calls fn with each row of the
@@ -18,17 +49,17 @@ import (
 // too, by the size of its values, account.ValuesMemorySize: the expression keeps
 // the values of the row until the run ends, and not the rows of the tables
 // that they come from.
-func (r *run) Run(q bind.SubqueryRef, row []types.Value, env *bind.Env, fn func(row []types.Value, size int) (bool, error)) error {
-	s := r.enter(q.Index)
+func (sr *subqueryRunner) Run(q bind.SubqueryRef, row []types.Value, env *bind.Env, fn func(row []types.Value, size int) (bool, error)) error {
+	s := sr.enter(q.Index)
 	defer s.exit()
 	s.frame = bind.Frame{Row: row, Outer: env.Outer}
 	s.env = *env
-	s.env.Outer, s.env.Queries = &s.frame, &s.run
+	s.env.Outer, s.env.Queries = &s.frame, s.queries
 	out := fn
 	if q.Holds {
 		s.fn, out = fn, s.hold
 	}
-	return s.run.rows(r.subqueries[q.Index], &s.env, nil, out)
+	return s.run.rows(sr.subqueries[q.Index], &s.env, nil, out)
 }
 
 // subRun is the run of one subquery of a statement. The statement makes it
@@ -36,9 +67,10 @@ func (r *run) Run(q bind.SubqueryRef, row []types.Value, env *bind.Env, fn func(
 // with its account, the Env of the run, and the frame of the row for which
 // it runs.
 type subRun struct {
-	run   run
-	env   bind.Env
-	frame bind.Frame
+	run     run
+	queries *queryRunner
+	env     bind.Env
+	frame   bind.Frame
 	// fn receives the rows of a run of a subquery that Holds, and hold is
 	// the emit that holds each row before it passes the row to fn.
 	fn   func(row []types.Value, size int) (bool, error)
@@ -50,15 +82,13 @@ type subRun struct {
 }
 
 // enter starts a run of the subquery with the Index i of the statement of
-// r, and returns it. Its account is a scope of the account of the
-// statement.
-func (r *run) enter(i int) *subRun {
-	s := r.runs[i]
+// sr, and returns it. Its account is a scope of the account of sr.
+func (sr *subqueryRunner) enter(i int) *subRun {
+	s := sr.runs[i]
 	if s == nil || s.busy {
-		s = &subRun{run: run{statement: r.statement, acct: r.acct.Scope()}}
-		s.hold = s.holdRow
-		if r.runs[i] == nil {
-			r.runs[i] = s
+		s = sr.newSubRun(sr.acct.Scope())
+		if sr.runs[i] == nil {
+			sr.runs[i] = s
 		}
 	}
 	s.busy = true
@@ -82,6 +112,6 @@ func (s *subRun) holdRow(row []types.Value, size int) (bool, error) {
 	return s.fn(row, size)
 }
 
-// SubqueryCache returns what the statement of r keeps of its subqueries,
+// SubqueryCache returns what the statement of sr keeps of its subqueries,
 // which every run of the statement shares.
-func (r *run) SubqueryCache() *bind.SubqueryCache { return r.subs }
+func (sr *subqueryRunner) SubqueryCache() *bind.SubqueryCache { return sr.subs }

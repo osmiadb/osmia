@@ -155,7 +155,7 @@ func TestAWithScanRunsItsQueryAgainAtEachRun(t *testing.T) {
 	r := newRunOf(t, query)
 	far := &bind.Frame{Row: []types.Value{types.Int64Value(99)}}
 	near := &bind.Frame{Row: []types.Value{types.Int64Value(11)}, Outer: far}
-	env := &bind.Env{Work: r.acct, Outer: near, Queries: r}
+	env := &bind.Env{Work: r.acct, Outer: near, Queries: testQueriesOf(r)}
 	for up, want := range []*bind.Frame{nil, near, far} {
 		var got []string
 		err := r.rows(&plan.WithScan{Query: 0, Up: up, Columns: 1}, env, nil, func(row []types.Value, _ int) (bool, error) {

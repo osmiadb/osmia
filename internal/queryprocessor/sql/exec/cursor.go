@@ -107,15 +107,30 @@ type pathCursor int
 func (scanCursor) cursorKey() {}
 func (pathCursor) cursorKey() {}
 
+// cursorPool owns the open ReadCursor handles for the scans and paths of one
+// statement and closes them when the statement ends.
+//
+// # Invariants
+//
+//   - Each cursor key holds at most one active reader at a time; re-entrant
+//     claims return nil so the inner read falls back to uncached ReadContext.
+//   - close releases every opened cursor handle and empties the map.
+//
+//exhaustruct:enforce
+type cursorPool struct {
+	tx      ReadContext
+	cursors map[CursorKey]*cursor
+}
+
 // claim starts a read of the scan or the path key, and returns its cursor,
 // or nil when a read of key runs: the read inside it reads without the
 // cursor. release ends the read.
-func (r *run) claim(key CursorKey) *cursor {
-	c := r.cursors[key]
+func (p *cursorPool) claim(key CursorKey) *cursor {
+	c := p.cursors[key]
 	switch {
 	case c == nil:
 		c = &cursor{}
-		r.cursors[key] = c
+		p.cursors[key] = c
 	case c.busy:
 		return nil
 	}
@@ -135,29 +150,28 @@ func (c *cursor) release() {
 // reader returns the ScanSource through which the read that claimed c reads:
 // the cursor, which the first read opens, or the ReadContext of the statement
 // when c is nil.
-func (r *run) reader(c *cursor) (source.ScanSource, error) {
+func (p *cursorPool) reader(c *cursor) (source.ScanSource, error) {
 	if c == nil {
-		return r.tx.scanSource(), nil
+		return p.tx.scanSource(), nil
 	}
 	if c.tx == nil {
-		tc, err := r.tx.Cursor()
+		tc, err := p.tx.Cursor()
 		if err != nil {
 			return nil, err
 		}
-		c.c, c.tx = tc, r.tx.cursorScanSource(tc)
+		c.c, c.tx = tc, p.tx.cursorScanSource(tc)
 	}
 	return c.tx, nil
 }
 
-// closeCursors closes the cursors of the statement of r, and returns the
-// first error of a close.
-func (r *run) closeCursors() error {
+// close closes the cursors of p, and returns the joined close errors.
+func (p *cursorPool) close() error {
 	var errs []error
-	for key, c := range r.cursors {
+	for key, c := range p.cursors {
 		if c.c != nil {
 			errs = append(errs, c.c.Close())
 		}
-		delete(r.cursors, key)
+		delete(p.cursors, key)
 	}
 	return errors.Join(errs...)
 }

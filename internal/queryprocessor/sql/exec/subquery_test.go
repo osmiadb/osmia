@@ -25,7 +25,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	node := fixed(1)
 	node.trace = true
 	r := newRunOf(t, node)
-	r.subs = bind.NewSubqueryCache(r.acct)
+	r.sub.subs = bind.NewSubqueryCache(r.acct)
 	q := bind.SubqueryRef{Index: 1}
 	slot := bind.ValueSlot(q)
 	builds := 0
@@ -36,7 +36,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	// The run of the subquery 0 builds the result of the subquery 1, through
 	// the QueryRunner of its own Env.
 	var inside types.Value
-	err := r.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(_ []types.Value, _ int) (bool, error) {
+	err := r.sub.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, func(_ []types.Value, _ int) (bool, error) {
 		var err error
 		inside, err = bind.Keep(node.envs[0].Queries.SubqueryCache(), slot, build)
 		return true, err
@@ -45,7 +45,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 		t.Fatalf("Keep in the run of a subquery = %v, %v, want the first build", inside, err)
 	}
 	for range 2 {
-		if v, err := bind.Keep(r.SubqueryCache(), slot, build); err != nil || v.AsInt64() != 1 || builds != 1 || r.acct.Memory() != 100 {
+		if v, err := bind.Keep(r.sub.SubqueryCache(), slot, build); err != nil || v.AsInt64() != 1 || builds != 1 || r.acct.Memory() != 100 {
 			t.Errorf("Keep after the run = %v, %v after %d builds, and the statement holds %d bytes; want the first build, and 100", v, err, builds, r.acct.Memory())
 		}
 	}
@@ -53,7 +53,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	failed := errors.New("the build failed")
 	other := bind.ValueSlot(bind.SubqueryRef{Index: 2})
 	calls := 0
-	_, err = bind.Keep(r.SubqueryCache(), other, func(hold func(int) error) (types.Value, error) {
+	_, err = bind.Keep(r.sub.SubqueryCache(), other, func(hold func(int) error) (types.Value, error) {
 		calls++
 		if err := hold(50); err != nil {
 			return types.Null(), err
@@ -63,7 +63,7 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 	if !errors.Is(err, failed) || r.acct.Memory() != 100 {
 		t.Errorf("Keep with a build that fails = %v, and the statement holds %d bytes; want the error, and 100", err, r.acct.Memory())
 	}
-	_, err = bind.Keep(r.SubqueryCache(), other, func(hold func(int) error) (types.Value, error) {
+	_, err = bind.Keep(r.sub.SubqueryCache(), other, func(hold func(int) error) (types.Value, error) {
 		calls++
 		return types.Null(), hold(account.MemoryMax)
 	})
@@ -76,18 +76,18 @@ func TestAStatementKeepsWhatASubqueryBuildsForIt(t *testing.T) {
 // and a Value kept for the same Index do not read each other.
 func TestSlotsOfOneSubqueryOfTwoShapesKeepTwoResults(t *testing.T) {
 	r := newRunOf(t, fixed(1))
-	r.subs = bind.NewSubqueryCache(r.acct)
+	r.sub.subs = bind.NewSubqueryCache(r.acct)
 	q := bind.SubqueryRef{Index: 3}
-	ok, err := bind.Keep(r.SubqueryCache(), bind.BoolSlot(q), func(func(int) error) (bool, error) { return true, nil })
+	ok, err := bind.Keep(r.sub.SubqueryCache(), bind.BoolSlot(q), func(func(int) error) (bool, error) { return true, nil })
 	if err != nil || !ok {
 		t.Fatalf("Keep of a BoolSlot = %v, %v, want true", ok, err)
 	}
 	want := types.Int64Value(7)
-	v, err := bind.Keep(r.SubqueryCache(), bind.ValueSlot(q), func(func(int) error) (types.Value, error) { return want, nil })
+	v, err := bind.Keep(r.sub.SubqueryCache(), bind.ValueSlot(q), func(func(int) error) (types.Value, error) { return want, nil })
 	if err != nil || v.AsInt64() != 7 {
 		t.Errorf("Keep of a ValueSlot after a BoolSlot of the same subquery = %v, %v, want its own build", v, err)
 	}
-	ok, err = bind.Keep(r.SubqueryCache(), bind.BoolSlot(q), func(func(int) error) (bool, error) { return false, nil })
+	ok, err = bind.Keep(r.sub.SubqueryCache(), bind.BoolSlot(q), func(func(int) error) (bool, error) { return false, nil })
 	if err != nil || !ok {
 		t.Errorf("Keep of the BoolSlot again = %v, %v, want the first result", ok, err)
 	}
@@ -97,7 +97,7 @@ func TestSlotsOfOneSubqueryOfTwoShapesKeepTwoResults(t *testing.T) {
 func TestARunOfASubqueryPassesTheSizeOfEachRow(t *testing.T) {
 	r := newRunOf(t, fixed(4, 5))
 	var sizes []int
-	err := r.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(_ []types.Value, size int) (bool, error) {
+	err := r.sub.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, func(_ []types.Value, size int) (bool, error) {
 		sizes = append(sizes, size)
 		return true, nil
 	})
@@ -178,9 +178,9 @@ func TestARunOfASubqueryInsideARunOfItselfIsARunOfItsOwn(t *testing.T) {
 	if err := r.acct.Hold(7); err != nil {
 		t.Fatal(err)
 	}
-	env := &bind.Env{Work: r.acct, Queries: r}
+	env := &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}
 	var got []string
-	err := r.Run(bind.SubqueryRef{Index: 0}, []types.Value{types.Int64Value(5)}, env, func(row []types.Value, _ int) (bool, error) {
+	err := r.sub.Run(bind.SubqueryRef{Index: 0}, []types.Value{types.Int64Value(5)}, env, func(row []types.Value, _ int) (bool, error) {
 		got = append(got, text(row))
 		return true, nil
 	})
@@ -192,7 +192,7 @@ func TestARunOfASubqueryInsideARunOfItselfIsARunOfItsOwn(t *testing.T) {
 	node = &again{rows: [][]types.Value{{types.Int64Value(3)}, {types.Int64Value(1)}}, query: bind.SubqueryRef{Index: 0}}
 	r = newRunOf(t, &plan.Sort{Input: node, Keys: []plan.OrderKey{{Expr: slot(0), DirectSlot: opt.Some(0)}}})
 	got = nil
-	err = r.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: r}, func(row []types.Value, _ int) (bool, error) {
+	err = r.sub.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, func(row []types.Value, _ int) (bool, error) {
 		got = append(got, text(row))
 		return true, nil
 	})

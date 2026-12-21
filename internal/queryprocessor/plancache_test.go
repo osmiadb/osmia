@@ -2,7 +2,6 @@ package queryprocessor
 
 import (
 	"errors"
-
 	"fmt"
 	"strings"
 	"testing"
@@ -14,12 +13,10 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // cacheCase is a statement that the tests of the cache of plans run in the
@@ -176,54 +173,13 @@ func errorText(err error) string {
 	return fmt.Sprintf("%v: %s %v", e.Reason(), e.Error(), md)
 }
 
-// The plan of each family of the statements that the cache keeps, from the
-// cache, gives the run of a tenant what a bind in its own transaction
-// gives: the result, the error with its metadata, the reads, the page
-// tokens, and the request of the commit with its reads of the definitions
-// that the statement uses. The tenants a, b, and a again take the plan that
-// the first run of a filled, and so do the tenant 7 of tk_int64, a tenant
-// of that type that no value of its tenant columns has, and 7 again.
-func TestAPlanFromTheCacheRunsInTheTenantOfItsTransaction(t *testing.T) {
-	l := newEnv(t, true).start(t, &fixedClock{t0})
-	a, b, seven, bad := setUpCacheObjects(t, l)
-	plans := &plancache.Cache{}
-	cases := cacheCases()
-	for _, c := range cases {
-		tenants := []tenant.Key{a, b, a}
-		if strings.Contains(c.step.SQL, "nums") {
-			tenants = []tenant.Key{seven, bad, seven}
-		}
-		for i, tn := range tenants {
-			cached := runCached(t, l, plans, tn, c)
-			bound := runCached(t, l, &plancache.Cache{}, tn, c)
-			if cached != bound {
-				t.Errorf("%s in the run %d: the plan from the cache gives\n%+v\nand a bind gives\n%+v", c.step.SQL, i, cached, bound)
-			}
-		}
-	}
-}
-
-// A statement after a DDL statement that committed reads the new catalog
-// version: it binds again, and reads the new definition.
-func TestADDLStatementGivesTheStatementsAfterItANewPlan(t *testing.T) {
-	l := newEnv(t, true).start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-	batch(t, l, step("INSERT INTO t (id) VALUES (1)"))
-	first := batch(t, l, step("SELECT * FROM t"))
-	batch(t, l, step("ALTER TABLE t ADD COLUMN n Nullable(INT64)"))
-	second := batch(t, l, step("SELECT * FROM t"))
-	if len(first[0].Columns) != 1 || len(second[0].Columns) != 2 {
-		t.Errorf("SELECT * gives the columns %v before ALTER TABLE and %v after it, want 1 and 2", first[0].Columns, second[0].Columns)
-	}
-}
-
 // wroteCatalog is the bindSource of a transaction that wrote the catalog.
 type wroteCatalog struct{ *txn.Tx }
 
 func (wroteCatalog) WroteCatalog() bool { return true }
 
 // A statement of a transaction that wrote the catalog, a statement longer
-// than planCacheMaxText bytes, and DDL bind at each run and stay out of the
+// than plancache.MaxText bytes, and DDL bind at each run and stay out of the
 // cache.
 func TestTheCacheKeepsNoPlanOfACatalogThatTheTransactionWroteNorOfALongStatement(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
@@ -274,75 +230,13 @@ func TestAStatementThatTheCacheKeepsBindsWithNoReads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := plancache.BindCatalog(begin(t, l), parsed).Reads != nil; got != c.reads {
-			t.Errorf("%s binds with the reads of the transaction %t, want %t", c.sql, got, c.reads)
+		tx := begin(t, l)
+		plans := &plancache.Cache{}
+		if _, err := plans.LookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil); err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
 		}
-	}
-}
-
-// A batch that runs again on the catalog version of its run before takes
-// the plan of each step from that run, without a lookup in the cache.
-func TestABatchThatRunsAgainOnTheSameCatalogReusesItsPlans(t *testing.T) {
-	l := newEnv(t, true).start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE TABLE t (id INT64, n INT64, PRIMARY KEY (id))"))
-	steps := []Step{step("SELECT * FROM t"), step("INSERT INTO t (id, n) VALUES (1, 1)"), step("UPDATE t SET n = n + 1 WHERE id = 1")}
-	plans := &plancache.Cache{}
-	b := &batchRun{plans: plans, parsed: parseSteps(t, steps), steps: steps}
-	for range 2 {
-		if _, err := run(begin(t, l), b, nil, nil); err != nil {
-			t.Fatal(err)
+		if got := len(tx.Reads()) > 0; got != c.reads {
+			t.Errorf("%s recorded transaction reads %t (%+v), want %t", c.sql, got, tx.Reads(), c.reads)
 		}
-	}
-	batch(t, l, step("ALTER TABLE t ADD COLUMN m Nullable(INT64)"))
-	res, err := run(begin(t, l), b, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res[0].Columns) != 3 {
-		t.Errorf("after ALTER TABLE, SELECT * returned %d columns, want 3", len(res[0].Columns))
-	}
-}
-
-func TestTheCacheStaysWithinItsBoundsUnderConcurrentRequests(t *testing.T) {
-	l := newEnv(t, true).start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-	batch(t, l, step("INSERT INTO t (id) VALUES (1)"))
-	plans := &plancache.Cache{}
-	const texts, workers = 2 * plancache.Entries, 8
-	txs := make([]*txn.Tx, workers)
-	for i := range txs {
-		txs[i] = begin(t, l)
-	}
-	parsed := make([]*syntax.Parsed, texts)
-	for i := range parsed {
-		p, perr := syntax.Parse(fmt.Sprintf("SELECT id + %d FROM t", i))
-		if perr != nil {
-			t.Fatal(perr)
-		}
-		parsed[i] = p
-	}
-	if err := testworkers.EachOn(workers, workers, func(w int) error {
-		tx := txs[w]
-		for i := w; i < 2*texts; i += workers {
-			k := (i * 7919) % texts
-			pr, err := plans.Prepare(tx, parsed[k], bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil, boundParamValues(nil))
-			if err != nil {
-				return err
-			}
-			stmt, err := tx.BeginStatement(0)
-			if err != nil {
-				return err
-			}
-			res, err := exec.Execute(tx, stmt, pr.Plan, pr.Values, l.lead)
-			if err != nil {
-				return err
-			}
-			if got := res.Rows[0][0]; !types.Identical(got, types.Int64Value(int64(1+k))) {
-				return fmt.Errorf("SELECT id + %d gives %v", k, got)
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
 }

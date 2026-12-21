@@ -65,10 +65,10 @@ const (
 	ScopeCross
 )
 
-// ShardSnap holds the open linearizable snapshot of a single shard inside
-// MultiView. Each ShardSnap has its own lock so scans across different shards
+// shardSnap holds the open linearizable snapshot of a single shard inside
+// MultiView. Each shardSnap has its own lock so scans across different shards
 // run concurrently without blocking one another.
-type ShardSnap struct {
+type shardSnap struct {
 	shard           Shard
 	id              ids.ShardID
 	now             func() time.Time
@@ -92,16 +92,16 @@ type shardCursorEntry struct {
 }
 
 // ID returns the shard identifier for s.
-func (s *ShardSnap) ID() ids.ShardID { return s.id }
+func (s *shardSnap) ID() ids.ShardID { return s.id }
 
 // CloseView closes s's view, any open cursors, and its in-flight slot.
-func (s *ShardSnap) CloseView(err error) {
+func (s *shardSnap) CloseView(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closeLocked(err)
 }
 
-func (s *ShardSnap) read(fn func(v snapshots.View) error) error {
+func (s *shardSnap) read(fn func(v snapshots.View) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -110,7 +110,7 @@ func (s *ShardSnap) read(fn func(v snapshots.View) error) error {
 	return fn(s.view)
 }
 
-func (s *ShardSnap) decode(fn func(v snapshots.View) error) error {
+func (s *shardSnap) decode(fn func(v snapshots.View) error) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
@@ -119,7 +119,7 @@ func (s *ShardSnap) decode(fn func(v snapshots.View) error) error {
 	return fn(s.view)
 }
 
-func (s *ShardSnap) columnar() (*viewColumnar, bool, error) {
+func (s *shardSnap) columnar() (*viewColumnar, bool, error) {
 	if cv := s.cv.Load(); cv != nil {
 		return cv, true, nil
 	}
@@ -137,7 +137,7 @@ func (s *ShardSnap) columnar() (*viewColumnar, bool, error) {
 	return s.cv.Load(), true, nil
 }
 
-func (s *ShardSnap) closeLocked(err error) {
+func (s *shardSnap) closeLocked(err error) {
 	if s.closed {
 		return
 	}
@@ -162,9 +162,9 @@ func (s *ShardSnap) closeLocked(err error) {
 	s.err = err
 }
 
-// OpenShardSnapshot acquires an in-flight slot on sh, confirms leadership,
+// openShardSnapshot acquires an in-flight slot on sh, confirms leadership,
 // waits for the applied LSN, and opens a snapshot view.
-func OpenShardSnapshot(ctx context.Context, sh Shard) (*ShardSnap, error) {
+func openShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	release, err := sh.BeginInFlight()
 	if err != nil {
 		return nil, err
@@ -189,7 +189,7 @@ func OpenShardSnapshot(ctx context.Context, sh Shard) (*ShardSnap, error) {
 		release()
 		return nil, snapshots.StateStopped()
 	}
-	return &ShardSnap{
+	return &shardSnap{
 		shard:           sh,
 		id:              sh.ID(),
 		now:             sh.LeaderTime,
@@ -207,14 +207,14 @@ type MultiView struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	meta       *ShardSnap
-	global     *ShardSnap
-	shared     *ShardSnap
-	dataShards []*ShardSnap
-	only       *ShardSnap
+	meta       *shardSnap
+	global     *shardSnap
+	shared     *shardSnap
+	dataShards []*shardSnap
+	only       *shardSnap
 	cross      bool
-	byID       map[ids.ShardID]*ShardSnap
-	all        []*ShardSnap
+	byID       map[ids.ShardID]*shardSnap
+	all        []*shardSnap
 	taken      time.Time
 
 	snapshots *snapshots.Registry
@@ -232,27 +232,27 @@ type MultiView struct {
 
 var _ exec.ShardedSnapshotContext = (*MultiView)(nil)
 
-// OpenConfig configures a MultiView constructed from pre-opened shard snapshots.
+// openConfig configures a MultiView constructed from pre-opened shard snapshots.
 //
 //exhaustruct:enforce
-type OpenConfig struct {
+type openConfig struct {
 	Router   Router
-	Meta     *ShardSnap
-	Global   *ShardSnap
-	Shared   *ShardSnap
-	Data     []*ShardSnap
+	Meta     *shardSnap
+	Global   *shardSnap
+	Shared   *shardSnap
+	Data     []*shardSnap
 	Cross    bool
 	Taken    time.Time
 	Catalogs *catalog.Versions
 	Request  *account.Request
 }
 
-// Open constructs a MultiView from pre-opened shard snapshots owned by the
+// open constructs a MultiView from pre-opened shard snapshots owned by the
 // returned MultiView until Close.
-func Open(ctx context.Context, cfg OpenConfig) *MultiView {
+func open(ctx context.Context, cfg openConfig) *MultiView {
 	qctx, qcancel := context.WithCancel(ctx)
-	byID := map[ids.ShardID]*ShardSnap{}
-	var all []*ShardSnap
+	byID := map[ids.ShardID]*shardSnap{}
+	var all []*shardSnap
 	if cfg.Meta != nil {
 		byID[cfg.Meta.id] = cfg.Meta
 		all = append(all, cfg.Meta)
@@ -312,7 +312,7 @@ func (mv *MultiView) Close() error {
 	}
 	var errs []error
 	for _, sn := range mv.all {
-		sn.CloseView(ErrQueryEnded)
+		sn.CloseView(errQueryEnded)
 		if sn.closeErr != nil {
 			errs = append(errs, sn.closeErr)
 		}
@@ -332,7 +332,7 @@ func (mv *MultiView) ShardViews() []exec.ShardView {
 		views[i] = exec.ShardView{Account: acct, Txn: &MultiView{
 			router: mv.router, ctx: mv.ctx, cancel: mv.cancel,
 			meta: mv.meta, global: mv.global, shared: mv.shared,
-			dataShards: []*ShardSnap{sn}, only: sn, cross: mv.cross,
+			dataShards: []*shardSnap{sn}, only: sn, cross: mv.cross,
 			byID: mv.byID, all: mv.all, taken: mv.taken,
 			snapshots: mv.snapshots, catalog: mv.catalog, catalogs: mv.catalogs,
 			tableType: maps.Clone(mv.tableType),
@@ -391,7 +391,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			return exec.PageTokens{}, err
 		}
 
-		metaSnap, err := OpenShardSnapshot(ctx, deps.Router.Meta())
+		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta())
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
@@ -400,7 +400,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		catVer := deps.Catalogs.Take(metaCatVer)
 		releaseMeta := func() {
 			deps.Catalogs.Release(catVer)
-			metaSnap.CloseView(ErrQueryEnded)
+			metaSnap.CloseView(errQueryEnded)
 		}
 
 		qctx, qcancel := context.WithCancel(ctx)
@@ -409,8 +409,8 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			ctx:       qctx,
 			cancel:    qcancel,
 			meta:      metaSnap,
-			byID:      map[ids.ShardID]*ShardSnap{metaSnap.id: metaSnap},
-			all:       []*ShardSnap{metaSnap},
+			byID:      map[ids.ShardID]*shardSnap{metaSnap.id: metaSnap},
+			all:       []*shardSnap{metaSnap},
 			taken:     metaSnap.taken,
 			snapshots: deps.Snapshots,
 			catalog:   catVer,
@@ -492,8 +492,8 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			}
 		}
 
-		var opened []*ShardSnap
-		var ref *ShardSnap
+		var opened []*shardSnap
+		var ref *shardSnap
 		if shared {
 			ref, opened, err = openCrossShards(ctx, deps.SharedRefs, deps.Now, targetShards, sharedTables(pl), metaCatVer)
 		} else if scope == ScopeCross && len(targetShards) > 0 {
@@ -519,7 +519,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		if advanced {
 			for _, snap := range append(opened, ref) {
 				if snap != nil {
-					snap.CloseView(ErrQueryEnded)
+					snap.CloseView(errQueryEnded)
 				}
 			}
 			qcancel()
@@ -547,7 +547,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		}
 		switch {
 		case tenantShard != nil:
-			mv.dataShards = []*ShardSnap{mv.byID[tenantShard.ID()]}
+			mv.dataShards = []*shardSnap{mv.byID[tenantShard.ID()]}
 		case scope == ScopeCross, needs.allShards:
 			for _, sh := range deps.Router.DataShards() {
 				if snap, ok := mv.byID[sh.ID()]; ok {
@@ -562,8 +562,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			mv.tableType[path.Target.Def.ID] = path.Target.Def.TenantTypeID()
 		}
 
-		mv.snapEntry = deps.Snapshots.Add(metaSnap.lsn, metaSnap.taken)
-		deps.Snapshots.Watch(mv.snapEntry, snapshots.HolderQuery, mv.expire)
+		mv.snapEntry = deps.Snapshots.Track(metaSnap.lsn, metaSnap.taken, snapshots.HolderQuery, mv.expire)
 		mv.watchShards()
 
 		st, err := deps.NewStatement(mv.acct)
@@ -580,14 +579,18 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 
 var errCatalogAdvanced = errors.New("the projection of the SHARED tables has a later catalog than the query")
 
-func openCrossShards(ctx context.Context, sr *sharedrefs.Coordinator, now func() time.Time, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*ShardSnap, []*ShardSnap, error) {
+func openCrossShards(ctx context.Context, sr *sharedrefs.Coordinator, now func() time.Time, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
+	ref, ok := sr.CrossRef()
+	if !ok {
+		return nil, nil, errors.New("multiview: openCrossShards requires a coordinator with Ref")
+	}
 	reads := make([]commitrequest.Range, 0, 4*len(tables))
 	for _, id := range tables {
 		for _, sp := range []keyspace.Span{tablekey.TableRowGroupSpan(id), tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)} {
 			reads = append(reads, commitrequest.Range{Lower: sp.Start, Upper: sp.End})
 		}
 	}
-	if _, err := sr.Ref().ReadIndex(ctx); err != nil {
+	if _, err := ref.ReadIndex(ctx); err != nil {
 		return nil, nil, err
 	}
 	for {
@@ -602,18 +605,18 @@ func openCrossShards(ctx context.Context, sr *sharedrefs.Coordinator, now func()
 		if err != nil {
 			return nil, nil, errors.Join(err, g1.Close())
 		}
-		if _, err := sr.Ref().ReadIndex(ctx); err != nil {
+		if _, err := ref.ReadIndex(ctx); err != nil {
 			for _, sn := range opened {
-				sn.CloseView(ErrQueryEnded)
+				sn.CloseView(errQueryEnded)
 			}
 			return nil, nil, errors.Join(err, g1.Close())
 		}
-		if _, _, moved := sr.Ref().Check(g1.LSN(), reads); !moved {
-			ref := &ShardSnap{id: "ref", now: now, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), taken: g1.Taken()}
-			return ref, opened, nil
+		if _, _, moved := ref.Check(g1.LSN(), reads); !moved {
+			snap := &shardSnap{id: "ref", now: now, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), taken: g1.Taken()}
+			return snap, opened, nil
 		}
 		for _, sn := range opened {
-			sn.CloseView(ErrQueryEnded)
+			sn.CloseView(errQueryEnded)
 		}
 		if err := g1.Close(); err != nil {
 			return nil, nil, err
@@ -621,7 +624,7 @@ func openCrossShards(ctx context.Context, sr *sharedrefs.Coordinator, now func()
 	}
 }
 
-func openTenantShards(ctx context.Context, shards []Shard) ([]*ShardSnap, error) {
+func openTenantShards(ctx context.Context, shards []Shard) ([]*shardSnap, error) {
 	for _, sh := range shards {
 		if sh == nil {
 			continue
@@ -633,14 +636,14 @@ func openTenantShards(ctx context.Context, shards []Shard) ([]*ShardSnap, error)
 	return openShardsParallel(ctx, shards)
 }
 
-func openShardsParallel(ctx context.Context, shards []Shard) ([]*ShardSnap, error) {
+func openShardsParallel(ctx context.Context, shards []Shard) ([]*shardSnap, error) {
 	openCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	snaps := make([]*ShardSnap, len(shards))
+	snaps := make([]*shardSnap, len(shards))
 	errs := make([]error, len(shards))
 	background.ForkJoin(len(shards), func(i int) {
-		sn, err := OpenShardSnapshot(openCtx, shards[i])
+		sn, err := openShardSnapshot(openCtx, shards[i])
 		if err != nil {
 			errs[i] = err
 			cancel()
@@ -737,9 +740,8 @@ func (mv *MultiView) watchShards() {
 		if !ok || subReg == mv.snapshots {
 			continue
 		}
-		e := subReg.Add(sn.lsn, sn.taken)
+		e := subReg.Track(sn.lsn, sn.taken, snapshots.HolderQuery, mv.expire)
 		mv.shardEntries = append(mv.shardEntries, shardEntry{subReg, e})
-		subReg.Watch(e, snapshots.HolderQuery, mv.expire)
 	}
 }
 

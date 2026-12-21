@@ -196,7 +196,7 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 			} else {
 				emit(c.emit)
 			}
-			err := commitTx(t.Context(), l, tx, l.committer.Commit)
+			err := commitTx(t.Context(), l, tx, l.adj.Commit)
 			if c.want == nil {
 				if err != nil {
 					t.Fatalf("the commit = %v, want no conflict", err)
@@ -277,7 +277,7 @@ func TestPurgeTenantDeletesTheEventsOfAStreamCreatedAfterItsSnapshot(t *testing.
 	if n := eventCount(t, l, tn, "SELECT * FROM s"); n != 1 {
 		t.Fatalf("the stream has %d events of the tenant before PURGE TENANT commits, want 1", n)
 	}
-	if err := commitTx(t.Context(), l, purge, l.committer.Commit); err != nil {
+	if err := commitTx(t.Context(), l, purge, l.adj.Commit); err != nil {
 		t.Fatalf("the commit of PURGE TENANT = %v, want nil", err)
 	}
 	if n := eventCount(t, l, tn, "SELECT * FROM s"); n != 0 {
@@ -299,7 +299,7 @@ func TestAnEmitCommitsAfterAnotherChangeOfTheCatalog(t *testing.T) {
 	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE TABLE x (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := commitTx(t.Context(), l, tx, l.committer.Commit); err != nil {
+	if err := commitTx(t.Context(), l, tx, l.adj.Commit); err != nil {
 		t.Fatalf("the commit of the EMIT = %v, want nil", err)
 	}
 	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s"); n != 1 {

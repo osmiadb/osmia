@@ -150,7 +150,7 @@ func TestABatchThatRunsAloneTakesItsNumbersThroughTheRun(t *testing.T) {
 	if c.alone() != 1 {
 		t.Fatalf("the batch ran %+v, want its last run alone", c.runs)
 	}
-	if n := l.serial.(*testAdjudicator).aloneNumbers.Load(); n != 2 {
+	if n := l.adj.(*testAdjudicator).aloneNumbers.Load(); n != 2 {
 		t.Errorf("the run alone took %d numbers through the run, want 2", n)
 	}
 	wantRows(t, "the number of the run alone", res[1], [][]types.Value{{i64(int64(concurrentRuns) + 1)}})
@@ -303,7 +303,7 @@ func TestABatchThatTakesANumberAfterAPurgeOfTheCounterRunsAgain(t *testing.T) {
 	if _, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	l.numbers.(*testAdjudicator).beforeTake = func() {
+	l.adj.(*testAdjudicator).beforeTake = func() {
 		if _, err := executeTx(l, t.Context(), ta, []Step{step("PURGE TENANT")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}

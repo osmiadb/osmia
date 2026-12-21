@@ -47,8 +47,8 @@ func TestASecondCloseOfASnapshotKeepsTheHoldsOfAnother(t *testing.T) {
 	if got := l.Snapshots().Len(); got != 1 {
 		t.Errorf("after the second Close of a snapshot the registry has %d live entries, want 1", got)
 	}
-	if oldest, ok := l.Snapshots().Oldest(); !ok || oldest.LSN != s2.Entry().LSN {
-		t.Errorf("oldest snapshot = (%+v, %t), want LSN %d", oldest, ok, s2.Entry().LSN)
+	if oldest, ok := l.Snapshots().Oldest(); !ok || oldest.LSN() != s2.Entry().LSN() {
+		t.Errorf("oldest snapshot = (%+v, %t), want LSN %d", oldest, ok, s2.Entry().LSN())
 	}
 	if err := s2.Close(); err != nil {
 		t.Fatal(err)

@@ -125,8 +125,8 @@ func TestACommitPastTheLimitAbortsAWaitingInteractiveTransaction(t *testing.T) {
 		err = w.finish()
 		wantReason(t, "the commit of the transaction past the limit", err, reasons.SnapshotExpired)
 		wantReason(t, "the SELECT of the transaction past the limit", w.selected, reasons.SnapshotExpired)
-		if e, ok := errors.AsType[*dberr.Error](err); !ok || !strings.HasPrefix(e.Error(), snapshots.HolderTransaction+" ") {
-			t.Errorf("the error of the transaction past the limit is %q, want a message that begins with %q", err, snapshots.HolderTransaction)
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || !strings.HasPrefix(e.Error(), snapshots.HolderTransaction.String()+" ") {
+			t.Errorf("the error of the transaction past the limit is %q, want a message that begins with %q", err, snapshots.HolderTransaction.String())
 		}
 		wantEnded(t, "after the transaction", l, metrics)
 		checkRows(t, "SELECT after the transaction", query(t, l, "SELECT * FROM t"), [][]types.Value{row(i64(2), str("b"), types.Null())})
@@ -167,7 +167,7 @@ func TestDrainWaitsForAnInteractiveTransactionInProgress(t *testing.T) {
 // reason, as the Adjudicator answers a request that it aborts, and counts
 // the requests.
 type abortingAdjudicator struct {
-	Committer
+	Adjudicator
 	reason   commitrequest.Reason
 	last     func() logentry.LSN
 	requests int
@@ -197,8 +197,8 @@ func TestAnAbortedCommitFailsAnInteractiveTransactionWithTxConflict(t *testing.T
 			m := newRecordedMetrics()
 			l := startWith(t, m)
 			batch(t, l, step(createT))
-			adj := &abortingAdjudicator{Committer: l.committer, reason: c.reason, last: func() logentry.LSN { return mustReadLSN(t, l.journal) }}
-			l.committer = adj
+			adj := &abortingAdjudicator{Adjudicator: l.adj, reason: c.reason, last: func() logentry.LSN { return mustReadLSN(t, l.journal) }}
+			l.adj = adj
 			err := l.Transaction(t.Context(), Begin{}, func(tx *Interactive) (End, error) {
 				_, err := tx.Execute(step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
 				return Commit, err

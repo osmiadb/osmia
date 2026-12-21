@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -21,16 +20,41 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// errConflict is the failure of the commit of a transaction that conflicts:
+// a transaction that committed after its snapshot wrote a key in a range
+// that it read. Its writes are not in an entry.
 var errConflict = errors.New("a transaction that committed after the snapshot of the transaction wrote into a range that the transaction read")
 
+// errHistoryLimit is the failure of the commit of a transaction whose
+// snapshot is before an entry that the history of the Adjudicator dropped at
+// its budget. It is a conflict, so errors.Is reports errConflict for it too.
 var errHistoryLimit = errors.Join(errConflict, errors.New("the history of the committed writes dropped an entry after the snapshot at its budget"))
 
+// conflictError is the failure of the commit of a transaction that the
+// Adjudicator aborted. It is errConflict.
 type conflictError struct {
-	last   logentry.LSN
+	// last is the LSN to read from: the LSN of the last entry that the
+	// Adjudicator had appended when it found the conflict. The state at last
+	// has the writes of each entry that the transaction conflicted with.
+	last logentry.LSN
+	// reason is the reason of the abort.
 	reason commitrequest.Reason
-	read   txn.Conflicted
+	// read is the first read of the transaction that a commit after its
+	// snapshot wrote into, for the reason Conflict. It is the zero
+	// Conflicted when the conflict is on no read, as for the reasons of the
+	// history.
+	read txn.Conflicted
 }
 
+// conflictFields returns the fields of the metadata of TX_CONFLICT that name
+// the read r: the object of the read, the key that it used, the columns that
+// narrow its range, and its path, as the row of EXPLAIN of the read gives
+// them, and, when b is not nil, the stepIndex of the statement of the batch
+// b that made the read. A batch sends its statements in one request, so the
+// index tells the client which statement it is. An interactive transaction
+// sends one statement at a time, and its errors have no index: b is nil. The
+// read of a definition has the object alone. The read of an event name of a
+// Stream has the kind of its key alone, as EXPLAIN shows no row for it.
 func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 	var fields []dberr.FieldValue
 	if b != nil && r.InStep {
@@ -104,6 +128,10 @@ func keyTypeField(keyType string) dberr.FieldValue {
 	}
 }
 
+// conflictRead returns the words that name the read r in the message of
+// TX_CONFLICT, such as "the read of the table public.t by its primary key",
+// or "the read of the events of the stream public.s", and false when r has
+// no name.
 func conflictRead(r txn.Conflicted) (dberr.Msg, bool) {
 	if !r.Named {
 		return dberr.Msg{}, false
@@ -150,6 +178,8 @@ func conflictRead(r txn.Conflicted) (dberr.Msg, bool) {
 
 func (e conflictError) Error() string { return e.Unwrap().Error() }
 
+// Unwrap returns errHistoryLimit for an abort at the budget of the history,
+// and errConflict for the other aborts.
 func (e conflictError) Unwrap() error {
 	if e.reason == commitrequest.HistoryLimit {
 		return errHistoryLimit
@@ -157,8 +187,38 @@ func (e conflictError) Unwrap() error {
 	return errConflict
 }
 
+// send sends a commit request to the Adjudicator: at the same time as the
+// other runs, or in a run alone.
 type send func(context.Context, commitrequest.Request) (commitrequest.Answer, error)
 
+// commitCatalog commits tx, and returns when the State Machine applied its
+// entry. It sends the commit request of tx with send. A transaction that wrote
+// nothing sends no request, and never conflicts.
+//
+// The request holds the reads of tx and of the checks of its preconditions
+// on its snapshot. commitCatalog fails with conflictError when an entry after
+// the snapshot wrote into one of them, or dropped a table that tx used, and
+// when the Adjudicator no longer knows what such an entry wrote. When a
+// precondition does not hold, the request has no write, and commitCatalog
+// fails with the error of the precondition only when the request does not
+// conflict. A table that tx used and another transaction dropped makes the
+// statement that used it fail in the commit order, also when the statement
+// read no key of the table. The batch of tx then runs again.
+//
+// When the catalog changed after the snapshot, and the request does not
+// conflict, the Adjudicator answers BuildAgain. commitCatalog then builds the
+// writes of tx again from its rows, with the new catalog, and sends the
+// request again. It does not read again. A change of a definition that the
+// writes cannot follow without reads, such as the drop of a column that tx
+// read, makes the commit fail with conflictError, as a drop of the table does.
+//
+// When the fence of the tenant of tx moved after the checks of the fence of
+// tx, the Adjudicator refuses the request, and commitCatalog fails with
+// TENANT_FENCED, or INVALID_STATE for an UNFENCE TENANT of a tenant that is
+// no longer fenced.
+//
+// The entry joins the group of the entries that the Journal makes durable
+// together, so the commits that arrive together share one sync.
 func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (ver logentry.LSN, committed bool, err error) {
 	if err := tx.CheckLive(); err != nil {
 		return 0, false, abort(tx, err)
@@ -204,6 +264,8 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 		if failure != nil {
 			return 0, false, failure
 		}
+		// Each entry keeps more old versions for the live snapshots, so the
+		// snapshots that passed their limit end here.
 		p.snapshots.Expire()
 		if err := p.applied(ctx, ans.Ticket); err != nil {
 			return 0, false, err
@@ -217,6 +279,18 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 	}
 }
 
+// buildAgain returns req, the request of tx, with the writes of tx built
+// again with the catalog at lsn, which the answer BuildAgain gave. It
+// confirms the leadership with readLSN, waits until the State Machine
+// applied the entry at lsn and the entries that readLSN gave, and reads the
+// catalog of the last state that it applied: the catalog of lsn, or of a
+// later version. The new request has the version of that catalog. The rows
+// that tx wrote give their writes again through the table access, and tx
+// reads no row again. A column that the catalog added has its DEFAULT at the
+// transaction time of tx in a row that tx inserted. When a change of a
+// definition conflicts with tx, buildAgain fails with conflictError, which
+// names the definition, and with the LSN to read from at lsn: the batch runs
+// again on a state with the change.
 func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitrequest.Request, lsn logentry.LSN) (commitrequest.Request, error) {
 	committed, err := p.readLSN(ctx)
 	if err != nil {
@@ -245,17 +319,22 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 	return req, err
 }
 
+// applied waits until the State Machine applied the entry of ticket, which
+// the Journal committed, and then releases the commit of the entry in the
+// Adjudicator. When StopWaiting ends the wait first, applied returns nil:
+// the entry is committed, and a later start applies it.
 func (p *Processor) applied(ctx context.Context, ticket logentry.Ticket) error {
-	defer p.waiter.Release(ticket)
+	defer p.adj.Release(ticket)
 	select {
 	case <-p.storage.Wait(ticket.LSN()):
-	case <-p.waiter.Stopped():
+	case <-p.adj.Stopped():
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	return nil
 }
 
+// abort closes tx, which failed with err, and returns err.
 func abort(tx *txn.Tx, err error) error {
 	if cerr := tx.Close(); cerr != nil {
 		return errors.Join(err, cerr)
@@ -263,10 +342,25 @@ func abort(tx *txn.Tx, err error) error {
 	return err
 }
 
+// holdsShared reports whether the shard of p holds the data of the SHARED
+// tables: the Global Shard, or the one shard of a Query Processor with no
+// router.
 func (p *Processor) holdsShared() bool {
-	return !p.sharedRefs.IsTenantShard() && p.shardID != shardmap.MetaID
+	return p.sharedRefs.HoldsShared()
 }
 
+// sharedData sets the SharedDataDelta of req, the change of the bytes of
+// the data of the SHARED tables that the mutations of req make on the state
+// that get reads, whose catalog cat is, and marks the BitmapEdits of req on
+// the SHARED tables as Shared: the Adjudicator adds the change of their
+// chunks, which it makes. The change of the mutations is the sizes of the
+// keys and the values of the rows, the row ID maps, and the entries of the
+// indexes and of the unique constraints of the SHARED tables that they write,
+// less the sizes of those that they replace or delete. A deletion of a range
+// counts as no change, and a key that an earlier deletion of a range in
+// mutations holds counts as absent before. So the change is never less than
+// the change that the entry makes. It reads each key that mutations write
+// once.
 func sharedData(req *commitrequest.Request, get func([]byte) ([]byte, bool, error), cat catalog.Reader) error {
 	tables := map[catalog.ObjectID]bool{}
 	shared := func(key []byte) (bool, error) {

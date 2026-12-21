@@ -28,6 +28,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -1077,7 +1078,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		proc:    proc,
 		clock:   clk,
 	}
-	sh.inFlightMax.Store(maxInProgress)
+	sh.inFlightMax.Store(slotgate.MaxInProgress)
 	return &cowShardNode{inst: sh, cancel: cancel}
 }
 

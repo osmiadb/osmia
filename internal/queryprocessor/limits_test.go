@@ -28,7 +28,9 @@ func commitTx(ctx context.Context, l *Processor, tx *txn.Tx, send send) error {
 
 // idleLeader returns a leader that runs nothing, with no transaction in
 // progress: enough for begin, end, and Drain.
-func idleLeader() *Processor { return &Processor{metrics: noMetrics{}, slots: slotgate.New(nil)} }
+func idleLeader() *Processor {
+	return &Processor{metrics: noMetrics{}, slots: slotgate.New(func(slotgate.Kind, int) {})}
+}
 
 // startWith starts a leader on a new env, with the metrics m.
 func startWith(t *testing.T, m testMetrics) *Processor {
@@ -78,13 +80,13 @@ func TestTheTransactionsAndQueriesInProgressHaveALimit(t *testing.T) {
 	m := newRecordedMetrics()
 	l := startWith(t, m)
 	batch(t, l, step("CREATE TABLE n (id INT64, PRIMARY KEY (id))"))
-	kinds := []string{kindBatch, kindQuery}
-	for i := range maxInProgress {
+	kinds := []slotgate.Kind{slotgate.KindBatch, slotgate.KindQuery}
+	for i := range slotgate.MaxInProgress {
 		if err := l.slots.Begin(kinds[i%2]); err != nil {
-			t.Fatalf("begin %d of %d: %v", i+1, maxInProgress, err)
+			t.Fatalf("begin %d of %d: %v", i+1, slotgate.MaxInProgress, err)
 		}
 	}
-	want := map[string]int{kindBatch: maxInProgress / 2, kindQuery: maxInProgress / 2}
+	want := map[string]int{kindBatch: slotgate.MaxInProgress / 2, kindQuery: slotgate.MaxInProgress / 2}
 	if !maps.Equal(m.inProgress, want) {
 		t.Errorf("the metrics have %v in progress at the limit, want %v", m.inProgress, want)
 	}
@@ -96,9 +98,9 @@ func TestTheTransactionsAndQueriesInProgressHaveALimit(t *testing.T) {
 		t.Errorf("the metrics have %v in progress after the refusals, want %v", m.inProgress, want)
 	}
 
-	l.slots.End(kindQuery)
+	l.slots.End(slotgate.KindQuery)
 	batch(t, l, step("INSERT INTO n (id) VALUES (2)"))
-	for i := range maxInProgress {
+	for i := range slotgate.MaxInProgress {
 		if i != 1 {
 			l.slots.End(kinds[i%2])
 		}
@@ -122,7 +124,7 @@ func TestABatchAbortedAtTheBudgetOfTheHistoryRunsAgain(t *testing.T) {
 	runIn(t, a, step("INSERT INTO x (id) VALUES (1)"))
 	r := begin(t, l)
 	runIn(t, r, step("SELECT * FROM x"))
-	if err := commitTx(t.Context(), l, r, l.committer.Commit); err != nil {
+	if err := commitTx(t.Context(), l, r, l.adj.Commit); err != nil {
 		t.Errorf("the commit of the reader R = %v, want nil", err)
 	}
 	limit := func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {

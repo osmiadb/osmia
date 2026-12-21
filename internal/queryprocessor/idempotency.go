@@ -28,7 +28,7 @@ type Idempotency struct {
 type keyOfBatch struct {
 	Idempotency
 	record   []byte
-	kind     byte
+	kind     idempotency.RecordKind
 	fence    fencetoken.Digest
 	replaced int64
 	size     int64
@@ -44,7 +44,7 @@ func (p *Processor) recorded(tx keyGetter, b batchRun) (bool, error) {
 	if k == nil {
 		return false, nil
 	}
-	done, err := lookupIdempotency(tx, p.clock, k)
+	done, err := lookupIdempotency(tx, p.adj, k)
 	if (done || err != nil) && b.runs > 0 {
 		p.countConflict(kindBatch, b.limited)
 	}

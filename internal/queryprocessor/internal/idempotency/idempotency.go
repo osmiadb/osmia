@@ -1,6 +1,21 @@
 // Package idempotency owns the idempotency record codec, in-progress key wait
 // registry, live record counter, response finalization accounting, and
 // background expired-record removal state machine.
+//
+// # Invariants
+//
+//   - Record wire format begins with a RecordKind tag optionally OR'd with
+//     recordFencedBit (0x80), followed by the fence digest when fenced, the
+//     request hash, commit and expiry leader times, and raw response bytes.
+//   - Keys.Try grants exclusive ownership of a key until its returned release
+//     function runs and closes the waiter channel under Keys.mu.
+//   - Counter.onUpdate is non-nil (enforced as a constructor precondition of
+//     NewCounter); Invalidate voids only the currently active removal scan pass.
+//   - removeRecords acquires each candidate key with Keys.Try, re-reads the
+//     record on a fresh view, and deletes only records that are still present
+//     and expired at now.
+//   - Removal leaves records in place when a commit answers Aborted or fails
+//     with a *dberr.Error, and returns non-DB errors directly.
 package idempotency
 
 import (
@@ -26,41 +41,44 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
+// RecordKind identifies the RPC kind that wrote an idempotency record.
+type RecordKind byte
+
 // Record kind tags stored in the first byte of an idempotency record value.
 const (
-	RecordOfExecuteTx        byte = 1
-	RecordOfTransaction      byte = 2
-	RecordOfExecuteCatalogTx byte = 3
+	RecordOfExecuteTx        RecordKind = 1
+	RecordOfTransaction      RecordKind = 2
+	RecordOfExecuteCatalogTx RecordKind = 3
 
-	RecordFencedBit byte = 0x80
+	recordFencedBit byte = 0x80
 )
 
-// RecordHeader is the fixed byte length before the response when
-// RecordFencedBit is clear; RecordFenceBytes is the additional digest length
-// when RecordFencedBit is set.
+// recordHeader is the fixed byte length before the response when
+// recordFencedBit is clear; recordFenceBytes is the additional digest length
+// when recordFencedBit is set.
 const (
-	RecordHeader     = 1 + sha256.Size + 2*commitrequest.LeaderTimeBytes
-	RecordFenceBytes = sha256.Size
+	recordHeader     = 1 + sha256.Size + 2*commitrequest.LeaderTimeBytes
+	recordFenceBytes = sha256.Size
 )
 
-// DefectRecordIgnored makes every decoded record appear expired so a duplicate
+// defectRecordIgnored makes every decoded record appear expired so a duplicate
 // request runs again.
-const DefectRecordIgnored = "idempotency_record_ignored"
+const defectRecordIgnored = "idempotency_record_ignored"
 
-// FaultKeyWait stalls a request that arrives while another transaction holds
+// faultKeyWait stalls a request that arrives while another transaction holds
 // the same idempotency key.
-const FaultKeyWait = "idempotency_key_wait"
+const faultKeyWait = "idempotency_key_wait"
 
-// FaultRemovalTurn holds the background removal task between passes until the
+// faultRemovalTurn holds the background removal task between passes until the
 // test releases it.
-const FaultRemovalTurn = "idempotency_removal_turn"
+const faultRemovalTurn = "idempotency_removal_turn"
 
-// RemovalInterval is the leader time between consecutive removal passes.
-const RemovalInterval = 30 * time.Minute
+// removalInterval is the leader time between consecutive removal passes.
+const removalInterval = 30 * time.Minute
 
-// RemovalChunk is the maximum number of records scanned and deleted in one
+// removalChunk is the maximum number of records scanned and deleted in one
 // removal step.
-const RemovalChunk = 1000
+const removalChunk = 1000
 
 // ErrWaitLimit is returned by Keys.Acquire when the caller's wait timer fires
 // before the key is released.
@@ -80,7 +98,7 @@ type Committer interface {
 
 // Record is a decoded idempotency record.
 type Record struct {
-	Kind      byte
+	Kind      RecordKind
 	Fenced    bool
 	Fence     [sha256.Size]byte
 	Hash      [sha256.Size]byte
@@ -94,10 +112,10 @@ func DecodeRecord(value []byte) (Record, error) {
 	if len(value) == 0 {
 		return Record{}, errors.New("decode the record of an idempotency key: the value is empty")
 	}
-	r := Record{Kind: value[0] &^ RecordFencedBit, Fenced: value[0]&RecordFencedBit != 0}
-	header := RecordHeader
+	r := Record{Kind: RecordKind(value[0] &^ recordFencedBit), Fenced: value[0]&recordFencedBit != 0}
+	header := recordHeader
 	if r.Fenced {
-		header += RecordFenceBytes
+		header += recordFenceBytes
 	}
 	if len(value) < header {
 		return Record{}, fmt.Errorf("decode the record of an idempotency key: the value has %d bytes, fewer than the %d bytes before the response", len(value), header)
@@ -108,7 +126,7 @@ func DecodeRecord(value []byte) (Record, error) {
 	at := 1
 	if r.Fenced {
 		copy(r.Fence[:], value[at:])
-		at += RecordFenceBytes
+		at += recordFenceBytes
 	}
 	copy(r.Hash[:], value[at:])
 	at += sha256.Size
@@ -129,7 +147,7 @@ func (r Record) FencedBy(token fencetoken.Digest) bool {
 
 // Valid reports whether r is valid at leader time now.
 func (r Record) Valid(now time.Time) bool {
-	if testport.Enabled && testport.Defect(DefectRecordIgnored) {
+	if testport.Enabled && testport.Defect(defectRecordIgnored) {
 		return false
 	}
 	return now.Before(r.Expires)
@@ -151,13 +169,13 @@ func RecordKey(tn tenant.Key, name string) ([]byte, error) {
 
 // RecordMark constructs the commit mark that writes an idempotency record with
 // commit-time-stamped commit and expiry timestamps.
-func RecordMark(key []byte, kind byte, fence fencetoken.Digest, hash [sha256.Size]byte, ttl time.Duration, response []byte) commitrequest.Mark {
-	prefix := make([]byte, 0, 1+RecordFenceBytes+sha256.Size)
+func RecordMark(key []byte, kind RecordKind, fence fencetoken.Digest, hash [sha256.Size]byte, ttl time.Duration, response []byte) commitrequest.Mark {
+	prefix := make([]byte, 0, 1+recordFenceBytes+sha256.Size)
 	if fence.Has() {
 		sum := fence.Sum()
-		prefix = append(append(prefix, kind|RecordFencedBit), sum[:]...)
+		prefix = append(append(prefix, byte(kind)|recordFencedBit), sum[:]...)
 	} else {
-		prefix = append(prefix, kind)
+		prefix = append(prefix, byte(kind))
 	}
 	prefix = append(prefix, hash[:]...)
 	return commitrequest.Mark{Key: key, Prefix: prefix, Value: commitrequest.LeaderTime, Plus: []uint64{uint64(ttl)}, Suffix: response}
@@ -165,16 +183,16 @@ func RecordMark(key []byte, kind byte, fence fencetoken.Digest, hash [sha256.Siz
 
 // RecordSize returns the encoded KV byte size of an idempotency record.
 func RecordSize(key, response []byte, fence fencetoken.Digest) int64 {
-	n := len(key) + RecordHeader + len(response)
+	n := len(key) + recordHeader + len(response)
 	if fence.Has() {
-		n += RecordFenceBytes
+		n += recordFenceBytes
 	}
 	return int64(n)
 }
 
 // KeyReused builds the IDEMPOTENCY_KEY_REUSED error for a request of kind
 // colliding with valid record r.
-func KeyReused(r Record, kind byte) error {
+func KeyReused(r Record, kind RecordKind) error {
 	of := dberr.Sprintf("a request of %s", recordRPCMsg(r.Kind))
 	if r.Kind == kind {
 		of = dberr.Sprintf("a request of %s with other content", recordRPCMsg(r.Kind))
@@ -182,7 +200,7 @@ func KeyReused(r Record, kind byte) error {
 	return dberr.NewMsg(reasons.IdempotencyKeyReused, dberr.Sprintf("the idempotency key has the record of %s, which is valid until %s; a different request needs a new key", of, dberr.RFC3339NanoMsg(r.Expires)))
 }
 
-func recordRPCMsg(kind byte) dberr.Msg {
+func recordRPCMsg(kind RecordKind) dberr.Msg {
 	switch kind {
 	case RecordOfTransaction:
 		return dberr.Sprintf("Transaction")
@@ -230,7 +248,7 @@ func (k *Keys) Acquire(ctx context.Context, key []byte, limit <-chan time.Time) 
 			return release, nil
 		}
 		if testport.Enabled {
-			testport.Stall(testport.Disk, FaultKeyWait)
+			testport.Stall(testport.Disk, faultKeyWait)
 		}
 		select {
 		case <-done:
@@ -275,7 +293,8 @@ type Counter struct {
 	void           bool
 }
 
-// NewCounter returns a Counter reporting updates to onUpdate when non-nil.
+// NewCounter returns a Counter reporting updates to onUpdate, which must be
+// non-nil.
 func NewCounter(onUpdate func(n, bytes int64)) *Counter {
 	return &Counter{onUpdate: onUpdate}
 }
@@ -290,9 +309,7 @@ func (c *Counter) Change(n, bytes int64) {
 		c.sinceN += n
 		c.sinceB += bytes
 	}
-	if c.onUpdate != nil {
-		c.onUpdate(c.n, c.bytes)
-	}
+	c.onUpdate(c.n, c.bytes)
 }
 
 // Begin starts accumulating deltas for a removal scan pass.
@@ -318,9 +335,7 @@ func (c *Counter) Counted(n, bytes int64) {
 		c.n, c.bytes = n+c.sinceN, bytes+c.sinceB
 	}
 	c.counting, c.void = false, false
-	if c.onUpdate != nil {
-		c.onUpdate(c.n, c.bytes)
-	}
+	c.onUpdate(c.n, c.bytes)
 }
 
 // Discard ends an incomplete removal scan without replacing the current count.
@@ -433,12 +448,12 @@ func (r *Removal) begin(i int) error {
 func (r *Removal) after() background.Next {
 	if testport.Enabled {
 		r.held.Store(true)
-		if testport.Hold(testport.Clock, FaultRemovalTurn, r.goOn) {
+		if testport.Hold(testport.Clock, faultRemovalTurn, r.goOn) {
 			return background.Next{}
 		}
 		r.held.Store(false)
 	}
-	return background.Next{At: r.deps.Now().Add(RemovalInterval)}
+	return background.Next{At: r.deps.Now().Add(removalInterval)}
 }
 
 func (r *Removal) goOn() {
@@ -457,7 +472,7 @@ func readRecords(ctx context.Context, sp RemovalShard, lower, upper []byte, now 
 	}
 	read := 0
 	err = s.Scan(lower, upper, func(key, value []byte) error {
-		if read == RemovalChunk {
+		if read == removalChunk {
 			next = append([]byte(nil), key...)
 			return errChunkFull
 		}

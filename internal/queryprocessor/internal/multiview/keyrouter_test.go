@@ -50,7 +50,7 @@ func TestColumnarKeysOfATenantRouteToItsShard(t *testing.T) {
 		route: map[string]Shard{"a": sh1, "tn_0001": sh2, "tn_0042": sh1},
 	}
 	typeID := ids.TenantTypeID(7)
-	byID := map[ids.ShardID]*ShardSnap{
+	byID := map[ids.ShardID]*shardSnap{
 		sh1.id: {id: sh1.id, shard: sh1},
 		sh2.id: {id: sh2.id, shard: sh2},
 	}
@@ -79,7 +79,7 @@ func TestColumnarKeysOfATenantRouteToItsShard(t *testing.T) {
 }
 
 func TestShardViewsReturnsNilUnlessCrossTenantWithMultipleShards(t *testing.T) {
-	snaps := []*ShardSnap{{id: "shard_1"}, {id: "shard_2"}}
+	snaps := []*shardSnap{{id: "shard_1"}, {id: "shard_2"}}
 	single := &MultiView{ctx: t.Context(), cross: true, dataShards: snaps[:1]}
 	nonCross := &MultiView{ctx: t.Context(), cross: false, dataShards: snaps}
 	if single.ShardViews() != nil {
@@ -92,10 +92,13 @@ func TestShardViewsReturnsNilUnlessCrossTenantWithMultipleShards(t *testing.T) {
 
 func TestExpireClosesUnlockedShardAndRecordsError(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	sn := &ShardSnap{id: "shard_1", view: closingView{}}
-	mv := &MultiView{ctx: ctx, cancel: cancel, all: []*ShardSnap{sn}}
+	sn := &shardSnap{id: "shard_1", view: closingView{}}
+	mv := &MultiView{ctx: ctx, cancel: cancel, all: []*shardSnap{sn}}
 	boom := errors.New("expired")
 	mv.expire(boom)
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("after expire: ctx.Err() = %v, want context.Canceled", ctx.Err())
+	}
 	if !sn.closed || !errors.Is(sn.err, boom) {
 		t.Fatalf("after expire: closed=%t err=%v, want true, %v", sn.closed, sn.err, boom)
 	}

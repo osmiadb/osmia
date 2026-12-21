@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -72,14 +73,15 @@ func TestAlignRetriesOnCatalogMismatchAndClosesStaleSnapshots(t *testing.T) {
 	var caughtCalls [][]ids.ShardID
 	var caughtTargets []logentry.LSN
 	coord := NewCoordinator(Deps{
-		IsTenantShard: true,
-		ShardID:       "shard_1",
-		Barrier:       barrier,
-		Ref:           ref,
-		Snapshots:     reg,
-		Catalogs:      cats,
-		Now:           func() time.Time { return time.Unix(10, 0) },
-		ReadLSN:       func(context.Context) (logentry.LSN, error) { return 1, nil },
+		Role: TenantShard(TenantAccess{
+			ShardID: "shard_1",
+			Barrier: barrier,
+			Ref:     ref,
+		}),
+		Snapshots: reg,
+		Catalogs:  cats,
+		Now:       func() time.Time { return time.Unix(10, 0) },
+		ReadLSN:   func(context.Context) (logentry.LSN, error) { return 1, nil },
 		ConfirmedSnapshot: func(context.Context, logentry.LSN) (*snapshots.Handle, error) {
 			v := dataViews[dataIdx]
 			dataIdx++
@@ -120,14 +122,15 @@ func TestAlignRetriesOnCatalogMismatchAndClosesStaleSnapshots(t *testing.T) {
 func TestTenantSnapshotPropagatesBarrierError(t *testing.T) {
 	want := errors.New("barrier failed")
 	coord := NewCoordinator(Deps{
-		IsTenantShard: true,
-		ShardID:       "shard_1",
-		Barrier:       &stubBarrier{err: want},
-		Ref:           nil,
-		Snapshots:     nil,
-		Catalogs:      nil,
-		Now:           nil,
-		ReadLSN:       nil,
+		Role: TenantShard(TenantAccess{
+			ShardID: "shard_1",
+			Barrier: &stubBarrier{err: want},
+			Ref:     nil,
+		}),
+		Snapshots: nil,
+		Catalogs:  nil,
+		Now:       nil,
+		ReadLSN:   nil,
 		ConfirmedSnapshot: func(context.Context, logentry.LSN) (*snapshots.Handle, error) {
 			t.Fatal("ConfirmedSnapshot must not run when barrier fails")
 			return nil, nil
@@ -142,8 +145,29 @@ func TestTenantSnapshotPropagatesBarrierError(t *testing.T) {
 }
 
 func TestWalkStmtNilIsConservative(t *testing.T) {
-	got, err := WalkStmt(nil, nil)
+	got, err := walkStmt(nil, nil)
 	if err != nil || !got {
-		t.Fatalf("WalkStmt(nil) = (%t, %v), want (true, nil)", got, err)
+		t.Fatalf("walkStmt(nil) = (%t, %v), want (true, nil)", got, err)
+	}
+}
+
+func TestWalkStmtFollowsRefLinkPathToSharedTable(t *testing.T) {
+	c := newSharedDLQCatalog()
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"SELECT t.plan.lim FROM tasks AS t", true},
+		{"SELECT t.proj.tier.lim FROM tasks AS t", true},
+		{"SELECT t.proj.name FROM tasks AS t", false},
+	} {
+		p, perr := syntax.Parse(tc.sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", tc.sql, perr)
+		}
+		got, err := walkStmt(p.Statement, c)
+		if err != nil || got != tc.want {
+			t.Fatalf("walkStmt(%q) = (%t, %v), want (%t, nil)", tc.sql, got, err, tc.want)
+		}
 	}
 }

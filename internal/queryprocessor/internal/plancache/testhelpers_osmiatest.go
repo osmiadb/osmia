@@ -2,6 +2,15 @@
 
 package plancache
 
+// DefectCrossesTenants exposes defectCrossesTenants for osmiatest assertions.
+const DefectCrossesTenants = defectCrossesTenants
+
+// MaxEntriesPerShard exposes Entries/shards for osmiatest bounds assertions.
+const MaxEntriesPerShard = Entries / shards
+
+// MaxBytesPerShard exposes bytesBound/shards for osmiatest bounds assertions.
+const MaxBytesPerShard = bytesBound / shards
+
 // Stats reports the cache lookup counters for osmiatest assertions.
 type Stats struct {
 	Hits     uint64

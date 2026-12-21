@@ -1,6 +1,20 @@
 // Package sharedrefs determines whether SQL statements can read SHARED tables
 // and coordinates RefKV ticket barriers and shared-snapshot alignment on Tenant
 // Shards.
+//
+// # Invariants
+//
+//   - ShardRole is a closed set of four topology roles (SingleShard, MetaShard,
+//     GlobalShard, TenantShard); only TenantShard carries a ShardID, Barrier,
+//     and Ref, and callers construct it with non-nil Barrier and Ref.
+//   - HoldsShared is true only for SingleShard and GlobalShard; MetaShard and
+//     TenantShard hold no authoritative SHARED table data.
+//   - On any error returned by Align or afterShared, the input snapshot handle
+//     s (and any temporary shared snapshot opened during alignment) is closed.
+//   - Align returns (data, shared, nil) with shared != nil only when need(data)
+//     returned true and both snapshots share the exact same CatalogVersion.
+//   - walkStmt conservatively returns true on nil or unlisted statement types
+//     so static reachability analysis never misses a SHARED-table read.
 package sharedrefs
 
 import (
@@ -14,6 +28,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -35,6 +50,77 @@ type Ref interface {
 	Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool)
 }
 
+// TenantAccess holds the topology identity and non-nil SHARED-table
+// dependencies of a Tenant Shard.
+//
+//exhaustruct:enforce
+type TenantAccess struct {
+	ShardID ids.ShardID
+	Barrier Barrier
+	Ref     Ref
+}
+
+// ShardRole is the closed union of shard topology roles. Only SingleShard,
+// MetaShard, GlobalShard, and TenantShard construct valid values.
+type ShardRole interface {
+	sealedShardRole()
+	holdsShared() bool
+	commitCatchUpShard() opt.Val[ids.ShardID]
+	tenantAccess() (TenantAccess, bool)
+	crossRef() (Ref, bool)
+}
+
+type singleShardRole struct{}
+
+func (singleShardRole) sealedShardRole()                         {}
+func (singleShardRole) holdsShared() bool                        { return true }
+func (singleShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.None[ids.ShardID]() }
+func (singleShardRole) tenantAccess() (TenantAccess, bool)       { return TenantAccess{}, false }
+func (singleShardRole) crossRef() (Ref, bool)                    { return nil, false }
+
+type metaShardRole struct {
+	ref Ref
+}
+
+func (metaShardRole) sealedShardRole()                         {}
+func (metaShardRole) holdsShared() bool                        { return false }
+func (metaShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.None[ids.ShardID]() }
+func (metaShardRole) tenantAccess() (TenantAccess, bool)       { return TenantAccess{}, false }
+func (r metaShardRole) crossRef() (Ref, bool)                  { return r.ref, r.ref != nil }
+
+type globalShardRole struct{}
+
+func (globalShardRole) sealedShardRole()                         {}
+func (globalShardRole) holdsShared() bool                        { return true }
+func (globalShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.Some(shardmap.GlobalID) }
+func (globalShardRole) tenantAccess() (TenantAccess, bool)       { return TenantAccess{}, false }
+func (globalShardRole) crossRef() (Ref, bool)                    { return nil, false }
+
+type tenantShardRole struct {
+	access TenantAccess
+}
+
+func (tenantShardRole) sealedShardRole()                           {}
+func (tenantShardRole) holdsShared() bool                          { return false }
+func (r tenantShardRole) commitCatchUpShard() opt.Val[ids.ShardID] { return opt.Some(r.access.ShardID) }
+func (r tenantShardRole) tenantAccess() (TenantAccess, bool)       { return r.access, true }
+func (r tenantShardRole) crossRef() (Ref, bool)                    { return r.access.Ref, r.access.Ref != nil }
+
+// SingleShard returns the role of a standalone single-shard processor.
+func SingleShard() ShardRole { return singleShardRole{} }
+
+// MetaShard returns the role of the Meta Shard processor carrying ref (or nil
+// when no SHARED-table projection is attached) for CROSS TENANT scatter reads.
+func MetaShard(ref Ref) ShardRole { return metaShardRole{ref: ref} }
+
+// GlobalShard returns the role of the Global Shard processor in a multi-shard
+// node.
+func GlobalShard() ShardRole { return globalShardRole{} }
+
+// TenantShard returns the role of a tenant Data Shard processor carrying its
+// shard ID, non-nil ticket barrier, and non-nil SHARED-table projection.
+func TenantShard(access TenantAccess) ShardRole { return tenantShardRole{access: access} }
+
 // RefTenant converts tn to its keyspace tenant key.
 func RefTenant(tn tenant.Key) keyspace.Tenant {
 	if id, ok := tn.Get(); ok {
@@ -47,10 +133,7 @@ func RefTenant(tn tenant.Key) keyspace.Tenant {
 //
 //exhaustruct:enforce
 type Deps struct {
-	IsTenantShard     bool
-	ShardID           ids.ShardID
-	Barrier           Barrier
-	Ref               Ref
+	Role              ShardRole
 	Snapshots         *snapshots.Registry
 	Catalogs          *catalog.Versions
 	Now               func() time.Time
@@ -67,25 +150,56 @@ type Coordinator struct {
 	deps Deps
 }
 
-// NewCoordinator constructs a Coordinator backed by deps.
+// NewCoordinator constructs a Coordinator backed by deps. deps.Role must be
+// non-nil.
 func NewCoordinator(deps Deps) *Coordinator {
 	return &Coordinator{deps: deps}
 }
 
 // IsTenantShard reports whether the shard reads SHARED tables from Ref.
-func (c *Coordinator) IsTenantShard() bool { return c.deps.IsTenantShard }
+func (c *Coordinator) IsTenantShard() bool {
+	_, ok := c.deps.Role.tenantAccess()
+	return ok
+}
 
-// Ref returns the underlying SHARED-table projection, or nil.
-func (c *Coordinator) Ref() Ref { return c.deps.Ref }
+// HoldsShared reports whether the shard holds authoritative SHARED-table data.
+func (c *Coordinator) HoldsShared() bool {
+	return c.deps.Role.holdsShared()
+}
 
-// Barrier returns the RefKV ticket barrier.
-func (c *Coordinator) Barrier() Barrier { return c.deps.Barrier }
+// CommitCatchUpShard returns the shard ID that must catch up its catalog before
+// committing writes, or None on single-shard and Meta processors.
+func (c *Coordinator) CommitCatchUpShard() opt.Val[ids.ShardID] {
+	return c.deps.Role.commitCatchUpShard()
+}
+
+// TenantAccess returns the TenantAccess of a Tenant Shard, or false on other
+// shard roles.
+func (c *Coordinator) TenantAccess() (TenantAccess, bool) {
+	return c.deps.Role.tenantAccess()
+}
+
+// CrossRef returns the SHARED-table projection used by CROSS TENANT scatter
+// reads on Meta or Tenant Shards, or false when none is attached.
+func (c *Coordinator) CrossRef() (Ref, bool) {
+	return c.deps.Role.crossRef()
+}
+
+// WaitAllRefTickets waits for every tenant's in-flight RefKV checks on a
+// Tenant Shard and returns nil immediately on other shard roles.
+func (c *Coordinator) WaitAllRefTickets(ctx context.Context) error {
+	ta, ok := c.deps.Role.tenantAccess()
+	if !ok {
+		return nil
+	}
+	return ta.Barrier.WaitAllRefTickets(ctx)
+}
 
 // TenantSnapshot waits for tenant tn's pending RefKV ticket checks on a Tenant
 // Shard before opening a confirmed snapshot at or after minLSN.
 func (c *Coordinator) TenantSnapshot(ctx context.Context, tn tenant.Key, minLSN logentry.LSN) (*snapshots.Handle, error) {
-	if c.deps.IsTenantShard {
-		if err := c.deps.Barrier.WaitRefTickets(ctx, RefTenant(tn)); err != nil {
+	if ta, ok := c.deps.Role.tenantAccess(); ok {
+		if err := ta.Barrier.WaitRefTickets(ctx, RefTenant(tn)); err != nil {
 			return nil, err
 		}
 	}
@@ -95,16 +209,28 @@ func (c *Coordinator) TenantSnapshot(ctx context.Context, tn tenant.Key, minLSN 
 // OpenRefSnapshot catches Ref up to the Global Shard and returns a tracked
 // snapshot handle over the projection.
 func (c *Coordinator) OpenRefSnapshot(ctx context.Context) (*snapshots.Handle, error) {
-	if _, err := c.deps.Ref.ReadIndex(ctx); err != nil {
+	ref, ok := c.deps.Role.crossRef()
+	if !ok {
+		return nil, errors.New("sharedrefs: OpenRefSnapshot called without a Ref projection")
+	}
+	if _, err := ref.ReadIndex(ctx); err != nil {
 		return nil, err
 	}
-	return c.RefSnapshot()
+	return c.refSnapshot(ref)
 }
 
 // RefSnapshot returns a tracked snapshot handle over the latest local state of
 // Ref without calling ReadIndex.
 func (c *Coordinator) RefSnapshot() (*snapshots.Handle, error) {
-	view, err := c.deps.Ref.View()
+	ref, ok := c.deps.Role.crossRef()
+	if !ok {
+		return nil, errors.New("sharedrefs: RefSnapshot called without a Ref projection")
+	}
+	return c.refSnapshot(ref)
+}
+
+func (c *Coordinator) refSnapshot(ref Ref) (*snapshots.Handle, error) {
+	view, err := ref.View()
 	if err != nil {
 		return nil, snapshots.StateStopped()
 	}
@@ -115,7 +241,8 @@ func (c *Coordinator) RefSnapshot() (*snapshots.Handle, error) {
 // aligned snapshot of the SHARED-table projection at the same catalog version.
 // On error, s is closed.
 func (c *Coordinator) Align(ctx context.Context, tn tenant.Key, s *snapshots.Handle, minLSN logentry.LSN, need func(*snapshots.Handle) (bool, error)) (*snapshots.Handle, *snapshots.Handle, error) {
-	if !c.deps.IsTenantShard {
+	ta, isTenant := c.deps.Role.tenantAccess()
+	if !isTenant {
 		return s, nil, nil
 	}
 	for {
@@ -136,7 +263,7 @@ func (c *Coordinator) Align(ctx context.Context, tn tenant.Key, s *snapshots.Han
 		if err != nil {
 			return nil, nil, errors.Join(err, s.Close())
 		}
-		s, err = c.AfterShared(ctx, tn, s, minLSN)
+		s, err = c.afterShared(ctx, ta.Barrier, tn, s, minLSN)
 		if err != nil {
 			return nil, nil, errors.Join(err, shared.Close())
 		}
@@ -151,7 +278,7 @@ func (c *Coordinator) Align(ctx context.Context, tn tenant.Key, s *snapshots.Han
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		if err := c.deps.CatchUpCatalog(ctx, target, c.deps.ShardID, shardmap.GlobalID); err != nil {
+		if err := c.deps.CatchUpCatalog(ctx, target, ta.ShardID, shardmap.GlobalID); err != nil {
 			return nil, nil, err
 		}
 		s, err = c.TenantSnapshot(ctx, tn, minLSN)
@@ -161,11 +288,11 @@ func (c *Coordinator) Align(ctx context.Context, tn tenant.Key, s *snapshots.Han
 	}
 }
 
-// AfterShared waits for tenant tn's RefKV ticket checks and ensures the
+// afterShared waits for tenant tn's RefKV ticket checks and ensures the
 // returned Tenant Shard snapshot is at or after both minLSN and ReadLSN. On
 // error, s is closed.
-func (c *Coordinator) AfterShared(ctx context.Context, tn tenant.Key, s *snapshots.Handle, minLSN logentry.LSN) (*snapshots.Handle, error) {
-	if err := c.deps.Barrier.WaitRefTickets(ctx, RefTenant(tn)); err != nil {
+func (c *Coordinator) afterShared(ctx context.Context, barrier Barrier, tn tenant.Key, s *snapshots.Handle, minLSN logentry.LSN) (*snapshots.Handle, error) {
+	if err := barrier.WaitRefTickets(ctx, RefTenant(tn)); err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
 	committed, err := c.deps.ReadLSN(ctx)
@@ -188,7 +315,7 @@ func StmtReferences(stmt syntax.Statement, s *snapshots.Handle) (bool, error) {
 	if err != nil || !has {
 		return false, err
 	}
-	return WalkStmt(stmt, s.Catalog().Reader(s.Get))
+	return walkStmt(stmt, s.Catalog().Reader(s.Get))
 }
 
 // BatchReferences reports whether any statement in parsed can read a SHARED
@@ -203,7 +330,7 @@ func BatchReferences(parsed []*syntax.Parsed, s *snapshots.Handle) (bool, error)
 	}
 	cat := s.Catalog().Reader(s.Get)
 	for _, ps := range parsed {
-		ok, err := WalkStmt(ps.Statement, cat)
+		ok, err := walkStmt(ps.Statement, cat)
 		if err != nil || ok {
 			return ok, err
 		}
@@ -211,10 +338,10 @@ func BatchReferences(parsed []*syntax.Parsed, s *snapshots.Handle) (bool, error)
 	return false, nil
 }
 
-// WalkStmt reports whether stmt can read a SHARED table of cat. It may
+// walkStmt reports whether stmt can read a SHARED table of cat. It may
 // over-approximate when a name path shares a link name, and never misses a
 // path that follows links to a SHARED table.
-func WalkStmt(stmt syntax.Statement, cat catalog.Reader) (bool, error) {
+func walkStmt(stmt syntax.Statement, cat catalog.Reader) (bool, error) {
 	if stmt == nil {
 		return true, nil
 	}

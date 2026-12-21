@@ -3,6 +3,7 @@ package main
 var queryprocessorComponents = map[string]Component{
 	"queryprocessor": {
 		MayUse: []string{
+			"queryprocessor/internal/holdcounter",
 			"queryprocessor/internal/idempotency",
 			"queryprocessor/internal/interactive",
 			"queryprocessor/internal/keyroute",
@@ -166,6 +167,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace/outboxkey",
 		},
 	},
+	"queryprocessor/internal/holdcounter": {},
 	"queryprocessor/internal/idempotency": {
 		MayUse: []string{
 			"commitrequest",

@@ -275,7 +275,7 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 			}
 			runIn(t, a, steps...)
 			batch(t, l, step(c.b))
-			err := commitTx(t.Context(), l, a, l.committer.Commit)
+			err := commitTx(t.Context(), l, a, l.adj.Commit)
 			switch {
 			case c.conflict && !errors.Is(err, errConflict):
 				t.Errorf("the commit of A (%s) after B (%s) = %v, want a conflict", c.a, c.b, err)

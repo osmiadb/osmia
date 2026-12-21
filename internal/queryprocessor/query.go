@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -19,19 +20,34 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// Query runs sql with params and tn on the last committed state.
+// Query runs the query sql with the values params of its parameters, and
+// with the tenant ID tn, or with none for the zero ID, on the last committed
+// state. It passes the columns of the result to out, and then each row, as it
+// reads them. A query runs at the same time as the batches, and never
+// conflicts.
+//
+// A query is not a transaction: it keeps no record of its reads, so the size
+// of what it reads has no limit. While out makes the query wait, as a client
+// that does not read does, the query reads no more. When the query holds its
+// snapshot more than snapshots.HoldMax of leader time, it fails with
+// SNAPSHOT_EXPIRED. The rows that it passed to out before an error are the
+// first rows of the result.
 func (p *Processor) Query(ctx context.Context, tn tenant.Key, sql string, params ParamMap, out exec.Rows) error {
 	_, err := p.QueryPage(ctx, tn, sql, params, 0, "", out)
 	return err
 }
 
-// QueryPage runs sql with optional pagination.
+// QueryPage runs the query sql with optional pagination (pageSize > 0 and
+// pageToken), streaming columns and rows to out and returning any
+// next_page_token and prev_page_token.
 func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
 	return p.FencedQueryPage(ctx, tn, fencetoken.Digest{}, sql, params, pageSize, pageToken, out)
 }
 
-// FencedQueryPage runs sql as QueryPage does, checking the tenant fence with
-// fence.
+// FencedQueryPage runs the query sql as QueryPage does, for a request with
+// the fence_token whose digest is fence, or with none for the zero Digest.
+// A query of a tenant reads only when the fence of the tenant in its
+// snapshot lets it.
 func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
 	parsed, err := parse(sql, statements.RpcQuery, tn, params, pageSize > 0)
 	if err != nil {
@@ -42,7 +58,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		return exec.PageTokens{}, err
 	}
 	req := newRequest(ctx, tn)
-	if p.multiShard {
+	if isMultiShard(p.router) {
 		scope, target, err := p.queryTarget(tn, parsed.Statement)
 		if err != nil {
 			return exec.PageTokens{}, err
@@ -52,13 +68,13 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), out)
 			}
 		}
-		if err := p.slots.Begin(kindQuery); err != nil {
+		if err := p.slots.Begin(slotgate.KindQuery); err != nil {
 			return exec.PageTokens{}, err
 		}
-		defer p.slots.End(kindQuery)
+		defer p.slots.End(slotgate.KindQuery)
 		return multiview.Scatter(ctx, multiview.ScatterDeps{
 			Router:     mvRouterAdapter{p.router},
-			MultiShard: p.multiShard,
+			MultiShard: isMultiShard(p.router),
 			Snapshots:  p.snapshots,
 			Catalogs:   p.catalogs,
 			SharedRefs: p.sharedRefs,
@@ -84,16 +100,21 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if _, ok := tn.Get(); ok {
 		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, out)
 	}
-	if err := p.slots.Begin(kindQuery); err != nil {
+	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
 		return exec.PageTokens{}, err
 	}
-	defer p.slots.End(kindQuery)
+	defer p.slots.End(slotgate.KindQuery)
 	if err := p.catchUpCatalog(ctx, shardmap.GlobalID); err != nil {
 		return exec.PageTokens{}, err
 	}
 	return p.queryPage(ctx, req, parsed, params, page, out)
 }
 
+// queryTarget returns the scope of a Query with the tenant tn of the
+// statement s, and the shard whose Processor runs it alone: the Data Shard
+// of the tenant. The Processor of Meta runs a Query without a tenant over
+// the Global Shard, whose system views read the other shards too, and a
+// CROSS TENANT query over every Data Shard.
 func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.QueryScope, Shard, error) {
 	if id, ok := tn.Get(); ok {
 		sh, err := p.router.ShardForTenant(tn.TypeID(), id)
@@ -105,11 +126,14 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.Qu
 	return multiview.ScopeGlobal, nil, nil
 }
 
+// queryLocalPage runs the query of the request req of a tenant on the shard
+// targetShard of p, after the check of the fence of the tenant in its
+// snapshot with the digest fence of the fence_token of the request.
 func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, out exec.Rows) (exec.PageTokens, error) {
-	if err := p.slots.Begin(kindQuery); err != nil {
+	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
 		return exec.PageTokens{}, err
 	}
-	defer p.slots.End(kindQuery)
+	defer p.slots.End(slotgate.KindQuery)
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -136,20 +160,29 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 // LSN is the position of an entry in the log of a shard.
 type LSN = logentry.LSN
 
+// catalogVersionReport is the key of the context value of
+// WithCatalogVersionReport.
 type catalogVersionReport struct{}
 
-// WithCatalogVersionReport attaches report to ctx to receive the snapshot's
-// catalog version before columns are streamed.
+// WithCatalogVersionReport returns ctx with report. A query with the
+// returned context calls report with the catalog version of its snapshot,
+// or of the snapshot of the Meta Shard for a query over shards, before it
+// passes its columns on.
 func WithCatalogVersionReport(ctx context.Context, report func(logentry.LSN)) context.Context {
 	return context.WithValue(ctx, catalogVersionReport{}, report)
 }
 
+// reportCatalogVersion passes the catalog version ver of the snapshot of a
+// query to the report of ctx, when ctx has one.
 func reportCatalogVersion(ctx context.Context, ver logentry.LSN) {
 	if report, ok := ctx.Value(catalogVersionReport{}).(func(logentry.LSN)); ok {
 		report(ver)
 	}
 }
 
+// queryPage runs the parsed query of the request req with the values params of
+// its parameters and optional pagination on the state at the LSN that the
+// Journal committed, passing its result to out.
 func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
 	s, err := r.confirmedSnapshot(ctx, 0)
 	if err != nil {

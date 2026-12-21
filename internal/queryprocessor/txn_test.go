@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -731,7 +732,7 @@ func TestARefusedOrFailedStatementCommitsNothing(t *testing.T) {
 func TestDrainWaitsForTheTransactionsInProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := idleLeader()
-		if err := l.slots.Begin(kindBatch); err != nil {
+		if err := l.slots.Begin(slotgate.KindBatch); err != nil {
 			t.Fatal(err)
 		}
 		drained := make(chan error, 1)
@@ -740,8 +741,8 @@ func TestDrainWaitsForTheTransactionsInProgress(t *testing.T) {
 		if len(drained) != 0 {
 			t.Fatal("Drain returned while a transaction is in progress")
 		}
-		wantReason(t, "begin while Drain waits", l.slots.Begin(kindBatch), reasons.LeaderUnavailable)
-		l.slots.End(kindBatch)
+		wantReason(t, "begin while Drain waits", l.slots.Begin(slotgate.KindBatch), reasons.LeaderUnavailable)
+		l.slots.End(slotgate.KindBatch)
 		if err := <-drained; err != nil {
 			t.Errorf("Drain = %v after the transaction ended, want nil", err)
 		}
@@ -755,7 +756,7 @@ func TestDrainWaitsForTheTransactionsInProgress(t *testing.T) {
 // progress, with a context that has ended.
 func TestDrainFailsWhenItsContextEnds(t *testing.T) {
 	l := idleLeader()
-	if err := l.slots.Begin(kindBatch); err != nil {
+	if err := l.slots.Begin(slotgate.KindBatch); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -763,7 +764,7 @@ func TestDrainFailsWhenItsContextEnds(t *testing.T) {
 	if err := l.Drain(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("Drain = %v, want the end of its context", err)
 	}
-	l.slots.End(kindBatch)
+	l.slots.End(slotgate.KindBatch)
 }
 
 // TestADrainedLeaderRefusesBatchesAndQueries drains a leader, and sends a

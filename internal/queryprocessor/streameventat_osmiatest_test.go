@@ -1,3 +1,5 @@
+//go:build osmiatest
+
 package queryprocessor
 
 import (

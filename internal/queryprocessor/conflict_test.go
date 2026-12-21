@@ -136,7 +136,7 @@ func TestTheRecordKeepsEachReadWithItsStatementAndObject(t *testing.T) {
 	if n := len(create.Writes()); n != 2 {
 		t.Errorf("CREATE TABLE wrote %d keys, want 2: the descriptor and the name", n)
 	}
-	if err := commitTx(t.Context(), l, create, l.committer.Commit); err != nil {
+	if err := commitTx(t.Context(), l, create, l.adj.Commit); err != nil {
 		t.Fatal(err)
 	}
 
@@ -200,7 +200,7 @@ func TestAConflictNeedsAWriteIntoARangeThatTheTransactionRead(t *testing.T) {
 			a := begin(t, l)
 			runIn(t, a, c.a...)
 			batch(t, l, c.b...)
-			err := commitTx(t.Context(), l, a, l.committer.Commit)
+			err := commitTx(t.Context(), l, a, l.adj.Commit)
 			switch {
 			case c.conflict && !errors.Is(err, errConflict):
 				t.Errorf("the commit of A = %v, want a conflict", err)
@@ -227,10 +227,10 @@ func TestAConflictingBatchRunsAgainAlone(t *testing.T) {
 		t.Fatalf("the first run of A read %d rows, want 1", len(res[0].Rows))
 	}
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (2, 'b', NULL)"))
-	if err := commitTx(t.Context(), l, a, l.committer.Commit); !errors.Is(err, errConflict) {
+	if err := commitTx(t.Context(), l, a, l.adj.Commit); !errors.Is(err, errConflict) {
 		t.Fatalf("the commit of A = %v, want a conflict", err)
 	}
-	res, err := l.runAlone(t.Context(), batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
+	res, err := l.runAloneBatch(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
 	if err != nil {
 		t.Fatalf("the run of A alone: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestTwoTransactionsThatCreateTablesDoNotGiveOneIDTwice(t *testing.T) {
 	a := begin(t, l)
 	runIn(t, a, step("CREATE TABLE y (id INT64, PRIMARY KEY (id))"))
 	batch(t, l, step("CREATE TABLE x (id INT64, PRIMARY KEY (id))"))
-	if err := commitTx(t.Context(), l, a, l.committer.Commit); err != nil {
+	if err := commitTx(t.Context(), l, a, l.adj.Commit); err != nil {
 		t.Fatalf("the commit of A = %v, want no conflict", err)
 	}
 	x, y := tableOf(t, l, "x").ID, tableOf(t, l, "y").ID
@@ -311,10 +311,10 @@ func TestAPreconditionIsCheckedOnTheSnapshotAndItsReadsJoinTheConflicts(t *testi
 					t.Fatal(err)
 				}
 			}
-			if err := commitTx(t.Context(), l, b, l.committer.Commit); err != nil {
+			if err := commitTx(t.Context(), l, b, l.adj.Commit); err != nil {
 				t.Fatal(err)
 			}
-			err := commitTx(t.Context(), l, a, l.committer.Commit)
+			err := commitTx(t.Context(), l, a, l.adj.Commit)
 			if r, hasReason := c.reason.Get(); hasReason {
 				wantReason(t, "the commit of A", err, r)
 			} else if !errors.Is(err, c.err) || (c.err == nil) != (err == nil) {
@@ -333,7 +333,7 @@ func TestTheCommitOfAFailedTransactionAppendsNothing(t *testing.T) {
 	before := e.log.CommittedLSN()
 	tx := begin(t, l)
 	wantReason(t, "the put of writes over the limit", tx.Put(catalog.NameKey(catalog.PublicID, "big"), make([]byte, 64<<20)), reasons.TxTooLarge)
-	wantReason(t, "the commit of writes over the limit", commitTx(t.Context(), l, tx, l.committer.Commit), reasons.TxTooLarge)
+	wantReason(t, "the commit of writes over the limit", commitTx(t.Context(), l, tx, l.adj.Commit), reasons.TxTooLarge)
 	if after := e.log.CommittedLSN(); after != before {
 		t.Errorf("the failed commit appended the entries up to LSN %d after LSN %d, want none", after, before)
 	}
@@ -371,7 +371,7 @@ func TestACommitAfterAChangeOfTheCatalogIsBuiltAgain(t *testing.T) {
 			var catalogs []logentry.LSN
 			var mutations [][]logentry.Mutation
 			send := func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-				ans, err := l.committer.Commit(ctx, req)
+				ans, err := l.adj.Commit(ctx, req)
 				answers = append(answers, ans)
 				catalogs = append(catalogs, logentry.LSN(req.BaseCatalogVersion))
 				mutations = append(mutations, req.Mutations)
@@ -498,7 +498,7 @@ func TestANewDefaultLinkDoesNotConflictWithTheRemovalOfTheRowsOfItsTarget(t *tes
 				a := begin(t, global)
 				runIn(t, a, step(removal))
 				ddlSyncedAsNode(t, e, step(link.sql))
-				err := commitTx(t.Context(), global, a, global.committer.Commit)
+				err := commitTx(t.Context(), global, a, global.adj.Commit)
 				if link.enforced {
 					c, ok := errors.AsType[conflictError](err)
 					if !ok || !c.read.Named || c.read.Name.Object != "p" || !c.read.Name.Definition {
@@ -524,7 +524,7 @@ func TestScheduledEventsConflictMetadataReportsAliasPath(t *testing.T) {
 	runIn(t, tx, step("SELECT s._seq FROM scheduled_events(ev) AS s"))
 	runIn(t, tx, step("INSERT INTO t (id) VALUES (1)"))
 	batch(t, l, step("EMIT INTO ev (body) VALUES ('x') VISIBLE AFTER INTERVAL '1 minute'"))
-	err := commitTx(t.Context(), l, tx, l.committer.Commit)
+	err := commitTx(t.Context(), l, tx, l.adj.Commit)
 	ce, ok := errors.AsType[conflictError](err)
 	if !ok {
 		t.Fatalf("commit = %v, want conflictError", err)

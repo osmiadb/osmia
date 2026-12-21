@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -16,8 +18,8 @@ import (
 
 func TestAShardEvictsTheEntryUsedLeastRecently(t *testing.T) {
 	var sh planShard
-	key := func(i int) Key { return Key{SQL: fmt.Sprint(i)} }
-	limit := Entries / Shards
+	key := func(i int) cacheKey { return cacheKey{sql: fmt.Sprint(i)} }
+	limit := Entries / shards
 	for i := range limit {
 		sh.put(planEntry{key: key(i), bound: &Bound{}, size: 1})
 	}
@@ -32,7 +34,7 @@ func TestAShardEvictsTheEntryUsedLeastRecently(t *testing.T) {
 	if _, ok := sh.entries[key(1)]; ok {
 		t.Error("the shard keeps the entry used least recently")
 	}
-	big := planEntry{key: key(-1), bound: &Bound{}, size: Bytes / Shards}
+	big := planEntry{key: key(-1), bound: &Bound{}, size: bytesBound / shards}
 	sh.put(big)
 	if len(sh.entries) != 1 || sh.bytes != big.size {
 		t.Errorf("after an entry of the bytes of the shard, the shard holds %d entries of %d bytes, want the entry alone", len(sh.entries), sh.bytes)
@@ -93,17 +95,50 @@ func TestLookupBypassHitMissReuseAndCatalogVersion(t *testing.T) {
 	}
 }
 
-func TestCacheableRejectsLongAndDDL(t *testing.T) {
+func TestCacheKeyDiscriminatesTenantType(t *testing.T) {
+	c := &Cache{}
+	parsed, perr := syntax.Parse("SELECT 1")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	tx := fakeBindSource{version: 1}
+	t1 := bind.Request{Scope: bind.TenantScope{TenantType: opt.Some(ids.TenantTypeID(1))}}
+	t2 := bind.Request{Scope: bind.TenantScope{TenantType: opt.Some(ids.TenantTypeID(2))}}
+	none := bind.Request{}
+	for _, req := range []bind.Request{t1, t2, none} {
+		if _, err := c.LookupPlan(tx, parsed, req, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.misses.Load() != 3 || c.hits.Load() != 0 {
+		t.Fatalf("after 3 distinct tenant scopes: misses=%d hits=%d, want 3, 0", c.misses.Load(), c.hits.Load())
+	}
+	if _, err := c.LookupPlan(tx, parsed, t1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c.misses.Load() != 3 || c.hits.Load() != 1 {
+		t.Fatalf("after repeating t1: misses=%d hits=%d, want 3, 1", c.misses.Load(), c.hits.Load())
+	}
+}
+
+func TestCacheableAndBindCatalog(t *testing.T) {
 	sel, perr := syntax.Parse("SELECT 1")
-	if perr != nil || !Cacheable(sel) {
+	if perr != nil || !cacheable(sel) {
 		t.Fatalf("SELECT 1 should be cacheable (err=%v)", perr)
 	}
 	ddl, perr := syntax.Parse("CREATE TABLE t (id INT64, PRIMARY KEY (id))")
-	if perr != nil || Cacheable(ddl) {
+	if perr != nil || cacheable(ddl) {
 		t.Fatalf("DDL must not be cacheable (err=%v)", perr)
 	}
 	long, perr := syntax.Parse("SELECT 1 /*" + strings.Repeat(" ", MaxText) + "*/")
-	if perr != nil || Cacheable(long) {
+	if perr != nil || cacheable(long) {
 		t.Fatalf("over-MaxText query must not be cacheable (err=%v)", perr)
+	}
+	tx := fakeBindSource{version: 1}
+	if bindCatalog(tx, sel).Reads != nil {
+		t.Fatal("cacheable statement must bind with nil catalog Reads")
+	}
+	if bindCatalog(tx, ddl).Reads == nil {
+		t.Fatal("DDL must bind with transaction catalog Reads")
 	}
 }

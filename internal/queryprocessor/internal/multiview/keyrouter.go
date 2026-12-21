@@ -15,7 +15,16 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 )
 
-func (mv *MultiView) shardForKey(key []byte) (*ShardSnap, error) {
+// The routing of a MultiView takes the shard of the keys of each kind from
+// keyroute, and decodes the tenant of a key to find its Data Shard. A view
+// of ShardViews reads the keys of the tenants of its shard alone: each
+// route to the Data Shard of a tenant goes through viewShard, which gives
+// no shard for a tenant of another shard. A get then finds no key, and a
+// scan reads nothing on that shard.
+
+// shardForKey returns the snapshot of the shard of key, or nil for a view of
+// ShardViews whose shard is not the shard of key.
+func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	kind, route, ok := keyroute.Key(key)
 	if !ok {
 		return mv.meta, nil
@@ -41,19 +50,24 @@ func (mv *MultiView) shardForKey(key []byte) (*ShardSnap, error) {
 	return nil, unroutedKind(kind)
 }
 
-func (mv *MultiView) scanShards(lower, upper []byte) ([]*ShardSnap, error) {
+// scanShards returns the snapshots of the shards that hold the keys of
+// [lower, upper), each once: none when the range is of one tenant of
+// another shard than the shard of a view of ShardViews.
+func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 	kind, route, ok := keyroute.Key(lower)
 	if !ok {
-		return []*ShardSnap{mv.meta}, nil
+		return []*shardSnap{mv.meta}, nil
 	}
 	switch route.Placement {
 	case keyroute.Meta:
-		return []*ShardSnap{mv.meta}, nil
+		return []*shardSnap{mv.meta}, nil
 	case keyroute.Global:
-		return []*ShardSnap{mv.globalOrMeta()}, nil
+		return []*shardSnap{mv.globalOrMeta()}, nil
 	case keyroute.Stream:
 		return mv.streamShards(kind, lower, upper)
 	case keyroute.Fence:
+		// The fence of one tenant is on its Data Shard, and the fences of
+		// many tenants are on the Data Shards.
 		if kt, single := singleTenantRange(kind, lower, upper, 0); single {
 			return mv.viewShards(kt)
 		}
@@ -75,7 +89,7 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*ShardSnap, error) {
 			if err != nil {
 				return nil, err
 			}
-			return []*ShardSnap{sn}, nil
+			return []*shardSnap{sn}, nil
 		}
 		if kt, single := singleTenantRange(kind, lower, upper, typ); single {
 			return mv.viewShards(kt)
@@ -89,14 +103,15 @@ func unroutedKind(k keys.Kind) error {
 	return fmt.Errorf("the keys of the kind %s have no placement", k.Name())
 }
 
-func (mv *MultiView) globalOrMeta() *ShardSnap {
+func (mv *MultiView) globalOrMeta() *shardSnap {
 	if mv.global != nil {
 		return mv.global
 	}
 	return mv.meta
 }
 
-func (mv *MultiView) tenantShard(kt keyspace.Tenant) (*ShardSnap, error) {
+// tenantShard returns the snapshot of the Data Shard that holds tenant kt.
+func (mv *MultiView) tenantShard(kt keyspace.Tenant) (*shardSnap, error) {
 	id, _ := kt.ID()
 	sh, err := mv.router.ShardForTenant(kt.TypeID(), id)
 	if err != nil {
@@ -109,7 +124,9 @@ func (mv *MultiView) tenantShard(kt keyspace.Tenant) (*ShardSnap, error) {
 	return sn, nil
 }
 
-func (mv *MultiView) viewShard(kt keyspace.Tenant) (*ShardSnap, error) {
+// viewShard returns the snapshot of the Data Shard of kt when mv reads it,
+// or nil when mv is a view of ShardViews of another shard.
+func (mv *MultiView) viewShard(kt keyspace.Tenant) (*shardSnap, error) {
 	sn, err := mv.tenantShard(kt)
 	if err != nil || mv.only == nil || sn == mv.only {
 		return sn, err
@@ -117,12 +134,14 @@ func (mv *MultiView) viewShard(kt keyspace.Tenant) (*ShardSnap, error) {
 	return nil, nil
 }
 
-func (mv *MultiView) viewShards(kt keyspace.Tenant) ([]*ShardSnap, error) {
+// viewShards returns the snapshot of viewShard(kt), or none when viewShard
+// returns nil.
+func (mv *MultiView) viewShards(kt keyspace.Tenant) ([]*shardSnap, error) {
 	sn, err := mv.viewShard(kt)
 	if err != nil || sn == nil {
 		return nil, err
 	}
-	return []*ShardSnap{sn}, nil
+	return []*shardSnap{sn}, nil
 }
 
 type tableKeyTenantDecoder func(k keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error)
@@ -191,7 +210,7 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	ControlState:   notTableTenant,
 })
 
-func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key []byte) (*ShardSnap, error) {
+func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key []byte) (*shardSnap, error) {
 	_, group, ok := keyspace.GroupID(key)
 	tableID := ids.ObjectID(group)
 	if !ok {
@@ -214,7 +233,7 @@ func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key
 	return mv.viewShard(kt)
 }
 
-func (mv *MultiView) noTenantShard(place keyroute.Placement, tableID ids.ObjectID) (*ShardSnap, error) {
+func (mv *MultiView) noTenantShard(place keyroute.Placement, tableID ids.ObjectID) (*shardSnap, error) {
 	if place == keyroute.TableCounter && mv.global != nil {
 		return mv.global, nil
 	}
@@ -224,7 +243,7 @@ func (mv *MultiView) noTenantShard(place keyroute.Placement, tableID ids.ObjectI
 	return mv.shared, nil
 }
 
-func (mv *MultiView) fenceShard(key []byte) (*ShardSnap, error) {
+func (mv *MultiView) fenceShard(key []byte) (*shardSnap, error) {
 	kt, err := keyspace.DecodeTenantFenceKey(key)
 	if err != nil {
 		return nil, err
@@ -235,7 +254,9 @@ func (mv *MultiView) fenceShard(key []byte) (*ShardSnap, error) {
 	return mv.viewShard(kt)
 }
 
-func (mv *MultiView) streamShardForKey(k keys.Kind, key []byte) (*ShardSnap, error) {
+// streamShardForKey returns the shard of a key of a Stream: the Data Shard of
+// its tenant, or the Global Shard when the key has no tenant.
+func (mv *MultiView) streamShardForKey(k keys.Kind, key []byte) (*shardSnap, error) {
 	kt, err := streamTenant(k, key)
 	if err != nil {
 		return nil, err
@@ -249,7 +270,10 @@ func (mv *MultiView) streamShardForKey(k keys.Kind, key []byte) (*ShardSnap, err
 	return mv.global, nil
 }
 
-func (mv *MultiView) eventShard(k keys.Kind, key []byte) (*ShardSnap, error) {
+// eventShard returns the shard of a key of an event or of the state of a
+// Consumer. A view of ShardViews fails when the event belongs to another
+// shard.
+func (mv *MultiView) eventShard(k keys.Kind, key []byte) (*shardSnap, error) {
 	sn, err := mv.streamShardForKey(k, key)
 	if err == nil && sn == nil {
 		err = errors.New("the event of the key is on a shard that the view of one shard does not read")
@@ -347,7 +371,10 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	ControlState:      noNoTenantRange,
 })
 
-func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*ShardSnap, error) {
+// streamShards returns the shards that hold the keys of [lower, upper) of a
+// Stream or of a Consumer: one tenant's Data Shard, the Global Shard for a
+// bounded no-tenant range, or the Global Shard and Data Shards together.
+func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
 	if kt, single := singleTenantRange(k, lower, upper, 0); single {
 		return mv.viewShards(kt)
 	}
@@ -358,13 +385,15 @@ func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*ShardSna
 		return nil, fmt.Errorf("shard %q snapshot was not opened for the events with no tenant", mv.router.Global().ID())
 	}
 	if noTenantStreamRangeChecks.Get(k)(lower, upper) {
-		return []*ShardSnap{mv.global}, nil
+		return []*shardSnap{mv.global}, nil
 	}
 	return mv.globalAndData(), nil
 }
 
-func (mv *MultiView) globalAndData() []*ShardSnap {
-	shards := []*ShardSnap{mv.global}
+// globalAndData returns the Global Shard snapshot followed by each distinct
+// Data Shard snapshot.
+func (mv *MultiView) globalAndData() []*shardSnap {
+	shards := []*shardSnap{mv.global}
 	for _, sn := range mv.dataShards {
 		if sn != mv.global {
 			shards = append(shards, sn)
@@ -474,7 +503,9 @@ func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error
 
 var errOutboxShardState = errors.New("the outbox_meta keys of the state of the delivery belong to each shard, so a read of them through one view has no shard")
 
-func (mv *MultiView) outboxShard(kt keyspace.Tenant) (*ShardSnap, error) {
+// outboxShard returns the shard of an outbox/inbox key for party kt: the Data
+// Shard of kt when it has a tenant, or the Global Shard otherwise.
+func (mv *MultiView) outboxShard(kt keyspace.Tenant) (*shardSnap, error) {
 	if kt.HasTenant() {
 		return mv.viewShard(kt)
 	}
@@ -484,7 +515,10 @@ func (mv *MultiView) outboxShard(kt keyspace.Tenant) (*ShardSnap, error) {
 	return mv.global, nil
 }
 
-func (mv *MultiView) outboxShards(k keys.Kind, lower, upper []byte) ([]*ShardSnap, error) {
+// outboxShards returns the shards that hold the keys of [lower, upper) of
+// EMIT ASYNC INTO. Ranges reaching shard-local outbox delivery state fail
+// because those keys exist under identical bytes on every shard.
+func (mv *MultiView) outboxShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
 	if band := outboxkey.OutboxShardMetaSpan(); k == keys.OutboxMeta && bytes.Compare(lower, band.End) < 0 && (upper == nil || bytes.Compare(upper, band.Start) > 0) {
 		return nil, errOutboxShardState
 	}
@@ -493,7 +527,7 @@ func (mv *MultiView) outboxShards(k keys.Kind, lower, upper []byte) ([]*ShardSna
 		if err != nil || sn == nil {
 			return nil, err
 		}
-		return []*ShardSnap{sn}, nil
+		return []*shardSnap{sn}, nil
 	}
 	if mv.global == nil {
 		return nil, fmt.Errorf("shard %q snapshot was not opened for the keys of EMIT ASYNC INTO with no tenant", mv.router.Global().ID())

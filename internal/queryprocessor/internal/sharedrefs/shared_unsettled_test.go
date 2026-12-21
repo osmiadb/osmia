@@ -1,9 +1,8 @@
-package queryprocessor
+package sharedrefs
 
 import (
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -31,9 +30,9 @@ func TestAReadOfUnsettledEventsReferencesTheSharedTablesThatItCanRead(t *testing
 		if perr != nil {
 			t.Fatalf("parse %q: %v", x.sql, perr)
 		}
-		got, err := sharedrefs.WalkStmt(p.Statement, c)
+		got, err := walkStmt(p.Statement, c)
 		if err != nil || got != x.want {
-			t.Errorf("sharedrefs.WalkStmt(%q) = %v, %v, want %v", x.sql, got, err, x.want)
+			t.Errorf("walkStmt(%q) = %v, %v, want %v", x.sql, got, err, x.want)
 		}
 	}
 }

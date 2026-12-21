@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -57,7 +58,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 		}
 		target = sh
 		targetShard = sh.ID()
-	} else if p.multiShard {
+	} else if isMultiShard(p.router) {
 		target = p.router.Global()
 	}
 	owner := p
@@ -77,13 +78,12 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 
 func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 	return interactive.Deps[Step]{
-		Kind:              kindInteractive,
-		MultiShard:        p.multiShard,
-		ShardID:           p.shardID,
+		Kind:              slotgate.KindInteractive,
+		CatchUpShard:      p.sharedRefs.CommitCatchUpShard(),
 		Wall:              p.wall,
-		Clock:             p.clock,
-		Saver:             p.saver,
-		Fences:            p.fences,
+		Clock:             p.adj,
+		Saver:             p.adj,
+		Fences:            p.adj,
 		Slots:             p.slots,
 		Snapshots:         p.snapshots,
 		SharedRefs:        p.sharedRefs,
@@ -97,7 +97,7 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 			return txn.NewWithShared(s, shared, p.txLeader(nil), req)
 		},
 		CommitTx: func(ctx context.Context, tx *txn.Tx) error {
-			_, _, err := p.commitCatalog(ctx, tx, p.committer.Commit)
+			_, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
 			if c, ok := errors.AsType[conflictError](err); ok {
 				return p.conflicted(ctx, tx.Preconditions(), c)
 			}

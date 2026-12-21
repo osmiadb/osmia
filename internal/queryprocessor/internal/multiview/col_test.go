@@ -39,7 +39,7 @@ func TestAColumnarViewGivesTheFailureOfItsRead(t *testing.T) {
 
 func TestProjectedOfAMultiViewGivesTheFailureOfTheReadOfTheFiles(t *testing.T) {
 	ended := errors.New("the snapshot ended")
-	snap := func(v snapshots.View) *ShardSnap { return &ShardSnap{view: v} }
+	snap := func(v snapshots.View) *shardSnap { return &shardSnap{view: v} }
 	closed := snap(closingView{})
 	closed.CloseView(ended)
 	late := snap(projectionView{View: closingView{}, Projection: accesstest.New()})
@@ -51,14 +51,14 @@ func TestProjectedOfAMultiViewGivesTheFailureOfTheReadOfTheFiles(t *testing.T) {
 	noFile := snap(projectionView{View: closingView{}, Projection: accesstest.New()})
 	for _, c := range []struct {
 		name  string
-		snaps []*ShardSnap
+		snaps []*shardSnap
 		want  bool
 		err   error
 	}{
-		{"ended", []*ShardSnap{noFile, closed}, false, ended},
-		{"ended after its projection", []*ShardSnap{noFile, late}, false, ended},
-		{"a file", []*ShardSnap{noFile, withFile}, true, nil},
-		{"no file", []*ShardSnap{noFile, snap(closingView{})}, false, nil},
+		{"ended", []*shardSnap{noFile, closed}, false, ended},
+		{"ended after its projection", []*shardSnap{noFile, late}, false, ended},
+		{"a file", []*shardSnap{noFile, withFile}, true, nil},
+		{"no file", []*shardSnap{noFile, snap(closingView{})}, false, nil},
 	} {
 		mv := &MultiView{dataShards: c.snaps}
 		got, err := mv.SnapshotProjected(7)
@@ -115,7 +115,7 @@ func (r probeReader) Read(*colpart.ColBatch, int, int, []ids.ColumnID, colpart.S
 }
 
 func TestADecodeOfAShardSharesTheLockOfTheSnapshot(t *testing.T) {
-	sn := &ShardSnap{}
+	sn := &shardSnap{}
 	sn.view = probeView{View: closingView{}, Projection: accesstest.New(), probe: func() error {
 		if !sn.mu.TryRLock() {
 			return errors.New("a decode keeps the other decodes out")

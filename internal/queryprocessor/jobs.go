@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -51,7 +52,7 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoke
 	switch id, ok := tn.Get(); {
 	case meta:
 		targetShard = shardmap.MetaID
-		if p.multiShard {
+		if isMultiShard(p.router) {
 			target = p.router.Meta()
 		}
 	case ok:
@@ -60,7 +61,7 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoke
 			return err
 		}
 		target, targetShard = sh, sh.ID()
-	case p.multiShard:
+	case isMultiShard(p.router):
 		target = p.router.Global()
 	}
 	req := newRequest(ctx, tn)
@@ -105,10 +106,10 @@ func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.K
 // fails with the error of the fence or of the bind, or with UNIMPLEMENTED
 // when the statement binds.
 func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard ids.ShardID) error {
-	if err := p.slots.Begin(kindQuery); err != nil {
+	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
 		return err
 	}
-	defer p.slots.End(kindQuery)
+	defer p.slots.End(slotgate.KindQuery)
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return err
 	}
@@ -165,7 +166,7 @@ func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql strin
 					owner = sp
 				}
 			}
-			cur, fenced, err := owner.fences.TenantFence(sharedrefs.RefTenant(tn))
+			cur, fenced, err := owner.adj.TenantFence(sharedrefs.RefTenant(tn))
 			if err != nil {
 				return err
 			}

@@ -19,18 +19,18 @@ import (
 )
 
 func (mv *MultiView) SnapshotLookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return mv.scanWith(lower, upper, fn, func(sn *ShardSnap) (Scanner, error) {
+	return mv.scanWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {
 		return sn.view, nil
 	})
 }
 
 func (mv *MultiView) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	return mv.scanReverseWith(lower, upper, fn, func(sn *ShardSnap) (Scanner, error) {
+	return mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {
 		return sn.view, nil
 	})
 }
 
-func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) error, getScanner func(*ShardSnap) (Scanner, error)) error {
+func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	if err := mv.acct.Check(); err != nil {
 		return err
 	}
@@ -41,13 +41,13 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 	return mv.scanMerged(shards, lower, upper, fn, getScanner)
 }
 
-func (mv *MultiView) scanSingle(sn *ShardSnap, lower, upper []byte, fn func(key, value []byte) error) error {
-	return mv.scanSingleWith(sn, lower, upper, fn, func(s *ShardSnap) (Scanner, error) {
+func (mv *MultiView) scanSingle(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error) error {
+	return mv.scanSingleWith(sn, lower, upper, fn, func(s *shardSnap) (scanner, error) {
 		return s.view, nil
 	})
 }
 
-func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []byte) error, getScanner func(*ShardSnap) (Scanner, error)) error {
+func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	if err := mv.acct.Check(); err != nil {
 		return err
 	}
@@ -63,19 +63,19 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 	return mv.scanSingleReverseWith(shards[0], lower, upper, fn, getScanner)
 }
 
-func (mv *MultiView) scanSingleReverseWith(sn *ShardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*ShardSnap) (Scanner, error)) error {
+func (mv *MultiView) scanSingleReverseWith(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	for {
 		if err := mv.acct.Check(); err != nil {
 			return err
 		}
-		chunk, err := scanReverseChunkFromSnap(mv.ctx, sn, lower, upper, getScanner)
+		c, err := scanReverseChunkFromSnap(mv.ctx, sn, lower, upper, getScanner)
 		if err != nil {
 			return err
 		}
-		if err := chunk.Emit(fn); err != nil {
+		if err := c.Emit(fn); err != nil {
 			return err
 		}
-		next, ok := chunk.Next.Get()
+		next, ok := c.Next.Get()
 		if !ok {
 			return nil
 		}
@@ -83,8 +83,8 @@ func (mv *MultiView) scanSingleReverseWith(sn *ShardSnap, lower, upper []byte, f
 	}
 }
 
-func scanReverseChunkFromSnap(ctx context.Context, sn *ShardSnap, lower, upper []byte, getScanner func(*ShardSnap) (Scanner, error)) (Chunk, error) {
-	var chunk Chunk
+func scanReverseChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (scanner, error)) (chunk, error) {
+	var c chunk
 	err := sn.read(func(snapshots.View) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -93,32 +93,32 @@ func scanReverseChunkFromSnap(ctx context.Context, sn *ShardSnap, lower, upper [
 		if err != nil {
 			return err
 		}
-		cs := ChunkedScanner{Mode: ScanReverse}
-		chunk, err = cs.Finish(sc.ScanReverse(lower, upper, cs.Visitor(ctx)))
+		cs := chunkedScanner{Mode: scanReverse}
+		c, err = cs.Finish(sc.ScanReverse(lower, upper, cs.Visitor(ctx)))
 		return err
 	})
-	return chunk, err
+	return c, err
 }
 
-func (mv *MultiView) scanSingleWith(sn *ShardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*ShardSnap) (Scanner, error)) error {
+func (mv *MultiView) scanSingleWith(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	return emitChunks(mv.ctx, mv.acct.Check, sn, lower, upper, getScanner, fn)
 }
 
-func emitChunks(ctx context.Context, check func() error, sn *ShardSnap, lower, upper []byte, getScanner func(*ShardSnap) (Scanner, error), fn func(key, value []byte) error) error {
+func emitChunks(ctx context.Context, check func() error, sn *shardSnap, lower, upper []byte, getScanner func(*shardSnap) (scanner, error), fn func(key, value []byte) error) error {
 	for {
 		if check != nil {
 			if err := check(); err != nil {
 				return err
 			}
 		}
-		chunk, err := scanChunkFromSnap(ctx, sn, lower, upper, false, getScanner)
+		c, err := scanChunkFromSnap(ctx, sn, lower, upper, false, getScanner)
 		if err != nil {
 			return err
 		}
-		if err := chunk.Emit(fn); err != nil {
+		if err := c.Emit(fn); err != nil {
 			return err
 		}
-		next, ok := chunk.Next.Get()
+		next, ok := c.Next.Get()
 		if !ok {
 			return nil
 		}
@@ -126,11 +126,11 @@ func emitChunks(ctx context.Context, check func() error, sn *ShardSnap, lower, u
 	}
 }
 
-func scanChunkFromSnap(ctx context.Context, sn *ShardSnap, lower, upper []byte, deferLarge bool, getScanner func(*ShardSnap) (Scanner, error)) (Chunk, error) {
-	var chunk Chunk
-	mode := ScanForward
+func scanChunkFromSnap(ctx context.Context, sn *shardSnap, lower, upper []byte, deferLarge bool, getScanner func(*shardSnap) (scanner, error)) (chunk, error) {
+	var c chunk
+	mode := scanForward
 	if deferLarge {
-		mode = ScanForwardDeferLarge
+		mode = scanForwardDeferLarge
 	}
 	err := sn.read(func(snapshots.View) error {
 		if err := ctx.Err(); err != nil {
@@ -140,16 +140,16 @@ func scanChunkFromSnap(ctx context.Context, sn *ShardSnap, lower, upper []byte, 
 		if err != nil {
 			return err
 		}
-		cs := ChunkedScanner{Mode: mode}
-		chunk, err = cs.Finish(sc.Scan(lower, upper, cs.Visitor(ctx)))
+		cs := chunkedScanner{Mode: mode}
+		c, err = cs.Finish(sc.Scan(lower, upper, cs.Visitor(ctx)))
 		return err
 	})
-	return chunk, err
+	return c, err
 }
 
 type shardStream struct {
-	sn    *ShardSnap
-	chunk Chunk
+	sn    *shardSnap
+	chunk chunk
 	idx   int
 	start int
 }
@@ -162,27 +162,27 @@ func (s *shardStream) value() []byte {
 	return s.chunk.Buf[s.chunk.Ends[s.idx]:s.chunk.Ends[s.idx+1]:s.chunk.Ends[s.idx+1]]
 }
 
-func (s *shardStream) advance(ctx context.Context, upper []byte, getScanner func(*ShardSnap) (Scanner, error)) (bool, error) {
+func (s *shardStream) advance(ctx context.Context, upper []byte, getScanner func(*shardSnap) (scanner, error)) (bool, error) {
 	s.start = s.chunk.Ends[s.idx+1]
 	s.idx += 2
 	if s.idx < len(s.chunk.Ends) {
 		return true, nil
 	}
 	next, ok := s.chunk.Next.Get()
-	s.chunk = Chunk{}
+	s.chunk = chunk{}
 	if !ok {
 		return false, nil
 	}
 	for {
-		chunk, err := scanChunkFromSnap(ctx, s.sn, next, upper, true, getScanner)
+		c, err := scanChunkFromSnap(ctx, s.sn, next, upper, true, getScanner)
 		if err != nil {
 			return false, err
 		}
-		if len(chunk.Ends) > 0 {
-			s.chunk, s.idx, s.start = chunk, 0, 0
+		if len(c.Ends) > 0 {
+			s.chunk, s.idx, s.start = c, 0, 0
 			return true, nil
 		}
-		next, ok = chunk.Next.Get()
+		next, ok = c.Next.Get()
 		if !ok {
 			return false, nil
 		}
@@ -207,7 +207,7 @@ func siftDown(h []*shardStream, i int) {
 	}
 }
 
-func (mv *MultiView) scanMerged(shards []*ShardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*ShardSnap) (Scanner, error)) error {
+func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	if len(shards) == 0 {
 		return nil
 	}
@@ -218,31 +218,31 @@ func (mv *MultiView) scanMerged(shards []*ShardSnap, lower, upper []byte, fn fun
 	scanCtx, cancelScan := context.WithCancel(mv.ctx)
 	defer cancelScan()
 
-	initChunks := make([]Chunk, len(shards))
+	initChunks := make([]chunk, len(shards))
 	background.ForkJoin(len(shards), func(i int) {
-		chunk, err := scanChunkFromSnap(scanCtx, shards[i], lower, upper, true, getScanner)
+		c, err := scanChunkFromSnap(scanCtx, shards[i], lower, upper, true, getScanner)
 		if err != nil {
-			chunk.Err = err
+			c.Err = err
 			cancelScan()
 		}
-		initChunks[i] = chunk
+		initChunks[i] = c
 	})
 
 	heap := make([]*shardStream, 0, len(shards))
-	for i, chunk := range initChunks {
+	for i, c := range initChunks {
 		if err := mv.acct.Check(); err != nil {
 			return err
 		}
-		if chunk.Err != nil {
+		if c.Err != nil {
 			if aerr := mv.acct.Check(); aerr != nil {
 				return aerr
 			}
-			return chunk.Err
+			return c.Err
 		}
-		if len(chunk.Ends) == 0 {
+		if len(c.Ends) == 0 {
 			continue
 		}
-		heap = append(heap, &shardStream{sn: shards[i], chunk: chunk})
+		heap = append(heap, &shardStream{sn: shards[i], chunk: c})
 	}
 	for i := len(heap)/2 - 1; i >= 0; i-- {
 		siftDown(heap, i)
@@ -307,21 +307,21 @@ func (mv *MultiView) SnapshotCursor() (txn.ReadCursor, error) {
 	if err := mv.acct.Check(); err != nil {
 		return nil, err
 	}
-	return &multiCursor{mv: mv, entries: map[*ShardSnap]*shardCursorEntry{}}, nil
+	return &multiCursor{mv: mv, entries: map[*shardSnap]*shardCursorEntry{}}, nil
 }
 
 type multiCursor struct {
 	mv      *MultiView
 	mu      sync.Mutex
 	closed  bool
-	entries map[*ShardSnap]*shardCursorEntry
+	entries map[*shardSnap]*shardCursorEntry
 }
 
-func (mc *multiCursor) scannerFor(sn *ShardSnap) (Scanner, error) {
+func (mc *multiCursor) scannerFor(sn *shardSnap) (scanner, error) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 	if mc.closed {
-		return nil, ErrQueryEnded
+		return nil, errQueryEnded
 	}
 	if entry, ok := mc.entries[sn]; ok {
 		if entry.closed {
@@ -462,13 +462,13 @@ func scanTempShard(ctx context.Context, acct *account.Transaction, sh Shard, low
 	if err != nil {
 		return err
 	}
-	defer sn.CloseView(ErrQueryEnded)
-	return emitChunks(ctx, check, sn, lower, upper, func(s *ShardSnap) (Scanner, error) {
+	defer sn.CloseView(errQueryEnded)
+	return emitChunks(ctx, check, sn, lower, upper, func(s *shardSnap) (scanner, error) {
 		return s.view, nil
 	}, fn)
 }
 
-func openTempShardSnapshot(ctx context.Context, sh Shard) (*ShardSnap, error) {
+func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	lsn, err := snapshots.ReadLSN(ctx, sh.Journal())
 	if err != nil {
 		return nil, err
@@ -485,7 +485,7 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*ShardSnap, error) {
 	if err != nil {
 		return nil, snapshots.StateStopped()
 	}
-	return &ShardSnap{shard: sh, view: view, taken: sh.LeaderTime()}, nil
+	return &shardSnap{shard: sh, view: view, taken: sh.LeaderTime()}, nil
 }
 
 // SystemShardLookupFunc builds a sysview.ShardLookupFunc reading tn's local

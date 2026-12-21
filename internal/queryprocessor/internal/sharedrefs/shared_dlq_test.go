@@ -1,11 +1,10 @@
-package queryprocessor
+package sharedrefs
 
 import (
 	"errors"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -93,9 +92,9 @@ func TestAStatementOnADLQReferencesTheSharedTablesThatItCanRead(t *testing.T) {
 		if perr != nil {
 			t.Fatalf("parse %q: %v", x.sql, perr)
 		}
-		got, err := sharedrefs.WalkStmt(p.Statement, c)
+		got, err := walkStmt(p.Statement, c)
 		if err != nil || got != x.want {
-			t.Errorf("sharedrefs.WalkStmt(%q) = %v, %v, want %v", x.sql, got, err, x.want)
+			t.Errorf("walkStmt(%q) = %v, %v, want %v", x.sql, got, err, x.want)
 		}
 	}
 }
@@ -163,9 +162,9 @@ func TestAStatementReferencesASharedTableOnlyThroughTheLinksThatItFollows(t *tes
 		if perr != nil {
 			t.Fatalf("parse %q: %v", x.sql, perr)
 		}
-		got, err := sharedrefs.WalkStmt(p.Statement, c)
+		got, err := walkStmt(p.Statement, c)
 		if err != nil || got != x.want {
-			t.Errorf("sharedrefs.WalkStmt(%q) = %v, %v, want %v", x.sql, got, err, x.want)
+			t.Errorf("walkStmt(%q) = %v, %v, want %v", x.sql, got, err, x.want)
 		}
 	}
 }
@@ -176,7 +175,7 @@ type unlistedStatement struct{ syntax.Query }
 // A statement of a type that the walk does not list can read any SHARED
 // table, so the walk never misses one.
 func TestAStatementOfAnUnlistedTypeReferencesSharedTables(t *testing.T) {
-	got, err := sharedrefs.WalkStmt(&unlistedStatement{}, newSharedDLQCatalog())
+	got, err := walkStmt(&unlistedStatement{}, newSharedDLQCatalog())
 	if err != nil || !got {
 		t.Fatalf("walkStmtForShared of an unlisted statement = %v, %v, want true", got, err)
 	}
@@ -216,7 +215,7 @@ func TestWalkStmtForSharedReturnsCatalogErrorsDirectly(t *testing.T) {
 		{"descriptor error", failingSharedCatalog{base: newSharedDLQCatalog(), descErr: want}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, err := sharedrefs.WalkStmt(p.Statement, tc.cat); got || !errors.Is(err, want) {
+			if got, err := walkStmt(p.Statement, tc.cat); got || !errors.Is(err, want) {
 				t.Fatalf("walkStmtForShared = (%v, %v), want (false, %v)", got, err, want)
 			}
 		})

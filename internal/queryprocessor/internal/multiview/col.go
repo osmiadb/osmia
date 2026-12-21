@@ -42,7 +42,7 @@ func (mv *MultiView) SnapshotColumnarView(tableID ids.ObjectID, kt keyspace.Tena
 func (mv *MultiView) SnapshotProjected(tableID ids.ObjectID) (bool, error) {
 	snaps := mv.dataShards
 	if mv.only != nil {
-		snaps = []*ShardSnap{mv.only}
+		snaps = []*shardSnap{mv.only}
 	}
 	for _, sn := range append(slices.Clip(snaps), mv.shared) {
 		if sn == nil {

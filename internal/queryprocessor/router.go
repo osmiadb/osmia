@@ -142,7 +142,7 @@ func (a mvShardAdapter) WaitAllRefTickets(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	return sp.barrier.WaitAllRefTickets(ctx)
+	return sp.sharedRefs.WaitAllRefTickets(ctx)
 }
 
 type mvRouterAdapter struct{ r ShardRouter }
@@ -171,9 +171,17 @@ func (a mvRouterAdapter) CatchUpCatalog(ctx context.Context, minVersion logentry
 	return a.r.CatchUpCatalog(ctx, minVersion, shardIDs...)
 }
 
+func isMultiShard(r ShardRouter) bool {
+	if r == nil {
+		return false
+	}
+	_, single := r.(singleShardRouter)
+	return !single
+}
+
 func (p *Processor) catchUpCatalog(ctx context.Context, shardIDs ...ids.ShardID) error {
 	minVer, set := minCatalogVersion(ctx)
-	if !set && !p.multiShard {
+	if !set && !isMultiShard(p.router) {
 		return nil
 	}
 	if !set && len(shardIDs) == 1 && shardIDs[0] == shardmap.MetaID {

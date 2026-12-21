@@ -27,7 +27,7 @@ func refCols(s int, cols ...string) StepRef {
 }
 
 type retryOnceAdjudicator struct {
-	Committer
+	Adjudicator
 	failed atomic.Bool
 	lsn    func() commitrequest.Answer
 	hook   func()
@@ -38,7 +38,7 @@ func (a *retryOnceAdjudicator) Commit(ctx context.Context, req commitrequest.Req
 		a.hook()
 		return a.lsn(), nil
 	}
-	return a.Committer.Commit(ctx, req)
+	return a.Adjudicator.Commit(ctx, req)
 }
 
 func TestStepParamsCoreAndEdgeCases(t *testing.T) {
@@ -330,9 +330,9 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 	}
 
 	// 13. OCC retry clears stepbind state and recomputes step_params on the new snapshot.
-	origAdj := l.committer
-	l.committer = &retryOnceAdjudicator{
-		Committer: origAdj,
+	origAdj := l.adj
+	l.adj = &retryOnceAdjudicator{
+		Adjudicator: origAdj,
 		lsn: func() commitrequest.Answer {
 			lsn, err := l.storage.Applied()
 			if err != nil {
@@ -346,7 +346,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 			}
 		},
 		hook: func() {
-			l.committer = origAdj
+			l.adj = origAdj
 			batch(t, l, step("UPDATE items SET note = 'after-retry' WHERE id = 1"))
 		},
 	}
@@ -367,7 +367,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		step("SELECT note FROM items WHERE id = 1"),
 		{SQL: "SELECT CAST($n AS Nullable(STRING))", StepParams: map[string]StepRef{"n": refCol(0, "note")}},
 	}
-	aloneRes, err := l.runAlone(t.Context(), batchRun{
+	aloneRes, err := l.runAloneBatch(t.Context(), &batchRun{
 		req:    newRequest(t.Context(), tenant.Key{}),
 		parsed: parseSteps(t, aloneSteps),
 		steps:  aloneSteps,

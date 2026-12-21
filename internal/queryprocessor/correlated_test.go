@@ -156,7 +156,7 @@ func TestASubqueryDoesNotConflictOnTheRangesOfARowThatWhereRemoves(t *testing.T)
 			// A writes a row, so that its commit checks its reads.
 			runIn(t, a, step(c.a), step("INSERT INTO log (id) VALUES (1)"))
 			batch(t, l, step(c.b))
-			err := commitTx(t.Context(), l, a, l.committer.Commit)
+			err := commitTx(t.Context(), l, a, l.adj.Commit)
 			switch {
 			case c.conflict && !errors.Is(err, errConflict):
 				t.Errorf("the commit of A = %v, want a conflict", err)

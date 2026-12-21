@@ -103,7 +103,7 @@ type twoShardEntry struct {
 func (e twoShardEntry) ID() ids.ShardID                { return ids.ShardID(e.id) }
 func (e twoShardEntry) Storage() Storage               { return e.proc.storage }
 func (e twoShardEntry) Journal() Journal               { return e.proc.journal }
-func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.clock.LeaderTime() }
+func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.adj.LeaderTime() }
 func (e twoShardEntry) Processor() (*Processor, bool)  { return e.proc, e.proc != nil }
 func (e twoShardEntry) BeginInFlight() (func(), error) { return e.proc.BeginSlot() }
 
@@ -135,11 +135,11 @@ func (r *twoShardRouter) DropOutbox(context.Context, OutboxDrop) ([]ShardDiscard
 
 func execLocalDDL(t *testing.T, p *Processor, steps ...Step) {
 	t.Helper()
-	prev := p.multiShard
-	p.multiShard = false
-	defer func() { p.multiShard = prev }()
+	prev := p.router
+	p.router = singleShardRouter{shard: singleShard{reader: p.reader}}
+	defer func() { p.router = prev }()
 	if _, err := executeTx(p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
-		t.Fatalf("local DDL on %s: %v", p.shardID, err)
+		t.Fatalf("local DDL: %v", err)
 	}
 }
 

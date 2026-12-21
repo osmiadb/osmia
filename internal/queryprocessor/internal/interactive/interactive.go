@@ -2,6 +2,22 @@
 // context-cancellation hook, lazy SHARED-table snapshot pinning, fence
 // admission/rechecks, and idempotency record checks/writes for interactive
 // transactions.
+//
+// # Invariants
+//
+//   - Session.end runs its cleanup (closing tx, storing err, releasing the
+//     slotgate slot) at most once under Session.mu; subsequent calls leave
+//     Session.err untouched.
+//   - Session.expire uses TryLock so it never blocks a concurrent statement or
+//     commit holding Session.mu; in-flight operations observe expiration on
+//     their own snapshot checks.
+//   - lazyShared pins a SHARED-table snapshot at most once, verifies its
+//     CatalogVersion matches the local snapshot's CatalogVersion, and checks
+//     each accessed table ID at most once against Ref.Check.
+//   - FenceAt is the single owner for reading and decoding a tenant fence from
+//     any KV lookup function.
+//   - Deps.CatchUpShard carries the shard ID needing pre-commit catalog
+//     catch-up as opt.Val[ids.ShardID], replacing boolean+empty-ID sentinels.
 package interactive
 
 import (
@@ -23,6 +39,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
@@ -77,9 +94,8 @@ type StepHooks struct {
 //
 //exhaustruct:enforce
 type Deps[S any] struct {
-	Kind              string
-	MultiShard        bool
-	ShardID           ids.ShardID
+	Kind              slotgate.Kind
+	CatchUpShard      opt.Val[ids.ShardID]
 	Wall              clock.Clock
 	Clock             idempotency.ClockSource
 	Saver             NumberSaver
@@ -139,12 +155,13 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		defer key.release()
 	}
 	var floor logentry.LSN
-	if deps.SharedRefs.IsTenantShard() {
-		if err := deps.SharedRefs.Barrier().WaitRefTickets(ctx, sharedrefs.RefTenant(b.Tenant)); err != nil {
+	ta, isTenant := deps.SharedRefs.TenantAccess()
+	if isTenant {
+		if err := ta.Barrier.WaitRefTickets(ctx, sharedrefs.RefTenant(b.Tenant)); err != nil {
 			deps.Slots.End(deps.Kind)
 			return err
 		}
-		floor = deps.SharedRefs.Ref().PublishedLSN()
+		floor = ta.Ref.PublishedLSN()
 	}
 	s, err := deps.ConfirmedSnapshot(ctx, 0)
 	if err != nil {
@@ -152,7 +169,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		return err
 	}
 	var shared *lazyShared
-	if deps.SharedRefs.IsTenantShard() {
+	if isTenant {
 		has, err := s.Catalog().HasSharedTables(s.Scan)
 		if err != nil {
 			deps.Slots.End(deps.Kind)
@@ -161,6 +178,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		if has {
 			shared = &lazyShared{
 				sr:     deps.SharedRefs,
+				ref:    ta.Ref,
 				snaps:  deps.Snapshots,
 				catch:  deps.CatchUpCatalog,
 				ctx:    ctx,
@@ -322,8 +340,8 @@ func (it *Session[S]) commit(ctx context.Context) error {
 	}
 	wroteBeforeRecord := !tx.WroteNothing()
 	err := it.writeRecord()
-	if err == nil && wroteBeforeRecord && it.deps.MultiShard && it.deps.ShardID != "" && it.deps.ShardID != shardmap.MetaID {
-		err = it.deps.CatchUpRequested(ctx, it.deps.ShardID)
+	if shardID, ok := it.deps.CatchUpShard.Get(); err == nil && wroteBeforeRecord && ok {
+		err = it.deps.CatchUpRequested(ctx, shardID)
 	}
 	if err == nil {
 		err = it.deps.CommitTx(ctx, tx)
@@ -477,7 +495,7 @@ func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest) error 
 		return nil
 	}
 	it.tx.RequireFence(token)
-	cur, fenced, err := fenceAt(s.Get, tn)
+	cur, fenced, err := FenceAt(s.Get, tn)
 	if err == nil {
 		_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: token}, commitrequest.FenceTransition{})
 	}
@@ -501,7 +519,9 @@ func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest) error 
 	return it.err
 }
 
-func fenceAt(get func(key []byte) ([]byte, bool, error), tn tenant.Key) (keyspace.TenantFence, bool, error) {
+// FenceAt returns the fence of the tenant tn in the state that get reads,
+// and whether tn is fenced there.
+func FenceAt(get func(key []byte) ([]byte, bool, error), tn tenant.Key) (keyspace.TenantFence, bool, error) {
 	key, err := keyspace.TenantFenceKey(sharedrefs.RefTenant(tn))
 	if err != nil {
 		return keyspace.TenantFence{}, false, err
@@ -569,6 +589,7 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 // read inside an interactive transaction.
 type lazyShared struct {
 	sr       *sharedrefs.Coordinator
+	ref      sharedrefs.Ref
 	snaps    *snapshots.Registry
 	catch    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	ctx      context.Context
@@ -590,7 +611,7 @@ func errSharedMoved() error {
 func (l *lazyShared) verify(key []byte) error {
 	id, ok := keyroute.RowDataTable(key)
 	if l.pinned == nil {
-		if err := l.sr.Ref().Wait(l.ctx, l.floor); err != nil {
+		if err := l.ref.Wait(l.ctx, l.floor); err != nil {
 			return err
 		}
 		pinned, err := l.sr.RefSnapshot()
@@ -624,7 +645,7 @@ func (l *lazyShared) verify(key []byte) error {
 	for i, sp := range spans {
 		reads[i] = commitrequest.Range{Lower: sp.Start, Upper: sp.End}
 	}
-	if _, _, conflict := l.sr.Ref().Check(l.floor, reads); conflict {
+	if _, _, conflict := l.ref.Check(l.floor, reads); conflict {
 		return errSharedMoved()
 	}
 	if l.verified == nil {
@@ -638,7 +659,7 @@ func (l *lazyShared) catchUp(ver logentry.LSN) (*snapshots.Handle, error) {
 	if err := l.catch(l.ctx, ver, shardmap.GlobalID); err != nil {
 		return nil, err
 	}
-	if _, err := l.sr.Ref().ReadIndex(l.ctx); err != nil {
+	if _, err := l.ref.ReadIndex(l.ctx); err != nil {
 		return nil, err
 	}
 	return l.sr.RefSnapshot()

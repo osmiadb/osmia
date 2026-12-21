@@ -1,6 +1,25 @@
 // Package multiview owns single-shard and multi-shard read-only snapshot
 // views, per-shard lock/expiry lifecycle, bounded chunked scanning with k-way
 // merge heaps, key routing, and columnar projection wrappers.
+//
+// # Invariants
+//
+//   - SingleView and MultiView expose only Snapshot-prefixed read methods:
+//     no uncommitted-write overlay, no OCC read-set recording, and no write
+//     methods.
+//   - ShardSnap.mu synchronizes view access with close: key reads and metadata
+//     calls take Lock, columnar row-group decodes take RLock so decodes run
+//     concurrently while excluding CloseView, and expire uses TryLock so it
+//     never deadlocks with an active read.
+//   - Every scan chunk holds at most chunkKeys entries and chunkBytes bytes
+//     (and at least one key so forward progress is always guaranteed).
+//   - Scatter registers its root and per-shard expiry watches atomically via
+//     snapshots.Registry.Track and closes every opened view and registry entry
+//     in MultiView.Close.
+//   - openShardsParallel cancels sibling opens on failure and returns the
+//     first non-cancellation error when the parent context is still live.
+//   - Each restricted view returned by MultiView.ShardViews reads only keys
+//     belonging to its single assigned Data Shard.
 package multiview
 
 import (
@@ -15,34 +34,34 @@ import (
 // The size of the chunks in which a query scans its view: the number of keys,
 // and the bytes of keys and values. A chunk holds at least one key.
 const (
-	ChunkKeys  = 1024
-	ChunkBytes = 256 << 10
+	chunkKeys  = 1024
+	chunkBytes = 256 << 10
 )
 
-// ErrChunkFull stops the scan of one chunk.
-var ErrChunkFull = errors.New("the chunk of the scan is full")
+// errChunkFull stops the scan of one chunk.
+var errChunkFull = errors.New("the chunk of the scan is full")
 
-// ErrQueryEnded is the error of a read after the end of its query.
-var ErrQueryEnded = errors.New("the query read its view after its end")
+// errQueryEnded is the error of a read after the end of its query.
+var errQueryEnded = errors.New("the query read its view after its end")
 
-// Scanner scans the keys of a range in forward or reverse key order.
-type Scanner interface {
+// scanner scans the keys of a range in forward or reverse key order.
+type scanner interface {
 	Scan(lower, upper []byte, fn func(key, value []byte) error) error
 	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
-// ScanMode selects forward, forward with deferred large values, or reverse
+// scanMode selects forward, forward with deferred large values, or reverse
 // chunk buffering.
-type ScanMode uint8
+type scanMode uint8
 
 const (
-	ScanForward ScanMode = iota
-	ScanForwardDeferLarge
-	ScanReverse
+	scanForward scanMode = iota
+	scanForwardDeferLarge
+	scanReverse
 )
 
-// Chunk holds one buffered slice of key-value pairs returned by a scan chunk.
-type Chunk struct {
+// chunk holds one buffered slice of key-value pairs returned by a scan chunk.
+type chunk struct {
 	Buf  []byte
 	Ends []int
 	Next opt.Val[[]byte]
@@ -51,7 +70,7 @@ type Chunk struct {
 }
 
 // Emit passes each buffered key-value pair in c to fn in order.
-func (c *Chunk) Emit(fn func(key, value []byte) error) error {
+func (c *chunk) Emit(fn func(key, value []byte) error) error {
 	start := 0
 	for i := 0; i < len(c.Ends); i += 2 {
 		key := c.Buf[start:c.Ends[i]:c.Ends[i]]
@@ -64,48 +83,52 @@ func (c *Chunk) Emit(fn func(key, value []byte) error) error {
 	return nil
 }
 
-// ChunkedScanner buffers up to ChunkKeys entries and ChunkBytes bytes from one
-// forward or reverse scan callback into a Chunk.
-type ChunkedScanner struct {
-	Mode  ScanMode
-	Chunk Chunk
+// chunkedScanner buffers up to chunkKeys entries and chunkBytes bytes from one
+// forward or reverse scan callback into a chunk.
+//
+// In scanForwardDeferLarge mode (multi-shard merge heaps), an entry whose
+// key+value exceeds chunkBytes on an empty chunk stores only its key and sets
+// Lazy so callers materialize the value only at the merge head.
+type chunkedScanner struct {
+	Mode  scanMode
+	Chunk chunk
 }
 
 // Visitor returns a scan callback that appends entries into cs.Chunk until the
 // chunk limit is reached or ctx is canceled.
-func (cs *ChunkedScanner) Visitor(ctx context.Context) func(key, value []byte) error {
+func (cs *chunkedScanner) Visitor(ctx context.Context) func(key, value []byte) error {
 	return func(key, value []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		c := &cs.Chunk
-		if len(c.Ends) > 0 && (len(c.Ends) == 2*ChunkKeys || c.Lazy || len(c.Buf)+len(key)+len(value) > ChunkBytes) {
+		if len(c.Ends) > 0 && (len(c.Ends) == 2*chunkKeys || c.Lazy || len(c.Buf)+len(key)+len(value) > chunkBytes) {
 			switch cs.Mode {
-			case ScanForward, ScanForwardDeferLarge:
+			case scanForward, scanForwardDeferLarge:
 				c.Next = opt.Some(bytes.Clone(key))
-			case ScanReverse:
+			case scanReverse:
 				keyStart := 0
 				if len(c.Ends) > 2 {
 					keyStart = c.Ends[len(c.Ends)-3]
 				}
 				c.Next = opt.Some(bytes.Clone(c.Buf[keyStart:c.Ends[len(c.Ends)-2]]))
 			default:
-				// Invariant: Mode is set only to the three ScanMode constants above.
+				// Invariant: Mode is set only to the three scanMode constants above.
 				panic(fmt.Sprintf("unknown scan mode %d", cs.Mode))
 			}
-			return ErrChunkFull
+			return errChunkFull
 		}
 		switch cs.Mode {
-		case ScanForward, ScanReverse:
-		case ScanForwardDeferLarge:
-			if len(key)+len(value) > ChunkBytes {
+		case scanForward, scanReverse:
+		case scanForwardDeferLarge:
+			if len(key)+len(value) > chunkBytes {
 				c.Buf = append(c.Buf, key...)
 				c.Ends = append(c.Ends, len(c.Buf), len(c.Buf))
 				c.Lazy = true
 				return nil
 			}
 		default:
-			// Invariant: Mode is set only to the three ScanMode constants above.
+			// Invariant: Mode is set only to the three scanMode constants above.
 			panic(fmt.Sprintf("unknown scan mode %d", cs.Mode))
 		}
 		c.Buf = append(c.Buf, key...)
@@ -116,10 +139,10 @@ func (cs *ChunkedScanner) Visitor(ctx context.Context) func(key, value []byte) e
 	}
 }
 
-// Finish converts ErrChunkFull into a nil error while returning the buffered
+// Finish converts errChunkFull into a nil error while returning the buffered
 // chunk.
-func (cs *ChunkedScanner) Finish(err error) (Chunk, error) {
-	if errors.Is(err, ErrChunkFull) {
+func (cs *chunkedScanner) Finish(err error) (chunk, error) {
+	if errors.Is(err, errChunkFull) {
 		return cs.Chunk, nil
 	}
 	return cs.Chunk, err

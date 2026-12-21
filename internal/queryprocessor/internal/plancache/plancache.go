@@ -1,6 +1,19 @@
 // Package plancache caches bound and planned statements keyed by catalog
 // version, tenant scope, request kind, and SQL text, with per-shard bounded LRU
 // eviction in the caller's goroutine.
+//
+// # Invariants
+//
+//   - Cache keys include catalog version, tenant type, request flags, and SQL
+//     text, and never hold a tenant ID, principal, or parameter value.
+//   - Bound plans are immutable after insertion and shared safely across
+//     tenants of the same key.
+//   - Non-cacheable statements (DDL, auth, job, control, or text longer than
+//     MaxText) and transactions that wrote the catalog bypass both lookup and
+//     insertion and bind directly against the transaction's catalog reads.
+//   - Each shard independently keeps len(entries) <= Entries/shards and
+//     bytes <= bytesBound/shards via LRU eviction under its own mutex, starting
+//     no goroutine.
 package plancache
 
 import (
@@ -27,29 +40,29 @@ import (
 // request fails at a bound. A statement whose text is longer than MaxText bytes
 // binds at each run and stays out of the cache.
 const (
-	Shards  = 16
-	Entries = 4096
-	Bytes   = 32 << 20
-	MaxText = 16 << 10
+	shards     = 16
+	Entries    = 4096
+	bytesBound = 32 << 20
+	MaxText    = 16 << 10
 )
 
-// DefectCrossesTenants makes the cache keep the tenant of the request that
+// defectCrossesTenants makes the cache keep the tenant of the request that
 // filled an entry and flag hits to run in that tenant.
-const DefectCrossesTenants = "plan_cache_crosses_tenants"
+const defectCrossesTenants = "plan_cache_crosses_tenants"
 
-// Key is what decides the result of a bind besides the catalog. It holds no
-// tenant ID, principal, or parameter value.
-type Key struct {
-	CatalogVersion logentry.LSN
-	TenantType     opt.Val[ids.TenantTypeID]
-	Query          bool
-	ReadOnly       bool
-	Paginated      bool
-	SQL            string
+// cacheKey is what decides the result of a bind besides the catalog. It holds
+// no tenant ID, principal, or parameter value.
+type cacheKey struct {
+	catalogVersion logentry.LSN
+	tenantType     opt.Val[ids.TenantTypeID]
+	query          bool
+	readOnly       bool
+	paginated      bool
+	sql            string
 }
 
 // Bound is a statement after bind and the planner, shared across every tenant
-// of its Key's TenantScope. No stage changes it.
+// of its cacheKey's TenantScope. No stage changes it.
 type Bound struct {
 	Params    bind.ParamTable
 	Optionals []bind.OptionalItem
@@ -69,7 +82,7 @@ type BindSource interface {
 
 // Cached is the plan of a statement for one run: the Bound result, whether the
 // cache keeps it, and test-only tenant-crossing metadata under
-// DefectCrossesTenants.
+// defectCrossesTenants.
 type Cached struct {
 	Bound   *Bound
 	Cached  bool
@@ -94,10 +107,10 @@ type Reused struct {
 	cp      Cached
 }
 
-// Cache keeps Bound statements by Key across Shards independently locked LRU
-// shards. It starts no goroutine.
+// Cache keeps Bound statements by cacheKey across shards independently locked
+// LRU shards. It starts no goroutine.
 type Cache struct {
-	shards [Shards]planShard
+	shards [shards]planShard
 	hits   atomic.Uint64
 	misses atomic.Uint64
 	bypass atomic.Uint64
@@ -106,13 +119,13 @@ type Cache struct {
 
 type planShard struct {
 	mu      sync.Mutex
-	entries map[Key]*list.Element
+	entries map[cacheKey]*list.Element
 	order   list.List
 	bytes   int
 }
 
 type planEntry struct {
-	key    Key
+	key    cacheKey
 	bound  *Bound
 	size   int
 	filler tenant.Key
@@ -120,40 +133,40 @@ type planEntry struct {
 
 func planEntryBytes(sql string) int { return 1<<10 + 32*len(sql) }
 
-// Cacheable reports whether the cache keeps the plan of parsed: a statement of
+// cacheable reports whether the cache keeps the plan of parsed: a statement of
 // a class that ExecuteTx sends, whose text is at most MaxText bytes.
-func Cacheable(parsed *syntax.Parsed) bool {
+func cacheable(parsed *syntax.Parsed) bool {
 	return len(parsed.Text) <= MaxText && parsed.Statement.Kind().Class().Sends(statements.RpcExecuteTx)
 }
 
-// BindCatalog returns the catalog in which parsed binds in tx. Statements that
+// bindCatalog returns the catalog in which parsed binds in tx. Statements that
 // change definitions read the catalog through tx; cacheable statements bind
 // without recording transaction reads so hits and misses read the same keys.
-func BindCatalog(tx BindSource, parsed *syntax.Parsed) bind.Catalog {
+func bindCatalog(tx BindSource, parsed *syntax.Parsed) bind.Catalog {
 	c := bind.Catalog{Uses: tx.Catalog(), Snapshot: tx.SnapshotCatalog()}
-	if !Cacheable(parsed) {
+	if !cacheable(parsed) {
 		c.Reads = catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 	}
 	return c
 }
 
-// Lookup returns the plan of parsed in tx with request req, from the cache on
+// lookup returns the plan of parsed in tx with request req, from the cache on
 // hit or by binding and planning in tx on miss. Non-cacheable statements and
 // transactions that wrote the catalog bind without reading or filling the
 // cache.
-func (c *Cache) Lookup(tx BindSource, parsed *syntax.Parsed, req bind.Request) (Cached, error) {
-	if !Cacheable(parsed) || tx.WroteCatalog() {
+func (c *Cache) lookup(tx BindSource, parsed *syntax.Parsed, req bind.Request) (Cached, error) {
+	if !cacheable(parsed) || tx.WroteCatalog() {
 		c.bypass.Add(1)
 		b, err := bindStatement(tx, parsed, req)
 		return Cached{Bound: b}, err
 	}
-	key := Key{
-		CatalogVersion: tx.CatalogVersion(),
-		TenantType:     req.Scope.TenantType,
-		Query:          req.Query,
-		ReadOnly:       req.ReadOnly,
-		Paginated:      req.Paginated,
-		SQL:            parsed.Text,
+	key := cacheKey{
+		catalogVersion: tx.CatalogVersion(),
+		tenantType:     req.Scope.TenantType,
+		query:          req.Query,
+		readOnly:       req.ReadOnly,
+		paginated:      req.Paginated,
+		sql:            parsed.Text,
 	}
 	sh := c.shard(key)
 	if e, ok := sh.get(key); ok {
@@ -161,7 +174,7 @@ func (c *Cache) Lookup(tx BindSource, parsed *syntax.Parsed, req bind.Request) (
 		return Cached{
 			Bound:   e.bound,
 			Cached:  true,
-			Crossed: e.filler != tenant.Key{} && testport.Enabled && testport.Defect(DefectCrossesTenants),
+			Crossed: e.filler != tenant.Key{} && testport.Enabled && testport.Defect(defectCrossesTenants),
 			Filler:  e.filler,
 		}, nil
 	}
@@ -170,8 +183,8 @@ func (c *Cache) Lookup(tx BindSource, parsed *syntax.Parsed, req bind.Request) (
 	if err != nil {
 		return Cached{}, err
 	}
-	e := planEntry{key: key, bound: b, size: planEntryBytes(key.SQL)}
-	if testport.Enabled && testport.Defect(DefectCrossesTenants) {
+	e := planEntry{key: key, bound: b, size: planEntryBytes(key.sql)}
+	if testport.Enabled && testport.Defect(defectCrossesTenants) {
 		e.filler = tx.Tenant()
 	}
 	sh.put(e)
@@ -185,7 +198,7 @@ func (c *Cache) LookupPlan(tx BindSource, parsed *syntax.Parsed, req bind.Reques
 		c.reuses.Add(1)
 		return reuse.cp, nil
 	}
-	cp, err := c.Lookup(tx, parsed, req)
+	cp, err := c.lookup(tx, parsed, req)
 	if err != nil {
 		return Cached{}, err
 	}
@@ -221,12 +234,12 @@ func (c *Cache) Prepare(
 	}, nil
 }
 
-func (c *Cache) shard(k Key) *planShard {
-	h := xxhash.Sum64String(k.SQL) ^ uint64(k.CatalogVersion)
-	return &c.shards[h%Shards]
+func (c *Cache) shard(k cacheKey) *planShard {
+	h := xxhash.Sum64String(k.sql) ^ uint64(k.catalogVersion)
+	return &c.shards[h%shards]
 }
 
-func (s *planShard) get(k Key) (planEntry, bool) {
+func (s *planShard) get(k cacheKey) (planEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	el, ok := s.entries[k]
@@ -241,14 +254,14 @@ func (s *planShard) put(e planEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.entries == nil {
-		s.entries = map[Key]*list.Element{}
+		s.entries = map[cacheKey]*list.Element{}
 	}
 	if _, ok := s.entries[e.key]; ok {
 		return
 	}
 	s.entries[e.key] = s.order.PushFront(&e)
 	s.bytes += e.size
-	for len(s.entries) > Entries/Shards || s.bytes > Bytes/Shards {
+	for len(s.entries) > Entries/shards || s.bytes > bytesBound/shards {
 		last := s.order.Back()
 		old := s.order.Remove(last).(*planEntry)
 		delete(s.entries, old.key)
@@ -257,7 +270,7 @@ func (s *planShard) put(e planEntry) {
 }
 
 func bindStatement(tx BindSource, parsed *syntax.Parsed, req bind.Request) (*Bound, error) {
-	bound, err := bind.Bind(parsed, BindCatalog(tx, parsed), req)
+	bound, err := bind.Bind(parsed, bindCatalog(tx, parsed), req)
 	if err != nil {
 		return nil, err
 	}

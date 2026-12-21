@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -45,7 +44,11 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
 	cats := catalog.NewVersions()
 	local := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 5}, reg, time.Unix(10, 0), cats)
-	defer func() { _ = local.Close() }()
+	defer func() {
+		if err := local.Close(); err != nil {
+			t.Errorf("local.Close: %v", err)
+		}
+	}()
 
 	rowKey, err := tablekey.TableRowPrefix(42, keyspace.NoTenant())
 	if err != nil {
@@ -53,10 +56,11 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 	}
 	coord := func(ref sharedrefs.Ref) *sharedrefs.Coordinator {
 		return sharedrefs.NewCoordinator(sharedrefs.Deps{
-			IsTenantShard:     true,
-			ShardID:           "shard_1",
-			Barrier:           nil,
-			Ref:               ref,
+			Role: sharedrefs.TenantShard(sharedrefs.TenantAccess{
+				ShardID: "shard_1",
+				Barrier: nil,
+				Ref:     ref,
+			}),
 			Snapshots:         reg,
 			Catalogs:          cats,
 			Now:               func() time.Time { return time.Unix(10, 0) },
@@ -68,8 +72,10 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 		})
 	}
 
+	mismatchRef := &stubRef{view: &stubView{lsn: 2, catVer: 6}}
 	mismatch := &lazyShared{
-		sr:    coord(&stubRef{view: &stubView{lsn: 2, catVer: 6}}),
+		sr:    coord(mismatchRef),
+		ref:   mismatchRef,
 		snaps: reg,
 		ctx:   t.Context(),
 		local: local,
@@ -79,8 +85,10 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 		t.Fatal("verify must fail when projection catalog version is newer than local")
 	}
 
+	conflictRef := &stubRef{conflict: true, view: &stubView{lsn: 2, catVer: 5}}
 	conflict := &lazyShared{
-		sr:    coord(&stubRef{conflict: true, view: &stubView{lsn: 2, catVer: 5}}),
+		sr:    coord(conflictRef),
+		ref:   conflictRef,
 		snaps: reg,
 		ctx:   t.Context(),
 		local: local,
@@ -89,22 +97,24 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 	if err := conflict.verify(rowKey); err == nil {
 		t.Fatal("verify must fail when Ref.Check reports conflict")
 	}
-	_ = conflict.Close()
+	if err := conflict.Close(); err != nil {
+		t.Fatalf("conflict.Close: %v", err)
+	}
 }
 
 func TestSessionExpireSkipsWhenLockedAndEndsOnce(t *testing.T) {
 	ended := 0
-	gates := slotgate.New(func(_ string, n int) {
+	gates := slotgate.New(func(_ slotgate.Kind, n int) {
 		if n == 0 {
 			ended++
 		}
 	})
-	if err := gates.Begin("INTERACTIVE"); err != nil {
+	if err := gates.Begin(slotgate.KindInteractive); err != nil {
 		t.Fatal(err)
 	}
 	var it Session[struct{}]
 	it.deps.Slots = gates
-	it.deps.Kind = "INTERACTIVE"
+	it.deps.Kind = slotgate.KindInteractive
 	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
 	cats := catalog.NewVersions()
 	h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), cats)
@@ -124,5 +134,4 @@ func TestSessionExpireSkipsWhenLockedAndEndsOnce(t *testing.T) {
 	if !errors.Is(it.err, boom) || ended != 1 {
 		t.Fatalf("second end overwrote err=%v or double-ended=%d", it.err, ended)
 	}
-	_ = ids.ObjectID(0)
 }

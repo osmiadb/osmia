@@ -76,7 +76,7 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 		return ControlResult{}, err
 	}
 	meta := p
-	if p.multiShard {
+	if isMultiShard(p.router) {
 		if m := p.router.Meta(); m != nil {
 			if sp, ok := m.Processor(); ok {
 				meta = sp
@@ -152,7 +152,7 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen lo
 	if err := tx.Put(keyspace.ControlStateKey(), value); err != nil {
 		return ControlResult{}, 0, abort(tx, err)
 	}
-	ver, _, err := p.commitCatalog(ctx, tx, p.committer.Commit)
+	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
 	if err != nil {
 		return ControlResult{}, 0, err
 	}
@@ -353,7 +353,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 	if err := putPaused(tx, next, full, stamped); err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
-	ver, _, err := p.commitCatalog(ctx, tx, p.committer.Commit)
+	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
 	if err != nil {
 		return ControlResult{}, nil, 0, err
 	}

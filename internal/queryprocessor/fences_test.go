@@ -363,7 +363,7 @@ func TestAnInteractiveTransactionWithATokenReadsOnlyTheRecordOfItsToken(t *testi
 func TestTheFenceOfTheLastEntryFailsWithoutTheLeadership(t *testing.T) {
 	f := newFenceTest(t)
 	ta := testFenceToken(t, 1)
-	adj := f.l.committer.(*testAdjudicator)
+	adj := f.l.adj.(*testAdjudicator)
 	lost := dberr.New(reasons.LeaderUnavailable, "the test node does not lead the shard")
 	err := f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(step("INSERT INTO r (k) VALUES (1)")); err != nil {

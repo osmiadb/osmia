@@ -197,7 +197,7 @@ func (q *SingleView) SnapshotLookupRange(lower, upper []byte, fn func(key, value
 	if err != nil {
 		return err
 	}
-	return q.chunks(shared, lower, upper, fn, func(v snapshots.View) (Scanner, error) { return v, nil })
+	return q.chunks(shared, lower, upper, fn, func(v snapshots.View) (scanner, error) { return v, nil })
 }
 
 func (q *SingleView) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
@@ -205,28 +205,28 @@ func (q *SingleView) SnapshotLookupRangeReverse(lower, upper []byte, fn func(key
 	if err != nil {
 		return err
 	}
-	return q.chunksReverse(shared, lower, upper, fn, func(v snapshots.View) (Scanner, error) { return v, nil })
+	return q.chunksReverse(shared, lower, upper, fn, func(v snapshots.View) (scanner, error) { return v, nil })
 }
 
-func (q *SingleView) chunks(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v snapshots.View) (Scanner, error)) error {
+func (q *SingleView) chunks(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v snapshots.View) (scanner, error)) error {
 	for {
-		var chunk Chunk
+		var c chunk
 		err := q.readView(shared, func(v snapshots.View) error {
 			sc, err := by(v)
 			if err != nil {
 				return err
 			}
-			cs := ChunkedScanner{Mode: ScanForward}
-			chunk, err = cs.Finish(sc.Scan(lower, upper, cs.Visitor(context.Background())))
+			cs := chunkedScanner{Mode: scanForward}
+			c, err = cs.Finish(sc.Scan(lower, upper, cs.Visitor(context.Background())))
 			return err
 		})
 		if err != nil {
 			return err
 		}
-		if err := chunk.Emit(fn); err != nil {
+		if err := c.Emit(fn); err != nil {
 			return err
 		}
-		next, ok := chunk.Next.Get()
+		next, ok := c.Next.Get()
 		if !ok {
 			return nil
 		}
@@ -234,25 +234,25 @@ func (q *SingleView) chunks(shared bool, lower, upper []byte, fn func(key, value
 	}
 }
 
-func (q *SingleView) chunksReverse(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v snapshots.View) (Scanner, error)) error {
+func (q *SingleView) chunksReverse(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v snapshots.View) (scanner, error)) error {
 	for {
-		var chunk Chunk
+		var c chunk
 		err := q.readView(shared, func(v snapshots.View) error {
 			sc, err := by(v)
 			if err != nil {
 				return err
 			}
-			cs := ChunkedScanner{Mode: ScanReverse}
-			chunk, err = cs.Finish(sc.ScanReverse(lower, upper, cs.Visitor(context.Background())))
+			cs := chunkedScanner{Mode: scanReverse}
+			c, err = cs.Finish(sc.ScanReverse(lower, upper, cs.Visitor(context.Background())))
 			return err
 		})
 		if err != nil {
 			return err
 		}
-		if err := chunk.Emit(fn); err != nil {
+		if err := c.Emit(fn); err != nil {
 			return err
 		}
-		next, ok := chunk.Next.Get()
+		next, ok := c.Next.Get()
 		if !ok {
 			return nil
 		}
@@ -302,7 +302,7 @@ func (c *queryCursor) LookupRange(lower, upper []byte, fn func(key, value []byte
 	if err != nil {
 		return err
 	}
-	return c.q.chunks(shared, lower, upper, fn, func(v snapshots.View) (Scanner, error) { return c.cursorFor(shared, v) })
+	return c.q.chunks(shared, lower, upper, fn, func(v snapshots.View) (scanner, error) { return c.cursorFor(shared, v) })
 }
 
 func (c *queryCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
@@ -310,7 +310,7 @@ func (c *queryCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value
 	if err != nil {
 		return err
 	}
-	return c.q.chunksReverse(shared, lower, upper, fn, func(v snapshots.View) (Scanner, error) { return c.cursorFor(shared, v) })
+	return c.q.chunksReverse(shared, lower, upper, fn, func(v snapshots.View) (scanner, error) { return c.cursorFor(shared, v) })
 }
 
 func (c *queryCursor) Close() error {
@@ -377,7 +377,7 @@ func (q *SingleView) Close() error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.view != nil {
-		q.closeView(ErrQueryEnded)
+		q.closeView(errQueryEnded)
 	}
 	return q.closeErr
 }

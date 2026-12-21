@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -152,8 +153,8 @@ func TestControlFindsItsObjectByKind(t *testing.T) {
 func TestControlTakesNoSlotOfTheTransactions(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM events (n INT64)"), step("CREATE CONSUMER w ON events"))
-	for i := range maxInProgress {
-		if err := l.slots.Begin(kindBatch); err != nil {
+	for i := range slotgate.MaxInProgress {
+		if err := l.slots.Begin(slotgate.KindBatch); err != nil {
 			t.Fatalf("begin %d: %v", i+1, err)
 		}
 	}
@@ -162,8 +163,8 @@ func TestControlTakesNoSlotOfTheTransactions(t *testing.T) {
 	if res := control(t, l, "PAUSE CONSUMER w"); !res.Changed {
 		t.Errorf("PAUSE CONSUMER at the limit = %+v, want a change", res)
 	}
-	for range maxInProgress {
-		l.slots.End(kindBatch)
+	for range slotgate.MaxInProgress {
+		l.slots.End(slotgate.KindBatch)
 	}
 }
 

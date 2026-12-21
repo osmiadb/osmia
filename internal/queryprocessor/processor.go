@@ -87,19 +87,23 @@
 //
 // The Adjudicator is segregated into narrow caller-side role interfaces
 // (ObjectIDAllocator, NumberAllocator, NumberSaver, Committer, SerialRunner,
-// CommitWaiter, ClockSource, UUIDSource, SharedRefBarrier, and FenceReader)
-// composed by Adjudicator for wiring at Start. Internal subsystems accept only
-// the narrow role interfaces they call.
+// CommitWaiter, ClockSource, SharedRefBarrier, and FenceReader) composed by
+// Adjudicator for wiring at Start. Processor holds one Adjudicator so commits,
+// releases, and serial runs stay bound to the same instance, while internal
+// subsystems accept only the narrow role interfaces they call.
 //
 // The packages under internal/ own the stateful subsystems:
+//   - internal/holdcounter: batch_hold and batch_hold_all test-port stalling
+//     flag shared across shards or owned privately.
 //   - internal/snapshots: View/Storage/Journal contracts, live snapshot
 //     registry, Handle lifecycle, and the stale-view defect switch.
 //   - internal/slotgate: in-flight slot accounting and drain coordination.
 //   - internal/plancache: sharded bounded LRU cache of bound plans.
 //   - internal/idempotency: record codec, key wait registry, record counter,
 //     response finalization, and background expired-record removal.
-//   - internal/sharedrefs: static SHARED-table reachability analysis, RefKV
-//     ticket barriers, and aligned shared snapshot opening.
+//   - internal/sharedrefs: sealed shard topology roles, static SHARED-table
+//     reachability analysis, RefKV ticket barriers, and aligned shared
+//     snapshot opening.
 //   - internal/multiview: single-shard and multi-shard snapshot views,
 //     chunked scans, merge heaps, key routing, and columnar wrappers.
 //   - internal/interactive: interactive session lifecycle, cancellation hook,
@@ -132,6 +136,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/holdcounter"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
@@ -157,9 +162,6 @@ type Journal = snapshots.Journal
 
 // Snapshots is the registry of the live snapshots.
 type Snapshots = snapshots.Registry
-
-// Snapshot is one live snapshot entry.
-type Snapshot = snapshots.Snapshot
 
 // Ref is the projection of the SHARED tables of the Global Shard on the node.
 type Ref = sharedrefs.Ref
@@ -221,12 +223,6 @@ type ClockSource interface {
 	LeaderTime() time.Time
 }
 
-// UUIDSource supplies monotonic UUIDv7 values anchored to leader time.
-type UUIDSource interface {
-	// NewV7 returns a UUID of version 7 on the leader time.
-	NewV7() uuid.UUID
-}
-
 // SharedRefBarrier waits for in-flight RefKV commit checks on a Tenant Shard.
 type SharedRefBarrier interface {
 	// WaitRefTickets waits until each commit of tn whose reads of SHARED
@@ -253,9 +249,10 @@ type Adjudicator interface {
 	SerialRunner
 	CommitWaiter
 	ClockSource
-	UUIDSource
 	SharedRefBarrier
 	FenceReader
+	// NewV7 returns a UUID of version 7 on the leader time.
+	NewV7() uuid.UUID
 }
 
 // Alone is a run alone.
@@ -309,29 +306,36 @@ type Config struct {
 
 // Processor wires requests on the leader to the domain subsystems owning
 // snapshots, slots, plan caching, idempotency, shared refs, multi-shard views,
-// and interactive sessions. Its methods are safe for concurrent use.
+// hold coordination, and interactive sessions. Its methods are safe for
+// concurrent use.
 type Processor struct {
 	*reader
-	objIDs     ObjectIDAllocator
-	numbers    NumberAllocator
-	saver      NumberSaver
-	committer  Committer
-	serial     SerialRunner
-	waiter     CommitWaiter
-	clock      ClockSource
-	barrier    SharedRefBarrier
-	fences     FenceReader
+	adj        Adjudicator
 	wall       clock.Clock
 	metrics    Metrics
 	router     ShardRouter
-	shardID    ids.ShardID
-	multiShard bool
 	sharedRefs *sharedrefs.Coordinator
-	holding    *atomic.Bool
-	ownHolding atomic.Bool
+	batchHold  *holdcounter.Counter
 	inProgress idempotency.Keys
 	records    *idempotency.Counter
 	slots      *slotgate.Gate
+}
+
+func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) sharedrefs.ShardRole {
+	switch {
+	case !multiShard:
+		return sharedrefs.SingleShard()
+	case shardID == shardmap.MetaID:
+		return sharedrefs.MetaShard(ref)
+	case shardID == shardmap.GlobalID, shardID == "":
+		return sharedrefs.GlobalShard()
+	default:
+		return sharedrefs.TenantShard(sharedrefs.TenantAccess{
+			ShardID: shardID,
+			Barrier: barrier,
+			Ref:     ref,
+		})
+	}
 }
 
 // Start starts the Query Processor of a leader. The State Machine must have
@@ -362,27 +366,15 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		metrics = noMetrics{}
 	}
 	adj := c.Adjudicator
+	multiShard := c.Router != nil
 	p := &Processor{
-		objIDs:     adj,
-		numbers:    adj,
-		saver:      adj,
-		committer:  adj,
-		serial:     adj,
-		waiter:     adj,
-		clock:      adj,
-		barrier:    adj,
-		fences:     adj,
-		wall:       c.Clock,
-		metrics:    metrics,
-		router:     c.Router,
-		shardID:    c.ShardID,
-		multiShard: c.Router != nil,
-		holding:    c.Holding,
-		records:    idempotency.NewCounter(metrics.IdempotencyRecords),
-		slots:      slotgate.New(metrics.InProgress),
-	}
-	if p.holding == nil {
-		p.holding = &p.ownHolding
+		adj:       adj,
+		wall:      c.Clock,
+		metrics:   metrics,
+		router:    c.Router,
+		batchHold: holdcounter.New(c.Holding),
+		records:   idempotency.NewCounter(metrics.IdempotencyRecords),
+		slots:     slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
 	}
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,
@@ -399,10 +391,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		p.router = singleShardRouter{shard: singleShard{reader: p.reader}}
 	}
 	p.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
-		IsTenantShard:     p.multiShard && p.shardID != "" && p.shardID != shardmap.GlobalID && p.shardID != shardmap.MetaID,
-		ShardID:           p.shardID,
-		Barrier:           p.barrier,
-		Ref:               c.Ref,
+		Role:              shardRoleOf(multiShard, c.ShardID, adj, c.Ref),
 		Snapshots:         p.snapshots,
 		Catalogs:          p.catalogs,
 		Now:               p.now,
@@ -459,7 +448,7 @@ func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
 			writes = append(writes, commitrequest.Point(put.Key))
 		}
 	}
-	ans, err := p.committer.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(lsn), CatalogChange: opt.Some(commitrequest.CatalogChange{})})
+	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(lsn), CatalogChange: opt.Some(commitrequest.CatalogChange{})})
 	switch {
 	case err != nil:
 		return err
@@ -504,8 +493,8 @@ func (p *Processor) Removal(wake func()) *idempotency.Removal {
 			out := make([]idempotency.RemovalShard, len(procs))
 			for i, sp := range procs {
 				out[i] = idempotency.RemovalShard{
-					Clock:     sp.clock,
-					Committer: sp.committer,
+					Clock:     sp.adj,
+					Committer: sp.adj,
 					Keys:      &sp.inProgress,
 					Records:   sp.records,
 					ReadLSN:   sp.readLSN,
@@ -529,8 +518,8 @@ func (p *Processor) newTxWithShared(s, shared *snapshots.Handle, req *account.Re
 
 func (p *Processor) txLeader(alone Alone) leader {
 	return leader{
-		ids:         p.objIDs,
-		num:         p.numbers,
+		ids:         p.adj,
+		num:         p.adj,
 		alone:       alone,
 		waitApplied: p.waitApplied,
 		storage:     p.storage,

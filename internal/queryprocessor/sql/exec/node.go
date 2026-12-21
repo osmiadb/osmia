@@ -40,19 +40,21 @@ var nodeHandlers plan.NodeHandlers[rowCall, error]
 
 func init() {
 	nodeHandlers = plan.NodeHandlers[rowCall, error]{
-		OneRow:         func(c rowCall, n *plan.OneRow) error { return c.r.oneRow(n, c.env, c.left, c.out) },
-		Filter:         func(c rowCall, n *plan.Filter) error { return c.r.filter(n, c.env, c.left, c.out) },
-		Sort:           func(c rowCall, n *plan.Sort) error { return c.r.sort(n, c.env, c.left, c.out) },
-		Limit:          func(c rowCall, n *plan.Limit) error { return c.r.limit(n, c.env, c.left, c.out) },
-		Project:        func(c rowCall, n *plan.Project) error { return c.r.project(n, c.env, c.left, c.out) },
-		Materialize:    func(c rowCall, n *plan.Materialize) error { return c.r.materialize(n, c.env, c.left, c.out) },
-		Scan:           func(c rowCall, n *plan.Scan) error { return c.r.scanRows(n, c.env, c.left, c.out) },
+		OneRow:  func(c rowCall, n *plan.OneRow) error { return c.r.oneRow(n, c.env, c.left, c.out) },
+		Filter:  func(c rowCall, n *plan.Filter) error { return c.r.filter(n, c.env, c.left, c.out) },
+		Sort:    func(c rowCall, n *plan.Sort) error { return c.r.sorts.sort(n, c.env, c.left, c.out) },
+		Limit:   func(c rowCall, n *plan.Limit) error { return c.r.limit(n, c.env, c.left, c.out) },
+		Project: func(c rowCall, n *plan.Project) error { return c.r.project(n, c.env, c.left, c.out) },
+		Materialize: func(c rowCall, n *plan.Materialize) error {
+			return c.r.scanner.materialize(n, c.env, c.left, c.r.rows, c.out)
+		},
+		Scan:           func(c rowCall, n *plan.Scan) error { return c.r.scanner.scanRows(n, c.env, c.left, c.out) },
 		StreamScan:     func(c rowCall, n *plan.StreamScan) error { return c.r.streamScan(n, c.env, c.left, c.out) },
 		DeadLetterScan: func(c rowCall, n *plan.DeadLetterScan) error { return c.r.deadLetterScan(n, c.env, c.left, c.out) },
 		UnsettledScan:  func(c rowCall, n *plan.UnsettledScan) error { return c.r.unsettledScan(n, c.env, c.left, c.out) },
 		SystemView:     func(c rowCall, n *plan.SystemView) error { return c.r.systemView(n, c.env, c.left, c.out) },
 		Join:           func(c rowCall, n *plan.Join) error { return c.r.join(n, c.env, c.left, c.out) },
-		Group:          func(c rowCall, n *plan.Group) error { return c.r.group(n, c.env, c.left, c.out) },
+		Group:          func(c rowCall, n *plan.Group) error { return c.r.groups.group(n, c.env, c.left, c.out) },
 		Distinct:       func(c rowCall, n *plan.Distinct) error { return c.r.distinct(n, c.env, c.left, c.out) },
 		Union:          func(c rowCall, n *plan.Union) error { return c.r.union(n, c.env, c.left, c.out) },
 		Unnest:         func(c rowCall, n *plan.Unnest) error { return c.r.unnest(n, c.env, c.left, c.out) },
@@ -92,7 +94,7 @@ func (r *run) oneRow(_ *plan.OneRow, _ *bind.Env, _ []types.Value, out emit) err
 // condition is TRUE.
 func (r *run) filter(n *plan.Filter, env *bind.Env, left []types.Value, out emit) error {
 	if s, ok := n.Input.(*plan.Scan); ok {
-		if done, err := r.colFilter(n, s, env, left, out); done {
+		if done, err := r.scanner.colFilter(n, s, env, left, out); done {
 			return err
 		}
 	}
@@ -131,13 +133,9 @@ func (r *run) limit(n *plan.Limit, env *bind.Env, left []types.Value, out emit) 
 		return nil
 	}
 	if s, ok := n.Input.(*plan.Sort); ok && limit > 0 {
-		return r.sortTop(s, limit, env, left, out)
+		return r.sorts.sortTop(s, limit, env, left, out)
 	}
-	if s, residual := orderedScanUnder(n.Input); s != nil && limit > 0 {
-		r.wants[s] = scanWant{n: uint64(limit), residual: residual}
-		defer delete(r.wants, s)
-	}
-	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
+	emitRows := func(row []types.Value, size int) (bool, error) {
 		more, err := out(row, size)
 		if err != nil || !more {
 			return false, err
@@ -146,7 +144,13 @@ func (r *run) limit(n *plan.Limit, env *bind.Env, left []types.Value, out emit) 
 			limit--
 		}
 		return limit != 0, nil
-	})
+	}
+	if s, residual := orderedScanUnder(n.Input); s != nil && limit > 0 {
+		return r.scanner.withWant(s, uint64(limit), residual, func() error {
+			return r.rows(n.Input, env, left, emitRows)
+		})
+	}
+	return r.rows(n.Input, env, left, emitRows)
 }
 
 // orderedScanUnder returns the scan in the order of bitmap indexes whose
@@ -226,7 +230,7 @@ func (r *run) project(n *plan.Project, env *bind.Env, left []types.Value, out em
 		if len(bufRows) == 0 {
 			return true, nil
 		}
-		more, err := r.projectBatch(bufRows, bufSizes, nil, n.Items, n.Correlated, nil, env, func(i int, vals []types.Value, sz int) (bool, error) {
+		more, err := r.paths.projectBatch(bufRows, bufSizes, nil, n.Items, n.Correlated, nil, env, func(i int, vals []types.Value, sz int) (bool, error) {
 			bufScope.ReleaseBytes(bufHeld[i])
 			bufHeld[i] = 0
 			return out(vals, sz)

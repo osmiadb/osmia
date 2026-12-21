@@ -46,7 +46,7 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 		every, kt, _ := streamTenant(n, r.tx.Tenant(), left, env)
 		var ok bool
 		var err error
-		if fenced, ok, err = r.eventTenants(n.Stream.Events, n.Tenants, left, env, every, kt); err != nil || !ok {
+		if fenced, ok, err = r.fences.eventTenants(n.Stream.Events, n.Tenants, left, env, every, kt); err != nil || !ok {
 			return err
 		}
 	}
@@ -55,7 +55,7 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 		return err
 	}
 	rng.Fenced = fenced
-	err = r.scanEvents(n, rng, func(values []types.Value) error {
+	err = scanEvents(r.tx, r.acct, n, rng, func(values []types.Value) error {
 		more, err := out(values, account.ValuesMemorySize(values))
 		switch {
 		case err != nil:
@@ -74,11 +74,11 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 // scanEvents calls fn with the values of each event of the scan n in the
 // range rng: of each visible event, or of each scheduled event, with n as
 // the source of the reads.
-func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(values []types.Value) error) error {
+func scanEvents(tx ReadContext, acct *account.Statement, n *plan.StreamScan, rng access.StreamRange, fn func(values []types.Value) error) error {
 	if n.Scheduled {
-		return access.ScanScheduled(r.tx.eventSource(), n, r.acct, r.stream(n.Stream.StreamRef), rng, fn)
+		return access.ScanScheduled(tx.eventSource(), n, acct, streamInTenant(n.Stream.StreamRef, tx.Tenant()), rng, fn)
 	}
-	return access.ScanStream(r.tx.eventSource(), n, r.acct, r.stream(n.Stream.StreamRef), rng, fn)
+	return access.ScanStream(tx.eventSource(), n, acct, streamInTenant(n.Stream.StreamRef, tx.Tenant()), rng, fn)
 }
 
 // streamRange returns the range that the scan n reads for the row left, in
@@ -242,37 +242,74 @@ func streamBound(b scanplan.Bound[bind.EvalExpr], byTime, lower bool, left []typ
 	return indexValue{seq: seq}, true, false
 }
 
+// eventDML executes Stream, Queue, and Schedule DML statements (EMIT, EMIT
+// ASYNC, CANCEL, TRIGGER SCHEDULE, TRUNCATE STREAM, and TRUNCATE QUEUE) using
+// only StreamStager, PreconditionRecorder, and SchemaUseRecorder write
+// capabilities.
+//
+// # Invariants
+//
+//   - eventDML holds no Table, Consumer, DDL, or TenantAdmin capability.
+//   - Uncommitted events staged through eventDML are invisible to SQL subqueries
+//     and path expressions before commit, so writeEvents always runs in
+//     rowErrorSkipStream{} mode under ON ROW ERROR SKIP.
+//
+//exhaustruct:enforce
+type eventDML struct {
+	tx      StreamStager
+	precond access.PreconditionRecorder
+	uses    SchemaUseRecorder
+	lead    Leader
+	tenant  tenant.Key
+	now     time.Time
+	acct    *account.Statement
+	rows    rowRunner
+}
+
+func newEventDML(tx Txn, r *run) *eventDML {
+	return &eventDML{
+		tx:      tx,
+		precond: tx,
+		uses:    tx,
+		lead:    r.lead,
+		tenant:  tx.Tenant(),
+		now:     tx.Time(),
+		acct:    r.acct,
+		rows:    r.rowRunner(),
+	}
+}
+
 // createStream runs the plan p of a CREATE STREAM. The Stream gets an object
 // ID that the instance never gave, which is not a read of the transaction.
-func (r *writeRun) createStream(p *plan.CreateStream) (Result, error) {
-	id, err := r.tx.NewObjectID()
+func (d ddlExecutor) createStream(p *plan.CreateStream) (Result, error) {
+	id, err := d.tx.NewObjectID()
 	if err != nil {
 		return Result{}, err
 	}
 	def := p.Def.Clone()
 	def.ID = id
-	return Result{}, ddl.CreateStream(r.tx, p.Namespace, p.Name, p.Full, def)
+	return Result{}, ddl.CreateStream(d.tx, p.Namespace, p.Name, p.Full, def)
 }
 
 // createQueue runs the plan p of a CREATE QUEUE, as createStream runs a
 // CREATE STREAM.
-func (r *writeRun) createQueue(p *plan.CreateQueue) (Result, error) {
-	id, err := r.tx.NewObjectID()
+func (d ddlExecutor) createQueue(p *plan.CreateQueue) (Result, error) {
+	id, err := d.tx.NewObjectID()
 	if err != nil {
 		return Result{}, err
 	}
 	def := p.Def.Clone()
 	def.ID = id
-	return Result{}, ddl.CreateQueue(r.tx, p.Namespace, p.Name, p.Full, def)
+	return Result{}, ddl.CreateQueue(d.tx, p.Namespace, p.Name, p.Full, def)
 }
 
 // truncateQueue runs the plan p of a TRUNCATE QUEUE, as truncateStream runs
 // a TRUNCATE STREAM. The commit fails with OBJECT_NOT_FOUND when the Queue
 // is gone.
-func (r *writeRun) truncateQueue(p *plan.TruncateQueue) (Result, error) {
-	r.tx.UseQueue(p.ID, p.Schema, p.Object, p.NameIdent)
-	r.tx.TruncateQueue(p.ID, p.Name, p.NameIdent, r.tx.Tenant())
-	access.WroteQueue(r.tx, p.ID, p.NameIdent)
+func (d *eventDML) truncateQueue(p *plan.TruncateQueue) (Result, error) {
+	d.uses.UseQueue(p.ID, p.Schema, p.Object, p.NameIdent)
+	d.tx.TruncateQueue(p.ID, p.Name, p.NameIdent, d.tenant)
+	access.WroteQueue(d.precond, p.ID, p.NameIdent)
 	return Result{}, nil
 }
 
@@ -280,11 +317,11 @@ func (r *writeRun) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 // of the tenant of the transaction, or the events with no tenant, at the
 // commit, so it reads no event, and the reads of the transaction see the
 // events. The statement has no count.
-func (r *writeRun) truncateStream(p *plan.TruncateStream) (Result, error) {
+func (d *eventDML) truncateStream(p *plan.TruncateStream) (Result, error) {
 	s := p.Stream
-	r.tx.UseStream(s.ID, s.Schema, s.Object, s.NameIdent)
-	r.tx.TruncateStream(s.ID, s.Name, s.NameIdent, r.tx.Tenant())
-	access.WroteStream(r.tx, s.StreamRef)
+	d.uses.UseStream(s.ID, s.Schema, s.Object, s.NameIdent)
+	d.tx.TruncateStream(s.ID, s.Name, s.NameIdent, d.tenant)
+	access.WroteStream(d.precond, s.StreamRef)
 	return Result{}, nil
 }
 
@@ -305,7 +342,7 @@ const visibleMaxMicros = 365 * 24 * 60 * 60 * 1_000_000
 
 // emit runs the plan p of an EMIT. It gives the transaction one event for
 // each input row of the statement, in the order of the rows, through
-// EmitEvent: each tuple of VALUES of a statement without FROM, or each row of
+// emitEvent: each tuple of VALUES of a statement without FROM, or each row of
 // the query of a statement with FROM, as writeEvents says. The events show
 // in no read of the transaction: the commit adds them, and gives them their
 // sequence numbers and times. The count is the number of the events that the
@@ -317,7 +354,7 @@ const visibleMaxMicros = 365 * 24 * 60 * 60 * 1_000_000
 // value from the commit: the result has Complete, which the commit calls.
 // The rows of RETURNING count in the working memory of the statement, and
 // so does the row of each event whose item the commit evaluates.
-func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
+func (d *eventDML) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	type outcome struct {
 		res Result
 		err error
@@ -325,17 +362,18 @@ func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	got := plan.MatchEmitMode(p.Mode, plan.EmitModeCases[outcome]{
 		Sync: func(m plan.EmitSync) outcome {
 			s := p.Stream
-			useEvents(r.tx, s)
-			if err := r.fillTenant(&p.Stream.Events.ColumnSchema, p.Stream.NameIdent, m.FillsTenant); err != nil {
+			useEvents(d.uses, s)
+			fill, err := fillTenant(d.tenant, &p.Stream.Events.ColumnSchema, p.Stream.NameIdent, m.FillsTenant)
+			if err != nil {
 				return outcome{err: err}
 			}
-			first := r.tx.Emits()
+			first := d.tx.Emits()
 			var ret *eventReturning
 			if p.Items != nil {
-				ret = new(newEmitReturning(p, r.acct))
+				ret = new(newEmitReturning(p, d.acct))
 			}
-			res, err := r.writeEvents(emitEventInput(p), ret, env, func(row []types.Value) ([]types.Value, bool, error) {
-				e, v, err := r.event(p, m, row, env)
+			res, err := d.rows.writeEvents(emitEventInput(p), ret, env, func(row []types.Value) ([]types.Value, bool, error) {
+				e, v, err := d.event(p, m, fill, row, env)
 				if err != nil {
 					return nil, false, err
 				}
@@ -345,7 +383,7 @@ func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 						return nil, false, err
 					}
 				}
-				done, err := EmitEvent(r.tx, r.lead, r.stream(s.StreamRef), e, v)
+				done, err := emitEvent(d.tx, d.lead, streamInTenant(s.StreamRef, d.tenant), e, v)
 				if err != nil || done.Ignored {
 					return nil, false, err
 				}
@@ -358,7 +396,7 @@ func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 				return outcome{err: err}
 			}
 			if n, ok := res.ChangedCount.Get(); ok && n > 0 {
-				access.WroteStream(r.tx, s.StreamRef)
+				access.WroteStream(d.precond, s.StreamRef)
 			}
 			if ret != nil {
 				res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
@@ -369,7 +407,7 @@ func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 			return outcome{res: res}
 		},
 		Async: func(plan.EmitAsync) outcome {
-			res, err := r.emitAsync(p, env)
+			res, err := d.emitAsync(p, env)
 			return outcome{res: res, err: err}
 		},
 	})
@@ -394,16 +432,16 @@ func emitEventInput(p *plan.Emit) eventInput {
 // names, or for the Global Shard. RETURNING gives one row for each event;
 // an item that reads _emitted_at or _caused_by gets its value from the
 // commit.
-func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
+func (d *eventDML) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 	s := p.Stream
-	useEvents(r.tx, s)
-	first := r.tx.Emits()
+	useEvents(d.uses, s)
+	first := d.tx.Emits()
 	var ret *eventReturning
 	if p.Items != nil {
-		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, asyncCommitted, asyncCommittedValues, r.acct))
+		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, asyncCommitted, asyncCommittedValues, d.acct))
 	}
-	res, err := r.writeEvents(emitEventInput(p), ret, env, func(row []types.Value) ([]types.Value, bool, error) {
-		e, dst, err := r.outboxEvent(p, row, env)
+	res, err := d.rows.writeEvents(emitEventInput(p), ret, env, func(row []types.Value) ([]types.Value, bool, error) {
+		e, dst, err := d.outboxEvent(p, row, env)
 		if err != nil {
 			return nil, false, err
 		}
@@ -413,7 +451,7 @@ func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 				return nil, false, err
 			}
 		}
-		if _, err := r.tx.EmitAsync(s.ID, s.Kind, s.Name, s.NameIdent, s.SchemaIdent, s.ObjectIdent, dst, e); err != nil {
+		if _, err := d.tx.EmitAsync(s.ID, s.Kind, s.Name, s.NameIdent, s.SchemaIdent, s.ObjectIdent, dst, e); err != nil {
 			return nil, false, err
 		}
 		return values, true, nil
@@ -422,7 +460,7 @@ func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if n, ok := res.ChangedCount.Get(); ok && n > 0 {
-		access.WroteStream(r.tx, s.StreamRef)
+		access.WroteStream(d.precond, s.StreamRef)
 	}
 	if ret != nil {
 		res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
@@ -485,17 +523,22 @@ type eventSink func(row []types.Value) (values []types.Value, ok bool, err error
 // standalone unnest, for each element itself, so that an error of an item
 // fails the row of its element alone. An error of RETURNING fails the
 // statement: the transaction took the event before RETURNING reads it.
-func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sink eventSink) (Result, error) {
+func (rr rowRunner) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sink eventSink) (Result, error) {
 	var returned *returnedIndicesCollector
 	if in.indexed && ret != nil {
-		returned = &returnedIndicesCollector{acct: r.acct}
+		returned = &returnedIndicesCollector{acct: rr.acct}
 	}
 	var mode rowErrorMode = rowErrorStrict{bufferQuery: false}
 	if in.skip {
+		// Uncommitted stream, outbox, and DLQ events are invisible to SQL
+		// subqueries and path expressions before commit, so event writes
+		// always stream in one pass under ON ROW ERROR SKIP (unlike
+		// insertRowPipeline, which switches to rowErrorSkipStaged{} when
+		// subqueries or paths can observe uncommitted table rows).
 		mode = rowErrorSkipStream{}
 	}
 	n := 0
-	rowErrs, err := (rowPipeline{input: in.source, errors: mode}).runCommit(r, env,
+	rowErrs, err := (rowPipeline{input: in.source, errors: mode}).runCommit(rr, env,
 		func(_ int, row []types.Value) (opt.Val[[]types.Value], error) {
 			values, ok, err := sink(row)
 			if err != nil || !ok {
@@ -542,11 +585,7 @@ func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sin
 // VISIBLE AT more than 365 days after the transaction time. A NULL ORDERING
 // KEY or NAMED leaves the event without an ordering key or a name, and
 // ON CONFLICT does nothing for an event without a name.
-func (r *run) event(p *plan.Emit, m plan.EmitSync, row []types.Value, env *bind.Env) (logentry.StreamEvent, Visibility, error) {
-	var fill opt.Val[types.Value]
-	if m.FillsTenant {
-		fill = opt.Some(r.tenantFill)
-	}
+func (d *eventDML) event(p *plan.Emit, m plan.EmitSync, fill opt.Val[types.Value], row []types.Value, env *bind.Env) (logentry.StreamEvent, Visibility, error) {
 	e, at, err := eventParts(p, fill, row, env)
 	if err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
@@ -571,7 +610,7 @@ func (r *run) event(p *plan.Emit, m plan.EmitSync, row []types.Value, env *bind.
 				return visResult{err: dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is NULL; write a TIMESTAMP, or no VISIBLE AT for an event that is visible at the commit")}
 			}
 			vis := Visibility{Kind: bind.VisibleAt, At: v.AsTimestamp()}
-			if latest := r.tx.Time().UnixMicro() + visibleMaxMicros; vis.At.Micros() > latest {
+			if latest := d.now.UnixMicro() + visibleMaxMicros; vis.At.Micros() > latest {
 				return visResult{err: dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is more than 365 days after the transaction time, the limit")}
 			}
 			return visResult{vis: vis, named: a.Named}
@@ -582,11 +621,11 @@ func (r *run) event(p *plan.Emit, m plan.EmitSync, row []types.Value, env *bind.
 				return visResult{err: dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is NULL; write an INTERVAL, or no VISIBLE AFTER for an event that is visible at the commit")}
 			}
 			vis := Visibility{Kind: bind.VisibleAfter, After: v.AsInterval()}
-			d := vis.After.Micros()
-			if d > visibleMaxMicros {
+			dMicros := vis.After.Micros()
+			if dMicros > visibleMaxMicros {
 				return visResult{err: dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is more than the limit of 365 days")}
 			}
-			if d > 0 && r.tx.Time().UnixMicro() > timeval.MaxTimestampMicros-d {
+			if dMicros > 0 && d.now.UnixMicro() > timeval.MaxTimestampMicros-dMicros {
 				return visResult{err: dberr.New(reasons.ValueOutOfRange, "the transaction time plus the period of VISIBLE AFTER is after the last instant of TIMESTAMP")}
 			}
 			return visResult{vis: vis, named: a.Named}
@@ -601,7 +640,7 @@ func (r *run) event(p *plan.Emit, m plan.EmitSync, row []types.Value, env *bind.
 	if hasName {
 		name = next()
 	}
-	ev, err := access.NewEvent(r.stream(p.Stream.StreamRef), e, r.lead.NewV7())
+	ev, err := access.NewEvent(streamInTenant(p.Stream.StreamRef, d.tenant), e, d.lead.NewV7())
 	if err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
@@ -619,12 +658,12 @@ func (r *run) event(p *plan.Emit, m plan.EmitSync, row []types.Value, env *bind.
 // gives, with an ID of version 7 from the leader, and its receiver, as
 // event does for an EMIT. The column of TENANT KEY of the event names its
 // receiver.
-func (r *run) outboxEvent(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, keyspace.Tenant, error) {
+func (d *eventDML) outboxEvent(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, keyspace.Tenant, error) {
 	e, _, err := eventParts(p, opt.Val[types.Value]{}, row, env)
 	if err != nil {
 		return logentry.StreamEvent{}, keyspace.Tenant{}, err
 	}
-	ev, dst, err := access.NewOutboxEvent(r.stream(p.Stream.StreamRef), e, r.lead.NewV7())
+	ev, dst, err := access.NewOutboxEvent(streamInTenant(p.Stream.StreamRef, d.tenant), e, d.lead.NewV7())
 	if err != nil {
 		return logentry.StreamEvent{}, keyspace.Tenant{}, err
 	}
@@ -733,7 +772,7 @@ type Visibility struct {
 // eventNameMaxBytes is the longest name of an event.
 const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 
-// EmitEvent gives tx the event e of the Stream or the Queue s, which
+// emitEvent gives tx the event e of the Stream or the Queue s, which
 // becomes visible as v says, and returns what tx did with it: an EMIT gives
 // each event through it. The name of e, when it has one, is 1 to
 // eventNameMaxBytes bytes of UTF-8 with no control character, or the event
@@ -741,7 +780,7 @@ const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 // or after its period, gets a schedule with a random token for its receipt,
 // from lead. The commit fails with VALUE_OUT_OF_RANGE when the commit time
 // plus the period is after the last instant of TIMESTAMP.
-func EmitEvent(tx Txn, lead Leader, s catalog.StreamRef, e logentry.StreamEvent, v Visibility) (txn.Emitted, error) {
+func emitEvent(tx StreamStager, lead Leader, s catalog.StreamRef, e logentry.StreamEvent, v Visibility) (txn.Emitted, error) {
 	sch := commitrequest.Schedule{LatestMicros: timeval.MaxTimestampMicros, IgnoreConflict: v.IgnoreConflict}
 	switch v.Kind {
 	case bind.VisibleAtCommit:
@@ -786,11 +825,11 @@ func checkEventName(name string) error {
 // is a conflict of the transaction. A NULL receipt fails with
 // INVALID_VALUE. The statement cancels the event of the receipt as
 // cancelReceipt does, and its count is 1.
-func (r *writeRun) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
-	useTarget(r.tx, p.Target)
+func (d *eventDML) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
+	useTarget(d.uses, p.Target)
 	receipt, ok := p.Receipt.Get()
 	if !ok {
-		return r.cancelNamed(p, env)
+		return d.cancelNamed(p, env)
 	}
 	v, err := receipt.Eval(nil, env)
 	if err != nil {
@@ -799,7 +838,7 @@ func (r *writeRun) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if v.IsNull() {
 		return Result{}, dberr.New(reasons.InvalidValue, "the receipt of CANCEL is NULL; CANCEL takes the receipt of a scheduled event")
 	}
-	if err := cancelReceipt(r.tx, p.Target, v.AsString()); err != nil {
+	if err := cancelReceipt(d.tx, d.tenant, p.Target, v.AsString()); err != nil {
 		return Result{}, err
 	}
 	return Result{MatchedCount: opt.Some[uint64](1), ChangedCount: opt.Some[uint64](1)}, nil
@@ -820,15 +859,15 @@ func useTarget(tx SchemaUseRecorder, t bind.EventTarget) {
 // Adjudicator checks that the event is still scheduled. So it reads no key
 // of the event. A string that is not the receipt of a scheduled event of t
 // fails with RECEIPT_INVALID, the receipt of an event of another tenant
-// than the transaction with TENANT_MISMATCH, as receiptTenant says, and a
+// than txTenant with TENANT_MISMATCH, as receiptTenant says, and a
 // receipt that a statement of the transaction named before, whatever its
 // kind, with INVALID_REQUEST.
-func cancelReceipt(tx Txn, t bind.EventTarget, s string) error {
+func cancelReceipt(tx StreamStager, txTenant tenant.Key, t bind.EventTarget, s string) error {
 	rc, err := streamkey.DecodeReceipt(s)
 	if err != nil {
 		return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not a receipt; CANCEL takes the receipt of a scheduled event")
 	}
-	if err := receiptTenant(tx, rc.Tenant); err != nil {
+	if err := receiptTenant(txTenant, rc.Tenant); err != nil {
 		return err
 	}
 	if err := tx.NameReceipt(rc); err != nil {
@@ -841,17 +880,17 @@ func cancelReceipt(tx Txn, t bind.EventTarget, s string) error {
 }
 
 // receiptTenant fails with TENANT_MISMATCH when the receipt of an event of
-// the tenant tn names an event of another tenant than tx: a transaction
+// the tenant tn names an event of another tenant than txTenant: a transaction
 // with a tenant ID settles and cancels the events of its tenant, the same
 // tenant type and the same tenant ID, and one without a tenant ID the
 // events with no tenant.
-func receiptTenant(tx Txn, tn keyspace.Tenant) error {
-	txID, tenanted := tx.Tenant().Get()
+func receiptTenant(txTenant tenant.Key, tn keyspace.Tenant) error {
+	txID, tenanted := txTenant.Get()
 	id, has := tn.ID()
 	switch {
 	case tenanted && !has:
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event with no tenant; a transaction with a tenant ID settles and cancels only the events of its tenant")
-	case tenanted && (id != txID || tn.TypeID() != tx.Tenant().TypeID()):
+	case tenanted && (id != txID || tn.TypeID() != txTenant.TypeID()):
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of another tenant than the transaction; a transaction with a tenant ID settles and cancels only the events of its tenant")
 	case !tenanted && has:
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of a tenant; a transaction without a tenant ID settles and cancels only the events with no tenant, so specify the tenant ID on the request")
@@ -865,7 +904,7 @@ func receiptTenant(tx Txn, tn keyspace.Tenant) error {
 // without a tenant ID, as the transaction sees it. The count is 1 when there
 // is such an event, and 0 otherwise. A NULL name, and a name that no event
 // can have, fail with INVALID_VALUE, as in an EMIT.
-func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
+func (d *eventDML) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	nameExpr, _ := p.Name.Get()
 	v, err := nameExpr.Eval(nil, env)
 	if err != nil {
@@ -879,10 +918,10 @@ func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	tn := keyspace.NoTenant()
-	if kt, has := access.EventTenant(catalog.StreamRef{Tenant: r.tx.Tenant()}).Get(); has {
+	if kt, has := access.EventTenant(catalog.StreamRef{Tenant: d.tenant}).Get(); has {
 		tn = kt
 	}
-	canceled, err := r.tx.CancelNamed(p.Target.ID, p.Target.Kind, p.Target.Name, p.Target.NameIdent, tn, name)
+	canceled, err := d.tx.CancelNamed(p.Target.ID, p.Target.Kind, p.Target.Name, p.Target.NameIdent, tn, name)
 	if err != nil {
 		return Result{}, err
 	}

@@ -16,7 +16,7 @@ import (
 // error.
 func sortRun(t *testing.T, end func() error) *run {
 	tx := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(end)
-	return &run{statement: newStatement(nil, nil, nil, nil), acct: tx.Statement()}
+	return newIsolatedRun(nil, tx.Statement(), nil, nil, nil, newTableCache(tenant.Key{}), false)
 }
 
 // heldRows returns n rows, each with one key from 0 up to 9 in a seeded
@@ -41,7 +41,7 @@ func TestTheSortOfAStatementIsStable(t *testing.T) {
 		rows := heldRows(n)
 		want := slices.Clone(rows)
 		slices.SortStableFunc(want, byKey)
-		if err := sortRun(t, func() error { return nil }).sortStable(rows, make([]held, n), byKey); err != nil {
+		if err := sortStable(sortRun(t, func() error { return nil }).acct, rows, make([]held, n), byKey); err != nil {
 			t.Fatal(err)
 		}
 		for i := range rows {
@@ -60,7 +60,7 @@ func TestTheSortOfAStatementStopsAtTheEndOfItsTransaction(t *testing.T) {
 	end := errors.New("the snapshot ended")
 	r := sortRun(t, func() error { return end })
 	comparisons := 0
-	err := r.sortStable(heldRows(5000), make([]held, 5000), func(a, b held) int {
+	err := sortStable(r.acct, heldRows(5000), make([]held, 5000), func(a, b held) int {
 		comparisons++
 		return byKey(a, b)
 	})

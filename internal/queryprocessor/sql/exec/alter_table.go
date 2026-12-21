@@ -14,7 +14,7 @@ import (
 // DEFAULT of a column that the statement adds gives the value of the rows
 // that are there, at the transaction time of env. A new name of the table
 // moves its name.
-func (r *writeRun) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
+func (d ddlExecutor) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
 	def := p.Def
 	if o := p.Origin; o != nil {
 		v, err := o.Value.Eval(nil, env)
@@ -29,21 +29,21 @@ func (r *writeRun) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error)
 	}
 	full := p.Full
 	if n := p.Rename; n != nil {
-		if err := ddl.RenameTable(r.tx, n.Namespace, n.From, n.To, def.ID); err != nil {
+		if err := ddl.RenameTable(d.tx, n.Namespace, n.From, n.To, def.ID); err != nil {
 			return Result{}, err
 		}
 		schema, _ := catalog.SplitName(p.Full)
 		full = schema + "." + n.To
-		if err := ddl.RenameTableTypeUsers(r.tx, def, full); err != nil {
+		if err := ddl.RenameTableTypeUsers(d.tx, def, full); err != nil {
 			return Result{}, err
 		}
 	}
-	if err := ddl.AlterTable(r.tx, p.Old, def, full, p.Peers, p.Events); err != nil {
+	if err := ddl.AlterTable(d.tx, p.Old, def, full, p.Peers, p.Events); err != nil {
 		return Result{}, err
 	}
 	if p.CheckLinks {
 		id := def.ID
-		r.tx.DeferDDLCheck(func(c catalog.Reader) error {
+		d.tx.DeferDDLCheck(func(c catalog.Reader) error {
 			return ddl.CheckTableLinkTypes(c, id, full)
 		})
 	}

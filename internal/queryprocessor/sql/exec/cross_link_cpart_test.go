@@ -244,7 +244,7 @@ func TestSplitOrderWhereDisjointNullOrder(t *testing.T) {
 	}
 	p := plan.Build(bound.Statement)
 	r, env := newRun(Transactional(tx), tx, acct, p, nil, &pageTestLeader{})
-	defer func() { _ = r.closeCursors() }()
+	defer func() { _ = r.cursors.close() }()
 	scope := &lazyScope{acct: acct}
 	defer scope.release()
 
@@ -253,7 +253,7 @@ func TestSplitOrderWhereDisjointNullOrder(t *testing.T) {
 		&plan.IsNullPred{IndexID: grpIdx},
 		&plan.EqPred{IndexID: grpIdx, Value: val10},
 	}}
-	_, _, nullOrder, _, _, empty, err := r.splitOrderWhere(disjoint, grpIdx, nil, env, scope.get, nil)
+	_, _, nullOrder, _, _, empty, err := r.scanner.splitOrderWhere(disjoint, grpIdx, nil, env, scope.get, nil)
 	if err != nil {
 		t.Fatalf("splitOrderWhere: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestSplitOrderWhereDisjointNullOrder(t *testing.T) {
 		&plan.LinkPred{Link: &plan.PlannedLinkExpr{Hops: []plan.PlannedLinkHop{hop}, TargetWhere: &plan.IsNullPred{IndexID: grpIdx}}},
 		&plan.LinkPred{Link: &plan.PlannedLinkExpr{Hops: []plan.PlannedLinkHop{hop}, TargetWhere: &plan.EqPred{IndexID: grpIdx, Value: val10}}},
 	}}
-	_, _, nullOrder, _, _, _, empty, err = r.splitCrossLinkOrderWhere(linkDisjoint, clo, nil, env, scope.get, nil)
+	_, _, nullOrder, _, _, _, empty, err = r.scanner.splitCrossLinkOrderWhere(linkDisjoint, clo, nil, env, scope.get, nil)
 	if err != nil {
 		t.Fatalf("splitCrossLinkOrderWhere: %v", err)
 	}

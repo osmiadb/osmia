@@ -41,22 +41,22 @@ import (
 // gave, so the tenant passed that read's check of the fences: the path
 // checks no fence.
 
-// fences is what a statement knows of the fences of the tenants: whether
-// it leaves the fenced tenants out, and the fenced tenants of each tenant
-// type that it read, which it holds in the account acct of the statement,
-// or in the account of the run that reads them when acct is nil.
-type fences struct {
-	excluding bool
+// fenceState owns what a statement knows of the fences of the tenants:
+// whether it leaves the fenced tenants out, and the fenced tenants of each
+// tenant type that it read, which it holds in the account acct of the
+// statement.
+//
+// # Invariants
+//
+//   - Full-type fenced sets are cached once per tenant type in sets and held in
+//     acct; listed-tenant checks are never cached across reads.
+//
+//exhaustruct:enforce
+type fenceState struct {
+	tx        ReadContext
 	acct      *account.Statement
+	excluding bool
 	sets      map[ids.TenantTypeID]access.FencedSet
-}
-
-// setPlan sets f for the statement of the plan p, whose account is acct.
-func (f *fences) setPlan(p plan.Plan, acct *account.Statement) {
-	f.acct = acct
-	if s, ok := p.(*plan.Select); ok {
-		f.excluding = s.ExcludingFenced
-	}
 }
 
 // fencedSet returns the fenced tenants of the tenant type typeID among the
@@ -65,8 +65,8 @@ func (f *fences) setPlan(p plan.Plan, acct *account.Statement) {
 // on the Data Shard of the tenant alone, and holds what it read in the
 // account that acct gives. Otherwise it returns every fenced tenant of the
 // type, which the statement reads once.
-func (r *run) fencedSet(typeID ids.TenantTypeID, ts tenantSet, acct func() *account.Statement) (access.FencedSet, error) {
-	if set, ok := r.fences.sets[typeID]; ok {
+func (f *fenceState) fencedSet(typeID ids.TenantTypeID, ts tenantSet, acct func() *account.Statement) (access.FencedSet, error) {
+	if set, ok := f.sets[typeID]; ok {
 		return set, nil
 	}
 	if ts.listed {
@@ -74,20 +74,16 @@ func (r *run) fencedSet(typeID ids.TenantTypeID, ts tenantSet, acct func() *acco
 		for i, id := range ts.ids {
 			ids[i], _ = id.Get()
 		}
-		return access.ReadFencedTenants(r.tx.scanSource(), acct(), typeID, ids)
+		return access.ReadFencedTenants(f.tx.scanSource(), acct(), typeID, ids)
 	}
-	whole := r.fences.acct
-	if whole == nil {
-		whole = r.acct
-	}
-	set, err := access.ReadFencedTenants(r.tx.scanSource(), whole, typeID, nil)
+	set, err := access.ReadFencedTenants(f.tx.scanSource(), f.acct, typeID, nil)
 	if err != nil {
 		return access.FencedSet{}, err
 	}
-	if r.fences.sets == nil {
-		r.fences.sets = map[ids.TenantTypeID]access.FencedSet{}
+	if f.sets == nil {
+		f.sets = map[ids.TenantTypeID]access.FencedSet{}
 	}
-	r.fences.sets[typeID] = set
+	f.sets[typeID] = set
 	return set, nil
 }
 
@@ -125,7 +121,7 @@ type tenantSet struct {
 // that is no tenant ID, such as a STRING that breaks the rule of tenant
 // IDs, equal no tenant. It counts a list of tenants in the account that
 // acct gives.
-func (r *run) evalTenantRange(tr *plan.TenantRange, col tenantColumn, left []types.Value, env *bind.Env, acct func() *account.Statement) (tenantSet, error) {
+func (f *fenceState) evalTenantRange(tr *plan.TenantRange, col tenantColumn, left []types.Value, env *bind.Env, acct func() *account.Statement) (tenantSet, error) {
 	var ts tenantSet
 	if tr == nil {
 		return ts, nil
@@ -153,7 +149,7 @@ func (r *run) evalTenantRange(tr *plan.TenantRange, col tenantColumn, left []typ
 	eval := func(x bind.EvalExpr) (types.Value, bool, error) {
 		v, err := x.Eval(left, env)
 		if err != nil {
-			return types.Value{}, false, r.acct.Pass(0)
+			return types.Value{}, false, f.acct.Pass(0)
 		}
 		return v, true, nil
 	}
@@ -249,12 +245,12 @@ func containsTenant(ids []tenant.Key, id tenant.Key) bool {
 // admitTenants checks the fences of the tenants ts of a read of every
 // tenant whose tenant column is col, as admit does, and returns the fenced
 // tenants of its tenant type among ts, which the read leaves out.
-func (r *run) admitTenants(col tenantColumn, ts tenantSet, acct func() *account.Statement) (access.FencedSet, error) {
-	set, err := r.fencedSet(col.typeID, ts, acct)
+func (f *fenceState) admitTenants(col tenantColumn, ts tenantSet, acct func() *account.Statement) (access.FencedSet, error) {
+	set, err := f.fencedSet(col.typeID, ts, acct)
 	if err != nil {
 		return access.FencedSet{}, err
 	}
-	if err := r.admit(col, ts, set); err != nil {
+	if err := f.admit(col, ts, set); err != nil {
 		return access.FencedSet{}, err
 	}
 	return set, nil
@@ -266,8 +262,8 @@ func (r *run) admitTenants(col tenantColumn, ts tenantSet, acct func() *account.
 // TENANT_FENCED when ts holds a fenced tenant: for a list of tenants, the
 // first fenced tenant of the list, and otherwise the first in the order of
 // the keys.
-func (r *run) admit(col tenantColumn, ts tenantSet, set access.FencedSet) error {
-	if r.fences.excluding || set.Len() == 0 {
+func (f *fenceState) admit(col tenantColumn, ts tenantSet, set access.FencedSet) error {
+	if f.excluding || set.Len() == 0 {
 		return nil
 	}
 	if ts.listed {
@@ -311,26 +307,26 @@ func fencedError(col tenantColumn, id tenant.Key, f access.FencedTenant) error {
 // every fenced tenant of the type. A scan of kt alone leaves out nothing:
 // eventTenants then returns no tenant, and ok false when kt is fenced. ok
 // is false when the read reads no tenant too.
-func (r *run) eventTenants(e *catalog.EventSchema, tr *plan.TenantRange, left []types.Value, env *bind.Env, every bool, kt keyspace.Tenant) (fenced access.FencedSet, ok bool, err error) {
+func (f *fenceState) eventTenants(e *catalog.EventSchema, tr *plan.TenantRange, left []types.Value, env *bind.Env, every bool, kt keyspace.Tenant) (fenced access.FencedSet, ok bool, err error) {
 	if !e.HasTenant() {
 		return access.FencedSet{}, true, nil
 	}
 	pos, _ := e.ColumnIndex(e.TenantColumn)
 	col := tenantColumnOf(e.Columns[pos])
-	scope := r.acct.Scope()
+	scope := f.acct.Scope()
 	defer scope.Release()
 	acct := func() *account.Statement { return scope }
-	set, err := r.evalTenantRange(tr, col, left, env, acct)
+	set, err := f.evalTenantRange(tr, col, left, env, acct)
 	if err != nil || set.none {
 		return access.FencedSet{}, false, err
 	}
 	if !every {
-		some, err := r.admitTenants(col, set, acct)
+		some, err := f.admitTenants(col, set, acct)
 		return access.FencedSet{}, err == nil && !some.Fenced(kt), err
 	}
-	fenced, err = r.fencedSet(col.typeID, tenantSet{}, nil)
+	fenced, err = f.fencedSet(col.typeID, tenantSet{}, nil)
 	if err == nil {
-		err = r.admit(col, set, fenced)
+		err = f.admit(col, set, fenced)
 	}
 	if err != nil {
 		return access.FencedSet{}, false, err
@@ -342,9 +338,9 @@ func (r *run) eventTenants(e *catalog.EventSchema, tr *plan.TenantRange, left []
 // the Queue o whose TenantRange is tr, as eventTenants does, when the read
 // reads every tenant. A read of one tenant checks no fence: the Query of
 // its tenant does.
-func (r *run) ownerFences(o bind.EventOwner, tr *plan.TenantRange, left []types.Value, env *bind.Env, every bool, kt keyspace.Tenant) (fenced access.FencedSet, ok bool, err error) {
+func (f *fenceState) ownerFences(o bind.EventOwner, tr *plan.TenantRange, left []types.Value, env *bind.Env, every bool, kt keyspace.Tenant) (fenced access.FencedSet, ok bool, err error) {
 	if !o.Every {
 		return access.FencedSet{}, true, nil
 	}
-	return r.eventTenants(o.Events, tr, left, env, every, kt)
+	return f.eventTenants(o.Events, tr, left, env, every, kt)
 }

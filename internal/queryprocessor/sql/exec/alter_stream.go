@@ -21,7 +21,7 @@ import (
 // statement adds to an object with events holds for the values of those
 // events, or the statement fails with CHECK_VIOLATION. A new name of the
 // object moves its name.
-func (r *writeRun) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, error) {
+func (d ddlExecutor) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, error) {
 	def := p.Def
 	if o := p.Origin; o != nil {
 		v, err := o.Value.Eval(nil, env)
@@ -38,23 +38,23 @@ func (r *writeRun) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, erro
 			return Result{}, err
 		}
 	}
-	if err := r.checkOrigin(p, def, env); err != nil {
+	if err := checkOrigin(p, def, env); err != nil {
 		return Result{}, err
 	}
 	full := p.Full
 	if n := p.Rename; n != nil {
 		schema, _ := catalog.SplitName(p.Full)
 		full = schema + "." + n.To
-		if err := ddl.RenameEvents(r.tx, n.Namespace, n.From, n.To, full, def); err != nil {
+		if err := ddl.RenameEvents(d.tx, n.Namespace, n.From, n.To, full, def); err != nil {
 			return Result{}, err
 		}
 	}
-	if err := ddl.AlterEvents(r.tx, p.Old, def, full, p.Peers); err != nil {
+	if err := ddl.AlterEvents(d.tx, p.Old, def, full, p.Peers); err != nil {
 		return Result{}, err
 	}
 	if p.CheckLinks {
 		id := def.Object().ID
-		r.tx.DeferDDLCheck(func(c catalog.Reader) error {
+		d.tx.DeferDDLCheck(func(c catalog.Reader) error {
 			return ddl.CheckTableLinkTypes(c, id, full)
 		})
 	}
@@ -65,7 +65,7 @@ func (r *writeRun) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, erro
 // with events, when it has one, on the values that the events read: the
 // OriginDefault of each column of def that the condition reads. A condition
 // that is FALSE fails with CHECK_VIOLATION.
-func (r *run) checkOrigin(p *plan.AlterStream, def catalog.Descriptor, env *bind.Env) error {
+func checkOrigin(p *plan.AlterStream, def catalog.Descriptor, env *bind.Env) error {
 	ck := p.OriginCheck
 	if ck == nil {
 		return nil

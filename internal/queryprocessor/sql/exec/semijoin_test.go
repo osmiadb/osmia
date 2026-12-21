@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -199,5 +200,73 @@ func TestASemiJoinHoldsTheLeafOfItsPullbackOnce(t *testing.T) {
 		if d > step+step/10 {
 			t.Errorf("the semi-join %d adds %d bytes to the peak of the working memory, and the second %d: want a straight line (peaks %d, %d, %d, %d)", k+3, d, step, p1, p2, p3, p4)
 		}
+	}
+}
+
+// semiDriver.Pullback evaluates a non-nil leaf once and caches it, and leaves
+// evalLeaf nil when the driver has no leaf so Pullback returns (nil, nil).
+func TestSemiDriverPullbackEvaluatesLeafOnce(t *testing.T) {
+	tx, cat := semiCatalog(t, 1000, 10)
+	parsed, perr := syntax.ParseCanonical("SELECT so.id FROM so WHERE so.x IN (SELECT si.y FROM si)")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	bound, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := plan.Build(bound.Statement)
+	var sj *plan.SemiJoinPred
+	for _, sc := range plan.Scans(p) {
+		if sc.Bitmap != nil && sc.Bitmap.Where != nil {
+			if pred, ok := asPlanSemiJoin(sc.Bitmap.Where); ok {
+				sj = pred
+				break
+			}
+			if and, ok := asPlanAnd(sc.Bitmap.Where); ok {
+				for _, ch := range and.Children {
+					if pred, ok := asPlanSemiJoin(ch); ok {
+						sj = pred
+						break
+					}
+				}
+			}
+		}
+	}
+	if sj == nil || sj.Leaf == nil {
+		t.Fatalf("planned scan has no SemiJoinPred with non-nil Leaf: %+v", sj)
+	}
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	r, env := newRun(Transactional(tx), queryOnly{}, acct, p, nil, &pageTestLeader{})
+	getAcct := func() *account.Statement { return acct }
+
+	d := r.scanner.newSemiDriver(sj.Semi, sj.Leaf, nil, env, getAcct, nil)
+	if d.evalLeaf == nil {
+		t.Fatal("newSemiDriver with non-nil leaf left evalLeaf nil")
+	}
+	first, err := d.Pullback()
+	if err != nil || first == nil {
+		t.Fatalf("first Pullback() = (%v, %v), want non-nil leaf and nil error", first, err)
+	}
+	if got := r.semis.state(sj.Semi.ID).mode; got != bind.SemiPullback {
+		t.Errorf("semi mode after Pullback = %v, want SemiPullback", got)
+	}
+	calls := 0
+	d.evalLeaf = func() (access.BitmapPredicate, error) {
+		calls++
+		return nil, nil
+	}
+	second, err := d.Pullback()
+	if err != nil || second == nil || calls != 0 {
+		t.Errorf("second Pullback() = (%v, %v) with %d evalLeaf calls, want cached non-nil leaf and 0 calls", second, err, calls)
+	}
+
+	nilLeaf := r.scanner.newSemiDriver(sj.Semi, nil, nil, env, getAcct, nil)
+	if nilLeaf.evalLeaf != nil {
+		t.Fatal("newSemiDriver with nil leaf set evalLeaf non-nil")
+	}
+	got, err := nilLeaf.Pullback()
+	if err != nil || got != nil {
+		t.Errorf("nil-leaf Pullback() = (%v, %v), want (nil, nil)", got, err)
 	}
 }

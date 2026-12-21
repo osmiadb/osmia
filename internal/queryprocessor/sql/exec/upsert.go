@@ -74,12 +74,12 @@ type upserted struct {
 // until the statement decided them all. An error of a row names it by
 // rowIndex as insert says, and ON ROW ERROR SKIP skips a row as insert
 // says.
-func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
-	t := r.table(p.Table.TableRef)
+func (d *tableDML) upsert(p *plan.Insert, fill opt.Val[types.Value], env *bind.Env) (Result, error) {
+	t := d.tables.table(p.Table.TableRef)
 	if isMixedUpsert(p, env) {
-		return newMixedUpsert(r, p, t, env).execute()
+		return newMixedUpsert(d, p, fill, t, env).execute()
 	}
-	u := upserted{acct: r.acct, returned: r.returnedIndices(p)}
+	u := upserted{acct: d.acct, returned: newReturnedIndices(d.acct, p)}
 	if p.OnConflict.Update != nil {
 		u.keys = map[string]bool{}
 	}
@@ -87,20 +87,20 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	var pending pendingRaises
 	decide := func(i int, values []types.Value) error {
 		var insertRaises pendingRaises
-		row, err := r.insertRow(p, values, env, &insertRaises)
+		row, err := d.insertRow(p, fill, values, env, &insertRaises)
 		if err != nil {
 			return err
 		}
-		return r.upsertRow(p, &t, &u, row, i, of, env, insertRaises, &pending, &pending)
+		return d.upsertRow(p, &t, &u, row, i, of, env, insertRaises, &pending, &pending)
 	}
-	rowErrs, err := insertRowPipeline(p).run(r.run, env, decide)
+	rowErrs, err := insertRowPipeline(p).run(d.rows, env, decide)
 	if err == nil {
 		// Under ON ROW ERROR SKIP, ApplyRow checks each row immediately so
 		// u.checks remains empty and Finish is a no-op.
-		err = u.checks.Finish(r.tx, r.acct)
+		err = u.checks.Finish(d.tx, d.acct)
 	}
 	if err == nil && !p.OnRowErrorSkip {
-		err = pending.apply(r.tx)
+		err = pending.apply(d.tx)
 	}
 	if err != nil {
 		if p.ErrorRowIndexed {
@@ -109,7 +109,7 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if u.wrote {
-		rowwrite.Wrote(r.tx, t)
+		rowwrite.Wrote(d.tx, t)
 	}
 	counts := Result{ChangedCount: opt.Some(u.changed)}
 	if p.OnConflict.Update != nil {
@@ -118,7 +118,7 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 			ChangedCount: opt.Some(u.changed),
 		}
 	}
-	res, err := r.returned(p.Returning, counts, u.rows, env)
+	res, err := returnedRows(d.acct, p.Returning, counts, u.rows, env)
 	if err != nil {
 		return Result{}, err
 	}
@@ -149,13 +149,13 @@ func (r *writeRun) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // its first change. With ON ROW ERROR SKIP, a row writes through
 // rowwrite.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
-func (r *writeRun) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row codec.Row, n int, of dberr.ConstMsg, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
+func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row codec.Row, n int, of dberr.ConstMsg, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
 	var old codec.Row
 	var key catalog.Key
 	found := false
 	for _, k := range p.OnConflict.Keys {
 		var err error
-		if old, found, err = rowwrite.Conflict(r.tx, r.acct, *t, k, row); err != nil {
+		if old, found, err = rowwrite.Conflict(d.tx, d.acct, *t, k, row); err != nil {
 			return err
 		}
 		if found {
@@ -164,11 +164,11 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		}
 	}
 	if !found {
-		if err := r.applyRow(p, t, u, of, rowwrite.Change{New: &row, N: n}); err != nil {
+		if err := d.applyRow(p, t, u, of, rowwrite.Change{New: &row, N: n}); err != nil {
 			return err
 		}
 		if p.OnRowErrorSkip {
-			if err := insertRaises.apply(r.tx); err != nil {
+			if err := insertRaises.apply(d.tx); err != nil {
 				return err
 			}
 		} else {
@@ -210,14 +210,14 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		return u.add(p, old, n, upsertUnchanged)
 	}
 	var updateRaises pendingRaises
-	if err := r.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values, &updateRaises); err != nil {
+	if err := d.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values, &updateRaises); err != nil {
 		return err
 	}
-	if err := r.applyRow(p, t, u, of, rowwrite.Change{Old: &old, New: &next, N: n}); err != nil {
+	if err := d.applyRow(p, t, u, of, rowwrite.Change{Old: &old, New: &next, N: n}); err != nil {
 		return err
 	}
 	if p.OnRowErrorSkip {
-		if err := updateRaises.apply(r.tx); err != nil {
+		if err := updateRaises.apply(d.tx); err != nil {
 			return err
 		}
 	} else {
@@ -230,17 +230,17 @@ func (r *writeRun) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 // into the table t: through rowwrite.ApplyRow with ON ROW ERROR SKIP, and
 // otherwise through the checks of u, which keep the checks of the links
 // until the end of the statement.
-func (r *writeRun) applyRow(p *plan.Insert, t *codec.Table, u *upserted, of dberr.ConstMsg, ch rowwrite.Change) error {
+func (d *tableDML) applyRow(p *plan.Insert, t *codec.Table, u *upserted, of dberr.ConstMsg, ch rowwrite.Change) error {
 	var err error
 	if p.OnRowErrorSkip {
-		err = rowwrite.ApplyRow(r.tx, r.acct, t, of, ch)
+		err = rowwrite.ApplyRow(d.tx, d.acct, t, of, ch)
 	} else {
-		err = u.checks.Apply(r.tx, r.acct, t, of, ch)
+		err = u.checks.Apply(d.tx, d.acct, t, of, ch)
 	}
 	if err != nil {
 		return err
 	}
-	r.forget()
+	d.paths.forget()
 	u.wrote = true
 	return nil
 }

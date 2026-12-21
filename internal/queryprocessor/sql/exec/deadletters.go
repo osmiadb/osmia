@@ -29,7 +29,7 @@ import (
 // tenants first, and leaves the fenced tenants out (fenced_tenants.go).
 func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types.Value, out emit) error {
 	every, kt, tenantOK := deadLetterTenant(n, r.tx.Tenant(), left, env)
-	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
+	fenced, ok, err := r.fences.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
 	if err != nil || !ok || !tenantOK {
 		return err
 	}
@@ -99,21 +99,21 @@ func ownerTenant(o bind.EventOwner, tn tenant.Key, tenantKey opt.Val[bind.EvalEx
 // scan choose. A read in another order reads every event of the range of
 // the DLQ of the tenant, as runHeapPage does. A paginated SELECT reads one
 // tenant, or the events with no tenant.
-func (r *run) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (pe *pageExecutor) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	tok, hasTok := tokOpt.Get()
 	if hasTok && tok.skipValue {
 		return 0, PageTokens{}, invalidPageToken()
 	}
 	dp := pp.DeadLetters
-	_, kt, _ := deadLetterTenant(dp.Scan, r.tx.Tenant(), nil, env)
+	_, kt, _ := deadLetterTenant(dp.Scan, pe.tx.Tenant(), nil, env)
 	d := dp.Scan.Source.DeadLetters
 	rng, ok := deadLetterRange(dp.Scan.Keys, nil, env)
 	if !ok {
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
-		return r.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
-			err := access.ScanDeadLetters(r.tx.eventSource(), dp.Scan, r.acct, d, false, kt, rng, func(values []types.Value) error {
+		return pe.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
+			err := access.ScanDeadLetters(pe.tx.eventSource(), dp.Scan, pe.acct, d, false, kt, rng, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return err
@@ -140,12 +140,12 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPage
 	}
 	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (pageEnd, error) {
 		opts.Reverse = reverse
-		res, err := access.ScanDeadLetterPage(r.tx.eventSource(), dp.Scan, r.acct, d, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		res, err := access.ScanDeadLetterPage(pe.tx.eventSource(), dp.Scan, pe.acct, d, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(codec.Row{Values: values}, size)
 		})
 		return scanPageEnd(res), err
 	}
-	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
+	return pe.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }
 
 // insertDeadLetters runs the plan p of an INSERT INTO dead_letters(). It
@@ -165,27 +165,28 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPage
 // RETURNING gives one row for each event, as for an EMIT: an item that
 // reads _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by
 // gets its value from the commit.
-func (r *writeRun) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
+func (d *consumerDML) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
 	owner := deadLetterOwner(p.Target)
-	if err := r.fillTenant(&p.Target.Events.ColumnSchema, p.Target.NameIdent, p.FillsTenant); err != nil {
+	fill, err := fillTenant(d.tenant, &p.Target.Events.ColumnSchema, p.Target.NameIdent, p.FillsTenant)
+	if err != nil {
 		return Result{}, err
 	}
-	first := r.tx.Emits()
+	first := d.emits()
 	var ret *eventReturning
 	if p.Items != nil {
-		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, deadLetterCommitted, deadLetterCommittedValues, r.acct))
+		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, deadLetterCommitted, deadLetterCommittedValues, d.acct))
 	}
 	var src rowInputSource = valuesRowSource{rows: p.Rows}
 	if p.Source != nil {
 		src = queryRowSource{node: p.Source}
 	}
 	in := eventInput{source: src, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
-	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
-		op, values, err := r.deadLetterEvent(p, row, env)
+	res, err := d.rows.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
+		op, values, err := d.deadLetterEvent(p, fill, row, env)
 		if err != nil {
 			return nil, false, err
 		}
-		if _, err := r.tx.InsertDeadLetter(owner, op); err != nil {
+		if _, err := d.tx.InsertDeadLetter(owner, op); err != nil {
 			return nil, false, err
 		}
 		return values, true, nil
@@ -194,7 +195,7 @@ func (r *writeRun) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (
 		return Result{}, err
 	}
 	if n, ok := res.ChangedCount.Get(); ok && n > 0 {
-		access.WroteDeadLetters(r.tx, owner)
+		access.WroteDeadLetters(d.precond, owner)
 	}
 	if ret != nil {
 		res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
@@ -253,9 +254,9 @@ var deadLetterReasonOf = map[string]consumerkey.DeadLetterReason{
 // than 1 KiB, a _deliver_count of 0, and a _defer_count of 0 with the reason
 // MAX_DEFER. A _name follows the rules of the name of an event, and takes no
 // check that no scheduled event has it.
-func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env *bind.Env) (commitrequest.ConsumerInsertDLQ, []types.Value, error) {
-	d := p.Target
-	cols := d.Events.Columns
+func (d *consumerDML) deadLetterEvent(p *plan.InsertDeadLetters, fill opt.Val[types.Value], row []types.Value, env *bind.Env) (commitrequest.ConsumerInsertDLQ, []types.Value, error) {
+	dl := p.Target
+	cols := dl.Events.Columns
 	values := make([]types.Value, len(cols)+len(bind.DeadLetterWritable))
 	for i := range values {
 		values[i] = types.Null()
@@ -264,9 +265,9 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 		values[len(cols)+i] = deadLetterDefaults[slot]
 	}
 	written := len(p.Targets)
-	if p.FillsTenant {
+	if fillVal, ok := fill.Get(); ok {
 		written--
-		values[p.Targets[written]] = r.tenantFill
+		values[p.Targets[written]] = fillVal
 	}
 	for j := range written {
 		values[p.Targets[j]] = row[j]
@@ -289,7 +290,7 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 	for i, slot := range bind.DeadLetterWritable {
 		system[slot] = values[len(cols)+i]
 	}
-	op := commitrequest.ConsumerInsertDLQ{Stream: d.EventsObjectID, Consumer: d.ID}
+	op := commitrequest.ConsumerInsertDLQ{Stream: dl.EventsObjectID, Consumer: dl.ID}
 	e := access.Event{Values: values[:len(cols)]}
 	if v := system[catalog.OrderingKeyColumn]; !v.IsNull() {
 		e.HasOrderingKey, e.OrderingKey = true, v.AsString()
@@ -306,11 +307,11 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 		return op, nil, err
 	}
 	kind := catalog.KindConsumer
-	if d.Kind == catalog.KindQueue {
+	if dl.Kind == catalog.KindQueue {
 		kind = catalog.KindQueue
 	}
-	ref := r.stream(catalog.StreamRef{Kind: kind, ID: d.EventsObjectID, Events: d.Events, Name: d.Name, NameIdent: d.NameIdent})
-	ev, err := access.NewEvent(ref, e, r.lead.NewV7())
+	ref := streamInTenant(catalog.StreamRef{Kind: kind, ID: dl.EventsObjectID, Events: dl.Events, Name: dl.Name, NameIdent: dl.NameIdent}, d.tenant)
+	ev, err := access.NewEvent(ref, e, d.lead.NewV7())
 	if err != nil {
 		return op, nil, err
 	}

@@ -39,8 +39,8 @@ type ShardView struct {
 // a part then hold no more working memory than the groups of all the rows:
 // a group keeps the keys of its first row, and the first row of a part can
 // have a longer text of an equal JSON document.
-func (r *run) shardViews(n *plan.Group, left []types.Value) ([]ShardView, []bind.Merger) {
-	if len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
+func (ge *groupExecutor) shardViews(n *plan.Group, left []types.Value) ([]ShardView, []bind.Merger) {
+	if len(left) > 0 || ge.hasSubqueries || !shardLocal(n.Input) {
 		return nil, nil
 	}
 	for _, k := range n.Keys {
@@ -56,7 +56,7 @@ func (r *run) shardViews(n *plan.Group, left []types.Value) ([]ShardView, []bind
 		}
 		mergers[j] = m
 	}
-	views := r.tx.ShardViews()
+	views := ge.tx.ShardViews()
 	if len(views) < 2 {
 		return nil, nil
 	}
@@ -75,13 +75,13 @@ func shardLocal(n plan.Node) bool {
 	return false
 }
 
-// onShard returns the run of a part of the statement of r on the view v,
-// with its own account of the statement, and its environment from env.
-func (r *run) onShard(v ShardView, env *bind.Env) (*run, *bind.Env) {
+// onShard returns an isolated run of a part of the statement on the view v,
+// with its own account of the statement, its own tableCache, and its
+// environment from env.
+func onShard(v ShardView, lead Leader, excludingFenced bool, env *bind.Env) (*run, *bind.Env) {
 	acct := v.Account.Statement()
-	sr := &run{statement: newStatement(ReadOnly(v.Txn), acct, r.lead, nil), acct: acct}
-	sr.fences.excluding, sr.fences.acct = r.fences.excluding, acct
-	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr}
+	sr := newIsolatedRun(ReadOnly(v.Txn), acct, lead, nil, nil, newTableCache(v.Txn.Tenant()), excludingFenced)
+	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr.queryRunner()}
 }
 
 // plain reports whether x reads the row alone: it runs no subquery, follows no
@@ -107,13 +107,13 @@ func plainOpt(x opt.Val[bind.EvalExpr]) bool {
 //
 // groupShards returns the error of the first view in the order of views
 // whose part fails.
-func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, mergers []bind.Merger, all *groups) error {
+func (ge *groupExecutor) groupShards(n *plan.Group, env *bind.Env, views []ShardView, mergers []bind.Merger, all *groups) error {
 	parts := make([]groups, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
-		sr, senv := r.onShard(views[i], env)
+		sr, senv := onShard(views[i], ge.lead, ge.excludingFenced, env)
 		parts[i] = newGroups(sr.acct)
-		errs[i] = errors.Join(sr.feed(n, senv, nil, &parts[i]), sr.closeCursors())
+		errs[i] = errors.Join(sr.groups.feed(n, senv, nil, &parts[i]), sr.cursors.close())
 	})
 	for _, err := range errs {
 		if err != nil {
@@ -122,7 +122,7 @@ func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, merge
 	}
 	for i := range parts {
 		for _, pg := range parts[i].list {
-			g, err := all.find(r, pg.keys, n.Aggregates)
+			g, err := all.find(ge.acct, pg.keys, n.Aggregates)
 			if err != nil {
 				return err
 			}
@@ -150,8 +150,8 @@ func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, merge
 // the tenant column: two rows of one tenant then never have equal keys, and
 // two rows of two tenants with equal keys come in the order of the keys of
 // their tenants.
-func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []ShardView {
-	if len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
+func (se *sortExecutor) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []ShardView {
+	if len(left) > 0 || se.hasSubqueries || !shardLocal(n.Input) {
 		return nil
 	}
 	s := scanOf(n.Input)
@@ -173,7 +173,7 @@ func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []S
 			return nil
 		}
 	}
-	views := r.tx.ShardViews()
+	views := se.tx.ShardViews()
 	if len(views) < 2 {
 		return nil
 	}
@@ -207,15 +207,15 @@ func scanOf(n plan.Node) *plan.Scan {
 //
 // topShards returns the error of the first view in the order of views
 // whose part fails.
-func (r *run) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView, scope *account.Statement) ([]held, error) {
+func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView, scope *account.Statement) ([]held, error) {
 	parts := make([][]held, len(views))
 	sizes := make([][]int, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
-		sr, senv := r.onShard(views[i], env)
+		sr, senv := onShard(views[i], se.lead, se.excludingFenced, env)
 		var err error
-		parts[i], sizes[i], err = sr.topRows(n, k, senv, nil, sr.acct.Scope())
-		errs[i] = errors.Join(err, sr.closeCursors())
+		parts[i], sizes[i], err = sr.sorts.topRows(n, k, senv, nil, sr.acct.Scope())
+		errs[i] = errors.Join(err, sr.cursors.close())
 	})
 	for _, err := range errs {
 		if err != nil {
@@ -256,7 +256,7 @@ func (r *run) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView,
 	var failed error
 	slices.SortStableFunc(rows, func(a, b part) int {
 		if failed == nil {
-			failed = r.acct.Pass(0)
+			failed = se.acct.Pass(0)
 		}
 		for i, key := range n.Keys {
 			if c := compareSorted(a.keys[i], b.keys[i], key.Desc, key.NullsFirst); c != 0 {

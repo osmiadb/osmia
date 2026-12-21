@@ -187,7 +187,16 @@ func TestAGroupOfComputedKeysAndArgumentsGivesTheResultOfTheKVStore(t *testing.T
 			case *plan.Filter:
 				s = in.Input.(*plan.Scan)
 			}
-			fd := newColFeeder(&run{}, g, &bind.Env{}, nil, s)
+			fd := newColFeeder(&groupExecutor{
+				tx:              nil,
+				acct:            nil,
+				lead:            nil,
+				scanner:         nil,
+				hasSubqueries:   false,
+				excludingFenced: false,
+				bucketsMade:     nil,
+				runRows:         nil,
+			}, g, &bind.Env{}, nil, s)
 			if fd.fast != q.fast {
 				t.Errorf("%s: the feeder takes the values of the batches: %v, want %v", q.sql, fd.fast, q.fast)
 			}

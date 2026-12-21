@@ -597,9 +597,9 @@ func TestCompositeLinkPullBackEliminatesCrossProductFalsePositives(t *testing.T)
 
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	r, env := newRun(Transactional(tx), tx, acct, p, nil, &pageTestLeader{})
-	defer func() { _ = r.closeCursors() }()
+	defer func() { _ = r.cursors.close() }()
 	var rawIDs []int64
-	if err := r.scan(scans[0], env, nil, func(row codec.Row, _ int) (bool, error) {
+	if err := r.scanner.scan(scans[0], env, nil, func(row codec.Row, _ int) (bool, error) {
 		rawIDs = append(rawIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -1061,9 +1061,9 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		scansNP := plan.Scans(pNP)
 		acctNP := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		rNP, envNP := newRun(Transactional(tx), tx, acctNP, pNP, nil, &pageTestLeader{})
-		defer func() { _ = rNP.closeCursors() }()
+		defer func() { _ = rNP.cursors.close() }()
 		var rawNP []int64
-		if err := rNP.scan(scansNP[0], envNP, nil, func(row codec.Row, _ int) (bool, error) {
+		if err := rNP.scanner.scan(scansNP[0], envNP, nil, func(row codec.Row, _ int) (bool, error) {
 			rawNP = append(rawNP, row.Values[0].AsInt64()*10+row.Values[1].AsInt64())
 			return true, nil
 		}); err != nil {
@@ -1133,9 +1133,9 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		tx.reads = nil
 		acctNP := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		rNP, envNP := newRun(Transactional(tx), tx, acctNP, pNP, nil, &pageTestLeader{})
-		defer func() { _ = rNP.closeCursors() }()
+		defer func() { _ = rNP.cursors.close() }()
 		var rawNP []int64
-		if err := rNP.scan(scansNP[0], envNP, nil, func(row codec.Row, _ int) (bool, error) {
+		if err := rNP.scanner.scan(scansNP[0], envNP, nil, func(row codec.Row, _ int) (bool, error) {
 			rawNP = append(rawNP, row.Values[0].AsInt64()*10+row.Values[1].AsInt64())
 			return true, nil
 		}); err != nil {

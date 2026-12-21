@@ -81,7 +81,7 @@ func runFill(t *testing.T, n *plan.Group, params ...types.Value) ([]string, erro
 	t.Helper()
 	r := newRunOf(t)
 	var got []string
-	err := r.rows(n, &bind.Env{Work: r.acct, Queries: r, Params: params}, nil, func(row []types.Value, _ int) (bool, error) {
+	err := r.rows(n, &bind.Env{Work: r.acct, Queries: testQueriesOf(r), Params: params}, nil, func(row []types.Value, _ int) (bool, error) {
 		parts := make([]string, len(row))
 		for i, v := range row {
 			switch {
@@ -213,7 +213,7 @@ func TestFillFailsOverTheLimitOfTheBuckets(t *testing.T) {
 	}
 	n, in := eventsGroupOf(t, query, event(t, 1, "2026-01-01T00:00:05Z", nil))
 	r := newRunOf(t)
-	err = r.rows(n, &bind.Env{Work: r.acct, Queries: r, Params: []types.Value{end(MaxFillBuckets + 1)}}, nil, func([]types.Value, int) (bool, error) { return true, nil })
+	err = r.rows(n, &bind.Env{Work: r.acct, Queries: testQueriesOf(r), Params: []types.Value{end(MaxFillBuckets + 1)}}, nil, func([]types.Value, int) (bool, error) { return true, nil })
 	if reasonOf(err) != reasons.SizeLimitExceeded || dberrtest.Metadata(t, err)["limit"] != "fill_buckets" || in.starts != 0 || r.acct.Memory() != 0 {
 		t.Errorf("FILL of %d buckets = %v after %d runs of the input with %d bytes held, want SIZE_LIMIT_EXCEEDED with the limit fill_buckets before the input", MaxFillBuckets+1, err, in.starts, r.acct.Memory())
 	}
@@ -247,6 +247,42 @@ func TestFillCountsTheBucketsOfTheStatement(t *testing.T) {
 		_, err := Execute(tx, newMemAcct(t, nil), p, bind.Values(end(tt.first), end(tt.second)), &pageTestLeader{})
 		if tt.fails && (reasonOf(err) != reasons.SizeLimitExceeded || dberrtest.Metadata(t, err)["limit"] != "fill_buckets") || !tt.fails && err != nil {
 			t.Errorf("UNION ALL of FILLs of %d and %d buckets = %v, want SIZE_LIMIT_EXCEEDED with the limit fill_buckets: %v", tt.first, tt.second, err, tt.fails)
+		}
+	}
+}
+
+// The limit of the buckets of FILL is shared across separate subqueries in one
+// statement: two NOT EXISTS subqueries whose buckets exceed MaxFillBuckets fail
+// with SIZE_LIMIT_EXCEEDED and the limit fill_buckets.
+func TestFillCountsTheBucketsAcrossSubqueries(t *testing.T) {
+	_, tx := memTable(t, []catalog.Column{{Name: "at", Type: types.Of(types.Timestamp)}}, [][]types.Value{{types.Int64Value(1), types.TimestampValue(ts(t, "2026-01-01T00:00:00Z"))}})
+	sub := func(to string) string {
+		return "NOT EXISTS (SELECT date_trunc('second', at, 'UTC') AS s, count(*) AS c FROM t WHERE FALSE GROUP BY s " +
+			"FILL FROM TIMESTAMP '2026-01-01T00:00:00Z' TO " + to + " STEP '1 second' TIME ZONE 'UTC' HAVING count(*) > 0)"
+	}
+	p := planSQL(t, tx, "SELECT 1 WHERE "+sub("$p1")+" AND "+sub("$p2"), nil, false)
+	start := ts(t, "2026-01-01T00:00:00Z")
+	end := func(seconds int64) types.Value {
+		d, _ := timeval.IntervalFromMicros(seconds * 1_000_000)
+		v, _ := start.Add(d)
+		return types.TimestampValue(v)
+	}
+	for _, tt := range []struct {
+		first, second int64
+		fails         bool
+	}{
+		{MaxFillBuckets / 2, MaxFillBuckets / 2, false},
+		{MaxFillBuckets / 2, MaxFillBuckets/2 + 1, true},
+	} {
+		res, err := Execute(tx, newMemAcct(t, nil), p, bind.Values(end(tt.first), end(tt.second)), &pageTestLeader{})
+		if tt.fails {
+			if reasonOf(err) != reasons.SizeLimitExceeded || dberrtest.Metadata(t, err)["limit"] != "fill_buckets" {
+				t.Errorf("NOT EXISTS FILLs of %d and %d buckets = %v, want SIZE_LIMIT_EXCEEDED with limit fill_buckets", tt.first, tt.second, err)
+			}
+			continue
+		}
+		if err != nil || len(res.Rows) != 1 {
+			t.Errorf("NOT EXISTS FILLs of %d and %d buckets = (%d rows, %v), want (1 row, nil)", tt.first, tt.second, len(res.Rows), err)
 		}
 	}
 }

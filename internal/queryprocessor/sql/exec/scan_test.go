@@ -218,10 +218,19 @@ func TestTheValuesOfARangeFollowTheirConditions(t *testing.T) {
 // access.AllRowsPred when evaluating a fixed expression fails at runtime.
 func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	r := &run{acct: acct}
+	sc := &tableScanner{
+		tx:        nil,
+		acct:      acct,
+		tables:    nil,
+		cursors:   nil,
+		fences:    nil,
+		semis:     nil,
+		wants:     nil,
+		lacksLate: nil,
+	}
 	env := &bind.Env{Work: acct}
 
-	inExpr, err := r.evalBitmapExpr(bitmapPlanOf(t, "s IN ('x', NULL)").Where, nil, env, func() *account.Statement { return acct }, nil)
+	inExpr, err := sc.evalBitmapExpr(bitmapPlanOf(t, "s IN ('x', NULL)").Where, nil, env, func() *account.Statement { return acct }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +239,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 		t.Fatalf("IN ('x', NULL) = %T (%+v), want access.InPred preserving NULL element", inExpr, inExpr)
 	}
 
-	nullAny, err := r.evalBitmapExpr(bitmapPlanOf(t, "has_any(e, NULL)").Where, nil, env, func() *account.Statement { return acct }, nil)
+	nullAny, err := sc.evalBitmapExpr(bitmapPlanOf(t, "has_any(e, NULL)").Where, nil, env, func() *account.Statement { return acct }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +250,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 
 	// Runtime error (1 / 0) in a leaf falls back to AllRowsPred so per-row
 	// WHERE preserves short-circuit error semantics.
-	divZero, err := r.evalBitmapExpr(bitmapPlanOf(t, "n = 1 / 0").Where, nil, env, func() *account.Statement { return acct }, nil)
+	divZero, err := sc.evalBitmapExpr(bitmapPlanOf(t, "n = 1 / 0").Where, nil, env, func() *account.Statement { return acct }, nil)
 	if err != nil {
 		t.Fatalf("evalBitmapExpr(n = 1 / 0) failed instead of falling back: %v", err)
 	}
@@ -271,7 +280,16 @@ func TestBitmapPredicateIRSeparation(t *testing.T) {
 // (IsNull: false, len(Values) == 0) in both equalValues and evalRange3VL.
 func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	r := &run{acct: acct}
+	sc := &tableScanner{
+		tx:        nil,
+		acct:      acct,
+		tables:    nil,
+		cursors:   nil,
+		fences:    nil,
+		semis:     nil,
+		wants:     nil,
+		lacksLate: nil,
+	}
 	env := &bind.Env{Work: acct}
 	scope := acct.Scope()
 	defer scope.Release()
@@ -286,7 +304,7 @@ func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 	}
 
 	isNullPR := plan.Range{Columns: []plan.Column{{Equal: []plan.EqConstraint{{IsNull: true}}}}}
-	krNull, failed, err := r.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, true)
+	krNull, failed, err := sc.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, true)
 	if err != nil || failed {
 		t.Fatalf("evalRange3VL(IsNull) failed=%t err=%v", failed, err)
 	}
@@ -296,7 +314,7 @@ func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 	}
 
 	emptyPR := plan.Range{Columns: []plan.Column{{Equal: []plan.EqConstraint{{Values: []bind.EvalExpr{}}}}}}
-	krEmpty, failed, err := r.evalRange3VL(emptyPR, nil, env, func() *account.Statement { return scope }, true)
+	krEmpty, failed, err := sc.evalRange3VL(emptyPR, nil, env, func() *account.Statement { return scope }, true)
 	if err != nil || failed {
 		t.Fatalf("evalRange3VL(empty) failed=%t err=%v", failed, err)
 	}
@@ -304,7 +322,7 @@ func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 		t.Fatalf("evalRange3VL(empty).match() = %T, want KeyMatchEmptyFalse", krEmpty.match())
 	}
 
-	krPKNull, failed, err := r.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, false)
+	krPKNull, failed, err := sc.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, false)
 	if err != nil || failed {
 		t.Fatalf("evalRange3VL(IsNull, allowNullEq=false) failed=%t err=%v", failed, err)
 	}
@@ -332,8 +350,17 @@ func TestTheElementsOfHasAnyCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 			t.Fatal(err)
 		}
 		scope := acct.Scope()
-		r := &run{acct: acct}
-		_, err := r.evalBitmapExpr(bp.Where, nil, &bind.Env{Work: acct}, func() *account.Statement { return scope }, nil)
+		sc := &tableScanner{
+			tx:        nil,
+			acct:      acct,
+			tables:    nil,
+			cursors:   nil,
+			fences:    nil,
+			semis:     nil,
+			wants:     nil,
+			lacksLate: nil,
+		}
+		_, err := sc.evalBitmapExpr(bp.Where, nil, &bind.Env{Work: acct}, func() *account.Statement { return scope }, nil)
 		var e *dberr.Error
 		switch {
 		case c.ok && (err != nil || scope.Memory() != int64(size)):

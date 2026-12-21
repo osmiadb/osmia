@@ -20,7 +20,7 @@ func (r *run) union(n *plan.Union, env *bind.Env, left []types.Value, out emit) 
 	for i, p := range n.Parts {
 		err := r.rows(p, env, left, func(row []types.Value, size int) (bool, error) {
 			if i < n.Dedup {
-				added, err := seen.add(r, r.acct, row)
+				added, err := seen.add(r.acct, r.acct, row)
 				if err != nil || !added {
 					return err == nil, err
 				}
@@ -47,8 +47,8 @@ type rowSet struct {
 // add adds row to the set, and reports whether the set did not have it. It
 // holds the row in the working memory of the statement with
 // account.HashEntrySize. Each comparison with a row of the same hash passes
-// its turn through the account.
-func (s *rowSet) add(r *run, acct *account.Statement, row []types.Value) (bool, error) {
+// its turn through passAcct.
+func (s *rowSet) add(passAcct, acct *account.Statement, row []types.Value) (bool, error) {
 	var h maphash.Hash
 	h.SetSeed(s.seed)
 	for _, v := range row {
@@ -56,7 +56,7 @@ func (s *rowSet) add(r *run, acct *account.Statement, row []types.Value) (bool, 
 	}
 	key := h.Sum64()
 	for _, other := range s.rows[key] {
-		if err := r.acct.Pass(0); err != nil {
+		if err := passAcct.Pass(0); err != nil {
 			return false, err
 		}
 		if equalRows(other, row) {

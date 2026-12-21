@@ -34,7 +34,7 @@ type buckets struct {
 // MaxFillBuckets. A NULL in From, To, the time zone, or the origin, a name
 // that is no time zone, and a To before From fail with INVALID_VALUE. A
 // width of time_bucket that is not STEP fails with INVALID_REQUEST.
-func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buckets, error) {
+func (ge *groupExecutor) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buckets, error) {
 	from, err := fillValue(f.From, env, left, "FROM", f.At)
 	if err != nil {
 		return nil, err
@@ -81,11 +81,11 @@ func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buc
 		}
 	}
 	for cur, ok := b.first, true; ok && cur.Micros() < b.end.Micros(); cur, ok = b.next(cur) {
-		if r.bucketsMade++; r.bucketsMade > MaxFillBuckets {
+		if *ge.bucketsMade++; *ge.bucketsMade > MaxFillBuckets {
 			return nil, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("FILL at the offset %d makes the statement make more than %d buckets, the limit of the buckets of GROUP BY ... FILL in a statement", f.At, MaxFillBuckets),
 				dberr.Field(reasons.MetadataLimit, "fill_buckets"))
 		}
-		if err := r.acct.Pass(0); err != nil {
+		if err := ge.acct.Pass(0); err != nil {
 			return nil, err
 		}
 	}
@@ -131,7 +131,7 @@ func (b *buckets) next(cur timeval.Timestamp) (timeval.Timestamp, bool) {
 // key, or the values of the aggregates over no row when no group has it,
 // and then each other group, in the order of their first rows, such as the
 // group of NULL. A bucket without a group takes no memory after its row.
-func (r *run) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, out emit) error {
+func (ge *groupExecutor) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, out emit) error {
 	empty := make([]types.Value, len(aggs))
 	for i, a := range aggs {
 		s := a.Start()
@@ -143,7 +143,7 @@ func (r *run) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, out e
 	}
 	for cur, ok := bs.first, true; ok && cur.Micros() < bs.end.Micros(); cur, ok = bs.next(cur) {
 		key := types.TimestampValue(cur)
-		g, err := all.lookup(r, []types.Value{key})
+		g, err := all.lookup(ge.acct, []types.Value{key})
 		if err != nil {
 			return err
 		}
@@ -157,7 +157,7 @@ func (r *run) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, out e
 			row = append(make([]types.Value, 0, 1+len(empty)), key)
 			row = append(row, empty...)
 		}
-		if more, err := r.pass(row, out); err != nil || !more {
+		if more, err := ge.pass(row, out); err != nil || !more {
 			return err
 		}
 	}
@@ -169,7 +169,7 @@ func (r *run) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, out e
 		if err != nil {
 			return err
 		}
-		if more, err := r.pass(row, out); err != nil || !more {
+		if more, err := ge.pass(row, out); err != nil || !more {
 			return err
 		}
 	}
@@ -178,10 +178,10 @@ func (r *run) passFilled(aggs []*plan.Aggregate, bs *buckets, all *groups, out e
 
 // pass passes the row of a group to out, and passes the turn through the
 // account.
-func (r *run) pass(row []types.Value, out emit) (bool, error) {
+func (ge *groupExecutor) pass(row []types.Value, out emit) (bool, error) {
 	more, err := out(row, account.ValuesMemorySize(row))
 	if err != nil || !more {
 		return false, err
 	}
-	return true, r.acct.Pass(0)
+	return true, ge.acct.Pass(0)
 }

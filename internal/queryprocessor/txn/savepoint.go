@@ -2,14 +2,11 @@ package txn
 
 import (
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -203,6 +200,7 @@ func (s *Savepoint) Rollback() {
 }
 
 func (s *Savepoint) rollbackWrites(t *Tx) {
+	var removedWrites map[string]struct{}
 	for k, u := range s.writes {
 		_, nowPresent := t.writes.writes[k]
 		if u.existed {
@@ -212,9 +210,16 @@ func (s *Savepoint) rollbackWrites(t *Tx) {
 			}
 		} else if nowPresent {
 			delete(t.writes.writes, k)
-			t.writes.order.removeString(k)
+			if removedWrites == nil {
+				removedWrites = map[string]struct{}{}
+			}
+			removedWrites[k] = struct{}{}
 		}
 	}
+	if len(removedWrites) > 0 {
+		t.writes.order.removeAll(removedWrites)
+	}
+	var removedBitmaps map[string]struct{}
 	for k, u := range s.bitmaps {
 		_, nowPresent := t.writes.bitmaps[k]
 		if u.existed {
@@ -224,8 +229,14 @@ func (s *Savepoint) rollbackWrites(t *Tx) {
 			}
 		} else if nowPresent {
 			delete(t.writes.bitmaps, k)
-			t.writes.bitmapOrder.removeString(k)
+			if removedBitmaps == nil {
+				removedBitmaps = map[string]struct{}{}
+			}
+			removedBitmaps[k] = struct{}{}
 		}
+	}
+	if len(removedBitmaps) > 0 {
+		t.writes.bitmapOrder.removeAll(removedBitmaps)
 	}
 	if s.hasDeletes {
 		t.writes.deletes = s.deletes
@@ -627,32 +638,4 @@ func (s *Savepoint) beforeCounterFloor(u *counterUse) {
 		s.counterFloors = map[*counterUse]counterFloorUndo{}
 	}
 	s.counterFloors[u] = counterFloorUndo{floor: u.floor, limit: u.limit}
-}
-
-// Recount counts the writes and the record of the reads of t again from
-// their content, with the rules of the account, and fails when the account
-// of t counts other sizes. Only tests call it: after the operations of a
-// transaction, it finds a change of the content that the account missed.
-func (t *Tx) Recount() error {
-	var writes, reads int64
-	for k, w := range t.writes.writes {
-		writes += account.WriteSize([]byte(k), w.value)
-	}
-	for k := range t.writes.bitmaps {
-		writes += int64(len(k) + bitmap.ChunkBitmapEncodedBytes)
-	}
-	if rec, ok := t.idem.mark.Get(); ok {
-		writes += int64(len(rec.Key) + rec.EncodedLen())
-	}
-	writes += t.events.bytes
-	for _, u := range t.alloc.counterOrder {
-		writes += int64(len(u.mark.Key) + counterSize(u.mark))
-	}
-	for _, r := range t.occ.reads.reads {
-		reads += r.size()
-	}
-	if writes != t.acct.Writes() || reads != t.acct.ReadRecord() {
-		return fmt.Errorf("the account counts %d bytes of writes and %d bytes of the record of the reads, and the content has %d and %d bytes", t.acct.Writes(), t.acct.ReadRecord(), writes, reads)
-	}
-	return nil
 }

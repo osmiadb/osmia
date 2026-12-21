@@ -331,7 +331,7 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Res
 // uncommittedLeader is the txn.Leader of a run that commits nothing. It
 // gives the numbers of the counters of AUTO_INCREMENT columns and of row IDs
 // from the values of the counters in the state that the run reads, and
-// keeps what the run takes and raises to itself: the counters of the
+// keeps what the run takes to itself: the counters of the
 // Adjudicator do not change, so a dry run uses up no number that a later
 // commit could take. The numbers are above every number of a row of the
 // state, as the commits write the counters with their rows. It takes object
@@ -340,7 +340,7 @@ type uncommittedLeader struct {
 	ids   leader
 	state *snapshot
 	// numbers holds, by the key of each counter that the run used, the
-	// highest number that the run took or raised the counter to.
+	// highest number that the run took from the counter.
 	numbers map[string]uint64
 }
 
@@ -356,7 +356,7 @@ func (l *uncommittedLeader) TakeNumber(_ context.Context, m commitrequest.Mark, 
 }
 
 // number returns the highest number that the counter at key gave: the
-// number that the run took or raised it to, or else its value in the state.
+// number that the run took from it, or else its value in the state.
 func (l *uncommittedLeader) number(key []byte) (uint64, error) {
 	if n, ok := l.numbers[string(key)]; ok {
 		return n, nil

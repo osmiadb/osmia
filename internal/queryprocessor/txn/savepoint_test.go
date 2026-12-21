@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -496,4 +498,420 @@ func TestSavepointCommitKeepsMutations(t *testing.T) {
 	}
 	sp2.Commit()
 	recount(t, "after commit", tx)
+}
+
+func TestSavepointRollbackAfterKeyOrderMerge(t *testing.T) {
+	tx := New(newSnapshot(1), &counter{}, request(t))
+	const priorCount = 2000
+	const stmtCount = 200
+	wantWrites := make([]string, priorCount)
+	wantBitmaps := make([]string, priorCount)
+	for i := range priorCount {
+		k := fmt.Sprintf("p%04d", i)
+		if err := tx.Put([]byte(k), []byte("prior")); err != nil {
+			t.Fatal(err)
+		}
+		wantWrites[i] = k
+
+		bk := testBitmapChunkKey(t, 7, 1, uint32(1000+i))
+		if err := tx.SetBitmapBit(bk, 1); err != nil {
+			t.Fatal(err)
+		}
+		wantBitmaps[i] = string(bk)
+	}
+	slices.Sort(wantBitmaps)
+
+	sp, err := tx.Savepoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range stmtCount {
+		// Sort before prior keys and add enough entries to trigger keyOrder.merge().
+		k := fmt.Sprintf("a%04d", i)
+		if err := tx.Put([]byte(k), []byte("stmt")); err != nil {
+			t.Fatal(err)
+		}
+		bk := testBitmapChunkKey(t, 7, 1, uint32(i))
+		if err := tx.SetBitmapBit(bk, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(tx.writes.order.base) <= priorCount {
+		t.Fatalf("expected keyOrder.merge() into base: len(base)=%d, want > %d", len(tx.writes.order.base), priorCount)
+	}
+	if len(tx.writes.bitmapOrder.base) <= priorCount {
+		t.Fatalf("expected bitmapOrder.merge() into base: len(base)=%d, want > %d", len(tx.writes.bitmapOrder.base), priorCount)
+	}
+
+	sp.Rollback()
+	if got := tx.writes.keys(everyKey); !slices.Equal(got, wantWrites) {
+		t.Fatalf("restored write key order mismatch: len=%d (want %d)", len(got), len(wantWrites))
+	}
+	if got := tx.writes.bitmapKeys(everyKey); !slices.Equal(got, wantBitmaps) {
+		t.Fatalf("restored bitmap key order mismatch: len=%d (want %d)", len(got), len(wantBitmaps))
+	}
+	recount(t, "after merged keyOrder rollback", tx)
+}
+
+func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
+	streamVal, err := catalog.EncodeDescriptor(catalog.NewStream(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedVal, err := catalog.EncodeDescriptor(&catalog.Schedule{
+		ID: 4, Cron: "0 9 * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
+			RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000,
+		},
+		Anchor: catalog.StampAt(ids.EpochMicrosOf(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consVal, err := catalog.EncodeDescriptor(&catalog.Consumer{
+		ID: 9, Stream: 3, StreamSchema: "public", StreamName: "s", StartAt: catalog.StartLatest,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
+			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
+		},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(t *testing.T, withRollback bool) (*Tx, string) {
+		t.Helper()
+		s := newSnapshot(1,
+			"rk1", "rv1", "rk2", "rv2",
+			string(catalog.DescriptorKey(3)), string(streamVal),
+			string(catalog.DescriptorKey(4)), string(schedVal),
+			string(catalog.DescriptorKey(9)), string(consVal),
+		)
+		tx := New(s, &counter{}, request(t))
+		tx.events.outboxLimits = commitrequest.OutboxLimits{Group: 4096, Sender: 16384, Global: 65536}
+		if _, err := tx.BeginStatement(0); err != nil {
+			t.Fatal(err)
+		}
+		def1 := tableOf(t, 10, 2)
+		def2 := tableOf(t, 20, 2)
+		tn1, err := tenant.Parse(typestest.TenantTypeID, "t1", "tenant")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tn2, err := tenant.Parse(typestest.TenantTypeID, "t2", "tenant")
+		if err != nil {
+			t.Fatal(err)
+		}
+		kt := keyspace.ForTenant(typestest.TenantTypeID, "t1")
+		kt2 := keyspace.ForTenant(typestest.TenantTypeID, "t2")
+		src1 := spTestSource{name: "t1"}
+		src2 := spTestSource{name: "t2"}
+		chunkPrior := testBitmapChunkKey(t, 7, 1, 0)
+		chunkDel := testBitmapChunkKey(t, 7, 1, 1)
+		chunkNew := testBitmapChunkKey(t, 7, 1, 2)
+		rowKeyPrior, err := tablekey.TableRowKey(def1.ID, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowKeyNew, err := tablekey.TableRowKey(def1.ID, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowKeyDel, err := tablekey.TableRowKey(def1.ID, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(3)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mPre := testAutoMark(t, 10, 1)
+		mNew := testAutoMark(t, 10, 2)
+		rc1 := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{10}, Token: streamkey.NewReceiptToken(1), Tenant: kt}
+		rc2 := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{20}, Token: streamkey.NewReceiptToken(2), Tenant: kt}
+		owner := DeadLetterOwner{ID: 9, Stream: 3, Kind: catalog.KindConsumer, Name: "public.c"}
+		finishTag := ""
+		priorFinish := func(commitrequest.Finalized) error {
+			finishTag = "prior"
+			return nil
+		}
+		spFinish := func(commitrequest.Finalized) error {
+			finishTag = "sp"
+			return nil
+		}
+
+		// Populate prior-step state across every domain.
+		if err := tx.Put([]byte("k1"), []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Put([]byte("kDel"), []byte("gone-in-x")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.PutOnCommit([]byte("kStamp"), []byte("1234"), func(time.Time) ([]byte, error) { return []byte("5678"), nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.PutRow(rowKeyPrior, []byte("r1"), fromRows{def: def1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.SetBitmapBit(chunkPrior, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.SetBitmapBit(chunkDel, 2); err != nil {
+			t.Fatal(err)
+		}
+		deleteRange(t, tx, []byte("r0"), []byte("r5"))
+		if _, _, err := tx.Get(src1, []byte("rk1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Scan(src1, []byte("a"), []byte("c"), func(_, _ []byte) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.ScanReverse(src1, []byte("a"), []byte("c"), func(_, _ []byte) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		bm1 := bitmap.NewRoaring()
+		bm1.Add(1)
+		if err := tx.RecordReadReverseBitmap(src1, ids.ObjectID(10), ids.IndexID(1), keyspace.NoTenant(), bm1); err != nil {
+			t.Fatal(err)
+		}
+		tx.Require(spTestPrecondition{id: "p1"})
+		tx.UseTable(def1.ID, "public", "t1", dberr.Ident{})
+		tx.UseColumns(def1, "public", "t1", dberr.Ident{}, ColumnUse{
+			Read:    []catalog.ColumnID{def1.Columns[0].ID},
+			Written: []catalog.ColumnID{def1.Columns[0].ID},
+		})
+		tx.UseLink(def1.ID, 1, "public.t1", "l1", dberr.Ident{})
+		tx.Truncated(def1, tn1)
+		if _, err := tx.Emit(3, catalog.KindStream, "public.s", dberr.Ident{}, logentry.StreamEvent{EventID: [16]byte{1}, HasName: true, Name: logentry.NewEventText("pre")}, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 100}, 5); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.EmitAsync(3, catalog.KindStream, "public.s", dberr.Ident{}, nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{EventID: [16]byte{2}, Payload: logentry.NewEventBytes([]byte("p1"))}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.NameReceipt(rc1); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Cancel(rc1); err != nil {
+			t.Fatal(err)
+		}
+		tx.Finish(priorFinish)
+		if err := tx.RaiseOnCommit(mPre, 100, 10); err != nil {
+			t.Fatal(err)
+		}
+
+		preOutbox := maps.Clone(tx.events.outbox)
+
+		stepX := func() {
+			if err := tx.Put([]byte("k1"), []byte("v1-updated")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Put([]byte("kNew"), []byte("new")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Delete([]byte("k2")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.PutOnCommit([]byte("kStamp2"), []byte("abcd"), func(time.Time) ([]byte, error) { return []byte("efgh"), nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.PutRow(rowKeyNew, []byte("r2"), fromRows{def: def1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.DeleteRow(rowKeyDel, fromRows{def: def1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.SetBitmapBit(chunkPrior, 5); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.ClearBitmapBit(chunkPrior, 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.SetBitmapBit(chunkNew, 7); err != nil {
+				t.Fatal(err)
+			}
+			// DeleteRange over prior Put ("kDel") and prior bitmap chunk (chunkDel).
+			deleteRange(t, tx, []byte("kDel"), []byte("kDem"))
+			deleteRange(t, tx, chunkDel, append(slices.Clone(chunkDel), 0))
+			if err := tx.DeleteRanges(fixedRanges{{Start: []byte("r6"), End: []byte("r9")}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := tx.Get(src2, []byte("rk2")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Scan(src2, []byte("d"), []byte("f"), func(_, _ []byte) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.ScanReverse(src2, []byte("g"), []byte("i"), func(_, _ []byte) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.LookupRange([]byte("a"), []byte("b"), func(_, _ []byte) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.LookupRangeReverse([]byte("a"), []byte("b"), func(_, _ []byte) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			bm2 := bitmap.NewRoaring()
+			bm2.Add(42)
+			if err := tx.RecordReadReverseBitmap(src2, ids.ObjectID(20), ids.IndexID(2), keyspace.NoTenant(), bm2); err != nil {
+				t.Fatal(err)
+			}
+			tx.Require(spTestPrecondition{id: "p2"})
+			tx.UseTable(def2.ID, "public", "t2", dberr.Ident{})
+			tx.UseType(30, "public", "ty", dberr.Ident{})
+			tx.UseColumns(def1, "public", "t1", dberr.Ident{}, ColumnUse{
+				Read:    []catalog.ColumnID{def1.Columns[1].ID},
+				Written: []catalog.ColumnID{def1.Columns[1].ID},
+			})
+			tx.UseLink(def1.ID, 2, "public.t1", "l2", dberr.Ident{})
+			tx.Truncated(def1, tn2)
+			tx.DeferDDLCheck(func(catalog.Reader) error { return nil })
+			if _, err := tx.Emit(3, catalog.KindStream, "public.s", dberr.Ident{}, logentry.StreamEvent{EventID: [16]byte{3}, HasName: true, Name: logentry.NewEventText("new-name")}, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 100}, 9); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Trigger(4, "public.sch", qualifiedIdent("public.sch"), logentry.StreamEvent{EventID: [16]byte{4}, HasTick: true}, false, 3); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.EmitAsync(3, catalog.KindStream, "public.s", dberr.Ident{}, nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{EventID: [16]byte{5}, Payload: logentry.NewEventBytes([]byte("p2"))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.EmitAsync(3, catalog.KindStream, "public.s", dberr.Ident{}, nameIdent("schema", "public"), nameIdent("object", "s"), kt2, logentry.StreamEvent{EventID: [16]byte{9}, Payload: logentry.NewEventBytes([]byte("p3"))}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.NameReceipt(rc2); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Cancel(rc2); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Settle(commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: kt, EventID: [16]byte{6}, SeekEpoch: 1, Token: 1, Action: commitrequest.SettleAck}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.InsertDeadLetter(owner, commitrequest.ConsumerInsertDLQ{Stream: 3, Consumer: 9, Event: logentry.StreamEvent{EventID: [16]byte{7}, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "t1"}}); err != nil {
+				t.Fatal(err)
+			}
+			take, err := tx.TakeDeadLetters(owner, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := take.Take(commitrequest.DeadLetter{EventID: [16]byte{8}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Seek(commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: kt, To: commitrequest.SeekSeq, Seq: 1}, "public.c", qualifiedIdent("public.c")); err != nil {
+				t.Fatal(err)
+			}
+			tx.TruncateStream(3, "public.s", qualifiedIdent("public.s"), tn2)
+			tx.PurgeStreams(tn2, false)
+			tx.Finish(spFinish)
+			if err := tx.RaiseOnCommit(mPre, 100, 50); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.RaiseOnCommit(mNew, 100, 70); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if withRollback {
+			sp, err := tx.Savepoint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stepX()
+			sp.Rollback()
+
+			if tx.HasTruncated(def1.ID, tn2) || !tx.HasTruncated(def1.ID, tn1) {
+				t.Fatalf("Truncated tenants after Rollback: tn1=%v tn2=%v, want true/false", tx.HasTruncated(def1.ID, tn1), tx.HasTruncated(def1.ID, tn2))
+			}
+			if got := len(tx.schema.written[def1.ID].columns); got != 1 {
+				t.Fatalf("written columns len after Rollback = %d, want 1", got)
+			}
+			if !maps.Equal(tx.events.outbox, preOutbox) {
+				t.Fatalf("outbox after Rollback = %v, want %v", tx.events.outbox, preOutbox)
+			}
+			if err := tx.events.finish(commitrequest.Finalized{}); err != nil {
+				t.Fatal(err)
+			}
+			if finishTag != "prior" {
+				t.Fatalf("events.finish after Rollback invoked %q, want prior", finishTag)
+			}
+			if got, ok, err := tx.Lookup([]byte("kDel")); err != nil || !ok || !bytes.Equal(got, []byte("gone-in-x")) {
+				t.Fatalf("kDel after Rollback = (%q, %v, %v), want gone-in-x", got, ok, err)
+			}
+			if !slices.Contains(tx.writes.keys(everyKey), "kDel") {
+				t.Fatal("kDel missing from write order after Rollback")
+			}
+			if !slices.Contains(tx.writes.bitmapKeys(everyKey), string(chunkDel)) {
+				t.Fatal("chunkDel missing from bitmapOrder after Rollback")
+			}
+			checkTake, err := tx.TakeDeadLetters(owner, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if taken, err := checkTake.Taken([16]byte{8}); err != nil || taken {
+				t.Fatalf("DLQ event 8 still marked Taken after Rollback: taken=%v err=%v", taken, err)
+			}
+			finishTag = ""
+		}
+
+		stepX()
+		if err := tx.events.finish(commitrequest.Finalized{}); err != nil {
+			t.Fatal(err)
+		}
+		recount(t, fmt.Sprintf("withRollback=%v", withRollback), tx)
+		return tx, finishTag
+	}
+
+	txA, finishA := run(t, false)
+	txB, finishB := run(t, true)
+
+	if finishA != finishB || finishA != "sp" {
+		t.Fatalf("final finish tags: A=%q B=%q, want sp", finishA, finishB)
+	}
+	reqA, failA, errA := txA.Request()
+	reqB, failB, errB := txB.Request()
+	if errA != nil || errB != nil || failA != nil || failB != nil {
+		t.Fatalf("Request errors: A=(%v,%v) B=(%v,%v)", failA, errA, failB, errB)
+	}
+	if (reqA.Finalize == nil) != (reqB.Finalize == nil) {
+		t.Fatalf("Finalize presence mismatch: A=%v B=%v", reqA.Finalize == nil, reqB.Finalize == nil)
+	}
+	reqA.Finalize, reqB.Finalize = nil, nil
+	if !reflect.DeepEqual(reqA, reqB) {
+		t.Fatalf("Request() mismatch after savepoint rollback+replay:\nA: %+v\nB: %+v", reqA, reqB)
+	}
+	if !maps.Equal(txA.events.outbox, txB.events.outbox) {
+		t.Fatalf("outbox mismatch: A=%v B=%v", txA.events.outbox, txB.events.outbox)
+	}
+	if !reflect.DeepEqual(txA.occ.reads.reads, txB.occ.reads.reads) {
+		t.Fatalf("reads mismatch:\nA: %+v\nB: %+v", txA.occ.reads.reads, txB.occ.reads.reads)
+	}
+	if !reflect.DeepEqual(txA.occ.reads.names, txB.occ.reads.names) {
+		t.Fatalf("read names mismatch: A=%+v B=%+v", txA.occ.reads.names, txB.occ.reads.names)
+	}
+	if !reflect.DeepEqual(txA.schema.definitions, txB.schema.definitions) {
+		t.Fatalf("schema definitions mismatch: A=%+v B=%+v", txA.schema.definitions, txB.schema.definitions)
+	}
+	if !reflect.DeepEqual(txA.schema.columnUses, txB.schema.columnUses) {
+		t.Fatalf("columnUses mismatch: A=%+v B=%+v", txA.schema.columnUses, txB.schema.columnUses)
+	}
+	if !reflect.DeepEqual(txA.schema.linkUses, txB.schema.linkUses) {
+		t.Fatalf("linkUses mismatch: A=%+v B=%+v", txA.schema.linkUses, txB.schema.linkUses)
+	}
+	if !reflect.DeepEqual(txA.schema.written, txB.schema.written) {
+		t.Fatalf("written mismatch: A=%+v B=%+v", txA.schema.written, txB.schema.written)
+	}
+	if !reflect.DeepEqual(txA.schema.truncated, txB.schema.truncated) {
+		t.Fatalf("truncated mismatch: A=%+v B=%+v", txA.schema.truncated, txB.schema.truncated)
+	}
+	if len(txA.occ.preconditions) != len(txB.occ.preconditions) {
+		t.Fatalf("preconditions len mismatch: A=%d B=%d", len(txA.occ.preconditions), len(txB.occ.preconditions))
+	}
+	if !maps.Equal(txA.events.names.named, txB.events.names.named) {
+		t.Fatalf("named events mismatch: A=%+v B=%+v", txA.events.names.named, txB.events.names.named)
+	}
+	if !maps.Equal(txA.events.dlq.events, txB.events.dlq.events) {
+		t.Fatalf("dlq events mismatch: A=%+v B=%+v", txA.events.dlq.events, txB.events.dlq.events)
+	}
+	if !reflect.DeepEqual(txA.writes.keys(everyKey), txB.writes.keys(everyKey)) {
+		t.Fatalf("write keys mismatch: A=%q B=%q", txA.writes.keys(everyKey), txB.writes.keys(everyKey))
+	}
+	if !reflect.DeepEqual(txA.writes.bitmapKeys(everyKey), txB.writes.bitmapKeys(everyKey)) {
+		t.Fatalf("bitmap keys mismatch: A=%q B=%q", txA.writes.bitmapKeys(everyKey), txB.writes.bitmapKeys(everyKey))
+	}
 }

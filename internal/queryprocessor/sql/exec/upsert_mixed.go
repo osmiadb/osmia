@@ -42,20 +42,23 @@ type autoSlot struct {
 }
 
 type taintedSlot struct {
-	row    int
-	colPos int
-	mark   commitrequest.Mark
-	limit  uint64
-	floor  uint64
-	prov   uint64
+	slot  autoSlot
+	mark  commitrequest.Mark
+	limit uint64
+	floor uint64
+	prov  uint64
 }
 
 // mixedUpsert executes a strict INSERT ... ON CONFLICT DO UPDATE whose INSERT
 // omits an AUTO_INCREMENT column that DO UPDATE writes. It evaluates defaults
-// once into preRows, runs the statement inside a transaction savepoint using
-// provisional numbers after any earlier accepted DO UPDATE raise, finalizes
-// real numbers only after checks.Finish succeeds, and replays once from
-// preRows when any real number differs from its provisional value.
+// once into preRows and runs provisional attempts inside transaction
+// savepoints. Real numbers allocated from Leader are retained in fixed across
+// attempts; any slot under an active DO UPDATE floor, invalidated by an
+// earlier higher number, or preceded by a provisional slot on the same counter
+// receives a provisional value locally without touching Leader until
+// checks.Finish succeeds. On the first mismatch in finalizeTainted it records
+// that real number, breaks immediately so later tainted floors never touch
+// Leader, rolls back the savepoint, and retries from preRows.
 type mixedUpsert struct {
 	r            *writeRun
 	p            *plan.Insert
@@ -63,9 +66,10 @@ type mixedUpsert struct {
 	env          *bind.Env
 	of           dberr.ConstMsg
 	preRows      [][]types.Value
-	slotNums     map[autoSlot]uint64
+	fixed        map[autoSlot]uint64
 	tainted      []taintedSlot
 	lastAssigned map[string]uint64
+	hasProv      map[string]bool
 	insertRaises pendingRaises
 	stmtFloor    pendingRaises
 }
@@ -77,8 +81,9 @@ func newMixedUpsert(r *writeRun, p *plan.Insert, t access.Table, env *bind.Env) 
 		t:            t,
 		env:          env,
 		of:           rowsOf(p),
-		slotNums:     map[autoSlot]uint64{},
+		fixed:        map[autoSlot]uint64{},
 		lastAssigned: map[string]uint64{},
+		hasProv:      map[string]bool{},
 	}
 }
 
@@ -86,28 +91,40 @@ func (m *mixedUpsert) execute() (Result, error) {
 	preScope := m.r.acct.Scope()
 	defer preScope.Release()
 
+	for attempt := 0; ; attempt++ {
+		res, done, err := m.runAttempt(attempt, preScope)
+		if err != nil {
+			return Result{}, err
+		}
+		if done {
+			return res, nil
+		}
+	}
+}
+
+func (m *mixedUpsert) runAttempt(attempt int, preScope *account.Statement) (Result, bool, error) {
 	sp, err := m.r.tx.Savepoint()
 	if err != nil {
-		return Result{}, err
+		return Result{}, false, err
 	}
 	defer sp.Rollback()
 
+	clear(m.lastAssigned)
+	clear(m.hasProv)
+	m.tainted = m.tainted[:0]
+	m.insertRaises = pendingRaises{}
+	m.stmtFloor = pendingRaises{}
+
 	attemptScope := m.r.acct.Scope()
+	defer attemptScope.Release()
 	u := m.newUpserted(attemptScope)
-	decide := func(i int, values []types.Value) error {
-		base, err := m.r.fillDefaults(m.p, values, m.env)
-		if err != nil {
-			return err
-		}
-		if err := preScope.Hold(account.RowMemorySize(0, base)); err != nil {
-			return err
-		}
-		m.preRows = append(m.preRows, slices.Clone(base))
+
+	apply := func(i int, values []types.Value) error {
 		var rowInsertRaises pendingRaises
-		if err := m.numberPass1(sp, i, base, &rowInsertRaises); err != nil {
+		if err := m.numberRow(sp, i, values, &rowInsertRaises); err != nil {
 			return err
 		}
-		row, err := encodeRow(m.t, base, m.p.Generated, m.env)
+		row, err := encodeRow(m.t, values, m.p.Generated, m.env)
 		if err != nil {
 			return err
 		}
@@ -116,95 +133,67 @@ func (m *mixedUpsert) execute() (Result, error) {
 		}
 		return m.r.upsertRow(m.p, &m.t, &u, row, i, m.of, m.env, rowInsertRaises, &m.insertRaises, &m.stmtFloor)
 	}
-	_, err = insertRowPipeline(m.p).run(m.r.run, m.env, decide)
-	if err == nil {
-		err = u.checks.Finish(m.r.tx, m.r.acct)
-	}
-	if err != nil {
-		sp.Rollback()
-		m.r.forget()
-		attemptScope.Release()
-		return Result{}, m.stmtErr(err)
+
+	if attempt == 0 {
+		decide := func(i int, values []types.Value) error {
+			base, err := m.r.fillDefaults(m.p, values, m.env)
+			if err != nil {
+				return err
+			}
+			if err := preScope.Hold(account.RowMemorySize(0, base)); err != nil {
+				return err
+			}
+			m.preRows = append(m.preRows, slices.Clone(base))
+			return apply(i, base)
+		}
+		_, err = insertRowPipeline(m.p).run(m.r.run, m.env, decide)
+		if err == nil {
+			err = u.checks.Finish(m.r.tx, m.r.acct)
+		}
+		if err != nil {
+			sp.Rollback()
+			m.r.forget()
+			return Result{}, false, m.stmtErr(err)
+		}
+	} else {
+		for i, base := range m.preRows {
+			if err := apply(i, slices.Clone(base)); err != nil {
+				sp.Rollback()
+				m.r.forget()
+				return Result{}, false, m.rowErr(i, err)
+			}
+			if err := m.r.acct.Pass(0); err != nil {
+				sp.Rollback()
+				m.r.forget()
+				return Result{}, false, m.rowErr(i, err)
+			}
+		}
+		if err := u.checks.Finish(m.r.tx, m.r.acct); err != nil {
+			sp.Rollback()
+			m.r.forget()
+			return Result{}, false, m.stmtErr(err)
+		}
 	}
 
 	mismatch, err := m.finalizeTainted()
 	if err != nil {
 		sp.Rollback()
 		m.r.forget()
-		attemptScope.Release()
-		return Result{}, err
+		return Result{}, false, err
 	}
-	if !mismatch {
-		if err := m.commitAttempt(sp, &u); err != nil {
-			sp.Rollback()
-			m.r.forget()
-			attemptScope.Release()
-			return Result{}, err
-		}
-		res, err := m.finishResult(&u)
-		attemptScope.Release()
-		return res, err
-	}
-
-	sp.Rollback()
-	m.r.forget()
-	attemptScope.Release()
-	return m.replay()
-}
-
-func (m *mixedUpsert) replay() (Result, error) {
-	sp, err := m.r.tx.Savepoint()
-	if err != nil {
-		return Result{}, err
-	}
-	defer sp.Rollback()
-
-	m.insertRaises = pendingRaises{}
-	m.stmtFloor = pendingRaises{}
-	attemptScope := m.r.acct.Scope()
-	defer attemptScope.Release()
-	u := m.newUpserted(attemptScope)
-	for i, base := range m.preRows {
-		values := slices.Clone(base)
-		var rowInsertRaises pendingRaises
-		if err := m.numberPass2(i, values, &rowInsertRaises); err != nil {
-			sp.Rollback()
-			m.r.forget()
-			return Result{}, m.rowErr(i, err)
-		}
-		row, err := encodeRow(m.t, values, m.p.Generated, m.env)
-		if err != nil {
-			sp.Rollback()
-			m.r.forget()
-			return Result{}, m.rowErr(i, err)
-		}
-		if err := checkRow(m.p.Table, row.Values, m.env); err != nil {
-			sp.Rollback()
-			m.r.forget()
-			return Result{}, m.rowErr(i, err)
-		}
-		if err := m.r.upsertRow(m.p, &m.t, &u, row, i, m.of, m.env, rowInsertRaises, &m.insertRaises, &m.stmtFloor); err != nil {
-			sp.Rollback()
-			m.r.forget()
-			return Result{}, m.rowErr(i, err)
-		}
-		if err := m.r.acct.Pass(0); err != nil {
-			sp.Rollback()
-			m.r.forget()
-			return Result{}, m.rowErr(i, err)
-		}
-	}
-	if err := u.checks.Finish(m.r.tx, m.r.acct); err != nil {
+	if mismatch {
 		sp.Rollback()
 		m.r.forget()
-		return Result{}, m.stmtErr(err)
+		return Result{}, false, nil
 	}
+
 	if err := m.commitAttempt(sp, &u); err != nil {
 		sp.Rollback()
 		m.r.forget()
-		return Result{}, err
+		return Result{}, false, err
 	}
-	return m.finishResult(&u)
+	res, err := m.finishResult(&u)
+	return res, true, err
 }
 
 func (m *mixedUpsert) newUpserted(acct *account.Statement) upserted {
@@ -215,7 +204,7 @@ func (m *mixedUpsert) newUpserted(acct *account.Statement) upserted {
 	return upserted{acct: acct, keys: map[string]bool{}, returned: ret}
 }
 
-func (m *mixedUpsert) numberPass1(sp *txn.Savepoint, rowIdx int, row []types.Value, raises *pendingRaises) error {
+func (m *mixedUpsert) numberRow(sp *txn.Savepoint, rowIdx int, row []types.Value, raises *pendingRaises) error {
 	for _, a := range m.p.AutoIncrement {
 		col := m.t.Def.Columns[a.Pos]
 		raise, ok := access.Raises(col, row[a.Pos])
@@ -232,8 +221,15 @@ func (m *mixedUpsert) numberPass1(sp *txn.Savepoint, rowIdx int, row []types.Val
 			continue
 		}
 		key := string(mk.Key)
+		slot := autoSlot{row: rowIdx, colPos: a.Pos}
 		floor := m.stmtFloor.floorOf(mk.Key)
-		if floor == 0 {
+		minPrev := max(m.lastAssigned[key], floor)
+		n, fixed := m.fixed[slot]
+		switch {
+		case fixed && n > minPrev:
+			m.lastAssigned[key] = n
+			row[a.Pos] = access.Number(col, n)
+		case floor == 0 && !fixed && !m.hasProv[key]:
 			n, err := m.r.tx.TakeNumber(mk, limit)
 			switch {
 			case err != nil:
@@ -241,88 +237,54 @@ func (m *mixedUpsert) numberPass1(sp *txn.Savepoint, rowIdx int, row []types.Val
 			case n == 0:
 				return access.CounterFull(m.t, col)
 			}
-			m.lastAssigned[key] = max(m.lastAssigned[key], n)
-			m.slotNums[autoSlot{row: rowIdx, colPos: a.Pos}] = n
+			m.fixed[slot] = n
+			m.lastAssigned[key] = n
 			row[a.Pos] = access.Number(col, n)
-			continue
-		}
-		base := max(m.lastAssigned[key], sp.CounterBase(mk), floor)
-		if base >= limit {
-			return access.CounterFull(m.t, col)
-		}
-		prov := base + 1
-		m.lastAssigned[key] = prov
-		m.slotNums[autoSlot{row: rowIdx, colPos: a.Pos}] = prov
-		m.tainted = append(m.tainted, taintedSlot{
-			row:    rowIdx,
-			colPos: a.Pos,
-			mark:   mk,
-			limit:  limit,
-			floor:  floor,
-			prov:   prov,
-		})
-		row[a.Pos] = access.Number(col, prov)
-	}
-	return nil
-}
-
-func (m *mixedUpsert) numberPass2(rowIdx int, row []types.Value, raises *pendingRaises) error {
-	for _, a := range m.p.AutoIncrement {
-		col := m.t.Def.Columns[a.Pos]
-		raise, ok := access.Raises(col, row[a.Pos])
-		if a.Written && !ok {
-			continue
-		}
-		mk, err := access.Counter(m.t, col, row)
-		if err != nil {
-			return err
-		}
-		limit := access.CounterLimit(col)
-		if a.Written {
-			raises.add(mk, limit, raise)
-			continue
-		}
-		n := m.slotNums[autoSlot{row: rowIdx, colPos: a.Pos}]
-		if floor := m.stmtFloor.floorOf(mk.Key); floor > 0 && n <= floor {
-			// A DO UPDATE expression reading excluded.<auto_col> can produce a
-			// higher floor during replay than in pass 1; acquire a fresh number
-			// above it to preserve monotonicity.
-			if err := m.r.tx.RaiseOnCommit(mk, limit, floor); err != nil {
-				return err
-			}
-			n, err = m.r.tx.TakeNumber(mk, limit)
-			switch {
-			case err != nil:
-				return err
-			case n == 0:
+		default:
+			base := max(minPrev, sp.CounterBase(mk))
+			if base >= limit {
 				return access.CounterFull(m.t, col)
 			}
+			prov := base + 1
+			m.hasProv[key] = true
+			m.lastAssigned[key] = prov
+			m.tainted = append(m.tainted, taintedSlot{
+				slot:  slot,
+				mark:  mk,
+				limit: limit,
+				floor: floor,
+				prov:  prov,
+			})
+			row[a.Pos] = access.Number(col, prov)
 		}
-		row[a.Pos] = access.Number(col, n)
 	}
 	return nil
 }
 
 func (m *mixedUpsert) finalizeTainted() (bool, error) {
-	mismatch := false
 	for i := range m.tainted {
 		ts := &m.tainted[i]
-		if err := m.r.tx.RaiseOnCommit(ts.mark, ts.limit, ts.floor); err != nil {
-			return false, m.rowErr(ts.row, err)
+		if ts.floor > 0 {
+			if err := m.r.tx.RaiseOnCommit(ts.mark, ts.limit, ts.floor); err != nil {
+				return false, m.rowErr(ts.slot.row, err)
+			}
 		}
 		n, err := m.r.tx.TakeNumber(ts.mark, ts.limit)
 		if err != nil {
-			return false, m.rowErr(ts.row, err)
+			return false, m.rowErr(ts.slot.row, err)
 		}
 		if n == 0 {
-			return false, m.rowErr(ts.row, access.CounterFull(m.t, m.t.Def.Columns[ts.colPos]))
+			return false, m.rowErr(ts.slot.row, access.CounterFull(m.t, m.t.Def.Columns[ts.slot.colPos]))
 		}
-		m.slotNums[autoSlot{row: ts.row, colPos: ts.colPos}] = n
+		m.fixed[ts.slot] = n
 		if n != ts.prov {
-			mismatch = true
+			// A mismatch means Leader already passed ts.floor, so ts.floor did
+			// not raise the live counter. Stop immediately so no later tainted
+			// slot's provisional floor touches Leader before retry.
+			return true, nil
 		}
 	}
-	return mismatch, nil
+	return false, nil
 }
 
 func (m *mixedUpsert) commitAttempt(sp *txn.Savepoint, u *upserted) error {

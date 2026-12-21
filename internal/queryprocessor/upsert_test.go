@@ -807,4 +807,168 @@ func TestStrictMixedUpsertAutoIncrementAndIsolation(t *testing.T) {
 			t.Fatalf("monotonicity broken on excluded auto replay: i1=%d <= u2=%d (rows=%v)", i1Seq, u2Seq, res[0].Rows)
 		}
 	})
+
+	t.Run("4-row monotonicity replay under 1 and 2 concurrent bumps", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			bumpCalls map[int]int
+		}{
+			{name: "1-bump", bumpCalls: map[int]int{2: 5}},
+			{name: "2-bump", bumpCalls: map[int]int{2: 5, 4: 5}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				l := newEnv(t, true).start(t, &fixedClock{t0})
+				batch(t, l, step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, PRIMARY KEY (k), UNIQUE (seq))"))
+				batch(t, l, step("INSERT INTO seqs (k, seq) VALUES ('u1', 1), ('u2', 2)"))
+
+				origAdj := l.adj
+				fired := map[int]bool{}
+				l.adj = &hookTakeAdjudicator{
+					Adjudicator: origAdj,
+					hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, _ uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
+						bumps, ok := tc.bumpCalls[call]
+						if !ok || fired[call] {
+							return
+						}
+						fired[call] = true
+						for range bumps {
+							if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+								t.Errorf("concurrent TakeNumber at call %d: %v", call, err)
+							}
+						}
+					},
+				}
+				defer func() { l.adj = origAdj }()
+
+				res, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
+					step("INSERT INTO seqs (k) VALUES ('u1'), ('u2'), ('i1'), ('i2') ON CONFLICT (k) DO UPDATE SET seq = CASE WHEN seqs.k = 'u1' THEN 3 ELSE excluded.seq + 1 END RETURNING k, seq"),
+				}, nil, nil)
+				if err != nil {
+					t.Fatalf("%s 4-row excluded auto replay: %v", tc.name, err)
+				}
+				for call := range tc.bumpCalls {
+					if !fired[call] {
+						t.Fatalf("%s: expected hook at call %d to fire", tc.name, call)
+					}
+				}
+				u1Seq := res[0].Rows[0][1].AsInt64()
+				u2Seq := res[0].Rows[1][1].AsInt64()
+				i1Seq := res[0].Rows[2][1].AsInt64()
+				i2Seq := res[0].Rows[3][1].AsInt64()
+				if u1Seq >= u2Seq || u2Seq >= i1Seq || i1Seq >= i2Seq {
+					t.Fatalf("%s monotonicity broken: u1=%d u2=%d i1=%d i2=%d (want u1 < u2 < i1 < i2)", tc.name, u1Seq, u2Seq, i1Seq, i2Seq)
+				}
+			})
+		}
+	})
+
+	t.Run("failed replay never poisons live counter", func(t *testing.T) {
+		t.Run("later tainted slot floor skipped on early mismatch", func(t *testing.T) {
+			l := newEnv(t, true).start(t, &fixedClock{t0})
+			batch(t, l, step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, v INT64, PRIMARY KEY (k), CONSTRAINT v_ok CHECK (v >= 0))"))
+			batch(t, l, step("INSERT INTO seqs (k, seq, v) VALUES ('u1', 1, 1), ('u2', 2, 1)"))
+
+			origAdj := l.adj
+			bumped := false
+			l.adj = &hookTakeAdjudicator{
+				Adjudicator: origAdj,
+				hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, _ uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
+					if call == 2 && !bumped {
+						bumped = true
+						for range 5 {
+							if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+								t.Errorf("concurrent TakeNumber: %v", err)
+							}
+						}
+					}
+				},
+			}
+			defer func() { l.adj = origAdj }()
+
+			// Attempt 0 assigns u1=3 (real), u2 prov=4 (raises stmtFloor to 104, v=1), i1 prov=105.
+			// finalizeTainted mismatches on u2 (gets 9 != 4) and breaks before i1's stale floor 104.
+			// Attempt 1 runs u2 with excluded.seq=9 -> v=-1 -> CHECK_VIOLATION.
+			_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
+				step("INSERT INTO seqs (k, v) VALUES ('u1', 1), ('u2', 1), ('i1', 1) ON CONFLICT (k) DO UPDATE SET seq = CASE WHEN seqs.k = 'u1' THEN 3 ELSE 104 END, v = CASE WHEN seqs.k = 'u2' AND excluded.seq > 4 THEN -1 ELSE 1 END"),
+			}, nil, nil)
+			wantReason(t, "failed replay after mismatch", err, reasons.CheckViolation)
+			if !bumped {
+				t.Fatal("expected concurrent bump hook to fire")
+			}
+			probe := batch(t, l, step("INSERT INTO seqs (k, v) VALUES ('probe', 1) RETURNING seq"))
+			if got := probe[0].Rows[0][0].AsInt64(); got >= 100 {
+				t.Fatalf("live counter poisoned by skipped tainted floor: probe got %d, want < 100", got)
+			}
+		})
+
+		t.Run("invalidated replay slot before CHECK and LINK", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				sql  string
+				want reasons.Error
+			}{
+				{
+					name: "CHECK failure on replayed invalidated slot",
+					sql:  "INSERT INTO seqs (k, pid, v) VALUES ('u1', 1, 1), ('u2', 1, 1), ('i1', 1, 1) ON CONFLICT (k) DO UPDATE SET seq = CASE WHEN seqs.k = 'u1' THEN 3 ELSE excluded.seq + 100 END, v = CASE WHEN seqs.k = 'u2' AND excluded.seq > 4 THEN -1 ELSE 1 END",
+					want: reasons.CheckViolation,
+				},
+				{
+					name: "LINK failure on replayed invalidated slot",
+					sql:  "INSERT INTO seqs (k, pid, v) VALUES ('u1', 1, 1), ('u2', 1, 1), ('i1', 1, 1) ON CONFLICT (k) DO UPDATE SET seq = CASE WHEN seqs.k = 'u1' THEN 3 ELSE excluded.seq + 100 END, pid = CASE WHEN seqs.k = 'u2' AND excluded.seq > 4 THEN 999 ELSE 1 END",
+					want: reasons.ReferenceViolation,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					l := newEnv(t, true).start(t, &fixedClock{t0})
+					batch(t, l,
+						step("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
+						step("CREATE TABLE seqs (k STRING, seq INT64 AUTO_INCREMENT, pid INT64, v INT64, PRIMARY KEY (k), INDEX (pid), CONSTRAINT v_ok CHECK (v >= 0), LINK p (pid) TO parents ENFORCED)"),
+					)
+					batch(t, l,
+						step("INSERT INTO parents (id) VALUES (1)"),
+						step("INSERT INTO seqs (k, seq, pid, v) VALUES ('u1', 1, 1, 1), ('u2', 2, 1, 1)"),
+					)
+					origAdj := l.adj
+					bumped := false
+					l.adj = &hookTakeAdjudicator{
+						Adjudicator: origAdj,
+						hook: func(call int, ctx context.Context, m commitrequest.Mark, limit, _ uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) {
+							if call == 2 && !bumped {
+								bumped = true
+								for range 5 {
+									if _, err := origAdj.TakeNumber(ctx, m, limit, 0, snapshot, read); err != nil {
+										t.Errorf("concurrent TakeNumber: %v", err)
+									}
+								}
+							}
+						},
+					}
+					defer func() { l.adj = origAdj }()
+
+					_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step(tc.sql)}, nil, nil)
+					wantReason(t, tc.name, err, tc.want)
+					if !bumped {
+						t.Fatal("expected concurrent bump hook to fire")
+					}
+					probe := batch(t, l, step("INSERT INTO seqs (k, pid, v) VALUES ('probe', 1, 1) RETURNING seq"))
+					if got := probe[0].Rows[0][0].AsInt64(); got >= 100 {
+						t.Fatalf("live counter poisoned on %s: probe got %d, want < 100", tc.name, got)
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestFastPathUpsertAppliesExplicitRaises(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l, step("CREATE TABLE seqs (k STRING, n INT64 AUTO_INCREMENT, PRIMARY KEY (k))"))
+	res := batch(t, l,
+		step("INSERT INTO seqs (k, n) VALUES ('a', 100) ON CONFLICT (k) DO NOTHING"),
+		step("INSERT INTO seqs (k) VALUES ('b') RETURNING n"),
+		step("INSERT INTO seqs (k, n) VALUES ('a', 1) ON CONFLICT (k) DO UPDATE SET n = 200"),
+		step("INSERT INTO seqs (k) VALUES ('c') RETURNING n"),
+	)
+	wantRows(t, "after fast-path DO NOTHING explicit raise", res[1], [][]types.Value{{i64(101)}})
+	wantRows(t, "after fast-path DO UPDATE explicit raise", res[3], [][]types.Value{{i64(201)}})
 }

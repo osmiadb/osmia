@@ -353,18 +353,7 @@ func (m *unifiedAdjModel) verifyC1() {
 	verifyTreeInvariants(m.t, &a.bitmaps.cuts)
 
 	if len(a.counters.held) > a.counters.max {
-		dirty := 0
-		for _, c := range a.counters.held {
-			if c.high() != c.written {
-				dirty++
-			}
-		}
-		if dirty > a.counters.max {
-			m.t.Fatalf("C-1 violation: dirty counters.held=%d > max=%d (total held=%d)", dirty, a.counters.max, len(a.counters.held))
-		}
-		if dirty == len(a.counters.held) {
-			m.t.Fatalf("C-1 violation: len(counters.held)=%d > max=%d with no evictable clean counter", len(a.counters.held), a.counters.max)
-		}
+		m.t.Fatalf("C-1 violation: len(counters.held)=%d > max=%d", len(a.counters.held), a.counters.max)
 	}
 	if a.counters.deleteBytes < 0 || a.counters.deleteBytes > a.counters.deleteBudget {
 		m.t.Fatalf("C-1 violation: counters.deleteBytes=%d > deleteBudget=%d", a.counters.deleteBytes, a.counters.deleteBudget)

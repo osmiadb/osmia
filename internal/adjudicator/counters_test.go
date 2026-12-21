@@ -1091,3 +1091,25 @@ func TestARaiseHoldsACounterThatTheAdjudicatorLetGoAfterTheFill(t *testing.T) {
 		t.Fatalf("TakeNumber after the raise = %d, %v, want 41", n, err)
 	}
 }
+
+func TestCounterRaisesDoNotGrowHeldCountersPastLimit(t *testing.T) {
+	j := newJournal(0)
+	s := &appliedState{j: j, kv: map[string][]byte{}}
+	const maxHeld = 4
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: maxHeld})
+	for i := range uint64(200) {
+		key := autoIncrementKey(t, i+1)
+		mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
+		ans := commit(t, a, Request{
+			Marks:         []Mark{mark},
+			CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 1000, Floor: i + 1}},
+		})
+		a.Release(ans.Ticket)
+		a.counters.mu.Lock()
+		held := len(a.counters.held)
+		a.counters.mu.Unlock()
+		if held > maxHeld {
+			t.Fatalf("after raise commit %d: len(counters.held) = %d, want <= %d", i+1, held, maxHeld)
+		}
+	}
+}

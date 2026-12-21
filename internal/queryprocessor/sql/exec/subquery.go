@@ -66,6 +66,8 @@ func (sr *subqueryRunner) Run(q bind.SubqueryRef, row []types.Value, env *bind.E
 // at the first run of the subquery, and each later run resets it: the run
 // with its account, the Env of the run, and the frame of the row for which
 // it runs.
+//
+//exhaustruct:enforce
 type subRun struct {
 	run     run
 	queries *queryRunner

@@ -81,8 +81,7 @@ func shardLocal(n plan.Node) bool {
 func onShard(v ShardView, lead Leader, excludingFenced bool, env *bind.Env) (*run, *bind.Env) {
 	acct := v.Account.Statement()
 	sr := newIsolatedRun(ReadOnly(v.Txn), acct, lead, nil, nil, newTableCache(v.Txn.Tenant()), excludingFenced)
-	queries := &queryRunner{subqueryRunner: sr.sub, pathFollower: sr.paths, semiPlanner: sr.semis}
-	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: queries}
+	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr.queryRunner()}
 }
 
 // plain reports whether x reads the row alone: it runs no subquery, follows no

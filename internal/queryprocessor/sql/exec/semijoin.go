@@ -160,7 +160,7 @@ func (sp *semiPlanner) ProbeSemi(s bind.SemiJoinRef, key, row []types.Value, env
 
 // semiDriver is the access.SemiJoinDriver of the semi-join s of a scan,
 // whose evalLeaf lowers the leaf that narrows the rows of the scan by the keys
-// of its inner rows, or hasLeaf is false when the scan does not narrow by
+// of its inner rows, or evalLeaf is nil when the scan does not narrow by
 // them. env is the Env of the level of the scan. pulled is the leaf of
 // Pullback, which the scan holds in its scope once, whichever count or read of
 // the scan asks for it.
@@ -171,7 +171,6 @@ type semiDriver struct {
 	s        bind.SemiJoinRef
 	env      *bind.Env
 	evalLeaf func() (access.BitmapPredicate, error)
-	hasLeaf  bool
 	pulled   access.BitmapPredicate
 }
 
@@ -195,7 +194,7 @@ func (d *semiDriver) Pullback() (access.BitmapPredicate, error) {
 	if _, err := d.s.In.Values(d.env); err != nil {
 		return nil, err
 	}
-	if !d.hasLeaf || d.pulled != nil {
+	if d.evalLeaf == nil || d.pulled != nil {
 		return d.pulled, nil
 	}
 	leaf, err := d.evalLeaf()
@@ -245,7 +244,7 @@ func (sp *semiPlanner) choose(pending []bind.SemiJoinRef, env *bind.Env, count s
 		if err != nil {
 			return err
 		}
-		driver := &semiDriver{semis: sp, s: sj, env: env, evalLeaf: nil, hasLeaf: false, pulled: nil}
+		driver := &semiDriver{semis: sp, s: sj, env: env, evalLeaf: nil, pulled: nil}
 		if _, _, err := access.ChooseSemiJoin(driver, n, known); err != nil {
 			return err
 		}

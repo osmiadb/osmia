@@ -7,12 +7,18 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // A statement keeps what a subquery builds for it: the first call of Keep
@@ -198,5 +204,208 @@ func TestARunOfASubqueryInsideARunOfItselfIsARunOfItsOwn(t *testing.T) {
 	})
 	if err != nil || !slices.Equal(got, []string{"1", "3"}) || !slices.Equal(node.inside, []string{"1", "3"}) {
 		t.Errorf("the sorts = %v with the rows %q and %q inside, want 1 and 3 in each", err, got, node.inside)
+	}
+}
+
+type callbackNode struct {
+	fn func(r *run, env *bind.Env) error
+}
+
+func (*callbackNode) Inputs() []plan.Node { return nil }
+func (*callbackNode) Width() int          { return 1 }
+
+func init() {
+	testNodeRunners = append(testNodeRunners, func(r *run, node plan.Node, env *bind.Env, _ []types.Value, _ emit) (bool, error) {
+		n, ok := node.(*callbackNode)
+		if !ok {
+			return false, nil
+		}
+		return true, n.fn(r, env)
+	})
+}
+
+type fenceRecordTxn struct {
+	*pageTestTxn
+	fenceLookups  int
+	fenceRecorded int
+}
+
+func (f *fenceRecordTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	if k, ok := keys.KindOf(lower); ok && k == keys.TenantFence {
+		f.fenceLookups++
+	}
+	return f.pageTestTxn.LookupRange(lower, upper, fn)
+}
+
+func (f *fenceRecordTxn) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error {
+	if k, ok := keys.KindOf(lower); ok && k == keys.TenantFence {
+		f.fenceRecorded++
+	}
+	return f.pageTestTxn.RecordReadRange(src, lower, upper)
+}
+
+// Statement-lived caches populated from inside a child subquery (lazy
+// semi-join memos and followed LINK path rows) remain charged to the root
+// statement account after subRun.exit releases the child scope, and are
+// released cleanly when forgotten or when the root account is released.
+func TestSubqueryCachesChargeRootAccount(t *testing.T) {
+	t.Run("semi-join memo", func(t *testing.T) {
+		id := bind.SemiJoinID(42)
+		node := &callbackNode{fn: func(_ *run, env *bind.Env) error {
+			mode, err := env.Queries.SemiMode(id, env)
+			if err != nil {
+				return err
+			}
+			if mode != bind.SemiLazy {
+				return fmt.Errorf("got semi mode %v, want SemiLazy", mode)
+			}
+			return nil
+		}}
+		txAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+		r := newIsolatedRun(nil, txAcct.Statement(), nil, []plan.Node{node}, nil, newTableCache(tenant.Key{}), false)
+		r.semis.owned = map[bind.SemiJoinID]bool{id: true}
+		if err := r.sub.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, func([]types.Value, int) (bool, error) { return true, nil }); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.sub.runs[0].run.acct.Memory(); got != 0 {
+			t.Errorf("child scope still holds %d bytes after exit, want 0", got)
+		}
+		if got := r.acct.ActiveScopes(); got != 0 {
+			t.Errorf("active scopes after subquery exit = %d, want 0", got)
+		}
+		memoBytes := r.acct.Memory()
+		if memoBytes <= 0 {
+			t.Fatalf("root account holds %d bytes after subquery created semi-join memo, want > 0", memoBytes)
+		}
+		if mode, err := r.semis.SemiMode(id, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}); err != nil || mode != bind.SemiLazy || r.acct.Memory() != memoBytes {
+			t.Errorf("repeated SemiMode = (%v, %v) holding %d bytes, want (SemiLazy, nil) holding %d", mode, err, r.acct.Memory(), memoBytes)
+		}
+		if next := txAcct.Statement(); next.Memory() != 0 {
+			t.Errorf("next statement account holds %d bytes, want 0", next.Memory())
+		}
+	})
+
+	t.Run("link path cache", func(t *testing.T) {
+		tbl, tx := memTable(t, nil, [][]types.Value{{types.Int64Value(1)}})
+		p := &bind.Path{
+			Index:      0,
+			Name:       "t.target",
+			Target:     bind.Table{Def: tbl, Name: "public.t"},
+			Key:        catalog.PKKey(),
+			AllColumns: true,
+		}
+		node := &callbackNode{fn: func(_ *run, env *bind.Env) error {
+			row, found, err := env.Queries.Follow(p.Ref(), []types.Value{types.Int64Value(1)}, "")
+			if err != nil {
+				return err
+			}
+			if !found || len(row) != 1 || row[0].AsInt64() != 1 {
+				return fmt.Errorf("Follow = (%v, %v), want ([1], true)", row, found)
+			}
+			return nil
+		}}
+		txAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+		r := newIsolatedRun(Transactional(tx), txAcct.Statement(), nil, []plan.Node{node}, []*bind.Path{p}, newTableCache(tenant.Key{}), false)
+		runSub := func() {
+			t.Helper()
+			if err := r.sub.Run(bind.SubqueryRef{Index: 0}, nil, &bind.Env{Work: r.acct, Queries: testQueriesOf(r)}, func([]types.Value, int) (bool, error) { return true, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.sub.runs[0].run.acct.Memory(); got != 0 {
+				t.Errorf("child scope still holds %d bytes after exit, want 0", got)
+			}
+		}
+		runSub()
+		if got := r.acct.Memory(); got <= 0 {
+			t.Fatalf("root account holds %d bytes after subquery followed path, want > 0", got)
+		}
+		if got := r.acct.ActiveScopes(); got != 1 {
+			t.Errorf("active scopes while path row cached = %d, want 1", got)
+		}
+		r.paths.forget()
+		if got := r.acct.Memory(); got != 0 {
+			t.Errorf("root account holds %d bytes after paths.forget, want 0", got)
+		}
+		if got := r.acct.ActiveScopes(); got != 0 {
+			t.Errorf("active scopes after paths.forget = %d, want 0", got)
+		}
+		runSub()
+		if got := r.acct.Memory(); got <= 0 {
+			t.Fatalf("root account holds %d bytes after second subquery follow, want > 0", got)
+		}
+		if next := txAcct.Statement(); next.Memory() != 0 {
+			t.Errorf("next statement account holds %d bytes, want 0", next.Memory())
+		}
+	})
+}
+
+// An unrecorded semi-join pull runs with its own isolated fenceState backed by
+// tx.unrecorded(), so reading fenced-tenant metadata inside pull neither
+// records on the main transaction nor populates r.fences.sets or charges
+// r.acct; the main statement subsequently performs and caches its own fence
+// read on r.fences.
+func TestPullFenceIsolationKeepsMainFenceState(t *testing.T) {
+	_, base := memTable(t, nil, nil)
+	tx := &fenceRecordTxn{pageTestTxn: base}
+	key, err := keyspace.TenantFenceKey(keyspace.ForTenant(typestest.TenantTypeID, "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Put(key, keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{15: 1}})); err != nil {
+		t.Fatal(err)
+	}
+	span, err := keyspace.TenantFenceTypeSpan(typestest.TenantTypeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pullNode := &callbackNode{fn: func(pr *run, _ *bind.Env) error {
+		if _, err := pr.fences.fencedSet(ids.TenantTypeID(typestest.TenantTypeID), tenantSet{}, nil); err != nil {
+			return err
+		}
+		return pr.fences.tx.scanSource().RecordReadRange(nil, span.Start, span.End)
+	}}
+	txAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
+	acct := txAcct.Statement()
+	r := newIsolatedRun(Transactional(tx), acct, nil, []plan.Node{pullNode}, nil, newTableCache(tenant.Key{}), false)
+	scope := acct.Scope()
+	if err := r.semis.pull(0, &bind.Env{Work: scope, Queries: testQueriesOf(r)}, scope, func([]types.Value, int) (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	scope.Release()
+	if tx.fenceRecorded != 0 {
+		t.Errorf("unrecorded pull recorded %d fence range reads, want 0", tx.fenceRecorded)
+	}
+	if tx.fenceLookups != 1 {
+		t.Errorf("unrecorded pull ran %d fence lookups, want 1", tx.fenceLookups)
+	}
+	if len(r.fences.sets) != 0 {
+		t.Errorf("main fenceState cached %d entries after pull, want 0", len(r.fences.sets))
+	}
+	if got := r.acct.Memory(); got != 0 {
+		t.Errorf("root account holds %d bytes after pull scope release, want 0", got)
+	}
+	if got := r.acct.ActiveScopes(); got != 0 {
+		t.Errorf("active scopes after pull scope release = %d, want 0", got)
+	}
+	if _, err := r.fences.fencedSet(ids.TenantTypeID(typestest.TenantTypeID), tenantSet{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if tx.fenceLookups != 2 {
+		t.Errorf("main fencedSet after pull ran total %d fence lookups, want 2", tx.fenceLookups)
+	}
+	if len(r.fences.sets) != 1 {
+		t.Errorf("main fenceState holds %d entries after main fencedSet, want 1", len(r.fences.sets))
+	}
+	if got := r.acct.Memory(); got <= 0 {
+		t.Errorf("root account holds %d bytes after main fencedSet, want > 0", got)
+	}
+	if _, err := r.fences.fencedSet(ids.TenantTypeID(typestest.TenantTypeID), tenantSet{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if tx.fenceLookups != 2 {
+		t.Errorf("repeated main fencedSet ran total %d fence lookups, want 2 (cached)", tx.fenceLookups)
+	}
+	if next := txAcct.Statement(); next.Memory() != 0 {
+		t.Errorf("next statement account holds %d bytes, want 0", next.Memory())
 	}
 }

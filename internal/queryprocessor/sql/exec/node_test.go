@@ -97,7 +97,7 @@ func init() {
 func slot(k int) bind.EvalExpr { return new(bind.Expr).Stored(k).AsEval() }
 
 func testQueriesOf(r *run) bind.QueryRunner {
-	return &queryRunner{subqueryRunner: r.sub, pathFollower: r.paths, semiPlanner: r.semis}
+	return r.queryRunner()
 }
 
 // newRunOf returns a statement with the nodes subqueries of its subqueries.

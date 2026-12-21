@@ -543,6 +543,118 @@ func (r *run) rowRunner() rowRunner {
 	return rowRunner{acct: r.acct, runNode: r.rows}
 }
 
+// queryRunner builds the bind.QueryRunner backed by r's sub-executors.
+func (r *run) queryRunner() *queryRunner {
+	return &queryRunner{subqueryRunner: r.sub, pathFollower: r.paths, semiPlanner: r.semis}
+}
+
+// runShared holds the statement-wide state shared across a run and its child
+// subquery runs.
+//
+//exhaustruct:enforce
+type runShared struct {
+	tx              ReadContext
+	lead            Leader
+	tables          *tableCache
+	cursors         *cursorPool
+	fences          *fenceState
+	paths           *pathFollower
+	semis           *semiPlanner
+	wants           map[*plan.Scan]scanWant
+	lacksLate       map[*plan.Scan]bool
+	hasSubqueries   bool
+	excludingFenced bool
+	bucketsMade     *int
+	sorts           map[*plan.Sort]*sortBuffer
+	subqueries      []plan.Node
+	subs            *bind.SubqueryCache
+	runs            []*subRun
+	newSubRun       func(scope *account.Statement) *subRun
+}
+
+// shared returns the statement-wide state owned by r so child subquery runs
+// always see the current state attached to r rather than a stale copy.
+func (r *run) shared() runShared {
+	return runShared{
+		tx:              r.tx,
+		lead:            r.lead,
+		tables:          r.tables,
+		cursors:         r.cursors,
+		fences:          r.fences,
+		paths:           r.paths,
+		semis:           r.semis,
+		wants:           r.scanner.wants,
+		lacksLate:       r.scanner.lacksLate,
+		hasSubqueries:   r.groups.hasSubqueries,
+		excludingFenced: r.groups.excludingFenced,
+		bucketsMade:     r.groups.bucketsMade,
+		sorts:           r.sorts.sorts,
+		subqueries:      r.sub.subqueries,
+		subs:            r.sub.subs,
+		runs:            r.sub.runs,
+		newSubRun:       r.sub.newSubRun,
+	}
+}
+
+// initRunLevel wires dst's level-scoped sub-executors using shared
+// statement-wide state and working-memory account acct. Callers allocate dst
+// at its final address (for example &sr.run) so method values such as dst.rows
+// bind directly to dst.
+func initRunLevel(dst *run, shared runShared, acct *account.Statement) {
+	dst.tx = shared.tx
+	dst.acct = acct
+	dst.lead = shared.lead
+	dst.tables = shared.tables
+	dst.cursors = shared.cursors
+	dst.fences = shared.fences
+	dst.paths = shared.paths
+	dst.semis = shared.semis
+	dst.scanner = &tableScanner{
+		tx:        shared.tx,
+		acct:      acct,
+		tables:    shared.tables,
+		cursors:   shared.cursors,
+		fences:    shared.fences,
+		semis:     shared.semis,
+		wants:     shared.wants,
+		lacksLate: shared.lacksLate,
+	}
+	dst.pages = &pageExecutor{
+		tx:      shared.tx,
+		acct:    acct,
+		tables:  shared.tables,
+		scanner: dst.scanner,
+		paths:   shared.paths,
+		semis:   shared.semis,
+	}
+	dst.groups = &groupExecutor{
+		tx:              shared.tx,
+		acct:            acct,
+		lead:            shared.lead,
+		scanner:         dst.scanner,
+		hasSubqueries:   shared.hasSubqueries,
+		excludingFenced: shared.excludingFenced,
+		bucketsMade:     shared.bucketsMade,
+		runRows:         dst.rows,
+	}
+	dst.sorts = &sortExecutor{
+		tx:              shared.tx,
+		acct:            acct,
+		lead:            shared.lead,
+		sorts:           shared.sorts,
+		hasSubqueries:   shared.hasSubqueries,
+		excludingFenced: shared.excludingFenced,
+		runRows:         dst.rows,
+	}
+	dst.sub = &subqueryRunner{
+		acct:       acct,
+		subqueries: shared.subqueries,
+		subs:       shared.subs,
+		runs:       shared.runs,
+		newSubRun:  shared.newSubRun,
+	}
+}
+
 // newRun returns the run of the plan p of a statement in tx, with the
 // account acct of the statement, and the Env of its evaluations, with the
 // values params of its parameters and the OPTIONAL items that they omit,
@@ -559,8 +671,7 @@ func newRun(tx ReadContext, uses SchemaUseRecorder, acct *account.Statement, p p
 	}
 	r := newIsolatedRun(tx, acct, lead, plan.Subqueries(p), plan.Paths(p), newTableCache(tx.Tenant()), excluding)
 	r.semis.own(p)
-	queries := &queryRunner{subqueryRunner: r.sub, pathFollower: r.paths, semiPlanner: r.semis}
-	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: queries}
+	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r.queryRunner()}
 	if params != nil {
 		env.Params, env.Omitted = params.Values, params.Omitted
 	}
@@ -582,153 +693,48 @@ func newIsolatedRun(tx ReadContext, acct *account.Statement, lead Leader, subque
 		followed:  map[int]*followed{},
 		pathBatch: nil,
 	}
-	r := &run{
-		tx:      tx,
-		acct:    acct,
-		lead:    lead,
-		tables:  tables,
-		cursors: cursors,
-		fences:  fences,
-		paths:   pathFollow,
-		semis:   nil,
-		sub:     nil,
-		scanner: nil,
-		pages:   nil,
-		groups:  nil,
-		sorts:   nil,
-	}
 	pull := func(subIdx int, env *bind.Env, scope *account.Statement, fn func(row []types.Value, size int) (bool, error)) (err error) {
 		pr := newIsolatedRun(tx.unrecorded(), scope, lead, subqueries, paths, tables, excludingFenced)
 		defer func() {
 			err = errors.Join(err, pr.cursors.close())
 		}()
 		penv := *env
-		penv.Outer, penv.Queries, penv.Work = nil, &queryRunner{subqueryRunner: pr.sub, pathFollower: pr.paths, semiPlanner: pr.semis}, scope
+		penv.Outer, penv.Queries, penv.Work = nil, pr.queryRunner(), scope
 		return pr.rows(subqueries[subIdx], &penv, nil, fn)
 	}
-	r.semis = &semiPlanner{tx: tx, acct: acct, tables: tables, semis: nil, owned: nil, pull: pull}
-	r.scanner = &tableScanner{
-		tx:        tx,
-		acct:      acct,
-		tables:    tables,
-		cursors:   cursors,
-		fences:    fences,
-		semis:     r.semis,
-		wants:     map[*plan.Scan]scanWant{},
-		lacksLate: map[*plan.Scan]bool{},
-	}
-	r.pages = &pageExecutor{
-		tx:      tx,
-		acct:    acct,
-		tables:  tables,
-		scanner: r.scanner,
-		paths:   pathFollow,
-		semis:   r.semis,
-	}
-	bucketsMade := 0
-	hasSubqueries := len(subqueries) > 0
-	r.groups = &groupExecutor{
+	semis := &semiPlanner{tx: tx, acct: acct, tables: tables, semis: nil, owned: nil, pull: pull}
+	r := new(run)
+	shared := runShared{
 		tx:              tx,
-		acct:            acct,
 		lead:            lead,
-		scanner:         r.scanner,
-		hasSubqueries:   hasSubqueries,
+		tables:          tables,
+		cursors:         cursors,
+		fences:          fences,
+		paths:           pathFollow,
+		semis:           semis,
+		wants:           map[*plan.Scan]scanWant{},
+		lacksLate:       map[*plan.Scan]bool{},
+		hasSubqueries:   len(subqueries) > 0,
 		excludingFenced: excludingFenced,
-		bucketsMade:     &bucketsMade,
-		runRows:         r.rows,
+		bucketsMade:     new(int),
+		sorts:           map[*plan.Sort]*sortBuffer{},
+		subqueries:      subqueries,
+		subs:            bind.NewSubqueryCache(acct),
+		runs:            make([]*subRun, len(subqueries)),
+		newSubRun:       func(scope *account.Statement) *subRun { return r.newChildSubRun(scope) },
 	}
-	sortBuffers := map[*plan.Sort]*sortBuffer{}
-	r.sorts = &sortExecutor{
-		tx:              tx,
-		acct:            acct,
-		lead:            lead,
-		sorts:           sortBuffers,
-		hasSubqueries:   hasSubqueries,
-		excludingFenced: excludingFenced,
-		runRows:         r.rows,
-	}
-	r.sub = &subqueryRunner{
-		acct:       acct,
-		subqueries: subqueries,
-		subs:       bind.NewSubqueryCache(acct),
-		runs:       make([]*subRun, len(subqueries)),
-		newSubRun:  func(scope *account.Statement) *subRun { return r.newChildSubRun(scope) },
-	}
+	initRunLevel(r, shared, acct)
 	return r
 }
 
-// newChildSubRun creates a child run sharing r's statement-scoped caches and
-// planners while binding working-memory accounting to scope.
+// newChildSubRun creates a child subRun sharing r's statement-scoped caches and
+// planners while binding working-memory accounting to scope. It allocates sr
+// before wiring sr.run so method values bound inside initRunLevel capture
+// &sr.run directly rather than a copied temporary.
 func (r *run) newChildSubRun(scope *account.Statement) *subRun {
-	child := &run{
-		tx:      r.tx,
-		acct:    scope,
-		lead:    r.lead,
-		tables:  r.tables,
-		cursors: r.cursors,
-		fences:  r.fences,
-		paths:   r.paths,
-		semis:   r.semis,
-		sub:     nil,
-		scanner: nil,
-		pages:   nil,
-		groups:  nil,
-		sorts:   nil,
-	}
-	child.scanner = &tableScanner{
-		tx:        r.tx,
-		acct:      scope,
-		tables:    r.tables,
-		cursors:   r.cursors,
-		fences:    r.fences,
-		semis:     r.semis,
-		wants:     r.scanner.wants,
-		lacksLate: r.scanner.lacksLate,
-	}
-	child.pages = &pageExecutor{
-		tx:      r.tx,
-		acct:    scope,
-		tables:  r.tables,
-		scanner: child.scanner,
-		paths:   r.paths,
-		semis:   r.semis,
-	}
-	child.groups = &groupExecutor{
-		tx:              r.tx,
-		acct:            scope,
-		lead:            r.lead,
-		scanner:         child.scanner,
-		hasSubqueries:   r.groups.hasSubqueries,
-		excludingFenced: r.groups.excludingFenced,
-		bucketsMade:     r.groups.bucketsMade,
-		runRows:         child.rows,
-	}
-	child.sorts = &sortExecutor{
-		tx:              r.tx,
-		acct:            scope,
-		lead:            r.lead,
-		sorts:           r.sorts.sorts,
-		hasSubqueries:   r.sorts.hasSubqueries,
-		excludingFenced: r.sorts.excludingFenced,
-		runRows:         child.rows,
-	}
-	child.sub = &subqueryRunner{
-		acct:       scope,
-		subqueries: r.sub.subqueries,
-		subs:       r.sub.subs,
-		runs:       r.sub.runs,
-		newSubRun:  r.sub.newSubRun,
-	}
-	queries := &queryRunner{subqueryRunner: child.sub, pathFollower: r.paths, semiPlanner: r.semis}
-	sr := &subRun{
-		run:     *child,
-		queries: queries,
-		env:     bind.Env{},
-		frame:   bind.Frame{},
-		fn:      nil,
-		hold:    nil,
-		busy:    false,
-	}
+	sr := new(subRun)
+	initRunLevel(&sr.run, r.shared(), scope)
+	sr.queries = sr.run.queryRunner()
 	sr.hold = sr.holdRow
 	return sr
 }

@@ -135,11 +135,7 @@ func (r *run) limit(n *plan.Limit, env *bind.Env, left []types.Value, out emit) 
 	if s, ok := n.Input.(*plan.Sort); ok && limit > 0 {
 		return r.sorts.sortTop(s, limit, env, left, out)
 	}
-	if s, residual := orderedScanUnder(n.Input); s != nil && limit > 0 {
-		r.scanner.wants[s] = scanWant{n: uint64(limit), residual: residual}
-		defer delete(r.scanner.wants, s)
-	}
-	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
+	emitRows := func(row []types.Value, size int) (bool, error) {
 		more, err := out(row, size)
 		if err != nil || !more {
 			return false, err
@@ -148,7 +144,13 @@ func (r *run) limit(n *plan.Limit, env *bind.Env, left []types.Value, out emit) 
 			limit--
 		}
 		return limit != 0, nil
-	})
+	}
+	if s, residual := orderedScanUnder(n.Input); s != nil && limit > 0 {
+		return r.scanner.withWant(s, uint64(limit), residual, func() error {
+			return r.rows(n.Input, env, left, emitRows)
+		})
+	}
+	return r.rows(n.Input, env, left, emitRows)
 }
 
 // orderedScanUnder returns the scan in the order of bitmap indexes whose

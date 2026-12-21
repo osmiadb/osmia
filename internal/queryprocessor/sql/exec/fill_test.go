@@ -251,6 +251,42 @@ func TestFillCountsTheBucketsOfTheStatement(t *testing.T) {
 	}
 }
 
+// The limit of the buckets of FILL is shared across separate subqueries in one
+// statement: two NOT EXISTS subqueries whose buckets exceed MaxFillBuckets fail
+// with SIZE_LIMIT_EXCEEDED and the limit fill_buckets.
+func TestFillCountsTheBucketsAcrossSubqueries(t *testing.T) {
+	_, tx := memTable(t, []catalog.Column{{Name: "at", Type: types.Of(types.Timestamp)}}, [][]types.Value{{types.Int64Value(1), types.TimestampValue(ts(t, "2026-01-01T00:00:00Z"))}})
+	sub := func(to string) string {
+		return "NOT EXISTS (SELECT date_trunc('second', at, 'UTC') AS s, count(*) AS c FROM t WHERE FALSE GROUP BY s " +
+			"FILL FROM TIMESTAMP '2026-01-01T00:00:00Z' TO " + to + " STEP '1 second' TIME ZONE 'UTC' HAVING count(*) > 0)"
+	}
+	p := planSQL(t, tx, "SELECT 1 WHERE "+sub("$p1")+" AND "+sub("$p2"), nil, false)
+	start := ts(t, "2026-01-01T00:00:00Z")
+	end := func(seconds int64) types.Value {
+		d, _ := timeval.IntervalFromMicros(seconds * 1_000_000)
+		v, _ := start.Add(d)
+		return types.TimestampValue(v)
+	}
+	for _, tt := range []struct {
+		first, second int64
+		fails         bool
+	}{
+		{MaxFillBuckets / 2, MaxFillBuckets / 2, false},
+		{MaxFillBuckets / 2, MaxFillBuckets/2 + 1, true},
+	} {
+		res, err := Execute(tx, newMemAcct(t, nil), p, bind.Values(end(tt.first), end(tt.second)), &pageTestLeader{})
+		if tt.fails {
+			if reasonOf(err) != reasons.SizeLimitExceeded || dberrtest.Metadata(t, err)["limit"] != "fill_buckets" {
+				t.Errorf("NOT EXISTS FILLs of %d and %d buckets = %v, want SIZE_LIMIT_EXCEEDED with limit fill_buckets", tt.first, tt.second, err)
+			}
+			continue
+		}
+		if err != nil || len(res.Rows) != 1 {
+			t.Errorf("NOT EXISTS FILLs of %d and %d buckets = (%d rows, %v), want (1 row, nil)", tt.first, tt.second, len(res.Rows), err)
+		}
+	}
+}
+
 // A NULL bound, time zone, or origin, a time zone that does not exist, and
 // TO before FROM fail with INVALID_VALUE. A width of time_bucket other than
 // STEP fails with INVALID_REQUEST. Each fails before the Group reads a row.

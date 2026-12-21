@@ -342,7 +342,7 @@ const visibleMaxMicros = 365 * 24 * 60 * 60 * 1_000_000
 
 // emit runs the plan p of an EMIT. It gives the transaction one event for
 // each input row of the statement, in the order of the rows, through
-// EmitEvent: each tuple of VALUES of a statement without FROM, or each row of
+// emitEvent: each tuple of VALUES of a statement without FROM, or each row of
 // the query of a statement with FROM, as writeEvents says. The events show
 // in no read of the transaction: the commit adds them, and gives them their
 // sequence numbers and times. The count is the number of the events that the
@@ -772,7 +772,7 @@ type Visibility struct {
 // eventNameMaxBytes is the longest name of an event.
 const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 
-// EmitEvent gives tx the event e of the Stream or the Queue s, which
+// emitEvent gives tx the event e of the Stream or the Queue s, which
 // becomes visible as v says, and returns what tx did with it: an EMIT gives
 // each event through it. The name of e, when it has one, is 1 to
 // eventNameMaxBytes bytes of UTF-8 with no control character, or the event
@@ -780,10 +780,6 @@ const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 // or after its period, gets a schedule with a random token for its receipt,
 // from lead. The commit fails with VALUE_OUT_OF_RANGE when the commit time
 // plus the period is after the last instant of TIMESTAMP.
-func EmitEvent(tx Txn, lead Leader, s catalog.StreamRef, e logentry.StreamEvent, v Visibility) (txn.Emitted, error) {
-	return emitEvent(tx, lead, s, e, v)
-}
-
 func emitEvent(tx StreamStager, lead Leader, s catalog.StreamRef, e logentry.StreamEvent, v Visibility) (txn.Emitted, error) {
 	sch := commitrequest.Schedule{LatestMicros: timeval.MaxTimestampMicros, IgnoreConflict: v.IgnoreConflict}
 	switch v.Kind {

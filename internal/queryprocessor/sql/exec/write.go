@@ -625,20 +625,22 @@ func (d *tableDML) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w pla
 		}
 		return nil
 	}
+	scanRows := func() error {
+		return d.scanner.scanWhere(s, where, env, func(row codec.Row, size int) (bool, error) {
+			if err := fn(row, size); err != nil {
+				return false, err
+			}
+			if limit > 0 {
+				limit--
+			}
+			return limit != 0, nil
+		})
+	}
 	if limit > 0 && s.Bitmap != nil && (len(s.Bitmap.OrderBy) > 0 || s.Bitmap.CrossLinkOrder != nil) {
 		_, hasWhere := where.Get()
-		d.scanner.wants[s] = scanWant{n: uint64(limit), residual: hasWhere && !s.Bitmap.Exact}
-		defer delete(d.scanner.wants, s)
+		return d.scanner.withWant(s, uint64(limit), hasWhere && !s.Bitmap.Exact, scanRows)
 	}
-	return d.scanner.scanWhere(s, where, env, func(row codec.Row, size int) (bool, error) {
-		if err := fn(row, size); err != nil {
-			return false, err
-		}
-		if limit > 0 {
-			limit--
-		}
-		return limit != 0, nil
-	})
+	return scanRows()
 }
 
 // returnedRows returns base with the rows of RETURNING, ret, evaluated over

@@ -20,8 +20,8 @@ import (
 // # Invariants
 //
 //   - tableScanner holds only ReadContext and never writes.
-//   - wants entries are set only while an enclosing Limit or writtenRows runs
-//     and deleted on return.
+//   - wants entries are managed exclusively through withWant and are restored
+//     or deleted when fn returns.
 //   - lacksLate records every scan that emitted at least one row missing a late
 //     column so Materialize above it knows when to fetch late values from KV.
 //
@@ -37,16 +37,37 @@ type tableScanner struct {
 	lacksLate map[*plan.Scan]bool
 }
 
+// withWant sets the LIMIT row want for s while fn runs, and restores any
+// previous entry or deletes it on return.
+func (sc *tableScanner) withWant(s *plan.Scan, want uint64, residual bool, fn func() error) error {
+	if sc.wants == nil {
+		sc.wants = map[*plan.Scan]scanWant{}
+	}
+	prev, had := sc.wants[s]
+	sc.wants[s] = scanWant{n: want, residual: residual}
+	defer func() {
+		if had {
+			sc.wants[s] = prev
+			return
+		}
+		delete(sc.wants, s)
+	}()
+	return fn()
+}
+
 func (sc *tableScanner) newSemiDriver(s bind.SemiJoinRef, leaf plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, rowSource catalog.ReadSource) *semiDriver {
-	return &semiDriver{
-		semis: sc.semis,
-		s:     s,
-		env:   env,
-		evalLeaf: func() (access.BitmapPredicate, error) {
+	var evalLeaf func() (access.BitmapPredicate, error)
+	if leaf != nil {
+		evalLeaf = func() (access.BitmapPredicate, error) {
 			return sc.evalBitmapExpr(leaf, left, env, acct, rowSource)
-		},
-		hasLeaf: leaf != nil,
-		pulled:  nil,
+		}
+	}
+	return &semiDriver{
+		semis:    sc.semis,
+		s:        s,
+		env:      env,
+		evalLeaf: evalLeaf,
+		pulled:   nil,
 	}
 }
 

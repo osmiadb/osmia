@@ -7,7 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -88,7 +88,7 @@ func TestEmitAsyncAcrossAChangeOfItsTarget(t *testing.T) {
 	}
 	cols := d.(*catalog.Stream).Schema.Columns
 	values := make([]types.Value, len(cols))
-	if err := access.DecodeEventColumnsInto(cols, nil, got[0].Columns, values); err != nil {
+	if err := codec.DecodeEventColumnsInto(cols, nil, got[0].Columns, values); err != nil {
 		t.Fatal(err)
 	}
 	if values[0].AsInt64() != 3 || values[1].AsString() != "c" || values[len(values)-1].AsInt64() != 7 {

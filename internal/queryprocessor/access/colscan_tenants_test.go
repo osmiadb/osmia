@@ -12,6 +12,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -107,7 +110,7 @@ func scanAll(t *testing.T, w *world, tx *txn.Tx, col txn.Columnar) []scanned {
 	t.Helper()
 	rng := access.Range{Key: catalog.PKKey()}
 	var out []scanned
-	fn := func(row access.Row, size int) (bool, error) {
+	fn := func(row codec.Row, size int) (bool, error) {
 		out = append(out, scanned{rowText(row.Values), size})
 		return true, nil
 	}
@@ -116,9 +119,13 @@ func scanAll(t *testing.T, w *world, tx *txn.Tx, col txn.Columnar) []scanned {
 		t.Fatal(err)
 	}
 	if col == nil {
-		err = access.Scan(access.TransactionalScan(tx, tx), stmt, w.tbl, rng, nil, colSource("rows"), fn)
+		err = access.Scan(source.TransactionalScan(tx, tx), stmt, w.tbl, rng, nil, colSource("rows"), fn)
 	} else {
-		err = access.ScanColumnar(access.TransactionalScan(tx, tx), stmt, w.tbl, rng, colSource("rows"), &access.ColumnarScan{Columnar: access.TransactionalColumnar(col)}, fn)
+		var req colscan.SpanRequest
+		req, err = rng.SpanRequest(w.tbl, stmt)
+		if err == nil {
+			err = colscan.ScanColumnar(source.TransactionalScan(tx, tx), stmt, w.tbl, req, colSource("rows"), &colscan.Options{Columnar: source.TransactionalColumnar(col)}, fn)
+		}
 	}
 	if err != nil {
 		t.Fatal(err)

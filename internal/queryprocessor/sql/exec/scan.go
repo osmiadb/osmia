@@ -6,6 +6,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -869,8 +871,8 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 }
 
 // accessLinkHops returns the hops of the scan of each planned hop of hops.
-func (r *run) accessLinkHops(hops []plan.PlannedLinkHop) []scanplan.LinkHop[access.Table, catalog.ReadSource] {
-	out := make([]scanplan.LinkHop[access.Table, catalog.ReadSource], len(hops))
+func (r *run) accessLinkHops(hops []plan.PlannedLinkHop) []scanplan.LinkHop[codec.Table, catalog.ReadSource] {
+	out := make([]scanplan.LinkHop[codec.Table, catalog.ReadSource], len(hops))
 	for i, h := range hops {
 		out[i] = r.accessLinkHop(h)
 	}
@@ -878,8 +880,8 @@ func (r *run) accessLinkHops(hops []plan.PlannedLinkHop) []scanplan.LinkHop[acce
 }
 
 // accessLinkHop returns the hop of the scan of the planned hop h.
-func (r *run) accessLinkHop(h plan.PlannedLinkHop) scanplan.LinkHop[access.Table, catalog.ReadSource] {
-	return scanplan.MapHop(h.LinkHop, func(t bind.Table) access.Table { return r.table(t.TableRef) }, readSource)
+func (r *run) accessLinkHop(h plan.PlannedLinkHop) scanplan.LinkHop[codec.Table, catalog.ReadSource] {
+	return scanplan.MapHop(h.LinkHop, func(t bind.Table) codec.Table { return r.table(t.TableRef) }, readSource)
 }
 
 // readSource returns the source of the planned read s, and nil for a nil s:
@@ -1231,7 +1233,7 @@ func usedWhere(where plan.BitmapPredicate, env *bind.Env) plan.BitmapPredicate {
 // A row holds every column of the table, or, when s.Columns is not nil and
 // the keys of the read hold each of its columns, those columns alone, and its
 // size is then the bytes of those keys.
-func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row access.Row, size int) (bool, error)) error {
+func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row codec.Row, size int) (bool, error)) error {
 	return r.scanCols(s, env, left, nil, fn)
 }
 
@@ -1239,8 +1241,8 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 // the columnar projection of its table, when the transaction has one: for
 // each candidate of a bitmap that it reads without an order, and for each
 // row of a scan of every row of a tenant when the caller does not need the
-// order of the keys, which hook can say (colscan.go).
-func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row access.Row, size int) (bool, error)) error {
+// order of the keys, which hook can say (access/colscan).
+func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
 	c := r.claim(scanCursor{s})
 	defer c.release()
 	var scope *account.Statement
@@ -1296,7 +1298,7 @@ func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *co
 	if s.Reverse {
 		scan = access.ScanReverse
 	}
-	return scan(tx, r.acct, r.table(s.Table.TableRef), rng, s.ColumnsIn(env), s, func(row access.Row, size int) (bool, error) {
+	return scan(tx, r.acct, r.table(s.Table.TableRef), rng, s.ColumnsIn(env), s, func(row codec.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err
@@ -1305,7 +1307,7 @@ func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *co
 	})
 }
 
-func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, hook *colHook, fn func(row access.Row, size int) (bool, error)) error {
+func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
 	tx, err := r.reader(c)
 	if err != nil {
 		return err
@@ -1339,9 +1341,8 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		if opts.Where, err = r.chooseBitmapSemis(s, remWhere, semis, env, r.crossLinkPageCount(s, opts)); err != nil {
 			return err
 		}
-		_, err = access.ScanCrossLinkPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
-			more, err := fn(row, size)
-			if err != nil || !more {
+		_, err = access.ScanCrossLinkPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
+			if more, err := fn(row, size); err != nil || !more {
 				return access.PageStop, err
 			}
 			if err := r.acct.Pass(0); err != nil {
@@ -1368,9 +1369,8 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		if w, ok := r.wants[s]; ok {
 			opts.Want, opts.Residual = w.n, w.residual
 		}
-		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (access.PageAction, error) {
-			more, err := fn(row, size)
-			if err != nil || !more {
+		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row codec.Row, size int) (access.PageAction, error) {
+			if more, err := fn(row, size); err != nil || !more {
 				return access.PageStop, err
 			}
 			if err := r.acct.Pass(0); err != nil {
@@ -1432,7 +1432,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	// rows counts the candidates of the scan in the order of its key, or of
 	// the primary key for a scan in another order, up to the cutoff of a
 	// page: the candidates are the same in each order.
-	rows := scanCount(func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
+	rows := scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		rng, src := access.Range{Key: catalog.PKKey()}, rowSource
 		if bp.OrderByKey {
 			rng = keyRange
@@ -1441,12 +1441,12 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			}
 		}
 		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind() == catalog.UniqueKeyKind}
-		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, opts, func(access.Row, int) (access.PageAction, error) {
+		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, opts, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
 	})
-	chosen, err := r.chooseBitmapSemis(s, localWhere, semis, env, func(tx access.ScanSource, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
+	chosen, err := r.chooseBitmapSemis(s, localWhere, semis, env, func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
 		if !baseHasBM || where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
 			return rows(tx, acct, where, limit)
 		}
@@ -1471,9 +1471,8 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		return err
 	}
 	opts.Columnar = colOpts(col, s, nil, env)
-	return access.ScanBitmap(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (bool, error) {
-		more, err := fn(row, size)
-		if err != nil || !more {
+	return access.ScanBitmap(tx, r.acct, r.table(s.Table.TableRef), opts, func(row codec.Row, size int) (bool, error) {
+		if more, err := fn(row, size); err != nil || !more {
 			return false, err
 		}
 		return true, r.acct.Pass(0)
@@ -1483,7 +1482,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 // scanRows runs the Scan n: it passes the rows of its ranges, each with the
 // size of its key and of its value as the table stores them.
 func (r *run) scanRows(n *plan.Scan, env *bind.Env, left []types.Value, out emit) error {
-	return r.scan(n, env, left, func(row access.Row, size int) (bool, error) {
+	return r.scan(n, env, left, func(row codec.Row, size int) (bool, error) {
 		r.markLate(n, row)
 		return out(row.Values, size)
 	})
@@ -1492,8 +1491,8 @@ func (r *run) scanRows(n *plan.Scan, env *bind.Env, left []types.Value, out emit
 // scanWhere reads the rows of the ranges of s, the scan of a statement that
 // reads one table, and calls fn with each row for which where holds, and
 // its size. fn returns false to stop the scan.
-func (r *run) scanWhere(s *plan.Scan, where opt.Val[bind.EvalExpr], env *bind.Env, fn func(row access.Row, size int) (bool, error)) error {
-	return r.scan(s, env, nil, func(row access.Row, size int) (bool, error) {
+func (r *run) scanWhere(s *plan.Scan, where opt.Val[bind.EvalExpr], env *bind.Env, fn func(row codec.Row, size int) (bool, error)) error {
+	return r.scan(s, env, nil, func(row codec.Row, size int) (bool, error) {
 		ok, err := holds(where, row.Values, env)
 		if err != nil || !ok {
 			return err == nil, err

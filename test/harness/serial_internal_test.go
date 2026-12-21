@@ -13,7 +13,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -216,7 +216,7 @@ func TestCheckSerialStateReportsARowThatTheSerialRunDoesNotWrite(t *testing.T) {
 	ops, commits, state := serialScript(t)
 	state.Tables = maps.Clone(state.Tables)
 	t0 := tableOf(t, state, "t0")
-	key, err := access.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
+	key, err := codec.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}

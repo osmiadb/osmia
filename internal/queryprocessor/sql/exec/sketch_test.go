@@ -11,7 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -62,7 +62,7 @@ func sketchTable(t *testing.T, r *rand.Rand, rows [][]types.Value, n int) (*page
 	s, _ := types.NullableOf(types.Of(types.String))
 	x, _ := types.NullableOf(types.Of(types.Float64))
 	tbl, all := memTable(t, []catalog.Column{{Name: "k", Type: types.Of(types.Int64)}, {Name: "s", Type: s}, {Name: "x", Type: x}}, rows)
-	at := access.Table{TableRef: catalog.TableRef{Def: tbl}}
+	at := codec.Table{TableRef: catalog.TableRef{Def: tbl}}
 	parts := make([]*pageTestTxn, n)
 	for i := range parts {
 		parts[i] = newPageTestTxn(oneTable{t: tbl})

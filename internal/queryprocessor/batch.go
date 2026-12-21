@@ -15,7 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -390,9 +390,9 @@ func (l *uncommittedLeader) number(key []byte) (uint64, error) {
 		return 0, err
 	}
 	if kind, ok := keys.KindOf(key); ok && kind == keys.RowIdCounter {
-		return access.DecodeRowIDCounter(value)
+		return codec.DecodeRowIDCounter(value)
 	}
-	return access.DecodeCounter(value)
+	return codec.DecodeCounter(value)
 }
 
 // errDryRunDeferred is the failure of a statement of a dry run whose
@@ -749,7 +749,7 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
 func execute(tx *txn.Tx, plans *planCache, stmtNum, stepIndex int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
-	if tx.Unfenced() {
+	if tx.FenceTransition().HasUnfence() {
 		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
 	acct, err := tx.BeginStatement(stmtNum)

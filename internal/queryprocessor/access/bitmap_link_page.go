@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -20,7 +22,7 @@ import (
 // CrossLinkPageOptions configures ScanCrossLinkPage for 1-hop key-ordered
 // cursor pagination on ORDER BY s.<link>.<col> [ASC | DESC] [NULLS FIRST | NULLS LAST].
 type CrossLinkPageOptions struct {
-	Hop              scanplan.LinkHop[Table, catalog.ReadSource]
+	Hop              scanplan.LinkHop[codec.Table, catalog.ReadSource]
 	OrderIndexID     ids.IndexID
 	Desc             bool
 	NullsFirst       bool
@@ -44,7 +46,7 @@ type CrossLinkPageOptions struct {
 // and rows whose target has <col> IS NULL are merged into a single NULL group,
 // and equal parents and the merged NULL group are tie-broken by S's primary
 // key in the ORDER BY direction.
-func ScanCrossLinkPage(tx ScanSource, acct *account.Statement, t Table, opts CrossLinkPageOptions, fn func(row Row, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
+func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Table, opts CrossLinkPageOptions, fn func(row codec.Row, orderVal types.Value, size int) (PageAction, error)) (BitmapPageResult, error) {
 	if t.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
@@ -52,23 +54,23 @@ func ScanCrossLinkPage(tx ScanSource, acct *account.Statement, t Table, opts Cro
 	if target.EveryTenant() {
 		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on target table %d: tenanted table requires a tenant ID", target.Def.ID)
 	}
-	spec, err := bitmapIndexByID(target.Def, opts.OrderIndexID)
+	spec, err := codec.BitmapIndexByID(target.Def, opts.OrderIndexID)
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
-	if spec.isArray {
-		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on target table %d: index %s is an Array column", target.Def.ID, spec.what)
+	if spec.IsArray() {
+		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on target table %d: index %s is an Array column", target.Def.ID, spec.What)
 	}
-	valKind, ok := keyKinds[spec.colType.ValueType().Kind()]
+	valKind, ok := codec.KeyKindOf(spec.ColType.ValueType().Kind())
 	if !ok {
-		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on target table %d: unsupported column type %s", target.Def.ID, spec.colType)
+		return BitmapPageResult{}, fmt.Errorf("cross-link page scan on target table %d: unsupported column type %s", target.Def.ID, spec.ColType)
 	}
 
-	originKT, err := keyTenant(t.Def, t.Tenant)
+	originKT, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
-	targetKT, err := keyTenant(target.Def, target.Tenant)
+	targetKT, err := codec.KeyTenant(target.Def, target.Tenant)
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
@@ -76,7 +78,7 @@ func ScanCrossLinkPage(tx ScanSource, acct *account.Statement, t Table, opts Cro
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
-	fwdPrefix, err := tablekey.IndexEntryPrefix(target.Def.ID, spec.id, targetKT)
+	fwdPrefix, err := tablekey.IndexEntryPrefix(target.Def.ID, spec.ID, targetKT)
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
@@ -118,7 +120,7 @@ func ScanCrossLinkPage(tx ScanSource, acct *account.Statement, t Table, opts Cro
 	defer adaptScope.Release()
 	var (
 		initialBytes int64
-		whereBM      *bitmap.RoaringBitmap
+		whereBM      *trackedbm.Bitmap
 		lazyProbes   []*lazyLinkProbe
 	)
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
@@ -133,7 +135,7 @@ func ScanCrossLinkPage(tx ScanSource, acct *account.Statement, t Table, opts Cro
 				return BitmapPageResult{ScannedBytes: initialBytes}, nil
 			}
 			if st.localBM != nil {
-				whereBM = st.localBM.bm
+				whereBM = st.localBM
 			}
 			lazyProbes = st.probes
 		} else if len(opts.LazyLinks) > 0 {
@@ -230,15 +232,15 @@ type crossLinkGroup struct {
 
 type crossLinkTieResolver struct {
 	w                *GroupOrderWalker
-	origin           Table
+	origin           codec.Table
 	originKT         keyspace.Tenant
 	originRowPrefix  []byte
 	originHasBitmaps bool
-	target           Table
+	target           codec.Table
 	opts             CrossLinkPageOptions
-	whereBM          *bitmap.RoaringBitmap
+	whereBM          *trackedbm.Bitmap
 	lazyProbes       []*lazyLinkProbe
-	fn               func(row Row, orderVal types.Value, size int) (PageAction, error)
+	fn               func(row codec.Row, orderVal types.Value, size int) (PageAction, error)
 }
 
 func (r *crossLinkTieResolver) beginGroup(_ *groupHeader) *crossLinkGroup {
@@ -337,7 +339,7 @@ func (r *crossLinkTieResolver) recordTieLookaheadRead(h *groupHeader, tie origin
 		return err
 	}
 	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
-		return r.w.tx.recordReadKey(r.opts.RowSource, mapKey)
+		return r.w.tx.RecordReadKey(r.opts.RowSource, mapKey)
 	}
 	return nil
 }
@@ -379,7 +381,7 @@ func (r *crossLinkTieResolver) lookupOriginRow(rowID ids.RowID, pkBytes []byte) 
 	rowKey = make([]byte, len(r.originRowPrefix)+len(pkBytes))
 	copy(rowKey, r.originRowPrefix)
 	copy(rowKey[len(r.originRowPrefix):], pkBytes)
-	rowVal, found, err := r.w.tx.lookup(rowKey)
+	rowVal, found, err := r.w.tx.Lookup(rowKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -440,12 +442,12 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 		return err
 	}
 	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
-		if err := r.w.tx.recordReadKey(r.opts.RowSource, mapKey); err != nil {
+		if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
 			return err
 		}
 	}
 	if passRow {
-		if err := r.w.tx.recordReadKey(r.opts.RowSource, rowKey); err != nil {
+		if err := r.w.tx.RecordReadKey(r.opts.RowSource, rowKey); err != nil {
 			return err
 		}
 	}
@@ -458,7 +460,7 @@ func (r *crossLinkTieResolver) processTie(h *groupHeader, tie originTie) error {
 		}
 	}
 	r.w.setLast(values, h)
-	mode, err := r.fn(Row{Values: values, key: rowKey, rowID: rid}, h.orderVal, rowSize)
+	mode, err := r.fn(codec.NewRow(values, rowKey, rid, false, nil), h.orderVal, rowSize)
 	if err != nil {
 		return err
 	}
@@ -494,7 +496,7 @@ func (r *crossLinkTieResolver) skipUnmatchedTie(h *groupHeader, tie originTie, d
 		return err
 	}
 	if mapKey := tie.mapKeyToRecord(); mapKey != nil {
-		if err := r.w.tx.recordReadKey(r.opts.RowSource, mapKey); err != nil {
+		if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
 			return err
 		}
 	}
@@ -519,22 +521,19 @@ func (r *crossLinkTieResolver) skipUnmatchedTie(h *groupHeader, tie originTie, d
 // bytes to charge to ScannedBytes; extraPass is the subset not yet passed to
 // acct.Pass.
 func (r *crossLinkTieResolver) collectOriginTies(h *groupHeader, chunks []crossLinkChunk, groupScope *account.Statement) (ties []originTie, extraScan, extraPass int64, err error) {
-	targetBM := newTrackedBitmap(groupScope)
-	defer targetBM.release()
+	targetBM := trackedbm.New(groupScope)
+	defer targetBM.Release()
 	for _, gc := range chunks {
-		if err := targetBM.bm.AddChunk(uint64(gc.chunkID), gc.data); err != nil {
+		if err := targetBM.AddChunk(uint64(gc.chunkID), gc.data); err != nil {
 			return nil, 0, 0, err
 		}
 	}
-	if err := targetBM.sync(); err != nil {
-		return nil, 0, 0, err
-	}
 	var pullBytes int64
-	targetPKs, err := extractPKsFromBitmap(r.w.tx, r.w.acct, groupScope, r.target, r.opts.Hop.TargetPKSource, targetBM.bm, &pullBytes)
+	targetPKs, err := extractPKsFromBitmap(r.w.tx, r.w.acct, groupScope, r.target, r.opts.Hop.TargetPKSource, targetBM, &pullBytes)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	targetBM.release()
+	targetBM.Release()
 
 	needPKFilter := r.w.isBoundary(h.encVal)
 	if !r.originHasBitmaps {
@@ -552,7 +551,7 @@ func (r *crossLinkTieResolver) collectOriginTies(h *groupHeader, chunks []crossL
 }
 
 func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, needPKFilter bool, groupScope *account.Statement, pullBytes *int64) ([]originTie, error) {
-	tenantVal, err := r.origin.tenantValue()
+	tenantVal, err := tenantValue(r.origin)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +574,7 @@ func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, ne
 
 	var ties []originTie
 	for _, sp := range spans {
-		err := r.w.tx.scan(r.opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
+		err := r.w.tx.Scan(r.opts.Hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
 			n := len(key) + len(value)
 			if err := r.w.acct.Pass(n); err != nil {
 				return err
@@ -611,19 +610,18 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 	if err != nil {
 		return nil, 0, err
 	}
-	defer originBM.release()
+	defer originBM.Release()
 	if h.isNull && r.opts.Hop.Nullable {
 		if err := unionUnsetLinkRows(r.w.tx, r.w.acct, r.opts.Hop, originBM, pullBytes); err != nil {
 			return nil, 0, err
 		}
 	}
 	if r.whereBM != nil {
-		originBM.bm.And(r.whereBM)
-		if err := originBM.sync(); err != nil {
+		if err := originBM.And(r.whereBM); err != nil {
 			return nil, 0, err
 		}
 	}
-	if originBM.bm.IsEmpty() {
+	if originBM.IsEmpty() {
 		return nil, 0, nil
 	}
 
@@ -632,7 +630,7 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 		skippedMapBytes int64
 		gatherErr       error
 	)
-	originBM.bm.ForEach(func(raw uint64) bool {
+	originBM.ForEach(func(raw uint64) bool {
 		rid := ids.RowID(raw)
 		mapKey, pkBytes, err := r.w.lookupPK(r.origin.Def.ID, r.originKT, rid, "cross-link page scan")
 		if err != nil {
@@ -641,7 +639,7 @@ func (r *crossLinkTieResolver) collectBitmapTies(h *groupHeader, targetPKs [][]t
 		}
 		mb := int64(len(mapKey) + len(pkBytes))
 		if needPKFilter && !r.w.pkPasses(pkBytes) {
-			if err := r.w.tx.recordReadKey(r.opts.RowSource, mapKey); err != nil {
+			if err := r.w.tx.RecordReadKey(r.opts.RowSource, mapKey); err != nil {
 				gatherErr = err
 				return false
 			}

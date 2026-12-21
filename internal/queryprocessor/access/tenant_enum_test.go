@@ -14,6 +14,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -40,7 +43,7 @@ func newTenantEnumTxn() *tenantEnumTxn {
 	}
 }
 
-func (m *tenantEnumTxn) commitRow(t *testing.T, tbl Table, tn string, id int64) {
+func (m *tenantEnumTxn) commitRow(t *testing.T, tbl codec.Table, tn string, id int64) {
 	t.Helper()
 	row := []types.Value{types.StringValue(tn), types.Int64Value(id), types.Null()}
 	key, val, err := tbl.EncodeRow(row)
@@ -48,7 +51,7 @@ func (m *tenantEnumTxn) commitRow(t *testing.T, tbl Table, tn string, id int64) 
 		t.Fatal(err)
 	}
 	m.nextRowID++
-	val = prependRowID(val, ids.RowID(m.nextRowID))
+	val = codec.PrependRowID(val, ids.RowID(m.nextRowID))
 	m.snap[string(key)] = val
 	kt := keyspace.ForTenant(typestest.TenantTypeID, tn)
 	ck, err := tablekey.RowIdCounterKey(tbl.Def.ID, kt)
@@ -62,7 +65,7 @@ func (m *tenantEnumTxn) commitRow(t *testing.T, tbl Table, tn string, id int64) 
 	m.snap[string(ck)] = cv
 }
 
-func (m *tenantEnumTxn) stageRow(t *testing.T, tbl Table, tn string, id int64) {
+func (m *tenantEnumTxn) stageRow(t *testing.T, tbl codec.Table, tn string, id int64) {
 	t.Helper()
 	row := []types.Value{types.StringValue(tn), types.Int64Value(id), types.Null()}
 	key, val, err := tbl.EncodeRow(row)
@@ -70,7 +73,7 @@ func (m *tenantEnumTxn) stageRow(t *testing.T, tbl Table, tn string, id int64) {
 		t.Fatal(err)
 	}
 	m.nextRowID++
-	val = prependRowID(val, ids.RowID(m.nextRowID))
+	val = codec.PrependRowID(val, ids.RowID(m.nextRowID))
 	m.writes[string(key)] = val
 }
 
@@ -204,7 +207,7 @@ func (m *tenantEnumTxn) Written(lower []byte, upper opt.Val[[]byte], fn func(key
 	return false, nil
 }
 
-func sortedTenantIDs(t *testing.T, tbl Table, names ...string) []string {
+func sortedTenantIDs(t *testing.T, tbl codec.Table, names ...string) []string {
 	t.Helper()
 	type item struct {
 		name   string
@@ -226,14 +229,14 @@ func sortedTenantIDs(t *testing.T, tbl Table, names ...string) []string {
 	return out
 }
 
-func scanKeptNames(t *testing.T, tx *tenantEnumTxn, tbl Table, keep func(tenant.Key) (bool, error), stopAfter int) []string {
+func scanKeptNames(t *testing.T, tx *tenantEnumTxn, tbl codec.Table, keep func(tenant.Key) (bool, error), stopAfter int) []string {
 	t.Helper()
 	var got []string
 	rng := Range{
 		Key:     catalog.PKKey(),
 		Tenants: Tenants{Keep: keep},
 	}
-	err := Scan(TransactionalScan(tx, tx), statementAccount(t), tbl, rng, nil, nil, func(row Row, _ int) (bool, error) {
+	err := Scan(source.TransactionalScan(tx, tx), account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement(), tbl, rng, nil, nil, func(row codec.Row, _ int) (bool, error) {
 		got = append(got, row.Values[0].AsString())
 		if stopAfter > 0 && len(got) == stopAfter {
 			return false, nil
@@ -339,6 +342,8 @@ func TestTenantEnumeratorRecordsTableRowGapOCCSpans(t *testing.T) {
 		t.Errorf("early stop OCC ranges %x leaked past stopped row", m.recordedRanges)
 	}
 }
+
+const tenantBatch = 128
 
 // Regression 3: multi-batch enumeration must clone batch boundary keys before
 // LookupRange returns and reuses/poisons its cursor backing buffer.

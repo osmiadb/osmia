@@ -17,6 +17,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -116,21 +119,21 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 		}
 	}
 	kv := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	row := func(id, d int64) *access.Row {
+	row := func(id, d int64) *codec.Row {
 		p := id%7 + 2
 		if id%20 == 0 && id < int64(n)/2 {
 			p = 1
 		}
-		r, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(p), types.Int64Value(d), types.StringValue("pad"), types.StringValue(fmt.Sprintf("%05d", d) + strings.Repeat("x", int(id*37%61)))})
+		r, err := codec.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(p), types.Int64Value(d), types.StringValue("pad"), types.StringValue(fmt.Sprintf("%05d", d) + strings.Repeat("x", int(id*37%61)))})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return &r
 	}
 	for id := range int64(n) {
-		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: row(id, id)}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: row(id, id)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -148,8 +151,8 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 		t.Fatal(err)
 	}
 	for _, id := range changed {
-		var old access.Row
-		if err := access.Scan(access.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
+		var old codec.Row
+		if err := access.Scan(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r codec.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == id {
 				old = r
 				return false, nil
@@ -158,7 +161,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{Old: &old, New: row(id, int64(n)+id)}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{Old: &old, New: row(id, int64(n)+id)}); err != nil {
 			t.Fatal(err)
 		}
 	}

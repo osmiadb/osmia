@@ -16,7 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -35,7 +35,7 @@ import (
 // sealed_row_id) adds its projected tuple, made from the row, to the sum
 // H_kv_sealed. The projected tuple is the table, the tenant part, the Row
 // ID, the primary key, the size of the row while the table has the columns
-// of its CREATE TABLE (access.SealedSizes), and the values of the columns
+// of its CREATE TABLE (codec.SealedSizes), and the values of the columns
 // of the projection that the file holds for the row. The check also reads
 // each live .cpart file from the disk again, and checks the SHA-256 of its
 // bytes against its name and the checksum of each part of it.
@@ -192,7 +192,7 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 	// state of the table when the seal or the rewrite ran. After a change of
 	// the columns it is not the size that the row has now, and a reader
 	// does not use it, so the tuples leave it out.
-	sizes := access.SealedSizes(def)
+	sizes := codec.SealedSizes(def)
 	typeID := def.TenantTypeID()
 	rowsStart := tablekey.TableRowGroupSpan(id).Start
 	tenants := map[string]*verifyTenant{}

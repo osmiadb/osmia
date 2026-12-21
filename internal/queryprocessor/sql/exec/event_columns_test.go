@@ -105,9 +105,9 @@ type usedEvents struct {
 	defs int
 }
 
-func (u *usedEvents) UseTable(catalog.ObjectID, string, string, dberr.Ident)                {}
-func (u *usedEvents) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
-func (u *usedEvents) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {}
+func (u *usedEvents) UseTable(catalog.ObjectID, string, string, dberr.Ident)    {}
+func (u *usedEvents) UseType(catalog.ObjectID, string, string, dberr.Ident)     {}
+func (u *usedEvents) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
 func (u *usedEvents) UseStream(id catalog.ObjectID, schema, object string, _ dberr.Ident) {
 	u.useDef(id, schema, object)
 }
@@ -128,8 +128,19 @@ func (u *usedEvents) useDef(id catalog.ObjectID, schema, object string) {
 	u.defs++
 }
 
-func (u *usedEvents) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
-	if id != 7 || schema != "public" || object != "ev" || len(events.Columns) != 5 {
+func (u *usedEvents) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {}
+func (u *usedEvents) UseStreamColumns(ref catalog.StreamRef, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
+	u.recordEventColumns(ref.ID, ref.Events, schema, object, use)
+}
+func (u *usedEvents) UseDeadLettersColumns(dl catalog.DeadLetters, schema, object string, _ dberr.Ident, use txn.ColumnUse) {
+	u.recordEventColumns(dl.EventsObjectID, dl.Events, schema, object, use)
+}
+
+func (u *usedEvents) recordEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
+	if id != 7 {
+		return
+	}
+	if schema != "public" || object != "ev" || len(events.Columns) != 5 {
 		panic("the statement used the columns of another object than public.ev")
 	}
 	u.use.Read = append(u.use.Read, use.Read...)

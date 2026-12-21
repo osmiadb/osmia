@@ -9,7 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -214,7 +214,7 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 	var sorted, ids int64
 	span := catalog.RowSpan(tbl.ID)
 	err := tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
-		row, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
+		row, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
 		if err == nil && row[0].AsInt64() <= 25 {
 			joined := append(row, types.Int64Value(1))
 			joinedSize := len(key) + len(value) + account.ValuesMemorySize([]types.Value{types.Int64Value(1)})

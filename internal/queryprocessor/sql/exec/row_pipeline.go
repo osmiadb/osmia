@@ -7,7 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -37,7 +37,7 @@ type rowErrorMode interface {
 	rowErrorMode()
 }
 
-// rowErrorStrict stops at the first error and wraps it in access.RowError.
+// rowErrorStrict stops at the first error and wraps it in rowwrite.RowError.
 type rowErrorStrict struct {
 	// bufferQuery reads a query source to completion into working memory
 	// before applying any row, so the query reads the starting snapshot.
@@ -71,7 +71,7 @@ type rowPipeline struct {
 func noCommit(int, struct{}) error { return nil }
 
 // run evaluates each input row in order and passes it to apply. Errors from a
-// row or its input query are returned as *access.RowError carrying the input
+// row or its input query are returned as *rowwrite.RowError carrying the input
 // row index (except structural plan mismatches, which return directly).
 func (p rowPipeline) run(r *run, env *bind.Env, apply func(index int, values []types.Value) error) ([]dberr.RowError, error) {
 	return p.runCommit(r, env, func(index int, values []types.Value) (opt.Val[struct{}], error) {
@@ -83,7 +83,7 @@ func (p rowPipeline) run(r *run, env *bind.Env, apply func(index int, values []t
 // apply returns a present value and nil error, commit runs outside ON ROW
 // ERROR SKIP so post-apply errors (such as RETURNING evaluation) fail the
 // statement. Errors from a row or its input query are returned as
-// *access.RowError carrying the input row index (except structural plan
+// *rowwrite.RowError carrying the input row index (except structural plan
 // mismatches, which return directly).
 func (p rowPipeline) runCommit[T any](r *run, env *bind.Env, apply func(index int, values []types.Value) (opt.Val[T], error), commit func(index int, val T) error) ([]dberr.RowError, error) {
 	switch m := p.errors.(type) {
@@ -103,15 +103,15 @@ func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, a
 	next := func(values []types.Value) error {
 		out, err := apply(n, values)
 		if err != nil {
-			return &access.RowError{Row: n, Err: err}
+			return &rowwrite.RowError{Row: n, Err: err}
 		}
 		if v, ok := out.Get(); ok {
 			if err := commit(n, v); err != nil {
-				return &access.RowError{Row: n, Err: err}
+				return &rowwrite.RowError{Row: n, Err: err}
 			}
 		}
 		if err := r.acct.Pass(0); err != nil {
-			return &access.RowError{Row: n, Err: err}
+			return &rowwrite.RowError{Row: n, Err: err}
 		}
 		n++
 		return nil
@@ -121,7 +121,7 @@ func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, a
 		for _, exprs := range src.rows {
 			values, err := evalRowValues(exprs, nil, env)
 			if err != nil {
-				return &access.RowError{Row: n, Err: err}
+				return &rowwrite.RowError{Row: n, Err: err}
 			}
 			if err := next(values); err != nil {
 				return err
@@ -136,8 +136,8 @@ func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, a
 				}
 				return true, nil
 			})
-			if _, ok := errors.AsType[*access.RowError](err); err != nil && !ok {
-				return &access.RowError{Row: n, Err: err}
+			if _, ok := errors.AsType[*rowwrite.RowError](err); err != nil && !ok {
+				return &rowwrite.RowError{Row: n, Err: err}
 			}
 			return err
 		}
@@ -152,7 +152,7 @@ func (p rowPipeline) runStrict[T any](r *run, env *bind.Env, bufferQuery bool, a
 			return true, nil
 		})
 		if err != nil {
-			return &access.RowError{Row: len(rows), Err: err}
+			return &rowwrite.RowError{Row: len(rows), Err: err}
 		}
 		for _, values := range rows {
 			if err := next(values); err != nil {
@@ -213,13 +213,13 @@ func (p rowPipeline) runSkipStaged[T any](r *run, env *bind.Env, apply func(int,
 		out, err := apply(c.row, c.values)
 		if err != nil {
 			if err := applied.Add(uint32(c.row), err); err != nil {
-				return nil, &access.RowError{Row: c.row, Err: err}
+				return nil, &rowwrite.RowError{Row: c.row, Err: err}
 			}
 			continue
 		}
 		if v, ok := out.Get(); ok {
 			if err := commit(c.row, v); err != nil {
-				return nil, &access.RowError{Row: c.row, Err: err}
+				return nil, &rowwrite.RowError{Row: c.row, Err: err}
 			}
 		}
 	}
@@ -232,7 +232,7 @@ func (p rowPipeline) eachEvaluated(r *run, env *bind.Env, fn func(int, []types.V
 		for i, exprs := range src.rows {
 			values, err := evalRowValues(exprs, nil, env)
 			if err := fn(i, values, err); err != nil {
-				return &access.RowError{Row: i, Err: err}
+				return &rowwrite.RowError{Row: i, Err: err}
 			}
 		}
 		return nil
@@ -251,7 +251,7 @@ func (p rowPipeline) eachEvaluated(r *run, env *bind.Env, fn func(int, []types.V
 			return true, nil
 		})
 		if err != nil {
-			return &access.RowError{Row: i, Err: err}
+			return &rowwrite.RowError{Row: i, Err: err}
 		}
 		return nil
 	default:

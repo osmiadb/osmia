@@ -1,14 +1,22 @@
 package access
 
 import (
-	"cmp"
+	"context"
+	"errors"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -17,12 +25,11 @@ import (
 const seed = 0x636174616c6f67
 
 var (
-	int64Type    = types.Of(types.Int64)
-	stringType   = types.Of(types.String)
-	boolType     = types.Of(types.Bool)
-	nullString   = typestest.Nullable(types.Of(types.String))
-	nullInt64    = typestest.Nullable(types.Of(types.Int64))
-	nullBoolType = typestest.Nullable(types.Of(types.Bool))
+	int64Type  = types.Of(types.Int64)
+	stringType = types.Of(types.String)
+	boolType   = types.Of(types.Bool)
+	nullString = typestest.Nullable(types.Of(types.String))
+	nullInt64  = typestest.Nullable(types.Of(types.Int64))
 )
 
 // accounts returns a table with the ID id, with a primary key of one INT64
@@ -30,7 +37,7 @@ var (
 //
 //	id INT64 (1), owner STRING (2), balance INT64 (3), active BOOL (4),
 //	note Nullable(STRING) (5), PRIMARY KEY (id)
-func accounts(t testing.TB, id catalog.ObjectID) Table {
+func accounts(t testing.TB, id catalog.ObjectID) codec.Table {
 	t.Helper()
 	tbl := catalog.NewTable(id)
 	for _, c := range []catalog.Column{{Name: "id", Type: int64Type}, {Name: "owner", Type: stringType}, {Name: "balance", Type: int64Type}, {Name: "active", Type: boolType}, {Name: "note", Type: nullString}} {
@@ -41,121 +48,21 @@ func accounts(t testing.TB, id catalog.ObjectID) Table {
 	if err := tbl.SetPrimaryKey("accounts_pk", []catalog.ColumnID{1}); err != nil {
 		t.Fatalf("SetPrimaryKey: %v", err)
 	}
-	return Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.accounts"}}
-}
-
-// composite returns a table with the ID id, with a primary key of three
-// columns of three types:
-//
-//	region STRING (1), flag BOOL (2), n INT64 (3), v Nullable(BOOL) (4),
-//	w Nullable(INT64) (5), PRIMARY KEY (region, flag, n)
-func composite(t testing.TB, id catalog.ObjectID) Table {
-	t.Helper()
-	tbl := catalog.NewTable(id)
-	for _, c := range []catalog.Column{{Name: "region", Type: stringType}, {Name: "flag", Type: boolType}, {Name: "n", Type: int64Type}, {Name: "v", Type: nullBoolType}, {Name: "w", Type: nullInt64}} {
-		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
-			t.Fatalf("AddColumn(%q): %v", c.Name, err)
-		}
-	}
-	if err := tbl.SetPrimaryKey("composite_pk", []catalog.ColumnID{1, 2, 3}); err != nil {
-		t.Fatalf("SetPrimaryKey: %v", err)
-	}
-	return Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.composite"}}
-}
-
-// gaps returns a table whose columns are not in the order of their IDs, and
-// whose highest IDs are above the IDs of its columns and its constraint, as
-// after columns and constraints were dropped. Its primary key is not in the
-// order of the columns either.
-func gaps(id catalog.ObjectID) Table {
-	return Table{TableRef: catalog.TableRef{Name: "public.gaps", Def: &catalog.Table{
-		ID: id,
-		ColumnSchema: catalog.ColumnSchema{
-			Columns: []catalog.Column{
-				{ID: 7, Name: "c7", Type: nullInt64},
-				{ID: 2, Name: "c2", Type: stringType},
-				{ID: 9, Name: "c9", Type: int64Type},
-				{ID: 4, Name: "c4", Type: boolType},
-			},
-			MaxColumnID:     11,
-			MaxConstraintID: 5,
-		},
-		PrimaryKey: catalog.PrimaryKey{ID: 4, Name: "gaps_pk", Columns: []catalog.ColumnID{9, 2}},
-		KeyVersion: catalog.KeyVersion1,
-		MaxIndexID: 3,
-	}}}
+	return codec.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.accounts"}}
 }
 
 // randomValue returns a value of the type typ from r. It returns NULL for
 // one of four values of a type that allows NULL.
 func randomValue(r *rand.Rand, typ types.Type) types.Value { return typestest.Value(r, typ) }
 
-// randomRow returns a row of tbl from r.
-func randomRow(r *rand.Rand, tbl Table) []types.Value {
-	row := make([]types.Value, len(tbl.Def.Columns))
-	for i, c := range tbl.Def.Columns {
-		row[i] = randomValue(r, c.Type)
-	}
-	return row
-}
-
 // primaryKey returns the values of the primary key of tbl in row.
-func primaryKey(tbl Table, row []types.Value) []types.Value {
+func primaryKey(tbl codec.Table, row []types.Value) []types.Value {
 	pk := make([]types.Value, len(tbl.Def.PrimaryKey.Columns))
 	for i, id := range tbl.Def.PrimaryKey.Columns {
 		pos, _ := tbl.Def.ColumnIndex(id)
 		pk[i] = row[pos]
 	}
 	return pk
-}
-
-// decodedKey returns the values of the primary key that the key of a row of
-// tbl holds, in the order of the key, as DecodeRow decodes the key.
-func decodedKey(tbl Table, key []byte) ([]types.Value, error) {
-	row, err := tbl.decodeKey(key)
-	if err != nil {
-		return nil, err
-	}
-	return primaryKey(tbl, row), nil
-}
-
-// sign returns -1, 0, or 1, the sign of n.
-func sign(n int) int { return cmp.Compare(n, 0) }
-
-// encodedDefinition returns the encoded definition of d.
-func encodedDefinition(t *testing.T, d catalog.Descriptor) []byte {
-	t.Helper()
-	v, err := catalog.EncodeDescriptor(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return v
-}
-
-// indexed returns a table with the ID id, an index of the column name, a
-// unique constraint on the column code, and the AUTO_INCREMENT column n:
-//
-//	id INT64 (1), name STRING (2), code STRING (3), n INT64 AUTO_INCREMENT (4),
-//	PRIMARY KEY (id), INDEX (name), UNIQUE (code)
-func indexed(t *testing.T, id catalog.ObjectID) *catalog.Table {
-	t.Helper()
-	tbl := catalog.NewTable(id)
-	for _, c := range []catalog.Column{{Name: "id", Type: int64Type}, {Name: "name", Type: stringType}, {Name: "code", Type: stringType}, {Name: "n", Type: int64Type}} {
-		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
-			t.Fatal(err)
-		}
-	}
-	tbl.Columns[3].AutoIncrement = true
-	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tbl.AddIndex(2); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tbl.AddUnique("code_key", []catalog.ColumnID{3}); err != nil {
-		t.Fatal(err)
-	}
-	return tbl
 }
 
 // orderedScan is a scan of the candidates of Where in the order of the
@@ -168,9 +75,9 @@ type orderedScan struct {
 
 // scanOrdered runs the scan o through ScanBitmapPage with no byte cutoff,
 // and calls fn with each row until it returns false.
-func scanOrdered(tx Reader, acct *account.Statement, t Table, o orderedScan, fn func(row Row, size int) (bool, error)) error {
+func scanOrdered(tx Reader, acct *account.Statement, t codec.Table, o orderedScan, fn func(row codec.Row, size int) (bool, error)) error {
 	oc := o.OrderBy[0]
-	_, err := ScanBitmapPage(TransactionalScan(tx, tx), acct, t, BitmapPageOptions{
+	_, err := ScanBitmapPage(source.TransactionalScan(tx, tx), acct, t, BitmapPageOptions{
 		OrderIndexID: oc.IndexID,
 		Desc:         oc.Desc,
 		NullsFirst:   oc.NullsFirst,
@@ -179,7 +86,7 @@ func scanOrdered(tx Reader, acct *account.Statement, t Table, o orderedScan, fn 
 		OrderSource:  oc.Source,
 		RowSource:    o.RowSource,
 		ScanLimit:    PageScanNoLimit,
-	}, func(row Row, size int) (PageAction, error) {
+	}, func(row codec.Row, size int) (PageAction, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return PageStop, err
@@ -187,4 +94,82 @@ func scanOrdered(tx Reader, acct *account.Statement, t Table, o orderedScan, fn 
 		return PageContinue, nil
 	})
 	return err
+}
+
+func arrayOf(t types.Type) types.Type { return typestest.Must(types.ArrayOf(t)) }
+
+func wantReason(t *testing.T, what string, err error, want reasons.Error) {
+	t.Helper()
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() != want {
+		t.Errorf("%s = %v, want the error %s", what, err, want.Reason())
+	}
+}
+
+func statement(t *testing.T) *account.Statement {
+	return account.NewRequest(context.Background(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+}
+
+func encoded(t *testing.T, tbl codec.Table, values []types.Value) *codec.Row {
+	t.Helper()
+	row, err := codec.Encode(tbl, values)
+	if err != nil {
+		t.Fatalf("Encode(%v): %v", values, err)
+	}
+	return &row
+}
+
+func docs(t testing.TB, id catalog.ObjectID, tenanted bool) codec.Table {
+	t.Helper()
+	tbl := catalog.NewTable(id)
+	cols := []catalog.Column{{Name: "id", Type: int64Type}, {Name: "s", Type: nullString}, {Name: "n", Type: int64Type}, {Name: "tags", Type: arrayOf(stringType)}}
+	if tenanted {
+		cols = append(cols, catalog.Column{Name: "tn", Type: typestest.Tenant(stringType)})
+	}
+	for _, c := range cols {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if tenanted {
+		tbl.TenantColumn, tbl.TenantType = 5, typestest.TenantTypeID
+	}
+	if _, err := tbl.AddUnique("_n_s_key", []catalog.ColumnID{3, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.EncodeDescriptor(tbl); err != nil {
+		t.Fatal(err)
+	}
+	return codec.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.docs"}}
+}
+
+func docRow(r *rand.Rand, tbl codec.Table, id int64) []types.Value {
+	s := types.Null()
+	if k := r.IntN(4); k > 0 {
+		s = types.StringValue([]string{"", "a", "b"}[k-1])
+	}
+	tags := make([]types.Value, r.IntN(4))
+	for i := range tags {
+		tags[i] = types.StringValue([]string{"x", "y", "z"}[r.IntN(3)])
+	}
+	row := []types.Value{types.Int64Value(id), s, types.Int64Value(int64(r.IntN(3) - 1)), types.ArrayValue(tags)}
+	if tbl.Def.HasTenant() {
+		row = append(row, types.StringValue([]string{"t1", "t2"}[r.IntN(2)]))
+	}
+	return row
+}
+
+func docRowAmong(r *rand.Rand, tbl codec.Table, id int64, others map[int64][]types.Value) []types.Value {
+	for {
+		row := docRow(r, tbl, id)
+		if row[1].IsNull() || !slices.ContainsFunc(slices.Collect(maps.Keys(others)), func(k int64) bool {
+			o := others[k]
+			return k != id && !o[1].IsNull() && o[1].AsString() == row[1].AsString() && o[2].AsInt64() == row[2].AsInt64()
+		}) {
+			return row
+		}
+	}
 }

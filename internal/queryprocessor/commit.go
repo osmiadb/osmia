@@ -11,7 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -309,7 +309,7 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		return commitrequest.Request{}, stateStopped()
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
-	b := access.Builder{Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
+	b := rowwrite.Builder{Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
 		return bind.ColumnDefault(def, c, tx.Time(), p.lead)
 	}}
 	req, err = tx.BuildAgain(req, view, v, b)

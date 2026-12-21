@@ -16,7 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -410,7 +410,7 @@ func CheckRowIDs(model checkcore.ModelView, state *RowIDState, f *checkcore.Find
 			f.AddViolation("TX-2", "the committed entry at LSN %d writes malformed row_id_counter key %x for table %d: %v", lsn, ctrKey, id, err)
 			continue
 		}
-		highest, err := access.DecodeRowIDCounter(rawVal)
+		highest, err := codec.DecodeRowIDCounter(rawVal)
 		if err != nil {
 			f.AddViolation("TX-2", "the committed entry at LSN %d writes undecodable row_id_counter %x: %v", lsn, ctrKey, err)
 			continue
@@ -610,7 +610,7 @@ func CheckNumbers(state *NumberState, f *checkcore.Findings, lsn logentry.LSN, n
 	}
 	if state.AutoCounters != nil {
 		for _, ctrKey := range slices.Sorted(maps.Keys(counters)) {
-			highest, err := access.DecodeCounter(counters[ctrKey])
+			highest, err := codec.DecodeCounter(counters[ctrKey])
 			if err != nil {
 				f.AddViolation("TX-2", "the committed entry at LSN %d writes undecodable auto_increment counter %x: %v", lsn, ctrKey, err)
 				continue

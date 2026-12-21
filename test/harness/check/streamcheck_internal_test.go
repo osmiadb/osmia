@@ -22,7 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -117,7 +117,7 @@ func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEve
 // loadEventBytes returns the bytes of the columns of an event of the load
 // of the type typ and the payload payload.
 func loadEventBytes(typ, payload string) []byte {
-	data, err := access.EncodeEventColumns(workload.EventDecodeColumns, []types.Value{types.StringValue(typ), types.BytesValue(payload)})
+	data, err := codec.EncodeEventColumns(workload.EventDecodeColumns, []types.Value{types.StringValue(typ), types.BytesValue(payload)})
 	if err != nil {
 		panic(err)
 	}
@@ -546,7 +546,7 @@ func TestStreamChecksReportAnEventWithOtherValuesOfItsColumns(t *testing.T) {
 	for _, value := range []int64{1, 2} {
 		h := &streamHistory{t: t, tables: map[string]*catalog.Table{"ev_keep": sqlmodel.EventTable(catalog.ObjectID(keepID), catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: cols, MaxColumnID: 4}})}}
 		e := eventOf(tenantA, 1, 1, 0, 10)
-		data, err := access.EncodeEventColumns(cols, []types.Value{types.StringValue("order.created"), types.BytesValue(workload.EventTag(1, 0) + strings.Repeat("x", 10)), types.Int64Value(value)})
+		data, err := codec.EncodeEventColumns(cols, []types.Value{types.StringValue("order.created"), types.BytesValue(workload.EventTag(1, 0) + strings.Repeat("x", 10)), types.Int64Value(value)})
 		if err != nil {
 			t.Fatal(err)
 		}

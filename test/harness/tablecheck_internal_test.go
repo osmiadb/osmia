@@ -18,7 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -258,14 +258,17 @@ func TestCheckTransactionsReportsAGeneratedColumnOfAnotherValue(t *testing.T) {
 			if !ok || !catalog.RowSpan(ap.ID).Contains(p.Key) {
 				continue
 			}
-			row, rowID, err := access.Table{TableRef: catalog.TableRef{Def: ap}}.DecodeRowWithID(p.Key, p.Value)
+			row, rowID, err := codec.Table{TableRef: catalog.TableRef{Def: ap}}.DecodeRowWithID(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
 			row[d] = types.Int64Value(row[d].AsInt64() + 1)
-			_, value, err := access.Table{TableRef: catalog.TableRef{Def: ap}}.EncodeRowWithID(row, rowID)
+			_, value, err := codec.Table{TableRef: catalog.TableRef{Def: ap}}.EncodeRow(row)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if rowID != 0 {
+				value = codec.PrependRowID(value, rowID)
 			}
 			ms[j] = logentry.TablePut{Key: p.Key, Value: value}
 			break

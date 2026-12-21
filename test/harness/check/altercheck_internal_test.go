@@ -23,7 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -355,7 +355,7 @@ func withOrigin(t *testing.T, c catalog.Column, v types.Value) catalog.Column {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := access.OriginDefaultIdent(catalog.KindStream, "public.alt_ev_s", dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), c, v)
+	b, err := codec.OriginDefaultIdent(catalog.KindStream, "public.alt_ev_s", dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), c, v)
 	if err != nil {
 		t.Fatal(err)
 	}

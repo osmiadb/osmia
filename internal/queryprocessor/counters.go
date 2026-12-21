@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 )
 
 // leader is what the leader gives the transactions outside their snapshots:
@@ -71,10 +71,10 @@ func (l leader) read(ctx context.Context, key []byte) commitrequest.ReadCounter 
 			return 0, at, err
 		}
 		if kind, ok := keys.KindOf(key); ok && kind == keys.RowIdCounter {
-			n, err := access.DecodeRowIDCounter(value)
+			n, err := codec.DecodeRowIDCounter(value)
 			return n, at, err
 		}
-		n, err := access.DecodeCounter(value)
+		n, err := codec.DecodeCounter(value)
 		return n, at, err
 	}
 }

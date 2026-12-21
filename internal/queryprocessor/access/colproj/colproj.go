@@ -29,7 +29,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -52,7 +53,7 @@ type Projection struct {
 	cols []colpart.Column
 	// pos is the position in a row of the table of each column of cols.
 	pos []int
-	tbl access.Table
+	tbl codec.Table
 }
 
 // New returns the projection of the table def.
@@ -71,7 +72,7 @@ func New(def *catalog.Table) *Projection {
 		cols = append(cols, col{c: colpart.Column{ID: uint64(c.ID), Kind: k, Scale: uint8(t.Scale())}, pos: pos})
 	}
 	slices.SortFunc(cols, func(a, b col) int { return cmp.Compare(a.c.ID, b.c.ID) })
-	p := &Projection{cols: make([]colpart.Column, len(cols)), pos: make([]int, len(cols)), tbl: access.Prepare(catalog.TableRef{Def: def})}
+	p := &Projection{cols: make([]colpart.Column, len(cols)), pos: make([]int, len(cols)), tbl: codec.Prepare(catalog.TableRef{Def: def})}
 	for i, c := range cols {
 		p.cols[i], p.pos[i] = c.c, c.pos
 	}
@@ -118,7 +119,7 @@ func (p *Projection) Fill(r *colpart.Row, key, value []byte) (bool, error) {
 	if rowID != r.RowID {
 		return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the row ID map names %d", key, rowID, r.RowID)
 	}
-	r.KVBytes = uint32(access.RowMemorySize(len(key)+len(value), row))
+	r.KVBytes = uint32(account.RowMemorySize(len(key)+len(value), row))
 	return true, p.values(r, row)
 }
 
@@ -237,7 +238,7 @@ func Sealable(s State, def *catalog.Table, threshold int64) ([]SealTenant, error
 		if err != nil {
 			return err
 		}
-		highest, err := access.DecodeRowIDCounter(value)
+		highest, err := codec.DecodeRowIDCounter(value)
 		if err != nil {
 			return err
 		}

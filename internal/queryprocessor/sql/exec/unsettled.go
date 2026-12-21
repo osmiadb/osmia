@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -30,7 +31,7 @@ func (r *run) unsettledScan(n *plan.UnsettledScan, env *bind.Env, left []types.V
 	}
 	rng.Fenced = fenced
 	_, err = access.ScanUnsettled(r.tx.eventSource(), r.acct, unsettledOwner(n), every, kt, rng, access.UnsettledPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
-		more, err := out(values, access.ValuesSize(values))
+		more, err := out(values, codec.ValuesSize(values))
 		if err != nil || !more {
 			return access.PageStop, err
 		}
@@ -223,13 +224,13 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageT
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
-		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
+		return r.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
 			_, err := access.ScanUnsettled(r.tx.eventSource(), r.acct, owner, false, kt, rng, access.UnsettledPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return access.PageContinue, err
 				}
-				more, err := fn(access.Row{Values: values}, access.ValuesSize(values))
+				more, err := fn(codec.Row{Values: values}, codec.ValuesSize(values))
 				if err != nil || !more {
 					return access.PageStop, err
 				}
@@ -254,10 +255,10 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageT
 		}
 		opts.Boundary = opt.Some(bnd)
 	}
-	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
 		return access.ScanUnsettled(r.tx.eventSource(), r.acct, owner, false, kt, rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
-			return fn(access.Row{Values: values}, size)
+			return fn(codec.Row{Values: values}, size)
 		})
 	}
 	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)

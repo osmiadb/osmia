@@ -27,7 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -1146,13 +1146,13 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 
 	// Read row_id of row 1 and row 2 from op 1.
 	rowIDOf := func(c history.Commit, pk int64) uint64 {
-		rk, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(pk)})
+		rk, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(pk)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, m := range effectsOf(t, c) {
 			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, rk) {
-				_, rid, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.DecodeRowWithID(p.Key, p.Value)
+				_, rid, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.DecodeRowWithID(p.Key, p.Value)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1173,14 +1173,15 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 				if !ok || !bytes.Equal(p.Key, oldRowKey) {
 					continue
 				}
-				vals, _, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.DecodeRowWithID(p.Key, p.Value)
+				vals, _, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.DecodeRowWithID(p.Key, p.Value)
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, newVal, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.EncodeRowWithID(vals, ids.RowID(newRID))
+				_, newVal, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.EncodeRow(vals)
 				if err != nil {
 					t.Fatal(err)
 				}
+				newVal = codec.PrependRowID(newVal, ids.RowID(newRID))
 				out[i] = logentry.TablePut{Key: p.Key, Value: newVal}
 			}
 			return out
@@ -1305,7 +1306,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("reused row_id after DELETE", func(t *testing.T) {
-		rk3, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(3)})
+		rk3, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(3)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1315,7 +1316,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("reused row_id after TRUNCATE", func(t *testing.T) {
-		rk4, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(4)})
+		rk4, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(4)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1334,7 +1335,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("UPDATE changes row_id", func(t *testing.T) {
-		rk1, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(1)})
+		rk1, err := codec.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(1)})
 		if err != nil {
 			t.Fatal(err)
 		}

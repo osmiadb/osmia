@@ -2,8 +2,9 @@ package access
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 	"strings"
 	"unicode"
@@ -63,14 +64,14 @@ func EventTenant(s catalog.StreamRef) opt.Val[keyspace.Tenant] {
 // gave the transaction an operation on the events of s. A transaction that
 // emitted events to an object, which another transaction dropped after its
 // snapshot, fails with OBJECT_NOT_FOUND.
-func WroteStream(tx TableWriter, s catalog.StreamRef) {
+func WroteStream(tx PreconditionRecorder, s catalog.StreamRef) {
 	tx.Require(txn.ObjectExists(s.ID, s.ID, s.Kind, s.NameIdent))
 }
 
 // WroteQueue adds to the transaction the condition that the Queue id, whose
 // name with its namespace is name, still exists at the commit, as
 // WroteStream does for a Stream.
-func WroteQueue(tx TableWriter, id catalog.ObjectID, name dberr.Ident) {
+func WroteQueue(tx PreconditionRecorder, id catalog.ObjectID, name dberr.Ident) {
 	tx.Require(txn.ObjectExists(id, id, catalog.KindQueue, name))
 }
 
@@ -80,24 +81,12 @@ func WroteQueue(tx TableWriter, id catalog.ObjectID, name dberr.Ident) {
 // for the DLQ of o. The condition is on the events of the Stream or the
 // Queue of o, so it also requires the columns of the events that the
 // transaction wrote by their names.
-func WroteDeadLetters(tx TableWriter, o txn.DeadLetterOwner) {
+func WroteDeadLetters(tx PreconditionRecorder, o txn.DeadLetterOwner) {
 	tx.Require(txn.ObjectExists(o.Stream, o.ID, o.Kind, o.NameIdent))
 }
 
-// The limits of an event.
-const (
-	// eventMaxBytes is the most bytes of the typed columns and of the names
-	// and the values of the headers of one event.
-	eventMaxBytes = 1 << 20
-	// headersMax is the most headers of an event, headerNameMaxBytes the
-	// longest name of a header, and headersMaxBytes the most bytes of the
-	// names and the values of the headers of an event.
-	headersMax         = 64
-	headerNameMaxBytes = 64
-	headersMaxBytes    = 16 << 10
-	// orderingKeyMaxBytes is the longest ordering key.
-	orderingKeyMaxBytes = commitrequest.MaxOrderingKeyBytes
-)
+// orderingKeyMaxBytes is the longest ordering key.
+const orderingKeyMaxBytes = commitrequest.MaxOrderingKeyBytes
 
 // Event is an event as an EMIT gives it, before the checks of its parts:
 // the values of the columns of the EventSchema of its object, in their
@@ -165,7 +154,7 @@ func NewOutboxEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamE
 // object with TENANT KEY that tenantOf gives.
 func newEvent(s catalog.StreamRef, e Event, id [16]byte, tenantOf func(out *logentry.StreamEvent) error) (logentry.StreamEvent, error) {
 	cols := s.Events.Columns
-	if err := checkEventColumns(s, e.Values); err != nil {
+	if err := codec.CheckEventColumns(s, e.Values); err != nil {
 		return logentry.StreamEvent{}, err
 	}
 	out := logentry.StreamEvent{EventID: id}
@@ -182,66 +171,19 @@ func newEvent(s catalog.StreamRef, e Event, id [16]byte, tenantOf func(out *loge
 	}
 	headers := slices.Clone(e.Headers)
 	slices.SortFunc(headers, func(a, b logentry.StreamHeader) int { return strings.Compare(a.Name, b.Name) })
-	headerBytes, err := checkHeaders(headers)
+	headerBytes, err := codec.CheckHeaders(headers)
 	if err != nil {
 		return logentry.StreamEvent{}, err
 	}
-	payload, err := EncodeEventColumns(cols, e.Values)
+	payload, err := codec.EncodeEventColumns(cols, e.Values)
 	if err != nil {
 		return logentry.StreamEvent{}, err
 	}
-	if err := checkEventSize(s, len(payload)+headerBytes); err != nil {
+	if err := codec.CheckEventSize(s, len(payload)+headerBytes); err != nil {
 		return logentry.StreamEvent{}, err
 	}
 	out.Headers, out.Payload = headers, logentry.NewEventBytes(payload)
 	return out, nil
-}
-
-// checkEventColumns checks values, the values of the columns of an event of
-// s in the order of s.Events.Columns, against their columns. It fails with
-// NOT_NULL_VIOLATION when a column that does not allow NULL has NULL, and
-// with INVALID_VALUE or VALUE_OUT_OF_RANGE when a value breaks the rule of
-// its type.
-func checkEventColumns(s catalog.StreamRef, values []types.Value) error {
-	cols := s.Events.Columns
-	if len(values) != len(cols) {
-		return fmt.Errorf("an event of the %s %s has %d values, and its definition has %d columns", strings.ToLower(s.ObjectType()), s.Name, len(values), len(cols))
-	}
-	for j, c := range cols {
-		v := values[j]
-		if v.IsNull() {
-			if !allowsNull(c) {
-				fields := []dberr.FieldValue{
-					dberr.FieldIdent(reasons.MetadataObjectName, s.NameIdent),
-					dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)),
-				}
-				if fv, ok := catalog.ObjectTypeField(s.ObjectType()); ok {
-					fields = append(fields, fv)
-				}
-				return dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the %s %s does not allow NULL", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent), fields...)
-			}
-			continue
-		}
-		if err := c.Type.Check(v); err != nil {
-			var de *dberr.Error
-			if !errors.As(err, &de) {
-				return fmt.Errorf("an event of the %s %d: the column %q: %w", strings.ToLower(s.ObjectType()), s.ID, c.Name, err)
-			}
-			return de.WithinMsg(dberr.Sprintf("the value of the column %s of the %s %s", dberr.IdentOf(c), dberr.IdentOf(s.Kind), s.NameIdent))
-		}
-	}
-	return nil
-}
-
-// checkEventSize fails with SIZE_LIMIT_EXCEEDED when size, the bytes of the
-// typed columns and of the headers of an event of s, is over the limit of
-// an event.
-func checkEventSize(s catalog.StreamRef, size int) error {
-	if size > eventMaxBytes {
-		return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("an event of the %s %s has %d bytes of columns and headers, more than the limit of %d bytes of an event", dberr.IdentOf(s.Kind), s.NameIdent, size, eventMaxBytes),
-			dberr.Field(reasons.MetadataLimit, "event"))
-	}
-	return nil
 }
 
 // checkEventTenant fails with TENANT_MISMATCH when the column of TENANT KEY
@@ -275,30 +217,6 @@ func EventWriteSize(e logentry.StreamEvent) int {
 	return n
 }
 
-// nameChar reports whether r is a character of the name of a header: a
-// lower case letter, a digit, '_', or '-'.
-func nameChar(r rune) bool {
-	return r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-'
-}
-
-// headerName is a validated event header name (1..headerNameMaxBytes bytes of
-// [a-z0-9_-]) that an error message may hold.
-type headerName struct {
-	s string
-}
-
-func (h headerName) IdentName() string { return h.s }
-
-func parseHeaderName(s string) (headerName, bool) {
-	if s == "" || len(s) > headerNameMaxBytes {
-		return headerName{}, false
-	}
-	if strings.IndexFunc(s, func(r rune) bool { return !nameChar(r) }) >= 0 {
-		return headerName{}, false
-	}
-	return headerName{s: s}, true
-}
-
 // checkOrderingKey checks an ordering key: 1 to orderingKeyMaxBytes bytes of
 // UTF-8 with no control character.
 func checkOrderingKey(k string) error {
@@ -313,40 +231,6 @@ func checkOrderingKey(k string) error {
 		return dberr.New(reasons.InvalidValue, "the ORDERING KEY of the event has a control character, which an ordering key does not take")
 	}
 	return nil
-}
-
-// checkHeaders checks the headers of an event, which are in the order of
-// their names, and returns the bytes of their names and values. Two headers
-// of one name fail with INVALID_REQUEST, and the other rules with
-// INVALID_VALUE: at most headersMax headers, each name of 1 to
-// headerNameMaxBytes bytes of the characters of a name, and at most
-// headersMaxBytes bytes in all. The headers belong to the user: the DB
-// keeps no name of a header for itself.
-func checkHeaders(headers []logentry.StreamHeader) (int, error) {
-	if len(headers) > headersMax {
-		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has %d headers, more than the limit of %d headers", len(headers), headersMax))
-	}
-	n := 0
-	for i, h := range headers {
-		hn, valid := parseHeaderName(h.Name)
-		switch {
-		case i > 0 && h.Name == headers[i-1].Name:
-			return 0, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the event has two headers of the name %s; a header has one value", dberr.IdentOf(hn)))
-		case h.Name == "":
-			return 0, dberr.New(reasons.InvalidValue, "the event has a header with an empty name")
-		case len(h.Name) > headerNameMaxBytes:
-			return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has a header whose name has %d bytes, more than the limit of %d bytes", len(h.Name), headerNameMaxBytes))
-		case !valid:
-			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose name has a character that a name of a header does not take; a name has the lower case letters, the digits, _, and -")
-		case !utf8.ValidString(h.Value.Raw()):
-			return 0, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the value of the header %s is not valid UTF-8", dberr.IdentOf(hn)))
-		}
-		n += len(h.Name) + h.Value.Len()
-	}
-	if n > headersMaxBytes {
-		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the headers of the event have %d bytes, more than the limit of %d bytes", n, headersMaxBytes))
-	}
-	return n, nil
 }
 
 // EventReader is the transaction through which a statement reads the
@@ -451,7 +335,7 @@ func (r StreamRange) span(id ids.ObjectID) (lower, upper []byte, ok bool, err er
 // those at the snapshot of the transaction: no write of the transaction is
 // in them. A read of every tenant reads the ranges of the keys between the
 // tenants of r.Fenced, and none of their keys.
-func ScanStream(tx EventScanSource, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
+func ScanStream(tx source.EventScanSource, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
 	id := s.ID
 	if defectOn(defectStreamIgnoresTenant) {
 		r = StreamRange{Every: true}
@@ -498,7 +382,7 @@ func ScanStream(tx EventScanSource, src catalog.ReadSource, acct *account.Statem
 			}
 			pos = uint64(v.Pos)
 		}
-		data, err := tx.streamEvent(key, pos)
+		data, err := tx.StreamEvent(key, pos)
 		if err != nil {
 			return err
 		}
@@ -516,12 +400,12 @@ func ScanStream(tx EventScanSource, src catalog.ReadSource, acct *account.Statem
 		return fn(values)
 	}
 	if !r.Every || r.Fenced.Len() == 0 {
-		return tx.scan(src, lower, upper, visit)
+		return tx.Scan(src, lower, upper, visit)
 	}
 	return r.Fenced.outside(lower, upper, func(kt keyspace.Tenant) (keyspace.Span, error) {
 		return streamkey.StreamEventSpan(id, kt.Scope())
 	}, func(lower, upper []byte) error {
-		return tx.scan(src, lower, upper, visit)
+		return tx.Scan(src, lower, upper, visit)
 	})
 }
 
@@ -562,7 +446,7 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	values[catalog.HeadersColumn] = headers
 	values[catalog.CausedByColumn] = causedBy
 	copy(values[catalog.EventSystemColumnCount:], extra)
-	if err := DecodeEventColumnsInto(cols, nil, e.Payload.Bytes(), values[base:]); err != nil {
+	if err := codec.DecodeEventColumnsInto(cols, nil, e.Payload.Bytes(), values[base:]); err != nil {
 		return nil, fmt.Errorf("the event %d: %w", e.Seq, err)
 	}
 	return values, nil

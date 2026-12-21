@@ -3,6 +3,8 @@ package access
 import (
 	"cmp"
 	"errors"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -19,7 +21,7 @@ import (
 
 // wantSizes returns the size of the table tbl in m, and the size of each
 // tenant that has rows, from the tenant part of each key of the table.
-func wantSizes(t *testing.T, m *memTxn, tbl Table) (Size, map[string]Size) {
+func wantSizes(t *testing.T, m *memTxn, tbl codec.Table) (Size, map[string]Size) {
 	t.Helper()
 	id := tbl.Def.ID
 	var total Size
@@ -87,10 +89,10 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 		m := &memTxn{keys: map[string][]byte{}}
 		written := map[catalog.ObjectID]map[int64][]types.Value{tbl.Def.ID: {}, other.Def.ID: {}}
 		for id := range int64(40) {
-			for _, into := range []Table{tbl, other} {
+			for _, into := range []codec.Table{tbl, other} {
 				rows := written[into.Def.ID]
 				rows[id] = docRowAmong(r, into, id, rows)
-				if err := Apply(m, statement(t), &into, "the rows", Change{New: encoded(t, into, rows[id])}); err != nil {
+				if err := rowwrite.Apply(m, statement(t), &into, "the rows", rowwrite.Change{New: encoded(t, into, rows[id])}); err != nil {
 					t.Fatal(err)
 				}
 			}

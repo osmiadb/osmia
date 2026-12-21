@@ -25,6 +25,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -166,6 +169,8 @@ func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error  
 func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error        { return nil }
 func (m *pageTestTxn) CatalogBytes() (int64, error)                              { return 0, nil }
 func (m *pageTestTxn) TenantTypes() (int, error)                                 { return 0, nil }
+func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string, dberr.Ident)    {}
+func (m *pageTestTxn) UseType(catalog.ObjectID, string, string, dberr.Ident)     {}
 func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string, dberr.Ident)   {}
 func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string, dberr.Ident)    {}
 func (m *pageTestTxn) UseSchedule(catalog.ObjectID, string, string, dberr.Ident) {}
@@ -244,13 +249,12 @@ func (m *pageTestTxn) RaiseOnCommit(commitrequest.Mark, uint64, uint64) error { 
 func (m *pageTestTxn) Savepoint() (*txn.Savepoint, error) {
 	return nil, errors.New("savepoint not supported in pageTestTxn")
 }
-func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string, dberr.Ident)                {}
-func (m *pageTestTxn) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
 func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
 func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                              {}
-func (m *pageTestTxn) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, dberr.Ident, txn.ColumnUse) {
+func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {}
+func (m *pageTestTxn) UseStreamColumns(catalog.StreamRef, string, string, dberr.Ident, txn.ColumnUse) {
 }
-func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, dberr.Ident, txn.ColumnUse) {
+func (m *pageTestTxn) UseDeadLettersColumns(catalog.DeadLetters, string, string, dberr.Ident, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error   { return nil }
 func (m *pageTestTxn) Tenant() tenant.Key              { return m.tenant }
@@ -591,7 +595,7 @@ func TestQueryFingerprintNormalization(t *testing.T) {
 
 func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 	tbl := makePageTestTable(t)
-	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	atbl := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acctSetup := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 
@@ -600,7 +604,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 	// Without Statement.ReleaseBytes on eviction, this exceeds 64 MiB and fails.
 	pad := strings.Repeat("x", 512<<10)
 	for i := int64(1); i <= 150; i++ {
-		row, err := access.Encode(atbl, []types.Value{
+		row, err := codec.Encode(atbl, []types.Value{
 			types.Int64Value(i),
 			types.Int64Value(i * 10),
 			types.StringValue(pad),
@@ -608,7 +612,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acctSetup, &atbl, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -653,13 +657,13 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 
 func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 	tbl := makePageTestTable(t)
-	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	atbl := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acctSetup := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 
 	// Row id=3 has v=0, so 100/v causes DIVISION_BY_ZERO only when id=3 is returned.
 	for _, r := range [][2]int64{{1, 10}, {2, 20}, {3, 0}, {4, 40}, {5, 50}} {
-		row, err := access.Encode(atbl, []types.Value{
+		row, err := codec.Encode(atbl, []types.Value{
 			types.Int64Value(r[0]),
 			types.Int64Value(r[1]),
 			types.StringValue(fmt.Sprintf("r%d", r[0])),
@@ -667,7 +671,7 @@ func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acctSetup, &atbl, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -716,7 +720,7 @@ func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 
 func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	tbl := makePageTestTable(t)
-	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	atbl := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acctSetup := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 
@@ -726,7 +730,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	// - Going prev from id=6 with size 5 reverses 5 rows = 70 MiB > 64 MiB: must FAIL with SIZE_LIMIT_EXCEEDED.
 	big := strings.Repeat("a", 14<<20)
 	for i := int64(1); i <= 6; i++ {
-		row, err := access.Encode(atbl, []types.Value{
+		row, err := codec.Encode(atbl, []types.Value{
 			types.Int64Value(i),
 			types.Int64Value(i),
 			types.StringValue(big),
@@ -734,7 +738,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acctSetup, &atbl, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -767,11 +771,11 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	// Now test prev_page_token exceeding 64 MiB statement_memory during reversal
 	// (35 MiB scanned < 64 MiB scan cutoff, but projected pad || pad is 70 MiB > 64 MiB).
 	tbl2 := makePageTestTable(t)
-	atbl2 := access.Prepare(catalog.TableRef{Def: tbl2, Name: "public.t"})
+	atbl2 := codec.Prepare(catalog.TableRef{Def: tbl2, Name: "public.t"})
 	tx2 := newPageTestTxn(oneTable{t: tbl2})
 	half := strings.Repeat("b", 7<<20)
 	for i := int64(1); i <= 6; i++ {
-		row, err := access.Encode(atbl2, []types.Value{
+		row, err := codec.Encode(atbl2, []types.Value{
 			types.Int64Value(i),
 			types.Int64Value(i),
 			types.StringValue(half),
@@ -779,7 +783,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx2, acctSetup, &atbl2, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx2, acctSetup, &atbl2, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -836,15 +840,15 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 	setupStale := func(t *testing.T, oldC, newC, oldU, newU int64) (*catalog.Table, *pageTestTxn) {
 		t.Helper()
 		tbl := makeIndexedTable(t)
-		atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+		atbl := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 		tx := newPageTestTxn(oneTable{t: tbl})
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		insert := func(id, c, u int64) access.Row {
-			row, err := access.Encode(atbl, []types.Value{types.Int64Value(id), types.Int64Value(c), types.Int64Value(u)})
+		insert := func(id, c, u int64) codec.Row {
+			row, err := codec.Encode(atbl, []types.Value{types.Int64Value(id), types.Int64Value(c), types.Int64Value(u)})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := access.Apply(tx, acct, &atbl, "VALUES", access.Change{New: &row}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 				t.Fatal(err)
 			}
 			return row
@@ -860,9 +864,9 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 		}
 
 		// Re-fetch oldRow with its assigned rowID for update.
-		var cur access.Row
+		var cur codec.Row
 		var src catalog.ReadSource
-		if err := access.Scan(access.TransactionalScan(tx, tx), acct, atbl, access.Range{}, nil, src, func(r access.Row, _ int) (bool, error) {
+		if err := access.Scan(source.TransactionalScan(tx, tx), acct, atbl, access.Range{}, nil, src, func(r codec.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == 1 {
 				cur = r
 				return false, nil
@@ -872,11 +876,11 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = oldRow
-		newRow, err := access.Encode(atbl, []types.Value{types.Int64Value(1), types.Int64Value(newC), types.Int64Value(newU)})
+		newRow, err := codec.Encode(atbl, []types.Value{types.Int64Value(1), types.Int64Value(newC), types.Int64Value(newU)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acct, &atbl, "UPDATE", access.Change{Old: &cur, New: &newRow}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &atbl, "UPDATE", rowwrite.Change{Old: &cur, New: &newRow}); err != nil {
 			t.Fatal(err)
 		}
 

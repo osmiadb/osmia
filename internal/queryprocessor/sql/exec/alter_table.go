@@ -1,7 +1,7 @@
 package exec
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -23,7 +23,7 @@ func (r *writeRun) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error)
 		}
 		def = def.Clone()
 		c := &def.Columns[o.Pos]
-		if c.OriginDefault, err = access.OriginDefaultIdent(catalog.KindTable, p.Full, p.FullIdent, *c, v); err != nil {
+		if c.OriginDefault, err = codec.OriginDefaultIdent(catalog.KindTable, p.Full, p.FullIdent, *c, v); err != nil {
 			return Result{}, err
 		}
 	}

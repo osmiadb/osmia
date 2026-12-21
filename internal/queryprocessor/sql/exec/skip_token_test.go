@@ -4,7 +4,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -15,15 +16,15 @@ import (
 // both directions.
 func TestAHeapPageReadsATokenThatSkipsAValueAtTheEdgeOfItsGroup(t *testing.T) {
 	tbl := makePageTestTable(t)
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acct := newMemAcct(t, nil)
 	for id, v := range map[int64]int64{1: 10, 2: 20, 3: 20, 4: 30} {
-		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(v), types.StringValue("")})
+		row, err := codec.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(v), types.StringValue("")})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

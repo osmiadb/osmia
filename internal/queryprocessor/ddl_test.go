@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -171,10 +171,11 @@ func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 	batch(t, l, step("TRUNCATE TABLE t"), step("INSERT INTO t (id, name, ok) VALUES (3, 'c', NULL)"))
 
 	spans := catalog.TableSpans(tbl.ID)
-	key, value, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRowWithID(row(i64(3), str("c"), types.Null()), 3)
+	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRow(row(i64(3), str("c"), types.Null()))
 	if err != nil {
 		t.Fatal(err)
 	}
+	value = codec.PrependRowID(value, 3)
 	_, _, pk, err := tablekey.DecodeTableRowPrefix(key, tbl.TenantTypeID())
 	if err != nil {
 		t.Fatal(err)
@@ -279,7 +280,7 @@ func TestReadsAfterADeleteOfARangeSeeOnlyTheLaterWrites(t *testing.T) {
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL), (2, 'b', NULL)"))
 	tbl := definitionIn(t, lastState(t, e), "t")
 	key := func(id int64) []byte {
-		k, _, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRow(row(i64(id), str("x"), types.Null()))
+		k, _, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRow(row(i64(id), str("x"), types.Null()))
 		if err != nil {
 			t.Fatal(err)
 		}

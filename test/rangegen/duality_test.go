@@ -12,7 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -280,7 +280,7 @@ func (h *harness) syncRowIDs(ten string) bool {
 		if value, found, err := tx.Lookup(key); err != nil {
 			t.Fatal(err)
 		} else if found {
-			if used, err = access.DecodeRowIDCounter(value); err != nil {
+			if used, err = codec.DecodeRowIDCounter(value); err != nil {
 				t.Fatal(err)
 			}
 		}

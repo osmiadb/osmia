@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -101,13 +103,6 @@ type PageScanResult struct {
 
 var errPageStop = errors.New("page scan stopped")
 
-// keyAfter returns the smallest byte slice strictly greater than k.
-func keyAfter(k []byte) []byte {
-	out := make([]byte, len(k)+1)
-	copy(out, k)
-	return out
-}
-
 func invalidPageBoundary() error {
 	return dberr.New(reasons.InvalidValue, "the page_token is not valid")
 }
@@ -116,11 +111,11 @@ func invalidPageBoundary() error {
 // key prefix when all PK columns precede trailing index columns) for b. A
 // scan of one tenant reads one value of the tenant column, which b can
 // leave out.
-func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error) {
+func boundarySpan(t codec.Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error) {
 	if t.Def.HasTenant() && !t.EveryTenant() {
 		pos, found := t.Def.ColumnIndex(t.Def.TenantColumn)
 		if found && !b.HasCol[pos] {
-			v, err := t.tenantValue()
+			v, err := tenantValue(t)
 			if err != nil {
 				return keyspace.Span{}, err
 			}
@@ -145,17 +140,17 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 		if err != nil {
 			return keyspace.Span{}, invalidPageBoundary()
 		}
-		return keyspace.Span{Start: key, End: keyAfter(key)}, nil
+		return keyspace.Span{Start: key, End: codec.KeyAfter(key)}, nil
 	}
 
-	e, err := t.entryKeysOf(k)
+	e, err := t.EntryKeysOf(k)
 	if err != nil {
 		return keyspace.Span{}, err
 	}
 	allCols := true
 	prefixLen := 0
-	for i, c := range e.columns {
-		if !b.HasCol[c.pos] {
+	for i := range e.Len() {
+		if !b.HasCol[e.Column(i).Pos] {
 			allCols = false
 			break
 		}
@@ -166,7 +161,7 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 		// prefix uniquely identifies at most one row.
 		covered := make([]bool, len(t.Def.Columns))
 		for i := range prefixLen {
-			covered[e.columns[i].pos] = true
+			covered[e.Column(i).Pos] = true
 		}
 		for _, id := range t.Def.PrimaryKey.Columns {
 			pos, found := t.Def.ColumnIndex(id)
@@ -176,23 +171,24 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 		}
 		colVals := make([]types.Value, prefixLen)
 		for i := range prefixLen {
-			v := b.ColValues[e.columns[i].pos]
-			if !v.IsNull() && !keyHolds(e.columns[i].typ, v) {
+			v := b.ColValues[e.Column(i).Pos]
+			if !v.IsNull() && !keyHolds(e.Column(i).Typ, v) {
 				return keyspace.Span{}, invalidPageBoundary()
 			}
 			colVals[i] = v
 		}
-		sp, err := e.span(colVals)
+		sp, err := e.Span(colVals)
 		if err != nil {
 			return keyspace.Span{}, invalidPageBoundary()
 		}
 		return sp, nil
 	}
 
-	colVals := make([]types.Value, len(e.columns))
-	for i, c := range e.columns {
-		v := b.ColValues[c.pos]
-		if !v.IsNull() && !keyHolds(c.typ, v) {
+	colVals := make([]types.Value, e.Len())
+	for i := range e.Len() {
+		c := e.Column(i)
+		v := b.ColValues[c.Pos]
+		if !v.IsNull() && !keyHolds(c.Typ, v) {
 			return keyspace.Span{}, invalidPageBoundary()
 		}
 		colVals[i] = v
@@ -209,11 +205,11 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 		}
 		pkVals[i] = v
 	}
-	entryVals, err := e.values(colVals)
+	entryVals, err := e.Values(colVals)
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
-	pkKeyVals, err := keyValues(t.Def, pkVals)
+	pkKeyVals, err := codec.KeyValues(t.Def, pkVals)
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
@@ -221,11 +217,11 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 	if !ok {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
-	key, err := tablekey.UniqueEntryKey(t.Def.ID, cid, e.kt, entryVals, pkKeyVals)
+	key, err := tablekey.UniqueEntryKey(t.Def.ID, cid, e.Tenant(), entryVals, pkKeyVals)
 	if err != nil {
 		return keyspace.Span{}, invalidPageBoundary()
 	}
-	return keyspace.Span{Start: key, End: keyAfter(key)}, nil
+	return keyspace.Span{Start: key, End: codec.KeyAfter(key)}, nil
 }
 
 // ScanPage performs a key-ordered paginated scan over the spans of r in t.
@@ -234,7 +230,7 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 // (reading the first entry unconditionally), supports 1-entry raw lookahead
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
-func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
 	scanLimit := opts.ScanLimit
 	if scanLimit == 0 {
 		scanLimit = pageScanLimit()
@@ -260,10 +256,10 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 		}
 	}
 
-	var entries *entryKeys
+	var entries *codec.EntryKeys
 	if r.Key.Kind() != catalog.PrimaryKeyKind {
 		var err error
-		entries, err = t.entryKeysOf(r.Key)
+		entries, err = t.EntryKeysOf(r.Key)
 		if err != nil {
 			return PageScanResult{}, err
 		}
@@ -274,7 +270,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 		mode           = PageContinue
 		scannedEntries int
 		spanCount      int
-		whereBM        *bitmap.RoaringBitmap
+		whereBM        *trackedbm.Bitmap
 		lazyProbes     []*lazyLinkProbe
 		// passed is the key of the entry of a UNIQUE constraint whose row
 		// the scan passed over last, when no later entry gave
@@ -310,7 +306,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 				return res, nil
 			}
 			if st.localBM != nil {
-				whereBM = st.localBM.bm
+				whereBM = st.localBM
 			}
 			lazyProbes = st.probes
 		}
@@ -318,7 +314,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 
 	// inWhere reports whether the row with the value rowVal is in whereBM.
 	inWhere := func(rowVal []byte) (bool, error) {
-		rowID, _, err := decodeRowIDPrefix(t.Def.ID, rowVal)
+		rowID, _, err := codec.DecodeRowIDPrefix(t.Def.ID, rowVal)
 		if err != nil {
 			return false, err
 		}
@@ -327,7 +323,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 	// entryRow returns the value of the row with the key rowKey of the entry
 	// with the key key.
 	entryRow := func(key, rowKey []byte) ([]byte, error) {
-		rowVal, found, err := tx.lookup(rowKey)
+		rowVal, found, err := tx.Lookup(rowKey)
 		if err != nil {
 			return nil, err
 		}
@@ -347,7 +343,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 		if entries != nil {
 			var entryVals []tablekey.EntryValue
 			var err error
-			if rowKey, entryVals, err = entries.decodeEntry(key); err != nil {
+			if rowKey, entryVals, err = entries.DecodeEntry(key); err != nil {
 				return false, err
 			}
 			if opts.NonNullKey && slices.ContainsFunc(entryVals, tablekey.EntryValue.IsNull) {
@@ -370,7 +366,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 			return true, nil
 		}
 		if entries != nil {
-			if err := tx.recordReadKey(src, rowKey); err != nil {
+			if err := tx.RecordReadKey(src, rowKey); err != nil {
 				return false, err
 			}
 		}
@@ -445,7 +441,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 						return err
 					}
 					if !in {
-						keyRow, err := t.decodeKey(key)
+						keyRow, err := t.DecodeKey(key)
 						if err != nil {
 							return err
 						}
@@ -467,7 +463,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 						return nil
 					}
 				}
-				mode, err = fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, int(entrySize))
+				mode, err = fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), int(entrySize))
 				if err != nil {
 					return err
 				}
@@ -483,7 +479,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 				res.CutOff = true
 				return errPageStop
 			}
-			rowKey, entryVals, err := entries.decodeEntry(key)
+			rowKey, entryVals, err := entries.DecodeEntry(key)
 			if err != nil {
 				return err
 			}
@@ -527,14 +523,14 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 					return nil
 				}
 			}
-			if err := tx.recordReadKey(src, rowKey); err != nil {
+			if err := tx.RecordReadKey(src, rowKey); err != nil {
 				return err
 			}
 			values, rowID, err := t.DecodeRowWithID(rowKey, rowVal)
 			if err != nil {
 				return err
 			}
-			cursor, err := entries.cursorValues(values, entryVals)
+			cursor, err := entries.CursorValues(values, entryVals)
 			if err != nil {
 				return err
 			}
@@ -553,7 +549,7 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 					return nil
 				}
 			}
-			mode, err = fn(Row{Values: values, cursor: cursor, key: rowKey, rowID: rowID}, len(rowKey)+len(rowVal))
+			mode, err = fn(codec.NewRow(values, rowKey, rowID, false, cursor), len(rowKey)+len(rowVal))
 			if err != nil {
 				return err
 			}
@@ -588,12 +584,12 @@ func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src cata
 // passedRow returns the values of the row of the entry of e with the key
 // key, which a scan passed over, with the values of the entry in the
 // columns of the constraint, and records the read of the row under src.
-func passedRow(tx ScanSource, acct *account.Statement, t Table, e *entryKeys, src catalog.ReadSource, key []byte) ([]types.Value, error) {
-	rowKey, entryVals, err := e.decodeEntry(key)
+func passedRow(tx source.ScanSource, acct *account.Statement, t codec.Table, e *codec.EntryKeys, src catalog.ReadSource, key []byte) ([]types.Value, error) {
+	rowKey, entryVals, err := e.DecodeEntry(key)
 	if err != nil {
 		return nil, err
 	}
-	rowVal, found, err := tx.lookup(rowKey)
+	rowVal, found, err := tx.Lookup(rowKey)
 	if err != nil {
 		return nil, err
 	}
@@ -603,14 +599,14 @@ func passedRow(tx ScanSource, acct *account.Statement, t Table, e *entryKeys, sr
 	if err := acct.Pass(len(rowKey) + len(rowVal)); err != nil {
 		return nil, err
 	}
-	if err := tx.recordReadKey(src, rowKey); err != nil {
+	if err := tx.RecordReadKey(src, rowKey); err != nil {
 		return nil, err
 	}
 	values, _, err := t.DecodeRowWithID(rowKey, rowVal)
 	if err != nil {
 		return nil, err
 	}
-	cursor, err := e.cursorValues(values, entryVals)
+	cursor, err := e.CursorValues(values, entryVals)
 	if cursor != nil || err != nil {
 		return cursor, err
 	}

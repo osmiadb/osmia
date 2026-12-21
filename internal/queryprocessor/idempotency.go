@@ -19,7 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -214,7 +214,7 @@ type keyOfBatch struct {
 // fails with IDEMPOTENCY_KEY_REUSED when the record holds another one. A run
 // after a conflict that ends there counts the conflict. It reports false
 // when b has no key, or the key has no valid record, and the batch runs.
-func (p *Processor) recorded(tx *txn.Tx, b batchRun) (bool, error) {
+func (p *Processor) recorded(tx keyGetter, b batchRun) (bool, error) {
 	k := b.key
 	if k == nil {
 		return false, nil
@@ -226,8 +226,14 @@ func (p *Processor) recorded(tx *txn.Tx, b batchRun) (bool, error) {
 	return done, err
 }
 
+// keyGetter is the read-only lookup capability used to check recorded
+// idempotency keys.
+type keyGetter interface {
+	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
+}
+
 // lookup is recorded for the key k.
-func (p *Processor) lookup(tx *txn.Tx, k *keyOfBatch) (bool, error) {
+func (p *Processor) lookup(tx keyGetter, k *keyOfBatch) (bool, error) {
 	value, found, err := tx.Get(nil, k.record)
 	if err != nil || !found {
 		k.replaced = 0

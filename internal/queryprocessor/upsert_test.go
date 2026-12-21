@@ -12,7 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -113,7 +113,7 @@ func TestAnUpsertCountsTheKeysOfItsRows(t *testing.T) {
 	def := tableOf(t, l, "kv")
 	var keys int64
 	for _, k := range []string{"a", "bb"} {
-		key, err := access.Table{TableRef: catalog.TableRef{Def: def}}.RowKey([]types.Value{str(k)})
+		key, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.RowKey([]types.Value{str(k)})
 		if err != nil {
 			t.Fatal(err)
 		}

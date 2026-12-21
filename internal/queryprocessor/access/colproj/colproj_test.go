@@ -13,8 +13,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -176,10 +177,11 @@ func TestFillGivesTheValuesOfARowInTheLayoutsOfTheProjection(t *testing.T) {
 		types.Int64Value(-3), types.BoolValue(true), types.TimestampValue(ts), types.DateValue(date), types.IntervalValue(iv),
 		types.Uint64Value(1 << 63), types.Float64Value(0.25), types.DecimalValue(d), types.StringValue("text"), types.Null(), types.Null(),
 	}
-	key, value, err := access.Prepare(catalog.TableRef{Def: def}).EncodeRowWithID(row, 5)
+	key, value, err := codec.Prepare(catalog.TableRef{Def: def}).EncodeRow(row)
 	if err != nil {
 		t.Fatal(err)
 	}
+	value = codec.PrependRowID(value, 5)
 	p := colproj.New(def)
 	r := &colpart.Row{RowID: 5, Values: []colpart.Value{{Int64: 99}}}
 	if ok, err := p.Fill(r, key, value); !ok || err != nil {
@@ -202,7 +204,7 @@ func TestFillGivesTheValuesOfARowInTheLayoutsOfTheProjection(t *testing.T) {
 	if lo != 1250 || hi != 0 {
 		t.Errorf("the coefficient of 12.5 at the scale 2 is %d, %d, want 1250", hi, lo)
 	}
-	if want := uint32(access.RowMemorySize(len(key)+len(value), row)); r.KVBytes != want {
+	if want := uint32(account.RowMemorySize(len(key)+len(value), row)); r.KVBytes != want {
 		t.Errorf("KVBytes = %d, want %d", r.KVBytes, want)
 	}
 	if ok, err := p.Fill(&colpart.Row{RowID: 6}, key, value); ok || err == nil {

@@ -8,7 +8,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -47,14 +48,14 @@ func orderKeyTable(t *testing.T, rows []orderKeyRow) *pageTestTxn {
 		t.Fatal(err)
 	}
 	kv := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := newMemAcct(t, nil)
 	for _, r := range rows {
-		row, err := access.Encode(at, []types.Value{types.StringValue(r.id), types.Int64Value(r.u), types.Int64Value(r.p), types.StringValue(strings.Repeat("x", r.padLen))})
+		row, err := codec.Encode(at, []types.Value{types.StringValue(r.id), types.Int64Value(r.u), types.Int64Value(r.p), types.StringValue(strings.Repeat("x", r.padLen))})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

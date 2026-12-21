@@ -3,6 +3,9 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -41,14 +44,14 @@ type BitmapScanOptions struct {
 	RowSource catalog.ReadSource
 	// Columns holds the positions of the columns that the caller reads, or is
 	// nil for every column. When the keys of the scan hold each of them, a
-	// row holds their values and NULL in each other column, and the scan
+	// Row holds their values and NULL in each other column, and the scan
 	// reads no table_row (cover.go).
 	Columns []int
 	// Columnar, when it is not nil, reads the rows of the candidates from
-	// the columnar projection, for a scan that reads the rows (colscan.go). Its Columns are the Columns of the scan.
-	Columnar *ColumnarScan
+	// the columnar projection, for a scan that reads the rows (access/colscan). Its Columns are the Columns of the scan.
+	Columnar *colscan.Options
 	// Unordered is true when the caller does not need the rows in the order
-	// of their Row IDs: the scan can then read many candidates of the KV
+	// of their codec.Row IDs: the scan can then read many candidates of the KV
 	// Store in the order of the keys of the rows.
 	Unordered bool
 }
@@ -87,7 +90,7 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 // indexes reads through ScanBitmapPage. When the keys
 // of the scan hold every column of opts.Columns, it gives each row from them
 // instead, and fn gets the bytes of the keys that the scan read for the row.
-func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
+func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapScanOptions, fn func(row codec.Row, size int) (bool, error)) error {
 	if opts.Where == nil && len(opts.LazyLinks) == 0 && !opts.OrderByKey {
 		return fmt.Errorf("bitmap scan on table %d: Where expression is nil", t.Def.ID)
 	}
@@ -108,7 +111,7 @@ func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScan
 				LazyLinks:  opts.LazyLinks,
 				ScanLimit:  PageScanNoLimit,
 				NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
-			}, func(row Row, size int) (PageAction, error) {
+			}, func(row codec.Row, size int) (PageAction, error) {
 				more, err := fn(row, size)
 				if err != nil || !more {
 					return PageStop, err
@@ -130,7 +133,7 @@ func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScan
 			LazyLinks:  opts.LazyLinks,
 			ScanLimit:  PageScanNoLimit,
 			NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
-		}, func(row Row, size int) (PageAction, error) {
+		}, func(row codec.Row, size int) (PageAction, error) {
 			more, err := fn(row, size)
 			if err != nil || !more {
 				return PageStop, err
@@ -140,7 +143,7 @@ func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScan
 		return err
 	}
 
-	kt, err := keyTenant(t.Def, t.Tenant)
+	kt, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return err
 	}
@@ -183,7 +186,7 @@ func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScan
 		if err != nil {
 			return false, err
 		}
-		pkBytes, found, err := tx.get(opts.RowSource, mapKey)
+		pkBytes, found, err := tx.Get(opts.RowSource, mapKey)
 		if err != nil {
 			return false, err
 		}
@@ -194,7 +197,7 @@ func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScan
 		copy(rowKey, rowPrefix)
 		copy(rowKey[len(rowPrefix):], pkBytes)
 
-		rowVal, found, err := tx.get(opts.RowSource, rowKey)
+		rowVal, found, err := tx.Get(opts.RowSource, rowKey)
 		if err != nil {
 			return false, err
 		}
@@ -209,7 +212,7 @@ func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScan
 		if err != nil {
 			return false, err
 		}
-		return fn(Row{Values: values, key: rowKey, rowID: rid}, size)
+		return fn(codec.NewRow(values, rowKey, rid, false, nil), size)
 	}
 
 	// No local candidate bitmap (S had no local filter and all cross-links chose
@@ -231,10 +234,10 @@ func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScan
 	}
 
 	if cover == nil && opts.Columnar != nil {
-		return scanBitmapColumnar(tx, acct, t, kt, opts, st.localBM.bm, probesMatchRowID, fetchAndEmit, fn)
+		return colscan.ScanBitmapColumnar(tx, acct, t, kt, opts.RowSource, opts.Columnar, opts.Unordered, st.localBM, probesMatchRowID, fetchAndEmit, fn)
 	}
 	var loopErr error
-	st.localBM.bm.ForEach(func(raw uint64) bool {
+	st.localBM.ForEach(func(raw uint64) bool {
 		rowID := ids.RowID(raw)
 		ok, err := probesMatchRowID(rowID)
 		if err != nil {
@@ -262,13 +265,13 @@ func ScanBitmap(tx ScanSource, acct *account.Statement, t Table, opts BitmapScan
 // cross-link chose the lazy-probe branch. It records a single half-open OCC
 // span up to the stopped key and halts immediately when fn returns false.
 func streamLazyLinkOrigin(
-	tx ScanSource,
+	tx source.ScanSource,
 	acct *account.Statement,
-	t Table,
+	t codec.Table,
 	kt keyspace.Tenant,
 	probes []*lazyLinkProbe,
 	fetchAndEmit func(rowID ids.RowID) (bool, error),
-	fn func(row Row, size int) (bool, error),
+	fn func(row codec.Row, size int) (bool, error),
 ) error {
 	p0 := probes[0]
 	hop0 := p0.hops[0]
@@ -300,7 +303,7 @@ func streamLazyLinkOrigin(
 					return nil
 				}
 			}
-			more, err := fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, size)
+			more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
 			if err != nil {
 				return err
 			}
@@ -325,23 +328,23 @@ func streamLazyLinkOrigin(
 	if !ok {
 		return fmt.Errorf("stream lazy link on table %d: the link %q leading column %d has no bitmap index", t.Def.ID, hop0.Link.Name, col0.ColPos)
 	}
-	spec, err := bitmapIndexByID(t.Def, idxCol0.IndexID)
+	spec, err := codec.BitmapIndexByID(t.Def, idxCol0.IndexID)
 	if err != nil {
 		return err
 	}
-	valKind, ok := keyKinds[spec.colType.ValueType().Kind()]
+	valKind, ok := codec.KeyKindOf(spec.ColType.ValueType().Kind())
 	if !ok {
-		return fmt.Errorf("stream lazy link on table %d: unsupported column type %s", t.Def.ID, spec.colType)
+		return fmt.Errorf("stream lazy link on table %d: unsupported column type %s", t.Def.ID, spec.ColType)
 	}
 	var spans []keyspace.Span
 	if p0.unset && hop0.Nullable {
-		nullSp, err := tablekey.BitmapForwardValueSpan(tableID, spec.id, kt, tablekey.BitmapNull())
+		nullSp, err := tablekey.BitmapForwardValueSpan(tableID, spec.ID, kt, tablekey.BitmapNull())
 		if err != nil {
 			return err
 		}
 		spans = append(spans, nullSp)
 	}
-	nonNullSp, err := tablekey.BitmapForwardRangeSpan(tableID, spec.id, kt, nil, nil)
+	nonNullSp, err := tablekey.BitmapForwardRangeSpan(tableID, spec.ID, kt, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -362,7 +365,7 @@ func streamLazyLinkOrigin(
 			if bv.IsNull() {
 				colVal = types.Null()
 			} else {
-				colVal, err = keyValueOf(spec.colType, bv.Value())
+				colVal, err = codec.KeyValueOf(spec.ColType, bv.Value())
 				if err != nil {
 					return err
 				}
@@ -436,8 +439,8 @@ func streamLazyLinkOrigin(
 // primary-key prefix of t. Small targets pull back into sorted table_row prefix
 // spans; large targets stream table_row with memoized PeekRowID probes and stop
 // immediately on LIMIT.
-func scanNoBitmapCrossLink(tx ScanSource, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
-	kt, err := keyTenant(t.Def, t.Tenant)
+func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapScanOptions, fn func(row codec.Row, size int) (bool, error)) error {
+	kt, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return err
 	}
@@ -492,7 +495,7 @@ func scanNoBitmapCrossLink(tx ScanSource, acct *account.Statement, t Table, opts
 			if err != nil {
 				return err
 			}
-			more, err := fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, size)
+			more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
 			if err != nil {
 				return err
 			}
@@ -556,7 +559,7 @@ func scanNoBitmapCrossLink(tx ScanSource, acct *account.Statement, t Table, opts
 		if err != nil {
 			return err
 		}
-		tenantVal, err := t.tenantValue()
+		tenantVal, err := tenantValue(t)
 		if err != nil {
 			return err
 		}
@@ -596,7 +599,7 @@ func scanNoBitmapCrossLink(tx ScanSource, acct *account.Statement, t Table, opts
 						return nil
 					}
 				}
-				more, err := fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, size)
+				more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
 				if err != nil {
 					return err
 				}
@@ -645,7 +648,7 @@ func scanNoBitmapCrossLink(tx ScanSource, acct *account.Statement, t Table, opts
 				return nil
 			}
 		}
-		more, err := fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, size)
+		more, err := fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
 		if err != nil {
 			return err
 		}

@@ -22,7 +22,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -301,9 +302,9 @@ func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[s
 	if len(files) == 0 && len(tenants) == 0 {
 		return nil, nil
 	}
-	tbl := access.Prepare(catalog.TableRef{Def: def})
+	tbl := codec.Prepare(catalog.TableRef{Def: def})
 	want, _ := projectedColumns(def)
-	sized := access.SealedSizes(def)
+	sized := codec.SealedSizes(def)
 	// seen holds the rows of the files that a reader takes, by the tenant
 	// part and the Row ID.
 	seen := map[string]map[uint64]*fileRow{}
@@ -402,7 +403,7 @@ func describeTenantOf(tn keyspace.Tenant) string {
 // whether the row of the KV Store has the Row ID and the values of r, so
 // that a new encode of the row from the KV Store gives the row of the file
 // but for its size.
-func checkFileRow(v *statemachine.View, tbl access.Table, t *colTenantState, r *fileRow, sized bool, add func(inv, format string, args ...any)) (bool, error) {
+func checkFileRow(v *statemachine.View, tbl codec.Table, t *colTenantState, r *fileRow, sized bool, add func(inv, format string, args ...any)) (bool, error) {
 	key := append(slices.Clip(t.prefix), r.pk...)
 	value, found, err := v.Get(key)
 	if err != nil {
@@ -441,7 +442,7 @@ func checkFileRow(v *statemachine.View, tbl access.Table, t *colTenantState, r *
 		}
 	}
 	if sized {
-		if want := uint32(access.RowMemorySize(len(key)+len(value), row)); r.kvBytes != want {
+		if want := uint32(account.RowMemorySize(len(key)+len(value), row)); r.kvBytes != want {
 			add("CL-1", "a .cpart file holds the size %d of the row %d of the tenant %s, whose row in the KV Store has the size %d", r.kvBytes, r.rowID, describeTenantOf(t.tn), want)
 		}
 	}
@@ -665,7 +666,7 @@ func columnarValue(x types.Value, kind colpart.Kind, scale uint8) (colpart.Value
 // again, from the rows of the KV Store with their keys, in a new Columnar
 // Store, and returns the hash of the file that it writes. The KV Store
 // holds each row of f as it was sealed.
-func encodeAgain(v *statemachine.View, tbl access.Table, def *catalog.Table, f filePart, tenants map[string]*colTenantState) ([sha256.Size]byte, error) {
+func encodeAgain(v *statemachine.View, tbl codec.Table, def *catalog.Table, f filePart, tenants map[string]*colTenantState) ([sha256.Size]byte, error) {
 	var none [sha256.Size]byte
 	store, err := columnar.Open(vfs.NewMem(), "columnar", nil, columnar.Options{})
 	if err != nil {
@@ -692,7 +693,7 @@ func encodeAgain(v *statemachine.View, tbl access.Table, def *catalog.Table, f f
 			return false, err
 		}
 		r.EncTenant, r.RowID, r.PK = []byte(fr.enc), ids.RowID(fr.rowID), fr.pk
-		r.KVBytes = uint32(access.RowMemorySize(len(key)+len(value), row))
+		r.KVBytes = uint32(account.RowMemorySize(len(key)+len(value), row))
 		r.Values = r.Values[:0]
 		for j, c := range cols {
 			cv, err := columnarValue(row[pos[j]], c.Kind, c.Scale)

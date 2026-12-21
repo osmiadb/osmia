@@ -2,6 +2,9 @@ package access
 
 import (
 	"bytes"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 	"testing"
 
@@ -18,7 +21,7 @@ import (
 // and its target_id is 2000 for the row 7 and id for the others. It also
 // returns the predicate grp = 1, the lazy link to a target of flag 1, and
 // the key of UNIQUE (u).
-func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, Table, BitmapPredicate, []AdaptiveLinkPred, catalog.Key) {
+func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, codec.Table, BitmapPredicate, []AdaptiveLinkPred, catalog.Key) {
 	t.Helper()
 	i64 := types.Of(types.Int64)
 	targetsDef := catalog.NewTable(521)
@@ -55,16 +58,16 @@ func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, Table, BitmapPredicate, []A
 	if err != nil {
 		t.Fatal(err)
 	}
-	targets := Table{TableRef: catalog.TableRef{Def: targetsDef}}
-	items := Table{TableRef: catalog.TableRef{Def: itemsDef}}
+	targets := codec.Table{TableRef: catalog.TableRef{Def: targetsDef}}
+	items := codec.Table{TableRef: catalog.TableRef{Def: itemsDef}}
 	tx := newBitmapMemTxn()
 	acct := statement(t)
 	for i := int64(1); i <= 1030; i++ {
-		if err := Apply(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := Apply(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
+	if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
 		t.Fatal(err)
 	}
 	for id := int64(1); id <= 8; id++ {
@@ -72,13 +75,13 @@ func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, Table, BitmapPredicate, []A
 		if id == 7 {
 			target = 2000
 		}
-		if err := Apply(tx, acct, &items, "VALUES", Change{New: encoded(t, items, []types.Value{types.Int64Value(id), types.Int64Value(target), types.Int64Value(id % 2), types.Int64Value(10 * id)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &items, "VALUES", rowwrite.Change{New: encoded(t, items, []types.Value{types.Int64Value(id), types.Int64Value(target), types.Int64Value(id % 2), types.Int64Value(10 * id)})}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	where := EqPred{IndexID: grpIdx, Value: types.Int64Value(1)}
 	lazy := []AdaptiveLinkPred{{Link: BitmapLinkExpr{
-		Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
+		Hops: []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{
 			Origin: items,
 			Target: targets,
 			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
@@ -90,7 +93,7 @@ func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, Table, BitmapPredicate, []A
 
 // pointReads returns the ids of the rows of items whose keys tx recorded as
 // point reads.
-func pointReads(t *testing.T, tx *bitmapMemTxn, items Table) []int64 {
+func pointReads(t *testing.T, tx *bitmapMemTxn, items codec.Table) []int64 {
 	t.Helper()
 	var ids []int64
 	for id := int64(1); id <= 8; id++ {
@@ -99,7 +102,7 @@ func pointReads(t *testing.T, tx *bitmapMemTxn, items Table) []int64 {
 			t.Fatal(err)
 		}
 		for _, r := range tx.reads {
-			if bytes.Equal(r.Lower, key) && bytes.Equal(r.Upper, keyAfter(key)) {
+			if bytes.Equal(r.Lower, key) && bytes.Equal(r.Upper, codec.KeyAfter(key)) {
 				ids = append(ids, id)
 				break
 			}
@@ -139,7 +142,7 @@ func TestScanPageInTheOrderOfAUniqueConstraintKeepsWhereAndLinks(t *testing.T) {
 			}
 			tx.resetCounters()
 			var got []int64
-			res, err := ScanPage(TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, nil, opts, func(row Row, _ int) (PageAction, error) {
+			res, err := ScanPage(source.TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, nil, opts, func(row codec.Row, _ int) (PageAction, error) {
 				id := row.Values[0].AsInt64()
 				got = append(got, id)
 				if id == c.last {
@@ -166,7 +169,7 @@ func TestScanPageInTheOrderOfAUniqueConstraintKeepsWhereAndLinks(t *testing.T) {
 	t.Run("cutoff at a row out of where", func(t *testing.T) {
 		tx, items, where, _, uq := uniqueOrderTables(t)
 		var got []int64
-		res, err := ScanPage(TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, nil, PageScanOptions{Reverse: true, Where: where, ScanLimit: 1}, func(row Row, _ int) (PageAction, error) {
+		res, err := ScanPage(source.TransactionalScan(tx, tx), statement(t), items, Range{Key: uq}, nil, PageScanOptions{Reverse: true, Where: where, ScanLimit: 1}, func(row codec.Row, _ int) (PageAction, error) {
 			got = append(got, row.Values[0].AsInt64())
 			return PageContinue, nil
 		})
@@ -181,7 +184,7 @@ func TestScanPageInTheOrderOfAUniqueConstraintKeepsWhereAndLinks(t *testing.T) {
 	t.Run("bitmap scan", func(t *testing.T) {
 		tx, items, where, lazy, uq := uniqueOrderTables(t)
 		var got []int64
-		if err := ScanBitmap(TransactionalScan(tx, tx), statement(t), items, BitmapScanOptions{Where: where, LazyLinks: lazy, OrderByKey: true, KeyRange: Range{Key: uq}}, func(row Row, _ int) (bool, error) {
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), statement(t), items, BitmapScanOptions{Where: where, LazyLinks: lazy, OrderByKey: true, KeyRange: Range{Key: uq}}, func(row codec.Row, _ int) (bool, error) {
 			got = append(got, row.Values[0].AsInt64())
 			return true, nil
 		}); err != nil {

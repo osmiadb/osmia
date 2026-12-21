@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -59,7 +59,7 @@ func (t *lookupTxn) RecordReadRange(catalog.ReadSource, []byte, []byte) error {
 
 // lookupSnap is a SnapshotReader whose reads of ranges give the key "s".
 type lookupSnap struct {
-	access.SnapshotReader
+	source.SnapshotReader
 }
 
 func (lookupSnap) SnapshotLookupRange(_, _ []byte, fn func(key, value []byte) error) error {

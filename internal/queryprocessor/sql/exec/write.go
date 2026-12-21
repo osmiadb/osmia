@@ -7,8 +7,9 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -41,7 +42,7 @@ import (
 // With ON ROW ERROR SKIP, the statement skips an input row whose
 // evaluation, check, or write fails with an error of the row, as rowPipeline
 // says, and writes the other rows: each row checks its unique constraints
-// and its links when the statement writes it, through access.ApplyRow, so a
+// and its links when the statement writes it, through rowwrite.ApplyRow, so a
 // row that fails leaves no write.
 func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
@@ -52,9 +53,9 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	if p.OnConflict != nil {
 		return r.upsert(p, env)
 	}
-	var checks access.Checks
+	var checks rowwrite.Checks
 	var pending pendingRaises
-	var written []access.Row
+	var written []codec.Row
 	of := rowsOf(p)
 	ret := r.returnedIndices(p)
 	n := 0
@@ -64,9 +65,9 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		if err != nil {
 			return err
 		}
-		ch := access.Change{New: &next, N: i}
+		ch := rowwrite.Change{New: &next, N: i}
 		if p.OnRowErrorSkip {
-			err = access.ApplyRow(r.tx, r.acct, &t, of, ch)
+			err = rowwrite.ApplyRow(r.tx, r.acct, &t, of, ch)
 		} else {
 			err = checks.Apply(r.tx, r.acct, &t, of, ch)
 		}
@@ -109,7 +110,7 @@ func (r *writeRun) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if n > 0 {
-		access.Wrote(r.tx, t)
+		rowwrite.Wrote(r.tx, t)
 	}
 	res, err := r.returned(p.Returning, Result{ChangedCount: opt.Some(uint64(n))}, written, env)
 	if err != nil {
@@ -179,10 +180,10 @@ func (c *returnedIndicesCollector) result() []uint32 {
 }
 
 // atRow returns err with rowIndex, as bind.AtRow does, when it is an
-// access.RowError, which names the input row of a statement. An error of a
+// rowwrite.RowError, which names the input row of a statement. An error of a
 // check after the last row names the row that owed the check.
 func atRow(err error) error {
-	if re, ok := errors.AsType[*access.RowError](err); ok {
+	if re, ok := errors.AsType[*rowwrite.RowError](err); ok {
 		return bind.AtRow(err, re.Row)
 	}
 	return err
@@ -197,18 +198,18 @@ func atRow(err error) error {
 // RaiseOnCommit only after row checks succeed. Each generated column then
 // gets the value of its expression for the row. It fails with CHECK_VIOLATION
 // when the row breaks a CHECK constraint of the table.
-func (r *writeRun) insertRow(p *plan.Insert, values []types.Value, env *bind.Env, raises *pendingRaises) (access.Row, error) {
+func (r *writeRun) insertRow(p *plan.Insert, values []types.Value, env *bind.Env, raises *pendingRaises) (codec.Row, error) {
 	t := r.table(p.Table.TableRef)
 	row, err := r.fillDefaults(p, values, env)
 	if err != nil {
-		return access.Row{}, err
+		return codec.Row{}, err
 	}
 	if err := r.number(t, p.AutoIncrement, row, raises); err != nil {
-		return access.Row{}, err
+		return codec.Row{}, err
 	}
 	next, err := encodeRow(t, row, p.Generated, env)
 	if err != nil {
-		return access.Row{}, err
+		return codec.Row{}, err
 	}
 	return next, checkRow(p.Table, next.Values, env)
 }
@@ -301,18 +302,18 @@ func (p *pendingRaises) apply(tx TableDMLContext) error {
 // the row has its tenant column already. The number is not a read of the
 // transaction. It fails with VALUE_OUT_OF_RANGE when the counter gave the
 // largest value of the type of the column.
-func (r *writeRun) number(t access.Table, auto []bind.AutoColumn, row []types.Value, raises *pendingRaises) error {
+func (r *writeRun) number(t codec.Table, auto []bind.AutoColumn, row []types.Value, raises *pendingRaises) error {
 	for _, a := range auto {
 		col := t.Def.Columns[a.Pos]
-		raise, ok := access.Raises(col, row[a.Pos])
+		raise, ok := rowwrite.Raises(col, row[a.Pos])
 		if a.Written && !ok {
 			continue
 		}
-		m, err := access.Counter(t, col, row)
+		m, err := rowwrite.Counter(t, col, row)
 		if err != nil {
 			return err
 		}
-		limit := access.CounterLimit(col)
+		limit := rowwrite.CounterLimit(col)
 		if a.Written {
 			raises.add(m, limit, raise)
 			continue
@@ -322,26 +323,26 @@ func (r *writeRun) number(t access.Table, auto []bind.AutoColumn, row []types.Va
 		case err != nil:
 			return err
 		case n == 0:
-			return access.CounterFull(t, col)
+			return rowwrite.CounterFull(t, col)
 		}
-		row[a.Pos] = access.Number(col, n)
+		row[a.Pos] = rowwrite.Number(col, n)
 	}
 	return nil
 }
 
 // encodeRow sets each generated column of generated in the row row of the
 // table t to the value of its expression for row, and returns the row as
-// access.Encode does. The expression of a generated column reads no
+// codec.Encode does. The expression of a generated column reads no
 // generated column, so the order of generated does not matter.
-func encodeRow(t access.Table, row []types.Value, generated []bind.ColumnExpr, env *bind.Env) (access.Row, error) {
+func encodeRow(t codec.Table, row []types.Value, generated []bind.ColumnExpr, env *bind.Env) (codec.Row, error) {
 	for _, g := range generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {
-			return access.Row{}, err
+			return codec.Row{}, err
 		}
 		row[g.Pos] = v
 	}
-	return access.Encode(t, row)
+	return codec.Encode(t, row)
 }
 
 // update runs the plan p of an UPDATE. It reads the range of the scan
@@ -371,11 +372,11 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 		return r.matched(p, env)
 	}
 	auto := usedAutoColumns(p.AutoIncrement, p.Targets, set)
-	var changes []access.Change
+	var changes []rowwrite.Change
 	var pending pendingRaises
-	var returned []access.Row
+	var returned []codec.Row
 	var matched uint64
-	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
+	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
 		row := slices.Clone(old.Values)
 		if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
 			return err
@@ -406,7 +407,7 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 			return err
 		}
 		pending.merge(rowRaises)
-		changes = append(changes, access.Change{Old: &old, New: &next, N: len(changes)})
+		changes = append(changes, rowwrite.Change{Old: &old, New: &next, N: len(changes)})
 		if p.Items != nil {
 			returned = append(returned, next)
 		}
@@ -416,14 +417,14 @@ func (r *writeRun) update(p *plan.Update, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if len(changes) > 0 {
-		if err := access.Apply(r.tx, r.acct, &t, "the rows that the statement changes", changes...); err != nil {
+		if err := rowwrite.Apply(r.tx, r.acct, &t, "the rows that the statement changes", changes...); err != nil {
 			return Result{}, err
 		}
 		if err := pending.apply(r.tx); err != nil {
 			return Result{}, err
 		}
 		r.forget()
-		access.Wrote(r.tx, t)
+		rowwrite.Wrote(r.tx, t)
 	}
 	counts := Result{
 		MatchedCount: opt.Some(matched),
@@ -449,9 +450,9 @@ func sameStoredRow(oldValues, nextValues []types.Value, cols int) bool {
 // number of those rows. With RETURNING, the statement holds each row until
 // it ends, and counts it in its working memory.
 func (r *run) matched(p *plan.Update, env *bind.Env) (Result, error) {
-	var rows []access.Row
+	var rows []codec.Row
 	n := uint64(0)
-	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
+	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
 		n++
 		if p.Items == nil {
 			return nil
@@ -513,25 +514,25 @@ func assign(row, src []types.Value, targets []int, values []bind.EvalExpr, set [
 // removes until it writes them, and counts it in its working memory.
 func (r *writeRun) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := r.table(p.Scan.Table.TableRef)
-	var removed []access.Change
-	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
+	var removed []rowwrite.Change
+	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
 		if err := r.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
 			return err
 		}
-		removed = append(removed, access.Change{Old: &old, N: len(removed)})
+		removed = append(removed, rowwrite.Change{Old: &old, N: len(removed)})
 		return nil
 	})
 	if err != nil {
 		return Result{}, err
 	}
-	if err := access.Apply(r.tx, r.acct, &t, "the rows that the statement removes", removed...); err != nil {
+	if err := rowwrite.Apply(r.tx, r.acct, &t, "the rows that the statement removes", removed...); err != nil {
 		return Result{}, err
 	}
 	r.forget()
 	if len(removed) > 0 {
-		access.Wrote(r.tx, t)
+		rowwrite.Wrote(r.tx, t)
 	}
-	written := make([]access.Row, len(removed))
+	written := make([]codec.Row, len(removed))
 	for i, c := range removed {
 		written[i] = *c.Old
 	}
@@ -554,20 +555,20 @@ func (r *writeRun) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 // them only after the scan ends: fn runs for no row that LIMIT does not
 // take. The working memory counts the rows that the topHeap holds until the
 // last call of fn returns.
-func (r *run) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, env *bind.Env, fn func(old access.Row, size int) error) error {
+func (r *run) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Written, env *bind.Env, fn func(old codec.Row, size int) error) error {
 	limit, err := count(w.Limit, env)
 	if err != nil || limit == 0 {
 		return err
 	}
 	if w.Sort != nil {
 		type candidate struct {
-			row  access.Row
+			row  codec.Row
 			size int
 		}
 		scope := r.acct.Scope()
 		defer scope.Release()
 		top := newTopHeap[candidate](r, w.Sort, limit, scope)
-		err := r.scanWhere(s, where, env, func(row access.Row, size int) (bool, error) {
+		err := r.scanWhere(s, where, env, func(row codec.Row, size int) (bool, error) {
 			return true, top.offer(candidate{row: row, size: size}, row.Values, size, env)
 		})
 		if err != nil {
@@ -589,7 +590,7 @@ func (r *run) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Wri
 		r.wants[s] = scanWant{n: uint64(limit), residual: hasWhere && !s.Bitmap.Exact}
 		defer delete(r.wants, s)
 	}
-	return r.scanWhere(s, where, env, func(row access.Row, size int) (bool, error) {
+	return r.scanWhere(s, where, env, func(row codec.Row, size int) (bool, error) {
 		if err := fn(row, size); err != nil {
 			return false, err
 		}
@@ -604,7 +605,7 @@ func (r *run) writtenRows(s *plan.Scan, where opt.Val[bind.EvalExpr], w plan.Wri
 // in their order. The statement evaluates them after it wrote every row, and
 // holds each row of the result in its working memory, as the rows of a
 // SELECT.
-func (r *run) returned(ret plan.Returning, base Result, rows []access.Row, env *bind.Env) (Result, error) {
+func (r *run) returned(ret plan.Returning, base Result, rows []codec.Row, env *bind.Env) (Result, error) {
 	if ret.Items == nil {
 		return base, nil
 	}
@@ -637,10 +638,10 @@ func (r *run) returned(ret plan.Returning, base Result, rows []access.Row, env *
 func (r *writeRun) truncateTable(p *plan.TruncateTable) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
-	if err := access.TruncateTable(r.tx, t); err != nil {
+	if err := rowwrite.TruncateTable(r.tx, t); err != nil {
 		return Result{}, err
 	}
-	access.Wrote(r.tx, t)
+	rowwrite.Wrote(r.tx, t)
 	return Result{}, nil
 }
 
@@ -657,21 +658,21 @@ func (r *writeRun) truncateTable(p *plan.TruncateTable) (Result, error) {
 func (r *writeRun) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object, p.Table.NameIdent)
-	access.Wrote(r.tx, t)
+	rowwrite.Wrote(r.tx, t)
 	col := t.Def.Columns[p.Pos]
 	v, err := p.Value.Eval(nil, env)
 	if err != nil {
 		return Result{}, err
 	}
-	n, err := access.Floor(t, col, v)
+	n, err := rowwrite.Floor(t, col, v)
 	if err != nil || n == 0 {
 		return Result{}, err
 	}
-	m, err := access.TenantCounter(t, col)
+	m, err := rowwrite.TenantCounter(t, col)
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{}, r.tx.RaiseOnCommit(m, access.CounterLimit(col), n)
+	return Result{}, r.tx.RaiseOnCommit(m, rowwrite.CounterLimit(col), n)
 }
 
 // purgeTenant runs the plan p of a PURGE TENANT. It removes the rows of the
@@ -692,7 +693,7 @@ func (r *writeRun) purgeTenant(p *plan.PurgeTenant) (Result, error) {
 			return Result{}, err
 		}
 	}
-	if err := r.tx.DeleteRanges(access.PurgeTenant(id)); err != nil {
+	if err := r.tx.DeleteRanges(rowwrite.PurgeTenant(id)); err != nil {
 		return Result{}, err
 	}
 	r.tx.PurgeStreams(id, p.Force)

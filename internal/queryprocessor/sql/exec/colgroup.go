@@ -3,7 +3,8 @@ package exec
 import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -82,7 +83,7 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 	}
 	fd := newColFeeder(r, n, env, all, s)
 	var eval colpart.Bitset
-	hook.batch = func(b *access.ColBatch) (bool, error) {
+	hook.batch = func(b *colscan.ColBatch) (bool, error) {
 		if err := r.acct.Pass(0); err != nil {
 			return false, err
 		}
@@ -99,7 +100,7 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		}
 		return true, fd.batch(b, cond, &eval)
 	}
-	return true, r.scanCols(s, env, nil, hook, func(row access.Row, _ int) (bool, error) {
+	return true, r.scanCols(s, env, nil, hook, func(row codec.Row, _ int) (bool, error) {
 		ok, err := holds(cond, row.Values, env)
 		if err != nil || !ok {
 			return err == nil, err
@@ -141,7 +142,7 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 	for _, c := range s.Table.Def.Columns {
 		fd.def = append(fd.def, c.Type)
 	}
-	projected := func(slot int) bool { return slot < len(fd.def) && access.Projected(fd.def[slot]) }
+	projected := func(slot int) bool { return slot < len(fd.def) && colscan.Projected(fd.def[slot]) }
 	value := func(x bind.EvalExpr) *bind.BatchValue {
 		v := bind.CompileBatchValue(x, env, projected)
 		fd.fast = fd.fast && v != nil
@@ -181,7 +182,7 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 // row. The feeder computes the keys and the arguments of the rows that it
 // takes from the batch first, for all of them, and then adds each row of
 // Sel in order, so that a row that fails fails at its place.
-func (fd *colFeeder) batch(b *access.ColBatch, cond opt.Val[bind.EvalExpr], eval *colpart.Bitset) error {
+func (fd *colFeeder) batch(b *colscan.ColBatch, cond opt.Val[bind.EvalExpr], eval *colpart.Bitset) error {
 	r, n, env := fd.r, fd.n, fd.env
 	fast := fd.load(b)
 	var taken colpart.Selection
@@ -235,7 +236,7 @@ func (fd *colFeeder) batch(b *access.ColBatch, cond opt.Val[bind.EvalExpr], eval
 // load sets the Vec of each column that a key or an argument reads, and
 // returns false when the batch does not hold one of them, or the feeder
 // takes no value from a batch.
-func (fd *colFeeder) load(b *access.ColBatch) bool {
+func (fd *colFeeder) load(b *colscan.ColBatch) bool {
 	if !fd.fast {
 		return false
 	}
@@ -353,5 +354,5 @@ func (fd *colFeeder) cell(slot, i int) (types.Value, error) {
 	if v.Nulls.Test(i) {
 		return types.Null(), nil
 	}
-	return access.VecValue(fd.def[slot], v, i)
+	return colscan.VecValue(fd.def[slot], v, i)
 }

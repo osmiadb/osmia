@@ -3,6 +3,9 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 	"testing"
 
@@ -18,7 +21,7 @@ import (
 // uniqueTable returns the table public.items (id INT64, u Nullable(INT64),
 // a INT64, b Nullable(INT64), s INT64), PRIMARY KEY (id), UNIQUE uq_u (u),
 // UNIQUE uq_ab (a, b), INDEX (s).
-func uniqueTable(t *testing.T) Table {
+func uniqueTable(t *testing.T) codec.Table {
 	t.Helper()
 	nullInt, err := types.NullableOf(types.Of(types.Int64))
 	if err != nil {
@@ -48,11 +51,11 @@ func uniqueTable(t *testing.T) Table {
 	if _, err := def.AddIndex(5); err != nil {
 		t.Fatal(err)
 	}
-	return Prepare(catalog.TableRef{Def: def, Name: "public.items"})
+	return codec.Prepare(catalog.TableRef{Def: def, Name: "public.items"})
 }
 
 // uniqueKey returns the key of the UNIQUE constraint name of tbl.
-func uniqueKey(t *testing.T, tbl Table, name string) catalog.Key {
+func uniqueKey(t *testing.T, tbl codec.Table, name string) catalog.Key {
 	t.Helper()
 	for _, u := range tbl.Def.Uniques {
 		if u.Name == name {
@@ -83,7 +86,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 	var rows []row
 	add := func(id int64, u types.Value, a int64, b types.Value) {
 		r := encoded(t, tbl, []types.Value{types.Int64Value(id), u, types.Int64Value(a), b, types.Int64Value(id % 3)})
-		if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
+		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: r}); err != nil {
 			t.Fatal(err)
 		}
 		rows = append(rows, row{id: id, rowID: uint64(r.RowID()), u: u, a: a, b: b})
@@ -179,7 +182,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 				e, want = NotPred{Child: leaf}, isFalse
 			}
 			m.resetCounters()
-			res, err := EvalBitmap(TransactionalScan(m, m), statement(t), tbl, e)
+			res, err := EvalBitmap(source.TransactionalScan(m, m), statement(t), tbl, e)
 			if err != nil {
 				t.Fatalf("%s (NOT %v): %v", c.name, not, err)
 			}
@@ -242,7 +245,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 		}},
 	} {
 		m.resetCounters()
-		res, err := EvalBitmap(TransactionalScan(m, m), statement(t), tbl, UniquePred{Key: ab, Source: namedSource("uq_ab"), Match: KeyMatchRange{Range: c.rng}})
+		res, err := EvalBitmap(source.TransactionalScan(m, m), statement(t), tbl, UniquePred{Key: ab, Source: namedSource("uq_ab"), Match: KeyMatchRange{Range: c.rng}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,7 +265,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 	}
 
 	// A leaf of several columns under NOT is a defect of the plan.
-	_, err := EvalBitmap(TransactionalScan(m, m), statement(t), tbl, NotPred{Child: UniquePred{
+	_, err := EvalBitmap(source.TransactionalScan(m, m), statement(t), tbl, NotPred{Child: UniquePred{
 		Key:    ab,
 		Source: namedSource("uq_ab"),
 		Match:  KeyMatchRange{Range: Range{Key: ab, Columns: []Column{{Equal: [][]types.Value{{i64(1)}}}, {Equal: [][]types.Value{{i64(2)}}}}}},
@@ -361,7 +364,7 @@ func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
 	if _, err := def.AddUnique("t_u_key", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
-	tbl := Prepare(catalog.TableRef{Def: def, Name: "public.t"})
+	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.t"})
 	m := newPageMemTxn()
 	acct := statementAccount(t)
 	for _, r := range [][]types.Value{
@@ -369,11 +372,11 @@ func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
 		{types.Int64Value(2), types.Null()},
 		{types.Int64Value(3), types.Int64Value(30)},
 	} {
-		row, err := Encode(tbl, r)
+		row, err := codec.Encode(tbl, r)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := Apply(m, acct, &tbl, "VALUES", Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(m, acct, &tbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -387,7 +390,7 @@ func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
 		{name: "an empty range", pred: UniqueTargetPred{Key: key, Match: KeyMatchEmptyNullUnknown{}}, want: []int64{1, 3}},
 	} {
 		scope := acct.Scope()
-		truePKs, falsePKs, err := evalUniqueTargetPKs(TransactionalScan(m, m), acct, scope, tbl, c.pred, true, true, nil)
+		truePKs, falsePKs, err := evalUniqueTargetPKs(source.TransactionalScan(m, m), acct, scope, tbl, c.pred, true, true, nil)
 		scope.Release()
 		if err != nil {
 			t.Fatal(err)

@@ -13,7 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -48,7 +48,7 @@ func dlqTestTenant(tn string) keyspace.Tenant {
 }
 
 func dlqTestEventBytes(typ, payload string) []byte {
-	data, err := access.EncodeEventColumns(workload.EventDecodeColumns, []types.Value{types.StringValue(typ), types.BytesValue(payload)})
+	data, err := codec.EncodeEventColumns(workload.EventDecodeColumns, []types.Value{types.StringValue(typ), types.BytesValue(payload)})
 	if err != nil {
 		panic(err)
 	}
@@ -392,7 +392,7 @@ func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		payload, err := access.EncodeEventColumns(schema.Columns, []types.Value{types.Null(), types.StringValue("t"), types.BytesValue("e1.0;")})
+		payload, err := codec.EncodeEventColumns(schema.Columns, []types.Value{types.Null(), types.StringValue("t"), types.BytesValue("e1.0;")})
 		if err != nil {
 			t.Fatal(err)
 		}

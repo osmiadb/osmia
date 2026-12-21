@@ -19,7 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -236,7 +236,7 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	originBytes, err := access.OriginDefaultIdent(catalog.KindTable, "public.al", dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), addedCol, originTV)
+	originBytes, err := codec.OriginDefaultIdent(catalog.KindTable, "public.al", dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), addedCol, originTV)
 	if err != nil {
 		t.Fatal(err)
 	}

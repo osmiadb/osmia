@@ -2,6 +2,9 @@ package access
 
 import (
 	"bytes"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"slices"
 	"testing"
 
@@ -46,8 +49,8 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	targets := Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
-	origins := Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
+	targets := codec.Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
+	origins := codec.Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
 	tx := newBitmapMemTxn()
 	acct := statement(t)
 
@@ -59,7 +62,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 		{types.Int64Value(5), types.Int64Value(30)},
 		{types.Int64Value(6), types.Null()},
 	} {
-		if err := Apply(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,12 +79,12 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 		{types.Int64Value(8), types.Int64Value(6)},
 		{types.Int64Value(9), types.Null()},
 	} {
-		if err := Apply(tx, acct, &origins, "VALUES", Change{New: encoded(t, origins, r)}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, r)}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	hop := scanplan.LinkHop[Table, catalog.ReadSource]{
+	hop := scanplan.LinkHop[codec.Table, catalog.ReadSource]{
 		Link:     catalog.Link{Columns: []catalog.ColumnID{2}},
 		Origin:   origins,
 		Target:   targets,
@@ -181,7 +184,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []int64
-			_, err := ScanCrossLinkPage(TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
+			_, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
 				Hop:          hop,
 				OrderIndexID: grpIdx,
 				Desc:         tc.desc,
@@ -190,7 +193,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 				Reverse:      tc.reverse,
 				Boundary:     tc.boundary,
 				ScanLimit:    PageScanNoLimit,
-			}, func(row Row, _ types.Value, _ int) (PageAction, error) {
+			}, func(row codec.Row, _ types.Value, _ int) (PageAction, error) {
 				got = append(got, row.Values[0].AsInt64())
 				return PageContinue, nil
 			})
@@ -213,7 +216,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 	i64 := types.Of(types.Int64)
 
-	build := func(t *testing.T, includeThirdMatch bool) (tx *bitmapMemTxn, origins Table, originRowPrefix []byte, opts CrossLinkPageOptions, lazyOpts CrossLinkPageOptions) {
+	build := func(t *testing.T, includeThirdMatch bool) (tx *bitmapMemTxn, origins codec.Table, originRowPrefix []byte, opts CrossLinkPageOptions, lazyOpts CrossLinkPageOptions) {
 		t.Helper()
 		targetsDef := catalog.NewTable(621)
 		for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "grp", Type: i64}} {
@@ -270,22 +273,22 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		targets := Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
-		filters := Prepare(catalog.TableRef{Def: filtersDef, Name: "public.filters"})
-		origins = Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
+		targets := codec.Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
+		filters := codec.Prepare(catalog.TableRef{Def: filtersDef, Name: "public.filters"})
+		origins = codec.Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
 		tx = newBitmapMemTxn()
 		acct := statement(t)
 
-		if err := Apply(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
 			t.Fatal(err)
 		}
 		// 9 matching filters (flag=1) vs 2-3 local matching origins so prepareAdaptiveLinks keeps lazyProbes lazy.
 		for id := int64(1); id <= 9; id++ {
-			if err := Apply(tx, acct, &filters, "VALUES", Change{New: encoded(t, filters, []types.Value{types.Int64Value(id), types.Int64Value(1)})}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &filters, "VALUES", rowwrite.Change{New: encoded(t, filters, []types.Value{types.Int64Value(id), types.Int64Value(1)})}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := Apply(tx, acct, &filters, "VALUES", Change{New: encoded(t, filters, []types.Value{types.Int64Value(10), types.Int64Value(0)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &filters, "VALUES", rowwrite.Change{New: encoded(t, filters, []types.Value{types.Int64Value(10), types.Int64Value(0)})}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -297,12 +300,12 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			originRows = append(originRows, []types.Value{types.Int64Value(3), types.Int64Value(1), types.Int64Value(2), types.Int64Value(1)})
 		}
 		for _, r := range originRows {
-			if err := Apply(tx, acct, &origins, "VALUES", Change{New: encoded(t, origins, r)}); err != nil {
+			if err := rowwrite.Apply(tx, acct, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, r)}); err != nil {
 				t.Fatal(err)
 			}
 		}
 
-		originKT, err := keyTenant(origins.Def, origins.Tenant)
+		originKT, err := codec.KeyTenant(origins.Def, origins.Tenant)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -311,7 +314,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		hop := scanplan.LinkHop[Table, catalog.ReadSource]{
+		hop := scanplan.LinkHop[codec.Table, catalog.ReadSource]{
 			Link:   catalog.Link{Columns: []catalog.ColumnID{2}},
 			Origin: origins,
 			Target: targets,
@@ -328,7 +331,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			Where:        EqPred{IndexID: keepIdx, Value: types.Int64Value(1)},
 			LazyLinks: []AdaptiveLinkPred{{
 				Link: BitmapLinkExpr{
-					Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
+					Hops: []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{
 						Origin: origins,
 						Target: filters,
 						Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: fidIdx}}},
@@ -372,7 +375,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 
 			// Measure baseline bytes for emitting only the first row via PageStop.
 			tx.resetCounters()
-			stopRes, err := ScanCrossLinkPage(TransactionalScan(tx, tx), statement(t), origins, opts, func(_ Row, _ types.Value, _ int) (PageAction, error) {
+			stopRes, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), statement(t), origins, opts, func(_ codec.Row, _ types.Value, _ int) (PageAction, error) {
 				return PageStop, nil
 			})
 			if err != nil {
@@ -381,7 +384,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 
 			tx.resetCounters()
 			var gotIDs []int64
-			res, err := ScanCrossLinkPage(TransactionalScan(tx, tx), statement(t), origins, opts, func(row Row, _ types.Value, _ int) (PageAction, error) {
+			res, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), statement(t), origins, opts, func(row codec.Row, _ types.Value, _ int) (PageAction, error) {
 				gotIDs = append(gotIDs, row.Values[0].AsInt64())
 				return PageLookahead, nil
 			})

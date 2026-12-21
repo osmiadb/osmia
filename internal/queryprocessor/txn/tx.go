@@ -72,7 +72,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -1134,94 +1133,6 @@ type State interface {
 // Require adds the precondition p of the commit.
 func (t *Tx) Require(p Precondition) {
 	t.occ.preconditions = append(t.occ.preconditions, Required{Precondition: p, Step: t.step})
-}
-
-// UseTable records that a statement of t used the definition of the table
-// id, whose namespace has the name schema, and which has the name object.
-// The commit of t conflicts when an entry after the snapshot of t dropped
-// the table, or changed its definition, and t wrote. The conflict names the
-// table.
-func (t *Tx) UseTable(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
-	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: schema, Object: object, FullIdent: nameIdent})
-}
-
-// UseType records that a statement of t used the nominal type id, whose
-// namespace has the name schema, and which has the name object. The commit of
-// t conflicts when an entry after the snapshot of t dropped the type and t
-// wrote. The conflict names the type (objectType="TYPE",
-// objectName="<schema>.<object>").
-func (t *Tx) UseType(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
-	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectNominalType, Schema: schema, Object: object, FullIdent: nameIdent})
-}
-
-// UseLink records that a statement of t traversed or checked the LINK link
-// of table, a table, a Stream, or a Queue, whose name with its namespace is
-// tableName and link name is linkName. When t wrote and a commit after the snapshot dropped the link,
-// BuildAgain conflicts naming the link (objectType="LINK",
-// objectName="<tableName>.<linkName>", with the namespace of the table).
-func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string, nameIdent dberr.Ident) {
-	k := usedLink{table: table, link: link}
-	if _, ok := t.schema.usedLinks[k]; ok {
-		return
-	}
-	if t.schema.usedLinks == nil {
-		t.schema.usedLinks = map[usedLink]struct{}{}
-	}
-	t.schema.usedLinks[k] = struct{}{}
-	t.sp.recordAddedUsedLink(k)
-	t.schema.linkUses = append(t.schema.linkUses, linkUse{
-		step:      t.step,
-		table:     table,
-		link:      link,
-		tableName: tableName,
-		linkName:  linkName,
-		nameIdent: nameIdent,
-	})
-}
-
-// ddlCheck is an end-of-DDL-transaction validation registered by a DDL
-// statement.
-type ddlCheck struct {
-	step int
-	fn   func(catalog.Reader) error
-}
-
-// DeferDDLCheck registers fn to run at the end of a DDL transaction against
-// the transaction's final catalog view before committing.
-func (t *Tx) DeferDDLCheck(fn func(catalog.Reader) error) {
-	t.schema.ddlChecks = append(t.schema.ddlChecks, ddlCheck{step: t.step, fn: fn})
-}
-
-// RunDDLChecks runs all deferred DDL checks in registration order against
-// t.Catalog(). If a check fails, it returns the step that registered it and
-// its error.
-func (t *Tx) RunDDLChecks() (int, error) {
-	if len(t.schema.ddlChecks) == 0 {
-		return 0, nil
-	}
-	c := t.Catalog()
-	for _, chk := range t.schema.ddlChecks {
-		if err := chk.fn(c); err != nil {
-			return chk.step, err
-		}
-	}
-	return 0, nil
-}
-
-// use records that a statement of t used the definition of the object id,
-// which has the name name.
-func (t *Tx) use(id catalog.ObjectID, name catalog.ReadName) {
-	if _, ok := t.schema.used[id]; ok {
-		return
-	}
-	if t.schema.used == nil {
-		t.schema.used = map[catalog.ObjectID]struct{}{}
-	}
-	t.schema.used[id] = struct{}{}
-	t.sp.recordAddedUsed(id)
-	name.Definition = true
-	t.occ.reads.names = append(t.occ.reads.names, name)
-	t.schema.definitions = append(t.schema.definitions, pointRead(t.step, int32(len(t.occ.reads.names)), catalog.DescriptorKey(id)))
 }
 
 // NewObjectID returns an object ID that the instance never gave. It is not a

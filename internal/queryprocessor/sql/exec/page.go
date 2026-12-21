@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -115,15 +116,14 @@ func validateExplainPageToken(p *plan.Explain, env *bind.Env, page PageRequest) 
 	if !ok {
 		return invalidPageToken()
 	}
-	sel, err := selectBranch(sel, env)
-	if err != nil {
+	if sel, err := selectBranch(sel, env); err != nil {
+		return err
+	} else if sel.Page == nil {
+		return invalidPageToken()
+	} else {
+		_, err = decodePageToken(page.Token, page.Fingerprint, sel.Page.Order)
 		return err
 	}
-	if sel.Page == nil {
-		return invalidPageToken()
-	}
-	_, err = decodePageToken(page.Token, page.Fingerprint, sel.Page.Order)
-	return err
 }
 
 // pageKind is the way that a paginated SELECT reads its pages. It decides
@@ -230,7 +230,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 		}
 	case tableHeapPage, pageKinds:
 	}
-	return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
+	return r.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
 		return r.scanWhere(pp.Scan, pp.Where, env, fn)
 	}, tokOpt, page, env, out)
 }
@@ -330,7 +330,7 @@ type pageScan func(reverse bool, fn pageRowFunc) (access.PageScanResult, error)
 // The scan chooses for the semi-joins of where in env, by the rows of the
 // page in its direction.
 func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.ReadSource, where access.BitmapPredicate, semis []*semiDriver, lazyLinks []access.AdaptiveLinkPred, boundary *access.PageBoundary, page PageRequest, nonNullKey bool, env *bind.Env) pageScan {
-	return func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+	return func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts := access.PageScanOptions{
 			Reverse:    reverse,
 			Boundary:   boundary,
@@ -366,13 +366,13 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToke
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
-		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
+		return r.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
 			err := r.scanEvents(sp.Scan, rng, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return err
 				}
-				more, err := fn(access.Row{Values: values}, account.ValuesMemorySize(values))
+				more, err := fn(codec.Row{Values: values}, account.ValuesMemorySize(values))
 				if err == nil && !more {
 					err = errEnough
 				}
@@ -407,10 +407,10 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToke
 	if hasTok {
 		opts.Boundary = opt.Some(access.StreamBoundary{Seq: ids.StreamSeq(tok.values[sp.SeqKey].AsUint64()), Inclusive: tok.inclusive})
 	}
-	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
 		return access.ScanStreamPage(r.tx.eventSource(), sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
-			return fn(access.Row{Values: values}, size)
+			return fn(codec.Row{Values: values}, size)
 		})
 	}
 	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
@@ -422,10 +422,10 @@ func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, rng access.StreamRange, t
 	if tok, hasTok := tokOpt.Get(); hasTok {
 		opts.Boundary = opt.Some(access.StreamBoundary{Seq: ids.StreamSeq(tok.values[sp.SeqKey].AsUint64()), At: ids.EpochMicros(tok.values[sp.VisibleKey].AsTimestamp().Micros()), Inclusive: tok.inclusive})
 	}
-	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
+	scan := func(reverse bool, fn func(row codec.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
 		return access.ScanScheduledPage(r.tx.eventSource(), sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
-			return fn(access.Row{Values: values}, size)
+			return fn(codec.Row{Values: values}, size)
 		})
 	}
 	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
@@ -532,7 +532,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, tokOpt opt.Val[d
 
 // pageRowFunc takes one row of a page, of the size size in bytes, and says
 // how the read goes on.
-type pageRowFunc = func(row access.Row, size int) (access.PageAction, error)
+type pageRowFunc = func(row codec.Row, size int) (access.PageAction, error)
 
 // pageRead reads the rows of a page in the direction of the page, passes
 // each to fn, and says how the read ended.
@@ -583,7 +583,7 @@ func (r *run) drivePage(pp *plan.PagePlan, read pageRead, tokOpt opt.Val[decoded
 		rows, orderVals   [][]types.Value
 		sizes             []int
 	)
-	end, err := read(func(row access.Row, size int) (access.PageAction, error) {
+	end, err := read(func(row codec.Row, size int) (access.PageAction, error) {
 		ok, err := holds(pp.Where, row.Values, env)
 		if err != nil {
 			return access.PageStop, err
@@ -942,7 +942,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, to
 		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, remWhere, semis, env, r.crossLinkPageCount(pp.Scan, opts)); err != nil {
 			return pageEnd{}, err
 		}
-		res, err := access.ScanCrossLinkPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
+		res, err := access.ScanCrossLinkPage(r.tx.scanSource(), r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
 			return fn(row, size)
 		})
 		return bitmapPageEnd(res), err
@@ -1234,7 +1234,7 @@ func (r *run) splitOrderWhere(where plan.BitmapPredicate, orderIndexID catalog.I
 // statement_memory remains O(page_size). It passes the rows of the page to
 // out in the order of ORDER BY in either direction, sharing batched projection
 // with drivePage, and gives the tokens as drivePage does.
-func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, size int) (bool, error)) error, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row codec.Row, size int) (bool, error)) error, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	tok, hasTok := tokOpt.Get()
 	isPrev := hasTok && tok.isPrev
 	maxHeap := int64(page.Size) + 1
@@ -1244,7 +1244,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 
 	bounded := newPageHeap[struct{}](pp.Order, maxHeap, isPrev)
 
-	err := scan(func(row access.Row, size int) (bool, error) {
+	err := scan(func(row codec.Row, size int) (bool, error) {
 		keys, err := r.heldPageOrderKey(pp, row.Values, env)
 		if err != nil {
 			return false, err

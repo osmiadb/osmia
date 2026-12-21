@@ -21,7 +21,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -109,7 +111,7 @@ func (p *Projection) Purge(tableID ids.ObjectID, tn keyspace.Tenant) {
 // Seal copies the rows of the tenant tn of t whose Row IDs are above the
 // watermark, up to upTo, from state into a new file of Row Groups of rgRows
 // rows, and moves the watermark to upTo.
-func (p *Projection) Seal(t access.Table, tn keyspace.Tenant, upTo uint64, rgRows int, state State) error {
+func (p *Projection) Seal(t codec.Table, tn keyspace.Tenant, upTo uint64, rgRows int, state State) error {
 	return p.SealTenants(t, []keyspace.Tenant{tn}, []uint64{upTo}, rgRows, state)
 }
 
@@ -119,7 +121,7 @@ func (p *Projection) Seal(t access.Table, tn keyspace.Tenant, upTo uint64, rgRow
 // and moves the watermarks. A Row Group can hold the rows of several
 // tenants. The files of the table are in the order of the Columnar Store:
 // of the tenant part and the Row ID of their first rows.
-func (p *Projection) SealTenants(t access.Table, tns []keyspace.Tenant, upTo []uint64, rgRows int, state State) error {
+func (p *Projection) SealTenants(t codec.Table, tns []keyspace.Tenant, upTo []uint64, rgRows int, state State) error {
 	def := t.Def
 	id := def.ID
 	cols := projected(t)
@@ -169,7 +171,7 @@ func (p *Projection) SealTenants(t access.Table, tns []keyspace.Tenant, upTo []u
 
 // copyRows returns the rows of the tenant tn of t whose Row IDs are above
 // its watermark, up to upTo, from state.
-func (p *Projection) copyRows(t access.Table, tn keyspace.Tenant, upTo uint64, cols []column, state State) ([]row, error) {
+func (p *Projection) copyRows(t codec.Table, tn keyspace.Tenant, upTo uint64, cols []column, state State) ([]row, error) {
 	def := t.Def
 	id := def.ID
 	prefix, err := tablekey.TableRowPrefix(id, tn)
@@ -201,7 +203,7 @@ func (p *Projection) copyRows(t access.Table, tn keyspace.Tenant, upTo uint64, c
 		if err != nil {
 			return err
 		}
-		out := row{enc: bytes.Clone(enc), rowID: r, pk: bytes.Clone(pk), value: bytes.Clone(value), kvBytes: uint32(access.RowMemorySize(len(rowKey)+len(value), values)), values: make([]types.Value, len(cols))}
+		out := row{enc: bytes.Clone(enc), rowID: r, pk: bytes.Clone(pk), value: bytes.Clone(value), kvBytes: uint32(account.RowMemorySize(len(rowKey)+len(value), values)), values: make([]types.Value, len(cols))}
 		for i, c := range cols {
 			out.values[i] = values[c.pos]
 		}
@@ -214,7 +216,7 @@ func (p *Projection) copyRows(t access.Table, tn keyspace.Tenant, upTo uint64, c
 // MarkChanged marks each sealed row of the tenant tn of t whose row in
 // state is gone, or has another value than when the seal copied it: the
 // marks that the State Machine sets for the writes after a seal.
-func (p *Projection) MarkChanged(t access.Table, tn keyspace.Tenant, state State) error {
+func (p *Projection) MarkChanged(t codec.Table, tn keyspace.Tenant, state State) error {
 	def := t.Def
 	id := def.ID
 	wm, _ := p.ColumnarWatermark(id, tn)
@@ -267,7 +269,7 @@ type column struct {
 
 // projected returns the columns of t that the files hold, in the order of
 // their IDs.
-func projected(t access.Table) []column {
+func projected(t codec.Table) []column {
 	var out []column
 	for pos, c := range t.Def.Columns {
 		vt := c.Type.ValueType()
@@ -369,7 +371,7 @@ func bound(c column, v types.Value) (lo, hi []byte) {
 		hi, _ = colpart.StringUpperBound([]byte(v.AsString()))
 		return colpart.StringLowerBound([]byte(v.AsString())), hi
 	}
-	b, _ := access.ZoneValue(c.typ, v)
+	b, _ := colscan.ZoneValue(c.typ, v)
 	return b, b
 }
 

@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -29,7 +29,7 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 	var held, sorted, values, ids int64
 	span := catalog.RowSpan(tbl.ID)
 	err := tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
-		row, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
+		row, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
 		if err == nil && row[0].AsInt64() <= 25 {
 			r := int64(account.RowMemorySize(len(key)+len(value), row))
 			held += r

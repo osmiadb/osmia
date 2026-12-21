@@ -22,7 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -1003,7 +1003,7 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 		}
 		cols, _ := v.StreamColumns(d.Stream)
 		values := make([]types.Value, len(cols))
-		if err := access.DecodeEventColumnsInto(cols, nil, ev.Payload.Bytes(), values); err != nil {
+		if err := codec.DecodeEventColumnsInto(cols, nil, ev.Payload.Bytes(), values); err != nil {
 			return false, errors.Join(fmt.Errorf("the event %d of the stream %d: %w", d.Seq, d.Stream, err), v.Close())
 		}
 		tenant := opt.None[DeliveredTenant]()

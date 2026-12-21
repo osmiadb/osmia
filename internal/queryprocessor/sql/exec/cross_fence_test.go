@@ -11,8 +11,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -41,21 +42,21 @@ func fencedColWorld(t *testing.T) (*pageTestTxn, *colTestTxn) {
 	}
 	kv := newPageTestTxn(oneTable{t: tbl})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	insert := func(id string, first, n int64) access.Table {
-		at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	insert := func(id string, first, n int64) codec.Table {
+		at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 		at.Tenant = tenantKey(t, id)
 		for i := range n {
-			row, err := access.Encode(at, []types.Value{types.StringValue(id), types.Int64Value(first + i), types.Int64Value((first + i) % 7)})
+			row, err := codec.Encode(at, []types.Value{types.StringValue(id), types.Int64Value(first + i), types.Int64Value((first + i) % 7)})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+			if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		return at
 	}
-	var at access.Table
+	var at codec.Table
 	var sealed []keyspace.Tenant
 	for i, id := range []string{"a", "b", "c", "d"} {
 		at = insert(id, int64(1000*i), 300)

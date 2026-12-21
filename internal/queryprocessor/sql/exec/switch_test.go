@@ -7,7 +7,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -37,15 +38,15 @@ var (
 func switchTxn(t *testing.T) (*pageTestTxn, *catalog.Table) {
 	t.Helper()
 	tbl := makePageTestTable(t)
-	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	atbl := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	for _, r := range switchRows {
-		row, err := access.Encode(atbl, []types.Value{types.Int64Value(r[0]), types.Int64Value(r[1]), types.StringValue("")})
+		row, err := codec.Encode(atbl, []types.Value{types.Int64Value(r[0]), types.Int64Value(r[1]), types.StringValue("")})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acct, &atbl, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

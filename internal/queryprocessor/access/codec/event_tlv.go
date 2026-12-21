@@ -1,0 +1,111 @@
+package codec
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// EncodeEventColumns returns the bytes of the typed columns of an event:
+// row has a value for each column of cols, the columns of the EventSchema of
+// the event, in their order. It fails when a value does not fit its column.
+// It checks no CHECK constraint and no limit of the size of an event.
+func EncodeEventColumns(cols []catalog.Column, row []types.Value) ([]byte, error) {
+	if len(row) != len(cols) {
+		return nil, fmt.Errorf("encode the columns of an event: the event has %d values, and the definition has %d columns", len(row), len(cols))
+	}
+	var out []byte
+	for _, pos := range byColumnID(cols) {
+		c, v := cols[pos], row[pos]
+		if v.IsNull() {
+			if !allowsNull(c) {
+				return nil, fmt.Errorf("encode the columns of an event: the column %q does not allow NULL, and the value is NULL", c.Name)
+			}
+		} else if err := c.Type.Check(v); err != nil {
+			return nil, fmt.Errorf("encode the columns of an event: the value of the column %q does not fit the type %s: %w", c.Name, c.Type, err)
+		}
+		out = appendField(out, c, v)
+	}
+	return out, nil
+}
+
+// DecodeEventColumnsInto decodes the columns of cols at the positions
+// project from data, the bytes that EncodeEventColumns made with the
+// columns of the same EventSchema at an earlier or the same version. It puts
+// the value of the column cols[project[i]] in out[i]; a nil project is each
+// column of cols in its order. A field of a column ID that cols does not
+// have is skipped, and a column without a field has the value that ADD
+// COLUMN gave to it. It fails when data is not such bytes, or when a column
+// of project has no field and ADD COLUMN did not add it.
+func DecodeEventColumnsInto(cols []catalog.Column, project []int, data []byte, out []types.Value) error {
+	if project == nil {
+		project = make([]int, len(cols))
+		for i := range project {
+			project[i] = i
+		}
+	}
+	if len(out) != len(project) {
+		return fmt.Errorf("decode the columns of an event: the projection has %d columns, and the output has %d values", len(project), len(out))
+	}
+	want := make([]bool, len(cols))
+	for _, pos := range project {
+		if pos < 0 || pos >= len(cols) {
+			return fmt.Errorf("decode the columns of an event: the projection has the position %d, and the definition has %d columns", pos, len(cols))
+		}
+		want[pos] = true
+	}
+	vals := make([]types.Value, len(cols))
+	seen := make([]bool, len(cols))
+	order := byColumnID(cols)
+	next := 0
+	var last uint64
+	for rest := data; len(rest) > 0; {
+		f, after, err := cutField(data, rest, last)
+		if err != nil {
+			return fmt.Errorf("decode the columns of an event: %w", err)
+		}
+		last, rest = f.id, after
+		for next < len(order) && uint64(cols[order[next]].ID) < f.id {
+			next++
+		}
+		if next == len(order) || uint64(cols[order[next]].ID) != f.id {
+			continue
+		}
+		pos := order[next]
+		if !want[pos] {
+			continue
+		}
+		v, err := decodeField(cols[pos], f.header == 0, f.payload)
+		if err != nil {
+			return fmt.Errorf("decode the columns of an event: the column %q: %w", cols[pos].Name, err)
+		}
+		vals[pos], seen[pos] = v, true
+	}
+	for i, pos := range project {
+		if !seen[pos] {
+			c := cols[pos]
+			if !c.HasOriginDefault {
+				return fmt.Errorf("decode the columns of an event: the event has no field of the column %q", c.Name)
+			}
+			v, err := originDefault(c)
+			if err != nil {
+				return fmt.Errorf("decode the columns of an event: the value of the events before the column %q: %w", c.Name, err)
+			}
+			vals[pos], seen[pos] = v, true
+		}
+		out[i] = vals[pos]
+	}
+	return nil
+}
+
+func byColumnID(cols []catalog.Column) []int {
+	pos := make([]int, len(cols))
+	for i := range pos {
+		pos[i] = i
+	}
+	slices.SortFunc(pos, func(a, b int) int { return cmp.Compare(cols[a].ID, cols[b].ID) })
+	return pos
+}

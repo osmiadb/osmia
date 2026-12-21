@@ -12,7 +12,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -159,7 +159,7 @@ func TestCheckTransactionsReportsAnEntryThatWritesAnotherDecimal(t *testing.T) {
 			if !ok || !catalog.RowSpan(tv.ID).Contains(p.Key) {
 				continue
 			}
-			row, err := access.Table{TableRef: catalog.TableRef{Def: tv}}.DecodeRow(p.Key, p.Value)
+			row, err := codec.Table{TableRef: catalog.TableRef{Def: tv}}.DecodeRow(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -168,7 +168,7 @@ func TestCheckTransactionsReportsAnEntryThatWritesAnotherDecimal(t *testing.T) {
 				t.Fatal(err)
 			}
 			row[1] = types.DecimalValue(d)
-			if _, p.Value, err = (access.Table{TableRef: catalog.TableRef{Def: tv}}).EncodeRow(row); err != nil {
+			if _, p.Value, err = (codec.Table{TableRef: catalog.TableRef{Def: tv}}).EncodeRow(row); err != nil {
 				t.Fatal(err)
 			}
 			mutations[i] = p
@@ -196,12 +196,12 @@ func TestCheckStateReportsANullInAFieldOfAStructThatDoesNotAllowNull(t *testing.
 		if !catalog.RowSpan(tv.ID).Contains([]byte(key)) {
 			continue
 		}
-		row, err := access.Table{TableRef: catalog.TableRef{Def: tv}}.DecodeRow([]byte(key), []byte(value))
+		row, err := codec.Table{TableRef: catalog.TableRef{Def: tv}}.DecodeRow([]byte(key), []byte(value))
 		if err != nil {
 			t.Fatal(err)
 		}
 		row[2] = types.StructValue([]types.Value{types.Null(), types.Null()})
-		_, out, err := access.Table{TableRef: catalog.TableRef{Def: &loose}}.EncodeRow(row)
+		_, out, err := codec.Table{TableRef: catalog.TableRef{Def: &loose}}.EncodeRow(row)
 		if err != nil {
 			t.Fatal(err)
 		}

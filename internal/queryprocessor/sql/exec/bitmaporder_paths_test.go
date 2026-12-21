@@ -23,6 +23,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -92,7 +95,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 		}
 	}
 	kv := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	rowOf := func(id int64, moved bool) pathRow {
 		r := pathRow{id: id, p: 2 + id%3, cents: (id*7919)%9973 - 4986, r: id, w: n - id, q: id % 500}
@@ -109,7 +112,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 		}
 		return r
 	}
-	encode := func(r pathRow) *access.Row {
+	encode := func(r pathRow) *codec.Row {
 		d, err := decimal.Parse(fmt.Sprintf("%d.%02d", r.cents/100, abs(r.cents%100)))
 		if r.cents < 0 && r.cents > -100 {
 			d, err = decimal.Parse(fmt.Sprintf("-0.%02d", -r.cents))
@@ -121,7 +124,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 		if r.u != nil {
 			u = types.Int64Value(*r.u)
 		}
-		row, err := access.Encode(at, []types.Value{types.Int64Value(r.id), types.Int64Value(r.p), types.DecimalValue(d), types.StringValue(r.s), types.Int64Value(r.r), u, types.Int64Value(r.w), types.Int64Value(r.q)})
+		row, err := codec.Encode(at, []types.Value{types.Int64Value(r.id), types.Int64Value(r.p), types.DecimalValue(d), types.StringValue(r.s), types.Int64Value(r.r), u, types.Int64Value(r.w), types.Int64Value(r.q)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,7 +133,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 	rows := make([]pathRow, n)
 	for id := range n {
 		rows[id] = rowOf(id, false)
-		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: encode(rows[id])}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -140,8 +143,8 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 		t.Fatal(err)
 	}
 	for _, id := range changed {
-		var old access.Row
-		if err := access.Scan(access.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
+		var old codec.Row
+		if err := access.Scan(source.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(r codec.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == id {
 				old = r
 				return false, nil
@@ -151,7 +154,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 			t.Fatal(err)
 		}
 		rows[id] = rowOf(id, true)
-		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{Old: &old, New: encode(rows[id])}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{Old: &old, New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -803,24 +806,24 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 		t.Fatal(err)
 	}
 	kv := newPageTestTxn(newMultiCatalog(namedTable{"targets", targets}, namedTable{"items", items}))
-	at := access.Prepare(catalog.TableRef{Def: targets, Name: "public.targets"})
-	it := access.Prepare(catalog.TableRef{Def: items, Name: "public.items"})
+	at := codec.Prepare(catalog.TableRef{Def: targets, Name: "public.targets"})
+	it := codec.Prepare(catalog.TableRef{Def: items, Name: "public.items"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	for id := int64(1); id <= 500; id++ {
 		flag := int64(1)
 		if id%5 == 0 {
 			flag = 0
 		}
-		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(flag)})
+		row, err := codec.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(flag)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	encode := func(r linkedRow) *access.Row {
-		row, err := access.Encode(it, []types.Value{types.Int64Value(r.id), types.Int64Value(r.p), types.Int64Value(r.d), types.Int64Value(r.r), types.Int64Value(r.id%500 + 1), types.StringValue(strings.Repeat("y", int(r.id*13%180)))})
+	encode := func(r linkedRow) *codec.Row {
+		row, err := codec.Encode(it, []types.Value{types.Int64Value(r.id), types.Int64Value(r.p), types.Int64Value(r.d), types.Int64Value(r.r), types.Int64Value(r.id%500 + 1), types.StringValue(strings.Repeat("y", int(r.id*13%180)))})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -832,7 +835,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 		if id%5 == 0 {
 			rows[id].p = 1
 		}
-		if err := access.Apply(kv, acct, &it, "VALUES", access.Change{New: encode(rows[id])}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &it, "VALUES", rowwrite.Change{New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -842,8 +845,8 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 		t.Fatal(err)
 	}
 	for _, id := range changed {
-		var old access.Row
-		if err := access.Scan(access.TransactionalScan(kv, kv), acct, it, access.Range{Key: catalog.PKKey()}, nil, nil, func(r access.Row, _ int) (bool, error) {
+		var old codec.Row
+		if err := access.Scan(source.TransactionalScan(kv, kv), acct, it, access.Range{Key: catalog.PKKey()}, nil, nil, func(r codec.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == id {
 				old = r
 				return false, nil
@@ -853,7 +856,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 			t.Fatal(err)
 		}
 		rows[id].d = 400 + id%7
-		if err := access.Apply(kv, acct, &it, "VALUES", access.Change{Old: &old, New: encode(rows[id])}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &it, "VALUES", rowwrite.Change{Old: &old, New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}

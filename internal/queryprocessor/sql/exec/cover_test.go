@@ -12,7 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -318,7 +318,7 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 	// stored returns the working-memory body size of the row with the primary
 	// key id.
 	stored := func(id types.Value) int {
-		tbl := access.Table{TableRef: catalog.TableRef{Def: c.tbl}, Tenant: x}
+		tbl := codec.Table{TableRef: catalog.TableRef{Def: c.tbl}, Tenant: x}
 		key, err := tbl.RowKey([]types.Value{id})
 		if err != nil {
 			t.Fatal(err)

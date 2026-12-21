@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -83,7 +86,7 @@ import (
 // encoded values: a value of a fixed width counts its width, NULL too. A
 // heap that orders the rows of one value of <col> by the primary key alone
 // holds the primary key of each candidate, and counts its bytes. The
-// .cpart files can skip a Row Group whose values on the first column that
+// .cpart files can skip a codec.Row Group whose values on the first column that
 // the heap orders by cannot come before the last entry of a full heap, and
 // a row of the files whose value comes after that entry, only when every
 // such value has a fixed width, so the scan charges the same sizes with or
@@ -91,8 +94,8 @@ import (
 // candidate of the selection before is skipped with any width: no
 // selection charges it. The files compare these values as they hold them,
 // before the scan encodes them, and read no chunk of the primary keys and
-// the sizes of the rows, and no chunk of the Row IDs of rows with
-// consecutive Row IDs.
+// the sizes of the rows, and no chunk of the codec.Row IDs of rows with
+// consecutive codec.Row IDs.
 
 // SparseOrderDenom is the share of the row IDs that the tenant has used,
 // as one in SparseOrderDenom, below which the candidates of WHERE take
@@ -128,7 +131,7 @@ const (
 // orderCol is one ORDER BY column of an orderScan, in the direction of the
 // walk.
 type orderCol struct {
-	spec       bitmapIndexSpec
+	spec       codec.BitmapIndexSpec
 	valKind    tablekey.ValueKind
 	desc       bool
 	nullsFirst bool
@@ -152,7 +155,7 @@ const (
 // keyPlaceOf returns the place of the column col in the primary key of t,
 // and the values of the columns of the primary key before it when it leads
 // the key: those of the tenant column.
-func keyPlaceOf(t Table, col catalog.ColumnID) (keyPlace, []types.Value, error) {
+func keyPlaceOf(t codec.Table, col catalog.ColumnID) (keyPlace, []types.Value, error) {
 	def := t.Def
 	if !slices.Contains(def.PrimaryKey.Columns, col) {
 		return keyNone, nil, nil
@@ -163,7 +166,7 @@ func keyPlaceOf(t Table, col catalog.ColumnID) (keyPlace, []types.Value, error) 
 		case id == col:
 			return keyLeads, lead, nil
 		case def.HasTenant() && id == def.TenantColumn:
-			v, err := t.tenantValue()
+			v, err := tenantValue(t)
 			if err != nil {
 				return keyNone, nil, err
 			}
@@ -178,7 +181,7 @@ func keyPlaceOf(t Table, col catalog.ColumnID) (keyPlace, []types.Value, error) 
 // orderScan is one scan of ScanBitmapPage.
 type orderScan struct {
 	GroupOrderWalker
-	t         Table
+	t         codec.Table
 	opts      BitmapPageOptions
 	kt        keyspace.Tenant
 	tableID   ids.ObjectID
@@ -191,13 +194,13 @@ type orderScan struct {
 	keyLead []types.Value
 	// bThen holds the encoded boundary values of ThenBy.
 	bThen       [][]byte
-	whereBM     *bitmap.RoaringBitmap
+	whereBM     *trackedbm.Bitmap
 	probes      []*lazyLinkProbe
 	extraBM     *BitmapEvalResult
-	extraNullBM *bitmap.RoaringBitmap
+	extraNullBM *trackedbm.Bitmap
 	cover       *bitmapCover
 	byRowID     bool
-	fn          func(row Row, size int) (PageAction, error)
+	fn          func(row codec.Row, size int) (PageAction, error)
 	// rows counts the rows passed to fn.
 	rows uint64
 	// then holds the rows of the values of <col> whose ORDER BY columns
@@ -222,11 +225,11 @@ type orderScan struct {
 	lastOrder        types.Value
 }
 
-func newOrderScan(tx ScanSource, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
+func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *trackedbm.Bitmap, probes []*lazyLinkProbe, initial int64, fn func(row codec.Row, size int) (PageAction, error)) (*orderScan, error) {
 	if opts.ExtraNullWhere != nil && len(opts.ThenBy) > 0 {
 		return nil, fmt.Errorf("bitmap page scan on table %d: a scan with ExtraNullWhere orders by one index", t.Def.ID)
 	}
-	kt, err := keyTenant(t.Def, t.Tenant)
+	kt, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return nil, err
 	}
@@ -244,16 +247,16 @@ func newOrderScan(tx ScanSource, acct *account.Statement, t Table, opts BitmapPa
 	}
 	s.res.ScannedBytes = initial
 	col := func(id ids.IndexID, desc, nullsFirst bool, src catalog.ReadSource) error {
-		spec, err := bitmapIndexByID(t.Def, id)
+		spec, err := codec.BitmapIndexByID(t.Def, id)
 		if err != nil {
 			return err
 		}
-		if spec.isArray {
-			return fmt.Errorf("bitmap page scan on table %d: index %s is an Array column", t.Def.ID, spec.what)
+		if spec.IsArray() {
+			return fmt.Errorf("bitmap page scan on table %d: index %s is an Array column", t.Def.ID, spec.What)
 		}
-		valKind, ok := keyKinds[spec.colType.ValueType().Kind()]
+		valKind, ok := codec.KeyKindOf(spec.ColType.ValueType().Kind())
 		if !ok {
-			return fmt.Errorf("bitmap page scan on table %d: unsupported column type %s", t.Def.ID, spec.colType)
+			return fmt.Errorf("bitmap page scan on table %d: unsupported column type %s", t.Def.ID, spec.ColType)
 		}
 		if opts.Reverse {
 			desc, nullsFirst = !desc, !nullsFirst
@@ -270,13 +273,13 @@ func newOrderScan(tx ScanSource, acct *account.Statement, t Table, opts BitmapPa
 		}
 	}
 	s.pkDesc = opts.PKDesc != opts.Reverse
-	if s.key, s.keyLead, err = keyPlaceOf(t, t.Def.Columns[s.cols[0].spec.colPos].ID); err != nil {
+	if s.key, s.keyLead, err = keyPlaceOf(t, t.Def.Columns[s.cols[0].spec.ColPos].ID); err != nil {
 		return nil, err
 	}
 	if s.rowPrefix, err = tablekey.TableRowPrefix(s.tableID, kt); err != nil {
 		return nil, err
 	}
-	fwdPrefix, err := tablekey.IndexEntryPrefix(s.tableID, s.cols[0].spec.id, kt)
+	fwdPrefix, err := tablekey.IndexEntryPrefix(s.tableID, s.cols[0].spec.ID, kt)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +316,7 @@ func newOrderScan(tx ScanSource, acct *account.Statement, t Table, opts BitmapPa
 	if len(probes) == 0 && opts.ExtraNullWhere == nil {
 		given := make([]ids.IndexID, len(s.cols))
 		for i, c := range s.cols {
-			given[i] = c.spec.id
+			given[i] = c.spec.ID
 		}
 		if s.cover, err = newBitmapCover(t, kt, opts.Columns, opts.Where, given); err != nil {
 			return nil, err
@@ -336,14 +339,14 @@ func newOrderScan(tx ScanSource, acct *account.Statement, t Table, opts BitmapPa
 
 // encodedValue returns the encoding of the value v of the column of spec in
 // its bitmap index.
-func encodedValue(spec bitmapIndexSpec, v types.Value) ([]byte, error) {
+func encodedValue(spec codec.BitmapIndexSpec, v types.Value) ([]byte, error) {
 	if v.IsNull() {
-		return bitmapNullEncoded, nil
+		return codec.BitmapNullEncoded(), nil
 	}
-	if !keyHolds(spec.colType, v) {
-		return nil, fmt.Errorf("the index %s holds no such value of its type %s", spec.what, spec.colType)
+	if !keyHolds(spec.ColType, v) {
+		return nil, fmt.Errorf("the index %s holds no such value of its type %s", spec.What, spec.ColType)
 	}
-	kv, err := keyValue(spec.colType, v)
+	kv, err := codec.KeyValue(spec.ColType, v)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +376,7 @@ func (s *orderScan) run() error {
 			return err
 		}
 		if top {
-			return s.topK(s.whereBM, nil)
+			return s.topK(s.whereBM.Clone(), nil)
 		}
 		if s.opts.Want > 0 {
 			s.walked, s.walkScope = bitmap.NewRoaring(), s.acct.Scope()
@@ -420,13 +423,13 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 		size += account.RangeReadSize(lower, upper)
 	}
 	for _, c := range s.cols {
-		prefix, err := tablekey.BitmapReversePrefix(s.tableID, c.spec.id, s.kt)
+		prefix, err := tablekey.BitmapReversePrefix(s.tableID, c.spec.ID, s.kt)
 		if err != nil {
 			return err
 		}
 		size += account.ReverseBitmapReadSize(prefix, enc.EncodedLen())
 	}
-	if size > s.tx.remainingReadRecord() {
+	if size > s.tx.RemainingReadRecord() {
 		s.walked = nil
 		return nil
 	}
@@ -448,7 +451,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 func (s *orderScan) finish() error {
 	if s.then != nil {
 		for _, c := range s.cols[1:] {
-			if err := s.tx.recordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, s.then); err != nil {
+			if err := s.tx.RecordReadReverseBitmap(c.src, s.tableID, c.spec.ID, s.kt, s.then); err != nil {
 				return err
 			}
 		}
@@ -460,7 +463,7 @@ func (s *orderScan) finish() error {
 	if err != nil {
 		return err
 	}
-	values[s.cols[0].spec.colPos] = s.lastOrder
+	values[s.cols[0].spec.ColPos] = s.lastOrder
 	s.res.LastScannedRow = values
 	return nil
 }
@@ -502,13 +505,13 @@ func (s *orderScan) usedRowIDs() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	value, found, err := s.tx.lookup(key)
+	value, found, err := s.tx.Lookup(key)
 	if err != nil {
 		return 0, err
 	}
 	var used uint64
 	if found {
-		if used, err = DecodeRowIDCounter(value); err != nil {
+		if used, err = codec.DecodeRowIDCounter(value); err != nil {
 			return 0, err
 		}
 	}
@@ -669,7 +672,7 @@ func (s *orderScan) tableRow(rid ids.RowID, pk []byte) (key, value []byte, err e
 	key = make([]byte, len(s.rowPrefix)+len(pk))
 	copy(key, s.rowPrefix)
 	copy(key[len(s.rowPrefix):], pk)
-	value, found, err := s.tx.lookup(key)
+	value, found, err := s.tx.Lookup(key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -708,7 +711,7 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 			if err := s.take(g, mapBytes+int64(len(rowKey)+len(rowVal)), probeBytes); err != nil {
 				return err
 			}
-			if err := s.tx.recordReadKey(s.opts.RowSource, mapKey); err != nil {
+			if err := s.tx.RecordReadKey(s.opts.RowSource, mapKey); err != nil {
 				return err
 			}
 			var values []types.Value
@@ -722,7 +725,7 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 		}
 	}
 	var (
-		row    Row
+		row    codec.Row
 		size   int
 		rowKey []byte
 	)
@@ -741,18 +744,18 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 		if err != nil {
 			return err
 		}
-		row = Row{Values: values, key: key, rowID: id}
+		row = codec.NewRow(values, key, id, false, nil)
 	}
 	if err := s.take(g, mapBytes+int64(size), probeBytes); err != nil {
 		return err
 	}
 	if mapKey != nil {
-		if err := s.tx.recordReadKey(s.opts.RowSource, mapKey); err != nil {
+		if err := s.tx.RecordReadKey(s.opts.RowSource, mapKey); err != nil {
 			return err
 		}
 	}
 	if rowKey != nil {
-		if err := s.tx.recordReadKey(s.opts.RowSource, rowKey); err != nil {
+		if err := s.tx.RecordReadKey(s.opts.RowSource, rowKey); err != nil {
 			return err
 		}
 	}
@@ -761,10 +764,10 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 
 // emit passes the row of g to fn, with the value of <col> of g in the
 // values of the row from which the caller resumes.
-func (s *orderScan) emit(g *orderGroup, row Row, size int) error {
+func (s *orderScan) emit(g *orderGroup, row codec.Row, size int) error {
 	values := row.Values
 	var cursor []types.Value
-	if pos := s.cols[0].spec.colPos; g != nil && (s.opts.ExtraNullWhere == nil || !g.isNull) && !types.Equal(values[pos], g.orderVal) {
+	if pos := s.cols[0].spec.ColPos; g != nil && (s.opts.ExtraNullWhere == nil || !g.isNull) && !types.Equal(values[pos], g.orderVal) {
 		cursor = slices.Clone(values)
 		cursor[pos] = g.orderVal
 	}
@@ -773,7 +776,7 @@ func (s *orderScan) emit(g *orderGroup, row Row, size int) error {
 	} else {
 		s.setLast(values, g)
 	}
-	row.cursor = cursor
+	row = codec.NewRow(row.Values, row.Key(), row.RowID(), row.LacksLate(), cursor)
 	s.rows++
 	mode, err := s.fn(row, size)
 	if err != nil {
@@ -873,7 +876,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 	var span keyspace.Span
 	var err error
 	if s.key == keyLeads {
-		span, err = s.t.keySpan(append(slices.Clip(s.keyLead), g.orderVal))
+		span, err = s.t.KeySpan(append(slices.Clip(s.keyLead), g.orderVal))
 	} else {
 		span, err = tablekey.TableRowSpan(s.tableID, s.kt.Scope())
 	}
@@ -889,9 +892,9 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		case !s.pkDesc && incl:
 			from = key
 		case !s.pkDesc:
-			from = keyAfter(key)
+			from = codec.KeyAfter(key)
 		case incl:
-			to = keyAfter(key)
+			to = codec.KeyAfter(key)
 		default:
 			to = key
 		}
@@ -903,7 +906,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		}
 	}
 	visit := func(key, value []byte) error {
-		rid, _, err := decodeRowIDPrefix(s.t.Def.ID, value)
+		rid, _, err := codec.DecodeRowIDPrefix(s.t.Def.ID, value)
 		if err != nil {
 			return err
 		}
@@ -933,7 +936,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		if err := s.take(g, size, probeBytes); err != nil {
 			return err
 		}
-		if err := s.tx.recordReadKey(s.opts.RowSource, key); err != nil {
+		if err := s.tx.RecordReadKey(s.opts.RowSource, key); err != nil {
 			return err
 		}
 		values, id, err := s.t.DecodeRowWithID(key, value)
@@ -944,12 +947,12 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 			s.setLast(values, g)
 			return nil
 		}
-		return s.emit(g, Row{Values: values, key: bytes.Clone(key), rowID: id}, int(size))
+		return s.emit(g, codec.NewRow(values, bytes.Clone(key), id, false, nil), int(size))
 	}
 	if s.pkDesc {
-		err = s.tx.lookupRangeReverse(lo, hi, visit)
+		err = s.tx.LookupRangeReverse(lo, hi, visit)
 	} else {
-		err = s.tx.lookupRange(lo, hi, visit)
+		err = s.tx.LookupRange(lo, hi, visit)
 	}
 	if err != nil {
 		return err

@@ -356,7 +356,7 @@ func encodeSkipPageToken(isPrev, inclusive bool, fp [sha256.Size]byte, orderVal 
 // gives a longer token: a token holds the values of ORDER BY on a row, and
 // the row is a row of WHERE, whose key the account keeps within
 // account.PageOrderKeyMax, or a row that a page in the order of a key passes
-// over, whose values are values of keys of at most access.KeyMaxBytes. The
+// over, whose values are values of keys of at most codec.KeyMaxBytes. The
 // test of the size of the largest token of each pageKind derives the limit.
 // decodePageToken refuses a longer token before it decodes Base64, so a
 // request cannot make the server allocate the decoded bytes of a large

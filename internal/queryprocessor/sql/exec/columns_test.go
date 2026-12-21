@@ -23,6 +23,9 @@ type usedColumns struct {
 
 func (u *usedColumns) UseTable(catalog.ObjectID, string, string, dberr.Ident)                { u.tables++ }
 func (u *usedColumns) UseType(catalog.ObjectID, string, string, dberr.Ident)                 {}
+func (u *usedColumns) UseStream(catalog.ObjectID, string, string, dberr.Ident)               {}
+func (u *usedColumns) UseQueue(catalog.ObjectID, string, string, dberr.Ident)                {}
+func (u *usedColumns) UseSchedule(catalog.ObjectID, string, string, dberr.Ident)             {}
 func (u *usedColumns) UseLink(catalog.ObjectID, catalog.LinkID, string, string, dberr.Ident) {}
 func (u *usedColumns) DeferDDLCheck(func(catalog.Reader) error)                              {}
 
@@ -34,6 +37,10 @@ func (u *usedColumns) UseColumns(def *catalog.Table, schema, object string, _ db
 	u.use.Written = append(u.use.Written, use.Written...)
 	u.use.Defaults = append(u.use.Defaults, use.Defaults...)
 	u.use.Generated = append(u.use.Generated, use.Generated...)
+}
+func (u *usedColumns) UseStreamColumns(catalog.StreamRef, string, string, dberr.Ident, txn.ColumnUse) {
+}
+func (u *usedColumns) UseDeadLettersColumns(catalog.DeadLetters, string, string, dberr.Ident, txn.ColumnUse) {
 }
 
 // A statement records the columns of its table that it reads: the columns

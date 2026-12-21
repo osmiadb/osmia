@@ -3,6 +3,9 @@ package access
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"maps"
 	"slices"
 	"sort"
@@ -80,15 +83,15 @@ func (s *sortedTxn) Cursor() (txn.ReadCursor, error) { return rangeCursor{s}, ni
 // candidates each. The scan gives the rows in the order of the index.
 func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 	def, idxA, idxB := bitmapMemoryTestTable(t)
-	tbl := Prepare(catalog.TableRef{Def: def, Name: "public.t"})
+	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.t"})
 	m := newBitmapMemTxn()
 	const n = 100_000
-	var changes []Change
+	var changes []rowwrite.Change
 	for id := range int64(n) {
 		// b orders the rows in the reverse of their ids.
-		changes = append(changes, Change{New: encoded(t, tbl, []types.Value{types.Int64Value(id), types.Int64Value(1), types.Int64Value(n - id)}), N: int(id)})
+		changes = append(changes, rowwrite.Change{New: encoded(t, tbl, []types.Value{types.Int64Value(id), types.Int64Value(1), types.Int64Value(n - id)}), N: int(id)})
 		if len(changes) == 5000 || id == n-1 {
-			if err := Apply(m, statement(t), &tbl, "VALUES", changes...); err != nil {
+			if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", changes...); err != nil {
 				t.Fatal(err)
 			}
 			changes = changes[:0]
@@ -106,13 +109,13 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 	}
 	tx := newSortedTxn(m, prefix)
 	var got []int64
-	res, err := ScanBitmapPage(TransactionalScan(tx, tx), statement(t), tbl, BitmapPageOptions{
+	res, err := ScanBitmapPage(source.TransactionalScan(tx, tx), statement(t), tbl, BitmapPageOptions{
 		OrderIndexID: idxB,
 		Where:        EqPred{IndexID: idxA, Value: types.Int64Value(1)},
 		ScanLimit:    PageScanNoLimit,
 		Want:         10,
 		Residual:     true,
-	}, func(row Row, _ int) (PageAction, error) {
+	}, func(row codec.Row, _ int) (PageAction, error) {
 		if id := row.Values[0].AsInt64(); id%1000 == 999 {
 			got = append(got, id)
 		}

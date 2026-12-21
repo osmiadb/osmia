@@ -236,35 +236,93 @@ func sameExpression(a, b *catalog.Expression) bool {
 	return a.SQL == b.SQL
 }
 
-// UseColumns records that the statement that runs uses the columns of the
-// table def, whose namespace has the name schema, and which has the name
-// object, as use says. The statement also uses the definition of the table,
-// as UseTable records it.
-//
-// When t wrote, its commit conflicts on the definition of the table when a
-// change of the definition after the snapshot took away a column that a
-// statement read or wrote by its name, or changed a part of the definition
-// of a column that a statement used: its type, the DEFAULT that the
-// statement used, or the expression of the generated column that the
-// statement used. In the order of the commits, the statement runs after the
-// change, and fails, or gives another result. When t wrote rows of the
-// table, the condition of the commit that the table still exists, which a
-// WriteCondition is, also requires the columns that t wrote by their names:
-// the commit after a drop of one fails with OBJECT_NOT_FOUND, which names
-// the column, as the statement would, and t does not run again.
-func (t *Tx) UseColumns(def *catalog.Table, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
-	t.useColumns(def.ID, def.Columns, schema+"."+object, objectIdent, use)
+// UseTable records that a statement of t used the definition of the table
+// id, whose namespace has the name schema, and which has the name object.
+// The commit of t conflicts when an entry after the snapshot of t dropped
+// the table, or changed its definition, and t wrote. The conflict names the
+// table.
+func (t *Tx) UseTable(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
+	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: schema, Object: object, FullIdent: nameIdent})
 }
 
-// UseEventColumns records that the statement that runs uses the columns of
-// events, the events of the Stream or the Queue id, whose namespace has the
-// name schema, and which has the name object, as use says, as UseColumns
-// does for a table. The statement also uses the definition of the object,
-// as UseStream or UseQueue records it. The columns that t wrote by their
-// names are a condition of the commit when t wrote events of the object,
-// as the condition that the object still exists.
-func (t *Tx) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
-	t.useColumns(id, events.Columns, schema+"."+object, objectIdent, use)
+// UseType records that a statement of t used the nominal type id, whose
+// namespace has the name schema, and which has the name object. The commit of
+// t conflicts when an entry after the snapshot of t dropped the type and t
+// wrote. The conflict names the type (objectType="TYPE",
+// objectName="<schema>.<object>").
+func (t *Tx) UseType(id catalog.ObjectID, schema, object string, nameIdent dberr.Ident) {
+	useObject(t, id, catalog.ReadName{ObjectType: catalog.ObjectNominalType, Schema: schema, Object: object, FullIdent: nameIdent})
+}
+
+// useObject records that a statement of t used the definition of the object
+// id, which has the name name.
+func useObject(t *Tx, id catalog.ObjectID, name catalog.ReadName) {
+	if _, ok := t.schema.used[id]; ok {
+		return
+	}
+	if t.schema.used == nil {
+		t.schema.used = map[catalog.ObjectID]struct{}{}
+	}
+	t.schema.used[id] = struct{}{}
+	t.sp.recordAddedUsed(id)
+	name.Definition = true
+	t.occ.reads.names = append(t.occ.reads.names, name)
+	t.schema.definitions = append(t.schema.definitions, pointRead(t.step, int32(len(t.occ.reads.names)), catalog.DescriptorKey(id)))
+}
+
+// UseLink records that a statement of t traversed or checked the LINK link
+// of table, a table, a Stream, or a Queue, whose name with its namespace is
+// tableName and link name is linkName. When t wrote and a commit after the
+// snapshot dropped the link, BuildAgain conflicts naming the link
+// (objectType="LINK", objectName="<tableName>.<linkName>", with the namespace
+// of the table).
+func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string, nameIdent dberr.Ident) {
+	k := usedLink{table: table, link: link}
+	if _, ok := t.schema.usedLinks[k]; ok {
+		return
+	}
+	if t.schema.usedLinks == nil {
+		t.schema.usedLinks = map[usedLink]struct{}{}
+	}
+	t.schema.usedLinks[k] = struct{}{}
+	t.sp.recordAddedUsedLink(k)
+	t.schema.linkUses = append(t.schema.linkUses, linkUse{
+		step:      t.step,
+		table:     table,
+		link:      link,
+		tableName: tableName,
+		linkName:  linkName,
+		nameIdent: nameIdent,
+	})
+}
+
+// ddlCheck is an end-of-DDL-transaction validation registered by a DDL
+// statement.
+type ddlCheck struct {
+	step int
+	fn   func(catalog.Reader) error
+}
+
+// DeferDDLCheck registers fn to run at the end of a DDL transaction against
+// the transaction's final catalog view before committing.
+func (t *Tx) DeferDDLCheck(fn func(catalog.Reader) error) {
+	t.schema.ddlChecks = append(t.schema.ddlChecks, ddlCheck{step: t.step, fn: fn})
+}
+
+// RunDDLChecks runs all deferred DDL checks in registration order against
+// t.Catalog(). If a check fails, it returns the step that registered it and
+// its error.
+func (t *Tx) RunDDLChecks() (int, error) {
+	if len(t.schema.ddlChecks) == 0 {
+		return 0, nil
+	}
+	c := t.Catalog()
+	for _, chk := range t.schema.ddlChecks {
+		if err := chk.fn(c); err != nil {
+			return chk.step, err
+		}
+	}
+	return 0, nil
 }
 
 // schemaUseTracker tracks catalog definitions, truncations, column parts,
@@ -324,12 +382,49 @@ func (s *schemaUseTracker) clearTruncated(key []byte, sp *Savepoint) {
 	}
 }
 
-// useColumns records the use of the columns cols of the object id, whose
-// name with its namespace is name, as UseColumns says.
-func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string, objectIdent dberr.Ident, use ColumnUse) {
-	t.useParts(id, cols, byName, slices.Concat(use.Read, use.Written))
-	t.useParts(id, cols, byDefault, use.Defaults)
-	t.useParts(id, cols, byGenerated, use.Generated)
+// UseColumns records that the statement that runs uses the columns of the
+// table def, whose namespace has the name schema, and which has the name
+// object, as use says. The statement also uses the definition of the table,
+// as UseTable records it.
+//
+// When t wrote, its commit conflicts on the definition of the table when a
+// change of the definition after the snapshot took away a column that a
+// statement read or wrote by its name, or changed a part of the definition
+// of a column that a statement used: its type, the DEFAULT that the
+// statement used, or the expression of the generated column that the
+// statement used. In the order of the commits, the statement runs after the
+// change, and fails, or gives another result. When t wrote rows of the
+// table, the condition of the commit that the table still exists, which a
+// WriteCondition is, also requires the columns that t wrote by their names:
+// the commit after a drop of one fails with OBJECT_NOT_FOUND, which names
+// the column, as the statement would, and t does not run again.
+func (t *Tx) UseColumns(def *catalog.Table, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
+	useColumns(t, def.ID, def.Columns, schema+"."+object, objectIdent, use)
+}
+
+// UseStreamColumns records that the statement that runs uses the columns of
+// the events of ref, whose namespace has the name schema, and which has the
+// name object, as use says, as UseColumns does for a table. The statement
+// also uses the definition of the object, as UseStream or UseQueue records
+// it. The columns that t wrote by their names are a condition of the commit
+// when t wrote events of the object, as the condition that the object still
+// exists.
+func (t *Tx) UseStreamColumns(ref catalog.StreamRef, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
+	useColumns(t, ref.ID, ref.Events.Columns, schema+"."+object, objectIdent, use)
+}
+
+// UseDeadLettersColumns records that the statement that runs uses the columns
+// of the events of the DLQ or unsettled-event owner dl, whose event object's
+// namespace has the name schema and name is object, as use says, as
+// UseColumns does for a table.
+func (t *Tx) UseDeadLettersColumns(dl catalog.DeadLetters, schema, object string, objectIdent dberr.Ident, use ColumnUse) {
+	useColumns(t, dl.EventsObjectID, dl.Events.Columns, schema+"."+object, objectIdent, use)
+}
+
+func useColumns(t *Tx, id catalog.ObjectID, cols []catalog.Column, name string, objectIdent dberr.Ident, use ColumnUse) {
+	useParts(t, id, cols, byName, slices.Concat(use.Read, use.Written))
+	useParts(t, id, cols, byDefault, use.Defaults)
+	useParts(t, id, cols, byGenerated, use.Generated)
 	if len(use.Written) == 0 {
 		return
 	}
@@ -357,7 +452,7 @@ func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string,
 // columns of the object id, whose ID is in ids by the statement that runs.
 // t keeps each part of a column once, with the first statement that used
 // it.
-func (t *Tx) useParts(id catalog.ObjectID, cols []catalog.Column, p part, ids []catalog.ColumnID) {
+func useParts(t *Tx, id catalog.ObjectID, cols []catalog.Column, p part, ids []catalog.ColumnID) {
 	for _, c := range ids {
 		k := usedPart{table: id, column: c, part: p}
 		if _, ok := t.schema.usedParts[k]; ok {
@@ -488,9 +583,9 @@ func (c withColumns) Check(state State) error {
 	return nil
 }
 
-// definitionRead returns the read of the definition of the table id by the
-// statement step, as a conflict names it: the name that UseTable recorded
-// for the table.
+// definitionRead returns the read of the definition of the object id by the
+// statement step, as a conflict names it: the name that UseTable, UseType,
+// UseStream, UseQueue, or UseSchedule recorded for the object.
 func (t *Tx) definitionRead(id catalog.ObjectID, step int) Conflicted {
 	key := catalog.DescriptorKey(id)
 	for _, r := range t.schema.definitions {

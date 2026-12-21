@@ -11,7 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -45,7 +46,7 @@ func orderTable(t *testing.T, n, padBytes int) (*catalog.Table, *pageTestTxn) {
 		}
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
-	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	pad := types.StringValue(strings.Repeat("p", padBytes))
 	idList := make([]int64, n)
@@ -54,11 +55,11 @@ func orderTable(t *testing.T, n, padBytes int) (*catalog.Table, *pageTestTxn) {
 	}
 	slices.SortStableFunc(idList, func(a, b int64) int { return int(a%7) - int(b%7) })
 	for _, id := range idList {
-		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(id % 7), types.Int64Value(int64(n) - id), pad})
+		row, err := codec.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(id % 7), types.Int64Value(int64(n) - id), pad})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -177,7 +178,7 @@ func TestASortUnderALimitHoldsTheRowsOfTheLimit(t *testing.T) {
 // keys keep that order in both.
 func TestASortUnderALimitGivesTheFirstRowsOfTheSort(t *testing.T) {
 	tbl, tx := memTable(t, []catalog.Column{{Name: "s", Type: types.Of(types.Int64)}, {Name: "k", Type: types.Of(types.Int64)}}, nil)
-	at := access.Table{TableRef: catalog.TableRef{Def: tbl}}
+	at := codec.Table{TableRef: catalog.TableRef{Def: tbl}}
 	rng := rand.New(rand.NewPCG(31, 7))
 	const n = 60
 	for id := range int64(n) {

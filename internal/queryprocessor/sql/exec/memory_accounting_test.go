@@ -12,7 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -41,7 +41,7 @@ func memTable(t *testing.T, cols []catalog.Column, rows [][]types.Value) (*catal
 		t.Fatal(err)
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
-	at := access.Table{TableRef: catalog.TableRef{Def: tbl}}
+	at := codec.Table{TableRef: catalog.TableRef{Def: tbl}}
 	for _, row := range rows {
 		k, v, err := at.EncodeRow(row)
 		if err != nil {

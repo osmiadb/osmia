@@ -284,8 +284,8 @@ func keyShardWindow(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, 
 			lower = at
 		}
 	}
-	for lsn, ok := range h.MultiAssigned {
-		if !ok || !h.OnShard(lsn, shard) || lsn <= lower {
+	for _, lsn := range slices.Sorted(maps.Keys(h.MultiAssigned)) {
+		if !h.MultiAssigned[lsn] || !h.OnShard(lsn, shard) || lsn <= lower {
 			continue
 		}
 		d := h.CommitOp[lsn]
@@ -660,8 +660,8 @@ func CheckKeys(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, purge
 			checkReuseProbe(h, idx, f, p, b.tenant, b.key, shard, epochs, done)
 		}
 	}
-	for _, n := range tenants {
-		if n > 1 {
+	for _, k := range slices.Sorted(maps.Keys(tenants)) {
+		if tenants[k] > 1 {
 			f.RecordScene(checkcore.SceneSameKeyOtherTenant, 1)
 		}
 	}

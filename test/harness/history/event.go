@@ -268,7 +268,7 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 				return json.Marshal(invokeEntryEventWire{
 					eventHeaderWire: ev.headerWire(TypeInvoke),
 					Entry:           k.Entry,
-				})
+				}, json.Deterministic(true))
 			}
 		},
 		InvokeRequest: func(k InvokeRequestEvent) func() ([]byte, error) {
@@ -276,7 +276,7 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 				return json.Marshal(invokeRequestEventWire{
 					eventHeaderWire: ev.headerWire(TypeInvoke),
 					Request:         k.Request,
-				})
+				}, json.Deterministic(true))
 			}
 		},
 		Step: func(k StepEvent) func() ([]byte, error) {
@@ -285,7 +285,7 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 					eventHeaderWire: ev.headerWire(TypeStep),
 					Step:            k.Step,
 					CommitStep:      k.CommitStep,
-				})
+				}, json.Deterministic(true))
 			}
 		},
 		EndEntry: func(k EndEntryEvent) func() ([]byte, error) {
@@ -298,7 +298,7 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 					End:             endKindEntry,
 					LSN:             k.LSN,
 					Error:           k.Error,
-				})
+				}, json.Deterministic(true))
 			}
 		},
 		EndRequest: func(k EndRequestEvent) func() ([]byte, error) {
@@ -320,7 +320,7 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 					ErrorChangedCount: k.ErrorChangedCount,
 					ErrorStepIndex:    k.ErrorStepIndex,
 					Error:             k.Error,
-				})
+				}, json.Deterministic(true))
 			}
 		},
 	})()
@@ -724,7 +724,7 @@ func Ops(h []Event) ([]Op, error) {
 func WriteHistory(w io.Writer, h []Event) error {
 	bw := bufio.NewWriter(w)
 	for _, ev := range h {
-		b, err := json.Marshal(ev)
+		b, err := json.Marshal(ev, json.Deterministic(true))
 		if err != nil {
 			return fmt.Errorf("encode event %d of the history: %w", ev.Index, err)
 		}

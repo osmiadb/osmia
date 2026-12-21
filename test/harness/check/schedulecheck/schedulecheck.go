@@ -215,8 +215,8 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	at := ids.EpochMicrosOf(env.History.LeaderTime[lsn])
 	switch env.History.ShardOf[lsn] {
 	case shardmap.MetaID:
-		for name, id := range ch.ScheduleNames {
-			t := sc.track(id)
+		for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
+			t := sc.track(ch.ScheduleNames[name])
 			t.name = name
 			sc.byName[name] = append(sc.byName[name], t)
 		}
@@ -259,13 +259,13 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		}
 	}
 	touched := map[catalog.ObjectID]bool{}
-	for id := range puts {
+	for _, id := range slices.Sorted(maps.Keys(puts)) {
 		touched[id] = true
 	}
-	for id := range ticks {
+	for _, id := range slices.Sorted(maps.Keys(ticks)) {
 		touched[id] = true
 	}
-	for id := range ch.Schedules {
+	for _, id := range slices.Sorted(maps.Keys(ch.Schedules)) {
 		touched[id] = true
 	}
 	for _, id := range slices.Sorted(maps.Keys(touched)) {
@@ -281,8 +281,8 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			t.global = nil
 		}
 	}
-	for _, t := range sc.tracks {
-		sc.followLastCron(env, t)
+	for _, id := range slices.Sorted(maps.Keys(sc.tracks)) {
+		sc.followLastCron(env, sc.tracks[id])
 	}
 	return nil
 }
@@ -727,7 +727,7 @@ func (sc *Checker) CheckEnds(env Env) {
 			continue
 		}
 		for _, ts := range sc.byName[rc.Consumer] {
-			if slices.ContainsFunc(slices.Collect(maps.Keys(ts.manualWhilePaused)), func(id [16]byte) bool { return checkcore.EventIDText(id) == rc.Delivery.EventID }) {
+			if slices.ContainsFunc(slices.SortedFunc(maps.Keys(ts.manualWhilePaused), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }), func(id [16]byte) bool { return checkcore.EventIDText(id) == rc.Delivery.EventID }) {
 				sc.scenes[SceneScheduleTriggerWhilePaused]++
 			}
 		}
@@ -887,7 +887,8 @@ func (sc *Checker) CountLifeScheduleScenes(ends workload.LifeEnds) checkcore.Sce
 		if start.IsZero() || ends.Starts[k-1].IsZero() {
 			continue
 		}
-		for _, t := range sc.tracks {
+		for _, id := range slices.Sorted(maps.Keys(sc.tracks)) {
+			t := sc.tracks[id]
 			if k := slices.IndexFunc(t.fires, func(f scheduleFiring) bool { return f.at >= ids.EpochMicros(start.UnixMicro()) }); k >= 0 && t.fires[k].counted > 1 {
 				s[SceneScheduleMissedWhileStopped]++
 			}
@@ -906,7 +907,7 @@ func (sc *Checker) checkTickReads(env Env) {
 			continue
 		}
 		var name string
-		for n := range sc.byName {
+		for _, n := range slices.Sorted(maps.Keys(sc.byName)) {
 			if op.Request.Steps()[0].SQL == workload.UnsettledTicksSQL(n) {
 				name = n
 			}

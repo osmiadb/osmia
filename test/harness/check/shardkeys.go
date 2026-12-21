@@ -1,6 +1,8 @@
 package check
 
 import (
+	"strings"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
@@ -11,6 +13,16 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
+
+func compareShardTenant(a, b shardmap.Tenant) int {
+	if a.TypeID != b.TypeID {
+		if a.TypeID < b.TypeID {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.ID, b.ID)
+}
 
 type outboxParty interface {
 	outboxParty()

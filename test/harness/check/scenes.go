@@ -1,7 +1,9 @@
 package check
 
 import (
+	"cmp"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -599,8 +601,8 @@ func CountScenes(h []history.Event, commits []history.Commit) Scenes {
 	// not ended.
 	running := map[int]int{}
 	countStart := func(op, worker int) {
-		for _, w := range running {
-			if w != worker {
+		for _, id := range slices.Sorted(maps.Keys(running)) {
+			if running[id] != worker {
 				s[SceneOverlap]++
 				break
 			}
@@ -748,7 +750,8 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 		}
 		if op.Request.Method() == history.MethodExecuteTx || op.Request.Method() == history.MethodTransaction {
 			writes := writeKindsByTable(stmts)
-			for tbl, kinds := range writes {
+			for _, tbl := range slices.Sorted(maps.Keys(writes)) {
+				kinds := writes[tbl]
 				tableWrites = append(tableWrites, tableWrite{
 					worker: op.Worker, life: op.Request.Life, invoked: op.Invoked, end: end,
 					tenant: opTn, table: tbl,
@@ -881,7 +884,10 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 			}
 		}
 	}
-	for _, sp := range pageChains {
+	for _, ck := range slices.SortedFunc(maps.Keys(pageChains), func(a, b chainIDKey) int {
+		return cmp.Or(cmp.Compare(a.life, b.life), cmp.Compare(a.worker, b.worker), cmp.Compare(a.chain, b.chain))
+	}) {
+		sp := pageChains[ck]
 		if sp.pages < 2 {
 			continue
 		}
@@ -1108,7 +1114,7 @@ func hasMixedOptionalParams(st history.Step) bool {
 func partialOptional(stmt syntax.Statement, params []history.Value, stepParams map[string]history.StepRef) bool {
 	if len(stepParams) > 0 {
 		params = slices.Clone(params)
-		for k := range stepParams {
+		for _, k := range slices.Sorted(maps.Keys(stepParams)) {
 			if i, ok := sqlmodel.ParamIndex(k, len(params)); ok && params[i].IsOmitted() {
 				params[i] = history.NullValue()
 			}
@@ -1571,8 +1577,8 @@ func (c *TxChecker) countTenantTypeScenes() {
 			}
 		}
 	}
-	for _, types := range written {
-		if len(types) >= 2 {
+	for _, tid := range slices.Sorted(maps.Keys(written)) {
+		if len(written[tid]) >= 2 {
 			c.findings.RecordScene(SceneSameIDTenantTypes, 1)
 		}
 	}
@@ -1634,23 +1640,4 @@ func crossCorrelated(q *syntax.Query, scopes map[string]tableScope) bool {
 		}
 	}
 	return found
-}
-
-// unenforcedMissing reports whether the result r of a read of the load of
-// the tenant types has a row whose link without ENFORCED names a row that
-// does not exist: a column of the link, cfg or p, that is not NULL, and a
-// column label of the path that is NULL. A row of a target of such a link
-// always has a label.
-func unenforcedMissing(r history.StepResult) bool {
-	link := slices.IndexFunc(r.Columns, func(c history.Column) bool { return c.Name == "cfg" || c.Name == "p" })
-	label := slices.IndexFunc(r.Columns, func(c history.Column) bool { return c.Name == "label" })
-	if link < 0 || label < 0 {
-		return false
-	}
-	for _, row := range r.Rows {
-		if link < len(row) && label < len(row) && !row[link].IsNull() && row[label].IsNull() {
-			return true
-		}
-	}
-	return false
 }

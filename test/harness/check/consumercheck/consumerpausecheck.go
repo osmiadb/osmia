@@ -165,7 +165,9 @@ func (cc *Checker) checkPausedDeliveries(env Env, windows []*checkcore.PauseWind
 			}
 			credits := 0
 			if g.life == w.Life {
-				for s := range streams[g] {
+				for _, s := range slices.SortedFunc(maps.Keys(streams[g]), func(a, b pauseStream) int {
+					return cmp.Or(cmp.Compare(a.life, b.life), cmp.Compare(a.worker, b.worker), cmp.Compare(a.conn, b.conn))
+				}) {
 					if e, ok := ended[pauseStream{life: s.life, worker: s.worker, conn: s.conn - 1}]; s.conn == 0 || !ok || e < w.From {
 						credits += workload.ConsumerWindow
 					}

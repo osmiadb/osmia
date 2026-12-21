@@ -281,7 +281,7 @@ func checkTables(invariant, what string, commits []history.Commit, got TableStat
 		want = m.Tables
 	}
 	keys := slices.Sorted(maps.Keys(want))
-	for k := range got.Tables {
+	for _, k := range slices.Sorted(maps.Keys(got.Tables)) {
 		if _, ok := want[k]; !ok {
 			keys = append(keys, k)
 		}
@@ -339,7 +339,7 @@ func (s TableState) MarshalJSON() ([]byte, error) {
 	return json.Marshal(jsonTableState{
 		LSN: s.LSN, Tables: history.HexTables(s.Tables), Streams: s.Streams, StreamError: s.StreamError,
 		CatalogVersion: s.CatalogVersion, HasDigest: s.HasDigest, Digest: s.Digest, DigestError: s.DigestError,
-	})
+	}, json.Deterministic(true))
 }
 
 // UnmarshalJSON reads a TableState that MarshalJSON wrote.

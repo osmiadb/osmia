@@ -226,11 +226,12 @@ func (s *outboxShard) del(key []byte, removed func(key string, value []byte) err
 // each live key, in the order of the keys, and its value.
 func (s *outboxShard) delRange(lower, upper []byte, removed func(key string, value []byte) error) error {
 	var hit []string
-	for _, g := range s.groups {
+	for _, id := range slices.SortedFunc(maps.Keys(s.groups), compareOutboxGroupID) {
+		g := s.groups[id]
 		if bytes.Compare(g.span.Start, upper) >= 0 || bytes.Compare(lower, g.span.End) >= 0 {
 			continue
 		}
-		for k := range g.keys {
+		for _, k := range slices.Sorted(maps.Keys(g.keys)) {
 			if k >= string(lower) && k < string(upper) {
 				hit = append(hit, k)
 			}
@@ -249,9 +250,9 @@ func (s *outboxShard) delRange(lower, upper []byte, removed func(key string, val
 // kind, in their order.
 func (s *outboxShard) tenantKeys(kind outboxKeyKind, tenant keyspace.Tenant) []string {
 	var out []string
-	for id, g := range s.groups {
+	for _, id := range slices.SortedFunc(maps.Keys(s.groups), compareOutboxGroupID) {
 		if id.kind == kind && id.tenant == tenant {
-			out = slices.AppendSeq(out, maps.Keys(g.keys))
+			out = append(out, slices.Sorted(maps.Keys(s.groups[id].keys))...)
 		}
 	}
 	slices.Sort(out)
@@ -262,7 +263,7 @@ func (s *outboxShard) tenantKeys(kind outboxKeyKind, tenant keyspace.Tenant) []s
 // hold a key, in increasing order.
 func (s *outboxShard) hoursOf(kind outboxKeyKind, tenant keyspace.Tenant) []uint64 {
 	var out []uint64
-	for id := range s.groups {
+	for _, id := range slices.SortedFunc(maps.Keys(s.groups), compareOutboxGroupID) {
 		if id.kind == kind && id.tenant == tenant {
 			out = append(out, id.hour)
 		}
@@ -687,7 +688,7 @@ func (o *Checker) removedKey(e outboxEntry, w *entryWork, key string, value []by
 // emitted checks the events that the entry e emitted, and adds them.
 func (o *Checker) emitted(e outboxEntry, w *entryWork) {
 	ids := slices.SortedFunc(maps.Keys(w.entryPuts), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
-	for id := range w.payloads {
+	for _, id := range slices.SortedFunc(maps.Keys(w.payloads), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
 		if _, ok := w.entryPuts[id]; !ok {
 			o.add("EV-11", "the committed entry at LSN %d on %s writes the payload of the event %x, and not its key in the order of its group", e.lsn, e.shard, id)
 		}
@@ -961,9 +962,13 @@ func (o *Checker) finish() []history.Violation {
 		}
 		last[at] = ev.pos
 	}
-	events := slices.SortedFunc(maps.Values(o.events), func(a, b *outboxEvent) int {
-		return cmp.Or(cmp.Compare(a.lsn, b.lsn), bytes.Compare(a.id[:], b.id[:]))
-	})
+	events := make([]*outboxEvent, 0, len(o.events))
+	for _, id := range slices.SortedFunc(maps.Keys(o.events), func(a, b [16]byte) int {
+		ea, eb := o.events[a], o.events[b]
+		return cmp.Or(cmp.Compare(ea.lsn, eb.lsn), bytes.Compare(a[:], b[:]))
+	}) {
+		events = append(events, o.events[id])
+	}
 	for _, ev := range events {
 		o.checkRemoval(ev, storesOf[ev.id])
 	}

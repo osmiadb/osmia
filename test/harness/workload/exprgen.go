@@ -1,6 +1,7 @@
 package workload
 
 import (
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -120,10 +121,11 @@ func conditional(k sqltypes.Type, lit func(g *exprGen) string) []exprForm {
 }
 
 func init() {
-	for name, c := range exprColumns {
+	for _, name := range slices.Sorted(maps.Keys(exprColumns)) {
+		c := exprColumns[name]
 		leafColumns[c.kind] = append(leafColumns[c.kind], name)
 	}
-	for k := range leafColumns {
+	for _, k := range slices.SortedFunc(maps.Keys(leafColumns), func(a, b sqltypes.Type) int { return strings.Compare(a.Name(), b.Name()) }) {
 		slices.Sort(leafColumns[k])
 	}
 	intLit := func(g *exprGen) string { return strconv.Itoa(g.r.IntN(11) - 5) }

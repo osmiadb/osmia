@@ -2,6 +2,7 @@ package rangegen
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -195,10 +196,11 @@ func (db *ShadowDB) Clone() *ShadowDB {
 		Cluster: db.Cluster,
 		State:   make(map[string]map[string]*TableState, len(db.State)),
 	}
-	for ten, tables := range db.State {
+	for _, ten := range slices.Sorted(maps.Keys(db.State)) {
+		tables := db.State[ten]
 		tm := make(map[string]*TableState, len(tables))
-		for name, ts := range tables {
-			tm[name] = ts.Clone()
+		for _, name := range slices.Sorted(maps.Keys(tables)) {
+			tm[name] = tables[name].Clone()
 		}
 		cp.State[ten] = tm
 	}

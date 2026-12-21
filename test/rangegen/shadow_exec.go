@@ -3,6 +3,7 @@ package rangegen
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -1289,7 +1290,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 		live := allLive(src)
 		nulls := nullRows(ix, src)
 		out := map[uint64]bool{}
-		for id := range live {
+		for _, id := range slices.Sorted(maps.Keys(live)) {
 			if !nulls[id] && !trueSet[id] {
 				out[id] = true
 			}
@@ -1319,7 +1320,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				acc = nt
 				return
 			}
-			for id := range acc {
+			for _, id := range slices.Sorted(maps.Keys(acc)) {
 				if !nt[id] {
 					delete(acc, id)
 				}
@@ -1342,9 +1343,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				lo, loIncl, hi, hiIncl, empty := shadowRangeBounds(ch, outerRow)
 				if !empty && rec != nil {
 					rows := map[uint64]bool{}
-					for id := range acc {
-						rows[id] = true
-					}
+					maps.Copy(rows, acc)
 					rec.add(ReadSpan{Source: bmIndexSource(sp, ch.Index.Name), Tenant: ten, Table: t.Name, Kind: SpanBitmapRevSet, IndexName: ch.Index.Name, RowIDs: rows})
 				}
 				for _, r := range ts.Rows {
@@ -1386,7 +1385,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 			for _, ch := range n.Children[1:] {
 				nt, nf := eval(ch, needTrue, needFalse)
 				if needTrue {
-					for id := range tAcc {
+					for _, id := range slices.Sorted(maps.Keys(tAcc)) {
 						if !nt[id] {
 							delete(tAcc, id)
 						}
@@ -1396,9 +1395,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 					if fAcc == nil {
 						fAcc = map[uint64]bool{}
 					}
-					for id := range nf {
-						fAcc[id] = true
-					}
+					maps.Copy(fAcc, nf)
 				}
 			}
 			return tAcc, fAcc
@@ -1410,12 +1407,10 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 					if tAcc == nil {
 						tAcc = map[uint64]bool{}
 					}
-					for id := range nt {
-						tAcc[id] = true
-					}
+					maps.Copy(tAcc, nt)
 				}
 				if needFalse {
-					for id := range fAcc {
+					for _, id := range slices.Sorted(maps.Keys(fAcc)) {
 						if !nf[id] {
 							delete(fAcc, id)
 						}
@@ -1444,7 +1439,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 					src = bmIndexSource(sp, n.Children[0].Index.Name)
 				}
 				fs = map[uint64]bool{}
-				for id := range allLive(src) {
+				for _, id := range slices.Sorted(maps.Keys(allLive(src))) {
 					if !ct[id] {
 						fs[id] = true
 					}
@@ -1524,7 +1519,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 					}
 					live := allLive(src)
 					fSet = map[uint64]bool{}
-					for id := range live {
+					for _, id := range slices.Sorted(maps.Keys(live)) {
 						if !tSet[id] {
 							fSet[id] = true
 						}
@@ -1567,9 +1562,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				switch {
 				case unknown:
 				case empty && nullFalse:
-					for id := range allLive(src) {
-						fSet[id] = true
-					}
+					maps.Copy(fSet, allLive(src))
 				default:
 					if rec != nil {
 						rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanUniqueRange, IndexName: u.Name, ExcludeNullAtCol: -1})
@@ -1750,7 +1743,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				live := allLive(src)
 				nulls := nullRows(ix, src)
 				fs = map[uint64]bool{}
-				for id := range live {
+				for _, id := range slices.Sorted(maps.Keys(live)) {
 					if !nulls[id] {
 						fs[id] = true
 					}
@@ -1842,7 +1835,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				if i == 0 {
 					tsSet = cur
 				} else {
-					for id := range tsSet {
+					for _, id := range slices.Sorted(maps.Keys(tsSet)) {
 						if !cur[id] {
 							delete(tsSet, id)
 						}
@@ -1861,11 +1854,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 	}
 
 	trueSet, _ := eval(root, true, false)
-	ids := make([]uint64, 0, len(trueSet))
-	for id := range trueSet {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
+	ids := slices.Sorted(maps.Keys(trueSet))
 	return ids
 }
 

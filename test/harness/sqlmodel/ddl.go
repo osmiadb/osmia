@@ -112,8 +112,8 @@ func (b *DDLBatch) StreamDropped(name string) bool { return b.droppedStreams[nam
 // Dropped reports whether b dropped the table t (by its pre-batch name in
 // base).
 func (b *DDLBatch) Dropped(t *catalog.Table) bool {
-	for name, nt := range b.names {
-		if nt == nil {
+	for _, name := range slices.Sorted(maps.Keys(b.names)) {
+		if b.names[name] == nil {
 			if old, ok := b.base.Table(name); ok && old.ID == t.ID {
 				return true
 			}
@@ -195,7 +195,9 @@ func (b *DDLBatch) changed() { b.cat = nil }
 // afterTables, when non-nil, supplies the post-alter definitions of altered
 // tables.
 func (b *DDLBatch) HasTypeDependents(id catalog.ObjectID, afterTables map[catalog.ObjectID]*catalog.Table) bool {
-	for tid, t := range b.base.Tables() {
+	baseTables := b.base.Tables()
+	for _, tid := range slices.Sorted(maps.Keys(baseTables)) {
+		t := baseTables[tid]
 		if b.Dropped(t) {
 			continue
 		}
@@ -209,8 +211,8 @@ func (b *DDLBatch) HasTypeDependents(id catalog.ObjectID, afterTables map[catalo
 			return true
 		}
 	}
-	for _, ct := range b.names {
-		if ct != nil && TableUsesType(ct, id) {
+	for _, name := range slices.Sorted(maps.Keys(b.names)) {
+		if ct := b.names[name]; ct != nil && TableUsesType(ct, id) {
 			return true
 		}
 	}
@@ -497,7 +499,8 @@ func (b *DDLBatch) RenamedPeer(before *catalog.Table) bool {
 	if before == nil {
 		return false
 	}
-	for _, rid := range b.renamed {
+	for _, name := range slices.Sorted(maps.Keys(b.renamed)) {
+		rid := b.renamed[name]
 		if rid == before.ID {
 			continue
 		}
@@ -624,13 +627,14 @@ func TableRenames(lsn logentry.LSN, oldTables map[catalog.ObjectID]*catalog.Tabl
 		if !ok {
 			continue
 		}
-		for to, toID := range newNames {
-			if toID == id && to != name {
+		for _, to := range slices.Sorted(maps.Keys(newNames)) {
+			if newNames[to] == id && to != name {
 				out = append(out, Rename{LSN: lsn, From: name, To: to})
 			}
 		}
 	}
-	for id, def := range newTables {
+	for _, id := range slices.Sorted(maps.Keys(newTables)) {
+		def := newTables[id]
 		old := oldTables[id]
 		if old == nil {
 			continue

@@ -160,8 +160,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 	if sharedLSN != 0 {
 		raw := sharedcheck.SharedAt(c.modelView(), sharedLSN)
 		shared = make(map[catalog.ObjectID]txmodel.SharedTableRows, len(raw))
-		for id, sr := range raw {
-			shared[id] = sr
+		for _, id := range slices.Sorted(maps.Keys(raw)) {
+			shared[id] = raw[id]
 		}
 	}
 	leaderTime := c.idem.LeaderTime(lsn)
@@ -259,7 +259,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 	createdQueues := ddl.CreatedQueues()
 	droppedStreams := ddl.DroppedStreams()
 	evBatch := ddl.Events()
-	for name, id := range ch.Names {
+	for _, name := range slices.Sorted(maps.Keys(ch.Names)) {
+		id := ch.Names[name]
 		if renamed[name] == id && id != 0 {
 			continue
 		}
@@ -272,7 +273,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "creates the table %s with another definition than its statement: %v", name, err)
 		}
 	}
-	for name, id := range ch.TypeNames {
+	for _, name := range slices.Sorted(maps.Keys(ch.TypeNames)) {
+		id := ch.TypeNames[name]
 		s, ok := createdTypes[name]
 		if !ok {
 			add("TX-2", "changes the name of the nominal type %s, which no statement of the batch creates", name)
@@ -282,7 +284,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "creates the nominal type %s with another definition than its statement: %v", name, err)
 		}
 	}
-	for id, nt := range ch.Types {
+	for _, id := range slices.Sorted(maps.Keys(ch.Types)) {
+		nt := ch.Types[id]
 		if slices.Contains(slices.Collect(maps.Values(ch.TypeNames)), id) {
 			continue
 		}
@@ -313,7 +316,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		Counters:      ch.Counters,
 		RowIDCounters: ch.RowIDCounters,
 	}, add, out.AddScene)
-	for id, t := range ch.Tables {
+	for _, id := range slices.Sorted(maps.Keys(ch.Tables)) {
+		t := ch.Tables[id]
 		if _, isAltered := altered[id]; isAltered || slices.Contains(slices.Collect(maps.Values(ch.Names)), id) {
 			continue
 		}
@@ -330,8 +334,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		}
 		// The create or drop of a table with a link writes the definition of
 		// the target, which lists the links that name it.
-		createdChild := slices.ContainsFunc(slices.Collect(maps.Values(ch.Names)), func(child catalog.ObjectID) bool {
-			ct := ch.Tables[child]
+		createdChild := slices.ContainsFunc(slices.Sorted(maps.Keys(ch.Names)), func(name string) bool {
+			ct := ch.Tables[ch.Names[name]]
 			return ct != nil && slices.ContainsFunc(ct.Links, func(l catalog.Link) bool { return l.TargetTable == t.ID })
 		})
 		droppedChild := slices.ContainsFunc(slices.Collect(c.model.AllTableIDs()), func(ctID catalog.ObjectID) bool {
@@ -344,7 +348,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "writes the descriptor of the object %d, which has no name of the entry", id)
 		}
 	}
-	for name, id := range ch.StreamNames {
+	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
+		id := ch.StreamNames[name]
 		if IsAlterEventsName(name) {
 			// CheckEventAlters checks the objects of the changes.
 			continue
@@ -370,7 +375,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 	if err != nil {
 		return out, fmt.Errorf("operation %d: %w", op.ID, err)
 	}
-	for id, d := range ch.Streams {
+	for _, id := range slices.Sorted(maps.Keys(ch.Streams)) {
+		d := ch.Streams[id]
 		if !slices.Contains(slices.Collect(maps.Values(ch.StreamNames)), id) && !consumercheck.AttachesConsumer(createdConsumers, d) && !c.ddl.Owns(id) {
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}

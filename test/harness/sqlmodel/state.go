@@ -148,7 +148,7 @@ func RowKey(t *catalog.Table, row []Value) (string, error) {
 		}
 		key = append(key, row[pos])
 	}
-	b, err := json.Marshal(key)
+	b, err := json.Marshal(key, json.Deterministic(true))
 	if err != nil {
 		return "", fmt.Errorf("the key of a row of the table %d: %w", t.ID, err)
 	}
@@ -174,7 +174,7 @@ func RefKey(target *catalog.Table, tn string, vs []Value) (string, error) {
 		key = append(key, tv)
 	}
 	key = append(key, vs...)
-	text, err := json.Marshal(key)
+	text, err := json.Marshal(key, json.Deterministic(true))
 	return string(text), err
 }
 

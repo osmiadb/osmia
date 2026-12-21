@@ -67,8 +67,9 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 		keep(base64.StdEncoding.EncodeToString([]byte(v[:len(v)-len(v)%3])), "an idempotency_fingerprint in base64")
 	}
 	keepBytes(workload.FingerprintMarker)
-	for v, what := range fencecheck.FenceTokenTexts(ops) {
-		keep(v, what)
+	fenceTexts := fencecheck.FenceTokenTexts(ops)
+	for _, v := range slices.Sorted(maps.Keys(fenceTexts)) {
+		keep(v, fenceTexts[v])
 	}
 	for _, rc := range consumes {
 		if rc.Delivery != nil {

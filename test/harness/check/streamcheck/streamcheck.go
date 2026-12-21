@@ -754,7 +754,8 @@ func EmitOf(s *syntax.Emit, params []history.Value) (wantEvent, error) {
 // It returns an error for an entry that the checks cannot read.
 func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) error {
 	sc.lastLSN = lsn
-	for name, id := range ch.StreamNames {
+	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
+		id := ch.StreamNames[name]
 		sc.names[logentry.StreamID(id)] = name
 		sc.ids[name] = logentry.StreamID(id)
 		if checkcore.IsAlterEventsName(name) {
@@ -768,7 +769,8 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			sc.queues[logentry.StreamID(id)] = true
 		}
 	}
-	for name, id := range ch.ScheduleNames {
+	for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
+		id := ch.ScheduleNames[name]
 		// A Schedule keeps its ticks as a Queue without columns keeps its
 		// events.
 		sc.names[logentry.StreamID(id)] = name
@@ -843,7 +845,8 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			}
 		case logentry.StreamDelete:
 			for _, held := range []map[string]*committedEvent{sc.held[shard], sc.sched[shard]} {
-				for key, ce := range held {
+				for _, key := range slices.Sorted(maps.Keys(held)) {
+					ce := held[key]
 					if ce.stream != m.Stream {
 						continue
 					}
@@ -1004,8 +1007,8 @@ func deliveredIDs(ch ApplyChanges) (map[[16]byte]bool, error) {
 // stores of the tenant, so a sender that did not acknowledge such an event
 // can store it again.
 func (sc *Checker) forgetDelivered(t truncation, lsn logentry.LSN) {
-	for id, ce := range sc.byID {
-		if ce.delivered && ce.lsn < lsn && t.covers(sc.names[ce.stream], ce.event) {
+	for _, id := range slices.SortedFunc(maps.Keys(sc.byID), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		if ce := sc.byID[id]; ce.delivered && ce.lsn < lsn && t.covers(sc.names[ce.stream], ce.event) {
 			delete(sc.byID, id)
 		}
 	}
@@ -1125,15 +1128,18 @@ func (sc *Checker) checkBatchEvents(env Env, lsn logentry.LSN, i int, appended [
 		if t.stream == "" {
 			sc.forgetDelivered(t, lsn)
 		}
-		for _, held := range slices.Concat(slices.Collect(maps.Values(sc.held)), slices.Collect(maps.Values(sc.sched))) {
-			for _, ce := range held {
-				if ce.lsn < lsn && t.covers(sc.names[ce.stream], ce.event) {
-					add("TX-2", "has the statement %d, which deletes the events of the Stream %s %s, and the Stream still holds the event %s of the committed entry at LSN %d", t.step, sc.names[ce.stream], checkcore.DescribeTenant(t.hasTenant, t.tenant), ce.tag(), ce.lsn)
+		for _, byShard := range []map[ids.ShardID]map[string]*committedEvent{sc.held, sc.sched} {
+			for _, sh := range slices.Sorted(maps.Keys(byShard)) {
+				for _, key := range slices.Sorted(maps.Keys(byShard[sh])) {
+					ce := byShard[sh][key]
+					if ce.lsn < lsn && t.covers(sc.names[ce.stream], ce.event) {
+						add("TX-2", "has the statement %d, which deletes the events of the Stream %s %s, and the Stream still holds the event %s of the committed entry at LSN %d", t.step, sc.names[ce.stream], checkcore.DescribeTenant(t.hasTenant, t.tenant), ce.tag(), ce.lsn)
+					}
 				}
 			}
 		}
-		for step, ces := range byStep {
-			for _, ce := range ces {
+		for _, step := range slices.Sorted(maps.Keys(byStep)) {
+			for _, ce := range byStep[step] {
 				live := ce.heldAt != 0 && ce.removedAt == 0 || ce.schedAt != 0 && ce.unschedAt == 0
 				if step < t.step && live && t.covers(sc.names[ce.stream], ce.event) {
 					add("TX-2", "has the EMIT %d of the event %s before the statement %d, which deletes the events of the Stream %s %s, and the Stream holds the event after the entry", step, ce.tag(), t.step, sc.names[ce.stream], checkcore.DescribeTenant(t.hasTenant, t.tenant))
@@ -1732,8 +1738,8 @@ func (sc *Checker) checkQuietRead(env Env, i, j int, name string, scheduled bool
 		through, in, what = (*committedEvent).scheduledThrough, (*committedEvent).scheduledIn, "are scheduled"
 	}
 	var missing []*committedEvent
-	for _, ce := range sc.byID {
-		if inScope(ce) && through(ce, lo, hi) && !seen[ce] {
+	for _, id := range slices.SortedFunc(maps.Keys(sc.byID), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		if ce := sc.byID[id]; inScope(ce) && through(ce, lo, hi) && !seen[ce] {
 			missing = append(missing, ce)
 		}
 	}
@@ -1746,21 +1752,4 @@ func (sc *Checker) checkQuietRead(env Env, i, j int, name string, scheduled bool
 			env.Findings.AddViolation("TX-2", "statement %d of operation %d reads the Stream %s after the load, and returns the event %s of the committed entry at LSN %d, which no index of the read holds from LSN %d to LSN %d", j, op.ID, name, ce.tag(), ce.lsn, lo, hi)
 		}
 	}
-}
-
-// describeTxTenant returns the tenant ID tn of a transaction, or "" for
-// none, for a message.
-func describeTxTenant(tn string) string {
-	if tn == "" {
-		return "no tenant ID"
-	}
-	return "the tenant ID " + tn
-}
-
-// describeReadTenant returns the tenant of a read for a message.
-func describeReadTenant(tnOpt opt.Val[string]) string {
-	if tn, ok := tnOpt.Get(); ok && tn != "" {
-		return "of the tenant " + tn
-	}
-	return "of every tenant"
 }

@@ -124,7 +124,7 @@ func (v Value) Members() int {
 // RowText returns the values of a row as a text: the JSON of the values,
 // which the history also has.
 func RowText(row []Value) string {
-	b, err := json.Marshal(row)
+	b, err := json.Marshal(row, json.Deterministic(true))
 	if err != nil {
 		return fmt.Sprintf("<%v>", err)
 	}

@@ -199,13 +199,14 @@ func MatchPageResult(ps *sqlmodel.Paged, step history.Step, got history.StepResu
 		return fmt.Sprintf("returned %d rows and no continuation token, want %d", len(gotRows), min(len(rows)-end+len(gotRows), int(step.PageSize))), nil
 	}
 	if nextBounds != nil {
-		for tok, nb := range PageBounds(step, b, len(got.Rows), ahead, back, func(first bool) ([]history.Value, bool) {
+		bounds := PageBounds(step, b, len(got.Rows), ahead, back, func(first bool) ([]history.Value, bool) {
 			if first {
 				return rows[from].Key, true
 			}
 			return rows[end-1].Key, true
-		}) {
-			nextBounds[tok] = nb
+		})
+		for _, tok := range slices.Sorted(maps.Keys(bounds)) {
+			nextBounds[tok] = bounds[tok]
 		}
 	}
 	return "", nil
@@ -331,13 +332,15 @@ func BuildTokenBounds(h *checkcore.HistoryIndex, model checkcore.ModelView, f *c
 			if len(sr.Rows) == 0 && ahead != "" {
 				f.RecordScene(checkcore.ScenePageStoppedWithNoRow, 1)
 			}
-			for tok, nb := range PageBounds(step, b, len(sr.Rows), ahead, back, func(first bool) ([]history.Value, bool) {
+			bnds := PageBounds(step, b, len(sr.Rows), ahead, back, func(first bool) ([]history.Value, bool) {
 				r := 0
 				if first == (b != nil && b.IsPrev) {
 					r = len(sr.Rows) - 1
 				}
 				return ExtractRowOrderKey(sr.Columns, sr.Rows[r], completed)
-			}) {
+			})
+			for _, tok := range slices.Sorted(maps.Keys(bnds)) {
+				nb := bnds[tok]
 				nb.Tenant, _ = op.Request.Tenant.Get()
 				bounds[tok] = nb
 			}

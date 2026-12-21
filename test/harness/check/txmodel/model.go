@@ -163,7 +163,9 @@ func (m *Model) TableDef(id catalog.ObjectID) (*catalog.Table, bool) {
 
 // AllTableIDs returns the object IDs of all live table definitions in m,
 // including tables that currently hold no rows.
-func (m *Model) AllTableIDs() iter.Seq[catalog.ObjectID] { return maps.Keys(m.tables) }
+func (m *Model) AllTableIDs() iter.Seq[catalog.ObjectID] {
+	return slices.Values(slices.Sorted(maps.Keys(m.tables)))
+}
 
 // TypeDef returns the current definition of nominal type id, if present.
 func (m *Model) TypeDef(id catalog.ObjectID) (*catalog.NominalType, bool) {
@@ -173,14 +175,20 @@ func (m *Model) TypeDef(id catalog.ObjectID) (*catalog.NominalType, bool) {
 
 // NamedTables returns the current map of public table names to object IDs.
 func (m *Model) NamedTables() iter.Seq2[string, catalog.ObjectID] {
-	return maps.All(m.names)
+	return func(yield func(string, catalog.ObjectID) bool) {
+		for _, name := range slices.Sorted(maps.Keys(m.names)) {
+			if !yield(name, m.names[name]) {
+				return
+			}
+		}
+	}
 }
 
 // StreamNamesOf yields every public stream or queue name currently mapped to id.
 func (m *Model) StreamNamesOf(id catalog.ObjectID) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		for name, sid := range m.streams {
-			if sid == id && !yield(name) {
+		for _, name := range slices.Sorted(maps.Keys(m.streams)) {
+			if m.streams[name] == id && !yield(name) {
 				return
 			}
 		}
@@ -190,8 +198,8 @@ func (m *Model) StreamNamesOf(id catalog.ObjectID) iter.Seq[string] {
 // TypeNamesOf yields every public nominal type name currently mapped to id.
 func (m *Model) TypeNamesOf(id catalog.ObjectID) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		for name, tid := range m.typeNames {
-			if tid == id && !yield(name) {
+		for _, name := range slices.Sorted(maps.Keys(m.typeNames)) {
+			if m.typeNames[name] == id && !yield(name) {
 				return
 			}
 		}
@@ -578,7 +586,8 @@ func (ch *EntryChanges) Markers(m *Model) []int64 {
 		return id, ok
 	}
 	if id, ok := tableID(workload.MarkerTable); ok {
-		for key, t := range ch.RowTables {
+		for _, key := range slices.Sorted(maps.Keys(ch.RowTables)) {
+			t := ch.RowTables[key]
 			r, ok := ch.Stored[key]
 			if t.ID != id || !ok || len(r.Values) != 1 || r.Values[0].Int64 == nil {
 				continue
@@ -591,7 +600,8 @@ func (ch *EntryChanges) Markers(m *Model) []int64 {
 		if !ok {
 			continue
 		}
-		for key, t := range ch.RowTables {
+		for _, key := range slices.Sorted(maps.Keys(ch.RowTables)) {
+			t := ch.RowTables[key]
 			r, ok := ch.Stored[key]
 			if t.ID != id || !ok || len(r.Values) != 2 || r.Values[1].Int64 == nil {
 				continue
@@ -601,7 +611,7 @@ func (ch *EntryChanges) Markers(m *Model) []int64 {
 	}
 	if prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant()); err == nil {
 		p := string(prefix)
-		for key := range ch.Records {
+		for _, key := range slices.Sorted(maps.Keys(ch.Records)) {
 			if rest, ok := strings.CutPrefix(key, p); ok {
 				if v, ok := workload.ParseDDLMarker(rest); ok {
 					add(v)
@@ -617,10 +627,7 @@ func (ch *EntryChanges) Markers(m *Model) []int64 {
 // with the changes ch writes, and "rows" for writes to rows of tables that
 // have no name.
 func (ch *EntryChanges) TableEffects() []string {
-	var out []string
-	for name := range ch.Names {
-		out = append(out, name)
-	}
+	out := slices.Sorted(maps.Keys(ch.Names))
 	if len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 || len(ch.Ranges) > 0 || len(ch.Entries) > 0 {
 		out = append(out, "rows")
 	}
@@ -650,23 +657,24 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 	changed := map[string]bool{}
 	// tableChanged marks the names of the table id as changed.
 	tableChanged := func(id catalog.ObjectID) {
-		for name, named := range m.names {
-			if named == id {
+		for _, name := range slices.Sorted(maps.Keys(m.names)) {
+			if m.names[name] == id {
 				changed[name] = true
 			}
 		}
 	}
 	for _, r := range ch.Ranges {
 		span := keyspace.Span{Start: r.Lower, End: r.Upper}
-		for id, rows := range m.rows {
-			for key := range rows {
+		for _, id := range slices.Sorted(maps.Keys(m.rows)) {
+			rows := m.rows[id]
+			for _, key := range slices.Sorted(maps.Keys(rows)) {
 				if span.Contains([]byte(key)) {
 					m.removeRow(id, key)
 					tableChanged(id)
 				}
 			}
 		}
-		for key := range m.fwdChunks {
+		for _, key := range slices.Sorted(maps.Keys(m.fwdChunks)) {
 			if span.Contains([]byte(key)) {
 				delete(m.fwdChunks, key)
 			}
@@ -704,13 +712,14 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 			delete(m.types, id)
 		}
 	}
-	for id, nt := range ch.Types {
-		m.types[id] = nt
+	for _, id := range slices.Sorted(maps.Keys(ch.Types)) {
+		m.types[id] = ch.Types[id]
 	}
-	for name, id := range ch.TypeNames {
-		m.typeNames[name] = id
+	for _, name := range slices.Sorted(maps.Keys(ch.TypeNames)) {
+		m.typeNames[name] = ch.TypeNames[name]
 	}
-	for id, t := range ch.Tables {
+	for _, id := range slices.Sorted(maps.Keys(ch.Tables)) {
+		t := ch.Tables[id]
 		if old := m.tables[id]; old != nil {
 			// A change of the definition writes no row: the rows of the
 			// table follow it.
@@ -731,7 +740,8 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 			m.linkedTo[id][l.TargetTable] = true
 		}
 	}
-	for name, id := range ch.Names {
+	for _, name := range slices.Sorted(maps.Keys(ch.Names)) {
+		id := ch.Names[name]
 		m.names[name] = id
 		changed[name] = true
 		if m.named[id] == nil {
@@ -743,13 +753,13 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		}
 		m.ids[name][id] = true
 	}
-	for name, id := range ch.StreamNames {
-		m.streams[name] = id
+	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
+		m.streams[name] = ch.StreamNames[name]
 	}
-	for name, id := range ch.ScheduleNames {
-		m.schedules[name] = id
+	for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
+		m.schedules[name] = ch.ScheduleNames[name]
 	}
-	for key := range ch.Puts {
+	for _, key := range slices.Sorted(maps.Keys(ch.Puts)) {
 		t := ch.RowTables[key]
 		// The model keeps a NULL in a column that does not allow NULL, and
 		// has no row at a key whose value does not decode: the check of TX-5
@@ -760,7 +770,8 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		}
 		tableChanged(t.ID)
 	}
-	for key, written := range ch.Entries {
+	for _, key := range slices.Sorted(maps.Keys(ch.Entries)) {
+		written := ch.Entries[key]
 		if !bytes.HasPrefix([]byte(key), keys.IndexEntry.Tag()) {
 			continue
 		}
@@ -770,15 +781,15 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 			delete(m.fwdChunks, key)
 		}
 	}
-	for name := range changed {
+	for _, name := range slices.Sorted(maps.Keys(changed)) {
 		id, ok := m.names[name]
 		if !ok {
 			m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: nil, Rows: nil, all: nil, seen: nil})
 			continue
 		}
 		var rows [][]history.Value
-		for _, r := range m.rows[id] {
-			rows = append(rows, r.Values)
+		for _, key := range slices.Sorted(maps.Keys(m.rows[id])) {
+			rows = append(rows, m.rows[id][key].Values)
 		}
 		m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: m.tables[id], Rows: rows, all: nil, seen: nil})
 	}
@@ -793,7 +804,8 @@ func projectRows(before, after *catalog.Table, rows map[string]StoredRow) (map[s
 		return nil, err
 	}
 	out := make(map[string]StoredRow, len(rows))
-	for key, r := range rows {
+	for _, key := range slices.Sorted(maps.Keys(rows)) {
+		r := rows[key]
 		r.Values = proj.Project(r.Values)
 		out[key] = r
 	}

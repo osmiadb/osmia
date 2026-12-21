@@ -433,22 +433,20 @@ func (c *Checker) matchCrossTenantIn(env Env, i int, obs []checkcore.Observation
 			touchedTables[name] = true
 		}
 	}
-	touchedNames := slices.Collect(maps.Keys(touchedTables))
-	slices.Sort(touchedNames)
+	touchedNames := slices.Sorted(maps.Keys(touchedTables))
 
 	cands := make(map[ids.ShardID][]logentry.LSN, len(allShards))
 	for _, sid := range allShards {
 		lo, hi := env.History.ShardWindow(env.Idempotency, i, done, sid)
 		set := map[logentry.LSN]bool{lo: true}
-		for name := range touchedTables {
+		for _, name := range touchedNames {
 			for lsn := range env.Model.VersionLSNs(name) {
 				if lsn > lo && lsn <= hi && env.History.ShardOf[lsn] == sid {
 					set[lsn] = true
 				}
 			}
 		}
-		list := slices.Collect(maps.Keys(set))
-		slices.Sort(list)
+		list := slices.Sorted(maps.Keys(set))
 		cands[sid] = dedupeShardCandidates(env.Model, sid, touchedNames, list, sm)
 	}
 
@@ -523,8 +521,7 @@ func (c *Checker) matchCrossTenantIn(env Env, i int, obs []checkcore.Observation
 				pivotSet[lsn] = true
 			}
 		}
-		pivots := slices.Collect(maps.Keys(pivotSet))
-		slices.Sort(pivots)
+		pivots := slices.Sorted(maps.Keys(pivotSet))
 
 		baseAt := func(pivot logentry.LSN) map[ids.ShardID]int {
 			idxByShard := make(map[ids.ShardID]int, len(branching))

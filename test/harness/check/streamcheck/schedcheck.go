@@ -232,7 +232,7 @@ func (sc *Checker) dropStreams(env Env, lsn logentry.LSN, i int, ch ApplyChanges
 func (sc *Checker) checkNames(env Env, lsn logentry.LSN, names map[nameScope]bool) {
 	for _, n := range slices.SortedFunc(maps.Keys(names), func(a, b nameScope) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) }) {
 		var held []*committedEvent
-		for ce := range sc.named[n] {
+		for _, ce := range slices.SortedFunc(maps.Keys(sc.named[n]), func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) }) {
 			if ce.unschedAt == 0 {
 				held = append(held, ce)
 			}

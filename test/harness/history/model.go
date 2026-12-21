@@ -102,7 +102,7 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 			case logentry.TableDelete:
 				delete(m.Tables, string(eff.Key))
 			case logentry.TableDeleteRange:
-				for k := range m.Tables {
+				for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
 					if k >= string(eff.Lower) && k < string(eff.Upper) {
 						delete(m.Tables, k)
 					}
@@ -139,7 +139,7 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 				return Model{}, fmt.Errorf("mutation %d of %d of the entry at LSN %d has the type %T, which the model cannot apply", i, len(e.Mutations), c.LSN, eff)
 			}
 		}
-		for id := range changed {
+		for _, id := range slices.Sorted(maps.Keys(changed)) {
 			if s, ok := streams[id]; ok {
 				m.Tables[StreamEndKey(id)] = streamEndValue(uint64(len(s.events)), &s.deleted)
 			} else {
@@ -151,7 +151,8 @@ func ModelOf(commits []Commit, lsn logentry.LSN) (Model, error) {
 	if last != lsn {
 		return Model{}, fmt.Errorf("the committed entries reach LSN %d, and the state is at LSN %d", last, lsn)
 	}
-	for id, s := range streams {
+	for _, id := range slices.Sorted(maps.Keys(streams)) {
+		s := streams[id]
 		events := []StreamEvent{}
 		for pos, ev := range s.events {
 			if !s.deleted.Contains(uint64(pos)) {
@@ -186,7 +187,7 @@ func CheckModel(commits []Commit, lsn logentry.LSN, layers Model) []Violation {
 		return vs
 	}
 	keys := slices.Sorted(maps.Keys(want.Tables))
-	for k := range layers.Tables {
+	for _, k := range slices.Sorted(maps.Keys(layers.Tables)) {
 		if _, ok := want.Tables[k]; !ok {
 			keys = append(keys, k)
 		}
@@ -206,7 +207,7 @@ func CheckModel(commits []Commit, lsn logentry.LSN, layers Model) []Violation {
 		}
 	}
 	ids := slices.Sorted(maps.Keys(want.Streams))
-	for id := range layers.Streams {
+	for _, id := range slices.Sorted(maps.Keys(layers.Streams)) {
 		if _, ok := want.Streams[id]; !ok {
 			ids = append(ids, id)
 		}
@@ -244,7 +245,7 @@ type jsonModel struct {
 // MarshalJSON writes m with the keys and the values of its tables in
 // hexadecimal.
 func (m Model) MarshalJSON() ([]byte, error) {
-	return json.Marshal(jsonModel{Tables: HexTables(m.Tables), Streams: m.Streams})
+	return json.Marshal(jsonModel{Tables: HexTables(m.Tables), Streams: m.Streams}, json.Deterministic(true))
 }
 
 // UnmarshalJSON reads a Model that MarshalJSON wrote.
@@ -269,7 +270,8 @@ func HexTables(tables map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(tables))
-	for k, v := range tables {
+	for _, k := range slices.Sorted(maps.Keys(tables)) {
+		v := tables[k]
 		out[hex.EncodeToString([]byte(k))] = hex.EncodeToString([]byte(v))
 	}
 	return out
@@ -281,7 +283,8 @@ func UnhexTables(hexed map[string]string) (map[string]string, error) {
 		return nil, nil
 	}
 	out := make(map[string]string, len(hexed))
-	for k, v := range hexed {
+	for _, k := range slices.Sorted(maps.Keys(hexed)) {
+		v := hexed[k]
 		key, err := hex.DecodeString(k)
 		if err != nil {
 			return nil, fmt.Errorf("a key of the tables is not hexadecimal: %w", err)

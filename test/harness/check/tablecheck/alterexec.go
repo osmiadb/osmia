@@ -171,7 +171,7 @@ func RenamedSteps(h *checkcore.HistoryIndex, model checkcore.ModelView, events c
 			var err error
 			if len(st.StepParams) > 0 {
 				params := slices.Clone(st.Params)
-				for key := range st.StepParams {
+				for _, key := range slices.Sorted(maps.Keys(st.StepParams)) {
 					if slot, ok := sqlmodel.ParamIndex(key, len(params)); ok && params[slot].IsOmitted() {
 						params[slot] = history.NullValue()
 					}

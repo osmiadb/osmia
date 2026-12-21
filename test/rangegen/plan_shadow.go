@@ -2,6 +2,7 @@ package rangegen
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 )
 
@@ -1045,13 +1046,15 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 	if pk != nil {
 		sp.HasBMPK, sp.BMPKRangeCols, sp.BMPKOptional = true, slices.Clone(t.PK[:pk.rangeCols]), pk.optional
 	}
-	for name, r := range byUnique {
+	for _, name := range slices.Sorted(maps.Keys(byUnique)) {
+		r := byUnique[name]
 		u := uniqueOf[name]
 		sp.BMUniqueReads = append(sp.BMUniqueReads, BMUniqueRead{Unique: u, RangeCols: slices.Clone(u.Columns[:r.rangeCols]), Optional: r.optional})
 	}
 	slices.SortFunc(sp.BMUniqueReads, func(a, b BMUniqueRead) int { return cmp.Compare(a.Unique.Name, b.Unique.Name) })
 	reads := make([]BMReadInfo, 0, len(byName))
-	for name, r := range byName {
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		r := byName[name]
 		reads = append(reads, BMReadInfo{Index: indexOf[name], Narrows: r.rangeCols > 0, Optional: r.optional})
 	}
 	slices.SortFunc(reads, func(a, b BMReadInfo) int { return cmp.Compare(a.Index.Name, b.Index.Name) })
@@ -1268,7 +1271,7 @@ func predictCoverForCols(t *TableDef, sp *ScanPlan, cols map[int]bool, eligible 
 
 	case PlanUnique:
 		// entryKeys.cover: every needed column must be in UNIQUE columns, PK, or TenantCol.
-		for col := range cols {
+		for _, col := range slices.Sorted(maps.Keys(cols)) {
 			if slices.Contains(sp.KeyCols, col) || t.IsPKCol(col) || col == t.TenantCol {
 				continue
 			}
@@ -1295,11 +1298,7 @@ func predictCoverForCols(t *TableDef, sp *ScanPlan, cols map[int]bool, eligible 
 			FixedCols: fixed,
 		}
 		// Iterate in deterministic column order.
-		colList := make([]int, 0, len(cols))
-		for c := range cols {
-			colList = append(colList, c)
-		}
-		slices.Sort(colList)
+		colList := slices.Sorted(maps.Keys(cols))
 		for _, col := range colList {
 			if fixed[col] {
 				continue

@@ -47,6 +47,25 @@
 // //detcheck:allow that allows nothing. In a helper, it reports the same
 // uses of map order as in the State Machine, and no allow admits them.
 //
+// In the test oracle packages (test/harness/sqlmodel, test/harness/history,
+// test/harness/workload, test/harness/check and its subpackages,
+// test/rangegen, and test/querygen), it forbids //detcheck:allow and reports:
+//
+//   - every range over a map (identifiers, selectors, index expressions, call
+//     results, composite literals, named map types, and map-constrained type
+//     parameters), maps.DeleteFunc, maps.EqualFunc, sync.Map.Range, and
+//     reflect.Value.MapRange/MapKeys,
+//   - every use of maps.Keys, maps.Values, or maps.All, except
+//     slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp),
+//     slices.Sorted(maps.Values(m)), or
+//     slices.Contains(slices.Collect(maps.Keys|Values(m)), v),
+//   - proto.Marshal or proto.MarshalOptions without Deterministic: true,
+//   - encoding/json/v2 Marshal, MarshalWrite, or MarshalEncode without an
+//     effective json.Deterministic(true) option,
+//   - crypto/rand, hash/maphash, and package-level functions of math/rand or
+//     math/rand/v2 other than New and NewPCG (methods on *rand.Rand and
+//     rand.PCG are allowed).
+//
 // It skips test files, which tools/testcheck checks. Outside
 // internal/storage/statemachine and internal/format, an async coordination
 // goroutine or select may carry //detcheck:allow with a reason on the line

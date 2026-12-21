@@ -97,17 +97,17 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 	var vs []history.Violation
 	meta, hasMeta := byShard[shardmap.MetaID]
 	if hasMeta {
-		for k, v := range meta.Tables {
+		for _, k := range slices.Sorted(maps.Keys(meta.Tables)) {
 			kb := []byte(k)
 			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) {
-				out.Tables[k] = v
+				out.Tables[k] = meta.Tables[k]
 			}
 		}
-		for sid, evs := range meta.Streams {
-			if len(evs) > 0 {
-				vs = append(vs, ShardViolation("SH-1", "stream %d has %d events on %q", sid, len(evs), shardmap.MetaID))
+		for _, sid := range slices.Sorted(maps.Keys(meta.Streams)) {
+			if len(meta.Streams[sid]) > 0 {
+				vs = append(vs, ShardViolation("SH-1", "stream %d has %d events on %q", sid, len(meta.Streams[sid]), shardmap.MetaID))
 			}
-			out.Streams[sid] = slices.Clone(evs)
+			out.Streams[sid] = slices.Clone(meta.Streams[sid])
 		}
 	}
 	dataOwner := make(map[string]string)
@@ -128,7 +128,8 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 		var pendingDropSpans []keyspace.Span
 		pendingDropStreams := map[uint64]bool{}
 		if hasMeta {
-			for k, v := range m.Tables {
+			for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
+				v := m.Tables[k]
 				kb := []byte(k)
 				if !bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
 					continue
@@ -155,7 +156,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 				}
 			}
 		}
-		for k, v := range m.Tables {
+		for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
 			kb := []byte(k)
 			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) {
 				continue
@@ -170,14 +171,14 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 				continue
 			}
 			dataOwner[k] = string(shardID)
-			out.Tables[k] = v
+			out.Tables[k] = m.Tables[k]
 		}
-		for sid, evs := range m.Streams {
+		for _, sid := range slices.Sorted(maps.Keys(m.Streams)) {
 			if pendingDropStreams[uint64(sid)] {
 				continue
 			}
-			if len(evs) > 0 {
-				out.Streams[sid] = append(out.Streams[sid], evs...)
+			if len(m.Streams[sid]) > 0 {
+				out.Streams[sid] = append(out.Streams[sid], m.Streams[sid]...)
 			}
 		}
 	}
@@ -256,7 +257,7 @@ func pendingAlterSpans(id catalog.ObjectID, shard, meta []byte) []keyspace.Span 
 func collectTableDescriptors(layersByShard map[ids.ShardID]history.Model, commitsByShard map[ids.ShardID][]history.Commit) map[catalog.ObjectID]*catalog.Table {
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	scanKV := func(kv map[string]string) {
-		for k, v := range kv {
+		for _, k := range slices.Sorted(maps.Keys(kv)) {
 			kb := []byte(k)
 			if !bytes.HasPrefix(kb, keys.Descriptor.Tag()) {
 				continue
@@ -265,7 +266,7 @@ func collectTableDescriptors(layersByShard map[ids.ShardID]history.Model, commit
 			if err != nil {
 				continue
 			}
-			if d, err := catalog.DecodeDescriptor(id, []byte(v)); err == nil {
+			if d, err := catalog.DecodeDescriptor(id, []byte(kv[k])); err == nil {
 				if tbl, ok := d.(*catalog.Table); ok {
 					tables[id] = tbl
 				}
@@ -275,8 +276,8 @@ func collectTableDescriptors(layersByShard map[ids.ShardID]history.Model, commit
 	if meta, ok := layersByShard[shardmap.MetaID]; ok {
 		scanKV(meta.Tables)
 	} else {
-		for _, m := range layersByShard {
-			scanKV(m.Tables)
+		for _, sid := range slices.Sorted(maps.Keys(layersByShard)) {
+			scanKV(layersByShard[sid].Tables)
 		}
 	}
 	if metaCommits, ok := commitsByShard[shardmap.MetaID]; ok {
@@ -335,9 +336,9 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			vs = append(vs, ShardViolation("SH-1", "ShardMap range references unknown shard %q", r.ShardID))
 		}
 	}
-	for tn, sid := range sm.Pins {
-		if !knownShards[sid] {
-			vs = append(vs, ShardViolation("SH-1", "ShardMap pin for %d:%q references unknown shard %q", tn.TypeID, tn.ID, sid))
+	for _, tn := range slices.SortedFunc(maps.Keys(sm.Pins), compareShardTenant) {
+		if !knownShards[sm.Pins[tn]] {
+			vs = append(vs, ShardViolation("SH-1", "ShardMap pin for %d:%q references unknown shard %q", tn.TypeID, tn.ID, sm.Pins[tn]))
 		}
 	}
 
@@ -645,7 +646,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 
 	for _, sid := range shardIDs() {
 		if m, ok := layersByShard[sid]; ok {
-			for k := range m.Tables {
+			for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
 				checkKey(sid, []byte(k), "state")
 			}
 			for _, streamID := range slices.Sorted(maps.Keys(m.Streams)) {
@@ -1053,8 +1054,7 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		epochSet[it.epoch] = true
 		byEpochData[it.epoch] = append(byEpochData[it.epoch], it)
 	}
-	epochs := slices.Collect(maps.Keys(epochSet))
-	slices.Sort(epochs)
+	epochs := slices.Sorted(maps.Keys(epochSet))
 
 	shardOf = make(map[logentry.LSN]ids.ShardID)
 	localOf = make(map[logentry.LSN]logentry.LSN)
@@ -1160,13 +1160,13 @@ func CheckRefKV(dir string, global history.Model, globalLSN logentry.LSN) (vs []
 	}
 	want := map[string]string{}
 	var dataBytes int64
-	for k, v := range global.Tables {
+	for _, k := range slices.Sorted(maps.Keys(global.Tables)) {
 		if !RefKVKey([]byte(k), shared) {
 			continue
 		}
-		want[k] = v
+		want[k] = global.Tables[k]
 		if kind, _ := keys.KindOf([]byte(k)); !kind.Catalog() {
-			dataBytes += int64(len(k) + len(v))
+			dataBytes += int64(len(k) + len(want[k]))
 		}
 	}
 	got := map[string]string{}

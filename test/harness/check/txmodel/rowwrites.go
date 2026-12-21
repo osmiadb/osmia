@@ -31,12 +31,13 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 	// The decoding of a key refuses each form but one of a value, so no two
 	// keys of an entry hold one row.
 	puts := map[RowRef]StoredRow{}
-	for key, r := range ch.Stored {
+	for _, key := range slices.Sorted(maps.Keys(ch.Stored)) {
+		r := ch.Stored[key]
 		puts[RowRef{Table: ch.RowTables[key].ID, Key: r.Key}] = r
 	}
 	deleted := map[RowRef]bool{}
-	for _, ref := range ch.DeletedRows {
-		deleted[ref] = true
+	for _, key := range slices.Sorted(maps.Keys(ch.DeletedRows)) {
+		deleted[ch.DeletedRows[key]] = true
 	}
 	writes := b.Writes()
 	for _, ref := range sortedRefs(writes) {
@@ -109,11 +110,9 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 // sortedRefs returns the rows of m in the order of their tables and of the
 // texts of their keys.
 func sortedRefs[V any](m map[RowRef]V) []RowRef {
-	out := slices.Collect(maps.Keys(m))
-	slices.SortFunc(out, func(a, b RowRef) int {
+	return slices.SortedFunc(maps.Keys(m), func(a, b RowRef) int {
 		return cmp.Or(cmp.Compare(a.Table, b.Table), strings.Compare(a.Key, b.Key))
 	})
-	return out
 }
 
 // describeRow returns the row ref in a form for a message.
@@ -284,8 +283,8 @@ func DecodeCommitViews(commits []history.Commit) ([]CommitView, error) {
 		if err := m.Apply(cm.LSN, ch, nil); err != nil {
 			return nil, err
 		}
-		for name, id := range m.names {
-			if t := m.tables[id]; t != nil {
+		for _, name := range slices.Sorted(maps.Keys(m.names)) {
+			if t := m.tables[m.names[name]]; t != nil {
 				v.Tables[name] = t
 			}
 		}

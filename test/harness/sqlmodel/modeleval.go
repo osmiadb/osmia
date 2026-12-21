@@ -179,8 +179,8 @@ func (tx *Tx) Fails() Failures { return tx.fails }
 // numbers of each counter.
 func (tx *Tx) Gaps() map[Counter]NumberGap {
 	out := make(map[Counter]NumberGap, len(tx.gaps))
-	for k, g := range tx.gaps {
-		out[k] = *g
+	for _, k := range slices.SortedFunc(maps.Keys(tx.gaps), compareCounter) {
+		out[k] = *tx.gaps[k]
 	}
 	return out
 }
@@ -209,7 +209,8 @@ func (tx *Tx) Rows(id catalog.ObjectID, tn string) ([]Row, error) {
 	for _, r := range base {
 		all[r.Key] = r.Values
 	}
-	for ref, w := range tx.writes {
+	for _, ref := range tx.order {
+		w := tx.writes[ref]
 		switch {
 		case ref.table != id:
 		case w.deleted:
@@ -219,7 +220,8 @@ func (tx *Tx) Rows(id catalog.ObjectID, tn string) ([]Row, error) {
 		}
 	}
 	out := make([]Row, 0, len(all))
-	for key, row := range all {
+	for _, key := range slices.Sorted(maps.Keys(all)) {
+		row := all[key]
 		if tn == "" || rowTenantIs(def, row, tn) {
 			out = append(out, Row{Key: key, Values: row})
 		}
@@ -1443,9 +1445,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 		}
 	}
 	mergeFloors(tx.floors, stmtFloors)
-	for c, g := range gaps {
-		tx.gaps[c] = g
-	}
+	maps.Copy(tx.gaps, gaps)
 	res, err := tx.returning(qr, written)
 	if err != nil {
 		return nil, err

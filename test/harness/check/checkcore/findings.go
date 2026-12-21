@@ -2,6 +2,8 @@ package checkcore
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -12,8 +14,8 @@ type Scenes map[string]uint64
 
 // Add adds the counts of o to s.
 func (s Scenes) Add(o Scenes) {
-	for name, n := range o {
-		s[name] += n
+	for _, name := range slices.Sorted(maps.Keys(o)) {
+		s[name] += o[name]
 	}
 }
 
@@ -190,8 +192,8 @@ func (f *Findings) MergeProbe(p ProbeOutcome) {
 		if f.scenes == nil {
 			f.scenes = make(Scenes, len(p.scenes))
 		}
-		for name, n := range p.scenes {
-			f.scenes[name] += n
+		for _, name := range slices.Sorted(maps.Keys(p.scenes)) {
+			f.scenes[name] += p.scenes[name]
 		}
 	}
 }

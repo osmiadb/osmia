@@ -10,9 +10,13 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -179,23 +183,23 @@ func (h *streamHistory) check() []history.Violation {
 func (h *streamHistory) checker() *TxChecker {
 	h.t.Helper()
 	c := &TxChecker{
-		ops: h.ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{},
-		shardOf: map[logentry.LSN]ids.ShardID{}, streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker(),
-		idem:       checkcore.IdempotencyIndex{Group: make([]int, len(h.ops)), Marker: make([]int64, len(h.ops))},
-		leaderTime: map[logentry.LSN]time.Time{},
-		boundSteps: map[logentry.LSN][]history.Step{},
+		ops:       h.ops,
+		model:     txmodel.NewModel(),
+		ddl:       ddlcheck.NewChecker(),
+		probes:    probecheck.NewChecker(len(h.ops)),
+		idem:      idempotency.NewTracker(len(h.ops)),
+		shardOf:   map[logentry.LSN]ids.ShardID{},
+		streams:   streamcheck.NewChecker(),
+		consumers: consumercheck.NewChecker(),
+		fences:    fencecheck.NewChecker(),
+		schedules: schedulecheck.NewChecker(),
 	}
-	for i, op := range h.ops {
-		c.idem.Group[i] = -1
-		var stmts []syntax.Statement
-		for _, s := range op.Request.Steps() {
-			p, err := syntax.Parse(s.SQL)
-			if err != nil {
-				h.t.Fatal(err)
-			}
-			stmts = append(stmts, p.Statement)
-		}
-		c.statements = append(c.statements, stmts)
+	c.idem.Index().Group = make([]int, len(h.ops))
+	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, func(*history.Request, []syntax.Statement) (string, string) { return "", "" }); err != nil {
+		h.t.Fatal(err)
+	}
+	for i := range h.ops {
+		c.idem.Index().Group[i] = -1
 	}
 	seedNames := map[string]catalog.ObjectID{}
 	seedStreams := map[catalog.ObjectID]*catalog.Stream{}
@@ -219,51 +223,60 @@ func (h *streamHistory) checker() *TxChecker {
 	pos := map[[16]byte]uint64{}
 	for k, cm := range h.commits {
 		lsn := logentry.LSN(k + 1)
-		c.lsns = append(c.lsns, lsn)
-		c.shardOf[lsn] = ids.ShardID(cm.shard)
+		var lt opt.Val[time.Time]
 		if cm.leader != 0 {
-			c.leaderTime[lsn] = time.UnixMicro(cm.leader)
+			lt = opt.Some(time.UnixMicro(cm.leader))
 		}
+		c.idem.RecordCommit(lsn, lt)
+		c.shardOf[lsn] = ids.ShardID(cm.shard)
 		if cm.op >= 0 {
-			c.committed[cm.op] = append(c.committed[cm.op], lsn)
-			c.commitOp[lsn] = cm.op
+			c.idem.SetCommitted(cm.op, append(c.idem.Committed(cm.op), lsn))
+			c.idem.SetCommitOp(lsn, cm.op)
 		}
 		for _, j := range cm.sends {
-			c.committed[j] = append(c.committed[j], lsn)
+			c.idem.SetCommitted(j, append(c.idem.Committed(j), lsn))
 		}
 		if cm.bound != nil {
-			c.boundSteps[lsn] = cm.bound
+			c.idem.SetBoundSteps(lsn, cm.bound)
 		}
-		ch := &entryChanges{outbox: cm.outbox}
+		ch := &txmodel.EntryChanges{Outbox: cm.outbox}
 		for _, e := range slices.Concat(cm.events, cm.sched) {
 			data, err := logentry.EncodeStreamEvent(e.event)
 			if err != nil {
 				h.t.Fatal(err)
 			}
 			end := testEventPlace{shard: ids.ShardID(cm.shard), stream: e.stream}
-			ch.events = append(ch.events, logentry.StreamAppend{Stream: e.stream, Position: logentry.StreamPos(ends[end]), Events: [][]byte{data}})
+			ch.Events = append(ch.Events, logentry.StreamAppend{Stream: e.stream, Position: logentry.StreamPos(ends[end]), Events: [][]byte{data}})
 			pos[e.event.EventID] = ends[end]
 			ends[end]++
 		}
 		for _, e := range cm.events {
-			ch.events = append(ch.events, visiblePut(h.t, e, pos[e.event.EventID]))
+			ch.Events = append(ch.Events, visiblePut(h.t, e, pos[e.event.EventID]))
 		}
 		for _, e := range cm.sched {
-			ch.events = append(ch.events, scheduledPut(h.t, e, pos[e.event.EventID]))
+			ch.Events = append(ch.Events, scheduledPut(h.t, e, pos[e.event.EventID]))
 		}
 		for _, e := range cm.promote {
-			ch.events = append(ch.events, visiblePut(h.t, e, pos[e.event.EventID]), scheduledDelete(h.t, e))
+			ch.Events = append(ch.Events, visiblePut(h.t, e, pos[e.event.EventID]), scheduledDelete(h.t, e))
 		}
-		ch.events = append(ch.events, cm.more...)
-		if err := c.applyEvents(lsn, cm.op, ch); err != nil {
+		ch.Events = append(ch.Events, cm.more...)
+		if err := c.streams.Apply(c.streamEnv(), lsn, cm.op, streamcheck.ApplyChanges{
+			Events:         ch.Events,
+			Outbox:         ch.Outbox,
+			StreamNames:    ch.StreamNames,
+			Streams:        ch.Streams,
+			Queues:         ch.Queues,
+			ScheduleNames:  ch.ScheduleNames,
+			DroppedObjects: ch.DroppedObjects,
+		}); err != nil {
 			h.t.Fatal(err)
 		}
 	}
-	c.purgesIdx = nil
-	if err := c.checkStreamReads(); err != nil {
+	c.idem.BuildPurgeIndex(c.ops, c.probes.Statements(), c.probes.RefusedMap(), c.multiShard, c.shardOf)
+	if err := c.streams.CheckReads(c.streamEnv()); err != nil {
 		h.t.Fatal(err)
 	}
-	if err := c.checkEmitResults(); err != nil {
+	if err := c.streams.CheckEmitResults(c.streamEnv()); err != nil {
 		h.t.Fatal(err)
 	}
 	return c

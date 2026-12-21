@@ -139,12 +139,12 @@ func TestCheckFencesReportTheBreaksOfTheCrossTenantReads(t *testing.T) {
 	ops, commits, shardOf := loadScript(t, "fence_tenant")
 	tn, _ := ops[fenceOpFence].Request.Tenant.Get()
 	c := checkFenceFixture(t, ops, commits, shardOf)
-	if len(c.committed[fenceOpFence]) == 0 {
+	if len(c.Committed(fenceOpFence)) == 0 {
 		t.Fatalf("the fixture has no commit for FENCE TENANT operation %d", fenceOpFence)
 	}
-	fenced, ok := c.fences.FenceAt(tn, c.committed[fenceOpFence][0])
+	fenced, ok := c.fences.FenceAt(tn, c.Committed(fenceOpFence)[0])
 	if !ok {
-		t.Fatalf("the fixture has no fence of the tenant %q at LSN %d", tn, c.committed[fenceOpFence][0])
+		t.Fatalf("the fixture has no fence of the tenant %q at LSN %d", tn, c.Committed(fenceOpFence)[0])
 	}
 	id := fenced.FenceID
 	fenceID := fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16])

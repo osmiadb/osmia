@@ -482,3 +482,28 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 		}
 	})
 }
+
+func TestTrackerCheckOutcomes(t *testing.T) {
+	ops := []history.Op{
+		{ID: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 2, Outcome: history.Fail, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+		{ID: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k")}}, Response: &history.Response{Replayed: true}},
+		{ID: 4, Ended: -1, Cut: true, Outcome: history.Unknown, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+	}
+	tr := idempotency.NewTracker(len(ops))
+	idx := tr.Index()
+	idx.Group = []int{-1, -1, -1, -1}
+	idx.Marker = []int64{1, 2, 3, 4}
+	tr.SetCommitted(1, []logentry.LSN{10})
+	var findings checkcore.Findings
+	tr.CheckOutcomes(ops, &findings)
+	vs := findings.Violations()
+	if len(vs) != 3 {
+		t.Fatalf("CheckOutcomes violations = %v, want 3 (TX-1, TX-2, TX-6; none for truncated Unknown)", vs)
+	}
+	for i, wantInv := range []string{"TX-1", "TX-2", "TX-6"} {
+		if vs[i].Invariant != wantInv {
+			t.Errorf("violation[%d].Invariant = %s, want %s (%v)", i, vs[i].Invariant, wantInv, vs[i])
+		}
+	}
+}

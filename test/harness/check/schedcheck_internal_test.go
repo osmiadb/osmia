@@ -277,7 +277,7 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 	if len(c.Violations()) > 0 {
 		t.Fatalf("the checks reported %v for a history that keeps their rules", c.Violations())
 	}
-	if err := c.countScheduledScenes(); err != nil {
+	if err := c.streams.CountScheduledScenes(c.streamEnv()); err != nil {
 		t.Fatal(err)
 	}
 	// The clock jumped back after the first EMIT ended, and the event of the
@@ -311,14 +311,14 @@ func extended(t *testing.T, entry bool, at int64) *streamHistory {
 // Extend that succeeded extends its event in a committed entry.
 func TestScheduledChecksFollowAnExtension(t *testing.T) {
 	c := extended(t, true, 100000+time.Hour.Microseconds()).checker()
-	c.checkExtends()
+	c.streams.CheckExtends(c.streamEnv())
 	if len(c.Violations()) > 0 {
 		t.Fatalf("the checks reported %v for an extension that keeps their rules", c.Violations())
 	}
 	c = extended(t, true, 100001+time.Hour.Microseconds()).checker()
 	wantStreamViolation(t, c.Violations(), "EV-5", "extends the scheduled event e11.0 to the visible_at")
 	c = extended(t, false, 0).checker()
-	c.checkExtends()
+	c.streams.CheckExtends(c.streamEnv())
 	wantStreamViolation(t, c.Violations(), "EV-5", "lone extensions with Extend of the scheduled event e11.0 succeeded, and 0 committed entries extended it")
 }
 

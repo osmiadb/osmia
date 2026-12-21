@@ -26,17 +26,10 @@ import (
 )
 
 // BitmapDeltaEdit holds buffered 0x00 forward bitmap chunk bit edits.
-type BitmapDeltaEdit struct {
-	Set       []uint16
-	Clear     []uint16
-	Transient bool
-}
+type BitmapDeltaEdit = checkcore.BitmapDeltaEdit
 
 // CounterRaise is a SET AUTO_INCREMENT statement that raises a counter.
-type CounterRaise struct {
-	At    int
-	Floor uint64
-}
+type CounterRaise = checkcore.CounterRaise
 
 // BatchWrites holds the expected index, bitmap, counter, and raise writes of
 // a batch run.

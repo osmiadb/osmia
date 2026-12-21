@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -28,7 +29,7 @@ func CheckAnalytics(ops []history.Op) []history.Violation {
 // CheckAnalytics checks the analytic queries of the history that c checked,
 // reusing its parsed statements.
 func (c *TxChecker) CheckAnalytics() []history.Violation {
-	return checkAnalytics(c.ops, c.statements)
+	return checkAnalytics(c.ops, c.probes.Statements())
 }
 
 func checkAnalytics(ops []history.Op, parsed [][]syntax.Statement) []history.Violation {
@@ -41,7 +42,7 @@ func checkAnalytics(ops []history.Op, parsed [][]syntax.Statement) []history.Vio
 			continue
 		}
 		if foldPair(op) {
-			res := results(op)
+			res := checkcore.Results(op)
 			if op.Outcome == history.OK && len(res) == 2 && !slices.Equal(sqlmodel.ResultSet(res[0].Rows), sqlmodel.ResultSet(res[1].Rows)) {
 				add("TX-5", "operation %d reads the same rows with a condition that the server folds for each tenant and with the condition in another form, and they return %d and %d rows: %s", op.ID, len(res[0].Rows), len(res[1].Rows), describeRowDiff("the folded read", sqlmodel.ResultSet(res[0].Rows), "the other read", sqlmodel.ResultSet(res[1].Rows)))
 			}
@@ -62,7 +63,7 @@ func checkAnalytics(ops []history.Op, parsed [][]syntax.Statement) []history.Vio
 			case want != "" && op.Outcome == history.OK:
 				add("TX-3", "operation %d succeeded, and the rules of FILL refuse its statement %d with %s", op.ID, j, want)
 			case want != "" && op.Outcome == history.Fail && op.Reason != want && statementReason(op.Reason):
-				add("TX-4", "operation %d failed with %q, and the rules of FILL refuse its statement %d with %s", op.ID, describeError(op), j, want)
+				add("TX-4", "operation %d failed with %q, and the rules of FILL refuse its statement %d with %s", op.ID, checkcore.DescribeError(op), j, want)
 			case want == "" && counted && op.Outcome == history.Fail && op.Reason == reasons.SizeLimitExceeded.Reason():
 				add("TX-4", "operation %d failed with SIZE_LIMIT_EXCEEDED, and the FILL of its statement %d makes %d buckets or fewer", op.ID, j, sqlmodel.MaxFillBuckets)
 			}

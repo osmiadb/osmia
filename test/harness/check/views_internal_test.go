@@ -18,6 +18,8 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
@@ -289,11 +291,11 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 		t.Fatalf("DeadAt = %d, %t; want 40, true", lsn, ok)
 	}
 
-	m := newTxModel()
-	m.names["empty_shared"] = 100
-	m.tables[100] = &catalog.Table{ID: 100, Shared: true}
-	m.rows[200] = map[string]storedRow{"k": {key: "k", rowID: 9}}
-	mv := txModelView{m: m}
+	m := txmodel.NewModel()
+	origTbl := &catalog.Table{ID: 100, Shared: true}
+	m.SetTable("empty_shared", origTbl)
+	m.PutRow(200, "k", storedRow{Key: "k", RowID: 9})
+	mv := m.View(tablecheck.MatchPageResult)
 	if got := slices.Collect(mv.NamedTableIDs()); !slices.Equal(got, []catalog.ObjectID{100}) {
 		t.Fatalf("NamedTableIDs = %v, want [100]", got)
 	}
@@ -318,7 +320,7 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 		t.Fatalf("TableByID(100) = %+v, %t; want Shared=true", tbl, ok)
 	}
 	tbl.Shared = false
-	if !m.tables[100].Shared {
+	if cur, ok := m.TableDef(100); !ok || !cur.Shared {
 		t.Fatal("mutating TableByID return value mutated txModel state")
 	}
 

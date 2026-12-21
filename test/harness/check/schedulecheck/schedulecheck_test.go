@@ -130,16 +130,6 @@ func (*fakeStreamView) EventDefAt(catalog.ObjectID, logentry.LSN) (sqlmodel.Even
 	return sqlmodel.EventDef{}, false
 }
 
-func defaultSchedule(id catalog.ObjectID) *catalog.Schedule {
-	return &catalog.Schedule{
-		ID: id, TimeZone: "UTC", MaxSizeBytes: 64 << 20,
-		DeliveryPolicy: catalog.DeliveryPolicy{
-			MaxInflight: opt.Some[uint64](1), AckWait: workload.Micros(5 * time.Minute), MaxDeliver: 5, MaxDefer: 100,
-			RetryDelayMin: workload.Micros(5 * time.Second), RetryDelayMax: workload.Micros(5 * time.Minute),
-		},
-	}
-}
-
 type schedHist struct {
 	t         *testing.T
 	sc        Checker

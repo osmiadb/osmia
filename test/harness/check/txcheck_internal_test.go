@@ -5,10 +5,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
+
+func stepResultRules(s syntax.Statement, params []history.Value, got history.StepResult) string {
+	return probecheck.StepResultRules(s, params, got)
+}
 
 // stepResultRules finds each result that breaks a rule of the results of
 // a statement whose input rows have positions, and none in a result that

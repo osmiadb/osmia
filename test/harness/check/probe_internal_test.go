@@ -7,8 +7,12 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -19,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -31,11 +36,15 @@ func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
 	basePage := entryPageCheck{LSN: 1, Op: 0, Step: 1}
 	baseOrigin := history.TimestampValue(10, 0)
 	c := &TxChecker{
-		findings:   *checkcore.NewFindings([]history.Violation{baseViolation}, Scenes{SceneManagerAndReports: 2}),
-		entryReads: []entryReadCheck{baseRead},
-		entryPages: []entryPageCheck{basePage},
-		nowOrigins: map[logentry.LSN][]history.Value{1: {baseOrigin}},
+		findings: *checkcore.NewFindings([]history.Violation{baseViolation}, Scenes{SceneManagerAndReports: 2}),
+		probes:   probecheck.NewChecker(0),
 	}
+	var seedProbe ProbeOutcome
+	seedProbe.AddRead(baseRead)
+	seedProbe.AddPage(basePage)
+	seedProbe.AddNowOrigin(baseOrigin)
+	var throwaway checkcore.Findings
+	c.probes.CommitProbe(&throwaway, 1, seedProbe)
 
 	var failed ProbeOutcome
 	failed.AddViolation("TX-3", "mismatch on candidate")
@@ -51,17 +60,17 @@ func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
 	if len(c.Violations()) != 1 || c.Violations()[0] != baseViolation {
 		t.Fatalf("violations mutated by failed probe: %+v", c.Violations())
 	}
-	if len(c.entryReads) != 1 || !reflect.DeepEqual(c.entryReads[0], baseRead) {
-		t.Fatalf("entryReads mutated by failed probe: %+v", c.entryReads)
+	if len(c.probes.EntryReads()) != 1 || !reflect.DeepEqual(c.probes.EntryReads()[0], baseRead) {
+		t.Fatalf("entryReads mutated by failed probe: %+v", c.probes.EntryReads())
 	}
-	if len(c.entryPages) != 1 || !reflect.DeepEqual(c.entryPages[0], basePage) {
-		t.Fatalf("entryPages mutated by failed probe: %+v", c.entryPages)
+	if len(c.probes.EntryPages()) != 1 || !reflect.DeepEqual(c.probes.EntryPages()[0], basePage) {
+		t.Fatalf("entryPages mutated by failed probe: %+v", c.probes.EntryPages())
 	}
 	if got := c.Scenes()[SceneManagerAndReports]; got != 2 {
 		t.Fatalf("scenes mutated by failed probe: got %d, want 2", got)
 	}
-	if len(c.nowOrigins) != 1 || !reflect.DeepEqual(c.nowOrigins[1], []history.Value{baseOrigin}) {
-		t.Fatalf("nowOrigins mutated by failed probe: %+v", c.nowOrigins)
+	if len(c.probes.NowOrigins()) != 1 || !reflect.DeepEqual(c.probes.NowOrigins()[1], []history.Value{baseOrigin}) {
+		t.Fatalf("nowOrigins mutated by failed probe: %+v", c.probes.NowOrigins())
 	}
 
 	// Committing the winning probe applies its exact deltas.
@@ -78,16 +87,16 @@ func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
 	if !winner.Clean() {
 		t.Fatalf("winning probe reported dirty: %+v", winner.Violations())
 	}
-	c.commitProbe(2, winner)
+	c.probes.CommitProbe(&c.findings, 2, winner)
 
 	if len(c.Violations()) != 1 || c.Violations()[0] != baseViolation {
 		t.Fatalf("violations after winner = %+v, want unchanged", c.Violations())
 	}
-	if len(c.entryReads) != 2 || !reflect.DeepEqual(c.entryReads[1], winRead) {
-		t.Fatalf("entryReads after winner = %+v, want %+v appended", c.entryReads, winRead)
+	if len(c.probes.EntryReads()) != 2 || !reflect.DeepEqual(c.probes.EntryReads()[1], winRead) {
+		t.Fatalf("entryReads after winner = %+v, want %+v appended", c.probes.EntryReads(), winRead)
 	}
-	if len(c.entryPages) != 2 || !reflect.DeepEqual(c.entryPages[1], winPage) {
-		t.Fatalf("entryPages after winner = %+v, want %+v appended", c.entryPages, winPage)
+	if len(c.probes.EntryPages()) != 2 || !reflect.DeepEqual(c.probes.EntryPages()[1], winPage) {
+		t.Fatalf("entryPages after winner = %+v, want %+v appended", c.probes.EntryPages(), winPage)
 	}
 	if got := c.Scenes()[SceneManagerAndReports]; got != 5 {
 		t.Fatalf("SceneManagerAndReports = %d, want 5", got)
@@ -95,8 +104,8 @@ func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
 	if got := c.Scenes()[SceneEqualNumbers]; got != 1 {
 		t.Fatalf("SceneEqualNumbers = %d, want 1", got)
 	}
-	if !reflect.DeepEqual(c.nowOrigins[2], []history.Value{winOrigin}) {
-		t.Fatalf("nowOrigins[2] = %+v, want %+v", c.nowOrigins[2], []history.Value{winOrigin})
+	if !reflect.DeepEqual(c.probes.NowOrigins()[2], []history.Value{winOrigin}) {
+		t.Fatalf("nowOrigins[2] = %+v, want %+v", c.probes.NowOrigins()[2], []history.Value{winOrigin})
 	}
 }
 
@@ -159,14 +168,9 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	dst.MaxColumnID = 2
 	dst.PrimaryKey = catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
 
-	m := newTxModel()
+	m := txmodel.NewModel()
 	for name, tbl := range map[string]*catalog.Table{"sh": sh, "ap": ap, "em": em, "al": al, "dst": dst} {
-		m.tables[tbl.ID] = tbl
-		m.names[name] = tbl.ID
-		m.named[tbl.ID] = map[string]bool{name: true}
-		m.ids[name] = map[catalog.ObjectID]bool{tbl.ID: true}
-		m.rows[tbl.ID] = map[string]storedRow{}
-		m.keys[tbl.ID] = map[string]string{}
+		m.SetTable(name, tbl)
 	}
 	const (
 		s0Old logentry.LSN = 1
@@ -183,13 +187,12 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	}
 	oldShRow := []history.Value{history.Int64Value(1), history.Int64Value(10)}
 	newShRow := []history.Value{history.Int64Value(1), history.Int64Value(99)}
-	m.versions["sh"] = []*tableVersion{
-		{lsn: s0Old, table: sh, rows: [][]history.Value{oldShRow}},
-		{lsn: s0New, table: sh, rows: [][]history.Value{newShRow}},
-	}
+	m.SetVersionHistory("sh", []*txmodel.TableVersion{
+		{LSN: s0Old, Table: sh, Rows: [][]history.Value{oldShRow}},
+		{LSN: s0New, Table: sh, Rows: [][]history.Value{newShRow}},
+	})
 	newShRK := mustRowKey(sh, newShRow)
-	m.rows[sh.ID]["sh1"] = storedRow{key: newShRK, values: newShRow}
-	m.keys[sh.ID][newShRK] = "sh1"
+	m.PutRow(sh.ID, "sh1", txmodel.StoredRow{Key: newShRK, Values: newShRow})
 
 	emRow1 := []history.Value{history.Int64Value(1), history.NullValue()}
 	emRow2 := []history.Value{history.Int64Value(2), history.Int64Value(1)}
@@ -202,10 +205,9 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 		{"em1", emRK1, emRow1},
 		{"em2", emRK2, emRow2},
 	} {
-		m.rows[em.ID][item.raw] = storedRow{key: item.rk, values: item.row}
-		m.keys[em.ID][item.rk] = item.raw
+		m.PutRow(em.ID, item.raw, txmodel.StoredRow{Key: item.rk, Values: item.row})
 	}
-	if err := m.buildCatalog(); err != nil {
+	if err := m.BuildCatalog(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -244,15 +246,15 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	alAfter.Columns = append(alAfter.Columns, addedCol)
 
 	dstRow := []history.Value{history.Int64Value(1), history.Int64Value(10)}
-	ch := &entryChanges{
-		names:       map[string]catalog.ObjectID{},
-		tables:      map[catalog.ObjectID]*catalog.Table{al.ID: alAfter},
-		stored:      map[string]storedRow{"dst1": {key: mustRowKey(dst, dstRow), values: dstRow}},
-		rowTables:   map[string]*catalog.Table{"dst1": dst},
-		deletes:     [][]byte{[]byte("em1"), []byte("em2")},
-		deletedRows: map[string]rowRef{"em1": {table: em.ID, key: emRK1}, "em2": {table: em.ID, key: emRK2}},
-		entries:     map[string]bool{},
-		counters:    map[string][]byte{},
+	ch := &txmodel.EntryChanges{
+		Names:       map[string]catalog.ObjectID{},
+		Tables:      map[catalog.ObjectID]*catalog.Table{al.ID: alAfter},
+		Stored:      map[string]txmodel.StoredRow{"dst1": {Key: mustRowKey(dst, dstRow), Values: dstRow}},
+		RowTables:   map[string]*catalog.Table{"dst1": dst},
+		Deletes:     [][]byte{[]byte("em1"), []byte("em2")},
+		DeletedRows: map[string]txmodel.RowRef{"em1": {Table: em.ID, Key: emRK1}, "em2": {Table: em.ID, Key: emRK2}},
+		Entries:     map[string]bool{},
+		Counters:    map[string][]byte{},
 	}
 
 	steps := []history.Step{
@@ -287,8 +289,11 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	s1 := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "tenant-1")
 	c := &TxChecker{
 		ops:        []history.Op{op},
-		statements: [][]syntax.Statement{stmts},
 		model:      m,
+		ddl:        ddlcheck.NewChecker(),
+		probes:     probecheck.NewChecker(1),
+		idem:       idempotency.NewTracker(1),
+		tables:     tablecheck.NewTracker(),
 		multiShard: true,
 		shardOf:    map[logentry.LSN]ids.ShardID{lsn: s1},
 		shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
@@ -296,16 +301,18 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 			MaxSharedLSN: map[ids.ShardID]logentry.LSN{s1: s0Old},
 			CommitScope:  map[logentry.LSN]*objectScope{lsn: {Tables: map[string]bool{"sh": true, "ap": true, "em": true, "al": true, "dst": true}}},
 		}),
-		committed:  map[int][]logentry.LSN{0: {lsn}},
-		leaderTime: map[logentry.LSN]time.Time{lsn: at},
-		numbers:    map[logentry.LSN]map[string][]history.Value{lsn: {counterKey: {history.Int64Value(11)}}},
-		numberState: tablecheck.NumberState{
-			AutoCounters: map[string]uint64{counterKey: 10},
-			CounterLog:   map[string][]counterAt{counterKey: {{LSN: s0New, Value: 10}, {LSN: lsn, Value: 10}}},
-		},
-		rowIDs:     tablecheck.RowIDState{Counters: map[string]uint64{string(rowIDCounterKey): 1}},
-		nowOrigins: map[logentry.LSN][]history.Value{},
 	}
+	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, func(*history.Request, []syntax.Statement) (string, string) { return "", "" }); err != nil {
+		t.Fatal(err)
+	}
+	c.idem.SetCommitted(0, []logentry.LSN{lsn})
+	c.idem.RecordCommit(lsn, opt.Some(at))
+	c.tables.RecordNumbers(lsn, map[string][]history.Value{counterKey: {history.Int64Value(11)}})
+	c.tables.SetNumberState(tablecheck.NumberState{
+		AutoCounters: map[string]uint64{counterKey: 10},
+		CounterLog:   map[string][]counterAt{counterKey: {{LSN: s0New, Value: 10}, {LSN: lsn, Value: 10}}},
+	})
+	c.tables.SetRowIDState(tablecheck.RowIDState{Counters: map[string]uint64{string(rowIDCounterKey): 1}})
 
 	if err := c.checkEntry(lsn, 0, ch); err != nil {
 		t.Fatal(err)
@@ -314,11 +321,11 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	if len(c.Violations()) != 0 {
 		t.Fatalf("violations after winning candidate = %+v, want none", c.Violations())
 	}
-	if len(c.entryReads) != 1 || !reflect.DeepEqual(c.entryReads[0].Res.Rows, [][]history.Value{{history.Int64Value(10)}}) {
-		t.Fatalf("entryReads = %+v, want 1 read returning [[10]]", c.entryReads)
+	if len(c.probes.EntryReads()) != 1 || !reflect.DeepEqual(c.probes.EntryReads()[0].Res.Rows, [][]history.Value{{history.Int64Value(10)}}) {
+		t.Fatalf("entryReads = %+v, want 1 read returning [[10]]", c.probes.EntryReads())
 	}
-	if len(c.entryPages) != 1 {
-		t.Fatalf("len(entryPages) = %d, want 1", len(c.entryPages))
+	if len(c.probes.EntryPages()) != 1 {
+		t.Fatalf("len(entryPages) = %d, want 1", len(c.probes.EntryPages()))
 	}
 	wantScenes := Scenes{
 		SceneSetAutoIncrementRaised: 1,
@@ -329,8 +336,8 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	if !maps.Equal(c.Scenes(), wantScenes) {
 		t.Fatalf("scenes = %v, want %v", c.Scenes(), wantScenes)
 	}
-	if !reflect.DeepEqual(c.nowOrigins[lsn], []history.Value{wantOrigin}) {
-		t.Fatalf("nowOrigins[%d] = %+v, want [%+v]", lsn, c.nowOrigins[lsn], wantOrigin)
+	if !reflect.DeepEqual(c.probes.NowOrigins()[lsn], []history.Value{wantOrigin}) {
+		t.Fatalf("nowOrigins[%d] = %+v, want [%+v]", lsn, c.probes.NowOrigins()[lsn], wantOrigin)
 	}
 
 	// Confirm the primary probe actually fails and exercises every outcome
@@ -344,10 +351,10 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 		t.Fatalf("primary probe = %+v, want dirty with 1 read, 1 page, 1 nowOrigin, and SceneManagerAndReports=1", primary)
 	}
 	var wantWin ProbeOutcome
-	for _, r := range c.entryReads {
+	for _, r := range c.probes.EntryReads() {
 		wantWin.AddRead(r)
 	}
-	for _, p := range c.entryPages {
+	for _, p := range c.probes.EntryPages() {
 		wantWin.AddPage(p)
 	}
 	same := c.sameResultsAt(lsn, 0, ch, stmts, steps, wantWin)
@@ -360,13 +367,13 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	if len(c.Violations()) != 0 {
 		t.Fatalf("violations after probes = %+v, want none", c.Violations())
 	}
-	if len(c.entryReads) != 1 || len(c.entryPages) != 1 {
-		t.Fatalf("entryReads/entryPages mutated by probes: %d/%d", len(c.entryReads), len(c.entryPages))
+	if len(c.probes.EntryReads()) != 1 || len(c.probes.EntryPages()) != 1 {
+		t.Fatalf("entryReads/entryPages mutated by probes: %d/%d", len(c.probes.EntryReads()), len(c.probes.EntryPages()))
 	}
 	if !maps.Equal(c.Scenes(), wantScenes) {
 		t.Fatalf("scenes mutated by probes = %v, want %v", c.Scenes(), wantScenes)
 	}
-	if !reflect.DeepEqual(c.nowOrigins[lsn], []history.Value{wantOrigin}) {
-		t.Fatalf("nowOrigins[%d] mutated by probes = %+v, want [%+v]", lsn, c.nowOrigins[lsn], wantOrigin)
+	if !reflect.DeepEqual(c.probes.NowOrigins()[lsn], []history.Value{wantOrigin}) {
+		t.Fatalf("nowOrigins[%d] mutated by probes = %+v, want [%+v]", lsn, c.probes.NowOrigins()[lsn], wantOrigin)
 	}
 }

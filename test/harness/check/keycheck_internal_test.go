@@ -6,8 +6,11 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -17,7 +20,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // countKeyScenes counts a resend after an unknown outcome, sends of one key
@@ -46,14 +48,14 @@ func TestCountKeyScenes(t *testing.T) {
 		{"one key of two tenants", []history.Op{send(0, 0, 1, history.MethodExecuteTx, "a", history.OK), send(0, 2, 3, history.MethodExecuteTx, "", history.Fail)}, Scenes{SceneSameKeyOtherTenant: 1}},
 		{"no scene: one after the other, and a key of a tenant with no answer", []history.Op{send(0, 0, 1, history.MethodExecuteTx, "", history.OK), send(1, 2, 3, history.MethodExecuteTx, "", history.OK), send(0, 4, -1, history.MethodExecuteTx, "a", history.Unknown)}, Scenes{}},
 	} {
-		c := &TxChecker{ops: tc.ops, idem: checkcore.IdempotencyIndex{Marker: make([]int64, len(tc.ops)), ByMarker: map[int64]int{}}, committed: map[int][]logentry.LSN{}}
+		c := &TxChecker{ops: tc.ops, idem: idempotency.NewTracker(len(tc.ops)), probes: probecheck.NewChecker(len(tc.ops))}
 		for i := range c.ops {
 			c.ops[i].ID = i
 		}
-		if err := c.groupKeys(); err != nil {
+		if err := idempotency.GroupKeys(c.ops, c.probes.Statements(), c.idem.Index()); err != nil {
 			t.Fatal(err)
 		}
-		c.checkKeys(nil)
+		idempotency.CheckKeys(c.historyIndex(), c.idem.Index(), c.purgeIndex(), &c.findings, nil)
 		for _, name := range []string{SceneResendUnknown, SceneSameKeyAtOnce, SceneBeginWaitsForKey, SceneSameKeyOtherTenant} {
 			if c.Scenes()[name] != tc.want[name] {
 				t.Errorf("%s: the scene %s has the count %d, want %d", tc.name, name, c.Scenes()[name], tc.want[name])
@@ -63,24 +65,48 @@ func TestCountKeyScenes(t *testing.T) {
 }
 
 func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, commitOp map[logentry.LSN]int, lsns []logentry.LSN, times map[logentry.LSN]time.Time, shardOf map[logentry.LSN]ids.ShardID) *TxChecker {
+	idem := idempotency.NewTracker(len(ops))
+	for i, l := range commits {
+		idem.SetCommitted(i, l)
+	}
+	for lsn, i := range commitOp {
+		idem.SetCommitOp(lsn, i)
+	}
+	for _, lsn := range lsns {
+		if at, ok := times[lsn]; ok {
+			idem.RecordCommit(lsn, opt.Some(at))
+		} else {
+			idem.RecordCommit(lsn, opt.None[time.Time]())
+		}
+	}
 	c := &TxChecker{
-		ops:           ops,
-		model:         newTxModel(),
-		statements:    make([][]syntax.Statement, len(ops)),
-		idem:          checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}},
-		committed:     commits,
-		commitOp:      commitOp,
-		multiAssigned: map[logentry.LSN]bool{},
-		sendsOf:       map[logentry.LSN][]int{},
-		lsns:          lsns,
-		leaderTime:    times,
-		multiShard:    shardOf != nil,
-		shardOf:       shardOf,
+		ops:        ops,
+		model:      txmodel.NewModel(),
+		ddl:        ddlcheck.NewChecker(),
+		probes:     probecheck.NewChecker(len(ops)),
+		idem:       idem,
+		multiShard: shardOf != nil,
+		shardOf:    shardOf,
 	}
 	for i := range c.ops {
 		c.ops[i].ID = i
 	}
 	return c
+}
+
+func (c *TxChecker) readTestRequests() error {
+	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
+		return err
+	}
+	return idempotency.GroupKeys(c.ops, c.probes.Statements(), c.idem.Index())
+}
+
+func (c *TxChecker) groupTestKeys() error {
+	return idempotency.GroupKeys(c.ops, c.probes.Statements(), c.idem.Index())
+}
+
+func (c *TxChecker) checkTestKeys() {
+	idempotency.CheckKeys(c.historyIndex(), c.idem.Index(), c.purgeIndex(), &c.findings, c.historyIndex().Done())
 }
 
 func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
@@ -95,10 +121,10 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("k0")}}, Response: &history.Response{Replayed: true}},
 		}
 		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, map[logentry.LSN]int{}, nil, map[logentry.LSN]time.Time{}, nil)
-		if err := c.groupKeys(); err != nil {
+		if err := c.groupTestKeys(); err != nil {
 			t.Fatal(err)
 		}
-		c.checkKeys(c.done())
+		c.checkTestKeys()
 		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("violations = %v, want TX-6 for M=0 replay", c.Violations())
 		}
@@ -118,11 +144,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			map[logentry.LSN]time.Time{10: base},
 			nil,
 		)
-		c.idem.Marker[0], c.idem.Marker[1] = 1, 1
-		if err := c.groupKeys(); err != nil {
+		c.idem.Index().Marker[0], c.idem.Index().Marker[1] = 1, 1
+		if err := c.groupTestKeys(); err != nil {
 			t.Fatal(err)
 		}
-		c.checkKeys(c.done())
+		c.checkTestKeys()
 		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" && v.Message != "" }) {
 			t.Fatalf("violations = %v, want TX-6 for pre-commit dead-zone replay", c.Violations())
 		}
@@ -155,11 +181,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				map[logentry.LSN]time.Time{10: base},
 				nil,
 			)
-			if err := c.readRequests(); err != nil {
+			if err := c.readTestRequests(); err != nil {
 				t.Fatal(err)
 			}
-			c.commitOp = map[logentry.LSN]int{10: 0}
-			c.checkKeys(c.done())
+			c.idem.SetCommitOp(10, 0)
+			c.checkTestKeys()
 			got := slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" })
 			if got != tc.want {
 				t.Errorf("%s: violations = %v, want TX-6: %t", tc.name, c.Violations(), tc.want)
@@ -179,11 +205,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			map[logentry.LSN]time.Time{10: base},
 			nil,
 		)
-		if err := c.readRequests(); err != nil {
+		if err := c.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		c.commitOp = map[logentry.LSN]int{10: 0}
-		c.checkKeys(c.done())
+		c.idem.SetCommitOp(10, 0)
+		c.checkTestKeys()
 		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("violations = %v, want TX-6 for tampered Transaction Emits on replay", c.Violations())
 		}
@@ -213,11 +239,13 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(2100 * time.Millisecond)},
 				nil,
 			)
-			if err := c.readRequests(); err != nil {
+			if err := c.readTestRequests(); err != nil {
 				t.Fatal(err)
 			}
-			c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 2}
-			c.checkKeys(c.done())
+			c.idem.SetCommitOp(10, 0)
+			c.idem.SetCommitOp(11, 1)
+			c.idem.SetCommitOp(12, 2)
+			c.checkTestKeys()
 			return c
 		}
 
@@ -254,11 +282,12 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			map[logentry.LSN]time.Time{10: base, 11: base.Add(time.Second)},
 			nil,
 		)
-		if err := cEarly.readRequests(); err != nil {
+		if err := cEarly.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		cEarly.commitOp = map[logentry.LSN]int{10: 0, 11: 1}
-		cEarly.checkKeys(cEarly.done())
+		cEarly.idem.SetCommitOp(10, 0)
+		cEarly.idem.SetCommitOp(11, 1)
+		cEarly.checkTestKeys()
 		if !slices.ContainsFunc(cEarly.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
 			t.Fatalf("early Epoch-2 commit violations = %v, want TX-6", cEarly.Violations())
 		}
@@ -285,13 +314,15 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				map[logentry.LSN]time.Time{10: base, 11: base.Add(time.Millisecond), 12: base.Add(2 * time.Millisecond)},
 				nil,
 			)
-			if err := c.readRequests(); err != nil {
+			if err := c.readTestRequests(); err != nil {
 				t.Fatal(err)
 			}
-			c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 2}
-			c.multiAssigned[10] = true
-			c.multiAssigned[12] = true
-			c.checkKeys(c.done())
+			c.idem.SetCommitOp(10, 0)
+			c.idem.SetCommitOp(11, 1)
+			c.idem.SetCommitOp(12, 2)
+			c.idem.SetMultiAssigned(10)
+			c.idem.SetMultiAssigned(12)
+			c.checkTestKeys()
 			return c.Violations()
 		}
 		if vs := runPurged(false, false); len(vs) > 0 {
@@ -333,11 +364,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			times,
 			shardOf,
 		)
-		c.idem.Marker[0], c.idem.Marker[1], c.idem.Marker[2], c.idem.Marker[3] = 1, 2, 1, 3
-		if err := c.groupKeys(); err != nil {
+		c.idem.Index().Marker[0], c.idem.Index().Marker[1], c.idem.Index().Marker[2], c.idem.Index().Marker[3] = 1, 2, 1, 3
+		if err := c.groupTestKeys(); err != nil {
 			t.Fatal(err)
 		}
-		c.checkKeys(c.done())
+		c.checkTestKeys()
 		if len(c.Violations()) > 0 {
 			t.Fatalf("valid shardA replay with skewed shardB clock reported violations %v, want none", c.Violations())
 		}
@@ -357,11 +388,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(200 * time.Millisecond)},
 			map[logentry.LSN]ids.ShardID{10: shardA, 11: shardA, 12: shardB},
 		)
-		cLag.idem.Marker[0], cLag.idem.Marker[1], cLag.idem.Marker[2], cLag.idem.Marker[3] = 1, 2, 1, 3
-		if err := cLag.groupKeys(); err != nil {
+		cLag.idem.Index().Marker[0], cLag.idem.Index().Marker[1], cLag.idem.Index().Marker[2], cLag.idem.Index().Marker[3] = 1, 2, 1, 3
+		if err := cLag.groupTestKeys(); err != nil {
 			t.Fatal(err)
 		}
-		cLag.checkKeys(cLag.done())
+		cLag.checkTestKeys()
 		if len(cLag.Violations()) > 0 {
 			t.Fatalf("post-TTL shardA re-execution with lagging shardB clock reported false violations %v, want none", cLag.Violations())
 		}
@@ -391,11 +422,11 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				times[11] = base.Add(time.Millisecond)
 			}
 			c := makeSyntheticChecker(ops, commits, commitOp, lsns, times, nil)
-			c.idem.Marker[0], c.idem.Marker[1] = 1, 2
-			if err := c.groupKeys(); err != nil {
+			c.idem.Index().Marker[0], c.idem.Index().Marker[1] = 1, 2
+			if err := c.groupTestKeys(); err != nil {
 				t.Fatal(err)
 			}
-			c.checkKeys(c.done())
+			c.checkTestKeys()
 			return c, c.Violations()
 		}
 
@@ -424,13 +455,13 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("krcut"), Probe: opt.Some(history.KeyReuseExecuteTxProbe()), Steps: []history.Step{workload.MarkerStep(2)}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
 		}
 		cCut := makeSyntheticChecker(opsCut, map[int][]logentry.LSN{}, nil, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
-		if err := cCut.readRequests(); err != nil {
+		if err := cCut.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		if got := cCut.idem.ByMarker[2]; got != 2 {
+		if got := cCut.idem.Index().ByMarker[2]; got != 2 {
 			t.Fatalf("byMarker[2] = %d, want 2 (OK resend)", got)
 		}
-		if got := cCut.sends(2); !slices.Equal(got, []int{1, 2}) {
+		if got := cCut.idem.Index().Sends(cCut.ops, 2); !slices.Equal(got, []int{1, 2}) {
 			t.Fatalf("sends(2) = %v, want [1 2]", got)
 		}
 
@@ -446,16 +477,16 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), FailsWith: opt.Some(reasons.IdempotencyKeyReused.Reason()), Body: history.TransactionRequest{Key: opt.Some("krfp"), TTLSeconds: opt.Some[int64](workload.LongTTLSeconds), Fingerprint: opt.Some(fp1), Probe: opt.Some(history.KeyReuseTransactionProbe())}}, Response: &history.Response{Replayed: true}},
 		}
 		cFp := makeSyntheticChecker(opsFp, map[int][]logentry.LSN{1: {10}}, map[logentry.LSN]int{10: 1}, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
-		if err := cFp.readRequests(); err != nil {
+		if err := cFp.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		if got := cFp.sends(1); !slices.Equal(got, []int{1, 2}) {
+		if got := cFp.idem.Index().Sends(cFp.ops, 1); !slices.Equal(got, []int{1, 2}) {
 			t.Fatalf("sends(1) = %v, want [1 2]", got)
 		}
-		if got := cFp.idem.ByMarker[2]; got != 1 {
+		if got := cFp.idem.Index().ByMarker[2]; got != 1 {
 			t.Fatalf("byMarker[2] = %d, want 1, the send that sent the marker", got)
 		}
-		cFp.checkKeys(cFp.done())
+		cFp.checkTestKeys()
 		if len(cFp.Violations()) > 0 {
 			t.Fatalf("replay of the own commit of a probe reported violations %v, want none", cFp.Violations())
 		}
@@ -474,11 +505,12 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			map[logentry.LSN]time.Time{10: base, 11: base.Add(200 * time.Millisecond)},
 			nil,
 		)
-		if err := cBack.readRequests(); err != nil {
+		if err := cBack.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		cBack.commitOp = map[logentry.LSN]int{10: 0, 11: 2}
-		cBack.checkKeys(cBack.done())
+		cBack.idem.SetCommitOp(10, 0)
+		cBack.idem.SetCommitOp(11, 2)
+		cBack.checkTestKeys()
 		if len(cBack.Violations()) > 0 {
 			t.Fatalf("fresh-marker Epoch-2 rejected before expiry reported violations %v, want none", cBack.Violations())
 		}
@@ -507,7 +539,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				nil,
 			)
 			c.streams = streamcheck.NewChecker()
-			if err := c.readRequests(); err != nil {
+			if err := c.readTestRequests(); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
@@ -530,10 +562,12 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			if err := c.streams.Apply(c.streamEnv(), 12, 2, streamcheck.ApplyChanges{Events: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 1, Events: [][]byte{e2}}}}); err != nil {
 				t.Fatal(err)
 			}
-			c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 2}
-			c.multiAssigned[10] = true
-			c.multiAssigned[12] = true
-			if err := c.checkEmitResults(); err != nil {
+			c.idem.SetCommitOp(10, 0)
+			c.idem.SetCommitOp(11, 1)
+			c.idem.SetCommitOp(12, 2)
+			c.idem.SetMultiAssigned(10)
+			c.idem.SetMultiAssigned(12)
+			if err := c.streams.CheckEmitResults(c.streamEnv()); err != nil {
 				t.Fatal(err)
 			}
 			return c.Violations()
@@ -577,14 +611,16 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 			map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(2100 * time.Millisecond)},
 			nil,
 		)
-		if err := c.readRequests(); err != nil {
+		if err := c.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		if c.idem.Group[2] != c.idem.Group[3] || c.idem.Group[2] == c.idem.Group[0] || c.idem.Marker[2] != 2 {
-			t.Fatalf("operation 2 is in the group %d with the marker %d, operation 0 in the group %d, and operation 3 in the group %d: want operation 2 in the group of operation 3, with the marker 2", c.idem.Group[2], c.idem.Marker[2], c.idem.Group[0], c.idem.Group[3])
+		if c.idem.Index().Group[2] != c.idem.Index().Group[3] || c.idem.Index().Group[2] == c.idem.Index().Group[0] || c.idem.Index().Marker[2] != 2 {
+			t.Fatalf("operation 2 is in the group %d with the marker %d, operation 0 in the group %d, and operation 3 in the group %d: want operation 2 in the group of operation 3, with the marker 2", c.idem.Index().Group[2], c.idem.Index().Marker[2], c.idem.Index().Group[0], c.idem.Index().Group[3])
 		}
-		c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 3}
-		c.checkKeys(c.done())
+		c.idem.SetCommitOp(10, 0)
+		c.idem.SetCommitOp(11, 1)
+		c.idem.SetCommitOp(12, 3)
+		c.checkTestKeys()
 		if len(c.Violations()) > 0 {
 			t.Fatalf("violations = %v, want none", c.Violations())
 		}
@@ -593,11 +629,11 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 	t.Run("no send of either request sent a marker", func(t *testing.T) {
 		ops := []history.Op{tx(0, workload.ShortTTLSeconds, history.Fail), tx(2, workload.LongTTLSeconds, history.Fail), tx(4, workload.LongTTLSeconds, history.Fail)}
 		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
-		if err := c.readRequests(); err != nil {
+		if err := c.readTestRequests(); err != nil {
 			t.Fatal(err)
 		}
-		if want := []int{0, 1, 1}; !slices.Equal(c.idem.Group, want) {
-			t.Fatalf("groups = %v, want %v", c.idem.Group, want)
+		if want := []int{0, 1, 1}; !slices.Equal(c.idem.Index().Group, want) {
+			t.Fatalf("groups = %v, want %v", c.idem.Index().Group, want)
 		}
 	})
 
@@ -608,8 +644,8 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 			tx(4, workload.LongTTLSeconds, history.Fail),
 		}
 		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
-		if err := c.readRequests(); err == nil {
-			t.Fatalf("readRequests grouped operation 2 into the group %d, want an error", c.idem.Group[2])
+		if err := c.readTestRequests(); err == nil {
+			t.Fatalf("readRequests grouped operation 2 into the group %d, want an error", c.idem.Index().Group[2])
 		}
 	})
 }

@@ -20,10 +20,7 @@ import (
 )
 
 // GenRow is a row of genTable that a committed entry writes.
-type GenRow struct {
-	I    int64
-	U, T history.Value
-}
+type GenRow = checkcore.GenRow
 
 // GenRows returns the rows of genTable written by a committed entry, sorted by I.
 func GenRows(model checkcore.ModelView, rows iter.Seq2[*catalog.Table, []history.Value]) []GenRow {

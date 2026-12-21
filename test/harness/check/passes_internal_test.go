@@ -6,7 +6,9 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -30,25 +32,26 @@ func TestCommitterStartTakesTheSendThatTheFirstPassGaveTheCommit(t *testing.T) {
 		map[logentry.LSN]time.Time{3: base, 7: base, 9: base},
 		nil,
 	)
-	c.idem.Marker[0], c.idem.Marker[1], c.idem.Marker[2] = 1, 1, 1
-	if err := c.groupKeys(); err != nil {
+	c.idem.Index().Marker[0], c.idem.Index().Marker[1], c.idem.Index().Marker[2] = 1, 1, 1
+	if err := idempotency.GroupKeys(c.ops, c.probes.Statements(), c.idem.Index()); err != nil {
 		t.Fatal(err)
 	}
-	for k := range c.idem.Groups {
-		c.idem.Groups[k].RecordCommits = 3
+	for k := range c.idem.Index().Groups {
+		c.idem.Index().Groups[k].RecordCommits = 3
 	}
-	if got := c.committerStart(7, 0); got != 0 {
+	if got := c.idem.CommitterStart(c.ops, c.probes.Statements(), 7, 0); got != 0 {
 		t.Fatalf("committerStart before the attribution = %d, want the earliest send 0", got)
 	}
-	c.commitOp[7], c.multiAssigned[7] = 1, true
-	c.sendsOf[9] = []int{2, 1}
-	if got := c.committerStart(7, 0); got != 10 {
+	c.idem.SetCommitOp(7, 1)
+	c.idem.SetMultiAssigned(7)
+	c.idem.SetSendsOf(9, []int{2, 1})
+	if got := c.idem.CommitterStart(c.ops, c.probes.Statements(), 7, 0); got != 10 {
 		t.Errorf("committerStart of the commit that the first pass gave send 1 = %d, want its start 10", got)
 	}
-	if got := c.committerStart(9, 0); got != 10 {
+	if got := c.idem.CommitterStart(c.ops, c.probes.Statements(), 9, 0); got != 10 {
 		t.Errorf("committerStart of the commit that the first pass left to sends 1 and 2 = %d, want the start 10 of the earlier", got)
 	}
-	if got := c.committerStart(3, 0); got != 0 {
+	if got := c.idem.CommitterStart(c.ops, c.probes.Statements(), 3, 0); got != 0 {
 		t.Errorf("committerStart of a commit without an attribution = %d, want the earliest send 0", got)
 	}
 }
@@ -63,29 +66,41 @@ func TestTheFirstPassAttributesEachCommitBeforeTheState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh := &TxChecker{ops: ops, model: newTxModel(), idem: checkcore.IdempotencyIndex{ByMarker: map[int64]int{}, Marker: make([]int64, len(ops))}, committed: map[int][]logentry.LSN{},
-		leaderTime: map[logentry.LSN]time.Time{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{}, shardOf: shardOf, multiShard: true}
-	if err := fresh.readRequests(); err != nil {
+	fresh := &TxChecker{
+		ops:        ops,
+		model:      txmodel.NewModel(),
+		probes:     probecheck.NewChecker(len(ops)),
+		idem:       idempotency.NewTracker(len(ops)),
+		shardOf:    shardOf,
+		multiShard: true,
+	}
+	if err := fresh.probes.ReadRequests(fresh.ops, fresh.idem.Index(), &fresh.findings, staticRefusalAll(fresh.probes.Statements)); err != nil {
 		t.Fatal(err)
 	}
-	if err := fresh.countRecordCommits(commits); err != nil {
+	if err := idempotency.GroupKeys(fresh.ops, fresh.probes.Statements(), fresh.idem.Index()); err != nil {
+		t.Fatal(err)
+	}
+	if err := idempotency.CountRecordCommits(fresh.ops, fresh.idem.Index(), commits); err != nil {
 		t.Fatal(err)
 	}
 	decoded, err := fresh.attribute(commits)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded) != len(commits) || len(fresh.model.tables) != 0 {
-		t.Fatalf("the first pass decoded %d of %d commits and built %d tables of the model of the second pass, want all and none", len(decoded), len(commits), len(fresh.model.tables))
+	if len(decoded) != len(commits) || fresh.model.TableCount() != 0 {
+		t.Fatalf("the first pass decoded %d of %d commits and built %d tables of the model of the second pass, want all and none", len(decoded), len(commits), fresh.model.TableCount())
 	}
-	for lsn, i := range c.commitOp {
-		if fresh.commitOp[lsn] != i {
-			t.Errorf("the first pass gives the commit at LSN %d to operation %d, and the checks to %d", lsn, fresh.commitOp[lsn], i)
+	for _, lsn := range c.idem.LSNs() {
+		if i, ok := c.CommitOp(lsn); ok {
+			if got, _ := fresh.CommitOp(lsn); got != i {
+				t.Errorf("the first pass gives the commit at LSN %d to operation %d, and the checks to %d", lsn, got, i)
+			}
 		}
 	}
-	for i, lsns := range c.committed {
-		if len(fresh.committed[i]) != len(lsns) {
-			t.Errorf("the first pass gives operation %d the commits %v, and the checks %v", i, fresh.committed[i], lsns)
+	for i := range c.ops {
+		lsns := c.Committed(i)
+		if len(fresh.Committed(i)) != len(lsns) {
+			t.Errorf("the first pass gives operation %d the commits %v, and the checks %v", i, fresh.Committed(i), lsns)
 		}
 	}
 }

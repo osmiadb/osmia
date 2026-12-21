@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -164,10 +163,10 @@ func TestSerialValuesClonesStepsAndUpdatesQuery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &TxChecker{
-				ops:     []history.Op{{ID: 0, Request: &history.Request{Body: tc.body}}},
-				genRows: map[logentry.LSN][]genRow{1: rows},
+				ops: []history.Op{{ID: 0, Request: &history.Request{Body: tc.body}}},
 			}
-			got := c.serialValues(SerialStep{Op: 0, Commit: 1})
+			c.tables.RecordGenRows(1, rows)
+			got := c.SerialRequest(SerialStep{Op: 0, Commit: 1})
 			if gotSQL := got.Steps()[0].SQL; gotSQL != wantSQL {
 				t.Errorf("serialValues SQL = %q, want %q", gotSQL, wantSQL)
 			}
@@ -178,14 +177,14 @@ func TestSerialValuesClonesStepsAndUpdatesQuery(t *testing.T) {
 	}
 	t.Run("QueryWithWrongBoundStepCountPanics", func(t *testing.T) {
 		c := &TxChecker{
-			ops:        []history.Op{{ID: 0, Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: origSQL}}}}},
-			boundSteps: map[logentry.LSN][]history.Step{1: {{SQL: "SELECT 1"}, {SQL: "SELECT 2"}}},
+			ops: []history.Op{{ID: 0, Request: &history.Request{Body: history.QueryRequest{Step: history.Step{SQL: origSQL}}}}},
 		}
+		c.idem.SetBoundSteps(1, []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 2"}})
 		defer func() {
 			if r := recover(); r == nil {
 				t.Errorf("serialValues did not panic on a Query with 2 bound steps")
 			}
 		}()
-		_ = c.serialValues(SerialStep{Op: 0, Commit: 1})
+		_ = c.SerialRequest(SerialStep{Op: 0, Commit: 1})
 	})
 }

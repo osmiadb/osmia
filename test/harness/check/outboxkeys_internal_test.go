@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -38,22 +39,22 @@ func TestTheKeysOfTheOutboxAreChangesOfTheOutbox(t *testing.T) {
 		logentry.TableDeleteRange{Lower: payloads.Start, Upper: payloads.End},
 		logentry.TableDeleteRange{Lower: retired.Start, Upper: retired.End},
 	}
-	ch, err := newTxModel().decode(logentry.Entry{LSN: 1, Mutations: muts})
+	ch, err := txmodel.NewModel().Decode(logentry.Entry{LSN: 1, Mutations: muts})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ch.outbox) != len(muts) {
-		t.Fatalf("the changes of the outbox are %d mutations, want the %d of the entry", len(ch.outbox), len(muts))
+	if len(ch.Outbox) != len(muts) {
+		t.Fatalf("the changes of the outbox are %d mutations, want the %d of the entry", len(ch.Outbox), len(muts))
 	}
-	for i, m := range ch.outbox {
+	for i, m := range ch.Outbox {
 		if !sameMutation(m, muts[i]) {
 			t.Fatalf("the change %d of the outbox is %#v, want %#v", i, m, muts[i])
 		}
 	}
-	if len(ch.other) != 0 || len(ch.deletes) != 0 || len(ch.ranges) != 0 || len(ch.events) != 0 || len(ch.cstate) != 0 {
-		t.Fatalf("the entry made changes other than of the outbox: other %d, deletes %d, ranges %d, events %d, consumers %d", len(ch.other), len(ch.deletes), len(ch.ranges), len(ch.events), len(ch.cstate))
+	if len(ch.Other) != 0 || len(ch.Deletes) != 0 || len(ch.Ranges) != 0 || len(ch.Events) != 0 || len(ch.CState) != 0 {
+		t.Fatalf("the entry made changes other than of the outbox: other %d, deletes %d, ranges %d, events %d, consumers %d", len(ch.Other), len(ch.Deletes), len(ch.Ranges), len(ch.Events), len(ch.CState))
 	}
-	if ch.noDataOrCatalogEffects() {
+	if ch.NoDataOrCatalogEffects() {
 		t.Fatal("an entry that changed the outbox has no effects")
 	}
 

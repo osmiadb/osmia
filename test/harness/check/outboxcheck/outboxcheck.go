@@ -1183,21 +1183,9 @@ type ApplyChanges struct {
 	DroppedObjects []catalog.ObjectID
 }
 
-var outboxKinds = []keys.Kind{keys.OutboxMeta, keys.OutboxPayload, keys.InboxDedup, keys.RetiredDedup}
-
 // IsOutboxKey reports whether key is an outbox event key or operational control
 // state key.
-func IsOutboxKey(key []byte) bool {
-	k, ok := keys.KindOf(key)
-	return ok && (slices.Contains(outboxKinds, k) || k == keys.ControlState)
-}
+func IsOutboxKey(key []byte) bool { return checkcore.IsOutboxKey(key) }
 
 // IsOutboxRange reports whether r deletes any outbox key range.
-func IsOutboxRange(r logentry.TableDeleteRange) bool {
-	for _, k := range outboxKinds {
-		if bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0 {
-			return true
-		}
-	}
-	return false
-}
+func IsOutboxRange(r logentry.TableDeleteRange) bool { return checkcore.IsOutboxRange(r) }

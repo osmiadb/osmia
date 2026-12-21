@@ -42,10 +42,6 @@ const (
 // ConsumerSceneNames are the scenes of the Consumers.
 var ConsumerSceneNames = consumercheck.ConsumerSceneNames
 
-func (c *TxChecker) countConsumerScenes() {
-	c.consumers.CountScenes(c.consumerEnv())
-}
-
 // CountLifeConsumerScenes counts the scenes of the Consumers that the kills
 // of the lives of a run on a server ends show.
 func CountLifeConsumerScenes(c *TxChecker, ends workload.LifeEnds) Scenes {

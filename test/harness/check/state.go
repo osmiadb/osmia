@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
 	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -665,7 +666,7 @@ func (s *tableState) links(key string, row []history.Value, typed []types.Value,
 // stateViolation returns a violation of TX-5 that the check of the state
 // found.
 func stateViolation(format string, args ...any) history.Violation {
-	return history.Violation{Check: history.CheckNameState, Invariant: "TX-5", Message: fmt.Sprintf(format, args...)}
+	return txmodel.StateViolation(format, args...)
 }
 
 // nominalTypeText returns the definition of nt in a form that names the
@@ -794,7 +795,7 @@ func decodeState(m history.Model) (decodedState, []history.Violation) {
 			// what the controls of the run did, which the serial run does
 			// not make.
 			continue
-		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k),
+		case bytes.HasPrefix(k, keys.IdCounter.Tag()), txmodel.IsEntryKey(k),
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),
 			bytes.HasPrefix(k, keys.AutoIncrement.Tag()):
 			// The entries follow from the rows, which CheckState compares
@@ -864,8 +865,8 @@ func decodeState(m history.Model) (decodedState, []history.Violation) {
 			if problem != "" {
 				vs = append(vs, stateViolation("the row %x of the table %s %s", key, name, problem))
 			}
-			if r.values != nil {
-				rows = append(rows, r.values)
+			if r.Values != nil {
+				rows = append(rows, r.Values)
 			}
 		}
 		if !named {
@@ -882,59 +883,10 @@ func decodeState(m history.Model) (decodedState, []history.Violation) {
 // rule of CheckState the row breaks, as the end of a sentence about the row.
 // It returns "" for a row that breaks no rule, and a row without values for
 // a row that does not decode.
+type storedRow = txmodel.StoredRow
+
 func checkRow(t *catalog.Table, key, value []byte) (storedRow, string) {
-	r, err := decodeRow(t, key, value)
-	if err != nil {
-		return storedRow{}, fmt.Sprintf("does not decode: %v", err)
-	}
-	var cols []string
-	for i, c := range t.Columns {
-		if r.values[i].IsNull() && !c.Type.Nullable() {
-			cols = append(cols, c.Name)
-		}
-	}
-	if len(cols) > 0 {
-		return r, fmt.Sprintf("has NULL in the columns %s, which do not allow NULL", strings.Join(cols, ", "))
-	}
-	return r, ""
-}
-
-// decodeRow decodes the row of t with the key and the value. The row keeps a
-// NULL in a column that does not allow NULL, which CheckState reports.
-func decodeRow(t *catalog.Table, key, value []byte) (storedRow, error) {
-	typed, rowID, err := codec.Table{Def: Nullable(t)}.DecodeRowWithID(key, value)
-	if err != nil {
-		return storedRow{}, err
-	}
-	row := make([]history.Value, len(typed))
-	for i, v := range typed {
-		if row[i], err = sqlmodel.ValueOf(v, t.Columns[i].Type); err != nil {
-			return storedRow{}, fmt.Errorf("the column %s: %w", t.Columns[i].Name, err)
-		}
-	}
-	text, err := sqlmodel.RowKey(t, row)
-	if err != nil {
-		return storedRow{}, err
-	}
-	return storedRow{key: text, values: row, rowID: uint64(rowID)}, nil
-}
-
-// keyText returns the text of the key of the row of t whose key is key, as
-// rowKey returns it.
-func keyText(t *catalog.Table, key []byte) (string, error) {
-	// The row of a table that has only the columns of the key has no value.
-	k := *t
-	k.Columns = nil
-	for _, c := range t.Columns {
-		if t.HasTenant() && c.ID == t.TenantColumn || slices.Contains(t.PrimaryKey.Columns, c.ID) {
-			k.Columns = append(k.Columns, c)
-		}
-	}
-	r, err := decodeRow(&k, key, nil)
-	if err != nil {
-		return "", err
-	}
-	return r.key, nil
+	return txmodel.CheckRow(t, key, value)
 }
 
 // Nullable returns a copy of t in which each column that can allow NULL
@@ -942,19 +894,6 @@ func keyText(t *catalog.Table, key []byte) (string, error) {
 // decodes. An Array and a Map cannot allow NULL.
 func Nullable(t *catalog.Table) *catalog.Table {
 	return checkcore.Nullable(t)
-}
-
-// entryRowViolations returns the violations of TX-5 of the rows that the
-// entry at lsn with the changes ch writes.
-func entryRowViolations(lsn logentry.LSN, ch *entryChanges) []history.Violation {
-	var vs []history.Violation
-	for _, key := range slices.Sorted(maps.Keys(ch.puts)) {
-		t := ch.rowTables[key]
-		if _, problem := checkRow(t, []byte(key), ch.puts[key]); problem != "" {
-			vs = append(vs, stateViolation("the committed entry at LSN %d writes the row %x of the table %d, which %s", lsn, key, t.ID, problem))
-		}
-	}
-	return vs
 }
 
 // isLiveStreamEvent reports whether ev still has a live visible or scheduled

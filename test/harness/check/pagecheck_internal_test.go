@@ -4,10 +4,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/idempotency"
+	"github.com/osmiadb/osmia/test/harness/check/probecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -94,21 +99,21 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 	}
 	renames := []struct {
 		name     string
-		versions map[string][]*tableVersion
+		versions map[string][]*txmodel.TableVersion
 		bound    string
 	}{
 		{
 			name: "RENAME TO",
-			versions: map[string][]*tableVersion{
-				"t":  {{lsn: 1, table: before, rows: rows}, {lsn: 2}},
-				"t2": {{lsn: 2, table: before, rows: rows}},
+			versions: map[string][]*txmodel.TableVersion{
+				"t":  {{LSN: 1, Table: before, Rows: rows}, {LSN: 2}},
+				"t2": {{LSN: 2, Table: before, Rows: rows}},
 			},
 			bound: `SELECT "k", "v" FROM "t2" ORDER BY "k"`,
 		},
 		{
 			name: "RENAME COLUMN",
-			versions: map[string][]*tableVersion{
-				"t": {{lsn: 1, table: before, rows: rows}, {lsn: 2, table: renamedColumn, rows: rows}},
+			versions: map[string][]*txmodel.TableVersion{
+				"t": {{LSN: 1, Table: before, Rows: rows}, {LSN: 2, Table: renamedColumn, Rows: rows}},
 			},
 			bound: `SELECT "k", "m" AS "v" FROM "t" ORDER BY "k"`,
 		},
@@ -151,25 +156,35 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 						}
 						stmts = append(stmts, p.Statement)
 					}
-					m := newTxModel()
-					m.versions = r.versions
-					c := &TxChecker{
-						ops: []history.Op{op}, statements: [][]syntax.Statement{stmts}, model: m,
-						refused:           map[int]bool{},
-						idem:              checkcore.IdempotencyIndex{Group: []int{-1}},
-						committed:         map[int][]logentry.LSN{},
-						lsns:              []logentry.LSN{1, 2, 3},
-						matchedLSN:        map[int]logentry.LSN{},
-						matchedSharedSnap: map[int]sharedSnap{},
-						boundSteps:        map[logentry.LSN][]history.Step{3: {{SQL: r.bound}, {SQL: r.bound}}},
+					m := txmodel.NewModel()
+					for name, vs := range r.versions {
+						m.SetVersionHistory(name, vs)
 					}
+					idem := idempotency.NewTracker(1)
+					idem.Index().Group = []int{-1}
+					for _, lsn := range []logentry.LSN{1, 2, 3} {
+						idem.RecordCommit(lsn, opt.None[time.Time]())
+					}
+					idem.SetBoundSteps(3, []history.Step{{SQL: r.bound}, {SQL: r.bound}})
+					probes := probecheck.NewChecker(1)
+					probes.Statements()[0] = stmts
+					c := &TxChecker{ops: []history.Op{op}, model: m, idem: idem, probes: probes}
 					if snap.committed {
-						c.committed[0] = []logentry.LSN{3}
+						c.idem.SetCommitted(0, []logentry.LSN{3})
 					}
+					matched := map[int]logentry.LSN{}
 					if snap.matched {
-						c.matchedLSN[0] = 1
+						matched[0] = 1
 					}
-					if err := c.checkSingleSnapshotPagination(); err != nil {
+					if err := tablecheck.CheckSingleSnapshotPagination(tablecheck.SingleSnapshotInput{
+						History:           c.historyIndex(),
+						Idempotency:       c.idem.Index(),
+						Model:             c.modelView(),
+						MatchedLSN:        matched,
+						MatchedSharedSnap: map[int]sharedSnap{},
+						SharedLinearizeAt: c.shared.SharedLinearizeAt,
+						BeforeMetaAt:      c.shared.BeforeMetaAt,
+					}, &c.findings); err != nil {
 						t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 					}
 					want := 0
@@ -205,8 +220,8 @@ func pagedRows(t *testing.T, sql string) *sqlmodel.Paged {
 	for k := range int64(6) {
 		rows = append(rows, []history.Value{history.Int64Value(k + 1), history.Int64Value(10 * (k + 1))})
 	}
-	m := newTxModel()
-	m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: rows}}}
+	m := txmodel.NewModel()
+	m.SetVersionHistory("t", []*txmodel.TableVersion{{LSN: 1, Table: tbl, Rows: rows}})
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatal(perr)
@@ -215,7 +230,7 @@ func pagedRows(t *testing.T, sql string) *sqlmodel.Paged {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ps, err := spec.Page(txModelView{m: m}, m.source(1, ""), "", nil)
+	ps, err := spec.Page(m.View(tablecheck.MatchPageResult), m.Source(1, ""), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,8 +369,8 @@ func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
 	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	m := newTxModel()
-	m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: kRows(1, 2)}}}
+	m := txmodel.NewModel()
+	m.SetVersionHistory("t", []*txmodel.TableVersion{{LSN: 1, Table: tbl, Rows: kRows(1, 2)}})
 	pages := []struct {
 		token, dir string
 		rows       [][]history.Value
@@ -365,7 +380,8 @@ func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
 		{"n1", history.PageForward, kRows(), "", "p2"},
 		{"p2", history.PageBackward, kRows(2), "n3", ""},
 	}
-	c := &TxChecker{model: m, refused: map[int]bool{}}
+	c := &TxChecker{model: m, idem: idempotency.NewTracker(len(pages)), probes: probecheck.NewChecker(len(pages))}
+	stmts := c.probes.Statements()
 	for i, p := range pages {
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
@@ -378,9 +394,9 @@ func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
 				Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
 			}}},
 		})
-		c.statements = append(c.statements, []syntax.Statement{parsed.Statement})
+		stmts[i] = []syntax.Statement{parsed.Statement}
 	}
-	c.checkPageChains()
+	tablecheck.CheckPageChains(c.historyIndex(), c.modelView(), &c.findings)
 	if len(c.Violations()) != 0 {
 		t.Fatalf("violations = %v, want none", c.Violations())
 	}
@@ -462,23 +478,36 @@ func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) 
 				}
 				stmts = append(stmts, s)
 			}
-			m := newTxModel()
-			m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: kRows(1, 2, 3)}, {lsn: 2, table: tbl, rows: excluded}}}
-			ch := &TxChecker{
-				ops: ops, statements: stmts, model: m,
-				refused:           map[int]bool{},
-				idem:              checkcore.IdempotencyIndex{Group: []int{-1, -1, -1}},
-				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}},
-				commitOp:          map[logentry.LSN]int{1: 0, 2: 1},
-				lsns:              []logentry.LSN{1, 2},
-				matchedLSN:        map[int]logentry.LSN{},
-				matchedSharedSnap: map[int]sharedSnap{},
-			}
-			ch.buildTokenBounds()
-			if err := ch.checkReads(); err != nil {
+			m := txmodel.NewModel()
+			m.SetVersionHistory("t", []*txmodel.TableVersion{{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}})
+			idem := idempotency.NewTracker(3)
+			idem.Index().Group = []int{-1, -1, -1}
+			idem.SetCommitted(0, []logentry.LSN{1})
+			idem.SetCommitted(1, []logentry.LSN{2})
+			idem.SetCommitOp(1, 0)
+			idem.SetCommitOp(2, 1)
+			idem.RecordCommit(1, opt.None[time.Time]())
+			idem.RecordCommit(2, opt.None[time.Time]())
+			probes := probecheck.NewChecker(3)
+			copy(probes.Statements(), stmts)
+			ch := &TxChecker{ops: ops, model: m, idem: idem, probes: probes}
+			ch.probes.SetTokenBounds(tablecheck.BuildTokenBounds(ch.historyIndex(), ch.modelView(), &ch.findings))
+			pe := ch.probeEnv()
+			if err := ch.probes.CheckReads(pe); err != nil {
 				t.Fatalf("checkReads = %v, want no error", err)
 			}
-			if err := ch.checkSingleSnapshotPagination(); err != nil {
+			if err := tablecheck.CheckSingleSnapshotPagination(tablecheck.SingleSnapshotInput{
+				History:           ch.historyIndex(),
+				Idempotency:       ch.idem.Index(),
+				Model:             ch.modelView(),
+				MatchedLSN:        ch.probes.MatchedLSN(),
+				MatchedSharedSnap: matchedSharedSnapMap(&ch.probes, len(ch.ops)),
+				SharedLinearizeAt: ch.shared.SharedLinearizeAt,
+				BeforeMetaAt:      ch.shared.BeforeMetaAt,
+				MatchWalk: func(i int, hasSnap bool, done []int, accept acceptState) (sharedSnap, bool, error) {
+					return ch.probes.MatchWalk(pe, i, hasSnap, done, accept)
+				},
+			}, &ch.findings); err != nil {
 				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 			}
 			if len(ch.Violations()) != len(c.violations) {
@@ -577,30 +606,42 @@ func TestAWalkOfATransactionThatCommittedReadsTheStateBeforeItsCommit(t *testing
 				}
 				stmts = append(stmts, s)
 			}
-			m := newTxModel()
-			m.versions = map[string][]*tableVersion{"t": {
-				{lsn: 1, table: tbl, rows: kRows(1, 2, 3)},
-				{lsn: 2, table: tbl, rows: withK1(-10)},
-				{lsn: 3, table: tbl, rows: c.rows3},
-			}}
-			ch := &TxChecker{
-				ops: ops, statements: stmts, model: m,
-				refused:           map[int]bool{},
-				idem:              checkcore.IdempotencyIndex{Group: []int{-1, -1, -1, -1}},
-				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {4}},
-				commitOp:          map[logentry.LSN]int{1: 0, 2: 1, 3: 2, 4: 3},
-				lsns:              []logentry.LSN{1, 2, 3, 4},
-				matchedLSN:        map[int]logentry.LSN{},
-				matchedSharedSnap: map[int]sharedSnap{},
+			m := txmodel.NewModel()
+			m.SetVersionHistory("t", []*txmodel.TableVersion{
+				{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)},
+				{LSN: 2, Table: tbl, Rows: withK1(-10)},
+				{LSN: 3, Table: tbl, Rows: c.rows3},
+			})
+			idem := idempotency.NewTracker(4)
+			idem.Index().Group = []int{-1, -1, -1, -1}
+			for opIdx, lsn := range []logentry.LSN{1, 2, 3, 4} {
+				idem.RecordCommit(lsn, opt.None[time.Time]())
+				idem.SetCommitOp(lsn, opIdx)
+				idem.SetCommitted(opIdx, []logentry.LSN{lsn})
 			}
-			ch.buildTokenBounds()
-			if err := ch.checkReads(); err != nil {
+			probes := probecheck.NewChecker(4)
+			copy(probes.Statements(), stmts)
+			ch := &TxChecker{ops: ops, model: m, idem: idem, probes: probes}
+			ch.probes.SetTokenBounds(tablecheck.BuildTokenBounds(ch.historyIndex(), ch.modelView(), &ch.findings))
+			pe := ch.probeEnv()
+			if err := ch.probes.CheckReads(pe); err != nil {
 				t.Fatalf("checkReads = %v, want no error", err)
 			}
 			if len(ch.Violations()) != 0 {
 				t.Fatalf("checkReads violations = %v, want none", ch.Violations())
 			}
-			if err := ch.checkSingleSnapshotPagination(); err != nil {
+			if err := tablecheck.CheckSingleSnapshotPagination(tablecheck.SingleSnapshotInput{
+				History:           ch.historyIndex(),
+				Idempotency:       ch.idem.Index(),
+				Model:             ch.modelView(),
+				MatchedLSN:        ch.probes.MatchedLSN(),
+				MatchedSharedSnap: matchedSharedSnapMap(&ch.probes, len(ch.ops)),
+				SharedLinearizeAt: ch.shared.SharedLinearizeAt,
+				BeforeMetaAt:      ch.shared.BeforeMetaAt,
+				MatchWalk: func(i int, hasSnap bool, done []int, accept acceptState) (sharedSnap, bool, error) {
+					return ch.probes.MatchWalk(pe, i, hasSnap, done, accept)
+				},
+			}, &ch.findings); err != nil {
 				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 			}
 			if len(ch.Violations()) != len(c.violations) {
@@ -701,33 +742,46 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 				}
 				stmts = append(stmts, s)
 			}
-			m := newTxModel()
-			m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: kRows(1, 2, 3)}, {lsn: 2, table: tbl, rows: excluded}}}
-			ch := &TxChecker{
-				ops: ops, statements: stmts, model: m,
-				refused: map[int]bool{},
-				idem: checkcore.IdempotencyIndex{
-					Group:  []int{-1, -1, 0, 0},
-					Groups: []keyGroup{{Key: "key", Ops: []int{2, 3}, Marker: 7, RecordCommits: 1}},
-					Marker: []int64{0, 0, 7, 7},
-				},
-				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {3}},
-				commitOp:          map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
-				lsns:              []logentry.LSN{1, 2, 3},
-				matchedLSN:        map[int]logentry.LSN{},
-				matchedSharedSnap: map[int]sharedSnap{},
+			m := txmodel.NewModel()
+			m.SetVersionHistory("t", []*txmodel.TableVersion{{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}})
+			idem := idempotency.NewTracker(4)
+			idem.Index().Group = []int{-1, -1, 0, 0}
+			idem.Index().Groups = []keyGroup{{Key: "key", Ops: []int{2, 3}, Marker: 7, RecordCommits: 1}}
+			idem.Index().Marker = []int64{0, 0, 7, 7}
+			idem.SetCommitted(0, []logentry.LSN{1})
+			idem.SetCommitted(1, []logentry.LSN{2})
+			idem.SetCommitted(2, []logentry.LSN{3})
+			idem.SetCommitted(3, []logentry.LSN{3})
+			for opIdx, lsn := range []logentry.LSN{1, 2, 3} {
+				idem.RecordCommit(lsn, opt.None[time.Time]())
+				idem.SetCommitOp(lsn, opIdx)
 			}
-			ch.buildTokenBounds()
-			if err := ch.checkReads(); err != nil {
+			probes := probecheck.NewChecker(4)
+			copy(probes.Statements(), stmts)
+			ch := &TxChecker{ops: ops, model: m, idem: idem, probes: probes}
+			ch.probes.SetTokenBounds(tablecheck.BuildTokenBounds(ch.historyIndex(), ch.modelView(), &ch.findings))
+			pe := ch.probeEnv()
+			if err := ch.probes.CheckReads(pe); err != nil {
 				t.Fatalf("checkReads = %v, want no error", err)
 			}
 			if len(ch.Violations()) != 0 {
 				t.Fatalf("checkReads violations = %v, want none", ch.Violations())
 			}
-			if got := ch.matchedLSN[2]; got != 1 {
+			if got := ch.probes.MatchedLSN()[2]; got != 1 {
 				t.Fatalf("checkReads matched the failed send at LSN %d, want 1", got)
 			}
-			if err := ch.checkSingleSnapshotPagination(); err != nil {
+			if err := tablecheck.CheckSingleSnapshotPagination(tablecheck.SingleSnapshotInput{
+				History:           ch.historyIndex(),
+				Idempotency:       ch.idem.Index(),
+				Model:             ch.modelView(),
+				MatchedLSN:        ch.probes.MatchedLSN(),
+				MatchedSharedSnap: matchedSharedSnapMap(&ch.probes, len(ch.ops)),
+				SharedLinearizeAt: ch.shared.SharedLinearizeAt,
+				BeforeMetaAt:      ch.shared.BeforeMetaAt,
+				MatchWalk: func(i int, hasSnap bool, done []int, accept acceptState) (sharedSnap, bool, error) {
+					return ch.probes.MatchWalk(pe, i, hasSnap, done, accept)
+				},
+			}, &ch.findings); err != nil {
 				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 			}
 			if len(ch.Violations()) != len(c.violations) {
@@ -792,27 +846,37 @@ func TestAWalkAcrossARenameOfASharedTableReadsItsRowsByItsID(t *testing.T) {
 				}
 				stmts = append(stmts, p.Statement)
 			}
-			m := newTxModel()
-			m.versions = map[string][]*tableVersion{
-				"s":  {{lsn: 1, table: shared, rows: rows}, {lsn: 2}},
-				"s2": {{lsn: 2, table: shared, rows: rows}},
-			}
-			m.named = map[catalog.ObjectID]map[string]bool{20: {"s": true, "s2": true}}
+			m := txmodel.NewModel()
+			m.SetVersionHistory("s", []*txmodel.TableVersion{{LSN: 1, Table: shared, Rows: rows}, {LSN: 2}})
+			m.SetVersionHistory("s2", []*txmodel.TableVersion{{LSN: 2, Table: shared, Rows: rows}})
 			const bound = `SELECT "k", "v" FROM "s2" ORDER BY "k"`
+			idem := idempotency.NewTracker(1)
+			idem.Index().Group = []int{-1}
+			idem.SetCommitted(0, []logentry.LSN{3})
+			for _, lsn := range []logentry.LSN{1, 2, 3} {
+				idem.RecordCommit(lsn, opt.None[time.Time]())
+			}
+			idem.SetBoundSteps(3, []history.Step{{SQL: bound}, {SQL: bound}})
+			probes := probecheck.NewChecker(1)
+			probes.Statements()[0] = stmts
 			ch := &TxChecker{
-				ops: []history.Op{op}, statements: [][]syntax.Statement{stmts}, model: m,
-				refused:           map[int]bool{},
-				idem:              checkcore.IdempotencyIndex{Group: []int{-1}},
-				committed:         map[int][]logentry.LSN{0: {3}},
-				lsns:              []logentry.LSN{1, 2, 3},
-				matchedLSN:        map[int]logentry.LSN{},
-				matchedSharedSnap: map[int]sharedSnap{},
-				boundSteps:        map[logentry.LSN][]history.Step{3: {{SQL: bound}, {SQL: bound}}},
+				ops:    []history.Op{op},
+				model:  m,
+				idem:   idem,
+				probes: probes,
 				shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{
 					SharedLinearize: map[logentry.LSN]logentry.LSN{3: 1},
 				}),
 			}
-			if err := ch.checkSingleSnapshotPagination(); err != nil {
+			if err := tablecheck.CheckSingleSnapshotPagination(tablecheck.SingleSnapshotInput{
+				History:           ch.historyIndex(),
+				Idempotency:       ch.idem.Index(),
+				Model:             ch.modelView(),
+				MatchedLSN:        map[int]logentry.LSN{},
+				MatchedSharedSnap: map[int]sharedSnap{},
+				SharedLinearizeAt: ch.shared.SharedLinearizeAt,
+				BeforeMetaAt:      ch.shared.BeforeMetaAt,
+			}, &ch.findings); err != nil {
 				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
 			}
 			if len(ch.Violations()) != c.violations || c.violations == 1 && (ch.Violations()[0].Invariant != "TX-3" || !strings.Contains(ch.Violations()[0].Message, "forward pagination")) {
@@ -848,39 +912,38 @@ func TestATenantSharedSourceFindsATableThatIsNotSharedByItsID(t *testing.T) {
 	rows := kRows(1, 2, 3)
 	for _, c := range []struct {
 		name     string
-		versions map[string][]*tableVersion
-		named    map[catalog.ObjectID]map[string]bool
+		versions map[string][]*txmodel.TableVersion
 		read     string
 		want     int
 	}{
 		{
 			name: "RENAME TO",
-			versions: map[string][]*tableVersion{
-				"t":  {{lsn: 1, table: old, rows: rows}, {lsn: 2}},
-				"t2": {{lsn: 2, table: old, rows: rows}},
+			versions: map[string][]*txmodel.TableVersion{
+				"t":  {{LSN: 1, Table: old, Rows: rows}, {LSN: 2}},
+				"t2": {{LSN: 2, Table: old, Rows: rows}},
 			},
-			named: map[catalog.ObjectID]map[string]bool{30: {"t": true, "t2": true}},
-			read:  "t2",
-			want:  3,
+			read: "t2",
+			want: 3,
 		},
 		{
 			name: "DROP TABLE and CREATE TABLE",
-			versions: map[string][]*tableVersion{
-				"t": {{lsn: 1, table: old, rows: rows}, {lsn: 2, table: created}},
+			versions: map[string][]*txmodel.TableVersion{
+				"t": {{LSN: 1, Table: old, Rows: rows}, {LSN: 2, Table: created}},
 			},
-			named: map[catalog.ObjectID]map[string]bool{30: {"t": true}, 31: {"t": true}},
-			read:  "t",
-			want:  0,
+			read: "t",
+			want: 0,
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			m := newTxModel()
-			m.versions, m.named = c.versions, c.named
-			tb, got, err := m.tenantSharedSource(2, 1, 1, "ta")(c.read)
+			m := txmodel.NewModel()
+			for name, vs := range c.versions {
+				m.SetVersionHistory(name, vs)
+			}
+			tb, got, err := checkcore.TenantSharedSource(m.View(tablecheck.MatchPageResult), 2, 1, 1, "ta")(c.read)
 			if err != nil {
 				t.Fatalf("source(%q) = %v, want no error", c.read, err)
 			}
-			if tb != c.versions[c.read][len(c.versions[c.read])-1].table || len(got) != c.want {
+			if tb != c.versions[c.read][len(c.versions[c.read])-1].Table || len(got) != c.want {
 				t.Fatalf("source(%q) = table ID %d, %d rows, want the table at LSN 2 and %d rows", c.read, tb.ID, len(got), c.want)
 			}
 		})
@@ -921,29 +984,32 @@ func TestMadeCommitGivesASendOnlyTheCommitThatItMade(t *testing.T) {
 		{name: "two commits that the match does not give", outcomes: []history.Outcome{history.OK, history.OK}, keyed: true, at: []logentry.LSN{3, 5}, want: []want{{0, false}, {0, false}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			ch := &TxChecker{committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{}, multiAssigned: map[logentry.LSN]bool{}}
+			idem := idempotency.NewTracker(len(c.outcomes))
+			probes := probecheck.NewChecker(len(c.outcomes))
+			ch := &TxChecker{idem: idem, probes: probes}
 			var sends []int
 			for i, o := range c.outcomes {
 				ch.ops = append(ch.ops, send(o))
-				ch.statements = append(ch.statements, []syntax.Statement{p.Statement})
-				ch.idem.Marker = append(ch.idem.Marker, 7)
-				ch.idem.Group = append(ch.idem.Group, -1)
+				ch.probes.Statements()[i] = []syntax.Statement{p.Statement}
+				ch.idem.Index().Marker[i] = 7
+				ch.idem.Index().Group = append(ch.idem.Index().Group, -1)
 				if c.keyed {
-					ch.idem.Group[i] = 0
+					ch.idem.Index().Group[i] = 0
 				}
 				if len(c.at) > 0 {
-					ch.committed[i] = c.at
+					ch.idem.SetCommitted(i, c.at)
 				}
 				sends = append(sends, i)
 			}
 			if c.keyed {
-				ch.idem.Groups = []keyGroup{{Key: "key", Ops: sends, Marker: 7, RecordCommits: len(c.at)}}
+				ch.idem.Index().Groups = []keyGroup{{Key: "key", Ops: sends, Marker: 7, RecordCommits: len(c.at)}}
 			}
 			for lsn, i := range c.assigned {
-				ch.commitOp[lsn], ch.multiAssigned[lsn] = i, true
+				ch.idem.SetCommitOp(lsn, i)
+				ch.idem.SetMultiAssigned(lsn)
 			}
 			for i, w := range c.want {
-				if lsn, made := ch.madeCommit(i); made != w.made || made && lsn != w.lsn {
+				if lsn, made := ch.historyIndex().MadeCommit(ch.idem.Index(), i); made != w.made || made && lsn != w.lsn {
 					t.Errorf("madeCommit(%d) = %d, %t, want %d, %t", i, lsn, made, w.lsn, w.made)
 				}
 			}

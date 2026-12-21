@@ -68,10 +68,10 @@ var hubCeilings = map[hubKey]hubMetrics{
 	{rel: "internal/server", tag: ""}:          {},
 	{rel: "internal/server", tag: "osmiatest"}: {},
 	{rel: "test/harness/check", tag: ""}: {
-		MapFields: 141, MutablePkgVars: 29,
+		MapFields: 27, MutablePkgVars: 28,
 	},
 	{rel: "test/harness/check", tag: "osmiatest"}: {
-		MapFields: 141, MutablePkgVars: 29,
+		MapFields: 27, MutablePkgVars: 28,
 	},
 }
 

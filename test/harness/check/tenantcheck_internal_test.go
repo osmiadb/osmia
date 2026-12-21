@@ -1,6 +1,7 @@
 package check
 
 import (
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 	"strings"
 	"testing"
@@ -45,7 +46,7 @@ func TestSameDefinitionComparesTheTenantColumn(t *testing.T) {
 		return t
 	}
 	sameDefinition := func(s *syntax.CreateTable, t *catalog.Table) error {
-		return sameDefinitionWith(s, nil, t, testTenantType)
+		return txmodel.SameDefinitionWith(s, nil, t, testTenantType, sameRules)
 	}
 	if err := sameDefinition(withTenant, table(true)); err != nil {
 		t.Errorf("sameDefinition of a table with the tenant column of its statement: %v", err)

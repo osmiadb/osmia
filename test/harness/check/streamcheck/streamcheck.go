@@ -93,21 +93,11 @@ import (
 
 // isStreamKey reports whether key is a key of the state of the Streams: of
 // the kinds stream_event, stream_meta, and stream_end.
-func IsStreamKey(key []byte) bool {
-	k, ok := keys.KindOf(key)
-	return ok && (k == keys.StreamEvent || k == keys.StreamMeta || k == keys.StreamEnd)
-}
+func IsStreamKey(key []byte) bool { return checkcore.IsStreamKey(key) }
 
 // isStreamRange reports whether the range r deletes keys of the state of the
 // Streams.
-func IsStreamRange(r logentry.TableDeleteRange) bool {
-	for _, k := range []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd} {
-		if bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0 {
-			return true
-		}
-	}
-	return false
-}
+func IsStreamRange(r logentry.TableDeleteRange) bool { return checkcore.IsStreamRange(r) }
 
 // sameStream returns an error when d is not the definition that the
 // statement s of the load gives its Stream.

@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -21,22 +22,23 @@ import (
 // A counter that gives a number of a committed row again breaks the rule
 // of AUTO_INCREMENT, until a range that an entry deletes holds the counter.
 func TestCheckNumbersReportsANumberThatACounterGivesTwice(t *testing.T) {
-	c := &TxChecker{numberState: tablecheck.NumberState{Given: map[string]map[string]logentry.LSN{}}}
+	c := &TxChecker{}
+	var ns tablecheck.NumberState
 	key, err := CounterKey(&catalog.Table{ID: 7, ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.checkNumbers(1, map[string][]history.Value{key: {history.Int64Value(1), history.Int64Value(2)}}, &entryChanges{})
-	c.checkNumbers(2, map[string][]history.Value{key: {history.Int64Value(3)}}, &entryChanges{})
+	tablecheck.CheckNumbers(&ns, &c.findings, 1, map[string][]history.Value{key: {history.Int64Value(1), history.Int64Value(2)}}, nil, nil)
+	tablecheck.CheckNumbers(&ns, &c.findings, 2, map[string][]history.Value{key: {history.Int64Value(3)}}, nil, nil)
 	if len(c.Violations()) > 0 {
 		t.Fatalf("checkNumbers reported %v on numbers that the counter gave once, want none", c.Violations())
 	}
-	c.checkNumbers(3, map[string][]history.Value{key: {history.Int64Value(2)}}, &entryChanges{})
+	tablecheck.CheckNumbers(&ns, &c.findings, 3, map[string][]history.Value{key: {history.Int64Value(2)}}, nil, nil)
 	if len(c.Violations()) != 1 || !bytes.Contains([]byte(c.Violations()[0].Message), []byte("gives the number 2 twice")) {
 		t.Errorf("checkNumbers reported %v on a number that the counter gave twice, want one violation", c.Violations())
 	}
 	span := tablekey.AutoIncrementGroupSpan(7)
-	c.checkNumbers(4, map[string][]history.Value{key: {history.Int64Value(1)}}, &entryChanges{ranges: []logentry.TableDeleteRange{{Lower: span.Start, Upper: span.End}}})
+	tablecheck.CheckNumbers(&ns, &c.findings, 4, map[string][]history.Value{key: {history.Int64Value(1)}}, []logentry.TableDeleteRange{{Lower: span.Start, Upper: span.End}}, nil)
 	if len(c.Violations()) != 1 {
 		t.Errorf("checkNumbers reported %v on a number after the delete of its counter, want only the first violation", c.Violations())
 	}
@@ -166,39 +168,36 @@ func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raise := func(b *batchRun, n int) {
+	raise := func(b *txmodel.BatchRun, n int) {
 		t.Helper()
 		p, err := syntax.Parse(fmt.Sprintf("SET AUTO_INCREMENT ON t (id) = %d", n))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := b.setAutoIncrement(p.Statement.(*syntax.SetAutoIncrement), nil); err != nil {
+		if _, err := b.Run(p.Statement, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	insert := func(b *batchRun) {
+	insert := func(b *txmodel.BatchRun) {
 		t.Helper()
-		if _, ok, err := b.number(tbl, 0, []history.Value{{}}); err != nil || !ok {
-			t.Fatalf("number returned %v and %v", ok, err)
+		if _, ok := b.Numbers[key]; !ok || len(b.Numbers[key]) == 0 {
+			t.Fatalf("number exhausted for %s", key)
 		}
+		b.Numbers[key] = b.Numbers[key][1:]
 	}
 	check := func(first, second int64) []history.Violation {
-		b := &batchRun{
-			ddl:      sqlmodel.NewDDLBatch(cat),
-			numbers:  map[string][]history.Value{},
-			counters: map[string]bool{},
-			raises:   map[string][]counterRaise{},
-			recorded: map[string][]history.Value{},
-		}
+		b := txmodel.NewBatchRun(txmodel.NewModel(), &txmodel.EntryChanges{}, nil, "")
+		b.DDL = sqlmodel.NewDDLBatch(cat)
 		recorded := []history.Value{history.Int64Value(first), history.Int64Value(second)}
-		b.recorded[key] = recorded
-		b.numbers[key] = slices.Clone(recorded)
+		b.Recorded = map[string][]history.Value{key: recorded}
+		b.Numbers[key] = slices.Clone(recorded)
 		raise(b, 10)
 		insert(b)
 		raise(b, 20)
 		insert(b)
-		c := &TxChecker{numberState: tablecheck.NumberState{CounterLog: map[string][]counterAt{key: {{LSN: 1, Value: uint64(second)}}}}}
-		c.checkRaises(1, b, &entryChanges{}, func(inv, format string, args ...any) { c.add(inv, format, args...) }, func(name string, n uint64) { c.findings.RecordScene(name, n) })
+		c := &TxChecker{}
+		c.tables.SetNumberState(tablecheck.NumberState{CounterLog: map[string][]counterAt{key: {{LSN: 1, Value: uint64(second)}}}})
+		c.tables.CheckRaises(1, b.Raises, b.Recorded, func(inv, format string, args ...any) { c.findings.AddViolation(inv, format, args...) }, func(name string, n uint64) { c.findings.RecordScene(name, n) })
 		return c.Violations()
 	}
 	if vs := check(11, 21); len(vs) > 0 {

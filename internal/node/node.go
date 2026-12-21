@@ -103,9 +103,10 @@
 // or scheduled. A scheduled event can be at a lower position than every
 // visible event, because it becomes visible after the events emitted after
 // it. Every position below the lowest live one is dead, and the retirement
-// deletes the ones that are not deleted yet with a StreamDelete, at most
-// maxRetiredRanges ranges in one entry. Then the deleted positions below the
-// lowest live event are one run, and the segments wholly below it retire.
+// deletes the ones that are not deleted yet with a StreamDelete, at most the
+// retired-range limit of internal/node/internal/streamupkeep in one entry.
+// Then the deleted positions below the lowest live event are one run, and the
+// segments wholly below it retire.
 // The retirement changes no answer, so it runs also while the autonomous
 // work is paused.
 //
@@ -135,9 +136,10 @@
 // where it starts, wake the pass of the transitions, and a TRUNCATE STREAM
 // or a PURGE TENANT wakes the retirement. The retirement runs only on such
 // wakes, at the start of the leader, and after the retry interval of
-// internal/node/internal/streamupkeep following an entry that did not commit. A commit wakes a pass once the Journal
-// committed its entry, which the shard can apply later, so each step of a
-// pass first waits until its shard applied every committed entry.
+// internal/node/internal/streamupkeep following an entry that did not commit.
+// A commit wakes a pass once the Journal committed its entry, which the shard
+// can apply later, so each step of a pass first waits until its shard applied
+// every committed entry.
 //
 // The drop of a Stream on Meta reaches each Data Shard through the
 // CatalogSyncer, which adds the deletion of the keys of the events and of

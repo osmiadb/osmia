@@ -79,11 +79,12 @@ func (p *Processor) allShardProcessors() []*Processor {
 	seen := map[*Processor]bool{p: true}
 	out := []*Processor{p}
 	add := func(sh Shard) {
-		if sp, ok := sh.(ShardProcessor); ok {
-			if sub := sp.Processor(); sub != nil && !seen[sub] {
-				seen[sub] = true
-				out = append(out, sub)
-			}
+		if sh == nil {
+			return
+		}
+		if sub, ok := sh.Processor(); ok && !seen[sub] {
+			seen[sub] = true
+			out = append(out, sub)
 		}
 	}
 	add(p.router.Meta())

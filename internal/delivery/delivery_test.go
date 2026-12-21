@@ -439,14 +439,18 @@ func TestExtendChecksOrderAndReceipts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: "not-a-receipt"}, 0); reasonOf(err) != reasons.ReceiptInvalid {
-			t.Fatalf("bad receipt: got %v, want RECEIPT_INVALID", err)
-		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: fakeTenantKey(t, "b"), Receipt: validDelivery}, 0); reasonOf(err) != reasons.TenantMismatch {
-			t.Fatalf("tenant mismatch: got %v, want TENANT_MISMATCH", err)
-		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseScheduled, Target: "ts", Tenant: tnA, Receipt: validDelivery}, 0); reasonOf(err) != reasons.ReceiptInvalid {
-			t.Fatalf("wrong kind: got %v, want RECEIPT_INVALID", err)
+		for _, tc := range []struct {
+			name  string
+			lease Lease
+			want  reasons.Error
+		}{
+			{"bad receipt", Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: "not-a-receipt"}, reasons.ReceiptInvalid},
+			{"tenant mismatch", Lease{Kind: LeaseDelivery, Target: "tc", Tenant: fakeTenantKey(t, "b"), Receipt: validDelivery}, reasons.TenantMismatch},
+			{"wrong kind", Lease{Kind: LeaseScheduled, Target: "ts", Tenant: tnA, Receipt: validDelivery}, reasons.ReceiptInvalid},
+		} {
+			if err := svc.Extend(t.Context(), tc.lease, 0); reasonOf(err) != tc.want {
+				t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+			}
 		}
 		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0); err != nil {
 			t.Fatalf("valid delivery extend: %v", err)

@@ -29,6 +29,9 @@ func (*CreateSchema) Kind() statements.Kind { return statements.CreateSchema }
 // Kind returns statements.DropSchema.
 func (*DropSchema) Kind() statements.Kind { return statements.DropSchema }
 
+func (*CreateSchema) syntaxNode() {}
+func (*DropSchema) syntaxNode()   {}
+
 // createSchema parses CREATE SCHEMA [IF NOT EXISTS] <namespace>.
 func (p *parser) createSchema() *CreateSchema {
 	c := &CreateSchema{At: p.advance().pos}

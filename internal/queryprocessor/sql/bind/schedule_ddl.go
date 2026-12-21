@@ -49,6 +49,10 @@ func (*CreateSchedule) bound() {}
 func (*AlterSchedule) bound()  {}
 func (*DropSchedule) bound()   {}
 
+func (*CreateSchedule) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
+func (*AlterSchedule) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))  {}
+func (*DropSchedule) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
+
 // schedule returns the definition of the Schedule name, its namespace, and
 // the name of the namespace. It reads the names and the definition from c.
 // It returns OBJECT_NOT_FOUND when the namespace or the Schedule does not

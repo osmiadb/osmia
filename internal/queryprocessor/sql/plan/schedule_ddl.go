@@ -14,3 +14,7 @@ type DropSchedule struct{ bind.DropSchedule }
 func (*CreateSchedule) planned() {}
 func (*AlterSchedule) planned()  {}
 func (*DropSchedule) planned()   {}
+
+func (*CreateSchedule) subplans() Subplans { return Subplans{} }
+func (*AlterSchedule) subplans() Subplans  { return Subplans{} }
+func (*DropSchedule) subplans() Subplans   { return Subplans{} }

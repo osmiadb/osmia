@@ -293,6 +293,54 @@ func (b binder) rowLiteral(x *Expr, err error) (*Expr, error) {
 	return nil, err
 }
 
+func notRowValueReason(*dberr.Error) bool { return false }
+
+var rowValueReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) bool]{
+	InvalidValue:    func(*dberr.Error) bool { return true },
+	ValueOutOfRange: func(*dberr.Error) bool { return true },
+	SizeLimitExceeded: func(e *dberr.Error) bool {
+		limit, _ := e.Value(reasons.MetadataLimit)
+		return limit == "computed_value"
+	},
+	TxConflict:            notRowValueReason,
+	LeaderUnavailable:     notRowValueReason,
+	IssuerKeysUnavailable: notRowValueReason,
+	CommitResultUnknown:   notRowValueReason,
+	QueryKilled:           notRowValueReason,
+	AssertionFailed:       notRowValueReason,
+	ReceiptInvalid:        notRowValueReason,
+	IdempotencyKeyReused:  notRowValueReason,
+	CheckViolation:        notRowValueReason,
+	NotNullViolation:      notRowValueReason,
+	ReferenceViolation:    notRowValueReason,
+	DependentsExist:       notRowValueReason,
+	JobInProgress:         notRowValueReason,
+	InvalidState:          notRowValueReason,
+	TenantNotDrained:      notRowValueReason,
+	TenantFenced:          notRowValueReason,
+	UniqueViolation:       notRowValueReason,
+	NamedEventExists:      notRowValueReason,
+	ObjectAlreadyExists:   notRowValueReason,
+	ObjectNotFound:        notRowValueReason,
+	SqlSyntax:             notRowValueReason,
+	TypeMismatch:          notRowValueReason,
+	TenantMismatch:        notRowValueReason,
+	InvalidRequest:        notRowValueReason,
+	DivisionByZero:        notRowValueReason,
+	BufferFull:            notRowValueReason,
+	TenantQuotaExceeded:   notRowValueReason,
+	DiskFull:              notRowValueReason,
+	TxTooLarge:            notRowValueReason,
+	SnapshotExpired:       notRowValueReason,
+	ServerBusy:            notRowValueReason,
+	DeadlineExceeded:      notRowValueReason,
+	Cancelled:             notRowValueReason,
+	PermissionDenied:      notRowValueReason,
+	Unauthenticated:       notRowValueReason,
+	Unimplemented:         notRowValueReason,
+	Internal:              notRowValueReason,
+})
+
 // rowValueError reports whether err is the failure of a value that an input
 // row of a statement gives: INVALID_VALUE, VALUE_OUT_OF_RANGE, or
 // SIZE_LIMIT_EXCEEDED of a computed value.
@@ -301,14 +349,7 @@ func rowValueError(err error) bool {
 	if !ok {
 		return false
 	}
-	switch e.Reason() {
-	case reasons.InvalidValue, reasons.ValueOutOfRange:
-		return true
-	case reasons.SizeLimitExceeded:
-		limit, _ := e.Value(reasons.MetadataLimit)
-		return limit == "computed_value"
-	}
-	return false
+	return rowValueReasonChecks.Get(e.Reason())(e)
 }
 
 // numberLiteral returns the expression of the numeric literal l, where its

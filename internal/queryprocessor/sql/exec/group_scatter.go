@@ -50,26 +50,29 @@ type ShardedTxn interface {
 // a part then hold no more working memory than the groups of all the rows:
 // a group keeps the keys of its first row, and the first row of a part can
 // have a longer text of an equal JSON document.
-func (r *run) shardViews(n *plan.Group, left []types.Value) []ShardView {
+func (r *run) shardViews(n *plan.Group, left []types.Value) ([]ShardView, []bind.Merger) {
 	st, ok := r.tx.(ShardedTxn)
 	if !ok || len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
-		return nil
+		return nil, nil
 	}
 	for _, k := range n.Keys {
 		if !plain(k) || !account.EqualSize(k.Type()) {
-			return nil
+			return nil, nil
 		}
 	}
-	for _, a := range n.Aggregates {
-		if !a.Mergeable() || !plainOpt(a.Arg) || !plainOpt(a.Filter) {
-			return nil
+	mergers := make([]bind.Merger, len(n.Aggregates))
+	for j, a := range n.Aggregates {
+		m, ok := a.Merger()
+		if !ok || !plainOpt(a.Arg) || !plainOpt(a.Filter) {
+			return nil, nil
 		}
+		mergers[j] = m
 	}
 	views := st.ShardViews()
 	if len(views) < 2 {
-		return nil
+		return nil, nil
 	}
-	return views
+	return views, mergers
 }
 
 // shardLocal reports whether the node n reads one table with a tenant
@@ -116,7 +119,7 @@ func plainOpt(x opt.Val[bind.EvalExpr]) bool {
 //
 // groupShards returns the error of the first view in the order of views
 // whose part fails.
-func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, all *groups) error {
+func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, mergers []bind.Merger, all *groups) error {
 	parts := make([]groups, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
@@ -136,7 +139,7 @@ func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, all *
 				return err
 			}
 			for j, a := range n.Aggregates {
-				if err := g.states[j].Merge(&pg.states[j]); err != nil {
+				if err := mergers[j].Merge(&g.states[j], &pg.states[j]); err != nil {
 					return err
 				}
 				if a.Keeps() {

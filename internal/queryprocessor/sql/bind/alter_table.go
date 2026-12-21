@@ -81,7 +81,8 @@ type Rename struct {
 	From, To  string
 }
 
-func (*AlterTable) bound() {}
+func (*AlterTable) bound()                                                          {}
+func (*AlterTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 
 // bindAlterTable binds ALTER TABLE <table> <action> [IN BACKGROUND]. It
 // reads the names of the namespace and of the table, and the definition of

@@ -234,20 +234,72 @@ func (ev *evaluator) otherPaths(t *catalog.Table, where syntax.Expr) bool {
 			if !ok {
 				continue
 			}
-			switch fn {
-			case functions.Has, functions.HasAny:
-				if onPath(e.Args[1]) && fixed(e.Args[0]) || onPath(e.Args[0]) && fixed(e.Args[1]) {
-					return true
-				}
-			case functions.HasAll:
-				if onPath(e.Args[0]) && fixed(e.Args[1]) {
-					return true
-				}
+			if pathMembershipChecks.Get(fn)(e, onPath, fixed) {
+				return true
 			}
 		}
 	}
 	return false
 }
+
+func notPathMembership(*syntax.Call, func(syntax.Expr) bool, func(...syntax.Expr) bool) bool {
+	return false
+}
+
+var pathMembershipChecks = functions.NewFunctionTable(functions.Cases[func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool]{
+	Has: func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool {
+		return onPath(e.Args[1]) && fixed(e.Args[0]) || onPath(e.Args[0]) && fixed(e.Args[1])
+	},
+	HasAny: func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool {
+		return onPath(e.Args[1]) && fixed(e.Args[0]) || onPath(e.Args[0]) && fixed(e.Args[1])
+	},
+	HasAll: func(e *syntax.Call, onPath func(syntax.Expr) bool, fixed func(...syntax.Expr) bool) bool {
+		return onPath(e.Args[0]) && fixed(e.Args[1])
+	},
+	NonNull:             notPathMembership,
+	Lower:               notPathMembership,
+	Upper:               notPathMembership,
+	CharLength:          notPathMembership,
+	ByteLength:          notPathMembership,
+	Trim:                notPathMembership,
+	Substring:           notPathMembership,
+	Abs:                 notPathMembership,
+	Round:               notPathMembership,
+	RoundHalfEven:       notPathMembership,
+	Now:                 notPathMembership,
+	ToDate:              notPathMembership,
+	ToTimestamp:         notPathMembership,
+	ParseTimestamp:      notPathMembership,
+	DateTrunc:           notPathMembership,
+	TimeBucket:          notPathMembership,
+	DatePart:            notPathMembership,
+	AddMonths:           notPathMembership,
+	JsonValue:           notPathMembership,
+	JsonQuery:           notPathMembership,
+	JsonExists:          notPathMembership,
+	JsonObject:          notPathMembership,
+	JsonArray:           notPathMembership,
+	JsonContains:        notPathMembership,
+	JsonSet:             notPathMembership,
+	JsonRemove:          notPathMembership,
+	Length:              notPathMembership,
+	MapContainsKey:      notPathMembership,
+	MapKeys:             notPathMembership,
+	Uuidv7:              notPathMembership,
+	Uuidv4:              notPathMembership,
+	Count:               notPathMembership,
+	Sum:                 notPathMembership,
+	Avg:                 notPathMembership,
+	Min:                 notPathMembership,
+	Max:                 notPathMembership,
+	Percentile:          notPathMembership,
+	ApproxCountDistinct: notPathMembership,
+	ApproxPercentile:    notPathMembership,
+	Unnest:              notPathMembership,
+	DeadLetters:         notPathMembership,
+	ScheduledEvents:     notPathMembership,
+	UnsettledEvents:     notPathMembership,
+})
 
 // lookupCall2 returns the built-in function of a plain two-argument call.
 func lookupCall2(e *syntax.Call) (functions.Function, bool) {

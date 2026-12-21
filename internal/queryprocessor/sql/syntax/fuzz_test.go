@@ -7,6 +7,49 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
+var expectedParseReasons = reasons.NewTable(reasons.Cases[bool]{
+	SqlSyntax:             true,
+	InvalidRequest:        true,
+	InvalidValue:          true,
+	TxConflict:            false,
+	LeaderUnavailable:     false,
+	IssuerKeysUnavailable: false,
+	CommitResultUnknown:   false,
+	QueryKilled:           false,
+	AssertionFailed:       false,
+	ReceiptInvalid:        false,
+	IdempotencyKeyReused:  false,
+	CheckViolation:        false,
+	NotNullViolation:      false,
+	ReferenceViolation:    false,
+	DependentsExist:       false,
+	JobInProgress:         false,
+	InvalidState:          false,
+	TenantNotDrained:      false,
+	TenantFenced:          false,
+	UniqueViolation:       false,
+	NamedEventExists:      false,
+	ObjectAlreadyExists:   false,
+	ObjectNotFound:        false,
+	TypeMismatch:          false,
+	TenantMismatch:        false,
+	ValueOutOfRange:       false,
+	DivisionByZero:        false,
+	BufferFull:            false,
+	TenantQuotaExceeded:   false,
+	DiskFull:              false,
+	TxTooLarge:            false,
+	SnapshotExpired:       false,
+	SizeLimitExceeded:     false,
+	ServerBusy:            false,
+	DeadlineExceeded:      false,
+	Cancelled:             false,
+	PermissionDenied:      false,
+	Unauthenticated:       false,
+	Unimplemented:         false,
+	Internal:              false,
+})
+
 // FuzzParse checks that Parse returns a tree or an error for any text, and
 // never panics. An error is one of the errors of a statement, and its
 // position is in the statement. For a statement that parses, ScanParamNames
@@ -87,9 +130,7 @@ func FuzzParse(f *testing.F) {
 			}
 			return
 		}
-		switch err.Reason() {
-		case reasons.SqlSyntax, reasons.InvalidRequest, reasons.InvalidValue:
-		default:
+		if !expectedParseReasons.Get(err.Reason()) {
 			t.Fatalf("Parse(%q) failed with %s", sql, err.Reason().Reason())
 		}
 		if off, ok := err.Offset(); ok && (off < 0 || off > len(sql)) {

@@ -52,6 +52,10 @@ func (*CreateConsumer) bound() {}
 func (*AlterConsumer) bound()  {}
 func (*DropConsumer) bound()   {}
 
+func (*CreateConsumer) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
+func (*AlterConsumer) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))  {}
+func (*DropConsumer) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
+
 // consumer returns the definition of the Consumer name, its namespace, and
 // the name of the namespace. It reads the names and the definition from c.
 // It returns OBJECT_NOT_FOUND when the namespace or the Consumer does not

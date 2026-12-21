@@ -18,5 +18,6 @@ type FenceTenant struct {
 // range.
 type UnfenceTenant struct{ bind.UnfenceTenant }
 
-func (*FenceTenant) planned()   {}
-func (*UnfenceTenant) planned() {}
+func (*FenceTenant) planned()             {}
+func (*UnfenceTenant) planned()           {}
+func (*UnfenceTenant) subplans() Subplans { return Subplans{} }

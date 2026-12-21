@@ -82,6 +82,21 @@
 // internal/adjudicator, internal/server, internal/queryprocessor,
 // test/harness/check) on both default and osmiatest builds.
 //
+// defstables.go enforces exhaustive table dispatch for table- and kernel-backed
+// token types under internal/gen/defs/: it rejects switches over those tokens
+// (including tagless, bool-tagged, and non-token-tagged switches matching token
+// cases), 3+ branch if/else-if or consecutive sibling if chains comparing them,
+// production map[Token]V types or expressions, and production references to
+// New*Table, *Kernels, or .Match outside direct calls in package-level var
+// initializers or top-level func init().
+//
+// ifaceassert.go forbids non-empty anonymous interface assertions and
+// type-switch cases (including aliases to anonymous interfaces) across the
+// module, and forbids production interface-to-interface assertions and
+// empty-interface or type-parameter assertions to non-empty interfaces except
+// same-package sealed union downcasts and exact ifaceAssertAllowlist entries
+// (checked for staleness on every run).
+//
 // monolith.go enforces repo-wide non-increasing ceilings on non-test,
 // non-generated Go file line counts and receiver method counts on both default
 // and osmiatest builds.
@@ -297,6 +312,11 @@ func run(w io.Writer) (int, error) {
 		return 0, err
 	}
 	findings = append(findings, monolithFindings...)
+	typedFindings, err := checkDefsAndIfaceAsserts(".", tags)
+	if err != nil {
+		return 0, err
+	}
+	findings = append(findings, typedFindings...)
 	for _, f := range findings {
 		if _, err := fmt.Fprintln(w, f); err != nil {
 			return 0, err
@@ -306,6 +326,40 @@ func run(w io.Writer) (int, error) {
 		return 3, nil
 	}
 	return 0, nil
+}
+
+func checkDefsAndIfaceAsserts(rootDir string, buildTags []string) ([]string, error) {
+	var findings []string
+	seen := map[string]bool{}
+	usedAllow := map[ifaceAssertKey]bool{}
+	for _, tag := range buildTags {
+		pkgs, err := loadModulePackages(rootDir, tag)
+		if err != nil {
+			return nil, err
+		}
+		defsFindings, err := checkDefsTablesPkgs(rootDir, pkgs)
+		if err != nil {
+			return nil, err
+		}
+		ifaceFindings, used, err := checkIfaceAssertsPkgs(rootDir, pkgs, ifaceAssertAllowlist)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range used {
+			if v {
+				usedAllow[k] = true
+			}
+		}
+		for _, f := range slices.Concat(defsFindings, ifaceFindings) {
+			if !seen[f] {
+				seen[f] = true
+				findings = append(findings, f)
+			}
+		}
+	}
+	findings = append(findings, staleIfaceAssertAllowlistFindings(ifaceAssertAllowlist, usedAllow)...)
+	slices.Sort(findings)
+	return findings, nil
 }
 
 // root returns the first element of the path rel.

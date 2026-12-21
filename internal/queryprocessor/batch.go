@@ -172,8 +172,10 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 		target = p.router.Global()
 	}
 	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence}
-	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
-		return sp.Processor().executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
+	if target != nil {
+		if sp, ok := target.Processor(); ok && sp != p {
+			return sp.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
+		}
 	}
 	return p.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 }

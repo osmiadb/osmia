@@ -75,8 +75,10 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
-		if sp, ok := target.(ShardProcessor); ok && sp.Processor() != nil {
-			return sp.Processor().queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), out)
+		if target != nil {
+			if sp, ok := target.Processor(); ok {
+				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), out)
+			}
 		}
 		if err := p.begin(kindQuery); err != nil {
 			return exec.PageTokens{}, err
@@ -468,16 +470,12 @@ func (q *queryRead) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn fu
 	if err != nil {
 		return err
 	}
-	return q.chunksReverse(shared, lower, upper, fn, func(v View) (reverseScanner, error) { return v, nil })
+	return q.chunksReverse(shared, lower, upper, fn, func(v View) (scanner, error) { return v, nil })
 }
 
-// scanner scans the keys of a range.
+// scanner scans the keys of a range in forward or reverse key order.
 type scanner interface {
 	Scan(lower, upper []byte, fn func(key, value []byte) error) error
-}
-
-// reverseScanner scans the keys of a range in reverse key order.
-type reverseScanner interface {
 	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
@@ -602,7 +600,7 @@ func (q *queryRead) chunks(shared bool, lower, upper []byte, fn func(key, value 
 
 // chunksReverse calls fn with each key from lower up to upper and its value,
 // in reverse key order, updating upper to the last buffered key between chunks.
-func (q *queryRead) chunksReverse(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v View) (reverseScanner, error)) error {
+func (q *queryRead) chunksReverse(shared bool, lower, upper []byte, fn func(key, value []byte) error, by func(v View) (scanner, error)) error {
 	for {
 		var chunk scanChunk
 		err := q.readView(shared, func(v View) error {
@@ -688,7 +686,7 @@ func (c *queryCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value
 	if err != nil {
 		return err
 	}
-	return c.q.chunksReverse(shared, lower, upper, fn, func(v View) (reverseScanner, error) { return c.cursorFor(shared, v) })
+	return c.q.chunksReverse(shared, lower, upper, fn, func(v View) (scanner, error) { return c.cursorFor(shared, v) })
 }
 
 // Close closes the cursor of the view, unless the close of the view closed

@@ -492,6 +492,52 @@ func readNameToMeta(n catalog.ReadName, step int) map[string]string {
 	return m
 }
 
+type readKeySpaceKind uint8
+
+const (
+	readKSNone readKeySpaceKind = iota
+	readKSRow
+	readKSUnique
+	readKSRowIDMap
+	readKSIndex
+)
+
+var readKeySpaceKinds = keys.NewTable(keys.Cases[readKeySpaceKind]{
+	TableRow:          readKSRow,
+	UniqueEntry:       readKSUnique,
+	RowIdMap:          readKSRowIDMap,
+	IndexEntry:        readKSIndex,
+	AutoIncrement:     readKSNone,
+	IdempotencyKey:    readKSNone,
+	Job:               readKSNone,
+	StatementStats:    readKSNone,
+	Descriptor:        readKSNone,
+	Name:              readKSNone,
+	IdCounter:         readKSNone,
+	ConsumerState:     readKSNone,
+	Role:              readKSNone,
+	Grant:             readKSNone,
+	Token:             readKSNone,
+	Issuer:            readKSNone,
+	TokenHash:         readKSNone,
+	ClusterState:      readKSNone,
+	StreamEnd:         readKSNone,
+	ColumnarPart:      readKSNone,
+	ColumnarWatermark: readKSNone,
+	ShardMap:          readKSNone,
+	RowIdCounter:      readKSNone,
+	ColumnarMark:      readKSNone,
+	StreamEvent:       readKSNone,
+	StreamMeta:        readKSNone,
+	ScheduleState:     readKSNone,
+	TenantFence:       readKSNone,
+	OutboxMeta:        readKSNone,
+	OutboxPayload:     readKSNone,
+	InboxDedup:        readKSNone,
+	RetiredDedup:      readKSNone,
+	ControlState:      readKSNone,
+})
+
 // directKeyspaceMismatches returns a finding for each physical keyspace
 // that tx.Reads() of txA records (TableRow, UniqueEntry, IndexEntry,
 // RowIdMap) and ShadowExecution does not predict, per table, and for each
@@ -518,14 +564,15 @@ func directKeyspaceMismatches(t *testing.T, cluster *rangegen.Cluster, txARes *r
 		if !ok || name == "log" {
 			continue
 		}
-		switch rd.Kind {
-		case keys.TableRow:
+		switch readKeySpaceKinds.Get(rd.Kind) {
+		case readKSNone:
+		case readKSRow:
 			gotKS[tblKS{name, rangegen.KSRow}] = true
-		case keys.UniqueEntry:
+		case readKSUnique:
 			gotKS[tblKS{name, rangegen.KSUnique}] = true
-		case keys.RowIdMap:
+		case readKSRowIDMap:
 			gotKS[tblKS{name, rangegen.KSRowIDMap}] = true
-		case keys.IndexEntry:
+		case readKSIndex:
 			// A 0x01 read is a point read or a reverse bitmap read, and a
 			// 0x00 read a range.
 			if rd.ReverseRows() != nil || len(rd.Upper) == len(rd.Lower)+1 && rd.Upper[len(rd.Lower)] == 0 {

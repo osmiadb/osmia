@@ -66,6 +66,11 @@ func (*DropSchedule) Kind() statements.Kind { return statements.DropSchedule }
 // Kind returns statements.TriggerSchedule.
 func (*TriggerSchedule) Kind() statements.Kind { return statements.TriggerSchedule }
 
+func (*CreateSchedule) syntaxNode()  {}
+func (*AlterSchedule) syntaxNode()   {}
+func (*DropSchedule) syntaxNode()    {}
+func (*TriggerSchedule) syntaxNode() {}
+
 // createSchedule parses CREATE SCHEDULE [IF NOT EXISTS] <schedule> [WITH
 // (<setting>, ...)].
 func (p *parser) createSchedule() *CreateSchedule {

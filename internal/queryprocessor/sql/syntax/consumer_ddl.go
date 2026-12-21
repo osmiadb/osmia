@@ -62,6 +62,10 @@ func (*AlterConsumer) Kind() statements.Kind { return statements.AlterConsumer }
 // Kind returns statements.DropConsumer.
 func (*DropConsumer) Kind() statements.Kind { return statements.DropConsumer }
 
+func (*CreateConsumer) syntaxNode() {}
+func (*AlterConsumer) syntaxNode()  {}
+func (*DropConsumer) syntaxNode()   {}
+
 // createConsumer parses CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
 // <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <expression> }]
 // [WITH (<setting>, ...)].

@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"strings"
 )
 
 type readOnlyMode int
@@ -505,6 +506,8 @@ func classifyImmutableInit(t types.Type, pkg *types.Package, expr ast.Expr, info
 			return initMutable
 		case pp == "strings" && name == "Split":
 			return initImmutableValue
+		case isImmutableDefsTableCall(t, pp, name, e, info):
+			return initImmutableHandle
 		}
 		return initMutable
 	case *ast.BasicLit:
@@ -516,4 +519,236 @@ func classifyImmutableInit(t types.Type, pkg *types.Package, expr ast.Expr, info
 		return initImmutableValue
 	}
 	return initMutable
+}
+
+// isImmutableDefsTableCall reports whether call constructs a package-level
+// generated defs table struct from a Cases composite literal whose entries
+// contain only immutable values (FuncLit closures that do not capture mutable
+// state via address-of or bound method values, package-level functions,
+// constants, nil, and recursively immutable composite literals) and an element
+// type containing no mutable data.
+func isImmutableDefsTableCall(t types.Type, pkgPath, name string, call *ast.CallExpr, info *types.Info) bool {
+	if !strings.HasPrefix(pkgPath, defsPkgPrefix) {
+		return false
+	}
+	if !strings.HasPrefix(name, "New") || !strings.HasSuffix(name, "Table") {
+		return false
+	}
+	if len(call.Args) != 1 {
+		return false
+	}
+	lit, ok := ast.Unparen(call.Args[0]).(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	litType, ok := types.Unalias(info.TypeOf(lit)).(*types.Named)
+	if !ok || litType.Obj() == nil || litType.Obj().Pkg() == nil ||
+		litType.Obj().Pkg().Path() != pkgPath || litType.Obj().Name() != "Cases" {
+		return false
+	}
+	if !compositeLitImmutable(lit, info) {
+		return false
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != pkgPath {
+		return false
+	}
+	if _, isStruct := named.Underlying().(*types.Struct); !isStruct {
+		return false
+	}
+	if named.TypeArgs().Len() != 1 {
+		return false
+	}
+	return !containsMutableData(named.TypeArgs().At(0), map[*types.Named]bool{})
+}
+
+func compositeLitImmutable(lit *ast.CompositeLit, info *types.Info) bool {
+	isStruct := false
+	if t := info.TypeOf(lit); t != nil {
+		_, isStruct = types.Unalias(t).Underlying().(*types.Struct)
+	}
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if !isStruct && !isImmutableTableExpr(kv.Key, info) {
+				return false
+			}
+			if !isImmutableTableExpr(kv.Value, info) {
+				return false
+			}
+			continue
+		}
+		if !isImmutableTableExpr(elt, info) {
+			return false
+		}
+	}
+	return true
+}
+
+func isImmutableTableExpr(expr ast.Expr, info *types.Info) bool {
+	if expr == nil {
+		return false
+	}
+	e := ast.Unparen(expr)
+	switch x := e.(type) {
+	case *ast.CallExpr:
+		return false
+	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			return false
+		}
+		if tv, ok := info.Types[e]; ok && tv.Value != nil {
+			return true
+		}
+		return false
+	case *ast.FuncLit:
+		return funcLitDoesNotCaptureMutable(x, info)
+	case *ast.CompositeLit:
+		return compositeLitImmutable(x, info)
+	case *ast.BasicLit:
+		return true
+	case *ast.Ident:
+		if tv, ok := info.Types[x]; ok && (tv.IsNil() || tv.Value != nil) {
+			return true
+		}
+		if fn, ok := info.Uses[x].(*types.Func); ok && fn.Signature().Recv() == nil {
+			return true
+		}
+		return false
+	case *ast.SelectorExpr:
+		if sel, ok := info.Selections[x]; ok {
+			// Bound method values capture their receiver value.
+			if sel.Kind() == types.MethodVal {
+				return false
+			}
+			// Method expressions refer to functions with no bound receiver.
+			return sel.Kind() == types.MethodExpr
+		}
+		if tv, ok := info.Types[x]; ok && tv.Value != nil {
+			return true
+		}
+		if fn, ok := info.Uses[x.Sel].(*types.Func); ok && fn.Signature().Recv() == nil {
+			return true
+		}
+		return false
+	case *ast.IndexExpr:
+		// Instantiated package-level generic function values (e.g. f[int]).
+		if fn, ok := info.Uses[callFuncIdent(x)].(*types.Func); ok && fn.Signature().Recv() == nil {
+			return true
+		}
+	case *ast.IndexListExpr:
+		if fn, ok := info.Uses[callFuncIdent(x)].(*types.Func); ok && fn.Signature().Recv() == nil {
+			return true
+		}
+	}
+	if tv, ok := info.Types[e]; ok && tv.Value != nil {
+		return true
+	}
+	return false
+}
+
+// funcLitDoesNotCaptureMutable reports whether fl avoids taking the address of
+// or binding a method value on any variable declared outside fl.
+func funcLitDoesNotCaptureMutable(fl *ast.FuncLit, info *types.Info) bool {
+	if fl.Body == nil {
+		return true
+	}
+	start, end := fl.Pos(), fl.End()
+	isLocal := func(v *types.Var) bool {
+		return v != nil && v.Pos() >= start && v.Pos() <= end
+	}
+	rootIdent := func(e ast.Expr) *types.Var {
+		cur := ast.Unparen(e)
+		for {
+			switch x := cur.(type) {
+			case *ast.IndexExpr:
+				cur = ast.Unparen(x.X)
+			case *ast.SliceExpr:
+				cur = ast.Unparen(x.X)
+			case *ast.SelectorExpr:
+				cur = ast.Unparen(x.X)
+			case *ast.StarExpr:
+				cur = ast.Unparen(x.X)
+			case *ast.Ident:
+				v, _ := info.Uses[x].(*types.Var)
+				return v
+			default:
+				return nil
+			}
+		}
+	}
+	ok := true
+	ast.Inspect(fl.Body, func(n ast.Node) bool {
+		if n == nil || !ok {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				if v := rootIdent(x.X); v != nil && !isLocal(v) {
+					ok = false
+					return false
+				}
+			}
+		case *ast.SelectorExpr:
+			if sel, found := info.Selections[x]; found && sel.Kind() == types.MethodVal {
+				if v := rootIdent(x.X); v != nil && !isLocal(v) {
+					ok = false
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return ok
+}
+
+// containsMutableData matches containsMutableOrPointerType except that
+// *types.Signature is permitted for immutable code-dispatch table slots.
+func containsMutableData(t types.Type, seen map[*types.Named]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	switch u := t.(type) {
+	case *types.Signature:
+		return false
+	case *types.Map, *types.Slice, *types.Pointer, *types.Chan, *types.Interface:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	case *types.Array:
+		return containsMutableData(u.Elem(), seen)
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if containsMutableData(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Tuple:
+		for i := range u.Len() {
+			if containsMutableData(u.At(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Named:
+		if seen[u] {
+			return false
+		}
+		seen[u] = true
+		defer delete(seen, u)
+		base := u
+		if u.TypeArgs().Len() > 0 {
+			args := u.TypeArgs()
+			for i := range args.Len() {
+				if containsMutableData(args.At(i), seen) {
+					return true
+				}
+			}
+			base = u.Origin()
+		}
+		return containsMutableData(base.Underlying(), seen)
+	}
+	return false
 }

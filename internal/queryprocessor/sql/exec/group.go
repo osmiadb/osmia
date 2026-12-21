@@ -58,8 +58,8 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 	defer scope.Release()
 	all := newGroups(scope)
 	var err error
-	if views := r.shardViews(n, left); views != nil {
-		err = r.groupShards(n, env, views, &all)
+	if views, mergers := r.shardViews(n, left); views != nil {
+		err = r.groupShards(n, env, views, mergers, &all)
 	} else {
 		err = r.feed(n, env, left, &all)
 	}

@@ -67,6 +67,7 @@ import (
 // *AlterSchedule, *DropSchedule, or *Nothing.
 type Plan interface {
 	planned()
+	subplans() Subplans
 }
 
 // Select is the plan of a SELECT.
@@ -127,40 +128,28 @@ type Subplans struct {
 }
 
 // subplans returns the plans of the subqueries, and the paths.
-func (s *Subplans) subplans() *Subplans { return s }
+func (s *Subplans) subplans() Subplans { return *s }
 
 // Subqueries returns the node of the rows of the result of each subquery of
 // the plan p, at the Index of its bind.SubqueryRef.
 func Subqueries(p Plan) []Node {
-	if s, ok := p.(interface{ subplans() *Subplans }); ok {
-		return s.subplans().Subqueries
-	}
-	return nil
+	return p.subplans().Subqueries
 }
 
 // Paths returns the paths of the plan p, at their Index.
 func Paths(p Plan) []*bind.Path {
-	if s, ok := p.(interface{ subplans() *Subplans }); ok {
-		return s.subplans().Paths
-	}
-	return nil
+	return p.subplans().Paths
 }
 
 // UsedTypes returns the nominal types referenced directly by expressions or
 // unnest in the plan p.
 func UsedTypes(p Plan) []bind.UsedType {
-	if s, ok := p.(interface{ subplans() *Subplans }); ok {
-		return s.subplans().Types
-	}
-	return nil
+	return p.subplans().Types
 }
 
 // UsedLinks returns the table-level LINKs traversed by expressions in the plan p.
 func UsedLinks(p Plan) []bind.UsedLink {
-	if s, ok := p.(interface{ subplans() *Subplans }); ok {
-		return s.subplans().Links
-	}
-	return nil
+	return p.subplans().Links
 }
 
 // Returning is the planned RETURNING clause with precomputed local column
@@ -354,6 +343,17 @@ type AlterTable struct{ bind.AlterTable }
 // Nothing is the plan of a statement that changes nothing and returns
 // nothing.
 type Nothing struct{}
+
+func (*TruncateTable) subplans() Subplans { return Subplans{} }
+func (*PurgeTenant) subplans() Subplans   { return Subplans{} }
+func (*CreateSchema) subplans() Subplans  { return Subplans{} }
+func (*DropSchema) subplans() Subplans    { return Subplans{} }
+func (*CreateType) subplans() Subplans    { return Subplans{} }
+func (*DropType) subplans() Subplans      { return Subplans{} }
+func (*CreateTable) subplans() Subplans   { return Subplans{} }
+func (*DropTable) subplans() Subplans     { return Subplans{} }
+func (*AlterTable) subplans() Subplans    { return Subplans{} }
+func (*Nothing) subplans() Subplans       { return Subplans{} }
 
 func (*Select) planned()        {}
 func (*Insert) planned()        {}
@@ -810,11 +810,7 @@ func walkPlan(p Plan) *walk {
 // optionalScans returns the nodes of the subqueries of the plan p that are
 // inside OPTIONAL items: their scans, scans of Streams, and scans of DLQs.
 func optionalScans(p Plan) map[Node]bool {
-	s, ok := p.(interface{ subplans() *Subplans })
-	if !ok {
-		return nil
-	}
-	sub := s.subplans()
+	sub := p.subplans()
 	var roots []Node
 	for i, n := range sub.Subqueries {
 		if sub.optional[i] {

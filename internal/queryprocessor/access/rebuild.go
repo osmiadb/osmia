@@ -272,23 +272,59 @@ func newLinks(old, def *catalog.Table) []catalog.IncomingTableLink {
 	return out
 }
 
-// Counter reports whether the table def keeps the counter at key: a counter
-// of an AUTO_INCREMENT column that def has, or the counter of the row IDs of
-// a table with row IDs. It keeps every other counter.
-func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
-	kind, _, _ := keyspace.GroupID(key)
-	switch kind {
-	case keys.RowIdCounter:
+func keepOtherCounter(*catalog.Table, []byte) (bool, error) { return true, nil }
+
+var counterKeyChecks = keys.NewTable(keys.Cases[func(def *catalog.Table, key []byte) (bool, error)]{
+	RowIdCounter: func(def *catalog.Table, _ []byte) (bool, error) {
 		return catalog.HasRowIDs(def), nil
-	case keys.AutoIncrement:
+	},
+	AutoIncrement: func(def *catalog.Table, key []byte) (bool, error) {
 		_, col, _, err := tablekey.DecodeAutoIncrementKey(key, def.TenantTypeID())
 		if err != nil {
 			return false, err
 		}
 		pos, found := def.ColumnIndex(catalog.ColumnID(col))
 		return found && def.Columns[pos].AutoIncrement, nil
-	}
-	return true, nil
+	},
+	TableRow:          keepOtherCounter,
+	IndexEntry:        keepOtherCounter,
+	UniqueEntry:       keepOtherCounter,
+	IdempotencyKey:    keepOtherCounter,
+	Job:               keepOtherCounter,
+	StatementStats:    keepOtherCounter,
+	Descriptor:        keepOtherCounter,
+	Name:              keepOtherCounter,
+	IdCounter:         keepOtherCounter,
+	ConsumerState:     keepOtherCounter,
+	Role:              keepOtherCounter,
+	Grant:             keepOtherCounter,
+	Token:             keepOtherCounter,
+	Issuer:            keepOtherCounter,
+	TokenHash:         keepOtherCounter,
+	ClusterState:      keepOtherCounter,
+	StreamEnd:         keepOtherCounter,
+	ColumnarPart:      keepOtherCounter,
+	ColumnarWatermark: keepOtherCounter,
+	ShardMap:          keepOtherCounter,
+	RowIdMap:          keepOtherCounter,
+	ColumnarMark:      keepOtherCounter,
+	StreamEvent:       keepOtherCounter,
+	StreamMeta:        keepOtherCounter,
+	ScheduleState:     keepOtherCounter,
+	TenantFence:       keepOtherCounter,
+	OutboxMeta:        keepOtherCounter,
+	OutboxPayload:     keepOtherCounter,
+	InboxDedup:        keepOtherCounter,
+	RetiredDedup:      keepOtherCounter,
+	ControlState:      keepOtherCounter,
+})
+
+// Counter reports whether the table def keeps the counter at key: a counter
+// of an AUTO_INCREMENT column that def has, or the counter of the row IDs of
+// a table with row IDs. It keeps every other counter.
+func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
+	kind, _, _ := keyspace.GroupID(key)
+	return counterKeyChecks.Get(kind)(def, key)
 }
 
 // rebuilt checks the new row of the change c, which keeps its row ID, as

@@ -663,7 +663,8 @@ func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
 		}
 		env := &Env{Work: unlimited{}}
 		for _, a := range aggs {
-			if !a.Mergeable() {
+			merger, ok := a.Merger()
+			if !ok {
 				t.Fatalf("%s: an aggregate is not Mergeable", c.sql)
 			}
 			whole := a.Start()
@@ -684,7 +685,7 @@ func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
 				t.Fatalf("%s: a state with no value keeps %d bytes", c.sql, merged.KeptBytes())
 			}
 			for _, i := range r.Perm(len(parts)) {
-				if err := merged.Merge(&parts[i]); err != nil {
+				if err := merger.Merge(&merged, &parts[i]); err != nil {
 					t.Fatal(err)
 				}
 			}

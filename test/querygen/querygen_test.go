@@ -127,17 +127,56 @@ func TestGeneratedQueriesParse(t *testing.T) {
 	}
 }
 
+var evalReasons = reasons.NewTable(reasons.Cases[bool]{
+	DivisionByZero:        true,
+	ValueOutOfRange:       true,
+	InvalidValue:          true,
+	TxConflict:            false,
+	LeaderUnavailable:     false,
+	IssuerKeysUnavailable: false,
+	CommitResultUnknown:   false,
+	QueryKilled:           false,
+	AssertionFailed:       false,
+	ReceiptInvalid:        false,
+	IdempotencyKeyReused:  false,
+	CheckViolation:        false,
+	NotNullViolation:      false,
+	ReferenceViolation:    false,
+	DependentsExist:       false,
+	JobInProgress:         false,
+	InvalidState:          false,
+	TenantNotDrained:      false,
+	TenantFenced:          false,
+	UniqueViolation:       false,
+	NamedEventExists:      false,
+	ObjectAlreadyExists:   false,
+	ObjectNotFound:        false,
+	SqlSyntax:             false,
+	TypeMismatch:          false,
+	TenantMismatch:        false,
+	InvalidRequest:        false,
+	BufferFull:            false,
+	TenantQuotaExceeded:   false,
+	DiskFull:              false,
+	TxTooLarge:            false,
+	SnapshotExpired:       false,
+	SizeLimitExceeded:     false,
+	ServerBusy:            false,
+	DeadlineExceeded:      false,
+	Cancelled:             false,
+	PermissionDenied:      false,
+	Unauthenticated:       false,
+	Unimplemented:         false,
+	Internal:              false,
+})
+
 func isEvalReason(err error) (reasons.Error, bool) {
 	var de *dberr.Error
 	if !errors.As(err, &de) {
 		return reasons.Error{}, false
 	}
 	r := de.Reason()
-	switch r {
-	case reasons.DivisionByZero, reasons.ValueOutOfRange, reasons.InvalidValue:
-		return r, true
-	}
-	return r, false
+	return r, evalReasons.Get(r)
 }
 
 func rowsEqualDistinct(a, b []types.Value) bool {

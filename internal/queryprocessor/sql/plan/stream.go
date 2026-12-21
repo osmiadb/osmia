@@ -428,3 +428,10 @@ func (*DropStream) planned()     {}
 func (*TruncateStream) planned() {}
 func (*Emit) planned()           {}
 func (*Cancel) planned()         {}
+
+func (*CreateStream) subplans() Subplans   { return Subplans{} }
+func (*AlterStream) subplans() Subplans    { return Subplans{} }
+func (*CreateQueue) subplans() Subplans    { return Subplans{} }
+func (*TruncateQueue) subplans() Subplans  { return Subplans{} }
+func (*DropStream) subplans() Subplans     { return Subplans{} }
+func (*TruncateStream) subplans() Subplans { return Subplans{} }

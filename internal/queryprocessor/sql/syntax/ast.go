@@ -7,6 +7,7 @@ type Node interface {
 	// Pos returns the byte offset in the statement where the node begins,
 	// counted from 0.
 	Pos() int
+	syntaxNode()
 }
 
 // Ident is a name: an unquoted identifier, or a name in double quotes. The
@@ -1116,6 +1117,51 @@ func (*Explain) Kind() statements.Kind { return statements.Explain }
 
 // Kind returns statements.StartJob.
 func (*StartJob) Kind() statements.Kind { return statements.StartJob }
+
+func (*Ident) syntaxNode()            {}
+func (*ObjectName) syntaxNode()       {}
+func (*Type) syntaxNode()             {}
+func (*Literal) syntaxNode()          {}
+func (*TypedLiteral) syntaxNode()     {}
+func (*Param) syntaxNode()            {}
+func (*ColumnRef) syntaxNode()        {}
+func (*Unary) syntaxNode()            {}
+func (*Binary) syntaxNode()           {}
+func (*Chain) syntaxNode()            {}
+func (*Fold) syntaxNode()             {}
+func (*IsNull) syntaxNode()           {}
+func (*Between) syntaxNode()          {}
+func (*In) syntaxNode()               {}
+func (*Like) syntaxNode()             {}
+func (*Tuple) syntaxNode()            {}
+func (*Case) syntaxNode()             {}
+func (*Cast) syntaxNode()             {}
+func (*Call) syntaxNode()             {}
+func (*Optional) syntaxNode()         {}
+func (*Exists) syntaxNode()           {}
+func (*Subquery) syntaxNode()         {}
+func (*ArrayLit) syntaxNode()         {}
+func (*ArrayQuery) syntaxNode()       {}
+func (*StructLit) syntaxNode()        {}
+func (*MapLit) syntaxNode()           {}
+func (*TableName) syntaxNode()        {}
+func (*TableFunc) syntaxNode()        {}
+func (*Query) syntaxNode()            {}
+func (*Insert) syntaxNode()           {}
+func (*Update) syntaxNode()           {}
+func (*Delete) syntaxNode()           {}
+func (*CreateTable) syntaxNode()      {}
+func (*DropTable) syntaxNode()        {}
+func (*CreateType) syntaxNode()       {}
+func (*DropType) syntaxNode()         {}
+func (*TruncateTable) syntaxNode()    {}
+func (*PurgeTenant) syntaxNode()      {}
+func (*FenceTenant) syntaxNode()      {}
+func (*UnfenceTenant) syntaxNode()    {}
+func (*SetAutoIncrement) syntaxNode() {}
+func (*Explain) syntaxNode()          {}
+func (*StartJob) syntaxNode()         {}
+func (*Unparsed) syntaxNode()         {}
 
 // Kind returns the kind that the first keywords name.
 func (n *Unparsed) Kind() statements.Kind { return n.kind }

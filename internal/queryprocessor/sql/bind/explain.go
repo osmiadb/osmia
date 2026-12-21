@@ -13,7 +13,8 @@ type Explain struct {
 	Statement Statement
 }
 
-func (*Explain) bound() {}
+func (*Explain) bound()                                                          {}
+func (*Explain) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 
 // bindExplain binds EXPLAIN <statement>. The statement binds as it binds
 // alone, with the same parameters, so EXPLAIN fails where the statement

@@ -446,10 +446,7 @@ func columnar(root Node, q *bind.Query, b *builder) Node {
 // attachCorrelated computes CorrelatedBatchSpec for every batched Project node
 // in p using the Build-local builder state b.
 func attachCorrelated(p Plan, b *builder) {
-	var subqueries []Node
-	if sp, ok := p.(interface{ subplans() *Subplans }); ok {
-		subqueries = sp.subplans().Subqueries
-	}
+	subqueries := p.subplans().Subqueries
 	subMeta := b.subMeta
 	var roots []Node
 	switch p := p.(type) {

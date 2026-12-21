@@ -116,20 +116,86 @@ func settleReceipt(tx Txn, s settlement) error {
 	if delay, ok := s.Delay.Get(); ok {
 		op.Delay = opt.Some(ids.DurationMicros(delay.Micros()))
 	}
-	switch s.Action {
-	case statements.Ack:
-		op.Action = commitrequest.SettleAck
-	case statements.Nak:
-		op.Action = commitrequest.SettleNak
-	case statements.Defer:
-		op.Action = commitrequest.SettleDefer
-	case statements.Term:
-		op.Action = commitrequest.SettleTerm
-	default:
+	action, ok := settleActions.Get(s.Action).Get()
+	if !ok {
 		return fmt.Errorf("a settlement of a delivery has the action %s, which settles no delivery", s.Action)
 	}
+	op.Action = action
 	return tx.Settle(op)
 }
+
+var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.SettleAction]]{
+	Ack:                    opt.Some(commitrequest.SettleAck),
+	Nak:                    opt.Some(commitrequest.SettleNak),
+	Defer:                  opt.Some(commitrequest.SettleDefer),
+	Term:                   opt.Some(commitrequest.SettleTerm),
+	Select:                 opt.None[commitrequest.SettleAction](),
+	Explain:                opt.None[commitrequest.SettleAction](),
+	Insert:                 opt.None[commitrequest.SettleAction](),
+	Update:                 opt.None[commitrequest.SettleAction](),
+	Delete:                 opt.None[commitrequest.SettleAction](),
+	TruncateTable:          opt.None[commitrequest.SettleAction](),
+	SetAutoIncrement:       opt.None[commitrequest.SettleAction](),
+	Emit:                   opt.None[commitrequest.SettleAction](),
+	Cancel:                 opt.None[commitrequest.SettleAction](),
+	InsertIntoDeadLetters:  opt.None[commitrequest.SettleAction](),
+	RedriveFromDeadLetters: opt.None[commitrequest.SettleAction](),
+	DeleteFromDeadLetters:  opt.None[commitrequest.SettleAction](),
+	SeekConsumer:           opt.None[commitrequest.SettleAction](),
+	TruncateStream:         opt.None[commitrequest.SettleAction](),
+	TruncateQueue:          opt.None[commitrequest.SettleAction](),
+	TriggerSchedule:        opt.None[commitrequest.SettleAction](),
+	PurgeTenant:            opt.None[commitrequest.SettleAction](),
+	FenceTenant:            opt.None[commitrequest.SettleAction](),
+	UnfenceTenant:          opt.None[commitrequest.SettleAction](),
+	CreateSchema:           opt.None[commitrequest.SettleAction](),
+	DropSchema:             opt.None[commitrequest.SettleAction](),
+	CreateType:             opt.None[commitrequest.SettleAction](),
+	DropType:               opt.None[commitrequest.SettleAction](),
+	CreateTable:            opt.None[commitrequest.SettleAction](),
+	AlterTable:             opt.None[commitrequest.SettleAction](),
+	DropTable:              opt.None[commitrequest.SettleAction](),
+	CreateStream:           opt.None[commitrequest.SettleAction](),
+	AlterStream:            opt.None[commitrequest.SettleAction](),
+	DropStream:             opt.None[commitrequest.SettleAction](),
+	CreateQueue:            opt.None[commitrequest.SettleAction](),
+	AlterQueue:             opt.None[commitrequest.SettleAction](),
+	DropQueue:              opt.None[commitrequest.SettleAction](),
+	CreateConsumer:         opt.None[commitrequest.SettleAction](),
+	AlterConsumer:          opt.None[commitrequest.SettleAction](),
+	DropConsumer:           opt.None[commitrequest.SettleAction](),
+	CreateSchedule:         opt.None[commitrequest.SettleAction](),
+	AlterSchedule:          opt.None[commitrequest.SettleAction](),
+	DropSchedule:           opt.None[commitrequest.SettleAction](),
+	CreateRole:             opt.None[commitrequest.SettleAction](),
+	DropRole:               opt.None[commitrequest.SettleAction](),
+	Grant:                  opt.None[commitrequest.SettleAction](),
+	Revoke:                 opt.None[commitrequest.SettleAction](),
+	CreateToken:            opt.None[commitrequest.SettleAction](),
+	DropToken:              opt.None[commitrequest.SettleAction](),
+	CreateTokenIssuer:      opt.None[commitrequest.SettleAction](),
+	AlterTokenIssuer:       opt.None[commitrequest.SettleAction](),
+	DropTokenIssuer:        opt.None[commitrequest.SettleAction](),
+	StartJob:               opt.None[commitrequest.SettleAction](),
+	PauseJob:               opt.None[commitrequest.SettleAction](),
+	ResumeJob:              opt.None[commitrequest.SettleAction](),
+	KillJob:                opt.None[commitrequest.SettleAction](),
+	PauseConsumer:          opt.None[commitrequest.SettleAction](),
+	ResumeConsumer:         opt.None[commitrequest.SettleAction](),
+	PauseQueue:             opt.None[commitrequest.SettleAction](),
+	ResumeQueue:            opt.None[commitrequest.SettleAction](),
+	PauseSchedule:          opt.None[commitrequest.SettleAction](),
+	ResumeSchedule:         opt.None[commitrequest.SettleAction](),
+	PauseOutbox:            opt.None[commitrequest.SettleAction](),
+	ResumeOutbox:           opt.None[commitrequest.SettleAction](),
+	DropOutbox:             opt.None[commitrequest.SettleAction](),
+	KillQuery:              opt.None[commitrequest.SettleAction](),
+	AlterCluster:           opt.None[commitrequest.SettleAction](),
+	Begin:                  opt.None[commitrequest.SettleAction](),
+	Commit:                 opt.None[commitrequest.SettleAction](),
+	Rollback:               opt.None[commitrequest.SettleAction](),
+	ExtendOn:               opt.None[commitrequest.SettleAction](),
+})
 
 // takeDeadLetters runs the match m of a REDRIVE, when redrive is true, or of
 // a DELETE FROM dead_letters(): it reads the DLQ of the Consumer or the

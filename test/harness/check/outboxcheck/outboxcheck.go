@@ -184,36 +184,7 @@ func groupOf(key []byte) (outboxGroupID, keyspace.Span, error) {
 	if !ok {
 		return outboxGroupID{}, keyspace.Span{}, fmt.Errorf("the key %x has no kind", key)
 	}
-	var (
-		id   outboxGroupID
-		span keyspace.Span
-		err  error
-	)
-	switch kind {
-	case keys.OutboxMeta:
-		id.kind = outboxMetaKey
-		if id.tenant, _, err = outboxkey.DecodeOutboxMetaPrefix(key); err == nil {
-			span, err = outboxkey.OutboxMetaSpan(id.tenant.Scope())
-		}
-	case keys.OutboxPayload:
-		id.kind = outboxPayloadKey
-		if id.hour, id.tenant, _, err = outboxkey.DecodeOutboxPayloadPrefix(key); err == nil {
-			span, err = outboxkey.OutboxPayloadSpan(id.hour, id.tenant.Scope())
-		}
-	case keys.InboxDedup:
-		id.kind = inboxDedupKey
-		if id.tenant, _, err = outboxkey.DecodeInboxDedupPrefix(key); err == nil {
-			span, err = outboxkey.InboxDedupSpan(id.tenant.Scope())
-		}
-	case keys.RetiredDedup:
-		id.kind = retiredDedupKey
-		if id.hour, id.tenant, _, err = outboxkey.DecodeRetiredDedupPrefix(key); err == nil {
-			span, err = outboxkey.RetiredDedupSpan(id.hour, id.tenant.Scope())
-		}
-	default:
-		return outboxGroupID{}, keyspace.Span{}, fmt.Errorf("the key %x is not a key of the events of EMIT ASYNC INTO", key)
-	}
-	return id, span, err
+	return outboxGroupDecoders.Get(kind)(key)
 }
 
 func (s *outboxShard) put(key, value []byte) error {
@@ -588,15 +559,16 @@ func (o *Checker) apply(e outboxEntry) error {
 // put applies the write of key with value of the entry e on the shard sh.
 func (o *Checker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, value []byte) error {
 	kind, _ := keys.KindOf(key)
-	switch kind {
-	case keys.ControlState:
+	switch outboxPutKinds.Get(kind) {
+	case outboxPutNone:
+	case outboxPutControl:
 		s, err := catalog.DecodeControlState(value)
 		if err != nil {
 			return err
 		}
 		o.paused = s.OutboxPaused
 		return nil
-	case keys.OutboxMeta:
+	case outboxPutMeta:
 		k, err := outboxkey.DecodeOutboxMetaKey(key)
 		if err != nil {
 			return err
@@ -624,7 +596,7 @@ func (o *Checker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, value [
 			// The counts and the indexes of the outbox hold no event. The
 			// checks keep them only to find the keys that a purge leaves.
 		}
-	case keys.OutboxPayload:
+	case outboxPutPayload:
 		hour, g, pos, err := outboxkey.DecodeOutboxPayloadKey(key)
 		if err != nil {
 			return err
@@ -636,7 +608,7 @@ func (o *Checker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, value [
 		w.payloads[p.EventID] = p
 		w.payloadKeys[p.EventID] = outboxkey.OutboxMetaKey{Kind: outboxkey.OutboxEntryKind, Group: g, Pos: pos}
 		w.payloadHour[p.EventID] = uint64(hour)
-	case keys.InboxDedup:
+	case outboxPutInbox:
 		k, err := outboxkey.DecodeInboxDedupKey(key)
 		if err != nil {
 			return err
@@ -652,7 +624,7 @@ func (o *Checker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, value [
 			w.dedupPuts = append(w.dedupPuts, k)
 			w.dedupValues = append(w.dedupValues, value)
 		}
-	case keys.RetiredDedup:
+	case outboxPutRetired:
 		hour, dst, id, err := outboxkey.DecodeRetiredDedupKey(key)
 		if err != nil {
 			return err
@@ -675,8 +647,9 @@ func posBefore(a, b outboxkey.OutboxCutoff) bool {
 // removedKey takes the live key with value that the entry e deleted.
 func (o *Checker) removedKey(e outboxEntry, w *entryWork, key string, value []byte) error {
 	kind, _ := keys.KindOf([]byte(key))
-	switch kind {
-	case keys.OutboxMeta:
+	switch outboxPutKinds.Get(kind) {
+	case outboxPutNone, outboxPutControl:
+	case outboxPutMeta:
 		k, err := outboxkey.DecodeOutboxMetaKey([]byte(key))
 		if err != nil {
 			return err
@@ -688,13 +661,13 @@ func (o *Checker) removedKey(e outboxEntry, w *entryWork, key string, value []by
 			}
 			w.removed = append(w.removed, v.EventID)
 		}
-	case keys.OutboxPayload:
+	case outboxPutPayload:
 		p, err := outboxkey.DecodeOutboxPayload(value)
 		if err != nil {
 			return err
 		}
 		w.payloadsOut = append(w.payloadsOut, p.EventID)
-	case keys.InboxDedup:
+	case outboxPutInbox:
 		k, err := outboxkey.DecodeInboxDedupKey([]byte(key))
 		if err != nil {
 			return err
@@ -702,7 +675,7 @@ func (o *Checker) removedKey(e outboxEntry, w *entryWork, key string, value []by
 		if !k.Cutoff {
 			w.inboxOut = append(w.inboxOut, k)
 		}
-	case keys.RetiredDedup:
+	case outboxPutRetired:
 		if r := o.retired[string(e.shard+ids.ShardID("\x00"+key))]; r != nil {
 			r.gone = int64(e.at)
 			r.purged = slices.ContainsFunc(e.purges, func(p outboxPurge) bool { return p.tenant == r.dst })

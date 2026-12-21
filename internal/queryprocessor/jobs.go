@@ -62,8 +62,10 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoke
 		target = p.router.Global()
 	}
 	req := newRequest(ctx, tn)
-	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
-		return sp.Processor().checkJob(ctx, req, fence, parsed, params, targetShard)
+	if target != nil {
+		if sp, ok := target.Processor(); ok && sp != p {
+			return sp.checkJob(ctx, req, fence, parsed, params, targetShard)
+		}
 	}
 	return p.checkJob(ctx, req, fence, parsed, params, targetShard)
 }
@@ -157,8 +159,10 @@ func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql strin
 		stops := kind == statements.PauseJob || kind == statements.KillJob
 		if fence.Has() || !stops {
 			owner := p
-			if sp, ok := sh.(ShardProcessor); ok && sp.Processor() != nil {
-				owner = sp.Processor()
+			if sh != nil {
+				if sp, ok := sh.Processor(); ok {
+					owner = sp
+				}
 			}
 			cur, fenced, err := owner.liveFence(tn)
 			if err != nil {

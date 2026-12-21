@@ -9,6 +9,57 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
+func notRowCatchable(*dberr.Error) bool { return false }
+
+var rowCatchableReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) bool]{
+	InvalidValue:       func(*dberr.Error) bool { return true },
+	ValueOutOfRange:    func(*dberr.Error) bool { return true },
+	DivisionByZero:     func(*dberr.Error) bool { return true },
+	TenantMismatch:     func(*dberr.Error) bool { return true },
+	NotNullViolation:   func(*dberr.Error) bool { return true },
+	CheckViolation:     func(*dberr.Error) bool { return true },
+	UniqueViolation:    func(*dberr.Error) bool { return true },
+	ReferenceViolation: func(*dberr.Error) bool { return true },
+	NamedEventExists:   func(*dberr.Error) bool { return true },
+	DependentsExist:    func(*dberr.Error) bool { return true },
+	SizeLimitExceeded: func(e *dberr.Error) bool {
+		switch limit, _ := e.Value(reasons.MetadataLimit); limit {
+		case "computed_value", "row", "event":
+			return true
+		}
+		return false
+	},
+	TxConflict:            notRowCatchable,
+	LeaderUnavailable:     notRowCatchable,
+	IssuerKeysUnavailable: notRowCatchable,
+	CommitResultUnknown:   notRowCatchable,
+	QueryKilled:           notRowCatchable,
+	AssertionFailed:       notRowCatchable,
+	ReceiptInvalid:        notRowCatchable,
+	IdempotencyKeyReused:  notRowCatchable,
+	JobInProgress:         notRowCatchable,
+	InvalidState:          notRowCatchable,
+	TenantNotDrained:      notRowCatchable,
+	TenantFenced:          notRowCatchable,
+	ObjectAlreadyExists:   notRowCatchable,
+	ObjectNotFound:        notRowCatchable,
+	SqlSyntax:             notRowCatchable,
+	TypeMismatch:          notRowCatchable,
+	InvalidRequest:        notRowCatchable,
+	BufferFull:            notRowCatchable,
+	TenantQuotaExceeded:   notRowCatchable,
+	DiskFull:              notRowCatchable,
+	TxTooLarge:            notRowCatchable,
+	SnapshotExpired:       notRowCatchable,
+	ServerBusy:            notRowCatchable,
+	DeadlineExceeded:      notRowCatchable,
+	Cancelled:             notRowCatchable,
+	PermissionDenied:      notRowCatchable,
+	Unauthenticated:       notRowCatchable,
+	Unimplemented:         notRowCatchable,
+	Internal:              notRowCatchable,
+})
+
 // isRowCatchableError reports whether err is an error of one input row of a
 // statement, which ON ROW ERROR SKIP catches: an error of the value, of the
 // size, or of a constraint of the row. DEPENDENTS_EXIST is the error of a
@@ -21,18 +72,7 @@ func isRowCatchableError(err error) bool {
 	if !ok {
 		return false
 	}
-	switch e.Reason() {
-	case reasons.InvalidValue, reasons.ValueOutOfRange, reasons.DivisionByZero, reasons.TenantMismatch,
-		reasons.NotNullViolation, reasons.CheckViolation, reasons.UniqueViolation, reasons.ReferenceViolation,
-		reasons.NamedEventExists, reasons.DependentsExist:
-		return true
-	case reasons.SizeLimitExceeded:
-		switch limit, _ := e.Value(reasons.MetadataLimit); limit {
-		case "computed_value", "row", "event":
-			return true
-		}
-	}
-	return false
+	return rowCatchableReasonChecks.Get(e.Reason())(e)
 }
 
 // rowErrorCollector collects the RowErrors of a statement with ON ROW ERROR

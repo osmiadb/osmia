@@ -141,6 +141,7 @@ func (n *AlterTable) Pos() int { return n.At }
 
 // Kind returns statements.AlterTable.
 func (*AlterTable) Kind() statements.Kind { return statements.AlterTable }
+func (*AlterTable) syntaxNode()           {}
 
 // alterTable parses ALTER TABLE <name> <action>.
 func (p *parser) alterTable() *AlterTable {

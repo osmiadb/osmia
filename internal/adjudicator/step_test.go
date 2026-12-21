@@ -290,7 +290,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 				State: consumerkey.StateDelivering, DueAt: due, DeliverCount: 1,
 			}
 			store.data[string(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, id)))] = consumerkey.EncodeConsumerInflight(inf)
-			timers[i] = &timer{id: id, part: string(part), band: consumerkey.BandInStream, due: due, seq: uint64(i + 1), index: -1}
+			timers[i] = &timer{id: id, part: string(part), band: consumerkey.BandInStream, due: due, seq: ids.StreamSeq(i + 1), index: -1}
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
@@ -1003,5 +1003,47 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.ReceiptInvalid {
 		t.Fatalf("second prepare err = %v, want RECEIPT_INVALID", err)
+	}
+}
+
+func TestApplyConsumersRingPlanCursorAndIdle(t *testing.T) {
+	const cid, sid = ids.ObjectID(90), logentry.StreamID(1)
+	c := newStepCache(newTestSet().add(stepConsumer(cid, sid)))
+	s := c.cons.sched(cid)
+	c.cons.scheds[cid] = s
+
+	apply := func(plan *ringPlan) {
+		c.applyConsumers(&runCoord{
+			con: &consumerDecider{
+				consList: []*runConsumer{{id: cid, plan: plan}},
+			},
+		})
+	}
+
+	// Absent cursor leaves s.cursor unchanged; absent idle clears idle state.
+	c.cons.setBytes(s, &s.cursor, []byte("keep"))
+	s.overflow = true
+	c.cons.setIdle(s, []byte("orig"), true)
+	apply(&ringPlan{})
+	if string(s.cursor) != "keep" {
+		t.Fatalf("absent cursor changed s.cursor to %q, want %q", s.cursor, "keep")
+	}
+	if s.idle != nil || s.idleWrapped {
+		t.Fatalf("absent idle = (%q, %t), want (nil, false)", s.idle, s.idleWrapped)
+	}
+
+	// Present idle sets both key and wrapped atomically.
+	apply(&ringPlan{cursor: opt.Some([]byte("next")), idle: opt.Some(idleOrigin{key: []byte("walk"), wrapped: true})})
+	if string(s.cursor) != "next" {
+		t.Fatalf("present cursor set s.cursor to %q, want %q", s.cursor, "next")
+	}
+	if string(s.idle) != "walk" || !s.idleWrapped {
+		t.Fatalf("present idle = (%q, %t), want (%q, true)", s.idle, s.idleWrapped, "walk")
+	}
+
+	// Present empty cursor clears s.cursor (distinguished from opt.None).
+	apply(&ringPlan{cursor: opt.Some([]byte{})})
+	if s.cursor != nil {
+		t.Fatalf("present empty cursor left s.cursor = %q, want nil", s.cursor)
 	}
 }

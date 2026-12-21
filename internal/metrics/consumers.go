@@ -3,6 +3,8 @@ package metrics
 import (
 	"fmt"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // Delivery is the numbers of the metrics osmia_delivery_* and of the
@@ -52,7 +54,7 @@ type Delivery struct {
 // each of their states: in delivery, waiting for a redelivery, and
 // deferred.
 type ShardInflight struct {
-	ShardID                            string
+	ShardID                            ids.ShardID
 	Delivering, RetryWaiting, Deferred uint64
 }
 
@@ -168,9 +170,9 @@ func (r *Registry) registerDeliveries() error {
 	err = r.reg.RegisterOsmiaDeliveryInflightEventsFunc(func(add func(objectType, schemaName, objectName, shardID, state string, n float64)) error {
 		return r.eachDelivery(func(d Delivery) {
 			for _, s := range d.Inflight {
-				add(d.ObjectType, d.SchemaName, d.ObjectName, s.ShardID, stateInflight, float64(s.Delivering))
-				add(d.ObjectType, d.SchemaName, d.ObjectName, s.ShardID, stateRetryWaiting, float64(s.RetryWaiting))
-				add(d.ObjectType, d.SchemaName, d.ObjectName, s.ShardID, stateDeferred, float64(s.Deferred))
+				add(d.ObjectType, d.SchemaName, d.ObjectName, string(s.ShardID), stateInflight, float64(s.Delivering))
+				add(d.ObjectType, d.SchemaName, d.ObjectName, string(s.ShardID), stateRetryWaiting, float64(s.RetryWaiting))
+				add(d.ObjectType, d.SchemaName, d.ObjectName, string(s.ShardID), stateDeferred, float64(s.Deferred))
 			}
 		})
 	})

@@ -3,6 +3,8 @@ package metrics
 import (
 	"fmt"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 // Outbox is the numbers of the metrics osmia_outbox_*: whether PAUSE OUTBOX
@@ -15,7 +17,7 @@ type Outbox struct {
 
 // OutboxShard is the numbers of the outbox of one Data Shard.
 type OutboxShard struct {
-	ShardID string
+	ShardID ids.ShardID
 	// PendingEvents is the number of the events that the shard holds and
 	// has not delivered yet, and PendingBytes their size. OldestAge is the
 	// time since the commit of the oldest of them, or 0 when the shard holds
@@ -87,25 +89,25 @@ func (r *Registry) registerOutbox() error {
 		return fmt.Errorf("register %s: %w", "osmia_outbox_paused", err)
 	}
 	err = r.reg.RegisterOsmiaOutboxPendingEventsFunc(func(add func(shardID string, n float64)) error {
-		return r.eachOutboxShard(func(s OutboxShard) { add(s.ShardID, float64(s.PendingEvents)) })
+		return r.eachOutboxShard(func(s OutboxShard) { add(string(s.ShardID), float64(s.PendingEvents)) })
 	})
 	if err != nil {
 		return fmt.Errorf("register %s: %w", "osmia_outbox_pending_events", err)
 	}
 	err = r.reg.RegisterOsmiaOutboxPendingBytesFunc(func(add func(shardID string, n float64)) error {
-		return r.eachOutboxShard(func(s OutboxShard) { add(s.ShardID, float64(s.PendingBytes)) })
+		return r.eachOutboxShard(func(s OutboxShard) { add(string(s.ShardID), float64(s.PendingBytes)) })
 	})
 	if err != nil {
 		return fmt.Errorf("register %s: %w", "osmia_outbox_pending_bytes", err)
 	}
 	err = r.reg.RegisterOsmiaOutboxOldestAgeSecondsFunc(func(add func(shardID string, n float64)) error {
-		return r.eachOutboxShard(func(s OutboxShard) { add(s.ShardID, s.OldestAge.Seconds()) })
+		return r.eachOutboxShard(func(s OutboxShard) { add(string(s.ShardID), s.OldestAge.Seconds()) })
 	})
 	if err != nil {
 		return fmt.Errorf("register %s: %w", "osmia_outbox_oldest_age_seconds", err)
 	}
 	err = r.reg.RegisterOsmiaOutboxDeliveredEventsTotalFunc(func(add func(shardID string, n float64)) error {
-		return r.eachOutboxShard(func(s OutboxShard) { add(s.ShardID, float64(s.Delivered)) })
+		return r.eachOutboxShard(func(s OutboxShard) { add(string(s.ShardID), float64(s.Delivered)) })
 	})
 	if err != nil {
 		return fmt.Errorf("register %s: %w", "osmia_outbox_delivered_events_total", err)
@@ -113,7 +115,7 @@ func (r *Registry) registerOutbox() error {
 	err = r.reg.RegisterOsmiaOutboxDiscardedEventsTotalFunc(func(add func(shardID, cause string, n float64)) error {
 		return r.eachOutboxShard(func(s OutboxShard) {
 			for _, cause := range outboxCauses {
-				add(s.ShardID, cause, float64(s.Discarded[cause]))
+				add(string(s.ShardID), cause, float64(s.Discarded[cause]))
 			}
 		})
 	})

@@ -135,7 +135,7 @@ type timer struct {
 	part  string
 	band  consumerkey.ConsumerBand
 	due   ids.EpochMicros
-	seq   uint64
+	seq   ids.StreamSeq
 	index int
 }
 
@@ -716,11 +716,15 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 			cs.setLag(s, part, lag)
 		}
 		if p := rc.plan; p != nil {
-			if p.hasCursor {
-				cs.setBytes(s, &s.cursor, p.cursor)
+			if cur, ok := p.cursor.Get(); ok {
+				cs.setBytes(s, &s.cursor, cur)
 			}
 			if s.overflow {
-				cs.setIdle(s, p.idle, p.idleWrapped)
+				if orig, ok := p.idle.Get(); ok {
+					cs.setIdle(s, orig.key, orig.wrapped)
+				} else {
+					cs.setIdle(s, nil, false)
+				}
 			} else {
 				for _, part := range slices.Sorted(maps.Keys(rc.skips)) {
 					if rc.released[part] || rc.truncated[part] || rc.forgotten[part] {

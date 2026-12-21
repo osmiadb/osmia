@@ -16,7 +16,6 @@ var nodeExternalEnvelope = []string{
 	"commitrequest",
 	"delivery",
 	"format/colpart",
-	"format/ids",
 	"format/keyspace",
 	"format/keyspace/bitmap",
 	"format/keyspace/consumerkey",
@@ -46,7 +45,6 @@ var nodeExternalEnvelope = []string{
 // across internal/adjudicator and internal/adjudicator/internal/....
 var adjudicatorExternalEnvelope = []string{
 	"commitrequest",
-	"format/ids",
 	"format/keyspace",
 	"format/keyspace/bitmap",
 	"format/keyspace/consumerkey",
@@ -73,7 +71,6 @@ var serverExternalEnvelope = []string{
 var queryprocessorExternalEnvelope = []string{
 	"commitrequest",
 	"format/colpart",
-	"format/ids",
 	"format/keyspace",
 	"format/keyspace/bitmap",
 	"format/keyspace/consumerkey",

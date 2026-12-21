@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -152,4 +153,29 @@ func emitAt(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Stream
 		})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion())})
+}
+
+func TestStreamTimesNextExpiryWithOptVal(t *testing.T) {
+	noAge := eventObject{id: 1}
+	withAge := eventObject{id: 1, maxAge: opt.Some(ids.DurationMicros(500))}
+
+	st := streamTimes{oldest: opt.Some(ids.EpochMicros(1000)), next: opt.Some(ids.EpochMicros(400))}
+	if at, ok := st.nextExpiry(noAge); ok || at != 0 {
+		t.Errorf("nextExpiry without maxAge = (%d, %t), want (0, false)", at, ok)
+	}
+	if at, ok := st.nextExpiry(withAge); !ok || at != 900 {
+		t.Errorf("nextExpiry with oldest=1000, next=400, maxAge=500 = (%d, %t), want (900, true)", at, ok)
+	}
+	if at, ok := (streamTimes{oldest: opt.Some(ids.EpochMicros(1000))}).nextExpiry(withAge); !ok || at != 1500 {
+		t.Errorf("nextExpiry with oldest=1000 only = (%d, %t), want (1500, true)", at, ok)
+	}
+	if at, ok := (streamTimes{next: opt.Some(ids.EpochMicros(700))}).nextExpiry(withAge); !ok || at != 1200 {
+		t.Errorf("nextExpiry with next=700 only = (%d, %t), want (1200, true)", at, ok)
+	}
+	if at, ok := (streamTimes{}).nextExpiry(withAge); ok || at != 0 {
+		t.Errorf("nextExpiry with no timestamps = (%d, %t), want (0, false)", at, ok)
+	}
+	if at, ok := (streamTimes{oldest: opt.Some(ids.EpochMicros(math.MaxInt64 - 100))}).nextExpiry(withAge); ok || at != 0 {
+		t.Errorf("nextExpiry overflowing MaxInt64 = (%d, %t), want (0, false)", at, ok)
+	}
 }

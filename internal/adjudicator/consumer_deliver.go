@@ -12,18 +12,24 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/opt"
 )
+
+// idleOrigin is the cursor position where an unbroken run of zero-delivery
+// walks began and whether those walks already wrapped past the keyspace end.
+type idleOrigin struct {
+	key     []byte
+	wrapped bool
+}
 
 // ringPlan is what a decision of the deliveries did to the scheduler: the
 // new turn cursor, the members to park in ring mode, and the idle-round
 // origin in walking mode.
 type ringPlan struct {
-	parked      []*schedTenant
-	unparked    map[string]bool
-	cursor      []byte
-	hasCursor   bool
-	idle        []byte
-	idleWrapped bool
+	parked   []*schedTenant
+	unparked map[string]bool
+	cursor   opt.Val[[]byte]
+	idle     opt.Val[idleOrigin]
 }
 
 // walkResult is what a step of the walk over the tenants of a Consumer
@@ -690,8 +696,7 @@ func (r *consumerDecider) deliverRing(c *runConsumer, limit int) kvstage.Step[st
 		return ab.Into[struct{}]()
 	}
 	plan := &ringPlan{}
-	nextCursor := s.cursor
-	hasCursor := false
+	nextCursor := opt.None[[]byte]()
 	visits := 0
 	for i := 0; i < len(q) && len(r.deliveries) < limit; i++ {
 		if c.meta.ShardDeliveringCount >= shardCap {
@@ -699,7 +704,7 @@ func (r *consumerDecider) deliverRing(c *runConsumer, limit int) kvstage.Step[st
 		}
 		v := q[i]
 		if visits++; visits > visitCap || r.scanned >= r.cons.maxScan {
-			nextCursor, hasCursor = tenantStartCursor(c.id, v.part), true
+			nextCursor = opt.Some(tenantStartCursor(c.id, v.part))
 			r.setMore(true)
 			break
 		}
@@ -714,7 +719,7 @@ func (r *consumerDecider) deliverRing(c *runConsumer, limit int) kvstage.Step[st
 		}
 		c.skips[v.part] = nextSkip
 		if res == paused {
-			nextCursor, hasCursor = nextSkip, true
+			nextCursor = opt.Some(nextSkip)
 			r.setMore(true)
 			break
 		}
@@ -722,7 +727,7 @@ func (r *consumerDecider) deliverRing(c *runConsumer, limit int) kvstage.Step[st
 			i--
 			continue
 		}
-		nextCursor, hasCursor = tenantAfterCursor(c.id, v.part), true
+		nextCursor = opt.Some(tenantAfterCursor(c.id, v.part))
 		switch {
 		case res == blocked && v.st != nil:
 			plan.parked = append(plan.parked, v.st)
@@ -733,7 +738,7 @@ func (r *consumerDecider) deliverRing(c *runConsumer, limit int) kvstage.Step[st
 	if len(r.deliveries) == limit && c.meta.ShardDeliveringCount < shardCap {
 		r.setMore(true)
 	}
-	plan.cursor, plan.hasCursor = nextCursor, hasCursor
+	plan.cursor = nextCursor
 	c.plan = plan
 	return kvstage.Ready(struct{}{})
 }
@@ -869,7 +874,7 @@ func (r *consumerDecider) deliverWalking(c *runConsumer, limit int) kvstage.Step
 			break
 		}
 	}
-	plan := &ringPlan{cursor: pos, hasCursor: true}
+	plan := &ringPlan{cursor: opt.Some(pos)}
 	dueParts, _, step := r.dueTenants(c, 1)
 	if _, ab, ok := step.Unwrap(); !ok {
 		return ab.Into[struct{}]()
@@ -883,7 +888,9 @@ func (r *consumerDecider) deliverWalking(c *runConsumer, limit int) kvstage.Step
 		r.setMore(false)
 	default:
 		r.setMore(true)
-		plan.idle, plan.idleWrapped = idle, idleWrapped
+		if len(idle) > 0 {
+			plan.idle = opt.Some(idleOrigin{key: idle, wrapped: idleWrapped})
+		}
 	}
 	c.plan = plan
 	return kvstage.Ready(struct{}{})
@@ -1100,7 +1107,7 @@ func (r *consumerDecider) walkConsumer(c *runConsumer) kvstage.Step[struct{}] {
 					if err != nil {
 						return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 					}
-					obs.timers = append(obs.timers, &timer{id: u.EventID, part: wt.part, band: b, due: due, seq: uint64(seq), index: -1})
+					obs.timers = append(obs.timers, &timer{id: u.EventID, part: wt.part, band: b, due: due, seq: seq, index: -1})
 				}
 			}
 			res.tenants = append(res.tenants, obs)

@@ -93,16 +93,15 @@ type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 // that ON ROW ERROR SKIP skipped to errOut. Such errors do not fail the
 // statement, so they leave an open transaction open.
 type session struct {
-	db           osmiav1connect.DatabaseServiceClient
-	opts         remoteOptions
-	pageSize     uint32
-	pageToken    string
-	hasPageToken bool
-	pager        pagerFunc
-	params       params
-	out          resultWriter
-	errOut       io.Writer
-	tx           transaction
+	db        osmiav1connect.DatabaseServiceClient
+	opts      remoteOptions
+	pageSize  uint32
+	pageToken opt.Val[string]
+	pager     pagerFunc
+	params    params
+	out       resultWriter
+	errOut    io.Writer
+	tx        transaction
 }
 
 // txState is the state of the transaction of a session.
@@ -222,6 +221,15 @@ func pagedQuery(sql string) *syntax.Query {
 	return q
 }
 
+// takePageToken returns and clears the pending --page-token value.
+func (s *session) takePageToken() (string, bool) {
+	tok, ok := s.pageToken.Get()
+	if ok {
+		s.pageToken = opt.None[string]()
+	}
+	return tok, ok
+}
+
 // pageFor returns the page_size and initial page_token to use for sql, and
 // whether pagination is active for this statement. Without --page-token, a
 // query whose shape takes no pagination with any ORDER BY runs without it.
@@ -230,18 +238,12 @@ func (s *session) pageFor(sql string) (uint32, string, bool) {
 		return 0, "", false
 	}
 	if q := pagedQuery(sql); q != nil {
-		if !s.hasPageToken {
-			return s.pageSize, "", bind.CheckPageShape(q) == nil
+		if tok, ok := s.takePageToken(); ok {
+			return s.pageSize, tok, true
 		}
-		tok := s.pageToken
-		s.pageToken = ""
-		s.hasPageToken = false
-		return s.pageSize, tok, true
+		return s.pageSize, "", bind.CheckPageShape(q) == nil
 	}
-	if s.hasPageToken {
-		tok := s.pageToken
-		s.pageToken = ""
-		s.hasPageToken = false
+	if tok, ok := s.takePageToken(); ok {
 		return s.pageSize, tok, true
 	}
 	return 0, "", false
@@ -256,9 +258,8 @@ func (s *session) run(ctx context.Context, sql string) error {
 	switch {
 	case ok && perr != nil:
 		return s.fail(fmt.Errorf("%s: %w", strings.ToUpper(strings.Fields(sql)[0]), perr))
-	case ok && s.hasPageToken:
-		s.pageToken = ""
-		s.hasPageToken = false
+	case ok && s.pageToken.IsSome():
+		s.pageToken = opt.None[string]()
 		return s.fail(errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT"))
 	case ok && tc.Kind == statements.Begin:
 		if s.inTx() {
@@ -330,9 +331,8 @@ func (s *session) run(ctx context.Context, sql string) error {
 		if s.opts.tenant != nil {
 			return &statementError{err: errors.New("an operational control statement acts on the whole instance; run it without --tenant")}
 		}
-		if s.hasPageToken {
-			s.pageToken = ""
-			s.hasPageToken = false
+		if s.pageToken.IsSome() {
+			s.pageToken = opt.None[string]()
 			return s.fail(errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT"))
 		}
 		res, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql, Params: s.paramsOf(sql)})
@@ -396,9 +396,8 @@ func unfenced(stmt syntax.Statement) string {
 // extend sends EXTEND ON x with Extend, with the tenant of --tenant. It takes
 // no page token.
 func (s *session) extend(ctx context.Context, x *syntax.ExtendOn) error {
-	if s.hasPageToken {
-		s.pageToken = ""
-		s.hasPageToken = false
+	if s.pageToken.IsSome() {
+		s.pageToken = opt.None[string]()
 		return s.fail(errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT"))
 	}
 	target := x.Target.Name.Name

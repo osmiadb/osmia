@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/metrics"
 )
 
@@ -169,16 +170,16 @@ func TestShardMetricsReadObservedValues(t *testing.T) {
 			FollowerShards:      0,
 			LearnerShards:       0,
 			SplitInProgress:     0,
-			MetaCatalogVersion:  7,
-			LocalCatalogVersion: 6,
+			MetaCatalogVersion:  ids.CatalogVersion(7),
+			LocalCatalogVersion: ids.CatalogVersion(6),
 			ShardEpochs: []ShardEpoch{
-				{ShardID: "meta", Epoch: 1},
-				{ShardID: "shard_0", Epoch: 1},
-				{ShardID: "shard_1", Epoch: 2},
+				{ShardID: ids.ShardID("meta"), Epoch: ids.ShardMapEpoch(1)},
+				{ShardID: ids.ShardID("shard_0"), Epoch: ids.ShardMapEpoch(1)},
+				{ShardID: ids.ShardID("shard_1"), Epoch: ids.ShardMapEpoch(2)},
 			},
 			CatalogSyncLags: []ShardCatalogLag{
-				{ShardID: "shard_0", Lag: 0},
-				{ShardID: "shard_1", Lag: 1},
+				{ShardID: ids.ShardID("shard_0"), Lag: 0},
+				{ShardID: ids.ShardID("shard_1"), Lag: 1},
 			},
 		}
 	})
@@ -215,7 +216,7 @@ func TestFencedTenantsReadObservedValues(t *testing.T) {
 		t.Errorf("before ObserveFencedTenants, got %q, want no series", got)
 	}
 	r.ObserveFencedTenants(func() []FencedTenants {
-		return []FencedTenants{{ShardID: "shard_1", Count: 2}, {ShardID: "shard_2", Count: 0}}
+		return []FencedTenants{{ShardID: ids.ShardID("shard_1"), Count: 2}, {ShardID: ids.ShardID("shard_2"), Count: 0}}
 	})
 	for _, line := range []string{`osmia_fenced_tenants{shard_id="shard_1"} 2`, `osmia_fenced_tenants{shard_id="shard_2"} 0`} {
 		name, _, _ := strings.Cut(line, " ")

@@ -471,7 +471,7 @@ func (r *consumerDecider) redrive(op commitrequest.ConsumerRedrive) kvstage.Step
 					return ab.Into[struct{}]()
 				}
 				if c.def.Limits.IsSchedule && defectOn(defectRedriveOrManualBlocks) {
-					if _, ab, ok := r.sch.blockingTick(c.id, it.id, uint64(d.Event.Seq)).Unwrap(); !ok {
+					if _, ab, ok := r.sch.blockingTick(c.id, it.id, d.Event.Seq).Unwrap(); !ok {
 						return ab.Into[struct{}]()
 					}
 				}
@@ -568,7 +568,7 @@ func (r *consumerDecider) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.
 	r.ensureMeta(c)
 	d := consumerkey.ConsumerDeadLetter{
 		Event: consumerkey.ConsumerEvent{
-			StreamEventRef: alloc.ref, Seq: ids.StreamSeq(alloc.seq), EmittedAt: r.now, VisibleAt: r.now,
+			StreamEventRef: alloc.ref, Seq: alloc.seq, EmittedAt: r.now, VisibleAt: r.now,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		},
 		Reason: op.Reason, LastError: op.LastError,

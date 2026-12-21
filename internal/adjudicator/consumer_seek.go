@@ -101,9 +101,9 @@ func endSeekBackfill(st *consumerkey.ConsumerTenantStats) {
 
 // moveSeekCursor moves the cursor of the backfill of the SEEK of st to the
 // visible_at at and the sequence number seq.
-func moveSeekCursor(st *consumerkey.ConsumerTenantStats, at ids.EpochMicros, seq uint64) {
+func moveSeekCursor(st *consumerkey.ConsumerTenantStats, at ids.EpochMicros, seq ids.StreamSeq) {
 	b, _ := st.SeekBackfill.Get()
-	b.At, b.Seq = at, ids.StreamSeq(seq)
+	b.At, b.Seq = at, seq
 	st.SeekBackfill = opt.Some(b)
 }
 
@@ -204,7 +204,7 @@ func (r *consumerDecider) seekFill(c *runConsumer, t *runCTenant, limit int) kvs
 		}
 		type candidate struct {
 			at   ids.EpochMicros
-			seq  uint64
+			seq  ids.StreamSeq
 			take bool
 			ev   consumerkey.ConsumerEvent
 			id   [16]byte
@@ -224,7 +224,7 @@ func (r *consumerDecider) seekFill(c *runConsumer, t *runCTenant, limit int) kvs
 				end = true
 				break
 			}
-			x := candidate{at: at, seq: uint64(seq)}
+			x := candidate{at: at, seq: seq}
 			v, err := streamkey.DecodeStreamByVisibleAtValue(e.Value)
 			if err != nil {
 				return kvstage.Fault[bool](fmt.Errorf("stream %d: %w", sid, err))
@@ -290,7 +290,7 @@ func (r *consumerDecider) seekFill(c *runConsumer, t *runCTenant, limit int) kvs
 		if err != nil {
 			return kvstage.Fault[bool](err)
 		}
-		moveSeekCursor(&t.stats, at, uint64(seq))
+		moveSeekCursor(&t.stats, at, seq)
 	}
 }
 

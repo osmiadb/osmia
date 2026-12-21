@@ -21,7 +21,6 @@ var nodeComponents = map[string]Component{
 			"commitrequest",
 			"process/halt",
 			"format/colpart",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/bitmap",
 			"format/keyspace/consumerkey",
@@ -42,7 +41,6 @@ var nodeComponents = map[string]Component{
 	"delivery": {
 		MayUse: []string{
 			"commitrequest",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/streamkey",
 			"format/logentry",
@@ -55,7 +53,6 @@ var nodeComponents = map[string]Component{
 	"outbox": {
 		MayUse: []string{
 			"commitrequest",
-			"format/ids",
 			"format/keyspace",
 			"format/keyspace/outboxkey",
 			"format/logentry",

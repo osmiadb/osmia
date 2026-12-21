@@ -63,11 +63,11 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 		t.Fatalf("LookupTenantFence = %+v, %t, %v, want the fence of the token", fence, fenced, err)
 	}
 	shard := shardmap.Default().ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
-	counts := map[string]int{}
+	counts := map[ids.ShardID]int{}
 	for _, c := range n.FencedTenantCount() {
 		counts[c.ShardID] = c.Count
 	}
-	if len(counts) != len(shardmap.DefaultDataShardIDs()) || counts[string(shard)] != 1 {
+	if len(counts) != len(shardmap.DefaultDataShardIDs()) || counts[shard] != 1 {
 		t.Fatalf("FencedTenantCount = %v, want each Data Shard but the Global Shard, with 1 on %s", counts, shard)
 	}
 	lines := scrapeMetricLines(t, reg)

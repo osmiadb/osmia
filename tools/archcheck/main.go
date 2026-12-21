@@ -19,9 +19,9 @@
 //     internal package, except the exact imports that genImports lists.
 //   - leaf foundation packages (Leaf): errors, cron expressions, time zones,
 //     version, the tokens that clients make, the kinds of disk errors, the
-//     generic heap, the values that may be missing, the release of a pin, and
-//     the cursor of a range of keys. They import only other leaf packages and
-//     internal/gen/.
+//     generic heap, the values that may be missing, the release of a pin,
+//     the cursor of a range of keys, and the domain ID types. They import only
+//     other leaf packages and internal/gen/.
 //   - platform foundation packages (Platform): logs, metrics, background
 //     execution, the clock, the file system, the memory limit, and the test
 //     ports. They import only foundation packages and internal/gen/.
@@ -228,6 +228,7 @@ var defaultRules = func() Rules {
 			"dberr",
 			"environment/diskerr",
 			"fencetoken",
+			"format/ids",
 			"heapx",
 			"opt",
 			"tzdata",

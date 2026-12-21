@@ -562,14 +562,14 @@ func (w *Worker) refreshMaxDeliver(maxDeliver uint64) (closed bool, closeErr err
 type Delivered struct {
 	Receipt   string
 	EventID   [16]byte
-	Seq       uint64
+	Seq       ids.StreamSeq
 	EmittedAt time.Time
 	// HasTenant is true for an event of a tenant: of the tenant type
 	// TenantTypeID, whose name with its namespace is TenantType, and the
 	// tenant ID Tenant. TenantType is empty when the catalog no longer has
 	// the tenant type.
 	HasTenant    bool
-	TenantTypeID uint64
+	TenantTypeID ids.TenantTypeID
 	TenantType   string
 	Tenant       string
 	// DeliverCount counts the deliveries of the event without the
@@ -1054,8 +1054,8 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 		tenantID, hasTenant := d.Tenant.ID()
 		orderingKey, _ := d.OrderingKey.Get()
 		out = append(out, Delivered{
-			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: d.EmittedAt.Time(),
-			HasTenant: hasTenant, TenantTypeID: uint64(d.Tenant.TypeID()), TenantType: typeName, Tenant: tenantID,
+			Receipt: d.Receipt, EventID: d.EventID, Seq: ids.StreamSeq(d.Seq), EmittedAt: d.EmittedAt.Time(),
+			HasTenant: hasTenant, TenantTypeID: d.Tenant.TypeID(), TenantType: typeName, Tenant: tenantID,
 			DeliverCount: d.DeliverCount, DeferCount: d.DeferCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Columns: cols, Values: values, CausedBy: ev.CausedBy,
 			OrderingKey: orderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond, MaxDeliver: d.MaxDeliver,

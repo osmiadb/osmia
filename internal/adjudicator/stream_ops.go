@@ -166,7 +166,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			after = e.Schedule.AfterMicros
 		}
 		sched := streamkey.StreamScheduled{
-			StreamEventRef: ref, Seq: ids.StreamSeq(seq), EmittedAt: d.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
+			StreamEventRef: ref, Seq: seq, EmittedAt: d.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
 			Name: optionalOf(ev.HasName, ev.Name.Raw()), OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		}
 		if err := d.addScheduled(s, t, ev.EventID, sched); err != nil {
@@ -177,7 +177,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			StreamEventRef: ref, EmittedAt: d.now, EventID: ev.EventID,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		}
-		if _, ab, ok := d.becomeVisible(s, t, uint64(seq), visibleAt, visible).Unwrap(); !ok {
+		if _, ab, ok := d.becomeVisible(s, t, seq, visibleAt, visible).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		d.leaveExpiry(lim, visibleAt)
@@ -196,7 +196,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 	}
 	d.emits = append(d.emits, assigned)
 	if ev.Trigger == logentry.TickManual && defectOn(defectRedriveOrManualBlocks) {
-		if _, ab, ok := d.blockingTick(s.id, ev.EventID, uint64(seq)).Unwrap(); !ok {
+		if _, ab, ok := d.blockingTick(s.id, ev.EventID, seq).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	}
@@ -279,7 +279,7 @@ func (d *streamDecider) cancel(c commitrequest.StreamCancel) kvstage.Step[struct
 			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
 			OrderingKey: ev.OrderingKey,
 		}
-		if _, ab, ok := d.addVisible(s, t, uint64(ev.Seq), ev.VisibleAt, byVisible).Unwrap(); !ok {
+		if _, ab, ok := d.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		d.putStats(t)

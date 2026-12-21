@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -121,17 +122,20 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		return fail(sys, sqlName, usagef("no statement names these parameters of -p or --param: $%s; give only the parameters that the statements name", strings.Join(unused, ", $")))
 	}
 
+	token := opt.None[string]()
+	if hasPageToken {
+		token = opt.Some(pageToken)
+	}
 	db, closeIdle := newDatabaseClient(opts.addr)
 	defer closeIdle()
 	s := &session{
-		db:           db,
-		opts:         opts,
-		pageSize:     pageSize,
-		pageToken:    pageToken,
-		hasPageToken: hasPageToken,
-		params:       ps,
-		out:          newResultWriter(opts.format, sys.Stdout),
-		errOut:       sys.Stderr,
+		db:        db,
+		opts:      opts,
+		pageSize:  pageSize,
+		pageToken: token,
+		params:    ps,
+		out:       newResultWriter(opts.format, sys.Stdout),
+		errOut:    sys.Stderr,
 	}
 	return runStatements(ctx, s, statements, sys)
 }

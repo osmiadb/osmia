@@ -71,8 +71,7 @@ type dlqRun struct {
 	target     string
 	targetName *syntax.ObjectName
 	conds      []syntax.Expr
-	limit      uint64
-	hasLimit   bool
+	limit      opt.Val[uint64]
 	dryRun     bool
 }
 
@@ -194,11 +193,10 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 	}
 	r := dlqArgs{
 		dlqRun: dlqRun{
-			action:   action,
-			opts:     opts,
-			target:   positional[0],
-			hasLimit: hasLimit,
-			dryRun:   hasDryRun && dryRun == "true",
+			action: action,
+			opts:   opts,
+			target: positional[0],
+			dryRun: hasDryRun && dryRun == "true",
 		},
 		yes: hasYes && yes == "true",
 	}
@@ -221,7 +219,7 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 		if perr != nil || n == 0 {
 			return dlqArgs{}, usagef("the flag --limit needs an integer from 1 to %d", uint64(math.MaxUint64))
 		}
-		r.limit = n
+		r.limit = opt.Some(n)
 	}
 	return r, nil
 }
@@ -240,22 +238,29 @@ func parseTargetName(name string) (*syntax.ObjectName, error) {
 // of the DLQ, with the latest _dead_lettered_at as its parameter $cutoff
 // when cutoff is true, or "" for no condition.
 func (r *dlqRun) where(cutoff bool) string {
-	var terms []syntax.Expr
-	if cutoff {
-		e, err := syntax.ParseExpression("_dead_lettered_at <= $cutoff")
-		if err != nil {
-			panic(err)
-		}
-		terms = append(terms, e)
-	}
-	terms = append(terms, r.conds...)
-	switch len(terms) {
+	var cond syntax.Expr
+	switch len(r.conds) {
 	case 0:
-		return ""
 	case 1:
-		return " WHERE " + syntax.FormatExpr(terms[0])
+		cond = r.conds[0]
+	default:
+		cond = &syntax.Chain{Op: syntax.OpAnd, Terms: r.conds}
 	}
-	return " WHERE " + syntax.FormatExpr(&syntax.Chain{Op: syntax.OpAnd, Terms: terms})
+	if !cutoff {
+		if cond == nil {
+			return ""
+		}
+		return " WHERE " + syntax.FormatExpr(cond)
+	}
+	const cutoffExpr = "_dead_lettered_at <= $cutoff"
+	if cond == nil {
+		return " WHERE " + cutoffExpr
+	}
+	formatted := syntax.FormatExpr(cond)
+	if ch, ok := cond.(*syntax.Chain); ok && (ch.Op == syntax.OpOr || ch.Op == syntax.OpAnd) {
+		formatted = "(" + formatted + ")"
+	}
+	return " WHERE " + cutoffExpr + " AND " + formatted
 }
 
 // summary reads the count of the matching events of each tenant and
@@ -285,8 +290,8 @@ func (r *dlqRun) summary(ctx context.Context) (dlqPlan, error) {
 		return dlqPlan{}, err
 	}
 	remaining := uint64(math.MaxUint64)
-	if r.hasLimit {
-		remaining = r.limit
+	if limit, ok := r.limit.Get(); ok {
+		remaining = limit
 	}
 	for i := range plan.tenants {
 		tn := &plan.tenants[i]

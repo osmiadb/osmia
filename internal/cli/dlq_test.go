@@ -801,3 +801,46 @@ func TestDLQTakesTheFenceTokenFromTheEnvironment(t *testing.T) {
 		t.Errorf("the fence tokens of the calls are %q, want %q", fences, want)
 	}
 }
+
+func TestDLQWhereFormatsCutoffAST(t *testing.T) {
+	parsed, err := syntax.ParseExpression("_dead_lettered_at <= $cutoff")
+	if err != nil {
+		t.Fatalf("ParseExpression: %v", err)
+	}
+	var r dlqRun
+	if got := r.where(false); got != "" {
+		t.Errorf("where(false) without conds = %q, want empty", got)
+	}
+	if got, want := r.where(true), " WHERE "+syntax.FormatExpr(parsed); got != want {
+		t.Errorf("where(true) without conds = %q, want %q", got, want)
+	}
+	if got, want := r.where(true), " WHERE _dead_lettered_at <= $cutoff"; got != want {
+		t.Errorf("where(true) without conds = %q, want %q", got, want)
+	}
+	cond, err := syntax.ParseExpression("a = 1 OR b = 2")
+	if err != nil {
+		t.Fatalf("ParseExpression cond: %v", err)
+	}
+	r.conds = []syntax.Expr{cond}
+	if got, want := r.where(true), " WHERE _dead_lettered_at <= $cutoff AND (a = 1 OR b = 2)"; got != want {
+		t.Errorf("where(true) with OR cond = %q, want %q", got, want)
+	}
+}
+
+func TestDLQLimitOptValPresentAndAbsent(t *testing.T) {
+	sys := IO{LookupEnv: func(string) (string, bool) { return "", false }}
+	absent, err := parseDLQ(dlqDelete, []string{"app.w", "--yes"}, sys)
+	if err != nil {
+		t.Fatalf("parseDLQ without --limit: %v", err)
+	}
+	if absent.limit.IsSome() {
+		t.Errorf("limit without --limit = %v, want None", absent.limit)
+	}
+	present, err := parseDLQ(dlqDelete, []string{"app.w", "--yes", "--limit", "42"}, sys)
+	if err != nil {
+		t.Fatalf("parseDLQ with --limit 42: %v", err)
+	}
+	if v, ok := present.limit.Get(); !ok || v != 42 {
+		t.Errorf("limit with --limit 42 = (%d, %t), want (42, true)", v, ok)
+	}
+}

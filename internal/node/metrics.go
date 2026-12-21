@@ -195,12 +195,12 @@ func (n *Node) shardMetrics() metrics.Shards {
 	}
 	epochs := make([]metrics.ShardEpoch, len(n.shards))
 	for i, sh := range n.shards {
-		epochs[i] = metrics.ShardEpoch{ShardID: string(sh.id), Epoch: uint64(epoch)}
+		epochs[i] = metrics.ShardEpoch{ShardID: sh.id, Epoch: epoch}
 	}
 	lags := make([]metrics.ShardCatalogLag, len(n.dataShards))
 	for i, sh := range n.dataShards {
 		lags[i] = metrics.ShardCatalogLag{
-			ShardID: string(sh.id),
+			ShardID: sh.id,
 			Lag:     n.syncer.LagVersions(sh.catalogVersion(), metaVer),
 		}
 	}
@@ -209,8 +209,8 @@ func (n *Node) shardMetrics() metrics.Shards {
 		FollowerShards:      0,
 		LearnerShards:       0,
 		SplitInProgress:     0,
-		MetaCatalogVersion:  uint64(metaVer),
-		LocalCatalogVersion: uint64(localVer),
+		MetaCatalogVersion:  ids.CatalogVersion(metaVer),
+		LocalCatalogVersion: ids.CatalogVersion(localVer),
 		ShardEpochs:         epochs,
 		CatalogSyncLags:     lags,
 	}
@@ -488,7 +488,7 @@ func (n *Node) outboxMetrics() (metrics.Outbox, error) {
 		if err != nil {
 			return metrics.Outbox{}, err
 		}
-		s.ShardID = string(sh.id)
+		s.ShardID = sh.id
 		s.Delivered, s.Discarded = n.metricsAgg.outboxOf(sh.id)
 		out.Shards[i] = s
 	}
@@ -644,7 +644,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 			c.DroppedUnconsumed += t.DroppedUnconsumedCount
 			c.DeadLetterDropped += t.DLQDroppedCount
 			c.Redriven += t.RedrivenCount
-			inflight := metrics.ShardInflight{ShardID: string(sh.id)}
+			inflight := metrics.ShardInflight{ShardID: sh.id}
 			err = access.ReadConsumerTenants(look, nil, d.id, d.stream, tenant.Key{}, func(ct access.ConsumerTenant) error {
 				c.PendingEvents += ct.Stats.PendingCount()
 				c.BlockedOrderingKeys += ct.Stats.BlockedKeyCount()

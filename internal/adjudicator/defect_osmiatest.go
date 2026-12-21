@@ -90,12 +90,12 @@ func overdueTicks(fd ScheduleFiring, base, latest ids.EpochMicros) (times []ids.
 // SCHEDULE or REDRIVE gave the Schedule sched, the last tick of its firing,
 // with defectRedriveOrManualBlocks. It returns Missing when the run does not
 // have what it needs.
-func (d *scheduleDecider) blockingTick(sched ids.ObjectID, id [16]byte, seq uint64) kvstage.Step[struct{}] {
+func (d *scheduleDecider) blockingTick(sched ids.ObjectID, id [16]byte, seq ids.StreamSeq) kvstage.Step[struct{}] {
 	f, ab, ok := d.firing(sched).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, id, ids.StreamSeq(seq)
+	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, id, seq
 	d.putFiring(f)
 	return kvstage.Ready(struct{}{})
 }

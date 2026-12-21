@@ -117,9 +117,8 @@ var errEnough = errors.New("the scan read enough keys")
 // eventObject is a Stream or a Queue, as the passes over the shards run its
 // changes over time: its object ID, and its max_age when it has one.
 type eventObject struct {
-	id           catalog.ObjectID
-	hasMaxAge    bool
-	maxAgeMicros ids.DurationMicros
+	id     catalog.ObjectID
+	maxAge opt.Val[ids.DurationMicros]
 }
 
 // streamCatalog keeps the Streams and the Queues of the last catalog version
@@ -149,7 +148,11 @@ func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
 	}
 	defs := make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
-		defs = append(defs, eventObject{id: d.Def.ID, hasMaxAge: d.Def.HasMaxAge, maxAgeMicros: ids.DurationMicros(d.Def.MaxAgeMicros)})
+		maxAge := opt.None[ids.DurationMicros]()
+		if d.Def.HasMaxAge {
+			maxAge = opt.Some(ids.DurationMicros(d.Def.MaxAgeMicros))
+		}
+		defs = append(defs, eventObject{id: d.Def.ID, maxAge: maxAge})
 	}
 	for _, q := range queues {
 		defs = append(defs, eventObject{id: q.Def.ID})
@@ -181,11 +184,11 @@ func firstKey(v *statemachine.View, span keyspace.Span) (key, value []byte, foun
 // streamTimes is what a pass of the transitions needs of a stream on a
 // shard: the visible_at of its oldest visible event, the visible_at of its
 // next scheduled event, and the lowest position of its live events, each
-// when the Has field is true.
+// absent when the shard has none.
 type streamTimes struct {
-	hasOldest, hasNext, hasMinPos bool
-	oldest, next                  ids.EpochMicros
-	minPos                        uint64
+	oldest opt.Val[ids.EpochMicros]
+	next   opt.Val[ids.EpochMicros]
+	minPos opt.Val[ids.StreamPos]
 }
 
 // readStreamTimes reads the streamTimes of the stream id in the state v: the
@@ -194,16 +197,22 @@ func readStreamTimes(v *statemachine.View, id ids.ObjectID) (streamTimes, error)
 	var st streamTimes
 	key, _, found, err := firstKey(v, streamkey.StreamShardAgeSpan(id))
 	if err == nil && found {
-		_, st.oldest, _, err = streamkey.DecodeStreamShardAgeKey(key)
-		st.hasOldest = err == nil
+		var oldest ids.EpochMicros
+		_, oldest, _, err = streamkey.DecodeStreamShardAgeKey(key)
+		if err == nil {
+			st.oldest = opt.Some(oldest)
+		}
 	}
 	if err != nil {
 		return streamTimes{}, err
 	}
 	key, _, found, err = firstKey(v, streamkey.StreamShardSchedSpan(id))
 	if err == nil && found {
-		_, st.next, _, err = streamkey.DecodeStreamShardSchedKey(key)
-		st.hasNext = err == nil
+		var next ids.EpochMicros
+		_, next, _, err = streamkey.DecodeStreamShardSchedKey(key)
+		if err == nil {
+			st.next = opt.Some(next)
+		}
 	}
 	if err != nil {
 		return streamTimes{}, err
@@ -212,8 +221,9 @@ func readStreamTimes(v *statemachine.View, id ids.ObjectID) (streamTimes, error)
 	if err == nil && found {
 		var minPos ids.StreamPos
 		_, minPos, _, err = streamkey.DecodeStreamShardMinPosKey(key)
-		st.minPos = uint64(minPos)
-		st.hasMinPos = err == nil
+		if err == nil {
+			st.minPos = opt.Some(minPos)
+		}
 	}
 	if err != nil {
 		return streamTimes{}, err
@@ -225,17 +235,18 @@ func readStreamTimes(v *statemachine.View, id ids.ObjectID) (streamTimes, error)
 // expires, or becomes visible and can expire, as st shows them. ok is false
 // when no event can expire.
 func (st streamTimes) nextExpiry(d eventObject) (at ids.EpochMicros, ok bool) {
-	if !d.hasMaxAge {
+	maxAge, hasMaxAge := d.maxAge.Get()
+	if !hasMaxAge {
 		return 0, false
 	}
-	first, ok := st.oldest, st.hasOldest
-	if st.hasNext && (!ok || st.next < first) {
-		first, ok = st.next, true
+	first, ok := st.oldest.Get()
+	if next, hasNext := st.next.Get(); hasNext && (!ok || next < first) {
+		first, ok = next, true
 	}
-	if !ok || first > ids.EpochMicros(math.MaxInt64).Sub(d.maxAgeMicros) {
+	if !ok || first > ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
 		return 0, false
 	}
-	return first.Add(d.maxAgeMicros), true
+	return first.Add(maxAge), true
 }
 
 // deadRanges returns the ranges of the positions of a stream below below
@@ -388,12 +399,15 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 		if err != nil {
 			return false, err
 		}
-		if w := (passWork{promoteWork, id}); st.hasNext && st.next <= now && !p.finished(w) && !promotionHeld() {
-			return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
+		if w := (passWork{promoteWork, id}); st.next.IsSome() && !p.finished(w) && !promotionHeld() {
+			if nextAt, _ := st.next.Get(); nextAt <= now {
+				return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
+			}
 		}
 		if at, ok := st.nextExpiry(d); ok && at <= now {
 			if w := (passWork{expireWork, id}); !p.finished(w) {
-				return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: d.maxAgeMicros}, w)
+				maxAge, _ := d.maxAge.Get()
+				return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w)
 			}
 		}
 	}
@@ -517,8 +531,8 @@ func (n *Node) retireFirst(ctx context.Context, sh *shardUnit, v *statemachine.V
 			continue
 		}
 		below := root.End
-		if st.hasMinPos {
-			below = logentry.StreamPos(st.minPos)
+		if minPos, ok := st.minPos.Get(); ok {
+			below = logentry.StreamPos(minPos)
 		}
 		if ranges := deadRanges(root, uint64(below), maxRetiredRanges); len(ranges) > 0 {
 			return true, n.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
@@ -646,8 +660,8 @@ func setNextTransition(sh *shardUnit, v *statemachine.View, defs []eventObject, 
 		if err != nil {
 			return err
 		}
-		if st.hasNext {
-			next = min(next, st.next)
+		if nextAt, hasNext := st.next.Get(); hasNext {
+			next = min(next, nextAt)
 		}
 		if at, ok := st.nextExpiry(d); ok {
 			next = min(next, at)

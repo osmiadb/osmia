@@ -195,7 +195,7 @@ func deliveredMessage(d delivery.Delivered) *osmiav1.DeliveredMessage {
 	m := &osmiav1.DeliveredMessage{
 		Receipt:      d.Receipt,
 		EventId:      uuid.UUID(d.EventID).String(),
-		Seq:          d.Seq,
+		Seq:          uint64(d.Seq),
 		EmittedAt:    timestamppb.New(d.EmittedAt),
 		DeliverCount: d.DeliverCount,
 		DeferCount:   d.DeferCount,

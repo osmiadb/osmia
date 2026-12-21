@@ -328,13 +328,13 @@ func (d *scheduleDecider) liquidate(op commitrequest.ScheduleLiquidate) kvstage.
 // tickLeft records that the tick of the Schedule id with the sequence number
 // seq left the ticks that are not settled: the state of the firing forgets
 // it when it is the last tick of the firing.
-func (d *scheduleDecider) tickLeft(id ids.ObjectID, seq uint64) kvstage.Step[struct{}] {
+func (d *scheduleDecider) tickLeft(id ids.ObjectID, seq ids.StreamSeq) kvstage.Step[struct{}] {
 	d.tickGone = true
 	f, ab, ok := d.firing(id).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	if f.state.HasLastAutoTick && f.state.LastAutoTickSeq == ids.StreamSeq(seq) {
+	if f.state.HasLastAutoTick && f.state.LastAutoTickSeq == seq {
 		f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = false, [16]byte{}, 0
 		d.putFiring(f)
 	}

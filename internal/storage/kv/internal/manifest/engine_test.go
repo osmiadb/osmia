@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -52,9 +53,7 @@ func (e *engine) write(kind base.FileKind) (NewFile, uint64, error) {
 	if err == nil {
 		err = w.Sync()
 	}
-	if cerr := w.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, w.Close())
 	return NewFile{Temp: w.Name(), Name: base.FileNameOf(kind, data)}, uint64(len(data)), err
 }
 

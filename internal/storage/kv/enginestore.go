@@ -209,7 +209,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	})
 	if err != nil {
 		if ownsPool {
-			_ = pool.Close()
+			err = errors.Join(err, pool.Close())
 		}
 		return nil, fmt.Errorf("open the key-value store in %s: %w", dir, err)
 	}

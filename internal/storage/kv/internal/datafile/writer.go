@@ -46,8 +46,16 @@ type Result struct {
 	Properties Properties
 }
 
-// errFinished is the error of a call after Finish or Abort.
+// errFinished is returned when Add or Finish is called after Finish or Abort.
 var errFinished = errors.New("the writer of the data file is finished")
+
+type writerState uint8
+
+const (
+	writerOpen writerState = iota
+	writerFinished
+	writerAborted
+)
 
 // Writer writes a data file from items in the order of their keys. A Writer
 // is for one goroutine.
@@ -58,6 +66,7 @@ type Writer struct {
 	off  uint64
 	// unsynced is the number of bytes written since the last sync.
 	unsynced int64
+	state    writerState
 	err      error
 
 	data    block.DataBuilder
@@ -146,6 +155,9 @@ func itemSize(it base.Item) int {
 func (w *Writer) Add(it base.Item) error {
 	if w.err != nil {
 		return w.err
+	}
+	if w.state != writerOpen {
+		return errFinished
 	}
 	if w.props.Items > 0 && bytes.Compare(it.Key, w.lastKey) <= 0 {
 		return w.fail(fmt.Errorf("the item %d of a data file is not after the item before it", w.props.Items))
@@ -335,6 +347,9 @@ func (w *Writer) Finish() (Result, error) {
 	if w.err != nil {
 		return Result{}, w.closeAfter(w.err)
 	}
+	if w.state != writerOpen {
+		return Result{}, errFinished
+	}
 	if w.props.Items == 0 {
 		return Result{}, w.closeAfter(w.fail(errors.New("a data file must have an item, and the writer got none")))
 	}
@@ -342,9 +357,9 @@ func (w *Writer) Finish() (Result, error) {
 	if err != nil {
 		return Result{}, w.closeAfter(err)
 	}
-	w.err = errFinished
+	w.state = writerFinished
 	if err := w.close(); err != nil {
-		return Result{}, err
+		return Result{}, w.fail(err)
 	}
 	return res, nil
 }
@@ -352,10 +367,7 @@ func (w *Writer) Finish() (Result, error) {
 // closeAfter closes the file after the failure err, and returns err and the
 // failure of the close, unless the close returned err again.
 func (w *Writer) closeAfter(err error) error {
-	if cerr := w.close(); cerr != nil && !errors.Is(err, cerr) {
-		return errors.Join(err, cerr)
-	}
-	return err
+	return base.JoinErr(err, w.close())
 }
 
 func (w *Writer) finish() (Result, error) {
@@ -428,11 +440,12 @@ func (w *Writer) sortedGroups() []GroupBytes {
 // Abort closes the file without finishing it. The caller removes the file.
 // Abort after Finish does nothing.
 func (w *Writer) Abort() error {
-	if errors.Is(w.err, errFinished) {
+	if w.state != writerOpen {
 		return nil
 	}
+	w.state = writerAborted
 	err := w.close()
-	w.err = errFinished
+	w.err = base.JoinErr(w.err, err)
 	return err
 }
 

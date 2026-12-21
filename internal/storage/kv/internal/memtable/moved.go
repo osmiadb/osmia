@@ -255,9 +255,7 @@ func OpenMoved(read ItemReader, fail func(error) error) (*Moved, error) {
 	case it.Err() == nil:
 		err = corrupted("a moved memtable has no header")
 	}
-	if cerr := it.Close(); err == nil {
-		err = cerr
-	}
+	err = base.JoinErr(err, it.Close())
 	if err != nil {
 		return nil, fail(err)
 	}
@@ -290,9 +288,7 @@ func (mv *Moved) Get(key []byte, n uint64) (base.Item, Lookup, error) {
 			item.Value = append([]byte{}, w.Value...)
 		}
 	}
-	if cerr := it.Close(); err == nil {
-		err = cerr
-	}
+	err = base.JoinErr(err, it.Close())
 	if err != nil {
 		return base.Item{}, LookBelow, mv.fail(err)
 	}
@@ -334,9 +330,7 @@ func (mv *Moved) deletions(fn func(seq uint64, r base.Range)) error {
 			count++
 		}
 	}
-	if cerr := it.Close(); err == nil {
-		err = cerr
-	}
+	err = base.JoinErr(err, it.Close())
 	if err == nil && count != mv.dels {
 		err = corrupted("a moved memtable holds %d range deletions, and its header says %d", count, mv.dels)
 	}
@@ -597,8 +591,8 @@ func (it *MovedIter) Err() error { return it.err }
 
 // Close releases the iterator, and returns the error of Err.
 func (it *MovedIter) Close() error {
-	if err := it.under.Close(); err != nil && it.err == nil {
-		it.err = it.mv.fail(err)
+	if err := it.under.Close(); err != nil {
+		it.err = base.JoinErr(it.err, it.mv.fail(err))
 	}
 	return it.err
 }

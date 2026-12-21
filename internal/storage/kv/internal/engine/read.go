@@ -2,7 +2,6 @@ package engine
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"sort"
 
@@ -84,9 +83,7 @@ func (e *Engine) scan(s *Snapshot, r base.Range, fn func(key, value []byte) erro
 	var srcs []base.Iterator
 	defer func() {
 		for _, src := range srcs {
-			if cerr := src.Close(); err == nil {
-				err = cerr
-			}
+			err = base.JoinErr(err, src.Close())
 		}
 	}()
 	w := &walker{e: e, state: s.state, fn: fn}
@@ -114,9 +111,7 @@ func (e *Engine) scanReverse(s *Snapshot, r base.Range, fn func(key, value []byt
 	var srcs []base.Iterator
 	defer func() {
 		for _, src := range srcs {
-			if cerr := src.Close(); err == nil {
-				err = cerr
-			}
+			err = base.JoinErr(err, src.Close())
 		}
 	}()
 	w := &walker{e: e, state: s.state, fn: fn}
@@ -755,10 +750,7 @@ func (r *runIter) closeIter() error {
 // fail keeps err, closes the iterator of the slice, and reports that the
 // iterator is at no item.
 func (r *runIter) fail(err error) bool {
-	r.err = err
-	if cerr := r.closeIter(); cerr != nil && !errors.Is(err, cerr) {
-		r.err = errors.Join(err, cerr)
-	}
+	r.err = base.JoinErr(err, r.closeIter())
 	return false
 }
 
@@ -770,9 +762,7 @@ func (r *runIter) Err() error { return r.err }
 
 // Close releases the iterator, and returns the error of Err.
 func (r *runIter) Close() error {
-	if err := r.closeIter(); r.err == nil {
-		r.err = err
-	}
+	r.err = base.JoinErr(r.err, r.closeIter())
 	return r.err
 }
 

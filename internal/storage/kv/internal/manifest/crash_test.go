@@ -4,6 +4,7 @@ package manifest
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -118,9 +119,7 @@ func reopen(disk0 *vfs.Mem, allowed []*State) (*State, *vfs.Recording, error) {
 	}
 	got := d.Current()
 	names, err := rec.List("kv")
-	if cerr := d.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, d.Close())
 	if err != nil {
 		return nil, nil, err
 	}

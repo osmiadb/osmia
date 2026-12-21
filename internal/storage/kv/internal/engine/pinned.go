@@ -299,9 +299,7 @@ func (h *heldMem) walk(n uint64, r base.Range) (base.Iterator, *memtable.Deletio
 func (e *Engine) removeMoved(paths []string) error {
 	var err error
 	for _, p := range paths {
-		if rerr := e.fs.Remove(p); err == nil {
-			err = rerr
-		}
+		err = base.JoinErr(err, e.fs.Remove(p))
 	}
 	return err
 }
@@ -444,10 +442,7 @@ func (f *tempFile) ReadAt(p []byte, off int64) error {
 		return err
 	}
 	err = r.ReadAt(p, off)
-	if cerr := r.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	return base.JoinErr(err, r.Close())
 }
 
 // Size returns the size of the file that its writer wrote.

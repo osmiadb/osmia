@@ -117,9 +117,7 @@ func open(fsys *disk.FS, path string, skip syncSkips) (*Dir, error) {
 	if err := d.load(); err != nil {
 		// Each failure of load broke fsys, so the release of the lock
 		// returns the first error, which err already holds.
-		if cerr := lock.Close(); cerr != nil && !errors.Is(err, cerr) {
-			err = errors.Join(err, cerr)
-		}
+		err = base.JoinErr(err, lock.Close())
 		return nil, err
 	}
 	return d, nil
@@ -266,9 +264,7 @@ func (d *Dir) read(path string) ([]byte, error) {
 	}
 	raw := make([]byte, r.Size())
 	err = r.ReadAt(raw, 0)
-	if cerr := r.Close(); err == nil {
-		err = cerr
-	}
+	err = base.JoinErr(err, r.Close())
 	return raw, err
 }
 
@@ -367,9 +363,7 @@ func (d *Dir) writeManifest(gen uint64, raw []byte) error {
 	if err == nil {
 		err = w.Sync()
 	}
-	if cerr := w.Close(); err == nil {
-		err = cerr
-	}
+	err = base.JoinErr(err, w.Close())
 	if err != nil {
 		return err
 	}
@@ -528,10 +522,7 @@ func (d *Dir) Switch(next *State, files []NewFile, swap func()) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	err := d.fs.Remove(d.join(Name(cur.gen)))
-	if uerr := d.unhold(cur); err == nil {
-		err = uerr
-	}
-	return err
+	return base.JoinErr(err, d.unhold(cur))
 }
 
 // checkSwitch returns an error, and breaks the FS, when a switch from cur to

@@ -1,8 +1,9 @@
 // Package base holds the types that every part of the storage engine
 // shares: the kinds of an item, the reference to a large value, the names of
 // the files, the ranges of keys and the slices, the comparison of keys, the
-// iterator over items, the function that gives the group of a key, and the
-// fixed values.
+// iterator over items, the function that gives the group of a key, the
+// fixed values, and JoinErr for combining errors without re-wrapping a sticky
+// failure.
 //
 // # Keys and ranges
 //

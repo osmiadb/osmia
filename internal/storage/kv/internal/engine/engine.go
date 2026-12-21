@@ -624,16 +624,9 @@ func (e *Engine) Close() error {
 	moved := e.versions.prepareClose()
 	e.spill.lock()
 	defer e.spill.unlock()
-	if rerr := e.removeMoved(moved); err == nil {
-		err = rerr
-	}
-	if derr := e.dir.Close(); err == nil {
-		err = derr
-	}
-	if ferr := e.files.Close(); err == nil {
-		err = ferr
-	}
-	return err
+	err = base.JoinErr(err, e.removeMoved(moved))
+	err = base.JoinErr(err, e.dir.Close())
+	return base.JoinErr(err, e.files.Close())
 }
 
 // flushAll runs the steps until each batch is durable: the flushes, and the

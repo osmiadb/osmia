@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -105,9 +106,7 @@ func readWhileWriting(t *testing.T, e *Engine, step func() (bool, error)) {
 				return err
 			}
 			v, err := checkVersion(s)
-			if cerr := s.Close(); err == nil {
-				err = cerr
-			}
+			err = errors.Join(err, s.Close())
 			if err != nil {
 				return err
 			}

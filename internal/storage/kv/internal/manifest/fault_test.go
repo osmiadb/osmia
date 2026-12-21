@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"slices"
@@ -189,11 +190,7 @@ func (f *faultFS) file(file vfs.File, path string) vfs.File {
 			return base.Stat()
 		},
 		OnClose: func(base vfs.File) error {
-			err := f.op("close", path)
-			if cerr := base.Close(); err == nil {
-				err = cerr
-			}
-			return err
+			return errors.Join(f.op("close", path), base.Close())
 		},
 	}
 }
@@ -205,11 +202,7 @@ type faultLock struct {
 }
 
 func (l *faultLock) Close() error {
-	err := l.fs.op("unlock", l.path)
-	if cerr := l.Closer.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	return errors.Join(l.fs.op("unlock", l.path), l.Closer.Close())
 }
 
 // breaks counts the calls of the function of a break of an FS.

@@ -2,7 +2,6 @@ package engine
 
 import (
 	"bytes"
-	"errors"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
@@ -19,8 +18,10 @@ type Cursor struct {
 	s *Snapshot
 	w walker
 	m *merge
-	// err is ErrClosed after Close, and else the error of a source that
-	// failed: a source that failed gives no item after that.
+	// closed reports whether Close has been called.
+	closed bool
+	// err holds the failure of a source: a source that failed gives no item
+	// after that. It never holds ErrClosed.
 	err error
 }
 
@@ -39,6 +40,9 @@ func (s *Snapshot) Cursor() (*Cursor, error) {
 // Scan calls fn with each key of r that the snapshot reads, and its value,
 // in the order of the keys, as Snapshot.Scan does.
 func (c *Cursor) Scan(r base.Range, fn func(key, value []byte) error) error {
+	if c.closed {
+		return ErrClosed
+	}
 	if c.err != nil {
 		return c.err
 	}
@@ -78,7 +82,7 @@ func (c *Cursor) Scan(r base.Range, fn func(key, value []byte) error) error {
 	err := c.w.walk(c.m, r.Upper)
 	for _, src := range c.m.srcs {
 		if serr := src.Err(); serr != nil {
-			c.err = serr
+			c.err = base.JoinErr(c.err, serr)
 		}
 	}
 	return err
@@ -87,6 +91,9 @@ func (c *Cursor) Scan(r base.Range, fn func(key, value []byte) error) error {
 // ScanReverse calls fn with each key of r that the snapshot reads, and its
 // value, in the reverse order of the keys, as Snapshot.ScanReverse does.
 func (c *Cursor) ScanReverse(r base.Range, fn func(key, value []byte) error) error {
+	if c.closed {
+		return ErrClosed
+	}
 	if c.err != nil {
 		return c.err
 	}
@@ -133,25 +140,23 @@ func (c *Cursor) ScanReverse(r base.Range, fn func(key, value []byte) error) err
 	err := c.w.walkReverse(c.m, r.Lower)
 	for _, src := range c.m.srcs {
 		if serr := src.Err(); serr != nil {
-			c.err = serr
+			c.err = base.JoinErr(c.err, serr)
 		}
 	}
 	return err
 }
 
-// Close closes the sources of c, and returns the first error of a source.
-// A second Close returns ErrClosed.
+// Close closes the sources of c, and returns their joined errors.
+// A second Close returns ErrClosed without modifying c.err.
 func (c *Cursor) Close() error {
-	if errors.Is(c.err, ErrClosed) {
+	if c.closed {
 		return ErrClosed
 	}
 	var err error
 	for _, src := range c.m.srcs {
-		if cerr := src.Close(); err == nil {
-			err = cerr
-		}
+		err = base.JoinErr(err, src.Close())
 	}
-	c.err = ErrClosed
+	c.closed = true
 	c.w.buf = nil
 	return err
 }

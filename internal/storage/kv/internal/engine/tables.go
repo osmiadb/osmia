@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"errors"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/storage/filepool"
@@ -123,9 +122,7 @@ func (f *openFile) ReadAt(p []byte, off int64) error {
 		return err
 	}
 	err = h.File().ReadAt(p, off)
-	if rerr := h.Release(); rerr != nil && !errors.Is(err, rerr) {
-		err = errors.Join(err, rerr)
-	}
+	err = base.JoinErr(err, h.Release())
 	return err
 }
 

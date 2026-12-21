@@ -2,7 +2,6 @@ package datafile
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -10,9 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
 )
-
-// errClosed is the error of an Iter after Close.
-var errClosed = errors.New("the iterator of the data file is closed")
 
 // Iter is a base.Iterator over the items of a data file whose keys are in a
 // range. It is for one goroutine. It holds the blocks on its path in the
@@ -30,10 +26,11 @@ type Iter struct {
 	dblk cache.Handle
 	dpos int
 	// at reports whether the iterator is at an item.
-	at   bool
-	err  error
-	kbuf []byte
-	sep  []byte
+	at     bool
+	closed bool
+	err    error
+	kbuf   []byte
+	sep    []byte
 }
 
 // frame is an index block on the path of an Iter.
@@ -77,7 +74,7 @@ func (it *Iter) First() bool { return it.SeekGE(it.rng.Lower) }
 
 // Last moves to the last item in the range.
 func (it *Iter) Last() bool {
-	if it.err != nil {
+	if it.closed || it.err != nil {
 		return false
 	}
 	it.at = false
@@ -106,7 +103,7 @@ func (it *Iter) Last() bool {
 // that the iterator holds, so a seek near the last one reads, decodes, and
 // checks no block again.
 func (it *Iter) SeekGE(key []byte) bool {
-	if it.err != nil {
+	if it.closed || it.err != nil {
 		return false
 	}
 	if bytes.Compare(key, it.rng.Lower) < 0 {
@@ -150,7 +147,7 @@ func (it *Iter) SeekGE(key []byte) bool {
 // that the iterator holds, so a seek near the last one reads, decodes, and
 // checks no block again.
 func (it *Iter) SeekLT(key []byte) bool {
-	if it.err != nil {
+	if it.closed || it.err != nil {
 		return false
 	}
 	it.at = false
@@ -200,7 +197,7 @@ func (it *Iter) SetBounds(rng base.Range) {
 
 // Next moves to the next item in the range.
 func (it *Iter) Next() bool {
-	if !it.at {
+	if it.closed || !it.at {
 		return false
 	}
 	it.dpos++
@@ -212,7 +209,7 @@ func (it *Iter) Next() bool {
 
 // Prev moves to the previous item in the range.
 func (it *Iter) Prev() bool {
-	if !it.at {
+	if it.closed || !it.at {
 		return false
 	}
 	it.dpos--
@@ -357,24 +354,21 @@ func (it *Iter) Item() base.Item {
 
 // Err returns the error that stopped the iterator, or nil.
 func (it *Iter) Err() error {
-	if errors.Is(it.err, errClosed) {
-		return nil
-	}
 	return it.err
 }
 
 // Close releases the iterator and the blocks that it holds in the cache,
 // and returns the error of Err.
 func (it *Iter) Close() error {
-	err := it.Err()
 	it.at = false
-	if it.err == nil {
-		it.err = errClosed
+	if it.closed {
+		return it.err
 	}
+	it.closed = true
 	for i := range it.frames {
 		it.frames[i].blk.Release()
 	}
 	it.dblk.Release()
 	it.data = block.Data{}
-	return err
+	return it.err
 }

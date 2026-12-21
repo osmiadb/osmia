@@ -117,13 +117,11 @@ func (p *Pool) Close() error {
 	}
 	p.groups = nil
 	p.mu.Unlock()
-	var first error
+	var errs []error
 	for _, e := range toClose {
-		if err := e.f.Close(); err != nil && first == nil {
-			first = err
-		}
+		errs = append(errs, e.f.Close())
 	}
-	return first
+	return errors.Join(errs...)
 }
 
 // trim takes the least recently used files out while more files are open
@@ -429,21 +427,19 @@ func (g *group) forgetAll() {
 }
 
 // closeAll closes the files entries, which the Pool took out, and returns
-// the first error of a file of g. It passes the error of a file of another
-// Group to the report of that Group.
+// the joined errors of closing the files of g. It passes the error of a file
+// of another Group to the report of that Group.
 func (g *group) closeAll(entries []*entry) error {
-	var first error
+	var errs []error
 	for _, e := range entries {
 		err := e.f.Close()
 		switch {
 		case err == nil:
 		case e.g == g:
-			if first == nil {
-				first = err
-			}
+			errs = append(errs, err)
 		case e.g.report != nil:
 			e.g.report(err)
 		}
 	}
-	return first
+	return errors.Join(errs...)
 }

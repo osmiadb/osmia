@@ -137,9 +137,7 @@ func (e *Engine) writeRun(f *mem, cur *manifest.State, gen uint64) (*manifest.Ru
 		}
 		return out.finishAll()
 	}()
-	if cerr := it.Close(); err == nil {
-		err = cerr
-	}
+	err = base.JoinErr(err, it.Close())
 	if err != nil {
 		return nil, nil, out.abort(err)
 	}

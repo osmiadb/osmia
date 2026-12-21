@@ -581,8 +581,8 @@ func copySnapshotFile(fsys vfs.FS, src SnapshotSource, f SnapshotFile, target st
 		return diskerr.WriteFailed(fmt.Errorf("create the file %s: %w", target, err))
 	}
 	defer func() {
-		if cerr := w.Close(); cerr != nil && err == nil {
-			err = diskerr.WriteFailed(fmt.Errorf("close the file %s: %w", target, cerr))
+		if cerr := w.Close(); cerr != nil {
+			err = errors.Join(err, diskerr.WriteFailed(fmt.Errorf("close the file %s: %w", target, cerr)))
 		}
 	}()
 	h := crc32.New(crcTable)
@@ -684,10 +684,7 @@ func (m *Machine) swap() error {
 		// the install.
 		return errors.Join(diskerr.WriteFailed(fmt.Errorf("create the file %s: %w", marker, err)), removeStaged(m.fsys, m.dir))
 	}
-	err = f.Sync()
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(f.Sync(), f.Close())
 	if err != nil {
 		return diskerr.WriteFailed(fmt.Errorf("sync the file %s: %w", marker, err))
 	}

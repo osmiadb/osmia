@@ -2,6 +2,7 @@ package statemachine
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -131,9 +132,7 @@ func (it *itMachine) seal(upTo uint64) {
 	if err == nil {
 		_, err = it.m.InstallProjection(b)
 	}
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	if err != nil {
 		it.t.Fatal(err)
 	}
@@ -396,9 +395,7 @@ func TestAnInstallAfterAFullRecordReadsEachRow(t *testing.T) {
 			}
 			_, err = it.m.InstallProjection(b)
 		}
-		if cerr := v.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, v.Close())
 		if err != nil {
 			t.Fatal(err)
 		}

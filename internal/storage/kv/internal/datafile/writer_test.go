@@ -402,3 +402,94 @@ func TestTheIndexOfLongKeysThatDifferEarlyIsSmall(t *testing.T) {
 		t.Fatalf("a data file of %d keys of %d bytes has %d bytes, want at most %d: the bytes of the keys and 5%% more, and the fixed amount of a file", keys, keySize, len(w.bytes), limit)
 	}
 }
+
+func TestWriterLifecycleStateIsSeparateFromErr(t *testing.T) {
+	item := base.Item{Key: []byte("a"), Kind: base.KindValue, Value: []byte("1")}
+
+	d := disk.New(vfs.NewMem(), nil)
+	finished, err := Create(d, "finished.tmp", testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := finished.Add(item); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := finished.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if finished.state != writerFinished || finished.err != nil {
+		t.Fatalf("after clean Finish: state=%d err=%v, want writerFinished and nil", finished.state, finished.err)
+	}
+	if err := finished.Add(base.Item{Key: []byte("b"), Kind: base.KindValue}); !errors.Is(err, errFinished) || finished.err != nil {
+		t.Fatalf("Add after Finish: err=%v w.err=%v, want errFinished and nil", err, finished.err)
+	}
+	if _, err := finished.Finish(); !errors.Is(err, errFinished) || finished.err != nil {
+		t.Fatalf("second Finish: err=%v w.err=%v, want errFinished and nil", err, finished.err)
+	}
+	if err := finished.Abort(); err != nil || finished.state != writerFinished || finished.err != nil {
+		t.Fatalf("Abort after Finish: err=%v state=%d w.err=%v, want nil, writerFinished, nil", err, finished.state, finished.err)
+	}
+
+	aborted, err := Create(d, "aborted.tmp", testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := aborted.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if aborted.state != writerAborted || aborted.err != nil {
+		t.Fatalf("after clean Abort: state=%d err=%v, want writerAborted and nil", aborted.state, aborted.err)
+	}
+	if err := aborted.Add(item); !errors.Is(err, errFinished) || aborted.err != nil {
+		t.Fatalf("Add after Abort: err=%v w.err=%v, want errFinished and nil", err, aborted.err)
+	}
+	if _, err := aborted.Finish(); !errors.Is(err, errFinished) || aborted.err != nil {
+		t.Fatalf("Finish after Abort: err=%v w.err=%v, want errFinished and nil", err, aborted.err)
+	}
+
+	failed, err := Create(d, "failed.tmp", testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := failed.Add(item); err != nil {
+		t.Fatal(err)
+	}
+	first := failed.Add(item)
+	if first == nil {
+		t.Fatal("duplicate Add succeeded")
+	}
+	if failed.state != writerOpen || !errors.Is(failed.err, first) {
+		t.Fatalf("after Add failure: state=%d err=%v, want writerOpen and %v", failed.state, failed.err, first)
+	}
+	if err := failed.Abort(); err != nil {
+		t.Fatalf("Abort after Add failure = %v, want nil", err)
+	}
+	if failed.state != writerAborted || !errors.Is(failed.err, first) || errors.Is(failed.err, errFinished) {
+		t.Fatalf("after Abort on failed writer: state=%d err=%v, want writerAborted and %v", failed.state, failed.err, first)
+	}
+	if _, err := failed.Finish(); !errors.Is(err, first) || errors.Is(err, errFinished) {
+		t.Fatalf("Finish after Abort on failed writer = %v, want %v", err, first)
+	}
+
+	fsys := newOpFS()
+	fsys.fail = "close"
+	closeFail, err := Create(disk.New(fsys, nil), "closefail.tmp", testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closeFail.Add(item); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := closeFail.Finish(); !errors.Is(err, diskerr.ErrWriteFailed) || !errors.Is(err, errDisk) {
+		t.Fatalf("Finish with failed close = %v, want write failed with %v", err, errDisk)
+	}
+	if closeFail.state != writerFinished || !errors.Is(closeFail.err, errDisk) {
+		t.Fatalf("after Finish close failure: state=%d err=%v, want writerFinished and %v", closeFail.state, closeFail.err, errDisk)
+	}
+	if _, err := closeFail.Finish(); !errors.Is(err, errDisk) || errors.Is(err, errFinished) {
+		t.Fatalf("second Finish after close failure = %v, want %v", err, errDisk)
+	}
+	if err := closeFail.Abort(); err != nil {
+		t.Fatalf("Abort after Finish close failure = %v, want nil", err)
+	}
+}

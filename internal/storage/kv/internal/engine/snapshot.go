@@ -122,9 +122,7 @@ func (s *Snapshot) Close() error {
 	}
 	closed := s.e.closed.Load()
 	err := s.e.removeMoved(s.e.versions.release(s.mems))
-	if herr := s.hold.Release(); err == nil {
-		err = herr
-	}
+	err = base.JoinErr(err, s.hold.Release())
 	if closed && err == nil {
 		return ErrClosed
 	}
@@ -138,9 +136,7 @@ func (e *Engine) Get(key []byte) (value []byte, found bool, err error) {
 		return nil, false, err
 	}
 	value, found, err = s.Get(key)
-	if cerr := s.Close(); err == nil {
-		err = cerr
-	}
+	err = base.JoinErr(err, s.Close())
 	return value, found, err
 }
 
@@ -152,10 +148,7 @@ func (e *Engine) Scan(r base.Range, fn func(key, value []byte) error) error {
 		return err
 	}
 	err = s.Scan(r, fn)
-	if cerr := s.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	return base.JoinErr(err, s.Close())
 }
 
 // ScanReverse calls fn with each key of r and its value in a snapshot of now,
@@ -166,8 +159,5 @@ func (e *Engine) ScanReverse(r base.Range, fn func(key, value []byte) error) err
 		return err
 	}
 	err = s.ScanReverse(r, fn)
-	if cerr := s.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	return base.JoinErr(err, s.Close())
 }

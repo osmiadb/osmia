@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -115,16 +116,11 @@ func (d *Dir) Close() error {
 	for _, h := range open {
 		h.released = true
 		delete(d.holds, h)
-		if uerr := d.unhold(h.s); err == nil {
-			err = uerr
-		}
+		err = base.JoinErr(err, d.unhold(h.s))
 	}
 	d.closed = true
 	d.mu.Unlock()
-	if lerr := d.lock.Close(); err == nil {
-		err = lerr
-	}
-	return err
+	return base.JoinErr(err, d.lock.Close())
 }
 
 // newHold returns a new hold of s. The caller holds d.mu.

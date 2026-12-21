@@ -73,15 +73,21 @@ func TestPinPoolClaimOldestFIFOAndAccounting(t *testing.T) {
 		t.Fatalf("after remove(n2) twice: memory=%d moving=%d, want 200, 0", p.memory, p.movingBytes)
 	}
 
+	// remove of a parked node subtracts its memory without disturbing queued nodes.
+	p.remove(n1)
+	p.remove(n1)
+	if p.movingBytes != 0 || p.memory != 100 || p.head != n3 || p.tail != n3 {
+		t.Fatalf("after remove(n1) twice: memory=%d moving=%d head=%p tail=%p, want 100, 0, %p, %p", p.memory, p.movingBytes, p.head, p.tail, n3, n3)
+	}
+	if got := p.Memory(); got != 100 {
+		t.Fatalf("Memory after remove(n1) = %d, want 100", got)
+	}
+
 	// remove unlinks a queued node and subtracts its memory without touching movingBytes.
 	p.remove(n3)
 	p.remove(n3)
-	if p.movingBytes != 0 || p.memory != 100 {
-		t.Fatalf("after remove(n3) twice: memory=%d moving=%d, want 100, 0", p.memory, p.movingBytes)
-	}
-	p.remove(n1)
 	if p.movingBytes != 0 || p.memory != 0 || p.head != nil || p.tail != nil {
-		t.Fatalf("after removing all nodes: memory=%d moving=%d head=%p tail=%p, want empty", p.memory, p.movingBytes, p.head, p.tail)
+		t.Fatalf("after remove(n3) twice: memory=%d moving=%d head=%p tail=%p, want empty", p.memory, p.movingBytes, p.head, p.tail)
 	}
 }
 

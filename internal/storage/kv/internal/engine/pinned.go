@@ -145,6 +145,9 @@ func (g *spillGate) ensureTemp(fsys *disk.FS, enginePath, dir string) error {
 // Pool in FIFO flush order and spills the oldest across the pool whenever total
 // pinned memory exceeds limit.
 //
+// Invariant: a node is linked in head..tail if and only if its state is
+// pinNodeQueued.
+//
 // Lock ordering: stepGate.mu -> spillGate.mu -> versionState.mu -> pinPool.mu.
 // pinPool never reads any Engine or heldMem field and never acquires an Engine
 // lock while holding mu.
@@ -173,13 +176,9 @@ func (p *pinPool) Memory() int64 {
 func (p *pinPool) add(owner *Engine, held *heldMem, size int64) *pinNode {
 	n := &pinNode{owner: owner, held: held, size: size}
 	p.mu.Lock()
-	switch n.state {
-	case pinNodeRemoved:
-		p.memory += size
-		p.pushTail(n)
-		n.state = pinNodeQueued
-	case pinNodeQueued, pinNodeMoving, pinNodeParked:
-	}
+	p.memory += size
+	p.pushTail(n)
+	n.state = pinNodeQueued
 	p.mu.Unlock()
 	return n
 }
@@ -228,15 +227,9 @@ func (p *pinPool) claimOldest(limit int64) (*pinNode, *memtable.Memtable) {
 			return nil, nil
 		}
 		n := p.head
-		switch n.state {
-		case pinNodeQueued:
-			p.unlink(n)
-			n.state = pinNodeMoving
-			p.movingBytes += n.size
-		case pinNodeMoving, pinNodeParked, pinNodeRemoved:
-			p.mu.Unlock()
-			return nil, nil
-		}
+		p.unlink(n)
+		n.state = pinNodeMoving
+		p.movingBytes += n.size
 		p.mu.Unlock()
 
 		m, ok := n.owner.versions.beginPinMove(n.held)

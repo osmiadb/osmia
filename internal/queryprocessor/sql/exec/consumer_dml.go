@@ -224,7 +224,7 @@ func (r *writeRun) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, 
 	kt := txn.KeyTenant(r.tx.Tenant())
 	var n uint64
 	var rows []access.Row
-	err = access.MatchDeadLetters(r.tx, m, r.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
+	err = access.MatchDeadLetters(r.run.tx.eventSource(), m, r.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
 		taken, err := take.Taken(it.EventID)
 		if err != nil || taken {
 			return true, err

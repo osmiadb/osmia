@@ -76,9 +76,9 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 // the source of the reads.
 func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(values []types.Value) error) error {
 	if n.Scheduled {
-		return access.ScanScheduled(r.tx, n, r.acct, r.stream(n.Stream.StreamRef), rng, fn)
+		return access.ScanScheduled(r.tx.eventSource(), n, r.acct, r.stream(n.Stream.StreamRef), rng, fn)
 	}
-	return access.ScanStream(r.tx, n, r.acct, r.stream(n.Stream.StreamRef), rng, fn)
+	return access.ScanStream(r.tx.eventSource(), n, r.acct, r.stream(n.Stream.StreamRef), rng, fn)
 }
 
 // streamRange returns the range that the scan n reads for the row left, in

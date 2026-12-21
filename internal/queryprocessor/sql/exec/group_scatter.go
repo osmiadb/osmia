@@ -18,30 +18,19 @@ import (
 )
 
 // ShardView is the read of one Data Shard of a CROSS TENANT query: a
-// ReadContext that reads the rows of the tenants of the shard alone, and the rows of
-// the tables without a tenant column, and the account of its reads. A part
-// of a statement that runs on the view uses no other ReadContext and no other
-// account of a transaction, so the parts on the views of the shards run at
-// one time.
+// pure SnapshotContext that reads the rows of the tenants of the shard alone,
+// and the rows of the tables without a tenant column, and the account of its
+// reads. A part of a statement that runs on the view uses no other
+// SnapshotContext and no other account of a transaction, so the parts on the
+// views of the shards run at one time.
 type ShardView struct {
-	Txn     ReadContext
+	Txn     SnapshotContext
 	Account *account.Transaction
 }
 
-// ShardedTxn is a ReadContext that reads the Data Shards of a CROSS TENANT
-// query.
-type ShardedTxn interface {
-	// ShardViews returns the view of each Data Shard that the query reads,
-	// in an order that does not change during the query, or nil when the
-	// query reads one Data Shard or none, or is not CROSS TENANT. The views
-	// of the shards together read the rows that the ReadContext reads, and two
-	// views read no row twice.
-	ShardViews() []ShardView
-}
-
 // shardViews returns the views of the shards on which the Group n runs
-// apart, or nil when it runs on r.tx. It runs apart when r.tx is a
-// ShardedTxn of several shards, its input is a Filter or a Scan of one
+// apart, or nil when it runs on r.tx. It runs apart when r.tx carries
+// ShardViews of several shards, its input is a Filter or a Scan of one
 // table with a tenant column, and the run of its input, its keys, and its
 // aggregates is the same on any part of its rows: n is not in a subquery
 // and reads no row of an item before it, the statement has no subquery,
@@ -51,8 +40,7 @@ type ShardedTxn interface {
 // a group keeps the keys of its first row, and the first row of a part can
 // have a longer text of an equal JSON document.
 func (r *run) shardViews(n *plan.Group, left []types.Value) ([]ShardView, []bind.Merger) {
-	st, ok := r.tx.(ShardedTxn)
-	if !ok || len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
+	if len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
 		return nil, nil
 	}
 	for _, k := range n.Keys {
@@ -68,7 +56,7 @@ func (r *run) shardViews(n *plan.Group, left []types.Value) ([]ShardView, []bind
 		}
 		mergers[j] = m
 	}
-	views := st.ShardViews()
+	views := r.tx.ShardViews()
 	if len(views) < 2 {
 		return nil, nil
 	}
@@ -91,7 +79,7 @@ func shardLocal(n plan.Node) bool {
 // with its own account of the statement, and its environment from env.
 func (r *run) onShard(v ShardView, env *bind.Env) (*run, *bind.Env) {
 	acct := v.Account.Statement()
-	sr := &run{statement: newStatement(v.Txn, acct, r.lead, nil), acct: acct}
+	sr := &run{statement: newStatement(ReadOnly(v.Txn), acct, r.lead, nil), acct: acct}
 	sr.fences.excluding, sr.fences.acct = r.fences.excluding, acct
 	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr}
 }
@@ -155,7 +143,7 @@ func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, merge
 
 // topShardViews returns the views of the shards on which the Sort n under a
 // LIMIT runs apart, as topShards does, or nil when it runs on r.tx. It runs
-// apart when r.tx is a ShardedTxn of several shards, its input is a Filter
+// apart when r.tx carries ShardViews of several shards, its input is a Filter
 // or a Scan of one table with a tenant column, as for shardViews, the
 // statement has no subquery, no key follows a path or is Volatile, the
 // keys hold each column of the primary key of the table, and the rows hold
@@ -163,8 +151,7 @@ func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, merge
 // two rows of two tenants with equal keys come in the order of the keys of
 // their tenants.
 func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []ShardView {
-	st, ok := r.tx.(ShardedTxn)
-	if !ok || len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
+	if len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
 		return nil
 	}
 	s := scanOf(n.Input)
@@ -186,7 +173,7 @@ func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []S
 			return nil
 		}
 	}
-	views := st.ShardViews()
+	views := r.tx.ShardViews()
 	if len(views) < 2 {
 		return nil
 	}

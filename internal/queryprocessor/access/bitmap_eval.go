@@ -89,7 +89,7 @@ type bitmapEvalPair struct {
 }
 
 type bitmapEvaluator struct {
-	tx           Reader
+	tx           ScanSource
 	acct         *account.Statement
 	scope        *account.Statement
 	t            Table
@@ -106,7 +106,7 @@ type bitmapEvaluator struct {
 // Leaves reachable under NOT compute FalseBitmap using LiveRows (row_id_map)
 // and NullRows (0x00 || 0x01) and record complementary 0x00 spans in tx OCC
 // Reads.
-func EvalBitmap(tx Reader, acct *account.Statement, t Table, expr BitmapPredicate) (*BitmapEvalResult, error) {
+func EvalBitmap(tx ScanSource, acct *account.Statement, t Table, expr BitmapPredicate) (*BitmapEvalResult, error) {
 	if expr == nil {
 		return nil, fmt.Errorf("evaluate bitmap expression on table %d: expression is nil", t.Def.ID)
 	}
@@ -195,13 +195,13 @@ func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, 
 	}
 	if ev.liveRows != nil {
 		// Record the OCC span under src too (deduplicated per statement in tx).
-		if err := ev.tx.RecordReadRange(src, span.Start, span.End); err != nil {
+		if err := ev.tx.recordReadRange(src, span.Start, span.End); err != nil {
 			return nil, err
 		}
 		return ev.liveRows, nil
 	}
 	tb := newTrackedBitmap(ev.scope)
-	err = ev.tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
+	err = ev.tx.scan(src, span.Start, span.End, func(key, value []byte) error {
 		n := len(key) + len(value)
 		ev.scannedBytes += int64(n)
 		if err := ev.acct.Pass(n); err != nil {
@@ -228,7 +228,7 @@ func (ev *bitmapEvaluator) getNullRows(spec bitmapIndexSpec, src catalog.ReadSou
 		return nil, err
 	}
 	if cached, ok := ev.nullRows[spec.id]; ok {
-		if err := ev.tx.RecordReadRange(src, span.Start, span.End); err != nil {
+		if err := ev.tx.recordReadRange(src, span.Start, span.End); err != nil {
 			return nil, err
 		}
 		return cached, nil
@@ -247,7 +247,7 @@ func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src catalog
 	if err != nil {
 		return err
 	}
-	return ev.tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
+	return ev.tx.scan(src, span.Start, span.End, func(key, value []byte) error {
 		n := len(key) + len(value)
 		ev.scannedBytes += int64(n)
 		if err := ev.acct.Pass(n); err != nil {
@@ -273,7 +273,7 @@ func (ev *bitmapEvaluator) recordComplementaryNonNullSpans(spec bitmapIndexSpec,
 		return err
 	}
 	return WalkComplementarySpans(nonNull, covered, func(gap keyspace.Span) error {
-		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
+		return ev.tx.recordReadRange(src, gap.Start, gap.End)
 	})
 }
 
@@ -594,7 +594,7 @@ func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []RangeP
 		if err != nil {
 			return false, err
 		}
-		value, found, err := ev.tx.Lookup(key)
+		value, found, err := ev.tx.lookup(key)
 		if err != nil || !found {
 			return false, err
 		}
@@ -613,7 +613,7 @@ func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []RangeP
 		}
 		size += account.ReverseBitmapReadSize(prefix, enc.EncodedLen())
 	}
-	return size <= ev.tx.RemainingReadRecord(), nil
+	return size <= ev.tx.remainingReadRecord(), nil
 }
 
 // narrowByReverse keeps the rows of acc that the range e matches, from
@@ -647,7 +647,7 @@ func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e RangePred) (err
 		key := append(slices.Clip(prefix), enc...)
 		return bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0
 	}
-	if err := ev.tx.RecordReadReverseBitmap(e.Source, ev.t.Def.ID, spec.id, ev.kt, acc.bm); err != nil {
+	if err := ev.tx.recordReadReverseBitmap(e.Source, ev.t.Def.ID, spec.id, ev.kt, acc.bm); err != nil {
 		return err
 	}
 	rc, err := openReverseCursor(ev.tx, ev.t.Def.ID, spec, ev.kt)
@@ -1285,7 +1285,7 @@ func (ev *bitmapEvaluator) evalPK(e PKPred, needTrue, needFalse bool) (bitmapEva
 				p.trueBM.release()
 				return bitmapEvalPair{}, err
 			}
-			if err := ev.tx.RecordReadRange(e.Source, fullSpan.Start, fullSpan.End); err != nil {
+			if err := ev.tx.recordReadRange(e.Source, fullSpan.Start, fullSpan.End); err != nil {
 				p.trueBM.release()
 				return bitmapEvalPair{}, err
 			}
@@ -1325,7 +1325,7 @@ func (ev *bitmapEvaluator) evalPK(e PKPred, needTrue, needFalse bool) (bitmapEva
 				if needFalse && !m.NonMatchUnknown {
 					covered = append(covered, span)
 				}
-				return ev.tx.Scan(e.Source, span.Start, span.End, func(key, value []byte) error {
+				return ev.tx.scan(e.Source, span.Start, span.End, func(key, value []byte) error {
 					n := len(key) + len(value)
 					ev.scannedBytes += int64(n)
 					if err := ev.acct.Pass(n); err != nil {
@@ -1392,13 +1392,13 @@ func (ev *bitmapEvaluator) recordComplementaryTableRowSpans(src catalog.ReadSour
 		return err
 	}
 	return WalkComplementarySpans(full, covered, func(gap keyspace.Span) error {
-		return ev.tx.RecordReadRange(src, gap.Start, gap.End)
+		return ev.tx.recordReadRange(src, gap.Start, gap.End)
 	})
 }
 
 // evalBitmapPairOnTable evaluates expr on target table t returning (trueBM, falseBM)
 // tracked in scope and updating *scannedBytes.
-func evalBitmapPairOnTable(tx Reader, acct, scope *account.Statement, t Table, expr BitmapPredicate, needTrue, needFalse bool, scannedBytes *int64) (bitmapEvalPair, error) {
+func evalBitmapPairOnTable(tx ScanSource, acct, scope *account.Statement, t Table, expr BitmapPredicate, needTrue, needFalse bool, scannedBytes *int64) (bitmapEvalPair, error) {
 	if expr == nil {
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression on table %d: expression is nil", t.Def.ID)
 	}

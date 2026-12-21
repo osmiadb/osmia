@@ -94,7 +94,7 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	tx, d := newDLQTxn(t, 10, kt)
 	var rows [][]types.Value
-	err := ScanDeadLetters(tx, nil, pageStatement(t), d, false, kt, DeadLetterRange{}, func(values []types.Value) error {
+	err := ScanDeadLetters(TransactionalEventScan(tx, tx), nil, pageStatement(t), d, false, kt, DeadLetterRange{}, func(values []types.Value) error {
 		rows = append(rows, values)
 		return nil
 	})
@@ -139,7 +139,7 @@ func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 	a, none := keyspace.ForTenant(typestest.TenantTypeID, "a"), keyspace.NoTenant()
 	tx, d := newDLQTxn(t, 10, a, none)
 	var got []string
-	err := ScanDeadLetters(tx, nil, pageStatement(t), d, true, keyspace.Tenant{}, DeadLetterRange{}, func(values []types.Value) error {
+	err := ScanDeadLetters(TransactionalEventScan(tx, tx), nil, pageStatement(t), d, true, keyspace.Tenant{}, DeadLetterRange{}, func(values []types.Value) error {
 		tn := "NULL"
 		if v := values[testTenantColumn(len(catalog.DeadLetterSystemColumns()))]; !v.IsNull() {
 			tn = v.AsString()
@@ -164,7 +164,7 @@ func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 func dlqPageOf(t *testing.T, tx schedMemTxn, d catalog.DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
-	res, err := ScanDeadLetterPage(tx, nil, pageStatement(t), d, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanDeadLetterPage(TransactionalEventScan(tx, tx), nil, pageStatement(t), d, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
@@ -365,7 +365,7 @@ func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 				var err error
 				switch read {
 				case "scan":
-					err = ScanDeadLetters(schedMemTxn{tx}, nil, pageStatement(t), d, false, kt, c.rng, func(values []types.Value) error {
+					err = ScanDeadLetters(TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), d, false, kt, c.rng, func(values []types.Value) error {
 						got = append(got, values[catalog.SeqColumn].AsUint64())
 						if seq := values[catalog.SeqColumn].AsUint64(); !types.Identical(values[catalog.OrderingKeyColumn], orderingKeyOf(seq)) {
 							t.Errorf("the event %d has the ordering key %v", seq, values[catalog.OrderingKeyColumn])
@@ -373,7 +373,7 @@ func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
 						return nil
 					})
 				case "match":
-					err = MatchDeadLetters(schedMemTxn{tx}, nil, pageStatement(t), d, kt, c.rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
+					err = MatchDeadLetters(TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), d, kt, c.rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
 						v, err := values()
 						if err != nil {
 							return false, err

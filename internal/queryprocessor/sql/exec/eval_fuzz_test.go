@@ -329,7 +329,7 @@ func runEvalSQL(t *testing.T, tx *pageTestTxn, sql string, rawParam []byte, null
 			return nil
 		},
 	}
-	_, err = StreamPage(tx, acct, p, &bind.ParamValues{Values: vals, Omitted: omitted}, &pageTestLeader{}, PageRequest{}, &captureCols{sink: sink, cols: &cols})
+	_, err = StreamPage(Transactional(tx), acct, p, &bind.ParamValues{Values: vals, Omitted: omitted}, &pageTestLeader{}, PageRequest{}, &captureCols{sink: sink, cols: &cols})
 	if err != nil {
 		checkEvalErr(t, "exec("+sql+")", err)
 		return rowCount, "exec", err

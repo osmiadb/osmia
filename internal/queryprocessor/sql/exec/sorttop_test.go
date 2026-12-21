@@ -91,7 +91,7 @@ func TestAHeapPageReadsNoIndexValueOfItsOrder(t *testing.T) {
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		sink := &pageStreamSink{}
 		tx.points, tx.ranged = map[keys.Kind]int{}, map[keys.Kind]int{}
-		if _, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp}, sink); err != nil {
+		if _, err := StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp}, sink); err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
 		points, ranged := tx.points, tx.ranged

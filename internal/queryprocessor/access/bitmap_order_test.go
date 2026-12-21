@@ -27,7 +27,7 @@ func (r *countingLookupReader) Lookup(key []byte) ([]byte, bool, error) {
 
 func TestOrderScanUsedRowIDsCachesMissingCounterAndValue(t *testing.T) {
 	missing := &countingLookupReader{data: map[string][]byte{}}
-	sMissing := &orderScan{tx: missing, tableID: 11, kt: keyspace.NoTenant()}
+	sMissing := &orderScan{tx: TransactionalScan(missing, missing), tableID: 11, kt: keyspace.NoTenant()}
 	got, err := sMissing.usedRowIDs()
 	if err != nil || got != 0 || missing.lookups != 1 {
 		t.Fatalf("first missing usedRowIDs = (%d, %v), lookups=%d; want (0, nil), 1", got, err, missing.lookups)
@@ -46,7 +46,7 @@ func TestOrderScanUsedRowIDsCachesMissingCounterAndValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	present := &countingLookupReader{data: map[string][]byte{string(key): rawCounter}}
-	sPresent := &orderScan{tx: present, tableID: 11, kt: keyspace.NoTenant()}
+	sPresent := &orderScan{tx: TransactionalScan(present, present), tableID: 11, kt: keyspace.NoTenant()}
 	got, err = sPresent.usedRowIDs()
 	if err != nil || got != 9 || present.lookups != 1 {
 		t.Fatalf("first present usedRowIDs = (%d, %v), lookups=%d; want (9, nil), 1", got, err, present.lookups)

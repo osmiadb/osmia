@@ -102,7 +102,7 @@ func TestShardViewsReadTheEventsOfTheTenantsOfTheirShardAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 		var all [][]byte
-		if err := mv.Scan(nil, span.Start, span.End, func(key, _ []byte) error {
+		if err := mv.SnapshotLookupRange(span.Start, span.End, func(key, _ []byte) error {
 			all = append(all, bytes.Clone(key))
 			return nil
 		}); err != nil || len(all) == 0 {
@@ -120,13 +120,13 @@ func TestShardViewsReadTheEventsOfTheTenantsOfTheirShardAlone(t *testing.T) {
 				want = len(all)
 			}
 			var n, reverse int
-			if err := view.Scan(nil, span.Start, span.End, func(_, _ []byte) error { n++; return nil }); err != nil || n != want {
+			if err := view.SnapshotLookupRange(span.Start, span.End, func(_, _ []byte) error { n++; return nil }); err != nil || n != want {
 				t.Errorf("the scan of the events of %s on the view of %s found %d keys, %v; want %d", tc.tenant, view.only.id, n, err, want)
 			}
-			if err := view.ScanReverse(nil, span.Start, span.End, func(_, _ []byte) error { reverse++; return nil }); err != nil || reverse != want {
+			if err := view.SnapshotLookupRangeReverse(span.Start, span.End, func(_, _ []byte) error { reverse++; return nil }); err != nil || reverse != want {
 				t.Errorf("the reverse scan of the events of %s on the view of %s found %d keys, %v; want %d", tc.tenant, view.only.id, reverse, err, want)
 			}
-			if _, found, err := view.Get(nil, all[0]); err != nil || found != mine {
+			if _, found, err := view.SnapshotLookup(all[0]); err != nil || found != mine {
 				t.Errorf("the get of a key of the events of %s on the view of %s found %v, %v; want %v", tc.tenant, view.only.id, found, err, mine)
 			}
 			for _, key := range [][]byte{eventKey, dlqKey(t, kt)} {

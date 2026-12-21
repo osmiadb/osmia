@@ -234,7 +234,7 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 // (reading the first entry unconditionally), supports 1-entry raw lookahead
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
-func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanPage(tx ScanSource, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
 	scanLimit := opts.ScanLimit
 	if scanLimit == 0 {
 		scanLimit = pageScanLimit()
@@ -327,7 +327,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 	// entryRow returns the value of the row with the key rowKey of the entry
 	// with the key key.
 	entryRow := func(key, rowKey []byte) ([]byte, error) {
-		rowVal, found, err := tx.Lookup(rowKey)
+		rowVal, found, err := tx.lookup(rowKey)
 		if err != nil {
 			return nil, err
 		}
@@ -370,7 +370,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 			return true, nil
 		}
 		if entries != nil {
-			if err := tx.RecordReadKey(src, rowKey); err != nil {
+			if err := tx.recordReadKey(src, rowKey); err != nil {
 				return false, err
 			}
 		}
@@ -527,7 +527,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 					return nil
 				}
 			}
-			if err := tx.RecordReadKey(src, rowKey); err != nil {
+			if err := tx.recordReadKey(src, rowKey); err != nil {
 				return err
 			}
 			values, rowID, err := t.DecodeRowWithID(rowKey, rowVal)
@@ -588,12 +588,12 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 // passedRow returns the values of the row of the entry of e with the key
 // key, which a scan passed over, with the values of the entry in the
 // columns of the constraint, and records the read of the row under src.
-func passedRow(tx Reader, acct *account.Statement, t Table, e *entryKeys, src catalog.ReadSource, key []byte) ([]types.Value, error) {
+func passedRow(tx ScanSource, acct *account.Statement, t Table, e *entryKeys, src catalog.ReadSource, key []byte) ([]types.Value, error) {
 	rowKey, entryVals, err := e.decodeEntry(key)
 	if err != nil {
 		return nil, err
 	}
-	rowVal, found, err := tx.Lookup(rowKey)
+	rowVal, found, err := tx.lookup(rowKey)
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +603,7 @@ func passedRow(tx Reader, acct *account.Statement, t Table, e *entryKeys, src ca
 	if err := acct.Pass(len(rowKey) + len(rowVal)); err != nil {
 		return nil, err
 	}
-	if err := tx.RecordReadKey(src, rowKey); err != nil {
+	if err := tx.recordReadKey(src, rowKey); err != nil {
 		return nil, err
 	}
 	values, _, err := t.DecodeRowWithID(rowKey, rowVal)

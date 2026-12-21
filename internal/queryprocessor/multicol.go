@@ -8,18 +8,19 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
-// Columnar returns the columnar projection of the snapshots of mv. A
-// snapshot without a projection has none of its own.
-func (mv *MultiView) Columnar() (txn.Columnar, bool, error) { return mv, true, nil }
+var _ txn.ColumnarSnapshot = (*MultiView)(nil)
 
-// ColumnarView returns the columnar projection of the snapshot that holds
-// the rows of the tenant kt of the table tableID, and false when the
+// SnapshotColumnar returns the columnar projection of the snapshots of mv. A
+// snapshot without a projection has none of its own.
+func (mv *MultiView) SnapshotColumnar() (txn.ColumnarSnapshot, bool, error) { return mv, true, nil }
+
+// SnapshotColumnarView returns the columnar projection of the snapshot that
+// holds the rows of the tenant kt of the table tableID, and false when the
 // snapshot has none, or mv reads no row of the tenant.
-func (mv *MultiView) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarReader, bool, error) {
+func (mv *MultiView) SnapshotColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn.ColumnarReader, bool, error) {
 	sn := mv.shared
 	if kt.HasTenant() {
 		var err error
@@ -37,10 +38,10 @@ func (mv *MultiView) ColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (txn
 	return cv, true, nil
 }
 
-// Projected reports whether the projection of a snapshot of mv that holds
-// rows of the table tableID holds a file of the table. It fails when a
+// SnapshotProjected reports whether the projection of a snapshot of mv that
+// holds rows of the table tableID holds a file of the table. It fails when a
 // snapshot fails to read its files.
-func (mv *MultiView) Projected(tableID ids.ObjectID) (bool, error) {
+func (mv *MultiView) SnapshotProjected(tableID ids.ObjectID) (bool, error) {
 	snaps := mv.dataShards
 	if mv.only != nil {
 		snaps = []*shardSnap{mv.only}
@@ -64,11 +65,6 @@ func (mv *MultiView) Projected(tableID ids.ObjectID) (bool, error) {
 			return true, nil
 		}
 	}
-	return false, nil
-}
-
-// Written calls fn with no key: a MultiView writes nothing.
-func (mv *MultiView) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
 

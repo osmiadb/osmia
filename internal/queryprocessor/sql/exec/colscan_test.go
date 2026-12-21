@@ -152,7 +152,7 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 		t.Fatal(err)
 	}
 	var rows []access.Row
-	if err := access.Scan(kv, acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row access.Row, _ int) (bool, error) {
+	if err := access.Scan(access.TransactionalScan(kv, kv), acct, at, access.Range{Key: catalog.PKKey()}, nil, nil, func(row access.Row, _ int) (bool, error) {
 		rows = append(rows, row)
 		return true, nil
 	}); err != nil {
@@ -956,7 +956,7 @@ func TestColumnarErrorPropagates(t *testing.T) {
 			for _, allowSized := range []bool{false, true} {
 				tx := &failingColumnarTxn{pageTestTxn: kv, err: want, failProj: mode.failProj}
 				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-				r := &run{statement: &statement{tx: tx}, acct: acct}
+				r := &run{statement: &statement{tx: Transactional(tx)}, acct: acct}
 				if _, err := r.columnar(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl}}}, allowSized, true); !errors.Is(err, want) {
 					t.Errorf("columnar(allowSized=%v, needProjected=true) = %v, want %v", allowSized, err, want)
 				}
@@ -994,7 +994,7 @@ func TestTenantFoldRowReturnsErrorWithoutCachingFailure(t *testing.T) {
 	want := errors.New("has rows failed")
 	tx := &failingHasRowsTxn{pageTestTxn: kv, failErr: want}
 	acct := account.NewRequest(t.Context(), tn, account.User).Transaction(func() error { return nil }).Statement()
-	r := &run{statement: &statement{tx: tx, tables: map[*catalog.Table]access.Table{}}, acct: acct}
+	r := &run{statement: &statement{tx: Transactional(tx), tables: map[*catalog.Table]access.Table{}}, acct: acct}
 	fold := r.tenantFold(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}, Scoped: true}}, &bind.Env{})
 
 	if row, err := fold.row(); row != nil || !errors.Is(err, want) {

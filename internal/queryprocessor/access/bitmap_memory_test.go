@@ -212,7 +212,7 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 
 		var scanErr error
 		measure(func() {
-			_, scanErr = ScanBitmapPage(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapPageOptions{
+			_, scanErr = ScanBitmapPage(TransactionalScan(tx, tx), acct, Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapPageOptions{
 				OrderIndexID: idxA,
 				ScanLimit:    PageScanNoLimit,
 				Columns:      []int{1}, // covering (a only) -> byRowID=true
@@ -382,7 +382,7 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 			accts[i] = newBitmapAcct(t)
 		}
 		amp := heldAmplification(t, calls, func(i int, next func()) int64 {
-			res, err := EvalBitmap(tx, accts[i], at, AndPred{
+			res, err := EvalBitmap(TransactionalScan(tx, tx), accts[i], at, AndPred{
 				Children: []BitmapPredicate{
 					EqPred{IndexID: idxA, Value: types.Int64Value(0)},
 					RangePred{IndexID: idxB, Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(1), Inclusive: true}}},
@@ -462,7 +462,7 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 			acct := newBitmapAcct(t)
 			var held int64
 			count := 0
-			_, err := ScanBitmapPage(tx, acct, at, BitmapPageOptions{
+			_, err := ScanBitmapPage(TransactionalScan(tx, tx), acct, at, BitmapPageOptions{
 				OrderIndexID: idxA,
 				ScanLimit:    PageScanNoLimit,
 			}, func(Row, int) (PageAction, error) {

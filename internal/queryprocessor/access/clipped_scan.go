@@ -28,7 +28,7 @@ import (
 //   - Stopping without calling Touch excludes the stopping key from the
 //     recorded range (for example, page byte-limit cutoffs).
 type ClippedScan struct {
-	tx      Reader
+	tx      ScanSource
 	src     catalog.ReadSource
 	span    keyspace.Span
 	reverse bool
@@ -37,7 +37,7 @@ type ClippedScan struct {
 }
 
 // NewClippedScan returns a ClippedScan over span in forward or reverse order.
-func NewClippedScan(tx Reader, src catalog.ReadSource, span keyspace.Span, reverse bool) ClippedScan {
+func NewClippedScan(tx ScanSource, src catalog.ReadSource, span keyspace.Span, reverse bool) ClippedScan {
 	return ClippedScan{tx: tx, src: src, span: span, reverse: reverse}
 }
 
@@ -74,9 +74,9 @@ func (c *ClippedScan) Widen(groupSpan keyspace.Span) {
 // with stopped=true and err=nil.
 func (c *ClippedScan) Walk(visit func(key, value []byte) error) (stopped bool, err error) {
 	if c.reverse {
-		err = c.tx.LookupRangeReverse(c.span.Start, c.span.End, visit)
+		err = c.tx.lookupRangeReverse(c.span.Start, c.span.End, visit)
 	} else {
-		err = c.tx.LookupRange(c.span.Start, c.span.End, visit)
+		err = c.tx.lookupRange(c.span.Start, c.span.End, visit)
 	}
 	if errors.Is(err, errPageStop) {
 		return true, nil
@@ -91,13 +91,13 @@ func (c *ClippedScan) Walk(visit func(key, value []byte) error) (stopped bool, e
 // when stopped is true.
 func (c *ClippedScan) Record(stopped bool) error {
 	if !stopped {
-		return c.tx.RecordReadRange(c.src, c.span.Start, c.span.End)
+		return c.tx.recordReadRange(c.src, c.span.Start, c.span.End)
 	}
 	lower, upper, ok := c.StoppedBounds()
 	if !ok {
 		return nil
 	}
-	return c.tx.RecordReadRange(c.src, lower, upper)
+	return c.tx.recordReadRange(c.src, lower, upper)
 }
 
 // Run walks span and records either the full span or the clipped range when

@@ -222,7 +222,7 @@ type orderScan struct {
 	lastOrder        types.Value
 }
 
-func newOrderScan(tx Reader, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
+func newOrderScan(tx ScanSource, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
 	if opts.ExtraNullWhere != nil && len(opts.ThenBy) > 0 {
 		return nil, fmt.Errorf("bitmap page scan on table %d: a scan with ExtraNullWhere orders by one index", t.Def.ID)
 	}
@@ -426,7 +426,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 		}
 		size += account.ReverseBitmapReadSize(prefix, enc.EncodedLen())
 	}
-	if size > s.tx.RemainingReadRecord() {
+	if size > s.tx.remainingReadRecord() {
 		s.walked = nil
 		return nil
 	}
@@ -448,7 +448,7 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 func (s *orderScan) finish() error {
 	if s.then != nil {
 		for _, c := range s.cols[1:] {
-			if err := s.tx.RecordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, s.then); err != nil {
+			if err := s.tx.recordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, s.then); err != nil {
 				return err
 			}
 		}
@@ -502,7 +502,7 @@ func (s *orderScan) usedRowIDs() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	value, found, err := s.tx.Lookup(key)
+	value, found, err := s.tx.lookup(key)
 	if err != nil {
 		return 0, err
 	}
@@ -669,7 +669,7 @@ func (s *orderScan) tableRow(rid ids.RowID, pk []byte) (key, value []byte, err e
 	key = make([]byte, len(s.rowPrefix)+len(pk))
 	copy(key, s.rowPrefix)
 	copy(key[len(s.rowPrefix):], pk)
-	value, found, err := s.tx.Lookup(key)
+	value, found, err := s.tx.lookup(key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -708,7 +708,7 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 			if err := s.take(g, mapBytes+int64(len(rowKey)+len(rowVal)), probeBytes); err != nil {
 				return err
 			}
-			if err := s.tx.RecordReadKey(s.opts.RowSource, mapKey); err != nil {
+			if err := s.tx.recordReadKey(s.opts.RowSource, mapKey); err != nil {
 				return err
 			}
 			var values []types.Value
@@ -747,12 +747,12 @@ func (s *orderScan) visit(g *orderGroup, rid ids.RowID, mapKey, pk []byte, given
 		return err
 	}
 	if mapKey != nil {
-		if err := s.tx.RecordReadKey(s.opts.RowSource, mapKey); err != nil {
+		if err := s.tx.recordReadKey(s.opts.RowSource, mapKey); err != nil {
 			return err
 		}
 	}
 	if rowKey != nil {
-		if err := s.tx.RecordReadKey(s.opts.RowSource, rowKey); err != nil {
+		if err := s.tx.recordReadKey(s.opts.RowSource, rowKey); err != nil {
 			return err
 		}
 	}
@@ -933,7 +933,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		if err := s.take(g, size, probeBytes); err != nil {
 			return err
 		}
-		if err := s.tx.RecordReadKey(s.opts.RowSource, key); err != nil {
+		if err := s.tx.recordReadKey(s.opts.RowSource, key); err != nil {
 			return err
 		}
 		values, id, err := s.t.DecodeRowWithID(key, value)
@@ -947,9 +947,9 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 		return s.emit(g, Row{Values: values, key: bytes.Clone(key), rowID: id}, int(size))
 	}
 	if s.pkDesc {
-		err = s.tx.LookupRangeReverse(lo, hi, visit)
+		err = s.tx.lookupRangeReverse(lo, hi, visit)
 	} else {
-		err = s.tx.LookupRange(lo, hi, visit)
+		err = s.tx.lookupRange(lo, hi, visit)
 	}
 	if err != nil {
 		return err

@@ -34,7 +34,7 @@ func putFences(t *testing.T, tx interface{ Put(key, value []byte) error }, typeI
 // fencedOf returns the fenced tenants of the tenant type of the tests in tx.
 func fencedOf(t *testing.T, tx Reader) FencedSet {
 	t.Helper()
-	set, err := ReadFencedTenants(tx, pageStatement(t), typestest.TenantTypeID, nil)
+	set, err := ReadFencedTenants(TransactionalScan(tx, tx), pageStatement(t), typestest.TenantTypeID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestReadFencedTenantsReadsTheFencesOfATenantType(t *testing.T) {
 	if all.Fenced(keyspace.ForTenant(typestest.TenantTypeID+1, "a")) || all.Fenced(keyspace.ForTenant(typestest.TenantTypeID, "d")) || all.Fenced(keyspace.NoTenant()) {
 		t.Error("a tenant of another type, a tenant without a fence, or no tenant is fenced")
 	}
-	listed, err := ReadFencedTenants(tx, pageStatement(t), typestest.TenantTypeID, []string{"c", "d", "c", "x\x00"})
+	listed, err := ReadFencedTenants(TransactionalScan(tx, tx), pageStatement(t), typestest.TenantTypeID, []string{"c", "d", "c", "x\x00"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 	tx, s := everyTenantStream(t, kts...)
 	putFences(t, tx, typestest.TenantTypeID, "b", "d")
 	var got []string
-	if err := ScanStream(schedMemTxn{tx}, nil, pageStatement(t), s, StreamRange{Every: true, Fenced: fencedOf(t, tx)}, func(values []types.Value) error {
+	if err := ScanStream(TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), s, StreamRange{Every: true, Fenced: fencedOf(t, tx)}, func(values []types.Value) error {
 		got = append(got, tenantOf(values, len(catalog.EventSystemColumns())))
 		return nil
 	}); err != nil {
@@ -157,7 +157,7 @@ func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 	sched, ss := newScheduledTxn(t, 10, kt("a"), keyspace.NoTenant(), kt("b"))
 	putFences(t, sched, typestest.TenantTypeID, "a")
 	tenants := map[string]bool{}
-	if err := ScanScheduled(sched, nil, pageStatement(t), ss, StreamRange{Every: true, Fenced: fencedOf(t, sched)}, func(values []types.Value) error {
+	if err := ScanScheduled(TransactionalEventScan(sched, sched), nil, pageStatement(t), ss, StreamRange{Every: true, Fenced: fencedOf(t, sched)}, func(values []types.Value) error {
 		tenants[tenantOf(values, catalog.ReceiptColumn+1)] = true
 		return nil
 	}); err != nil {
@@ -181,7 +181,7 @@ func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 		{Index: UnsettledByOrderingKey, OrderingKeys: []string{"k"}, AllStates: true, Fenced: fenced},
 	} {
 		events := map[string]int{}
-		if _, err := ScanUnsettled(noReadTxn{streamMemTxn: un, t: t}, pageStatement(t), o, true, keyspace.Tenant{}, rng, UnsettledPageOptions{}, func(v []types.Value, _ int) (PageAction, error) {
+		if _, err := ScanUnsettled(TransactionalEventScan(noReadTxn{streamMemTxn: un, t: t}, noReadTxn{streamMemTxn: un, t: t}), pageStatement(t), o, true, keyspace.Tenant{}, rng, UnsettledPageOptions{}, func(v []types.Value, _ int) (PageAction, error) {
 			events[tenantOf(v, len(catalog.UnsettledSystemColumns()))]++
 			return PageContinue, nil
 		}); err != nil {
@@ -199,7 +199,7 @@ func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 	dlq, d := newDLQTxn(t, 10, kt("a"), kt("b"))
 	putFences(t, dlq, typestest.TenantTypeID, "a")
 	clear(tenants)
-	if err := ScanDeadLetters(dlq, nil, pageStatement(t), d, true, keyspace.Tenant{}, DeadLetterRange{Fenced: fencedOf(t, dlq)}, func(values []types.Value) error {
+	if err := ScanDeadLetters(TransactionalEventScan(dlq, dlq), nil, pageStatement(t), d, true, keyspace.Tenant{}, DeadLetterRange{Fenced: fencedOf(t, dlq)}, func(values []types.Value) error {
 		tenants[tenantOf(values, len(catalog.DeadLetterSystemColumns()))] = true
 		return nil
 	}); err != nil {

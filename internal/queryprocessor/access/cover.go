@@ -230,7 +230,7 @@ func givenSpec(specs []bitmapIndexSpec, given []ids.IndexID, pos int) (int, bitm
 // it, through src, when c needs it. given holds the encoded values of the
 // indexes of the given of newBitmapCover, and src is the source of the reads
 // of the keys.
-func (c *bitmapCover) row(tx KVReader, src catalog.ReadSource, rowID ids.RowID, pk []byte, given [][]byte) (Row, int, error) {
+func (c *bitmapCover) row(tx ScanSource, src catalog.ReadSource, rowID ids.RowID, pk []byte, given [][]byte) (Row, int, error) {
 	t := c.t
 	size := 0
 	var key []byte
@@ -242,7 +242,7 @@ func (c *bitmapCover) row(tx KVReader, src catalog.ReadSource, rowID ids.RowID, 
 				return Row{}, 0, err
 			}
 			var found bool
-			if pk, found, err = tx.Get(src, mapKey); err != nil {
+			if pk, found, err = tx.get(src, mapKey); err != nil {
 				return Row{}, 0, err
 			} else if !found {
 				return Row{}, 0, fmt.Errorf("bitmap scan on table %d: row ID %d missing from row_id_map", t.Def.ID, rowID)
@@ -275,7 +275,7 @@ func (c *bitmapCover) row(tx KVReader, src catalog.ReadSource, rowID ids.RowID, 
 				return Row{}, 0, err
 			}
 			var found bool
-			if enc, found, err = tx.Get(src, revKey); err != nil {
+			if enc, found, err = tx.get(src, revKey); err != nil {
 				return Row{}, 0, err
 			} else if !found {
 				return Row{}, 0, fmt.Errorf("bitmap scan on table %d: row ID %d missing 0x01 entry in %s", t.Def.ID, rowID, r.spec.what)

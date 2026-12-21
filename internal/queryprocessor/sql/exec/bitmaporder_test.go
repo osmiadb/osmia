@@ -318,7 +318,7 @@ func checkOrderedSQL(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, sql stri
 	page := func(size uint32, token string, limit int64) ([]int64, PageTokens) {
 		t.Helper()
 		sink := &pageStreamSink{}
-		tokens, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp, ScanLimit: limit}, sink)
+		tokens, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp, ScanLimit: limit}, sink)
 		if err != nil {
 			t.Fatalf("%s page of %d after %q: %v", sql, size, token, err)
 		}

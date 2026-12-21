@@ -99,7 +99,7 @@ func TestPagesOverALargeValueOfOneColumnHoldAndReadAPage(t *testing.T) {
 		acct := newMemAcct(t, nil)
 		kv.ranged = map[keys.Kind]int{}
 		sink := &pageStreamSink{}
-		tokens, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp}, sink)
+		tokens, err := StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp}, sink)
 		kv.ranged = nil
 		if err != nil {
 			t.Fatalf("page %d: %v", page, err)
@@ -158,7 +158,7 @@ func TestPagesOverASparseLargeValueVisitNoOtherRowOfTheTable(t *testing.T) {
 		acct := newMemAcct(t, nil)
 		kv.ranged, kv.points = map[keys.Kind]int{}, map[keys.Kind]int{}
 		sink := &pageStreamSink{}
-		next, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp}, sink)
+		next, err := StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp}, sink)
 		ranged, points := kv.ranged, kv.points
 		kv.ranged, kv.points = nil, nil
 		if err != nil {
@@ -194,7 +194,7 @@ func TestPagesOverASparseLargeValueVisitNoOtherRowOfTheTable(t *testing.T) {
 	tx := &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: accesstest.New()}, reverse: map[string]*bitmap.RoaringBitmap{}}
 	sink := &pageStreamSink{}
 	last := tokens[len(tokens)-1]
-	if _, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: last, Fingerprint: fp}, sink); err != nil {
+	if _, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: last, Fingerprint: fp}, sink); err != nil {
 		t.Fatal(err)
 	}
 	want := all[(len(tokens)-1)*size : len(tokens)*size]

@@ -109,11 +109,13 @@
 // several shards: a heap merge of the forward scans, and a reverse scan in
 // chunks. multicol.go holds the columnar projection over the shards.
 //
-// A query only reads. queryRead and MultiView are an exec.ReadContext, which
-// has no method that writes, so the executor of a query cannot write. bind
-// reads a narrower bindSource, so the bind of a query over several shards
-// reads the catalog of Meta through metaBindView before the other
-// snapshots open.
+// A query only reads. queryRead implements exec.SnapshotContext and MultiView
+// implements exec.ShardedSnapshotContext, using Snapshot-prefixed read methods
+// with no uncommitted-write overlay, no OCC read-set recording, and no write
+// methods, so a read-write transaction cannot enter the pure-snapshot path and
+// the executor of a query cannot write. bind reads a narrower bindSource, so
+// the bind of a query over several shards reads the catalog of Meta through
+// metaBindView before the other snapshots open.
 //
 // Each batch, interactive transaction, and query has the account of its
 // request, of the class account.User. Each run of a batch, an interactive

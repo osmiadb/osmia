@@ -79,7 +79,7 @@ func runOrderKeyPage(t *testing.T, kv *pageTestTxn, sql string, req PageRequest)
 	req.Fingerprint = fp
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	sink := &pageStreamSink{}
-	tokens, err := StreamPage(kv, acct, p, bind.Values(), &pageTestLeader{}, req, sink)
+	tokens, err := StreamPage(Transactional(kv), acct, p, bind.Values(), &pageTestLeader{}, req, sink)
 	out := orderKeyRun{us: idList(sink.rows), next: tokens.Next, prev: tokens.Prev, peak: acct.PeakPageOrderKey()}
 	if err != nil {
 		e, ok := errors.AsType[*dberr.Error](err)

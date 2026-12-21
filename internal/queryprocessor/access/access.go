@@ -20,13 +20,16 @@
 //
 // The functions that write go through a TableWriter: the transaction of the
 // statement, which records the reads that decide its conflicts. The
-// functions that only read go through a Reader, or an EventReader for the
-// events of the Streams, which has no method that writes, so a scan cannot
-// write. The transaction keeps the table with each write of a row. When the
-// definition of the table changed before the commit, the commit builds the
-// writes of the rows again with the new definition through a Builder
-// (rebuild.go), which turns the change of each row into its writes as a
-// statement does (changes.go).
+// functions that only read go through a ScanSource, or an EventScanSource for
+// the events of the Streams: sealed unions constructed from either an
+// immutable SnapshotReader (whose method names differ from *txn.Tx so a
+// read-write transaction cannot satisfy it) or a transactional OverlayReader
+// paired with a mandatory OCCRecorder. Neither union has a method that writes,
+// so a scan cannot write. The transaction keeps the table with each write of a
+// row. When the definition of the table changed before the commit, the commit
+// builds the writes of the rows again with the new definition through a
+// Builder (rebuild.go), which turns the change of each row into its writes as
+// a statement does (changes.go).
 //
 // The events of the Streams are no rows: stream.go checks the parts of an
 // event, which the transaction keeps until its commit, and reads the events
@@ -210,18 +213,12 @@ type OCCRecorder interface {
 	RemainingReadRecord() int64
 }
 
-// Reader is a transaction as the reads of a statement use it: the keys of
-// its state, the record of its reads, the keys it wrote, and the columnar
-// projection of its state. A Reader has no method that writes.
+// Reader is a transactional read view combining uncommitted-write overlay
+// reads with OCC read-set recording. A Reader has no method that writes.
 type Reader interface {
 	KVReader
+	OverlayReader
 	OCCRecorder
-	// Written calls fn with each key from lower up to upper that the
-	// transaction wrote, as txn.Tx.Written does.
-	Written(lower []byte, upper opt.Val[[]byte], fn func(key []byte, deleted bool) error) (ranged bool, err error)
-	// Columnar returns the columnar projection of the state that the
-	// transaction reads, and false when the state has none.
-	Columnar() (txn.Columnar, bool, error)
 }
 
 var _ Reader = (*txn.Tx)(nil)

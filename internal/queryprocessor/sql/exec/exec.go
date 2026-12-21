@@ -10,12 +10,14 @@
 // reads. The executor reads no name and builds no key: the plan holds the
 // tables, and access builds the keys.
 //
-// A statement reads through a ReadContext, which has no method that writes.
-// The functions that run the nodes of a plan are methods of run, which holds
-// the ReadContext alone, so a node cannot write: a write that a node calls
-// fails to compile. A statement that writes runs through writeRun, which
-// Execute and ExecutePage make, and which holds the Txn as well. A query
-// runs through StreamPage, which takes a ReadContext alone.
+// A statement reads through a ReadContext, which has no method that writes
+// and is constructed only from a pure SnapshotContext (ReadOnly), a
+// multi-shard ShardedSnapshotContext (ShardedReadOnly), or a read-write Txn
+// (Transactional). The functions that run the nodes of a plan are methods of
+// run, which holds the ReadContext alone, so a node cannot write: a write
+// that a node calls fails to compile. A statement that writes runs through
+// writeRun, which Execute and ExecutePage make, and which holds the Txn as
+// well. A query runs through StreamPage, which takes a ReadContext alone.
 //
 // The plan holds no tenant ID: the requests of every tenant of a tenant
 // type share it. The executor gives each table, Stream, Queue, and DLQ
@@ -249,22 +251,6 @@ type TenantAdminContext interface {
 
 // Txn is the transaction in which a statement that writes runs.
 type Txn interface {
-	ReadContext
-	SchemaUseRecorder
-	TableDMLContext
-	EventDMLContext
-	ConsumerDMLContext
-	CatalogDDLContext
-	TenantAdminContext
-}
-
-var _ Txn = (*txn.Tx)(nil)
-
-// ReadContext is the transaction in which a statement reads: the keys, the
-// events, and the catalog of its snapshot, its tenant, and its time. A query
-// runs in a ReadContext alone, so no function that runs a node of a query
-// can write.
-type ReadContext interface {
 	access.EventReader
 	// Tenant returns the tenant of the transaction, or the zero Key when it
 	// has none.
@@ -275,7 +261,15 @@ type ReadContext interface {
 	// Catalog returns the catalog as the statements of the transaction
 	// read it. Its reads are not reads of the transaction.
 	Catalog() catalog.Reader
+	SchemaUseRecorder
+	TableDMLContext
+	EventDMLContext
+	ConsumerDMLContext
+	CatalogDDLContext
+	TenantAdminContext
 }
+
+var _ Txn = (*txn.Tx)(nil)
 
 // Leader is what the leader gives the statements: the UUIDs of uuidv7()
 // and uuidv4(), and the state of the server, which system.server shows.
@@ -899,7 +893,7 @@ func columnIDs(def *catalog.ColumnSchema, pos []int) []catalog.ColumnID {
 // fails, tx can hold a part of the writes of the statement, and the
 // transaction must not commit.
 func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (Result, error) {
-	r, env := newRun(tx, tx, acct, p, params, lead)
+	r, env := newRun(Transactional(tx), tx, acct, p, params, lead)
 	w := &writeRun{run: r, tx: tx}
 	res, err := w.execute(p, env)
 	if cerr := r.closeCursors(); cerr != nil {

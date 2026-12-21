@@ -6,6 +6,22 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 )
 
+// ColumnarSnapshot is the columnar projection of an immutable snapshot state,
+// with no uncommitted writes. Its method names differ from Columnar so a
+// read-write transaction cannot satisfy ColumnarSnapshot directly.
+type ColumnarSnapshot interface {
+	// SnapshotColumnarView returns the projection of the snapshot that holds
+	// the rows of the tenant kt of the table tableID, and false when the
+	// snapshot has none. It returns one comparable value, such as a pointer,
+	// for the tenants of one projection, so that a scan of several tenants
+	// reads the files of a projection once.
+	SnapshotColumnarView(tableID ids.ObjectID, kt keyspace.Tenant) (ColumnarReader, bool, error)
+	// SnapshotProjected reports whether the projection of the snapshot holds
+	// a file of the table tableID. It fails when the reader cannot read the
+	// files.
+	SnapshotProjected(tableID ids.ObjectID) (bool, error)
+}
+
 // Columnar returns the columnar projection of the state that t reads, and
 // false when its snapshot has none. It fails when t failed before, its
 // request context ended, or its snapshot expired.

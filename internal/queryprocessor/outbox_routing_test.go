@@ -56,7 +56,7 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 	all := append([]*instrumentedShard{global}, r.e.router.dataShards...)
 	for _, k := range keysOn {
 		r.e.resetCounters()
-		if v, found, err := mv.Get(nil, k.key); err != nil || !found || string(v) != k.val {
+		if v, found, err := mv.SnapshotLookup(k.key); err != nil || !found || string(v) != k.val {
 			t.Fatalf("Get of %s = %q, %t, %v", k.val, v, found, err)
 		}
 		for _, s := range all {
@@ -65,17 +65,17 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 			}
 		}
 	}
-	if _, _, err := mv.Get(nil, outboxkey.OutboxShardStatsKey()); err == nil {
+	if _, _, err := mv.SnapshotLookup(outboxkey.OutboxShardStatsKey()); err == nil {
 		t.Fatal("Get of a key of the state of the delivery on a shard gave no error")
 	}
 
 	scan := func(sp keyspace.Span, reverse bool) ([]string, error) {
 		var vals []string
-		fn := mv.Scan
+		fn := mv.SnapshotLookupRange
 		if reverse {
-			fn = mv.ScanReverse
+			fn = mv.SnapshotLookupRangeReverse
 		}
-		err := fn(nil, sp.Start, sp.End, func(_, v []byte) error {
+		err := fn(sp.Start, sp.End, func(_, v []byte) error {
 			vals = append(vals, string(v))
 			return nil
 		})

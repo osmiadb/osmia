@@ -137,7 +137,7 @@ func pageStatement(t *testing.T) *account.Statement {
 func pageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
-	res, err := ScanStreamPage(tx, nil, pageStatement(t), s, seq, time, opts, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanStreamPage(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, seq, time, opts, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
@@ -370,7 +370,7 @@ func newScheduledTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (*s
 func scheduledPageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, rng StreamRange, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
-	res, err := ScanScheduledPage(tx, nil, pageStatement(t), s, rng, opts, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanScheduledPage(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, rng, opts, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
@@ -428,7 +428,7 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	tx, s := newScheduledTxn(t, 10, kt)
 	var rows [][]types.Value
-	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Tenant: kt}, func(values []types.Value) error {
+	err := ScanScheduled(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{Tenant: kt}, func(values []types.Value) error {
 		rows = append(rows, values)
 		return nil
 	})
@@ -582,7 +582,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := newScheduledTxn(t, 10, a, none)
 			var got []uint64
-			err := ScanScheduled(schedMemTxn{tx}, nil, pageStatement(t), s, c.r, func(values []types.Value) error {
+			err := ScanScheduled(TransactionalEventScan(schedMemTxn{tx}, schedMemTxn{tx}), nil, pageStatement(t), s, c.r, func(values []types.Value) error {
 				got = append(got, values[catalog.SeqColumn].AsUint64())
 				return nil
 			})
@@ -603,7 +603,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 
 	tx, s := newScheduledTxn(t, 10, a, none, keyspace.ForTenant(typestest.TenantTypeID, "b"))
 	got := map[string][]uint64{}
-	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Every: true}, func(values []types.Value) error {
+	err := ScanScheduled(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{Every: true}, func(values []types.Value) error {
 		tenant := "none"
 		if v := values[testTenantColumn(catalog.ReceiptColumn+1)]; !v.IsNull() {
 			tenant = v.AsString()
@@ -628,7 +628,7 @@ func TestScanScheduledFailsOnAnEventWithNoKeyByEventID(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(tx.keys, string(byID))
-	err = ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{}, func([]types.Value) error { return nil })
+	err = ScanScheduled(TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{}, func([]types.Value) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "has no key by event ID") {
 		t.Errorf("the read = %v, want the error of an event with no key by event ID", err)
 	}

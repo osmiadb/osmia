@@ -116,9 +116,9 @@ func scanAll(t *testing.T, w *world, tx *txn.Tx, col txn.Columnar) []scanned {
 		t.Fatal(err)
 	}
 	if col == nil {
-		err = access.Scan(tx, stmt, w.tbl, rng, nil, colSource("rows"), fn)
+		err = access.Scan(access.TransactionalScan(tx, tx), stmt, w.tbl, rng, nil, colSource("rows"), fn)
 	} else {
-		err = access.ScanColumnar(tx, stmt, w.tbl, rng, colSource("rows"), &access.ColumnarScan{Columnar: col}, fn)
+		err = access.ScanColumnar(access.TransactionalScan(tx, tx), stmt, w.tbl, rng, colSource("rows"), &access.ColumnarScan{Columnar: access.TransactionalColumnar(col)}, fn)
 	}
 	if err != nil {
 		t.Fatal(err)

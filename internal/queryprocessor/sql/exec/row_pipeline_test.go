@@ -66,7 +66,7 @@ func TestHeapPageTopKBatchedProjectionCounts(t *testing.T) {
 
 	tx.seeks = nil
 	sink1 := &pageStreamSink{}
-	tok1, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp}, sink1)
+	tok1, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp}, sink1)
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestHeapPageTopKBatchedProjectionCounts(t *testing.T) {
 
 	tx.seeks = nil
 	sink2 := &pageStreamSink{}
-	tok2, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 3, Token: tok1.Next, Fingerprint: fp}, sink2)
+	tok2, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 3, Token: tok1.Next, Fingerprint: fp}, sink2)
 	if err != nil {
 		t.Fatalf("page 2: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestHeapPageTopKBatchedProjectionCounts(t *testing.T) {
 
 	tx.seeks = nil
 	sinkPrev := &pageStreamSink{}
-	if _, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 3, Token: tok2.Prev, Fingerprint: fp}, sinkPrev); err != nil {
+	if _, err := StreamPage(Transactional(tx), newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: 3, Token: tok2.Prev, Fingerprint: fp}, sinkPrev); err != nil {
 		t.Fatalf("prev page: %v", err)
 	}
 	if got := idList(sinkPrev.rows); !slices.Equal(got, []int64{6, 3, 1}) {

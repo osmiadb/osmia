@@ -41,7 +41,7 @@ const tenantBatch = 128
 //     no OCC read on their row span. Stopping early from fn or returning an
 //     error leaves gaps past the stopped tenant unrecorded.
 type TenantEnumerator struct {
-	tx       Reader
+	tx       ScanSource
 	acct     *account.Statement
 	t        Table
 	src      catalog.ReadSource
@@ -57,7 +57,7 @@ type tenantEntry struct {
 }
 
 // NewTenantEnumerator constructs a TenantEnumerator for the tenanted table t.
-func NewTenantEnumerator(tx Reader, acct *account.Statement, t Table, src catalog.ReadSource) (TenantEnumerator, error) {
+func NewTenantEnumerator(tx ScanSource, acct *account.Statement, t Table, src catalog.ReadSource) (TenantEnumerator, error) {
 	if !catalog.HasRowIDs(t.Def) {
 		return TenantEnumerator{}, fmt.Errorf("a read of the rows of some tenants of the table %d reads the counters of its row IDs, and the table has none", t.Def.ID)
 	}
@@ -122,7 +122,7 @@ func (e TenantEnumerator) Each(keep func(tenant.Key) (bool, error), fn func(kt k
 			return false, err
 		}
 		if bytes.Compare(gapStart, rows.Start) < 0 {
-			if err := e.tx.RecordReadRange(e.src, gapStart, rows.Start); err != nil {
+			if err := e.tx.recordReadRange(e.src, gapStart, rows.Start); err != nil {
 				return false, err
 			}
 		}
@@ -159,13 +159,13 @@ func (e TenantEnumerator) Each(keep func(tenant.Key) (bool, error), fn func(kt k
 		return err
 	}
 	if bytes.Compare(gapStart, e.all.End) < 0 {
-		return e.tx.RecordReadRange(e.src, gapStart, e.all.End)
+		return e.tx.recordReadRange(e.src, gapStart, e.all.End)
 	}
 	return nil
 }
 
 func (e TenantEnumerator) writtenTenants() (list []tenantEntry, ranged bool, err error) {
-	ranged, err = e.tx.Written(e.all.Start, opt.Some(e.all.End), func(key []byte, deleted bool) error {
+	ranged, err = e.tx.written(e.all.Start, opt.Some(e.all.End), func(key []byte, deleted bool) error {
 		if deleted {
 			return nil
 		}
@@ -194,7 +194,7 @@ func (e TenantEnumerator) writtenTenants() (list []tenantEntry, ranged bool, err
 func (e TenantEnumerator) nextCounterBatch(lower []byte, batch []tenantEntry) ([]tenantEntry, opt.Val[[]byte], error) {
 	batch = batch[:0]
 	var next opt.Val[[]byte]
-	err := e.tx.LookupRange(lower, e.counters.End, func(key, _ []byte) error {
+	err := e.tx.lookupRange(lower, e.counters.End, func(key, _ []byte) error {
 		_, kt, err := tablekey.DecodeRowIdCounterKey(key, e.typeID)
 		if err != nil {
 			return err
@@ -268,7 +268,7 @@ func (e TenantEnumerator) forEachFromRows(visit func(te tenantEntry, rows keyspa
 	lower := e.all.Start
 	for bytes.Compare(lower, e.all.End) < 0 {
 		var found opt.Val[keyspace.Tenant]
-		err := e.tx.LookupRange(lower, e.all.End, func(key, _ []byte) error {
+		err := e.tx.lookupRange(lower, e.all.End, func(key, _ []byte) error {
 			_, kt, _, err := tablekey.DecodeTableRowPrefix(key, e.typeID)
 			if err != nil {
 				return err

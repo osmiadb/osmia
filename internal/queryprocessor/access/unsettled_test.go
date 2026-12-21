@@ -219,7 +219,7 @@ func TestScanUnsettledGivesTheEventsOfTheRangeInTheOrderOfItsIndex(t *testing.T)
 		for i, rng := range unsettledRanges {
 			for _, reverse := range []bool{false, true} {
 				var got []uint64
-				_, err := ScanUnsettled(tx, pageStatement(t), o, false, kt, rng, UnsettledPageOptions{Reverse: reverse}, func(v []types.Value, _ int) (PageAction, error) {
+				_, err := ScanUnsettled(TransactionalEventScan(tx, tx), pageStatement(t), o, false, kt, rng, UnsettledPageOptions{Reverse: reverse}, func(v []types.Value, _ int) (PageAction, error) {
 					seq := v[catalog.SeqColumn].AsUint64()
 					got = append(got, seq)
 					checkUnsettledValues(t, es[seq-1], v)
@@ -283,7 +283,7 @@ func TestScanUnsettledPagesGoOnFromTheirBoundary(t *testing.T) {
 				}
 				var last []types.Value
 				n := 0
-				res, err := ScanUnsettled(tx, pageStatement(t), o, false, kt, rng, opts, func(v []types.Value, _ int) (PageAction, error) {
+				res, err := ScanUnsettled(TransactionalEventScan(tx, tx), pageStatement(t), o, false, kt, rng, opts, func(v []types.Value, _ int) (PageAction, error) {
 					got = append(got, v[catalog.SeqColumn].AsUint64())
 					last, n = v, n+1
 					if n == 7 {
@@ -316,7 +316,7 @@ func TestScanUnsettledPagesGoOnFromTheirBoundary(t *testing.T) {
 			b := want[1]
 			incl := UnsettledPageOptions{Paged: true, Reverse: reverse, Boundary: opt.Some(UnsettledBoundary{Seq: ids.StreamSeq(b.seq), Due: ids.EpochMicros(b.due), Inclusive: true})}
 			var first uint64
-			if _, err := ScanUnsettled(tx, pageStatement(t), o, false, kt, rng, incl, func(v []types.Value, _ int) (PageAction, error) {
+			if _, err := ScanUnsettled(TransactionalEventScan(tx, tx), pageStatement(t), o, false, kt, rng, incl, func(v []types.Value, _ int) (PageAction, error) {
 				first = v[catalog.SeqColumn].AsUint64()
 				return PageStop, nil
 			}); err != nil {
@@ -337,7 +337,7 @@ func TestScanUnsettledEndsAPageAtItsLimit(t *testing.T) {
 	tx, o := newUnsettledTxn(t, es, kt)
 	size := int64(len(tx.events[1001]))
 	var got int
-	res, err := ScanUnsettled(tx, pageStatement(t), o, false, kt, UnsettledRange{AllStates: true}, UnsettledPageOptions{Paged: true, ScanLimit: 3*size + size/2}, func([]types.Value, int) (PageAction, error) {
+	res, err := ScanUnsettled(TransactionalEventScan(tx, tx), pageStatement(t), o, false, kt, UnsettledRange{AllStates: true}, UnsettledPageOptions{Paged: true, ScanLimit: 3*size + size/2}, func([]types.Value, int) (PageAction, error) {
 		got++
 		return PageContinue, nil
 	})
@@ -362,7 +362,7 @@ func TestScanUnsettledOfEveryTenantReadsEachTenant(t *testing.T) {
 	o := UnsettledOwner{ID: unsettledConsumerID, Stream: pageStreamID, Events: testEvents}
 	read := func(o UnsettledOwner) []string {
 		var got []string
-		if _, err := ScanUnsettled(noReadTxn{streamMemTxn: tx, t: t}, pageStatement(t), o, true, keyspace.Tenant{}, UnsettledRange{AllStates: true}, UnsettledPageOptions{}, func(v []types.Value, _ int) (PageAction, error) {
+		if _, err := ScanUnsettled(TransactionalEventScan(noReadTxn{streamMemTxn: tx, t: t}, noReadTxn{streamMemTxn: tx, t: t}), pageStatement(t), o, true, keyspace.Tenant{}, UnsettledRange{AllStates: true}, UnsettledPageOptions{}, func(v []types.Value, _ int) (PageAction, error) {
 			got = append(got, v[len(catalog.UnsettledSystemColumns())].AsString()+string('0'+byte(v[catalog.SeqColumn].AsUint64())))
 			return PageContinue, nil
 		}); err != nil {
@@ -478,7 +478,7 @@ func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 					}
 					var last []types.Value
 					n := 0
-					res, err := ScanUnsettled(tx, pageStatement(t), o, false, kt, c.rng, opts, func(v []types.Value, _ int) (PageAction, error) {
+					res, err := ScanUnsettled(TransactionalEventScan(tx, tx), pageStatement(t), o, false, kt, c.rng, opts, func(v []types.Value, _ int) (PageAction, error) {
 						got = append(got, v[catalog.SeqColumn].AsUint64())
 						last, n = v, n+1
 						if n == 2 {
@@ -537,7 +537,7 @@ func TestScanUnsettledLooksAheadOneEntry(t *testing.T) {
 	lookups := 0
 	ctx := lookupCountTxn{noReadTxn: tx, lookups: &lookups}
 	n := 0
-	res, err := ScanUnsettled(ctx, pageStatement(t), o, false, kt, UnsettledRange{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering}}, UnsettledPageOptions{Paged: true}, func([]types.Value, int) (PageAction, error) {
+	res, err := ScanUnsettled(TransactionalEventScan(ctx, ctx), pageStatement(t), o, false, kt, UnsettledRange{States: []consumerkey.ConsumerDeliveryState{consumerkey.StateDelivering}}, UnsettledPageOptions{Paged: true}, func([]types.Value, int) (PageAction, error) {
 		if n++; n == 3 {
 			return PageLookahead, nil
 		}

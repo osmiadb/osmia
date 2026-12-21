@@ -80,7 +80,7 @@ func TestAnEmptyPrimaryKeyConditionOfALinkTargetIsFalseOnAnUnsetLinkWhenItIsFals
 			}},
 			Target: BitmapTargetPred{Expr: PKPred{Match: c.match}},
 		}
-		res, err := EvalBitmap(tx, acct, sources, NotPred{Child: LinkPred{Link: link}})
+		res, err := EvalBitmap(TransactionalScan(tx, tx), acct, sources, NotPred{Child: LinkPred{Link: link}})
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}

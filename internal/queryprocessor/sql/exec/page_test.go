@@ -617,7 +617,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 	p, fp := compilePaginated(t, tbl, sql, nil)
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	sink := &pageStreamSink{}
-	toks, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp}, sink)
+	toks, err := StreamPage(Transactional(tx), acct, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp}, sink)
 	if err != nil {
 		t.Fatalf("StreamPage NoKeyOrder over 75 MiB table failed: %v", err)
 	}
@@ -638,7 +638,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 	// Follow next_page_token and verify next 3 rows also succeed within memory bound.
 	acct2 := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	sink2 := &pageStreamSink{}
-	if _, err := StreamPage(tx, acct2, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Token: toks.Next, Fingerprint: fp}, sink2); err != nil {
+	if _, err := StreamPage(Transactional(tx), acct2, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Token: toks.Next, Fingerprint: fp}, sink2); err != nil {
 		t.Fatalf("StreamPage page 2 failed: %v", err)
 	}
 	for i, wantID := range []int64{147, 146, 145} {
@@ -795,7 +795,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	}
 
 	acctFailStream := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	_, err = StreamPage(tx2, acctFailStream, pExp, nil, &pageTestLeader{}, PageRequest{Size: 5, Token: tokExp, Fingerprint: fpExp}, &pageStreamSink{})
+	_, err = StreamPage(Transactional(tx2), acctFailStream, pExp, nil, &pageTestLeader{}, PageRequest{Size: 5, Token: tokExp, Fingerprint: fpExp}, &pageStreamSink{})
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded || !strings.Contains(e.Error(), "working memory") {
 		t.Fatalf("StreamPage prev 70 MiB err = %v, want SIZE_LIMIT_EXCEEDED(statement_memory)", err)
 	}
@@ -862,7 +862,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 		// Re-fetch oldRow with its assigned rowID for update.
 		var cur access.Row
 		var src catalog.ReadSource
-		if err := access.Scan(tx, acct, atbl, access.Range{}, nil, src, func(r access.Row, _ int) (bool, error) {
+		if err := access.Scan(access.TransactionalScan(tx, tx), acct, atbl, access.Range{}, nil, src, func(r access.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == 1 {
 				cur = r
 				return false, nil
@@ -1021,8 +1021,8 @@ func (*pageTestTxn) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, id
 }
 
 // streamQuery runs the query p without a page, as StreamPage does.
-func streamQuery(tx ReadContext, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, out Rows) error {
-	_, err := StreamPage(tx, acct, p, params, lead, PageRequest{}, out)
+func streamQuery(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, out Rows) error {
+	_, err := StreamPage(Transactional(tx), acct, p, params, lead, PageRequest{}, out)
 	return err
 }
 

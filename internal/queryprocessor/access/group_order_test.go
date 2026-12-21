@@ -181,7 +181,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []int64
-			_, err := ScanCrossLinkPage(tx, acct, origins, CrossLinkPageOptions{
+			_, err := ScanCrossLinkPage(TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
 				Hop:          hop,
 				OrderIndexID: grpIdx,
 				Desc:         tc.desc,
@@ -372,7 +372,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 
 			// Measure baseline bytes for emitting only the first row via PageStop.
 			tx.resetCounters()
-			stopRes, err := ScanCrossLinkPage(tx, statement(t), origins, opts, func(_ Row, _ types.Value, _ int) (PageAction, error) {
+			stopRes, err := ScanCrossLinkPage(TransactionalScan(tx, tx), statement(t), origins, opts, func(_ Row, _ types.Value, _ int) (PageAction, error) {
 				return PageStop, nil
 			})
 			if err != nil {
@@ -381,7 +381,7 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 
 			tx.resetCounters()
 			var gotIDs []int64
-			res, err := ScanCrossLinkPage(tx, statement(t), origins, opts, func(row Row, _ types.Value, _ int) (PageAction, error) {
+			res, err := ScanCrossLinkPage(TransactionalScan(tx, tx), statement(t), origins, opts, func(row Row, _ types.Value, _ int) (PageAction, error) {
 				gotIDs = append(gotIDs, row.Values[0].AsInt64())
 				return PageLookahead, nil
 			})

@@ -117,7 +117,7 @@ type GroupTieResolver[G any] interface {
 // orderScan's lastKey, lastVal, and lastOrder for table_row walks that visit
 // non-member rows) stays in each resolver.
 type GroupOrderWalker struct {
-	tx           Reader
+	tx           ScanSource
 	acct         *account.Statement
 	indexTableID ids.ObjectID
 	indexSpec    bitmapIndexSpec
@@ -319,7 +319,7 @@ func (w *GroupOrderWalker) lookupPK(tableID ids.ObjectID, kt keyspace.Tenant, ri
 	if err != nil {
 		return nil, nil, err
 	}
-	pk, found, err := w.tx.Lookup(mapKey)
+	pk, found, err := w.tx.lookup(mapKey)
 	if err != nil {
 		return nil, nil, err
 	}

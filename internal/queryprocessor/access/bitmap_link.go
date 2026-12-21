@@ -263,7 +263,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 
 // extractPKsFromBitmap converts each row_id in bm on table t into its decoded
 // primary-key value tuple via row_id_map, charging held tuples against scope.
-func extractPKsFromBitmap(tx Reader, acct, scope *account.Statement, t Table, pkSrc catalog.ReadSource, bm *bitmap.RoaringBitmap, scannedBytes *int64) ([][]types.Value, error) {
+func extractPKsFromBitmap(tx ScanSource, acct, scope *account.Statement, t Table, pkSrc catalog.ReadSource, bm *bitmap.RoaringBitmap, scannedBytes *int64) ([][]types.Value, error) {
 	if bm == nil || bm.IsEmpty() {
 		return nil, nil
 	}
@@ -295,7 +295,7 @@ func extractPKsFromBitmap(tx Reader, acct, scope *account.Statement, t Table, pk
 			loopErr = err
 			return false
 		}
-		pkBytes, found, err := tx.Get(pkSrc, mapKey)
+		pkBytes, found, err := tx.get(pkSrc, mapKey)
 		if err != nil {
 			loopErr = err
 			return false
@@ -339,7 +339,7 @@ func extractPKsFromBitmap(tx Reader, acct, scope *account.Statement, t Table, pk
 
 // evalUniqueTargetPKs scans a 0-bitmap-index target table's UNIQUE constraint
 // to produce exact matching (truePKs, falsePKs) primary-key tuples directly.
-func evalUniqueTargetPKs(tx Reader, acct, scope *account.Statement, target Table, pred UniqueTargetPred, needTrue, needFalse bool, scannedBytes *int64) (truePKs, falsePKs [][]types.Value, err error) {
+func evalUniqueTargetPKs(tx ScanSource, acct, scope *account.Statement, target Table, pred UniqueTargetPred, needTrue, needFalse bool, scannedBytes *int64) (truePKs, falsePKs [][]types.Value, err error) {
 	e, err := target.entryKeysOf(pred.Key)
 	if err != nil {
 		return nil, nil, err
@@ -354,7 +354,7 @@ func evalUniqueTargetPKs(tx Reader, acct, scope *account.Statement, target Table
 		pkPositions[i] = int(pos)
 	}
 	scanSpanPKs := func(span keyspace.Span, seen map[string]struct{}, dst *[][]types.Value) error {
-		return tx.Scan(pred.Source, span.Start, span.End, func(key, value []byte) error {
+		return tx.scan(pred.Source, span.Start, span.End, func(key, value []byte) error {
 			n := len(key) + len(value)
 			if scannedBytes != nil {
 				*scannedBytes += int64(n)
@@ -452,7 +452,7 @@ func evalUniqueTargetPKs(tx Reader, acct, scope *account.Statement, target Table
 // through hop.TargetPKSource, and returns the values of the columns of the
 // constraint of each row that it finds, except a tuple with a NULL, which no
 // link names. It counts the tuples that it holds in scope.
-func hopKeys(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], pks [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
+func hopKeys(tx ScanSource, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], pks [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
 	if hop.Link.TargetUnique == 0 || len(pks) == 0 {
 		return pks, nil
 	}
@@ -471,7 +471,7 @@ func hopKeys(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop[Tab
 		if err != nil {
 			return nil, err
 		}
-		val, found, err := tx.Get(hop.TargetPKSource, rk)
+		val, found, err := tx.get(hop.TargetPKSource, rk)
 		if err != nil {
 			return nil, err
 		}
@@ -532,7 +532,7 @@ func hopEntrySpan(hop scanplan.LinkHop[Table, catalog.ReadSource], vals []types.
 // returns true: the read of the row tells whether it is there. For a UNIQUE
 // constraint it reads the span of the entries with vals through
 // hop.TargetKeySource, also when the span holds none.
-func hopTargetRow(tx Reader, acct *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], kt keyspace.Tenant, vals []types.Value, scannedBytes *int64) ([]byte, bool, error) {
+func hopTargetRow(tx ScanSource, acct *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], kt keyspace.Tenant, vals []types.Value, scannedBytes *int64) ([]byte, bool, error) {
 	if hop.Link.TargetUnique == 0 {
 		key, err := rowKey(hop.Target.Def, kt, vals)
 		return key, true, err
@@ -546,7 +546,7 @@ func hopTargetRow(tx Reader, acct *account.Statement, hop scanplan.LinkHop[Table
 		return nil, false, err
 	}
 	var rk []byte
-	err = tx.Scan(hop.TargetKeySource, span.Start, span.End, func(key, _ []byte) error {
+	err = tx.scan(hop.TargetKeySource, span.Start, span.End, func(key, _ []byte) error {
 		if scannedBytes != nil {
 			*scannedBytes += int64(len(key))
 		}
@@ -670,7 +670,7 @@ func linkKeySpan(hop scanplan.LinkHop[Table, catalog.ReadSource], tenantVal type
 // When hop is a non-PK-prefix composite link and len(targetPKs) > 1, exact
 // composite tuple equality is verified against targetPKs to eliminate
 // cross-product false positives across constituent columns.
-func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], targetPKs [][]types.Value, scannedBytes *int64) (*trackedBitmap, error) {
+func pullBackHop(tx ScanSource, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], targetPKs [][]types.Value, scannedBytes *int64) (*trackedBitmap, error) {
 	out := newTrackedBitmap(scope)
 	targetPKs, err := hopKeys(tx, acct, scope, hop, targetPKs, scannedBytes)
 	if err != nil {
@@ -716,7 +716,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 		slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
 		spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
 		for _, sp := range spans {
-			err := tx.Scan(hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
+			err := tx.scan(hop.PKSource, sp.Start, sp.End, func(key, value []byte) error {
 				n := len(key) + len(value)
 				if scannedBytes != nil {
 					*scannedBytes += int64(n)
@@ -788,7 +788,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 		}
 		slices.SortFunc(probes, func(a, b pkProbe) int { return bytes.Compare(a.rowKey, b.rowKey) })
 		for _, pr := range probes {
-			val, found, err := tx.Get(hop.PKSource, pr.rowKey)
+			val, found, err := tx.get(hop.PKSource, pr.rowKey)
 			if err != nil {
 				out.release()
 				return nil, err
@@ -885,7 +885,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 		}
 		cur := newTrackedBitmap(workScope)
 		for _, sp := range spans {
-			err := tx.Scan(idxCol.Source, sp.Start, sp.End, func(key, value []byte) error {
+			err := tx.scan(idxCol.Source, sp.Start, sp.End, func(key, value []byte) error {
 				n := len(key) + len(value)
 				if scannedBytes != nil {
 					*scannedBytes += int64(n)
@@ -960,7 +960,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 					verifyErr = err
 					return false
 				}
-				val, found, err := tx.Get(idxCol.Source, revKey)
+				val, found, err := tx.get(idxCol.Source, revKey)
 				if err != nil {
 					verifyErr = err
 					return false
@@ -1008,7 +1008,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 
 // unionUnsetLinkRows adds every row_id of hop.Origin where at least one
 // nullable constituent column of hop is NULL into dst.
-func unionUnsetLinkRows(tx Reader, acct *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], dst *trackedBitmap, scannedBytes *int64) error {
+func unionUnsetLinkRows(tx ScanSource, acct *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], dst *trackedBitmap, scannedBytes *int64) error {
 	if !hop.Nullable || hop.PKPrefix {
 		return nil
 	}
@@ -1032,7 +1032,7 @@ func unionUnsetLinkRows(tx Reader, acct *account.Statement, hop scanplan.LinkHop
 		if err != nil {
 			return err
 		}
-		err = tx.Scan(idxCol.Source, span.Start, span.End, func(key, value []byte) error {
+		err = tx.scan(idxCol.Source, span.Start, span.End, func(key, value []byte) error {
 			n := len(key) + len(value)
 			if scannedBytes != nil {
 				*scannedBytes += int64(n)
@@ -1110,7 +1110,7 @@ func newLazyLinkUniqueProbe(scope *account.Statement, hops []scanplan.LinkHop[Ta
 // tuples directly from keys without touching row_id or row_id_map. It
 // compares the constituent columns with the tuples of the key of the target
 // that the link names (hopKeys).
-func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], targetPKs [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
+func pullBackHopToPKs(tx ScanSource, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], targetPKs [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
 	targetPKs, err := hopKeys(tx, acct, scope, hop, targetPKs, scannedBytes)
 	if err != nil || len(targetPKs) == 0 {
 		return nil, err
@@ -1148,7 +1148,7 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 	}
 	var out [][]types.Value
 	for _, ps := range spans {
-		err := tx.Scan(hop.PKSource, ps.Start, ps.End, func(key, value []byte) error {
+		err := tx.scan(hop.PKSource, ps.Start, ps.End, func(key, value []byte) error {
 			n := len(key) + len(value)
 			if scannedBytes != nil {
 				*scannedBytes += int64(n)
@@ -1238,7 +1238,7 @@ func (p *lazyLinkProbe) release() {
 // probeRowID tests whether originRowID satisfies p, optionally reusing
 // knownFirstVal, the value of hop 0's first constituent column other than the
 // tenant column, when streaming that column's forward index.
-func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRowID ids.RowID, knownFirstVal *types.Value, scannedBytes *int64) (bool, error) {
+func (p *lazyLinkProbe) probeRowID(tx ScanSource, acct *account.Statement, originRowID ids.RowID, knownFirstVal *types.Value, scannedBytes *int64) (bool, error) {
 	hop0 := p.hops[0]
 	origin := hop0.Origin
 	tableID := origin.Def.ID
@@ -1249,7 +1249,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 		if err != nil {
 			return false, err
 		}
-		pkBytes, found, err := tx.Get(hop0.PKSource, mapKey)
+		pkBytes, found, err := tx.get(hop0.PKSource, mapKey)
 		if err != nil {
 			return false, err
 		}
@@ -1298,7 +1298,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 			if err != nil {
 				return false, err
 			}
-			pkBytes, found, err := tx.Get(hop0.PKSource, mapKey)
+			pkBytes, found, err := tx.get(hop0.PKSource, mapKey)
 			if err != nil {
 				return false, err
 			}
@@ -1334,7 +1334,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 		if err != nil {
 			return false, err
 		}
-		enc, found, err := tx.Get(idxCol.Source, revKey)
+		enc, found, err := tx.get(idxCol.Source, revKey)
 		if err != nil {
 			return false, err
 		}
@@ -1361,7 +1361,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 }
 
 // probeRowValues tests whether an already-decoded origin row satisfies p.
-func (p *lazyLinkProbe) probeRowValues(tx Reader, acct *account.Statement, rowVals []types.Value, scannedBytes *int64) (bool, error) {
+func (p *lazyLinkProbe) probeRowValues(tx ScanSource, acct *account.Statement, rowVals []types.Value, scannedBytes *int64) (bool, error) {
 	hop0 := p.hops[0]
 	vals := make([]types.Value, len(hop0.Cols))
 	for i, col := range hop0.Cols {
@@ -1374,7 +1374,7 @@ func (p *lazyLinkProbe) probeRowValues(tx Reader, acct *account.Statement, rowVa
 	return p.probeFirstHopVals(tx, acct, vals, scannedBytes)
 }
 
-func (p *lazyLinkProbe) probeFirstHopVals(tx Reader, acct *account.Statement, curVals []types.Value, scannedBytes *int64) (bool, error) {
+func (p *lazyLinkProbe) probeFirstHopVals(tx ScanSource, acct *account.Statement, curVals []types.Value, scannedBytes *int64) (bool, error) {
 	for _, v := range curVals {
 		if v.IsNull() {
 			return p.unset, nil
@@ -1394,7 +1394,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx Reader, acct *account.Statement, cu
 			if err != nil || !found {
 				return false, err
 			}
-			rawVal, found, err := tx.Get(hop.TargetPKSource, tKey)
+			rawVal, found, err := tx.get(hop.TargetPKSource, tKey)
 			if err != nil {
 				return false, err
 			}
@@ -1453,7 +1453,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx Reader, acct *account.Statement, cu
 	case p.uniqueKeySet != nil:
 		_, hit = p.uniqueKeySet[string(tKey)]
 	default:
-		rawVal, found, err := tx.Get(lastHop.TargetPKSource, tKey)
+		rawVal, found, err := tx.get(lastHop.TargetPKSource, tKey)
 		if err != nil {
 			return false, err
 		}
@@ -1529,8 +1529,8 @@ type matchedHopTarget interface {
 	predOf() AdaptiveLinkPred
 	targetCard() uint64
 	release()
-	targetPKs(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], scannedBytes *int64) ([][]types.Value, error)
-	pullBack(tx Reader, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error)
+	targetPKs(tx ScanSource, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], scannedBytes *int64) ([][]types.Value, error)
+	pullBack(tx ScanSource, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error)
 	newProbe(scope *account.Statement) (*lazyLinkProbe, error)
 }
 
@@ -1553,11 +1553,11 @@ func (u *uniqueHopTarget) predOf() AdaptiveLinkPred { return u.pred }
 func (u *uniqueHopTarget) targetCard() uint64       { return uint64(len(u.pks)) }
 func (*uniqueHopTarget) release()                   {}
 
-func (u *uniqueHopTarget) targetPKs(_ Reader, _, _ *account.Statement, _ scanplan.LinkHop[Table, catalog.ReadSource], _ *int64) ([][]types.Value, error) {
+func (u *uniqueHopTarget) targetPKs(_ ScanSource, _, _ *account.Statement, _ scanplan.LinkHop[Table, catalog.ReadSource], _ *int64) ([][]types.Value, error) {
 	return u.pks, nil
 }
 
-func (u *uniqueHopTarget) pullBack(tx Reader, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
+func (u *uniqueHopTarget) pullBack(tx ScanSource, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
 	return pullBackChainFromTarget(tx, acct, scope, u.pred.Link.Hops, nil, u.pks, includeUnset, scannedBytes)
 }
 
@@ -1587,11 +1587,11 @@ func (b *bitmapHopTarget) release() {
 	b.bm = nil
 }
 
-func (b *bitmapHopTarget) targetPKs(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], scannedBytes *int64) ([][]types.Value, error) {
+func (b *bitmapHopTarget) targetPKs(tx ScanSource, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], scannedBytes *int64) ([][]types.Value, error) {
 	return extractPKsFromBitmap(tx, acct, scope, hop.Target, hop.TargetPKSource, b.bm.bm, scannedBytes)
 }
 
-func (b *bitmapHopTarget) pullBack(tx Reader, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
+func (b *bitmapHopTarget) pullBack(tx ScanSource, acct, scope *account.Statement, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
 	return pullBackChainFromTarget(tx, acct, scope, b.pred.Link.Hops, b.bm, nil, includeUnset, scannedBytes)
 }
 
@@ -1610,7 +1610,7 @@ func (b *bitmapHopTarget) newProbe(scope *account.Statement) (*lazyLinkProbe, er
 // adaptive cross-link callers. When skipAllRows is true, an AllRows target
 // predicate returns hopTargetSkip{} without evaluating a bitmap.
 func evalHopChainTarget(
-	tx Reader,
+	tx ScanSource,
 	acct, scope *account.Statement,
 	pred AdaptiveLinkPred,
 	skipAllRows bool,
@@ -1672,7 +1672,7 @@ func evalHopChainTarget(
 // table t (which has HasBitmapIndexes(t.Def) == true), comparing exact
 // RoaringBitmap cardinalities |B_local| vs |B_target| to decide per predicate
 // between pull-back and lazy memoized probing.
-func prepareAdaptiveLinks(tx Reader, acct, scope *account.Statement, t Table, whereExpr BitmapPredicate, lazyLinks []AdaptiveLinkPred) (*adaptiveLinkState, error) {
+func prepareAdaptiveLinks(tx ScanSource, acct, scope *account.Statement, t Table, whereExpr BitmapPredicate, lazyLinks []AdaptiveLinkPred) (*adaptiveLinkState, error) {
 	st := &adaptiveLinkState{}
 	if whereExpr != nil {
 		pair, err := evalBitmapPairOnTable(tx, acct, scope, t, whereExpr, true, false, &st.scannedBytes)
@@ -1787,7 +1787,7 @@ func anyHopNullable(hops []scanplan.LinkHop[Table, catalog.ReadSource]) bool {
 	return false
 }
 
-func pullBackChainFromTarget(tx Reader, acct, scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], targetBM *trackedBitmap, uniquePKs [][]types.Value, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
+func pullBackChainFromTarget(tx ScanSource, acct, scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], targetBM *trackedBitmap, uniquePKs [][]types.Value, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
 	lastHop := hops[len(hops)-1]
 	pks := uniquePKs
 	var err error
@@ -1842,7 +1842,7 @@ func pullBackChainFromTarget(tx Reader, acct, scope *account.Statement, hops []s
 // prepareNoBitmapLazyProbes evaluates cross-link target predicates for a
 // 0-bitmap-index origin table without ever constructing or touching row_id
 // bitmaps on the origin table.
-func prepareNoBitmapLazyProbes(tx Reader, acct, scope *account.Statement, lazyLinks []AdaptiveLinkPred, scannedBytes *int64) (probes []*lazyLinkProbe, empty bool, err error) {
+func prepareNoBitmapLazyProbes(tx ScanSource, acct, scope *account.Statement, lazyLinks []AdaptiveLinkPred, scannedBytes *int64) (probes []*lazyLinkProbe, empty bool, err error) {
 	cleanup := func() {
 		for _, p := range probes {
 			p.release()

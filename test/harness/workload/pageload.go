@@ -85,6 +85,7 @@ func (p *Planner) PageOp(rng *rand.Rand) TxOp {
 	switch k := rng.IntN(100); {
 	case k < 40:
 		p.PageChains++
+		backward := rng.IntN(3) != 0
 		followUp := opt.None[QueryPageFollowUp]()
 		switch rng.IntN(6) {
 		case 0:
@@ -103,7 +104,7 @@ func (p *Planner) PageOp(rng *rand.Rand) TxOp {
 			Body: QueryPageWalkBody{
 				Step:     step,
 				ChainID:  opt.Some(p.PageChains),
-				Backward: rng.IntN(3) != 0,
+				Backward: backward,
 				MaxPages: 12,
 				Yield:    true,
 				Between:  opt.None[TxOp](),
@@ -148,6 +149,7 @@ func (p *Planner) PageOp(rng *rand.Rand) TxOp {
 			},
 		}
 	default:
+		backward := rng.IntN(2) == 0
 		var finish PageWalkFinish
 		if rng.IntN(2) == 0 {
 			finish = PageWalkReadWrite(p.MarkedIn(tn, p.pageTrailingWrite(rng, tn, spec.table)))
@@ -160,7 +162,7 @@ func (p *Planner) PageOp(rng *rand.Rand) TxOp {
 			Tenant: tn,
 			Body: ExecuteTxPageWalkBody{
 				Step:     step,
-				Backward: rng.IntN(2) == 0,
+				Backward: backward,
 				Finish:   finish,
 				Cut:      opt.None[BatchCut](),
 			},

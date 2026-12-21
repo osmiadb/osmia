@@ -1242,9 +1242,9 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 	case SkipMixCommitSteps:
 		hasChild := HasStepParams(steps)
 		steps = p.MarkedIn(tn, steps)
-		commit := TxCommitSteps{Count: len(steps) - rng.IntN(2), Only: false}
-		if hasChild {
-			commit = TxCommitSteps{Count: len(steps), Only: true}
+		commit := TxCommitSteps{Count: len(steps), Only: true}
+		if !hasChild {
+			commit = TxCommitSteps{Count: len(steps) - rng.IntN(2), Only: false}
 		}
 		return []TxOp{{
 			Tenant: tn,

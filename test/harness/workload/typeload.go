@@ -370,7 +370,7 @@ func (p *Planner) TypeOp(rng *rand.Rand) TxOp {
 		}
 		steps = p.Marked(st)
 	}
-	return p.altMode(rng, ExecuteTxOp("", steps...))
+	return sameStatementsMode(rng, "", steps)
 }
 
 // typeWrites returns one or two statements that write rows of the tables of
@@ -1032,8 +1032,9 @@ func (p *Planner) TenantTypeOp(rng *rand.Rand) []TxOp {
 // tenantTypeRequests returns the requests of tenantTypeOp.
 func (p *Planner) TenantTypeRequests(rng *rand.Rand) []TxOp {
 	tn := ktTenants[rng.IntN(len(ktTenants))]
+	interactive := rng.IntN(3) == 0
 	makeOp := func(tenant string, steps []history.Step) TxOp {
-		if rng.IntN(3) == 0 {
+		if interactive {
 			return InteractiveTxOp(tenant, steps...)
 		}
 		return ExecuteTxOp(tenant, steps...)
@@ -1314,24 +1315,22 @@ func (p *Planner) ktForced(rng *rand.Rand) []TxOp {
 	tn := KTForcedTenant
 	ownRead := history.Step{SQL: "SELECT d, k, n, w FROM " + KTDev + " WHERE k = 1"}
 	sharedRead := history.Step{SQL: "SELECT k, v, w FROM " + KtShx + " WHERE k = 0"}
+	kind, first, tbl, k := ForcedSharedBetweenRead, sharedRead, KtShx, int64(0)
+	switch rng.IntN(4) {
+	case 0:
+		kind, first, tbl, k = ForcedGlobalBeforeRead, ownRead, KTGlob, KTForcedKey
+	case 1:
+		kind, first, tbl, k = ForcedGlobalBetweenRead, sharedRead, KTGlob, KTForcedKey
+	case 2:
+		kind, first, tbl, k = ForcedSharedBeforeRead, ownRead, KtShx, int64(rng.IntN(2))
+	}
+	w := ExecuteTxOp("", p.Marked([]history.Step{{SQL: "UPDATE " + tbl + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.Writer(), history.Int64Value(k)}}})...)
 	rest := p.MarkedIn(tn, []history.Step{
 		sharedRead,
 		{SQL: "UPDATE " + KTDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []history.Value{p.Writer()}},
 	})
 	after := QueryStepOp(tn, history.Step{SQL: "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM " + KtShx + " AS s WHERE s.k = 0) AS v FROM " + KTDev + " AS x WHERE x.k = 1"})
-	mk := func(kind string, first history.Step, tbl string, k int64) []TxOp {
-		w := ExecuteTxOp("", p.Marked([]history.Step{{SQL: "UPDATE " + tbl + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.Writer(), history.Int64Value(k)}}})...)
-		return []TxOp{BetweenTxOp(tn, []history.Step{first}, NewBetweenForced(kind, w), func([]history.StepResult) ([]history.Step, bool) { return rest, false }), after}
-	}
-	switch rng.IntN(4) {
-	case 0:
-		return mk(ForcedGlobalBeforeRead, ownRead, KTGlob, KTForcedKey)
-	case 1:
-		return mk(ForcedGlobalBetweenRead, sharedRead, KTGlob, KTForcedKey)
-	case 2:
-		return mk(ForcedSharedBeforeRead, ownRead, KtShx, int64(rng.IntN(2)))
-	}
-	return mk(ForcedSharedBetweenRead, sharedRead, KtShx, 0)
+	return []TxOp{BetweenTxOp(tn, []history.Step{first}, NewBetweenForced(kind, w), func([]history.StepResult) ([]history.Step, bool) { return rest, false }), after}
 }
 
 // ktFinalReads returns the requests that read every table of the load of

@@ -389,7 +389,7 @@ func (p *Planner) RuleOp(rng *rand.Rand) TxOp {
 		if rng.IntN(3) > 0 {
 			steps = p.MarkedIn(tn, steps)
 		}
-		return p.altMode(rng, ExecuteTxOp(tn, steps...))
+		return sameStatementsMode(rng, tn, steps)
 	case k < 48:
 		return p.skipOp(rng, tn)
 	default:
@@ -399,7 +399,7 @@ func (p *Planner) RuleOp(rng *rand.Rand) TxOp {
 			ws, n := p.ruleWrite(rng, tn, row)
 			steps, row = append(steps, ws...), row+n
 		}
-		return p.altMode(rng, ExecuteTxOp(tn, p.MarkedIn(tn, steps)...))
+		return sameStatementsMode(rng, tn, p.MarkedIn(tn, steps))
 	}
 }
 

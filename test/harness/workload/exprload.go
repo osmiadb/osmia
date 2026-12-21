@@ -125,7 +125,7 @@ func (p *Planner) ExprOp(rng *rand.Rand) TxOp {
 	default:
 		return QueryStepOp("", history.Step{SQL: IDQuery})
 	}
-	return p.altMode(rng, ExecuteTxOp("", steps...))
+	return sameStatementsMode(rng, "", steps)
 }
 
 // exprRead returns a read of exTable whose items are expressions: of every

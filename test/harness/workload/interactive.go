@@ -143,6 +143,21 @@ func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
 	return op
 }
 
+// sameStatementsMode returns steps as an ExecuteTx for tn, or, in
+// SameStatementsPercent percent of draws, as an interactive Transaction with
+// the same statements that ends with RollbackTx in about one in rollbackOneIn.
+func sameStatementsMode(rng *rand.Rand, tn string, steps []history.Step) TxOp {
+	if rng.IntN(100) < SameStatementsPercent {
+		op := InteractiveTxOp(tn, steps...)
+		if tb, ok := op.Transaction(); ok {
+			tb.Mode = TxReadWrite(rng.IntN(rollbackOneIn) == 0)
+			op.Body = tb
+		}
+		return op
+	}
+	return ExecuteTxOp(tn, steps...)
+}
+
 // ownTable returns a table of the data that no batch drops, scoped to tn:
 // a tenant table when tn is non-empty, or a shared table when tn is "".
 // In a contended load, it is the first table of that scope.
@@ -342,6 +357,8 @@ func (l TxLoad) WithCuts(s uint64, kind int) []TxWorker {
 						return b
 					}
 					if kind == CutInRequest {
+						// Consume one draw to match single-step Transaction cut selection (rng.IntN(1)).
+						_ = rng.Uint64()
 						b.Cut = opt.Some(NewCutAtStep(1, rng.IntN(2) == 0))
 					}
 					return b

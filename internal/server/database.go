@@ -179,16 +179,13 @@ func executeCatalogTxCommitMode(req *osmiav1.ExecuteCatalogTxRequest) txCommitMo
 	return txCommitWrite
 }
 
-func (m txCommitMode) field() dberr.ConstMsg {
-	switch m {
-	case txCommitReadOnly:
-		return "read_only"
-	case txCommitDryRun:
-		return "dry_run"
-	case txCommitWrite, txCommitReadOnlyDryRun:
-		return ""
+// refuseKeyed returns INVALID_REQUEST when keyed is true for a request of
+// message whose field makes the transaction commit nothing.
+func refuseKeyed(keyed bool, field, message dberr.ConstMsg) error {
+	if !keyed {
+		return nil
 	}
-	return ""
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", dberr.Const(field), dberr.Const(message)))
 }
 
 // refuseUncommitted returns INVALID_REQUEST when a request of the message
@@ -202,11 +199,10 @@ func refuseUncommitted(commit txCommitMode, keyed bool, message dberr.ConstMsg) 
 		return nil
 	case txCommitReadOnlyDryRun:
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the fields read_only and dry_run of %s are both set; a read-only transaction commits nothing already, so set one of them", dberr.Const(message)))
-	case txCommitReadOnly, txCommitDryRun:
-		if keyed {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the field %s of %s is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl", dberr.Const(commit.field()), dberr.Const(message)))
-		}
-		return nil
+	case txCommitReadOnly:
+		return refuseKeyed(keyed, "read_only", message)
+	case txCommitDryRun:
+		return refuseKeyed(keyed, "dry_run", message)
 	}
 	return nil
 }

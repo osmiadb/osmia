@@ -11,7 +11,8 @@ import (
 )
 
 // DeliveredTenant identifies the tenant of a delivered event. TypeName is
-// empty when the catalog no longer has the tenant type.
+// qualified (with its namespace), and is empty when the catalog no longer has
+// the tenant type.
 type DeliveredTenant struct {
 	TypeID   ids.TenantTypeID
 	TypeName string

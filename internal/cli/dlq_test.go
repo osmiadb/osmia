@@ -807,11 +807,7 @@ func TestDLQWhereFormatsCutoffAST(t *testing.T) {
 	if got := r.where(); got != "" {
 		t.Errorf("where() without conds = %q, want empty", got)
 	}
-	got, err := r.whereWithCutoff()
-	if err != nil {
-		t.Fatalf("whereWithCutoff without conds: %v", err)
-	}
-	if want := " WHERE _dead_lettered_at <= $cutoff"; got != want {
+	if got, want := r.whereWithCutoff(), " WHERE _dead_lettered_at <= $cutoff"; got != want {
 		t.Errorf("whereWithCutoff() without conds = %q, want %q", got, want)
 	}
 
@@ -820,21 +816,13 @@ func TestDLQWhereFormatsCutoffAST(t *testing.T) {
 	if got, want := r.where(), " WHERE a = 1 OR b = 2"; got != want {
 		t.Errorf("where() with OR cond = %q, want %q", got, want)
 	}
-	got, err = r.whereWithCutoff()
-	if err != nil {
-		t.Fatalf("whereWithCutoff with OR cond: %v", err)
-	}
-	if want := " WHERE _dead_lettered_at <= $cutoff AND (a = 1 OR b = 2)"; got != want {
+	if got, want := r.whereWithCutoff(), " WHERE _dead_lettered_at <= $cutoff AND (a = 1 OR b = 2)"; got != want {
 		t.Errorf("whereWithCutoff() with OR cond = %q, want %q", got, want)
 	}
 
 	andCond := mustParseExpr(t, "a = 1 AND b = 2")
 	r.conds = []syntax.Expr{andCond}
-	got, err = r.whereWithCutoff()
-	if err != nil {
-		t.Fatalf("whereWithCutoff with AND cond: %v", err)
-	}
-	if want := " WHERE _dead_lettered_at <= $cutoff AND (a = 1 AND b = 2)"; got != want {
+	if got, want := r.whereWithCutoff(), " WHERE _dead_lettered_at <= $cutoff AND (a = 1 AND b = 2)"; got != want {
 		t.Errorf("whereWithCutoff() with AND cond = %q, want %q", got, want)
 	}
 

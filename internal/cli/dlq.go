@@ -249,18 +249,19 @@ func (r *dlqRun) where() string {
 
 // whereWithCutoff returns the WHERE clause of the execute statements of the
 // run on the events of the DLQ, with the latest _dead_lettered_at as $cutoff.
-func (r *dlqRun) whereWithCutoff() (string, error) {
-	cutoffExpr, perr := syntax.ParseExpression("_dead_lettered_at <= $cutoff")
+func (r *dlqRun) whereWithCutoff() string {
+	e, perr := syntax.ParseExpression("_dead_lettered_at <= $cutoff")
+	// Invariant: "_dead_lettered_at <= $cutoff" is a fixed valid SQL expression parsed through syntax so syntax.Ident and syntax.Param originate in package syntax.
 	if perr != nil {
-		return "", perr
+		panic(perr)
 	}
 	if len(r.conds) == 0 {
-		return " WHERE " + syntax.FormatExpr(cutoffExpr), nil
+		return " WHERE " + syntax.FormatExpr(e)
 	}
 	terms := make([]syntax.Expr, 0, len(r.conds)+1)
-	terms = append(terms, cutoffExpr)
+	terms = append(terms, e)
 	terms = append(terms, r.conds...)
-	return " WHERE " + syntax.FormatExpr(&syntax.Chain{Op: syntax.OpAnd, Terms: terms}), nil
+	return " WHERE " + syntax.FormatExpr(&syntax.Chain{Op: syntax.OpAnd, Terms: terms})
 }
 
 // summary reads the count of the matching events of each tenant and
@@ -561,10 +562,7 @@ func (r *dlqRun) confirm(sys IO, plan dlqPlan) (bool, error) {
 // execute sends the chunks of each tenant of the plan, and returns the count
 // of the events that they took. When ctx ends, it sends no more chunks.
 func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
-	where, err := r.whereWithCutoff()
-	if err != nil {
-		return 0, err
-	}
+	where := r.whereWithCutoff()
 	var processed uint64
 	chunk := uint64(dlqChunk)
 	stopped := func(err error) error {

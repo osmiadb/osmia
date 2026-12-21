@@ -2,8 +2,11 @@ package access
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -456,4 +459,274 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("variable_size_pk_delta", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			indexedOrigin bool
+			pkDesc        bool
+			insertPKs     []string
+			wantTop       []string
+			keptIdx       [2]int
+		}{
+			{
+				name:          "bitmap_asc",
+				indexedOrigin: true,
+				pkDesc:        false,
+				// RowID order: 401B (root), 1B, 1B (delta=-400), 251B (delta=+250), 601B (delta=+600).
+				insertPKs: []string{
+					"z" + strings.Repeat("9", 400),
+					"m",
+					"c",
+					"a" + strings.Repeat("1", 250),
+					"b" + strings.Repeat("2", 600),
+				},
+				wantTop: []string{
+					"a" + strings.Repeat("1", 250),
+					"b" + strings.Repeat("2", 600),
+				},
+				keptIdx: [2]int{3, 4},
+			},
+			{
+				name:          "pk_prefix_desc",
+				indexedOrigin: false,
+				pkDesc:        true,
+				// Scan order is ascending PK: 401B (root), 1B, 1B (delta=-400), 251B (delta=+250), 601B (delta=+600).
+				insertPKs: []string{
+					"a" + strings.Repeat("1", 400),
+					"b",
+					"c",
+					"d" + strings.Repeat("2", 250),
+					"e" + strings.Repeat("3", 600),
+				},
+				wantTop: []string{
+					"e" + strings.Repeat("3", 600),
+					"d" + strings.Repeat("2", 250),
+				},
+				keptIdx: [2]int{3, 4},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				targetsDef := catalog.NewTable(661)
+				for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "grp", Type: i64}} {
+					if _, err := targetsDef.AddColumn(c.Name, c.Type); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := targetsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+					t.Fatal(err)
+				}
+				tGrpIdx, err := targetsDef.AddIndex(2)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				originsDef := catalog.NewTable(662)
+				for _, c := range []catalog.Column{{Name: "tid", Type: i64}, {Name: "id", Type: str}} {
+					if _, err := originsDef.AddColumn(c.Name, c.Type); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.indexedOrigin {
+					if err := originsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := originsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var (
+					hopCol       scanplan.LinkColSource[catalog.ReadSource] = scanplan.LinkColPKPrefix[catalog.ReadSource]{}
+					originTIDIdx catalog.IndexID
+				)
+				if tc.indexedOrigin {
+					tidIdx, err := originsDef.AddIndex(1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					originTIDIdx = tidIdx
+					hopCol = scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}
+				}
+
+				targets := codec.Prepare(catalog.TableRef{Def: targetsDef, Name: "public.targets"})
+				origins := codec.Prepare(catalog.TableRef{Def: originsDef, Name: "public.origins"})
+				tx := newBitmapMemTxn()
+				setup := statement(t)
+				if err := rowwrite.Apply(tx, setup, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(1), types.Int64Value(10)})}); err != nil {
+					t.Fatal(err)
+				}
+				for _, pk := range tc.insertPKs {
+					if err := rowwrite.Apply(tx, setup, &origins, "VALUES", rowwrite.Change{New: encoded(t, origins, []types.Value{types.Int64Value(1), types.StringValue(pk)})}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				hop := scanplan.LinkHop[codec.Table, catalog.ReadSource]{
+					Link:     catalog.Link{Columns: []catalog.ColumnID{1}},
+					Origin:   origins,
+					Target:   targets,
+					Nullable: false,
+					Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0, Nullable: false, Access: hopCol}},
+				}
+
+				// Compute exact expected chunk, origin bitmap, and kept tie bytes from stored keys.
+				tkt, err := codec.KeyTenant(targets.Def, targets.Tenant)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fwdPrefix, err := tablekey.IndexEntryPrefix(targets.Def.ID, tGrpIdx, tkt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				idxSpan, err := tablekey.IndexEntrySpan(targets.Def.ID, tGrpIdx, tkt.Scope())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var chunkBytes int64
+				if err := tx.Scan(nil, idxSpan.Start, idxSpan.End, func(key, val []byte) error {
+					if len(key) > len(fwdPrefix) && key[len(fwdPrefix)] == 0x00 {
+						chunkBytes += int64(len(val))
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				okt, err := codec.KeyTenant(origins.Def, origins.Tenant)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var (
+					originBMBytes int64
+					keptHeld      int64
+				)
+				keptSet := map[string]bool{
+					tc.insertPKs[tc.keptIdx[0]]: true,
+					tc.insertPKs[tc.keptIdx[1]]: true,
+				}
+				if tc.indexedOrigin {
+					bm := bitmap.NewRoaring()
+					origFwdPrefix, err := tablekey.IndexEntryPrefix(origins.Def.ID, originTIDIdx, okt)
+					if err != nil {
+						t.Fatal(err)
+					}
+					origIdxSpan, err := tablekey.IndexEntrySpan(origins.Def.ID, originTIDIdx, okt.Scope())
+					if err != nil {
+						t.Fatal(err)
+					}
+					origChunks := 0
+					if err := tx.Scan(nil, origIdxSpan.Start, origIdxSpan.End, func(key, val []byte) error {
+						if len(key) > len(origFwdPrefix) && key[len(origFwdPrefix)] == 0x00 {
+							origChunks++
+							return bm.AddChunk(0, val)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if origChunks != 1 {
+						t.Fatalf("expected 1 forward chunk on origins.tid, got %d", origChunks)
+					}
+					mapSpan, err := tablekey.RowIdMapSpan(origins.Def.ID, okt.Scope())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := tx.Scan(nil, mapSpan.Start, mapSpan.End, func(key, pkBytes []byte) error {
+						rowKey, err := tablekey.TableRowPrefix(origins.Def.ID, okt)
+						if err != nil {
+							return err
+						}
+						rowKey = append(rowKey, pkBytes...)
+						rowVal, found, err := tx.Lookup(rowKey)
+						if err != nil || !found {
+							t.Fatalf("Lookup(%x): found=%v err=%v", rowKey, found, err)
+						}
+						vals, _, err := origins.DecodeRowWithID(rowKey, rowVal)
+						if err != nil {
+							return err
+						}
+						if keptSet[vals[1].AsString()] {
+							keptHeld += int64(account.BitmapOrderEntryOverhead + len(key) + len(pkBytes))
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					// Mirror pullBackHop, which populates out via Or(acc).
+					out := bitmap.NewRoaring()
+					out.Or(bm)
+					originBMBytes = out.ByteSize()
+				} else {
+					rowSpan, err := tablekey.TableRowSpan(origins.Def.ID, okt.Scope())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := tx.Scan(nil, rowSpan.Start, rowSpan.End, func(key, val []byte) error {
+						vals, _, err := origins.DecodeRowWithID(key, val)
+						if err != nil {
+							return err
+						}
+						if keptSet[vals[1].AsString()] {
+							keptHeld += int64(account.BitmapOrderEntryOverhead + len(key) + len(val))
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				targetPKHeld := int64(account.ValuesMemorySize([]types.Value{types.Int64Value(1)}))
+				wantCallbackMem := chunkBytes + targetPKHeld + keptHeld
+				wantPeakMem := chunkBytes + targetPKHeld + originBMBytes + keptHeld
+
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+				var (
+					got         []string
+					callbackMem int64
+				)
+				_, err = ScanCrossLinkPage(source.TransactionalScan(tx, tx), acct, origins, CrossLinkPageOptions{
+					Hop:          hop,
+					OrderIndexID: tGrpIdx,
+					Desc:         false,
+					NullsFirst:   false,
+					PKDesc:       tc.pkDesc,
+					Reverse:      false,
+					Boundary:     nil,
+					OrderLower:   nil,
+					OrderUpper:   nil,
+					NullOrder:    NullOrderAll,
+					Where:        nil,
+					LazyLinks:    nil,
+					OrderSource:  nil,
+					RowSource:    nil,
+					ScanLimit:    UnlimitedPageScan(),
+					Want:         opt.Some(uint64(2)),
+					Residual:     false,
+					Columnar:     nil,
+				}, func(row codec.Row, _ types.Value, _ int) (PageAction, error) {
+					if len(got) == 0 {
+						callbackMem = acct.Memory()
+					}
+					got = append(got, row.Values[1].AsString())
+					if len(got) == 2 {
+						return PageStop, nil
+					}
+					return PageContinue, nil
+				})
+				if err != nil {
+					t.Fatalf("ScanCrossLinkPage: %v", err)
+				}
+				if !slices.Equal(got, tc.wantTop) {
+					t.Fatalf("got %q, want %q", got, tc.wantTop)
+				}
+				if callbackMem != wantCallbackMem {
+					t.Fatalf("callback acct.Memory() = %d, want %d", callbackMem, wantCallbackMem)
+				}
+				if acct.Memory() != 0 {
+					t.Fatalf("final acct.Memory() = %d, want 0", acct.Memory())
+				}
+				if acct.PeakMemory() != wantPeakMem {
+					t.Fatalf("acct.PeakMemory() = %d, want %d", acct.PeakMemory(), wantPeakMem)
+				}
+			})
+		}
+	})
 }

@@ -230,7 +230,7 @@ type Adjudicator interface {
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
 	// TakeNumbersIfMatch atomically checks and commits every slot of takes,
 	// mutating no counter if any slot overflows its limit or mismatches Want.
-	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error)
+	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error)
 	// SaveNumbers returns when a committed entry holds the counter of each
 	// save at the number of the save or above it, so that no later term
 	// gives the number again.
@@ -298,7 +298,7 @@ type Alone interface {
 	// TakeNumber is that of the Adjudicator, for a statement of the run.
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
 	// TakeNumbersIfMatch is that of the Adjudicator, for a statement of the run.
-	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error)
+	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error)
 	// End ends the run. A call after the end does nothing.
 	End()
 }

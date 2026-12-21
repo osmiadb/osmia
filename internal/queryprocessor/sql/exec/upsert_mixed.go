@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -282,23 +283,24 @@ func (m *mixedUpsert) finalizeTainted(sp *txn.Savepoint) (bool, error) {
 	if err != nil {
 		return false, m.stmtErr(err)
 	}
-	if fullIdx, full := res.FullIndex.Get(); full {
-		ts := m.tainted[fullIdx]
+	switch res := res.(type) {
+	case commitrequest.CounterTakesMatched:
+		for _, ts := range m.tainted {
+			m.fixed[ts.slot] = ts.prov
+		}
+		return false, nil
+	case commitrequest.CounterTakesFull:
+		ts := m.tainted[res.Index]
 		return false, m.rowErr(ts.slot.row, access.CounterFull(m.t, m.t.Def.Columns[ts.slot.colPos]))
-	}
-	if !res.Matched {
+	case commitrequest.CounterTakesMismatch:
 		for i, ts := range m.tainted {
-			if i < len(res.Observed) {
-				k := string(ts.mark.Key)
-				m.observedBase[k] = max(m.observedBase[k], res.Observed[i])
-			}
+			k := string(ts.mark.Key)
+			m.observedBase[k] = max(m.observedBase[k], res.Observed[i])
 		}
 		return true, nil
+	default:
+		return false, fmt.Errorf("unexpected counter take outcome %T", res)
 	}
-	for _, ts := range m.tainted {
-		m.fixed[ts.slot] = ts.prov
-	}
-	return false, nil
 }
 
 func (m *mixedUpsert) commitAttempt(sp *txn.Savepoint, u *upserted) error {

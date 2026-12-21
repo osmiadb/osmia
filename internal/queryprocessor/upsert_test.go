@@ -496,7 +496,7 @@ type hookTakeAdjudicator struct {
 	hookBatch  func(call int, ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter)
 }
 
-func (h *hookTakeAdjudicator) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error) {
+func (h *hookTakeAdjudicator) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error) {
 	if len(takes) > 0 {
 		if kind, ok := keys.KindOf(takes[0].Mark.Key); ok && kind == keys.AutoIncrement {
 			h.batchCalls++

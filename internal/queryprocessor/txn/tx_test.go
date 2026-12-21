@@ -161,37 +161,17 @@ func (c *counter) TakeNumber(_ context.Context, m commitrequest.Mark, limit, flo
 	return n + 1, nil
 }
 
-func (c *counter) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeResult, error) {
+func (c *counter) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeOutcome, error) {
 	if c.numbers == nil {
 		c.numbers = map[string]uint64{}
 	}
-	sim := make(map[string]uint64, len(takes))
-	for _, tk := range takes {
-		k := string(tk.Mark.Key)
-		if _, ok := sim[k]; !ok {
-			sim[k] = c.numbers[k]
+	outcome, sim := commitrequest.SimulateCounterTakes(takes, c.numbers, nil)
+	if _, ok := outcome.(commitrequest.CounterTakesMatched); ok {
+		for k, n := range sim {
+			c.numbers[k] = max(c.numbers[k], n)
 		}
 	}
-	for i, tk := range takes {
-		k := string(tk.Mark.Key)
-		from := max(sim[k], tk.Floor)
-		if from >= tk.Limit {
-			return commitrequest.CounterTakeResult{FullIndex: opt.Some(i)}, nil
-		}
-		next := from + 1
-		if next != tk.Want {
-			obs := make([]uint64, len(takes))
-			for j, ot := range takes {
-				obs[j] = c.numbers[string(ot.Mark.Key)]
-			}
-			return commitrequest.CounterTakeResult{Matched: false, Observed: obs}, nil
-		}
-		sim[k] = next
-	}
-	for k, n := range sim {
-		c.numbers[k] = max(c.numbers[k], n)
-	}
-	return commitrequest.CounterTakeResult{Matched: true}, nil
+	return outcome, nil
 }
 
 // wantReason fails the test when err is not the error want of the list.

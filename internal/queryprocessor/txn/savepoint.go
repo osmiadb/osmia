@@ -2,6 +2,7 @@ package txn
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -171,12 +172,12 @@ func (s *Savepoint) CounterBase(m commitrequest.Mark) uint64 {
 // ConfirmNumbers atomically verifies and allocates every slot of takes from
 // the leader, updating counterUse.taken only when every slot matches.
 // A CounterDeleted error is mapped to TX_CONFLICT as in Tx.TakeNumber.
-func (s *Savepoint) ConfirmNumbers(takes []commitrequest.CounterTake) (commitrequest.CounterTakeResult, error) {
+func (s *Savepoint) ConfirmNumbers(takes []commitrequest.CounterTake) (commitrequest.CounterTakeOutcome, error) {
 	if s == nil || s.done {
-		return commitrequest.CounterTakeResult{}, errors.New("savepoint is not active")
+		return nil, errors.New("savepoint is not active")
 	}
 	if len(takes) == 0 {
-		return commitrequest.CounterTakeResult{Matched: true}, nil
+		return commitrequest.CounterTakesMatched{}, nil
 	}
 	t := s.tx
 	uses := make(map[string]*counterUse, len(takes))
@@ -187,22 +188,26 @@ func (s *Savepoint) ConfirmNumbers(takes []commitrequest.CounterTake) (commitreq
 		}
 		u, err := t.counter(tk.Mark)
 		if err != nil {
-			return commitrequest.CounterTakeResult{}, err
+			return nil, err
 		}
 		uses[k] = u
 	}
 	res, err := t.alloc.lead.TakeNumbersIfMatch(t.acct.Request().Context(), takes, t.snaps.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
-		return commitrequest.CounterTakeResult{}, counterDeletedErr(err)
+		return nil, counterDeletedErr(err)
 	}
 	if err != nil {
-		return commitrequest.CounterTakeResult{}, err
+		return nil, err
 	}
-	if res.Matched {
+	switch res.(type) {
+	case commitrequest.CounterTakesMatched:
 		for _, tk := range takes {
 			u := uses[string(tk.Mark.Key)]
 			u.taken = max(u.taken, tk.Want)
 		}
+	case commitrequest.CounterTakesFull, commitrequest.CounterTakesMismatch:
+	default:
+		return nil, fmt.Errorf("unexpected counter take outcome %T", res)
 	}
 	return res, nil
 }

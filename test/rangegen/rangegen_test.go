@@ -618,7 +618,7 @@ func (l *directLeader) TakeNumber(_ context.Context, _ commitrequest.Mark, _, _ 
 	l.nextRowID++
 	return l.nextRowID, nil
 }
-func (l *directLeader) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeResult, error) {
+func (l *directLeader) TakeNumbersIfMatch(_ context.Context, takes []commitrequest.CounterTake, _ logentry.LSN) (commitrequest.CounterTakeOutcome, error) {
 	cur := l.nextRowID
 	for _, tk := range takes {
 		from := max(cur, tk.Floor)
@@ -628,12 +628,12 @@ func (l *directLeader) TakeNumbersIfMatch(_ context.Context, takes []commitreque
 			for j := range obs {
 				obs[j] = l.nextRowID
 			}
-			return commitrequest.CounterTakeResult{Matched: false, Observed: obs}, nil
+			return commitrequest.CounterTakesMismatch{Observed: obs}, nil
 		}
 		cur = next
 	}
 	l.nextRowID = cur
-	return commitrequest.CounterTakeResult{Matched: true}, nil
+	return commitrequest.CounterTakesMatched{}, nil
 }
 
 type directExecLeader struct{}

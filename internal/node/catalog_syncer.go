@@ -730,7 +730,7 @@ func (a *metaAlone) TakeNumber(ctx context.Context, mark commitrequest.Mark, lim
 	return a.alone.TakeNumber(ctx, mark, limit, floor, snapshot, read)
 }
 
-func (a *metaAlone) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error) {
+func (a *metaAlone) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error) {
 	return a.alone.TakeNumbersIfMatch(ctx, takes, snapshot, read)
 }
 

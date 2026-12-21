@@ -258,7 +258,7 @@ func (a *testAdjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, 
 	return a.Adjudicator.TakeNumber(ctx, m, limit, floor, snapshot, read)
 }
 
-func (a *testAdjudicator) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error) {
+func (a *testAdjudicator) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error) {
 	if f := a.beforeTake; f != nil {
 		a.beforeTake = nil
 		f()
@@ -288,7 +288,7 @@ func (r *testAlone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit,
 	return r.Alone.TakeNumber(ctx, m, limit, floor, snapshot, read)
 }
 
-func (r *testAlone) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeResult, error) {
+func (r *testAlone) TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN, read func([]byte) commitrequest.ReadCounter) (commitrequest.CounterTakeOutcome, error) {
 	r.a.aloneNumbers.Add(int64(len(takes)))
 	return r.Alone.TakeNumbersIfMatch(ctx, takes, snapshot, read)
 }

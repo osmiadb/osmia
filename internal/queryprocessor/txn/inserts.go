@@ -44,7 +44,7 @@ type Leader interface {
 	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN) (uint64, error)
 	// TakeNumbersIfMatch atomically checks and commits every slot of takes,
 	// mutating no counter if any slot overflows its limit or mismatches Want.
-	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN) (commitrequest.CounterTakeResult, error)
+	TakeNumbersIfMatch(ctx context.Context, takes []commitrequest.CounterTake, snapshot logentry.LSN) (commitrequest.CounterTakeOutcome, error)
 }
 
 // counterUse is a counter that the statements of a transaction took numbers

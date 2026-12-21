@@ -435,7 +435,6 @@ package adjudicator
 import (
 	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -1497,13 +1496,7 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 			v = high
 			counters = append(counters, filled{c: c, value: v})
 		}
-		value := make([]byte, 0, m.EncodedLen())
-		value = binary.AppendUvarint(append(value, m.Prefix...), v)
-		for _, plus := range m.Plus {
-			value = binary.AppendUvarint(value, v+plus)
-		}
-		value = append(value, m.Suffix...)
-		out = append(out, logentry.TablePut{Key: m.Key, Value: value})
+		out = append(out, logentry.TablePut{Key: m.Key, Value: m.EncodeCounter(v)})
 	}
 	return out, counters
 }

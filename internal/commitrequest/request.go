@@ -24,6 +24,7 @@ package commitrequest
 import (
 	"context"
 	"encoding/binary"
+	"maps"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -819,6 +820,18 @@ func (m Mark) FillLeaderTime(at time.Time, suffix opt.Val[[]byte]) []byte {
 	return append(value, tail...)
 }
 
+// EncodeCounter returns the value that m, a mark of Counter or
+// HighestObjectID, writes for v: Prefix, then v, then v plus each number of
+// Plus, each as an unsigned varint, and then Suffix.
+func (m Mark) EncodeCounter(v uint64) []byte {
+	value := make([]byte, 0, m.EncodedLen())
+	value = binary.AppendUvarint(append(value, m.Prefix...), v)
+	for _, plus := range m.Plus {
+		value = binary.AppendUvarint(value, v+plus)
+	}
+	return append(value, m.Suffix...)
+}
+
 // DecodeLeaderTime reads a number of a mark of LeaderTime.
 func DecodeLeaderTime(b [LeaderTimeBytes]byte) time.Time {
 	return time.Unix(0, int64(binary.BigEndian.Uint64(b[:])))
@@ -865,18 +878,69 @@ type CounterTake struct {
 	Limit, Floor, Want uint64
 }
 
-// CounterTakeResult is the outcome of TakeNumbersIfMatch.
-// When Matched is true, every slot matched its Want and every counter in the
-// batch was committed atomically.
-// When FullIndex holds a value, the slot at that index would exceed its Limit
-// and no counter was mutated.
-// When Matched is false and FullIndex is empty, at least one slot did not
-// match its Want, no counter was mutated, and Observed holds the current
-// taken value of each slot's counter before the simulated batch.
-type CounterTakeResult struct {
-	Matched   bool
-	FullIndex opt.Val[int]
-	Observed  []uint64
+// CounterTakeOutcome is the sealed outcome of TakeNumbersIfMatch.
+type CounterTakeOutcome interface {
+	counterTakeOutcome()
+}
+
+// CounterTakesMatched reports that every slot matched its Want and every
+// counter in the batch was committed atomically.
+type CounterTakesMatched struct{}
+
+func (CounterTakesMatched) counterTakeOutcome() {}
+
+// CounterTakesFull reports that the slot at Index would exceed its limit and
+// no counter was mutated.
+type CounterTakesFull struct {
+	Index int
+}
+
+func (CounterTakesFull) counterTakeOutcome() {}
+
+// CounterTakesMismatch reports that at least one slot did not match its Want,
+// no counter was mutated, and Observed holds the current taken value of each
+// slot's counter before the simulated batch (len(Observed) == len(takes)).
+type CounterTakesMismatch struct {
+	Observed []uint64
+}
+
+func (CounterTakesMismatch) counterTakeOutcome() {}
+
+// SimulateCounterTakes evaluates takes against the initial taken values in
+// base without mutating base. For each slot, from is max(current, tk.Floor);
+// if from >= limit it returns CounterTakesFull{Index: i}; if from+1 != tk.Want
+// it returns CounterTakesMismatch with Observed holding base of every slot
+// (len(Observed) == len(takes)). When limitOf is nil, limit is tk.Limit.
+// Otherwise it returns CounterTakesMatched{} and the final simulated values.
+func SimulateCounterTakes(takes []CounterTake, base map[string]uint64, limitOf func(key string, takeLimit uint64) uint64) (CounterTakeOutcome, map[string]uint64) {
+	if len(takes) == 0 {
+		return CounterTakesMatched{}, nil
+	}
+	sim := maps.Clone(base)
+	if sim == nil {
+		sim = make(map[string]uint64, len(takes))
+	}
+	for i, tk := range takes {
+		k := string(tk.Mark.Key)
+		limit := tk.Limit
+		if limitOf != nil {
+			limit = limitOf(k, tk.Limit)
+		}
+		from := max(sim[k], tk.Floor)
+		if from >= limit {
+			return CounterTakesFull{Index: i}, nil
+		}
+		next := from + 1
+		if next != tk.Want {
+			obs := make([]uint64, len(takes))
+			for j, ot := range takes {
+				obs[j] = base[string(ot.Mark.Key)]
+			}
+			return CounterTakesMismatch{Observed: obs}, nil
+		}
+		sim[k] = next
+	}
+	return CounterTakesMatched{}, sim
 }
 
 // Save is a number that the counter of a mark must hold in a committed entry

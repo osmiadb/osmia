@@ -5,52 +5,69 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
-type outboxPartyKind uint8
+type outboxParty interface {
+	outboxParty()
+}
 
-const (
-	outboxPartyNone outboxPartyKind = iota
-	outboxPartyShard
-	outboxPartyTenant
-)
+type outboxPartyNone struct{}
 
-type outboxPartyResult struct {
-	kind   outboxPartyKind
+func (outboxPartyNone) outboxParty() {}
+
+type outboxPartyShardState struct{}
+
+func (outboxPartyShardState) outboxParty() {}
+
+type outboxPartyTenant struct {
 	tenant keyspace.Tenant
 }
 
-func notOutboxParty([]byte) (outboxPartyResult, error) {
-	return outboxPartyResult{kind: outboxPartyNone}, nil
+func (outboxPartyTenant) outboxParty() {}
+
+func notOutboxParty([]byte) (outboxParty, error) {
+	return outboxPartyNone{}, nil
 }
 
-var outboxPartyOf = keys.NewTable(keys.Cases[func([]byte) (outboxPartyResult, error)]{
-	OutboxMeta: func(key []byte) (outboxPartyResult, error) {
+var outboxPartyOf = keys.NewTable(keys.Cases[func([]byte) (outboxParty, error)]{
+	OutboxMeta: func(key []byte) (outboxParty, error) {
 		k, err := outboxkey.DecodeOutboxMetaKey(key)
 		if err != nil {
-			return outboxPartyResult{}, err
+			return nil, err
 		}
 		switch k.Kind {
 		case outboxkey.OutboxShardStats, outboxkey.OutboxHourRefCount, outboxkey.OutboxPendingRetire:
-			return outboxPartyResult{kind: outboxPartyShard}, nil
+			return outboxPartyShardState{}, nil
 		case outboxkey.OutboxSenderStats, outboxkey.OutboxGroupStats, outboxkey.OutboxEntryKind, outboxkey.OutboxSenderHourCount,
 			outboxkey.OutboxGroupAge, outboxkey.OutboxDestIndex:
 		}
-		return outboxPartyResult{kind: outboxPartyTenant, tenant: k.Group.Src}, nil
+		return outboxPartyTenant{tenant: k.Group.Src}, nil
 	},
-	OutboxPayload: func(key []byte) (outboxPartyResult, error) {
+	OutboxPayload: func(key []byte) (outboxParty, error) {
 		_, g, _, err := outboxkey.DecodeOutboxPayloadKey(key)
-		return outboxPartyResult{kind: outboxPartyTenant, tenant: g.Src}, err
+		if err != nil {
+			return nil, err
+		}
+		return outboxPartyTenant{tenant: g.Src}, nil
 	},
-	InboxDedup: func(key []byte) (outboxPartyResult, error) {
+	InboxDedup: func(key []byte) (outboxParty, error) {
 		k, err := outboxkey.DecodeInboxDedupKey(key)
-		return outboxPartyResult{kind: outboxPartyTenant, tenant: k.Dst}, err
+		if err != nil {
+			return nil, err
+		}
+		return outboxPartyTenant{tenant: k.Dst}, nil
 	},
-	RetiredDedup: func(key []byte) (outboxPartyResult, error) {
+	RetiredDedup: func(key []byte) (outboxParty, error) {
 		_, dst, _, err := outboxkey.DecodeRetiredDedupKey(key)
-		return outboxPartyResult{kind: outboxPartyTenant, tenant: dst}, err
+		if err != nil {
+			return nil, err
+		}
+		return outboxPartyTenant{tenant: dst}, nil
 	},
 	TableRow:          notOutboxParty,
 	IndexEntry:        notOutboxParty,
@@ -84,30 +101,48 @@ var outboxPartyOf = keys.NewTable(keys.Cases[func([]byte) (outboxPartyResult, er
 })
 
 // outboxKeyParty returns the party of key, a key of EMIT ASYNC INTO, whose
-// shard holds it: the sender of an outbox_meta key of a sender, of a key of
-// a group by its age or by its receiver, and of an outbox_payload key, and
-// the receiver of an inbox_dedup and a retired_dedup key. shard is true for
-// the other outbox_meta keys of the state of the delivery on the shard,
-// which each shard but the Meta Shard can hold. ok is false when key is no
-// key of EMIT ASYNC INTO.
-func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err error) {
+// shard holds it: outboxPartyTenant for the sender of an outbox_meta key of a
+// sender, of a key of a group by its age or by its receiver, and of an
+// outbox_payload key, and for the receiver of an inbox_dedup and a
+// retired_dedup key; outboxPartyShardState for the other outbox_meta keys of
+// the state of the delivery on the shard, which each shard but the Meta Shard
+// can hold; and outboxPartyNone when key is no key of EMIT ASYNC INTO.
+func outboxKeyParty(key []byte) (outboxParty, error) {
 	kind, found := keys.KindOf(key)
 	if !found {
-		return keyspace.Tenant{}, false, false, nil
+		return outboxPartyNone{}, nil
 	}
-	res, err := outboxPartyOf.Get(kind)(key)
+	return outboxPartyOf.Get(kind)(key)
+}
+
+// checkOutboxPlacement returns the violations of SH-1 of key, a key of
+// EMIT ASYNC INTO on the shard shardID: the keys of a tenant are on the
+// Data Shard of the tenant, the keys with no tenant on the Global Shard,
+// and the other keys of the state of the delivery on any shard but the Meta
+// Shard.
+func checkOutboxPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, where string) []history.Violation {
+	party, err := outboxKeyParty(key)
 	if err != nil {
-		return keyspace.Tenant{}, false, true, err
+		return []history.Violation{ShardViolation("SH-1", "shard %q (%s) has the key %x of EMIT ASYNC INTO, which does not decode: %v", shardID, where, key, err)}
 	}
-	switch res.kind {
+	var vs []history.Violation
+	switch p := party.(type) {
 	case outboxPartyNone:
-		return keyspace.Tenant{}, false, false, nil
-	case outboxPartyShard:
-		return keyspace.Tenant{}, true, true, nil
+	case outboxPartyShardState:
+		if shardID == shardmap.MetaID {
+			vs = append(vs, ShardViolation("SH-1", "the key %x of the state of the delivery of EMIT ASYNC INTO is on %q (%s)", key, shardID, where))
+		}
 	case outboxPartyTenant:
-		return res.tenant, false, true, nil
+		want := shardmap.GlobalID
+		tenantID, hasTenant := p.tenant.ID()
+		if hasTenant {
+			want = sm.ShardForTenant(p.tenant.TypeID(), tenantID)
+		}
+		if shardID != want {
+			vs = append(vs, ShardViolation("SH-1", "the key %x of EMIT ASYNC INTO %s is on shard %q (%s), want %q", key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want))
+		}
 	}
-	return keyspace.Tenant{}, false, false, nil
+	return vs
 }
 
 func skipColumnarTenant([]byte, ids.TenantTypeID) (opt.Val[keyspace.Tenant], error) {

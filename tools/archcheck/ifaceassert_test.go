@@ -27,6 +27,11 @@ func (*Concrete) node()    {}
 func (*Concrete) Pos() int { return 0 }
 func (*Concrete) stmt()    {}
 
+type Other struct{}
+
+func (*Other) node()    {}
+func (*Other) Pos() int { return 0 }
+
 // Non-sealed interfaces (no unexported 0-arg 0-result marker).
 type Plain interface{ Run() }
 type Cap interface{ Run(); Extra() }
@@ -128,6 +133,50 @@ func badAnyAndGeneric[T any, S Node](x any, n Node) {
 	_ = n.(S)
 }
 
+type ConcreteSet interface {
+	*Concrete | *Other
+	Node
+}
+
+func As[T any](x any) (T, bool) {
+	v, ok := x.(T)
+	return v, ok
+}
+
+func Narrow[T interface {
+	error
+	Run()
+}](x error) (T, bool) {
+	v, ok := x.(T)
+	return v, ok
+}
+
+func MixedUnion[T interface{ *Concrete | any }](x any) (T, bool) {
+	v, ok := x.(T)
+	return v, ok
+}
+
+func TypeSwitchTP[T any](x any) {
+	switch x.(type) {
+	case T:
+	}
+}
+
+func ConcreteUnion[T interface{ *Concrete | *Other }](x any) (T, bool) {
+	v, ok := x.(T)
+	return v, ok
+}
+
+func EmbeddedConcreteUnion[T ConcreteSet](x any) (T, bool) {
+	v, ok := x.(T)
+	return v, ok
+}
+
+func SingleConcrete[T interface{ *Concrete }](x any) (T, bool) {
+	v, ok := x.(T)
+	return v, ok
+}
+
 func badAnonymous(x any) {
 	_ = x.(interface{ Run() })
 	switch x.(type) {
@@ -189,6 +238,10 @@ func okAllowed(s AllowSrc) {
 	_ = s.(AllowDst)
 	_ = union.Node(nil)
 }
+
+func okAllowedTP[S AllowSrc](s AllowSrc) S {
+	return s.(S)
+}
 `)
 
 	// Non-anonymous interface-to-interface assertions in tests/helpers are allowed,
@@ -228,6 +281,12 @@ func helperCheck(p union.Plain) {
 			why:  "test allowlist entry",
 		},
 		{
+			file: "internal/caller/allowed.go",
+			src:  "internal/caller.AllowSrc",
+			dst:  "S",
+			why:  "test type-param allowlist entry",
+		},
+		{
 			file: "internal/caller/missing.go",
 			src:  "internal/caller.AllowSrc",
 			dst:  "internal/caller.AllowDst",
@@ -249,31 +308,36 @@ func helperCheck(p union.Plain) {
 		"internal/caller/caller.go:26: interface-to-interface assertion from internal/caller.ForeignEmbed to internal/caller.ForeignSub",
 		"internal/caller/fakegen.go:8: interface-to-interface assertion from internal/union.Plain to internal/union.Cap",
 		"internal/union/union.go:100: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:101: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:102: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:103: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:103: assertion from any to non-empty interface internal/union.Stmt",
+		"internal/union/union.go:105: assertion from any to non-empty interface internal/union.Cap",
 		"internal/union/union.go:106: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:107: assertion from any to non-empty interface internal/union.Cap",
 		"internal/union/union.go:108: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:111: assertion from any to non-empty interface internal/union.Cap",
 		"internal/union/union.go:113: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:115: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:121: type assertion or type-switch case uses a non-empty anonymous interface",
-		"internal/union/union.go:123: type assertion or type-switch case uses a non-empty anonymous interface",
-		"internal/union/union.go:126: type assertion or type-switch case uses a non-empty anonymous interface",
-		"internal/union/union.go:60: interface-to-interface assertion from internal/union.Plain to internal/union.Cap",
-		"internal/union/union.go:62: interface-to-interface assertion from internal/union.Plain to internal/union.Cap",
-		"internal/union/union.go:64: interface-to-interface assertion from internal/union.Node to internal/union.SideCap",
-		"internal/union/union.go:65: interface-to-interface assertion from internal/union.ExportedMarker to internal/union.ExportedSub",
-		"internal/union/union.go:66: interface-to-interface assertion from internal/union.ParamMarker to internal/union.ParamSub",
-		"internal/union/union.go:67: interface-to-interface assertion from internal/union.ResultMarker to internal/union.ResultSub",
-		"internal/union/union.go:74: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:75: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:118: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:120: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:122: assertion from internal/union.Node to non-concrete type parameter S",
+		"internal/union/union.go:131: assertion from any to non-concrete type parameter T",
+		"internal/union/union.go:139: assertion from error to non-concrete type parameter T",
+		"internal/union/union.go:144: assertion from any to non-concrete type parameter T",
+		"internal/union/union.go:150: assertion from any to non-concrete type parameter T",
+		"internal/union/union.go:170: type assertion or type-switch case uses a non-empty anonymous interface",
+		"internal/union/union.go:172: type assertion or type-switch case uses a non-empty anonymous interface",
+		"internal/union/union.go:175: type assertion or type-switch case uses a non-empty anonymous interface",
+		"internal/union/union.go:65: interface-to-interface assertion from internal/union.Plain to internal/union.Cap",
+		"internal/union/union.go:67: interface-to-interface assertion from internal/union.Plain to internal/union.Cap",
+		"internal/union/union.go:69: interface-to-interface assertion from internal/union.Node to internal/union.SideCap",
+		"internal/union/union.go:70: interface-to-interface assertion from internal/union.ExportedMarker to internal/union.ExportedSub",
+		"internal/union/union.go:71: interface-to-interface assertion from internal/union.ParamMarker to internal/union.ParamSub",
+		"internal/union/union.go:72: interface-to-interface assertion from internal/union.ResultMarker to internal/union.ResultSub",
 		"internal/union/union.go:79: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:81: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:85: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:89: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:93: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:95: assertion from any to non-empty interface internal/union.Cap",
-		"internal/union/union.go:98: assertion from any to non-empty interface internal/union.Stmt",
+		"internal/union/union.go:80: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:84: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:86: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:90: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:94: assertion from any to non-empty interface internal/union.Cap",
+		"internal/union/union.go:98: assertion from any to non-empty interface internal/union.Cap",
 		"test/suite/suite.go:12: type assertion or type-switch case uses a non-empty anonymous interface",
 		"test/suite/suite.go:7: type assertion or type-switch case uses a non-empty anonymous interface",
 		"test/suite/suite.go:9: type assertion or type-switch case uses a non-empty anonymous interface",

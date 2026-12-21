@@ -352,14 +352,6 @@ func streamTenant(k keys.Kind, key []byte) (keyspace.Tenant, error) {
 	return streamTenantDecoders.Get(k)(k, key)
 }
 
-// streamShards returns the shards that hold the keys of the kind k of a
-// Stream in [lower, upper): the Data Shard of one tenant when the range is
-// in the span of that tenant, or none for a view of ShardViews whose shard
-// is another, the Data Shards for a CROSS TENANT query, which reads no event
-// with no tenant, Shard 0 when it is in the span of the events with no
-// tenant or in the per-tenant state of a Consumer with no tenant, and Shard
-// 0 and every Data Shard otherwise (including the keys of the state of the
-// shard of a Consumer). Each shard is once in the result.
 func noNoTenantRange([]byte, []byte) bool { return false }
 
 var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
@@ -398,6 +390,14 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	ControlState:      noNoTenantRange,
 })
 
+// streamShards returns the shards that hold the keys of the kind k of a
+// Stream in [lower, upper): the Data Shard of one tenant when the range is
+// in the span of that tenant, or none for a view of ShardViews whose shard
+// is another, the Data Shards for a CROSS TENANT query, which reads no event
+// with no tenant, Shard 0 when it is in the span of the events with no
+// tenant or in the per-tenant state of a Consumer with no tenant, and Shard
+// 0 and every Data Shard otherwise (including the keys of the state of the
+// shard of a Consumer). Each shard is once in the result.
 func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
 	if kt, single := singleTenantRange(k, lower, upper, 0); single {
 		return mv.viewShards(kt)

@@ -11,10 +11,9 @@ import (
 
 func (aggregates) ApproxCountDistinct(functions.Signature) aggregateKernel {
 	return func(*call) (accumulatorSpec, error) {
-		return newAccumulatorSpec(
+		return mergeableSpec(
 			func() *distinctSketch { return new(distinctSketch) },
-			true,
-			typedMerger[*distinctSketch]{fn: (*distinctSketch).merge},
+			(*distinctSketch).merge,
 		), nil
 	}
 }
@@ -58,7 +57,7 @@ func (s *distinctSketch) merge(o *distinctSketch) error {
 	return nil
 }
 
-func (s *distinctSketch) keptBytes() int { return s.h.KeptBytes() }
+func (s *distinctSketch) kept() keptReport { return keptByteCount(s.h.KeptBytes()) }
 
 // approxPercentileKernel returns the kernel of approx_percentile(x, p),
 // whose state is the histogram of each value of x as the FLOAT64 that
@@ -69,10 +68,9 @@ func approxPercentileKernel(toFloat func(types.Value) float64) aggregateKernel {
 		if err != nil {
 			return accumulatorSpec{}, err
 		}
-		return newAccumulatorSpec(
+		return mergeableSpec(
 			func() *percentileSketch { return &percentileSketch{p: p, toFloat: toFloat, call: c} },
-			true,
-			typedMerger[*percentileSketch]{fn: (*percentileSketch).merge},
+			(*percentileSketch).merge,
 		), nil
 	}
 }
@@ -102,4 +100,4 @@ func (s *percentileSketch) merge(o *percentileSketch) error {
 	return nil
 }
 
-func (s *percentileSketch) keptBytes() int { return s.h.KeptBytes() }
+func (s *percentileSketch) kept() keptReport { return keptByteCount(s.h.KeptBytes()) }

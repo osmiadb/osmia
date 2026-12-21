@@ -46,7 +46,7 @@ var legacyFileLOC = map[string]int{
 	"test/harness/check/consumercheck/consumercheck.go": 3162,
 	"test/harness/check/outboxcheck/outboxcheck.go":     1203,
 	"test/harness/check/scenes.go":                      1676,
-	"test/harness/check/shardcheck.go":                  1241,
+	"test/harness/check/shardcheck.go":                  1212,
 	"test/harness/check/sharedcheck/sharedcheck.go":     1818,
 	"test/harness/check/streamcheck/streamcheck.go":     1776,
 	"test/harness/check/txcheck.go":                     3732,

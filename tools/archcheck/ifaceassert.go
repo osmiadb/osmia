@@ -46,6 +46,12 @@ var ifaceAssertAllowlist = []ifaceAssertAllowEntry{
 		why:  "standard library multi-child error tree unwrapper",
 	},
 	{
+		file: "internal/queryprocessor/sql/bind/statements.go",
+		src:  "internal/queryprocessor/sql/syntax.Statement",
+		dst:  "S",
+		why:  "dispatches each statement kind to the binder method taking its concrete syntax tree type",
+	},
+	{
 		file: "internal/queryprocessor/sql/exec/group_scatter.go",
 		src:  "internal/queryprocessor/sql/exec.ReadContext",
 		dst:  "internal/queryprocessor/sql/exec.ShardedTxn",
@@ -68,6 +74,12 @@ var ifaceAssertAllowlist = []ifaceAssertAllowEntry{
 		src:  "any",
 		dst:  "google.golang.org/protobuf/reflect/protoreflect.ProtoMessage",
 		why:  "connect.ServerStream.Receive accepts any in connectrpc",
+	},
+	{
+		file: "internal/storage/filepool/filepool.go",
+		src:  "io.Closer",
+		dst:  "F",
+		why:  "stores open files of heterogeneous caller types including interfaces such as vfs.File in one shared LRU pool",
 	},
 }
 
@@ -147,7 +159,12 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 		if !prod {
 			return
 		}
-		if _, isTP := dst.(*types.TypeParam); isTP || !isNonEmptyInterface(dst) {
+		dstTP, isDstTP := dst.(*types.TypeParam)
+		if isDstTP {
+			if isStrictlyConcreteTypeParam(dstTP) {
+				return
+			}
+		} else if !isNonEmptyInterface(dst) {
 			return
 		}
 
@@ -158,7 +175,7 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 		rawSrc = types.Unalias(rawSrc)
 
 		if isNonEmptyInterface(rawSrc) {
-			if isSamePackageSealedUnion(rawSrc, dst) {
+			if !isDstTP && isSamePackageSealedUnion(rawSrc, dst) {
 				return
 			}
 			srcName, dstName := relTypeName(rawSrc), relTypeName(dst)
@@ -167,18 +184,26 @@ func checkIfaceAssertsFile(lf loadedFile, prod bool, allowed map[ifaceAssertKey]
 				used[k] = true
 				return
 			}
+			if isDstTP {
+				add(pos, fmt.Sprintf("assertion from %s to non-concrete type parameter %s is forbidden; constrain %s to concrete types or use a sealed union marker", srcName, dstName, dstName))
+				return
+			}
 			add(pos, fmt.Sprintf("interface-to-interface assertion from %s to %s is forbidden; add a method or sealed union marker", srcName, dstName))
 			return
 		}
 
-		_, isTP := rawSrc.(*types.TypeParam)
-		if !isTP && !isEmptyInterface(rawSrc) {
+		_, isSrcTP := rawSrc.(*types.TypeParam)
+		if !isSrcTP && !isEmptyInterface(rawSrc) {
 			return
 		}
 		srcName, dstName := relTypeName(rawSrc), relTypeName(dst)
 		k := ifaceAssertKey{file: lf.relFile, src: srcName, dst: dstName}
 		if _, ok := allowed[k]; ok {
 			used[k] = true
+			return
+		}
+		if isDstTP {
+			add(pos, fmt.Sprintf("assertion from %s to non-concrete type parameter %s is forbidden; constrain %s to concrete types or use a typed contract", srcName, dstName, dstName))
 			return
 		}
 		add(pos, fmt.Sprintf("assertion from %s to non-empty interface %s is forbidden; use a typed contract or sealed union marker", srcName, dstName))
@@ -269,6 +294,53 @@ func isNonEmptyInterface(t types.Type) bool {
 	}
 	iface, ok := types.Unalias(t).Underlying().(*types.Interface)
 	return ok && iface.NumMethods() > 0
+}
+
+// isStrictlyConcreteTypeParam reports whether tp's constraint restricts its
+// type set strictly to non-interface concrete types (via an explicit concrete
+// embedded type or a union whose every term is a non-interface type).
+func isStrictlyConcreteTypeParam(tp *types.TypeParam) bool {
+	iface, ok := types.Unalias(tp.Constraint()).Underlying().(*types.Interface)
+	if !ok {
+		return false
+	}
+	return isStrictlyConcreteInterface(iface, map[*types.Interface]bool{})
+}
+
+func isStrictlyConcreteInterface(iface *types.Interface, seen map[*types.Interface]bool) bool {
+	if seen[iface] {
+		return false
+	}
+	seen[iface] = true
+	for i := range iface.NumEmbeddeds() {
+		emb := types.Unalias(iface.EmbeddedType(i))
+		if sub, ok := emb.Underlying().(*types.Interface); ok {
+			if isStrictlyConcreteInterface(sub, seen) {
+				return true
+			}
+			continue
+		}
+		if u, ok := emb.(*types.Union); ok {
+			if u.Len() == 0 {
+				continue
+			}
+			allConcrete := true
+			for j := range u.Len() {
+				if types.IsInterface(u.Term(j).Type()) {
+					allConcrete = false
+					break
+				}
+			}
+			if allConcrete {
+				return true
+			}
+			continue
+		}
+		if !types.IsInterface(emb) {
+			return true
+		}
+	}
+	return false
 }
 
 // isSamePackageSealedUnion reports whether src and dst are named interfaces

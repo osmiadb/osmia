@@ -21,13 +21,34 @@ import (
 // of the aggregate over one group of rows.
 type aggregateKernel func(c *call) (accumulatorSpec, error)
 
-// accumulatorSpec pairs an accumulator factory with whether its state keeps
-// argument values and how partial states merge.
+// accumulatorSpec holds an accumulator factory, whether its state keeps
+// argument values, and how partial states merge.
 type accumulatorSpec struct {
 	start func() accumulator
 	keeps bool
 	merge mergeMode
 }
+
+// mergeableAccumulator is the closed set of concrete accumulator types whose
+// partial states merge.
+type mergeableAccumulator interface {
+	accumulator
+	*percentile | *counter | *exactSum | *fixedExtreme | *distinctSketch | *percentileSketch
+}
+
+// keptReport binds whether an accumulator keeps argument values to the byte
+// count of those values so the two cannot disagree.
+type keptReport interface {
+	kept() (bytes int, keeps bool)
+}
+
+type noKeptValues struct{}
+
+func (noKeptValues) kept() (int, bool) { return 0, false }
+
+type keptByteCount int
+
+func (n keptByteCount) kept() (int, bool) { return int(n), true }
 
 type mergeMode interface {
 	merger() (Merger, bool)
@@ -37,7 +58,7 @@ type unmergeable struct{}
 
 func (unmergeable) merger() (Merger, bool) { return Merger{}, false }
 
-type typedMerger[T accumulator] struct {
+type typedMerger[T mergeableAccumulator] struct {
 	fn func(dst, src T) error
 }
 
@@ -47,11 +68,21 @@ func (m typedMerger[T]) merger() (Merger, bool) {
 	}}, true
 }
 
-func newAccumulatorSpec[T accumulator](start func() T, keeps bool, merge mergeMode) accumulatorSpec {
+func mergeableSpec[T mergeableAccumulator](start func() T, fn func(dst, src T) error) accumulatorSpec {
+	_, keeps := start().kept().kept()
 	return accumulatorSpec{
 		start: func() accumulator { return start() },
 		keeps: keeps,
-		merge: merge,
+		merge: typedMerger[T]{fn: fn},
+	}
+}
+
+func unmergeableSpec[T accumulator](start func() T) accumulatorSpec {
+	_, keeps := start().kept().kept()
+	return accumulatorSpec{
+		start: func() accumulator { return start() },
+		keeps: keeps,
+		merge: unmergeable{},
 	}
 }
 
@@ -68,9 +99,9 @@ type accumulator interface {
 	// result returns the value of the function over the values that add
 	// took, of the type of the call.
 	result() (types.Value, error)
-	// keptBytes returns the size of values kept by the state, or 0 when it
-	// keeps no values of its argument.
-	keptBytes() int
+	// kept reports whether the state keeps values of its argument and their
+	// byte size.
+	kept() keptReport
 }
 
 // aggregates holds the kernels of the signatures of the aggregate functions.
@@ -185,7 +216,8 @@ func (s *State) Add(v types.Value, env *Env) error {
 // approx_count_distinct and approx_percentile.
 func (s *State) KeptBytes() int {
 	if s.took {
-		return s.acc.keptBytes()
+		n, _ := s.acc.kept().kept()
+		return n
 	}
 	return 0
 }
@@ -324,10 +356,9 @@ func percentileKernel(toFloat func(types.Value) float64) aggregateKernel {
 		if err != nil {
 			return accumulatorSpec{}, err
 		}
-		return newAccumulatorSpec(
+		return mergeableSpec(
 			func() *percentile { return &percentile{p: p, toFloat: toFloat} },
-			true,
-			typedMerger[*percentile]{fn: (*percentile).merge},
+			(*percentile).merge,
 		), nil
 	}
 }
@@ -377,8 +408,8 @@ func (s *percentile) result() (types.Value, error) {
 	return types.Float64Value((1-f)*a + f*b), nil
 }
 
-// keptBytes counts 8 bytes for each value that the state keeps.
-func (s *percentile) keptBytes() int { return 8 * len(s.values) }
+// kept reports 8 bytes for each value that the state keeps.
+func (s *percentile) kept() keptReport { return keptByteCount(8 * len(s.values)) }
 
 func (s *percentile) merge(o *percentile) error {
 	s.values = append(s.values, o.values...)
@@ -390,14 +421,14 @@ func (aggregates) Max(functions.Signature) aggregateKernel { return extremeKerne
 
 // counting is the kernel of count: it counts the values that it takes.
 func counting(*call) (accumulatorSpec, error) {
-	return newAccumulatorSpec(func() *counter { return new(counter) }, false, typedMerger[*counter]{fn: (*counter).merge}), nil
+	return mergeableSpec(func() *counter { return new(counter) }, (*counter).merge), nil
 }
 
 type counter struct{ n int64 }
 
 func (s *counter) add(types.Value, *Env) error  { s.n++; return nil }
 func (s *counter) result() (types.Value, error) { return types.Int64Value(s.n), nil }
-func (*counter) keptBytes() int                 { return 0 }
+func (*counter) kept() keptReport               { return noKeptValues{} }
 func (s *counter) merge(o *counter) error       { s.n += o.n; return nil }
 
 // exactKernel returns the kernel of sum or avg of INT64, UINT64, or DECIMAL.
@@ -407,10 +438,9 @@ func (s *counter) merge(o *counter) error       { s.n += o.n; return nil }
 // c, and whether its type holds it.
 func exactKernel(out func(c *call, s *exactSum) (types.Value, bool)) aggregateKernel {
 	return func(c *call) (accumulatorSpec, error) {
-		return newAccumulatorSpec(
+		return mergeableSpec(
 			func() *exactSum { return &exactSum{call: c, out: out} },
-			false,
-			typedMerger[*exactSum]{fn: (*exactSum).merge},
+			(*exactSum).merge,
 		), nil
 	}
 }
@@ -444,7 +474,7 @@ func (s *exactSum) add(v types.Value, _ *Env) error {
 	return nil
 }
 
-func (*exactSum) keptBytes() int { return 0 }
+func (*exactSum) kept() keptReport { return noKeptValues{} }
 
 func (s *exactSum) merge(o *exactSum) error {
 	s.sum.Merge(o.sum)
@@ -474,10 +504,8 @@ func mean(c *call, s *exactSum) (types.Value, bool) {
 func floatKernel(avg bool) aggregateKernel {
 	return func(c *call) (accumulatorSpec, error) {
 		where := site{what: dberr.Sprintf("the function %s", dberr.IdentOf(c.fn)), at: c.at, typ: c.typ}
-		return newAccumulatorSpec(
+		return unmergeableSpec(
 			func() *floatSum { return &floatSum{avg: avg, where: where} },
-			false,
-			unmergeable{},
 		), nil
 	}
 }
@@ -499,7 +527,7 @@ func (s *floatSum) add(v types.Value, _ *Env) error {
 	return nil
 }
 
-func (*floatSum) keptBytes() int { return 0 }
+func (*floatSum) kept() keptReport { return noKeptValues{} }
 
 func (s *floatSum) result() (types.Value, error) {
 	if s.avg {
@@ -515,16 +543,13 @@ func (s *floatSum) result() (types.Value, error) {
 func extremeKernel(want int) aggregateKernel {
 	return func(c *call) (accumulatorSpec, error) {
 		if account.FixedSize(c.typ) {
-			return newAccumulatorSpec(
+			return mergeableSpec(
 				func() *fixedExtreme { return &fixedExtreme{extreme{want: want}} },
-				true,
-				typedMerger[*fixedExtreme]{fn: (*fixedExtreme).merge},
+				(*fixedExtreme).merge,
 			), nil
 		}
-		return newAccumulatorSpec(
+		return unmergeableSpec(
 			func() *extreme { return &extreme{want: want} },
-			true,
-			unmergeable{},
 		), nil
 	}
 }
@@ -549,7 +574,7 @@ func (s *extreme) add(v types.Value, env *Env) error {
 
 func (s *extreme) result() (types.Value, error) { return s.v, nil }
 
-func (s *extreme) keptBytes() int { return account.ValueMemorySize(s.v) }
+func (s *extreme) kept() keptReport { return keptByteCount(account.ValueMemorySize(s.v)) }
 
 // fixedExtreme is the state of min or max over the values of a type of
 // account.FixedSize, which merges.

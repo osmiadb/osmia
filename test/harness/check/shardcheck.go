@@ -64,35 +64,6 @@ func isShardStreamKey(key []byte) bool {
 	return false
 }
 
-// checkOutboxPlacement returns the violations of SH-1 of key, a key of
-// EMIT ASYNC INTO on the shard shardID: the keys of a tenant are on the
-// Data Shard of the tenant, the keys with no tenant on the Global Shard,
-// and the other keys of the state of the delivery on any shard but the Meta
-// Shard.
-func checkOutboxPlacement(sm shardmap.Map, shardID ids.ShardID, key []byte, where string) []history.Violation {
-	party, shard, ok, err := outboxKeyParty(key)
-	switch {
-	case !ok:
-		return nil
-	case err != nil:
-		return []history.Violation{ShardViolation("SH-1", "shard %q (%s) has the key %x of EMIT ASYNC INTO, which does not decode: %v", shardID, where, key, err)}
-	case shard:
-		if shardID == shardmap.MetaID {
-			return []history.Violation{ShardViolation("SH-1", "the key %x of the state of the delivery of EMIT ASYNC INTO is on %q (%s)", key, shardID, where)}
-		}
-		return nil
-	}
-	want := shardmap.GlobalID
-	tenantID, hasTenant := party.ID()
-	if hasTenant {
-		want = sm.ShardForTenant(party.TypeID(), tenantID)
-	}
-	if shardID != want {
-		return []history.Violation{ShardViolation("SH-1", "the key %x of EMIT ASYNC INTO %s is on shard %q (%s), want %q", key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want)}
-	}
-	return nil
-}
-
 // consumerShardKeyTenant returns the tenant that key names after its mark,
 // when key is a key of the state of a Consumer with the prefix of no tenant
 // that belongs to a tenant: the key of the oldest event of the DLQ of the

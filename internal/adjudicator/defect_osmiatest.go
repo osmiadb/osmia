@@ -14,17 +14,17 @@ import (
 // forgetQueue deletes only the events of t, a tenant of c, that wait for a
 // delivery in the band in the Stream, as a SEEK with defectSeekKeepsReceipts
 // does: the events in process keep their state and their deadlines.
-func (d *consumerDecider) forgetQueue(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
+func (s *consumerSeeker) forgetQueue(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
 	span, err := consumerkey.ConsumerPendingSpan(c.id, t.tenant, consumerkey.BandInStream)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
 	t.pending(consumerkey.BandInStream).Truncate()
 	t.scans[pendingWindow] = nil
-	d.kv.ClearRange(span)
+	s.core.kv.ClearRange(span)
 	t.stats.InStream.PendingCount, t.stats.InStream.OldestPendingAt = 0, 0
 	part := string(t.part)
-	c.skips[part], c.touched[part], c.notify = nil, true, true
+	c.delivery.skips[part], c.changes.touched[part], c.delivery.notify = nil, true, true
 	return kvstage.Ready(struct{}{})
 }
 
@@ -33,12 +33,12 @@ func (d *consumerDecider) forgetQueue(c *runConsumer, t *runCTenant) kvstage.Ste
 // kept the state of the events in process, so the backfill does not give
 // them again. It returns Missing when the run does not have the state of
 // the event.
-func (d *consumerDecider) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) kvstage.Step[bool] {
+func (s *consumerSeeker) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) kvstage.Step[bool] {
 	inflight, err := consumerkey.ConsumerInflightKey(c.id, t.tenant, id)
 	if err != nil {
 		return kvstage.Fault[bool](err)
 	}
-	v, ab, ok := d.kv.Lookup(inflight).Unwrap()
+	v, ab, ok := s.core.kv.Lookup(inflight).Unwrap()
 	if !ok {
 		return ab.Into[bool]()
 	}
@@ -49,12 +49,12 @@ func (d *consumerDecider) keptInProcess(c *runConsumer, t *runCTenant, id [16]by
 // band b with the record f, wait for a redelivery that is due at once, in
 // place of the ACK that ends its delivery, with defectRedeliversAcked. old
 // is the record before the settlement.
-func (d *consumerDecider) redeliverAcked(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
-	f.State, f.DueAt = consumerkey.StateRetryWaiting, d.now
-	if _, ab, ok := d.putActive(c, t, b, id, f, old).Unwrap(); !ok {
+func (s *consumerSettler) redeliverAcked(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
+	f.State, f.DueAt = consumerkey.StateRetryWaiting, s.core.now
+	if _, ab, ok := s.core.putActive(c, t, b, id, f, old).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	c.notify = true
+	c.delivery.notify = true
 	return kvstage.Ready(struct{}{})
 }
 

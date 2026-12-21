@@ -25,12 +25,22 @@ const faultExpiryHold = "delivery_expiry_hold"
 // expiryHeld reports whether faultExpiryHold is on.
 func expiryHeld() bool { return testport.Enabled && testport.Fault(testport.Clock, faultExpiryHold) }
 
+// consumerSettler decides ACK/NAK/TERM/DEFER/EXTEND settlements and
+// delivery/DLQ expiry sweeps during a run.
+//
+//exhaustruct:enforce
+type consumerSettler struct {
+	core  *consumerDecider
+	holds *consumerHolds
+	dlq   *consumerDLQ
+}
+
 // settled records that the event of the record f of t, a tenant of c, in
 // the band b, which removeActive deleted, is completed: the Queue or the
 // band out of the Stream lets go of it, and its
 // position is deleted when nothing holds it any longer. An event that came
 // back from the DLQ leaves the bytes that the limits of the DLQ count.
-func (r *consumerDecider) settled(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, f consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
+func (s *consumerSettler) settled(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, f consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
 	switch {
 	case b == consumerkey.BandOutOfStream:
 		size := uint64(f.Event.Size)
@@ -39,24 +49,24 @@ func (r *consumerDecider) settled(c *runConsumer, t *runCTenant, b consumerkey.C
 		}
 		t.stats.OutOfStreamBytes -= size
 		c.meta.ShardOutOfStreamBytes -= size
-		free, ab, ok := r.release(c, t, consumerkey.HeldByOutOfStream, uint64(f.Event.Pos)).Unwrap()
+		free, ab, ok := s.holds.release(c, t, consumerkey.HeldByOutOfStream, uint64(f.Event.Pos)).Unwrap()
 		if !ok {
 			return ab.Into[struct{}]()
 		}
-		r.putMeta(c)
-		r.putCStats(c, t)
+		s.core.putMeta(c)
+		s.core.putCStats(c, t)
 		if !free {
 			return kvstage.Ready(struct{}{})
 		}
-		return r.freePos(c, t, f.Event)
-	case c.queue:
-		return r.queueLeave(c, t, f.Event, true)
+		return s.core.str.freePos(c.id, c.def.Stream, c.def.IsQueue, t.tenant, f.Event)
+	case c.def.IsQueue:
+		return s.core.queueLeave(c, t, f.Event, true)
 	case f.FromRedrive:
-		if err := r.dropRedriven(c, t, f.Event); err != nil {
+		if err := s.holds.dropRedriven(c, t, f.Event); err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
-		r.putMeta(c)
-		r.putCStats(c, t)
+		s.core.putMeta(c)
+		s.core.putCStats(c, t)
 	}
 	return kvstage.Ready(struct{}{})
 }
@@ -110,8 +120,8 @@ func receiptInvalid() error {
 // delivery, or has another token or another SEEK epoch than the receipt. An
 // extension fails with VALUE_OUT_OF_RANGE when the new deadline is after
 // op.LatestMicros.
-func (r *consumerDecider) settle(op commitrequest.ConsumerSettle) kvstage.Step[struct{}] {
-	c, step := r.consumerOf(op.Consumer, op.Stream)
+func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[struct{}] {
+	c, step := s.core.consumerOf(op.Consumer, op.Stream)
 	found, ab, ok := step.Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
@@ -119,14 +129,14 @@ func (r *consumerDecider) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 	if !found || c.sched.dropFence.Active() || !c.metaHas {
 		return kvstage.Fault[struct{}](receiptInvalid())
 	}
-	t, ab, ok := r.ctenant(c, op.Tenant).Unwrap()
+	t, ab, ok := s.core.ctenant(c, op.Tenant).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
 	if !t.has {
 		return kvstage.Fault[struct{}](receiptInvalid())
 	}
-	f, b, step := r.activeOf(c, t, op.EventID)
+	f, b, step := s.core.activeOf(c, t, op.EventID)
 	found, ab, ok = step.Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
@@ -134,7 +144,7 @@ func (r *consumerDecider) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 	switch {
 	case !found || !f.Delivering() || f.Token != op.Token || uint64(f.ReceiptSeekEpoch) != op.SeekEpoch:
 		return kvstage.Fault[struct{}](receiptInvalid())
-	case f.DueAt <= r.now && !defectOn(defectAckAfterExpiry):
+	case f.DueAt <= s.core.now && !defectOn(defectAckAfterExpiry):
 		return kvstage.Fault[struct{}](receiptInvalid())
 	}
 	if op.Reason.IsSome() && op.Action != commitrequest.SettleAck && op.Action != commitrequest.SettleExtend {
@@ -145,47 +155,47 @@ func (r *consumerDecider) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 	case commitrequest.SettleAck:
 		c.counts.Acked++
 		if defectOn(defectRedeliversAcked) {
-			return r.redeliverAcked(c, t, b, op.EventID, f, &old)
+			return s.redeliverAcked(c, t, b, op.EventID, f, &old)
 		}
-		if _, ab, ok := r.removeActive(c, t, b, op.EventID, f).Unwrap(); !ok {
+		if _, ab, ok := s.core.removeActive(c, t, b, op.EventID, f).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		return r.settled(c, t, b, f)
+		return s.settled(c, t, b, f)
 	case commitrequest.SettleTerm:
 		c.counts.Termed++
-		return r.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterTerm)
+		return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterTerm)
 	case commitrequest.SettleNak:
 		c.counts.Naked++
 		if f.DeliverCount >= c.def.MaxDeliver {
-			return r.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDeliver)
+			return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDeliver)
 		}
 		delay, ok := op.Delay.Get()
 		if !ok {
 			delay = backoff(c.def, f.DeliverCount, jitter)
 		}
-		f.State, f.DueAt = consumerkey.StateRetryWaiting, r.now.Add(delay)
-		if _, ab, ok := r.putActive(c, t, b, op.EventID, f, &old).Unwrap(); !ok {
+		f.State, f.DueAt = consumerkey.StateRetryWaiting, s.core.now.Add(delay)
+		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		r.notifyWaiting(c, delay)
+		s.notifyWaiting(c, delay)
 	case commitrequest.SettleDefer:
 		c.counts.Deferred++
 		if f.DeferCount >= c.def.MaxDefer {
-			return r.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDefer)
+			return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDefer)
 		}
 		f.DeferCount++
 		delay, _ := op.Delay.Get()
-		f.State, f.DueAt = consumerkey.StateDeferred, r.now.Add(delay)
-		if _, ab, ok := r.putActive(c, t, b, op.EventID, f, &old).Unwrap(); !ok {
+		f.State, f.DueAt = consumerkey.StateDeferred, s.core.now.Add(delay)
+		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		r.notifyWaiting(c, delay)
+		s.notifyWaiting(c, delay)
 	case commitrequest.SettleExtend:
-		if f.AckWaitMicros > ids.DurationMicros(op.LatestMicros-r.now) {
+		if f.AckWaitMicros > ids.DurationMicros(op.LatestMicros-s.core.now) {
 			return kvstage.Fault[struct{}](dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the ack_wait of the delivery is after the end of the range of TIMESTAMP, so the delivery has no deadline"))
 		}
-		f.DueAt = r.now.Add(f.AckWaitMicros)
-		return r.putActive(c, t, b, op.EventID, f, &old)
+		f.DueAt = s.core.now.Add(f.AckWaitMicros)
+		return s.core.putActive(c, t, b, op.EventID, f, &old)
 	default:
 		return kvstage.Fault[struct{}](fmt.Errorf("a settlement has the action %d, which has no meaning", op.Action))
 	}
@@ -199,16 +209,16 @@ func (r *consumerDecider) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 // the shard were at the cap of the shard: the other limits count the events
 // in process, which the waiting event still is. The run left the time at
 // which the event becomes due.
-func (r *consumerDecider) notifyWaiting(c *runConsumer, delay ids.DurationMicros) {
-	if delay <= 0 || c.meta.ShardDeliveringCount == r.cons.maxShardInflight-1 {
-		c.notify = true
+func (s *consumerSettler) notifyWaiting(c *runConsumer, delay ids.DurationMicros) {
+	if delay <= 0 || c.meta.ShardDeliveringCount == s.core.cons.maxShardInflight-1 {
+		c.delivery.notify = true
 	}
 }
 
 // expireDeliveries ends the deliveries of c whose ack_wait passed, at most
 // limit of them: each waits for a redelivery after the backoff of its
 // deliveries, or moves to the DLQ when its deliveries reached max_deliver.
-func (r *consumerDecider) expireDeliveries(c *runConsumer, limit int) kvstage.Step[struct{}] {
+func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.Step[struct{}] {
 	expired := c.sched.expired
 	if len(expired) > limit {
 		expired = expired[:limit]
@@ -224,7 +234,7 @@ func (r *consumerDecider) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
-		t, ab, okT := kvstage.Gather(&g, r.ctenant(c, tenant))
+		t, ab, okT := kvstage.Gather(&g, s.core.ctenant(c, tenant))
 		if !okT {
 			if ab.IsFault() {
 				return ab.Into[struct{}]()
@@ -235,12 +245,12 @@ func (r *consumerDecider) expireDeliveries(c *runConsumer, limit int) kvstage.St
 			if err != nil {
 				return kvstage.Fault[struct{}](err)
 			}
-			if _, ab, ok := kvstage.Gather(&g, r.kv.Lookup(key)); !ok && ab.IsFault() {
+			if _, ab, ok := kvstage.Gather(&g, s.core.kv.Lookup(key)); !ok && ab.IsFault() {
 				return ab.Into[struct{}]()
 			}
 			continue
 		}
-		fv, ab, ok := kvstage.Gather(&g, r.activeIn(c, t, x.band, x.id))
+		fv, ab, ok := kvstage.Gather(&g, s.core.activeIn(c, t, x.band, x.id))
 		if !ok {
 			if ab.IsFault() {
 				return ab.Into[struct{}]()
@@ -248,7 +258,7 @@ func (r *consumerDecider) expireDeliveries(c *runConsumer, limit int) kvstage.St
 			continue
 		}
 		f, found := fv.Get()
-		if !found || !f.Delivering() || f.DueAt > r.now {
+		if !found || !f.Delivering() || f.DueAt > s.core.now {
 			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has an expired delivery that its state does not hold", c.id))
 		}
 		items[i] = loaded{t: t, f: f}
@@ -260,36 +270,36 @@ func (r *consumerDecider) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		t, f := items[i].t, items[i].f
 		c.counts.Expired++
 		if defectOn(defectDropsExpired) {
-			if _, ab, ok := r.removeActive(c, t, x.band, x.id, f).Unwrap(); !ok {
+			if _, ab, ok := s.core.removeActive(c, t, x.band, x.id, f).Unwrap(); !ok {
 				return ab.Into[struct{}]()
 			}
-			if _, ab, ok := r.settled(c, t, x.band, f).Unwrap(); !ok {
+			if _, ab, ok := s.settled(c, t, x.band, f).Unwrap(); !ok {
 				return ab.Into[struct{}]()
 			}
 			continue
 		}
 		if f.DeliverCount >= c.def.MaxDeliver {
-			if _, ab, ok := r.toDLQ(c, t, x.band, x.id, f, consumerkey.DeadLetterMaxDeliver).Unwrap(); !ok {
+			if _, ab, ok := s.dlq.toDLQ(c, t, x.band, x.id, f, consumerkey.DeadLetterMaxDeliver).Unwrap(); !ok {
 				return ab.Into[struct{}]()
 			}
 			continue
 		}
 		old := f
-		f.State, f.DueAt = consumerkey.StateRetryWaiting, r.now.Add(backoff(c.def, f.DeliverCount, jitter))
-		if _, ab, ok := r.putActive(c, t, x.band, x.id, f, &old).Unwrap(); !ok {
+		f.State, f.DueAt = consumerkey.StateRetryWaiting, s.core.now.Add(backoff(c.def, f.DeliverCount, jitter))
+		if _, ab, ok := s.core.putActive(c, t, x.band, x.id, f, &old).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		c.notify = true
+		c.delivery.notify = true
 	}
 	if len(c.sched.expired) > limit {
-		r.setMore(true)
+		s.core.setMore(true)
 	}
 	return kvstage.Ready(struct{}{})
 }
 
 // expireConsumer runs the changes over time of the Consumer of op.
-func (r *consumerDecider) expireConsumer(op commitrequest.ConsumerExpire) kvstage.Step[struct{}] {
-	c, step := r.consumerOf(op.Consumer, op.Stream)
+func (s *consumerSettler) expireConsumer(op commitrequest.ConsumerExpire) kvstage.Step[struct{}] {
+	c, step := s.core.consumerOf(op.Consumer, op.Stream)
 	found, ab, ok := step.Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
@@ -297,21 +307,21 @@ func (r *consumerDecider) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 	if !found || c.sched.dropFence.Active() || !c.metaHas {
 		return kvstage.Ready(struct{}{})
 	}
-	s := c.sched
-	if !s.loaded {
-		return r.walkConsumer(c)
+	sched := c.sched
+	if !sched.loaded {
+		return s.core.walkConsumer(c)
 	}
-	r.cons.classify(s, r.now)
+	s.core.cons.classify(sched, s.core.now)
 	if !expiryHeld() {
-		if _, ab, ok := r.expireDeliveries(c, maxConsumerChanges).Unwrap(); !ok {
+		if _, ab, ok := s.expireDeliveries(c, maxConsumerChanges).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	}
-	if _, ab, ok := r.enforceDLQAge(c, maxConsumerChanges).Unwrap(); !ok {
+	if _, ab, ok := s.dlq.enforceDLQAge(c, maxConsumerChanges).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	if _, ab, ok := r.convergeTenantDLQ(c, maxConsumerChanges).Unwrap(); !ok {
+	if _, ab, ok := s.dlq.convergeTenantDLQ(c, maxConsumerChanges).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	return r.enforceDLQSize(c, maxConsumerChanges)
+	return s.dlq.enforceDLQSize(c, maxConsumerChanges)
 }

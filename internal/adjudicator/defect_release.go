@@ -12,15 +12,15 @@ import (
 // functions. Each stands for a function of the test-only build that breaks
 // a rule, and does nothing.
 
-func (*consumerDecider) forgetQueue(*runConsumer, *runCTenant) kvstage.Step[struct{}] {
+func (*consumerSeeker) forgetQueue(*runConsumer, *runCTenant) kvstage.Step[struct{}] {
 	return kvstage.Missing[struct{}]()
 }
 
-func (*consumerDecider) keptInProcess(*runConsumer, *runCTenant, [16]byte) kvstage.Step[bool] {
+func (*consumerSeeker) keptInProcess(*runConsumer, *runCTenant, [16]byte) kvstage.Step[bool] {
 	return kvstage.Missing[bool]()
 }
 
-func (*consumerDecider) redeliverAcked(*runConsumer, *runCTenant, consumerkey.ConsumerBand, [16]byte, consumerkey.ConsumerInflight, *consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
+func (*consumerSettler) redeliverAcked(*runConsumer, *runCTenant, consumerkey.ConsumerBand, [16]byte, consumerkey.ConsumerInflight, *consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
 	return kvstage.Missing[struct{}]()
 }
 

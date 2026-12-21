@@ -5,8 +5,9 @@
 //
 //   - Active reports true if and only if at least one acquired Lease has not
 //     been released.
-//   - Release is idempotent for a Lease and clears its token so a second
-//     release cannot affect another concurrent holder's lease.
+//   - Each Acquire assigns a unique monotonic token; Release clears the
+//     Lease's token and matches by token, so a second release or releasing a
+//     copied Lease cannot affect another concurrent holder's lease.
 package dropfence
 
 import (
@@ -45,8 +46,10 @@ func (f *DropFence) Acquire() Lease {
 	return Lease{owner: f, token: opt.Some(tok)}
 }
 
-// Release releases l if held by f and clears l's token. Releasing a nil, zero,
-// already released, or foreign Lease does nothing.
+// Release releases l if held by f and clears l's token. Because each Lease
+// carries a unique monotonic token, a second release or releasing a copy of l
+// cannot affect another holder's Lease. Releasing a nil, zero, already
+// released, or foreign Lease does nothing.
 func (f *DropFence) Release(l *Lease) {
 	if l == nil {
 		return

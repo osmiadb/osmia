@@ -179,74 +179,91 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (Consu
 	return st, nil
 }
 
-// consumerDecider holds per-run state of the Consumers and Queues.
+// consumerDecider holds the per-run Consumer state map and shared KV/record
+// primitives used by the focused Consumer domain units.
+//
+//exhaustruct:enforce
 type consumerDecider struct {
-	kv         *kvstage.Stage
-	cons       *consumers
-	now        ids.EpochMicros
-	set        ConsumerSet
-	str        streamHooks
-	sch        scheduleHooks
-	leave      func(DeadlineKind, ids.EpochMicros)
-	setMore    func(bool)
-	consMap    map[ids.ObjectID]*runConsumer
-	consList   []*runConsumer
-	deliveries []commitrequest.Delivery
-	scanned    int
-	fence      *runFence
+	kv       *kvstage.Stage
+	cons     *consumers
+	now      ids.EpochMicros
+	set      ConsumerSet
+	str      streamHooks
+	sch      scheduleHooks
+	leave    func(DeadlineKind, ids.EpochMicros)
+	setMore  func(bool)
+	fence    *runFenceState
+	consMap  map[ids.ObjectID]*runConsumer
+	consList []*runConsumer
+	scanned  int
 }
 
-// runConsumer is the state of a Consumer as a run changes it.
-type runConsumer struct {
-	id      ids.ObjectID
-	def     Consumer
-	stream  logentry.StreamID
-	queue   bool
-	sched   *consumerSched
-	meta    consumerkey.ConsumerShardMeta
-	metaHas bool
-	tenants []*runCTenant
-	byPart  map[string]*runCTenant
-	// dlqAge and waitDue are the keys of the oldest events in the DLQs of
-	// the tenants, and of the earliest waiting events of the tenants.
-	dlqAge  *kvcache.Window
-	waitDue *kvcache.Window
-	// touched holds the tenants whose state the run changed, truncated the
-	// tenants whose state it deleted, forgotten the tenants whose band in
-	// the Stream a SEEK deleted, and timers the changes of the deadlines of
-	// the deliveries, in order.
+// runTenantChanges holds the tenant lifecycle flags and delivery timer updates
+// recorded for one Consumer during a run.
+//
+//exhaustruct:enforce
+type runTenantChanges struct {
 	touched   map[string]bool
 	truncated map[string]bool
 	forgotten map[string]bool
 	timers    []timerOp
-	// notify is true when the Consumer can deliver more after the run.
-	notify bool
-	// skips holds the cursors of the scans that a decision moved, released
-	// the tenants whose ordering keys the run released, and inserted the
-	// lowest place of an event that the run made wait for a delivery in
-	// either band, as a key of the band in the Stream, for each tenant.
+}
+
+// runDeliveryState holds per-run delivery scheduling, scan cursor, and
+// loader-walk state for one Consumer.
+//
+//exhaustruct:enforce
+type runDeliveryState struct {
+	waitDue  *kvcache.Window
+	notify   bool
 	skips    map[string][]byte
 	released map[string]bool
 	inserted map[string][]byte
-	// plan is the change of the scheduler of a decision of the deliveries,
-	// walk what a step of the loader walk over the tenants read, and
-	// backfill the next key of the walk of the backfill.
-	plan       *ringPlan
-	walk       *walkResult
-	backfill   []byte
-	backfilled bool
-	// dlqWalk is the next key of the walk of the tenants with events in the
-	// DLQ (convergeTenantDLQ), or nil when it ended, for the limit
-	// dlqWalkLimit, when dlqWalked is true. dlqRewind is the lowest key of
-	// the oldest event of a tenant that the run left above its limit, from
-	// which that walk goes on, or nil.
-	dlqWalk      []byte
-	dlqWalked    bool
-	dlqWalkLimit uint64
-	dlqRewind    []byte
-	// counts is what the run did to the events of the Consumer, which the
-	// metrics count once the entry of the run is appended.
-	counts ConsumerCounts
+	plan     *ringPlan
+	walk     *walkResult
+}
+
+// runDLQState holds per-run DLQ age index and per-tenant quota walk state for
+// one Consumer.
+//
+//exhaustruct:enforce
+type runDLQState struct {
+	age    *kvcache.Window
+	walk   opt.Val[dlqWalkUpdate]
+	rewind []byte
+}
+
+// backfillUpdate carries the next key of a Consumer backfill walk recorded by
+// a run, or nil when the walk finished.
+//
+//exhaustruct:enforce
+type backfillUpdate struct {
+	next []byte
+}
+
+// dlqWalkUpdate carries the next key and limit of a per-tenant DLQ quota walk
+// recorded by a run.
+//
+//exhaustruct:enforce
+type dlqWalkUpdate struct {
+	next  []byte
+	limit uint64
+}
+
+// runConsumer is the state of a Consumer as a run changes it.
+type runConsumer struct {
+	id       ids.ObjectID
+	def      Consumer
+	sched    *consumerSched
+	meta     consumerkey.ConsumerShardMeta
+	metaHas  bool
+	tenants  []*runCTenant
+	byPart   map[string]*runCTenant
+	changes  runTenantChanges
+	delivery runDeliveryState
+	dlq      runDLQState
+	backfill opt.Val[backfillUpdate]
+	counts   ConsumerCounts
 }
 
 // runCTenant is the state of a Consumer for one tenant as a run changes it.
@@ -297,10 +314,28 @@ func (r *consumerDecider) consumerOf(id ids.ObjectID, stream logentry.StreamID) 
 		return nil, ab.Into[bool]()
 	}
 	c := &runConsumer{
-		id: id, def: def, stream: stream, queue: def.IsQueue, sched: r.cons.sched(id),
-		byPart: map[string]*runCTenant{}, dlqAge: kvcache.NewWindow(consumerkey.ConsumerDLQAgeSpan(id)), waitDue: kvcache.NewWindow(consumerkey.ConsumerWaitDueSpan(id)),
-		touched: map[string]bool{}, truncated: map[string]bool{}, forgotten: map[string]bool{},
-		skips: map[string][]byte{}, released: map[string]bool{}, inserted: map[string][]byte{},
+		id: id, def: def, sched: r.cons.sched(id),
+		byPart: map[string]*runCTenant{},
+		changes: runTenantChanges{
+			touched:   map[string]bool{},
+			truncated: map[string]bool{},
+			forgotten: map[string]bool{},
+			timers:    nil,
+		},
+		delivery: runDeliveryState{
+			waitDue:  kvcache.NewWindow(consumerkey.ConsumerWaitDueSpan(id)),
+			notify:   false,
+			skips:    map[string][]byte{},
+			released: map[string]bool{},
+			inserted: map[string][]byte{},
+			plan:     nil,
+			walk:     nil,
+		},
+		dlq: runDLQState{
+			age:    kvcache.NewWindow(consumerkey.ConsumerDLQAgeSpan(id)),
+			walk:   opt.None[dlqWalkUpdate](),
+			rewind: nil,
+		},
 	}
 	if v, found := val.Get(); found {
 		m, err := consumerkey.DecodeConsumerShardMeta(v)
@@ -433,16 +468,10 @@ func (t *runCTenant) truncateBand(b consumerkey.ConsumerBand) {
 	}
 }
 
-// cput and cdel write and delete a key of the state of a Consumer. Each is a
-// write of the entry that conflicts with a reader of the key.
-func (r *consumerDecider) cput(key, value []byte) { r.kv.PutConflict(key, value, false) }
-
-func (r *consumerDecider) cdel(key []byte) { r.kv.DelConflict(key) }
-
 // putMeta writes the state of c on the shard.
 func (r *consumerDecider) putMeta(c *runConsumer) {
 	c.metaHas = true
-	r.cput(consumerkey.ConsumerShardMetaKey(c.id), consumerkey.EncodeConsumerShardMeta(c.meta))
+	r.kv.PutConflict(consumerkey.ConsumerShardMetaKey(c.id), consumerkey.EncodeConsumerShardMeta(c.meta), false)
 }
 
 // putCStats writes the counts of t, a tenant of c, or deletes them when t
@@ -451,15 +480,15 @@ func (r *consumerDecider) putMeta(c *runConsumer) {
 // do the counts that still hold the bytes of an event that came back from
 // the DLQ, which its settlement takes out after it deletes the event.
 func (r *consumerDecider) putCStats(c *runConsumer, t *runCTenant) {
-	c.touched[string(t.part)] = true
+	c.changes.touched[string(t.part)] = true
 	st := t.stats
 	if st.PendingCount() == 0 && st.InProcess() == 0 && st.DLQCount == 0 && st.HeldCount == 0 && st.SeekEpoch == 0 && st.InStreamRedrivenBytes == 0 {
 		t.has, t.stats = false, consumerkey.ConsumerTenantStats{}
-		r.cdel(t.statsKey)
+		r.kv.DelConflict(t.statsKey)
 		return
 	}
 	t.has = true
-	r.cput(t.statsKey, consumerkey.EncodeConsumerTenantStats(st))
+	r.kv.PutConflict(t.statsKey, consumerkey.EncodeConsumerTenantStats(st), false)
 }
 
 // ensureMeta writes the state of c on the shard when it has none: the place
@@ -471,7 +500,7 @@ func (r *consumerDecider) ensureMeta(c *runConsumer) {
 	}
 	m := consumerkey.ConsumerShardMeta{}
 	switch {
-	case c.queue:
+	case c.def.IsQueue:
 		m.StartVisibleAt, m.BackfillDone = math.MinInt64, true
 	case c.def.Start == ConsumerStartLatest:
 		m.StartVisibleAt, m.LatestMode, m.BackfillDone = r.now, true, true
@@ -486,7 +515,7 @@ func (r *consumerDecider) ensureMeta(c *runConsumer) {
 
 // takes reports whether c takes an event that becomes visible at visibleAt.
 func (c *runConsumer) takes(visibleAt ids.EpochMicros) bool {
-	return c.queue || c.meta.Takes(visibleAt)
+	return c.def.IsQueue || c.meta.Takes(visibleAt)
 }
 
 // consumerEvent returns what the state of a Consumer keeps of the visible
@@ -530,7 +559,7 @@ func (r *consumerDecider) queue(c *runConsumer, t *runCTenant, b consumerkey.Con
 		return kvstage.Fault[struct{}](err)
 	}
 	value := consumerkey.EncodeConsumerPending(p)
-	r.cput(key, value)
+	r.kv.PutConflict(key, value, false)
 	t.pending(b).Insert(key, value)
 	if err := r.putUnsettled(c, t, b, id, p.Event, pos); err != nil {
 		return kvstage.Fault[struct{}](err)
@@ -543,7 +572,7 @@ func (r *consumerDecider) queue(c *runConsumer, t *runCTenant, b consumerkey.Con
 	}
 	n.PendingCount++
 	r.putCStats(c, t)
-	c.notify = true
+	c.delivery.notify = true
 	return kvstage.Ready(struct{}{})
 }
 
@@ -553,11 +582,11 @@ func (r *consumerDecider) queue(c *runConsumer, t *runCTenant, b consumerkey.Con
 func (r *consumerDecider) noteInserted(c *runConsumer, t *runCTenant, key []byte) {
 	part := string(t.part)
 	at := t.atBand(consumerkey.BandInStream, key)
-	if low, ok := c.inserted[part]; !ok || bytes.Compare(at, low) < 0 {
-		c.inserted[part] = at
+	if low, ok := c.delivery.inserted[part]; !ok || bytes.Compare(at, low) < 0 {
+		c.delivery.inserted[part] = at
 	}
-	if skip, ok := c.skips[part]; ok && len(skip) > 0 && bytes.Compare(at, skip) < 0 {
-		c.skips[part] = nil
+	if skip, ok := c.delivery.skips[part]; ok && len(skip) > 0 && bytes.Compare(at, skip) < 0 {
+		c.delivery.skips[part] = nil
 	}
 }
 
@@ -570,14 +599,14 @@ func (r *consumerDecider) putUnsettled(c *runConsumer, t *runCTenant, b consumer
 		return err
 	}
 	value := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: pos})
-	r.cput(key, value)
+	r.kv.PutConflict(key, value, false)
 	t.unsettled(b).Insert(key, value)
 	if orderingKey, ok := ev.OrderingKey.Get(); ok {
 		ord, err := consumerkey.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, orderingKey, ev.Seq)
 		if err != nil {
 			return err
 		}
-		r.cput(ord, streamkey.EncodeStreamEventIDValue(id))
+		r.kv.PutConflict(ord, streamkey.EncodeStreamEventIDValue(id), false)
 	}
 	return nil
 }
@@ -588,14 +617,14 @@ func (r *consumerDecider) dropUnsettled(c *runConsumer, t *runCTenant, b consume
 	if err != nil {
 		return err
 	}
-	r.cdel(key)
+	r.kv.DelConflict(key)
 	t.unsettled(b).Remove(key)
 	if orderingKey, ok := ev.OrderingKey.Get(); ok {
 		ord, err := consumerkey.ConsumerUnsettledByOrdKey(c.id, t.tenant, b, orderingKey, ev.Seq)
 		if err != nil {
 			return err
 		}
-		r.cdel(ord)
+		r.kv.DelConflict(ord)
 	}
 	return nil
 }
@@ -608,7 +637,7 @@ func (r *consumerDecider) removePending(c *runConsumer, t *runCTenant, b consume
 	if n.PendingCount == 0 {
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d deletes an event that waits for a delivery of a tenant with none", c.id))
 	}
-	r.cdel(key)
+	r.kv.DelConflict(key)
 	t.pending(b).Remove(key)
 	if !keep {
 		if err := r.dropUnsettled(c, t, b, ev); err != nil {
@@ -678,12 +707,6 @@ func (r *consumerDecider) activeIn(c *runConsumer, t *runCTenant, b consumerkey.
 // waiting reports whether the event of f waits for its next delivery.
 func waiting(f consumerkey.ConsumerInflight) bool { return !f.Delivering() }
 
-// stateKey returns the key of the event id of t, a tenant of c, with the
-// record f in the band b by state.
-func (r *consumerDecider) stateKey(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, f consumerkey.ConsumerInflight) ([]byte, error) {
-	return consumerkey.ConsumerStateDueKey(c.id, t.tenant, b, f.State, f.DueAt, f.Event.Seq)
-}
-
 // putActive writes the record f of the event id of t, a tenant of c, in
 // process in the band b, in place of the record old, or as a new record
 // when old is nil, with its key by state, and counts it. It writes the
@@ -697,24 +720,24 @@ func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey
 	wasWaiting := t.stats.Waiting() > 0
 	moved := old == nil || old.State != f.State || old.DueAt != f.DueAt
 	if old != nil && moved {
-		oldKey, err := r.stateKey(c, t, b, *old)
+		oldKey, err := consumerkey.ConsumerStateDueKey(c.id, t.tenant, b, old.State, old.DueAt, old.Event.Seq)
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
-		r.cdel(oldKey)
+		r.kv.DelConflict(oldKey)
 		t.state(b, old.State).Remove(oldKey)
 	}
 	if moved {
-		newKey, err := r.stateKey(c, t, b, f)
+		newKey, err := consumerkey.ConsumerStateDueKey(c.id, t.tenant, b, f.State, f.DueAt, f.Event.Seq)
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
 		ref := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place})
-		r.cput(newKey, ref)
+		r.kv.PutConflict(newKey, ref, false)
 		t.state(b, f.State).Insert(newKey, ref)
 	}
 	value := consumerkey.EncodeConsumerInflight(f)
-	r.cput(key, value)
+	r.kv.PutConflict(key, value, false)
 	if old != nil {
 		t.active(b).Remove(key)
 	}
@@ -761,14 +784,14 @@ func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey
 	}
 	switch {
 	case f.Delivering():
-		c.timers = append(c.timers, timerOp{id: id, t: &timer{id: id, part: string(t.part), band: b, due: f.DueAt, seq: f.Event.Seq, index: -1}})
+		c.changes.timers = append(c.changes.timers, timerOp{id: id, t: &timer{id: id, part: string(t.part), band: b, due: f.DueAt, seq: f.Event.Seq, index: -1}})
 	case old != nil && old.Delivering():
-		c.timers = append(c.timers, timerOp{id: id, band: b})
+		c.changes.timers = append(c.changes.timers, timerOp{id: id, band: b})
 	}
 	if waiting(f) && f.DueAt <= r.now {
 		c.unparkInPlan(string(t.part))
 	}
-	c.touched[string(t.part)] = true
+	c.changes.touched[string(t.part)] = true
 	return kvstage.Ready(struct{}{})
 }
 
@@ -784,7 +807,7 @@ func (r *consumerDecider) removeActive(c *runConsumer, t *runCTenant, b consumer
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	stateKey, err := r.stateKey(c, t, b, f)
+	stateKey, err := consumerkey.ConsumerStateDueKey(c.id, t.tenant, b, f.State, f.DueAt, f.Event.Seq)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
@@ -792,8 +815,8 @@ func (r *consumerDecider) removeActive(c *runConsumer, t *runCTenant, b consumer
 		return ab.Into[struct{}]()
 	}
 	wasWaiting := t.stats.Waiting() > 0
-	r.cdel(key)
-	r.cdel(stateKey)
+	r.kv.DelConflict(key)
+	r.kv.DelConflict(stateKey)
 	t.active(b).Remove(key)
 	t.state(b, f.State).Remove(stateKey)
 	if err := r.dropUnsettled(c, t, b, f.Event); err != nil {
@@ -803,7 +826,7 @@ func (r *consumerDecider) removeActive(c *runConsumer, t *runCTenant, b consumer
 	c.meta.ShardInProcessCount--
 	if f.Delivering() {
 		c.meta.ShardDeliveringCount--
-		c.timers = append(c.timers, timerOp{id: id, band: b})
+		c.changes.timers = append(c.changes.timers, timerOp{id: id, band: b})
 	}
 	var removedAt *ids.EpochMicros
 	if waiting(f) {
@@ -815,7 +838,7 @@ func (r *consumerDecider) removeActive(c *runConsumer, t *runCTenant, b consumer
 	r.putMeta(c)
 	r.putCStats(c, t)
 	c.unparkInPlan(string(t.part))
-	c.notify = true
+	c.delivery.notify = true
 	return kvstage.Ready(struct{}{})
 }
 
@@ -826,7 +849,7 @@ func (r *consumerDecider) releaseKey(c *runConsumer, t *runCTenant, b consumerke
 	if !ok {
 		return kvstage.Ready(struct{}{})
 	}
-	lock, err := r.lockOf(c, t, b, orderingKey)
+	lock, err := consumerkey.ConsumerOrderingKey(c.id, t.tenant, b, orderingKey)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
@@ -842,10 +865,10 @@ func (r *consumerDecider) releaseKey(c *runConsumer, t *runCTenant, b consumerke
 	if n.BlockedKeyCount == 0 {
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d releases an ordering key, and its counts hold none", c.id))
 	}
-	r.cdel(lock)
+	r.kv.DelConflict(lock)
 	n.BlockedKeyCount--
-	c.released[string(t.part)] = true
-	c.skips[string(t.part)] = nil
+	c.delivery.released[string(t.part)] = true
+	c.delivery.skips[string(t.part)] = nil
 	return kvstage.Ready(struct{}{})
 }
 
@@ -897,7 +920,7 @@ func (r *consumerDecider) moveWait(c *runConsumer, t *runCTenant, had, has bool,
 		return nil
 	}
 	t.stats.WaitDueAt = at
-	if r.fenced(t.tenant) {
+	if r.fence.fenced(t.tenant) {
 		return nil
 	}
 	return r.putWait(c, t)
@@ -910,8 +933,8 @@ func (r *consumerDecider) dropWait(c *runConsumer, t *runCTenant) error {
 	if err != nil {
 		return err
 	}
-	r.cdel(key)
-	c.waitDue.Remove(key)
+	r.kv.DelConflict(key)
+	c.delivery.waitDue.Remove(key)
 	return nil
 }
 
@@ -922,8 +945,8 @@ func (r *consumerDecider) putWait(c *runConsumer, t *runCTenant) error {
 	if err != nil {
 		return err
 	}
-	r.cput(key, []byte{})
-	c.waitDue.Insert(key, []byte{})
+	r.kv.PutConflict(key, []byte{}, false)
+	c.delivery.waitDue.Insert(key, []byte{})
 	return nil
 }
 
@@ -957,12 +980,6 @@ func (r *consumerDecider) earliestWait(c *runConsumer, t *runCTenant) kvstage.St
 	return kvstage.Ready(at)
 }
 
-// lockOf returns the key of the ordering key orderingKey of t, a tenant of
-// c, in the band b.
-func (r *consumerDecider) lockOf(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, orderingKey string) ([]byte, error) {
-	return consumerkey.ConsumerOrderingKey(c.id, t.tenant, b, orderingKey)
-}
-
 // locked reports whether an event in process of t, a tenant of c, in either
 // band holds the ordering key orderingKey.
 func (r *consumerDecider) locked(c *runConsumer, t *runCTenant, orderingKey string) kvstage.Step[bool] {
@@ -972,7 +989,7 @@ func (r *consumerDecider) locked(c *runConsumer, t *runCTenant, orderingKey stri
 		if t.stats.Band(b).BlockedKeyCount == 0 {
 			continue
 		}
-		key, err := r.lockOf(c, t, b, orderingKey)
+		key, err := consumerkey.ConsumerOrderingKey(c.id, t.tenant, b, orderingKey)
 		if err != nil {
 			return kvstage.Fault[bool](err)
 		}
@@ -996,57 +1013,13 @@ func (r *consumerDecider) locked(c *runConsumer, t *runCTenant, orderingKey stri
 // in the size limits of the Queue, and its position is deleted when
 // deletePos is true.
 func (r *consumerDecider) queueLeave(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent, deletePos bool) kvstage.Step[struct{}] {
-	if _, ab, ok := r.str.queueLeave(c.stream, t.tenant, ev, deletePos).Unwrap(); !ok {
+	if _, ab, ok := r.str.queueLeave(c.def.Stream, t.tenant, ev, deletePos).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	if c.def.Limits.IsSchedule {
 		return r.sch.tickLeft(c.id, ev.Seq)
 	}
 	return kvstage.Ready(struct{}{})
-}
-
-// queueEnter records that the event ev of t, a tenant of the Queue c, came
-// back to the Queue from its DLQ: its bytes count in the size limits of the
-// Queue again, and the Queue holds its position.
-func (r *consumerDecider) queueEnter(c *runConsumer, t *runCTenant, ev consumerkey.ConsumerEvent) kvstage.Step[struct{}] {
-	return r.str.queueEnter(c.stream, t.tenant, ev)
-}
-
-// queueFits fails with BUFFER_FULL or TENANT_QUOTA_EXCEEDED when size more
-// bytes of events of the tenant t of the Queue c pass a size limit of the
-// Queue.
-func (r *consumerDecider) queueFits(c *runConsumer, t *runCTenant, size uint64) kvstage.Step[struct{}] {
-	return r.str.queueFits(c.stream, t.tenant, c.def.Name, c.def.Limits, size)
-}
-
-// lowestQueuedPos returns the lowest position of the events of tn in Queue
-// sid that are not settled.
-func (r *consumerDecider) lowestQueuedPos(sid logentry.StreamID, tn keyspace.Tenant) kvstage.Step[uint64] {
-	c, step := r.consumerOf(sid, sid)
-	found, ab, ok := step.Unwrap()
-	if !ok {
-		return ab.Into[uint64]()
-	}
-	if !found {
-		return kvstage.Fault[uint64](fmt.Errorf("queue %d has no definition of a queue in the catalog of the request", sid))
-	}
-	ct, ab, ok := r.ctenant(c, tn).Unwrap()
-	if !ok {
-		return ab.Into[uint64]()
-	}
-	fkv, ab, ok := r.kv.First(ct.unsettled(consumerkey.BandInStream)).Unwrap()
-	if !ok {
-		return ab.Into[uint64]()
-	}
-	kv, found := fkv.Get()
-	if !found {
-		return kvstage.Fault[uint64](fmt.Errorf("queue %d has a tenant with no event that is not settled", sid))
-	}
-	u, err := consumerkey.DecodeConsumerUnsettled(kv.Value)
-	if err != nil {
-		return kvstage.Fault[uint64](fmt.Errorf("queue %d: %w", sid, err))
-	}
-	return kvstage.Ready(uint64(u.Pos))
 }
 
 // opTenant returns the Consumer id of the Stream stream, with its state for
@@ -1095,241 +1068,4 @@ func opConsumer(c *runConsumer, id ids.ObjectID, stream logentry.StreamID) error
 		return errConsumerDropping
 	}
 	return nil
-}
-
-// backfill takes a step of the backfill of the Consumer of op: it walks the
-// tenants of the Stream in the order of their keys, and gives the Consumer
-// each visible event that it takes and does not have yet: the events from
-// its start_at. The Consumer delivers
-// nothing before its backfill ends, so each event that it took still waits
-// for a delivery, and a backfill that a new leader runs again from the start
-// adds no event twice. A tenant that had a SEEK takes its events from the
-// SEEK instead, so the backfill skips it. After that backfill ends, a step goes on with the
-// backfills of the SEEKs (seekBackfill).
-func (r *consumerDecider) backfill(op commitrequest.ConsumerBackfill) kvstage.Step[struct{}] {
-	c, step := r.consumerOf(op.Consumer, op.Stream)
-	found, ab, ok := step.Unwrap()
-	if !ok {
-		return ab.Into[struct{}]()
-	}
-	if !found || c.sched.dropFence.Active() {
-		return kvstage.Ready(struct{}{})
-	}
-	r.ensureMeta(c)
-	if c.meta.BackfillDone {
-		return r.seekBackfill(c)
-	}
-	group := streamkey.StreamEventGroupSpan(c.stream)
-	pos := c.sched.backfill
-	if pos == nil {
-		pos = group.Start
-	}
-	added, limit := 0, commitrequest.MaxBackfilledEvents()
-	for {
-		if added >= limit || r.scanned > r.cons.maxScan {
-			c.backfill, c.backfilled = pos, true
-			r.setMore(true)
-			return kvstage.Ready(struct{}{})
-		}
-		w := kvcache.NewWindow(keyspace.Span{Start: pos, End: group.End})
-		r.kv.WantLoose(w.Span(), 1)
-		fkv, ab, ok := r.kv.First(w).Unwrap()
-		if !ok {
-			return ab.Into[struct{}]()
-		}
-		kv, found := fkv.Get()
-		if !found {
-			break
-		}
-		_, tenant, _, err := streamkey.DecodeStreamEventPrefix(kv.Key)
-		if err != nil {
-			return kvstage.Fault[struct{}](err)
-		}
-		scope, err := streamkey.StreamEventSpan(c.stream, tenant.Scope())
-		if err != nil {
-			return kvstage.Fault[struct{}](err)
-		}
-		var initG kvstage.PreloadGather
-		t, ab, ok := kvstage.Gather(&initG, r.str.streamTenant(c.stream, tenant))
-		if !ok && ab.IsFault() {
-			return ab.Into[struct{}]()
-		}
-		ct, ab, ok := kvstage.Gather(&initG, r.ctenant(c, tenant))
-		if !ok && ab.IsFault() {
-			return ab.Into[struct{}]()
-		}
-		if _, ab, ok := initG.Done().Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		index := t.byVisible().Span()
-		if bytes.Compare(pos, index.End) >= 0 || t.stats.VisibleCount == 0 || ct.stats.SeekEpoch > 0 {
-			pos = scope.End
-			continue
-		}
-		from := pos
-		if bytes.Compare(from, index.Start) < 0 {
-			from = index.Start
-		}
-		iw := kvcache.NewWindow(keyspace.Span{Start: from, End: index.End})
-		r.kv.WantLoose(iw.Span(), streamWindow)
-		if _, ab, ok := r.kv.Load(iw).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		entries := iw.Peek(streamWindow)
-		n, next, step := r.backfillEntries(c, c.stream, tenant, entries, limit-added)
-		if _, ab, ok := step.Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		added += n
-		switch {
-		case next != nil:
-			pos = next
-		case !iw.Complete() || len(entries) == streamWindow:
-			pos = append(bytes.Clone(entries[len(entries)-1].Key), 0)
-		default:
-			pos = scope.End
-		}
-	}
-	c.meta.BackfillDone = true
-	r.putMeta(c)
-	c.backfill, c.backfilled = nil, true
-	c.notify = true
-	w := kvcache.NewWindow(consumerkey.ConsumerSeekSpan(c.id))
-	r.kv.WantLoose(w.Span(), 1)
-	fkv, ab, ok := r.kv.First(w).Unwrap()
-	if !ok {
-		return ab.Into[struct{}]()
-	}
-	if fkv.IsSome() {
-		r.setMore(true)
-	}
-	return kvstage.Ready(struct{}{})
-}
-
-// backfillEntries gives c the events of entries, keys of tenant of sid,
-// in the index that the backfill of c reads, at most limit of them. It reads
-// every key that it needs before it changes anything, so that a run that
-// misses keys reads them all at once. next is the key at which the backfill
-// stops within entries, or nil when it took them all.
-func (r *consumerDecider) backfillEntries(c *runConsumer, sid logentry.StreamID, tenant keyspace.Tenant, entries []commitrequest.KeyValue, limit int) (n int, next []byte, step kvstage.Step[struct{}]) {
-	type candidate struct {
-		ev consumerkey.ConsumerEvent
-		id [16]byte
-	}
-	var cands []candidate
-	var g kvstage.PreloadGather
-	ct, ab, hasCT := kvstage.Gather(&g, r.ctenant(c, tenant))
-	if !hasCT && ab.IsFault() {
-		return 0, nil, ab.Into[struct{}]()
-	}
-	for _, e := range entries {
-		r.scanned++
-		_, _, visibleAt, _, err := streamkey.DecodeStreamByVisibleAtKey(e.Key)
-		if err != nil {
-			return 0, nil, kvstage.Fault[struct{}](err)
-		}
-		key, value := e.Key, e.Value
-		v, err := streamkey.DecodeStreamByVisibleAtValue(value)
-		if err != nil {
-			return 0, nil, kvstage.Fault[struct{}](err)
-		}
-		if !c.takes(visibleAt) {
-			continue
-		}
-		ev, err := consumerEvent(key, v)
-		if err != nil {
-			return 0, nil, kvstage.Fault[struct{}](err)
-		}
-		pkey, err := consumerkey.ConsumerPendingKey(c.id, tenant, consumerkey.BandInStream, consumerkey.VisibleQueuePos(ev), v.EventID)
-		if err != nil {
-			return 0, nil, kvstage.Fault[struct{}](err)
-		}
-		val, ab, ok := kvstage.Gather(&g, r.kv.Lookup(pkey))
-		if !ok {
-			if ab.IsFault() {
-				return 0, nil, ab.Into[struct{}]()
-			}
-			continue
-		}
-		if !val.IsSome() {
-			cands = append(cands, candidate{ev: ev, id: v.EventID})
-		}
-	}
-	if _, ab, ok := g.Done().Unwrap(); !ok {
-		return 0, nil, ab.Into[struct{}]()
-	}
-	for i, x := range cands {
-		if i == limit {
-			key, err := streamkey.StreamByVisibleAtKey(sid, tenant, x.ev.VisibleAt, x.ev.Seq)
-			if err != nil {
-				return 0, nil, kvstage.Fault[struct{}](err)
-			}
-			return i, key, kvstage.Ready(struct{}{})
-		}
-		if _, ab, ok := r.addPending(c, ct, x.id, x.ev).Unwrap(); !ok {
-			return 0, nil, ab.Into[struct{}]()
-		}
-	}
-	return len(cands), nil, kvstage.Ready(struct{}{})
-}
-
-// detach takes a step of the drop of the Consumer id from the shard: it
-// deletes the state of its tenants, one range for each, with the keys
-// under the keys of the shard and of the Stream that name them. The returned
-// kvstage.Step[bool] is true when no tenant has state left.
-func (r *consumerDecider) detach(id ids.ObjectID) kvstage.Step[bool] {
-	def, found := r.set.Consumer(id)
-	if !found {
-		return kvstage.Ready(true)
-	}
-	c, step := r.consumerOf(id, def.Stream)
-	hasC, ab, ok := step.Unwrap()
-	if !ok {
-		return ab.Into[bool]()
-	}
-	if !hasC {
-		return kvstage.Ready(true)
-	}
-	group := consumerkey.ConsumerStateGroupSpan(id)
-	pos := group.Start
-	changes := 0
-	for {
-		w := kvcache.NewWindow(keyspace.Span{Start: pos, End: group.End})
-		r.kv.WantLoose(w.Span(), walkWindow)
-		if _, ab, ok := r.kv.Load(w).Unwrap(); !ok {
-			return ab.Into[bool]()
-		}
-		entries := w.Peek(walkWindow)
-		next, tenants, err := walkStep(id, entries, pos, !w.Complete() || len(entries) == walkWindow)
-		if err != nil {
-			return kvstage.Fault[bool](err)
-		}
-		var g kvstage.PreloadGather
-		loaded := make([]*runCTenant, 0, len(tenants))
-		for _, wt := range tenants {
-			t, ab, ok := kvstage.Gather(&g, r.ctenant(c, wt.tenant))
-			if !ok {
-				if ab.IsFault() {
-					return ab.Into[bool]()
-				}
-				continue
-			}
-			loaded = append(loaded, t)
-		}
-		if _, ab, ok := g.Done().Unwrap(); !ok {
-			return ab.Into[bool]()
-		}
-		for _, t := range loaded {
-			if _, ab, ok := r.deleteCTenant(c, t).Unwrap(); !ok {
-				return ab.Into[bool]()
-			}
-			if changes++; changes >= maxConsumerChanges {
-				return kvstage.Ready(false)
-			}
-		}
-		if next == nil {
-			return kvstage.Ready(true)
-		}
-		pos = next
-	}
 }

@@ -278,7 +278,7 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 		f.state.HasLastScheduled, f.state.LastScheduledMicros = had, last
 	}
 	f.state.BlockedReason = streamkey.BlockedNone
-	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, emitted.EventID, ids.StreamSeq(emitted.Seq)
+	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, emitted.EventID, emitted.Seq
 	d.putFiring(f)
 	d.leaveAfter(fd, latest)
 	return kvstage.Ready(struct{}{})

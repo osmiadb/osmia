@@ -161,9 +161,10 @@ func queryErrorText(t *testing.T, cl *client, sql string, params map[string]*osm
 		for err == nil {
 			_, err = stream.Receive()
 		}
-		if cerr := stream.Close(); cerr != nil && errors.Is(err, io.EOF) {
-			err = cerr
+		if errors.Is(err, io.EOF) {
+			err = nil
 		}
+		err = errors.Join(err, stream.Close())
 	}
 	if err == nil || errors.Is(err, io.EOF) {
 		t.Fatalf("Query of %s succeeded, want an error", sql)

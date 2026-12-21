@@ -487,8 +487,7 @@ func (r *dlqRun) query(ctx context.Context, req *osmiav1.QueryRequest, what stri
 			break
 		}
 		if rerr != nil {
-			_ = stream.Close() // the error of the stream is the failure
-			return fmt.Errorf("%s: %w", what, rpcError("", rerr))
+			return fmt.Errorf("%s: %w", what, errors.Join(rpcError("", rerr), stream.Close()))
 		}
 		for _, rw := range resp.GetRows() {
 			if err := row(rw.GetValues()); err != nil {

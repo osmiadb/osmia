@@ -436,12 +436,11 @@ func (e *multiEnv) ddl(steps ...Step) {
 	for _, s := range e.shards[1:] {
 		<-s.machine.Views().Wait(s.log.CommittedLSN())
 		ans, err := s.adj.Commit(e.t.Context(), commitrequest.Request{
-			Snapshot:             s.log.CommittedLSN(),
-			Writes:               writes,
-			Mutations:            ent.Mutations,
-			BaseCatalogVersion:   ids.CatalogVersion(s.machine.CatalogVersion()),
-			ChangesCatalog:       true,
-			TargetCatalogVersion: opt.Some(ids.CatalogVersion(metaLSN)),
+			Snapshot:           s.log.CommittedLSN(),
+			Writes:             writes,
+			Mutations:          ent.Mutations,
+			BaseCatalogVersion: ids.CatalogVersion(s.machine.CatalogVersion()),
+			CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(metaLSN))}),
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			e.t.Fatalf("shard %s sync DDL %d = (%+v, %v)", s.id, metaLSN, ans, err)

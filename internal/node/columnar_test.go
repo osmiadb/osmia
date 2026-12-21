@@ -615,9 +615,7 @@ func TestATruncateOfATableWithNoTenantColumnRetiresTheFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	wm, err := v.ColumnarWatermark(ids.ObjectID(c.tableIDOf(v, "global_facts")), keyspace.NoTenant())
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	if err != nil || wm.GetSealedRowId() != 0 {
 		t.Fatalf("after the truncate the watermark is %v, %v, want none", wm, err)
 	}

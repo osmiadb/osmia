@@ -276,9 +276,9 @@ func extractPKsFromBitmap(tx Reader, acct, scope *account.Statement, t Table, pk
 	if err != nil {
 		return nil, err
 	}
-	dec := t.rowDecoder()
-	if dec.err != nil {
-		return nil, dec.err
+	dec, err := t.rowDecoder()
+	if err != nil {
+		return nil, err
 	}
 	pkPositions := make([]int, len(t.Def.PrimaryKey.Columns))
 	for i, id := range t.Def.PrimaryKey.Columns {
@@ -344,9 +344,9 @@ func evalUniqueTargetPKs(tx Reader, acct, scope *account.Statement, target Table
 	if err != nil {
 		return nil, nil, err
 	}
-	dec := target.rowDecoder()
-	if dec.err != nil {
-		return nil, nil, dec.err
+	dec, err := target.rowDecoder()
+	if err != nil {
+		return nil, nil, err
 	}
 	pkPositions := make([]int, len(target.Def.PrimaryKey.Columns))
 	for i, id := range target.Def.PrimaryKey.Columns {
@@ -1120,10 +1120,7 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 	if err != nil {
 		return nil, err
 	}
-	type pkSpan struct {
-		span keyspace.Span
-	}
-	spans := make([]pkSpan, 0, len(targetPKs))
+	spans := make([]keyspace.Span, 0, len(targetPKs))
 	seenSpan := map[string]struct{}{}
 	for _, pkVals := range targetPKs {
 		sp, ok, err := linkKeySpan(hop, tenantVal, pkVals)
@@ -1138,17 +1135,20 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 			continue
 		}
 		seenSpan[sk] = struct{}{}
-		spans = append(spans, pkSpan{span: sp})
+		spans = append(spans, sp)
 	}
-	slices.SortFunc(spans, func(a, b pkSpan) int { return bytes.Compare(a.span.Start, b.span.Start) })
+	slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
+	dec, err := origin.rowDecoder()
+	if err != nil {
+		return nil, err
+	}
 	pkColPos := make([]catalog.ColPos, len(origin.Def.PrimaryKey.Columns))
 	for i, id := range origin.Def.PrimaryKey.Columns {
 		pkColPos[i], _ = origin.Def.ColumnIndex(id)
 	}
-	dec := origin.rowDecoder()
 	var out [][]types.Value
 	for _, ps := range spans {
-		err := tx.Scan(hop.PKSource, ps.span.Start, ps.span.End, func(key, value []byte) error {
+		err := tx.Scan(hop.PKSource, ps.Start, ps.End, func(key, value []byte) error {
 			n := len(key) + len(value)
 			if scannedBytes != nil {
 				*scannedBytes += int64(n)
@@ -1270,7 +1270,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 		rk := make([]byte, len(rowPrefix)+len(pkBytes))
 		copy(rk, rowPrefix)
 		copy(rk[len(rowPrefix):], pkBytes)
-		fullRow, err := origin.rowDecoder().decodeKey(origin.Def, rk)
+		fullRow, err := origin.decodeKey(rk)
 		if err != nil {
 			return false, err
 		}
@@ -1319,7 +1319,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 			rk := make([]byte, len(rowPrefix)+len(pkBytes))
 			copy(rk, rowPrefix)
 			copy(rk[len(rowPrefix):], pkBytes)
-			fullRow, err := origin.rowDecoder().decodeKey(origin.Def, rk)
+			fullRow, err := origin.decodeKey(rk)
 			if err != nil {
 				return false, err
 			}

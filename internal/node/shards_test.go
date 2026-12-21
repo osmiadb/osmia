@@ -872,12 +872,11 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 		}
 	}
 	ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
-		Snapshot:             sh.log.CommittedLSN(),
-		Writes:               writes,
-		Mutations:            muts,
-		BaseCatalogVersion:   ids.CatalogVersion(v1),
-		ChangesCatalog:       true,
-		TargetCatalogVersion: opt.Some(ids.CatalogVersion(v1)),
+		Snapshot:           sh.log.CommittedLSN(),
+		Writes:             writes,
+		Mutations:          muts,
+		BaseCatalogVersion: ids.CatalogVersion(v1),
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(v1))}),
 	})
 	if err != nil {
 		t.Fatalf("Adjudicator.Commit duplicate CatalogVersion: %v", err)
@@ -1167,7 +1166,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 							Writes:             writes,
 							Mutations:          muts,
 							BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
-							ChangesCatalog:     true,
+							CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
 						})
 						if err != nil {
 							return err
@@ -1185,7 +1184,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 						Writes:             writes,
 						Mutations:          muts,
 						BaseCatalogVersion: ids.CatalogVersion(v1 + 1),
-						ChangesCatalog:     true,
+						CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
 					})
 					if err != nil {
 						return err

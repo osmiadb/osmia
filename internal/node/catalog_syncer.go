@@ -160,9 +160,7 @@ func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, error) {
 		return nil, err
 	}
 	d, found, err := catalog.Get(v.Get).Descriptor(id)
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	if err != nil || !found {
 		return nil, err
 	}
@@ -396,13 +394,12 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		}
 	}
 	req := commitrequest.Request{
-		Snapshot:             sh.log.CommittedLSN(),
-		Writes:               writes,
-		Mutations:            slices.Concat(mutations, rewritten),
-		StreamOps:            liquidations,
-		BaseCatalogVersion:   ids.CatalogVersion(curCatalog),
-		ChangesCatalog:       true,
-		TargetCatalogVersion: opt.Some(ids.CatalogVersion(version)),
+		Snapshot:           sh.log.CommittedLSN(),
+		Writes:             writes,
+		Mutations:          slices.Concat(mutations, rewritten),
+		StreamOps:          liquidations,
+		BaseCatalogVersion: ids.CatalogVersion(curCatalog),
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
 	}
 	_, err = shardCommitter{
 		sh:    sh,
@@ -443,9 +440,7 @@ func scheduleLiquidations(sh *shardUnit, mutations []logentry.Mutation) ([]commi
 		return nil, err
 	}
 	ls, err := catalog.ScheduleLiquidations(v.Get, mutations)
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +570,7 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 	return false, nil
 }
 
-func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
+func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target logentry.LSN) (err error) {
 	if err := s.node.waitShardApplied(ctx, s.node.meta); err != nil {
 		return err
 	}
@@ -583,7 +578,7 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = metaView.Close() }()
+	defer func() { err = errors.Join(err, metaView.Close()) }()
 
 	if err := s.node.waitShardCatalogApplied(ctx, sh); err != nil {
 		return err
@@ -592,7 +587,7 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = shView.Close() }()
+	defer func() { err = errors.Join(err, shView.Close()) }()
 
 	metaVer := metaView.CatalogVersion()
 	shVer := shView.CatalogVersion()
@@ -662,7 +657,7 @@ type metaAdjudicator struct {
 }
 
 func (m *metaAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-	if !req.ChangesCatalog {
+	if !req.CatalogChange.IsSome() {
 		return m.termAdjudicator.Commit(ctx, req)
 	}
 	select {

@@ -284,7 +284,7 @@ func (e *consumerEnv) liquidate(t *testing.T, s Consumer, expr string, up int64)
 	op := commitrequest.ScheduleLiquidate{Schedule: s.ID, OldCron: expr, OldTimeZone: "UTC", OldAnchorMicros: s.Firing.AnchorMicros, UpToMicros: ids.EpochMicros(up)}
 	ans, err := e.a.Commit(t.Context(), Request{
 		Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("catalog"), Value: []byte{byte(version)}}},
-		StreamOps: []commitrequest.StreamOp{op}, ChangesCatalog: true, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), TargetCatalogVersion: opt.Some(ids.CatalogVersion(version)),
+		StreamOps: []commitrequest.StreamOp{op}, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), CatalogChange: opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
 	})
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("the change of the catalog with a liquidation = %+v, %v", ans, err)

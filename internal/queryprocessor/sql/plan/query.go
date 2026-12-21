@@ -465,9 +465,10 @@ func attachCorrelated(p Plan, b *builder) {
 			roots = append(roots, p.Source)
 		}
 	case *Emit:
-		if p.Source != nil {
-			roots = append(roots, p.Source)
-		}
+		roots = MatchEmitInput(p.Input, EmitInputCases[[]Node]{
+			Values: func(EmitValues) []Node { return roots },
+			Query:  func(q EmitQuery) []Node { return append(roots, q.Source) },
+		})
 	case *InsertDeadLetters:
 		if p.Source != nil {
 			roots = append(roots, p.Source)

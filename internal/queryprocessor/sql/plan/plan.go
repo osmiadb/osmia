@@ -464,31 +464,47 @@ func build(s bind.Statement, b *builder) Plan {
 		CreateQueue:    func(s *bind.CreateQueue) Plan { return &CreateQueue{*s} },
 		TruncateQueue:  func(s *bind.TruncateQueue) Plan { return &TruncateQueue{*s} },
 		Emit: func(s *bind.Emit) Plan {
-			e := &Emit{
+			var input EmitInput = EmitValues{Rows: evalMatrix(s.Rows)}
+			if s.Query != nil {
+				input = EmitQuery{Source: b.query(s.Query)}
+			}
+			var emitName opt.Val[EmitName]
+			if s.Named {
+				emitName = opt.Some(EmitName{IgnoreConflict: s.IgnoreConflict})
+			}
+			var vis EmitVisibility
+			switch s.Visible {
+			case bind.VisibleAtCommit:
+				vis = EmitAtCommit{}
+			case bind.VisibleAt:
+				vis = EmitAt{Named: emitName}
+			case bind.VisibleAfter:
+				vis = EmitAfter{Named: emitName}
+			}
+			var mode EmitMode = EmitSync{
+				FillsTenant: s.FillsTenant,
+				Visibility:  vis,
+			}
+			if s.Async {
+				mode = EmitAsync{}
+			}
+			return &Emit{
 				Subplans:        b.nested(s.Nested),
 				Stream:          s.Stream,
 				Checks:          s.Checks,
 				Targets:         s.Targets,
-				FillsTenant:     s.FillsTenant,
 				Defaults:        s.Defaults,
 				Generated:       s.Generated,
-				Rows:            evalMatrix(s.Rows),
+				Input:           input,
 				HasOrderingKey:  s.HasOrderingKey,
 				HasHeaders:      s.HasHeaders,
-				Visible:         s.Visible,
-				Named:           s.Named,
-				IgnoreConflict:  s.IgnoreConflict,
 				Returning:       returningOf(s.Returning),
 				Deferred:        s.Deferred,
 				RowIndexed:      s.RowIndexed,
 				ErrorRowIndexed: s.ErrorRowIndexed,
 				OnRowErrorSkip:  s.OnRowErrorSkip,
-				Async:           s.Async,
+				Mode:            mode,
 			}
-			if s.Query != nil {
-				e.Source = b.query(s.Query)
-			}
-			return e
 		},
 		Cancel: func(s *bind.Cancel) Plan {
 			return &Cancel{Subplans: b.nested(s.Nested), Target: s.Target, Receipt: s.Receipt.AsOptEval(), Name: s.Name.AsOptEval()}
@@ -794,7 +810,10 @@ func walkPlan(p Plan) *walk {
 	case *Insert:
 		roots = append(roots, p.Source)
 	case *Emit:
-		roots = append(roots, p.Source)
+		roots = MatchEmitInput(p.Input, EmitInputCases[[]Node]{
+			Values: func(EmitValues) []Node { return roots },
+			Query:  func(q EmitQuery) []Node { return append(roots, q.Source) },
+		})
 	case *InsertDeadLetters:
 		roots = append(roots, p.Source)
 	case *Update:

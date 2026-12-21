@@ -200,7 +200,7 @@ func TestBuildAgainBuildsTheWritesOfTheRowsWithTheNewCatalog(t *testing.T) {
 			if !slices.EqualFunc(again.Writes, wantWrites, sameRange) {
 				t.Errorf("the writes built again = %v, want the deleted range and the keys of %v", again.Writes, want[1:])
 			}
-			if again.BaseCatalogVersion != 6 || !slices.EqualFunc(again.Reads, req.Reads, sameRange) || len(again.Marks) != len(req.Marks) || again.ChangesCatalog != req.ChangesCatalog {
+			if again.BaseCatalogVersion != 6 || !slices.EqualFunc(again.Reads, req.Reads, sameRange) || len(again.Marks) != len(req.Marks) || again.CatalogChange != req.CatalogChange {
 				t.Errorf("the request built again = %+v, want the catalog version 6 and the reads, the marks, and the change of the catalog of %+v", again, req)
 			}
 			recount(t, "BuildAgain", tx)

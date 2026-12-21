@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -346,7 +347,7 @@ func TestTheCommitCompletesTheRowsOfTheEventsThatItTook(t *testing.T) {
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	var emits []commitrequest.AssignedEmit
 	for seq := range len(tx.events) {
-		emits = append(emits, commitrequest.AssignedEmit{Seq: uint64(100 + seq), EmittedAt: at, VisibleAt: at})
+		emits = append(emits, commitrequest.AssignedEmit{Seq: ids.StreamSeq(100 + seq), EmittedAt: at, VisibleAt: at})
 	}
 	if err := res.Complete(emits); err != nil {
 		t.Fatal(err)

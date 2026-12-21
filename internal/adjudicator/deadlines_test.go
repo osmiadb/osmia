@@ -312,7 +312,7 @@ func TestADropOfAConsumerThatFailsBeforeItsEntryLeavesTheConsumerServing(t *test
 	span := consumerkey.ConsumerStateGroupSpan(drop.ID)
 	_, err := e.a.Commit(t.Context(), Request{
 		Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}},
-		ChangesCatalog: true, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), TargetCatalogVersion: opt.Some(ids.CatalogVersion(e.a.catalog + 1)),
+		BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), CatalogChange: opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(e.a.catalog + 1))}),
 	})
 	e.a.afterRetry = nil
 	e.cs.readErr = nil

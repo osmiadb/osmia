@@ -95,9 +95,7 @@ func (n *Node) loadFences(sh *shardUnit) (map[keyspace.Tenant]keyspace.TenantFen
 		return nil, err
 	}
 	fences, err := adjudicator.LoadFences(v.Scan)
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	return fences, err
 }
 

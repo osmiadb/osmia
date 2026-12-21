@@ -359,12 +359,13 @@ func (d *Dir) writeManifest(gen uint64, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	err = w.Write(raw)
-	if err == nil {
-		err = w.Sync()
+	if err := w.Write(raw); err != nil {
+		return base.JoinErr(err, w.Close())
 	}
-	err = base.JoinErr(err, w.Close())
-	if err != nil {
+	if err := w.Sync(); err != nil {
+		return base.JoinErr(err, w.Close())
+	}
+	if err := w.Close(); err != nil {
 		return err
 	}
 	final := d.join(Name(gen))

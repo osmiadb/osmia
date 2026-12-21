@@ -188,10 +188,7 @@ func readLines(fsys fs.FS, name string) ([]string, error) {
 	for s.Scan() {
 		lines = append(lines, strings.TrimSuffix(s.Text(), "\r"))
 	}
-	err = s.Err()
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(s.Err(), f.Close())
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", name, err)
 	}

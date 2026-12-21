@@ -78,7 +78,7 @@ type uScheduled struct {
 	visibleAt   int64
 	afterMicros int64
 	hasAfter    bool
-	seq         uint64
+	seq         ids.StreamSeq
 	emittedAt   int64
 }
 
@@ -89,7 +89,7 @@ type uVisibleEvent struct {
 	typ         string
 	orderingKey string
 	visibleAt   int64
-	seq         uint64
+	seq         ids.StreamSeq
 }
 
 type uConsumer struct {
@@ -106,7 +106,7 @@ type uConsEvent struct {
 	tenant      string
 	orderingKey string
 	visibleAt   int64
-	seq         uint64
+	seq         ids.StreamSeq
 }
 
 type uInflight struct {
@@ -210,11 +210,10 @@ func (m *unifiedAdjModel) addConsumer(c Consumer) {
 	version := m.a.catalog + 1
 	next.catalog = version
 	ans, err := m.a.Commit(m.t.Context(), Request{
-		Snapshot:             m.j.last,
-		Mutations:            []logentry.Mutation{logentry.TablePut{Key: []byte("cat"), Value: []byte{byte(version)}}},
-		ChangesCatalog:       true,
-		BaseCatalogVersion:   ids.CatalogVersion(m.a.catalog),
-		TargetCatalogVersion: opt.Some(ids.CatalogVersion(version)),
+		Snapshot:           m.j.last,
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: []byte("cat"), Value: []byte{byte(version)}}},
+		BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
 	})
 	if err != nil || ans.Kind != Committed {
 		m.t.Fatalf("addConsumer(%d): ans=%+v err=%v", c.ID, ans, err)
@@ -992,12 +991,11 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		dropSpan := consumerkey.ConsumerStateGroupSpan(c2.ID)
 		ver := m.a.catalog + 1
 		dropAns, err := m.a.Commit(t.Context(), Request{
-			Snapshot:             m.j.last,
-			Writes:               []Range{{Lower: dropSpan.Start, Upper: dropSpan.End}},
-			Mutations:            []logentry.Mutation{logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End}},
-			ChangesCatalog:       true,
-			BaseCatalogVersion:   ids.CatalogVersion(m.a.catalog),
-			TargetCatalogVersion: opt.Some(ids.CatalogVersion(ver)),
+			Snapshot:           m.j.last,
+			Writes:             []Range{{Lower: dropSpan.Start, Upper: dropSpan.End}},
+			Mutations:          []logentry.Mutation{logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
+			CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(ver))}),
 		})
 		if err != nil || dropAns.Kind != Committed {
 			t.Fatalf("seed %d drop stream drop c2: %+v %v", seed, dropAns, err)
@@ -1761,13 +1759,12 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		dropSpan := consumerkey.ConsumerStateGroupSpan(cWQ.ID)
 		nextVer := m.a.catalog + 1
 		w2bReq := Request{
-			Snapshot:             m.j.last,
-			Writes:               []Range{{Lower: dropSpan.Start, Upper: dropSpan.End}},
-			Mutations:            []logentry.Mutation{logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End}},
-			BitmapEdits:          []commitrequest.BitmapEdit{{Key: bm2, Set: []uint16{7}}},
-			ChangesCatalog:       true,
-			BaseCatalogVersion:   ids.CatalogVersion(m.a.catalog),
-			TargetCatalogVersion: opt.Some(ids.CatalogVersion(nextVer)),
+			Snapshot:           m.j.last,
+			Writes:             []Range{{Lower: dropSpan.Start, Upper: dropSpan.End}},
+			Mutations:          []logentry.Mutation{logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End}},
+			BitmapEdits:        []commitrequest.BitmapEdit{{Key: bm2, Set: []uint16{7}}},
+			BaseCatalogVersion: ids.CatalogVersion(m.a.catalog),
+			CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(nextVer))}),
 		}
 		pending := ctrl.StartCommit(t.Context(), "w2b", func(ctx context.Context) (commitrequest.Answer, error) {
 			return m.a.Commit(ctx, w2bReq)

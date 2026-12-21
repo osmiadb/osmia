@@ -512,8 +512,8 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			if c.newObject {
 				wantMarks = 1
 			}
-			if len(req.Marks) != wantMarks || req.ChangesCatalog != c.newObject {
-				t.Errorf("the request has the marks %v and changes the catalog %t, want %d marks and %t", req.Marks, req.ChangesCatalog, wantMarks, c.newObject)
+			if len(req.Marks) != wantMarks || req.CatalogChange.IsSome() != c.newObject {
+				t.Errorf("the request has the marks %v and changes the catalog %t, want %d marks and %t", req.Marks, req.CatalogChange.IsSome(), wantMarks, c.newObject)
 			}
 			if c.newObject {
 				m := req.Marks[0]
@@ -949,7 +949,7 @@ func TestAPutOnCommitWritesTheValueOfTheCommitTime(t *testing.T) {
 	if err != nil || failure != nil || req.Finalize == nil {
 		t.Fatalf("Request = %v, %v, with Finalize %v, want a Finalize", failure, err, req.Finalize != nil)
 	}
-	if !req.ChangesCatalog {
+	if !req.CatalogChange.IsSome() {
 		t.Error("the request of a put of a descriptor does not change the catalog")
 	}
 	at := time.UnixMicro(1_700_000_000_123_456)
@@ -1024,5 +1024,60 @@ func TestAPutOnCommitFillsTheMutationsBuiltAgain(t *testing.T) {
 	}
 	if len(again.Mutations) != 1 || !bytes.Equal(again.Mutations[0].(logentry.TablePut).Value, []byte("07.00")) {
 		t.Errorf("the mutations built again are %+v after Finalize, want the put of 07.00", again.Mutations)
+	}
+}
+
+type failingReadSnapshot struct {
+	*memSnapshot
+	getErr  error
+	scanErr error
+}
+
+func (s *failingReadSnapshot) Get(key []byte) ([]byte, bool, error) {
+	if s.getErr != nil {
+		return nil, false, s.getErr
+	}
+	return s.memSnapshot.Get(key)
+}
+
+func (s *failingReadSnapshot) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	if s.scanErr != nil {
+		return s.scanErr
+	}
+	return s.memSnapshot.Scan(lower, upper, fn)
+}
+
+type scanPrecondition struct{ stopErr error }
+
+func (scanPrecondition) precondition() {}
+
+func (p scanPrecondition) Check(state State) error {
+	if p.stopErr != nil {
+		return state.Scan([]byte("a"), []byte("z"), func(_, _ []byte) error { return p.stopErr })
+	}
+	return state.Scan([]byte("a"), []byte("z"), func(_, _ []byte) error { return nil })
+}
+
+func TestCheckPreconditionsSeparatesSnapshotErrorsFromFailures(t *testing.T) {
+	want := errors.New("snapshot io failed")
+	tx := New(&failingReadSnapshot{memSnapshot: newSnapshot(1), getErr: want}, &counter{}, request(t))
+	tx.Require(keyIs{key: []byte("k"), want: []byte("v")})
+	if _, failure, err := tx.Request(); !errors.Is(err, want) || failure != nil {
+		t.Fatalf("Get failure: (failure=%v, err=%v), want (nil, %v)", failure, err, want)
+	}
+
+	tx = New(&failingReadSnapshot{memSnapshot: newSnapshot(1), scanErr: want}, &counter{}, request(t))
+	tx.Require(scanPrecondition{})
+	if _, failure, err := tx.Request(); !errors.Is(err, want) || failure != nil {
+		t.Fatalf("Scan failure: (failure=%v, err=%v), want (nil, %v)", failure, err, want)
+	}
+
+	cbErr := errors.New("precondition mismatch")
+	ms := newSnapshot(1)
+	ms.values["b"] = []byte("1")
+	tx = New(&failingReadSnapshot{memSnapshot: ms}, &counter{}, request(t))
+	tx.Require(scanPrecondition{stopErr: cbErr})
+	if _, failure, err := tx.Request(); err != nil || !errors.Is(failure, cbErr) {
+		t.Fatalf("Scan callback failure: (failure=%v, err=%v), want (%v, nil)", failure, err, cbErr)
 	}
 }

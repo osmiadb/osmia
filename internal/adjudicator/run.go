@@ -101,7 +101,7 @@ type TransitionSchedule struct {
 // entry is empty when nothing changes, and then it makes no entry.
 func transitionOnly(req commitrequest.Request) bool {
 	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.BitmapEdits) > 0 ||
-		req.Finalize != nil || req.ChangesCatalog {
+		req.Finalize != nil || req.CatalogChange.IsSome() {
 		return false
 	}
 	for _, op := range req.StreamOps {

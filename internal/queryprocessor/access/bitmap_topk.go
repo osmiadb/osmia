@@ -262,9 +262,7 @@ func (sel *selector) kvCandidates(kv *bitmap.RoaringBitmap) (err error) {
 	curs := make([]*reverseCursor, 0, len(sel.cols))
 	defer func() {
 		for _, rc := range curs {
-			if cerr := rc.close(); cerr != nil && err == nil {
-				err = cerr
-			}
+			err = errors.Join(err, rc.close())
 		}
 	}()
 	for _, c := range sel.cols {
@@ -802,7 +800,10 @@ func (sel *selector) files(bm *bitmap.RoaringBitmap) (*bitmap.RoaringBitmap, err
 	for i, c := range sel.cols {
 		positions[i] = c.spec.colPos
 	}
-	c := newColScan(s.tx, s.acct, s.t, s.opts.RowSource, &ColumnarScan{Columnar: s.opts.Columnar, Columns: positions})
+	c, err := newColScan(s.tx, s.acct, s.t, s.opts.RowSource, &ColumnarScan{Columnar: s.opts.Columnar, Columns: positions})
+	if err != nil {
+		return nil, err
+	}
 	for _, pos := range positions {
 		if c.kinds[pos] == colpart.KindInvalid {
 			return bm, nil

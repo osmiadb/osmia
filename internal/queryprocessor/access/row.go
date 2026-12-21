@@ -357,11 +357,6 @@ type rowDecoder struct {
 	// the value of the rows that were there when it was added, which a row
 	// without a field of the column has.
 	origins []types.Value
-	// err is the failure of each decode, when the definition gives the
-	// primary key or the tenant column a column that the table does not
-	// have, or the primary key a column of a type that a key has no value
-	// of.
-	err error
 	// lastTenant is the tenant ID of the key that decodeKey read last, and
 	// the value of the tenant column that it holds. The keys of a scan of one
 	// tenant all have it, so decodeKey parses the tenant ID of the first key
@@ -384,8 +379,10 @@ type columnAt struct {
 	pos int
 }
 
-// newRowDecoder returns the decoder of the rows of t.
-func newRowDecoder(t *catalog.Table) *rowDecoder {
+// newRowDecoder returns the decoder of the rows of t, or an error when the
+// definition gives an invalid origin default, a missing primary key or tenant
+// column, or a primary key column type that a key cannot encode.
+func newRowDecoder(t *catalog.Table) (*rowDecoder, error) {
 	d := &rowDecoder{tenant: -1, inKey: make([]bool, len(t.Columns))}
 	d.byID = make([]columnAt, len(t.Columns))
 	for pos, c := range t.Columns {
@@ -401,21 +398,18 @@ func newRowDecoder(t *catalog.Table) *rowDecoder {
 		}
 		v, err := originDefault(c)
 		if err != nil {
-			d.err = fmt.Errorf("decode a row of the table %d: the value of the rows before the column %q: %w", t.ID, c.Name, err)
-			return d
+			return nil, fmt.Errorf("decode a row of the table %d: the value of the rows before the column %q: %w", t.ID, c.Name, err)
 		}
 		d.origins[pos] = v
 	}
 	for i, id := range t.PrimaryKey.Columns {
 		c, err := keyColumn(t, i)
 		if err != nil {
-			d.err = err
-			return d
+			return nil, err
 		}
 		kind, ok := keyKinds[c.Type.ValueType().Kind()]
 		if !ok {
-			d.err = fmt.Errorf("decode the key of a row of the table %d: the column %q of the primary key has the type %s, which a key has no value of", t.ID, c.Name, c.Type)
-			return d
+			return nil, fmt.Errorf("decode the key of a row of the table %d: the column %q of the primary key has the type %s, which a key has no value of", t.ID, c.Name, c.Type)
 		}
 		pos, _ := t.ColumnIndex(id)
 		d.pk, d.kinds, d.values = append(d.pk, int(pos)), append(d.kinds, kind), append(d.values, c.Type.ValueType())
@@ -424,25 +418,29 @@ func newRowDecoder(t *catalog.Table) *rowDecoder {
 	if t.HasTenant() {
 		pos, found := t.ColumnIndex(t.TenantColumn)
 		if !found {
-			d.err = fmt.Errorf("decode the key of a row of the table %d: the tenant column ID %d is no column of the table", t.ID, t.TenantColumn)
-			return d
+			return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant column ID %d is no column of the table", t.ID, t.TenantColumn)
 		}
 		d.tenant, d.inKey[pos] = int(pos), true
 	}
-	return d
+	return d, nil
 }
 
-// Prepare returns the Table of t with the decoder of its rows, which each
-// read of the Table then uses.
+// Prepare returns the Table of t with the cached decoder of its rows when
+// t.Def is valid. If building the decoder fails, Prepare leaves the cache
+// empty so each decode call computes and returns the error directly.
 func Prepare(t catalog.TableRef) Table {
-	return Table{TableRef: t, decoder: newRowDecoder(t.Def)}
+	d, err := newRowDecoder(t.Def)
+	if err != nil {
+		return Table{TableRef: t}
+	}
+	return Table{TableRef: t, decoder: d}
 }
 
 // rowDecoder returns the decoder of the rows of t: the one that t keeps, or
 // a new one.
-func (t Table) rowDecoder() *rowDecoder {
+func (t Table) rowDecoder() (*rowDecoder, error) {
 	if t.decoder != nil {
-		return t.decoder
+		return t.decoder, nil
 	}
 	return newRowDecoder(t.Def)
 }
@@ -452,9 +450,6 @@ func (t Table) rowDecoder() *rowDecoder {
 // key and of the tenant column, and NULL for each other column. The key
 // has a tenant ID when t has a tenant column.
 func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, error) {
-	if d.err != nil {
-		return nil, d.err
-	}
 	id, kt, values, err := tablekey.DecodeTableRowKey(key, t.TenantTypeID(), d.kinds)
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: %w", t.ID, err)
@@ -979,7 +974,11 @@ func (tbl Table) DecodeRow(key, value []byte) ([]types.Value, error) {
 // the value of the rows that were there when it was added: the row was
 // written before the column was added. An explicit NULL has a field.
 func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, ids.RowID, error) {
-	t, d := tbl.Def, tbl.rowDecoder()
+	t := tbl.Def
+	d, err := tbl.rowDecoder()
+	if err != nil {
+		return nil, 0, err
+	}
 	row, err := d.decodeKey(t, key)
 	if err != nil {
 		return nil, 0, err

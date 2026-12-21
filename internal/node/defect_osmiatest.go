@@ -4,6 +4,7 @@ package node
 
 import (
 	"bytes"
+	"errors"
 	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
@@ -31,9 +32,7 @@ func rewrittenRows(sh *shardUnit, mutations []logentry.Mutation) ([]logentry.Mut
 		return nil, err
 	}
 	out, err := rowPuts(v, mutations)
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	return out, err
 }
 

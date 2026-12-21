@@ -139,9 +139,7 @@ func (p *Processor) tenantTypeName(id ids.TenantTypeID) (dberr.Ident, error) {
 		return dberr.Ident{}, stateStopped()
 	}
 	names, err := catalog.Scan(v.Scan).TenantTypeNames()
-	if cerr := v.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, v.Close())
 	if err != nil {
 		return dberr.Ident{}, err
 	}

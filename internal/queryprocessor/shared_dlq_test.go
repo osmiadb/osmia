@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -177,5 +178,46 @@ func TestAStatementOfAnUnlistedTypeReferencesSharedTables(t *testing.T) {
 	got, err := walkStmtForShared(&unlistedStatement{}, newSharedDLQCatalog())
 	if err != nil || !got {
 		t.Fatalf("walkStmtForShared of an unlisted statement = %v, %v, want true", got, err)
+	}
+}
+
+type failingSharedCatalog struct {
+	base    sharedDLQCatalog
+	nameErr error
+	descErr error
+}
+
+func (c failingSharedCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
+	if c.nameErr != nil {
+		return catalog.NameTarget{}, false, c.nameErr
+	}
+	return c.base.Name(ns, name)
+}
+
+func (c failingSharedCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	if c.descErr != nil {
+		return nil, false, c.descErr
+	}
+	return c.base.Descriptor(id)
+}
+
+func TestWalkStmtForSharedReturnsCatalogErrorsDirectly(t *testing.T) {
+	want := errors.New("catalog read failed")
+	p, err := syntax.Parse("SELECT id FROM tasks WHERE plan.id = 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cat  failingSharedCatalog
+	}{
+		{"name error", failingSharedCatalog{base: newSharedDLQCatalog(), nameErr: want}},
+		{"descriptor error", failingSharedCatalog{base: newSharedDLQCatalog(), descErr: want}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := walkStmtForShared(p.Statement, tc.cat); got || !errors.Is(err, want) {
+				t.Fatalf("walkStmtForShared = (%v, %v), want (false, %v)", got, err, want)
+			}
+		})
 	}
 }

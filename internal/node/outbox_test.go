@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -507,9 +508,7 @@ func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
 		// reason before the check below. The wait gives it the time to.
 		n.o.Executor.Pause(background.Autonomous)
 		_, err = n.installed(sh, v)
-		if cerr := v.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, v.Close())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -710,7 +709,7 @@ func commitOutboxPaused(ctx context.Context, n *Node, paused bool) error {
 	if err := v.Close(); err != nil {
 		return err
 	}
-	req := commitrequest.Request{Snapshot: lsn, Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: raw}}, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), ChangesCatalog: true}
+	req := commitrequest.Request{Snapshot: lsn, Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: raw}}, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), CatalogChange: opt.Some(commitrequest.CatalogChange{})}
 	ans, err := n.metaAdj.Commit(ctx, req)
 	if err != nil {
 		return err

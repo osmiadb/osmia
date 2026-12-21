@@ -142,9 +142,7 @@ func filesWithNames(t *testing.T, fsys vfs.FS, names [][]byte) []string {
 			t.Fatalf("open %s: %v", file, err)
 		}
 		data, err := io.ReadAll(f)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, f.Close())
 		if err != nil {
 			t.Fatalf("read %s: %v", file, err)
 		}
@@ -304,9 +302,7 @@ func copyTree(t *testing.T, from, to vfs.FS, dir string) {
 			t.Fatal(err)
 		}
 		data, err := io.ReadAll(f)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, f.Close())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -315,9 +311,7 @@ func copyTree(t *testing.T, from, to vfs.FS, dir string) {
 			t.Fatal(err)
 		}
 		_, err = g.Write(data)
-		if cerr := g.Close(); err == nil {
-			err = cerr
-		}
+		err = errors.Join(err, g.Close())
 		if err != nil {
 			t.Fatal(err)
 		}

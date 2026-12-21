@@ -147,6 +147,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -459,9 +460,7 @@ func idCounter(s Storage) (catalog.ObjectID, bool, error) {
 		return 0, false, err
 	}
 	value, found, err := view.Get(catalog.IDCounterKey())
-	if cerr := view.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, view.Close())
 	if err != nil || !found {
 		return 0, false, err
 	}
@@ -484,7 +483,7 @@ func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
 			writes = append(writes, commitrequest.Point(put.Key))
 		}
 	}
-	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(lsn), ChangesCatalog: true})
+	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(lsn), CatalogChange: opt.Some(commitrequest.CatalogChange{})})
 	switch {
 	case err != nil:
 		return err

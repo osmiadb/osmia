@@ -445,7 +445,7 @@ func ScanPage(tx Reader, acct *account.Statement, t Table, r Range, src catalog.
 						return err
 					}
 					if !in {
-						keyRow, err := t.rowDecoder().decodeKey(t.Def, key)
+						keyRow, err := t.decodeKey(key)
 						if err != nil {
 							return err
 						}

@@ -277,7 +277,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 		}
 		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
 		ver = logentry.LSN(req.BaseCatalogVersion)
-		if req.ChangesCatalog {
+		if req.CatalogChange.IsSome() {
 			ver = ans.LSN
 		}
 		return ver, true, nil
@@ -317,9 +317,7 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		err = sharedData(&req, view.Get, v.Reader(view.Get))
 	}
 	p.catalogs.Release(v)
-	if cerr := view.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, view.Close())
 	if d, ok := errors.AsType[txn.DefinitionChanged](err); ok {
 		return commitrequest.Request{}, conflictError{last: lsn, reason: commitrequest.Conflict, read: d.Read}
 	}

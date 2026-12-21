@@ -458,12 +458,11 @@ func ddlSyncedAsNode(t *testing.T, e *multiEnv, steps ...Step) {
 	for _, s := range e.shards[1:] {
 		<-s.machine.Views().Wait(s.log.CommittedLSN())
 		ans, err := s.adj.Commit(t.Context(), commitrequest.Request{
-			Snapshot:             s.log.CommittedLSN(),
-			Writes:               writes,
-			Mutations:            ent.Mutations,
-			BaseCatalogVersion:   ids.CatalogVersion(s.machine.CatalogVersion()),
-			ChangesCatalog:       true,
-			TargetCatalogVersion: opt.Some(ids.CatalogVersion(lsn)),
+			Snapshot:           s.log.CommittedLSN(),
+			Writes:             writes,
+			Mutations:          ent.Mutations,
+			BaseCatalogVersion: ids.CatalogVersion(s.machine.CatalogVersion()),
+			CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(lsn))}),
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("shard %s sync DDL %d = (%+v, %v)", s.id, lsn, ans, err)

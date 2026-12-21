@@ -237,16 +237,18 @@ func (rs *recoveryState) recoverSegment(path string, seq logstate.SegmentSeq, is
 		return logstate.SegmentInit{}, nil, 0, writeFailed(fmt.Errorf("open the last CommitLog segment %s for writing: %w", path, err))
 	}
 	if torn {
-		err := f.Truncate(seg.Meta.End)
-		if err == nil {
-			err = f.Sync()
-		}
-		if err != nil {
+		failCut := func(err error) error {
 			err = writeFailed(fmt.Errorf("cut the torn tail of the last CommitLog segment %s at offset %d: %w", path, seg.Meta.End, err))
 			if cerr := f.Close(); cerr != nil {
 				err = errors.Join(err, fmt.Errorf("close the last CommitLog segment %s: %w", path, cerr))
 			}
-			return logstate.SegmentInit{}, nil, 0, err
+			return err
+		}
+		if err := f.Truncate(seg.Meta.End); err != nil {
+			return logstate.SegmentInit{}, nil, 0, failCut(err)
+		}
+		if err := f.Sync(); err != nil {
+			return logstate.SegmentInit{}, nil, 0, failCut(err)
 		}
 	}
 	return seg, f, maxShardNum, nil

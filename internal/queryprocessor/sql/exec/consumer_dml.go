@@ -340,9 +340,9 @@ func (r *writeRun) seek(p *plan.SeekConsumer, env *bind.Env) error {
 		case v.Kind() == types.Int64 && v.AsInt64() < 0:
 			return dberr.New(reasons.ValueOutOfRange, "the sequence number of SEEK CONSUMER TO SEQ is negative; a sequence number is 0 or more")
 		case v.Kind() == types.Int64:
-			op.Seq = uint64(v.AsInt64())
+			op.Seq = ids.StreamSeq(v.AsInt64())
 		default:
-			op.Seq = v.AsUint64()
+			op.Seq = ids.StreamSeq(v.AsUint64())
 		}
 	default:
 		return fmt.Errorf("a SEEK CONSUMER has the place %d, which has no meaning", p.To)

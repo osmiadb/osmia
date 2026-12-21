@@ -318,53 +318,74 @@ const visibleMaxMicros = 365 * 24 * 60 * 60 * 1_000_000
 // The rows of RETURNING count in the working memory of the statement, and
 // so does the row of each event whose item the commit evaluates.
 func (r *writeRun) emit(p *plan.Emit, env *bind.Env) (Result, error) {
-	if p.Async {
-		return r.emitAsync(p, env)
+	type outcome struct {
+		res Result
+		err error
 	}
-	s := p.Stream
-	useEvents(r.tx, s)
-	if err := r.fillTenant(&p.Stream.Events.ColumnSchema, p.Stream.NameIdent, p.FillsTenant); err != nil {
-		return Result{}, err
-	}
-	first := r.tx.Emits()
-	var ret *eventReturning
-	if p.Items != nil {
-		ret = new(newEmitReturning(p, r.acct))
-	}
-	in := eventInput{rows: p.Rows, source: p.Source, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
-	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
-		e, v, err := r.event(p, row, env)
-		if err != nil {
-			return nil, false, err
-		}
-		var values []types.Value
-		if p.Items != nil {
-			if values, err = access.EventValues(e, s.Events.Columns, types.Null()); err != nil {
-				return nil, false, err
+	got := plan.MatchEmitMode(p.Mode, plan.EmitModeCases[outcome]{
+		Sync: func(m plan.EmitSync) outcome {
+			s := p.Stream
+			useEvents(r.tx, s)
+			if err := r.fillTenant(&p.Stream.Events.ColumnSchema, p.Stream.NameIdent, m.FillsTenant); err != nil {
+				return outcome{err: err}
 			}
-		}
-		done, err := EmitEvent(r.tx, r.lead, r.stream(s.StreamRef), e, v)
-		if err != nil || done.Ignored {
-			return nil, false, err
-		}
-		if done.Receipt != "" && values != nil {
-			values[catalog.ReceiptColumn] = types.StringValue(done.Receipt)
-		}
-		return values, true, nil
+			first := r.tx.Emits()
+			var ret *eventReturning
+			if p.Items != nil {
+				ret = new(newEmitReturning(p, r.acct))
+			}
+			res, err := r.writeEvents(emitEventInput(p), ret, env, func(row []types.Value) ([]types.Value, bool, error) {
+				e, v, err := r.event(p, m, row, env)
+				if err != nil {
+					return nil, false, err
+				}
+				var values []types.Value
+				if p.Items != nil {
+					if values, err = access.EventValues(e, s.Events.Columns, types.Null()); err != nil {
+						return nil, false, err
+					}
+				}
+				done, err := EmitEvent(r.tx, r.lead, r.stream(s.StreamRef), e, v)
+				if err != nil || done.Ignored {
+					return nil, false, err
+				}
+				if done.Receipt != "" && values != nil {
+					values[catalog.ReceiptColumn] = types.StringValue(done.Receipt)
+				}
+				return values, true, nil
+			})
+			if err != nil {
+				return outcome{err: err}
+			}
+			if n, ok := res.ChangedCount.Get(); ok && n > 0 {
+				access.WroteStream(r.tx, s.StreamRef)
+			}
+			if ret != nil {
+				res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
+				if ret.deferred {
+					res.Complete = ret.complete(first, env)
+				}
+			}
+			return outcome{res: res}
+		},
+		Async: func(plan.EmitAsync) outcome {
+			res, err := r.emitAsync(p, env)
+			return outcome{res: res, err: err}
+		},
 	})
-	if err != nil {
-		return Result{}, err
-	}
-	if n, ok := res.ChangedCount.Get(); ok && n > 0 {
-		access.WroteStream(r.tx, s.StreamRef)
-	}
-	if ret != nil {
-		res.Columns, res.Rows, res.Deferred = p.Columns, ret.rows, p.Deferred
-		if ret.deferred {
-			res.Complete = ret.complete(first, env)
-		}
-	}
-	return res, nil
+	return got.res, got.err
+}
+
+func emitEventInput(p *plan.Emit) eventInput {
+	src := plan.MatchEmitInput(p.Input, plan.EmitInputCases[rowInputSource]{
+		Values: func(v plan.EmitValues) rowInputSource {
+			return valuesRowSource{rows: v.Rows}
+		},
+		Query: func(q plan.EmitQuery) rowInputSource {
+			return queryRowSource{node: q.Source}
+		},
+	})
+	return eventInput{source: src, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
 }
 
 // emitAsync runs the plan p of an EMIT ASYNC INTO, as emit runs an EMIT:
@@ -381,8 +402,7 @@ func (r *writeRun) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 	if p.Items != nil {
 		ret = new(newEventReturning(p.Items, p.CommittedSlot, p.Deferred, asyncCommitted, asyncCommittedValues, r.acct))
 	}
-	in := eventInput{rows: p.Rows, source: p.Source, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
-	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
+	res, err := r.writeEvents(emitEventInput(p), ret, env, func(row []types.Value) ([]types.Value, bool, error) {
 		e, dst, err := r.outboxEvent(p, row, env)
 		if err != nil {
 			return nil, false, err
@@ -435,10 +455,7 @@ func asyncCommittedValues(a commitrequest.AssignedEmit) (map[int]types.Value, er
 // eventInput is the input of a statement that writes one event for each of
 // its input rows: an EMIT, or an INSERT INTO dead_letters().
 type eventInput struct {
-	// rows holds the expressions of the input rows of a statement without a
-	// query, and source gives the input rows of a statement with one.
-	rows   [][]bind.EvalExpr
-	source plan.Node
+	source rowInputSource
 	// indexed, errorIndexed, and skip are RowIndexed, ErrorRowIndexed, and
 	// OnRowErrorSkip of the statement.
 	indexed, errorIndexed, skip bool
@@ -473,18 +490,12 @@ func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sin
 	if in.indexed && ret != nil {
 		returned = &returnedIndicesCollector{acct: r.acct}
 	}
-	var input rowInputSource
-	if in.source == nil {
-		input = valuesRowSource{rows: in.rows}
-	} else {
-		input = queryRowSource{node: in.source}
-	}
 	var mode rowErrorMode = rowErrorStrict{bufferQuery: false}
 	if in.skip {
 		mode = rowErrorSkipStream{}
 	}
 	n := 0
-	rowErrs, err := (rowPipeline{input: input, errors: mode}).runCommit(r, env,
+	rowErrs, err := (rowPipeline{input: in.source, errors: mode}).runCommit(r, env,
 		func(_ int, row []types.Value) (opt.Val[[]types.Value], error) {
 			values, ok, err := sink(row)
 			if err != nil || !ok {
@@ -531,8 +542,12 @@ func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sin
 // VISIBLE AT more than 365 days after the transaction time. A NULL ORDERING
 // KEY or NAMED leaves the event without an ordering key or a name, and
 // ON CONFLICT does nothing for an event without a name.
-func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, Visibility, error) {
-	e, at, err := eventParts(p, r.tenantFill, row, env)
+func (r *run) event(p *plan.Emit, m plan.EmitSync, row []types.Value, env *bind.Env) (logentry.StreamEvent, Visibility, error) {
+	var fill opt.Val[types.Value]
+	if m.FillsTenant {
+		fill = opt.Some(r.tenantFill)
+	}
+	e, at, err := eventParts(p, fill, row, env)
 	if err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
@@ -541,34 +556,49 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 		at++
 		return v
 	}
-	vis := Visibility{Kind: p.Visible}
-	switch p.Visible {
-	case bind.VisibleAtCommit:
-	case bind.VisibleAt:
-		v := next()
-		if v.IsNull() {
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is NULL; write a TIMESTAMP, or no VISIBLE AT for an event that is visible at the commit")
-		}
-		vis.At = v.AsTimestamp()
-		if latest := r.tx.Time().UnixMicro() + visibleMaxMicros; vis.At.Micros() > latest {
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is more than 365 days after the transaction time, the limit")
-		}
-	case bind.VisibleAfter:
-		v := next()
-		if v.IsNull() {
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is NULL; write an INTERVAL, or no VISIBLE AFTER for an event that is visible at the commit")
-		}
-		vis.After = v.AsInterval()
-		d := vis.After.Micros()
-		if d > visibleMaxMicros {
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is more than the limit of 365 days")
-		}
-		if d > 0 && r.tx.Time().UnixMicro() > timeval.MaxTimestampMicros-d {
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.ValueOutOfRange, "the transaction time plus the period of VISIBLE AFTER is after the last instant of TIMESTAMP")
-		}
+	type visResult struct {
+		vis   Visibility
+		named opt.Val[plan.EmitName]
+		err   error
 	}
+	vr := plan.MatchEmitVisibility(m.Visibility, plan.EmitVisibilityCases[visResult]{
+		AtCommit: func(plan.EmitAtCommit) visResult {
+			return visResult{vis: Visibility{Kind: bind.VisibleAtCommit}}
+		},
+		At: func(a plan.EmitAt) visResult {
+			v := next()
+			if v.IsNull() {
+				return visResult{err: dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is NULL; write a TIMESTAMP, or no VISIBLE AT for an event that is visible at the commit")}
+			}
+			vis := Visibility{Kind: bind.VisibleAt, At: v.AsTimestamp()}
+			if latest := r.tx.Time().UnixMicro() + visibleMaxMicros; vis.At.Micros() > latest {
+				return visResult{err: dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is more than 365 days after the transaction time, the limit")}
+			}
+			return visResult{vis: vis, named: a.Named}
+		},
+		After: func(a plan.EmitAfter) visResult {
+			v := next()
+			if v.IsNull() {
+				return visResult{err: dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is NULL; write an INTERVAL, or no VISIBLE AFTER for an event that is visible at the commit")}
+			}
+			vis := Visibility{Kind: bind.VisibleAfter, After: v.AsInterval()}
+			d := vis.After.Micros()
+			if d > visibleMaxMicros {
+				return visResult{err: dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is more than the limit of 365 days")}
+			}
+			if d > 0 && r.tx.Time().UnixMicro() > timeval.MaxTimestampMicros-d {
+				return visResult{err: dberr.New(reasons.ValueOutOfRange, "the transaction time plus the period of VISIBLE AFTER is after the last instant of TIMESTAMP")}
+			}
+			return visResult{vis: vis, named: a.Named}
+		},
+	})
+	if vr.err != nil {
+		return logentry.StreamEvent{}, Visibility{}, vr.err
+	}
+	vis := vr.vis
 	var name types.Value
-	if p.Named {
+	named, hasName := vr.named.Get()
+	if hasName {
 		name = next()
 	}
 	ev, err := access.NewEvent(r.stream(p.Stream.StreamRef), e, r.lead.NewV7())
@@ -578,9 +608,9 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 	if err := checkEvent(p, e.Values, env); err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
-	if p.Named && !name.IsNull() {
+	if hasName && !name.IsNull() {
 		ev.HasName, ev.Name = true, logentry.NewEventText(name.AsString())
-		vis.IgnoreConflict = p.IgnoreConflict
+		vis.IgnoreConflict = named.IgnoreConflict
 	}
 	return ev, vis, nil
 }
@@ -590,7 +620,7 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 // event does for an EMIT. The column of TENANT KEY of the event names its
 // receiver.
 func (r *run) outboxEvent(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, keyspace.Tenant, error) {
-	e, _, err := eventParts(p, r.tenantFill, row, env)
+	e, _, err := eventParts(p, opt.Val[types.Value]{}, row, env)
 	if err != nil {
 		return logentry.StreamEvent{}, keyspace.Tenant{}, err
 	}
@@ -606,18 +636,18 @@ func (r *run) outboxEvent(p *plan.Emit, row []types.Value, env *bind.Env) (logen
 
 // eventParts returns the values of the columns, the ordering key, and the
 // headers of the event of the EMIT p that the row row gives, and the
-// position in row of the next part of the event. fill is the value of the
-// tenant column when p fills it.
-func eventParts(p *plan.Emit, fill types.Value, row []types.Value, env *bind.Env) (access.Event, int, error) {
+// position in row of the next part of the event. When fill is present, its
+// value fills the tenant column at the end of p.Targets.
+func eventParts(p *plan.Emit, fill opt.Val[types.Value], row []types.Value, env *bind.Env) (access.Event, int, error) {
 	s := p.Stream
 	values := make([]types.Value, len(s.Events.Columns))
 	for i := range values {
 		values[i] = types.Null()
 	}
 	written := len(p.Targets)
-	if p.FillsTenant {
+	if fillVal, ok := fill.Get(); ok {
 		written--
-		values[p.Targets[written]] = fill
+		values[p.Targets[written]] = fillVal
 	}
 	for j := range written {
 		values[p.Targets[j]] = row[j]
@@ -994,7 +1024,7 @@ func committedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) 
 		return nil, err
 	}
 	return map[int]types.Value{
-		catalog.SeqColumn:       types.Uint64Value(a.Seq),
+		catalog.SeqColumn:       types.Uint64Value(uint64(a.Seq)),
 		catalog.EmittedAtColumn: types.TimestampValue(emitted),
 		catalog.VisibleAtColumn: types.TimestampValue(visible),
 		catalog.CausedByColumn:  types.ArrayValue([]types.Value{}),

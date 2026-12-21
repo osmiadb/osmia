@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The types and the values of the commit requests, under shorter names for
@@ -433,7 +434,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	}
 	m.log = append(m.log, modelEntry{lsn: lsn, writes: req.Writes})
 	m.kept.add(lsn, req.Writes)
-	if req.ChangesCatalog {
+	if req.CatalogChange.IsSome() {
 		m.catalog = lsn
 	}
 	return Answer{Kind: Committed, LSN: lsn, Ticket: logentry.NewTicket(journalTerm, lsn), CommitTime: t0}, mutations
@@ -508,7 +509,9 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 				if r.IntN(3) == 0 {
 					req.Marks = []Mark{{Key: []byte("counter"), Prefix: []byte{8}, Value: HighestObjectID}}
 				}
-				req.ChangesCatalog = r.IntN(4) == 0
+				if r.IntN(4) == 0 {
+					req.CatalogChange = opt.Some(commitrequest.CatalogChange{})
+				}
 				req.BaseCatalogVersion = ids.CatalogVersion(req.Snapshot)
 			}
 			want, mutations := m.decide(req)

@@ -126,7 +126,7 @@ func (r *consumerDecider) delivered(c *runConsumer, t *runCTenant, id [16]byte, 
 	}
 	ev := f.Event
 	r.deliveries = append(r.deliveries, commitrequest.Delivery{
-		Stream: c.stream, Pos: uint64(ev.Pos), EventID: id, Tenant: t.tenant, Seq: uint64(ev.Seq), EmittedAt: ev.EmittedAt,
+		Stream: c.stream, Pos: uint64(ev.Pos), EventID: id, Tenant: t.tenant, Seq: ev.Seq, EmittedAt: ev.EmittedAt,
 		OrderingKey:  ev.OrderingKey,
 		DeliverCount: f.DeliverCount, DeferCount: f.DeferCount, RedriveCount: f.RedriveCount,
 		AckWaitMicros: f.AckWaitMicros, MaxDeliver: c.def.MaxDeliver, Receipt: receipt,

@@ -964,3 +964,44 @@ func TestColumnarErrorPropagates(t *testing.T) {
 		})
 	}
 }
+
+type failingHasRowsTxn struct {
+	*pageTestTxn
+	failErr error
+}
+
+func (f *failingHasRowsTxn) LookupRange(_, _ []byte, fn func(key, value []byte) error) error {
+	if f.failErr != nil {
+		err := f.failErr
+		f.failErr = nil
+		return err
+	}
+	return fn([]byte{1}, []byte{1})
+}
+
+func TestTenantFoldRowReturnsErrorWithoutCachingFailure(t *testing.T) {
+	tbl := catalog.NewTable(21)
+	tbl.TenantType, tbl.TenantColumn = typestest.TenantTypeID, 1
+	tbl.Columns = []catalog.Column{
+		{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))},
+		{ID: 2, Name: "id", Type: types.Of(types.Int64)},
+	}
+	tbl.PrimaryKey = catalog.PrimaryKey{Name: "pk", Columns: []catalog.ColumnID{2}}
+	tn := tenantKey(t, "acme")
+	kv := newPageTestTxn(oneTable{t: tbl})
+	kv.tenant = tn
+
+	want := errors.New("has rows failed")
+	tx := &failingHasRowsTxn{pageTestTxn: kv, failErr: want}
+	acct := account.NewRequest(t.Context(), tn, account.User).Transaction(func() error { return nil }).Statement()
+	r := &run{statement: &statement{tx: tx, tables: map[*catalog.Table]access.Table{}}, acct: acct}
+	fold := r.tenantFold(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}, Scoped: true}}, &bind.Env{})
+
+	if row, err := fold.row(); row != nil || !errors.Is(err, want) {
+		t.Fatalf("first row() = (%v, %v), want (nil, %v)", row, err, want)
+	}
+	row, err := fold.row()
+	if err != nil || len(row) != 2 || row[0].AsString() != "acme" {
+		t.Fatalf("retry row() = (%v, %v), want tenant row for acme", row, err)
+	}
+}

@@ -807,7 +807,7 @@ func (t *Tx) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return t.snapshot.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
+	return t.snapshot.StreamEvent(logentry.StreamID(id), pos)
 }
 
 // StreamEventAt returns the bytes of the event at the position pos of the
@@ -818,7 +818,7 @@ func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]
 	if err := t.CheckLive(); err != nil {
 		return nil, err
 	}
-	return t.snapshot.StreamEvent(streamID, logentry.StreamPos(pos))
+	return t.snapshot.StreamEvent(streamID, pos)
 }
 
 // Finish makes fn run when the Adjudicator has decided that t commits, with

@@ -100,7 +100,7 @@ func (sc *Checker) putSchedKey(env Env, lsn logentry.LSN, i int, shard ids.Shard
 	case ce.schedAt != 0:
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d schedules the event %s, which the entry at LSN %d already scheduled", lsn, ce.tag(), ce.schedAt)
 		return
-	case uint64(v.Pos) != ce.pos || uint64(v.Seq) != ce.event.Seq || v.EmittedAt != ids.EpochMicros(ce.event.EmittedAt) || v.VisibleAt != ids.EpochMicros(ce.event.VisibleAt) ||
+	case uint64(v.Pos) != ce.pos || v.Seq != ce.event.Seq || v.EmittedAt != ce.event.EmittedAt || v.VisibleAt != ce.event.VisibleAt ||
 		v.Name != optionalOf(ce.event.HasName, ce.event.Name.Raw()):
 		env.Findings.AddViolation("TX-2", "the committed entry at LSN %d schedules the event %s with another position, sequence number, time, or name than the event has", lsn, ce.tag())
 	case ce.event.VisibleAt <= ce.event.EmittedAt:
@@ -154,7 +154,7 @@ func (sc *Checker) ReadExtends(consumes []history.ConsumeRecord) {
 func (sc *Checker) checkExtended(env Env, lsn logentry.LSN, ce *committedEvent, v streamkey.StreamScheduled) {
 	sc.extended[ce.event.EventID]++
 	old := ce.sched
-	period := ce.event.VisibleAt - ce.event.EmittedAt
+	period := int64(ce.event.VisibleAt - ce.event.EmittedAt)
 	want := env.History.LeaderTime[lsn].UnixMicro() + period
 	switch {
 	case v.Pos != old.Pos || v.Seq != old.Seq || v.EmittedAt != old.EmittedAt || v.Name != old.Name || v.Token != old.Token:
@@ -309,10 +309,10 @@ func (sc *Checker) checkEmitted(env Env, lsn logentry.LSN, i int, ce *committedE
 		env.Findings.AddViolation(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
 	ev := ce.event
-	if at, ok := env.History.LeaderTime[lsn]; ok && at.UnixMicro() != ev.EmittedAt {
+	if at, ok := env.History.LeaderTime[lsn]; ok && ids.EpochMicrosOf(at) != ev.EmittedAt {
 		add("TX-2", "gives the event %s the emitted_at %d, and its leader time is %d", ce.tag(), ev.EmittedAt, at.UnixMicro())
 	}
-	switch want := v.VisibleAt(ev.EmittedAt); {
+	switch want := ids.EpochMicros(v.VisibleAt(int64(ev.EmittedAt))); {
 	case ev.VisibleAt < want:
 		add("EV-5", "gives the event %s the visible_at %d, before the time %d that its EMIT gives it", ce.tag(), ev.VisibleAt, want)
 	case ev.VisibleAt > want:

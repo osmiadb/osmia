@@ -645,8 +645,8 @@ func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (ch
 			continue
 		}
 		events := []history.StreamEvent{}
-		for pos := range root.End {
-			if root.Deleted.Contains(uint64(pos)) {
+		for pos := range uint64(root.End) {
+			if root.Deleted.Contains(pos) {
 				if _, eerr := v.StreamEvent(id, pos); !errors.Is(eerr, statemachine.ErrNoEvent) {
 					if ts.StreamError == "" {
 						ts.StreamError = fmt.Sprintf("StreamEvent(%d, %d) on deleted position returned %v, want ErrNoEvent", id, pos, eerr)
@@ -661,9 +661,9 @@ func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (ch
 				}
 				continue
 			}
-			events = append(events, history.StreamEvent{Pos: uint64(pos), Data: string(ev)})
+			events = append(events, history.StreamEvent{Pos: pos, Data: string(ev)})
 		}
-		if _, eerr := v.StreamEvent(id, root.End); !errors.Is(eerr, statemachine.ErrNoEvent) {
+		if _, eerr := v.StreamEvent(id, uint64(root.End)); !errors.Is(eerr, statemachine.ErrNoEvent) {
 			if ts.StreamError == "" {
 				ts.StreamError = fmt.Sprintf("StreamEvent(%d, %d) past end returned %v, want ErrNoEvent", id, root.End, eerr)
 			}

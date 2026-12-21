@@ -99,7 +99,7 @@ func (s *memSnapshot) Columnar() (ColumnarReader, bool) { return nil, false }
 // Cursor returns a RangeCursor whose reads are the scans of s, and which counts
 // its reads and its closes.
 func (s *memSnapshot) Cursor() (cursor.RangeCursor, error) { return &memCursor{s: s}, nil }
-func (s *memSnapshot) StreamEvent(logentry.StreamID, logentry.StreamPos) ([]byte, error) {
+func (s *memSnapshot) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
 	return nil, errors.New("the snapshot of the test holds no event")
 }
 

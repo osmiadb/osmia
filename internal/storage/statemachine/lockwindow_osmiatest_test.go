@@ -356,7 +356,7 @@ func TestLockWindowW4StreamReclaim(t *testing.T) {
 				close(gate.release)
 				for range 20 {
 					for pos := uint64(5); pos < 10; pos++ {
-						ev, err := vConc.StreamEvent(1, logentry.StreamPos(pos))
+						ev, err := vConc.StreamEvent(1, pos)
 						want := fmt.Sprintf("e%03d", pos)
 						if err != nil {
 							_ = vConc.Close()

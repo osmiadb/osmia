@@ -524,7 +524,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 				OriginShardID: "sender-1",
 				Pos:           outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: logentry.LSN(i + 1)},
 				Event: logentry.StreamEvent{
-					EventID: stepEventID(byte(i + 1)), EmittedAt: int64(emitAt),
+					EventID: stepEventID(byte(i + 1)), EmittedAt: emitAt,
 					HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02", Payload: logentry.NewEventBytes([]byte("p")),
 				},
 			}
@@ -732,8 +732,8 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 			Group: outboxkey.OutboxGroup{Src: src, Dst: dst, Target: sid},
 			Name:  opt.Some(testTargetIdent("s")),
 			Events: []commitrequest.OutboxDeliverEvent{
-				{OriginShardID: "s1", Pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1}, Event: logentry.StreamEvent{EventID: badID, EmittedAt: int64(emitAt), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02"}},
-				{OriginShardID: "s1", Pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 2}, Event: logentry.StreamEvent{EventID: coldID, EmittedAt: int64(emitAt), HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02"}},
+				{OriginShardID: "s1", Pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1}, Event: logentry.StreamEvent{EventID: badID, EmittedAt: emitAt, HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02"}},
+				{OriginShardID: "s1", Pos: outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 2}, Event: logentry.StreamEvent{EventID: coldID, EmittedAt: emitAt, HasTenant: true, TenantTypeID: 1, Tenant: "tenant-02"}},
 			},
 		}).Unwrap()
 		if ok || !ab.IsFault() {

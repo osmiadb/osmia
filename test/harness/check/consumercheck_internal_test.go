@@ -164,7 +164,7 @@ func (h *dlqTestHarness) insertEntry(op int, n byte, more []logentry.Mutation, m
 func (h *dlqTestHarness) insertEntryBytes(op int, n byte, payload []byte, more []logentry.Mutation, muts ...logentry.Mutation) {
 	h.t.Helper()
 	e := logentry.StreamEvent{
-		EventID: dlqTestEventID(n), Seq: uint64(n), EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a",
+		EventID: dlqTestEventID(n), Seq: ids.StreamSeq(n), EmittedAt: ids.EpochMicros(h.now), VisibleAt: ids.EpochMicros(h.now), HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a",
 		Payload: logentry.NewEventBytes(payload),
 	}
 	data, err := logentry.EncodeStreamEvent(e)
@@ -238,7 +238,7 @@ func TestTheChecksOfTheConsumersReportAnInsertIntoTheDLQThatMakesTheEventVisible
 		h := newDLQTestHarness(t, dlqTestOp(t, 0, 1))
 		var more []logentry.Mutation
 		if visible {
-			e := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
+			e := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: ids.EpochMicros(h.now), VisibleAt: ids.EpochMicros(h.now), HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
 			more = append(more, visiblePut(t, streamEventOf{1, e}, 0))
 		}
 		h.insertEntry(0, 1, more, h.dlq("a", 1, 100, consumerkey.DeadLetterTerm))
@@ -334,7 +334,7 @@ func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		e1 := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: h.now, VisibleAt: h.now, HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
+		e1 := logentry.StreamEvent{EventID: dlqTestEventID(1), Seq: 1, EmittedAt: ids.EpochMicros(h.now), VisibleAt: ids.EpochMicros(h.now), HasTenant: true, TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: "a", Payload: logentry.NewEventBytes(dlqTestEventBytes("t", "e1.0;"))}
 		e1Data, err := logentry.EncodeStreamEvent(e1)
 		if err != nil {
 			t.Fatal(err)

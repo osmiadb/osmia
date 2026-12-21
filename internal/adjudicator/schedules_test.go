@@ -137,12 +137,12 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 	}
 	ticks := e.ticksOf(t, s)
 	now := schedMicros(3*time.Minute + 10*time.Second)
-	if len(ticks) != 1 || ticks[0].ScheduledAt != schedMicros(3*time.Minute) || ticks[0].Trigger != logentry.TickCron || ticks[0].EmittedAt != now || ticks[0].VisibleAt != now {
+	if len(ticks) != 1 || ticks[0].ScheduledAt != schedMicros(3*time.Minute) || ticks[0].Trigger != logentry.TickCron || ticks[0].EmittedAt != ids.EpochMicros(now) || ticks[0].VisibleAt != ids.EpochMicros(now) {
 		t.Fatalf("the ticks are %+v, want one cron tick scheduled at %d and emitted at %d", ticks, schedMicros(3*time.Minute), now)
 	}
 	st := e.firingOf(t, s)
 	wantFiring(t, st, schedMicros(3*time.Minute), 2, 0, streamkey.SkipMissed, streamkey.BlockedNone)
-	if !st.HasLastAutoTick || st.LastAutoTickID != ticks[0].EventID || uint64(st.LastAutoTickSeq) != ticks[0].Seq {
+	if !st.HasLastAutoTick || st.LastAutoTickID != ticks[0].EventID || st.LastAutoTickSeq != ticks[0].Seq {
 		t.Fatalf("the state of the firing has the last tick %v %x %d, want the tick %x %d", st.HasLastAutoTick, st.LastAutoTickID, st.LastAutoTickSeq, ticks[0].EventID, ticks[0].Seq)
 	}
 	if got := m.emittedInto(uint64(s.ID)); got != 1 {

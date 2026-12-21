@@ -194,7 +194,7 @@ func RuleViolations(m history.Model) []history.Violation {
 	type streamSeqKey struct {
 		hasTenant bool
 		tenant    string
-		seq       uint64
+		seq       ids.StreamSeq
 	}
 	streamHave := map[catalog.ObjectID]map[streamSeqKey]bool{}
 	for _, sid := range slices.Sorted(maps.Keys(m.Streams)) {
@@ -218,14 +218,14 @@ func RuleViolations(m history.Model) []history.Violation {
 		for _, key := range within(streamkey.StreamEventGroupSpan(sid)) {
 			if _, kt, seq, err := streamkey.DecodeStreamBySeqKey([]byte(key)); err == nil {
 				tid, hasTenant := kt.ID()
-				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: uint64(seq)}] {
+				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: seq}] {
 					vs = append(vs, stateViolation("the stream %d has live stream_event key %x (seq %d), which is missing from the Stream layer", sid, key, seq))
 				}
 				continue
 			}
 			if _, kt, seq, err := streamkey.DecodeStreamSchedBySeqKey([]byte(key)); err == nil {
 				tid, hasTenant := kt.ID()
-				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: uint64(seq)}] {
+				if !have[streamSeqKey{hasTenant: hasTenant, tenant: tid, seq: seq}] {
 					vs = append(vs, stateViolation("the stream %d has scheduled stream_event key %x (seq %d), which is missing from the Stream layer", sid, key, seq))
 				}
 			}
@@ -965,12 +965,12 @@ func isLiveStreamEvent(m history.Model, sid logentry.StreamID, ev logentry.Strea
 	if ev.HasTenant {
 		kt = keyspace.ForTenant(ids.TenantTypeID(ev.TenantTypeID), ev.Tenant)
 	}
-	if k, err := streamkey.StreamBySeqKey(sid, kt, ids.StreamSeq(ev.Seq)); err == nil {
+	if k, err := streamkey.StreamBySeqKey(sid, kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {
 			return true
 		}
 	}
-	if k, err := streamkey.StreamSchedBySeqKey(sid, kt, ids.StreamSeq(ev.Seq)); err == nil {
+	if k, err := streamkey.StreamSchedBySeqKey(sid, kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {
 			return true
 		}

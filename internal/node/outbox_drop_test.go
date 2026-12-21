@@ -430,7 +430,7 @@ func outboxDeliverOn(t *testing.T, sh *shardUnit, g outboxkey.OutboxGroup, origi
 	events := make([]commitrequest.OutboxDeliverEvent, len(positions))
 	for i, p := range positions {
 		events[i] = commitrequest.OutboxDeliverEvent{Pos: p, OriginShardID: ids.ShardID(origin), Event: logentry.StreamEvent{
-			EventID: [16]byte{1, byte(i)}, EmittedAt: adj.LeaderTime().Add(-time.Second).UnixMicro(),
+			EventID: [16]byte{1, byte(i)}, EmittedAt: ids.EpochMicrosOf(adj.LeaderTime().Add(-time.Second)),
 			HasTenant: true, TenantTypeID: g.Dst.TypeID(), Tenant: id,
 		}}
 	}

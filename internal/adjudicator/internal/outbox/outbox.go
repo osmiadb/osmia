@@ -838,7 +838,7 @@ func (d *Decider) Deliver(op commitrequest.OutboxDeliver) kvstage.Step[struct{}]
 	dup := make([]bool, len(op.Events))
 	var g kvstage.PreloadGather
 	for i, e := range op.Events {
-		if ids.EpochMicros(e.Event.EmittedAt) >= d.now && !defectOn(defectSkipsHLCAdvance) {
+		if e.Event.EmittedAt >= d.now && !defectOn(defectSkipsHLCAdvance) {
 			return kvstage.Fault[struct{}](fmt.Errorf("an event of EMIT ASYNC INTO committed at %d is delivered at %d, which is not after it", e.Event.EmittedAt, d.now))
 		}
 		key, err := outboxkey.InboxDedupEventKey(dst, e.Event.EventID)

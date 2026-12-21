@@ -187,7 +187,7 @@ type View interface {
 	Cursor() (cursor.RangeCursor, error)
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream id in the state.
-	StreamEvent(id logentry.StreamID, pos logentry.StreamPos) ([]byte, error)
+	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
 	// LSN returns the LSN of the state.
 	LSN() logentry.LSN
 	// CatalogVersion returns the catalog version of the state: the LSN of

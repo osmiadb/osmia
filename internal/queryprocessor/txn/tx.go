@@ -108,7 +108,7 @@ type Snapshot interface {
 	Cursor() (cursor.RangeCursor, error)
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream id in the state.
-	StreamEvent(id logentry.StreamID, pos logentry.StreamPos) ([]byte, error)
+	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
 	// Columnar returns the columnar projection of the state, and false when
 	// the state has none.
 	Columnar() (ColumnarReader, bool)

@@ -203,7 +203,7 @@ func (h *obHistory) deliverAt(shard string, at int64, evs ...*obEvent) {
 func (h *obHistory) appendMut(at int64, ev *obEvent) logentry.StreamAppend {
 	h.t.Helper()
 	h.seq++
-	se := logentry.StreamEvent{EventID: ev.id, Seq: h.seq, EmittedAt: ev.at, VisibleAt: at, CausedBy: ev.causedBy, Payload: logentry.NewEventBytes([]byte{1})}
+	se := logentry.StreamEvent{EventID: ev.id, Seq: ids.StreamSeq(h.seq), EmittedAt: ids.EpochMicros(ev.at), VisibleAt: ids.EpochMicros(at), CausedBy: ev.causedBy, Payload: logentry.NewEventBytes([]byte{1})}
 	if h.defect == "causedBy" {
 		se.CausedBy = nil
 	}

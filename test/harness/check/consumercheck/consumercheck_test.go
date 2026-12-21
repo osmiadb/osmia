@@ -205,7 +205,7 @@ func (h *consumerHistory) streamEvent(tn string, n byte, key string) {
 	}
 	ev := testEvent(n, key)
 	raw := logentry.StreamEvent{
-		EventID: id, Seq: uint64(ev.Seq), VisibleAt: int64(ev.VisibleAt), HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn,
+		EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn,
 		HasOrderingKey: key != "", OrderingKey: logentry.NewEventText(key), Payload: logentry.NewEventBytes(loadEventBytes("t", fmt.Sprintf("e%d.0;", n))),
 	}
 	h.streams.raw[id] = raw
@@ -1642,7 +1642,7 @@ func (h *consumerHistory) asQueue(size, perTenant, max uint64) {
 func (h *consumerHistory) queueEvent(tn string, n byte, lsn logentry.LSN) {
 	id := consumerEventID(n)
 	ev := testEvent(n, "")
-	raw := logentry.StreamEvent{EventID: id, Seq: uint64(ev.Seq), VisibleAt: int64(ev.VisibleAt), HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn, Payload: logentry.NewEventBytes(loadEventBytes("t", fmt.Sprintf("e%d.0;", n)))}
+	raw := logentry.StreamEvent{EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn, Payload: logentry.NewEventBytes(loadEventBytes("t", fmt.Sprintf("e%d.0;", n)))}
 	h.streams.raw[id] = raw
 	h.streams.byID[id] = checkcore.StreamEventView{
 		ID: id, Seq: uint64(ev.Seq), VisibleAt: int64(ev.VisibleAt), Size: checkcore.EventSize(raw),
@@ -1946,7 +1946,7 @@ func TestTheChecksOfTheConsumersTakeAProbeOfTheLimitsThatAFaultEnds(t *testing.T
 func (h *consumerHistory) scheduleQueueEvent(tn string, n byte, payload int) {
 	lsn := h.lsn + 1
 	id := consumerEventID(n)
-	raw := logentry.StreamEvent{EventID: id, Seq: uint64(n), HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn, Payload: logentry.NewEventBytes(make([]byte, payload))}
+	raw := logentry.StreamEvent{EventID: id, Seq: ids.StreamSeq(n), HasTenant: tn != "", TenantTypeID: ids.TenantTypeID(sqlmodel.TenantType), Tenant: tn, Payload: logentry.NewEventBytes(make([]byte, payload))}
 	ce := checkcore.StreamEventView{
 		ID: id, Seq: uint64(n), Size: checkcore.EventSize(raw),
 		Tenant: optWhen(tn != "", tn), Stream: logentry.StreamID(testConsumer), Shard: shardA,

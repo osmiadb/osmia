@@ -177,13 +177,13 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			StreamEventRef: ref, EmittedAt: d.now, EventID: ev.EventID,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		}
-		if _, ab, ok := d.becomeVisible(s, t, seq, visibleAt, visible).Unwrap(); !ok {
+		if _, ab, ok := d.becomeVisible(s, t, uint64(seq), visibleAt, visible).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		d.leaveExpiry(lim, visibleAt)
 	}
 	d.added(s, t, wasLive, uint64(ref.Pos))
-	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: d.at, VisibleAt: d.at}
+	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: uint64(seq), EmittedAt: d.at, VisibleAt: d.at}
 	if scheduled {
 		assigned.VisibleAt = visibleAt.Time().In(d.at.Location())
 	}
@@ -196,7 +196,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 	}
 	d.emits = append(d.emits, assigned)
 	if ev.Trigger == logentry.TickManual && defectOn(defectRedriveOrManualBlocks) {
-		if _, ab, ok := d.blockingTick(s.id, ev.EventID, seq).Unwrap(); !ok {
+		if _, ab, ok := d.blockingTick(s.id, ev.EventID, uint64(seq)).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	}
@@ -219,7 +219,7 @@ func (d *streamDecider) place(s *runStream, ev *logentry.StreamEvent, emittedAt,
 	if s.end == math.MaxUint64 {
 		return streamkey.StreamEventRef{}, fmt.Errorf("stream %d has given every position of the stream layer", s.id)
 	}
-	ev.Seq, ev.EmittedAt, ev.VisibleAt = uint64(seq), int64(emittedAt), int64(visibleAt)
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, emittedAt, visibleAt
 	record, err := logentry.EncodeStreamEvent(*ev)
 	if err != nil {
 		return streamkey.StreamEventRef{}, err

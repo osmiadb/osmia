@@ -285,7 +285,7 @@ func readStream(t *testing.T, sh *shardUnit, id catalog.ObjectID) streamOn {
 		s.endLen = len(raw)
 	}
 	for pos := range s.end {
-		_, err := v.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
+		_, err := v.StreamEvent(logentry.StreamID(id), pos)
 		switch {
 		case err == nil:
 			s.live = append(s.live, pos)

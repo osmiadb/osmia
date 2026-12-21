@@ -798,7 +798,7 @@ func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspac
 			d.dropped = true
 		}
 	}
-	emittedAt := ids.EpochMicros(ev.EmittedAt)
+	emittedAt := ev.EmittedAt
 	wasLive := t.live()
 	ref, err := d.place(s, &ev, emittedAt, d.now)
 	if err != nil {
@@ -808,12 +808,12 @@ func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspac
 		StreamEventRef: ref, EmittedAt: emittedAt, EventID: ev.EventID,
 		OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 	}
-	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, d.now, visible).Unwrap(); !ok {
+	if _, ab, ok := d.becomeVisible(s, t, uint64(ev.Seq), d.now, visible).Unwrap(); !ok {
 		return ab.Into[uint64]()
 	}
 	d.leaveExpiry(lim, d.now)
 	d.added(s, t, wasLive, uint64(ref.Pos))
-	return kvstage.Ready(ev.Seq)
+	return kvstage.Ready(uint64(ev.Seq))
 }
 
 // deliveryFits returns how many leading events of sizes fit under lim.
@@ -893,7 +893,7 @@ func (d *streamDecider) AllocSeq(id logentry.StreamID, ev *logentry.StreamEvent)
 	if s.end == math.MaxUint64 {
 		return kvstage.Fault[allocatedEvent](fmt.Errorf("stream %d has given every position of the stream layer", s.id))
 	}
-	ev.Seq, ev.EmittedAt, ev.VisibleAt = uint64(seq), int64(d.now), int64(d.now)
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, d.now, d.now
 	record, err := logentry.EncodeStreamEvent(*ev)
 	if err != nil {
 		return kvstage.Fault[allocatedEvent](err)

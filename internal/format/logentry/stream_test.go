@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
@@ -75,7 +76,7 @@ func FuzzStreamEvent(f *testing.F) {
 	f.Add([]byte("0"), false, "0", "0", "1", "0", false, "\xec", int64(-5), uint64(9))
 	f.Fuzz(func(t *testing.T, payload []byte, hasOrderingKey bool, n1, v1, n2, v2 string, hasTenant bool, tenant string, at int64, seq uint64) {
 		e := logentry.StreamEvent{
-			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: seq, EmittedAt: at, VisibleAt: at + 1,
+			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: ids.StreamSeq(seq), EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(at + 1),
 			HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: hasOrderingKey, OrderingKey: logentry.NewEventText(n1),
 			HasName: hasTenant && len(payload)%2 == 1, Name: logentry.NewEventText(v2),
 			Headers: []logentry.StreamHeader{{Name: n1, Value: logentry.NewEventText(v1)}, {Name: n2, Value: logentry.NewEventText(v2)}},

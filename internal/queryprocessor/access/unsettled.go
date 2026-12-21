@@ -724,7 +724,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 	if err != nil {
 		return nil, err
 	}
-	se.Seq, se.EmittedAt, se.VisibleAt = uint64(ev.event.Seq), int64(ev.event.EmittedAt), int64(ev.event.VisibleAt)
+	se.Seq, se.EmittedAt, se.VisibleAt = ev.event.Seq, ev.event.EmittedAt, ev.event.VisibleAt
 	if !ev.inProcess {
 		p := ev.pending
 		return ownerEventValues(se, r.o.Ticks, r.o.Events.Columns,

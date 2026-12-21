@@ -1996,7 +1996,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 			if decErr != nil {
 				return decErr
 			}
-			rawEv, evErr := sv.StreamEvent(logentry.StreamID(sID), logentry.StreamPos(bySeq.Pos))
+			rawEv, evErr := sv.StreamEvent(logentry.StreamID(sID), uint64(bySeq.Pos))
 			if evErr != nil {
 				return evErr
 			}

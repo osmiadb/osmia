@@ -594,7 +594,7 @@ func (v *refView) CatalogVersion() logentry.LSN { return v.catalog }
 func (v *refView) Columnar() (colpart.State, bool) { return nil, false }
 
 // StreamEvent fails: the projection holds the SHARED tables only.
-func (v *refView) StreamEvent(id logentry.StreamID, pos logentry.StreamPos) ([]byte, error) {
+func (v *refView) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
 	return nil, fmt.Errorf("read the event at position %d of the stream %d: the projection of the SHARED tables holds no event", pos, id)
 }
 

@@ -28,7 +28,7 @@ import (
 // visible, in microseconds, with the name name, or with none.
 func schedEventOf(tn string, seq uint64, m int64, emitted, visible int64, name string) logentry.StreamEvent {
 	e := eventOf(tn, seq, m, 0, 10)
-	e.EmittedAt, e.VisibleAt = emitted, visible
+	e.EmittedAt, e.VisibleAt = ids.EpochMicros(emitted), ids.EpochMicros(visible)
 	e.HasName, e.Name = name != "", logentry.NewEventText(name)
 	return e
 }
@@ -113,13 +113,13 @@ func goodScheduledHistory(t *testing.T) *streamHistory {
 	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(evPast, " VISIBLE AT $p3", history.TimestampValue(0, 0)))
 	of := func(e logentry.StreamEvent) []streamEventOf { return []streamEventOf{{schedID, e}} }
 	h.commits = []streamCommit{
-		{op: opSchedNamed, shard: shardA, sched: of(evNamed), leader: evNamed.EmittedAt},
-		{op: opSchedShort, shard: shardA, sched: of(evShort), leader: evShort.EmittedAt},
+		{op: opSchedNamed, shard: shardA, sched: of(evNamed), leader: int64(evNamed.EmittedAt)},
+		{op: opSchedShort, shard: shardA, sched: of(evShort), leader: int64(evShort.EmittedAt)},
 		{op: -1, shard: shardA, promote: of(evShort), leader: 60000},
-		{op: opSchedToCancel, shard: shardA, sched: of(evCanceled), leader: evCanceled.EmittedAt},
+		{op: opSchedToCancel, shard: shardA, sched: of(evCanceled), leader: int64(evCanceled.EmittedAt)},
 		{op: opSchedCancel, shard: shardA, more: []logentry.Mutation{scheduledDelete(t, of(evCanceled)[0])}, leader: 75000},
 		{op: opSchedIgnored, shard: shardA, leader: 76000},
-		{op: opSchedPast, shard: shardA, events: of(evPast), leader: evPast.EmittedAt},
+		{op: opSchedPast, shard: shardA, events: of(evPast), leader: int64(evPast.EmittedAt)},
 	}
 	return h
 }
@@ -160,7 +160,7 @@ func TestScheduledChecksReportACanceledEventThatBecomesVisible(t *testing.T) {
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 0 of the event e13.0, and makes the event visible")
 
 	h = goodScheduledHistory(t)
-	h.commits = append(h.commits, streamCommit{op: -1, shard: shardA, promote: of, leader: evCanceled.VisibleAt})
+	h.commits = append(h.commits, streamCommit{op: -1, shard: shardA, promote: of, leader: int64(evCanceled.VisibleAt)})
 	wantStreamViolation(t, h.check(), "EV-5", "makes the event e13.0 visible, which the CANCEL of operation 3 canceled at LSN 5")
 
 	h = goodScheduledHistory(t)
@@ -257,7 +257,7 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 			h.ops[i].Request.Life = 1
 		}
 	}
-	h.commits[2].leader = evCanceled.EmittedAt
+	h.commits[2].leader = int64(evCanceled.EmittedAt)
 	// An event VISIBLE AFTER the limit of 365 days, which a CANCEL NAMED
 	// cancels, and an EMIT past the limit and one that breaks a CHECK
 	// constraint, which fail.
@@ -266,7 +266,7 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 	cancelOp := h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, history.Step{SQL: "CANCEL ON " + workload.SchedStream + " NAMED $p1", Params: []history.Value{history.StringValue(far.Name.Raw())}})
 	of := func(e logentry.StreamEvent) []streamEventOf { return []streamEventOf{{schedID, e}} }
 	h.commits = append(h.commits,
-		streamCommit{op: farOp, shard: shardA, sched: of(far), leader: far.EmittedAt},
+		streamCommit{op: farOp, shard: shardA, sched: of(far), leader: int64(far.EmittedAt)},
 		streamCommit{op: cancelOp, shard: shardA, more: []logentry.Mutation{scheduledDelete(t, of(far)[0])}, leader: 95000},
 	)
 	for _, reason := range []string{"INVALID_VALUE", "CHECK_VIOLATION"} {
@@ -300,7 +300,7 @@ func extended(t *testing.T, entry bool, at int64) *streamHistory {
 	}}}
 	if entry {
 		e := evNamed
-		e.VisibleAt = at
+		e.VisibleAt = ids.EpochMicros(at)
 		h.commits = append(h.commits, streamCommit{op: -1, shard: shardA, more: []logentry.Mutation{scheduledPut(t, streamEventOf{schedID, e}, 0)}, leader: 100000})
 	}
 	return h
@@ -335,6 +335,6 @@ func TestScheduledChecksReportAnEventVisibleAfterTheLimit(t *testing.T) {
 	h := goodScheduledHistory(t)
 	far := schedEventOf(tenantA, 10, 16, 90000, 90000+workload.VisibleLimit.Microseconds()+1, "")
 	h.addOp(history.MethodExecuteTx, tenantA, history.OK, &history.Response{}, emitStep(far, " VISIBLE AFTER $p3", afterValue(workload.VisibleLimit+time.Microsecond)))
-	h.commits = append(h.commits, streamCommit{op: len(h.ops) - 1, shard: shardA, sched: []streamEventOf{{schedID, far}}, leader: far.EmittedAt})
+	h.commits = append(h.commits, streamCommit{op: len(h.ops) - 1, shard: shardA, sched: []streamEventOf{{schedID, far}}, leader: int64(far.EmittedAt)})
 	wantStreamViolation(t, h.check(), "EV-5", "more than the 31536000000000 that VISIBLE AT and VISIBLE AFTER take")
 }

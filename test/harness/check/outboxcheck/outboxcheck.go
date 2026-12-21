@@ -1011,11 +1011,11 @@ func (o *Checker) checkStore(s outboxStore, ev *outboxEvent) {
 	got := s.event
 	where := fmt.Sprintf("the committed entry at LSN %d on %s stores the event %x", s.lsn, s.shard, ev.id)
 	switch {
-	case ids.EpochMicros(got.EmittedAt) != ev.emittedAt:
+	case got.EmittedAt != ev.emittedAt:
 		o.add("EV-11", "%s with the emitted_at %d, and its emit has %d", where, got.EmittedAt, ev.emittedAt)
 	case !slices.Equal(got.CausedBy, ev.causedBy):
 		o.add("EV-11", "%s with the caused_by %x, and its emit has %x", where, got.CausedBy, ev.causedBy)
-	case ids.EpochMicros(got.VisibleAt) != s.at:
+	case got.VisibleAt != s.at:
 		o.add("EV-11", "%s with the visible_at %d, and the commit time of the store is %d", where, got.VisibleAt, s.at)
 	case s.at <= ev.emittedAt:
 		o.add("EV-11", "%s at the commit time %d, which is not after its emitted_at %d", where, s.at, ev.emittedAt)

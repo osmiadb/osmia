@@ -593,11 +593,11 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	if err != nil {
 		return nil, err
 	}
-	emitted, ok := timeval.TimestampFromMicros(e.EmittedAt)
+	emitted, ok := timeval.TimestampFromMicros(int64(e.EmittedAt))
 	if !ok {
 		return nil, fmt.Errorf("the event %d has the emitted_at %d, outside the range of TIMESTAMP", e.Seq, e.EmittedAt)
 	}
-	visible, ok := timeval.TimestampFromMicros(e.VisibleAt)
+	visible, ok := timeval.TimestampFromMicros(int64(e.VisibleAt))
 	if !ok {
 		return nil, fmt.Errorf("the event %d has the visible_at %d, outside the range of TIMESTAMP", e.Seq, e.VisibleAt)
 	}
@@ -605,7 +605,7 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	base := catalog.EventSystemColumnCount + len(extra)
 	values := make([]types.Value, base+len(cols))
 	values[catalog.EventIDColumn] = types.UUIDValue(uuid.UUID(e.EventID))
-	values[catalog.SeqColumn] = types.Uint64Value(e.Seq)
+	values[catalog.SeqColumn] = types.Uint64Value(uint64(e.Seq))
 	values[catalog.EmittedAtColumn] = types.TimestampValue(emitted)
 	values[catalog.VisibleAtColumn] = types.TimestampValue(visible)
 	values[catalog.OrderingKeyColumn] = optionalString(e.HasOrderingKey, e.OrderingKey.Raw())

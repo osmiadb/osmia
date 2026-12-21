@@ -455,9 +455,6 @@ func tornTail(rest []byte, off int64) bool {
 	return hasLostSector(rest, off)
 }
 
-// hasFrames reports whether the segment holds at least one written frame.
-func (s *segment) hasFrames() bool { return s.end > s.start }
-
 // hasLostSector reports whether the frame at offset off has a sector that
 // reads as zeros: a whole sector after the first, or the part of the last
 // sector up to the end of the frame. The first sector holds the header, which

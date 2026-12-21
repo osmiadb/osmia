@@ -572,7 +572,7 @@ func (e *streamEnv) check(t *testing.T, m streamModel) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if rec.Seq != ev.seq || rec.EmittedAt != ev.emitted || rec.VisibleAt != ev.visible || rec.Tenant != ev.tenant || rec.Size() != ev.size || rec.HasName != ev.hasName || rec.Name.Raw() != ev.name {
+			if rec.Seq != ids.StreamSeq(ev.seq) || rec.EmittedAt != ids.EpochMicros(ev.emitted) || rec.VisibleAt != ids.EpochMicros(ev.visible) || rec.Tenant != ev.tenant || rec.Size() != ev.size || rec.HasName != ev.hasName || rec.Name.Raw() != ev.name {
 				t.Fatalf("stream %d has the event %+v at the position %d, want %+v", id, rec, ev.pos, ev)
 			}
 		}
@@ -787,7 +787,7 @@ func TestConcurrentEmitsGetIncreasingSequenceNumbers(t *testing.T) {
 			}
 			for _, raw := range a.Events {
 				ev, err := logentry.DecodeStreamEvent(raw)
-				if err != nil || ev.Seq != want {
+				if err != nil || ev.Seq != ids.StreamSeq(want) {
 					t.Fatalf("the entry at LSN %d has the event %+v, %v, want the sequence number %d", lsn, ev, err, want)
 				}
 				want++

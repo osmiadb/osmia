@@ -114,11 +114,11 @@ type StreamEvent struct {
 	// EventID is the UUIDv7 of the event.
 	EventID [16]byte
 	// Seq is the sequence number of the event in its Stream on its shard.
-	Seq uint64
+	Seq ids.StreamSeq
 	// EmittedAt and VisibleAt are the commit time of the event and the time
 	// from which it is visible, in microseconds since the Unix epoch.
-	EmittedAt int64
-	VisibleAt int64
+	EmittedAt ids.EpochMicros
+	VisibleAt ids.EpochMicros
 	// HasTenant says whether the event has a tenant, and TenantTypeID and
 	// Tenant are its tenant type ID and its tenant ID when it has one.
 	// HasOrderingKey and HasName say the same of the ordering key and of the
@@ -198,9 +198,9 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 	slices.SortStableFunc(headers, func(a, b StreamHeader) int { return strings.Compare(a.Name, b.Name) })
 	msg := &internalv1.StreamEventRecord{
 		EventId:         e.EventID[:],
-		Seq:             e.Seq,
-		EmittedAtMicros: e.EmittedAt,
-		VisibleAtMicros: e.VisibleAt,
+		Seq:             uint64(e.Seq),
+		EmittedAtMicros: int64(e.EmittedAt),
+		VisibleAtMicros: int64(e.VisibleAt),
 		Headers:         make([]*internalv1.StreamEventHeader, len(headers)),
 		Payload:         e.Payload.Bytes(),
 	}
@@ -271,9 +271,9 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 		return StreamEvent{}, fmt.Errorf("decode the event %d: its tenant ID and its tenant type ID do not agree", msg.GetSeq())
 	}
 	e := StreamEvent{
-		Seq:            msg.GetSeq(),
-		EmittedAt:      msg.GetEmittedAtMicros(),
-		VisibleAt:      msg.GetVisibleAtMicros(),
+		Seq:            ids.StreamSeq(msg.GetSeq()),
+		EmittedAt:      ids.EpochMicros(msg.GetEmittedAtMicros()),
+		VisibleAt:      ids.EpochMicros(msg.GetVisibleAtMicros()),
 		HasTenant:      msg.Tenant != nil,
 		TenantTypeID:   ids.TenantTypeID(msg.GetTenantTypeId()),
 		Tenant:         msg.GetTenant(),

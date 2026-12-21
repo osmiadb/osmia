@@ -64,7 +64,7 @@ func checkView(t *testing.T, v *statemachine.View, md *model, lsn logentry.LSN) 
 	t.Helper()
 	for _, id := range []uint64{1, 2, 3, 9} {
 		for pos := range uint64(12) {
-			got, err := v.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
+			got, err := v.StreamEvent(logentry.StreamID(id), pos)
 			events := md.streams[id]
 			if pos < uint64(len(events)) && !md.deleted[id][pos] {
 				if err != nil || string(got) != events[pos] {

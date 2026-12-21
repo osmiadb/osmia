@@ -349,7 +349,7 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 			return fmt.Errorf("View.StreamRoot(%d).Deleted encoding mismatch at LSN %d", id, snap.lsn)
 		}
 		for pos := uint64(0); pos < uint64(gotRoot.End); pos++ {
-			ev, err := v.StreamEvent(logentry.StreamID(id), logentry.StreamPos(pos))
+			ev, err := v.StreamEvent(logentry.StreamID(id), pos)
 			if st.deleted.Contains(pos) {
 				if !errors.Is(err, statemachine.ErrNoEvent) {
 					return fmt.Errorf("View.StreamEvent(%d, %d) deleted = (%x, %w), want ErrNoEvent", id, pos, ev, err)
@@ -363,7 +363,7 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 				}
 			}
 		}
-		if _, err := v.StreamEvent(logentry.StreamID(id), gotRoot.End); !errors.Is(err, statemachine.ErrNoEvent) {
+		if _, err := v.StreamEvent(logentry.StreamID(id), uint64(gotRoot.End)); !errors.Is(err, statemachine.ErrNoEvent) {
 			return fmt.Errorf("View.StreamEvent(%d, end=%d) = %w, want ErrNoEvent", id, gotRoot.End, err)
 		}
 	}

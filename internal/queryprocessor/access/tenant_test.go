@@ -283,7 +283,7 @@ func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 		t.Fatalf("EncodeRow(%#v): %v", row, err)
 	}
 	if catalog.HasRowIDs(tbl.Def) {
-		_, kt, pk, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+		_, kt, pk, err := tablekey.DecodeTableRowPrefix(key, tbl.Def.TenantTypeID())
 		if err != nil {
 			t.Fatal(err)
 		}

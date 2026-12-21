@@ -374,7 +374,7 @@ func oneShardTenants(t *testing.T, p *queryprocessor.Processor) (tenant.Key, ten
 			t.Fatal(err)
 		}
 		id, _ := tn.Get()
-		sid := shardmap.Default().ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
+		sid := shardmap.Default().ShardForTenant(tn.TypeID(), id)
 		if other, ok := first[string(sid)]; ok && sid != DefaultShardID {
 			return other, tn, string(sid)
 		}
@@ -494,7 +494,7 @@ func TestACrossTenantQueryWaitsForTheRefTicketsOfEveryTenant(t *testing.T) {
 // refTenantOf returns the tenant of the keys of tn.
 func refTenantOf(tn tenant.Key) keyspace.Tenant {
 	id, _ := tn.Get()
-	return keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
+	return keyspace.ForTenant(tn.TypeID(), id)
 }
 
 // An interactive Transaction of a tenant reads the SHARED tables at its

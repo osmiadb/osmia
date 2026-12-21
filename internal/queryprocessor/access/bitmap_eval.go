@@ -93,9 +93,9 @@ type bitmapEvaluator struct {
 	scope        *account.Statement
 	t            Table
 	kt           keyspace.Tenant
-	specs        map[uint32]bitmapIndexSpec
+	specs        map[ids.IndexID]bitmapIndexSpec
 	liveRows     *trackedBitmap
-	nullRows     map[uint32]*trackedBitmap
+	nullRows     map[ids.IndexID]*trackedBitmap
 	scannedBytes int64
 }
 
@@ -120,9 +120,9 @@ func EvalBitmap(tx Reader, acct *account.Statement, t Table, expr BitmapPredicat
 	if err != nil {
 		return nil, err
 	}
-	specs := make(map[uint32]bitmapIndexSpec, len(specList))
+	specs := make(map[ids.IndexID]bitmapIndexSpec, len(specList))
 	for _, s := range specList {
-		specs[uint32(s.id)] = s
+		specs[s.id] = s
 	}
 
 	scope := acct.Scope()
@@ -135,7 +135,7 @@ func EvalBitmap(tx Reader, acct *account.Statement, t Table, expr BitmapPredicat
 		t:        t,
 		kt:       kt,
 		specs:    specs,
-		nullRows: map[uint32]*trackedBitmap{},
+		nullRows: map[ids.IndexID]*trackedBitmap{},
 	}
 
 	pair, err := ev.eval(expr, true, false)
@@ -167,7 +167,7 @@ func EvalBitmap(tx Reader, acct *account.Statement, t Table, expr BitmapPredicat
 	}, nil
 }
 
-func (ev *bitmapEvaluator) specOf(indexID uint32) (bitmapIndexSpec, error) {
+func (ev *bitmapEvaluator) specOf(indexID ids.IndexID) (bitmapIndexSpec, error) {
 	s, ok := ev.specs[indexID]
 	if !ok {
 		return bitmapIndexSpec{}, fmt.Errorf("evaluate bitmap expression on table %d: unknown bitmap index ID %d", ev.t.Def.ID, indexID)
@@ -206,7 +206,7 @@ func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, 
 		if err := ev.acct.Pass(n); err != nil {
 			return err
 		}
-		_, _, rowID, err := tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(ev.t.Def.TenantTypeID()))
+		_, _, rowID, err := tablekey.DecodeRowIdMapKey(key, ev.t.Def.TenantTypeID())
 		if err != nil {
 			return err
 		}
@@ -226,7 +226,7 @@ func (ev *bitmapEvaluator) getNullRows(spec bitmapIndexSpec, src catalog.ReadSou
 	if err != nil {
 		return nil, err
 	}
-	if cached, ok := ev.nullRows[uint32(spec.id)]; ok {
+	if cached, ok := ev.nullRows[spec.id]; ok {
 		if err := ev.tx.RecordReadRange(src, span.Start, span.End); err != nil {
 			return nil, err
 		}
@@ -237,7 +237,7 @@ func (ev *bitmapEvaluator) getNullRows(spec bitmapIndexSpec, src catalog.ReadSou
 		tb.release()
 		return nil, err
 	}
-	ev.nullRows[uint32(spec.id)] = tb
+	ev.nullRows[spec.id] = tb
 	return tb, nil
 }
 
@@ -252,7 +252,7 @@ func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src catalog
 		if err := ev.acct.Pass(n); err != nil {
 			return err
 		}
-		_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(ev.t.Def.TenantTypeID()), valKind)
+		_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ev.t.Def.TenantTypeID(), valKind)
 		if err != nil {
 			return err
 		}
@@ -606,7 +606,7 @@ func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []RangeP
 	enc.RunOptimize()
 	var size int64
 	for _, e := range wide {
-		prefix, err := tablekey.BitmapReversePrefix(ev.t.Def.ID, ids.IndexID(e.IndexID), ev.kt)
+		prefix, err := tablekey.BitmapReversePrefix(ev.t.Def.ID, e.IndexID, ev.kt)
 		if err != nil {
 			return false, err
 		}
@@ -1416,9 +1416,9 @@ func evalBitmapPairOnTable(tx Reader, acct, scope *account.Statement, t Table, e
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	specs := make(map[uint32]bitmapIndexSpec, len(specList))
+	specs := make(map[ids.IndexID]bitmapIndexSpec, len(specList))
 	for _, s := range specList {
-		specs[uint32(s.id)] = s
+		specs[s.id] = s
 	}
 	sub := &bitmapEvaluator{
 		tx:       tx,
@@ -1427,7 +1427,7 @@ func evalBitmapPairOnTable(tx Reader, acct, scope *account.Statement, t Table, e
 		t:        t,
 		kt:       kt,
 		specs:    specs,
-		nullRows: map[uint32]*trackedBitmap{},
+		nullRows: map[ids.IndexID]*trackedBitmap{},
 	}
 	pair, err := sub.eval(expr, needTrue, needFalse)
 	if scannedBytes != nil {

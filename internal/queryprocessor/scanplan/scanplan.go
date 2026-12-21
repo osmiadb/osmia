@@ -39,11 +39,11 @@ type LinkColSolePK[S catalog.ReadSource] struct {
 	Source S
 }
 
-// LinkColIndex marks a column backed by a single-column bitmap index Key,
+// LinkColIndex marks a column backed by a single-column bitmap index IndexID,
 // which Source reads.
 type LinkColIndex[S catalog.ReadSource] struct {
-	Key    catalog.Key
-	Source S
+	IndexID catalog.IndexID
+	Source  S
 }
 
 func (LinkColTenant[S]) linkColSource()   {}
@@ -94,7 +94,7 @@ func (m *linkColSourceMatcher[S, R]) index(c LinkColIndex[S])       { m.out = m.
 // LinkCol describes one constituent column of a LINK on a table and how it
 // is read.
 type LinkCol[S catalog.ReadSource] struct {
-	ColPos   int
+	ColPos   catalog.ColPos
 	Nullable bool
 	Access   LinkColSource[S]
 }
@@ -137,7 +137,9 @@ func mapLinkColSource[S, R catalog.ReadSource](a LinkColSource[S], source func(S
 		Tenant:   func(LinkColTenant[S]) LinkColSource[R] { return LinkColTenant[R]{} },
 		PKPrefix: func(LinkColPKPrefix[S]) LinkColSource[R] { return LinkColPKPrefix[R]{} },
 		SolePK:   func(c LinkColSolePK[S]) LinkColSource[R] { return LinkColSolePK[R]{Source: source(c.Source)} },
-		Index:    func(c LinkColIndex[S]) LinkColSource[R] { return LinkColIndex[R]{Key: c.Key, Source: source(c.Source)} },
+		Index: func(c LinkColIndex[S]) LinkColSource[R] {
+			return LinkColIndex[R]{IndexID: c.IndexID, Source: source(c.Source)}
+		},
 	})
 }
 
@@ -184,12 +186,12 @@ func MapHop[T, U any, S, R catalog.ReadSource](h LinkHop[T, S], table func(T) U,
 	}
 }
 
-// OrderCol is one scalar or REF single-column bitmap index Key on the
+// OrderCol is one scalar or REF single-column bitmap index IndexID on the
 // column at Pos that orders candidate row IDs through its reverse row_id to
 // value entries, which Source reads.
 type OrderCol[S catalog.ReadSource] struct {
-	Key        catalog.Key
-	Pos        int
+	IndexID    catalog.IndexID
+	Pos        catalog.ColPos
 	Desc       bool
 	NullsFirst bool
 	Source     S
@@ -197,7 +199,7 @@ type OrderCol[S catalog.ReadSource] struct {
 
 // MapOrderCol returns c with its source converted by source.
 func MapOrderCol[S, R catalog.ReadSource](c OrderCol[S], source func(S) R) OrderCol[R] {
-	return OrderCol[R]{Key: c.Key, Pos: c.Pos, Desc: c.Desc, NullsFirst: c.NullsFirst, Source: source(c.Source)}
+	return OrderCol[R]{IndexID: c.IndexID, Pos: c.Pos, Desc: c.Desc, NullsFirst: c.NullsFirst, Source: source(c.Source)}
 }
 
 // Bound is one end of a range on a column of a key: a bound expression in a

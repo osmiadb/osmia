@@ -34,7 +34,7 @@ func TestATenantRefNamesTheTenantTypeAndTheID(t *testing.T) {
 			if got, ok := sqlmodel.TenantOf(typeID, tc.value); !ok || got != tc.ref {
 				t.Errorf("tenantOf(%d, %v) = %q, %t, want %q", typeID, tc.value, got, ok, tc.ref)
 			}
-			if k, err := sqlmodel.TenantKeyOf(tc.ref); err != nil || k.TypeID() != typeID {
+			if k, err := sqlmodel.TenantKeyOf(tc.ref); err != nil || uint64(k.TypeID()) != typeID {
 				t.Errorf("tenantKeyOf(%q) = %v, %v, want a key of the type %d", tc.ref, k, err, typeID)
 			}
 			if r := RequestTenant(tc.ref); r.GetType() != tc.typeName || r.GetId() != tc.id {

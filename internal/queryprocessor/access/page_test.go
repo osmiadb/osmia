@@ -110,7 +110,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 	}
 
 	var uniqIDs []int64
-	uniqKey := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)}
+	uniqKey := catalog.UniqueKey(tbl.Def.Uniques[0].ID)
 	if err := ScanReverse(tx, acct, tbl, Range{Key: uniqKey}, nil, nil, func(row Row, _ int) (bool, error) {
 		uniqIDs = append(uniqIDs, row.Values[0].AsInt64())
 		return true, nil
@@ -161,7 +161,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx.recordedRanges = nil
 	tx.recordedKeys = nil
 	tx.lookupCount = 0
-	uniqKey := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)}
+	uniqKey := catalog.UniqueKey(tbl.Def.Uniques[0].ID)
 	got = nil
 	res, err = ScanPage(tx, acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())

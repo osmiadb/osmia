@@ -90,7 +90,7 @@ func entryColumnOf(def *catalog.Table, id catalog.ColumnID) (entryColumn, error)
 	if !found {
 		return entryColumn{}, fmt.Errorf("the column ID %d is no column of the table", id)
 	}
-	return entryColumn{pos: pos, typ: def.Columns[pos].Type}, nil
+	return entryColumn{pos: int(pos), typ: def.Columns[pos].Type}, nil
 }
 
 // entryRow is a row as its entries hold it: the tenant part of their keys,

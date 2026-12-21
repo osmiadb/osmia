@@ -21,7 +21,7 @@ import (
 // cursor pagination on ORDER BY s.<link>.<col> [ASC | DESC] [NULLS FIRST | NULLS LAST].
 type CrossLinkPageOptions struct {
 	Hop              scanplan.LinkHop[Table, catalog.ReadSource]
-	OrderIndexID     uint32
+	OrderIndexID     ids.IndexID
 	Desc             bool
 	NullsFirst       bool
 	PKDesc           bool
@@ -190,7 +190,7 @@ func ScanCrossLinkPage(tx Reader, acct *account.Statement, t Table, opts CrossLi
 }
 
 type crossLinkChunk struct {
-	chunkID uint64
+	chunkID ids.ChunkID
 	data    []byte
 }
 
@@ -245,7 +245,7 @@ func (r *crossLinkTieResolver) beginGroup(_ *groupHeader) *crossLinkGroup {
 	return &crossLinkGroup{}
 }
 
-func (r *crossLinkTieResolver) addChunk(g *crossLinkGroup, h *groupHeader, key, val []byte, chunkID uint64) error {
+func (r *crossLinkTieResolver) addChunk(g *crossLinkGroup, h *groupHeader, key, val []byte, chunkID ids.ChunkID) error {
 	if err := h.scope.Hold(len(val)); err != nil {
 		return err
 	}
@@ -522,7 +522,7 @@ func (r *crossLinkTieResolver) collectOriginTies(h *groupHeader, chunks []crossL
 	targetBM := newTrackedBitmap(groupScope)
 	defer targetBM.release()
 	for _, gc := range chunks {
-		if err := targetBM.bm.AddChunk(gc.chunkID, gc.data); err != nil {
+		if err := targetBM.bm.AddChunk(uint64(gc.chunkID), gc.data); err != nil {
 			return nil, 0, 0, err
 		}
 	}
@@ -580,7 +580,7 @@ func (r *crossLinkTieResolver) collectPKPrefixTies(targetPKs [][]types.Value, ne
 			if err := r.w.acct.Pass(n); err != nil {
 				return err
 			}
-			_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(r.origin.Def.TenantTypeID()))
+			_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(key, r.origin.Def.TenantTypeID())
 			if err != nil {
 				return err
 			}

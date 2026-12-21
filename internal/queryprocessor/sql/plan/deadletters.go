@@ -275,7 +275,7 @@ func tenantSlot(e *catalog.EventSchema, base int) int {
 		return -1
 	}
 	pos, _ := e.ColumnIndex(e.TenantColumn)
-	return base + pos
+	return base + int(pos)
 }
 
 // orderBesideTenant returns the items of order but those of the column of

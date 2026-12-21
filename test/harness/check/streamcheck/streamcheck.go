@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -130,13 +131,13 @@ func SameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 		want.OnFull = catalog.OnFullDropOldest
 	}
 	if spec.MaxAge > 0 {
-		want.HasMaxAge, want.MaxAgeMicros = true, spec.MaxAge.Microseconds()
+		want.MaxAge = opt.Some(ids.DurationMicrosOf(spec.MaxAge))
 	}
 	if spec.MaxSize > 0 {
-		want.HasMaxSize, want.MaxSizeBytes = true, spec.MaxSize
+		want.MaxSize = opt.Some(spec.MaxSize)
 	}
 	if spec.MaxSizePerTenant > 0 {
-		want.HasMaxSizePerTenant, want.MaxSizePerTenantBytes = true, spec.MaxSizePerTenant
+		want.MaxSizePerTenant = opt.Some(spec.MaxSizePerTenant)
 	}
 	// CREATE CONSUMER writes the Consumers of a Stream, which the checks of
 	// the Consumers compare (checkConsumerDefs).
@@ -1748,8 +1749,7 @@ func (sc *Checker) checkQuietRead(env Env, i, j int, name string, scheduled bool
 	}
 	if len(missing) > 0 {
 		slices.SortFunc(missing, func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) })
-		opTn, _ := op.Request.Tenant.Get()
-		env.Findings.AddViolation("TX-2", "statement %d of operation %d reads the Stream %s %s after the load, and does not return %d events that %s from LSN %d to LSN %d, such as the event %s of the committed entry at LSN %d", j, op.ID, name, describeReadTenant(opTn), len(missing), what, lo, hi, missing[0].tag(), missing[0].lsn)
+		env.Findings.AddViolation("TX-2", "statement %d of operation %d reads the Stream %s %s after the load, and does not return %d events that %s from LSN %d to LSN %d, such as the event %s of the committed entry at LSN %d", j, op.ID, name, describeReadTenant(op.Request.Tenant), len(missing), what, lo, hi, missing[0].tag(), missing[0].lsn)
 	}
 	for _, ce := range slices.SortedFunc(maps.Keys(seen), func(a, b *committedEvent) int { return strings.Compare(a.tag(), b.tag()) }) {
 		if inScope(ce) && !in(ce, lo, hi) {
@@ -1768,9 +1768,9 @@ func describeTxTenant(tn string) string {
 }
 
 // describeReadTenant returns the tenant of a read for a message.
-func describeReadTenant(tn string) string {
-	if tn == "" {
-		return "of every tenant"
+func describeReadTenant(tnOpt opt.Val[string]) string {
+	if tn, ok := tnOpt.Get(); ok && tn != "" {
+		return "of the tenant " + tn
 	}
-	return "of the tenant " + tn
+	return "of every tenant"
 }

@@ -207,7 +207,7 @@ func TestAReadByAnIndexRecordsItsEntriesAndTheKeysOfTheColumnsThatItReads(t *tes
 		for i := 0; ok && i < len(got); i++ {
 			w := c.want[i]
 			switch {
-			case got[i].Kind != w.kind || got[i].Object != uint64(tab.ID):
+			case got[i].Kind != w.kind || got[i].Object != tab.ID:
 				ok = false
 			case w.key == nil:
 				ok = bytes.Equal(got[i].Lower, entries.Start) && bytes.Equal(got[i].Upper, entries.End)

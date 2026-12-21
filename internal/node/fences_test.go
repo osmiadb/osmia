@@ -58,11 +58,11 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 	if _, _, err := lead.ExecuteBatch(t.Context(), queryprocessor.Batch{Tenant: tn, Steps: []queryprocessor.Step{{SQL: "FENCE TENANT"}}, Fence: token}); err != nil {
 		t.Fatalf("FENCE TENANT: %v", err)
 	}
-	fence, fenced, err := n.LookupTenantFence(ids.TenantTypeID(tn.TypeID()), id)
+	fence, fenced, err := n.LookupTenantFence(tn.TypeID(), id)
 	if err != nil || !fenced || fence.TokenDigest != token.Sum() {
 		t.Fatalf("LookupTenantFence = %+v, %t, %v, want the fence of the token", fence, fenced, err)
 	}
-	shard := shardmap.Default().ShardForTenant(ids.TenantTypeID(tn.TypeID()), id)
+	shard := shardmap.Default().ShardForTenant(tn.TypeID(), id)
 	counts := map[ids.ShardID]int{}
 	for _, c := range n.FencedTenantCount() {
 		counts[c.ShardID] = c.Count
@@ -92,7 +92,7 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 			t.Errorf("unexpected exit codes: %v", *codes)
 		}
 	})
-	again, fenced, err := n.LookupTenantFence(ids.TenantTypeID(tn.TypeID()), id)
+	again, fenced, err := n.LookupTenantFence(tn.TypeID(), id)
 	if err != nil || !fenced || again != fence {
 		t.Fatalf("LookupTenantFence after the restart = %+v, %t, %v, want %+v", again, fenced, err, fence)
 	}

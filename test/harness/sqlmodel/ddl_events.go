@@ -75,9 +75,13 @@ func (d EventDef) Settings() string {
 // no limit.
 func (d EventDef) Limits() (size, perTenant uint64) {
 	if d.Stream != nil {
-		return d.Stream.MaxSizeBytes, d.Stream.MaxSizePerTenantBytes
+		s, _ := d.Stream.MaxSize.Get()
+		p, _ := d.Stream.MaxSizePerTenant.Get()
+		return s, p
 	}
-	return d.Queue.MaxSizeBytes, d.Queue.MaxSizePerTenantBytes
+	s, _ := d.Queue.MaxSize.Get()
+	p, _ := d.Queue.MaxSizePerTenant.Get()
+	return s, p
 }
 
 // DropsOldest reports whether d deletes its oldest visible events to make
@@ -454,28 +458,34 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 		}
 		isNull := lit.Kind == syntax.LiteralNull
 		raw := lit.Text.Raw()
-		size := func() (bool, uint64, error) {
+		size := func() (opt.Val[uint64], error) {
 			if isNull {
-				return false, 0, nil
+				return opt.None[uint64](), nil
 			}
 			n, err := settingBytes(raw)
-			return true, n, err
+			if err != nil {
+				return opt.None[uint64](), err
+			}
+			return opt.Some(n), nil
 		}
 		var err error
 		switch q, name := d.Queue, st.Name.Name; {
 		case name == "max_size" && q != nil:
-			q.HasMaxSize, q.MaxSizeBytes, err = size()
+			q.MaxSize, err = size()
 		case name == "max_size" && q == nil:
-			d.Stream.HasMaxSize, d.Stream.MaxSizeBytes, err = size()
+			d.Stream.MaxSize, err = size()
 		case name == "max_size_per_tenant" && q != nil:
-			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, err = size()
+			q.MaxSizePerTenant, err = size()
 		case name == "max_size_per_tenant" && q == nil:
-			d.Stream.HasMaxSizePerTenant, d.Stream.MaxSizePerTenantBytes, err = size()
+			d.Stream.MaxSizePerTenant, err = size()
 		case name == "max_age" && q == nil && isNull:
-			d.Stream.HasMaxAge, d.Stream.MaxAgeMicros = false, 0
+			d.Stream.MaxAge = opt.None[ids.DurationMicros]()
 		case name == "max_age" && q == nil:
-			d.Stream.HasMaxAge = true
-			d.Stream.MaxAgeMicros, err = settingMicros(raw)
+			var age int64
+			age, err = settingMicros(raw)
+			if err == nil {
+				d.Stream.MaxAge = opt.Some(ids.DurationMicros(age))
+			}
 		case name == "on_full" && q == nil && raw == "REJECT":
 			d.Stream.OnFull = catalog.OnFullReject
 		case name == "on_full" && q == nil && raw == "DROP_OLDEST":

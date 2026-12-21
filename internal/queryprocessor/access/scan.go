@@ -103,7 +103,7 @@ type keyLayout interface {
 
 // layout returns the layout of the keys of the key k of t.
 func (t Table) layout(k catalog.Key) (keyLayout, error) {
-	if k.Kind == catalog.PrimaryKeyKind {
+	if k.Kind() == catalog.PrimaryKeyKind {
 		return rowKeys{t}, nil
 	}
 	return t.entryKeysOf(k)
@@ -186,7 +186,7 @@ func (r Range) ranges(t Table, acct *account.Statement, fn func(keyspace.Span) e
 
 func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn func(keyspace.Span) error) error {
 	if t.EveryTenant() {
-		if r.Key.Kind != catalog.PrimaryKeyKind {
+		if r.Key.Kind() != catalog.PrimaryKeyKind {
 			return fmt.Errorf("a read of the rows of every tenant of the table %d reads by the key %+v, and such a read reads by the primary key", t.Def.ID, r.Key)
 		}
 		if r.Tenants.Listed {
@@ -662,7 +662,7 @@ func ScanReverse(tx Reader, acct *account.Statement, t Table, r Range, cols []in
 // scanRows reads the rows of t in the ranges of r through tx as Scan does,
 // in the reverse order when reverse is true.
 func scanRows(tx Reader, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row Row, size int) (bool, error)) error {
-	if r.Key.Kind != catalog.PrimaryKeyKind {
+	if r.Key.Kind() != catalog.PrimaryKeyKind {
 		return scanEntries(tx, acct, t, r, cols, src, reverse, fn)
 	}
 	return scanKeys(tx, acct, t, r, src, reverse, func(key, value []byte) (bool, error) {

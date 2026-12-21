@@ -91,9 +91,9 @@ func (tx *Tx) Page(b *Bound) (*Paged, error) {
 		if !ok {
 			return nil, fmt.Errorf("the primary key of the table %d has the column ID %d, which the table does not have", t.ID, id)
 		}
-		if !whole[pos] {
-			whole[pos] = true
-			pk = append(pk, pos)
+		if !whole[int(pos)] {
+			whole[int(pos)] = true
+			pk = append(pk, int(pos))
 			order = append(order, sortKey{desc: last.desc, nullsFirst: last.desc})
 		}
 	}

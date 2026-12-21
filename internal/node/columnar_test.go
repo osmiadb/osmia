@@ -170,7 +170,7 @@ func (c *colNode) tenants(n int, sameShard bool) ([]tenant.Key, []*shardUnit) {
 	var shards []*shardUnit
 	for i := 0; len(keys) < n && i < 1000; i++ {
 		raw := fmt.Sprintf("tenant-%03d", i)
-		sid := sm.ShardForTenant(ids.TenantTypeID(typeID), raw)
+		sid := sm.ShardForTenant(typeID, raw)
 		if len(shards) > 0 && (sid == shards[0].id) != sameShard {
 			continue
 		}

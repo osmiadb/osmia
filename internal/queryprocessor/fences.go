@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -132,7 +133,7 @@ func (p *Processor) fenceError(tn tenant.Key, err error) error {
 
 // tenantTypeName returns the name of the tenant type id, as <schema>.<type>,
 // in the last catalog of the Meta Shard.
-func (p *Processor) tenantTypeName(id uint64) (dberr.Ident, error) {
+func (p *Processor) tenantTypeName(id ids.TenantTypeID) (dberr.Ident, error) {
 	v, err := p.router.Meta().Storage().View()
 	if err != nil {
 		return dberr.Ident{}, stateStopped()
@@ -144,7 +145,7 @@ func (p *Processor) tenantTypeName(id uint64) (dberr.Ident, error) {
 	if err != nil {
 		return dberr.Ident{}, err
 	}
-	name, ok := names[catalog.ObjectID(id)]
+	name, ok := names[id]
 	if !ok {
 		return dberr.Ident{}, errors.New("the tenant type of the request has no name in the catalog")
 	}

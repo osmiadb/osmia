@@ -37,7 +37,7 @@ import (
 func (e *outboxDropEnv) tenant(t *testing.T, id string) keyspace.Tenant {
 	t.Helper()
 	tn := tkTenant(t, e.lead, id)
-	return keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id)
+	return keyspace.ForTenant(tn.TypeID(), id)
 }
 
 // shardOf returns the Data Shard of the tenant id of tk_string.

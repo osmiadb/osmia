@@ -93,7 +93,7 @@ func (s *sink) ClearBitmapBit(key []byte, offset uint16) error {
 // ID map holds them.
 func pkOf(t *testing.T, tbl Table, r *Row) []byte {
 	t.Helper()
-	_, _, pk, err := tablekey.DecodeTableRowPrefix(r.key, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+	_, _, pk, err := tablekey.DecodeTableRowPrefix(r.key, tbl.Def.TenantTypeID())
 	if err != nil {
 		t.Fatal(err)
 	}

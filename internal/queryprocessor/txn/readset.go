@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
@@ -41,7 +42,7 @@ type Read struct {
 	// descriptor, or the namespace of the name. It is 0 when the keys of the
 	// kind belong to no object, such as the key of id_counter, and when
 	// Lower ends before the ID.
-	Object uint64
+	Object ids.ObjectID
 	// Lower and Upper are the range.
 	Lower, Upper []byte
 	// point is true for the read of the key Lower alone.
@@ -156,10 +157,9 @@ type readSet struct {
 	// in reads of each reverse bitmap read of the statement reverseStep.
 	reverseStep int
 	reverse     map[reverseKey]int
-	// firstStep is the statement of first, the table of the first rows that
-	// it read, which the defect defectFirstTableOnly keeps.
-	firstStep int
-	first     uint64
+	// first holds the table of the first rows that its step read, which the
+	// defect defectFirstTableOnly keeps.
+	first opt.Val[firstTable]
 	// hasShared is true when reads contains at least one SHARED-table read.
 	hasShared bool
 	// off is true for a transaction that only reads its snapshot: it
@@ -227,11 +227,18 @@ func (s *readSet) laterTable(step int, key []byte) bool {
 	if !keyroute.Of(kind).RowData() || object == 0 {
 		return false
 	}
-	if s.first == 0 || s.firstStep != step {
-		s.firstStep, s.first = step, object
+	prev, ok := s.first.Get()
+	if !ok || prev.step != step {
+		s.first = opt.Some(firstTable{step: step, object: object})
 		return false
 	}
-	return object != s.first
+	return object != prev.object
+}
+
+// firstTable is the first table whose rows or entries a statement read.
+type firstTable struct {
+	step   int
+	object ids.ObjectID
 }
 
 // key records the read of key by the statement step through the source src,

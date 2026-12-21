@@ -45,7 +45,7 @@ const PageScanNoLimit int64 = -1
 // BitmapPageOptions configures ScanBitmapPage.
 type BitmapPageOptions struct {
 	// OrderIndexID is the single-column scalar/REF bitmap index ID for <col>.
-	OrderIndexID uint32
+	OrderIndexID ids.IndexID
 	// Desc is true for ORDER BY <col> DESC.
 	Desc bool
 	// NullsFirst is true for ORDER BY <col> ... NULLS FIRST.
@@ -118,9 +118,8 @@ type BitmapPageResult struct {
 	// after non-matching index chunks alone).
 	LastScannedRow []types.Value
 	// LastScannedOrderValue holds the <col> value of the last processed value
-	// group before a cutoff (valid when HasLastOrderValue is true).
-	LastScannedOrderValue types.Value
-	HasLastOrderValue     bool
+	// group before a cutoff, when present.
+	LastScannedOrderValue opt.Val[types.Value]
 	// ScannedBytes is the total bytes counted toward ScanLimit (WHERE bitmap
 	// bytes + walked <col> 0x00 and row_id_map bytes + fetched table_row bytes).
 	ScannedBytes int64
@@ -194,7 +193,7 @@ func (s *orderScan) beginGroup(h *groupHeader) *orderGroup {
 	return &orderGroup{groupHeader: h, bm: bitmap.NewRoaring()}
 }
 
-func (s *orderScan) addChunk(g *orderGroup, h *groupHeader, _ []byte, val []byte, chunkID uint64) error {
+func (s *orderScan) addChunk(g *orderGroup, h *groupHeader, _ []byte, val []byte, chunkID ids.ChunkID) error {
 	s.probed++
 	if err := h.scope.Hold(len(val)); err != nil {
 		return err
@@ -220,7 +219,7 @@ func (s *orderScan) hasSyntheticNull() bool {
 // lookaheadChunk reports through errPageStop whether a single 0x00 chunk
 // holds at least one matching row (respecting whereBM, extraNullBM,
 // lazyProbes, and the boundary) without fetching table_row.
-func (s *orderScan) lookaheadChunk(pw *phaseWalk, key, val, encVal []byte, chunkID uint64) error {
+func (s *orderScan) lookaheadChunk(pw *phaseWalk, key, val, encVal []byte, chunkID ids.ChunkID) error {
 	s.probed++
 	ch, err := bitmap.DecodeChunk(val)
 	if err != nil {
@@ -228,7 +227,7 @@ func (s *orderScan) lookaheadChunk(pw *phaseWalk, key, val, encVal []byte, chunk
 	}
 	g := bitmap.NewRoaring()
 	ch.ForEach(func(off uint16) bool {
-		rid := tablekey.BitmapRowID(ids.ChunkID(chunkID), off)
+		rid := tablekey.BitmapRowID(chunkID, off)
 		if s.whereBM != nil && !s.whereBM.Contains(uint64(rid)) {
 			return true
 		}

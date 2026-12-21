@@ -44,7 +44,7 @@ type FencedSet struct {
 // tenant the keys of the fences of the type, on each Data Shard. It reads
 // the keys without adding them to the reads of tx, passes each key and
 // value through acct, and holds each tenant of the set in acct.
-func ReadFencedTenants(tx Reader, acct *account.Statement, typeID uint64, tenants []string) (FencedSet, error) {
+func ReadFencedTenants(tx Reader, acct *account.Statement, typeID ids.TenantTypeID, tenants []string) (FencedSet, error) {
 	var set FencedSet
 	add := func(key, value []byte) error {
 		if err := acct.Pass(len(key) + len(value)); err != nil {
@@ -55,7 +55,7 @@ func ReadFencedTenants(tx Reader, acct *account.Statement, typeID uint64, tenant
 			return err
 		}
 		id, ok := kt.ID()
-		if !ok || kt.TypeID() != ids.TenantTypeID(typeID) {
+		if !ok || kt.TypeID() != typeID {
 			return fmt.Errorf("a key of the fences of the tenant type %d has the tenant of the type %d", typeID, kt.TypeID())
 		}
 		f, err := keyspace.DecodeTenantFence(value)
@@ -73,7 +73,7 @@ func ReadFencedTenants(tx Reader, acct *account.Statement, typeID uint64, tenant
 		return nil
 	}
 	if tenants == nil {
-		span, err := keyspace.TenantFenceTypeSpan(ids.TenantTypeID(typeID))
+		span, err := keyspace.TenantFenceTypeSpan(typeID)
 		if err != nil {
 			return FencedSet{}, err
 		}
@@ -84,7 +84,7 @@ func ReadFencedTenants(tx Reader, acct *account.Statement, typeID uint64, tenant
 	}
 	keys := make([][]byte, 0, len(tenants))
 	for _, id := range tenants {
-		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(ids.TenantTypeID(typeID), id))
+		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(typeID, id))
 		if err != nil {
 			// A tenant ID that a key cannot hold has no fence.
 			continue

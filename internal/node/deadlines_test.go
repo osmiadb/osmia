@@ -103,7 +103,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	},
 	adjudicator.DeadlineMaxAge: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		def := testStream()
-		def.HasMaxAge, def.MaxAgeMicros = true, deadlineDelay.Microseconds()
+		def.MaxAge = opt.Some(ids.DurationMicrosOf(deadlineDelay))
 		def.ID = createStream(t, n, "s", *def)
 		at := clk.Now().Add(deadlineDelay)
 		emitEvents(t, n, def.ID, *def, "", 1)
@@ -157,7 +157,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	},
 	adjudicator.DeadlineScheduleFire: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		s := pausedScheduleDef()
-		s.Cron, s.Paused, s.PausedAtMicros, s.Anchor = "* * * * *", false, 0, catalog.StampAt(ids.EpochMicrosOf(clk.Now()))
+		s.Cron, s.PausedAt, s.Anchor = "* * * * *", opt.None[ids.EpochMicros](), catalog.StampAt(ids.EpochMicrosOf(clk.Now()))
 		id := createSchedule(t, n, "tick", s)
 		at := clk.Now().Truncate(time.Minute).Add(time.Minute)
 		return at, func() bool {

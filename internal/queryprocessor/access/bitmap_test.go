@@ -424,7 +424,7 @@ func rowIDState(t *testing.T, m *bitmapMemTxn, tbl Table) map[string]uint64 {
 				t.Fatalf("the row %x has no row ID", k)
 			}
 			idList[k] = uint64(id)
-			_, kt, pk, err := tablekey.DecodeTableRowPrefix([]byte(k), ids.TenantTypeID(tbl.Def.TenantTypeID()))
+			_, kt, pk, err := tablekey.DecodeTableRowPrefix([]byte(k), tbl.Def.TenantTypeID())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -871,7 +871,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	}
 	var evalOracle func(e BitmapPredicate, r modelRow) truth
 	evalOracle = func(e BitmapPredicate, r modelRow) truth {
-		colVal := func(idx uint32) types.Value {
+		colVal := func(idx ids.IndexID) types.Value {
 			switch idx {
 			case 1:
 				return r.status
@@ -1251,7 +1251,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 		var got []int64
 		err := scanOrdered(m, statement(t), tbl, orderedScan{
 			Where:     whereOpen,
-			OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: tc.desc, NullsFirst: tc.nullsFirst, Source: orderSrc}},
+			OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{IndexID: 2, Desc: tc.desc, NullsFirst: tc.nullsFirst, Source: orderSrc}},
 			RowSource: rowSrc,
 		}, func(row Row, _ int) (bool, error) {
 			got = append(got, row.Values[0].AsInt64())
@@ -1281,7 +1281,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 	var top2 []int64
 	err := scanOrdered(m, statement(t), tbl, orderedScan{
 		Where:     whereOpen,
-		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: true, NullsFirst: false, Source: orderSrc}},
+		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{IndexID: 2, Desc: true, NullsFirst: false, Source: orderSrc}},
 		RowSource: rowSrc,
 	}, func(row Row, _ int) (bool, error) {
 		top2 = append(top2, row.Values[0].AsInt64())
@@ -1592,7 +1592,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 			}
 		} else {
 			boundary = &BitmapPageBoundary{
-				OrderValue:     res.LastScannedOrderValue,
+				OrderValue:     func() types.Value { v, _ := res.LastScannedOrderValue.Get(); return v }(),
 				SkipOrderValue: true,
 			}
 		}
@@ -1636,7 +1636,7 @@ func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 	var got []int64
 	err = scanOrdered(tx, acct, tbl, orderedScan{
 		Where:     HasPred{IndexID: 3, Source: namedSource("tags"), Value: types.StringValue("t2")},
-		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: false, NullsFirst: false, Source: namedSource("score")}},
+		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{IndexID: 2, Desc: false, NullsFirst: false, Source: namedSource("score")}},
 		RowSource: namedSource("rows"),
 	}, func(row Row, _ int) (bool, error) {
 		got = append(got, row.Values[0].AsInt64())
@@ -1837,8 +1837,8 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 				Origin: tasks,
 				Target: milestones,
 				Cols: []scanplan.LinkCol[catalog.ReadSource]{
-					{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(projIdx)}}},
-					{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(msIdx)}}},
+					{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: projIdx}},
+					{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: msIdx}},
 				},
 			},
 			{
@@ -1850,7 +1850,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 			},
 		},
 		Target: BitmapTargetPred{Expr: EqPred{
-			IndexID: uint32(statusIdx),
+			IndexID: statusIdx,
 			Value:   types.StringValue("ACTIVE"),
 		}},
 	}
@@ -1943,7 +1943,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 				PKPrefix: true,
 				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0, Access: scanplan.LinkColPKPrefix[catalog.ReadSource]{}}},
 			},
-			OrderIndexID: uint32(nameIdx),
+			OrderIndexID: nameIdx,
 			ScanLimit:    2600,
 		}
 		var emitted int
@@ -2036,10 +2036,10 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 				Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
 					Origin: items,
 					Target: targets,
-					Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
+					Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
 				}},
 				Target: BitmapTargetPred{Expr: EqPred{
-					IndexID: uint32(flagIdx),
+					IndexID: flagIdx,
 					Value:   types.Int64Value(1),
 				}},
 			},
@@ -2049,7 +2049,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		tx.resetCounters()
 		var gotIDs []int64
 		_, err = ScanBitmapPage(tx, acct, items, BitmapPageOptions{
-			OrderIndexID: uint32(grpIdx),
+			OrderIndexID: grpIdx,
 			LazyLinks:    lazy,
 			ScanLimit:    PageScanNoLimit,
 		}, func(row Row, _ int) (PageAction, error) {
@@ -2074,7 +2074,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 
 		// Paginated lookahead: probeBytes from the lookahead row must not be charged into ScannedBytes.
 		res1, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
-			OrderIndexID: uint32(grpIdx),
+			OrderIndexID: grpIdx,
 			LazyLinks:    lazy,
 			ScanLimit:    64 << 20,
 		}, func(_ Row, _ int) (PageAction, error) {
@@ -2084,7 +2084,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			t.Fatalf("ScanBitmapPage lookahead: %v", err)
 		}
 		resStop, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
-			OrderIndexID: uint32(grpIdx),
+			OrderIndexID: grpIdx,
 			LazyLinks:    lazy,
 			ScanLimit:    64 << 20,
 		}, func(_ Row, _ int) (PageAction, error) {
@@ -2104,7 +2104,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		// more: the items after it fail the probes.
 		var passed int
 		resLast, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
-			OrderIndexID: uint32(grpIdx),
+			OrderIndexID: grpIdx,
 			LazyLinks:    lazy,
 			ScanLimit:    64 << 20,
 		}, func(_ Row, _ int) (PageAction, error) {

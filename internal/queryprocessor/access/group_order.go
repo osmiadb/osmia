@@ -88,7 +88,7 @@ type groupLookahead interface {
 }
 
 type chunkLookahead struct {
-	onChunk         func(pw *phaseWalk, key, val, encVal []byte, chunkID uint64) error
+	onChunk         func(pw *phaseWalk, key, val, encVal []byte, chunkID ids.ChunkID) error
 	onSyntheticNull func() error
 }
 
@@ -101,7 +101,7 @@ func (wholeGroupLookahead) groupLookahead() {}
 // pivot, and tie-emission logic driven by GroupOrderWalker.
 type GroupTieResolver[G any] interface {
 	beginGroup(h *groupHeader) G
-	addChunk(g G, h *groupHeader, key, val []byte, chunkID uint64) error
+	addChunk(g G, h *groupHeader, key, val []byte, chunkID ids.ChunkID) error
 	onGroupBoundary(pw *phaseWalk, encVal []byte) error
 	lookaheadPolicy() groupLookahead
 	hasSyntheticNull() bool
@@ -270,13 +270,13 @@ func (w *GroupOrderWalker) walkPhase[G any](phase bitmapPagePhase, r GroupTieRes
 
 // parseChunkKey decodes a 0x00 forward chunk key into its encoded value,
 // logical value, and chunk ID.
-func (w *GroupOrderWalker) parseChunkKey(key []byte) (encVal []byte, orderVal types.Value, chunkID uint64, err error) {
+func (w *GroupOrderWalker) parseChunkKey(key []byte) (encVal []byte, orderVal types.Value, chunkID ids.ChunkID, err error) {
 	_, _, _, bv, cid, err := tablekey.DecodeBitmapForwardKey(key, w.indexKT.TypeID(), w.indexValKind)
 	if err != nil {
 		return nil, types.Value{}, 0, err
 	}
 	if bv.IsNull() {
-		return bitmapNullEncoded, types.Null(), uint64(cid), nil
+		return bitmapNullEncoded, types.Null(), cid, nil
 	}
 	v, err := keyValueOf(w.indexSpec.colType, bv.Value())
 	if err != nil {
@@ -287,7 +287,7 @@ func (w *GroupOrderWalker) parseChunkKey(key []byte) (encVal []byte, orderVal ty
 	if err != nil {
 		return nil, types.Value{}, 0, err
 	}
-	return bytes.Clone(rest[:len(rest)-len(afterVal)]), v, uint64(cid), nil
+	return bytes.Clone(rest[:len(rest)-len(afterVal)]), v, cid, nil
 }
 
 // isBoundary reports whether encVal matches the boundary value of the first
@@ -357,7 +357,7 @@ func (w *GroupOrderWalker) emptyGroup(h *groupHeader) error {
 func (w *GroupOrderWalker) setLast(values []types.Value, h *groupHeader) {
 	w.res.LastScannedRow = values
 	if h != nil {
-		w.res.LastScannedOrderValue, w.res.HasLastOrderValue = h.orderVal, true
+		w.res.LastScannedOrderValue = opt.Some(h.orderVal)
 	}
 }
 
@@ -423,7 +423,7 @@ func encodeBoundaryPK(origin Table, originKT keyspace.Tenant, b *BitmapPageBound
 	if err != nil {
 		return nil, invalidPageBoundary()
 	}
-	_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(rk, ids.TenantTypeID(origin.Def.TenantTypeID()))
+	_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(rk, origin.Def.TenantTypeID())
 	if err != nil {
 		return nil, invalidPageBoundary()
 	}

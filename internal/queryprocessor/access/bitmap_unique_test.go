@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -57,7 +56,7 @@ func uniqueKey(t *testing.T, tbl Table, name string) catalog.Key {
 	t.Helper()
 	for _, u := range tbl.Def.Uniques {
 		if u.Name == name {
-			return catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)}
+			return catalog.UniqueKey(u.ID)
 		}
 	}
 	t.Fatalf("no UNIQUE constraint %s", name)
@@ -211,7 +210,11 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 				checkReadOnce(t, fmt.Sprintf("%s (NOT %v)", c.name, not), m)
 			}
 			if not && !c.nullFalse {
-				all, err := tablekey.UniqueEntryValuesSpan(41, ids.ConstraintID(uq.ID), keyspace.NoTenant(), nil)
+				uqID, ok := uq.Unique()
+				if !ok {
+					t.Fatalf("expected unique key, got %+v", uq)
+				}
+				all, err := tablekey.UniqueEntryValuesSpan(41, uqID, keyspace.NoTenant(), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -374,7 +377,7 @@ func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	key := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(def.Uniques[0].ID)}
+	key := catalog.UniqueKey(def.Uniques[0].ID)
 	for _, c := range []struct {
 		name string
 		pred UniqueTargetPred

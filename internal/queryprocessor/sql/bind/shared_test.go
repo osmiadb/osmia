@@ -39,7 +39,7 @@ func sharedCatalog(t *testing.T) multiTable {
 	// Tenant table: public.invoices (tn tk_string, id INT64, plan_id INT64) TENANT KEY (tn)
 	invoices := catalog.NewTable(23)
 	tk := testTenantTypes["tk_string"]
-	tnCol, _ := invoices.AddColumn("tn", types.NominalOf(types.NominalTarget{ID: uint64(tk.ID), Schema: catalog.PublicName, Name: "tk_string", IsTenant: true}, tk.Base))
+	tnCol, _ := invoices.AddColumn("tn", types.NominalOf(types.NominalTarget{ID: tk.ID, Schema: catalog.PublicName, Name: "tk_string", IsTenant: true}, tk.Base))
 	iid, _ := invoices.AddColumn("id", types.Of(types.Int64))
 	_, _ = invoices.AddColumn("plan_id", types.Of(types.Int64))
 	_ = invoices.SetPrimaryKey("_pkey", []catalog.ColumnID{iid})

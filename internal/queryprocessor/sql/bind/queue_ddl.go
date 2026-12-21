@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -94,9 +95,17 @@ func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 	for name, v := range values {
 		switch name {
 		case "max_size":
-			def.HasMaxSize, def.MaxSizeBytes = !v.Null, v.Size
+			if v.Null {
+				def.MaxSize = opt.None[uint64]()
+			} else {
+				def.MaxSize = opt.Some(v.Size)
+			}
 		case "max_size_per_tenant":
-			def.HasMaxSizePerTenant, def.MaxSizePerTenantBytes = !v.Null, v.Size
+			if v.Null {
+				def.MaxSizePerTenant = opt.None[uint64]()
+			} else {
+				def.MaxSizePerTenant = opt.Some(v.Size)
+			}
 		default:
 			if !setDelivery(&def.DeliveryPolicy, name, v) && !setTenantDelivery(&def.TenantDeliveryLimits, name, v) {
 				return fmt.Errorf("the settings of a queue have the setting %q, which a queue does not have", name)
@@ -144,14 +153,14 @@ func (b binder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
 		return nil, err
 	}
 	full := nsName + "." + s.Queue.Name.Name
-	has := b.scope.HasTenant
+	typeID, has := b.scope.TenantType.Get()
 	fullID := dberr.Qualified(schemaIdent(s.Queue.Schema), dberr.IdentOf(s.Queue.Name))
 	switch {
 	case q.Schema.HasTenant() && !has:
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the queue %s has TENANT KEY, and TRUNCATE QUEUE truncates the events of one tenant; send it with the tenant", fullID))
 	case !q.Schema.HasTenant() && has:
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the queue %s has no TENANT KEY, and its events have no tenant; send TRUNCATE QUEUE without a tenant", fullID))
-	case has && uint64(q.Schema.TenantType) != b.scope.TenantTypeID:
+	case has && q.Schema.TenantType != typeID:
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the queue %s has TENANT KEY of another tenant type than the tenant of the transaction", fullID))
 	}
 	return &TruncateQueue{ID: q.ID, Schema: nsName, Object: s.Queue.Name.Name, Name: full, NameIdent: qualifiedIdent(full)}, nil

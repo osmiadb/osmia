@@ -2563,12 +2563,12 @@ func (cc *Checker) checkQueueSizes(env Env, lsn logentry.LSN, shard ids.ShardID,
 				add(evTn, ce.Size)
 			}
 		}
-		if q.HasMaxSize && all > q.MaxSizeBytes {
-			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Queue %s holds %d bytes of events that are not settled on the shard %q, more than its max_size of %d bytes", lsn, cc.consumerName(id), all, shard, q.MaxSizeBytes)
+		if maxSize, ok := q.MaxSize.Get(); ok && all > maxSize {
+			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Queue %s holds %d bytes of events that are not settled on the shard %q, more than its max_size of %d bytes", lsn, cc.consumerName(id), all, shard, maxSize)
 		}
 		for _, tn := range slices.Sorted(maps.Keys(perTenant)) {
-			if n := perTenant[tn]; tn != "" && q.HasMaxSizePerTenant && n > q.MaxSizePerTenantBytes {
-				env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Queue %s holds %d bytes of events of the tenant %s that are not settled, more than its max_size_per_tenant of %d bytes", lsn, cc.consumerName(id), n, tn, q.MaxSizePerTenantBytes)
+			if maxPerTenant, ok := q.MaxSizePerTenant.Get(); ok && tn != "" && perTenant[tn] > maxPerTenant {
+				env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Queue %s holds %d bytes of events of the tenant %s that are not settled, more than its max_size_per_tenant of %d bytes", lsn, cc.consumerName(id), perTenant[tn], tn, maxPerTenant)
 			}
 		}
 	}

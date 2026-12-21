@@ -115,14 +115,14 @@ func (b binder) insertValues(values [][]syntax.Expr, w writeRow, targets []int) 
 // has a tenant, and returns targets and false otherwise.
 func (b binder) fillTenant(w writeRow, targets []int) ([]int, bool) {
 	spec, has := w.def.columns().TenantSpec()
-	if !b.scope.HasTenant || !has {
+	if !b.scope.TenantType.IsSome() || !has {
 		return targets, false
 	}
 	pos, _ := w.def.columns().ColumnIndex(spec.Column)
-	if slices.Contains(targets, pos) {
+	if slices.Contains(targets, int(pos)) {
 		return targets, false
 	}
-	return append(slices.Clip(targets), pos), true
+	return append(slices.Clip(targets), int(pos)), true
 }
 
 // insertColumns returns the position in the columns of the row w of each
@@ -223,7 +223,7 @@ func (b binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int
 		if !ok {
 			return nil, nil, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(t.NameIdent, dberr.IdentOf(a.Column)))
 		}
-		if slices.Contains(targets[:i], pos) {
+		if slices.Contains(targets[:i], int(pos)) {
 			return nil, nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the statement sets the column %s twice", dberr.IdentOf(a.Column)))
 		}
 		if t.Def.Columns[pos].Generated != nil {
@@ -235,7 +235,7 @@ func (b binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int
 		if slices.Contains(t.Def.PrimaryKey.Columns, t.Def.Columns[pos].ID) {
 			return nil, nil, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the statement sets the column %s, which is a column of the primary key of the table %s; the primary key of a row does not change, so delete the row and insert a new one", dberr.IdentOf(a.Column), qualifiedIdent(t.Name)))
 		}
-		targets[i] = pos
+		targets[i] = int(pos)
 		check := func(b binder) (err error) {
 			values[i], err = b.assigned(a.Value, t.Def.Columns[pos], sc)
 			return err

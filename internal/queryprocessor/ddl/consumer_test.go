@@ -16,7 +16,7 @@ import (
 // settings.
 func testConsumer(id, stream catalog.ObjectID, schema, name string) *catalog.Consumer {
 	return &catalog.Consumer{
-		ID: id, Stream: stream, StreamSchema: schema, StreamName: name, StartAt: catalog.StartLatest,
+		ID: id, Stream: stream, StreamSchema: schema, StreamName: name, Start: catalog.StartLatest{},
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,

@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/background"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -167,7 +166,7 @@ func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []S
 	}
 	s := scanOf(n.Input)
 	def := s.Table.Def
-	if pos, _ := def.ColumnIndex(def.TenantColumn); s.Columns != nil && !slices.Contains(s.ColumnsIn(env), pos) {
+	if pos, _ := def.ColumnIndex(def.TenantColumn); s.Columns != nil && !slices.Contains(s.ColumnsIn(env), int(pos)) {
 		return nil
 	}
 	for _, k := range n.Keys {
@@ -179,7 +178,7 @@ func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []S
 		pos, _ := def.ColumnIndex(id)
 		if !slices.ContainsFunc(n.Keys, func(k plan.OrderKey) bool {
 			slot, ok := k.DirectSlot.Get()
-			return ok && slot == pos
+			return ok && slot == int(pos)
 		}) {
 			return nil
 		}
@@ -257,7 +256,7 @@ func (r *run) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView,
 				return nil, err
 			}
 			id, _ := kt.Get()
-			prefix, err := tablekey.TableRowPrefix(def.ID, keyspace.ForTenant(ids.TenantTypeID(def.TenantTypeID()), id))
+			prefix, err := tablekey.TableRowPrefix(def.ID, keyspace.ForTenant(def.TenantTypeID(), id))
 			if err != nil {
 				return nil, err
 			}

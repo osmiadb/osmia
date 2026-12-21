@@ -11,6 +11,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// ColPos is the 0-based position of a column in a table's Columns slice.
+type ColPos int
+
 // ColumnSchema is the part of a definition that a table and the events of a
 // Stream or a Queue share: the typed columns, the CHECK constraints, the
 // LINKs, and TENANT KEY. Table and EventSchema embed it, and a statement that
@@ -64,20 +67,20 @@ func (s *ColumnSchema) HasTenant() bool {
 
 // ColumnIndex returns the position of the column id in s.Columns. found is
 // false when s has no such column.
-func (s *ColumnSchema) ColumnIndex(id ColumnID) (i int, found bool) {
-	i = slices.IndexFunc(s.Columns, func(c Column) bool { return c.ID == id })
-	return i, i >= 0
+func (s *ColumnSchema) ColumnIndex(id ColumnID) (i ColPos, found bool) {
+	idx := slices.IndexFunc(s.Columns, func(c Column) bool { return c.ID == id })
+	return ColPos(idx), idx >= 0
 }
 
 // ColumnIndexByName returns the position of the column name in s.Columns.
 // found is false when s has no such column.
-func (s *ColumnSchema) ColumnIndexByName(name string) (i int, found bool) {
-	i = slices.IndexFunc(s.Columns, func(c Column) bool { return c.Name == name })
-	return i, i >= 0
+func (s *ColumnSchema) ColumnIndexByName(name string) (i ColPos, found bool) {
+	idx := slices.IndexFunc(s.Columns, func(c Column) bool { return c.Name == name })
+	return ColPos(idx), idx >= 0
 }
 
 // RenameColumn changes the name of the column at pos to to.
-func (s *ColumnSchema) RenameColumn(pos int, to types.ValidName) {
+func (s *ColumnSchema) RenameColumn(pos ColPos, to types.ValidName) {
 	s.Columns[pos].Name = to.String()
 }
 
@@ -105,10 +108,15 @@ func (s *ColumnSchema) validateTenant(owner string) error {
 		return fmt.Errorf("%s has the tenant column ID %d, which is none of its columns", owner, spec.Column)
 	}
 	c := s.Columns[pos]
+	var gotType ids.TenantTypeID
+	var isTenant bool
+	if c.Type.Kind() == types.Nominal {
+		gotType, isTenant = c.Type.NominalTarget().TenantType()
+	}
 	switch {
-	case c.Type.Kind() != types.Nominal || !c.Type.NominalTarget().IsTenant:
+	case !isTenant:
 		return fmt.Errorf("the tenant column %q of %s has the type %s, which is no tenant type", c.Name, owner, c.Type)
-	case ids.TenantTypeID(c.Type.NominalTarget().ID) != spec.Type:
+	case gotType != spec.Type:
 		return fmt.Errorf("the tenant column %q of %s has the type %s, and the tenant type %d", c.Name, owner, c.Type, spec.Type)
 	case c.Type.Nullable():
 		return fmt.Errorf("the tenant column %q of %s allows NULL", c.Name, owner)

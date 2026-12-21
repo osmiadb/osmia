@@ -65,7 +65,7 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 		def.ID = createStream(t, n, "jobs", *def)
 		emitEvents(t, n, def.ID, *def, "tenant-a", 2)
 		c := consumerDef()
-		c.StartAt = catalog.StartEarliest
+		c.Start = catalog.StartEarliest{}
 		id := createConsumer(t, n, "w", def, "jobs", c)
 		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (consumerkey.ConsumerShardMeta, error) {
 			m, _, err := consumerMeta(v, id)

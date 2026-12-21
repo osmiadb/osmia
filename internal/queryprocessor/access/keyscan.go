@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -41,9 +40,9 @@ type entryKeys struct {
 // when k is not a UniqueKey or t has no such unique constraint.
 func (t Table) entryKeysOf(k catalog.Key) (*entryKeys, error) {
 	var columns []catalog.ColumnID
-	if k.Kind == catalog.UniqueKeyKind {
+	if cid, ok := k.Unique(); ok {
 		for _, u := range t.Def.Uniques {
-			if uint32(u.ID) == k.ID {
+			if u.ID == cid {
 				columns = u.Columns
 				break
 			}
@@ -114,7 +113,11 @@ func (e *entryKeys) span(vs []types.Value) (keyspace.Span, error) {
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	return tablekey.UniqueEntryValuesSpan(e.t.Def.ID, ids.ConstraintID(e.key.ID), e.kt, values)
+	cid, ok := e.key.Unique()
+	if !ok {
+		return keyspace.Span{}, fmt.Errorf("the key %+v is not a unique constraint key", e.key)
+	}
+	return tablekey.UniqueEntryValuesSpan(e.t.Def.ID, cid, e.kt, values)
 }
 
 func (e *entryKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.Value]) (keyspace.Span, error) {
@@ -145,7 +148,11 @@ func (e *entryKeys) between(vs []types.Value, lower, upper []scanplan.Bound[type
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	return tablekey.UniqueEntryRangeSpan(e.t.Def.ID, ids.ConstraintID(e.key.ID), e.kt, values, false, lo, hi)
+	cid, ok := e.key.Unique()
+	if !ok {
+		return keyspace.Span{}, fmt.Errorf("the key %+v is not a unique constraint key", e.key)
+	}
+	return tablekey.UniqueEntryRangeSpan(e.t.Def.ID, cid, e.kt, values, false, lo, hi)
 }
 
 // rowKey returns the key of the row of the entry with the key key.
@@ -157,7 +164,7 @@ func (e *entryKeys) rowKey(key []byte) ([]byte, error) {
 // decodeEntry decodes key into its base table_row key and the encoded values
 // of the indexed columns.
 func (e *entryKeys) decodeEntry(key []byte) ([]byte, []tablekey.EntryValue, error) {
-	_, _, kt, entryVals, pk, err := tablekey.DecodeUniqueEntryKey(key, ids.TenantTypeID(e.t.Def.TenantTypeID()), e.decode, e.pk)
+	_, _, kt, entryVals, pk, err := tablekey.DecodeUniqueEntryKey(key, e.t.Def.TenantTypeID(), e.decode, e.pk)
 	if err != nil {
 		return nil, nil, err
 	}

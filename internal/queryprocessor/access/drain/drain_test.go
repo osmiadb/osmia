@@ -82,22 +82,21 @@ func putDesc(r *memReader, c memCatalog, d catalog.Descriptor) {
 
 func mustTenant(t *testing.T, typeID ids.TenantTypeID, name string) (tenant.Key, keyspace.Tenant) {
 	t.Helper()
-	tn, err := tenant.Parse(uint64(typeID), name, "the tenant")
+	tn, err := tenant.Parse(typeID, name, "the tenant")
 	if err != nil {
 		t.Fatal(err)
 	}
 	return tn, txn.KeyTenant(tn)
 }
 
-func streamWithConsumer(r *memReader, c memCatalog, streamID, consumerID catalog.ObjectID, startAt catalog.ConsumerStartAt, startMicros int64) {
+func streamWithConsumer(r *memReader, c memCatalog, streamID, consumerID catalog.ObjectID, start catalog.ConsumerStart) {
 	s := catalog.NewStream(streamID)
 	s.Schema.TenantType = testTenantTypeID
 	putDesc(r, c, s)
 	putDesc(r, c, &catalog.Consumer{
-		ID:            consumerID,
-		Stream:        streamID,
-		StartAt:       startAt,
-		StartAtMicros: startMicros,
+		ID:     consumerID,
+		Stream: streamID,
+		Start:  start,
 	})
 }
 
@@ -174,7 +173,7 @@ func TestCheckReportsEachUndrainedCategory(t *testing.T) {
 		{
 			name: "pending",
 			setup: func(t *testing.T, r *memReader, c memCatalog) {
-				streamWithConsumer(r, c, 10, 20, catalog.StartEarliest, 0)
+				streamWithConsumer(r, c, 10, 20, catalog.StartEarliest{})
 				putConsumerStats(t, r, 20, kt, consumerkey.ConsumerTenantStats{
 					InStream: consumerkey.ConsumerBandCounts{PendingCount: 2, DeliveringCount: 1},
 				})
@@ -185,7 +184,7 @@ func TestCheckReportsEachUndrainedCategory(t *testing.T) {
 		{
 			name: "dlq",
 			setup: func(t *testing.T, r *memReader, c memCatalog) {
-				streamWithConsumer(r, c, 10, 20, catalog.StartEarliest, 0)
+				streamWithConsumer(r, c, 10, 20, catalog.StartEarliest{})
 				putConsumerStats(t, r, 20, kt, consumerkey.ConsumerTenantStats{DLQCount: 4})
 			},
 			category: "dlq",
@@ -194,7 +193,7 @@ func TestCheckReportsEachUndrainedCategory(t *testing.T) {
 		{
 			name: "scheduled",
 			setup: func(t *testing.T, r *memReader, c memCatalog) {
-				streamWithConsumer(r, c, 10, 20, catalog.StartEarliest, 0)
+				streamWithConsumer(r, c, 10, 20, catalog.StartEarliest{})
 				putStreamStats(t, r, 10, kt, streamkey.StreamTenantStats{
 					ScheduledCount:  2,
 					NextScheduledAt: ids.EpochMicrosOf(now) + 100,
@@ -229,7 +228,7 @@ func TestCheckPromotesDueScheduledEvents(t *testing.T) {
 	tn, kt := mustTenant(t, testTenantTypeID, "acme")
 	r := newMemReader(now)
 	c := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(r, c, 10, 20, catalog.StartEarliest, 0)
+	streamWithConsumer(r, c, 10, 20, catalog.StartEarliest{})
 	putQueue(r, c, 30)
 
 	// One due event on stream 10 (promoted to pending for consumer 20), one
@@ -251,7 +250,7 @@ func TestCheckPromotesDueScheduledEvents(t *testing.T) {
 	// Consumer with StartTime after the due event does not take it.
 	rStart := newMemReader(now)
 	cStart := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime, int64(nowMicros+10))
+	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime{At: nowMicros + 10})
 	rStart.kv[string(dueKey)] = nil
 	putStreamStats(t, rStart, 10, kt, streamkey.StreamTenantStats{ScheduledCount: 1, NextScheduledAt: nowMicros})
 	if err := Check(rStart, cStart, nil, tn); err != nil {
@@ -265,8 +264,8 @@ func TestCheckAppliesUncommittedOpsInOrder(t *testing.T) {
 	otherTN, otherKT := mustTenant(t, testTenantTypeID, "other")
 	r := newMemReader(now)
 	c := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(r, c, 10, 20, catalog.StartEarliest, 0)
-	streamWithConsumer(r, c, 11, 21, catalog.StartEarliest, 0)
+	streamWithConsumer(r, c, 10, 20, catalog.StartEarliest{})
+	streamWithConsumer(r, c, 11, 21, catalog.StartEarliest{})
 
 	// Exercise Emit, Cancel, InsertDLQ, DeleteDLQ, Redrive, Settle (Ack/Term/Extend),
 	// Truncate, and Purge (for another tenant vs this tenant).
@@ -324,7 +323,7 @@ func TestCheckSkipsFailureAfterUncertainOpUntilPurgeForce(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newMemReader(now)
 			c := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-			streamWithConsumer(r, c, 10, 20, catalog.StartEarliest, 0)
+			streamWithConsumer(r, c, 10, 20, catalog.StartEarliest{})
 			putConsumerStats(t, r, 20, kt, consumerkey.ConsumerTenantStats{
 				InStream: consumerkey.ConsumerBandCounts{PendingCount: 1},
 			})

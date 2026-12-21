@@ -117,7 +117,7 @@ func (mv *MultiView) globalOrMeta() *shardSnap {
 // tenantShard returns the snapshot of the Data Shard of the tenant kt.
 func (mv *MultiView) tenantShard(kt keyspace.Tenant) (*shardSnap, error) {
 	id, _ := kt.ID()
-	sh, err := mv.router.ShardForTenant(uint64(kt.TypeID()), id)
+	sh, err := mv.router.ShardForTenant(kt.TypeID(), id)
 	if err != nil {
 		return nil, err
 	}

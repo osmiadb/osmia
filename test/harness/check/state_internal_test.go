@@ -136,7 +136,7 @@ func putRow(t *testing.T, m history.Model, def *catalog.Table, values ...types.V
 		for _, rv := range be.Reverse {
 			m.Tables[string(rv.Key)] = string(rv.Value)
 		}
-		_, kt, _, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(def.TenantTypeID()))
+		_, kt, _, err := tablekey.DecodeTableRowPrefix(key, def.TenantTypeID())
 		if err != nil {
 			t.Fatal(err)
 		}

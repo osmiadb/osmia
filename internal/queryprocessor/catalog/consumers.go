@@ -4,7 +4,9 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -46,21 +48,64 @@ const (
 	DeadLetterMaxSizeMinBytes = 1 << 20
 )
 
-// ConsumerStartAt is where a Consumer starts to receive the events of its
-// Stream.
-type ConsumerStartAt uint8
+// ConsumerStart is where a Consumer starts to receive the events of its
+// Stream. The set is closed: StartEarliest, StartLatest, or StartTime.
+type ConsumerStart interface {
+	consumerStart()
+	acceptConsumerStart(v consumerStartVisitor)
+}
 
-// The places where a Consumer starts.
-const (
-	// StartEarliest starts at the first event that the Stream keeps.
-	StartEarliest ConsumerStartAt = iota + 1
-	// StartLatest starts at the first event that becomes visible after the
-	// Consumer is created.
-	StartLatest
-	// StartTime starts at the first event whose visible_at is at
-	// StartAtMicros or after it.
-	StartTime
-)
+// StartEarliest starts at the first event that the Stream keeps.
+type StartEarliest struct{}
+
+// StartLatest starts at the first event that becomes visible after the
+// Consumer is created.
+type StartLatest struct{}
+
+// StartTime starts at the first event whose visible_at is at At or after it.
+type StartTime struct {
+	At ids.EpochMicros
+}
+
+func (StartEarliest) consumerStart() {}
+func (StartLatest) consumerStart()   {}
+func (StartTime) consumerStart()     {}
+
+func (s StartEarliest) acceptConsumerStart(v consumerStartVisitor) { v.earliest(s) }
+func (s StartLatest) acceptConsumerStart(v consumerStartVisitor)   { v.latest(s) }
+func (s StartTime) acceptConsumerStart(v consumerStartVisitor)     { v.time(s) }
+
+// ConsumerStartCases holds one handler for each ConsumerStart variant.
+//
+//exhaustruct:enforce
+type ConsumerStartCases[R any] struct {
+	Earliest func(StartEarliest) R
+	Latest   func(StartLatest) R
+	Time     func(StartTime) R
+}
+
+// MatchConsumerStart runs the handler in cases matching the concrete
+// ConsumerStart variant of s.
+func MatchConsumerStart[R any](s ConsumerStart, cases ConsumerStartCases[R]) R {
+	m := &consumerStartMatcher[R]{cases: cases}
+	s.acceptConsumerStart(m)
+	return m.out
+}
+
+type consumerStartVisitor interface {
+	earliest(StartEarliest)
+	latest(StartLatest)
+	time(StartTime)
+}
+
+type consumerStartMatcher[R any] struct {
+	cases ConsumerStartCases[R]
+	out   R
+}
+
+func (m *consumerStartMatcher[R]) earliest(s StartEarliest) { m.out = m.cases.Earliest(s) }
+func (m *consumerStartMatcher[R]) latest(s StartLatest)     { m.out = m.cases.Latest(s) }
+func (m *consumerStartMatcher[R]) time(s StartTime)         { m.out = m.cases.Time(s) }
 
 // Consumer is the definition of a Consumer. It has MaxInflightPerTenant
 // and DeadLetterMaxSizePerTenant only when its Stream has TENANT KEY.
@@ -73,18 +118,13 @@ type Consumer struct {
 	Stream       ObjectID
 	StreamSchema string
 	StreamName   string
-	StartAt      ConsumerStartAt
-	// StartAtMicros is the time of StartTime, in microseconds since the
-	// Unix epoch, and 0 for another StartAt.
-	StartAtMicros int64
+	Start        ConsumerStart
 	DeliveryPolicy
 	TenantDeliveryLimits
-	// Paused is true while PAUSE CONSUMER holds the deliveries of the
-	// Consumer. PausedAtMicros is the commit time of that PAUSE CONSUMER, in
-	// microseconds since the Unix epoch, and 0 when the Consumer is not
-	// paused.
-	Paused         bool
-	PausedAtMicros int64
+	// PausedAt is the commit time of the PAUSE CONSUMER that holds the
+	// deliveries of the Consumer, in microseconds since the Unix epoch. It
+	// is missing when the Consumer is not paused.
+	PausedAt opt.Val[ids.EpochMicros]
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
@@ -135,14 +175,10 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer has the object ID 0")
 	case c.Stream == 0 || c.StreamSchema == "" || c.StreamName == "":
 		return fmt.Errorf("the consumer %d has no stream", c.ID)
-	case c.StartAt != StartEarliest && c.StartAt != StartLatest && c.StartAt != StartTime:
+	case c.Start == nil:
 		return fmt.Errorf("the consumer %d has a start_at that this build does not know", c.ID)
-	case c.StartAt != StartTime && c.StartAtMicros != 0:
-		return fmt.Errorf("the consumer %d starts at no time and has the time %d", c.ID, c.StartAtMicros)
 	case c.MaxInflightPerTenant.IsSome() == c.MaxInflight.IsSome():
 		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d and a max_inflight of %d, and has one of them", c.ID, orZero(c.MaxInflightPerTenant), orZero(c.MaxInflight))
-	case !c.Paused && c.PausedAtMicros != 0:
-		return fmt.Errorf("the consumer %d is not paused and has the paused time %d", c.ID, c.PausedAtMicros)
 	case c.DeadLetterMaxSizePerTenant.IsSome() && !c.MaxInflightPerTenant.IsSome():
 		return fmt.Errorf("the consumer %d has a dead_letter_max_size_per_tenant and a stream without TENANT KEY", c.ID)
 	}
@@ -175,7 +211,6 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		StreamId:               uint64(c.Stream),
 		StreamSchema:           c.StreamSchema,
 		StreamName:             c.StreamName,
-		StartAtMicros:          c.StartAtMicros,
 		MaxInflightPerTenant:   orZero(c.MaxInflightPerTenant),
 		MaxInflight:            orZero(c.MaxInflight),
 		AckWaitMicros:          int64(c.AckWait),
@@ -187,25 +222,32 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		DeadLetterMaxAgeMicros: int64(orZero(c.DeadLetterMaxAge)),
 		HasDeadLetterMaxSize:   c.DeadLetterMaxSize.IsSome(),
 		DeadLetterMaxSizeBytes: orZero(c.DeadLetterMaxSize),
-		Paused:                 c.Paused,
-		PausedAtMicros:         c.PausedAtMicros,
+		Paused:                 c.PausedAt.IsSome(),
+		PausedAtMicros:         int64(orZero(c.PausedAt)),
 
 		HasDeadLetterMaxSizePerTenant:   c.DeadLetterMaxSizePerTenant.IsSome(),
 		DeadLetterMaxSizePerTenantBytes: orZero(c.DeadLetterMaxSizePerTenant),
 	}
-	switch c.StartAt {
-	case StartEarliest:
-		msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST
-	case StartLatest:
-		msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST
-	case StartTime:
-		msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME
-	}
+	MatchConsumerStart(c.Start, ConsumerStartCases[struct{}]{
+		Earliest: func(StartEarliest) struct{} {
+			msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST
+			return struct{}{}
+		},
+		Latest: func(StartLatest) struct{} {
+			msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST
+			return struct{}{}
+		},
+		Time: func(s StartTime) struct{} {
+			msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME
+			msg.StartAtMicros = int64(s.At)
+			return struct{}{}
+		},
+	})
 	return msg
 }
 
 // consumer returns the definition of the Consumer id in msg. A start that
-// this build does not know stays 0, which validate refuses. It fails when
+// this build does not know stays nil, which validate refuses. It fails when
 // msg has the value of a setting that it marks as missing.
 func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error) {
 	owner := fmt.Sprintf("the consumer %d", id)
@@ -217,24 +259,31 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error
 	if err != nil {
 		return nil, err
 	}
+	pausedAt, err := present(owner, "paused_at", msg.GetPaused(), ids.EpochMicros(msg.GetPausedAtMicros()))
+	if err != nil {
+		return nil, err
+	}
 	c := &Consumer{
 		ID:                   id,
 		Stream:               ObjectID(msg.GetStreamId()),
 		StreamSchema:         msg.GetStreamSchema(),
 		StreamName:           msg.GetStreamName(),
-		StartAtMicros:        msg.GetStartAtMicros(),
 		DeliveryPolicy:       policy,
 		TenantDeliveryLimits: limits,
-		Paused:               msg.GetPaused(),
-		PausedAtMicros:       msg.GetPausedAtMicros(),
+		PausedAt:             pausedAt,
 	}
 	switch msg.GetStartAtKind() {
-	case internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST:
-		c.StartAt = StartEarliest
-	case internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST:
-		c.StartAt = StartLatest
+	case internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST:
+		if msg.GetStartAtMicros() != 0 {
+			return nil, fmt.Errorf("%s starts at no time and has the time %d", owner, msg.GetStartAtMicros())
+		}
+		if msg.GetStartAtKind() == internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST {
+			c.Start = StartEarliest{}
+		} else {
+			c.Start = StartLatest{}
+		}
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME:
-		c.StartAt = StartTime
+		c.Start = StartTime{At: ids.EpochMicros(msg.GetStartAtMicros())}
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_UNSPECIFIED:
 	}
 	return c, nil

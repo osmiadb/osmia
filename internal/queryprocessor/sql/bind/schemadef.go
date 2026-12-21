@@ -99,7 +99,7 @@ func defRelation(d schemaDef, schema, object string, reads *ColumnSet, everyTena
 	}
 	if spec, has := cs.TenantSpec(); has && everyTenant {
 		pos, _ := cs.ColumnIndex(spec.Column)
-		r.tenant = pos + 1
+		r.tenant = int(pos) + 1
 	}
 	return r
 }

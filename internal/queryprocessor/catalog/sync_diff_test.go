@@ -6,7 +6,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
@@ -261,9 +260,9 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 	moved := base.Clone()
 	moved.Cron, moved.Anchor = "0 10 * * *", StampAt(anchor+1000)
 	paused := base.Clone()
-	paused.Paused, paused.PausedAtMicros = true, int64(anchor)+500
+	paused.PausedAt = opt.Some(anchor + 500)
 	wasPaused := base.Clone()
-	wasPaused.Paused, wasPaused.PausedAtMicros = true, int64(anchor)+1
+	wasPaused.PausedAt = opt.Some(anchor + 1)
 	put := func(d Descriptor) logentry.Mutation {
 		value, err := EncodeDescriptor(d)
 		if err != nil {
@@ -278,7 +277,7 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 		want []ScheduleLiquidation
 	}{
 		{"a new rule", opt.Some(*base), moved, []ScheduleLiquidation{{Schedule: 4, OldCron: base.Cron, OldTimeZone: base.TimeZone, OldAnchorMicros: anchor, UpToMicros: anchor + 1000}}},
-		{"a pause", opt.Some(*base), paused, []ScheduleLiquidation{{Schedule: 4, OldCron: base.Cron, OldTimeZone: base.TimeZone, OldAnchorMicros: anchor, UpToMicros: ids.EpochMicros(paused.PausedAtMicros)}}},
+		{"a pause", opt.Some(*base), paused, []ScheduleLiquidation{{Schedule: 4, OldCron: base.Cron, OldTimeZone: base.TimeZone, OldAnchorMicros: anchor, UpToMicros: anchor + 500}}},
 		{"the same rule", opt.Some(*base), base, nil},
 		{"a schedule that was paused", opt.Some(*wasPaused), moved, nil},
 		{"a new schedule", opt.None[Schedule](), base, nil},

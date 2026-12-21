@@ -302,7 +302,7 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 			if !ok {
 				return false
 			}
-			if pos < len(one) && one[pos] {
+			if int(pos) < len(one) && one[pos] {
 				continue
 			}
 			for next < len(cols) && one[cols[next].pos] {
@@ -660,7 +660,7 @@ func primaryKeyOrder(s *Scan, keys []bind.SortKey) []bind.SortKey {
 			continue
 		}
 		pos, _ := def.ColumnIndex(id)
-		slot := s.at.Offset + pos
+		slot := s.at.Offset + int(pos)
 		if slices.ContainsFunc(keys, func(k bind.SortKey) bool {
 			ks, ok := k.Value.LocalSlot()
 			return ok && ks == slot

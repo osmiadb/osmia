@@ -81,7 +81,7 @@ func NewTenantEnumerator(tx Reader, acct *account.Statement, t Table, src catalo
 		src:      src,
 		all:      all,
 		counters: counters,
-		typeID:   ids.TenantTypeID(t.Def.TenantTypeID()),
+		typeID:   t.Def.TenantTypeID(),
 		base:     base,
 	}, nil
 }
@@ -113,7 +113,7 @@ func (e TenantEnumerator) Each(keep func(tenant.Key) (bool, error), fn func(kt k
 	stopped := false
 	visit := func(te tenantEntry, rows keyspace.Span) (bool, error) {
 		raw, _ := te.kt.ID()
-		id, err := tenant.ParseOfKind(uint64(e.typeID), e.base, raw, "the tenant ID of a tenant key")
+		id, err := tenant.ParseOfKind(e.typeID, e.base, raw, "the tenant ID of a tenant key")
 		if err != nil {
 			return false, err
 		}

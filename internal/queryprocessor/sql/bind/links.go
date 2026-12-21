@@ -186,7 +186,7 @@ func (b binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTa
 		if slices.Contains(colIDs[:i], col.ID) {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s names the column %s twice", linkID, fullID, dberr.IdentOf(col)))
 		}
-		if col.Generated != nil || (s != nil && pos < len(s.Columns) && s.Columns[pos].Generated != nil) {
+		if col.Generated != nil || (s != nil && int(pos) < len(s.Columns) && s.Columns[pos].Generated != nil) {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the link %s of the table %s includes the generated column %s; a LINK uses only regular columns", linkID, fullID, dberr.IdentOf(col)))
 		}
 		if col.Type.Nullable() {
@@ -357,7 +357,7 @@ func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			if !found {
 				return Table{}, fmt.Errorf("the link %q of the table %d references missing column %d", l.Name, def.ID, cid)
 			}
-			cols[i] = pos
+			cols[i] = int(pos)
 		}
 		links.TableTargets = append(links.TableTargets, catalog.TableTarget{
 			Link:      l,
@@ -385,11 +385,15 @@ func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			if !found {
 				return Table{}, fmt.Errorf("the link %q of the table %d references missing column %d", l.Name, cdef.ID, cid)
 			}
-			cols[i] = pos
+			cols[i] = int(pos)
 		}
 		key, found := def.KeyPositions(l.TargetUnique)
 		if !found {
 			return Table{}, fmt.Errorf("the link %q of the table %d names the unique constraint %d, which the table %d does not have", l.Name, cdef.ID, l.TargetUnique, def.ID)
+		}
+		keyInts := make([]int, len(key))
+		for i, kp := range key {
+			keyInts[i] = int(kp)
 		}
 		links.TableIncoming = append(links.TableIncoming, catalog.TableIncoming{
 			Def:       cdef,
@@ -397,7 +401,7 @@ func (b binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			NameIdent: in.TableIdent(),
 			Link:      l,
 			Columns:   cols,
-			Key:       key,
+			Key:       keyInts,
 		})
 	}
 	if len(links.TableTargets)+len(links.TableIncoming) > 0 {

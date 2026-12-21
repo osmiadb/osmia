@@ -131,16 +131,34 @@ func (f *BatchFilter) Apply(b BatchColumns, sel *colpart.Selection, eval *colpar
 	})
 }
 
+// batchTruthState is the 4-valued truth state of one row in a batchTruth.
+type batchTruthState uint8
+
+const (
+	truthUnknown batchTruthState = iota
+	truthTrue
+	truthFalse
+	truthSkip
+)
+
 // and sets a to the value of a AND b for the rows of sel: FALSE when one is
 // FALSE, else not evaluated when one is not evaluated, else TRUE when both
 // are TRUE, and UNKNOWN otherwise.
 func and(a, b *batchTruth, sel colpart.Selection) {
 	for _, row := range sel {
 		i := int(row)
-		f := a.f.Test(i) || b.f.Test(i)
-		skip := !f && (a.skip.Test(i) || b.skip.Test(i))
-		t := !f && !skip && a.t.Test(i) && b.t.Test(i)
-		setTruth(a, i, t, f, skip)
+		var state batchTruthState
+		switch {
+		case a.f.Test(i) || b.f.Test(i):
+			state = truthFalse
+		case a.skip.Test(i) || b.skip.Test(i):
+			state = truthSkip
+		case a.t.Test(i) && b.t.Test(i):
+			state = truthTrue
+		default:
+			state = truthUnknown
+		}
+		setTruth(a, i, state)
 	}
 }
 
@@ -148,25 +166,34 @@ func and(a, b *batchTruth, sel colpart.Selection) {
 func or(a, b *batchTruth, sel colpart.Selection) {
 	for _, row := range sel {
 		i := int(row)
-		t := a.t.Test(i) || b.t.Test(i)
-		skip := !t && (a.skip.Test(i) || b.skip.Test(i))
-		f := !t && !skip && a.f.Test(i) && b.f.Test(i)
-		setTruth(a, i, t, f, skip)
+		var state batchTruthState
+		switch {
+		case a.t.Test(i) || b.t.Test(i):
+			state = truthTrue
+		case a.skip.Test(i) || b.skip.Test(i):
+			state = truthSkip
+		case a.f.Test(i) && b.f.Test(i):
+			state = truthFalse
+		default:
+			state = truthUnknown
+		}
+		setTruth(a, i, state)
 	}
 }
 
 // setTruth sets the value of the row i of a.
-func setTruth(a *batchTruth, i int, t, f, skip bool) {
+func setTruth(a *batchTruth, i int, state batchTruthState) {
 	clear := func(s *colpart.Bitset) { s[i>>6] &^= 1 << (i & 63) }
 	clear(&a.t)
 	clear(&a.f)
 	clear(&a.skip)
-	switch {
-	case t:
+	switch state {
+	case truthUnknown:
+	case truthTrue:
 		a.t.Set(i)
-	case f:
+	case truthFalse:
 		a.f.Set(i)
-	case skip:
+	case truthSkip:
 		a.skip.Set(i)
 	}
 }

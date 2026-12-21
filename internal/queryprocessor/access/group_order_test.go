@@ -86,7 +86,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 		Origin:   origins,
 		Target:   targets,
 		Nullable: true,
-		Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Nullable: true, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
+		Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Nullable: true, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
 	}
 
 	cases := []struct {
@@ -183,7 +183,7 @@ func TestCrossLinkPageSkipOrderValue(t *testing.T) {
 			var got []int64
 			_, err := ScanCrossLinkPage(tx, acct, origins, CrossLinkPageOptions{
 				Hop:          hop,
-				OrderIndexID: uint32(grpIdx),
+				OrderIndexID: grpIdx,
 				Desc:         tc.desc,
 				NullsFirst:   tc.nullsFirst,
 				PKDesc:       tc.pkDesc,
@@ -315,25 +315,25 @@ func TestCrossLinkPageLookaheadMidTieGroup(t *testing.T) {
 			Link:   catalog.Link{Columns: []catalog.ColumnID{2}},
 			Origin: origins,
 			Target: targets,
-			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}}},
+			Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
 		}
 		opts = CrossLinkPageOptions{
 			Hop:          hop,
-			OrderIndexID: uint32(grpIdx),
+			OrderIndexID: grpIdx,
 			ScanLimit:    PageScanNoLimit,
 		}
 		lazyOpts = CrossLinkPageOptions{
 			Hop:          hop,
-			OrderIndexID: uint32(grpIdx),
-			Where:        EqPred{IndexID: uint32(keepIdx), Value: types.Int64Value(1)},
+			OrderIndexID: grpIdx,
+			Where:        EqPred{IndexID: keepIdx, Value: types.Int64Value(1)},
 			LazyLinks: []AdaptiveLinkPred{{
 				Link: BitmapLinkExpr{
 					Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
 						Origin: origins,
 						Target: filters,
-						Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(fidIdx)}}}},
+						Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 2, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: fidIdx}}},
 					}},
-					Target: BitmapTargetPred{Expr: EqPred{IndexID: uint32(flagIdx), Value: types.Int64Value(1)}},
+					Target: BitmapTargetPred{Expr: EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}},
 				},
 			}},
 			ScanLimit: PageScanNoLimit,

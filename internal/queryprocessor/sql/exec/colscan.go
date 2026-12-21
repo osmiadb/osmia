@@ -259,7 +259,7 @@ func (f *tenantFoldRow) row() []types.Value {
 		return nil
 	}
 	pos, _ := def.ColumnIndex(def.TenantColumn)
-	fold := &plan.TenantFold{Width: len(def.Columns), TenantPos: pos}
+	fold := &plan.TenantFold{Width: len(def.Columns), TenantPos: int(pos)}
 	cache := NewTenantConstCache(fold, def.Columns[pos].Type.ValueType().Kind(), nil, f.env, f.r.acct)
 	if _, err := cache.Settle(f.r.table(s.Table.TableRef).Tenant); err != nil {
 		f.err = err

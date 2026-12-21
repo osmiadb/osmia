@@ -123,5 +123,5 @@ func (b binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, err
 	if err != nil {
 		return nil, err
 	}
-	return &SetAutoIncrement{Table: t, Pos: pos, Value: value}, nil
+	return &SetAutoIncrement{Table: t, Pos: int(pos), Value: value}, nil
 }

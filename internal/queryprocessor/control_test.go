@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -338,13 +339,13 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		step("CREATE TABLE tbl (id INT64, PRIMARY KEY (id))"),
 		step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"),
 	)
-	ev, q, g := metaObjectID(t, e, "ev"), metaObjectID(t, e, "q"), metaObjectID(t, e, "g")
+	ev, q, g := ids.ObjectID(metaObjectID(t, e, "ev")), ids.ObjectID(metaObjectID(t, e, "q")), ids.ObjectID(metaObjectID(t, e, "g"))
 	tenantOf := func(typ, id string) keyspace.Tenant {
 		k, err := e.query.ResolveTenant(t.Context(), typ, id, dberr.Sprintf("the tenant of the test"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return keyspace.ForTenant(ids.TenantTypeID(k.TypeID()), id)
+		return keyspace.ForTenant(k.TypeID(), id)
 	}
 	e.router.dropped = []ShardDiscardCount{{ShardID: "shard_1", Count: 2}, {ShardID: "global", Count: 3}}
 	for _, c := range []struct {
@@ -353,10 +354,10 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		want   OutboxDrop
 	}{
 		{"DROP OUTBOX TO TENANT tk_string 'acme'", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme")}},
-		{"DROP OUTBOX TO TENANT public.tk_string 'acme' ON ev", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme"), HasTarget: true, Target: ev}},
-		{"DROP OUTBOX FROM TENANT tk_int64 $p1 ON q", paramsOf(types.Int64Value(7)), OutboxDrop{Tenant: tenantOf("tk_int64", "7"), HasTarget: true, Target: q}},
+		{"DROP OUTBOX TO TENANT public.tk_string 'acme' ON ev", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme"), Target: opt.Some(ev)}},
+		{"DROP OUTBOX FROM TENANT tk_int64 $p1 ON q", paramsOf(types.Int64Value(7)), OutboxDrop{Tenant: tenantOf("tk_int64", "7"), Target: opt.Some(q)}},
 		{"DROP OUTBOX FROM TENANT tk_string CAST('ac' || 'me' AS tk_string)", nil, OutboxDrop{Tenant: tenantOf("tk_string", "acme")}},
-		{"DROP OUTBOX TO GLOBAL ON g", nil, OutboxDrop{To: true, HasTarget: true, Target: g}},
+		{"DROP OUTBOX TO GLOBAL ON g", nil, OutboxDrop{To: true, Target: opt.Some(g)}},
 		{"DROP OUTBOX FROM GLOBAL", nil, OutboxDrop{}},
 	} {
 		e.router.drops = nil

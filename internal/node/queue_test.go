@@ -48,8 +48,7 @@ func createQueue(t *testing.T, n *Node, name string, q catalog.Queue) catalog.Ob
 func testQueueDef() catalog.Queue {
 	return catalog.Queue{
 		Schema:         withPayload(catalog.EventSchema{}),
-		HasMaxSize:     true,
-		MaxSizeBytes:   catalog.StreamMaxSizeMinBytes,
+		MaxSize:        opt.Some[uint64](catalog.StreamMaxSizeMinBytes),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 	}
 }

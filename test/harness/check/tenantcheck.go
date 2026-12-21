@@ -27,7 +27,7 @@ func (m *txModel) tenantColumn(name string) (col string, typeID uint64, ok bool)
 			continue
 		}
 		if i, ok := v.table.ColumnIndex(v.table.TenantColumn); ok {
-			return v.table.Columns[i].Name, v.table.TenantTypeID(), true
+			return v.table.Columns[i].Name, uint64(v.table.TenantTypeID()), true
 		}
 	}
 	return "", 0, false

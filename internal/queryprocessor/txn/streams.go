@@ -403,7 +403,7 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 		emit: func(op *opEmit) DrainOp {
 			return DrainEmit{
 				Stream:         op.stream,
-				Tenant:         eventTenant(op.event.HasTenant, uint64(op.event.TenantTypeID), op.event.Tenant),
+				Tenant:         eventTenant(eventTenantOpt(op.event)),
 				MayBeScheduled: t.mayBeScheduled(op.schedule),
 			}
 		},
@@ -441,7 +441,7 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 			return DrainInsertDLQ{
 				Stream:   op.stream,
 				Consumer: catalog.ObjectID(op.insertDLQ.Consumer),
-				Tenant:   eventTenant(e.HasTenant, uint64(e.TenantTypeID), e.Tenant),
+				Tenant:   eventTenant(eventTenantOpt(e)),
 			}
 		},
 		seek: func(op opSeek) DrainOp {
@@ -488,12 +488,11 @@ type Emitted struct {
 	Receipt string
 }
 
-// Emit adds the event e to the Stream or the Queue id, of the kind kind,
-// whose name with its namespace is name, at the commit of t, to
-// become visible as sch says. The Adjudicator
-// gives the event its sequence number and its times then. size is the size
-// of the event that the writes of t count: when the writes would grow over
-// their limit, t fails with TX_TOO_LARGE, and Emit returns the failure.
+// Emit adds the event e to the Stream or the Queue id, of the kind kind, whose
+// name with its namespace is name, at the commit of t, to become visible as sch
+// says. The Adjudicator gives the event its sequence number and its times then.
+// size is the size of the event that the writes of t count: when they would
+// grow over their limit, t fails with TX_TOO_LARGE, and Emit returns it.
 //
 // When e has a name that a scheduled event of its tenant in the Stream has,
 // as t sees it, Emit fails with NAMED_EVENT_EXISTS, or, when sch ignores the
@@ -502,7 +501,7 @@ type Emitted struct {
 // holds its name for the later EMITs of t when sch can leave it scheduled at
 // the commit.
 func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nameIdent dberr.Ident, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
-	tn := eventTenant(e.HasTenant, uint64(e.TenantTypeID), e.Tenant)
+	tn := eventTenant(eventTenantOpt(e))
 	var nameKey, idKey []byte
 	if e.HasName {
 		var err error
@@ -722,20 +721,26 @@ func (r eventNameRead) ReadName() catalog.ReadName {
 	return catalog.ReadName{ObjectType: r.kind.ObjectType(), Schema: r.schema, Object: r.object, FullIdent: r.nameIdent, KeyType: KeyTypeEventName}
 }
 
-// eventTenant returns the tenant of an event with the tenant ID tenant of
-// the tenant type typeID, or with no tenant when has is false.
-func eventTenant(has bool, typeID uint64, tenant string) keyspace.Tenant {
-	if has {
-		return keyspace.ForTenant(ids.TenantTypeID(typeID), tenant)
+// eventTenantOpt returns the tenant carried by e when e.HasTenant is true.
+func eventTenantOpt(e logentry.StreamEvent) opt.Val[keyspace.Tenant] {
+	if !e.HasTenant {
+		return opt.None[keyspace.Tenant]()
 	}
-	return keyspace.NoTenant()
+	return opt.Some(keyspace.ForTenant(e.TenantTypeID, e.Tenant))
 }
 
-// KeyTenant returns the tenant of the keys of the tenant tn, or NoTenant for
-// the zero Key.
+// eventTenant returns the tenant of kt, or NoTenant when kt is missing.
+func eventTenant(kt opt.Val[keyspace.Tenant]) keyspace.Tenant {
+	t, _ := kt.Get()
+	return t
+}
+
+// KeyTenant returns the tenant of tn, or NoTenant for the zero Key.
 func KeyTenant(tn tenant.Key) keyspace.Tenant {
-	id, has := tn.Get()
-	return eventTenant(has, tn.TypeID(), id)
+	if id, has := tn.Get(); has {
+		return eventTenant(opt.Some(keyspace.ForTenant(tn.TypeID(), id)))
+	}
+	return keyspace.NoTenant()
 }
 
 // TruncateStream deletes the events of the tenant tn of the Stream id at the
@@ -889,9 +894,9 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			}
 			id, _ := op.tenant.Get()
 			typeID := op.tenant.TypeID()
-			ops = append(ops, commitrequest.TenantPurge{TenantTypeID: ids.TenantTypeID(typeID), Tenant: id, RequireDrained: !op.force})
+			ops = append(ops, commitrequest.TenantPurge{TenantTypeID: typeID, Tenant: id, RequireDrained: !op.force})
 			for _, ev := range all.tenantEvents(typeID) {
-				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: ev, TenantTypeID: ids.TenantTypeID(typeID), Tenant: id})
+				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: ev, TenantTypeID: typeID, Tenant: id})
 			}
 			return nil
 		},
@@ -1178,15 +1183,15 @@ func objects(view State, c catalog.Reader) (catalogObjects, error) {
 
 // tenantEvents returns the IDs of the Streams and the Queues of o whose
 // events have the tenant type typeID, in increasing order.
-func (o catalogObjects) tenantEvents(typeID uint64) []catalog.ObjectID {
+func (o catalogObjects) tenantEvents(typeID ids.TenantTypeID) []catalog.ObjectID {
 	var ids []catalog.ObjectID
 	for _, s := range o.streams {
-		if uint64(s.Schema.TenantType) == typeID {
+		if s.Schema.TenantType == typeID {
 			ids = append(ids, s.ID)
 		}
 	}
 	for _, q := range o.queues {
-		if uint64(q.Schema.TenantType) == typeID {
+		if q.Schema.TenantType == typeID {
 			ids = append(ids, q.ID)
 		}
 	}

@@ -80,11 +80,11 @@ func readQueues(c *Context, yield func(row systemviews.QueuesRow[types.Value]) e
 
 			DeadLetterMaxSizePerTenantBytes: v.DeadLetterMaxSizePerTenant,
 		}
-		if q.HasMaxSize {
-			row.MaxSizeBytes = types.Uint64Value(q.MaxSizeBytes)
+		if size, has := q.MaxSize.Get(); has {
+			row.MaxSizeBytes = types.Uint64Value(size)
 		}
-		if q.HasMaxSizePerTenant {
-			row.MaxSizePerTenantBytes = types.Uint64Value(q.MaxSizePerTenantBytes)
+		if size, has := q.MaxSizePerTenant.Get(); has {
+			row.MaxSizePerTenantBytes = types.Uint64Value(size)
 		}
 		return yield(row)
 	})
@@ -116,11 +116,11 @@ func readQueueStats(c *Context, yield func(row systemviews.QueueStatsRow[types.V
 		if err != nil {
 			return err
 		}
-		next, err := nextScheduledAt(q.ID, events.HasNextScheduled, events.NextScheduledAt)
+		next, err := nextScheduledAt(q.ID, events.NextScheduledAt)
 		if err != nil {
 			return err
 		}
-		state, pausedAt, err := pauseState(q.ID, q.Paused, q.PausedAtMicros)
+		state, pausedAt, err := pauseState(q.ID, q.PausedAt)
 		if err != nil {
 			return err
 		}
@@ -137,7 +137,7 @@ func readQueueStats(c *Context, yield func(row systemviews.QueueStatsRow[types.V
 			RetryWaitingCount:       types.Uint64Value(counts.retryWaiting),
 			DeferredCount:           types.Uint64Value(counts.deferred),
 			SizeBytes:               types.Uint64Value(events.SizeBytes),
-			UtilizationPct:          utilization(q.HasMaxSize, events.MaxShardBytes, q.MaxSizeBytes),
+			UtilizationPct:          utilization(events.MaxShardBytes, q.MaxSize),
 			OldestPendingAge:        oldest,
 			BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
 			ScheduledEventCount:     types.Uint64Value(events.ScheduledCount),
@@ -160,10 +160,12 @@ func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[typ
 	}
 	return eachQueue(c, func(schema, name string, q *catalog.Queue) error {
 		return access.ReadQueueTenants(access.Look(c.Look), c.Acct, q.ID, only, func(qt access.QueueTenant) error {
-			if !qt.Events.HasTenant {
+			kt, ok := qt.Events.Tenant.Get()
+			if !ok {
 				return nil
 			}
-			typeName, err := c.tenantTypeName(qt.Events.TenantTypeID)
+			tid, _ := kt.ID()
+			typeName, err := c.tenantTypeName(kt.TypeID())
 			if err != nil {
 				return err
 			}
@@ -173,7 +175,7 @@ func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[typ
 			if err != nil {
 				return err
 			}
-			next, err := nextScheduledAt(q.ID, qt.Events.ScheduledCount > 0, qt.Events.NextScheduledAt)
+			next, err := nextScheduledAt(q.ID, qt.Events.NextScheduledAt)
 			if err != nil {
 				return err
 			}
@@ -181,14 +183,14 @@ func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[typ
 				SchemaName:              types.StringValue(schema),
 				QueueName:               types.StringValue(name),
 				TenantType:              types.StringValue(typeName),
-				Tenant:                  types.StringValue(qt.Events.Tenant),
+				Tenant:                  types.StringValue(tid),
 				PendingCount:            types.Uint64Value(counts.pending),
 				InflightCount:           types.Uint64Value(counts.inflight()),
 				DeliveringCount:         types.Uint64Value(counts.delivering),
 				RetryWaitingCount:       types.Uint64Value(counts.retryWaiting),
 				DeferredCount:           types.Uint64Value(counts.deferred),
 				SizeBytes:               types.Uint64Value(qt.Events.SizeBytes),
-				UtilizationPct:          utilization(q.HasMaxSizePerTenant, qt.Events.SizeBytes, q.MaxSizePerTenantBytes),
+				UtilizationPct:          utilization(qt.Events.SizeBytes, q.MaxSizePerTenant),
 				OldestPendingAge:        oldest,
 				BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
 				ScheduledEventCount:     types.Uint64Value(qt.Events.ScheduledCount),

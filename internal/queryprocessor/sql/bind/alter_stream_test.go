@@ -48,7 +48,7 @@ func (c eventObjects) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool,
 // tkString returns the type of a column of the tenant type tk_string.
 func tkString() types.Type {
 	tk := testTenantTypes["tk_string"]
-	return types.NominalOf(types.NominalTarget{ID: uint64(tk.ID), Schema: catalog.PublicName, Name: "tk_string", IsTenant: true}, tk.Base)
+	return types.NominalOf(types.NominalTarget{ID: tk.ID, Schema: catalog.PublicName, Name: "tk_string", IsTenant: true}, tk.Base)
 }
 
 // paidQueue returns the Queue q (ID 30) of the events (ws tk_string, total
@@ -287,17 +287,17 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 	tenantStream.Schema = catalog.EventSchema{ColumnSchema: def.ColumnSchema}
 	c := eventObjects{"paid": tenantStream, "changed": catalog.NewStream(11), "q": paidQueue(t)}
 	for _, tc := range []struct {
-		sql                  string
-		perTenant, inflight  opt.Val[uint64]
-		start                catalog.ConsumerStartAt
-		startMicros, deferAt int64
+		sql                 string
+		perTenant, inflight opt.Val[uint64]
+		start               catalog.ConsumerStart
+		deferAt             int64
 	}{
-		{"CREATE CONSUMER c ON paid", opt.Some[uint64](16), opt.None[uint64](), catalog.StartLatest, 0, 100},
-		{"CREATE CONSUMER c ON changed", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest, 0, 100},
-		{"CREATE CONSUMER c ON paid START AT EARLIEST", opt.Some[uint64](16), opt.None[uint64](), catalog.StartEarliest, 0, 100},
-		{"CREATE CONSUMER c ON changed START AT LATEST", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest, 0, 100},
-		{"CREATE CONSUMER c ON changed WITH (max_inflight = 9, max_defer = 3)", opt.None[uint64](), opt.Some[uint64](9), catalog.StartLatest, 0, 3},
-		{"CREATE CONSUMER c ON changed START AT TIMESTAMP '1970-01-01T00:00:02Z'", opt.None[uint64](), opt.Some[uint64](16), catalog.StartTime, 2_000_000, 100},
+		{"CREATE CONSUMER c ON paid", opt.Some[uint64](16), opt.None[uint64](), catalog.StartLatest{}, 100},
+		{"CREATE CONSUMER c ON changed", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest{}, 100},
+		{"CREATE CONSUMER c ON paid START AT EARLIEST", opt.Some[uint64](16), opt.None[uint64](), catalog.StartEarliest{}, 100},
+		{"CREATE CONSUMER c ON changed START AT LATEST", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest{}, 100},
+		{"CREATE CONSUMER c ON changed WITH (max_inflight = 9, max_defer = 3)", opt.None[uint64](), opt.Some[uint64](9), catalog.StartLatest{}, 3},
+		{"CREATE CONSUMER c ON changed START AT TIMESTAMP '1970-01-01T00:00:02Z'", opt.None[uint64](), opt.Some[uint64](16), catalog.StartTime{At: 2_000_000}, 100},
 	} {
 		s, err := bindIn(t, tc.sql, c, c)
 		if err != nil {
@@ -305,7 +305,7 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 			continue
 		}
 		d := s.(*CreateConsumer).Def
-		if d.MaxInflightPerTenant != tc.perTenant || d.MaxInflight != tc.inflight || d.StartAt != tc.start || d.StartAtMicros != tc.startMicros || d.MaxDefer != uint64(tc.deferAt) || d.DeadLetterMaxAge.IsSome() || d.DeadLetterMaxSize.IsSome() {
+		if d.MaxInflightPerTenant != tc.perTenant || d.MaxInflight != tc.inflight || d.Start != tc.start || d.MaxDefer != uint64(tc.deferAt) || d.DeadLetterMaxAge.IsSome() || d.DeadLetterMaxSize.IsSome() {
 			t.Errorf("bind %q = %+v", tc.sql, d)
 		}
 	}
@@ -329,11 +329,11 @@ func TestTruncateQueueTakesThePartitionOfTheTransaction(t *testing.T) {
 	q := paidQueue(t)
 	global := &catalog.Queue{ID: 31, DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}}
 	c := eventObjects{"q": q, "g": global}
-	acme, err := tenant.Of(uint64(testTenantTypes["tk_string"].ID), types.StringValue("acme"), "")
+	acme, err := tenant.Of(ids.TenantTypeID(testTenantTypes["tk_string"].ID), types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := tenant.Of(uint64(testTenantTypes["tk_int64"].ID), types.Int64Value(7), "")
+	other, err := tenant.Of(ids.TenantTypeID(testTenantTypes["tk_int64"].ID), types.Int64Value(7), "")
 	if err != nil {
 		t.Fatal(err)
 	}

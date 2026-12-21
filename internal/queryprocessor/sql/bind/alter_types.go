@@ -33,7 +33,7 @@ import (
 // alteredColumn returns the position in the definition of a of the column
 // that the action of s names. A column that the object does not have fails
 // with OBJECT_NOT_FOUND.
-func alteredColumn(s *syntax.SchemaAlteration, a *alteration) (int, error) {
+func alteredColumn(s *syntax.SchemaAlteration, a *alteration) (catalog.ColPos, error) {
 	return columnOf(a.def.columns(), s.Column, a.full)
 }
 

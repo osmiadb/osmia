@@ -8,7 +8,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -295,7 +294,7 @@ func takesKey(def *catalog.Table, unique catalog.ConstraintID, ch Change, sameTe
 // uniqueTupleSpan returns the span of the entries of the UNIQUE constraint
 // unique of def with the non-NULL values vals, in the tenant id.
 func uniqueTupleSpan(def *catalog.Table, unique catalog.ConstraintID, id tenant.Key, vals []types.Value) (keyspace.Span, error) {
-	e, err := (Table{TableRef: catalog.TableRef{Def: def}, Tenant: id}).entryKeysOf(catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(unique)})
+	e, err := (Table{TableRef: catalog.TableRef{Def: def}, Tenant: id}).entryKeysOf(catalog.UniqueKey(unique))
 	if err != nil {
 		return keyspace.Span{}, err
 	}
@@ -456,9 +455,9 @@ func (c *Checks) Finish(tx TableWriter, acct *account.Statement) error {
 // row of the link whose key is skip.key is out of it.
 func checkTaken(tx TableWriter, acct *account.Statement, r removedKey, skip *Row) error {
 	if skip == nil {
-		k := catalog.Key{Kind: catalog.PrimaryKeyKind}
+		k := catalog.PKKey()
 		if r.unique != 0 {
-			k = catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(r.unique)}
+			k = catalog.UniqueKey(r.unique)
 		}
 		found, err := r.key.find(tx, acct, keyOf(r.t, k))
 		if err != nil || found {
@@ -664,7 +663,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(def.TenantTypeID()), valKind)
+			_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, def.TenantTypeID(), valKind)
 			if err != nil {
 				return err
 			}

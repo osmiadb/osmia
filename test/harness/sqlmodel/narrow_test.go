@@ -120,7 +120,7 @@ func narrowState(t *testing.T) *sqlmodel.State {
 		t.Fatal(err)
 	}
 	tx := catalog.NewTable(202)
-	g := must(tx.AddColumn("g", types.NominalOf(types.NominalTarget{ID: sqlmodel.TenantType, Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))))
+	g := must(tx.AddColumn("g", types.NominalOf(types.NominalTarget{ID: ids.ObjectID(sqlmodel.TenantType), Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))))
 	k := must(tx.AddColumn("k", types.Of(types.Int64)))
 	must(tx.AddColumn("s", ns))
 	if err := tx.SetPrimaryKey("tx_pk", []catalog.ColumnID{k}); err != nil {

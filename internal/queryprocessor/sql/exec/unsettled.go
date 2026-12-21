@@ -4,6 +4,8 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -62,8 +64,11 @@ func unsettledRange(k plan.UnsettledKeys, bySeq bool, left []types.Value, env *b
 		switch {
 		case empty:
 			return rng, false
-		case ok && (!rng.HasSeqLower || v.seq > rng.SeqLower):
-			rng.HasSeqLower, rng.SeqLower = true, v.seq
+		case ok:
+			seq := ids.StreamSeq(v.seq)
+			if prev, has := rng.SeqLower.Get(); !has || seq > prev {
+				rng.SeqLower = opt.Some(seq)
+			}
 		}
 	}
 	for _, b := range k.SeqUpper {
@@ -71,8 +76,11 @@ func unsettledRange(k plan.UnsettledKeys, bySeq bool, left []types.Value, env *b
 		switch {
 		case empty:
 			return rng, false
-		case ok && (!rng.HasSeqUpper || v.seq < rng.SeqUpper):
-			rng.HasSeqUpper, rng.SeqUpper = true, v.seq
+		case ok:
+			seq := ids.StreamSeq(v.seq)
+			if prev, has := rng.SeqUpper.Get(); !has || seq < prev {
+				rng.SeqUpper = opt.Some(seq)
+			}
 		}
 	}
 	rng.AllStates = true
@@ -116,8 +124,11 @@ func deliveryStateRange(rng access.UnsettledRange, k plan.UnsettledKeys, bySeq b
 		switch {
 		case empty:
 			return rng, false
-		case ok && (!rng.HasDueLower || v.time > rng.DueLower):
-			rng.HasDueLower, rng.DueLower = true, v.time
+		case ok:
+			at := ids.EpochMicros(v.time)
+			if prev, has := rng.DueLower.Get(); !has || at > prev {
+				rng.DueLower = opt.Some(at)
+			}
 		}
 	}
 	for _, b := range k.DueUpper {
@@ -125,15 +136,18 @@ func deliveryStateRange(rng access.UnsettledRange, k plan.UnsettledKeys, bySeq b
 		switch {
 		case empty:
 			return rng, false
-		case ok && (!rng.HasDueUpper || v.time < rng.DueUpper):
-			rng.HasDueUpper, rng.DueUpper = true, v.time
+		case ok:
+			at := ids.EpochMicros(v.time)
+			if prev, has := rng.DueUpper.Get(); !has || at < prev {
+				rng.DueUpper = opt.Some(at)
+			}
 		}
 	}
 	// The terms that make the read one of the events in process leave no
 	// event that waits for a delivery, whatever the values of their
 	// operands: the read then takes the index of the events in process even
 	// when such a value narrows nothing.
-	if k.InProcess || rng.HasDueLower || rng.HasDueUpper {
+	if k.InProcess || rng.DueLower.IsSome() || rng.DueUpper.IsSome() {
 		delete(remaining, access.StatePending)
 	}
 	if len(remaining) == 0 {
@@ -196,7 +210,8 @@ func keySetValues(s plan.KeySet, left []types.Value, env *bind.Env) (values []st
 // process. A read in another order reads every event of the range, as
 // runHeapPage does. A paginated SELECT reads one tenant, or the events with
 // no tenant.
-func (r *run) unsettledSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+	tok, hasTok := tokOpt.Get()
 	if hasTok && tok.skipValue {
 		return 0, PageTokens{}, invalidPageToken()
 	}
@@ -205,7 +220,7 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPag
 	owner := unsettledOwner(up.Scan)
 	rng, ok := unsettledRange(up.Scan.Keys, pp.KeyOrder != plan.NoKeyOrder && !up.ByDue, nil, env)
 	if !ok {
-		return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
 		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
@@ -221,23 +236,23 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPag
 				return access.PageContinue, nil
 			})
 			return err
-		}, hasTok, tok, page, env, out)
+		}, tokOpt, page, env, out)
 	}
 	opts := access.UnsettledPageOptions{Paged: true, ScanLimit: page.ScanLimit}
 	if hasTok {
-		opts.HasBoundary, opts.Inclusive = true, tok.inclusive
 		seq := tok.values[up.SeqKey]
 		if seq.IsNull() || seq.Kind() != types.Uint64 {
 			return 0, PageTokens{}, invalidPageToken()
 		}
-		opts.BoundarySeq = seq.AsUint64()
+		bnd := access.UnsettledBoundary{Seq: ids.StreamSeq(seq.AsUint64()), Inclusive: tok.inclusive}
 		if up.ByDue {
 			due := tok.values[up.DueKey]
 			if due.IsNull() || due.Kind() != types.Timestamp {
 				return 0, PageTokens{}, invalidPageToken()
 			}
-			opts.BoundaryDue = due.AsTimestamp().Micros()
+			bnd.Due = ids.EpochMicros(due.AsTimestamp().Micros())
 		}
+		opts.Boundary = opt.Some(bnd)
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
@@ -245,5 +260,5 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPag
 			return fn(access.Row{Values: values}, size)
 		})
 	}
-	return r.runKeyOrderPage(pp, scan, hasTok, tok, page, env, out)
+	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }

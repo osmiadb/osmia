@@ -148,11 +148,7 @@ func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
 	}
 	defs := make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
-		maxAge := opt.None[ids.DurationMicros]()
-		if d.Def.HasMaxAge {
-			maxAge = opt.Some(ids.DurationMicros(d.Def.MaxAgeMicros))
-		}
-		defs = append(defs, eventObject{id: d.Def.ID, maxAge: maxAge})
+		defs = append(defs, eventObject{id: d.Def.ID, maxAge: d.Def.MaxAge})
 	}
 	for _, q := range queues {
 		defs = append(defs, eventObject{id: q.Def.ID})

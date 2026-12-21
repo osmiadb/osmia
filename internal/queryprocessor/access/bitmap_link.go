@@ -283,7 +283,7 @@ func extractPKsFromBitmap(tx Reader, acct, scope *account.Statement, t Table, pk
 	pkPositions := make([]int, len(t.Def.PrimaryKey.Columns))
 	for i, id := range t.Def.PrimaryKey.Columns {
 		pos, _ := t.Def.ColumnIndex(id)
-		pkPositions[i] = pos
+		pkPositions[i] = int(pos)
 	}
 
 	out := make([][]types.Value, 0, min(bm.Cardinality(), 1024))
@@ -351,7 +351,7 @@ func evalUniqueTargetPKs(tx Reader, acct, scope *account.Statement, target Table
 	pkPositions := make([]int, len(target.Def.PrimaryKey.Columns))
 	for i, id := range target.Def.PrimaryKey.Columns {
 		pos, _ := target.Def.ColumnIndex(id)
-		pkPositions[i] = pos
+		pkPositions[i] = int(pos)
 	}
 	scanSpanPKs := func(span keyspace.Span, seen map[string]struct{}, dst *[][]types.Value) error {
 		return tx.Scan(pred.Source, span.Start, span.End, func(key, value []byte) error {
@@ -871,7 +871,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 				out.release()
 				return nil, err
 			}
-			sp, err := tablekey.BitmapForwardValueSpan(tableID, ids.IndexID(idxCol.Key.ID), kt, tablekey.BitmapOf(kv))
+			sp, err := tablekey.BitmapForwardValueSpan(tableID, idxCol.IndexID, kt, tablekey.BitmapOf(kv))
 			if err != nil {
 				out.release()
 				return nil, err
@@ -893,7 +893,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 				if err := acct.Pass(n); err != nil {
 					return err
 				}
-				_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(origin.Def.TenantTypeID()), valKind)
+				_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, origin.Def.TenantTypeID(), valKind)
 				if err != nil {
 					return err
 				}
@@ -955,7 +955,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 				if !isIdx {
 					continue
 				}
-				revKey, err := tablekey.BitmapReverseKey(tableID, ids.IndexID(idxCol.Key.ID), kt, rowID)
+				revKey, err := tablekey.BitmapReverseKey(tableID, idxCol.IndexID, kt, rowID)
 				if err != nil {
 					verifyErr = err
 					return false
@@ -966,7 +966,7 @@ func pullBackHop(tx Reader, acct, scope *account.Statement, hop scanplan.LinkHop
 					return false
 				}
 				if !found {
-					verifyErr = fmt.Errorf("cross-link composite verify on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, rowID, idxCol.Key.ID)
+					verifyErr = fmt.Errorf("cross-link composite verify on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, rowID, idxCol.IndexID)
 					return false
 				}
 				n := len(revKey) + len(val)
@@ -1028,7 +1028,7 @@ func unionUnsetLinkRows(tx Reader, acct *account.Statement, hop scanplan.LinkHop
 		if !ok {
 			return fmt.Errorf("unset link rows on table %d: unsupported column type %s", origin.Def.ID, colType)
 		}
-		span, err := tablekey.BitmapForwardValueSpan(tableID, ids.IndexID(idxCol.Key.ID), kt, tablekey.BitmapNull())
+		span, err := tablekey.BitmapForwardValueSpan(tableID, idxCol.IndexID, kt, tablekey.BitmapNull())
 		if err != nil {
 			return err
 		}
@@ -1040,7 +1040,7 @@ func unionUnsetLinkRows(tx Reader, acct *account.Statement, hop scanplan.LinkHop
 			if err := acct.Pass(n); err != nil {
 				return err
 			}
-			_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, ids.TenantTypeID(origin.Def.TenantTypeID()), valKind)
+			_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, origin.Def.TenantTypeID(), valKind)
 			if err != nil {
 				return err
 			}
@@ -1141,7 +1141,7 @@ func pullBackHopToPKs(tx Reader, acct, scope *account.Statement, hop scanplan.Li
 		spans = append(spans, pkSpan{span: sp})
 	}
 	slices.SortFunc(spans, func(a, b pkSpan) int { return bytes.Compare(a.span.Start, b.span.Start) })
-	pkColPos := make([]int, len(origin.Def.PrimaryKey.Columns))
+	pkColPos := make([]catalog.ColPos, len(origin.Def.PrimaryKey.Columns))
 	for i, id := range origin.Def.PrimaryKey.Columns {
 		pkColPos[i], _ = origin.Def.ColumnIndex(id)
 	}
@@ -1198,7 +1198,7 @@ func newLazyLinkProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, c
 	colSpecs := make([]bitmapIndexSpec, len(hops[0].Cols))
 	for i, col := range hops[0].Cols {
 		if idxCol, isIdx := linkColIndex(col); isIdx {
-			spec, err := bitmapIndexByID(origin.Def, idxCol.Key.ID)
+			spec, err := bitmapIndexByID(origin.Def, idxCol.IndexID)
 			if err != nil {
 				return nil, err
 			}
@@ -1330,7 +1330,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 		if !isIdx {
 			return false, fmt.Errorf("lazy cross-link probe on table %d: constituent column %d has no bitmap index", origin.Def.ID, col.ColPos)
 		}
-		revKey, err := tablekey.BitmapReverseKey(tableID, ids.IndexID(idxCol.Key.ID), p.originKT, originRowID)
+		revKey, err := tablekey.BitmapReverseKey(tableID, idxCol.IndexID, p.originKT, originRowID)
 		if err != nil {
 			return false, err
 		}
@@ -1339,7 +1339,7 @@ func (p *lazyLinkProbe) probeRowID(tx Reader, acct *account.Statement, originRow
 			return false, err
 		}
 		if !found {
-			return false, fmt.Errorf("lazy cross-link probe on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, originRowID, idxCol.Key.ID)
+			return false, fmt.Errorf("lazy cross-link probe on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, originRowID, idxCol.IndexID)
 		}
 		n := len(revKey) + len(enc)
 		if scannedBytes != nil {

@@ -282,7 +282,7 @@ func intersectIntervals(a, b []plan.Interval) []plan.Interval {
 // evaluation of a comparison can fail on such a row.
 func arithLeaf(e *plan.RangePred, lo, hi []scanplan.Bound[types.Value], row []types.Value, env *bind.Env) access.BitmapPredicate {
 	leaf := func(lo, hi []scanplan.Bound[types.Value]) access.BitmapPredicate {
-		return access.RangePred{IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}
+		return access.RangePred{IndexID: e.IndexID, Source: e.Source, Lower: lo, Upper: hi}
 	}
 	within, empty := arithWithin(e.Arith, row, env)
 	switch {

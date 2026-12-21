@@ -223,7 +223,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		for _, id := range slices.Sorted(maps.Keys(ch.Schedules)) {
 			d := ch.Schedules[id]
 			sc.defs[id] = d
-			sc.track(id).addVersion(ids.EpochMicros(at), d)
+			sc.track(id).addVersion(at, d)
 		}
 		for _, id := range ch.DroppedObjects {
 			delete(sc.defs, id)
@@ -274,7 +274,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d of the Global Shard changes the Schedule %d, which no entry of Meta created", lsn, id)
 			continue
 		}
-		sc.checkFiring(env, lsn, i, ids.EpochMicros(at), t, ch.Schedules[id], puts[id], ticks[id])
+		sc.checkFiring(env, lsn, i, at, t, ch.Schedules[id], puts[id], ticks[id])
 	}
 	for _, id := range ch.DroppedObjects {
 		if t := sc.tracks[id]; t != nil {
@@ -293,17 +293,17 @@ func (t *scheduleTrack) addVersion(at ids.EpochMicros, d *catalog.Schedule) {
 	v := &scheduleVersion{def: *d, anchor: int64(at)}
 	if n := len(t.versions); n > 0 {
 		prev := t.versions[n-1]
-		resumed := prev.def.Paused && !d.Paused
+		resumed := prev.def.PausedAt.IsSome() && !d.PausedAt.IsSome()
 		if d.Cron == prev.def.Cron && d.TimeZone == prev.def.TimeZone && !resumed {
 			v.anchor = prev.anchor
 		}
-		if d.Paused {
+		if d.PausedAt.IsSome() {
 			v.paused = prev.paused
-			if !prev.def.Paused {
+			if !prev.def.PausedAt.IsSome() {
 				v.paused = int64(at)
 			}
 		}
-	} else if d.Paused {
+	} else if d.PausedAt.IsSome() {
 		v.paused = int64(at)
 	}
 	t.versions = append(t.versions, v)
@@ -375,7 +375,7 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 		case logentry.TickCron:
 			cron = append(cron, ce)
 		case logentry.TickManual:
-			if view != nil && view.def.Paused {
+			if view != nil && view.def.PausedAt.IsSome() {
 				t.manualWhilePaused[ce.ID] = true
 			}
 		}
@@ -396,7 +396,7 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 	case view == nil:
 		add("CR-3", "counts scheduled times or adds cron ticks, and the catalog of the Global Shard has no Schedule")
 	default:
-		if !view.def.Paused {
+		if !view.def.PausedAt.IsSome() {
 			t.autoFires = append(t.autoFires, autoFire{lsn: lsn, cron: len(cron)})
 		}
 		sc.checkFire(env, add, at, t, view, old, st, cron)
@@ -438,7 +438,7 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 // leader time at, that moves the state of the firing from old to st and
 // adds the cron ticks cron.
 func (sc *Checker) checkFire(env Env, add func(invariant, format string, args ...any), at ids.EpochMicros, t *scheduleTrack, view *scheduleVersion, old, st streamkey.ScheduleState, cron []checkcore.StreamEventView) {
-	if view.def.Paused {
+	if view.def.PausedAt.IsSome() {
 		add("CR-4", "counts scheduled times or adds %d cron ticks, and the catalog of the Global Shard holds the Schedule paused since %s", len(cron), checkcore.MicrosText(view.paused))
 		return
 	}
@@ -510,7 +510,7 @@ func (sc *Checker) checkLiquidation(env Env, add func(invariant, format string, 
 	if len(cron) > 0 {
 		add("CR-3", "changes the catalog of the Schedule, and adds %d cron ticks", len(cron))
 	}
-	if view.def.Paused {
+	if view.def.PausedAt.IsSome() {
 		if skipped(st) != skipped(old) || st.LastScheduledMicros != old.LastScheduledMicros {
 			add("CR-4", "counts scheduled times, and the catalog of the Global Shard holds the Schedule paused since %s", checkcore.MicrosText(view.paused))
 		}
@@ -534,7 +534,7 @@ func (sc *Checker) checkLiquidation(env Env, add func(invariant, format string, 
 	if next.anchor != view.anchor && !count(view, view, next.anchor) {
 		return
 	}
-	if next.def.Paused && !count(next, next, next.paused) {
+	if next.def.PausedAt.IsSome() && !count(next, next, next.paused) {
 		return
 	}
 	missed := st.SkippedMissedCount - old.SkippedMissedCount
@@ -545,7 +545,7 @@ func (sc *Checker) checkLiquidation(env Env, add func(invariant, format string, 
 	if still > 1 {
 		add("CR-5", "counts %d scheduled times as still running when the rule ends: only the latest is", still)
 	}
-	if next.def.Paused && len(times) > 0 {
+	if next.def.PausedAt.IsSome() && len(times) > 0 {
 		sc.scenes[SceneSchedulePauseLiquidated]++
 	}
 }

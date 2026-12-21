@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -270,11 +271,11 @@ func (b binder) checkEventsAccess(s catalog.StreamRef) (across bool, err error) 
 	word := objectKindWord(s.Kind)
 	sID := qualifiedIdent(s.Name)
 	tenantKey := s.Events.HasTenant()
-	has := b.scope.HasTenant
+	typeID, has := b.scope.TenantType.Get()
 	switch {
 	case has && !tenantKey:
 		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot access the %s %s without TENANT KEY; send it without a tenant ID", word, sID))
-	case has && uint64(s.Events.TenantType) != b.scope.TenantTypeID:
+	case has && s.Events.TenantType != typeID:
 		return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY %s %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", word, sID))
 	case has:
 		return false, nil
@@ -330,7 +331,7 @@ func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alia
 	}
 	if s.Every && e.HasTenant() {
 		pos, _ := e.ColumnIndex(e.TenantColumn)
-		r.tenant = len(system) + pos + 1
+		r.tenant = len(system) + int(pos) + 1
 	}
 	switch {
 	case alias != nil:
@@ -468,14 +469,23 @@ func setStream(def *catalog.Stream, values map[string]ddlsettings.Value) error {
 	for name, v := range values {
 		switch name {
 		case "max_age":
-			def.HasMaxAge, def.MaxAgeMicros = !v.Null, 0
-			if !v.Null {
-				def.MaxAgeMicros = v.Interval.Micros()
+			if v.Null {
+				def.MaxAge = opt.None[ids.DurationMicros]()
+			} else {
+				def.MaxAge = opt.Some(ids.DurationMicros(v.Interval.Micros()))
 			}
 		case "max_size":
-			def.HasMaxSize, def.MaxSizeBytes = !v.Null, v.Size
+			if v.Null {
+				def.MaxSize = opt.None[uint64]()
+			} else {
+				def.MaxSize = opt.Some(v.Size)
+			}
 		case "max_size_per_tenant":
-			def.HasMaxSizePerTenant, def.MaxSizePerTenantBytes = !v.Null, v.Size
+			if v.Null {
+				def.MaxSizePerTenant = opt.None[uint64]()
+			} else {
+				def.MaxSizePerTenant = opt.Some(v.Size)
+			}
 		case "on_full":
 			def.OnFull = catalog.OnFullReject
 			if v.Enum == "DROP_OLDEST" {
@@ -572,7 +582,7 @@ func (b binder) bindEmit(s *syntax.Emit) (Statement, error) {
 		return nil, err
 	}
 	if s.Async && st.Events.HasTenant() {
-		if pos, _ := st.Events.ColumnIndex(st.Events.TenantColumn); !slices.Contains(targets, pos) {
+		if pos, _ := st.Events.ColumnIndex(st.Events.TenantColumn); !slices.Contains(targets, int(pos)) {
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("EMIT ASYNC INTO the TENANT KEY %s %s does not write its column %s, which names the receiver tenant; write the column in (<column>, ...)", objectKindWord(st.Kind), qualifiedIdent(st.Name), dberr.IdentOf(st.Events.Columns[pos])))
 		}
 	}

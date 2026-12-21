@@ -36,7 +36,7 @@ func someSchedules() []*Schedule {
 	lowest.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros)
 	lowest.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	anchor, _ := lowest.Anchor.Time()
-	lowest.Paused, lowest.PausedAtMicros = true, int64(anchor)+1
+	lowest.PausedAt = opt.Some(anchor + 1)
 	highest := &Schedule{
 		ID: math.MaxUint64, Cron: "*/5 0-23 1-31 1-12 *", TimeZone: "UTC", MaxSizeBytes: math.MaxUint64,
 		DeliveryPolicy: DeliveryPolicy{
@@ -88,7 +88,6 @@ var invalidSchedules = []struct {
 	{"a max_defer of 0", func(s *Schedule) { s.MaxDefer = 0 }},
 	{"a retry_delay_min over retry_delay_max", func(s *Schedule) { s.RetryDelayMin = s.RetryDelayMax + 1 }},
 	{"a dead_letter_max_size under 1 MiB", func(s *Schedule) { s.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
-	{"a paused time when it is not paused", func(s *Schedule) { s.PausedAtMicros = 1 }},
 }
 
 func TestTheCatalogRefusesAScheduleThatABuildCannotUse(t *testing.T) {
@@ -106,6 +105,12 @@ func TestTheCatalogRefusesAScheduleThatABuildCannotUse(t *testing.T) {
 		if got, err := DecodeDescriptor(5, value); err == nil {
 			t.Errorf("%s: DecodeDescriptor = %+v, want an error", c.name, got)
 		}
+	}
+	sm := scheduleMessage(newSchedule(5))
+	sm.PausedAtMicros = 1
+	value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: sm}})
+	if got, err := DecodeDescriptor(5, value); err == nil {
+		t.Errorf("a paused time when it is not paused: DecodeDescriptor = %+v, want an error", got)
 	}
 }
 

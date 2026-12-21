@@ -242,7 +242,7 @@ func TestColumnarKeysOfATenantRouteToItsShard(t *testing.T) {
 	mv := &MultiView{router: e.router, byID: byID, tableType: map[catalog.ObjectID]ids.TenantTypeID{9: ids.TenantTypeID(typeID)}}
 	for _, tn := range []string{"a", "tn_0001", "tn_0042"} {
 		kt := keyspace.ForTenant(ids.TenantTypeID(typeID), tn)
-		sh, err := e.router.ShardForTenant(typeID, tn)
+		sh, err := e.router.ShardForTenant(ids.TenantTypeID(typeID), tn)
 		if err != nil {
 			t.Fatal(err)
 		}

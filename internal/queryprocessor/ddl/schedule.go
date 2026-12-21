@@ -3,6 +3,8 @@ package ddl
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -21,7 +23,7 @@ import (
 // ns. full is the name of s with its namespace.
 func CreateSchedule(tx Txn, ns catalog.ObjectID, name, full string, s *catalog.Schedule) error {
 	s = s.Clone()
-	s.Paused, s.PausedAtMicros, s.Anchor = false, 0, catalog.StampAtCommit()
+	s.PausedAt, s.Anchor = opt.None[ids.EpochMicros](), catalog.StampAtCommit()
 	target, err := catalog.EncodeNameTarget(s.Object())
 	if err != nil {
 		return err
@@ -42,7 +44,7 @@ func AlterSchedule(tx Txn, full string, s *catalog.Schedule) error {
 		return err
 	}
 	s = s.Clone()
-	s.Paused, s.PausedAtMicros, s.Anchor = old.Paused, old.PausedAtMicros, old.Anchor
+	s.PausedAt, s.Anchor = old.PausedAt, old.Anchor
 	if s.Cron != old.Cron || s.TimeZone != old.TimeZone {
 		s.Anchor = catalog.StampAtCommit()
 	}

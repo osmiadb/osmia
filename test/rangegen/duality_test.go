@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -240,7 +239,7 @@ func newHarness(t *testing.T, mode rangegen.Mode, seed uint64) *harness {
 	t.Helper()
 	env := openTestNode(t)
 	env.execDDL(t, "CREATE TENANT TYPE IF NOT EXISTS "+rangegen.TenantType+" AS STRING")
-	cluster := rangegen.NewCluster(seed, mode, env.tenant(t, "x").TypeID())
+	cluster := rangegen.NewCluster(seed, mode, uint64(env.tenant(t, "x").TypeID()))
 	env.execDDL(t, cluster.CreateDDL()...)
 	s0, seedBatches := cluster.SeedDB()
 	h := &harness{t: t, env: env, cluster: cluster, s0: s0, seedByTenant: map[string][]string{}}
@@ -271,7 +270,7 @@ func (h *harness) syncRowIDs(ten string) bool {
 		}
 		kt := keyspace.NoTenant()
 		if h.cluster.Tables[name].HasTenant {
-			kt = keyspace.ForTenant(ids.TenantTypeID(h.env.tenant(t, ten).TypeID()), ten)
+			kt = keyspace.ForTenant(h.env.tenant(t, ten).TypeID(), ten)
 		}
 		key, err := tablekey.RowIdCounterKey(def.ID, kt)
 		if err != nil {

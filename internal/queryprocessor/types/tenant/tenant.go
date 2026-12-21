@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -47,7 +48,7 @@ const MaxBytes = types.TenantIDMaxBytes
 // IdentName so validated tenant IDs flow into structured metadata fields
 // (such as TENANT_FENCED metadata) through dberr.IdentOf.
 type Key struct {
-	typeID uint64
+	typeID ids.TenantTypeID
 	id     string
 }
 
@@ -57,7 +58,7 @@ func (k Key) IdentName() string { return k.id }
 // Parse returns the Key of the tenant ID s of the tenant type typeID over
 // STRING. It fails with INVALID_VALUE when s breaks the rule of tenant IDs.
 // of names s in the message, such as "the field tenant of the request".
-func Parse(typeID uint64, s string, of dberr.ConstMsg) (Key, error) {
+func Parse(typeID ids.TenantTypeID, s string, of dberr.ConstMsg) (Key, error) {
 	return ParseOfKind(typeID, types.String, s, of)
 }
 
@@ -76,11 +77,11 @@ func Parse(typeID uint64, s string, of dberr.ConstMsg) (Key, error) {
 // It fails with INVALID_VALUE when s is not canonical, with of naming s in
 // the message. It fails with an internal error when base is no kind of the
 // base type of a tenant type.
-func ParseOfKind(typeID uint64, base types.Kind, s string, of dberr.ConstMsg) (Key, error) {
+func ParseOfKind(typeID ids.TenantTypeID, base types.Kind, s string, of dberr.ConstMsg) (Key, error) {
 	return parseOfKind(typeID, base, s, dberr.Const(of))
 }
 
-func parseOfKind(typeID uint64, base types.Kind, s string, of dberr.Msg) (Key, error) {
+func parseOfKind(typeID ids.TenantTypeID, base types.Kind, s string, of dberr.Msg) (Key, error) {
 	if err := types.CheckTenantID(s, of); err != nil {
 		return Key{}, err
 	}
@@ -114,20 +115,20 @@ func parseOfKind(typeID uint64, base types.Kind, s string, of dberr.Msg) (Key, e
 // Get returns the tenant ID as a string. ok is false for the zero Key.
 func (k Key) Get() (s string, ok bool) { return k.id, k.id != "" }
 
-// TypeID returns the ID of the tenant type, or 0 for the zero Key.
-func (k Key) TypeID() uint64 { return k.typeID }
+// TypeID returns the ID of the tenant type, or ids.NoTenantType for the zero Key.
+func (k Key) TypeID() ids.TenantTypeID { return k.typeID }
 
 // Of returns the tenant key of the value v of a tenant column of the tenant
 // type typeID. The tenant ID is a STRING as it is, a UUID in the lowercase standard form, and an INT64 or a UINT64 in
 // decimal without leading zeros. It fails with INVALID_VALUE when a STRING
 // breaks the rule of tenant IDs, with of in the message as Parse does. It
 // fails when v is NULL, or of a kind that a tenant column does not have.
-func Of(typeID uint64, v types.Value, of dberr.ConstMsg) (Key, error) {
+func Of(typeID ids.TenantTypeID, v types.Value, of dberr.ConstMsg) (Key, error) {
 	return OfMsg(typeID, v, dberr.Const(of))
 }
 
 // OfMsg behaves like Of with a pre-built dberr.Msg describing the source.
-func OfMsg(typeID uint64, v types.Value, of dberr.Msg) (Key, error) {
+func OfMsg(typeID ids.TenantTypeID, v types.Value, of dberr.Msg) (Key, error) {
 	// A tenant column is STRING, UUID, INT64, or UINT64. The other kinds fail after the switch.
 	switch v.Kind() {
 	case types.String:
@@ -195,11 +196,19 @@ func ColumnKind(k types.Kind) bool {
 // Type is a type of the catalog, as Resolve finds it by its name.
 type Type struct {
 	// ID is the object ID of the type.
-	ID uint64
+	ID ids.ObjectID
 	// Tenant is true for a tenant type, which CREATE TENANT TYPE defines,
 	// and Base is the kind of the base type of the type.
 	Tenant bool
 	Base   types.Kind
+}
+
+// TenantType returns the TenantTypeID of t when t is a tenant type.
+func (t Type) TenantType() (ids.TenantTypeID, bool) {
+	if !t.Tenant {
+		return ids.NoTenantType, false
+	}
+	return ids.TenantTypeID(t.ID), true
 }
 
 // Types finds the types of the catalog for Resolve.
@@ -240,7 +249,11 @@ func Resolve(cat Types, rawType, rawID string, of dberr.Msg) (Key, error) {
 		if n != 1 {
 			return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has an id and no type, and the instance has %d tenant types, so the id names no one tenant type; set the type", of, n))
 		}
-		return parseOfKind(t.ID, t.Base, rawID, dberr.Sprintf("the id of %s", of))
+		tid, ok := t.TenantType()
+		if !ok {
+			return Key{}, fmt.Errorf("the only type %d returned by catalog is not a tenant type", t.ID)
+		}
+		return parseOfKind(tid, t.Base, rawID, dberr.Sprintf("the id of %s", of))
 	case rawID == "":
 		return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s has a type and no id; a tenant has both", of))
 	}
@@ -263,11 +276,12 @@ func Resolve(cat Types, rawType, rawID string, of dberr.Msg) (Key, error) {
 	if err != nil {
 		return Key{}, err
 	}
-	if !t.Tenant {
+	tid, ok := t.TenantType()
+	if !ok {
 		fullID := dberr.Qualified(dberr.IdentOf(schemaName), dberr.IdentOf(typeName))
 		return Key{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s of %s is not a tenant type; name a tenant type, which CREATE TENANT TYPE defines", fullID, of))
 	}
-	return parseOfKind(t.ID, t.Base, rawID, dberr.Sprintf("the id of %s", of))
+	return parseOfKind(tid, t.Base, rawID, dberr.Sprintf("the id of %s", of))
 }
 
 // builtIn reports whether name is the name of a built-in type, or

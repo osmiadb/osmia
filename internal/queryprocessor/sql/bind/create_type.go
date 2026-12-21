@@ -167,7 +167,7 @@ func (b binder) nominalType(c catalog.Reader) namedType {
 			return types.Type{}, err
 		}
 		target := types.NominalTarget{
-			ID:       uint64(nt.ID),
+			ID:       nt.ID,
 			Schema:   nsName,
 			Name:     st.Name.Name.Name,
 			IsTenant: nt.IsTenant,

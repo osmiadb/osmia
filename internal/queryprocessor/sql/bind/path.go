@@ -61,8 +61,8 @@ type LinkHop struct {
 	Link      *catalog.Link
 	OriginDef *catalog.Table
 	Target    Table
-	// ColPos holds the positions of Link.Columns in OriginDef.
-	ColPos []int
+	// ColPos holds Link.Columns positions in OriginDef (or event schema if nil).
+	ColPos []catalog.ColPos
 	// Nullable is true when any constituent column of Link in OriginDef is
 	// Nullable.
 	Nullable bool
@@ -82,7 +82,7 @@ type LinkColumn struct {
 	// Hops are the LINK hops from the origin table to the target table.
 	Hops []LinkHop
 	// ColPos is the column position in the final hop's Target.Def.
-	ColPos int
+	ColPos catalog.ColPos
 	// Key is the index of ColPos in the key of the final hop's Target.Def
 	// that its link names when the final hop takes the key shortcut without
 	// reading Target.Def.
@@ -92,7 +92,7 @@ type LinkColumn struct {
 // DirectLocalPos returns the local column position in the origin table when lc
 // is a 1-hop key-shortcut link column whose nullability cannot diverge from
 // that local column (no other constituent column of the link is Nullable).
-func (lc LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
+func (lc LinkColumn) DirectLocalPos(relOffset int) (catalog.ColPos, bool) {
 	if lc.RelOffset != relOffset || len(lc.Hops) != 1 {
 		return 0, false
 	}
@@ -226,20 +226,20 @@ func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.
 		b.recordUsedLink(rel.eventsID, lnk.ID, rel.eventsName, lnk.Name)
 	}
 	keys := make([]*Expr, len(lnk.Columns))
-	colPos := make([]int, len(lnk.Columns))
+	colPos := make([]catalog.ColPos, len(lnk.Columns))
 	nullable := false
 	for i, colID := range lnk.Columns {
-		pos, ok := rel.linkColumn(colID)
+		cp, slot, ok := rel.linkColumn(colID)
 		if !ok {
 			return nil, dberr.Internal(fmt.Errorf("the link %s of %s.%s references missing column %d", lnk.Name, rel.schema, rel.object, colID))
 		}
-		x, err := defScope.read(columnRef{rel: rel, pos: pos}, lvl, at, b.optional)
+		x, err := defScope.read(columnRef{rel: rel, pos: slot}, lvl, at, b.optional)
 		if err != nil {
 			return nil, err
 		}
 		keys[i] = x
-		colPos[i] = pos
-		if rel.columns[pos].Type.Nullable() {
+		colPos[i] = cp
+		if rel.columns[slot].Type.Nullable() {
 			nullable = true
 		}
 	}
@@ -315,7 +315,7 @@ func (b binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc 
 // nullable link and short-circuiting to NULL if any constituent column is
 // NULL. Every other column reads the target row, and a missing row of a
 // default LINK gives NULL.
-func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr, error) {
+func (b binder) linkColumn(h *linkHandle, pos catalog.ColPos, at, depth int, sc *scope) (*Expr, error) {
 	col := h.targetDef.Columns[pos]
 	typ := col.Type
 	if h.orNull() {
@@ -348,7 +348,7 @@ func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr,
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
 	}
 	p := b.path(h, at)
-	p.reads(pos)
+	p.reads(int(pos))
 	tenantExpr, err := b.resolveTenant(h, p.Target, at)
 	if err != nil {
 		return nil, err
@@ -495,7 +495,7 @@ func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc
 	}
 	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
 	nextKeys := make([]*Expr, len(nextLnk.Columns))
-	nextColPos := make([]int, len(nextLnk.Columns))
+	nextColPos := make([]catalog.ColPos, len(nextLnk.Columns))
 	nextNullable := h.orNull()
 	nextLinkNullable := false
 	readH := false
@@ -1328,7 +1328,7 @@ func (b binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 // TenantScope of the request, as useTable gives a table that a statement
 // names.
 func (b binder) pathTable(def *catalog.Table, schema, object string) Table {
-	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("table", object))}, Scoped: b.scope.HasTenant, Schema: schema, Object: object, As: object}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("table", object))}, Scoped: b.scope.TenantType.IsSome(), Schema: schema, Object: object, As: object}
 }
 
 // path returns the deduplicated Path of the statement for linkHandle h,

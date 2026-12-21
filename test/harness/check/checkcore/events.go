@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -179,8 +180,7 @@ func CrossTenantRead(s syntax.Statement) bool {
 func ScheduleQueue(d *catalog.Schedule) *catalog.Queue {
 	return &catalog.Queue{
 		ID:             d.ID,
-		HasMaxSize:     true,
-		MaxSizeBytes:   d.MaxSizeBytes,
+		MaxSize:        opt.Some(d.MaxSizeBytes),
 		DeliveryPolicy: d.DeliveryPolicy,
 	}
 }

@@ -580,11 +580,11 @@ func inferParamExpects(cat *Catalog, s syntax.Statement) map[string]paramExpect 
 			for k, expr := range row {
 				colIdx := k
 				if len(st.Columns) > 0 && k < len(st.Columns) {
-					var found bool
-					colIdx, found = tbl.ColumnIndexByName(st.Columns[k].Name)
+					pos, found := tbl.ColumnIndexByName(st.Columns[k].Name)
 					if !found {
 						continue
 					}
+					colIdx = int(pos)
 				}
 				if colIdx < len(tbl.Columns) {
 					record(expr, tbl.Columns[colIdx].Type, false)
@@ -686,7 +686,7 @@ func resolveSyntaxType(cat *Catalog, t *syntax.Type) (types.Type, bool) {
 			return types.Type{}, false
 		}
 		return types.NominalOf(types.NominalTarget{
-			ID:       uint64(nt.ID),
+			ID:       nt.ID,
 			Schema:   "public",
 			Name:     t.Name.Name.Name,
 			IsTenant: nt.IsTenant,

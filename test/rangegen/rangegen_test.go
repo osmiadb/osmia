@@ -311,7 +311,7 @@ func (e *testNodeEnv) shardMachine(t *testing.T, ten string) *statemachine.Machi
 	if ten == "" {
 		return e.n.Machine()
 	}
-	shardID := shardmap.Default().ShardForTenant(ids.TenantTypeID(e.tenant(t, ten).TypeID()), ten)
+	shardID := shardmap.Default().ShardForTenant(e.tenant(t, ten).TypeID(), ten)
 	return e.n.ShardMachine(shardID)
 }
 
@@ -499,13 +499,13 @@ func readNameToMeta(n catalog.ReadName, step int) map[string]string {
 func directKeyspaceMismatches(t *testing.T, cluster *rangegen.Cluster, txARes *rangegen.TxShadowResult, txA *txn.Tx) []string {
 	t.Helper()
 	// Resolve table ObjectID -> table name from txA's catalog.
-	idToName := map[uint64]string{}
+	idToName := map[ids.ObjectID]string{}
 	for _, name := range cluster.TableOrder {
 		target, found, err := txA.Catalog().Name(catalog.PublicID, name)
 		if err != nil || !found {
 			t.Fatalf("lookup table %s: found=%v err=%v", name, found, err)
 		}
-		idToName[uint64(target.ID)] = name
+		idToName[target.ID] = name
 	}
 
 	type tblKS struct {

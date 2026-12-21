@@ -119,7 +119,7 @@ func TestTwoTenantTypesWithTheSameTenantIDAreTwoTenants(t *testing.T) {
 	modeTables(t, l)
 	probe, _ := twoTypeTenants(t, l, "x")
 	_, other := twoTypeTenants(t, l, "x")
-	id := sameBucketID(t, probe.TypeID(), other.TypeID())
+	id := sameBucketID(t, uint64(probe.TypeID()), uint64(other.TypeID()))
 	a, b := twoTypeTenants(t, l, id)
 	insert := func(tn tenant.Key, table string, v int64) {
 		t.Helper()

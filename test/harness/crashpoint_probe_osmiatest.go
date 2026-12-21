@@ -412,7 +412,7 @@ func probeMultiShardRecovery(
 	}, nil, nil); err != nil {
 		vs = append(vs, check.ShardViolation("SH-3", "shard_0 read/write ExecuteTx failed after restart: %v", err))
 	}
-	tn, err := tenant.Parse(sqlmodel.TenantType, sc.tenants[0], "the tenant ID")
+	tn, err := tenant.Parse(ids.TenantTypeID(sqlmodel.TenantType), sc.tenants[0], "the tenant ID")
 	if err != nil {
 		return append(vs, check.ShardViolation("SH-3", "parse probe tenant %q: %v", sc.tenants[0], err))
 	}
@@ -502,7 +502,7 @@ func probeMonotonicityAndCounters(
 				tnStr := sc.tenants[0]
 				tnShard := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tnStr)
 				preMax := preCrashAutoInc(liveLayers[tnShard], uint64(apID), uint64(autoColID), keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tnStr))
-				tn, terr := tenant.Parse(sqlmodel.TenantType, tnStr, "the tenant ID")
+				tn, terr := tenant.Parse(ids.TenantTypeID(sqlmodel.TenantType), tnStr, "the tenant ID")
 				if terr == nil {
 					apRes, aerr := executeTx(lead, ctx, tn, []queryprocessor.Step{
 						{SQL: "INSERT INTO " + workload.ApTable + " (n, w) VALUES (1, 'probe3') RETURNING id"},

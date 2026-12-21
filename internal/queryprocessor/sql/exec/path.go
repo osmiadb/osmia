@@ -132,7 +132,7 @@ func (r *run) Follow(ref bind.PathRef, key []types.Value, tenantID string) ([]ty
 // through p, for a scan by a UNIQUE constraint, which reads no row when its
 // entries hold them, and nil for every column.
 func pathColumns(p *bind.Path) []int {
-	if p.Key.Kind == catalog.PrimaryKeyKind || p.AllColumns {
+	if p.Key.Kind() == catalog.PrimaryKeyKind || p.AllColumns {
 		return nil
 	}
 	return p.Columns

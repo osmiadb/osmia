@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
@@ -53,10 +54,10 @@ func semiOf(x *bind.Expr, at Place) (bind.SemiJoin, bool) {
 // splitSemis splits the terms conds of the top-level AND of the WHERE of
 // the scan of t at place at: the SemiJoinPred of each semi-join of the
 // scan whose condition In narrows it, and the other terms.
-func splitSemis(conds []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) (plain []*bind.Expr, semis []BitmapPredicate) {
+func splitSemis(conds []*bind.Expr, t *bind.Table, at Place, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef) (plain []*bind.Expr, semis []BitmapPredicate) {
 	for _, x := range conds {
 		if sj, ok := semiOf(x, at); ok {
-			if leaf := extractBitmapExpr(sj.In, t, at, bmCols, hasBM, pkKey, false); leaf != nil {
+			if leaf := extractBitmapExpr(sj.In, t, at, bmCols, hasBM, pkKey, linkMatchOverApprox); leaf != nil {
 				semis = append(semis, &SemiJoinPred{Semi: sj.Ref(), Leaf: leaf})
 				continue
 			}

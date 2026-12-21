@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
@@ -240,7 +241,7 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 		ConsumerNames: map[string]catalog.ObjectID{"c1": catalog.ObjectID(cid)},
 		Consumers:     map[catalog.ObjectID]*catalog.Consumer{catalog.ObjectID(cid): {ID: catalog.ObjectID(cid), StreamName: "s1"}},
 		StreamNames:   map[string]catalog.ObjectID{"q1": qid},
-		Queues:        map[catalog.ObjectID]*catalog.Queue{qid: {ID: qid, MaxSizeBytes: 512}},
+		Queues:        map[catalog.ObjectID]*catalog.Queue{qid: {ID: qid, MaxSize: opt.Some[uint64](512)}},
 		CState:        []logentry.Mutation{logentry.TablePut{Key: pendKey, Value: pendVal}},
 	}); err != nil {
 		t.Fatal(err)
@@ -270,12 +271,12 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 		t.Fatal("mutating ConsumerDef return value mutated consumercheck.Checker state")
 	}
 	qd, ok := cv.QueueDef(qid)
-	if !ok || qd.MaxSizeBytes != 512 {
-		t.Fatalf("QueueDef = %+v, %t; want MaxSizeBytes=512", qd, ok)
+	if !ok || qd.MaxSize != opt.Some[uint64](512) {
+		t.Fatalf("QueueDef = %+v, %t; want MaxSize=512", qd, ok)
 	}
-	qd.MaxSizeBytes = 0
+	qd.MaxSize = opt.None[uint64]()
 	qd2, ok := cv.QueueDef(qid)
-	if !ok || qd2.MaxSizeBytes != 512 {
+	if !ok || qd2.MaxSize != opt.Some[uint64](512) {
 		t.Fatal("mutating QueueDef return value mutated consumercheck.Checker state")
 	}
 	if !cv.HasOneTenant("c1") || cv.HasOneTenant("c2") {

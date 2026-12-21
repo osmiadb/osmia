@@ -74,7 +74,7 @@ func (b binder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 		if !nt.IsTenant {
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s of DROP OUTBOX is not a tenant type; name a tenant type, which CREATE TENANT TYPE defines", fullID))
 		}
-		typ := types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: nsName, Name: s.TenantType.Name.Name, IsTenant: true}, nt.Base)
+		typ := types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: nsName, Name: s.TenantType.Name.Name, IsTenant: true}, nt.Base)
 		x, err := b.compileAs(s.Tenant, &scope{}, expect{t: typ})
 		if err != nil {
 			return nil, err

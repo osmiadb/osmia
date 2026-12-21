@@ -171,7 +171,7 @@ type orderedScan struct {
 func scanOrdered(tx Reader, acct *account.Statement, t Table, o orderedScan, fn func(row Row, size int) (bool, error)) error {
 	oc := o.OrderBy[0]
 	_, err := ScanBitmapPage(tx, acct, t, BitmapPageOptions{
-		OrderIndexID: oc.Key.ID,
+		OrderIndexID: oc.IndexID,
 		Desc:         oc.Desc,
 		NullsFirst:   oc.NullsFirst,
 		ThenBy:       o.OrderBy[1:],

@@ -290,7 +290,7 @@ func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 		return 0, false, err
 	}
 	n.beforeStepView(sh)
-	id, typeID := chosen.ID, ids.TenantTypeID(chosen.TenantTypeID())
+	id, typeID := chosen.ID, chosen.TenantTypeID()
 	sh.applyMu.Lock()
 	tracked, err := m.TrackProjection(id, typeID)
 	sh.applyMu.Unlock()
@@ -311,7 +311,7 @@ func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
 	}
 	targets := make([]statemachine.SealTarget, len(tenants))
 	for i, tn := range tenants {
-		targets[i] = statemachine.SealTarget{Tenant: tn.Tenant, RowID: ids.RowID(tn.UpTo)}
+		targets[i] = statemachine.SealTarget{Tenant: tn.Tenant, RowID: tn.UpTo}
 	}
 	p := colproj.New(def)
 	b, err := v.BuildSeal(id, typeID, targets, p.Columns(), sealFill(p))
@@ -355,7 +355,7 @@ func (n *Node) rewrite(sh *shardUnit, tableID ids.ObjectID, hash [sha256.Size]by
 		return 0, errors.Join(err, v.Close())
 	}
 	p := colproj.New(def)
-	b, err := v.BuildRewrite(tableID, ids.TenantTypeID(def.TenantTypeID()), hash, p.Columns(), p.Fill)
+	b, err := v.BuildRewrite(tableID, def.TenantTypeID(), hash, p.Columns(), p.Fill)
 	if err != nil {
 		return 0, errors.Join(err, v.Close())
 	}

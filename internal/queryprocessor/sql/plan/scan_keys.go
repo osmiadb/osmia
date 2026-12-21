@@ -23,7 +23,7 @@ type keyDef struct {
 
 // keyColumn is a column of a key: its position in the table.
 type keyColumn struct {
-	pos int
+	pos catalog.ColPos
 }
 
 // pkAndUniqueKeyDefs returns the primary key and UNIQUE constraints of def in
@@ -39,14 +39,14 @@ func pkAndUniqueKeyDefs(def *catalog.Table) []keyDef {
 		return out
 	}
 	keys := []keyDef{{
-		key:     catalog.Key{Kind: catalog.PrimaryKeyKind},
+		key:     catalog.PKKey(),
 		kind:    catalog.KeyTypePrimaryKey,
 		columns: columns(def.PrimaryKey.Columns...),
 	}}
 	var uniques []keyDef
 	for _, u := range def.Uniques {
 		uniques = append(uniques, keyDef{
-			key:     catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)},
+			key:     catalog.UniqueKey(u.ID),
 			kind:    catalog.KeyTypeUnique,
 			name:    u.Name,
 			columns: columns(u.Columns...),
@@ -117,8 +117,8 @@ func allSingleEq(c conditions, k keyDef) bool {
 // def (excluding the columns at the positions prefix) in definition order
 // with a uniform sort direction. When exactLen is true, rest must cover every
 // remaining primary key column.
-func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, prefix []int, at Place, exactLen bool) (pkDesc bool, ok bool) {
-	rem := make([]int, 0, len(def.PrimaryKey.Columns))
+func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, prefix []catalog.ColPos, at Place, exactLen bool) (pkDesc bool, ok bool) {
+	rem := make([]catalog.ColPos, 0, len(def.PrimaryKey.Columns))
 	for _, id := range def.PrimaryKey.Columns {
 		pos, found := def.ColumnIndex(id)
 		if !found || slices.Contains(prefix, pos) {
@@ -156,22 +156,22 @@ func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, prefix []int, a
 // UNIQUE constraint scan, keyed by column position in the table, and the
 // conditions (<columns>) IN (...) on columns of the table.
 type conditions struct {
-	byColumn map[int]*Column
+	byColumn map[catalog.ColPos]*Column
 	tuples   []tupleCond
 }
 
 // tupleCond is a condition (<columns>) IN (...): the positions of its
 // columns in the table, in the order of its tuples, and its tuples.
 type tupleCond struct {
-	cols  []int
+	cols  []catalog.ColPos
 	list  [][]*bind.Expr
 	query *bind.Expr
 }
 
 // tupleColumns returns the positions in t of the expressions xs, when each
 // is a column of t at place at, and no two are one column.
-func tupleColumns(xs []*bind.Expr, t *bind.Table, at Place) ([]int, bool) {
-	cols := make([]int, len(xs))
+func tupleColumns(xs []*bind.Expr, t *bind.Table, at Place) ([]catalog.ColPos, bool) {
+	cols := make([]catalog.ColPos, len(xs))
 	for i, x := range xs {
 		pos, ok := directColPos(x, t, at)
 		if !ok || slices.Contains(cols[:i], pos) {
@@ -214,14 +214,14 @@ func (c conditions) tupleAt(k keyDef, i int) *TupleEq {
 // conditionsOf returns the top-level AND conditions of conds that narrow a
 // primary key or UNIQUE scan of table t at place at.
 func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
-	c := conditions{byColumn: map[int]*Column{}}
-	on := func(pos int) *Column {
+	c := conditions{byColumn: map[catalog.ColPos]*Column{}}
+	on := func(pos catalog.ColPos) *Column {
 		if c.byColumn[pos] == nil {
 			c.byColumn[pos] = &Column{}
 		}
 		return c.byColumn[pos]
 	}
-	compare := func(pos int, op syntax.BinaryOp, value *bind.Expr) {
+	compare := func(pos catalog.ColPos, op syntax.BinaryOp, value *bind.Expr) {
 		col := on(pos)
 		inclusive, lower := lowerOps[op]
 		switch {

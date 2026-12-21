@@ -161,8 +161,8 @@ func (bd *binder) column(w *writeBind, c *syntax.Ident) (int, error) {
 	if !ok {
 		return 0, fmt.Errorf("%w %s: the table %s has no column of the name", ErrNoColumn, c.Name, w.name)
 	}
-	bd.name(w.def, pos)
-	return pos, nil
+	bd.name(w.def, int(pos))
+	return int(pos), nil
 }
 
 // bindInsert binds the columns, the input rows, and ON CONFLICT of the
@@ -182,8 +182,8 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 			w.cols = append(w.cols, pos)
 			colTypes = append(colTypes, def.Columns[pos].Type)
 		}
-		if pos, ok := def.ColumnIndex(def.TenantColumn); ok && def.HasTenant() && !slices.Contains(w.cols, pos) {
-			w.fill = pos
+		if pos, ok := def.ColumnIndex(def.TenantColumn); ok && def.HasTenant() && !slices.Contains(w.cols, int(pos)) {
+			w.fill = int(pos)
 		}
 	} else {
 		for _, c := range def.Columns {
@@ -276,8 +276,8 @@ func (bd *binder) bindEmit(s *syntax.Emit) error {
 	w := bd.b.write
 	if s.Async {
 		w.fill, w.anyTenant = -1, true
-	} else if pos, ok := w.def.ColumnIndex(w.def.TenantColumn); ok && w.def.HasTenant() && !slices.Contains(w.cols, pos) {
-		w.fill = pos
+	} else if pos, ok := w.def.ColumnIndex(w.def.TenantColumn); ok && w.def.HasTenant() && !slices.Contains(w.cols, int(pos)) {
+		w.fill = int(pos)
 	}
 	var row *scope
 	if ins.Query != nil {

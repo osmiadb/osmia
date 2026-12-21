@@ -287,7 +287,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
 		_, jobs := outboxTargets(t, n)
 		full := tenantStream()
-		full.HasMaxSizePerTenant, full.MaxSizePerTenantBytes = true, catalog.StreamMaxSizeMinBytes
+		full.MaxSizePerTenant = opt.Some[uint64](catalog.StreamMaxSizeMinBytes)
 		full.ID = createStream(t, n, "full", *full)
 		small := asyncTarget{id: full.ID, kind: outboxkey.OutboxTargetStream, name: "full", schema: full.Schema}
 		ts := distinctTenants(t, 2)
@@ -324,7 +324,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 			t.Errorf("the reason of the group of the full target = %q, %v, want TENANT_QUOTA_EXCEEDED", r, ok)
 		}
 
-		full.MaxSizePerTenantBytes *= 4
+		full.MaxSizePerTenant = opt.Some[uint64](catalog.StreamMaxSizeMinBytes * 4)
 		desc, err := catalog.EncodeDescriptor(full)
 		if err != nil {
 			t.Fatal(err)

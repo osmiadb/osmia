@@ -39,81 +39,81 @@ type OptionalPred struct {
 	Pred BitmapPredicate
 }
 
-// EqPred matches <col> = Value on single-column bitmap index Key.
+// EqPred matches <col> = Value on single-column bitmap index IndexID.
 type EqPred struct {
-	Key       catalog.Key
-	Pos       int
+	IndexID   catalog.IndexID
+	Pos       catalog.ColPos
 	Source    *ScanRead
 	Value     bind.EvalExpr
 	outerSlot opt.Val[int]
 }
 
-// InPred matches <col> IN (Values) on single-column bitmap index Key.
+// InPred matches <col> IN (Values) on single-column bitmap index IndexID.
 type InPred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Values []bind.EvalExpr
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
+	Source  *ScanRead
+	Values  []bind.EvalExpr
 }
 
-// InQueryPred matches <col> IN (<query>) on single-column bitmap index Key.
-// The executor lowers it to an InPred of the query values.
+// InQueryPred matches <col> IN (<query>) on single-column bitmap index
+// IndexID. The executor lowers it to an InPred of the query values.
 type InQueryPred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Query  bind.EvalExpr
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
+	Source  *ScanRead
+	Query   bind.EvalExpr
 }
 
-// InArrayPred matches has(Array, <col>) on single-column bitmap index Key.
-// The executor lowers it to an InPred or InEmptyArrayPred.
+// InArrayPred matches has(Array, <col>) on single-column bitmap index
+// IndexID. The executor lowers it to an InPred or InEmptyArrayPred.
 type InArrayPred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Array  bind.EvalExpr
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
+	Source  *ScanRead
+	Array   bind.EvalExpr
 }
 
 // RangePred matches Lower, Upper, and Arith bounds on single-column bitmap
-// index Key.
+// index IndexID.
 type RangePred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Lower  []scanplan.Bound[bind.EvalExpr]
-	Upper  []scanplan.Bound[bind.EvalExpr]
-	Arith  []*ArithBound
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
+	Source  *ScanRead
+	Lower   []scanplan.Bound[bind.EvalExpr]
+	Upper   []scanplan.Bound[bind.EvalExpr]
+	Arith   []*ArithBound
 }
 
-// IsNullPred matches <col> IS NULL on single-column bitmap index Key.
+// IsNullPred matches <col> IS NULL on single-column bitmap index IndexID.
 type IsNullPred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
+	Source  *ScanRead
 }
 
-// HasPred matches has(<col>, Value) on Array bitmap index Key.
+// HasPred matches has(<col>, Value) on Array bitmap index IndexID.
 type HasPred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Value  bind.EvalExpr
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
+	Source  *ScanRead
+	Value   bind.EvalExpr
 }
 
-// HasAnyPred matches has_any(<col>, Value) on Array bitmap index Key.
+// HasAnyPred matches has_any(<col>, Value) on Array bitmap index IndexID.
 type HasAnyPred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Value  bind.EvalExpr
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
+	Source  *ScanRead
+	Value   bind.EvalExpr
 }
 
-// HasAllPred matches has_all(<col>, Value) on Array bitmap index Key.
+// HasAllPred matches has_all(<col>, Value) on Array bitmap index IndexID.
 type HasAllPred struct {
-	Key    catalog.Key
-	Pos    int
-	Source *ScanRead
-	Value  bind.EvalExpr
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
+	Source  *ScanRead
+	Value   bind.EvalExpr
 }
 
 // PKPred matches KeyRange on the first KeyRangeCols columns of the primary
@@ -131,7 +131,7 @@ type PKPred struct {
 // folding a key prefix absorbed a single-column bitmap index leaf.
 type UniquePred struct {
 	Key          catalog.Key
-	Pos          int
+	Pos          catalog.ColPos
 	Source       *ScanRead
 	KeyRange     Range
 	KeyRangeCols int
@@ -153,18 +153,18 @@ type NotDistinctPred struct {
 	Null     BitmapPredicate
 }
 
-// IndexKey returns the shared single-column bitmap index key when both Eq and
-// Null target the same index, or (catalog.Key{}, false) otherwise.
-func (p *NotDistinctPred) IndexKey() (catalog.Key, bool) {
-	k, _, ok := sameIndexEqNull(p.Eq, p.Null)
-	return k, ok
+// IndexID returns the shared single-column bitmap index ID when both Eq and
+// Null target the same index, or (0, false) otherwise.
+func (p *NotDistinctPred) IndexID() (catalog.IndexID, bool) {
+	id, _, ok := sameIndexEqNull(p.Eq, p.Null)
+	return id, ok
 }
 
 // TupleInCol describes one indexed column of a TupleInQueryPred and the place
 // of its value within each tuple returned by the query.
 type TupleInCol struct {
-	Key     catalog.Key
-	Pos     int
+	IndexID catalog.IndexID
+	Pos     catalog.ColPos
 	Source  *ScanRead
 	TupleAt int
 }

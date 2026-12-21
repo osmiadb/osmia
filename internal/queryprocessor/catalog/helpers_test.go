@@ -48,7 +48,7 @@ func withTenant(tbl *Table, col ColumnID, typeID ObjectID) *Table {
 
 // tenantType returns the tenant type public.t<typeID> over base.
 func tenantType(typeID ObjectID, base types.Type) types.Type {
-	return types.NominalOf(types.NominalTarget{ID: uint64(typeID), Schema: "public", Name: "tenant_type", IsTenant: true}, base)
+	return types.NominalOf(types.NominalTarget{ID: typeID, Schema: "public", Name: "tenant_type", IsTenant: true}, base)
 }
 
 // composite returns a table with the ID id, with a primary key of three

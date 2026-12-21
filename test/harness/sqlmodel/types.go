@@ -598,7 +598,7 @@ func TenantKeyOf(ref string) (tenant.Key, error) {
 	if err != nil {
 		return tenant.Key{}, err
 	}
-	return tenant.ParseOfKind(typeID, base, id, "the tenant ID")
+	return tenant.ParseOfKind(ids.TenantTypeID(typeID), base, id, "the tenant ID")
 }
 
 // TenantTypeOf returns the object ID of the tenant type of the tenant ref,
@@ -640,7 +640,7 @@ func TenantOf(typeID uint64, v Value) (ref string, ok bool) {
 	if !ok {
 		return "", false
 	}
-	tid, err := tenant.Of(typeID, tv, "")
+	tid, err := tenant.Of(ids.TenantTypeID(typeID), tv, "")
 	if err != nil {
 		return "", false
 	}
@@ -716,7 +716,7 @@ func TypeOfWith(st *syntax.Type, resolve TypeResolver) (types.Type, error) {
 		if !ok || nt == nil {
 			return types.Type{}, fmt.Errorf("no nominal type has the name %s", name)
 		}
-		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name, IsTenant: nt.IsTenant}, nt.Base), nil
+		return types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: catalog.PublicName, Name: name, IsTenant: nt.IsTenant}, nt.Base), nil
 	}
 	typ, ok := sqlTypeOf(st.Kind)
 	if !ok {

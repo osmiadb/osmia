@@ -13,19 +13,19 @@ import (
 
 // bitmapCol describes a single-column bitmap index on a table column.
 type bitmapCol struct {
-	key     catalog.Key
-	pos     int
+	indexID catalog.IndexID
+	pos     catalog.ColPos
 	name    string
 	isArray bool
 }
 
 // bitmapColumns returns a map from column position in def to its single-column
 // bitmap index.
-func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
+func bitmapColumns(def *catalog.Table) map[catalog.ColPos]bitmapCol {
 	if len(def.Indexes) == 0 {
 		return nil
 	}
-	cols := make(map[int]bitmapCol, len(def.Indexes))
+	cols := make(map[catalog.ColPos]bitmapCol, len(def.Indexes))
 	for _, ix := range def.Indexes {
 		pos, ok := def.ColumnIndex(ix.Column)
 		if !ok {
@@ -33,7 +33,7 @@ func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
 		}
 		c := def.Columns[pos]
 		cols[pos] = bitmapCol{
-			key:     catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(ix.ID)},
+			indexID: ix.ID,
 			pos:     pos,
 			name:    c.Name,
 			isArray: c.Type.Kind() == types.Array,
@@ -44,7 +44,7 @@ func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
 
 // buildBitmapPlan assembles the Priority 2 BitmapPlan for a narrowed bitmap
 // WHERE tree, attaching ORDER BY strategy and deduplicated EXPLAIN/OCC Reads.
-func buildBitmapPlan(t *bind.Table, where BitmapPredicate, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol, nonNull []bool) *BitmapPlan {
+func buildBitmapPlan(t *bind.Table, where BitmapPredicate, order []bind.SortKey, paginated bool, at Place, bmCols map[catalog.ColPos]bitmapCol, nonNull []bool) *BitmapPlan {
 	bp := &BitmapPlan{Where: where}
 	attachBitmapOrder(t, bp, order, paginated, at, bmCols, nonNull)
 	finalizeBitmapReads(t, bp)
@@ -57,7 +57,7 @@ func buildBitmapPlan(t *bind.Table, where BitmapPredicate, order []bind.SortKey,
 // columns no row holds NULL in, by nonNull). It is nil when the scan would
 // not give its rows in the order of ORDER BY: a scan of the primary key and a
 // Sort or a heap page above it then order them.
-func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol, nonNull []bool) *BitmapPlan {
+func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[catalog.ColPos]bitmapCol, nonNull []bool) *BitmapPlan {
 	if len(order) == 0 {
 		return nil
 	}
@@ -103,7 +103,7 @@ func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated boo
 // tenant reads one value of the tenant column, so order can leave it out.
 // It takes the first such constraint by name.
 func uniqueKeyOrder(t *bind.Table, order []bind.SortKey, at Place, nonNull []bool) (key catalog.Key, desc, ok bool) {
-	tenantPos := -1
+	tenantPos := catalog.ColPos(-1)
 	if def := t.Def; def.HasTenant() && !t.EveryTenant() {
 		tenantPos, _ = def.ColumnIndex(def.TenantColumn)
 	}
@@ -113,7 +113,7 @@ func uniqueKeyOrder(t *bind.Table, order []bind.SortKey, at Place, nonNull []boo
 			if !match {
 				break
 			}
-			var pos int
+			var pos catalog.ColPos
 			valid := next < len(order)
 			if valid {
 				pos, valid = directColPos(order[next].Value, t, at)
@@ -238,8 +238,8 @@ func nonNullColumns(conds []*bind.Expr, t *bind.Table, at Place) []bool {
 
 // indexOrderCol returns the order of the scalar single-column bitmap index
 // bm of the column at pos for the ORDER BY key k.
-func indexOrderCol(bm bitmapCol, pos int, k bind.SortKey) scanplan.OrderCol[*ScanRead] {
-	return scanplan.OrderCol[*ScanRead]{Key: bm.key, Pos: pos, Desc: k.Desc, NullsFirst: k.NullsFirst}
+func indexOrderCol(bm bitmapCol, pos catalog.ColPos, k bind.SortKey) scanplan.OrderCol[*ScanRead] {
+	return scanplan.OrderCol[*ScanRead]{IndexID: bm.indexID, Pos: pos, Desc: k.Desc, NullsFirst: k.NullsFirst}
 }
 
 // indexOrder returns the orders of the scalar single-column bitmap indexes
@@ -250,8 +250,8 @@ func indexOrderCol(bm bitmapCol, pos int, k bind.SortKey) scanplan.OrderCol[*Sca
 // hold for a paginated scan, and a prefix of them, or none, for another.
 // It takes the fewest indexed columns after which the rest of order is the
 // rest of the primary key. ok is false for any other order.
-func indexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) (cols []scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
-	var prefix []int
+func indexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[catalog.ColPos]bitmapCol) (cols []scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
+	var prefix []catalog.ColPos
 	for m, k := range order {
 		pos, ok := directColPos(k.Value, t, at)
 		if !ok {
@@ -280,7 +280,7 @@ func indexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, b
 // their ties. ok is false for any other order, and for a non-paginated
 // ORDER BY of the first columns of the primary key, which the scan gives in
 // the order of the primary key.
-func whereIndexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) (cols []scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
+func whereIndexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[catalog.ColPos]bitmapCol) (cols []scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
 	if len(order) == 0 {
 		return nil, false, false
 	}
@@ -290,7 +290,7 @@ func whereIndexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Pla
 	return indexOrder(t, order, paginated, at, bmCols)
 }
 
-func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol, nonNull []bool) {
+func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, paginated bool, at Place, bmCols map[catalog.ColPos]bitmapCol, nonNull []bool) {
 	if len(order) == 0 {
 		return
 	}
@@ -310,7 +310,7 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 	// ORDER BY for them.
 	if pkDesc, ok := matchesPKPrefix(order, t.Def, at, paginated); ok {
 		bp.OrderByKey = true
-		bp.OrderKey = catalog.Key{Kind: catalog.PrimaryKeyKind}
+		bp.OrderKey = catalog.PKKey()
 		bp.OrderPKDesc = pkDesc
 		bp.KeyOrdered = true
 		return
@@ -345,26 +345,24 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	getBasePK := func(rangeCols int) *ScanRead {
 		created := bp.PKSource == nil
 		if created {
-			bp.PKSource = &ScanRead{Table: *t, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+			bp.PKSource = &ScanRead{Table: *t, Key: catalog.PKKey()}
 		}
 		return use(bp.PKSource, created, rangeCols)
 	}
-	getBaseIdx := func(k catalog.Key, rangeCols int) *ScanRead {
-		r, ok := baseByKey[k]
+	getBase := func(m map[catalog.Key]*ScanRead, k catalog.Key, rangeCols int) *ScanRead {
+		r, ok := m[k]
 		if !ok {
 			r = &ScanRead{Table: *t, Key: k}
-			baseByKey[k] = r
+			m[k] = r
 		}
 		return use(r, !ok, rangeCols)
 	}
+	getBaseIdx := func(id catalog.IndexID, rangeCols int) *ScanRead {
+		return getBase(baseByKey, catalog.IndexKey(id), rangeCols)
+	}
 	baseUniques := map[catalog.Key]*ScanRead{}
 	getBaseUnique := func(k catalog.Key, rangeCols int) *ScanRead {
-		r, ok := baseUniques[k]
-		if !ok {
-			r = &ScanRead{Table: *t, Key: k}
-			baseUniques[k] = r
-		}
-		return use(r, !ok, rangeCols)
+		return getBase(baseUniques, k, rangeCols)
 	}
 
 	type hopCollector struct {
@@ -385,7 +383,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		hc := &hopCollector{
 			path:    p,
 			target:  target,
-			pk:      &ScanRead{Table: target, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Path: p.Name, PathIdent: p.PathIdent()},
+			pk:      &ScanRead{Table: target, Key: catalog.PKKey(), Path: p.Name, PathIdent: p.PathIdent()},
 			uniques: map[catalog.Key]*ScanRead{},
 			indexes: map[catalog.Key]*ScanRead{},
 		}
@@ -394,27 +392,25 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		hopOrder = append(hopOrder, p.Index)
 		return hc
 	}
-	getHopUnique := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
-		r, ok := hc.uniques[k]
+	getHopRead := func(hc *hopCollector, m map[catalog.Key]*ScanRead, k catalog.Key, rangeCols int) *ScanRead {
+		r, ok := m[k]
 		if !ok {
 			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name, PathIdent: hc.path.PathIdent()}
-			hc.uniques[k] = r
+			m[k] = r
 		}
 		return use(r, !ok, rangeCols)
 	}
-	getHopIdx := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
-		r, ok := hc.indexes[k]
-		if !ok {
-			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name, PathIdent: hc.path.PathIdent()}
-			hc.indexes[k] = r
-		}
-		return use(r, !ok, rangeCols)
+	getHopUnique := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
+		return getHopRead(hc, hc.uniques, k, rangeCols)
+	}
+	getHopIdx := func(hc *hopCollector, id catalog.IndexID, rangeCols int) *ScanRead {
+		return getHopRead(hc, hc.indexes, catalog.IndexKey(id), rangeCols)
 	}
 
 	attachHopCols := func(hop *PlannedLinkHop, prevHop *hopCollector) *hopCollector {
 		hc := getHop(hop.Path, hop.Target)
 		hop.TargetPKSource, hop.TargetKeySource = hc.pk, hc.pk
-		if k := hop.Link.TargetKeyOf(); k.Kind == catalog.UniqueKeyKind {
+		if k := hop.Link.TargetKeyOf(); k.Kind() == catalog.UniqueKeyKind {
 			_, _, cols := catalog.KeyName(hop.Target.Def, k, -1)
 			hop.TargetKeySource = getHopUnique(hc, k, len(cols))
 		}
@@ -432,11 +428,11 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 			}
 			return prevHop.pk
 		}
-		idxSrc := func(k catalog.Key) *ScanRead {
+		idxSrc := func(id catalog.IndexID) *ScanRead {
 			if prevHop == nil {
-				return getBaseIdx(k, 1)
+				return getBaseIdx(id, 1)
 			}
-			return getHopIdx(prevHop, k, 1)
+			return getHopIdx(prevHop, id, 1)
 		}
 		for i := range hop.Cols {
 			hop.Cols[i].Access = scanplan.MatchLinkColSource(hop.Cols[i].Access, scanplan.LinkColSourceCases[*ScanRead, scanplan.LinkColSource[*ScanRead]]{
@@ -448,7 +444,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 					return scanplan.LinkColSolePK[*ScanRead]{Source: src}
 				},
 				Index: func(c scanplan.LinkColIndex[*ScanRead]) scanplan.LinkColSource[*ScanRead] {
-					return scanplan.LinkColIndex[*ScanRead]{Key: c.Key, Source: idxSrc(c.Key)}
+					return scanplan.LinkColIndex[*ScanRead]{IndexID: c.IndexID, Source: idxSrc(c.IndexID)}
 				},
 			})
 		}
@@ -488,7 +484,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 			},
 			TupleInQuery: func(p *TupleInQueryPred) struct{} {
 				for i := range p.Cols {
-					p.Cols[i].Source = getHopIdx(hc, p.Cols[i].Key, 1)
+					p.Cols[i].Source = getHopIdx(hc, p.Cols[i].IndexID, 1)
 				}
 				return struct{}{}
 			},
@@ -501,39 +497,39 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 				return struct{}{}
 			},
 			Eq: func(p *EqPred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			In: func(p *InPred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			InQuery: func(p *InQueryPred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			InArray: func(p *InArrayPred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			Range: func(p *RangePred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			IsNull: func(p *IsNullPred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			Has: func(p *HasPred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			HasAny: func(p *HasAnyPred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			HasAll: func(p *HasAllPred) struct{} {
-				p.Source = getHopIdx(hc, p.Key, 1)
+				p.Source = getHopIdx(hc, p.IndexID, 1)
 				return struct{}{}
 			},
 			Link:   func(*LinkPred) struct{} { return struct{}{} },
@@ -576,7 +572,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 			},
 			TupleInQuery: func(p *TupleInQueryPred) struct{} {
 				for i := range p.Cols {
-					p.Cols[i].Source = getBaseIdx(p.Cols[i].Key, 1)
+					p.Cols[i].Source = getBaseIdx(p.Cols[i].IndexID, 1)
 				}
 				return struct{}{}
 			},
@@ -606,46 +602,46 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 				return struct{}{}
 			},
 			Eq: func(p *EqPred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 			In: func(p *InPred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 			InQuery: func(p *InQueryPred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 			InArray: func(p *InArrayPred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 			Range: func(p *RangePred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 			IsNull: func(p *IsNullPred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 			Has: func(p *HasPred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 			HasAny: func(p *HasAnyPred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 			HasAll: func(p *HasAllPred) struct{} {
-				p.Source = getBaseIdx(p.Key, 1)
+				p.Source = getBaseIdx(p.IndexID, 1)
 				return struct{}{}
 			},
 		})
 	}
 
 	if bp.OrderByKey {
-		if bp.OrderKey.Kind == catalog.UniqueKeyKind {
+		if bp.OrderKey.Kind() == catalog.UniqueKeyKind {
 			bp.OrderSource = getBaseUnique(bp.OrderKey, 0)
 		} else {
 			bp.OrderSource = getBasePK(0)
@@ -660,11 +656,11 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	}
 	attachWhere(bp.ExtraNullWhere)
 	for i := range bp.OrderBy {
-		bp.OrderBy[i].Source = getBaseIdx(bp.OrderBy[i].Key, 0)
+		bp.OrderBy[i].Source = getBaseIdx(bp.OrderBy[i].IndexID, 0)
 	}
 	if bp.CrossLinkOrder != nil {
 		hc := attachHopCols(&bp.CrossLinkOrder.Hop, nil)
-		bp.CrossLinkOrder.OrderSource = getHopIdx(hc, bp.CrossLinkOrder.OrderKey, 0)
+		bp.CrossLinkOrder.OrderSource = getHopIdx(hc, bp.CrossLinkOrder.OrderIndexID, 0)
 	}
 
 	bp.Reads = readsByName(t.Def, baseByKey)
@@ -876,7 +872,7 @@ func keyOfLeaf(e BitmapPredicate) (catalog.Key, bool) {
 	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
 		SemiJoin:    func(p *SemiJoinPred) bool { k, ok := keyOfLeaf(p.Leaf); out = k; return ok },
 		NotDistinct: func(p *NotDistinctPred) bool { k, ok := keyOfLeaf(p.Eq); out = k; return ok },
-		PK:          func(*PKPred) bool { out = catalog.Key{Kind: catalog.PrimaryKeyKind}; return true },
+		PK:          func(*PKPred) bool { out = catalog.PKKey(); return true },
 		Unique:      func(p *UniquePred) bool { out = p.Key; return true },
 		And:         func(*AndPred) bool { return false },
 		Or:          func(*OrPred) bool { return false },
@@ -967,7 +963,7 @@ func isCompoundBitmapPK(e BitmapPredicate) bool {
 // orderUsesBitmap reports whether attachBitmapOrder reads in the order of
 // a bitmap index for order: the index of a link, or the indexes of the
 // first columns of order.
-func orderUsesBitmap(t *bind.Table, order []bind.SortKey, at Place, bmCols map[int]bitmapCol, paginated bool) bool {
+func orderUsesBitmap(t *bind.Table, order []bind.SortKey, at Place, bmCols map[catalog.ColPos]bitmapCol, paginated bool) bool {
 	if _, _, ok := whereIndexOrder(t, order, paginated, at, bmCols); ok {
 		return true
 	}
@@ -982,26 +978,27 @@ func orderUsesBitmap(t *bind.Table, order []bind.SortKey, at Place, bmCols map[i
 // primary key when it is its first column, else of the UNIQUE constraint
 // whose first column it is.
 //
-// When exact is false (not inside NOT), AND may drop non-narrowable children
-// because the remaining conjunction is a sound superset of matching rows,
-// sibling BitmapRange and BitmapLink leaves are merged, and multi-column
-// primary key and UNIQUE prefixes are folded into a single BitmapPK or
-// BitmapUnique. When exact is true
-// (inside NOT), every child of AND and OR must be extractable so 3-valued
-// negation never drops rows, and BETWEEN / sibling ranges stay separate so a
-// NULL bound preserves FALSE AND UNKNOWN = FALSE under NOT.
-func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+// When mode is linkMatchOverApprox (not inside NOT), AND may drop
+// non-narrowable children because the remaining conjunction is a sound
+// superset of matching rows, sibling BitmapRange and BitmapLink leaves are
+// merged, and multi-column primary key and UNIQUE prefixes are folded into a
+// single BitmapPK or BitmapUnique. When mode is linkMatchExact (inside NOT),
+// every child of AND and OR must be extractable so 3-valued negation never
+// drops rows, and BETWEEN / sibling ranges stay separate so a NULL bound
+// preserves FALSE AND UNKNOWN = FALSE under NOT.
+func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef, mode linkMatchKind) BitmapPredicate {
 	if x == nil {
 		return nil
 	}
+	exact := mode == linkMatchExact
 	return bind.MatchExprForm(x.Form(), bind.ExprFormCases[BitmapPredicate]{
 		And: func(f bind.AndForm) BitmapPredicate {
-			return extractAnd(f.Terms, t, at, bmCols, hasBM, pkKey, exact)
+			return extractAnd(f.Terms, t, at, bmCols, hasBM, pkKey, mode)
 		},
 		Optional: func(f bind.OptionalForm) BitmapPredicate {
 			// The terms of an OPTIONAL item stay apart from the required terms,
 			// so that a run that omits the item skips its subtree whole.
-			ch := extractBitmapExpr(f.Cond, t, at, bmCols, hasBM, pkKey, exact)
+			ch := extractBitmapExpr(f.Cond, t, at, bmCols, hasBM, pkKey, mode)
 			if ch == nil {
 				return nil
 			}
@@ -1014,7 +1011,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 			}
 			children := make([]BitmapPredicate, 0, len(f.Terms))
 			for _, arg := range f.Terms {
-				ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
+				ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, mode)
 				if ch == nil {
 					// An OR with any non-narrowable branch cannot be narrowed as a
 					// whole; leave the entire OR as a residual filter.
@@ -1032,13 +1029,13 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				if exact {
 					return nil
 				}
-				ch := extractBitmapExpr(f.X, t, at, bmCols, hasBM, pkKey, true)
+				ch := extractBitmapExpr(f.X, t, at, bmCols, hasBM, pkKey, linkMatchExact)
 				if ch == nil || !isLinkPred(ch) {
 					return nil
 				}
 				return &NotPred{Child: ch}
 			}
-			ch := extractBitmapExpr(f.X, t, at, bmCols, hasBM, pkKey, true)
+			ch := extractBitmapExpr(f.X, t, at, bmCols, hasBM, pkKey, linkMatchExact)
 			if ch == nil {
 				return nil
 			}
@@ -1046,7 +1043,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		},
 		Compare: func(f bind.CompareForm) BitmapPredicate {
 			if f.Op == syntax.OpNotDistinct {
-				return extractNotDistinct(f.Left, f.Right, t, at, bmCols, hasBM, pkKey, exact)
+				return extractNotDistinct(f.Left, f.Right, t, at, bmCols, hasBM, pkKey, mode)
 			}
 			op, ok := flipped[f.Op]
 			if !ok {
@@ -1063,25 +1060,25 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return orUnique(extractArithLeaf(pos, ab, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arith: []*ArithBound{ab}})
 			}
 			if lc, ok := l.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, rt) {
-				return extractLinkCompare(lc, f.Op, rt, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkCompare(lc, f.Op, rt, t, bmCols, hasBM, pkKey, mode)
 			}
 			if lc, ok := rt.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, l) {
-				return extractLinkCompare(lc, op, l, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkCompare(lc, op, l, t, bmCols, hasBM, pkKey, mode)
 			}
 			return nil
 		},
 		Between: func(f bind.BetweenForm) BitmapPredicate {
 			if pos, ok := directColPos(f.X, t, at); ok && boundExprs(t, at, f.Low, f.High) {
-				if leaf := extractBetweenLeaf(pos, f.Low, f.High, bmCols, hasBM, pkKey, exact); leaf != nil {
+				if leaf := extractBetweenLeaf(pos, f.Low, f.High, bmCols, hasBM, pkKey, mode); leaf != nil {
 					return leaf
 				}
-				return uniqueBetween(t, pos, hasBM, f.Low, f.High, exact)
+				return uniqueBetween(t, pos, hasBM, f.Low, f.High, mode)
 			}
 			if !fixedExprs(at, f.Low, f.High) {
 				return nil
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
-				return extractLinkBetween(lc, f.Low, f.High, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkBetween(lc, f.Low, f.High, t, bmCols, hasBM, pkKey, mode)
 			}
 			return nil
 		},
@@ -1093,7 +1090,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return nil
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
-				return extractLinkIn(lc, f.List, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkIn(lc, f.List, t, bmCols, hasBM, pkKey, mode)
 			}
 			return nil
 		},
@@ -1105,7 +1102,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return orUnique(extractInQueryLeaf(pos, x, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Queries: []QueryConstraint{queryConstraintOf(x)}})
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
-				return extractLinkInQuery(lc, x, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkInQuery(lc, x, t, bmCols, hasBM, pkKey, mode)
 			}
 			return nil
 		},
@@ -1114,7 +1111,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 				return orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
 			}
 			if lc, ok := f.X.LinkColumn(); ok && lc.RelOffset == at.Offset {
-				return extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
+				return extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, mode)
 			}
 			return nil
 		},
@@ -1126,7 +1123,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 							return extractHasLeaf(hasElem, pos, f.Value, bmCols)
 						}
 						if lc, ok := f.Array.LinkColumn(); ok && lc.RelOffset == at.Offset {
-							return extractLinkHas(hasElem, lc, f.Value, t, exact)
+							return extractLinkHas(hasElem, lc, f.Value, t, mode)
 						}
 					}
 					if !fixedExprs(at, f.Array) {
@@ -1136,7 +1133,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 						return orUnique(extractInArrayLeaf(pos, f.Array, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Arrays: []bind.EvalExpr{f.Array.AsEval()}})
 					}
 					if lc, ok := f.Value.LinkColumn(); ok && lc.RelOffset == at.Offset {
-						return extractLinkInArray(lc, f.Array, t, bmCols, hasBM, pkKey, exact)
+						return extractLinkInArray(lc, f.Array, t, bmCols, hasBM, pkKey, mode)
 					}
 					return nil
 				},
@@ -1148,7 +1145,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 						return extractHasLeaf(hasAll, pos, f.Value, bmCols)
 					}
 					if lc, ok := f.Array.LinkColumn(); ok && lc.RelOffset == at.Offset {
-						return extractLinkHas(hasAll, lc, f.Value, t, exact)
+						return extractLinkHas(hasAll, lc, f.Value, t, mode)
 					}
 					return nil
 				},
@@ -1161,20 +1158,20 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 						return extractHasLeaf(hasAny, pos, l, bmCols)
 					}
 					if lc, ok := l.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, rt) {
-						return extractLinkHas(hasAny, lc, rt, t, exact)
+						return extractLinkHas(hasAny, lc, rt, t, mode)
 					}
 					if lc, ok := rt.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, l) {
-						return extractLinkHas(hasAny, lc, l, t, exact)
+						return extractLinkHas(hasAny, lc, l, t, mode)
 					}
 					return nil
 				},
 			})
 		},
 		TupleIn: func(f bind.TupleInForm) BitmapPredicate {
-			return extractTupleInList(f.Left, f.Tuples, t, at, bmCols, hasBM, pkKey, exact)
+			return extractTupleInList(f.Left, f.Tuples, t, at, bmCols, hasBM, pkKey, mode)
 		},
 		TupleInQuery: func(f bind.TupleInQueryForm) BitmapPredicate {
-			return extractTupleInQuery(f.Left, x, f.Query, t, at, bmCols, hasBM, pkKey, exact)
+			return extractTupleInQuery(f.Left, x, f.Query, t, at, bmCols, hasBM, pkKey, mode)
 		},
 		Exists: func(bind.ExistsForm) BitmapPredicate {
 			// A semi-join narrows by its condition In alone, through the
@@ -1226,10 +1223,11 @@ func isLinkPred(e BitmapPredicate) bool {
 }
 
 // extractAnd is extractBitmapExpr of the AND of args.
-func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef, mode linkMatchKind) BitmapPredicate {
+	exact := mode == linkMatchExact
 	var children, optional []BitmapPredicate
 	for _, arg := range args {
-		ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
+		ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, mode)
 		switch {
 		case ch == nil && exact:
 			return nil
@@ -1276,15 +1274,15 @@ func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitma
 	return &AndPred{Children: children}
 }
 
-func extractCompareLeaf(pos int, colOp syntax.BinaryOp, val *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+func extractCompareLeaf(pos catalog.ColPos, colOp syntax.BinaryOp, val *bind.Expr, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
 		if colOp == syntax.OpEq {
-			return eqPredOf(bm.key, pos, val)
+			return eqPredOf(bm.indexID, pos, val)
 		}
 		if inclusive, lower := lowerOps[colOp]; lower {
-			return &RangePred{Key: bm.key, Pos: pos, Lower: []scanplan.Bound[bind.EvalExpr]{{Value: val.AsEval(), Inclusive: inclusive}}}
+			return &RangePred{IndexID: bm.indexID, Pos: pos, Lower: []scanplan.Bound[bind.EvalExpr]{{Value: val.AsEval(), Inclusive: inclusive}}}
 		}
-		return &RangePred{Key: bm.key, Pos: pos, Upper: []scanplan.Bound[bind.EvalExpr]{{Value: val.AsEval(), Inclusive: colOp == syntax.OpLe}}}
+		return &RangePred{IndexID: bm.indexID, Pos: pos, Upper: []scanplan.Bound[bind.EvalExpr]{{Value: val.AsEval(), Inclusive: colOp == syntax.OpLe}}}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
@@ -1312,7 +1310,7 @@ func compareColumn(colOp syntax.BinaryOp, val *bind.Expr) Column {
 // orUnique returns leaf, the leaf of a condition on the column at pos of t
 // by an index or the primary key, or, when it is nil, the uniqueLeaf of the
 // condition col.
-func orUnique(leaf BitmapPredicate, t *bind.Table, pos int, hasBM bool, col Column) BitmapPredicate {
+func orUnique(leaf BitmapPredicate, t *bind.Table, pos catalog.ColPos, hasBM bool, col Column) BitmapPredicate {
 	if leaf != nil {
 		return leaf
 	}
@@ -1324,7 +1322,7 @@ func orUnique(leaf BitmapPredicate, t *bind.Table, pos int, hasBM bool, col Colu
 // the UTF-8 byte order of the names when several are. It is nil when no
 // UNIQUE constraint begins with the column, and when t has no bitmap index:
 // a scan by the constraint then holds the condition.
-func uniqueLeaf(t *bind.Table, pos int, hasBM bool, col Column) BitmapPredicate {
+func uniqueLeaf(t *bind.Table, pos catalog.ColPos, hasBM bool, col Column) BitmapPredicate {
 	if !hasBM {
 		return nil
 	}
@@ -1342,13 +1340,13 @@ func uniqueLeaf(t *bind.Table, pos int, hasBM bool, col Column) BitmapPredicate 
 }
 
 // uniqueBetween returns the UniquePred of <col> BETWEEN lo AND hi on the
-// column at pos of t, as uniqueLeaf does. Under NOT (exact), it is the AND
-// of the leaves of the two bounds, so that a NULL bound keeps FALSE AND
-// UNKNOWN = FALSE.
-func uniqueBetween(t *bind.Table, pos int, hasBM bool, lo, hi *bind.Expr, exact bool) BitmapPredicate {
+// column at pos of t, as uniqueLeaf does. Under NOT (linkMatchExact), it is
+// the AND of the leaves of the two bounds, so that a NULL bound keeps
+// FALSE AND UNKNOWN = FALSE.
+func uniqueBetween(t *bind.Table, pos catalog.ColPos, hasBM bool, lo, hi *bind.Expr, mode linkMatchKind) BitmapPredicate {
 	lower := []scanplan.Bound[bind.EvalExpr]{{Value: lo.AsEval(), Inclusive: true}}
 	upper := []scanplan.Bound[bind.EvalExpr]{{Value: hi.AsEval(), Inclusive: true}}
-	if !exact {
+	if mode != linkMatchExact {
 		return uniqueLeaf(t, pos, hasBM, Column{Lower: lower, Upper: upper})
 	}
 	l := uniqueLeaf(t, pos, hasBM, Column{Lower: lower})
@@ -1361,9 +1359,9 @@ func uniqueBetween(t *bind.Table, pos int, hasBM bool, lo, hi *bind.Expr, exact 
 // extractArithLeaf returns the leaf of the comparison of arithmetic ab on
 // the column pos: a RangePred of its index, or a PKPred when it is the
 // first column of the primary key of a table with bitmap indexes.
-func extractArithLeaf(pos int, ab *ArithBound, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+func extractArithLeaf(pos catalog.ColPos, ab *ArithBound, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &RangePred{Key: bm.key, Pos: pos, Arith: []*ArithBound{ab}}
+		return &RangePred{IndexID: bm.indexID, Pos: pos, Arith: []*ArithBound{ab}}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
@@ -1374,14 +1372,15 @@ func extractArithLeaf(pos int, ab *ArithBound, bmCols map[int]bitmapCol, hasBM b
 	return nil
 }
 
-func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractBetweenLeaf(pos catalog.ColPos, loVal, hiVal *bind.Expr, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef, mode linkMatchKind) BitmapPredicate {
+	exact := mode == linkMatchExact
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		lo := &RangePred{Key: bm.key, Pos: pos, Lower: []scanplan.Bound[bind.EvalExpr]{{Value: loVal.AsEval(), Inclusive: true}}}
-		hi := &RangePred{Key: bm.key, Pos: pos, Upper: []scanplan.Bound[bind.EvalExpr]{{Value: hiVal.AsEval(), Inclusive: true}}}
+		lo := &RangePred{IndexID: bm.indexID, Pos: pos, Lower: []scanplan.Bound[bind.EvalExpr]{{Value: loVal.AsEval(), Inclusive: true}}}
+		hi := &RangePred{IndexID: bm.indexID, Pos: pos, Upper: []scanplan.Bound[bind.EvalExpr]{{Value: hiVal.AsEval(), Inclusive: true}}}
 		if exact {
 			return &AndPred{Children: []BitmapPredicate{lo, hi}}
 		}
-		return &RangePred{Key: bm.key, Pos: pos, Lower: lo.Lower, Upper: hi.Upper}
+		return &RangePred{IndexID: bm.indexID, Pos: pos, Lower: lo.Lower, Upper: hi.Upper}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		lo := &PKPred{
@@ -1406,9 +1405,9 @@ func extractBetweenLeaf(pos int, loVal, hiVal *bind.Expr, bmCols map[int]bitmapC
 	return nil
 }
 
-func extractInLeaf(pos int, vals []*bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+func extractInLeaf(pos catalog.ColPos, vals []*bind.Expr, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &InPred{Key: bm.key, Pos: pos, Values: bind.AsEvalSlice(vals)}
+		return &InPred{IndexID: bm.indexID, Pos: pos, Values: bind.AsEvalSlice(vals)}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
@@ -1419,9 +1418,9 @@ func extractInLeaf(pos int, vals []*bind.Expr, bmCols map[int]bitmapCol, hasBM b
 	return nil
 }
 
-func extractInQueryLeaf(pos int, queryExpr *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+func extractInQueryLeaf(pos catalog.ColPos, queryExpr *bind.Expr, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &InQueryPred{Key: bm.key, Pos: pos, Query: queryExpr.AsEval()}
+		return &InQueryPred{IndexID: bm.indexID, Pos: pos, Query: queryExpr.AsEval()}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
@@ -1432,9 +1431,9 @@ func extractInQueryLeaf(pos int, queryExpr *bind.Expr, bmCols map[int]bitmapCol,
 	return nil
 }
 
-func extractIsNullLeaf(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+func extractIsNullLeaf(pos catalog.ColPos, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok {
-		return &IsNullPred{Key: bm.key, Pos: pos}
+		return &IsNullPred{IndexID: bm.indexID, Pos: pos}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
@@ -1445,18 +1444,18 @@ func extractIsNullLeaf(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyD
 	return nil
 }
 
-func extractHasLeaf(op hasOp, pos int, val *bind.Expr, bmCols map[int]bitmapCol) BitmapPredicate {
+func extractHasLeaf(op hasOp, pos catalog.ColPos, val *bind.Expr, bmCols map[catalog.ColPos]bitmapCol) BitmapPredicate {
 	bm, ok := bmCols[pos]
 	if !ok || !bm.isArray {
 		return nil
 	}
 	switch op {
 	case hasElem:
-		return &HasPred{Key: bm.key, Pos: pos, Value: val.AsEval()}
+		return &HasPred{IndexID: bm.indexID, Pos: pos, Value: val.AsEval()}
 	case hasAny:
-		return &HasAnyPred{Key: bm.key, Pos: pos, Value: val.AsEval()}
+		return &HasAnyPred{IndexID: bm.indexID, Pos: pos, Value: val.AsEval()}
 	case hasAll:
-		return &HasAllPred{Key: bm.key, Pos: pos, Value: val.AsEval()}
+		return &HasAllPred{IndexID: bm.indexID, Pos: pos, Value: val.AsEval()}
 	}
 	return nil
 }
@@ -1464,9 +1463,9 @@ func extractHasLeaf(op hasOp, pos int, val *bind.Expr, bmCols map[int]bitmapCol)
 // extractInArrayLeaf returns the leaf of has(arr, <col>) for the column at
 // pos, whose array arr is fixed for the scan: the values of the condition
 // are the elements of the Array.
-func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
+func extractInArrayLeaf(pos catalog.ColPos, arr *bind.Expr, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef) BitmapPredicate {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
-		return &InArrayPred{Key: bm.key, Pos: pos, Array: arr.AsEval()}
+		return &InArrayPred{IndexID: bm.indexID, Pos: pos, Array: arr.AsEval()}
 	}
 	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
 		return &PKPred{
@@ -1485,7 +1484,7 @@ func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM
 // the link. NotDistinctPred.IndexKey returns the shared key when both leaves
 // target the same single-column bitmap index, so that a scan in the order of
 // the index reads the span of the value alone.
-func extractNotDistinct(left, right *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) BitmapPredicate {
+func extractNotDistinct(left, right *bind.Expr, t *bind.Table, at Place, bmCols map[catalog.ColPos]bitmapCol, hasBM bool, pkKey keyDef, mode linkMatchKind) BitmapPredicate {
 	for _, side := range [][2]*bind.Expr{{left, right}, {right, left}} {
 		col, val := side[0], side[1]
 		var eq, null BitmapPredicate
@@ -1493,35 +1492,35 @@ func extractNotDistinct(left, right *bind.Expr, t *bind.Table, at Place, bmCols 
 			eq = orUnique(extractCompareLeaf(pos, syntax.OpEq, val, bmCols, hasBM, pkKey), t, pos, hasBM, compareColumn(syntax.OpEq, val))
 			null = orUnique(extractIsNullLeaf(pos, bmCols, hasBM, pkKey), t, pos, hasBM, Column{Equal: []EqConstraint{{IsNull: true}}})
 		} else if lc, ok := col.LinkColumn(); ok && lc.RelOffset == at.Offset && fixedExprs(at, val) {
-			eq, null = extractLinkCompare(lc, syntax.OpEq, val, t, bmCols, hasBM, pkKey, exact), extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
+			eq, null = extractLinkCompare(lc, syntax.OpEq, val, t, bmCols, hasBM, pkKey, mode), extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, mode)
 		} else {
 			continue
 		}
 		if eq == nil || null == nil {
 			return nil
 		}
-		return &NotDistinctPred{Value: val.AsEval(), UnderNot: exact, Eq: eq, Null: null}
+		return &NotDistinctPred{Value: val.AsEval(), UnderNot: mode == linkMatchExact, Eq: eq, Null: null}
 	}
 	return nil
 }
 
-func sameIndexEqNull(eq, null BitmapPredicate) (catalog.Key, int, bool) {
-	eqKey, eqPos, eqOK := eqIndex(eq)
-	nullKey, _, nullOK := isNullIndex(null)
-	if eqOK && nullOK && eqKey == nullKey {
-		return eqKey, eqPos, true
+func sameIndexEqNull(eq, null BitmapPredicate) (catalog.IndexID, catalog.ColPos, bool) {
+	eqID, eqPos, eqOK := eqIndex(eq)
+	nullID, _, nullOK := isNullIndex(null)
+	if eqOK && nullOK && eqID == nullID {
+		return eqID, eqPos, true
 	}
-	return catalog.Key{}, 0, false
+	return 0, 0, false
 }
 
-func eqIndex(e BitmapPredicate) (catalog.Key, int, bool) {
+func eqIndex(e BitmapPredicate) (catalog.IndexID, catalog.ColPos, bool) {
 	if e == nil {
-		return catalog.Key{}, 0, false
+		return 0, 0, false
 	}
-	var key catalog.Key
-	var pos int
+	var id catalog.IndexID
+	var pos catalog.ColPos
 	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
-		Eq:           func(p *EqPred) bool { key, pos = p.Key, p.Pos; return true },
+		Eq:           func(p *EqPred) bool { id, pos = p.IndexID, p.Pos; return true },
 		And:          func(*AndPred) bool { return false },
 		Or:           func(*OrPred) bool { return false },
 		Not:          func(*NotPred) bool { return false },
@@ -1541,17 +1540,17 @@ func eqIndex(e BitmapPredicate) (catalog.Key, int, bool) {
 		TupleInQuery: func(*TupleInQueryPred) bool { return false },
 		SemiJoin:     func(*SemiJoinPred) bool { return false },
 	})
-	return key, pos, ok
+	return id, pos, ok
 }
 
-func isNullIndex(e BitmapPredicate) (catalog.Key, int, bool) {
+func isNullIndex(e BitmapPredicate) (catalog.IndexID, catalog.ColPos, bool) {
 	if e == nil {
-		return catalog.Key{}, 0, false
+		return 0, 0, false
 	}
-	var key catalog.Key
-	var pos int
+	var id catalog.IndexID
+	var pos catalog.ColPos
 	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
-		IsNull:       func(p *IsNullPred) bool { key, pos = p.Key, p.Pos; return true },
+		IsNull:       func(p *IsNullPred) bool { id, pos = p.IndexID, p.Pos; return true },
 		And:          func(*AndPred) bool { return false },
 		Or:           func(*OrPred) bool { return false },
 		Not:          func(*NotPred) bool { return false },
@@ -1571,7 +1570,7 @@ func isNullIndex(e BitmapPredicate) (catalog.Key, int, bool) {
 		TupleInQuery: func(*TupleInQueryPred) bool { return false },
 		SemiJoin:     func(*SemiJoinPred) bool { return false },
 	})
-	return key, pos, ok
+	return id, pos, ok
 }
 
 func isPKPred(e BitmapPredicate) bool {
@@ -1601,11 +1600,11 @@ func isPKPred(e BitmapPredicate) bool {
 	})
 }
 
-func uniquePos(e BitmapPredicate) (int, bool) {
+func uniquePos(e BitmapPredicate) (catalog.ColPos, bool) {
 	if e == nil {
 		return 0, false
 	}
-	var pos int
+	var pos catalog.ColPos
 	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
 		Unique:       func(p *UniquePred) bool { pos = p.Pos; return true },
 		And:          func(*AndPred) bool { return false },
@@ -1653,7 +1652,7 @@ func foldCompositePK(children []BitmapPredicate, args []*bind.Expr, t *bind.Tabl
 			return children
 		}
 	}
-	inPKPrefix := func(pos int) bool {
+	inPKPrefix := func(pos catalog.ColPos) bool {
 		for i := range len(r.Columns) {
 			if pkKey.columns[i].pos == pos {
 				return true
@@ -1710,11 +1709,11 @@ func onLeadingPK(e BitmapPredicate) bool {
 // leafPos returns the column of e when e is the leaf of one condition on a
 // column with a bitmap index, or on the first column of a UNIQUE
 // constraint, which conditionsOf takes as a condition of the column too.
-func leafPos(e BitmapPredicate) (int, bool) {
+func leafPos(e BitmapPredicate) (catalog.ColPos, bool) {
 	if e == nil {
 		return 0, false
 	}
-	var pos int
+	var pos catalog.ColPos
 	ok := MatchBitmapPredicate(e, BitmapPredicateCases[bool]{
 		Eq:      func(p *EqPred) bool { pos = p.Pos; return true },
 		Range:   func(p *RangePred) bool { pos = p.Pos; return true },
@@ -1764,7 +1763,7 @@ func foldCompositeUniques(children []BitmapPredicate, args []*bind.Expr, t *bind
 		return children
 	}
 	c := conditionsOf(args, t, at)
-	byPK := map[int]bool{}
+	byPK := map[catalog.ColPos]bool{}
 	for _, ch := range children {
 		MatchBitmapPredicate(ch, BitmapPredicateCases[struct{}]{
 			PK: func(p *PKPred) struct{} {
@@ -1795,7 +1794,7 @@ func foldCompositeUniques(children []BitmapPredicate, args []*bind.Expr, t *bind
 	}
 	type fold struct {
 		r    Range
-		cols []int
+		cols []catalog.ColPos
 	}
 	var folds []fold
 	for _, k := range keys[1:] {
@@ -1803,19 +1802,19 @@ func foldCompositeUniques(children []BitmapPredicate, args []*bind.Expr, t *bind
 		if len(r.Columns) == 0 || len(r.Columns) == 1 && uniqueLeavesOn(children, k.columns[0].pos) < 2 {
 			continue
 		}
-		cols := make([]int, len(r.Columns))
+		cols := make([]catalog.ColPos, len(r.Columns))
 		for i := range cols {
 			cols[i] = k.columns[i].pos
 		}
-		if !slices.ContainsFunc(cols, func(pos int) bool { return !byPK[pos] }) {
+		if !slices.ContainsFunc(cols, func(pos catalog.ColPos) bool { return !byPK[pos] }) {
 			continue
 		}
 		folds = append(folds, fold{r: r, cols: cols})
 	}
 	slices.SortStableFunc(folds, func(a, b fold) int { return cmp.Compare(len(b.cols), len(a.cols)) })
-	taken := map[int]bool{}
+	taken := map[catalog.ColPos]bool{}
 	for _, f := range folds {
-		if slices.ContainsFunc(f.cols, func(pos int) bool { return taken[pos] }) {
+		if slices.ContainsFunc(f.cols, func(pos catalog.ColPos) bool { return taken[pos] }) {
 			continue
 		}
 		for _, pos := range f.cols {
@@ -1867,11 +1866,11 @@ func foldCompositeUniques(children []BitmapPredicate, args []*bind.Expr, t *bind
 
 // uniqueLeavesOn returns the number of the leaves of children that narrow
 // the column at pos alone by a UNIQUE constraint whose first column it is.
-func uniqueLeavesOn(children []BitmapPredicate, pos int) int {
+func uniqueLeavesOn(children []BitmapPredicate, pos catalog.ColPos) int {
 	n := 0
 	for _, ch := range children {
 		k, isKey := keyOfLeaf(ch)
-		if p, ok := leafPos(ch); ok && p == pos && isKey && k.Kind == catalog.UniqueKeyKind {
+		if p, ok := leafPos(ch); ok && p == pos && isKey && k.Kind() == catalog.UniqueKeyKind {
 			n++
 		}
 	}
@@ -1884,12 +1883,12 @@ func uniqueLeavesOn(children []BitmapPredicate, pos int) int {
 // single tight [10, 20] span.
 func mergeRangeChildren(children []BitmapPredicate) []BitmapPredicate {
 	var out []BitmapPredicate
-	byKey := map[catalog.Key]*RangePred{}
+	byKey := map[catalog.IndexID]*RangePred{}
 	var links []*LinkPred
 	for _, ch := range children {
 		MatchBitmapPredicate(ch, BitmapPredicateCases[struct{}]{
 			Range: func(r *RangePred) struct{} {
-				if prev, ok := byKey[r.Key]; ok {
+				if prev, ok := byKey[r.IndexID]; ok {
 					prev.Lower = append(prev.Lower, r.Lower...)
 					prev.Upper = append(prev.Upper, r.Upper...)
 					prev.Arith = append(prev.Arith, r.Arith...)
@@ -1899,7 +1898,7 @@ func mergeRangeChildren(children []BitmapPredicate) []BitmapPredicate {
 				cp.Lower = slices.Clone(r.Lower)
 				cp.Upper = slices.Clone(r.Upper)
 				cp.Arith = slices.Clone(r.Arith)
-				byKey[r.Key] = &cp
+				byKey[r.IndexID] = &cp
 				out = append(out, &cp)
 				return struct{}{}
 			},

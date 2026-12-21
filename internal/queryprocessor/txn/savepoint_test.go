@@ -570,7 +570,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	consVal, err := catalog.EncodeDescriptor(&catalog.Consumer{
-		ID: 9, Stream: 3, StreamSchema: "public", StreamName: "s", StartAt: catalog.StartLatest,
+		ID: 9, Stream: 3, StreamSchema: "public", StreamName: "s", Start: catalog.StartLatest{},
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,

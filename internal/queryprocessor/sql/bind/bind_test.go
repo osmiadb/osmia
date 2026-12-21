@@ -435,7 +435,7 @@ func modeTables(t *testing.T) tables {
 	t.Helper()
 	tenantOf := func(name string) types.Type {
 		nt := testTenantTypes[name]
-		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name, IsTenant: true}, nt.Base)
+		return types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: catalog.PublicName, Name: name, IsTenant: true}, nt.Base)
 	}
 	build := func(id catalog.ObjectID, cols []catalog.Column, pk catalog.ColumnID) *catalog.Table {
 		tbl := catalog.NewTable(id)
@@ -470,7 +470,7 @@ func modeTables(t *testing.T) tables {
 // anywhere in it. Each other access fails with INVALID_REQUEST.
 func TestTheModesOfARequestDecideTheTablesThatItAccesses(t *testing.T) {
 	cat := modeTables(t)
-	ofA, err := tenant.Parse(uint64(testTenantTypes["tk_string"].ID), "x", "the tenant ID")
+	ofA, err := tenant.Parse(ids.TenantTypeID(testTenantTypes["tk_string"].ID), "x", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

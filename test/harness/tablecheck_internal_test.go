@@ -309,7 +309,7 @@ func TestCheckTransactionsReportsACounterThatNoStatementTakes(t *testing.T) {
 	ops, commits, state := ruleScript(t)
 	ap := tableOf(t, state, workload.ApTable)
 	id, _ := ap.ColumnIndexByName("id")
-	key, err := check.CounterKey(ap, id, "tb")
+	key, err := check.CounterKey(ap, int(id), "tb")
 	if err != nil {
 		t.Fatal(err)
 	}

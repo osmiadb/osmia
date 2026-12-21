@@ -48,7 +48,7 @@ func rulesState(t *testing.T) *sqlmodel.State {
 	must(w.AddCheck("w_x", catalog.Expression{SQL: "x >= 0"}))
 	must(w.AddLink(catalog.Link{Name: "parent", Columns: []catalog.ColumnID{r}, TargetTable: idPar, TargetSchema: catalog.PublicName, TargetName: "par", Enforced: true}))
 	ten := catalog.NewTable(idTen)
-	tenantType := types.NominalOf(types.NominalTarget{ID: sqlmodel.TenantType, Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
+	tenantType := types.NominalOf(types.NominalTarget{ID: ids.ObjectID(sqlmodel.TenantType), Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
 	g := must(ten.AddColumn("g", tenantType))
 	tk := must(ten.AddColumn("k", types.Of(types.Int64)))
 	if err := ten.SetPrimaryKey("ten_pk", []catalog.ColumnID{tk}); err != nil {

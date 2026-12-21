@@ -76,18 +76,18 @@ func ownerTenant(o bind.EventOwner, tn tenant.Key, tenantKey opt.Val[bind.EvalEx
 		if v.IsNull() {
 			return false, keyspace.Tenant{}, false
 		}
-		typeID := uint64(o.Events.TenantType)
+		typeID := o.Events.TenantType
 		key, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
 		if err != nil {
 			return false, keyspace.Tenant{}, false
 		}
 		id, _ := key.Get()
-		return false, keyspace.ForTenant(ids.TenantTypeID(typeID), id), true
+		return false, keyspace.ForTenant(typeID, id), true
 	case o.Every:
 		return true, keyspace.Tenant{}, true
 	}
 	if id, has := tn.Get(); has {
-		return false, keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id), true
+		return false, keyspace.ForTenant(tn.TypeID(), id), true
 	}
 	return false, keyspace.NoTenant(), true
 }
@@ -98,7 +98,8 @@ func ownerTenant(o bind.EventOwner, tn tenant.Key, tenantKey opt.Val[bind.EvalEx
 // scan choose. A read in another order reads every event of the range of
 // the DLQ of the tenant, as runHeapPage does. A paginated SELECT reads one
 // tenant, or the events with no tenant.
-func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+	tok, hasTok := tokOpt.Get()
 	if hasTok && tok.skipValue {
 		return 0, PageTokens{}, invalidPageToken()
 	}
@@ -107,7 +108,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 	d := dp.Scan.Source.DeadLetters
 	rng, ok := deadLetterRange(dp.Scan.Keys, nil, env)
 	if !ok {
-		return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
 		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
@@ -126,13 +127,15 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 				return nil
 			}
 			return err
-		}, hasTok, tok, page, env, out)
+		}, tokOpt, page, env, out)
 	}
 	opts := access.DeadLetterPageOptions{Range: rng, ScanLimit: page.ScanLimit}
 	if hasTok {
-		opts.HasBoundary, opts.Inclusive = true, tok.inclusive
-		opts.BoundaryAt = tok.values[dp.AtKey].AsTimestamp().Micros()
-		opts.BoundaryID = [16]byte(tok.values[dp.IDKey].AsUUID())
+		opts.Boundary = opt.Some(access.DeadLetterBoundary{
+			At:        ids.EpochMicros(tok.values[dp.AtKey].AsTimestamp().Micros()),
+			ID:        [16]byte(tok.values[dp.IDKey].AsUUID()),
+			Inclusive: tok.inclusive,
+		})
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
@@ -140,7 +143,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 			return fn(access.Row{Values: values}, size)
 		})
 	}
-	return r.runKeyOrderPage(pp, scan, hasTok, tok, page, env, out)
+	return r.runKeyOrderPage(pp, scan, tokOpt, page, env, out)
 }
 
 // insertDeadLetters runs the plan p of an INSERT INTO dead_letters(). It

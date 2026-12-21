@@ -121,10 +121,16 @@ func streamRange(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bin
 		case empty:
 			return rng, false, nil
 		case !ok:
-		case byTime && (!rng.HasLower || v.time > rng.TimeLower):
-			rng.HasLower, rng.TimeLower = true, v.time
-		case !byTime && (!rng.HasLower || v.seq > rng.SeqLower):
-			rng.HasLower, rng.SeqLower = true, v.seq
+		case byTime:
+			at := ids.EpochMicros(v.time)
+			if prev, has := rng.TimeLower.Get(); !has || at > prev {
+				rng.TimeLower = opt.Some(at)
+			}
+		default:
+			seq := ids.StreamSeq(v.seq)
+			if prev, has := rng.SeqLower.Get(); !has || seq > prev {
+				rng.SeqLower = opt.Some(seq)
+			}
 		}
 	}
 	for _, b := range n.Upper {
@@ -133,10 +139,16 @@ func streamRange(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bin
 		case empty:
 			return rng, false, nil
 		case !ok:
-		case byTime && (!rng.HasUpper || v.time < rng.TimeUpper):
-			rng.HasUpper, rng.TimeUpper = true, v.time
-		case !byTime && (!rng.HasUpper || v.seq < rng.SeqUpper):
-			rng.HasUpper, rng.SeqUpper = true, v.seq
+		case byTime:
+			at := ids.EpochMicros(v.time)
+			if prev, has := rng.TimeUpper.Get(); !has || at < prev {
+				rng.TimeUpper = opt.Some(at)
+			}
+		default:
+			seq := ids.StreamSeq(v.seq)
+			if prev, has := rng.SeqUpper.Get(); !has || seq < prev {
+				rng.SeqUpper = opt.Some(seq)
+			}
 		}
 	}
 	return rng, true, nil
@@ -158,18 +170,18 @@ func streamTenant(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bi
 		if v.IsNull() {
 			return false, keyspace.Tenant{}, false
 		}
-		typeID := uint64(s.Events.TenantType)
+		typeID := s.Events.TenantType
 		key, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
 		if err != nil {
 			return false, keyspace.Tenant{}, false
 		}
 		id, _ := key.Get()
-		return false, keyspace.ForTenant(ids.TenantTypeID(typeID), id), true
+		return false, keyspace.ForTenant(typeID, id), true
 	case s.Every:
 		return true, keyspace.Tenant{}, true
 	}
 	if id, has := tn.Get(); has {
-		return false, keyspace.ForTenant(ids.TenantTypeID(tn.TypeID()), id), true
+		return false, keyspace.ForTenant(tn.TypeID(), id), true
 	}
 	return false, keyspace.Tenant{}, true
 }
@@ -809,7 +821,7 @@ func receiptTenant(tx Txn, tn keyspace.Tenant) error {
 	switch {
 	case tenanted && !has:
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event with no tenant; a transaction with a tenant ID settles and cancels only the events of its tenant")
-	case tenanted && (id != txID || tn.TypeID() != ids.TenantTypeID(tx.Tenant().TypeID())):
+	case tenanted && (id != txID || tn.TypeID() != tx.Tenant().TypeID()):
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of another tenant than the transaction; a transaction with a tenant ID settles and cancels only the events of its tenant")
 	case !tenanted && has:
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of a tenant; a transaction without a tenant ID settles and cancels only the events with no tenant, so specify the tenant ID on the request")
@@ -836,10 +848,9 @@ func (r *writeRun) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if err := checkEventName(name); err != nil {
 		return Result{}, err
 	}
-	has, typeID, id := access.EventTenant(catalog.StreamRef{Tenant: r.tx.Tenant()})
 	tn := keyspace.NoTenant()
-	if has {
-		tn = keyspace.ForTenant(ids.TenantTypeID(typeID), id)
+	if kt, has := access.EventTenant(catalog.StreamRef{Tenant: r.tx.Tenant()}).Get(); has {
+		tn = kt
 	}
 	canceled, err := r.tx.CancelNamed(p.Target.ID, p.Target.Kind, p.Target.Name, p.Target.NameIdent, tn, name)
 	if err != nil {

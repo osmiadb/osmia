@@ -39,12 +39,12 @@ func (n *Node) Delivery() *delivery.Service { return n.consumers }
 
 // consumerSet is the set of the Consumers of the catalog of a Data Shard, as
 // the Adjudicator of the shard reads it, with the names of the tenant types
-// of the catalog, by their object IDs, which name the tenant of a delivery.
+// of the catalog, by their tenant type IDs, which name the tenant of a delivery.
 type consumerSet struct {
 	catalog     logentry.LSN
 	streams     map[logentry.StreamID]*setStream
 	consumers   map[ids.ObjectID]adjudicator.Consumer
-	tenantTypes map[catalog.ObjectID]dberr.Ident
+	tenantTypes map[ids.TenantTypeID]dberr.Ident
 	// ofTenantType holds the IDs of the Consumers of each tenant type, in
 	// increasing order.
 	ofTenantType map[ids.TenantTypeID][]ids.ObjectID
@@ -176,7 +176,7 @@ func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident) (adjudicator.Con
 	return withDelivery(adjudicator.Consumer{
 		ID: d.ID, Stream: d.ID, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
 		Limits: adjudicatorLimits(d.Limits()),
-		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: anchor},
+		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.PausedAt.IsSome(), AnchorMicros: anchor},
 	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
 }
 
@@ -210,7 +210,7 @@ func adjudicatorQueue(q *catalog.Queue, name dberr.Ident) adjudicator.Consumer {
 	return withDelivery(adjudicator.Consumer{
 		ID: q.ID, Stream: q.ID, TenantType: q.Schema.TenantType, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
 		Limits: adjudicatorLimits(q.Limits()),
-		Paused: q.Paused,
+		Paused: q.PausedAt.IsSome(),
 	}, q.DeliveryPolicy, q.TenantDeliveryLimits)
 }
 
@@ -218,16 +218,23 @@ func adjudicatorQueue(q *catalog.Queue, name dberr.Ident) adjudicator.Consumer {
 // deliveries.
 func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 	out := withDelivery(adjudicator.Consumer{
-		ID: c.ID, Stream: c.Stream, StartAtMicros: ids.EpochMicros(c.StartAtMicros), Paused: c.Paused,
+		ID: c.ID, Stream: c.Stream, Paused: c.PausedAt.IsSome(),
 	}, c.DeliveryPolicy, c.TenantDeliveryLimits)
-	switch c.StartAt {
-	case catalog.StartLatest:
-		out.Start = adjudicator.ConsumerStartLatest
-	case catalog.StartTime:
-		out.Start = adjudicator.ConsumerStartTime
-	case catalog.StartEarliest:
-		out.Start = adjudicator.ConsumerStartEarliest
-	}
+	catalog.MatchConsumerStart(c.Start, catalog.ConsumerStartCases[struct{}]{
+		Earliest: func(catalog.StartEarliest) struct{} {
+			out.Start = adjudicator.ConsumerStartEarliest
+			return struct{}{}
+		},
+		Latest: func(catalog.StartLatest) struct{} {
+			out.Start = adjudicator.ConsumerStartLatest
+			return struct{}{}
+		},
+		Time: func(s catalog.StartTime) struct{} {
+			out.Start = adjudicator.ConsumerStartTime
+			out.StartAtMicros = s.At
+			return struct{}{}
+		},
+	})
 	return out
 }
 
@@ -314,7 +321,7 @@ func (a deliveryAccess) CatchUpCatalog(ctx context.Context, minCatalog logentry.
 }
 
 func (a deliveryAccess) ShardForTenant(typeID ids.TenantTypeID, tenantID string) (ids.ShardID, error) {
-	sh, err := a.n.router.ShardForTenant(uint64(typeID), tenantID)
+	sh, err := a.n.router.ShardForTenant(typeID, tenantID)
 	if err != nil {
 		return "", err
 	}
@@ -427,7 +434,7 @@ func (v deliveryShardView) StreamEvent(stream logentry.StreamID, pos uint64) (op
 }
 
 func (v deliveryShardView) TenantTypeName(id ids.TenantTypeID) (string, bool) {
-	name, ok := v.set.tenantTypes[catalog.ObjectID(id)]
+	name, ok := v.set.tenantTypes[id]
 	return name.String(), ok
 }
 

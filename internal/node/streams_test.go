@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -312,7 +313,7 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 10_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, MaxAge: opt.Some[ids.DurationMicros](10_000_000)}
 		// A stream with no event comes first in the catalog.
 		createStream(t, n, "empty", def)
 		id := createStream(t, n, "s", def)
@@ -366,10 +367,10 @@ func TestThePassDeletesTheExpiredEventsAtTheirTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, MaxAge: opt.Some[ids.DurationMicros](1_000_000)}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
-		backgroundtest.RunFor(t, n.o.Executor, clk, time.Duration(def.MaxAgeMicros)*time.Microsecond)
+		backgroundtest.RunFor(t, n.o.Executor, clk, time.Second)
 		if got := readStream(t, n.global, id); got.stats.VisibleCount != 0 || len(got.live) != 0 {
 			t.Errorf("after max_age, the Global Shard has %d events at %v, want none", got.stats.VisibleCount, got.live)
 		}
@@ -387,7 +388,7 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
-		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, MaxAge: opt.Some[ids.DurationMicros](1_000_000)}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
@@ -656,7 +657,7 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 		}
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, reg)
-		limits := catalog.Stream{Schema: withPayload(tenantSchema()), OnFull: catalog.OnFullReject, HasMaxSize: true, MaxSizeBytes: 4 << 20}
+		limits := catalog.Stream{Schema: withPayload(tenantSchema()), OnFull: catalog.OnFullReject, MaxSize: opt.Some[uint64](4 << 20)}
 		plain := catalog.Stream{Schema: withPayload(catalog.EventSchema{}), OnFull: catalog.OnFullReject}
 		limitsID := createStream(t, n, "limited", limits)
 		plainID := createStream(t, n, "plain", plain)
@@ -876,7 +877,7 @@ func TestTheRetirementKeepsAScheduledEventAtALowPosition(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 10_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, MaxAge: opt.Some[ids.DurationMicros](10_000_000)}
 		id := createStream(t, n, "s", def)
 		a, b := sameShardTenants(t)
 		sh := shardOf(n, a)

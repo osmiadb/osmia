@@ -129,7 +129,7 @@ func TestTheRecordKeepsEachReadWithItsStatementAndObject(t *testing.T) {
 	create := begin(t, l)
 	runIn(t, create, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 	nameKey := catalog.NameKey(catalog.PublicID, "t")
-	if got := create.Reads(); len(got) != 1 || got[0].Step != 0 || got[0].Kind != keys.Name || got[0].Object != uint64(catalog.PublicID) || !bytes.Equal(got[0].Lower, nameKey) || !bytes.Equal(got[0].Upper, append(bytes.Clone(nameKey), 0)) {
+	if got := create.Reads(); len(got) != 1 || got[0].Step != 0 || got[0].Kind != keys.Name || got[0].Object != catalog.PublicID || !bytes.Equal(got[0].Lower, nameKey) || !bytes.Equal(got[0].Upper, append(bytes.Clone(nameKey), 0)) {
 		t.Errorf("the reads of CREATE TABLE are %+v, want the read of the name key %x alone", got, nameKey)
 	}
 	if n := len(create.Writes()); n != 2 {
@@ -156,7 +156,7 @@ func TestTheRecordKeepsEachReadWithItsStatementAndObject(t *testing.T) {
 		{1, key, append(bytes.Clone(key), 0)},
 	} {
 		r := got[i]
-		if r.Step != c.step || r.Kind != keys.TableRow || r.Object != uint64(tab.ID) || !bytes.Equal(r.Lower, c.lower) || !bytes.Equal(r.Upper, c.upper) {
+		if r.Step != c.step || r.Kind != keys.TableRow || r.Object != tab.ID || !bytes.Equal(r.Lower, c.lower) || !bytes.Equal(r.Upper, c.upper) {
 			t.Errorf("the read %d is %+v, want the statement %d, the rows of the table %d, and the range %x to %x", i, r, c.step, tab.ID, c.lower, c.upper)
 		}
 	}

@@ -38,15 +38,15 @@ const (
 )
 
 // pauseState returns the values of the columns state and paused_at of the
-// Consumer or the Queue id, which paused says is paused at the time at, in
-// microseconds since the Unix epoch.
-func pauseState(id catalog.ObjectID, paused bool, at int64) (state, pausedAt types.Value, err error) {
+// Consumer or the Queue id, paused at at when present.
+func pauseState(id catalog.ObjectID, at opt.Val[ids.EpochMicros]) (state, pausedAt types.Value, err error) {
+	micros, paused := at.Get()
 	if !paused {
 		return types.StringValue(consumerActive), types.Null(), nil
 	}
-	ts, ok := timeval.TimestampFromMicros(at)
+	ts, ok := timeval.TimestampFromMicros(int64(micros))
 	if !ok {
-		return types.Value{}, types.Value{}, fmt.Errorf("the object %d was paused at %d microseconds, outside the range of TIMESTAMP", id, at)
+		return types.Value{}, types.Value{}, fmt.Errorf("the object %d was paused at %d microseconds, outside the range of TIMESTAMP", id, micros)
 	}
 	return types.StringValue(consumerPaused), types.TimestampValue(ts), nil
 }
@@ -215,7 +215,7 @@ func readConsumerStats(c *Context, yield func(row systemviews.ConsumerStatsRow[t
 		if err != nil {
 			return err
 		}
-		state, pausedAt, err := pauseState(d.ID, d.Paused, d.PausedAtMicros)
+		state, pausedAt, err := pauseState(d.ID, d.PausedAt)
 		if err != nil {
 			return err
 		}
@@ -257,7 +257,7 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 			if !ok {
 				return nil
 			}
-			typeName, err := c.tenantTypeName(uint64(ct.Tenant.TypeID()))
+			typeName, err := c.tenantTypeName(ct.Tenant.TypeID())
 			if err != nil {
 				return err
 			}

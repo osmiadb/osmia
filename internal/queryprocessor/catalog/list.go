@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -119,18 +120,18 @@ func (s Scan) TenantTypeIDs() ([]ObjectID, error) {
 }
 
 // TenantTypeNames returns the name of each tenant type of the state with its
-// namespace, such as "public.org_id", by the object ID of the tenant type.
+// namespace, such as "public.org_id", by the tenant type ID of the tenant type.
 // It reads every definition, and the names of every namespace.
-func (s Scan) TenantTypeNames() (map[ObjectID]dberr.Ident, error) {
-	ids, err := s.TenantTypeIDs()
+func (s Scan) TenantTypeNames() (map[ids.TenantTypeID]dberr.Ident, error) {
+	typeIDs, err := s.TenantTypeIDs()
 	if err != nil {
 		return nil, err
 	}
-	typesMap := make(map[ObjectID]bool, len(ids))
-	for _, id := range ids {
+	typesMap := make(map[ObjectID]bool, len(typeIDs))
+	for _, id := range typeIDs {
 		typesMap[id] = true
 	}
-	names := make(map[ObjectID]dberr.Ident, len(typesMap))
+	names := make(map[ids.TenantTypeID]dberr.Ident, len(typesMap))
 	if len(typesMap) == 0 {
 		return names, nil
 	}
@@ -148,7 +149,7 @@ func (s Scan) TenantTypeNames() (map[ObjectID]dberr.Ident, error) {
 				if err != nil {
 					return err
 				}
-				names[t.ID] = dberr.Qualified(dberr.IdentOf(nsName), dberr.IdentOf(typeName))
+				names[ids.TenantTypeID(t.ID)] = dberr.Qualified(dberr.IdentOf(nsName), dberr.IdentOf(typeName))
 			}
 			return nil
 		})

@@ -330,19 +330,19 @@ func snapshotDrain(r Reader, c catalog.Reader, tn tenant.Key, now ids.EpochMicro
 	}
 	var events []catalog.ObjectID
 	for _, s := range streams {
-		if uint64(s.Schema.TenantType) == typeID {
+		if s.Schema.TenantType == typeID {
 			events = append(events, s.ID)
 		}
 	}
 	for _, q := range queues {
-		if uint64(q.Schema.TenantType) == typeID {
+		if q.Schema.TenantType == typeID {
 			events = append(events, q.ID)
 			d.consumers = append(d.consumers, &drainConsumer{id: q.ID, stream: q.ID, queue: true})
 		}
 	}
 	ofType := map[catalog.ObjectID]bool{}
 	for _, s := range streams {
-		ofType[s.ID] = uint64(s.Schema.TenantType) == typeID
+		ofType[s.ID] = s.Schema.TenantType == typeID
 	}
 	for _, cons := range consumers {
 		if !ofType[cons.Stream] {
@@ -436,14 +436,17 @@ func consumerMeta(r Reader, c *catalog.Consumer, now ids.EpochMicros) (consumerk
 	if found {
 		return consumerkey.DecodeConsumerShardMeta(v)
 	}
-	switch c.StartAt {
-	case catalog.StartLatest:
-		return consumerkey.ConsumerShardMeta{StartVisibleAt: now, LatestMode: true}, nil
-	case catalog.StartTime:
-		return consumerkey.ConsumerShardMeta{StartVisibleAt: ids.EpochMicros(c.StartAtMicros)}, nil
-	case catalog.StartEarliest:
-	}
-	return consumerkey.ConsumerShardMeta{StartVisibleAt: math.MinInt64}, nil
+	return catalog.MatchConsumerStart(c.Start, catalog.ConsumerStartCases[consumerkey.ConsumerShardMeta]{
+		Latest: func(catalog.StartLatest) consumerkey.ConsumerShardMeta {
+			return consumerkey.ConsumerShardMeta{StartVisibleAt: now, LatestMode: true}
+		},
+		Time: func(s catalog.StartTime) consumerkey.ConsumerShardMeta {
+			return consumerkey.ConsumerShardMeta{StartVisibleAt: s.At}
+		},
+		Earliest: func(catalog.StartEarliest) consumerkey.ConsumerShardMeta {
+			return consumerkey.ConsumerShardMeta{StartVisibleAt: math.MinInt64}
+		},
+	}), nil
 }
 
 // promoteDue makes the scheduled events of the tenant kt in the Stream or

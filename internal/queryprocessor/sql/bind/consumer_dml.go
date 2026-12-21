@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -128,8 +127,8 @@ func (b binder) eventTarget(name *syntax.ObjectName, stmt dberr.Msg, notFoundTyp
 	if !found || schema == nil {
 		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
 	}
-	has := b.scope.HasTenant
-	if !schema.TakesTenant(has, ids.TenantTypeID(b.scope.TenantTypeID)) {
+	typeID, has := b.scope.TenantType.Get()
+	if !schema.TakesTenant(has, typeID) {
 		what := dberr.Sprintf("of a tenant type other than the one of the transaction")
 		switch {
 		case schema.HasTenant() && !has:

@@ -24,9 +24,9 @@ import (
 // query, which the caller records with readsAcross.
 func (b binder) checkTableAccess(t *catalog.Table, full string) (across bool, err error) {
 	fullID := qualifiedIdent(full)
-	if b.scope.HasTenant {
+	if typeID, has := b.scope.TenantType.Get(); has {
 		switch {
-		case t.HasTenant() && t.TenantTypeID() != b.scope.TenantTypeID:
+		case t.HasTenant() && t.TenantTypeID() != typeID:
 			return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the TENANT KEY table %s has the tenant type %s, and the tenant of the request has another tenant type; a request with a tenant accesses only the TENANT KEY tables of its tenant type", fullID, tenantTypeIdent(t)))
 		case !t.HasTenant() && !t.Shared:
 			return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a request with a tenant ID cannot access the non-tenant table %s; send it without a tenant ID", fullID))
@@ -65,7 +65,7 @@ func tenantTypeIdent(t *catalog.Table) dberr.Ident {
 // table from a request with a tenant ID, while leaving reads of SHARED tables
 // inside subqueries or INSERT ... SELECT allowed.
 func (b binder) checkTableWriteTarget(name *syntax.ObjectName) error {
-	if !b.scope.HasTenant {
+	if !b.scope.TenantType.IsSome() {
 		return nil
 	}
 	t, schema, err := table(name, b.catalog.Uses)

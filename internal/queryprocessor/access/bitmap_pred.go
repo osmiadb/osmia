@@ -3,6 +3,7 @@ package access
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -48,7 +49,7 @@ type AllRowsPred struct {
 
 // EqPred matches <col> = Value on scalar or REF bitmap index IndexID.
 type EqPred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 	Value   types.Value
 }
@@ -57,7 +58,7 @@ type EqPred struct {
 // An empty Values slice is SQL IN (), which is FALSE for every live row
 // (including NULL).
 type InPred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 	Values  []types.Value
 }
@@ -65,14 +66,14 @@ type InPred struct {
 // InEmptyArrayPred matches has(ARRAY[], <col>) on scalar or REF bitmap index
 // IndexID: FALSE for every non-NULL row, and UNKNOWN for NULL rows.
 type InEmptyArrayPred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 }
 
 // RangePred matches Lower and Upper bounds on scalar or REF bitmap index
 // IndexID.
 type RangePred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 	Lower   []scanplan.Bound[types.Value]
 	Upper   []scanplan.Bound[types.Value]
@@ -80,19 +81,19 @@ type RangePred struct {
 
 // IsNullPred matches <col> IS NULL on bitmap index IndexID.
 type IsNullPred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 }
 
 // IsNotNullPred matches <col> IS NOT NULL on bitmap index IndexID.
 type IsNotNullPred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 }
 
 // HasPred matches has(<col>, Value) on Array bitmap index IndexID.
 type HasPred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 	Value   types.Value
 }
@@ -101,7 +102,7 @@ type HasPred struct {
 // A missing Values (opt.None) represents a SQL NULL operand (UNKNOWN on every
 // row), distinct from an empty slice (ARRAY[]).
 type HasAnyPred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 	Values  opt.Val[[]types.Value]
 }
@@ -110,7 +111,7 @@ type HasAnyPred struct {
 // A missing Values (opt.None) represents a SQL NULL operand (UNKNOWN on every
 // row), distinct from an empty slice (ARRAY[]).
 type HasAllPred struct {
-	IndexID uint32
+	IndexID ids.IndexID
 	Source  catalog.ReadSource
 	Values  opt.Val[[]types.Value]
 }

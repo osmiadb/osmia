@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -16,14 +17,14 @@ import (
 // the default one, one with every limit, and one at the lowest limits.
 func someStreams() []*Stream {
 	full := NewStream(7)
-	full.HasMaxAge, full.MaxAgeMicros = true, 7*24*3600*1_000_000
-	full.HasMaxSize, full.MaxSizeBytes = true, 10<<30
-	full.HasMaxSizePerTenant, full.MaxSizePerTenantBytes = true, math.MaxUint64
+	full.MaxAge = opt.Some[ids.DurationMicros](7 * 24 * 3600 * 1_000_000)
+	full.MaxSize = opt.Some[uint64](10 << 30)
+	full.MaxSizePerTenant = opt.Some[uint64](math.MaxUint64)
 	full.OnFull = OnFullDropOldest
 	lowest := NewStream(math.MaxUint64)
-	lowest.HasMaxAge, lowest.MaxAgeMicros = true, StreamMaxAgeMinMicros
-	lowest.HasMaxSize, lowest.MaxSizeBytes = true, StreamMaxSizeMinBytes
-	lowest.HasMaxSizePerTenant, lowest.MaxSizePerTenantBytes = true, StreamMaxSizeMinBytes
+	lowest.MaxAge = opt.Some[ids.DurationMicros](StreamMaxAgeMinMicros)
+	lowest.MaxSize = opt.Some[uint64](StreamMaxSizeMinBytes)
+	lowest.MaxSizePerTenant = opt.Some[uint64](StreamMaxSizeMinBytes)
 	return []*Stream{NewStream(5), full, lowest}
 }
 
@@ -54,12 +55,9 @@ var invalidStreams = []struct {
 }{
 	{"no object ID", func(s *Stream) { s.ID = 0 }},
 	{"no on_full", func(s *Stream) { s.OnFull = 0 }},
-	{"a max_age under one second", func(s *Stream) { s.HasMaxAge, s.MaxAgeMicros = true, StreamMaxAgeMinMicros-1 }},
-	{"a max_age with no max_age", func(s *Stream) { s.MaxAgeMicros = StreamMaxAgeMinMicros }},
-	{"a max_size under 1 MiB", func(s *Stream) { s.HasMaxSize, s.MaxSizeBytes = true, StreamMaxSizeMinBytes-1 }},
-	{"a max_size with no max_size", func(s *Stream) { s.MaxSizeBytes = StreamMaxSizeMinBytes }},
-	{"a max_size_per_tenant of 0", func(s *Stream) { s.HasMaxSizePerTenant = true }},
-	{"a max_size_per_tenant with no max_size_per_tenant", func(s *Stream) { s.MaxSizePerTenantBytes = 1 << 30 }},
+	{"a max_age under one second", func(s *Stream) { s.MaxAge = opt.Some[ids.DurationMicros](StreamMaxAgeMinMicros - 1) }},
+	{"a max_size under 1 MiB", func(s *Stream) { s.MaxSize = opt.Some[uint64](StreamMaxSizeMinBytes - 1) }},
+	{"a max_size_per_tenant of 0", func(s *Stream) { s.MaxSizePerTenant = opt.Some[uint64](0) }},
 }
 
 func TestTheCatalogRefusesAStreamThatABuildCannotUse(t *testing.T) {
@@ -85,13 +83,31 @@ func TestTheCatalogRefusesAStreamThatABuildCannotUse(t *testing.T) {
 			t.Errorf("%s: DecodeDescriptor = %+v, want an error", c.name, got)
 		}
 	}
+	for _, w := range []struct {
+		name   string
+		change func(*internalv1.StreamDescriptor)
+	}{
+		{"a max_age with no max_age", func(m *internalv1.StreamDescriptor) { m.MaxAgeMicros = StreamMaxAgeMinMicros }},
+		{"a max_size with no max_size", func(m *internalv1.StreamDescriptor) { m.MaxSizeBytes = StreamMaxSizeMinBytes }},
+		{"a max_size_per_tenant with no max_size_per_tenant", func(m *internalv1.StreamDescriptor) { m.MaxSizePerTenantBytes = 1 << 30 }},
+	} {
+		msg, err := streamMessage(NewStream(5))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.change(msg)
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: msg}})
+		if got, err := DecodeDescriptor(5, value); err == nil {
+			t.Errorf("%s: DecodeDescriptor = %+v, want an error", w.name, got)
+		}
+	}
 }
 
 func TestACloneOfAStreamChangesAlone(t *testing.T) {
 	s := someStreams()[1]
 	want := *s
 	c := s.Clone()
-	c.MaxSizeBytes = 1 << 40
+	c.MaxSize = opt.Some[uint64](1 << 40)
 	c.OnFull = OnFullReject
 	if !reflect.DeepEqual(*s, want) {
 		t.Errorf("a change of the clone changed the stream to %+v, want %+v", *s, want)
@@ -105,7 +121,7 @@ func TestACloneOfAStreamChangesAlone(t *testing.T) {
 func TestATypedStreamDecodesToTheDefinitionThatWasEncoded(t *testing.T) {
 	s := NewStream(11)
 	s.Schema = typedEvents()
-	s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes = true, StreamMaxSizeMinBytes
+	s.MaxSizePerTenant = opt.Some[uint64](StreamMaxSizeMinBytes)
 	value, err := EncodeDescriptor(s)
 	if err != nil {
 		t.Fatal(err)

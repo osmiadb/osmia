@@ -58,7 +58,7 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 	t.Helper()
 	tx := &unsettledPageTxn{pageTestTxn: newPageTestTxn(c), events: map[uint64][]byte{}}
 	if id, ok := kt.ID(); ok {
-		tn, err := tenant.Parse(uint64(kt.TypeID()), id, "the tenant")
+		tn, err := tenant.Parse(kt.TypeID(), id, "the tenant")
 		if err != nil {
 			t.Fatal(err)
 		}

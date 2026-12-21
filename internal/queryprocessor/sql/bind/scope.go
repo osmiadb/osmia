@@ -540,12 +540,14 @@ func (r *relation) linkList() []*catalog.Link {
 	return out
 }
 
-// linkColumn returns the position among the columns of r of the column id
-// of a LINK of r. found is false when r has no such column.
-func (r *relation) linkColumn(id catalog.ColumnID) (pos int, found bool) {
+// linkColumn returns the column position in the table or event schema of r,
+// and the position among the columns of r, of the column id of a LINK of r.
+// found is false when r has no such column.
+func (r *relation) linkColumn(id catalog.ColumnID) (colPos catalog.ColPos, slot int, found bool) {
 	if r.events != nil {
-		pos, found = r.events.ColumnIndex(id)
-		return r.eventBase + pos, found
+		p, ok := r.events.ColumnIndex(id)
+		return p, r.eventBase + int(p), ok
 	}
-	return r.table.ColumnIndex(id)
+	p, ok := r.table.ColumnIndex(id)
+	return p, int(p), ok
 }

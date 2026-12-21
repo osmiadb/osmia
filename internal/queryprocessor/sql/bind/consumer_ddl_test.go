@@ -25,7 +25,7 @@ func newStreamsCatalog() streamsCatalog {
 		Stream:         2,
 		StreamSchema:   "public",
 		StreamName:     "jobs",
-		StartAt:        catalog.StartEarliest,
+		Start:          catalog.StartEarliest{},
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 	}
 	orders := catalog.NewStream(6)
@@ -77,7 +77,7 @@ func TestABareConsumerTakesTheInflightOfItsStream(t *testing.T) {
 			t.Fatalf("bind %q: %v", x.sql, err)
 		}
 		def := s.(*CreateConsumer).Def
-		if def.StartAt != catalog.StartLatest || def.MaxInflight != x.maxInflight || def.MaxInflightPerTenant != x.perTenant {
+		if def.Start != (catalog.StartLatest{}) || def.MaxInflight != x.maxInflight || def.MaxInflightPerTenant != x.perTenant {
 			t.Errorf("bind %q = %+v, want LATEST, max_inflight %+v, and max_inflight_per_tenant %+v", x.sql, def, x.maxInflight, x.perTenant)
 		}
 	}
@@ -106,8 +106,7 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 		Stream:         3,
 		StreamSchema:   "public",
 		StreamName:     "log",
-		StartAt:        catalog.StartTime,
-		StartAtMicros:  2_000_000,
+		Start:          catalog.StartTime{At: 2_000_000},
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 	}
 	if got := *s.(*CreateConsumer).Def; got != want {

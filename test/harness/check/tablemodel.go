@@ -111,7 +111,7 @@ func (b *batchRun) setAutoIncrement(s *syntax.SetAutoIncrement, params []history
 	if n == 0 {
 		return nil
 	}
-	key, err := CounterKey(t, pos, b.tenant)
+	key, err := CounterKey(t, int(pos), b.tenant)
 	if err != nil {
 		return err
 	}
@@ -288,8 +288,8 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 		}
 		pe.sameTen = ch.old != nil && ch.new != nil
 		if pe.sameTen && t.HasTenant() {
-			_, oldKt, _, oerr := tablekey.DecodeTableRowPrefix(pe.oldRawKey, ids.TenantTypeID(t.TenantTypeID()))
-			_, newKt, _, nerr := tablekey.DecodeTableRowPrefix(pe.newRawKey, ids.TenantTypeID(t.TenantTypeID()))
+			_, oldKt, _, oerr := tablekey.DecodeTableRowPrefix(pe.oldRawKey, t.TenantTypeID())
+			_, newKt, _, nerr := tablekey.DecodeTableRowPrefix(pe.newRawKey, t.TenantTypeID())
 			if oerr != nil || nerr != nil {
 				return errors.Join(oerr, nerr)
 			}
@@ -342,7 +342,7 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 					b.expectedRowIDs[string(newRawKey)] = newRowID
 				}
 			} else {
-				_, kt, _, kerr := tablekey.DecodeTableRowPrefix(newRawKey, ids.TenantTypeID(t.TenantTypeID()))
+				_, kt, _, kerr := tablekey.DecodeTableRowPrefix(newRawKey, t.TenantTypeID())
 				if kerr == nil {
 					if ctrKey, cerr := tablekey.RowIdCounterKey(t.ID, kt); cerr == nil {
 						b.rowIDCounters[string(ctrKey)] = true
@@ -466,7 +466,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			}) {
 				continue
 			}
-			_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
+			_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
 			if err != nil {
 				continue
 			}
@@ -478,7 +478,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			if sr.rowID == 0 || b.ch.rowTables[rawKey] != t {
 				continue
 			}
-			_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(rawKey), ids.TenantTypeID(t.TenantTypeID()))
+			_, kt, _, err := tablekey.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
 			if err != nil {
 				continue
 			}
@@ -495,7 +495,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			if written || !bytes.HasPrefix([]byte(k), keys.RowIdMap.Tag()) {
 				continue
 			}
-			tid, kt, rid, err := tablekey.DecodeRowIdMapKey([]byte(k), ids.TenantTypeID(t.TenantTypeID()))
+			tid, kt, rid, err := tablekey.DecodeRowIdMapKey([]byte(k), t.TenantTypeID())
 			if err != nil || catalog.ObjectID(tid) != t.ID || rid == 0 {
 				continue
 			}
@@ -512,7 +512,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			slices.Sort(b.newRowIDs[tk])
 		}
 	}
-	_, kt, _, err := tablekey.DecodeTableRowPrefix(rawRowKey, ids.TenantTypeID(t.TenantTypeID()))
+	_, kt, _, err := tablekey.DecodeTableRowPrefix(rawRowKey, t.TenantTypeID())
 	if err != nil {
 		return 0, false
 	}
@@ -558,7 +558,7 @@ func rowIDEntries(tbl access.Table, typed []types.Value, rawKey []byte, rowID ui
 	if catalog.HasBitmapIndexes(tbl.Def) {
 		return tbl.BitmapRowEntries(typed, ids.RowID(rowID))
 	}
-	_, kt, pk, err := tablekey.DecodeTableRowPrefix(rawKey, ids.TenantTypeID(tbl.Def.TenantTypeID()))
+	_, kt, pk, err := tablekey.DecodeTableRowPrefix(rawKey, tbl.Def.TenantTypeID())
 	if err != nil {
 		return access.BitmapRowEntries{}, err
 	}
@@ -711,7 +711,7 @@ func equalNumbers(m *txModel, numbers map[string][]history.Value) bool {
 			tenants[text][tn] = true
 		}
 		for _, tn := range m.tenantsOf(t) {
-			key, err := CounterKey(t, pos, tn)
+			key, err := CounterKey(t, int(pos), tn)
 			if err != nil {
 				continue
 			}

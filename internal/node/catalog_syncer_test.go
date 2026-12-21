@@ -272,7 +272,7 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 // stream with the default settings.
 func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
 	return &catalog.Consumer{
-		ID: id, Stream: stream, StreamSchema: "public", StreamName: "s", StartAt: catalog.StartLatest,
+		ID: id, Stream: stream, StreamSchema: "public", StreamName: "s", Start: catalog.StartLatest{},
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
 		},
@@ -298,7 +298,7 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 		c := consumerDef()
 		c.ID, c.Stream, c.StreamSchema, c.StreamName = id, stream.ID, catalog.PublicName, "jobs"
 		if paused {
-			c.Paused, c.PausedAtMicros = true, 1
+			c.PausedAt = opt.Some[ids.EpochMicros](1)
 		}
 		return &c
 	}
@@ -306,7 +306,7 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 		q := testQueueDef()
 		q.ID = id
 		if paused {
-			q.Paused, q.PausedAtMicros = true, 1
+			q.PausedAt = opt.Some[ids.EpochMicros](1)
 		}
 		return &q
 	}

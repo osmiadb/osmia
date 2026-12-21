@@ -31,7 +31,7 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	stream := catalog.NewStream(10)
 	s.object(t, catalog.PublicID, "jobs", stream)
 	w := &catalog.Consumer{
-		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartLatest,
+		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", Start: catalog.StartLatest{},
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			AckWait: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000,
 			DeadLetterMaxSize: opt.Some[uint64](1 << 20),
@@ -151,9 +151,8 @@ func TestTheStatsOfAPausedConsumerHaveItsPausedTime(t *testing.T) {
 		Stream:               10,
 		StreamSchema:         "public",
 		StreamName:           "jobs",
-		StartAt:              catalog.StartLatest,
-		Paused:               true,
-		PausedAtMicros:       now.Add(-time.Minute).UnixMicro(),
+		Start:                catalog.StartLatest{},
+		PausedAt:             opt.Some(ids.EpochMicrosOf(now.Add(-time.Minute))),
 		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000, DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4)},
 	}
@@ -164,7 +163,7 @@ func TestTheStatsOfAPausedConsumerHaveItsPausedTime(t *testing.T) {
 	if len(got) != 1 || !strings.HasPrefix(got[0], "'public' | 'w' | 'public' | 'jobs' | 'PAUSED' | TIMESTAMP 940000000 µs | ") {
 		t.Errorf("system.consumer_stats of a paused consumer = %q, want PAUSED at its paused time", got)
 	}
-	w.PausedAtMicros = math.MaxInt64
+	w.PausedAt = opt.Some[ids.EpochMicros](math.MaxInt64)
 	s.object(t, catalog.PublicID, "w", w)
 	if err := Read(systemviews.ConsumerStats, s.context(t, ""), func([]types.Value) error { return nil }); err == nil {
 		t.Error("system.consumer_stats of a consumer paused outside the range of TIMESTAMP has no error")

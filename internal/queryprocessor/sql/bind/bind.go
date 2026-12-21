@@ -112,6 +112,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -137,18 +138,19 @@ type Catalog struct {
 	Snapshot catalog.Reader
 }
 
-// TenantScope is what bind knows of the tenant of a request: whether the
-// request has a tenant, and the ID of its tenant type. It has no tenant ID.
+// TenantScope is what bind knows of the tenant of a request: the ID of its
+// tenant type when the request has a tenant. It has no tenant ID.
 type TenantScope struct {
-	HasTenant    bool
-	TenantTypeID uint64
+	TenantType opt.Val[ids.TenantTypeID]
 }
 
 // ScopeOf returns the TenantScope of the tenant tn, the zero TenantScope for
 // the zero Key.
 func ScopeOf(tn tenant.Key) TenantScope {
-	_, has := tn.Get()
-	return TenantScope{HasTenant: has, TenantTypeID: tn.TypeID()}
+	if _, has := tn.Get(); !has {
+		return TenantScope{}
+	}
+	return TenantScope{TenantType: opt.Some(tn.TypeID())}
 }
 
 // Request is what the request of a statement gives to bind.
@@ -696,7 +698,7 @@ func (b binder) useTable(name *syntax.ObjectName) (Table, error) {
 	b.readsAcross(across)
 	return Table{
 		TableRef: catalog.TableRef{Def: t, Name: full, NameIdent: qualifiedIdent(full)},
-		Scoped:   b.scope.HasTenant,
+		Scoped:   b.scope.TenantType.IsSome(),
 		Schema:   schema,
 		Object:   name.Name.Name,
 		As:       name.Name.Name,

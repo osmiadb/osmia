@@ -172,8 +172,8 @@ func TestReadQueueTenantsFindsEachTenantOnce(t *testing.T) {
 			if _, dup := got[name]; dup {
 				t.Errorf("the tenant %s has two rows", name)
 			}
-			if qt.Events.Tenant != name || !qt.Events.HasTenant {
-				t.Errorf("the events of the tenant %s name the tenant %q", name, qt.Events.Tenant)
+			if kt, ok := qt.Events.Tenant.Get(); !ok || kt != qt.Tenant {
+				t.Errorf("the events of the tenant %s name the tenant %+v", name, qt.Events.Tenant)
 			}
 			got[name] = qt
 			return nil

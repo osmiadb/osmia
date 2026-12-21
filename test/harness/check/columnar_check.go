@@ -276,7 +276,7 @@ func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[s
 	}
 	span := tablekey.ColumnarWatermarkGroupSpan(id)
 	err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
-		_, tn, err := tablekey.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(typeID))
+		_, tn, err := tablekey.DecodeColumnarWatermarkKey(key, typeID)
 		if err != nil {
 			return err
 		}
@@ -366,7 +366,7 @@ func checkTableProjection(v *statemachine.View, def *catalog.Table, parts map[[s
 			return nil, err
 		}
 		err = v.Scan(lower, upper, func(key, pk []byte) error {
-			_, _, rowID, err := tablekey.DecodeRowIdMapKey(key, ids.TenantTypeID(typeID))
+			_, _, rowID, err := tablekey.DecodeRowIdMapKey(key, typeID)
 			if err != nil {
 				return err
 			}

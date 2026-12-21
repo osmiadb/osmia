@@ -393,7 +393,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				out, err = fallback(p.Source)
 				return err
 			}
-			out = access.EqPred{IndexID: p.Key.ID, Source: p.Source, Value: v}
+			out = access.EqPred{IndexID: p.IndexID, Source: p.Source, Value: v}
 			return nil
 		},
 		In: func(p *plan.InPred) error {
@@ -411,7 +411,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			out = access.InPred{IndexID: p.IndexID, Source: p.Source, Values: vs}
 			return nil
 		},
 		InQuery: func(p *plan.InQueryPred) error {
@@ -428,7 +428,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			out = access.InPred{IndexID: p.IndexID, Source: p.Source, Values: vs}
 			return nil
 		},
 		TupleInQuery: func(p *plan.TupleInQueryPred) error {
@@ -462,11 +462,11 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				out = arithLeaf(p, lo, hi, left, env)
 				return nil
 			}
-			out = access.RangePred{IndexID: p.Key.ID, Source: p.Source, Lower: lo, Upper: hi}
+			out = access.RangePred{IndexID: p.IndexID, Source: p.Source, Lower: lo, Upper: hi}
 			return nil
 		},
 		IsNull: func(p *plan.IsNullPred) error {
-			out = access.IsNullPred{IndexID: p.Key.ID, Source: p.Source}
+			out = access.IsNullPred{IndexID: p.IndexID, Source: p.Source}
 			return nil
 		},
 		Has: func(p *plan.HasPred) error {
@@ -475,7 +475,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				out, err = fallback(p.Source)
 				return err
 			}
-			out = access.HasPred{IndexID: p.Key.ID, Source: p.Source, Value: v}
+			out = access.HasPred{IndexID: p.IndexID, Source: p.Source, Value: v}
 			return nil
 		},
 		HasAny: func(p *plan.HasAnyPred) error {
@@ -485,7 +485,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				return err
 			}
 			if v.IsNull() {
-				out = access.HasAnyPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.None[[]types.Value]()}
+				out = access.HasAnyPred{IndexID: p.IndexID, Source: p.Source, Values: opt.None[[]types.Value]()}
 				return nil
 			}
 			vs := v.Elems()
@@ -494,7 +494,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.HasAnyPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.Some(vs)}
+			out = access.HasAnyPred{IndexID: p.IndexID, Source: p.Source, Values: opt.Some(vs)}
 			return nil
 		},
 		HasAll: func(p *plan.HasAllPred) error {
@@ -504,7 +504,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				return err
 			}
 			if v.IsNull() {
-				out = access.HasAllPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.None[[]types.Value]()}
+				out = access.HasAllPred{IndexID: p.IndexID, Source: p.Source, Values: opt.None[[]types.Value]()}
 				return nil
 			}
 			vs := v.Elems()
@@ -513,7 +513,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.HasAllPred{IndexID: p.Key.ID, Source: p.Source, Values: opt.Some(vs)}
+			out = access.HasAllPred{IndexID: p.IndexID, Source: p.Source, Values: opt.Some(vs)}
 			return nil
 		},
 		NotDistinct: func(p *plan.NotDistinctPred) error {
@@ -547,12 +547,12 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 				return err
 			}
 			if v.IsNull() {
-				out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: []types.Value{types.Null()}}
+				out = access.InPred{IndexID: p.IndexID, Source: p.Source, Values: []types.Value{types.Null()}}
 				return nil
 			}
 			vs := v.Elems()
 			if len(vs) == 0 {
-				out = access.InEmptyArrayPred{IndexID: p.Key.ID, Source: p.Source}
+				out = access.InEmptyArrayPred{IndexID: p.IndexID, Source: p.Source}
 				return nil
 			}
 			if len(vs) > 1 {
@@ -560,7 +560,7 @@ func (r *run) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bi
 					return err
 				}
 			}
-			out = access.InPred{IndexID: p.Key.ID, Source: p.Source, Values: vs}
+			out = access.InPred{IndexID: p.IndexID, Source: p.Source, Values: vs}
 			return nil
 		},
 		PK: func(p *plan.PKPred) error {
@@ -641,7 +641,7 @@ func tupleInQueryLeaf(p *plan.TupleInQueryPred, env *bind.Env, acct func() *acco
 		return fallback(first.Source)
 	}
 	if len(vs) == 0 {
-		return access.InPred{IndexID: first.Key.ID, Source: first.Source}, nil
+		return access.InPred{IndexID: first.IndexID, Source: first.Source}, nil
 	}
 	if len(vs) > 1 {
 		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
@@ -653,7 +653,7 @@ func tupleInQueryLeaf(p *plan.TupleInQueryPred, env *bind.Env, acct func() *acco
 		fs := v.Fields()
 		ands := make([]access.BitmapPredicate, len(p.Cols))
 		for j, col := range p.Cols {
-			ands[j] = access.EqPred{IndexID: col.Key.ID, Source: col.Source, Value: fs[col.TupleAt]}
+			ands[j] = access.EqPred{IndexID: col.IndexID, Source: col.Source, Value: fs[col.TupleAt]}
 		}
 		ors[i] = ands[0]
 		if len(ands) > 1 {
@@ -1012,14 +1012,14 @@ func matchKeyPred(p access.BitmapPredicate, key catalog.Key) (access.KeyMatch, b
 	var out access.KeyMatch
 	ok := access.MatchBitmapPredicate(p, access.BitmapPredicateCases[bool]{
 		PK: func(p access.PKPred) bool {
-			if key.Kind != catalog.PrimaryKeyKind {
+			if key.Kind() != catalog.PrimaryKeyKind {
 				return false
 			}
 			out = p.Match
 			return true
 		},
 		Unique: func(p access.UniquePred) bool {
-			if key.Kind != catalog.UniqueKeyKind || p.Key != key {
+			if key.Kind() != catalog.UniqueKeyKind || p.Key != key {
 				return false
 			}
 			out = p.Match
@@ -1323,7 +1323,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		hop := r.accessLinkHop(clo.Hop)
 		opts := access.CrossLinkPageOptions{
 			Hop:              hop,
-			OrderIndexID:     clo.OrderKey.ID,
+			OrderIndexID:     clo.OrderIndexID,
 			Desc:             clo.Desc,
 			NullsFirst:       clo.NullsFirst,
 			PKDesc:           bp.OrderPKDesc,
@@ -1390,7 +1390,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	keyRange := access.Range{Key: bp.OrderKey}
 	// wholeKey is true when the scan reads each live row: no range narrows
 	// the order of the primary key.
-	wholeKey := bp.OrderKey.Kind == catalog.PrimaryKeyKind
+	wholeKey := bp.OrderKey.Kind() == catalog.PrimaryKeyKind
 	if bp.OrderByKey {
 		r, empty, rest := splitTopLevelKeyRange(localWhere, bp.OrderKey)
 		if empty {
@@ -1422,7 +1422,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		case where != nil || len(lazyLinks) > 0 || bp.OrderByKey:
 			o.Where = where
 		case localWhere != nil || len(semis) > 0:
-			o.OrderByKey, o.KeyRange, o.KeySource = true, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, rowSource
+			o.OrderByKey, o.KeyRange, o.KeySource = true, access.Range{Key: catalog.PKKey()}, rowSource
 		default:
 			// A run that omits each term of WHERE reads every live row.
 			o.Where = access.AllRowsPred{Source: rowSource}
@@ -1433,14 +1433,14 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	// the primary key for a scan in another order, up to the cutoff of a
 	// page: the candidates are the same in each order.
 	rows := scanCount(func(tx access.Reader, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
-		rng, src := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, rowSource
+		rng, src := access.Range{Key: catalog.PKKey()}, rowSource
 		if bp.OrderByKey {
 			rng = keyRange
 			if bp.OrderSource != nil {
 				src = bp.OrderSource
 			}
 		}
-		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind == catalog.UniqueKeyKind}
+		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind() == catalog.UniqueKeyKind}
 		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, opts, func(access.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})

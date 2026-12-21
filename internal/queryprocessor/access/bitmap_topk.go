@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -60,7 +61,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		}
 	default:
 		for _, c := range s.cols {
-			if err := s.tx.RecordReadReverseBitmap(c.src, ids.ObjectID(s.tableID), c.spec.id, s.kt, bm); err != nil {
+			if err := s.tx.RecordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, bm); err != nil {
 				return err
 			}
 		}
@@ -170,12 +171,11 @@ type selector struct {
 	fixed bool
 	err   error
 	// rawAfter is the value of after on the first column of cols, and
-	// rawWorst that of the worst candidate of a full heap once worstSet is
-	// true, for the comparisons of rawSkips.
-	rawAfter           rawKey
-	hasAfter           bool
-	rawWorst           rawKey
-	hasWorst, worstSet bool
+	// rawWorst holds the cached value of the worst candidate of a full heap
+	// (outer None before computation, inner None when no raw key exists), for
+	// the comparisons of rawSkips.
+	rawAfter opt.Val[rawKey]
+	rawWorst opt.Val[opt.Val[rawKey]]
 }
 
 // selectTop selects the first candidates of bm past the boundary and after,
@@ -192,7 +192,9 @@ func (s *orderScan) selectTop(bm *bitmap.RoaringBitmap, g *orderGroup, capacity 
 		}
 	}
 	if after != nil && len(sel.cols) > 0 {
-		sel.rawAfter, sel.hasAfter = rawKeyOf(sel.cols[0], after.vals[0])
+		if rk, ok := rawKeyOf(sel.cols[0], after.vals[0]); ok {
+			sel.rawAfter = opt.Some(rk)
+		}
 	}
 	out, err := sel.run(bm)
 	if err != nil {
@@ -220,7 +222,7 @@ func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 		e := &out[i]
 		if e.pk != nil {
 			// The heap holds the primary key, and charged it.
-			mapKey, err := tablekey.RowIdMapKey(ids.ObjectID(s.tableID), s.kt, e.rid)
+			mapKey, err := tablekey.RowIdMapKey(s.tableID, s.kt, e.rid)
 			if err != nil {
 				return nil, err
 			}
@@ -344,7 +346,7 @@ func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid ids.RowI
 // its 0x01 entry, without a record of a read: the scan records the reverse
 // bitmap read of the candidates.
 func (s *orderScan) reverseValue(c orderCol, rid ids.RowID) ([]byte, error) {
-	key, err := tablekey.BitmapReverseKey(ids.ObjectID(s.tableID), c.spec.id, s.kt, rid)
+	key, err := tablekey.BitmapReverseKey(s.tableID, c.spec.id, s.kt, rid)
 	if err != nil {
 		return nil, err
 	}
@@ -481,11 +483,11 @@ func (sel *selector) consider(rid ids.RowID, vals [][]byte) error {
 		e.size = size
 		sel.heap = append(sel.heap, e)
 		sel.up(len(sel.heap) - 1)
-		sel.worstSet = false
+		sel.rawWorst = opt.None[opt.Val[rawKey]]()
 	case sel.cmp(&e, &sel.heap[0]) < 0:
 		sel.heap[0] = e
 		sel.down(0)
-		sel.worstSet = false
+		sel.rawWorst = opt.None[opt.Val[rawKey]]()
 	}
 	return sel.err
 }
@@ -576,22 +578,26 @@ func cmpBool(a, b bool) int {
 // charge, so the scan skips it before it encodes its values.
 func (sel *selector) rawSkips(v *colpart.Vec, i int) bool {
 	c := sel.cols[0]
-	if sel.hasAfter {
-		if r, ok := rawCmp(c, v, i, sel.rawAfter); ok && r < 0 {
+	if after, ok := sel.rawAfter.Get(); ok {
+		if r, ok := rawCmp(c, v, i, after); ok && r < 0 {
 			return true
 		}
 	}
 	if !sel.fixed || sel.capacity == 0 || len(sel.heap) < sel.capacity {
 		return false
 	}
-	if !sel.worstSet {
-		sel.rawWorst, sel.hasWorst = rawKeyOf(c, sel.heap[0].vals[0])
-		sel.worstSet = true
+	cached, set := sel.rawWorst.Get()
+	if !set {
+		if rk, ok := rawKeyOf(c, sel.heap[0].vals[0]); ok {
+			cached = opt.Some(rk)
+		}
+		sel.rawWorst = opt.Some(cached)
 	}
-	if !sel.hasWorst {
+	worst, ok := cached.Get()
+	if !ok {
 		return false
 	}
-	r, ok := rawCmp(c, v, i, sel.rawWorst)
+	r, ok := rawCmp(c, v, i, worst)
 	return ok && r > 0
 }
 

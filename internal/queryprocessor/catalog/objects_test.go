@@ -207,16 +207,16 @@ func TestTheLimitsOfAnObjectAreThoseOfItsDefinition(t *testing.T) {
 	if got := s.Limits(); got != (Limits{}) {
 		t.Errorf("the limits of a stream with none = %+v, want none", got)
 	}
-	s.HasMaxAge, s.MaxAgeMicros = true, StreamMaxAgeMinMicros
-	s.HasMaxSize, s.MaxSizeBytes = true, 2<<20
-	s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes = true, 1<<20
+	s.MaxAge = opt.Some[ids.DurationMicros](StreamMaxAgeMinMicros)
+	s.MaxSize = opt.Some[uint64](2 << 20)
+	s.MaxSizePerTenant = opt.Some[uint64](1 << 20)
 	s.OnFull = OnFullDropOldest
 	want := Limits{MaxAge: opt.Some[ids.DurationMicros](StreamMaxAgeMinMicros), MaxSize: opt.Some[uint64](2 << 20), MaxSizePerTenant: opt.Some[uint64](1 << 20), DropOldest: true}
 	if got := s.Limits(); got != want {
 		t.Errorf("the limits of a stream = %+v, want %+v", got, want)
 	}
 	q := newQueue(2)
-	q.HasMaxSize, q.MaxSizeBytes = true, 3<<20
+	q.MaxSize = opt.Some[uint64](3 << 20)
 	if got, want := q.Limits(), (Limits{MaxSize: opt.Some[uint64](3 << 20), IsQueue: true}); got != want {
 		t.Errorf("the limits of a queue = %+v, want %+v", got, want)
 	}

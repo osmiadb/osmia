@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -66,7 +67,7 @@ type ShardRouter interface {
 	DataShards() []Shard
 	// ShardForTenant returns the Data Shard that owns the tenant ID tenantID
 	// of the tenant type typeID.
-	ShardForTenant(typeID uint64, tenantID string) (Shard, error)
+	ShardForTenant(typeID ids.TenantTypeID, tenantID string) (Shard, error)
 	// MetaCatalogVersion returns Meta's current committed catalog version.
 	MetaCatalogVersion(ctx context.Context) (logentry.LSN, error)
 	// CatchUpCatalog validates minVersion against Meta's committed catalog
@@ -85,13 +86,12 @@ type ShardRouter interface {
 // OutboxDrop is what a DROP OUTBOX discards: the undelivered events of
 // EMIT ASYNC INTO of the sender Tenant for FROM, or for the receiver Tenant
 // for TO (To is true), and only those to the Stream or the Queue Target
-// when HasTarget is true. keyspace.NoTenant is the Global Shard as a
-// sender, and the Streams and the Queues without TENANT KEY as a receiver.
+// when Target is set. keyspace.NoTenant is the Global Shard as a sender,
+// and the Streams and the Queues without TENANT KEY as a receiver.
 type OutboxDrop struct {
-	To        bool
-	Tenant    keyspace.Tenant
-	HasTarget bool
-	Target    uint64
+	To     bool
+	Tenant keyspace.Tenant
+	Target opt.Val[ids.ObjectID]
 }
 
 // ShardDiscardCount is the number of the events that a DROP OUTBOX
@@ -117,10 +117,12 @@ type singleShardRouter struct {
 	shard singleShard
 }
 
-func (r singleShardRouter) Meta() Shard                                  { return r.shard }
-func (r singleShardRouter) Global() Shard                                { return r.shard }
-func (r singleShardRouter) DataShards() []Shard                          { return []Shard{r.shard} }
-func (r singleShardRouter) ShardForTenant(uint64, string) (Shard, error) { return r.shard, nil }
+func (r singleShardRouter) Meta() Shard         { return r.shard }
+func (r singleShardRouter) Global() Shard       { return r.shard }
+func (r singleShardRouter) DataShards() []Shard { return []Shard{r.shard} }
+func (r singleShardRouter) ShardForTenant(ids.TenantTypeID, string) (Shard, error) {
+	return r.shard, nil
+}
 
 func (r singleShardRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
 	lsn, err := r.shard.reader.readLSN(ctx)

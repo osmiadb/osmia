@@ -201,7 +201,7 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 			return t, nil
 		}
 		prefix := append(slices.Clip(rowsStart), enc...)
-		_, tn, _, err := tablekey.DecodeTableRowPrefix(prefix, ids.TenantTypeID(typeID))
+		_, tn, _, err := tablekey.DecodeTableRowPrefix(prefix, typeID)
 		if err != nil {
 			return nil, diskerr.Corrupted(err)
 		}
@@ -261,7 +261,7 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 	}
 	span := tablekey.ColumnarWatermarkGroupSpan(id)
 	err = v.Scan(span.Start, span.End, func(key, _ []byte) error {
-		_, tn, err := tablekey.DecodeColumnarWatermarkKey(key, ids.TenantTypeID(typeID))
+		_, tn, err := tablekey.DecodeColumnarWatermarkKey(key, typeID)
 		if err != nil {
 			return diskerr.Corrupted(err)
 		}
@@ -291,7 +291,7 @@ func verifyTable(v *statemachine.View, id ids.ObjectID, out *ProjectionCheck) er
 		var r colpart.Row
 		present := make([]bool, len(cols))
 		err = v.Scan(lower, upper, func(mapKey, pk []byte) error {
-			_, _, rowID, err := tablekey.DecodeRowIdMapKey(mapKey, ids.TenantTypeID(typeID))
+			_, _, rowID, err := tablekey.DecodeRowIdMapKey(mapKey, typeID)
 			if err != nil {
 				return diskerr.Corrupted(err)
 			}

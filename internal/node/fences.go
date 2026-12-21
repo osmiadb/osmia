@@ -33,7 +33,7 @@ import (
 // last entry of its shard. It fails when the node does not lead the shard
 // of the tenant.
 func (n *Node) LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (keyspace.TenantFence, bool, error) {
-	sh, err := n.router.ShardForTenant(uint64(typeID), tenantID)
+	sh, err := n.router.ShardForTenant(typeID, tenantID)
 	if err != nil {
 		return keyspace.TenantFence{}, false, err
 	}
@@ -113,7 +113,7 @@ func (n *Node) tenantFenced(tn tenant.Key, fenceID [16]byte) error {
 	if err = errors.Join(err, v.Close()); err != nil {
 		return err
 	}
-	typeName, ok := names[catalog.ObjectID(tn.TypeID())]
+	typeName, ok := names[tn.TypeID()]
 	if !ok {
 		return errors.New("the tenant type of a fenced tenant has no name in the catalog")
 	}

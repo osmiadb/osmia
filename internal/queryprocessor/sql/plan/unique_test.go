@@ -126,8 +126,9 @@ func TestAUniqueConstraintNarrowsAReadOfIndexes(t *testing.T) {
 	}
 	walk(bp.Where)
 	type leaf struct {
-		name      string
-		pos, cols int
+		name string
+		pos  catalog.ColPos
+		cols int
 	}
 	var got []leaf
 	for _, e := range leaves {
@@ -444,7 +445,7 @@ func TestAnOrderOfAUniqueConstraintEndsWithColumnsOfAKey(t *testing.T) {
 			t.Fatal(err)
 		}
 		bp := Scans(Build(bound.Statement))[0].Bitmap
-		got := bp != nil && bp.OrderByKey && bp.OrderKey.Kind == catalog.UniqueKeyKind
+		got := bp != nil && bp.OrderByKey && bp.OrderKey.Kind() == catalog.UniqueKeyKind
 		if got != c.unique {
 			t.Errorf("%s reads in the order of a UNIQUE constraint: %v, want %v", c.sql, got, c.unique)
 		}

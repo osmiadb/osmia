@@ -1354,7 +1354,7 @@ func (c *cowMultiFuzzCluster) execTenant(tb testing.TB, tnStr string, steps ...S
 	if err != nil {
 		tb.Fatal(err)
 	}
-	sh, err := c.router.ShardForTenant(tkStringID(tb, c.query), tnStr)
+	sh, err := c.router.ShardForTenant(ids.TenantTypeID(tkStringID(tb, c.query)), tnStr)
 	if err != nil {
 		tb.Fatal(err)
 	}

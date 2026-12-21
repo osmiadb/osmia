@@ -29,12 +29,10 @@ type settlement struct {
 	Action  statements.Kind
 	Target  bind.EventTarget
 	Receipt string
-	// HasDelay and Delay are the DELAY of a NAK or a DEFER, and HasReason
-	// and Reason the REASON of a NAK, a DEFER, or a TERM.
-	HasDelay  bool
-	Delay     timeval.Interval
-	HasReason bool
-	Reason    string
+	// Delay is the DELAY of a NAK or a DEFER, and Reason the REASON of a
+	// NAK, a DEFER, or a TERM.
+	Delay  opt.Val[timeval.Interval]
+	Reason opt.Val[string]
 }
 
 // settle runs the plan p of an ACK, a NAK, a DEFER, or a TERM, which
@@ -50,7 +48,7 @@ func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 		}
 		switch {
 		case !v.IsNull():
-			s.HasDelay, s.Delay = true, v.AsInterval()
+			s.Delay = opt.Some(v.AsInterval())
 		case p.Action == statements.Defer:
 			return dberr.New(reasons.InvalidValue, "the DELAY of DEFER is NULL; DEFER takes the time until the next delivery")
 		}
@@ -61,7 +59,7 @@ func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 			return err
 		}
 		if !v.IsNull() {
-			s.HasReason, s.Reason = true, v.AsString()
+			s.Reason = opt.Some(v.AsString())
 		}
 	}
 	receipt, err := p.Receipt.Eval(nil, env)
@@ -91,11 +89,11 @@ func (r *writeRun) settle(p *plan.Settle, env *bind.Env) error {
 // retention of a Stream, so the settlement counts in the writes of tx the
 // most that it writes on that Stream.
 func settleReceipt(tx Txn, s settlement) error {
-	switch {
-	case s.HasDelay && (s.Delay.Micros() < 0 || s.Delay.Micros() > commitrequest.MaxNakDelayMicros):
+	if delay, ok := s.Delay.Get(); ok && (delay.Micros() < 0 || delay.Micros() > commitrequest.MaxNakDelayMicros) {
 		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the DELAY of %s is outside the range from 0 to 24 hours", dberr.IdentOf(s.Action)))
-	case s.HasReason && len(s.Reason) > commitrequest.MaxReasonBytes:
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the REASON has %d bytes, more than the limit of %d bytes", len(s.Reason), commitrequest.MaxReasonBytes))
+	}
+	if reason, ok := s.Reason.Get(); ok && len(reason) > commitrequest.MaxReasonBytes {
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the REASON has %d bytes, more than the limit of %d bytes", len(reason), commitrequest.MaxReasonBytes))
 	}
 	rc, err := streamkey.DecodeReceipt(s.Receipt)
 	if err != nil {
@@ -113,12 +111,10 @@ func settleReceipt(tx Txn, s settlement) error {
 	op := commitrequest.ConsumerSettle{
 		Stream: s.Target.Stream, Consumer: rc.ObjectID, Tenant: rc.Tenant,
 		EventID: rc.EventID, SeekEpoch: uint64(rc.SeekEpoch), Token: rc.Token.Raw(),
+		Reason: s.Reason,
 	}
-	if s.HasDelay {
-		op.Delay = opt.Some(ids.DurationMicros(s.Delay.Micros()))
-	}
-	if s.HasReason {
-		op.Reason = opt.Some(s.Reason)
+	if delay, ok := s.Delay.Get(); ok {
+		op.Delay = opt.Some(ids.DurationMicros(delay.Micros()))
 	}
 	switch s.Action {
 	case statements.Ack:
@@ -225,8 +221,11 @@ func deadLetterRange(k plan.DeadLetterKeys, left []types.Value, env *bind.Env) (
 		switch {
 		case empty:
 			return rng, false
-		case ok && (!rng.HasLower || v.time > rng.Lower):
-			rng.HasLower, rng.Lower = true, v.time
+		case ok:
+			at := ids.EpochMicros(v.time)
+			if prev, has := rng.Lower.Get(); !has || at > prev {
+				rng.Lower = opt.Some(at)
+			}
 		}
 	}
 	for _, b := range k.Upper {
@@ -234,8 +233,11 @@ func deadLetterRange(k plan.DeadLetterKeys, left []types.Value, env *bind.Env) (
 		switch {
 		case empty:
 			return rng, false
-		case ok && (!rng.HasUpper || v.time < rng.Upper):
-			rng.HasUpper, rng.Upper = true, v.time
+		case ok:
+			at := ids.EpochMicros(v.time)
+			if prev, has := rng.Upper.Get(); !has || at < prev {
+				rng.Upper = opt.Some(at)
+			}
 		}
 	}
 	return rng, true

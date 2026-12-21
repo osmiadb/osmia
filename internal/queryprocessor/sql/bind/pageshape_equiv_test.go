@@ -61,7 +61,7 @@ func newPageShapeCatalog(t testing.TB) pageShapeCatalog {
 		Stream:               10,
 		StreamSchema:         "public",
 		StreamName:           "ev",
-		StartAt:              catalog.StartEarliest,
+		Start:                catalog.StartEarliest{},
 		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}

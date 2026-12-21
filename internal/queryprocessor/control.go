@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -206,7 +207,7 @@ func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params P
 	}
 	d := OutboxDrop{To: st.To}
 	if st.Target != nil {
-		d.HasTarget, d.Target = true, uint64(st.Target.ID)
+		d.Target = opt.Some(st.Target.ID)
 	}
 	if st.Tenant == nil {
 		return d, nil
@@ -219,12 +220,12 @@ func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params P
 	if v.IsNull() {
 		return OutboxDrop{}, dberr.New(reasons.InvalidValue, "the tenant of DROP OUTBOX is NULL; give the ID of a tenant")
 	}
-	k, err := tenant.Of(uint64(st.TenantType), v, "the tenant of DROP OUTBOX")
+	k, err := tenant.Of(st.TenantType, v, "the tenant of DROP OUTBOX")
 	if err != nil {
 		return OutboxDrop{}, err
 	}
 	id, _ := k.Get()
-	d.Tenant = keyspace.ForTenant(ids.TenantTypeID(k.TypeID()), id)
+	d.Tenant = keyspace.ForTenant(k.TypeID(), id)
 	return d, nil
 }
 
@@ -292,14 +293,20 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 	var (
 		paused   bool
 		tenanted bool
-		next     func(at int64) catalog.Descriptor
+		next     func(at ids.EpochMicros) catalog.Descriptor
 		// stamped is true when the definition takes the commit time: the
 		// paused time of a pause, and the anchor of a RESUME SCHEDULE.
 		stamped = t.pause
 	)
+	pausedAt := func(at ids.EpochMicros) opt.Val[ids.EpochMicros] {
+		if t.pause {
+			return opt.Some(at)
+		}
+		return opt.None[ids.EpochMicros]()
+	}
 	switch d := d.(type) {
 	case *catalog.Consumer:
-		paused = d.Paused
+		paused = d.PausedAt.IsSome()
 		st, found, err := tx.Catalog().Descriptor(d.Stream)
 		if err != nil {
 			return ControlResult{}, nil, 0, abort(tx, err)
@@ -309,31 +316,26 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 			return ControlResult{}, nil, 0, abort(tx, fmt.Errorf("the consumer %d reads the stream %d, which has no definition of a stream", d.ID, d.Stream))
 		}
 		tenanted = stream.Schema.HasTenant()
-		next = func(at int64) catalog.Descriptor {
+		next = func(at ids.EpochMicros) catalog.Descriptor {
 			c := d.Clone()
-			c.Paused, c.PausedAtMicros = t.pause, at
+			c.PausedAt = pausedAt(at)
 			return c
 		}
 	case *catalog.Queue:
-		paused, tenanted = d.Paused, d.Schema.HasTenant()
-		next = func(at int64) catalog.Descriptor {
+		paused, tenanted = d.PausedAt.IsSome(), d.Schema.HasTenant()
+		next = func(at ids.EpochMicros) catalog.Descriptor {
 			q := d.Clone()
-			q.Paused, q.PausedAtMicros = t.pause, at
+			q.PausedAt = pausedAt(at)
 			return q
 		}
 	case *catalog.Schedule:
-		paused, stamped = d.Paused, true
+		paused, stamped = d.PausedAt.IsSome(), true
 		keepAnchor := defectOn(defectResumeKeepsAnchor)
-		next = func(at int64) catalog.Descriptor {
+		next = func(at ids.EpochMicros) catalog.Descriptor {
 			s := d.Clone()
-			switch {
-			case t.pause:
-				s.Paused, s.PausedAtMicros = true, at
-			default:
-				s.Paused, s.PausedAtMicros = false, 0
-				if !keepAnchor {
-					s.Anchor = catalog.StampAt(ids.EpochMicros(at))
-				}
+			s.PausedAt = pausedAt(at)
+			if !t.pause && !keepAnchor {
+				s.Anchor = catalog.StampAt(at)
 			}
 			return s
 		}
@@ -362,10 +364,10 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 // pause, or the anchor of a RESUME SCHEDULE. When stamped is true, the
 // definition gets the commit time: until the commit, the transaction holds
 // the definition with its own time, which encodes to the same length.
-func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full dberr.Ident, stamped bool) error {
-	var at int64
+func putPaused(tx *txn.Tx, next func(at ids.EpochMicros) catalog.Descriptor, full dberr.Ident, stamped bool) error {
+	var at ids.EpochMicros
 	if stamped {
-		at = tx.Time().UnixMicro()
+		at = ids.EpochMicrosOf(tx.Time())
 	}
 	def := next(at)
 	value, err := catalog.EncodeDescriptor(def)
@@ -391,7 +393,7 @@ func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full dberr.Id
 		return tx.Put(key, value)
 	}
 	return tx.PutOnCommit(key, value, func(commitTime time.Time) ([]byte, error) {
-		return catalog.EncodeDescriptor(next(commitTime.UnixMicro()))
+		return catalog.EncodeDescriptor(next(ids.EpochMicrosOf(commitTime)))
 	})
 }
 

@@ -3,7 +3,9 @@ package sysview
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -88,18 +90,18 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 			MaxSizePerTenantBytes: types.Null(),
 			OnFull:                types.StringValue(onFull(s)),
 		}
-		if s.HasMaxAge {
-			age, ok := timeval.IntervalFromMicros(s.MaxAgeMicros)
+		if ageMicros, has := s.MaxAge.Get(); has {
+			age, ok := timeval.IntervalFromMicros(int64(ageMicros))
 			if !ok {
-				return fmt.Errorf("the stream %d has a max_age of %d microseconds, outside the range of INTERVAL", s.ID, s.MaxAgeMicros)
+				return fmt.Errorf("the stream %d has a max_age of %d microseconds, outside the range of INTERVAL", s.ID, ageMicros)
 			}
 			row.MaxAge = types.IntervalValue(age)
 		}
-		if s.HasMaxSize {
-			row.MaxSizeBytes = types.Uint64Value(s.MaxSizeBytes)
+		if size, has := s.MaxSize.Get(); has {
+			row.MaxSizeBytes = types.Uint64Value(size)
 		}
-		if s.HasMaxSizePerTenant {
-			row.MaxSizePerTenantBytes = types.Uint64Value(s.MaxSizePerTenantBytes)
+		if size, has := s.MaxSizePerTenant.Get(); has {
+			row.MaxSizePerTenantBytes = types.Uint64Value(size)
 		}
 		return yield(row)
 	})
@@ -114,7 +116,7 @@ func readStreamStats(c *Context, yield func(row systemviews.StreamStatsRow[types
 		if err != nil {
 			return err
 		}
-		next, err := nextScheduledAt(s.ID, t.HasNextScheduled, t.NextScheduledAt)
+		next, err := nextScheduledAt(s.ID, t.NextScheduledAt)
 		if err != nil {
 			return err
 		}
@@ -124,7 +126,7 @@ func readStreamStats(c *Context, yield func(row systemviews.StreamStatsRow[types
 			Scope:               types.StringValue(scopeOf(&s.Schema)),
 			EventCount:          types.Uint64Value(t.EventCount),
 			SizeBytes:           types.Uint64Value(t.SizeBytes),
-			UtilizationPct:      utilization(s.HasMaxSize, t.MaxShardBytes, s.MaxSizeBytes),
+			UtilizationPct:      utilization(t.MaxShardBytes, s.MaxSize),
 			ScheduledEventCount: types.Uint64Value(t.ScheduledCount),
 			NextScheduledAt:     next,
 		})
@@ -141,14 +143,16 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 	}
 	return eachStream(c, func(schema, name string, s *catalog.Stream) error {
 		return access.ReadTenantStreamStats(access.Look(c.Look), c.Acct, s.ID, only, func(st access.TenantStreamStats) error {
-			if !st.HasTenant {
+			kt, ok := st.Tenant.Get()
+			if !ok {
 				return nil
 			}
-			typeName, err := c.tenantTypeName(st.TenantTypeID)
+			tid, _ := kt.ID()
+			typeName, err := c.tenantTypeName(kt.TypeID())
 			if err != nil {
 				return err
 			}
-			next, err := nextScheduledAt(s.ID, st.ScheduledCount > 0, st.NextScheduledAt)
+			next, err := nextScheduledAt(s.ID, st.NextScheduledAt)
 			if err != nil {
 				return err
 			}
@@ -156,10 +160,10 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 				SchemaName:          types.StringValue(schema),
 				StreamName:          types.StringValue(name),
 				TenantType:          types.StringValue(typeName),
-				Tenant:              types.StringValue(st.Tenant),
+				Tenant:              types.StringValue(tid),
 				EventCount:          types.Uint64Value(st.EventCount),
 				SizeBytes:           types.Uint64Value(st.SizeBytes),
-				UtilizationPct:      utilization(s.HasMaxSizePerTenant, st.SizeBytes, s.MaxSizePerTenantBytes),
+				UtilizationPct:      utilization(st.SizeBytes, s.MaxSizePerTenant),
 				ScheduledEventCount: types.Uint64Value(st.ScheduledCount),
 				NextScheduledAt:     next,
 			})
@@ -200,25 +204,27 @@ func eventScope(id catalog.ObjectID, e *catalog.EventSchema) (scope, tenantType,
 	return types.StringValue(scopeTenant), types.StringValue(col.Type.NominalTarget().FullName()), types.StringValue(col.Name), nil
 }
 
-// utilization returns used bytes of the limit of limit bytes, in percent,
-// or NULL when has is false: there is no limit.
-func utilization(has bool, used, limit uint64) types.Value {
+// utilization returns used bytes of limit bytes, in percent, or NULL when
+// limit is missing.
+func utilization(used uint64, limit opt.Val[uint64]) types.Value {
+	lim, has := limit.Get()
 	if !has {
 		return types.Null()
 	}
-	return types.Float64Value(float64(used) / float64(limit) * 100)
+	return types.Float64Value(float64(used) / float64(lim) * 100)
 }
 
 // nextScheduledAt returns at, the visible_at in microseconds of the next
 // scheduled event of the Stream or the Queue id, as a TIMESTAMP, or NULL
-// when has is false: it has no scheduled event.
-func nextScheduledAt(id catalog.ObjectID, has bool, at int64) (types.Value, error) {
+// when at is missing.
+func nextScheduledAt(id catalog.ObjectID, at opt.Val[ids.EpochMicros]) (types.Value, error) {
+	micros, has := at.Get()
 	if !has {
 		return types.Null(), nil
 	}
-	ts, ok := timeval.TimestampFromMicros(at)
+	ts, ok := timeval.TimestampFromMicros(int64(micros))
 	if !ok {
-		return types.Value{}, fmt.Errorf("the next scheduled event of the object %d becomes visible at %d microseconds, outside the range of TIMESTAMP", id, at)
+		return types.Value{}, fmt.Errorf("the next scheduled event of the object %d becomes visible at %d microseconds, outside the range of TIMESTAMP", id, micros)
 	}
 	return types.TimestampValue(ts), nil
 }

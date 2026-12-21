@@ -36,8 +36,8 @@ func TestConflictFindsTheRowWithTheValuesOfAKey(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pk := catalog.Key{Kind: catalog.PrimaryKeyKind}
-	unique := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(plain.Def.Uniques[0].ID)}
+	pk := catalog.PKKey()
+	unique := catalog.UniqueKey(plain.Def.Uniques[0].ID)
 	t1 := tenanted
 	t1.Tenant = tenantID(t, "t1")
 	for _, c := range []struct {

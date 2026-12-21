@@ -545,9 +545,9 @@ func changesOutboxTargets(m logentry.Mutation) bool {
 func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
 	switch d := d.(type) {
 	case *catalog.Consumer:
-		return d.Paused, true
+		return d.PausedAt.IsSome(), true
 	case *catalog.Queue:
-		return d.Paused, true
+		return d.PausedAt.IsSome(), true
 	case *catalog.Schedule:
 		return false, true
 	}

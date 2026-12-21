@@ -14,7 +14,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -176,7 +175,7 @@ func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, pk, err := tablekey.DecodeTableRowPrefix(key, ids.TenantTypeID(tbl.TenantTypeID()))
+	_, _, pk, err := tablekey.DecodeTableRowPrefix(key, tbl.TenantTypeID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,7 +513,7 @@ func TestAReaderOfADroppedTableThatWroteConflicts(t *testing.T) {
 	} {
 		batch(t, l, step(createT))
 		batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
-		id := uint64(tableOf(t, l, "t").ID)
+		id := tableOf(t, l, "t").ID
 		steps := []Step{step(c.read), step("INSERT INTO u (id) VALUES ($p1)", i64(int64(i)))}
 		a := begin(t, l)
 		runIn(t, a, steps...)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -123,8 +122,12 @@ func (ev *bitmapEvaluator) liveRowsCopy(src catalog.ReadSource) (*trackedBitmap,
 // and the others, of which it scans the entries of NULL when the first
 // column can be NULL and covered does not hold them.
 func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSource, trueBM *trackedBitmap, covered []keyspace.Span) (*trackedBitmap, error) {
-	tableID, constraintID := ev.t.Def.ID, uint64(ent.key.ID)
-	all, err := tablekey.UniqueEntryValuesSpan(tableID, ids.ConstraintID(constraintID), ev.kt, nil)
+	constraintID, ok := ent.key.Unique()
+	if !ok {
+		return nil, fmt.Errorf("uniqueFalseRows: key is not a unique constraint (kind %d)", ent.key.Kind())
+	}
+	tableID := ev.t.Def.ID
+	all, err := tablekey.UniqueEntryValuesSpan(tableID, constraintID, ev.kt, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +139,7 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 	nulls := newTrackedBitmap(ev.scope)
 	defer nulls.release()
 	if typ, _ := ent.column(0); typ.Nullable() {
-		nullSpan, err := tablekey.UniqueEntryValuesSpan(tableID, ids.ConstraintID(constraintID), ev.kt, []tablekey.EntryValue{tablekey.EntryNull(false)})
+		nullSpan, err := tablekey.UniqueEntryValuesSpan(tableID, constraintID, ev.kt, []tablekey.EntryValue{tablekey.EntryNull(false)})
 		if err != nil {
 			return nil, err
 		}

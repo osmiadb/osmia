@@ -57,15 +57,15 @@ func newQueue(id ObjectID) *Queue {
 // global one with no column at the highest bounds.
 func someQueues() []*Queue {
 	lowest := newQueue(8)
-	lowest.HasMaxSize, lowest.MaxSizeBytes = true, StreamMaxSizeMinBytes
-	lowest.HasMaxSizePerTenant, lowest.MaxSizePerTenantBytes = true, StreamMaxSizeMinBytes
+	lowest.MaxSize = opt.Some[uint64](StreamMaxSizeMinBytes)
+	lowest.MaxSizePerTenant = opt.Some[uint64](StreamMaxSizeMinBytes)
 	lowest.MaxInflightPerTenant, lowest.AckWait, lowest.MaxDeliver, lowest.MaxDefer = opt.Some[uint64](ConsumerMaxInflightMin), ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin, ConsumerMaxDeferMin
 	lowest.RetryDelayMin, lowest.RetryDelayMax = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
 	lowest.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros)
 	lowest.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	lowest.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	global := &Queue{
-		ID: math.MaxUint64, HasMaxSize: true, MaxSizeBytes: math.MaxUint64,
+		ID: math.MaxUint64, MaxSize: opt.Some[uint64](math.MaxUint64),
 		DeliveryPolicy: DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](ConsumerMaxInflightMax), AckWait: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
 			RetryDelayMin: ConsumerRetryDelayMaxMicros, RetryDelayMax: ConsumerRetryDelayMaxMicros,
@@ -74,7 +74,7 @@ func someQueues() []*Queue {
 	highest := newQueue(9)
 	highest.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax)
 	paused := newQueue(10)
-	paused.Paused, paused.PausedAtMicros = true, 1_796_115_600_000_000
+	paused.PausedAt = opt.Some[ids.EpochMicros](1_796_115_600_000_000)
 	return []*Queue{newQueue(7), lowest, global, highest, paused}
 }
 
@@ -104,13 +104,12 @@ var invalidQueues = []struct {
 	change func(*Queue)
 }{
 	{"no object ID", func(q *Queue) { q.ID = 0 }},
-	{"a max_size under 1 MiB", func(q *Queue) { q.HasMaxSize, q.MaxSizeBytes = true, StreamMaxSizeMinBytes-1 }},
-	{"a max_size with no max_size", func(q *Queue) { q.MaxSizeBytes = StreamMaxSizeMinBytes }},
-	{"a max_size_per_tenant under 1 MiB", func(q *Queue) { q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes = true, 1 }},
+	{"a max_size under 1 MiB", func(q *Queue) { q.MaxSize = opt.Some[uint64](StreamMaxSizeMinBytes - 1) }},
+	{"a max_size_per_tenant under 1 MiB", func(q *Queue) { q.MaxSizePerTenant = opt.Some[uint64](1) }},
 	{"a max_size_per_tenant with no TENANT KEY", func(q *Queue) {
 		q.Schema = EventSchema{}
 		q.MaxInflightPerTenant, q.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
-		q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes = true, StreamMaxSizeMinBytes
+		q.MaxSizePerTenant = opt.Some[uint64](StreamMaxSizeMinBytes)
 	}},
 	{"a dead_letter_max_size_per_tenant under 1 MiB", func(q *Queue) {
 		q.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1)
@@ -137,7 +136,6 @@ var invalidQueues = []struct {
 	{"a dead_letter_max_age under one second", func(q *Queue) { q.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros - 1) }},
 	{"a dead_letter_max_size under 1 MiB", func(q *Queue) { q.DeadLetterMaxSize = opt.Some[uint64](1) }},
 	{"events that break a rule", func(q *Queue) { q.Schema.Columns[1].Name = "_invoice_id" }},
-	{"a paused time with no pause", func(q *Queue) { q.PausedAtMicros = 1 }},
 }
 
 func TestTheCatalogRefusesAQueueThatABuildCannotUse(t *testing.T) {
@@ -158,6 +156,24 @@ func TestTheCatalogRefusesAQueueThatABuildCannotUse(t *testing.T) {
 		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: qm}})
 		if got, err := DecodeDescriptor(5, value); err == nil {
 			t.Errorf("%s: DecodeDescriptor = %+v, want an error", c.name, got)
+		}
+	}
+	for _, w := range []struct {
+		name   string
+		change func(*internalv1.QueueDescriptor)
+	}{
+		{"a max_size with no max_size", func(m *internalv1.QueueDescriptor) { m.MaxSizeBytes = StreamMaxSizeMinBytes }},
+		{"a max_size_per_tenant with no max_size_per_tenant", func(m *internalv1.QueueDescriptor) { m.MaxSizePerTenantBytes = StreamMaxSizeMinBytes }},
+		{"a paused time with no pause", func(m *internalv1.QueueDescriptor) { m.PausedAtMicros = 1 }},
+	} {
+		qm, err := queueMessage(newQueue(5))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.change(qm)
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: qm}})
+		if got, err := DecodeDescriptor(5, value); err == nil {
+			t.Errorf("%s: DecodeDescriptor = %+v, want an error", w.name, got)
 		}
 	}
 }

@@ -131,9 +131,9 @@ func TestDecodeRowSkipsTheValueOfADroppedColumn(t *testing.T) {
 		}
 		after := accounts(t, 5)
 		pos, _ := after.Def.ColumnIndexByName(dropped)
-		after.Def.Columns = slices.Delete(after.Def.Columns, pos, pos+1)
+		after.Def.Columns = slices.Delete(after.Def.Columns, int(pos), int(pos)+1)
 		got, err := after.DecodeRow(key, value)
-		if want := slices.Delete(slices.Clone(row), pos, pos+1); err != nil || !slices.EqualFunc(got, want, types.Equal) {
+		if want := slices.Delete(slices.Clone(row), int(pos), int(pos)+1); err != nil || !slices.EqualFunc(got, want, types.Equal) {
 			t.Errorf("after the drop of the column %s: DecodeRow = %#v, %v, want %#v", dropped, got, err, want)
 		}
 	}

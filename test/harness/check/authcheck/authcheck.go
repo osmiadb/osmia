@@ -206,17 +206,98 @@ func deriveCTEColumns(q *syntax.Query) opaqueColumns {
 			names = append(names, item.Alias.Name)
 			continue
 		}
-		ref, ok := item.Expr.(*syntax.ColumnRef)
-		if !ok || len(ref.Parts) == 0 || ref.Parts[len(ref.Parts)-1] == nil {
+		switch e := item.Expr.(type) {
+		case nil:
 			return unknownColumns{}
+		case *syntax.ColumnRef:
+			if len(e.Parts) == 0 || e.Parts[len(e.Parts)-1] == nil {
+				return unknownColumns{}
+			}
+			names = append(names, e.Parts[len(e.Parts)-1].Name)
+		case *syntax.Fold:
+			id, ok := foldDefaultIdent(e)
+			if !ok {
+				return unknownColumns{}
+			}
+			if id != nil {
+				names = append(names, id.Name)
+			}
 		}
-		names = append(names, ref.Parts[len(ref.Parts)-1].Name)
 	}
 	return knownColumns{names: names}
 }
 
+// foldDefaultIdent returns the default output column identifier for a simple
+// '.' chain or multi-field projection a.b.(...), or (nil, true) when the
+// expression has no default column name. ok is false for malformed AST nodes.
+func foldDefaultIdent(e *syntax.Fold) (*syntax.Ident, bool) {
+	ref, ok := e.First.(*syntax.ColumnRef)
+	if !ok || len(e.Steps) == 0 {
+		return nil, true
+	}
+	last := len(e.Steps) - 1
+	for i := range last {
+		if e.Steps[i].Op != syntax.OpField {
+			return nil, true
+		}
+	}
+	switch e.Steps[last].Op {
+	case syntax.OpField:
+		if e.Steps[last].Name == nil {
+			return nil, false
+		}
+		return e.Steps[last].Name, true
+	case syntax.OpProject:
+		var id *syntax.Ident
+		if last == 0 {
+			if len(ref.Parts) == 0 {
+				return nil, false
+			}
+			id = ref.Parts[len(ref.Parts)-1]
+		} else {
+			id = e.Steps[last-1].Name
+		}
+		if id == nil {
+			return nil, false
+		}
+		return id, true
+	case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+		syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+		syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
+		return nil, true
+	}
+	return nil, true
+}
+
+func isUnnestName(name string) bool {
+	const want = "unnest"
+	if len(name) != len(want) {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func deriveTableFuncColumns(tf *syntax.TableFunc) opaqueColumns {
-	if tf == nil || len(tf.Columns) == 0 {
+	if tf == nil {
+		return unknownColumns{}
+	}
+	if len(tf.Columns) == 0 {
+		if tf.Name != nil && isUnnestName(tf.Name.Name) {
+			colName := "unnest"
+			if tf.Alias != nil && tf.Alias.Name != "" {
+				colName = tf.Alias.Name
+			}
+			return knownColumns{names: []string{colName}}
+		}
 		return unknownColumns{}
 	}
 	names := make([]string, 0, len(tf.Columns))
@@ -307,6 +388,9 @@ func (e checkEnv) pushOpaqueFunc(tf *syntax.TableFunc, outer *tableOrigin) *tabl
 	}
 	if name == "" && tf.Alias == nil {
 		return outer
+	}
+	if isUnnestName(name) {
+		name = "unnest"
 	}
 	return &tableOrigin{
 		target: opaqueOriginTarget{cols: deriveTableFuncColumns(tf)},

@@ -173,6 +173,15 @@ func TestCheckWithGrantsCatchesAuthSkipsLinkSelect(t *testing.T) {
 		{"qualified_outer_ref_through_known_cte", "WITH q AS (SELECT STRUCT(1 AS gid) AS p) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE c.p.gid = 1)", parentTarget, "public.parent"},
 		{"qualified_outer_ref_through_star_cte", "WITH q AS (SELECT * FROM grand) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE c.p.gid = 1)", parentTarget, "public.parent"},
 		{"unqualified_outer_ref_absent_from_cte_cols", "WITH q AS (SELECT 1 AS other_col) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)", parentTarget, "public.parent"},
+		{"two_item_from_unnest_alias", "SELECT p.gid FROM public.child, unnest(ARRAY[1]) AS u", parentTarget, "public.parent"},
+		{"two_item_from_unnest_unaliased", "SELECT p.gid FROM public.child, unnest(ARRAY[1])", parentTarget, "public.parent"},
+		{"two_item_from_unnest_uppercase", "SELECT p.gid FROM public.child, UNNEST(ARRAY[1])", parentTarget, "public.parent"},
+		{"uppercase_unnest_does_not_shadow_uppercase_alias", `SELECT 1 FROM public.child AS "UNNEST" WHERE EXISTS (SELECT 1 FROM UNNEST(ARRAY[1]) WHERE "UNNEST".p.gid = 1)`, parentTarget, "public.parent"},
+		{"subquery_unnest_col_list", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1]) AS u(x) WHERE p.gid = 1)", parentTarget, "public.parent"},
+		{"subquery_unnest_no_col_list", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1]) AS u WHERE p.gid = 1)", parentTarget, "public.parent"},
+		{"subquery_system_view", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM system.roles WHERE p.gid = 1)", parentTarget, "public.parent"},
+		{"cte_unaliased_literal", "WITH q AS (SELECT 1) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)", parentTarget, "public.parent"},
+		{"cte_unaliased_call", "WITH q AS (SELECT count(*) FROM grand) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)", parentTarget, "public.parent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &checkcore.HistoryIndex{
@@ -217,6 +226,7 @@ func TestCheckWithGrantsRespectsOpaqueAndCTEShadowing(t *testing.T) {
 		{"bare_unnest_col_list", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[STRUCT(1 AS gid)]) AS u(p) WHERE p.gid = 1)"},
 		{"sysview_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM system.roles AS c WHERE c.p = 1)"},
 		{"unnest_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1]) AS c(x) WHERE c.p = 1)"},
+		{"unnest_uppercase_normalized_qualifier", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM UNNEST(ARRAY[STRUCT(1 AS gid)]) WHERE unnest.gid = 1)"},
 		{"unknown_table_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM no_such_table AS c WHERE c.p = 1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -238,5 +248,49 @@ func TestCheckWithGrantsRespectsOpaqueAndCTEShadowing(t *testing.T) {
 				t.Fatalf("%s: got violations %+v, want 0", tc.name, vs)
 			}
 		})
+	}
+}
+
+func TestCheckWithGrantsCTEFoldDefaultColumnShadowsOuterLink(t *testing.T) {
+	mv, parentTarget, _ := linkModel(t)
+	schemaName, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grandName, err := types.ParseName("table", "grand")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkP, err := types.ParseName("link", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := catalog.NewTable(4)
+	hgid, _ := holder.AddColumn("gid", types.Of(types.Int64))
+	if _, err := holder.AddLink(catalog.NewLink(linkP, []catalog.ColumnID{hgid}, 3, schemaName, grandName, true, 0)); err != nil {
+		t.Fatal(err)
+	}
+	mv.tables["public.holder"] = *holder
+
+	sql := "WITH q AS (SELECT h.p.(id) FROM public.holder AS h) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.id = 1)"
+	h := &checkcore.HistoryIndex{
+		Ops: []history.Op{{
+			ID:      4,
+			Outcome: history.OK,
+			Request: &history.Request{
+				TokenName: opt.Some("app"),
+				RoleNames: []string{"app_role"},
+				Body:      history.QueryRequest{Step: history.Step{SQL: sql}},
+			},
+		}},
+		Statements: [][]syntax.Statement{{parseStmt(t, sql)}},
+	}
+	allows := func(_ []authz.RoleName, req authz.RequiredPrivilege) bool {
+		return req.Privilege != authz.PrivSelect || req.Target != parentTarget
+	}
+	var findings checkcore.Findings
+	CheckWithGrants(h, mv, &findings, allows)
+	if vs := findings.Violations(); len(vs) != 0 {
+		t.Fatalf("got violations %+v, want 0", vs)
 	}
 }

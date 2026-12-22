@@ -266,8 +266,6 @@ func settleKVBaseLevel(t *testing.T, r *scaleServer) {
 		t.Fatal("timed out waiting for initial KV L0 merges to settle")
 	}
 	// Run one warmup flush to establish steadyBuf (including any lazily
-	// allocated initial memtable chunk on ref_kv or global).
-	// Run one warmup flush to establish steadyBuf (including any lazily
 	// allocated initial memtable chunk on ref_kv or global). Each 4150 B
 	// insert crosses small checkpoint amount (4 KiB), flushing as exactly
 	// one L0 run with no trailing row in global's active memtable.
@@ -1575,9 +1573,12 @@ func TestDiskFullScaleDefectGuards(t *testing.T) {
 		overlap := len(cpartCanary1) - 1
 		windowBytes := scanChunkBytes + overlap
 
+		// Window 0 spans [0, windowBytes) where windowBytes = scanChunkBytes + overlap;
+		// subsequent windows advance by scanChunkBytes, placing the second boundary
+		// at windowBytes + scanChunkBytes.
 		rawData := bytes.Repeat([]byte{'a'}, 2*windowBytes+64)
 		copy(rawData[windowBytes-5:], rawCanary1)
-		copy(rawData[2*windowBytes-5:], rawCanary2)
+		copy(rawData[windowBytes+scanChunkBytes-5:], rawCanary2)
 		rawData[len(rawData)-1] = oneByte[0]
 		if err := os.WriteFile(filepath.Join(walPath, "0001.wal"), rawData, 0o600); err != nil {
 			t.Fatal(err)
@@ -1604,7 +1605,7 @@ func TestDiskFullScaleDefectGuards(t *testing.T) {
 			framePayload[i] = alphabet[rng.IntN(len(alphabet))]
 		}
 		copy(framePayload[windowBytes-5:], cpartCanary1)
-		copy(framePayload[2*windowBytes-5:], cpartCanary2)
+		copy(framePayload[windowBytes+scanChunkBytes-5:], cpartCanary2)
 		userFrame := writeTestCpart(t, filepath.Join(colPath, "0001.cpart"), framePayload)
 		if bytes.Contains(userFrame, cpartCanary1) || bytes.Contains(userFrame, cpartCanary2) {
 			t.Fatal("compressed zstd frame unexpectedly contains plaintext cpart canary bytes")

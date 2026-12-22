@@ -2,8 +2,10 @@ package conformance
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json/v2"
 	"fmt"
+	"hash/crc32"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -12,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -62,6 +63,11 @@ type scaleServer struct {
 
 func startScaleServer(t *testing.T, dir string, smallThresholds bool, initialCap scaleCapMode, defects ...string) *scaleServer {
 	t.Helper()
+	return startScaleServerAt(t, dir, smallThresholds, initialCap, clockT0, defects...)
+}
+
+func startScaleServerAt(t *testing.T, dir string, smallThresholds bool, initialCap scaleCapMode, startAt time.Time, defects ...string) *scaleServer {
+	t.Helper()
 	recordServerConfig(t, configSingleNode)
 	p, ask := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
 	control := func(req string) { ask(req) }
@@ -71,7 +77,7 @@ func startScaleServer(t *testing.T, dir string, smallThresholds bool, initialCap
 	for _, d := range defects {
 		control(`{"op":"defect","name":"` + d + `","on":true}`)
 	}
-	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
+	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + startAt.UTC().Format(time.RFC3339Nano) + `"}`)
 	if capMode, ok := initialCap.(scaleCapBytes); ok {
 		req, err := json.Marshal(map[string]any{
 			"op":        "space",
@@ -90,7 +96,7 @@ func startScaleServer(t *testing.T, dir string, smallThresholds bool, initialCap
 	return &scaleServer{
 		s:   s,
 		cl:  newClient(t, s, entryGRPC),
-		clk: &outboxClock{control: control, ask: ask, t0: clockT0, now: clockT0},
+		clk: &outboxClock{control: control, ask: ask, t0: startAt, now: startAt},
 		dir: dir,
 	}
 }
@@ -172,7 +178,7 @@ func discoverSameShardTenants(t *testing.T, r *scaleServer, want int) []string {
 	byShard := map[string][]string{}
 	shardsPath := filepath.Join(r.dir, shardsDir)
 	const batchProbes = 64
-	const maxBatches = 16
+	const maxBatches = 24
 	for b := range maxBatches {
 		markers := make([][]byte, 0, batchProbes)
 		tenants := make([]string, 0, batchProbes)
@@ -370,33 +376,53 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		sqlStep("CREATE STREAM s_drop (body STRING)"),
 		sqlStep("CREATE QUEUE q_drop (body STRING)"),
 		sqlStep("CREATE STREAM s_keep (body STRING)"),
-		sqlStep("CREATE STREAM s_dlq (ws tk_string, body STRING) TENANT KEY (ws) WITH (max_age = '5 seconds')"),
+		sqlStep("CREATE STREAM s_dlq (ws tk_string, body STRING) TENANT KEY (ws) WITH (max_age = '10 minutes')"),
 		sqlStep("CREATE CONSUMER c_dlq ON s_dlq"),
 		sqlStep("CREATE STREAM s_outbox (ws tk_string, body STRING) TENANT KEY (ws)"),
 	)
-	const mixedPairs = 24
+	const mixedPairs = 48
 	same := discoverSameShardTenants(t, s1, 4+2*mixedPairs)
 	purgeTenant, truncTenant, keepTenant, dlqTenant := same[0], same[1], same[2], same[3]
 	pairTenants := slices.Clone(same[4:])
 	slices.Sort(pairTenants)
 
 	var (
-		batch1Gone    []string
-		batch2Gone    []string
-		kvDropTags    []string
-		kvTruncTags   []string
-		refGoneTags   []string
-		colGoneTags   []string
-		strmGoneTags  []string
-		refKeptTags   []string
-		kvKeptTags    []string
-		colKeptTags   []string
-		strmKeptTags  []string
-		outboxTags    []string
-		batch1PKs     []string
-		batch2PKs     []string
-		outboxPending uint64
+		batch1Gone        []string
+		batch2Gone        []string
+		shGonePKs         []string
+		shGoneInlineTags  []string
+		shGoneTags        []string
+		kvDropPKs         []string
+		kvDropInlineTags  []string
+		kvDropTags        []string
+		kvTruncPKs        []string
+		kvTruncInlineTags []string
+		kvTruncTags       []string
+		kvKeptPKs         []string
+		kvKeptInlineTags  []string
+		kvKeptBlobTags    []string
+		refKeptTags       []string
+		colPurgeTags      []string
+		colTruncTags      []string
+		colDropTags       []string
+		colKeptTags       []string
+		strmKeepTags      []string
+		sDropTag          string
+		qDropTag          string
+		sDLQTag           string
+		kvKeptTags        []string
+		outboxTags        []string
+		batch1PKs         []string
+		batch2PKs         []string
+		outboxPending     uint64
 	)
+
+	type mixedStreamTags struct {
+		name      string
+		sealedTag string
+		tailTag   string
+	}
+	var mixedStreams []mixedStreamTags
 
 	newPK := func(prefix string) string {
 		return fmt.Sprintf("%s-pk-%s", prefix, randomLetters(rnd, 16))
@@ -406,45 +432,85 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		return tag, tag + randomLetters(rnd, size-len(tag))
 	}
 
-	// 1. SHARED tables in ref_kv/.
+	// 1. SHARED tables in ref_kv/ with STRING PKs, inline .data bodies, and >16 KiB .value blobs.
 	for range 2 {
 		pk := newPK("shg")
 		tag, body := newBlob("shg", scaleBlobBytes)
-		refGoneTags = append(refGoneTags, tag)
-		batch1Gone = append(batch1Gone, pk, tag)
-		batch1PKs = append(batch1PKs, pk)
-		s1.cl.batch(t, sqlStep("INSERT INTO sh_gone (id, body) VALUES ($p1, $p2)", stringValue(pk), stringValue(body)))
+		ipk := newPK("shgi")
+		itag, ibody := newBlob("shgi", scaleInlineBytes)
+		shGonePKs = append(shGonePKs, pk, ipk)
+		shGoneTags = append(shGoneTags, tag)
+		shGoneInlineTags = append(shGoneInlineTags, itag)
+		batch1Gone = append(batch1Gone, pk, tag, ipk, itag)
+		batch1PKs = append(batch1PKs, pk, ipk)
+		s1.cl.batch(t,
+			sqlStep("INSERT INTO sh_gone (id, body) VALUES ($p1, $p2)", stringValue(pk), stringValue(body)),
+			sqlStep("INSERT INTO sh_gone (id, body) VALUES ($p1, $p2)", stringValue(ipk), stringValue(ibody)),
+		)
 		kpk := newPK("shk")
 		ktag, kbody := newBlob("shk", scaleInlineBytes)
 		refKeptTags = append(refKeptTags, ktag)
 		s1.cl.batch(t, sqlStep("INSERT INTO sh_kept (id, body) VALUES ($p1, $p2)", stringValue(kpk), stringValue(kbody)))
 	}
 
-	// 2. Interleaved kv_drop + kv_trunc with STRING PKs and >16 KiB .value blobs
-	// so both tables share .data files for the coalesced DeleteRange check.
-	// Keep wholly-deleted bytes small so mixed kv_tn .value files below carry
-	// the bulk of the reclaimable space across restart into s2.
+	// 2. Interleaved kv_drop + kv_trunc with STRING PKs, inline .data bodies,
+	// and >16 KiB .value blobs so both tables share .data files for the
+	// coalesced DeleteRange check. Keep wholly-deleted bytes small so mixed
+	// kv_tn .value files below carry the bulk of the reclaimable space across
+	// restart into s2.
 	for range 2 {
 		dpk := newPK("kvd")
 		dtag, dbody := newBlob("kvd", scaleBlobBytes)
+		dipk := newPK("kvdi")
+		ditag, dibody := newBlob("kvdi", scaleInlineBytes)
 		tpk := newPK("kvt")
 		ttag, tbody := newBlob("kvt", scaleBlobBytes)
+		tipk := newPK("kvti")
+		titag, tibody := newBlob("kvti", scaleInlineBytes)
+		kvDropPKs = append(kvDropPKs, dpk, dipk)
 		kvDropTags = append(kvDropTags, dtag)
+		kvDropInlineTags = append(kvDropInlineTags, ditag)
+		kvTruncPKs = append(kvTruncPKs, tpk, tipk)
 		kvTruncTags = append(kvTruncTags, ttag)
-		batch1Gone = append(batch1Gone, dpk, dtag)
-		batch2Gone = append(batch2Gone, tpk, ttag)
-		batch1PKs = append(batch1PKs, dpk)
-		batch2PKs = append(batch2PKs, tpk)
+		kvTruncInlineTags = append(kvTruncInlineTags, titag)
+		batch1Gone = append(batch1Gone, dpk, dtag, dipk, ditag)
+		batch2Gone = append(batch2Gone, tpk, ttag, tipk, titag)
+		batch1PKs = append(batch1PKs, dpk, dipk)
+		batch2PKs = append(batch2PKs, tpk, tipk)
 		s1.cl.batch(t,
 			sqlStep("INSERT INTO kv_drop (id, body) VALUES ($p1, $p2)", stringValue(dpk), stringValue(dbody)),
+			sqlStep("INSERT INTO kv_drop (id, body) VALUES ($p1, $p2)", stringValue(dipk), stringValue(dibody)),
 			sqlStep("INSERT INTO kv_trunc (id, body) VALUES ($p1, $p2)", stringValue(tpk), stringValue(tbody)),
+			sqlStep("INSERT INTO kv_trunc (id, body) VALUES ($p1, $p2)", stringValue(tipk), stringValue(tibody)),
 		)
 	}
-	for range 4 {
+	// Add extra inline kv_kept rows (> small BaseSize 48 KiB) so global pushes
+	// kv_drop and kv_trunc into L6 with t.base = L5, keeping shared L6 .data
+	// files untouched by L0 merges across batch 1, batch 2, and s1 -> s2 restart.
+	const keptBaseRows = 260
+	for start := 0; start < keptBaseRows; start += 40 {
+		end := min(start+40, keptBaseRows)
+		var steps []*osmiav1.SqlStep
+		for i := start; i < end; i++ {
+			kpk := newPK("kvkb2")
+			_, kbody := newBlob("kvkb2", 200)
+			steps = append(steps, sqlStep("INSERT INTO kv_kept (id, body) VALUES ($p1, $p2)", stringValue(kpk), stringValue(kbody)))
+		}
+		s1.cl.batch(t, steps...)
+	}
+	for range 2 {
 		kpk := newPK("kvk")
 		ktag, kbody := newBlob("kvk", scaleInlineBytes)
-		kvKeptTags = append(kvKeptTags, ktag)
-		s1.cl.batch(t, sqlStep("INSERT INTO kv_kept (id, body) VALUES ($p1, $p2)", stringValue(kpk), stringValue(kbody)))
+		kbpk := newPK("kvkb")
+		kbtag, kbbody := newBlob("kvkb", scaleBlobBytes)
+		kvKeptPKs = append(kvKeptPKs, kpk, kbpk)
+		kvKeptInlineTags = append(kvKeptInlineTags, ktag)
+		kvKeptBlobTags = append(kvKeptBlobTags, kbtag)
+		kvKeptTags = append(kvKeptTags, ktag, kbtag)
+		s1.cl.batch(t,
+			sqlStep("INSERT INTO kv_kept (id, body) VALUES ($p1, $p2)", stringValue(kpk), stringValue(kbody)),
+			sqlStep("INSERT INTO kv_kept (id, body) VALUES ($p1, $p2)", stringValue(kbpk), stringValue(kbbody)),
+		)
 	}
 	// Mixed tenant KV .value files: pair each purged tenant's 1 MiB blob
 	// (> release large_value_threshold 16 KiB) with a kept tenant's 320 B
@@ -454,33 +520,44 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 	// reclaimable space pinned above any W_KV variation across restart.
 	const mixedPurgeBytes = 1 << 20
 	mixedPurgeTenants := make([]string, 0, mixedPairs)
-	var mixedPurgeTags, mixedKeepTags []string
+	var mixedPurgePKs, mixedPurgeTags, mixedKeepPKs, mixedKeepTags []string
 	for i := range mixedPairs {
 		ktn := pairTenants[2*i]
 		ptn := pairTenants[2*i+1]
 		mixedPurgeTenants = append(mixedPurgeTenants, ptn)
 		kpk := newPK("kvtk")
 		ktag, kbody := newBlob("kvtk", 320)
+		kvKeptPKs = append(kvKeptPKs, kpk)
 		kvKeptTags = append(kvKeptTags, ktag)
+		mixedKeepPKs = append(mixedKeepPKs, kpk)
 		mixedKeepTags = append(mixedKeepTags, ktag)
 		ppk := newPK("kvp")
 		ptag, pbody := newBlob("kvp", mixedPurgeBytes)
 		batch2Gone = append(batch2Gone, ppk, ptag)
 		batch2PKs = append(batch2PKs, ppk)
+		mixedPurgePKs = append(mixedPurgePKs, ppk)
 		mixedPurgeTags = append(mixedPurgeTags, ptag)
 		// Generate both payloads before sending so ktn and ptn arrive
 		// back-to-back and share the same 64 KiB .value file.
 		s1.cl.batchIn(t, ktn, sqlStep("INSERT INTO kv_tn (id, body) VALUES ($p1, $p2)", stringValue(kpk), stringValue(kbody)))
 		s1.cl.batchIn(t, ptn, sqlStep("INSERT INTO kv_tn (id, body) VALUES ($p1, $p2)", stringValue(ppk), stringValue(pbody)))
 	}
-	// Also put one purged row for purgeTenant (which shares the shard with
-	// keepTenant in col_t and s_purge).
+	// Also put one purged row (inline + blob) for purgeTenant (which shares the
+	// shard with keepTenant in col_t and s_purge).
+	var purgeTenantPK, purgeTenantInlinePK, purgeTenantInlineTag, purgeTenantTag string
 	{
 		ppk := newPK("kvps")
 		ptag, pbody := newBlob("kvps", scaleBlobBytes)
-		batch2Gone = append(batch2Gone, ppk, ptag)
-		batch2PKs = append(batch2PKs, ppk)
-		s1.cl.batchIn(t, purgeTenant, sqlStep("INSERT INTO kv_tn (id, body) VALUES ($p1, $p2)", stringValue(ppk), stringValue(pbody)))
+		pipk := newPK("kvpsi")
+		pitag, pibody := newBlob("kvpsi", scaleInlineBytes)
+		purgeTenantPK, purgeTenantTag = ppk, ptag
+		purgeTenantInlinePK, purgeTenantInlineTag = pipk, pitag
+		batch2Gone = append(batch2Gone, ppk, ptag, pipk, pitag)
+		batch2PKs = append(batch2PKs, ppk, pipk)
+		s1.cl.batchIn(t, purgeTenant,
+			sqlStep("INSERT INTO kv_tn (id, body) VALUES ($p1, $p2)", stringValue(ppk), stringValue(pbody)),
+			sqlStep("INSERT INTO kv_tn (id, body) VALUES ($p1, $p2)", stringValue(pipk), stringValue(pibody)),
+		)
 	}
 
 	// 3. Paused Outbox rows (> small large_value_threshold 256 B, within the
@@ -510,58 +587,69 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		}
 		return steps, pks, tags
 	}
+	awaitPartsScale := func(n float64) float64 {
+		t.Helper()
+		var got float64
+		if !procrunner.Until(processLimit, func() bool {
+			s1.clk.step(200 * time.Millisecond)
+			got = gauge(t, s1.s, "osmia_columnar_parts")
+			return got > n
+		}) {
+			t.Fatalf("osmia_columnar_parts = %v after %s, want more than %v", got, processLimit, n)
+		}
+		return got
+	}
 	cpSteps, cpPKs, cpTags := colBatch("col_t", "colp", 40)
 	ckSteps, _, ckTags := colBatch("col_t", "colk", 40)
 	s1.cl.batchIn(t, purgeTenant, cpSteps...)
 	s1.cl.batchIn(t, keepTenant, ckSteps...)
-	colGoneTags = append(colGoneTags, cpTags...)
+	colPurgeTags = append(colPurgeTags, cpTags...)
 	colKeptTags = append(colKeptTags, ckTags...)
 	batch2Gone = append(batch2Gone, cpPKs...)
 	batch2Gone = append(batch2Gone, cpTags...)
 	batch2PKs = append(batch2PKs, cpPKs...)
-	parts := awaitPartsClocked(t, s1.s, s1.clk.control, 0)
+	parts := awaitPartsScale(0)
 
 	ctSteps, ctPKs, ctTags := colBatch("col_trunc", "coltr", colSealSmallRows+8)
 	s1.cl.batchIn(t, truncTenant, ctSteps...)
-	colGoneTags = append(colGoneTags, ctTags...)
+	colTruncTags = append(colTruncTags, ctTags...)
 	batch2Gone = append(batch2Gone, ctPKs...)
 	batch2Gone = append(batch2Gone, ctTags...)
 	batch2PKs = append(batch2PKs, ctPKs...)
-	parts = awaitPartsClocked(t, s1.s, s1.clk.control, parts)
+	parts = awaitPartsScale(parts)
 
 	cdSteps, cdPKs, cdTags := colBatch("col_drop", "coldr", colSealSmallRows+8)
 	s1.cl.batch(t, cdSteps...)
-	colGoneTags = append(colGoneTags, cdTags...)
+	colDropTags = append(colDropTags, cdTags...)
 	batch1Gone = append(batch1Gone, cdPKs...)
 	batch1Gone = append(batch1Gone, cdTags...)
 	batch1PKs = append(batch1PKs, cdPKs...)
-	awaitPartsClocked(t, s1.s, s1.clk.control, parts)
+	awaitPartsScale(parts)
 
 	// 5. Multi-tenant Streams / Queues / DLQ with >= 80% kept-tenant events in
 	// both sealed and tail .seg files (6/7 = 85.7% kept per segment).
 	emitMixedSealedAndTail := func(target, goneTenant string, goneDest *[]string) {
 		sealedBefore := s1.scene(t, sceneStreamSegmentStarted)
 		sg, sb := newBlob("stms", 200)
-		strmGoneTags = append(strmGoneTags, sg)
 		*goneDest = append(*goneDest, sg)
 		emitCanarySQL(t, s1.cl, goneTenant, target, sb)
 		for range streamKeptCount {
 			kt, kb := newBlob("stmk", 180)
-			strmKeptTags = append(strmKeptTags, kt)
+			strmKeepTags = append(strmKeepTags, kt)
 			emitCanarySQL(t, s1.cl, keepTenant, target, kb)
 		}
 		if s1.scene(t, sceneStreamSegmentStarted) <= sealedBefore {
 			t.Fatalf("expected %s sealed segment to roll (%s stayed %v)", target, sceneStreamSegmentStarted, sealedBefore)
 		}
 		tg, tb := newBlob("stmt", 200)
-		strmGoneTags = append(strmGoneTags, tg)
 		*goneDest = append(*goneDest, tg)
 		emitCanarySQL(t, s1.cl, goneTenant, target, tb)
 		for range streamKeptCount {
 			kt, kb := newBlob("stmk", 32)
-			strmKeptTags = append(strmKeptTags, kt)
+			strmKeepTags = append(strmKeepTags, kt)
 			emitCanarySQL(t, s1.cl, keepTenant, target, kb)
 		}
+		mixedStreams = append(mixedStreams, mixedStreamTags{name: target, sealedTag: sg, tailTag: tg})
 	}
 	emitMixedSealedAndTail("s_purge", purgeTenant, &batch2Gone)
 	emitMixedSealedAndTail("s_trunc", truncTenant, &batch2Gone)
@@ -569,124 +657,210 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 
 	sdTag, sdBody := newBlob("sdrop", 250)
 	qdTag, qdBody := newBlob("qdrop", 250)
-	strmGoneTags = append(strmGoneTags, sdTag, qdTag)
+	sDropTag, qDropTag = sdTag, qdTag
 	batch1Gone = append(batch1Gone, sdTag, qdTag)
 	emitCanarySQL(t, s1.cl, "", "s_drop", sdBody)
 	emitCanarySQL(t, s1.cl, "", "q_drop", qdBody)
 	skTag, skBody := newBlob("skeep", 32)
-	strmKeptTags = append(strmKeptTags, skTag)
+	strmKeepTags = append(strmKeepTags, skTag)
 	emitCanarySQL(t, s1.cl, "", "s_keep", skBody)
 
 	dlqTag, dlqBody := newBlob("sdlq", 250)
-	strmGoneTags = append(strmGoneTags, dlqTag)
+	sDLQTag = dlqTag
 	batch1Gone = append(batch1Gone, dlqTag)
 	emitCanarySQL(t, s1.cl, dlqTenant, "s_dlq", dlqBody)
 	cs := s1.cl.consume(t, "c_dlq")
 	cs.credit(t, 1)
 	dlqMsg := cs.next(t)
 	s1.cl.settleOK(t, termAction(dlqMsg.GetReceipt(), "bad"))
-	s1.clk.step(6 * time.Second)
+	s1.clk.step(10*time.Minute + time.Second)
 	emitCanarySQL(t, s1.cl, dlqTenant, "s_dlq", randomLetters(rnd, streamKeptBytes))
 	if !procrunner.Until(streamErasePatience, func() bool { return s1.scene(t, sceneStreamMaxAgeExpired) >= 1 }) {
 		t.Fatalf("timed out waiting for max_age expiry on s_dlq")
 	}
 
-	// Positive pre-delete scan across all four persistent storage roots and
-	// wal/. Because small_checkpoint_amount is 4 KiB, retry emitting a fresh
-	// s_drop canary if an async checkpoint rotated wal/ ahead of the scan.
-	allPreMarkers := slices.Concat(refGoneTags, kvDropTags, kvTruncTags, outboxTags, colGoneTags, strmGoneTags)
-	for _, root := range []storageRoot{rootRefKV, rootKV, rootStreams, rootColumnar} {
-		preScan := scanStorageRoots(t, dir, true, toByteSlices(allPreMarkers))
-		if len(preScan.hitFiles(root)) == 0 {
-			t.Fatalf("pre-delete streaming scan found zero canary hits in root %s (files=%d bytes=%d)",
-				root, preScan.totalFiles, preScan.totalBytes)
+	// Wait for pending merges and diskmon refreshes (advancing os_clock since
+	// diskmon refreshes on os_clock, not wall clock) to settle so all written
+	// objects are in their persistent roots and W_KV (StepBytesMax) is stable.
+	stepBytesSum := func(r *scaleServer) float64 {
+		var sum float64
+		for _, m := range endpointsScrape(t, r.s)["osmia_storage_step_bytes_total"].GetMetric() {
+			sum += m.GetCounter().GetValue()
 		}
+		return sum
 	}
-	walSeen := false
-	for range 5 {
-		walTag, walBody := newBlob("sdwal", 64)
-		strmGoneTags = append(strmGoneTags, walTag)
-		batch1Gone = append(batch1Gone, walTag)
-		emitCanarySQL(t, s1.cl, "", "s_drop", walBody)
-		if len(scanStorageRoots(t, dir, true, [][]byte{[]byte(walTag)}, ".wal").hitFiles(rootWAL)) > 0 {
-			walSeen = true
-			break
-		}
-	}
-	if !walSeen {
-		t.Fatal("pre-delete streaming scan found zero canary hits in root wal")
-	}
-	// Each KV table is its own group for .value files, so kv_drop and kv_trunc
-	// share .data files (not .value files). Confirm a shared .data file before
-	// deletion so batch 2's TRUNCATE overlaps batch 1's DROP range deletion.
-	dropScan := scanStorageRoots(t, dir, true, toByteSlices(kvDropTags))
-	truncScan := scanStorageRoots(t, dir, true, toByteSlices(kvTruncTags))
-	sharedData := false
-	dropKV := dropScan.hitFiles(rootKV)
-	truncKV := truncScan.hitFiles(rootKV)
-	for _, p := range dropKV {
-		if slices.Contains(truncKV, p) && strings.HasSuffix(p, ".data") {
-			sharedData = true
-			break
-		}
-	}
-	if !sharedData {
-		dropPKScan := scanStorageRoots(t, dir, true, toByteSlices(batch1PKs), ".data")
-		truncPKScan := scanStorageRoots(t, dir, true, toByteSlices(batch2PKs), ".data")
-		dropData := dropPKScan.hitFiles(rootKV)
-		truncData := truncPKScan.hitFiles(rootKV)
-		for _, p := range dropData {
-			if slices.Contains(truncData, p) {
-				sharedData = true
-				break
+	waitStableStop := func(r *scaleServer, label string) uint64 {
+		t.Helper()
+		prevStop := uint64(gauge(t, r.s, "osmia_disk_write_stop_bytes"))
+		prevSteps := stepBytesSum(r)
+		stableTicks := 0
+		if !procrunner.Until(processLimit, func() bool {
+			r.clk.step(time.Second)
+			procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
+			curStop := uint64(gauge(t, r.s, "osmia_disk_write_stop_bytes"))
+			curSteps := stepBytesSum(r)
+			l0 := gauge(t, r.s, "osmia_storage_level0_runs")
+			pending := gauge(t, r.s, "osmia_storage_merge_pending_bytes")
+			if pending == 0 && l0 < 2 && curSteps == prevSteps && curStop > 0 && curStop == prevStop {
+				stableTicks++
+				return stableTicks >= 3
 			}
+			prevStop = curStop
+			prevSteps = curSteps
+			stableTicks = 0
+			return false
+		}) {
+			t.Fatalf("timed out waiting for %s steady-state disk_write_stop_bytes (last=%d l0=%v mergePending=%v extraSlices=%v)",
+				label, prevStop,
+				gauge(t, r.s, "osmia_storage_level0_runs"),
+				gauge(t, r.s, "osmia_storage_merge_pending_bytes"),
+				gauge(t, r.s, "osmia_storage_extra_slices"),
+			)
 		}
-		if !sharedData {
-			t.Fatalf("expected kv_drop and kv_trunc to share at least one .data file before deletion (dropData=%v truncData=%v)", dropData, truncData)
+		return prevStop
+	}
+	_ = waitStableStop(s1, "s1 pre-restart")
+	// Stop and reopen once so all flushed runs (including kv_drop/kv_trunc in
+	// L6 with t.base = L5) start from a settled state with zero in-flight
+	// write-path background work before engaging cap and executing batch 1.
+	s1Stamped := s1.scene(t, sceneStreamSegmentStamped)
+	s1MaxAge := s1.scene(t, sceneStreamMaxAgeExpired)
+	s1StopAt := s1.clk.now
+	s1.stopped(t)
+	s1 = startScaleServerAt(t, dir, true, scaleCapNone{}, s1StopAt)
+	stopBytes := waitStableStop(s1, "s1 settled")
+	t.Logf("s1 restart settled: preRestartStamped=%v preRestartMaxAge=%v postRestartMaxAge=%v postRestartStamped=%v stopBytes=%d",
+		s1Stamped, s1MaxAge, s1.scene(t, sceneStreamMaxAgeExpired), s1.scene(t, sceneStreamSegmentStamped), stopBytes)
+
+	// Explicit per-object-kind and per-root positive pre-delete controls.
+	assertPositive := func(label string, root storageRoot, markers []string, exts ...string) canaryScanResult {
+		t.Helper()
+		scan := scanStorageRoots(t, dir, true, toByteSlices(markers), exts...)
+		if got := scan.foundMarkerCount(root); got == 0 {
+			t.Fatalf("pre-delete positive control %s found 0/%d markers in root %s (exts=%v files=%d bytes=%d)",
+				label, len(markers), root, exts, scan.totalFiles, scan.totalBytes)
 		}
+		return scan
+	}
+	// ref_kv/ (SHARED tables)
+	assertPositive("sh_gone_pks", rootRefKV, shGonePKs, ".data")
+	assertPositive("sh_gone_inline", rootRefKV, shGoneInlineTags, ".data")
+	assertPositive("sh_gone_value", rootRefKV, shGoneTags, ".value")
+	assertPositive("sh_kept_inline", rootRefKV, refKeptTags, ".data")
+	// shards/*/kv/ (each table's STRING PKs, inline .data bodies, and >16 KiB .value blobs)
+	dropPKScan := assertPositive("kv_drop_pks", rootKV, kvDropPKs, ".data")
+	assertPositive("kv_drop_inline", rootKV, kvDropInlineTags, ".data")
+	assertPositive("kv_drop_value", rootKV, kvDropTags, ".value")
+	truncPKScan := assertPositive("kv_trunc_pks", rootKV, kvTruncPKs, ".data")
+	assertPositive("kv_trunc_inline", rootKV, kvTruncInlineTags, ".data")
+	assertPositive("kv_trunc_value", rootKV, kvTruncTags, ".value")
+	assertPositive("kv_kept_pks", rootKV, kvKeptPKs, ".data")
+	assertPositive("kv_kept_inline", rootKV, kvKeptInlineTags, ".data")
+	assertPositive("kv_kept_value", rootKV, kvKeptBlobTags, ".value")
+	assertPositive("kv_tn_mixed_purge_pks", rootKV, mixedPurgePKs, ".data")
+	assertPositive("kv_tn_mixed_keep_pks", rootKV, mixedKeepPKs, ".data")
+	mixPurgeFiles := assertPositive("kv_tn_mixed_purge_value", rootKV, mixedPurgeTags, ".value").hitFiles(rootKV)
+	mixKeepFiles := assertPositive("kv_tn_mixed_keep_value", rootKV, mixedKeepTags, ".value").hitFiles(rootKV)
+	assertPositive("kv_tn_purge_pk", rootKV, []string{purgeTenantPK, purgeTenantInlinePK}, ".data")
+	assertPositive("kv_tn_purge_inline", rootKV, []string{purgeTenantInlineTag}, ".data")
+	assertPositive("kv_tn_purge_value", rootKV, []string{purgeTenantTag}, ".value")
+	assertPositive("outbox_payload", rootKV, outboxTags)
+	// shards/*/columnar/ (.cpart)
+	assertPositive("col_t_purge", rootColumnar, colPurgeTags, ".cpart")
+	assertPositive("col_t_kept", rootColumnar, colKeptTags, ".cpart")
+	assertPositive("col_trunc", rootColumnar, colTruncTags, ".cpart")
+	assertPositive("col_drop", rootColumnar, colDropTags, ".cpart")
+	// shards/*/streams/ (both sealed and tail .seg files per mixed stream, plus drop/queue/keep/DLQ)
+	for _, ms := range mixedStreams {
+		sealedHits := assertPositive(ms.name+"_sealed", rootStreams, []string{ms.sealedTag}, ".seg").hitFiles(rootStreams)
+		tailHits := assertPositive(ms.name+"_tail", rootStreams, []string{ms.tailTag}, ".seg").hitFiles(rootStreams)
+		if slices.Equal(sealedHits, tailHits) {
+			t.Fatalf("expected %s sealed and tail canaries in distinct .seg files, both hit %v", ms.name, sealedHits)
+		}
+	}
+	assertPositive("s_drop", rootStreams, []string{sDropTag}, ".seg")
+	assertPositive("q_drop", rootStreams, []string{qDropTag}, ".seg")
+	assertPositive("s_keep", rootStreams, []string{skTag}, ".seg")
+	assertPositive("s_dlq", rootStreams, []string{sDLQTag}, ".seg")
+
+	// Shared .data files must contain both kv_drop and kv_trunc STRING PKs
+	// (never unioning col_drop or .value-only body tags) so batch 2's
+	// TRUNCATE overlaps batch 1's DROP range deletion on the exact same files.
+	var sharedDataFiles []string
+	truncPKData := truncPKScan.hitFiles(rootKV)
+	for _, p := range dropPKScan.hitFiles(rootKV) {
+		if slices.Contains(truncPKData, p) {
+			sharedDataFiles = append(sharedDataFiles, p)
+		}
+	}
+	if len(sharedDataFiles) == 0 {
+		t.Fatalf("expected kv_drop and kv_trunc STRING PKs to share at least one .data file before deletion (dropData=%v truncData=%v)",
+			dropPKScan.hitFiles(rootKV), truncPKData)
 	}
 	// Confirm mixed purged/kept .value files exist so bulk purged bytes stay
 	// pinned on disk across restart until the 12h-20h rewrite.
-	mixPurgeFiles := scanStorageRoots(t, dir, true, toByteSlices(mixedPurgeTags), ".value").hitFiles(rootKV)
-	mixKeepFiles := scanStorageRoots(t, dir, true, toByteSlices(mixedKeepTags), ".value").hitFiles(rootKV)
 	sharedMixValues := 0
+	var sharedMixBytes uint64
 	for _, p := range mixPurgeFiles {
 		if slices.Contains(mixKeepFiles, p) {
 			sharedMixValues++
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("stat shared mixed value file %s: %v", p, err)
+			}
+			sharedMixBytes += uint64(fi.Size())
 		}
 	}
 	if sharedMixValues < mixedPairs/2 {
 		t.Fatalf("expected >= %d shared mixed kv_tn .value files before deletion, got %d (purge=%d keep=%d)",
 			mixedPairs/2, sharedMixValues, len(mixPurgeFiles), len(mixKeepFiles))
 	}
-	preScan := scanStorageRoots(t, dir, true, toByteSlices(slices.Concat(allPreMarkers, strmGoneTags[len(strmGoneTags)-1:])))
-	t.Logf("pre-delete 5-root scan ok: files=%d bytes=%d sharedMixValues=%d wal=%d ref_kv=%d kv=%d streams=%d columnar=%d",
-		preScan.totalFiles, preScan.totalBytes, sharedMixValues,
-		preScan.foundMarkerCount(rootWAL),
-		preScan.foundMarkerCount(rootRefKV),
-		preScan.foundMarkerCount(rootKV),
-		preScan.foundMarkerCount(rootStreams),
-		preScan.foundMarkerCount(rootColumnar),
-	)
+	const minSharedMixBytes = uint64(24 << 20)
+	if sharedMixBytes < minSharedMixBytes {
+		t.Fatalf("shared mixed kv_tn .value bytes = %d, want >= %d", sharedMixBytes, minSharedMixBytes)
+	}
 
-	// Wait for pending merges to settle so W_KV (StepBytesMax) is stable across
-	// s1 -> s2, then engage SpaceFS cap mode below disk_write_stop_bytes and
-	// verify client refusal.
-	procrunner.Until(5*time.Second, func() bool {
-		return gauge(t, s1.s, "osmia_storage_merge_pending_bytes") == 0 && gauge(t, s1.s, "osmia_storage_level0_runs") < 2
-	})
+	// Emit a fresh s_drop canary right before engaging cap and deleting batch 1
+	// so wal/ transitions from confirmed positive hits to 0 hits within < 1h.
+	var walTag string
+	for range 5 {
+		wt, wb := newBlob("sdwal", 64)
+		emitCanarySQL(t, s1.cl, "", "s_drop", wb)
+		if scanStorageRoots(t, dir, true, [][]byte{[]byte(wt)}, ".wal").foundMarkerCount(rootWAL) > 0 {
+			walTag = wt
+			batch1Gone = append(batch1Gone, wt)
+			break
+		}
+	}
+	if walTag == "" {
+		t.Fatal("pre-delete streaming scan found zero canary hits in root wal")
+	}
+
+	// Re-probe used space and engage SpaceFS cap mode below the settled
+	// disk_write_stop_bytes, then verify client refusal.
 	_, usedBefore := s1.setSpaceCap(t, scaleProbeCapBytes, false)
-	stopBytes := uint64(gauge(t, s1.s, "osmia_disk_write_stop_bytes"))
+	if liveStop := uint64(gauge(t, s1.s, "osmia_disk_write_stop_bytes")); liveStop > 0 {
+		stopBytes = liveStop
+	}
+	// Derive capBytes from the physically pinned sharedMixBytes (rather than
+	// usedBefore, which includes unshared files unlinked on s1 -> s2 restart):
+	// s2 starts with free ~= stopBytes - sharedMixBytes/2 (< s2 stop even after
+	// stop variation) and recovers to free ~= stopBytes + sharedMixBytes/2
+	// (> stopAfter once those pinned mixed .value files are rewritten).
 	if stopBytes == 0 {
 		t.Fatal("osmia_disk_write_stop_bytes = 0 on durable server")
 	}
-	const capDeficit = uint64(14 << 20)
-	if stopBytes <= capDeficit {
-		t.Fatalf("stopBytes %d <= capDeficit %d", stopBytes, capDeficit)
+	capDeficit := sharedMixBytes / 2
+	if usedBefore <= capDeficit {
+		t.Fatalf("usedBefore %d <= capDeficit %d", usedBefore, capDeficit)
 	}
-	capBytes := usedBefore + stopBytes - capDeficit
+	capBytes := stopBytes + capDeficit
 	s1.setSpaceCap(t, capBytes, true)
-	t.Logf("s1 cap engaged: usedBefore=%d stopBefore=%d capBytes=%d", usedBefore, stopBytes, capBytes)
+	t.Logf("s1 cap engaged: usedBefore=%d stopBefore=%d capBytes=%d l0=%v extraSlices=%v sharedData=%v sharedMixValues=%d sharedMixBytes=%d",
+		usedBefore, stopBytes, capBytes,
+		gauge(t, s1.s, "osmia_storage_level0_runs"),
+		gauge(t, s1.s, "osmia_storage_extra_slices"),
+		sharedDataFiles, sharedMixValues, sharedMixBytes)
 	assertDiskFullRefusesClient(t, s1, "kv_kept", "s_keep")
 
 	// Batch 1 deletions while full at t_del1.
@@ -699,15 +873,60 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		sqlStep("DROP QUEUE q_drop"),
 		sqlStep("DROP CONSUMER c_dlq"),
 	)
-	if !procrunner.Until(streamErasePatience, func() bool { return s1.scene(t, sceneStreamSegmentStamped) >= 1 }) {
-		t.Fatalf("timed out waiting for s_dlq erasure stamp after DROP CONSUMER")
+	if s1Stamped == 0 {
+		if !procrunner.Until(streamErasePatience, func() bool { return s1.scene(t, sceneStreamSegmentStamped) >= 1 }) {
+			t.Fatalf("timed out waiting for s_dlq erasure stamp after DROP CONSUMER (stamped=%v maxAge=%v erased=%v sdlqHits=%v)",
+				s1.scene(t, sceneStreamSegmentStamped),
+				s1.scene(t, sceneStreamMaxAgeExpired),
+				s1.scene(t, sceneStreamSegmentErased),
+				scanStorageRoots(t, dir, true, [][]byte{[]byte(sDLQTag)}, ".seg").hitFiles(rootStreams),
+			)
+		}
 	}
 
-	// Advance 5h (< RewriteStartAge) so coalesced DeleteRange on files shared
-	// with batch 1 must keep tDel1's original uptime deadline.
-	for range 5 {
-		s1.clk.step(time.Hour)
+	// Measure the < 1h WAL erasure bound directly on s1 right after confirming
+	// positive wal/ hits (walTag > 0 -> 0 hits strictly before t_del1 + 1h).
+	batch1WALDeadline := s1.clk.t0.Add(tDel1 + time.Hour)
+	walTagBytes := [][]byte{[]byte(walTag)}
+	batch1Bytes := toByteSlices(batch1Gone)
+	s1.clk.paceUntil(t, "s1 wal/ erasure < 1h from t_del1", 5*time.Minute, batch1WALDeadline.Add(-5*time.Minute), batch1WALDeadline.Add(-time.Second), batch1WALDeadline,
+		func() bool {
+			return len(scanStorageRoots(t, dir, true, walTagBytes, ".wal").hitFiles(rootWAL)) == 0 &&
+				len(scanStorageRoots(t, dir, true, batch1Bytes, ".wal").hitFiles(rootWAL)) == 0
+		},
+		func() string {
+			return fmt.Sprintf("walTagHits=%v batch1WalHits=%v",
+				scanStorageRoots(t, dir, true, walTagBytes, ".wal").hitFiles(rootWAL),
+				scanStorageRoots(t, dir, true, batch1Bytes, ".wal").hitFiles(rootWAL),
+			)
+		},
+	)
+
+	// Advance to 10h (< RewriteStartAge = 12h) from t_del1 so coalesced
+	// DeleteRange on files shared with batch 1 must keep t_del1's original
+	// uptime deadline; with a 10h gap, t_del1+20h (urgent rewrite) precedes
+	// t_del2+12h (RewriteStartAge).
+	targetDel2 := s1.clk.t0.Add(tDel1 + 10*time.Hour)
+	for s1.clk.now.Before(targetDel2) {
+		s1.clk.stepToward(time.Hour, targetDel2)
 		procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
+	}
+
+	// Assert kv_drop PKs still exist in the shared .data file(s) right before batch 2.
+	kvDropPKBytes := toByteSlices(kvDropPKs)
+	kvTruncPKBytes := toByteSlices(kvTruncPKs)
+	preB2Drop := scanStorageRoots(t, dir, true, kvDropPKBytes, ".data").hitFiles(rootKV)
+	preB2Trunc := scanStorageRoots(t, dir, true, kvTruncPKBytes, ".data").hitFiles(rootKV)
+	preB2Shared := false
+	for _, p := range sharedDataFiles {
+		if slices.Contains(preB2Drop, p) && slices.Contains(preB2Trunc, p) {
+			preB2Shared = true
+			break
+		}
+	}
+	if !preB2Shared {
+		t.Fatalf("expected kv_drop and kv_trunc PKs to still exist in shared .data files %v right before batch 2 (drop=%v trunc=%v)",
+			sharedDataFiles, preB2Drop, preB2Trunc)
 	}
 
 	// Batch 2 deletions while still full at t_del2.
@@ -723,17 +942,34 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		s1.cl.batchIn(t, ptn, sqlStep("PURGE TENANT FORCE"))
 	}
 	dropOutbox(t, s1.cl, "DROP OUTBOX FROM TENANT tk_string 'snd_obx' ON s_outbox", nil, outboxPending)
-	if !procrunner.Until(streamErasePatience, func() bool { return s1.scene(t, sceneStreamSegmentStamped) >= 4 }) {
-		t.Fatalf("timed out waiting for all mixed stream erasure stamps: stamped=%v", s1.scene(t, sceneStreamSegmentStamped))
+	wantStamped := float64(4) - s1Stamped
+	if !procrunner.Until(streamErasePatience, func() bool { return s1.scene(t, sceneStreamSegmentStamped) >= wantStamped }) {
+		t.Fatalf("timed out waiting for all mixed stream erasure stamps: stamped=%v want=%v (preRestart=%v)", s1.scene(t, sceneStreamSegmentStamped), wantStamped, s1Stamped)
 	}
 	s1Uptime := s1.clk.offset()
-	t.Logf("s1 pre-stop: free=%v stop=%v l0=%v extraSlices=%v",
+	t.Logf("s1 pre-stop: free=%v stop=%v l0=%v extraSlices=%v tDel1=%s tDel2=%s uptime=%s",
 		gauge(t, s1.s, "osmia_disk_free_bytes"),
 		gauge(t, s1.s, "osmia_disk_write_stop_bytes"),
 		gauge(t, s1.s, "osmia_storage_level0_runs"),
 		gauge(t, s1.s, "osmia_storage_extra_slices"),
+		tDel1, tDel2, s1Uptime,
 	)
 	s1.stopped(t)
+
+	// Confirm kv_drop PKs still exist in the shared .data file(s) right after
+	// stop before starting s2.
+	postStopDrop := scanStorageRoots(t, dir, false, kvDropPKBytes, ".data").hitFiles(rootKV)
+	postStopShared := false
+	for _, p := range sharedDataFiles {
+		if slices.Contains(postStopDrop, p) {
+			postStopShared = true
+			break
+		}
+	}
+	if !postStopShared {
+		t.Fatalf("expected kv_drop PKs to still exist in shared .data files %v right after restart stop (drop=%v)",
+			sharedDataFiles, postStopDrop)
+	}
 
 	// Restart with startup SpaceFS cap override active BEFORE diskmon's first sample.
 	s2 := startScaleServer(t, dir, true, scaleCapBytes{capBytes: capBytes, enospc: true})
@@ -750,12 +986,11 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 	resumedBefore := s2.scene(t, sceneDiskFullResumed)
 	erasedBefore := s2.scene(t, sceneStreamSegmentErased)
 
-	// 1. WAL clears within < 1h of t_del2 with zero client writes.
+	// 1. WAL stays clear for all batch 1 and batch 2 markers within < 1h of t_del2.
 	allGone := slices.Concat(batch1Gone, batch2Gone)
 	allGoneBytes := toByteSlices(allGone)
-	batch1Bytes := toByteSlices(batch1Gone)
 	walDeadline := s2.clk.t0.Add(time.Hour)
-	s2.clk.paceUntil(t, "wal/ erasure < 1h", 5*time.Minute, s2.clk.t0.Add(55*time.Minute), walDeadline.Add(-time.Second), walDeadline,
+	s2.clk.paceUntil(t, "s2 wal/ erasure < 1h", 5*time.Minute, s2.clk.t0.Add(55*time.Minute), walDeadline.Add(-time.Second), walDeadline,
 		func() bool {
 			scan := scanStorageRoots(t, dir, true, allGoneBytes, ".wal")
 			return len(scan.allHitFiles()) == 0
@@ -766,9 +1001,31 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		},
 	)
 
-	// 2. Batch 1 (including kv_drop sharing .value files with kv_trunc) clears
-	// strictly before t_del1 + 24h (only 19h after t_del2), confirming coalesced
-	// DeleteRange preserved the original 24h deletion uptime.
+	// 2. Coalesced DeleteRange check: kv_drop STRING PKs in the shared .data
+	// file(s) (sharing .data files with kv_trunc) must clear strictly before
+	// t_del2 + RewriteStartAge (12h), proving the original t_del1 timestamp was
+	// preserved instead of overwritten with t_del2.
+	const rewriteStartAge = 12 * time.Hour
+	coalescedRem := (tDel2 + rewriteStartAge) - s1Uptime
+	coalescedDeadline := s2.clk.t0.Add(coalescedRem)
+	s2.clk.paceUntil(t, "coalesced shared .data erasure < t_del2+RewriteStartAge", 15*time.Minute, coalescedDeadline.Add(-5*time.Minute), coalescedDeadline.Add(-time.Minute), coalescedDeadline,
+		func() bool {
+			dropHits := scanStorageRoots(t, dir, true, kvDropPKBytes, ".data").hitFiles(rootKV)
+			for _, p := range sharedDataFiles {
+				if slices.Contains(dropHits, p) {
+					return false
+				}
+			}
+			return true
+		},
+		func() string {
+			dropHits := scanStorageRoots(t, dir, true, kvDropPKBytes, ".data").hitFiles(rootKV)
+			return fmt.Sprintf("sharedData=%v dropHits=%v deletedFiles=%v",
+				sharedDataFiles, dropHits, gauge(t, s2.s, "osmia_storage_deleted_data_files"))
+		},
+	)
+
+	// 3. Remaining batch 1 markers clear strictly before t_del1 + 24h.
 	batch1Rem := (tDel1 + 24*time.Hour) - s1Uptime
 	b1Deadline := s2.clk.t0.Add(batch1Rem)
 	s2.clk.paceUntil(t, "batch1 5-root erasure < t_del1+24h", 15*time.Minute, b1Deadline.Add(-5*time.Minute), b1Deadline.Add(-time.Minute), b1Deadline,
@@ -782,7 +1039,7 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		},
 	)
 
-	// 3. Remaining deleted canaries & STRING PKs clear across all 5 roots
+	// 4. Remaining deleted canaries & STRING PKs clear across all 5 roots
 	// strictly before t_del2 + 24h, free space rises >= disk_write_stop_bytes,
 	// disk_full_resumed fires, and stream_segment_erased fires.
 	batch2Rem := (tDel2 + 24*time.Hour) - s1Uptime
@@ -841,7 +1098,7 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		{root: rootRefKV, tags: refKeptTags},
 		{root: rootKV, tags: kvKeptTags},
 		{root: rootColumnar, tags: colKeptTags},
-		{root: rootStreams, tags: strmKeptTags},
+		{root: rootStreams, tags: strmKeepTags},
 	} {
 		ctrl := scanStorageRoots(t, dir, false, toByteSlices(tc.tags))
 		if len(ctrl.hitFiles(tc.root)) == 0 {
@@ -998,14 +1255,17 @@ func TestDiskFullScaleOldVersionErase168h(t *testing.T) {
 	if hits := postGone.allHitFiles(); len(hits) > 0 {
 		t.Fatalf("overwritten old-version canary bytes remained after < 168h in %v", hits)
 	}
-	if len(scanStorageRoots(t, dir, false, toByteSlices(inlineNew), ".data").hitFiles(rootKV)) == 0 {
-		t.Fatal("current inline values missing from shards/*/kv/*.data after rewrite")
+	if got := scanStorageRoots(t, dir, false, toByteSlices(inlineNew), ".data").foundMarkerCount(rootKV); got != len(inlineNew) {
+		t.Fatalf("current inline values found %d/%d in shards/*/kv/*.data after rewrite", got, len(inlineNew))
 	}
-	if len(scanStorageRoots(t, dir, false, toByteSlices(blobNew), ".value").hitFiles(rootKV)) == 0 {
-		t.Fatal("current large values missing from shards/*/kv/*.value after rewrite")
+	if got := scanStorageRoots(t, dir, false, toByteSlices(blobNew), ".value").foundMarkerCount(rootKV); got != len(blobNew) {
+		t.Fatalf("current large values found %d/%d in shards/*/kv/*.value after rewrite", got, len(blobNew))
 	}
-	if len(scanStorageRoots(t, dir, false, toByteSlices(slices.Concat(colNew, colOld[updRows+2:])), ".cpart").hitFiles(rootColumnar)) == 0 {
-		t.Fatal("current/kept columnar values missing from shards/*/columnar/*.cpart after rewrite")
+	if got := scanStorageRoots(t, dir, false, toByteSlices(colNew), ".cpart").foundMarkerCount(rootColumnar); got != len(colNew) {
+		t.Fatalf("updated columnar values found %d/%d in shards/*/columnar/*.cpart after rewrite", got, len(colNew))
+	}
+	if got := scanStorageRoots(t, dir, false, toByteSlices(colOld[updRows+2:]), ".cpart").foundMarkerCount(rootColumnar); got != len(colOld[updRows+2:]) {
+		t.Fatalf("untouched columnar values found %d/%d in shards/*/columnar/*.cpart after rewrite", got, len(colOld[updRows+2:]))
 	}
 	t.Logf("old-version 5-root scan ok: files=%d bytes=%d offset=%s", postGone.totalFiles, postGone.totalBytes, three.clk.offset())
 }
@@ -1013,10 +1273,11 @@ func TestDiskFullScaleOldVersionErase168h(t *testing.T) {
 func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 	parallel(t)
 	dir := t.TempDir()
-	s := startScaleServer(t, dir, false, scaleCapNone{})
+	s1 := startScaleServer(t, dir, false, scaleCapNone{})
 
-	s.cl.execDDL(t,
+	s1.cl.execDDL(t,
 		sqlStep(createTKString),
+		sqlStep("CREATE TABLE kv_pad (tn tk_string, id STRING, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE STREAM q_gap (ws tk_string, kind STRING, body STRING) TENANT KEY (ws)"),
 		sqlStep("CREATE STREAM q_live (ws tk_string, kind STRING, body STRING) TENANT KEY (ws)"),
 		sqlStep("CREATE STREAM s_refuse (body STRING)"),
@@ -1031,7 +1292,7 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 		valBodyBytes   = 32 << 10
 	)
 	rnd := rand.New(rand.NewPCG(1642, 3))
-	controlled(t, s.cl, "PAUSE OUTBOX", true)
+	controlled(t, s1.cl, "PAUSE OUTBOX", true)
 
 	var dataMarkers, valueMarkers, retiredMarkers [][]byte
 	for start := 0; start < groups; start += batchReceivers {
@@ -1050,31 +1311,50 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 				sqlStep("EMIT ASYNC INTO q_gap (ws, kind, body) VALUES ($p1, 'v', $p2) RETURNING _event_id", stringValue(dst), stringValue(vBody)),
 			)
 		}
-		res := s.cl.emitIn(t, "snd", steps...)
+		res := s1.cl.emitIn(t, "snd", steps...)
 		for _, step := range res {
 			retiredMarkers = append(retiredMarkers, parseReturnedUUIDBytes(t, step))
 		}
 	}
 
-	// Confirm positive pre-checkpoint presence in wal/ before the 30m
-	// checkpoint flushes hour-0 dead events into .data and .value files.
-	if hits := scanStorageRoots(t, dir, true, slices.Concat(dataMarkers, valueMarkers), ".wal").hitFiles(rootWAL); len(hits) == 0 {
-		t.Fatal("pre-delete outbox canaries missing from wal/")
+	// Confirm pre-flush presence in wal/, then flush hour-0 q_gap events into
+	// L0 run 1 on sender "snd"'s shard (s1 stop), add a tiny L0 run 2 on the
+	// same shard (s2 stop), and let s3 merge both into the base level at hour
+	// 0 (L0 = 0 on "snd"). That keeps q_gap's .data and .value files
+	// physically on disk alongside flushed retired_dedup in L0 run 1 after
+	// delivery instead of dropping q_gap via an immediate L0 merge.
+	if got := scanStorageRoots(t, dir, true, slices.Concat(dataMarkers, valueMarkers), ".wal").foundMarkerCount(rootWAL); got == 0 {
+		t.Fatal("pre-flush outbox canaries missing from wal/")
 	}
+	s1.stopped(t)
 
-	// Flush hour-0 dead events to KV .data and .value files.
-	s.clk.step(31 * time.Minute)
-	if !procrunner.Until(processLimit, func() bool {
-		dataHits := scanStorageRoots(t, dir, true, dataMarkers, ".data").hitFiles(rootKV)
-		valHits := scanStorageRoots(t, dir, true, valueMarkers, ".value").hitFiles(rootKV)
-		if len(dataHits) > 0 && len(valHits) > 0 {
-			return true
+	s2 := startScaleServer(t, dir, false, scaleCapNone{})
+	s2.cl.batchIn(t, "snd", sqlStep("INSERT INTO kv_pad (id, body) VALUES ('pad', 'pad')"))
+	s2.stopped(t)
+
+	s := startScaleServer(t, dir, false, scaleCapNone{})
+	level0MergeBytes := func() float64 {
+		for _, m := range endpointsScrape(t, s.s)["osmia_storage_step_bytes_total"].GetMetric() {
+			if endpointsLabels(m)["kind"] == "level0_merge" {
+				return m.GetCounter().GetValue()
+			}
 		}
-		s.clk.step(time.Second)
-		procrunner.WaitWallClockAdvance(t, scaleWaitInterval)
-		return false
+		return 0
+	}
+	if !procrunner.Until(processLimit, func() bool {
+		return level0MergeBytes() > 0 && gauge(t, s.s, "osmia_storage_level0_runs") < 2 && gauge(t, s.s, "osmia_storage_merge_pending_bytes") == 0
 	}) {
-		t.Fatal("dead outbox_payload canaries were not flushed to both .data and .value files")
+		t.Fatalf("timed out waiting for q_gap base-level merge at hour 0 (level0Merge=%v l0=%v mergePending=%v)",
+			level0MergeBytes(),
+			gauge(t, s.s, "osmia_storage_level0_runs"),
+			gauge(t, s.s, "osmia_storage_merge_pending_bytes"),
+		)
+	}
+	if got := scanStorageRoots(t, dir, true, dataMarkers, ".data").foundMarkerCount(rootKV); got == 0 {
+		t.Fatal("q_gap inline outbox_payload canaries missing from .data before delivery")
+	}
+	if got := scanStorageRoots(t, dir, true, valueMarkers, ".value").foundMarkerCount(rootKV); got == 0 {
+		t.Fatal("q_gap large outbox_payload canaries missing from .value before delivery")
 	}
 
 	controlled(t, s.cl, "RESUME OUTBOX", true)
@@ -1098,7 +1378,11 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 		s.cl.emitIn(t, "snd", steps...)
 	}
 
-	// Verify retired_dedup canaries hit .data and dead canaries clear wal/ < 1h from deletion.
+	// Confirm retired_dedup canaries hit wal/ before the 30m checkpoint
+	// flushes them into L0 run 1 and truncates wal/ strictly < 1h from deletion.
+	if got := scanStorageRoots(t, dir, true, retiredMarkers, ".wal").foundMarkerCount(rootWAL); got == 0 {
+		t.Fatal("pre-checkpoint retired_dedup canaries missing from wal/")
+	}
 	walDeadline := deletedAt.Add(time.Hour)
 	allDead := slices.Concat(dataMarkers, valueMarkers, retiredMarkers)
 	s.clk.step(31 * time.Minute)
@@ -1141,16 +1425,52 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 		return n == groups
 	})
 
-	preCapScan := scanStorageRoots(t, dir, true, allDead)
+	// Assert all three dead canary kinds are physically present on disk at the
+	// exact moment SpaceFS cap mode is engaged.
+	preDataScan := scanStorageRoots(t, dir, true, dataMarkers, ".data")
+	preValScan := scanStorageRoots(t, dir, true, valueMarkers, ".value")
+	preRetScan := scanStorageRoots(t, dir, true, retiredMarkers, ".data")
+	if got := preDataScan.foundMarkerCount(rootKV); got == 0 {
+		t.Fatalf("pre-cap scan found 0/%d dataMarkers in .data", len(dataMarkers))
+	}
+	if got := preValScan.foundMarkerCount(rootKV); got == 0 {
+		t.Fatalf("pre-cap scan found 0/%d valueMarkers in .value", len(valueMarkers))
+	}
+	if got := preRetScan.foundMarkerCount(rootKV); got == 0 {
+		t.Fatalf("pre-cap scan found 0/%d retiredMarkers in .data", len(retiredMarkers))
+	}
+	var reclaimableBytes uint64
+	for _, p := range preValScan.hitFiles(rootKV) {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat pre-cap value file %s: %v", p, err)
+		}
+		reclaimableBytes += uint64(fi.Size())
+	}
+	const minReclaimable = uint64(8 << 20)
+	if reclaimableBytes < minReclaimable {
+		t.Fatalf("pre-cap reclaimable .value bytes = %d, want >= %d", reclaimableBytes, minReclaimable)
+	}
+
 	_, usedBefore := s.setSpaceCap(t, scaleProbeCapBytes, false)
 	stopBytes := uint64(gauge(t, s.s, "osmia_disk_write_stop_bytes"))
 	if stopBytes == 0 {
 		t.Fatal("osmia_disk_write_stop_bytes = 0 on durable server")
 	}
-	const capDeficit = uint64(32 << 10)
+	// Place cap strictly below stop by half the physically reclaimable .value
+	// bytes so stop drift and 300-delivery growth cannot prevent recovery.
+	capDeficit := reclaimableBytes / 2
+	if stopBytes <= capDeficit {
+		t.Fatalf("stopBytes %d <= capDeficit %d", stopBytes, capDeficit)
+	}
 	capBytes := usedBefore + stopBytes - capDeficit
 	availEngaged, usedEngaged := s.setSpaceCap(t, capBytes, true)
-	t.Logf("outbox cap engaged: realBytes=%d deadFiles=%d usedBefore=%d usedEngaged=%d availEngaged=%d stopBytes=%d capBytes=%d", preCapScan.totalBytes, len(preCapScan.allHitFiles()), usedBefore, usedEngaged, availEngaged, stopBytes, capBytes)
+	t.Logf("outbox cap engaged: data=%d/%d value=%d/%d retired=%d/%d reclaimableValueBytes=%d capDeficit=%d usedBefore=%d usedEngaged=%d availEngaged=%d stopBytes=%d capBytes=%d",
+		preDataScan.foundMarkerCount(rootKV), len(dataMarkers),
+		preValScan.foundMarkerCount(rootKV), len(valueMarkers),
+		preRetScan.foundMarkerCount(rootKV), len(retiredMarkers),
+		reclaimableBytes, capDeficit, usedBefore, usedEngaged, availEngaged, stopBytes, capBytes,
+	)
 	resumedBefore := s.scene(t, sceneDiskFullResumed)
 	adjRejBefore := s.scene(t, sceneDiskFullRejected)
 	assertDiskFullRefusesClient(t, s, "kv_refuse", "s_refuse")
@@ -1246,45 +1566,211 @@ func TestDiskFullScaleDefectGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		rawCanary := []byte("BOUNDARY_RAW_CANARY_0123456789")
+		rawCanary1 := []byte("BOUNDARY_RAW_CANARY1_012345678")
+		rawCanary2 := []byte("BOUNDARY_RAW_CANARY2_987654321")
+		cpartCanary1 := []byte("BOUNDARY_ZSTD_CPART_CANARY1_123456789")
+		cpartCanary2 := []byte("BOUNDARY_ZSTD_CPART_CANARY2_987654321")
 		oneByte := []byte{0xfd}
-		rawData := bytes.Repeat([]byte{'a'}, scanChunkBytes+64)
-		copy(rawData[scanChunkBytes-5:], rawCanary)
+
+		overlap := len(cpartCanary1) - 1
+		windowBytes := scanChunkBytes + overlap
+
+		rawData := bytes.Repeat([]byte{'a'}, 2*windowBytes+64)
+		copy(rawData[windowBytes-5:], rawCanary1)
+		copy(rawData[2*windowBytes-5:], rawCanary2)
 		rawData[len(rawData)-1] = oneByte[0]
 		if err := os.WriteFile(filepath.Join(walPath, "0001.wal"), rawData, 0o600); err != nil {
 			t.Fatal(err)
 		}
 
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderCRC(false))
-		if err != nil {
-			t.Fatal(err)
+		// Build a >2-window .cpart column chunk where zstd Huffman-compresses
+		// the literal stream (using non-repeating biased ASCII bytes so the
+		// literal table exceeds zstd's Huffman threshold) and both decoded
+		// canaries straddle streaming decode window edges without appearing
+		// verbatim in the raw compressed bytes.
+		rng := rand.New(rand.NewPCG(1642, 9))
+		const alphabet = "________AAAAAAAAAAAAAAAABBBBBBBBCCCCCCCCDDDDDDDDEEEEEEEE0123456789NOPQRSTUVWYZZ"
+		framePayload := make([]byte, 2*windowBytes+64)
+		for i := range framePayload {
+			if i%256 < 16 {
+				framePayload[i] = alphabet[rng.IntN(len(alphabet))]
+			} else {
+				framePayload[i] = 'a' + byte(i%4)
+			}
 		}
-		cpartCanary := []byte("BOUNDARY_ZSTD_CPART_CANARY_9876543210")
-		framePayload := append(bytes.Repeat([]byte("compressible-"), 128), cpartCanary...)
-		frame := enc.EncodeAll(framePayload, nil)
-		if err := enc.Close(); err != nil {
-			t.Fatal(err)
+		// Give the encoder diverse skewed literals (around 16 KiB) while
+		// keeping the rest highly compressible so decoding is fast.
+		for i := 0; i < 16<<10; i += 2 {
+			framePayload[i] = alphabet[rng.IntN(len(alphabet))]
 		}
-		cpartData := make([]byte, scanChunkBytes-2)
-		cpartData = append(cpartData, frame...)
-		// Trailing 4-byte checksum matching .cpart chunk framing.
-		cpartData = append(cpartData, 0xde, 0xad, 0xbe, 0xef)
-		if err := os.WriteFile(filepath.Join(colPath, "0001.cpart"), cpartData, 0o600); err != nil {
-			t.Fatal(err)
+		copy(framePayload[windowBytes-5:], cpartCanary1)
+		copy(framePayload[2*windowBytes-5:], cpartCanary2)
+		userFrame := writeTestCpart(t, filepath.Join(colPath, "0001.cpart"), framePayload)
+		if bytes.Contains(userFrame, cpartCanary1) || bytes.Contains(userFrame, cpartCanary2) {
+			t.Fatal("compressed zstd frame unexpectedly contains plaintext cpart canary bytes")
 		}
 
-		scan := scanStorageRoots(t, dir, false, [][]byte{rawCanary, cpartCanary, oneByte})
+		scan := scanStorageRoots(t, dir, false, [][]byte{rawCanary1, rawCanary2, oneByte, cpartCanary1, cpartCanary2})
 		if len(scan.hitFiles(rootWAL)) != 1 {
 			t.Fatalf("expected 1 WAL boundary hit, got %v", scan.hitFiles(rootWAL))
 		}
-		if scan.foundMarkerCount(rootWAL) < 2 {
-			t.Fatalf("expected raw boundary canary and 1-byte marker in WAL, found %d", scan.foundMarkerCount(rootWAL))
+		for _, idx := range []int{0, 1, 2} {
+			if _, ok := scan.markersByRoot[rootWAL][idx]; !ok {
+				t.Fatalf("expected WAL marker index %d hit in %s (got %v)", idx, rootWAL, scan.markersByRoot[rootWAL])
+			}
 		}
 		if len(scan.hitFiles(rootColumnar)) != 1 {
 			t.Fatalf("expected 1 .cpart zstd boundary hit, got %v", scan.hitFiles(rootColumnar))
 		}
-		if _, ok := scan.markersByRoot[rootColumnar][1]; !ok {
-			t.Fatalf("expected compressed .cpart boundary canary hit in %s", rootColumnar)
+		for _, idx := range []int{3, 4} {
+			if _, ok := scan.markersByRoot[rootColumnar][idx]; !ok {
+				t.Fatalf("expected decoded .cpart boundary marker index %d hit in %s (got %v)", idx, rootColumnar, scan.markersByRoot[rootColumnar])
+			}
+		}
+	})
+
+	t.Run("cpart_corrupt_fails_closed", func(t *testing.T) {
+		marker := []byte("CORRUPT_CPART_CANARY_0123456789")
+		payload := append(bytes.Repeat([]byte("corrupt-guard-"), 128), marker...)
+		makeDir := func(t *testing.T) (dir, file string) {
+			t.Helper()
+			dir = t.TempDir()
+			colPath := filepath.Join(dir, shardsDir, "global", "columnar")
+			if err := os.MkdirAll(colPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			file = filepath.Join(colPath, "0001.cpart")
+			writeTestCpart(t, file, payload)
+			return dir, file
+		}
+
+		// 1. Valid baseline succeeds and finds marker.
+		baseDir, _ := makeDir(t)
+		res, err := scanStorageRootsErr(baseDir, false, [][]byte{marker}, ".cpart")
+		if err != nil {
+			t.Fatalf("valid .cpart scan returned error: %v", err)
+		}
+		if res.foundMarkerCount(rootColumnar) != 1 {
+			t.Fatalf("valid .cpart scan found %d markers, want 1", res.foundMarkerCount(rootColumnar))
+		}
+
+		// 2. Truncated .cpart fails closed.
+		truncDir, truncFile := makeDir(t)
+		raw, err := os.ReadFile(truncFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(truncFile, raw[:len(raw)-16], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := scanStorageRootsErr(truncDir, false, [][]byte{marker}, ".cpart"); err == nil {
+			t.Fatal("truncated .cpart succeeded with allowVanished=false, want error")
+		}
+
+		// 3. Bit-flipped frame byte fails CRC check.
+		flipDir, flipFile := makeDir(t)
+		f, err := os.Open(flipFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		refs, err := readCpartChunks(f, fi.Size(), flipFile)
+		_ = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		userRef := refs[3]
+		data, err := os.ReadFile(flipFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flipOff := int(userRef.off) + int(userRef.size-4)/2
+		data[flipOff] ^= 0x01
+		if err := os.WriteFile(flipFile, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := scanStorageRootsErr(flipDir, false, [][]byte{marker}, ".cpart"); err == nil {
+			t.Fatal("bit-flipped .cpart frame succeeded with allowVanished=false, want CRC error")
+		}
+
+		// 4. Corrupted zstd frame header with recomputed chunk CRC fails zstd header/decode check.
+		hdrCorrupt := slices.Clone(data)
+		frameStart := int(userRef.off)
+		frameEnd := int(userRef.off) + int(userRef.size-4)
+		hdrCorrupt[frameStart] ^= 0xff
+		crc := crc32.Checksum(hdrCorrupt[frameStart:frameEnd], cpartCRCTable)
+		binary.LittleEndian.PutUint32(hdrCorrupt[frameEnd:frameEnd+4], crc)
+		if err := os.WriteFile(flipFile, hdrCorrupt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := scanStorageRootsErr(flipDir, false, [][]byte{marker}, ".cpart"); err == nil {
+			t.Fatal("corrupt zstd frame header with recomputed CRC succeeded with allowVanished=false, want decode error")
+		}
+
+		// 5. Truncated zstd frame inside a valid chunk+directory+footer fails zstd decode check.
+		badFrame := data[frameStart : frameEnd-4]
+		shortPath := filepath.Join(flipDir, shardsDir, "global", "columnar", "0001.cpart")
+		writeBadChunkCpart := func(path string, frame []byte, declaredRaw uint32) {
+			t.Helper()
+			hdr := slices.Clone(data[:int(refs[0].off)])
+			var out bytes.Buffer
+			out.Write(hdr)
+			var newRefs [4]cpartChunkRef
+			for i := range 4 {
+				off := uint64(out.Len())
+				if i < 3 {
+					chunk := data[int(refs[i].off):int(refs[i].off+uint64(refs[i].size))]
+					out.Write(chunk)
+					newRefs[i] = cpartChunkRef{off: off, size: refs[i].size, raw: refs[i].raw}
+				} else {
+					out.Write(frame)
+					out.Write(binary.LittleEndian.AppendUint32(nil, crc32.Checksum(frame, cpartCRCTable)))
+					newRefs[i] = cpartChunkRef{off: off, size: uint32(len(frame) + 4), raw: declaredRaw}
+				}
+			}
+			dirOff := uint64(out.Len())
+			var d bytes.Buffer
+			d.Write(binary.LittleEndian.AppendUint32(nil, 1))
+			d.Write(binary.LittleEndian.AppendUint32(nil, 1))
+			d.Write(binary.LittleEndian.AppendUint16(nil, 1))
+			d.WriteByte('t')
+			d.Write(binary.LittleEndian.AppendUint32(nil, 0))
+			d.Write(binary.LittleEndian.AppendUint32(nil, 1))
+			d.Write(binary.LittleEndian.AppendUint64(nil, 1))
+			d.Write(binary.LittleEndian.AppendUint64(nil, 1))
+			for _, nr := range newRefs {
+				d.Write(binary.LittleEndian.AppendUint64(nil, nr.off))
+				d.Write(binary.LittleEndian.AppendUint32(nil, nr.size))
+				d.Write(binary.LittleEndian.AppendUint32(nil, nr.raw))
+			}
+			d.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+			d.Write(binary.LittleEndian.AppendUint32(nil, crc32.Checksum(d.Bytes(), cpartCRCTable)))
+			dirLen := uint64(d.Len())
+			out.Write(d.Bytes())
+			var ftr bytes.Buffer
+			ftr.Write(binary.LittleEndian.AppendUint64(nil, dirOff))
+			ftr.Write(binary.LittleEndian.AppendUint64(nil, dirLen))
+			ftr.Write(binary.LittleEndian.AppendUint32(nil, 1))
+			ftr.Write(cpartMagic[:])
+			ftr.Write(binary.LittleEndian.AppendUint32(nil, crc32.Checksum(ftr.Bytes(), cpartCRCTable)))
+			out.Write(ftr.Bytes())
+			if err := os.WriteFile(path, out.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeBadChunkCpart(shortPath, badFrame, userRef.raw)
+		if _, err := scanStorageRootsErr(flipDir, false, [][]byte{marker}, ".cpart"); err == nil {
+			t.Fatal("truncated zstd frame inside valid .cpart chunk succeeded with allowVanished=false, want decode error")
+		}
+
+		// 6. Valid zstd frame whose decoded length differs from directory raw fails size check.
+		writeBadChunkCpart(shortPath, data[frameStart:frameEnd], userRef.raw+1)
+		if _, err := scanStorageRootsErr(flipDir, false, [][]byte{marker}, ".cpart"); err == nil {
+			t.Fatal("mismatched .cpart raw byte count succeeded with allowVanished=false, want size error")
 		}
 	})
 

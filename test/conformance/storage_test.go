@@ -2,8 +2,10 @@ package conformance
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -119,6 +121,23 @@ const (
 	// maxZstdDecodedBytes bounds a single decoded .cpart column chunk (RowGroup
 	// rows of max-width keys plus framing).
 	maxZstdDecodedBytes = 36 << 20
+
+	cpartFormatVersion = 1
+	cpartHeaderFixed   = 8 + 4 + 8 + 4
+	cpartHeaderColumn  = 9
+	cpartFooterSize    = 32
+	cpartColumnsMax    = 1024
+	cpartSysChunks     = 3
+	cpartSpanFixed     = 2 + 4 + 4 + 8 + 8
+	cpartZoneFixed     = 1 + 4 + 4 + 1 + 1
+	cpartMaxDirBytes   = 64 << 20
+	cpartCRCBufBytes   = 32 << 10
+	cpartKindString    = 7
+)
+
+var (
+	cpartMagic    = [8]byte{'O', 'S', 'M', 'C', 'P', 'A', 'R', '1'}
+	cpartCRCTable = crc32.MakeTable(crc32.Castagnoli)
 )
 
 var allStorageRoots = []storageRoot{
@@ -143,6 +162,14 @@ type storageFile struct {
 // discovered entry fails the test.
 func storageLayerFiles(t *testing.T, dir string, allowVanished bool) []storageFile {
 	t.Helper()
+	files, err := storageLayerFilesErr(dir, allowVanished)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func storageLayerFilesErr(dir string, allowVanished bool) ([]storageFile, error) {
 	type rootEntry struct {
 		root storageRoot
 		path string
@@ -155,7 +182,7 @@ func storageLayerFiles(t *testing.T, dir string, allowVanished bool) []storageFi
 	entries, err := os.ReadDir(shardsPath)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("read shards dir %s: %v", shardsPath, err)
+			return nil, fmt.Errorf("read shards dir %s: %w", shardsPath, err)
 		}
 	} else {
 		for _, ent := range entries {
@@ -186,7 +213,7 @@ func storageLayerFiles(t *testing.T, dir string, allowVanished bool) []storageFi
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("walk storage root %s (%s): %v", r.root, r.path, err)
+			return nil, fmt.Errorf("walk storage root %s (%s): %w", r.root, r.path, err)
 		}
 	}
 	slices.SortFunc(out, func(a, b storageFile) int {
@@ -195,7 +222,7 @@ func storageLayerFiles(t *testing.T, dir string, allowVanished bool) []storageFi
 		}
 		return strings.Compare(a.path, b.path)
 	})
-	return out
+	return out, nil
 }
 
 // canaryScanResult summarizes hits found by scanStorageRoots, grouped by root
@@ -235,15 +262,14 @@ type byteMatcher struct {
 	maxLen     int
 }
 
-func newByteMatcher(t *testing.T, markers [][]byte) *byteMatcher {
-	t.Helper()
+func newByteMatcher(markers [][]byte) (*byteMatcher, error) {
 	m := &byteMatcher{
 		markers: markers,
 		buckets: make(map[uint16][]int, len(markers)),
 	}
 	for i, mk := range markers {
 		if len(mk) == 0 {
-			t.Fatalf("canary marker %d is empty", i)
+			return nil, fmt.Errorf("canary marker %d is empty", i)
 		}
 		if len(mk) > m.maxLen {
 			m.maxLen = len(mk)
@@ -256,7 +282,7 @@ func newByteMatcher(t *testing.T, markers [][]byte) *byteMatcher {
 		m.prefixBits[k>>6] |= uint64(1) << (k & 63)
 		m.buckets[k] = append(m.buckets[k], i)
 	}
-	return m
+	return m, nil
 }
 
 func (m *byteMatcher) scan(window []byte, onHit func(idx int)) {
@@ -284,25 +310,37 @@ func (m *byteMatcher) scan(window []byte, onHit func(idx int)) {
 
 // scanStorageRoots streams every regular file across all five on-disk storage
 // roots using fixed-size 1 MiB chunks with maxCanaryLen-1 trailing-byte
-// overlap. For .cpart files under shards/*/columnar/, embedded zstd frames are
-// also decoded in bounded 1 MiB streaming chunks. When exts is non-empty, only
-// files whose path ends with one of exts are scanned.
+// overlap. For .cpart files under shards/*/columnar/, every zstd chunk frame
+// listed in the file directory is checksum-verified and decoded in bounded
+// 1 MiB streaming chunks to its exact recorded uncompressed byte count. When
+// exts is non-empty, only files whose path ends with one of exts are scanned.
 func scanStorageRoots(t *testing.T, dir string, allowVanished bool, markers [][]byte, exts ...string) canaryScanResult {
 	t.Helper()
+	res, err := scanStorageRootsErr(dir, allowVanished, markers, exts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func scanStorageRootsErr(dir string, allowVanished bool, markers [][]byte, exts ...string) (canaryScanResult, error) {
 	res := canaryScanResult{
 		filesByRoot:   make(map[storageRoot][]string, len(allStorageRoots)),
 		markersByRoot: make(map[storageRoot]map[int]struct{}, len(allStorageRoots)),
 	}
 	if len(markers) == 0 {
-		return res
+		return res, nil
 	}
-	matcher := newByteMatcher(t, markers)
-	decOverlap := max(matcher.maxLen-1, 0)
-	rawOverlap := max(decOverlap, len(zstdMagic)-1)
-	readBuf := make([]byte, scanChunkBytes+rawOverlap)
+	matcher, err := newByteMatcher(markers)
+	if err != nil {
+		return res, err
+	}
+	overlap := max(matcher.maxLen-1, 0)
+	readBuf := make([]byte, scanChunkBytes+overlap)
 	var (
 		dec    *zstd.Decoder
 		decBuf []byte
+		crcBuf []byte
 	)
 	defer func() {
 		if dec != nil {
@@ -310,13 +348,16 @@ func scanStorageRoots(t *testing.T, dir string, allowVanished bool, markers [][]
 		}
 	}()
 
-	for _, sf := range storageLayerFiles(t, dir, allowVanished) {
+	files, err := storageLayerFilesErr(dir, allowVanished)
+	if err != nil {
+		return res, err
+	}
+	for _, sf := range files {
 		if len(exts) > 0 && !slices.ContainsFunc(exts, func(ext string) bool { return strings.HasSuffix(sf.path, ext) }) {
 			continue
 		}
 		isCpart := sf.root == rootColumnar && strings.HasSuffix(sf.path, ".cpart")
 		if isCpart && dec == nil {
-			var err error
 			dec, err = zstd.NewReader(nil,
 				zstd.WithDecoderConcurrency(1),
 				zstd.WithDecoderLowmem(true),
@@ -324,11 +365,12 @@ func scanStorageRoots(t *testing.T, dir string, allowVanished bool, markers [][]
 				zstd.WithDecoderMaxWindow(1<<26),
 			)
 			if err != nil {
-				t.Fatalf("zstd.NewReader: %v", err)
+				return res, fmt.Errorf("zstd.NewReader: %w", err)
 			}
-			decBuf = make([]byte, scanChunkBytes+decOverlap)
+			decBuf = make([]byte, scanChunkBytes+overlap)
+			crcBuf = make([]byte, cpartCRCBufBytes)
 		}
-		matched, size, ok := scanStorageFile(t, sf.path, isCpart, allowVanished, rawOverlap, decOverlap, readBuf, dec, decBuf, matcher, func(idx int) {
+		matched, size, ok, serr := scanStorageFileErr(sf.path, isCpart, allowVanished, overlap, readBuf, dec, decBuf, crcBuf, matcher, func(idx int) {
 			set := res.markersByRoot[sf.root]
 			if set == nil {
 				set = make(map[int]struct{})
@@ -336,6 +378,9 @@ func scanStorageRoots(t *testing.T, dir string, allowVanished bool, markers [][]
 			}
 			set[idx] = struct{}{}
 		})
+		if serr != nil {
+			return res, serr
+		}
 		if !ok {
 			continue
 		}
@@ -345,41 +390,39 @@ func scanStorageRoots(t *testing.T, dir string, allowVanished bool, markers [][]
 			res.filesByRoot[sf.root] = append(res.filesByRoot[sf.root], sf.path)
 		}
 	}
-	return res
+	return res, nil
 }
 
-func scanStorageFile(
-	t *testing.T,
+func scanStorageFileErr(
 	path string,
 	isCpart bool,
 	allowVanished bool,
-	rawOverlap int,
-	decOverlap int,
+	overlap int,
 	readBuf []byte,
 	dec *zstd.Decoder,
 	decBuf []byte,
+	crcBuf []byte,
 	matcher *byteMatcher,
 	record func(idx int),
-) (matched bool, size int64, ok bool) {
-	t.Helper()
+) (matched bool, size int64, ok bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if allowVanished && errors.Is(err, fs.ErrNotExist) {
-			return false, 0, false
+			return false, 0, false, nil
 		}
-		t.Fatalf("open %s: %v", path, err)
+		return false, 0, false, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil {
-			t.Fatalf("close %s: %v", path, cerr)
+			err = errors.Join(err, fmt.Errorf("close %s: %w", path, cerr))
 		}
 	}()
 	fi, err := f.Stat()
 	if err != nil {
 		if allowVanished && errors.Is(err, fs.ErrNotExist) {
-			return false, 0, false
+			return false, 0, false, nil
 		}
-		t.Fatalf("stat %s: %v", path, err)
+		return false, 0, false, fmt.Errorf("stat %s: %w", path, err)
 	}
 	size = fi.Size()
 
@@ -387,36 +430,16 @@ func scanStorageFile(
 		matched = true
 		record(idx)
 	}
-	var (
-		carry        int
-		offset       int64
-		lastMagicPos int64
-	)
+	carry := 0
 	for {
 		n, rerr := f.Read(readBuf[carry:])
 		if n > 0 {
 			window := readBuf[:carry+n]
-			windowStart := offset - int64(carry)
 			matcher.scan(window, onHit)
-			if isCpart {
-				for off := 0; ; {
-					rel := bytes.Index(window[off:], zstdMagic)
-					if rel < 0 {
-						break
-					}
-					pos := windowStart + int64(off+rel)
-					if pos >= lastMagicPos {
-						scanZstdFrame(f, size, pos, dec, decBuf, decOverlap, matcher, onHit)
-						lastMagicPos = pos + 1
-					}
-					off += rel + 1
-				}
-			}
-			offset += int64(n)
-			if rawOverlap > 0 {
-				if len(window) >= rawOverlap {
-					copy(readBuf[:rawOverlap], window[len(window)-rawOverlap:])
-					carry = rawOverlap
+			if overlap > 0 {
+				if len(window) >= overlap {
+					copy(readBuf[:overlap], window[len(window)-overlap:])
+					carry = overlap
 				} else {
 					carry = len(window)
 				}
@@ -427,62 +450,287 @@ func scanStorageFile(
 		}
 		if rerr != nil {
 			if allowVanished && errors.Is(rerr, fs.ErrNotExist) {
-				return false, 0, false
+				return false, 0, false, nil
 			}
-			t.Fatalf("read %s: %v", path, rerr)
+			return false, 0, false, fmt.Errorf("read %s: %w", path, rerr)
 		}
 	}
-	return matched, size, true
+	if isCpart {
+		if ferr := scanCpartFrames(f, size, path, dec, decBuf, overlap, crcBuf, matcher, onHit); ferr != nil {
+			if allowVanished && errors.Is(ferr, fs.ErrNotExist) {
+				return false, 0, false, nil
+			}
+			return false, 0, false, ferr
+		}
+	}
+	return matched, size, true, nil
 }
 
-func scanZstdFrame(
+type cpartChunkRef struct {
+	off  uint64
+	size uint32
+	raw  uint32
+}
+
+type cpartDirReader struct {
+	b   []byte
+	err error
+}
+
+func (r *cpartDirReader) take(n int) []byte {
+	if r.err != nil {
+		return nil
+	}
+	if n < 0 || len(r.b) < n {
+		r.err = errors.New("cpart directory ends early")
+		return nil
+	}
+	out := r.b[:n:n]
+	r.b = r.b[n:]
+	return out
+}
+
+func (r *cpartDirReader) u8() uint8 {
+	if b := r.take(1); b != nil {
+		return b[0]
+	}
+	return 0
+}
+
+func (r *cpartDirReader) u16() uint16 {
+	if b := r.take(2); b != nil {
+		return binary.LittleEndian.Uint16(b)
+	}
+	return 0
+}
+
+func (r *cpartDirReader) u32() uint32 {
+	if b := r.take(4); b != nil {
+		return binary.LittleEndian.Uint32(b)
+	}
+	return 0
+}
+
+func (r *cpartDirReader) u64() uint64 {
+	if b := r.take(8); b != nil {
+		return binary.LittleEndian.Uint64(b)
+	}
+	return 0
+}
+
+func readExactAt(f *os.File, b []byte, off int64) error {
+	n, err := f.ReadAt(b, off)
+	if n == len(b) {
+		return nil
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		return fmt.Errorf("short read at %d: got %d of %d bytes", off, n, len(b))
+	}
+	return err
+}
+
+func readCpartChunks(f *os.File, fileSize int64, path string) ([]cpartChunkRef, error) {
+	minSize := int64(cpartHeaderFixed + 4 + cpartFooterSize)
+	if fileSize < minSize {
+		return nil, fmt.Errorf("cpart %s size %d < minimum %d", path, fileSize, minSize)
+	}
+	var hdrFixed [cpartHeaderFixed]byte
+	if err := readExactAt(f, hdrFixed[:], 0); err != nil {
+		return nil, fmt.Errorf("cpart %s header prefix: %w", path, err)
+	}
+	if !bytes.Equal(hdrFixed[:8], cpartMagic[:]) {
+		return nil, fmt.Errorf("cpart %s invalid header magic", path)
+	}
+	numCols := binary.LittleEndian.Uint32(hdrFixed[20:])
+	if numCols > cpartColumnsMax {
+		return nil, fmt.Errorf("cpart %s header columns %d > %d", path, numCols, cpartColumnsMax)
+	}
+	hsize := cpartHeaderFixed + cpartHeaderColumn*int(numCols) + 4
+	if int64(hsize)+cpartFooterSize > fileSize {
+		return nil, fmt.Errorf("cpart %s size %d < header %d + footer %d", path, fileSize, hsize, cpartFooterSize)
+	}
+	hdr := make([]byte, hsize)
+	if err := readExactAt(f, hdr, 0); err != nil {
+		return nil, fmt.Errorf("cpart %s header: %w", path, err)
+	}
+	if crc32.Checksum(hdr[:hsize-4], cpartCRCTable) != binary.LittleEndian.Uint32(hdr[hsize-4:]) {
+		return nil, fmt.Errorf("cpart %s header checksum mismatch", path)
+	}
+	if v := binary.LittleEndian.Uint32(hdr[8:12]); v != cpartFormatVersion {
+		return nil, fmt.Errorf("cpart %s unsupported format version %d", path, v)
+	}
+
+	var ftr [cpartFooterSize]byte
+	if err := readExactAt(f, ftr[:], fileSize-cpartFooterSize); err != nil {
+		return nil, fmt.Errorf("cpart %s footer: %w", path, err)
+	}
+	if !bytes.Equal(ftr[20:28], cpartMagic[:]) {
+		return nil, fmt.Errorf("cpart %s invalid footer magic", path)
+	}
+	if crc32.Checksum(ftr[:28], cpartCRCTable) != binary.LittleEndian.Uint32(ftr[28:]) {
+		return nil, fmt.Errorf("cpart %s footer checksum mismatch", path)
+	}
+	dirOff := binary.LittleEndian.Uint64(ftr[0:8])
+	dirLen := binary.LittleEndian.Uint64(ftr[8:16])
+	rowGroups := binary.LittleEndian.Uint32(ftr[16:20])
+	end := uint64(fileSize) - cpartFooterSize
+	if dirOff < uint64(hsize) || dirOff > end || dirLen != end-dirOff || dirLen < 4 || dirLen > cpartMaxDirBytes {
+		return nil, fmt.Errorf("cpart %s invalid directory range off=%d len=%d fileSize=%d", path, dirOff, dirLen, fileSize)
+	}
+	if rowGroups == 0 {
+		return nil, fmt.Errorf("cpart %s footer lists 0 row groups", path)
+	}
+
+	dir := make([]byte, dirLen)
+	if err := readExactAt(f, dir, int64(dirOff)); err != nil {
+		return nil, fmt.Errorf("cpart %s directory: %w", path, err)
+	}
+	body := dir[:len(dir)-4]
+	if crc32.Checksum(body, cpartCRCTable) != binary.LittleEndian.Uint32(dir[len(dir)-4:]) {
+		return nil, fmt.Errorf("cpart %s directory checksum mismatch", path)
+	}
+	chunksPerRG := cpartSysChunks + int(numCols)
+	minRG := 8 + cpartSpanFixed + 16*chunksPerRG + cpartZoneFixed*int(numCols)
+	if uint64(rowGroups)*uint64(minRG) > uint64(len(body)) {
+		return nil, fmt.Errorf("cpart %s directory of %d bytes cannot hold %d row groups", path, len(body), rowGroups)
+	}
+
+	r := cpartDirReader{b: body}
+	refs := make([]cpartChunkRef, 0, int(rowGroups)*chunksPerRG)
+	next := uint64(hsize)
+	for rg := range rowGroups {
+		rows := r.u32()
+		spans := r.u32()
+		if r.err != nil {
+			return nil, fmt.Errorf("cpart %s row group %d: %w", path, rg, r.err)
+		}
+		if rows == 0 || spans == 0 || spans > rows || uint64(spans)*cpartSpanFixed > uint64(len(r.b)) {
+			return nil, fmt.Errorf("cpart %s row group %d invalid rows=%d spans=%d", path, rg, rows, spans)
+		}
+		for range spans {
+			tlen := int(r.u16())
+			r.take(tlen)
+			r.take(24)
+			if r.err != nil {
+				return nil, fmt.Errorf("cpart %s row group %d span: %w", path, rg, r.err)
+			}
+		}
+		for ci := range chunksPerRG {
+			ref := cpartChunkRef{off: r.u64(), size: r.u32(), raw: r.u32()}
+			if r.err != nil {
+				return nil, fmt.Errorf("cpart %s row group %d chunk %d: %w", path, rg, ci, r.err)
+			}
+			if ref.off != next || ref.size <= 4 || uint64(ref.size) > dirOff-next || ref.raw > maxZstdDecodedBytes {
+				return nil, fmt.Errorf("cpart %s row group %d chunk %d invalid off=%d size=%d raw=%d next=%d", path, rg, ci, ref.off, ref.size, ref.raw, next)
+			}
+			next += uint64(ref.size)
+			refs = append(refs, ref)
+		}
+		for ci := range int(numCols) {
+			r.take(9)
+			minLen := int(r.u8())
+			r.take(minLen)
+			maxLen := int(r.u8())
+			r.take(maxLen)
+			if r.err != nil {
+				return nil, fmt.Errorf("cpart %s row group %d zone %d: %w", path, rg, ci, r.err)
+			}
+		}
+	}
+	if len(r.b) != 0 {
+		return nil, fmt.Errorf("cpart %s directory has %d trailing bytes", path, len(r.b))
+	}
+	if next != dirOff {
+		return nil, fmt.Errorf("cpart %s chunks end at %d, directory starts at %d", path, next, dirOff)
+	}
+	return refs, nil
+}
+
+func scanCpartFrames(
 	f *os.File,
 	fileSize int64,
-	pos int64,
+	path string,
 	dec *zstd.Decoder,
 	decBuf []byte,
 	decOverlap int,
+	crcBuf []byte,
 	matcher *byteMatcher,
 	onHit func(idx int),
-) {
-	rem := fileSize - pos
-	if rem < int64(len(zstdMagic)) {
-		return
+) error {
+	refs, err := readCpartChunks(f, fileSize, path)
+	if err != nil {
+		return err
 	}
+	for i, ref := range refs {
+		if err := scanCpartChunk(f, path, i, ref, dec, decBuf, decOverlap, crcBuf, matcher, onHit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func scanCpartChunk(
+	f *os.File,
+	path string,
+	chunkIdx int,
+	ref cpartChunkRef,
+	dec *zstd.Decoder,
+	decBuf []byte,
+	decOverlap int,
+	crcBuf []byte,
+	matcher *byteMatcher,
+	onHit func(idx int),
+) error {
+	frameLen := int64(ref.size - 4)
+	crcHash := crc32.New(cpartCRCTable)
+	if n, err := io.CopyBuffer(crcHash, io.NewSectionReader(f, int64(ref.off), frameLen), crcBuf); err != nil {
+		return fmt.Errorf("cpart %s chunk %d crc read: %w", path, chunkIdx, err)
+	} else if n != frameLen {
+		return fmt.Errorf("cpart %s chunk %d short crc read: %d of %d", path, chunkIdx, n, frameLen)
+	}
+	var trailer [4]byte
+	if err := readExactAt(f, trailer[:], int64(ref.off)+frameLen); err != nil {
+		return fmt.Errorf("cpart %s chunk %d crc trailer: %w", path, chunkIdx, err)
+	}
+	if want := binary.LittleEndian.Uint32(trailer[:]); crcHash.Sum32() != want {
+		return fmt.Errorf("cpart %s chunk %d checksum mismatch: got %#x want %#x", path, chunkIdx, crcHash.Sum32(), want)
+	}
+
 	var hdrBuf [zstdHeaderMaxBytes]byte
-	want := min(len(hdrBuf), int(rem))
-	hn, herr := f.ReadAt(hdrBuf[:want], pos)
-	if hn < len(zstdMagic) || (herr != nil && herr != io.EOF) {
-		return
+	hdrWant := min(len(hdrBuf), int(frameLen))
+	if err := readExactAt(f, hdrBuf[:hdrWant], int64(ref.off)); err != nil {
+		return fmt.Errorf("cpart %s chunk %d zstd header read: %w", path, chunkIdx, err)
+	}
+	if hdrWant < len(zstdMagic) {
+		return fmt.Errorf("cpart %s chunk %d frame length %d shorter than zstd magic", path, chunkIdx, frameLen)
 	}
 	var h zstd.Header
-	if err := h.Decode(hdrBuf[:hn]); err != nil || h.Skippable || h.DictionaryID != 0 {
-		return
+	if err := h.Decode(hdrBuf[:hdrWant]); err != nil {
+		return fmt.Errorf("cpart %s chunk %d zstd header decode: %w", path, chunkIdx, err)
 	}
-	limit := uint64(maxZstdDecodedBytes)
-	if h.HasFCS {
-		if h.FrameContentSize == 0 || h.FrameContentSize > uint64(maxZstdDecodedBytes) {
-			return
-		}
-		limit = h.FrameContentSize
+	if h.Skippable || h.DictionaryID != 0 {
+		return fmt.Errorf("cpart %s chunk %d unsupported zstd frame (skippable=%t dict=%d)", path, chunkIdx, h.Skippable, h.DictionaryID)
 	}
-	if err := dec.Reset(io.NewSectionReader(f, pos, rem)); err != nil {
-		return
+	if h.HasFCS && h.FrameContentSize != uint64(ref.raw) {
+		return fmt.Errorf("cpart %s chunk %d zstd FCS %d != raw %d", path, chunkIdx, h.FrameContentSize, ref.raw)
+	}
+
+	if err := dec.Reset(io.NewSectionReader(f, int64(ref.off), frameLen)); err != nil {
+		return fmt.Errorf("cpart %s chunk %d zstd reset: %w", path, chunkIdx, err)
 	}
 	var (
 		carry    int
 		produced uint64
 	)
-	for produced < limit {
-		room := len(decBuf) - carry
-		if uint64(room) > limit-produced {
-			room = int(limit - produced)
-		}
-		n, rerr := dec.Read(decBuf[carry : carry+room])
+	for {
+		n, rerr := io.ReadFull(dec, decBuf[carry:])
 		if n > 0 {
+			produced += uint64(n)
+			if produced > uint64(ref.raw) {
+				return fmt.Errorf("cpart %s chunk %d decoded bytes %d exceed raw %d", path, chunkIdx, produced, ref.raw)
+			}
 			window := decBuf[:carry+n]
 			matcher.scan(window, onHit)
-			produced += uint64(n)
 			if decOverlap > 0 {
 				if len(window) >= decOverlap {
 					copy(decBuf[:decOverlap], window[len(window)-decOverlap:])
@@ -492,10 +740,94 @@ func scanZstdFrame(
 				}
 			}
 		}
-		if rerr != nil {
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 			break
 		}
+		if rerr != nil {
+			return fmt.Errorf("cpart %s chunk %d zstd decode: %w", path, chunkIdx, rerr)
+		}
 	}
+	if produced != uint64(ref.raw) {
+		return fmt.Errorf("cpart %s chunk %d decoded %d bytes, want raw %d", path, chunkIdx, produced, ref.raw)
+	}
+	return nil
+}
+
+// writeTestCpart writes a minimal valid .cpart file containing one Row Group,
+// three small system column chunks, and one user STRING column chunk encoded
+// from payload. It returns the encoded user column zstd frame bytes.
+func writeTestCpart(t *testing.T, path string, payload []byte) []byte {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderCRC(false), zstd.WithEncoderLevel(zstd.SpeedBestCompression))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	buf.Write(cpartMagic[:])
+	buf.Write(binary.LittleEndian.AppendUint32(nil, cpartFormatVersion))
+	buf.Write(binary.LittleEndian.AppendUint64(nil, 1))
+	buf.Write(binary.LittleEndian.AppendUint32(nil, 1))
+	buf.Write(binary.LittleEndian.AppendUint64(nil, 1))
+	buf.WriteByte(cpartKindString)
+	hdrCRC := crc32.Checksum(buf.Bytes(), cpartCRCTable)
+	buf.Write(binary.LittleEndian.AppendUint32(nil, hdrCRC))
+
+	sysRaw := []byte{0, 0, 0, 0, 0, 0, 0, 0}
+	var refs [4]cpartChunkRef
+	var userFrame []byte
+	for i := range 4 {
+		raw := sysRaw
+		if i == 3 {
+			raw = payload
+		}
+		frame := enc.EncodeAll(raw, nil)
+		if i == 3 {
+			userFrame = bytes.Clone(frame)
+		}
+		off := uint64(buf.Len())
+		buf.Write(frame)
+		buf.Write(binary.LittleEndian.AppendUint32(nil, crc32.Checksum(frame, cpartCRCTable)))
+		refs[i] = cpartChunkRef{off: off, size: uint32(len(frame) + 4), raw: uint32(len(raw))}
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dirOff := uint64(buf.Len())
+	var dir bytes.Buffer
+	dir.Write(binary.LittleEndian.AppendUint32(nil, 1)) // rows
+	dir.Write(binary.LittleEndian.AppendUint32(nil, 1)) // spans
+	dir.Write(binary.LittleEndian.AppendUint16(nil, 1)) // tenant len
+	dir.WriteByte('t')
+	dir.Write(binary.LittleEndian.AppendUint32(nil, 0)) // start row
+	dir.Write(binary.LittleEndian.AppendUint32(nil, 1)) // row count
+	dir.Write(binary.LittleEndian.AppendUint64(nil, 1)) // min row ID
+	dir.Write(binary.LittleEndian.AppendUint64(nil, 1)) // max row ID
+	for _, ref := range refs {
+		dir.Write(binary.LittleEndian.AppendUint64(nil, ref.off))
+		dir.Write(binary.LittleEndian.AppendUint32(nil, ref.size))
+		dir.Write(binary.LittleEndian.AppendUint32(nil, ref.raw))
+	}
+	// ZoneMap: flags=0, nulls=0, over=0, minLen=0, maxLen=0.
+	dir.Write([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	dirCRC := crc32.Checksum(dir.Bytes(), cpartCRCTable)
+	dir.Write(binary.LittleEndian.AppendUint32(nil, dirCRC))
+	dirLen := uint64(dir.Len())
+	buf.Write(dir.Bytes())
+
+	var ftr bytes.Buffer
+	ftr.Write(binary.LittleEndian.AppendUint64(nil, dirOff))
+	ftr.Write(binary.LittleEndian.AppendUint64(nil, dirLen))
+	ftr.Write(binary.LittleEndian.AppendUint32(nil, 1))
+	ftr.Write(cpartMagic[:])
+	ftrCRC := crc32.Checksum(ftr.Bytes(), cpartCRCTable)
+	ftr.Write(binary.LittleEndian.AppendUint32(nil, ftrCRC))
+	buf.Write(ftr.Bytes())
+
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return userFrame
 }
 
 // engineFiles returns the content of each file of the KV storage engine of

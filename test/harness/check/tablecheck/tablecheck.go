@@ -721,7 +721,7 @@ func SerialNumbers(model checkcore.ModelView, stmts []syntax.Statement, entryRea
 					b.WriteString("0, ")
 					continue
 				}
-				key, err := checkcore.CounterKey(&t, pos, tn)
+				key, err := checkcore.CounterKeyFor(model.TenantLayout(), &t, pos, tn)
 				if err != nil || len(left[key]) == 0 {
 					return req.Steps()
 				}
@@ -830,20 +830,20 @@ func CheckAutoIncrementRows(h *checkcore.HistoryIndex, idx *checkcore.Idempotenc
 				continue
 			}
 			if id, has := kt.ID(); has {
-				scope[key] = sqlmodel.TenantRef(uint64(kt.TypeID()), id)
+				scope[key] = h.TenantLayout.Ref(uint64(kt.TypeID()), id)
 			}
 		}
-	} else if key, err := checkcore.CounterKey(t, pos, tn); err == nil {
+	} else if key, err := checkcore.CounterKeyFor(h.TenantLayout, t, pos, tn); err == nil {
 		scope[key] = tn
 	}
 	window := func(ref string) []uint64 {
 		var lower, upper logentry.LSN
 		if h.MultiShard {
-			lower, upper = h.ShardWindow(idx, i, done, ids.ShardID(sqlmodel.ShardOfTenant(shardmap.Default(), ref)))
+			lower, upper = h.ShardWindow(idx, i, done, ids.ShardID(h.TenantLayout.ShardOfTenant(shardmap.Default(), ref)))
 		} else {
 			lower, upper, _ = h.Window(idx, i, done)
 		}
-		key, _ := checkcore.CounterKey(t, pos, ref)
+		key, _ := checkcore.CounterKeyFor(h.TenantLayout, t, pos, ref)
 		return CounterValuesIn(counterLog, key, lower, upper)
 	}
 	seen := map[string]bool{}
@@ -857,7 +857,7 @@ func CheckAutoIncrementRows(h *checkcore.HistoryIndex, idx *checkcore.Idempotenc
 			f.AddViolation("TX-3", "operation %d reads a row of system.auto_increments that does not name the column id of %s of the tenant type %s: %v", op.ID, workload.ApTable, want, row)
 			continue
 		}
-		key, err := checkcore.CounterKey(t, pos, ref)
+		key, err := checkcore.CounterKeyFor(h.TenantLayout, t, pos, ref)
 		if err != nil {
 			continue
 		}

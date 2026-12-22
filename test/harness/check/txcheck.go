@@ -28,6 +28,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
@@ -128,6 +129,7 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 //     request (outboxcheck.UsesOutbox).
 //   - findings collects violations and scene counts across all checks.
 type TxChecker struct {
+	layout     sqlmodel.TenantLayout
 	ops        []history.Op
 	multiShard bool
 	shardOf    map[logentry.LSN]ids.ShardID
@@ -153,13 +155,19 @@ type TxChecker struct {
 // the Consumers consumes and life-scoped DiskSpaceWindow marks windows, and
 // returns the checker.
 func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow) (*TxChecker, error) {
+	return CheckRunTransactionsFor(ops, commits, shardOf, consumes, windows, sqlmodel.DefaultTenantLayout())
+}
+
+// CheckRunTransactionsFor runs CheckRunTransactions under layout.
+func CheckRunTransactionsFor(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
 	c := &TxChecker{
+		layout:     layout,
 		ops:        ops,
 		multiShard: shardOf != nil,
 		shardOf:    shardOf,
 		consumes:   consumes,
 		windows:    windows,
-		model:      txmodel.NewModel(),
+		model:      txmodel.NewModelFor(layout),
 		ddl:        ddlcheck.NewChecker(),
 		probes:     probecheck.NewChecker(len(ops)),
 		idem:       idempotency.NewTracker(len(ops)),
@@ -167,9 +175,10 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		shared:     sharedcheck.NewTracker(),
 		streams:    streamcheck.NewChecker(),
 		consumers:  consumercheck.NewChecker(),
-		fences:     fencecheck.NewChecker(),
+		fences:     fencecheck.NewCheckerFor(layout),
 		schedules:  schedulecheck.NewChecker(),
 	}
+	c.idem.Index().TenantLayout = layout
 	c.findings.EnsureScenes(SceneManagerAndReports, SceneEqualNumbers, SceneInteractiveSameSnapshotPagination, ScenePageStoppedWithNoRow)
 	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
 		return nil, err
@@ -339,7 +348,7 @@ func RowTable(key []byte) (catalog.ObjectID, error) {
 // reads only what this pass finished: the floors of the reads of the SHARED
 // tables of a commit start at the send that this pass gave it.
 func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit, error) {
-	m := txmodel.NewModel()
+	m := txmodel.NewModelFor(c.layout)
 	out := make([]txmodel.DecodedCommit, 0, len(commits))
 	for _, cm := range commits {
 		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)

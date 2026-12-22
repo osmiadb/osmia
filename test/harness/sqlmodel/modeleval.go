@@ -33,11 +33,8 @@ import (
 // reads and writes the same columns on a state after RENAME TABLE or
 // RENAME COLUMN.
 //
-// A statement fails on a state when the evaluation of an expression on a
-// row that it needs fails, or when it writes a value that its column does
-// not hold. The rules let a server leave out the rows that a range of the
-// primary key, which a term of the condition gives, does not hold: the
-// errors of the expressions on those rows can happen or not.
+// A statement fails when expression evaluation fails or a value does not fit
+// its column. Primary-key ranges derived from the condition may skip rows.
 type Tx struct {
 	src    Tables
 	tenant string
@@ -73,12 +70,11 @@ type TxOptions struct {
 	// takes for the new row row, or false when the caller does not know
 	// it; the Tx then gives a number that no row has.
 	Number func(t *catalog.Table, pos int, row []Value) (Value, bool, error)
-	// Unused, when it is not nil, takes back the number that Number gave
-	// the AUTO_INCREMENT column at pos of t for the row row of a statement
-	// with ON ROW ERROR SKIP or ON CONFLICT that then failed or conflicted:
-	// no row has the number, so the next row takes the next number that the
-	// caller knows.
+	// Unused, when not nil, releases a number that Number gave for a SKIP
+	// or ON CONFLICT row that failed or conflicted.
 	Unused func(t *catalog.Table, pos int, row []Value)
+	// Layout maps TenantTypes to catalog object IDs (zero = DefaultTenantLayout).
+	Layout TenantLayout
 }
 
 // rowRef names a row: its table, and the text of its key (RowKey).
@@ -222,7 +218,7 @@ func (tx *Tx) Rows(id catalog.ObjectID, tn string) ([]Row, error) {
 	out := make([]Row, 0, len(all))
 	for _, key := range slices.Sorted(maps.Keys(all)) {
 		row := all[key]
-		if tn == "" || rowTenantIs(def, row, tn) {
+		if tn == "" || tx.opts.Layout.rowTenantIs(def, row, tn) {
 			out = append(out, Row{Key: key, Values: row})
 		}
 	}
@@ -931,7 +927,7 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors 
 	if err == nil && failed != 0 {
 		err = &FailError{Fails: r.fails, What: fmt.Sprintf("a row of the insert into the table %d", t.ID)}
 	}
-	if err == nil && tx.tenant != "" && !w.anyTenant && !rowTenantIs(t, r.row, tx.tenant) {
+	if err == nil && tx.tenant != "" && !w.anyTenant && !tx.opts.Layout.rowTenantIs(t, r.row, tx.tenant) {
 		err = fmt.Errorf("a row of the table %d has another tenant than the transaction", t.ID)
 	}
 	if err == nil {
@@ -1037,7 +1033,7 @@ func (tx *Tx) inputTuples(qr *queryRun, s *syntax.Insert) ([]inputTuple, error) 
 // unique constraint, in the tenant of row, on the state of tx, or "" for
 // none. A NULL in the columns matches no row.
 func (tx *Tx) uniqueRow(t *catalog.Table, pos []int, row []Value, self string) (string, error) {
-	tn, _ := RowTenant(t, row)
+	tn, _ := tx.opts.Layout.RowTenant(t, row)
 	for _, i := range pos {
 		if row[i].IsNull() {
 			return "", nil
@@ -1051,7 +1047,7 @@ func (tx *Tx) uniqueRow(t *catalog.Table, pos []int, row []Value, self string) (
 		if kr.Key == self {
 			continue
 		}
-		if other, _ := RowTenant(t, kr.Values); other != tn {
+		if other, _ := tx.opts.Layout.RowTenant(t, kr.Values); other != tn {
 			continue
 		}
 		if !slices.ContainsFunc(pos, func(i int) bool { return !SameValue(kr.Values[i], row[i]) }) {
@@ -1194,7 +1190,7 @@ func (tx *Tx) rowFails(b *Bound, w *writeBind, ch rowChange, key string) (Failur
 		if !changed {
 			continue
 		}
-		self, err := namesItself(t, lr, ch.new)
+		self, err := tx.opts.Layout.namesItself(t, lr, ch.new)
 		if err != nil {
 			return 0, "", err
 		}
@@ -1264,7 +1260,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			if !numbered[pos] {
 				continue
 			}
-			c := counterOf(t, pos, row)
+			c := tx.opts.Layout.counterOf(t, pos, row)
 			g := gaps[c]
 			if g == nil {
 				g = &NumberGap{}
@@ -1527,7 +1523,7 @@ func (tx *Tx) uniqueFails(r *tableRules) (Failures, error) {
 		seen := map[string]bool{}
 		for _, kr := range rows {
 			vs := make([]Value, 0, len(pos)+1)
-			tn, _ := RowTenant(r.t, kr.Values)
+			tn, _ := tx.opts.Layout.RowTenant(r.t, kr.Values)
 			vs = append(vs, history.StringValue(tn))
 			null := false
 			for _, i := range pos {

@@ -38,10 +38,14 @@ type NumberGap struct {
 const freshNumbers = 1 << 40
 
 // counterOf returns the counter of the AUTO_INCREMENT column at pos of t for
-// the row row.
-func counterOf(t *catalog.Table, pos int, row []Value) Counter {
-	tn, _ := RowTenant(t, row)
+// the row row under l.
+func (l TenantLayout) counterOf(t *catalog.Table, pos int, row []Value) Counter {
+	tn, _ := l.RowTenant(t, row)
 	return Counter{Table: t.ID, Column: t.Columns[pos].ID, Tenant: tn}
+}
+
+func counterOf(t *catalog.Table, pos int, row []Value) Counter {
+	return DefaultTenantLayout().counterOf(t, pos, row)
 }
 
 // CounterUint64 returns the number v of a counter as a UINT64.

@@ -2,12 +2,7 @@ package harness
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -25,26 +20,19 @@ const (
 // projection installed the files that a request after it needs. It fails
 // when the server does not reach n files in awaitPartsReads reads.
 func awaitColumnarParts(ctx context.Context, addr string, n int) error {
+	return awaitColumnarPartsWithAuth(ctx, addr, authIdentity{}, n)
+}
+
+func awaitColumnarPartsWithAuth(ctx context.Context, addr string, auth authIdentity, n int) error {
 	var got float64
 	for range awaitPartsReads {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/metrics", nil)
-		if err != nil {
-			return err
-		}
-		res, err := http.DefaultClient.Do(req)
+		samples, err := readMetricsWithAuth(ctx, addr, auth)
 		if err != nil {
 			return fmt.Errorf("read the metrics of the server: %w", err)
 		}
-		body, err := io.ReadAll(res.Body)
-		err = errors.Join(err, res.Body.Close())
-		if err != nil {
-			return fmt.Errorf("read the metrics of the server: %w", err)
-		}
-		for line := range strings.Lines(string(body)) {
-			if rest, ok := strings.CutPrefix(line, "osmia_columnar_parts "); ok {
-				if got, err = strconv.ParseFloat(strings.TrimSpace(rest), 64); err != nil {
-					return fmt.Errorf("read the metric osmia_columnar_parts: %w", err)
-				}
+		for _, s := range samples {
+			if s.name == "osmia_columnar_parts" {
+				got = s.value
 			}
 		}
 		if got >= float64(n) {

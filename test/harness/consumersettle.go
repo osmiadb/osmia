@@ -81,7 +81,7 @@ func (cw *consumerWorker) settle(ctx context.Context, msg *osmiav1.DeliveredMess
 	} else {
 		rec.Reason = reason
 	}
-	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: cw.consumer, Settle: rec})
+	cw.rec.consume(cw.client.auth.applyConsume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: cw.consumer, Settle: rec}))
 	return nil
 }
 

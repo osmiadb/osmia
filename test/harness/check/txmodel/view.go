@@ -25,7 +25,7 @@ func (m *Model) Catalog() *sqlmodel.Catalog { return m.cat }
 
 // buildCatalog builds the catalog of the tables and the types of the state of m.
 func (m *Model) buildCatalog() error {
-	cat := sqlmodel.NewCatalog()
+	cat := sqlmodel.NewCatalogFor(m.layout)
 	for _, name := range slices.Sorted(maps.Keys(m.typeNames)) {
 		if nt := m.types[m.typeNames[name]]; nt != nil {
 			cat.PutType(name, nt)
@@ -48,7 +48,7 @@ func (m *Model) CatalogAt(lsn logentry.LSN) (*sqlmodel.Catalog, error) {
 	if cat, ok := m.catalogs[lsn]; ok {
 		return cat, nil
 	}
-	cat := sqlmodel.NewCatalog()
+	cat := sqlmodel.NewCatalogFor(m.layout)
 	for _, name := range slices.Sorted(maps.Keys(m.typeNames)) {
 		if nt := m.types[m.typeNames[name]]; nt != nil {
 			cat.PutType(name, nt)
@@ -70,7 +70,7 @@ func (m *Model) Version(name string, lsn logentry.LSN) *TableVersion {
 	vs := m.versions[name]
 	k := sort.Search(len(vs), func(k int) bool { return vs[k].LSN > lsn })
 	if k == 0 {
-		return &TableVersion{LSN: 0, Table: nil, Rows: nil, all: nil, seen: nil}
+		return &TableVersion{LSN: 0, Table: nil, Rows: nil, all: nil, seen: nil, layout: m.layout}
 	}
 	return vs[k-1]
 }
@@ -318,7 +318,7 @@ func orderExprMatches(view checkcore.ModelView, src checkcore.Source, spec check
 	if err != nil {
 		return false, err
 	}
-	keyRes, err := sqlmodel.NewTx(st, tenant, sqlmodel.TxOptions{}).Run(bound)
+	keyRes, err := sqlmodel.NewTx(st, tenant, sqlmodel.TxOptions{Layout: view.TenantLayout()}).Run(bound)
 	if sqlmodel.MissingName(err) {
 		return false, nil
 	}
@@ -424,7 +424,7 @@ func (m *Model) Source(lsn logentry.LSN, tn string) checkcore.Source {
 
 // StateAt returns a Model containing only the linked tables of names at lsn.
 func (m *Model) StateAt(names []string, lsn logentry.LSN) (*Model, error) {
-	s := NewModel()
+	s := NewModelFor(m.layout)
 	s.types, s.typeNames = m.types, m.typeNames
 	for _, name := range m.Linked(names) {
 		v := m.Version(name, lsn)
@@ -484,8 +484,8 @@ func (m *Model) CompositeSource(snapByShard map[ids.ShardID]logentry.LSN, sm sha
 				continue
 			}
 			for _, row := range sv.Rows {
-				tn, ok := sqlmodel.RowTenant(sv.Table, row)
-				if !ok || tn == "" || ids.ShardID(sqlmodel.ShardOfTenant(sm, tn)) != sid {
+				tn, ok := m.layout.RowTenant(sv.Table, row)
+				if !ok || tn == "" || ids.ShardID(m.layout.ShardOfTenant(sm, tn)) != sid {
 					continue
 				}
 				key, err := sqlmodel.RowKey(sv.Table, row)
@@ -595,6 +595,8 @@ type modelView struct {
 func makeTableVersionView(tv *TableVersion) checkcore.TableVersionView {
 	return checkcore.NewTableVersionView(tv.LSN, tv.Table, tv.Keyed, tv.Rows)
 }
+
+func (v modelView) TenantLayout() sqlmodel.TenantLayout { return v.m.layout }
 
 func (v modelView) CatalogClone() *sqlmodel.Catalog { return v.m.Catalog().Clone() }
 

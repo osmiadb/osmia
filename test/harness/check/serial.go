@@ -1,6 +1,7 @@
 package check
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,10 +13,13 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
@@ -365,19 +369,40 @@ func describeRowDiff(aName string, a []string, bName string, b []string) string 
 	return checkcore.DescribeRowDiff(aName, a, bName, b)
 }
 
-// CheckSerialState checks TX-3 on the state after a serial run. state is the
-// content of the Table / State layer of the run at its last stop, and serial
-// that of the server of the serial run at its stop. The two states have the
-// same tables in the namespace public, by their names, with the same
-// definitions and the same rows, by their values, and the same Streams, by
-// their names, with the same definitions. Each other key has the same value
-// in both, except the id_counter, the keys of the events of the Streams,
-// which hold the times of their commits, and the records of the idempotency
-// keys: the serial run sends no key, and a record holds leader times.
+// CheckSerialState checks TX-3 on the state after a serial run under
+// DefaultTenantLayout.
 func CheckSerialState(state, serial history.Model) []history.Violation {
-	a, _ := decodeState(state)
-	b, _ := decodeState(serial)
+	return CheckSerialStateFor(state, serial, sqlmodel.DefaultTenantLayout())
+}
+
+// CheckSerialStateFor checks TX-3 on the state after a serial run under
+// layout. state is the content of the Table / State layer of the run at its
+// last stop, and serial that of the server of the serial run at its stop. The
+// two states have the same tables in the namespace public, by their names,
+// with the same definitions and the same rows, by their values, and the same
+// Streams, by their names, with the same definitions. Auth catalog records
+// (0x0d..0x11) are validated strictly on both sides (including exact
+// 0x0f <-> 0x11 bijection) before stripping the bootstrap admin token and
+// comparing roles, grants, and user tokens logically. Tenant fence records
+// (0x1e) are decoded canonically on both sides and compared by digest and
+// caller identity (omitting random FenceID and leader-clock FencedAtMicros).
+// Each other key has the same value in both, except the id_counter, the keys
+// of the events of the Streams, which hold the times of their commits, and the
+// records of the idempotency keys: the serial run sends no key, and a record
+// holds leader times.
+func CheckSerialStateFor(state, serial history.Model, layout sqlmodel.TenantLayout) []history.Violation {
+	a, _ := decodeStateFor(state, layout)
+	b, _ := decodeStateFor(serial, layout)
 	var vs []history.Violation
+	authA, avsA := decodeAuthState(state, func(f string, args ...any) history.Violation {
+		return SerialViolation("in the state of the run: "+f, args...)
+	})
+	authB, avsB := decodeAuthState(serial, func(f string, args ...any) history.Violation {
+		return SerialViolation("in the state after the serial run: "+f, args...)
+	})
+	vs = append(vs, avsA...)
+	vs = append(vs, avsB...)
+	vs = append(vs, compareAuthSnapshots(authA, authB)...)
 	for _, name := range unionKeys(a.tables, b.tables) {
 		ta, inRun := a.tables[name]
 		tb, inSerial := b.tables[name]
@@ -418,8 +443,12 @@ func CheckSerialState(state, serial history.Model) []history.Violation {
 			vs = append(vs, SerialViolation("the Stream %s has other events in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", a.streamEvents[name], "the serial run", b.streamEvents[name])))
 		}
 	}
+	fenceTag := string(keys.TenantFence.Tag())
 	for _, key := range unionKeys(a.other, b.other) {
 		if strings.HasPrefix(key, string(keys.IdempotencyKey.Tag())) {
+			continue
+		}
+		if strings.HasPrefix(key, fenceTag) {
 			continue
 		}
 		va, inRun := a.other[key]
@@ -433,7 +462,84 @@ func CheckSerialState(state, serial history.Model) []history.Violation {
 			vs = append(vs, SerialViolation("the key %x has the value %x in the state of the run, and %x in the state after the serial run", key, va, vb))
 		}
 	}
+	vs = append(vs, compareTenantFences(a.other, b.other)...)
 	return vs
+}
+
+func decodeTenantFenceEntry(key, val, side string) (keyspace.TenantFence, []history.Violation) {
+	var vs []history.Violation
+	if _, err := keyspace.DecodeTenantFenceKey([]byte(key)); err != nil {
+		vs = append(vs, SerialViolation("in %s, the tenant_fence key %x does not decode: %v", side, []byte(key), err))
+	}
+	raw := []byte(val)
+	tf, err := keyspace.DecodeTenantFence(raw)
+	if err != nil {
+		vs = append(vs, SerialViolation("in %s, the tenant_fence value at key %x does not decode: %v", side, []byte(key), err))
+		return keyspace.TenantFence{}, vs
+	}
+	if !bytes.Equal(raw, keyspace.EncodeTenantFence(tf)) {
+		vs = append(vs, SerialViolation("in %s, the tenant_fence value at key %x is not canonically encoded", side, []byte(key)))
+	}
+	if tf.FenceID == ([16]byte{}) {
+		vs = append(vs, SerialViolation("in %s, the tenant_fence value at key %x has a zero fence ID", side, []byte(key)))
+	}
+	return tf, vs
+}
+
+func compareTenantFences(aOther, bOther map[string]string) []history.Violation {
+	fenceTag := string(keys.TenantFence.Tag())
+	fencesA := map[string]string{}
+	for _, k := range slices.Sorted(maps.Keys(aOther)) {
+		if strings.HasPrefix(k, fenceTag) {
+			fencesA[k] = aOther[k]
+		}
+	}
+	fencesB := map[string]string{}
+	for _, k := range slices.Sorted(maps.Keys(bOther)) {
+		if strings.HasPrefix(k, fenceTag) {
+			fencesB[k] = bOther[k]
+		}
+	}
+	var vs []history.Violation
+	for _, key := range unionKeys(fencesA, fencesB) {
+		va, inA := fencesA[key]
+		vb, inB := fencesB[key]
+		var (
+			tfA, tfB keyspace.TenantFence
+			vA, vB   []history.Violation
+		)
+		if inA {
+			tfA, vA = decodeTenantFenceEntry(key, va, "the state of the run")
+			vs = append(vs, vA...)
+		}
+		if inB {
+			tfB, vB = decodeTenantFenceEntry(key, vb, "the state after the serial run")
+			vs = append(vs, vB...)
+		}
+		switch {
+		case !inB:
+			vs = append(vs, SerialViolation("the state of the run has the tenant_fence key %x, and the state after the serial run does not", []byte(key)))
+		case !inA:
+			vs = append(vs, SerialViolation("the state after the serial run has the tenant_fence key %x, and the state of the run does not", []byte(key)))
+		case len(vA) > 0 || len(vB) > 0:
+		case tfA.TokenDigest != tfB.TokenDigest:
+			vs = append(vs, SerialViolation("the tenant_fence key %x has a different token digest in the state of the run than in the state after the serial run", []byte(key)))
+		case tfA.Caller.TokenName() != tfB.Caller.TokenName():
+			vs = append(vs, SerialViolation("the tenant_fence key %x has token_name %s in the state of the run, and %s in the state after the serial run", []byte(key), formatOptName(tfA.Caller.TokenName()), formatOptName(tfB.Caller.TokenName())))
+		case tfA.Caller.IssuerName() != tfB.Caller.IssuerName():
+			vs = append(vs, SerialViolation("the tenant_fence key %x has issuer_name %s in the state of the run, and %s in the state after the serial run", []byte(key), formatOptName(tfA.Caller.IssuerName()), formatOptName(tfB.Caller.IssuerName())))
+		case tfA.Caller.Subject() != tfB.Caller.Subject():
+			vs = append(vs, SerialViolation("the tenant_fence key %x has subject %s in the state of the run, and %s in the state after the serial run", []byte(key), formatOptName(tfA.Caller.Subject()), formatOptName(tfB.Caller.Subject())))
+		}
+	}
+	return vs
+}
+
+func formatOptName(v opt.Val[string]) string {
+	if s, ok := v.Get(); ok {
+		return fmt.Sprintf("%q", s)
+	}
+	return "absent"
 }
 
 // unionKeys returns the keys of a and of b, sorted, each once.

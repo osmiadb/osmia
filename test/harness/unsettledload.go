@@ -224,7 +224,7 @@ func (cw *consumerWorker) unsettledWalk(ctx context.Context, t workload.Unsettle
 			return false, fmt.Errorf("read unsettled_events(%s) with %s: %w", t.Name, method, oerr)
 		}
 	}
-	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeWalk, Consumer: t.Name, Walk: wr})
+	cw.rec.consume(cw.client.auth.applyConsume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeWalk, Consumer: t.Name, Walk: wr}))
 	return wr.Outcome != history.Unknown || !workload.NoAnswer(wr.Reason), nil
 }
 
@@ -812,15 +812,15 @@ const (
 // life, until the reads settle (reconcileSettled). It then records each,
 // or the last read when no read settles. It records nothing when a read
 // fails: a fault can have ended the server.
-func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *recorder) error {
-	client, err := newServerClient(addr, history.EntryGRPC)
+func reconcileUnsettledWithAuth(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) error {
+	client, err := newServerClientWithAuth(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return err
 	}
 	defer client.close()
 	var last []history.ReconcileRecord
 	for range reconcileReads {
-		before, err := readMetrics(ctx, addr)
+		before, err := readMetricsWithAuth(ctx, addr, auth)
 		if err != nil {
 			return nil
 		}
@@ -832,7 +832,7 @@ func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *reco
 			}
 			got = append(got, r)
 		}
-		after, err := readMetrics(ctx, addr)
+		after, err := readMetricsWithAuth(ctx, addr, auth)
 		if err != nil {
 			return nil
 		}
@@ -958,10 +958,17 @@ type serverMetrics []metricSample
 
 // readMetrics reads the metrics of the server at addr.
 func readMetrics(ctx context.Context, addr string) (serverMetrics, error) {
+	return readMetricsWithAuth(ctx, addr, authIdentity{})
+}
+
+// readMetricsWithAuth reads /metrics from addr, attaching auth's Bearer header
+// when configured.
+func readMetricsWithAuth(ctx context.Context, addr string, auth authIdentity) (serverMetrics, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/metrics", nil)
 	if err != nil {
 		return nil, err
 	}
+	auth.applyHeader(req.Header)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err

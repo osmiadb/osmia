@@ -86,7 +86,7 @@ func TestTheScopeOfADropOutboxComesFromItsStatement(t *testing.T) {
 		{"DROP OUTBOX FROM TENANT h_tenant $p1", dropScope{}, false},
 		{"PAUSE OUTBOX", dropScope{}, false},
 	} {
-		got, ok := parseDropOutbox(tc.sql)
+		got, ok := parseDropOutbox(sqlmodel.DefaultTenantLayout(), tc.sql)
 		if ok != tc.ok || got != tc.want {
 			t.Errorf("parseDropOutbox(%q) = %+v, %t, want %+v, %t", tc.sql, got, ok, tc.want, tc.ok)
 		}

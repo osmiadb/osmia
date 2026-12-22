@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // Hooks supplies root TxChecker callbacks that consumercheck calls while
@@ -130,8 +131,8 @@ func eventTypeOf(streams checkcore.StreamView, id [16]byte) string {
 	return ""
 }
 
-func fenceBlocks(fences checkcore.FenceView, tn keyspace.Tenant) bool {
-	ref := checkcore.GroupRef(tn)
+func fenceBlocks(layout sqlmodel.TenantLayout, fences checkcore.FenceView, tn keyspace.Tenant) bool {
+	ref := checkcore.GroupRefFor(layout, tn)
 	if ref == "" {
 		return false
 	}

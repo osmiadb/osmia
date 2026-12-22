@@ -72,3 +72,9 @@ func IsOutboxRange(r logentry.TableDeleteRange) bool {
 	}
 	return false
 }
+
+// IsAuthKey reports whether key is an auth catalog key (0x0d..0x11).
+func IsAuthKey(key []byte) bool {
+	k, ok := keys.KindOf(key)
+	return ok && (k == keys.Role || k == keys.Grant || k == keys.Token || k == keys.Issuer || k == keys.TokenHash)
+}

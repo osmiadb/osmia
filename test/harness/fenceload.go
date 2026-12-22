@@ -410,7 +410,7 @@ func (d *fenceDrive) runTraffic(ctx context.Context, stop *atomic.Bool) error {
 			return nil
 		}
 		op.Wait = fenceTrafficPause
-		if err := sendAll(ctx, d.srv.addr, history.EntryGRPC, 0, d.srv.worker+1, []workload.TxOp{op}, d.srv.rec); err != nil {
+		if err := sendAllWithAuth(ctx, d.srv.addr, history.EntryGRPC, d.srv.auth, 0, d.srv.worker+1, []workload.TxOp{op}, d.srv.rec); err != nil {
 			return err
 		}
 	}
@@ -466,7 +466,7 @@ func (d *fenceDrive) checkMetrics(ctx context.Context, addr string, ids map[stri
 	}
 	var last map[string]float64
 	for range fenceMetricTries {
-		m, err := readMetrics(ctx, addr)
+		m, err := readMetricsWithAuth(ctx, addr, d.srv.auth)
 		if err != nil {
 			return err
 		}
@@ -626,7 +626,7 @@ func (d *fenceDrive) extendScheduled(ctx context.Context, receipt string) error 
 
 // drive runs the requests of the drive one after the other.
 func (d *fenceDrive) drive(ctx context.Context) (err error) {
-	if d.client, err = newServerClient(d.srv.addr, history.EntryGRPC); err != nil {
+	if d.client, err = newServerClientWithAuth(d.srv.addr, history.EntryGRPC, d.srv.auth); err != nil {
 		return err
 	}
 	defer d.client.close()
@@ -813,7 +813,7 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 // and removes each fence with UNFENCE TENANT FORCE.
 func (d *fenceDrive) restart(ctx context.Context, srv scriptServer, life int) error {
 	d.srv = srv
-	client, err := newServerClient(srv.addr, history.EntryGRPC)
+	client, err := newServerClientWithAuth(srv.addr, history.EntryGRPC, srv.auth)
 	if err != nil {
 		return err
 	}

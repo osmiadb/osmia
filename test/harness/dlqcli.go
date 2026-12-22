@@ -203,8 +203,8 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 // code 1, and the second run ended with the exit code 0. It returns the
 // violations of the chunks after the interrupt and of the exit codes, and an
 // error when the harness failed.
-func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (interrupted bool, vs []history.Violation, err error) {
-	client, err := newServerClient(addr, history.EntryGRPC)
+func runDLQCLIWithAuth(ctx context.Context, addr string, auth authIdentity, rec *recorder, life int) (interrupted bool, vs []history.Violation, err error) {
+	client, err := newServerClientWithAuth(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return false, nil, err
 	}
@@ -221,6 +221,9 @@ func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (inter
 	srv.Start()
 	defer srv.Close()
 	args := []string{"dlq", "redrive", workload.CwFanName, "--addr", srv.Listener.Addr().String(), "--yes", "--format", "json"}
+	if tok, ok := auth.bearerRaw(); ok {
+		args = append(args, "--token", tok)
+	}
 	run := func(notify func(context.Context) (context.Context, context.CancelFunc)) (clidefs.ExitCode, string) {
 		var stdout, stderr bytes.Buffer
 		code := cli.Run(ctx, args, cli.IO{

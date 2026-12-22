@@ -145,7 +145,7 @@ func pickSQLCLIPageTarget(seed Seed, plan workload.TxLoad, h []history.Event, li
 // against addr. When ctl is non-nil, it proxies Query RPCs and advances the
 // server OS clock past the 5-minute SNAPSHOT_EXPIRED limit between every page,
 // verifying exit code 0, exact row equality, and no page_token leak.
-func runSQLCLIPagination(ctx context.Context, addr string, ctl *control, target sqlCLIPageTarget) (pastLimit bool, vs []history.Violation, err error) {
+func runSQLCLIPaginationWithAuth(ctx context.Context, addr string, auth authIdentity, ctl *control, target sqlCLIPageTarget) (pastLimit bool, vs []history.Violation, err error) {
 	connectAddr := addr
 	var queryRPCs atomic.Int32
 	var clockAdvances atomic.Int32
@@ -211,6 +211,9 @@ func runSQLCLIPagination(ctx context.Context, addr string, ctl *control, target 
 	}
 	if target.tenant != "" {
 		args = append(args, "--tenant", target.tenant)
+	}
+	if tok, ok := auth.bearerRaw(); ok {
+		args = append(args, "--token", tok)
 	}
 	var stdout, stderr bytes.Buffer
 	code := cli.Run(ctx, args, cli.IO{

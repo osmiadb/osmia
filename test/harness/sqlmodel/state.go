@@ -93,7 +93,7 @@ func (s *State) Rows(id catalog.ObjectID, tn string) ([]Row, error) {
 	var out []Row
 	for _, key := range slices.Sorted(maps.Keys(s.rows[id])) {
 		row := s.rows[id][key]
-		if tn == "" || rowTenantIs(t, row, tn) {
+		if tn == "" || s.cat.Layout().rowTenantIs(t, row, tn) {
 			out = append(out, Row{Key: key, Values: row})
 		}
 	}
@@ -192,17 +192,17 @@ func TenantValue(c catalog.Column, tn string) (Value, error) {
 	return ValueOf(v, c.Type)
 }
 
-// rowTenantIs reports whether the row row of t has the tenant ID tn, or
-// whether t has no tenant column, so that its rows are of every tenant.
-func rowTenantIs(t *catalog.Table, row []Value, tn string) bool {
-	id, ok := RowTenant(t, row)
+// rowTenantIs reports whether the row row of t has the tenant ID tn under l,
+// or whether t has no tenant column, so that its rows are of every tenant.
+func (l TenantLayout) rowTenantIs(t *catalog.Table, row []Value, tn string) bool {
+	id, ok := l.RowTenant(t, row)
 	return !ok || id == tn
 }
 
-// RowTenant returns the tenant ref (TenantRef) of the row row of t. ok is
-// false when t has no tenant column. A value of the tenant column that is no
-// tenant ID gives "".
-func RowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
+// RowTenant returns the tenant ref of the row row of t under l. ok is false
+// when t has no tenant column. A value of the tenant column that is no tenant
+// ID gives "".
+func (l TenantLayout) RowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
 	if !t.HasTenant() {
 		return "", false
 	}
@@ -210,8 +210,15 @@ func RowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
 	if !found {
 		return "", true
 	}
-	id, _ = TenantOf(uint64(t.TenantTypeID()), row[pos])
+	id, _ = l.TenantOf(uint64(t.TenantTypeID()), row[pos])
 	return id, true
+}
+
+// RowTenant returns the tenant ref (TenantRef) of the row row of t. ok is
+// false when t has no tenant column. A value of the tenant column that is no
+// tenant ID gives "".
+func RowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
+	return DefaultTenantLayout().RowTenant(t, row)
 }
 
 // ErrNoTable says that a statement names a table that its catalog does not

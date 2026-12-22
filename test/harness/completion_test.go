@@ -25,13 +25,14 @@ var (
 )
 
 type completionPartReport struct {
-	Seed           string         `json:"seed"`
-	PartIndex      int            `json:"part_index"`
-	PartTotal      int            `json:"part_total"`
-	Runs           int            `json:"runs"`
-	Injected       map[string]int `json:"injected"`
-	CrashScenarios map[string]int `json:"crash_scenarios"`
-	Scenes         check.Scenes   `json:"scenes"`
+	Seed              string         `json:"seed"`
+	PartIndex         int            `json:"part_index"`
+	PartTotal         int            `json:"part_total"`
+	Runs              int            `json:"runs"`
+	AuthRunsCompleted int            `json:"auth_runs_completed"`
+	Injected          map[string]int `json:"injected"`
+	CrashScenarios    map[string]int `json:"crash_scenarios"`
+	Scenes            check.Scenes   `json:"scenes"`
 }
 
 func resolveCompletionConfig(seedVal, partVal string, newSeed func() harness.Seed) (harness.Seed, harness.FaultPart, error) {
@@ -59,13 +60,14 @@ func writeCompletionPartReport(path string, seed harness.Seed, part harness.Faul
 		norm = harness.FaultPart{Index: 0, Total: 1}
 	}
 	doc := completionPartReport{
-		Seed:           seed.String(),
-		PartIndex:      norm.Index,
-		PartTotal:      norm.Total,
-		Runs:           rep.Runs,
-		Injected:       rep.Injected,
-		CrashScenarios: rep.CrashScenarios,
-		Scenes:         rep.Scenes,
+		Seed:              seed.String(),
+		PartIndex:         norm.Index,
+		PartTotal:         norm.Total,
+		Runs:              rep.Runs,
+		AuthRunsCompleted: rep.AuthRunsCompleted,
+		Injected:          rep.Injected,
+		CrashScenarios:    rep.CrashScenarios,
+		Scenes:            rep.Scenes,
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -129,6 +131,9 @@ func mergeCompletionPartReports(dir string) (*harness.FaultReport, int, error) {
 		if doc.Runs < 0 {
 			return nil, 0, fmt.Errorf("%s: negative run count %d", full, doc.Runs)
 		}
+		if doc.AuthRunsCompleted < 0 {
+			return nil, 0, fmt.Errorf("%s: negative auth run count %d", full, doc.AuthRunsCompleted)
+		}
 		for fault, n := range doc.Injected {
 			if !slices.Contains(harness.FaultNames, fault) {
 				return nil, 0, fmt.Errorf("%s: unknown fault %q", full, fault)
@@ -165,7 +170,7 @@ func mergeCompletionPartReports(dir string) (*harness.FaultReport, int, error) {
 			return nil, 0, fmt.Errorf("duplicate part %d/%d in %s and %s", doc.PartIndex, wantTotal, prev, name)
 		}
 		seen[doc.PartIndex] = name
-		addFaults(merged, &harness.FaultReport{Runs: doc.Runs, Injected: doc.Injected, CrashScenarios: doc.CrashScenarios, Scenes: doc.Scenes})
+		addFaults(merged, &harness.FaultReport{Runs: doc.Runs, AuthRunsCompleted: doc.AuthRunsCompleted, Injected: doc.Injected, CrashScenarios: doc.CrashScenarios, Scenes: doc.Scenes})
 	}
 
 	var missing []int
@@ -260,7 +265,7 @@ func TestCompletionRun(t *testing.T) {
 	}
 	size := harness.CompletionSize
 	rep := runFaultsPart(t, seed, size, "", part)
-	t.Logf("faults that the completion run injected: %v, with the scenarios of the crash points %v", rep.Injected, rep.CrashScenarios)
+	t.Logf("faults that the completion run injected: %v, auth runs completed: %d, with the scenarios of the crash points %v", rep.Injected, rep.AuthRunsCompleted, rep.CrashScenarios)
 	t.Logf("scenes of the completion run: %v", rep.Scenes)
 	if *completionReportFlag != "" {
 		if err := writeCompletionPartReport(*completionReportFlag, seed, part, rep); err != nil {
@@ -290,7 +295,7 @@ func TestCompletionMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("merged %d parts for seed %s: %d runs", parts, rep.Seed, rep.Runs)
-	t.Logf("faults that the completion run injected: %v, with the scenarios of the crash points %v", rep.Injected, rep.CrashScenarios)
+	t.Logf("faults that the completion run injected: %v, auth runs completed: %d, with the scenarios of the crash points %v", rep.Injected, rep.AuthRunsCompleted, rep.CrashScenarios)
 	t.Logf("scenes of the completion run: %v", rep.Scenes)
 	checkCompletionOutcome(t, harness.CompletionSize, rep)
 	measureCompletionPurgeCost(t)

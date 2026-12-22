@@ -137,8 +137,8 @@ type cliRowError struct {
 // front server that records its statements in rec. It returns whether the
 // command wrote a RowError, the violations of its exit code and of the
 // lines of its standard error, and an error when the harness failed.
-func runSQLSkipCLI(ctx context.Context, addr string, plan workload.TxLoad, rec *recorder, life int) (wrote bool, vs []history.Violation, err error) {
-	client, err := newServerClient(addr, history.EntryGRPC)
+func runSQLSkipCLIWithAuth(ctx context.Context, addr string, auth authIdentity, plan workload.TxLoad, rec *recorder, life int) (wrote bool, vs []history.Violation, err error) {
+	client, err := newServerClientWithAuth(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return false, nil, err
 	}
@@ -156,6 +156,9 @@ func runSQLSkipCLI(ctx context.Context, addr string, plan workload.TxLoad, rec *
 	srv.Start()
 	defer srv.Close()
 	args := []string{"sql", "--addr", srv.Listener.Addr().String(), "--format", "json", "--tenant", sqlmodel.TenantTypeName + ":" + plan.Tenants[0], "-c", strings.Join(sqlSkipStatements(base, plan.TenantTables[0]), "; ")}
+	if tok, ok := auth.bearerRaw(); ok {
+		args = append(args, "--token", tok)
+	}
 	var stdout, stderr bytes.Buffer
 	code := cli.Run(ctx, args, cli.IO{
 		Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr,

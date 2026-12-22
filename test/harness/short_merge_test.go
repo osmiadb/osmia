@@ -40,6 +40,7 @@ func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport
 	size := harness.ShortSize()
 	n := len(harness.FixedSeeds())
 	faults.Runs = n
+	faults.AuthRunsCompleted = size.AuthRuns * n
 	faults.Injected = map[string]int{
 		harness.FaultKill:       size.Kills * n,
 		harness.FaultCrashPoint: size.CrashPoints * n,
@@ -150,6 +151,7 @@ func TestShortRunMergeReports(t *testing.T) {
 			pt := splitScenes(total, k)
 			pf := newFaultTotal(0)
 			pf.Runs = len(partSeeds)
+			pf.AuthRunsCompleted = size.AuthRuns * len(partSeeds)
 			for name, perSeed := range perSeedInjected {
 				pf.Injected[name] = perSeed * len(partSeeds)
 			}
@@ -169,8 +171,8 @@ func TestShortRunMergeReports(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if merged.parts != 3 || len(merged.seeds) != len(fixed) || merged.faults.Runs != len(fixed) {
-			t.Fatalf("unexpected merged summary: parts=%d seeds=%d runs=%d", merged.parts, len(merged.seeds), merged.faults.Runs)
+		if merged.parts != 3 || len(merged.seeds) != len(fixed) || merged.faults.Runs != len(fixed) || merged.faults.AuthRunsCompleted != size.AuthRuns*len(fixed) {
+			t.Fatalf("unexpected merged summary: parts=%d seeds=%d runs=%d auth=%d", merged.parts, len(merged.seeds), merged.faults.Runs, merged.faults.AuthRunsCompleted)
 		}
 		for name, want := range faults.Injected {
 			if got := merged.faults.Injected[name]; got != want {
@@ -283,6 +285,12 @@ func TestShortRunMergeReports(t *testing.T) {
 		m3.faults.Injected[harness.FaultKill]--
 		if probs := shortRunMergedProblems(harness.ShortSize(), m3); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultKill) {
 			t.Errorf("insufficient fault count: probs=%v", probs)
+		}
+
+		m4 := baseMerged()
+		m4.faults.AuthRunsCompleted--
+		if probs := shortRunMergedProblems(harness.ShortSize(), m4); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), "auth runs") {
+			t.Errorf("insufficient auth runs: probs=%v", probs)
 		}
 	})
 }

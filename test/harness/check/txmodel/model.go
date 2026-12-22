@@ -23,6 +23,7 @@ import (
 //
 //exhaustruct:enforce
 type Model struct {
+	layout sqlmodel.TenantLayout
 	// tables holds the definition of each table, and names the ID of the
 	// table of each name of the namespace public. types and typeNames hold the
 	// nominal types of the namespace public.
@@ -89,8 +90,9 @@ type TableVersion struct {
 	// when a read first needs it, and seen holds the rows that a read with
 	// each tenant ID sees, which keyed computes when a read first needs
 	// them.
-	all  []string
-	seen map[string][]sqlmodel.Row
+	all    []string
+	seen   map[string][]sqlmodel.Row
+	layout sqlmodel.TenantLayout
 }
 
 // AllRows returns the set of the texts of all the rows of v.
@@ -110,17 +112,15 @@ func (v *TableVersion) Keyed(tn string) []sqlmodel.Row {
 	if v.seen == nil {
 		v.seen = map[string][]sqlmodel.Row{}
 	}
-	out := v.rowsOf(tn)
+	out := v.rowsOfFor(v.layout, tn)
 	v.seen[tn] = out
 	return out
 }
 
-// rowsOf returns the rows of v that a read with the tenant ID tn sees, as
-// Keyed does.
-func (v *TableVersion) rowsOf(tn string) []sqlmodel.Row {
+func (v *TableVersion) rowsOfFor(layout sqlmodel.TenantLayout, tn string) []sqlmodel.Row {
 	var out []sqlmodel.Row
 	for _, row := range v.Rows {
-		if tn != "" && !rowTenantIs(v.Table, row, tn) {
+		if tn != "" && !rowTenantIsFor(layout, v.Table, row, tn) {
 			continue
 		}
 		key, err := sqlmodel.RowKey(v.Table, row)
@@ -133,9 +133,15 @@ func (v *TableVersion) rowsOf(tn string) []sqlmodel.Row {
 	return out
 }
 
-// NewModel returns an empty Model.
+// NewModel returns an empty Model under DefaultTenantLayout.
 func NewModel() *Model {
+	return NewModelFor(sqlmodel.DefaultTenantLayout())
+}
+
+// NewModelFor returns an empty Model under layout.
+func NewModelFor(layout sqlmodel.TenantLayout) *Model {
 	return &Model{
+		layout:    layout,
 		tables:    map[catalog.ObjectID]*catalog.Table{},
 		names:     map[string]catalog.ObjectID{},
 		types:     map[catalog.ObjectID]*catalog.NominalType{},
@@ -151,9 +157,12 @@ func NewModel() *Model {
 		linkedTo:  map[catalog.ObjectID]map[catalog.ObjectID]bool{},
 		named:     map[catalog.ObjectID]map[string]bool{},
 		ids:       map[string]map[catalog.ObjectID]bool{},
-		cat:       sqlmodel.NewCatalog(),
+		cat:       sqlmodel.NewCatalogFor(layout),
 	}
 }
+
+// Layout returns the TenantLayout of m.
+func (m *Model) Layout() sqlmodel.TenantLayout { return m.layout }
 
 // TableDef returns the current definition of table id, if present.
 func (m *Model) TableDef(id catalog.ObjectID) (*catalog.Table, bool) {
@@ -468,6 +477,9 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.Fences = append(ch.Fences, checkcore.FenceWrite{Key: string(eff.Key), Value: eff.Value})
 			case checkcore.IsOutboxKey(eff.Key):
 				ch.Outbox = append(ch.Outbox, eff)
+			case checkcore.IsAuthKey(eff.Key):
+				// Auth catalog records are validated strictly by decodeAuthState
+				// and compared logically across serial runs.
 			default:
 				ch.Other = append(ch.Other, eff.Key)
 			}
@@ -490,6 +502,8 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				continue
 			case checkcore.IsOutboxKey(eff.Key):
 				ch.Outbox = append(ch.Outbox, eff)
+				continue
+			case checkcore.IsAuthKey(eff.Key):
 				continue
 			case IsEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.Entries[string(eff.Key)] = false
@@ -784,14 +798,14 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 	for _, name := range slices.Sorted(maps.Keys(changed)) {
 		id, ok := m.names[name]
 		if !ok {
-			m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: nil, Rows: nil, all: nil, seen: nil})
+			m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: nil, Rows: nil, all: nil, seen: nil, layout: m.layout})
 			continue
 		}
 		var rows [][]history.Value
 		for _, key := range slices.Sorted(maps.Keys(m.rows[id])) {
 			rows = append(rows, m.rows[id][key].Values)
 		}
-		m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: m.tables[id], Rows: rows, all: nil, seen: nil})
+		m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: m.tables[id], Rows: rows, all: nil, seen: nil, layout: m.layout})
 	}
 	return m.buildCatalog()
 }

@@ -73,6 +73,11 @@ const (
 
 const StreamDMLBlindspots uint64 = 1 << 58
 
+const (
+	StreamAuth           uint64 = 1 << 59
+	StreamAuthAdminToken uint64 = 1<<59 + 1
+)
+
 func seedRand(seed, stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(seed, stream))
 }

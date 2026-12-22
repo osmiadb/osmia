@@ -1,12 +1,21 @@
 package check
 
 import (
+	"crypto/sha256"
+	"maps"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 func TestDiffSerialAndResponsesVerifyEmits(t *testing.T) {
@@ -193,4 +202,144 @@ func TestSerialValuesClonesStepsAndUpdatesQuery(t *testing.T) {
 		}()
 		_ = c.SerialRequest(SerialStep{Op: 0, Commit: 1})
 	})
+}
+
+func TestCheckSerialStateForAuthAndFences(t *testing.T) {
+	layout := sqlmodel.AuthTenantLayout()
+	fenceKeyBytes, err := keyspace.TenantFenceKey(keyspace.ForTenant(ids.TenantTypeID(layout.PrimaryTypeID()), "fenced-0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceKey := string(fenceKeyBytes)
+	digest := sha256.Sum256([]byte("fence-secret-1"))
+	otherDigest := sha256.Sum256([]byte("fence-secret-2"))
+	adminCaller, err := keyspace.NewFenceCaller(opt.Some("admin"), opt.None[string](), opt.None[string]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCaller, err := keyspace.NewFenceCaller(opt.Some("ops"), opt.None[string](), opt.None[string]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceVal := func(id [16]byte, dg [32]byte, at ids.EpochMicros, c keyspace.FenceCaller) string {
+		return string(keyspace.EncodeTenantFence(keyspace.TenantFence{
+			FenceID:        id,
+			TokenDigest:    dg,
+			FencedAtMicros: at,
+			Caller:         c,
+		}))
+	}
+
+	live := authBaseState(t)
+	live.Tables[fenceKey] = fenceVal([16]byte{1}, digest, 1000, adminCaller)
+
+	serial := authBaseState(t)
+	// Bootstrap admin differs in ObjectID, digest, and CreatedAtMicros;
+	// user token differs in ObjectID, CreatedAtMicros, and Generation.
+	for k := range serial.Tables {
+		if strings.HasPrefix(k, string(keys.Token.Tag())) || strings.HasPrefix(k, string(keys.TokenHash.Tag())) {
+			delete(serial.Tables, k)
+		}
+	}
+	serialAdminSum := sha256.Sum256([]byte("serial-admin-seed"))
+	serial.Tables[string(keyspace.TokenKey(2))] = authTokenVal(t, "admin", "admin", serialAdminSum, 999, false, 0, 1)
+	serial.Tables[authTokenHashKey(serialAdminSum)] = authTokenHashVal(t, 2)
+	userSum := sha256.Sum256([]byte("user-seed"))
+	serial.Tables[string(keyspace.TokenKey(9))] = authTokenVal(t, "app", "reader", userSum, 888, true, 900, 3)
+	serial.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 9)
+	serial.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, adminCaller)
+
+	if vs := CheckSerialStateFor(live, serial, layout); len(vs) > 0 {
+		t.Fatalf("CheckSerialStateFor on equivalent auth+fence states reported %v, want none", vs)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(l, s history.Model)
+		substr string
+	}{
+		{
+			name:   "corrupt bootstrap admin in live before strip",
+			mutate: func(l, _ history.Model) { l.Tables[string(keyspace.TokenKey(2))] = "bad" },
+			substr: "token record for object 2",
+		},
+		{
+			name:   "broken bootstrap admin bijection in serial before strip",
+			mutate: func(_, s history.Model) { delete(s.Tables, authTokenHashKey(serialAdminSum)) },
+			substr: "no matching token_hash record",
+		},
+		{
+			name:   "unexpected 0x10 issuer record",
+			mutate: func(l, _ history.Model) { l.Tables[string(keys.Issuer.Tag())+"x"] = "v" },
+			substr: "unexpected issuer record",
+		},
+		{
+			name: "mismatched grant",
+			mutate: func(_, s history.Model) {
+				s.Tables[authGrantKey("reader", byte(catalog.GrantTargetTable), "public.things", "DELETE")] =
+					authGrantVal(t, "reader", "DELETE", internalv1.GrantTargetKind_GRANT_TARGET_KIND_TABLE, "public", "things")
+			},
+			substr: "grants differ",
+		},
+		{
+			name: "mismatched user token role",
+			mutate: func(_, s history.Model) {
+				s.Tables[string(keyspace.TokenKey(9))] = authTokenVal(t, "app", "admin", userSum, 888, true, 900, 3)
+			},
+			substr: "role",
+		},
+		{
+			name: "mismatched user token digest",
+			mutate: func(_, s history.Model) {
+				delete(s.Tables, authTokenHashKey(userSum))
+				s.Tables[string(keyspace.TokenKey(9))] = authTokenVal(t, "app", "reader", otherDigest, 888, true, 900, 3)
+				s.Tables[authTokenHashKey(otherDigest)] = authTokenHashVal(t, 9)
+			},
+			substr: "different digest",
+		},
+		{
+			name: "mismatched user token expires_at",
+			mutate: func(_, s history.Model) {
+				s.Tables[string(keyspace.TokenKey(9))] = authTokenVal(t, "app", "reader", userSum, 888, true, 901, 3)
+			},
+			substr: "different expires_at",
+		},
+		{
+			name:   "trailing corrupt byte on 0x1e tenant_fence",
+			mutate: func(l, _ history.Model) { l.Tables[fenceKey] += "\x00" },
+			substr: "trailing bytes",
+		},
+		{
+			name:   "zero FenceID on 0x1e tenant_fence",
+			mutate: func(l, _ history.Model) { l.Tables[fenceKey] = fenceVal([16]byte{}, digest, 1000, adminCaller) },
+			substr: "zero fence ID",
+		},
+		{
+			name:   "mismatched 0x1e token digest",
+			mutate: func(_, s history.Model) { s.Tables[fenceKey] = fenceVal([16]byte{9}, otherDigest, 2000, adminCaller) },
+			substr: "different token digest",
+		},
+		{
+			name:   "mismatched 0x1e caller token_name",
+			mutate: func(_, s history.Model) { s.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, otherCaller) },
+			substr: "token_name",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := history.Model{Tables: maps.Clone(live.Tables)}
+			s := history.Model{Tables: maps.Clone(serial.Tables)}
+			tc.mutate(l, s)
+			vs := CheckSerialStateFor(l, s, layout)
+			if len(vs) == 0 {
+				t.Fatalf("CheckSerialStateFor(%s) reported no violations, want substring %q", tc.name, tc.substr)
+			}
+			for _, v := range vs {
+				if strings.Contains(v.Message, tc.substr) {
+					return
+				}
+			}
+			t.Errorf("CheckSerialStateFor(%s) = %v, want message containing %q", tc.name, vs, tc.substr)
+		})
+	}
 }

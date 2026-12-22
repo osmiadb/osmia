@@ -243,13 +243,13 @@ const compactAcks = 2
 //
 // It reports stuck when c_work has no event to deliver before compactAcks
 // ACKs succeeded. Then no segment of cwWorkStream becomes compactable.
-func driveCompactStreamConsumer(ctx context.Context, addr string, life, w int, rec *recorder) (stuck bool, _ error) {
-	_, stuck, err := driveCompactStreamConsumerMarked(ctx, addr, life, w, rec)
+func driveCompactStreamConsumerWithAuth(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) (stuck bool, _ error) {
+	_, stuck, err := driveCompactStreamConsumerMarkedWithAuth(ctx, addr, auth, life, w, rec)
 	return stuck, err
 }
 
-func driveCompactStreamConsumerMarked(ctx context.Context, addr string, life, w int, rec *recorder) ([]consumeMark, bool, error) {
-	client, err := newServerClient(addr, history.EntryGRPC)
+func driveCompactStreamConsumerMarkedWithAuth(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) ([]consumeMark, bool, error) {
+	client, err := newServerClientWithAuth(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return nil, false, err
 	}

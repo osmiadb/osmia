@@ -862,3 +862,91 @@ func TestOpsPreservesProbesOnTruncatedInvokeOnlyRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestAndConsumeAuthMetadataRoundTrip(t *testing.T) {
+	reqCases := map[string]history.Request{
+		"admin_exec": {
+			EntryPoint: history.EntryGRPC,
+			Life:       1,
+			TokenName:  opt.Some("admin"),
+			RoleNames:  []string{"admin", "reader"},
+			Body:       history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT 1"}}},
+		},
+		"empty_token_name_query": {
+			EntryPoint: history.EntryHTTPJSON,
+			Life:       0,
+			TokenName:  opt.Some(""),
+			Body:       history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+		},
+		"unauthenticated_tx": {
+			EntryPoint: history.EntryGRPC,
+			Life:       0,
+			Body:       history.TransactionRequest{},
+		},
+	}
+	for name, want := range reqCases {
+		t.Run("request_"+name, func(t *testing.T) {
+			b, err := json.Marshal(want)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if strings.Contains(string(b), "osmia_tok_") || strings.Contains(string(b), "bearer") {
+				t.Fatalf("serialized request unexpectedly contains secret material: %s", b)
+			}
+			var got history.Request
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("Request round-trip mismatch\ngot:  %+v\nwant: %+v\njson: %s", got, want, b)
+			}
+		})
+	}
+	consumeCases := map[string]history.ConsumeRecord{
+		"authenticated": {
+			Index:     1,
+			At:        4,
+			Worker:    2,
+			Life:      1,
+			Kind:      history.ConsumeDelivery,
+			Consumer:  "c_fan",
+			TokenName: opt.Some("admin"),
+			RoleNames: []string{"admin"},
+		},
+		"empty_token_name": {
+			Index:     2,
+			At:        5,
+			Worker:    2,
+			Life:      1,
+			Kind:      history.ConsumeDisconnect,
+			Consumer:  "c_fan",
+			TokenName: opt.Some(""),
+		},
+		"unauthenticated": {
+			Index:    3,
+			At:       6,
+			Worker:   2,
+			Life:     0,
+			Kind:     history.ConsumeDisconnect,
+			Consumer: "c_fan",
+		},
+	}
+	for name, want := range consumeCases {
+		t.Run("consume_"+name, func(t *testing.T) {
+			b, err := json.Marshal(want)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if strings.Contains(string(b), "osmia_tok_") || strings.Contains(string(b), "bearer") {
+				t.Fatalf("serialized consume record unexpectedly contains secret material: %s", b)
+			}
+			var got history.ConsumeRecord
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("ConsumeRecord round-trip mismatch\ngot:  %+v\nwant: %+v\njson: %s", got, want, b)
+			}
+		})
+	}
+}

@@ -21,7 +21,6 @@ import (
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 
@@ -432,7 +431,7 @@ type consumerWorker struct {
 //
 // forward, when it is not nil, moves the clock of the server forward by
 // consumerJump, once whatever the number of its calls.
-func runLoadWorkers(ctx context.Context, addr string, life int, workers []workload.TxWorker, seed Seed, rec *recorder, forward func()) error {
+func runLoadWorkersWithAuth(ctx context.Context, addr string, auth authIdentity, layout sqlmodel.TenantLayout, life int, workers []workload.TxWorker, seed Seed, rec *recorder, forward func()) error {
 	errs := make([]error, len(workers)+len(consumerWorkerOf)+1)
 	begin := make(chan struct{})
 	var left atomic.Int64
@@ -442,15 +441,15 @@ func runLoadWorkers(ctx context.Context, addr string, life int, workers []worklo
 		<-begin
 		switch k := i - len(workers); {
 		case k < 0:
-			errs[i] = sendAll(ctx, addr, workers[i].Entry, life, i, workers[i].Ops, rec)
+			errs[i] = sendAllWithAuth(ctx, addr, workers[i].Entry, auth, life, i, workers[i].Ops, rec)
 			if left.Add(-1) == 0 {
 				loadDone.Store(true)
 			}
 		case k == len(consumerWorkerOf):
-			errs[i] = runPauseController(ctx, addr, life, len(workers)+1+k, seed, rec, &loadDone)
+			errs[i] = runPauseControllerWithAuth(ctx, addr, auth, life, len(workers)+1+k, seed, rec, &loadDone)
 			stop.Store(true)
 		default:
-			errs[i] = runConsumerWorker(ctx, addr, life, len(workers)+1+k, k, seed, rec, &stop, forward)
+			errs[i] = runConsumerWorkerWithAuth(ctx, addr, auth, layout, life, len(workers)+1+k, k, seed, rec, &stop, forward)
 		}
 		return nil
 	})
@@ -458,13 +457,13 @@ func runLoadWorkers(ctx context.Context, addr string, life int, workers []worklo
 	if err := errors.Join(append(errs, calls.Wait())...); err != nil {
 		return err
 	}
-	return reconcileUnsettled(ctx, addr, life, len(workers)+1+slices.IndexFunc(consumerWorkerOf, func(s consumerWorkerSpec) bool { return s.unsettled }), rec)
+	return reconcileUnsettledWithAuth(ctx, addr, auth, life, len(workers)+1+slices.IndexFunc(consumerWorkerOf, func(s consumerWorkerSpec) bool { return s.unsettled }), rec)
 }
 
-// runConsumerWorker runs worker k of the Consumers, the worker w of the
-// history, until stop is set and no delivery came for consumerQuiet.
-func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Seed, rec *recorder, stop *atomic.Bool, forward func()) error {
-	client, err := newServerClient(addr, history.EntryGRPC)
+// runConsumerWorkerWithAuth runs worker k of the Consumers, the worker w of
+// the history, until stop is set and no delivery came for consumerQuiet.
+func runConsumerWorkerWithAuth(ctx context.Context, addr string, auth authIdentity, layout sqlmodel.TenantLayout, life, w, k int, seed Seed, rec *recorder, stop *atomic.Bool, forward func()) error {
+	client, err := newServerClientWithAuth(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return err
 	}
@@ -478,7 +477,7 @@ func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Se
 		if life > 0 {
 			return nil
 		}
-		return cw.limitProbe(ctx)
+		return cw.limitProbeFor(ctx, layout)
 	}
 	if consumerWorkerOf[k].unsettled {
 		return cw.unsettledProbe(ctx, stop)
@@ -580,14 +579,14 @@ func (cw *consumerWorker) openWith(ctx context.Context, credits uint32) error {
 	connN := cw.conns
 	invoked := cw.rec.position()
 	c, err := openConsumeWith(ctx, cw.client.db, cw.consumer, cw.oneTenant, connN, credits, func(sub *osmiav1.SubscribeResult) {
-		cw.rec.consume(history.ConsumeRecord{
+		cw.rec.consume(cw.client.auth.applyConsume(history.ConsumeRecord{
 			Worker: cw.w, Life: cw.life, Kind: history.ConsumeSubscribed, Consumer: cw.consumer, Conn: connN, OneTenant: cw.oneTenant,
 			Subscribed: &history.SubscribeRecord{
 				SubscribedTarget:     sub.GetTarget(),
 				SubscribedMaxDeliver: sub.GetMaxDeliver(),
 				Invoked:              invoked,
 			},
-		})
+		}))
 	})
 	if err != nil {
 		return fmt.Errorf("worker %d: open a stream of Consume: %w", cw.w, err)
@@ -616,7 +615,7 @@ func (cw *consumerWorker) closeConn() error {
 			unsettled++
 		}
 	}
-	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeDisconnect, Consumer: cw.consumer, Conn: cw.conn.n, Unsettled: unsettled, OneTenant: cw.oneTenant})
+	cw.rec.consume(cw.client.auth.applyConsume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeDisconnect, Consumer: cw.consumer, Conn: cw.conn.n, Unsettled: unsettled, OneTenant: cw.oneTenant}))
 	cw.conn = nil
 	return err
 }
@@ -668,7 +667,7 @@ func (cw *consumerWorker) record(msg *osmiav1.DeliveredMessage) {
 	if msg.GetTrigger() != "" {
 		d.Tag, d.Trigger, d.ScheduledAt = check.TickTag(msg.GetEventId()), msg.GetTrigger(), msg.GetScheduledAt().AsTime().UnixMicro()
 	}
-	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeDelivery, Consumer: cw.consumer, Conn: cw.conn.n, Delivery: d, OneTenant: cw.oneTenant})
+	cw.rec.consume(cw.client.auth.applyConsume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeDelivery, Consumer: cw.consumer, Conn: cw.conn.n, Delivery: d, OneTenant: cw.oneTenant}))
 }
 
 // handle records the delivery msg and settles it, or keeps it.
@@ -830,13 +829,13 @@ func publicName(name string) string { return "public." + name }
 
 // probeTenants returns three tenants on one shard, which no other request
 // of a run names: the tenants of the probes of the limits.
-func probeTenants() [3]string {
+func probeTenantsFor(layout sqlmodel.TenantLayout) [3]string {
 	sm := shardmap.Default()
 	var out [3]string
-	shard := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), "cap-0")
+	shard := sm.ShardForTenant(layout.PrimaryTypeID(), "cap-0")
 	n := 0
 	for i := 0; n < len(out); i++ {
-		if tn := fmt.Sprintf("cap-%d", i); sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn) == shard {
+		if tn := fmt.Sprintf("cap-%d", i); sm.ShardForTenant(layout.PrimaryTypeID(), tn) == shard {
 			out[n] = tn
 			n++
 		}
@@ -844,24 +843,8 @@ func probeTenants() [3]string {
 	return out
 }
 
-// limitProbe sends the probes of the limits of ev_qcap and ev_scap, with
-// the tenants a, b, and c of probeTenants on one shard, in the first life
-// of a run, and records each step (ProbeRecord): an EMIT of a that passes
-// max_size_per_tenant, and one of c that passes max_size, after b filled
-// the shard, fail with TENANT_QUOTA_EXCEEDED and BUFFER_FULL of the Queue,
-// and with the objectType QUEUE and the objectName ev_qcap. An ACK and a
-// TERM of the delivery of an event of a, which the worker takes with a
-// stream of Consume of a alone, make room for an EMIT of a at once (EV-9).
-// A REDRIVE of the DLQ of a then passes max_size_per_tenant, and after the
-// events of a and b leave, and b and c fill the shard again, max_size: the
-// REDRIVEs fail with the same reasons. The same EMITs to ev_scap fail with
-// the objectType STREAM. Extend of a scheduled event of ev_scap with VISIBLE
-// AFTER succeeds, twice, and of one with VISIBLE AT fails with
-// RECEIPT_INVALID. A step whose failure says nothing of the limits
-// (workload.ProbeOutcome), as when a fault cuts the connection, ends the probes.
-// The worker then deletes the events of the probes.
-func (cw *consumerWorker) limitProbe(ctx context.Context) error {
-	ts := probeTenants()
+func (cw *consumerWorker) limitProbeFor(ctx context.Context, layout sqlmodel.TenantLayout) error {
+	ts := probeTenantsFor(layout)
 	a, b, c := ts[0], ts[1], ts[2]
 	pad := strings.Repeat("p", probePad)
 	emit := func(target string) history.Step {

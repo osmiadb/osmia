@@ -394,7 +394,7 @@ func dedupeShardCandidates(model checkcore.ModelView, sid ids.ShardID, touched [
 			tbl, _ := v.Table()
 			var owned []string
 			for _, row := range v.Rows() {
-				if tn, ok := sqlmodel.RowTenant(&tbl, row); ok && tn != "" && ids.ShardID(sqlmodel.ShardOfTenant(sm, tn)) == sid {
+				if tn, ok := model.TenantLayout().RowTenant(&tbl, row); ok && tn != "" && ids.ShardID(model.TenantLayout().ShardOfTenant(sm, tn)) == sid {
 					owned = append(owned, history.RowText(row))
 				}
 			}

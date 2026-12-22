@@ -194,6 +194,7 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 // point. It keeps each connection that it opens, so that it can cut them.
 type serverClient struct {
 	entry, addr string
+	auth        authIdentity
 	db          osmiav1connect.DatabaseServiceClient
 	tr          *http.Transport
 
@@ -201,10 +202,30 @@ type serverClient struct {
 	conns []net.Conn
 }
 
+type bearerRoundTripper struct {
+	base http.RoundTripper
+	auth authIdentity
+}
+
+func (rt bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if header := rt.auth.header(); header != "" {
+		clone := req.Clone(req.Context())
+		clone.Header.Set("Authorization", header)
+		return rt.base.RoundTrip(clone)
+	}
+	return rt.base.RoundTrip(req)
+}
+
 // newServerClient returns a client of the server at the address addr,
 // through the entry point entry.
 func newServerClient(addr, entry string) (*serverClient, error) {
-	c := &serverClient{entry: entry, addr: addr}
+	return newServerClientWithAuth(addr, entry, authIdentity{})
+}
+
+// newServerClientWithAuth returns a client of addr attaching auth's Bearer
+// credential and recording auth's non-secret metadata on history requests.
+func newServerClientWithAuth(addr, entry string, auth authIdentity) (*serverClient, error) {
+	c := &serverClient{entry: entry, addr: addr, auth: auth}
 	if err := c.connect(); err != nil {
 		return nil, err
 	}
@@ -235,7 +256,7 @@ func (c *serverClient) connect() error {
 		}
 		return conn, err
 	}}
-	cc := connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: tr}, "http://"+c.addr, opts...))
+	cc := connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: bearerRoundTripper{base: tr, auth: c.auth}}, "http://"+c.addr, opts...))
 	c.db, c.tr = osmiav1connect.NewDatabaseServiceClient(cc), tr
 	return nil
 }
@@ -551,6 +572,8 @@ func outcomeOf(err error) (o history.Outcome, code, reason string, _ error) {
 	switch {
 	case notRun[reason]:
 		return history.Fail, code, reason, nil
+	case reason == "" && (ce.Code() == connect.CodePermissionDenied || ce.Code() == connect.CodeUnauthenticated):
+		return history.Fail, code, "", nil
 	case reason == reasons.CommitResultUnknown.Reason():
 		return history.Unknown, code, reason, nil
 	case reason != "" || ce.Code() == connect.CodeUnimplemented || ce.Code() == connect.CodeInvalidArgument:
@@ -677,7 +700,11 @@ func reasonOf(ce *connect.Error) (string, error) {
 // an error only when it cannot send or record a request, which is a defect
 // in the harness, or when the server answers with an error that the load
 // does not cause.
-func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workload.TxOp, rec *recorder) (err error) {
+func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workload.TxOp, rec *recorder) error {
+	return sendAllWithAuth(ctx, addr, entry, authIdentity{}, life, w, ops, rec)
+}
+
+func sendAllWithAuth(ctx context.Context, addr, entry string, auth authIdentity, life, w int, ops []workload.TxOp, rec *recorder) (err error) {
 	clients := map[string]*serverClient{}
 	defer func() {
 		for _, c := range clients {
@@ -693,7 +720,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workloa
 		}
 		c, ok := clients[e]
 		if !ok {
-			if c, err = newServerClient(addr, e); err != nil {
+			if c, err = newServerClientWithAuth(addr, e, auth); err != nil {
 				return err
 			}
 			clients[e] = c
@@ -787,6 +814,7 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: build request: %w", w, err)
 	}
+	c.auth.applyRequest(&req)
 	if err := c.awaitOpPreconditions(ctx, p); err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: %w", w, err)
 	}

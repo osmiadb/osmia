@@ -46,6 +46,12 @@ func LinkKey(target *catalog.Table, unique catalog.ConstraintID, tn string, vals
 // TargetUnique unique, and false when the values of that key in the row hold
 // a NULL.
 func OwnedKey(t *catalog.Table, unique catalog.ConstraintID, row []Value) (string, bool, error) {
+	return DefaultTenantLayout().OwnedKey(t, unique, row)
+}
+
+// OwnedKey returns the LinkKey of the row row of t under l for a link with
+// the TargetUnique unique, and false when the values of that key hold a NULL.
+func (l TenantLayout) OwnedKey(t *catalog.Table, unique catalog.ConstraintID, row []Value) (string, bool, error) {
 	if unique == 0 {
 		key, err := RowKey(t, row)
 		return key, true, err
@@ -62,7 +68,7 @@ func OwnedKey(t *catalog.Table, unique catalog.ConstraintID, row []Value) (strin
 	if slices.ContainsFunc(vals, func(v Value) bool { return v.IsNull() }) {
 		return "", false, nil
 	}
-	tn, _ := RowTenant(t, row)
+	tn, _ := l.RowTenant(t, row)
 	key, err := LinkKey(t, unique, tn, vals)
 	return key, true, err
 }
@@ -75,7 +81,7 @@ func (d *tableData) rowOfLink(unique catalog.ConstraintID, key string) ([]Value,
 		return row, ok, nil
 	}
 	for _, r := range d.rows {
-		k, ok, err := OwnedKey(d.t, unique, r.Values)
+		k, ok, err := d.layout.OwnedKey(d.t, unique, r.Values)
 		if err != nil {
 			return nil, false, err
 		}
@@ -97,7 +103,7 @@ func (tx *Tx) owned(t *catalog.Table, unique catalog.ConstraintID, key string) (
 		return false, err
 	}
 	for _, r := range rows {
-		k, ok, err := OwnedKey(t, unique, r.Values)
+		k, ok, err := tx.opts.Layout.OwnedKey(t, unique, r.Values)
 		if err != nil {
 			return false, err
 		}
@@ -115,7 +121,7 @@ func (tx *Tx) named(t *catalog.Table, lr linkRule, row []Value) (bool, error) {
 	if !ok {
 		return false, fmt.Errorf("%w: the state has no target %d of the link %s", ErrNoTable, lr.link.TargetTable, lr.link.Name)
 	}
-	tn, _ := RowTenant(t, row)
+	tn, _ := tx.opts.Layout.RowTenant(t, row)
 	key, err := LinkKey(target, lr.link.TargetUnique, tn, linkVals(row, lr.pos))
 	if err != nil {
 		return false, err
@@ -124,17 +130,17 @@ func (tx *Tx) named(t *catalog.Table, lr linkRule, row []Value) (bool, error) {
 }
 
 // namesItself reports whether the link lr of the row row of t names row
-// itself.
-func namesItself(t *catalog.Table, lr linkRule, row []Value) (bool, error) {
+// itself under l.
+func (l TenantLayout) namesItself(t *catalog.Table, lr linkRule, row []Value) (bool, error) {
 	if lr.link.TargetTable != t.ID {
 		return false, nil
 	}
-	tn, _ := RowTenant(t, row)
+	tn, _ := l.RowTenant(t, row)
 	key, err := LinkKey(t, lr.link.TargetUnique, tn, linkVals(row, lr.pos))
 	if err != nil {
 		return false, err
 	}
-	own, ok, err := OwnedKey(t, lr.link.TargetUnique, row)
+	own, ok, err := l.OwnedKey(t, lr.link.TargetUnique, row)
 	return ok && own == key, err
 }
 
@@ -162,7 +168,7 @@ func (tx *Tx) dependents(b *Bound, t *catalog.Table, old, new []Value, pending b
 			if lnk.TargetTable != t.ID || !lnk.Enforced {
 				continue
 			}
-			key, ok, err := OwnedKey(t, lnk.TargetUnique, old)
+			key, ok, err := tx.opts.Layout.OwnedKey(t, lnk.TargetUnique, old)
 			if err != nil {
 				return 0, err
 			}
@@ -170,7 +176,7 @@ func (tx *Tx) dependents(b *Bound, t *catalog.Table, old, new []Value, pending b
 				continue
 			}
 			if new != nil {
-				if kept, ok, err := OwnedKey(t, lnk.TargetUnique, new); err != nil {
+				if kept, ok, err := tx.opts.Layout.OwnedKey(t, lnk.TargetUnique, new); err != nil {
 					return 0, err
 				} else if ok && kept == key {
 					continue
@@ -205,7 +211,7 @@ func (tx *Tx) dependents(b *Bound, t *catalog.Table, old, new []Value, pending b
 				if slices.ContainsFunc(vals, func(v Value) bool { return v.IsNull() }) {
 					continue
 				}
-				ctn, _ := RowTenant(child, values)
+				ctn, _ := tx.opts.Layout.RowTenant(child, values)
 				named, err := LinkKey(t, lnk.TargetUnique, ctn, vals)
 				if err != nil {
 					return 0, err

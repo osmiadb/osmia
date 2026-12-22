@@ -1,0 +1,242 @@
+package harness
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// reads returns the reads of the life life after the load. After a kill, a
+// batch that makes the scheduled events whose time came visible ends them.
+func (l *serverLives) reads(life int) []workload.TxOp {
+	ops := l.plan.FinalReads()
+	if l.killed {
+		ops = append(ops, workload.PromoteOps(life, l.plan.Tenants)...)
+	}
+	if l.run.reads != nil {
+		ops = append(ops, l.run.reads()...)
+	}
+	return ops
+}
+
+// driver returns the worker of the requests of the setup, of the batches
+// after the workers, and of the reads of the last life: one more worker,
+// after the workers of the load.
+func (l *serverLives) driver() int { return len(l.plan.Workers) }
+
+// newServerLives returns the lives of run in the directory dir.
+func newServerLives(run serverRun, dir string) (*serverLives, error) {
+	layout := sqlmodel.TenantLayoutFor(run.authSeed.IsSome())
+	var auth authIdentity
+	if seed, ok := run.authSeed.Get(); ok {
+		var err error
+		if auth, err = bootstrapAdminIdentity(seed); err != nil {
+			return nil, fmt.Errorf("derive bootstrap admin credential: %w", err)
+		}
+		for i, life := range run.lives {
+			for _, j := range life.clock {
+				if j.By < 0 {
+					return nil, fmt.Errorf("life %d of an auth run cannot inject backward clock jump %s", i, j.By)
+				}
+			}
+		}
+	}
+	plan := workload.NewTxLoadFor(uint64(run.seed), layout)
+	if len(run.lives) > 0 && run.lives[0].compactLoad {
+		plan = newCrashTxLoad(run.seed)
+	}
+	if run.script != nil {
+		var p *workload.Planner
+		plan, p = workload.NewTxLoadWithPlannerFor(uint64(run.seed), layout)
+		plan.Workers = []workload.TxWorker{{Entry: history.EntryGRPC, Ops: run.script(plan, p)}}
+	}
+	l := &serverLives{
+		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: plan, rec: &recorder{},
+		auth:   auth,
+		layout: layout,
+		long:   testport.Enabled && run.seed.Rand(workload.StreamLongBatches).IntN(longBatchesOneIn) == 0,
+		scenes: check.Scenes{},
+	}
+	if run.waits {
+		l.plan = l.plan.WithAged()
+	}
+	if err := os.MkdirAll(filepath.Join(dir, removedWALDir), 0o755); err != nil {
+		return nil, fmt.Errorf("make the directory of the removed WAL segments: %w", err)
+	}
+	return l, nil
+}
+
+// runServerRun runs the lives of run in the directory dir, and checks the
+// record in res. It returns the number of the jumps of the clock that the
+// lives made.
+func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (jumps int, _ error) {
+	l, err := newServerLives(run, dir)
+	if err != nil {
+		return 0, err
+	}
+	res.Scenes = check.Scenes{}
+	var (
+		// frames are the WAL frames that the first life wrote.
+		frames []frameWrite
+		// flipped is the change of a bit that a life made, until a life
+		// changes it back.
+		flipped *bitChange
+		stopSet bool
+		// clean says that the last life that ran is the last life of the
+		// run, and that SIGTERM stopped it.
+		clean bool
+		// ends is what the lives did that the checks of the run need.
+		ends workload.LifeEnds
+	)
+	for i, life := range run.lives {
+		if life.flip != nil {
+			c, err := flipServerFrame(filepath.Join(l.dataDir, serverWALDir), frames, *life.flip)
+			if err != nil {
+				return 0, fmt.Errorf("change a bit of a committed WAL frame before life %d: %w", i, err)
+			}
+			flipped = &c
+		}
+		var changed *engineChange
+		if life.engineFlip != nil {
+			flip := flipEngine
+			if life.flipValue {
+				flip = flipEngineValue
+			}
+			c, err := flip(filepath.Join(l.dataDir, serverShardsDir), *life.engineFlip)
+			if err != nil {
+				return 0, fmt.Errorf("change a bit of a committed file of the storage engine before life %d: %w", i, err)
+			}
+			changed, flipped = &c, &c.change
+			res.Scenes[check.SceneEngineByteChanged]++
+		}
+		if life.streamFlip != nil {
+			c, err := flipStream(filepath.Join(l.dataDir, serverShardsDir), *life.streamFlip)
+			if err != nil {
+				return 0, fmt.Errorf("change a bit of a segment of the stream store before life %d: %w", i, err)
+			}
+			changed, flipped = &c, &c.change
+			res.Scenes[SceneStreamByteChanged]++
+		}
+		if life.cpartFlip != nil {
+			c, err := flipCpart(filepath.Join(l.dataDir, serverShardsDir), *life.cpartFlip)
+			if err != nil {
+				return 0, fmt.Errorf("change a bit of a .cpart file before life %d: %w", i, err)
+			}
+			changed, flipped = &c, &c.change
+			res.Scenes[SceneCpartByteChanged]++
+		}
+		l.liveChanged = nil
+		stop, trace, made, err := l.life(ctx, i, life)
+		res.History, res.Consumes, res.SpaceWindows = l.rec.history(), l.rec.consumeHistory(), l.rec.diskSpaceWindows()
+		if err != nil {
+			return 0, fmt.Errorf("life %d: %w", i, err)
+		}
+		if l.liveChanged != nil {
+			changed, flipped = l.liveChanged, &l.liveChanged.change
+			res.Scenes[SceneStreamByteChanged]++
+		}
+		l.logLines = append(l.logLines, stop.Lines...)
+		jumps += made
+		ends.Starts = append(ends.Starts, life.clockAt)
+		res.Scenes.Add(clockScenes(life.clock[:min(made, len(life.clock))], res.History))
+		for _, j := range life.clock[:min(made, len(life.clock))] {
+			if j.By < 0 {
+				ends.Back = append(ends.Back, j)
+			}
+		}
+		want := life.want
+		if changed != nil && stop.Stopped {
+			want = events.DataCorrupted(dberr.Msg{}).Event()
+		}
+		stop.Want = want
+		sv := lifeViolations(i, check.CheckStop(stop, history.WindowsForLife(res.SpaceWindows, i)))
+		res.Violations = append(res.Violations, sv...)
+		if len(sv) == 0 && stop.Stopped {
+			for _, name := range stopScenes(Life{Want: want, Disk: life.disk, Flip: life.flip}) {
+				res.Scenes[name]++
+			}
+			for _, name := range storeStopScenes(want, life.disk) {
+				res.Scenes[name]++
+			}
+		}
+		if changed != nil {
+			vs, err := checkChangedEngine(*changed, stop, res.History, i)
+			if err != nil {
+				return 0, fmt.Errorf("life %d: %w", i, err)
+			}
+			res.Violations = append(res.Violations, lifeViolations(i, vs)...)
+		}
+		what, err := keptSE10Violation(filepath.Join(l.dir, fmt.Sprintf("life-%d.injected", i)))
+		if err != nil {
+			return 0, fmt.Errorf("life %d: %w", i, err)
+		}
+		if what != "" {
+			res.Violations = append(res.Violations, lifeViolations(i, []history.Violation{{Check: history.CheckNameEngine, Invariant: "SE-10", Message: what}})...)
+		}
+		if cutTornTail(trace) {
+			res.Scenes[check.SceneTornTailCut]++
+		}
+		res.Scenes[check.SceneSharedSync] += uint64(sharedSyncs(trace))
+		if stop.Killed {
+			res.Killed++
+			ends.Killed = append(ends.Killed, i)
+			if killedInGroupCommit(trace) {
+				res.Scenes[check.SceneKillInGroupCommit]++
+			}
+			if killedInCommit(trace) {
+				res.Scenes[check.SceneKillInCommit]++
+			}
+			if killedInCheckpoint(trace) {
+				res.Scenes[check.SceneKillInCheckpoint]++
+			}
+			for _, f := range life.disk {
+				switch {
+				case f.Kill && f.Step == StepFlush:
+					res.Scenes[check.SceneKillInFlush]++
+				case f.Kill && f.Step == StepMerge:
+					res.Scenes[check.SceneKillInMerge]++
+				}
+			}
+			for _, name := range storeKillScenes(life.disk) {
+				res.Scenes[name]++
+			}
+		}
+		if i == 0 {
+			frames = frameWrites(trace)
+		}
+		if !stopSet && (life.want != "" || stop.Stopped || i == len(run.lives)-1) {
+			res.Stop, stopSet = stop, true
+		}
+		if life.restore && flipped != nil {
+			if err := flipped.undo(); err != nil {
+				return 0, fmt.Errorf("change back the bit of the WAL frame after life %d: %w", i, err)
+			}
+			flipped = nil
+		}
+		clean = !stop.Stopped && !stop.Killed && want == ""
+		l.killed = stop.Killed
+		if stop.Stopped && want == "" {
+			// The stop check reports a server that stopped by itself. The
+			// lives after it do not run.
+			clean = false
+			break
+		}
+	}
+	res.Scenes.Add(l.scenes)
+	res.Violations = append(res.Violations, l.cliViolations...)
+	res.Violations = append(res.Violations, l.driveViolations...)
+	if err := checkServerRunFor(ctx, dir, l.dataDir, res, clean, run.serial, ends, l.logLines, run.authSeed, l.auth, l.layout); err != nil {
+		return jumps, err
+	}
+	return jumps, nil
+}

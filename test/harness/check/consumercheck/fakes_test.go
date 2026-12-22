@@ -208,7 +208,8 @@ func newFakeModelView() *fakeModelView {
 	return &fakeModelView{cat: sqlmodel.NewCatalog(), rows: map[string][][]history.Value{}}
 }
 
-func (m *fakeModelView) CatalogClone() *sqlmodel.Catalog { return m.cat.Clone() }
+func (m *fakeModelView) CatalogClone() *sqlmodel.Catalog   { return m.cat.Clone() }
+func (*fakeModelView) TenantLayout() sqlmodel.TenantLayout { return sqlmodel.DefaultTenantLayout() }
 func (m *fakeModelView) CatalogAt(logentry.LSN) (*sqlmodel.Catalog, error) {
 	return m.cat.Clone(), nil
 }

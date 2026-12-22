@@ -24,10 +24,11 @@ var (
 )
 
 type shortFaultSummary struct {
-	Runs           int            `json:"runs"`
-	Injected       map[string]int `json:"injected"`
-	CrashScenarios map[string]int `json:"crash_scenarios"`
-	Scenes         check.Scenes   `json:"scenes"`
+	Runs              int            `json:"runs"`
+	AuthRunsCompleted int            `json:"auth_runs_completed"`
+	Injected          map[string]int `json:"injected"`
+	CrashScenarios    map[string]int `json:"crash_scenarios"`
+	Scenes            check.Scenes   `json:"scenes"`
 }
 
 type shortPartReport struct {
@@ -137,10 +138,11 @@ func writeShortPartReport(path string, part harness.FaultPart, seeds []harness.S
 		Servers:   servers,
 		Total:     total,
 		Faults: shortFaultSummary{
-			Runs:           faults.Runs,
-			Injected:       faults.Injected,
-			CrashScenarios: faults.CrashScenarios,
-			Scenes:         faults.Scenes,
+			Runs:              faults.Runs,
+			AuthRunsCompleted: faults.AuthRunsCompleted,
+			Injected:          faults.Injected,
+			CrashScenarios:    faults.CrashScenarios,
+			Scenes:            faults.Scenes,
 		},
 	}
 	data, err := json.Marshal(doc, json.Deterministic(true), jsontext.WithIndent("  "))
@@ -200,6 +202,9 @@ func mergeShortPartReports(dir string) (*shortMergedReport, error) {
 		if doc.Faults.Runs < 0 {
 			return nil, fmt.Errorf("%s: negative fault run count %d", full, doc.Faults.Runs)
 		}
+		if doc.Faults.AuthRunsCompleted < 0 {
+			return nil, fmt.Errorf("%s: negative auth run count %d", full, doc.Faults.AuthRunsCompleted)
+		}
 		for fault, n := range doc.Faults.Injected {
 			if !slices.Contains(harness.FaultNames, fault) {
 				return nil, fmt.Errorf("%s: unknown fault %q", full, fault)
@@ -236,10 +241,11 @@ func mergeShortPartReports(dir string) (*shortMergedReport, error) {
 		servers.Add(doc.Servers)
 		total.Add(doc.Total)
 		addFaults(faults, &harness.FaultReport{
-			Runs:           doc.Faults.Runs,
-			Injected:       doc.Faults.Injected,
-			CrashScenarios: doc.Faults.CrashScenarios,
-			Scenes:         doc.Faults.Scenes,
+			Runs:              doc.Faults.Runs,
+			AuthRunsCompleted: doc.Faults.AuthRunsCompleted,
+			Injected:          doc.Faults.Injected,
+			CrashScenarios:    doc.Faults.CrashScenarios,
+			Scenes:            doc.Faults.Scenes,
 		})
 	}
 
@@ -347,7 +353,7 @@ func TestShortRun(t *testing.T) {
 	}
 	t.Logf("scenes of the short run: %v", total)
 	t.Logf("scenes of the faults of the short run, with the size %+v: %v", size, faults.Scenes)
-	t.Logf("faults that the short run injected: %v, with the scenarios of the crash points %v", faults.Injected, faults.CrashScenarios)
+	t.Logf("faults that the short run injected: %v, auth runs completed: %d, with the scenarios of the crash points %v", faults.Injected, faults.AuthRunsCompleted, faults.CrashScenarios)
 	if *shortReportFlag != "" {
 		if err := writeShortPartReport(*shortReportFlag, part, seeds, servers, total, faults); err != nil {
 			t.Fatal(err)
@@ -489,6 +495,7 @@ func newFaultTotal(seed harness.Seed) *harness.FaultReport {
 // addFaults adds the counts of rep to total, which newFaultTotal made.
 func addFaults(total, rep *harness.FaultReport) {
 	total.Runs += rep.Runs
+	total.AuthRunsCompleted += rep.AuthRunsCompleted
 	for name, n := range rep.Injected {
 		total.Injected[name] += n
 	}
@@ -512,6 +519,9 @@ func faultProblems(size harness.Size, variant string, n int, rep *harness.FaultR
 		if got := rep.Injected[name]; got < want[name]*n {
 			problems = append(problems, fmt.Sprintf("the runs of the faults injected the fault %s %d times, want at least %d", name, got, want[name]*n))
 		}
+	}
+	if rep.AuthRunsCompleted < size.AuthRuns*n {
+		problems = append(problems, fmt.Sprintf("the runs completed %d auth runs, want at least %d", rep.AuthRunsCompleted, size.AuthRuns*n))
 	}
 	if size.CrashPoints > 0 {
 		for _, kind := range harness.CrashKinds(variant) {

@@ -37,6 +37,7 @@ type fenceAt struct {
 // Checker owns tenant fence tracking state across Pass 2 and Pass 3 and
 // implements checkcore.FenceView.
 type Checker struct {
+	layout    sqlmodel.TenantLayout
 	log       map[string][]fenceAt
 	setting   map[string]bool
 	claimed   map[int]bool
@@ -46,9 +47,15 @@ type Checker struct {
 
 var _ checkcore.FenceView = (*Checker)(nil)
 
-// NewChecker returns an initialized tenant fence checker.
+// NewChecker returns an initialized tenant fence checker under DefaultTenantLayout.
 func NewChecker() Checker {
+	return NewCheckerFor(sqlmodel.DefaultTenantLayout())
+}
+
+// NewCheckerFor returns an initialized tenant fence checker under layout.
+func NewCheckerFor(layout sqlmodel.TenantLayout) Checker {
 	return Checker{
+		layout:    layout,
 		log:       map[string][]fenceAt{},
 		setting:   map[string]bool{},
 		claimed:   map[int]bool{},
@@ -89,7 +96,7 @@ func (c *Checker) HasAnySetting() bool {
 	return len(c.setting) > 0
 }
 
-func fenceRef(key string) (string, error) {
+func fenceRef(layout sqlmodel.TenantLayout, key string) (string, error) {
 	tn, err := keyspace.DecodeTenantFenceKey([]byte(key))
 	if err != nil {
 		return "", err
@@ -98,7 +105,7 @@ func fenceRef(key string) (string, error) {
 	if !has {
 		return "", fmt.Errorf("the tenant_fence key %x has no tenant", key)
 	}
-	return sqlmodel.TenantRef(uint64(tn.TypeID()), id), nil
+	return layout.Ref(uint64(tn.TypeID()), id), nil
 }
 
 type fenceKind int
@@ -118,11 +125,13 @@ type fenceRequest struct {
 	hasID     bool
 	digest    [32]byte
 	token     bool
+	tokenName opt.Val[string]
 }
 
 func fenceRequestOf(h *checkcore.HistoryIndex, i int) fenceRequest {
 	req := h.Ops[i].Request
 	var out fenceRequest
+	out.tokenName = req.TokenName
 	if tok, ok := req.FenceToken.Get(); ok {
 		out.digest, out.token = sha256.Sum256([]byte(tok)), true
 	}
@@ -191,6 +200,13 @@ func describeFence(f opt.Val[keyspace.TenantFence]) string {
 	return "the fence " + checkcore.EventIDText(tf.FenceID)
 }
 
+func formatTokenName(v opt.Val[string]) string {
+	if s, ok := v.Get(); ok {
+		return fmt.Sprintf("%q", s)
+	}
+	return "absent"
+}
+
 func describeToken(r fenceRequest) string {
 	if !r.token {
 		return "is empty"
@@ -206,7 +222,7 @@ func (c *Checker) Begin(writes []checkcore.FenceWrite) {
 		if w.Deleted {
 			continue
 		}
-		ref, err := fenceRef(w.Key)
+		ref, err := fenceRef(c.layout, w.Key)
 		if err != nil {
 			continue
 		}
@@ -228,7 +244,7 @@ func (c *Checker) Apply(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 	for _, r := range ranges {
 		span := keyspace.Span{Start: r.Lower, End: r.Upper}
 		for _, ref := range slices.Sorted(maps.Keys(c.log)) {
-			key, err := keyspace.TenantFenceKey(sqlmodel.TenantKeyspace(ref))
+			key, err := keyspace.TenantFenceKey(c.layout.Keyspace(ref))
 			if err != nil {
 				continue
 			}
@@ -253,7 +269,7 @@ func (c *Checker) Apply(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 	}
 	written := map[string]bool{}
 	for _, w := range writes {
-		ref, err := fenceRef(w.Key)
+		ref, err := fenceRef(c.layout, w.Key)
 		if err != nil {
 			f.AddViolation("TX-2", "the committed entry at LSN %d writes the tenant_fence key %x, which does not decode: %v", lsn, w.Key, err)
 			continue
@@ -265,6 +281,10 @@ func (c *Checker) Apply(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 			v, err := keyspace.DecodeTenantFence(w.Value)
 			if err != nil {
 				f.AddViolation("TX-2", "the committed entry at LSN %d writes the fence of the tenant %q with a value that does not decode: %v", lsn, ref, err)
+				continue
+			}
+			if !bytes.Equal(w.Value, keyspace.EncodeTenantFence(v)) {
+				f.AddViolation("TX-2", "the committed entry at LSN %d writes the fence of the tenant %q with a non-canonical encoding", lsn, ref)
 				continue
 			}
 			next = opt.Some(v)
@@ -318,6 +338,8 @@ func (c *Checker) checkFenceWrite(h *checkcore.HistoryIndex, f *checkcore.Findin
 		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d deletes the fence of the tenant %q", lsn, op.ID, ref)
 	case fr.sets() && nextTF.TokenDigest != fr.digest:
 		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d sets a fence of the tenant %q with another digest than the one of its fence_token", lsn, op.ID, ref)
+	case fr.sets() && nextTF.Caller.TokenName() != fr.tokenName:
+		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d records token_name %s for the tenant %q, want %s", lsn, op.ID, formatTokenName(nextTF.Caller.TokenName()), ref, formatTokenName(fr.tokenName))
 	case fr.sets() && hasOld && oldTF.TokenDigest == fr.digest && nextTF.FenceID != oldTF.FenceID:
 		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d gives the fence of the tenant %q, which had the digest of its fence_token, the new fence ID %s", lsn, op.ID, ref, checkcore.EventIDText(nextTF.FenceID))
 	case fr.sets() && hasOld && oldTF.TokenDigest != fr.digest && nextTF.FenceID == oldTF.FenceID:
@@ -354,7 +376,7 @@ func (c *Checker) claimFenceWrite(h *checkcore.HistoryIndex, idem *checkcore.Ide
 		if fenceRefuses(fr, old, false) {
 			continue
 		}
-		if !hasNext && fr.unsets() || hasNext && fr.sets() && nextTF.TokenDigest == fr.digest {
+		if !hasNext && fr.unsets() || hasNext && fr.sets() && nextTF.TokenDigest == fr.digest && nextTF.Caller.TokenName() == fr.tokenName {
 			c.claimed[j], c.claimedAt[lsn] = true, j
 			if !hasNext && fr.kind == fenceUnsetForce {
 				f.RecordScene(SceneUnfenceForced, 1)
@@ -367,7 +389,7 @@ func (c *Checker) claimFenceWrite(h *checkcore.HistoryIndex, idem *checkcore.Ide
 
 func tenantWindow(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, i int, done []int, ref string) (lower, upper logentry.LSN) {
 	if h.MultiShard {
-		return h.ShardWindow(idem, i, done, ids.ShardID(sqlmodel.ShardOfTenant(shardmap.Default(), ref)))
+		return h.ShardWindow(idem, i, done, ids.ShardID(h.TenantLayout.ShardOfTenant(shardmap.Default(), ref)))
 	}
 	lower, upper, _ = h.Window(idem, i, done)
 	return lower, upper
@@ -671,7 +693,7 @@ func (c *Checker) loadTenants(m checkcore.ModelView) []string {
 			continue
 		}
 		for _, row := range v.Rows() {
-			if tn, ok := sqlmodel.RowTenant(&tbl, row); ok {
+			if tn, ok := m.TenantLayout().RowTenant(&tbl, row); ok {
 				set[tn] = true
 			}
 		}

@@ -70,6 +70,7 @@ func (v TableVersionView) Rows() [][]history.Value { return v.rows }
 // Every infallible lookup returns a value (T, bool) with no pointer, map,
 // interface, or zero-value sentinels.
 type ModelView interface {
+	TenantLayout() sqlmodel.TenantLayout
 	CatalogClone() *sqlmodel.Catalog
 	CatalogAt(lsn logentry.LSN) (*sqlmodel.Catalog, error)
 	TypeNames() iter.Seq[string]

@@ -356,8 +356,9 @@ func (w *withScope) find(c *syntax.CTE) *withScope {
 // WITH or of unnest as a table with the columns of the query, with its rows
 // in the layout of t.
 type tableData struct {
-	t    *catalog.Table
-	rows []Row
+	layout TenantLayout
+	t      *catalog.Table
+	rows   []Row
 	// byCol holds the rows at each value of an INT64 column, by the position
 	// of the column, which at fills when it first needs it.
 	byCol map[int]map[int64][]Row
@@ -448,7 +449,7 @@ func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
 		return nil, fmt.Errorf("the catalog of the binding has no table %d", id)
 	}
 	if qr.typing {
-		return &tableData{t: def}, nil
+		return &tableData{layout: qr.b.cat.Layout(), t: def}, nil
 	}
 	at, ok := qr.src.Def(id)
 	if !ok {
@@ -473,7 +474,7 @@ func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &tableData{t: def, rows: make([]Row, len(rows))}
+	d := &tableData{layout: qr.b.cat.Layout(), t: def, rows: make([]Row, len(rows))}
 	for i, r := range rows {
 		d.rows[i] = Row{Key: r.Key, Values: ProjectRow(r.Values, at, def)}
 	}

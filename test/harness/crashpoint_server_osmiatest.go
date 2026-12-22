@@ -397,14 +397,14 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 		}
 	}
 	var cMarks []consumeMark
-	err = runTxWorkers(ctx, addr, 0, plan.Workers, rec)
+	err = runTxWorkersWithAuth(ctx, addr, authIdentity{}, 0, plan.Workers, rec)
 	if err == nil && smallThresholds {
 		// The crash points are at the operations of the disk that the load
 		// made, whether a compaction ran or not, so the scenario goes on
 		// when the drive is stuck.
 		err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []workload.TxOp{streamCompactTruncateOp()}, rec)
 		if err == nil {
-			cMarks, _, err = driveCompactStreamConsumerMarked(ctx, addr, 0, driver+1, rec)
+			cMarks, _, err = driveCompactStreamConsumerMarkedWithAuth(ctx, addr, authIdentity{}, 0, driver+1, rec)
 		}
 		if err == nil {
 			err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []workload.TxOp{streamCompactCheckpointOp(0)}, rec)

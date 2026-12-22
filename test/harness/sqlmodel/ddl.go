@@ -659,19 +659,25 @@ func Fromless(q *syntax.Query) bool {
 // SelfLinked reports whether rows of t contain a row and another row whose
 // enforced self-link names it, in the tenant of the row.
 func SelfLinked(t *catalog.Table, rows [][]Value) bool {
+	return DefaultTenantLayout().SelfLinked(t, rows)
+}
+
+// SelfLinked reports whether rows of t contain a row and another row whose
+// enforced self-link names it, in the tenant of the row under l.
+func (l TenantLayout) SelfLinked(t *catalog.Table, rows [][]Value) bool {
 	keys := map[string]bool{}
 	for _, row := range rows {
 		for _, lnk := range t.Links {
 			if lnk.TargetTable != t.ID || !lnk.Enforced {
 				continue
 			}
-			if key, ok, err := OwnedKey(t, lnk.TargetUnique, row); err == nil && ok {
+			if key, ok, err := l.OwnedKey(t, lnk.TargetUnique, row); err == nil && ok {
 				keys[key] = true
 			}
 		}
 	}
 	for _, row := range rows {
-		tn, _ := RowTenant(t, row)
+		tn, _ := l.RowTenant(t, row)
 		for _, lnk := range t.Links {
 			if lnk.TargetTable != t.ID || !lnk.Enforced {
 				continue
@@ -695,7 +701,7 @@ func SelfLinked(t *catalog.Table, rows [][]Value) bool {
 				continue
 			}
 			if key, err := LinkKey(t, lnk.TargetUnique, tn, vals); err == nil && keys[key] {
-				if own, _, _ := OwnedKey(t, lnk.TargetUnique, row); own != key {
+				if own, _, _ := l.OwnedKey(t, lnk.TargetUnique, row); own != key {
 					return true
 				}
 			}

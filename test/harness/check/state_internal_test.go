@@ -1,6 +1,7 @@
 package check
 
 import (
+	"crypto/sha256"
 	"maps"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -541,4 +543,246 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		m2.Tables[string(ghostMap)] = "pk"
 		stateReports(t, CheckState(m2), "row_id_map key", "of the table 999, which has no descriptor")
 	})
+}
+
+func authRoleKey(name string) string {
+	return string(append(slices.Clone(keys.Role.Tag()), name...))
+}
+
+func authRoleVal(t *testing.T, name string, builtIn bool, members ...string) string {
+	t.Helper()
+	b, err := proto.Marshal(&internalv1.RoleRecord{Name: name, BuiltIn: builtIn, MemberOf: members})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func authGrantKey(role string, kind byte, locator, priv string) string {
+	k := slices.Clone(keys.Grant.Tag())
+	k = append(k, role...)
+	k = append(k, 0, kind)
+	k = append(k, locator...)
+	k = append(k, 0)
+	return string(append(k, priv...))
+}
+
+func authGrantVal(t *testing.T, role, priv string, kind internalv1.GrantTargetKind, schema, object string) string {
+	t.Helper()
+	b, err := proto.Marshal(&internalv1.GrantRecord{
+		RoleName:   role,
+		Privilege:  priv,
+		TargetKind: kind,
+		SchemaName: schema,
+		ObjectName: object,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func authTokenVal(t *testing.T, name, role string, sum [32]byte, created int64, hasExp bool, exp int64, gen uint64) string {
+	t.Helper()
+	b, err := proto.Marshal(&internalv1.TokenRecord{
+		Name:            name,
+		RoleName:        role,
+		Sha256:          sum[:],
+		CreatedAtMicros: created,
+		HasExpiresAt:    hasExp,
+		ExpiresAtMicros: exp,
+		Generation:      gen,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func authTokenHashKey(sum [32]byte) string {
+	return string(append(slices.Clone(keys.TokenHash.Tag()), sum[:]...))
+}
+
+func authTokenHashVal(t *testing.T, id ids.ObjectID) string {
+	t.Helper()
+	b, err := proto.Marshal(&internalv1.TokenHashRecord{TokenId: uint64(id)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func authBaseState(t *testing.T) history.Model {
+	t.Helper()
+	m := history.Model{Tables: map[string]string{}}
+	nsDesc, err := catalog.EncodeDescriptor(&catalog.Namespace{ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsName, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Tables[string(catalog.DescriptorKey(catalog.PublicID))] = string(nsDesc)
+	m.Tables[string(catalog.NameKey(catalog.NoNamespace, catalog.PublicName))] = string(nsName)
+
+	tbl := catalog.NewTable(3)
+	col, err := tbl.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{col}); err != nil {
+		t.Fatal(err)
+	}
+	tblDesc, err := catalog.EncodeDescriptor(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tblName, err := catalog.EncodeNameTarget(tbl.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Tables[string(catalog.DescriptorKey(tbl.ID))] = string(tblDesc)
+	m.Tables[string(catalog.NameKey(catalog.PublicID, "things"))] = string(tblName)
+
+	plainType := &catalog.NominalType{ID: 4, Base: types.Of(types.Int64), IsTenant: false}
+	ptDesc, err := catalog.EncodeDescriptor(plainType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptName, err := catalog.EncodeNameTarget(plainType.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Tables[string(catalog.DescriptorKey(plainType.ID))] = string(ptDesc)
+	m.Tables[string(catalog.NameKey(catalog.PublicID, "plain_id"))] = string(ptName)
+
+	m.Tables[authRoleKey("reader")] = authRoleVal(t, "reader", false)
+	m.Tables[authGrantKey("reader", byte(catalog.GrantTargetTable), "public.things", "SELECT")] =
+		authGrantVal(t, "reader", "SELECT", internalv1.GrantTargetKind_GRANT_TARGET_KIND_TABLE, "public", "things")
+	m.Tables[authGrantKey("reader", byte(catalog.GrantTargetSchema), "system", "CREATE")] =
+		authGrantVal(t, "reader", "CREATE", internalv1.GrantTargetKind_GRANT_TARGET_KIND_SCHEMA, "system", "")
+
+	adminSum := sha256.Sum256([]byte("admin-seed"))
+	m.Tables[string(keyspace.TokenKey(2))] = authTokenVal(t, "admin", "admin", adminSum, 100, false, 0, 1)
+	m.Tables[authTokenHashKey(adminSum)] = authTokenHashVal(t, 2)
+
+	userSum := sha256.Sum256([]byte("user-seed"))
+	m.Tables[string(keyspace.TokenKey(5))] = authTokenVal(t, "app", "reader", userSum, 200, true, 900, 1)
+	m.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 5)
+	return m
+}
+
+func TestCheckStateAuthValidation(t *testing.T) {
+	base := authBaseState(t)
+	if vs := CheckState(base); len(vs) > 0 {
+		t.Fatalf("CheckState on valid auth state reported %v, want none", vs)
+	}
+	adminSum := sha256.Sum256([]byte("admin-seed"))
+	userSum := sha256.Sum256([]byte("user-seed"))
+	otherSum := sha256.Sum256([]byte("other-seed"))
+	cases := []struct {
+		name   string
+		mutate func(history.Model)
+		words  []string
+	}{
+		{
+			name:   "corrupt 0x0d role value",
+			mutate: func(m history.Model) { m.Tables[authRoleKey("reader")] = "not-proto" },
+			words:  []string{"role record", "does not decode"},
+		},
+		{
+			name:   "mismatched 0x0d role key and value",
+			mutate: func(m history.Model) { m.Tables[authRoleKey("reader")] = authRoleVal(t, "other", false) },
+			words:  []string{"role key", "holds a record for role"},
+		},
+		{
+			name: "corrupt 0x0e grant value",
+			mutate: func(m history.Model) {
+				m.Tables[authGrantKey("reader", byte(catalog.GrantTargetTable), "public.things", "SELECT")] = "bad"
+			},
+			words: []string{"grant record", "does not decode"},
+		},
+		{
+			name: "mismatched 0x0e grant key and value",
+			mutate: func(m history.Model) {
+				m.Tables[authGrantKey("reader", byte(catalog.GrantTargetTable), "public.things", "SELECT")] =
+					authGrantVal(t, "reader", "INSERT", internalv1.GrantTargetKind_GRANT_TARGET_KIND_TABLE, "public", "things")
+			},
+			words: []string{"grant key", "does not match its value"},
+		},
+		{
+			name: "dangling 0x0e grant locator",
+			mutate: func(m history.Model) {
+				m.Tables[authGrantKey("reader", byte(catalog.GrantTargetTable), "public.missing", "SELECT")] =
+					authGrantVal(t, "reader", "SELECT", internalv1.GrantTargetKind_GRANT_TARGET_KIND_TABLE, "public", "missing")
+			},
+			words: []string{"public.missing", "does not resolve"},
+		},
+		{
+			name: "0x0e tenant type grant pointing to non-tenant nominal type",
+			mutate: func(m history.Model) {
+				m.Tables[authGrantKey("reader", byte(catalog.GrantTargetTenantType), "public.plain_id", "FENCE")] =
+					authGrantVal(t, "reader", "FENCE", internalv1.GrantTargetKind_GRANT_TARGET_KIND_TENANT_TYPE, "public", "plain_id")
+			},
+			words: []string{"not a tenant type"},
+		},
+		{
+			name:   "corrupt 0x0f bootstrap admin record",
+			mutate: func(m history.Model) { m.Tables[string(keyspace.TokenKey(2))] = "bad" },
+			words:  []string{"token record for object 2", "does not decode"},
+		},
+		{
+			name: "reserved admin with wrong role",
+			mutate: func(m history.Model) {
+				m.Tables[string(keyspace.TokenKey(2))] = authTokenVal(t, "admin", "reader", adminSum, 100, false, 0, 1)
+			},
+			words: []string{"reserved admin token", "has role"},
+		},
+		{
+			name: "duplicate reserved admin token",
+			mutate: func(m history.Model) {
+				m.Tables[string(keyspace.TokenKey(6))] = authTokenVal(t, "admin", "admin", otherSum, 100, false, 0, 1)
+				m.Tables[authTokenHashKey(otherSum)] = authTokenHashVal(t, 6)
+			},
+			words: []string{"token name", "appears on both object 2 and object 6"},
+		},
+		{
+			name:   "unexpected 0x10 issuer record",
+			mutate: func(m history.Model) { m.Tables[string(append(slices.Clone(keys.Issuer.Tag()), "iss"...))] = "x" },
+			words:  []string{"unexpected issuer record"},
+		},
+		{
+			name:   "corrupt 0x11 token_hash value",
+			mutate: func(m history.Model) { m.Tables[authTokenHashKey(userSum)] = "bad" },
+			words:  []string{"token_hash record", "does not decode"},
+		},
+		{
+			name:   "missing 0x11 for bootstrap admin",
+			mutate: func(m history.Model) { delete(m.Tables, authTokenHashKey(adminSum)) },
+			words:  []string{"admin", "no matching token_hash record"},
+		},
+		{
+			name:   "missing 0x11 for user token",
+			mutate: func(m history.Model) { delete(m.Tables, authTokenHashKey(userSum)) },
+			words:  []string{"app", "no matching token_hash record"},
+		},
+		{
+			name:   "dangling 0x11 record",
+			mutate: func(m history.Model) { m.Tables[authTokenHashKey(otherSum)] = authTokenHashVal(t, 99) },
+			words:  []string{"missing token object 99"},
+		},
+		{
+			name:   "mismatched 0x11 pointer to different token ID",
+			mutate: func(m history.Model) { m.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 2) },
+			words:  []string{"more than one token_hash record"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := history.Model{Tables: maps.Clone(base.Tables)}
+			tc.mutate(m)
+			stateReports(t, CheckState(m), tc.words...)
+		})
+	}
 }

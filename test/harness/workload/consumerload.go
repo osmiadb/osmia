@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -364,23 +363,34 @@ func (p *Planner) idleKeepOps(rng *rand.Rand, tn string) []TxOp {
 	return []TxOp{ins, redrive, seek}
 }
 
-// floodTenant returns the tenant of the flood: a tenant that is not a
+// FloodTenant returns the tenant of the flood: a tenant that is not a
 // tenant of tenants, on the shard of the first of them.
 func FloodTenant(tenants []string) string {
+	return FloodTenantFor(sqlmodel.DefaultTenantLayout(), tenants)
+}
+
+// FloodTenantFor returns the flood tenant on the shard of tenants[0] under
+// layout.
+func FloodTenantFor(layout sqlmodel.TenantLayout, tenants []string) string {
 	sm := shardmap.Default()
-	shard := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tenants[0])
+	shard := sm.ShardForTenant(layout.PrimaryTypeID(), tenants[0])
 	for i := 0; ; i++ {
 		tn := fmt.Sprintf("flood-%d", i)
-		if sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn) == shard && !slices.Contains(tenants, tn) {
+		if sm.ShardForTenant(layout.PrimaryTypeID(), tn) == shard && !slices.Contains(tenants, tn) {
 			return tn
 		}
 	}
 }
 
-// consumerTenants returns the tenants of the events of the Consumers: the
+// ConsumerTenants returns the tenants of the events of the Consumers: the
 // tenants of the load, and the tenant of the flood.
 func ConsumerTenants(tenants []string) []string {
-	return append(slices.Clone(tenants), FloodTenant(tenants))
+	return ConsumerTenantsFor(sqlmodel.DefaultTenantLayout(), tenants)
+}
+
+// ConsumerTenantsFor returns the consumer tenants under layout.
+func ConsumerTenantsFor(layout sqlmodel.TenantLayout, tenants []string) []string {
+	return append(slices.Clone(tenants), FloodTenantFor(layout, tenants))
 }
 
 // EventsOf returns the batch of the tenant tn that emits n events of the
@@ -450,7 +460,7 @@ func (p *Planner) AddConsumerOps(rng *rand.Rand, l *TxLoad) {
 	w := &l.Workers[rng.IntN(len(l.Workers))]
 	at := rng.IntN(len(w.Ops)/2 + 1)
 	flood := []TxOp{
-		p.EventsOf(FloodTenant(p.Tenants), CwFanStream, CwJobType, FloodEvents, 8, ""),
+		p.EventsOf(FloodTenantFor(p.Layout, p.Tenants), CwFanStream, CwJobType, FloodEvents, 8, ""),
 		p.EventsOf(p.Tenants[0], CwFanStream, CwJobType, 4, 8, ""),
 	}
 	w.Ops = slices.Insert(w.Ops, at, flood...)

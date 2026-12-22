@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -193,12 +194,12 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 			)
 		}
 
-		w1, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w1, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatalf("Subscribe w1: %v", err)
 		}
 		defer w1.Close()
-		w2, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w2, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatalf("Subscribe w2: %v", err)
 		}
@@ -280,7 +281,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		// Recreate Consumer of the same name (new ObjectID), which starts at
 		// the latest event.
 		execSQLTenant(t, lead, "", "CREATE CONSUMER c ON s")
-		w3, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w3, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatalf("Subscribe recreated consumer: %v", err)
 		}
@@ -336,12 +337,12 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		cid := consumerID(t, n, "c")
 
 		// Attach 2 workers before injecting corruption so both are subscribed.
-		w1, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w1, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer w1.Close()
-		w2, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w2, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}

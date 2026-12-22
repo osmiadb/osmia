@@ -46,11 +46,11 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if err != nil {
 		return err
 	}
-	tn, err := requestTenant(ctx, l, req.GetTenant(), "QueryRequest")
+	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, req.GetTenant(), "QueryRequest")
 	if err != nil {
 		return err
 	}
-	qc, err := s.queryCap(ctx, tn)
+	qc, err := s.queryCapFrom(lpOpt, tn)
 	if err != nil {
 		return err
 	}

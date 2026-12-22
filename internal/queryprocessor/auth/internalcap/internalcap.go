@@ -1,5 +1,6 @@
 // Package internalcap owns internal and loopback principal/capability minting.
-// Only node, queryprocessor, server, and delivery tests may import it.
+// Only node, queryprocessor, server, and delivery tests, plus test/harness,
+// may import it.
 package internalcap
 
 import (

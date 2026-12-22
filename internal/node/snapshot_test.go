@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -36,12 +37,12 @@ func TestAnInstallOnMetaDetachesRenamedQueueWithQueueObjectType(t *testing.T) {
 		defer func() { _ = oldMeta.Close() }()
 		execSQLTenant(t, lead, "", "ALTER QUEUE q RENAME TO q2")
 
-		wRenamed, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0)
+		wRenamed, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer wRenamed.Close()
-		wKept, err := n.Delivery().Subscribe(t.Context(), "public.keep_q", tenant.Key{}, 0)
+		wKept, err := n.Delivery().Subscribe(t.Context(), "public.keep_q", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}

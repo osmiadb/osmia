@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -61,7 +62,7 @@ func testTenant(t *testing.T, id string) tenant.Key {
 // tenant of their events.
 func deliverAll(t *testing.T, n *Node, target string, tn tenant.Key, count int) map[string]delivery.Delivered {
 	t.Helper()
-	w, err := n.Delivery().Subscribe(t.Context(), target, tn, 0)
+	w, err := n.Delivery().Subscribe(t.Context(), target, tn, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +133,7 @@ func TestExtendChecksItsTargetBeforeItsReceipt(t *testing.T) {
 			{"the delivery with no tenant", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global}, none},
 			{"the delivery of a tenant", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "public.tw", Tenant: tenantA, Receipt: a}, none},
 		} {
-			err := n.Delivery().Extend(t.Context(), c.l, 0)
+			err := n.Delivery().Extend(t.Context(), c.l, 0, internalcap.MintLoopbackExtend())
 			if (c.want == none) != (err == nil) || (err != nil && !hasReasonOf(err, c.want)) {
 				t.Errorf("Extend of %s = %v, want %q", c.name, err, c.want.Reason())
 			}
@@ -157,7 +158,7 @@ func TestExtendMovesTheDeadlineOfTheDelivery(t *testing.T) {
 		global := deliverAll(t, n, "w", tenant.Key{}, 1)[""]
 		a := deliverAll(t, n, "tw", tenant.Key{}, 1)["tenant-a"]
 		sleepBubble(20 * time.Second)
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Fatal(err)
 		}
 		sleepBubble(15 * time.Second)
@@ -183,7 +184,7 @@ func TestAWorkerOfOneTenantGetsTheEventsOfItsTenant(t *testing.T) {
 		first, second := sameShardTenants(t)
 		emitEvents(t, n, def.ID, *def, second, 2)
 		emitEvents(t, n, def.ID, *def, first, 2)
-		w, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, first), 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, first), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -205,7 +206,7 @@ func TestAWorkerOfOneTenantGetsTheEventsOfItsTenant(t *testing.T) {
 		if queued := w.Queued(); queued != 0 {
 			t.Fatalf("the worker of %s holds %d more events, want none", first, queued)
 		}
-		if _, err := n.Delivery().Subscribe(t.Context(), "q", testTenant(t, first), 0); !hasReasonOf(err, reasons.InvalidRequest) {
+		if _, err := n.Delivery().Subscribe(t.Context(), "q", testTenant(t, first), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {})); !hasReasonOf(err, reasons.InvalidRequest) {
 			t.Fatalf("a worker of a tenant on a global typed Queue = %v, want INVALID_REQUEST", err)
 		}
 		all := deliverAll(t, n, "w", tenant.Key{}, 2)
@@ -273,7 +274,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 			if _, ok := got[second]; !ok {
 				t.Errorf("the worker of %s with no tenant got %v, want the events of %s and %s", target, got, first, second)
 			}
-			if _, err := n.Delivery().Subscribe(t.Context(), target, other, 0); !hasReasonOf(err, reasons.InvalidRequest) {
+			if _, err := n.Delivery().Subscribe(t.Context(), target, other, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {})); !hasReasonOf(err, reasons.InvalidRequest) {
 				t.Errorf("a worker of %s for a tenant of another tenant type = %v, want INVALID_REQUEST", target, err)
 			}
 		}
@@ -328,19 +329,19 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		if p := payloadOf(d); len(p) != 1 || p[0] != 2 || d.DeliverCount != 1 {
 			t.Fatalf("the worker of %s got the event %v with %d deliveries, want its visible event", first, p, d.DeliverCount)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "jobs", Tenant: tn, Receipt: d.Receipt}, 0); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "jobs", Tenant: tn, Receipt: d.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Errorf("Extend of a delivery of the queue = %v", err)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: after}, 0); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: after}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Errorf("Extend of a VISIBLE AFTER event of the queue = %v", err)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: at}, 0); !hasReasonOf(err, reasons.ReceiptInvalid) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: at}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("Extend of a VISIBLE AT event of the queue = %v, want RECEIPT_INVALID", err)
 		}
 		if _, err := executeTx(n.leader, t.Context(), tn, []queryprocessor.Step{{SQL: "CANCEL ON jobs RECEIPT $p1", Params: paramsOf(types.StringValue(canceled))}}, nil, nil); err != nil {
 			t.Errorf("CANCEL ON the queue = %v", err)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: canceled}, 0); !hasReasonOf(err, reasons.ReceiptInvalid) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: canceled}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("Extend of a canceled event of the queue = %v, want RECEIPT_INVALID", err)
 		}
 		for i, want := range []uint64{1, 0} {
@@ -349,7 +350,7 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 				t.Errorf("CANCEL ON the queue NAMED 'n' %d = %+v, %v, want matched_count=%d changed_count=%d", i+1, res, err, want, want)
 			}
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: named}, 0); !hasReasonOf(err, reasons.ReceiptInvalid) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: named}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("Extend of the event of the queue that CANCEL NAMED canceled = %v, want RECEIPT_INVALID", err)
 		}
 		if err := settleSQL(t, n, "DEFER ON jobs $p1 DELAY INTERVAL '1 second'", d.Receipt, tn); err != nil {

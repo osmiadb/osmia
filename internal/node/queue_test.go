@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -17,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -114,7 +116,7 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if got := keysOf(t, n, streamkey.StreamEventGroupSpan(q.ID)); got != 1 {
 			t.Fatalf("the Stream of the queue has %d keys, want the counts of the events alone", got)
 		}
-		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +155,7 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 		if err := emitQueue(t, n, q, 1, 10); err != nil {
 			t.Fatal(err)
 		}
-		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -177,7 +179,7 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 				t.Errorf("after the drop of the queue its %s have %d keys, want none", name, got)
 			}
 		}
-		if _, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0); reasonOf(err) != reasons.ObjectNotFound {
+		if _, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {})); reasonOf(err) != reasons.ObjectNotFound {
 			t.Fatalf("a subscription to the dropped queue = %v, want OBJECT_NOT_FOUND", err)
 		}
 	})
@@ -193,7 +195,7 @@ func TestQueueRenameDetachesOldNameAndHandlesRenameBack(t *testing.T) {
 		q := testQueueDef()
 		q.ID = createQueue(t, n, "q", q)
 
-		wSame, err := n.Delivery().Subscribe(t.Context(), "q", tenant.Key{}, 0)
+		wSame, err := n.Delivery().Subscribe(t.Context(), "q", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +226,7 @@ func TestQueueRenameDetachesOldNameAndHandlesRenameBack(t *testing.T) {
 		}
 
 		// Rename q2 -> q3 and create a new Queue named q2 in one commit.
-		wOld, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0)
+		wOld, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}

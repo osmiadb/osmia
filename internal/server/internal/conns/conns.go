@@ -1,6 +1,12 @@
 // Package conns tracks the connections of the HTTP server and the requests in
 // progress on each.
 //
+// # Lock order
+//
+// Locks across session, delivery, and connection tracking are acquired in the
+// strict order session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu.
+// Locks are never inverted and never held across stream.Send or Receive.
+//
 // # Invariants
 //
 //   - request.state is guarded by mu and holds one of normalState,

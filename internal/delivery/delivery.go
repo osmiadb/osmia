@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"math/bits"
 	"slices"
 	"strings"
@@ -22,6 +21,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -99,6 +100,12 @@ type ShardAccess interface {
 	LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (opt.Val[[16]byte], error)
 	// TenantFenced returns the TENANT_FENCED error for tn and fenceID.
 	TenantFenced(tn tenant.Key, fenceID [16]byte) error
+	// AuthEnabled reports whether authentication is enabled on the node.
+	AuthEnabled() bool
+	// LoadMetaAuthSnapshot loads the current Meta auth catalog snapshot.
+	LoadMetaAuthSnapshot() (authz.Snapshot, error)
+	// Now returns the node clock time used for credential expiry checks.
+	Now() time.Time
 }
 
 // Config configures a Service.
@@ -280,9 +287,11 @@ func (s *Service) DetachInvalid(valid func(id ids.ObjectID, kind catalog.ObjectK
 	bindings := slices.SortedFunc(maps.Keys(seen), compareSubBinding)
 	s.mu.Unlock()
 	var gone []*Subscription
+	var evicts []evictCall
 	for _, b := range bindings {
 		ok, err := valid(b.id, b.kind, b.schema, b.object)
 		if err != nil {
+			runEvicts(evicts)
 			return gone, err
 		}
 		if ok {
@@ -299,11 +308,12 @@ func (s *Service) DetachInvalid(valid func(id ids.ObjectID, kind catalog.ObjectK
 		slices.SortFunc(keys, compareSubKey)
 		for _, k := range keys {
 			sub := byKey[k]
-			sub.detachLocked(catalog.NotFoundKind(sub.kind, sub.nameIdent))
+			evicts = sub.detachLocked(catalog.NotFoundKind(sub.kind, sub.nameIdent), evicts)
 			gone = append(gone, &Subscription{sub: sub})
 		}
 		s.mu.Unlock()
 	}
+	runEvicts(evicts)
 	return gone, nil
 }
 
@@ -410,18 +420,27 @@ func (s *Service) remove(sub *subscription) bool {
 	return true
 }
 
-// attach adds a worker to the subscription of (id, kind, schema, object) on
-// stream for the tenant tn, or for every tenant with the zero Key, and
-// registers its dispatcher when it has none. Every shard of the subscription
-// can then have events to deliver. After the service stopped, the worker is
-// detached.
-func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident, tn tenant.Key, maxDeliver uint64) *Worker {
+func (s *Service) newWorker(onEvict func(error)) *Worker {
+	return &Worker{s: s, onEvict: onEvict, signal: make(chan struct{}, 1)}
+}
+
+// attach adds w to the subscription of (id, kind, schema, object) on stream
+// for the tenant tn, or for every tenant with the zero Key, and registers its
+// dispatcher when it has none. It rejects attachment when w was already failed
+// before attach acquired s.mu. After the service stopped, w is marked closed.
+func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, kind catalog.ObjectKind, schema, object string, nameIdent dberr.Ident, tn tenant.Key, maxDeliver uint64) error {
 	dataShards := s.shards.DataShards()
 	name := nameIdent.String()
 	k := subKey{schema: schema, object: object, tenant: tn}
 	info := SubscribeInfo{Target: name, MaxDeliver: maxDeliver}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if w.closed {
+		if w.closeErr != nil {
+			return w.closeErr
+		}
+		return dberr.New(reasons.LeaderUnavailable, "the server stops, so it accepts no new subscription; connect again")
+	}
 	sub, ok := s.subs[id][k]
 	if !ok {
 		sub = &subscription{
@@ -438,7 +457,8 @@ func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, kind catalog
 			signals:   map[ids.ShardID]uint64{},
 		}
 		if s.ctx.Err() != nil {
-			return &Worker{sub: sub, info: info, closed: true, signal: make(chan struct{}, 1)}
+			w.sub, w.info, w.closed = sub, info, true
+			return nil
 		}
 		sub.task = s.executor.Register("dispatcher of the consumer "+name, background.Autonomous, sub.step, sub.failed)
 		if s.subs[id] == nil {
@@ -447,14 +467,14 @@ func (s *Service) attach(id ids.ObjectID, stream logentry.StreamID, kind catalog
 		s.subs[id][k] = sub
 		s.live[sub] = true
 	}
-	w := &Worker{sub: sub, info: info, signal: make(chan struct{}, 1)}
+	w.sub, w.info = sub, info
 	sub.workers = append(sub.workers, w)
 	for _, shID := range dataShards {
 		sub.ready[shID] = true
 		sub.signals[shID]++
 	}
 	sub.wake()
-	return w
+	return nil
 }
 
 // subscription is a Consumer, Queue, or Schedule with workers, bound to one
@@ -500,24 +520,34 @@ func (sub *subscription) end(closeErr error) error {
 	return sub.closeDispatcher()
 }
 
+type evictCall struct {
+	fn  func(error)
+	err error
+}
+
+func runEvicts(list []evictCall) {
+	for _, ev := range list {
+		if ev.fn != nil {
+			ev.fn(ev.err)
+		}
+	}
+}
+
 func (sub *subscription) detach(closeErr error) {
 	s := sub.s
 	s.mu.Lock()
-	sub.detachLocked(closeErr)
+	evicts := sub.detachLocked(closeErr, nil)
 	s.mu.Unlock()
+	runEvicts(evicts)
 }
 
-func (sub *subscription) detachLocked(closeErr error) {
+func (sub *subscription) detachLocked(closeErr error, evicts []evictCall) []evictCall {
 	for _, w := range sub.workers {
-		w.closed = true
-		w.closeErr = closeErr
-		if closeErr != nil {
-			w.queue = nil
-		}
-		signal(w.signal)
+		evicts = w.failLocked(closeErr, evicts)
 	}
 	sub.workers = nil
 	sub.s.remove(sub)
+	return evicts
 }
 
 func (sub *subscription) closeDispatcher() error {
@@ -544,47 +574,22 @@ type SubscribeInfo struct {
 	MaxDeliver uint64
 }
 
-// Worker is a worker attached to a Consumer, Queue, or Schedule: the
-// deliveries for it, and its credits. Its methods are safe for concurrent use.
-type Worker struct {
-	sub *subscription
-	// The fields below are under sub.s.mu.
-	info     SubscribeInfo
-	credits  uint64
-	queue    []Delivered
-	closed   bool
-	closeErr error
-	signal   chan struct{}
-}
-
-// Info returns the canonical qualified target name and max_deliver observed
-// when w attached.
-func (w *Worker) Info() SubscribeInfo {
-	s := w.sub.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return w.info
-}
-
-func (w *Worker) refreshMaxDeliver(maxDeliver uint64) (closed bool, closeErr error) {
-	s := w.sub.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	w.info.MaxDeliver = maxDeliver
-	return w.closed, w.closeErr
-}
-
-// Subscribe attaches a worker to the Consumer, the Queue, or the Schedule
-// name: a name with its namespace, or a name in the namespace public. With a
-// tenant, the worker takes only the events of the tenant, from the shard of
-// the tenant; with the zero Key, the events of every shard, or the ticks of
-// the Global Shard for a Schedule. The shards first catch up with the
-// catalog of Meta, and at least with the catalog version minCatalog. It
-// fails with OBJECT_NOT_FOUND when no Consumer, Queue, or Schedule has the
-// name, with INVALID_REQUEST when tn is a tenant that is not in the
-// partition of its events, and with LEADER_UNAVAILABLE when the node does not
-// lead Meta and the shards of the events of the worker.
-func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog LSN) (*Worker, error) {
+// Subscribe attaches a worker to name for tn using cap and binding.
+// cap.CheckTenant(tn) and binding validity are checked first; a loopback cap
+// fails closed with INTERNAL when AuthEnabled is true and requires
+// LoopbackBinding with a non-nil evict callback, and an authenticated cap
+// requires RegisteredBinding with non-nil register and evict callbacks.
+// Authorization is verified against Meta's live auth snapshot strictly before
+// shard resolution, Data Shard catch-up, or worker attachment.
+func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog LSN, cap auth.ConsumeCap, binding StreamBinding) (*Worker, error) {
+	if err := cap.CheckTenant(tn); err != nil {
+		return nil, err
+	}
+	isLoopback := cap.Principal().IsLoopback()
+	rb, err := resolveBinding(isLoopback, s.shards.AuthEnabled(), binding)
+	if err != nil {
+		return nil, err
+	}
 	if !s.shards.Ready() {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
@@ -600,6 +605,23 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 			return nil, err
 		}
 	}
+	privTarget, err := catalog.EventPrivilegeTarget(t.kind, t.schemaName, t.objectName)
+	if err != nil {
+		return nil, err
+	}
+	hasTenant, tenantType := t.schema.HasTenant(), t.schema.TenantType
+	recheck := func(lp auth.LivePrincipal) error {
+		return authorizeConsume(lp, privTarget, hasTenant, tenantType, tn)
+	}
+	if !isLoopback {
+		lp, err := s.verifyLive(cap.Principal())
+		if err != nil {
+			return nil, err
+		}
+		if err := recheck(lp); err != nil {
+			return nil, err
+		}
+	}
 	shards, err := s.eventShards(tn, t.kind == catalog.KindSchedule)
 	if err != nil {
 		return nil, err
@@ -607,30 +629,65 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog, shards...); err != nil {
 		return nil, err
 	}
-	w := s.attach(t.id, t.stream, t.kind, t.schemaName, t.objectName, t.qualified, tn, t.maxDeliver)
+	w := s.newWorker(rb.evict)
+	var unreg func()
+	if rb.register != nil {
+		unreg, err = rb.register(w.Fail, recheck)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cleanup := func() {
+		w.Close()
+		if unreg != nil {
+			unreg()
+		}
+	}
+	if err := s.attach(w, t.id, t.stream, t.kind, t.schemaName, t.objectName, t.qualified, tn, t.maxDeliver); err != nil {
+		if unreg != nil {
+			unreg()
+		}
+		return nil, err
+	}
 	// A term that ended before the attach did not detach the worker.
 	if err := s.shards.Leading(s.shards.MetaShard()); err != nil {
-		w.Close()
+		werr := w.Err()
+		cleanup()
+		if werr != nil {
+			return nil, werr
+		}
 		return nil, err
 	}
 	for _, shID := range shards {
 		if err := s.shards.Leading(shID); err != nil {
-			w.Close()
+			werr := w.Err()
+			cleanup()
+			if werr != nil {
+				return nil, werr
+			}
 			return nil, err
 		}
 	}
 	if s.shards.MetaCatalogVersion() > t.version {
 		valid, maxDeliver, err := s.revalidate(t.id, t.kind, t.schemaName, t.objectName)
 		if err != nil {
-			w.Close()
+			werr := w.Err()
+			cleanup()
+			if werr != nil {
+				return nil, werr
+			}
 			return nil, err
 		}
 		if !valid {
-			w.Close()
+			werr := w.Err()
+			cleanup()
+			if werr != nil {
+				return nil, werr
+			}
 			return nil, catalog.NotFoundKind(t.kind, t.qualified)
 		}
 		if closed, closeErr := w.refreshMaxDeliver(maxDeliver); closed {
-			w.Close()
+			cleanup()
 			if closeErr != nil {
 				return nil, closeErr
 			}
@@ -789,105 +846,6 @@ func (s *Service) eventTarget(name string, notFound catalog.ObjectKind, kinds ..
 		}
 	}
 	return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
-}
-
-// AddCredits adds n credits to w. It fails with INVALID_REQUEST when the
-// credits of w would pass the largest uint64. After w was detached, it does
-// nothing: w gets no more deliveries.
-func (w *Worker) AddCredits(n uint64) error {
-	s := w.sub.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if w.closed {
-		return nil
-	}
-	sum, carry := bits.Add64(w.credits, n, 0)
-	if carry != 0 {
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the credits of the stream would pass the largest value of %d; send credits after the worker received events", uint64(math.MaxUint64)))
-	}
-	w.credits = sum
-	w.sub.wake()
-	return nil
-}
-
-// Queued returns the number of deliveries buffered for w that Next has not
-// yet returned.
-func (w *Worker) Queued() int {
-	s := w.sub.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(w.queue)
-}
-
-// Closed reports whether w has been detached.
-func (w *Worker) Closed() bool {
-	s := w.sub.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return w.closed
-}
-
-// Next returns the next delivery of w. It waits until w has one, or ctx
-// ends. A worker that the node detached gets LEADER_UNAVAILABLE.
-func (w *Worker) Next(ctx context.Context) (Delivered, error) {
-	s := w.sub.s
-	for {
-		s.mu.Lock()
-		if len(w.queue) > 0 {
-			d := w.queue[0]
-			w.queue[0] = Delivered{}
-			w.queue = w.queue[1:]
-			s.mu.Unlock()
-			return d, nil
-		}
-		closed := w.closed
-		closeErr := w.closeErr
-		s.mu.Unlock()
-		if closed {
-			if closeErr != nil {
-				return Delivered{}, closeErr
-			}
-			return Delivered{}, dberr.New(reasons.LeaderUnavailable, "the server stops, so it delivers no more events; connect again")
-		}
-		select {
-		case <-w.signal:
-		case <-ctx.Done():
-			return Delivered{}, ctx.Err()
-		case <-s.ctx.Done():
-			return Delivered{}, dberr.New(reasons.LeaderUnavailable, "the server stops, so it delivers no more events; connect again")
-		}
-	}
-}
-
-// Close detaches w. Its deliveries that it did not receive stay in
-// progress until their ack_wait passes. The detach of the last worker of a
-// Consumer closes its dispatcher, and waits for a step of the dispatcher in
-// flight, which ends its waits with the end of its context. So a step of
-// the dispatcher must not call it.
-func (w *Worker) Close() {
-	if !w.detach() {
-		return
-	}
-	if err := w.sub.closeDispatcher(); err != nil {
-		w.sub.s.stopOnFailure(err)
-	}
-}
-
-// detach takes w from the workers of its Consumer. When the Consumer has no
-// worker left, it takes the Consumer from the service, so that the next
-// attach registers a new dispatcher, and reports true: the caller closes the
-// dispatcher.
-func (w *Worker) detach() bool {
-	sub := w.sub
-	s := sub.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	w.closed = true
-	sub.workers = slices.DeleteFunc(sub.workers, func(x *Worker) bool { return x == w })
-	if len(sub.workers) > 0 {
-		return false
-	}
-	return s.remove(sub)
 }
 
 func (sub *subscription) credits() uint64 {

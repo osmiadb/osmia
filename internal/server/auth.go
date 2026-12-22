@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect/v2"
 
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -17,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -81,10 +84,9 @@ func authenticateAndVerify(secret fencetoken.BearerSecret, now time.Time, snap a
 // IDs.
 //
 // When authentication is enabled, GetServerInfo accepts any valid credential,
-// TestService RPCs require TestServiceCap, ExecuteCatalogTx, ExecuteTx,
-// Transaction, Query, StartJob, and ControlJob authorize inside their handlers,
-// and all other DatabaseService RPCs require an unbound credential holding the
-// admin role (directly or through inheritance).
+// TestService RPCs require TestServiceCap, and all DatabaseService RPCs
+// authorize inside their handlers. Unknown procedures fail closed with
+// PERMISSION_DENIED.
 func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
@@ -128,11 +130,12 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				spec.Procedure == osmiav1connect.DatabaseServiceTransactionProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceQueryProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceStartJobProcedure,
-				spec.Procedure == osmiav1connect.DatabaseServiceControlJobProcedure:
+				spec.Procedure == osmiav1connect.DatabaseServiceControlJobProcedure,
+				spec.Procedure == osmiav1connect.DatabaseServiceControlProcedure,
+				spec.Procedure == osmiav1connect.DatabaseServiceConsumeProcedure,
+				spec.Procedure == osmiav1connect.DatabaseServiceExtendProcedure:
 			default:
-				if err := auth.AuthorizeUnscopedAdmin(lp); err != nil {
-					return err
-				}
+				return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("this RPC is not authorized"))
 			}
 			return next(withPrincipal(ctx, p), spec, stream)
 		}
@@ -175,6 +178,36 @@ func (s *databaseService) evictErr(st *conns.Stream) error {
 	return s.recordIfAuthFailure(st.EvictErr())
 }
 
+func (s *databaseService) resolveTenantWithScope(ctx context.Context, l *queryprocessor.Processor, raw *osmiav1.TenantKey, message dberr.ConstMsg) (tenant.Key, opt.Val[auth.LivePrincipal], error) {
+	lpOpt, err := s.livePrincipal(ctx)
+	if err != nil {
+		return tenant.Key{}, opt.None[auth.LivePrincipal](), err
+	}
+	lp, hasLP := lpOpt.Get()
+	if hasLP {
+		if _, isBound := lp.Principal().Scope().Tenant(); isBound && raw.GetType() == "" && raw.GetId() == "" {
+			return tenant.Key{}, opt.None[auth.LivePrincipal](), dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is not authorized for the requested tenant"))
+		}
+	}
+	tn, err := requestTenant(ctx, l, raw, message)
+	if err != nil {
+		if hasLP {
+			if _, isBound := lp.Principal().Scope().Tenant(); isBound {
+				if de, ok := errors.AsType[*dberr.Error](err); ok && slices.Contains([]reasons.Error{reasons.ObjectNotFound, reasons.InvalidRequest, reasons.InvalidValue}, de.Reason()) {
+					return tenant.Key{}, opt.None[auth.LivePrincipal](), dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is not authorized for the requested tenant"))
+				}
+			}
+		}
+		return tenant.Key{}, opt.None[auth.LivePrincipal](), err
+	}
+	if hasLP {
+		if bound, isBound := lp.Principal().Scope().Tenant(); isBound && tn != bound {
+			return tenant.Key{}, opt.None[auth.LivePrincipal](), dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is not authorized for the requested tenant"))
+		}
+	}
+	return tn, lpOpt, nil
+}
+
 func (s *databaseService) catalogTxCap(ctx context.Context) (auth.CatalogTxCap, error) {
 	lpOpt, err := s.livePrincipal(ctx)
 	if err != nil {
@@ -188,11 +221,20 @@ func (s *databaseService) catalogTxCap(ctx context.Context) (auth.CatalogTxCap, 
 	return c, s.recordIfAuthFailure(err)
 }
 
-func (s *databaseService) dataTxCap(ctx context.Context, tn tenant.Key) (auth.DataTxCap, error) {
+func (s *databaseService) controlCap(ctx context.Context) (auth.ControlCap, error) {
 	lpOpt, err := s.livePrincipal(ctx)
 	if err != nil {
-		return auth.DataTxCap{}, err
+		return auth.ControlCap{}, err
 	}
+	lp, ok := lpOpt.Get()
+	if !ok {
+		return internalcap.MintLoopbackControl(), nil
+	}
+	c, err := auth.AuthorizeControl(lp)
+	return c, s.recordIfAuthFailure(err)
+}
+
+func (s *databaseService) dataTxCapFrom(lpOpt opt.Val[auth.LivePrincipal], tn tenant.Key) (auth.DataTxCap, error) {
 	lp, ok := lpOpt.Get()
 	if !ok {
 		return internalcap.MintLoopbackDataTx(), nil
@@ -201,11 +243,7 @@ func (s *databaseService) dataTxCap(ctx context.Context, tn tenant.Key) (auth.Da
 	return c, s.recordIfAuthFailure(err)
 }
 
-func (s *databaseService) queryCap(ctx context.Context, tn tenant.Key) (auth.QueryCap, error) {
-	lpOpt, err := s.livePrincipal(ctx)
-	if err != nil {
-		return auth.QueryCap{}, err
-	}
+func (s *databaseService) queryCapFrom(lpOpt opt.Val[auth.LivePrincipal], tn tenant.Key) (auth.QueryCap, error) {
 	lp, ok := lpOpt.Get()
 	if !ok {
 		return internalcap.MintLoopbackQuery(), nil
@@ -214,16 +252,30 @@ func (s *databaseService) queryCap(ctx context.Context, tn tenant.Key) (auth.Que
 	return c, s.recordIfAuthFailure(err)
 }
 
-func (s *databaseService) jobCap(ctx context.Context, tn tenant.Key) (auth.JobCap, error) {
-	lpOpt, err := s.livePrincipal(ctx)
-	if err != nil {
-		return auth.JobCap{}, err
-	}
+func (s *databaseService) jobCapFrom(lpOpt opt.Val[auth.LivePrincipal], tn tenant.Key) (auth.JobCap, error) {
 	lp, ok := lpOpt.Get()
 	if !ok {
 		return internalcap.MintLoopbackJob(), nil
 	}
 	c, err := auth.AuthorizeJob(lp, tn)
+	return c, s.recordIfAuthFailure(err)
+}
+
+func (s *databaseService) consumeCapFrom(lpOpt opt.Val[auth.LivePrincipal], tn tenant.Key) (auth.ConsumeCap, error) {
+	lp, ok := lpOpt.Get()
+	if !ok {
+		return internalcap.MintLoopbackConsume(), nil
+	}
+	c, err := auth.AuthorizeConsume(lp, tn)
+	return c, s.recordIfAuthFailure(err)
+}
+
+func (s *databaseService) extendCapFrom(lpOpt opt.Val[auth.LivePrincipal], tn tenant.Key) (auth.ExtendCap, error) {
+	lp, ok := lpOpt.Get()
+	if !ok {
+		return internalcap.MintLoopbackExtend(), nil
+	}
+	c, err := auth.AuthorizeExtend(lp, tn)
 	return c, s.recordIfAuthFailure(err)
 }
 

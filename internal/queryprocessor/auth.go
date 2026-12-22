@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -287,4 +288,96 @@ func (a authorizer) controlJob(ctx context.Context, cap auth.JobCap, tn tenant.K
 		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("ControlJob requires the admin role, JOB on a table, or ALTER or ALL on a schema"))
 	}
 	return nil
+}
+
+func (a authorizer) controlEntry(ctx context.Context, cap auth.ControlCap) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
+	if cap.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(cap.Principal(), func() (catalog.AuthSnapshot, error) {
+		return a.liveSnapshot(ctx)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = auth.AuthorizeControl(lp)
+	return err
+}
+
+func (a authorizer) controlAdmin(load authSnapshotSource, cap auth.ControlCap, msg dberr.ConstMsg) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
+	if cap.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(cap.Principal(), load)
+	if err != nil {
+		return err
+	}
+	if _, err := auth.AuthorizeControl(lp); err != nil {
+		return err
+	}
+	if !slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
+		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const(msg))
+	}
+	return nil
+}
+
+func (a authorizer) controlTarget(load authSnapshotSource, cap auth.ControlCap, kind catalog.ObjectKind, schema, object string) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
+	if cap.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(cap.Principal(), load)
+	if err != nil {
+		return err
+	}
+	if _, err := auth.AuthorizeControl(lp); err != nil {
+		return err
+	}
+	if slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
+		return nil
+	}
+	target, err := catalog.EventPrivilegeTarget(kind, schema, object)
+	if err != nil {
+		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential lacks PAUSE privilege on the requested target"))
+	}
+	return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{
+		Privilege: authz.PrivPause,
+		Target:    target,
+	})
+}
+
+func (a authorizer) controlDropOutboxTenant(load authSnapshotSource, cap auth.ControlCap, tenantTypeName *syntax.ObjectName, cat catalog.Reader) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
+	if cap.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(cap.Principal(), load)
+	if err != nil {
+		return err
+	}
+	if _, err := auth.AuthorizeControl(lp); err != nil {
+		return err
+	}
+	if slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
+		return nil
+	}
+	tenantType, err := bind.ResolveDropOutboxTenantType(tenantTypeName, cat)
+	if err != nil {
+		return err
+	}
+	target := authz.TenantTypeTarget(tenantType)
+	if err := auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: target}); err != nil {
+		return err
+	}
+	return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{Privilege: authz.PrivPurge, Target: target})
 }

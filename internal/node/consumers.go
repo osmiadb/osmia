@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -131,6 +133,27 @@ func (a deliveryAccess) LookupTenantFence(typeID ids.TenantTypeID, tenantID stri
 
 func (a deliveryAccess) TenantFenced(tn tenant.Key, fenceID [16]byte) error {
 	return a.n.tenantFenced(tn, fenceID)
+}
+
+func (a deliveryAccess) AuthEnabled() bool {
+	return a.n.o.AuthEnabled
+}
+
+func (a deliveryAccess) LoadMetaAuthSnapshot() (authz.Snapshot, error) {
+	v, err := a.n.meta.machine.Views().View()
+	if err != nil {
+		return nil, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
+	}
+	snap, rerr := a.n.loadMetaAuthSnapshot(v.CatalogVersion(), v.Scan)
+	cerr := v.Close()
+	if err := errors.Join(rerr, cerr); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+func (a deliveryAccess) Now() time.Time {
+	return a.n.o.Clock.Now()
 }
 
 type deliveryShardView struct {

@@ -368,21 +368,15 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 		t.Fatalf("auth error leaked secret or cause: %v", cerr)
 	}
 
-	// Non-admin tokens: GetServerInfo OK; admin-guarded RPCs and TestService PERMISSION_DENIED.
+	// Non-admin tokens: GetServerInfo OK; TestService PERMISSION_DENIED.
 	for _, tok := range []string{readTok, monTok} {
 		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
 			t.Fatalf("non-admin GetServerInfo = %v, want nil", cerr)
 		}
-		for _, proc := range []string{
-			osmiav1connect.DatabaseServiceControlProcedure,
-			osmiav1connect.DatabaseServiceExtendProcedure,
-			osmiav1connect.TestServiceGetClockProcedure,
-		} {
-			if cerr := callRPC(t, srv.Handler(), proc, "Bearer "+tok); cerr == nil || cerr.Code() != connect.CodePermissionDenied {
-				t.Fatalf("non-admin %s = %v, want PermissionDenied", proc, cerr)
-			}
+		if cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok); cerr == nil || cerr.Code() != connect.CodePermissionDenied {
+			t.Fatalf("non-admin TestService = %v, want PermissionDenied", cerr)
 		}
-		// Lifted unary SQL/Job RPCs pass the interceptor and reach the handler gate.
+		// Lifted unary RPCs pass the interceptor and reach their handler gates.
 		for _, tc := range []struct {
 			proc       string
 			wantCode   connect.Code
@@ -390,6 +384,8 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 		}{
 			{osmiav1connect.DatabaseServiceExecuteTxProcedure, connect.CodeInvalidArgument, "INVALID_REQUEST"},
 			{osmiav1connect.DatabaseServiceExecuteCatalogTxProcedure, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+			{osmiav1connect.DatabaseServiceControlProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
+			{osmiav1connect.DatabaseServiceExtendProcedure, connect.CodeInvalidArgument, "INVALID_VALUE"},
 			{osmiav1connect.DatabaseServiceStartJobProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
 			{osmiav1connect.DatabaseServiceControlJobProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
 		} {
@@ -524,14 +520,23 @@ type emptyTenantView struct {
 }
 
 func (emptyTenantView) Get([]byte) ([]byte, bool, error) { return nil, false, nil }
-func (emptyTenantView) Close() error                     { return nil }
+func (emptyTenantView) CatalogVersion() queryprocessor.LSN {
+	return 0
+}
+func (emptyTenantView) Scan(_, _ []byte, _ func([]byte, []byte) error) error { return nil }
+func (emptyTenantView) Close() error                                         { return nil }
 
 type emptyTenantStorage struct {
 	queryprocessor.Storage
 }
 
 func (emptyTenantStorage) Applied() (queryprocessor.LSN, error) { return 0, nil }
-func (emptyTenantStorage) View() (queryprocessor.View, error)   { return emptyTenantView{}, nil }
+func (emptyTenantStorage) Wait(queryprocessor.LSN) <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+func (emptyTenantStorage) View() (queryprocessor.View, error) { return emptyTenantView{}, nil }
 
 type stubLeaderAdj struct {
 	queryprocessor.Adjudicator
@@ -879,7 +884,7 @@ func TestEvictStreamAndConsumeHaltOnDeadlineError(t *testing.T) {
 		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			_, st := cs.AttachTx(r.Context())
 			defer st.Cancel(nil)
-			svc.evictStream(st)(errors.New("revoked"))
+			svc.evictStream(st, nil)(errors.New("revoked"))
 		})).ServeHTTP(fw, req)
 		if !h.Stopping() || len(*codes) != 1 || !strings.Contains(logBuf.String(), `"bug_detected"`) {
 			t.Fatalf("evictStream deadline error: stopping=%t codes=%v log=%s", h.Stopping(), *codes, logBuf.String())
@@ -902,6 +907,197 @@ func TestEvictStreamAndConsumeHaltOnDeadlineError(t *testing.T) {
 		})).ServeHTTP(fw, req)
 		if !errors.Is(gotErr, readErr) || !h.Stopping() || len(*codes) != 1 || !strings.Contains(logBuf.String(), `"bug_detected"`) {
 			t.Fatalf("Consume deadline error: err=%v stopping=%t codes=%v log=%s", gotErr, h.Stopping(), *codes, logBuf.String())
+		}
+	}
+}
+
+func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		clk := clock.NewVirtual(clock.Real{})
+		if delta := now.Sub(clk.Now()); delta > 0 {
+			if _, err := clk.Advance(delta); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h, _, _ := testHalter()
+		reg, err := metrics.NewRegistry(logging.New(io.Discard, slog.LevelError).WriteFailures, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs := conns.New()
+		sessions := session.New(clk)
+		snap := stubAuthSnap{enabled: true}
+		sessions.SeedSnapshot(snap)
+		backend := &stubAuthBackend{snap: snap}
+		lead, err := queryprocessor.Start(t.Context(), queryprocessor.Config{
+			Storage:       emptyTenantStorage{},
+			Journal:       &blockingTenantJournal{},
+			Adjudicator:   stubLeaderAdj{clk: clk},
+			Clock:         clk,
+			SkipBootstrap: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
+			Config: config.Config{Auth: true},
+			Logger: logging.New(io.Discard, slog.LevelError),
+			Halt:   h,
+			Conns:  cs,
+		})
+		gate.Attach(lead, &delivery.Service{}, nil, backend)
+		svc := newDatabaseService(Deps{
+			Config:   config.Config{Auth: true},
+			Logger:   logging.New(io.Discard, slog.LevelError),
+			Clock:    clk,
+			Halt:     h,
+			Sessions: sessions,
+		}, reg, gate, cs, consumegate.New(0), sessions)
+
+		issuer, err := authz.ParseIssuerName("idp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		jwtCred, err := authz.NewJWTCredential(issuer, "sub1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tnA, err := tenant.Parse(ids.TenantTypeID(2), "a", "tenant")
+		if err != nil {
+			t.Fatal(err)
+		}
+		scoped, err := authz.NewPrincipal(authz.PrincipalSpec{
+			Credential: opt.Some(jwtCred),
+			Scope:      authz.TenantScope(tnA),
+			Roles:      []authz.RoleName{authz.RoleAdmin()},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := withPrincipal(t.Context(), scoped)
+
+		wantReason := func(what string, gotErr error, want reasons.Error) {
+			t.Helper()
+			if de, ok := errors.AsType[*dberr.Error](gotErr); !ok || de.Reason() != want {
+				t.Errorf("%s = %v, want %s", what, gotErr, want.Reason())
+			}
+		}
+
+		// Extend precedence: empty receipt (INVALID_VALUE) beats TenantScoped mismatch (PERMISSION_DENIED).
+		_, err = svc.Extend(ctx, &osmiav1.ExtendRequest{Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}})
+		wantReason("Extend empty receipt", err, reasons.InvalidValue)
+
+		// Missing tenant and unknown tenant type MUST return PERMISSION_DENIED (never OBJECT_NOT_FOUND).
+		for _, tc := range []struct {
+			name string
+			tn   *osmiav1.TenantKey
+		}{
+			{"nil tenant", nil},
+			{"empty tenant", &osmiav1.TenantKey{}},
+			{"unknown tenant type", &osmiav1.TenantKey{Type: "no_such_type", Id: "a"}},
+			{"unknown schema tenant type", &osmiav1.TenantKey{Type: "no_such_schema.tk", Id: "a"}},
+			{"missing id", &osmiav1.TenantKey{Type: "tk_string"}},
+			{"built-in type", &osmiav1.TenantKey{Type: "string", Id: "a"}},
+		} {
+			_, err = svc.Extend(ctx, &osmiav1.ExtendRequest{
+				Receipt: "r",
+				Tenant:  tc.tn,
+				Target:  &osmiav1.ExtendRequest_Delivery{Delivery: "missing"},
+			})
+			wantReason("Extend "+tc.name, err, reasons.PermissionDenied)
+
+			_, err = svc.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
+				Tenant: tc.tn,
+				Steps:  []*osmiav1.SqlStep{{Sql: "SELECT 1"}},
+			})
+			wantReason("ExecuteTx "+tc.name, err, reasons.PermissionDenied)
+
+			_, err = svc.StartJob(ctx, &osmiav1.StartJobRequest{
+				Tenant: tc.tn,
+				Sql:    "START JOB DELETE FROM t",
+			})
+			wantReason("StartJob "+tc.name, err, reasons.PermissionDenied)
+
+			_, err = svc.ControlJob(ctx, &osmiav1.ControlJobRequest{
+				Tenant: tc.tn,
+				Sql:    "PAUSE JOB 'j'",
+			})
+			wantReason("ControlJob "+tc.name, err, reasons.PermissionDenied)
+
+			tnKey, _, rerr := svc.resolveTenantWithScope(ctx, lead, tc.tn, "SubscribeInit")
+			if tnKey != (tenant.Key{}) {
+				t.Errorf("resolveTenantWithScope(%s) returned non-zero tenant", tc.name)
+			}
+			wantReason("Consume resolveTenantWithScope "+tc.name, rerr, reasons.PermissionDenied)
+		}
+
+		// Control requires unbound scope.
+		_, err = svc.Control(ctx, &osmiav1.ControlRequest{Sql: "PAUSE CONSUMER missing"})
+		wantReason("Control tenant-scoped", err, reasons.PermissionDenied)
+
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "0" {
+			t.Fatalf("token_unknown = %s, want 0", got)
+		}
+	})
+}
+
+func TestAuthInterceptorDescriptorCoverageAndDefaultDeny(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	adminTok, adminEnt := makeTestToken(t, 1, "admin", authz.RoleAdmin(), opt.None[time.Time]())
+	d := Deps{
+		Config: config.Config{Auth: true},
+		Clock:  clock.NewVirtual(clock.Real{}),
+	}
+	if delta := now.Sub(d.Clock.Now()); delta > 0 {
+		if _, err := d.Clock.(*clock.Virtual).Advance(delta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg, err := metrics.NewRegistry(logging.New(io.Discard, slog.LevelError).WriteFailures, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ := testHalter()
+	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
+		Config: config.Config{Auth: true},
+		Logger: logging.New(io.Discard, slog.LevelError),
+		Halt:   h,
+		Conns:  conns.New(),
+	})
+	gate.Attach(nil, nil, nil, &stubAuthBackend{snap: stubAuthSnap{
+		enabled: true,
+		tokens:  map[ids.ObjectID]authz.TokenEntry{1: adminEnt},
+	}})
+
+	next := func(context.Context, connect.Spec, connect.ServerStream) error { return nil }
+	cs := connect.NewServer(authInterceptor(d, reg, gate))
+	cs.SetUnknownHandler(next)
+	call := func(proc string) error {
+		info := &connect.CallInfo{Spec: connect.Spec{Procedure: proc}}
+		info.RequestHeader().Set("Authorization", "Bearer "+adminTok)
+		return cs.Call(t.Context(), proc, info, nil)
+	}
+
+	methods := osmiav1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods()
+	if methods.Len() == 0 {
+		t.Fatal("DatabaseService descriptor has no methods")
+	}
+	for i := range methods.Len() {
+		proc := "/osmia.v1.DatabaseService/" + string(methods.Get(i).Name())
+		if err := call(proc); err != nil {
+			t.Errorf("DatabaseService method %s denied by authInterceptor: %v", proc, err)
+		}
+	}
+
+	for _, unlisted := range []string{
+		"/osmia.v1.DatabaseService/UnlistedMethod",
+		"/osmia.v1.OtherService/Foo",
+	} {
+		err := call(unlisted)
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.PermissionDenied {
+			t.Errorf("unlisted procedure %s = %v, want PERMISSION_DENIED", unlisted, err)
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -47,7 +48,7 @@ func TestSubscriptionHoldAndResumeOnDiskFull(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		})
-		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0)
+		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,7 +110,7 @@ func TestSubscriptionKeepsReadyWhenDiskFillsBetweenCheckAndCommit(t *testing.T) 
 				t.Errorf("Stop: %v", err)
 			}
 		})
-		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0)
+		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +166,7 @@ func TestExtendPassesAdmitClientPolicyAndEmitsScene(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := testport.SceneCount(testport.DiskFullReclaimAdmitted)
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "public.c", Receipt: rec}, 0); err != nil {
+		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "public.c", Receipt: rec}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Fatalf("Extend while full: %v", err)
 		}
 		if gotPolicy != commitrequest.DiskFullAdmitClient {

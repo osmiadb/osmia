@@ -19,6 +19,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -106,6 +108,10 @@ type fakeShards struct {
 	consStreams map[ids.ObjectID]logentry.StreamID
 	leadingErr  map[ids.ShardID]error
 	fenced      map[string][16]byte
+	authEnabled bool
+	authSnap    authz.Snapshot
+	now         time.Time
+	catchUps    [][]ids.ShardID
 	metaErrFn   func(key []byte) error
 	streamErrFn func(stream logentry.StreamID, pos uint64) error
 	viewsClosed int
@@ -187,7 +193,12 @@ func (f *fakeShards) GlobalShard() ids.ShardID { return fakeGlobalShard }
 func (f *fakeShards) DataShards() []ids.ShardID {
 	return []ids.ShardID{fakeGlobalShard, fakeTenantShard}
 }
-func (f *fakeShards) CatchUpCatalog(context.Context, logentry.LSN, ...ids.ShardID) error { return nil }
+func (f *fakeShards) CatchUpCatalog(_ context.Context, _ logentry.LSN, shardIDs ...ids.ShardID) error {
+	f.mu.Lock()
+	f.catchUps = append(f.catchUps, shardIDs)
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakeShards) ShardForTenant(ids.TenantTypeID, string) (ids.ShardID, error) {
 	return fakeTenantShard, nil
 }
@@ -255,6 +266,27 @@ func (f *fakeShards) LookupTenantFence(_ ids.TenantTypeID, tenantID string) (opt
 }
 func (f *fakeShards) TenantFenced(tenant.Key, [16]byte) error {
 	return dberr.New(reasons.TenantFenced, "tenant is fenced")
+}
+func (f *fakeShards) AuthEnabled() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.authEnabled
+}
+func (f *fakeShards) LoadMetaAuthSnapshot() (authz.Snapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.authSnap == nil {
+		return nil, dberr.New(reasons.LeaderUnavailable, "no auth snapshot configured")
+	}
+	return f.authSnap, nil
+}
+func (f *fakeShards) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.now.IsZero() {
+		return clock.Real{}.Now()
+	}
+	return f.now
 }
 
 func reasonOf(err error) reasons.Error {
@@ -329,7 +361,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		}()
-		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -365,7 +397,7 @@ func TestWorkerDetachBetweenCommitAndGive(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		}()
-		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -413,22 +445,22 @@ func TestExtendChecksOrderAndReceipts(t *testing.T) {
 		}()
 
 		fs.ready = false
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: "x"}, 0); reasonOf(err) != reasons.LeaderUnavailable {
+		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.LeaderUnavailable {
 			t.Fatalf("not ready: got %v, want LEADER_UNAVAILABLE", err)
 		}
 		fs.ready = true
 
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "missing", Receipt: "x"}, 0); reasonOf(err) != reasons.ObjectNotFound {
+		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "missing", Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.ObjectNotFound {
 			t.Fatalf("missing target: got %v, want OBJECT_NOT_FOUND", err)
 		}
 		tnA := fakeTenantKey(t, "a")
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Tenant: tnA, Receipt: "x"}, 0); reasonOf(err) != reasons.InvalidRequest {
+		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Tenant: tnA, Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.InvalidRequest {
 			t.Fatalf("partition mismatch: got %v, want INVALID_REQUEST", err)
 		}
 
 		// Fenced tenant fails before inspecting receipt.
 		fs.fenced["a"] = [16]byte{7}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: "invalid"}, 0); reasonOf(err) != reasons.TenantFenced {
+		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: "invalid"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.TenantFenced {
 			t.Fatalf("fenced before receipt: got %v, want TENANT_FENCED", err)
 		}
 		delete(fs.fenced, "a")
@@ -448,18 +480,18 @@ func TestExtendChecksOrderAndReceipts(t *testing.T) {
 			{"tenant mismatch", Lease{Kind: LeaseDelivery, Target: "tc", Tenant: fakeTenantKey(t, "b"), Receipt: validDelivery}, reasons.TenantMismatch},
 			{"wrong kind", Lease{Kind: LeaseScheduled, Target: "ts", Tenant: tnA, Receipt: validDelivery}, reasons.ReceiptInvalid},
 		} {
-			if err := svc.Extend(t.Context(), tc.lease, 0); reasonOf(err) != tc.want {
+			if err := svc.Extend(t.Context(), tc.lease, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != tc.want {
 				t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
 			}
 		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0); err != nil {
+		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Fatalf("valid delivery extend: %v", err)
 		}
 		// Fenced at commit time.
 		fs.commitFn = func(context.Context, ids.ShardID, commitrequest.StreamOp, keyspace.Tenant, commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 			return commitrequest.Answer{}, &commitrequest.FenceRejected{Fenced: true, FenceID: [16]byte{9}}
 		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0); reasonOf(err) != reasons.TenantFenced {
+		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.TenantFenced {
 			t.Fatalf("fenced at commit: got %v, want TENANT_FENCED", err)
 		}
 		// Invalid zero object ID passes decode but settleReceipt rejects it.
@@ -478,7 +510,7 @@ func TestDetachDropStopAndCreditOverflow(t *testing.T) {
 		fs := newFakeShards(t)
 		ex := backgroundtest.New(t, clock.Real{})
 		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
-		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -501,7 +533,7 @@ func TestDetachDropStopAndCreditOverflow(t *testing.T) {
 		if err := svc.Stop(); err != nil {
 			t.Fatal(err)
 		}
-		w2, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w2, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -559,7 +591,7 @@ func TestDeliveryStreamEventErrorAbortsAndDetaches(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		}()
-		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -641,17 +673,17 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 			}
 		}()
 
-		wc, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		wc, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer wc.Close()
-		ws, err := svc.Subscribe(t.Context(), "sc", tenant.Key{}, 0)
+		ws, err := svc.Subscribe(t.Context(), "sc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer ws.Close()
-		wq, err := svc.Subscribe(t.Context(), "q", tenant.Key{}, 0)
+		wq, err := svc.Subscribe(t.Context(), "q", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -670,7 +702,7 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 		var subErr error
 		gone, err := svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 			if id == qID && object == "q" {
-				wq2, subErr = svc.Subscribe(t.Context(), "public.q2", tenant.Key{}, 0)
+				wq2, subErr = svc.Subscribe(t.Context(), "public.q2", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 			}
 			v, verr := fs.OpenMetaView()
 			if verr != nil {
@@ -803,7 +835,7 @@ func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		}()
-		w2, err := svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w2, err := svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatalf("Subscribe with max_deliver bump: %v", err)
 		}
@@ -824,7 +856,7 @@ func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
 			delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "c")))
 			fs.metaVer++
 		}
-		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.ObjectNotFound {
 			t.Fatalf("Subscribe after rename during attach = %v, want OBJECT_NOT_FOUND", err)
@@ -861,7 +893,7 @@ func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
 			fs.metaVer++
 			fs.mu.Unlock()
 		}
-		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		de, ok = errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.ObjectNotFound {
 			t.Fatalf("Subscribe detached during attach = %v, want OBJECT_NOT_FOUND", err)

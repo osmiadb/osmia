@@ -1,18 +1,23 @@
 package tokenuse
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
@@ -291,6 +296,78 @@ func TestTrackerFlushWakePreventsLostSchedule(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestOpenReturnsDataCorruptedAndFlushReturnsWriteFailed(t *testing.T) {
+	corrupt := vfs.NewMem()
+	dir := "/data"
+	if err := corrupt.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, FileName)
+	f, err := corrupt.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("not a token usage file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewVirtual(clock.Real{})
+	if _, err := Open(corrupt, dir, clk, false); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("corrupt Open error = %v, want diskerr.ErrDataCorrupted", err)
+	}
+
+	clean := vfs.NewMem()
+	if err := clean.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	var failWrites atomic.Bool
+	failWrites.Store(true)
+	hooked := &vfstest.HookFS{
+		Base: clean,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if failWrites.Load() {
+				return nil, syscall.ENOSPC
+			}
+			return base.Create(name)
+		},
+	}
+	start := clk.Now().UTC().Truncate(time.Microsecond)
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	tr, err := Open(hooked, dir, clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bgErr error
+	tr.Start(ex, func(err error) { bgErr = err })
+
+	tr.RecordTokenUse(10, start)
+	if _, err := clk.Advance(FlushInterval); err != nil {
+		t.Fatal(err)
+	}
+	ex.RunUntilQuiet()
+	if !errors.Is(bgErr, diskerr.ErrWriteFailed) {
+		t.Fatalf("periodic flush stopOnFailure error = %v, want diskerr.ErrWriteFailed", bgErr)
+	}
+
+	// Dirty state must remain set so Flush retries and persists once writes recover.
+	failWrites.Store(false)
+	if err := tr.Flush(); err != nil {
+		t.Fatalf("Flush after write error cleared: %v", err)
+	}
+	reloaded, err := Open(clean, dir, clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.LastUsed(10); !ok || !got.Equal(start) {
+		t.Fatalf("reloaded LastUsed(10) = (%v, %v), want (%v, true)", got, ok, start)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

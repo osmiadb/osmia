@@ -105,7 +105,11 @@ func TestUnheldRangesLimitAndDeletedGaps(t *testing.T) {
 		}
 
 		// Positions 0 and 1 are pre-deleted, so remaining unheld even positions are 2, 4, ..., 2*(totalGaps-1).
-		ranges, next, hit := unheldRanges(sr, 0, windowEnd, sliceWindow(held, 0, windowEnd), maxRetiredRanges)
+		cache := newHeldCache(1, false, 0, 0, windowEnd)
+		for _, p := range held {
+			cache.mark(p)
+		}
+		ranges, next, hit := unheldRanges(sr, 0, windowEnd, cache, maxRetiredRanges)
 		if !hit || len(ranges) != maxRetiredRanges {
 			t.Fatalf("first unheldRanges = (len=%d, next=%d, hit=%t), want len=%d hit=true", len(ranges), next, hit, maxRetiredRanges)
 		}
@@ -114,19 +118,19 @@ func TestUnheldRangesLimitAndDeletedGaps(t *testing.T) {
 			t.Fatalf("first nextCursor = %d, want %d", next, wantNext)
 		}
 
-		rest, next2, hit2 := unheldRanges(sr, next, windowEnd, sliceWindow(held, next, windowEnd), maxRetiredRanges)
+		rest, next2, hit2 := unheldRanges(sr, next, windowEnd, cache, maxRetiredRanges)
 		if hit2 || next2 != windowEnd || len(rest) != 4 {
 			t.Fatalf("second unheldRanges = (len=%d, next=%d, hit=%t), want len=4 next=%d hit=false", len(rest), next2, hit2, windowEnd)
 		}
 
 		// Exactly maxRetiredRanges disjoint gaps ending at windowEnd must report hitLimit=false.
 		exactEnd := uint64(2 * maxRetiredRanges)
-		exactHeld := make([]uint64, 0, maxRetiredRanges)
+		exactCache := newHeldCache(1, false, 0, 0, exactEnd)
 		for i := range maxRetiredRanges {
-			exactHeld = append(exactHeld, uint64(2*i+1))
+			exactCache.mark(uint64(2*i + 1))
 		}
 		var emptyRoot stream.StreamRoot
-		exactRanges, exactNext, exactHit := unheldRanges(emptyRoot, 0, exactEnd, sliceWindow(exactHeld, 0, exactEnd), maxRetiredRanges)
+		exactRanges, exactNext, exactHit := unheldRanges(emptyRoot, 0, exactEnd, exactCache, maxRetiredRanges)
 		if exactHit || exactNext != exactEnd || len(exactRanges) != maxRetiredRanges {
 			t.Fatalf("exact limit unheldRanges = (len=%d, next=%d, hit=%t), want len=%d next=%d hit=false", len(exactRanges), exactNext, exactHit, maxRetiredRanges, exactEnd)
 		}
@@ -332,7 +336,10 @@ func TestCollectHeldPositionsRandomizedModel(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						muts = append(muts, logentry.TablePut{Key: k, Value: streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(p), Size: 1}, Seq: ids.StreamSeq(seq)})})
+						muts = append(muts,
+							logentry.TablePut{Key: k, Value: streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(p), Size: 1}, Seq: ids.StreamSeq(seq)})},
+							logentry.TablePut{Key: streamkey.StreamShardSchedKey(sid, ids.EpochMicros(1000+p), ids.StreamSeq(seq)), Value: tpart},
+						)
 					case 2: // consumer HeldByDLQ
 						expectedHeld[p] = struct{}{}
 						recordMin(dlqMin, tkey, p)
@@ -384,13 +391,17 @@ func TestCollectHeldPositionsRandomizedModel(t *testing.T) {
 				}
 
 				gotRetired := map[uint64]struct{}{}
+				vr := viewReader{scan: v.Scan, get: v.Get}
+				consumers := []ids.ObjectID{100, 101}
 				for ws := uint64(0); ws < end; ws += 53 {
 					we := min(end, ws+53)
-					held, err := collectHeldPositions(v, sid, isQueue, ws, we)
-					if err != nil {
-						t.Fatal(err)
+					cache := newHeldCache(sid, isQueue, 0, ws, we)
+					for cache.phase != phaseDone {
+						if err := scanHeldStep(vr, cache, consumers, scatteredScanBudget); err != nil {
+							t.Fatal(err)
+						}
 					}
-					ranges, next, hit := unheldRanges(sr, ws, we, held, maxRetiredRanges)
+					ranges, next, hit := unheldRanges(sr, ws, we, cache, maxRetiredRanges)
 					if hit || next != we {
 						t.Fatalf("window [%d, %d): next=%d hit=%t", ws, we, next, hit)
 					}
@@ -427,9 +438,13 @@ type applyingLeader struct {
 	m        *statemachine.Machine
 	lsn      *logentry.LSN
 	requests *[]commitrequest.Request
+	onCommit func()
 }
 
 func (l *applyingLeader) Commit(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if l.onCommit != nil {
+		l.onCommit()
+	}
 	*l.requests = append(*l.requests, req)
 	*l.lsn++
 	raw, err := logentry.EncodeEntry(logentry.Entry{LSN: *l.lsn, Mutations: req.Mutations})
@@ -459,8 +474,10 @@ func TestRetireScatteredReusesHeldCacheAndInvalidates(t *testing.T) {
 		appendStreamEvents(t, m, &lsn, logentry.StreamID(sid), initialEnd)
 
 		dpKey := streamkey.StreamDiffPendingKey(sid)
+		livePos := scatteredWindow + 10
+		deadPos := scatteredWindow + 11
 		lsn++
-		muts := mustPutStreamVisible(t, sid, keyspace.ForTenant(1, "a"), 1, 10)
+		muts := mustPutStreamVisible(t, sid, keyspace.ForTenant(1, "a"), 1, livePos)
 		muts = append(muts, logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})})
 		applyEntry(t, m, lsn, muts)
 
@@ -511,31 +528,57 @@ func TestRetireScatteredReusesHeldCacheAndInvalidates(t *testing.T) {
 		abortLeader := &stubLeader{answers: []commitrequest.Answer{{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict}}}
 		st.shard.Leading = func() (shardcommit.Leader, error) { return abortLeader, nil }
 		_ = runStep()
-		if st.held != nil {
+		if st.held.Load() != nil {
 			t.Fatal("st.held populated after OCC abort at Cursor 0")
 		}
 
-		// Step 1 commits [0, scatteredWindow) and caches held positions for passEnd=initialEnd.
+		// Step 1 commits [0, scatteredWindow) and caches held positions for chunkEnd=initialEnd.
 		st.shard.Leading = func() (shardcommit.Leader, error) { return leader, nil }
 		dp1 := runStep()
 		if dp1.Cursor != ids.StreamPos(scatteredWindow) {
 			t.Fatalf("step 1 cursor = %d, want %d", dp1.Cursor, scatteredWindow)
 		}
-		cached := st.held
-		if cached == nil || cached.passEnd != uint64(initialEnd) || cached.cursor != scatteredWindow {
+		cached := st.held.Load()
+		if cached == nil || cached.chunkEnd != uint64(initialEnd) || cached.cursor != scatteredWindow {
 			t.Fatalf("unexpected cache after step 1: %+v", cached)
 		}
 
-		// Step 2 reuses the exact same cached held slice for [scatteredWindow, 2*scatteredWindow).
+		// Seed a stale mid-pass cache whose bitset disagrees with the real DB
+		// (omitting livePos and falsely marking deadPos). ResetShard must
+		// discard it so the next step preserves livePos and retires deadPos.
+		stale := newHeldCache(sid, false, st.resetGen.Load(), scatteredWindow, uint64(initialEnd))
+		stale.phase = phaseDone
+		stale.mark(deadPos)
+		st.held.Store(stale)
+		r.ResetShard(sh.ID)
+
 		dp2 := runStep()
 		if dp2.Cursor != ids.StreamPos(2*scatteredWindow) {
 			t.Fatalf("step 2 cursor = %d, want %d", dp2.Cursor, 2*scatteredWindow)
 		}
-		if st.held != cached {
-			t.Fatal("step 2 rebuilt heldCache instead of reusing it across windows")
+		afterReset := st.held.Load()
+		if afterReset == nil || afterReset == stale {
+			t.Fatal("step 2 reused stale heldCache after ResetShard")
+		}
+		vCheck, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootCheck, ok, err := vCheck.StreamRoot(logentry.StreamID(sid))
+		if cerr := vCheck.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if err != nil || !ok {
+			t.Fatalf("StreamRoot after ResetShard = (%+v, %t, %v)", rootCheck, ok, err)
+		}
+		if rootCheck.Deleted.Contains(livePos) {
+			t.Fatalf("live position %d was deleted using stale mid-pass cache after ResetShard", livePos)
+		}
+		if !rootCheck.Deleted.Contains(deadPos) {
+			t.Fatalf("unheld position %d was not retired after ResetShard", deadPos)
 		}
 
-		// Appending past passEnd clamps step 3 to passEnd and clears st.held so the new tail is scanned.
+		// Appending past chunkEnd clamps step 3 to chunkEnd and clears st.held so the new tail is scanned.
 		ev, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte("x"))})
 		if err != nil {
 			t.Fatal(err)
@@ -546,27 +589,512 @@ func TestRetireScatteredReusesHeldCacheAndInvalidates(t *testing.T) {
 		})
 		dp3 := runStep()
 		if dp3.Cursor != ids.StreamPos(initialEnd) {
-			t.Fatalf("step 3 cursor = %d, want clamped passEnd %d", dp3.Cursor, initialEnd)
+			t.Fatalf("step 3 cursor = %d, want clamped chunkEnd %d", dp3.Cursor, initialEnd)
 		}
-		if st.held != nil {
-			t.Fatal("step 3 did not clear heldCache upon reaching passEnd")
+		if st.held.Load() != nil {
+			t.Fatal("step 3 did not clear heldCache upon reaching chunkEnd")
 		}
 
-		// ResetShard invalidates any cached heldCache on the next step.
+		// ResetShard firing in-flight during Commit must prevent Committed from
+		// re-storing the pre-reset cache into st.held.
 		lsn++
 		applyEntry(t, m, lsn, []logentry.Mutation{
-			logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: logentry.StreamPos(initialEnd + 1), Events: [][]byte{ev}},
+			logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: ids.StreamPos(scatteredWindow)})},
 		})
-		st.held = &heldCache{
-			streamID: sid,
-			resetGen: st.resetGen.Load(),
-			cursor:   uint64(initialEnd),
-			passEnd:  uint64(initialEnd + 2),
+		inFlightCache := newHeldCache(sid, false, st.resetGen.Load(), scatteredWindow, uint64(initialEnd))
+		inFlightCache.phase = phaseDone
+		inFlightCache.mark(livePos)
+		st.held.Store(inFlightCache)
+		leader.onCommit = func() { r.ResetShard(sh.ID) }
+		dpInFlight := runStep()
+		leader.onCommit = nil
+		if dpInFlight.Cursor != ids.StreamPos(2*scatteredWindow) {
+			t.Fatalf("in-flight reset step cursor = %d, want %d", dpInFlight.Cursor, 2*scatteredWindow)
 		}
-		r.ResetShard(sh.ID)
-		_ = runStep()
-		if st.held != nil {
-			t.Fatal("st.held remained non-nil after pass completion following ResetShard")
+		if st.held.Load() != nil {
+			t.Fatal("in-flight ResetShard allowed Committed to re-store pre-reset heldCache")
+		}
+	})
+}
+
+func TestRetireScatteredBoundsScanMemoryAndStaysLinear(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const sid = ids.ObjectID(12)
+		const totalPos = int(3 * scatteredWindow)
+		const heldCount = 65536 + 4000
+		tn := keyspace.ForTenant(1, "bulk")
+		var lsn logentry.LSN
+		appendStreamEvents(t, m, &lsn, logentry.StreamID(sid), totalPos)
+
+		part, err := streamkey.EncodeStreamTenantPart(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const putBatch = 4000
+		for i := 0; i < heldCount; i += putBatch {
+			end := min(heldCount, i+putBatch)
+			muts := make([]logentry.Mutation, 0, end-i+2)
+			for j := i; j < end; j++ {
+				pos := uint64(j * 2) // spread across [0, ~139k)
+				k, err := streamkey.StreamBySeqKey(sid, tn, ids.StreamSeq(j+1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				val := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{
+					StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: 1},
+				})
+				muts = append(muts, logentry.TablePut{Key: k, Value: val})
+			}
+			if i == 0 {
+				muts = append(muts,
+					logentry.TablePut{Key: streamkey.StreamShardMinPosKey(sid, 0, streamkey.StreamOwnerTenant), Value: part},
+					logentry.TablePut{Key: streamkey.StreamDiffPendingKey(sid), Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+				)
+			}
+			lsn++
+			applyEntry(t, m, lsn, muts)
+		}
+
+		var requests []commitrequest.Request
+		leader := &applyingLeader{m: m, lsn: &lsn, requests: &requests}
+		r, sh := newTestRunner(t, clk, ex, m, nil)
+		sh.Leading = func() (shardcommit.Leader, error) { return leader, nil }
+		st := r.shards[0]
+		st.shard = sh
+		r.retirement.done = map[Work]bool{}
+		dpKey := streamkey.StreamDiffPendingKey(sid)
+		w := Work{Kind: RetireWork, ID: sid}
+		obj := eventObject{id: sid}
+
+		const wantMaxRetained = 512 * 1024
+		const wantMaxScan = 65536
+		const wantMaxChunk = uint64(1 << 22)
+		var stepScans []int
+		var maxRetained int
+		var scanCache *heldCache
+		for stepNum := 1; stepNum <= 120; stepNum++ {
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, found, err := v.Get(dpKey)
+			if err != nil {
+				_ = v.Close()
+				t.Fatal(err)
+			}
+			if !found {
+				_ = v.Close()
+				break
+			}
+			if err := r.retireScattered(t.Context(), st, v, obj, dpKey, raw, w); err != nil {
+				_ = v.Close()
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c := st.held.Load()
+			if c != nil {
+				maxRetained = max(maxRetained, c.retainedBytes())
+				if c.retainedBytes() > wantMaxRetained {
+					t.Fatalf("step %d retained %d bytes > %d", stepNum, c.retainedBytes(), wantMaxRetained)
+				}
+				if c.scannedLast > wantMaxScan {
+					t.Fatalf("step %d scanned %d keys > %d", stepNum, c.scannedLast, wantMaxScan)
+				}
+				if scanCache == nil {
+					scanCache = c
+				} else if c != scanCache {
+					t.Fatalf("step %d replaced heldCache mid-chunk (rescanned instead of reusing)", stepNum)
+				}
+				if stepNum <= 2 {
+					stepScans = append(stepScans, c.scannedLast)
+				}
+			}
+		}
+		if len(stepScans) < 2 {
+			t.Fatalf("expected multi-step scan exceeding budget %d, got stepScans=%v", wantMaxScan, stepScans)
+		}
+		if maxRetained == 0 || maxRetained > wantMaxRetained {
+			t.Fatalf("maxRetained = %d bytes, want in (0, %d]", maxRetained, wantMaxRetained)
+		}
+		if !r.retirement.Finished(w) {
+			t.Fatal("scattered retirement did not finish all windows")
+		}
+		// Total keys scanned must stay linear (roughly heldCount + tiny phase checks),
+		// not multiply by the 3 retirement windows.
+		totalScanned := 0
+		for _, n := range stepScans {
+			totalScanned += n
+		}
+		if totalScanned > heldCount+16 {
+			t.Fatalf("totalScanned = %d, want <= %d (no rescan per window)", totalScanned, heldCount+16)
+		}
+		vDone, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootDone, ok, err := vDone.StreamRoot(logentry.StreamID(sid))
+		if cerr := vDone.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if err != nil || !ok {
+			t.Fatalf("StreamRoot after finish = (%+v, %t, %v)", rootDone, ok, err)
+		}
+		if rootDone.Deleted.Contains(0) || rootDone.Deleted.Contains(2) || rootDone.Deleted.Contains(uint64(2*(heldCount-1))) {
+			t.Fatal("held positions were deleted during multi-window retirement")
+		}
+		if !rootDone.Deleted.Contains(1) || !rootDone.Deleted.Contains(3) || !rootDone.Deleted.Contains(uint64(totalPos-1)) {
+			t.Fatal("unheld positions were not retired during multi-window retirement")
+		}
+
+		// Verify a stream larger than 4,194,304 positions caps each chunk
+		// bitset at 512 KiB.
+		const overChunkEnd = uint64(5_000_000)
+		big := newHeldCache(sid, false, 0, 0, min(overChunkEnd, scatteredChunkPositions))
+		if big.chunkEnd != wantMaxChunk {
+			t.Fatalf("chunkEnd = %d, want %d", big.chunkEnd, wantMaxChunk)
+		}
+		if big.retainedBytes() != wantMaxRetained {
+			t.Fatalf("big chunk retainedBytes = %d, want %d", big.retainedBytes(), wantMaxRetained)
+		}
+	})
+}
+
+func TestRetireScatteredLeaderLossFreesCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		hasLeader := true
+		r, sh := newTestRunner(t, clk, ex, m, &stubLeader{})
+		sh.HasLeader = func() bool { return hasLeader }
+		st := r.shards[0]
+		st.shard = sh
+
+		cached := newHeldCache(1, false, st.resetGen.Load(), 0, 2*scatteredWindow)
+		cached.mark(42)
+		st.held.Store(cached)
+
+		hasLeader = false
+		ran, err := r.shardRetire(t.Context(), st)
+		if err != nil || ran {
+			t.Fatalf("shardRetire without leader = (%t, %v), want (false, nil)", ran, err)
+		}
+		if st.held.Load() != nil {
+			t.Fatal("st.held was not freed when shard lost leadership")
+		}
+	})
+}
+
+func TestRetireScatteredForwardOrderHandlesPromotionAcrossViews(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const sid = ids.ObjectID(15)
+		const targetPos = uint64(50)
+		const deadNeighbor = uint64(51)
+		const schedCount = 65536 + 10
+		tn := keyspace.ForTenant(1, "promo")
+		part, err := streamkey.EncodeStreamTenantPart(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lsn logentry.LSN
+		appendStreamEvents(t, m, &lsn, logentry.StreamID(sid), 200)
+
+		var targetID [16]byte
+		targetID[0] = 0xff // sorts last in StreamSchedByID so Step 1 stops before it
+		for i := 0; i < schedCount; i += 4000 {
+			end := min(schedCount, i+4000)
+			muts := make([]logentry.Mutation, 0, end-i+3)
+			for j := i; j < end; j++ {
+				var eid [16]byte
+				pos := uint64(100)
+				if j == schedCount-1 {
+					eid = targetID
+					pos = targetPos
+				} else {
+					eid[12] = byte(j >> 24)
+					eid[13] = byte(j >> 16)
+					eid[14] = byte(j >> 8)
+					eid[15] = byte(j)
+				}
+				k, err := streamkey.StreamSchedByIDKey(sid, tn, eid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				val := streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
+					StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: 1},
+					Seq:            ids.StreamSeq(j + 1),
+				})
+				muts = append(muts, logentry.TablePut{Key: k, Value: val})
+			}
+			if i == 0 {
+				schedMeta := streamkey.StreamShardSchedKey(sid, 1000, 1)
+				muts = append(muts,
+					logentry.TablePut{Key: streamkey.StreamShardMinPosKey(sid, ids.StreamPos(targetPos), streamkey.StreamOwnerTenant), Value: part},
+					logentry.TablePut{Key: schedMeta, Value: part},
+				)
+			}
+			lsn++
+			applyEntry(t, m, lsn, muts)
+		}
+
+		cache := newHeldCache(sid, false, 0, 0, 200)
+		// Step 1 scans scheduled keys up to scatteredScanBudget and stops before targetID.
+		v1, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := scanHeldStep(viewReader{scan: v1.Scan, get: v1.Get}, cache, nil, scatteredScanBudget); err != nil {
+			_ = v1.Close()
+			t.Fatal(err)
+		}
+		if err := v1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cache.phase != phaseScheduled {
+			t.Fatalf("after step 1 phase = %d, want phaseScheduled", cache.phase)
+		}
+		if cache.isHeld(targetPos) {
+			t.Fatalf("step 1 unexpectedly saw targetPos %d before promotion", targetPos)
+		}
+
+		// Promote targetPos from StreamSchedByID to StreamBySeq between Views.
+		targetSchedKey, err := streamkey.StreamSchedByIDKey(sid, tn, targetID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetSeqKey, err := streamkey.StreamBySeqKey(sid, tn, ids.StreamSeq(schedCount))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.TableDelete{Key: targetSchedKey},
+			logentry.TablePut{
+				Key:   targetSeqKey,
+				Value: streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(targetPos), Size: 1}}),
+			},
+		})
+
+		for steps := 0; cache.phase != phaseDone && steps < 10; steps++ {
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := scanHeldStep(viewReader{scan: v.Scan, get: v.Get}, cache, nil, scatteredScanBudget); err != nil {
+				_ = v.Close()
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cache.phase != phaseDone {
+			t.Fatalf("scan did not reach phaseDone (phase=%d)", cache.phase)
+		}
+		if !cache.isHeld(targetPos) {
+			t.Fatalf("promoted live position %d was missed across Views", targetPos)
+		}
+		if cache.isHeld(deadNeighbor) {
+			t.Fatalf("unheld neighbor %d was falsely marked held", deadNeighbor)
+		}
+	})
+}
+
+func TestRetireScatteredHeldPairMoveAcrossViews(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const sid = ids.ObjectID(16)
+		const cid = ids.ObjectID(100)
+		const chunkEnd = uint64(65536)
+		const targetPos = chunkEnd - 5
+		tn := keyspace.ForTenant(1, "move")
+		part, err := streamkey.EncodeStreamTenantPart(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lsn logentry.LSN
+		for i := uint64(0); i < chunkEnd-100; i += 4000 {
+			end := min(chunkEnd-100, i+4000)
+			muts := make([]logentry.Mutation, 0, end-i+2)
+			for p := i; p < end; p++ {
+				k, err := consumerkey.ConsumerHeldPosKey(cid, tn, consumerkey.HeldByDLQ, ids.StreamPos(p))
+				if err != nil {
+					t.Fatal(err)
+				}
+				muts = append(muts, logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerHeldCount(1)})
+			}
+			if i == 0 {
+				muts = append(muts, logentry.TablePut{Key: streamkey.StreamShardMinPosKey(sid, 0, streamkey.StreamOwnerConsumer(cid)), Value: part})
+			}
+			lsn++
+			applyEntry(t, m, lsn, muts)
+		}
+		outKey, err := consumerkey.ConsumerHeldPosKey(cid, tn, consumerkey.HeldByOutOfStream, ids.StreamPos(targetPos))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dlqKey, err := consumerkey.ConsumerHeldPosKey(cid, tn, consumerkey.HeldByDLQ, ids.StreamPos(targetPos))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.TablePut{Key: outKey, Value: consumerkey.EncodeConsumerHeldCount(1)},
+		})
+
+		cache := newHeldCache(sid, false, 0, 0, chunkEnd)
+		cache.phase = phaseHeld
+		// Step 1 stops at dlqLimit = scatteredScanBudget/2, before targetPos.
+		v1, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := scanHeldStep(viewReader{scan: v1.Scan, get: v1.Get}, cache, []ids.ObjectID{cid}, scatteredScanBudget); err != nil {
+			_ = v1.Close()
+			t.Fatal(err)
+		}
+		if err := v1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cache.phase != phaseHeld || cache.isHeld(targetPos) {
+			t.Fatalf("after step 1 phase=%d isHeld(%d)=%t, want phaseHeld and false", cache.phase, targetPos, cache.isHeld(targetPos))
+		}
+
+		// Move targetPos from OutOfStream to DLQ between Views.
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.TableDelete{Key: outKey},
+			logentry.TablePut{Key: dlqKey, Value: consumerkey.EncodeConsumerHeldCount(1)},
+		})
+
+		for steps := 0; cache.phase != phaseDone && steps < 10; steps++ {
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := scanHeldStep(viewReader{scan: v.Scan, get: v.Get}, cache, []ids.ObjectID{cid}, scatteredScanBudget); err != nil {
+				_ = v.Close()
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cache.phase != phaseDone || !cache.isHeld(targetPos) {
+			t.Fatalf("after moveHold across Views: phase=%d isHeld(%d)=%t, want phaseDone and true", cache.phase, targetPos, cache.isHeld(targetPos))
+		}
+	})
+}
+
+func TestRetireScatteredQueueRedriveRestartsScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const qid = ids.ObjectID(17)
+		const targetPos = uint64(40)
+		const unsettledCount = 65536 + 10
+		tn := keyspace.ForTenant(1, "q")
+		part, err := streamkey.EncodeStreamTenantPart(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lsn logentry.LSN
+		for i := 0; i < unsettledCount; i += 4000 {
+			end := min(unsettledCount, i+4000)
+			muts := make([]logentry.Mutation, 0, end-i+3)
+			for j := i; j < end; j++ {
+				// Leave seq=1 free for the redriven event so it lands behind innerResume.
+				k, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, ids.StreamSeq(j+2))
+				if err != nil {
+					t.Fatal(err)
+				}
+				muts = append(muts, logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: 100})})
+			}
+			if i == 0 {
+				dlqKey, err := consumerkey.ConsumerHeldPosKey(qid, tn, consumerkey.HeldByDLQ, ids.StreamPos(targetPos))
+				if err != nil {
+					t.Fatal(err)
+				}
+				muts = append(muts,
+					logentry.TablePut{Key: streamkey.StreamShardMinPosKey(qid, ids.StreamPos(targetPos), streamkey.StreamOwnerConsumer(qid)), Value: part},
+					logentry.TablePut{Key: consumerkey.ConsumerShardMetaKey(qid), Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{})},
+					logentry.TablePut{Key: dlqKey, Value: consumerkey.EncodeConsumerHeldCount(1)},
+				)
+			}
+			lsn++
+			applyEntry(t, m, lsn, muts)
+		}
+
+		cache := newHeldCache(qid, true, 0, 0, 200)
+		// Step 1 records queueRedriven=0 and stops inside phaseLive before finishing BandInStream.
+		v1, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := scanHeldStep(viewReader{scan: v1.Scan, get: v1.Get}, cache, []ids.ObjectID{qid}, scatteredScanBudget); err != nil {
+			_ = v1.Close()
+			t.Fatal(err)
+		}
+		if err := v1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cache.phase != phaseLive || cache.isHeld(targetPos) {
+			t.Fatalf("before redrive: phase=%d isHeld(%d)=%t, want phaseLive and false", cache.phase, targetPos, cache.isHeld(targetPos))
+		}
+
+		// Simulate Queue DLQ redrive behind innerResume (seq=1): move targetPos
+		// from HeldByDLQ back into BandInStream and bump ConsumerShardMeta.RedrivenCount.
+		dlqKey, err := consumerkey.ConsumerHeldPosKey(qid, tn, consumerkey.HeldByDLQ, ids.StreamPos(targetPos))
+		if err != nil {
+			t.Fatal(err)
+		}
+		unsettledKey, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.TableDelete{Key: dlqKey},
+			logentry.TablePut{Key: unsettledKey, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(targetPos)})},
+			logentry.TablePut{Key: consumerkey.ConsumerShardMetaKey(qid), Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{RedrivenCount: 1})},
+		})
+
+		for steps := 0; cache.phase != phaseDone && steps < 10; steps++ {
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := scanHeldStep(viewReader{scan: v.Scan, get: v.Get}, cache, []ids.ObjectID{qid}, scatteredScanBudget); err != nil {
+				_ = v.Close()
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cache.phase != phaseDone || !cache.isHeld(targetPos) {
+			t.Fatalf("after queue redrive across Views: phase=%d isHeld(%d)=%t, want phaseDone and true", cache.phase, targetPos, cache.isHeld(targetPos))
 		}
 	})
 }

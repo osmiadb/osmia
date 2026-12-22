@@ -316,21 +316,38 @@ func (v *Views) reclaim() error {
 
 // MaintainStreams runs tail rotation, ready removals, and erasure/compaction
 // rewrites on the Stream layer. It returns a zero result when m has no Stream
-// layer or has stopped.
+// layer, has stopped, or is installing a snapshot. It holds the releasing
+// count so InstallSnapshot waits before closing the Stream layer.
 func (m *Machine) MaintainStreams() (stream.MaintenanceResult, error) {
 	m.views.mu.Lock()
-	streams, durable, stopped := m.views.streams, m.views.durable, m.views.stopped
+	streams, durable, stopped, installing := m.views.streams, m.views.durable, m.views.stopped, m.views.installing
+	if streams == nil || stopped != nil || installing {
+		m.views.mu.Unlock()
+		return stream.MaintenanceResult{}, nil
+	}
+	m.views.releasing++
 	minOpen := logentry.LSN(math.MaxUint64)
 	if len(m.views.pins) > 0 {
 		minOpen = slices.Sorted(maps.Keys(m.views.pins))[0]
 	}
 	m.views.mu.Unlock()
-	if streams == nil || stopped != nil {
-		return stream.MaintenanceResult{}, nil
-	}
+	defer func() {
+		m.views.mu.Lock()
+		m.views.releasing--
+		m.views.cond.Broadcast()
+		m.views.mu.Unlock()
+	}()
 	commitStage(StageBeforeStreamReclaim)
 	res, err := streams.Maintain(durable, minOpen)
 	if err != nil {
+		if errors.Is(err, stream.ErrClosed) {
+			m.views.mu.Lock()
+			gone := m.views.stopped != nil || m.views.installing || m.views.streams != streams
+			m.views.mu.Unlock()
+			if gone {
+				return stream.MaintenanceResult{}, nil
+			}
+		}
 		err = fmt.Errorf("maintain the stream layer: %w", err)
 		if !errors.Is(err, stream.ErrClosed) && m.views.onBroken != nil {
 			m.views.onBroken(err)

@@ -42,7 +42,7 @@ var ErrMissingData = errors.New("a stream does not hold the events that a sync m
 // does. It also removes each segment whose positions are all deleted,
 // including a tail segment that sealed before a crash: such a segment retired
 // before the crash, and Reclaim did not remove it yet. A crash can leave all
-// these, so Open would refuse the store without the cut. Cut syncs what it
+// these, so Open would refuse the store without the cut. Cut syncs what it changes. A segment
 // that Reclaim removed before the crash can be missing: its positions are
 // all deleted.
 //

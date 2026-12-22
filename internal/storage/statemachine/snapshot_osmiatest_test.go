@@ -532,3 +532,41 @@ func TestAFailedSnapshotRemovesNoFileAfterOnBroken(t *testing.T) {
 		t.Errorf("the Machine changed the disk %d times after OnBroken, want 0", n)
 	}
 }
+
+func TestInstallSnapshotWaitsForMaintainStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src, _ := buildSource(t, vfs.NewMem())
+		snap := takeSnapshot(t, src)
+		dst, _ := buildLagging(t, vfs.NewMem())
+
+		gate := newStageGate(statemachine.StageBeforeStreamReclaim)
+		statemachine.SetCommitHook(gate.hook)
+		defer statemachine.SetCommitHook(nil)
+		gate.armed.Store(true)
+
+		var installed atomic.Bool
+		err := testworkers.Start(3, func(i int) error {
+			switch i {
+			case 0:
+				_, err := dst.MaintainStreams()
+				return err
+			case 1:
+				<-gate.entered
+				err := dst.InstallSnapshot(snap)
+				installed.Store(true)
+				return err
+			}
+			<-gate.entered
+			synctest.Wait()
+			if installed.Load() {
+				close(gate.release)
+				return errors.New("InstallSnapshot returned while MaintainStreams held the stream layer")
+			}
+			close(gate.release)
+			return nil
+		}).Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}

@@ -718,5 +718,4 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 			}
 		})
 	})
->>>>>>> 6a91384a (Address R1 audit findings for stream .seg erasure and scattered retirement (#1638))
 }

@@ -17,10 +17,22 @@
 //   - diff_pending ({Cursor, NeedsPass}) drives bounded scattered retirement:
 //     each step reads diff_pending at View.LSN() with an explicit OCC read/write
 //     guard on diffPendingKey so concurrent TRUNCATE/PURGE/DROP CONSUMER
-//     commits abort instead of dropping NeedsPass. A per-shard heldCache builds
-//     the sorted held positions once per pass on a committed step past 0
-//     (invalidated at Cursor 0, NeedsPass restart, end growth past passEnd,
-//     completion, and ResetShard) so multi-window passes stay linear.
+//     commits abort instead of dropping NeedsPass. A per-shard heldCache holds
+//     a chunk bitset (<= 512 KiB covering up to 4,194,304 positions, sized to
+//     the actual chunk width) and scans at most 65,536 KV keys per step across
+//     separate Views so multi-window passes stay linear without unbounded
+//     memory or long-lived Views. Each chunk scan proceeds strictly in forward
+//     state-transition order: (1) StreamSchedByID, (2) StreamBySeq for Streams
+//     or ConsumerUnsettled(BandInStream) for Queues, and (3) ConsumerHeldPos
+//     (HeldByDLQ and HeldByOutOfStream scanned in lockstep per consumer and
+//     tenant, walking immutable consumer ID and tenant order). That order
+//     prevents concurrent promotion (1 -> 2), max_age expiry while in-flight
+//     (2 -> 3), dead-lettering (2 -> 3), and bidirectional DLQ/out-of-stream
+//     hold moves from hiding a live event; for Queues, ConsumerShardMeta's
+//     RedrivenCount is re-checked at the end of phase 3 to restart on a
+//     concurrent DLQ redrive back into BandInStream. The cache is cleared on
+//     !HasLeader(), ResetShard, chunk or pass completion, and OCC abort or
+//     BuildAgain.
 //   - shardRetire calls SyncDrops before scanning each shard so dropped
 //     Streams, Queues, Consumers, and Schedules propagate with retry even
 //     without subsequent writes.
@@ -119,7 +131,7 @@ type shardState struct {
 	nextTransition atomic.Int64
 	noted          atomic.Int64
 	resetGen       atomic.Uint64
-	held           *heldCache
+	held           atomic.Pointer[heldCache]
 }
 
 func (s *shardState) transitionAt() int64 {
@@ -214,6 +226,7 @@ func (r *Runner) ResetShard(shardID ids.ShardID) {
 		st.nextTransition.Store(noTransition)
 		st.noted.Store(noTransition)
 		st.resetGen.Add(1)
+		st.held.Store(nil)
 	}
 	r.streamDefs.reset()
 	r.WakeErase()
@@ -300,9 +313,10 @@ func ShardStats(v *statemachine.View, id ids.ObjectID) (streamkey.StreamShardSta
 }
 
 type eventObject struct {
-	id      catalog.ObjectID
-	isQueue bool
-	maxAge  opt.Val[ids.DurationMicros]
+	id        catalog.ObjectID
+	isQueue   bool
+	maxAge    opt.Val[ids.DurationMicros]
+	consumers []ids.ObjectID
 }
 
 type streamCatalog struct {
@@ -343,15 +357,19 @@ func (c *streamCatalog) load(v *statemachine.View) (defs, retireDefs []eventObje
 	}
 	defs = make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
-		defs = append(defs, eventObject{id: d.Def.ID, maxAge: d.Def.MaxAge})
+		cids := make([]ids.ObjectID, len(d.Def.Consumers))
+		for i, c := range d.Def.Consumers {
+			cids[i] = c.ID
+		}
+		defs = append(defs, eventObject{id: d.Def.ID, maxAge: d.Def.MaxAge, consumers: cids})
 	}
 	for _, q := range queues {
-		defs = append(defs, eventObject{id: q.Def.ID, isQueue: true})
+		defs = append(defs, eventObject{id: q.Def.ID, isQueue: true, consumers: []ids.ObjectID{q.Def.ID}})
 	}
 	retireDefs = make([]eventObject, len(defs), len(defs)+len(schedules))
 	copy(retireDefs, defs)
 	for _, s := range schedules {
-		retireDefs = append(retireDefs, eventObject{id: s.Def.ID, isQueue: true})
+		retireDefs = append(retireDefs, eventObject{id: s.Def.ID, isQueue: true, consumers: []ids.ObjectID{s.Def.ID}})
 	}
 	c.version, c.read, c.defs, c.retireDefs = v.CatalogVersion(), true, defs, retireDefs
 	return defs, retireDefs, nil
@@ -609,6 +627,7 @@ func (r *Runner) retireStep(ctx context.Context) (background.Next, error) {
 func (r *Runner) shardRetire(ctx context.Context, st *shardState) (bool, error) {
 	sh := st.shard
 	if !sh.HasLeader() {
+		st.held.Store(nil)
 		return false, nil
 	}
 	if err := r.syncDrops(ctx, sh.ID); err != nil {
@@ -664,7 +683,7 @@ func (r *Runner) retireFirst(ctx context.Context, st *shardState, v *statemachin
 			return true, r.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges, Erase: true}, w)
 		}
 	}
-	st.held = nil
+	st.held.Store(nil)
 	return false, nil
 }
 

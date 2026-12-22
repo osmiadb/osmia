@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -263,7 +264,6 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 				sh.applyMu.Lock()
 				return sh.applyMu.Unlock
 			},
-			FreeSpace: shardFreeSpace(o, sh.id),
 		}
 	}
 	n.diskMon = diskmon.New(diskmon.Config{

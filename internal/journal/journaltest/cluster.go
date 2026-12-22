@@ -101,8 +101,14 @@ type Cluster struct {
 	order []*Group
 	// stepped is closed, and replaced, at the end of each event.
 	stepped chan struct{}
-	closed  bool
-	trace   bytes.Buffer
+	// settled is closed, and replaced, when the driver finishes synctest.Wait
+	// for a caller of waitSettled. It is closed without replacement when the
+	// driver returns.
+	settled chan struct{}
+	// wantSettle reports that a caller waits on settled.
+	wantSettle bool
+	closed     bool
+	trace      bytes.Buffer
 	// deferred holds the lines of the trace from the goroutines of Run. The
 	// next event adds them in sorted order, so the trace does not depend on
 	// which goroutine ran first.
@@ -136,6 +142,7 @@ func NewCluster(cfg ClusterConfig) *Cluster {
 		clocks:  map[sim.NodeID]*sim.NodeClock{},
 		groups:  map[string]*Group{},
 		stepped: make(chan struct{}),
+		settled: make(chan struct{}),
 		driven:  make(chan struct{}),
 	}
 	for i := 1; i <= cfg.Nodes; i++ {
@@ -158,15 +165,28 @@ func (c *Cluster) Now() time.Duration { return c.s.Now() }
 // that moved the virtual time, it sleeps for the same time, so the clock of
 // the bubble, which the contexts of the test use, follows the virtual time.
 func (c *Cluster) drive() {
-	defer close(c.driven)
+	defer func() {
+		c.mu.Lock()
+		close(c.settled)
+		c.mu.Unlock()
+		close(c.driven)
+	}()
 	for {
 		synctest.Wait()
 		c.mu.Lock()
 		closed := c.closed
-		c.mu.Unlock()
 		if closed || c.s.Now() > c.cfg.Horizon {
+			c.mu.Unlock()
 			return
 		}
+		if c.wantSettle {
+			c.wantSettle = false
+			close(c.settled)
+			c.settled = make(chan struct{})
+			c.mu.Unlock()
+			continue
+		}
+		c.mu.Unlock()
 		before := c.s.Now()
 		if !c.s.Step() {
 			return
@@ -382,14 +402,30 @@ func (c *Cluster) Within(ctx context.Context, d time.Duration) (context.Context,
 	}
 }
 
+// waitSettled waits until the driver has observed every other goroutine of
+// the bubble durably blocked, without stepping the Scheduler. It returns at
+// once after the driver returned.
+func (c *Cluster) waitSettled() {
+	c.mu.Lock()
+	c.wantSettle = true
+	s := c.settled
+	c.mu.Unlock()
+	<-s
+}
+
 // WaitUntil waits until cond reports true. It calls cond without a lock of
-// c, before each step of the simulation, so cond can call the methods of
-// the Logs and of c. It returns the cause of the end of ctx when ctx ends
-// first.
+// c, after every other goroutine of the bubble is durably blocked, on entry
+// and after each step of the simulation, so cond can call the methods of the
+// Logs and of c and sees a settled state. It returns the cause of the end
+// of ctx when ctx ends first.
 func (c *Cluster) WaitUntil(ctx context.Context, cond func() bool) error {
 	for {
+		c.waitSettled()
 		if cond() {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		c.mu.Lock()
 		ch := c.stepped
@@ -397,10 +433,6 @@ func (c *Cluster) WaitUntil(ctx context.Context, cond func() bool) error {
 		//detcheck:allow the wait ends at the next step or at the end of ctx, and either end checks cond again
 		select {
 		case <-ctx.Done():
-			if cond() {
-				return nil
-			}
-			return context.Cause(ctx)
 		case <-ch:
 		}
 	}

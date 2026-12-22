@@ -3,6 +3,8 @@ package harness
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"io/fs"
 	"net/http"
@@ -448,5 +450,124 @@ func TestAuthGrantRenamePassesTX2AndOP1(t *testing.T) {
 	}
 	if !sawGrantMove {
 		t.Fatalf("expected committed rename entry with both 0x0e delete and put")
+	}
+}
+
+func TestAuthTokenLifecyclePassesTX2AndOP1(t *testing.T) {
+	if !*processesFlag {
+		t.Skip("pass -processes to run real server token lifecycle test")
+	}
+	const (
+		seed     Seed = 1
+		roleName      = "auth_tok_role"
+		tokA          = "auth_tok_a"
+		tokTT         = "auth_tok_tt"
+	)
+	shaHex := func(label string) string {
+		sum := sha256.Sum256([]byte(label))
+		return hex.EncodeToString(sum[:])
+	}
+	ddlBatch := func(marker int64, sqls ...string) workload.TxOp {
+		steps := make([]history.Step, len(sqls))
+		for i, sql := range sqls {
+			steps[i] = history.Step{SQL: sql}
+		}
+		return workload.TxOp{
+			Tenant:           "",
+			FenceToken:       "",
+			MinLatestCatalog: false,
+			Planned:          false,
+			Body: workload.ExecuteTxBody{
+				Mode:        workload.BatchReadWrite(),
+				Steps:       steps,
+				Emits:       nil,
+				Settlements: nil,
+				Idempotency: opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(marker), TTLSeconds: 0}),
+				Limit:       0,
+				Cut:         opt.None[workload.BatchCut](),
+				Sched:       opt.None[workload.SchedFill](),
+			},
+		}
+	}
+	d1 := shaHex("auth-token-lifecycle-1")
+	d2 := shaHex("auth-token-lifecycle-2")
+	d3 := shaHex("auth-token-lifecycle-3")
+	d4 := shaHex("auth-token-lifecycle-4")
+	d5 := shaHex("auth-token-lifecycle-5")
+	dir := t.TempDir()
+	run := serverRun{
+		seed:     seed,
+		authSeed: opt.Some(uint64(seed)),
+		serial:   false,
+		waits:    true,
+		lives:    []serverLife{{}},
+		restart: func(ctx context.Context, s scriptServer, life int) error {
+			ops := []workload.TxOp{
+				ddlBatch(authRunMarkers+20, "CREATE ROLE "+roleName),
+				ddlBatch(authRunMarkers+21, "CREATE TOKEN "+tokA+" WITH (role = '"+roleName+"', sha256 = '"+d1+"')"),
+				ddlBatch(authRunMarkers+22, "CREATE TOKEN IF NOT EXISTS "+tokA+" WITH (role = '"+roleName+"', sha256 = '"+d5+"')"),
+				ddlBatch(authRunMarkers+23, "ALTER TOKEN "+tokA+" SET (sha256 = '"+d2+"')"),
+				ddlBatch(authRunMarkers+24, "DROP TOKEN "+tokA),
+				ddlBatch(authRunMarkers+25,
+					"CREATE TOKEN "+tokTT+" WITH (role = '"+roleName+"', sha256 = '"+d3+"')",
+					"DROP TOKEN "+tokTT,
+					"CREATE TOKEN "+tokTT+" WITH (role = '"+roleName+"', sha256 = '"+d4+"')",
+					"DROP TOKEN "+tokTT,
+				),
+			}
+			return sendAll(ctx, s.addr, history.EntryGRPC, s.auth, life, s.worker, ops, s.rec)
+		},
+	}
+	res := &Result{Seed: seed, LogLayer: ServerLogLayer}
+	if _, err := runServerRun(t.Context(), run, dir, res); err != nil {
+		t.Fatalf("runServerRun: %v", err)
+	}
+	if len(res.Violations) > 0 {
+		t.Fatalf("token lifecycle run produced %d violations: %+v", len(res.Violations), res.Violations)
+	}
+	var sawCreateWithCounter, sawAlter, sawDrop, sawDoubleCreateDrop bool
+	for _, cm := range res.Commits {
+		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+		if err != nil {
+			t.Fatalf("DecodeEntry(LSN %d): %v", cm.LSN, err)
+		}
+		var hasCounter bool
+		var tokPut, tokDel, hashPut, hashDel int
+		for _, m := range e.Mutations {
+			switch m := m.(type) {
+			case logentry.TablePut:
+				switch {
+				case bytes.HasPrefix(m.Key, keys.IdCounter.Tag()):
+					hasCounter = true
+				case bytes.HasPrefix(m.Key, keys.Token.Tag()):
+					tokPut++
+				case bytes.HasPrefix(m.Key, keys.TokenHash.Tag()):
+					hashPut++
+				}
+			case logentry.TableDelete:
+				switch {
+				case bytes.HasPrefix(m.Key, keys.Token.Tag()):
+					tokDel++
+				case bytes.HasPrefix(m.Key, keys.TokenHash.Tag()):
+					hashDel++
+				}
+			}
+		}
+		if hasCounter && tokPut == 1 && hashPut == 1 && tokDel == 0 && hashDel == 0 {
+			sawCreateWithCounter = true
+		}
+		if tokPut == 1 && hashPut == 1 && tokDel == 0 && hashDel == 1 {
+			sawAlter = true
+		}
+		if tokPut == 0 && hashPut == 0 && tokDel == 1 && hashDel == 1 {
+			sawDrop = true
+		}
+		if hasCounter && tokPut == 0 && hashPut == 0 && tokDel == 2 && hashDel == 2 {
+			sawDoubleCreateDrop = true
+		}
+	}
+	if !sawCreateWithCounter || !sawAlter || !sawDrop || !sawDoubleCreateDrop {
+		t.Fatalf("missing expected token commits: createWithCounter=%t alter=%t drop=%t doubleCreateDrop=%t",
+			sawCreateWithCounter, sawAlter, sawDrop, sawDoubleCreateDrop)
 	}
 }

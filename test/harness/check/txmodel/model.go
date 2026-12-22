@@ -57,12 +57,13 @@ type Model struct {
 	// schedules holds the object ID of the Schedule of each name of the
 	// namespace public.
 	schedules map[string]catalog.ObjectID
-	// tokens maps each committed token object ID (0x0f) to its TokenRecord,
-	// tokenIDs maps each committed token name to its object ID, and
-	// authTokensSeen reports whether any 0x0f write or delete was applied.
-	tokens         map[ids.ObjectID]catalog.TokenRecord
-	tokenIDs       map[string]ids.ObjectID
-	authTokensSeen bool
+	// roles, grants, tokens, tokenIDs, and tokenHashes hold the committed auth
+	// catalog state (0x0d, 0x0e, 0x0f, and 0x11) applied from ch.Auth.
+	roles       map[string]catalog.RoleRecord
+	grants      map[authGrantEntry]bool
+	tokens      map[ids.ObjectID]catalog.TokenRecord
+	tokenIDs    map[string]ids.ObjectID
+	tokenHashes map[[32]byte]ids.ObjectID
 	// renames are the renames of the tables and of the columns that the
 	// committed entries made, in their order.
 	renames []sqlmodel.Rename
@@ -145,27 +146,29 @@ func (v *TableVersion) rowsOf(layout sqlmodel.TenantLayout, tn string) []sqlmode
 // NewModel returns an empty Model under layout.
 func NewModel(layout sqlmodel.TenantLayout) *Model {
 	return &Model{
-		layout:         layout,
-		tables:         map[catalog.ObjectID]*catalog.Table{},
-		names:          map[string]catalog.ObjectID{},
-		types:          map[catalog.ObjectID]*catalog.NominalType{},
-		typeNames:      map[string]catalog.ObjectID{},
-		rows:           map[catalog.ObjectID]map[string]StoredRow{},
-		keys:           map[catalog.ObjectID]map[string]string{},
-		versions:       map[string][]*TableVersion{},
-		catalogs:       map[logentry.LSN]*sqlmodel.Catalog{},
-		fwdChunks:      map[string][]byte{},
-		streams:        map[string]catalog.ObjectID{},
-		streamDefs:     map[catalog.ObjectID]*catalog.Stream{},
-		schedules:      map[string]catalog.ObjectID{},
-		tokens:         map[ids.ObjectID]catalog.TokenRecord{},
-		tokenIDs:       map[string]ids.ObjectID{},
-		authTokensSeen: false,
-		renames:        nil,
-		linkedTo:       map[catalog.ObjectID]map[catalog.ObjectID]bool{},
-		named:          map[catalog.ObjectID]map[string]bool{},
-		ids:            map[string]map[catalog.ObjectID]bool{},
-		cat:            sqlmodel.NewCatalog(layout),
+		layout:      layout,
+		tables:      map[catalog.ObjectID]*catalog.Table{},
+		names:       map[string]catalog.ObjectID{},
+		types:       map[catalog.ObjectID]*catalog.NominalType{},
+		typeNames:   map[string]catalog.ObjectID{},
+		rows:        map[catalog.ObjectID]map[string]StoredRow{},
+		keys:        map[catalog.ObjectID]map[string]string{},
+		versions:    map[string][]*TableVersion{},
+		catalogs:    map[logentry.LSN]*sqlmodel.Catalog{},
+		fwdChunks:   map[string][]byte{},
+		streams:     map[string]catalog.ObjectID{},
+		streamDefs:  map[catalog.ObjectID]*catalog.Stream{},
+		schedules:   map[string]catalog.ObjectID{},
+		roles:       map[string]catalog.RoleRecord{},
+		grants:      map[authGrantEntry]bool{},
+		tokens:      map[ids.ObjectID]catalog.TokenRecord{},
+		tokenIDs:    map[string]ids.ObjectID{},
+		tokenHashes: map[[32]byte]ids.ObjectID{},
+		renames:     nil,
+		linkedTo:    map[catalog.ObjectID]map[catalog.ObjectID]bool{},
+		named:       map[catalog.ObjectID]map[string]bool{},
+		ids:         map[string]map[catalog.ObjectID]bool{},
+		cat:         sqlmodel.NewCatalog(layout),
 	}
 }
 
@@ -796,32 +799,7 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		m.streams[name] = ch.StreamNames[name]
 	}
 	for _, aw := range ch.Auth {
-		if classifyAuthKey(aw.Key) != authKeyToken {
-			continue
-		}
-		m.authTokensSeen = true
-		id, err := catalog.DecodeTokenKey(aw.Key)
-		if err != nil {
-			continue
-		}
-		if aw.Deleted {
-			if prev, ok := m.tokens[id]; ok {
-				if m.tokenIDs[prev.Name.String()] == id {
-					delete(m.tokenIDs, prev.Name.String())
-				}
-				delete(m.tokens, id)
-			}
-			continue
-		}
-		rec, err := catalog.DecodeTokenRecord(aw.Value)
-		if err != nil {
-			continue
-		}
-		if prev, ok := m.tokens[id]; ok && prev.Name != rec.Name && m.tokenIDs[prev.Name.String()] == id {
-			delete(m.tokenIDs, prev.Name.String())
-		}
-		m.tokens[id] = rec
-		m.tokenIDs[rec.Name.String()] = id
+		m.applyAuthWrite(aw)
 	}
 	for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
 		m.schedules[name] = ch.ScheduleNames[name]

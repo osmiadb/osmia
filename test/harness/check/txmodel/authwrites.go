@@ -2,16 +2,21 @@ package txmodel
 
 import (
 	"cmp"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // authGrantTarget identifies the target of a 0x0e grant record by kind,
@@ -28,47 +33,183 @@ type authGrantEntry struct {
 	target    authGrantTarget
 }
 
-type rolePriv struct {
-	role string
-	priv authz.Privilege
+// tokenIdentity is a comparable value wrapping a sealed reference to either a
+// committed token (known ObjectID in Model) or a token created within the
+// current batch (whose ObjectID is allocated by the server's id_counter).
+type tokenIdentity struct {
+	id tokenID
 }
 
-// grantChain records the rename path of a pre-batch grant target across RENAME,
-// DROP, and REVOKE statements in one batch so intermediate write-buffer delete
-// tombstones are accepted only when the chain accounts for them.
-type grantChain struct {
-	orig          authGrantTarget
-	intermediates map[authGrantTarget]bool
-	current       authGrantTarget
-	dropped       bool
-	revoked       map[rolePriv]bool
+type tokenID interface {
+	tokenID()
 }
 
-// authExpect tracks the exact set of 0x0d..0x11 auth catalog mutations
-// explained by the statements that a BatchRun has executed, mirroring the
-// last-write-wins tombstone semantics of the transaction write buffer.
+type committedTokenID ids.ObjectID
+type freshTokenID uint64
+
+func (committedTokenID) tokenID() {}
+func (freshTokenID) tokenID()     {}
+
+func committedToken(id ids.ObjectID) tokenIdentity { return tokenIdentity{id: committedTokenID(id)} }
+func freshToken(seq uint64) tokenIdentity          { return tokenIdentity{id: freshTokenID(seq)} }
+
+type tokenSpec struct {
+	name       authz.TokenName
+	role       authz.RoleName
+	digest     authz.TokenDigest
+	expiresAt  opt.Val[time.Time]
+	generation authz.TokenGeneration
+}
+
+type authTokenState struct {
+	id   tokenIdentity
+	spec tokenSpec
+}
+
+// authExpect maintains an exact in-batch overlay on top of Model's committed
+// auth catalog state (0x0d..0x11) and tracks the last-write-wins write buffer
+// matching internal/queryprocessor/ddl/auth.go and txn/buffer.go.
+//
+// Each *Writes map records a key touched in the batch: Some(v) is a Put and
+// None() is a Delete tombstone. For grantWrites, true is a Put and false is a
+// Delete tombstone.
 type authExpect struct {
-	rolePuts         map[string]bool
-	roleDeletes      map[string]bool
-	grantRoleDeletes map[string]bool
-	grantPuts        map[authGrantEntry]bool
-	grantDeletes     map[authGrantEntry]bool
-	// droppedTargets records pre-batch object targets dropped directly without
-	// a preceding rename chain in this batch.
-	droppedTargets map[authGrantTarget]bool
-	// chains holds rename histories for pre-batch object targets in statement
-	// order; liveChain indexes non-dropped chains by their current live name.
-	chains    []*grantChain
-	liveChain map[authGrantTarget]*grantChain
-	// fresh marks targets created in this batch that have no pre-batch grants.
-	fresh                map[authGrantTarget]bool
-	tokenPuts            map[string]bool
-	tokenAlters          map[string]bool
-	tokenAlterRotations  map[string]int
-	rotatedDropCount     int
-	droppedTokenIDs      map[ids.ObjectID]bool
-	droppedTokenDigests  map[[32]byte]bool
-	unresolvedTokenDrops map[string]bool
+	model       *Model
+	initialized bool
+	nextFreshID uint64
+
+	sawCreateToken bool
+
+	roles  map[string]catalog.RoleRecord
+	grants map[authGrantEntry]bool
+	tokens map[string]authTokenState
+	hashes map[[32]byte]tokenIdentity
+
+	roleWrites           map[string]opt.Val[catalog.RoleRecord]
+	grantWrites          map[authGrantEntry]bool
+	committedTokenWrites map[ids.ObjectID]opt.Val[tokenSpec]
+	freshTokenWrites     map[uint64]opt.Val[tokenSpec]
+	hashWrites           map[[32]byte]opt.Val[tokenIdentity]
+}
+
+func newAuthExpect(m *Model) authExpect {
+	return authExpect{
+		model:       m,
+		nextFreshID: 1,
+	}
+}
+
+// HasCreatedToken reports whether any CREATE TOKEN statement ran in the batch,
+// including IF NOT EXISTS no-ops, because execution allocates an ObjectID
+// before checking whether the token name already exists.
+func (e *authExpect) HasCreatedToken() bool { return e.sawCreateToken }
+
+func (e *authExpect) ensureInit() {
+	if e.initialized {
+		return
+	}
+	e.initialized = true
+	if e.model == nil {
+		return
+	}
+	if len(e.model.roles) > 0 {
+		e.roles = maps.Clone(e.model.roles)
+	}
+	if len(e.model.grants) > 0 {
+		e.grants = maps.Clone(e.model.grants)
+	}
+	if len(e.model.tokenIDs) > 0 {
+		e.tokens = make(map[string]authTokenState, len(e.model.tokenIDs))
+		for _, name := range slices.Sorted(maps.Keys(e.model.tokenIDs)) {
+			id := e.model.tokenIDs[name]
+			rec := e.model.tokens[id]
+			e.tokens[name] = authTokenState{
+				id: committedToken(id),
+				spec: tokenSpec{
+					name:       rec.Name,
+					role:       rec.Role,
+					digest:     rec.Digest,
+					expiresAt:  rec.ExpiresAt,
+					generation: rec.Generation,
+				},
+			}
+		}
+	}
+	if len(e.model.tokenHashes) > 0 {
+		e.hashes = make(map[[32]byte]tokenIdentity, len(e.model.tokenHashes))
+		for _, sum := range slices.SortedFunc(maps.Keys(e.model.tokenHashes), compareDigest) {
+			e.hashes[sum] = committedToken(e.model.tokenHashes[sum])
+		}
+	}
+}
+
+// applyAuthWrite applies one committed 0x0d..0x11 write or delete to m.
+func (m *Model) applyAuthWrite(aw AuthWrite) {
+	switch classifyAuthKey(aw.Key) {
+	case authKeyRole:
+		role, err := catalog.DecodeRoleKey(aw.Key)
+		if err != nil {
+			return
+		}
+		if aw.Deleted {
+			delete(m.roles, role.String())
+			return
+		}
+		rec, err := catalog.DecodeRoleRecord(aw.Value)
+		if err != nil {
+			return
+		}
+		m.roles[role.String()] = rec
+	case authKeyGrant:
+		g, err := catalog.DecodeGrantKey(aw.Key)
+		if err != nil {
+			return
+		}
+		ge := authGrantEntry{role: g.Role.String(), privilege: g.Privilege, target: grantTargetFromCatalog(g.Target)}
+		if aw.Deleted {
+			delete(m.grants, ge)
+			return
+		}
+		m.grants[ge] = true
+	case authKeyToken:
+		id, err := catalog.DecodeTokenKey(aw.Key)
+		if err != nil {
+			return
+		}
+		if aw.Deleted {
+			if prev, ok := m.tokens[id]; ok {
+				if m.tokenIDs[prev.Name.String()] == id {
+					delete(m.tokenIDs, prev.Name.String())
+				}
+				delete(m.tokens, id)
+			}
+			return
+		}
+		rec, err := catalog.DecodeTokenRecord(aw.Value)
+		if err != nil {
+			return
+		}
+		if prev, ok := m.tokens[id]; ok && prev.Name != rec.Name && m.tokenIDs[prev.Name.String()] == id {
+			delete(m.tokenIDs, prev.Name.String())
+		}
+		m.tokens[id] = rec
+		m.tokenIDs[rec.Name.String()] = id
+	case authKeyTokenHash:
+		dg, err := catalog.DecodeTokenHashKey(aw.Key)
+		if err != nil {
+			return
+		}
+		if aw.Deleted {
+			delete(m.tokenHashes, dg.Sum())
+			return
+		}
+		hr, err := catalog.DecodeTokenHashRecord(aw.Value)
+		if err != nil {
+			return
+		}
+		m.tokenHashes[dg.Sum()] = hr.TokenID
+	case authKeyIssuer, authKeyOther:
+	}
 }
 
 func schemaOf(name *syntax.ObjectName) string {
@@ -78,116 +219,199 @@ func schemaOf(name *syntax.ObjectName) string {
 	return catalog.PublicName
 }
 
-func (e *authExpect) recordAuthStmt(s syntax.Statement, m *Model) error {
+func (e *authExpect) hasRole(role authz.RoleName) bool {
+	if role.IsBuiltin() {
+		return true
+	}
+	_, ok := e.roles[role.String()]
+	return ok
+}
+
+func (e *authExpect) putRole(rec catalog.RoleRecord) {
+	if e.roles == nil {
+		e.roles = map[string]catalog.RoleRecord{}
+	}
+	if e.roleWrites == nil {
+		e.roleWrites = map[string]opt.Val[catalog.RoleRecord]{}
+	}
+	name := rec.Name.String()
+	e.roles[name] = rec
+	e.roleWrites[name] = opt.Some(rec)
+}
+
+func (e *authExpect) delRole(role authz.RoleName) {
+	if e.roleWrites == nil {
+		e.roleWrites = map[string]opt.Val[catalog.RoleRecord]{}
+	}
+	name := role.String()
+	delete(e.roles, name)
+	e.roleWrites[name] = opt.None[catalog.RoleRecord]()
+}
+
+func (e *authExpect) putGrant(ge authGrantEntry) {
+	if e.grants == nil {
+		e.grants = map[authGrantEntry]bool{}
+	}
+	if e.grantWrites == nil {
+		e.grantWrites = map[authGrantEntry]bool{}
+	}
+	e.grants[ge] = true
+	e.grantWrites[ge] = true
+}
+
+func (e *authExpect) delGrant(ge authGrantEntry) {
+	if e.grantWrites == nil {
+		e.grantWrites = map[authGrantEntry]bool{}
+	}
+	delete(e.grants, ge)
+	e.grantWrites[ge] = false
+}
+
+func (e *authExpect) putTokenWrite(tid tokenIdentity, spec tokenSpec) {
+	switch id := tid.id.(type) {
+	case committedTokenID:
+		if e.committedTokenWrites == nil {
+			e.committedTokenWrites = map[ids.ObjectID]opt.Val[tokenSpec]{}
+		}
+		e.committedTokenWrites[ids.ObjectID(id)] = opt.Some(spec)
+	case freshTokenID:
+		if e.freshTokenWrites == nil {
+			e.freshTokenWrites = map[uint64]opt.Val[tokenSpec]{}
+		}
+		e.freshTokenWrites[uint64(id)] = opt.Some(spec)
+	}
+}
+
+func (e *authExpect) delTokenWrite(tid tokenIdentity) {
+	switch id := tid.id.(type) {
+	case committedTokenID:
+		if e.committedTokenWrites == nil {
+			e.committedTokenWrites = map[ids.ObjectID]opt.Val[tokenSpec]{}
+		}
+		e.committedTokenWrites[ids.ObjectID(id)] = opt.None[tokenSpec]()
+	case freshTokenID:
+		if e.freshTokenWrites == nil {
+			e.freshTokenWrites = map[uint64]opt.Val[tokenSpec]{}
+		}
+		e.freshTokenWrites[uint64(id)] = opt.None[tokenSpec]()
+	}
+}
+
+func (e *authExpect) putHash(sum [32]byte, id tokenIdentity) {
+	if e.hashes == nil {
+		e.hashes = map[[32]byte]tokenIdentity{}
+	}
+	if e.hashWrites == nil {
+		e.hashWrites = map[[32]byte]opt.Val[tokenIdentity]{}
+	}
+	e.hashes[sum] = id
+	e.hashWrites[sum] = opt.Some(id)
+}
+
+func (e *authExpect) delHash(sum [32]byte) {
+	if e.hashWrites == nil {
+		e.hashWrites = map[[32]byte]opt.Val[tokenIdentity]{}
+	}
+	delete(e.hashes, sum)
+	e.hashWrites[sum] = opt.None[tokenIdentity]()
+}
+
+func (e *authExpect) recordAuthStmt(s syntax.Statement) error {
+	e.ensureInit()
 	switch s := s.(type) {
 	case *syntax.CreateRole:
-		e.expectRolePut(s.Name.Name)
+		return e.createRole(s)
 	case *syntax.DropRole:
-		e.expectRoleDelete(s.Name.Name)
+		return e.dropRole(s)
 	case *syntax.Grant:
-		return e.expectGrant(s.Spec, false)
+		return e.applyGrantSpec(s.Spec, false)
 	case *syntax.Revoke:
-		return e.expectGrant(s.Spec, true)
+		return e.applyGrantSpec(s.Spec, true)
 	case *syntax.CreateToken:
-		if e.tokenPuts == nil {
-			e.tokenPuts = map[string]bool{}
-		}
-		e.tokenPuts[s.Name.Name] = true
+		return e.createToken(s)
 	case *syntax.AlterToken:
-		e.expectTokenAlter(s)
+		return e.alterToken(s)
 	case *syntax.DropToken:
-		e.expectTokenDelete(s, m)
+		return e.dropToken(s)
 	default:
 		return fmt.Errorf("unexpected auth statement %T", s)
 	}
+}
+
+func (e *authExpect) createRole(s *syntax.CreateRole) error {
+	role, err := authz.ParseRoleName(s.Name.Name)
+	if err != nil {
+		return err
+	}
+	if e.hasRole(role) {
+		if s.IfNotExists {
+			return nil
+		}
+		return fmt.Errorf("the role %q already exists", role.String())
+	}
+	e.putRole(catalog.RoleRecord{Name: role, BuiltIn: false, MemberOf: nil})
 	return nil
 }
 
-func (e *authExpect) expectTokenAlter(s *syntax.AlterToken) {
-	name := s.Name.Name
-	if e.tokenAlters == nil {
-		e.tokenAlters = map[string]bool{}
+func (e *authExpect) dropRole(s *syntax.DropRole) error {
+	role, err := authz.ParseRoleName(s.Name.Name)
+	if err != nil {
+		return err
 	}
-	e.tokenAlters[name] = true
-	for _, st := range s.Settings {
-		if st.Name != nil && st.Name.Name == "sha256" {
-			if e.tokenAlterRotations == nil {
-				e.tokenAlterRotations = map[string]int{}
-			}
-			e.tokenAlterRotations[name]++
+	if role.IsBuiltin() {
+		return fmt.Errorf("the built-in role %q cannot be dropped", role.String())
+	}
+	if !e.hasRole(role) {
+		if s.IfExists {
+			return nil
+		}
+		return fmt.Errorf("the role %q does not exist", role.String())
+	}
+	for _, name := range slices.Sorted(maps.Keys(e.roles)) {
+		if slices.Contains(e.roles[name].MemberOf, role) {
+			return fmt.Errorf("the role %q is granted to role %q", role.String(), name)
 		}
 	}
-}
-
-func (e *authExpect) expectTokenDelete(s *syntax.DropToken, m *Model) {
-	name := s.Name.Name
-	wasCreated := e.tokenPuts[name]
-	delete(e.tokenPuts, name)
-	delete(e.tokenAlters, name)
-	e.rotatedDropCount += e.tokenAlterRotations[name]
-	delete(e.tokenAlterRotations, name)
-	if !wasCreated && m != nil {
-		if id, ok := m.tokenIDs[name]; ok {
-			rec := m.tokens[id]
-			if e.droppedTokenIDs == nil {
-				e.droppedTokenIDs = map[ids.ObjectID]bool{}
-			}
-			if e.droppedTokenDigests == nil {
-				e.droppedTokenDigests = map[[32]byte]bool{}
-			}
-			e.droppedTokenIDs[id] = true
-			e.droppedTokenDigests[rec.Digest.Sum()] = true
-			return
-		}
-		if s.IfExists && m.authTokensSeen {
-			return
+	for _, name := range slices.Sorted(maps.Keys(e.tokens)) {
+		if e.tokens[name].spec.role == role {
+			return fmt.Errorf("the role %q is used by token %q", role.String(), name)
 		}
 	}
-	if e.unresolvedTokenDrops == nil {
-		e.unresolvedTokenDrops = map[string]bool{}
-	}
-	e.unresolvedTokenDrops[name] = true
-}
-
-func (e *authExpect) expectRolePut(name string) {
-	if e.rolePuts == nil {
-		e.rolePuts = map[string]bool{}
-	}
-	e.rolePuts[name] = true
-	delete(e.roleDeletes, name)
-}
-
-func (e *authExpect) expectRoleDelete(name string) {
-	delete(e.rolePuts, name)
-	if e.roleDeletes == nil {
-		e.roleDeletes = map[string]bool{}
-	}
-	if e.grantRoleDeletes == nil {
-		e.grantRoleDeletes = map[string]bool{}
-	}
-	e.roleDeletes[name] = true
-	e.grantRoleDeletes[name] = true
-	for _, g := range slices.SortedFunc(maps.Keys(e.grantPuts), compareGrantEntry) {
-		if g.role == name {
-			delete(e.grantPuts, g)
-			e.addGrantDelete(g)
+	for _, g := range slices.SortedFunc(maps.Keys(e.grants), compareGrantEntry) {
+		if g.role == role.String() {
+			e.delGrant(g)
 		}
 	}
+	e.delRole(role)
+	return nil
 }
 
-func (e *authExpect) addGrantDelete(entry authGrantEntry) {
-	if e.grantDeletes == nil {
-		e.grantDeletes = map[authGrantEntry]bool{}
-	}
-	e.grantDeletes[entry] = true
-}
-
-func (e *authExpect) expectGrant(spec syntax.GrantSpec, revoke bool) error {
+func (e *authExpect) applyGrantSpec(spec syntax.GrantSpec, revoke bool) error {
 	switch spec := spec.(type) {
 	case *syntax.RoleGrantSpec:
-		e.expectRolePut(spec.Role.Name)
-		return nil
+		member, err := authz.ParseRoleName(spec.Member.Name)
+		if err != nil {
+			return err
+		}
+		target, err := authz.ParseRoleName(spec.Role.Name)
+		if err != nil {
+			return err
+		}
+		if revoke {
+			return e.revokeRole(member, target)
+		}
+		return e.grantRole(member, target)
 	case *syntax.PrivilegeGrantSpec:
+		role, err := authz.ParseRoleName(spec.Role.Name)
+		if err != nil {
+			return err
+		}
+		if role.IsBuiltin() {
+			return fmt.Errorf("the built-in role %q cannot be modified", role.String())
+		}
+		if !e.hasRole(role) {
+			return fmt.Errorf("the role %q does not exist", role.String())
+		}
 		target, err := grantTargetFromSyntax(spec.Target)
 		if err != nil {
 			return err
@@ -197,30 +421,14 @@ func (e *authExpect) expectGrant(spec syntax.GrantSpec, revoke bool) error {
 			if !ok {
 				return fmt.Errorf("unknown privilege %q in GRANT or REVOKE", rawPriv)
 			}
-			entry := authGrantEntry{role: spec.Role.Name, privilege: priv, target: target}
-			rp := rolePriv{role: entry.role, priv: entry.privilege}
+			if !catalog.PrivilegeAllowedOn(priv, target.kind) {
+				return fmt.Errorf("privilege %q is not valid on %s", rawPriv, target.kind)
+			}
+			ge := authGrantEntry{role: role.String(), privilege: priv, target: target}
 			if revoke {
-				delete(e.grantPuts, entry)
-				e.addGrantDelete(entry)
-				if c := e.liveChain[target]; c != nil {
-					if c.revoked == nil {
-						c.revoked = map[rolePriv]bool{}
-					}
-					c.revoked[rp] = true
-					e.addGrantDelete(authGrantEntry{role: entry.role, privilege: entry.privilege, target: c.orig})
-					for _, mi := range slices.SortedFunc(maps.Keys(c.intermediates), compareGrantTarget) {
-						e.addGrantDelete(authGrantEntry{role: entry.role, privilege: entry.privilege, target: mi})
-					}
-				}
+				e.delGrant(ge)
 			} else {
-				if e.grantPuts == nil {
-					e.grantPuts = map[authGrantEntry]bool{}
-				}
-				e.grantPuts[entry] = true
-				delete(e.grantDeletes, entry)
-				if c := e.liveChain[target]; c != nil {
-					delete(c.revoked, rp)
-				}
+				e.putGrant(ge)
 			}
 		}
 		return nil
@@ -229,49 +437,284 @@ func (e *authExpect) expectGrant(spec syntax.GrantSpec, revoke bool) error {
 	}
 }
 
-func (e *authExpect) expectFreshObject(kind catalog.GrantTargetKind, schema, name string) {
-	t := authGrantTarget{kind: kind, schema: schema, object: name}
-	delete(e.liveChain, t)
-	if e.fresh == nil {
-		e.fresh = map[authGrantTarget]bool{}
+func (e *authExpect) grantRole(member, to authz.RoleName) error {
+	if to.IsBuiltin() {
+		return fmt.Errorf("the built-in role %q cannot be modified", to.String())
 	}
-	e.fresh[t] = true
+	if !e.hasRole(member) {
+		return fmt.Errorf("the role %q does not exist", member.String())
+	}
+	rec, ok := e.roles[to.String()]
+	if !ok {
+		return fmt.Errorf("the role %q does not exist", to.String())
+	}
+	if slices.Contains(rec.MemberOf, member) {
+		return nil
+	}
+	rec.MemberOf = append(slices.Clone(rec.MemberOf), member)
+	slices.SortFunc(rec.MemberOf, func(a, b authz.RoleName) int {
+		return cmp.Compare(a.String(), b.String())
+	})
+	graph := make(map[authz.RoleName]catalog.RoleRecord, len(e.roles)+3)
+	for _, b := range catalog.BuiltinRoles() {
+		graph[b] = catalog.RoleRecord{Name: b, BuiltIn: true, MemberOf: nil}
+	}
+	for _, name := range slices.Sorted(maps.Keys(e.roles)) {
+		r := e.roles[name]
+		graph[r.Name] = r
+	}
+	graph[to] = rec
+	depth, acyclic := catalog.RoleGraphMaxDepth(graph)
+	if !acyclic {
+		return fmt.Errorf("granting role %q to %q creates a cycle", member.String(), to.String())
+	}
+	if depth > catalog.RoleNestingMaxDepth {
+		return fmt.Errorf("role nesting depth %d exceeds limit %d", depth, catalog.RoleNestingMaxDepth)
+	}
+	e.putRole(rec)
+	return nil
 }
 
-func compareGrantEntry(a, b authGrantEntry) int {
-	return cmp.Or(cmp.Compare(a.role, b.role), cmp.Compare(a.privilege, b.privilege), compareGrantTarget(a.target, b.target))
+func (e *authExpect) revokeRole(member, from authz.RoleName) error {
+	if from.IsBuiltin() {
+		return fmt.Errorf("the built-in role %q cannot be modified", from.String())
+	}
+	if !e.hasRole(member) {
+		return fmt.Errorf("the role %q does not exist", member.String())
+	}
+	rec, ok := e.roles[from.String()]
+	if !ok {
+		return fmt.Errorf("the role %q does not exist", from.String())
+	}
+	idx := slices.Index(rec.MemberOf, member)
+	if idx < 0 {
+		return nil
+	}
+	rec.MemberOf = slices.Delete(slices.Clone(rec.MemberOf), idx, idx+1)
+	e.putRole(rec)
+	return nil
+}
+
+type parsedTokenSettings struct {
+	role      opt.Val[authz.RoleName]
+	digest    opt.Val[authz.TokenDigest]
+	hasExpiry bool
+	expiresAt opt.Val[time.Time]
+}
+
+func parseTokenDigest(raw string) (authz.TokenDigest, error) {
+	const hexLen = 64
+	if len(raw) != hexLen {
+		return authz.TokenDigest{}, fmt.Errorf("sha256 digest has %d characters, want %d", len(raw), hexLen)
+	}
+	for i := range len(raw) {
+		c := raw[i]
+		if ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') {
+			continue
+		}
+		return authz.TokenDigest{}, fmt.Errorf("sha256 digest has invalid character at offset %d", i)
+	}
+	var sum [32]byte
+	if _, err := hex.Decode(sum[:], []byte(raw)); err != nil {
+		return authz.TokenDigest{}, err
+	}
+	return authz.NewTokenDigest(sum), nil
+}
+
+func parseTokenSettings(list []*syntax.Setting, create bool) (parsedTokenSettings, error) {
+	var out parsedTokenSettings
+	if !create && len(list) == 0 {
+		return out, errors.New("ALTER TOKEN requires at least one setting")
+	}
+	seen := make(map[string]bool, len(list))
+	for _, st := range list {
+		if st.Name == nil {
+			return out, errors.New("token setting has no name")
+		}
+		name := st.Name.Name
+		if !st.Name.Quoted {
+			name = strings.ToLower(name)
+		}
+		if seen[name] {
+			return out, fmt.Errorf("duplicate token setting %q", name)
+		}
+		seen[name] = true
+		lit, ok := st.Value.(*syntax.Literal)
+		if !ok {
+			return out, fmt.Errorf("token setting %q must be a literal", name)
+		}
+		switch name {
+		case "role":
+			if lit.Kind != syntax.LiteralString {
+				return out, errors.New("token setting role must be a string literal")
+			}
+			rn, err := authz.ParseRoleName(lit.Text.Raw())
+			if err != nil {
+				return out, err
+			}
+			out.role = opt.Some(rn)
+		case "sha256":
+			if lit.Kind != syntax.LiteralString {
+				return out, errors.New("token setting sha256 must be a string literal")
+			}
+			dg, err := parseTokenDigest(lit.Text.Raw())
+			if err != nil {
+				return out, err
+			}
+			out.digest = opt.Some(dg)
+		case "expires_at":
+			out.hasExpiry = true
+			if lit.Kind == syntax.LiteralNull {
+				out.expiresAt = opt.None[time.Time]()
+				continue
+			}
+			if lit.Kind != syntax.LiteralString {
+				return out, errors.New("token setting expires_at must be a timestamp string or NULL")
+			}
+			ts, err := timeval.ParseTimestamp(lit.Text.Raw())
+			if err != nil {
+				return out, err
+			}
+			out.expiresAt = opt.Some(ids.EpochMicros(ts.Micros()).Time())
+		default:
+			return out, fmt.Errorf("unknown token setting %q", name)
+		}
+	}
+	if create {
+		if !out.role.IsSome() {
+			return out, errors.New("CREATE TOKEN requires role setting")
+		}
+		if !out.digest.IsSome() {
+			return out, errors.New("CREATE TOKEN requires sha256 setting")
+		}
+	}
+	return out, nil
+}
+
+func (e *authExpect) createToken(s *syntax.CreateToken) error {
+	name, err := authz.ParseTokenName(s.Name.Name)
+	if err != nil {
+		return err
+	}
+	if name.IsReservedAdmin() {
+		return fmt.Errorf("the token name %q is reserved", name.String())
+	}
+	ps, err := parseTokenSettings(s.Settings, true)
+	if err != nil {
+		return err
+	}
+	e.sawCreateToken = true
+	if _, exists := e.tokens[name.String()]; exists {
+		if s.IfNotExists {
+			return nil
+		}
+		return fmt.Errorf("the token %q already exists", name.String())
+	}
+	role, _ := ps.role.Get()
+	if !e.hasRole(role) {
+		return fmt.Errorf("the role %q does not exist", role.String())
+	}
+	digest, _ := ps.digest.Get()
+	if _, dup := e.hashes[digest.Sum()]; dup {
+		return errors.New("another token already uses the same sha256 digest")
+	}
+	seq := e.nextFreshID
+	e.nextFreshID++
+	id := freshToken(seq)
+	spec := tokenSpec{
+		name:       name,
+		role:       role,
+		digest:     digest,
+		expiresAt:  ps.expiresAt,
+		generation: authz.TokenGeneration(1),
+	}
+	if e.tokens == nil {
+		e.tokens = map[string]authTokenState{}
+	}
+	e.tokens[name.String()] = authTokenState{id: id, spec: spec}
+	e.putTokenWrite(id, spec)
+	e.putHash(digest.Sum(), id)
+	return nil
+}
+
+func (e *authExpect) alterToken(s *syntax.AlterToken) error {
+	name, err := authz.ParseTokenName(s.Name.Name)
+	if err != nil {
+		return err
+	}
+	if name.IsReservedAdmin() {
+		return fmt.Errorf("the token name %q is reserved and cannot be altered", name.String())
+	}
+	ps, err := parseTokenSettings(s.Settings, false)
+	if err != nil {
+		return err
+	}
+	tok, ok := e.tokens[name.String()]
+	if !ok {
+		return fmt.Errorf("the token %q does not exist", name.String())
+	}
+	if role, hasRole := ps.role.Get(); hasRole {
+		if !e.hasRole(role) {
+			return fmt.Errorf("the role %q does not exist", role.String())
+		}
+		tok.spec.role = role
+	}
+	if newDigest, hasDigest := ps.digest.Get(); hasDigest && newDigest != tok.spec.digest {
+		if _, dup := e.hashes[newDigest.Sum()]; dup {
+			return errors.New("another token already uses the same sha256 digest")
+		}
+		e.delHash(tok.spec.digest.Sum())
+		e.putHash(newDigest.Sum(), tok.id)
+		tok.spec.digest = newDigest
+	}
+	if ps.hasExpiry {
+		tok.spec.expiresAt = ps.expiresAt
+	}
+	tok.spec.generation++
+	e.tokens[name.String()] = tok
+	e.putTokenWrite(tok.id, tok.spec)
+	return nil
+}
+
+func (e *authExpect) dropToken(s *syntax.DropToken) error {
+	name, err := authz.ParseTokenName(s.Name.Name)
+	if err != nil {
+		return err
+	}
+	tok, ok := e.tokens[name.String()]
+	if !ok {
+		if s.IfExists {
+			return nil
+		}
+		return fmt.Errorf("the token %q does not exist", name.String())
+	}
+	e.delHash(tok.spec.digest.Sum())
+	e.delTokenWrite(tok.id)
+	delete(e.tokens, name.String())
+	return nil
 }
 
 func (e *authExpect) expectObjectGrantDelete(kind catalog.GrantTargetKind, schema, name string) {
-	t := authGrantTarget{kind: kind, schema: schema, object: name}
-	for _, g := range slices.SortedFunc(maps.Keys(e.grantPuts), compareGrantEntry) {
-		if g.target == t {
-			delete(e.grantPuts, g)
-			e.addGrantDelete(g)
+	e.ensureInit()
+	object := name
+	if kind == catalog.GrantTargetSchema {
+		object = ""
+	}
+	target := authGrantTarget{kind: kind, schema: schema, object: object}
+	for _, g := range slices.SortedFunc(maps.Keys(e.grants), compareGrantEntry) {
+		if g.target == target {
+			e.delGrant(g)
 		}
 	}
-	if c := e.liveChain[t]; c != nil {
-		c.dropped = true
-		if t != c.orig {
-			if c.intermediates == nil {
-				c.intermediates = map[authGrantTarget]bool{}
-			}
-			c.intermediates[t] = true
-		}
-		delete(e.liveChain, t)
-	} else if !e.fresh[t] {
-		if e.droppedTargets == nil {
-			e.droppedTargets = map[authGrantTarget]bool{}
-		}
-		e.droppedTargets[t] = true
-	}
-	delete(e.fresh, t)
 }
 
-func (e *authExpect) expectStreamCascadeGrantDelete(id catalog.ObjectID, streamName string, m *Model, createdConsumers map[string]*syntax.CreateConsumer) {
-	if st := m.streamDefs[id]; st != nil {
-		for _, a := range st.Consumers {
-			e.expectObjectGrantDelete(catalog.GrantTargetConsumer, a.Schema, a.Name)
+func (e *authExpect) expectStreamCascadeGrantDelete(id catalog.ObjectID, streamName string, createdConsumers map[string]*syntax.CreateConsumer) {
+	e.ensureInit()
+	if e.model != nil {
+		if st := e.model.streamDefs[id]; st != nil {
+			for _, a := range st.Consumers {
+				e.expectObjectGrantDelete(catalog.GrantTargetConsumer, a.Schema, a.Name)
+			}
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(createdConsumers)) {
@@ -283,53 +726,23 @@ func (e *authExpect) expectStreamCascadeGrantDelete(id catalog.ObjectID, streamN
 }
 
 func (e *authExpect) expectGrantRename(kind catalog.GrantTargetKind, schema, from, to string) {
-	fromT := authGrantTarget{kind: kind, schema: schema, object: from}
-	toT := authGrantTarget{kind: kind, schema: schema, object: to}
-	if fromT == toT {
+	e.ensureInit()
+	if kind == catalog.GrantTargetSchema || from == to {
 		return
 	}
+	fromT := authGrantTarget{kind: kind, schema: schema, object: from}
+	toT := authGrantTarget{kind: kind, schema: schema, object: to}
 	var moved []authGrantEntry
-	for _, g := range slices.SortedFunc(maps.Keys(e.grantPuts), compareGrantEntry) {
+	for _, g := range slices.SortedFunc(maps.Keys(e.grants), compareGrantEntry) {
 		if g.target == fromT {
 			moved = append(moved, g)
 		}
 	}
 	for _, g := range moved {
-		delete(e.grantPuts, g)
-		e.addGrantDelete(g)
+		e.delGrant(g)
 		g.target = toT
-		e.grantPuts[g] = true
-		delete(e.grantDeletes, g)
+		e.putGrant(g)
 	}
-	if c := e.liveChain[fromT]; c != nil {
-		delete(e.liveChain, fromT)
-		if fromT != c.orig {
-			if c.intermediates == nil {
-				c.intermediates = map[authGrantTarget]bool{}
-			}
-			c.intermediates[fromT] = true
-		}
-		c.current = toT
-		if e.liveChain == nil {
-			e.liveChain = map[authGrantTarget]*grantChain{}
-		}
-		e.liveChain[toT] = c
-		return
-	}
-	if e.fresh[fromT] {
-		delete(e.fresh, fromT)
-		if e.fresh == nil {
-			e.fresh = map[authGrantTarget]bool{}
-		}
-		e.fresh[toT] = true
-		return
-	}
-	c := &grantChain{orig: fromT, current: toT}
-	e.chains = append(e.chains, c)
-	if e.liveChain == nil {
-		e.liveChain = map[authGrantTarget]*grantChain{}
-	}
-	e.liveChain[toT] = c
 }
 
 func grantTargetFromSyntax(t syntax.GrantTarget) (authGrantTarget, error) {
@@ -382,299 +795,4 @@ func grantTargetFromCatalog(t catalog.GrantTarget) authGrantTarget {
 			return authGrantTarget{kind: catalog.GrantTargetSchedule, schema: s.String(), object: o.String()}
 		},
 	})
-}
-
-func reportAuth(add func(invariant, format string, args ...any), aw AuthWrite) {
-	if aw.Deleted {
-		add("TX-2", "deletes the auth key %x, which no statement of the batch deletes", aw.Key)
-		return
-	}
-	add("TX-2", "writes the auth key %x, which no statement of the batch writes", aw.Key)
-}
-
-type authKeyKind uint8
-
-const (
-	authKeyOther authKeyKind = iota
-	authKeyRole
-	authKeyGrant
-	authKeyToken
-	authKeyIssuer
-	authKeyTokenHash
-)
-
-var authKeyKinds = keys.NewTable(keys.Cases[authKeyKind]{
-	TableRow:          authKeyOther,
-	IndexEntry:        authKeyOther,
-	UniqueEntry:       authKeyOther,
-	AutoIncrement:     authKeyOther,
-	IdempotencyKey:    authKeyOther,
-	Job:               authKeyOther,
-	StatementStats:    authKeyOther,
-	Descriptor:        authKeyOther,
-	Name:              authKeyOther,
-	IdCounter:         authKeyOther,
-	ConsumerState:     authKeyOther,
-	Role:              authKeyRole,
-	Grant:             authKeyGrant,
-	Token:             authKeyToken,
-	Issuer:            authKeyIssuer,
-	TokenHash:         authKeyTokenHash,
-	ClusterState:      authKeyOther,
-	StreamEnd:         authKeyOther,
-	ColumnarPart:      authKeyOther,
-	ColumnarWatermark: authKeyOther,
-	ShardMap:          authKeyOther,
-	RowIdCounter:      authKeyOther,
-	RowIdMap:          authKeyOther,
-	ColumnarMark:      authKeyOther,
-	StreamEvent:       authKeyOther,
-	StreamMeta:        authKeyOther,
-	ScheduleState:     authKeyOther,
-	TenantFence:       authKeyOther,
-	OutboxMeta:        authKeyOther,
-	OutboxPayload:     authKeyOther,
-	InboxDedup:        authKeyOther,
-	RetiredDedup:      authKeyOther,
-	ControlState:      authKeyOther,
-})
-
-func classifyAuthKey(key []byte) authKeyKind {
-	k, ok := keys.KindOf(key)
-	if !ok {
-		return authKeyOther
-	}
-	return authKeyKinds.Get(k)
-}
-
-func (e *authExpect) tokenAllowed(name string) bool {
-	return e.tokenPuts[name] || e.tokenAlters[name]
-}
-
-// check verifies every auth catalog write and delete in writes against the
-// expectations recorded on e.
-func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string, args ...any)) {
-	if len(writes) == 0 {
-		return
-	}
-
-	tokPutByID := map[ids.ObjectID]catalog.TokenRecord{}
-	grantPuts := map[authGrantEntry]bool{}
-	grantDeletes := map[authGrantEntry]bool{}
-	hashPuts := map[ids.ObjectID][][32]byte{}
-	var unresolvedTokDeletes, unresolvedHashDeletes int
-
-	for _, aw := range writes {
-		switch classifyAuthKey(aw.Key) {
-		case authKeyToken:
-			id, err := catalog.DecodeTokenKey(aw.Key)
-			if err != nil {
-				continue
-			}
-			if aw.Deleted {
-				if !e.droppedTokenIDs[id] {
-					unresolvedTokDeletes++
-				}
-				continue
-			}
-			rec, err := catalog.DecodeTokenRecord(aw.Value)
-			if err != nil {
-				continue
-			}
-			tokPutByID[id] = rec
-		case authKeyTokenHash:
-			dg, err := catalog.DecodeTokenHashKey(aw.Key)
-			if err != nil {
-				continue
-			}
-			if aw.Deleted {
-				if !e.droppedTokenDigests[dg.Sum()] {
-					unresolvedHashDeletes++
-				}
-				continue
-			}
-			hr, err := catalog.DecodeTokenHashRecord(aw.Value)
-			if err != nil {
-				continue
-			}
-			hashPuts[hr.TokenID] = append(hashPuts[hr.TokenID], dg.Sum())
-		case authKeyGrant:
-			g, err := catalog.DecodeGrantKey(aw.Key)
-			if err != nil {
-				continue
-			}
-			ge := authGrantEntry{role: g.Role.String(), privilege: g.Privilege, target: grantTargetFromCatalog(g.Target)}
-			if aw.Deleted {
-				grantDeletes[ge] = true
-			} else {
-				grantPuts[ge] = true
-			}
-		case authKeyRole, authKeyIssuer, authKeyOther:
-		}
-	}
-
-	alterHashBudget := e.rotatedDropCount
-	seenRotated := map[string]bool{}
-	for _, id := range slices.Sorted(maps.Keys(tokPutByID)) {
-		rec := tokPutByID[id]
-		name := rec.Name.String()
-		if !e.tokenAlters[name] || seenRotated[name] {
-			continue
-		}
-		if slices.Contains(hashPuts[id], rec.Digest.Sum()) {
-			seenRotated[name] = true
-			alterHashBudget += e.tokenAlterRotations[name]
-		}
-	}
-	dropCap := len(e.unresolvedTokenDrops)
-	tokDeletesBad := unresolvedTokDeletes > dropCap || unresolvedHashDeletes < unresolvedTokDeletes
-	hashDeletesBad := unresolvedHashDeletes < unresolvedTokDeletes ||
-		unresolvedHashDeletes-unresolvedTokDeletes > alterHashBudget ||
-		unresolvedTokDeletes > dropCap
-
-	for _, aw := range writes {
-		switch classifyAuthKey(aw.Key) {
-		case authKeyRole:
-			role, err := catalog.DecodeRoleKey(aw.Key)
-			if err != nil {
-				reportAuth(add, aw)
-				continue
-			}
-			if aw.Deleted {
-				if !e.roleDeletes[role.String()] {
-					reportAuth(add, aw)
-				}
-			} else if !e.rolePuts[role.String()] {
-				reportAuth(add, aw)
-			}
-		case authKeyGrant:
-			g, err := catalog.DecodeGrantKey(aw.Key)
-			if err != nil {
-				reportAuth(add, aw)
-				continue
-			}
-			ge := authGrantEntry{role: g.Role.String(), privilege: g.Privilege, target: grantTargetFromCatalog(g.Target)}
-			if aw.Deleted {
-				if !e.allowGrantDelete(ge, grantPuts, grantDeletes) {
-					reportAuth(add, aw)
-				}
-			} else if !e.allowGrantPut(ge, grantPuts, grantDeletes) {
-				reportAuth(add, aw)
-			}
-		case authKeyToken:
-			id, err := catalog.DecodeTokenKey(aw.Key)
-			if err != nil {
-				reportAuth(add, aw)
-				continue
-			}
-			if aw.Deleted {
-				if _, alsoPut := tokPutByID[id]; alsoPut || (!e.droppedTokenIDs[id] && tokDeletesBad) {
-					reportAuth(add, aw)
-				}
-				continue
-			}
-			rec, err := catalog.DecodeTokenRecord(aw.Value)
-			if err != nil || !e.tokenAllowed(rec.Name.String()) {
-				reportAuth(add, aw)
-			}
-		case authKeyTokenHash:
-			dg, err := catalog.DecodeTokenHashKey(aw.Key)
-			if err != nil {
-				reportAuth(add, aw)
-				continue
-			}
-			if aw.Deleted {
-				if !e.droppedTokenDigests[dg.Sum()] && hashDeletesBad {
-					reportAuth(add, aw)
-				}
-				continue
-			}
-			hr, err := catalog.DecodeTokenHashRecord(aw.Value)
-			if err != nil {
-				reportAuth(add, aw)
-				continue
-			}
-			rec, found := tokPutByID[hr.TokenID]
-			if !found || rec.Digest.Sum() != dg.Sum() || !e.tokenAllowed(rec.Name.String()) {
-				reportAuth(add, aw)
-			}
-		case authKeyIssuer, authKeyOther:
-			reportAuth(add, aw)
-		}
-	}
-}
-
-func (e *authExpect) allowGrantDelete(ge authGrantEntry, grantPuts, grantDeletes map[authGrantEntry]bool) bool {
-	if e.grantPuts[ge] {
-		return false
-	}
-	if e.grantDeletes[ge] || e.grantRoleDeletes[ge.role] || e.droppedTargets[ge.target] {
-		return true
-	}
-	rp := rolePriv{role: ge.role, priv: ge.privilege}
-	for _, c := range e.chains {
-		if c.dropped {
-			if ge.target == c.orig || c.intermediates[ge.target] {
-				return true
-			}
-			continue
-		}
-		if c.revoked[rp] || e.grantRoleDeletes[ge.role] {
-			continue
-		}
-		inSource := (c.current != c.orig && ge.target == c.orig) || c.intermediates[ge.target]
-		if !inSource {
-			continue
-		}
-		dstEntry := authGrantEntry{role: ge.role, privilege: ge.privilege, target: c.current}
-		if grantPuts[dstEntry] && e.grantPutJustified(c, rp, grantPuts, grantDeletes, nil) {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *authExpect) allowGrantPut(ge authGrantEntry, grantPuts, grantDeletes map[authGrantEntry]bool) bool {
-	if e.grantPuts[ge] {
-		return true
-	}
-	rp := rolePriv{role: ge.role, priv: ge.privilege}
-	for _, c := range e.chains {
-		if !c.dropped && c.current == ge.target && e.grantPutJustified(c, rp, grantPuts, grantDeletes, nil) {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *authExpect) grantPutJustified(c *grantChain, rp rolePriv, grantPuts, grantDeletes map[authGrantEntry]bool, visited []*grantChain) bool {
-	if c.dropped || c.revoked[rp] || e.grantRoleDeletes[rp.role] {
-		return false
-	}
-	if slices.Contains(visited, c) {
-		return false
-	}
-	if c.current == c.orig {
-		for _, mi := range slices.SortedFunc(maps.Keys(c.intermediates), compareGrantTarget) {
-			if grantDeletes[authGrantEntry{role: rp.role, privilege: rp.priv, target: mi}] {
-				return true
-			}
-		}
-		return false
-	}
-	origEntry := authGrantEntry{role: rp.role, privilege: rp.priv, target: c.orig}
-	if grantDeletes[origEntry] {
-		return true
-	}
-	nextVisited := append(visited, c)
-	for _, c2 := range e.chains {
-		if !c2.dropped && c2.current == c.orig && grantPuts[origEntry] && e.grantPutJustified(c2, rp, grantPuts, grantDeletes, nextVisited) {
-			return true
-		}
-	}
-	return false
-}
-
-func compareGrantTarget(a, b authGrantTarget) int {
-	return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.schema, b.schema), cmp.Compare(a.object, b.object))
 }

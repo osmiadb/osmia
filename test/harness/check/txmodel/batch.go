@@ -273,7 +273,7 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		lastResult:       nil,
 		outcomes:         nil,
 		sharedTables:     maps.Clone(cfg.SharedTables),
-		auth:             authExpect{},
+		auth:             newAuthExpect(cfg.Model),
 		missingName:      cfg.MissingName,
 	}
 }
@@ -308,6 +308,9 @@ func (b *BatchRun) AddRanges(rs ...logentry.TableDeleteRange) {
 
 // HasKeyDeletes reports whether any statement of b deleted a catalog key.
 func (b *BatchRun) HasKeyDeletes() bool { return len(b.keyDeletes) > 0 }
+
+// HasCreatedToken reports whether any CREATE TOKEN statement ran in b.
+func (b *BatchRun) HasCreatedToken() bool { return b.auth.HasCreatedToken() }
 
 // CreatedConsumers returns a copy of the Consumers created by statements of b.
 func (b *BatchRun) CreatedConsumers() map[string]*syntax.CreateConsumer {
@@ -735,7 +738,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, nil
 		}
 		b.ddl.RecordCreateTable(s, b.ch.Tables[id])
-		b.auth.expectFreshObject(catalog.GrantTargetTable, schemaOf(s.Name), name)
 		// A DROP TABLE before it in the batch deleted the name. The entry
 		// puts the name, which the check of the created tables compares.
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
@@ -755,7 +757,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, nil
 		}
 		b.ddl.RecordCreateStream(s)
-		b.auth.expectFreshObject(catalog.GrantTargetStream, schemaOf(s.Name), name)
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.DropStream:
@@ -767,7 +768,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetStream, schemaOf(s.Name), s.Name.Name.Name)
 		if s.Cascade {
-			b.auth.expectStreamCascadeGrantDelete(id, s.Name.Name.Name, b.model, b.createdConsumers)
+			b.auth.expectStreamCascadeGrantDelete(id, s.Name.Name.Name, b.createdConsumers)
 		}
 		return nil, nil
 	case *syntax.AlterTable:
@@ -782,7 +783,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, nil
 		}
 		b.ddl.RecordCreateQueue(s)
-		b.auth.expectFreshObject(catalog.GrantTargetQueue, schemaOf(s.Name), name)
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.AlterStream:
@@ -825,7 +825,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, nil
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
 		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
-		return nil, b.auth.recordAuthStmt(s, b.model)
+		return nil, b.auth.recordAuthStmt(s)
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)
 	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:

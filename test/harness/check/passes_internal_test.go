@@ -1,6 +1,7 @@
 package check
 
 import (
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"slices"
 	"testing"
 
@@ -21,7 +22,7 @@ func TestTheFirstPassAttributesEachCommitBeforeTheState(t *testing.T) {
 	}
 	fresh := &TxChecker{
 		ops:        ops,
-		model:      txmodel.NewModel(),
+		model:      txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
 		probes:     probecheck.NewChecker(len(ops)),
 		idem:       idempotency.NewTracker(len(ops)),
 		shardOf:    shardOf,

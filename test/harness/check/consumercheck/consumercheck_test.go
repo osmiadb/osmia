@@ -3173,3 +3173,41 @@ func TestCheckDeliveriesTracksPerDeliveryMaxDeliverAcrossAlterAndRename(t *testi
 		expectOnly(t, h.violations(), "EV-4", "matches no reachable committed catalog policy")
 	})
 }
+
+func TestCheckGiveBackUsesHistoryTenantLayout(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		layout    sqlmodel.TenantLayout
+		wrong     sqlmodel.TenantLayout
+		tenantRef string
+	}{
+		{"default", sqlmodel.DefaultTenantLayout(), sqlmodel.AuthTenantLayout(), "tenant-4"},
+		{"auth", sqlmodel.AuthTenantLayout(), sqlmodel.DefaultTenantLayout(), "tenant-4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fences := newFakeFenceView()
+			fences.setting[tc.tenantRef] = true
+			cc := NewChecker()
+			cc.names[1] = "c_test"
+			var f checkcore.Findings
+			env := Env{
+				History:  &checkcore.HistoryIndex{TenantLayout: tc.layout},
+				Streams:  newFakeStreamView(),
+				Fences:   fences,
+				Findings: &f,
+			}
+			g := cgroup{consumer: 1, tenant: keyspace.ForTenant(tc.layout.Base(), tc.tenantRef)}
+			ev := cevent{consumer: 1, id: consumerEventID(1)}
+			cc.checkGiveBack(env, 1, g, ev, consumerkey.ConsumerInflight{DeliverCount: 2}, consumerkey.ConsumerPending{DeliverCount: 1})
+			if vs := f.Violations(); len(vs) != 0 {
+				t.Fatalf("checkGiveBack with matching %s layout reported %v, want none", tc.name, vs)
+			}
+
+			var wrongF checkcore.Findings
+			env.History = &checkcore.HistoryIndex{TenantLayout: tc.wrong}
+			env.Findings = &wrongF
+			cc.checkGiveBack(env, 1, g, ev, consumerkey.ConsumerInflight{DeliverCount: 2}, consumerkey.ConsumerPending{DeliverCount: 1})
+			expectOnly(t, wrongF.Violations(), "EV-2", "no new fence of its tenant")
+		})
+	}
+}

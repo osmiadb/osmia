@@ -38,9 +38,9 @@ type NumberGap struct {
 const freshNumbers = 1 << 40
 
 // counterOf returns the counter of the AUTO_INCREMENT column at pos of t for
-// the row row.
-func counterOf(t *catalog.Table, pos int, row []Value) Counter {
-	tn, _ := RowTenant(t, row)
+// the row row under l.
+func (l TenantLayout) counterOf(t *catalog.Table, pos int, row []Value) Counter {
+	tn, _ := l.RowTenant(t, row)
 	return Counter{Table: t.ID, Column: t.Columns[pos].ID, Tenant: tn}
 }
 
@@ -74,7 +74,7 @@ func autoValue(c catalog.Column, n uint64) Value {
 
 // raiseFloor records the explicit positive AUTO_INCREMENT value at pos of row
 // in floors when it exceeds the floor already recorded for that counter.
-func raiseFloor(floors map[Counter]uint64, t *catalog.Table, pos int, row []Value) {
+func raiseFloor(layout TenantLayout, floors map[Counter]uint64, t *catalog.Table, pos int, row []Value) {
 	if floors == nil {
 		return
 	}
@@ -82,7 +82,7 @@ func raiseFloor(floors map[Counter]uint64, t *catalog.Table, pos int, row []Valu
 	if !ok || n == 0 {
 		return
 	}
-	c := counterOf(t, pos, row)
+	c := layout.counterOf(t, pos, row)
 	floors[c] = max(floors[c], n)
 }
 
@@ -105,7 +105,7 @@ func mergeFloors(dst, src map[Counter]uint64) {
 // floor.
 func (tx *Tx) nextNumber(t *catalog.Table, pos int, row []Value, stmtFloors map[Counter]uint64) (Value, error) {
 	col := t.Columns[pos]
-	c := counterOf(t, pos, row)
+	c := tx.layout.counterOf(t, pos, row)
 	floor := max(tx.floors[c], stmtFloors[c])
 	limit := counterLimit(col)
 	if floor >= limit {

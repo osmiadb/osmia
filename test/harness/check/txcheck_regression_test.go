@@ -1,6 +1,7 @@
 package check
 
 import (
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"slices"
 	"strings"
 	"testing"
@@ -92,7 +93,7 @@ func TestCheckRunTransactionsChecksScheduleEnds(t *testing.T) {
 			},
 		},
 	}
-	c, err := CheckRunTransactions(nil, commits, shardOf, consumes, nil)
+	c, err := CheckRunTransactions(nil, commits, shardOf, consumes, nil, sqlmodel.DefaultTenantLayout())
 	if err != nil {
 		t.Fatalf("CheckRunTransactions: %v", err)
 	}
@@ -140,7 +141,7 @@ func TestCheckEntryAllowsEmptyDroppedChildTableDescriptorUpdate(t *testing.T) {
 	}}
 
 	// Both tables are intentionally empty (zero rows in m.rows).
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyTableFixture(t, m, 1, "parent", parent)
 	applyTableFixture(t, m, 1, "child", child)
 

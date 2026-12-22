@@ -4,6 +4,7 @@ package harness
 
 import (
 	"errors"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"os"
 	"path/filepath"
 	"slices"
@@ -45,7 +46,7 @@ func runDefectScript(t *testing.T, reqs []workload.TxOp, defects []string) ([]hi
 	rec := &recorder{}
 	var loadErr error
 	if p.addr != "" {
-		loadErr = sendAll(Context(t), p.addr, history.EntryGRPC, 0, 0, reqs, rec)
+		loadErr = sendAll(Context(t), p.addr, history.EntryGRPC, authIdentity{}, 0, 0, reqs, rec)
 	}
 	stop, _, stopErr := endServer(p, dir, 0, syscall.SIGTERM)
 	if err := errors.Join(loadErr, stopErr); err != nil {
@@ -166,7 +167,7 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 		if len(c.Violations()) > 0 {
 			t.Fatalf("healthy server violations: %v", c.Violations())
 		}
-		if vs := check.CheckState(layers); len(vs) > 0 {
+		if vs := check.CheckState(layers, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 			t.Fatalf("healthy server CheckState violations: %v", vs)
 		}
 	})
@@ -255,7 +256,7 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 		if len(c.Violations()) > 0 {
 			t.Fatalf("healthy server violations: %v", c.Violations())
 		}
-		if vs := check.CheckState(layers); len(vs) > 0 {
+		if vs := check.CheckState(layers, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 			t.Fatalf("healthy server CheckState violations: %v", vs)
 		}
 	})
@@ -269,7 +270,7 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
 			t.Fatalf("expected TX-3 violation when composite LINK delete check is bypassed, got %v", c.Violations())
 		}
-		stateVs := check.CheckState(layers)
+		stateVs := check.CheckState(layers, sqlmodel.DefaultTenantLayout())
 		if !slices.ContainsFunc(stateVs, func(v history.Violation) bool { return v.Invariant == "TX-5" }) {
 			t.Fatalf("expected TX-5 dangling composite LINK violation in CheckState, got %v", stateVs)
 		}

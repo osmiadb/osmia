@@ -18,7 +18,7 @@ import (
 
 func newOrderExprTestModel(t *testing.T) (*Model, checkcore.Source) {
 	t.Helper()
-	m := NewModel()
+	m := NewModel(sqlmodel.DefaultTenantLayout())
 	tbl := catalog.NewTable(10)
 	kCol, err := tbl.AddColumn("k", types.Of(types.Int64))
 	if err != nil {
@@ -213,7 +213,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 	if err := tbl.SetPrimaryKey("upseq_pk", []catalog.ColumnID{kCol}); err != nil {
 		t.Fatal(err)
 	}
-	key, err := checkcore.CounterKey(tbl, 1, "")
+	key, err := checkcore.CounterKey(sqlmodel.DefaultTenantLayout(), tbl, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,6 +277,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 				ScheduleNames:  nil,
 				SchedState:     nil,
 				Outbox:         nil,
+				Auth:           nil,
 			},
 			EventHist:    nil,
 			Tenant:       "",
@@ -290,7 +291,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 			DLQFails:     nil,
 		})
 	}
-	bOK := newTestBatch(NewModel(), map[string][]byte{key: encode(500)}, nil)
+	bOK := newTestBatch(NewModel(sqlmodel.DefaultTenantLayout()), map[string][]byte{key: encode(500)}, nil)
 	if err := bOK.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +299,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 		t.Fatalf("valid raise: counters=%v wrong=%v", bOK.counters, bOK.wrong)
 	}
 
-	bLow := newTestBatch(NewModel(), map[string][]byte{key: encode(499)}, nil)
+	bLow := newTestBatch(NewModel(sqlmodel.DefaultTenantLayout()), map[string][]byte{key: encode(499)}, nil)
 	if err := bLow.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +307,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 		t.Fatal("expected wrong entry when counter 499 is below explicit write 500")
 	}
 
-	bMissing := newTestBatch(NewModel(), map[string][]byte{}, nil)
+	bMissing := newTestBatch(NewModel(sqlmodel.DefaultTenantLayout()), map[string][]byte{}, nil)
 	if err := bMissing.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +325,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 		covering[i] = logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}
 	}
 	t.Run("explicit_write_then_delete_ranges", func(t *testing.T) {
-		bWriteThenDelete := newTestBatch(NewModel(), map[string][]byte{}, covering)
+		bWriteThenDelete := newTestBatch(NewModel(sqlmodel.DefaultTenantLayout()), map[string][]byte{}, covering)
 		if err := bWriteThenDelete.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
 			t.Fatal(err)
 		}
@@ -337,7 +338,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 		}
 	})
 	t.Run("delete_ranges_then_explicit_write", func(t *testing.T) {
-		bDeleteThenWrite := newTestBatch(NewModel(), map[string][]byte{}, covering)
+		bDeleteThenWrite := newTestBatch(NewModel(sqlmodel.DefaultTenantLayout()), map[string][]byte{}, covering)
 		bDeleteThenWrite.deleteRanges(spans, func(RowRef, []history.Value) bool { return true })
 		if err := bDeleteThenWrite.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
 			t.Fatal(err)
@@ -354,7 +355,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 	for i, sp := range otherSpans {
 		nonCovering[i] = logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}
 	}
-	bUncovered := newTestBatch(NewModel(), map[string][]byte{}, nonCovering)
+	bUncovered := newTestBatch(NewModel(sqlmodel.DefaultTenantLayout()), map[string][]byte{}, nonCovering)
 	if err := bUncovered.noteExplicitAutoRaises(doUpd, changedWrite); err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +369,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 		t.Fatalf("deleteRanges left covered counter key %x in b.counters", key)
 	}
 
-	bZero := newTestBatch(NewModel(), map[string][]byte{}, nil)
+	bZero := newTestBatch(NewModel(sqlmodel.DefaultTenantLayout()), map[string][]byte{}, nil)
 	zeroWrite := []sqlmodel.Write{{
 		Table: tbl.ID,
 		Def:   tbl,
@@ -384,7 +385,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 
 	// Wire-level BatchRun.Run test: execute the statement through Run so
 	// deleting the noteExplicitAutoRaises call in runWrite fails this test.
-	m := NewModel()
+	m := NewModel(sqlmodel.DefaultTenantLayout())
 	m.names["upseq"] = tbl.ID
 	m.tables[tbl.ID] = tbl
 	if err := m.buildCatalog(); err != nil {

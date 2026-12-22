@@ -469,6 +469,43 @@ func TestValueHasExactlyOneMember(t *testing.T) {
 	}
 }
 
+func TestEmptyCompositeValuesRoundTripThroughJSON(t *testing.T) {
+	var (
+		nilValues  []history.Value
+		nilEntries []history.MapEntry
+	)
+	cases := []struct {
+		name string
+		val  history.Value
+		want string
+	}{
+		{"empty_array", history.ArrayValue(), `{"array":[]}`},
+		{"nil_slice_array", history.ArrayValue(nilValues...), `{"array":[]}`},
+		{"empty_struct", history.StructValue(), `{"struct":[]}`},
+		{"nil_slice_struct", history.StructValue(nilValues...), `{"struct":[]}`},
+		{"empty_map", history.MapValue(), `{"map":[]}`},
+		{"nil_slice_map", history.MapValue(nilEntries...), `{"map":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := json.Marshal(tc.val, json.Deterministic(true))
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if string(b) != tc.want {
+				t.Fatalf("Marshal = %s, want %s", b, tc.want)
+			}
+			var got history.Value
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, tc.val) {
+				t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got, tc.val)
+			}
+		})
+	}
+}
+
 func TestModelOfAppliesTheCommittedEntries(t *testing.T) {
 	commits := commitsOf(t,
 		logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{put("k1", "a"), put("k2", "a"), put("k5", "a"), logentry.StreamAppend{Stream: 1, Events: [][]byte{[]byte("e0"), []byte("e1")}}}},
@@ -860,5 +897,93 @@ func TestOpsPreservesProbesOnTruncatedInvokeOnlyRequests(t *testing.T) {
 		if op.Request.IsKeyReuseProbe() {
 			t.Errorf("%s: IsKeyReuseProbe() = true without sealed probe", label)
 		}
+	}
+}
+
+func TestRequestAndConsumeAuthMetadataRoundTrip(t *testing.T) {
+	reqCases := map[string]history.Request{
+		"admin_exec": {
+			EntryPoint: history.EntryGRPC,
+			Life:       1,
+			TokenName:  opt.Some("admin"),
+			RoleNames:  []string{"admin", "reader"},
+			Body:       history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT 1"}}},
+		},
+		"empty_token_name_query": {
+			EntryPoint: history.EntryHTTPJSON,
+			Life:       0,
+			TokenName:  opt.Some(""),
+			Body:       history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+		},
+		"unauthenticated_tx": {
+			EntryPoint: history.EntryGRPC,
+			Life:       0,
+			Body:       history.TransactionRequest{},
+		},
+	}
+	for name, want := range reqCases {
+		t.Run("request_"+name, func(t *testing.T) {
+			b, err := json.Marshal(want)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if strings.Contains(string(b), "osmia_tok_") || strings.Contains(string(b), "bearer") {
+				t.Fatalf("serialized request unexpectedly contains secret material: %s", b)
+			}
+			var got history.Request
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("Request round-trip mismatch\ngot:  %+v\nwant: %+v\njson: %s", got, want, b)
+			}
+		})
+	}
+	consumeCases := map[string]history.ConsumeRecord{
+		"authenticated": {
+			Index:     1,
+			At:        4,
+			Worker:    2,
+			Life:      1,
+			Kind:      history.ConsumeDelivery,
+			Consumer:  "c_fan",
+			TokenName: opt.Some("admin"),
+			RoleNames: []string{"admin"},
+		},
+		"empty_token_name": {
+			Index:     2,
+			At:        5,
+			Worker:    2,
+			Life:      1,
+			Kind:      history.ConsumeDisconnect,
+			Consumer:  "c_fan",
+			TokenName: opt.Some(""),
+		},
+		"unauthenticated": {
+			Index:    3,
+			At:       6,
+			Worker:   2,
+			Life:     0,
+			Kind:     history.ConsumeDisconnect,
+			Consumer: "c_fan",
+		},
+	}
+	for name, want := range consumeCases {
+		t.Run("consume_"+name, func(t *testing.T) {
+			b, err := json.Marshal(want)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if strings.Contains(string(b), "osmia_tok_") || strings.Contains(string(b), "bearer") {
+				t.Fatalf("serialized consume record unexpectedly contains secret material: %s", b)
+			}
+			var got history.ConsumeRecord
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("ConsumeRecord round-trip mismatch\ngot:  %+v\nwant: %+v\njson: %s", got, want, b)
+			}
+		})
 	}
 }

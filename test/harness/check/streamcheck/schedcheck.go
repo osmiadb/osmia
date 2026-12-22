@@ -458,7 +458,7 @@ func (sc *Checker) checkNamedCancel(env Env, lsn logentry.LSN, i, j int, cs *syn
 
 // receiptNames returns how the receipt text does not name the event ce, or
 // "".
-func receiptNames(text string, ce *committedEvent) string {
+func receiptNames(layout sqlmodel.TenantLayout, text string, ce *committedEvent) string {
 	r, err := streamkey.DecodeReceipt(text)
 	switch {
 	case err != nil:
@@ -469,7 +469,7 @@ func receiptNames(text string, ce *committedEvent) string {
 		return "names another event"
 	}
 	id, has := r.Tenant.ID()
-	if has != ce.event.HasTenant || has && sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), id) != ce.event.Tenant {
+	if has != ce.event.HasTenant || has && layout.Ref(r.Tenant.TypeID(), id) != ce.event.Tenant {
 		return "names another tenant"
 	}
 	if ce.schedAt != 0 && r.Token.Raw() != ce.sched.Token {
@@ -494,7 +494,7 @@ func DroppedObject(key []byte) (catalog.ObjectID, bool) { return checkcore.Dropp
 // the read started.
 func (sc *Checker) checkScheduledRead(env Env, i, j int, e ReadEvent, ce *committedEvent, lower logentry.LSN) {
 	op := env.History.Ops[i]
-	if d := receiptNames(e.receipt, ce); d != "" {
+	if d := receiptNames(env.History.TenantLayout, e.receipt, ce); d != "" {
 		env.Findings.AddViolation("EV-5", "statement %d of operation %d reads the scheduled event %s with a receipt that %s", j, op.ID, ce.tag(), d)
 	}
 	switch {

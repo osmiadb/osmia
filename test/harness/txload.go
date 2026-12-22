@@ -41,16 +41,16 @@ import (
 // seg 1 under smallSegmentSize) and a surviving scheduled event, PURGE
 // TENANT, CREATE/EMIT/DROP STREAM, and online ALTER TABLE (tenanted and DROP
 // COLUMN straddle).
-func newCrashTxLoad(seed Seed) workload.TxLoad {
-	l, _ := newCrashTxLoadWithTail(seed)
+func newCrashTxLoad(seed Seed, layout sqlmodel.TenantLayout) workload.TxLoad {
+	l, _ := newCrashTxLoadWithTail(seed, layout)
 	return l
 }
 
 // newCrashTxLoadWithTail builds the crash load together with sequential tail
 // operations (CREATE/EMIT/DROP STREAM followed by a tenant-shard write that
 // pushes Meta's checkpoint ahead of shard_0 without syncing shard_0).
-func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
-	l, p := workload.NewTxLoadWithPlanner(uint64(seed))
+func newCrashTxLoadWithTail(seed Seed, layout sqlmodel.TenantLayout) (workload.TxLoad, []workload.TxOp) {
+	l, p := workload.NewTxLoadWithPlanner(uint64(seed), layout)
 	rng := seed.Rand(workload.StreamAlterPlan + 1)
 	modes := seed.Rand(workload.StreamSendModes + 99)
 
@@ -113,7 +113,7 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 		Payload: []byte(workload.EventTag(wqMarker, 5) + "crash-sched"),
 		Vis:     workload.Visibility{Kind: workload.VisAfter, After: 5 * time.Second},
 	})
-	w0Tenant, truncated := compactTenant, compactTruncatedTenant()
+	w0Tenant, truncated := compactTenant, compactTruncatedTenant(layout)
 	truncatedSteps, _ := p.EmitSteps(truncated, wqEvents[:2])
 	wqSteps, _ := p.EmitSteps(w0Tenant, wqEvents[2:])
 	crashEmit := workload.ExecuteTxOp("", p.Marked([]history.Step{{
@@ -151,7 +151,7 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 			{SQL: "INSERT INTO " + workload.CcTable + " (id, a, b, c, w) VALUES ($p1, 0, NULL, 0, $p2)", Params: []history.Value{p.NewKey(1), p.Writer()}},
 		})...),
 	)
-	purgeTn := workload.TenantOnShardOf(tn, "crash-purge-tenant")
+	purgeTn := workload.TenantOnShardOf(layout, tn, "crash-purge-tenant")
 	w1.Ops = append(w1.Ops,
 		workload.ExecuteTxOp(purgeTn, p.MarkedIn(purgeTn, []history.Step{p.HotRows(p.TenantTables[0], purgeTn)})...),
 		workload.ExecuteTxOp(purgeTn, p.MarkedIn(purgeTn, []history.Step{{SQL: "PURGE TENANT"}})...),
@@ -194,6 +194,7 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 // point. It keeps each connection that it opens, so that it can cut them.
 type serverClient struct {
 	entry, addr string
+	auth        authIdentity
 	db          osmiav1connect.DatabaseServiceClient
 	tr          *http.Transport
 
@@ -201,10 +202,24 @@ type serverClient struct {
 	conns []net.Conn
 }
 
-// newServerClient returns a client of the server at the address addr,
-// through the entry point entry.
-func newServerClient(addr, entry string) (*serverClient, error) {
-	c := &serverClient{entry: entry, addr: addr}
+type bearerRoundTripper struct {
+	base http.RoundTripper
+	auth authIdentity
+}
+
+func (rt bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if header := rt.auth.header(); header != "" {
+		clone := req.Clone(req.Context())
+		clone.Header.Set("Authorization", header)
+		return rt.base.RoundTrip(clone)
+	}
+	return rt.base.RoundTrip(req)
+}
+
+// newServerClient returns a client of addr attaching auth's Bearer credential
+// and recording auth's non-secret metadata on history requests.
+func newServerClient(addr, entry string, auth authIdentity) (*serverClient, error) {
+	c := &serverClient{entry: entry, addr: addr, auth: auth}
 	if err := c.connect(); err != nil {
 		return nil, err
 	}
@@ -235,7 +250,7 @@ func (c *serverClient) connect() error {
 		}
 		return conn, err
 	}}
-	cc := connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: tr}, "http://"+c.addr, opts...))
+	cc := connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: bearerRoundTripper{base: tr, auth: c.auth}}, "http://"+c.addr, opts...))
 	c.db, c.tr = osmiav1connect.NewDatabaseServiceClient(cc), tr
 	return nil
 }
@@ -551,6 +566,8 @@ func outcomeOf(err error) (o history.Outcome, code, reason string, _ error) {
 	switch {
 	case notRun[reason]:
 		return history.Fail, code, reason, nil
+	case reason == "" && (ce.Code() == connect.CodePermissionDenied || ce.Code() == connect.CodeUnauthenticated):
+		return history.Fail, code, "", nil
 	case reason == reasons.CommitResultUnknown.Reason():
 		return history.Unknown, code, reason, nil
 	case reason != "" || ce.Code() == connect.CodeUnimplemented || ce.Code() == connect.CodeInvalidArgument:
@@ -677,7 +694,7 @@ func reasonOf(ce *connect.Error) (string, error) {
 // an error only when it cannot send or record a request, which is a defect
 // in the harness, or when the server answers with an error that the load
 // does not cause.
-func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workload.TxOp, rec *recorder) (err error) {
+func sendAll(ctx context.Context, addr, entry string, auth authIdentity, life, w int, ops []workload.TxOp, rec *recorder) (err error) {
 	clients := map[string]*serverClient{}
 	defer func() {
 		for _, c := range clients {
@@ -693,7 +710,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workloa
 		}
 		c, ok := clients[e]
 		if !ok {
-			if c, err = newServerClient(addr, e); err != nil {
+			if c, err = newServerClient(addr, e, auth); err != nil {
 				return err
 			}
 			clients[e] = c
@@ -787,6 +804,7 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: build request: %w", w, err)
 	}
+	c.auth.applyRequest(&req)
 	if err := c.awaitOpPreconditions(ctx, p); err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: %w", w, err)
 	}

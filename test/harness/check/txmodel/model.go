@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -23,6 +24,7 @@ import (
 //
 //exhaustruct:enforce
 type Model struct {
+	layout sqlmodel.TenantLayout
 	// tables holds the definition of each table, and names the ID of the
 	// table of each name of the namespace public. types and typeNames hold the
 	// nominal types of the namespace public.
@@ -48,11 +50,20 @@ type Model struct {
 	// fwdChunks holds the committed 0x00 forward bitmap chunk bytes by raw key.
 	fwdChunks map[string][]byte
 	// streams holds the object ID of the Stream of each name of the
-	// namespace public.
-	streams map[string]catalog.ObjectID
+	// namespace public, and streamDefs holds the latest committed Stream
+	// descriptor for each Stream object ID.
+	streams    map[string]catalog.ObjectID
+	streamDefs map[catalog.ObjectID]*catalog.Stream
 	// schedules holds the object ID of the Schedule of each name of the
 	// namespace public.
 	schedules map[string]catalog.ObjectID
+	// roles, grants, tokens, tokenIDs, and tokenHashes hold the committed auth
+	// catalog state (0x0d, 0x0e, 0x0f, and 0x11) applied from ch.Auth.
+	roles       map[string]catalog.RoleRecord
+	grants      map[authGrantEntry]bool
+	tokens      map[ids.ObjectID]catalog.TokenRecord
+	tokenIDs    map[string]ids.ObjectID
+	tokenHashes map[[32]byte]ids.ObjectID
 	// renames are the renames of the tables and of the columns that the
 	// committed entries made, in their order.
 	renames []sqlmodel.Rename
@@ -89,8 +100,9 @@ type TableVersion struct {
 	// when a read first needs it, and seen holds the rows that a read with
 	// each tenant ID sees, which keyed computes when a read first needs
 	// them.
-	all  []string
-	seen map[string][]sqlmodel.Row
+	all    []string
+	seen   map[string][]sqlmodel.Row
+	layout sqlmodel.TenantLayout
 }
 
 // AllRows returns the set of the texts of all the rows of v.
@@ -110,17 +122,15 @@ func (v *TableVersion) Keyed(tn string) []sqlmodel.Row {
 	if v.seen == nil {
 		v.seen = map[string][]sqlmodel.Row{}
 	}
-	out := v.rowsOf(tn)
+	out := v.rowsOf(v.layout, tn)
 	v.seen[tn] = out
 	return out
 }
 
-// rowsOf returns the rows of v that a read with the tenant ID tn sees, as
-// Keyed does.
-func (v *TableVersion) rowsOf(tn string) []sqlmodel.Row {
+func (v *TableVersion) rowsOf(layout sqlmodel.TenantLayout, tn string) []sqlmodel.Row {
 	var out []sqlmodel.Row
 	for _, row := range v.Rows {
-		if tn != "" && !rowTenantIs(v.Table, row, tn) {
+		if tn != "" && !rowTenantIs(layout, v.Table, row, tn) {
 			continue
 		}
 		key, err := sqlmodel.RowKey(v.Table, row)
@@ -133,27 +143,37 @@ func (v *TableVersion) rowsOf(tn string) []sqlmodel.Row {
 	return out
 }
 
-// NewModel returns an empty Model.
-func NewModel() *Model {
+// NewModel returns an empty Model under layout.
+func NewModel(layout sqlmodel.TenantLayout) *Model {
 	return &Model{
-		tables:    map[catalog.ObjectID]*catalog.Table{},
-		names:     map[string]catalog.ObjectID{},
-		types:     map[catalog.ObjectID]*catalog.NominalType{},
-		typeNames: map[string]catalog.ObjectID{},
-		rows:      map[catalog.ObjectID]map[string]StoredRow{},
-		keys:      map[catalog.ObjectID]map[string]string{},
-		versions:  map[string][]*TableVersion{},
-		catalogs:  map[logentry.LSN]*sqlmodel.Catalog{},
-		fwdChunks: map[string][]byte{},
-		streams:   map[string]catalog.ObjectID{},
-		schedules: map[string]catalog.ObjectID{},
-		renames:   nil,
-		linkedTo:  map[catalog.ObjectID]map[catalog.ObjectID]bool{},
-		named:     map[catalog.ObjectID]map[string]bool{},
-		ids:       map[string]map[catalog.ObjectID]bool{},
-		cat:       sqlmodel.NewCatalog(),
+		layout:      layout,
+		tables:      map[catalog.ObjectID]*catalog.Table{},
+		names:       map[string]catalog.ObjectID{},
+		types:       map[catalog.ObjectID]*catalog.NominalType{},
+		typeNames:   map[string]catalog.ObjectID{},
+		rows:        map[catalog.ObjectID]map[string]StoredRow{},
+		keys:        map[catalog.ObjectID]map[string]string{},
+		versions:    map[string][]*TableVersion{},
+		catalogs:    map[logentry.LSN]*sqlmodel.Catalog{},
+		fwdChunks:   map[string][]byte{},
+		streams:     map[string]catalog.ObjectID{},
+		streamDefs:  map[catalog.ObjectID]*catalog.Stream{},
+		schedules:   map[string]catalog.ObjectID{},
+		roles:       map[string]catalog.RoleRecord{},
+		grants:      map[authGrantEntry]bool{},
+		tokens:      map[ids.ObjectID]catalog.TokenRecord{},
+		tokenIDs:    map[string]ids.ObjectID{},
+		tokenHashes: map[[32]byte]ids.ObjectID{},
+		renames:     nil,
+		linkedTo:    map[catalog.ObjectID]map[catalog.ObjectID]bool{},
+		named:       map[catalog.ObjectID]map[string]bool{},
+		ids:         map[string]map[catalog.ObjectID]bool{},
+		cat:         sqlmodel.NewCatalog(layout),
 	}
 }
+
+// Layout returns the TenantLayout of m.
+func (m *Model) Layout() sqlmodel.TenantLayout { return m.layout }
 
 // TableDef returns the current definition of table id, if present.
 func (m *Model) TableDef(id catalog.ObjectID) (*catalog.Table, bool) {
@@ -237,6 +257,15 @@ func (m *Model) removeRow(id catalog.ObjectID, key string) {
 	if m.keys[id][r.Key] == key {
 		delete(m.keys[id], r.Key)
 	}
+}
+
+// AuthWrite records one write or delete of an auth catalog key (0x0d..0x11).
+//
+//exhaustruct:enforce
+type AuthWrite struct {
+	Key     []byte
+	Value   []byte
+	Deleted bool
 }
 
 // EntryChanges are the changes of one entry to the catalog and the rows.
@@ -327,6 +356,9 @@ type EntryChanges struct {
 	// EMIT ASYNC INTO and of the state of the operational controls, and the
 	// ranges of the keys of those events, in the order of the entry.
 	Outbox []logentry.Mutation
+	// Auth holds the writes and the deletes of auth catalog keys (0x0d..0x11),
+	// in the order of the entry.
+	Auth []AuthWrite
 }
 
 // DecodedCommit is a commit as the first pass decodes it: the entry, its
@@ -379,6 +411,7 @@ func NewEntryChanges() *EntryChanges {
 		ScheduleNames:  map[string]catalog.ObjectID{},
 		SchedState:     nil,
 		Outbox:         nil,
+		Auth:           nil,
 	}
 }
 
@@ -468,6 +501,8 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.Fences = append(ch.Fences, checkcore.FenceWrite{Key: string(eff.Key), Value: eff.Value})
 			case checkcore.IsOutboxKey(eff.Key):
 				ch.Outbox = append(ch.Outbox, eff)
+			case checkcore.IsAuthKey(eff.Key):
+				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: eff.Value, Deleted: false})
 			default:
 				ch.Other = append(ch.Other, eff.Key)
 			}
@@ -490,6 +525,9 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				continue
 			case checkcore.IsOutboxKey(eff.Key):
 				ch.Outbox = append(ch.Outbox, eff)
+				continue
+			case checkcore.IsAuthKey(eff.Key):
+				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: nil, Deleted: true})
 				continue
 			case IsEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.Entries[string(eff.Key)] = false
@@ -643,7 +681,7 @@ func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 		len(ch.Ranges) == 0 && len(ch.Entries) == 0 &&
 		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
 		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
-		len(ch.Outbox) == 0
+		len(ch.Outbox) == 0 && len(ch.Auth) == 0
 }
 
 // Apply applies the changes ch of the entry at lsn to m, records eventRenames
@@ -710,6 +748,7 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 			}
 			delete(m.tables, id)
 			delete(m.types, id)
+			delete(m.streamDefs, id)
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(ch.Types)) {
@@ -753,8 +792,14 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		}
 		m.ids[name][id] = true
 	}
+	for _, id := range slices.Sorted(maps.Keys(ch.Streams)) {
+		m.streamDefs[id] = ch.Streams[id]
+	}
 	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
 		m.streams[name] = ch.StreamNames[name]
+	}
+	for _, aw := range ch.Auth {
+		m.applyAuthWrite(aw)
 	}
 	for _, name := range slices.Sorted(maps.Keys(ch.ScheduleNames)) {
 		m.schedules[name] = ch.ScheduleNames[name]
@@ -784,14 +829,14 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 	for _, name := range slices.Sorted(maps.Keys(changed)) {
 		id, ok := m.names[name]
 		if !ok {
-			m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: nil, Rows: nil, all: nil, seen: nil})
+			m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: nil, Rows: nil, all: nil, seen: nil, layout: m.layout})
 			continue
 		}
 		var rows [][]history.Value
 		for _, key := range slices.Sorted(maps.Keys(m.rows[id])) {
 			rows = append(rows, m.rows[id][key].Values)
 		}
-		m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: m.tables[id], Rows: rows, all: nil, seen: nil})
+		m.versions[name] = append(m.versions[name], &TableVersion{LSN: lsn, Table: m.tables[id], Rows: rows, all: nil, seen: nil, layout: m.layout})
 	}
 	return m.buildCatalog()
 }

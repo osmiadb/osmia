@@ -257,7 +257,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		c := &TxChecker{
 			ops:        synOps,
 			idem:       idem,
-			model:      txmodel.NewModel(),
+			model:      txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
 			multiShard: true,
 			shardOf: map[logentry.LSN]ids.ShardID{
 				lsnM1: ids.ShardID(string(shardmap.MetaID)), lsnG0: ids.ShardID(string(shardmap.GlobalID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)),
@@ -606,7 +606,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 				lsnCreate logentry.LSN = 2
 				lsnDrop   logentry.LSN = 3
 			)
-			m := txmodel.NewModel()
+			m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"sh_cfg": {{LSN: lsnM1, Table: nil, Rows: nil}}})
 			roOps := []history.Op{
 				{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
@@ -743,7 +743,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	for _, sid := range shards {
 		sv := c.model.Version("tn0", midTarget[sid])
 		for _, row := range sv.Rows {
-			if tn, ok := sqlmodel.RowTenant(tn0, row); ok && tn != "" && sqlmodel.ShardOfTenant(sm, tn) == sid {
+			if tn, ok := sqlmodel.DefaultTenantLayout().RowTenant(tn0, row); ok && tn != "" && sqlmodel.DefaultTenantLayout().ShardOfTenant(sm, tn) == sid {
 				wantRows = append(wantRows, row)
 			}
 		}

@@ -5,6 +5,7 @@ package harness
 import (
 	"errors"
 	"flag"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -136,7 +137,7 @@ func TestStopCheckReportsAServerThatDoesNotStopAfterAFailedSync(t *testing.T) {
 // entries do not go back (TX-7), and the checks pass.
 func TestClockJumpsOfAServer(t *testing.T) {
 	const seed = 11
-	plan := serverClockPlan(seed, workload.NewTxLoad(seed))
+	plan := serverClockPlan(seed, workload.NewTxLoad(seed, sqlmodel.DefaultTenantLayout()))
 	if !slices.ContainsFunc(plan, func(j workload.ClockJump) bool { return j.By > 0 && j.By <= vfs.StallLimit/2 }) || !slices.ContainsFunc(plan, func(j workload.ClockJump) bool { return j.By <= -time.Second }) {
 		t.Fatalf("the plan %+v has no jump forward within half the limit of a stall, or no jump back by a second", plan)
 	}
@@ -177,7 +178,7 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 	rec := &recorder{}
 	var loadErr error
 	if p.addr != "" {
-		loadErr = sendAll(Context(t), p.addr, history.EntryGRPC, 0, 0, ops, rec)
+		loadErr = sendAll(Context(t), p.addr, history.EntryGRPC, authIdentity{}, 0, 0, ops, rec)
 	}
 	stop, _, err := endServer(p, dir, 0, syscall.SIGTERM)
 	if err := errors.Join(loadErr, err); err != nil {

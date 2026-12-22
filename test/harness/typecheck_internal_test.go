@@ -2,6 +2,7 @@ package harness
 
 import (
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"maps"
 	"math"
 	"slices"
@@ -93,7 +94,7 @@ func TestTheChecksFindNoViolationInTheTypeScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vs = append(vs, check.CheckState(state)...)
+	vs = append(vs, check.CheckState(state, sqlmodel.DefaultTenantLayout())...)
 	if len(vs) > 0 {
 		t.Errorf("the checks reported %v on the type script, want none", vs)
 	}
@@ -208,7 +209,7 @@ func TestCheckStateReportsANullInAFieldOfAStructThatDoesNotAllowNull(t *testing.
 		}
 		state.Tables[key] = string(out)
 	}
-	stateReports(t, check.CheckState(state), "of the table tv does not decode")
+	stateReports(t, check.CheckState(state, sqlmodel.DefaultTenantLayout()), "of the table tv does not decode")
 }
 
 // tableAfter returns the definition of the table name after the commits.

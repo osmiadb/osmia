@@ -219,8 +219,8 @@ func runScriptWithLogs(t *testing.T, reqs []workload.TxOp, want []history.Outcom
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, reqs, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -992,7 +992,7 @@ func TestMergeShardLayersPendingDropVsOrphanRows(t *testing.T) {
 	if _, ok := merged.Tables[rowKey]; ok {
 		t.Fatalf("pending-drop row %x was not excluded from merged tables", []byte(rowKey))
 	}
-	if vs := check.CheckState(merged); len(vs) > 0 {
+	if vs := check.CheckState(merged, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("expected 0 CheckState violations for pending drop, got: %+v", vs)
 	}
 
@@ -1010,7 +1010,7 @@ func TestMergeShardLayersPendingDropVsOrphanRows(t *testing.T) {
 	if _, ok := mergedOrphan.Tables[rowKey]; !ok {
 		t.Fatalf("orphan row %x was wrongly excluded from merged tables", []byte(rowKey))
 	}
-	orphanVs := check.CheckState(mergedOrphan)
+	orphanVs := check.CheckState(mergedOrphan, sqlmodel.DefaultTenantLayout())
 	stateReports(t, orphanVs, "which has no descriptor:")
 }
 
@@ -1599,7 +1599,7 @@ func TestTheChecksFindNoViolationInTheSkipScript(t *testing.T) {
 	if err != nil || len(c.Violations()) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on the skip script, want none", c.Violations(), err)
 	}
-	if vs := check.CheckState(state); len(vs) > 0 {
+	if vs := check.CheckState(state, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on the state of the skip script, want none", vs)
 	}
 	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {

@@ -155,10 +155,10 @@ func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
 }
 
 func TestFenceViewAdapters(t *testing.T) {
-	fc := fencecheck.NewChecker()
+	fc := fencecheck.NewChecker(sqlmodel.DefaultTenantLayout())
 	f1 := keyspace.TenantFence{FenceID: [16]byte{1}, TokenDigest: [32]byte{1}}
 	f2 := keyspace.TenantFence{FenceID: [16]byte{2}, TokenDigest: [32]byte{2}}
-	w1, err := keyspace.TenantFenceKey(sqlmodel.TenantKeyspace("t1"))
+	w1, err := keyspace.TenantFenceKey(sqlmodel.DefaultTenantLayout().Keyspace("t1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 
 	cc := consumercheck.NewChecker()
 	sc := streamcheck.NewChecker()
-	fc := fencecheck.NewChecker()
+	fc := fencecheck.NewChecker(sqlmodel.DefaultTenantLayout())
 	sch := schedulecheck.NewChecker()
 	var f checkcore.Findings
 	dlqKey, err := consumerkey.ConsumerDLQKey(cid, keyspace.NoTenant(), ids.EpochMicros(40), eid)
@@ -291,7 +291,7 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 		t.Fatalf("DeadAt = %d, %t; want 40, true", lsn, ok)
 	}
 
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	origTbl := &catalog.Table{ID: 100, Shared: true}
 	applyTableFixture(t, m, 1, "empty_shared", origTbl)
 	m.PutRow(200, "k", storedRow{Key: "k", Values: nil, RowID: 9})

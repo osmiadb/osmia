@@ -158,7 +158,7 @@ func TestTheChecksFindNoViolationInTheTenantScript(t *testing.T) {
 	if vs, err := check.CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on the tenant script, want none", vs, err)
 	}
-	if vs := check.CheckState(layers); len(vs) > 0 {
+	if vs := check.CheckState(layers, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on the tenant script, want none", vs)
 	}
 	if vs := check.CheckRemovedKeys(commits, state, layers); len(vs) > 0 {
@@ -622,7 +622,7 @@ func TestTheChecksFindNoViolationInTheTenantTypeScript(t *testing.T) {
 	if vs, err := check.CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on the tenant type script, want none", vs, err)
 	}
-	if vs := check.CheckState(layers); len(vs) > 0 {
+	if vs := check.CheckState(layers, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on the tenant type script, want none", vs)
 	}
 	if vs := check.CheckRemovedKeys(commits, state, layers); len(vs) > 0 {
@@ -654,7 +654,7 @@ func TestTheChecksFindNoViolationInTheTenantTypeScript(t *testing.T) {
 	// of the tenant 42 of h_tenant do.
 	tables := tablesAfter(t, commits)
 	keysIn := func(name, tn string) int {
-		spans, err := check.TenantSpans(tables[name], tn)
+		spans, err := check.TenantSpans(sqlmodel.DefaultTenantLayout(), tables[name], tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -689,7 +689,7 @@ func TestCheckTransactionsReportsAPurgeThatDeletesATenantOfAnotherType(t *testin
 		{workload.KTDoc, ttOrg},
 	} {
 		t.Run(tc.tn, func(t *testing.T) {
-			spans, err := check.TenantSpans(tablesAfter(t, commits[:purge])[tc.table], tc.tn)
+			spans, err := check.TenantSpans(sqlmodel.DefaultTenantLayout(), tablesAfter(t, commits[:purge])[tc.table], tc.tn)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -770,7 +770,7 @@ func TestCheckTransactionsReportsAConflictOfAGlobalWrite(t *testing.T) {
 		tx := edited[opTTForced]
 		for _, o := range []history.Outcome{history.Fail, history.OK} {
 			pause := history.ConsumeRecord{Kind: history.ConsumeControl, Consumer: workload.QueueName, At: tx.Invoked + 1, Control: &history.ControlRecord{Action: workload.ActionPause, Kind: workload.KindQueue, Invoked: tx.Invoked, Outcome: o}}
-			c, err := check.CheckRunTransactions(edited, cs, nil, []history.ConsumeRecord{pause}, nil)
+			c, err := check.CheckRunTransactions(edited, cs, nil, []history.ConsumeRecord{pause}, nil, sqlmodel.DefaultTenantLayout())
 			if err != nil {
 				t.Fatal(err)
 			}

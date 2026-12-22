@@ -720,7 +720,7 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 		protocols.SetUnencryptedHTTP2(true)
 		srv.Config.Protocols = &protocols
 		srv.Start()
-		client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC)
+		client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC, authIdentity{})
 		if err != nil {
 			srv.Close()
 			t.Fatal(err)
@@ -809,7 +809,7 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 				FollowUp: opt.None[workload.QueryPageFollowUp](),
 			},
 		}
-		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{op}, rec); err != nil {
+		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, authIdentity{}, 0, 0, []workload.TxOp{op}, rec); err != nil {
 			t.Fatalf("sendAll: %v", err)
 		}
 		if got := h.queryParts.Load(); got != 2 {
@@ -836,7 +836,7 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 				Cut:      opt.None[workload.BatchCut](),
 			},
 		}
-		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{op}, rec); err != nil {
+		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, authIdentity{}, 0, 0, []workload.TxOp{op}, rec); err != nil {
 			t.Fatalf("sendAll: %v", err)
 		}
 		if got := h.queryParts.Load(); got != 2 {
@@ -875,7 +875,7 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 		rec := &recorder{}
 		onMetrics, eventsAtPoll := newPollCheck(rec)
 		h, metricsCalls, client := startFake(t, onMetrics)
-		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{awaitExecOp()}, rec); err != nil {
+		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, authIdentity{}, 0, 0, []workload.TxOp{awaitExecOp()}, rec); err != nil {
 			t.Fatalf("sendAll: %v", err)
 		}
 		if got := h.execParts.Load(); got != 2 {

@@ -2,6 +2,7 @@ package harness
 
 import (
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"slices"
 	"testing"
 
@@ -98,7 +99,7 @@ func TestTheChecksFindNoViolationInTheExpressionScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vs = append(vs, check.CheckState(state)...)
+	vs = append(vs, check.CheckState(state, sqlmodel.DefaultTenantLayout())...)
 	// The serial run sends the values of uuidv7() and NOW() that the entries
 	// wrote, and writes the same rows of gen.
 	vs = append(vs, runSerialCheck(t, ops, commits, state)...)

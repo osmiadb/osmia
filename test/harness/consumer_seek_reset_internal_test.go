@@ -68,7 +68,7 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	c, err := newServerClient(p.addr, history.EntryGRPC)
+	c, err := newServerClient(p.addr, history.EntryGRPC, authIdentity{})
 	if err != nil {
 		t.Fatal(err)
 	}

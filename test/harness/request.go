@@ -74,7 +74,7 @@ func sendSettlement(ctx context.Context, db osmiav1connect.DatabaseServiceClient
 	return err
 }
 
-// deliveryTenant returns the tenant ref of the delivery msg (sqlmodel.TenantRef), or
+// deliveryTenant returns the tenant ref of the delivery msg (TenantLayout.Ref), or
 // "" for an event with no tenant.
 func deliveryTenant(msg *osmiav1.DeliveredMessage) string {
 	tn := msg.GetTenant()

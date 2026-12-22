@@ -100,14 +100,13 @@ func EventSize(e logentry.StreamEvent) uint64 {
 	return max(n, 64)
 }
 
-// GroupRef returns the tenant ref of the tenant tn of the keys, or "" for
-// no tenant.
-func GroupRef(tn keyspace.Tenant) string {
+// GroupRef returns the tenant ref of tn under layout, or "" for no tenant.
+func GroupRef(layout sqlmodel.TenantLayout, tn keyspace.Tenant) string {
 	id, has := tn.ID()
 	if !has {
 		return ""
 	}
-	return sqlmodel.TenantRef(uint64(tn.TypeID()), id)
+	return layout.Ref(tn.TypeID(), id)
 }
 
 // TickTrigger returns the value of _trigger of a tick with the trigger t.
@@ -675,7 +674,7 @@ type Observation struct {
 
 // StateOf builds the sqlmodel.Tables state for names (and linked tables) from src.
 func StateOf(m ModelView, src Source, names []string) (*SourceState, error) {
-	st := &SourceState{cat: sqlmodel.NewCatalog(), rows: map[catalog.ObjectID][]sqlmodel.Row{}}
+	st := &SourceState{cat: sqlmodel.NewCatalog(m.TenantLayout()), rows: map[catalog.ObjectID][]sqlmodel.Row{}}
 	for name := range m.TypeNames() {
 		if nt, ok := m.TypeByName(name); ok {
 			st.cat.PutType(name, &nt)
@@ -743,7 +742,7 @@ func (spec ReadSpec) Run(m ModelView, src Source, tn string, params []history.Va
 	if err != nil {
 		return nil, err
 	}
-	return sqlmodel.NewTx(st, tn, sqlmodel.TxOptions{}).Run(b)
+	return sqlmodel.NewTx(st, tn, m.TenantLayout(), sqlmodel.TxOptions{}).Run(b)
 }
 
 // Page runs the paginated query with params for tenant tn on src.
@@ -756,7 +755,7 @@ func (spec ReadSpec) Page(m ModelView, src Source, tn string, params []history.V
 	if err != nil {
 		return nil, err
 	}
-	return sqlmodel.NewTx(st, tn, sqlmodel.TxOptions{}).Page(b)
+	return sqlmodel.NewTx(st, tn, m.TenantLayout(), sqlmodel.TxOptions{}).Page(b)
 }
 
 // QueryTables calls add with the name of each table that q reads.
@@ -830,11 +829,12 @@ func IsCatalogKey(key []byte) bool {
 }
 
 // CounterKey returns the key of the counter of the AUTO_INCREMENT column at
-// pos of t for the tenant ref tn, or for the table when t has no tenant column.
-func CounterKey(t *catalog.Table, pos int, tn string) (string, error) {
+// pos of t for the tenant ref tn under layout, or for the table when t has no
+// tenant column.
+func CounterKey(layout sqlmodel.TenantLayout, t *catalog.Table, pos int, tn string) (string, error) {
 	kt := keyspace.NoTenant()
 	if t.HasTenant() {
-		kt = sqlmodel.TenantKeyspace(tn)
+		kt = layout.Keyspace(tn)
 	}
 	key, err := tablekey.AutoIncrementKey(t.ID, t.Columns[pos].ID, kt)
 	return string(key), err

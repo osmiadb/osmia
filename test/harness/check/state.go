@@ -49,10 +49,10 @@ func visitNominalTypes(tp types.Type, fn func(catalog.ObjectID, types.Type)) {
 	}
 }
 
-// CheckState checks TX-5 on the committed state m: the rules of the primary
-// key, of NULL, of the unique constraints, of the CHECK constraints, of the
-// links, and of the indexes. The harness reads m from the data directory of
-// a server.
+// CheckState checks TX-5 on the committed state m under layout: the rules of
+// the primary key, of NULL, of the unique constraints, of the CHECK
+// constraints, of the links, and of the indexes. The harness reads m from the
+// data directory of a server.
 //
 //   - Each descriptor of a table decodes, and each name of a table in the
 //     namespace public names the descriptor of a table.
@@ -75,8 +75,10 @@ func visitNominalTypes(tp types.Type, fn func(catalog.ObjectID, types.Type)) {
 // The decode of a key takes only the bytes that the encoding of its values
 // writes, and a key holds no NULL. So no two keys of rows hold one primary
 // key, and no primary key holds NULL.
-func CheckState(m history.Model) []history.Violation {
-	_, vs := decodeState(m)
+func CheckState(m history.Model, layout sqlmodel.TenantLayout) []history.Violation {
+	_, vs := decodeState(m, layout)
+	_, avs := decodeAuthState(m, stateViolation)
+	vs = append(vs, avs...)
 	return append(vs, RuleViolations(m)...)
 }
 
@@ -708,8 +710,8 @@ type decodedTable struct {
 }
 
 // decodeState decodes the content of the Table / State and Stream layers of
-// m. It returns the violations of TX-5 that it finds on the way.
-func decodeState(m history.Model) (decodedState, []history.Violation) {
+// m under layout. It returns the violations of TX-5 that it finds on the way.
+func decodeState(m history.Model, layout sqlmodel.TenantLayout) (decodedState, []history.Violation) {
 	s := decodedState{
 		tables:       map[string]decodedTable{},
 		types:        map[string]string{},
@@ -788,6 +790,10 @@ func decodeState(m history.Model) (decodedState, []history.Violation) {
 			// The keys of the projection of the tables are local to each
 			// replica: each seals and rewrites on its own time.
 			continue
+		case isAuthKey(k):
+			// Auth catalog records (0x0d..0x11) are validated strictly by
+			// decodeAuthState and compared logically across serial runs.
+			continue
 		case outboxcheck.IsOutboxKey(k):
 			// The keys of the events of EMIT ASYNC INTO hold the times and
 			// the positions that the server gives the events when it commits
@@ -819,8 +825,8 @@ func decodeState(m history.Model) (decodedState, []history.Violation) {
 			vs = append(vs, stateViolation("the name %s names the nominal type %d, which has no descriptor", typeNames[id], id))
 			continue
 		}
-		if i := slices.IndexFunc(sqlmodel.TenantTypes, func(tt sqlmodel.TenantTypeDef) bool { return tt.Name == typeNames[id] }); i >= 0 && uint64(id) != sqlmodel.TenantType+uint64(i) {
-			vs = append(vs, stateViolation("the tenant type %s has the object ID %d, and the checks of the harness take %d: the load created another object before it", typeNames[id], id, sqlmodel.TenantType+uint64(i)))
+		if i := slices.IndexFunc(sqlmodel.TenantTypes, func(tt sqlmodel.TenantTypeDef) bool { return tt.Name == typeNames[id] }); i >= 0 && ids.TenantTypeID(id) != layout.Base()+ids.TenantTypeID(i) {
+			vs = append(vs, stateViolation("the tenant type %s has the object ID %d, and the checks of the harness take %d: the load created another object before it", typeNames[id], id, layout.Base()+ids.TenantTypeID(i)))
 		}
 		s.types[typeNames[id]] = d
 	}

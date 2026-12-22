@@ -554,84 +554,108 @@ var TenantTypes = []TenantTypeDef{
 }
 
 // TenantRefSep separates the name of a tenant type from a tenant ID in the
-// text of a tenant (TenantRef). No tenant ID has it.
+// text of a tenant (TenantLayout.Ref). No tenant ID has it.
 const TenantRefSep = "/"
 
-// TenantRef returns the text by which the harness names the tenant of the
-// tenant ID id of the tenant type typeID: id for h_tenant, and
-// <type>/<id> for another type, so that two tenants with the same ID and
-// different types have different texts. A Request names its tenant with
-// it, and the checks compare the tenants of the requests, the rows, and
-// the keys by it. A type that is no type of TenantTypes gives
-// #<object ID>/<id>.
-func TenantRef(typeID uint64, id string) string {
-	if typeID == TenantType {
+// TenantLayout maps TenantTypes to their catalog object IDs. Its zero value
+// starts h_tenant at TenantType; AuthTenantLayout shifts the range past the
+// reserved admin token.
+type TenantLayout struct {
+	base ids.TenantTypeID
+}
+
+// DefaultTenantLayout returns the layout for an instance without auth
+// bootstrap (h_tenant at TenantType).
+func DefaultTenantLayout() TenantLayout { return TenantLayout{base: ids.TenantTypeID(TenantType)} }
+
+// AuthTenantLayout returns the layout for an instance bootstrapped with auth
+// enabled, where the reserved admin token occupies TenantType and h_tenant
+// starts at TenantType + 1.
+func AuthTenantLayout() TenantLayout { return TenantLayout{base: ids.TenantTypeID(TenantType + 1)} }
+
+// Base returns the catalog object ID of h_tenant under l.
+func (l TenantLayout) Base() ids.TenantTypeID {
+	if l.base == 0 {
+		return ids.TenantTypeID(TenantType)
+	}
+	return l.base
+}
+
+// Ref returns the text by which the harness names the tenant of the tenant ID
+// id of the tenant type typeID under l: id for h_tenant, and <type>/<id> for
+// another type, so that two tenants with the same ID and different types have
+// different texts. A Request names its tenant with it, and the checks compare
+// the tenants of the requests, the rows, and the keys by it. A type that is
+// no type of TenantTypes gives #<object ID>/<id>.
+func (l TenantLayout) Ref(typeID ids.TenantTypeID, id string) string {
+	base := l.Base()
+	if typeID == base {
 		return id
 	}
-	if i := typeID - TenantType; typeID > TenantType && i < uint64(len(TenantTypes)) {
+	if i := typeID - base; typeID > base && uint64(i) < uint64(len(TenantTypes)) {
 		return TenantTypes[i].Name + TenantRefSep + id
 	}
 	return fmt.Sprintf("#%d%s%s", typeID, TenantRefSep, id)
 }
 
-// SplitTenantRef returns the object ID of the tenant type, the kind of its
-// base type, and the tenant ID of the tenant ref, which TenantRef returned.
-// It fails on a ref with the name of no tenant type of TenantTypes.
-func SplitTenantRef(ref string) (typeID uint64, base types.Kind, id string, err error) {
+// SplitRef returns the object ID of the tenant type, the kind of its base
+// type, and the tenant ID of the tenant ref under l, which Ref returned. It
+// fails on a ref with the name of no tenant type of TenantTypes.
+func (l TenantLayout) SplitRef(ref string) (typeID ids.TenantTypeID, base types.Kind, id string, err error) {
+	baseID := l.Base()
 	name, id, found := strings.Cut(ref, TenantRefSep)
 	if !found {
-		return TenantType, types.String, ref, nil
+		return baseID, types.String, ref, nil
 	}
 	for i, tt := range TenantTypes {
 		if tt.Name == name {
-			return TenantType + uint64(i), tt.Base, id, nil
+			return baseID + ids.TenantTypeID(i), tt.Base, id, nil
 		}
 	}
 	return 0, 0, "", fmt.Errorf("the tenant %q names no tenant type of the loads", ref)
 }
 
-// TenantKeyOf returns the tenant key of the tenant ref. It fails on a ref
-// that SplitTenantRef does not take, and on a tenant ID that its type does
-// not take.
-func TenantKeyOf(ref string) (tenant.Key, error) {
-	typeID, base, id, err := SplitTenantRef(ref)
+// KeyOf returns the tenant key of ref under l. It fails on a ref that SplitRef
+// does not take, and on a tenant ID that its type does not take.
+func (l TenantLayout) KeyOf(ref string) (tenant.Key, error) {
+	typeID, base, id, err := l.SplitRef(ref)
 	if err != nil {
 		return tenant.Key{}, err
 	}
-	return tenant.ParseOfKind(ids.TenantTypeID(typeID), base, id, "the tenant ID")
+	return tenant.ParseOfKind(typeID, base, id, "the tenant ID")
 }
 
-// TenantTypeOf returns the object ID of the tenant type of the tenant ref,
-// or 0 for a ref that SplitTenantRef does not take.
-func TenantTypeOf(ref string) uint64 {
-	typeID, _, _, err := SplitTenantRef(ref)
+// TypeOf returns the object ID of the tenant type of ref under l, or 0 if
+// ref does not name a load tenant type.
+func (l TenantLayout) TypeOf(ref string) ids.TenantTypeID {
+	typeID, _, _, err := l.SplitRef(ref)
 	if err != nil {
 		return 0
 	}
 	return typeID
 }
 
-// TenantKeyspace returns the tenant of the keys of the tenant ref.
-func TenantKeyspace(ref string) keyspace.Tenant {
-	typeID, _, id, err := SplitTenantRef(ref)
+// Keyspace returns the keyspace tenant of ref under l.
+func (l TenantLayout) Keyspace(ref string) keyspace.Tenant {
+	typeID, _, id, err := l.SplitRef(ref)
 	if err != nil {
 		return keyspace.ForTenant(0, ref)
 	}
-	return keyspace.ForTenant(ids.TenantTypeID(typeID), id)
+	return keyspace.ForTenant(typeID, id)
 }
 
-// ShardOfTenant returns the shard of the tenant ref in sm.
-func ShardOfTenant(sm shardmap.Map, ref string) string {
-	typeID, _, id, err := SplitTenantRef(ref)
+// ShardOfTenant returns the shard of ref in sm under l.
+func (l TenantLayout) ShardOfTenant(sm shardmap.Map, ref string) string {
+	typeID, _, id, err := l.SplitRef(ref)
 	if err != nil {
 		return ""
 	}
-	return string(sm.ShardForTenant(ids.TenantTypeID(typeID), id))
+	return string(sm.ShardForTenant(typeID, id))
 }
 
-// TenantOf returns the tenant ref of v, a value of a tenant column of the
-// tenant type typeID. ok is false when v holds no tenant ID.
-func TenantOf(typeID uint64, v Value) (ref string, ok bool) {
+// TenantOf returns the tenant ref of v for tenant type typeID under l. ok is
+// false when v holds no tenant ID.
+func (l TenantLayout) TenantOf(typeID ids.TenantTypeID, v Value) (ref string, ok bool) {
 	typ, ok := KindOf(v).SQLType()
 	if !ok {
 		return "", false
@@ -640,7 +664,7 @@ func TenantOf(typeID uint64, v Value) (ref string, ok bool) {
 	if !ok {
 		return "", false
 	}
-	tid, err := tenant.Of(ids.TenantTypeID(typeID), tv, "")
+	tid, err := tenant.Of(typeID, tv, "")
 	if err != nil {
 		return "", false
 	}
@@ -648,7 +672,7 @@ func TenantOf(typeID uint64, v Value) (ref string, ok bool) {
 	if !ok {
 		return "", false
 	}
-	return TenantRef(typeID, id), true
+	return l.Ref(typeID, id), true
 }
 
 // tenantValues holds the tenant ID of a value of each type. The second

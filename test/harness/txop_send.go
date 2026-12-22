@@ -180,7 +180,7 @@ func (c *serverClient) awaitOpPreconditions(ctx context.Context, p workload.TxOp
 		<-clock.NewTimer(clock.Real{}, p.Wait).C()
 	}
 	if p.AwaitParts > 0 {
-		if err := awaitColumnarParts(ctx, c.addr, p.AwaitParts); err != nil {
+		if err := awaitColumnarParts(ctx, c.addr, c.auth, p.AwaitParts); err != nil {
 			return err
 		}
 	}

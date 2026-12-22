@@ -546,7 +546,7 @@ func (cc *Checker) dlqStatements(env Env, i int) entryDLQStmts {
 	}
 	tenant := keyspace.NoTenant()
 	if tn, ok := env.History.Ops[i].Request.Tenant.Get(); ok {
-		tenant = sqlmodel.TenantKeyspace(tn)
+		tenant = env.History.TenantLayout.Keyspace(tn)
 	}
 	group := func(name string) (cgroup, bool) {
 		for _, id := range slices.Sorted(maps.Keys(cc.names)) {
@@ -1397,7 +1397,7 @@ func (cc *Checker) checkFencedDeliveries(env Env, lsn logentry.LSN, s *cshard) {
 		return
 	}
 	for _, g := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
-		if ref := checkcore.GroupRef(g.tenant); ref == "" || !env.Fences.IsSetting(ref) {
+		if ref := checkcore.GroupRef(env.History.TenantLayout, g.tenant); ref == "" || !env.Fences.IsSetting(ref) {
 			continue
 		}
 		st := s.groups[g]
@@ -1522,7 +1522,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 	cc.holdSpans(env, lsn, ev, b, a)
 	cc.trackDelivery(env, lsn, cc.shards[shard], g, ev, b, a, has(stmts.seeks, g))
 	if starts := a.kind == ckInflight && a.val.inflight.Delivering() && (b.kind != ckInflight || !b.val.inflight.Delivering() || b.val.inflight.Token != a.val.inflight.Token); starts {
-		if fenceBlocks(env.Fences, g.tenant) {
+		if fenceBlocks(env.History.TenantLayout, env.Fences, g.tenant) {
 			env.Findings.AddViolation("TN-4", "the committed entry at LSN %d delivers the event %s to the Consumer %s %s, which has a fence", lsn, tag, name, describeGroupTenant(g))
 		}
 		if cc.gaveBack[ev] {
@@ -1603,7 +1603,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 		}
 		if settled {
 			cc.checkSettleValid(env, lsn, i, g, ev, f, b.val.band, now, fromSettle)
-			if ref := checkcore.GroupRef(g.tenant); fromSettle && ref != "" {
+			if ref := checkcore.GroupRef(env.History.TenantLayout, g.tenant); fromSettle && ref != "" {
 				if _, fenced := env.Fences.CurrentFence(ref); fenced {
 					env.Findings.AddViolation("TN-4", "the committed entry at LSN %d settles the delivery of the event %s of the Consumer %s %s with a lone %s, which has no fence_token, and the tenant has a fence", lsn, tag, name, describeGroupTenant(g), action)
 				}
@@ -1702,7 +1702,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 // to the DLQ (EV-1).
 func (cc *Checker) checkGiveBack(env Env, lsn logentry.LSN, g cgroup, ev cevent, f consumerkey.ConsumerInflight, p consumerkey.ConsumerPending) {
 	name, tag := cc.consumerName(ev.consumer), eventTagOf(env.Streams, ev.id)
-	if ref := checkcore.GroupRef(g.tenant); ref == "" || !env.Fences.IsSetting(ref) {
+	if ref := checkcore.GroupRef(env.History.TenantLayout, g.tenant); ref == "" || !env.Fences.IsSetting(ref) {
 		env.Findings.AddViolation("EV-2", "the committed entry at LSN %d ends the delivery of the event %s to the Consumer %s %s, and makes it wait for a delivery again, with no settlement and no new fence of its tenant", lsn, tag, name, describeGroupTenant(g))
 		return
 	}
@@ -1896,7 +1896,7 @@ func (cc *Checker) seekGives(env Env, lsn logentry.LSN, g cgroup, k seekAt, inDL
 	if d == nil {
 		return owed
 	}
-	tn, has := tenantOfGroup(g)
+	tn, has := tenantOfGroup(env.History.TenantLayout, g)
 	for ce := range env.Streams.Events() {
 		evTn, evHasTn := ce.Tenant.Get()
 		heldAt, hasHeld := ce.HeldAt.Get()
@@ -2241,7 +2241,7 @@ func (cc *Checker) checkEntering(env Env, lsn logentry.LSN, g cgroup, ev cevent,
 			env.Findings.AddViolation("EV-5", "the committed entry at LSN %d makes the event %s %s for the Consumer %s, and its Stream does not hold it as visible at that LSN", lsn, tag, describeCState(a), name)
 		}
 	}
-	tn, has := tenantOfGroup(g)
+	tn, has := tenantOfGroup(env.History.TenantLayout, g)
 	if !has || !hasEv {
 		return
 	}
@@ -2401,16 +2401,6 @@ func (cc *Checker) heldBytes(g cgroup, st *cgroupState) uint64 {
 	return n
 }
 
-// tenantOfGroup returns the tenant ref of the tenant of g, and false for
-// the events of no tenant.
-func tenantOfGroup(g cgroup) (string, bool) {
-	id, has := g.tenant.ID()
-	if !has {
-		return "", false
-	}
-	return sqlmodel.TenantRef(uint64(g.tenant.TypeID()), id), true
-}
-
 // describeGroupTenant describes the tenant of g for a message.
 func describeGroupTenant(g cgroup) string {
 	id, has := g.tenant.ID()
@@ -2523,7 +2513,7 @@ func (cc *Checker) checkQueueSizes(env Env, lsn logentry.LSN, shard ids.ShardID,
 			if g.consumer != id {
 				continue
 			}
-			tn, _ := tenantOfGroup(g)
+			tn, _ := tenantOfGroup(env.History.TenantLayout, g)
 			for _, m := range []map[[16]byte]*cval{groups[g].pending, groups[g].inflight} {
 				for _, eid := range slices.SortedFunc(maps.Keys(m), checkcore.CompareEventID) {
 					add(tn, uint64(m[eid].event.Size))
@@ -2555,7 +2545,7 @@ func (cc *Checker) checkQueueSizes(env Env, lsn logentry.LSN, shard ids.ShardID,
 // to the max_inflight_per_tenant of the Consumer.
 func (cc *Checker) capacity(env Env, shard ids.ShardID, g cgroup, now ids.EpochMicros) int {
 	st := cc.shards[shard].groups[g]
-	if st == nil || fenceBlocks(env.Fences, g.tenant) {
+	if st == nil || fenceBlocks(env.History.TenantLayout, env.Fences, g.tenant) {
 		return 0
 	}
 	due := 0
@@ -2661,8 +2651,9 @@ func (cc *Checker) checkFairness(env Env, lsn logentry.LSN, shard ids.ShardID, c
 			}
 		}
 		slices.SortFunc(groups, compareCGroups)
+		layout := env.History.TenantLayout
 		if slices.ContainsFunc(groups, func(g cgroup) bool { return delivered[g] > 0 }) &&
-			slices.ContainsFunc(groups, func(g cgroup) bool { return fenceBlocks(env.Fences, g.tenant) && len(s.groups[g].pending) > 0 }) {
+			slices.ContainsFunc(groups, func(g cgroup) bool { return fenceBlocks(layout, env.Fences, g.tenant) && len(s.groups[g].pending) > 0 }) {
 			cc.scenes[checkcore.SceneFenceFairSkipped]++
 		}
 		for x, a := range groups {
@@ -2738,7 +2729,7 @@ func (cc *Checker) checkPurge(env Env, lsn logentry.LSN, i int, shard ids.ShardI
 		if err != nil {
 			continue
 		}
-		purged := sqlmodel.TenantKeyspace(tn)
+		purged := env.History.TenantLayout.Keyspace(tn)
 		cc.purged[tn] = append(cc.purged[tn], lsn)
 		for _, g := range slices.SortedFunc(maps.Keys(cc.shards[shard].groups), compareCGroups) {
 			st := cc.shards[shard].groups[g]
@@ -2994,7 +2985,7 @@ func (cc *Checker) checkDeliveries(env Env) {
 		id, known := resolveID(rc.Consumer, atLSN)
 		rtn, rhas := r.Tenant.ID()
 		if rhas {
-			rtn = sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), rtn)
+			rtn = env.History.TenantLayout.Ref(r.Tenant.TypeID(), rtn)
 		}
 		if err != nil || r.Kind != streamkey.ReceiptDelivery || !known || r.ObjectID != id || checkcore.EventIDText(r.EventID) != d.EventID || rhas != (d.Tenant != "") || rtn != d.Tenant {
 			env.Findings.AddViolation("EV-4", "record %d of the Consumers is a delivery of the event %s to the Consumer %s, %s, and its receipt does not name a delivery of that event of that tenant to that Consumer", rc.Index, d.Tag, rc.Consumer, checkcore.DescribeTenant(d.Tenant != "", d.Tenant))

@@ -1098,7 +1098,7 @@ func MatchTenantSharedIn(t *Tracker, env Env, i int, obs []checkcore.Observation
 	const maxPairs = 4096
 	sm := shardmap.Default()
 	tn, _ := env.History.Ops[i].Request.Tenant.Get()
-	sid := sqlmodel.ShardOfTenant(sm, tn)
+	sid := env.History.TenantLayout.ShardOfTenant(sm, tn)
 	opEnd := env.History.Ops[i].Ended
 
 	touched := map[string]bool{}

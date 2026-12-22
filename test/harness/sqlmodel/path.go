@@ -384,7 +384,7 @@ func (ev *evaluator) targetRow(cur *rowScope, h hop, vals []Value) ([]Value, boo
 	if err != nil {
 		return nil, false, err
 	}
-	tn, _ := RowTenant(cur.t, cur.row)
+	tn, _ := ev.b.cat.Layout().RowTenant(cur.t, cur.row)
 	key, err := LinkKey(target.t, h.link.TargetUnique, tn, vals)
 	if err != nil {
 		return nil, false, err

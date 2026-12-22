@@ -65,7 +65,9 @@ const compactTenant = "compact-a"
 
 // compactTruncatedTenant returns the tenant of the events of the first
 // segment of cwWorkStream that streamCompactTruncateOp deletes.
-func compactTruncatedTenant() string { return workload.TenantOnShardOf(compactTenant, "compact-b") }
+func compactTruncatedTenant(layout sqlmodel.TenantLayout) string {
+	return workload.TenantOnShardOf(layout, compactTenant, "compact-b")
+}
 
 // streamCompactTruncateMarker is a reserved marker used by
 // streamCompactTruncateOp.
@@ -74,8 +76,8 @@ const streamCompactTruncateMarker = workload.FinalMarkers - 2048
 // streamCompactTruncateOp returns the batch of compactTruncatedTenant that
 // truncates cwWorkStream, so that the first segment of the Stream on the
 // shard of compactTenant keeps one live record of three.
-func streamCompactTruncateOp() workload.TxOp {
-	tn := compactTruncatedTenant()
+func streamCompactTruncateOp(layout sqlmodel.TenantLayout) workload.TxOp {
+	tn := compactTruncatedTenant(layout)
 	return workload.ExecuteTxOp(tn, history.Step{SQL: "TRUNCATE STREAM " + workload.CwWorkStream}, workload.MarkerStepIn(tn, streamCompactTruncateMarker))
 }
 
@@ -243,13 +245,13 @@ const compactAcks = 2
 //
 // It reports stuck when c_work has no event to deliver before compactAcks
 // ACKs succeeded. Then no segment of cwWorkStream becomes compactable.
-func driveCompactStreamConsumer(ctx context.Context, addr string, life, w int, rec *recorder) (stuck bool, _ error) {
-	_, stuck, err := driveCompactStreamConsumerMarked(ctx, addr, life, w, rec)
+func driveCompactStreamConsumer(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) (stuck bool, _ error) {
+	_, stuck, err := driveCompactStreamConsumerMarked(ctx, addr, auth, life, w, rec)
 	return stuck, err
 }
 
-func driveCompactStreamConsumerMarked(ctx context.Context, addr string, life, w int, rec *recorder) ([]consumeMark, bool, error) {
-	client, err := newServerClient(addr, history.EntryGRPC)
+func driveCompactStreamConsumerMarked(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) ([]consumeMark, bool, error) {
+	client, err := newServerClient(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return nil, false, err
 	}

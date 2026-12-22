@@ -79,14 +79,14 @@ func TestTheScopeOfADropOutboxComesFromItsStatement(t *testing.T) {
 		want dropScope
 		ok   bool
 	}{
-		{"DROP OUTBOX FROM TENANT h_tenant 'a' ON ev_keep", dropScope{tenant: sqlmodel.TenantKeyspace("a"), on: "ev_keep"}, true},
-		{"DROP OUTBOX TO TENANT h_org 'o'", dropScope{to: true, tenant: sqlmodel.TenantKeyspace("h_org" + sqlmodel.TenantRefSep + "o")}, true},
+		{"DROP OUTBOX FROM TENANT h_tenant 'a' ON ev_keep", dropScope{tenant: sqlmodel.DefaultTenantLayout().Keyspace("a"), on: "ev_keep"}, true},
+		{"DROP OUTBOX TO TENANT h_org 'o'", dropScope{to: true, tenant: sqlmodel.DefaultTenantLayout().Keyspace("h_org" + sqlmodel.TenantRefSep + "o")}, true},
 		{"DROP OUTBOX FROM GLOBAL ON ev_keep", dropScope{tenant: keyspace.NoTenant(), on: "ev_keep"}, true},
 		{"DROP OUTBOX TO GLOBAL", dropScope{to: true, tenant: keyspace.NoTenant()}, true},
 		{"DROP OUTBOX FROM TENANT h_tenant $p1", dropScope{}, false},
 		{"PAUSE OUTBOX", dropScope{}, false},
 	} {
-		got, ok := parseDropOutbox(tc.sql)
+		got, ok := parseDropOutbox(sqlmodel.DefaultTenantLayout(), tc.sql)
 		if ok != tc.ok || got != tc.want {
 			t.Errorf("parseDropOutbox(%q) = %+v, %t, want %+v, %t", tc.sql, got, ok, tc.want, tc.ok)
 		}

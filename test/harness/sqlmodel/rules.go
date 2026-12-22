@@ -158,7 +158,7 @@ func positions(t *catalog.Table, ids []catalog.ColumnID, what string) ([]int, er
 // errors that it can end with. The values of NOW() and uuidv7() are any
 // values of their types.
 func Eval(t *catalog.Table, row []Value, e syntax.Expr, want types.Type) (v Value, fails Failures, ok bool, err error) {
-	bd := newBinder(NewCatalog(), nil, nil)
+	bd := newBinder(NewCatalog(DefaultTenantLayout()), nil, nil)
 	var sc *scope
 	if t != nil {
 		sc = &scope{items: []scopeItem{{def: t}}}

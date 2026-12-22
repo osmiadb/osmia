@@ -71,7 +71,9 @@ func (e eventSchemaView) EventDefAt(id catalog.ObjectID, at logentry.LSN) (sqlmo
 }
 
 func (c *TxChecker) historyIndex() *checkcore.HistoryIndex {
-	return c.idem.HistoryIndex(c.ops, c.probes.Statements(), c.probes.RefusedMap(), c.multiShard, c.shardOf)
+	h := c.idem.HistoryIndex(c.ops, c.probes.Statements(), c.probes.RefusedMap(), c.multiShard, c.shardOf)
+	h.TenantLayout = c.layout
+	return h
 }
 
 func (c *TxChecker) purgeIndex() *checkcore.PurgeIndex {

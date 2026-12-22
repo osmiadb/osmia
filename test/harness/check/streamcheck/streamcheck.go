@@ -804,7 +804,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			if ev.HasTenant {
 				// The checks name a tenant by its tenant ref, as the
 				// requests do.
-				ev.Tenant = sqlmodel.TenantRef(uint64(ev.TenantTypeID), ev.Tenant)
+				ev.Tenant = env.History.TenantLayout.Ref(ev.TenantTypeID, ev.Tenant)
 			}
 			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: uint64(a.Position) + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
 			appended = append(appended, ce)
@@ -1255,7 +1255,7 @@ func (sc *Checker) checkGivenReceiptTo(env Env, i int, ce *committedEvent, w wan
 	case w.Vis.Given() && receipt == "":
 		add("EV-5", "the answer of operation %d gives its event %s with VISIBLE AT or VISIBLE AFTER no receipt", op.ID, ce.tag())
 	case w.Vis.Given():
-		if d := receiptNames(receipt, ce); d != "" {
+		if d := receiptNames(env.History.TenantLayout, receipt, ce); d != "" {
 			add("EV-5", "the answer of operation %d gives its event %s a receipt that %s", op.ID, ce.tag(), d)
 		}
 	}

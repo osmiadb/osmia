@@ -1,6 +1,7 @@
 package check
 
 import (
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -39,7 +40,7 @@ func TestTheKeysOfTheOutboxAreChangesOfTheOutbox(t *testing.T) {
 		logentry.TableDeleteRange{Lower: payloads.Start, Upper: payloads.End},
 		logentry.TableDeleteRange{Lower: retired.Start, Upper: retired.End},
 	}
-	ch, err := txmodel.NewModel().Decode(logentry.Entry{LSN: 1, Mutations: muts})
+	ch, err := txmodel.NewModel(sqlmodel.DefaultTenantLayout()).Decode(logentry.Entry{LSN: 1, Mutations: muts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +65,7 @@ func TestTheKeysOfTheOutboxAreChangesOfTheOutbox(t *testing.T) {
 			m.Tables[string(p.Key)] = string(p.Value)
 		}
 	}
-	s, vs := decodeState(m)
+	s, vs := decodeState(m, sqlmodel.DefaultTenantLayout())
 	if len(vs) > 0 || len(s.other) != 0 {
 		t.Fatalf("the serial state of the keys of the outbox has the violations %v and the other keys %d, want none", vs, len(s.other))
 	}

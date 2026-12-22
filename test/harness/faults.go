@@ -68,6 +68,9 @@ type Size struct {
 	Corruptions   int
 	ClockJumps    int
 	Disconnects   int
+	// AuthRuns is the number of auth-bootstrapped server runs executed outside
+	// FaultNames using a dedicated deterministic seed stream.
+	AuthRuns int
 	// Parallel is the number of runs at a time. 0 means the number of the
 	// CPUs that the process can use.
 	Parallel int
@@ -258,7 +261,7 @@ func CrashKinds(variant string) []string {
 // each fault that this build can inject, once, and a scenario of each kind
 // of the crash points.
 func ShortSize() Size {
-	s := Size{Kills: len(faultVariants(FaultKill)), Corruptions: len(faultVariants(FaultCorruption)), ClockJumps: len(faultVariants(FaultClock)), Disconnects: len(faultVariants(FaultDisconnect))}
+	s := Size{Kills: len(faultVariants(FaultKill)), Corruptions: len(faultVariants(FaultCorruption)), ClockJumps: len(faultVariants(FaultClock)), Disconnects: len(faultVariants(FaultDisconnect)), AuthRuns: 1}
 	if diskFaultsBuilt {
 		s.CrashPoints, s.WriteFailures = 1, len(faultVariants(FaultWrite))
 	}
@@ -271,7 +274,7 @@ var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, 
 
 // check returns an error when this build cannot run a run of the size.
 func (s Size) check() error {
-	if s.Kills < 0 || s.CrashPoints < 0 || s.WriteFailures < 0 || s.Corruptions < 0 || s.ClockJumps < 0 || s.Disconnects < 0 || s.Parallel < 0 {
+	if s.Kills < 0 || s.CrashPoints < 0 || s.WriteFailures < 0 || s.Corruptions < 0 || s.ClockJumps < 0 || s.Disconnects < 0 || s.AuthRuns < 0 || s.Parallel < 0 {
 		return fmt.Errorf("the size %+v has a negative number", s)
 	}
 	if !diskFaultsBuilt && (s.CrashPoints > 0 || s.WriteFailures > 0) {
@@ -409,6 +412,9 @@ type FaultReport struct {
 	Scenes check.Scenes
 	// Runs is the number of runs.
 	Runs int
+	// AuthRunsCompleted is the number of auth-bootstrapped runs completed.
+	// Auth runs are scheduled outside FaultNames and never appear in Injected.
+	AuthRunsCompleted int
 	// Failed holds the runs that found a violation. Each one is kept in its
 	// directory under the root.
 	Failed []*Result
@@ -432,6 +438,34 @@ func (fr faultRun) String() string {
 // the seed s.
 func faultSeed(s Seed, f, i int) Seed {
 	return Seed(rand.New(rand.NewPCG(uint64(s), StreamFaults<<40|uint64(f)<<32|uint64(i))).Uint64())
+}
+
+// authSeed returns the deterministic seed of auth run i in a run of the faults
+// with seed s, drawn from a dedicated stream separate from FaultNames.
+func authSeed(s Seed, i int) Seed {
+	return Seed(rand.New(rand.NewPCG(uint64(s), workload.StreamAuth^uint64(i))).Uint64())
+}
+
+type authRunPlan struct {
+	index int
+	seed  Seed
+}
+
+// planAuthRuns partitions 0..cfg.Size.AuthRuns-1 across cfg.Part by global
+// index. Targeted fault-variant runs skip auth runs.
+func planAuthRuns(cfg FaultConfig) []authRunPlan {
+	if cfg.Variant != "" || cfg.Size.AuthRuns <= 0 {
+		return nil
+	}
+	part := cfg.Part.normalized()
+	var out []authRunPlan
+	for i := range cfg.Size.AuthRuns {
+		if i%part.Total != part.Index {
+			continue
+		}
+		out = append(out, authRunPlan{index: i, seed: authSeed(cfg.Seed, i)})
+	}
+	return out
 }
 
 // planFaultRuns returns the non-crash-point runs of cfg, filtered to cfg.Part.
@@ -562,11 +596,32 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 	}
 
 	// After a run that fails, and after the end of ctx, no more runs start.
-	err := testworkers.EachOn(parallel, len(runs), func(i int) error {
+	authPlans := planAuthRuns(cfg)
+	err := testworkers.EachOn(parallel, len(runs)+len(authPlans), func(i int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if enough.Load() {
+			return nil
+		}
+		if i >= len(runs) {
+			ap := authPlans[i-len(runs)]
+			res, err := runAuthRun(ctx, cfg.Root, ap.seed, cfg.Defects)
+			if err != nil {
+				return fmt.Errorf("run auth run %d with the seed %s: %w", ap.index, ap.seed, err)
+			}
+			res.Fault = fmt.Sprintf("auth run %d with the seed %s", ap.index, ap.seed)
+			mu.Lock()
+			defer mu.Unlock()
+			if cfg.Enough != nil && cfg.Enough(res) {
+				enough.Store(true)
+			}
+			rep.Runs++
+			rep.AuthRunsCompleted++
+			rep.Scenes.Add(res.Scenes)
+			if len(res.Violations) > 0 {
+				rep.Failed = append(rep.Failed, res)
+			}
 			return nil
 		}
 		fr := runs[i]

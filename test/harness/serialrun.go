@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // The files of a serial run, in its directory, next to the data directory
@@ -32,7 +33,7 @@ const (
 //
 // checkSerial returns an error when it cannot run the serial run, which is a
 // defect in the harness or in its environment.
-func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state history.Model) ([]history.Violation, error) {
+func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state history.Model, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout) ([]history.Violation, error) {
 	steps, vs, err := c.SerialPlan()
 	if vs != nil {
 		return vs, nil
@@ -44,8 +45,8 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 		return nil, fmt.Errorf("make the directory of the serial run: %w", err)
 	}
 	dataDir := filepath.Join(dir, "data")
-	stop, err := runServerLife(ctx, dir, 0, dataDir, func(addr string) error {
-		return sendSerial(ctx, addr, c.SerialRequest, steps)
+	stop, err := runServerLife(ctx, dir, 0, dataDir, authSeed, func(addr string) error {
+		return sendSerial(ctx, addr, auth, c.SerialRequest, steps)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("the serial run: %w", err)
@@ -79,14 +80,14 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 	}
 	serial, mergeVs := check.MergeShardLayers(serialByShard)
 	vs = append(vs, mergeVs...)
-	return append(vs, check.CheckSerialState(state, serial)...), nil
+	return append(vs, check.CheckSerialState(state, serial, layout)...), nil
 }
 
 // sendSerial sends the request that request returns for each step to the
 // server at addr, one after the other, through the entry point of the
 // request, and keeps the answer in the step. It returns an error only when
 // it cannot send a request, which is a defect in the harness.
-func sendSerial(ctx context.Context, addr string, request func(check.SerialStep) history.Request, steps []check.SerialStep) error {
+func sendSerial(ctx context.Context, addr string, auth authIdentity, request func(check.SerialStep) history.Request, steps []check.SerialStep) error {
 	clients := map[string]*serverClient{}
 	defer func() {
 		for _, c := range clients {
@@ -112,7 +113,7 @@ func sendSerial(ctx context.Context, addr string, request func(check.SerialStep)
 		c, ok := clients[req.EntryPoint]
 		if !ok {
 			var err error
-			if c, err = newServerClient(addr, req.EntryPoint); err != nil {
+			if c, err = newServerClient(addr, req.EntryPoint, auth); err != nil {
 				return err
 			}
 			clients[req.EntryPoint] = c

@@ -356,8 +356,9 @@ func (w *withScope) find(c *syntax.CTE) *withScope {
 // WITH or of unnest as a table with the columns of the query, with its rows
 // in the layout of t.
 type tableData struct {
-	t    *catalog.Table
-	rows []Row
+	layout TenantLayout
+	t      *catalog.Table
+	rows   []Row
 	// byCol holds the rows at each value of an INT64 column, by the position
 	// of the column, which at fills when it first needs it.
 	byCol map[int]map[int64][]Row
@@ -448,7 +449,7 @@ func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
 		return nil, fmt.Errorf("the catalog of the binding has no table %d", id)
 	}
 	if qr.typing {
-		return &tableData{t: def}, nil
+		return &tableData{layout: qr.b.cat.Layout(), t: def}, nil
 	}
 	at, ok := qr.src.Def(id)
 	if !ok {
@@ -473,7 +474,7 @@ func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &tableData{t: def, rows: make([]Row, len(rows))}
+	d := &tableData{layout: qr.b.cat.Layout(), t: def, rows: make([]Row, len(rows))}
 	for i, r := range rows {
 		d.rows[i] = Row{Key: r.Key, Values: ProjectRow(r.Values, at, def)}
 	}
@@ -1114,4 +1115,55 @@ func (ev *evaluator) inQuery(e *syntax.In) (outcome, error) {
 	}
 	out.ok = true
 	return out, nil
+}
+
+// RowInputs returns the number of the input rows of the statement s with
+// the parameters params, and true when its input rows have positions: an
+// INSERT, into a table or into dead_letters(), with VALUES or with a query
+// that reads a standalone unnest of a parameter, and an EMIT with VALUES and
+// no FROM, or whose FROM is a standalone unnest of a parameter, without
+// WHERE and ORDER BY. The load sends no aggregate function in such a query.
+func RowInputs(s syntax.Statement, params []Value) (int, bool) {
+	unnestOf := func(from *syntax.From) (int, bool) {
+		if from == nil || from.Unnest != nil {
+			return 0, false
+		}
+		tf, ok := from.First.(*syntax.TableFunc)
+		if !ok || !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 {
+			return 0, false
+		}
+		p, ok := tf.Args[0].(*syntax.Param)
+		if !ok {
+			return 0, false
+		}
+		v, ok := ParamOf(params, p)
+		if !ok || v.Array == nil {
+			return 0, false
+		}
+		return len(*v.Array), true
+	}
+	switch s := s.(type) {
+	case *syntax.Insert:
+		if s.Query == nil {
+			return len(s.Values), len(s.Values) > 0
+		}
+		q := s.Query
+		if len(q.With) > 0 || len(q.Selects) != 1 || len(q.OrderBy) > 0 || q.OrderSwitch != nil || q.Limit != nil {
+			return 0, false
+		}
+		sel := q.Selects[0]
+		if sel.Distinct || sel.Where != nil || len(sel.GroupBy) > 0 || sel.Having != nil {
+			return 0, false
+		}
+		return unnestOf(sel.From)
+	case *syntax.Emit:
+		if s.From == nil {
+			return len(s.Values), len(s.Values) > 0
+		}
+		if s.Where != nil || len(s.OrderBy) > 0 || s.OrderSwitch != nil {
+			return 0, false
+		}
+		return unnestOf(s.From)
+	}
+	return 0, false
 }

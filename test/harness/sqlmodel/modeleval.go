@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -41,6 +40,7 @@ import (
 type Tx struct {
 	src    Tables
 	tenant string
+	layout TenantLayout
 	opts   TxOptions
 	// writes holds the last write of the transaction to each row, and order
 	// the rows in the order of their first writes.
@@ -152,12 +152,12 @@ func (r *Result) Gives(rows []string) bool {
 func (r *Result) Shown() int { return relation{rows: r.Rows, limit: r.Limit}.shown() }
 
 // NewTx returns a Tx on the state src for the tenant ref tenant, or for
-// every tenant when it is "".
-func NewTx(src Tables, tenant string, opts TxOptions) *Tx {
+// every tenant when it is "", interpreting tenant columns under layout.
+func NewTx(src Tables, tenant string, layout TenantLayout, opts TxOptions) *Tx {
 	if opts.Volatile == nil {
 		opts.Volatile = AnyVolatile{}
 	}
-	return &Tx{src: src, tenant: tenant, opts: opts, writes: map[rowRef]*write{}, floors: map[Counter]uint64{}, gaps: map[Counter]*NumberGap{}}
+	return &Tx{src: src, tenant: tenant, layout: layout, opts: opts, writes: map[rowRef]*write{}, floors: map[Counter]uint64{}, gaps: map[Counter]*NumberGap{}}
 }
 
 // Changes returns the writes of the transaction, in the order of the rows
@@ -222,7 +222,7 @@ func (tx *Tx) Rows(id catalog.ObjectID, tn string) ([]Row, error) {
 	out := make([]Row, 0, len(all))
 	for _, key := range slices.Sorted(maps.Keys(all)) {
 		row := all[key]
-		if tn == "" || rowTenantIs(def, row, tn) {
+		if tn == "" || tx.layout.rowTenantIs(def, row, tn) {
 			out = append(out, Row{Key: key, Values: row})
 		}
 	}
@@ -679,7 +679,7 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		changes = append(changes, rowChange{old: rows[k].Values, new: row})
 		for _, pos := range w.rules.auto {
 			if slices.Contains(w.set, pos) {
-				raiseFloor(stmtFloors, t, pos, row)
+				raiseFloor(tx.layout, stmtFloors, t, pos, row)
 			}
 		}
 	}
@@ -755,7 +755,7 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 		tx.put(rowRef{table: t.ID, key: r.key}, write{def: t, row: r.row})
 		for _, pos := range w.rules.auto {
 			if !r.numbered[pos] {
-				raiseFloor(stmtFloors, t, pos, r.row)
+				raiseFloor(tx.layout, stmtFloors, t, pos, r.row)
 			}
 		}
 		written = append(written, r.row)
@@ -931,7 +931,7 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors 
 	if err == nil && failed != 0 {
 		err = &FailError{Fails: r.fails, What: fmt.Sprintf("a row of the insert into the table %d", t.ID)}
 	}
-	if err == nil && tx.tenant != "" && !w.anyTenant && !rowTenantIs(t, r.row, tx.tenant) {
+	if err == nil && tx.tenant != "" && !w.anyTenant && !tx.layout.rowTenantIs(t, r.row, tx.tenant) {
 		err = fmt.Errorf("a row of the table %d has another tenant than the transaction", t.ID)
 	}
 	if err == nil {
@@ -1037,7 +1037,7 @@ func (tx *Tx) inputTuples(qr *queryRun, s *syntax.Insert) ([]inputTuple, error) 
 // unique constraint, in the tenant of row, on the state of tx, or "" for
 // none. A NULL in the columns matches no row.
 func (tx *Tx) uniqueRow(t *catalog.Table, pos []int, row []Value, self string) (string, error) {
-	tn, _ := RowTenant(t, row)
+	tn, _ := tx.layout.RowTenant(t, row)
 	for _, i := range pos {
 		if row[i].IsNull() {
 			return "", nil
@@ -1051,7 +1051,7 @@ func (tx *Tx) uniqueRow(t *catalog.Table, pos []int, row []Value, self string) (
 		if kr.Key == self {
 			continue
 		}
-		if other, _ := RowTenant(t, kr.Values); other != tn {
+		if other, _ := tx.layout.RowTenant(t, kr.Values); other != tn {
 			continue
 		}
 		if !slices.ContainsFunc(pos, func(i int) bool { return !SameValue(kr.Values[i], row[i]) }) {
@@ -1194,7 +1194,7 @@ func (tx *Tx) rowFails(b *Bound, w *writeBind, ch rowChange, key string) (Failur
 		if !changed {
 			continue
 		}
-		self, err := namesItself(t, lr, ch.new)
+		self, err := tx.layout.namesItself(t, lr, ch.new)
 		if err != nil {
 			return 0, "", err
 		}
@@ -1264,7 +1264,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			if !numbered[pos] {
 				continue
 			}
-			c := counterOf(t, pos, row)
+			c := tx.layout.counterOf(t, pos, row)
 			g := gaps[c]
 			if g == nil {
 				g = &NumberGap{}
@@ -1415,14 +1415,14 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			numbers(ch.new, r.numbered, true)
 			for _, pos := range w.rules.auto {
 				if !r.numbered[pos] {
-					raiseFloor(stmtFloors, t, pos, ch.new)
+					raiseFloor(tx.layout, stmtFloors, t, pos, ch.new)
 				}
 			}
 		} else {
 			if rowChanged && s.OnConflict != nil && !s.OnConflict.DoNothing {
 				for _, pos := range w.rules.auto {
 					if slices.Contains(w.conflict.set, pos) {
-						raiseFloor(stmtFloors, t, pos, ch.new)
+						raiseFloor(tx.layout, stmtFloors, t, pos, ch.new)
 					}
 				}
 			}
@@ -1527,7 +1527,7 @@ func (tx *Tx) uniqueFails(r *tableRules) (Failures, error) {
 		seen := map[string]bool{}
 		for _, kr := range rows {
 			vs := make([]Value, 0, len(pos)+1)
-			tn, _ := RowTenant(r.t, kr.Values)
+			tn, _ := tx.layout.RowTenant(r.t, kr.Values)
 			vs = append(vs, history.StringValue(tn))
 			null := false
 			for _, i := range pos {
@@ -1655,55 +1655,4 @@ func (o *RowOutcomes) Diff(got history.StepResult) string {
 		return fmt.Sprintf("returns the rows of the input rows %v, and the state gives %v", got.ReturnedRowIndices, o.Returned)
 	}
 	return ""
-}
-
-// RowInputs returns the number of the input rows of the statement s with
-// the parameters params, and true when its input rows have positions: an
-// INSERT, into a table or into dead_letters(), with VALUES or with a query
-// that reads a standalone unnest of a parameter, and an EMIT with VALUES and
-// no FROM, or whose FROM is a standalone unnest of a parameter, without
-// WHERE and ORDER BY. The load sends no aggregate function in such a query.
-func RowInputs(s syntax.Statement, params []Value) (int, bool) {
-	unnestOf := func(from *syntax.From) (int, bool) {
-		if from == nil || from.Unnest != nil {
-			return 0, false
-		}
-		tf, ok := from.First.(*syntax.TableFunc)
-		if !ok || !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 {
-			return 0, false
-		}
-		p, ok := tf.Args[0].(*syntax.Param)
-		if !ok {
-			return 0, false
-		}
-		v, ok := ParamOf(params, p)
-		if !ok || v.Array == nil {
-			return 0, false
-		}
-		return len(*v.Array), true
-	}
-	switch s := s.(type) {
-	case *syntax.Insert:
-		if s.Query == nil {
-			return len(s.Values), len(s.Values) > 0
-		}
-		q := s.Query
-		if len(q.With) > 0 || len(q.Selects) != 1 || len(q.OrderBy) > 0 || q.OrderSwitch != nil || q.Limit != nil {
-			return 0, false
-		}
-		sel := q.Selects[0]
-		if sel.Distinct || sel.Where != nil || len(sel.GroupBy) > 0 || sel.Having != nil {
-			return 0, false
-		}
-		return unnestOf(sel.From)
-	case *syntax.Emit:
-		if s.From == nil {
-			return len(s.Values), len(s.Values) > 0
-		}
-		if s.Where != nil || len(s.OrderBy) > 0 || s.OrderSwitch != nil {
-			return 0, false
-		}
-		return unnestOf(s.From)
-	}
-	return 0, false
 }

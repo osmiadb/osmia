@@ -31,10 +31,9 @@ var legacyFileLOC = map[string]int{
 	"internal/outbox/outbox.go":                         1365,
 	"internal/queryprocessor/access/bitmap_eval.go":     1355,
 	"internal/queryprocessor/access/bitmap_link.go":     1861,
-	"test/harness/check/consumercheck/consumercheck.go": 3144,
+	"test/harness/check/consumercheck/consumercheck.go": 3135,
 	"test/harness/check/sharedcheck/sharedcheck.go":     1624,
 	"test/harness/check/streamcheck/streamcheck.go":     1375,
-	"test/harness/serverfault.go":                       1384,
 	"test/harness/workload/alterload.go":                1430,
 	"test/harness/workload/load.go":                     1258,
 	"test/harness/workload/typeload.go":                 1349,
@@ -43,7 +42,7 @@ var legacyFileLOC = map[string]int{
 	"test/rangegen/shadow_exec.go":                      3046,
 	"test/harness/sqlmodel/eval.go":                     1519,
 	"test/harness/sqlmodel/modelbind.go":                1316,
-	"test/harness/sqlmodel/modeleval.go":                1709,
+	"test/harness/sqlmodel/modeleval.go":                1658,
 	"test/harness/sqlmodel/unparse.go":                  1232,
 }
 

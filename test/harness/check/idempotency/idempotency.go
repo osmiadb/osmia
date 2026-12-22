@@ -16,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
-	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
@@ -259,7 +258,7 @@ func targetShardOfKey(h *checkcore.HistoryIndex, tenant, key string, ops []int, 
 		}
 	}
 	if tenant != "" {
-		return ids.ShardID(sqlmodel.ShardOfTenant(shardmap.Default(), tenant))
+		return ids.ShardID(h.TenantLayout.ShardOfTenant(shardmap.Default(), tenant))
 	}
 	if _, ok := workload.ParseDDLMarker(key); ok {
 		return shardmap.MetaID

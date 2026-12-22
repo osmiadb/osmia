@@ -128,7 +128,7 @@ func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osm
 	}
 }
 
-// dlqTenantRef returns the tenant ref (sqlmodel.TenantRef) of the tenant k of a
+// dlqTenantRef returns the tenant ref (TenantLayout.Ref) of the tenant k of a
 // request of the command, which names its tenant type with its namespace,
 // or "" for no tenant.
 func dlqTenantRef(k *osmiav1.TenantKey) string {
@@ -196,6 +196,24 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	return out, nil
 }
 
+// requireFrontAuth rejects requests to a CLI front server when expected is
+// non-empty and the Authorization header does not match it, without including
+// the token value in the response.
+func requireFrontAuth(expected string, next http.Handler) http.Handler {
+	if expected == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != expected {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"code":"unauthenticated","message":"missing or invalid Authorization header"}`)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // runDLQCLI runs osmia dlq redrive of c_fan twice against the server at
 // addr in the life life, through a front server that records its chunks in
 // rec. It returns whether the first run got its interrupt after a chunk that
@@ -203,8 +221,8 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 // code 1, and the second run ended with the exit code 0. It returns the
 // violations of the chunks after the interrupt and of the exit codes, and an
 // error when the harness failed.
-func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (interrupted bool, vs []history.Violation, err error) {
-	client, err := newServerClient(addr, history.EntryGRPC)
+func runDLQCLI(ctx context.Context, addr string, auth authIdentity, rec *recorder, life int) (interrupted bool, vs []history.Violation, err error) {
+	client, err := newServerClient(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return false, nil, err
 	}
@@ -214,13 +232,16 @@ func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (inter
 	osmiav1connect.RegisterDatabaseServiceHandler(rpc, front)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpc)
-	srv := httptest.NewUnstartedServer(mux)
+	srv := httptest.NewUnstartedServer(requireFrontAuth(auth.header(), mux))
 	var protocols http.Protocols
 	protocols.SetUnencryptedHTTP2(true)
 	srv.Config.Protocols = &protocols
 	srv.Start()
 	defer srv.Close()
 	args := []string{"dlq", "redrive", workload.CwFanName, "--addr", srv.Listener.Addr().String(), "--yes", "--format", "json"}
+	if tok, ok := auth.bearerRaw(); ok {
+		args = append(args, "--token", tok)
+	}
 	run := func(notify func(context.Context) (context.Context, context.CancelFunc)) (clidefs.ExitCode, string) {
 		var stdout, stderr bytes.Buffer
 		code := cli.Run(ctx, args, cli.IO{

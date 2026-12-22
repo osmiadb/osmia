@@ -4,6 +4,7 @@ package harness
 
 import (
 	"context"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -118,7 +119,7 @@ func TestRunFaultsReportsAnEntryThatAnUpdateKeeps(t *testing.T) {
 // history check reports TN-1.
 func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 	checkDefect(t, "statement_ignores_tenant", ofInvariant("TN-1"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
-		name, other := l.TenantTables[0], workload.TenantOnShardOf(l.Tenants[0], "other-tenant")
+		name, other := l.TenantTables[0], workload.TenantOnShardOf(sqlmodel.DefaultTenantLayout(), l.Tenants[0], "other-tenant")
 		insert := history.Step{SQL: "INSERT INTO " + name + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(workload.UniqueKeys), p.Writer(), history.Int64Value(workload.StartAmount)}}
 		return []workload.TxOp{
 			workload.ExecuteTxOp(other, p.MarkedIn(other, []history.Step{insert})...),
@@ -138,7 +139,7 @@ func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 // tenant, and the history check reports TN-1.
 func TestRunFaultsReportsAPlanCacheThatCrossesTenants(t *testing.T) {
 	checkDefect(t, "plan_cache_crosses_tenants", ofInvariant("TN-1"), serverScript(func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
-		name, other := l.TenantTables[0], workload.TenantOnShardOf(l.Tenants[0], "other-tenant")
+		name, other := l.TenantTables[0], workload.TenantOnShardOf(sqlmodel.DefaultTenantLayout(), l.Tenants[0], "other-tenant")
 		insert := history.Step{SQL: "INSERT INTO " + name + " " + workload.InsertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(workload.UniqueKeys), p.Writer(), history.Int64Value(workload.StartAmount)}}
 		return []workload.TxOp{
 			workload.ExecuteTxOp(other, p.MarkedIn(other, []history.Step{insert})...),

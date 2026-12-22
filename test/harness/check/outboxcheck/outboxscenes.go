@@ -169,7 +169,7 @@ func (o *Checker) Apply(h *checkcore.HistoryIndex, lsn logentry.LSN, batch int, 
 		for _, s := range h.Statements[batch] {
 			if p, ok := s.(*syntax.PurgeTenant); ok {
 				tn, _ := h.Ops[batch].Request.Tenant.Get()
-				purges = append(purges, outboxPurge{tenant: sqlmodel.TenantKeyspace(tn), force: p.Force})
+				purges = append(purges, outboxPurge{tenant: h.TenantLayout.Keyspace(tn), force: p.Force})
 			}
 		}
 	}
@@ -219,7 +219,7 @@ type dropScope struct {
 
 // parseDropOutbox returns the scope of the DROP OUTBOX sql, and false for
 // another statement, or for a tenant that is not a constant text.
-func parseDropOutbox(sql string) (dropScope, bool) {
+func parseDropOutbox(layout sqlmodel.TenantLayout, sql string) (dropScope, bool) {
 	p, err := syntax.Parse(sql)
 	if err != nil {
 		return dropScope{}, false
@@ -238,7 +238,7 @@ func parseDropOutbox(sql string) (dropScope, bool) {
 		if name := d.TenantType.Name.Name; name != sqlmodel.TenantTypeName {
 			ref = name + sqlmodel.TenantRefSep + ref
 		}
-		scope.tenant = sqlmodel.TenantKeyspace(ref)
+		scope.tenant = layout.Keyspace(ref)
 	}
 	if d.On != nil {
 		scope.on = d.On.Name.Name
@@ -259,7 +259,7 @@ func outboxDrops(h *checkcore.HistoryIndex, schema checkcore.EventSchemaView, co
 		if r == nil || r.Kind != workload.KindOutbox || r.Action != ActionDropOutbox || r.Outcome == history.Fail {
 			continue
 		}
-		scope, ok := parseDropOutbox(r.SQL)
+		scope, ok := parseDropOutbox(h.TenantLayout, r.SQL)
 		if !ok {
 			continue
 		}
@@ -305,7 +305,7 @@ func (o *Checker) checkDropCounts(h *checkcore.HistoryIndex, schema checkcore.Ev
 		if r == nil || r.Kind != workload.KindOutbox || r.Action != ActionDropOutbox || r.Outcome != history.OK {
 			continue
 		}
-		scope, ok := parseDropOutbox(r.SQL)
+		scope, ok := parseDropOutbox(h.TenantLayout, r.SQL)
 		if !ok {
 			continue
 		}
@@ -460,7 +460,7 @@ func (o *Checker) countOutboxRequests(h *checkcore.HistoryIndex, consumes []hist
 		case r.Action == ActionPauseOutbox:
 			s[SceneOutboxPaused]++
 		case r.Action == ActionDropOutbox && r.Count > 0:
-			scope, ok := parseDropOutbox(r.SQL)
+			scope, ok := parseDropOutbox(h.TenantLayout, r.SQL)
 			switch {
 			case !ok:
 			case !scope.tenant.HasTenant():

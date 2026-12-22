@@ -530,7 +530,7 @@ func (c *Checker) emitRowOutcomes(model checkcore.ModelView, t *catalog.Table, s
 	if err != nil {
 		return nil, err
 	}
-	return sqlmodel.NewTx(sqlmodel.NewState(cat), tn, sqlmodel.TxOptions{}).Emit(b)
+	return sqlmodel.NewTx(sqlmodel.NewState(cat), tn, model.TenantLayout(), sqlmodel.TxOptions{}).Emit(b)
 }
 
 // AlterEventContent returns w, the content of the event ce of the object of

@@ -8,10 +8,11 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 func TestModelApplyTracksTableVersionsAndCanBeNoOpDDL(t *testing.T) {
-	m := NewModel()
+	m := NewModel(sqlmodel.DefaultTenantLayout())
 	tbl := catalog.NewTable(42)
 	k, err := tbl.AddColumn("k", types.Of(types.Int64))
 	if err != nil {

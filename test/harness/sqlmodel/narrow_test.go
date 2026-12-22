@@ -34,7 +34,7 @@ func TestTheModelReadsAStructFieldInATermOfTheKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+	res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func deleteFails(t *testing.T, st *sqlmodel.State, tn, table, where string, para
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := sqlmodel.NewTx(st, tn, sqlmodel.TxOptions{}).Run(b)
+	res, err := sqlmodel.NewTx(st, tn, sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 	if fe, ok := errors.AsType[*sqlmodel.FailError](err); ok {
 		return true, fe.Fails
 	}
@@ -239,7 +239,7 @@ func TestCaseWithoutElseAndNullifHaveANullableType(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -269,7 +269,7 @@ func linkState(t *testing.T, enforced bool) *sqlmodel.State {
 		t.Fatal(err)
 	}
 	must(c.AddLink(catalog.Link{Name: "lp", Columns: []catalog.ColumnID{ref}, TargetTable: 302, TargetSchema: catalog.PublicName, TargetName: "p", Enforced: enforced}))
-	cat := sqlmodel.NewCatalog()
+	cat := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := cat.PutTable("p", p); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +308,7 @@ func TestAPathOverAMissingTargetGivesNullOfTheTypeOfItsEnd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 			fe, failed := errors.AsType[*sqlmodel.FailError](err)
 			if err != nil && !failed {
 				t.Fatalf("%s (enforced %v): %v", tc.sql, enforced, err)
@@ -352,7 +352,7 @@ func TestATermOfAnotherPathMakesTheErrorOfARowPossible(t *testing.T) {
 	must(ix.AddUnique("ix_u", []catalog.ColumnID{u}))
 	must(ix.AddIndex(n))
 	must(ix.AddIndex(tags))
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("ix", ix); err != nil {
 		t.Fatal(err)
 	}

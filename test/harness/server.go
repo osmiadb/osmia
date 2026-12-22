@@ -27,9 +27,11 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
@@ -116,6 +118,10 @@ type serverSpec struct {
 	// it to fix the order of such a stop and SIGTERM.
 	SelfStop       string `json:"self_stop,omitempty"`
 	SelfStopInTerm bool   `json:"self_stop_in_term,omitempty"`
+	// AuthBootstrapSeed, when set, causes the child server process to derive
+	// the initial --admin-token in memory from this non-secret seed before
+	// config.Load and boot.Run, so no raw token secret is written to disk.
+	AuthBootstrapSeed opt.Val[uint64] `json:"auth_bootstrap_seed,omitzero"`
 	// Race makes the process race on purpose before the server starts: see
 	// raceOnPurpose.
 	Race bool `json:"race,omitempty"`
@@ -149,7 +155,21 @@ func runServer(path string) serverexitcodes.Item {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	cfg, err := config.Load(spec.Args, func(string) (string, bool) { return "", false }, os.ReadFile)
+	args := slices.Clone(spec.Args)
+	if seed, ok := spec.AuthBootstrapSeed.Get(); ok {
+		if hasRawAdminTokenArg(args) {
+			failChild(errors.New("server spec Args must not carry --admin-token or a raw static token secret"))
+		}
+		tok, _, derr := deriveBootstrapAdminToken(seed)
+		if derr != nil {
+			failChild(fmt.Errorf("derive bootstrap admin token: %w", derr))
+		}
+		if !slices.Contains(args, "--auth") {
+			args = append(args, "--auth")
+		}
+		args = append(args, "--admin-token", tok.Raw())
+	}
+	cfg, err := config.Load(args, func(string) (string, bool) { return "", false }, os.ReadFile)
 	if err != nil {
 		return startupFailed(ctx, logging.New(os.Stdout, slog.LevelInfo), err)
 	}
@@ -434,8 +454,12 @@ func serverMemoryEnv(env []string) []string {
 // When ctl is not nil, the process connects to it, and startServer sends
 // the resume request before it waits for the line.
 //
-// startServer returns errNoProcesses without the flag -processes.
+// startServer rejects raw secret arguments before checking -processes, and
+// returns errNoProcesses without the flag -processes.
 func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *controlSocket, init ...controlRequest) (*serverProcess, error) {
+	if hasRawAdminTokenArg(spec.Args) {
+		return nil, errors.New("server spec Args must not carry --admin-token or a raw static token secret; use AuthBootstrapSeed")
+	}
 	if err := canStart(); err != nil {
 		return nil, err
 	}
@@ -471,6 +495,14 @@ func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *co
 	lines, _ := proc.Await(0, func(lines []string) bool { return startedAddress(lines) != "" })
 	p.addr = startedAddress(lines)
 	return p, nil
+}
+
+// hasRawAdminTokenArg reports whether args contains --admin-token or a raw
+// static token literal (osmia_tok_).
+func hasRawAdminTokenArg(args []string) bool {
+	return slices.ContainsFunc(args, func(a string) bool {
+		return a == "--admin-token" || strings.HasPrefix(a, "--admin-token=") || strings.Contains(a, fencetoken.StaticPrefix)
+	})
 }
 
 // rawLine returns the line b of the output of a process as it is.

@@ -622,7 +622,7 @@ func newDynamicCheckFixture(t *testing.T) *TxChecker {
 	if err := tbl.SetPrimaryKey("t0_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyTableFixture(t, m, 1, "t0", tbl, []history.Value{history.Int64Value(1), history.StringValue("a")})
 	return &TxChecker{
 		model:     m,
@@ -632,7 +632,7 @@ func newDynamicCheckFixture(t *testing.T) *TxChecker {
 		tables:    tablecheck.NewTracker(),
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
-		fences:    fencecheck.NewChecker(),
+		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
 		schedules: schedulecheck.NewChecker(),
 	}
 }

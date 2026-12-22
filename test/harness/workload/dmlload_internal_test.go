@@ -8,14 +8,15 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 func TestAddDMLBlindspotOpsAppendsSuffixOnly(t *testing.T) {
 	seeds := []uint64{1, 2, 7, 20261201}
 	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			base, baseP := newBaseTxLoadWithPlanner(seed)
-			full, fullP := NewTxLoadWithPlanner(seed)
+			base, baseP := newBaseTxLoadWithPlanner(seed, sqlmodel.DefaultTenantLayout())
+			full, fullP := NewTxLoadWithPlanner(seed, sqlmodel.DefaultTenantLayout())
 
 			// Setup must create and seed UpseqTable before workers run.
 			var sawCreate, sawSeed bool
@@ -113,7 +114,7 @@ func TestAddDMLBlindspotOpsAppendsSuffixOnly(t *testing.T) {
 	}
 
 	t.Run("all_planned_workers_untouched", func(t *testing.T) {
-		base, p := newBaseTxLoadWithPlanner(7)
+		base, p := newBaseTxLoadWithPlanner(7, sqlmodel.DefaultTenantLayout())
 		plannedOp := base.Workers[0].Ops[0]
 		plannedOp.Planned = true
 		onlyPlanned := TxLoad{

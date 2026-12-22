@@ -2,6 +2,7 @@ package harness
 
 import (
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"maps"
 	"slices"
 	"strings"
@@ -81,7 +82,7 @@ func stateReports(t *testing.T, vs []history.Violation, words ...string) {
 }
 
 func TestCheckStateFindsNoViolationInTheScript(t *testing.T) {
-	if vs := check.CheckState(scriptState(t)); len(vs) > 0 {
+	if vs := check.CheckState(scriptState(t), sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on the state of the script, want none", vs)
 	}
 }
@@ -94,7 +95,7 @@ func TestCheckStateReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Tables[string(key)] = string(withNull(t, t0, key, []byte(m.Tables[string(key)]), "n"))
-	stateReports(t, check.CheckState(m), "of the table t0 has NULL in the columns n")
+	stateReports(t, check.CheckState(m, sqlmodel.DefaultTenantLayout()), "of the table t0 has NULL in the columns n")
 }
 
 func TestCheckStateReportsARowWhoseKeyIsNotAPrimaryKey(t *testing.T) {
@@ -106,14 +107,14 @@ func TestCheckStateReportsARowWhoseKeyIsNotAPrimaryKey(t *testing.T) {
 	}
 	// The key has a byte after the primary key.
 	m.Tables[string(key)+"\x00"] = m.Tables[string(key)]
-	stateReports(t, check.CheckState(m), "of the table t0 does not decode", "after the primary key")
+	stateReports(t, check.CheckState(m, sqlmodel.DefaultTenantLayout()), "of the table t0 does not decode", "after the primary key")
 }
 
 func TestCheckStateReportsRowsAndANameOfATableWithoutADescriptor(t *testing.T) {
 	m := scriptState(t)
 	t0 := tableOf(t, m, "t0")
 	delete(m.Tables, string(catalog.DescriptorKey(t0.ID)))
-	vs := check.CheckState(m)
+	vs := check.CheckState(m, sqlmodel.DefaultTenantLayout())
 	stateReports(t, vs, "the name t0 names the table", "which has no descriptor")
 	stateReports(t, vs, "the state has rows of the table", "which has no descriptor:")
 }
@@ -159,7 +160,7 @@ func TestCheckStateStreamFalsification(t *testing.T) {
 		),
 	}
 	_, _, base := runScript(t, reqs, []history.Outcome{history.OK, history.OK})
-	if vs := check.CheckState(base); len(vs) > 0 {
+	if vs := check.CheckState(base, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("CheckState on a clean state reported %v, want none", vs)
 	}
 	keepTarget, err := catalog.DecodeNameTarget([]byte(base.Tables[string(catalog.NameKey(catalog.PublicID, workload.GlobalKeepStream))]))
@@ -179,18 +180,18 @@ func TestCheckStateStreamFalsification(t *testing.T) {
 	t.Run("orphan stream keys, bad stream event, and missing Stream layer event", func(t *testing.T) {
 		m := clone()
 		m.Streams[999] = []history.StreamEvent{{Pos: 0, Data: "x"}}
-		stateReports(t, check.CheckState(m), "stream layer has stream 999, which has no descriptor")
+		stateReports(t, check.CheckState(m, sqlmodel.DefaultTenantLayout()), "stream layer has stream 999, which has no descriptor")
 
 		m2 := clone()
 		m2.Tables[string(streamkey.StreamEndKey(999))] = "x"
-		stateReports(t, check.CheckState(m2), "stream_end key", "stream 999, which has no descriptor")
+		stateReports(t, check.CheckState(m2, sqlmodel.DefaultTenantLayout()), "stream_end key", "stream 999, which has no descriptor")
 
 		m3 := clone()
 		m3.Streams[keepID] = append(m3.Streams[keepID], history.StreamEvent{Pos: 99, Data: "not-protobuf"})
-		stateReports(t, check.CheckState(m3), "does not decode")
+		stateReports(t, check.CheckState(m3, sqlmodel.DefaultTenantLayout()), "does not decode")
 
 		m4 := clone()
 		m4.Streams[keepID] = nil
-		stateReports(t, check.CheckState(m4), "missing from the Stream layer")
+		stateReports(t, check.CheckState(m4, sqlmodel.DefaultTenantLayout()), "missing from the Stream layer")
 	})
 }

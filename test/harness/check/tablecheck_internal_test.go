@@ -145,9 +145,9 @@ func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
 		},
 		PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{1}},
 	}
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyTableFixture(t, m, 1, "t", tbl)
-	key, err := CounterKey(tbl, 0, "")
+	key, err := CounterKey(sqlmodel.DefaultTenantLayout(), tbl, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}

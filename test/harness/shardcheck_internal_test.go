@@ -420,8 +420,8 @@ func refKVScript(t *testing.T) (string, check.State, history.Model) {
 		workload.ExecuteTxOp(ttOrg, history.Step{SQL: "INSERT INTO " + workload.KTWs + " (name, w) VALUES ('ws', 'm4')"}, workload.MarkerStepIn(ttOrg, 4)),
 	}
 	rec := &recorder{}
-	if _, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, reqs, rec)
+	if _, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, reqs, rec)
 	}); err != nil {
 		t.Fatal(err)
 	}

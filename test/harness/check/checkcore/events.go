@@ -106,7 +106,7 @@ func EmitRowOutcomes(m ModelView, t *catalog.Table, s *syntax.Emit, params []his
 	if err != nil {
 		return nil, err
 	}
-	return sqlmodel.NewTx(sqlmodel.NewState(cat), tn, sqlmodel.TxOptions{}).Emit(b)
+	return sqlmodel.NewTx(sqlmodel.NewState(cat), tn, m.TenantLayout(), sqlmodel.TxOptions{}).Emit(b)
 }
 
 // MapHeaders renders a Map of header entries into a canonical string.

@@ -33,10 +33,11 @@ type KeyGroup struct {
 // IdempotencyIndex holds the Pass-1 idempotency key grouping and marker map.
 // Callers treat it as read-only after Pass 1 finishes.
 type IdempotencyIndex struct {
-	Group    []int
-	Groups   []KeyGroup
-	Marker   []int64
-	ByMarker map[int64]int
+	TenantLayout sqlmodel.TenantLayout
+	Group        []int
+	Groups       []KeyGroup
+	Marker       []int64
+	ByMarker     map[int64]int
 }
 
 // GroupOf returns the key group index for operation i, or (0, false) when
@@ -194,7 +195,7 @@ func (idx *IdempotencyIndex) RecordKey(ops []history.Op, i int) ([]byte, error) 
 	}
 	kt := keyspace.NoTenant()
 	if tn, ok := req.Tenant.Get(); ok {
-		kt = sqlmodel.TenantKeyspace(tn)
+		kt = idx.TenantLayout.Keyspace(tn)
 	}
 	prefix, err := keyspace.IdempotencyKeyPrefix(kt)
 	if err != nil {
@@ -206,6 +207,7 @@ func (idx *IdempotencyIndex) RecordKey(ops []history.Op, i int) ([]byte, error) 
 // HistoryIndex holds the Pass-1/2 read-only index over the operations, parsed
 // statements, commits, leader times, and shard assignments of a run.
 type HistoryIndex struct {
+	TenantLayout  sqlmodel.TenantLayout
 	Ops           []history.Op
 	Statements    [][]syntax.Statement
 	Refused       map[int]bool

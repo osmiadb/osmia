@@ -18,6 +18,7 @@ import (
 // its events (EventTable), which PutEvents marks: a query reads its events
 // with their system columns, and an EMIT writes it.
 type Catalog struct {
+	layout    TenantLayout
 	tables    map[catalog.ObjectID]*catalog.Table
 	names     map[string]catalog.ObjectID
 	events    map[catalog.ObjectID]bool
@@ -28,19 +29,29 @@ type Catalog struct {
 	tableName, typeName map[catalog.ObjectID]string
 }
 
-// NewCatalog returns a Catalog with no object.
-func NewCatalog() *Catalog {
+// NewCatalog returns a Catalog with no object under layout.
+func NewCatalog(layout TenantLayout) *Catalog {
 	return &Catalog{
+		layout: layout,
 		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{}, events: map[catalog.ObjectID]bool{},
 		types: map[catalog.ObjectID]*catalog.NominalType{}, typeNames: map[string]catalog.ObjectID{},
 		tableName: map[catalog.ObjectID]string{}, typeName: map[catalog.ObjectID]string{},
 	}
 }
 
+// Layout returns the TenantLayout of c.
+func (c *Catalog) Layout() TenantLayout {
+	if c == nil {
+		return DefaultTenantLayout()
+	}
+	return c.layout
+}
+
 // Clone returns a copy of c that shares the definitions, which the model
 // does not change.
 func (c *Catalog) Clone() *Catalog {
 	return &Catalog{
+		layout: c.layout,
 		tables: maps.Clone(c.tables), names: maps.Clone(c.names), events: maps.Clone(c.events), types: maps.Clone(c.types), typeNames: maps.Clone(c.typeNames),
 		tableName: maps.Clone(c.tableName), typeName: maps.Clone(c.typeName),
 	}

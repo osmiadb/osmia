@@ -219,6 +219,9 @@ type BatchRun struct {
 	// SHARED tables see, by their IDs: those of a Shard 0 state other than
 	// the state of the batch.
 	sharedTables map[catalog.ObjectID]SharedTableRows
+	// auth holds the typed auth catalog mutations explained by the statements
+	// executed in this batch.
+	auth authExpect
 	// missingName, when it is not nil, returns the error of an EMIT or of
 	// a read of the events of a Stream or a Queue that names an object or a
 	// column that the state of the batch does not have.
@@ -270,6 +273,7 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		lastResult:       nil,
 		outcomes:         nil,
 		sharedTables:     maps.Clone(cfg.SharedTables),
+		auth:             newAuthExpect(cfg.Model),
 		missingName:      cfg.MissingName,
 	}
 }
@@ -304,6 +308,9 @@ func (b *BatchRun) AddRanges(rs ...logentry.TableDeleteRange) {
 
 // HasKeyDeletes reports whether any statement of b deleted a catalog key.
 func (b *BatchRun) HasKeyDeletes() bool { return len(b.keyDeletes) > 0 }
+
+// HasCreatedToken reports whether any CREATE TOKEN statement ran in b.
+func (b *BatchRun) HasCreatedToken() bool { return b.auth.HasCreatedToken() }
 
 // CreatedConsumers returns a copy of the Consumers created by statements of b.
 func (b *BatchRun) CreatedConsumers() map[string]*syntax.CreateConsumer {
@@ -431,7 +438,7 @@ func (b *BatchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) 
 	out := make([]sqlmodel.Row, 0, len(stored))
 	for _, key := range slices.Sorted(maps.Keys(stored)) {
 		r := stored[key]
-		if b.removed(id, key, r.Key) || tn != "" && !rowTenantIs(t, r.Values, tn) {
+		if b.removed(id, key, r.Key) || tn != "" && !rowTenantIs(b.model.layout, t, r.Values, tn) {
 			continue
 		}
 		out = append(out, sqlmodel.Row{Key: r.Key, Values: r.Values})
@@ -480,7 +487,7 @@ func (b *BatchRun) eventNames(name string, s syntax.Statement, params []history.
 // txn returns the transaction of the model of the batch.
 func (b *BatchRun) txn() *sqlmodel.Tx {
 	if b.tx == nil {
-		b.tx = sqlmodel.NewTx(b, b.tenant, sqlmodel.TxOptions{Volatile: b.ids, Number: b.number, Unused: b.unused})
+		b.tx = sqlmodel.NewTx(b, b.tenant, b.model.layout, sqlmodel.TxOptions{Volatile: b.ids, Number: b.number, Unused: b.unused})
 	}
 	return b.tx
 }
@@ -502,10 +509,10 @@ func (b *BatchRun) Dropped(t *catalog.Table) bool {
 	return b.ddl.Dropped(t)
 }
 
-// rowTenantIs reports whether the row row of t has the tenant ID tn, or
-// whether t has no tenant column, so that its rows are of every tenant.
-func rowTenantIs(t *catalog.Table, row []history.Value, tn string) bool {
-	id, ok := sqlmodel.RowTenant(t, row)
+// rowTenantIs reports whether row of t has tenant tn under layout, or
+// whether t has no tenant column.
+func rowTenantIs(layout sqlmodel.TenantLayout, t *catalog.Table, row []history.Value, tn string) bool {
+	id, ok := layout.RowTenant(t, row)
 	return !ok || id == tn
 }
 
@@ -586,7 +593,7 @@ func (b *BatchRun) deleteRanges(spans []keyspace.Span, covers func(ref RowRef, r
 // and otherwise every row, index entry, unique entry, and row ID map entry of
 // t. It leaves out the counters of the AUTO_INCREMENT columns and of the row
 // IDs, which a truncate keeps.
-func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
+func truncateSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	if tn == "" || !t.HasTenant() {
 		id := t.ID
 		return []keyspace.Span{
@@ -596,15 +603,15 @@ func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 			tablekey.RowIdMapGroupSpan(id),
 		}, nil
 	}
-	return TenantSpans(t, tn)
+	return TenantSpans(layout, t, tn)
 }
 
-// TenantSpans returns the ranges of the keys of the rows of the tenant tn, a
-// tenant ref of the tenant type of t, which has a tenant column, and of their
-// entries: of the indexes, of the unique constraints, of the keys of the links,
-// and of the row ID map.
-func TenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	scope := sqlmodel.TenantKeyspace(tn).Scope()
+// TenantSpans returns the ranges of the keys of the rows of the tenant tn
+// under layout, a tenant ref of the tenant type of t, which has a tenant
+// column, and of their entries: of the indexes, of the unique constraints, of
+// the keys of the links, and of the row ID map.
+func TenantSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
+	scope := layout.Keyspace(tn).Scope()
 	rows, err := tablekey.TableRowSpan(t.ID, scope)
 	if err != nil {
 		return nil, err
@@ -639,8 +646,8 @@ func TenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 // entries, and the counters of the tenant of its AUTO_INCREMENT columns and
 // of its row IDs.
 func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
-	scope := sqlmodel.TenantKeyspace(tn).Scope()
-	typeID := sqlmodel.TenantTypeOf(tn)
+	scope := b.model.layout.Keyspace(tn).Scope()
+	typeID := b.model.layout.TypeOf(tn)
 	idempotency, err := keyspace.IdempotencyKeySpan(scope)
 	if err != nil {
 		return nil, err
@@ -648,10 +655,10 @@ func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	spans := []keyspace.Span{idempotency}
 	for _, id := range slices.Sorted(maps.Keys(b.model.tables)) {
 		t := b.model.tables[id]
-		if !t.HasTenant() || uint64(t.TenantTypeID()) != typeID {
+		if !t.HasTenant() || t.TenantTypeID() != typeID {
 			continue
 		}
-		ts, err := TenantSpans(t, tn)
+		ts, err := TenantSpans(b.model.layout, t, tn)
 		if err != nil {
 			return nil, err
 		}
@@ -715,6 +722,9 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(nt.ID))] = true
+		if nt.IsTenant {
+			b.auth.expectObjectGrantDelete(catalog.GrantTargetTenantType, schemaOf(s.Name), s.Name.Name.Name)
+		}
 		return nil, nil
 	case *syntax.CreateTable:
 		skip, err := b.ddl.CheckCreateTable(s)
@@ -756,6 +766,10 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetStream, schemaOf(s.Name), s.Name.Name.Name)
+		if s.Cascade {
+			b.auth.expectStreamCascadeGrantDelete(id, s.Name.Name.Name, b.createdConsumers)
+		}
 		return nil, nil
 	case *syntax.AlterTable:
 		return nil, b.alterTable(s)
@@ -809,6 +823,9 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		// The checks of the fences compare the fence of the tenant of the
 		// batch that the entry writes with these statements (fencecheck).
 		return nil, nil
+	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
+		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
+		return nil, b.auth.recordAuthStmt(s)
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)
 	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
@@ -835,6 +852,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetTable, schemaOf(s.Name), s.Name.Name.Name)
 		b.deleteRanges(catalog.TableSpans(t.ID), func(ref RowRef, _ []history.Value) bool { return ref.Table == t.ID })
 		return nil, nil
 	case *syntax.TruncateTable:
@@ -843,12 +861,12 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, err
 		}
 		tn := b.tenant
-		spans, err := truncateSpans(t, tn)
+		spans, err := truncateSpans(b.model.layout, t, tn)
 		if err != nil {
 			return nil, err
 		}
 		b.deleteRanges(spans, func(ref RowRef, row []history.Value) bool {
-			return ref.Table == t.ID && (tn == "" || !t.HasTenant() || rowTenantIs(t, row, tn))
+			return ref.Table == t.ID && (tn == "" || !t.HasTenant() || rowTenantIs(b.model.layout, t, row, tn))
 		})
 		return nil, nil
 	case *syntax.PurgeTenant:
@@ -862,7 +880,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.deleteRanges(spans, func(ref RowRef, row []history.Value) bool {
 			t := b.model.tables[ref.Table]
-			return t != nil && t.HasTenant() && rowTenantIs(t, row, tn)
+			return t != nil && t.HasTenant() && rowTenantIs(b.model.layout, t, row, tn)
 		})
 		return nil, nil
 	case *syntax.Insert:
@@ -900,6 +918,7 @@ func (b *BatchRun) alterTable(s *syntax.AlterTable) error {
 	if renamed {
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
+		b.auth.expectGrantRename(catalog.GrantTargetTable, schemaOf(s.Name), oldName, newName)
 	}
 	return nil
 }
@@ -928,6 +947,9 @@ func (b *BatchRun) alterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) e
 	if renamed {
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
+		if tk, ok := catalog.GrantTargetKindOf(kind); ok {
+			b.auth.expectGrantRename(tk, schemaOf(s.Name), oldName, newName)
+		}
 	}
 	return nil
 }
@@ -958,6 +980,7 @@ func (b *BatchRun) schedule(s syntax.Statement) error {
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetSchedule, schemaOf(s.Name), name)
 	case *syntax.AlterSchedule:
 		if !exists(s.Name.Name.Name) {
 			return fmt.Errorf("no Schedule has the name %s", s.Name.Name.Name)
@@ -1006,7 +1029,7 @@ func (b *BatchRun) setAutoIncrement(s *syntax.SetAutoIncrement, params []history
 	if n == 0 {
 		return nil
 	}
-	key, err := checkcore.CounterKey(t, int(pos), b.tenant)
+	key, err := checkcore.CounterKey(b.model.layout, t, int(pos), b.tenant)
 	if err != nil {
 		return err
 	}
@@ -1061,7 +1084,7 @@ func (b *BatchRun) checkCounters(what string) error {
 		if !ok {
 			continue
 		}
-		key, err := checkcore.CounterKey(t, int(pos), c.Tenant)
+		key, err := checkcore.CounterKey(b.model.layout, t, int(pos), c.Tenant)
 		if err != nil {
 			return err
 		}
@@ -1125,7 +1148,7 @@ func (b *BatchRun) runWrite(s syntax.Statement, params []history.Value, returnin
 	if err := b.noteExplicitAutoRaises(s, res.Writes); err != nil {
 		return nil, err
 	}
-	if _, ok := s.(*syntax.Delete); ok && len(res.Writes) > 0 && sqlmodel.SelfLinked(res.Writes[0].Def, deleted) {
+	if _, ok := s.(*syntax.Delete); ok && len(res.Writes) > 0 && b.model.layout.SelfLinked(res.Writes[0].Def, deleted) {
 		b.selfDeletes++
 	}
 	if ins, ok := s.(*syntax.Insert); ok && res.Outcomes != nil {
@@ -1140,7 +1163,7 @@ func (b *BatchRun) runWrite(s syntax.Statement, params []history.Value, returnin
 }
 
 // RequestTenant returns the tenant of a request with the tenant ref ref
-// (sqlmodel.TenantRef), or nil for an empty ref: the request then has no tenant.
+// (TenantLayout.Ref), or nil for an empty ref: the request then has no tenant.
 func RequestTenant(ref string) *osmiav1.TenantKey {
 	if ref == "" {
 		return nil

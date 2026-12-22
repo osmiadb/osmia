@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -45,7 +46,7 @@ func CheckTenantWrites(ops []history.Op, model checkcore.ModelView, f *checkcore
 	}
 	var others []string
 	for _, key := range slices.Sorted(maps.Keys(ch.PutTables)) {
-		if id, ok := KeyTenant(ch.PutTables[key], key); ok && id != tn {
+		if id, ok := KeyTenant(model.TenantLayout(), ch.PutTables[key], key); ok && id != tn {
 			others = append(others, DescribeTenantRow(key, id))
 		}
 	}
@@ -56,7 +57,7 @@ func CheckTenantWrites(ops []history.Op, model checkcore.ModelView, f *checkcore
 			continue
 		}
 		t := rowTableOf(model, ch.Tables, key)
-		if id, ok := KeyTenant(t, string(key)); ok && id != tn {
+		if id, ok := KeyTenant(model.TenantLayout(), t, string(key)); ok && id != tn {
 			others = append(others, DescribeTenantRow(string(key), id))
 		}
 	}
@@ -79,7 +80,7 @@ func CheckTenantWrites(ops []history.Op, model checkcore.ModelView, f *checkcore
 				if !span.Contains([]byte(key)) {
 					continue
 				}
-				if kt, ok := KeyTenant(&t, key); ok && kt != tn {
+				if kt, ok := KeyTenant(model.TenantLayout(), &t, key); ok && kt != tn {
 					others = append(others, DescribeTenantRow(key, kt))
 				}
 			}
@@ -103,8 +104,8 @@ func rowTableOf(model checkcore.ModelView, chTables map[catalog.ObjectID]*catalo
 	return &t
 }
 
-// KeyTenant returns the tenant ref encoded in row key of table t.
-func KeyTenant(t *catalog.Table, key string) (ref string, ok bool) {
+// KeyTenant returns the tenant ref encoded in row key of table t under layout.
+func KeyTenant(layout sqlmodel.TenantLayout, t *catalog.Table, key string) (ref string, ok bool) {
 	if t == nil || !t.HasTenant() {
 		return "", false
 	}
@@ -116,7 +117,7 @@ func KeyTenant(t *catalog.Table, key string) (ref string, ok bool) {
 	if !ok {
 		return "", false
 	}
-	return sqlmodel.TenantRef(uint64(kt.TypeID()), id), true
+	return layout.Ref(kt.TypeID(), id), true
 }
 
 // DescribeTenantRow formats a row key and its tenant for a violation message.
@@ -153,7 +154,7 @@ func CheckTenantReads(h *checkcore.HistoryIndex, model checkcore.ModelView, f *c
 			}
 			var others []string
 			for _, row := range res[j].Rows {
-				if id := ValueTenant(typeID, row[pos]); id != tn {
+				if id := ValueTenant(model.TenantLayout(), typeID, row[pos]); id != tn {
 					others = append(others, fmt.Sprintf("a row of the tenant %q", id))
 				}
 			}
@@ -164,9 +165,10 @@ func CheckTenantReads(h *checkcore.HistoryIndex, model checkcore.ModelView, f *c
 	}
 }
 
-// ValueTenant returns the tenant ref of v for tenant type typeID, or "".
-func ValueTenant(typeID uint64, v history.Value) string {
-	ref, _ := sqlmodel.TenantOf(typeID, v)
+// ValueTenant returns the tenant ref of v for tenant type typeID under layout,
+// or "".
+func ValueTenant(layout sqlmodel.TenantLayout, typeID uint64, v history.Value) string {
+	ref, _ := layout.TenantOf(ids.TenantTypeID(typeID), v)
 	return ref
 }
 
@@ -213,7 +215,7 @@ func CheckPurgedReads(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex
 			}
 			var purged []string
 			for _, row := range res[j].Rows {
-				tn := ValueTenant(typeID, row[tenantPos])
+				tn := ValueTenant(model.TenantLayout(), typeID, row[tenantPos])
 				wrote, ok := WriterCommit(h, idx, row[writerPos])
 				if !ok {
 					continue

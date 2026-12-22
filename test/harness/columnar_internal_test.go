@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -239,13 +241,13 @@ func clRowGroupBulk(p *workload.Planner, rng *rand.Rand, parts int) []workload.T
 func clServerRun(t *testing.T, script func(l workload.TxLoad, p *workload.Planner) []workload.TxOp) (string, *multiReadBack, []history.Op) {
 	t.Helper()
 	NeedProcesses(t)
-	l, p := workload.NewTxLoadWithPlanner(uint64(FixedSeeds()[0]))
+	l, p := workload.NewTxLoadWithPlanner(uint64(FixedSeeds()[0]), sqlmodel.DefaultTenantLayout())
 	ops := slices.Concat(l.Setup, script(l, p))
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, ops, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, ops, rec)
 	})
 	if err != nil {
 		t.Fatal(err)

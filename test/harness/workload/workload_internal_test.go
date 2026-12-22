@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 func TestWorkloadModeSelectionUsesPercentDraw(t *testing.T) {
@@ -45,7 +46,7 @@ func TestWorkloadModeSelectionUsesPercentDraw(t *testing.T) {
 }
 
 func TestPageOpDrawsBackwardBeforeBranchOptions(t *testing.T) {
-	_, p := NewTxLoadWithPlanner(20261201)
+	_, p := NewTxLoadWithPlanner(20261201, sqlmodel.DefaultTenantLayout())
 	var sawQuery, sawExec bool
 	for seed := uint64(1); seed < 1000 && (!sawQuery || !sawExec); seed++ {
 		gotPCG := rand.NewPCG(seed, 9)
@@ -115,7 +116,7 @@ func TestPageOpDrawsBackwardBeforeBranchOptions(t *testing.T) {
 }
 
 func TestTenantTypeRequestsDrawsModeAndForcedMarkerOrder(t *testing.T) {
-	_, p := NewTxLoadWithPlanner(20261201)
+	_, p := NewTxLoadWithPlanner(20261201, sqlmodel.DefaultTenantLayout())
 	var sawCross, sawForced bool
 	for seed := uint64(1); seed < 500 && (!sawCross || !sawForced); seed++ {
 		rGot := rand.New(rand.NewPCG(seed, 3))
@@ -170,7 +171,7 @@ func TestTenantTypeRequestsDrawsModeAndForcedMarkerOrder(t *testing.T) {
 }
 
 func TestSkipMixPipelinedSkipsRNGWhenChildHasStepParams(t *testing.T) {
-	_, p := NewTxLoadWithPlanner(20261201)
+	_, p := NewTxLoadWithPlanner(20261201, sqlmodel.DefaultTenantLayout())
 	foundChild, foundNoChild := false, false
 	for seed := uint64(1); seed < 500; seed++ {
 		rGot := rand.New(rand.NewPCG(seed, 5))
@@ -231,7 +232,7 @@ func TestTxPipelineAndAddKeysExclusions(t *testing.T) {
 	if got := NewTxPipeline(3).Steps(); got != 3 {
 		t.Errorf("NewTxPipeline(3).Steps() = %d, want 3", got)
 	}
-	_, p := NewTxLoadWithPlanner(7)
+	_, p := NewTxLoadWithPlanner(7, sqlmodel.DefaultTenantLayout())
 	rng := rand.New(rand.NewPCG(9, 10))
 	namedRename := p.renameOn(rng, p.Tenants[0], SchedStream, true)
 	if _, ok := namedRename.ExecuteTx(); !ok {

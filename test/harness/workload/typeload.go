@@ -896,7 +896,7 @@ var ktCreates = []string{
 }
 
 // ktTenants are the tenants of the load of the tenant types, as tenant refs
-// (sqlmodel.TenantRef). ktForcedTenant is the tenant of the Transactions of
+// (TenantLayout.Ref). ktForcedTenant is the tenant of the Transactions of
 // Request.Forced, which no other request of the load names, so that only
 // those Transactions and their batches write its rows.
 var ktTenants = []string{

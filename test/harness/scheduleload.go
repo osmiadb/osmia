@@ -234,14 +234,14 @@ type scheduleDrive struct {
 // run runs the drive on the server srv.
 func (d *scheduleDrive) run(ctx context.Context, srv scriptServer) (err error) {
 	d.s = srv
-	if d.client, err = newServerClient(srv.addr, history.EntryGRPC); err != nil {
+	if d.client, err = newServerClient(srv.addr, history.EntryGRPC, srv.auth); err != nil {
 		return err
 	}
 	defer d.client.close()
 	d.workers = map[string]*consumerWorker{}
 	for k, name := range []string{schedRun, schedAlt, schedFull} {
 		d.workers[name] = &consumerWorker{
-			w: srv.worker + 1 + k, consumer: name, rng: rand.New(rand.NewPCG(uint64(k), 0)), rec: srv.rec, client: d.client,
+			w: srv.worker + 1 + k, consumer: name, layout: srv.layout, rng: rand.New(rand.NewPCG(uint64(k), 0)), rec: srv.rec, client: d.client,
 			markers: consumerMarkers + int64(len(consumerWorkerOf)+1+k)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
 		}
 	}

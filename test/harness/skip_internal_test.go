@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -88,7 +89,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 	}
 	pipelinedWithChild, pipelinedInteractive := 0, 0
 	for _, seed := range []Seed{1, 2, 3, 37} {
-		l := workload.NewTxLoad(uint64(seed))
+		l := workload.NewTxLoad(uint64(seed), sqlmodel.DefaultTenantLayout())
 		modes := map[int]int{}
 		seen := map[int64]bool{}
 		for _, w := range l.Workers {
@@ -161,7 +162,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 				t.Errorf("seed %d: the load has %d combined requests of the way %d, want %d", seed, modes[mode], mode, want)
 			}
 		}
-		crash := newCrashTxLoad(seed)
+		crash := newCrashTxLoad(seed, sqlmodel.DefaultTenantLayout())
 		keyed := 0
 		for _, w := range crash.Workers {
 			for _, op := range w.Ops {
@@ -188,7 +189,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 // an INSERT into a table, an EMIT, and an INSERT INTO dead_letters(), whose
 // columns w name the markers of their batches.
 func TestSQLSkipStatementsAreATableAnEventAndADeadLetter(t *testing.T) {
-	sqls := sqlSkipStatements(sqlSkipCLIMarkers, workload.NewTxLoad(1).TenantTables[0])
+	sqls := sqlSkipStatements(sqlSkipCLIMarkers, workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout()).TenantTables[0])
 	var kinds []int
 	for _, sql := range sqls {
 		if _, err := syntax.Parse(sql); err != nil {
@@ -253,7 +254,7 @@ func isDryRunOp(op workload.TxOp) bool {
 // requests of a load, and that it counts none for requests that skipped no
 // row, that rolled back, or that failed otherwise.
 func TestCountSkipScenesCountsTheSkipsOfTheHistory(t *testing.T) {
-	_, p := workload.NewTxLoadWithPlanner(1)
+	_, p := workload.NewTxLoadWithPlanner(1, sqlmodel.DefaultTenantLayout())
 	rng := rand.New(rand.NewPCG(1, 2))
 	keyed := p.SkipMixOp(rng, workload.SkipMixKeyed)[0]
 	var tx workload.TxOp

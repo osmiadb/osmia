@@ -55,7 +55,7 @@ func rulesState(t *testing.T) *sqlmodel.State {
 		t.Fatal(err)
 	}
 	ten.TenantColumn, ten.TenantType = g, ids.TenantTypeID(sqlmodel.TenantType)
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	for name, tbl := range map[string]*catalog.Table{"par": par, "w": w, "ten": ten} {
 		if err := c.PutTable(name, tbl); err != nil {
 			t.Fatal(err)
@@ -89,7 +89,7 @@ func failsOf(err error) sqlmodel.Failures {
 
 func TestOnRowErrorSkipSkipsEachRowThatBreaksARule(t *testing.T) {
 	st := rulesState(t)
-	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	i64 := history.Int64Value
 	res, err := exec(t, tx, st, "INSERT INTO w (k, x, n, r) VALUES "+
 		"(1, 1, NULL, NULL), (2, NULL, NULL, NULL), (1, 5, NULL, NULL), (3, -1, NULL, NULL), (4, 2, NULL, 9), (5, 3, 7, 1), (6, 4, 7, NULL) "+
@@ -139,12 +139,12 @@ func TestAStatementWithoutSkipFailsWithTheErrorOfARow(t *testing.T) {
 		"INSERT INTO w (k, x, r) VALUES (1, 1, 9)":            sqlmodel.FailReference,
 		"INSERT INTO w (k, x, n) VALUES (1, 1, 5), (2, 1, 5)": sqlmodel.FailUnique,
 	} {
-		_, err := exec(t, sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}), st, sql)
+		_, err := exec(t, sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}), st, sql)
 		if failsOf(err)&want == 0 {
 			t.Errorf("%s = %v, want an error of %s", sql, err, want)
 		}
 	}
-	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	if _, err := exec(t, tx, st, "INSERT INTO w (k, x, r) VALUES (1, 1, 1)"); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestAStatementWithoutSkipFailsWithTheErrorOfARow(t *testing.T) {
 
 func TestTheWritesOfATransactionReadEachOther(t *testing.T) {
 	st := rulesState(t)
-	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	i64 := history.Int64Value
 	if _, err := exec(t, tx, st, "INSERT INTO w (k, x) VALUES (1, 1), (2, 2)"); err != nil {
 		t.Fatal(err)
@@ -208,11 +208,11 @@ func TestBindRefusesTheWritesThatTheRulesOfTheTableForbid(t *testing.T) {
 
 func TestATenantFillsTheTenantColumnThatAnInsertLeavesOut(t *testing.T) {
 	st := rulesState(t)
-	tx := sqlmodel.NewTx(st, "tenant-a", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "tenant-a", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	if _, err := exec(t, tx, st, "INSERT INTO ten (k) VALUES (1)"); err != nil {
 		t.Fatal(err)
 	}
-	other := sqlmodel.NewTx(tx, "tenant-b", sqlmodel.TxOptions{})
+	other := sqlmodel.NewTx(tx, "tenant-b", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	res, err := exec(t, other, st, "SELECT k FROM ten")
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +220,7 @@ func TestATenantFillsTheTenantColumnThatAnInsertLeavesOut(t *testing.T) {
 	if len(res.Rows) != 0 {
 		t.Errorf("another tenant reads %v, want no row", res.Rows)
 	}
-	every := sqlmodel.NewTx(tx, "", sqlmodel.TxOptions{})
+	every := sqlmodel.NewTx(tx, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	res, err = exec(t, every, st, "SELECT g, k FROM ten")
 	if err != nil {
 		t.Fatal(err)
@@ -248,7 +248,7 @@ func TestEmitAsyncTakesNoTenantFromItsTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Bind %q: %v", c.sql, err)
 		}
-		rows, err := sqlmodel.NewTx(st, "a", sqlmodel.TxOptions{}).Emit(b)
+		rows, err := sqlmodel.NewTx(st, "a", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Emit(b)
 		if err != nil {
 			t.Fatalf("Emit %q: %v", c.sql, err)
 		}
@@ -268,7 +268,7 @@ func TestOrderByAndLimitChooseTheRowsOfAWrite(t *testing.T) {
 	st := rulesState(t)
 	i64 := history.Int64Value
 	start := func() *sqlmodel.Tx {
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 		if _, err := exec(t, tx, st, "INSERT INTO w (k, x) VALUES (1, 4), (2, 3), (3, 2), (4, 1), (5, 1)"); err != nil {
 			t.Fatal(err)
 		}
@@ -362,12 +362,12 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 	if err := doc.SetPrimaryKey("doc_pk", []catalog.ColumnID{dk}); err != nil {
 		t.Fatal(err)
 	}
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("doc", doc); err != nil {
 		t.Fatal(err)
 	}
 	st := sqlmodel.NewState(c)
-	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 
 	ins, err := exec(t, tx, st, `INSERT INTO doc (k, j) VALUES (1, JSON '{"b":2,"a":1}'), (2, JSON '{"a":1}')`)
 	if err != nil {

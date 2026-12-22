@@ -199,7 +199,7 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 	dst.MaxColumnID = 2
 	dst.PrimaryKey = catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
 
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	const (
 		s0Old logentry.LSN = 1
 		s0New logentry.LSN = 2
@@ -227,7 +227,7 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 		"dst": {{LSN: s0New, Table: dst, Rows: nil}},
 	})
 
-	counterKey, err := CounterKey(ap, 0, "")
+	counterKey, err := CounterKey(sqlmodel.DefaultTenantLayout(), ap, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}

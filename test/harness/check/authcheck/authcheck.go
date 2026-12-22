@@ -163,7 +163,20 @@ func CheckWithGrants(h *checkcore.HistoryIndex, m checkcore.ModelView, findings 
 		return
 	}
 	for i, op := range h.Ops {
-		if op.Outcome != history.OK || op.Request == nil || !op.Request.TokenName.IsSome() {
+		if op.Request == nil {
+			continue
+		}
+		if op.Outcome == history.Fail && (op.Code == "permission_denied" || op.Code == "unauthenticated") {
+			tok, hasTok := op.Request.TokenName.Get()
+			switch {
+			case !hasTok:
+				findings.AddViolation("AU-1", "operation %d failed with %s in a run without auth", op.ID, op.Code)
+			case newCaller(op.Request).hasAdmin:
+				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, op.Code, tok)
+			}
+			continue
+		}
+		if op.Outcome != history.OK || !op.Request.TokenName.IsSome() {
 			continue
 		}
 		if i >= len(h.Statements) {

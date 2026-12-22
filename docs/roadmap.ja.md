@@ -1281,7 +1281,7 @@ Stream の文字列 `TYPE`・`BYTES` ペイロード・`retention = 'WORKQUEUE'`
 * バックアップと復元での型付き Stream Store の照合（[Milestone 30](#milestone-30バックアップと復元)）。
 * 型付き Stream・Queue・`ALTER { STREAM | QUEUE }`・`INSERT INTO dead_letters()`（Consumer・Queue の `INSERT` 権限）の権限・監査と、追加したシステムビューの `SELECT` 権限（[Milestone 31](#milestone-31認証と権限)）。
 * 型付き `CREATE STREAM`・即時 `ALTER STREAM` 差分のマイグレーション（`osmia migrate`・`osmia schema inspect`）と、`osmia export` / `osmia import`（`--include-events` 指定時の時刻指定予約イベントと DLQ イベントの書き出し・取り込みを含む）（[Milestone 37](#milestone-37マイグレーション)）。
-* 公式 SDK の型付き `Consume` 復号と最終試行失敗コールバック（[Milestone 39](#milestone-39公式-sdk)）。
+* 公式 SDK の型付き `Consume` 復号と各配信の最終試行判定（[Milestone 39](#milestone-39公式-sdk)）。
 * `osmia sql` 対話モードでの `system.columns` からの Stream・Queue 列名補完（[Milestone 45](#milestone-45osmia-sql-の対話シェル)）。
 
 **完了の条件**
@@ -1725,7 +1725,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* 言語中立の [SDK の契約テスト](#sdk-の契約テスト)（`spec/sdk-contract/`）：[公式 SDK の契約](design/sdk.ja.md)が定める全規則（接続時の `GetServerInfo` 機能レベル検査、`x-osmia-catalog-version` 記憶と全後続 RPC への `x-osmia-min-catalog-version` 自動添付、静的トークンと動的トークン更新コールバック、`idempotency_key` 自動付与、[エラー](design/api.ja.md#エラー)の全行とコード単独フォールバックの自動やり直し／非やり直し、`Query` 初回行送信前やり直し、`64 MiB` 走査打ち切りの短ページ・0 行ページをそのまま返す 1 ページ 1 RPC の取得と、`next_page_token` が空でない限り次ページへ進む自動反復、`Watch` とデバウンス・自動再接続付き `WatchQuery`（[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）、通常版 `Transaction` と外部冪等キー版 `IdempotentTransaction`、`ExecuteTx`・`ExecuteCatalogTx`・`ApplyMigration`・`StartJob`・`ControlJob`・`WaitJob`・`Control`、3 値パラメータとコレクション空値／`NULL` 正規化、`Extend` ヘルパー、Consumer ランタイムのクレジット制御・`Scope()` および明示的に `ACK` を添付する `AckTransaction` / `AckIdempotentTransaction` / `AckBatch`・自動リース延長・ハンドラ実行時間上限・最終試行の失敗コールバック・`reason` UTF-8 境界切り詰め・自動再接続・Graceful Shutdown・列名照合と未知追加列読み飛ばし）を網羅する機械可読テストスイート。公式 SDK の実装自体は Go（`osmiadb/osmia-go`）を含めすべて言語別の外部リポジトリ（`osmiadb/osmia-<言語>`）で行い、このリポジトリの `test/harness` や適合テストはどの SDK にも依存しない。
+* 言語中立の [SDK の契約テスト](#sdk-の契約テスト)（`spec/sdk-contract/`）：[公式 SDK の契約](design/sdk.ja.md)が定める全規則（接続時の `GetServerInfo` 機能レベル検査、`x-osmia-catalog-version` 記憶と全後続 RPC への `x-osmia-min-catalog-version` 自動添付、静的トークンと動的トークン更新コールバック、`idempotency_key` 自動付与、[エラー](design/api.ja.md#エラー)の全行とコード単独フォールバックの自動やり直し／非やり直し、`Query` 初回行送信前やり直し、`64 MiB` 走査打ち切りの短ページ・0 行ページをそのまま返す 1 ページ 1 RPC の取得と、`next_page_token` が空でない限り次ページへ進む自動反復、`Watch` とデバウンス・自動再接続付き `WatchQuery`（[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）、通常版 `Transaction` と外部冪等キー版 `IdempotentTransaction`、`ExecuteTx`・`ExecuteCatalogTx`・`ApplyMigration`・`StartJob`・`ControlJob`・`WaitJob`・`Control`、3 値パラメータとコレクション空値／`NULL` 正規化、`Extend` ヘルパー、Consumer ランタイムのクレジット制御・`Scope()` および明示的に `ACK` を添付する `AckTransaction` / `AckIdempotentTransaction` / `AckBatch`・自動リース延長・ハンドラ実行時間上限・各配信の最終試行判定・`reason` UTF-8 境界切り詰め・自動再接続・Graceful Shutdown・列名照合と未知追加列読み飛ばし）を網羅する機械可読テストスイート。公式 SDK の実装自体は Go（`osmiadb/osmia-go`）を含めすべて言語別の外部リポジトリ（`osmiadb/osmia-<言語>`）で行い、このリポジトリの `test/harness` や適合テストはどの SDK にも依存しない。
 * `--in-memory` 用の `osmia.v1.TestService` 境界注入拡張と、独立した代役サーバー（`osmia-sdk-testserver`）：本物の `osmia --in-memory` 上で任意の配信リース失効を決定論的に起こす `TestService` RPC、および `ErrorInfo` なしトランスポート切断・任意の gRPC コード／`reason` 列・ストリーム途中切断・未知フィールド付き応答・短ページ／0 行打ち切りページを台本どおりに返す単体バイナリ。
 * 外部 SDK リポジトリ向けのリリース仕様バンドル（`osmia-sdk-spec`）：`tools/defgen -export` が出力する `osmia-spec.json`、`proto/osmia/v1`、`spec/sdk-contract/`、および各 OS/Arch 向けの `osmia` と `osmia-sdk-testserver` バイナリを束ねてリリース成果物として配布する仕組み。
 

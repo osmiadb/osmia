@@ -165,7 +165,7 @@ TERM ON billing_worker $receipt REASON 'unexpected downstream payload';
 * **失敗・先送り・異常の使い分け：**
   * **一時的な障害・待機：** 外部 API の一時失敗は `NAK`、レート制限やメンテナンス待機は `DEFER`、下流全体の長期停止は [`PAUSE CONSUMER`](#一時停止) または [`PAUSE QUEUE`](queues.ja.md#一時停止) で扱う。
   * **`DEFER` と `EMIT INTO ... VISIBLE AFTER` ＋ `ACK` の使い分け：** `DEFER` は対象のイベントを「処理中（先送り待ち）」のまま保つため、待機中も `max_inflight_per_tenant` / `max_inflight` の 1 枠を占有し、同じ `_ordering_key` の後続イベントを直列にブロックし続ける（同じ順序キーの後続に追い越させたくない短時間の `Retry-After` 待機に適する）。一方、後続イベントを止めずに数十分〜数日後の再試行や段階的ポーリングを予約したい場合は、同じトランザクション内で `EMIT INTO <target> ... VISIBLE AFTER ...` と現在の配信の **`ACK`** を原子的に確定して処理中枠と順序キーを解放する。
-  * **想定内の業務失敗と状態補償：** 決済拒否、退会済み宛先、重複排除ロックの解放、業務テーブルの `status = 'FAILED'` 記録、ファンインの完了判定といったアプリケーションの正常な状態遷移は、DLQ を業務フローの分岐として使わず、同じトランザクション内でテーブル更新（および必要に応じた通知 Stream / Queue への `EMIT`）と **`ACK`** で原子的に完了させる。ワーカープロセスのクラッシュが繰り返された最終試行での自動補償は、公式 SDK の最終試行失敗コールバックで行う（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。
+  * **想定内の業務失敗と状態補償：** 決済拒否、退会済み宛先、重複排除ロックの解放、業務テーブルの `status = 'FAILED'` 記録、ファンインの完了判定といったアプリケーションの正常な状態遷移は、DLQ を業務フローの分岐として使わず、同じトランザクション内でテーブル更新（および必要に応じた通知 Stream / Queue への `EMIT`）と **`ACK`** で原子的に完了させる。ワーカープロセスのクラッシュが繰り返された最終試行での補償は、公式 SDK が各配信に公開する最終試行判定（`IsLastAttempt`）でハンドラ内を分岐して行う（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。
   * **想定外の毒イベント（Poison Event）の隔離：** バグや想定外データでアプリが処理しきれなかったイベントだけを、`TERM` または `max_deliver`・`max_defer` 到達によって [DLQ](#dlq) へ隔離し、順序キーと `max_inflight_per_tenant` の詰まりを解除して人間や運用ツールによる調査・再投入へ回す。
 * `<receipt>` と `REASON` は `STRING` の式で、`DELAY` は `INTERVAL` の式で書く。`DELAY` の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
 * `NAK` の `DELAY` と、各決着の `REASON` に `NULL` が渡った場合は、指定なしとして扱う。`<receipt>` または `DEFER` の `DELAY` に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。

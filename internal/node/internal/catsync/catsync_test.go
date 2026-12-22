@@ -89,12 +89,27 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 		{"stream", logentry.TablePut{Key: catalog.DescriptorKey(10), Value: encode(catalog.NewStream(10))}, true},
 		{"consumer", logentry.TablePut{Key: catalog.DescriptorKey(11), Value: encode(testConsumer(11, 10, false))}, true},
 		{"nominal type", logentry.TablePut{Key: catalog.DescriptorKey(12), Value: encode(&catalog.NominalType{ID: 12, Base: types.Of(types.Int64)})}, true},
+		{"queue", logentry.TablePut{Key: catalog.DescriptorKey(13), Value: encode(testQueue(13, false))}, true},
+		{"schedule", logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}, true},
 		{"namespace", logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: encode(&catalog.Namespace{ID: catalog.PublicID})}, false},
 		{"name", logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}, false},
 	} {
 		if got, err := isDefinition(c.put); err != nil || got != c.def {
 			t.Errorf("%s: isDefinition = (%v, %v), want %v", c.name, got, err, c.def)
 		}
+	}
+	bad := logentry.TablePut{Key: catalog.DescriptorKey(9), Value: []byte{0xff}}
+	if _, err := isDefinition(bad); err == nil {
+		t.Error("isDefinition on corrupt descriptor succeeded, want error")
+	}
+	if _, err := putsSchedule(bad); err == nil {
+		t.Error("putsSchedule on corrupt descriptor succeeded, want error")
+	}
+	if got, err := putsSchedule(logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}); err != nil || !got {
+		t.Errorf("putsSchedule(schedule) = (%v, %v), want (true, nil)", got, err)
+	}
+	if got, err := putsSchedule(logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}); err != nil || got {
+		t.Errorf("putsSchedule(table) = (%v, %v), want (false, nil)", got, err)
 	}
 }
 
@@ -120,6 +135,9 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 	}
 	if _, schedules, err := unpausedDeliveries([]logentry.Mutation{put(testStream(1)), put(testQueue(4, false))}); err != nil || schedules {
 		t.Fatalf("unpausedDeliveries without schedule = (%v, %v), want (false, nil)", schedules, err)
+	}
+	if _, _, err := unpausedDeliveries([]logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(8), Value: []byte{0xff}}}); err == nil {
+		t.Error("unpausedDeliveries on corrupt descriptor succeeded, want error")
 	}
 }
 

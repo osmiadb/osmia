@@ -183,16 +183,14 @@ func putsSchedule(m logentry.TablePut) (bool, error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
 		return false, nil
 	}
-	id, err := catalog.DecodeDescriptorKey(m.Key)
+	if _, err := catalog.DecodeDescriptorKey(m.Key); err != nil {
+		return false, err
+	}
+	kind, err := catalog.PeekDescriptorKind(m.Value)
 	if err != nil {
 		return false, err
 	}
-	d, err := catalog.DecodeDescriptor(id, m.Value)
-	if err != nil {
-		return false, err
-	}
-	_, ok := d.(*catalog.Schedule)
-	return ok, nil
+	return kind == catalog.KindSchedule, nil
 }
 
 func deletesScheduleState(m logentry.Mutation) bool {
@@ -551,6 +549,17 @@ func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID
 		if err != nil {
 			return nil, false, err
 		}
+		kind, err := catalog.PeekDescriptorKind(put.Value)
+		if err != nil {
+			return nil, false, err
+		}
+		switch kind {
+		case catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule:
+		case catalog.KindNamespace, catalog.KindType, catalog.KindTable, catalog.KindStream:
+			continue
+		default:
+			return nil, false, fmt.Errorf("unknown descriptor kind %s", kind)
+		}
 		d, err := catalog.DecodeDescriptor(id, put.Value)
 		if err != nil {
 			return nil, false, err
@@ -558,7 +567,7 @@ func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID
 		if paused, ok := deliveryPaused(d); ok && !paused {
 			consumers = append(consumers, id)
 		}
-		if _, ok := d.(*catalog.Schedule); ok {
+		if kind == catalog.KindSchedule {
 			schedules = true
 		}
 	}
@@ -594,19 +603,20 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
 		return false, nil
 	}
-	id, err := catalog.DecodeDescriptorKey(m.Key)
+	if _, err := catalog.DecodeDescriptorKey(m.Key); err != nil {
+		return false, err
+	}
+	kind, err := catalog.PeekDescriptorKind(m.Value)
 	if err != nil {
 		return false, err
 	}
-	d, err := catalog.DecodeDescriptor(id, m.Value)
-	if err != nil {
-		return false, err
-	}
-	switch d.(type) {
-	case *catalog.Table, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.Schedule, *catalog.NominalType:
+	switch kind {
+	case catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule, catalog.KindType:
 		return true, nil
+	case catalog.KindNamespace:
+		return false, nil
 	}
-	return false, nil
+	return false, fmt.Errorf("unknown descriptor kind %s", kind)
 }
 
 // SyncFromDiff brings shardID up to Meta's current catalog version via

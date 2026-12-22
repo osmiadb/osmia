@@ -240,6 +240,15 @@ func TestTablesListsTheTablesThatAreNotShared(t *testing.T) {
 	if want := []ids.ObjectID{4, 9}; !slices.Equal(got, want) {
 		t.Errorf("Tables = %v, want %v", got, want)
 	}
+	s.kv[string(catalog.DescriptorKey(12))] = []byte{0xff}
+	if _, err := colproj.Tables(s); err == nil {
+		t.Error("Tables over corrupt descriptor succeeded, want error")
+	}
+	// Outer-valid Table with corrupt inner payload must fail IsSharedTableDescriptor / DecodeDescriptor.
+	s.kv[string(catalog.DescriptorKey(12))] = []byte{0x12, 0x01, 0xff}
+	if _, err := colproj.Tables(s); err == nil {
+		t.Error("Tables over corrupt inner table payload succeeded, want error")
+	}
 }
 
 // A table is sealable when its live rows after the sealed watermark are

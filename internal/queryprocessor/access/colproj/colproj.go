@@ -189,13 +189,29 @@ func Tables(s State) ([]*catalog.Table, error) {
 		if err != nil {
 			return err
 		}
+		kind, err := catalog.PeekDescriptorKind(value)
+		if err != nil {
+			return err
+		}
+		if kind != catalog.KindTable {
+			return nil
+		}
+		shared, err := catalog.IsSharedTableDescriptor(value)
+		if err != nil {
+			return err
+		}
+		if shared {
+			return nil
+		}
 		d, err := catalog.DecodeDescriptor(id, value)
 		if err != nil {
 			return err
 		}
-		if t, ok := d.(*catalog.Table); ok && !t.Shared {
-			out = append(out, t)
+		t, ok := d.(*catalog.Table)
+		if !ok {
+			return fmt.Errorf("the descriptor of the object %d is not of a table", id)
 		}
+		out = append(out, t)
 		return nil
 	})
 	return out, err

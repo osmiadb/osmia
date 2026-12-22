@@ -6,7 +6,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -59,11 +58,11 @@ func (s Scan) HasSharedTables() (bool, error) {
 	span := keyspace.DescriptorSpan()
 	var found bool
 	err := s(span.Start, span.End, func(_, value []byte) error {
-		var msg internalv1.Descriptor
-		if err := unmarshal(value, &msg); err != nil {
+		shared, err := IsSharedTableDescriptor(value)
+		if err != nil {
 			return err
 		}
-		if tbl := msg.GetTable(); tbl != nil && tbl.GetIsShared() {
+		if shared {
 			found = true
 			return errStopScan
 		}
@@ -80,12 +79,9 @@ func (s Scan) HasSharedTables() (bool, error) {
 func (s Scan) SharedTables(fn func(id ObjectID) error) error {
 	span := keyspace.DescriptorSpan()
 	return s(span.Start, span.End, func(key, value []byte) error {
-		var msg internalv1.Descriptor
-		if err := unmarshal(value, &msg); err != nil {
+		shared, err := IsSharedTableDescriptor(value)
+		if err != nil || !shared {
 			return err
-		}
-		if tbl := msg.GetTable(); tbl == nil || !tbl.GetIsShared() {
-			return nil
 		}
 		id, err := keyspace.DecodeDescriptorKey(key)
 		if err != nil {
@@ -155,14 +151,4 @@ func (s Scan) TenantTypeNames() (map[ids.TenantTypeID]dberr.Ident, error) {
 		})
 	})
 	return names, err
-}
-
-// IsTenantTypeDescriptor reports whether value, the value of a descriptor
-// key, is the definition of a tenant type.
-func IsTenantTypeDescriptor(value []byte) (bool, error) {
-	var msg internalv1.Descriptor
-	if err := unmarshal(value, &msg); err != nil {
-		return false, err
-	}
-	return msg.GetNominalType().GetIsTenant(), nil
 }

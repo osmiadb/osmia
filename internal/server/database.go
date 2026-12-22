@@ -19,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
-	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
@@ -46,12 +45,12 @@ func newDatabaseService(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate
 	return &databaseService{d: d, reg: reg, gate: gate, conns: cs, cg: cg, sessions: sessions}
 }
 
-func (s *databaseService) registerStream(ctx context.Context, st *conns.Stream, recheck func(auth.LivePrincipal) error) (func(), error) {
+func (s *databaseService) registerStream(ctx context.Context, st *conns.Stream, fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
 	p, ok := principalFromContext(ctx)
 	if !ok {
 		return func() {}, nil
 	}
-	unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(st), recheck)
+	unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(st, fail), recheck)
 	if err != nil {
 		if af, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
 			s.reg.AuthFailed(af.Cause)
@@ -61,8 +60,12 @@ func (s *databaseService) registerStream(ctx context.Context, st *conns.Stream, 
 	return unreg, nil
 }
 
-func (s *databaseService) evictStream(st *conns.Stream) func(error) {
+func (s *databaseService) evictStream(st *conns.Stream, fail func(error)) func(error) {
 	return func(err error) {
+		if fail != nil {
+			fail(err)
+			return
+		}
 		if derr := st.Evict(err); derr != nil {
 			_ = s.d.Halt.Stop(context.Background(), derr)
 		}
@@ -110,11 +113,11 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	tn, err := requestTenant(ctx, l, req.GetTenant(), "ExecuteTxRequest")
+	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, req.GetTenant(), "ExecuteTxRequest")
 	if err != nil {
 		return nil, err
 	}
-	dc, err := s.dataTxCap(ctx, tn)
+	dc, err := s.dataTxCapFrom(lpOpt, tn)
 	if err != nil {
 		return nil, err
 	}
@@ -268,11 +271,11 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	tn, err := requestTenant(ctx, l, req.GetTenant(), "StartJobRequest")
+	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, req.GetTenant(), "StartJobRequest")
 	if err != nil {
 		return nil, err
 	}
-	jc, err := s.jobCap(ctx, tn)
+	jc, err := s.jobCapFrom(lpOpt, tn)
 	if err != nil {
 		return nil, err
 	}
@@ -300,11 +303,11 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
-	tn, err := requestTenant(ctx, l, req.GetTenant(), "ControlJobRequest")
+	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, req.GetTenant(), "ControlJobRequest")
 	if err != nil {
 		return nil, err
 	}
-	jc, err := s.jobCap(ctx, tn)
+	jc, err := s.jobCapFrom(lpOpt, tn)
 	if err != nil {
 		return nil, err
 	}
@@ -318,6 +321,10 @@ func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlReque
 	if err != nil {
 		return nil, err
 	}
+	cc, err := s.controlCap(ctx)
+	if err != nil {
+		return nil, err
+	}
 	l, err := s.gate.Leader()
 	if err != nil {
 		return nil, err
@@ -326,9 +333,9 @@ func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlReque
 	if err != nil {
 		return nil, err
 	}
-	res, err := l.Control(ctx, req.GetSql(), ps, internalcap.MintLoopbackControl())
+	res, err := l.Control(ctx, req.GetSql(), ps, cc)
 	if err != nil {
-		return nil, err
+		return nil, s.recordIfAuthFailure(err)
 	}
 	return &osmiav1.ControlResponse{Count: res.Count, Changed: res.Changed}, nil
 }

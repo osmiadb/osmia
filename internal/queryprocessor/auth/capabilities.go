@@ -2,7 +2,6 @@ package auth
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -162,19 +161,4 @@ func (c TestServiceCap) Valid() bool                { return c.minted == capMint
 func (c TestServiceCap) Principal() authz.Principal { return c.principal }
 func (c TestServiceCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted TestServiceCap capability"))
-}
-
-// AuthorizeUnscopedAdmin requires lp to be a live, unbound principal whose
-// effective role closure includes admin.
-func AuthorizeUnscopedAdmin(lp LivePrincipal) error {
-	if err := checkLivePrincipal(lp); err != nil {
-		return err
-	}
-	if err := checkUnbound(lp.p); err != nil {
-		return err
-	}
-	if !slices.Contains(lp.expanded, authz.RoleAdmin()) {
-		return denied("this RPC requires the admin role")
-	}
-	return nil
 }

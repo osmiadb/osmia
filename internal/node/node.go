@@ -779,7 +779,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 
 	metaProc, err := queryprocessor.Start(ctx, queryprocessor.Config{
 		Ref:         n.refSrc,
-		Storage:     stateViews{metaViews},
+		Storage:     metaStorageViews{stateViews: stateViews{metaViews}, n: n},
 		Journal:     n.meta.log,
 		Adjudicator: n.metaAdj,
 		Clock:       n.o.Clock,
@@ -870,6 +870,19 @@ func (s stateViews) View() (queryprocessor.View, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+// metaStorageViews overrides Wait on Meta's Query Processor so
+// ExecuteCatalogTx waits until Meta's journalRun completes
+// detachInvalidSubscriptions and notifyMetaCatalog (not merely State Machine
+// publication).
+type metaStorageViews struct {
+	stateViews
+	n *Node
+}
+
+func (s metaStorageViews) Wait(lsn logentry.LSN) <-chan struct{} {
+	return s.n.metaWaitApplied(lsn)
 }
 
 type expiringViews struct {

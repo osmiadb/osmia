@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
@@ -74,13 +75,6 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 	if err := cap.Check(); err != nil {
 		return ControlResult{}, err
 	}
-	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params, false)
-	if err != nil {
-		return ControlResult{}, err
-	}
-	if err := checkParamNames(params, parsed.ParamTokens); err != nil {
-		return ControlResult{}, err
-	}
 	meta := p
 	if p.sharedRefs.IsMultiShard() {
 		if m := p.router.Meta(); m != nil {
@@ -88,6 +82,16 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 				meta = sp
 			}
 		}
+	}
+	if err := meta.auth.controlEntry(ctx, cap); err != nil {
+		return ControlResult{}, err
+	}
+	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params, false)
+	if err != nil {
+		return ControlResult{}, err
+	}
+	if err := checkParamNames(params, parsed.ParamTokens); err != nil {
+		return ControlResult{}, err
 	}
 	var action ControlAction
 	switch s := parsed.Statement.(type) {
@@ -119,23 +123,23 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 	}
 	out := MatchControl(action, ControlActionCases[controlOutcome]{
 		PauseOutbox: func(controlPauseOutbox) controlOutcome {
-			res, err := meta.setOutboxPaused(ctx, true, class)
+			res, err := meta.setOutboxPaused(ctx, true, class, cap)
 			return controlOutcome{res: res, err: err}
 		},
 		ResumeOutbox: func(controlResumeOutbox) controlOutcome {
-			res, err := meta.setOutboxPaused(ctx, false, class)
+			res, err := meta.setOutboxPaused(ctx, false, class, cap)
 			return controlOutcome{res: res, err: err}
 		},
 		DropOutbox: func(controlDropOutbox) controlOutcome {
-			res, err := meta.dropOutbox(ctx, parsed, params, controlDiskFullPolicy(class))
+			res, err := meta.dropOutbox(ctx, parsed, params, controlDiskFullPolicy(class), cap)
 			return controlOutcome{res: res, err: err}
 		},
 		PauseTarget: func(t controlPauseTarget) controlOutcome {
-			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: true}, class)
+			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: true}, class, cap)
 			return controlOutcome{res: res, err: err}
 		},
 		ResumeTarget: func(t controlResumeTarget) controlOutcome {
-			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: false}, class)
+			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: false}, class, cap)
 			return controlOutcome{res: res, err: err}
 		},
 	})
@@ -215,13 +219,13 @@ func controlDiskFullPolicy(class bind.DiskFullClass) commitrequest.DiskFullPolic
 // of the Meta Shard, which it runs again after a conflict, and then catches
 // every Data Shard up with the catalog version that holds the state. class
 // governs DISK_FULL admission and commit policy only.
-func (p *Processor) setOutboxPaused(ctx context.Context, pause bool, class bind.DiskFullClass) (ControlResult, error) {
+func (p *Processor) setOutboxPaused(ctx context.Context, pause bool, class bind.DiskFullClass, cap auth.ControlCap) (ControlResult, error) {
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
 	}
 	var seen logentry.LSN
 	for {
-		res, ver, err := p.setOutboxPausedOnce(ctx, pause, class, seen)
+		res, ver, err := p.setOutboxPausedOnce(ctx, pause, class, seen, cap)
 		if c, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
 			seen = max(seen, c.last)
 			continue
@@ -241,13 +245,16 @@ func (p *Processor) setOutboxPaused(ctx context.Context, pause bool, class bind.
 // the commit conflicts with a change of it. It returns the result and the
 // catalog version that holds the state: the version of the commit, or of
 // the snapshot when the state is the one that it asks for.
-func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class bind.DiskFullClass, seen logentry.LSN) (ControlResult, logentry.LSN, error) {
+func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class bind.DiskFullClass, seen logentry.LSN, cap auth.ControlCap) (ControlResult, logentry.LSN, error) {
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return ControlResult{}, 0, err
 	}
 	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
+	if err := p.auth.controlAdmin(func() (catalog.AuthSnapshot, error) { return s.Catalog().Auth(s.Scan) }, cap, "OUTBOX pause and resume require the admin role"); err != nil {
+		return ControlResult{}, 0, abort(tx, err)
+	}
 	state, err := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }).ControlState()
 	if err != nil {
 		return ControlResult{}, 0, abort(tx, err)
@@ -276,11 +283,11 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class b
 // dropOutbox runs DROP OUTBOX, the statement parsed with the named
 // parameters params, on p, the processor of the Meta Shard, stamping policy
 // on the discard request.
-func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, params ParamMap, policy commitrequest.DiskFullPolicy) (ControlResult, error) {
+func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, params ParamMap, policy commitrequest.DiskFullPolicy, cap auth.ControlCap) (ControlResult, error) {
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
 	}
-	d, err := p.outboxDropOf(ctx, parsed, params)
+	d, err := p.outboxDropOf(ctx, parsed, params, cap)
 	if err != nil {
 		return ControlResult{}, err
 	}
@@ -299,13 +306,13 @@ func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, param
 // outboxDropOf binds the DROP OUTBOX parsed with the named parameters
 // params on the last committed state of p, and returns what it discards.
 // A tenant ID that is NULL fails with INVALID_VALUE.
-func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, params ParamMap) (OutboxDrop, error) {
+func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, params ParamMap, cap auth.ControlCap) (OutboxDrop, error) {
 	s, err := p.confirmedSnapshot(ctx, 0)
 	if err != nil {
 		return OutboxDrop{}, err
 	}
 	q := multiview.NewSingleView(s, nil, newRequest(ctx, tenant.Key{}))
-	d, err := p.evalOutboxDrop(q, parsed, params)
+	d, err := p.evalOutboxDrop(q, parsed, params, cap)
 	if cerr := q.Close(); cerr != nil {
 		return OutboxDrop{}, errors.Join(err, cerr)
 	}
@@ -314,10 +321,13 @@ func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, par
 
 // evalOutboxDrop binds the DROP OUTBOX parsed in the catalog of q, and
 // evaluates its tenant ID with the named parameters params.
-func (p *Processor) evalOutboxDrop(q *multiview.SingleView, parsed *syntax.Parsed, params ParamMap) (OutboxDrop, error) {
+func (p *Processor) evalOutboxDrop(q *multiview.SingleView, parsed *syntax.Parsed, params ParamMap, cap auth.ControlCap) (OutboxDrop, error) {
 	reads := catalog.Get(q.SnapshotLookup)
 	st, paramTable, err := bind.BindDropOutbox(parsed, bind.Catalog{Uses: q.Catalog(), Reads: reads, Snapshot: q.SnapshotCatalog()})
 	if err != nil {
+		return OutboxDrop{}, err
+	}
+	if err := p.auth.controlDropOutbox(q.AuthSnapshot, cap, st.TenantType, st.Tenant != nil); err != nil {
 		return OutboxDrop{}, err
 	}
 	values, err := namedParams(params, paramTable)
@@ -373,13 +383,13 @@ type pauseTarget struct {
 // the Meta Shard, which it runs again after a conflict, and then catches the
 // Data Shards of the object up with the catalog version that holds the
 // state. class governs DISK_FULL admission and commit policy only.
-func (p *Processor) setPaused(ctx context.Context, t pauseTarget, class bind.DiskFullClass) (ControlResult, error) {
+func (p *Processor) setPaused(ctx context.Context, t pauseTarget, class bind.DiskFullClass, cap auth.ControlCap) (ControlResult, error) {
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
 	}
 	var seen logentry.LSN
 	for {
-		res, shards, ver, err := p.setPausedOnce(ctx, t, class, seen)
+		res, shards, ver, err := p.setPausedOnce(ctx, t, class, seen, cap)
 		if c, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
 			seen = max(seen, c.last)
 			continue
@@ -399,15 +409,18 @@ func (p *Processor) setPaused(ctx context.Context, t pauseTarget, class bind.Dis
 // change of them. It returns the result, the Data Shards of the object, and
 // the catalog version that holds the state: the version of the commit, or
 // of the snapshot when the object is in the state already.
-func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind.DiskFullClass, seen logentry.LSN) (ControlResult, []ids.ShardID, logentry.LSN, error) {
+func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind.DiskFullClass, seen logentry.LSN, cap auth.ControlCap) (ControlResult, []ids.ShardID, logentry.LSN, error) {
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return ControlResult{}, nil, 0, err
 	}
 	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
-	d, full, err := controlTarget(catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }), t)
+	d, full, privTarget, err := controlTarget(catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }), t)
 	if err != nil {
+		return ControlResult{}, nil, 0, abort(tx, err)
+	}
+	if err := p.auth.controlTarget(func() (catalog.AuthSnapshot, error) { return s.Catalog().Auth(s.Scan) }, cap, privTarget); err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
 	pause := t.pause
@@ -556,18 +569,19 @@ func controlObjectWord(obj syntax.ControlObject) dberr.Msg {
 // through get. It
 // returns OBJECT_NOT_FOUND when the namespace or the object does not exist,
 // also when the name names an object of another kind.
-func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Ident, error) {
+func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Ident, authz.PrivilegeTarget, error) {
 	ns := catalog.PublicID
+	nsName := catalog.PublicName
 	var nsIdent dberr.Ident
 	if t.name.Schema != nil {
-		nsName := t.name.Schema.Name
+		nsName = t.name.Schema.Name
 		nsIdent = dberr.IdentOf(t.name.Schema)
 		target, found, err := get.Name(catalog.NoNamespace, nsName)
 		if err != nil {
-			return nil, dberr.Ident{}, err
+			return nil, dberr.Ident{}, authz.PrivilegeTarget{}, err
 		}
 		if !found || target.Kind != catalog.KindNamespace {
-			return nil, dberr.Ident{}, catalog.NotFound(catalog.ObjectSchema, nsIdent)
+			return nil, dberr.Ident{}, authz.PrivilegeTarget{}, catalog.NotFound(catalog.ObjectSchema, nsIdent)
 		}
 		ns = target.ID
 	} else {
@@ -584,20 +598,26 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Id
 	}
 	target, found, err := get.Name(ns, t.name.Name.Name)
 	if err != nil {
-		return nil, dberr.Ident{}, err
+		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, err
 	}
 	if !found || target.Kind != kind {
-		return nil, dberr.Ident{}, catalog.NotFoundKind(kind, full)
+		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, catalog.NotFoundKind(kind, full)
 	}
 	d, found, err := get.Descriptor(target.ID)
 	if err != nil {
-		return nil, dberr.Ident{}, err
+		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, err
 	}
 	switch d.(type) {
 	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
-		if found && d.Object().Kind == kind {
-			return d, full, nil
-		}
+	default:
+		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	}
-	return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+	if !found || d.Object().Kind != kind {
+		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+	}
+	privTarget, err := catalog.EventPrivilegeTarget(kind, nsName, t.name.Name.Name)
+	if err != nil {
+		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, fmt.Errorf("the name of the %s %d is invalid: %w", kind, target.ID, err)
+	}
+	return d, full, privTarget, nil
 }

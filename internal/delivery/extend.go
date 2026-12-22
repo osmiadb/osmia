@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -56,7 +57,10 @@ type Lease struct {
 // TENANT_MISMATCH, and a receipt that does not decode, of the other kind of
 // lease, of another object, or of a lease that is no longer held with
 // RECEIPT_INVALID.
-func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
+func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN, cap auth.ExtendCap) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
 	if !s.shards.Ready() {
 		return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
@@ -73,6 +77,15 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN) error {
 	}
 	if err := t.checkPartition(l.Tenant, dberr.Sprintf("ExtendRequest")); err != nil {
 		return err
+	}
+	if !cap.Principal().IsLoopback() {
+		lp, err := s.verifyLive(cap.Principal())
+		if err != nil {
+			return err
+		}
+		if err := authorizeExtend(lp, l.Kind, t, l.Tenant); err != nil {
+			return err
+		}
 	}
 	shID, err := s.partitionShard(l.Tenant)
 	if err != nil {

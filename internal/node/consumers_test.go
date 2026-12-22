@@ -199,10 +199,10 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
 		}))
 		t.Cleanup(func() { sh.adj.Store(live) })
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.LeaderUnavailable) {
 			t.Fatalf("Extend on the shard that takes no entry = %v, want LEADER_UNAVAILABLE", err)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Fatalf("Extend on the Global Shard = %v, want nil", err)
 		}
 	})

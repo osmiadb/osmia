@@ -118,7 +118,13 @@ func TestRegisterStreamReverifiesUnderMutexAndSeedDoesNotOverwrite(t *testing.T)
 	} else {
 		assertDBReason(t, err, reasons.Unauthenticated)
 	}
-	if _, err := r.RegisterStream(p2, now, nil, auth.AuthorizeUnscopedAdmin); err == nil {
+	requireAdmin := func(lp auth.LivePrincipal) error {
+		if !slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
+			return dberr.New(reasons.PermissionDenied, "admin role required")
+		}
+		return nil
+	}
+	if _, err := r.RegisterStream(p2, now, nil, requireAdmin); err == nil {
 		t.Fatal("RegisterStream accepted failed recheck")
 	} else {
 		assertDBReason(t, err, reasons.PermissionDenied)
@@ -145,18 +151,24 @@ func TestOnCatalogAppliedEvictsInvalidatedAndRevokedStreams(t *testing.T) {
 		admins:  map[authz.RoleName]bool{customRole: true},
 	})
 
+	requireAdmin := func(lp auth.LivePrincipal) error {
+		if !slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
+			return dberr.New(reasons.PermissionDenied, "admin role required")
+		}
+		return nil
+	}
 	var keepErr, dropErr, revokeErr error
-	unregKeep, err := r.RegisterStream(pKeep, now, func(e error) { keepErr = e }, auth.AuthorizeUnscopedAdmin)
+	unregKeep, err := r.RegisterStream(pKeep, now, func(e error) { keepErr = e }, requireAdmin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unregKeep()
-	unregDrop, err := r.RegisterStream(pDrop, now, func(e error) { dropErr = e }, auth.AuthorizeUnscopedAdmin)
+	unregDrop, err := r.RegisterStream(pDrop, now, func(e error) { dropErr = e }, requireAdmin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unregDrop()
-	unregRevoke, err := r.RegisterStream(pRevoke, now, func(e error) { revokeErr = e }, auth.AuthorizeUnscopedAdmin)
+	unregRevoke, err := r.RegisterStream(pRevoke, now, func(e error) { revokeErr = e }, requireAdmin)
 	if err != nil {
 		t.Fatal(err)
 	}

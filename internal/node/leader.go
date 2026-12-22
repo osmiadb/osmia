@@ -218,7 +218,11 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	if sh == n.global {
 		c.SharedData = opt.Some(adjudicator.SharedDataConfig{MaxBytes: n.o.MaxSharedDataBytes, Applied: n.ref.SharedData})
 	}
-	c.WaitApplied = views.Wait
+	if sh == n.meta {
+		c.WaitApplied = n.metaWaitApplied
+	} else {
+		c.WaitApplied = views.Wait
+	}
 	c.Memory = n.memory
 	adj := adjudicator.Start(c)
 	sh.term = st.Term

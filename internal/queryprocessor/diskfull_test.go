@@ -804,7 +804,7 @@ func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {
 				t.Error(cerr)
 			}
 		}()
-		d, _, err := controlTarget(catalog.Get(v.Get), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false})
+		d, _, _, err := controlTarget(catalog.Get(v.Get), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -813,7 +813,7 @@ func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {
 
 	// Active consumer with pause=false and DiskFullAdmitClient must stay active (Changed=false, PausedAt=None).
 	full.Store(true)
-	res, err := p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false}, bind.DiskFullAdmitClient)
+	res, err := p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false}, bind.DiskFullAdmitClient, internalcap.MintLoopbackControl())
 	if err != nil {
 		t.Fatalf("setPaused(pause=false, DiskFullAdmitClient) on active consumer failed: %v", err)
 	}
@@ -822,13 +822,13 @@ func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {
 	}
 
 	// Paused consumer with pause=false and DiskFullAdmitClient resumes it.
-	if _, err := p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: true}, bind.DiskFullAdmitClient); err != nil {
+	if _, err := p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: true}, bind.DiskFullAdmitClient, internalcap.MintLoopbackControl()); err != nil {
 		t.Fatal(err)
 	}
 	if !consumerPaused() {
 		t.Fatal("expected consumer to be paused")
 	}
-	res, err = p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false}, bind.DiskFullAdmitClient)
+	res, err = p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false}, bind.DiskFullAdmitClient, internalcap.MintLoopbackControl())
 	if err != nil {
 		t.Fatalf("setPaused(pause=false, DiskFullAdmitClient) on paused consumer failed: %v", err)
 	}
@@ -837,7 +837,7 @@ func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {
 	}
 
 	// Active outbox with pause=false and DiskFullAdmitClient must stay active.
-	res, err = p.setOutboxPaused(t.Context(), false, bind.DiskFullAdmitClient)
+	res, err = p.setOutboxPaused(t.Context(), false, bind.DiskFullAdmitClient, internalcap.MintLoopbackControl())
 	if err != nil {
 		t.Fatalf("setOutboxPaused(pause=false, DiskFullAdmitClient) failed: %v", err)
 	}

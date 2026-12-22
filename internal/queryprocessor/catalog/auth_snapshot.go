@@ -14,6 +14,34 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// EventPrivilegeTarget validates schema and object names and returns the
+// corresponding authz.PrivilegeTarget for a Consumer, Queue, Schedule, or
+// Stream.
+func EventPrivilegeTarget(kind ObjectKind, schema, object string) (authz.PrivilegeTarget, error) {
+	sn, err := types.ParseName("schema", schema)
+	if err != nil {
+		return authz.PrivilegeTarget{}, err
+	}
+	on, err := types.ParseName("object", object)
+	if err != nil {
+		return authz.PrivilegeTarget{}, err
+	}
+	switch kind {
+	case KindConsumer:
+		return authz.ConsumerTarget(sn, on), nil
+	case KindQueue:
+		return authz.QueueTarget(sn, on), nil
+	case KindSchedule:
+		return authz.ScheduleTarget(sn, on), nil
+	case KindStream:
+		return authz.StreamTarget(sn, on), nil
+	case KindNamespace, KindTable, KindType:
+		return authz.PrivilegeTarget{}, fmt.Errorf("unexpected event target kind %d", kind)
+	default:
+		return authz.PrivilegeTarget{}, fmt.Errorf("unexpected event target kind %d", kind)
+	}
+}
+
 // LoadRoles returns all roles (built-in roles plus stored 0x0d records) keyed
 // by role name.
 func LoadRoles(scan Scan) (map[authz.RoleName]RoleRecord, error) {

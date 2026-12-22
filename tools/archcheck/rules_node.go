@@ -202,9 +202,14 @@ var nodeComponents = map[string]Component{
 			"format/keyspace/streamkey",
 			"format/logentry",
 			"queryprocessor/access/codec",
+			"queryprocessor/auth",
+			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/types",
 			"queryprocessor/types/tenant",
+		},
+		MayTestUse: []string{
+			"queryprocessor/auth/internalcap",
 		},
 	},
 	"outbox": {

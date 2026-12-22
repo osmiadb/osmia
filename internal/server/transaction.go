@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
@@ -39,7 +40,7 @@ import (
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	ctx, ts := s.conns.AttachTx(ctx)
 	defer ts.Cancel(nil)
-	unreg, err := s.registerStream(ctx, ts, nil)
+	unreg, err := s.registerStream(ctx, ts, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -57,18 +58,22 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if err != nil {
 		return err
 	}
-	if b.Tenant, err = requestTenant(ctx, l, rawTenant, "BeginTx"); err != nil {
+	var lpOpt opt.Val[auth.LivePrincipal]
+	if b.Tenant, lpOpt, err = s.resolveTenantWithScope(ctx, l, rawTenant, "BeginTx"); err != nil {
+		if _, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
+			return err
+		}
 		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
 			if cause := s.evictErr(ts); cause != nil {
 				return cause
 			}
 		}
-		return s.recordIfAuthFailure(err)
+		return err
 	}
 	if cause := s.evictErr(ts); cause != nil {
 		return cause
 	}
-	b.Cap, err = s.dataTxCap(ctx, b.Tenant)
+	b.Cap, err = s.dataTxCapFrom(lpOpt, b.Tenant)
 	if err != nil {
 		return err
 	}
@@ -76,7 +81,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		_, err := auth.AuthorizeDataTx(lp, b.Tenant)
 		return err
 	}
-	unregTenant, err := s.registerStream(ctx, ts, recheck)
+	unregTenant, err := s.registerStream(ctx, ts, nil, recheck)
 	if err != nil {
 		return err
 	}

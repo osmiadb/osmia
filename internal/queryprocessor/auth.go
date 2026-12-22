@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -287,4 +288,88 @@ func (a authorizer) controlJob(ctx context.Context, cap auth.JobCap, tn tenant.K
 		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("ControlJob requires the admin role, JOB on a table, or ALTER or ALL on a schema"))
 	}
 	return nil
+}
+
+func (a authorizer) controlEntry(ctx context.Context, cap auth.ControlCap) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
+	if cap.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(cap.Principal(), func() (catalog.AuthSnapshot, error) {
+		return a.liveSnapshot(ctx)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = auth.AuthorizeControl(lp)
+	return err
+}
+
+func (a authorizer) controlAdmin(load authSnapshotSource, cap auth.ControlCap, msg dberr.ConstMsg) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
+	if cap.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(cap.Principal(), load)
+	if err != nil {
+		return err
+	}
+	if _, err := auth.AuthorizeControl(lp); err != nil {
+		return err
+	}
+	if !slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
+		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const(msg))
+	}
+	return nil
+}
+
+func (a authorizer) controlTarget(load authSnapshotSource, cap auth.ControlCap, target authz.PrivilegeTarget) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
+	if cap.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(cap.Principal(), load)
+	if err != nil {
+		return err
+	}
+	if _, err := auth.AuthorizeControl(lp); err != nil {
+		return err
+	}
+	return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{
+		Privilege: authz.PrivPause,
+		Target:    target,
+	})
+}
+
+func (a authorizer) controlDropOutbox(load authSnapshotSource, cap auth.ControlCap, tenantType ids.TenantTypeID, hasTenant bool) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
+	if cap.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(cap.Principal(), load)
+	if err != nil {
+		return err
+	}
+	if _, err := auth.AuthorizeControl(lp); err != nil {
+		return err
+	}
+	if slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
+		return nil
+	}
+	if !hasTenant {
+		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("DROP OUTBOX GLOBAL requires the admin role"))
+	}
+	target := authz.TenantTypeTarget(tenantType)
+	if err := auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: target}); err != nil {
+		return err
+	}
+	return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{Privilege: authz.PrivPurge, Target: target})
 }

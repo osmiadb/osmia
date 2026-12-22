@@ -2,6 +2,12 @@
 // against the latest notified auth catalog snapshot and credential expiry
 // timestamps.
 //
+// # Lock order
+//
+// Locks across session, delivery, and connection tracking are acquired in the
+// strict order session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu.
+// Locks are never inverted and never held across stream.Send or Receive.
+//
 // # Invariants
 //
 //   - All fields of Registry are unexported so hub packages holding *Registry

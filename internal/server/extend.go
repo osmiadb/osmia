@@ -8,6 +8,8 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 )
 
 // Extend extends one lease outside a transaction: the deadline of a
@@ -43,11 +45,16 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 	if err != nil {
 		return nil, err
 	}
-	if lease.Tenant, err = requestTenant(ctx, l, req.GetTenant(), "ExtendRequest"); err != nil {
+	var lpOpt opt.Val[auth.LivePrincipal]
+	if lease.Tenant, lpOpt, err = s.resolveTenantWithScope(ctx, l, req.GetTenant(), "ExtendRequest"); err != nil {
 		return nil, err
 	}
-	if err := n.Extend(ctx, lease, delivery.LSN(minVer)); err != nil {
+	ec, err := s.extendCapFrom(lpOpt, lease.Tenant)
+	if err != nil {
 		return nil, err
+	}
+	if err := n.Extend(ctx, lease, delivery.LSN(minVer), ec); err != nil {
+		return nil, s.recordIfAuthFailure(err)
 	}
 	return &osmiav1.ExtendResponse{}, nil
 }

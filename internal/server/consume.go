@@ -51,11 +51,11 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if derr != nil {
 		return s.d.Halt.Stop(ctx, derr)
 	}
-	unreg, err := s.registerStream(ctx, cs, auth.AuthorizeUnscopedAdmin)
+	unreg, err := s.registerStream(ctx, cs, nil, nil)
 	if err != nil {
 		return err
 	}
-	defer unreg()
+	defer func() { unreg() }()
 	msg, err := stream.Receive()
 	switch {
 	case err != nil:
@@ -86,28 +86,73 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if err != nil {
 		return err
 	}
-	tn, err := requestTenant(ctx, l, init.GetTenant(), "SubscribeInit")
+	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, init.GetTenant(), "SubscribeInit")
 	if err != nil {
+		if _, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
+			return err
+		}
 		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
 			if cause := s.evictErr(cs); cause != nil {
 				return cause
 			}
 		}
-		return s.recordIfAuthFailure(err)
+		return err
 	}
-	w, err := n.Subscribe(ctx, init.GetTarget(), tn, delivery.LSN(minVer))
+	cc, err := s.consumeCapFrom(lpOpt, tn)
 	if err != nil {
-		if cause := s.evictErr(cs); cause != nil {
-			return cause
+		return err
+	}
+	var unregTarget func()
+	var regErr error
+	defer func() {
+		if unregTarget != nil {
+			unregTarget()
 		}
-		if cause := context.Cause(ctx); cause != nil {
-			return s.recordIfAuthFailure(cause)
+	}()
+	hooks := delivery.StreamHooks{
+		Register: func(fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
+			if !lpOpt.IsSome() {
+				return func() {}, nil
+			}
+			u, rerr := s.registerStream(ctx, cs, fail, recheck)
+			if rerr != nil {
+				regErr = rerr
+				return nil, rerr
+			}
+			unregTarget = u
+			unreg()
+			unreg = func() {}
+			return u, nil
+		},
+		Evict: s.evictStream(cs, nil),
+	}
+	w, err := n.SubscribeAuth(ctx, init.GetTarget(), tn, delivery.LSN(minVer), cc, hooks)
+	if err != nil {
+		if regErr != nil && errors.Is(err, regErr) {
+			return err
+		}
+		if _, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
+			return s.recordIfAuthFailure(err)
+		}
+		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
+			if cause := s.evictErr(cs); cause != nil {
+				return cause
+			}
+			if cause := context.Cause(ctx); cause != nil {
+				return s.recordIfAuthFailure(cause)
+			}
 		}
 		return s.recordIfAuthFailure(err)
 	}
 	defer w.Close()
+	if err := w.Err(); err != nil {
+		return s.recordIfAuthFailure(err)
+	}
 	info := w.Info()
 	if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}}); err != nil {
+		if werr := w.Err(); werr != nil {
+			return s.recordIfAuthFailure(werr)
+		}
 		return s.recordIfAuthFailure(err)
 	}
 	if !s.cg.StartReader(func() {
@@ -115,14 +160,23 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			cs.Cancel(err)
 		}
 	}) {
+		if werr := w.Err(); werr != nil {
+			return s.recordIfAuthFailure(werr)
+		}
 		if cause := s.evictErr(cs); cause != nil {
 			return cause
 		}
 		return errStopsConsume
 	}
 	for {
+		if err := w.Err(); err != nil {
+			return s.recordIfAuthFailure(err)
+		}
 		d, err := w.Next(ctx)
 		if err != nil {
+			if werr := w.Err(); werr != nil {
+				return s.recordIfAuthFailure(werr)
+			}
 			if cause := s.evictErr(cs); cause != nil {
 				return cause
 			}
@@ -131,7 +185,13 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			}
 			return s.recordIfAuthFailure(err)
 		}
+		if err := w.Err(); err != nil {
+			return s.recordIfAuthFailure(err)
+		}
 		if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}}); err != nil {
+			if werr := w.Err(); werr != nil {
+				return s.recordIfAuthFailure(werr)
+			}
 			return s.recordIfAuthFailure(err)
 		}
 	}

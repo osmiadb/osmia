@@ -135,53 +135,110 @@ var (
 	clockMu      sync.Mutex
 	clockStopped bool
 	clockAt      time.Time
+	spaceClock   func() time.Time
 	moved        = map[uint64]func(){}
 	lastMoved    uint64
 )
 
 var (
-	spaceMu      sync.Mutex
-	spaceHandler func(DiskSpaceRequest) (DiskSpaceReply, error)
-	spacePending opt.Val[DiskSpaceRequest]
-	spaceGen     atomic.Uint64
+	spaceMu       sync.Mutex
+	spaceHandlers = map[uint64]func(DiskSpaceRequest) (DiskSpaceReply, error){}
+	spaceLastID   uint64
+	spacePending  DiskSpaceRequest
+	spaceApplying chan struct{}
+	spaceGen      atomic.Uint64
 )
+
+const (
+	wireSpaceAvail = "avail"
+	wireSpaceCap   = "cap"
+	wireSpaceClear = "clear"
+)
+
+// SetClock configures the clock reader used for space replies while os_clock
+// is running.
+func SetClock(now func() time.Time) {
+	clockMu.Lock()
+	spaceClock = now
+	clockMu.Unlock()
+}
 
 // DiskSpaceGen returns the monotonic transition sequence bumped on each space
 // control request or SetDiskSpace call.
 func DiskSpaceGen() uint64 { return spaceGen.Load() }
 
-// OnDiskSpace binds h to apply simulated disk-space transitions outside
-// testport mutexes. It returns any pending startup request sent before h was
-// registered (consuming it so subsequent bindings in the same process start
-// clean) and a remove function that detaches h.
-func OnDiskSpace(h func(DiskSpaceRequest) (DiskSpaceReply, error)) (opt.Val[DiskSpaceRequest], func()) {
-	spaceMu.Lock()
-	spaceHandler = h
-	pending := spacePending
-	spacePending = opt.None[DiskSpaceRequest]()
-	spaceMu.Unlock()
-	return pending, func() {
-		spaceMu.Lock()
-		spaceHandler = nil
-		spaceMu.Unlock()
+// OnDiskSpace binds h under a monotonic ID to apply simulated disk-space
+// transitions outside testport mutexes. Any pending startup override is
+// consumed and applied through h before subsequent SetDiskSpace calls run, and
+// before OnDiskSpace returns; if applying it fails, h is detached and the
+// error is returned. The returned remove function detaches only this binding.
+func OnDiskSpace(h func(DiskSpaceRequest) (DiskSpaceReply, error)) (remove func(), err error) {
+	if h == nil {
+		return nil, errors.New("register disk space handler: handler is nil")
 	}
+	spaceMu.Lock()
+	for spaceApplying != nil {
+		ch := spaceApplying
+		spaceMu.Unlock()
+		<-ch
+		spaceMu.Lock()
+	}
+	spaceLastID++
+	id := spaceLastID
+	spaceHandlers[id] = h
+	pending := spacePending
+	spacePending = nil
+	var done chan struct{}
+	if pending != nil {
+		done = make(chan struct{})
+		spaceApplying = done
+	}
+	spaceMu.Unlock()
+
+	if pending != nil {
+		_, err = h(pending)
+		spaceMu.Lock()
+		if err != nil {
+			delete(spaceHandlers, id)
+		}
+		spaceApplying = nil
+		close(done)
+		spaceMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return func() {
+		spaceMu.Lock()
+		delete(spaceHandlers, id)
+		spaceMu.Unlock()
+	}, nil
 }
 
 // SetDiskSpace records and applies req, bumps DiskSpaceGen, and invokes the
-// bound disk-space handler outside testport mutexes.
+// newest bound disk-space handler outside testport mutexes. It waits for any
+// in-flight startup override application to complete before running.
 func SetDiskSpace(req DiskSpaceRequest) (DiskSpaceReply, uint64, error) {
 	if err := validateDiskSpaceRequest(req); err != nil {
 		return DiskSpaceReply{}, 0, err
 	}
 	spaceMu.Lock()
+	for spaceApplying != nil {
+		ch := spaceApplying
+		spaceMu.Unlock()
+		<-ch
+		spaceMu.Lock()
+	}
 	gen := spaceGen.Add(1)
-	h := spaceHandler
-	if h == nil {
-		if req.Mode == DiskSpaceClear {
-			spacePending = opt.None[DiskSpaceRequest]()
-		} else {
-			spacePending = opt.Some(req)
-		}
+	var h func(DiskSpaceRequest) (DiskSpaceReply, error)
+	if len(spaceHandlers) > 0 {
+		ids := slices.Sorted(maps.Keys(spaceHandlers))
+		h = spaceHandlers[ids[len(ids)-1]]
+	} else if _, isClear := req.(DiskSpaceClear); isClear {
+		spacePending = nil
+	} else {
+		spacePending = req
 	}
 	spaceMu.Unlock()
 	if h != nil {
@@ -191,60 +248,68 @@ func SetDiskSpace(req DiskSpaceRequest) (DiskSpaceReply, uint64, error) {
 		}
 		return reply, gen, nil
 	}
-	switch req.Mode {
+	now := spaceNow()
+	switch r := req.(type) {
 	case DiskSpaceAvail:
-		return DiskSpaceReply{AvailBytes: req.AvailBytes, Now: stoppedClockNow()}, gen, nil
+		return DiskSpaceReply{AvailBytes: r.AvailBytes, Now: now}, gen, nil
 	case DiskSpaceCap:
-		return DiskSpaceReply{AvailBytes: req.CapBytes, Now: stoppedClockNow()}, gen, nil
+		return DiskSpaceReply{AvailBytes: r.CapBytes, Now: now}, gen, nil
 	case DiskSpaceClear:
-		return DiskSpaceReply{Now: stoppedClockNow()}, gen, nil
+		return DiskSpaceReply{Now: now}, gen, nil
+	default:
+		return DiskSpaceReply{Now: now}, gen, nil
 	}
-	return DiskSpaceReply{Now: stoppedClockNow()}, gen, nil
 }
 
-func stoppedClockNow() time.Time {
+func spaceNow() time.Time {
 	clockMu.Lock()
-	defer clockMu.Unlock()
-	if clockStopped {
-		return clockAt
+	stopped, at, read := clockStopped, clockAt, spaceClock
+	clockMu.Unlock()
+	if stopped {
+		return at
+	}
+	if read != nil {
+		return read()
 	}
 	return time.Time{}
 }
 
 func validateDiskSpaceRequest(req DiskSpaceRequest) error {
-	switch req.Mode {
+	switch req.(type) {
 	case DiskSpaceAvail, DiskSpaceCap, DiskSpaceClear:
 		return nil
+	case nil:
+		return errors.New("the space request is nil; use DiskSpaceAvail, DiskSpaceCap, or DiskSpaceClear")
 	default:
-		return fmt.Errorf("unknown space mode %q; the modes are avail, cap, clear", req.Mode)
+		return fmt.Errorf("unknown space request type %T", req)
 	}
 }
 
 func buildDiskSpaceRequest(req request) (DiskSpaceRequest, error) {
 	switch req.Mode {
-	case DiskSpaceAvail:
+	case wireSpaceAvail:
 		if req.AvailBytes == nil {
-			return DiskSpaceRequest{}, errors.New("the space request with mode avail requires avail_bytes")
+			return nil, errors.New("the space request with mode avail requires avail_bytes")
 		}
 		if req.CapBytes != nil || req.ENOSPC {
-			return DiskSpaceRequest{}, errors.New("the space request with mode avail takes neither cap_bytes nor enospc")
+			return nil, errors.New("the space request with mode avail takes neither cap_bytes nor enospc")
 		}
-		return DiskSpaceRequest{Mode: DiskSpaceAvail, AvailBytes: *req.AvailBytes}, nil
-	case DiskSpaceCap:
+		return DiskSpaceAvail{AvailBytes: *req.AvailBytes}, nil
+	case wireSpaceCap:
 		if req.CapBytes == nil {
-			return DiskSpaceRequest{}, errors.New("the space request with mode cap requires cap_bytes")
+			return nil, errors.New("the space request with mode cap requires cap_bytes")
 		}
 		if req.AvailBytes != nil {
-			return DiskSpaceRequest{}, errors.New("the space request with mode cap does not take avail_bytes")
+			return nil, errors.New("the space request with mode cap does not take avail_bytes")
 		}
-		return DiskSpaceRequest{Mode: DiskSpaceCap, CapBytes: *req.CapBytes, ENOSPC: req.ENOSPC}, nil
-	case DiskSpaceClear:
+		return DiskSpaceCap{CapBytes: *req.CapBytes, ENOSPC: req.ENOSPC}, nil
+	case wireSpaceClear:
 		if req.AvailBytes != nil || req.CapBytes != nil || req.ENOSPC {
-			return DiskSpaceRequest{}, errors.New("the space request with mode clear takes no avail_bytes, cap_bytes, or enospc")
+			return nil, errors.New("the space request with mode clear takes no avail_bytes, cap_bytes, or enospc")
 		}
-		return DiskSpaceRequest{Mode: DiskSpaceClear}, nil
+		return DiskSpaceClear{}, nil
 	default:
-		return DiskSpaceRequest{}, fmt.Errorf("unknown space mode %q; the modes are avail, cap, clear", req.Mode)
+		return nil, fmt.Errorf("unknown space mode %q; the modes are avail, cap, clear", req.Mode)
 	}
 }
 
@@ -641,10 +706,10 @@ type request struct {
 	// for. With no count, it waits for one.
 	Count int `json:"count"`
 	// Mode, AvailBytes, CapBytes, and ENOSPC configure the space request.
-	Mode       DiskSpaceMode `json:"mode,omitempty"`
-	AvailBytes *uint64       `json:"avail_bytes,omitempty"`
-	CapBytes   *uint64       `json:"cap_bytes,omitempty"`
-	ENOSPC     bool          `json:"enospc,omitempty"`
+	Mode       string  `json:"mode,omitempty"`
+	AvailBytes *uint64 `json:"avail_bytes,omitempty"`
+	CapBytes   *uint64 `json:"cap_bytes,omitempty"`
+	ENOSPC     bool    `json:"enospc,omitempty"`
 }
 
 // response is the answer to one request.

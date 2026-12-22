@@ -575,10 +575,10 @@ func open(o Options) (*Node, error) {
 		return nil, cleanup(err)
 	}
 
-	n := startNode(cl, pool, memory, colCache, shards, ref, up, !o.InMemory, o)
 	if err := up.Save(); err != nil {
-		return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), n.Close(context.Background(), false))
+		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
+	n := startNode(cl, pool, memory, colCache, shards, ref, up, !o.InMemory, o)
 	return n, nil
 }
 
@@ -836,17 +836,17 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close())
+	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.uptime.Close())
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr
 		} else {
 			err = n.checkpointer.Checkpoint()
 		}
-	}
-	if err == nil && n.durable && n.uptime != nil {
-		if uerr := n.uptime.Save(); uerr != nil {
-			err = errors.Join(err, fmt.Errorf("save uptime on close: %w", uerr))
+		if err == nil {
+			if uerr := n.uptime.Save(); uerr != nil {
+				err = errors.Join(err, fmt.Errorf("save uptime on close: %w", uerr))
+			}
 		}
 	}
 	for _, sh := range n.shards {

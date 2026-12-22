@@ -76,22 +76,31 @@ const (
 	Network FaultKind = "network"
 )
 
-// DiskSpaceMode selects the simulated disk-space mode of a space control request.
-type DiskSpaceMode string
-
-const (
-	DiskSpaceAvail DiskSpaceMode = "avail"
-	DiskSpaceCap   DiskSpaceMode = "cap"
-	DiskSpaceClear DiskSpaceMode = "clear"
-)
-
 // DiskSpaceRequest describes a simulated disk-space transition.
-type DiskSpaceRequest struct {
-	Mode       DiskSpaceMode
-	AvailBytes uint64
-	CapBytes   uint64
-	ENOSPC     bool
+// The types DiskSpaceAvail, DiskSpaceCap, and DiskSpaceClear are the only
+// implementations.
+type DiskSpaceRequest interface {
+	isDiskSpaceRequest()
 }
+
+// DiskSpaceAvail overrides reported available space to AvailBytes.
+type DiskSpaceAvail struct {
+	AvailBytes uint64
+}
+
+// DiskSpaceCap enforces a simulated capacity limit of CapBytes. When ENOSPC is
+// true, growing writes and truncates past CapBytes fail with ENOSPC.
+type DiskSpaceCap struct {
+	CapBytes uint64
+	ENOSPC   bool
+}
+
+// DiskSpaceClear disables any active simulated disk-space override.
+type DiskSpaceClear struct{}
+
+func (DiskSpaceAvail) isDiskSpaceRequest() {}
+func (DiskSpaceCap) isDiskSpaceRequest()   {}
+func (DiskSpaceClear) isDiskSpaceRequest() {}
 
 // DiskSpaceReply reports the effective simulated disk-space state and the
 // server clock reading at the time of the transition.

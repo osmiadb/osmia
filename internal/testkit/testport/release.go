@@ -2,11 +2,7 @@
 
 package testport
 
-import (
-	"time"
-
-	"github.com/osmiadb/osmia/internal/opt"
-)
+import "time"
 
 // Enabled reports whether this build has the ports. It is false in the
 // release build.
@@ -61,12 +57,15 @@ func OSClock(now time.Time) time.Time { return now }
 // clock of the operating system.
 func OnOSClockMove(func()) (remove func()) { return func() {} }
 
+// SetClock does nothing in the release build.
+func SetClock(func() time.Time) {}
+
 // DiskSpaceGen returns 0 in the release build.
 func DiskSpaceGen() uint64 { return 0 }
 
 // OnDiskSpace does nothing in the release build.
-func OnDiskSpace(func(DiskSpaceRequest) (DiskSpaceReply, error)) (opt.Val[DiskSpaceRequest], func()) {
-	return opt.None[DiskSpaceRequest](), func() {}
+func OnDiskSpace(func(DiskSpaceRequest) (DiskSpaceReply, error)) (remove func(), err error) {
+	return func() {}, nil
 }
 
 // SetDiskSpace does nothing in the release build.

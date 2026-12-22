@@ -15,13 +15,15 @@ import (
 
 func TestFaultDiskAppliesStartupOverrideAndRuntimeSpaceOps(t *testing.T) {
 	dir := t.TempDir()
-	_, _, err := testport.SetDiskSpace(testport.DiskSpaceRequest{
-		Mode:     testport.DiskSpaceCap,
+	preReply, _, err := testport.SetDiskSpace(testport.DiskSpaceCap{
 		CapBytes: 32,
 		ENOSPC:   true,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if preReply.Now.IsZero() {
+		t.Fatal("pre-bind SetDiskSpace returned zero Now while os_clock is running")
 	}
 	fsys, cleanup, err := faultDisk(vfs.OS{}, dir, clock.Real{})
 	if err != nil {
@@ -51,7 +53,7 @@ func TestFaultDiskAppliesStartupOverrideAndRuntimeSpaceOps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reply, gen, err := testport.SetDiskSpace(testport.DiskSpaceRequest{Mode: testport.DiskSpaceAvail, AvailBytes: 512})
+	reply, gen, err := testport.SetDiskSpace(testport.DiskSpaceAvail{AvailBytes: 512})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +68,7 @@ func TestFaultDiskAppliesStartupOverrideAndRuntimeSpaceOps(t *testing.T) {
 		t.Fatalf("Statfs after avail = %+v, want Avail=512", ds)
 	}
 
-	reply, gen2, err := testport.SetDiskSpace(testport.DiskSpaceRequest{Mode: testport.DiskSpaceCap, CapBytes: 64, ENOSPC: true})
+	reply, gen2, err := testport.SetDiskSpace(testport.DiskSpaceCap{CapBytes: 64, ENOSPC: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,7 +24,7 @@ func stopBackground(t *testing.T, n *Node) {
 			t.Fatalf("the journal of shard %q stopped with %v, want %v", sh.id, err, context.Canceled)
 		}
 	}
-	if err := errors.Join(n.checkpointer.Close(), n.columnar.Close()); err != nil {
+	if err := errors.Join(n.checkpointer.Close(), n.columnar.Close(), n.uptime.Close()); err != nil {
 		t.Fatal(err)
 	}
 }

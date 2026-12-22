@@ -179,10 +179,8 @@ func (c *Checkpointer) Checkpoint() error {
 	c.dueAt = time.Time{}
 	c.dueMu.Unlock()
 
-	if c.saveUptime != nil {
-		if err := c.saveUptime(); err != nil {
-			return fmt.Errorf("save uptime before checkpoint: %w", err)
-		}
+	if err := c.saveUptime(); err != nil {
+		return fmt.Errorf("save uptime before checkpoint: %w", err)
 	}
 
 	flushed := make([]logentry.LSN, len(c.shards))

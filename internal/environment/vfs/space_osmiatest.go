@@ -16,13 +16,24 @@ import (
 // DiskBytes is a byte count used for simulated disk capacity and free space.
 type DiskBytes uint64
 
-type spaceMode uint8
+type spaceOverride interface {
+	isSpaceOverride()
+}
 
-const (
-	spaceOff spaceMode = iota
-	spaceAvail
-	spaceCap
-)
+type spaceOff struct{}
+
+type spaceAvail struct {
+	avail DiskBytes
+}
+
+type spaceCap struct {
+	capBytes DiskBytes
+	enospc   bool
+}
+
+func (spaceOff) isSpaceOverride()   {}
+func (spaceAvail) isSpaceOverride() {}
+func (spaceCap) isSpaceOverride()   {}
 
 type spaceInode struct {
 	size  int64
@@ -41,10 +52,7 @@ type SpaceFS struct {
 
 	mu       sync.Mutex
 	root     string
-	mode     spaceMode
-	avail    DiskBytes
-	capBytes DiskBytes
-	enospc   bool
+	override spaceOverride
 
 	walked   bool
 	used     uint64
@@ -59,6 +67,7 @@ type SpaceFS struct {
 func NewSpaceFS(fsys FS) *SpaceFS {
 	return &SpaceFS{
 		fs:        fsys,
+		override:  spaceOff{},
 		byPath:    map[string]*spaceInode{},
 		preOpen:   map[*spaceFile]struct{}{},
 		preByPath: map[string]map[*spaceFile]struct{}{},
@@ -80,9 +89,7 @@ func (s *SpaceFS) SetRoot(dir string) {
 func (s *SpaceFS) SetAvail(avail DiskBytes) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.mode = spaceAvail
-	s.avail = avail
-	s.enospc = false
+	s.override = spaceAvail{avail: avail}
 }
 
 // SetCap sets a simulated capacity cap. When enospc is true, writes or
@@ -91,9 +98,7 @@ func (s *SpaceFS) SetAvail(avail DiskBytes) {
 func (s *SpaceFS) SetCap(capBytes DiskBytes, enospc bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.mode = spaceCap
-	s.capBytes = capBytes
-	s.enospc = enospc
+	s.override = spaceCap{capBytes: capBytes, enospc: enospc}
 	if !s.walked && s.root != "" {
 		// Any walk error is surfaced by the next Statfs or growing write.
 		_ = s.walkLocked(s.root)
@@ -104,8 +109,7 @@ func (s *SpaceFS) SetCap(capBytes DiskBytes, enospc bool) {
 func (s *SpaceFS) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.mode = spaceOff
-	s.enospc = false
+	s.override = spaceOff{}
 }
 
 // Status reports the effective available and used bytes for name (or the
@@ -115,16 +119,14 @@ func (s *SpaceFS) Status(name string) (avail, used DiskBytes, err error) {
 	if name == "" {
 		s.mu.Lock()
 		name = s.root
-		mode := s.mode
-		availOverride := s.avail
-		capBytes := s.capBytes
+		override := s.override
 		s.mu.Unlock()
 		if name == "" {
-			switch mode {
+			switch ov := override.(type) {
 			case spaceAvail:
-				return availOverride, 0, nil
+				return ov.avail, 0, nil
 			case spaceCap:
-				return capBytes, 0, nil
+				return ov.capBytes, 0, nil
 			case spaceOff:
 				return 0, 0, nil
 			}
@@ -134,13 +136,13 @@ func (s *SpaceFS) Status(name string) (avail, used DiskBytes, err error) {
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errors.ErrUnsupported) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		switch s.mode {
+		switch ov := s.override.(type) {
 		case spaceAvail:
-			return s.avail, 0, nil
+			return ov.avail, 0, nil
 		case spaceCap:
 			var rem uint64
-			if uint64(s.capBytes) > s.used {
-				rem = uint64(s.capBytes) - s.used
+			if uint64(ov.capBytes) > s.used {
+				rem = uint64(ov.capBytes) - s.used
 			}
 			return DiskBytes(rem), DiskBytes(s.used), nil
 		case spaceOff:
@@ -220,8 +222,10 @@ func (s *SpaceFS) walkLocked(root string) error {
 		}
 	}
 
-	unlinkedIDs := map[spaceFileID]*spaceInode{}
 	for sf := range s.preOpen {
+		if sf.closed {
+			continue
+		}
 		if sf.unlinked {
 			fi, serr := sf.file.Stat()
 			if serr != nil {
@@ -231,13 +235,13 @@ func (s *SpaceFS) walkLocked(root string) error {
 				return serr
 			}
 			if id, ok := spaceFileIDOf(fi); ok {
-				if existing, seen := unlinkedIDs[id]; seen {
+				if existing, seen := byID[id]; seen {
 					existing.open++
 					sf.inode = existing
 					continue
 				}
 				ino := &spaceInode{size: fi.Size(), open: 1}
-				unlinkedIDs[id] = ino
+				byID[id] = ino
 				sf.inode = ino
 				used += uint64(max(fi.Size(), 0))
 				continue
@@ -257,6 +261,19 @@ func (s *SpaceFS) walkLocked(root string) error {
 		}
 		fi, serr := sf.file.Stat()
 		if serr != nil {
+			continue
+		}
+		if id, ok := spaceFileIDOf(fi); ok {
+			if existing, seen := byID[id]; seen {
+				existing.open++
+				sf.inode = existing
+				continue
+			}
+			ino := &spaceInode{size: fi.Size(), links: 1, open: 1}
+			byID[id] = ino
+			byPath[sf.path] = ino
+			used += uint64(max(fi.Size(), 0))
+			sf.inode = ino
 			continue
 		}
 		ino := &spaceInode{size: fi.Size(), links: 1, open: 1}
@@ -343,11 +360,15 @@ func (s *SpaceFS) reserveLocked(delta int64) error {
 	if delta <= 0 {
 		return nil
 	}
-	if s.mode == spaceCap && s.enospc {
-		capU := uint64(s.capBytes)
-		if s.reserved > capU || s.used > capU-s.reserved || uint64(delta) > capU-s.used-s.reserved {
-			return syscall.ENOSPC
+	switch ov := s.override.(type) {
+	case spaceCap:
+		if ov.enospc {
+			capU := uint64(ov.capBytes)
+			if s.reserved > capU || s.used > capU-s.reserved || uint64(delta) > capU-s.used-s.reserved {
+				return syscall.ENOSPC
+			}
 		}
+	case spaceOff, spaceAvail:
 	}
 	s.reserved += uint64(delta)
 	return nil
@@ -453,6 +474,9 @@ func (s *SpaceFS) Rename(oldname, newname string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if oldClean == newClean {
+		return nil
+	}
 	if !s.walked {
 		s.renamePreOpenLocked(oldClean, newClean)
 		return nil
@@ -598,10 +622,9 @@ func (s *SpaceFS) Lock(name string) (io.Closer, error) {
 
 func (s *SpaceFS) Statfs(name string) (DiskSpace, error) {
 	s.mu.Lock()
-	mode := s.mode
-	availOverride := s.avail
-	capBytes := s.capBytes
-	if mode == spaceCap {
+	override := s.override
+	switch ov := override.(type) {
+	case spaceCap:
 		if !s.walked {
 			root := s.root
 			if root == "" {
@@ -615,32 +638,36 @@ func (s *SpaceFS) Statfs(name string) (DiskSpace, error) {
 		used := s.used
 		s.mu.Unlock()
 		var avail uint64
-		if uint64(capBytes) > used {
-			avail = uint64(capBytes) - used
+		if uint64(ov.capBytes) > used {
+			avail = uint64(ov.capBytes) - used
 		}
-		return DiskSpace{Total: uint64(capBytes), Used: used, Avail: avail}, nil
+		return DiskSpace{Total: uint64(ov.capBytes), Used: used, Avail: avail}, nil
+	case spaceOff, spaceAvail:
 	}
 	s.mu.Unlock()
 
 	base, err := s.fs.Statfs(name)
-	if mode == spaceOff {
+	switch ov := override.(type) {
+	case spaceAvail:
+		if err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			return DiskSpace{}, err
+		}
+		return DiskSpace{
+			Total: max(base.Total, uint64(ov.avail)),
+			Used:  base.Used,
+			Avail: uint64(ov.avail),
+		}, nil
+	case spaceOff, spaceCap:
+		return base, err
+	default:
 		return base, err
 	}
-	// mode == spaceAvail
-	if err != nil && !errors.Is(err, errors.ErrUnsupported) {
-		return DiskSpace{}, err
-	}
-	return DiskSpace{
-		Total: max(base.Total, uint64(availOverride)),
-		Used:  base.Used,
-		Avail: uint64(availOverride),
-	}, nil
 }
 
 type spaceFile struct {
 	s        *SpaceFS
 	file     File
-	path     string
+	path     string      // guarded by s.mu
 	inode    *spaceInode // guarded by s.mu
 	unlinked bool        // guarded by s.mu while !s.walked
 	closed   bool        // guarded by s.mu
@@ -661,33 +688,43 @@ func (f *spaceFile) ReadAt(p []byte, off int64) (int, error) {
 	return f.file.ReadAt(p, off)
 }
 
-func (f *spaceFile) prepareWriteLocked(end int64) (delta int64, tracked bool, err error) {
+func (f *spaceFile) prepareWriteLocked(end int64) (delta int64, needFinish bool, path string, err error) {
 	s := f.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.mode == spaceCap && !s.walked && s.root != "" {
-		if werr := s.walkLocked(s.root); werr != nil {
-			return 0, false, werr
+	path = f.path
+	switch s.override.(type) {
+	case spaceCap:
+		if !s.walked && s.root != "" {
+			if werr := s.walkLocked(s.root); werr != nil {
+				return 0, false, path, werr
+			}
 		}
+	case spaceOff, spaceAvail:
+	}
+	if !s.walked {
+		// Reconcile on finish in case a concurrent SetCap walks this handle
+		// while the underlying I/O is in flight.
+		return 0, true, path, nil
 	}
 	if f.inode == nil {
-		return 0, false, nil
+		return 0, false, path, nil
 	}
 	if end > f.inode.size {
 		delta = end - f.inode.size
 	}
 	if err := s.reserveLocked(delta); err != nil {
-		return 0, true, err
+		return 0, true, path, err
 	}
-	return delta, true, nil
+	return delta, true, path, nil
 }
 
-func (f *spaceFile) finishWriteLocked(delta int64, actualEnd int64) {
+func (f *spaceFile) finishWriteLocked(delta int64, n int, actualEnd int64) {
 	s := f.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.releaseReservedLocked(delta)
-	if f.inode != nil && actualEnd > f.inode.size {
+	if n > 0 && f.inode != nil && actualEnd > f.inode.size {
 		growth := actualEnd - f.inode.size
 		f.inode.size = actualEnd
 		s.addUsedLocked(growth)
@@ -697,20 +734,23 @@ func (f *spaceFile) finishWriteLocked(delta int64, actualEnd int64) {
 func (f *spaceFile) Write(p []byte) (int, error) {
 	f.ioMu.Lock()
 	defer f.ioMu.Unlock()
+	if len(p) == 0 {
+		return f.file.Write(p)
+	}
 	var end int64
 	if int64(len(p)) <= math.MaxInt64-f.pos {
 		end = f.pos + int64(len(p))
 	} else {
 		end = math.MaxInt64
 	}
-	delta, tracked, err := f.prepareWriteLocked(end)
+	delta, needFinish, path, err := f.prepareWriteLocked(end)
 	if err != nil {
-		return 0, pathError("write", f.path, err)
+		return 0, pathError("write", path, err)
 	}
 	n, werr := f.file.Write(p)
 	f.pos += int64(n)
-	if tracked {
-		f.finishWriteLocked(delta, f.pos)
+	if needFinish {
+		f.finishWriteLocked(delta, n, f.pos)
 	}
 	return n, werr
 }
@@ -721,19 +761,28 @@ func (f *spaceFile) WriteAt(p []byte, off int64) (int, error) {
 	}
 	f.ioMu.Lock()
 	defer f.ioMu.Unlock()
+	if len(p) == 0 {
+		return f.file.WriteAt(p, off)
+	}
 	var end int64
 	if int64(len(p)) <= math.MaxInt64-off {
 		end = off + int64(len(p))
 	} else {
 		end = math.MaxInt64
 	}
-	delta, tracked, err := f.prepareWriteLocked(end)
+	delta, needFinish, path, err := f.prepareWriteLocked(end)
 	if err != nil {
-		return 0, pathError("write", f.path, err)
+		return 0, pathError("write", path, err)
 	}
 	n, werr := f.file.WriteAt(p, off)
-	if tracked {
-		f.finishWriteLocked(delta, off+int64(n))
+	if needFinish {
+		var actualEnd int64
+		if int64(n) <= math.MaxInt64-off {
+			actualEnd = off + int64(n)
+		} else {
+			actualEnd = math.MaxInt64
+		}
+		f.finishWriteLocked(delta, n, actualEnd)
 	}
 	return n, werr
 }
@@ -744,12 +793,12 @@ func (f *spaceFile) Truncate(size int64) error {
 	}
 	f.ioMu.Lock()
 	defer f.ioMu.Unlock()
-	delta, tracked, err := f.prepareWriteLocked(size)
+	delta, needFinish, path, err := f.prepareWriteLocked(size)
 	if err != nil {
-		return pathError("truncate", f.path, err)
+		return pathError("truncate", path, err)
 	}
 	terr := f.file.Truncate(size)
-	if tracked {
+	if needFinish {
 		s := f.s
 		s.mu.Lock()
 		s.releaseReservedLocked(delta)
@@ -768,7 +817,6 @@ func (f *spaceFile) Sync() error { return f.file.Sync() }
 func (f *spaceFile) Stat() (fs.FileInfo, error) { return f.file.Stat() }
 
 func (f *spaceFile) Close() error {
-	err := f.file.Close()
 	s := f.s
 	s.mu.Lock()
 	if !f.closed {
@@ -786,5 +834,5 @@ func (f *spaceFile) Close() error {
 		}
 	}
 	s.mu.Unlock()
-	return err
+	return f.file.Close()
 }

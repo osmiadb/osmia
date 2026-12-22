@@ -282,12 +282,24 @@ func TestDecodeRejectsMalformedPayloads(t *testing.T) {
 		return out
 	}
 
-	// Huge count rejected before allocation.
-	hugeCount := bytes.Clone(valid)
-	binary.BigEndian.PutUint32(hugeCount[36:40], 1<<17)
-	hugeCount = withCRC(hugeCount)
-	if _, err := uptime.Decode(hugeCount); err == nil {
-		t.Fatal("expected huge cpartCount to fail")
+	// Huge cpartCount and segCount rejected before allocation.
+	for _, tc := range []struct {
+		name string
+		off  int
+	}{
+		{"cpartCount", 36},
+		{"segCount", 40},
+	} {
+		hugeCount := bytes.Clone(valid)
+		binary.BigEndian.PutUint32(hugeCount[tc.off:tc.off+4], 1<<17)
+		hugeCount = withCRC(hugeCount)
+		var decodeErr error
+		fuzzcheck.AllocPerByte(t, len(hugeCount), 128, func() {
+			_, decodeErr = uptime.Decode(hugeCount)
+		})
+		if decodeErr == nil {
+			t.Fatalf("expected huge %s to fail", tc.name)
+		}
 	}
 
 	// uptime > MaxInt64 rejected.
@@ -345,6 +357,13 @@ func FuzzDecodeUptime(f *testing.F) {
 	})
 	f.Add([]byte(nil))
 	f.Add([]byte("OSMIAUPT"))
+	if empty, err := uptime.Encode(uptime.State{}); err == nil {
+		huge := bytes.Clone(empty)
+		binary.BigEndian.PutUint32(huge[36:40], 1<<17)
+		crc := crc32.Checksum(huge[:len(huge)-4], crc32.MakeTable(crc32.Castagnoli))
+		binary.BigEndian.PutUint32(huge[len(huge)-4:], crc)
+		f.Add(huge)
+	}
 
 	f.Fuzz(func(t *testing.T, b []byte) {
 		var st uptime.State

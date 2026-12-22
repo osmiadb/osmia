@@ -359,8 +359,8 @@ type TableDeleteRange struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Lower []byte                 `protobuf:"bytes,1,opt,name=lower,proto3" json:"lower,omitempty"`
 	Upper []byte                 `protobuf:"bytes,2,opt,name=upper,proto3" json:"upper,omitempty"`
-	// The cumulative uptime elapsed when the range deletion originated, in
-	// nanoseconds, or 0 when unset.
+	// The elapsed time since the range deletion originated, in nanoseconds, or 0
+	// when the deletion originates with this entry.
 	//
 	// Skip: an old binary that skips this field applies the same logical
 	// deletion to the KV layer, because the field only carries physical

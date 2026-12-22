@@ -6,76 +6,129 @@ import (
 	"encoding/json/v2"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
-func TestSpaceControlOpAndRejections(t *testing.T) {
-	// Reset global state cleanly.
-	_, cleanup := OnDiskSpace(nil)
-	cleanup()
+func resetDiskSpaceForTest(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		spaceMu.Lock()
+		clear(spaceHandlers)
+		spacePending = nil
+		spaceApplying = nil
+		spaceMu.Unlock()
+	}
+	reset()
+	clockMu.Lock()
+	prevClock := spaceClock
+	clockMu.Unlock()
 	t.Cleanup(func() {
-		_, rm := OnDiskSpace(nil)
-		rm()
+		reset()
+		clockMu.Lock()
+		spaceClock = prevClock
+		clockMu.Unlock()
+	})
+}
+
+func TestSpaceControlOpAndRejections(t *testing.T) {
+	resetDiskSpaceForTest(t)
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	SetClock(func() time.Time { return now })
+
+	// Pre-bind space control request while os_clock is running returns non-empty now.
+	rPre := handle([]byte(`{"op":"space","name":"disk_space","mode":"cap","cap_bytes":1234,"enospc":true}`), func() {})
+	if rPre.Error != "" {
+		t.Fatalf("pre-bind space cap failed: %s", rPre.Error)
+	}
+	if rPre.Now != now.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("pre-bind space reply now = %q, want %q", rPre.Now, now.UTC().Format(time.RFC3339Nano))
+	}
+	if rPre.SpaceGen == nil || *rPre.SpaceGen == 0 {
+		t.Fatalf("expected positive space_gen, got %+v", rPre.SpaceGen)
+	}
+	genStart := *rPre.SpaceGen
+
+	// Concurrent SetDiskSpace arriving during initial override apply waits and runs after it.
+	synctest.Test(t, func(t *testing.T) {
+		var order []DiskSpaceRequest
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var rm1 func()
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				var err error
+				rm1, err = OnDiskSpace(func(req DiskSpaceRequest) (DiskSpaceReply, error) {
+					order = append(order, req)
+					if _, isCap := req.(DiskSpaceCap); isCap {
+						close(entered)
+						<-release
+					}
+					return DiskSpaceReply{Now: now}, nil
+				})
+				return err
+			}
+			<-entered
+			_, _, err := SetDiskSpace(DiskSpaceAvail{AvailBytes: 77})
+			return err
+		})
+		<-entered
+		synctest.Wait()
+		if len(order) != 1 {
+			t.Fatalf("SetDiskSpace ran before initial override finished: order = %#v", order)
+		}
+		close(release)
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(rm1)
+		if len(order) != 2 || order[0] != (DiskSpaceCap{CapBytes: 1234, ENOSPC: true}) || order[1] != (DiskSpaceAvail{AvailBytes: 77}) {
+			t.Fatalf("apply order = %#v, want [Cap(1234,true), Avail(77)]", order)
+		}
 	})
 
-	// Pending startup override before handler registration is consumed once.
-	_, genStart, err := SetDiskSpace(DiskSpaceRequest{Mode: DiskSpaceCap, CapBytes: 1234, ENOSPC: true})
+	// Removing an older registration leaves a newer registration active.
+	h1Called := 0
+	rm1, err := OnDiskSpace(func(DiskSpaceRequest) (DiskSpaceReply, error) {
+		h1Called++
+		return DiskSpaceReply{Now: now}, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if genStart == 0 {
-		t.Fatal("expected positive space_gen")
-	}
-	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	called := 0
-	initReq, remove := OnDiskSpace(func(req DiskSpaceRequest) (DiskSpaceReply, error) {
+	rm2, err := OnDiskSpace(func(req DiskSpaceRequest) (DiskSpaceReply, error) {
 		called++
 		// Verify neither testport.mu nor spaceMu is held during handler execution.
 		_ = Fault(Disk, SyncStall)
 		_ = DiskSpaceGen()
-		switch req.Mode {
+		switch r := req.(type) {
 		case DiskSpaceAvail:
-			return DiskSpaceReply{AvailBytes: req.AvailBytes, UsedBytes: 11, Now: now}, nil
+			return DiskSpaceReply{AvailBytes: r.AvailBytes, UsedBytes: 11, Now: now}, nil
 		case DiskSpaceCap:
-			return DiskSpaceReply{AvailBytes: req.CapBytes - 22, UsedBytes: 22, Now: now}, nil
+			return DiskSpaceReply{AvailBytes: r.CapBytes - 22, UsedBytes: 22, Now: now}, nil
 		case DiskSpaceClear:
 			return DiskSpaceReply{AvailBytes: 99, UsedBytes: 22, Now: now}, nil
+		default:
+			return DiskSpaceReply{Now: now}, nil
 		}
-		return DiskSpaceReply{Now: now}, nil
 	})
-	t.Cleanup(remove)
-	gotInit, ok := initReq.Get()
-	if !ok || gotInit != (DiskSpaceRequest{Mode: DiskSpaceCap, CapBytes: 1234, ENOSPC: true}) {
-		t.Fatalf("pending initial request = (%+v, %v), want cap=1234 enospc=true", gotInit, ok)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Second OnDiskSpace sees no leftover pending request.
-	secondInit, rm2 := OnDiskSpace(nil)
-	rm2()
-	if secondInit.IsSome() {
-		t.Fatalf("expected pending request to be consumed, got %+v", secondInit)
-	}
-	// Re-bind handler for JSON tests.
-	_, remove = OnDiskSpace(func(req DiskSpaceRequest) (DiskSpaceReply, error) {
-		called++
-		_ = Fault(Disk, SyncStall)
-		_ = DiskSpaceGen()
-		switch req.Mode {
-		case DiskSpaceAvail:
-			return DiskSpaceReply{AvailBytes: req.AvailBytes, UsedBytes: 11, Now: now}, nil
-		case DiskSpaceCap:
-			return DiskSpaceReply{AvailBytes: req.CapBytes - 22, UsedBytes: 22, Now: now}, nil
-		case DiskSpaceClear:
-			return DiskSpaceReply{AvailBytes: 99, UsedBytes: 22, Now: now}, nil
-		}
-		return DiskSpaceReply{Now: now}, nil
-	})
-	t.Cleanup(remove)
+	t.Cleanup(rm2)
+	rm1()
 
 	// avail_bytes=0 must appear in JSON reply along with used_bytes, now, space_gen.
 	rAvail := handle([]byte(`{"op":"space","name":"disk_space","mode":"avail","avail_bytes":0}`), func() {})
 	if rAvail.Error != "" {
 		t.Fatalf("space avail failed: %s", rAvail.Error)
+	}
+	if h1Called != 0 {
+		t.Fatalf("detached older handler called %d times, want 0", h1Called)
 	}
 	raw, err := json.Marshal(rAvail)
 	if err != nil {

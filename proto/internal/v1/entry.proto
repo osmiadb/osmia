@@ -74,8 +74,8 @@ message TableDelete {
 message TableDeleteRange {
   bytes lower = 1;
   bytes upper = 2;
-  // The cumulative uptime elapsed when the range deletion originated, in
-  // nanoseconds, or 0 when unset.
+  // The elapsed time since the range deletion originated, in nanoseconds, or 0
+  // when the deletion originates with this entry.
   //
   // Skip: an old binary that skips this field applies the same logical
   // deletion to the KV layer, because the field only carries physical

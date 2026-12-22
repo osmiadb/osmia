@@ -69,10 +69,10 @@ type TableDelete struct {
 
 // TableDeleteRange removes every key of the Table / State layer from Lower up
 // to Upper. Lower is in the range, and Upper is not. Lower must be before
-// Upper. Elapsed is the cumulative uptime elapsed when the range deletion
-// originated, or 0 when unset. A later mutation of the entry, and a later
-// entry, can write a key in the range again. A View taken before the entry
-// still reads the keys of the range.
+// Upper. Elapsed is the elapsed time since the range deletion originated, or 0
+// when the deletion originates with this entry. A later mutation of the entry,
+// and a later entry, can write a key in the range again. A View taken before
+// the entry still reads the keys of the range.
 type TableDeleteRange struct {
 	Lower   []byte
 	Upper   []byte

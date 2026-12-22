@@ -420,3 +420,77 @@ func TestOpenNeedsAGroupFunction(t *testing.T) {
 		t.Fatal("Open with no group function passed")
 	}
 }
+
+func freshStepBytesMax(e *Engine) int64 {
+	e.versions.mu.Lock()
+	cur := e.versions.state
+	active, frozen := e.versions.active, e.versions.frozen
+	e.versions.mu.Unlock()
+	b := e.boundsOf(cur)
+	want := max(b.level0, b.pushDown, b.rewrite)
+	for _, m := range []*mem{active, frozen} {
+		if m != nil {
+			want = max(want, e.bound(boundInput{raw: m.m.RawBytes(), items: m.m.Writes()}, 0))
+		}
+	}
+	return want
+}
+
+func TestStepBytesMaxMatchesFreshRecomputation(t *testing.T) {
+	f := testFixed()
+	f.Level0MergeRuns = 4
+	f.Level0RunsMax = 8
+	e := mustOpen(t, options(vfs.NewMem(), f, nil))
+
+	initial := e.StepBytesMax()
+	if want := freshStepBytesMax(e); initial != want {
+		t.Fatalf("initial StepBytesMax = %d, want %d", initial, want)
+	}
+
+	// Memtable growth updates StepBytesMax immediately via finishInsert.
+	var ops []memtable.Op
+	for i := range 60 {
+		ops = append(ops, set(fmt.Sprintf("k%03d", i), "01234567890123456789"))
+	}
+	mustWrite(t, e, "", ops...)
+	afterMemWrite := e.StepBytesMax()
+	if want := freshStepBytesMax(e); afterMemWrite != want || afterMemWrite <= initial {
+		t.Fatalf("after memtable write StepBytesMax = %d (initial %d), want %d", afterMemWrite, initial, want)
+	}
+
+	// Flush multiple overlapping L0 runs and step manually so a non-flush
+	// merge (swapState) deduplicates keys and changes boundsOf(state).
+	nonFlushChanged := false
+	for range 6 {
+		mustWrite(t, e, "", ops...)
+		if got, want := e.StepBytesMax(), freshStepBytesMax(e); got != want {
+			t.Fatalf("after write StepBytesMax = %d, want %d", got, want)
+		}
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			e.versions.mu.Lock()
+			hadFrozen := e.versions.frozen != nil
+			e.versions.mu.Unlock()
+			before := e.StepBytesMax()
+			ran, err := e.Step()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ran {
+				break
+			}
+			got, want := e.StepBytesMax(), freshStepBytesMax(e)
+			if got != want {
+				t.Fatalf("after Step (hadFrozen=%t) StepBytesMax = %d, want %d", hadFrozen, got, want)
+			}
+			if !hadFrozen && got != before {
+				nonFlushChanged = true
+			}
+		}
+	}
+	if !nonFlushChanged {
+		t.Fatal("expected at least one non-flush Step (swapState) to change StepBytesMax")
+	}
+}

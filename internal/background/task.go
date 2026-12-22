@@ -143,6 +143,43 @@ func (t *Task) Wake() {
 	}
 }
 
+// Schedule arms an idle task to run at at without marking it ready before at.
+// If the task is already waiting at a later time, Schedule moves its deadline
+// earlier. It does nothing when the task is already ready, running, waiting at
+// or before at, elapsing, failed, or closed.
+func (t *Task) Schedule(at time.Time) {
+	e := t.e
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if t.closing {
+		return
+	}
+	switch t.state {
+	case idle:
+		e.gen++
+		if !at.After(e.clock.Now()) {
+			t.awake.Store(true)
+			e.readyLocked(t)
+			return
+		}
+		e.holdLocked(t, waiting, &e.waiting[t.class], at)
+	case waiting:
+		if !at.Before(t.at) {
+			return
+		}
+		e.gen++
+		e.waiting[t.class].Remove(t.index)
+		if !at.After(e.clock.Now()) {
+			t.awake.Store(true)
+			e.readyLocked(t)
+			e.disarmLocked()
+			return
+		}
+		e.holdLocked(t, waiting, &e.waiting[t.class], at)
+	case ready, running, elapsing, failed, closed:
+	}
+}
+
 // Close starts no more steps of the task, cancels the context of its steps,
 // waits for the step in flight, and removes the task from the executor. It
 // returns the error of a step that ended while it waited. A step of the

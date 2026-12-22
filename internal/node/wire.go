@@ -249,10 +249,6 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		WakeOutboxRetry: n.outbox.WakeRetry,
 		ConsumersReady:  n.consumers.Ready,
 	})
-	var saveUptime func() error
-	if n.uptime != nil {
-		saveUptime = n.uptime.Save
-	}
 	n.checkpointer = checkpointer.New(checkpointer.Config{
 		Clock:    o.Clock,
 		Executor: o.Executor,
@@ -264,7 +260,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			}
 			return n.cluster.PendingBytes()
 		},
-		SaveUptime:    saveUptime,
+		SaveUptime:    n.uptime.Save,
 		FlushRef:      n.ref.Flush,
 		Shards:        cpShards,
 		StopOnFailure: n.stopOnFailure,
@@ -301,6 +297,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
 	}
 	n.columnar.Start()
+	n.uptime.Start(o.Executor, n.stopOnFailure)
 	for _, sh := range n.shards {
 		sh.run = startJournalRun(n, sh)
 	}

@@ -12,11 +12,14 @@
 //     has one canonical byte representation with a trailing CRC-32C.
 //   - Decode validates magic, version, CRC-32C, count limits, minimum byte
 //     size, and duration upper bounds before allocating entry tables.
+//   - Start registers a periodic Maintenance task that calls SaveIfDue on
+//     SaveInterval cadence in durable mode; Close stops it before shutdown.
 package uptime
 
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -31,6 +34,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -45,6 +49,8 @@ const FileName = "uptime"
 // SaveInterval is the minimum positive uptime progress between periodic saves
 // via SaveIfDue.
 const SaveInterval = time.Minute
+
+const saveTaskName = "save uptime"
 
 const (
 	magic         = "OSMIAUPT"
@@ -127,6 +133,7 @@ type Tracker struct {
 
 	timelineID TimelineID
 
+	task   *background.Task
 	saveMu sync.Mutex
 
 	mu              sync.Mutex
@@ -325,19 +332,56 @@ func (t *Tracker) Save() error {
 	return nil
 }
 
+// Start registers the periodic save task on ex when t is not in memory mode.
+func (t *Tracker) Start(ex *background.Executor, stopOnFailure func(error)) {
+	if t.inMemory {
+		return
+	}
+	t.task = ex.Register(saveTaskName, background.Maintenance, t.saveStep, stopOnFailure)
+	t.task.Schedule(t.WakeAt(SaveInterval))
+}
+
+// Close stops the periodic save task if started.
+func (t *Tracker) Close() error {
+	if t.task == nil {
+		return nil
+	}
+	if err := t.task.Close(); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("close the background task %s: %w", saveTaskName, err)
+	}
+	return nil
+}
+
+func (t *Tracker) saveStep(context.Context) (background.Next, error) {
+	_, remaining, err := t.saveIfDue()
+	if err != nil {
+		return background.Next{}, err
+	}
+	return background.Next{At: t.WakeAt(remaining)}, nil
+}
+
 // SaveIfDue persists state only when positive uptime progress since the last
 // save is at least SaveInterval. It returns whether a save was written.
 func (t *Tracker) SaveIfDue() (bool, error) {
+	wrote, _, err := t.saveIfDue()
+	return wrote, err
+}
+
+func (t *Tracker) saveIfDue() (bool, time.Duration, error) {
 	if t.inMemory {
-		return false, nil
+		return false, SaveInterval, nil
 	}
 	t.saveMu.Lock()
 	defer t.saveMu.Unlock()
 	t.mu.Lock()
 	nowUptime := t.advanceLocked()
 	if nowUptime <= t.lastSavedUptime || nowUptime-t.lastSavedUptime < SaveInterval {
+		remaining := SaveInterval
+		if nowUptime > t.lastSavedUptime {
+			remaining = SaveInterval - (nowUptime - t.lastSavedUptime)
+		}
 		t.mu.Unlock()
-		return false, nil
+		return false, remaining, nil
 	}
 	st := State{
 		TimelineID: t.timelineID,
@@ -347,12 +391,12 @@ func (t *Tracker) SaveIfDue() (bool, error) {
 	}
 	t.mu.Unlock()
 	if err := t.writeState(st); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	t.mu.Lock()
 	t.lastSavedUptime = max(t.lastSavedUptime, st.Uptime)
 	t.mu.Unlock()
-	return true, nil
+	return true, SaveInterval, nil
 }
 
 func (t *Tracker) writeState(st State) error {

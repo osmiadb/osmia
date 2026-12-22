@@ -5,10 +5,14 @@ package vfs_test
 import (
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 func TestSpaceFSAvailAndClear(t *testing.T) {
@@ -158,4 +162,309 @@ func TestSpaceFSDoesNotReturnENOSPCWhenDisabledAndTracksPreOpenedUnlinked(t *tes
 	if ds.Used != 0 || ds.Avail != 10 {
 		t.Fatalf("after close of pre-opened unlinked file, Statfs = %+v, want Used=0 Avail=10", ds)
 	}
+}
+
+func TestSpaceFSZeroAndFailedWrites(t *testing.T) {
+	dir := t.TempDir()
+	var zeroWrites atomic.Int32
+	base := &vfstest.HookFS{
+		Base: vfs.OS{},
+		OnCreate: func(b vfs.FS, name string) (vfs.File, error) {
+			f, err := b.Create(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{
+				Base: f,
+				OnWrite: func(bf vfs.File, p []byte) (int, error) {
+					if len(p) == 0 {
+						zeroWrites.Add(1)
+					}
+					return bf.Write(p)
+				},
+			}, nil
+		},
+	}
+	sp := vfs.NewSpaceFS(base)
+	sp.SetRoot(dir)
+	sp.SetCap(100, true)
+
+	path := filepath.Join(dir, "f")
+	wf, err := sp.Create(path)
+	must(t, err)
+	_, err = wf.Write(make([]byte, 20))
+	must(t, err)
+	must(t, wf.Truncate(0))
+	must(t, wf.Close())
+
+	// Failed WriteAt on read-only file with off > 0 must not inflate Used.
+	rf, err := sp.Open(path)
+	must(t, err)
+	if n, err := rf.WriteAt(make([]byte, 10), 50); err == nil || n != 0 {
+		t.Fatalf("read-only WriteAt = (%d, %v), want (0, error)", n, err)
+	}
+	must(t, rf.Close())
+	ds, err := sp.Statfs(dir)
+	must(t, err)
+	if ds.Used != 0 {
+		t.Fatalf("Used after failed read-only WriteAt = %d, want 0", ds.Used)
+	}
+
+	// Write(nil) after Truncate(0) with f.pos > cap and WriteAt(nil, off > cap)
+	// must not return ENOSPC or inflate Used, and zero-length Write must still forward.
+	sp.SetCap(10, true)
+	wf2, err := sp.Create(filepath.Join(dir, "f2"))
+	must(t, err)
+	_, err = wf2.Write(make([]byte, 10))
+	must(t, err)
+	must(t, wf2.Truncate(0))
+	sp.SetCap(5, true)
+	if n, err := wf2.Write(nil); err != nil || n != 0 {
+		t.Fatalf("Write(nil) after Truncate(0) = (%d, %v), want (0, nil)", n, err)
+	}
+	if zeroWrites.Load() != 1 {
+		t.Fatalf("zero-length Write forwarded %d times, want 1", zeroWrites.Load())
+	}
+	if n, err := wf2.WriteAt(nil, 100); err != nil || n != 0 {
+		t.Fatalf("WriteAt(nil, 100) = (%d, %v), want (0, nil)", n, err)
+	}
+	must(t, wf2.Close())
+	ds, err = sp.Statfs(dir)
+	must(t, err)
+	if ds.Used != 0 {
+		t.Fatalf("Used after zero-length writes = %d, want 0", ds.Used)
+	}
+}
+
+func TestSpaceFSPreWalkHardLinkAndSamePathRename(t *testing.T) {
+	dir := t.TempDir()
+	sp := vfs.NewSpaceFS(vfs.OS{})
+	sp.SetRoot(dir)
+
+	aPath := filepath.Join(dir, "a")
+	bPath := filepath.Join(dir, "b")
+	f, err := sp.Create(aPath)
+	must(t, err)
+	_, err = f.Write(make([]byte, 100))
+	must(t, err)
+	must(t, sp.Link(aPath, bPath))
+	must(t, sp.Remove(aPath))
+
+	cPath := filepath.Join(dir, "c")
+	fc, err := sp.Create(cPath)
+	must(t, err)
+	_, err = fc.Write(make([]byte, 100))
+	must(t, err)
+	must(t, sp.Rename(cPath, cPath))
+
+	sp.SetCap(500, true)
+	ds, err := sp.Statfs(dir)
+	must(t, err)
+	if ds.Used != 200 {
+		t.Fatalf("Used after pre-walk hardlink remove and Rename(c,c) = %d, want 200", ds.Used)
+	}
+
+	// Open handle on removed hard link stays bound to the surviving link's inode.
+	_, err = f.Write(make([]byte, 50))
+	must(t, err)
+	ds, err = sp.Statfs(dir)
+	must(t, err)
+	if ds.Used != 250 {
+		t.Fatalf("Used after write through surviving hardlink handle = %d, want 250", ds.Used)
+	}
+	must(t, f.Close())
+	must(t, fc.Close())
+	ds, err = sp.Statfs(dir)
+	must(t, err)
+	if ds.Used != 250 {
+		t.Fatalf("Used after closing handles with surviving links = %d, want 250", ds.Used)
+	}
+	must(t, sp.Remove(bPath))
+	must(t, sp.Remove(cPath))
+	ds, err = sp.Statfs(dir)
+	must(t, err)
+	if ds.Used != 0 {
+		t.Fatalf("Used after removing surviving links = %d, want 0", ds.Used)
+	}
+
+	// Same-path rename on an FS without inode IDs must also avoid double-counting.
+	mem := vfs.NewMem()
+	must(t, mem.Mkdir("data"))
+	msp := vfs.NewSpaceFS(mem)
+	msp.SetRoot("data")
+	mf, err := msp.Create("data/c")
+	must(t, err)
+	_, err = mf.Write(make([]byte, 100))
+	must(t, err)
+	must(t, msp.Rename("data/c", "data/c"))
+	msp.SetCap(500, true)
+	mds, err := msp.Statfs("data")
+	must(t, err)
+	if mds.Used != 100 {
+		t.Fatalf("mem Used after pre-walk Rename(c,c) = %d, want 100", mds.Used)
+	}
+	must(t, mf.Close())
+}
+
+func TestSpaceFSConcurrentRaces(t *testing.T) {
+	t.Run("rename_path_race", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mem := vfs.NewMem()
+			must(t, mem.Mkdir("data"))
+			listHit := make(chan struct{})
+			renameDone := make(chan struct{})
+			base := &vfstest.HookFS{
+				Base: mem,
+				OnList: func(vfs.FS, string) ([]string, error) {
+					close(listHit)
+					return nil, errors.New("list failed")
+				},
+			}
+			sp := vfs.NewSpaceFS(base)
+			sp.SetRoot("data")
+			f, err := sp.Create("data/a")
+			must(t, err)
+			sp.SetCap(10, true) // Fails silently because OnList errors; s.walked stays false.
+			// Reset listHit so the write's prepareWriteLocked triggers rename immediately.
+			listHit = make(chan struct{})
+			base.OnList = func(vfs.FS, string) ([]string, error) {
+				close(listHit)
+				return nil, errors.New("list failed")
+			}
+			err = testworkers.Start(2, func(i int) error {
+				if i == 0 {
+					_, werr := f.Write([]byte("x"))
+					if werr == nil {
+						return errors.New("expected write error")
+					}
+					return nil
+				}
+				<-listHit
+				rerr := sp.Rename("data/a", "data/b")
+				close(renameDone)
+				return rerr
+			}).Wait()
+			<-renameDone
+			must(t, err)
+			must(t, f.Close())
+		})
+	})
+
+	for _, op := range []string{"write", "write_at", "truncate"} {
+		t.Run("mid_walk_lost_bytes_"+op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mem := vfs.NewMem()
+				must(t, mem.Mkdir("data"))
+				inIO := make(chan struct{})
+				allowIO := make(chan struct{})
+				base := &vfstest.HookFS{
+					Base: mem,
+					OnCreate: func(b vfs.FS, name string) (vfs.File, error) {
+						f, err := b.Create(name)
+						if err != nil {
+							return nil, err
+						}
+						return &vfstest.HookFile{
+							Base: f,
+							OnWrite: func(bf vfs.File, p []byte) (int, error) {
+								close(inIO)
+								<-allowIO
+								return bf.Write(p)
+							},
+							OnWriteAt: func(bf vfs.File, p []byte, off int64) (int, error) {
+								close(inIO)
+								<-allowIO
+								return bf.WriteAt(p, off)
+							},
+							OnTruncate: func(bf vfs.File, sz int64) error {
+								close(inIO)
+								<-allowIO
+								return bf.Truncate(sz)
+							},
+						}, nil
+					},
+				}
+				sp := vfs.NewSpaceFS(base)
+				sp.SetRoot("data")
+				f, err := sp.Create("data/a")
+				must(t, err)
+				err = testworkers.Start(2, func(i int) error {
+					if i == 0 {
+						switch op {
+						case "write":
+							_, werr := f.Write(make([]byte, 100))
+							return werr
+						case "write_at":
+							_, werr := f.WriteAt(make([]byte, 100), 0)
+							return werr
+						default:
+							return f.Truncate(100)
+						}
+					}
+					<-inIO
+					sp.SetCap(500, true)
+					close(allowIO)
+					return nil
+				}).Wait()
+				must(t, err)
+				ds, err := sp.Statfs("data")
+				must(t, err)
+				if ds.Used != 100 {
+					t.Fatalf("Used after mid-walk %s = %d, want 100", op, ds.Used)
+				}
+				must(t, f.Close())
+			})
+		})
+	}
+
+	t.Run("concurrent_close_unlinked_during_walk", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mem := vfs.NewMem()
+			must(t, mem.Mkdir("data"))
+			baseClosed := make(chan struct{})
+			allowReturn := make(chan struct{})
+			base := &vfstest.HookFS{
+				Base: mem,
+				OnCreate: func(b vfs.FS, name string) (vfs.File, error) {
+					f, err := b.Create(name)
+					if err != nil {
+						return nil, err
+					}
+					return &vfstest.HookFile{
+						Base: f,
+						OnClose: func(bf vfs.File) error {
+							cerr := bf.Close()
+							close(baseClosed)
+							<-allowReturn
+							return cerr
+						},
+					}, nil
+				},
+			}
+			sp := vfs.NewSpaceFS(base)
+			sp.SetRoot("data")
+			f, err := sp.Create("data/a")
+			must(t, err)
+			_, err = f.Write(make([]byte, 10))
+			must(t, err)
+			must(t, sp.Remove("data/a"))
+
+			var ds vfs.DiskSpace
+			err = testworkers.Start(2, func(i int) error {
+				if i == 0 {
+					return f.Close()
+				}
+				<-baseClosed
+				sp.SetCap(500, true)
+				var serr error
+				ds, serr = sp.Statfs("data")
+				close(allowReturn)
+				return serr
+			}).Wait()
+			must(t, err)
+			if ds.Used != 0 {
+				t.Fatalf("Used after concurrent close during walk = %d, want 0", ds.Used)
+			}
+		})
+	})
 }

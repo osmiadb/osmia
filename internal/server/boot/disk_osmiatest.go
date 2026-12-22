@@ -19,11 +19,11 @@ func faultDisk(fsys vfs.FS, dataDir string, clk clock.Clock) (vfs.FS, func(), er
 	sp := vfs.NewSpaceFS(fsys)
 	sp.SetRoot(dataDir)
 	apply := func(req testport.DiskSpaceRequest) (testport.DiskSpaceReply, error) {
-		switch req.Mode {
+		switch r := req.(type) {
 		case testport.DiskSpaceAvail:
-			sp.SetAvail(vfs.DiskBytes(req.AvailBytes))
+			sp.SetAvail(vfs.DiskBytes(r.AvailBytes))
 		case testport.DiskSpaceCap:
-			sp.SetCap(vfs.DiskBytes(req.CapBytes), req.ENOSPC)
+			sp.SetCap(vfs.DiskBytes(r.CapBytes), r.ENOSPC)
 		case testport.DiskSpaceClear:
 			sp.Clear()
 		}
@@ -33,12 +33,9 @@ func faultDisk(fsys vfs.FS, dataDir string, clk clock.Clock) (vfs.FS, func(), er
 		}
 		return testport.DiskSpaceReply{AvailBytes: uint64(avail), UsedBytes: uint64(used), Now: clk.Now()}, nil
 	}
-	initial, remove := testport.OnDiskSpace(apply)
-	if req, ok := initial.Get(); ok {
-		if _, err := apply(req); err != nil {
-			remove()
-			return nil, nil, err
-		}
+	remove, err := testport.OnDiskSpace(apply)
+	if err != nil {
+		return nil, nil, err
 	}
 	return vfs.NewFault(sp, func(class vfs.Class, _ string) error {
 		if class == vfs.ClassSync {

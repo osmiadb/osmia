@@ -49,7 +49,7 @@ DROP TOKEN app_key;
   * トークンはロールに直接結び付ける。ユーザーという別のオブジェクトは設けない。
   * 1 つのリクエストの `Authorization: Bearer <token>` からトークンを一意に特定するため、異なるトークンに同じ `sha256` を登録・変更する操作はエラー（`INVALID_REQUEST`）とする（同じ `ExecuteCatalogTx` 内で旧トークンを先に `DROP TOKEN` してから新トークンに同じ `sha256` を登録する改名は実行できる）。
   * トークンは `CREATE TOKEN` を含む `ExecuteCatalogTx` がコミットした後に使える。`ALTER TOKEN`（3 項目のうち 1 項目以上を指定）および `DROP TOKEN` がコミットすると、そのトークン名で張られている既存の接続をすぐに切る。
-  * トークンの一覧（`sha256` と最終使用日時 `last_used_at` を含む）は [`system.tokens`](system-views.ja.md#systemtokens) で見られる。平文値は DB 内に存在せず表示されない。
+  * トークンの一覧（`sha256` と最終使用日時 `last_used_at` を含む）は [`system.tokens`](system-views.ja.md#systemtokens) で見られる。平文値は DB 内に存在せず表示されない。`last_used_at` は各ノードが `<データディレクトリ>/token-usage` に最大 1 分に 1 回保存し、`catalog_version` は上げない（`--in-memory` ではメモリ上にだけ保持する）。
   * 無停止でトークンを入れ替えるときは、同じ名前を `ALTER TOKEN` で上書きせず（上書きすると古い値を使う既存の接続がただちに切れる）、新しい名前のトークンを追加してアプリを切り替え、`system.tokens.last_used_at` で古いトークンが使われなくなったことを確かめてから `DROP TOKEN` する。環境ごとの宣言的な管理は [`auth.toml` と `osmia auth`](cli.ja.md#osmia-auth) で行う。
 
 ### 外部の認証基盤が発行する JWT
@@ -197,6 +197,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 * 新しく作ったロールは、`system.*` システムビューに対する読み取りを含めて、何の権限も持たない。全員に自動で与えられる既定の権限は持たない。
 * `system` 名前空間の各システムビューに対する読み取り権限は、テーブルと同じ形の `GRANT SELECT ON TABLE system.<ビュー名> TO <ロール>`（取り消しは `REVOKE SELECT ON TABLE system.<ビュー名> FROM <ロール>`）で個別に付与できる（存在しないビュー名は `OBJECT_NOT_FOUND`、`system` 名前空間またはシステムビューに対する `SELECT` 以外の権限の `GRANT` / `REVOKE` は `INVALID_REQUEST`）。
 * 与えた権限（`system.<ビュー名>` への `SELECT` を含む）は [`system.grants`](system-views.ja.md#systemgrants) で、ロールの入れ子は [`system.roles`](system-views.ja.md#systemroles) で見られる。
+* 名前空間、テナント型、テーブル、Stream、Queue、Consumer、または Schedule を `DROP` すると、そのオブジェクトに付与されていた権限は同じトランザクションの中で自動で削除される。
 * **認証情報のスコープとロール権限の直交性：**
   * 認証済みの各接続は、① **パーティションのスコープ**（テナント非束縛：[静的トークン](#静的トークン)、`tenant_type IS NULL` の `TOKEN ISSUER`、および認証なし起動時の接続。または単一テナント `(T_0, id_0)` 束縛：`tenant_type` と `tenant_claim` を持つ `TOKEN ISSUER` の JWT）と、② **ロールの権限**（付与されたロールの継承閉包および組み込みロール）の独立した 2 軸を持つ。
   * 実行できる操作は常に**スコープとロール権限の積集合（`Scope ∩ Role`）**で決まる。スコープは外側のパーティション到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx` / `ApplyMigration`・非テナントまたは横断の `StartJob` / `ControlJob`・`tenant` 省略の共通 `Consume`・インスタンス／シャード横断の `Control`・`/metrics`・非テナントおよび横断のシステムビューには一切触れられない）だけを定め、その単一テナント `(T_0, id_0)` 内に完全に閉じる操作（モード ① の `Query`［`system.jobs` を含む］・`Watch`・`ExecuteTx`・`Transaction`［`FENCE TENANT` / `UNFENCE TENANT` / `PURGE TENANT` を含む］・`Extend`・単一テナント `StartJob` / `ControlJob`・`SubscribeInit.tenant = (T_0, id_0)` 指定の単一テナント `Consume`）の中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナント操作を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。

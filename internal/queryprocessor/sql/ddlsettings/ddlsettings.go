@@ -293,6 +293,8 @@ func objectMsg(object string) dberr.Msg {
 		return dberr.Sprintf("consumer")
 	case "schedule":
 		return dberr.Sprintf("schedule")
+	case "token":
+		return dberr.Sprintf("token")
 	}
 	return dberr.Sprintf("object")
 }
@@ -335,6 +337,12 @@ func settingMsg(name string) dberr.Msg {
 		return dberr.Sprintf("cron")
 	case "time_zone":
 		return dberr.Sprintf("time_zone")
+	case "role":
+		return dberr.Sprintf("role")
+	case "sha256":
+		return dberr.Sprintf("sha256")
+	case "expires_at":
+		return dberr.Sprintf("expires_at")
 	}
 	return dberr.Sprintf("setting")
 }

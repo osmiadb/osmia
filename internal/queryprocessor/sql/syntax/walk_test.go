@@ -205,6 +205,13 @@ func allStmtTypes() []reflect.Type {
 		reflect.TypeFor[*TruncateQueue](),
 		reflect.TypeFor[*Emit](),
 		reflect.TypeFor[*Cancel](),
+		reflect.TypeFor[*CreateRole](),
+		reflect.TypeFor[*DropRole](),
+		reflect.TypeFor[*Grant](),
+		reflect.TypeFor[*Revoke](),
+		reflect.TypeFor[*CreateToken](),
+		reflect.TypeFor[*AlterToken](),
+		reflect.TypeFor[*DropToken](),
 	}
 }
 

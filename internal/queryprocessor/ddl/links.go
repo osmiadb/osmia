@@ -137,6 +137,10 @@ func dropTables(tx Txn, tables []droppedTable, what dberr.ConstMsg) error {
 		return err
 	}
 	for _, d := range tables {
+		schema, object := catalog.SplitName(d.full)
+		if err := deleteObjectGrants(tx, catalog.KindTable, schema, object); err != nil {
+			return err
+		}
 		if err := tx.Delete(catalog.NameKey(d.ns, d.name)); err != nil {
 			return err
 		}
@@ -203,6 +207,12 @@ func dropType(tx Txn, dt droppedType, what dberr.ConstMsg) error {
 		return dberr.NewMsg(reasons.DependentsExist, dberr.Sprintf("%s of the type %s, which the column %s of the %s %s uses; drop or alter that column first", dberr.Const(what), qualifiedIdent(dt.full), dberr.IdentOf(col), dberr.IdentOf(u.UserKind), tableIdent),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(tableIdent, dberr.IdentOf(col))))
+	}
+	if nt.IsTenant {
+		schema, object := catalog.SplitName(dt.full)
+		if err := deleteObjectGrants(tx, catalog.KindType, schema, object); err != nil {
+			return err
+		}
 	}
 	if err := tx.Delete(catalog.NameKey(dt.ns, dt.name)); err != nil {
 		return err

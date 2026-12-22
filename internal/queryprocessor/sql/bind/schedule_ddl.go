@@ -38,11 +38,11 @@ type AlterSchedule struct {
 
 // DropSchedule is a DROP SCHEDULE of a Schedule that exists.
 type DropSchedule struct {
-	// Namespace is the namespace of the Schedule, Name the name of the
-	// Schedule in it, and ID its object ID.
-	Namespace catalog.ObjectID
-	Name      string
-	ID        catalog.ObjectID
+	// Namespace is the namespace of the Schedule, Schema its name, Name the
+	// name of the Schedule in it, and ID its object ID.
+	Namespace    catalog.ObjectID
+	Schema, Name string
+	ID           catalog.ObjectID
 }
 
 func (*CreateSchedule) bound() {}
@@ -149,12 +149,12 @@ func setSchedule(def *catalog.Schedule, values map[string]ddlsettings.Value) err
 // Schedule, so CASCADE binds to the same. With IF EXISTS, a Schedule that
 // does not exist binds to Nothing.
 func (b ddlBinder) bindDropSchedule(s *syntax.DropSchedule) (Statement, error) {
-	def, ns, _, err := schedule(s.Name, b.s.cfg.catalog.Reads)
+	def, ns, nsName, err := schedule(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
 			return &Nothing{}, nil
 		}
 		return nil, err
 	}
-	return &DropSchedule{Namespace: ns, Name: s.Name.Name.Name, ID: def.ID}, nil
+	return &DropSchedule{Namespace: ns, Schema: nsName, Name: s.Name.Name.Name, ID: def.ID}, nil
 }

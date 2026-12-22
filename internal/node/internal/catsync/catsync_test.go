@@ -94,6 +94,11 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 		{"schedule", logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}, true},
 		{"namespace", logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: encode(&catalog.Namespace{ID: catalog.PublicID})}, false},
 		{"name", logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}, false},
+		{"auth role", logentry.TablePut{Key: catalog.RoleSpan().Start, Value: []byte{1}}, false},
+		{"auth grant", logentry.TablePut{Key: catalog.GrantSpan().Start, Value: []byte{1}}, false},
+		{"auth token", logentry.TablePut{Key: catalog.TokenKey(1), Value: []byte{1}}, false},
+		{"auth issuer", logentry.TablePut{Key: catalog.IssuerSpan().Start, Value: []byte{1}}, false},
+		{"auth token_hash", logentry.TablePut{Key: catalog.TokenHashSpan().Start, Value: []byte{1}}, false},
 	} {
 		if got, err := isDefinition(c.put); err != nil || got != c.def {
 			t.Errorf("%s: isDefinition = (%v, %v), want %v", c.name, got, err, c.def)
@@ -421,5 +426,52 @@ func TestApplyDeltaRetriesOnAbortedAndStopsWhenCatalogReached(t *testing.T) {
 	}
 	if fl.commits != 2 {
 		t.Fatalf("ApplyDelta commits = %d, want 2", fl.commits)
+	}
+}
+
+func TestCatalogDiffIncludesAllAuthKeyKinds(t *testing.T) {
+	roleKey := append(slices.Clone(catalog.RoleSpan().Start), "r"...)
+	grantKey := append(slices.Clone(catalog.GrantSpan().Start), "g"...)
+	tokenKey := catalog.TokenKey(1)
+	issuerKey := append(slices.Clone(catalog.IssuerSpan().Start), "iss"...)
+	hashKey := append(slices.Clone(catalog.TokenHashSpan().Start), make([]byte, 32)...)
+	metaKeys := map[string][]byte{
+		string(roleKey):   {1},
+		string(grantKey):  {2},
+		string(tokenKey):  {3},
+		string(issuerKey): {4},
+		string(hashKey):   {5},
+	}
+	scanMeta := func(lower, upper []byte, fn func(key, value []byte) error) error {
+		var keys []string
+		for k := range metaKeys {
+			if string(lower) <= k && (len(upper) == 0 || k < string(upper)) {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if err := fn([]byte(k), metaKeys[k]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	scanEmpty := func(_, _ []byte, _ func(key, value []byte) error) error { return nil }
+	changes, err := catalog.Diff(scanMeta, scanEmpty)
+	if err != nil {
+		t.Fatalf("catalog.Diff: %v", err)
+	}
+	if len(changes) != len(metaKeys) {
+		t.Fatalf("catalog.Diff returned %d changes, want %d: %+v", len(changes), len(metaKeys), changes)
+	}
+	for _, c := range changes {
+		put, ok := c.Change.(logentry.TablePut)
+		if !ok {
+			t.Fatalf("expected TablePut for auth key, got %T", c.Change)
+		}
+		if _, exists := metaKeys[string(put.Key)]; !exists {
+			t.Fatalf("unexpected key %x in diff", put.Key)
+		}
 	}
 }

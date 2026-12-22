@@ -4,6 +4,7 @@ var nodeComponents = map[string]Component{
 	"node": {
 		MayUse: []string{
 			"delivery",
+			"node/internal/catobserver",
 			"node/internal/catsync",
 			"node/internal/checkpointer",
 			"node/internal/colbuild",
@@ -12,11 +13,13 @@ var nodeComponents = map[string]Component{
 			"node/internal/refkv",
 			"node/internal/shardcommit",
 			"node/internal/streamupkeep",
+			"node/internal/tokenuse",
 			"node/internal/uptime",
 			"outbox",
 			"queryprocessor",
 			"queryprocessor/access/codec",
 			"queryprocessor/access/colproj",
+			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/sql/sysview",
 			"adjudicator",
@@ -52,6 +55,16 @@ var nodeComponents = map[string]Component{
 		MayUse: []string{
 			"commitrequest",
 			"format/logentry",
+		},
+	},
+	"node/internal/catobserver": {
+		MayUse: []string{
+			"queryprocessor/authz",
+		},
+	},
+	"node/internal/tokenuse": {
+		MayUse: []string{
+			"queryprocessor/authz",
 		},
 	},
 	"node/internal/uptime": {

@@ -185,8 +185,9 @@ func TestVersionLazyCachesRetryAfterScanErrorAndCacheZeroValues(t *testing.T) {
 	if ids, err := v.TenantTypeIDs(scan); err != nil || len(ids) != 0 {
 		t.Fatalf("retry TenantTypeIDs = (%v, %v), want (empty, nil)", ids, err)
 	}
-	if calls != 6 {
-		t.Fatalf("retry scans called %d times, want 6", calls)
+	wantRetryCalls := 3 + len(SizeSpans()) + 2
+	if calls != wantRetryCalls {
+		t.Fatalf("retry scans called %d times, want %d", calls, wantRetryCalls)
 	}
 
 	// Zero-value successes remain cached and do not invoke scan again.
@@ -199,7 +200,7 @@ func TestVersionLazyCachesRetryAfterScanErrorAndCacheZeroValues(t *testing.T) {
 	if ids, err := v.TenantTypeIDs(scan); err != nil || len(ids) != 0 {
 		t.Fatalf("cached TenantTypeIDs = (%v, %v), want (empty, nil)", ids, err)
 	}
-	if calls != 6 {
-		t.Fatalf("cached reads called scan %d times total, want 6", calls)
+	if calls != wantRetryCalls {
+		t.Fatalf("cached reads called scan %d times total, want %d", calls, wantRetryCalls)
 	}
 }

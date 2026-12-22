@@ -184,6 +184,9 @@ type Server struct {
 	// shard shardID, when the try waits for an error. It is nil for a
 	// server that sends no such event.
 	OutboxLastError func(shardID ids.ShardID, g outboxkey.OutboxGroup) (reason string, ok bool)
+	// TokenLastUsed returns the node-local last_used_at timestamp recorded for
+	// static token id, if any. It is nil when token usage tracking is absent.
+	TokenLastUsed func(id ids.ObjectID) (time.Time, bool)
 }
 
 // Reader reads the rows of a view in a Context, each as its values in the
@@ -330,7 +333,7 @@ func (handlers) StatementStats(systemviews.View) systemviews.Reader[*Context, sy
 }
 
 func (handlers) Tokens(systemviews.View) systemviews.Reader[*Context, systemviews.TokensRow[types.Value]] {
-	return nil
+	return readTokens
 }
 
 func (handlers) TokenIssuers(systemviews.View) systemviews.Reader[*Context, systemviews.TokenIssuersRow[types.Value]] {
@@ -338,9 +341,9 @@ func (handlers) TokenIssuers(systemviews.View) systemviews.Reader[*Context, syst
 }
 
 func (handlers) Roles(systemviews.View) systemviews.Reader[*Context, systemviews.RolesRow[types.Value]] {
-	return nil
+	return readRoles
 }
 
 func (handlers) Grants(systemviews.View) systemviews.Reader[*Context, systemviews.GrantsRow[types.Value]] {
-	return nil
+	return readGrants
 }

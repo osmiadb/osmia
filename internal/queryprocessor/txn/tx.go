@@ -447,27 +447,26 @@ func (t *Tx) CatalogBytes() (int64, error) {
 }
 
 // catalogBytes returns the size of the catalog of the state s, whose decoded
-// catalog is v, in before, and in after the size with the definitions that
-// t wrote or deleted in place of those in s. No statement deletes a range
-// of descriptor keys, so the definitions that t changed are the descriptor
-// keys that it wrote or deleted.
+// catalog is v, in before, and in after the size with the descriptor and auth
+// catalog values that t wrote or deleted in place of those in s.
 func (t *Tx) catalogBytes(s State, v *catalog.Version) (before, after int64, err error) {
 	before, err = v.Bytes(s.Scan)
 	if err != nil {
 		return 0, 0, err
 	}
 	after = before
-	span := keyspace.DescriptorSpan()
-	for _, k := range t.writes.keys(keyspaceSpan(span)) {
-		old, found, err := s.Get([]byte(k))
-		if err != nil {
-			return 0, 0, err
-		}
-		if found {
-			after -= int64(len(old))
-		}
-		if w, _ := t.writes.get([]byte(k)); !w.deleted {
-			after += int64(len(w.value))
+	for _, span := range catalog.SizeSpans() {
+		for _, k := range t.writes.keys(keyspaceSpan(span)) {
+			old, found, err := s.Get([]byte(k))
+			if err != nil {
+				return 0, 0, err
+			}
+			if found {
+				after -= int64(len(old))
+			}
+			if w, _ := t.writes.get([]byte(k)); !w.deleted {
+				after += int64(len(w.value))
+			}
 		}
 	}
 	return before, after, nil

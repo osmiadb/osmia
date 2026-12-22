@@ -125,10 +125,10 @@ var systemViewSpecs = systemviews.NewTable(systemviews.Cases[SystemViewSpec]{
 	Jobs:            notBuilt(dualPartitions),
 	Queries:         notBuilt(nodeState),
 	StatementStats:  notBuilt(nodeState),
-	Tokens:          notBuilt(metaOnly),
+	Tokens:          metaOnly,
 	TokenIssuers:    notBuilt(metaOnly),
-	Roles:           notBuilt(metaOnly),
-	Grants:          notBuilt(metaOnly),
+	Roles:           metaOnly,
+	Grants:          metaOnly,
 })
 
 // withReadOnlyTx returns s for a view that a read-only transaction also

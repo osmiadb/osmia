@@ -53,6 +53,7 @@ var sqlComponents = map[string]Component{
 		MayTestUse: []string{
 			"format/keyspace/bitmap",
 			"queryprocessor/access/rowwrite",
+			"queryprocessor/authz",
 			"queryprocessor/txn",
 		},
 	},
@@ -74,6 +75,7 @@ var sqlComponents = map[string]Component{
 			"queryprocessor/sql/bind/internal/typerule",
 			"queryprocessor/sql/ddlsettings",
 			"queryprocessor/sql/syntax",
+			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/account",
 			"queryprocessor/types",
@@ -108,6 +110,7 @@ var sqlComponents = map[string]Component{
 	"queryprocessor/sql/ddlsettings": {
 		MayUse: []string{
 			"queryprocessor/sql/syntax",
+			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/types/timeval",
 		},

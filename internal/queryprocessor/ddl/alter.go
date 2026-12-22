@@ -41,9 +41,9 @@ func AlterTable(tx Txn, old, def *catalog.Table, full string, peers []catalog.Ta
 	return deleteSpans(tx, spans)
 }
 
-// RenameTable moves the name of the table id in the namespace ns from from
-// to to.
-func RenameTable(tx Txn, ns catalog.ObjectID, from, to string, id catalog.ObjectID) error {
+// RenameTable moves the name and grants of the table id in namespace ns (named
+// schema) from from to to.
+func RenameTable(tx Txn, ns catalog.ObjectID, schema, from, to string, id catalog.ObjectID) error {
 	target, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: id})
 	if err != nil {
 		return err
@@ -51,5 +51,8 @@ func RenameTable(tx Txn, ns catalog.ObjectID, from, to string, id catalog.Object
 	if err := tx.Delete(catalog.NameKey(ns, from)); err != nil {
 		return err
 	}
-	return tx.Put(catalog.NameKey(ns, to), target)
+	if err := tx.Put(catalog.NameKey(ns, to), target); err != nil {
+		return err
+	}
+	return renameObjectGrants(tx, catalog.KindTable, schema, from, to)
 }

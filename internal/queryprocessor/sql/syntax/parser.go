@@ -571,6 +571,20 @@ func (p *parser) statement() Statement {
 		return p.pause(p.controlObject())
 	case isWord(t, "RESUME") && p.controlObject() != 0:
 		return p.resume(p.controlObject())
+	case isWord(t, "CREATE") && isWord(p.peekAt(1), "ROLE"):
+		return parseCreateRole(p)
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "ROLE"):
+		return parseDropRole(p)
+	case isKeyword(t, "GRANT"):
+		return parseGrant(p)
+	case isWord(t, "REVOKE"):
+		return parseRevoke(p)
+	case isWord(t, "CREATE") && isWord(p.peekAt(1), "TOKEN") && isStaticTokenStmt(p):
+		return parseCreateToken(p)
+	case isWord(t, "ALTER") && isWord(p.peekAt(1), "TOKEN") && isStaticTokenStmt(p):
+		return parseAlterToken(p)
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "TOKEN") && isStaticTokenStmt(p):
+		return parseDropToken(p)
 	}
 	if k, ok := p.otherKind(); ok {
 		// The rest of the statement is not parsed, only split into tokens

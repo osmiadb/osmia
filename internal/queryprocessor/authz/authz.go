@@ -747,10 +747,15 @@ type Snapshot interface {
 
 // CatalogObserver receives notifications when auth-relevant catalog state commits.
 type CatalogObserver interface {
-	OnAuthCatalogChanged(version ids.CatalogVersion)
+	OnCatalogApplied(snap Snapshot, ver ids.CatalogVersion, now time.Time)
 }
 
 // UsageRecorder records static token usage timestamps.
+//
+// Implementations may enforce a monotonic catalogVersion prune watermark;
+// callers must call RecordTokenUse(id, at) only for tokens obtained from a
+// snapshot whose version has already passed Prune(ver, ...), such as the
+// snapshot delivered to CatalogObserver.OnCatalogApplied.
 type UsageRecorder interface {
 	RecordTokenUse(id ids.ObjectID, at time.Time)
 }

@@ -211,13 +211,13 @@ type shardApplier struct {
 	sh *shardUnit
 }
 
-func (a shardApplier) AppliedLSN() logentry.LSN {
+func (a *shardApplier) AppliedLSN() logentry.LSN {
 	a.sh.applyMu.Lock()
 	defer a.sh.applyMu.Unlock()
 	return a.sh.machine.AppliedLSN()
 }
 
-func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
+func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
 	var schedules bool
@@ -249,6 +249,10 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	if sh.id == shardmap.MetaID && catalogChanged {
 		n.hooks.onBeforeDetachInvalid(sh, lsn)
 		if err := n.detachInvalidSubscriptions(sh); err != nil {
+			n.stopOnFailure(err)
+			return err
+		}
+		if err := n.notifyMetaCatalog(sh); err != nil {
 			n.stopOnFailure(err)
 			return err
 		}

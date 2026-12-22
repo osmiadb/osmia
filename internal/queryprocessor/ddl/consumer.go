@@ -47,9 +47,10 @@ func AlterConsumer(tx Txn, full string, c *catalog.Consumer) error {
 	return putDefinition(tx, c, full)
 }
 
-// DropConsumer removes the name name of the Consumer id in the namespace ns,
-// its definition, and the Consumer from the definition of its Stream.
-func DropConsumer(tx Txn, ns catalog.ObjectID, name string, id catalog.ObjectID) error {
+// DropConsumer removes the name name of the Consumer id in the namespace ns
+// (named schema), its definition, any grants on it, and the Consumer from the
+// definition of its Stream.
+func DropConsumer(tx Txn, ns catalog.ObjectID, schema, name string, id catalog.ObjectID) error {
 	d, found, err := catalog.Get(unnamed(tx)).Descriptor(id)
 	if err != nil {
 		return err
@@ -71,6 +72,9 @@ func DropConsumer(tx Txn, ns catalog.ObjectID, name string, id catalog.ObjectID)
 	if err := putDefinition(tx, st, c.StreamFull()); err != nil {
 		return err
 	}
+	if err := deleteObjectGrants(tx, catalog.KindConsumer, schema, name); err != nil {
+		return err
+	}
 	if err := tx.Delete(catalog.NameKey(ns, name)); err != nil {
 		return err
 	}
@@ -81,6 +85,9 @@ func DropConsumer(tx Txn, ns catalog.ObjectID, name string, id catalog.ObjectID)
 // Stream st, in each namespace, without writing the definition of st.
 func dropAttached(tx Txn, st *catalog.Stream) error {
 	for _, a := range st.Consumers {
+		if err := deleteObjectGrants(tx, catalog.KindConsumer, a.Schema, a.Name); err != nil {
+			return err
+		}
 		if err := tx.Delete(catalog.NameKey(a.Namespace, a.Name)); err != nil {
 			return err
 		}

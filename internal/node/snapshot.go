@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
@@ -98,30 +99,47 @@ func (a shardApplier) InstallSnapshot(snap journal.Snapshot) error {
 func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) error {
 	sh := a.sh
 	lsn := snap.LSN()
-	var gone []*delivery.Subscription
+	var (
+		gone     []*delivery.Subscription
+		metaVer  ids.CatalogVersion
+		metaSnap authz.Snapshot
+	)
 	releaseCol := a.n.columnar.AcquireShard(sh.id)
-	defer releaseCol()
 	// A checkpoint flushes the State Machine without the lock of the apply,
 	// so the install waits for it.
 	releaseCP := a.n.checkpointer.Acquire()
-	defer releaseCP()
 	sh.applyMu.Lock()
 	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
 		sh.saved = lsn
 		a.n.checkpointer.MarkSnapshotInstalled(sh.id)
 		var err error
 		gone, err = a.n.installed(sh, v)
+		if err == nil && sh.id == shardmap.MetaID && !defectOn(defectNodeKeepsStaleState) {
+			rawVer := v.CatalogVersion()
+			metaVer = ids.CatalogVersion(rawVer)
+			if metaVer > 0 {
+				metaSnap, err = a.n.loadMetaAuthSnapshot(rawVer, v.Scan)
+				if err != nil {
+					err = fmt.Errorf("load auth catalog snapshot from snapshot of shard %q at LSN %d: %w", sh.id, v.LSN(), err)
+				}
+			}
+		}
 		return err
 	})
 	if err == nil && passed != nil {
 		passed(lsn)
 	}
 	sh.applyMu.Unlock()
+	releaseCP()
+	releaseCol()
 	// A step of a dispatcher can wait for the install, so the dispatchers
 	// of the subscriptions invalidated by the snapshot close after it.
 	err = errors.Join(err, delivery.CloseDispatchers(gone))
 	if err != nil {
 		return fmt.Errorf("install a snapshot of shard %q: %w", sh.id, err)
+	}
+	if sh.id == shardmap.MetaID && metaVer > 0 {
+		a.n.notifyAuthObservers(metaSnap, metaVer, a.n.o.Clock.Now())
 	}
 	return nil
 }

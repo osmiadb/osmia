@@ -116,6 +116,10 @@ func RenameEvents(tx Txn, ns catalog.ObjectID, from, to, full string, def catalo
 	if err := tx.Put(catalog.NameKey(ns, to), target); err != nil {
 		return err
 	}
+	schema, _ := catalog.SplitName(full)
+	if err := renameObjectGrants(tx, def.Object().Kind, schema, from, to); err != nil {
+		return err
+	}
 	u, err := eventsUser(def, full)
 	if err != nil {
 		return err
@@ -187,6 +191,10 @@ func dropEvents(tx Txn, ns catalog.ObjectID, name, full string, d catalog.Descri
 		return err
 	}
 	if err := removeTypeUsers(tx, []columnsUser{u}); err != nil {
+		return err
+	}
+	schema, object := catalog.SplitName(full)
+	if err := deleteObjectGrants(tx, d.Object().Kind, schema, object); err != nil {
 		return err
 	}
 	if err := tx.Delete(catalog.NameKey(ns, name)); err != nil {

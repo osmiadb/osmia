@@ -663,6 +663,40 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(on "+dump(n.On)+")")
 		}
 		list("drop-outbox", items...)
+	case *CreateRole:
+		items := []any{}
+		if n.IfNotExists {
+			items = append(items, "if-not-exists")
+		}
+		list("create-role", append(items, n.Name)...)
+	case *DropRole:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		list("drop-role", append(items, n.Name)...)
+	case *Grant:
+		list("grant", dumpGrantSpec(n.Spec)...)
+	case *Revoke:
+		list("revoke", dumpGrantSpec(n.Spec)...)
+	case *CreateToken:
+		items := []any{}
+		if n.IfNotExists {
+			items = append(items, "if-not-exists")
+		}
+		items = append(items, n.Name)
+		if n.Settings != nil {
+			items = append(items, "(with "+settings(n.Settings)+")")
+		}
+		list("create-token", items...)
+	case *AlterToken:
+		list("alter-token", n.Name, settings(n.Settings))
+	case *DropToken:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		list("drop-token", append(items, n.Name)...)
 	case *Unparsed:
 		w("(unparsed %s)", n.Kind())
 	default:
@@ -671,6 +705,37 @@ func dumpTo(b *strings.Builder, n any) {
 }
 
 // dumpColumn returns the dump of the definition of a column.
+func dumpGrantSpec(s GrantSpec) []any {
+	switch spec := s.(type) {
+	case *RoleGrantSpec:
+		return []any{"(role " + dump(spec.Member) + ")", spec.Role}
+	case *PrivilegeGrantSpec:
+		items := []any{"[" + strings.Join(spec.Privileges, ", ") + "]"}
+		switch tgt := spec.Target.(type) {
+		case InstanceGrantTarget:
+		case SchemaGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case TenantTypeGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case TableGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case StreamGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case QueueGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case ConsumerGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case ScheduleGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		default:
+			panic(fmt.Sprintf("dump: unknown grant target %T", tgt))
+		}
+		return append(items, spec.Role)
+	default:
+		panic(fmt.Sprintf("dump: unknown grant spec %T", spec))
+	}
+}
+
 func dumpColumn(c *ColumnDef) string {
 	s := "(column " + dump(c.Name) + " " + dump(c.Type)
 	switch {

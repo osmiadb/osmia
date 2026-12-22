@@ -577,7 +577,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		"CREATE TABLE x (id INT64, PRIMARY KEY (id))",
 		"DROP TABLE shared",
 		"CREATE SCHEMA ns",
-		"GRANT SELECT ON shared TO r",
+		"GRANT SELECT ON TABLE shared TO r",
 	} {
 		err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(step("INSERT INTO shared (id, name) VALUES (2, 's2')")); err != nil {
@@ -603,7 +603,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		{"DDL then SELECT", []Step{step("CREATE TABLE m3 (id INT64, PRIMARY KEY (id))"), step("SELECT * FROM shared")}, "1"},
 		{"SELECT then DROP", []Step{step("SELECT * FROM shared"), step("DROP TABLE shared")}, "1"},
 		{"DDL then EXPLAIN", []Step{step("CREATE TABLE m4 (id INT64, PRIMARY KEY (id))"), step("EXPLAIN SELECT * FROM shared")}, "1"},
-		{"INSERT then GRANT", []Step{step("INSERT INTO shared (id, name) VALUES (2, 'x')"), step("GRANT SELECT ON shared TO r")}, "1"},
+		{"INSERT then GRANT", []Step{step("INSERT INTO shared (id, name) VALUES (2, 'x')"), step("GRANT SELECT ON TABLE shared TO r")}, "1"},
 	} {
 		_, err := executeTx(l, t.Context(), tenant.Key{}, c.steps, nil, nil)
 		wantInvalid("mix "+c.name, err, c.wantStep)

@@ -29,10 +29,10 @@ func (d ddlExecutor) alterTable(p *plan.AlterTable, env *bind.Env) (Result, erro
 	}
 	full := p.Full
 	if n := p.Rename; n != nil {
-		if err := ddl.RenameTable(d.tx, n.Namespace, n.From, n.To, def.ID); err != nil {
+		schema, _ := catalog.SplitName(p.Full)
+		if err := ddl.RenameTable(d.tx, n.Namespace, schema, n.From, n.To, def.ID); err != nil {
 			return Result{}, err
 		}
-		schema, _ := catalog.SplitName(p.Full)
 		full = schema + "." + n.To
 		if err := ddl.RenameTableTypeUsers(d.tx, def, full); err != nil {
 			return Result{}, err

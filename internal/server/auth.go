@@ -2,9 +2,9 @@ package server
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"connectrpc.com/connect/v2"
 
@@ -54,14 +54,20 @@ func parseBearerHeader(vals []string) (fencetoken.BearerSecret, authfailures.Ite
 	return fencetoken.NewBearerSecret(token), authfailures.Item{}, true
 }
 
-func recordAuthFailure(reg *metrics.Registry, err error) {
-	if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
-		reg.AuthFailed(af.Cause)
+func authenticateAndVerify(secret fencetoken.BearerSecret, now time.Time, snap authz.Snapshot) (authz.Principal, auth.LivePrincipal, *auth.AuthFailureError) {
+	p, af := auth.AuthenticateBearer(secret, now, snap)
+	if af != nil {
+		return authz.Principal{}, auth.LivePrincipal{}, af
 	}
+	lp, af := auth.VerifyLiveCredential(p, now, snap)
+	if af != nil {
+		return authz.Principal{}, auth.LivePrincipal{}, af
+	}
+	return p, lp, nil
 }
 
 // authInterceptor enforces bearer authentication and authorization when
-// d.AuthEnabled is true.
+// d.Config.Auth is true.
 //
 // Authentication evaluates the submitted credential against the last notified
 // Meta catalog snapshot stored in AuthBackend, without waiting for
@@ -76,7 +82,7 @@ func recordAuthFailure(reg *metrics.Registry, err error) {
 func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
-			if !d.AuthEnabled {
+			if !d.Config.Auth {
 				return next(ctx, spec, stream)
 			}
 			var vals []string
@@ -92,20 +98,15 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 			if !attached {
 				return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 			}
-			snap := ab.AuthSnapshot()
-			if snap == nil {
+			snap, hasSnap := ab.AuthSnapshot()
+			if !hasSnap {
 				return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 			}
 			now := d.Clock.Now()
-			p, err := auth.AuthenticateBearer(secret, now, snap)
-			if err != nil {
-				recordAuthFailure(reg, err)
-				return err
-			}
-			lp, err := auth.VerifyLiveCredential(p, now, snap)
-			if err != nil {
-				recordAuthFailure(reg, err)
-				return err
+			p, lp, af := authenticateAndVerify(secret, now, snap)
+			if af != nil {
+				reg.AuthFailed(af.Cause)
+				return af
 			}
 			if tokID, hasID := p.TokenID().Get(); hasID {
 				ab.RecordTokenUse(tokID, now)
@@ -132,7 +133,7 @@ func writeMetricsUnauthorized(w http.ResponseWriter, reg *metrics.Registry, caus
 	w.WriteHeader(http.StatusUnauthorized)
 }
 
-// metricsHandler gates /metrics according to d.AuthEnabled:
+// metricsHandler gates /metrics according to d.Config.Auth:
 //   - Disabled: serves metrics with 200.
 //   - Enabled, missing or malformed token: 401 with WWW-Authenticate: Bearer.
 //   - Enabled, syntactically valid static token or 3-part JWT before
@@ -143,7 +144,7 @@ func writeMetricsUnauthorized(w http.ResponseWriter, reg *metrics.Registry, caus
 func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) http.Handler {
 	inner := reg.Handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !d.AuthEnabled {
+		if !d.Config.Auth {
 			inner.ServeHTTP(w, r)
 			return
 		}
@@ -154,37 +155,25 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 		}
 		now := d.Clock.Now()
 		ab, attached := gate.Auth()
-		var snap authz.Snapshot
+		var (
+			snap    authz.Snapshot
+			hasSnap bool
+		)
 		if attached {
-			snap = ab.AuthSnapshot()
+			snap, hasSnap = ab.AuthSnapshot()
 		}
-		if !attached || snap == nil {
-			_, err := auth.AuthenticateBearer(secret, now, nil)
-			if af, ok := errors.AsType[*auth.AuthFailureError](err); ok && (af.Cause == authfailures.TokenMissing || af.Cause == authfailures.TokenMalformed) {
+		if !attached || !hasSnap {
+			_, af := auth.AuthenticateBearer(secret, now, nil)
+			if af != nil && (af.Cause == authfailures.TokenMissing || af.Cause == authfailures.TokenMalformed) {
 				writeMetricsUnauthorized(w, reg, af.Cause)
 				return
 			}
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		p, err := auth.AuthenticateBearer(secret, now, snap)
-		if err != nil {
-			if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
-				writeMetricsUnauthorized(w, reg, af.Cause)
-				return
-			}
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		lp, err := auth.VerifyLiveCredential(p, now, snap)
-		if err != nil {
-			if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
-				writeMetricsUnauthorized(w, reg, af.Cause)
-				return
-			}
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			w.WriteHeader(http.StatusUnauthorized)
+		p, lp, af := authenticateAndVerify(secret, now, snap)
+		if af != nil {
+			writeMetricsUnauthorized(w, reg, af.Cause)
 			return
 		}
 		if _, err := auth.AuthorizeMetrics(lp); err != nil {

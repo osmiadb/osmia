@@ -63,9 +63,7 @@ func (s *testService) AdvanceClock(ctx context.Context, req *osmiav1.AdvanceCloc
 		}
 		return nil, dberr.Internal(err)
 	}
-	if s.sessions != nil {
-		s.sessions.ExpireAt(r.Now)
-	}
+	s.sessions.ExpireAt(r.Now)
 	if err := s.transition(ctx, r.Now); err != nil {
 		return nil, err
 	}
@@ -80,9 +78,7 @@ func (s *testService) FreezeClock(ctx context.Context, _ *osmiav1.FreezeClockReq
 		return nil, notInMemory("freeze")
 	}
 	r := s.clock.Freeze()
-	if s.sessions != nil {
-		s.sessions.ExpireAt(r.Now)
-	}
+	s.sessions.ExpireAt(r.Now)
 	if err := s.transition(ctx, r.Now); err != nil {
 		return nil, err
 	}

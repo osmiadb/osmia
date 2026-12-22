@@ -6,8 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"path/filepath"
 	"time"
 
@@ -18,9 +16,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -49,8 +47,9 @@ func (n *Node) RegisterCatalogObserver(obs authz.CatalogObserver) {
 }
 
 // AuthSnapshot returns the most recent Meta auth catalog snapshot published
-// after advancing the token usage tracker's prune watermark.
-func (n *Node) AuthSnapshot() authz.Snapshot {
+// after advancing the token usage tracker's prune watermark, and whether one
+// has been published.
+func (n *Node) AuthSnapshot() (authz.Snapshot, bool) {
 	return n.catObservers.LastSnapshot()
 }
 
@@ -67,7 +66,7 @@ func (n *Node) RecordTokenUse(id ids.ObjectID, at time.Time) {
 }
 
 // BootstrapAdmin ensures at least one active unscoped admin credential exists
-// when authEnabled is true, then publishes Meta's auth snapshot through
+// when n.o.AuthEnabled is true, then publishes Meta's auth snapshot through
 // pruneTokenUsage and registered catalog observers before returning.
 //
 // When configured is set, BootstrapAdmin replaces any existing reserved admin
@@ -76,11 +75,8 @@ func (n *Node) RecordTokenUse(id ids.ObjectID, at time.Time) {
 // atomically to <data-dir>/admin-token (0700 missing directories, 0600 file,
 // temp + File.Sync + Rename + Dir.Sync even under --in-memory), commits the
 // admin token record, and logs admin_token_created with the file path.
-func (n *Node) BootstrapAdmin(ctx context.Context, authEnabled bool, configured opt.Val[fencetoken.BearerSecret]) error {
-	if err := internalcap.Mint().Check(); err != nil {
-		return err
-	}
-	if !authEnabled {
+func (n *Node) BootstrapAdmin(ctx context.Context, configured opt.Val[fencetoken.StaticDigest]) error {
+	if !n.o.AuthEnabled {
 		return n.notifyMetaCatalog(n.meta)
 	}
 	v, err := n.meta.machine.Views().View()
@@ -102,12 +98,8 @@ func (n *Node) BootstrapAdmin(ctx context.Context, authEnabled bool, configured 
 		digest  authz.TokenDigest
 		pathMsg *dberr.Msg
 	)
-	if secret, ok := configured.Get(); ok {
-		sum, err := fencetoken.ParseStaticToken(secret.Raw())
-		if err != nil {
-			return fmt.Errorf("validate configured admin token: %w", err)
-		}
-		digest = authz.NewTokenDigest(sum)
+	if parsed, ok := configured.Get(); ok {
+		digest = authz.NewTokenDigest(parsed.Sum())
 	} else {
 		if n.o.Dir == "" {
 			return errors.New("cannot generate initial admin token: data directory is empty")
@@ -193,7 +185,7 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 			})
 			hashKey := catalog.TokenHashKey(digest)
 			hashVal, hasHash, herr := v.Get(hashKey)
-			beforeBytes, berr := catalogBytes(v.Scan)
+			beforeBytes, berr := catalog.Scan(v.Scan).Bytes()
 			cerr := v.Close()
 			if err := errors.Join(scanErr, herr, berr, cerr); err != nil {
 				return commitrequest.Request{}, err
@@ -236,18 +228,13 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 				writes = append(writes, commitrequest.Point(oldTokKey))
 				if existingRec.Digest != digest {
 					oldHashKey := catalog.TokenHashKey(existingRec.Digest)
-					oldHashBytes, err := catalog.EncodeTokenHashRecord(catalog.TokenHashRecord{TokenID: existingID})
+					hashBytes, err := catalog.EncodeTokenHashRecord(catalog.TokenHashRecord{TokenID: existingID})
 					if err != nil {
 						return commitrequest.Request{}, err
 					}
-					newHashBytes, err := catalog.EncodeTokenHashRecord(catalog.TokenHashRecord{TokenID: existingID})
-					if err != nil {
-						return commitrequest.Request{}, err
-					}
-					after += int64(len(newHashBytes)) - int64(len(oldHashBytes))
 					mutations = append(mutations,
 						logentry.TableDelete{Key: oldHashKey},
-						logentry.TablePut{Key: hashKey, Value: newHashBytes},
+						logentry.TablePut{Key: hashKey, Value: hashBytes},
 					)
 					writes = append(writes, commitrequest.Point(oldHashKey), commitrequest.Point(hashKey))
 				}
@@ -331,66 +318,11 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 	return err
 }
 
-func catalogBytes(scan catalog.Scan) (int64, error) {
-	var total int64
-	for _, sp := range catalog.SizeSpans() {
-		if err := scan(sp.Start, sp.End, func(_, value []byte) error {
-			total += int64(len(value))
-			return nil
-		}); err != nil {
-			return 0, err
-		}
-	}
-	return total, nil
-}
-
 func writeAdminTokenFile(fsys vfs.FS, dir, path, raw string) error {
 	if err := makeDataDir(fsys, dir); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := fsys.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("remove stale admin token temp file %s: %w", tmp, err)
-	}
-	f, err := fsys.Create(tmp)
-	if err != nil {
-		return fmt.Errorf("create admin token temp file %s: %w", tmp, err)
-	}
-	werr := writeAllBytes(f, []byte(raw))
-	serr := f.Sync()
-	cerr := f.Close()
-	if err := errors.Join(werr, serr, cerr); err != nil {
-		_ = fsys.Remove(tmp)
-		return fmt.Errorf("write and sync admin token temp file %s: %w", tmp, err)
-	}
-	if err := fsys.Rename(tmp, path); err != nil {
-		_ = fsys.Remove(tmp)
-		return fmt.Errorf("rename admin token temp file %s to %s: %w", tmp, path, err)
-	}
-	d, err := fsys.OpenDir(dir)
-	if err != nil {
-		return fmt.Errorf("open data directory %s to sync %s: %w", dir, path, err)
-	}
-	serr = d.Sync()
-	cerr = d.Close()
-	if err := errors.Join(serr, cerr); err != nil {
-		return fmt.Errorf("sync data directory %s after writing %s: %w", dir, path, err)
-	}
-	return nil
-}
-
-func writeAllBytes(w io.Writer, b []byte) error {
-	for len(b) > 0 {
-		n, err := w.Write(b)
-		if err != nil {
-			return err
-		}
-		if n <= 0 {
-			return io.ErrShortWrite
-		}
-		b = b[n:]
-	}
-	return nil
+	return atomicfile.Write(fsys, dir, path, []byte(raw))
 }
 
 func (n *Node) loadMetaAuthSnapshot(ver logentry.LSN, scan catalog.Scan) (catalog.AuthSnapshot, error) {

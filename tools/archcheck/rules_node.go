@@ -4,6 +4,7 @@ var nodeComponents = map[string]Component{
 	"node": {
 		MayUse: []string{
 			"delivery",
+			"node/internal/atomicfile",
 			"node/internal/catobserver",
 			"node/internal/catsync",
 			"node/internal/checkpointer",
@@ -20,7 +21,6 @@ var nodeComponents = map[string]Component{
 			"queryprocessor",
 			"queryprocessor/access/codec",
 			"queryprocessor/access/colproj",
-			"queryprocessor/auth/internalcap",
 			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/sql/sysview",
@@ -46,12 +46,14 @@ var nodeComponents = map[string]Component{
 		MayTestUse: []string{
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
+			"queryprocessor/auth/internalcap",
 			"queryprocessor/sql/bind",
 			"queryprocessor/sql/exec",
 			"queryprocessor/sql/syntax",
 			"queryprocessor/types",
 		},
 	},
+	"node/internal/atomicfile": {},
 	"node/internal/shardcommit": {
 		MayUse: []string{
 			"commitrequest",
@@ -65,12 +67,14 @@ var nodeComponents = map[string]Component{
 	},
 	"node/internal/tokenuse": {
 		MayUse: []string{
+			"node/internal/atomicfile",
 			"queryprocessor/authz",
 		},
 	},
 	"node/internal/uptime": {
 		MayUse: []string{
 			"format/logentry",
+			"node/internal/atomicfile",
 		},
 	},
 	"node/internal/catsync": {

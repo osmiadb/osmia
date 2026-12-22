@@ -53,8 +53,6 @@ type Deps struct {
 	// MaxConsumeStreams is the most streams of Consume that the node has
 	// open. 0 or less is the limit of 10,000.
 	MaxConsumeStreams int
-	// AuthEnabled activates bearer token authentication on RPCs and /metrics.
-	AuthEnabled bool
 	// TLS serves TLS 1.2+ with hot reloading when non-nil; nil serves
 	// plaintext HTTP/1.1 and h2c.
 	TLS *tlsreload.Reloader
@@ -76,14 +74,12 @@ func (e *StartupError) Error() string { return e.err.Error() }
 func (e *StartupError) Unwrap() error { return e.err }
 
 // Server connects the HTTP/gRPC handlers with the Consume stream gate,
-// phase gate, session registry, and lifecycle controller of one OsmiaDB server
-// instance.
+// phase gate, and lifecycle controller of one OsmiaDB server instance.
 type Server struct {
-	cg       *consumegate.Gate
-	gate     *lifecycle.PhaseGate
-	lc       *lifecycle.Lifecycle
-	sessions *session.Registry
-	handler  http.Handler
+	cg      *consumegate.Gate
+	gate    *lifecycle.PhaseGate
+	lc      *lifecycle.Lifecycle
+	handler http.Handler
 }
 
 // AuthBackend provides the last notified auth catalog snapshot and records
@@ -123,7 +119,7 @@ func newServer(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handl
 		Phase: gate,
 		HTTP:  hs,
 	})
-	return &Server{cg: cg, gate: gate, lc: lc, sessions: sessions, handler: hs.Handler}
+	return &Server{cg: cg, gate: gate, lc: lc, handler: hs.Handler}
 }
 
 // StopWait returns how long the server waits for the requests in progress

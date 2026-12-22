@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"io/fs"
 	"math"
 	"path/filepath"
@@ -40,6 +39,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -405,51 +405,10 @@ func (t *Tracker) writeState(st State) error {
 		return fmt.Errorf("encode uptime state: %w", err)
 	}
 	path := filepath.Join(t.dir, FileName)
-	tmp := path + ".tmp"
-	if err := t.fs.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return diskerr.WriteFailed(fmt.Errorf("remove stale uptime temp file %s: %w", tmp, err))
-	}
-	f, err := t.fs.Create(tmp)
-	if err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("create uptime temp file %s: %w", tmp, err))
-	}
-	writeErr := writeAll(f, encoded)
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		return diskerr.WriteFailed(fmt.Errorf("write and sync uptime temp file %s: %w", tmp, errors.Join(writeErr, syncErr, closeErr)))
-	}
-	if err := t.fs.Rename(tmp, path); err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("rename uptime temp file %s to %s: %w", tmp, path, err))
-	}
-	if err := syncDir(t.fs, t.dir); err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("sync uptime directory %s: %w", t.dir, err))
+	if err := atomicfile.Write(t.fs, t.dir, path, encoded); err != nil {
+		return diskerr.WriteFailed(fmt.Errorf("write uptime file %s: %w", path, err))
 	}
 	return nil
-}
-
-func writeAll(w io.Writer, b []byte) error {
-	for len(b) > 0 {
-		n, err := w.Write(b)
-		if err != nil {
-			return err
-		}
-		if n <= 0 {
-			return io.ErrShortWrite
-		}
-		b = b[n:]
-	}
-	return nil
-}
-
-func syncDir(fsys vfs.FS, dir string) error {
-	d, err := fsys.OpenDir(dir)
-	if err != nil {
-		return err
-	}
-	serr := d.Sync()
-	cerr := d.Close()
-	return errors.Join(serr, cerr)
 }
 
 func compareCpartKey(a, b CpartKey) int {

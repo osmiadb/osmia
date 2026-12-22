@@ -17,18 +17,19 @@ import (
 // against a 32-byte zero digest so lookup hits and misses share the same
 // comparison path. On failure it returns *AuthFailureError with a non-zero
 // authfailures.Item and never echoes credential bytes.
-func AuthenticateBearer(secret fencetoken.BearerSecret, now time.Time, snap authz.Snapshot) (authz.Principal, error) {
+func AuthenticateBearer(secret fencetoken.BearerSecret, now time.Time, snap authz.Snapshot) (authz.Principal, *AuthFailureError) {
 	raw := secret.Raw()
 	if raw == "" {
 		return authz.Principal{}, newAuthFailure(authfailures.TokenMissing)
 	}
-	sum, err := fencetoken.ParseStaticToken(raw)
+	digest, err := fencetoken.ParseStaticToken(raw)
 	if err != nil {
 		if looksLikeJWT(raw) {
 			return authz.Principal{}, newAuthFailure(authfailures.IssuerUnknown)
 		}
 		return authz.Principal{}, newAuthFailure(authfailures.TokenMalformed)
 	}
+	sum := digest.Sum()
 	var (
 		entry authz.TokenEntry
 		found bool

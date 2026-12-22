@@ -133,7 +133,10 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 			<-releaseNormal
 		})
 		mux.HandleFunc("GET /consume", func(_ http.ResponseWriter, r *http.Request) {
-			consumeCtx, stream, _ := cs.AttachConsume(r.Context(), stopCause)
+			consumeCtx, stream, _, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+			}
 			defer stream.Cancel(nil)
 			close(consumeEntered)
 			<-consumeCtx.Done()

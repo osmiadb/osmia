@@ -186,8 +186,14 @@ func TestParseStaticTokenAndBearerSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseStaticToken(valid): %v", err)
 	}
-	if hex.EncodeToString(got[:]) != hexSum {
-		t.Errorf("ParseStaticToken digest = %x, want %s", got, hexSum)
+	gotSum := got.Sum()
+	if hex.EncodeToString(gotSum[:]) != hexSum {
+		t.Errorf("ParseStaticToken digest mismatch, want %s", hexSum)
+	}
+	for _, format := range []string{"%s", "%v", "%+v", "%#v"} {
+		if rendered := fmt.Sprintf(format, got); strings.Contains(rendered, hexSum) {
+			t.Errorf("fmt.Sprintf(%q, digest) leaked digest: %q", format, rendered)
+		}
 	}
 
 	// Only canonical trailing base64url characters (low 2 bits == 0) are accepted.
@@ -217,7 +223,7 @@ func TestParseStaticTokenAndBearerSecret(t *testing.T) {
 			t.Errorf("ParseStaticToken(%q) = %v, want INVALID_VALUE", raw, err)
 			continue
 		}
-		if sum != ([sha256.Size]byte{}) {
+		if sum != (StaticDigest{}) {
 			t.Errorf("ParseStaticToken(%q) returned non-zero digest on failure", raw)
 		}
 		if raw != "" && strings.Contains(err.Error(), raw) {

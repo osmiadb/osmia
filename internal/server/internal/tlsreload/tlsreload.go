@@ -48,6 +48,57 @@ const (
 	maxPEMBytes = 4 << 20
 )
 
+type pemKind uint8
+
+const (
+	pemCert pemKind = iota
+	pemKey
+)
+
+func (k pemKind) label() string {
+	switch k {
+	case pemCert:
+		return "certificate"
+	case pemKey:
+		return "key"
+	}
+	panic(fmt.Sprintf("unknown pemKind %d", k))
+}
+
+func (k pemKind) sizeLimitMsg() dberr.ConstMsg {
+	switch k {
+	case pemCert:
+		return "the TLS certificate file exceeds the size limit"
+	case pemKey:
+		return "the TLS key file exceeds the size limit"
+	}
+	panic(fmt.Sprintf("unknown pemKind %d", k))
+}
+
+func (k pemKind) readErrMsg(err error) dberr.ConstMsg {
+	switch k {
+	case pemCert:
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return "the TLS certificate file does not exist"
+		case errors.Is(err, fs.ErrPermission):
+			return "permission denied reading the TLS certificate file"
+		default:
+			return "cannot read the TLS certificate file"
+		}
+	case pemKey:
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return "the TLS key file does not exist"
+		case errors.Is(err, fs.ErrPermission):
+			return "permission denied reading the TLS key file"
+		default:
+			return "cannot read the TLS key file"
+		}
+	}
+	panic(fmt.Sprintf("unknown pemKind %d", k))
+}
+
 type loadedCert struct {
 	tlsCert  *tls.Certificate
 	certPEM  []byte
@@ -78,11 +129,11 @@ func Open(fsys vfs.FS, certPath, keyPath string, logger *logging.Logger) (*Reloa
 	if certPath == "" || keyPath == "" {
 		return nil, errors.New("TLS certificate and key paths must both be set")
 	}
-	certPEM, msg, err := readPEM(fsys, certPath, "certificate")
+	certPEM, msg, err := readPEM(fsys, certPath, pemCert)
 	if err != nil {
 		return nil, fmt.Errorf("load TLS certificate %s: %s: %w", certPath, msg, err)
 	}
-	keyPEM, msg, err := readPEM(fsys, keyPath, "key")
+	keyPEM, msg, err := readPEM(fsys, keyPath, pemKey)
 	if err != nil {
 		return nil, fmt.Errorf("load TLS key %s: %s: %w", keyPath, msg, err)
 	}
@@ -133,12 +184,12 @@ func (r *Reloader) Reload(ctx context.Context) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	certPEM, msg, err := readPEM(r.fs, r.certPath, "certificate")
+	certPEM, msg, err := readPEM(r.fs, r.certPath, pemCert)
 	if err != nil {
 		r.markFailingLocked(ctx, msg)
 		return false
 	}
-	keyPEM, msg, err := readPEM(r.fs, r.keyPath, "key")
+	keyPEM, msg, err := readPEM(r.fs, r.keyPath, pemKey)
 	if err != nil {
 		r.markFailingLocked(ctx, msg)
 		return false
@@ -192,15 +243,6 @@ func (r *Reloader) CertExpiry() []metrics.TLSCertExpiry {
 	return []metrics.TLSCertExpiry{{Certificate: certLabel, NotAfter: lc.notAfter}}
 }
 
-// NotAfter returns the leaf certificate expiry timestamp of the active pair.
-func (r *Reloader) NotAfter() time.Time {
-	lc := r.cert.Load()
-	if lc == nil {
-		return time.Time{}
-	}
-	return lc.notAfter
-}
-
 func (r *Reloader) markFailingLocked(ctx context.Context, reason dberr.ConstMsg) {
 	if r.failing {
 		return
@@ -221,43 +263,23 @@ func (r *Reloader) markRecoveredLocked(ctx context.Context) {
 	}
 }
 
-func readPEM(fsys vfs.FS, path string, kind string) ([]byte, dberr.ConstMsg, error) {
+func readPEM(fsys vfs.FS, path string, kind pemKind) ([]byte, dberr.ConstMsg, error) {
 	f, err := fsys.Open(path)
 	if err != nil {
-		return nil, classifyReadErr(kind, err), err
+		return nil, kind.readErrMsg(err), err
 	}
 	data, rerr := io.ReadAll(io.LimitReader(f, maxPEMBytes+1))
 	cerr := f.Close()
 	if rerr != nil {
-		return nil, classifyReadErr(kind, rerr), errors.Join(rerr, cerr)
+		return nil, kind.readErrMsg(rerr), errors.Join(rerr, cerr)
 	}
 	if cerr != nil {
-		return nil, classifyReadErr(kind, cerr), cerr
+		return nil, kind.readErrMsg(cerr), cerr
 	}
 	if len(data) > maxPEMBytes {
-		if kind == "certificate" {
-			return nil, "the TLS certificate file exceeds the size limit", fmt.Errorf("TLS %s file exceeds %d bytes", kind, maxPEMBytes)
-		}
-		return nil, "the TLS key file exceeds the size limit", fmt.Errorf("TLS %s file exceeds %d bytes", kind, maxPEMBytes)
+		return nil, kind.sizeLimitMsg(), fmt.Errorf("TLS %s file exceeds %d bytes", kind.label(), maxPEMBytes)
 	}
 	return data, "", nil
-}
-
-func classifyReadErr(kind string, err error) dberr.ConstMsg {
-	switch {
-	case kind == "certificate" && errors.Is(err, fs.ErrNotExist):
-		return "the TLS certificate file does not exist"
-	case kind == "key" && errors.Is(err, fs.ErrNotExist):
-		return "the TLS key file does not exist"
-	case kind == "certificate" && errors.Is(err, fs.ErrPermission):
-		return "permission denied reading the TLS certificate file"
-	case kind == "key" && errors.Is(err, fs.ErrPermission):
-		return "permission denied reading the TLS key file"
-	case kind == "certificate":
-		return "cannot read the TLS certificate file"
-	default:
-		return "cannot read the TLS key file"
-	}
 }
 
 func parsePair(certPEM, keyPEM []byte) (*loadedCert, dberr.ConstMsg, error) {

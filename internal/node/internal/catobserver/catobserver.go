@@ -58,12 +58,15 @@ func (r *Registry) Seed(snap authz.Snapshot) {
 }
 
 // LastSnapshot returns the most recent snapshot published through Notify or
-// Seed.
-func (r *Registry) LastSnapshot() authz.Snapshot {
+// Seed and whether one has been published.
+func (r *Registry) LastSnapshot() (authz.Snapshot, bool) {
 	r.mu.Lock()
 	snap := r.lastSnap
 	r.mu.Unlock()
-	return snap
+	if snap == nil {
+		return nil, false
+	}
+	return snap, true
 }
 
 // Notify invokes every registered observer with snap, ver, and now if ver is

@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
@@ -95,8 +96,9 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 	cs := conns.New()
 	cg := consumegate.New(d.MaxConsumeStreams)
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
-	db := newDatabaseService(d, gate, cs, cg, nil)
-	hs := newHTTPServer(d, reg, cs, cg, gate, db, newTestService(d, gate, nil))
+	sessions := session.New(d.Clock)
+	db := newDatabaseService(d, gate, cs, cg, sessions)
+	hs := newHTTPServer(d, reg, cs, cg, gate, db, newTestService(d, gate, sessions))
 	lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 	ts := httptest.NewServer(hs.Handler)
 	t.Cleanup(ts.Close)

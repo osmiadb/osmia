@@ -42,6 +42,14 @@ func newDatabaseService(d Deps, gate *lifecycle.PhaseGate, cs *conns.Conns, cg *
 	return &databaseService{d: d, gate: gate, conns: cs, cg: cg, sessions: sessions}
 }
 
+func (s *databaseService) evictStream(st *conns.Stream) func(error) {
+	return func(err error) {
+		if derr := st.Evict(err); derr != nil {
+			_ = s.d.Halt.Stop(context.Background(), derr)
+		}
+	}
+}
+
 // GetServerInfo returns the version of this build and the level of the
 // finalized features.
 func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoRequest) (*osmiav1.GetServerInfoResponse, error) {

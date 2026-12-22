@@ -102,8 +102,9 @@ func TestOpenValidatesAndBuildsTLS12AEADConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open valid pair: %v", err)
 	}
-	if !r.NotAfter().Equal(exp) {
-		t.Fatalf("NotAfter = %v, want %v", r.NotAfter(), exp)
+	gotExp := r.CertExpiry()
+	if len(gotExp) != 1 || gotExp[0].Certificate != "server" || !gotExp[0].NotAfter.Equal(exp) {
+		t.Fatalf("CertExpiry = %+v, want server at %v", gotExp, exp)
 	}
 	cfg := r.TLSConfig()
 	if cfg.MinVersion != tls.VersionTLS12 {
@@ -122,9 +123,8 @@ func TestOpenValidatesAndBuildsTLS12AEADConfig(t *testing.T) {
 			t.Fatalf("unexpected non-ECDHE-AEAD cipher suite: %s", name)
 		}
 	}
-	gotExp := r.CertExpiry()
-	if len(gotExp) != 1 || gotExp[0].Certificate != "server" || !gotExp[0].NotAfter.Equal(exp) {
-		t.Fatalf("CertExpiry = %+v, want server at %v", gotExp, exp)
+	if cfg.CipherSuites[0] == 0 {
+		t.Fatal("empty cipher suite")
 	}
 }
 
@@ -202,8 +202,8 @@ func TestReloadSkipsUnchangedLogsTransitionsAndRunsPeriodically(t *testing.T) {
 			t.Fatal("reload ran before 1m interval")
 		}
 		backgroundtest.RunFor(t, ex, clk, time.Nanosecond)
-		if r.cert.Load() == initialPtr || !r.NotAfter().Equal(expB) {
-			t.Fatalf("after 1m reload, NotAfter = %v, want %v", r.NotAfter(), expB)
+		if r.cert.Load() == initialPtr || len(r.CertExpiry()) != 1 || !r.CertExpiry()[0].NotAfter.Equal(expB) {
+			t.Fatalf("after 1m reload, CertExpiry = %+v, want server at %v", r.CertExpiry(), expB)
 		}
 	})
 }

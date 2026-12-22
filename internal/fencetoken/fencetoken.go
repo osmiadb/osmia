@@ -74,6 +74,22 @@ type Digest struct {
 	sum [sha256.Size]byte
 }
 
+// StaticDigest is the SHA-256 digest of a canonical static bearer token. Its
+// String and GoString methods return a fixed redacted marker so token digests
+// cannot leak through logs or error formatting.
+type StaticDigest struct {
+	sum [sha256.Size]byte
+}
+
+// Sum returns the raw 32-byte SHA-256 digest.
+func (d StaticDigest) Sum() [sha256.Size]byte { return d.sum }
+
+// String returns a fixed redacted text, never the digest bytes.
+func (StaticDigest) String() string { return redacted }
+
+// GoString returns a fixed redacted text, never the digest bytes.
+func (StaticDigest) GoString() string { return redacted }
+
 // FenceID is the public 16-byte ID of a fence, which system.tenant_fences and
 // TENANT_FENCED metadata show.
 type FenceID struct {
@@ -129,11 +145,11 @@ func isFenceToken(raw string) bool {
 // (osmia_tok_<43 base64url chars> with zero trailing unused bits, 53 bytes)
 // and returns the SHA-256 digest of its ASCII bytes. Error messages never
 // echo bytes of s.
-func ParseStaticToken(s string) ([sha256.Size]byte, error) {
+func ParseStaticToken(s string) (StaticDigest, error) {
 	if !isTokenWithPrefix(s, StaticPrefix, StaticTokenLen) {
-		return [sha256.Size]byte{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the static token has %d bytes and is not in canonical form: a static token is %s and 43 characters of base64url without padding, %d bytes in all", len(s), StaticPrefix, StaticTokenLen))
+		return StaticDigest{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the static token has %d bytes and is not in canonical form: a static token is %s and 43 characters of base64url without padding, %d bytes in all", len(s), StaticPrefix, StaticTokenLen))
 	}
-	return sha256.Sum256([]byte(s)), nil
+	return StaticDigest{sum: sha256.Sum256([]byte(s))}, nil
 }
 
 // isTokenWithPrefix reports whether raw has prefix, exact total length wantLen,

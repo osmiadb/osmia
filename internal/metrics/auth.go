@@ -36,7 +36,8 @@ func (r *Registry) registerAuth() error {
 // AuthFailed increments osmia_auth_failures_total for cause.
 func (r *Registry) AuthFailed(cause authfailures.Item) {
 	if cause.Name() == "" {
-		return
+		// Precondition: callers supply a defined authfailures.Item constant.
+		panic("metrics.AuthFailed: auth failure cause is empty")
 	}
 	r.authFailures.Inc(cause.Name())
 }

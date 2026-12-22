@@ -63,9 +63,9 @@ func LoopbackPrincipal() authz.Principal {
 }
 
 func loopbackLivePrincipal() auth.LivePrincipal {
-	lp, err := auth.VerifyLiveCredential(LoopbackPrincipal(), time.Time{}, loopbackSnapshot{})
-	if err != nil {
-		panic(err)
+	lp, af := auth.VerifyLiveCredential(LoopbackPrincipal(), time.Time{}, loopbackSnapshot{})
+	if af != nil {
+		panic(af)
 	}
 	return lp
 }

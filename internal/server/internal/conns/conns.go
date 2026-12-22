@@ -17,14 +17,20 @@
 //     invokes cancellation callbacks after releasing mu, so every unblocked
 //     Receive, Send, or Worker.Next observes consumes closed without lock
 //     inversion.
+//   - request.done becomes true under mu in remove before ServeHTTP returns.
+//     Stream.Evict and AttachConsume skip ResponseController deadline calls
+//     once request.done is true so HTTP/2 never dereferences a cleared writer
+//     state and HTTP/1.1 never touches a reused connection.
 //   - Stream.Evict records the first non-nil eviction error monotonically
 //     under mu, expires the stream read deadline (and its write deadline only
-//     while sending), and cancels the stream context after releasing mu.
-//   - Stream.BeginSend refuses to start a send after eviction (or after
-//     EndConsumes for a Consume stream) without setting sending or expiring
-//     the write deadline. Stream.EndSend clears sending without resetting the
-//     write deadline, so an expired write deadline continues to unblock
-//     buffered HTTP/2 DATA bytes.
+//     while sending) when !request.done, cancels the stream context after
+//     releasing mu, and returns any joined deadline error.
+//   - Stream.kind holds the sealed *txState or *consumeState variant, keeping
+//     Consume stopCause solely on *consumeState. Stream.BeginSend refuses to
+//     start a send after eviction (or after EndConsumes for a *consumeState)
+//     without setting sending or expiring the write deadline. Stream.EndSend
+//     clears sending without resetting the write deadline, so an expired write
+//     deadline continues to unblock buffered HTTP/2 DATA bytes.
 package conns
 
 import (
@@ -77,29 +83,45 @@ type refusedState struct{}
 
 func (refusedState) isRequestState() {}
 
+// streamKind is the sealed kind of a Stream, implemented only by *txState and
+// *consumeState so Consume-only stopCause lives solely on *consumeState.
+type streamKind interface {
+	isStreamKind()
+	stopErr(consumesDone bool) error
+}
+
 type txState struct {
 	stream *Stream
 }
 
-func (*txState) isRequestState() {}
+func (*txState) isRequestState()    {}
+func (*txState) isStreamKind()      {}
+func (*txState) stopErr(bool) error { return nil }
 
 type consumeState struct {
-	stream *Stream
+	stream    *Stream
+	stopCause error
 }
 
 func (*consumeState) isRequestState() {}
+func (*consumeState) isStreamKind()   {}
+func (c *consumeState) stopErr(consumesDone bool) error {
+	if consumesDone {
+		return c.stopCause
+	}
+	return nil
+}
 
 // Stream tracks one Transaction or Consume stream for deadline-backed eviction
 // and monotonic error reporting. All fields are unexported and guarded by
 // cs.mu.
 type Stream struct {
-	cs        *Conns
-	req       *request
-	cancel    context.CancelCauseFunc
-	isConsume bool
-	stopCause error
-	sending   bool
-	evictErr  error
+	cs       *Conns
+	req      *request
+	cancel   context.CancelCauseFunc
+	kind     streamKind
+	sending  bool
+	evictErr error
 }
 
 // Cancel cancels the stream context with err without marking an eviction.
@@ -108,26 +130,33 @@ func (s *Stream) Cancel(err error) {
 }
 
 // Evict records err monotonically if no eviction or stop error is already set,
-// expires the stream read deadline (and write deadline while inside Send), and
-// cancels the stream context outside Conns.mu.
-func (s *Stream) Evict(err error) {
+// expires the stream read deadline (and write deadline while inside Send) if
+// the HTTP handler has not returned, cancels the stream context outside
+// Conns.mu, and returns any deadline error.
+func (s *Stream) Evict(err error) error {
 	if err == nil {
-		return
+		return nil
 	}
+	var derr error
 	s.cs.mu.Lock()
 	if s.evictErr != nil {
 		s.cs.mu.Unlock()
-		return
+		return nil
 	}
 	s.evictErr = err
-	if s.req != nil {
-		_ = s.req.rc.SetReadDeadline(past)
+	if s.req != nil && !s.req.done {
+		if rerr := s.req.rc.SetReadDeadline(past); rerr != nil {
+			derr = errors.Join(derr, fmt.Errorf("evict the reads of a stream: %w", rerr))
+		}
 		if s.sending {
-			_ = s.req.rc.SetWriteDeadline(past)
+			if werr := s.req.rc.SetWriteDeadline(past); werr != nil {
+				derr = errors.Join(derr, fmt.Errorf("evict the writes of a stream: %w", werr))
+			}
 		}
 	}
 	s.cs.mu.Unlock()
 	s.cancel(err)
+	return derr
 }
 
 // EvictErr returns the first eviction or stop error recorded on s, or nil.
@@ -147,8 +176,8 @@ func (s *Stream) BeginSend() error {
 	if s.evictErr != nil {
 		return s.evictErr
 	}
-	if s.isConsume && s.cs.consumesDone {
-		return s.stopCause
+	if err := s.kind.stopErr(s.cs.consumesDone); err != nil {
+		return err
 	}
 	s.sending = true
 	return nil
@@ -169,6 +198,7 @@ type request struct {
 	cancel context.CancelFunc
 	rc     *http.ResponseController
 	state  requestState
+	done   bool
 }
 
 // The keys of the values that Conns puts in the contexts of a connection
@@ -241,6 +271,7 @@ func (cs *Conns) add(c net.Conn, req *request) {
 func (cs *Conns) remove(c net.Conn, req *request) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	req.done = true
 	switch req.state.(type) {
 	case normalState, *txState:
 		cs.accepted--
@@ -277,11 +308,13 @@ func (cs *Conns) Stop() <-chan struct{} {
 func (cs *Conns) AttachTx(ctx context.Context) (txCtx context.Context, stream *Stream) {
 	txCtx, rawCancel := context.WithCancelCause(ctx)
 	req, _ := ctx.Value(requestKey{}).(*request)
-	st := &Stream{cs: cs, req: req, cancel: rawCancel}
+	tst := &txState{}
+	st := &Stream{cs: cs, req: req, cancel: rawCancel, kind: tst}
+	tst.stream = st
 	cs.mu.Lock()
 	if req != nil {
 		if _, isNormal := req.state.(normalState); isNormal {
-			req.state = &txState{stream: st}
+			req.state = tst
 		}
 	}
 	cs.mu.Unlock()
@@ -291,18 +324,20 @@ func (cs *Conns) AttachTx(ctx context.Context) (txCtx context.Context, stream *S
 // AttachConsume records that the request of ctx is a stream of Consume: Stop
 // does not wait for it. It returns a derived context canceled with stopCause
 // when EndConsumes ends Consume streams (or with the eviction error if Evict
-// fires first), the Stream handle for eviction and send tracking, and a
-// channel closed when EndConsumes runs.
-func (cs *Conns) AttachConsume(ctx context.Context, stopCause error) (consumeCtx context.Context, stream *Stream, stopped <-chan struct{}) {
+// fires first), the Stream handle for eviction and send tracking, a channel
+// closed when EndConsumes runs, and any deadline error if EndConsumes had
+// already run before AttachConsume.
+func (cs *Conns) AttachConsume(ctx context.Context, stopCause error) (consumeCtx context.Context, stream *Stream, stopped <-chan struct{}, deadlineErr error) {
 	consumeCtx, rawCancel := context.WithCancelCause(ctx)
 	req, _ := ctx.Value(requestKey{}).(*request)
+	cst := &consumeState{stopCause: stopCause}
 	st := &Stream{
-		cs:        cs,
-		req:       req,
-		cancel:    rawCancel,
-		isConsume: true,
-		stopCause: stopCause,
+		cs:     cs,
+		req:    req,
+		cancel: rawCancel,
+		kind:   cst,
 	}
+	cst.stream = st
 	cs.mu.Lock()
 	alreadyDone := cs.consumesDone
 	if alreadyDone {
@@ -310,14 +345,17 @@ func (cs *Conns) AttachConsume(ctx context.Context, stopCause error) (consumeCtx
 	}
 	if req != nil {
 		if _, isNormal := req.state.(normalState); isNormal {
-			cst := &consumeState{stream: st}
 			req.state = cst
 			cs.accepted--
 			if cs.accepted == 0 && cs.ended != nil {
 				close(cs.ended)
 			}
 			if alreadyDone {
-				_ = req.rc.SetReadDeadline(past)
+				if !req.done {
+					if rerr := req.rc.SetReadDeadline(past); rerr != nil {
+						deadlineErr = fmt.Errorf("end the reads of a late stream of Consume: %w", rerr)
+					}
+				}
 			} else {
 				cs.consumeReqs[req] = cst
 			}
@@ -327,7 +365,7 @@ func (cs *Conns) AttachConsume(ctx context.Context, stopCause error) (consumeCtx
 	if alreadyDone {
 		rawCancel(stopCause)
 	}
-	return consumeCtx, st, cs.consumes
+	return consumeCtx, st, cs.consumes, deadlineErr
 }
 
 // EndConsumes ends the streams of Consume: it closes the channel returned by
@@ -363,8 +401,8 @@ func (cs *Conns) EndConsumes() error {
 			}
 		}
 		if s.evictErr == nil {
-			s.evictErr = s.stopCause
-			stops = append(stops, consumeStop{cancel: s.cancel, cause: s.stopCause})
+			s.evictErr = st.stopCause
+			stops = append(stops, consumeStop{cancel: s.cancel, cause: st.stopCause})
 		}
 	}
 	clear(cs.consumeReqs)

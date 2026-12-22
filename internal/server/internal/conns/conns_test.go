@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
@@ -132,7 +133,10 @@ func TestBeginSendReturnsErrorAfterEndConsumes(t *testing.T) {
 		stopCause := errors.New("stop consume")
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /consume", func(w http.ResponseWriter, r *http.Request) {
-			consumeCtx, stream, stopped := cs.AttachConsume(r.Context(), stopCause)
+			consumeCtx, stream, stopped, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+			}
 			defer stream.Cancel(nil)
 			req, ok := r.Context().Value(requestKey{}).(*request)
 			if !ok {
@@ -227,7 +231,10 @@ func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
 		mux.HandleFunc("GET /stream", func(_ http.ResponseWriter, r *http.Request) {
 			close(inHandler)
 			<-promote
-			consumeCtx, stream, _ := cs.AttachConsume(r.Context(), stopCause)
+			consumeCtx, stream, _, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+			}
 			defer stream.Cancel(nil)
 			<-consumeCtx.Done()
 			if !errors.Is(context.Cause(consumeCtx), stopCause) {
@@ -239,7 +246,10 @@ func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
 			if !cs.Refused(r.Context()) {
 				t.Errorf("request after Stop was not marked Refused")
 			}
-			consumeCtx, stream, stopped := cs.AttachConsume(r.Context(), stopCause)
+			consumeCtx, stream, stopped, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+			}
 			defer stream.Cancel(nil)
 			select {
 			case <-stopped:
@@ -443,8 +453,12 @@ func TestTxStreamEvictionAndStopWait(t *testing.T) {
 		}
 
 		// Evict is monotonic and does not expire write deadline while idle.
-		streamHandle.Evict(evictCause)
-		streamHandle.Evict(secondCause)
+		if err := streamHandle.Evict(evictCause); err != nil {
+			t.Fatalf("first Evict: %v", err)
+		}
+		if err := streamHandle.Evict(secondCause); err != nil {
+			t.Fatalf("second Evict: %v", err)
+		}
 		if !errors.Is(streamHandle.EvictErr(), evictCause) {
 			t.Fatalf("second Evict overwrote cause: got %v, want %v", streamHandle.EvictErr(), evictCause)
 		}
@@ -477,7 +491,10 @@ func TestConsumeEvictBeforeEndConsumesWins(t *testing.T) {
 		release := make(chan struct{})
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /consume", func(_ http.ResponseWriter, r *http.Request) {
-			_, stream, _ := cs.AttachConsume(r.Context(), stopCause)
+			_, stream, _, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+			}
 			defer stream.Cancel(nil)
 			st = stream
 			close(entered)
@@ -500,7 +517,9 @@ func TestConsumeEvictBeforeEndConsumesWins(t *testing.T) {
 		<-entered
 		synctest.Wait()
 
-		st.Evict(evictCause)
+		if err := st.Evict(evictCause); err != nil {
+			t.Fatalf("Evict: %v", err)
+		}
 		if err := cs.EndConsumes(); err != nil {
 			t.Fatalf("EndConsumes: %v", err)
 		}
@@ -519,4 +538,123 @@ func TestConsumeEvictBeforeEndConsumesWins(t *testing.T) {
 			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
 		}
 	})
+}
+
+func TestEvictAfterHTTP2ServeHTTPReturnsDoesNotPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New()
+		streamCh := make(chan *Stream, 1)
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /tx", func(w http.ResponseWriter, r *http.Request) {
+			_, st := cs.AttachTx(r.Context())
+			defer st.Cancel(nil)
+			streamCh <- st
+			if _, err := io.WriteString(w, connsAnswer); err != nil {
+				t.Errorf("write response: %v", err)
+			}
+		})
+		var protocols http.Protocols
+		protocols.SetUnencryptedHTTP2(true)
+		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+		ln := pipelistener.New()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
+		defer tr.CloseIdleConnections()
+
+		resCh := make(chan connsResult, 1)
+		go connsGet(tr, "/tx", resCh)
+		st := <-streamCh
+		if got := <-resCh; got.err != nil || got.body != connsAnswer {
+			t.Fatalf("GET /tx = %+v, want %q and nil err", got, connsAnswer)
+		}
+		// Ensure ServeHTTP and http2.responseWriter.handlerDone have completed.
+		synctest.Wait()
+
+		evictCause := errors.New("late eviction")
+		if err := st.Evict(evictCause); err != nil {
+			t.Fatalf("post-return Evict = %v, want nil", err)
+		}
+		if !errors.Is(st.EvictErr(), evictCause) {
+			t.Fatalf("post-return EvictErr = %v, want %v", st.EvictErr(), evictCause)
+		}
+		if err := hs.Close(); err != nil {
+			t.Errorf("close the server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}
+
+type failingDeadlineWriter struct {
+	header   http.Header
+	readErr  error
+	writeErr error
+	reads    int
+	writes   int
+}
+
+func (w *failingDeadlineWriter) Header() http.Header         { return w.header }
+func (w *failingDeadlineWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *failingDeadlineWriter) WriteHeader(int)             {}
+func (w *failingDeadlineWriter) SetReadDeadline(time.Time) error {
+	w.reads++
+	return w.readErr
+}
+func (w *failingDeadlineWriter) SetWriteDeadline(time.Time) error {
+	w.writes++
+	return w.writeErr
+}
+
+func TestEvictReturnsDeadlineErrorAndSkipsAfterDone(t *testing.T) {
+	cs := New()
+	readErr := errors.New("read deadline failed")
+	writeErr := errors.New("write deadline failed")
+	evictCause := errors.New("token revoked")
+
+	fw := &failingDeadlineWriter{header: http.Header{}, readErr: readErr, writeErr: writeErr}
+	var gotEvictErr error
+	h := cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, st := cs.AttachTx(r.Context())
+		defer st.Cancel(nil)
+		if err := st.BeginSend(); err != nil {
+			t.Errorf("BeginSend: %v", err)
+			return
+		}
+		gotEvictErr = st.Evict(evictCause)
+	}))
+	h.ServeHTTP(fw, httptestRequest(t))
+	if !errors.Is(gotEvictErr, readErr) || !errors.Is(gotEvictErr, writeErr) {
+		t.Fatalf("Evict error = %v, want both %v and %v", gotEvictErr, readErr, writeErr)
+	}
+	if fw.reads != 1 || fw.writes != 1 {
+		t.Fatalf("deadline calls = (read=%d, write=%d), want (1, 1)", fw.reads, fw.writes)
+	}
+
+	fw2 := &failingDeadlineWriter{header: http.Header{}, readErr: readErr, writeErr: writeErr}
+	var lateStream *Stream
+	h2 := cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, lateStream = cs.AttachTx(r.Context())
+	}))
+	h2.ServeHTTP(fw2, httptestRequest(t))
+	defer lateStream.Cancel(nil)
+	if err := lateStream.Evict(evictCause); err != nil {
+		t.Fatalf("post-return Evict = %v, want nil", err)
+	}
+	if fw2.reads != 0 || fw2.writes != 0 {
+		t.Fatalf("post-return deadline calls = (read=%d, write=%d), want (0, 0)", fw2.reads, fw2.writes)
+	}
+}
+
+func httptestRequest(t *testing.T) *http.Request {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipe/tx", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req
 }

@@ -58,7 +58,7 @@ type Transitioner interface {
 // AuthBackend provides the last notified auth catalog snapshot and records
 // static token usage against tokens verified from that snapshot.
 type AuthBackend interface {
-	AuthSnapshot() authz.Snapshot
+	AuthSnapshot() (authz.Snapshot, bool)
 	RecordTokenUse(id ids.ObjectID, at time.Time)
 }
 

@@ -2,21 +2,28 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -26,10 +33,14 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/config"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 type stubAuthBackend struct {
@@ -37,7 +48,12 @@ type stubAuthBackend struct {
 	uses []ids.ObjectID
 }
 
-func (b *stubAuthBackend) AuthSnapshot() authz.Snapshot { return b.snap }
+func (b *stubAuthBackend) AuthSnapshot() (authz.Snapshot, bool) {
+	if b.snap == nil {
+		return nil, false
+	}
+	return b.snap, true
+}
 func (b *stubAuthBackend) RecordTokenUse(id ids.ObjectID, _ time.Time) {
 	b.uses = append(b.uses, id)
 }
@@ -100,7 +116,7 @@ func makeTestToken(t *testing.T, id ids.ObjectID, name string, role authz.RoleNa
 		ID:         id,
 		Name:       tn,
 		Role:       role,
-		Digest:     authz.NewTokenDigest(sum),
+		Digest:     authz.NewTokenDigest(sum.Sum()),
 		Generation: 1,
 		ExpiresAt:  exp,
 	}
@@ -130,11 +146,10 @@ func newAuthTestServer(t *testing.T, authEnabled bool, now time.Time) (*Server, 
 		}
 	}
 	d := Deps{
-		Config:      config.Config{Listen: "127.0.0.1:0", InMemory: true},
-		Logger:      logging.New(&logBuf, slog.LevelInfo),
-		Clock:       clk,
-		Halt:        h,
-		AuthEnabled: authEnabled,
+		Config: config.Config{Listen: "127.0.0.1:0", InMemory: true, Auth: authEnabled},
+		Logger: logging.New(&logBuf, slog.LevelInfo),
+		Clock:  clk,
+		Halt:   h,
 	}
 	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
 	if err != nil {
@@ -397,13 +412,258 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lp, err := auth.VerifyLiveCredential(scoped, now, backend.snap)
-	if err != nil {
-		t.Fatal(err)
+	lp, af := auth.VerifyLiveCredential(scoped, now, backend.snap)
+	if af != nil {
+		t.Fatal(af)
 	}
 	if _, err := auth.AuthorizeMetrics(lp); err == nil {
 		t.Fatal("AuthorizeMetrics accepted tenant-scoped admin")
 	} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.PermissionDenied {
 		t.Fatalf("AuthorizeMetrics(scoped) = %v, want PERMISSION_DENIED", err)
+	}
+}
+
+type blockingTenantJournal struct {
+	mu      sync.Mutex
+	armed   bool
+	entered chan struct{}
+}
+
+func (j *blockingTenantJournal) arm() <-chan struct{} {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	ch := make(chan struct{})
+	j.armed = true
+	j.entered = ch
+	return ch
+}
+
+func (j *blockingTenantJournal) ReadLSN(ctx context.Context) (queryprocessor.LSN, error) {
+	j.mu.Lock()
+	if !j.armed {
+		j.mu.Unlock()
+		return 0, nil
+	}
+	j.armed = false
+	entered := j.entered
+	j.mu.Unlock()
+	close(entered)
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+type emptyTenantView struct {
+	queryprocessor.View
+}
+
+func (emptyTenantView) Get([]byte) ([]byte, bool, error) { return nil, false, nil }
+func (emptyTenantView) Close() error                     { return nil }
+
+type emptyTenantStorage struct {
+	queryprocessor.Storage
+}
+
+func (emptyTenantStorage) Applied() (queryprocessor.LSN, error) { return 0, nil }
+func (emptyTenantStorage) View() (queryprocessor.View, error)   { return emptyTenantView{}, nil }
+
+type stubLeaderAdj struct {
+	queryprocessor.Adjudicator
+	clk clock.Clock
+}
+
+func (a stubLeaderAdj) LeaderTime() time.Time { return a.clk.Now() }
+
+type bearerRoundTripper struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (rt bearerRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	clone.Header.Set("Authorization", "Bearer "+rt.token)
+	return rt.base.RoundTrip(clone)
+}
+
+func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		txTok, txEnt := makeTestToken(t, 1, "tx_admin", authz.RoleAdmin(), opt.None[time.Time]())
+		consumeTok, consumeEnt := makeTestToken(t, 2, "consume_admin", authz.RoleAdmin(), opt.None[time.Time]())
+		var logBuf bytes.Buffer
+		h, _, _ := testHalter()
+		clk := clock.NewVirtual(clock.Real{})
+		sessions := session.New(clk)
+		initialSnap := stubAuthSnap{
+			enabled: true,
+			tokens:  map[ids.ObjectID]authz.TokenEntry{1: txEnt, 2: consumeEnt},
+		}
+		afterTxSnap := stubAuthSnap{
+			enabled: true,
+			tokens:  map[ids.ObjectID]authz.TokenEntry{2: consumeEnt},
+		}
+		sessions.SeedSnapshot(initialSnap)
+		backend := &stubAuthBackend{snap: initialSnap}
+		d := Deps{
+			Config:   config.Config{Listen: "127.0.0.1:0", InMemory: true, Auth: true},
+			Logger:   logging.New(&logBuf, slog.LevelInfo),
+			Clock:    clk,
+			Halt:     h,
+			Sessions: sessions,
+		}
+		reg, err := metrics.NewRegistry(d.Logger.WriteFailures, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := &blockingTenantJournal{}
+		lead, err := queryprocessor.Start(t.Context(), queryprocessor.Config{
+			Storage:       emptyTenantStorage{},
+			Journal:       journal,
+			Adjudicator:   stubLeaderAdj{clk: clk},
+			Clock:         clk,
+			SkipBootstrap: true,
+		})
+		if err != nil {
+			t.Fatalf("queryprocessor.Start: %v", err)
+		}
+		ln := pipelistener.New()
+		srv := New(d, reg)
+		srv.Attach(lead, &delivery.Service{}, nil, backend)
+		srv.Start(ln)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Serve(ctx, nil, func() []context.Context { return nil })
+		}()
+		<-srv.Started()
+
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{
+			Protocols: &h2,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return ln.Dial(ctx)
+			},
+		}
+		defer func() {
+			tr.CloseIdleConnections()
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("Serve: %v", err)
+			}
+		}()
+
+		clientFor := func(tok string) osmiav1connect.DatabaseServiceClient {
+			return osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+				&http.Client{Transport: bearerRoundTripper{base: tr, token: tok}},
+				"http://pipe",
+				connecthttp.WithGRPC(),
+			)))
+		}
+
+		// Transaction: evict while requestTenant blocks in MetaCatalogVersion.
+		{
+			entered := journal.arm()
+			st, err := clientFor(txTok).Transaction(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Send(&osmiav1.TransactionRequest{
+				Action: &osmiav1.TransactionRequest_Begin{
+					Begin: &osmiav1.BeginTx{Tenant: &osmiav1.TenantKey{Type: "t", Id: "a"}},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			<-entered
+			backend.snap = afterTxSnap
+			sessions.OnCatalogApplied(afterTxSnap, 2, clk.Now())
+			_, rerr := st.Receive()
+			_ = st.Close()
+			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
+				t.Fatalf("Transaction evicted during requestTenant = %v, want UNAUTHENTICATED", rerr)
+			}
+		}
+
+		// Consume: evict while requestTenant blocks in MetaCatalogVersion.
+		{
+			entered := journal.arm()
+			st, err := clientFor(consumeTok).Consume(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Send(&osmiav1.ConsumeRequest{
+				Action: &osmiav1.ConsumeRequest_Init{
+					Init: &osmiav1.SubscribeInit{Target: "c", Tenant: &osmiav1.TenantKey{Type: "t", Id: "a"}},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			<-entered
+			sessions.OnCatalogApplied(stubAuthSnap{enabled: true}, 3, clk.Now())
+			_, rerr := st.Receive()
+			_ = st.Close()
+			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
+				t.Fatalf("Consume evicted during requestTenant = %v, want UNAUTHENTICATED", rerr)
+			}
+		}
+
+		if strings.Contains(logBuf.String(), `"internal_error"`) {
+			t.Fatalf("eviction during requestTenant logged internal_error:\n%s", logBuf.String())
+		}
+	})
+}
+
+type stubTxServerStream struct {
+	msgs []*osmiav1.TransactionRequest
+	idx  int
+}
+
+func (s *stubTxServerStream) Receive() (*osmiav1.TransactionRequest, error) {
+	if s.idx >= len(s.msgs) {
+		return nil, context.Canceled
+	}
+	m := s.msgs[s.idx]
+	s.idx++
+	return m, nil
+}
+
+func (*stubTxServerStream) Send(*osmiav1.TransactionResponse) error {
+	return errors.New("unexpected Send on evicted stream")
+}
+
+func TestRunStepsChecksEvictErrOnBufferedFrames(t *testing.T) {
+	cs := conns.New()
+	evictErr := dberr.New(reasons.PermissionDenied, "revoked")
+
+	// Buffered Execute while evicted must return evictErr without calling tx.Execute.
+	{
+		_, ts := cs.AttachTx(t.Context())
+		defer ts.Cancel(nil)
+		if err := ts.Evict(evictErr); err != nil {
+			t.Fatalf("Evict: %v", err)
+		}
+		stream := &stubTxServerStream{msgs: []*osmiav1.TransactionRequest{
+			{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (1)"}}},
+			{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}},
+		}}
+		end, err := runSteps(ts, stream, nil)
+		if end != queryprocessor.Rollback || !errors.Is(err, evictErr) {
+			t.Fatalf("buffered Execute = (%v, %v), want (Rollback, %v)", end, err, evictErr)
+		}
+	}
+
+	// Buffered CommitTx while evicted must return (Rollback, evictErr).
+	{
+		_, ts := cs.AttachTx(t.Context())
+		defer ts.Cancel(nil)
+		if err := ts.Evict(evictErr); err != nil {
+			t.Fatalf("Evict: %v", err)
+		}
+		stream := &stubTxServerStream{msgs: []*osmiav1.TransactionRequest{
+			{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}},
+		}}
+		end, err := runSteps(ts, stream, nil)
+		if end != queryprocessor.Rollback || !errors.Is(err, evictErr) {
+			t.Fatalf("buffered CommitTx = (%v, %v), want (Rollback, %v)", end, err, evictErr)
+		}
 	}
 }

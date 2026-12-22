@@ -95,7 +95,7 @@ func invalidRequest(msg dberr.ConstMsg) error {
 
 // VerifyLiveCredential checks that p remains valid against snap at now and
 // returns a LivePrincipal holding p, snap, and the live expanded role slice.
-func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot) (LivePrincipal, error) {
+func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot) (LivePrincipal, *AuthFailureError) {
 	if !p.Valid() || snap == nil {
 		return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 	}
@@ -114,8 +114,8 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 	if !ok {
 		return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 	}
-	err := cred.Match(authz.CredentialCases[error]{
-		StaticToken: func(s authz.StaticTokenCredential) error {
+	af := cred.Match(authz.CredentialCases[*AuthFailureError]{
+		StaticToken: func(s authz.StaticTokenCredential) *AuthFailureError {
 			entry, found := snap.TokenByID(s.ID)
 			if !found || entry.Generation != s.Generation {
 				return newAuthFailure(authfailures.TokenUnknown)
@@ -125,15 +125,15 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 			}
 			return nil
 		},
-		JWT: func(authz.JWTCredential) error {
+		JWT: func(authz.JWTCredential) *AuthFailureError {
 			if p.Expired(now) {
 				return newAuthFailure(authfailures.JwtExpired)
 			}
 			return nil
 		},
 	})
-	if err != nil {
-		return LivePrincipal{}, err
+	if af != nil {
+		return LivePrincipal{}, af
 	}
 	return LivePrincipal{
 		verified: liveVerified,

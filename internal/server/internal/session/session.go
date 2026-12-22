@@ -13,8 +13,11 @@
 //     recheck callback, and map/heap insertion so no revocation or rotation
 //     delivered via OnCatalogApplied can slip between verification and
 //     registration.
-//   - Every eviction callback and task.Schedule call runs after mu is
+//   - Every eviction callback and task.Wake/task.Schedule call runs after mu is
 //     released, preventing lock inversion with conns or background.Executor.
+//   - RegisterStream wakes the expiry task whenever a newly pushed entry
+//     becomes the earliest expiry so registrations arriving while ExpireAt is
+//     running cannot lose their schedule.
 //   - Each registered entry is evicted at most once; calling unregister after
 //     eviction (or multiple times) is a no-op.
 package session
@@ -39,11 +42,13 @@ const expiryTaskName = "session expiry"
 
 var _ authz.CatalogObserver = (*Registry)(nil)
 
+// streamID uniquely identifies one registered stream inside a Registry.
+type streamID uint64
+
 type entry struct {
-	id        uint64
+	id        streamID
 	principal authz.Principal
-	tokenID   opt.Val[ids.ObjectID]
-	expiresAt time.Time
+	expiresAt opt.Val[time.Time]
 	evict     func(error)
 	recheck   func(auth.LivePrincipal) error
 	heapIdx   int
@@ -62,9 +67,8 @@ type Registry struct {
 	clk        clock.Clock
 	latestSnap authz.Snapshot
 	latestVer  ids.CatalogVersion
-	nextID     uint64
-	entries    map[uint64]*entry
-	byToken    map[ids.ObjectID]map[uint64]*entry
+	nextID     streamID
+	entries    map[streamID]*entry
 	expiries   heapx.Heap[*entry]
 	task       *background.Task
 }
@@ -73,15 +77,16 @@ type Registry struct {
 func New(clk clock.Clock) *Registry {
 	return &Registry{
 		clk:      clk,
-		entries:  map[uint64]*entry{},
-		byToken:  map[ids.ObjectID]map[uint64]*entry{},
+		entries:  map[streamID]*entry{},
 		expiries: heapx.NewIndexed(entryBefore, setEntryIndex),
 	}
 }
 
 func entryBefore(a, b *entry) bool {
-	if !a.expiresAt.Equal(b.expiresAt) {
-		return a.expiresAt.Before(b.expiresAt)
+	ta, _ := a.expiresAt.Get()
+	tb, _ := b.expiresAt.Get()
+	if !ta.Equal(tb) {
+		return ta.Before(tb)
 	}
 	return a.id < b.id
 }
@@ -104,7 +109,10 @@ func (r *Registry) SeedSnapshot(snap authz.Snapshot) {
 func (r *Registry) Start(ex *background.Executor, stopOnFailure func(error)) {
 	r.mu.Lock()
 	task := ex.Register(expiryTaskName, background.Maintenance, func(context.Context) (background.Next, error) {
-		return background.Next{At: r.ExpireAt(r.clk.Now())}, nil
+		if nextAt, ok := r.ExpireAt(r.clk.Now()).Get(); ok {
+			return background.Next{At: nextAt}, nil
+		}
+		return background.Next{}, nil
 	}, stopOnFailure)
 	r.task = task
 	var (
@@ -112,7 +120,7 @@ func (r *Registry) Start(ex *background.Executor, stopOnFailure func(error)) {
 		nextAt  time.Time
 	)
 	if top, ok := r.expiries.Peek(); ok {
-		hasNext, nextAt = true, top.expiresAt
+		nextAt, hasNext = top.expiresAt.Get()
 	}
 	r.mu.Unlock()
 	if hasNext {
@@ -142,10 +150,10 @@ func (r *Registry) RegisterStream(p authz.Principal, now time.Time, evict func(e
 		r.mu.Unlock()
 		return nil, dberr.New(reasons.Unauthenticated, "authentication failed")
 	}
-	lp, err := auth.VerifyLiveCredential(p, now, snap)
-	if err != nil {
+	lp, af := auth.VerifyLiveCredential(p, now, snap)
+	if af != nil {
 		r.mu.Unlock()
-		return nil, err
+		return nil, af
 	}
 	if recheck != nil {
 		if rerr := recheck(lp); rerr != nil {
@@ -158,8 +166,7 @@ func (r *Registry) RegisterStream(p authz.Principal, now time.Time, evict func(e
 		return func() {}, nil
 	}
 	exp := p.ExpiresAt()
-	tokID := p.TokenID()
-	if id, ok := tokID.Get(); ok {
+	if id, ok := p.TokenID().Get(); ok {
 		if te, found := snap.TokenByID(id); found {
 			exp = te.ExpiresAt
 		}
@@ -168,33 +175,23 @@ func (r *Registry) RegisterStream(p authz.Principal, now time.Time, evict func(e
 	e := &entry{
 		id:        r.nextID,
 		principal: p,
-		tokenID:   tokID,
 		evict:     evict,
 		recheck:   recheck,
 		heapIdx:   -1,
 	}
 	r.entries[e.id] = e
-	if id, ok := tokID.Get(); ok {
-		bucket := r.byToken[id]
-		if bucket == nil {
-			bucket = map[uint64]*entry{}
-			r.byToken[id] = bucket
-		}
-		bucket[e.id] = e
-	}
-	var (
-		scheduleTask *background.Task
-		scheduleAt   time.Time
-	)
+	var wakeTask *background.Task
 	if t, ok := exp.Get(); ok {
-		e.expiresAt = t
+		prevTop, hadPrev := r.expiries.Peek()
+		e.expiresAt = opt.Some(t)
 		r.expiries.Push(e)
-		scheduleTask = r.task
-		scheduleAt = t
+		if !hadPrev || entryBefore(e, prevTop) {
+			wakeTask = r.task
+		}
 	}
 	r.mu.Unlock()
-	if scheduleTask != nil {
-		scheduleTask.Schedule(scheduleAt)
+	if wakeTask != nil {
+		wakeTask.Wake()
 	}
 	return func() { r.unregister(e) }, nil
 }
@@ -211,10 +208,10 @@ func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion,
 	r.latestVer = ver
 	r.latestSnap = snap
 	for _, e := range r.entries {
-		lp, err := auth.VerifyLiveCredential(e.principal, now, snap)
-		if err != nil {
+		lp, af := auth.VerifyLiveCredential(e.principal, now, snap)
+		if af != nil {
 			r.removeLocked(e)
-			toEvict = append(toEvict, eviction{fn: e.evict, err: err})
+			toEvict = append(toEvict, eviction{fn: e.evict, err: af})
 			continue
 		}
 		if e.recheck != nil {
@@ -229,20 +226,24 @@ func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion,
 }
 
 // ExpireAt evicts every registered stream whose expiration timestamp is at or
-// before now and returns the next upcoming expiration timestamp (zero if none).
-func (r *Registry) ExpireAt(now time.Time) time.Time {
+// before now and returns the next upcoming expiration timestamp if any.
+func (r *Registry) ExpireAt(now time.Time) opt.Val[time.Time] {
 	var toEvict []eviction
 	expErr := dberr.New(reasons.Unauthenticated, "authentication failed")
 	r.mu.Lock()
 	for {
 		top, ok := r.expiries.Peek()
-		if !ok || now.Before(top.expiresAt) {
+		if !ok {
+			break
+		}
+		exp, hasExp := top.expiresAt.Get()
+		if !hasExp || now.Before(exp) {
 			break
 		}
 		r.removeLocked(top)
 		toEvict = append(toEvict, eviction{fn: top.evict, err: expErr})
 	}
-	var nextAt time.Time
+	nextAt := opt.None[time.Time]()
 	if top, ok := r.expiries.Peek(); ok {
 		nextAt = top.expiresAt
 	}
@@ -251,8 +252,7 @@ func (r *Registry) ExpireAt(now time.Time) time.Time {
 	return nextAt
 }
 
-// ActiveCount returns the number of currently registered streams.
-func (r *Registry) ActiveCount() int {
+func (r *Registry) activeCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.entries)
@@ -269,14 +269,6 @@ func (r *Registry) unregister(e *entry) {
 func (r *Registry) removeLocked(e *entry) {
 	e.removed = true
 	delete(r.entries, e.id)
-	if id, ok := e.tokenID.Get(); ok {
-		if bucket := r.byToken[id]; bucket != nil {
-			delete(bucket, e.id)
-			if len(bucket) == 0 {
-				delete(r.byToken, id)
-			}
-		}
-	}
 	if e.heapIdx >= 0 {
 		r.expiries.Remove(e.heapIdx)
 	}

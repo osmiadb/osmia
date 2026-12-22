@@ -69,13 +69,13 @@ func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
 		Generation: 1,
 		CreatedAt:  time.Unix(1, 0),
 	}}
-	p, err := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
-	if err != nil {
-		t.Fatal(err)
+	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
+	if af != nil {
+		t.Fatal(af)
 	}
-	lp, err := auth.VerifyLiveCredential(p, time.Unix(2, 0), snap)
-	if err != nil {
-		t.Fatal(err)
+	lp, af := auth.VerifyLiveCredential(p, time.Unix(2, 0), snap)
+	if af != nil {
+		t.Fatal(af)
 	}
 	c, err := auth.AuthorizeDataTx(lp, tn)
 	if err != nil {

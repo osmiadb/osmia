@@ -131,16 +131,12 @@ func TestLoadAuthAndTLSValidation(t *testing.T) {
 	validTok := fencetoken.StaticPrefix + strings.Repeat("A", 43)
 	// Valid configurations.
 	for name, args := range map[string][]string{
-		"loopback auth":          {"--auth"},
-		"loopback tls":           {"--tls-cert", "c.pem", "--tls-key", "k.pem"},
-		"non-loopback tls":       {"--listen", "0.0.0.0:7600", "--tls-cert", "c.pem", "--tls-key", "k.pem"},
-		"non-loopback insecure":  {"--listen", "0.0.0.0:7600", "--insecure"},
-		"loopback valid token":   {"--admin-token", validTok},
-		"insecure false raft ca": nil,
+		"loopback auth":         {"--auth"},
+		"loopback tls":          {"--tls-cert", "c.pem", "--tls-key", "k.pem"},
+		"non-loopback tls":      {"--listen", "0.0.0.0:7600", "--tls-cert", "c.pem", "--tls-key", "k.pem"},
+		"non-loopback insecure": {"--listen", "0.0.0.0:7600", "--insecure"},
+		"loopback valid token":  {"--admin-token", validTok},
 	} {
-		if args == nil {
-			continue
-		}
 		t.Run("ok/"+name, func(t *testing.T) {
 			if _, err := Load(args, noEnv, nil); err != nil {
 				t.Fatalf("Load(%q) = %v, want nil", args, err)

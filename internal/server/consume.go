@@ -46,10 +46,13 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 		return err
 	}
 	defer slot.Close()
-	ctx, cs, stopped := s.conns.AttachConsume(ctx, errStopsConsume)
+	ctx, cs, stopped, derr := s.conns.AttachConsume(ctx, errStopsConsume)
 	defer cs.Cancel(nil)
+	if derr != nil {
+		return s.d.Halt.Stop(ctx, derr)
+	}
 	if p, ok := principalFromContext(ctx); ok {
-		unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), cs.Evict, auth.AuthorizeUnscopedAdmin)
+		unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(cs), auth.AuthorizeUnscopedAdmin)
 		if err != nil {
 			return err
 		}
@@ -87,6 +90,11 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 	tn, err := requestTenant(ctx, l, init.GetTenant(), "SubscribeInit")
 	if err != nil {
+		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
+			if cause := cs.EvictErr(); cause != nil {
+				return cause
+			}
+		}
 		return err
 	}
 	w, err := n.Subscribe(ctx, init.GetTarget(), tn, delivery.LSN(minVer))

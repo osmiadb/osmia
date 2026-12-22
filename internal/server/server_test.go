@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
@@ -137,7 +138,8 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		cs := conns.New()
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
-		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg, nil), newTestService(d, gate, nil))
+		sessions := session.New(d.Clock)
+		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg, sessions), newTestService(d, gate, sessions))
 		lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 		lc.Start(ln)
 		for p, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusServiceUnavailable} {
@@ -244,7 +246,8 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 		cs := conns.New()
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
-		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg, nil), newTestService(d, gate, nil))
+		sessions := session.New(d.Clock)
+		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg, sessions), newTestService(d, gate, sessions))
 		lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 		lc.Start(ln)
 

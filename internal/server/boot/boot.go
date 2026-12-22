@@ -38,12 +38,6 @@ func Run(ctx context.Context, d server.Deps) error {
 	if err != nil {
 		return server.NewStartupError(err)
 	}
-	if (d.Config.TLSCert != "") != (d.Config.TLSKey != "") {
-		return server.NewStartupError(fmt.Errorf("the settings %s and %s must be set together", serverflags.TlsCert.Name(), serverflags.TlsKey.Name()))
-	}
-	if d.Config.Insecure && (d.Config.TLSCert != "" || d.Config.TLSKey != "" || d.Config.RaftCA != "") {
-		return server.NewStartupError(fmt.Errorf("the setting %s cannot be used with %s, %s, or %s", serverflags.Insecure.Name(), serverflags.TlsCert.Name(), serverflags.TlsKey.Name(), serverflags.RaftCa.Name()))
-	}
 	allLoopback, err := server.ResolveListenLoopback(ctx, d.Config.Listen, net.DefaultResolver.LookupIPAddr)
 	if err != nil {
 		return server.NewStartupError(err)
@@ -51,13 +45,14 @@ func Run(ctx context.Context, d server.Deps) error {
 	if !allLoopback && d.Config.TLSCert == "" && !d.Config.Insecure {
 		return server.NewStartupError(fmt.Errorf("--listen %s is not a loopback address; set %s and %s, or set %s", d.Config.Listen, serverflags.TlsCert.Name(), serverflags.TlsKey.Name(), serverflags.Insecure.Name()))
 	}
-	d.AuthEnabled = d.Config.Auth || !allLoopback
-	var configuredAdmin opt.Val[fencetoken.BearerSecret]
+	d.Config.Auth = d.Config.Auth || !allLoopback
+	var configuredAdmin opt.Val[fencetoken.StaticDigest]
 	if raw := d.Config.AdminToken.Value(); raw != "" {
-		if _, err := fencetoken.ParseStaticToken(raw); err != nil {
-			return server.NewStartupError(fmt.Errorf("the setting %s is not a valid static token: expected %s followed by 43 canonical base64url characters", serverflags.AdminToken.Name(), fencetoken.StaticPrefix))
+		digest, err := fencetoken.ParseStaticToken(raw)
+		if err != nil {
+			return server.NewStartupError(fmt.Errorf("parse %s: %w", serverflags.AdminToken.Name(), err))
 		}
-		configuredAdmin = opt.Some(fencetoken.NewBearerSecret(raw))
+		configuredAdmin = opt.Some(digest)
 	}
 	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
 	if err != nil {
@@ -121,10 +116,11 @@ func Run(ctx context.Context, d server.Deps) error {
 	n.RegisterCatalogObserver(sessions)
 	lead, err := n.Lead(ctx)
 	if err == nil {
-		if berr := n.BootstrapAdmin(ctx, d.AuthEnabled, configuredAdmin); berr != nil {
+		if berr := n.BootstrapAdmin(ctx, configuredAdmin); berr != nil {
 			if ctx.Err() != nil && errors.Is(berr, ctx.Err()) || halt.Fatal(berr) {
 				err = srv.StopStarting(ctx, berr)
 			} else {
+				setOnSpace(nil)
 				if cerr := srv.Close(); cerr != nil {
 					berr = errors.Join(berr, cerr)
 				}
@@ -140,7 +136,9 @@ func Run(ctx context.Context, d server.Deps) error {
 				return server.NewStartupError(berr)
 			}
 		} else {
-			sessions.SeedSnapshot(n.AuthSnapshot())
+			if snap, ok := n.AuthSnapshot(); ok {
+				sessions.SeedSnapshot(snap)
+			}
 			srv.Attach(lead, n.Delivery(), n, n)
 			err = srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		}
@@ -169,7 +167,7 @@ func openNode(ctx context.Context, d server.Deps, fsys vfs.FS, reg *metrics.Regi
 	n, err := node.Open(node.Options{
 		FS: fsys, Dir: d.Config.DataDir, InMemory: d.Config.InMemory,
 		Clock: d.Clock, Metrics: reg, Stop: d.Halt.Stop, MemoryBudget: d.MemoryLimit, MemoryLimit: d.MemoryLimit,
-		Executor: ex, Logger: d.Logger, AuthEnabled: d.AuthEnabled,
+		Executor: ex, Logger: d.Logger, AuthEnabled: d.Config.Auth,
 	})
 	if err != nil {
 		if halt.Fatal(err) {

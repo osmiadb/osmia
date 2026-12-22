@@ -122,8 +122,8 @@ func TestRegisterStreamReverifiesUnderMutexAndSeedDoesNotOverwrite(t *testing.T)
 	} else {
 		assertDBReason(t, err, reasons.PermissionDenied)
 	}
-	if r.ActiveCount() != 0 {
-		t.Fatalf("ActiveCount = %d, want 0", r.ActiveCount())
+	if r.activeCount() != 0 {
+		t.Fatalf("activeCount = %d, want 0", r.activeCount())
 	}
 }
 
@@ -173,13 +173,13 @@ func TestOnCatalogAppliedEvictsInvalidatedAndRevokedStreams(t *testing.T) {
 	}
 	assertDBReason(t, dropErr, reasons.Unauthenticated)
 	assertDBReason(t, revokeErr, reasons.PermissionDenied)
-	if r.ActiveCount() != 1 {
-		t.Fatalf("ActiveCount = %d, want 1", r.ActiveCount())
+	if r.activeCount() != 1 {
+		t.Fatalf("activeCount = %d, want 1", r.activeCount())
 	}
 	unregKeep()
 	unregKeep()
-	if r.ActiveCount() != 0 {
-		t.Fatalf("ActiveCount after double unregister = %d, want 0", r.ActiveCount())
+	if r.activeCount() != 0 {
+		t.Fatalf("activeCount after double unregister = %d, want 0", r.activeCount())
 	}
 }
 
@@ -213,8 +213,109 @@ func TestExpiryTaskEvictsAtExactTimestamp(t *testing.T) {
 		}
 		backgroundtest.RunFor(t, ex, clk, time.Nanosecond)
 		assertDBReason(t, evicted, reasons.Unauthenticated)
-		if r.ActiveCount() != 0 {
-			t.Fatalf("ActiveCount after expiry = %d, want 0", r.ActiveCount())
+		if r.activeCount() != 0 {
+			t.Fatalf("activeCount after expiry = %d, want 0", r.activeCount())
+		}
+	})
+}
+
+func TestRegisterStreamDuringExpireAtSchedulesNewExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, clk)
+		now := clk.Now()
+		p1, te1 := makePrincipal(t, 1, "p1", 1, authz.RoleAdmin(), opt.Some(now.Add(time.Minute)))
+		p2, te2 := makePrincipal(t, 2, "p2", 1, authz.RoleAdmin(), opt.Some(now.Add(2*time.Minute)))
+		_, te3 := makePrincipal(t, 3, "p3", 1, authz.RoleAdmin(), opt.Some(now.Add(10*time.Minute)))
+
+		r := New(clk)
+		r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{1: te1, 2: te2, 3: te3}})
+		r.Start(ex, func(err error) { t.Errorf("unexpected task failure: %v", err) })
+		defer func() {
+			if err := r.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+
+		// Subcase A: heap becomes empty while ExpireAt runs p1's eviction callback.
+		var (
+			evicted1, evicted2 error
+			unreg2             func()
+		)
+		unreg1, err := r.RegisterStream(p1, now, func(e error) {
+			evicted1 = e
+			var rerr error
+			unreg2, rerr = r.RegisterStream(p2, clk.Now(), func(e2 error) { evicted2 = e2 }, nil)
+			if rerr != nil {
+				t.Errorf("RegisterStream(p2 during ExpireAt): %v", rerr)
+			}
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unreg1()
+
+		backgroundtest.RunFor(t, ex, clk, time.Minute)
+		assertDBReason(t, evicted1, reasons.Unauthenticated)
+		if unreg2 == nil {
+			t.Fatal("p2 was not registered during ExpireAt")
+		}
+		defer unreg2()
+		if evicted2 != nil {
+			t.Fatalf("p2 evicted early: %v", evicted2)
+		}
+
+		backgroundtest.RunFor(t, ex, clk, time.Minute-time.Nanosecond)
+		if evicted2 != nil {
+			t.Fatalf("p2 evicted before expiry: %v", evicted2)
+		}
+		backgroundtest.RunFor(t, ex, clk, time.Nanosecond)
+		assertDBReason(t, evicted2, reasons.Unauthenticated)
+
+		// Subcase B: later entry p3 remains in heap when earlier p2 is registered during p1's eviction.
+		base := clk.Now()
+		p1b, te1b := makePrincipal(t, 1, "p1", 1, authz.RoleAdmin(), opt.Some(base.Add(time.Minute)))
+		p2b, te2b := makePrincipal(t, 2, "p2", 1, authz.RoleAdmin(), opt.Some(base.Add(2*time.Minute)))
+		p3b, te3b := makePrincipal(t, 3, "p3", 1, authz.RoleAdmin(), opt.Some(base.Add(10*time.Minute)))
+		r.OnCatalogApplied(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{1: te1b, 2: te2b, 3: te3b}}, 2, base)
+
+		var (
+			ev1b, ev2b, ev3b error
+			unreg2b          func()
+		)
+		unreg3b, err := r.RegisterStream(p3b, base, func(e error) { ev3b = e }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unreg3b()
+		unreg1b, err := r.RegisterStream(p1b, base, func(e error) {
+			ev1b = e
+			var rerr error
+			unreg2b, rerr = r.RegisterStream(p2b, clk.Now(), func(e2 error) { ev2b = e2 }, nil)
+			if rerr != nil {
+				t.Errorf("RegisterStream(p2b during ExpireAt): %v", rerr)
+			}
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unreg1b()
+
+		backgroundtest.RunFor(t, ex, clk, time.Minute)
+		assertDBReason(t, ev1b, reasons.Unauthenticated)
+		if unreg2b == nil {
+			t.Fatal("p2b was not registered during ExpireAt")
+		}
+		defer unreg2b()
+		backgroundtest.RunFor(t, ex, clk, time.Minute)
+		assertDBReason(t, ev2b, reasons.Unauthenticated)
+		if ev3b != nil {
+			t.Fatalf("p3b evicted before 10m: %v", ev3b)
+		}
+		backgroundtest.RunFor(t, ex, clk, 8*time.Minute)
+		assertDBReason(t, ev3b, reasons.Unauthenticated)
+		if r.activeCount() != 0 {
+			t.Fatalf("activeCount = %d, want 0", r.activeCount())
 		}
 	})
 }

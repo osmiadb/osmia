@@ -41,7 +41,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	ctx, ts := s.conns.AttachTx(ctx)
 	defer ts.Cancel(nil)
 	if p, ok := principalFromContext(ctx); ok {
-		unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), ts.Evict, auth.AuthorizeUnscopedAdmin)
+		unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(ts), auth.AuthorizeUnscopedAdmin)
 		if err != nil {
 			return err
 		}
@@ -61,6 +61,11 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return err
 	}
 	if b.Tenant, err = requestTenant(ctx, l, rawTenant, "BeginTx"); err != nil {
+		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
+			if cause := ts.EvictErr(); cause != nil {
+				return cause
+			}
+		}
 		return err
 	}
 	if cause := ts.EvictErr(); cause != nil {
@@ -98,7 +103,12 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	return sendTx(ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{}}})
 }
 
-func sendTx(ts *conns.Stream, stream osmiav1connect.DatabaseServiceTransactionServerStream, msg *osmiav1.TransactionResponse) error {
+type txStream interface {
+	Receive() (*osmiav1.TransactionRequest, error)
+	Send(*osmiav1.TransactionResponse) error
+}
+
+func sendTx(ts *conns.Stream, stream txStream, msg *osmiav1.TransactionResponse) error {
 	if err := ts.BeginSend(); err != nil {
 		return err
 	}
@@ -148,7 +158,7 @@ func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.Database
 
 // runSteps runs in tx each statement that the client sends on the stream,
 // and sends its result. It returns how the client ends the transaction.
-func runSteps(ts *conns.Stream, stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *queryprocessor.Interactive) (queryprocessor.End, error) {
+func runSteps(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 	for {
 		msg, err := stream.Receive()
 		if cause := ts.EvictErr(); cause != nil {
@@ -181,7 +191,7 @@ func runSteps(ts *conns.Stream, stream osmiav1connect.DatabaseServiceTransaction
 }
 
 // runStep runs the statement st in tx, and sends its result.
-func runStep(ts *conns.Stream, stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *queryprocessor.Interactive, st *osmiav1.SqlStep) error {
+func runStep(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive, st *osmiav1.SqlStep) error {
 	step, err := toStep(st, dberr.Sprintf("the statement"))
 	if err != nil {
 		return err

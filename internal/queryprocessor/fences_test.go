@@ -592,13 +592,13 @@ func staticTokenDataTxCap(t *testing.T, tn tenant.Key, name string, seed byte) a
 		Generation: 1,
 		CreatedAt:  time.Unix(1, 0),
 	}}
-	p, err := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
-	if err != nil {
-		t.Fatal(err)
+	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
+	if af != nil {
+		t.Fatal(af)
 	}
-	lp, err := auth.VerifyLiveCredential(p, time.Unix(2, 0), snap)
-	if err != nil {
-		t.Fatal(err)
+	lp, af := auth.VerifyLiveCredential(p, time.Unix(2, 0), snap)
+	if af != nil {
+		t.Fatal(af)
 	}
 	dc, err := auth.AuthorizeDataTx(lp, tn)
 	if err != nil {
@@ -626,9 +626,9 @@ func jwtDataTxCap(t *testing.T, tn tenant.Key, issuer, subject string) auth.Data
 	if err != nil {
 		t.Fatal(err)
 	}
-	lp, err := auth.VerifyLiveCredential(p, time.Unix(2, 0), fenceTestAuthSnapshot{})
-	if err != nil {
-		t.Fatal(err)
+	lp, af := auth.VerifyLiveCredential(p, time.Unix(2, 0), fenceTestAuthSnapshot{})
+	if af != nil {
+		t.Fatal(af)
 	}
 	dc, err := auth.AuthorizeDataTx(lp, tn)
 	if err != nil {

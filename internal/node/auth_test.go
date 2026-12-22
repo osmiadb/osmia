@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 type observedCatalog struct {
@@ -576,5 +579,196 @@ func assertNodeReason(t *testing.T, what string, err error, want reasons.Error) 
 	t.Helper()
 	if got := reasonOf(err); got != want {
 		t.Fatalf("%s = %v, want %v", what, err, want)
+	}
+}
+
+func TestWriteAdminTokenFileOrderAndFailurePropagation(t *testing.T) {
+	const (
+		dir   = "data"
+		raw   = "osmia_tok_SECRET_VALUE_MUST_NOT_APPEAR_IN_ANY_ERROR"
+		token = raw
+	)
+	path := filepath.Join(dir, AdminTokenFileName)
+	tmpPath := path + ".tmp"
+
+	// Verify exact atomic-write sequence and stale .tmp removal.
+	mem := vfs.NewMem()
+	if err := mem.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := mem.Create(tmpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var ops []string
+	rec := &vfstest.HookFS{
+		Base: mem,
+		OnRemove: func(base vfs.FS, name string) error {
+			ops = append(ops, "remove:"+name)
+			return base.Remove(name)
+		},
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			ops = append(ops, "create:"+name)
+			f, err := base.Create(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{
+				Base: f,
+				OnWrite: func(bf vfs.File, p []byte) (int, error) {
+					ops = append(ops, "write:"+name)
+					return bf.Write(p)
+				},
+				OnSync: func(bf vfs.File) error {
+					ops = append(ops, "file.sync:"+name)
+					return bf.Sync()
+				},
+				OnClose: func(bf vfs.File) error {
+					ops = append(ops, "file.close:"+name)
+					return bf.Close()
+				},
+			}, nil
+		},
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			ops = append(ops, "rename:"+oldname+"->"+newname)
+			return base.Rename(oldname, newname)
+		},
+		OnOpenDir: func(base vfs.FS, name string) (vfs.Dir, error) {
+			ops = append(ops, "opendir:"+name)
+			d, err := base.OpenDir(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookDir{
+				Base: d,
+				OnSync: func(bd vfs.Dir) error {
+					ops = append(ops, "dir.sync:"+name)
+					return bd.Sync()
+				},
+				OnClose: func(bd vfs.Dir) error {
+					ops = append(ops, "dir.close:"+name)
+					return bd.Close()
+				},
+			}, nil
+		},
+	}
+	if err := writeAdminTokenFile(rec, dir, path, token); err != nil {
+		t.Fatalf("writeAdminTokenFile: %v", err)
+	}
+	wantOps := []string{
+		"remove:" + tmpPath,
+		"create:" + tmpPath,
+		"write:" + tmpPath,
+		"file.sync:" + tmpPath,
+		"file.close:" + tmpPath,
+		"rename:" + tmpPath + "->" + path,
+		"opendir:" + dir,
+		"dir.sync:" + dir,
+		"dir.close:" + dir,
+	}
+	if !slices.Equal(ops, wantOps) {
+		t.Fatalf("writeAdminTokenFile ops =\n%v\nwant\n%v", ops, wantOps)
+	}
+	gotBytes, err := vfs.ReadFile(mem, path)
+	if err != nil || string(gotBytes) != token {
+		t.Fatalf("written admin token = (%q, %v), want (%q, nil)", string(gotBytes), err, token)
+	}
+
+	// Verify failure propagation at every atomic-write step and .tmp cleanup on
+	// write/sync/close/rename failures.
+	for _, failAt := range []string{"remove", "create", "write", "file.sync", "file.close", "rename", "opendir", "dir.sync", "dir.close"} {
+		t.Run("fail_"+failAt, func(t *testing.T) {
+			base := vfs.NewMem()
+			if err := base.Mkdir(dir); err != nil {
+				t.Fatal(err)
+			}
+			injected := errors.New("injected " + failAt + " error")
+			hook := &vfstest.HookFS{
+				Base: base,
+				OnRemove: func(b vfs.FS, name string) error {
+					if failAt == "remove" {
+						return injected
+					}
+					return b.Remove(name)
+				},
+				OnCreate: func(b vfs.FS, name string) (vfs.File, error) {
+					if failAt == "create" {
+						return nil, injected
+					}
+					f, err := b.Create(name)
+					if err != nil {
+						return nil, err
+					}
+					return &vfstest.HookFile{
+						Base: f,
+						OnWrite: func(bf vfs.File, p []byte) (int, error) {
+							if failAt == "write" {
+								return 0, injected
+							}
+							return bf.Write(p)
+						},
+						OnSync: func(bf vfs.File) error {
+							if failAt == "file.sync" {
+								return injected
+							}
+							return bf.Sync()
+						},
+						OnClose: func(bf vfs.File) error {
+							cerr := bf.Close()
+							if failAt == "file.close" {
+								return errors.Join(injected, cerr)
+							}
+							return cerr
+						},
+					}, nil
+				},
+				OnRename: func(b vfs.FS, oldname, newname string) error {
+					if failAt == "rename" {
+						return injected
+					}
+					return b.Rename(oldname, newname)
+				},
+				OnOpenDir: func(b vfs.FS, name string) (vfs.Dir, error) {
+					if failAt == "opendir" {
+						return nil, injected
+					}
+					d, err := b.OpenDir(name)
+					if err != nil {
+						return nil, err
+					}
+					return &vfstest.HookDir{
+						Base: d,
+						OnSync: func(bd vfs.Dir) error {
+							if failAt == "dir.sync" {
+								return injected
+							}
+							return bd.Sync()
+						},
+						OnClose: func(bd vfs.Dir) error {
+							cerr := bd.Close()
+							if failAt == "dir.close" {
+								return errors.Join(injected, cerr)
+							}
+							return cerr
+						},
+					}, nil
+				},
+			}
+			err := writeAdminTokenFile(hook, dir, path, token)
+			if !errors.Is(err, injected) {
+				t.Fatalf("writeAdminTokenFile(%s failure) = %v, want %v", failAt, err, injected)
+			}
+			if strings.Contains(err.Error(), token) {
+				t.Fatalf("error leaked token value: %v", err)
+			}
+			if failAt == "write" || failAt == "file.sync" || failAt == "file.close" || failAt == "rename" {
+				if _, serr := base.Stat(tmpPath); serr == nil {
+					t.Fatalf("stale temp file %s remained after %s failure", tmpPath, failAt)
+				}
+			}
+		})
 	}
 }

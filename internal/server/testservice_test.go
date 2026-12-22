@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 )
 
 // recordedTransitions records the times of the calls of AdvanceTransitions,
@@ -34,7 +35,7 @@ func (r *recordedTransitions) AdvanceTransitions(_ context.Context, now time.Tim
 func TestAdvanceClockRunsTheTransitionsOfTheNode(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: nil, Conns: conns.New()})
-	s := newTestService(Deps{Clock: clk}, gate, nil)
+	s := newTestService(Deps{Clock: clk}, gate, session.New(clk))
 	req := &osmiav1.AdvanceClockRequest{Delta: durationpb.New(time.Hour)}
 	if _, err := s.AdvanceClock(t.Context(), req); err != nil {
 		t.Fatalf("AdvanceClock before the node leads: %v", err)
@@ -60,7 +61,7 @@ func TestAdvanceClockRunsTheTransitionsOfTheNode(t *testing.T) {
 func TestFreezeClockRunsTheTransitionsAtTheTimeAtWhichTheClockStands(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: nil, Conns: conns.New()})
-	s := newTestService(Deps{Clock: clk}, gate, nil)
+	s := newTestService(Deps{Clock: clk}, gate, session.New(clk))
 	rec := &recordedTransitions{}
 	gate.Attach(nil, nil, rec, nil)
 	frozen, err := s.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})

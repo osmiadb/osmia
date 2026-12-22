@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // consumerDLQ decides dead-letter queue writes, redrives, deletes, and size,
@@ -21,11 +22,20 @@ type consumerDLQ struct {
 	holds *consumerHolds
 }
 
+// dlqEvictPrefetch says whether the caller already ran shard-wide eviction
+// prefetch for the current batch.
+type dlqEvictPrefetch uint8
+
+const (
+	evictPrefetchHere dlqEvictPrefetch = iota
+	evictPrefetchedByBatch
+)
+
 // toDLQ moves the event id of t, a tenant of c, in process in the band b
 // with the record f, to the DLQ of c. The DLQ holds its position: an event
 // of the band out of the Stream holds it already. An event of a Queue
 // leaves the Queue.
-func (d *consumerDLQ) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, reason consumerkey.DeadLetterReason) kvstage.Step[struct{}] {
+func (d *consumerDLQ) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, reason consumerkey.DeadLetterReason, prefetch dlqEvictPrefetch) kvstage.Step[struct{}] {
 	if _, ab, ok := d.core.removeActive(c, t, b, id, f).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
@@ -63,7 +73,7 @@ func (d *consumerDLQ) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.Consume
 		return kvstage.Fault[struct{}](err)
 	}
 	c.counts.deadLettered(reason)
-	return d.enforceDLQLimits(c, t)
+	return d.enforceDLQLimits(c, t, prefetch)
 }
 
 // deadLettered counts one more event that moved to the DLQ for reason.
@@ -84,12 +94,12 @@ func (n *ConsumerCounts) deadLettered(reason consumerkey.DeadLetterReason) {
 // t alone, and then the dead_letter_max_size of the shard, which deletes the
 // oldest events of every tenant. The two delete at most maxConsumerChanges
 // events together.
-func (d *consumerDLQ) enforceDLQLimits(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
+func (d *consumerDLQ) enforceDLQLimits(c *runConsumer, t *runCTenant, prefetch dlqEvictPrefetch) kvstage.Step[struct{}] {
 	n, ab, ok := d.enforceTenantDLQSize(c, t, maxConsumerChanges).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	return d.enforceDLQSize(c, maxConsumerChanges-n)
+	return d.enforceDLQSize(c, maxConsumerChanges-n, prefetch)
 }
 
 // putDeadLetter writes the event id of t, a tenant of c, with the record rec
@@ -292,13 +302,25 @@ func (d *consumerDLQ) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Ke
 // that the limits of the DLQ count (keyspace.ConsumerShardMeta.HeldBytes)
 // fit its dead_letter_max_size, at most limit of them. The events that came
 // back from the DLQ are not settled, so the limit deletes none of them.
-func (d *consumerDLQ) enforceDLQSize(c *runConsumer, limit int) kvstage.Step[struct{}] {
+func (d *consumerDLQ) enforceDLQSize(c *runConsumer, limit int, prefetch dlqEvictPrefetch) kvstage.Step[struct{}] {
 	if defectOn(defectIgnoresDLQMaxSize) {
 		return kvstage.Ready(struct{}{})
 	}
+	most, ok := c.def.DeadLetterMaxSize.Get()
+	if !ok || c.meta.ShardDLQCount == 0 || c.meta.HeldBytes() <= most {
+		return kvstage.Ready(struct{}{})
+	}
+	if limit <= 0 {
+		d.core.setMore(true)
+		return kvstage.Ready(struct{}{})
+	}
+	if prefetch == evictPrefetchHere {
+		if _, ab, ok := d.prefetchShardEvictions(c, limit, opt.None[ids.EpochMicros](), opt.Some(c.meta.HeldBytes()-most)).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+	}
 	over := func() bool {
-		most, ok := c.def.DeadLetterMaxSize.Get()
-		return ok && c.meta.ShardDLQCount > 0 && c.meta.HeldBytes() > most
+		return c.meta.ShardDLQCount > 0 && c.meta.HeldBytes() > most
 	}
 	for n := 0; over(); n++ {
 		if n == limit {
@@ -329,6 +351,11 @@ func (d *consumerDLQ) enforceDLQAge(c *runConsumer, limit int) kvstage.Step[stru
 		return kvstage.Ready(struct{}{})
 	}
 	cutoff := d.core.now.Sub(maxAge)
+	if limit > 0 {
+		if _, ab, ok := d.prefetchShardEvictions(c, limit, opt.Some(cutoff), opt.None[uint64]()).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+	}
 	for n := 0; ; n++ {
 		fkv, ab, ok := d.core.kv.First(c.dlq.age).Unwrap()
 		if !ok {
@@ -589,7 +616,7 @@ func (d *consumerDLQ) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.Step
 	if err := d.putDeadLetter(c, t, ev.EventID, rec); err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	return d.enforceDLQLimits(c, t)
+	return d.enforceDLQLimits(c, t, evictPrefetchHere)
 }
 
 // deleteDLQ deletes the events of op from the DLQ, as one DELETE FROM
@@ -618,67 +645,4 @@ func (d *consumerDLQ) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) kvstage.Step
 	d.core.putMeta(c)
 	d.core.putCStats(c, t)
 	return kvstage.Ready(struct{}{})
-}
-
-// prefetchHolds reads the keys that moveHold or release read for the
-// events of the DLQ of t, a tenant of c, with the keys and the values of
-// kvs: the counts of each position, whether the Stream has the event, and,
-// when free is true, whether another Consumer holds it. It reads every key
-// before it returns, as deadLetters does.
-func (d *consumerDLQ) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitrequest.KeyValue, free bool) kvstage.Step[struct{}] {
-	var g kvstage.PreloadGather
-	look := func(key []byte, err error) kvstage.Step[struct{}] {
-		if err != nil {
-			return kvstage.Fault[struct{}](err)
-		}
-		if _, ab, ok := kvstage.Gather(&g, d.core.kv.Lookup(key)); !ok && ab.IsFault() {
-			return ab.Into[struct{}]()
-		}
-		return kvstage.Ready(struct{}{})
-	}
-	for _, kv := range kvs {
-		if kv.Key == nil {
-			continue
-		}
-		rec, err := consumerkey.DecodeConsumerDeadLetter(kv.Value)
-		if err != nil {
-			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
-		}
-		key, err := consumerkey.ConsumerHeldPosKey(c.id, t.tenant, consumerkey.HeldByDLQ, rec.Event.Pos)
-		if _, ab, ok := look(key, err).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		key, err = consumerkey.ConsumerHeldPosKey(c.id, t.tenant, consumerkey.HeldByOutOfStream, rec.Event.Pos)
-		if _, ab, ok := look(key, err).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		if c.def.IsQueue {
-			continue
-		}
-		key, err = streamkey.StreamBySeqKey(c.def.Stream, t.tenant, rec.Event.Seq)
-		if _, ab, ok := look(key, err).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		if !free {
-			continue
-		}
-		consumers, _ := d.core.set.Stream(c.def.Stream)
-		for _, id := range consumers {
-			if id == c.id {
-				continue
-			}
-			if _, ab, ok := look(consumerkey.ConsumerShardMetaKey(id), nil).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-			key, err = consumerkey.ConsumerHeldPosKey(id, t.tenant, consumerkey.HeldByDLQ, rec.Event.Pos)
-			if _, ab, ok := look(key, err).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-			key, err = consumerkey.ConsumerHeldPosKey(id, t.tenant, consumerkey.HeldByOutOfStream, rec.Event.Pos)
-			if _, ab, ok := look(key, err).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-		}
-	}
-	return g.Done()
 }

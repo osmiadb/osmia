@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -599,4 +600,74 @@ func TestAPassThatForgetsTheSummaryTriesTheGroupsThatItHeldBack(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestReceiverDiskFullHoldsDeliverAndRecoveryResumes verifies that DISK_FULL on
+// a receiver holds OutboxDeliver with last_error_reason = "DISK_FULL", leaves
+// cleanup ops allowed as DiskFullAllowInternal, and resumes immediately with
+// zero loss and zero duplicates once diskMon transitions full -> false.
+func TestReceiverDiskFullHoldsDeliverAndRecoveryResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		disk := newTestDiskFS(1 << 40)
+		n := leadNode(t, withExecutor(t, Options{FS: disk, Dir: "data", Clock: vc}))
+		vc.Freeze()
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		a, b := ts[0], ts[1]
+
+		// First deliver and retire one batch so we verify Retire/Ack/Sweep stay internal during DISK_FULL.
+		firstIDs := emitAsync(t, n, a, events, b, 'f', 1)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, firstIDs)
+
+		// Pause outbox, emit a second batch while disk has room, then enter DISK_FULL before resuming.
+		if err := commitOutboxPaused(t.Context(), n, true); err != nil {
+			t.Fatal(err)
+		}
+		heldIDs := emitAsync(t, n, a, events, b, 'h', 3)
+		n.o.Executor.RunUntilQuiet()
+		stop := uint64(n.diskMon.StopBytes())
+		disk.avail.Store(stop - 1)
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		if !n.diskMon.IsDiskFull() {
+			t.Fatal("expected node to enter DISK_FULL")
+		}
+		if err := commitOutboxPaused(t.Context(), n, false); err != nil {
+			t.Fatal(err)
+		}
+		n.outbox.WakeRetry()
+		n.o.Executor.RunUntilQuiet()
+
+		sender := shardOf(n, a)
+		g := outboxkey.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: events.id}
+		reason, ok := n.outbox.LastError(sender.id, g)
+		if !ok || reason != reasons.DiskFull.Reason() {
+			t.Fatalf("LastError = (%q, %t), want (%q, true)", reason, ok, reasons.DiskFull.Reason())
+		}
+		checkStored(t, n, events, b, firstIDs)
+
+		// Cleanup ops (e.g. RetireDedup) remain allowed while DISK_FULL is active.
+		if err := n.outbox.Transport().Retire(t.Context(), tenantOf(b), firstIDs, vc.Now().Add(time.Microsecond)); err != nil {
+			t.Fatalf("Retire during DISK_FULL failed: %v", err)
+		}
+
+		// Recovery transitions full -> false and wakes held delivery via WakeAllDiskRecovered without clock advance.
+		disk.avail.Store(stop + (1 << 30))
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		if n.diskMon.IsDiskFull() {
+			t.Fatal("expected node to exit DISK_FULL")
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		want := append(slices.Clone(firstIDs), heldIDs...)
+		checkStored(t, n, events, b, want)
+		if _, ok := n.outbox.LastError(sender.id, g); ok {
+			t.Fatal("expected LastError to be cleared after delivery resumed")
+		}
+	})
 }

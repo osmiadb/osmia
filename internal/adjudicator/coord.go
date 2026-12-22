@@ -218,6 +218,13 @@ func (r *runCoord) outboxDiscarded() uint64 {
 	return r.ob.Discarded()
 }
 
+func (r *runCoord) outboxSweepNext() opt.Val[[]byte] {
+	if r.ob == nil {
+		return opt.None[[]byte]()
+	}
+	return r.ob.SweepNext()
+}
+
 func (r *runCoord) outboxDiscardCause() string {
 	if r.ob == nil {
 		return ""
@@ -610,8 +617,8 @@ func (o *opRun) VisitOutboxRecordCutoff(op commitrequest.OutboxRecordCutoff) err
 	return o.set(o.r.ob.RecordCutoff(op))
 }
 
-func (o *opRun) VisitOutboxSweep(commitrequest.OutboxSweep) error {
-	return o.set(o.r.ob.Sweep())
+func (o *opRun) VisitOutboxSweep(op commitrequest.OutboxSweep) error {
+	return o.set(o.r.ob.Sweep(op))
 }
 
 func (o *opRun) VisitTenantPurge(op commitrequest.TenantPurge) error {

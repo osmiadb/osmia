@@ -131,6 +131,7 @@ type Decider struct {
 	delivered, discarded uint64
 	cause                string
 	more                 bool
+	sweepNext            opt.Val[[]byte]
 	// retire holds, by the tenant part of each receiver, the IDs of the
 	// events of the run whose records the receiver retires, in the order
 	// of the receivers in retireOrder.
@@ -163,6 +164,9 @@ func (d *Decider) DiscardCause() string { return d.cause }
 
 // More reports whether the run left follow-up work for the same operation.
 func (d *Decider) More() bool { return d.more }
+
+// SweepNext returns the continuation key for the next partial-hour OutboxSweep.
+func (d *Decider) SweepNext() opt.Val[[]byte] { return d.sweepNext }
 
 // UsesOutbox reports whether op reads or writes outbox state: an outbox
 // operation or a TenantPurge.

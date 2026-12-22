@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -332,9 +333,44 @@ chunks:
 	return kvstage.Ready(struct{}{})
 }
 
-// Sweep deletes expired retired_dedup records, payloads of empty past hours,
-// and dead payload runs of sufficiently old hours with live events.
-func (d *Decider) Sweep() kvstage.Step[struct{}] {
+// partialSweepResult is the remaining range budget and optional continuation
+// key returned by sweepPartial.
+type partialSweepResult struct {
+	left int
+	next opt.Val[[]byte]
+}
+
+// cloneOptBytes returns a cloned copy of v when Some, preserving None.
+func cloneOptBytes(v opt.Val[[]byte]) opt.Val[[]byte] {
+	if b, ok := v.Get(); ok {
+		return opt.Some(bytes.Clone(b))
+	}
+	return opt.None[[]byte]()
+}
+
+// retiredElapsed returns the elapsed duration from the start of oldestHour to
+// now, clamped to [0, math.MaxInt64].
+func retiredElapsed(now ids.EpochMicros, oldestHour outboxkey.HourBucket) time.Duration {
+	if oldestHour >= math.MaxInt64/outboxkey.MicrosPerHour {
+		return 0
+	}
+	origin := ids.EpochMicros(int64(oldestHour) * outboxkey.MicrosPerHour)
+	if now <= origin {
+		return 0
+	}
+	diff := now - origin
+	const maxMicros = math.MaxInt64 / int64(time.Microsecond)
+	if diff >= ids.EpochMicros(maxMicros) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(diff) * time.Microsecond
+}
+
+// Sweep deletes expired retired_dedup records (carrying the oldest swept
+// retirement bucket's elapsed age), payloads of empty past hours, and dead
+// payload runs of sufficiently old hours with live events starting from
+// op.PartialFrom.
+func (d *Decider) Sweep(op commitrequest.OutboxSweep) kvstage.Step[struct{}] {
 	now, ok := outboxkey.OutboxHour(d.now)
 	if !ok {
 		return kvstage.Fault[struct{}](fmt.Errorf("the commit time %d is before the Unix epoch, and a sweep of EMIT ASYNC INTO takes a later one", d.now))
@@ -348,7 +384,16 @@ func (d *Decider) Sweep() kvstage.Step[struct{}] {
 			return ab.Into[struct{}]()
 		}
 		if len(first) > 0 {
-			d.stage.TruncateRange(keyspace.Span{Start: first[0].Key, End: end})
+			if left == 0 {
+				d.more = true
+				d.sweepNext = cloneOptBytes(op.PartialFrom)
+				return kvstage.Ready(struct{}{})
+			}
+			oldestHour, _, _, err := outboxkey.DecodeRetiredDedupKey(first[0].Key)
+			if err != nil {
+				return kvstage.Fault[struct{}](err)
+			}
+			d.stage.TruncateRangeElapsed(keyspace.Span{Start: first[0].Key, End: end}, retiredElapsed(d.now, oldestHour))
 			left--
 		}
 	}
@@ -372,6 +417,7 @@ func (d *Decider) Sweep() kvstage.Step[struct{}] {
 		switch {
 		case n == 0 && left == 0:
 			d.more = true
+			d.sweepNext = cloneOptBytes(op.PartialFrom)
 			return kvstage.Ready(struct{}{})
 		case n == 0:
 			d.stage.TruncateRange(outboxkey.OutboxPayloadGroupSpan(uint64(k.Hour)))
@@ -381,82 +427,112 @@ func (d *Decider) Sweep() kvstage.Step[struct{}] {
 			partial = append(partial, k.Hour)
 		}
 	}
+	curFrom := op.PartialFrom
 	for _, hour := range partial {
+		bucket := outboxkey.OutboxPayloadGroupSpan(uint64(hour))
+		start := bucket.Start
+		if fromKey, hasFrom := curFrom.Get(); hasFrom {
+			if bytes.Compare(fromKey, bucket.End) >= 0 {
+				continue
+			}
+			if bytes.Compare(fromKey, start) > 0 {
+				start = fromKey
+			}
+		}
 		if left == 0 {
+			d.more = true
+			d.sweepNext = opt.Some(bytes.Clone(start))
 			return kvstage.Ready(struct{}{})
 		}
-		var ab kvstage.Abort
-		left, ab, ok = d.sweepPartial(hour, left).Unwrap()
+		var res partialSweepResult
+		res, ab, ok = d.sweepPartial(hour, left, start).Unwrap()
 		if !ok {
 			return ab.Into[struct{}]()
 		}
+		left = res.left
+		if res.next.IsSome() {
+			d.more = true
+			d.sweepNext = cloneOptBytes(res.next)
+			return kvstage.Ready(struct{}{})
+		}
+		curFrom = opt.None[[]byte]()
 	}
+	d.sweepNext = opt.None[[]byte]()
 	return kvstage.Ready(struct{}{})
 }
 
-// sweepPartial deletes up to left dead payload ranges inside hour.
-func (d *Decider) sweepPartial(hour outboxkey.HourBucket, left int) kvstage.Step[int] {
+// sweepPartial deletes up to left dead payload ranges inside hour at or after
+// start. When left reaches 0 with gaps remaining, next holds the resume key.
+func (d *Decider) sweepPartial(hour outboxkey.HourBucket, left int, start []byte) kvstage.Step[partialSweepResult] {
 	if hour >= math.MaxInt64/outboxkey.MicrosPerHour {
-		return kvstage.Ready(left)
+		return kvstage.Ready(partialSweepResult{left: left})
 	}
 	end := ids.EpochMicros(int64(hour+1) * outboxkey.MicrosPerHour)
 	ages, ab, ok := d.obScanAll(keyspace.Span{Start: outboxkey.OutboxGroupAgeSpan().Start, End: outboxkey.OutboxGroupAgeFrom(end)}).Unwrap()
 	if !ok {
-		return ab.Into[int]()
+		return ab.Into[partialSweepResult]()
 	}
 	var live []keyspace.Span
 	var g kvstage.PreloadGather
 	for _, kv := range ages {
 		k, err := outboxkey.DecodeOutboxShardMetaKey(kv.Key)
 		if err != nil {
-			return kvstage.Fault[int](err)
+			return kvstage.Fault[partialSweepResult](err)
 		}
 		span, err := outboxkey.OutboxPayloadGroupHourSpan(hour, k.Group)
 		if err != nil {
-			return kvstage.Fault[int](err)
+			return kvstage.Fault[partialSweepResult](err)
 		}
 		if h, _ := outboxkey.OutboxHour(k.OldestMicros); h == hour {
 			entries, err := outboxkey.OutboxEntrySpan(k.Group)
 			if err != nil {
-				return kvstage.Fault[int](err)
+				return kvstage.Fault[partialSweepResult](err)
 			}
 			head, _, step := d.obScan(entries, 1)
 			if _, ab, ok := kvstage.Gather(&g, step); !ok {
 				if ab.IsFault() {
-					return ab.Into[int]()
+					return ab.Into[partialSweepResult]()
 				}
 				continue
 			}
 			if len(head) == 0 {
-				return kvstage.Fault[int](errors.New("a group of the outbox by the commit time of its oldest event has no event"))
+				return kvstage.Fault[partialSweepResult](errors.New("a group of the outbox by the commit time of its oldest event has no event"))
 			}
 			hk, err := outboxkey.DecodeOutboxMetaKey(head[0].Key)
 			if err != nil {
-				return kvstage.Fault[int](err)
+				return kvstage.Fault[partialSweepResult](err)
 			}
 			if span.Start, err = outboxkey.OutboxPayloadKey(hour, k.Group, hk.Pos); err != nil {
-				return kvstage.Fault[int](err)
+				return kvstage.Fault[partialSweepResult](err)
 			}
 		}
 		live = append(live, span)
 	}
 	if _, ab, ok := g.Done().Unwrap(); !ok {
-		return ab.Into[int]()
+		return ab.Into[partialSweepResult]()
 	}
 	slices.SortFunc(live, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
 	bucket := outboxkey.OutboxPayloadGroupSpan(uint64(hour))
-	from := bucket.Start
+	from := start
+	var resume []byte
 	for _, l := range append(live, keyspace.Span{Start: bucket.End, End: bucket.End}) {
-		if left == 0 {
-			break
+		if bytes.Compare(l.End, from) <= 0 {
+			continue
 		}
 		if bytes.Compare(from, l.Start) < 0 {
+			if left == 0 {
+				if resume == nil {
+					resume = from
+				}
+				return kvstage.Ready(partialSweepResult{left: 0, next: opt.Some(bytes.Clone(resume))})
+			}
 			d.stage.TruncateRange(keyspace.Span{Start: from, End: l.Start})
+			resume = l.Start
 			left--
 		}
 		if bytes.Compare(l.End, from) > 0 {
 			from = l.End
 		}
 	}
-	return kvstage.Ready(left)
+	return kvstage.Ready(partialSweepResult{left: left})
 }

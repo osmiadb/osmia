@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -220,5 +221,65 @@ func TestCheckFunctionsRejectInvalidOperations(t *testing.T) {
 	}
 	if err := CheckTenantPurge(commitrequest.TenantPurge{TenantTypeID: 1}); err == nil {
 		t.Error("CheckTenantPurge accepted empty tenant")
+	}
+}
+
+func TestSweepPhase2ExhaustedBudgetPreservesPartialFrom(t *testing.T) {
+	data := map[string][]byte{}
+	// Populate MaxSweepRanges empty past hours so Phase 2 exhausts left == 0.
+	for h := range uint64(MaxSweepRanges) {
+		data[string(outboxkey.OutboxHourRefKey(outboxkey.HourBucket(h)))] = outboxkey.EncodeOutboxCount(0)
+	}
+	// One extra empty hour triggers Phase 2 left == 0 early return.
+	data[string(outboxkey.OutboxHourRefKey(outboxkey.HourBucket(MaxSweepRanges)))] = outboxkey.EncodeOutboxCount(0)
+
+	nowHour := uint64(MaxSweepRanges + 10)
+	at := time.UnixMicro(int64(nowHour) * outboxkey.MicrosPerHour).UTC()
+	now := ids.EpochMicrosOf(at)
+	resumeKey := []byte("partial-resume-cursor")
+	op := commitrequest.OutboxSweep{PartialFrom: opt.Some(resumeKey)}
+
+	read := func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+		return memRead{data: data, at: max(from, 1)}, nil
+	}
+	cache := kvstage.NewCache(1, 1<<20)
+	loads := kvstage.NewLoads()
+	cfg := NewConfig("s1", func() ids.ShardMapEpoch { return 1 }, commitrequest.OutboxQuotas())
+
+	for range 8 {
+		if err := cache.Preload(t.Context(), loads, read); err != nil {
+			t.Fatal(err)
+		}
+		stage := cache.NewStage(loads)
+		dec := NewDecider(&cfg, stage, &fakeTarget{}, 1, now, at)
+		if _, ab, ok := dec.Sweep(op).Unwrap(); ok {
+			if !dec.More() {
+				t.Fatal("Sweep More() = false, want true when Phase 2 exhausted budget")
+			}
+			got, has := dec.SweepNext().Get()
+			if !has || !bytes.Equal(got, resumeKey) {
+				t.Fatalf("SweepNext() = (%q, %t), want (%q, true)", got, has, resumeKey)
+			}
+			return
+		} else if ab.IsFault() {
+			t.Fatalf("Sweep faulted: %v", ab.Err())
+		}
+	}
+	t.Fatal("Sweep did not converge within 8 preload rounds")
+}
+
+func TestRetiredElapsedClampsAndSaturates(t *testing.T) {
+	if got := retiredElapsed(100, math.MaxInt64/outboxkey.MicrosPerHour); got != 0 {
+		t.Fatalf("overflow hour elapsed = %s, want 0", got)
+	}
+	origin := ids.EpochMicros(5 * outboxkey.MicrosPerHour)
+	if got := retiredElapsed(origin-1, 5); got != 0 {
+		t.Fatalf("before-origin elapsed = %s, want 0", got)
+	}
+	if got := retiredElapsed(origin+42, 5); got != 42*time.Microsecond {
+		t.Fatalf("exact elapsed = %s, want 42µs", got)
+	}
+	if got := retiredElapsed(math.MaxInt64, 0); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("huge elapsed = %s, want MaxInt64", got)
 	}
 }

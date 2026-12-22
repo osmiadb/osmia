@@ -662,7 +662,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		store.rounds = 0
 		r := newStepTestRun(c, loads, nowTime)
-		if _, ab, ok := r.ob.Sweep().Unwrap(); ok || ab.IsFault() {
+		if _, ab, ok := r.ob.Sweep(commitrequest.OutboxSweep{}).Unwrap(); ok || ab.IsFault() {
 			t.Fatalf("first cold Sweep = (ok=%v, abort=%v), want preload miss", ok, ab.Err())
 		}
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
@@ -672,7 +672,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			t.Fatalf("preload opened %d StateRead snapshots, want 1", store.rounds)
 		}
 		r = newStepTestRun(c, loads, nowTime)
-		if _, ab, ok := r.ob.Sweep().Unwrap(); !ok {
+		if _, ab, ok := r.ob.Sweep(commitrequest.OutboxSweep{}).Unwrap(); !ok {
 			t.Fatalf("second Sweep after 1 preload round = (ok=%v, abort=%v), want ready (remaining wants=%d)", ok, ab.Err(), loads.kv.WantCount())
 		}
 	})

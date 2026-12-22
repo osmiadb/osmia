@@ -183,3 +183,66 @@ func TestARolledBackPurgeAloneIsNoRolledBackEmitAsync(t *testing.T) {
 		t.Errorf("a rolled back EMIT ASYNC INTO and a rolled back PURGE TENANT count %d scenes %s, want 1", s[SceneOutboxRolledBack], SceneOutboxRolledBack)
 	}
 }
+
+func TestSceneOutboxInteractiveSettleGuards(t *testing.T) {
+	const (
+		emitAsync = "EMIT ASYNC INTO ev_org (g, type, payload) VALUES ('o', 't', X'00')"
+		settleAck = "ACK ON c 'r'"
+		purge     = "PURGE TENANT"
+	)
+	parseAll := func(t *testing.T, sqls ...string) ([]history.Step, []syntax.Statement) {
+		t.Helper()
+		steps := make([]history.Step, len(sqls))
+		stmts := make([]syntax.Statement, len(sqls))
+		for i, sql := range sqls {
+			p, err := syntax.Parse(sql)
+			if err != nil {
+				t.Fatalf("parse %q: %v", sql, err)
+			}
+			steps[i] = history.Step{SQL: sql}
+			stmts[i] = p.Statement
+		}
+		return steps, stmts
+	}
+	for _, tc := range []struct {
+		name      string
+		tx        bool
+		finish    string
+		committed bool
+		sqls      []string
+		want      uint64
+	}{
+		{"committed transaction with async emit and settle", true, history.FinishCommit, true, []string{emitAsync, settleAck}, 1},
+		{"execute tx rejected", false, history.FinishCommit, true, []string{emitAsync, settleAck}, 0},
+		{"missing settlement rejected", true, history.FinishCommit, true, []string{emitAsync}, 0},
+		{"missing async emit rejected", true, history.FinishCommit, true, []string{purge, settleAck}, 0},
+		{"uncommitted rejected", true, history.FinishCommit, false, []string{emitAsync, settleAck}, 0},
+		{"rollback rejected", true, history.FinishRollback, true, []string{emitAsync, settleAck}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps, stmts := parseAll(t, tc.sqls...)
+			var body history.RequestBody = history.ExecuteTxRequest{Steps: steps}
+			if tc.tx {
+				body = history.TransactionRequest{Steps: steps}
+			}
+			outcome := history.OK
+			if tc.finish == history.FinishRollback {
+				outcome = history.Fail
+			}
+			committed := map[int][]logentry.LSN{}
+			if tc.committed {
+				committed[0] = []logentry.LSN{1}
+			}
+			hi := &checkcore.HistoryIndex{
+				Ops:        []history.Op{{Outcome: outcome, Finish: tc.finish, Request: &history.Request{Body: body}}},
+				Statements: [][]syntax.Statement{stmts},
+				Committed:  committed,
+			}
+			s := checkcore.Scenes{}
+			NewChecker(nil, 0).countOutboxRequests(hi, nil, s)
+			if s[SceneOutboxInteractiveSettle] != tc.want {
+				t.Errorf("%s = %d, want %d", SceneOutboxInteractiveSettle, s[SceneOutboxInteractiveSettle], tc.want)
+			}
+		})
+	}
+}

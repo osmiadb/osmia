@@ -107,25 +107,28 @@ func TestRunTxStreamPipelinedWrappedEOFAndRejection(t *testing.T) {
 		},
 	}
 	var recorded []history.Step
-	clean := false
 	c := &serverClient{}
-	run, err := c.runTxStream(
-		stream,
-		txRunSpec{tenant: "tenant-a", body: txDirectRun{
+	setup, err := resolveTxSetup(txRunSpec{
+		tenant:            "tenant-a",
+		fenceToken:        "",
+		minCatalogVersion: "",
+		body: txDirectRun{
 			mode:        workload.TxCommit(),
 			steps:       steps,
 			decide:      nil,
 			idempotency: opt.None[workload.TxIdempotency](),
 			pipeline:    opt.Some(workload.NewTxPipeline(2)),
 			cut:         opt.None[workload.TxStreamCut](),
-		}},
-		false, false, steps, nil,
-		opt.None[workload.TxIdempotency](),
-		opt.Some(workload.NewTxPipeline(2)),
-		opt.None[workload.TxStreamCut](),
-		opt.None[txWalkState](),
+		},
+	})
+	if err != nil {
+		t.Fatalf("resolveTxSetup: %v", err)
+	}
+	run, clean, err := c.runTxStream(
+		stream,
+		setup,
 		func(s history.Step) error { recorded = append(recorded, s); return nil },
-		nil, &clean,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("runTxStream returned harness error: %v", err)
@@ -165,24 +168,27 @@ func TestRunTxStreamPipelinedSuccessCutsReplayAndStepParams(t *testing.T) {
 			},
 		}
 		var recorded []history.Step
-		clean := false
-		run, err := c.runTxStream(
-			stream,
-			txRunSpec{body: txDirectRun{
+		setup, err := resolveTxSetup(txRunSpec{
+			tenant:            "",
+			fenceToken:        "",
+			minCatalogVersion: "",
+			body: txDirectRun{
 				mode:        workload.TxCommit(),
 				steps:       steps,
 				decide:      nil,
 				idempotency: opt.None[workload.TxIdempotency](),
 				pipeline:    opt.Some(workload.NewTxPipeline(2)),
 				cut:         opt.None[workload.TxStreamCut](),
-			}},
-			false, false, steps, nil,
-			opt.None[workload.TxIdempotency](),
-			opt.Some(workload.NewTxPipeline(2)),
-			opt.None[workload.TxStreamCut](),
-			opt.None[txWalkState](),
+			},
+		})
+		if err != nil {
+			t.Fatalf("resolveTxSetup: %v", err)
+		}
+		run, clean, err := c.runTxStream(
+			stream,
+			setup,
 			func(s history.Step) error { recorded = append(recorded, s); return nil },
-			nil, &clean,
+			nil,
 		)
 		if err != nil || run.err != nil || !clean || run.finish != history.FinishCommit || len(recorded) != 3 || len(run.results) != 3 {
 			t.Fatalf("got run=%+v err=%v clean=%t recorded=%d, want clean commit with 3 results", run, err, clean, len(recorded))
@@ -195,24 +201,23 @@ func TestRunTxStreamPipelinedSuccessCutsReplayAndStepParams(t *testing.T) {
 
 	t.Run("at_step_cut_clears_pipeline", func(t *testing.T) {
 		stream := &fakeTxStream{recv: []fakeTxRecv{{res: begunResp()}, {res: stepOKResp()}, {res: stepOKResp()}}}
-		clean := false
-		run, err := c.runTxStream(
-			stream,
-			txRunSpec{body: txDirectRun{
+		setup, err := resolveTxSetup(txRunSpec{
+			tenant:            "",
+			fenceToken:        "",
+			minCatalogVersion: "",
+			body: txDirectRun{
 				mode:        workload.TxCommit(),
 				steps:       steps,
 				decide:      nil,
 				idempotency: opt.None[workload.TxIdempotency](),
 				pipeline:    opt.Some(workload.NewTxPipeline(2)),
-				cut:         opt.None[workload.TxStreamCut](),
-			}},
-			false, false, steps, nil,
-			opt.None[workload.TxIdempotency](),
-			opt.Some(workload.NewTxPipeline(2)),
-			opt.Some(workload.NewCutAtStep(2, false)),
-			opt.None[txWalkState](),
-			nil, nil, &clean,
-		)
+				cut:         opt.Some(workload.NewCutAtStep(2, false)),
+			},
+		})
+		if err != nil {
+			t.Fatalf("resolveTxSetup: %v", err)
+		}
+		run, _, err := c.runTxStream(stream, setup, nil, nil)
 		if err != nil || !run.cut || run.finish != "" {
 			t.Fatalf("AtStepCut got run=%+v err=%v, want cut before CommitTx", run, err)
 		}
@@ -225,24 +230,23 @@ func TestRunTxStreamPipelinedSuccessCutsReplayAndStepParams(t *testing.T) {
 
 	t.Run("after_commit_cut_keeps_pipeline", func(t *testing.T) {
 		stream := &fakeTxStream{recv: []fakeTxRecv{{res: begunResp()}, {res: stepOKResp()}}}
-		clean := false
-		run, err := c.runTxStream(
-			stream,
-			txRunSpec{body: txDirectRun{
+		setup, err := resolveTxSetup(txRunSpec{
+			tenant:            "",
+			fenceToken:        "",
+			minCatalogVersion: "",
+			body: txDirectRun{
 				mode:        workload.TxCommit(),
 				steps:       steps,
 				decide:      nil,
 				idempotency: opt.None[workload.TxIdempotency](),
 				pipeline:    opt.Some(workload.NewTxPipeline(2)),
-				cut:         opt.None[workload.TxStreamCut](),
-			}},
-			false, false, steps, nil,
-			opt.None[workload.TxIdempotency](),
-			opt.Some(workload.NewTxPipeline(2)),
-			opt.Some(workload.NewCutAfterCommit(0)),
-			opt.None[txWalkState](),
-			nil, nil, &clean,
-		)
+				cut:         opt.Some(workload.NewCutAfterCommit(0)),
+			},
+		})
+		if err != nil {
+			t.Fatalf("resolveTxSetup: %v", err)
+		}
+		run, _, err := c.runTxStream(stream, setup, nil, nil)
 		if err != nil || !run.cut || run.finish != history.FinishCommit || len(stream.sent) != 5 || stream.sent[4].GetCommit() == nil {
 			t.Fatalf("AfterCommitCut got run=%+v err=%v sent=%d, want pipelined burst + CommitTx + cut", run, err, len(stream.sent))
 		}
@@ -250,24 +254,23 @@ func TestRunTxStreamPipelinedSuccessCutsReplayAndStepParams(t *testing.T) {
 
 	t.Run("replay_drops_commit_results", func(t *testing.T) {
 		stream := &fakeTxStream{recv: []fakeTxRecv{{res: committedResp(true, &osmiav1.StepResult{ChangedCount: 1})}, {err: io.EOF}}}
-		clean := false
-		run, err := c.runTxStream(
-			stream,
-			txRunSpec{body: txDirectRun{
+		setup, err := resolveTxSetup(txRunSpec{
+			tenant:            "",
+			fenceToken:        "",
+			minCatalogVersion: "",
+			body: txDirectRun{
 				mode:        workload.TxCommit(),
 				steps:       steps,
 				decide:      nil,
-				idempotency: opt.None[workload.TxIdempotency](),
+				idempotency: opt.Some(workload.TxIdempotency{Key: "k1", TTLSeconds: 0, Fingerprint: ""}),
 				pipeline:    opt.None[workload.TxPipeline](),
 				cut:         opt.None[workload.TxStreamCut](),
-			}},
-			false, false, steps, nil,
-			opt.Some(workload.TxIdempotency{Key: "k1", TTLSeconds: 0, Fingerprint: ""}),
-			opt.None[workload.TxPipeline](),
-			opt.None[workload.TxStreamCut](),
-			opt.None[txWalkState](),
-			nil, nil, &clean,
-		)
+			},
+		})
+		if err != nil {
+			t.Fatalf("resolveTxSetup: %v", err)
+		}
+		run, clean, err := c.runTxStream(stream, setup, nil, nil)
 		if err != nil || !run.replayed || !clean || len(run.results) != 0 {
 			t.Fatalf("replay got run=%+v err=%v clean=%t, want replayed with 0 results", run, err, clean)
 		}
@@ -279,36 +282,40 @@ func TestRunTxStreamPipelinedSuccessCutsReplayAndStepParams(t *testing.T) {
 			Params:     []history.Value{history.OmittedValue()},
 			StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "k")},
 		}
-		if _, err := c.transact(context.Background(), txRunSpec{body: txDirectRun{
-			mode:        workload.TxCommit(),
-			steps:       []history.Step{sp},
-			decide:      nil,
-			idempotency: opt.None[workload.TxIdempotency](),
-			pipeline:    opt.None[workload.TxPipeline](),
-			cut:         opt.None[workload.TxStreamCut](),
-		}}, nil, nil); err == nil {
+		if _, err := c.transact(context.Background(), txRunSpec{
+			tenant:            "",
+			fenceToken:        "",
+			minCatalogVersion: "",
+			body: txDirectRun{
+				mode:        workload.TxCommit(),
+				steps:       []history.Step{sp},
+				decide:      nil,
+				idempotency: opt.None[workload.TxIdempotency](),
+				pipeline:    opt.None[workload.TxPipeline](),
+				cut:         opt.None[workload.TxStreamCut](),
+			},
+		}, nil, nil); err == nil {
 			t.Error("transact accepted step_params in initial slice")
 		}
 		stream := &fakeTxStream{recv: []fakeTxRecv{{res: begunResp()}, {res: stepOKResp()}}}
-		clean := false
 		decide := func([]history.StepResult) ([]history.Step, bool) { return []history.Step{sp}, false }
-		if _, err := c.runTxStream(
-			stream,
-			txRunSpec{body: txDirectRun{
+		setup, err := resolveTxSetup(txRunSpec{
+			tenant:            "",
+			fenceToken:        "",
+			minCatalogVersion: "",
+			body: txDirectRun{
 				mode:        workload.TxCommit(),
 				steps:       steps[:1],
 				decide:      decide,
 				idempotency: opt.None[workload.TxIdempotency](),
 				pipeline:    opt.None[workload.TxPipeline](),
 				cut:         opt.None[workload.TxStreamCut](),
-			}},
-			false, false, steps[:1], decide,
-			opt.None[workload.TxIdempotency](),
-			opt.None[workload.TxPipeline](),
-			opt.None[workload.TxStreamCut](),
-			opt.None[txWalkState](),
-			nil, nil, &clean,
-		); err == nil {
+			},
+		})
+		if err != nil {
+			t.Fatalf("resolveTxSetup: %v", err)
+		}
+		if _, _, err := c.runTxStream(stream, setup, nil, nil); err == nil {
 			t.Error("runTxStream accepted step_params from continuation")
 		}
 	})
@@ -365,21 +372,15 @@ func TestConsumerAndOutboxPipelinedSettleOrderAndOutcomes(t *testing.T) {
 	// Verify runTxStream handles both success and rejection for the pipelined settlement op.
 	c := &serverClient{}
 	okStream := &fakeTxStream{recv: []fakeTxRecv{{res: begunResp()}, {res: stepOKResp()}, {res: stepOKResp()}, {res: stepOKResp()}, {res: committedResp(false)}, {err: io.EOF}}}
-	clean := false
-	obSpec := txRunSpec{body: txDirectRun{
-		mode:        obTx.Mode,
-		steps:       obTx.Steps,
-		decide:      nil,
-		idempotency: opt.None[workload.TxIdempotency](),
-		pipeline:    obTx.Pipeline,
-		cut:         opt.None[workload.TxStreamCut](),
-	}}
-	if run, err := c.runTxStream(okStream, obSpec, false, false, obTx.Steps, nil, opt.None[workload.TxIdempotency](), obTx.Pipeline, opt.None[workload.TxStreamCut](), opt.None[txWalkState](), nil, nil, &clean); err != nil || run.err != nil || !clean || run.finish != history.FinishCommit || len(run.results) != 3 {
+	obSetup, err := resolveTxSetup(txDirectRunOf(obOp, "", obTx))
+	if err != nil {
+		t.Fatalf("resolveTxSetup: %v", err)
+	}
+	if run, clean, err := c.runTxStream(okStream, obSetup, nil, nil); err != nil || run.err != nil || !clean || run.finish != history.FinishCommit || len(run.results) != 3 {
 		t.Fatalf("pipelined settle success got run=%+v err=%v clean=%t", run, err, clean)
 	}
 	rejStream := &fakeTxStream{recv: []fakeTxRecv{{res: begunResp()}, {res: stepOKResp()}, {res: stepOKResp()}, {err: assertionFailedConnectErr(t)}}}
-	clean = false
-	run, err := c.runTxStream(rejStream, obSpec, false, false, obTx.Steps, nil, opt.None[workload.TxIdempotency](), obTx.Pipeline, opt.None[workload.TxStreamCut](), opt.None[txWalkState](), nil, nil, &clean)
+	run, clean, err := c.runTxStream(rejStream, obSetup, nil, nil)
 	if err != nil || clean || run.finish != history.FinishCommit || len(run.results) != 2 {
 		t.Fatalf("pipelined settle rejection got run=%+v err=%v clean=%t, want FinishCommit with 2 results and error on ACK", run, err, clean)
 	}

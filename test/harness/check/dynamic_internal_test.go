@@ -417,6 +417,43 @@ func TestCountDynamicScenesCountsTheRequests(t *testing.T) {
 	}
 }
 
+func TestScenePipelinedStepRejectedGuards(t *testing.T) {
+	marker := workload.MarkerStepIn("tenant-a", 1)
+	passAssert := history.Step{SQL: "SELECT * FROM tn0 WHERE k = $p1", Params: []history.Value{history.Int64Value(1)}, Assert: history.MatchedBound(history.AssertEq, 1)}
+	failAssert := history.Step{SQL: "UPDATE tn0 SET n = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(0)}, Assert: history.MatchedBound(history.AssertEq, 1)}
+	nonMarker := history.Step{SQL: "SELECT * FROM tn0 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}}
+	for _, tc := range []struct {
+		name    string
+		reason  string
+		steps   []history.Step
+		results int
+		want    uint64
+	}{
+		{"failing assert at index 0 before marker", reasons.AssertionFailed.Reason(), []history.Step{failAssert, marker}, 0, 1},
+		{"failing assert after passing step before marker", reasons.AssertionFailed.Reason(), []history.Step{nonMarker, failAssert, marker}, 1, 1},
+		{"passing assert before marker and failing assert after marker", reasons.AssertionFailed.Reason(), []history.Step{passAssert, marker, failAssert}, 2, 0},
+		{"tx conflict with finish commit", reasons.TxConflict.Reason(), []history.Step{failAssert, marker}, 0, 0},
+		{"failing assert followed only by non-marker step", reasons.AssertionFailed.Reason(), []history.Step{failAssert, nonMarker}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp *history.Response
+			if tc.results > 0 {
+				resp = &history.Response{Results: make([]history.StepResult, tc.results)}
+			}
+			ops := []history.Op{{
+				Outcome:  history.Fail,
+				Finish:   history.FinishCommit,
+				Reason:   tc.reason,
+				Request:  &history.Request{Body: history.TransactionRequest{Steps: tc.steps}},
+				Response: resp,
+			}}
+			if got := CountDynamicScenes(ops)[ScenePipelinedStepRejected]; got != tc.want {
+				t.Errorf("%s = %d, want %d", ScenePipelinedStepRejected, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestRenameAfterCancelRenamesTheEmitsAfterACancel checks the statements
 // that the serial run sends for a Transaction that cancels an event and
 // emits another with its name: the EMIT after the CANCEL takes another name,

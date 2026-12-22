@@ -221,7 +221,11 @@ func TestCheckTransactionsJudgesCommittedReturningEmits(t *testing.T) {
 			t.Fatal(err)
 		}
 		bad := slices.Clone(commits)
-		k := commitOf(t, bad, 3)
+		m, ok := workload.OpMarker(reqs[2])
+		if !ok {
+			t.Fatal("operation 2 has no marker")
+		}
+		k := commitOf(t, bad, m)
 		bad[k] = editEntry(t, bad[k], func(mutations []logentry.Mutation) []logentry.Mutation {
 			for m, eff := range mutations {
 				a, ok := eff.(logentry.StreamAppend)
@@ -257,10 +261,16 @@ func TestWithCutsKeepsAfterCommitAndAllowsAtStepOnPipelinedTx(t *testing.T) {
 	for range 200 {
 		ops = append(ops, op)
 	}
+	wantPipeVal := workload.NewTxPipeline(2)
+	wantPipe := opt.Some(wantPipeVal)
 	cuts := 0
+	sawTail := false
 	for _, w := range (workload.TxLoad{Workers: []workload.TxWorker{{Ops: ops}}}).WithCuts(1, workload.CutInRequest) {
 		for _, op := range w.Ops {
 			tx, _ := op.Transaction()
+			if tx.Pipeline != wantPipe {
+				t.Errorf("CutInRequest: tx.Pipeline = %+v, want %+v", tx.Pipeline, wantPipe)
+			}
 			cut, hasCut := tx.Cut.Get()
 			if !hasCut {
 				continue
@@ -275,13 +285,45 @@ func TestWithCutsKeepsAfterCommitAndAllowsAtStepOnPipelinedTx(t *testing.T) {
 					if sc.Step < 1 || sc.Step > len(tx.Steps) {
 						t.Errorf("AtStepCut.Step = %d outside [1, %d]", sc.Step, len(tx.Steps))
 					}
+					if sc.Step > len(tx.Steps)-wantPipeVal.Steps() {
+						sawTail = true
+					}
 					return struct{}{}
 				},
 			})
 		}
 	}
 	if cuts == 0 {
-		t.Error("no Transaction got a cut")
+		t.Error("no Transaction got a CutInRequest cut")
+	}
+	if !sawTail {
+		t.Error("no Transaction got an AtStepCut inside the pipelined tail")
+	}
+	afterCuts := 0
+	for _, w := range (workload.TxLoad{Workers: []workload.TxWorker{{Ops: ops}}}).WithCuts(1, workload.CutAfterCommit) {
+		for _, op := range w.Ops {
+			tx, _ := op.Transaction()
+			if tx.Pipeline != wantPipe {
+				t.Errorf("CutAfterCommit: tx.Pipeline = %+v, want %+v", tx.Pipeline, wantPipe)
+			}
+			cut, hasCut := tx.Cut.Get()
+			if !hasCut {
+				continue
+			}
+			afterCuts++
+			cut.Match(workload.TxStreamCutCases[struct{}]{
+				AfterCommit: func(workload.AfterCommitCut) struct{} {
+					return struct{}{}
+				},
+				AtStep: func(workload.AtStepCut) struct{} {
+					t.Error("CutAfterCommit emitted AtStepCut")
+					return struct{}{}
+				},
+			})
+		}
+	}
+	if afterCuts == 0 {
+		t.Error("no Transaction got a CutAfterCommit cut")
 	}
 }
 

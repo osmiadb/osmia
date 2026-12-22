@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -140,8 +141,9 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	if !changes {
 		before = hooks.Before
 	}
+	fenceCheck := interactiveFenceCheck(tx, absStmtNum, hooks.Cap, parsed.Statement)
 	postLookup := func(class bind.DiskFullClass) error {
-		return hooks.AdmitDiskFull(func(sum *diskfull.TxSummary) error {
+		return hooks.AdmitDiskFull(fenceCheck, func(sum *diskfull.TxSummary) error {
 			return diskfull.AdmitStep(diskfull.IsFull(p.diskFull), false, sum, class, parsed.Statement)
 		})
 	}
@@ -157,6 +159,41 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		return exec.Result{}, err
 	}
 	return res, nil
+}
+
+func interactiveFenceCheck(tx *txn.Tx, absStmtNum int, dc auth.DataTxCap, stmt syntax.Statement) interactive.FenceCheck {
+	if !fenceStatement(stmt) {
+		return interactive.FenceAlreadyChecked()
+	}
+	if absStmtNum != 0 {
+		return interactive.FenceDeferred()
+	}
+	pre, hasFence := tx.FencePrecondition()
+	if !hasFence {
+		return interactive.FenceDeferred()
+	}
+	switch st := stmt.(type) {
+	case *syntax.FenceTenant:
+		if !pre.Token.Has() || st.Replace != nil {
+			return interactive.FenceDeferred()
+		}
+		if _, err := interactive.FenceCallerOf(dc); err != nil {
+			return interactive.FenceDeferred()
+		}
+		step := commitrequest.FencePlain
+		if st.Force {
+			step = commitrequest.FenceForce
+		}
+		return interactive.FenceKnown(commitrequest.FenceTransition{Fence: step})
+	case *syntax.UnfenceTenant:
+		step := commitrequest.UnfencePlain
+		if st.Force {
+			step = commitrequest.UnfenceForce
+		}
+		return interactive.FenceKnown(commitrequest.FenceTransition{Unfence: step, UnfenceAlone: true})
+	default:
+		return interactive.FenceDeferred()
+	}
 }
 
 func (p *Processor) conflicted(ctx context.Context, preconditions []txn.Required, c conflictError) error {

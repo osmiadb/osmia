@@ -682,6 +682,70 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		return Commit, serr
 	})
 	wantDiskFullReason(t, "interactive takeover DISK_FULL TTL>1h beats Assert.resolve", err, reasons.DiskFull)
+
+	// (c) fence take-over with a recorded key and TTL > 1h under DISK_FULL:
+	// admitted take-over returns IDEMPOTENCY_KEY_REUSED ahead of DISK_FULL,
+	// while non-admitted fence statements return TENANT_FENCED.
+	full.Store(false)
+	recordedHash := sha256.Sum256([]byte("fenced-takeover-recorded"))
+	if _, err := execData(p, t, tnA, tok, &Idempotency{
+		Key:      "fenced-takeover-recorded-key",
+		Hash:     recordedHash,
+		TTL:      2 * time.Hour,
+		Response: func() ([]byte, error) { return []byte("ok"), nil },
+		Replay:   func([]byte) error { return nil },
+	}, step("INSERT INTO tt (id, v) VALUES (10, 100)")); err != nil {
+		t.Fatalf("seed fenced recorded key: %v", err)
+	}
+	fenceRows := query(t, p, "CROSS TENANT SELECT fence_id FROM system.tenant_fences")
+	if len(fenceRows.Rows) != 1 {
+		t.Fatalf("system.tenant_fences rows = %d, want 1", len(fenceRows.Rows))
+	}
+	matchingFenceID := fenceRows.Rows[0][0]
+	full.Store(true)
+
+	runTakeover := func(fence fencetoken.Digest, key string, hash [sha256.Size]byte, s Step) error {
+		return p.Transaction(t.Context(), Begin{
+			Tenant: tnA,
+			Fence:  fence,
+			Key: &InteractiveKey{
+				Key:      key,
+				Hash:     hash,
+				TTL:      2 * time.Hour,
+				Response: func() ([]byte, error) { return []byte("ok"), nil },
+				Replay:   func([]byte, logentry.LSN) error { t.Fatal("interactive takeover must not replay"); return nil },
+			},
+			Cap: internalcap.MintLoopbackDataTx(),
+		}, func(tx *Interactive) (End, error) {
+			_, serr := tx.Execute(s)
+			return Commit, serr
+		})
+	}
+	otherHash := sha256.Sum256([]byte("other-takeover-request"))
+	wantDiskFullReason(t, "interactive FENCE TENANT FORCE recorded key (other hash) beats DISK_FULL",
+		runTakeover(tok2, "fenced-takeover-recorded-key", otherHash, step("FENCE TENANT FORCE")),
+		reasons.IdempotencyKeyReused)
+	wantDiskFullReason(t, "interactive FENCE TENANT FORCE recorded key (same hash) beats DISK_FULL",
+		runTakeover(tok2, "fenced-takeover-recorded-key", recordedHash, step("FENCE TENANT FORCE")),
+		reasons.IdempotencyKeyReused)
+	wantDiskFullReason(t, "interactive plain FENCE TENANT recorded key returns TENANT_FENCED",
+		runTakeover(tok2, "fenced-takeover-recorded-key", otherHash, step("FENCE TENANT")),
+		reasons.TenantFenced)
+	wantDiskFullReason(t, "interactive plain FENCE TENANT fresh key TTL>1h returns TENANT_FENCED",
+		runTakeover(tok2, "fenced-plain-fresh-key", otherHash, step("FENCE TENANT")),
+		reasons.TenantFenced)
+	wantDiskFullReason(t, "interactive FENCE TENANT REPLACE wrong id recorded key returns TENANT_FENCED",
+		runTakeover(tok2, "fenced-takeover-recorded-key", otherHash, step("FENCE TENANT REPLACE CAST('ffffffff-ffff-7fff-bfff-ffffffffffff' AS UUID)")),
+		reasons.TenantFenced)
+	wantDiskFullReason(t, "interactive FENCE TENANT REPLACE matching id recorded key beats DISK_FULL",
+		runTakeover(tok2, "fenced-takeover-recorded-key", otherHash, step("FENCE TENANT REPLACE $p1", matchingFenceID)),
+		reasons.IdempotencyKeyReused)
+	wantDiskFullReason(t, "interactive UNFENCE TENANT FORCE no token recorded key beats DISK_FULL",
+		runTakeover(fencetoken.Digest{}, "fenced-takeover-recorded-key", otherHash, step("UNFENCE TENANT FORCE")),
+		reasons.IdempotencyKeyReused)
+	wantDiskFullReason(t, "interactive UNFENCE TENANT FORCE wrong token recorded key returns TENANT_FENCED",
+		runTakeover(tok2, "fenced-takeover-recorded-key", otherHash, step("UNFENCE TENANT FORCE")),
+		reasons.TenantFenced)
 }
 
 func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {

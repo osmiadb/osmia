@@ -85,6 +85,35 @@ type FenceReader interface {
 	TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error)
 }
 
+// FenceCheck describes whether the fence transition of the current statement
+// has already been verified, is statically known and ready to verify, or is
+// deferred until statement execution evaluates it.
+type FenceCheck interface {
+	fenceCheck()
+}
+
+type (
+	fenceChecked struct{}
+	fenceReady   struct{ tr commitrequest.FenceTransition }
+	fenceDefer   struct{}
+)
+
+func (fenceChecked) fenceCheck() {}
+func (fenceReady) fenceCheck()   {}
+func (fenceDefer) fenceCheck()   {}
+
+// FenceAlreadyChecked reports that the caller already checked the fence for
+// the statement.
+func FenceAlreadyChecked() FenceCheck { return fenceChecked{} }
+
+// FenceKnown reports that the statement's fence transition is tr and does not
+// depend on runtime expression evaluation.
+func FenceKnown(tr commitrequest.FenceTransition) FenceCheck { return fenceReady{tr: tr} }
+
+// FenceDeferred reports that the statement's fence transition cannot be
+// checked until statement execution runs.
+func FenceDeferred() FenceCheck { return fenceDefer{} }
+
 // StepHooks runs fence and DISK_FULL checks around one interactive statement
 // under the session lock.
 //
@@ -92,7 +121,7 @@ type FenceReader interface {
 type StepHooks struct {
 	Cap           auth.DataTxCap
 	Before        func() error
-	AdmitDiskFull func(func(*diskfull.TxSummary) error) error
+	AdmitDiskFull func(FenceCheck, func(*diskfull.TxSummary) error) error
 	After         func(changesFence bool) error
 }
 
@@ -278,14 +307,32 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 }
 
 func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
+	needStmt0TTL := absStmtNum == 0 && it.key != nil
 	return StepHooks{
 		Cap:    it.cap,
 		Before: it.checkFence,
-		AdmitDiskFull: func(fn func(*diskfull.TxSummary) error) error {
-			if absStmtNum == 0 && it.key != nil {
-				if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL); err != nil {
+		AdmitDiskFull: func(fence FenceCheck, fn func(*diskfull.TxSummary) error) error {
+			switch f := fence.(type) {
+			case fenceChecked:
+				if needStmt0TTL {
+					if err := it.admitStmt0Key(); err != nil {
+						return err
+					}
+					needStmt0TTL = false
+				}
+			case fenceReady:
+				if err := it.checkFenceFor(f.tr); err != nil {
 					return err
 				}
+				if needStmt0TTL {
+					if err := it.admitStmt0Key(); err != nil {
+						return err
+					}
+					needStmt0TTL = false
+				}
+			case fenceDefer:
+			default:
+				return dberr.Internal(errors.New("interactive fence check state is missing"))
 			}
 			return fn(&it.diskFull)
 		},
@@ -296,11 +343,28 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 				}
 			}
 			if it.takeOver {
-				return it.recordedAfterTakeOver()
+				if err := it.recordedAfterTakeOver(); err != nil {
+					return err
+				}
+			}
+			if needStmt0TTL {
+				needStmt0TTL = false
+				if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL); err != nil {
+					return err
+				}
 			}
 			return nil
 		},
 	}
+}
+
+func (it *Session[S]) admitStmt0Key() error {
+	if it.takeOver {
+		if err := it.recordedAfterTakeOver(); err != nil {
+			return err
+		}
+	}
+	return diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL)
 }
 
 func (it *Session[S]) commit(ctx context.Context) error {
@@ -570,6 +634,10 @@ func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Diges
 }
 
 func (it *Session[S]) checkFence() error {
+	return it.checkFenceFor(it.tx.FenceTransition())
+}
+
+func (it *Session[S]) checkFenceFor(tr commitrequest.FenceTransition) error {
 	pre, ok := it.tx.FencePrecondition()
 	if !ok {
 		return nil
@@ -579,7 +647,7 @@ func (it *Session[S]) checkFence() error {
 	if err != nil {
 		return err
 	}
-	_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: pre.Token}, it.tx.FenceTransition())
+	_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: pre.Token}, tr)
 	return it.deps.FenceError(tn, err)
 }
 

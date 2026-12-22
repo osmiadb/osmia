@@ -18,7 +18,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -663,13 +662,16 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatalf("select m: %v", err)
 	}
-	// Warm every shard's flushed data files into the shared KV pool with
-	// maintenance paused so background tasks (KV compaction, columnar steps,
-	// checkpoints, and upkeep) cannot open a file or cache a block between
-	// scraping /metrics and reading n.pool.Stats().
+	// Pause Maintenance and Autonomous background task classes across the
+	// warm/scrape/compare window so background tasks (KV compaction, columnar
+	// steps, checkpoints, upkeep, and stream transitions) cannot open a file
+	// or cache a block between scraping /metrics and reading n.pool.Stats().
+	// Pause does not stop background Stages such as kv flush, so warm every
+	// shard's flushed data files into the shared KV pool before scraping
+	// /metrics to prevent post-flush invariant scans in test-only builds from
+	// opening a new file or caching a new block in that window.
 	func() {
-		n.o.Executor.Pause(background.Maintenance)
-		defer n.o.Executor.Resume(background.Maintenance)
+		defer pauseBackgroundTasks(n.o.Executor)()
 		for _, sh := range n.shards {
 			tables, _ := sh.machine.Layers()
 			if err := tables.Scan(nil, nil, func(_, _ []byte) error { return nil }); err != nil {

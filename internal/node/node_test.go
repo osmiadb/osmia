@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -196,6 +197,19 @@ func withExecutor(t testing.TB, o Options) Options {
 	t.Helper()
 	o.Executor = backgroundtest.New(t, o.Clock)
 	return o
+}
+
+// pauseBackgroundTasks pauses Maintenance and Autonomous tasks on ex and
+// returns a function that resumes them in reverse order. It does not pause
+// background Stages (such as kv flush, commitlog writer, journal run, or
+// leadership watch).
+func pauseBackgroundTasks(ex *background.Executor) func() {
+	ex.Pause(background.Maintenance)
+	ex.Pause(background.Autonomous)
+	return func() {
+		ex.Resume(background.Autonomous)
+		ex.Resume(background.Maintenance)
+	}
 }
 
 // waitTestShardApplied waits until sh has applied at least target.

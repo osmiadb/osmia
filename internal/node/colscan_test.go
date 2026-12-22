@@ -9,12 +9,14 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -136,12 +138,13 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 		}
 		c.n.o.Executor.Resume(background.Maintenance)
 		c.sealAll(sh, rows)
-		// Pause maintenance while warming the cache and measuring pool
-		// counters so background tasks (columnar steps, KV compactions,
-		// checkpoints, and upkeep) cannot read KV blocks during the window.
+		// Pause Maintenance and Autonomous background task classes while
+		// warming the cache and measuring pool counters so background tasks
+		// (columnar steps, KV compactions, checkpoints, upkeep, and stream
+		// transitions) cannot read KV blocks or .cpart files during the
+		// window. Pause does not stop background Stages such as kv flush.
 		func() {
-			c.n.o.Executor.Pause(background.Maintenance)
-			defer c.n.o.Executor.Resume(background.Maintenance)
+			defer pauseBackgroundTasks(c.n.o.Executor)()
 			// The reads of some rows by their keys, twice, warm the block cache.
 			warm := func() {
 				for id := 0; id < rows; id += 97 {
@@ -232,8 +235,7 @@ func TestATenantConstantLinkReadsTheFiles(t *testing.T) {
 			t.Fatalf("the nodes have the tenants %v and %v", got, tns)
 		}
 		func() {
-			sealed.n.o.Executor.Pause(background.Maintenance)
-			defer sealed.n.o.Executor.Resume(background.Maintenance)
+			defer pauseBackgroundTasks(sealed.n.o.Executor)()
 			for i, tn := range tns {
 				want, wantReason := plain.query(tn, q.sql)
 				cpart.Store(0)
@@ -346,8 +348,7 @@ func TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads(t *testing.T) {
 		tn := tns[q.tenant]
 		want := commit(plain, tn, q.sql)
 		func() {
-			sealed.n.o.Executor.Pause(background.Maintenance)
-			defer sealed.n.o.Executor.Resume(background.Maintenance)
+			defer pauseBackgroundTasks(sealed.n.o.Executor)()
 			cpart.Store(0)
 			got := commit(sealed, tn, q.sql)
 			if got != want {
@@ -360,5 +361,74 @@ func TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads(t *testing.T) {
 				t.Errorf("tenant %d: %s reads the files: %v, want %v", q.tenant, q.sql, read, q.files)
 			}
 		}()
+	}
+}
+
+// TestPauseBackgroundTasksStopsMaintenanceAndAutonomousWindow verifies that
+// pauseBackgroundTasks holds back both Maintenance tasks (such as checkpoint
+// by time and columnar steps) and Autonomous tasks (such as stream
+// transitions) when the node clock advances past both the stream sweep
+// interval and checkpointTime, preventing background steps and KV block cache
+// misses during the paused window.
+func TestPauseBackgroundTasksStopsMaintenanceAndAutonomousWindow(t *testing.T) {
+	c, _ := openCountedNode(t, 64)
+	c.ddl("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE facts (tn tk_string, id INT64, v INT64, b Nullable(BYTES), PRIMARY KEY (id)) TENANT KEY (tn)")
+	// Run background tasks once before touching the tenant shard so the
+	// stream transition task caches the shard catalog at the pre-DDL version.
+	c.run()
+	tns, _ := c.tenants(1, true)
+	tn := tns[0]
+	blob := queryprocessor.ParamMap{"b": {State: bind.ParamValue, Value: types.BytesValue(strings.Repeat("b", 16<<10))}}
+	for id := range 16 {
+		if _, err := c.p.ExecuteTx(t.Context(), tn, []queryprocessor.Step{{
+			SQL:    fmt.Sprintf("INSERT INTO facts (id, v, b) VALUES (%d, %d, $b)", id, id),
+			Params: blob,
+		}}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.n.checkpointer.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	advance := max(checkpointTime, streamupkeep.SweepIntervalDuration()) + time.Minute
+	func() {
+		defer pauseBackgroundTasks(c.n.o.Executor)()
+		// Warm data blocks so the catalog block evicted by the larger row
+		// reads would miss the KV block cache if stream transitions ran.
+		for range 2 {
+			for id := range 16 {
+				if got, reason := c.query(tn, fmt.Sprintf("SELECT id, byte_length(b) FROM facts WHERE id = %d", id)); len(got) != 1 || reason != "" {
+					t.Fatalf("the read of row %d gives %v, %q", id, got, reason)
+				}
+			}
+		}
+		// Write one row so checkpoint by time and columnar steps are also due
+		// once the clock advances past checkpointTime.
+		if _, err := c.p.ExecuteTx(t.Context(), tn, []queryprocessor.Step{{
+			SQL: "INSERT INTO facts (id, v, b) VALUES (100, 100, NULL)",
+		}}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		c.n.o.Executor.RunUntilQuiet()
+		before := c.n.pool.Stats()
+		if before.CacheBytes == 0 {
+			t.Fatalf("expected non-zero block cache after warm-up, got %+v", before)
+		}
+		ran := backgroundtest.RunFor(t, c.n.o.Executor, c.vc, advance)
+		after := c.n.pool.Stats()
+		if len(ran) != 0 {
+			t.Errorf("background steps ran during paused window: %v, want none", ran)
+		}
+		if after.BlockMisses != before.BlockMisses || after.BlockDrops != before.BlockDrops {
+			t.Errorf("paused window changed block cache counters: misses %d -> %d, drops %d -> %d", before.BlockMisses, after.BlockMisses, before.BlockDrops, after.BlockDrops)
+		}
+	}()
+	afterResume := c.n.o.Executor.RunUntilQuiet()
+	if afterResume[c.n.streamUpkeep.TransitionsName()] == 0 {
+		t.Errorf("expected %q to run after resume (ran=%v)", c.n.streamUpkeep.TransitionsName(), afterResume)
+	}
+	if afterResume["checkpoint by time"] == 0 {
+		t.Errorf("expected checkpoint by time to run after resume (ran=%v)", afterResume)
 	}
 }

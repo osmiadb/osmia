@@ -628,4 +628,140 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		Auth: CatalogBatch(catCap),
 	})
 	wantDiskFullReason(t, "ExecuteCatalogTx PERMISSION_DENIED beats DISK_FULL TTL>1h", err, reasons.PermissionDenied)
+
+	// Interactive Stage 7 TTL check:
+	// (a) unauthorized first statement (INSERT by reader) with TTL > 1h returns PERMISSION_DENIED.
+	full.Store(false)
+	if _, err := execCatalog(p, t, nil,
+		step("CREATE ROLE r_reader"),
+		step("GRANT SELECT ON TABLE t TO r_reader"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	_, readerLP := mintNamedToken(t, p, "r_reader", "tok_reader_ttl", 72)
+	readerCap, err := auth.AuthorizeDataTx(readerLP, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full.Store(true)
+	err = p.Transaction(t.Context(), Begin{
+		Tenant: tenant.Key{},
+		Key: &InteractiveKey{
+			Key:      "interactive-denied-long-ttl",
+			Hash:     sha256.Sum256([]byte("interactive-denied-long-ttl")),
+			TTL:      2 * time.Hour,
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		},
+		Cap: readerCap,
+	}, func(tx *Interactive) (End, error) {
+		_, serr := tx.Execute(step("INSERT INTO t (id, v) VALUES (95, 95)"))
+		return Commit, serr
+	})
+	wantDiskFullReason(t, "interactive PERMISSION_DENIED beats DISK_FULL TTL>1h", err, reasons.PermissionDenied)
+
+	// (b) fence take-over (FENCE TENANT FORCE) with bad Assert.resolve and TTL > 1h returns DISK_FULL.
+	tok2 := testFenceToken(t, 2)
+	badFenceAssert := Step{
+		SQL:    "FENCE TENANT FORCE",
+		Assert: Assertion{Changed: opt.Some(CountBound{Op: BoundEq, Target: ParamCount("missing_param")})},
+	}
+	err = p.Transaction(t.Context(), Begin{
+		Tenant: tnA,
+		Fence:  tok2,
+		Key: &InteractiveKey{
+			Key:      "interactive-takeover-long-ttl",
+			Hash:     sha256.Sum256([]byte("interactive-takeover-long-ttl")),
+			TTL:      2 * time.Hour,
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		},
+		Cap: internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		_, serr := tx.Execute(badFenceAssert)
+		return Commit, serr
+	})
+	wantDiskFullReason(t, "interactive takeover DISK_FULL TTL>1h beats Assert.resolve", err, reasons.DiskFull)
+}
+
+func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {
+	var full atomic.Bool
+	p, _ := startWithDiskFull(t, &full, true)
+	if _, err := execCatalog(p, t, nil,
+		step("CREATE STREAM s (id INT64)"),
+		step("CREATE CONSUMER c ON s"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	parsed, perr := syntax.Parse("RESUME CONSUMER c")
+	if perr != nil {
+		t.Fatal(perr.DBError())
+	}
+	resumeStmt, ok := parsed.Statement.(*syntax.ResumeTarget)
+	if !ok {
+		t.Fatalf("parsed statement = %T, want *syntax.ResumeTarget", parsed.Statement)
+	}
+	consumerPaused := func() bool {
+		t.Helper()
+		v, err := p.storage.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := v.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		d, _, err := controlTarget(catalog.Get(v.Get), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.(*catalog.Consumer).PausedAt.IsSome()
+	}
+
+	// Active consumer with pause=false and DiskFullAdmitClient must stay active (Changed=false, PausedAt=None).
+	full.Store(true)
+	res, err := p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false}, bind.DiskFullAdmitClient)
+	if err != nil {
+		t.Fatalf("setPaused(pause=false, DiskFullAdmitClient) on active consumer failed: %v", err)
+	}
+	if res.Changed || consumerPaused() {
+		t.Fatalf("setPaused(pause=false, DiskFullAdmitClient) on active consumer = (changed=%v, paused=%v), want (false, false)", res.Changed, consumerPaused())
+	}
+
+	// Paused consumer with pause=false and DiskFullAdmitClient resumes it.
+	if _, err := p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: true}, bind.DiskFullAdmitClient); err != nil {
+		t.Fatal(err)
+	}
+	if !consumerPaused() {
+		t.Fatal("expected consumer to be paused")
+	}
+	res, err = p.setPaused(t.Context(), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false}, bind.DiskFullAdmitClient)
+	if err != nil {
+		t.Fatalf("setPaused(pause=false, DiskFullAdmitClient) on paused consumer failed: %v", err)
+	}
+	if !res.Changed || consumerPaused() {
+		t.Fatalf("setPaused(pause=false, DiskFullAdmitClient) on paused consumer = (changed=%v, paused=%v), want (true, false)", res.Changed, consumerPaused())
+	}
+
+	// Active outbox with pause=false and DiskFullAdmitClient must stay active.
+	res, err = p.setOutboxPaused(t.Context(), false, bind.DiskFullAdmitClient)
+	if err != nil {
+		t.Fatalf("setOutboxPaused(pause=false, DiskFullAdmitClient) failed: %v", err)
+	}
+	if res.Changed {
+		t.Fatalf("setOutboxPaused(pause=false, DiskFullAdmitClient) changed=%v, want false", res.Changed)
+	}
+	v, err := p.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := catalog.Get(v.Get).ControlState()
+	err = errors.Join(err, v.Close())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.OutboxPaused {
+		t.Fatal("setOutboxPaused(pause=false, DiskFullAdmitClient) paused the outbox")
+	}
 }

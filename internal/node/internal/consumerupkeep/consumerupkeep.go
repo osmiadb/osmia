@@ -15,6 +15,10 @@
 //   - Runner.RunSchedules fires each due schedule at most once per pass on the
 //     global shard, recording NextDue on the pass cursor so subsequent firings
 //     are not lost behind concurrent triggers or settlements.
+//   - While DiskFull reports true, RunConsumers holds ConsumerBackfill (also
+//     finishing only the pass item on mid-flight DISK_FULL) and RunSchedules
+//     holds schedules marked BlockedDiskFull; when disk space recovers, the
+//     transition pass wakes and resumes them.
 package consumerupkeep
 
 import (

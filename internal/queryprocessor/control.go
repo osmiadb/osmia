@@ -119,11 +119,11 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 	}
 	out := MatchControl(action, ControlActionCases[controlOutcome]{
 		PauseOutbox: func(controlPauseOutbox) controlOutcome {
-			res, err := meta.setOutboxPaused(ctx, class)
+			res, err := meta.setOutboxPaused(ctx, true, class)
 			return controlOutcome{res: res, err: err}
 		},
 		ResumeOutbox: func(controlResumeOutbox) controlOutcome {
-			res, err := meta.setOutboxPaused(ctx, class)
+			res, err := meta.setOutboxPaused(ctx, false, class)
 			return controlOutcome{res: res, err: err}
 		},
 		DropOutbox: func(controlDropOutbox) controlOutcome {
@@ -131,11 +131,11 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			return controlOutcome{res: res, err: err}
 		},
 		PauseTarget: func(t controlPauseTarget) controlOutcome {
-			res, err := meta.setPaused(ctx, pauseTarget(t), class)
+			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: true}, class)
 			return controlOutcome{res: res, err: err}
 		},
 		ResumeTarget: func(t controlResumeTarget) controlOutcome {
-			res, err := meta.setPaused(ctx, pauseTarget(t), class)
+			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: false}, class)
 			return controlOutcome{res: res, err: err}
 		},
 	})
@@ -210,17 +210,18 @@ func controlDiskFullPolicy(class bind.DiskFullClass) commitrequest.DiskFullPolic
 	return commitrequest.DiskFullRejectClient
 }
 
-// setOutboxPaused runs PAUSE OUTBOX, or RESUME OUTBOX when class rejects
-// under DISK_FULL, as a transaction of the catalog on p, the processor of the
-// Meta Shard, which it runs again after a conflict, and then catches every
-// Data Shard up with the catalog version that holds the state.
-func (p *Processor) setOutboxPaused(ctx context.Context, class bind.DiskFullClass) (ControlResult, error) {
+// setOutboxPaused runs PAUSE OUTBOX (when pause is true) or RESUME OUTBOX
+// (when pause is false) as a transaction of the catalog on p, the processor
+// of the Meta Shard, which it runs again after a conflict, and then catches
+// every Data Shard up with the catalog version that holds the state. class
+// governs DISK_FULL admission and commit policy only.
+func (p *Processor) setOutboxPaused(ctx context.Context, pause bool, class bind.DiskFullClass) (ControlResult, error) {
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
 	}
 	var seen logentry.LSN
 	for {
-		res, ver, err := p.setOutboxPausedOnce(ctx, class, seen)
+		res, ver, err := p.setOutboxPausedOnce(ctx, pause, class, seen)
 		if c, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
 			seen = max(seen, c.last)
 			continue
@@ -240,8 +241,7 @@ func (p *Processor) setOutboxPaused(ctx context.Context, class bind.DiskFullClas
 // the commit conflicts with a change of it. It returns the result and the
 // catalog version that holds the state: the version of the commit, or of
 // the snapshot when the state is the one that it asks for.
-func (p *Processor) setOutboxPausedOnce(ctx context.Context, class bind.DiskFullClass, seen logentry.LSN) (ControlResult, logentry.LSN, error) {
-	pause := class == bind.DiskFullAdmitClient
+func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class bind.DiskFullClass, seen logentry.LSN) (ControlResult, logentry.LSN, error) {
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return ControlResult{}, 0, err
@@ -253,7 +253,7 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, class bind.DiskFull
 		return ControlResult{}, 0, abort(tx, err)
 	}
 	if diskfull.IsFull(p.diskFull) && class == bind.DiskFullRejectClient {
-		return ControlResult{}, 0, abort(tx, diskfull.Err(dberr.Sprintf("RESUME OUTBOX is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying")))
+		return ControlResult{}, 0, abort(tx, diskfull.Err(dberr.Sprintf("%s OUTBOX is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlPauseWord(pause))))
 	}
 	if state.OutboxPaused == pause {
 		return ControlResult{}, snapCatalog, tx.Close()
@@ -361,18 +361,18 @@ func (p *Processor) allDataShards() []ids.ShardID {
 }
 
 // pauseTarget is PAUSE or RESUME of a Consumer, a Queue, or a Schedule: the
-// kind of the object and its name. The derived DiskFullClass determines
-// whether the action pauses (DiskFullAdmitClient) or resumes
-// (DiskFullRejectClient).
+// kind of the object, its name, and whether it pauses (true) or resumes
+// (false).
 type pauseTarget struct {
 	object syntax.ControlObject
 	name   *syntax.ObjectName
+	pause  bool
 }
 
 // setPaused runs t as a transaction of the catalog on p, the processor of
 // the Meta Shard, which it runs again after a conflict, and then catches the
 // Data Shards of the object up with the catalog version that holds the
-// state.
+// state. class governs DISK_FULL admission and commit policy only.
 func (p *Processor) setPaused(ctx context.Context, t pauseTarget, class bind.DiskFullClass) (ControlResult, error) {
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
@@ -410,7 +410,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 	if err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
-	pause := class == bind.DiskFullAdmitClient
+	pause := t.pause
 	var (
 		paused   bool
 		tenanted bool
@@ -466,7 +466,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		shards = p.allDataShards()
 	}
 	if diskfull.IsFull(p.diskFull) && class == bind.DiskFullRejectClient {
-		return ControlResult{}, nil, 0, abort(tx, diskfull.Err(dberr.Sprintf("RESUME %s %s is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlObjectWord(t.object), full)))
+		return ControlResult{}, nil, 0, abort(tx, diskfull.Err(dberr.Sprintf("%s %s %s is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlPauseWord(pause), controlObjectWord(t.object), full)))
 	}
 	if paused == pause {
 		return ControlResult{}, shards, snapCatalog, tx.Close()
@@ -529,6 +529,13 @@ func putPaused(tx catalogMutator, next func(at ids.EpochMicros) catalog.Descript
 	return tx.PutOnCommit(key, value, func(commitTime time.Time) ([]byte, error) {
 		return catalog.EncodeDescriptor(next(ids.EpochMicrosOf(commitTime)))
 	})
+}
+
+func controlPauseWord(pause bool) dberr.Msg {
+	if pause {
+		return dberr.Sprintf("PAUSE")
+	}
+	return dberr.Sprintf("RESUME")
 }
 
 func controlObjectWord(obj syntax.ControlObject) dberr.Msg {

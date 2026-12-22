@@ -30,6 +30,9 @@ import (
 // (baseline, now]:
 //
 //   - With none, or while the Schedule is paused, it writes nothing.
+//   - While disk space is full (DISK_FULL), it adds no tick and counts
+//     nothing: it records the wait 'DISK_FULL' once, and a later
+//     ScheduleFire after disk recovery proceeds with the rules below.
 //   - When the last tick of the firing is not settled, it adds no tick,
 //     counts the latest time as 'STILL_RUNNING' and the others as
 //     'MISSED', and moves the last counted time to the latest one.

@@ -221,9 +221,6 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		if done, err := it.recorded(); done || err != nil {
 			return err
 		}
-		if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(deps.DiskFull), true, key.TTL); err != nil {
-			return it.fail(err)
-		}
 	}
 	deps.Snapshots.Watch(s.Entry(), snapshots.HolderTransaction, it.expire)
 	stop := context.AfterFunc(ctx, func() { it.abort(ctx.Err()) })
@@ -269,7 +266,7 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 	}
 	absStmtNum := it.steps
 	it.steps++
-	res, err := it.deps.RunStep(it.tx, absStmtNum, s, it.readOnly, it.stepHooks())
+	res, err := it.deps.RunStep(it.tx, absStmtNum, s, it.readOnly, it.stepHooks(absStmtNum))
 	if saves := it.tx.Unsaved(); err == nil && len(saves) > 0 {
 		err = it.deps.Saver.SaveNumbers(it.ctx, saves)
 	}
@@ -280,11 +277,16 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 	return res, nil
 }
 
-func (it *Session[S]) stepHooks() StepHooks {
+func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 	return StepHooks{
 		Cap:    it.cap,
 		Before: it.checkFence,
 		AdmitDiskFull: func(fn func(*diskfull.TxSummary) error) error {
+			if absStmtNum == 0 && it.key != nil {
+				if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL); err != nil {
+					return err
+				}
+			}
 			return fn(&it.diskFull)
 		},
 		After: func(changes bool) error {
@@ -294,14 +296,7 @@ func (it *Session[S]) stepHooks() StepHooks {
 				}
 			}
 			if it.takeOver {
-				if err := it.recordedAfterTakeOver(); err != nil {
-					return err
-				}
-				if it.key != nil {
-					if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL); err != nil {
-						return err
-					}
-				}
+				return it.recordedAfterTakeOver()
 			}
 			return nil
 		},

@@ -4,8 +4,6 @@
 package diskfullcheck
 
 import (
-	"time"
-
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -232,15 +230,4 @@ func classifyOp(op history.Op) (exempt, hasWrite, parseOK bool) {
 		return len(steps) == 1 || (sawPurge && !sawOtherExempt), sawDataWrite, true
 	}
 	return true, sawDataWrite, true
-}
-
-// MarkAt constructs a DiskSpaceMark with the given fields.
-func MarkAt(at int, serverTime time.Time, spaceGen uint64, stopBytes, availBytes history.DiskBytes) history.DiskSpaceMark {
-	return history.DiskSpaceMark{
-		At:         at,
-		ServerTime: serverTime,
-		SpaceGen:   spaceGen,
-		StopBytes:  stopBytes,
-		AvailBytes: availBytes,
-	}
 }

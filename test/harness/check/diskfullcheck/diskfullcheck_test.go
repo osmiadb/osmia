@@ -15,13 +15,23 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
+func markAt(at int, serverTime time.Time, spaceGen uint64, stopBytes, availBytes history.DiskBytes) history.DiskSpaceMark {
+	return history.DiskSpaceMark{
+		At:         at,
+		ServerTime: serverTime,
+		SpaceGen:   spaceGen,
+		StopBytes:  stopBytes,
+		AvailBytes: availBytes,
+	}
+}
+
 func TestValidateWindowsUsesSpaceGenOverBackwardClock(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	valid := []history.DiskSpaceWindow{{
-		SetMark:      opt.Some(MarkAt(1, t0, 1, 100, 50)),
-		AckMark:      opt.Some(MarkAt(2, t0.Add(-10*time.Second), 2, 100, 50)),
-		ClearMark:    opt.Some(MarkAt(5, t0.Add(-10*time.Second), 3, 100, 200)),
-		ClearAckMark: opt.Some(MarkAt(6, t0.Add(-20*time.Second), 4, 100, 200)),
+		SetMark:      opt.Some(markAt(1, t0, 1, 100, 50)),
+		AckMark:      opt.Some(markAt(2, t0.Add(-10*time.Second), 2, 100, 50)),
+		ClearMark:    opt.Some(markAt(5, t0.Add(-10*time.Second), 3, 100, 200)),
+		ClearAckMark: opt.Some(markAt(6, t0.Add(-20*time.Second), 4, 100, 200)),
 	}}
 	var f checkcore.Findings
 	ValidateWindows(valid, &f)
@@ -30,8 +40,8 @@ func TestValidateWindowsUsesSpaceGenOverBackwardClock(t *testing.T) {
 	}
 
 	bad := []history.DiskSpaceWindow{{
-		SetMark: opt.Some(MarkAt(1, t0, 5, 100, 50)),
-		AckMark: opt.Some(MarkAt(2, t0.Add(time.Second), 4, 100, 50)),
+		SetMark: opt.Some(markAt(1, t0, 5, 100, 50)),
+		AckMark: opt.Some(markAt(2, t0.Add(time.Second), 4, 100, 50)),
 	}}
 	var f2 checkcore.Findings
 	ValidateWindows(bad, &f2)
@@ -44,10 +54,10 @@ func TestCheckOpsDetectsUnexpectedAndBypassedDiskFull(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	windows := []history.DiskSpaceWindow{{
 		Life:         0,
-		SetMark:      opt.Some(MarkAt(2, t0, 1, 100, 50)),
-		AckMark:      opt.Some(MarkAt(3, t0, 2, 100, 50)),
-		ClearMark:    opt.Some(MarkAt(10, t0, 3, 100, 200)),
-		ClearAckMark: opt.Some(MarkAt(11, t0, 4, 100, 200)),
+		SetMark:      opt.Some(markAt(2, t0, 1, 100, 50)),
+		AckMark:      opt.Some(markAt(3, t0, 2, 100, 50)),
+		ClearMark:    opt.Some(markAt(10, t0, 3, 100, 200)),
+		ClearAckMark: opt.Some(markAt(11, t0, 4, 100, 200)),
 	}}
 
 	ops := []history.Op{
@@ -72,8 +82,8 @@ func TestExtendOnIsClassifiedAsExemptWrite(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	windows := []history.DiskSpaceWindow{{
 		Life:    0,
-		SetMark: opt.Some(MarkAt(1, t0, 1, 100, 50)),
-		AckMark: opt.Some(MarkAt(2, t0, 2, 100, 50)),
+		SetMark: opt.Some(markAt(1, t0, 1, 100, 50)),
+		AckMark: opt.Some(markAt(2, t0, 2, 100, 50)),
 	}}
 	okExtend := history.Op{
 		ID: 1, Invoked: 3, Ended: 4, Outcome: history.OK,
@@ -104,8 +114,8 @@ func TestDiskSpaceWindowLifeScopingAndBoundaries(t *testing.T) {
 	// Uncleared life-0 window must not affect life-1 writes or mask spurious life-1 DISK_FULL.
 	multi := []history.DiskSpaceWindow{{
 		Life:    0,
-		SetMark: opt.Some(MarkAt(1, t0, 1, 100, 50)),
-		AckMark: opt.Some(MarkAt(2, t0, 2, 100, 50)),
+		SetMark: opt.Some(markAt(1, t0, 1, 100, 50)),
+		AckMark: opt.Some(markAt(2, t0, 2, 100, 50)),
 	}}
 	life1OK := history.Op{
 		ID: 1, Invoked: 5, Ended: 6, Outcome: history.OK,
@@ -124,10 +134,10 @@ func TestDiskSpaceWindowLifeScopingAndBoundaries(t *testing.T) {
 	// Exact ClearAckMark boundary: startAt == ClearAckMark.At is NOT possibly full.
 	closed := []history.DiskSpaceWindow{{
 		Life:         0,
-		SetMark:      opt.Some(MarkAt(1, t0, 1, 100, 50)),
-		AckMark:      opt.Some(MarkAt(2, t0, 2, 100, 50)),
-		ClearMark:    opt.Some(MarkAt(4, t0, 3, 100, 200)),
-		ClearAckMark: opt.Some(MarkAt(5, t0, 4, 100, 200)),
+		SetMark:      opt.Some(markAt(1, t0, 1, 100, 50)),
+		AckMark:      opt.Some(markAt(2, t0, 2, 100, 50)),
+		ClearMark:    opt.Some(markAt(4, t0, 3, 100, 200)),
+		ClearAckMark: opt.Some(markAt(5, t0, 4, 100, 200)),
 	}}
 	if history.PossiblyFull(closed, 0, 5, 6) {
 		t.Fatal("PossiblyFull returned true for startAt == ClearAckMark.At, want false")

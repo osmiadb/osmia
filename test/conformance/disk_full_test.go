@@ -339,9 +339,25 @@ func TestDiskFullAuthFenceNineStagePrecedence(t *testing.T) {
 	}); out.reason != "TENANT_FENCED" {
 		t.Errorf("writer ExecuteTx on fenced+DISK_FULL = %s, want TENANT_FENCED", out)
 	}
+	if out := writer.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Tenant:         tenantKey("fenced"),
+		IdempotencyKey: "k-fenced-writer-long",
+		IdempotencyTtl: durationpb.New(2 * time.Hour),
+		Steps:          []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id, v) VALUES (14, 140)")},
+	}); out.reason != "TENANT_FENCED" {
+		t.Errorf("writer ExecuteTx on fenced+DISK_FULL with TTL>1h = %s, want TENANT_FENCED", out)
+	}
 	txFenced := writer.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("fenced")})
 	if out, _ := txFenced.call(t, "Execute", executeMessage(sqlStep("INSERT INTO t (id, v) VALUES (15, 150)"))); out.reason != "TENANT_FENCED" {
 		t.Errorf("writer Transaction Execute on fenced+DISK_FULL = %s, want TENANT_FENCED", out)
+	}
+	txFencedLong := writer.begin(t, &osmiav1.BeginTx{
+		Tenant:         tenantKey("fenced"),
+		IdempotencyKey: "k-fenced-tx-writer-long",
+		IdempotencyTtl: durationpb.New(2 * time.Hour),
+	})
+	if out, _ := txFencedLong.call(t, "Execute", executeMessage(sqlStep("INSERT INTO t (id, v) VALUES (15, 150)"))); out.reason != "TENANT_FENCED" {
+		t.Errorf("writer Transaction Execute on fenced+DISK_FULL with TTL>1h = %s, want TENANT_FENCED", out)
 	}
 
 	// 4. Authorized caller on unfenced tenant gets DISK_FULL ahead of step_params and Assert.resolve.

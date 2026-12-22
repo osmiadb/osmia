@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/test/harness/check"
-	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -379,8 +378,8 @@ func TestCheckStop(t *testing.T) {
 func TestCheckStopReturnsBothWindowAndStopViolations(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	badWindows := []history.DiskSpaceWindow{{
-		SetMark: opt.Some(diskfullcheck.MarkAt(1, t0, 5, 100, 50)),
-		AckMark: opt.Some(diskfullcheck.MarkAt(2, t0, 4, 100, 50)),
+		SetMark: opt.Some(history.DiskSpaceMark{At: 1, ServerTime: t0, SpaceGen: 5, StopBytes: 100, AvailBytes: 50}),
+		AckMark: opt.Some(history.DiskSpaceMark{At: 2, ServerTime: t0, SpaceGen: 4, StopBytes: 100, AvailBytes: 50}),
 	}}
 	// Both OP-2 (invalid window) and SE-1 (engine stop) must be returned.
 	vsEngine := check.CheckStop(check.Stop{Stopped: true, Cause: "storage invariant violated (SE-1)"}, badWindows)

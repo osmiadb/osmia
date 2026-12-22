@@ -70,6 +70,10 @@
 //     NeedsCheckpoint triggers a checkpoint before retrying due rewrites.
 //   - FirstKey clones bytes read from a View so callers never retain memory
 //     owned by the View after it closes.
+//   - While DiskFull reports true, streamTransition holds StreamPromote
+//     (also finishing only the pass item on mid-flight DISK_FULL) while
+//     StreamExpire continues under DiskFullAllowInternal; WakeTransitions
+//     wakes the pass when disk space recovers.
 package streamupkeep
 
 import (

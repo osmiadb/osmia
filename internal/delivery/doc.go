@@ -30,7 +30,10 @@
 // service that the shard can deliver more, or when ConsumerDeliver reports
 // More (or fills the requested batch limit). Clearing readiness compares the
 // per-shard signal generation captured before the commit so a concurrent
-// Ready signal is never lost.
+// Ready signal is never lost. While diskFull reports true, dispatcher steps
+// hold without committing ConsumerDeliver or clearing sub.ready[shID] (also
+// on mid-flight DISK_FULL rejections), and WakeAll wakes every live
+// dispatcher when disk space recovers.
 //
 // # Locking and shutdown invariants
 //

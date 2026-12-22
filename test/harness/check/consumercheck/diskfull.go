@@ -7,7 +7,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
-// CheckDiskFull validates Control, Extend, and delivery records against
+// CheckDiskFull validates Control and Settle/Extend records against
 // life-scoped DiskSpaceWindow marks.
 func CheckDiskFull(env Env, windows []history.DiskSpaceWindow) {
 	for _, rc := range env.Consumes {

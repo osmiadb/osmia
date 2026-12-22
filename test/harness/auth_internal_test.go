@@ -23,6 +23,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -365,5 +367,86 @@ func TestTenantOfReceiptRespectsLayout(t *testing.T) {
 	org := encode(auth.Base()+1, "tenant-4")
 	if got := tenantOfReceipt(auth, org); got != "h_org/tenant-4" {
 		t.Fatalf("tenantOfReceipt(auth, org) = %q, want %q", got, "h_org/tenant-4")
+	}
+}
+
+func TestAuthGrantRenamePassesTX2AndOP1(t *testing.T) {
+	if !*processesFlag {
+		t.Skip("pass -processes to run real server grant+rename test")
+	}
+	const (
+		seed     Seed = 1
+		roleName      = "auth_rename_role"
+		srcTable      = "auth_rename_src"
+		dstTable      = "auth_rename_dst"
+	)
+	ddlOp := func(marker int64, sql string) workload.TxOp {
+		return workload.TxOp{
+			Tenant:           "",
+			FenceToken:       "",
+			MinLatestCatalog: false,
+			Planned:          false,
+			Body: workload.ExecuteTxBody{
+				Mode:        workload.BatchReadWrite(),
+				Steps:       []history.Step{{SQL: sql}},
+				Emits:       nil,
+				Settlements: nil,
+				Idempotency: opt.Some(workload.BatchIdempotency{Key: workload.DDLMarkerKey(marker), TTLSeconds: 0}),
+				Limit:       0,
+				Cut:         opt.None[workload.BatchCut](),
+				Sched:       opt.None[workload.SchedFill](),
+			},
+		}
+	}
+	dir := t.TempDir()
+	run := serverRun{
+		seed:     seed,
+		authSeed: opt.Some(uint64(seed)),
+		serial:   false,
+		waits:    true,
+		lives:    []serverLife{{}},
+		restart: func(ctx context.Context, s scriptServer, life int) error {
+			ops := []workload.TxOp{
+				ddlOp(authRunMarkers+10, "CREATE TABLE "+srcTable+" (k INT64, PRIMARY KEY (k))"),
+				ddlOp(authRunMarkers+11, "CREATE ROLE "+roleName),
+				ddlOp(authRunMarkers+12, "GRANT SELECT ON TABLE "+srcTable+" TO "+roleName),
+				ddlOp(authRunMarkers+13, "ALTER TABLE "+srcTable+" RENAME TO "+dstTable),
+			}
+			return sendAll(ctx, s.addr, history.EntryGRPC, s.auth, life, s.worker, ops, s.rec)
+		},
+	}
+	res := &Result{Seed: seed, LogLayer: ServerLogLayer}
+	if _, err := runServerRun(t.Context(), run, dir, res); err != nil {
+		t.Fatalf("runServerRun: %v", err)
+	}
+	if len(res.Violations) > 0 {
+		t.Fatalf("grant+rename run produced %d violations: %+v", len(res.Violations), res.Violations)
+	}
+	var sawGrantMove bool
+	for _, cm := range res.Commits {
+		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+		if err != nil {
+			t.Fatalf("DecodeEntry(LSN %d): %v", cm.LSN, err)
+		}
+		var hasGrantDel, hasGrantPut bool
+		for _, m := range e.Mutations {
+			switch m := m.(type) {
+			case logentry.TableDelete:
+				if bytes.HasPrefix(m.Key, keys.Grant.Tag()) {
+					hasGrantDel = true
+				}
+			case logentry.TablePut:
+				if bytes.HasPrefix(m.Key, keys.Grant.Tag()) {
+					hasGrantPut = true
+				}
+			}
+		}
+		if hasGrantDel && hasGrantPut {
+			sawGrantMove = true
+			break
+		}
+	}
+	if !sawGrantMove {
+		t.Fatalf("expected committed rename entry with both 0x0e delete and put")
 	}
 }

@@ -17,7 +17,10 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // onlineViolation returns a violation of invariant that the check of the
@@ -33,8 +36,9 @@ func onlineViolation(invariant, format string, args ...any) history.Violation {
 //
 //   - The committed entry of a batch of immediate ALTER TABLE statements, on
 //     Meta, writes only names and definitions of the catalog, the record of
-//     its idempotency key, and deletes of the ranges of the keys of the
-//     indexes, the unique constraints, and the counters that the change
+//     its idempotency key, paired 0x0e table grant moves (delete + put) when
+//     the batch contains a RENAME, and deletes of the ranges of the keys of
+//     the indexes, the unique constraints, and the counters that the change
 //     takes away. It writes no row, and deletes no range of rows.
 //
 //   - The entries of the sync of such a batch to each Data Shard write no
@@ -82,11 +86,14 @@ func onlineViolation(invariant, format string, args ...any) history.Violation {
 // ops the history of the run, and windows the life-scoped DiskSpaceWindow
 // marks recorded during the run.
 func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows []history.DiskSpaceWindow) []history.Violation {
-	alters := map[string]bool{}
+	alters := map[string]alterKind{}
 	for _, op := range ops {
-		if op.Request != nil && immediateAlters(op.Request.Steps()) {
+		if op.Request == nil {
+			continue
+		}
+		if kind, ok := classifyImmediateAlter(op.Request.Steps()); ok {
 			if key, ok := op.Request.Key().Get(); ok && key != "" {
-				alters[key] = true
+				alters[key] = kind
 			}
 		}
 	}
@@ -103,9 +110,9 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows
 			continue
 		}
 		if ids.ShardID(fe.ShardID) == shardmap.MetaID {
-			if alterEntry(e, prefix, alters) {
+			if kind, ok := alterEntry(e, prefix, alters); ok {
 				versions = append(versions, fe.LSN)
-				vs = append(vs, checkAlterEntry(fe, e)...)
+				vs = append(vs, checkAlterEntry(fe, e, kind)...)
 			}
 			continue
 		}
@@ -124,25 +131,114 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows
 	return vs
 }
 
-func immediateAlters(steps []history.Step) bool {
-	return checkcore.ImmediateAlters(steps)
+type alterKind uint8
+
+const (
+	alterNonRename alterKind = iota
+	alterWithRename
+)
+
+func classifyImmediateAlter(steps []history.Step) (alterKind, bool) {
+	if len(steps) == 0 {
+		return alterNonRename, false
+	}
+	kind := alterNonRename
+	for _, st := range steps {
+		p, err := syntax.Parse(st.SQL)
+		if err != nil {
+			return alterNonRename, false
+		}
+		a, ok := p.Statement.(*syntax.AlterTable)
+		if !ok {
+			return alterNonRename, false
+		}
+		if a.Action == syntax.AlterRenameTable {
+			kind = alterWithRename
+		}
+	}
+	return kind, true
 }
 
 // alterEntry reports whether the entry e writes the record of a key of
-// alters, the keys of the batches of immediate ALTER TABLE statements.
-// prefix is the prefix of the records of the keys without a tenant.
-func alterEntry(e logentry.Entry, prefix []byte, alters map[string]bool) bool {
+// alters, the keys of the batches of immediate ALTER TABLE statements, and
+// returns the batch's alterKind. prefix is the prefix of the records of the
+// keys without a tenant.
+func alterEntry(e logentry.Entry, prefix []byte, alters map[string]alterKind) (alterKind, bool) {
 	for _, m := range e.Mutations {
-		if put, ok := m.(logentry.TablePut); ok && bytes.HasPrefix(put.Key, prefix) && alters[string(put.Key[len(prefix):])] {
-			return true
+		if put, ok := m.(logentry.TablePut); ok && bytes.HasPrefix(put.Key, prefix) {
+			if kind, ok := alters[string(put.Key[len(prefix):])]; ok {
+				return kind, true
+			}
 		}
 	}
-	return false
+	return alterNonRename, false
+}
+
+type grantMoveKey struct {
+	role   authz.RoleName
+	priv   authz.Privilege
+	schema string
+}
+
+type grantMoveSeen struct {
+	hasPut bool
+	hasDel bool
+}
+
+func tableGrantMoveKey(key []byte) (grantMoveKey, bool) {
+	g, err := catalog.DecodeGrantKey(key)
+	if err != nil || g.Target.Kind() != catalog.GrantTargetTable {
+		return grantMoveKey{}, false
+	}
+	mk := g.Target.Match(catalog.GrantTargetCases[grantMoveKey]{
+		Instance:   func() grantMoveKey { return grantMoveKey{} },
+		Schema:     func(types.ValidName) grantMoveKey { return grantMoveKey{} },
+		TenantType: func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
+		Table: func(s, _ types.ValidName) grantMoveKey {
+			return grantMoveKey{role: g.Role, priv: g.Privilege, schema: s.String()}
+		},
+		Stream:   func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
+		Queue:    func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
+		Consumer: func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
+		Schedule: func(types.ValidName, types.ValidName) grantMoveKey { return grantMoveKey{} },
+	})
+	return mk, true
 }
 
 // checkAlterEntry checks the entry e of a batch of immediate ALTER TABLE
 // statements, which the frame fe holds on Meta.
-func checkAlterEntry(fe commitlog.FrameEntry, e logentry.Entry) []history.Violation {
+func checkAlterEntry(fe commitlog.FrameEntry, e logentry.Entry, kind alterKind) []history.Violation {
+	var moves map[grantMoveKey]grantMoveSeen
+	if kind == alterWithRename {
+		moves = map[grantMoveKey]grantMoveSeen{}
+		for _, m := range e.Mutations {
+			switch m := m.(type) {
+			case logentry.TablePut:
+				if mk, ok := tableGrantMoveKey(m.Key); ok {
+					s := moves[mk]
+					s.hasPut = true
+					moves[mk] = s
+				}
+			case logentry.TableDelete:
+				if mk, ok := tableGrantMoveKey(m.Key); ok {
+					s := moves[mk]
+					s.hasDel = true
+					moves[mk] = s
+				}
+			}
+		}
+	}
+	isGrantMove := func(key []byte) bool {
+		if kind != alterWithRename || !bytes.HasPrefix(key, keys.Grant.Tag()) {
+			return false
+		}
+		mk, ok := tableGrantMoveKey(key)
+		if !ok {
+			return false
+		}
+		s := moves[mk]
+		return s.hasPut && s.hasDel
+	}
 	var vs []history.Violation
 	add := func(format string, args ...any) {
 		vs = append(vs, onlineViolation("OP-1", "the entry at LSN %d of %q of an immediate ALTER TABLE %s", fe.LSN, fe.ShardID, fmt.Sprintf(format, args...)))
@@ -150,12 +246,12 @@ func checkAlterEntry(fe commitlog.FrameEntry, e logentry.Entry) []history.Violat
 	for _, m := range e.Mutations {
 		switch m := m.(type) {
 		case logentry.TablePut:
-			if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) && !bytes.HasPrefix(m.Key, keys.Name.Tag()) && !bytes.HasPrefix(m.Key, keys.IdempotencyKey.Tag()) {
-				add("writes the key %x, which is no name, no definition, and no record of a key", m.Key)
+			if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) && !bytes.HasPrefix(m.Key, keys.Name.Tag()) && !bytes.HasPrefix(m.Key, keys.IdempotencyKey.Tag()) && !isGrantMove(m.Key) {
+				add("writes the key %x, which is no name, no definition, no record of a key, and no grant move of a rename", m.Key)
 			}
 		case logentry.TableDelete:
-			if !bytes.HasPrefix(m.Key, keys.Name.Tag()) {
-				add("deletes the key %x, which is no name", m.Key)
+			if !bytes.HasPrefix(m.Key, keys.Name.Tag()) && !isGrantMove(m.Key) {
+				add("deletes the key %x, which is no name and no grant move of a rename", m.Key)
 			}
 		case logentry.TableDeleteRange:
 			if bytes.HasPrefix(m.Lower, keys.TableRow.Tag()) {

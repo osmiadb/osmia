@@ -767,7 +767,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetStream, schemaOf(s.Name), s.Name.Name.Name)
 		if s.Cascade {
-			b.auth.expectConsumerGrantDelete()
+			b.auth.expectStreamCascadeGrantDelete(id, s.Name.Name.Name, b.model, b.createdConsumers)
 		}
 		return nil, nil
 	case *syntax.AlterTable:
@@ -825,7 +825,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, nil
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
 		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
-		return nil, b.auth.recordAuthStmt(s)
+		return nil, b.auth.recordAuthStmt(s, b.model)
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)
 	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:

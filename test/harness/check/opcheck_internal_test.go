@@ -15,7 +15,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // alterKey is the idempotency key of the batch of ALTER TABLE of the tests of
@@ -260,4 +262,131 @@ func TestCheckOnlineChangesExcusesAPlannedBatchThatKeptConflicting(t *testing.T)
 		t.Fatalf("a planned batch that kept conflicting, and a request after it: got the violations %v, want none", vs)
 	}
 	onlineReports(t, CheckOnlineChanges(nil, []history.Op{planned(0, history.MethodExecuteTx, history.OK, ""), planned(1, history.MethodTransaction, history.Fail, conflict)}, nil), "OP-1", "operation 1 of the worker of the changes", "failed with TX_CONFLICT")
+}
+
+func testOPGrantKey(t *testing.T, role string, priv authz.Privilege, kind catalog.GrantTargetKind, schema, obj string) []byte {
+	t.Helper()
+	rn, err := authz.ParseRoleName(role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn, err := types.ParseName("schema", schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	on, err := types.ParseName("object", obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, ok := catalog.ObjectGrantTarget(kind, sn, on)
+	if !ok {
+		t.Fatalf("invalid grant target kind %v", kind)
+	}
+	key, err := catalog.GrantKey(catalog.GrantRecord{Role: rn, Privilege: priv, Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func TestCheckOnlineChangesGrantMovesOnRename(t *testing.T) {
+	opsWith := func(steps ...string) []history.Op {
+		ss := make([]history.Step, len(steps))
+		for i, s := range steps {
+			ss[i] = history.Step{SQL: s}
+		}
+		return []history.Op{{
+			ID:      0,
+			Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some(alterKey), Steps: ss}},
+			Outcome: history.OK,
+			Invoked: 0,
+			Ended:   1,
+		}}
+	}
+	delT := logentry.TableDelete{Key: testOPGrantKey(t, "r1", authz.PrivSelect, catalog.GrantTargetTable, "public", "t")}
+	delT2 := logentry.TableDelete{Key: testOPGrantKey(t, "r1", authz.PrivSelect, catalog.GrantTargetTable, "public", "t2")}
+	putT2 := logentry.TablePut{Key: testOPGrantKey(t, "r1", authz.PrivSelect, catalog.GrantTargetTable, "public", "t2"), Value: []byte("g")}
+	putT3 := logentry.TablePut{Key: testOPGrantKey(t, "r1", authz.PrivSelect, catalog.GrantTargetTable, "public", "t3"), Value: []byte("g")}
+	delStream := logentry.TableDelete{Key: testOPGrantKey(t, "r1", authz.PrivEmit, catalog.GrantTargetStream, "public", "s1")}
+	putStream := logentry.TablePut{Key: testOPGrantKey(t, "r1", authz.PrivEmit, catalog.GrantTargetStream, "public", "s2"), Value: []byte("g")}
+	rn, err := authz.ParseRoleName("r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putRole := logentry.TablePut{Key: catalog.RoleKey(rn), Value: []byte("r")}
+
+	cases := []struct {
+		name  string
+		steps []string
+		more  []logentry.Mutation
+		want  int
+	}{
+		{
+			name:  "rename_with_paired_grant_move",
+			steps: []string{"ALTER TABLE t RENAME TO t2"},
+			more:  []logentry.Mutation{delT, putT2},
+			want:  0,
+		},
+		{
+			name:  "chained_rename_with_intermediate_tombstone",
+			steps: []string{"ALTER TABLE t RENAME TO t2", "ALTER TABLE t2 RENAME TO t3"},
+			more:  []logentry.Mutation{delT, delT2, putT3},
+			want:  0,
+		},
+		{
+			name:  "non_rename_alter_with_grant_put",
+			steps: []string{"ALTER TABLE t ADD COLUMN c Nullable(INT64)"},
+			more:  []logentry.Mutation{putT2},
+			want:  1,
+		},
+		{
+			name:  "non_rename_alter_with_grant_delete",
+			steps: []string{"ALTER TABLE t ADD COLUMN c Nullable(INT64)"},
+			more:  []logentry.Mutation{delT},
+			want:  1,
+		},
+		{
+			name:  "non_rename_alter_with_paired_grant_move",
+			steps: []string{"ALTER TABLE t ADD COLUMN c Nullable(INT64)"},
+			more:  []logentry.Mutation{delT, putT2},
+			want:  2,
+		},
+		{
+			name:  "rename_with_lone_grant_put",
+			steps: []string{"ALTER TABLE t RENAME TO t2"},
+			more:  []logentry.Mutation{putT2},
+			want:  1,
+		},
+		{
+			name:  "rename_with_lone_grant_delete",
+			steps: []string{"ALTER TABLE t RENAME TO t2"},
+			more:  []logentry.Mutation{delT},
+			want:  1,
+		},
+		{
+			name:  "rename_with_paired_stream_grant_move",
+			steps: []string{"ALTER TABLE t RENAME TO t2"},
+			more:  []logentry.Mutation{delStream, putStream},
+			want:  2,
+		},
+		{
+			name:  "rename_with_role_put",
+			steps: []string{"ALTER TABLE t RENAME TO t2"},
+			more:  []logentry.Mutation{putRole},
+			want:  1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := CheckOnlineChanges(alterFrames(t, tc.more, nil), opsWith(tc.steps...), nil)
+			if len(vs) != tc.want {
+				t.Fatalf("got %d violations %v, want %d OP-1", len(vs), vs, tc.want)
+			}
+			for _, v := range vs {
+				if v.Invariant != "OP-1" {
+					t.Errorf("got invariant %s, want OP-1: %v", v.Invariant, v)
+				}
+			}
+		})
+	}
 }

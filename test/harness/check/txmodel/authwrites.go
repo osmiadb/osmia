@@ -28,24 +28,47 @@ type authGrantEntry struct {
 	target    authGrantTarget
 }
 
+type rolePriv struct {
+	role string
+	priv authz.Privilege
+}
+
+// grantChain records the rename path of a pre-batch grant target across RENAME,
+// DROP, and REVOKE statements in one batch so intermediate write-buffer delete
+// tombstones are accepted only when the chain accounts for them.
+type grantChain struct {
+	orig          authGrantTarget
+	intermediates map[authGrantTarget]bool
+	current       authGrantTarget
+	dropped       bool
+	revoked       map[rolePriv]bool
+}
+
 // authExpect tracks the exact set of 0x0d..0x11 auth catalog mutations
-// explained by the statements that a BatchRun has executed.
+// explained by the statements that a BatchRun has executed, mirroring the
+// last-write-wins tombstone semantics of the transaction write buffer.
 type authExpect struct {
-	rolePuts            map[string]bool
-	roleDeletes         map[string]bool
-	grantRoleDeletes    map[string]bool
-	grantPuts           map[authGrantEntry]bool
-	grantDeletes        map[authGrantEntry]bool
-	droppedOrigins      map[authGrantTarget]bool
-	consumerGrantDelete bool
-	// origin maps a live object target name to its pre-batch target name
-	// across RENAME statements. fresh marks targets created in this batch
-	// that have no pre-batch grants.
-	origin      map[authGrantTarget]authGrantTarget
-	fresh       map[authGrantTarget]bool
-	tokenPuts   map[string]bool
-	tokenAlters map[string]bool
-	tokenDelete bool
+	rolePuts         map[string]bool
+	roleDeletes      map[string]bool
+	grantRoleDeletes map[string]bool
+	grantPuts        map[authGrantEntry]bool
+	grantDeletes     map[authGrantEntry]bool
+	// droppedTargets records pre-batch object targets dropped directly without
+	// a preceding rename chain in this batch.
+	droppedTargets map[authGrantTarget]bool
+	// chains holds rename histories for pre-batch object targets in statement
+	// order; liveChain indexes non-dropped chains by their current live name.
+	chains    []*grantChain
+	liveChain map[authGrantTarget]*grantChain
+	// fresh marks targets created in this batch that have no pre-batch grants.
+	fresh                map[authGrantTarget]bool
+	tokenPuts            map[string]bool
+	tokenAlters          map[string]bool
+	tokenAlterRotations  map[string]int
+	rotatedDropCount     int
+	droppedTokenIDs      map[ids.ObjectID]bool
+	droppedTokenDigests  map[[32]byte]bool
+	unresolvedTokenDrops map[string]bool
 }
 
 func schemaOf(name *syntax.ObjectName) string {
@@ -55,17 +78,7 @@ func schemaOf(name *syntax.ObjectName) string {
 	return catalog.PublicName
 }
 
-func (e *authExpect) originOf(t authGrantTarget) (orig authGrantTarget, isFresh bool) {
-	if e.fresh[t] {
-		return authGrantTarget{}, true
-	}
-	if prev, ok := e.origin[t]; ok {
-		return prev, false
-	}
-	return t, false
-}
-
-func (e *authExpect) recordAuthStmt(s syntax.Statement) error {
+func (e *authExpect) recordAuthStmt(s syntax.Statement, m *Model) error {
 	switch s := s.(type) {
 	case *syntax.CreateRole:
 		e.expectRolePut(s.Name.Name)
@@ -81,16 +94,59 @@ func (e *authExpect) recordAuthStmt(s syntax.Statement) error {
 		}
 		e.tokenPuts[s.Name.Name] = true
 	case *syntax.AlterToken:
-		if e.tokenAlters == nil {
-			e.tokenAlters = map[string]bool{}
-		}
-		e.tokenAlters[s.Name.Name] = true
+		e.expectTokenAlter(s)
 	case *syntax.DropToken:
-		e.tokenDelete = true
+		e.expectTokenDelete(s, m)
 	default:
 		return fmt.Errorf("unexpected auth statement %T", s)
 	}
 	return nil
+}
+
+func (e *authExpect) expectTokenAlter(s *syntax.AlterToken) {
+	name := s.Name.Name
+	if e.tokenAlters == nil {
+		e.tokenAlters = map[string]bool{}
+	}
+	e.tokenAlters[name] = true
+	for _, st := range s.Settings {
+		if st.Name != nil && st.Name.Name == "sha256" {
+			if e.tokenAlterRotations == nil {
+				e.tokenAlterRotations = map[string]int{}
+			}
+			e.tokenAlterRotations[name]++
+		}
+	}
+}
+
+func (e *authExpect) expectTokenDelete(s *syntax.DropToken, m *Model) {
+	name := s.Name.Name
+	wasCreated := e.tokenPuts[name]
+	delete(e.tokenPuts, name)
+	delete(e.tokenAlters, name)
+	e.rotatedDropCount += e.tokenAlterRotations[name]
+	delete(e.tokenAlterRotations, name)
+	if !wasCreated && m != nil {
+		if id, ok := m.tokenIDs[name]; ok {
+			rec := m.tokens[id]
+			if e.droppedTokenIDs == nil {
+				e.droppedTokenIDs = map[ids.ObjectID]bool{}
+			}
+			if e.droppedTokenDigests == nil {
+				e.droppedTokenDigests = map[[32]byte]bool{}
+			}
+			e.droppedTokenIDs[id] = true
+			e.droppedTokenDigests[rec.Digest.Sum()] = true
+			return
+		}
+		if s.IfExists && m.authTokensSeen {
+			return
+		}
+	}
+	if e.unresolvedTokenDrops == nil {
+		e.unresolvedTokenDrops = map[string]bool{}
+	}
+	e.unresolvedTokenDrops[name] = true
 }
 
 func (e *authExpect) expectRolePut(name string) {
@@ -98,9 +154,11 @@ func (e *authExpect) expectRolePut(name string) {
 		e.rolePuts = map[string]bool{}
 	}
 	e.rolePuts[name] = true
+	delete(e.roleDeletes, name)
 }
 
 func (e *authExpect) expectRoleDelete(name string) {
+	delete(e.rolePuts, name)
 	if e.roleDeletes == nil {
 		e.roleDeletes = map[string]bool{}
 	}
@@ -109,6 +167,19 @@ func (e *authExpect) expectRoleDelete(name string) {
 	}
 	e.roleDeletes[name] = true
 	e.grantRoleDeletes[name] = true
+	for _, g := range slices.SortedFunc(maps.Keys(e.grantPuts), compareGrantEntry) {
+		if g.role == name {
+			delete(e.grantPuts, g)
+			e.addGrantDelete(g)
+		}
+	}
+}
+
+func (e *authExpect) addGrantDelete(entry authGrantEntry) {
+	if e.grantDeletes == nil {
+		e.grantDeletes = map[authGrantEntry]bool{}
+	}
+	e.grantDeletes[entry] = true
 }
 
 func (e *authExpect) expectGrant(spec syntax.GrantSpec, revoke bool) error {
@@ -127,20 +198,29 @@ func (e *authExpect) expectGrant(spec syntax.GrantSpec, revoke bool) error {
 				return fmt.Errorf("unknown privilege %q in GRANT or REVOKE", rawPriv)
 			}
 			entry := authGrantEntry{role: spec.Role.Name, privilege: priv, target: target}
+			rp := rolePriv{role: entry.role, priv: entry.privilege}
 			if revoke {
 				delete(e.grantPuts, entry)
-				orig, isFresh := e.originOf(target)
-				if !isFresh {
-					if e.grantDeletes == nil {
-						e.grantDeletes = map[authGrantEntry]bool{}
+				e.addGrantDelete(entry)
+				if c := e.liveChain[target]; c != nil {
+					if c.revoked == nil {
+						c.revoked = map[rolePriv]bool{}
 					}
-					e.grantDeletes[authGrantEntry{role: entry.role, privilege: entry.privilege, target: orig}] = true
+					c.revoked[rp] = true
+					e.addGrantDelete(authGrantEntry{role: entry.role, privilege: entry.privilege, target: c.orig})
+					for _, mi := range slices.SortedFunc(maps.Keys(c.intermediates), compareGrantTarget) {
+						e.addGrantDelete(authGrantEntry{role: entry.role, privilege: entry.privilege, target: mi})
+					}
 				}
 			} else {
 				if e.grantPuts == nil {
 					e.grantPuts = map[authGrantEntry]bool{}
 				}
 				e.grantPuts[entry] = true
+				delete(e.grantDeletes, entry)
+				if c := e.liveChain[target]; c != nil {
+					delete(c.revoked, rp)
+				}
 			}
 		}
 		return nil
@@ -151,7 +231,7 @@ func (e *authExpect) expectGrant(spec syntax.GrantSpec, revoke bool) error {
 
 func (e *authExpect) expectFreshObject(kind catalog.GrantTargetKind, schema, name string) {
 	t := authGrantTarget{kind: kind, schema: schema, object: name}
-	delete(e.origin, t)
+	delete(e.liveChain, t)
 	if e.fresh == nil {
 		e.fresh = map[authGrantTarget]bool{}
 	}
@@ -164,24 +244,42 @@ func compareGrantEntry(a, b authGrantEntry) int {
 
 func (e *authExpect) expectObjectGrantDelete(kind catalog.GrantTargetKind, schema, name string) {
 	t := authGrantTarget{kind: kind, schema: schema, object: name}
-	orig, isFresh := e.originOf(t)
-	if !isFresh {
-		if e.droppedOrigins == nil {
-			e.droppedOrigins = map[authGrantTarget]bool{}
-		}
-		e.droppedOrigins[orig] = true
-	}
-	delete(e.origin, t)
-	delete(e.fresh, t)
 	for _, g := range slices.SortedFunc(maps.Keys(e.grantPuts), compareGrantEntry) {
 		if g.target == t {
 			delete(e.grantPuts, g)
+			e.addGrantDelete(g)
 		}
 	}
+	if c := e.liveChain[t]; c != nil {
+		c.dropped = true
+		if t != c.orig {
+			if c.intermediates == nil {
+				c.intermediates = map[authGrantTarget]bool{}
+			}
+			c.intermediates[t] = true
+		}
+		delete(e.liveChain, t)
+	} else if !e.fresh[t] {
+		if e.droppedTargets == nil {
+			e.droppedTargets = map[authGrantTarget]bool{}
+		}
+		e.droppedTargets[t] = true
+	}
+	delete(e.fresh, t)
 }
 
-func (e *authExpect) expectConsumerGrantDelete() {
-	e.consumerGrantDelete = true
+func (e *authExpect) expectStreamCascadeGrantDelete(id catalog.ObjectID, streamName string, m *Model, createdConsumers map[string]*syntax.CreateConsumer) {
+	if st := m.streamDefs[id]; st != nil {
+		for _, a := range st.Consumers {
+			e.expectObjectGrantDelete(catalog.GrantTargetConsumer, a.Schema, a.Name)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(createdConsumers)) {
+		c := createdConsumers[name]
+		if c.Stream != nil && c.Stream.Name.Name == streamName {
+			e.expectObjectGrantDelete(catalog.GrantTargetConsumer, schemaOf(c.Name), name)
+		}
+	}
 }
 
 func (e *authExpect) expectGrantRename(kind catalog.GrantTargetKind, schema, from, to string) {
@@ -190,7 +288,6 @@ func (e *authExpect) expectGrantRename(kind catalog.GrantTargetKind, schema, fro
 	if fromT == toT {
 		return
 	}
-	orig, isFresh := e.originOf(fromT)
 	var moved []authGrantEntry
 	for _, g := range slices.SortedFunc(maps.Keys(e.grantPuts), compareGrantEntry) {
 		if g.target == fromT {
@@ -199,24 +296,40 @@ func (e *authExpect) expectGrantRename(kind catalog.GrantTargetKind, schema, fro
 	}
 	for _, g := range moved {
 		delete(e.grantPuts, g)
+		e.addGrantDelete(g)
 		g.target = toT
 		e.grantPuts[g] = true
+		delete(e.grantDeletes, g)
 	}
-	delete(e.origin, fromT)
-	delete(e.fresh, fromT)
-	if isFresh {
-		delete(e.origin, toT)
+	if c := e.liveChain[fromT]; c != nil {
+		delete(e.liveChain, fromT)
+		if fromT != c.orig {
+			if c.intermediates == nil {
+				c.intermediates = map[authGrantTarget]bool{}
+			}
+			c.intermediates[fromT] = true
+		}
+		c.current = toT
+		if e.liveChain == nil {
+			e.liveChain = map[authGrantTarget]*grantChain{}
+		}
+		e.liveChain[toT] = c
+		return
+	}
+	if e.fresh[fromT] {
+		delete(e.fresh, fromT)
 		if e.fresh == nil {
 			e.fresh = map[authGrantTarget]bool{}
 		}
 		e.fresh[toT] = true
-	} else {
-		delete(e.fresh, toT)
-		if e.origin == nil {
-			e.origin = map[authGrantTarget]authGrantTarget{}
-		}
-		e.origin[toT] = orig
+		return
 	}
+	c := &grantChain{orig: fromT, current: toT}
+	e.chains = append(e.chains, c)
+	if e.liveChain == nil {
+		e.liveChain = map[authGrantTarget]*grantChain{}
+	}
+	e.liveChain[toT] = c
 }
 
 func grantTargetFromSyntax(t syntax.GrantTarget) (authGrantTarget, error) {
@@ -344,30 +457,24 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 	if len(writes) == 0 {
 		return
 	}
-	liveMoves := map[authGrantTarget]authGrantTarget{}
-	liveMoveDests := map[authGrantTarget]authGrantTarget{}
-	for _, cur := range slices.SortedFunc(maps.Keys(e.origin), compareGrantTarget) {
-		orig := e.origin[cur]
-		if cur != orig {
-			liveMoves[orig] = cur
-			liveMoveDests[cur] = orig
-		}
-	}
 
 	tokPutByID := map[ids.ObjectID]catalog.TokenRecord{}
 	grantPuts := map[authGrantEntry]bool{}
 	grantDeletes := map[authGrantEntry]bool{}
 	hashPuts := map[ids.ObjectID][][32]byte{}
-	var hashDeleteCount int
+	var unresolvedTokDeletes, unresolvedHashDeletes int
 
 	for _, aw := range writes {
 		switch classifyAuthKey(aw.Key) {
 		case authKeyToken:
-			if aw.Deleted {
-				continue
-			}
 			id, err := catalog.DecodeTokenKey(aw.Key)
 			if err != nil {
+				continue
+			}
+			if aw.Deleted {
+				if !e.droppedTokenIDs[id] {
+					unresolvedTokDeletes++
+				}
 				continue
 			}
 			rec, err := catalog.DecodeTokenRecord(aw.Value)
@@ -376,12 +483,14 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 			}
 			tokPutByID[id] = rec
 		case authKeyTokenHash:
-			if aw.Deleted {
-				hashDeleteCount++
-				continue
-			}
 			dg, err := catalog.DecodeTokenHashKey(aw.Key)
 			if err != nil {
+				continue
+			}
+			if aw.Deleted {
+				if !e.droppedTokenDigests[dg.Sum()] {
+					unresolvedHashDeletes++
+				}
 				continue
 			}
 			hr, err := catalog.DecodeTokenHashRecord(aw.Value)
@@ -404,18 +513,24 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 		}
 	}
 
-	alteredHashReplaced := false
+	alterHashBudget := e.rotatedDropCount
+	seenRotated := map[string]bool{}
 	for _, id := range slices.Sorted(maps.Keys(tokPutByID)) {
 		rec := tokPutByID[id]
-		if !e.tokenAlters[rec.Name.String()] {
+		name := rec.Name.String()
+		if !e.tokenAlters[name] || seenRotated[name] {
 			continue
 		}
 		if slices.Contains(hashPuts[id], rec.Digest.Sum()) {
-			alteredHashReplaced = true
-			break
+			seenRotated[name] = true
+			alterHashBudget += e.tokenAlterRotations[name]
 		}
 	}
-	allowAlterHashDelete := alteredHashReplaced && hashDeleteCount <= len(e.tokenAlters)
+	dropCap := len(e.unresolvedTokenDrops)
+	tokDeletesBad := unresolvedTokDeletes > dropCap || unresolvedHashDeletes < unresolvedTokDeletes
+	hashDeletesBad := unresolvedHashDeletes < unresolvedTokDeletes ||
+		unresolvedHashDeletes-unresolvedTokDeletes > alterHashBudget ||
+		unresolvedTokDeletes > dropCap
 
 	for _, aw := range writes {
 		switch classifyAuthKey(aw.Key) {
@@ -440,19 +555,20 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 			}
 			ge := authGrantEntry{role: g.Role.String(), privilege: g.Privilege, target: grantTargetFromCatalog(g.Target)}
 			if aw.Deleted {
-				if !e.allowGrantDelete(ge, liveMoves, grantPuts) {
+				if !e.allowGrantDelete(ge, grantPuts, grantDeletes) {
 					reportAuth(add, aw)
 				}
-			} else if !e.allowGrantPut(ge, liveMoveDests, grantDeletes) {
+			} else if !e.allowGrantPut(ge, grantPuts, grantDeletes) {
 				reportAuth(add, aw)
 			}
 		case authKeyToken:
-			if _, err := catalog.DecodeTokenKey(aw.Key); err != nil {
+			id, err := catalog.DecodeTokenKey(aw.Key)
+			if err != nil {
 				reportAuth(add, aw)
 				continue
 			}
 			if aw.Deleted {
-				if !e.tokenDelete {
+				if _, alsoPut := tokPutByID[id]; alsoPut || (!e.droppedTokenIDs[id] && tokDeletesBad) {
 					reportAuth(add, aw)
 				}
 				continue
@@ -468,7 +584,7 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 				continue
 			}
 			if aw.Deleted {
-				if !e.tokenDelete && !allowAlterHashDelete {
+				if !e.droppedTokenDigests[dg.Sum()] && hashDeletesBad {
 					reportAuth(add, aw)
 				}
 				continue
@@ -488,32 +604,71 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 	}
 }
 
-func (e *authExpect) allowGrantDelete(ge authGrantEntry, liveMoves map[authGrantTarget]authGrantTarget, grantPuts map[authGrantEntry]bool) bool {
-	if e.grantDeletes[ge] || e.grantRoleDeletes[ge.role] || e.droppedOrigins[ge.target] {
+func (e *authExpect) allowGrantDelete(ge authGrantEntry, grantPuts, grantDeletes map[authGrantEntry]bool) bool {
+	if e.grantPuts[ge] {
+		return false
+	}
+	if e.grantDeletes[ge] || e.grantRoleDeletes[ge.role] || e.droppedTargets[ge.target] {
 		return true
 	}
-	if e.consumerGrantDelete && ge.target.kind == catalog.GrantTargetConsumer {
-		return true
-	}
-	if dst, moved := liveMoves[ge.target]; moved {
-		dstEntry := authGrantEntry{role: ge.role, privilege: ge.privilege, target: dst}
-		if grantPuts[dstEntry] {
+	rp := rolePriv{role: ge.role, priv: ge.privilege}
+	for _, c := range e.chains {
+		if c.dropped {
+			if ge.target == c.orig || c.intermediates[ge.target] {
+				return true
+			}
+			continue
+		}
+		if c.revoked[rp] || e.grantRoleDeletes[ge.role] {
+			continue
+		}
+		inSource := (c.current != c.orig && ge.target == c.orig) || c.intermediates[ge.target]
+		if !inSource {
+			continue
+		}
+		dstEntry := authGrantEntry{role: ge.role, privilege: ge.privilege, target: c.current}
+		if grantPuts[dstEntry] && e.grantPutJustified(c, rp, grantPuts, grantDeletes, nil) {
 			return true
 		}
 	}
 	return false
 }
 
-func (e *authExpect) allowGrantPut(ge authGrantEntry, liveMoveDests map[authGrantTarget]authGrantTarget, grantDeletes map[authGrantEntry]bool) bool {
+func (e *authExpect) allowGrantPut(ge authGrantEntry, grantPuts, grantDeletes map[authGrantEntry]bool) bool {
 	if e.grantPuts[ge] {
 		return true
 	}
-	if orig, moved := liveMoveDests[ge.target]; moved {
-		origEntry := authGrantEntry{role: ge.role, privilege: ge.privilege, target: orig}
-		if grantDeletes[origEntry] || e.grantPuts[origEntry] {
+	rp := rolePriv{role: ge.role, priv: ge.privilege}
+	for _, c := range e.chains {
+		if !c.dropped && c.current == ge.target && e.grantPutJustified(c, rp, grantPuts, grantDeletes, nil) {
 			return true
 		}
-		if _, overwritten := liveMoveDests[orig]; overwritten {
+	}
+	return false
+}
+
+func (e *authExpect) grantPutJustified(c *grantChain, rp rolePriv, grantPuts, grantDeletes map[authGrantEntry]bool, visited []*grantChain) bool {
+	if c.dropped || c.revoked[rp] || e.grantRoleDeletes[rp.role] {
+		return false
+	}
+	if slices.Contains(visited, c) {
+		return false
+	}
+	if c.current == c.orig {
+		for _, mi := range slices.SortedFunc(maps.Keys(c.intermediates), compareGrantTarget) {
+			if grantDeletes[authGrantEntry{role: rp.role, privilege: rp.priv, target: mi}] {
+				return true
+			}
+		}
+		return false
+	}
+	origEntry := authGrantEntry{role: rp.role, privilege: rp.priv, target: c.orig}
+	if grantDeletes[origEntry] {
+		return true
+	}
+	nextVisited := append(visited, c)
+	for _, c2 := range e.chains {
+		if !c2.dropped && c2.current == c.orig && grantPuts[origEntry] && e.grantPutJustified(c2, rp, grantPuts, grantDeletes, nextVisited) {
 			return true
 		}
 	}

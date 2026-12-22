@@ -312,7 +312,7 @@ func runCached(t *testing.T, l *Processor, plans *plancache.Cache, tn tenant.Key
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := execute(tx, plans, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil)
+	res, err := execute(tx, plans, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil, nil, nil, nil)
 	out := cacheRun{err: errorText(err), reads: fmt.Sprintf("%+v", tx.Reads())}
 	if err == nil {
 		res.Complete = nil

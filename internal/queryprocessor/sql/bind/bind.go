@@ -122,6 +122,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -143,6 +144,9 @@ type Catalog struct {
 	// is a table that the transaction created. Its reads are not reads of
 	// the transaction: the snapshot does not change.
 	Snapshot catalog.Reader
+	// Scan enumerates catalog names for privilege collection on DROP SCHEMA
+	// CASCADE. It may be nil when callers do not supply a catalog scanner.
+	Scan catalog.Scan
 }
 
 // TenantScope is what bind knows of the tenant of a request: the ID of its
@@ -544,6 +548,11 @@ type stmtOutput struct {
 	optionals []int
 	// nextSemi counts SemiJoinIDs assigned within this statement.
 	nextSemi SemiJoinID
+	// privileges, sysviews, and requiresAdmin accumulate authorization
+	// requirements across the entire statement, including unused CTEs.
+	privileges    []authz.RequiredPrivilege
+	sysviews      []SysviewReq
+	requiresAdmin bool
 }
 
 // passGates holds bind-only reachability gating maps, path deduplication
@@ -671,20 +680,26 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	b := newBinder(configOf(c, req), p.ParamNames, p.Params)
 	st, err := b.statement(p.Statement)
 	if err != nil {
-		return Bound{}, err
+		return b.s.out.boundAuth(), err
 	}
 	if _, ok := st.(*Nothing); ok {
-		return Bound{Statement: st}, nil
+		out := b.s.out.boundAuth()
+		out.Statement = st
+		return out, nil
 	}
 	params, err := b.s.out.paramTable()
 	if err != nil {
-		return Bound{}, err
+		return b.s.out.boundAuth(), err
 	}
 	optionals, err := b.s.out.optionalItems(params)
 	if err != nil {
-		return Bound{}, err
+		return b.s.out.boundAuth(), err
 	}
-	return Bound{Statement: st, Params: params, Optionals: optionals}, nil
+	out := b.s.out.boundAuth()
+	out.Statement = st
+	out.Params = params
+	out.Optionals = optionals
+	return out, nil
 }
 
 // statement binds the statement s with the function of its kind, and gives

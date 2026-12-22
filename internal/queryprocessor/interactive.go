@@ -51,7 +51,7 @@ const (
 
 // Transaction runs one interactive transaction on the shard owning b.Tenant.
 func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interactive) (End, error)) error {
-	if err := b.Cap.Check(); err != nil {
+	if err := b.Cap.CheckTenant(b.Tenant); err != nil {
 		return err
 	}
 	var target Shard
@@ -133,12 +133,12 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		page = exec.PageRequest{Size: s.PageSize, Token: s.PageToken}
 	}
 	changes := fenceStatement(parsed.Statement)
+	var before func() error
 	if !changes {
-		if err := hooks.Before(); err != nil {
-			return exec.Result{}, err
-		}
+		before = hooks.Before
 	}
-	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil)
+	authCheck := authorizeInteractiveCheck(p, tx, hooks.Cap, parsed.Statement.Kind())
+	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, authCheck, before)
 	if err == nil {
 		err = hooks.After(changes)
 	}

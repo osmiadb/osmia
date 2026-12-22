@@ -37,6 +37,8 @@ type relation struct {
 	// reads holds the columns of the table or of the events of the
 	// relation that the statement reads, or is nil for another relation.
 	reads *ColumnSet
+	// onRead runs when an expression reads any column of the relation.
+	onRead func()
 	// item is the index of the relation in the items of FROM of its level,
 	// and offset the slot of its first column. put sets them.
 	item, offset int
@@ -104,6 +106,9 @@ func (r *relation) colIdent(pos int) dberr.Ident {
 func (c columnRef) expr(level int, item opt.Val[OptionalID]) *Expr {
 	col := c.rel.columns[c.pos]
 	colID := c.rel.colIdent(c.pos)
+	if c.rel.onRead != nil {
+		c.rel.onRead()
+	}
 	if pos := c.pos - c.rel.eventBase; pos >= 0 {
 		c.rel.reads.add(pos, item)
 	}

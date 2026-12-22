@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 const capMinted uint8 = 1
@@ -13,6 +14,19 @@ const capMinted uint8 = 1
 func checkCap(minted uint8, p authz.Principal, errMsg error) error {
 	if minted != capMinted || !p.Valid() {
 		return dberr.Internal(errMsg)
+	}
+	return nil
+}
+
+func checkCapTenant(minted uint8, p authz.Principal, bound, got tenant.Key, unminted, mismatch error) error {
+	if err := checkCap(minted, p, unminted); err != nil {
+		return err
+	}
+	if p.IsLoopback() {
+		return nil
+	}
+	if bound != got {
+		return dberr.Internal(mismatch)
 	}
 	return nil
 }
@@ -29,28 +43,46 @@ func (c CatalogTxCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted CatalogTxCap capability"))
 }
 
-// DataTxCap authorizes an ExecuteTx or Transaction request.
+// DataTxCap authorizes an ExecuteTx or Transaction request for Tenant.
+// When LifecycleOnly is true, the principal was admitted solely via FENCE or
+// PURGE on the tenant type and may execute only lifecycle statements.
 type DataTxCap struct {
-	minted    uint8
-	principal authz.Principal
+	minted        uint8
+	principal     authz.Principal
+	tenant        tenant.Key
+	lifecycleOnly bool
 }
 
 func (c DataTxCap) Valid() bool                { return c.minted == capMinted && c.principal.Valid() }
 func (c DataTxCap) Principal() authz.Principal { return c.principal }
+func (c DataTxCap) Tenant() tenant.Key         { return c.tenant }
+func (c DataTxCap) LifecycleOnly() bool        { return c.lifecycleOnly }
 func (c DataTxCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted DataTxCap capability"))
 }
+func (c DataTxCap) CheckTenant(tn tenant.Key) error {
+	return checkCapTenant(c.minted, c.principal, c.tenant, tn,
+		errors.New("unminted DataTxCap capability"),
+		errors.New("DataTxCap tenant does not match request tenant"))
+}
 
-// QueryCap authorizes a Query request.
+// QueryCap authorizes a Query request for Tenant.
 type QueryCap struct {
 	minted    uint8
 	principal authz.Principal
+	tenant    tenant.Key
 }
 
 func (c QueryCap) Valid() bool                { return c.minted == capMinted && c.principal.Valid() }
 func (c QueryCap) Principal() authz.Principal { return c.principal }
+func (c QueryCap) Tenant() tenant.Key         { return c.tenant }
 func (c QueryCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted QueryCap capability"))
+}
+func (c QueryCap) CheckTenant(tn tenant.Key) error {
+	return checkCapTenant(c.minted, c.principal, c.tenant, tn,
+		errors.New("unminted QueryCap capability"),
+		errors.New("QueryCap tenant does not match request tenant"))
 }
 
 // ConsumeCap authorizes a Consume stream request.
@@ -89,16 +121,23 @@ func (c ControlCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted ControlCap capability"))
 }
 
-// JobCap authorizes a StartJob or ControlJob request.
+// JobCap authorizes a StartJob or ControlJob request for Tenant.
 type JobCap struct {
 	minted    uint8
 	principal authz.Principal
+	tenant    tenant.Key
 }
 
 func (c JobCap) Valid() bool                { return c.minted == capMinted && c.principal.Valid() }
 func (c JobCap) Principal() authz.Principal { return c.principal }
+func (c JobCap) Tenant() tenant.Key         { return c.tenant }
 func (c JobCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted JobCap capability"))
+}
+func (c JobCap) CheckTenant(tn tenant.Key) error {
+	return checkCapTenant(c.minted, c.principal, c.tenant, tn,
+		errors.New("unminted JobCap capability"),
+		errors.New("JobCap tenant does not match request tenant"))
 }
 
 // MetricsCap authorizes access to /metrics.

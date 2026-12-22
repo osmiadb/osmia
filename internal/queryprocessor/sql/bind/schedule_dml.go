@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -51,6 +52,7 @@ func (b eventBinder) bindTriggerSchedule(s *syntax.TriggerSchedule) (Statement, 
 	if err != nil {
 		return nil, err
 	}
+	b.s.out.recordEventPriv(authz.PrivTrigger, catalog.KindSchedule, sc.Schema, sc.Object)
 	out := &TriggerSchedule{Schedule: sc}
 	if s.Time != nil {
 		x, err := exprBinder(b).compileAs(s.Time, &scope{}, typerule.Expect{T: types.Of(types.Timestamp)})

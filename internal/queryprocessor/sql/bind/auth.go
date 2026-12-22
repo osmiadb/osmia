@@ -94,6 +94,7 @@ func (*AlterToken) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLin
 func (*DropToken) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))        {}
 
 func (b ddlBinder) bindCreateRole(s *syntax.CreateRole) (Statement, error) {
+	b.s.out.requiresAdmin = true
 	role, err := authz.ParseRoleName(s.Name.Name)
 	if err != nil {
 		return nil, err
@@ -102,6 +103,7 @@ func (b ddlBinder) bindCreateRole(s *syntax.CreateRole) (Statement, error) {
 }
 
 func (b ddlBinder) bindDropRole(s *syntax.DropRole) (Statement, error) {
+	b.s.out.requiresAdmin = true
 	role, err := authz.ParseRoleName(s.Name.Name)
 	if err != nil {
 		return nil, err
@@ -110,6 +112,7 @@ func (b ddlBinder) bindDropRole(s *syntax.DropRole) (Statement, error) {
 }
 
 func (b ddlBinder) bindGrant(s *syntax.Grant) (Statement, error) {
+	b.s.out.requiresAdmin = true
 	switch spec := s.Spec.(type) {
 	case *syntax.RoleGrantSpec:
 		member, err := authz.ParseRoleName(spec.Member.Name)
@@ -136,6 +139,7 @@ func (b ddlBinder) bindGrant(s *syntax.Grant) (Statement, error) {
 }
 
 func (b ddlBinder) bindRevoke(s *syntax.Revoke) (Statement, error) {
+	b.s.out.requiresAdmin = true
 	switch spec := s.Spec.(type) {
 	case *syntax.RoleGrantSpec:
 		member, err := authz.ParseRoleName(spec.Member.Name)
@@ -301,6 +305,7 @@ func parseGrantNames(schema, object string) (types.ValidName, types.ValidName, e
 }
 
 func (b ddlBinder) bindCreateToken(s *syntax.CreateToken) (Statement, error) {
+	b.s.out.requiresAdmin = true
 	name, err := authz.ParseTokenName(s.Name.Name)
 	if err != nil {
 		return nil, err
@@ -334,6 +339,7 @@ func (b ddlBinder) bindCreateToken(s *syntax.CreateToken) (Statement, error) {
 }
 
 func (b ddlBinder) bindAlterToken(s *syntax.AlterToken) (Statement, error) {
+	b.s.out.requiresAdmin = true
 	name, err := authz.ParseTokenName(s.Name.Name)
 	if err != nil {
 		return nil, err
@@ -371,6 +377,7 @@ func (b ddlBinder) bindAlterToken(s *syntax.AlterToken) (Statement, error) {
 }
 
 func (b ddlBinder) bindDropToken(s *syntax.DropToken) (Statement, error) {
+	b.s.out.requiresAdmin = true
 	name, err := authz.ParseTokenName(s.Name.Name)
 	if err != nil {
 		return nil, err

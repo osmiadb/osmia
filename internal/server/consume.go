@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 )
@@ -50,7 +51,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if derr != nil {
 		return s.d.Halt.Stop(ctx, derr)
 	}
-	unreg, err := s.registerStream(ctx, cs)
+	unreg, err := s.registerStream(ctx, cs, auth.AuthorizeUnscopedAdmin)
 	if err != nil {
 		return err
 	}

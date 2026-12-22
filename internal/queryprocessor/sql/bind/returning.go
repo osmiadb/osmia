@@ -21,16 +21,10 @@ type Returning struct {
 	Items   []*Expr
 }
 
-// bindReturning binds the items of RETURNING of an INSERT, an UPDATE, or a
-// DELETE of the table t. items is nil when the statement has no RETURNING.
-// The items read the columns of t by the rules of the items of a SELECT,
-// and the columns of the rows have their names by the same rules.
-func (b dmlBinder) bindReturning(items []*syntax.SelectItem, t Table) (Returning, error) {
-	return b.returningIn(items, tableScope(t, nil))
-}
-
 // returningIn binds the items of RETURNING in the scope sc, the relation of
-// the rows that the statement writes, as bindReturning does.
+// the rows that the statement writes. The items read the columns of the
+// relation by the rules of the items of a SELECT, and the columns of the rows
+// have their names by the same rules.
 func (b dmlBinder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, error) {
 	if items == nil {
 		return Returning{}, nil

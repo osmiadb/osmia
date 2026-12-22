@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -52,7 +53,7 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, pa
 // A query of a tenant reads only when the fence of the tenant in its
 // snapshot lets it.
 func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows, cap auth.QueryCap) (exec.PageTokens, error) {
-	if err := cap.Check(); err != nil {
+	if err := cap.CheckTenant(tn); err != nil {
 		return exec.PageTokens{}, err
 	}
 	parsed, err := parse(sql, statements.RpcQuery, tn, params, pageSize > 0)
@@ -71,7 +72,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}
 		if target != nil {
 			if sp, ok := target.Processor(); ok {
-				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), out)
+				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, out)
 			}
 		}
 		if err := p.slots.Begin(slotgate.KindQuery); err != nil {
@@ -86,14 +87,21 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			Now:       p.now,
 			Lead:      p.lead,
 			Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {
-				pr, err := p.plans.Prepare(bindTx, parsed, bind.Request{Scope: bind.ScopeOf(bindTx.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil, boundParamValues(params))
+				cp, bindErr := p.plans.LookupPlan(bindTx, parsed, bind.Request{Scope: bind.ScopeOf(bindTx.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil)
+				if err := authorizeQueryBound(bindTx.AuthSnapshot, cap, p.wall.Now(), bindTx.Tenant(), parsed.Statement.Kind(), cp.Bound); err != nil {
+					return multiview.PreparedScatter{}, err
+				}
+				if bindErr != nil {
+					return multiview.PreparedScatter{}, bindErr
+				}
+				values, err := boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals)
 				if err != nil {
 					return multiview.PreparedScatter{}, err
 				}
 				return multiview.PreparedScatter{
-					Plan: pr.Plan,
+					Plan: cp.Bound.Plan,
 					Stream: func(mv *multiview.MultiView, st *account.Statement, lead exec.Leader) (exec.PageTokens, error) {
-						return exec.StreamPage(exec.ShardedReadOnly(mv), st, pr.Plan, pr.Values, lead, page, out)
+						return exec.StreamPage(exec.ShardedReadOnly(mv), st, cp.Bound.Plan, values, lead, page, out)
 					},
 				}, nil
 			},
@@ -103,7 +111,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}, req, scope)
 	}
 	if _, ok := tn.Get(); ok {
-		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, out)
+		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, out)
 	}
 	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
 		return exec.PageTokens{}, err
@@ -112,7 +120,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if err := p.catchUpCatalog(ctx, shardmap.GlobalID); err != nil {
 		return exec.PageTokens{}, err
 	}
-	return p.queryPage(ctx, req, parsed, params, page, out)
+	return p.queryPage(ctx, req, parsed, params, page, cap, p.wall.Now(), out)
 }
 
 // queryTarget returns the scope of a Query with the tenant tn of the
@@ -138,7 +146,7 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.Qu
 // queryLocalPage runs the query of the request req of a tenant on the shard
 // targetShard of p, after the check of the fence of the tenant in its
 // snapshot with the digest fence of the fence_token of the request.
-func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, out exec.Rows) (exec.PageTokens, error) {
 	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -159,11 +167,14 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 			return exec.PageTokens{}, err
 		}
 	}
-	if err := p.admitRead(s.Get, req.Tenant(), fence); err != nil {
-		return exec.PageTokens{}, errors.Join(err, s.Close(), snapshots.CloseIfOpen(shared))
+	admit := func() error {
+		if err := p.admitRead(s.Get, req.Tenant(), fence); err != nil {
+			return err
+		}
+		reportCatalogVersion(ctx, s.Catalog().Version())
+		return nil
 	}
-	reportCatalogVersion(ctx, s.Catalog().Version())
-	return p.queryPageOn(s, shared, req, parsed, params, page, out)
+	return p.queryPageOn(s, shared, req, parsed, params, page, cap, p.wall.Now(), admit, out)
 }
 
 // LSN is the position of an entry in the log of a shard.
@@ -192,31 +203,44 @@ func reportCatalogVersion(ctx context.Context, ver logentry.LSN) {
 // queryPage runs the parsed query of the request req with the values params of
 // its parameters and optional pagination on the state at the LSN that the
 // Journal committed, passing its result to out.
-func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, now time.Time, out exec.Rows) (exec.PageTokens, error) {
 	s, err := r.confirmedSnapshot(ctx, 0)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	reportCatalogVersion(ctx, s.Catalog().Version())
-	return r.queryPageOn(s, nil, req, parsed, params, page, out)
+	admit := func() error {
+		reportCatalogVersion(ctx, s.Catalog().Version())
+		return nil
+	}
+	return r.queryPageOn(s, nil, req, parsed, params, page, cap, now, admit, out)
 }
 
-func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, now time.Time, admit func() error, out exec.Rows) (exec.PageTokens, error) {
 	q := multiview.NewSingleView(s, shared, req)
 	r.snapshots.Watch(s.Entry(), snapshots.HolderQuery, q.Expire)
 	if shared != nil {
 		shared.Registry().Watch(shared.Entry(), snapshots.HolderQuery, q.Expire)
 	}
-	pr, err := r.plans.Prepare(q, parsed, bind.Request{Scope: bind.ScopeOf(q.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil, boundParamValues(params))
+	cp, bindErr := r.plans.LookupPlan(q, parsed, bind.Request{Scope: bind.ScopeOf(q.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil)
+	err := authorizeQueryBound(q.AuthSnapshot, cap, now, q.Tenant(), parsed.Statement.Kind(), cp.Bound)
+	if err == nil && admit != nil {
+		err = admit()
+	}
+	if err == nil {
+		err = bindErr
+	}
 	var tokens exec.PageTokens
 	if err == nil {
-		var st *account.Statement
-		if st, err = r.statement(q.Account()); err == nil {
-			runTx := exec.ReadOnly(q)
-			if pr.Crossed {
-				runTx = exec.ReadOnly(crossedRead{SingleView: q, tn: pr.Filler})
+		var values *bind.ParamValues
+		if values, err = boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals); err == nil {
+			var st *account.Statement
+			if st, err = r.statement(q.Account()); err == nil {
+				runTx := exec.ReadOnly(q)
+				if cp.Crossed {
+					runTx = exec.ReadOnly(crossedRead{SingleView: q, tn: cp.Filler})
+				}
+				tokens, err = exec.StreamPage(runTx, st, cp.Bound.Plan, values, r.lead, page, out)
 			}
-			tokens, err = exec.StreamPage(runTx, st, pr.Plan, pr.Values, r.lead, page, out)
 		}
 	}
 	if cerr := q.Close(); cerr != nil {

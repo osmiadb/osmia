@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -40,6 +41,7 @@ func (*DropSchema) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLin
 // is taken as a name that a namespace has. With IF NOT EXISTS, a name that a
 // namespace has binds to Nothing.
 func (b ddlBinder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
+	b.s.out.recordInstancePriv(authz.PrivCreateSchema)
 	name := s.Name.Name
 	found := name == catalog.SystemName
 	if !found {
@@ -70,6 +72,7 @@ func (b ddlBinder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 // namespace that does not exist binds to Nothing.
 func (b ddlBinder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 	name := s.Name.Name
+	b.s.out.recordSchemaPriv(authz.PrivDrop, name)
 	if catalog.BuiltIn(name) {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the namespace %s is built in, and cannot be dropped", dberr.IdentOf(s.Name)))
 	}
@@ -79,6 +82,9 @@ func (b ddlBinder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 			return &Nothing{}, nil
 		}
 		return nil, err
+	}
+	if s.Cascade {
+		b.recordSchemaCascadeConsumerDrops(ns)
 	}
 	return &DropSchema{ID: ns, Name: name, Cascade: s.Cascade}, nil
 }

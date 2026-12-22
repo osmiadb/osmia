@@ -332,7 +332,7 @@ func FutureCatalogVersionError(requested, committed logentry.LSN) error {
 
 // Scatter runs a read-only query across the shards required by its bound plan.
 func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope QueryScope) (exec.PageTokens, error) {
-	if err := deps.Cap.Check(); err != nil {
+	if err := deps.Cap.CheckTenant(req.Tenant()); err != nil {
 		return exec.PageTokens{}, err
 	}
 	if minVer, set := deps.MinCatalogVersion(ctx); set {
@@ -647,6 +647,9 @@ type MetaBindView struct {
 
 func (b *MetaBindView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return b.mv.metaGet(key)
+}
+func (b *MetaBindView) AuthSnapshot() (catalog.AuthSnapshot, error) {
+	return b.mv.catalog.Auth(b.mv.meta.view.Scan)
 }
 func (b *MetaBindView) Catalog() catalog.Reader         { return b.mv.Catalog() }
 func (b *MetaBindView) SnapshotCatalog() catalog.Reader { return b.mv.Catalog() }

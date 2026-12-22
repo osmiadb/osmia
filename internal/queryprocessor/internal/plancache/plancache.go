@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -64,9 +65,12 @@ type cacheKey struct {
 // Bound is a statement after bind and the planner, shared across every tenant
 // of its cacheKey's TenantScope. No stage changes it.
 type Bound struct {
-	Params    bind.ParamTable
-	Optionals []bind.OptionalItem
-	Plan      plan.Plan
+	Params        bind.ParamTable
+	Optionals     []bind.OptionalItem
+	Plan          plan.Plan
+	Privileges    []authz.RequiredPrivilege
+	Sysviews      []bind.SysviewReq
+	RequiresAdmin bool
 }
 
 // BindSource is what bind reads of the transaction or snapshot in which a
@@ -131,7 +135,13 @@ type planEntry struct {
 	filler tenant.Key
 }
 
-func planEntryBytes(sql string) int { return 1<<10 + 32*len(sql) }
+func planEntryBytes(sql string, b *Bound) int {
+	size := 1<<10 + 32*len(sql)
+	if b != nil {
+		size += 64 * (len(b.Privileges) + len(b.Sysviews))
+	}
+	return size
+}
 
 // cacheable reports whether the cache keeps the plan of parsed: a statement of
 // a class that ExecuteTx sends, whose text is at most MaxText bytes.
@@ -142,10 +152,11 @@ func cacheable(parsed *syntax.Parsed) bool {
 // bindCatalog returns the catalog in which parsed binds in tx. Statements that
 // change definitions read the catalog through tx; cacheable statements bind
 // without recording transaction reads so hits and misses read the same keys.
-func bindCatalog(tx BindSource, parsed *syntax.Parsed) bind.Catalog {
+func bindCatalog(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed) bind.Catalog {
 	c := bind.Catalog{Uses: tx.Catalog(), Snapshot: tx.SnapshotCatalog()}
 	if !cacheable(parsed) {
 		c.Reads = catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
+		c.Scan = scan
 	}
 	return c
 }
@@ -154,10 +165,10 @@ func bindCatalog(tx BindSource, parsed *syntax.Parsed) bind.Catalog {
 // hit or by binding and planning in tx on miss. Non-cacheable statements and
 // transactions that wrote the catalog bind without reading or filling the
 // cache.
-func (c *Cache) lookup(tx BindSource, parsed *syntax.Parsed, req bind.Request) (Cached, error) {
+func (c *Cache) lookup(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req bind.Request) (Cached, error) {
 	if !cacheable(parsed) || tx.WroteCatalog() {
 		c.bypass.Add(1)
-		b, err := bindStatement(tx, parsed, req)
+		b, err := bindStatement(tx, scan, parsed, req)
 		return Cached{Bound: b}, err
 	}
 	key := cacheKey{
@@ -179,11 +190,11 @@ func (c *Cache) lookup(tx BindSource, parsed *syntax.Parsed, req bind.Request) (
 		}, nil
 	}
 	c.misses.Add(1)
-	b, err := bindStatement(tx, parsed, req)
+	b, err := bindStatement(tx, scan, parsed, req)
 	if err != nil {
-		return Cached{}, err
+		return Cached{Bound: b}, err
 	}
-	e := planEntry{key: key, bound: b, size: planEntryBytes(key.sql)}
+	e := planEntry{key: key, bound: b, size: planEntryBytes(key.sql, b)}
 	if testport.Enabled && testport.Defect(defectCrossesTenants) {
 		e.filler = tx.Tenant()
 	}
@@ -192,15 +203,22 @@ func (c *Cache) lookup(tx BindSource, parsed *syntax.Parsed, req bind.Request) (
 }
 
 // LookupPlan returns the Cached plan for parsed in tx, reusing reuse when tx
-// has the same catalog version and has not written the catalog.
+// has the same catalog version and has not written the catalog. On a bind
+// error, the returned Cached still holds collected authorization requirements.
 func (c *Cache) LookupPlan(tx BindSource, parsed *syntax.Parsed, req bind.Request, reuse *Reused) (Cached, error) {
+	return c.LookupPlanWithScan(tx, nil, parsed, req, reuse)
+}
+
+// LookupPlanWithScan behaves like LookupPlan and supplies scan to bind when
+// parsed bypasses the plan cache (for example, DROP SCHEMA CASCADE).
+func (c *Cache) LookupPlanWithScan(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req bind.Request, reuse *Reused) (Cached, error) {
 	if reuse != nil && reuse.cp.Cached && reuse.version == tx.CatalogVersion() && !tx.WroteCatalog() {
 		c.reuses.Add(1)
 		return reuse.cp, nil
 	}
-	cp, err := c.lookup(tx, parsed, req)
+	cp, err := c.lookup(tx, scan, parsed, req)
 	if err != nil {
-		return Cached{}, err
+		return cp, err
 	}
 	if reuse != nil {
 		*reuse = Reused{version: tx.CatalogVersion(), cp: cp}
@@ -269,10 +287,21 @@ func (s *planShard) put(e planEntry) {
 	}
 }
 
-func bindStatement(tx BindSource, parsed *syntax.Parsed, req bind.Request) (*Bound, error) {
-	bound, err := bind.Bind(parsed, bindCatalog(tx, parsed), req)
+func bindStatement(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req bind.Request) (*Bound, error) {
+	bound, err := bind.Bind(parsed, bindCatalog(tx, scan, parsed), req)
 	if err != nil {
-		return nil, err
+		return &Bound{
+			Privileges:    bound.Privileges,
+			Sysviews:      bound.Sysviews,
+			RequiresAdmin: bound.RequiresAdmin,
+		}, err
 	}
-	return &Bound{Params: bound.Params, Optionals: bound.Optionals, Plan: plan.Build(bound.Statement)}, nil
+	return &Bound{
+		Params:        bound.Params,
+		Optionals:     bound.Optionals,
+		Plan:          plan.Build(bound.Statement),
+		Privileges:    bound.Privileges,
+		Sysviews:      bound.Sysviews,
+		RequiresAdmin: bound.RequiresAdmin,
+	}, nil
 }

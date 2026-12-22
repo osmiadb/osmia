@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -77,6 +78,8 @@ func queue(name *syntax.ObjectName, c catalog.Reader) (*catalog.Queue, string, e
 // IF NOT EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
 func (b ddlBinder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
+	b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name))
+	b.recordLinkSchemas(s.Links)
 	n, err := b.newObject(s.Name, s.IfNotExists, objQueue)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
@@ -130,6 +133,7 @@ func (b alterBinder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
 // Nothing depends on a Queue, so CASCADE binds to the same. With IF EXISTS,
 // a Queue that does not exist binds to Nothing.
 func (b ddlBinder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
+	b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name))
 	def, nsName, err := queue(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
@@ -166,5 +170,6 @@ func (b ddlBinder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error)
 	case has && q.Schema.TenantType != typeID:
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the queue %s has TENANT KEY of another tenant type than the tenant of the transaction", fullID))
 	}
+	b.s.out.recordEventPriv(authz.PrivTruncate, catalog.KindQueue, nsName, s.Queue.Name.Name)
 	return &TruncateQueue{ID: q.ID, Schema: nsName, Object: s.Queue.Name.Name, Name: full, NameIdent: qualifiedIdent(full)}, nil
 }

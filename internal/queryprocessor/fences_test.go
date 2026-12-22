@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"testing"
@@ -575,28 +576,30 @@ func (s fenceTestAuthSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.Requ
 	return slices.Contains(roles, authz.RoleAdmin())
 }
 
-func staticTokenDataTxCap(t *testing.T, tn tenant.Key, name string, seed byte) auth.DataTxCap {
+func staticTokenDataTxCap(t *testing.T, l *Processor, tn tenant.Key, name string, seed byte) auth.DataTxCap {
 	t.Helper()
 	var rawBytes [32]byte
 	rawBytes[0] = seed
 	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(rawBytes[:])
-	parsedName, err := authz.ParseTokenName(name)
+	sum := sha256.Sum256([]byte(raw))
+	batch(t, l, step("CREATE TOKEN "+name+" WITH (role = 'admin', sha256 = '"+hex.EncodeToString(sum[:])+"')"))
+	s, err := l.confirmedSnapshot(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap := fenceTestAuthSnapshot{entry: authz.TokenEntry{
-		ID:         ids.ObjectID(seed) + 1,
-		Name:       parsedName,
-		Role:       authz.RoleAdmin(),
-		Digest:     authz.NewTokenDigest(sha256.Sum256([]byte(raw))),
-		Generation: 1,
-		CreatedAt:  time.Unix(1, 0),
-	}}
-	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
+	snap, err := s.Catalog().Auth(s.Scan)
+	if cerr := s.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap = snap.WithAuthEnabled(true)
+	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), t0, snap)
 	if af != nil {
 		t.Fatal(af)
 	}
-	lp, af := auth.VerifyLiveCredential(p, time.Unix(2, 0), snap)
+	lp, af := auth.VerifyLiveCredential(p, t0, snap)
 	if af != nil {
 		t.Fatal(af)
 	}
@@ -621,12 +624,12 @@ func jwtDataTxCap(t *testing.T, tn tenant.Key, issuer, subject string) auth.Data
 		Credential: opt.Some(cred),
 		Scope:      authz.UnboundScope(),
 		Roles:      []authz.RoleName{authz.RoleAdmin()},
-		ExpiresAt:  opt.Some(time.Unix(100, 0)),
+		ExpiresAt:  opt.Some(t0.Add(time.Hour)),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	lp, af := auth.VerifyLiveCredential(p, time.Unix(2, 0), fenceTestAuthSnapshot{})
+	lp, af := auth.VerifyLiveCredential(p, t0, fenceTestAuthSnapshot{})
 	if af != nil {
 		t.Fatal(af)
 	}
@@ -705,16 +708,16 @@ func TestFenceCallerThreadedAcrossBatchAndInteractive(t *testing.T) {
 	}
 
 	// Batch path: static token recorded, same-token idempotent preserves, REPLACE/FORCE overwrite.
-	runBatch("batch fence", staticTokenDataTxCap(t, f.tn, "ops_batch", 1), ta, "FENCE TENANT")
+	runBatch("batch fence", staticTokenDataTxCap(t, f.l, f.tn, "ops_batch", 1), ta, "FENCE TENANT")
 	first := f.wantSingleFenceCaller("batch fence", "", opt.Some("ops_batch"))
 
-	runBatch("batch idempotent fence", staticTokenDataTxCap(t, f.tn, "ops_other", 2), ta, "FENCE TENANT")
+	runBatch("batch idempotent fence", staticTokenDataTxCap(t, f.l, f.tn, "ops_other", 2), ta, "FENCE TENANT")
 	f.wantSingleFenceCaller("batch idempotent fence", first.fenceID, opt.Some("ops_batch"))
 
-	runBatch("batch replace", staticTokenDataTxCap(t, f.tn, "ops_replace", 3), tb, "FENCE TENANT REPLACE '"+first.fenceID+"'")
+	runBatch("batch replace", staticTokenDataTxCap(t, f.l, f.tn, "ops_replace", 3), tb, "FENCE TENANT REPLACE '"+first.fenceID+"'")
 	second := f.wantSingleFenceCaller("batch replace", "", opt.Some("ops_replace"))
 
-	runBatch("batch force", staticTokenDataTxCap(t, f.tn, "ops_force", 4), tc, "FENCE TENANT FORCE")
+	runBatch("batch force", staticTokenDataTxCap(t, f.l, f.tn, "ops_force", 4), tc, "FENCE TENANT FORCE")
 	f.wantSingleFenceCaller("batch force", "", opt.Some("ops_force"))
 	if second.fenceID == f.fenceRows()[0].fenceID {
 		t.Fatal("batch force kept old fence_id")
@@ -731,22 +734,22 @@ func TestFenceCallerThreadedAcrossBatchAndInteractive(t *testing.T) {
 	runBatch("batch loopback unfence", internalcap.MintLoopbackDataTx(), ta, "UNFENCE TENANT")
 
 	// Interactive path: static token recorded, same-token idempotent preserves, REPLACE/FORCE overwrite.
-	if err := f.execInteractive(staticTokenDataTxCap(t, f.tn, "ops_tx", 5), ta, step("FENCE TENANT")); err != nil {
+	if err := f.execInteractive(staticTokenDataTxCap(t, f.l, f.tn, "ops_tx", 5), ta, step("FENCE TENANT")); err != nil {
 		t.Fatalf("interactive fence: %v", err)
 	}
 	txFirst := f.wantSingleFenceCaller("interactive fence", "", opt.Some("ops_tx"))
 
-	if err := f.execInteractive(staticTokenDataTxCap(t, f.tn, "ops_tx_other", 6), ta, step("FENCE TENANT")); err != nil {
+	if err := f.execInteractive(staticTokenDataTxCap(t, f.l, f.tn, "ops_tx_other", 6), ta, step("FENCE TENANT")); err != nil {
 		t.Fatalf("interactive idempotent fence: %v", err)
 	}
 	f.wantSingleFenceCaller("interactive idempotent fence", txFirst.fenceID, opt.Some("ops_tx"))
 
-	if err := f.execInteractive(staticTokenDataTxCap(t, f.tn, "ops_tx_replace", 7), tb, step("FENCE TENANT REPLACE '"+txFirst.fenceID+"'")); err != nil {
+	if err := f.execInteractive(staticTokenDataTxCap(t, f.l, f.tn, "ops_tx_replace", 7), tb, step("FENCE TENANT REPLACE '"+txFirst.fenceID+"'")); err != nil {
 		t.Fatalf("interactive replace: %v", err)
 	}
 	txSecond := f.wantSingleFenceCaller("interactive replace", "", opt.Some("ops_tx_replace"))
 
-	if err := f.execInteractive(staticTokenDataTxCap(t, f.tn, "ops_tx_force", 8), td, step("FENCE TENANT FORCE")); err != nil {
+	if err := f.execInteractive(staticTokenDataTxCap(t, f.l, f.tn, "ops_tx_force", 8), td, step("FENCE TENANT FORCE")); err != nil {
 		t.Fatalf("interactive force: %v", err)
 	}
 	txThird := f.wantSingleFenceCaller("interactive force", "", opt.Some("ops_tx_force"))

@@ -135,10 +135,10 @@ func TestCacheableAndBindCatalog(t *testing.T) {
 		t.Fatalf("over-MaxText query must not be cacheable (err=%v)", perr)
 	}
 	tx := fakeBindSource{version: 1}
-	if bindCatalog(tx, sel).Reads != nil {
+	if bindCatalog(tx, nil, sel).Reads != nil {
 		t.Fatal("cacheable statement must bind with nil catalog Reads")
 	}
-	if bindCatalog(tx, ddl).Reads == nil {
+	if bindCatalog(tx, nil, ddl).Reads == nil {
 		t.Fatal("DDL must bind with transaction catalog Reads")
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
 )
@@ -39,11 +39,11 @@ import (
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	ctx, ts := s.conns.AttachTx(ctx)
 	defer ts.Cancel(nil)
-	unreg, err := s.registerStream(ctx, ts)
+	unreg, err := s.registerStream(ctx, ts, nil)
 	if err != nil {
 		return err
 	}
-	defer unreg()
+	defer func() { unreg() }()
 	var replayed *osmiav1.CommitTxResult
 	b, rawTenant, err := begin(ctx, ts, stream, &replayed)
 	if err != nil {
@@ -68,7 +68,23 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if cause := ts.EvictErr(); cause != nil {
 		return cause
 	}
-	b.Cap = internalcap.MintLoopbackDataTx()
+	b.Cap, err = s.dataTxCap(ctx, b.Tenant)
+	if err != nil {
+		return err
+	}
+	recheck := func(lp auth.LivePrincipal) error {
+		_, err := auth.AuthorizeDataTx(lp, b.Tenant)
+		return err
+	}
+	unregTenant, err := s.registerStream(ctx, ts, recheck)
+	if err != nil {
+		return err
+	}
+	unreg()
+	unreg = unregTenant
+	if cause := ts.EvictErr(); cause != nil {
+		return cause
+	}
 	var end queryprocessor.End
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())

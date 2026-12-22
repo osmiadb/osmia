@@ -39,7 +39,7 @@ import (
 // when it has none. A job of a tenant passes the fence of the tenant in the
 // state that checks the statement first (fences.go).
 func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, cap auth.JobCap) error {
-	if err := cap.Check(); err != nil {
+	if err := cap.CheckTenant(tn); err != nil {
 		return err
 	}
 	parsed, err := parse(sql, statements.RpcStartJob, tn, params, false)
@@ -71,10 +71,10 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoke
 	req := newRequest(ctx, tn)
 	if target != nil {
 		if sp, ok := target.Processor(); ok && sp != p {
-			return sp.checkJob(ctx, req, fence, parsed, params, targetShard)
+			return sp.checkJob(ctx, req, fence, parsed, params, targetShard, cap)
 		}
 	}
-	return p.checkJob(ctx, req, fence, parsed, params, targetShard)
+	return p.checkJob(ctx, req, fence, parsed, params, targetShard, cap)
 }
 
 // metaJob reports whether the Meta Shard registers the job of j.
@@ -109,7 +109,7 @@ func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.K
 // that state with the digest fence of the fence_token of the request. It
 // fails with the error of the fence or of the bind, or with UNIMPLEMENTED
 // when the statement binds.
-func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard ids.ShardID) error {
+func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard ids.ShardID, cap auth.JobCap) error {
 	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
 		return err
 	}
@@ -122,9 +122,16 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 		return err
 	}
 	q := multiview.NewSingleView(s, nil, req)
-	err = p.admitRead(s.Get, req.Tenant(), fence)
+	cp, bindErr := p.plans.LookupPlan(q, parsed, bind.Request{Scope: bind.ScopeOf(q.Tenant())}, nil)
+	err = authorizeJobBound(q.AuthSnapshot, cap, p.wall.Now(), q.Tenant(), parsed.Statement.Kind(), cp.Bound)
 	if err == nil {
-		_, err = p.plans.Prepare(q, parsed, bind.Request{Scope: bind.ScopeOf(q.Tenant())}, nil, boundParamValues(params))
+		err = p.admitRead(s.Get, req.Tenant(), fence)
+	}
+	if err == nil {
+		err = bindErr
+	}
+	if err == nil {
+		_, err = boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals)
 	}
 	if err == nil {
 		err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")
@@ -149,7 +156,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 // KILL JOB without a token, which stop a job whatever the fence
 // (fences.go).
 func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, cap auth.JobCap) error {
-	if err := cap.Check(); err != nil {
+	if err := cap.CheckTenant(tn); err != nil {
 		return err
 	}
 	parsed, err := parse(sql, statements.RpcControlJob, tn, params, false)
@@ -157,6 +164,9 @@ func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql strin
 		return err
 	}
 	if err := checkParamNames(params, parsed.ParamTokens); err != nil {
+		return err
+	}
+	if err := authorizeControlJob(p, cap, tn); err != nil {
 		return err
 	}
 	if id, ok := tn.Get(); ok {

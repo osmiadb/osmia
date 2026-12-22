@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -198,6 +199,10 @@ func eventObject(kind catalog.ObjectKind, name *syntax.ObjectName, c catalog.Rea
 // transaction reads the definition that it changes, and conflicts with
 // another change of it.
 func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) (Statement, error) {
+	b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name))
+	if s.Alter != nil && s.Alter.Action == syntax.AlterAddLink && s.Alter.Link != nil {
+		ddlBinder(b).recordLinkSchemas([]*syntax.LinkDef{s.Alter.Link})
+	}
 	old, nsName, err := eventObject(kind, s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err

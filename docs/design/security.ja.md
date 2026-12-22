@@ -221,6 +221,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | `PURGE` | 対象テナントへの到達スコープ（テナント非束縛、または `(T_0, id_0)` に縛られた JWT）の範囲内で、対象テナントを指定したトランザクションによりそのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）を実行できる（非束縛認証情報でも同じテナント型の `ANY TENANT` は要らない。またテナント非束縛認証情報が同じテナント型の `ANY TENANT` と `PURGE` の両方を持つ場合は、`Control` の `DROP OUTBOX { FROM \| TO } TENANT <型名> <式>` も実行できる） |
 
 * `ON TENANT TYPE <型名>` のうち、`ANY TENANT` と `CROSS TENANT SELECT` は複数パーティションへの到達・横断を開く権限であるためテナント非束縛の認証情報でのみ有効となり、`FENCE` と `PURGE` は複数スキーマにまたがる単一テナントのライフサイクル操作権限として認証情報のスコープとの積集合（`Scope ∩ Role`）で働く（エンドユーザー向け `TOKEN ISSUER` の `roles` には `FENCE`・`PURGE`・`JOB` を含めないことで遮断しつつ、テナント単位に隔離したバックエンド／保守ワーカー用 JWT には最小権限で付与できる）。テナント型に対する権限がどの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナントを指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
+* `UPDATE`、`DELETE`、および `INSERT ... ON CONFLICT DO UPDATE` では、`WHERE`、`SET` の右辺式、`ORDER BY`、`RETURNING`、相関副問い合わせの外側参照、および `LINK` の起点列に対象テーブルの列への参照が1つでもあれば、対象テーブルの `SELECT` 権限が要る。定数や `EXCLUDED.*` だけを参照する `SET` や `RETURNING` には、対象テーブルの `SELECT` 権限は要らない。
 
 ### リンクと権限
 

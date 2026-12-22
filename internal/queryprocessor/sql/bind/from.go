@@ -154,6 +154,7 @@ func (b queryBinder) fromItem(ref syntax.TableRef, sc *scope) (Source, error) {
 	if err != nil {
 		return nil, err
 	}
+	b.s.out.recordTableRead(t.Schema, t.Object, t.Def, t.EveryTenant())
 	r := tableRelation(t, name.Alias)
 	r.at = name.Pos()
 	if err := sc.add(r, name.Pos()); err != nil {

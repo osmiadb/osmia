@@ -89,6 +89,7 @@ type FenceReader interface {
 //
 //exhaustruct:enforce
 type StepHooks struct {
+	Cap    auth.DataTxCap
 	Before func() error
 	After  func(changesFence bool) error
 }
@@ -135,7 +136,7 @@ var errEnded = errors.New("the interactive transaction ended")
 
 // Run executes one interactive transaction on the owning shard's dependencies.
 func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]) (End, error)) error {
-	if err := b.Cap.Check(); err != nil {
+	if err := b.Cap.CheckTenant(b.Tenant); err != nil {
 		return err
 	}
 	if err := deps.Slots.Begin(deps.Kind); err != nil {
@@ -202,6 +203,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		key:      key,
 		readOnly: b.ReadOnly,
 		catalog:  s.Catalog().Version(),
+		cap:      b.Cap,
 	}
 	if shared != nil {
 		shared.expire = it.expire
@@ -244,6 +246,7 @@ type Session[S any] struct {
 	readOnly bool
 	catalog  logentry.LSN
 	takeOver bool
+	cap      auth.DataTxCap
 }
 
 // CatalogVersion returns the catalog version of the snapshot of the session.
@@ -272,6 +275,7 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 
 func (it *Session[S]) stepHooks() StepHooks {
 	return StepHooks{
+		Cap:    it.cap,
 		Before: it.checkFence,
 		After: func(changes bool) error {
 			if changes {

@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -414,7 +415,7 @@ func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
-	if _, err := r.queryPage(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, exec.PageRequest{}, res); err != nil {
+	if _, err := r.queryPage(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, exec.PageRequest{}, internalcap.MintLoopbackQuery(), t0, res); err != nil {
 		t.Fatalf("the query of the reader: %v", err)
 	}
 	res.MatchedCount = opt.Some(uint64(len(res.Rows)))

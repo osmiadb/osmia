@@ -528,6 +528,7 @@ func (b pathBinder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, 
 			return nil, err
 		}
 		b.s.out.readsAcross(across)
+		b.s.out.recordLinkTargetSelect(schema, object, targetDef, across)
 	}
 	b.s.out.recordUsedLink(h.targetDef.ID, lnk.ID, h.targetSchema+"."+h.targetObject, lnk.Name)
 	return &linkHandle{

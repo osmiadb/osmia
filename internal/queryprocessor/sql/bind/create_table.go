@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -29,6 +30,8 @@ const reservedPrefix = "_"
 // EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
 func (b ddlBinder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
+	b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name))
+	b.recordLinkSchemas(s.Links)
 	ns, nsName, err := namespace(s.Name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -61,6 +64,7 @@ func (b ddlBinder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 // object depends on a table, so CASCADE binds to the same. With IF EXISTS, a
 // table that does not exist binds to Nothing.
 func (b ddlBinder) bindDropTable(s *syntax.DropTable) (Statement, error) {
+	b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name))
 	t, _, err := table(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {

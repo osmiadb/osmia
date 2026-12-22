@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -59,6 +60,7 @@ func (b eventBinder) bindSettle(s *syntax.Settle) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	b.s.out.recordEventPriv(authz.PrivConsume, target.Kind, target.Schema, target.Object)
 	out := &Settle{Action: s.Action, Target: target}
 	parts := []struct {
 		name dberr.Msg
@@ -185,6 +187,7 @@ func (b eventBinder) bindRedrive(s *syntax.Redrive) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	b.s.out.recordEventPriv(authz.PrivRedrive, m.Source.Kind, m.Source.Schema, m.Source.Object)
 	ret, err := dmlBinder(b).returningIn(s.Returning, sc)
 	if err != nil {
 		return nil, err
@@ -199,6 +202,7 @@ func (b eventBinder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) 
 	if err != nil {
 		return nil, err
 	}
+	b.s.out.recordEventPriv(authz.PrivDelete, m.Source.Kind, m.Source.Schema, m.Source.Object)
 	ret, err := dmlBinder(b).returningIn(s.Returning, sc)
 	if err != nil {
 		return nil, err
@@ -353,6 +357,7 @@ func (b eventBinder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) 
 	if src.Kind == catalog.KindSchedule {
 		return nil, typerule.At(catalog.NotFound(catalog.ObjectConsumer, src.NameIdent), s.DeadLetters.Pos())
 	}
+	b.s.out.recordEventPriv(authz.PrivInsert, src.Kind, src.Schema, src.Object)
 	t := deadLetterRow(src)
 	checks, err := dmlBinder(b).rowChecks(t)
 	if err != nil {
@@ -473,6 +478,7 @@ func (b eventBinder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
 		return nil, fmt.Errorf("the consumer %d names the stream %d, which has no definition of a stream", def.ID, def.Stream)
 	}
 	out := &SeekConsumer{Consumer: def, Schema: schema, Object: s.Consumer.Name.Name, NameIdent: dberr.Qualified(nameIdent("schema", schema), dberr.IdentOf(s.Consumer.Name)), To: s.To}
+	b.s.out.recordEventPriv(authz.PrivSeek, catalog.KindConsumer, schema, s.Consumer.Name.Name)
 	if s.Value == nil {
 		return out, nil
 	}

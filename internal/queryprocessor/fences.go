@@ -177,7 +177,13 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 	tn := tx.Tenant()
 	if _, ok := tn.Get(); !ok {
 		done, err = p.recorded(tx, *b)
-		return nil, done, err
+		if done || err != nil {
+			return nil, done, err
+		}
+		if err := authorizeBatchSteps(p, tx, b); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
 	tx.RequireFence(b.fence, b.fenceCaller)
 	cur, fenced, err := interactive.FenceAt(tx.Lookup, tn)
@@ -189,9 +195,20 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 		if done, err := p.recorded(tx, *b); done || err != nil {
 			return nil, done, err
 		}
+	} else if !fenced && b.fence.Has() && b.key != nil {
+		if done, rerr := p.recordedFenced(tx, *b); done || rerr != nil {
+			return nil, done, rerr
+		}
+	}
+	if err := authorizeBatchSteps(p, tx, b); err != nil {
+		return nil, false, err
 	}
 	if _, ok := b.parsed[0].Statement.(*syntax.FenceTenant); ok {
-		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil)
+		var pre *preboundStep
+		if len(b.prebound) > 0 && b.preboundVersion == tx.CatalogVersion() && !tx.WroteCatalog() {
+			pre = &b.prebound[0]
+		}
+		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, nil, nil)
 		if err != nil {
 			return nil, false, AtStep(0, err)
 		}
@@ -201,11 +218,6 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 	u := batchUnfence(b.parsed)
 	tr.Unfence, tr.UnfenceAlone = u.Unfence, u.UnfenceAlone
 	_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: b.fence}, tr)
-	if r, ok := errors.AsType[*commitrequest.FenceRejected](err); ok && !r.Fenced && !r.InvalidState && b.key != nil {
-		if done, rerr := p.recordedFenced(tx, *b); done || rerr != nil {
-			return nil, done, rerr
-		}
-	}
 	if err != nil {
 		return nil, false, p.fenceError(tn, err)
 	}

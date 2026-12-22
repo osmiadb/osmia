@@ -2,6 +2,7 @@ package bind
 
 import (
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -31,6 +32,9 @@ func (*UnfenceTenant) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []Used
 // type over UUID, and a bare parameter takes UUID. It also takes NULL,
 // which the statement checks when it runs.
 func (b ddlBinder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
+	if typeID, ok := b.s.cfg.scope.TenantType.Get(); ok {
+		b.s.out.recordTenantTypePriv(authz.PrivFence, typeID)
+	}
 	out := &FenceTenant{Force: s.Force}
 	if s.Replace == nil {
 		return out, nil
@@ -49,5 +53,8 @@ func (b ddlBinder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 // bindUnfenceTenant binds UNFENCE TENANT [FORCE], which removes the fence
 // of the tenant of the request.
 func (b ddlBinder) bindUnfenceTenant(s *syntax.UnfenceTenant) (Statement, error) {
+	if typeID, ok := b.s.cfg.scope.TenantType.Get(); ok {
+		b.s.out.recordTenantTypePriv(authz.PrivFence, typeID)
+	}
 	return &UnfenceTenant{Force: s.Force}, nil
 }

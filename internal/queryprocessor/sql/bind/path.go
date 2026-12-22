@@ -282,6 +282,7 @@ func (b pathBinder) startLink(defScope *scope, lvl int, rel *relation, lnk *cata
 			return nil, err
 		}
 		b.s.out.readsAcross(across)
+		b.s.out.recordLinkTargetSelect(targetSchema, targetObject, targetDef, across)
 	}
 	switch {
 	case rel.table != nil:
@@ -557,6 +558,7 @@ func (b pathBinder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int
 			return nil, err
 		}
 		b.s.out.readsAcross(across)
+		b.s.out.recordLinkTargetSelect(nextSchema, nextObject, nextTargetDef, across)
 	}
 	b.s.out.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
 	nextKeys := make([]*Expr, len(nextLnk.Columns))

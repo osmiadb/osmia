@@ -1,6 +1,9 @@
 package catalog
 
-import "github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+import (
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+)
 
 // SystemViewSource is where a system view reads its rows.
 type SystemViewSource uint8
@@ -47,6 +50,8 @@ type SystemViewSpec struct {
 	// Built is false for a view that this server does not read. A
 	// statement that names it fails with UNIMPLEMENTED before it runs.
 	Built bool
+	// Category classifies the view for authorization checks across modes.
+	Category authz.SystemViewCategory
 	// Source is where the view reads its rows.
 	Source SystemViewSource
 	// AllowMode1, AllowMode2, and AllowMode3 tell in which modes a Query
@@ -91,44 +96,49 @@ func notBuilt(s SystemViewSpec) SystemViewSpec {
 	return s
 }
 
+func withCategory(s SystemViewSpec, cat authz.SystemViewCategory) SystemViewSpec {
+	s.Category = cat
+	return s
+}
+
 // systemViewSpecs is the one table of how each view is read: the binder
 // checks the modes against it, and the Query over shards opens the shards
 // that its Source names.
 var systemViewSpecs = systemviews.NewTable(systemviews.Cases[SystemViewSpec]{
-	Server:          nodeState,
-	Cluster:         notBuilt(nodeState),
-	Shards:          notBuilt(nodeState),
-	Settings:        notBuilt(nodeState),
-	Schemas:         metaOnly,
-	Types:           metaOnly,
-	Tables:          metaOnly,
-	TableStats:      totals,
-	TableTenants:    tenantRows,
-	TenantFences:    crossTenantOnly,
-	Columns:         metaOnly,
-	AutoIncrements:  withReadOnlyTx(dualPartitions),
-	Indexes:         metaOnly,
-	Links:           metaOnly,
-	Constraints:     metaOnly,
-	Streams:         metaOnly,
-	StreamStats:     totals,
-	StreamTenants:   tenantRows,
-	Queues:          metaOnly,
-	QueueStats:      totals,
-	QueueTenants:    tenantRows,
-	Consumers:       metaOnly,
-	ConsumerStats:   totals,
-	ConsumerTenants: tenantRows,
-	Outbox:          withSource(crossTenantOnly, SourceDualPartition),
-	Schedules:       metaOnly,
-	ScheduleStats:   totals,
-	Jobs:            notBuilt(dualPartitions),
-	Queries:         notBuilt(nodeState),
-	StatementStats:  notBuilt(nodeState),
-	Tokens:          metaOnly,
-	TokenIssuers:    notBuilt(metaOnly),
-	Roles:           metaOnly,
-	Grants:          metaOnly,
+	Server:          withCategory(nodeState, authz.Category2),
+	Cluster:         withCategory(notBuilt(nodeState), authz.Category2),
+	Shards:          withCategory(notBuilt(nodeState), authz.Category2),
+	Settings:        withCategory(notBuilt(nodeState), authz.Category2),
+	Schemas:         withCategory(metaOnly, authz.Category1A),
+	Types:           withCategory(metaOnly, authz.Category1A),
+	Tables:          withCategory(metaOnly, authz.Category1A),
+	TableStats:      withCategory(totals, authz.Category2),
+	TableTenants:    withCategory(tenantRows, authz.Category3A),
+	TenantFences:    withCategory(crossTenantOnly, authz.Category3B),
+	Columns:         withCategory(metaOnly, authz.Category1A),
+	AutoIncrements:  withCategory(withReadOnlyTx(dualPartitions), authz.Category4),
+	Indexes:         withCategory(metaOnly, authz.Category1A),
+	Links:           withCategory(metaOnly, authz.Category1A),
+	Constraints:     withCategory(metaOnly, authz.Category1A),
+	Streams:         withCategory(metaOnly, authz.Category1A),
+	StreamStats:     withCategory(totals, authz.Category2),
+	StreamTenants:   withCategory(tenantRows, authz.Category3A),
+	Queues:          withCategory(metaOnly, authz.Category1A),
+	QueueStats:      withCategory(totals, authz.Category2),
+	QueueTenants:    withCategory(tenantRows, authz.Category3A),
+	Consumers:       withCategory(metaOnly, authz.Category1A),
+	ConsumerStats:   withCategory(totals, authz.Category2),
+	ConsumerTenants: withCategory(tenantRows, authz.Category3A),
+	Outbox:          withCategory(withSource(crossTenantOnly, SourceDualPartition), authz.Category3B),
+	Schedules:       withCategory(metaOnly, authz.Category1A),
+	ScheduleStats:   withCategory(totals, authz.Category2),
+	Jobs:            withCategory(notBuilt(dualPartitions), authz.Category4),
+	Queries:         withCategory(notBuilt(nodeState), authz.Category2),
+	StatementStats:  withCategory(notBuilt(nodeState), authz.Category2),
+	Tokens:          withCategory(metaOnly, authz.Category1B),
+	TokenIssuers:    withCategory(notBuilt(metaOnly), authz.Category1B),
+	Roles:           withCategory(metaOnly, authz.Category1B),
+	Grants:          withCategory(metaOnly, authz.Category1B),
 })
 
 // withReadOnlyTx returns s for a view that a read-only transaction also

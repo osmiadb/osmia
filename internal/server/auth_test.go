@@ -365,20 +365,30 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 		t.Fatalf("auth error leaked secret or cause: %v", cerr)
 	}
 
-	// Non-admin tokens: GetServerInfo OK; un-migrated RPCs and TestService PERMISSION_DENIED.
+	// Non-admin tokens: GetServerInfo OK; admin-guarded RPCs and TestService PERMISSION_DENIED.
 	for _, tok := range []string{readTok, monTok} {
 		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
 			t.Fatalf("non-admin GetServerInfo = %v, want nil", cerr)
 		}
 		for _, proc := range []string{
-			osmiav1connect.DatabaseServiceExecuteTxProcedure,
-			osmiav1connect.DatabaseServiceExecuteCatalogTxProcedure,
 			osmiav1connect.DatabaseServiceControlProcedure,
 			osmiav1connect.DatabaseServiceExtendProcedure,
 			osmiav1connect.TestServiceGetClockProcedure,
 		} {
 			if cerr := callRPC(t, srv.Handler(), proc, "Bearer "+tok); cerr == nil || cerr.Code() != connect.CodePermissionDenied {
 				t.Fatalf("non-admin %s = %v, want PermissionDenied", proc, cerr)
+			}
+		}
+		// Lifted SQL/Job RPCs pass the interceptor and reach the handler gate.
+		for _, proc := range []string{
+			osmiav1connect.DatabaseServiceExecuteTxProcedure,
+			osmiav1connect.DatabaseServiceExecuteCatalogTxProcedure,
+			osmiav1connect.DatabaseServiceQueryProcedure,
+			osmiav1connect.DatabaseServiceStartJobProcedure,
+			osmiav1connect.DatabaseServiceControlJobProcedure,
+		} {
+			if cerr := callRPC(t, srv.Handler(), proc, "Bearer "+tok); cerr != nil && cerr.Code() == connect.CodeUnauthenticated {
+				t.Fatalf("non-admin %s = %v, want request past auth interceptor", proc, cerr)
 			}
 		}
 	}

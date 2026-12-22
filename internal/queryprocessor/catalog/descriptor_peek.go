@@ -85,18 +85,18 @@ func PeekDescriptorKind(value []byte) (ObjectKind, error) {
 
 // IsSharedTableDescriptor reports whether value, the value of a descriptor
 // key, is the definition of a SHARED table. It inspects wire fields without
-// allocating or decoding the full descriptor and returns an error on malformed
-// wire bytes, a wrong wire type on a known kind or flag field, or a missing
-// kind.
+// allocating or decoding the full descriptor. Valid wire bytes with no known
+// kind return false and a nil error; malformed wire bytes or a wrong wire type
+// on a known kind or flag field return an error.
 func IsSharedTableDescriptor(value []byte) (bool, error) {
 	return peekDescriptorFlag(value, KindTable, tableDescriptorFieldIsShared)
 }
 
 // IsTenantTypeDescriptor reports whether value, the value of a descriptor
 // key, is the definition of a tenant type. It inspects wire fields without
-// allocating or decoding the full descriptor and returns an error on malformed
-// wire bytes, a wrong wire type on a known kind or flag field, or a missing
-// kind.
+// allocating or decoding the full descriptor. Valid wire bytes with no known
+// kind return false and a nil error; malformed wire bytes or a wrong wire type
+// on a known kind or flag field return an error.
 func IsTenantTypeDescriptor(value []byte) (bool, error) {
 	return peekDescriptorFlag(value, KindType, typeDescriptorFieldIsTenant)
 }
@@ -106,7 +106,8 @@ func IsTenantTypeDescriptor(value []byte) (bool, error) {
 // full message. Across different oneof kind fields, last-wins applies; when
 // targetKind repeats without an intervening kind field, the submessages merge
 // so an omitted flagField preserves the prior value while an explicit value
-// overrides it.
+// overrides it. Valid wire bytes with no known kind return false and a nil
+// error.
 func peekDescriptorFlag(value []byte, targetKind ObjectKind, flagField protowire.Number) (bool, error) {
 	var kind ObjectKind
 	var flag bool
@@ -147,9 +148,6 @@ func peekDescriptorFlag(value []byte, targetKind ObjectKind, flagField protowire
 			}
 		}
 		b = b[valLen:]
-	}
-	if kind == 0 {
-		return false, fmt.Errorf("peek descriptor flag: the descriptor has no known kind")
 	}
 	return kind == targetKind && flag, nil
 }

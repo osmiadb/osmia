@@ -281,10 +281,25 @@ func TestPeekDescriptorRejectsCorruptAndMalformedWireBytes(t *testing.T) {
 		"IsTenantTypeDescriptor":  func(b []byte) error { _, err := IsTenantTypeDescriptor(b); return err },
 	}
 
+	missingKind := map[string][]byte{
+		"nil":                nil,
+		"empty":              {},
+		"unknown field only": appendVarintField(nil, 99, 1),
+		"unknown bytes only": appendMsgField(nil, 1000, make([]byte, 8)),
+	}
+	for caseName, raw := range missingKind {
+		if got, err := PeekDescriptorKind(raw); err == nil {
+			t.Errorf("PeekDescriptorKind(%s) = (%v, nil), want error", caseName, got)
+		}
+		if got, err := IsSharedTableDescriptor(raw); err != nil || got {
+			t.Errorf("IsSharedTableDescriptor(%s) = (%v, %v), want (false, nil)", caseName, got, err)
+		}
+		if got, err := IsTenantTypeDescriptor(raw); err != nil || got {
+			t.Errorf("IsTenantTypeDescriptor(%s) = (%v, %v), want (false, nil)", caseName, got, err)
+		}
+	}
+
 	outerCorrupt := map[string][]byte{
-		"nil":                      nil,
-		"empty":                    {},
-		"unknown field only":       appendVarintField(nil, 99, 1),
 		"truncated tag varint":     {0xff},
 		"field number 0":           {0x00, 0x00},
 		"overflow tag varint":      {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02},
@@ -531,9 +546,10 @@ func FuzzPeekDescriptor(f *testing.F) {
 		}
 		f.Add(raw)
 	}
-	// Seed merged repeated oneof submessages and unknown fields.
+	// Seed merged repeated oneof submessages, unknown fields, and missing-kind inputs.
 	f.Add(appendMsgField(appendMsgField(nil, descriptorFieldTable, appendVarintField(nil, tableDescriptorFieldIsShared, 1)), descriptorFieldTable, nil))
 	f.Add(appendMsgField(appendMsgField(nil, descriptorFieldNominalType, appendVarintField(nil, typeDescriptorFieldIsTenant, 1)), descriptorFieldTable, nil))
+	f.Add(appendMsgField(nil, 1000, make([]byte, 8)))
 	f.Add([]byte{})
 	f.Add([]byte{0xff})
 
@@ -542,11 +558,7 @@ func FuzzPeekDescriptor(f *testing.F) {
 		gotShared, sharedErr := IsSharedTableDescriptor(raw)
 		gotTenant, tenantErr := IsTenantTypeDescriptor(raw)
 
-		if kindErr != nil {
-			if sharedErr == nil || tenantErr == nil {
-				t.Errorf("PeekDescriptorKind failed (%v) but flag peeks succeeded: errs=(%v, %v)", kindErr, sharedErr, tenantErr)
-			}
-		} else if gotKind < KindNamespace || gotKind > KindSchedule {
+		if kindErr == nil && (gotKind < KindNamespace || gotKind > KindSchedule) {
 			t.Errorf("PeekDescriptorKind returned out-of-range kind %v", gotKind)
 		}
 		if sharedErr == nil && gotShared && (kindErr != nil || gotKind != KindTable) {
@@ -565,16 +577,22 @@ func FuzzPeekDescriptor(f *testing.F) {
 			// valid.
 			return
 		}
-		wantKind, hasKind := protoDescriptorKind(&msg)
-		if !hasKind {
-			if kindErr == nil || sharedErr == nil || tenantErr == nil {
-				t.Errorf("missing kind accepted: errs=(%v, %v, %v)", kindErr, sharedErr, tenantErr)
-			}
-			return
-		}
 		if hasWrongKnownWireType(raw) {
 			if kindErr == nil && sharedErr == nil && tenantErr == nil {
 				t.Errorf("wrong wire type on known field accepted without error")
+			}
+			return
+		}
+		wantKind, hasKind := protoDescriptorKind(&msg)
+		if !hasKind {
+			if kindErr == nil {
+				t.Errorf("PeekDescriptorKind accepted missing kind: got %v", gotKind)
+			}
+			if sharedErr != nil || gotShared {
+				t.Errorf("IsSharedTableDescriptor on missing kind = (%v, %v), want (false, nil)", gotShared, sharedErr)
+			}
+			if tenantErr != nil || gotTenant {
+				t.Errorf("IsTenantTypeDescriptor on missing kind = (%v, %v), want (false, nil)", gotTenant, tenantErr)
 			}
 			return
 		}

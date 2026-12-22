@@ -134,6 +134,29 @@ func TestScanSharedTablesAndTenantTypes(t *testing.T) {
 		t.Fatalf("HasSharedTables without shared table = (%v, %v), want (false, nil)", has, err)
 	}
 
+	if shared, err := IsSharedTableDescriptor([]byte{}); err != nil || shared {
+		t.Errorf("IsSharedTableDescriptor on empty bytes = (%v, %v), want (false, nil)", shared, err)
+	}
+	if tenant, err := IsTenantTypeDescriptor([]byte{}); err != nil || tenant {
+		t.Errorf("IsTenantTypeDescriptor on empty bytes = (%v, %v), want (false, nil)", tenant, err)
+	}
+
+	// Valid wire bytes with no known kind are ignored by the scan helpers.
+	kv[string(DescriptorKey(98))] = appendMsgField(nil, 1000, []byte("future"))
+	if has, err := scanOf(kv).HasSharedTables(); err != nil || has {
+		t.Errorf("HasSharedTables over unknown-field descriptor = (%v, %v), want (false, nil)", has, err)
+	}
+	gotShared = nil
+	if err := scanOf(kv).SharedTables(func(id ObjectID) error {
+		gotShared = append(gotShared, id)
+		return nil
+	}); err != nil || len(gotShared) != 0 {
+		t.Errorf("SharedTables over unknown-field descriptor = (%v, %v), want (empty, nil)", gotShared, err)
+	}
+	if gotTenants, err := scanOf(kv).TenantTypeIDs(); err != nil || !slices.Equal(gotTenants, []ObjectID{12}) {
+		t.Errorf("TenantTypeIDs over unknown-field descriptor = (%v, %v), want ([12], nil)", gotTenants, err)
+	}
+
 	kv[string(DescriptorKey(99))] = []byte{0xff}
 	if _, err := scanOf(kv).HasSharedTables(); err == nil {
 		t.Error("HasSharedTables over corrupt descriptor succeeded, want error")
@@ -143,8 +166,5 @@ func TestScanSharedTablesAndTenantTypes(t *testing.T) {
 	}
 	if _, err := scanOf(kv).TenantTypeIDs(); err == nil {
 		t.Error("TenantTypeIDs over corrupt descriptor succeeded, want error")
-	}
-	if _, err := IsTenantTypeDescriptor([]byte{}); err == nil {
-		t.Error("IsTenantTypeDescriptor on empty bytes succeeded, want error")
 	}
 }

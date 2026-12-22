@@ -31,6 +31,10 @@ type Registry struct {
 	recordBytes    *metrics.OsmiaIdempotencyRecordBytesMetric
 	commitlogFsync *metrics.OsmiaCommitlogFsyncDurationSecondsMetric
 	commitlogGroup *metrics.OsmiaCommitlogGroupSizeMetric
+	authFailures   *metrics.OsmiaAuthFailuresTotalMetric
+	// tlsExpiry gives the expiry times of active TLS certificates. While nil,
+	// osmia_tls_certificate_expiry_timestamp_seconds emits no series.
+	tlsExpiry atomic.Pointer[func() []TLSCertExpiry]
 	// storage returns the numbers of the metrics of the storage engine of
 	// the Table / State layer. It is nil until the server opened the
 	// storage.
@@ -195,6 +199,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerDisk(); err != nil {
+		return nil, err
+	}
+	if err := r.registerAuth(); err != nil {
 		return nil, err
 	}
 	if err := registerProcess(r.reg); err != nil {

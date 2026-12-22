@@ -268,11 +268,6 @@ func TestConfigRefusesUnimplementedFeatures(t *testing.T) {
 	parallel(t)
 	base := []string{"--in-memory", "--listen", listenAnyPort}
 	flags := map[string]string{
-		"--tls-cert":         "cert.pem",
-		"--tls-key":          "key.pem",
-		"--insecure":         "false",
-		"--auth":             "false",
-		"--admin-token":      "token",
 		"--backup-url":       "s3://bucket/path",
 		"--backup-retention": "14 days",
 		"--node-id":          "n1",
@@ -286,13 +281,10 @@ func TestConfigRefusesUnimplementedFeatures(t *testing.T) {
 			configRefused(t, append(slices.Clone(base), name+"="+value), nil)
 		})
 	}
-	t.Run("bool flag alone", func(t *testing.T) {
-		configRefused(t, append(slices.Clone(base), "--auth"), nil)
-	})
 	t.Run("environment variable", func(t *testing.T) {
 		configRefused(t, base, []string{"OSMIA_NODE_ID=n1"})
 	})
 	t.Run("configuration file", func(t *testing.T) {
-		configRefused(t, append(slices.Clone(base), "--config", configFile(t, "auth = false\n")), nil)
+		configRefused(t, append(slices.Clone(base), "--config", configFile(t, "node-id = \"n1\"\n")), nil)
 	})
 }

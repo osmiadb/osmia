@@ -166,8 +166,16 @@ func checkAcceptedConfig(t *testing.T, cfg Config, args []string, envMap map[str
 	if err != nil {
 		t.Fatalf("accepted Config.Listen %q is not host:port: %v", cfg.Listen, err)
 	}
-	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-		t.Fatalf("accepted Config.Listen %q is not loopback", cfg.Listen)
+	if ip := net.ParseIP(host); host != "localhost" && ip == nil {
+		t.Fatalf("accepted Config.Listen %q is not an IP address or localhost", cfg.Listen)
+	} else if host != "localhost" && !ip.IsLoopback() && cfg.TLSCert == "" && !cfg.Insecure {
+		t.Fatalf("accepted non-loopback Config.Listen %q without TLS or --insecure", cfg.Listen)
+	}
+	if (cfg.TLSCert != "") != (cfg.TLSKey != "") {
+		t.Fatalf("accepted unpaired TLS flags cert=%q key=%q", cfg.TLSCert, cfg.TLSKey)
+	}
+	if cfg.Insecure && (cfg.TLSCert != "" || cfg.TLSKey != "" || cfg.RaftCA != "") {
+		t.Fatalf("accepted --insecure together with TLS or --raft-ca")
 	}
 	switch cfg.LogLevel {
 	case slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError:

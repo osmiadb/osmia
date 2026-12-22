@@ -61,7 +61,7 @@ func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*htt
 	cs := conns.New()
 	cg := consumegate.New(d.MaxConsumeStreams)
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
-	hs := newHTTPServerReading(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg), newTestService(d, gate), readMax)
+	hs := newHTTPServerReading(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg, nil), newTestService(d, gate, nil), readMax)
 	return hs, gate
 }
 

@@ -5,7 +5,10 @@
 //   - All fields of Registry are unexported so hub packages holding *Registry
 //     do not expose internal synchronization or slice state.
 //   - Notify dispatches each strictly increasing ids.CatalogVersion at most
-//     once and releases its mutex before invoking observer callbacks.
+//     once, updates lastSnap before releasing its mutex, and invokes observer
+//     callbacks without holding the mutex.
+//   - Seed records an initial snapshot only while last is 0 and invokes no
+//     observers.
 package catobserver
 
 import (
@@ -22,6 +25,7 @@ import (
 type Registry struct {
 	mu        sync.Mutex
 	last      ids.CatalogVersion
+	lastSnap  authz.Snapshot
 	observers []authz.CatalogObserver
 }
 
@@ -40,6 +44,28 @@ func (r *Registry) Register(obs authz.CatalogObserver) {
 	r.mu.Unlock()
 }
 
+// Seed installs snap as the initial snapshot only while no strictly positive
+// catalog version has been notified. It does not invoke observers.
+func (r *Registry) Seed(snap authz.Snapshot) {
+	if snap == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.last == 0 {
+		r.lastSnap = snap
+	}
+	r.mu.Unlock()
+}
+
+// LastSnapshot returns the most recent snapshot published through Notify or
+// Seed.
+func (r *Registry) LastSnapshot() authz.Snapshot {
+	r.mu.Lock()
+	snap := r.lastSnap
+	r.mu.Unlock()
+	return snap
+}
+
 // Notify invokes every registered observer with snap, ver, and now if ver is
 // strictly greater than the highest version previously notified.
 func (r *Registry) Notify(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
@@ -49,6 +75,7 @@ func (r *Registry) Notify(snap authz.Snapshot, ver ids.CatalogVersion, now time.
 		return
 	}
 	r.last = ver
+	r.lastSnap = snap
 	obs := slices.Clone(r.observers)
 	r.mu.Unlock()
 	for _, o := range obs {

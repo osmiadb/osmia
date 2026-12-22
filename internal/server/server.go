@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -28,6 +29,8 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/server/internal/tlsreload"
 )
 
 // Deps is what the server needs from the process.
@@ -50,6 +53,14 @@ type Deps struct {
 	// MaxConsumeStreams is the most streams of Consume that the node has
 	// open. 0 or less is the limit of 10,000.
 	MaxConsumeStreams int
+	// AuthEnabled activates bearer token authentication on RPCs and /metrics.
+	AuthEnabled bool
+	// TLS serves TLS 1.2+ with hot reloading when non-nil; nil serves
+	// plaintext HTTP/1.1 and h2c.
+	TLS *tlsreload.Reloader
+	// Sessions tracks authenticated streaming RPCs for revocation and expiry
+	// eviction. When nil, New creates an empty Registry using Clock.
+	Sessions *session.Registry
 }
 
 // StartupError reports that the server did not start.
@@ -65,13 +76,19 @@ func (e *StartupError) Error() string { return e.err.Error() }
 func (e *StartupError) Unwrap() error { return e.err }
 
 // Server connects the HTTP/gRPC handlers with the Consume stream gate,
-// phase gate, and lifecycle controller of one OsmiaDB server instance.
+// phase gate, session registry, and lifecycle controller of one OsmiaDB server
+// instance.
 type Server struct {
-	cg      *consumegate.Gate
-	gate    *lifecycle.PhaseGate
-	lc      *lifecycle.Lifecycle
-	handler http.Handler
+	cg       *consumegate.Gate
+	gate     *lifecycle.PhaseGate
+	lc       *lifecycle.Lifecycle
+	sessions *session.Registry
+	handler  http.Handler
 }
+
+// AuthBackend provides the last notified auth catalog snapshot and records
+// static token usage.
+type AuthBackend = lifecycle.AuthBackend
 
 // New builds a Server using d and reg without starting its listener.
 func New(d Deps, reg *metrics.Registry) *Server {
@@ -87,21 +104,26 @@ func NewWrapped(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Hand
 func newServer(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handler) *Server {
 	cs := conns.New()
 	cg := consumegate.New(d.MaxConsumeStreams)
+	sessions := d.Sessions
+	if sessions == nil {
+		sessions = session.New(d.Clock)
+	}
+	d.Sessions = sessions
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
 		Config: d.Config,
 		Logger: d.Logger,
 		Halt:   d.Halt,
 		Conns:  cs,
 	})
-	db := newDatabaseService(d, gate, cs, cg)
-	ts := newTestService(d, gate)
+	db := newDatabaseService(d, gate, cs, cg, sessions)
+	ts := newTestService(d, gate, sessions)
 	hs := newHTTPServer(d, reg, cs, cg, gate, db, ts)
 	hs.Handler = wrap(hs.Handler)
 	lc := lifecycle.New(lifecycle.Deps{
 		Phase: gate,
 		HTTP:  hs,
 	})
-	return &Server{cg: cg, gate: gate, lc: lc, handler: hs.Handler}
+	return &Server{cg: cg, gate: gate, lc: lc, sessions: sessions, handler: hs.Handler}
 }
 
 // StopWait returns how long the server waits for the requests in progress
@@ -114,10 +136,10 @@ func (s *Server) Handler() http.Handler { return s.handler }
 // Start begins serving HTTP/gRPC traffic on ln in a background goroutine.
 func (s *Server) Start(ln net.Listener) { s.lc.Start(ln) }
 
-// Attach wires the leading Query Processor, delivery service, and transition
-// runner into the RPC handlers.
-func (s *Server) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner) {
-	s.gate.Attach(lead, del, tr)
+// Attach wires the leading Query Processor, delivery service, transition
+// runner, and auth backend into the RPC handlers.
+func (s *Server) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner, ab AuthBackend) {
+	s.gate.Attach(lead, del, tr, ab)
 }
 
 // Serving records that the server is serving on addr.
@@ -186,17 +208,30 @@ func newHTTPServer(d Deps, reg *metrics.Registry, cs *conns.Conns, cg *consumega
 // readMax.
 func newHTTPServerReading(d Deps, reg *metrics.Registry, cs *conns.Conns, cg *consumegate.Gate, gate *lifecycle.PhaseGate, db *databaseService, ts *testService, readMax int) *http.Server {
 	// The first interceptor is the outermost one.
-	rpc := connect.NewServer(traceInterceptor(d), metricsInterceptor(d, reg), errorsInterceptor(d), protocolInterceptor(), gate.PhaseInterceptor(), sizeInterceptor())
+	rpc := connect.NewServer(
+		traceInterceptor(d),
+		metricsInterceptor(d, reg),
+		errorsInterceptor(d),
+		protocolInterceptor(),
+		gate.PhaseInterceptor(),
+		authInterceptor(d, reg, gate),
+		sizeInterceptor(),
+	)
 	osmiav1connect.RegisterDatabaseServiceHandler(rpc, db)
 	reg.ObserveConsumeStreams(cg.OpenCount)
 	osmiav1connect.RegisterTestServiceHandler(rpc, ts)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpc, connecthttp.WithReadMaxBytes(readMax))
-	mux.Handle("GET /metrics", reg.Handler())
+	mux.Handle("GET /metrics", metricsHandler(d, reg, gate))
 	mux.HandleFunc("GET /healthz", gate.Healthz)
 	mux.HandleFunc("GET /readyz", gate.Readyz)
 
-	return defaultTransportConfig().server(cs, mux)
+	var tlsCfg *tls.Config
+	if d.TLS != nil {
+		tlsCfg = d.TLS.TLSConfig()
+		reg.ObserveTLSCertificateExpiry(d.TLS.CertExpiry)
+	}
+	return defaultTransportConfig().server(cs, mux, tlsCfg)
 }
 
 // protocolInterceptor refuses each bidirectional streaming RPC that does
@@ -218,23 +253,21 @@ func protocolInterceptor() connect.ServerInterceptor {
 	}
 }
 
-// CheckLoopback fails when the address addr is not a loopback address. The
-// server has no authentication, so it accepts connections only from the same
-// host. A host name must resolve to at least one address, and only to
-// loopback addresses. lookup resolves a host name.
-func CheckLoopback(ctx context.Context, addr string, lookup func(context.Context, string) ([]net.IPAddr, error)) error {
+// ResolveListenLoopback parses addr, resolves a host name via lookup, and
+// reports whether every resolved IP address is a loopback address.
+func ResolveListenLoopback(ctx context.Context, addr string, lookup func(context.Context, string) ([]net.IPAddr, error)) (allLoopback bool, err error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("--listen %s is not a host and a port: %w", addr, err)
+		return false, fmt.Errorf("--listen %s is not a host and a port: %w", addr, err)
 	}
 	ips := []net.IP{net.ParseIP(host)}
 	if ips[0] == nil && host != "" {
 		addrs, err := lookup(ctx, host)
 		if err != nil {
-			return fmt.Errorf("resolve the host of --listen %s: %w", addr, err)
+			return false, fmt.Errorf("resolve the host of --listen %s: %w", addr, err)
 		}
 		if len(addrs) == 0 {
-			return fmt.Errorf("the host of --listen %s resolves to no address", addr)
+			return false, fmt.Errorf("the host of --listen %s resolves to no address", addr)
 		}
 		ips = ips[:0]
 		for _, a := range addrs {
@@ -243,8 +276,8 @@ func CheckLoopback(ctx context.Context, addr string, lookup func(context.Context
 	}
 	for _, ip := range ips {
 		if !ip.IsLoopback() {
-			return fmt.Errorf("--listen %s is not a loopback address; the server has no authentication, so it listens only on 127.0.0.0/8 or ::1", addr)
+			return false, nil
 		}
 	}
-	return nil
+	return true, nil
 }

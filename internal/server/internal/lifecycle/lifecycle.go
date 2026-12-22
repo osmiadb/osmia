@@ -36,12 +36,14 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/version"
@@ -51,6 +53,13 @@ import (
 // clock moved to now, and returns after they committed.
 type Transitioner interface {
 	AdvanceTransitions(ctx context.Context, now time.Time) error
+}
+
+// AuthBackend provides the last notified auth catalog snapshot and records
+// static token usage against tokens verified from that snapshot.
+type AuthBackend interface {
+	AuthSnapshot() authz.Snapshot
+	RecordTokenUse(id ids.ObjectID, at time.Time)
 }
 
 // PhaseDeps holds the process dependencies needed by PhaseGate.
@@ -76,6 +85,7 @@ type attachments struct {
 	leader      *queryprocessor.Processor
 	delivery    *delivery.Service
 	transitions Transitioner
+	auth        AuthBackend
 }
 
 // phase is the phase of the life of the server.
@@ -163,16 +173,32 @@ func New(d Deps) *Lifecycle {
 }
 
 // Start begins serving HTTP/gRPC traffic on ln in a background goroutine.
+// When l.hs.TLSConfig is set, it serves TLS (h2 and http/1.1) via ServeTLS.
 func (l *Lifecycle) Start(ln net.Listener) {
 	l.ln = ln
 	l.served = make(chan error, 1)
 	//detcheck:allow the server of net/http, whose end Close or Serve waits for
-	go func() { l.served <- l.hs.Serve(ln) }()
+	go func() {
+		if l.hs.TLSConfig != nil {
+			l.served <- l.hs.ServeTLS(ln, "", "")
+			return
+		}
+		l.served <- l.hs.Serve(ln)
+	}()
 }
 
-// Attach publishes lead, del, and tr together as a single immutable snapshot.
-func (g *PhaseGate) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner) {
-	g.attachments.Store(&attachments{leader: lead, delivery: del, transitions: tr})
+// Attach publishes lead, del, tr, and ab together as a single immutable snapshot.
+func (g *PhaseGate) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner, ab AuthBackend) {
+	g.attachments.Store(&attachments{leader: lead, delivery: del, transitions: tr, auth: ab})
+}
+
+// Auth returns the attached AuthBackend and whether one is attached.
+func (g *PhaseGate) Auth() (AuthBackend, bool) {
+	att := g.attachments.Load()
+	if att == nil || att.auth == nil {
+		return nil, false
+	}
+	return att.auth, true
 }
 
 // Leader returns the attached Query Processor, or LEADER_UNAVAILABLE before

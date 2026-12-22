@@ -119,12 +119,12 @@ func TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer(t *testing.T) {
 	})
 }
 
-// TestBeginConsumeSendReturnsFalseAfterEndConsumes verifies that
-// BeginConsumeSend returns false without setting req.sending or expiring the
-// write deadline once EndConsumes has already ended Consume streams (SIGTERM
-// before SubscribeResult send), and that EndConsumeSend clears req.sending so
-// a subsequent EndConsumes leaves the write deadline intact.
-func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
+// TestBeginSendReturnsErrorAfterEndConsumes verifies that Stream.BeginSend
+// returns stopCause without setting sending or expiring the write deadline
+// once EndConsumes has already ended Consume streams (SIGTERM before
+// SubscribeResult send), and that Stream.EndSend clears sending so a
+// subsequent EndConsumes leaves the write deadline intact.
+func TestBeginSendReturnsErrorAfterEndConsumes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cs := New()
 		entered := make(chan struct{})
@@ -132,8 +132,8 @@ func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
 		stopCause := errors.New("stop consume")
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /consume", func(w http.ResponseWriter, r *http.Request) {
-			consumeCtx, cancelConsume, stopped := cs.AttachConsume(r.Context(), stopCause)
-			defer cancelConsume(nil)
+			consumeCtx, stream, stopped := cs.AttachConsume(r.Context(), stopCause)
+			defer stream.Cancel(nil)
 			req, ok := r.Context().Value(requestKey{}).(*request)
 			if !ok {
 				t.Errorf("request missing from context")
@@ -143,18 +143,18 @@ func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
 				cs.mu.Lock()
 				defer cs.mu.Unlock()
 				st, ok := req.state.(*consumeState)
-				return ok && st.sending
+				return ok && st.stream.sending
 			}
-			if !cs.BeginConsumeSend(r.Context()) {
-				t.Errorf("BeginConsumeSend before EndConsumes = false, want true")
+			if err := stream.BeginSend(); err != nil {
+				t.Errorf("BeginSend before EndConsumes = %v, want nil", err)
 				return
 			}
 			if !isSending() {
-				t.Errorf("consumeState.sending after BeginConsumeSend = false, want true")
+				t.Errorf("stream.sending after BeginSend = false, want true")
 			}
-			cs.EndConsumeSend(r.Context())
+			stream.EndSend()
 			if isSending() {
-				t.Errorf("consumeState.sending after EndConsumeSend = true, want false")
+				t.Errorf("stream.sending after EndSend = true, want false")
 			}
 			close(entered)
 			<-release
@@ -166,14 +166,14 @@ func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
 			if !errors.Is(context.Cause(consumeCtx), stopCause) {
 				t.Errorf("consumeCtx cause after EndConsumes = %v, want %v", context.Cause(consumeCtx), stopCause)
 			}
-			if cs.BeginConsumeSend(r.Context()) {
-				t.Errorf("BeginConsumeSend after EndConsumes = true, want false")
+			if err := stream.BeginSend(); !errors.Is(err, stopCause) {
+				t.Errorf("BeginSend after EndConsumes = %v, want %v", err, stopCause)
 			}
 			if isSending() {
-				t.Errorf("consumeState.sending after rejected BeginConsumeSend = true, want false")
+				t.Errorf("stream.sending after rejected BeginSend = true, want false")
 			}
 			if _, err := io.WriteString(w, connsAnswer); err != nil {
-				t.Errorf("write response after rejected BeginConsumeSend: %v", err)
+				t.Errorf("write response after rejected BeginSend: %v", err)
 			}
 		})
 		var protocols http.Protocols
@@ -227,8 +227,8 @@ func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
 		mux.HandleFunc("GET /stream", func(_ http.ResponseWriter, r *http.Request) {
 			close(inHandler)
 			<-promote
-			consumeCtx, cancelConsume, _ := cs.AttachConsume(r.Context(), stopCause)
-			defer cancelConsume(nil)
+			consumeCtx, stream, _ := cs.AttachConsume(r.Context(), stopCause)
+			defer stream.Cancel(nil)
 			<-consumeCtx.Done()
 			if !errors.Is(context.Cause(consumeCtx), stopCause) {
 				t.Errorf("consumeCtx cause = %v, want %v", context.Cause(consumeCtx), stopCause)
@@ -239,8 +239,8 @@ func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
 			if !cs.Refused(r.Context()) {
 				t.Errorf("request after Stop was not marked Refused")
 			}
-			consumeCtx, cancelConsume, stopped := cs.AttachConsume(r.Context(), stopCause)
-			defer cancelConsume(nil)
+			consumeCtx, stream, stopped := cs.AttachConsume(r.Context(), stopCause)
+			defer stream.Cancel(nil)
 			select {
 			case <-stopped:
 			default:
@@ -375,6 +375,143 @@ func TestStopWaitsUntilNormalRequestReturns(t *testing.T) {
 			t.Fatal("ended stayed open after the normal request returned")
 		}
 		closed = true
+		if err := hs.Close(); err != nil {
+			t.Errorf("close the server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}
+
+func TestTxStreamEvictionAndStopWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New()
+		evictCause := errors.New("token revoked")
+		secondCause := errors.New("later error")
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var streamHandle *Stream
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /tx", func(w http.ResponseWriter, r *http.Request) {
+			txCtx, st := cs.AttachTx(r.Context())
+			defer st.Cancel(nil)
+			streamHandle = st
+			if err := st.BeginSend(); err != nil {
+				t.Errorf("BeginSend before Evict = %v, want nil", err)
+			}
+			st.EndSend()
+			close(entered)
+			<-txCtx.Done()
+			if !errors.Is(context.Cause(txCtx), evictCause) {
+				t.Errorf("txCtx cause = %v, want %v", context.Cause(txCtx), evictCause)
+			}
+			if !errors.Is(st.EvictErr(), evictCause) {
+				t.Errorf("EvictErr = %v, want %v", st.EvictErr(), evictCause)
+			}
+			if err := st.BeginSend(); !errors.Is(err, evictCause) {
+				t.Errorf("BeginSend after Evict = %v, want %v", err, evictCause)
+			}
+			<-release
+			if _, err := io.WriteString(w, connsAnswer); err != nil {
+				t.Errorf("write response after idle Evict: %v", err)
+			}
+		})
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+		ln := pipelistener.New()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
+		defer tr.CloseIdleConnections()
+
+		resCh := make(chan connsResult, 1)
+		go connsGet(tr, "/tx", resCh)
+		<-entered
+		synctest.Wait()
+
+		// Stop waits for active Transaction streams.
+		ended := cs.Stop()
+		select {
+		case <-ended:
+			t.Fatal("Stop did not wait for active Transaction stream")
+		default:
+		}
+
+		// Evict is monotonic and does not expire write deadline while idle.
+		streamHandle.Evict(evictCause)
+		streamHandle.Evict(secondCause)
+		if !errors.Is(streamHandle.EvictErr(), evictCause) {
+			t.Fatalf("second Evict overwrote cause: got %v, want %v", streamHandle.EvictErr(), evictCause)
+		}
+		close(release)
+		if got := <-resCh; got.err != nil || got.body != connsAnswer {
+			t.Fatalf("idle evicted tx response = %+v, want %q and nil err", got, connsAnswer)
+		}
+		synctest.Wait()
+		select {
+		case <-ended:
+		default:
+			t.Fatal("ended did not close after Transaction stream returned")
+		}
+		if err := hs.Close(); err != nil {
+			t.Errorf("close the server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}
+
+func TestConsumeEvictBeforeEndConsumesWins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New()
+		stopCause := errors.New("server stopping")
+		evictCause := errors.New("token expired")
+		var st *Stream
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /consume", func(_ http.ResponseWriter, r *http.Request) {
+			_, stream, _ := cs.AttachConsume(r.Context(), stopCause)
+			defer stream.Cancel(nil)
+			st = stream
+			close(entered)
+			<-release
+		})
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+		ln := pipelistener.New()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
+		defer tr.CloseIdleConnections()
+
+		resCh := make(chan connsResult, 1)
+		go connsGet(tr, "/consume", resCh)
+		<-entered
+		synctest.Wait()
+
+		st.Evict(evictCause)
+		if err := cs.EndConsumes(); err != nil {
+			t.Fatalf("EndConsumes: %v", err)
+		}
+		if !errors.Is(st.EvictErr(), evictCause) {
+			t.Fatalf("EvictErr after Evict then EndConsumes = %v, want %v", st.EvictErr(), evictCause)
+		}
+		if err := st.BeginSend(); !errors.Is(err, evictCause) {
+			t.Fatalf("BeginSend after Evict then EndConsumes = %v, want %v", err, evictCause)
+		}
+		close(release)
+		<-resCh
 		if err := hs.Close(); err != nil {
 			t.Errorf("close the server: %v", err)
 		}

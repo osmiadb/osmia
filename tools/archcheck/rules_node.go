@@ -20,6 +20,7 @@ var nodeComponents = map[string]Component{
 			"queryprocessor",
 			"queryprocessor/access/codec",
 			"queryprocessor/access/colproj",
+			"queryprocessor/auth/internalcap",
 			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/sql/sysview",
@@ -45,7 +46,6 @@ var nodeComponents = map[string]Component{
 		MayTestUse: []string{
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
-			"queryprocessor/auth/internalcap",
 			"queryprocessor/sql/bind",
 			"queryprocessor/sql/exec",
 			"queryprocessor/sql/syntax",

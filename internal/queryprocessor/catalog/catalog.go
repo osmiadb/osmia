@@ -97,7 +97,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 )
 
 // Versions keeps the decoded catalog of each catalog version that a live
@@ -243,7 +242,7 @@ func (v *Version) TenantTypeIDs(scan Scan) ([]ObjectID, error) {
 
 // Auth returns the immutable auth catalog snapshot loaded from keys 0x0d..0x11
 // for v. The first call loads it with scan and caches it for v.
-func (v *Version) Auth(scan Scan) (authz.Snapshot, error) {
+func (v *Version) Auth(scan Scan) (AuthSnapshot, error) {
 	return v.auth.get(func() (AuthSnapshot, error) {
 		return LoadAuthSnapshot(scan)
 	})

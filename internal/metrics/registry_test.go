@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/metrics"
 )
 
@@ -224,5 +225,31 @@ func TestFencedTenantsReadObservedValues(t *testing.T) {
 		if got := scrapeLine(t, r, name); got != line {
 			t.Errorf("/metrics has %q, want %q", got, line)
 		}
+	}
+}
+
+func TestAuthAndTLSMetrics(t *testing.T) {
+	r, err := NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if got := scrapeLine(t, r, `osmia_tls_certificate_expiry_timestamp_seconds{certificate="server"}`); got != "" {
+		t.Fatalf("before ObserveTLSCertificateExpiry, got %q, want no series", got)
+	}
+	r.AuthFailed(authfailures.TokenMissing)
+	r.AuthFailed(authfailures.TokenMissing)
+	r.AuthFailed(authfailures.TokenUnknown)
+	if got := scrapeLine(t, r, `osmia_auth_failures_total{cause="token_missing"}`); got != `osmia_auth_failures_total{cause="token_missing"} 2` {
+		t.Errorf("got %q, want 2", got)
+	}
+	if got := scrapeLine(t, r, `osmia_auth_failures_total{cause="token_unknown"}`); got != `osmia_auth_failures_total{cause="token_unknown"} 1` {
+		t.Errorf("got %q, want 1", got)
+	}
+	exp := time.Unix(1893456000, 0).UTC()
+	r.ObserveTLSCertificateExpiry(func() []TLSCertExpiry {
+		return []TLSCertExpiry{{Certificate: "server", NotAfter: exp}}
+	})
+	if got := scrapeLine(t, r, `osmia_tls_certificate_expiry_timestamp_seconds{certificate="server"}`); got != `osmia_tls_certificate_expiry_timestamp_seconds{certificate="server"} 1.893456e+09` {
+		t.Errorf("got %q, want 1.893456e+09", got)
 	}
 }

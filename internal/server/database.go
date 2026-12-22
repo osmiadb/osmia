@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 	"github.com/osmiadb/osmia/internal/version"
 )
 
@@ -30,14 +31,15 @@ import (
 // returns UNIMPLEMENTED.
 type databaseService struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
-	d     Deps
-	gate  *lifecycle.PhaseGate
-	conns *conns.Conns
-	cg    *consumegate.Gate
+	d        Deps
+	gate     *lifecycle.PhaseGate
+	conns    *conns.Conns
+	cg       *consumegate.Gate
+	sessions *session.Registry
 }
 
-func newDatabaseService(d Deps, gate *lifecycle.PhaseGate, cs *conns.Conns, cg *consumegate.Gate) *databaseService {
-	return &databaseService{d: d, gate: gate, conns: cs, cg: cg}
+func newDatabaseService(d Deps, gate *lifecycle.PhaseGate, cs *conns.Conns, cg *consumegate.Gate, sessions *session.Registry) *databaseService {
+	return &databaseService{d: d, gate: gate, conns: cs, cg: cg, sessions: sessions}
 }
 
 // GetServerInfo returns the version of this build and the level of the

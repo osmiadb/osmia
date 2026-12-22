@@ -282,6 +282,9 @@ type Options struct {
 	MaxSharedDataBytes int64
 	// Logger, when it is not nil, gets the events that the node logs.
 	Logger *logging.Logger
+	// AuthEnabled controls whether Meta auth catalog snapshots report
+	// authentication as enabled.
+	AuthEnabled bool
 }
 
 type shardUnit struct {

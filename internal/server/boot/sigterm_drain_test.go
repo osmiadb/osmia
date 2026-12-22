@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/server"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
@@ -215,6 +216,85 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 		// 25s stopWait() deadline).
 		if elapsed >= 100*time.Millisecond {
 			t.Fatalf("SIGTERM drain took %v virtual time with backpressured Consume, want immediate unblock (<100ms)", elapsed)
+		}
+		if len(*env.codes) != 0 {
+			t.Fatalf("unexpected Halter exit codes: %v", *env.codes)
+		}
+	})
+}
+
+// TestDropConsumerUnblocksBackpressuredLoopbackConsume proves that with auth
+// disabled, DROP CONSUMER evicts a loopback Consume stream blocked inside
+// HTTP/2 flow control so the handler exits and releases its MaxConsumeStreams
+// slot without waiting for the client to read or disconnect.
+func TestDropConsumerUnblocksBackpressuredLoopbackConsume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := startTestServerWith(t, nil, func(d *server.Deps) { d.MaxConsumeStreams = 1 }, nil)
+		defer func() {
+			if err := env.stop(); err != nil {
+				t.Errorf("stop server: %v", err)
+			}
+		}()
+
+		mustCatalogTx(t, env.client,
+			"CREATE STREAM s (kind STRING, payload BYTES)",
+			"CREATE CONSUMER c ON s",
+			"CREATE CONSUMER c2 ON s",
+		)
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Steps: incompressibleEmits(1, "s", 4)})
+
+		bpClient, bpTr, getConn := newBackpressureClient(env.ln)
+		defer bpTr.CloseIdleConnections()
+
+		stream, err := bpClient.Consume(t.Context())
+		if err != nil {
+			t.Fatalf("Consume: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+		if err := stream.Send(&osmiav1.ConsumeRequest{
+			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}},
+		}); err != nil {
+			t.Fatalf("send SubscribeInit: %v", err)
+		}
+		if err := stream.Send(&osmiav1.ConsumeRequest{
+			Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 4}},
+		}); err != nil {
+			t.Fatalf("send PullCredit: %v", err)
+		}
+		env.runBackground()
+		fc := getConn()
+		fc.mu.Lock()
+		br := fc.bytesRead
+		fc.mu.Unlock()
+		if br < 64<<10 {
+			t.Fatalf("client read only %d bytes, expected >= 64 KiB to saturate HTTP/2 window", br)
+		}
+		if got := scrapeMetric(t, env, "osmia_consume_streams_active"); got != "osmia_consume_streams_active 1" {
+			t.Fatalf("before DROP CONSUMER /metrics has %q, want 1", got)
+		}
+
+		// Never call stream.Receive(): DROP CONSUMER must evict the flow-stalled
+		// loopback stream so the handler terminates and frees its slot.
+		mustCatalogTx(t, env.client, "DROP CONSUMER c")
+		env.runBackground()
+		synctest.Wait()
+
+		if got := scrapeMetric(t, env, "osmia_consume_streams_active"); got != "osmia_consume_streams_active 0" {
+			t.Fatalf("after DROP CONSUMER /metrics has %q, want 0", got)
+		}
+		stream2, err := env.client.Consume(t.Context())
+		if err != nil {
+			t.Fatalf("Consume(c2) after DROP CONSUMER: %v", err)
+		}
+		defer func() { _ = stream2.Close() }()
+		if err := stream2.Send(&osmiav1.ConsumeRequest{
+			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c2"}},
+		}); err != nil {
+			t.Fatalf("send SubscribeInit(c2): %v", err)
+		}
+		res, err := stream2.Receive()
+		if err != nil || res.GetSubscribed() == nil {
+			t.Fatalf("SubscribeResult(c2) after DROP CONSUMER = (%v, %v), want subscribed", res, err)
 		}
 		if len(*env.codes) != 0 {
 			t.Fatalf("unexpected Halter exit codes: %v", *env.codes)

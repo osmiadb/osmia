@@ -361,7 +361,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		}()
-		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -397,7 +397,7 @@ func TestWorkerDetachBetweenCommitAndGive(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		}()
-		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -510,7 +510,7 @@ func TestDetachDropStopAndCreditOverflow(t *testing.T) {
 		fs := newFakeShards(t)
 		ex := backgroundtest.New(t, clock.Real{})
 		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
-		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -533,7 +533,7 @@ func TestDetachDropStopAndCreditOverflow(t *testing.T) {
 		if err := svc.Stop(); err != nil {
 			t.Fatal(err)
 		}
-		w2, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		w2, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -591,7 +591,7 @@ func TestDeliveryStreamEventErrorAbortsAndDetaches(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		}()
-		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -673,17 +673,17 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 			}
 		}()
 
-		wc, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		wc, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer wc.Close()
-		ws, err := svc.Subscribe(t.Context(), "sc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		ws, err := svc.Subscribe(t.Context(), "sc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer ws.Close()
-		wq, err := svc.Subscribe(t.Context(), "q", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		wq, err := svc.Subscribe(t.Context(), "q", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -702,7 +702,7 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 		var subErr error
 		gone, err := svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 			if id == qID && object == "q" {
-				wq2, subErr = svc.Subscribe(t.Context(), "public.q2", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+				wq2, subErr = svc.Subscribe(t.Context(), "public.q2", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 			}
 			v, verr := fs.OpenMetaView()
 			if verr != nil {
@@ -835,7 +835,7 @@ func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		}()
-		w2, err := svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		w2, err := svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatalf("Subscribe with max_deliver bump: %v", err)
 		}
@@ -856,7 +856,7 @@ func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
 			delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "c")))
 			fs.metaVer++
 		}
-		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.ObjectNotFound {
 			t.Fatalf("Subscribe after rename during attach = %v, want OBJECT_NOT_FOUND", err)
@@ -893,7 +893,7 @@ func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
 			fs.metaVer++
 			fs.mu.Unlock()
 		}
-		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		_, err = svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 		de, ok = errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.ObjectNotFound {
 			t.Fatalf("Subscribe detached during attach = %v, want OBJECT_NOT_FOUND", err)

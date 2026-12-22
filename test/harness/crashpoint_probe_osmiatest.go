@@ -806,7 +806,7 @@ func probeScheduledAndConsumer(
 			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("second AdvanceTransitions for consumer redelivery failed: %v", err)})
 			return vs, promoted, false
 		}
-		w, serr := n.Delivery().Subscribe(ctx, workload.CwWorkName, tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+		w, serr := n.Delivery().Subscribe(ctx, workload.CwWorkName, tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if serr != nil {
 			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("Subscribe(%s) after restart failed: %v", workload.CwWorkName, serr)})
 			return vs, promoted, false

@@ -44,7 +44,7 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 		}
 		defer func() { _ = oldMeta.Close() }()
 		execSQLTenant(t, lead, "", "CREATE CONSUMER ghost ON s")
-		w, err := n.Delivery().Subscribe(t.Context(), "ghost", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+		w, err := n.Delivery().Subscribe(t.Context(), "ghost", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}

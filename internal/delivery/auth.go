@@ -18,7 +18,9 @@ type StreamBinding interface {
 	streamBinding()
 }
 
-type loopbackBinding struct{}
+type loopbackBinding struct {
+	evict func(error)
+}
 
 func (loopbackBinding) streamBinding() {}
 
@@ -30,13 +32,14 @@ type registeredBinding struct {
 func (registeredBinding) streamBinding() {}
 
 // LoopbackBinding returns a binding for unauthenticated loopback and internal
-// subscriptions. Passing it with an authenticated cap or while AuthEnabled is
-// true fails closed with INTERNAL.
-func LoopbackBinding() StreamBinding { return loopbackBinding{} }
+// subscriptions. evict is required; passing nil fails closed with INTERNAL.
+// Passing it with an authenticated cap or while AuthEnabled is true fails
+// closed with INTERNAL.
+func LoopbackBinding(evict func(error)) StreamBinding { return loopbackBinding{evict: evict} }
 
 // RegisteredBinding returns a binding for authenticated subscriptions. Both
-// register and evict are required; passing nil for either fails closed with
-// INTERNAL.
+// register and evict are required; passing nil for either or pairing it with a
+// loopback cap fails closed with INTERNAL.
 func RegisteredBinding(
 	register func(fail func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error),
 	evict func(error),
@@ -61,8 +64,14 @@ func resolveBinding(isLoopback, authEnabled bool, binding StreamBinding) (resolv
 		if !isLoopback {
 			return resolvedBinding{}, dberr.Internal(errors.New("authenticated ConsumeCap requires RegisteredBinding"))
 		}
-		return resolvedBinding{}, nil
+		if b.evict == nil {
+			return resolvedBinding{}, dberr.Internal(errors.New("LoopbackBinding requires a non-nil evict callback"))
+		}
+		return resolvedBinding{evict: b.evict}, nil
 	case registeredBinding:
+		if isLoopback {
+			return resolvedBinding{}, dberr.Internal(errors.New("loopback ConsumeCap requires LoopbackBinding"))
+		}
 		if b.register == nil || b.evict == nil {
 			return resolvedBinding{}, dberr.Internal(errors.New("RegisteredBinding requires non-nil register and evict callbacks"))
 		}

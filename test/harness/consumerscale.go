@@ -326,7 +326,7 @@ func (s *scaleNode) runFor(d time.Duration) {
 // take attaches a worker to the Consumer name, takes n deliveries, and
 // detaches it.
 func (s *scaleNode) take(name string, n int) ([]delivery.Delivered, error) {
-	w, err := s.n.Delivery().Subscribe(s.ctx, name, tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+	w, err := s.n.Delivery().Subscribe(s.ctx, name, tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 	if err != nil {
 		return nil, err
 	}

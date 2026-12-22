@@ -45,7 +45,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if err != nil || !found || !meta.BackfillDone {
 			t.Fatalf("after the pass the state of the Consumer on the shard is %+v, %v, %v, want the backfill done", meta, found, err)
 		}
-		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +107,7 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 		def.ID = createStream(t, n, "jobs", *def)
 		id := createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, def.ID, *def, "", 1)
-		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -48,7 +48,7 @@ func TestAWorkerOfAFencedTenantWaitsForTheUnfence(t *testing.T) {
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		first, second := sameShardTenants(t)
 		emitEvents(t, n, def.ID, *def, first, 2)
-		w, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, first), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+		w, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, first), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}

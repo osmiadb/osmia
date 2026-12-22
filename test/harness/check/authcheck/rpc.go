@@ -215,11 +215,11 @@ func CheckExtend(caller RPCCaller, op ExtendOp, allows GrantFunc) bool {
 	}, allows)
 }
 
-// VerifyRPCObservation records an AU-1 violation in findings when the observed
-// authorization decision disagrees with the oracle expectation.
+// VerifyRPCObservation records an authorization violation in findings when the
+// observed authorization decision disagrees with the oracle expectation.
 func VerifyRPCObservation(findings *checkcore.Findings, opID uint64, label string, wantAllowed, gotAllowed bool) {
 	if findings == nil || wantAllowed == gotAllowed {
 		return
 	}
-	findings.AddViolation("AU-1", "operation %d (%s): authorized=%t, want %t", opID, label, gotAllowed, wantAllowed)
+	findings.AddViolation("authorization", "operation %d (%s): authorized=%t, want %t", opID, label, gotAllowed, wantAllowed)
 }

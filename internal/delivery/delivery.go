@@ -576,8 +576,9 @@ type SubscribeInfo struct {
 
 // Subscribe attaches a worker to name for tn using cap and binding.
 // cap.CheckTenant(tn) and binding validity are checked first; a loopback cap
-// fails closed with INTERNAL when AuthEnabled is true, and an authenticated
-// cap requires RegisteredBinding with non-nil register and evict callbacks.
+// fails closed with INTERNAL when AuthEnabled is true and requires
+// LoopbackBinding with a non-nil evict callback, and an authenticated cap
+// requires RegisteredBinding with non-nil register and evict callbacks.
 // Authorization is verified against Meta's live auth snapshot strictly before
 // shard resolution, Data Shard catch-up, or worker attachment.
 func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog LSN, cap auth.ConsumeCap, binding StreamBinding) (*Worker, error) {

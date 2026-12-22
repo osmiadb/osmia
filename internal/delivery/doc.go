@@ -14,10 +14,11 @@
 //
 // A worker attaches to a Consumer, a Queue, or a Schedule with Subscribe,
 // passing an auth.ConsumeCap bound to the request tenant and a sealed
-// StreamBinding (LoopbackBinding for unauthenticated loopback paths, or
-// RegisteredBinding with non-nil register and evict callbacks for
-// authenticated streams). A zero or mismatched binding, or a loopback cap
-// while AuthEnabled is true, fails closed with INTERNAL. Authorization is
+// StreamBinding (LoopbackBinding with a non-nil evict callback for
+// unauthenticated loopback paths, or RegisteredBinding with non-nil register
+// and evict callbacks for authenticated streams). A zero or mismatched
+// binding, a nil callback, or a loopback cap while AuthEnabled is true, fails
+// closed with INTERNAL. Authorization is
 // verified against Meta's live auth snapshot strictly before shard resolution,
 // Data Shard catch-up, or worker attachment. A worker requests events by
 // adding credits with Worker.AddCredits. A worker that attaches for one tenant

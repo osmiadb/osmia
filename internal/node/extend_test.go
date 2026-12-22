@@ -62,7 +62,7 @@ func testTenant(t *testing.T, id string) tenant.Key {
 // tenant of their events.
 func deliverAll(t *testing.T, n *Node, target string, tn tenant.Key, count int) map[string]delivery.Delivered {
 	t.Helper()
-	w, err := n.Delivery().Subscribe(t.Context(), target, tn, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+	w, err := n.Delivery().Subscribe(t.Context(), target, tn, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestAWorkerOfOneTenantGetsTheEventsOfItsTenant(t *testing.T) {
 		first, second := sameShardTenants(t)
 		emitEvents(t, n, def.ID, *def, second, 2)
 		emitEvents(t, n, def.ID, *def, first, 2)
-		w, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, first), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+		w, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, first), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +206,7 @@ func TestAWorkerOfOneTenantGetsTheEventsOfItsTenant(t *testing.T) {
 		if queued := w.Queued(); queued != 0 {
 			t.Fatalf("the worker of %s holds %d more events, want none", first, queued)
 		}
-		if _, err := n.Delivery().Subscribe(t.Context(), "q", testTenant(t, first), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding()); !hasReasonOf(err, reasons.InvalidRequest) {
+		if _, err := n.Delivery().Subscribe(t.Context(), "q", testTenant(t, first), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {})); !hasReasonOf(err, reasons.InvalidRequest) {
 			t.Fatalf("a worker of a tenant on a global typed Queue = %v, want INVALID_REQUEST", err)
 		}
 		all := deliverAll(t, n, "w", tenant.Key{}, 2)
@@ -274,7 +274,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 			if _, ok := got[second]; !ok {
 				t.Errorf("the worker of %s with no tenant got %v, want the events of %s and %s", target, got, first, second)
 			}
-			if _, err := n.Delivery().Subscribe(t.Context(), target, other, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding()); !hasReasonOf(err, reasons.InvalidRequest) {
+			if _, err := n.Delivery().Subscribe(t.Context(), target, other, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {})); !hasReasonOf(err, reasons.InvalidRequest) {
 				t.Errorf("a worker of %s for a tenant of another tenant type = %v, want INVALID_REQUEST", target, err)
 			}
 		}

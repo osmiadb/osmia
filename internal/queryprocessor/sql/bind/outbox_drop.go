@@ -44,21 +44,10 @@ func BindDropOutbox(p *syntax.Parsed, c Catalog) (*DropOutbox, ParamTable, error
 	return out, params, nil
 }
 
-// bindDropOutbox binds DROP OUTBOX { FROM | TO } { TENANT <type> <expr> |
-// GLOBAL } [ON <stream|queue>]. The type is a tenant type: a schema that
-// does not exist or a name of no type fails with OBJECT_NOT_FOUND, and a
-// built-in type or a nominal type that is not a tenant type with
-// INVALID_REQUEST. The expression takes the tenant type, as a
-// value that an INSERT writes to a column of the type does. It reads no
-// column, and a subquery in it fails with INVALID_REQUEST. It also takes
-// NULL, which the statement checks when it runs.
-//
-// The target of ON is a Stream or a Queue, of any partition for FROM. For
-// TO, it is a Stream or a Queue of the receiver: one without TENANT KEY for
-// GLOBAL, and one with TENANT KEY of the tenant type for TENANT. Another
-// target fails with INVALID_REQUEST.
 // ResolveDropOutboxTenantType resolves the tenant type named by DROP OUTBOX
-// TENANT without binding the tenant expression or ON target.
+// TENANT without binding the tenant expression or ON target. A schema that does
+// not exist or a name of no type fails with OBJECT_NOT_FOUND, and a built-in
+// type or a nominal type that is not a tenant type fails with INVALID_REQUEST.
 func ResolveDropOutboxTenantType(name *syntax.ObjectName, c catalog.Reader) (ids.TenantTypeID, error) {
 	_, id, _, err := resolveDropOutboxTenantType(name, c)
 	return id, err
@@ -84,6 +73,19 @@ func resolveDropOutboxTenantType(name *syntax.ObjectName, c catalog.Reader) (typ
 	return typ, ids.TenantTypeID(nt.ID), fullID, nil
 }
 
+// bindDropOutbox binds DROP OUTBOX { FROM | TO } { TENANT <type> <expr> |
+// GLOBAL } [ON <stream|queue>]. The type is a tenant type: a schema that
+// does not exist or a name of no type fails with OBJECT_NOT_FOUND, and a
+// built-in type or a nominal type that is not a tenant type with
+// INVALID_REQUEST. The expression takes the tenant type, as a
+// value that an INSERT writes to a column of the type does. It reads no
+// column, and a subquery in it fails with INVALID_REQUEST. It also takes
+// NULL, which the statement checks when it runs.
+//
+// The target of ON is a Stream or a Queue, of any partition for FROM. For
+// TO, it is a Stream or a Queue of the receiver: one without TENANT KEY for
+// GLOBAL, and one with TENANT KEY of the tenant type for TENANT. Another
+// target fails with INVALID_REQUEST.
 func (b ddlBinder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 	out := &DropOutbox{To: s.To}
 	if s.TenantType != nil {

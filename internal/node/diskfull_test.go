@@ -472,7 +472,7 @@ func TestDeliveryHoldsWhileDiskFullAndResumesOnRecover(t *testing.T) {
 			t.Fatal("expected node to enter DISK_FULL")
 		}
 
-		w, err := n.Delivery().Subscribe(t.Context(), "public.c_del", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
+		w, err := n.Delivery().Subscribe(t.Context(), "public.c_del", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)
 		}

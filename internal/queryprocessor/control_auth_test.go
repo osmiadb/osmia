@@ -53,7 +53,7 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Neon #1: DROP OUTBOX auth runs before BindDropOutbox target/expr binding.
+	// DROP OUTBOX auth runs before BindDropOutbox target/expr binding.
 	for _, sql := range []string{
 		"DROP OUTBOX FROM GLOBAL ON missing_stream",
 		"DROP OUTBOX TO GLOBAL ON ts",
@@ -76,7 +76,7 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 		wantDiskFullReason(t, "admin "+tc.sql, err, tc.want)
 	}
 
-	// Neon #2: PAUSE/RESUME auth runs before controlTarget catalog lookup.
+	// PAUSE/RESUME auth runs before controlTarget catalog lookup.
 	for _, sql := range []string{
 		"PAUSE CONSUMER missing_c",
 		"RESUME CONSUMER missing_c",
@@ -102,7 +102,7 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 	_, err = p.Control(t.Context(), "PAUSE CONSUMER public.missing_c", nil, opsAllCap)
 	wantDiskFullReason(t, "schema ALL on other schema", err, reasons.PermissionDenied)
 
-	// Neon #3: Control auth precedes DISK_FULL rejection on RESUME statements.
+	// Control auth precedes DISK_FULL rejection on RESUME statements.
 	full.Store(true)
 	for _, sql := range []string{
 		"RESUME OUTBOX",
@@ -124,7 +124,7 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 		wantDiskFullReason(t, "authorized under DISK_FULL "+sql, err, reasons.DiskFull)
 	}
 
-	// Opus F6: controlEntry rejects a dropped token before parsing SQL.
+	// controlEntry rejects a dropped token before parsing SQL.
 	full.Store(false)
 	_, dropLP := mintNamedToken(t, p, "r_admin_tok", "tok_drop_entry", 85)
 	dropCap, err := auth.AuthorizeControl(dropLP)

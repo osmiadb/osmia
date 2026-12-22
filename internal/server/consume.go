@@ -109,7 +109,8 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			unregTarget()
 		}
 	}()
-	binding := delivery.LoopbackBinding()
+	evict := s.evictStream(cs, nil)
+	binding := delivery.LoopbackBinding(evict)
 	if lpOpt.IsSome() {
 		binding = delivery.RegisteredBinding(func(fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
 			u, rerr := s.registerStream(ctx, cs, fail, recheck)
@@ -121,7 +122,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			unreg()
 			unreg = func() {}
 			return u, nil
-		}, s.evictStream(cs, nil))
+		}, evict)
 	}
 	w, err := n.Subscribe(ctx, init.GetTarget(), tn, delivery.LSN(minVer), cc, binding)
 	if err != nil {

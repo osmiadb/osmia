@@ -41,7 +41,7 @@ func nullable(t *testing.T, x types.Type) types.Type {
 // the Struct s (a, b) and the link owner of o to p (id, name).
 func snapshot(t *testing.T) *sqlmodel.Catalog {
 	t.Helper()
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	p := catalog.NewTable(idP)
 	id := must(p.AddColumn("id", types.Of(types.Int64)))
 	must(p.AddColumn("name", types.Of(types.String)))

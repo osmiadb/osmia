@@ -219,6 +219,9 @@ type BatchRun struct {
 	// SHARED tables see, by their IDs: those of a Shard 0 state other than
 	// the state of the batch.
 	sharedTables map[catalog.ObjectID]SharedTableRows
+	// hasAuthStmt reports whether the batch contains an auth catalog statement
+	// that explains writes or deletes of 0x0d..0x11 keys.
+	hasAuthStmt bool
 	// missingName, when it is not nil, returns the error of an EMIT or of
 	// a read of the events of a Stream or a Queue that names an object or a
 	// column that the state of the batch does not have.
@@ -270,6 +273,7 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		lastResult:       nil,
 		outcomes:         nil,
 		sharedTables:     maps.Clone(cfg.SharedTables),
+		hasAuthStmt:      false,
 		missingName:      cfg.MissingName,
 	}
 }
@@ -431,7 +435,7 @@ func (b *BatchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) 
 	out := make([]sqlmodel.Row, 0, len(stored))
 	for _, key := range slices.Sorted(maps.Keys(stored)) {
 		r := stored[key]
-		if b.removed(id, key, r.Key) || tn != "" && !rowTenantIsFor(b.model.layout, t, r.Values, tn) {
+		if b.removed(id, key, r.Key) || tn != "" && !rowTenantIs(b.model.layout, t, r.Values, tn) {
 			continue
 		}
 		out = append(out, sqlmodel.Row{Key: r.Key, Values: r.Values})
@@ -504,7 +508,7 @@ func (b *BatchRun) Dropped(t *catalog.Table) bool {
 
 // rowTenantIsFor reports whether row of t has tenant tn under layout, or
 // whether t has no tenant column.
-func rowTenantIsFor(layout sqlmodel.TenantLayout, t *catalog.Table, row []history.Value, tn string) bool {
+func rowTenantIs(layout sqlmodel.TenantLayout, t *catalog.Table, row []history.Value, tn string) bool {
 	id, ok := layout.RowTenant(t, row)
 	return !ok || id == tn
 }
@@ -596,19 +600,14 @@ func truncateSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([
 			tablekey.RowIdMapGroupSpan(id),
 		}, nil
 	}
-	return TenantSpansFor(layout, t, tn)
+	return TenantSpans(layout, t, tn)
 }
 
-// TenantSpans returns the ranges of the keys of the rows of the tenant tn, a
-// tenant ref of the tenant type of t, which has a tenant column, and of their
-// entries: of the indexes, of the unique constraints, of the keys of the links,
-// and of the row ID map.
-func TenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	return TenantSpansFor(sqlmodel.DefaultTenantLayout(), t, tn)
-}
-
-// TenantSpansFor returns TenantSpans under layout.
-func TenantSpansFor(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
+// TenantSpans returns the ranges of the keys of the rows of the tenant tn
+// under layout, a tenant ref of the tenant type of t, which has a tenant
+// column, and of their entries: of the indexes, of the unique constraints, of
+// the keys of the links, and of the row ID map.
+func TenantSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	scope := layout.Keyspace(tn).Scope()
 	rows, err := tablekey.TableRowSpan(t.ID, scope)
 	if err != nil {
@@ -653,10 +652,10 @@ func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	spans := []keyspace.Span{idempotency}
 	for _, id := range slices.Sorted(maps.Keys(b.model.tables)) {
 		t := b.model.tables[id]
-		if !t.HasTenant() || uint64(t.TenantTypeID()) != typeID {
+		if !t.HasTenant() || t.TenantTypeID() != typeID {
 			continue
 		}
-		ts, err := TenantSpansFor(b.model.layout, t, tn)
+		ts, err := TenantSpans(b.model.layout, t, tn)
 		if err != nil {
 			return nil, err
 		}
@@ -816,8 +815,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, nil
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
 		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
-		// Auth catalog records are validated by decodeAuthState and compared
-		// logically across serial runs.
+		b.hasAuthStmt = true
 		return nil, nil
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)
@@ -858,7 +856,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, err
 		}
 		b.deleteRanges(spans, func(ref RowRef, row []history.Value) bool {
-			return ref.Table == t.ID && (tn == "" || !t.HasTenant() || rowTenantIsFor(b.model.layout, t, row, tn))
+			return ref.Table == t.ID && (tn == "" || !t.HasTenant() || rowTenantIs(b.model.layout, t, row, tn))
 		})
 		return nil, nil
 	case *syntax.PurgeTenant:
@@ -872,7 +870,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.deleteRanges(spans, func(ref RowRef, row []history.Value) bool {
 			t := b.model.tables[ref.Table]
-			return t != nil && t.HasTenant() && rowTenantIsFor(b.model.layout, t, row, tn)
+			return t != nil && t.HasTenant() && rowTenantIs(b.model.layout, t, row, tn)
 		})
 		return nil, nil
 	case *syntax.Insert:
@@ -1016,7 +1014,7 @@ func (b *BatchRun) setAutoIncrement(s *syntax.SetAutoIncrement, params []history
 	if n == 0 {
 		return nil
 	}
-	key, err := checkcore.CounterKeyFor(b.model.layout, t, int(pos), b.tenant)
+	key, err := checkcore.CounterKey(b.model.layout, t, int(pos), b.tenant)
 	if err != nil {
 		return err
 	}
@@ -1071,7 +1069,7 @@ func (b *BatchRun) checkCounters(what string) error {
 		if !ok {
 			continue
 		}
-		key, err := checkcore.CounterKeyFor(b.model.layout, t, int(pos), c.Tenant)
+		key, err := checkcore.CounterKey(b.model.layout, t, int(pos), c.Tenant)
 		if err != nil {
 			return err
 		}
@@ -1150,7 +1148,7 @@ func (b *BatchRun) runWrite(s syntax.Statement, params []history.Value, returnin
 }
 
 // RequestTenant returns the tenant of a request with the tenant ref ref
-// (sqlmodel.TenantRef), or nil for an empty ref: the request then has no tenant.
+// (TenantLayout.Ref), or nil for an empty ref: the request then has no tenant.
 func RequestTenant(ref string) *osmiav1.TenantKey {
 	if ref == "" {
 		return nil

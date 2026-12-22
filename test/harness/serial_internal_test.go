@@ -2,6 +2,7 @@ package harness
 
 import (
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -63,7 +64,7 @@ func runSerialCheck(t *testing.T, ops []history.Op, commits []history.Commit, st
 	if err != nil {
 		t.Fatal(err)
 	}
-	vs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, state)
+	vs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, state, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout())
 	if err != nil {
 		t.Fatal(err)
 	}

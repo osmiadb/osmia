@@ -16,7 +16,7 @@ func TestAddDMLBlindspotOpsAppendsSuffixOnly(t *testing.T) {
 	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			base, baseP := newBaseTxLoadWithPlanner(seed, sqlmodel.DefaultTenantLayout())
-			full, fullP := NewTxLoadWithPlanner(seed)
+			full, fullP := NewTxLoadWithPlanner(seed, sqlmodel.DefaultTenantLayout())
 
 			// Setup must create and seed UpseqTable before workers run.
 			var sawCreate, sawSeed bool

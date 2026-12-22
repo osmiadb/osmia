@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -32,8 +33,8 @@ func runMultiScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) 
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, reqs, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -249,13 +250,13 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 	if len(c.Violations()) > 0 {
 		t.Fatalf("checkTransactionsMulti violations: %v", c.Violations())
 	}
-	if vs := check.CheckState(layers); len(vs) > 0 {
+	if vs := check.CheckState(layers, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("CheckState violations: %v", vs)
 	}
 	if vs := check.CheckShardPlacement(byShard, commitsByShard); len(vs) > 0 {
 		t.Fatalf("CheckShardPlacement violations: %v", vs)
 	}
-	serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers)
+	serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout())
 	if err != nil {
 		t.Fatalf("checkSerial: %v", err)
 	}
@@ -414,7 +415,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 	t.Run("missing_nominal_descriptor", func(t *testing.T) {
 		m := cloneModel(layers)
 		delete(m.Tables, nomTypeKey)
-		vs := check.CheckState(m)
+		vs := check.CheckState(m, sqlmodel.DefaultTenantLayout())
 		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "has no descriptor")
 		}) {
@@ -430,7 +431,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[nomTypeKey] = string(enc)
-		vs := check.CheckState(m)
+		vs := check.CheckState(m, sqlmodel.DefaultTenantLayout())
 		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "has base type")
 		}) {
@@ -446,7 +447,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[nomTypeKey] = string(enc)
-		vs := check.CheckState(m)
+		vs := check.CheckState(m, sqlmodel.DefaultTenantLayout())
 		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "does not list it in Users")
 		}) {
@@ -464,7 +465,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[nomTypeKey] = string(enc)
-		vs := check.CheckState(m)
+		vs := check.CheckState(m, sqlmodel.DefaultTenantLayout())
 		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "lists stale user column")
 		}) {
@@ -484,7 +485,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[nomTypeKey] = string(enc)
-		vs := check.CheckState(m)
+		vs := check.CheckState(m, sqlmodel.DefaultTenantLayout())
 		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "lists user table 99999")
 		}) {
@@ -504,7 +505,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[cpTableKey] = string(enc)
-		vs := check.CheckState(m)
+		vs := check.CheckState(m, sqlmodel.DefaultTenantLayout())
 		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "declares both TENANT KEY and SHARED")
 		}) {
@@ -528,7 +529,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		if deleted == 0 {
 			t.Fatalf("expected to delete at least one row of cp (table %d)", cpTableID)
 		}
-		vs := check.CheckState(m)
+		vs := check.CheckState(m, sqlmodel.DefaultTenantLayout())
 		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "names the row")
 		}) {

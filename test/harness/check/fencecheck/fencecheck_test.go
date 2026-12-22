@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 func TestFenceRefusesFollowsTheRulesOfTheFences(t *testing.T) {
@@ -95,7 +96,7 @@ func TestFenceCallerTokenNameValidation(t *testing.T) {
 				}},
 			}
 			// Exercise checkFenceWrite directly.
-			c := NewChecker()
+			c := NewChecker(sqlmodel.DefaultTenantLayout())
 			var f checkcore.Findings
 			fr := fenceRequest{kind: fenceForce, digest: digest, token: true, tokenName: tc.reqTok}
 			c.checkFenceWrite(h, &f, 1, 0, "t0", fr, "t0", opt.None[keyspace.TenantFence](), makeFence(tc.caller))
@@ -109,7 +110,7 @@ func TestFenceCallerTokenNameValidation(t *testing.T) {
 
 			// Exercise claimFenceWrite with unmarked entry matching.
 			// Populate parsed statement for fenceRequestOf.
-			c2 := NewChecker()
+			c2 := NewChecker(sqlmodel.DefaultTenantLayout())
 			var f2 checkcore.Findings
 			idem := &checkcore.IdempotencyIndex{Marker: []int64{0}}
 			p, err := syntax.Parse("FENCE TENANT FORCE")

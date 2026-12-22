@@ -40,7 +40,7 @@ const (
 // ops and the commits of the fixture fence_tenant, and returns the checker.
 func checkFenceFixture(t *testing.T, ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) *TxChecker {
 	t.Helper()
-	c, err := CheckRunTransactions(ops, commits, shardOf, nil, nil)
+	c, err := CheckRunTransactions(ops, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,14 +299,14 @@ func TestCheckFencesReportsARefusedLoneSettlementOfATenantWithoutAFence(t *testi
 		}}}
 	}
 	tn, _ := ops[fenceOpFence].Request.Tenant.Get()
-	c, err := CheckRunTransactions(ops, commits, shardOf, refused(tn), nil)
+	c, err := CheckRunTransactions(ops, commits, shardOf, refused(tn), nil, sqlmodel.DefaultTenantLayout())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if vs := c.Violations(); len(vs) > 0 || c.Scenes()[SceneFenceRefusedSettle] == 0 {
 		t.Errorf("a refused settlement of the fenced tenant: violations %v and the scenes %v", vs, c.Scenes())
 	}
-	c, err = CheckRunTransactions(ops, commits, shardOf, refused("tenant-z"), nil)
+	c, err = CheckRunTransactions(ops, commits, shardOf, refused("tenant-z"), nil, sqlmodel.DefaultTenantLayout())
 	if err != nil {
 		t.Fatal(err)
 	}

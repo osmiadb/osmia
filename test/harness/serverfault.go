@@ -111,6 +111,7 @@ type serverRun struct {
 type scriptServer struct {
 	addr   string
 	auth   authIdentity
+	layout sqlmodel.TenantLayout
 	ctl    *control
 	rec    *recorder
 	worker int
@@ -242,32 +243,6 @@ type serverKill struct {
 	// of the operation of a checkpoint, from 1.
 	FrameSync  int
 	Checkpoint int
-}
-
-// The batches that a life sends after the workers of the load, until its
-// fault lands.
-const (
-	// fillerLimit is the most batches that a life sends. A fault that has
-	// not landed then is a defect in the plan of the fault.
-	fillerLimit = 4000
-)
-
-// stopWait is the longest time for which a life waits for the stop of a
-// server after the server made an operation of its disk fail. A server
-// that still runs then does not stop after the fault, and the harness ends
-// it with SIGKILL.
-const stopWait = 2 * time.Second
-
-// events returns the least number of the events of the history of the
-// setup and the workers of the load: a start and an end of each request. A
-// Transaction also has an event for each statement that it sends, which it
-// decides while it runs.
-func txLoadEvents(l workload.TxLoad) int {
-	n := len(l.Setup)
-	for _, w := range l.Workers {
-		n += len(w.Ops)
-	}
-	return 2 * n
 }
 
 // runServerFault runs the lives of run in a new directory under root, checks
@@ -439,7 +414,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		}
 		if l.run.restart != nil {
 			srv := scriptServer{
-				addr: p.addr, auth: l.auth, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
+				addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
 				kill:    func() error { return p.signal(syscall.SIGKILL) },
 				jumped:  func() { l.driveJumps++ },
 				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
@@ -451,14 +426,14 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			// The trigger writes the marker table, so the life does not read
 			// it: the check of the changed file compares the reads of the
 			// life with those of the life before it.
-			loadErr = sendAllWithAuth(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), []workload.TxOp{cpartTrigger(i)}, l.rec)
+			loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), []workload.TxOp{cpartTrigger(i)}, l.rec)
 			reads = slices.DeleteFunc(reads, func(op workload.TxOp) bool { return op.Steps()[0].SQL == workload.SelectAll(workload.MarkerTable).SQL })
 			if loadErr == nil && p.waitExit(cpartStopWait) {
 				reads = nil
 			}
 		}
 		if loadErr == nil && len(reads) > 0 {
-			loadErr = sendAllWithAuth(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), reads, l.rec)
+			loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), reads, l.rec)
 		}
 		if loadErr == nil && (life.engineFlip != nil || life.streamFlip != nil || life.streamReadFlip != nil || life.cpartFlip != nil) {
 			// A changed bit that no request of the life read can land in the
@@ -479,7 +454,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 				if cliAdvance {
 					c = p.control
 				}
-				pastLimit, cliVs, cliErr := runSQLCLIPaginationWithAuth(ctx, p.addr, l.auth, c, target)
+				pastLimit, cliVs, cliErr := runSQLCLIPagination(ctx, p.addr, l.auth, c, target)
 				if cliErr != nil {
 					loadErr = cliErr
 				} else {
@@ -491,7 +466,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			}
 		}
 		if loadErr == nil && life.dlqCLI {
-			interrupted, cliVs, cliErr := runDLQCLIWithAuth(ctx, p.addr, l.auth, l.rec, i)
+			interrupted, cliVs, cliErr := runDLQCLI(ctx, p.addr, l.auth, l.rec, i)
 			if cliErr != nil {
 				loadErr = cliErr
 			} else {
@@ -502,7 +477,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			}
 		}
 		if loadErr == nil && life.sqlSkipCLI {
-			wrote, cliVs, cliErr := runSQLSkipCLIWithAuth(ctx, p.addr, l.auth, l.plan, l.rec, i)
+			wrote, cliVs, cliErr := runSQLSkipCLI(ctx, p.addr, l.auth, l.plan, l.rec, i)
 			if cliErr != nil {
 				loadErr = cliErr
 			} else {
@@ -520,7 +495,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		// The life waits for the stop, so that SIGTERM does not begin a stop
 		// before the fault lands. A server that does not stop then gets
 		// SIGTERM, and the stop check reports it.
-		err := sendAllWithAuth(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), l.reads(i), l.rec)
+		err := sendAll(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), l.reads(i), l.rec)
 		if !p.waitExit(stopWait) {
 			loadErr = err
 		}
@@ -673,7 +648,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}()
 	}
 	setupBefore := len(l.rec.history())
-	if err := sendAllWithAuth(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), l.plan.Setup, l.rec); err != nil {
+	if err := sendAll(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), l.plan.Setup, l.rec); err != nil {
 		return 0, err
 	}
 	// The fault of the life can land during the setup. A jump of the clock
@@ -702,12 +677,12 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		workers = l.plan.WithCuts(uint64(l.run.seed), life.cut)
 	}
 	if life.compactLoad || l.run.script != nil {
-		if err := runTxWorkersWithAuth(ctx, p.addr, l.auth, 0, workers, l.rec); err != nil {
+		if err := runTxWorkers(ctx, p.addr, l.auth, 0, workers, l.rec); err != nil {
 			return 0, err
 		}
 		if l.run.drive != nil && !l.exited(p) {
 			srv := scriptServer{
-				addr: p.addr, auth: l.auth, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
+				addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
 				kill: func() error { return p.signal(syscall.SIGKILL) }, jumped: func() { l.driveJumps++ }, scenes: l.scenes,
 				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
 			}
@@ -716,26 +691,26 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			}
 		}
 	} else {
-		if err := runLoadWorkersWithAuth(ctx, p.addr, l.auth, l.layout, 0, workers, l.run.seed, l.rec, forward); err != nil {
+		if err := runLoadWorkers(ctx, p.addr, l.auth, l.layout, 0, workers, l.run.seed, l.rec, forward); err != nil {
 			return 0, err
 		}
 	}
 	if life.cut != workload.CutNone && !cutLanded(l.rec.history(), life.cut) {
-		if err := sendAllWithAuth(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{cutFiller(l.fillers, life.cut)}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{cutFiller(l.fillers, life.cut)}, l.rec); err != nil {
 			return 0, err
 		}
 		l.fillers++
 	}
 	if life.streamSeed && !l.exited(p) {
-		if err := sendAllWithAuth(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{streamSeedOp()}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{streamSeedOp()}, l.rec); err != nil {
 			return 0, err
 		}
 	}
 	if life.compactStream && !l.exited(p) {
-		if err := sendAllWithAuth(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{streamCompactTruncateOp()}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{streamCompactTruncateOp()}, l.rec); err != nil {
 			return 0, err
 		}
-		stuck, err := driveCompactStreamConsumerWithAuth(ctx, p.addr, l.auth, 0, l.driver()+1, l.rec)
+		stuck, err := driveCompactStreamConsumer(ctx, p.addr, l.auth, 0, l.driver()+1, l.rec)
 		if err != nil {
 			return 0, err
 		}
@@ -750,7 +725,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			fault = false
 		}
 		if !l.exited(p) {
-			if err := sendAllWithAuth(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{streamCompactCheckpointOp(0)}, l.rec); err != nil {
+			if err := sendAll(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{streamCompactCheckpointOp(0)}, l.rec); err != nil {
 				return 0, err
 			}
 		}
@@ -774,7 +749,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 // which come before the kill, and sends no batch to a process that a kill
 // ended.
 func (l *serverLives) fill(ctx context.Context, p *serverProcess, life serverLife, injected string) error {
-	c, err := newServerClientWithAuth(p.addr, history.EntryGRPC, l.auth)
+	c, err := newServerClient(p.addr, history.EntryGRPC, l.auth)
 	if err != nil {
 		return err
 	}
@@ -999,7 +974,7 @@ func planServerKill(s Seed, kind int) []serverLife {
 		// also removes the WAL segments that it holds.
 		k.Checkpoint = 5 + r.IntN(20)
 	default:
-		k.Events = 1 + r.IntN(txLoadEvents(workload.NewTxLoad(uint64(s))))
+		k.Events = 1 + r.IntN(txLoadEvents(workload.NewTxLoad(uint64(s), sqlmodel.DefaultTenantLayout())))
 	}
 	return []serverLife{{load: true, small: true, kill: k}, {small: true}}
 }
@@ -1058,7 +1033,7 @@ func planServerFlip(s Seed, last bool) []serverLife {
 	r := s.Rand(StreamFaults)
 	corrupted := events.DataCorrupted(dberr.Msg{}).Event()
 	return []serverLife{
-		{load: true, kill: &serverKill{Events: txLoadEvents(workload.NewTxLoad(uint64(s)))}},
+		{load: true, kill: &serverKill{Events: txLoadEvents(workload.NewTxLoad(uint64(s), sqlmodel.DefaultTenantLayout()))}},
 		{flip: &Flip{Last: last, Seed: r.Uint64()}, want: corrupted},
 		{want: corrupted, restore: true},
 		{},
@@ -1115,7 +1090,7 @@ func planServerCut(kind int) []serverLife {
 // advance, where it would look stalled. So it has the release thresholds.
 func planServerClock(s Seed) []serverLife {
 	return []serverLife{
-		{load: true, small: true, clock: serverClockPlan(s, workload.NewTxLoad(uint64(s)))},
+		{load: true, small: true, clock: serverClockPlan(s, workload.NewTxLoad(uint64(s), sqlmodel.DefaultTenantLayout()))},
 		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true, dlqCLI: true, sqlSkipCLI: true},
 	}
 }

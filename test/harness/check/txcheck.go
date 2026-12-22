@@ -87,13 +87,13 @@ func CheckTransactions(ops []history.Op, commits []history.Commit) ([]history.Vi
 // Transactions runs the checks of CheckTransactions, and returns the
 // checker with what it read.
 func Transactions(ops []history.Op, commits []history.Commit) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, nil, nil, nil)
+	return CheckRunTransactions(ops, commits, nil, nil, nil, sqlmodel.DefaultTenantLayout())
 }
 
 // TransactionsOnShards runs the checks of CheckTransactions on the commits
 // of the shards of shardOf, and returns the checker with what it read.
 func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, shardOf, nil, nil)
+	return CheckRunTransactions(ops, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
 }
 
 // Violations returns the violations that the checks of c found.
@@ -129,12 +129,13 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 //     request (outboxcheck.UsesOutbox).
 //   - findings collects violations and scene counts across all checks.
 type TxChecker struct {
-	layout     sqlmodel.TenantLayout
-	ops        []history.Op
-	multiShard bool
-	shardOf    map[logentry.LSN]ids.ShardID
-	consumes   []history.ConsumeRecord
-	windows    []history.DiskSpaceWindow
+	layout           sqlmodel.TenantLayout
+	ops              []history.Op
+	multiShard       bool
+	shardOf          map[logentry.LSN]ids.ShardID
+	consumes         []history.ConsumeRecord
+	windows          []history.DiskSpaceWindow
+	authBootstrapped bool
 
 	model     *txmodel.Model
 	ddl       ddlcheck.Checker
@@ -152,14 +153,9 @@ type TxChecker struct {
 
 // CheckRunTransactions runs the checks of CheckTransactions on the history
 // ops and the commits of a run on the shards of shardOf, with the record of
-// the Consumers consumes and life-scoped DiskSpaceWindow marks windows, and
-// returns the checker.
-func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow) (*TxChecker, error) {
-	return CheckRunTransactionsFor(ops, commits, shardOf, consumes, windows, sqlmodel.DefaultTenantLayout())
-}
-
-// CheckRunTransactionsFor runs CheckRunTransactions under layout.
-func CheckRunTransactionsFor(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
+// the Consumers consumes and life-scoped DiskSpaceWindow marks windows under
+// layout, and returns the checker.
+func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
 	c := &TxChecker{
 		layout:     layout,
 		ops:        ops,
@@ -167,7 +163,7 @@ func CheckRunTransactionsFor(ops []history.Op, commits []history.Commit, shardOf
 		shardOf:    shardOf,
 		consumes:   consumes,
 		windows:    windows,
-		model:      txmodel.NewModelFor(layout),
+		model:      txmodel.NewModel(layout),
 		ddl:        ddlcheck.NewChecker(),
 		probes:     probecheck.NewChecker(len(ops)),
 		idem:       idempotency.NewTracker(len(ops)),
@@ -175,7 +171,7 @@ func CheckRunTransactionsFor(ops []history.Op, commits []history.Commit, shardOf
 		shared:     sharedcheck.NewTracker(),
 		streams:    streamcheck.NewChecker(),
 		consumers:  consumercheck.NewChecker(),
-		fences:     fencecheck.NewCheckerFor(layout),
+		fences:     fencecheck.NewChecker(layout),
 		schedules:  schedulecheck.NewChecker(),
 	}
 	c.idem.Index().TenantLayout = layout
@@ -311,21 +307,22 @@ func matchedSharedSnapMap(p *probecheck.Checker, n int) map[int]sharedSnap {
 }
 
 // RequestTenant returns the tenant of a request with the tenant ref ref
-// (sqlmodel.TenantRef), or nil for an empty ref: the request then has no tenant.
+// (TenantLayout.Ref), or nil for an empty ref: the request then has no tenant.
 func RequestTenant(ref string) *osmiav1.TenantKey { return txmodel.RequestTenant(ref) }
 
 // TenantSpans returns the ranges of the keys of the rows of the tenant tn, a
 // tenant ref of the tenant type of t, which has a tenant column, and of their
 // entries: of the indexes, of the unique constraints, of the keys of the links,
 // and of the row ID map.
-func TenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	return txmodel.TenantSpans(t, tn)
+func TenantSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
+	return txmodel.TenantSpans(layout, t, tn)
 }
 
 // CounterKey returns the key of the counter of the AUTO_INCREMENT column at
-// pos of t for the tenant ref tn, or for the table when t has no tenant column.
-func CounterKey(t *catalog.Table, pos int, tn string) (string, error) {
-	return checkcore.CounterKey(t, pos, tn)
+// pos of t for the tenant ref tn under layout, or for the table when t has no
+// tenant column.
+func CounterKey(layout sqlmodel.TenantLayout, t *catalog.Table, pos int, tn string) (string, error) {
+	return checkcore.CounterKey(layout, t, pos, tn)
 }
 
 // RowRawKey returns the key of the row row of t in the state, from the values
@@ -348,7 +345,7 @@ func RowTable(key []byte) (catalog.ObjectID, error) {
 // reads only what this pass finished: the floors of the reads of the SHARED
 // tables of a commit start at the send that this pass gave it.
 func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit, error) {
-	m := txmodel.NewModelFor(c.layout)
+	m := txmodel.NewModel(c.layout)
 	out := make([]txmodel.DecodedCommit, 0, len(commits))
 	for _, cm := range commits {
 		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
@@ -501,6 +498,13 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	default:
 		if names := ch.TableEffects(); len(names) > 0 {
 			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and changes the tables %v, which only a batch changes", cm.LSN, names)
+		}
+		if len(ch.Auth) > 0 {
+			if c.layout == sqlmodel.AuthTenantLayout() && !c.authBootstrapped && isBootstrapAdminAuth(ch.Auth) {
+				c.authBootstrapped = true
+			} else {
+				c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and changes %d auth keys, which only an auth batch or bootstrap changes", cm.LSN, len(ch.Auth))
+			}
 		}
 		if err := idempotency.CheckRecords(c.ops, c.idem.Index(), &c.findings, cm.LSN, -1, ch.Records, ch.RecordDeletes); err != nil {
 			return err

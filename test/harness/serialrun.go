@@ -33,11 +33,7 @@ const (
 //
 // checkSerial returns an error when it cannot run the serial run, which is a
 // defect in the harness or in its environment.
-func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state history.Model) ([]history.Violation, error) {
-	return checkSerialFor(ctx, dir, c, state, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout())
-}
-
-func checkSerialFor(ctx context.Context, dir string, c *check.TxChecker, state history.Model, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout) ([]history.Violation, error) {
+func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state history.Model, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout) ([]history.Violation, error) {
 	steps, vs, err := c.SerialPlan()
 	if vs != nil {
 		return vs, nil
@@ -49,8 +45,8 @@ func checkSerialFor(ctx context.Context, dir string, c *check.TxChecker, state h
 		return nil, fmt.Errorf("make the directory of the serial run: %w", err)
 	}
 	dataDir := filepath.Join(dir, "data")
-	stop, err := runServerLifeWithAuth(ctx, dir, 0, dataDir, authSeed, func(addr string) error {
-		return sendSerialWithAuth(ctx, addr, auth, c.SerialRequest, steps)
+	stop, err := runServerLife(ctx, dir, 0, dataDir, authSeed, func(addr string) error {
+		return sendSerial(ctx, addr, auth, c.SerialRequest, steps)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("the serial run: %w", err)
@@ -84,14 +80,14 @@ func checkSerialFor(ctx context.Context, dir string, c *check.TxChecker, state h
 	}
 	serial, mergeVs := check.MergeShardLayers(serialByShard)
 	vs = append(vs, mergeVs...)
-	return append(vs, check.CheckSerialStateFor(state, serial, layout)...), nil
+	return append(vs, check.CheckSerialState(state, serial, layout)...), nil
 }
 
 // sendSerial sends the request that request returns for each step to the
 // server at addr, one after the other, through the entry point of the
 // request, and keeps the answer in the step. It returns an error only when
 // it cannot send a request, which is a defect in the harness.
-func sendSerialWithAuth(ctx context.Context, addr string, auth authIdentity, request func(check.SerialStep) history.Request, steps []check.SerialStep) error {
+func sendSerial(ctx context.Context, addr string, auth authIdentity, request func(check.SerialStep) history.Request, steps []check.SerialStep) error {
 	clients := map[string]*serverClient{}
 	defer func() {
 		for _, c := range clients {
@@ -117,7 +113,7 @@ func sendSerialWithAuth(ctx context.Context, addr string, auth authIdentity, req
 		c, ok := clients[req.EntryPoint]
 		if !ok {
 			var err error
-			if c, err = newServerClientWithAuth(addr, req.EntryPoint, auth); err != nil {
+			if c, err = newServerClient(addr, req.EntryPoint, auth); err != nil {
 				return err
 			}
 			clients[req.EntryPoint] = c

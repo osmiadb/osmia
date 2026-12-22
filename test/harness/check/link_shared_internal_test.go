@@ -106,7 +106,7 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 		lsnG1 logentry.LSN = 2
 		lsnD1 logentry.LSN = 3
 	)
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
 		"sh_cfg":    {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnG1, Table: nil, Rows: nil}},
 		"tn_sh_out": {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnD1, Table: nil, Rows: nil}},
@@ -211,7 +211,7 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		lsnDs1 logentry.LSN = 3
 		lsnG1  logentry.LSN = 4
 	)
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
 		"sh_cfg":    {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnG1, Table: nil, Rows: nil}},
 		"tn_sh_out": {{LSN: lsnM, Table: nil, Rows: nil}, {LSN: lsnDs2, Table: nil, Rows: nil}, {LSN: lsnDs1, Table: nil, Rows: nil}},
@@ -352,7 +352,7 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 	c := &TxChecker{
 		ops:        ops,
 		idem:       idem,
-		model:      txmodel.NewModel(),
+		model:      txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
 		multiShard: true,
 		shardOf: map[logentry.LSN]ids.ShardID{
 			lsnM0: ids.ShardID(string(shardmap.MetaID)), lsnG0: ids.ShardID(string(shardmap.GlobalID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)),
@@ -399,7 +399,7 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 		return p.Statement
 	}
 
-	c := &TxChecker{model: txmodel.NewModel(), idem: idempotency.NewTracker(6), probes: probecheck.NewChecker(6)}
+	c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), idem: idempotency.NewTracker(6), probes: probecheck.NewChecker(6)}
 	c.ops = []history.Op{
 		{ID: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
 		{ID: 2, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
@@ -541,7 +541,7 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 		ops:        ops,
 		idem:       idem,
 		probes:     probecheck.NewChecker(5),
-		model:      txmodel.NewModel(),
+		model:      txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
 		multiShard: true,
 		shardOf:    map[logentry.LSN]ids.ShardID{lsnM: ids.ShardID(string(shardmap.MetaID)), lsnG1: ids.ShardID(string(shardmap.GlobalID)), lsnG2: ids.ShardID(string(shardmap.GlobalID)), lsnD1: s1, lsnD2: s1},
 		shared: sharedcheck.NewTrackerFrom(sharedcheck.Seed{

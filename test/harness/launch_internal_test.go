@@ -3,6 +3,7 @@ package harness
 import (
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/opt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -76,7 +77,7 @@ func TestEachLifeWritesALineToTheLogOfTheTest(t *testing.T) {
 	}
 	lines = nil
 	dir := t.TempDir()
-	stop, err := runServerLife(ctx, dir, 0, filepath.Join(dir, "data"), func(string) error { return nil })
+	stop, err := runServerLife(ctx, dir, 0, filepath.Join(dir, "data"), opt.None[uint64](), func(string) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}

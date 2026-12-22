@@ -123,7 +123,7 @@ func TestTheChecksFindNoViolationInTheRuleScript(t *testing.T) {
 	if err != nil || len(c.Violations()) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on the rule script, want none", c.Violations(), err)
 	}
-	if vs := check.CheckState(state); len(vs) > 0 {
+	if vs := check.CheckState(state, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on the state of the rule script, want none", vs)
 	}
 	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
@@ -317,7 +317,7 @@ func TestCheckTransactionsReportsACounterThatNoStatementTakes(t *testing.T) {
 	ops, commits, state := ruleScript(t)
 	ap := tableOf(t, state, workload.ApTable)
 	id, _ := ap.ColumnIndexByName("id")
-	key, err := check.CounterKey(ap, int(id), "tb")
+	key, err := check.CounterKey(sqlmodel.DefaultTenantLayout(), ap, int(id), "tb")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestCheckTransactionsTransientTenantRowIDDoesNotCollideAcrossTenants(t *tes
 	if len(c.Violations()) > 0 {
 		t.Fatalf("CheckTransactions reported violations on same-batch INSERT+DELETE across tenants: %v", c.Violations())
 	}
-	if vs := check.CheckState(state); len(vs) > 0 {
+	if vs := check.CheckState(state, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("CheckState reported violations: %v", vs)
 	}
 }

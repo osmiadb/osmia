@@ -147,7 +147,7 @@ func Fill(s *syntax.Select, params []Value) (fails Failures, ok bool, err error)
 			}
 		}
 	}
-	bd := newBinder(NewCatalog(), nil, params)
+	bd := newBinder(NewCatalog(DefaultTenantLayout()), nil, params)
 	bound := []syntax.Expr{s.Fill.From, s.Fill.To, s.Fill.TimeZone}
 	if key, _, f := fillKey(keys); f == 0 {
 		for k, a := range key.Args {

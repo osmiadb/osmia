@@ -48,7 +48,7 @@ import (
 // counter.
 func (b *BatchRun) number(t *catalog.Table, pos int, row []history.Value) (history.Value, bool, error) {
 	tn, _ := b.model.layout.RowTenant(t, row)
-	key, err := checkcore.CounterKeyFor(b.model.layout, t, pos, tn)
+	key, err := checkcore.CounterKey(b.model.layout, t, pos, tn)
 	if err != nil {
 		return history.Value{}, false, err
 	}
@@ -65,7 +65,7 @@ func (b *BatchRun) number(t *catalog.Table, pos int, row []history.Value) (histo
 // row of the entry has it, so the next row takes it again.
 func (b *BatchRun) unused(t *catalog.Table, pos int, row []history.Value) {
 	tn, _ := b.model.layout.RowTenant(t, row)
-	key, err := checkcore.CounterKeyFor(b.model.layout, t, pos, tn)
+	key, err := checkcore.CounterKey(b.model.layout, t, pos, tn)
 	if err != nil {
 		b.wrong = append(b.wrong, fmt.Sprintf("has a row of the table %d whose counter has no key: %v", t.ID, err))
 		return
@@ -94,7 +94,7 @@ func RecordNumbers(m *Model, ch *EntryChanges) (map[string][]history.Value, erro
 				continue
 			}
 			tn, _ := m.layout.RowTenant(t, row)
-			key, err := checkcore.CounterKeyFor(m.layout, t, i, tn)
+			key, err := checkcore.CounterKey(m.layout, t, i, tn)
 			if err != nil {
 				return err
 			}
@@ -649,7 +649,7 @@ func EqualNumbers(m *Model, numbers map[string][]history.Value) bool {
 			tenants[text][tn] = true
 		}
 		for _, tn := range m.tenantsOf(t) {
-			key, err := checkcore.CounterKeyFor(m.layout, t, int(pos), tn)
+			key, err := checkcore.CounterKey(m.layout, t, int(pos), tn)
 			if err != nil {
 				continue
 			}
@@ -714,7 +714,7 @@ func (b *BatchRun) noteExplicitAutoRaises(s syntax.Statement, writes []sqlmodel.
 				continue
 			}
 			tn, _ := b.model.layout.RowTenant(w.Def, w.New)
-			key, err := checkcore.CounterKeyFor(b.model.layout, w.Def, pos, tn)
+			key, err := checkcore.CounterKey(b.model.layout, w.Def, pos, tn)
 			if err != nil {
 				return err
 			}

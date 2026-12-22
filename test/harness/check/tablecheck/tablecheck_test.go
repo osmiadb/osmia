@@ -12,13 +12,14 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func TestCheckNumbersReportsANumberThatACounterGivesTwice(t *testing.T) {
 	state := &tablecheck.NumberState{Given: map[string]map[string]logentry.LSN{}}
 	f := checkcore.NewFindings(nil, nil)
-	key, err := checkcore.CounterKey(&catalog.Table{ID: 7, ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}}, 0, "")
+	key, err := checkcore.CounterKey(sqlmodel.DefaultTenantLayout(), &catalog.Table{ID: 7, ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -561,7 +561,7 @@ func anModelRun(t *testing.T, sql string, params []Value, ns []int64, ats []int6
 	if err := tbl.SetPrimaryKey("an_g_pk", []catalog.ColumnID{tbl.Columns[0].ID}); err != nil {
 		t.Fatal(err)
 	}
-	cat := NewCatalog()
+	cat := NewCatalog(DefaultTenantLayout())
 	if err := cat.PutTable("an_g", tbl); err != nil {
 		t.Fatal(err)
 	}

@@ -469,7 +469,7 @@ func receiptNames(layout sqlmodel.TenantLayout, text string, ce *committedEvent)
 		return "names another event"
 	}
 	id, has := r.Tenant.ID()
-	if has != ce.event.HasTenant || has && layout.Ref(uint64(r.Tenant.TypeID()), id) != ce.event.Tenant {
+	if has != ce.event.HasTenant || has && layout.Ref(r.Tenant.TypeID(), id) != ce.event.Tenant {
 		return "names another tenant"
 	}
 	if ce.schedAt != 0 && r.Token.Raw() != ce.sched.Token {

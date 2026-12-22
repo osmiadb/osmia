@@ -71,7 +71,7 @@ func BindCorrelatedPred(table, outer *catalog.Table, outerAlias string, expr syn
 }
 
 func bindPred(table, outer *catalog.Table, sc *scope, expr syntax.Expr) (*Pred, error) {
-	bd := newBinder(NewCatalog(), nil, nil)
+	bd := newBinder(NewCatalog(DefaultTenantLayout()), nil, nil)
 	if err := bd.bindExpr(expr, sc); err != nil {
 		return nil, err
 	}

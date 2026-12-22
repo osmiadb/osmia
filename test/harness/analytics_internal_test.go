@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
@@ -120,8 +121,8 @@ func analyticsScript(t *testing.T) ([]history.Op, []history.Commit, map[string]i
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, reqs, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)

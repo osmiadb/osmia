@@ -31,7 +31,7 @@ func nestedSnapshot(t *testing.T) *sqlmodel.Catalog {
 	if err := x.SetPrimaryKey("x_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("x", x); err != nil {
 		t.Fatal(err)
 	}

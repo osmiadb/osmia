@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -74,7 +75,7 @@ func consumerRunIn(faults serverLife, drive func(ctx context.Context, d *consume
 			},
 			drive: func(ctx context.Context, srv scriptServer) error {
 				d.s = srv
-				client, err := newServerClient(srv.addr, history.EntryGRPC)
+				client, err := newServerClient(srv.addr, history.EntryGRPC, authIdentity{})
 				if err != nil {
 					return err
 				}
@@ -102,7 +103,7 @@ func (d *consumerDrive) open(ctx context.Context) error {
 
 // send sends ops one after the other, as worker 0 of the history.
 func (d *consumerDrive) send(ctx context.Context, ops ...workload.TxOp) error {
-	return sendAll(ctx, d.s.addr, history.EntryGRPC, 0, 0, ops, d.s.rec)
+	return sendAll(ctx, d.s.addr, history.EntryGRPC, authIdentity{}, 0, 0, ops, d.s.rec)
 }
 
 // events returns a batch of the tenant tn, or of no tenant when tn is "",
@@ -346,7 +347,7 @@ func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
 		if _, err := d.take(limit); err != nil {
 			return err
 		}
-		last := d.events(workload.FloodTenant(d.l.Tenants), workload.CwJobType, 1, 8, "")
+		last := d.events(workload.FloodTenant(sqlmodel.DefaultTenantLayout(), d.l.Tenants), workload.CwJobType, 1, 8, "")
 		if err := d.send(ctx, last); err != nil {
 			return err
 		}
@@ -362,7 +363,7 @@ func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
 // for the deliveries of that entry.
 func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
 	checkDefect(t, "consumer_starves_other_tenants", ofInvariant("EV-8"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		if err := d.send(ctx, d.events(workload.FloodTenant(d.l.Tenants), workload.CwJobType, workload.FloodEvents, 8, ""), d.events(d.l.Tenants[0], workload.CwJobType, 4, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(workload.FloodTenant(sqlmodel.DefaultTenantLayout(), d.l.Tenants), workload.CwJobType, workload.FloodEvents, 8, ""), d.events(d.l.Tenants[0], workload.CwJobType, 4, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
@@ -745,7 +746,7 @@ func startPlainServer(t *testing.T) (*serverClient, func()) {
 	if p.addr == "" {
 		t.Fatalf("the server did not start: %s", p.stdout())
 	}
-	c, err := newServerClient(p.addr, history.EntryGRPC)
+	c, err := newServerClient(p.addr, history.EntryGRPC, authIdentity{})
 	if err != nil {
 		_, _, _ = endServer(p, dir, 0, syscall.SIGTERM)
 		t.Fatal(err)
@@ -1176,7 +1177,7 @@ func TestConsumeMalformedStreamFramingRejected(t *testing.T) {
 		protocols.SetUnencryptedHTTP2(true)
 		srv.Config.Protocols = &protocols
 		srv.Start()
-		client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC)
+		client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC, authIdentity{})
 		if err != nil {
 			srv.Close()
 			t.Fatal(err)

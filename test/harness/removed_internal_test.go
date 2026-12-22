@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"maps"
 	"os"
 	"path/filepath"
@@ -119,7 +120,7 @@ func TestTheChecksFindNoViolationInTheScriptWithDrops(t *testing.T) {
 	if vs, err := check.CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on the script with drops, want none", vs, err)
 	}
-	if vs := check.CheckState(layers); len(vs) > 0 {
+	if vs := check.CheckState(layers, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on the script with drops, want none", vs)
 	}
 	if vs := check.CheckRemovedKeys(commits, state, layers); len(vs) > 0 {

@@ -90,13 +90,13 @@ func newDLQTestHarness(t *testing.T, ops ...history.Op) *dlqTestHarness {
 	t.Helper()
 	c := &TxChecker{
 		ops:       ops,
-		model:     txmodel.NewModel(),
+		model:     txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
 		ddl:       ddlcheck.NewChecker(),
 		probes:    probecheck.NewChecker(len(ops)),
 		idem:      idempotency.NewTracker(len(ops)),
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
-		fences:    fencecheck.NewChecker(),
+		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
 		schedules: schedulecheck.NewChecker(),
 		shardOf:   map[logentry.LSN]ids.ShardID{},
 	}
@@ -409,7 +409,7 @@ func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
 // DLQ, with VALUES and from unnest of a parameter: the checks agree with an
 // answer that skips that row, and report an answer that writes it.
 func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
-	c := &TxChecker{model: txmodel.NewModel(), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
+	c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()), schedules: schedulecheck.NewChecker()}
 	spec, ok := workload.ConsumerSpecOf(workload.CwFanName)
 	if !ok {
 		t.Fatalf("the load has no Consumer %s", workload.CwFanName)

@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"path/filepath"
 	"testing"
 
@@ -22,8 +23,8 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	NeedProcesses(t)
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, scriptRequests()[:opInsertA+1], &recorder{})
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, scriptRequests()[:opInsertA+1], &recorder{})
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -19,10 +20,14 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
@@ -77,9 +82,11 @@ func TestAuthStartRejectsRawSecretArgsAndBackwardClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, args := range map[string][]string{
-		"admin-token flag": {"--data-dir", dir, "--admin-token", rawTok.Raw()},
-		"equals flag":      {"--data-dir", dir, "--admin-token=" + rawTok.Raw()},
-		"bare token arg":   {"--data-dir", dir, rawTok.Raw()},
+		"admin-token flag":           {"--data-dir", dir, "--admin-token", rawTok.Raw()},
+		"equals flag":                {"--data-dir", dir, "--admin-token=" + rawTok.Raw()},
+		"bare token arg":             {"--data-dir", dir, rawTok.Raw()},
+		"admin-token without prefix": {"--data-dir", dir, "--admin-token", "not-a-tok"},
+		"equals without prefix":      {"--data-dir", dir, "--admin-token=not-a-tok"},
 	} {
 		t.Run("startServer_"+name, func(t *testing.T) {
 			_, serr := startServer(t.Context(), dir, "bad.spec.json", serverSpec{
@@ -136,7 +143,7 @@ func TestOutcomeOfHandlesAuthCodes(t *testing.T) {
 			srv.Start()
 			defer srv.Close()
 
-			client, err := newServerClientWithAuth(srv.Listener.Addr().String(), history.EntryGRPC, authIdentity{})
+			client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC, authIdentity{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -287,5 +294,64 @@ func TestAuthRunKillReplay(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("WalkDir(%s): %v", dir, err)
+	}
+}
+
+func TestRunServerChildRejectsRawAdminTokenArg(t *testing.T) {
+	if specPath := os.Getenv("OSMIA_TEST_RUNSERVER_SPEC"); specPath != "" {
+		_ = runServer(specPath)
+		return
+	}
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "bad.spec.json")
+	spec := serverSpec{
+		Args:              []string{"--data-dir", dir, "--admin-token", "not-a-tok"},
+		AuthBootstrapSeed: opt.Some[uint64](99),
+	}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestRunServerChildRejectsRawAdminTokenArg$")
+	cmd.Env = append(os.Environ(), "OSMIA_TEST_RUNSERVER_SPEC="+specPath)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("runServer child exited 0, want failure (output: %s)", out)
+	}
+	if !strings.Contains(string(out), "--admin-token") {
+		t.Fatalf("runServer child output = %q, want mention of --admin-token", string(out))
+	}
+}
+
+func TestTenantOfReceiptRespectsLayout(t *testing.T) {
+	auth := sqlmodel.AuthTenantLayout()
+	def := sqlmodel.DefaultTenantLayout()
+	encode := func(typeID ids.TenantTypeID, id string) string {
+		r, err := streamkey.EncodeReceipt(streamkey.Receipt{
+			Kind:   streamkey.ReceiptDelivery,
+			Tenant: keyspace.ForTenant(typeID, id),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	primary := encode(auth.Base(), "tenant-4")
+	if got := tenantOfReceipt(auth, primary); got != "tenant-4" {
+		t.Fatalf("tenantOfReceipt(auth, primary) = %q, want %q", got, "tenant-4")
+	}
+	if got := tenantOfReceipt(def, primary); got != "h_org/tenant-4" {
+		t.Fatalf("tenantOfReceipt(default, authPrimary) = %q, want %q", got, "h_org/tenant-4")
+	}
+	org := encode(auth.Base()+1, "tenant-4")
+	if got := tenantOfReceipt(auth, org); got != "h_org/tenant-4" {
+		t.Fatalf("tenantOfReceipt(auth, org) = %q, want %q", got, "h_org/tenant-4")
 	}
 }

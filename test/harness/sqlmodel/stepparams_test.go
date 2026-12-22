@@ -24,7 +24,7 @@ func mustParse(t *testing.T, sql string) *syntax.Parsed {
 
 func stepTestCatalog(t *testing.T) *sqlmodel.Catalog {
 	t.Helper()
-	cat := sqlmodel.NewCatalog()
+	cat := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	nullStr, err := types.NullableOf(types.Of(types.String))
 	if err != nil {
 		t.Fatal(err)

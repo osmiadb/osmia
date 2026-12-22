@@ -80,7 +80,7 @@ func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, comm
 	}
 	c := &TxChecker{
 		ops:        ops,
-		model:      txmodel.NewModel(),
+		model:      txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
 		ddl:        ddlcheck.NewChecker(),
 		probes:     probecheck.NewChecker(len(ops)),
 		idem:       idem,

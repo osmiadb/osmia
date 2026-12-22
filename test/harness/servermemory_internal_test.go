@@ -70,7 +70,7 @@ func TestAServerProcessRunsWithTheMemoryLimitOfTheHarness(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	m, err := readMetrics(Context(t), p.addr)
+	m, err := readMetrics(Context(t), p.addr, authIdentity{})
 	if err != nil {
 		t.Fatal(err)
 	}

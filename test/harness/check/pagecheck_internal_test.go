@@ -156,7 +156,7 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 						}
 						stmts = append(stmts, p.Statement)
 					}
-					m := txmodel.NewModel()
+					m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 					applyVersionsFixture(t, m, r.versions)
 					idem := idempotency.NewTracker(1)
 					idem.Index().Group = []int{-1}
@@ -218,7 +218,7 @@ func pagedRows(t *testing.T, sql string) *sqlmodel.Paged {
 	for k := range int64(6) {
 		rows = append(rows, []history.Value{history.Int64Value(k + 1), history.Int64Value(10 * (k + 1))})
 	}
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: rows}}})
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
@@ -367,7 +367,7 @@ func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
 	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: kRows(1, 2)}}})
 	pages := []struct {
 		token, dir string
@@ -476,7 +476,7 @@ func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) 
 				}
 				stmts = append(stmts, s)
 			}
-			m := txmodel.NewModel()
+			m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}}})
 			idem := idempotency.NewTracker(3)
 			idem.Index().Group = []int{-1, -1, -1}
@@ -602,7 +602,7 @@ func TestAWalkOfATransactionThatCommittedReadsTheStateBeforeItsCommit(t *testing
 				}
 				stmts = append(stmts, s)
 			}
-			m := txmodel.NewModel()
+			m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {
 				{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)},
 				{LSN: 2, Table: tbl, Rows: withK1(-10)},
@@ -737,7 +737,7 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 				}
 				stmts = append(stmts, s)
 			}
-			m := txmodel.NewModel()
+			m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}}})
 			idem := idempotency.NewTracker(4)
 			idem.Index().Group = []int{-1, -1, 0, 0}
@@ -837,7 +837,7 @@ func TestAWalkAcrossARenameOfASharedTableReadsItsRowsByItsID(t *testing.T) {
 				}
 				stmts = append(stmts, p.Statement)
 			}
-			m := txmodel.NewModel()
+			m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
 				"s":  {{LSN: 1, Table: shared, Rows: rows}, {LSN: 2, Table: nil, Rows: nil}},
 				"s2": {{LSN: 2, Table: shared, Rows: rows}},
@@ -928,7 +928,7 @@ func TestATenantSharedSourceFindsATableThatIsNotSharedByItsID(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			m := txmodel.NewModel()
+			m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 			applyVersionsFixture(t, m, c.versions)
 			tb, got, err := checkcore.TenantSharedSource(m.View(tablecheck.MatchPageResult), 2, 1, 1, "ta")(c.read)
 			if err != nil {

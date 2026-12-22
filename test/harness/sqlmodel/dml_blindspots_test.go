@@ -36,7 +36,7 @@ func autoSeqState(t *testing.T, colType types.Type) *sqlmodel.State {
 	}
 	must(tbl.AddUnique("seq_n", []catalog.ColumnID{n}))
 	must(tbl.AddCheck("seq_v_ok", catalog.Expression{SQL: "v IS NULL OR v >= 0"}))
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("seqs", tbl); err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func mapDocsState(t *testing.T) *sqlmodel.State {
 	if err := tbl.SetPrimaryKey("docs_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("docs", tbl); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func tenantUpsertState(t *testing.T) *sqlmodel.State {
 		t.Fatal(err)
 	}
 	tbl.TenantColumn, tbl.TenantType = g, ids.TenantTypeID(sqlmodel.TenantType)
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("tup", tbl); err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +473,7 @@ func TestTypeOfPropagatesErrNotRun(t *testing.T) {
 }
 
 func TestCastNominalType(t *testing.T) {
-	cat := sqlmodel.NewCatalog()
+	cat := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	cat.PutType(sqlmodel.TenantTypeName, &catalog.NominalType{ID: ids.ObjectID(sqlmodel.TenantType), Base: types.Of(types.String), IsTenant: true})
 	cat.PutType("other_s", &catalog.NominalType{ID: ids.ObjectID(sqlmodel.TenantType + 1), Base: types.Of(types.String)})
 	dec41 := must(types.DecimalOf(4, 1))
@@ -550,7 +550,7 @@ func twoAutoState(t *testing.T) *sqlmodel.State {
 	if err := tbl.SetPrimaryKey("two_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("two", tbl); err != nil {
 		t.Fatal(err)
 	}
@@ -789,7 +789,7 @@ func analyticsProbeState(t *testing.T) *sqlmodel.State {
 	if err := tbl.SetPrimaryKey("an_probe_pk", []catalog.ColumnID{id}); err != nil {
 		t.Fatal(err)
 	}
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("an_probe", tbl); err != nil {
 		t.Fatal(err)
 	}

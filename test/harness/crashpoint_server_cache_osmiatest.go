@@ -7,6 +7,7 @@ import (
 	binenc "encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"io"
 	"io/fs"
 	"path/filepath"
@@ -170,7 +171,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 			entry.err = fmt.Errorf("read the history: %w", err)
 			return
 		}
-		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, consumes, nil)
+		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, consumes, nil, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			entry.err = fmt.Errorf("check the history: %w", err)
 			return
@@ -209,7 +210,7 @@ func evalShardState(shardIDs []ids.ShardID, committedByShard map[ids.ShardID][]h
 	}
 	merged, mergeVs := check.MergeShardLayers(liveLayers)
 	vs = append(vs, mergeVs...)
-	vs = append(vs, check.CheckState(merged)...)
+	vs = append(vs, check.CheckState(merged, sqlmodel.DefaultTenantLayout())...)
 	return vs
 }
 

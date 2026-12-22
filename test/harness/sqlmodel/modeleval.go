@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -33,8 +32,11 @@ import (
 // reads and writes the same columns on a state after RENAME TABLE or
 // RENAME COLUMN.
 //
-// A statement fails when expression evaluation fails or a value does not fit
-// its column. Primary-key ranges derived from the condition may skip rows.
+// A statement fails on a state when the evaluation of an expression on a
+// row that it needs fails, or when it writes a value that its column does
+// not hold. The rules let a server leave out the rows that a range of the
+// primary key, which a term of the condition gives, does not hold: the
+// errors of the expressions on those rows can happen or not.
 type Tx struct {
 	src    Tables
 	tenant string
@@ -70,8 +72,11 @@ type TxOptions struct {
 	// takes for the new row row, or false when the caller does not know
 	// it; the Tx then gives a number that no row has.
 	Number func(t *catalog.Table, pos int, row []Value) (Value, bool, error)
-	// Unused, when not nil, releases a number that Number gave for a SKIP
-	// or ON CONFLICT row that failed or conflicted.
+	// Unused, when it is not nil, takes back the number that Number gave
+	// the AUTO_INCREMENT column at pos of t for the row row of a statement
+	// with ON ROW ERROR SKIP or ON CONFLICT that then failed or conflicted:
+	// no row has the number, so the next row takes the next number that the
+	// caller knows.
 	Unused func(t *catalog.Table, pos int, row []Value)
 	// Layout maps TenantTypes to catalog object IDs (zero = DefaultTenantLayout).
 	Layout TenantLayout
@@ -675,7 +680,7 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		changes = append(changes, rowChange{old: rows[k].Values, new: row})
 		for _, pos := range w.rules.auto {
 			if slices.Contains(w.set, pos) {
-				raiseFloor(stmtFloors, t, pos, row)
+				raiseFloor(tx.opts.Layout, stmtFloors, t, pos, row)
 			}
 		}
 	}
@@ -751,7 +756,7 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 		tx.put(rowRef{table: t.ID, key: r.key}, write{def: t, row: r.row})
 		for _, pos := range w.rules.auto {
 			if !r.numbered[pos] {
-				raiseFloor(stmtFloors, t, pos, r.row)
+				raiseFloor(tx.opts.Layout, stmtFloors, t, pos, r.row)
 			}
 		}
 		written = append(written, r.row)
@@ -1411,14 +1416,14 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			numbers(ch.new, r.numbered, true)
 			for _, pos := range w.rules.auto {
 				if !r.numbered[pos] {
-					raiseFloor(stmtFloors, t, pos, ch.new)
+					raiseFloor(tx.opts.Layout, stmtFloors, t, pos, ch.new)
 				}
 			}
 		} else {
 			if rowChanged && s.OnConflict != nil && !s.OnConflict.DoNothing {
 				for _, pos := range w.rules.auto {
 					if slices.Contains(w.conflict.set, pos) {
-						raiseFloor(stmtFloors, t, pos, ch.new)
+						raiseFloor(tx.opts.Layout, stmtFloors, t, pos, ch.new)
 					}
 				}
 			}
@@ -1651,55 +1656,4 @@ func (o *RowOutcomes) Diff(got history.StepResult) string {
 		return fmt.Sprintf("returns the rows of the input rows %v, and the state gives %v", got.ReturnedRowIndices, o.Returned)
 	}
 	return ""
-}
-
-// RowInputs returns the number of the input rows of the statement s with
-// the parameters params, and true when its input rows have positions: an
-// INSERT, into a table or into dead_letters(), with VALUES or with a query
-// that reads a standalone unnest of a parameter, and an EMIT with VALUES and
-// no FROM, or whose FROM is a standalone unnest of a parameter, without
-// WHERE and ORDER BY. The load sends no aggregate function in such a query.
-func RowInputs(s syntax.Statement, params []Value) (int, bool) {
-	unnestOf := func(from *syntax.From) (int, bool) {
-		if from == nil || from.Unnest != nil {
-			return 0, false
-		}
-		tf, ok := from.First.(*syntax.TableFunc)
-		if !ok || !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 {
-			return 0, false
-		}
-		p, ok := tf.Args[0].(*syntax.Param)
-		if !ok {
-			return 0, false
-		}
-		v, ok := ParamOf(params, p)
-		if !ok || v.Array == nil {
-			return 0, false
-		}
-		return len(*v.Array), true
-	}
-	switch s := s.(type) {
-	case *syntax.Insert:
-		if s.Query == nil {
-			return len(s.Values), len(s.Values) > 0
-		}
-		q := s.Query
-		if len(q.With) > 0 || len(q.Selects) != 1 || len(q.OrderBy) > 0 || q.OrderSwitch != nil || q.Limit != nil {
-			return 0, false
-		}
-		sel := q.Selects[0]
-		if sel.Distinct || sel.Where != nil || len(sel.GroupBy) > 0 || sel.Having != nil {
-			return 0, false
-		}
-		return unnestOf(sel.From)
-	case *syntax.Emit:
-		if s.From == nil {
-			return len(s.Values), len(s.Values) > 0
-		}
-		if s.Where != nil || len(s.OrderBy) > 0 || s.OrderSwitch != nil {
-			return 0, false
-		}
-		return unnestOf(s.From)
-	}
-	return 0, false
 }

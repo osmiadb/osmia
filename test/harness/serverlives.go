@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -34,11 +35,38 @@ func (l *serverLives) reads(life int) []workload.TxOp {
 // after the workers of the load.
 func (l *serverLives) driver() int { return len(l.plan.Workers) }
 
+// The batches that a life sends after the workers of the load, until its
+// fault lands.
+const (
+	// fillerLimit is the most batches that a life sends. A fault that has
+	// not landed then is a defect in the plan of the fault.
+	fillerLimit = 4000
+)
+
+// stopWait is the longest time for which a life waits for the stop of a
+// server after the server made an operation of its disk fail. A server
+// that still runs then does not stop after the fault, and the harness ends
+// it with SIGKILL.
+const stopWait = 2 * time.Second
+
+// txLoadEvents returns the least number of the events of the history of the
+// setup and the workers of the load: a start and an end of each request. A
+// Transaction also has an event for each statement that it sends, which it
+// decides while it runs.
+func txLoadEvents(l workload.TxLoad) int {
+	n := len(l.Setup)
+	for _, w := range l.Workers {
+		n += len(w.Ops)
+	}
+	return 2 * n
+}
+
 // newServerLives returns the lives of run in the directory dir.
 func newServerLives(run serverRun, dir string) (*serverLives, error) {
-	layout := sqlmodel.TenantLayoutFor(run.authSeed.IsSome())
+	layout := sqlmodel.DefaultTenantLayout()
 	var auth authIdentity
 	if seed, ok := run.authSeed.Get(); ok {
+		layout = sqlmodel.AuthTenantLayout()
 		var err error
 		if auth, err = bootstrapAdminIdentity(seed); err != nil {
 			return nil, fmt.Errorf("derive bootstrap admin credential: %w", err)
@@ -51,13 +79,13 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 			}
 		}
 	}
-	plan := workload.NewTxLoadFor(uint64(run.seed), layout)
+	plan := workload.NewTxLoad(uint64(run.seed), layout)
 	if len(run.lives) > 0 && run.lives[0].compactLoad {
 		plan = newCrashTxLoad(run.seed)
 	}
 	if run.script != nil {
 		var p *workload.Planner
-		plan, p = workload.NewTxLoadWithPlannerFor(uint64(run.seed), layout)
+		plan, p = workload.NewTxLoadWithPlanner(uint64(run.seed), layout)
 		plan.Workers = []workload.TxWorker{{Entry: history.EntryGRPC, Ops: run.script(plan, p)}}
 	}
 	l := &serverLives{
@@ -235,7 +263,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	res.Scenes.Add(l.scenes)
 	res.Violations = append(res.Violations, l.cliViolations...)
 	res.Violations = append(res.Violations, l.driveViolations...)
-	if err := checkServerRunFor(ctx, dir, l.dataDir, res, clean, run.serial, ends, l.logLines, run.authSeed, l.auth, l.layout); err != nil {
+	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, ends, l.logLines, run.authSeed, l.auth, l.layout); err != nil {
 		return jumps, err
 	}
 	return jumps, nil

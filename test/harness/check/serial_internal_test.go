@@ -206,7 +206,7 @@ func TestSerialValuesClonesStepsAndUpdatesQuery(t *testing.T) {
 
 func TestCheckSerialStateForAuthAndFences(t *testing.T) {
 	layout := sqlmodel.AuthTenantLayout()
-	fenceKeyBytes, err := keyspace.TenantFenceKey(keyspace.ForTenant(ids.TenantTypeID(layout.PrimaryTypeID()), "fenced-0"))
+	fenceKeyBytes, err := keyspace.TenantFenceKey(keyspace.ForTenant(layout.Base(), "fenced-0"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,8 +249,8 @@ func TestCheckSerialStateForAuthAndFences(t *testing.T) {
 	serial.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 9)
 	serial.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, adminCaller)
 
-	if vs := CheckSerialStateFor(live, serial, layout); len(vs) > 0 {
-		t.Fatalf("CheckSerialStateFor on equivalent auth+fence states reported %v, want none", vs)
+	if vs := CheckSerialState(live, serial, layout); len(vs) > 0 {
+		t.Fatalf("CheckSerialState on equivalent auth+fence states reported %v, want none", vs)
 	}
 
 	cases := []struct {
@@ -324,22 +324,71 @@ func TestCheckSerialStateForAuthAndFences(t *testing.T) {
 			mutate: func(_, s history.Model) { s.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, otherCaller) },
 			substr: "token_name",
 		},
+		{
+			name:   "mismatched role",
+			mutate: func(_, s history.Model) { s.Tables[authRoleKey("extra_role")] = authRoleVal(t, "extra_role", false) },
+			substr: "roles differ",
+		},
+		{
+			name: "user token in run only",
+			mutate: func(_, s history.Model) {
+				delete(s.Tables, string(keyspace.TokenKey(9)))
+				delete(s.Tables, authTokenHashKey(userSum))
+			},
+			substr: "state of the run has user token",
+		},
+		{
+			name: "user token in serial only",
+			mutate: func(l, _ history.Model) {
+				delete(l.Tables, string(keyspace.TokenKey(5)))
+				delete(l.Tables, authTokenHashKey(userSum))
+			},
+			substr: "state after the serial run has user token",
+		},
+		{
+			name: "undecodable 0x1e tenant_fence key",
+			mutate: func(l, _ history.Model) {
+				l.Tables[string(keys.TenantFence.Tag())+"x"] = fenceVal([16]byte{1}, digest, 1000, adminCaller)
+			},
+			substr: "does not decode",
+		},
+		{
+			name:   "0x1e tenant_fence in run only",
+			mutate: func(_, s history.Model) { delete(s.Tables, fenceKey) },
+			substr: "state of the run has the tenant_fence key",
+		},
+		{
+			name:   "0x1e tenant_fence in serial only",
+			mutate: func(l, _ history.Model) { delete(l.Tables, fenceKey) },
+			substr: "state after the serial run has the tenant_fence key",
+		},
+		{
+			name: "mismatched 0x1e caller issuer_name",
+			mutate: func(_, s history.Model) {
+				issCaller, cerr := keyspace.NewFenceCaller(opt.Some("admin"), opt.Some("issuer-a"), opt.None[string]())
+				if cerr != nil {
+					panic(cerr)
+				}
+				s.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, issCaller)
+			},
+			substr: "issuer_name",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			l := history.Model{Tables: maps.Clone(live.Tables)}
 			s := history.Model{Tables: maps.Clone(serial.Tables)}
 			tc.mutate(l, s)
-			vs := CheckSerialStateFor(l, s, layout)
+			vs := CheckSerialState(l, s, layout)
 			if len(vs) == 0 {
-				t.Fatalf("CheckSerialStateFor(%s) reported no violations, want substring %q", tc.name, tc.substr)
+				t.Fatalf("CheckSerialState(%s) reported no violations, want substring %q", tc.name, tc.substr)
 			}
 			for _, v := range vs {
 				if strings.Contains(v.Message, tc.substr) {
 					return
 				}
 			}
-			t.Errorf("CheckSerialStateFor(%s) = %v, want message containing %q", tc.name, vs, tc.substr)
+			t.Errorf("CheckSerialState(%s) = %v, want message containing %q", tc.name, vs, tc.substr)
 		})
 	}
 }

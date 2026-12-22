@@ -131,8 +131,18 @@ func eventTypeOf(streams checkcore.StreamView, id [16]byte) string {
 	return ""
 }
 
+// tenantOfGroup returns the tenant ref of the tenant of g under layout, and
+// false for the events of no tenant.
+func tenantOfGroup(layout sqlmodel.TenantLayout, g cgroup) (string, bool) {
+	id, has := g.tenant.ID()
+	if !has {
+		return "", false
+	}
+	return layout.Ref(g.tenant.TypeID(), id), true
+}
+
 func fenceBlocks(layout sqlmodel.TenantLayout, fences checkcore.FenceView, tn keyspace.Tenant) bool {
-	ref := checkcore.GroupRefFor(layout, tn)
+	ref := checkcore.GroupRef(layout, tn)
 	if ref == "" {
 		return false
 	}

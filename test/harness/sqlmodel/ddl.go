@@ -657,12 +657,6 @@ func Fromless(q *syntax.Query) bool {
 }
 
 // SelfLinked reports whether rows of t contain a row and another row whose
-// enforced self-link names it, in the tenant of the row.
-func SelfLinked(t *catalog.Table, rows [][]Value) bool {
-	return DefaultTenantLayout().SelfLinked(t, rows)
-}
-
-// SelfLinked reports whether rows of t contain a row and another row whose
 // enforced self-link names it, in the tenant of the row under l.
 func (l TenantLayout) SelfLinked(t *catalog.Table, rows [][]Value) bool {
 	keys := map[string]bool{}

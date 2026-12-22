@@ -20,7 +20,7 @@
 //     (TX-5), the rows that a batch or a Query with a tenant reads and
 //     writes (TN-1), and the rows that a read returns after a PURGE TENANT
 //     (TN-2). A tenant is a tenant type and a tenant ID, so that the same ID
-//     of two tenant types names two tenants (sqlmodel.TenantRef). The rules of the
+//     of two tenant types names two tenants (sqlmodel.TenantLayout.Ref). The rules of the
 //     three modes of a request and of the primary key (staticRefusal) give
 //     the requests that the server refuses before they run: their success
 //     breaks TN-1 or TX-3. A Transaction with a tenant whose client sent a

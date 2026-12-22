@@ -65,7 +65,9 @@ const compactTenant = "compact-a"
 
 // compactTruncatedTenant returns the tenant of the events of the first
 // segment of cwWorkStream that streamCompactTruncateOp deletes.
-func compactTruncatedTenant() string { return workload.TenantOnShardOf(compactTenant, "compact-b") }
+func compactTruncatedTenant() string {
+	return workload.TenantOnShardOf(sqlmodel.DefaultTenantLayout(), compactTenant, "compact-b")
+}
 
 // streamCompactTruncateMarker is a reserved marker used by
 // streamCompactTruncateOp.
@@ -243,13 +245,13 @@ const compactAcks = 2
 //
 // It reports stuck when c_work has no event to deliver before compactAcks
 // ACKs succeeded. Then no segment of cwWorkStream becomes compactable.
-func driveCompactStreamConsumerWithAuth(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) (stuck bool, _ error) {
-	_, stuck, err := driveCompactStreamConsumerMarkedWithAuth(ctx, addr, auth, life, w, rec)
+func driveCompactStreamConsumer(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) (stuck bool, _ error) {
+	_, stuck, err := driveCompactStreamConsumerMarked(ctx, addr, auth, life, w, rec)
 	return stuck, err
 }
 
-func driveCompactStreamConsumerMarkedWithAuth(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) ([]consumeMark, bool, error) {
-	client, err := newServerClientWithAuth(addr, history.EntryGRPC, auth)
+func driveCompactStreamConsumerMarked(ctx context.Context, addr string, auth authIdentity, life, w int, rec *recorder) ([]consumeMark, bool, error) {
+	client, err := newServerClient(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return nil, false, err
 	}

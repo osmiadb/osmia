@@ -269,7 +269,7 @@ func linkState(t *testing.T, enforced bool) *sqlmodel.State {
 		t.Fatal(err)
 	}
 	must(c.AddLink(catalog.Link{Name: "lp", Columns: []catalog.ColumnID{ref}, TargetTable: 302, TargetSchema: catalog.PublicName, TargetName: "p", Enforced: enforced}))
-	cat := sqlmodel.NewCatalog()
+	cat := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := cat.PutTable("p", p); err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestATermOfAnotherPathMakesTheErrorOfARowPossible(t *testing.T) {
 	must(ix.AddUnique("ix_u", []catalog.ColumnID{u}))
 	must(ix.AddIndex(n))
 	must(ix.AddIndex(tags))
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("ix", ix); err != nil {
 		t.Fatal(err)
 	}

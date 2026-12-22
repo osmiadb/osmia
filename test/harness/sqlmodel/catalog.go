@@ -29,13 +29,8 @@ type Catalog struct {
 	tableName, typeName map[catalog.ObjectID]string
 }
 
-// NewCatalog returns a Catalog with no object under DefaultTenantLayout.
-func NewCatalog() *Catalog {
-	return NewCatalogFor(DefaultTenantLayout())
-}
-
-// NewCatalogFor returns a Catalog with no object under layout.
-func NewCatalogFor(layout TenantLayout) *Catalog {
+// NewCatalog returns a Catalog with no object under layout.
+func NewCatalog(layout TenantLayout) *Catalog {
 	return &Catalog{
 		layout: layout,
 		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{}, events: map[catalog.ObjectID]bool{},

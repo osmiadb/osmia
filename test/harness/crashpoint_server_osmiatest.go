@@ -376,7 +376,7 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 	rec.mark = m.mark
 	plan, tailOps := newCrashTxLoadWithTail(s)
 	driver := len(plan.Workers)
-	if err := sendAll(ctx, addr, history.EntryGRPC, 0, driver, plan.Setup, rec); err != nil {
+	if err := sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver, plan.Setup, rec); err != nil {
 		return nil, nil, err
 	}
 	for _, ev := range rec.history() {
@@ -397,24 +397,24 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 		}
 	}
 	var cMarks []consumeMark
-	err = runTxWorkersWithAuth(ctx, addr, authIdentity{}, 0, plan.Workers, rec)
+	err = runTxWorkers(ctx, addr, authIdentity{}, 0, plan.Workers, rec)
 	if err == nil && smallThresholds {
 		// The crash points are at the operations of the disk that the load
 		// made, whether a compaction ran or not, so the scenario goes on
 		// when the drive is stuck.
-		err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []workload.TxOp{streamCompactTruncateOp()}, rec)
+		err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+1, []workload.TxOp{streamCompactTruncateOp()}, rec)
 		if err == nil {
-			cMarks, _, err = driveCompactStreamConsumerMarkedWithAuth(ctx, addr, authIdentity{}, 0, driver+1, rec)
+			cMarks, _, err = driveCompactStreamConsumerMarked(ctx, addr, authIdentity{}, 0, driver+1, rec)
 		}
 		if err == nil {
-			err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []workload.TxOp{streamCompactCheckpointOp(0)}, rec)
+			err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+1, []workload.TxOp{streamCompactCheckpointOp(0)}, rec)
 		}
 		if err == nil && len(tailOps) > 0 {
 			if beforeTail != nil {
 				err = beforeTail()
 			}
 			if err == nil {
-				err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+2, tailOps, rec)
+				err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+2, tailOps, rec)
 			}
 		}
 	}

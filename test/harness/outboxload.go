@@ -17,7 +17,6 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -108,13 +107,13 @@ const (
 	obCap    = "ob-c"
 )
 
-// obOther returns a tenant of h_tenant on another shard than obA.
-func obOther() string {
+// obOther returns a tenant of h_tenant on another shard than obA under layout.
+func obOther(layout sqlmodel.TenantLayout) string {
 	sm := shardmap.Default()
-	shard := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), obA)
+	shard := sm.ShardForTenant(layout.Base(), obA)
 	for k := 0; ; k++ {
 		id := fmt.Sprintf("%s%d", obBase, k)
-		if sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), id) != shard {
+		if sm.ShardForTenant(layout.Base(), id) != shard {
 			return id
 		}
 	}
@@ -233,7 +232,7 @@ func outboxRun(s Seed, steps []outboxStep, defects []string) serverRun {
 	rng := s.Rand(streamOutboxDrive)
 	start := clock.Real{}.Now().Truncate(time.Hour).Add(20*time.Minute + time.Duration(rng.IntN(60))*time.Second)
 	stopped := start.Add(outboxMaxAdvance + outboxStopGap)
-	d := &outboxDrive{steps: steps, rng: rng, other: obOther(), now: start, stopped: stopped}
+	d := &outboxDrive{steps: steps, rng: rng, other: obOther(sqlmodel.DefaultTenantLayout()), now: start, stopped: stopped}
 	return serverRun{
 		seed: s, defects: defects,
 		lives:   []serverLife{{load: true, clockAt: start}, {small: true, clockAt: stopped}},
@@ -277,12 +276,12 @@ func (d *outboxDrive) script(_ workload.TxLoad, p *workload.Planner) []workload.
 // run runs the drive on the server srv.
 func (d *outboxDrive) run(ctx context.Context, srv scriptServer) (err error) {
 	d.s = srv
-	if d.client, err = newServerClient(srv.addr, history.EntryGRPC); err != nil {
+	if d.client, err = newServerClient(srv.addr, history.EntryGRPC, srv.auth); err != nil {
 		return err
 	}
 	defer d.client.close()
 	d.cw = &consumerWorker{
-		w: srv.worker + 1, consumer: workload.OrgQueueName, rng: rand.New(rand.NewPCG(d.rng.Uint64(), 0)), rec: srv.rec, client: d.client,
+		w: srv.worker + 1, consumer: workload.OrgQueueName, layout: srv.layout, rng: rand.New(rand.NewPCG(d.rng.Uint64(), 0)), rec: srv.rec, client: d.client,
 		markers: consumerMarkers + int64(len(consumerWorkerOf)+1)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
 	}
 	for _, step := range d.steps {
@@ -299,7 +298,7 @@ func (d *outboxDrive) run(ctx context.Context, srv scriptServer) (err error) {
 // small thresholds of the life make small.
 func (d *outboxDrive) restart(ctx context.Context, srv scriptServer, _ int) (err error) {
 	d.s, d.now = srv, d.stopped
-	if d.client, err = newServerClient(srv.addr, history.EntryGRPC); err != nil {
+	if d.client, err = newServerClient(srv.addr, history.EntryGRPC, srv.auth); err != nil {
 		return err
 	}
 	defer d.client.close()

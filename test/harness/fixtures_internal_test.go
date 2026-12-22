@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"flag"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -353,8 +354,8 @@ func runFixtureScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, reqs, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -416,7 +417,7 @@ func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 		if vs := c.Violations(); len(vs) > 0 {
 			t.Fatalf("valid cross-unrelated-Meta-DDL SHARED race falsely rejected: %v", vs)
 		}
-		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers)
+		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			t.Fatalf("checkSerial: %v", err)
 		}
@@ -472,7 +473,7 @@ func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 		if vs := c.Violations(); len(vs) > 0 {
 			t.Fatalf("valid M2 -> D1 -> G1 schedule falsely rejected: %v", vs)
 		}
-		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, isLayers)
+		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, isLayers, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			t.Fatalf("checkSerial: %v", err)
 		}
@@ -521,7 +522,7 @@ func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 			if vs := c.Violations(); len(vs) > 0 {
 				t.Fatalf("the readers across the rename at the state of G0 falsely rejected: %v", vs)
 			}
-			serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers)
+			serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout())
 			if err != nil {
 				t.Fatalf("checkSerial: %v", err)
 			}

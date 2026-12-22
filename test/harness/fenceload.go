@@ -22,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -96,13 +95,14 @@ const (
 )
 
 // fenceSibling returns the tenant of h_tenant on the shard of fenceTenant
-// that the run of the fences takes as the other tenant of the shard.
-func fenceSibling() string {
+// under layout that the run of the fences takes as the other tenant of the
+// shard.
+func fenceSibling(layout sqlmodel.TenantLayout) string {
 	sm := shardmap.Default()
-	want := sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), fenceTenant)
+	want := sm.ShardForTenant(layout.Base(), fenceTenant)
 	for k := 0; ; k++ {
 		id := fmt.Sprintf("%s%d", fenceSiblingPrefix, k)
-		if sm.ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), id) == want {
+		if sm.ShardForTenant(layout.Base(), id) == want {
 			return id
 		}
 	}
@@ -164,7 +164,7 @@ func FenceRun(ctx context.Context, root string, s Seed, defects []string) (*Resu
 // fenceRun returns the run of the fences of the seed s with the fault kind.
 func fenceRun(s Seed, kind fenceFault, defects []string) serverRun {
 	rng := s.Rand(streamFenceDrive)
-	d := &fenceDrive{kind: kind, rng: rng, sibling: fenceSibling(), killAfterUnfence: rng.IntN(2) == 0}
+	d := &fenceDrive{kind: kind, rng: rng, sibling: fenceSibling(sqlmodel.DefaultTenantLayout()), killAfterUnfence: rng.IntN(2) == 0}
 	lives := []serverLife{{load: true, small: true}, {small: true}}
 	switch kind {
 	case fenceCut:
@@ -410,7 +410,7 @@ func (d *fenceDrive) runTraffic(ctx context.Context, stop *atomic.Bool) error {
 			return nil
 		}
 		op.Wait = fenceTrafficPause
-		if err := sendAllWithAuth(ctx, d.srv.addr, history.EntryGRPC, d.srv.auth, 0, d.srv.worker+1, []workload.TxOp{op}, d.srv.rec); err != nil {
+		if err := sendAll(ctx, d.srv.addr, history.EntryGRPC, d.srv.auth, 0, d.srv.worker+1, []workload.TxOp{op}, d.srv.rec); err != nil {
 			return err
 		}
 	}
@@ -462,11 +462,11 @@ func (d *fenceDrive) fenceIDs(ctx context.Context, client *serverClient, life in
 func (d *fenceDrive) checkMetrics(ctx context.Context, addr string, ids map[string]string) error {
 	want := map[string]float64{}
 	for ref := range ids {
-		want[sqlmodel.ShardOfTenant(shardmap.Default(), ref)]++
+		want[d.srv.layout.ShardOfTenant(shardmap.Default(), ref)]++
 	}
 	var last map[string]float64
 	for range fenceMetricTries {
-		m, err := readMetricsWithAuth(ctx, addr, d.srv.auth)
+		m, err := readMetrics(ctx, addr, d.srv.auth)
 		if err != nil {
 			return err
 		}
@@ -626,12 +626,12 @@ func (d *fenceDrive) extendScheduled(ctx context.Context, receipt string) error 
 
 // drive runs the requests of the drive one after the other.
 func (d *fenceDrive) drive(ctx context.Context) (err error) {
-	if d.client, err = newServerClientWithAuth(d.srv.addr, history.EntryGRPC, d.srv.auth); err != nil {
+	if d.client, err = newServerClient(d.srv.addr, history.EntryGRPC, d.srv.auth); err != nil {
 		return err
 	}
 	defer d.client.close()
 	d.cw = &consumerWorker{
-		w: d.srv.worker + 2, consumer: workload.CwIdleName, rng: rand.New(rand.NewPCG(uint64(d.kind), 1)), rec: d.srv.rec, client: d.client,
+		w: d.srv.worker + 2, consumer: workload.CwIdleName, layout: d.srv.layout, rng: rand.New(rand.NewPCG(uint64(d.kind), 1)), rec: d.srv.rec, client: d.client,
 		markers: consumerMarkers + int64(len(consumerWorkerOf)+8)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
 	}
 	if err := d.cw.open(ctx); err != nil {
@@ -813,7 +813,7 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 // and removes each fence with UNFENCE TENANT FORCE.
 func (d *fenceDrive) restart(ctx context.Context, srv scriptServer, life int) error {
 	d.srv = srv
-	client, err := newServerClientWithAuth(srv.addr, history.EntryGRPC, srv.auth)
+	client, err := newServerClient(srv.addr, history.EntryGRPC, srv.auth)
 	if err != nil {
 		return err
 	}
@@ -851,7 +851,7 @@ func (d *fenceDrive) restart(ctx context.Context, srv scriptServer, life int) er
 	// FORCE. After a PURGE TENANT, the tenant has no event of c_idle.
 	d.client = client
 	d.cw = &consumerWorker{
-		w: srv.worker + 2, consumer: workload.CwIdleName, life: life, rng: rand.New(rand.NewPCG(uint64(life), 2)), rec: srv.rec, client: client,
+		w: srv.worker + 2, consumer: workload.CwIdleName, layout: srv.layout, life: life, rng: rand.New(rand.NewPCG(uint64(life), 2)), rec: srv.rec, client: client,
 		markers: consumerMarkers + int64(len(consumerWorkerOf)+9)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
 	}
 	if err := d.cw.open(ctx); err != nil {

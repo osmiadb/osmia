@@ -25,7 +25,7 @@ func (m *Model) Catalog() *sqlmodel.Catalog { return m.cat }
 
 // buildCatalog builds the catalog of the tables and the types of the state of m.
 func (m *Model) buildCatalog() error {
-	cat := sqlmodel.NewCatalogFor(m.layout)
+	cat := sqlmodel.NewCatalog(m.layout)
 	for _, name := range slices.Sorted(maps.Keys(m.typeNames)) {
 		if nt := m.types[m.typeNames[name]]; nt != nil {
 			cat.PutType(name, nt)
@@ -48,7 +48,7 @@ func (m *Model) CatalogAt(lsn logentry.LSN) (*sqlmodel.Catalog, error) {
 	if cat, ok := m.catalogs[lsn]; ok {
 		return cat, nil
 	}
-	cat := sqlmodel.NewCatalogFor(m.layout)
+	cat := sqlmodel.NewCatalog(m.layout)
 	for _, name := range slices.Sorted(maps.Keys(m.typeNames)) {
 		if nt := m.types[m.typeNames[name]]; nt != nil {
 			cat.PutType(name, nt)
@@ -424,7 +424,7 @@ func (m *Model) Source(lsn logentry.LSN, tn string) checkcore.Source {
 
 // StateAt returns a Model containing only the linked tables of names at lsn.
 func (m *Model) StateAt(names []string, lsn logentry.LSN) (*Model, error) {
-	s := NewModelFor(m.layout)
+	s := NewModel(m.layout)
 	s.types, s.typeNames = m.types, m.typeNames
 	for _, name := range m.Linked(names) {
 		v := m.Version(name, lsn)

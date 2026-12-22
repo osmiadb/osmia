@@ -184,14 +184,14 @@ func (h *streamHistory) checker() *TxChecker {
 	h.t.Helper()
 	c := &TxChecker{
 		ops:       h.ops,
-		model:     txmodel.NewModel(),
+		model:     txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
 		ddl:       ddlcheck.NewChecker(),
 		probes:    probecheck.NewChecker(len(h.ops)),
 		idem:      idempotency.NewTracker(len(h.ops)),
 		shardOf:   map[logentry.LSN]ids.ShardID{},
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
-		fences:    fencecheck.NewChecker(),
+		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
 		schedules: schedulecheck.NewChecker(),
 	}
 	c.idem.Index().Group = make([]int, len(h.ops))

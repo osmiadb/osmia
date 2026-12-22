@@ -88,6 +88,15 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 	for _, key := range ch.Other {
 		add("TX-2", "writes the key %x, which no statement of the batch writes", key)
 	}
+	if !b.hasAuthStmt {
+		for _, aw := range ch.Auth {
+			if aw.Deleted {
+				add("TX-2", "deletes the auth key %x, which no statement of the batch deletes", aw.Key)
+			} else {
+				add("TX-2", "writes the auth key %x, which no statement of the batch writes", aw.Key)
+			}
+		}
+	}
 	ranges := map[RangeKey]bool{}
 	for _, r := range ch.Ranges {
 		ranges[RangeKey{Lower: string(r.Lower), Upper: string(r.Upper)}] = true
@@ -268,7 +277,7 @@ type CommitView struct {
 // DecodeCommitViews decodes the commits in their order as the checks do, and
 // returns what they decode of each.
 func DecodeCommitViews(commits []history.Commit) ([]CommitView, error) {
-	m := NewModel()
+	m := NewModel(sqlmodel.DefaultTenantLayout())
 	out := make([]CommitView, 0, len(commits))
 	for _, cm := range commits {
 		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)

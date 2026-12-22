@@ -100,19 +100,13 @@ func EventSize(e logentry.StreamEvent) uint64 {
 	return max(n, 64)
 }
 
-// GroupRef returns the tenant ref of the tenant tn of the keys, or "" for
-// no tenant.
-func GroupRef(tn keyspace.Tenant) string {
-	return GroupRefFor(sqlmodel.DefaultTenantLayout(), tn)
-}
-
-// GroupRefFor returns the tenant ref of tn under layout, or "" for no tenant.
-func GroupRefFor(layout sqlmodel.TenantLayout, tn keyspace.Tenant) string {
+// GroupRef returns the tenant ref of tn under layout, or "" for no tenant.
+func GroupRef(layout sqlmodel.TenantLayout, tn keyspace.Tenant) string {
 	id, has := tn.ID()
 	if !has {
 		return ""
 	}
-	return layout.Ref(uint64(tn.TypeID()), id)
+	return layout.Ref(tn.TypeID(), id)
 }
 
 // TickTrigger returns the value of _trigger of a tick with the trigger t.
@@ -680,7 +674,7 @@ type Observation struct {
 
 // StateOf builds the sqlmodel.Tables state for names (and linked tables) from src.
 func StateOf(m ModelView, src Source, names []string) (*SourceState, error) {
-	st := &SourceState{cat: sqlmodel.NewCatalogFor(m.TenantLayout()), rows: map[catalog.ObjectID][]sqlmodel.Row{}}
+	st := &SourceState{cat: sqlmodel.NewCatalog(m.TenantLayout()), rows: map[catalog.ObjectID][]sqlmodel.Row{}}
 	for name := range m.TypeNames() {
 		if nt, ok := m.TypeByName(name); ok {
 			st.cat.PutType(name, &nt)
@@ -835,13 +829,9 @@ func IsCatalogKey(key []byte) bool {
 }
 
 // CounterKey returns the key of the counter of the AUTO_INCREMENT column at
-// pos of t for the tenant ref tn, or for the table when t has no tenant column.
-func CounterKey(t *catalog.Table, pos int, tn string) (string, error) {
-	return CounterKeyFor(sqlmodel.DefaultTenantLayout(), t, pos, tn)
-}
-
-// CounterKeyFor returns the AUTO_INCREMENT counter key under layout.
-func CounterKeyFor(layout sqlmodel.TenantLayout, t *catalog.Table, pos int, tn string) (string, error) {
+// pos of t for the tenant ref tn under layout, or for the table when t has no
+// tenant column.
+func CounterKey(layout sqlmodel.TenantLayout, t *catalog.Table, pos int, tn string) (string, error) {
 	kt := keyspace.NoTenant()
 	if t.HasTenant() {
 		kt = layout.Keyspace(tn)

@@ -97,11 +97,11 @@ type pauseController struct {
 	p *workload.Planner
 }
 
-// runPauseControllerWithAuth runs the controller of the life life, the worker w of
-// the history, against the server at addr with auth, until loadDone is set and it
-// resumed every target.
-func runPauseControllerWithAuth(ctx context.Context, addr string, auth authIdentity, life, w int, seed Seed, rec *recorder, loadDone *atomic.Bool) error {
-	client, err := newServerClientWithAuth(addr, history.EntryGRPC, auth)
+// runPauseController runs the controller of the life life, the worker w of
+// the history, against the server at addr with auth, until loadDone is set and
+// it resumed every target.
+func runPauseController(ctx context.Context, addr string, auth authIdentity, life, w int, seed Seed, rec *recorder, loadDone *atomic.Bool) error {
+	client, err := newServerClient(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return err
 	}

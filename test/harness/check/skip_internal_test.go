@@ -1,6 +1,7 @@
 package check
 
 import (
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"strings"
 	"testing"
 
@@ -31,7 +32,7 @@ func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4) ON ROW ERROR SKIP", 1, false},
 		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4)", 1, true},
 	} {
-		c := &TxChecker{model: txmodel.NewModel(), idem: idempotency.NewTracker(1), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker()}
+		c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), idem: idempotency.NewTracker(1), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker()}
 		c.idem.RecordMarkerCommit(nil, 3, 0)
 		c.ddl.History().Seed("alt_ev_t", 1, d)
 		c.ops = []history.Op{{Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: tc.sql, Params: params}}}}}}

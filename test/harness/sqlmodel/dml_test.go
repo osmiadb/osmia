@@ -55,7 +55,7 @@ func rulesState(t *testing.T) *sqlmodel.State {
 		t.Fatal(err)
 	}
 	ten.TenantColumn, ten.TenantType = g, ids.TenantTypeID(sqlmodel.TenantType)
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	for name, tbl := range map[string]*catalog.Table{"par": par, "w": w, "ten": ten} {
 		if err := c.PutTable(name, tbl); err != nil {
 			t.Fatal(err)
@@ -362,7 +362,7 @@ func TestSameStoredValueAndNoOpWriteElision(t *testing.T) {
 	if err := doc.SetPrimaryKey("doc_pk", []catalog.ColumnID{dk}); err != nil {
 		t.Fatal(err)
 	}
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("doc", doc); err != nil {
 		t.Fatal(err)
 	}

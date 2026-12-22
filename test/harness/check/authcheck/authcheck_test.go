@@ -298,3 +298,43 @@ func TestCheckWithGrantsCTEFoldDefaultColumnShadowsOuterLink(t *testing.T) {
 		t.Fatalf("got violations %+v, want 0", vs)
 	}
 }
+
+func TestCheckReportsUnexpectedAuthRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tok   opt.Val[string]
+		roles []string
+		code  string
+		want  bool
+	}{
+		{"no_auth_unauthenticated", opt.None[string](), nil, "unauthenticated", true},
+		{"no_auth_permission_denied", opt.None[string](), nil, "permission_denied", true},
+		{"admin_permission_denied", opt.Some("admin"), []string{"admin"}, "permission_denied", true},
+		{"admin_unauthenticated", opt.Some("admin"), []string{"admin"}, "unauthenticated", true},
+		{"reader_permission_denied", opt.Some("reader"), []string{"reader"}, "permission_denied", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &checkcore.HistoryIndex{
+				Ops: []history.Op{{
+					ID:      7,
+					Outcome: history.Fail,
+					Code:    tc.code,
+					Request: &history.Request{
+						TokenName: tc.tok,
+						RoleNames: tc.roles,
+						Body:      history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+					},
+				}},
+			}
+			var findings checkcore.Findings
+			Check(h, nil, &findings)
+			vs := findings.Violations()
+			if tc.want && (len(vs) != 1 || vs[0].Invariant != "AU-1" || !strings.Contains(vs[0].Message, tc.code)) {
+				t.Fatalf("Check(%s) = %+v, want 1 AU-1 violation containing %q", tc.name, vs, tc.code)
+			}
+			if !tc.want && len(vs) != 0 {
+				t.Fatalf("Check(%s) = %+v, want no violations", tc.name, vs)
+			}
+		})
+	}
+}

@@ -118,8 +118,8 @@ func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Mod
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, reqs, rec)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -173,13 +173,13 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
 
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		c1, err := newServerClient(addr, history.EntryGRPC)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		c1, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
 		if err != nil {
 			return err
 		}
 		defer c1.close()
-		c2, err := newServerClient(addr, history.EntryGRPC)
+		c2, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
 		if err != nil {
 			return err
 		}
@@ -200,7 +200,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 				workload.MarkerStepIn("ta", 3),
 			),
 		}
-		if err := sendAll(Context(t), addr, history.EntryGRPC, 0, 0, setup, rec); err != nil {
+		if err := sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, setup, rec); err != nil {
 			return err
 		}
 
@@ -299,13 +299,13 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
 
-	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		c1, err := newServerClient(addr, history.EntryGRPC)
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, opt.None[uint64](), func(addr string) error {
+		c1, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
 		if err != nil {
 			return err
 		}
 		defer c1.close()
-		c2, err := newServerClient(addr, history.EntryGRPC)
+		c2, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
 		if err != nil {
 			return err
 		}
@@ -322,7 +322,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 				workload.MarkerStep(2),
 			),
 		}
-		if err := sendAll(Context(t), addr, history.EntryGRPC, 0, 0, setup, rec); err != nil {
+		if err := sendAll(Context(t), addr, history.EntryGRPC, authIdentity{}, 0, 0, setup, rec); err != nil {
 			return err
 		}
 

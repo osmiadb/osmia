@@ -181,7 +181,7 @@ func RefKey(target *catalog.Table, tn string, vs []Value) (string, error) {
 // TenantValue returns the value of the tenant column c whose tenant is the
 // tenant ref tn.
 func TenantValue(c catalog.Column, tn string) (Value, error) {
-	id, err := TenantKeyOf(tn)
+	id, err := DefaultTenantLayout().KeyOf(tn)
 	if err != nil {
 		return Value{}, err
 	}
@@ -210,15 +210,8 @@ func (l TenantLayout) RowTenant(t *catalog.Table, row []Value) (id string, ok bo
 	if !found {
 		return "", true
 	}
-	id, _ = l.TenantOf(uint64(t.TenantTypeID()), row[pos])
+	id, _ = l.TenantOf(t.TenantTypeID(), row[pos])
 	return id, true
-}
-
-// RowTenant returns the tenant ref (TenantRef) of the row row of t. ok is
-// false when t has no tenant column. A value of the tenant column that is no
-// tenant ID gives "".
-func RowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
-	return DefaultTenantLayout().RowTenant(t, row)
 }
 
 // ErrNoTable says that a statement names a table that its catalog does not

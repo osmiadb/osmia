@@ -42,13 +42,6 @@ func LinkKey(target *catalog.Table, unique catalog.ConstraintID, tn string, vals
 	return "unique " + strconv.FormatUint(uint64(unique), 10) + " " + string(text), err
 }
 
-// OwnedKey returns the LinkKey of the row row of t for a link with the
-// TargetUnique unique, and false when the values of that key in the row hold
-// a NULL.
-func OwnedKey(t *catalog.Table, unique catalog.ConstraintID, row []Value) (string, bool, error) {
-	return DefaultTenantLayout().OwnedKey(t, unique, row)
-}
-
 // OwnedKey returns the LinkKey of the row row of t under l for a link with
 // the TargetUnique unique, and false when the values of that key hold a NULL.
 func (l TenantLayout) OwnedKey(t *catalog.Table, unique catalog.ConstraintID, row []Value) (string, bool, error) {

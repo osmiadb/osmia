@@ -188,11 +188,6 @@ func (idx *IdempotencyIndex) Started(ops []history.Op, i int) int {
 // RecordKey returns the key of the record of the idempotency key of
 // operation i, or nil for an operation without a key.
 func (idx *IdempotencyIndex) RecordKey(ops []history.Op, i int) ([]byte, error) {
-	return idx.RecordKeyFor(idx.TenantLayout, ops, i)
-}
-
-// RecordKeyFor returns RecordKey under layout.
-func (idx *IdempotencyIndex) RecordKeyFor(layout sqlmodel.TenantLayout, ops []history.Op, i int) ([]byte, error) {
 	req := ops[i].Request
 	key, hasKey := req.Key().Get()
 	if !hasKey {
@@ -200,7 +195,7 @@ func (idx *IdempotencyIndex) RecordKeyFor(layout sqlmodel.TenantLayout, ops []hi
 	}
 	kt := keyspace.NoTenant()
 	if tn, ok := req.Tenant.Get(); ok {
-		kt = layout.Keyspace(tn)
+		kt = idx.TenantLayout.Keyspace(tn)
 	}
 	prefix, err := keyspace.IdempotencyKeyPrefix(kt)
 	if err != nil {

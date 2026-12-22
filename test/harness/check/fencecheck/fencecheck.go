@@ -47,13 +47,8 @@ type Checker struct {
 
 var _ checkcore.FenceView = (*Checker)(nil)
 
-// NewChecker returns an initialized tenant fence checker under DefaultTenantLayout.
-func NewChecker() Checker {
-	return NewCheckerFor(sqlmodel.DefaultTenantLayout())
-}
-
-// NewCheckerFor returns an initialized tenant fence checker under layout.
-func NewCheckerFor(layout sqlmodel.TenantLayout) Checker {
+// NewChecker returns an initialized tenant fence checker under layout.
+func NewChecker(layout sqlmodel.TenantLayout) Checker {
 	return Checker{
 		layout:    layout,
 		log:       map[string][]fenceAt{},
@@ -105,7 +100,7 @@ func fenceRef(layout sqlmodel.TenantLayout, key string) (string, error) {
 	if !has {
 		return "", fmt.Errorf("the tenant_fence key %x has no tenant", key)
 	}
-	return layout.Ref(uint64(tn.TypeID()), id), nil
+	return layout.Ref(tn.TypeID(), id), nil
 }
 
 type fenceKind int

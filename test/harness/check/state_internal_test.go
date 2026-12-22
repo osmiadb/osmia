@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"google.golang.org/protobuf/proto"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -216,7 +219,7 @@ func ruledState(t *testing.T) (history.Model, *catalog.Table) {
 	for k := range int64(2) {
 		putRow(t, m, def, types.Int64Value(k+1), types.Int64Value(k+1), types.Int64Value(0), types.Int64Value(5))
 	}
-	if vs := CheckState(m); len(vs) > 0 {
+	if vs := CheckState(m, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("CheckState reported %v on rows that keep the rules, want none", vs)
 	}
 	return m, def
@@ -228,18 +231,18 @@ func TestCheckStateReportsTwoRowsWithTheValuesOfAUniqueConstraint(t *testing.T) 
 	m, def := ruledState(t)
 	putRow(t, m, def, types.Int64Value(3), types.Null(), types.Int64Value(0), types.Int64Value(5))
 	putRow(t, m, def, types.Int64Value(4), types.Null(), types.Int64Value(0), types.Int64Value(5))
-	if vs := CheckState(m); len(vs) > 0 {
+	if vs := CheckState(m, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on two rows with NULL in a unique column, want none", vs)
 	}
 	putRow(t, m, def, types.Int64Value(5), types.Int64Value(1), types.Int64Value(0), types.Int64Value(5))
-	stateReports(t, CheckState(m), "have the values", "of the unique constraint _u_key")
+	stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "have the values", "of the unique constraint _u_key")
 }
 
 // A row on which the condition of a CHECK constraint is FALSE breaks TX-5.
 func TestCheckStateReportsARowThatBreaksACheckConstraint(t *testing.T) {
 	m, def := ruledState(t)
 	putRow(t, m, def, types.Int64Value(3), types.Int64Value(3), types.Int64Value(0), types.Int64Value(-1))
-	stateReports(t, CheckState(m), "breaks the CHECK constraint _n_check")
+	stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "breaks the CHECK constraint _n_check")
 }
 
 // A row without one of its entries breaks TX-5, and so does an entry that
@@ -253,7 +256,7 @@ func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	}
 	for _, k := range ukeys {
 		delete(m.Tables, string(k))
-		stateReports(t, CheckState(m), "has no entry", "of the row")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "has no entry", "of the row")
 		m.Tables[string(k)] = ""
 	}
 	be, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, 1)
@@ -263,18 +266,18 @@ func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	for _, k := range be.ForwardKeys {
 		saved := m.Tables[string(k)]
 		delete(m.Tables, string(k))
-		stateReports(t, CheckState(m), "has no entry", "of the row")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "has no entry", "of the row")
 		m.Tables[string(k)] = saved
 	}
 	for _, rv := range be.Reverse {
 		saved := m.Tables[string(rv.Key)]
 		delete(m.Tables, string(rv.Key))
-		stateReports(t, CheckState(m), "has no entry", "of the row")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "has no entry", "of the row")
 		m.Tables[string(rv.Key)] = saved
 	}
 	savedMap := m.Tables[string(be.RowIDMapKey)]
 	delete(m.Tables, string(be.RowIDMapKey))
-	stateReports(t, CheckState(m), "has no row_id_map entry")
+	stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "has no row_id_map entry")
 	m.Tables[string(be.RowIDMapKey)] = savedMap
 
 	key, value, err := codec.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)})
@@ -283,14 +286,14 @@ func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	}
 	value = codec.PrependRowID(value, 1)
 	m.Tables[string(key)] = string(value)
-	stateReports(t, CheckState(m), "has no entry", "of the row")
+	stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "has no entry", "of the row")
 }
 
 // A value of a link that names a row of its target holds TX-5, and a value
 // that names no row breaks it.
 func TestCheckStateReportsALinkToNoRow(t *testing.T) {
 	m, customers := linkedState(t)
-	if vs := CheckState(m); len(vs) > 0 {
+	if vs := CheckState(m, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on a link to a row, want none", vs)
 	}
 	key, err := codec.Table{TableRef: catalog.TableRef{Def: customers}}.RowKey([]types.Value{types.Int64Value(1)})
@@ -298,7 +301,7 @@ func TestCheckStateReportsALinkToNoRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(m.Tables, string(key))
-	stateReports(t, CheckState(m), "the link customer_link of the row", "of the table 3 names the row", "which does not exist")
+	stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "the link customer_link of the row", "of the table 3 names the row", "which does not exist")
 }
 
 // bitmapArrayState returns a clean Model containing an unindexed SHARED table
@@ -370,7 +373,7 @@ func bitmapArrayState(t *testing.T) (history.Model, *catalog.Table, *catalog.Tab
 	putTable("items", items)
 	putRow(t, m, items, types.Int64Value(1), types.Int64Value(7), types.ArrayValue([]types.Value{types.StringValue("a"), types.StringValue("b")}))
 	putRow(t, m, items, types.Int64Value(2), types.Int64Value(7), types.ArrayValue([]types.Value{types.StringValue("b"), types.StringValue("c")}))
-	if vs := CheckState(m); len(vs) > 0 {
+	if vs := CheckState(m, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("CheckState on clean bitmapArrayState reported %v, want none", vs)
 	}
 	return m, plain, notes, items
@@ -400,7 +403,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[fk] = string(next)
-		stateReports(t, CheckState(m), "forward bitmap entry", "has offsets")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "forward bitmap entry", "has offsets")
 	})
 
 	t.Run("extra 0x00 bit", func(t *testing.T) {
@@ -411,7 +414,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[fk] = string(next)
-		stateReports(t, CheckState(m), "forward bitmap entry", "has offsets")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "forward bitmap entry", "has offsets")
 	})
 
 	t.Run("non-canonical 4096-bit chunk", func(t *testing.T) {
@@ -422,21 +425,21 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		nonCanon[0] = bitmap.TagBitmap
 		nonCanon[1] = (1 << 1) | (1 << 2)
 		m.Tables[fk] = string(nonCanon)
-		stateReports(t, CheckState(m), "forward bitmap entry", "does not decode")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "forward bitmap entry", "does not decode")
 	})
 
 	t.Run("stale 0x01 reverse value on scalar and array indexes", func(t *testing.T) {
 		for _, rv := range be1.Reverse {
 			m := clone()
 			m.Tables[string(rv.Key)] = string(append(slices.Clone(rv.Value), 0x00))
-			stateReports(t, CheckState(m), "reverse bitmap entry", "holds")
+			stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "reverse bitmap entry", "holds")
 		}
 	})
 
 	t.Run("mismatched row_id_map payload", func(t *testing.T) {
 		m := clone()
 		m.Tables[string(be1.RowIDMapKey)] = "wrong-pk"
-		stateReports(t, CheckState(m), "row_id_map entry", "holds")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "row_id_map entry", "holds")
 	})
 
 	t.Run("extra dangling row_id_map entry", func(t *testing.T) {
@@ -446,7 +449,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[string(extra)] = string(be1.PKBytes)
-		stateReports(t, CheckState(m), "has the row_id_map entry", "which no row of the table gives")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "has the row_id_map entry", "which no row of the table gives")
 	})
 
 	t.Run("lowered row_id_counter below max live row_id", func(t *testing.T) {
@@ -456,13 +459,13 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[string(ctrKey)] = string(low)
-		stateReports(t, CheckState(m), "row_id_counter entry", "below max live row_id 2")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "row_id_counter entry", "below max live row_id 2")
 	})
 
 	t.Run("missing row_id_counter", func(t *testing.T) {
 		m := clone()
 		delete(m.Tables, string(ctrKey))
-		stateReports(t, CheckState(m), "no row_id_counter entry")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "no row_id_counter entry")
 	})
 
 	t.Run("unindexed SHARED table row carrying non-zero row_id tag", func(t *testing.T) {
@@ -473,7 +476,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		}
 		v = codec.PrependRowID(v, 1)
 		m.Tables[string(k)] = string(v)
-		stateReports(t, CheckState(m), "table 10, which has no row IDs, has non-zero internal row ID 1")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "table 10, which has no row IDs, has non-zero internal row ID 1")
 	})
 
 	t.Run("unindexed SHARED table with stray row_id_counter or row_id_map", func(t *testing.T) {
@@ -487,7 +490,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[string(ck)] = string(val)
-		stateReports(t, CheckState(m), "table 10, which has no row IDs, has row_id_counter")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "table 10, which has no row IDs, has row_id_counter")
 
 		m2 := clone()
 		mk, err := tablekey.RowIdMapKey(plain.ID, keyspace.NoTenant(), 1)
@@ -495,7 +498,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m2.Tables[string(mk)] = "pk"
-		stateReports(t, CheckState(m2), "table 10, which has no row IDs, has row_id_map")
+		stateReports(t, CheckState(m2, sqlmodel.DefaultTenantLayout()), "table 10, which has no row IDs, has row_id_map")
 	})
 
 	t.Run("unindexed GLOBAL table row without a row_id tag", func(t *testing.T) {
@@ -505,7 +508,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[string(k)] = string(v)
-		stateReports(t, CheckState(m), "of the table 12 has no internal row ID")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "of the table 12 has no internal row ID")
 	})
 
 	t.Run("unindexed GLOBAL table without its row_id_map entry or row_id_counter", func(t *testing.T) {
@@ -515,7 +518,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		}
 		m := clone()
 		delete(m.Tables, string(mk))
-		stateReports(t, CheckState(m), "the table 12 has no row_id_map entry")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "the table 12 has no row_id_map entry")
 
 		ck, err := tablekey.RowIdCounterKey(notes.ID, keyspace.NoTenant())
 		if err != nil {
@@ -523,7 +526,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		}
 		m2 := clone()
 		delete(m2.Tables, string(ck))
-		stateReports(t, CheckState(m2), "the table 12 has live rows up to row_id 1 and no row_id_counter entry")
+		stateReports(t, CheckState(m2, sqlmodel.DefaultTenantLayout()), "the table 12 has live rows up to row_id 1 and no row_id_counter entry")
 	})
 
 	t.Run("leftover row_id_counter and row_id_map with no descriptor", func(t *testing.T) {
@@ -533,7 +536,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[string(ghostCtr)] = m.Tables[string(ctrKey)]
-		stateReports(t, CheckState(m), "row_id_counter key", "of the table 999, which has no descriptor")
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "row_id_counter key", "of the table 999, which has no descriptor")
 
 		m2 := clone()
 		ghostMap, err := tablekey.RowIdMapKey(999, keyspace.NoTenant(), 1)
@@ -541,7 +544,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m2.Tables[string(ghostMap)] = "pk"
-		stateReports(t, CheckState(m2), "row_id_map key", "of the table 999, which has no descriptor")
+		stateReports(t, CheckState(m2, sqlmodel.DefaultTenantLayout()), "row_id_map key", "of the table 999, which has no descriptor")
 	})
 }
 
@@ -675,7 +678,7 @@ func authBaseState(t *testing.T) history.Model {
 
 func TestCheckStateAuthValidation(t *testing.T) {
 	base := authBaseState(t)
-	if vs := CheckState(base); len(vs) > 0 {
+	if vs := CheckState(base, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("CheckState on valid auth state reported %v, want none", vs)
 	}
 	adminSum := sha256.Sum256([]byte("admin-seed"))
@@ -777,12 +780,179 @@ func TestCheckStateAuthValidation(t *testing.T) {
 			mutate: func(m history.Model) { m.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 2) },
 			words:  []string{"more than one token_hash record"},
 		},
+		{
+			name:   "undecodable 0x0d role key",
+			mutate: func(m history.Model) { m.Tables[string(slices.Clone(keys.Role.Tag()))] = "v" },
+			words:  []string{"role key", "does not decode"},
+		},
+		{
+			name:   "undecodable 0x0e grant key",
+			mutate: func(m history.Model) { m.Tables[string(append(slices.Clone(keys.Grant.Tag()), "bad"...))] = "v" },
+			words:  []string{"grant key", "does not decode"},
+		},
+		{
+			name:   "undecodable 0x0f token key",
+			mutate: func(m history.Model) { m.Tables[string(slices.Clone(keys.Token.Tag()))] = "v" },
+			words:  []string{"token key", "does not decode"},
+		},
+		{
+			name:   "undecodable 0x11 token_hash key",
+			mutate: func(m history.Model) { m.Tables[string(append(slices.Clone(keys.TokenHash.Tag()), 1))] = "v" },
+			words:  []string{"token_hash key", "does not decode"},
+		},
+		{
+			name: "shared digest across two tokens",
+			mutate: func(m history.Model) {
+				m.Tables[string(keyspace.TokenKey(6))] = authTokenVal(t, "dup", "reader", userSum, 300, false, 0, 1)
+			},
+			words: []string{"shares a digest"},
+		},
+		{
+			name: "swapped 0x11 pointers forward check",
+			mutate: func(m history.Model) {
+				m.Tables[string(keyspace.TokenKey(6))] = authTokenVal(t, "other", "reader", otherSum, 300, false, 0, 1)
+				m.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 6)
+				m.Tables[authTokenHashKey(otherSum)] = authTokenHashVal(t, 5)
+			},
+			words: []string{"points to object 6"},
+		},
+		{
+			name: "swapped 0x11 pointers reverse check",
+			mutate: func(m history.Model) {
+				m.Tables[string(keyspace.TokenKey(6))] = authTokenVal(t, "other", "reader", otherSum, 300, false, 0, 1)
+				m.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 6)
+				m.Tables[authTokenHashKey(otherSum)] = authTokenHashVal(t, 5)
+			},
+			words: []string{"with a different digest"},
+		},
+		{
+			name: "mismatched 0x0e grant key role clause",
+			mutate: func(m history.Model) {
+				m.Tables[authGrantKey("reader", byte(catalog.GrantTargetTable), "public.things", "SELECT")] =
+					authGrantVal(t, "other", "SELECT", internalv1.GrantTargetKind_GRANT_TARGET_KIND_TABLE, "public", "things")
+			},
+			words: []string{"grant key", "does not match its value"},
+		},
+		{
+			name: "mismatched 0x0e grant key target kind",
+			mutate: func(m history.Model) {
+				m.Tables[authGrantKey("reader", byte(catalog.GrantTargetTable), "public.things", "SELECT")] =
+					authGrantVal(t, "reader", "SELECT", internalv1.GrantTargetKind_GRANT_TARGET_KIND_STREAM, "public", "things")
+			},
+			words: []string{"grant key", "does not match its value"},
+		},
+		{
+			name: "unresolved 0x0e schema grant",
+			mutate: func(m history.Model) {
+				m.Tables[authGrantKey("reader", byte(catalog.GrantTargetSchema), "missing_schema", "CREATE")] =
+					authGrantVal(t, "reader", "CREATE", internalv1.GrantTargetKind_GRANT_TARGET_KIND_SCHEMA, "missing_schema", "")
+			},
+			words: []string{"missing_schema", "does not resolve"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m := history.Model{Tables: maps.Clone(base.Tables)}
 			tc.mutate(m)
-			stateReports(t, CheckState(m), tc.words...)
+			stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), tc.words...)
 		})
+	}
+}
+
+func TestAuthMutationsDecodedAndChecked(t *testing.T) {
+	sum := sha256.Sum256([]byte("tok-secret"))
+	tokKey := keyspace.TokenKey(7)
+	tokVal := []byte(authTokenVal(t, "app", "reader", sum, 100, false, 0, 1))
+	m := txmodel.NewModel(sqlmodel.AuthTenantLayout())
+
+	putCh, err := m.Decode(logentry.Entry{Mutations: []logentry.Mutation{logentry.TablePut{Key: tokKey, Value: tokVal}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(putCh.Auth) != 1 || putCh.Auth[0].Deleted || putCh.NoDataOrCatalogEffects() {
+		t.Fatalf("Decode(token put): auth=%+v noEffects=%t, want 1 put and noEffects=false", putCh.Auth, putCh.NoDataOrCatalogEffects())
+	}
+	delCh, err := m.Decode(logentry.Entry{Mutations: []logentry.Mutation{logentry.TableDelete{Key: tokKey}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delCh.Auth) != 1 || !delCh.Auth[0].Deleted || delCh.NoDataOrCatalogEffects() {
+		t.Fatalf("Decode(token delete): auth=%+v noEffects=%t, want 1 delete and noEffects=false", delCh.Auth, delCh.NoDataOrCatalogEffects())
+	}
+
+	// CheckRowWrites reports TX-2 for unexplained auth put and delete.
+	b := txmodel.NewBatchRun(txmodel.BatchRunConfig{
+		Model:        m,
+		Changes:      nil,
+		EventHist:    nil,
+		Tenant:       "",
+		SharedTables: nil,
+		IDs:          nil,
+		Numbers:      nil,
+		Recorded:     nil,
+		MissingName:  nil,
+		EmitFails:    nil,
+		EmitResult:   nil,
+		DLQFails:     nil,
+	})
+	var putVs, delVs []string
+	txmodel.CheckRowWrites(b, putCh, func(inv, format string, _ ...any) {
+		if inv == "TX-2" && strings.Contains(format, "writes the auth key") {
+			putVs = append(putVs, format)
+		}
+	})
+	if len(putVs) != 1 {
+		t.Fatalf("CheckRowWrites(token put) = %v, want 1 TX-2 violation", putVs)
+	}
+	txmodel.CheckRowWrites(b, delCh, func(inv, format string, _ ...any) {
+		if inv == "TX-2" && strings.Contains(format, "deletes the auth key") {
+			delVs = append(delVs, format)
+		}
+	})
+	if len(delVs) != 1 {
+		t.Fatalf("CheckRowWrites(token delete) = %v, want 1 TX-2 violation", delVs)
+	}
+
+	// Unmarked entries: accept exactly one bootstrap admin entry on AuthTenantLayout,
+	// reject it on DefaultTenantLayout, reject a second one, and reject non-bootstrap writes.
+	enc := func(lsn logentry.LSN, muts ...logentry.Mutation) history.Commit {
+		data, err := logentry.EncodeEntry(logentry.Entry{Mutations: muts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return history.Commit{LSN: lsn, Data: data}
+	}
+	adminSum := sha256.Sum256([]byte("boot-admin"))
+	bootMuts := []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.TokenKey(2), Value: []byte(authTokenVal(t, "admin", "admin", adminSum, 10, false, 0, 1))},
+		logentry.TablePut{Key: []byte(authTokenHashKey(adminSum)), Value: []byte(authTokenHashVal(t, 2))},
+	}
+	c, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...)}, nil, nil, nil, sqlmodel.AuthTenantLayout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := c.Violations(); len(vs) != 0 {
+		t.Fatalf("single bootstrap entry on AuthTenantLayout reported %v, want none", vs)
+	}
+	cDef, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...)}, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := cDef.Violations(); len(vs) != 1 || vs[0].Invariant != "TX-2" {
+		t.Fatalf("bootstrap entry on DefaultTenantLayout reported %v, want 1 TX-2", vs)
+	}
+	cDup, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...), enc(2, bootMuts...)}, nil, nil, nil, sqlmodel.AuthTenantLayout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := cDup.Violations(); len(vs) != 1 || vs[0].Invariant != "TX-2" {
+		t.Fatalf("duplicate bootstrap entry reported %v, want 1 TX-2", vs)
+	}
+	cUnexp, err := CheckRunTransactions(nil, []history.Commit{enc(1, logentry.TablePut{Key: tokKey, Value: tokVal})}, nil, nil, nil, sqlmodel.AuthTenantLayout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := cUnexp.Violations(); len(vs) != 1 || vs[0].Invariant != "TX-2" {
+		t.Fatalf("unmarked token put reported %v, want 1 TX-2", vs)
 	}
 }

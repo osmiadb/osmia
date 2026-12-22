@@ -61,7 +61,7 @@ func TestProjectValueMovesFieldsByTheirIDs(t *testing.T) {
 // catalogs a transaction can have bound its statements against: the state
 // before each rename after the start of the transaction, from the latest.
 func TestRenameSnapshotsFollowTheRenamesAfterTheStart(t *testing.T) {
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	if err := m.Apply(1, txmodel.NewEntryChanges(), []sqlmodel.Rename{{LSN: 2, From: "x", To: "y"}, {LSN: 5, From: "a", To: "b"}, {LSN: 5, From: "c", To: "e"}, {LSN: 6, From: "b", To: "a"}, {LSN: 7, From: "c", To: "d"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 	}
 	after := before.Clone()
 	after.Columns[1].Name = "d"
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
 		"b": {{LSN: 1, Table: before, Rows: nil}, {LSN: 5, Table: nil, Rows: nil}},
 		"a": {{LSN: 5, Table: after, Rows: nil}},
@@ -131,7 +131,7 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 	}
 	after := before.Clone()
 	after.Columns[1].Name = "d"
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	row := []history.Value{history.Int64Value(2), history.Int64Value(10)}
 	applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{
 		"b": {{LSN: 1, Table: before, Rows: [][]history.Value{row}}, {LSN: 5, Table: nil, Rows: nil}},
@@ -166,7 +166,7 @@ func TestRenamedStepsAndCheckEntryAsWithStepParamsAndDynamicSQL(t *testing.T) {
 		tables:    tablecheck.NewTracker(),
 		streams:   streamcheck.NewChecker(),
 		consumers: consumercheck.NewChecker(),
-		fences:    fencecheck.NewChecker(),
+		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
 		schedules: schedulecheck.NewChecker(),
 	}
 	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
@@ -305,7 +305,7 @@ const evTestID catalog.ObjectID = 50
 // the object of the changes name from the LSN 1 on, and the table alt_lnk.
 func eventsBatch(t *testing.T, name string, d sqlmodel.EventDef) *txmodel.BatchRun {
 	t.Helper()
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	lnk := catalog.NewTable(altEvLinkID)
 	lnk.Columns = []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "w", Type: types.Of(types.String)}}
 	lnk.MaxColumnID, lnk.PrimaryKey = 2, catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
@@ -857,7 +857,7 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 		{name: "over max_size_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_size_per_tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &TxChecker{model: txmodel.NewModel(), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
+			c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()), schedules: schedulecheck.NewChecker()}
 			c.ddl.History().Seed("alt_ev_cap", 1, d)
 			c.ddl.CheckEventLimits(heldBytesView{StreamView: &c.streams, all: tc.all, tenant: tc.ofTenant}, &c.findings, 3, slices.Values([]checkcore.StreamEventView{ce}))
 			switch {
@@ -889,7 +889,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	m := txmodel.NewModel()
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
 	applyTableFixture(t, m, 1, "t", tbl)
 	nullable, err := types.NullableOf(types.Of(types.Int64))
 	if err != nil {
@@ -900,7 +900,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
 		ddl.History().Seed(name, 1, sqlmodel.EventDef{Stream: &catalog.Stream{ID: id, Schema: schema}})
 	}
-	c := &TxChecker{model: m, ddl: ddl, idem: idempotency.NewTracker(0), probes: probecheck.NewChecker(0), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(), schedules: schedulecheck.NewChecker()}
+	c := &TxChecker{model: m, ddl: ddl, idem: idempotency.NewTracker(0), probes: probecheck.NewChecker(0), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()), schedules: schedulecheck.NewChecker()}
 	if err := c.streams.Apply(c.streamEnv(), 0, -1, streamcheck.ApplyChanges{
 		StreamNames: map[string]catalog.ObjectID{"ev_a": 20},
 		Streams:     map[catalog.ObjectID]*catalog.Stream{20: {ID: 20, Schema: schema}},

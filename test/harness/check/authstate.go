@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -31,8 +33,62 @@ type authUserToken struct {
 	name      string
 	role      string
 	digestHex string
-	hasExpiry bool
-	expiresAt time.Time
+	expiresAt opt.Val[time.Time]
+}
+
+// isBootstrapAdminAuth reports whether writes is the single bootstrap admin
+// entry: one Token put for the reserved unscoped admin role and its matching
+// TokenHash put, with no deletes or other auth records.
+func isBootstrapAdminAuth(writes []txmodel.AuthWrite) bool {
+	if len(writes) != 2 || writes[0].Deleted || writes[1].Deleted {
+		return false
+	}
+	var (
+		hasTok, hasHash bool
+		tokID           ids.ObjectID
+		tokRec          catalog.TokenRecord
+		hashDigest      [32]byte
+		hashRec         catalog.TokenHashRecord
+	)
+	for _, w := range writes {
+		switch {
+		case bytes.HasPrefix(w.Key, keys.Token.Tag()):
+			if hasTok {
+				return false
+			}
+			id, err := catalog.DecodeTokenKey(w.Key)
+			if err != nil {
+				return false
+			}
+			rec, err := catalog.DecodeTokenRecord(w.Value)
+			if err != nil || !rec.Name.IsReservedAdmin() || rec.Role.String() != "admin" || rec.ExpiresAt.IsSome() {
+				return false
+			}
+			tokID, tokRec, hasTok = id, rec, true
+		case bytes.HasPrefix(w.Key, keys.TokenHash.Tag()):
+			if hasHash {
+				return false
+			}
+			dg, err := catalog.DecodeTokenHashKey(w.Key)
+			if err != nil {
+				return false
+			}
+			hr, err := catalog.DecodeTokenHashRecord(w.Value)
+			if err != nil {
+				return false
+			}
+			hashDigest, hashRec, hasHash = dg.Sum(), hr, true
+		default:
+			return false
+		}
+	}
+	return hasTok && hasHash && hashRec.TokenID == tokID && hashDigest == tokRec.Digest.Sum()
+}
+
+func optTimeEqual(a, b opt.Val[time.Time]) bool {
+	ta, okA := a.Get()
+	tb, okB := b.Get()
+	return okA == okB && (!okA || ta.Equal(tb))
 }
 
 type grantObjectKey struct {
@@ -273,13 +329,11 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 		}
 		rec := tokensByID[id]
 		sum := rec.Digest.Sum()
-		exp, hasExp := rec.ExpiresAt.Get()
 		snap.userTokens = append(snap.userTokens, authUserToken{
 			name:      rec.Name.String(),
 			role:      rec.Role.String(),
 			digestHex: hex.EncodeToString(sum[:]),
-			hasExpiry: hasExp,
-			expiresAt: exp,
+			expiresAt: rec.ExpiresAt,
 		})
 	}
 	slices.Sort(snap.roles)
@@ -387,7 +441,7 @@ func compareAuthSnapshots(a, b authSnapshot) []history.Violation {
 			vs = append(vs, SerialViolation("the user token %q has role %q in the state of the run, and %q in the state after the serial run", name, ta.role, tb.role))
 		case ta.digestHex != tb.digestHex:
 			vs = append(vs, SerialViolation("the user token %q has a different digest in the state of the run than in the state after the serial run", name))
-		case ta.hasExpiry != tb.hasExpiry || (ta.hasExpiry && !ta.expiresAt.Equal(tb.expiresAt)):
+		case !optTimeEqual(ta.expiresAt, tb.expiresAt):
 			vs = append(vs, SerialViolation("the user token %q has a different expires_at in the state of the run than in the state after the serial run", name))
 		}
 	}

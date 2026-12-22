@@ -394,6 +394,7 @@ type consumerWorker struct {
 	w, k      int
 	consumer  string
 	oneTenant string
+	layout    sqlmodel.TenantLayout
 	rng       *rand.Rand
 	life      int
 	rec       *recorder
@@ -431,7 +432,7 @@ type consumerWorker struct {
 //
 // forward, when it is not nil, moves the clock of the server forward by
 // consumerJump, once whatever the number of its calls.
-func runLoadWorkersWithAuth(ctx context.Context, addr string, auth authIdentity, layout sqlmodel.TenantLayout, life int, workers []workload.TxWorker, seed Seed, rec *recorder, forward func()) error {
+func runLoadWorkers(ctx context.Context, addr string, auth authIdentity, layout sqlmodel.TenantLayout, life int, workers []workload.TxWorker, seed Seed, rec *recorder, forward func()) error {
 	errs := make([]error, len(workers)+len(consumerWorkerOf)+1)
 	begin := make(chan struct{})
 	var left atomic.Int64
@@ -441,15 +442,15 @@ func runLoadWorkersWithAuth(ctx context.Context, addr string, auth authIdentity,
 		<-begin
 		switch k := i - len(workers); {
 		case k < 0:
-			errs[i] = sendAllWithAuth(ctx, addr, workers[i].Entry, auth, life, i, workers[i].Ops, rec)
+			errs[i] = sendAll(ctx, addr, workers[i].Entry, auth, life, i, workers[i].Ops, rec)
 			if left.Add(-1) == 0 {
 				loadDone.Store(true)
 			}
 		case k == len(consumerWorkerOf):
-			errs[i] = runPauseControllerWithAuth(ctx, addr, auth, life, len(workers)+1+k, seed, rec, &loadDone)
+			errs[i] = runPauseController(ctx, addr, auth, life, len(workers)+1+k, seed, rec, &loadDone)
 			stop.Store(true)
 		default:
-			errs[i] = runConsumerWorkerWithAuth(ctx, addr, auth, layout, life, len(workers)+1+k, k, seed, rec, &stop, forward)
+			errs[i] = runConsumerWorker(ctx, addr, auth, layout, life, len(workers)+1+k, k, seed, rec, &stop, forward)
 		}
 		return nil
 	})
@@ -457,19 +458,19 @@ func runLoadWorkersWithAuth(ctx context.Context, addr string, auth authIdentity,
 	if err := errors.Join(append(errs, calls.Wait())...); err != nil {
 		return err
 	}
-	return reconcileUnsettledWithAuth(ctx, addr, auth, life, len(workers)+1+slices.IndexFunc(consumerWorkerOf, func(s consumerWorkerSpec) bool { return s.unsettled }), rec)
+	return reconcileUnsettled(ctx, addr, auth, life, len(workers)+1+slices.IndexFunc(consumerWorkerOf, func(s consumerWorkerSpec) bool { return s.unsettled }), rec)
 }
 
-// runConsumerWorkerWithAuth runs worker k of the Consumers, the worker w of
-// the history, until stop is set and no delivery came for consumerQuiet.
-func runConsumerWorkerWithAuth(ctx context.Context, addr string, auth authIdentity, layout sqlmodel.TenantLayout, life, w, k int, seed Seed, rec *recorder, stop *atomic.Bool, forward func()) error {
-	client, err := newServerClientWithAuth(addr, history.EntryGRPC, auth)
+// runConsumerWorker runs worker k of the Consumers, the worker w of the
+// history, until stop is set and no delivery came for consumerQuiet.
+func runConsumerWorker(ctx context.Context, addr string, auth authIdentity, layout sqlmodel.TenantLayout, life, w, k int, seed Seed, rec *recorder, stop *atomic.Bool, forward func()) error {
+	client, err := newServerClient(addr, history.EntryGRPC, auth)
 	if err != nil {
 		return err
 	}
 	defer client.close()
 	cw := &consumerWorker{
-		w: w, k: k, consumer: consumerWorkerOf[k].target, oneTenant: consumerWorkerOf[k].oneTenant, rng: seed.Rand(workload.StreamConsumerWorkers + uint64(k)), life: life, rec: rec, client: client,
+		w: w, k: k, consumer: consumerWorkerOf[k].target, oneTenant: consumerWorkerOf[k].oneTenant, layout: layout, rng: seed.Rand(workload.StreamConsumerWorkers + uint64(k)), life: life, rec: rec, client: client,
 		markers: consumerMarkers + int64(k)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
 		probe: k == consumerProbeWorker && life == 0 && seed.Rand(workload.StreamRedriveProbe).IntN(redriveProbeOneIn) == 0,
 	}
@@ -477,7 +478,7 @@ func runConsumerWorkerWithAuth(ctx context.Context, addr string, auth authIdenti
 		if life > 0 {
 			return nil
 		}
-		return cw.limitProbeFor(ctx, layout)
+		return cw.limitProbe(ctx)
 	}
 	if consumerWorkerOf[k].unsettled {
 		return cw.unsettledProbe(ctx, stop)
@@ -827,15 +828,15 @@ const (
 // with its namespace, as the metadata of an error names it.
 func publicName(name string) string { return "public." + name }
 
-// probeTenants returns three tenants on one shard, which no other request
-// of a run names: the tenants of the probes of the limits.
-func probeTenantsFor(layout sqlmodel.TenantLayout) [3]string {
+// probeTenants returns three tenants on one shard under layout, which no
+// other request of a run names: the tenants of the probes of the limits.
+func probeTenants(layout sqlmodel.TenantLayout) [3]string {
 	sm := shardmap.Default()
 	var out [3]string
-	shard := sm.ShardForTenant(layout.PrimaryTypeID(), "cap-0")
+	shard := sm.ShardForTenant(layout.Base(), "cap-0")
 	n := 0
 	for i := 0; n < len(out); i++ {
-		if tn := fmt.Sprintf("cap-%d", i); sm.ShardForTenant(layout.PrimaryTypeID(), tn) == shard {
+		if tn := fmt.Sprintf("cap-%d", i); sm.ShardForTenant(layout.Base(), tn) == shard {
 			out[n] = tn
 			n++
 		}
@@ -843,8 +844,24 @@ func probeTenantsFor(layout sqlmodel.TenantLayout) [3]string {
 	return out
 }
 
-func (cw *consumerWorker) limitProbeFor(ctx context.Context, layout sqlmodel.TenantLayout) error {
-	ts := probeTenantsFor(layout)
+// limitProbe sends the probes of the limits of ev_qcap and ev_scap, with
+// the tenants a, b, and c of probeTenants on one shard, in the first life
+// of a run, and records each step (ProbeRecord): an EMIT of a that passes
+// max_size_per_tenant, and one of c that passes max_size, after b filled
+// the shard, fail with TENANT_QUOTA_EXCEEDED and BUFFER_FULL of the Queue,
+// and with the objectType QUEUE and the objectName ev_qcap. An ACK and a
+// TERM of the delivery of an event of a, which the worker takes with a
+// stream of Consume of a alone, make room for an EMIT of a at once (EV-9).
+// A REDRIVE of the DLQ of a then passes max_size_per_tenant, and after the
+// events of a and b leave, and b and c fill the shard again, max_size: the
+// REDRIVEs fail with the same reasons. The same EMITs to ev_scap fail with
+// the objectType STREAM. Extend of a scheduled event of ev_scap with VISIBLE
+// AFTER succeeds, twice, and of one with VISIBLE AT fails with
+// RECEIPT_INVALID. A step whose failure says nothing of the limits
+// (workload.ProbeOutcome), as when a fault cuts the connection, ends the probes.
+// The worker then deletes the events of the probes.
+func (cw *consumerWorker) limitProbe(ctx context.Context) error {
+	ts := probeTenants(cw.layout)
 	a, b, c := ts[0], ts[1], ts[2]
 	pad := strings.Repeat("p", probePad)
 	emit := func(target string) history.Step {

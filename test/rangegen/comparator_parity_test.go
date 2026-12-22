@@ -211,7 +211,7 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 		t.Fatalf("engine mixed DO UPDATE rows = %v, want u1=10 and i1>10", resMixed[0].Rows)
 	}
 	// Mirror the engine run in sqlmodel using the engine's actual returned n for i1.
-	catSeq := sqlmodel.NewCatalog()
+	catSeq := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	tblSeq := catalog.NewTable(1)
 	colK, _ := tblSeq.AddColumn("k", types.Of(types.String))
 	_, _ = tblSeq.AddColumn("n", types.Of(types.Int64))
@@ -309,7 +309,7 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("engine ORDER BY expr: %v", err)
 	}
-	catDoc := sqlmodel.NewCatalog()
+	catDoc := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	tblDoc := catalog.NewTable(2)
 	dk, _ := tblDoc.AddColumn("k", types.Of(types.Int64))
 	mapT, _ := types.MapOf(types.Of(types.String), types.Of(types.Int64))

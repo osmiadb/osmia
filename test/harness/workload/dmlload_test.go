@@ -18,7 +18,7 @@ import (
 
 func dmlTestState(t *testing.T, l workload.TxLoad) *sqlmodel.State {
 	t.Helper()
-	cat := sqlmodel.NewCatalog()
+	cat := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	tenType := types.NominalOf(
 		types.NominalTarget{ID: ids.ObjectID(sqlmodel.TenantType), Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true},
 		types.Of(types.String),
@@ -132,7 +132,7 @@ func dmlTestState(t *testing.T, l workload.TxLoad) *sqlmodel.State {
 }
 
 func TestDMLBlindspotOpsEvaluateInSQLModel(t *testing.T) {
-	l, p := workload.NewTxLoadWithPlanner(7)
+	l, p := workload.NewTxLoadWithPlanner(7, sqlmodel.DefaultTenantLayout())
 	isolated := workload.TxLoad{
 		Tables:       l.Tables,
 		TenantTables: l.TenantTables,

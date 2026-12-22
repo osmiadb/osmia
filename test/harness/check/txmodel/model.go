@@ -112,15 +112,15 @@ func (v *TableVersion) Keyed(tn string) []sqlmodel.Row {
 	if v.seen == nil {
 		v.seen = map[string][]sqlmodel.Row{}
 	}
-	out := v.rowsOfFor(v.layout, tn)
+	out := v.rowsOf(v.layout, tn)
 	v.seen[tn] = out
 	return out
 }
 
-func (v *TableVersion) rowsOfFor(layout sqlmodel.TenantLayout, tn string) []sqlmodel.Row {
+func (v *TableVersion) rowsOf(layout sqlmodel.TenantLayout, tn string) []sqlmodel.Row {
 	var out []sqlmodel.Row
 	for _, row := range v.Rows {
-		if tn != "" && !rowTenantIsFor(layout, v.Table, row, tn) {
+		if tn != "" && !rowTenantIs(layout, v.Table, row, tn) {
 			continue
 		}
 		key, err := sqlmodel.RowKey(v.Table, row)
@@ -133,13 +133,8 @@ func (v *TableVersion) rowsOfFor(layout sqlmodel.TenantLayout, tn string) []sqlm
 	return out
 }
 
-// NewModel returns an empty Model under DefaultTenantLayout.
-func NewModel() *Model {
-	return NewModelFor(sqlmodel.DefaultTenantLayout())
-}
-
-// NewModelFor returns an empty Model under layout.
-func NewModelFor(layout sqlmodel.TenantLayout) *Model {
+// NewModel returns an empty Model under layout.
+func NewModel(layout sqlmodel.TenantLayout) *Model {
 	return &Model{
 		layout:    layout,
 		tables:    map[catalog.ObjectID]*catalog.Table{},
@@ -157,7 +152,7 @@ func NewModelFor(layout sqlmodel.TenantLayout) *Model {
 		linkedTo:  map[catalog.ObjectID]map[catalog.ObjectID]bool{},
 		named:     map[catalog.ObjectID]map[string]bool{},
 		ids:       map[string]map[catalog.ObjectID]bool{},
-		cat:       sqlmodel.NewCatalogFor(layout),
+		cat:       sqlmodel.NewCatalog(layout),
 	}
 }
 
@@ -248,6 +243,15 @@ func (m *Model) removeRow(id catalog.ObjectID, key string) {
 	}
 }
 
+// AuthWrite records one write or delete of an auth catalog key (0x0d..0x11).
+//
+//exhaustruct:enforce
+type AuthWrite struct {
+	Key     []byte
+	Value   []byte
+	Deleted bool
+}
+
 // EntryChanges are the changes of one entry to the catalog and the rows.
 //
 //exhaustruct:enforce
@@ -336,6 +340,9 @@ type EntryChanges struct {
 	// EMIT ASYNC INTO and of the state of the operational controls, and the
 	// ranges of the keys of those events, in the order of the entry.
 	Outbox []logentry.Mutation
+	// Auth holds the writes and the deletes of auth catalog keys (0x0d..0x11),
+	// in the order of the entry.
+	Auth []AuthWrite
 }
 
 // DecodedCommit is a commit as the first pass decodes it: the entry, its
@@ -388,6 +395,7 @@ func NewEntryChanges() *EntryChanges {
 		ScheduleNames:  map[string]catalog.ObjectID{},
 		SchedState:     nil,
 		Outbox:         nil,
+		Auth:           nil,
 	}
 }
 
@@ -478,8 +486,7 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			case checkcore.IsOutboxKey(eff.Key):
 				ch.Outbox = append(ch.Outbox, eff)
 			case checkcore.IsAuthKey(eff.Key):
-				// Auth catalog records are validated strictly by decodeAuthState
-				// and compared logically across serial runs.
+				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: eff.Value, Deleted: false})
 			default:
 				ch.Other = append(ch.Other, eff.Key)
 			}
@@ -504,6 +511,7 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.Outbox = append(ch.Outbox, eff)
 				continue
 			case checkcore.IsAuthKey(eff.Key):
+				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: nil, Deleted: true})
 				continue
 			case IsEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.Entries[string(eff.Key)] = false
@@ -657,7 +665,7 @@ func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 		len(ch.Ranges) == 0 && len(ch.Entries) == 0 &&
 		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
 		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
-		len(ch.Outbox) == 0
+		len(ch.Outbox) == 0 && len(ch.Auth) == 0
 }
 
 // Apply applies the changes ch of the entry at lsn to m, records eventRenames

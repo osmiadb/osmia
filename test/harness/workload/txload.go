@@ -216,26 +216,16 @@ type Planner struct {
 	PageChains int
 }
 
-// newTxLoad returns the load that seed decides.
-func NewTxLoad(seed uint64) TxLoad {
-	return NewTxLoadFor(seed, sqlmodel.DefaultTenantLayout())
-}
-
-// NewTxLoadFor returns the load that seed decides under layout.
-func NewTxLoadFor(seed uint64, layout sqlmodel.TenantLayout) TxLoad {
-	l, _ := NewTxLoadWithPlannerFor(seed, layout)
+// NewTxLoad returns the load that seed decides under layout.
+func NewTxLoad(seed uint64, layout sqlmodel.TenantLayout) TxLoad {
+	l, _ := NewTxLoadWithPlanner(seed, layout)
 	return l
 }
 
-// newTxLoadWithPlanner builds the load that seed decides and returns the
-// planner so compact scenarios such as newCrashTxLoad can append unique
-// markers and DDL keys without colliding with existing operations.
-func NewTxLoadWithPlanner(seed uint64) (TxLoad, *Planner) {
-	return NewTxLoadWithPlannerFor(seed, sqlmodel.DefaultTenantLayout())
-}
-
-// NewTxLoadWithPlannerFor builds the load and planner under layout.
-func NewTxLoadWithPlannerFor(seed uint64, layout sqlmodel.TenantLayout) (TxLoad, *Planner) {
+// NewTxLoadWithPlanner builds the load that seed decides under layout and
+// returns the planner so compact scenarios such as newCrashTxLoad can append
+// unique markers and DDL keys without colliding with existing operations.
+func NewTxLoadWithPlanner(seed uint64, layout sqlmodel.TenantLayout) (TxLoad, *Planner) {
 	l, p := newBaseTxLoadWithPlanner(seed, layout)
 	AddDMLBlindspotOps(seedRand(seed, StreamDMLBlindspots), p, &l)
 	return l, p
@@ -269,7 +259,7 @@ func newBaseTxLoadWithPlanner(seed uint64, layout sqlmodel.TenantLayout) (TxLoad
 	seenShards := map[ids.ShardID]bool{}
 	for idx := 0; len(p.Tenants) < wantTenants; idx++ {
 		cand := fmt.Sprintf("tenant-%d", idx)
-		sid := shardmap.Default().ShardForTenant(layout.PrimaryTypeID(), cand)
+		sid := shardmap.Default().ShardForTenant(layout.Base(), cand)
 		if seenShards[sid] {
 			continue
 		}
@@ -897,19 +887,16 @@ func (l TxLoad) FinalReads() []TxOp {
 	for _, name := range slices.Concat([]string{TenantMarkerTable}, l.TenantTables) {
 		ops = append(ops, QueryStepOp("", history.Step{SQL: "CROSS TENANT " + SelectAll(name).SQL}))
 	}
-	return slices.Concat(ops, []TxOp{FlipFinalRead()}, l.Types.FinalReads(), ExprFinalReads(), ruleFinalReads(), StreamFinalReads(l.Tenants), AltFinalReads(), ConsumerFinalReads(ConsumerTenantsFor(l.Layout, l.Tenants)), KTFinalReads(), ColumnarFinalReads(), DMLBlindspotFinalReads())
+	return slices.Concat(ops, []TxOp{FlipFinalRead()}, l.Types.FinalReads(), ExprFinalReads(), ruleFinalReads(), StreamFinalReads(l.Tenants), AltFinalReads(), ConsumerFinalReads(ConsumerTenants(l.Layout, l.Tenants)), KTFinalReads(), ColumnarFinalReads(), DMLBlindspotFinalReads())
 }
 
-// tenantOnShardOf returns the first tenant ID prefix-0, prefix-1, and so on
-// that the default shard map places on the Data Shard of the tenant tn.
-func TenantOnShardOf(tn, prefix string) string {
-	return TenantOnShardOfFor(sqlmodel.DefaultTenantLayout(), tn, prefix)
-}
-
-func TenantOnShardOfFor(layout sqlmodel.TenantLayout, tn, prefix string) string {
-	shard := shardmap.Default().ShardForTenant(layout.PrimaryTypeID(), tn)
+// TenantOnShardOf returns the first tenant ID prefix-0, prefix-1, and so on
+// that the default shard map places on the Data Shard of the tenant tn under
+// layout.
+func TenantOnShardOf(layout sqlmodel.TenantLayout, tn, prefix string) string {
+	shard := shardmap.Default().ShardForTenant(layout.Base(), tn)
 	for i := 0; ; i++ {
-		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(layout.PrimaryTypeID(), cand) == shard {
+		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(layout.Base(), cand) == shard {
 			return cand
 		}
 	}

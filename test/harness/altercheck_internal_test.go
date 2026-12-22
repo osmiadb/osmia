@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"slices"
 	"strings"
 	"testing"
@@ -81,7 +82,7 @@ func TestCheckTransactionsFindsNoViolationInTheAlterScript(t *testing.T) {
 	if len(c.Violations()) > 0 {
 		t.Fatalf("CheckTransactions reported %v on the script of ALTER TABLE, want none", c.Violations())
 	}
-	if vs := check.CheckState(layers); len(vs) > 0 {
+	if vs := check.CheckState(layers, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("CheckState reported %v on the state of the script of ALTER TABLE, want none", vs)
 	}
 	last := ops[len(ops)-1]
@@ -607,7 +608,7 @@ func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
 }
 
 func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
-	l := workload.NewTxLoad(1)
+	l := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
 	var (
 		hasCreateDAlty        bool
 		hasBitmapPageStraddle bool
@@ -798,7 +799,7 @@ func TestCheckTransactionsFollowsTheEventsScript(t *testing.T) {
 	if len(c.Violations()) > 0 {
 		t.Fatalf("CheckTransactions reported %v on the script of the changes of the events, want none", c.Violations())
 	}
-	if vs := check.CheckState(layers); len(vs) > 0 {
+	if vs := check.CheckState(layers, sqlmodel.DefaultTenantLayout()); len(vs) > 0 {
 		t.Fatalf("CheckState reported %v on the state of the script, want none", vs)
 	}
 	if c.Scenes()[check.SceneEventsOriginRead] < 1 || c.Scenes()[check.SceneEventsScheduledOrigin] < 2 || c.Scenes()[check.SceneEventsDroppedHidden] < 1 {
@@ -1005,7 +1006,7 @@ func TestAReadOfOneEventCommitsAcrossAnEmit(t *testing.T) {
 // Stream while the Transaction runs, and a read of every event would
 // conflict with their EMITs.
 func TestEventsPlanReadsOneEventInItsTransactions(t *testing.T) {
-	l := workload.NewTxLoad(1)
+	l := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
 	reads := 0
 	var visit func(op workload.TxOp, inTx bool)
 	visit = func(op workload.TxOp, inTx bool) {
@@ -1064,7 +1065,7 @@ func TestEventsPlanReadsOneEventInItsTransactions(t *testing.T) {
 // plan, an EMIT over each lowered limit, and a Transaction of each kind
 // across a change of the events.
 func TestEventsPlanCoversEachChange(t *testing.T) {
-	l := workload.NewTxLoad(1)
+	l := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
 	actions := map[string]bool{}
 	straddles := map[string]bool{}
 	failures := map[string]bool{}

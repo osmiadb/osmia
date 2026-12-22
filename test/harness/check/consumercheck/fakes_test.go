@@ -205,7 +205,7 @@ type fakeModelView struct {
 }
 
 func newFakeModelView() *fakeModelView {
-	return &fakeModelView{cat: sqlmodel.NewCatalog(), rows: map[string][][]history.Value{}}
+	return &fakeModelView{cat: sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout()), rows: map[string][][]history.Value{}}
 }
 
 func (m *fakeModelView) CatalogClone() *sqlmodel.Catalog   { return m.cat.Clone() }

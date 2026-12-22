@@ -370,12 +370,6 @@ func describeRowDiff(aName string, a []string, bName string, b []string) string 
 }
 
 // CheckSerialState checks TX-3 on the state after a serial run under
-// DefaultTenantLayout.
-func CheckSerialState(state, serial history.Model) []history.Violation {
-	return CheckSerialStateFor(state, serial, sqlmodel.DefaultTenantLayout())
-}
-
-// CheckSerialStateFor checks TX-3 on the state after a serial run under
 // layout. state is the content of the Table / State layer of the run at its
 // last stop, and serial that of the server of the serial run at its stop. The
 // two states have the same tables in the namespace public, by their names,
@@ -390,9 +384,9 @@ func CheckSerialState(state, serial history.Model) []history.Violation {
 // of the events of the Streams, which hold the times of their commits, and the
 // records of the idempotency keys: the serial run sends no key, and a record
 // holds leader times.
-func CheckSerialStateFor(state, serial history.Model, layout sqlmodel.TenantLayout) []history.Violation {
-	a, _ := decodeStateFor(state, layout)
-	b, _ := decodeStateFor(serial, layout)
+func CheckSerialState(state, serial history.Model, layout sqlmodel.TenantLayout) []history.Violation {
+	a, _ := decodeState(state, layout)
+	b, _ := decodeState(serial, layout)
 	var vs []history.Violation
 	authA, avsA := decodeAuthState(state, func(f string, args ...any) history.Violation {
 		return SerialViolation("in the state of the run: "+f, args...)

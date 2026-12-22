@@ -804,7 +804,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			if ev.HasTenant {
 				// The checks name a tenant by its tenant ref, as the
 				// requests do.
-				ev.Tenant = env.History.TenantLayout.Ref(uint64(ev.TenantTypeID), ev.Tenant)
+				ev.Tenant = env.History.TenantLayout.Ref(ev.TenantTypeID, ev.Tenant)
 			}
 			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: uint64(a.Position) + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
 			appended = append(appended, ce)

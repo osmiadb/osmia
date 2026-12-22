@@ -13,7 +13,7 @@ import (
 // interactive transactions, and paginated interactive transactions so invalid
 // field combinations cannot compile.
 type TxOp struct {
-	// Tenant is the tenant of the request as a tenant ref (sqlmodel.TenantRef),
+	// Tenant is the tenant of the request as a tenant ref (TenantLayout.Ref),
 	// or "" for none.
 	Tenant string
 	// FenceToken is the fence_token of the request, or "" for none.

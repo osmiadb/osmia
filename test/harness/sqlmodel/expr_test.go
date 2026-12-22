@@ -34,7 +34,7 @@ func exState(t *testing.T) *sqlmodel.State {
 	if err := tbl.SetPrimaryKey("ex_pk", []catalog.ColumnID{tbl.Columns[0].ID}); err != nil {
 		t.Fatal(err)
 	}
-	c := sqlmodel.NewCatalog()
+	c := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := c.PutTable("ex", tbl); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestArrayEqualityUsesThreeValuedLogic(t *testing.T) {
 	if err := tbl.SetPrimaryKey("arr_eq_pk", []catalog.ColumnID{tbl.Columns[0].ID}); err != nil {
 		t.Fatal(err)
 	}
-	cat := sqlmodel.NewCatalog()
+	cat := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	if err := cat.PutTable("arr_eq", tbl); err != nil {
 		t.Fatal(err)
 	}

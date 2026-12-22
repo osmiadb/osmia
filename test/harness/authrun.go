@@ -157,10 +157,10 @@ func authFenceOp(seed Seed) (workload.TxOp, error) {
 // authSmokeRun builds a clean-stop authenticated mixed-tenant run suitable for
 // serial equivalence verification. Fencing happens on life 2 after life 1's
 // CROSS TENANT CLI checks so dlqCLI sees no fenced tenant while the live 0x1e
-// fence still persists at final stop for CheckSerialStateFor.
+// fence still persists at final stop for CheckSerialState.
 func authSmokeRun(seed Seed, defects []string) (serverRun, error) {
 	layout := sqlmodel.AuthTenantLayout()
-	plan := workload.NewTxLoadFor(uint64(seed), layout)
+	plan := workload.NewTxLoad(uint64(seed), layout)
 	fenceOp, err := authFenceOp(seed)
 	if err != nil {
 		return serverRun{}, err
@@ -185,7 +185,7 @@ func authSmokeRun(seed Seed, defects []string) (serverRun, error) {
 				s.violate(history.Violation{Check: history.CheckNameHistory, Invariant: "AU-1", Message: err.Error()})
 				return nil
 			}
-			if _, err := readMetricsWithAuth(ctx, s.addr, s.auth); err != nil {
+			if _, err := readMetrics(ctx, s.addr, s.auth); err != nil {
 				return fmt.Errorf("authorized /metrics scrape in auth run: %w", err)
 			}
 			ops := []workload.TxOp{
@@ -225,7 +225,7 @@ func authSmokeRun(seed Seed, defects []string) (serverRun, error) {
 					},
 				},
 			}
-			return sendAllWithAuth(ctx, s.addr, history.EntryGRPC, s.auth, life, s.worker, ops, s.rec)
+			return sendAll(ctx, s.addr, history.EntryGRPC, s.auth, life, s.worker, ops, s.rec)
 		},
 		reads: func() []workload.TxOp {
 			readsCall++
@@ -246,7 +246,7 @@ func authSmokeRun(seed Seed, defects []string) (serverRun, error) {
 // with SIGKILL mid-load and verifies WAL replay on life 1.
 func authKillReplayRun(seed Seed, defects []string) serverRun {
 	layout := sqlmodel.AuthTenantLayout()
-	plan := workload.NewTxLoadFor(uint64(seed), layout)
+	plan := workload.NewTxLoad(uint64(seed), layout)
 	total := txLoadEvents(plan)
 	setupEvents := 2 * len(plan.Setup)
 	killAt := setupEvents + max(20, (total-setupEvents)/2)

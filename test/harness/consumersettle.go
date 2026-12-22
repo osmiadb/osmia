@@ -75,7 +75,7 @@ func (cw *consumerWorker) settle(ctx context.Context, msg *osmiav1.DeliveredMess
 			case history.SettleAck:
 				cw.acked[ackKey(s.Receipt)]++
 			case history.SettleTerm:
-				cw.termed[tenantOfReceipt(s.Receipt)]++
+				cw.termed[tenantOfReceipt(cw.layout, s.Receipt)]++
 			}
 		}
 	} else {
@@ -115,9 +115,9 @@ func ackKey(receipt string) string {
 	return fmt.Sprintf("%s/%d", check.EventIDText(r.EventID), r.SeekEpoch)
 }
 
-// tenantOfReceipt returns the tenant ID of the event of a receipt, or "" for
-// an event of no tenant or a receipt that does not decode.
-func tenantOfReceipt(receipt string) string {
+// tenantOfReceipt returns the tenant ref of the event of a receipt under
+// layout, or "" for an event of no tenant or a receipt that does not decode.
+func tenantOfReceipt(layout sqlmodel.TenantLayout, receipt string) string {
 	r, err := streamkey.DecodeReceipt(receipt)
 	if err != nil {
 		return ""
@@ -126,7 +126,7 @@ func tenantOfReceipt(receipt string) string {
 	if !has {
 		return ""
 	}
-	return sqlmodel.TenantRef(uint64(r.Tenant.TypeID()), tn)
+	return layout.Ref(r.Tenant.TypeID(), tn)
 }
 
 // settleBatch settles the delivery msg in a transaction of the method

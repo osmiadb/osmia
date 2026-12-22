@@ -7,14 +7,15 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
 func TestNewTxLoadIsDeterministic(t *testing.T) {
-	first := workload.NewTxLoad(1)
-	second := workload.NewTxLoad(1)
+	first := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
+	second := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
 	if !reflect.DeepEqual(first.Tables, second.Tables) || !reflect.DeepEqual(first.Tenants, second.Tenants) {
 		t.Fatalf("NewTxLoad(1) tables/tenants differed across calls")
 	}

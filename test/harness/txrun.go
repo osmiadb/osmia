@@ -131,7 +131,7 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 // committed entry. Then checkServerRun also checks the state of that
 // checkpoint, and with serial, it runs the serial run. ends is what the
 // lives did.
-func checkServerRunFor(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout) (err error) {
+func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout) (err error) {
 	var ops []history.Op
 	var tc *check.TxChecker
 	defer func() {
@@ -179,7 +179,7 @@ func checkServerRunFor(ctx context.Context, dir, dataDir string, res *Result, cl
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err = check.CheckRunTransactionsFor(ops, res.Commits, shardOf, res.Consumes, res.SpaceWindows, layout)
+	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, res.Consumes, res.SpaceWindows, layout)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}
@@ -225,9 +225,9 @@ func checkServerRunFor(ctx context.Context, dir, dataDir string, res *Result, cl
 			res.Layers = merged
 			res.Violations = append(res.Violations, mergeVs...)
 			res.Live = liveStates[shardmap.GlobalID]
-			res.Violations = append(res.Violations, check.CheckStateFor(res.Layers, layout)...)
+			res.Violations = append(res.Violations, check.CheckState(res.Layers, layout)...)
 			if serial {
-				sv, err := checkSerialFor(ctx, filepath.Join(dir, "serial"), tc, res.Layers, authSeed, auth, layout)
+				sv, err := checkSerial(ctx, filepath.Join(dir, "serial"), tc, res.Layers, authSeed, auth, layout)
 				if err != nil {
 					return err
 				}
@@ -345,11 +345,7 @@ func serverArgs(dataDir string) []string {
 // the output of the server in dir. The server has the small thresholds of
 // the test-only build, and keeps the segments that its WAL removes in the
 // directory removedWALDir of dir.
-func runServerLife(ctx context.Context, dir string, i int, dataDir string, load func(addr string) error) (check.Stop, error) {
-	return runServerLifeWithAuth(ctx, dir, i, dataDir, opt.None[uint64](), load)
-}
-
-func runServerLifeWithAuth(ctx context.Context, dir string, i int, dataDir string, authSeed opt.Val[uint64], load func(addr string) error) (check.Stop, error) {
+func runServerLife(ctx context.Context, dir string, i int, dataDir string, authSeed opt.Val[uint64], load func(addr string) error) (check.Stop, error) {
 	keep := filepath.Join(dir, removedWALDir)
 	if err := os.MkdirAll(keep, 0o755); err != nil {
 		return check.Stop{}, fmt.Errorf("life %d: make the directory of the removed WAL segments: %w", i, err)

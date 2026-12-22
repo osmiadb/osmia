@@ -59,9 +59,10 @@
 //     (unless carrying a non-empty bounded resume map into the next
 //     contiguous chunk), pass completion, NeedsPass restart, and OCC abort or
 //     BuildAgain.
-//   - shardRetire calls SyncDrops before scanning each shard so dropped
-//     Streams, Queues, Consumers, and Schedules propagate with retry even
-//     without subsequent writes.
+//   - shardRetire calls SyncDrops before scanning each shard (unless the
+//     clock fault drop_sync_hold is on) so dropped Streams, Queues,
+//     Consumers, and Schedules propagate with retry even without subsequent
+//     writes.
 //   - The erase task ("stream rewrite") receives notifications through
 //     Task.Wake (via both ScheduleErase and WakeErase) so stamps arriving
 //     mid-step re-arm the task instead of being dropped; eraseDirty covers
@@ -111,10 +112,17 @@ const (
 	noTransition = math.MaxInt64
 )
 
-const faultPromotionHold = "promotion_hold"
+const (
+	faultPromotionHold = "promotion_hold"
+	faultDropSyncHold  = testport.DropSyncHold
+)
 
 func promotionHeld() bool {
 	return testport.Enabled && testport.Fault(testport.Clock, faultPromotionHold)
+}
+
+func dropSyncHeld() bool {
+	return testport.Enabled && testport.Fault(testport.Clock, faultDropSyncHold)
 }
 
 var errEnough = errors.New("the scan read enough keys")
@@ -656,8 +664,10 @@ func (r *Runner) shardRetire(ctx context.Context, st *shardState) (bool, error) 
 		st.held.Store(nil)
 		return false, nil
 	}
-	if err := r.syncDrops(ctx, sh.ID); err != nil {
-		return false, err
+	if !dropSyncHeld() {
+		if err := r.syncDrops(ctx, sh.ID); err != nil {
+			return false, err
+		}
 	}
 	if err := sh.WaitApplied(ctx); err != nil {
 		return false, err

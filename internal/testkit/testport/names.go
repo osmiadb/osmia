@@ -15,6 +15,7 @@ const (
 	IdempotencyRemovalTurn = "idempotency_removal_turn"
 	DeliveryExpiryHold     = "delivery_expiry_hold"
 	PromotionHold          = "promotion_hold"
+	DropSyncHold           = "drop_sync_hold"
 
 	// The disk faults.
 	SyncStall          = "stall"

@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -239,7 +240,7 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 		Record: recording, Marks: filepath.Join(sockets, "marks.sock"),
 	}
 	var ctl *controlSocket
-	if len(defects) > 0 {
+	if smallThresholds || len(defects) > 0 {
 		ctl, err = listenControl()
 		if err != nil {
 			return nil, nil, err
@@ -264,9 +265,16 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 				return nil
 			}
 		}
+		var beforeTail func() error
+		if smallThresholds {
+			beforeTail = func() error {
+				_, ferr := p.control.do(controlRequest{Op: "fault", Kind: "clock", Name: testport.DropSyncHold, On: true})
+				return ferr
+			}
+		}
 		var tenants []string
 		var cMarks []consumeMark
-		tenants, cMarks, loadErr = recordServerLoad(ctx, p.addr, spec.Marks, s, smallThresholds, sc.rec, afterSetup)
+		tenants, cMarks, loadErr = recordServerLoad(ctx, p.addr, spec.Marks, s, smallThresholds, sc.rec, afterSetup, beforeTail)
 		sc.tenants = tenants
 		sc.consumeMarks = cMarks
 	}
@@ -356,8 +364,9 @@ func precomputeMaxLeaderTimes(commits []history.Commit) []time.Time {
 
 // recordServerLoad runs the load of the crash scenario of the seed s on the
 // server at addr, and records the history in rec with the marks from the
-// socket at the path marksPath.
-func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, smallThresholds bool, rec *recorder, afterSetup func() error) (_ []string, _ []consumeMark, err error) {
+// socket at the path marksPath. When non-nil, afterSetup runs after setup
+// succeeds and beforeTail runs immediately before tailOps.
+func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, smallThresholds bool, rec *recorder, afterSetup, beforeTail func() error) (_ []string, _ []consumeMark, err error) {
 	conn, err := net.Dial("unix", marksPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect to the socket of the marks: %w", err)
@@ -401,7 +410,12 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 			err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+1, []workload.TxOp{streamCompactCheckpointOp(0)}, rec)
 		}
 		if err == nil && len(tailOps) > 0 {
-			err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+2, tailOps, rec)
+			if beforeTail != nil {
+				err = beforeTail()
+			}
+			if err == nil {
+				err = sendAll(ctx, addr, history.EntryGRPC, 0, driver+2, tailOps, rec)
+			}
 		}
 	}
 	rec.mu.Lock()

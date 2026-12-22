@@ -5,6 +5,10 @@ type Digest struct{ sum [32]byte }
 
 func (d Digest) Sum() [32]byte { return d.sum }
 
+type StaticDigest struct{ sum [32]byte }
+
+func (d StaticDigest) Sum() [32]byte { return d.sum }
+
 type BearerSecret struct{ raw string }
 
 func NewBearerSecret(raw string) BearerSecret { return BearerSecret{raw: raw} }

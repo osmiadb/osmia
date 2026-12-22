@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/tls"
 	"net/http"
 	"time"
 
@@ -48,16 +49,21 @@ func defaultTransportConfig() transportConfig {
 	}
 }
 
-// server returns an *http.Server serving handler over HTTP/1.1 and
-// unencrypted HTTP/2, tracking connections in cs and enforcing the bounds of
-// c.
-func (c transportConfig) server(cs *conns.Conns, handler http.Handler) *http.Server {
+// server returns an *http.Server serving handler over HTTP/1.1 and encrypted
+// HTTP/2 when tlsCfg is non-nil (or unencrypted HTTP/2 when tlsCfg is nil),
+// tracking connections in cs and enforcing the bounds of c.
+func (c transportConfig) server(cs *conns.Conns, handler http.Handler, tlsCfg *tls.Config) *http.Server {
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
+	if tlsCfg != nil {
+		protocols.SetHTTP2(true)
+	} else {
+		protocols.SetUnencryptedHTTP2(true)
+	}
 	return &http.Server{
 		Handler:           cs.Handler(handler),
 		Protocols:         &protocols,
+		TLSConfig:         tlsCfg,
 		ConnContext:       cs.ConnContext,
 		ConnState:         cs.ConnState,
 		ReadHeaderTimeout: c.readHeaderTimeout,

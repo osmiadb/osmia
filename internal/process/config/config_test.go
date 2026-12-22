@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
 )
 
@@ -120,9 +121,63 @@ func TestDecodeSecretField(t *testing.T) {
 	if err := decodeField(&s, assignment{item: serverflags.AdminToken, where: "the flag --admin-token", value: ""}); err == nil {
 		t.Fatal("decodeField(empty secret) succeeded, want error")
 	}
-	// Load rejects --admin-token because implementedFlags does not include it.
+	// Load rejects --admin-token "tok_val" because it is not a canonical static token.
 	if _, err := Load([]string{"--admin-token", "tok_val"}, noEnv, nil); err == nil {
-		t.Fatal("Load(--admin-token) succeeded, want unimplemented error")
+		t.Fatal("Load(--admin-token tok_val) succeeded, want validation error")
+	}
+}
+
+func TestLoadAuthAndTLSValidation(t *testing.T) {
+	validTok := fencetoken.StaticPrefix + strings.Repeat("A", 43)
+	// Valid configurations.
+	for name, args := range map[string][]string{
+		"loopback auth":         {"--auth"},
+		"loopback tls":          {"--tls-cert", "c.pem", "--tls-key", "k.pem"},
+		"non-loopback tls":      {"--listen", "0.0.0.0:7600", "--tls-cert", "c.pem", "--tls-key", "k.pem"},
+		"non-loopback insecure": {"--listen", "0.0.0.0:7600", "--insecure"},
+		"loopback valid token":  {"--admin-token", validTok},
+	} {
+		t.Run("ok/"+name, func(t *testing.T) {
+			if _, err := Load(args, noEnv, nil); err != nil {
+				t.Fatalf("Load(%q) = %v, want nil", args, err)
+			}
+		})
+	}
+	// Invalid configurations.
+	cases := []struct {
+		name      string
+		args      []string
+		env       func(string) (string, bool)
+		wantInErr string
+	}{
+		{"cert without key", []string{"--tls-cert", "c.pem"}, noEnv, "--tls-cert"},
+		{"key without cert", []string{"--tls-key", "k.pem"}, noEnv, "--tls-key"},
+		{"insecure with cert", []string{"--insecure", "--tls-cert", "c.pem", "--tls-key", "k.pem"}, noEnv, "--insecure"},
+		{"insecure with key", []string{"--insecure", "--tls-key", "k.pem"}, noEnv, "--insecure"},
+		{"insecure with raft-ca", []string{"--insecure", "--raft-ca", "ca.pem"}, noEnv, "--insecure"},
+		{"env insecure with flag raft-ca", []string{"--raft-ca", "ca.pem"}, func(k string) (string, bool) {
+			if k == "OSMIA_INSECURE" {
+				return "true", true
+			}
+			return "", false
+		}, "--insecure"},
+		{"non-loopback without tls or insecure", []string{"--listen", "0.0.0.0:7600"}, noEnv, "--tls-cert"},
+		{"invalid admin token on loopback without auth", []string{"--admin-token", "not-a-canonical-token"}, noEnv, "--admin-token"},
+		{"insecure false with raft-ca is unimplemented", []string{"--insecure=false", "--raft-ca", "ca.pem"}, noEnv, "does not implement"},
+	}
+	for _, tc := range cases {
+		t.Run("err/"+tc.name, func(t *testing.T) {
+			_, err := Load(tc.args, tc.env, nil)
+			if err == nil {
+				t.Fatalf("Load(%q) succeeded, want error containing %q", tc.args, tc.wantInErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantInErr) {
+				t.Fatalf("Load(%q) err = %q, want substring %q", tc.args, err, tc.wantInErr)
+			}
+			if strings.Contains(err.Error(), "not-a-canonical-token") {
+				t.Fatalf("Load(%q) leaked admin token value: %v", tc.args, err)
+			}
+		})
 	}
 }
 

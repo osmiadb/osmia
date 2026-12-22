@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
 )
 
@@ -36,8 +37,15 @@ import (
 // A BeginTx with an idempotency key that has a valid record of the same
 // begin ends the stream with committed and replayed in place of begun.
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
+	ctx, ts := s.conns.AttachTx(ctx)
+	defer ts.Cancel(nil)
+	unreg, err := s.registerStream(ctx, ts)
+	if err != nil {
+		return err
+	}
+	defer unreg()
 	var replayed *osmiav1.CommitTxResult
-	b, rawTenant, err := begin(ctx, stream, &replayed)
+	b, rawTenant, err := begin(ctx, ts, stream, &replayed)
 	if err != nil {
 		return err
 	}
@@ -50,24 +58,47 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return err
 	}
 	if b.Tenant, err = requestTenant(ctx, l, rawTenant, "BeginTx"); err != nil {
+		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
+			if cause := ts.EvictErr(); cause != nil {
+				return cause
+			}
+		}
 		return err
+	}
+	if cause := ts.EvictErr(); cause != nil {
+		return cause
 	}
 	b.Cap = internalcap.MintLoopbackDataTx()
 	var end queryprocessor.End
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
-		if err := stream.Send(begun); err != nil {
+		if err := sendTx(ts, stream, begun); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		end, err = runSteps(stream, tx)
+		end, err = runSteps(ts, stream, tx)
 		return end, err
 	})
 	if err != nil {
+		if _, isDBErr := errors.AsType[*dberr.Error](err); isDBErr {
+			return err
+		}
+		if end == queryprocessor.Commit {
+			if ts.EvictErr() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return dberr.New(reasons.CommitResultUnknown, "the stream ended while committing the transaction, so the transaction may have committed or not")
+			}
+			return err
+		}
+		if cause := ts.EvictErr(); cause != nil {
+			return cause
+		}
 		return err
 	}
 	if replayed != nil {
-		return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}})
+		if cause := ts.EvictErr(); cause != nil {
+			return cause
+		}
+		return sendTx(ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}})
 	}
 	if end == queryprocessor.Rollback {
 		return nil
@@ -75,12 +106,32 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{}}})
 }
 
+type txStream interface {
+	Receive() (*osmiav1.TransactionRequest, error)
+	Send(*osmiav1.TransactionResponse) error
+}
+
+func sendTx(ts *conns.Stream, stream txStream, msg *osmiav1.TransactionResponse) error {
+	if err := ts.BeginSend(); err != nil {
+		return err
+	}
+	err := stream.Send(msg)
+	ts.EndSend()
+	if cause := ts.EvictErr(); cause != nil {
+		return cause
+	}
+	return err
+}
+
 // begin reads the first message of the stream, which must be BeginTx, and
 // returns the begin of the transaction, without its tenant, and the field
 // tenant of BeginTx, which the caller resolves. The replay of the first
 // response of its idempotency key goes to replayed.
-func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream, replayed **osmiav1.CommitTxResult) (queryprocessor.Begin, *osmiav1.TenantKey, error) {
+func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.DatabaseServiceTransactionServerStream, replayed **osmiav1.CommitTxResult) (queryprocessor.Begin, *osmiav1.TenantKey, error) {
 	msg, err := stream.Receive()
+	if cause := ts.EvictErr(); cause != nil {
+		return queryprocessor.Begin{}, nil, cause
+	}
 	if errors.Is(err, io.EOF) {
 		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the client ended the stream before BeginTx; a stream of Transaction begins with BeginTx")
 	}
@@ -110,9 +161,12 @@ func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransaction
 
 // runSteps runs in tx each statement that the client sends on the stream,
 // and sends its result. It returns how the client ends the transaction.
-func runSteps(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *queryprocessor.Interactive) (queryprocessor.End, error) {
+func runSteps(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 	for {
 		msg, err := stream.Receive()
+		if cause := ts.EvictErr(); cause != nil {
+			return queryprocessor.Rollback, cause
+		}
 		if errors.Is(err, io.EOF) {
 			return queryprocessor.Rollback, dberr.New(reasons.InvalidRequest, "the client ended the stream before CommitTx or RollbackTx, so the transaction committed nothing; end a transaction with CommitTx or RollbackTx")
 		}
@@ -121,10 +175,13 @@ func runSteps(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *
 		}
 		switch a := msg.GetAction().(type) {
 		case *osmiav1.TransactionRequest_Execute:
-			if err := runStep(stream, tx, a.Execute); err != nil {
+			if err := runStep(ts, stream, tx, a.Execute); err != nil {
 				return queryprocessor.Rollback, err
 			}
 		case *osmiav1.TransactionRequest_Commit:
+			if cause := ts.EvictErr(); cause != nil {
+				return queryprocessor.Rollback, cause
+			}
 			return queryprocessor.Commit, nil
 		case *osmiav1.TransactionRequest_Rollback:
 			return queryprocessor.Rollback, nil
@@ -137,12 +194,18 @@ func runSteps(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *
 }
 
 // runStep runs the statement st in tx, and sends its result.
-func runStep(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *queryprocessor.Interactive, st *osmiav1.SqlStep) error {
+func runStep(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive, st *osmiav1.SqlStep) error {
 	step, err := toStep(st, dberr.Sprintf("the statement"))
 	if err != nil {
 		return err
 	}
+	if cause := ts.EvictErr(); cause != nil {
+		return cause
+	}
 	res, err := tx.Execute(step)
+	if cause := ts.EvictErr(); cause != nil {
+		return cause
+	}
 	if err != nil {
 		return err
 	}
@@ -150,7 +213,7 @@ func runStep(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *q
 	if err := fitResponse(out); err != nil {
 		return err
 	}
-	return stream.Send(out)
+	return sendTx(ts, stream, out)
 }
 
 // action returns the name of the message that msg holds, such as CommitTx,

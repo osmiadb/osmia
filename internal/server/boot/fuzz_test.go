@@ -101,7 +101,7 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 	})
 
 	srv := server.New(d, reg)
-	srv.Attach(lead, n.Delivery(), n)
+	srv.Attach(lead, n.Delivery(), n, n)
 	srv.Serving(context.Background(), "127.0.0.1:0")
 	handler := srv.Handler()
 	logBuf.take()

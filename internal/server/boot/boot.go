@@ -16,11 +16,15 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/server"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/server/internal/tlsreload"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -34,13 +38,43 @@ func Run(ctx context.Context, d server.Deps) error {
 	if err != nil {
 		return server.NewStartupError(err)
 	}
-	if err := server.CheckLoopback(ctx, d.Config.Listen, net.DefaultResolver.LookupIPAddr); err != nil {
+	allLoopback, err := server.ResolveListenLoopback(ctx, d.Config.Listen, net.DefaultResolver.LookupIPAddr)
+	if err != nil {
 		return server.NewStartupError(err)
+	}
+	if !allLoopback && d.Config.TLSCert == "" && !d.Config.Insecure {
+		return server.NewStartupError(fmt.Errorf("--listen %s is not a loopback address; set %s and %s, or set %s", d.Config.Listen, serverflags.TlsCert.Name(), serverflags.TlsKey.Name(), serverflags.Insecure.Name()))
+	}
+	d.Config.Auth = d.Config.Auth || !allLoopback
+	var configuredAdmin opt.Val[fencetoken.StaticDigest]
+	if raw := d.Config.AdminToken.Value(); raw != "" {
+		digest, err := fencetoken.ParseStaticToken(raw)
+		if err != nil {
+			return server.NewStartupError(fmt.Errorf("parse %s: %w", serverflags.AdminToken.Name(), err))
+		}
+		configuredAdmin = opt.Some(digest)
 	}
 	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
 	if err != nil {
 		return d.Halt.Stop(ctx, fmt.Errorf("make the registry of the metrics: %w", err))
 	}
+	fsys, setOnSpace, stopDisk, err := disk(d.Disk, d.Halt, d.Config.DataDir, d.Clock)
+	if err != nil {
+		return server.NewStartupError(err)
+	}
+	defer stopDisk()
+	// The node writes nothing after Run returns.
+	defer fsys.Close()
+	var reloader *tlsreload.Reloader
+	if d.Config.TLSCert != "" {
+		reloader, err = tlsreload.Open(fsys, d.Config.TLSCert, d.Config.TLSKey, d.Logger)
+		if err != nil {
+			return server.NewStartupError(err)
+		}
+		d.TLS = reloader
+	}
+	sessions := session.New(d.Clock)
+	d.Sessions = sessions
 	// The port opens before the node, so a probe can tell a server that
 	// starts from one that does not run, also while the node replays a long
 	// WAL.
@@ -51,20 +85,26 @@ func Run(ctx context.Context, d server.Deps) error {
 	srv := server.New(d, reg)
 	srv.Start(ln)
 	stallStartup()
-	fsys, setOnSpace, stopDisk, err := disk(d.Disk, d.Halt, d.Config.DataDir, d.Clock)
+	ex := background.New(background.Options{Clock: d.Clock})
+	stopBg := func(berr error) { _ = d.Halt.Stop(context.Background(), berr) }
+	closeBg := func() error {
+		var cerr error
+		if reloader != nil {
+			cerr = errors.Join(cerr, reloader.Close())
+		}
+		cerr = errors.Join(cerr, sessions.Close())
+		return cerr
+	}
+	if reloader != nil {
+		reloader.Start(ex, d.Clock, stopBg)
+	}
+	sessions.Start(ex, stopBg)
+	n, err := openNode(ctx, d, fsys, reg, ex)
 	if err != nil {
 		if cerr := srv.Close(); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
-		return server.NewStartupError(err)
-	}
-	defer stopDisk()
-	// The node writes nothing after Run returns.
-	defer fsys.Close()
-	ex := background.New(background.Options{Clock: d.Clock})
-	n, err := openNode(ctx, d, fsys, reg, ex)
-	if err != nil {
-		if cerr := srv.Close(); cerr != nil {
+		if cerr := closeBg(); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
 		if cerr := ex.Close(); cerr != nil {
@@ -73,16 +113,42 @@ func Run(ctx context.Context, d server.Deps) error {
 		return err
 	}
 	setOnSpace(n.RefreshDiskSpace)
+	n.RegisterCatalogObserver(sessions)
 	lead, err := n.Lead(ctx)
 	if err == nil {
-		srv.Attach(lead, n.Delivery(), n)
-		err = srv.Serve(ctx, n.Failed(), lead.StopWaiting)
+		if berr := n.BootstrapAdmin(ctx, configuredAdmin); berr != nil {
+			if ctx.Err() != nil && errors.Is(berr, ctx.Err()) || halt.Fatal(berr) {
+				err = srv.StopStarting(ctx, berr)
+			} else {
+				setOnSpace(nil)
+				if cerr := srv.Close(); cerr != nil {
+					berr = errors.Join(berr, cerr)
+				}
+				if cerr := closeBg(); cerr != nil {
+					berr = errors.Join(berr, cerr)
+				}
+				if cerr := n.Close(context.WithoutCancel(ctx), false); cerr != nil {
+					berr = errors.Join(berr, cerr)
+				}
+				if cerr := ex.Close(); cerr != nil {
+					berr = errors.Join(berr, cerr)
+				}
+				return server.NewStartupError(berr)
+			}
+		} else {
+			if snap, ok := n.AuthSnapshot(); ok {
+				sessions.SeedSnapshot(snap)
+			}
+			srv.Attach(lead, n.Delivery(), n, n)
+			err = srv.Serve(ctx, n.Failed(), lead.StopWaiting)
+		}
 	} else {
 		err = srv.StopStarting(ctx, err)
 	}
 	return srv.Finish(ctx, err, func(ok bool) error {
 		setOnSpace(nil)
-		cerr := n.Close(context.WithoutCancel(ctx), ok)
+		cerr := closeBg()
+		cerr = errors.Join(cerr, n.Close(context.WithoutCancel(ctx), ok))
 		if xerr := ex.Close(); xerr != nil {
 			cerr = errors.Join(cerr, xerr)
 		}
@@ -101,7 +167,7 @@ func openNode(ctx context.Context, d server.Deps, fsys vfs.FS, reg *metrics.Regi
 	n, err := node.Open(node.Options{
 		FS: fsys, Dir: d.Config.DataDir, InMemory: d.Config.InMemory,
 		Clock: d.Clock, Metrics: reg, Stop: d.Halt.Stop, MemoryBudget: d.MemoryLimit, MemoryLimit: d.MemoryLimit,
-		Executor: ex, Logger: d.Logger,
+		Executor: ex, Logger: d.Logger, AuthEnabled: d.Config.Auth,
 	})
 	if err != nil {
 		if halt.Fatal(err) {

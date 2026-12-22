@@ -51,7 +51,9 @@ var adjudicatorServerComponents = map[string]Component{
 		MayUse: []string{
 			"delivery",
 			"queryprocessor",
+			"queryprocessor/auth",
 			"queryprocessor/auth/internalcap",
+			"queryprocessor/authz",
 			"queryprocessor/types",
 			"process/config",
 			"process/halt",
@@ -61,6 +63,8 @@ var adjudicatorServerComponents = map[string]Component{
 			"server/internal/consumegate",
 			"server/internal/idempotency",
 			"server/internal/lifecycle",
+			"server/internal/session",
+			"server/internal/tlsreload",
 		},
 	},
 	"server/internal/conns":       {},
@@ -76,14 +80,24 @@ var adjudicatorServerComponents = map[string]Component{
 			"process/config",
 			"process/halt",
 			"queryprocessor",
+			"queryprocessor/authz",
 			"server/internal/conns",
 		},
 	},
+	"server/internal/session": {
+		MayUse: []string{
+			"queryprocessor/auth",
+			"queryprocessor/authz",
+		},
+	},
+	"server/internal/tlsreload": {},
 	"server/boot": {
 		MayUse: []string{
 			"node",
 			"process/halt",
 			"server",
+			"server/internal/session",
+			"server/internal/tlsreload",
 		},
 		MayTestUse: []string{
 			"process/config",

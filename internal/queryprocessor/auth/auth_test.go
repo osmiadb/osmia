@@ -151,9 +151,9 @@ func TestAuthenticateBearerStages(t *testing.T) {
 		},
 	}
 
-	p, err := AuthenticateBearer(fencetoken.NewBearerSecret(validRaw), now, snap)
-	if err != nil {
-		t.Fatalf("AuthenticateBearer(valid): %v", err)
+	p, af := AuthenticateBearer(fencetoken.NewBearerSecret(validRaw), now, snap)
+	if af != nil {
+		t.Fatalf("AuthenticateBearer(valid): %v", af)
 	}
 	id, hasID := p.TokenID().Get()
 	gen, hasGen := p.TokenGeneration().Get()
@@ -172,18 +172,17 @@ func TestAuthenticateBearerStages(t *testing.T) {
 		{"expired", expiredRaw, authfailures.TokenExpired},
 		{"jwt_unknown_issuer", "aaa.bbb.ccc", authfailures.IssuerUnknown},
 	} {
-		_, err := AuthenticateBearer(fencetoken.NewBearerSecret(tc.raw), now, snap)
-		af, ok := errors.AsType[*AuthFailureError](err)
-		if !ok || af.Cause != tc.want {
-			t.Errorf("%s: got %v, want *AuthFailureError{%s}", tc.name, err, tc.want.Name())
+		_, af := AuthenticateBearer(fencetoken.NewBearerSecret(tc.raw), now, snap)
+		if af == nil || af.Cause != tc.want {
+			t.Errorf("%s: got %v, want *AuthFailureError{%s}", tc.name, af, tc.want.Name())
 			continue
 		}
-		if tc.raw != "" && strings.Contains(err.Error(), tc.raw) {
-			t.Errorf("%s: error leaked raw token: %v", tc.name, err)
+		if tc.raw != "" && strings.Contains(af.Error(), tc.raw) {
+			t.Errorf("%s: error leaked raw token: %v", tc.name, af)
 		}
-		de, ok := errors.AsType[*dberr.Error](err)
+		de, ok := errors.AsType[*dberr.Error](af)
 		if !ok || de.Reason() != reasons.Unauthenticated {
-			t.Errorf("%s: inner reason = %v, want UNAUTHENTICATED", tc.name, err)
+			t.Errorf("%s: inner reason = %v, want UNAUTHENTICATED", tc.name, af)
 		}
 	}
 }
@@ -212,19 +211,18 @@ func TestAuthenticateBearerRejectsDigestMismatch(t *testing.T) {
 				CreatedAt:  now.Add(-time.Hour),
 			},
 		}
-		_, err := AuthenticateBearer(fencetoken.NewBearerSecret(submittedRaw), now, snap)
-		af, ok := errors.AsType[*AuthFailureError](err)
-		if !ok || af.Cause != authfailures.TokenUnknown {
-			t.Fatalf("%s: got %v, want *AuthFailureError{TokenUnknown}", tc.name, err)
+		_, af := AuthenticateBearer(fencetoken.NewBearerSecret(submittedRaw), now, snap)
+		if af == nil || af.Cause != authfailures.TokenUnknown {
+			t.Fatalf("%s: got %v, want *AuthFailureError{TokenUnknown}", tc.name, af)
 		}
 	}
 }
 
 func mustLive(t *testing.T, p authz.Principal, now time.Time, snap authz.Snapshot) LivePrincipal {
 	t.Helper()
-	lp, err := VerifyLiveCredential(p, now, snap)
-	if err != nil {
-		t.Fatalf("VerifyLiveCredential: %v", err)
+	lp, af := VerifyLiveCredential(p, now, snap)
+	if af != nil {
+		t.Fatalf("VerifyLiveCredential: %v", af)
 	}
 	return lp
 }
@@ -259,10 +257,11 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = VerifyLiveCredential(authz.Principal{}, now, memSnapshot{enabled: false})
-	wantAuthCause(t, "zero Principal", err, authfailures.TokenMissing)
-	_, err = VerifyLiveCredential(loopback, now, nil)
-	wantAuthCause(t, "nil Snapshot", err, authfailures.TokenMissing)
+	var af *AuthFailureError
+	_, af = VerifyLiveCredential(authz.Principal{}, now, memSnapshot{enabled: false})
+	wantAuthCause(t, "zero Principal", af, authfailures.TokenMissing)
+	_, af = VerifyLiveCredential(loopback, now, nil)
+	wantAuthCause(t, "nil Snapshot", af, authfailures.TokenMissing)
 
 	var zeroLP LivePrincipal
 	unverifiedLP := LivePrincipal{p: loopback, snap: memSnapshot{enabled: false}}
@@ -306,8 +305,8 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	if !lpLoop.Valid() || !lpLoop.Principal().IsLoopback() {
 		t.Fatal("loopback LivePrincipal invalid when auth disabled")
 	}
-	_, err = VerifyLiveCredential(loopback, now, memSnapshot{enabled: true})
-	wantAuthCause(t, "loopback with auth enabled", err, authfailures.TokenMissing)
+	_, af = VerifyLiveCredential(loopback, now, memSnapshot{enabled: true})
+	wantAuthCause(t, "loopback with auth enabled", af, authfailures.TokenMissing)
 
 	tokName := mustName(t, authz.ParseTokenName, "svc")
 	cred, err := authz.NewStaticTokenCredential(301, tokName, 5)
@@ -322,20 +321,20 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = VerifyLiveCredential(sp, now, memSnapshot{enabled: true})
-	wantAuthCause(t, "absent static token", err, authfailures.TokenUnknown)
+	_, af = VerifyLiveCredential(sp, now, memSnapshot{enabled: true})
+	wantAuthCause(t, "absent static token", af, authfailures.TokenUnknown)
 	staleSnap := memSnapshot{enabled: true, tokens: []authz.TokenEntry{{ID: 301, Name: tokName, Role: authz.RoleMonitor(), Generation: 6}}}
-	_, err = VerifyLiveCredential(sp, now, staleSnap)
-	wantAuthCause(t, "generation mismatch", err, authfailures.TokenUnknown)
+	_, af = VerifyLiveCredential(sp, now, staleSnap)
+	wantAuthCause(t, "generation mismatch", af, authfailures.TokenUnknown)
 
 	expSnap := memSnapshot{enabled: true, tokens: []authz.TokenEntry{{ID: 301, Name: tokName, Role: authz.RoleMonitor(), Generation: 5, ExpiresAt: opt.Some(now)}}}
-	if _, err := VerifyLiveCredential(sp, now.Add(-time.Nanosecond), expSnap); err != nil {
-		t.Fatalf("unexpired static token rejected: %v", err)
+	if _, af := VerifyLiveCredential(sp, now.Add(-time.Nanosecond), expSnap); af != nil {
+		t.Fatalf("unexpired static token rejected: %v", af)
 	}
-	_, err = VerifyLiveCredential(sp, now, expSnap)
-	wantAuthCause(t, "expired static token at boundary", err, authfailures.TokenExpired)
-	_, err = VerifyLiveCredential(sp, now.Add(time.Second), expSnap)
-	wantAuthCause(t, "expired static token after boundary", err, authfailures.TokenExpired)
+	_, af = VerifyLiveCredential(sp, now, expSnap)
+	wantAuthCause(t, "expired static token at boundary", af, authfailures.TokenExpired)
+	_, af = VerifyLiveCredential(sp, now.Add(time.Second), expSnap)
+	wantAuthCause(t, "expired static token after boundary", af, authfailures.TokenExpired)
 
 	iss := mustName(t, authz.ParseIssuerName, "idp")
 	jwtCred, err := authz.NewJWTCredential(iss, "sub-exp")
@@ -351,13 +350,13 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyLiveCredential(jp, now.Add(-time.Nanosecond), memSnapshot{enabled: true}); err != nil {
-		t.Fatalf("unexpired JWT rejected: %v", err)
+	if _, af := VerifyLiveCredential(jp, now.Add(-time.Nanosecond), memSnapshot{enabled: true}); af != nil {
+		t.Fatalf("unexpired JWT rejected: %v", af)
 	}
-	_, err = VerifyLiveCredential(jp, now, memSnapshot{enabled: true})
-	wantAuthCause(t, "expired JWT at boundary", err, authfailures.JwtExpired)
-	_, err = VerifyLiveCredential(jp, now.Add(time.Second), memSnapshot{enabled: true})
-	wantAuthCause(t, "expired JWT after boundary", err, authfailures.JwtExpired)
+	_, af = VerifyLiveCredential(jp, now, memSnapshot{enabled: true})
+	wantAuthCause(t, "expired JWT at boundary", af, authfailures.JwtExpired)
+	_, af = VerifyLiveCredential(jp, now.Add(time.Second), memSnapshot{enabled: true})
+	wantAuthCause(t, "expired JWT after boundary", af, authfailures.JwtExpired)
 
 	for _, check := range []struct {
 		name string
@@ -396,12 +395,12 @@ func TestVerifyLiveCredentialRejectsRecreatedTokenSameNameGen1(t *testing.T) {
 			CreatedAt:  now.Add(-time.Hour),
 		}},
 	}
-	p, err := AuthenticateBearer(fencetoken.NewBearerSecret(oldRaw), now, oldSnap)
-	if err != nil {
-		t.Fatalf("AuthenticateBearer(old): %v", err)
+	p, af := AuthenticateBearer(fencetoken.NewBearerSecret(oldRaw), now, oldSnap)
+	if af != nil {
+		t.Fatalf("AuthenticateBearer(old): %v", af)
 	}
-	if _, err := VerifyLiveCredential(p, now, oldSnap); err != nil {
-		t.Fatalf("VerifyLiveCredential(oldSnap): %v", err)
+	if _, af := VerifyLiveCredential(p, now, oldSnap); af != nil {
+		t.Fatalf("VerifyLiveCredential(oldSnap): %v", af)
 	}
 
 	recreatedSnap := memSnapshot{
@@ -415,8 +414,8 @@ func TestVerifyLiveCredentialRejectsRecreatedTokenSameNameGen1(t *testing.T) {
 			CreatedAt:  now,
 		}},
 	}
-	_, err = VerifyLiveCredential(p, now, recreatedSnap)
-	wantAuthCause(t, "drop/recreate same name gen 1", err, authfailures.TokenUnknown)
+	_, af = VerifyLiveCredential(p, now, recreatedSnap)
+	wantAuthCause(t, "drop/recreate same name gen 1", af, authfailures.TokenUnknown)
 }
 
 func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
@@ -447,9 +446,9 @@ func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
 		tokens:  []authz.TokenEntry{entry},
 		inherit: map[authz.RoleName][]authz.RoleName{opsRole: {authz.RoleAdmin()}},
 	}
-	p, err := AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, grantedSnap)
-	if err != nil {
-		t.Fatalf("AuthenticateBearer(ops): %v", err)
+	p, af := AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, grantedSnap)
+	if af != nil {
+		t.Fatalf("AuthenticateBearer(ops): %v", af)
 	}
 	if !slices.Equal(p.Roles(), []authz.RoleName{opsRole}) || slices.Contains(p.Roles(), authz.RoleAdmin()) {
 		t.Fatalf("principal froze expanded roles: %v", p.Roles())
@@ -1050,22 +1049,18 @@ func FuzzAuthenticateBearer(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, raw string) {
-		p, err := AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, snap)
+		p, af := AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, snap)
 		if raw == validRaw {
-			if err != nil {
-				t.Fatalf("AuthenticateBearer(validRaw) failed: %v", err)
+			if af != nil {
+				t.Fatalf("AuthenticateBearer(validRaw) failed: %v", af)
 			}
 			if !p.Valid() {
 				t.Fatalf("AuthenticateBearer(validRaw) returned invalid principal")
 			}
 			return
 		}
-		if err == nil {
+		if af == nil {
 			t.Fatalf("AuthenticateBearer accepted non-matching token %q", raw)
-		}
-		af, ok := errors.AsType[*AuthFailureError](err)
-		if !ok {
-			t.Fatalf("AuthenticateBearer returned %T, want *AuthFailureError", err)
 		}
 		if af.Cause == (authfailures.Item{}) || af.Cause.Name() == "" {
 			t.Fatalf("AuthenticateBearer returned zero sentinel cause")
@@ -1074,8 +1069,8 @@ func FuzzAuthenticateBearer(f *testing.F) {
 		if !ok || de.Reason() != reasons.Unauthenticated {
 			t.Fatalf("AuthenticateBearer inner error = %v, want UNAUTHENTICATED", af.Err)
 		}
-		if err.Error() != "authentication failed" {
-			t.Fatalf("AuthenticateBearer returned unexpected error text: %v", err)
+		if af.Error() != "authentication failed" {
+			t.Fatalf("AuthenticateBearer returned unexpected error text: %v", af)
 		}
 	})
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 )
 
 // testService serves TestService. A method that it does not define returns
@@ -25,17 +26,18 @@ type testService struct {
 	d Deps
 	// clock is the virtual clock of the server. It is nil when the server
 	// did not start with --in-memory.
-	clock *clock.Virtual
-	gate  *lifecycle.PhaseGate
+	clock    *clock.Virtual
+	gate     *lifecycle.PhaseGate
+	sessions *session.Registry
 }
 
 // Transitioner runs the changes of the state that the time makes, after the
 // clock moved to now, and returns after they committed.
 type Transitioner = lifecycle.Transitioner
 
-func newTestService(d Deps, gate *lifecycle.PhaseGate) *testService {
+func newTestService(d Deps, gate *lifecycle.PhaseGate, sessions *session.Registry) *testService {
 	v, _ := d.Clock.(*clock.Virtual)
-	return &testService{d: d, clock: v, gate: gate}
+	return &testService{d: d, clock: v, gate: gate, sessions: sessions}
 }
 
 // AdvanceClock advances the virtual clock by the delta of the request. Then
@@ -61,6 +63,7 @@ func (s *testService) AdvanceClock(ctx context.Context, req *osmiav1.AdvanceCloc
 		}
 		return nil, dberr.Internal(err)
 	}
+	s.sessions.ExpireAt(r.Now)
 	if err := s.transition(ctx, r.Now); err != nil {
 		return nil, err
 	}
@@ -75,6 +78,7 @@ func (s *testService) FreezeClock(ctx context.Context, _ *osmiav1.FreezeClockReq
 		return nil, notInMemory("freeze")
 	}
 	r := s.clock.Freeze()
+	s.sessions.ExpireAt(r.Now)
 	if err := s.transition(ctx, r.Now); err != nil {
 		return nil, err
 	}

@@ -421,6 +421,20 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 	return false
 }
 
+// HasActiveUnscopedAdmin reports whether s contains at least one unexpired
+// static token whose effective role closure includes admin at now.
+func (s AuthSnapshot) HasActiveUnscopedAdmin(now time.Time) bool {
+	for _, entry := range s.tokensByID {
+		if exp, ok := entry.ExpiresAt.Get(); ok && !now.Before(exp) {
+			continue
+		}
+		if slices.Contains(s.ExpandRoles([]authz.RoleName{entry.Role}), authz.RoleAdmin()) {
+			return true
+		}
+	}
+	return false
+}
+
 // CountUnboundAdminTokens returns the number of unexpired static tokens whose
 // effective role closure includes admin.
 func CountUnboundAdminTokens(scan Scan, now time.Time) (int, error) {

@@ -64,7 +64,7 @@ func TestAttachmentsLifecycle(t *testing.T) {
 	lead := &queryprocessor.Processor{}
 	del := &delivery.Service{}
 	tr := &stubTransitioner{}
-	gate.Attach(lead, del, tr)
+	gate.Attach(lead, del, tr, nil)
 
 	gotLead, err := gate.Leader()
 	if err != nil || gotLead != lead {
@@ -80,7 +80,7 @@ func TestAttachmentsLifecycle(t *testing.T) {
 	}
 
 	// Attach replaces the full snapshot atomically; nil tr clears Transitions.
-	gate.Attach(lead, del, nil)
+	gate.Attach(lead, del, nil, nil)
 	if gotTr, ok = gate.Transitions(); ok || gotTr != nil {
 		t.Fatalf("Transitions after nil Attach = (%v, %v), want (nil, false)", gotTr, ok)
 	}
@@ -133,8 +133,11 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 			<-releaseNormal
 		})
 		mux.HandleFunc("GET /consume", func(_ http.ResponseWriter, r *http.Request) {
-			consumeCtx, cancelConsume, _ := cs.AttachConsume(r.Context(), stopCause)
-			defer cancelConsume(nil)
+			consumeCtx, stream, _, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+			}
+			defer stream.Cancel(nil)
 			close(consumeEntered)
 			<-consumeCtx.Done()
 			close(consumeCanceled)

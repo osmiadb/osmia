@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
@@ -137,7 +138,8 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		cs := conns.New()
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
-		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg), newTestService(d, gate))
+		sessions := session.New(d.Clock)
+		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, reg, gate, cs, cg, sessions), newTestService(d, gate, sessions))
 		lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 		lc.Start(ln)
 		for p, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusServiceUnavailable} {
@@ -244,7 +246,8 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 		cs := conns.New()
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
-		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg), newTestService(d, gate))
+		sessions := session.New(d.Clock)
+		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, reg, gate, cs, cg, sessions), newTestService(d, gate, sessions))
 		lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 		lc.Start(ln)
 
@@ -281,9 +284,10 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 	})
 }
 
-// A host name of --listen must resolve to at least one address, and only to
-// loopback addresses. An IP address is not resolved.
-func TestCheckLoopbackResolvesTheHostName(t *testing.T) {
+// A host name of --listen must resolve to at least one address. An IP address
+// is not resolved. ResolveListenLoopback reports whether every resolved IP is
+// a loopback address.
+func TestResolveListenLoopback(t *testing.T) {
 	ips := func(addrs ...string) []net.IPAddr {
 		var out []net.IPAddr
 		for _, a := range addrs {
@@ -292,20 +296,21 @@ func TestCheckLoopbackResolvesTheHostName(t *testing.T) {
 		return out
 	}
 	for _, tc := range []struct {
-		name    string
-		addr    string
-		resolve []net.IPAddr
-		err     error
-		ok      bool
+		name     string
+		addr     string
+		resolve  []net.IPAddr
+		err      error
+		wantLoop bool
+		wantErr  bool
 	}{
-		{name: "loopback names", addr: "localhost:0", resolve: ips("127.0.0.1", "::1"), ok: true},
-		{name: "no address", addr: "localhost:0"},
-		{name: "a name that is not loopback", addr: "localhost:0", resolve: ips("127.0.0.1", "192.0.2.1")},
-		{name: "a failed lookup", addr: "localhost:0", err: errors.New("no such host")},
-		{name: "loopback IP", addr: "127.0.0.1:0", ok: true},
-		{name: "IPv6 loopback", addr: "[::1]:0", ok: true},
-		{name: "unspecified IP", addr: "0.0.0.0:0"},
-		{name: "no host", addr: ":0"},
+		{name: "loopback names", addr: "localhost:0", resolve: ips("127.0.0.1", "::1"), wantLoop: true},
+		{name: "no address", addr: "localhost:0", wantErr: true},
+		{name: "a name that is not loopback", addr: "localhost:0", resolve: ips("127.0.0.1", "192.0.2.1"), wantLoop: false},
+		{name: "a failed lookup", addr: "localhost:0", err: errors.New("no such host"), wantErr: true},
+		{name: "loopback IP", addr: "127.0.0.1:0", wantLoop: true},
+		{name: "IPv6 loopback", addr: "[::1]:0", wantLoop: true},
+		{name: "unspecified IP", addr: "0.0.0.0:0", wantLoop: false},
+		{name: "no host", addr: ":0", wantLoop: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lookups := 0
@@ -316,12 +321,12 @@ func TestCheckLoopbackResolvesTheHostName(t *testing.T) {
 				}
 				return tc.resolve, tc.err
 			}
-			err := CheckLoopback(t.Context(), tc.addr, lookup)
-			if (err == nil) != tc.ok {
-				t.Errorf("checkLoopback(%q) = %v, want ok %t", tc.addr, err, tc.ok)
+			gotLoop, err := ResolveListenLoopback(t.Context(), tc.addr, lookup)
+			if (err != nil) != tc.wantErr || gotLoop != tc.wantLoop {
+				t.Errorf("ResolveListenLoopback(%q) = (%t, %v), want (%t, err=%t)", tc.addr, gotLoop, err, tc.wantLoop, tc.wantErr)
 			}
 			if want := strings.HasPrefix(tc.addr, "localhost:"); (lookups > 0) != want {
-				t.Errorf("checkLoopback(%q) resolved the host %d times, want a lookup %t", tc.addr, lookups, want)
+				t.Errorf("ResolveListenLoopback(%q) resolved the host %d times, want a lookup %t", tc.addr, lookups, want)
 			}
 		})
 	}

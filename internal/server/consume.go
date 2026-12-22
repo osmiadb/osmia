@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
 )
 
 // Consume attaches the stream to a Consumer, a Queue, or a Schedule as a
@@ -44,15 +45,28 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 		return err
 	}
 	defer slot.Close()
-	ctx, cancel, stopped := s.conns.AttachConsume(ctx, errStopsConsume)
-	defer cancel(nil)
+	ctx, cs, stopped, derr := s.conns.AttachConsume(ctx, errStopsConsume)
+	defer cs.Cancel(nil)
+	if derr != nil {
+		return s.d.Halt.Stop(ctx, derr)
+	}
+	unreg, err := s.registerStream(ctx, cs)
+	if err != nil {
+		return err
+	}
+	defer unreg()
 	msg, err := stream.Receive()
 	switch {
-	case err != nil && isClosed(stopped):
-		return errStopsConsume
-	case errors.Is(err, io.EOF):
-		return dberr.New(reasons.InvalidRequest, "the client ended the stream before SubscribeInit; a stream of Consume begins with SubscribeInit")
 	case err != nil:
+		if cause := cs.EvictErr(); cause != nil {
+			return cause
+		}
+		if isClosed(stopped) {
+			return errStopsConsume
+		}
+		if errors.Is(err, io.EOF) {
+			return dberr.New(reasons.InvalidRequest, "the client ended the stream before SubscribeInit; a stream of Consume begins with SubscribeInit")
+		}
 		return err
 	}
 	init := msg.GetInit()
@@ -73,10 +87,18 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 	tn, err := requestTenant(ctx, l, init.GetTenant(), "SubscribeInit")
 	if err != nil {
+		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
+			if cause := cs.EvictErr(); cause != nil {
+				return cause
+			}
+		}
 		return err
 	}
 	w, err := n.Subscribe(ctx, init.GetTarget(), tn, delivery.LSN(minVer))
 	if err != nil {
+		if cause := cs.EvictErr(); cause != nil {
+			return cause
+		}
 		if cause := context.Cause(ctx); cause != nil {
 			return cause
 		}
@@ -84,44 +106,52 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 	defer w.Close()
 	info := w.Info()
-	if !s.conns.BeginConsumeSend(ctx) {
-		return errStopsConsume
-	}
-	err = stream.Send(&osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}})
-	s.conns.EndConsumeSend(ctx)
-	if err != nil {
-		if isClosed(stopped) {
-			return errStopsConsume
-		}
+	if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}}); err != nil {
 		return err
 	}
 	if !s.cg.StartReader(func() {
-		if err := receiveCredits(stream, w, stopped); err != nil {
-			cancel(err)
+		if err := receiveCredits(cs, stream, w, stopped); err != nil {
+			cs.Cancel(err)
 		}
 	}) {
+		if cause := cs.EvictErr(); cause != nil {
+			return cause
+		}
 		return errStopsConsume
 	}
 	for {
 		d, err := w.Next(ctx)
 		if err != nil {
+			if cause := cs.EvictErr(); cause != nil {
+				return cause
+			}
 			if cause := context.Cause(ctx); cause != nil {
 				return cause
 			}
 			return err
 		}
-		if !s.conns.BeginConsumeSend(ctx) {
-			return errStopsConsume
-		}
-		err = stream.Send(&osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}})
-		s.conns.EndConsumeSend(ctx)
-		if err != nil {
-			if isClosed(stopped) {
-				return errStopsConsume
-			}
+		if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}}); err != nil {
 			return err
 		}
 	}
+}
+
+func sendConsume(cs *conns.Stream, stream osmiav1connect.DatabaseServiceConsumeServerStream, stopped <-chan struct{}, msg *osmiav1.ConsumeResponse) error {
+	if err := cs.BeginSend(); err != nil {
+		return err
+	}
+	err := stream.Send(msg)
+	cs.EndSend()
+	if err != nil {
+		if cause := cs.EvictErr(); cause != nil {
+			return cause
+		}
+		if isClosed(stopped) {
+			return errStopsConsume
+		}
+		return err
+	}
+	return nil
 }
 
 // errStopsConsume ends a stream of Consume when the server stops.
@@ -142,15 +172,19 @@ func isClosed(c <-chan struct{}) bool {
 // the stream, or nil when the client ended its messages. A read that the
 // stop of the server ended, after stopped closed, ends the stream with
 // LEADER_UNAVAILABLE.
-func receiveCredits(stream osmiav1connect.DatabaseServiceConsumeServerStream, w *delivery.Worker, stopped <-chan struct{}) error {
+func receiveCredits(cs *conns.Stream, stream osmiav1connect.DatabaseServiceConsumeServerStream, w *delivery.Worker, stopped <-chan struct{}) error {
 	for {
 		msg, err := stream.Receive()
-		switch {
-		case err != nil && isClosed(stopped):
-			return errStopsConsume
-		case errors.Is(err, io.EOF):
-			return nil
-		case err != nil:
+		if err != nil {
+			if cause := cs.EvictErr(); cause != nil {
+				return cause
+			}
+			if isClosed(stopped) {
+				return errStopsConsume
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 			return err
 		}
 		switch a := msg.GetAction().(type) {

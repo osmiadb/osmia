@@ -34,7 +34,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"io/fs"
 	"maps"
 	"path/filepath"
@@ -47,6 +46,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 )
@@ -342,51 +342,10 @@ func (t *Tracker) writeState(catVer ids.CatalogVersion, entries []Entry) error {
 		return fmt.Errorf("encode token usage state: %w", err)
 	}
 	path := filepath.Join(t.dir, FileName)
-	tmp := path + ".tmp"
-	if err := t.fs.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return diskerr.WriteFailed(fmt.Errorf("remove stale token usage temp file %s: %w", tmp, err))
-	}
-	f, err := t.fs.Create(tmp)
-	if err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("create token usage temp file %s: %w", tmp, err))
-	}
-	werr := writeAll(f, encoded)
-	serr := f.Sync()
-	cerr := f.Close()
-	if werr != nil || serr != nil || cerr != nil {
-		return diskerr.WriteFailed(fmt.Errorf("write and sync token usage temp file %s: %w", tmp, errors.Join(werr, serr, cerr)))
-	}
-	if err := t.fs.Rename(tmp, path); err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("rename token usage temp file %s to %s: %w", tmp, path, err))
-	}
-	if err := syncDir(t.fs, t.dir); err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("sync token usage directory %s: %w", t.dir, err))
+	if err := atomicfile.Write(t.fs, t.dir, path, encoded); err != nil {
+		return diskerr.WriteFailed(fmt.Errorf("write token usage file %s: %w", path, err))
 	}
 	return nil
-}
-
-func writeAll(w io.Writer, b []byte) error {
-	for len(b) > 0 {
-		n, err := w.Write(b)
-		if err != nil {
-			return err
-		}
-		if n <= 0 {
-			return io.ErrShortWrite
-		}
-		b = b[n:]
-	}
-	return nil
-}
-
-func syncDir(fsys vfs.FS, dir string) error {
-	d, err := fsys.OpenDir(dir)
-	if err != nil {
-		return err
-	}
-	serr := d.Sync()
-	cerr := d.Close()
-	return errors.Join(serr, cerr)
 }
 
 // Encode serializes catalogVersion and entries into the canonical

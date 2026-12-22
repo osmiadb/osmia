@@ -1462,10 +1462,10 @@ func TestAuthPackageBoundariesAndInternalCapCallers(t *testing.T) {
 		t.Errorf("auth harness isolation violations =\n%q\nwant\n%q", got, want)
 	}
 
-	// Only node, queryprocessor, and server may list queryprocessor/auth/internalcap
+	// Only queryprocessor and server may list queryprocessor/auth/internalcap
 	// in MayUse, and only node, queryprocessor, server, and delivery may list it
 	// in MayTestUse.
-	allowedProd := []string{"node", "queryprocessor", "server"}
+	allowedProd := []string{"queryprocessor", "server"}
 	allowedTest := []string{"delivery", "node", "queryprocessor", "server"}
 	for name, comp := range defaultRules.Components {
 		if slices.Contains(comp.MayUse, "queryprocessor/auth/internalcap") && !slices.Contains(allowedProd, name) {

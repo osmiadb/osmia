@@ -24,7 +24,8 @@
 //     each function and across package-level var initializers, tainted data,
 //     secrets, and opaque wrappers (types.Value, jsonvalue.Doc,
 //     syntax.LiteralText, logentry.{StreamEvent,StreamHeader,EventText,
-//     EventBytes}, streamkey.ReceiptToken, config.Secret, fencetoken.Digest,
+//     EventBytes}, streamkey.ReceiptToken, config.Secret,
+//     fencetoken.{Digest,StaticDigest,BearerSecret}, authz.TokenDigest,
 //     net/http.Header, osmiav1 data types, tainted protobuf getters,
 //     commitrequest.Schedule.Token, and logentry.TablePut.Value) may not flow
 //     into fmt.Errorf, errors.New, errors.Join, dberr.Internal,

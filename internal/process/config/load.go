@@ -41,13 +41,31 @@ func Load(args []string, getenv func(string) (string, bool), readFile func(strin
 			return Config{}, err
 		}
 	}
-	// The later sources override the earlier ones.
+	// The later sources override the earlier ones. Check --insecure
+	// exclusivity before unimplemented-flag rejection so combining --insecure
+	// with --raft-ca fails on exclusivity.
+	var unimpl []assignment
+	hasRaftCA := false
 	for _, src := range [][]assignment{file, env, flags} {
 		for _, a := range src {
+			if a.item == serverflags.RaftCa && a.value != "" {
+				hasRaftCA = true
+			}
+			if !implemented(a.item) {
+				unimpl = append(unimpl, a)
+				continue
+			}
 			if err := set(&c, a); err != nil {
 				return Config{}, err
 			}
 		}
+	}
+	if c.Insecure && (c.TLSCert != "" || c.TLSKey != "" || hasRaftCA) {
+		return Config{}, fmt.Errorf("the setting %s cannot be used with %s, %s, or %s", serverflags.Insecure.Name(), serverflags.TlsCert.Name(), serverflags.TlsKey.Name(), serverflags.RaftCa.Name())
+	}
+	if len(unimpl) > 0 {
+		a := unimpl[0]
+		return Config{}, fmt.Errorf("%s sets %s, a feature that this server does not implement", a.where, a.item.Name())
 	}
 	if err := validate(c); err != nil {
 		return Config{}, err

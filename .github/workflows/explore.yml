@@ -15,16 +15,21 @@ name: explore
 # that went silent. A runner that ran no test fails ("no unit ran").
 #
 # The jobs of a round, in order:
-#   plan    resolves the commit, and lists the runners of the parts that the
-#           round runs.
-#   part    runs one runner of a part. At most 6 runners run at once.
-#   round   lists the failures.
-#   again   runs the failed tests of a runner again, three times, each time
-#           on a runner of its own, with the same commit and the same
-#           arguments. At most 6 run at once.
-#   report  writes what failed, and files the issues.
-#   next    starts the next round on main, and files the issue of a
-#           failure of report.
+#   plan         resolves the commit, and lists the runners of the parts that
+#                the round runs.
+#   record-crash records the shared server crash scenario for harness-a when
+#                inputs.run is empty.
+#   part         runs one runner of a part. At most 6 runners run at once.
+#   round        lists the failures of the parts and of record-crash, and
+#                checks whether shard merges are needed.
+#   merge-short  verifies the merged coverage of harness-short-fixed shards.
+#   merge-crash  verifies the merged coverage of harness-a crash shards.
+#   again        runs the failed tests of a runner again, three times, each
+#                time on a runner of its own, with the same commit and the
+#                same arguments. At most 6 run at once.
+#   report       writes what failed, and files the issues.
+#   next         starts the next round on main, and files the issue of a
+#                failure of report.
 #
 # Each round starts the next round on main with the default inputs, unless
 # a run of this workflow already waits. All the rounds share one
@@ -114,8 +119,10 @@ env:
   #     to 26 minutes)
   #   fuzz                                                11%
   #     (fuzz: 4 runners of about 30 minutes)
-  # A round takes about 1,120 runner-minutes: about three hours on 6
-  # runners.
+  # A round has 98 part runners (plus record-crash and up to two merge jobs).
+  # Before sharding conformance* and harness-short-fixed (76 runners), a round
+  # took about 1,120 runner-minutes (about three hours on 6 runners); the 22
+  # added shards keep the same test work while adding per-runner setup.
   PARTS: |
     # part                          width  kind            budget  deadline  cache
       units                         1      race-rest       13m     25m       save
@@ -234,9 +241,10 @@ jobs:
       - name: Record the server crash scenario
         env:
           CGO_ENABLED: "0"
+          OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
         run: |
           dir="$RUNNER_TEMP/crash-scenario"
-          go test -count=1 -timeout 10m -tags osmiatest -run '^TestCrashPointsOfAServer$' ./test/harness -args -processes -crash-record="$dir"
+          go test -count=1 -timeout 10m -tags osmiatest -run '^TestCrashPointsOfAServer$' ./test/harness -args -processes -crash-record="$dir" 2>&1 | tee "$RUNNER_TEMP/output.txt"
           ls -lh "$dir"
           tar -czf "$RUNNER_TEMP/crash-scenario.tar.gz" -C "$RUNNER_TEMP" crash-scenario
           ls -lh "$RUNNER_TEMP/crash-scenario.tar.gz"
@@ -246,6 +254,17 @@ jobs:
           path: ${{ runner.temp }}/crash-scenario.tar.gz
           if-no-files-found: error
           retention-days: 7
+      - name: Keep the output of record-crash
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: output-record-crash
+          path: |
+            ${{ runner.temp }}/output.txt
+            ${{ runner.temp }}/crash-scenario
+            ${{ runner.temp }}/harness
+          if-no-files-found: ignore
+          retention-days: 30
 
   part:
     name: part (${{ matrix.name }})
@@ -259,10 +278,12 @@ jobs:
       max-parallel: 6
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: ${{ !(matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result != 'success') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - id: go
+        if: ${{ !(matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result != 'success') }}
         uses: ./.github/actions/go
         with:
           kind: ${{ matrix.kind }}
@@ -287,17 +308,18 @@ jobs:
           CGO_ENABLED=1 go build -trimpath -race -tags osmiatest -o "$bin/osmia-test" ./cmd/osmia
           rm -r "$bin"
       - name: Get the recorded crash scenario
-        if: matrix.part == 'harness-a' && inputs.run == ''
+        if: ${{ matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result == 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-scenario
           path: ${{ runner.temp }}
       - name: Extract the recorded crash scenario
-        if: matrix.part == 'harness-a' && inputs.run == ''
+        if: ${{ matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result == 'success' }}
         run: |
           rm -rf "$RUNNER_TEMP/crash-scenario"
           tar -xzf "$RUNNER_TEMP/crash-scenario.tar.gz" -C "$RUNNER_TEMP"
-      - uses: ./.github/actions/part
+      - if: ${{ !(matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result != 'success') }}
+        uses: ./.github/actions/part
         with:
           name: ${{ matrix.name }}
           part: ${{ matrix.part }}
@@ -311,7 +333,7 @@ jobs:
           artifact: unit-${{ matrix.name }}
           crash-scenario: ${{ matrix.part == 'harness-a' && inputs.run == '' && format('{0}/crash-scenario', runner.temp) || '' }}
       - name: Keep the results of the runner
-        if: always()
+        if: ${{ always() && !(matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result != 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unit-${{ matrix.name }}
@@ -319,7 +341,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Keep the output of the tests
-        if: failure()
+        if: ${{ failure() && !(matrix.part == 'harness-a' && inputs.run == '' && needs.record-crash.result != 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: output-${{ matrix.name }}
@@ -333,7 +355,7 @@ jobs:
 
   round:
     name: round (${{ needs.plan.outputs.sha }})
-    needs: [plan, part]
+    needs: [plan, record-crash, part]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -345,6 +367,10 @@ jobs:
       failed: ${{ steps.again.outputs.failed }}
       has_again: ${{ steps.again.outputs.has_again }}
       again: ${{ steps.again.outputs.again }}
+      need_short_merge: ${{ steps.merges.outputs.need_short_merge }}
+      short_width: ${{ steps.merges.outputs.short_width }}
+      need_crash_merge: ${{ steps.merges.outputs.need_crash_merge }}
+      crash_width: ${{ steps.merges.outputs.crash_width }}
     steps:
       # The steps of the job call gh through tools/ghretry/ghretry.sh, so
       # the job checks out that directory of the commit of the workflow.
@@ -365,21 +391,34 @@ jobs:
       # and the number of runs with it. A runner that failed outside its
       # tests has a line with "-" as the package and the test, and the kind
       # none (no unit ran), error (stress could not run go test), or job
-      # (the job ended without a result).
+      # (the job ended without a result). A failed record-crash job emits
+      # one row with kind record and skips harness-a rows and reruns.
       - name: List the failures of the round
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           MATRIX: ${{ needs.plan.outputs.matrix }}
+          INPUT_RUN: ${{ inputs.run }}
+          RECORD_CRASH_RESULT: ${{ needs.record-crash.result }}
         run: |
           . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
           dir="$RUNNER_TEMP/round"
           mkdir -p "$dir"
           : > "$dir/runners.tsv"
           : > "$dir/rows.tsv"
+          INPUT_RUN=${INPUT_RUN:-}
+          RECORD_CRASH_RESULT=${RECORD_CRASH_RESULT:-skipped}
+          record_crash_failed=false
+          if [ -z "$INPUT_RUN" ] && [ "$RECORD_CRASH_RESULT" != success ] && [ "$RECORD_CRASH_RESULT" != skipped ]; then
+            record_crash_failed=true
+          fi
           gh_retry api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate \
             --jq '.jobs[] | select((.name | startswith("part (")) and .started_at != null and .completed_at != null) | [(.name | ltrimstr("part (") | rtrimstr(")")), ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601))] | @tsv' > "$dir/jobs.tsv"
-          while IFS= read -r name; do
+          while IFS=$'\t' read -r name part; do
+            if [ "$record_crash_failed" = true ] && [ "$part" = harness-a ]; then
+              printf '%s\t%s\t%s\t%s\n' "$name" skipped 0 0 >> "$dir/runners.tsv"
+              continue
+            fi
             u="$RUNNER_TEMP/units/unit-$name"
             result=job
             passes=0
@@ -402,94 +441,63 @@ jobs:
             if [ "$result" != failed ]; then
               printf '%s\t-\t-\t%s\t1\n' "$name" "$result" >> "$dir/rows.tsv"
             fi
-          done < <(jq -r '.include[].name' <<< "$MATRIX")
+          done < <(jq -r '.include[] | [.name, (.part // "-")] | @tsv' <<< "$MATRIX")
+          if [ "$record_crash_failed" = true ]; then
+            printf 'record-crash\t-\t-\trecord\t1\n' >> "$dir/rows.tsv"
+          fi
       - id: merges
         name: Check whether shard merges are needed
         env:
           MATRIX: ${{ needs.plan.outputs.matrix }}
           INPUT_RUN: ${{ inputs.run }}
+          RECORD_CRASH_RESULT: ${{ needs.record-crash.result }}
         run: |
           dir="$RUNNER_TEMP/round"
-          need_all_passed() {
-            local prefix=$1 width=$2 k name
+          INPUT_RUN=${INPUT_RUN:-}
+          RECORD_CRASH_RESULT=${RECORD_CRASH_RESULT:-skipped}
+          part_width() {
+            local part=$1 widths count width k name
             [ -z "$INPUT_RUN" ] || return 1
+            widths=$(jq -r --arg p "$part" '[.include[] | select(.part == $p) | .width] | unique | .[]' <<< "$MATRIX")
+            [ -n "$widths" ] || return 1
+            count=$(wc -l <<< "$widths")
+            if [ "$count" -ne 1 ]; then
+              echo "inconsistent widths for part $part: $widths" >&2
+              return 1
+            fi
+            width=$widths
+            if ! [[ "$width" =~ ^[1-9][0-9]*$ ]]; then
+              echo "invalid width $width for part $part" >&2
+              return 1
+            fi
             for ((k = 0; k < width; k++)); do
-              name="$prefix-$k"
+              name=$part
+              if [ "$width" -gt 1 ]; then
+                name="$part-$k"
+              fi
               jq -e --arg n "$name" 'any(.include[]; .name == $n)' <<< "$MATRIX" > /dev/null || return 1
               awk -F '\t' -v n="$name" '$1 == n && $2 == "passed" { found = 1 } END { exit !found }' "$dir/runners.tsv" || return 1
             done
+            printf '%s\n' "$width"
           }
           need_short_merge=false
-          if need_all_passed harness-short-fixed 3; then
+          short_width=0
+          if w=$(part_width harness-short-fixed); then
             need_short_merge=true
+            short_width=$w
           fi
           need_crash_merge=false
-          if need_all_passed harness-a 6; then
+          crash_width=0
+          if [ "$RECORD_CRASH_RESULT" = success ] && w=$(part_width harness-a); then
             need_crash_merge=true
+            crash_width=$w
           fi
           {
             echo "need_short_merge=$need_short_merge"
+            echo "short_width=$short_width"
             echo "need_crash_merge=$need_crash_merge"
+            echo "crash_width=$crash_width"
           } >> "$GITHUB_OUTPUT"
-      - if: steps.merges.outputs.need_short_merge == 'true' || steps.merges.outputs.need_crash_merge == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-      - if: steps.merges.outputs.need_short_merge == 'true' || steps.merges.outputs.need_crash_merge == 'true'
-        uses: ./.github/actions/go
-        with:
-          kind: test-osmiatest
-          save: "false"
-      - name: Merge the shards of TestShortRun
-        if: steps.merges.outputs.need_short_merge == 'true'
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          dir="$RUNNER_TEMP/round"
-          merge_dir="$RUNNER_TEMP/short-merge"
-          rm -rf "$merge_dir"
-          mkdir -p "$merge_dir"
-          ok=true
-          for k in 0 1 2; do
-            src="$RUNNER_TEMP/units/unit-harness-short-fixed-$k/short-part.json"
-            if [ -f "$src" ]; then
-              cp "$src" "$merge_dir/part-$k.json"
-            else
-              echo "missing short run report: $src"
-              ok=false
-            fi
-          done
-          if [ "$ok" = true ]; then
-            go test -count=1 -tags osmiatest -run '^TestShortRunMerge$' ./test/harness -args -short-merge="$merge_dir" || ok=false
-          fi
-          if [ "$ok" != true ]; then
-            printf 'harness-short-fixed-merge\t-\t-\tmerge\t1\n' >> "$dir/rows.tsv"
-          fi
-      - name: Merge the shards of TestCrashPointsOfAServer
-        if: steps.merges.outputs.need_crash_merge == 'true'
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          dir="$RUNNER_TEMP/round"
-          merge_dir="$RUNNER_TEMP/crash-merge"
-          rm -rf "$merge_dir"
-          mkdir -p "$merge_dir"
-          ok=true
-          for k in 0 1 2 3 4 5; do
-            src="$RUNNER_TEMP/units/unit-harness-a-$k/crash-part.json"
-            if [ -f "$src" ]; then
-              cp "$src" "$merge_dir/part-$k.json"
-            else
-              echo "missing crash part report: $src"
-              ok=false
-            fi
-          done
-          if [ "$ok" = true ]; then
-            go test -count=1 -tags osmiatest -run '^TestCrashPointsMerge$' ./test/harness -args -crash-merge="$merge_dir" || ok=false
-          fi
-          if [ "$ok" != true ]; then
-            printf 'harness-crash-merge\t-\t-\tmerge\t1\n' >> "$dir/rows.tsv"
-          fi
       - id: again
         name: List the runners to run again
         env:
@@ -541,6 +549,108 @@ jobs:
             ${{ runner.temp }}/round/rows.tsv
           if-no-files-found: error
           retention-days: 7
+
+  merge-short:
+    name: merge-short
+    needs: [plan, round]
+    if: ${{ !cancelled() && needs.round.outputs.need_short_merge == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+      - uses: ./.github/actions/go
+        with:
+          kind: test-osmiatest
+          save: "false"
+      - name: Get the short run shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unit-harness-short-fixed-*
+          path: ${{ runner.temp }}/units
+          merge-multiple: true
+      - name: Merge the shards of TestShortRun
+        env:
+          CGO_ENABLED: "0"
+          WIDTH: ${{ needs.round.outputs.short_width }}
+        run: |
+          if ! [[ "$WIDTH" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid short run merge width: $WIDTH"
+            exit 1
+          fi
+          merge_dir="$RUNNER_TEMP/short-merge"
+          rm -rf "$merge_dir"
+          mkdir -p "$merge_dir"
+          ok=true
+          for ((k = 0; k < WIDTH; k++)); do
+            name="harness-short-fixed"
+            if [ "$WIDTH" -gt 1 ]; then
+              name="harness-short-fixed-$k"
+            fi
+            src="$RUNNER_TEMP/units/unit-$name/short-part.json"
+            if [ -f "$src" ]; then
+              cp "$src" "$merge_dir/part-$k.json"
+            else
+              echo "missing short run report: $src"
+              ok=false
+            fi
+          done
+          if [ "$ok" != true ]; then
+            exit 1
+          fi
+          go run ./tools/testrun -- -count=1 -tags osmiatest -run '^TestShortRunMerge$' ./test/harness -args -short-merge="$merge_dir"
+
+  merge-crash:
+    name: merge-crash
+    needs: [plan, round]
+    if: ${{ !cancelled() && needs.round.outputs.need_crash_merge == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+      - uses: ./.github/actions/go
+        with:
+          kind: test-osmiatest
+          save: "false"
+      - name: Get the crash scenario shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unit-harness-a-*
+          path: ${{ runner.temp }}/units
+          merge-multiple: true
+      - name: Merge the shards of TestCrashPointsOfAServer
+        env:
+          CGO_ENABLED: "0"
+          WIDTH: ${{ needs.round.outputs.crash_width }}
+        run: |
+          if ! [[ "$WIDTH" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid crash merge width: $WIDTH"
+            exit 1
+          fi
+          merge_dir="$RUNNER_TEMP/crash-merge"
+          rm -rf "$merge_dir"
+          mkdir -p "$merge_dir"
+          ok=true
+          for ((k = 0; k < WIDTH; k++)); do
+            name="harness-a"
+            if [ "$WIDTH" -gt 1 ]; then
+              name="harness-a-$k"
+            fi
+            src="$RUNNER_TEMP/units/unit-$name/crash-part.json"
+            if [ -f "$src" ]; then
+              cp "$src" "$merge_dir/part-$k.json"
+            else
+              echo "missing crash part report: $src"
+              ok=false
+            fi
+          done
+          if [ "$ok" != true ]; then
+            exit 1
+          fi
+          go run ./tools/testrun -- -count=1 -tags osmiatest -run '^TestCrashPointsMerge$' ./test/harness -args -crash-merge="$merge_dir"
 
   again:
     name: again (${{ matrix.name }}, ${{ matrix.attempt }})
@@ -622,8 +732,8 @@ jobs:
   # each test. The action failure-issues files them, or adds a comment to
   # the open issue with the same title.
   report:
-    needs: [plan, round, again]
-    if: ${{ !cancelled() && needs.round.outputs.failed == 'true' }}
+    needs: [plan, round, again, merge-short, merge-crash]
+    if: ${{ !cancelled() && (needs.round.outputs.failed == 'true' || (needs.merge-short.result != 'success' && needs.merge-short.result != 'skipped') || (needs.merge-crash.result != 'success' && needs.merge-crash.result != 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -662,10 +772,19 @@ jobs:
           REF: ${{ inputs.ref }}
           ISSUES: ${{ needs.plan.outputs.issues }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MERGE_SHORT_RESULT: ${{ needs.merge-short.result }}
+          MERGE_CRASH_RESULT: ${{ needs.merge-crash.result }}
         run: |
           . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
           dir="$RUNNER_TEMP/report"
           mkdir -p "$dir"
+          cp "$RUNNER_TEMP/round/rows.tsv" "$dir/rows.tsv"
+          if [ "${MERGE_SHORT_RESULT:-skipped}" != success ] && [ "${MERGE_SHORT_RESULT:-skipped}" != skipped ]; then
+            printf 'harness-short-fixed-merge\t-\t-\tmerge\t1\n' >> "$dir/rows.tsv"
+          fi
+          if [ "${MERGE_CRASH_RESULT:-skipped}" != success ] && [ "${MERGE_CRASH_RESULT:-skipped}" != skipped ]; then
+            printf 'harness-crash-merge\t-\t-\tmerge\t1\n' >> "$dir/rows.tsv"
+          fi
           # outcome writes the outcome of the row of runner $1, package $2,
           # and test $3 in the run again $4: pass, fail, or lost when the run
           # again has no result.
@@ -715,7 +834,7 @@ jobs:
             if [ "$kind" = deadline ]; then
               again="not run again"
               verdict=deadline
-            elif [ "$kind" = merge ]; then
+            elif [ "$kind" = merge ] || [ "$kind" = record ]; then
               again="not run again"
               verdict=regression
             else
@@ -739,7 +858,7 @@ jobs:
               fi
             fi
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$pkg" "$test" "$kind" "$runs" "$again" "$seeds" "$verdict" >> "$dir/classified.tsv"
-          done < "$RUNNER_TEMP/round/rows.tsv"
+          done < "$dir/rows.tsv"
 
           # history.tsv has, for each runner with a failure, the last commit
           # of a standard round where its job passed, the number of commits
@@ -760,7 +879,7 @@ jobs:
             fi
             while IFS= read -r name; do
               if ! awk -F '\t' -v n="$name" '$1 == n { found = 1 } END { exit !found }' "$dir/last.tsv" &&
-                awk -F '\t' -v j="part ($name)" '$1 == j && $2 == "success" { found = 1 } END { exit !found }' "$dir/jobs"; then
+                awk -F '\t' -v n="$name" -v j="part ($name)" '($1 == j || (n == "record-crash" && $1 == n)) && $2 == "success" { found = 1 } END { exit !found }' "$dir/jobs"; then
                 printf '%s\t%s\n' "$name" "$sha" >> "$dir/last.tsv"
               fi
             done < "$dir/wanted"
@@ -804,6 +923,7 @@ jobs:
                 stopped) kind="stopped for no progress" ;;
                 deadline) kind="hit the deadline" ;;
                 merge) kind="the merge of the parts failed" ;;
+                record) kind="recording the crash scenario failed" ;;
                 package) kind="the package failed before any test output" ;;
                 none) kind="no unit ran" ;;
                 error) kind="stress could not run go test" ;;
@@ -849,7 +969,16 @@ jobs:
             echo "Failures of the runs on $REF fail in every run again" > "$issues/regression.title"
             echo regression > "$issues/regression.label"
             {
-              printf '%s found these failures. Each failed again in every one of three runs again.\n\n' "${about^}"
+              has_rerun=$(awk -F '\t' '$8 == "regression" && $6 != "not run again" { found = 1 } END { print found + 0 }' "$dir/classified.tsv")
+              has_no_rerun=$(awk -F '\t' '$8 == "regression" && $6 == "not run again" { found = 1 } END { print found + 0 }' "$dir/classified.tsv")
+              if [ "$has_rerun" -eq 1 ] && [ "$has_no_rerun" -eq 1 ]; then
+                reg_intro="Each rerun failure failed again in every one of three runs again; merge and recording failures were not run again."
+              elif [ "$has_no_rerun" -eq 1 ]; then
+                reg_intro="They were not run again."
+              else
+                reg_intro="Each failed again in every one of three runs again."
+              fi
+              printf '%s found these failures. %s\n\n' "${about^}" "$reg_intro"
               cat "$dir/table"
               printf '\n%s\n' "$facts"
             } > "$issues/regression.body"
@@ -959,7 +1088,7 @@ jobs:
   # issue with the same title: report may have filed none of the failures
   # of the round.
   next:
-    needs: [plan, part, round, again, report]
+    needs: [plan, part, round, again, merge-short, merge-crash, report]
     if: >-
       ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (needs.plan.result == 'success' ||
       inputs.ref != 'main' || inputs.parts != '' || inputs.run != '' || inputs.stall != '') }}

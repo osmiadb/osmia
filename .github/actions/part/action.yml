@@ -329,8 +329,14 @@ runs:
           # process, which no job of ci.yml does.
           #
           # The first half of the shards runs -cpu 1 and the second half runs
-          # -cpu 4. Within each half, the sorted top-level test list (excluding
-          # TestOutputCheckOfEveryTest) is partitioned by index % (width/2), and
+          # -cpu 4. Within each half, the three catalog/definition-limit tests
+          # are pinned to fixed groups independent of alphabetical position
+          # (TestADefinitionHasAtMost1MiB to 0, TestTheCatalogHasAtMost64MiB to
+          # 1, and TestAlterTableKeepsTheLimitOfTheCatalog to 2 % (width/2)),
+          # so the two TestA* tests stay apart from TestTheCatalogHasAtMost64MiB
+          # when width/2 == 2 and all three run in separate shards when
+          # width/2 >= 3. The remaining sorted top-level tests (excluding
+          # TestOutputCheckOfEveryTest) are partitioned by index % (width/2), and
           # TestOutputCheckOfEveryTest is appended once per shard.
           conformance-release | conformance-osmiatest | conformance-race-release | conformance-race-osmiatest)
             tags=()
@@ -364,9 +370,19 @@ runs:
               exit 1
             fi
             mine=()
-            for i in "${!all_tests[@]}"; do
-              if [ $((i % half)) -eq "$g" ]; then
-                mine+=("${all_tests[$i]}")
+            idx=0
+            for t in "${all_tests[@]}"; do
+              case "$t" in
+                TestADefinitionHasAtMost1MiB) target=0 ;;
+                TestTheCatalogHasAtMost64MiB) target=1 ;;
+                TestAlterTableKeepsTheLimitOfTheCatalog) target=$((2 % half)) ;;
+                *)
+                  target=$((idx % half))
+                  idx=$((idx + 1))
+                  ;;
+              esac
+              if [ "$target" -eq "$g" ]; then
+                mine+=("$t")
               fi
             done
             if [ "${#mine[@]}" -eq 0 ]; then

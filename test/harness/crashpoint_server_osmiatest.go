@@ -157,6 +157,8 @@ type serverScenario struct {
 	consumeMarks []consumeMark
 	// tenants are the primary tenant IDs created by the crash scenario load.
 	tenants []string
+	// recordingSHA256 digests recording.json and the sorted removed WAL entries.
+	recordingSHA256 string
 	// commits are the epoch-grouped global committed entries of the scenario.
 	commits           []history.Commit
 	commitsByShard    map[ids.ShardID][]history.Commit
@@ -275,16 +277,24 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 	if vs := check.CheckStop(stop); len(vs) > 0 {
 		return nil, vs, nil
 	}
-	if _, err := populateServerScenario(ctx, sc, dir); err != nil {
+	if _, err := populateServerScenario(ctx, sc, dir, ""); err != nil {
 		return nil, nil, err
 	}
 	return sc, nil, nil
 }
 
-func populateServerScenario(ctx context.Context, sc *serverScenario, dir string) (string, error) {
+func populateServerScenario(ctx context.Context, sc *serverScenario, dir, wantSHA string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(dir, crashRecordingFile))
 	if err != nil {
 		return "", fmt.Errorf("read the recording of the disk of the server: %w", err)
+	}
+	removedFiles, err := readRemovedWALFiles(filepath.Join(dir, removedWALDir))
+	if err != nil {
+		return "", err
+	}
+	sha := digestScenarioFiles(data, removedFiles)
+	if wantSHA != "" && sha != wantSHA {
+		return "", fmt.Errorf("crash scenario recording_sha256 mismatch: file has %s, scenario expects %s", sha, wantSHA)
 	}
 	sc.disk = &vfs.Recording{}
 	if err := sc.disk.UnmarshalJSON(data); err != nil {
@@ -294,10 +304,11 @@ func populateServerScenario(ctx context.Context, sc *serverScenario, dir string)
 	if err != nil {
 		return "", fmt.Errorf("rebuild the disk of the server at its end: %w", err)
 	}
-	commits, byShard, frames, err := readAllCommits(ctx, final, filepath.Join(dir, removedWALDir))
+	commits, byShard, frames, err := readAllCommits(ctx, final, removedFiles)
 	if err != nil {
 		return "", err
 	}
+	sc.recordingSHA256 = sha
 	sc.commits, sc.commitsByShard, sc.frames = commits, byShard, frames
 	sc.shardIDs = node.AllShardIDs()
 	if len(sc.shardIDs) != serverShardCount {
@@ -325,7 +336,7 @@ func populateServerScenario(ctx context.Context, sc *serverScenario, dir string)
 		sc.leaderTimeByShard[sid] = lt
 		sc.maxLeaderByShard[sid] = precomputeMaxLeaderTimes(shardCommits)
 	}
-	return sha256Hex(data), nil
+	return sha, nil
 }
 
 func precomputeMaxLeaderTimes(commits []history.Commit) []time.Time {
@@ -399,25 +410,16 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 }
 
 // readAllCommits reads every committed entry of the WAL of the crash
-// scenario, from the first entry: the segments that the WAL removed, which
-// are in the directory removed of the disk of the operating system, and the
-// segments of the WAL on the disk disk.
-func readAllCommits(ctx context.Context, disk vfs.FS, removed string) (_ []history.Commit, _ map[ids.ShardID][]history.Commit, _ []commitlog.FrameEntry, err error) {
+// scenario, from the first entry: the segments that the WAL removed, supplied
+// in removedFiles, and the segments of the WAL on the disk disk.
+func readAllCommits(ctx context.Context, disk vfs.FS, removedFiles []namedFile) (_ []history.Commit, _ map[ids.ShardID][]history.Commit, _ []commitlog.FrameEntry, err error) {
 	copied := vfs.NewMem()
 	const into = "/wal"
 	if err := copied.Mkdir(into); err != nil {
 		return nil, nil, nil, err
 	}
-	entries, err := os.ReadDir(removed)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("list the removed WAL segments: %w", err)
-	}
-	for _, e := range entries {
-		data, err := os.ReadFile(filepath.Join(removed, e.Name()))
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("read the removed WAL segment %s: %w", e.Name(), err)
-		}
-		if err := writeMem(copied, filepath.Join(into, e.Name()), data); err != nil {
+	for _, rf := range removedFiles {
+		if err := writeMem(copied, filepath.Join(into, rf.name), rf.data); err != nil {
 			return nil, nil, nil, err
 		}
 	}

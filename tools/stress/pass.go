@@ -74,9 +74,11 @@ type pkgRun struct {
 	summary string
 	// named says that the pass named a test of this run of the package in
 	// a failure. timedOut says that the test binary printed Go's timeout
-	// panic before the package ended.
-	named    bool
-	timedOut bool
+	// panic before the package ended. subFailed tracks top-level tests whose
+	// current run had a failing subtest.
+	named     bool
+	timedOut  bool
+	subFailed map[string]bool
 }
 
 // testRun is a test that started and did not end.
@@ -191,7 +193,7 @@ func (p *pass) handle(line []byte, now time.Time) {
 	}
 	pkg := p.pkgs[ev.Package]
 	if pkg == nil || ev.Action == "start" {
-		pkg = &pkgRun{name: ev.Package, tests: map[string]*testRun{}}
+		pkg = &pkgRun{name: ev.Package, tests: map[string]*testRun{}, subFailed: map[string]bool{}}
 		p.pkgs[ev.Package] = pkg
 	}
 	pkg.last = now
@@ -201,6 +203,9 @@ func (p *pass) handle(line []byte, now time.Time) {
 		p.ran = true
 		pkg.runs++
 		pkg.tests[ev.Test] = &testRun{seq: pkg.runs, started: now}
+		if !strings.Contains(ev.Test, "/") {
+			delete(pkg.subFailed, ev.Test)
+		}
 	case "pause", "cont":
 		if t != nil {
 			t.paused = ev.Action == "pause"
@@ -255,8 +260,15 @@ func isSummary(line string) bool {
 func (p *pass) endTest(pkg *pkgRun, t *testRun, ev event) {
 	delete(pkg.tests, ev.Test)
 	p.res.time(pkg.name, ev.Test, ev.Elapsed)
+	top, _, hasSub := strings.Cut(ev.Test, "/")
+	if !hasSub {
+		delete(pkg.subFailed, ev.Test)
+	}
 	if ev.Action != "fail" {
 		return
+	}
+	if hasSub {
+		pkg.subFailed[top] = true
 	}
 	block := []string{fmt.Sprintf("--- FAIL: %s\n", ev.Test)}
 	if t != nil {
@@ -283,8 +295,8 @@ func (p *pass) endTest(pkg *pkgRun, t *testRun, ev event) {
 // that failed shows its output, and the output of each of its tests that did
 // not end: the end of its test binary or a stop ended them. When the test
 // binary hit its -timeout, each running top-level test is recorded under the
-// kind deadline (or "-" if none), while any test that emitted fail before the
-// timeout stays failed.
+// kind deadline (or "-" if none), unless it already had a failing subtest or
+// emitted fail before the timeout, in which case it stays failed.
 func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 	delete(p.pkgs, pkg.name)
 	if action != "fail" {
@@ -316,7 +328,11 @@ func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 			return
 		}
 		for _, test := range topLevels(leaves) {
-			p.name(pkg, test, kindDeadline)
+			if pkg.subFailed[test] {
+				p.name(pkg, test, kindFailed)
+			} else {
+				p.name(pkg, test, kindDeadline)
+			}
 		}
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,16 +79,25 @@ func TestSelectCrashTasksPartitioning(t *testing.T) {
 
 func TestResolveCrashPointsConfig(t *testing.T) {
 	cfg, err := resolveCrashPointsConfig("", "", "", "")
-	if err != nil || cfg.mode != crashModeDefault {
-		t.Fatalf("default: cfg=%+v err=%v", cfg, err)
+	if err != nil {
+		t.Fatalf("default err=%v", err)
+	}
+	if _, ok := cfg.(crashDefaultConfig); !ok {
+		t.Fatalf("default: got %T, want crashDefaultConfig", cfg)
 	}
 	cfg, err = resolveCrashPointsConfig("/rec", "", "", "")
-	if err != nil || cfg.mode != crashModeRecord || cfg.recordDir != "/rec" {
-		t.Fatalf("record: cfg=%+v err=%v", cfg, err)
+	if err != nil {
+		t.Fatalf("record err=%v", err)
+	}
+	if got, ok := cfg.(crashRecordConfig); !ok || got.recordDir != "/rec" {
+		t.Fatalf("record: got %#v (%T)", cfg, cfg)
 	}
 	cfg, err = resolveCrashPointsConfig("", "/sc", "2/4", "/rep.json")
-	if err != nil || cfg.mode != crashModeReplay || cfg.part != (FaultPart{Index: 2, Total: 4}) {
-		t.Fatalf("replay: cfg=%+v err=%v", cfg, err)
+	if err != nil {
+		t.Fatalf("replay err=%v", err)
+	}
+	if got, ok := cfg.(crashReplayConfig); !ok || got.scenarioDir != "/sc" || got.part != (FaultPart{Index: 2, Total: 4}) || got.reportPath != "/rep.json" {
+		t.Fatalf("replay: got %#v (%T)", cfg, cfg)
 	}
 
 	for _, tc := range []struct {
@@ -260,7 +270,7 @@ func TestCrashScenarioSaveLoadReplayMergeEndToEnd(t *testing.T) {
 	if err := os.WriteFile(recPath, recBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sha := sha256Hex(recBytes)
+	sha := digestScenarioFiles(recBytes, nil)
 
 	rec := &recorder{
 		events: []history.Event{
@@ -327,7 +337,65 @@ func TestCrashScenarioSaveLoadReplayMergeEndToEnd(t *testing.T) {
 	if err := os.WriteFile(recPath, tamperedBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := loadServerScenario(ctx, scenarioDir); err == nil {
-		t.Fatal("tampered recording.json loaded without SHA error")
+	if _, _, _, err := loadServerScenario(ctx, scenarioDir); err == nil || !strings.Contains(err.Error(), "recording_sha256 mismatch") {
+		t.Fatalf("tampered recording.json err=%v, want recording_sha256 mismatch", err)
+	}
+	if err := os.WriteFile(recPath, recBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adding a file in removed-wal/ must change the digest, fail loadServerScenario,
+	// and fail mergeCrashPartReports when paired with the original digest.
+	extraWAL := filepath.Join(scenarioDir, removedWALDir, "000002.wal")
+	if err := os.WriteFile(extraWAL, []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := loadServerScenario(ctx, scenarioDir); err == nil || !strings.Contains(err.Error(), "recording_sha256 mismatch") {
+		t.Fatalf("added removed-wal file err=%v, want recording_sha256 mismatch", err)
+	}
+	addedFiles, err := readRemovedWALFiles(filepath.Join(scenarioDir, removedWALDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addedSHA := digestScenarioFiles(recBytes, addedFiles)
+	if addedSHA == sha {
+		t.Fatalf("adding removed-wal file kept digest unchanged: %s", addedSHA)
+	}
+	tamperMergeDir := t.TempDir()
+	if err := writeCrashPartReport(filepath.Join(tamperMergeDir, "part-0.json"), FaultPart{Index: 0, Total: 2}, 1, sha, mergedTotal, mergedTotal/2); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCrashPartReport(filepath.Join(tamperMergeDir, "part-1.json"), FaultPart{Index: 1, Total: 2}, 1, addedSHA, mergedTotal, mergedTotal-mergedTotal/2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := mergeCrashPartReports(tamperMergeDir); err == nil {
+		t.Fatal("mergeCrashPartReports succeeded with divergent removed-wal digest, want error")
+	}
+
+	// Modifying bytes of a file in removed-wal/ must also change the digest,
+	// fail loadServerScenario, and fail mergeCrashPartReports.
+	if err := os.WriteFile(extraWAL, []byte("beta!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := loadServerScenario(ctx, scenarioDir); err == nil || !strings.Contains(err.Error(), "recording_sha256 mismatch") {
+		t.Fatalf("modified removed-wal file err=%v, want recording_sha256 mismatch", err)
+	}
+	modFiles, err := readRemovedWALFiles(filepath.Join(scenarioDir, removedWALDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	modSHA := digestScenarioFiles(recBytes, modFiles)
+	if modSHA == addedSHA || modSHA == sha {
+		t.Fatalf("modifying removed-wal file kept digest unchanged: mod=%s added=%s orig=%s", modSHA, addedSHA, sha)
+	}
+	modMergeDir := t.TempDir()
+	if err := writeCrashPartReport(filepath.Join(modMergeDir, "part-0.json"), FaultPart{Index: 0, Total: 2}, 1, addedSHA, mergedTotal, mergedTotal/2); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCrashPartReport(filepath.Join(modMergeDir, "part-1.json"), FaultPart{Index: 1, Total: 2}, 1, modSHA, mergedTotal, mergedTotal-mergedTotal/2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := mergeCrashPartReports(modMergeDir); err == nil {
+		t.Fatal("mergeCrashPartReports succeeded with modified removed-wal digest, want error")
 	}
 }

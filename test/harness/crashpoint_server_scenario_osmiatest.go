@@ -5,11 +5,13 @@ package harness
 import (
 	"context"
 	"crypto/sha256"
+	binenc "encoding/binary"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash"
 	"maps"
 	"os"
 	"path/filepath"
@@ -59,48 +61,53 @@ type crashCohortSummary struct {
 	checkedTasks int
 }
 
-type crashPointsMode int
+type crashPointsConfig interface {
+	crashPointsMode()
+}
 
-const (
-	crashModeDefault crashPointsMode = iota
-	crashModeRecord
-	crashModeReplay
-)
+type crashDefaultConfig struct{}
 
-type crashPointsConfig struct {
-	mode        crashPointsMode
-	recordDir   string
+func (crashDefaultConfig) crashPointsMode() {}
+
+type crashRecordConfig struct {
+	recordDir string
+}
+
+func (crashRecordConfig) crashPointsMode() {}
+
+type crashReplayConfig struct {
 	scenarioDir string
 	part        FaultPart
 	reportPath  string
 }
 
+func (crashReplayConfig) crashPointsMode() {}
+
 func resolveCrashPointsConfig(recordDir, scenarioDir, partVal, reportPath string) (crashPointsConfig, error) {
 	if recordDir != "" {
 		if scenarioDir != "" || partVal != "" || reportPath != "" {
-			return crashPointsConfig{}, errors.New("-crash-record cannot be combined with -crash-scenario, -crash-part, or -crash-report")
+			return nil, errors.New("-crash-record cannot be combined with -crash-scenario, -crash-part, or -crash-report")
 		}
-		return crashPointsConfig{mode: crashModeRecord, recordDir: recordDir}, nil
+		return crashRecordConfig{recordDir: recordDir}, nil
 	}
 	if scenarioDir == "" {
 		if partVal != "" {
-			return crashPointsConfig{}, errors.New("-crash-part requires -crash-scenario so every shard replays the same recording")
+			return nil, errors.New("-crash-part requires -crash-scenario so every shard replays the same recording")
 		}
 		if reportPath != "" {
-			return crashPointsConfig{}, errors.New("-crash-report requires -crash-scenario")
+			return nil, errors.New("-crash-report requires -crash-scenario")
 		}
-		return crashPointsConfig{mode: crashModeDefault}, nil
+		return crashDefaultConfig{}, nil
 	}
 	var part FaultPart
 	if partVal != "" {
 		var err error
 		part, err = ParseFaultPart(partVal)
 		if err != nil {
-			return crashPointsConfig{}, err
+			return nil, err
 		}
 	}
-	return crashPointsConfig{
-		mode:        crashModeReplay,
+	return crashReplayConfig{
 		scenarioDir: scenarioDir,
 		part:        part,
 		reportPath:  reportPath,
@@ -123,9 +130,46 @@ func nextHistoryOp(events []history.Event) int {
 	return next
 }
 
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+type namedFile struct {
+	name string
+	data []byte
+}
+
+func readRemovedWALFiles(removed string) ([]namedFile, error) {
+	entries, err := os.ReadDir(removed)
+	if err != nil {
+		return nil, fmt.Errorf("list the removed WAL segments: %w", err)
+	}
+	files := make([]namedFile, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			return nil, fmt.Errorf("unexpected directory %s in removed WAL directory %s", e.Name(), removed)
+		}
+		data, err := os.ReadFile(filepath.Join(removed, e.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read the removed WAL segment %s: %w", e.Name(), err)
+		}
+		files = append(files, namedFile{name: e.Name(), data: data})
+	}
+	return files, nil
+}
+
+func writeLenBytes(h hash.Hash, b []byte) {
+	var lenBuf [8]byte
+	binenc.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+	h.Write(lenBuf[:])
+	h.Write(b)
+}
+
+func digestScenarioFiles(recording []byte, removedFiles []namedFile) string {
+	h := sha256.New()
+	writeLenBytes(h, []byte(crashRecordingFile))
+	writeLenBytes(h, recording)
+	for _, rf := range removedFiles {
+		writeLenBytes(h, []byte(rf.name))
+		writeLenBytes(h, rf.data)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func validateScenarioMarks(sc *serverScenario) error {
@@ -183,11 +227,7 @@ func recordCrashScenarioToDir(ctx context.Context, dir string, seed Seed) (*serv
 	if err := validateScenarioMarks(sc); err != nil {
 		return nil, nil, "", err
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, crashRecordingFile))
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("read recorded disk %s: %w", crashRecordingFile, err)
-	}
-	sha := sha256Hex(raw)
+	sha := sc.recordingSHA256
 	if err := saveServerScenario(dir, seed, sc, sha); err != nil {
 		return nil, nil, "", err
 	}
@@ -230,12 +270,9 @@ func loadServerScenario(ctx context.Context, dir string) (*serverScenario, Seed,
 		consumeMarks: cMarks,
 		tenants:      doc.Tenants,
 	}
-	sha, err := populateServerScenario(ctx, sc, dir)
+	sha, err := populateServerScenario(ctx, sc, dir, doc.RecordingSHA256)
 	if err != nil {
 		return nil, 0, "", err
-	}
-	if sha != doc.RecordingSHA256 {
-		return nil, 0, "", fmt.Errorf("crash scenario recording_sha256 mismatch: file has %s, scenario expects %s", sha, doc.RecordingSHA256)
 	}
 	if err := validateScenarioMarks(sc); err != nil {
 		return nil, 0, "", err

@@ -247,8 +247,8 @@ func TestCrashPointsOfAServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	const seed = 4
-	switch cfg.mode {
-	case crashModeRecord:
+	switch cfg := cfg.(type) {
+	case crashRecordConfig:
 		sc, stopped, sha, err := recordCrashScenarioToDir(Context(t), cfg.recordDir, seed)
 		if err != nil || len(stopped) > 0 {
 			t.Fatalf("record the scenario: %v, %v", stopped, err)
@@ -256,7 +256,7 @@ func TestCrashPointsOfAServer(t *testing.T) {
 		tasks := buildCrashTasks(seed, sc.disk.Ops())
 		t.Logf("recorded scenario in %s: sha256=%s ops=%d commits=%d tasks=%d", cfg.recordDir, sha, len(sc.disk.Ops()), len(sc.commits), len(tasks))
 		return
-	case crashModeReplay:
+	case crashReplayConfig:
 		root := os.Getenv("OSMIA_HARNESS_KEEP")
 		if root == "" {
 			root = filepath.Join(os.TempDir(), "osmia-harness")
@@ -275,7 +275,7 @@ func TestCrashPointsOfAServer(t *testing.T) {
 			}
 		}
 		return
-	case crashModeDefault:
+	case crashDefaultConfig:
 		sc, stopped, err := recordServerScenario(Context(t), t.TempDir(), seed, nil)
 		if err != nil || len(stopped) > 0 {
 			t.Fatalf("record the scenario: %v, %v", stopped, err)
@@ -296,6 +296,8 @@ func TestCrashPointsOfAServer(t *testing.T) {
 		if points < len(sc.commits) {
 			t.Errorf("the run checked %d crash points, want at least one for each of the %d committed entries", points, len(sc.commits))
 		}
+	default:
+		t.Fatalf("unexpected crash points config type %T", cfg)
 	}
 }
 

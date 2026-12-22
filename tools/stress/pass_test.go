@@ -513,3 +513,51 @@ func TestTimeoutPrefixInFrameLineDoesNotMarkDeadline(t *testing.T) {
 		checkFailures(t, code, stderr, failures, "p\tTestCrash\tfailed\t1\n")
 	})
 }
+
+func TestSubtestFailureBeforeTimeoutStaysFailedWhileOtherTestGetsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &fakeGo{code: 1, steps: []step{
+			{line: ev("start", "p", "")},
+			{line: ev("run", "p", "TestP")},
+			{line: ev("run", "p", "TestP/sub_fail")},
+			{line: ev("run", "p", "TestP/sub_slow")},
+			{line: ev("run", "p", "TestQ")},
+			{wait: 10 * time.Second, line: out("p", "TestP/sub_fail", "    p_test.go:1: boom\n")},
+			{line: frame("p", "TestP/sub_fail", "--- FAIL: TestP/sub_fail (10.00s)\n")},
+			{line: ended("fail", "p", "TestP/sub_fail", 10)},
+			{wait: 50 * time.Second, line: out("p", "", "panic: test timed out after 1m0s\n")},
+			{line: frame("p", "", "FAIL\tp\t60.000s\n")},
+			{line: ended("fail", "p", "", 60)},
+		}}
+		failures := filepath.Join(t.TempDir(), "failures.tsv")
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=1s", "-deadline=5m", "-failures", failures, "--", "./p")
+		checkFailures(t, code, stderr, failures, "p\tTestP\tfailed\t1\np\tTestQ\tdeadline\t1\n")
+	})
+}
+
+func TestNestedSubtestFailureBeforeTimeoutAndCountReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &fakeGo{code: 1, steps: []step{
+			{line: ev("start", "p", "")},
+			// Run 1 of TestR has a failing subtest and finishes as failed.
+			{line: ev("run", "p", "TestR")},
+			{line: ev("run", "p", "TestR/sub")},
+			{line: ended("fail", "p", "TestR/sub", 1)},
+			{line: ended("fail", "p", "TestR", 1)},
+			// Run 2 of TestR has no failing subtest and hits the timeout.
+			{line: ev("run", "p", "TestR")},
+			// TestP has a failing nested subtest while TestP/mid/slow runs at timeout.
+			{line: ev("run", "p", "TestP")},
+			{line: ev("run", "p", "TestP/mid")},
+			{line: ev("run", "p", "TestP/mid/fail")},
+			{line: ended("fail", "p", "TestP/mid/fail", 1)},
+			{line: ev("run", "p", "TestP/mid/slow")},
+			{wait: 60 * time.Second, line: out("p", "", "panic: test timed out after 1m0s\n")},
+			{line: frame("p", "", "FAIL\tp\t60.000s\n")},
+			{line: ended("fail", "p", "", 60)},
+		}}
+		failures := filepath.Join(t.TempDir(), "failures.tsv")
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=1s", "-deadline=5m", "-failures", failures, "--", "-count=2", "./p")
+		checkFailures(t, code, stderr, failures, "p\tTestP\tfailed\t1\np\tTestR\tdeadline\t1\np\tTestR\tfailed\t1\n")
+	})
+}

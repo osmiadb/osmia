@@ -384,25 +384,23 @@ func TestShortRunMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("merged %d parts covering %d seeds: %d fault runs", merged.parts, len(merged.seeds), merged.faults.Runs)
-	for _, msg := range shortRunMergedProblems(harness.ShortSize(), merged, true) {
+	for _, msg := range shortRunMergedProblems(harness.ShortSize(), merged) {
 		t.Error(msg)
 	}
 }
 
 // shortRunMergedProblems returns every fault-count or scene-coverage failure
 // in merged.
-func shortRunMergedProblems(size harness.Size, merged *shortMergedReport, checkAllScenes bool) []string {
+func shortRunMergedProblems(size harness.Size, merged *shortMergedReport) []string {
 	var problems []string
 	problems = append(problems, faultProblems(size, "", len(merged.seeds), merged.faults)...)
 	if missing := merged.faults.Scenes.Missing(check.SkipRowSceneNames); len(missing) > 0 {
 		problems = append(problems, fmt.Sprintf("the scenes %v of ON ROW ERROR SKIP did not happen in the runs of the faults", missing))
 	}
-	if checkAllScenes {
-		all := check.Scenes{}
-		all.Add(merged.total)
-		all.Add(merged.faults.Scenes)
-		problems = append(problems, shortRunSceneProblems(merged.servers, all)...)
-	}
+	all := check.Scenes{}
+	all.Add(merged.total)
+	all.Add(merged.faults.Scenes)
+	problems = append(problems, shortRunSceneProblems(merged.servers, all)...)
 	return problems
 }
 

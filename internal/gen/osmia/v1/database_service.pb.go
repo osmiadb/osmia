@@ -972,15 +972,15 @@ type TransactionRequest_Begin struct {
 }
 
 type TransactionRequest_Execute struct {
-	Execute *SqlStep `protobuf:"bytes,2,opt,name=execute,proto3,oneof"` // An SQL statement of the data plane.
+	Execute *SqlStep `protobuf:"bytes,2,opt,name=execute,proto3,oneof"` // An SQL statement of the data plane. May be sent without waiting for earlier responses.
 }
 
 type TransactionRequest_Commit struct {
-	Commit *CommitTx `protobuf:"bytes,3,opt,name=commit,proto3,oneof"`
+	Commit *CommitTx `protobuf:"bytes,3,opt,name=commit,proto3,oneof"` // Ends the transaction and commits it. May be sent without waiting for earlier responses.
 }
 
 type TransactionRequest_Rollback struct {
-	Rollback *RollbackTx `protobuf:"bytes,4,opt,name=rollback,proto3,oneof"`
+	Rollback *RollbackTx `protobuf:"bytes,4,opt,name=rollback,proto3,oneof"` // Ends the transaction and aborts it. May be sent without waiting for earlier responses.
 }
 
 func (*TransactionRequest_Begin) isTransactionRequest_Action() {}
@@ -994,7 +994,7 @@ func (*TransactionRequest_Rollback) isTransactionRequest_Action() {}
 type BeginTx struct {
 	state                  protoimpl.MessageState `protogen:"open.v1"`
 	Tenant                 *TenantKey             `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"`                                                               // If omitted, the transaction does not specify a tenant.
-	IdempotencyKey         string                 `protobuf:"bytes,2,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`                         // If the key is recorded, the stream ends with committed (with replayed set) instead of begun.
+	IdempotencyKey         string                 `protobuf:"bytes,2,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`                         // If the key is recorded, the stream ends with committed (with replayed set) instead of begun, ignoring later messages sent on the stream.
 	IdempotencyTtl         *durationpb.Duration   `protobuf:"bytes,3,opt,name=idempotency_ttl,json=idempotencyTtl,proto3" json:"idempotency_ttl,omitempty"`                         // If omitted, 1 hour. The maximum is 7 days.
 	Tag                    string                 `protobuf:"bytes,4,opt,name=tag,proto3" json:"tag,omitempty"`                                                                     // Optional. A name that identifies the operation.
 	ReadOnly               bool                   `protobuf:"varint,5,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`                                          // The transaction only reads its snapshot.
@@ -1083,9 +1083,9 @@ func (x *BeginTx) GetFenceToken() string {
 	return ""
 }
 
+// Ends the interactive transaction and commits it.
 type CommitTx struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Steps         []*SqlStep             `protobuf:"bytes,1,rep,name=steps,proto3" json:"steps,omitempty"` // Steps that run before the commit, in order.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1118,13 +1118,6 @@ func (x *CommitTx) ProtoReflect() protoreflect.Message {
 // Deprecated: Use CommitTx.ProtoReflect.Descriptor instead.
 func (*CommitTx) Descriptor() ([]byte, []int) {
 	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{12}
-}
-
-func (x *CommitTx) GetSteps() []*SqlStep {
-	if x != nil {
-		return x.Steps
-	}
-	return nil
 }
 
 type RollbackTx struct {
@@ -1297,10 +1290,10 @@ func (*BeginTxResult) Descriptor() ([]byte, []int) {
 	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{15}
 }
 
+// The commit response of an interactive transaction.
 type CommitTxResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Results       []*StepResult          `protobuf:"bytes,3,rep,name=results,proto3" json:"results,omitempty"`    // One for each element of CommitTx.steps, in the same order.
-	Replayed      bool                   `protobuf:"varint,2,opt,name=replayed,proto3" json:"replayed,omitempty"` // The server returned the first response because of idempotency_key.
+	Replayed      bool                   `protobuf:"varint,1,opt,name=replayed,proto3" json:"replayed,omitempty"` // The server returned the first response because of idempotency_key.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1333,13 +1326,6 @@ func (x *CommitTxResult) ProtoReflect() protoreflect.Message {
 // Deprecated: Use CommitTxResult.ProtoReflect.Descriptor instead.
 func (*CommitTxResult) Descriptor() ([]byte, []int) {
 	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{16}
-}
-
-func (x *CommitTxResult) GetResults() []*StepResult {
-	if x != nil {
-		return x.Results
-	}
-	return nil
 }
 
 func (x *CommitTxResult) GetReplayed() bool {
@@ -3399,9 +3385,9 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\tread_only\x18\x05 \x01(\bR\breadOnly\x127\n" +
 	"\x17idempotency_fingerprint\x18\x06 \x01(\fR\x16idempotencyFingerprint\x12\x1f\n" +
 	"\vfence_token\x18\a \x01(\tR\n" +
-	"fenceToken\"3\n" +
-	"\bCommitTx\x12'\n" +
-	"\x05steps\x18\x01 \x03(\v2\x11.osmia.v1.SqlStepR\x05steps\"\f\n" +
+	"fenceToken\"\n" +
+	"\n" +
+	"\bCommitTx\"\f\n" +
 	"\n" +
 	"RollbackTx\"\xb6\x01\n" +
 	"\x13TransactionResponse\x12/\n" +
@@ -3409,10 +3395,9 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x04step\x18\x02 \x01(\v2\x14.osmia.v1.StepResultH\x00R\x04step\x128\n" +
 	"\tcommitted\x18\x03 \x01(\v2\x18.osmia.v1.CommitTxResultH\x00R\tcommittedB\b\n" +
 	"\x06result\"\x0f\n" +
-	"\rBeginTxResult\"b\n" +
-	"\x0eCommitTxResult\x12.\n" +
-	"\aresults\x18\x03 \x03(\v2\x14.osmia.v1.StepResultR\aresults\x12\x1a\n" +
-	"\breplayed\x18\x02 \x01(\bR\breplayedJ\x04\b\x01\x10\x02\"\xd6\x02\n" +
+	"\rBeginTxResult\",\n" +
+	"\x0eCommitTxResult\x12\x1a\n" +
+	"\breplayed\x18\x01 \x01(\bR\breplayed\"\xd6\x02\n" +
 	"\x10ExecuteTxRequest\x12'\n" +
 	"\x0fidempotency_key\x18\x01 \x01(\tR\x0eidempotencyKey\x12B\n" +
 	"\x0fidempotency_ttl\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x0eidempotencyTtl\x12'\n" +
@@ -3705,81 +3690,79 @@ var file_osmia_v1_database_service_proto_depIdxs = []int32{
 	14, // 19: osmia.v1.TransactionRequest.rollback:type_name -> osmia.v1.RollbackTx
 	8,  // 20: osmia.v1.BeginTx.tenant:type_name -> osmia.v1.TenantKey
 	57, // 21: osmia.v1.BeginTx.idempotency_ttl:type_name -> google.protobuf.Duration
-	19, // 22: osmia.v1.CommitTx.steps:type_name -> osmia.v1.SqlStep
-	16, // 23: osmia.v1.TransactionResponse.begun:type_name -> osmia.v1.BeginTxResult
-	25, // 24: osmia.v1.TransactionResponse.step:type_name -> osmia.v1.StepResult
-	17, // 25: osmia.v1.TransactionResponse.committed:type_name -> osmia.v1.CommitTxResult
-	25, // 26: osmia.v1.CommitTxResult.results:type_name -> osmia.v1.StepResult
-	57, // 27: osmia.v1.ExecuteTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
-	19, // 28: osmia.v1.ExecuteTxRequest.steps:type_name -> osmia.v1.SqlStep
-	8,  // 29: osmia.v1.ExecuteTxRequest.tenant:type_name -> osmia.v1.TenantKey
-	47, // 30: osmia.v1.SqlStep.params:type_name -> osmia.v1.SqlStep.ParamsEntry
-	48, // 31: osmia.v1.SqlStep.step_params:type_name -> osmia.v1.SqlStep.StepParamsEntry
-	22, // 32: osmia.v1.SqlStep.assert:type_name -> osmia.v1.Assertion
-	21, // 33: osmia.v1.StepRef.columns:type_name -> osmia.v1.StepColumns
-	23, // 34: osmia.v1.Assertion.matched:type_name -> osmia.v1.CountBound
-	23, // 35: osmia.v1.Assertion.changed:type_name -> osmia.v1.CountBound
-	0,  // 36: osmia.v1.CountBound.op:type_name -> osmia.v1.BoundOp
-	25, // 37: osmia.v1.ExecuteTxResponse.results:type_name -> osmia.v1.StepResult
-	27, // 38: osmia.v1.StepResult.rows:type_name -> osmia.v1.ResultSet
-	26, // 39: osmia.v1.StepResult.row_errors:type_name -> osmia.v1.RowError
-	49, // 40: osmia.v1.RowError.metadata:type_name -> osmia.v1.RowError.MetadataEntry
-	28, // 41: osmia.v1.ResultSet.columns:type_name -> osmia.v1.Column
-	29, // 42: osmia.v1.ResultSet.rows:type_name -> osmia.v1.Row
-	3,  // 43: osmia.v1.Row.values:type_name -> osmia.v1.Value
-	8,  // 44: osmia.v1.ExtendRequest.tenant:type_name -> osmia.v1.TenantKey
-	50, // 45: osmia.v1.ControlRequest.params:type_name -> osmia.v1.ControlRequest.ParamsEntry
-	19, // 46: osmia.v1.ExecuteCatalogTxRequest.statements:type_name -> osmia.v1.SqlStep
-	57, // 47: osmia.v1.ExecuteCatalogTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
-	25, // 48: osmia.v1.ExecuteCatalogTxResponse.results:type_name -> osmia.v1.StepResult
-	8,  // 49: osmia.v1.StartJobRequest.tenant:type_name -> osmia.v1.TenantKey
-	51, // 50: osmia.v1.StartJobRequest.params:type_name -> osmia.v1.StartJobRequest.ParamsEntry
-	57, // 51: osmia.v1.StartJobRequest.idempotency_ttl:type_name -> google.protobuf.Duration
-	8,  // 52: osmia.v1.ControlJobRequest.tenant:type_name -> osmia.v1.TenantKey
-	52, // 53: osmia.v1.ControlJobRequest.params:type_name -> osmia.v1.ControlJobRequest.ParamsEntry
-	41, // 54: osmia.v1.ConsumeRequest.init:type_name -> osmia.v1.SubscribeInit
-	42, // 55: osmia.v1.ConsumeRequest.credit:type_name -> osmia.v1.PullCredit
-	8,  // 56: osmia.v1.SubscribeInit.tenant:type_name -> osmia.v1.TenantKey
-	44, // 57: osmia.v1.ConsumeResponse.subscribed:type_name -> osmia.v1.SubscribeResult
-	45, // 58: osmia.v1.ConsumeResponse.message:type_name -> osmia.v1.DeliveredMessage
-	55, // 59: osmia.v1.DeliveredMessage.emitted_at:type_name -> google.protobuf.Timestamp
-	8,  // 60: osmia.v1.DeliveredMessage.tenant:type_name -> osmia.v1.TenantKey
-	57, // 61: osmia.v1.DeliveredMessage.ack_wait:type_name -> google.protobuf.Duration
-	53, // 62: osmia.v1.DeliveredMessage.headers:type_name -> osmia.v1.DeliveredMessage.HeadersEntry
-	28, // 63: osmia.v1.DeliveredMessage.columns:type_name -> osmia.v1.Column
-	3,  // 64: osmia.v1.DeliveredMessage.values:type_name -> osmia.v1.Value
-	55, // 65: osmia.v1.DeliveredMessage.scheduled_at:type_name -> google.protobuf.Timestamp
-	3,  // 66: osmia.v1.QueryRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	3,  // 67: osmia.v1.SqlStep.ParamsEntry.value:type_name -> osmia.v1.Value
-	20, // 68: osmia.v1.SqlStep.StepParamsEntry.value:type_name -> osmia.v1.StepRef
-	3,  // 69: osmia.v1.ControlRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	3,  // 70: osmia.v1.StartJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	3,  // 71: osmia.v1.ControlJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	9,  // 72: osmia.v1.DatabaseService.Query:input_type -> osmia.v1.QueryRequest
-	18, // 73: osmia.v1.DatabaseService.ExecuteTx:input_type -> osmia.v1.ExecuteTxRequest
-	11, // 74: osmia.v1.DatabaseService.Transaction:input_type -> osmia.v1.TransactionRequest
-	40, // 75: osmia.v1.DatabaseService.Consume:input_type -> osmia.v1.ConsumeRequest
-	30, // 76: osmia.v1.DatabaseService.Extend:input_type -> osmia.v1.ExtendRequest
-	32, // 77: osmia.v1.DatabaseService.Control:input_type -> osmia.v1.ControlRequest
-	34, // 78: osmia.v1.DatabaseService.ExecuteCatalogTx:input_type -> osmia.v1.ExecuteCatalogTxRequest
-	36, // 79: osmia.v1.DatabaseService.StartJob:input_type -> osmia.v1.StartJobRequest
-	38, // 80: osmia.v1.DatabaseService.ControlJob:input_type -> osmia.v1.ControlJobRequest
-	1,  // 81: osmia.v1.DatabaseService.GetServerInfo:input_type -> osmia.v1.GetServerInfoRequest
-	10, // 82: osmia.v1.DatabaseService.Query:output_type -> osmia.v1.QueryResponse
-	24, // 83: osmia.v1.DatabaseService.ExecuteTx:output_type -> osmia.v1.ExecuteTxResponse
-	15, // 84: osmia.v1.DatabaseService.Transaction:output_type -> osmia.v1.TransactionResponse
-	43, // 85: osmia.v1.DatabaseService.Consume:output_type -> osmia.v1.ConsumeResponse
-	31, // 86: osmia.v1.DatabaseService.Extend:output_type -> osmia.v1.ExtendResponse
-	33, // 87: osmia.v1.DatabaseService.Control:output_type -> osmia.v1.ControlResponse
-	35, // 88: osmia.v1.DatabaseService.ExecuteCatalogTx:output_type -> osmia.v1.ExecuteCatalogTxResponse
-	37, // 89: osmia.v1.DatabaseService.StartJob:output_type -> osmia.v1.StartJobResponse
-	39, // 90: osmia.v1.DatabaseService.ControlJob:output_type -> osmia.v1.ControlJobResponse
-	2,  // 91: osmia.v1.DatabaseService.GetServerInfo:output_type -> osmia.v1.GetServerInfoResponse
-	82, // [82:92] is the sub-list for method output_type
-	72, // [72:82] is the sub-list for method input_type
-	72, // [72:72] is the sub-list for extension type_name
-	72, // [72:72] is the sub-list for extension extendee
-	0,  // [0:72] is the sub-list for field type_name
+	16, // 22: osmia.v1.TransactionResponse.begun:type_name -> osmia.v1.BeginTxResult
+	25, // 23: osmia.v1.TransactionResponse.step:type_name -> osmia.v1.StepResult
+	17, // 24: osmia.v1.TransactionResponse.committed:type_name -> osmia.v1.CommitTxResult
+	57, // 25: osmia.v1.ExecuteTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
+	19, // 26: osmia.v1.ExecuteTxRequest.steps:type_name -> osmia.v1.SqlStep
+	8,  // 27: osmia.v1.ExecuteTxRequest.tenant:type_name -> osmia.v1.TenantKey
+	47, // 28: osmia.v1.SqlStep.params:type_name -> osmia.v1.SqlStep.ParamsEntry
+	48, // 29: osmia.v1.SqlStep.step_params:type_name -> osmia.v1.SqlStep.StepParamsEntry
+	22, // 30: osmia.v1.SqlStep.assert:type_name -> osmia.v1.Assertion
+	21, // 31: osmia.v1.StepRef.columns:type_name -> osmia.v1.StepColumns
+	23, // 32: osmia.v1.Assertion.matched:type_name -> osmia.v1.CountBound
+	23, // 33: osmia.v1.Assertion.changed:type_name -> osmia.v1.CountBound
+	0,  // 34: osmia.v1.CountBound.op:type_name -> osmia.v1.BoundOp
+	25, // 35: osmia.v1.ExecuteTxResponse.results:type_name -> osmia.v1.StepResult
+	27, // 36: osmia.v1.StepResult.rows:type_name -> osmia.v1.ResultSet
+	26, // 37: osmia.v1.StepResult.row_errors:type_name -> osmia.v1.RowError
+	49, // 38: osmia.v1.RowError.metadata:type_name -> osmia.v1.RowError.MetadataEntry
+	28, // 39: osmia.v1.ResultSet.columns:type_name -> osmia.v1.Column
+	29, // 40: osmia.v1.ResultSet.rows:type_name -> osmia.v1.Row
+	3,  // 41: osmia.v1.Row.values:type_name -> osmia.v1.Value
+	8,  // 42: osmia.v1.ExtendRequest.tenant:type_name -> osmia.v1.TenantKey
+	50, // 43: osmia.v1.ControlRequest.params:type_name -> osmia.v1.ControlRequest.ParamsEntry
+	19, // 44: osmia.v1.ExecuteCatalogTxRequest.statements:type_name -> osmia.v1.SqlStep
+	57, // 45: osmia.v1.ExecuteCatalogTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
+	25, // 46: osmia.v1.ExecuteCatalogTxResponse.results:type_name -> osmia.v1.StepResult
+	8,  // 47: osmia.v1.StartJobRequest.tenant:type_name -> osmia.v1.TenantKey
+	51, // 48: osmia.v1.StartJobRequest.params:type_name -> osmia.v1.StartJobRequest.ParamsEntry
+	57, // 49: osmia.v1.StartJobRequest.idempotency_ttl:type_name -> google.protobuf.Duration
+	8,  // 50: osmia.v1.ControlJobRequest.tenant:type_name -> osmia.v1.TenantKey
+	52, // 51: osmia.v1.ControlJobRequest.params:type_name -> osmia.v1.ControlJobRequest.ParamsEntry
+	41, // 52: osmia.v1.ConsumeRequest.init:type_name -> osmia.v1.SubscribeInit
+	42, // 53: osmia.v1.ConsumeRequest.credit:type_name -> osmia.v1.PullCredit
+	8,  // 54: osmia.v1.SubscribeInit.tenant:type_name -> osmia.v1.TenantKey
+	44, // 55: osmia.v1.ConsumeResponse.subscribed:type_name -> osmia.v1.SubscribeResult
+	45, // 56: osmia.v1.ConsumeResponse.message:type_name -> osmia.v1.DeliveredMessage
+	55, // 57: osmia.v1.DeliveredMessage.emitted_at:type_name -> google.protobuf.Timestamp
+	8,  // 58: osmia.v1.DeliveredMessage.tenant:type_name -> osmia.v1.TenantKey
+	57, // 59: osmia.v1.DeliveredMessage.ack_wait:type_name -> google.protobuf.Duration
+	53, // 60: osmia.v1.DeliveredMessage.headers:type_name -> osmia.v1.DeliveredMessage.HeadersEntry
+	28, // 61: osmia.v1.DeliveredMessage.columns:type_name -> osmia.v1.Column
+	3,  // 62: osmia.v1.DeliveredMessage.values:type_name -> osmia.v1.Value
+	55, // 63: osmia.v1.DeliveredMessage.scheduled_at:type_name -> google.protobuf.Timestamp
+	3,  // 64: osmia.v1.QueryRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	3,  // 65: osmia.v1.SqlStep.ParamsEntry.value:type_name -> osmia.v1.Value
+	20, // 66: osmia.v1.SqlStep.StepParamsEntry.value:type_name -> osmia.v1.StepRef
+	3,  // 67: osmia.v1.ControlRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	3,  // 68: osmia.v1.StartJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	3,  // 69: osmia.v1.ControlJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	9,  // 70: osmia.v1.DatabaseService.Query:input_type -> osmia.v1.QueryRequest
+	18, // 71: osmia.v1.DatabaseService.ExecuteTx:input_type -> osmia.v1.ExecuteTxRequest
+	11, // 72: osmia.v1.DatabaseService.Transaction:input_type -> osmia.v1.TransactionRequest
+	40, // 73: osmia.v1.DatabaseService.Consume:input_type -> osmia.v1.ConsumeRequest
+	30, // 74: osmia.v1.DatabaseService.Extend:input_type -> osmia.v1.ExtendRequest
+	32, // 75: osmia.v1.DatabaseService.Control:input_type -> osmia.v1.ControlRequest
+	34, // 76: osmia.v1.DatabaseService.ExecuteCatalogTx:input_type -> osmia.v1.ExecuteCatalogTxRequest
+	36, // 77: osmia.v1.DatabaseService.StartJob:input_type -> osmia.v1.StartJobRequest
+	38, // 78: osmia.v1.DatabaseService.ControlJob:input_type -> osmia.v1.ControlJobRequest
+	1,  // 79: osmia.v1.DatabaseService.GetServerInfo:input_type -> osmia.v1.GetServerInfoRequest
+	10, // 80: osmia.v1.DatabaseService.Query:output_type -> osmia.v1.QueryResponse
+	24, // 81: osmia.v1.DatabaseService.ExecuteTx:output_type -> osmia.v1.ExecuteTxResponse
+	15, // 82: osmia.v1.DatabaseService.Transaction:output_type -> osmia.v1.TransactionResponse
+	43, // 83: osmia.v1.DatabaseService.Consume:output_type -> osmia.v1.ConsumeResponse
+	31, // 84: osmia.v1.DatabaseService.Extend:output_type -> osmia.v1.ExtendResponse
+	33, // 85: osmia.v1.DatabaseService.Control:output_type -> osmia.v1.ControlResponse
+	35, // 86: osmia.v1.DatabaseService.ExecuteCatalogTx:output_type -> osmia.v1.ExecuteCatalogTxResponse
+	37, // 87: osmia.v1.DatabaseService.StartJob:output_type -> osmia.v1.StartJobResponse
+	39, // 88: osmia.v1.DatabaseService.ControlJob:output_type -> osmia.v1.ControlJobResponse
+	2,  // 89: osmia.v1.DatabaseService.GetServerInfo:output_type -> osmia.v1.GetServerInfoResponse
+	80, // [80:90] is the sub-list for method output_type
+	70, // [70:80] is the sub-list for method input_type
+	70, // [70:70] is the sub-list for extension type_name
+	70, // [70:70] is the sub-list for extension extendee
+	0,  // [0:70] is the sub-list for field type_name
 }
 
 func init() { file_osmia_v1_database_service_proto_init() }

@@ -109,6 +109,20 @@ func (s *txStream) answer(t *testing.T, method string) (outcome, *osmiav1.Transa
 	return record(t, method, res, err), res
 }
 
+// sendAll sends msgs on the stream without waiting for earlier responses,
+// tolerating io.EOF when the server closes the stream early.
+func (s *txStream) sendAll(t *testing.T, msgs ...*osmiav1.TransactionRequest) {
+	t.Helper()
+	for i, msg := range msgs {
+		if err := s.stream.Send(msg); err != nil {
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			t.Fatalf("send pipelined message %d: %v", i, err)
+		}
+	}
+}
+
 // execute sends the statement st, and returns the outcome and its result.
 // The result is nil when the statement failed.
 func (s *txStream) execute(t *testing.T, st *osmiav1.SqlStep) (outcome, *osmiav1.StepResult) {
@@ -376,6 +390,160 @@ func TestTheMessagesOfAStreamOfTransactionComeInOrder(t *testing.T) {
 		if n := interactiveCount(t, s, "osmia_queries_active"); n != 0 {
 			t.Errorf("osmia_queries_active{kind=\"INTERACTIVE_TX\"} = %v after every stream ended, want 0", n)
 		}
+	}))
+}
+
+// A client may send BeginTx, multiple execute statements, and CommitTx on one
+// stream without waiting for earlier responses. The server runs them in
+// arrival order, returns begun, each step result, committed, and stream EOF,
+// and commits the writes.
+func TestTheMessagesOfAStreamPipelineToCommit(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, name STRING, PRIMARY KEY (id))"))
+		columns := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING"}}
+
+		tx := cl.transaction(t)
+		tx.sendAll(t,
+			beginMessage(&osmiav1.BeginTx{}),
+			executeMessage(sqlStep("INSERT INTO t (id, name) VALUES (1, 'a')")),
+			executeMessage(&osmiav1.SqlStep{Sql: "SELECT id, name FROM t WHERE id = 1", Assert: matchedEq(1)}),
+			commitMessage,
+		)
+		if got, res := tx.answer(t, "BeginTx"); got.code != 0 || res.GetBegun() == nil {
+			t.Fatalf("pipelined BeginTx = %v, want begun", got)
+		}
+		if got, res := tx.answer(t, "SqlStep"); got.code != 0 || res.GetStep().GetChangedCount() != 1 {
+			t.Fatalf("pipelined INSERT = %v, want changed_count=1", got)
+		}
+		got, res := tx.answer(t, "SqlStep")
+		if got.code != 0 || res.GetStep() == nil {
+			t.Fatalf("pipelined SELECT = %v, want step result", got)
+		}
+		checkResult(t, "pipelined SELECT", res.GetStep(), columns, []*osmiav1.Row{values(int64Value(1), stringValue("a"))}, true)
+		if got, _ = tx.answer(t, "CommitTx"); got.code != 0 || got.response != `{"committed":{}}` {
+			t.Fatalf("pipelined CommitTx = %v, want committed", got)
+		}
+		if end, _ := tx.answer(t, "CommitTx"); end.response != endOfStream {
+			t.Errorf("after pipelined committed, the stream gives %v, want its end with no error", end)
+		}
+		wantIDs(t, "after pipelined commit", cl, 1)
+	}))
+}
+
+// When a pipelined stream starts with a BeginTx whose idempotency_key is
+// already recorded, the server returns committed{replayed: true} followed by
+// stream EOF without begun, and does not run the pipelined execute write.
+func TestTheMessagesOfAStreamPipelineAfterReplayedBegin(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+
+		first := cl.begin(t, &osmiav1.BeginTx{IdempotencyKey: "pipe-replay"})
+		first.run(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
+		if got := first.commit(t); got.code != 0 {
+			t.Fatalf("first commit = %v, want committed", got)
+		}
+
+		tx := cl.transaction(t)
+		tx.sendAll(t,
+			beginMessage(&osmiav1.BeginTx{IdempotencyKey: "pipe-replay"}),
+			executeMessage(sqlStep("INSERT INTO t (id) VALUES (2)")),
+			commitMessage,
+		)
+		if got, res := tx.answer(t, "BeginTx"); got.code != 0 || !res.GetCommitted().GetReplayed() {
+			t.Fatalf("pipelined replayed BeginTx = %v, want committed with replayed", got)
+		}
+		if end, _ := tx.answer(t, "BeginTx"); end.response != endOfStream {
+			t.Errorf("after pipelined replayed committed, the stream gives %v, want its end with no error", end)
+		}
+		wantIDs(t, "after pipelined replayed BeginTx", cl, 1)
+	}))
+}
+
+// When a pipelined execute step fails, the server returns begun, the results
+// of earlier steps, and then the failing step's error without stepIndex. It
+// aborts the earlier writes and ignores the pipelined CommitTx.
+func TestTheMessagesOfAStreamPipelineStopsAtFailedStep(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+		cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
+
+		for _, tc := range []struct {
+			name string
+			step *osmiav1.SqlStep
+			want failure
+		}{
+			{
+				name: "ASSERTION_FAILED",
+				step: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (3)", Assert: changedEq(2)},
+				want: failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"changedCount": "1"}},
+			},
+			{
+				name: "UNIQUE_VIOLATION",
+				step: sqlStep("INSERT INTO t (id) VALUES (1)"),
+				want: failure{connect.CodeAlreadyExists, "UNIQUE_VIOLATION", map[string]string{"constraint": "_pkey", "objectName": "public.t", "objectType": "TABLE"}},
+			},
+		} {
+			tx := cl.transaction(t)
+			tx.sendAll(t,
+				beginMessage(&osmiav1.BeginTx{}),
+				executeMessage(sqlStep("INSERT INTO t (id) VALUES (2)")),
+				executeMessage(tc.step),
+				commitMessage,
+			)
+			if got, res := tx.answer(t, "BeginTx"); got.code != 0 || res.GetBegun() == nil {
+				t.Fatalf("%s: pipelined BeginTx = %v, want begun", tc.name, got)
+			}
+			if got, res := tx.answer(t, "SqlStep"); got.code != 0 || res.GetStep().GetChangedCount() != 1 {
+				t.Fatalf("%s: pipelined first INSERT = %v, want changed_count=1", tc.name, got)
+			}
+			got, _ := tx.answer(t, "SqlStep")
+			checkFailure(t, tc.name+": pipelined failing step", got, tc.want)
+			wantIDs(t, tc.name+": after pipelined failed step", cl, 1)
+			if n := interactiveCount(t, s, "osmia_queries_active"); n != 0 {
+				t.Errorf("%s: osmia_queries_active{kind=\"INTERACTIVE_TX\"} = %v, want 0", tc.name, n)
+			}
+		}
+		if n := interactiveCount(t, s, "osmia_tx_commits_total"); n != 0 {
+			t.Errorf("osmia_tx_commits_total{kind=\"INTERACTIVE_TX\"} = %v, want 0", n)
+		}
+	}))
+}
+
+// When a client pipelines BeginTx, execute, and RollbackTx without waiting for
+// earlier responses, the server returns begun, the step result, and stream EOF
+// with no error, leaving the write uncommitted.
+func TestTheMessagesOfAStreamPipelineToRollback(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+
+		tx := cl.transaction(t)
+		tx.sendAll(t,
+			beginMessage(&osmiav1.BeginTx{}),
+			executeMessage(sqlStep("INSERT INTO t (id) VALUES (1)")),
+			rollbackMessage,
+		)
+		if got, res := tx.answer(t, "BeginTx"); got.code != 0 || res.GetBegun() == nil {
+			t.Fatalf("pipelined BeginTx = %v, want begun", got)
+		}
+		if got, res := tx.answer(t, "SqlStep"); got.code != 0 || res.GetStep().GetChangedCount() != 1 {
+			t.Fatalf("pipelined INSERT = %v, want changed_count=1", got)
+		}
+		if end, _ := tx.answer(t, "RollbackTx"); end.code != 0 || end.response != endOfStream {
+			t.Fatalf("pipelined RollbackTx = %v, want the end of the stream with no error", end)
+		}
+		wantIDs(t, "after pipelined rollback", cl)
 	}))
 }
 

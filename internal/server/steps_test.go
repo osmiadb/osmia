@@ -187,7 +187,7 @@ func TestToStepDecodesBoundsAndRejectsInvalidOnes(t *testing.T) {
 	}
 }
 
-func TestToStepsAndCommitStepsValidateStepParams(t *testing.T) {
+func TestToStepsValidatesStepParams(t *testing.T) {
 	t.Parallel()
 	steps, err := toSteps([]*osmiav1.SqlStep{
 		{Sql: "SELECT id FROM t"},

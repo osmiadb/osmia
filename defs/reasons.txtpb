@@ -237,8 +237,8 @@ errors {
 }
 metadata_fields {
   name: "stepIndex"
-  description: "The number of the statement that failed. It is the position in the `steps` of `ExecuteTx` or `CommitTx`, or in the `statements` of `ExecuteCatalogTx`, counted from 0"
-  errors_with_field: "Errors of a statement of `ExecuteTx`, `CommitTx.steps`, or `ExecuteCatalogTx`, also errors in its parsing, its parameters, its `step_params`, and its `assert`. `TX_CONFLICT` of `ExecuteTx`, for the statement of the read that conflicted"
+  description: "The number of the statement that failed. It is the position in the `steps` of `ExecuteTx`, or in the `statements` of `ExecuteCatalogTx`, counted from 0"
+  errors_with_field: "Errors of a statement of `ExecuteTx` or `ExecuteCatalogTx`, also errors in its parsing, its parameters, its `step_params`, and its `assert`. `TX_CONFLICT` of `ExecuteTx`, for the statement of the read that conflicted"
 }
 metadata_fields {
   name: "rowIndex"

@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/stepbind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -76,6 +75,8 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 	}, run)
 }
 
+var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in an interactive transaction cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives; send the statement in ExecuteTx to read them")
+
 func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 	return interactive.Deps[Step]{
 		Kind:              slotgate.KindInteractive,
@@ -103,23 +104,13 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 			}
 			return err
 		},
-		FenceError: p.fenceError,
-		RunStep: func(tx *txn.Tx, absStmtNum int, s Step, readOnly bool, deferred error, hooks interactive.StepHooks) (exec.Result, error) {
-			return p.runInteractiveStep(tx, absStmtNum, 0, s, readOnly, deferred, nil, nil, hooks)
-		},
-		PrepareCommitRun: func(steps []Step) func(tx *txn.Tx, absStmtNum, stepIndex int, s Step, readOnly bool, results []exec.Result, hooks interactive.StepHooks) (exec.Result, error) {
-			binder := newStepBinder(steps)
-			return func(tx *txn.Tx, absStmtNum, stepIndex int, s Step, readOnly bool, results []exec.Result, hooks interactive.StepHooks) (exec.Result, error) {
-				return p.runInteractiveStep(tx, absStmtNum, stepIndex, s, readOnly, nil, results, binder, hooks)
-			}
-		},
-		Complete:    complete,
-		AtStep:      AtStep,
+		FenceError:  p.fenceError,
+		RunStep:     p.runInteractiveStep,
 		TxCommitted: func() { p.metrics.TxCommitted(kindInteractive) },
 	}
 }
 
-func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum, stepIndex int, s Step, readOnly bool, deferred error, results []exec.Result, binder *stepbind.Resolver, hooks interactive.StepHooks) (exec.Result, error) {
+func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readOnly bool, hooks interactive.StepHooks) (exec.Result, error) {
 	parsed, err := parseStep(s, statements.RpcTransaction, tx.Tenant())
 	if err == nil && readOnly {
 		err = readOnlyStatement(parsed)
@@ -140,7 +131,7 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum, stepIndex int, s 
 			return exec.Result{}, err
 		}
 	}
-	res, err := execute(tx, p.plans, absStmtNum, stepIndex, parsed, s, page, p.lead, readOnly, deferred, nil, results, binder)
+	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil)
 	if err == nil {
 		err = hooks.After(changes)
 	}

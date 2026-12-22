@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -732,7 +733,8 @@ func TestRegisterStreamCountsAuthFailuresAndMissingSnapshotReturnsUnavailable(t 
 			if err != nil {
 				return err
 			}
-			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil {
+			// Send returns io.EOF when the server has already ended the stream; Receive has the status.
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil && !errors.Is(err, io.EOF) {
 				_ = st.Close()
 				return err
 			}
@@ -745,7 +747,8 @@ func TestRegisterStreamCountsAuthFailuresAndMissingSnapshotReturnsUnavailable(t 
 			if err != nil {
 				return err
 			}
-			if err := st.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}}}); err != nil {
+			// Send returns io.EOF when the server has already ended the stream; Receive has the status.
+			if err := st.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}}}); err != nil && !errors.Is(err, io.EOF) {
 				_ = st.Close()
 				return err
 			}

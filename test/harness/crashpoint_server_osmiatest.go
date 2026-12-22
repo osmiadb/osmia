@@ -275,26 +275,33 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 	if vs := check.CheckStop(stop); len(vs) > 0 {
 		return nil, vs, nil
 	}
-	data, err := os.ReadFile(recording)
+	if _, err := populateServerScenario(ctx, sc, dir); err != nil {
+		return nil, nil, err
+	}
+	return sc, nil, nil
+}
+
+func populateServerScenario(ctx context.Context, sc *serverScenario, dir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, crashRecordingFile))
 	if err != nil {
-		return nil, nil, fmt.Errorf("read the recording of the disk of the server: %w", err)
+		return "", fmt.Errorf("read the recording of the disk of the server: %w", err)
 	}
 	sc.disk = &vfs.Recording{}
 	if err := sc.disk.UnmarshalJSON(data); err != nil {
-		return nil, nil, fmt.Errorf("decode the recording of the disk of the server: %w", err)
+		return "", fmt.Errorf("decode the recording of the disk of the server: %w", err)
 	}
 	final, err := sc.disk.Crash(len(sc.disk.Ops()), vfs.KeepUnsynced)
 	if err != nil {
-		return nil, nil, fmt.Errorf("rebuild the disk of the server at its end: %w", err)
+		return "", fmt.Errorf("rebuild the disk of the server at its end: %w", err)
 	}
-	commits, byShard, frames, err := readAllCommits(ctx, final, keep)
+	commits, byShard, frames, err := readAllCommits(ctx, final, filepath.Join(dir, removedWALDir))
 	if err != nil {
-		return nil, nil, err
+		return "", err
 	}
 	sc.commits, sc.commitsByShard, sc.frames = commits, byShard, frames
 	sc.shardIDs = node.AllShardIDs()
 	if len(sc.shardIDs) != serverShardCount {
-		return nil, nil, fmt.Errorf("unexpected shard count %d, want %d", len(sc.shardIDs), serverShardCount)
+		return "", fmt.Errorf("unexpected shard count %d, want %d", len(sc.shardIDs), serverShardCount)
 	}
 	sc.replaysByShard = make(map[ids.ShardID][]check.Replay, len(sc.shardIDs))
 	sc.leaderTimeByShard = make(map[ids.ShardID][][]history.Violation, len(sc.shardIDs))
@@ -308,7 +315,7 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 		shardCommits := sc.commitsByShard[sid]
 		replays, rerr := precomputeReplays(ctx, shardCommits)
 		if rerr != nil {
-			return nil, nil, fmt.Errorf("precompute replays for shard %q: %w", sid, rerr)
+			return "", fmt.Errorf("precompute replays for shard %q: %w", sid, rerr)
 		}
 		sc.replaysByShard[sid] = replays
 		lt := make([][]history.Violation, len(shardCommits)+1)
@@ -318,7 +325,7 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 		sc.leaderTimeByShard[sid] = lt
 		sc.maxLeaderByShard[sid] = precomputeMaxLeaderTimes(shardCommits)
 	}
-	return sc, nil, nil
+	return sha256Hex(data), nil
 }
 
 func precomputeMaxLeaderTimes(commits []history.Commit) []time.Time {
@@ -560,6 +567,11 @@ func fatesAt(s Seed, ops []vfs.Op, b int) []crashFate {
 	return []crashFate{fateAt(s, b)}
 }
 
+type crashTask struct {
+	b    int
+	fate crashFate
+}
+
 // checkServerCrashes records the crash scenario of run in the directory dir,
 // checks each crash point, and adds the record to res. It returns the number
 // of crash points.
@@ -572,18 +584,19 @@ func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res
 		res.Violations = append(res.Violations, stopped...)
 		return 0, nil
 	}
+	tasks := buildCrashTasks(run.seed, sc.disk.Ops())
+	if err := checkServerCrashTasks(ctx, dir, sc, run.parallel, tasks, res); err != nil {
+		return 0, err
+	}
+	return len(tasks), nil
+}
+
+func checkServerCrashTasks(ctx context.Context, dir string, sc *serverScenario, parallel int, tasks []crashTask, res *Result) error {
 	res.History, res.Commits = sc.rec.history(), sc.commits
+	if len(tasks) == 0 {
+		return nil
+	}
 	ops := sc.disk.Ops()
-	type crashTask struct {
-		b    int
-		fate crashFate
-	}
-	tasks := make([]crashTask, 0, len(ops)+1)
-	for b := range len(ops) + 1 {
-		for _, fate := range fatesAt(run.seed, ops, b) {
-			tasks = append(tasks, crashTask{b: b, fate: fate})
-		}
-	}
 	type outcome struct {
 		vs     []history.Violation
 		scenes check.Scenes
@@ -591,7 +604,7 @@ func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res
 	outs := make([]outcome, len(tasks))
 	crasher := sc.disk.NewCrasher()
 	prog := newProgress(ctx, len(tasks), fmt.Sprintf("crash points of the recording on a server in %s", dir))
-	err = testworkers.EachOn(run.parallel, len(tasks), func(i int) error {
+	err := testworkers.EachOn(parallel, len(tasks), func(i int) error {
 		task := tasks[i]
 		vs, scenes, err := checkServerCrash(ctx, sc, crasher, task.b, task.fate)
 		where := fmt.Sprintf("crash at boundary %d of %d, after %s, with the fate %q", task.b, len(ops), opBefore(ops, task.b), task.fate.name)
@@ -606,13 +619,13 @@ func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return err
 	}
 	for _, o := range outs {
 		res.Violations = append(res.Violations, o.vs...)
 		res.Scenes.Add(o.scenes)
 	}
-	return len(tasks), nil
+	return nil
 }
 
 // checkServerCrash rebuilds the disk that a crash at the boundary b of the

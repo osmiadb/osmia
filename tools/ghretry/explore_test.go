@@ -514,3 +514,126 @@ func TestPartActionOOMMarkerRegex(t *testing.T) {
 		})
 	}
 }
+
+func TestExploreDeadlineAndMergeClassification(t *testing.T) {
+	t.Run("deadline_only_skips_again_and_files_dedicated_issue", func(t *testing.T) {
+		if _, err := exec.LookPath("jq"); err != nil {
+			t.Skip("the step needs jq, and jq is not on the PATH")
+		}
+		f := newFake(t, "", "")
+		temp := t.TempDir()
+		rows := "c\tgithub.com/osmiadb/osmia/test/conformance\tTestOutputCheckOfEveryTest\tdeadline\t1\n"
+		write(t, filepath.Join(temp, "round", "rows.tsv"), rows)
+		code, _, stderr := f.bash(t, runBlock(t, explore, "List the runners to run again"),
+			"RUNNER_TEMP="+temp,
+			"GITHUB_OUTPUT="+filepath.Join(temp, "output"),
+			"GITHUB_STEP_SUMMARY="+filepath.Join(temp, "summary"),
+			`MATRIX={"include":[{"name":"c","part":"conformance-release"}]}`,
+		)
+		if code != 0 {
+			t.Fatalf("again step exit code %d, want 0; stderr:\n%s", code, stderr)
+		}
+		out := readFile(t, filepath.Join(temp, "output"))
+		if !strings.Contains(out, "failed=true\n") || !strings.Contains(out, "has_again=false\n") || !strings.Contains(out, `again={"include":[]}`) {
+			t.Fatalf("unexpected again outputs:\n%s", out)
+		}
+
+		dir := reportRoundWith(t, f, rows, nil)
+		got := issueTitles(t, dir)
+		if len(got) != 1 || got["deadline"] != "Runners of the runs on main hit their deadline" {
+			t.Fatalf("issues = %v, want only deadline issue", got)
+		}
+		body := readFile(t, filepath.Join(dir, "deadline.body"))
+		if !strings.Contains(body, "hit the deadline") || !strings.Contains(body, "not run again") {
+			t.Errorf("deadline.body missing expected phrasing:\n%s", body)
+		}
+	})
+
+	t.Run("deadline_does_not_swallow_real_flake_or_regression", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "p\tgithub.com/osmiadb/osmia/test/conformance\tTestOutputCheckOfEveryTest\tdeadline\t1\n" +
+			"p\tgithub.com/osmiadb/osmia/test/conformance\tTestFlake\tfailed\t1\n"
+		dir := reportRoundWith(t, f, rows, func(temp string) {
+			markRerunPassed(t, temp, "p", [][2]string{{"github.com/osmiadb/osmia/test/conformance", "TestFlake"}})
+		})
+		got := issueTitles(t, dir)
+		if len(got) != 2 || got["deadline"] != "Runners of the runs on main hit their deadline" || got["bug-1"] != "TestFlake of test/conformance fails in some runs on main" {
+			t.Fatalf("issues = %v, want deadline and bug-1", got)
+		}
+	})
+
+	t.Run("merge_failure_reports_regression_without_reruns", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "harness-short-fixed-merge\t-\t-\tmerge\t1\n"
+		dir := reportRoundWith(t, f, rows, nil)
+		got := issueTitles(t, dir)
+		if len(got) != 1 || got["regression"] != "Failures of the runs on main fail in every run again" {
+			t.Fatalf("issues = %v, want only regression issue", got)
+		}
+		body := readFile(t, filepath.Join(dir, "regression.body"))
+		if !strings.Contains(body, "the merge of the parts failed") || !strings.Contains(body, "not run again") {
+			t.Errorf("regression.body missing expected merge phrasing:\n%s", body)
+		}
+	})
+}
+
+func TestPartActionAgainExcludesDeadlineRows(t *testing.T) {
+	actionPath := filepath.Join("..", "..", ".github", "actions", "part", "action.yml")
+	raw, err := os.ReadFile(actionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snippet strings.Builder
+	inBlock := false
+	for line := range strings.Lines(string(raw)) {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, `while IFS= read -r pkg; do`) {
+			inBlock = true
+		}
+		if inBlock {
+			snippet.WriteString(trimmed + "\n")
+			if strings.HasPrefix(trimmed, `done < <(`) {
+				break
+			}
+		}
+	}
+	if snippet.Len() == 0 {
+		t.Fatalf("%s has no again loop block", actionPath)
+	}
+
+	script := "run_stress() { printf '%s\\n' \"$*\"; }\nflags=(-cpu 1)\nbinary=()\nn=1\nm=0\n" + snippet.String()
+
+	cases := []struct {
+		name, failures, want string
+	}{
+		{
+			name:     "deadline_only_runs_nothing",
+			failures: "pkg/a\tTestOutputCheckOfEveryTest\tdeadline\t1\npkg/b\t-\tdeadline\t1\n",
+			want:     "",
+		},
+		{
+			name:     "mixed_reruns_only_failed_test",
+			failures: "pkg/a\tTestOutputCheckOfEveryTest\tdeadline\t1\npkg/a\tTestBad\tfailed\t1\npkg/b\t-\tdeadline\t1\n",
+			want:     "1-1 1s -cpu 1 -run ^(TestBad)$ pkg/a\n",
+		},
+		{
+			name:     "package_failure_beside_deadline_reruns_package",
+			failures: "pkg/a\t-\tpackage\t1\npkg/a\tTestSlow\tdeadline\t1\n",
+			want:     "1-1 1s -cpu 1 pkg/a\n",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t, "", "")
+			failedPath := filepath.Join(t.TempDir(), "1.failures")
+			write(t, failedPath, c.failures)
+			code, stdout, stderr := f.bash(t, script, "failed="+failedPath)
+			if code != 0 {
+				t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+			}
+			if stdout != c.want {
+				t.Fatalf("stdout = %q, want %q", stdout, c.want)
+			}
+		})
+	}
+}

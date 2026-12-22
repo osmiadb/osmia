@@ -51,6 +51,9 @@ inputs:
   again-all:
     description: For a run again of a runner that failed outside its tests, "true" runs each command line once, whole.
     default: ""
+  crash-scenario:
+    description: Directory of a recorded server crash scenario for harness-a to replay with sharded boundaries. Empty runs the default unsharded crash test.
+    default: ""
 
 runs:
   using: composite
@@ -73,6 +76,7 @@ runs:
         ARTIFACT: ${{ inputs.artifact }}
         AGAIN: ${{ inputs.again }}
         AGAIN_ALL: ${{ inputs.again-all }}
+        CRASH_SCENARIO: ${{ inputs.crash-scenario }}
         OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
         OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
       run: |
@@ -148,13 +152,13 @@ runs:
           fi
           while IFS= read -r pkg; do
             m=$((m + 1))
-            if awk -F '\t' -v p="$pkg" '$1 == p && $2 == "-" { found = 1 } END { exit !found }' "$failed"; then
+            if awk -F '\t' -v p="$pkg" '$1 == p && $3 != "deadline" && $2 == "-" { found = 1 } END { exit !found }' "$failed"; then
               run_stress "$n-$m" 1s "${flags[@]}" "$pkg" "${binary[@]}"
             else
-              tests=$(awk -F '\t' -v p="$pkg" '$1 == p { print $2 }' "$failed" | sort -u | paste -sd '|')
+              tests=$(awk -F '\t' -v p="$pkg" '$1 == p && $3 != "deadline" { print $2 }' "$failed" | sort -u | paste -sd '|')
               run_stress "$n-$m" 1s "${flags[@]}" -run "^($tests)\$" "$pkg" "${binary[@]}"
             fi
-          done < <(cut -f 1 "$failed" | sort -u)
+          done < <(awk -F '\t' '$3 != "deadline" { print $1 }' "$failed" | sort -u)
         }
 
         # With the race detector, the tests of the harness run in seven
@@ -180,27 +184,8 @@ runs:
         # TestScheduleDefect. The other tests whose names start with
         # TestRunFaults run there too.
         HARNESS_DEFECTS='^(TestRunFaults|TestColumnarRunReports|TestColumnarStateCheckReportsADefect|TestScheduleDefect)'
-        # In the same way, the conformance parts without the race detector
-        # whose names end in -a run the tests whose names match
-        # CONFORMANCE_A, and the parts whose names end in -b the others.
-        # Each conformance part runs TestOutputCheckOfEveryTest, which
+        # Each conformance shard runs TestOutputCheckOfEveryTest, which
         # reports the output check of the other tests of its own process.
-        # The tests of the limits of the catalog and of a definition keep
-        # their servers busy collecting garbage: three of them on the four
-        # CPUs of one part made a server miss the pings of its client. So
-        # the two whose names start with TestA run apart from the third.
-        # With -cpu 4 and -large-all on four CPUs, part -a took 155
-        # seconds, and part -b 192 seconds.
-        CONFORMANCE_A='^TestA'
-        # With the race detector, the conformance parts whose names end in
-        # -a run the tests that match CONFORMANCE_RACE_A, -b those that
-        # match CONFORMANCE_RACE_B, and so on. Each test name of Test and
-        # an upper-case letter matches one of the four. With -cpu 4 on
-        # four CPUs, the parts took 409, 380, 467, and 437 seconds.
-        CONFORMANCE_RACE_A='^Test(A[A-Z]|[PQ])'
-        CONFORMANCE_RACE_B='^Test(A[a-z]|R|[U-Z])'
-        CONFORMANCE_RACE_C='^Test([BD-O]|S)'
-        CONFORMANCE_RACE_D='^Test[CT]'
         # The one conformance test that connects before the line of
         # server_started.
         EARLY_CONNECTION=TestEndpointsCountLogLinesThatCannotBeWritten
@@ -277,9 +262,25 @@ runs:
           # server processes. Without it, the tests that start processes
           # skip. With -seed=new, each run of a test of the harness draws a
           # new seed instead of repeating the fixed seeds.
-          harness-a | harness-b | harness-c | harness-d | harness-e)
+          harness-a)
+            if [ -n "$CRASH_SCENARIO" ]; then
+              if [ "$WIDTH" -ne 6 ]; then
+                echo "the width $WIDTH of the part $PART must be 6 for sharded crash replay"
+                exit 1
+              fi
+              if [ "$SHARD" -lt 4 ]; then
+                cpu=1
+                cpart="$SHARD/4"
+              else
+                cpu=4
+                cpart="$((SHARD - 4))/2"
+              fi
+              unit -cpu "$cpu" -shuffle=on -race -count=1 -tags osmiatest -run "$HARNESS_A" -- ./test/harness -args -processes -crash-scenario="$CRASH_SCENARIO" -crash-part="$cpart" -crash-report="$out/crash-part.json"
+            else
+              unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -run "$HARNESS_A" -- ./test/harness -args -processes -seed=new
+            fi ;;
+          harness-b | harness-c | harness-d | harness-e)
             case "$PART" in
-              harness-a) filter=(-run "$HARNESS_A") ;;
               harness-b) filter=(-run "$HARNESS_B" -skip "$HARNESS_A") ;;
               harness-c) filter=(-run "$HARNESS_C") ;;
               harness-d) filter=(-run "$HARNESS_D" -skip "$HARNESS_B") ;;
@@ -301,10 +302,10 @@ runs:
           harness-defects)
             unit -count=1 -shuffle=on -tags osmiatest -run "$HARNESS_DEFECTS" -- ./test/harness -args -processes ;;
           # TestShortRun on every fixed seed, without the race detector.
-          # With every fixed seed, it also checks the scenes of the short
-          # run, which need them all.
+          # Each shard runs FixedSeeds()[i] where i % width == shard and writes
+          # its report so the round job can merge and verify all scenes.
           harness-short-fixed)
-            unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -processes ;;
+            unit -count=1 -shuffle=on -tags osmiatest -run '^TestShortRun$' -- ./test/harness -args -processes -short-part="$SHARD/$WIDTH" -short-report="$out/short-part.json" ;;
           # The tests of the harness in the release build, with new seeds.
           # The tests that start processes run the server of the release
           # build, which the other parts of the harness do not run.
@@ -323,32 +324,58 @@ runs:
           # combination of the matrix, where ci.yml runs one. With the race
           # detector, such a scenario runs in one combination even with the
           # flag, so the parts with the race detector do not pass it.
-          conformance-release-? | conformance-osmiatest-?)
-            tags=()
-            if [[ $PART == conformance-osmiatest-* ]]; then
-              tags=(-tags osmiatest)
-            fi
-            if [[ $PART == *-a ]]; then
-              filter=(-run "$CONFORMANCE_A|^TestOutputCheckOfEveryTest\$")
-            else
-              filter=(-skip "$CONFORMANCE_A")
-            fi
-            unit -cpu 1,4 -shuffle=on -count=2 "${tags[@]}" "${filter[@]}" -- ./test/conformance -args -large-all ;;
           # With the race detector in the tests, the conformance tests
-          # build osmia with the race detector too. So these parts check
-          # the server process, which no job of ci.yml does.
-          conformance-race-release-? | conformance-race-osmiatest-?)
+          # build osmia with the race detector too, checking the server
+          # process, which no job of ci.yml does.
+          #
+          # The first half of the shards runs -cpu 1 and the second half runs
+          # -cpu 4. Within each half, the sorted top-level test list (excluding
+          # TestOutputCheckOfEveryTest) is partitioned by index % (width/2), and
+          # TestOutputCheckOfEveryTest is appended once per shard.
+          conformance-release | conformance-osmiatest | conformance-race-release | conformance-race-osmiatest)
             tags=()
-            if [[ $PART == conformance-race-osmiatest-* ]]; then
-              tags=(-tags osmiatest)
-            fi
+            extra=()
+            binary=()
             case "$PART" in
-              *-a) pattern="$CONFORMANCE_RACE_A|^TestOutputCheckOfEveryTest\$" ;;
-              *-b) pattern="$CONFORMANCE_RACE_B|^TestOutputCheckOfEveryTest\$" ;;
-              *-c) pattern="$CONFORMANCE_RACE_C|^TestOutputCheckOfEveryTest\$" ;;
-              *-d) pattern="$CONFORMANCE_RACE_D|^TestOutputCheckOfEveryTest\$" ;;
+              conformance-release) extra=(-count=2); binary=(-args -large-all) ;;
+              conformance-osmiatest) tags=(-tags osmiatest); extra=(-count=2); binary=(-args -large-all) ;;
+              conformance-race-release) extra=(-race -count=1) ;;
+              conformance-race-osmiatest) tags=(-tags osmiatest); extra=(-race -count=1) ;;
             esac
-            unit -cpu 1,4 -shuffle=on -race -count=1 "${tags[@]}" -run "$pattern" -- ./test/conformance ;;
+            if [ "$WIDTH" -lt 2 ] || [ $((WIDTH % 2)) -ne 0 ]; then
+              echo "the width $WIDTH of the part $PART must be an even integer >= 2"
+              exit 1
+            fi
+            if [ "$SHARD" -lt 0 ] || [ "$SHARD" -ge "$WIDTH" ]; then
+              echo "the shard $SHARD of the part $PART is outside 0..$((WIDTH - 1))"
+              exit 1
+            fi
+            half=$((WIDTH / 2))
+            if [ "$SHARD" -lt "$half" ]; then
+              cpu=1
+            else
+              cpu=4
+            fi
+            g=$((SHARD % half))
+            listed=$(go test "${tags[@]}" -list '^Test' ./test/conformance < /dev/null)
+            mapfile -t all_tests < <(printf '%s\n' "$listed" | awk '/^Test/ && $0 != "TestOutputCheckOfEveryTest"' | LC_ALL=C sort -u)
+            if [ "${#all_tests[@]}" -eq 0 ]; then
+              echo "no conformance test found for $PART"
+              exit 1
+            fi
+            mine=()
+            for i in "${!all_tests[@]}"; do
+              if [ $((i % half)) -eq "$g" ]; then
+                mine+=("${all_tests[$i]}")
+              fi
+            done
+            if [ "${#mine[@]}" -eq 0 ]; then
+              echo "no conformance test selected for $PART shard $SHARD/$WIDTH (group $g/$half)"
+              exit 1
+            fi
+            mine+=(TestOutputCheckOfEveryTest)
+            pattern="^($(IFS='|'; echo "${mine[*]}"))\$"
+            unit -cpu "$cpu" -shuffle=on "${tags[@]}" "${extra[@]}" -run "$pattern" -- ./test/conformance "${binary[@]}" ;;
           # Every other conformance test waits for the line of
           # server_started before it connects, so it cannot see a server
           # that answers before it wrote the line. This test can. It sees

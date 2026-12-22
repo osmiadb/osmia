@@ -4,7 +4,10 @@ package harness
 
 import (
 	"errors"
+	"flag"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -16,6 +19,14 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+)
+
+var (
+	crashRecordFlag   = flag.String("crash-record", "", "directory to record the server crash scenario into, without replaying crash boundaries")
+	crashScenarioFlag = flag.String("crash-scenario", "", "directory of a recorded server crash scenario to replay")
+	crashPartFlag     = flag.String("crash-part", "", "a part of the recorded crash boundaries to replay, as k/n with 0 <= k < n; needs -crash-scenario")
+	crashReportFlag   = flag.String("crash-report", "", "path to write the JSON summary of a recorded crash scenario replay or part")
+	crashMergeFlag    = flag.String("crash-merge", "", "directory of JSON summaries from every part of a sharded crash scenario replay to merge and check")
 )
 
 // TestKillOfAServerInTheMiddleOfACheckpoint kills a server process at an
@@ -226,34 +237,81 @@ func TestClockJumpBackInTheSetupOfAServerWithADefect(t *testing.T) {
 // TestCrashPointsOfAServer records the crash scenario on a server of a
 // fixed seed, and checks a crash at each boundary of its recording. The
 // marks of the history do not go down, and stay within the recording. Each
-// crash recovers, and the checks pass.
+// crash recovers, and the checks pass. With -crash-record=DIR it only records
+// the scenario to DIR. With -crash-scenario=DIR (and optionally
+// -crash-part=k/n and -crash-report=FILE) it replays the recorded scenario.
 func TestCrashPointsOfAServer(t *testing.T) {
 	NeedProcesses(t)
-	const seed = 4
-	sc, stopped, err := recordServerScenario(Context(t), t.TempDir(), seed, nil)
-	if err != nil || len(stopped) > 0 {
-		t.Fatalf("record the scenario: %v, %v", stopped, err)
-	}
-	ops := sc.disk.Ops()
-	if len(sc.rec.marks) != len(sc.rec.history()) || !slices.IsSorted(sc.rec.marks) || sc.rec.marks[len(sc.rec.marks)-1] > len(ops) {
-		t.Errorf("the history has the marks %v, want one mark of each event, in order, at most %d", sc.rec.marks, len(ops))
-	}
-	if len(sc.commits) == 0 {
-		t.Fatal("the scenario committed no entry")
-	}
-	res, points, err := runServerCrashPoints(Context(t), t.TempDir(), seed, 4, nil)
+	cfg, err := resolveCrashPointsConfig(*crashRecordFlag, *crashScenarioFlag, *crashPartFlag, *crashReportFlag)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, v := range res.Violations {
-		t.Error(v)
+	const seed = 4
+	switch cfg.mode {
+	case crashModeRecord:
+		sc, stopped, sha, err := recordCrashScenarioToDir(Context(t), cfg.recordDir, seed)
+		if err != nil || len(stopped) > 0 {
+			t.Fatalf("record the scenario: %v, %v", stopped, err)
+		}
+		tasks := buildCrashTasks(seed, sc.disk.Ops())
+		t.Logf("recorded scenario in %s: sha256=%s ops=%d commits=%d tasks=%d", cfg.recordDir, sha, len(sc.disk.Ops()), len(sc.commits), len(tasks))
+		return
+	case crashModeReplay:
+		root := os.Getenv("OSMIA_HARNESS_KEEP")
+		if root == "" {
+			root = filepath.Join(os.TempDir(), "osmia-harness")
+		}
+		res, sha, total, checked, err := replayServerCrashPart(Context(t), root, cfg.scenarioDir, cfg.part, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range res.Violations {
+			t.Error(v)
+		}
+		t.Logf("replayed part %s (cpu=%d) of %s: checked %d of %d tasks", cfg.part.normalized(), runtime.GOMAXPROCS(0), sha, checked, total)
+		if cfg.reportPath != "" {
+			if err := writeCrashPartReport(cfg.reportPath, cfg.part, runtime.GOMAXPROCS(0), sha, total, checked); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	case crashModeDefault:
+		sc, stopped, err := recordServerScenario(Context(t), t.TempDir(), seed, nil)
+		if err != nil || len(stopped) > 0 {
+			t.Fatalf("record the scenario: %v, %v", stopped, err)
+		}
+		if err := validateScenarioMarks(sc); err != nil {
+			t.Fatal(err)
+		}
+		res, points, err := runServerCrashPoints(Context(t), t.TempDir(), seed, 4, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range res.Violations {
+			t.Error(v)
+		}
+		// The run records the scenario again. The workers of the load can
+		// reach the server in another order, so the recording can have another
+		// length.
+		if points < len(sc.commits) {
+			t.Errorf("the run checked %d crash points, want at least one for each of the %d committed entries", points, len(sc.commits))
+		}
 	}
-	// The run records the scenario again. The workers of the load can
-	// reach the server in another order, so the recording can have another
-	// length.
-	if points < len(sc.commits) {
-		t.Errorf("the run checked %d crash points, want at least one for each of the %d committed entries", points, len(sc.commits))
+}
+
+// TestCrashPointsMerge merges the JSON summaries written by every shard of a
+// sharded server crash replay in -crash-merge, checking that every shard shares
+// one recording_sha256 and total_tasks, has no missing or duplicate part, and
+// sums checked_tasks to total_tasks for each -cpu cohort.
+func TestCrashPointsMerge(t *testing.T) {
+	if *crashMergeFlag == "" {
+		t.Skip("the crash points merge runs only with the flag -crash-merge")
 	}
+	cohorts, sha, total, err := mergeCrashPartReports(*crashMergeFlag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("merged crash scenario %s: total_tasks=%d cohorts=%+v", sha, total, cohorts)
 }
 
 // commitWithoutFsyncServerCrashRun is the server crash point configuration for

@@ -119,7 +119,7 @@ func dmlAutoIncOps(p *Planner, takeRaise func() history.Value) []TxOp {
 			}),
 			Continuation: opt.None[TxContinuation](),
 			Idempotency:  opt.None[TxIdempotency](),
-			Commit:       opt.None[TxCommitSteps](),
+			Pipeline:     opt.None[TxPipeline](),
 			Cut:          opt.None[TxStreamCut](),
 			Sched:        opt.None[SchedFill](),
 		},

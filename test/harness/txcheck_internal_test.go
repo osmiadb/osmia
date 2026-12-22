@@ -1703,20 +1703,17 @@ func rowKeyIn(t *testing.T, commits []history.Commit, name string, row ...histor
 }
 
 // TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata runs end-to-end server
-// checks covering ExecuteTx and CommitTx.steps StepParams, dynamic CountBound,
-// non-eager ORDER BY SWITCH / OPTIONAL handling, same-value UPDATE/DO UPDATE
-// no-op elision, ErrorInfo metadata verification with copied-history tampering
-// (deleted, swapped, misindexed, extra), rollback/no-marker on failure, and
-// EL-1 sentinel non-leakage.
+// checks covering ExecuteTx StepParams, dynamic CountBound, non-eager ORDER BY
+// SWITCH / OPTIONAL handling, same-value UPDATE/DO UPDATE no-op elision,
+// ErrorInfo metadata verification with copied-history tampering (deleted,
+// swapped, misindexed, extra), rollback/no-marker on failure, and EL-1
+// sentinel non-leakage.
 func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
 	om := history.OmittedValue()
-	stepRefTx := func(commitCount int, steps ...history.Step) workload.TxOp {
+	stepRefTx := func(steps ...history.Step) workload.TxOp {
 		op := workload.InteractiveTxOp("", steps...)
 		tx, _ := op.Transaction()
 		tx.Mode = workload.TxStepRefusal()
-		if commitCount > 0 {
-			tx.Commit = opt.Some(workload.TxCommitSteps{Count: commitCount, Only: true})
-		}
 		op.Body = tx
 		return op
 	}
@@ -1777,9 +1774,8 @@ func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
 			history.Step{SQL: "UPDATE t0 SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("x"), om}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}},
 			workload.MarkerStep(6),
 		),
-		// Op 6: Interactive Transaction CommitTx.steps with prelude step + StepParams + ASSERTION_FAILED (matched=2, changed=1, relative stepIndex=1).
-		stepRefTx(2,
-			history.Step{SQL: "SELECT k FROM t0 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
+		// Op 6: ExecuteTx StepParams + ASSERTION_FAILED (matched=2, changed=1, stepIndex=1).
+		workload.ModeExecuteTxOp("", workload.BatchStepRefusalProbe(),
 			history.Step{SQL: "SELECT k FROM t0 WHERE k = $p1", Params: []history.Value{history.Int64Value(1)}},
 			history.Step{SQL: "UPDATE t0 SET w = $p1 WHERE k >= $p2", Params: []history.Value{history.StringValue("u1"), om}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}, Assert: history.MatchedBound(history.AssertMax, 0)},
 		),
@@ -1789,7 +1785,7 @@ func TestStepParamsDynamicAssertNoOpAndErrorInfoMetadata(t *testing.T) {
 			history.Step{SQL: "SELECT k, w FROM t0 ORDER BY SWITCH $p1 DEFAULT 'asc' WHEN 'asc' THEN k ASC WHEN 'desc' THEN k DESC END", Params: []history.Value{om}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "dir")}},
 		),
 		// Op 8: Interactive Transaction execute step failing ASSERTION_FAILED (stepIndex must be absent on execute, counts preserved).
-		stepRefTx(0,
+		stepRefTx(
 			history.Step{SQL: "UPDATE t0 SET n = n WHERE k = $p1", Params: []history.Value{history.Int64Value(999)}, Assert: history.MatchedBound(history.AssertEq, 1)},
 		),
 		// Op 9: ExecuteTx INVALID_STATE (single-column bound from 2-row result genuinely projecting StepParamSentinel as a cell value).

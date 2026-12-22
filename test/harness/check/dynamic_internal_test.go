@@ -345,42 +345,112 @@ func TestCheckOutputLeaksFindsAnEncodedFingerprint(t *testing.T) {
 // SQL from a history: a read with given and left out OPTIONAL terms, a
 // committed UPDATE of left out items that matched a row, the refusals of a
 // partial OPTIONAL term and of an unknown label, a backward page of ORDER BY
-// SWITCH, a read_only batch of two pages, a Transaction with CommitTx.steps,
-// a failed assert, and a Transaction that cancels an event and emits another
-// with its name and the RETURNING of the commit in CommitTx.steps. An UPDATE
-// of left out items whose count is 0 is not the scene of such an UPDATE.
+// SWITCH, a read_only batch of two pages, a pipelined Transaction whose step
+// assertion aborts CommitTx{}, a failed assert, and ExecuteTx batches with
+// commit-determined RETURNING columns and same-target same-name CANCEL+EMIT.
+// Negative cases guard against false scene credit.
 func TestCountDynamicScenesCountsTheRequests(t *testing.T) {
 	omit := history.OmittedValue()
 	row := history.StepResult{MatchedCount: 1, Rows: [][]history.Value{{history.Int64Value(1)}}}
 	sw := "SELECT k FROM t ORDER BY SWITCH $p1 WHEN 'a' THEN k ASC END"
+	marker := workload.MarkerStepIn("tenant-a", 1)
+	failStep := history.Step{SQL: "SELECT * FROM tn0 WHERE k = $p1 AND k = $p2", Params: []history.Value{history.Int64Value(0), history.Int64Value(1)}, Assert: history.MatchedBound(history.AssertEq, 1)}
 	ops := []history.Op{
 		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT k FROM t WHERE OPTIONAL (k = $p1) AND OPTIONAL (n = $p2)", Params: []history.Value{omit, history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{row}}},
 		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE t SET OPTIONAL n = $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4", Params: []history.Value{omit, omit, omit, history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{row}}},
 		{Outcome: history.Fail, Reason: reasons.InvalidRequest.Reason(), Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT k FROM t WHERE OPTIONAL (k >= $p1 AND k < $p2)", Params: []history.Value{history.Int64Value(1), omit}}}}}},
 		{Outcome: history.Fail, Reason: reasons.InvalidValue.Reason(), Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sw, Params: []history.Value{history.StringValue(workload.SwitchLabelMarker)}, PageSize: 1}}}}},
 		{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{ReadOnly: true, Steps: []history.Step{{SQL: sw, Params: []history.Value{history.StringValue("a")}, PageSize: 1}, {SQL: sw, Params: []history.Value{history.StringValue("a")}, PageSize: 1, PageToken: "x", PageDir: history.PageBackward}}}}, Response: &history.Response{Results: []history.StepResult{row, row}}},
-		{Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{CommitSteps: 1, Steps: []history.Step{{SQL: "INSERT INTO marker (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{{ChangedCount: 1}}}},
+		{Outcome: history.Fail, Finish: history.FinishCommit, Reason: reasons.AssertionFailed.Reason(), Request: &history.Request{Body: history.TransactionRequest{Steps: []history.Step{failStep, marker}}}},
 		{Outcome: history.Fail, Reason: reasons.AssertionFailed.Reason(), Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE t SET n = 1", Assert: history.MatchedBound(history.AssertEq, 1)}}}}},
 	}
-	emit := history.StepResult{ChangedCount: 1, Rows: [][]history.Value{{history.Uint64Value(1), history.StringValue("x"), history.StringValue("x"), history.NullValue()}}}
-	rename := []history.Step{
-		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING _receipt"},
-		{SQL: "CANCEL ON s RECEIPT $p1"},
-		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + workload.CommittedReturning},
+	emit := history.StepResult{
+		ChangedCount: 1,
+		Columns:      []history.Column{{Name: "_seq"}, {Name: "_emitted_at"}, {Name: "_visible_at"}, {Name: "_receipt"}},
+		Rows:         [][]history.Value{{history.Uint64Value(1), history.StringValue("x"), history.StringValue("x"), history.NullValue()}},
 	}
+	emitParams := []history.Value{history.StringValue("t"), history.BytesValue([]byte("x")), history.NullValue(), history.StringValue("n1")}
+	rename := []history.Step{
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING _receipt", Params: emitParams},
+		{SQL: "CANCEL ON s NAMED $p1", Params: []history.Value{history.StringValue("n1")}},
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + workload.CommittedReturning, Params: emitParams},
+	}
+	wrongTargetRename := []history.Step{
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING _receipt", Params: emitParams},
+		{SQL: "CANCEL ON other_s NAMED $p1", Params: []history.Value{history.StringValue("n1")}},
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + workload.CommittedReturning, Params: emitParams},
+	}
+	wrongNameRename := []history.Step{
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING _receipt", Params: emitParams},
+		{SQL: "CANCEL ON s NAMED $p1", Params: []history.Value{history.StringValue("other")}},
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + workload.CommittedReturning, Params: emitParams},
+	}
+	markerAssert := history.Step{SQL: "SELECT * FROM " + workload.TenantMarkerTables()[0] + " WHERE id = 1", Assert: history.MatchedBound(history.AssertEq, 1)}
 	ops = append(ops,
 		// An UPDATE of left out items whose count is 0 is not the scene.
 		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "UPDATE t SET OPTIONAL n = $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4", Params: []history.Value{omit, omit, omit, history.Int64Value(1)}}}}}, Response: &history.Response{Results: []history.StepResult{{Rows: row.Rows}}}},
-		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{CommitSteps: 2, Steps: rename}}, Response: &history.Response{Results: []history.StepResult{row, {}, emit}}},
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: rename}}, Response: &history.Response{Results: []history.StepResult{row, {}, emit}}},
+		// Negative cases for ScenePipelinedStepRejected: truncated, lock-step, cut, and marker table target.
+		history.Op{Outcome: history.Fail, Finish: history.FinishCommit, Reason: reasons.AssertionFailed.Reason(), Request: &history.Request{Body: history.TransactionRequest{Steps: []history.Step{failStep}}}},
+		history.Op{Outcome: history.Fail, Reason: reasons.AssertionFailed.Reason(), Request: &history.Request{Body: history.TransactionRequest{Steps: []history.Step{failStep, marker}}}},
+		history.Op{Outcome: history.Fail, Finish: history.FinishCommit, Cut: true, Reason: reasons.AssertionFailed.Reason(), Request: &history.Request{Body: history.TransactionRequest{Steps: []history.Step{failStep, marker}}}},
+		history.Op{Outcome: history.Fail, Finish: history.FinishCommit, Reason: reasons.AssertionFailed.Reason(), Request: &history.Request{Body: history.TransactionRequest{Steps: []history.Step{markerAssert, marker}}}},
+		// Negative cases for SceneCommittedEmitReturning / SceneCancelThenSameNameEmit.
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{DryRun: true, Steps: rename}}, Response: &history.Response{Results: []history.StepResult{row, {}, emit}}},
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: rename}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{row, {}, emit}}},
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: rename}}, Response: &history.Response{Results: []history.StepResult{row, {}}}},
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: rename}}, Response: &history.Response{Results: []history.StepResult{row, {}, {ChangedCount: 1, Rows: emit.Rows}}}},
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: wrongTargetRename}}, Response: &history.Response{Results: []history.StepResult{row, {}, emit}}},
+		history.Op{Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: wrongNameRename}}, Response: &history.Response{Results: []history.StepResult{row, {}, emit}}},
 	)
 	s := CountDynamicScenes(ops)
-	for _, name := range []string{SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected, SceneSwitchLabelRejected, SceneSwitchBothWays, SceneReadOnlyPages, SceneAssertionFailed, SceneCommitEmitReturning, SceneCommitCancelRename} {
+	for _, name := range []string{SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected, SceneSwitchLabelRejected, SceneSwitchBothWays, SceneReadOnlyPages, ScenePipelinedStepRejected, SceneCancelThenSameNameEmit} {
 		if s[name] != 1 {
 			t.Errorf("the scene %s has the count %d, want 1", name, s[name])
 		}
 	}
-	if s[SceneCommitSteps] != 2 {
-		t.Errorf("the scene %s has the count %d, want 2", SceneCommitSteps, s[SceneCommitSteps])
+	if s[SceneCommittedEmitReturning] != 3 {
+		t.Errorf("the scene %s has the count %d, want 3", SceneCommittedEmitReturning, s[SceneCommittedEmitReturning])
+	}
+	if s[SceneAssertionFailed] != 6 {
+		t.Errorf("the scene %s has the count %d, want 6", SceneAssertionFailed, s[SceneAssertionFailed])
+	}
+}
+
+func TestScenePipelinedStepRejectedGuards(t *testing.T) {
+	marker := workload.MarkerStepIn("tenant-a", 1)
+	passAssert := history.Step{SQL: "SELECT * FROM tn0 WHERE k = $p1", Params: []history.Value{history.Int64Value(1)}, Assert: history.MatchedBound(history.AssertEq, 1)}
+	failAssert := history.Step{SQL: "UPDATE tn0 SET n = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(0)}, Assert: history.MatchedBound(history.AssertEq, 1)}
+	nonMarker := history.Step{SQL: "SELECT * FROM tn0 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}}
+	for _, tc := range []struct {
+		name    string
+		reason  string
+		steps   []history.Step
+		results int
+		want    uint64
+	}{
+		{"failing assert at index 0 before marker", reasons.AssertionFailed.Reason(), []history.Step{failAssert, marker}, 0, 1},
+		{"failing assert after passing step before marker", reasons.AssertionFailed.Reason(), []history.Step{nonMarker, failAssert, marker}, 1, 1},
+		{"passing assert before marker and failing assert after marker", reasons.AssertionFailed.Reason(), []history.Step{passAssert, marker, failAssert}, 2, 0},
+		{"tx conflict with finish commit", reasons.TxConflict.Reason(), []history.Step{failAssert, marker}, 0, 0},
+		{"failing assert followed only by non-marker step", reasons.AssertionFailed.Reason(), []history.Step{failAssert, nonMarker}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp *history.Response
+			if tc.results > 0 {
+				resp = &history.Response{Results: make([]history.StepResult, tc.results)}
+			}
+			ops := []history.Op{{
+				Outcome:  history.Fail,
+				Finish:   history.FinishCommit,
+				Reason:   tc.reason,
+				Request:  &history.Request{Body: history.TransactionRequest{Steps: tc.steps}},
+				Response: resp,
+			}}
+			if got := CountDynamicScenes(ops)[ScenePipelinedStepRejected]; got != tc.want {
+				t.Errorf("%s = %d, want %d", ScenePipelinedStepRejected, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -453,39 +523,43 @@ func TestSerialStepProjectionRemapsAfterRemovedStepAndCommitPrelude(t *testing.T
 	if steps[2].StepParams["p2"].Step != 1 {
 		t.Errorf("ProjectSerialSteps mutated original StepRef.Step to %d", steps[2].StepParams["p2"].Step)
 	}
-	// Commit prelude: StepRef.Step is relative to CommitTx.steps tail.
-	txReq := &history.Request{Body: history.TransactionRequest{
-		CommitSteps: 3,
-		Steps:       append([]history.Step{{SQL: "SELECT k FROM t WHERE k = 99"}}, steps...),
+	// ExecuteTx: StepRef.Step is relative to step 0 even with a prelude step.
+	execReq := &history.Request{Body: history.ExecuteTxRequest{
+		Steps: append([]history.Step{{SQL: "SELECT k FROM t WHERE k = 99"}}, steps...),
 	}}
+	// Shift StepRef from 1 to 2 to reflect the prepended prelude step.
+	execSteps := slices.Clone(execReq.Steps())
+	execSteps[3].StepParams = map[string]history.StepRef{"p2": history.SingleColumnRef(2, "k")}
+	execReq.Body = history.ExecuteTxRequest{Steps: execSteps}
 	wantRes := &history.Response{Results: []history.StepResult{{MatchedCount: 1}, {}, {MatchedCount: 1}, {MatchedCount: 1}}}
 	gotRes := &history.Response{Results: []history.StepResult{{MatchedCount: 1}, {MatchedCount: 1}, {MatchedCount: 1}}}
-	if d := diffSerial(wantRes, gotRes, txReq); d != "" {
-		t.Errorf("diffSerial with prelude + removed commit step = %q, want empty", d)
+	if d := diffSerial(wantRes, gotRes, execReq); d != "" {
+		t.Errorf("diffSerial with prelude + removed ExecuteTx step = %q, want empty", d)
 	}
 	// CloseStepDependencies keeps retained producer index even when earlier step is omitted.
-	closed := checkcore.CloseStepDependencies(txReq.Steps(), checkcore.StepScopeBase(txReq, len(txReq.Steps())), []int{3})
+	closed := checkcore.CloseStepDependencies(execReq.Steps(), []int{3})
 	if !slices.Equal(closed, []int{2, 3}) {
 		t.Errorf("CloseStepDependencies = %v, want [2 3]", closed)
 	}
 }
 
-func TestWithCutsNeverCutsInsideCommitStepsWithStepParams(t *testing.T) {
+func TestWithCutsCoversPipelinedTransactionSteps(t *testing.T) {
 	tx := workload.InteractiveTxOp("",
 		history.Step{SQL: "SELECT k FROM t WHERE k = 1"},
 		history.Step{SQL: "SELECT k FROM t WHERE k = 2"},
-		history.Step{SQL: "UPDATE t SET w = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("a"), history.OmittedValue()}, StepParams: map[string]history.StepRef{"p2": history.SingleColumnRef(0, "k")}},
+		history.Step{SQL: "SELECT k FROM t WHERE k = 3"},
 	)
 	body, ok := tx.Transaction()
 	if !ok {
 		t.Fatal("InteractiveTxOp did not produce a TransactionBody")
 	}
-	body.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: false})
+	body.Pipeline = opt.Some(workload.NewTxPipeline(2))
 	tx.Body = body
 	load := workload.TxLoad{Workers: []workload.TxWorker{{
 		Entry: history.EntryGRPC,
 		Ops:   []workload.TxOp{tx},
 	}}}
+	sawTail := false
 	for seed := range uint64(64) {
 		ws := load.WithCuts(seed, workload.CutInRequest)
 		got, ok := ws[0].Ops[0].Transaction()
@@ -499,12 +573,18 @@ func TestWithCutsNeverCutsInsideCommitStepsWithStepParams(t *testing.T) {
 		cut.Match(workload.TxStreamCutCases[struct{}]{
 			AfterCommit: func(workload.AfterCommitCut) struct{} { return struct{}{} },
 			AtStep: func(c workload.AtStepCut) struct{} {
+				if c.Step < 1 || c.Step > 3 {
+					t.Fatalf("seed %d: cut.Step = %d outside [1, 3]", seed, c.Step)
+				}
 				if c.Step > 1 {
-					t.Fatalf("seed %d: cut.Step = %d enters commit suffix with step_params", seed, c.Step)
+					sawTail = true
 				}
 				return struct{}{}
 			},
 		})
+	}
+	if !sawTail {
+		t.Fatal("expected WithCuts to place at least one cut inside the pipelined tail")
 	}
 }
 
@@ -725,55 +805,33 @@ func TestEmitReturningMetadataForStepParams(t *testing.T) {
 	}
 }
 
-func TestCheckEntryAsTruncatedCommitStepsWithStepParams(t *testing.T) {
+func TestCheckEntryAsRejectsTransactionWithStepParams(t *testing.T) {
 	read := history.Step{SQL: "SELECT k FROM t0 WHERE k = 1"}
 	consumer := history.Step{
 		SQL:        "SELECT w FROM t0 WHERE has($p1, k)",
 		Params:     []history.Value{history.OmittedValue()},
 		StepParams: map[string]history.StepRef{"p1": history.RowSetColumnsRef(0, "k")},
 	}
-	for _, tc := range []struct {
-		name   string
-		events []history.Event
-	}{
-		{
-			name: "commit_only",
-			events: []history.Event{
-				{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
-				{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read, CommitStep: true}},
-				{Index: 2, Op: 0, Worker: 0, Kind: history.StepEvent{Step: consumer, CommitStep: true}},
-			},
-		},
-		{
-			name: "mixed_execute_and_commit",
-			events: []history.Event{
-				{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
-				{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read}},
-				{Index: 2, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read, CommitStep: true}},
-				{Index: 3, Op: 0, Worker: 0, Kind: history.StepEvent{Step: consumer, CommitStep: true}},
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ops, err := history.Ops(tc.events)
-			if err != nil {
-				t.Fatalf("Ops: %v", err)
-			}
-			c := newDynamicCheckFixture(t)
-			c.ops = ops
-			c.idem = idempotency.NewTracker(len(ops))
-			c.probes = probecheck.NewChecker(len(ops))
-			if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
-				t.Fatalf("ReadRequests: %v", err)
-			}
-			steps := ops[0].Request.Steps()
-			out, err := c.checkEntryAs(1, 0, txmodel.NewEntryChanges(), c.probes.Statements()[0], steps, 0)
-			if err != nil {
-				t.Fatalf("checkEntryAs: %v", err)
-			}
-			if !out.Clean() {
-				t.Fatalf("checkEntryAs reported violations: %v", out.Violations())
-			}
-		})
+	events := []history.Event{
+		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
+		{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: read}},
+		{Index: 2, Op: 0, Worker: 0, Kind: history.StepEvent{Step: consumer}},
+	}
+	ops, err := history.Ops(events)
+	if err != nil {
+		t.Fatalf("Ops: %v", err)
+	}
+	c := newDynamicCheckFixture(t)
+	c.ops = ops
+	c.idem = idempotency.NewTracker(len(ops))
+	c.probes = probecheck.NewChecker(len(ops))
+	if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
+		t.Fatalf("ReadRequests: %v", err)
+	}
+	if !c.probes.RefusedMap()[0] {
+		t.Fatalf("expected Transaction with step_params to be marked refused, got refused=%v violations=%v", c.probes.RefusedMap(), c.findings.Violations())
+	}
+	if _, _, _, rerr := probecheck.ResolveOpStep(nil, ops[0].Request, nil, nil, consumer, 1, nil); rerr == nil {
+		t.Fatal("ResolveOpStep accepted step_params on Transaction")
 	}
 }

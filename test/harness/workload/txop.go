@@ -1,6 +1,7 @@
 package workload
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -361,9 +362,7 @@ type TxReadWriteMode struct {
 type TxReadOnlyMode struct{}
 
 // TxStepRefusalMode marks an interactive Transaction that exercises
-// intentional step_params or dynamic CountBound refusal semantics
-// (INVALID_STATE, INVALID_REQUEST, TYPE_MISMATCH, INVALID_VALUE, or
-// ASSERTION_FAILED).
+// intentional dynamic CountBound refusal semantics (ASSERTION_FAILED).
 //
 //exhaustruct:enforce
 type TxStepRefusalMode struct{}
@@ -425,7 +424,7 @@ func TxRollback() TransactionMode { return TxReadWrite(true) }
 func TxReadOnly() TransactionMode { return TransactionMode{impl: TxReadOnlyMode{}} }
 
 // TxStepRefusal returns the mode for an interactive Transaction exercising
-// step_params or dynamic CountBound refusal semantics.
+// dynamic CountBound refusal semantics.
 func TxStepRefusal() TransactionMode { return TransactionMode{impl: TxStepRefusalMode{}} }
 
 // TxKeyReuseProbe returns the mode for an interactive Transaction
@@ -508,16 +507,23 @@ type BatchCut struct {
 	Delay time.Duration
 }
 
-// TxCommitSteps describes the tail statements sent inside CommitTx.steps of
-// an interactive Transaction. Count is the number of the last statements of a
-// Transaction that go in CommitTx.steps, or 0 for none. Only says that they
-// go nowhere else: a cut of the connection in a statement comes before them.
-//
-//exhaustruct:enforce
-type TxCommitSteps struct {
-	Count int
-	Only  bool
+// TxPipeline describes the number of trailing statements pipelined before
+// CommitTx{} on an interactive Transaction stream.
+type TxPipeline struct {
+	steps int
 }
+
+// NewTxPipeline returns a TxPipeline covering the last steps statements. It
+// panics when steps is not positive.
+func NewTxPipeline(steps int) TxPipeline {
+	if steps <= 0 {
+		panic(fmt.Sprintf("workload.NewTxPipeline: steps must be positive, got %d", steps))
+	}
+	return TxPipeline{steps: steps}
+}
+
+// Steps returns the number of trailing statements pipelined before CommitTx{}.
+func (p TxPipeline) Steps() int { return p.steps }
 
 // TxStreamCut describes where an interactive Transaction client disconnects.
 type TxStreamCut struct {
@@ -963,8 +969,9 @@ type TransactionBody struct {
 	// Idempotency, when present, holds the idempotency key, optional TTL
 	// seconds, and optional BeginTx fingerprint of the Transaction.
 	Idempotency opt.Val[TxIdempotency]
-	// Commit, when present, names the tail statements sent in CommitTx.steps.
-	Commit opt.Val[TxCommitSteps]
+	// Pipeline, when present, specifies the number of trailing statements
+	// pipelined before CommitTx{}. None means lock-step execution.
+	Pipeline opt.Val[TxPipeline]
 	// Cut, when present, is where the client cuts its connection.
 	Cut opt.Val[TxStreamCut]
 	// Sched, when present, is what the client sets in the request at its send,
@@ -1120,7 +1127,7 @@ func InteractiveTxOp(tenant string, steps ...history.Step) TxOp {
 			Steps:        steps,
 			Continuation: opt.None[TxContinuation](),
 			Idempotency:  opt.None[TxIdempotency](),
-			Commit:       opt.None[TxCommitSteps](),
+			Pipeline:     opt.None[TxPipeline](),
 			Cut:          opt.None[TxStreamCut](),
 			Sched:        opt.None[SchedFill](),
 		},
@@ -1140,7 +1147,7 @@ func BetweenTxOp(tenant string, steps []history.Step, between TxBetween, decide 
 				Between: opt.Some(between),
 			}),
 			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.None[TxCommitSteps](),
+			Pipeline:    opt.None[TxPipeline](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
 		},

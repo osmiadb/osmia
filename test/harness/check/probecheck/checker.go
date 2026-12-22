@@ -157,7 +157,6 @@ func (c *Checker) ReadRequests(
 			return fmt.Errorf("operation %d sent no request to a server", op.ID)
 		}
 		steps := op.Request.Steps()
-		base := checkcore.StepScopeBase(op.Request, len(steps))
 		for j, s := range steps {
 			p, perr := syntax.Parse(s.SQL)
 			if perr != nil {
@@ -171,9 +170,9 @@ func (c *Checker) ReadRequests(
 			if len(s.StepParams) > 0 {
 				// Never call sqlmodel.Resolve eagerly when step_params is set,
 				// because reference holes hold OmittedValue until prior steps run.
-				if op.Request.Method() == history.MethodQuery || (op.Request.Method() == history.MethodTransaction && j < base) {
-					c.checkRefused(findings, i, op, j, &sqlmodel.Refusal{Reason: reasons.InvalidRequest, Msg: "step_params is only allowed in ExecuteTx and CommitTx.steps"})
-				} else if verr := sqlmodel.ValidateStepParams(p, s.Params, s.StepParams, j-base); verr != nil {
+				if op.Request.Method() != history.MethodExecuteTx {
+					c.checkRefused(findings, i, op, j, &sqlmodel.Refusal{Reason: reasons.InvalidRequest, Msg: "step_params is only allowed in ExecuteTx"})
+				} else if verr := sqlmodel.ValidateStepParams(p, s.Params, s.StepParams, j); verr != nil {
 					if _, refused := errors.AsType[*sqlmodel.Refusal](verr); refused {
 						c.checkRefused(findings, i, op, j, verr)
 					} else {
@@ -317,8 +316,6 @@ func isFixedBound(b history.CountBound) bool {
 
 // ResolveOpStep resolves step_params and assert bounds for statement j of req.
 func ResolveOpStep(cat *sqlmodel.Catalog, req *history.Request, p *syntax.Parsed, fallback syntax.Statement, st history.Step, j int, prior []sqlmodel.Result) (syntax.Statement, []history.Value, opt.Val[sqlmodel.ResolvedAssert], error) {
-	steps := req.Steps()
-	base := checkcore.StepScopeBase(req, len(steps))
 	params := st.Params
 	stmt := fallback
 	if len(st.StepParams) > 0 {
@@ -328,11 +325,11 @@ func ResolveOpStep(cat *sqlmodel.Catalog, req *history.Request, p *syntax.Parsed
 				return nil, nil, opt.None[sqlmodel.ResolvedAssert](), perr
 			}
 		}
-		if j < base {
-			return nil, nil, opt.None[sqlmodel.ResolvedAssert](), &sqlmodel.Refusal{Reason: reasons.InvalidRequest, Msg: "TransactionRequest.execute does not accept step_params"}
+		if req.Method() != history.MethodExecuteTx {
+			return nil, nil, opt.None[sqlmodel.ResolvedAssert](), &sqlmodel.Refusal{Reason: reasons.InvalidRequest, Msg: "step_params is only allowed in ExecuteTx"}
 		}
 		var err error
-		if params, err = sqlmodel.ResolveStepParams(cat, p, st.Params, st.StepParams, j-base, prior[base:]); err != nil {
+		if params, err = sqlmodel.ResolveStepParams(cat, p, st.Params, st.StepParams, j, prior); err != nil {
 			return nil, nil, opt.None[sqlmodel.ResolvedAssert](), err
 		}
 		if stmt, err = sqlmodel.Resolve(p.Statement, params); err != nil {
@@ -357,7 +354,7 @@ func ResolveOpStep(cat *sqlmodel.Catalog, req *history.Request, p *syntax.Parsed
 }
 
 // resolveParamsFromResponse substitutes step_params from prior client step results.
-func resolveParamsFromResponse(p *syntax.Parsed, st history.Step, results []history.StepResult, base int) ([]history.Value, error) {
+func resolveParamsFromResponse(p *syntax.Parsed, st history.Step, results []history.StepResult) ([]history.Value, error) {
 	out := slices.Clone(st.Params)
 	for _, key := range slices.Sorted(maps.Keys(st.StepParams)) {
 		slot, ok := sqlmodel.ParamIndex(key, len(out))
@@ -365,7 +362,7 @@ func resolveParamsFromResponse(p *syntax.Parsed, st history.Step, results []hist
 			return nil, fmt.Errorf("parameter %q out of range", key)
 		}
 		ref := st.StepParams[key]
-		srcIdx := base + int(ref.Step)
+		srcIdx := int(ref.Step)
 		if srcIdx < 0 || srcIdx >= len(results) {
 			return nil, fmt.Errorf("step %d out of range", ref.Step)
 		}

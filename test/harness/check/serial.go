@@ -287,19 +287,14 @@ func diffSerial(want, got *history.Response, req *history.Request) string {
 	var kept []history.Step
 	if req != nil && req.Body != nil {
 		steps = req.Steps()
-		if tx, ok := req.Transaction(); ok {
-			tail := len(steps) - min(tx.CommitSteps, len(steps))
+		if _, ok := req.Transaction(); ok {
 			keep = make([]bool, len(steps))
-			prelude := make([]history.Step, 0, tail)
-			for j, st := range steps[:tail] {
+			for j, st := range steps {
 				if !serialLeftOut(st.SQL) {
 					keep[j] = true
-					prelude = append(prelude, st)
+					kept = append(kept, st)
 				}
 			}
-			suffixKept, suffixKeep := checkcore.ProjectSerialSteps(steps[tail:], serialLeftOut)
-			copy(keep[tail:], suffixKeep)
-			kept = append(prelude, suffixKept...)
 		} else {
 			kept, keep = checkcore.ProjectSerialSteps(steps, serialLeftOut)
 		}

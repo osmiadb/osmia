@@ -128,12 +128,10 @@ func TestMatchesWithSourceChecksOrderExprAndResolvedSpec(t *testing.T) {
 	// with NoOrder on o.Spec and resolves to ExprOrder (ORDER BY n + 1 ASC).
 	step0 := makeOrderObs(t, "SELECT k FROM t WHERE k = 1", "k", 1)
 	step0.StepIdx = 0
-	step0.Base = 0
 	switchSQL := "SELECT k FROM t WHERE k >= $p1 AND OPTIONAL (n >= $p2) ORDER BY SWITCH $p3 DEFAULT 'n1' WHEN 'n1' THEN n + 1 ASC WHEN 'k' THEN k ASC END"
 	buildStep1 := func(optN history.Value, vals ...int64) checkcore.Observation {
 		obs := makeOrderObs(t, switchSQL, "k", vals...)
 		obs.StepIdx = 1
-		obs.Base = 0
 		obs.Params = []history.Value{history.OmittedValue(), optN, history.StringValue("n1")}
 		obs.Step = history.Step{
 			SQL:        switchSQL,

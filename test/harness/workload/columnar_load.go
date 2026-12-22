@@ -257,7 +257,7 @@ func (p *Planner) CLOpenView(rng *rand.Rand, lo int64) TxOp {
 				Between: opt.Some(NewBetweenPlain(mark, after, settle)),
 			}),
 			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.None[TxCommitSteps](),
+			Pipeline:    opt.None[TxPipeline](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
 		},

@@ -309,8 +309,7 @@ func catalogRequest(in *osmiav1.ExecuteTxRequest) bool {
 }
 
 // send sends req, and returns the response. It sends a Transaction with the
-// statements of req, the last CommitSteps of them in CommitTx.steps, and
-// commits it.
+// statements of req, and commits it.
 func (c *serverClient) send(ctx context.Context, req *history.Request) (*history.Response, error) {
 	if req.Body == nil {
 		return nil, errors.New("request has no body")
@@ -331,10 +330,6 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 				// send without the key, as the serial run makes, has none.
 				idemp = opt.Some(workload.TxIdempotency{Key: key, TTLSeconds: valOrZero(b.TTLSeconds), Fingerprint: valOrZero(b.Fingerprint)})
 			}
-			commit := opt.None[workload.TxCommitSteps]()
-			if b.CommitSteps > 0 {
-				commit = opt.Some(workload.TxCommitSteps{Count: b.CommitSteps, Only: false})
-			}
 			mode := workload.TxCommit()
 			if b.ReadOnly {
 				mode = workload.TxReadOnly()
@@ -353,7 +348,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 					steps:       b.Steps,
 					decide:      nil,
 					idempotency: idemp,
-					commit:      commit,
+					pipeline:    opt.None[workload.TxPipeline](),
 					cut:         opt.None[workload.TxStreamCut](),
 				},
 			}, nil, nil)

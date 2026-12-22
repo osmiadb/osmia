@@ -2,16 +2,13 @@ package check
 
 import (
 	"cmp"
-	"errors"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
 	"github.com/osmiadb/osmia/test/harness/history"
-	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -191,55 +188,7 @@ const (
 	// ORDER BY across a LINK path (s.<link>.<col>) that overlaps concurrent
 	// writes to the source or target table in the same tenant and life.
 	SceneCrossLinkOrderPagination = "cross_link_order_pagination_overlaps_writes"
-	// SceneOptionalMixed is a read that succeeded, with an OPTIONAL term
-	// whose control parameters the request left out, and one whose control
-	// parameters it gave.
-	SceneOptionalMixed = "optional_terms_given_and_left_out"
-	// SceneOptionalNoWrite is a committed UPDATE whose OPTIONAL items of SET
-	// the request all left out, and whose WHERE matched a row: it returned
-	// the row and counted it, and wrote nothing.
-	SceneOptionalNoWrite = "optional_update_without_writes"
-	// SceneOptionalPartialRejected is a request whose OPTIONAL term had only
-	// some of its control parameters, which failed with INVALID_REQUEST.
-	SceneOptionalPartialRejected = "optional_partial_parameters_rejected"
-	// SceneSwitchBothWays is a paginated read with ORDER BY SWITCH that read
-	// a page backward after it read pages forward.
-	SceneSwitchBothWays = "switch_pagination_both_ways"
-	// SceneSwitchLabelRejected is a read with a label of ORDER BY SWITCH that
-	// no branch has, which failed with INVALID_VALUE.
-	SceneSwitchLabelRejected = "switch_label_rejected"
-	// SceneOptionalOmittedCommit is a Transaction of ForcedOptionalOmitted
-	// that committed after its batch committed.
-	SceneOptionalOmittedCommit = "optional_omitted_concurrent_write_commit"
-	// SceneOptionalActiveConflict is a Transaction of ForcedOptionalActive
-	// that failed with TX_CONFLICT after its batch committed.
-	SceneOptionalActiveConflict = "optional_active_concurrent_write_conflict"
-	// SceneCommitSteps is a Transaction that committed with statements in
-	// CommitTx.steps, and got their results.
-	SceneCommitSteps = "commit_steps_committed"
-	// SceneCommitEmitReturning is a Transaction that committed with an EMIT
-	// in CommitTx.steps that returns seq, emitted_at, and visible_at, which
-	// the commit gives, and got the row of its event.
-	SceneCommitEmitReturning = "commit_steps_emit_returning"
-	// SceneCommitCancelRename is a Transaction that committed with a CANCEL
-	// and then an EMIT with a name in CommitTx.steps, and got the row of the
-	// event of the EMIT.
-	SceneCommitCancelRename = "commit_steps_cancel_then_same_name_emit"
-	// SceneAssertionFailed is a request that failed with ASSERTION_FAILED.
-	SceneAssertionFailed = "assertion_failed"
-	// SceneReadOnlyPages is a read_only batch or Transaction that succeeded,
-	// and read two or more pages on its snapshot.
-	SceneReadOnlyPages = "read_only_pages"
 )
-
-// DynamicSceneNames are the scenes of the dynamic SQL: OPTIONAL terms and
-// items, ORDER BY SWITCH, read_only transactions, and CommitTx.steps.
-var DynamicSceneNames = []string{
-	SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected,
-	SceneSwitchBothWays, SceneSwitchLabelRejected, SceneReadOnlyPages,
-	SceneOptionalOmittedCommit, SceneOptionalActiveConflict, SceneCommitSteps, SceneAssertionFailed,
-	SceneCommitEmitReturning, SceneCommitCancelRename,
-}
 
 // The scenes of ON ROW ERROR SKIP on a server. The harness counts them from
 // the history (CountSkipScenes), and from the runs of osmia sql
@@ -261,9 +210,6 @@ const (
 	// table, EMIT, and INSERT INTO dead_letters() each skipped an input row
 	// with ON ROW ERROR SKIP.
 	SceneSkipCombined = "skip_table_event_dead_letter_in_one_transaction"
-	// SceneSkipCommitSteps is a committed Transaction whose statement in
-	// CommitTx.steps skipped an input row with ON ROW ERROR SKIP.
-	SceneSkipCommitSteps = "skip_in_commit_steps"
 	// SceneSkipReplayed is a send of an idempotency key that got the answer
 	// of an earlier send, with the RowErrors of a statement with ON ROW
 	// ERROR SKIP.
@@ -286,7 +232,7 @@ var SkipRowSceneNames = []string{SceneSkipTableRows, SceneSkipEventRows, SceneSk
 
 // SkipSceneNames are the scenes of ON ROW ERROR SKIP on a server.
 var SkipSceneNames = slices.Concat(SkipRowSceneNames, []string{
-	SceneSkipCommitSteps, SceneSkipReplayed, SceneSkipDryRun, SceneSkipAssertionFailed, SceneSkipSQLCLI,
+	SceneSkipReplayed, SceneSkipDryRun, SceneSkipAssertionFailed, SceneSkipSQLCLI,
 })
 
 // The kinds of the statements with ON ROW ERROR SKIP (skipKindOf).
@@ -402,11 +348,8 @@ func countSkipScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 			continue
 		}
 		skipped := map[int]bool{}
-		inCommit := false
 		ex, isExec := req.ExecuteTx()
-		tx, _ := req.Transaction()
 		isDryRun := isExec && ex.DryRun
-		commitSteps := tx.CommitSteps
 		for j, p := range stmts {
 			if p == nil {
 				continue
@@ -416,7 +359,6 @@ func countSkipScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 				continue
 			}
 			skipped[kind] = true
-			inCommit = inCommit || j >= len(req.Steps())-commitSteps
 			if !isDryRun && skipHasReturning(p.Statement) && len(res.ReturnedRowIndices) > 0 {
 				s[rowScenes[kind]]++
 			}
@@ -430,9 +372,6 @@ func countSkipScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 		}
 		if !isDryRun && skipped[SkipTable] && skipped[SkipEvent] && skipped[SkipDeadLetter] {
 			s[SceneSkipCombined]++
-		}
-		if !isDryRun && inCommit && commitSteps > 0 {
-			s[SceneSkipCommitSteps]++
 		}
 	}
 	return s
@@ -918,211 +857,6 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 	s.Add(countDynamicScenes(ops, parsed))
 	s.Add(countSkipScenes(ops, parsed))
 	return s
-}
-
-// CountDynamicScenes counts the scenes of the dynamic SQL of ops
-// (DynamicSceneNames).
-func CountDynamicScenes(ops []history.Op) Scenes {
-	return countDynamicScenes(ops, parseAllOps(ops))
-}
-
-func countDynamicScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
-	s := Scenes{}
-	for _, name := range DynamicSceneNames {
-		s[name] = 0
-	}
-	for i, op := range ops {
-		if op.Request == nil {
-			continue
-		}
-		stmts := parsed[i]
-		var res []history.StepResult
-		if op.Response != nil {
-			res = op.Response.Results
-		}
-		pages := 0
-		for j, st := range op.Request.Steps() {
-			p := stmts[j]
-			if p != nil {
-				switch {
-				case op.Reason == reasons.InvalidRequest.Reason() && stmtHasOptional(p.Statement) && partialOptional(p.Statement, st.Params, st.StepParams):
-					s[SceneOptionalPartialRejected]++
-				case op.Reason == reasons.InvalidValue.Reason() && stmtOrderSwitch(p.Statement) && slices.ContainsFunc(st.Params, func(v history.Value) bool { return v.String != nil && *v.String == workload.SwitchLabelMarker }):
-					s[SceneSwitchLabelRejected]++
-				case op.Outcome != history.OK || j >= len(res):
-				case stmtOrderSwitch(p.Statement) && st.PageDir == history.PageBackward && st.PageToken != "":
-					s[SceneSwitchBothWays]++
-				case isUpdateSetOptional(p.Statement) && len(st.Params) >= 3 &&
-					isTrulyOmitted(st, 0) && isTrulyOmitted(st, 1) && isTrulyOmitted(st, 2) &&
-					len(res[j].Rows) > 0 && res[j].MatchedCount > 0 && res[j].ChangedCount == 0:
-					s[SceneOptionalNoWrite]++
-				case isSelectWithOptional(p.Statement) && hasMixedOptionalParams(st):
-					s[SceneOptionalMixed]++
-				}
-			}
-			if st.PageSize > 0 && op.Outcome == history.OK && j < len(res) {
-				pages++
-			}
-		}
-		if op.Request.ReadOnly() && op.Outcome == history.OK && pages >= 2 {
-			s[SceneReadOnlyPages]++
-		}
-		if txBody, ok := op.Request.Transaction(); ok && txBody.CommitSteps > 0 && op.Outcome == history.OK && len(res) == len(op.Request.Steps()) {
-			s[SceneCommitSteps]++
-			canceled := false
-			for j := len(res) - txBody.CommitSteps; j < len(res); j++ {
-				p := stmts[j]
-				if p == nil {
-					continue
-				}
-				switch stmt := p.Statement.(type) {
-				case *syntax.Cancel:
-					canceled = true
-				case *syntax.Emit:
-					if isCommittedReturning(stmt.Returning) && len(res[j].Rows) == 1 {
-						s[SceneCommitEmitReturning]++
-						if canceled && stmt.Visibility != nil && stmt.Visibility.Named != nil {
-							s[SceneCommitCancelRename]++
-						}
-					}
-				}
-			}
-		}
-		if op.Reason == reasons.AssertionFailed.Reason() {
-			s[SceneAssertionFailed]++
-		}
-	}
-	for i, op := range ops {
-		end, ok := forcedRunOf(ops, i)
-		txBody, isTx := op.Request.Transaction()
-		forced := ""
-		if isTx {
-			forced, _ = txBody.Forced.Get()
-		}
-		switch {
-		case !ok:
-		case forced == workload.ForcedOptionalOmitted && end == committed:
-			s[SceneOptionalOmittedCommit]++
-		case forced == workload.ForcedOptionalActive && end == reasons.TxConflict.Reason():
-			s[SceneOptionalActiveConflict]++
-		}
-	}
-	return s
-}
-
-var committedReturningCols = strings.Split(workload.CommittedReturning, ", ")
-
-func isCommittedReturning(items []*syntax.SelectItem) bool {
-	if len(items) != len(committedReturningCols) {
-		return false
-	}
-	for i, item := range items {
-		ref, ok := item.Expr.(*syntax.ColumnRef)
-		if item.Star || item.Alias != nil || !ok || len(ref.Parts) != 1 || ref.Parts[0].Name != committedReturningCols[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func exprHasOptional(e syntax.Expr) bool {
-	switch x := e.(type) {
-	case *syntax.Optional:
-		return true
-	case *syntax.Chain:
-		return x.Op == syntax.OpAnd && slices.ContainsFunc(x.Terms, exprHasOptional)
-	}
-	return false
-}
-
-func queryHasOptional(q *syntax.Query) bool {
-	for _, sel := range q.Selects {
-		if exprHasOptional(sel.Where) || exprHasOptional(sel.Having) {
-			return true
-		}
-	}
-	return false
-}
-
-func stmtHasOptional(s syntax.Statement) bool {
-	switch s := s.(type) {
-	case *syntax.Query:
-		return queryHasOptional(s)
-	case *syntax.Update:
-		return exprHasOptional(s.Where) || slices.ContainsFunc(s.Set, func(a *syntax.Assignment) bool { return a.Optional })
-	case *syntax.Delete:
-		return exprHasOptional(s.Where)
-	}
-	return false
-}
-
-func isUpdateSetOptional(s syntax.Statement) bool {
-	u, ok := s.(*syntax.Update)
-	return ok && slices.ContainsFunc(u.Set, func(a *syntax.Assignment) bool { return a.Optional })
-}
-
-func isSelectWithOptional(s syntax.Statement) bool {
-	q, ok := s.(*syntax.Query)
-	return ok && !q.CrossTenant && queryHasOptional(q)
-}
-
-func stmtOrderSwitch(s syntax.Statement) bool {
-	switch s := s.(type) {
-	case *syntax.Query:
-		return s.OrderSwitch != nil
-	case *syntax.Update:
-		return s.OrderSwitch != nil
-	case *syntax.Delete:
-		return s.OrderSwitch != nil
-	case *syntax.Emit:
-		return s.OrderSwitch != nil
-	}
-	return false
-}
-
-func isTrulyOmitted(st history.Step, idx int) bool {
-	if idx < 0 || idx >= len(st.Params) || !st.Params[idx].IsOmitted() {
-		return false
-	}
-	if st.StepParams != nil {
-		if _, bound := st.StepParams["p"+strconv.Itoa(idx+1)]; bound {
-			return false
-		}
-	}
-	return true
-}
-
-func hasMixedOptionalParams(st history.Step) bool {
-	var omitted, given bool
-	for idx := range st.Params {
-		if isTrulyOmitted(st, idx) {
-			omitted = true
-		} else {
-			given = true
-		}
-		if omitted && given {
-			return true
-		}
-	}
-	return false
-}
-
-// partialOptional reports whether the statement stmt has an OPTIONAL part
-// with only some of its control parameters, which the server refuses
-// (sqlmodel.Resolve). Parameters bound by stepParams are not treated as
-// omitted.
-func partialOptional(stmt syntax.Statement, params []history.Value, stepParams map[string]history.StepRef) bool {
-	if len(stepParams) > 0 {
-		params = slices.Clone(params)
-		for _, k := range slices.Sorted(maps.Keys(stepParams)) {
-			if i, ok := sqlmodel.ParamIndex(k, len(params)); ok && params[i].IsOmitted() {
-				params[i] = history.NullValue()
-			}
-		}
-	}
-	_, err := sqlmodel.Resolve(stmt, params)
-	_, refused := errors.AsType[*sqlmodel.Refusal](err)
-	return refused
 }
 
 // hasCrossLinkOrder reports whether stmt is a SELECT with an ORDER BY item

@@ -16,7 +16,6 @@ import (
 	"connectrpc.com/connect/v2"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -63,7 +62,7 @@ type txDirectRun struct {
 	steps       []history.Step
 	decide      func([]history.StepResult) ([]history.Step, bool)
 	idempotency opt.Val[workload.TxIdempotency]
-	commit      opt.Val[workload.TxCommitSteps]
+	pipeline    opt.Val[workload.TxPipeline]
 	cut         opt.Val[workload.TxStreamCut]
 }
 
@@ -126,7 +125,7 @@ func txDirectRunOf(p workload.TxOp, minCatalogVersion string, body workload.Tran
 			steps:       body.Steps,
 			decide:      decide,
 			idempotency: body.Idempotency,
-			commit:      body.Commit,
+			pipeline:    body.Pipeline,
 			cut:         body.Cut,
 		},
 	}
@@ -153,63 +152,93 @@ type txRun struct {
 	finish string
 	cut    bool
 	// replayed says that the server answered BeginTx with the committed
-	// answer of the idempotency key, in place of begun. results then holds
-	// the results of that answer.
+	// answer of the idempotency key, in place of begun.
 	replayed bool
-	// commitSteps is the number of the statements that the client sent in
-	// CommitTx.steps.
-	commitSteps int
 	// err is the error that ended the transaction: of the server, of the
 	// connection, or errClientCut.
 	err error
 }
 
-// transact runs the Transaction p on a new stream of the client. Before it
-// sends each statement, it calls sent with the statement and whether it goes
-// in CommitTx.steps, when sent is not nil. It returns what the client saw. It
-// returns an error only when sent fails, when the client cannot cut its
-// connection, or when the server answers out of the order of Transaction: a
-// defect in the harness or in the server.
-func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(history.Step, bool) error, between func() error) (run txRun, err error) {
+type txAccess int
+
+const (
+	txAccessReadWrite txAccess = iota + 1
+	txAccessReadOnly
+)
+
+type txEnd int
+
+const (
+	txEndCommit txEnd = iota + 1
+	txEndRollback
+)
+
+//exhaustruct:enforce
+type txSetup struct {
+	tenant      string
+	fenceToken  string
+	access      txAccess
+	end         txEnd
+	steps       []history.Step
+	decide      func([]history.StepResult) ([]history.Step, bool)
+	idempotency opt.Val[workload.TxIdempotency]
+	pipeline    opt.Val[workload.TxPipeline]
+	cut         opt.Val[workload.TxStreamCut]
+	walk        opt.Val[txWalkState]
+}
+
+func resolveTxSetup(p txRunSpec) (txSetup, error) {
 	if p.body == nil {
-		return run, errors.New("transaction run has no body")
+		return txSetup{}, errors.New("transaction run has no body")
 	}
-	type txSetup struct {
-		readOnly    bool
-		rollback    bool
-		steps       []history.Step
-		decide      func([]history.StepResult) ([]history.Step, bool)
-		idempotency opt.Val[workload.TxIdempotency]
-		commit      opt.Val[workload.TxCommitSteps]
-		cut         opt.Val[workload.TxStreamCut]
-		walk        opt.Val[txWalkState]
-		err         error
+	type resolved struct {
+		setup txSetup
+		err   error
 	}
-	setup := p.match(txRunBodyCases[txSetup]{
-		direct: func(d txDirectRun) txSetup {
+	got := p.match(txRunBodyCases[resolved]{
+		direct: func(d txDirectRun) resolved {
 			if !d.mode.IsValid() {
-				return txSetup{err: errors.New("transaction has an uninitialized mode")}
+				return resolved{err: errors.New("transaction has an uninitialized mode")}
 			}
-			return txSetup{
-				readOnly:    d.mode.IsReadOnly(),
-				rollback:    d.mode.IsRollback(),
+			if pipe, ok := d.pipeline.Get(); ok && pipe.Steps() <= 0 {
+				return resolved{err: errors.New("transaction pipeline must have positive steps")}
+			}
+			if workload.HasStepParams(d.steps) {
+				return resolved{err: errors.New("a Transaction cannot send step_params")}
+			}
+			access := txAccessReadWrite
+			if d.mode.IsReadOnly() {
+				access = txAccessReadOnly
+			}
+			end := txEndCommit
+			if d.mode.IsRollback() {
+				end = txEndRollback
+			}
+			return resolved{setup: txSetup{
+				tenant:      p.tenant,
+				fenceToken:  p.fenceToken,
+				access:      access,
+				end:         end,
 				steps:       slices.Clone(d.steps),
 				decide:      d.decide,
 				idempotency: d.idempotency,
-				commit:      d.commit,
+				pipeline:    d.pipeline,
 				cut:         d.cut,
 				walk:        opt.None[txWalkState](),
-			}
+			}}
 		},
-		pageWalk: func(w txPageWalkRun) txSetup {
+		pageWalk: func(w txPageWalkRun) resolved {
 			type finishInfo struct {
-				readOnly bool
+				access   txAccess
 				trailing []history.Step
 			}
 			fin := w.walk.Finish.Match(workload.PageWalkFinishCases[finishInfo]{
-				ReadOnly:  func() finishInfo { return finishInfo{readOnly: true, trailing: nil} },
-				ReadWrite: func(ts []history.Step) finishInfo { return finishInfo{readOnly: false, trailing: ts} },
+				ReadOnly:  func() finishInfo { return finishInfo{access: txAccessReadOnly, trailing: nil} },
+				ReadWrite: func(ts []history.Step) finishInfo { return finishInfo{access: txAccessReadWrite, trailing: ts} },
 			})
+			if workload.HasStepParams(fin.trailing) {
+				return resolved{err: errors.New("a Transaction cannot send step_params")}
+			}
 			step := w.walk.Step
 			if step.PageDir == "" {
 				step.PageDir = history.PageForward
@@ -218,12 +247,22 @@ func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(hist
 			if maxPages <= 0 {
 				maxPages = 8
 			}
-			return txSetup{
-				readOnly:    fin.readOnly,
-				rollback:    w.walk.Rollback,
+			if len(step.StepParams) > 0 {
+				return resolved{err: errors.New("a Transaction cannot send step_params")}
+			}
+			end := txEndCommit
+			if w.walk.Rollback {
+				end = txEndRollback
+			}
+			return resolved{setup: txSetup{
+				tenant:      p.tenant,
+				fenceToken:  p.fenceToken,
+				access:      fin.access,
+				end:         end,
 				steps:       []history.Step{step},
+				decide:      nil,
 				idempotency: opt.None[workload.TxIdempotency](),
-				commit:      opt.None[workload.TxCommitSteps](),
+				pipeline:    opt.None[workload.TxPipeline](),
 				cut:         w.walk.Cut,
 				walk: opt.Some(txWalkState{
 					base:     step,
@@ -232,11 +271,25 @@ func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(hist
 					yield:    w.walk.Yield,
 					trailing: fin.trailing,
 				}),
-			}
+			}}
 		},
 	})
-	if setup.err != nil {
-		return run, setup.err
+	if got.err != nil {
+		return txSetup{}, got.err
+	}
+	return got.setup, nil
+}
+
+// transact runs the Transaction p on a new stream of the client. Before it
+// sends each statement, it calls sent with the statement, when sent is not
+// nil. It returns what the client saw. It returns an error only when sent
+// fails, when the client cannot cut its connection, when p carries step_params
+// or invalid setup, or when the server answers out of the order of
+// Transaction: a defect in the harness or in the server.
+func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(history.Step) error, between func() error) (run txRun, err error) {
+	setup, err := resolveTxSetup(p)
+	if err != nil {
+		return run, err
 	}
 	if p.minCatalogVersion != "" {
 		cctx, info := connect.NewClientContext(ctx)
@@ -260,88 +313,87 @@ func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(hist
 			err = errors.Join(err, fmt.Errorf("close the stream of a Transaction that ended: %w", cerr))
 		}
 	}()
+	run, clean, err = c.runTxStream(stream, setup, sent, between)
+	return run, err
+}
+
+func (c *serverClient) runTxStream(
+	stream txStreamConn,
+	setup txSetup,
+	sent func(history.Step) error,
+	between func() error,
+) (run txRun, clean bool, err error) {
 	t := txStream{stream: stream}
 	var key, fingerprint string
 	var ttl int64
 	if id, ok := setup.idempotency.Get(); ok {
 		key, ttl, fingerprint = id.Key, id.TTLSeconds, id.Fingerprint
 	}
-	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(p.tenant), FenceToken: p.fenceToken, IdempotencyKey: key, IdempotencyTtl: protoTTL(ttl), ReadOnly: setup.readOnly, IdempotencyFingerprint: []byte(fingerprint)}
+	readOnly := setup.access == txAccessReadOnly
+	rollback := setup.end == txEndRollback
+	steps := setup.steps
+	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(setup.tenant), FenceToken: setup.fenceToken, IdempotencyKey: key, IdempotencyTtl: protoTTL(ttl), ReadOnly: readOnly, IdempotencyFingerprint: []byte(fingerprint)}
 	res, end, err := t.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: begin}})
 	switch {
 	case err != nil:
 		run.err = err
-		return run, nil
+		return run, false, nil
 	case !end && key != "" && res.GetCommitted().GetReplayed():
-		// The key has a valid record: the stream ends after committed,
-		// which holds the results of the statements of CommitTx.steps of
-		// the send that committed.
+		// The key has a valid record: the stream ends after committed with no
+		// step results on replay.
 		run.replayed = true
-		for _, st := range res.GetCommitted().GetResults() {
-			sr, err := stepResultOf(st)
-			if err != nil {
-				return run, err
-			}
-			run.results = append(run.results, sr)
-		}
 		res, end, err = t.answer()
 		if err == nil && !end {
-			return run, outOfOrder("BeginTx", "the end of the stream after committed", res)
+			return run, false, outOfOrder("BeginTx", "the end of the stream after committed", res)
 		}
-		clean = err == nil
-		return run, nil
+		return run, err == nil, nil
 	case end || res.GetBegun() == nil:
-		return run, outOfOrder("BeginTx", "begun", res)
+		return run, false, outOfOrder("BeginTx", "begun", res)
 	}
-	steps, rollback, decided := setup.steps, setup.rollback, setup.decide == nil
+	decided := setup.decide == nil
 	pw, hasWalk := setup.walk.Get()
-	commitSteps := 0
-	if cs, ok := setup.commit.Get(); ok {
-		commitSteps = cs.Count
-	}
 	cut, hasCut := setup.cut.Get()
-	// commitAt is the index of the first statement that goes in
-	// CommitTx.steps, or -1 when none does.
-	commitAt, placed := -1, false
+	pipelineAt, placed := opt.None[int](), false
 	for i := 0; ; i++ {
 		if i == len(steps) && !decided {
 			if between != nil {
 				if err := between(); err != nil {
-					return run, err
+					return run, false, err
 				}
 			}
 			more, rb := setup.decide(run.results)
+			if workload.HasStepParams(more) {
+				return run, false, errors.New("a Transaction cannot send step_params")
+			}
 			steps, rollback, decided = append(steps, more...), rollback || rb, true
 		}
 		if !placed && decided {
 			placed = true
-			// A cut in a statement before CommitTx.steps leaves out
-			// CommitTx, and a cut after CommitTx keeps its statements.
-			if commitSteps > 0 && !rollback && !hasWalk {
-				commitAt = max(i, len(steps)-commitSteps)
+			if pipe, ok := setup.pipeline.Get(); ok && !rollback && !hasWalk {
+				start := max(i, len(steps)-pipe.Steps())
+				pipelineAt = opt.Some(start)
+				// AtStep cuts must disconnect before CommitTx{} is sent;
+				// AfterCommit cuts keep pipelining so disconnect follows the burst.
 				if hasCut && cut.Match(workload.TxStreamCutCases[bool]{
 					AfterCommit: func(workload.AfterCommitCut) bool { return false },
-					AtStep:      func(sc workload.AtStepCut) bool { return sc.Step > commitAt },
+					AtStep:      func(sc workload.AtStepCut) bool { return sc.Step > start },
 				}) {
-					commitAt = -1
+					pipelineAt = opt.None[int]()
 				}
 			}
-			if commitAt < 0 && workload.HasStepParams(steps[i:]) {
-				return run, errors.New("a Transaction cannot send step_params via TransactionRequest.execute")
-			}
 		}
-		if i == len(steps) || i == commitAt {
+		if i == len(steps) {
 			break
 		}
-		if len(steps[i].StepParams) > 0 {
-			return run, fmt.Errorf("statement %d of a Transaction cannot send step_params via TransactionRequest.execute", i)
+		if start, ok := pipelineAt.Get(); ok && i == start {
+			break
 		}
 		if hasWalk && i > 0 && pw.phase < 2 && pw.yield {
 			runtime.Gosched()
 		}
 		if sent != nil {
-			if err := sent(steps[i], false); err != nil {
-				return run, err
+			if err := sent(steps[i]); err != nil {
+				return run, false, err
 			}
 		}
 		stepCut := opt.None[workload.AtStepCut]()
@@ -359,31 +411,33 @@ func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(hist
 		sc, at := stepCut.Get()
 		step, err := protoStep(steps[i])
 		if err != nil {
-			return run, err
+			return run, false, err
 		}
 		if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: step}}); err != nil {
 			run.err = err
-			return run, nil
+			return run, false, nil
 		}
 		if at && !sc.Answered {
-			return c.cutRun(run)
+			run, err = c.cutRun(run)
+			return run, false, err
 		}
 		res, end, err := t.answer()
 		switch {
 		case err != nil:
 			run.err = err
-			return run, nil
+			return run, false, nil
 		case end || res.GetStep() == nil:
-			return run, outOfOrder("a SqlStep", "its result", res)
+			return run, false, outOfOrder("a SqlStep", "its result", res)
 		}
 		st := res.GetStep()
 		sr, err := stepResultOf(st)
 		if err != nil {
-			return run, err
+			return run, false, err
 		}
 		run.results = append(run.results, sr)
 		if at {
-			return c.cutRun(run)
+			run, err = c.cutRun(run)
+			return run, false, err
 		}
 		if hasWalk && pw.phase < 2 {
 			switch pw.phase {
@@ -426,33 +480,33 @@ func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(hist
 		case err != nil:
 			run.err = err
 		case !end:
-			return run, outOfOrder("RollbackTx", "the end of the stream", res)
+			return run, false, outOfOrder("RollbackTx", "the end of the stream", res)
 		}
-		clean = err == nil
-		return run, nil
+		return run, err == nil, nil
 	}
-	run.finish = history.FinishCommit
-	commit := &osmiav1.CommitTx{}
-	var last []history.Step
-	if commitAt >= 0 {
-		last = steps[commitAt:]
+	start := len(steps)
+	if s, ok := pipelineAt.Get(); ok {
+		start = s
 	}
-	for _, st := range last {
+	for j := start; j < len(steps); j++ {
 		if sent != nil {
-			if err := sent(st, true); err != nil {
-				return run, err
+			if err := sent(steps[j]); err != nil {
+				return run, false, err
 			}
 		}
-		step, err := protoStep(st)
+		step, err := protoStep(steps[j])
 		if err != nil {
-			return run, err
+			return run, false, err
 		}
-		commit.Steps = append(commit.Steps, step)
+		if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: step}}); err != nil {
+			run.err = err
+			return run, false, nil
+		}
 	}
-	run.commitSteps = len(commit.Steps)
-	if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: commit}}); err != nil {
+	run.finish = history.FinishCommit
+	if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}); err != nil {
 		run.err = err
-		return run, nil
+		return run, false, nil
 	}
 	if hasCut {
 		if after, ok := cut.Match(workload.TxStreamCutCases[opt.Val[workload.AfterCommitCut]]{
@@ -460,33 +514,41 @@ func (c *serverClient) transact(ctx context.Context, p txRunSpec, sent func(hist
 			AtStep:      func(workload.AtStepCut) opt.Val[workload.AfterCommitCut] { return opt.None[workload.AfterCommitCut]() },
 		}).Get(); ok {
 			<-clock.NewTimer(clock.Real{}, after.Delay).C()
-			return c.cutRun(run)
+			run, err = c.cutRun(run)
+			return run, false, err
 		}
+	}
+	for range len(steps) - start {
+		res, end, err := t.answer()
+		switch {
+		case err != nil:
+			run.err = err
+			return run, false, nil
+		case end || res.GetStep() == nil:
+			return run, false, outOfOrder("a SqlStep", "its result", res)
+		}
+		sr, err := stepResultOf(res.GetStep())
+		if err != nil {
+			return run, false, err
+		}
+		run.results = append(run.results, sr)
 	}
 	res, end, err = t.answer()
 	switch {
 	case err != nil:
 		run.err = err
-		return run, nil
+		return run, false, nil
 	case end || res.GetCommitted() == nil:
-		return run, outOfOrder("CommitTx", "committed", res)
-	}
-	for _, st := range res.GetCommitted().GetResults() {
-		sr, err := stepResultOf(st)
-		if err != nil {
-			return run, err
-		}
-		run.results = append(run.results, sr)
+		return run, false, outOfOrder("CommitTx", "committed", res)
 	}
 	// The answer committed says that the transaction committed. An error of
 	// the stream after it, as when a kill ends the server, does not change
 	// that.
 	res, end, err = t.answer()
 	if err == nil && !end {
-		return run, outOfOrder("CommitTx", "the end of the stream after committed", res)
+		return run, false, outOfOrder("CommitTx", "the end of the stream after committed", res)
 	}
-	clean = err == nil
-	return run, nil
+	return run, err == nil, nil
 }
 
 // cutRun cuts the connections of the client, and returns run with the cut.
@@ -495,9 +557,15 @@ func (c *serverClient) cutRun(run txRun) (txRun, error) {
 	return run, c.cut()
 }
 
+// txStreamConn is the Send/Receive surface of a Transaction client stream.
+type txStreamConn interface {
+	Send(*osmiav1.TransactionRequest) error
+	Receive() (*osmiav1.TransactionResponse, error)
+}
+
 // txStream is the stream of one Transaction of the client.
 type txStream struct {
-	stream osmiav1connect.DatabaseServiceTransactionClientStream
+	stream txStreamConn
 }
 
 // send sends msg. A stream that the server ended returns io.EOF from Send,
@@ -543,8 +611,8 @@ func outOfOrder(sent, want string, res *osmiav1.TransactionResponse) error {
 // records each statement in rec before it sends it, and returns the end of
 // the operation.
 func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txRunSpec, rec *recorder, between func() error) (history.EndRequestEvent, error) {
-	run, err := c.transact(ctx, p, func(s history.Step, commitStep bool) error {
-		if err := rec.step(op, w, s, commitStep); err != nil {
+	run, err := c.transact(ctx, p, func(s history.Step) error {
+		if err := rec.step(op, w, s); err != nil {
 			return fmt.Errorf("record a statement of a Transaction: %w", err)
 		}
 		return nil
@@ -565,13 +633,12 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txRunSp
 		return history.EndRequestEvent{}, err
 	}
 	end := history.EndRequestEvent{
-		Outcome:     o,
-		Response:    optResponse(&history.Response{Results: run.results, Replayed: run.replayed}),
-		Code:        optString(code),
-		Reason:      optString(info.reason),
-		Finish:      optString(run.finish),
-		Cut:         run.cut,
-		CommitSteps: run.commitSteps,
+		Outcome:  o,
+		Response: optResponse(&history.Response{Results: run.results, Replayed: run.replayed}),
+		Code:     optString(code),
+		Reason:   optString(info.reason),
+		Finish:   optString(run.finish),
+		Cut:      run.cut,
 	}
 	applyErrorInfo(&end, info)
 	if run.err != nil {

@@ -352,7 +352,7 @@ func (txStepRefusalProbe) accept(v transactionProbeVisitor) { v.stepRefusal() }
 func KeyReuseTransactionProbe() TransactionProbe { return TransactionProbe{impl: txKeyReuseProbe{}} }
 
 // StepRefusalTransactionProbe returns the Transaction probe marking
-// step_params or dynamic CountBound refusal semantics.
+// dynamic CountBound refusal semantics.
 func StepRefusalTransactionProbe() TransactionProbe {
 	return TransactionProbe{impl: txStepRefusalProbe{}}
 }

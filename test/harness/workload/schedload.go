@@ -35,13 +35,13 @@ import (
 //     it with that receipt in the same transaction,
 //   - a Transaction that reads the receipt of the next scheduled event
 //     without a name with scheduled_events(), and cancels it,
-//   - a Transaction that emits an event in CommitTx.steps, with RETURNING
-//     seq, emitted_at, visible_at, and receipt, which the commit gives,
-//   - a Transaction that emits an event with a name of its own, with ON
-//     CONFLICT IGNORE and RETURNING receipt, and then in CommitTx.steps
-//     cancels it with the receipt, or with CANCEL NAMED and its name, and
-//     emits an event with the same name, with ON CONFLICT IGNORE and the
-//     RETURNING of the commit,
+//   - a batch that emits an event with RETURNING seq, emitted_at, visible_at,
+//     and receipt, which the commit gives,
+//   - a batch that emits an event with a name of its own, with ON CONFLICT
+//     IGNORE and RETURNING receipt, cancels it with CANCEL NAMED, and emits
+//     another event with the same name and the RETURNING of the commit, or an
+//     interactive Transaction that emits such an event and then cancels it
+//     with its receipt and emits another with RETURNING receipt,
 //   - a batch that emits an event with a name, with ON CONFLICT REJECT or
 //     IGNORE, or without ON CONFLICT, and with ON ROW ERROR SKIP at times,
 //     which skips the event of a name that a scheduled event holds,
@@ -104,8 +104,7 @@ type Visibility struct {
 	Conflict syntax.EmitConflict
 	NullName bool
 	// receipt says RETURNING _receipt, and committed RETURNING _seq,
-	// _emitted_at, _visible_at, _receipt: the columns that the commit gives,
-	// which only a batch and CommitTx.steps return.
+	// _emitted_at, _visible_at, _receipt: the columns that the commit gives.
 	Receipt, Committed bool
 }
 
@@ -357,7 +356,7 @@ func (p *Planner) schedEmitOp(rng *rand.Rand, tn string, keep bool, vis func(*ra
 				Steps:        p.MarkedIn(tn, steps),
 				Continuation: opt.None[TxContinuation](),
 				Idempotency:  opt.None[TxIdempotency](),
-				Commit:       opt.None[TxCommitSteps](),
+				Pipeline:     opt.None[TxPipeline](),
 				Cut:          opt.None[TxStreamCut](),
 				Sched:        opt.Some(sched),
 			},
@@ -430,18 +429,17 @@ func (p *Planner) emitCancelOn(rng *rand.Rand, tn, target string, vis Visibility
 				Between: opt.None[TxBetween](),
 			}),
 			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.None[TxCommitSteps](),
+			Pipeline:    opt.None[TxPipeline](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
 		},
 	}
 }
 
-// emitCommitOp returns a Transaction with the tenant ID tn,
-// that sometimes writes rows of a table, and emits an event with a
-// visibility of schedVisibility and RETURNING seq, emitted_at, visible_at,
-// and receipt, in CommitTx.steps with its marker: an interactive statement
-// cannot return the columns that the commit gives.
+// emitCommitOp returns a batch with the tenant ID tn that sometimes writes
+// rows of a table, and emits an event with a visibility of schedVisibility
+// and RETURNING seq, emitted_at, visible_at, and receipt, which the commit
+// gives.
 func (p *Planner) emitCommitOp(rng *rand.Rand, tn string) TxOp {
 	events := p.schedEvents(rng, tn, 1, false, schedVisibility)
 	events[0].Vis.Committed = true
@@ -455,31 +453,34 @@ func (p *Planner) emitCommitOp(rng *rand.Rand, tn string) TxOp {
 	}
 	return TxOp{
 		Tenant: tn,
-		Body: TransactionBody{
-			Mode:         TxCommit(),
-			Steps:        p.MarkedIn(tn, steps),
-			Continuation: opt.None[TxContinuation](),
-			Idempotency:  opt.None[TxIdempotency](),
-			Commit:       opt.Some(TxCommitSteps{Count: 2, Only: true}),
-			Cut:          opt.None[TxStreamCut](),
-			Sched:        opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       p.MarkedIn(tn, steps),
+			Emits:       nil,
+			Settlements: nil,
+			Idempotency: opt.None[BatchIdempotency](),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.Some(SchedFill{Soon: soon, Cancel: opt.None[ParamPlace](), Keep: false}),
 		},
 	}
 }
 
-// renameOp returns a Transaction with the tenant ID tn, that
-// emits an event with a name of its own that stays scheduled, with ON
-// CONFLICT IGNORE and RETURNING receipt, and then in CommitTx.steps cancels
-// it with the receipt and emits another event with the same name, with ON
-// CONFLICT IGNORE and RETURNING seq, emitted_at, visible_at, and receipt.
-// The CANCEL releases the name, so the second EMIT emits its event.
+// RenameOp returns an operation with the tenant ID tn that emits an event
+// with a name of its own that stays scheduled, with ON CONFLICT IGNORE and
+// RETURNING receipt, cancels it, and emits another event with the same name
+// and ON CONFLICT IGNORE. The named branch runs as an ExecuteTx batch returning
+// the commit-determined columns; the receipt branch runs interactively and
+// returns _receipt.
 func (p *Planner) RenameOp(rng *rand.Rand, tn string) TxOp {
 	return p.renameOn(rng, tn, SchedStream, rng.IntN(2) == 0)
 }
 
-// renameOn is renameOp with the Stream or the Queue target. With named, the
-// CANCEL names the event by its name with CANCEL ON <target> NAMED, and
-// asserts that it cancels one event.
+// renameOn is RenameOp with the Stream or the Queue target. With named, the
+// CANCEL names the event by its name with CANCEL ON <target> NAMED in an
+// ExecuteTx batch and asserts that it cancels one event. Without named, an
+// interactive Transaction reads the receipt from step 0, cancels on target by
+// receipt, and emits the replacement returning only _receipt.
 func (p *Planner) renameOn(rng *rand.Rand, tn, target string, named bool) TxOp {
 	p.Markers++
 	name := fmt.Sprintf("%s.own.%d", MarkerEventName, p.Markers)
@@ -491,24 +492,20 @@ func (p *Planner) renameOn(rng *rand.Rand, tn, target string, named bool) TxOp {
 			vis = Visibility{Kind: VisAfter, After: farAfter + time.Duration(rng.IntN(1000))*time.Second}
 		}
 		vis.Name, vis.Conflict = name, syntax.ConflictIgnore
-		vis.Receipt, vis.Committed = k == 0, k == 1
+		vis.Receipt, vis.Committed = k == 0 || !named, k == 1 && named
 		events[k].Stream, events[k].Structured, events[k].Vis, events[k].Join = target, false, vis, false
 	}
 	steps, _, _ := p.EmitStepsSoon(tn, events)
-	var decide func([]history.StepResult) ([]history.Step, bool)
 	if named {
 		cancel := history.Step{SQL: "CANCEL ON " + target + " NAMED $p1", Params: []history.Value{history.StringValue(name)}, Assert: history.MatchedBound(history.AssertEq, 1)}
-		decide = func([]history.StepResult) ([]history.Step, bool) {
-			return []history.Step{cancel, steps[1], marker}, false
+		return ExecuteTxOp(tn, steps[0], cancel, steps[1], marker)
+	}
+	decide := func(res []history.StepResult) ([]history.Step, bool) {
+		r, ok := FirstReceipt(res)
+		if !ok {
+			return nil, true
 		}
-	} else {
-		decide = func(res []history.StepResult) ([]history.Step, bool) {
-			r, ok := FirstReceipt(res)
-			if !ok {
-				return nil, true
-			}
-			return []history.Step{{SQL: "CANCEL ON " + SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, steps[1], marker}, false
-		}
+		return []history.Step{{SQL: "CANCEL ON " + target + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, steps[1], marker}, false
 	}
 	return TxOp{
 		Tenant: tn,
@@ -520,7 +517,7 @@ func (p *Planner) renameOn(rng *rand.Rand, tn, target string, named bool) TxOp {
 				Between: opt.None[TxBetween](),
 			}),
 			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.Some(TxCommitSteps{Count: 3, Only: true}),
+			Pipeline:    opt.None[TxPipeline](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
 		},
@@ -550,7 +547,7 @@ func (p *Planner) readCancelOp(tn string) TxOp {
 				Between: opt.None[TxBetween](),
 			}),
 			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.None[TxCommitSteps](),
+			Pipeline:    opt.None[TxPipeline](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
 		},
@@ -611,9 +608,9 @@ func (p *Planner) scheduledReadOp(rng *rand.Rand, tn string) TxOp {
 //     and cancels it, which never becomes visible then,
 //   - a Transaction that emits an event that is visible at the commit and
 //     cancels it, whose commit fails because the receipt is not valid then,
-//   - a Transaction that emits an event in CommitTx.steps with the RETURNING
-//     of the columns that the commit gives, and one that cancels an event
-//     with a name and emits another with the same name in CommitTx.steps.
+//   - a batch that emits an event with the RETURNING of the columns that
+//     the commit gives, and batches that cancel an event with a name and emit
+//     another with the same name.
 func (p *Planner) SchedSetupOps(rng *rand.Rand) []TxOp {
 	tn := p.Tenants[0]
 	events := p.Events(rng, tn, 1, false)

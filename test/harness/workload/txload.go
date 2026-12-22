@@ -470,6 +470,7 @@ func newBaseTxLoadWithPlanner(seed uint64) (TxLoad, *Planner) {
 		l.Workers[0].Ops = slices.Insert(l.Workers[0].Ops, mid, BitmapMemProbeOp())
 	}
 	p.AddKeys(seed, &l)
+	addPipelinedFailureProbe(p, &l)
 	return l, p
 }
 
@@ -1173,7 +1174,7 @@ func (p *Planner) ForcedOptional(rng *rand.Rand) []TxOp {
 				Between: opt.Some(NewBetweenForced(forcedKind, between)),
 			}),
 			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.None[TxCommitSteps](),
+			Pipeline:    opt.None[TxPipeline](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
 		},

@@ -376,7 +376,7 @@ func (p *Planner) RuleOp(rng *rand.Rand) TxOp {
 					Between: opt.None[TxBetween](),
 				}),
 				Idempotency: opt.None[TxIdempotency](),
-				Commit:      opt.None[TxCommitSteps](),
+				Pipeline:    opt.None[TxPipeline](),
 				Cut:         opt.None[TxStreamCut](),
 				Sched:       opt.None[SchedFill](),
 			},
@@ -975,23 +975,7 @@ func (p *Planner) skipOp(rng *rand.Rand, tn string) TxOp {
 	marked := p.MarkedIn(tn, steps)
 	if rng.IntN(100) < SameStatementsPercent {
 		rollback := rng.IntN(rollbackOneIn) == 0
-		switch {
-		case HasStepParams(marked) && rollback:
-			// TransactionRequest.execute rejects step_params, so keep this op as ExecuteTx.
-		case HasStepParams(marked):
-			return TxOp{
-				Tenant: tn,
-				Body: TransactionBody{
-					Mode:         TxCommit(),
-					Steps:        marked,
-					Continuation: opt.None[TxContinuation](),
-					Idempotency:  opt.None[TxIdempotency](),
-					Commit:       opt.Some(TxCommitSteps{Count: len(marked), Only: true}),
-					Cut:          opt.None[TxStreamCut](),
-					Sched:        opt.None[SchedFill](),
-				},
-			}
-		default:
+		if !HasStepParams(marked) {
 			return TxOp{
 				Tenant: tn,
 				Body: TransactionBody{
@@ -999,12 +983,13 @@ func (p *Planner) skipOp(rng *rand.Rand, tn string) TxOp {
 					Steps:        marked,
 					Continuation: opt.None[TxContinuation](),
 					Idempotency:  opt.None[TxIdempotency](),
-					Commit:       opt.None[TxCommitSteps](),
+					Pipeline:     opt.None[TxPipeline](),
 					Cut:          opt.None[TxStreamCut](),
 					Sched:        opt.None[SchedFill](),
 				},
 			}
 		}
+		// Interactive Transaction rejects step_params, so keep this op as ExecuteTx.
 	}
 	return ExecuteTxOp(tn, marked...)
 }

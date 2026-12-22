@@ -162,25 +162,21 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		}
 	})
 
-	t.Run("M=1 replayed Transaction gives the results of CommitTx.steps", func(t *testing.T) {
+	t.Run("M=1 replayed Transaction gives no step results", func(t *testing.T) {
 		read := history.StepResult{MatchedCount: 2, Rows: [][]history.Value{{history.Int64Value(1)}, {history.Int64Value(2)}}}
 		marker := history.StepResult{ChangedCount: 1}
 		for _, tc := range []struct {
-			name        string
-			commitSteps int
-			replay      []history.StepResult
-			want        bool
+			name   string
+			replay []history.StepResult
+			want   bool
 		}{
-			{"the tail", 1, []history.StepResult{marker}, false},
-			{"no statement in CommitTx", 0, nil, false},
-			{"missing", 1, nil, true},
-			{"wrong count", 1, []history.StepResult{{ChangedCount: 2}}, true},
-			{"every result", 1, []history.StepResult{read, marker}, true},
-			{"a result without CommitTx.steps", 0, []history.StepResult{marker}, true},
+			{"empty replay", nil, false},
+			{"single leaked result", []history.StepResult{marker}, true},
+			{"every result leaked", []history.StepResult{read, marker}, true},
 		} {
 			ops := []history.Op{
-				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("ktx"), CommitSteps: tc.commitSteps, Steps: []history.Step{{SQL: "SELECT k FROM t0"}, workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{read, marker}}},
-				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("ktx")}}, Response: &history.Response{Replayed: true, Results: tc.replay}},
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("ktx"), Steps: []history.Step{{SQL: "SELECT k FROM t0"}, workload.MarkerStep(1)}}}, Response: &history.Response{Results: []history.StepResult{read, marker}, CatalogVersion: "7"}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.TransactionRequest{Key: opt.Some("ktx")}}, Response: &history.Response{Replayed: true, Results: tc.replay, CatalogVersion: "7"}},
 			}
 			c := makeSyntheticChecker(ops,
 				map[int][]logentry.LSN{0: {10}, 1: {10}},

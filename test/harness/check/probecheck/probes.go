@@ -104,7 +104,6 @@ func (c *Checker) CheckAsserts(ops []history.Op, findings *checkcore.Findings) {
 			continue
 		}
 		steps := op.Request.Steps()
-		base := checkcore.StepScopeBase(op.Request, len(steps))
 		for j, st := range steps {
 			a, ok := st.Assert.Get()
 			if !ok || j >= len(op.Response.Results) {
@@ -143,7 +142,7 @@ func (c *Checker) CheckAsserts(ops []history.Op, findings *checkcore.Findings) {
 			params := st.Params
 			if len(st.StepParams) > 0 {
 				var perr error
-				params, perr = resolveParamsFromResponse(p, st, op.Response.Results, base)
+				params, perr = resolveParamsFromResponse(p, st, op.Response.Results)
 				if perr != nil {
 					findings.AddViolation("TX-3", "operation %d succeeded, and its statement %d step_params could not resolve assert: %v", op.ID, j, perr)
 					continue
@@ -257,8 +256,7 @@ func (c *Checker) CheckStepResults(ops []history.Op, findings *checkcore.Finding
 				} else {
 					p, _ = syntax.Parse(steps[j].SQL)
 				}
-				base := checkcore.StepScopeBase(op.Request, len(steps))
-				if resolved, err := resolveParamsFromResponse(p, steps[j], res, base); err == nil {
+				if resolved, err := resolveParamsFromResponse(p, steps[j], res); err == nil {
 					params = resolved
 				}
 			}

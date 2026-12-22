@@ -1,8 +1,6 @@
 package harness
 
 import (
-	"fmt"
-	"github.com/osmiadb/osmia/internal/opt"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -50,62 +48,22 @@ func safeStepParamsErrors(op workload.TxOp) []string {
 		Query:             func(workload.QueryBody) []string { return nil },
 		QueryPageWalk:     func(workload.QueryPageWalkBody) []string { return nil },
 		Transaction: func(b workload.TransactionBody) []string {
-			var errs []string
-			if b.Mode.IsRollback() {
-				errs = append(errs, "rollback Transaction contains step_params")
+			if workload.HasStepParams(b.Steps) {
+				return []string{"interactive Transaction contains step_params"}
 			}
-			cs, hasCommit := b.Commit.Get()
-			if !hasCommit || cs.Count <= 0 || cs.Count > len(b.Steps) {
-				errs = append(errs, fmt.Sprintf("Transaction with step_params has invalid CommitSteps=%d for %d steps", cs.Count, len(b.Steps)))
-				return errs
-			}
-			commitAt := len(b.Steps) - cs.Count
-			if workload.HasStepParams(b.Steps[:commitAt]) {
-				errs = append(errs, fmt.Sprintf("Transaction has step_params before CommitTx.steps (commitAt=%d)", commitAt))
-			}
-			for j := commitAt; j < len(b.Steps); j++ {
-				for name, ref := range b.Steps[j].StepParams {
-					if uint64(ref.Step) >= uint64(j-commitAt) {
-						errs = append(errs, fmt.Sprintf("step %d param %q refs CommitTx.steps index %d outside [0, %d)", j, name, ref.Step, j-commitAt))
-					}
-				}
-			}
-			if cut, hasCut := b.Cut.Get(); hasCut {
-				if cut.Match(workload.TxStreamCutCases[bool]{
-					AfterCommit: func(workload.AfterCommitCut) bool { return false },
-					AtStep:      func(sc workload.AtStepCut) bool { return sc.Step > commitAt },
-				}) {
-					cutStep := cut.Match(workload.TxStreamCutCases[int]{
-						AfterCommit: func(workload.AfterCommitCut) int { return 0 },
-						AtStep:      func(sc workload.AtStepCut) int { return sc.Step },
-					})
-					errs = append(errs, fmt.Sprintf("Cut.Step=%d exceeds commitAt=%d with step_params in CommitTx.steps", cutStep, commitAt))
-				}
-			}
-			return errs
+			return nil
 		},
 		TransactionPageWalk: func(workload.TransactionPageWalkBody) []string { return nil },
 	})
 }
 
-func TestSafeStepParamsRelativeToCommitTx(t *testing.T) {
-	splitTail := func(refStep uint32) workload.TxOp {
-		op := workload.InteractiveTxOp("",
-			history.Step{SQL: "SELECT 1"},
-			history.Step{SQL: "SELECT 2 AS id"},
-			history.Step{SQL: "SELECT $1", Params: []history.Value{history.OmittedValue()}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(refStep, "id")}},
-		)
-		tx, _ := op.Transaction()
-		tx.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: false})
-		op.Body = tx
-		return op
-	}
-	if errs := safeStepParamsErrors(splitTail(0)); len(errs) != 0 {
-		t.Errorf("split-tail ref.Step=0 returned unexpected errors: %v", errs)
-	}
-	errs := safeStepParamsErrors(splitTail(1))
-	if len(errs) != 1 || !strings.Contains(errs[0], "outside [0, 1)") {
-		t.Errorf("split-tail ref.Step=1 returned %v, want one error reporting range outside [0, 1)", errs)
+func TestSafeStepParamsRejectsTransactionWithStepParams(t *testing.T) {
+	op := workload.InteractiveTxOp("",
+		history.Step{SQL: "SELECT 1 AS id"},
+		history.Step{SQL: "SELECT $1", Params: []history.Value{history.OmittedValue()}, StepParams: map[string]history.StepRef{"p1": history.SingleColumnRef(0, "id")}},
+	)
+	if errs := safeStepParamsErrors(op); len(errs) != 1 || !strings.Contains(errs[0], "step_params") {
+		t.Errorf("safeStepParamsErrors = %v, want one error mentioning step_params", errs)
 	}
 }
 
@@ -113,10 +71,10 @@ func TestSafeStepParamsRelativeToCommitTx(t *testing.T) {
 // requests of ON ROW ERROR SKIP of the loads of several seeds: each load has
 // one of each way of skipMixModes, each with an INSERT into a table, an
 // EMIT, and an INSERT INTO dead_letters() with ON ROW ERROR SKIP and
-// RETURNING. The keyed batch goes twice on its worker, the Transaction has a
-// statement with ON ROW ERROR SKIP in CommitTx.steps, the dry run has no
-// marker, and the aborted batch has an assert. The load of the crash points
-// has a keyed batch too.
+// RETURNING. The keyed batch goes twice on its worker, SkipMixPipelined sends
+// a batch when step_params binds child rows and a pipelined Transaction
+// otherwise, the dry run has no marker, and the aborted batch has an assert.
+// The load of the crash points has a keyed batch too.
 func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 	combined := func(op workload.TxOp) bool {
 		kinds := skipKinds(op.Steps())
@@ -128,7 +86,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 			t.Errorf("seed %d (%s): %s", seed, label, msg)
 		}
 	}
-	commitWithChild, commitSplitTail := 0, 0
+	pipelinedWithChild, pipelinedInteractive := 0, 0
 	for _, seed := range []Seed{1, 2, 3, 37} {
 		l := workload.NewTxLoad(uint64(seed))
 		modes := map[int]int{}
@@ -146,7 +104,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 				seen[m] = true
 				steps := op.Steps()
 				tx, isTx := op.Transaction()
-				cs, _ := tx.Commit.Get()
+				pipe, hasPipe := tx.Pipeline.Get()
 				key := op.IdempotencyKey()
 				switch {
 				case isDryRunOp(op):
@@ -157,26 +115,25 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 					if workload.HasStepParams(steps) {
 						t.Errorf("seed %d: SkipMixDryRun unexpectedly has step_params", seed)
 					}
-				case isTx && cs.Count > 0:
-					if check.SkipKindOf(steps[len(steps)-cs.Count].SQL) == check.SkipNone && check.SkipKindOf(steps[len(steps)-2].SQL) == check.SkipNone {
-						t.Errorf("seed %d: the Transaction has no statement with ON ROW ERROR SKIP in CommitTx.steps", seed)
-					}
+				case isTx && hasPipe:
 					if workload.HasStepParams(steps) {
-						commitWithChild++
-						if cs.Count != len(steps) || !cs.Only {
-							t.Errorf("seed %d: SkipMixCommitSteps with child has CommitSteps=%d (len=%d) CommitOnly=%v, want full CommitOnly suffix", seed, cs.Count, len(steps), cs.Only)
-						}
-					} else if cs.Count < len(steps) {
-						commitSplitTail++
+						t.Errorf("seed %d: SkipMixPipelined interactive Transaction unexpectedly has step_params", seed)
 					}
-					modes[workload.SkipMixCommitSteps]++
+					if pipe.Steps() < 3 || pipe.Steps() > len(steps) {
+						t.Errorf("seed %d: SkipMixPipelined has Pipeline.Steps()=%d for len=%d, want [3, len]", seed, pipe.Steps(), len(steps))
+					}
+					pipelinedInteractive++
+					modes[workload.SkipMixPipelined]++
 				case (isTx && tx.Mode.IsRollback()) || steps[0].Assert.IsSome():
 					if isTx && tx.Mode.IsRollback() && workload.HasStepParams(steps) {
 						t.Errorf("seed %d: SkipMixAborted rollback unexpectedly has step_params", seed)
 					}
 					modes[workload.SkipMixAborted]++
-				case key != "" && slices.ContainsFunc(w.Ops[i+1:], func(o workload.TxOp) bool { return o.IdempotencyKey() == key }):
+				case strings.HasPrefix(key, "key-skip-") && slices.ContainsFunc(w.Ops[i+1:], func(o workload.TxOp) bool { return o.IdempotencyKey() == key }):
 					modes[workload.SkipMixKeyed]++
+				case !isTx && workload.HasStepParams(steps):
+					pipelinedWithChild++
+					modes[workload.SkipMixPipelined]++
 				default:
 					t.Errorf("seed %d: the combined request %+v is of no way of skipMixModes", seed, op)
 				}
@@ -218,11 +175,11 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 			t.Errorf("seed %d: the load of the crash points sends %d keyed combined batches, want 2 or more", seed, keyed)
 		}
 	}
-	if commitWithChild == 0 {
-		t.Error("none of the tested seeds produced SkipMixCommitSteps with the child ac step")
+	if pipelinedWithChild == 0 {
+		t.Error("none of the tested seeds produced SkipMixPipelined with the child ac step as ExecuteTx")
 	}
-	if commitSplitTail == 0 {
-		t.Error("none of the tested seeds produced SkipMixCommitSteps split across execute and CommitTx.steps")
+	if pipelinedInteractive == 0 {
+		t.Error("none of the tested seeds produced SkipMixPipelined as a pipelined interactive Transaction")
 	}
 }
 
@@ -299,7 +256,14 @@ func TestCountSkipScenesCountsTheSkipsOfTheHistory(t *testing.T) {
 	_, p := workload.NewTxLoadWithPlanner(1)
 	rng := rand.New(rand.NewPCG(1, 2))
 	keyed := p.SkipMixOp(rng, workload.SkipMixKeyed)[0]
-	tx := p.SkipMixOp(rng, workload.SkipMixCommitSteps)[0]
+	var tx workload.TxOp
+	for {
+		cand := p.SkipMixOp(rng, workload.SkipMixPipelined)[0]
+		if _, ok := cand.Transaction(); ok {
+			tx = cand
+			break
+		}
+	}
 	dry := p.SkipMixOp(rng, workload.SkipMixDryRun)[0]
 	opOf := func(op workload.TxOp, method string, o history.Outcome, reason string, errs bool, edit func(*history.Request, *history.Response)) history.Op {
 		steps := op.Steps()
@@ -308,9 +272,7 @@ func TestCountSkipScenesCountsTheSkipsOfTheHistory(t *testing.T) {
 		case history.MethodExecuteTx:
 			body = history.ExecuteTxRequest{Steps: steps, DryRun: isDryRunOp(op)}
 		case history.MethodTransaction:
-			tx, _ := op.Transaction()
-			cs, _ := tx.Commit.Get()
-			body = history.TransactionRequest{Steps: steps, CommitSteps: cs.Count}
+			body = history.TransactionRequest{Steps: steps}
 		default:
 			t.Fatalf("unexpected method %q", method)
 		}
@@ -342,7 +304,7 @@ func TestCountSkipScenesCountsTheSkipsOfTheHistory(t *testing.T) {
 	}{
 		{"a committed batch", opOf(keyed, history.MethodExecuteTx, history.OK, "", true, nil), rowsOf(keyed, nil)},
 		{"a replayed answer", opOf(keyed, history.MethodExecuteTx, history.OK, "", true, func(_ *history.Request, res *history.Response) { res.Replayed = true }), rowsOf(keyed, check.Scenes{check.SceneSkipReplayed: 1})},
-		{"a Transaction with CommitTx.steps", opOf(tx, history.MethodTransaction, history.OK, "", true, nil), rowsOf(tx, check.Scenes{check.SceneSkipCommitSteps: 1})},
+		{"a committed Transaction", opOf(tx, history.MethodTransaction, history.OK, "", true, nil), rowsOf(tx, nil)},
 		{"a dry run", opOf(dry, history.MethodExecuteTx, history.OK, "", true, nil), check.Scenes{check.SceneSkipDryRun: 1}},
 		{"a batch that skipped no row", opOf(keyed, history.MethodExecuteTx, history.OK, "", false, nil), check.Scenes{}},
 		{"a batch without RETURNING", opOf(keyed, history.MethodExecuteTx, history.OK, "", true, func(_ *history.Request, res *history.Response) {

@@ -107,14 +107,12 @@ func TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites(t *testing.T) {
 	})
 }
 
-// commitEmitScript returns requests that one worker sends one after the
-// other: a Transaction that emits an event in CommitTx.steps with the
-// RETURNING of the columns that the commit gives, and one that emits an
-// event with a name, and in CommitTx.steps cancels it and emits another
-// event with the same name (renameOp). A Transaction with an idempotency key
-// that emits an event in CommitTx.steps then goes twice, and its second send
-// gets the results of the statements of CommitTx.steps of the first.
-func commitEmitScript() ([]workload.TxOp, []history.Outcome) {
+// committedEmitScript returns requests that one worker sends one after the
+// other: an ExecuteTx batch that emits an event with the RETURNING of the
+// columns that the commit gives, one that cancels a named event and emits
+// another with the same name and commit-determined RETURNING, and a keyed
+// ExecuteTx sent twice (replayed with full step results).
+func committedEmitScript() ([]workload.TxOp, []history.Outcome) {
 	spec, _ := workload.StreamSpecOf(workload.SchedStream)
 	p := &workload.Planner{Markers: 1}
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -123,19 +121,22 @@ func commitEmitScript() ([]workload.TxOp, []history.Outcome) {
 	events[0].Stream, events[0].Structured = workload.SchedStream, false
 	events[0].Vis = workload.Visibility{Kind: workload.VisAfter, After: time.Hour, Committed: true}
 	steps, _, _ := p.EmitStepsSoon(tn, events)
-	first := workload.InteractiveTxOp(tn, p.MarkedIn(tn, steps)...)
-	fBody, _ := first.Transaction()
-	fBody.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: true})
-	first.Body = fBody
-	rename := p.RenameOp(rng, tn)
+	first := workload.ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
+	var rename workload.TxOp
+	for {
+		cand := p.RenameOp(rng, tn)
+		if _, ok := cand.ExecuteTx(); ok {
+			rename = cand
+			break
+		}
+	}
 	keyed := p.Events(rng, tn, 1, false)
 	keyed[0].Stream, keyed[0].Structured = workload.SchedStream, false
 	keyed[0].Vis = workload.Visibility{Committed: true}
 	steps, _, _ = p.EmitStepsSoon(tn, keyed)
-	again := workload.InteractiveTxOp(tn, p.MarkedIn(tn, steps)...)
-	aBody, _ := again.Transaction()
-	aBody.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: true})
-	aBody.Idempotency = opt.Some(workload.TxIdempotency{Key: "key-commit-steps", TTLSeconds: workload.LongTTLSeconds, Fingerprint: ""})
+	again := workload.ExecuteTxOp(tn, p.MarkedIn(tn, steps)...)
+	aBody, _ := again.ExecuteTx()
+	aBody.Idempotency = opt.Some(workload.BatchIdempotency{Key: "key-committed-emit", TTLSeconds: workload.LongTTLSeconds})
 	again.Body = aBody
 	ddlOp := workload.ExecuteTxOp("", history.Step{SQL: workload.CreateTenantType}, history.Step{SQL: workload.CreateMarkerTable}, history.Step{SQL: workload.CreateTenantMarkerTable}, history.Step{SQL: "CREATE TYPE " + workload.NomCodeType + " AS STRING"}, history.Step{SQL: spec.Create()})
 	exDDL, _ := ddlOp.ExecuteTx()
@@ -147,27 +148,20 @@ func commitEmitScript() ([]workload.TxOp, []history.Outcome) {
 	}, []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK}
 }
 
-// TestCheckTransactionsJudgesTheEmitsOfCommitSteps checks the EMIT
-// statements of CommitTx.steps against the committed events: the seq, the
-// emitted_at, and the visible_at that an EMIT returns are those of its
-// event, and an EMIT with the name of an event that a CANCEL before it
-// canceled emits its event.
-func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
-	reqs, want := commitEmitScript()
+// TestCheckTransactionsJudgesCommittedReturningEmits checks commit-determined
+// EMIT RETURNING columns against the committed events: seq, emitted_at, and
+// visible_at match the committed event, a named CANCEL+EMIT emits its event,
+// and a keyed ExecuteTx replay returns the full step results.
+func TestCheckTransactionsJudgesCommittedReturningEmits(t *testing.T) {
+	reqs, want := committedEmitScript()
 	ops, commits, _ := runScript(t, reqs, want)
 	for _, i := range []int{1, 2, 3} {
-		tx, ok := ops[i].Request.Transaction()
-		if !ok {
-			t.Fatalf("operation %d is not a Transaction", i)
-		}
-		wantTx, _ := reqs[i].Transaction()
-		wantCommit, _ := wantTx.Commit.Get()
-		if n := tx.CommitSteps; n != wantCommit.Count {
-			t.Fatalf("operation %d sent %d statements in CommitTx.steps, want %d", i, n, wantCommit.Count)
+		if _, ok := ops[i].Request.ExecuteTx(); !ok {
+			t.Fatalf("operation %d is not an ExecuteTx", i)
 		}
 	}
 	if !check.Replayed(ops[4]) || len(ops[4].Response.Results) != 2 {
-		t.Fatalf("the second send of the key got %+v, want the 2 results of CommitTx.steps replayed", ops[4].Response)
+		t.Fatalf("the second send of the key got %+v, want the 2 full results replayed", ops[4].Response)
 	}
 	vs, err := check.CheckTransactions(ops, commits)
 	if err != nil {
@@ -176,8 +170,8 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 	if len(vs) > 0 {
 		t.Fatalf("CheckTransactions reported %v on the run, want none", vs)
 	}
-	if s := check.CountDynamicScenes(ops); s[check.SceneCommitEmitReturning] != 3 || s[check.SceneCommitCancelRename] != 1 {
-		t.Fatalf("the scenes of CommitTx.steps are %v, want 3 and 1", s)
+	if s := check.CountDynamicScenes(ops); s[check.SceneCommittedEmitReturning] != 3 || s[check.SceneCancelThenSameNameEmit] != 1 {
+		t.Fatalf("the scenes of committed RETURNING are %v, want 3 and 1", s)
 	}
 	// row returns ops with the row of the statement j of operation i
 	// changed by f.
@@ -227,7 +221,11 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 			t.Fatal(err)
 		}
 		bad := slices.Clone(commits)
-		k := commitOf(t, bad, 3)
+		m, ok := workload.OpMarker(reqs[2])
+		if !ok {
+			t.Fatal("operation 2 has no marker")
+		}
+		k := commitOf(t, bad, m)
 		bad[k] = editEntry(t, bad[k], func(mutations []logentry.Mutation) []logentry.Mutation {
 			for m, eff := range mutations {
 				a, ok := eff.(logentry.StreamAppend)
@@ -250,38 +248,45 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 	})
 }
 
-// TestWithCutsCutsBeforeTheStatementsOfCommitOnly checks the cuts in a
-// statement of a Transaction whose last statements go only in
-// CommitTx.steps: each comes before them, and a Transaction with no other
-// statement gets none.
-func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
+// TestWithCutsKeepsAfterCommitAndAllowsAtStepOnPipelinedTx checks that
+// WithCuts preserves the Transaction pipeline for both CutInRequest and
+// CutAfterCommit.
+func TestWithCutsKeepsAfterCommitAndAllowsAtStepOnPipelinedTx(t *testing.T) {
 	steps := []history.Step{{SQL: "SELECT 1"}, {SQL: "SELECT 2"}, {SQL: "SELECT 3"}}
+	op := workload.InteractiveTxOp("", steps...)
+	b, _ := op.Transaction()
+	b.Pipeline = opt.Some(workload.NewTxPipeline(2))
+	op.Body = b
 	var ops []workload.TxOp
-	commitOnlyTx := func(st []history.Step) workload.TxOp {
-		op := workload.InteractiveTxOp("", st...)
-		b, _ := op.Transaction()
-		b.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: true})
-		op.Body = b
-		return op
-	}
 	for range 200 {
-		ops = append(ops, commitOnlyTx(steps), commitOnlyTx(steps[:2]))
+		ops = append(ops, op)
 	}
+	wantPipeVal := workload.NewTxPipeline(2)
+	wantPipe := opt.Some(wantPipeVal)
 	cuts := 0
+	sawTail := false
 	for _, w := range (workload.TxLoad{Workers: []workload.TxWorker{{Ops: ops}}}).WithCuts(1, workload.CutInRequest) {
 		for _, op := range w.Ops {
 			tx, _ := op.Transaction()
+			if tx.Pipeline != wantPipe {
+				t.Errorf("CutInRequest: tx.Pipeline = %+v, want %+v", tx.Pipeline, wantPipe)
+			}
 			cut, hasCut := tx.Cut.Get()
 			if !hasCut {
 				continue
 			}
 			cuts++
-			cs, _ := tx.Commit.Get()
 			cut.Match(workload.TxStreamCutCases[struct{}]{
-				AfterCommit: func(workload.AfterCommitCut) struct{} { return struct{}{} },
+				AfterCommit: func(workload.AfterCommitCut) struct{} {
+					t.Error("CutInRequest emitted AfterCommitCut")
+					return struct{}{}
+				},
 				AtStep: func(sc workload.AtStepCut) struct{} {
-					if sc.Step > len(tx.Steps)-cs.Count {
-						t.Errorf("a Transaction of %d statements, whose last %d go only in CommitTx.steps, cuts at its statement %d", len(tx.Steps), cs.Count, sc.Step)
+					if sc.Step < 1 || sc.Step > len(tx.Steps) {
+						t.Errorf("AtStepCut.Step = %d outside [1, %d]", sc.Step, len(tx.Steps))
+					}
+					if sc.Step > len(tx.Steps)-wantPipeVal.Steps() {
+						sawTail = true
 					}
 					return struct{}{}
 				},
@@ -289,7 +294,36 @@ func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
 		}
 	}
 	if cuts == 0 {
-		t.Error("no Transaction got a cut")
+		t.Error("no Transaction got a CutInRequest cut")
+	}
+	if !sawTail {
+		t.Error("no Transaction got an AtStepCut inside the pipelined tail")
+	}
+	afterCuts := 0
+	for _, w := range (workload.TxLoad{Workers: []workload.TxWorker{{Ops: ops}}}).WithCuts(1, workload.CutAfterCommit) {
+		for _, op := range w.Ops {
+			tx, _ := op.Transaction()
+			if tx.Pipeline != wantPipe {
+				t.Errorf("CutAfterCommit: tx.Pipeline = %+v, want %+v", tx.Pipeline, wantPipe)
+			}
+			cut, hasCut := tx.Cut.Get()
+			if !hasCut {
+				continue
+			}
+			afterCuts++
+			cut.Match(workload.TxStreamCutCases[struct{}]{
+				AfterCommit: func(workload.AfterCommitCut) struct{} {
+					return struct{}{}
+				},
+				AtStep: func(workload.AtStepCut) struct{} {
+					t.Error("CutAfterCommit emitted AtStepCut")
+					return struct{}{}
+				},
+			})
+		}
+	}
+	if afterCuts == 0 {
+		t.Error("no Transaction got a CutAfterCommit cut")
 	}
 }
 

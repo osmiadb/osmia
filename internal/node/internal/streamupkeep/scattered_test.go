@@ -1,6 +1,7 @@
 package streamupkeep
 
 import (
+	"bytes"
 	"context"
 	"maps"
 	"math/rand/v2"
@@ -1789,6 +1790,551 @@ func TestRetireScatteredQueueRedriveAcrossViews(t *testing.T) {
 		}
 		if !cache.isDone() || !cache.isHeld(targetLow) || !cache.isHeld(targetHigh) {
 			t.Fatalf("after redrive across Views: state=%T low=%t high=%t, want donePhase true true", cache.state, cache.isHeld(targetLow), cache.isHeld(targetHigh))
+		}
+	})
+}
+
+func TestRetireScatteredQueueSawPastInChunkRedrive(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		bandLowPos opt.Val[uint64]
+	}{
+		{"without_prior_band_key", opt.None[uint64]()},
+		{"with_prior_band_key", opt.Some[uint64](100)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				ex := background.New(background.Options{Clock: clk, Stepped: true})
+				t.Cleanup(func() { _ = ex.Close() })
+				m := openTestMachine(t, clk, ex)
+
+				const qid = ids.ObjectID(30)
+				const totalPos = 70000
+				const dlqPrefixEnd = uint64(32800)
+				const redrivePos = uint64(32780)
+				const deadPos = uint64(32775)
+				tn := keyspace.ForTenant(1, "qsawpast")
+				part, err := streamkey.EncodeStreamTenantPart(tn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var lsn logentry.LSN
+				appendStreamEvents(t, m, &lsn, logentry.StreamID(qid), totalPos)
+
+				statsKey, err := consumerkey.ConsumerTenantStatsKey(qid, tn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bandLow, hasBandLow := tc.bandLowPos.Get()
+				var dlqCount uint64
+				for i := 0; i < totalPos; i += 4000 {
+					end := min(totalPos, i+4000)
+					muts := make([]logentry.Mutation, 0, end-i+1)
+					for p := uint64(i); p < uint64(end); p++ {
+						if p == deadPos {
+							continue
+						}
+						if p < dlqPrefixEnd && (!hasBandLow || p != bandLow) {
+							dlqCount++
+							k, err := consumerkey.ConsumerHeldPosKey(qid, tn, consumerkey.HeldByDLQ, ids.StreamPos(p))
+							if err != nil {
+								t.Fatal(err)
+							}
+							muts = append(muts, logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerHeldCount(1)})
+							continue
+						}
+						k, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, ids.StreamSeq(p+1))
+						if err != nil {
+							t.Fatal(err)
+						}
+						muts = append(muts, logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(p)})})
+					}
+					lsn++
+					applyEntry(t, m, lsn, muts)
+				}
+				dpKey := streamkey.StreamDiffPendingKey(qid)
+				lsn++
+				applyEntry(t, m, lsn, []logentry.Mutation{
+					logentry.TablePut{Key: streamkey.StreamShardMinPosKey(qid, 0, streamkey.StreamOwnerConsumer(qid)), Value: part},
+					logentry.TablePut{Key: streamkey.StreamShardStatsKey(qid), Value: streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: ids.StreamSeq(totalPos + 1)})},
+					logentry.TablePut{Key: statsKey, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{HeldCount: dlqCount, MinHeldPos: 0})},
+					logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+				})
+
+				var requests []commitrequest.Request
+				leader := &applyingLeader{m: m, lsn: &lsn, requests: &requests}
+				r, sh := newTestRunner(t, clk, ex, m, nil)
+				sh.Leading = func() (shardcommit.Leader, error) { return leader, nil }
+				st := r.shards[0]
+				st.shard = sh
+				r.retirement.done = map[Work]bool{}
+				w := Work{Kind: RetireWork, ID: qid}
+				obj := eventObject{id: qid, isQueue: true, consumers: []ids.ObjectID{qid}}
+
+				stepOnce := func() bool {
+					t.Helper()
+					v, err := m.Views().View()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = v.Close() }()
+					raw, found, err := v.Get(dpKey)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !found {
+						return false
+					}
+					if _, err := r.retireScattered(t.Context(), st, v, obj, dpKey, raw, w, scatteredChunkPositions); err != nil {
+						t.Fatal(err)
+					}
+					return true
+				}
+
+				if !stepOnce() {
+					t.Fatal("step 1 found no diff_pending")
+				}
+				c := st.held.Load()
+				if c == nil || c.isDone() {
+					t.Fatalf("step 1 did not suspend mid-chunk: cache=%+v", c)
+				}
+
+				// Redrive redrivePos (inside [dEnd, dlqPrefixEnd)) before step 2.
+				dlqKey, err := consumerkey.ConsumerHeldPosKey(qid, tn, consumerkey.HeldByDLQ, ids.StreamPos(redrivePos))
+				if err != nil {
+					t.Fatal(err)
+				}
+				uKey, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, ids.StreamSeq(redrivePos+1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				lsn++
+				applyEntry(t, m, lsn, []logentry.Mutation{
+					logentry.TableDelete{Key: dlqKey},
+					logentry.TablePut{Key: uKey, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(redrivePos)})},
+					logentry.TablePut{Key: statsKey, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{HeldCount: dlqCount - 1, MinHeldPos: 0})},
+				})
+
+				for range 10 {
+					if !stepOnce() {
+						break
+					}
+				}
+				if !r.retirement.Finished(w) {
+					t.Fatal("scattered retirement did not finish after mid-chunk redrive")
+				}
+
+				vDone, err := m.Views().View()
+				if err != nil {
+					t.Fatal(err)
+				}
+				root, ok, err := vDone.StreamRoot(logentry.StreamID(qid))
+				if cerr := vDone.Close(); cerr != nil {
+					t.Fatal(cerr)
+				}
+				if err != nil || !ok {
+					t.Fatalf("StreamRoot = (%+v, %t, %v)", root, ok, err)
+				}
+				if root.Deleted.Contains(redrivePos) {
+					t.Fatalf("live redriven position %d inside [dEnd, pos(pastSeq)) was deleted", redrivePos)
+				}
+				if hasBandLow && root.Deleted.Contains(bandLow) {
+					t.Fatalf("live BandInStream position %d was deleted", bandLow)
+				}
+				if root.Deleted.Contains(dlqPrefixEnd) || root.Deleted.Contains(totalPos-1) {
+					t.Fatal("live BandInStream tail position was deleted")
+				}
+				if !root.Deleted.Contains(deadPos) {
+					t.Fatalf("dead position %d was not retired", deadPos)
+				}
+			})
+		})
+	}
+}
+
+func TestRetireScatteredQueueHeldCountBlocksNextChunkResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const qid = ids.ObjectID(31)
+		const chunkCap = uint64(10)
+		const totalPos = 20
+		const redrivePos = uint64(12)
+		const deadPos = uint64(11)
+		tn := keyspace.ForTenant(1, "qheld")
+		part, err := streamkey.EncodeStreamTenantPart(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lsn logentry.LSN
+		appendStreamEvents(t, m, &lsn, logentry.StreamID(qid), totalPos)
+
+		band1, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		band15, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dlq12, err := consumerkey.ConsumerHeldPosKey(qid, tn, consumerkey.HeldByDLQ, ids.StreamPos(redrivePos))
+		if err != nil {
+			t.Fatal(err)
+		}
+		statsKey, err := consumerkey.ConsumerTenantStatsKey(qid, tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dpKey := streamkey.StreamDiffPendingKey(qid)
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.TablePut{Key: band1, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: 1})},
+			logentry.TablePut{Key: band15, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: 15})},
+			logentry.TablePut{Key: dlq12, Value: consumerkey.EncodeConsumerHeldCount(1)},
+			logentry.TablePut{Key: statsKey, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{HeldCount: 1, MinHeldPos: ids.StreamPos(redrivePos)})},
+			logentry.TablePut{Key: streamkey.StreamShardMinPosKey(qid, 1, streamkey.StreamOwnerTenant), Value: part},
+			logentry.TablePut{Key: streamkey.StreamShardMinPosKey(qid, ids.StreamPos(redrivePos), streamkey.StreamOwnerConsumer(qid)), Value: part},
+			logentry.TablePut{Key: streamkey.StreamShardStatsKey(qid), Value: streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: 17})},
+			logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+		})
+
+		var requests []commitrequest.Request
+		leader := &applyingLeader{m: m, lsn: &lsn, requests: &requests}
+		r, sh := newTestRunner(t, clk, ex, m, nil)
+		sh.Leading = func() (shardcommit.Leader, error) { return leader, nil }
+		st := r.shards[0]
+		st.shard = sh
+		r.retirement.done = map[Work]bool{}
+		w := Work{Kind: RetireWork, ID: qid}
+		obj := eventObject{id: qid, isQueue: true, consumers: []ids.ObjectID{qid}}
+
+		runStep := func() {
+			t.Helper()
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = v.Close() }()
+			raw, found, err := v.Get(dpKey)
+			if err != nil || !found {
+				t.Fatalf("diff_pending missing: found=%t err=%v", found, err)
+			}
+			if _, err := r.retireScattered(t.Context(), st, v, obj, dpKey, raw, w, chunkCap); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Chunk 0 completes [0, 10) while HeldCount == 1 at pos 12.
+		runStep()
+		if st.held.Load() != nil {
+			t.Fatalf("chunk 0 carried next-chunk resume despite HeldCount > 0: %+v", st.held.Load())
+		}
+
+		// Redrive pos 12 between chunk 0 and chunk 1.
+		band12, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, 13)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.TableDelete{Key: dlq12},
+			logentry.TablePut{Key: band12, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(redrivePos)})},
+			logentry.TablePut{Key: statsKey, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{HeldCount: 0, MinHeldPos: 0})},
+		})
+
+		// Chunk 1 completes [10, 20) and must preserve redriven pos 12.
+		runStep()
+		if !r.retirement.Finished(w) {
+			t.Fatal("chunk 1 did not finish diff_pending")
+		}
+
+		vDone, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, ok, err := vDone.StreamRoot(logentry.StreamID(qid))
+		if cerr := vDone.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if err != nil || !ok {
+			t.Fatalf("StreamRoot = (%+v, %t, %v)", root, ok, err)
+		}
+		if root.Deleted.Contains(1) || root.Deleted.Contains(redrivePos) || root.Deleted.Contains(15) {
+			t.Fatalf("live queue event deleted across chunks: pos1=%t pos12=%t pos15=%t",
+				root.Deleted.Contains(1), root.Deleted.Contains(redrivePos), root.Deleted.Contains(15))
+		}
+		if !root.Deleted.Contains(deadPos) {
+			t.Fatalf("dead position %d was not retired", deadPos)
+		}
+	})
+}
+
+func TestRetireScatteredNextSeqBoundCapsResume(t *testing.T) {
+	for _, isQueue := range []bool{false, true} {
+		name := "stream"
+		if isQueue {
+			name = "queue"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				ex := background.New(background.Options{Clock: clk, Stepped: true})
+				t.Cleanup(func() { _ = ex.Close() })
+				m := openTestMachine(t, clk, ex)
+
+				const sid = ids.ObjectID(32)
+				const chunkCap = uint64(10)
+				const totalPos = 20
+				const fillerCount = scatteredScanBudget
+				const appendedSeq = ids.StreamSeq(fillerCount + 2)
+				const appendedPos = uint64(12)
+				const deadPos = uint64(11)
+				tn1 := keyspace.ForTenant(1, "a")
+				tn2 := keyspace.ForTenant(1, "z")
+				part1, err := streamkey.EncodeStreamTenantPart(tn1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				part2, err := streamkey.EncodeStreamTenantPart(tn2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Pick first/second tenant in encoded key order so step 1 scans
+				// tnFirst completely and suspends mid-chunk inside tnSecond.
+				tnFirst, partFirst, tnSecond := tn1, part1, tn2
+				if bytes.Compare(part1, part2) > 0 {
+					tnFirst, partFirst, tnSecond = tn2, part2, tn1
+				}
+				var lsn logentry.LSN
+				appendStreamEvents(t, m, &lsn, logentry.StreamID(sid), totalPos)
+
+				putLive := func(tn keyspace.Tenant, seq ids.StreamSeq, pos uint64) logentry.Mutation {
+					t.Helper()
+					if isQueue {
+						k, err := consumerkey.ConsumerUnsettledKey(sid, tn, consumerkey.BandInStream, seq)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(pos)})}
+					}
+					k, err := streamkey.StreamBySeqKey(sid, tn, seq)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return logentry.TablePut{Key: k, Value: streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: 1}})}
+				}
+
+				lsn++
+				dpKey := streamkey.StreamDiffPendingKey(sid)
+				applyEntry(t, m, lsn, []logentry.Mutation{
+					putLive(tnFirst, 1, 1),
+					logentry.TablePut{Key: streamkey.StreamShardMinPosKey(sid, 1, streamkey.StreamOwnerTenant), Value: partFirst},
+					logentry.TablePut{Key: streamkey.StreamShardStatsKey(sid), Value: streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: appendedSeq})},
+					logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+				})
+				// Seed fillerCount keys on tnSecond so step 1 scans tnFirst
+				// and suspends mid-chunk before chunk 0 commits.
+				const batch = 4000
+				for i := 0; i < fillerCount; i += batch {
+					end := min(fillerCount, i+batch)
+					muts := make([]logentry.Mutation, 0, end-i)
+					for j := i; j < end; j++ {
+						muts = append(muts, putLive(tnSecond, ids.StreamSeq(j+2), 2))
+					}
+					lsn++
+					applyEntry(t, m, lsn, muts)
+				}
+
+				var requests []commitrequest.Request
+				leader := &applyingLeader{m: m, lsn: &lsn, requests: &requests}
+				r, sh := newTestRunner(t, clk, ex, m, nil)
+				sh.Leading = func() (shardcommit.Leader, error) { return leader, nil }
+				st := r.shards[0]
+				st.shard = sh
+				r.retirement.done = map[Work]bool{}
+				w := Work{Kind: RetireWork, ID: sid}
+				obj := eventObject{id: sid, isQueue: isQueue}
+				if isQueue {
+					obj.consumers = []ids.ObjectID{sid}
+				}
+
+				stepOnce := func() bool {
+					t.Helper()
+					v, err := m.Views().View()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = v.Close() }()
+					raw, found, err := v.Get(dpKey)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !found {
+						return false
+					}
+					if _, err := r.retireScattered(t.Context(), st, v, obj, dpKey, raw, w, chunkCap); err != nil {
+						t.Fatal(err)
+					}
+					return true
+				}
+
+				if !stepOnce() {
+					t.Fatal("step 1 found no diff_pending")
+				}
+				c := st.held.Load()
+				if c == nil || c.isDone() {
+					t.Fatalf("step 1 did not suspend mid-chunk: cache=%+v", c)
+				}
+
+				// Append a new live event to tnFirst after it was scanned
+				// and before chunk 0 finishes.
+				lsn++
+				applyEntry(t, m, lsn, []logentry.Mutation{
+					putLive(tnFirst, appendedSeq, appendedPos),
+					logentry.TablePut{Key: streamkey.StreamShardStatsKey(sid), Value: streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: appendedSeq + 1})},
+				})
+
+				for range 10 {
+					if !stepOnce() {
+						break
+					}
+				}
+				if !r.retirement.Finished(w) {
+					t.Fatal("multi-chunk retirement did not finish")
+				}
+
+				vDone, err := m.Views().View()
+				if err != nil {
+					t.Fatal(err)
+				}
+				root, ok, err := vDone.StreamRoot(logentry.StreamID(sid))
+				if cerr := vDone.Close(); cerr != nil {
+					t.Fatal(cerr)
+				}
+				if err != nil || !ok {
+					t.Fatalf("StreamRoot = (%+v, %t, %v)", root, ok, err)
+				}
+				if root.Deleted.Contains(appendedPos) {
+					t.Fatalf("appended live position %d was deleted because nextSeqBound did not cap resume seq", appendedPos)
+				}
+				if root.Deleted.Contains(1) || root.Deleted.Contains(2) {
+					t.Fatal("original live position was deleted")
+				}
+				if !root.Deleted.Contains(deadPos) {
+					t.Fatalf("dead position %d was not retired", deadPos)
+				}
+			})
+		})
+	}
+}
+
+func TestRetireScatteredQueueBandHitAtChunkEndResumesNextSeq(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const qid = ids.ObjectID(33)
+		const chunkCap = uint64(scatteredScanBudget)
+		// minPos (1) + nextSeq (1) + nextConsumerTenant (1) + stats (1) leave
+		// scatteredScanBudget - 4 reads for BandInStream in chunk 0.
+		const bandInChunk = scatteredScanBudget - 4
+		const unreadLivePos = chunkCap
+		const unreadLiveSeq = ids.StreamSeq(bandInChunk + 1)
+		const deadTailPos = chunkCap + 1
+		const totalPos = int(chunkCap) + 4
+		tn := keyspace.ForTenant(1, "qbhit")
+		part, err := streamkey.EncodeStreamTenantPart(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lsn logentry.LSN
+		appendStreamEvents(t, m, &lsn, logentry.StreamID(qid), totalPos)
+
+		const batch = 4000
+		for i := 0; i < bandInChunk; i += batch {
+			end := min(bandInChunk, i+batch)
+			muts := make([]logentry.Mutation, 0, end-i)
+			for j := i; j < end; j++ {
+				pos := uint64(4 + j)
+				k, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, ids.StreamSeq(j+1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				muts = append(muts, logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(pos)})})
+			}
+			lsn++
+			applyEntry(t, m, lsn, muts)
+		}
+		unreadKey, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, unreadLiveSeq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dpKey := streamkey.StreamDiffPendingKey(qid)
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.TablePut{Key: unreadKey, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(unreadLivePos)})},
+			logentry.TablePut{Key: streamkey.StreamShardMinPosKey(qid, 4, streamkey.StreamOwnerTenant), Value: part},
+			logentry.TablePut{Key: streamkey.StreamShardStatsKey(qid), Value: streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: unreadLiveSeq + 5})},
+			logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+		})
+
+		var requests []commitrequest.Request
+		leader := &applyingLeader{m: m, lsn: &lsn, requests: &requests}
+		r, sh := newTestRunner(t, clk, ex, m, nil)
+		sh.Leading = func() (shardcommit.Leader, error) { return leader, nil }
+		st := r.shards[0]
+		st.shard = sh
+		r.retirement.done = map[Work]bool{}
+		w := Work{Kind: RetireWork, ID: qid}
+		obj := eventObject{id: qid, isQueue: true, consumers: []ids.ObjectID{qid}}
+
+		for range 5 {
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, found, err := v.Get(dpKey)
+			if err != nil {
+				_ = v.Close()
+				t.Fatal(err)
+			}
+			if !found {
+				_ = v.Close()
+				break
+			}
+			if _, err := r.retireScattered(t.Context(), st, v, obj, dpKey, raw, w, chunkCap); err != nil {
+				_ = v.Close()
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !r.retirement.Finished(w) {
+			t.Fatal("retirement did not finish")
+		}
+		vDone, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, ok, err := vDone.StreamRoot(logentry.StreamID(qid))
+		if cerr := vDone.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if err != nil || !ok {
+			t.Fatalf("StreamRoot = (%+v, %t, %v)", root, ok, err)
+		}
+		if root.Deleted.Contains(unreadLivePos) {
+			t.Fatalf("live position %d at chunkEnd was deleted after bandLimit hit at chunkEnd-1", unreadLivePos)
+		}
+		if !root.Deleted.Contains(deadTailPos) {
+			t.Fatalf("dead tail position %d was not retired", deadTailPos)
 		}
 	})
 }

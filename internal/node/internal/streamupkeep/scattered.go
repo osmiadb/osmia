@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -159,19 +158,6 @@ type scanState interface {
 type tenantKeyCursor struct {
 	tenant keyspace.Tenant
 	resume opt.Val[[]byte]
-}
-
-type heldTenantCursor struct {
-	tenant    keyspace.Tenant
-	resumePos opt.Val[uint64]
-	spanWidth uint64
-}
-
-type queueTenantCursor struct {
-	tenant    keyspace.Tenant
-	resumePos uint64
-	seqResume ids.StreamSeq
-	spanWidth uint64
 }
 
 type minPosPhase struct {
@@ -473,7 +459,7 @@ func (p consumerHeldPhase) step(v *statemachine.View, _ ids.ObjectID, bits *chun
 			p.active = opt.None[heldTenantCursor]()
 			return p, false, nil
 		}
-		cur = heldTenantCursor{tenant: tn}
+		cur = heldTenantCursor{tenant: tn, resumePos: opt.None[uint64](), span: spanUnbounded{}}
 		p.active = opt.Some(cur)
 	}
 
@@ -560,6 +546,7 @@ func (p queueLockstepPhase) step(v *statemachine.View, streamID ids.ObjectID, bi
 			tenant:    tn,
 			resumePos: bits.start,
 			seqResume: startSeq,
+			span:      spanUnbounded{},
 		}
 		p.active = opt.Some(cur)
 	}
@@ -567,20 +554,18 @@ func (p queueLockstepPhase) step(v *statemachine.View, streamID ids.ObjectID, bi
 	if *budget < 3 {
 		return p, true, nil
 	}
-	nextCur, yield, finished, heldCount, sawPast, pastSeq, err := scanQueueTenantStep(v, bits, streamID, cur, budget)
+	res, err := scanQueueTenantStep(v, bits, streamID, cur, budget)
 	if err != nil {
 		return p, false, err
 	}
-	if finished {
-		if heldCount == 0 {
+	switch res := res.(type) {
+	case queueStepFinished:
+		if seq, ok := res.nextChunkSeq.Get(); ok {
 			tpart, err := streamkey.EncodeStreamTenantPart(cur.tenant)
 			if err != nil {
 				return p, false, err
 			}
-			cand := p.nextSeqBound
-			if sawPast {
-				cand = min(cand, pastSeq)
-			}
+			cand := min(p.nextSeqBound, seq)
 			p.nextResume = recordNextResume(p.nextResume, p.minSchedSeq, string(tpart), cand)
 		}
 		tenantSpan, err := consumerkey.ConsumerTenantStateSpan(streamID, cur.tenant)
@@ -590,9 +575,12 @@ func (p queueLockstepPhase) step(v *statemachine.View, streamID ids.ObjectID, bi
 		p.active = opt.None[queueTenantCursor]()
 		p.tenantNext = opt.Some(tenantSpan.End)
 		return p, false, nil
+	case queueStepContinue:
+		p.active = opt.Some(res.cursor)
+		return p, res.yield, nil
+	default:
+		panic("streamupkeep: unexpected queueStepResult")
 	}
-	p.active = opt.Some(nextCur)
-	return p, yield, nil
 }
 
 type donePhase struct {
@@ -806,13 +794,6 @@ func lowerOrStart(resume opt.Val[[]byte], start []byte) []byte {
 	return start
 }
 
-func nextSeqAfter(seq ids.StreamSeq) ids.StreamSeq {
-	if seq == math.MaxUint64 {
-		return math.MaxUint64
-	}
-	return seq + 1
-}
-
 func scanFirst(v *statemachine.View, lower, upper []byte) (key []byte, found bool, err error) {
 	err = v.Scan(lower, upper, func(k, _ []byte) error {
 		key = bytes.Clone(k)
@@ -875,234 +856,6 @@ func nextConsumerTenant(v *statemachine.View, consumerID ids.ObjectID, resume op
 		return keyspace.Tenant{}, false, nil
 	}
 	return tn, true, nil
-}
-
-func scanHeldPairStep(v *statemachine.View, bits *chunkBits, cid ids.ObjectID, cur heldTenantCursor, budget *int) (next heldTenantCursor, yield, finished bool, err error) {
-	pCur := bits.start
-	if rp, ok := cur.resumePos.Get(); ok {
-		pCur = rp
-	}
-	stepEnd := bits.end
-	if cur.spanWidth > 0 {
-		stepEnd = min(bits.end, pCur+cur.spanWidth)
-	}
-	dlqLimit := *budget / 2
-	dScanned, dEnd, dHit, err := scanOneHolder(v, bits, cid, cur.tenant, consumerkey.HeldByDLQ, pCur, stepEnd, dlqLimit)
-	if err != nil {
-		return cur, false, false, err
-	}
-	*budget -= dScanned
-	// Bound OutOfStream to dEnd so every position in [pCur, nextCur) is
-	// inspected in both holders within this same View snapshot.
-	outLimit := *budget
-	oScanned, oEnd, oHit, err := scanOneHolder(v, bits, cid, cur.tenant, consumerkey.HeldByOutOfStream, pCur, dEnd, outLimit)
-	if err != nil {
-		return cur, false, false, err
-	}
-	*budget -= oScanned
-	nextCur := oEnd
-
-	if oHit && oEnd < dEnd {
-		cur.spanWidth = uint64(scatteredScanBudget / 2)
-	} else if cur.spanWidth > 0 && !oHit && !dHit && dScanned+oScanned < scatteredScanBudget/4 {
-		if cur.spanWidth >= bits.end-nextCur {
-			cur.spanWidth = 0
-		} else {
-			cur.spanWidth *= 2
-		}
-	}
-
-	if nextCur >= bits.end {
-		return cur, false, true, nil
-	}
-	cur.resumePos = opt.Some(nextCur)
-	return cur, dHit || oHit, false, nil
-}
-
-func scanQueueTenantStep(v *statemachine.View, bits *chunkBits, queueID ids.ObjectID, cur queueTenantCursor, budget *int) (next queueTenantCursor, yield, finished bool, heldCount uint64, sawPast bool, pastSeq ids.StreamSeq, err error) {
-	statsKey, err := consumerkey.ConsumerTenantStatsKey(queueID, cur.tenant)
-	if err != nil {
-		return cur, false, false, 0, false, 0, err
-	}
-	raw, statsFound, err := v.Get(statsKey)
-	if err != nil {
-		return cur, false, false, 0, false, 0, err
-	}
-	*budget--
-	var minHeldPos ids.StreamPos
-	if statsFound {
-		stats, err := consumerkey.DecodeConsumerTenantStats(raw)
-		if err != nil {
-			return cur, false, false, 0, false, 0, err
-		}
-		heldCount = stats.HeldCount
-		minHeldPos = stats.MinHeldPos
-	}
-
-	stepEnd := bits.end
-	if cur.spanWidth > 0 {
-		stepEnd = min(bits.end, cur.resumePos+cur.spanWidth)
-	}
-	dScanned := 0
-	dEnd := stepEnd
-	dHit := false
-	if heldCount > 0 && uint64(minHeldPos) < stepEnd {
-		dlqLimit := *budget / 2
-		dScanned, dEnd, dHit, err = scanOneHolder(v, bits, queueID, cur.tenant, consumerkey.HeldByDLQ, cur.resumePos, stepEnd, dlqLimit)
-		if err != nil {
-			return cur, false, false, 0, false, 0, err
-		}
-		*budget -= dScanned
-	}
-
-	// Lockstep BandInStream against dEnd within this same View snapshot so
-	// concurrent DLQ redrives cannot hide a live event or force a full restart.
-	startKey, err := consumerkey.ConsumerUnsettledKey(queueID, cur.tenant, consumerkey.BandInStream, cur.seqResume)
-	if err != nil {
-		return cur, false, false, 0, false, 0, err
-	}
-	span, err := consumerkey.ConsumerUnsettledSpan(queueID, cur.tenant, consumerkey.BandInStream)
-	if err != nil {
-		return cur, false, false, 0, false, 0, err
-	}
-	bandLimit := *budget
-	bScanned := 0
-	bHit := false
-	var lastSeq ids.StreamSeq
-	var lastPos uint64
-	hasLast := false
-	err = v.Scan(startKey, span.End, func(k, val []byte) error {
-		_, _, _, seq, err := consumerkey.DecodeConsumerUnsettledKey(k)
-		if err != nil {
-			return err
-		}
-		u, err := consumerkey.DecodeConsumerUnsettled(val)
-		if err != nil {
-			return err
-		}
-		*budget--
-		bScanned++
-		if uint64(u.Pos) >= dEnd {
-			sawPast = true
-			pastSeq = seq
-			return errEnough
-		}
-		bits.mark(uint64(u.Pos))
-		lastSeq, lastPos, hasLast = seq, uint64(u.Pos), true
-		if bScanned == bandLimit {
-			bHit = true
-			return errEnough
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, errEnough) {
-		return cur, false, false, 0, false, 0, err
-	}
-
-	var nextCur uint64
-	var nextSeq ids.StreamSeq
-	switch {
-	case sawPast:
-		nextCur = max(cur.resumePos, dEnd)
-		nextSeq = pastSeq
-		if cur.spanWidth == 1 {
-			cur.spanWidth = 0
-		} else if cur.spanWidth > 0 && !dHit && dScanned+bScanned < scatteredScanBudget/4 {
-			if cur.spanWidth >= bits.end-nextCur {
-				cur.spanWidth = 0
-			} else {
-				cur.spanWidth *= 2
-			}
-		}
-	case bHit && lastPos < cur.resumePos:
-		// Rushing past prior-chunk BandInStream keys when no resume seq was
-		// available; cap HeldByDLQ to a 1-position window until caught up.
-		nextCur = cur.resumePos
-		nextSeq = nextSeqAfter(lastSeq)
-		cur.spanWidth = 1
-	case bHit:
-		bEnd := min(dEnd, lastPos+1)
-		nextCur = max(cur.resumePos, bEnd)
-		nextSeq = nextSeqAfter(lastSeq)
-		if lastSeq == math.MaxUint64 {
-			nextCur = bits.end
-		}
-		switch {
-		case bEnd < dEnd:
-			cur.spanWidth = uint64(scatteredScanBudget / 2)
-		case cur.spanWidth == 1:
-			cur.spanWidth = 0
-		}
-	default:
-		nextCur = max(cur.resumePos, dEnd)
-		if hasLast {
-			nextSeq = nextSeqAfter(lastSeq)
-		} else {
-			nextSeq = cur.seqResume
-		}
-		if cur.spanWidth == 1 {
-			cur.spanWidth = 0
-		} else if cur.spanWidth > 0 && !dHit && dScanned+bScanned < scatteredScanBudget/4 {
-			if cur.spanWidth >= bits.end-nextCur {
-				cur.spanWidth = 0
-			} else {
-				cur.spanWidth *= 2
-			}
-		}
-	}
-
-	if nextCur >= bits.end {
-		return cur, false, true, heldCount, sawPast, pastSeq, nil
-	}
-	cur.resumePos = nextCur
-	cur.seqResume = nextSeq
-	return cur, bHit || dHit, false, heldCount, false, 0, nil
-}
-
-func scanOneHolder(v *statemachine.View, bits *chunkBits, cid ids.ObjectID, tn keyspace.Tenant, holder consumerkey.ConsumerHolder, pCur, upperPos uint64, limit int) (scanned int, coveredEnd uint64, hitCap bool, err error) {
-	if limit <= 0 {
-		return 0, pCur, true, nil
-	}
-	span, err := consumerkey.ConsumerHeldPosSpan(cid, tn, holder)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	start, err := consumerkey.ConsumerHeldPosKey(cid, tn, holder, ids.StreamPos(pCur))
-	if err != nil {
-		return 0, 0, false, err
-	}
-	upper := span.End
-	if upperPos < bits.end {
-		upper, err = consumerkey.ConsumerHeldPosKey(cid, tn, holder, ids.StreamPos(upperPos))
-		if err != nil {
-			return 0, 0, false, err
-		}
-	}
-	var lastPos uint64
-	err = v.Scan(start, upper, func(k, _ []byte) error {
-		_, _, _, pos, err := consumerkey.DecodeConsumerHeldPosKey(k)
-		if err != nil {
-			return err
-		}
-		scanned++
-		if uint64(pos) >= upperPos {
-			return errEnough
-		}
-		bits.mark(uint64(pos))
-		lastPos = uint64(pos)
-		if scanned == limit {
-			hitCap = true
-			return errEnough
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, errEnough) {
-		return 0, 0, false, err
-	}
-	if hitCap {
-		return scanned, min(upperPos, lastPos+1), true, nil
-	}
-	return scanned, upperPos, false, nil
 }
 
 // unheldRanges returns up to limit contiguous ranges of positions in

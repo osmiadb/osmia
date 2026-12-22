@@ -51,8 +51,10 @@
 //     to pos >= chunkEnd (O(K*N) worst case).
 //   - StreamSchedByID is ordered by event ID rather than pos or seq and
 //     scans all S scheduled keys per chunk (O(K*S) worst case).
-//   - ConsumerHeldPos is ordered by pos and stops at chunkEnd, scanning
-//     each held key at most once per pass (O(H)).
+//   - ConsumerHeldPos is ordered by pos and stops at chunkEnd; a step
+//     may re-read a bounded number of HeldByDLQ keys (at most one step
+//     budget) when its lockstep partner (HeldByOutOfStream, or
+//     BandInStream for Queues) hits its budget at an earlier position.
 //     The cache is cleared on !HasLeader(), ResetShard, chunk completion
 //     (unless carrying a non-empty bounded resume map into the next
 //     contiguous chunk), pass completion, NeedsPass restart, and OCC abort or

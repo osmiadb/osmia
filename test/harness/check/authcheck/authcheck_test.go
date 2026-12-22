@@ -182,6 +182,8 @@ func TestCheckWithGrantsCatchesAuthSkipsLinkSelect(t *testing.T) {
 		{"subquery_system_view", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM system.roles WHERE p.gid = 1)", parentTarget, "public.parent"},
 		{"cte_unaliased_literal", "WITH q AS (SELECT 1) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)", parentTarget, "public.parent"},
 		{"cte_unaliased_call", "WITH q AS (SELECT count(*) FROM grand) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)", parentTarget, "public.parent"},
+		{"cte_unaliased_binary_fold", "WITH q AS (SELECT id + 1 FROM grand) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)", parentTarget, "public.parent"},
+		{"cte_unaliased_field_fold", "WITH q AS (SELECT (u).x FROM unnest(ARRAY[STRUCT(1 AS x)]) AS u) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)", parentTarget, "public.parent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &checkcore.HistoryIndex{
@@ -226,7 +228,9 @@ func TestCheckWithGrantsRespectsOpaqueAndCTEShadowing(t *testing.T) {
 		{"bare_unnest_col_list", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[STRUCT(1 AS gid)]) AS u(p) WHERE p.gid = 1)"},
 		{"sysview_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM system.roles AS c WHERE c.p = 1)"},
 		{"unnest_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1]) AS c(x) WHERE c.p = 1)"},
-		{"unnest_uppercase_normalized_qualifier", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM UNNEST(ARRAY[STRUCT(1 AS gid)]) WHERE unnest.gid = 1)"},
+		{"unnest_alias_column_shadows_outer_link", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[STRUCT(1 AS gid)]) AS p WHERE (p).gid = 1)"},
+		{"cte_field_fold_default_column_shadows_outer_link", "WITH q AS (SELECT (u).p FROM unnest(ARRAY[STRUCT(STRUCT(1 AS gid) AS p)]) AS u) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)"},
+		{"unnest_uppercase_normalized_qualifier", "SELECT 1 FROM public.child AS unnest WHERE EXISTS (SELECT 1 FROM UNNEST(ARRAY[1]) WHERE unnest.p = 1)"},
 		{"unknown_table_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM no_such_table AS c WHERE c.p = 1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -216,7 +216,10 @@ func startRecordingSession(t *testing.T) (*session, *recordingDB) {
 func startSession(t *testing.T, h osmiav1connect.DatabaseServiceHandler) *session {
 	t.Helper()
 	addr := startServer(t, h)
-	db, closeIdle := newDatabaseClient(addr)
+	db, closeIdle, err := newDatabaseClient(remoteOptions{addr: addr}, nil)
+	if err != nil {
+		t.Fatalf("newDatabaseClient(%q): %v", addr, err)
+	}
 	t.Cleanup(closeIdle)
 	return &session{db: db, out: newResultWriter(formatJSON, io.Discard)}
 }

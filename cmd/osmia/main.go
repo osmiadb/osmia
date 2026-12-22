@@ -41,13 +41,14 @@ func main() {
 	}
 	if cli.IsCommand(args) {
 		os.Exit(cli.Run(context.Background(), args, cli.IO{
-			Stdin:          os.Stdin,
-			Stdout:         os.Stdout,
-			Stderr:         os.Stderr,
-			StdinTerminal:  term.IsTerminal(int(os.Stdin.Fd())),
-			StdoutTerminal: term.IsTerminal(int(os.Stdout.Fd())),
-			LookupEnv:      os.LookupEnv,
-			ReadFile:       os.ReadFile,
+			Stdin:            os.Stdin,
+			Stdout:           os.Stdout,
+			Stderr:           os.Stderr,
+			StdinTerminal:    term.IsTerminal(int(os.Stdin.Fd())),
+			StdoutTerminal:   term.IsTerminal(int(os.Stdout.Fd())),
+			LookupEnv:        os.LookupEnv,
+			ReadFile:         os.ReadFile,
+			CreateAdminToken: boot.CreateAdminToken,
 			NotifyInterrupt: func(ctx context.Context) (context.Context, context.CancelFunc) {
 				return signal.NotifyContext(ctx, os.Interrupt)
 			},

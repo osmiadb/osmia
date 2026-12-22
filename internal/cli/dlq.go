@@ -127,7 +127,10 @@ func runDLQ(ctx context.Context, action dlqAction, args []string, sys IO) clidef
 	if !r.dryRun && !r.yes && !sys.StdinTerminal {
 		return fail(sys, name, usagef("the standard input is not a terminal, so osmia cannot ask for a confirmation: give --yes to run without one, or --dry-run to only show the target"))
 	}
-	db, closeIdle := newDatabaseClient(r.opts.addr)
+	db, closeIdle, err := newDatabaseClient(r.opts, sys.ReadFile)
+	if err != nil {
+		return fail(sys, name, err)
+	}
 	defer closeIdle()
 	r.db = db
 

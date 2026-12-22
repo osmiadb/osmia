@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"strconv"
 	"strings"
 
 	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
@@ -23,16 +21,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
-
-// newDatabaseClient returns a client of the server at addr. It speaks gRPC
-// over HTTP/2 without TLS, and closes its idle connections when close runs.
-func newDatabaseClient(addr string) (db osmiav1connect.DatabaseServiceClient, closeIdle func()) {
-	var protocols http.Protocols
-	protocols.SetUnencryptedHTTP2(true)
-	tr := &http.Transport{Protocols: &protocols}
-	cc := connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: tr}, "http://"+addr, connecthttp.WithGRPC()))
-	return osmiav1connect.NewDatabaseServiceClient(cc), tr.CloseIdleConnections
-}
 
 // pagerAction is the navigation choice of the interactive pager.
 type pagerAction uint8

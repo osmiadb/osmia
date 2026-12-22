@@ -22,7 +22,7 @@
   * `osmia cluster add`、`osmia cluster remove`、`osmia cluster transfer-leader`、`osmia cluster pin-tenant`、`osmia cluster unpin-tenant`、`osmia cluster add-learner`、`osmia cluster remove-learner`：[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)
   * `osmia auth sync`：[`osmia auth`](#osmia-auth)（外部の JWT を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia finalize`：[アップグレード](operations.ja.md#アップグレード)
-  * `osmia ready`：[`osmia ready`](#osmia-ready)（認証と権限を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia ready`：[`osmia ready`](#osmia-ready)
 
 ### ローカル操作コマンド
 
@@ -248,7 +248,7 @@ healthcheck:
   test: ["CMD", "osmia", "ready"]
 ```
 
-稼働中のサーバーの [`/readyz`](operations.ja.md#エンドポイントと認証) に HTTP（または HTTPS）の `GET` を送り、このノードがリクエストを受け付けられる状態かを終了コードで返す（実装する Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）。コンテナ内部でコマンドを実行するヘルスチェック（Docker Compose や ALB なしのコンテナ実行基盤）や、起動待ちスクリプトで使う。
+稼働中のサーバーの [`/readyz`](operations.ja.md#エンドポイントと認証) に HTTP（または HTTPS）の `GET` を送り、このノードがリクエストを受け付けられる状態かを終了コードで返す。コンテナ内部でコマンドを実行するヘルスチェック（Docker Compose や ALB なしのコンテナ実行基盤）や、起動待ちスクリプトで使う。
 
 * **応答と終了コード：** ステータスコード `200` が返った場合は、`--format` の値にかかわらず標準出力にも標準エラー出力にも何も書かずに終了コード `0` で終了する。`200` 以外の応答（起動中の `503` や `3xx` のリダイレクトを含む）、接続の失敗、TLS 証明書の検証の失敗、または時間切れの場合は、理由を標準エラー出力へ書いて終了コード `1` で終了する。リダイレクトには従わない。
 * **時間切れ：** 1 回の確認は、接続から応答を受け取るまでで 5 秒で打ち切る。

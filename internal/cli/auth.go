@@ -25,7 +25,7 @@ func runAuthKeygen(args []string, sys IO, random io.Reader) clidefs.ExitCode {
 		{name: "--fence", value: &fence, set: &hasFence, boolean: true},
 		{name: "--format", value: &format, set: &hasFormat},
 	}
-	_, _, err := parseRemote(clidefs.CommandAuthKeygen, args, own, sys.LookupEnv, sys.StdoutTerminal)
+	_, _, err := parseCommandOptions(clidefs.CommandAuthKeygen, args, own, nil, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
 		if werr := writeAuthKeygenHelp(sys.Stdout); werr != nil {
 			return fail(sys, authKeygenName, werr)

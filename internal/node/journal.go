@@ -267,7 +267,7 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	if sh != n.meta {
 		n.columnar.Applied()
 	}
-	return n.checkpointer.AfterApply(pendingBefore)
+	return n.checkpointer.AfterApply(sh.id, lsn, pendingBefore)
 }
 
 type shardApplyGuard struct{ sh *shardUnit }

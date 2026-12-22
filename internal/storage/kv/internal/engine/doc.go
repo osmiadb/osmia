@@ -223,9 +223,11 @@
 //   - StepFlush stamps memtable oldestWrite (falling back to cur.NewestTime()).
 //   - StepMergeLevel0 and StepPushDown stamp min(Verified) across read inputs
 //     while moved files keep their existing Verified.
-//   - StepRewrite stamps cur.NewestTime(), except min(input.Verified,
-//     cur.NewestTime()) whenever any KindDelete is retained because olderHolds
-//     is true.
+//   - StepRewrite stamps cur.NewestTime(), except when at least one KindDelete
+//     is retained because olderCursor finds an item for its key in an older
+//     data file; then it stamps min(cur.NewestTime(), olderMinVerified), where
+//     olderMinVerified is the minimum Verified across all older data files
+//     holding kept-delete keys.
 //   - StepRewriteValue clears RangeDeleted and stamps cur.NewestTime() on all
 //     surviving, kept, or dissolved outputs.
 //
@@ -525,18 +527,23 @@
 // the file outside its slices are the deleted data: the rewrite does not
 // read them. It also advances a streaming shadowCursor over every place newer
 // than the run of the file within the span of its slices, and drops any
-// KindValue or KindValueRef shadowed by a newer entry (lowering referenced
-// bytes for dropped value references). The new files take the place of the
+// KindValue, KindValueRef, or KindDelete shadowed by a newer entry (lowering
+// referenced bytes for dropped value references). The new files take the place of the
 // file in its run: the same level, and for level 0 the same run, which keeps
 // its age among the runs. A new file has one slice, the range of its keys,
 // and no time. When no item is left, the file leaves its run, and a run with
 // no slice left leaves its level.
 //
-// The rewrite drops a delete mark when no slice of a place older than the
-// run of the file holds its key: for a run of level 0, the runs of level 0
-// before it and the levels 1 to 6; for a level from 1 to 6, the levels after
-// it. A run of level 0 is not a level: a newer run can hide a value of an
-// older run of level 0 with a mark, and that mark must stay.
+// The rewrite drops a delete mark when olderCursor finds no item for its key
+// in any place older than the run of the file: for a run of level 0, the runs
+// of level 0 before it and the levels 1 to 6; for a level from 1 to 6, the
+// levels after it. A run of level 0 is not a level: a newer run can hide a
+// value of an older run of level 0 with a mark, and that mark must stay. When
+// olderCursor keeps one or more delete marks, the rewrite stamps its outputs
+// with the earlier of the current engine time and the minimum Verified across
+// all older data files holding those keys, so Verified strictly advances on
+// every Verified-triggered rewrite while oldest-place-first tie-breaking runs
+// the older file first.
 //
 // The rewrite ends its new files as a merge into the same run does: after
 // the item at which a file reached DataFileSizeTarget; before a key when a

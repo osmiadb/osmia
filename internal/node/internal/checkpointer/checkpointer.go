@@ -18,6 +18,11 @@
 //   - journalSynced tracks whether each shard's durable CheckpointLSN has been
 //     reported to the Journal at least once since New, closing crashes between
 //     State Machine flush and ShardLog.Checkpointed on zero-write restarts.
+//   - TriggerAfterReplay records each shard's open CommittedLSN when any shard
+//     lags its committed log and calls TriggerNow only after every lagging
+//     shard replays up to that LSN (or installs a snapshot), preventing a
+//     startup checkpoint from firing ahead of WAL replay and arming a fresh
+//     30m timer on short crash loops.
 //   - If any shard still has CommittedLSN above its saved LSN after updating
 //     journal checkpoints, SetDue arms the next time-driven checkpoint.
 package checkpointer
@@ -88,10 +93,12 @@ type Checkpointer struct {
 	shards        []Shard
 	journalSynced []bool
 
-	task  *background.Task
-	turn  chan struct{}
-	dueMu sync.Mutex
-	dueAt time.Time
+	task           *background.Task
+	turn           chan struct{}
+	dueMu          sync.Mutex
+	dueAt          time.Time
+	waitingReplay  bool
+	startupTargets []logentry.LSN
 }
 
 // New constructs a Checkpointer and registers its time-driven checkpoint task.
@@ -133,11 +140,21 @@ func (c *Checkpointer) Acquire() func() {
 // pass that snapshot LSN to Checkpointed before the local journal reaches it.
 // The caller must hold the checkpoint turn via Acquire.
 func (c *Checkpointer) MarkSnapshotInstalled(id ids.ShardID) {
+	var trigger bool
+	c.dueMu.Lock()
 	for i, sh := range c.shards {
 		if sh.ID == id {
 			c.journalSynced[i] = true
-			return
+			if c.waitingReplay && i < len(c.startupTargets) {
+				c.startupTargets[i] = 0
+				trigger = c.startupReplayDoneLocked()
+			}
+			break
 		}
+	}
+	c.dueMu.Unlock()
+	if trigger {
+		c.TriggerNow()
 	}
 }
 
@@ -146,11 +163,13 @@ func (c *Checkpointer) Pending() int64 {
 	return c.pendingBytes()
 }
 
-// AfterApply arms the time-driven checkpoint deadline and runs a checkpoint
-// when pendingBefore and the current pending CommitLog bytes both reach the
+// AfterApply arms the time-driven checkpoint deadline, advances startup
+// replay tracking for shard id at applied lsn, and runs a checkpoint when
+// pendingBefore and the current pending CommitLog bytes both reach the
 // configured amount threshold.
-func (c *Checkpointer) AfterApply(pendingBefore int64) error {
+func (c *Checkpointer) AfterApply(id ids.ShardID, lsn logentry.LSN, pendingBefore int64) error {
 	c.SetDue()
+	c.markStartupApplied(id, lsn)
 	if pendingBefore < c.amount || c.pendingBytes() < c.amount {
 		return nil
 	}
@@ -174,6 +193,64 @@ func (c *Checkpointer) SetDue() {
 	c.dueAt = c.clock.Now().Add(c.interval)
 	c.dueMu.Unlock()
 	c.task.Wake()
+}
+
+// TriggerAfterReplay schedules an immediate checkpoint once every shard has
+// replayed the entries committed when this method ran. Call it before starting
+// journal replay loops so AppliedLSN reads observe no concurrent apply. If
+// every shard is already caught up, it calls TriggerNow immediately.
+func (c *Checkpointer) TriggerAfterReplay() {
+	targets := make([]logentry.LSN, len(c.shards))
+	waiting := false
+	for i, sh := range c.shards {
+		target := sh.CommittedLSN()
+		if sh.Machine.AppliedLSN() < target {
+			targets[i] = target
+			waiting = true
+		}
+	}
+	if !waiting {
+		c.TriggerNow()
+		return
+	}
+	c.dueMu.Lock()
+	c.waitingReplay = true
+	c.startupTargets = targets
+	c.dueMu.Unlock()
+}
+
+func (c *Checkpointer) markStartupApplied(id ids.ShardID, lsn logentry.LSN) {
+	var trigger bool
+	c.dueMu.Lock()
+	if c.waitingReplay {
+		for i, sh := range c.shards {
+			if sh.ID == id {
+				if lsn >= c.startupTargets[i] {
+					c.startupTargets[i] = 0
+					trigger = c.startupReplayDoneLocked()
+				}
+				break
+			}
+		}
+	}
+	c.dueMu.Unlock()
+	if trigger {
+		c.TriggerNow()
+	}
+}
+
+func (c *Checkpointer) startupReplayDoneLocked() bool {
+	if !c.waitingReplay {
+		return false
+	}
+	for _, target := range c.startupTargets {
+		if target > 0 {
+			return false
+		}
+	}
+	c.waitingReplay = false
+	c.startupTargets = nil
+	return true
 }
 
 // TriggerNow schedules an immediate checkpoint on the background task unless

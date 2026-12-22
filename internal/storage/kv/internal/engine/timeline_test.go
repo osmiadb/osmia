@@ -221,30 +221,40 @@ func TestVerifiedStampRulesAndMemtableAgeInvariant(t *testing.T) {
 		t.Fatalf("rewrite without keptDelete Verified = (%v, %t), want %v", got, ok, wantNow)
 	}
 
-	// StepRewrite with keptDelete (because older level holds key) keeps min(input.Verified, now).
+	// StepRewrite with keptDelete (because older level holds key) stamps
+	// min(now, olderMinVerified).
 	up = 200 * time.Hour
 	names := layout(t, e, levelSpecs{
 		3: {{file(mark("k"), val("m", "3"))}},
 		5: {{file(val("k", "5"))}},
 	})
 	oldIn := origin.Add(160 * time.Hour)
+	olderFileV := origin.Add(120 * time.Hour)
 	testStep(t, e, nil, func(b *manifest.Builder, cur *manifest.State) {
-		r := cur.Runs(3)[0]
-		fs := slices.Clone(r.Files())
-		fs[0].Verified = opt.Some(oldIn)
-		nr, err := manifest.NewRun(slices.Clone(r.Slices()), fs)
+		r3 := cur.Runs(3)[0]
+		fs3 := slices.Clone(r3.Files())
+		fs3[0].Verified = opt.Some(oldIn)
+		nr3, err := manifest.NewRun(slices.Clone(r3.Slices()), fs3)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b.SetRuns(3, []*manifest.Run{nr})
+		r5 := cur.Runs(5)[0]
+		fs5 := slices.Clone(r5.Files())
+		fs5[0].Verified = opt.Some(olderFileV)
+		nr5, err := manifest.NewRun(slices.Clone(r5.Slices()), fs5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.SetRuns(3, []*manifest.Run{nr3})
+		b.SetRuns(5, []*manifest.Run{nr5})
 	})
 	e.tick()
 	if err := runRewrite(e, names[3][0][0]); err != nil {
 		t.Fatal(err)
 	}
 	kept := fileOf(t, e, runNames(e.current(), 3)[0])
-	if got, ok := kept.Verified.Get(); !ok || !got.Equal(oldIn) {
-		t.Fatalf("rewrite with keptDelete Verified = (%v, %t), want older input %v", got, ok, oldIn)
+	if got, ok := kept.Verified.Get(); !ok || !got.Equal(olderFileV) {
+		t.Fatalf("rewrite with keptDelete Verified = (%v, %t), want older file Verified %v", got, ok, olderFileV)
 	}
 
 	// StepRewriteValue clears RangeDeleted and stamps current engine time.
@@ -409,13 +419,175 @@ func TestKeptDeleteAndShadowedItemModel168h(t *testing.T) {
 	e.tick()
 
 	// Step 1: oldest-place-first rewrites L6 first, shadowCursor drops OLD_SECRET_VALUE, L6 vanishes.
-	// Step 2: L0 tombstone rewrite sees olderHolds == false, drops tombstone, L0 vanishes.
+	// Step 2: L0 tombstone rewrite sees no older item via olderCursor, drops tombstone, L0 vanishes.
 	n := mustSteps(t, e)
 	if n != 2 {
 		t.Fatalf("expected 2 steps to erase shadowed value and tombstone, got %d", n)
 	}
 	if len(e.current().Runs(6)) != 0 || len(e.current().Runs(0)) != 0 {
 		t.Fatalf("expected both L6 and L0 empty, got L6=%d L0=%d", len(e.current().Runs(6)), len(e.current().Runs(0)))
+	}
+	mustContain(t, e, map[string]string{}, "k")
+}
+
+func setRunVerified(t *testing.T, e *Engine, level, runIdx int, v time.Time) {
+	t.Helper()
+	testStep(t, e, nil, func(b *manifest.Builder, cur *manifest.State) {
+		runs := slices.Clone(cur.Runs(level))
+		r := runs[runIdx]
+		fs := slices.Clone(r.Files())
+		for i := range fs {
+			fs[i].Verified = opt.Some(v)
+		}
+		nr, err := manifest.NewRun(slices.Clone(r.Slices()), fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs[runIdx] = nr
+		b.SetRuns(level, runs)
+	})
+}
+
+func TestRewriteKeptDeleteTerminatesWhenOlderSliceSpansWithoutKey(t *testing.T) {
+	f := testFixed()
+	origin := base.UptimeOrigin()
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		row  int
+	}{
+		{name: "start age", age: f.OldVersionRewriteStartAge, row: 7},
+		{name: "urgent age", age: f.OldVersionRewriteUrgentAge, row: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := time.Duration(0)
+			o := options(vfs.NewMem(), f, nil)
+			o.Timeline = liveAt(base.TimelineID{1}, &up)
+			e := mustOpen(t, o)
+			// Older L6 slice spans [a, z] without actually holding k.
+			layout(t, e, levelSpecs{
+				0: {{file(mark("k"))}},
+				6: {{file(val("a", "va"), val("z", "vz"))}},
+			})
+			setRunVerified(t, e, 0, 0, origin)
+			setRunVerified(t, e, 6, 0, origin.Add(20*time.Hour))
+
+			up = tc.age
+			e.tick()
+			st := nextStep(e.current(), false, e.tick(), false, &e.fixed)
+			if st.kind != StepRewrite || st.row != tc.row {
+				t.Fatalf("nextStep = %+v, want StepRewrite row %d", st, tc.row)
+			}
+			// Exactly 1 rewrite must drop D(k) and remove the L0 run with zero loop.
+			if n := mustSteps(t, e); n != 1 {
+				t.Fatalf("expected 1 rewrite step (no loop), got %d", n)
+			}
+			if got := len(e.current().Runs(0)); got != 0 {
+				t.Fatalf("expected L0 tombstone run dropped, got %d runs", got)
+			}
+			mustContain(t, e, map[string]string{"a": "va", "z": "vz"}, "k")
+		})
+	}
+}
+
+func TestRewriteKeptDeleteAdvancesToOlderFileVerified(t *testing.T) {
+	f := testFixed()
+	origin := base.UptimeOrigin()
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		row  int
+	}{
+		{name: "start age", age: f.OldVersionRewriteStartAge, row: 7},
+		{name: "urgent age", age: f.OldVersionRewriteUrgentAge, row: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := time.Duration(0)
+			o := options(vfs.NewMem(), f, nil)
+			o.Timeline = liveAt(base.TimelineID{1}, &up)
+			e := mustOpen(t, o)
+			// F_new (L0[0]) holds D(k) with Verified=0h while F_old (L6) holds V(k) with Verified=20h.
+			// Using 20h ensures F_old is not yet due for row 7 (20h+144h=164h) when F_new hits row 2 (160h).
+			layout(t, e, levelSpecs{
+				0: {{file(mark("k"))}},
+				6: {{file(val("k", "OLD_VAL"))}},
+			})
+			olderV := origin.Add(20 * time.Hour)
+			setRunVerified(t, e, 0, 0, origin)
+			setRunVerified(t, e, 6, 0, olderV)
+
+			up = tc.age
+			e.tick()
+			if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepRewrite || st.row != tc.row {
+				t.Fatalf("nextStep at %s = %+v, want StepRewrite row %d", tc.age, st, tc.row)
+			}
+			// F_new rewrites ONCE, keeps D(k), advances Verified to F_old.Verified (20h), and stops.
+			if n := mustSteps(t, e); n != 1 {
+				t.Fatalf("expected 1 rewrite advancing Verified to F_old.Verified (no loop), got %d", n)
+			}
+			l0File := fileOf(t, e, runNames(e.current(), 0)[0])
+			if got, ok := l0File.Verified.Get(); !ok || !got.Equal(olderV) {
+				t.Fatalf("F_new Verified after rewrite = (%v, %t), want F_old.Verified %v", got, ok, olderV)
+			}
+			if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepNone {
+				t.Fatalf("expected StepNone after advancing Verified, got %+v", st)
+			}
+
+			// At F_old.Verified + age, F_old rewrites first (dropping V(k)) and F_new second (dropping D(k)).
+			up = 20*time.Hour + tc.age
+			e.tick()
+			if n := mustSteps(t, e); n != 2 {
+				t.Fatalf("expected 2 steps at F_old.Verified+%s, got %d", tc.age, n)
+			}
+			if len(e.current().Runs(6)) != 0 || len(e.current().Runs(0)) != 0 {
+				t.Fatalf("expected L6 and L0 empty, got L6=%d L0=%d", len(e.current().Runs(6)), len(e.current().Runs(0)))
+			}
+			mustContain(t, e, map[string]string{}, "k")
+		})
+	}
+}
+
+func TestOlderCursorTakesMinVerifiedAcrossMultipleOlderFiles(t *testing.T) {
+	f := testFixed()
+	origin := base.UptimeOrigin()
+	up := 200 * time.Hour
+	o := options(vfs.NewMem(), f, nil)
+	o.Timeline = liveAt(base.TimelineID{1}, &up)
+	e := mustOpen(t, o)
+	names := layout(t, e, levelSpecs{
+		0: {{file(mark("k"))}, {file(mark("k"))}},
+		6: {{file(val("k", "old"))}},
+	})
+	setRunVerified(t, e, 0, 1, origin)
+	setRunVerified(t, e, 0, 0, origin.Add(50*time.Hour))
+	minOlderV := origin.Add(10 * time.Hour)
+	setRunVerified(t, e, 6, 0, minOlderV)
+	e.tick()
+	if err := runRewrite(e, names[0][1][0]); err != nil {
+		t.Fatal(err)
+	}
+	gotFile := fileOf(t, e, runNames(e.current(), 0)[1])
+	if got, ok := gotFile.Verified.Get(); !ok || !got.Equal(minOlderV) {
+		t.Fatalf("Verified with multiple older files = (%v, %t), want min older %v", got, ok, minOlderV)
+	}
+}
+
+func TestShadowCursorDropsShadowedDelete(t *testing.T) {
+	f := testFixed()
+	up := time.Hour
+	o := options(vfs.NewMem(), f, nil)
+	o.Timeline = liveAt(base.TimelineID{1}, &up)
+	e := mustOpen(t, o)
+	names := layout(t, e, levelSpecs{
+		0: {{file(mark("k"))}, {file(mark("k"))}},
+		6: {{file(val("k", "old"))}},
+	})
+	if err := runRewrite(e, names[0][0][0]); err != nil {
+		t.Fatal(err)
+	}
+	// Shadowed delete in L0[0] was dropped leaving only L0[1].
+	if got := len(e.current().Runs(0)); got != 1 {
+		t.Fatalf("expected shadowed delete run removed leaving 1 L0 run, got %d", got)
 	}
 	mustContain(t, e, map[string]string{}, "k")
 }

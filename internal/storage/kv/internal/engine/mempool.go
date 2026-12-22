@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"math"
 	"slices"
 	"sync"
@@ -142,7 +143,7 @@ func (e *Engine) relieve() {
 			if endStall == nil && e.onStall != nil {
 				endStall = e.onStall()
 			}
-			switch v.help(true, e.broken) {
+			switch v.help(true, e.brokenCtx) {
 			case helpDone:
 				skip = nil
 			case helpRan:
@@ -161,7 +162,7 @@ func (e *Engine) relieve() {
 		if endStall == nil && e.onStall != nil {
 			endStall = e.onStall()
 		}
-		switch v.help(false, e.broken) {
+		switch v.help(false, e.brokenCtx) {
 		case helpRan:
 			busy = nil
 		case helpDone:
@@ -185,8 +186,8 @@ func (e *Engine) relieve() {
 // The Write of another engine of the pool calls it, on its goroutine. When
 // wait is false, it skips e immediately if its step slot is busy; when wait
 // is true, it waits for the step slot with flush priority until granted or
-// writerBroken closes. Lock order: step slot -> e.steps.
-func (e *Engine) help(wait bool, writerBroken <-chan struct{}) helpOutcome {
+// writerBroken is canceled. Lock order: step slot -> e.steps.
+func (e *Engine) help(wait bool, writerBroken context.Context) helpOutcome {
 	var release func()
 	if e.acquireStep != nil {
 		release = e.acquireStep(wait, writerBroken)

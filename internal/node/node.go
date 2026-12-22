@@ -585,7 +585,10 @@ func open(o Options) (*Node, error) {
 	if err := up.Save(); err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n := startNode(cl, pool, memory, colCache, shards, ref, up, !o.InMemory, o)
+	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, !o.InMemory, o)
+	if err != nil {
+		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
+	}
 	return n, nil
 }
 

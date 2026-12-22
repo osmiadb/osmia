@@ -337,3 +337,42 @@ func TestApplyTakesALeaderTimeEqualToTheLastOne(t *testing.T) {
 		t.Errorf("LeaderTime = %s, want %s", m.LeaderTime(), t0)
 	}
 }
+
+func TestApplyForwardsTableDeleteRangeElapsed(t *testing.T) {
+	vc := clock.NewVirtual(clock.Real{})
+	start := vc.Freeze().Now
+	ex := backgroundtest.New(t, vc)
+	tl := kv.LiveTimeline{
+		ID:     kv.TimelineID{1},
+		Now:    func() time.Duration { return 15*time.Hour + max(0, vc.Now().Sub(start)) },
+		WakeAt: func(rem time.Duration) time.Time { return vc.Now().Add(max(0, rem)) },
+	}
+	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{
+		Tables: kv.Options{Clock: vc, Timeline: tl, Executor: ex},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{put("a", "1"), put("b", "2"), put("c", "3")}})
+	if err := m.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+	applyAll(t, m, entry{at: t0.Add(time.Second), mutations: []logentry.Mutation{
+		logentry.TableDeleteRange{Lower: []byte("b"), Upper: []byte("c"), Elapsed: 10 * time.Hour},
+	}})
+	if err := m.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
+	}
+	st, err := m.TableStats()
+	if err != nil {
+		t.Fatalf("TableStats: %v", err)
+	}
+	if st.DeletedDataFiles != 1 || st.DeletedDataOldestAge != 10*time.Hour {
+		t.Fatalf("TableStats after Elapsed=10h delete = %+v, want DeletedDataFiles=1 DeletedDataOldestAge=10h", st)
+	}
+}

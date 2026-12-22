@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -22,7 +23,12 @@ func TestPoolStepGateEnforcesSingleSlotFlushPriorityAndReleasesBeforeAfterFlush(
 		t.Cleanup(func() { _ = pool.Close() })
 		v := clock.NewVirtual(clock.Real{})
 		start := v.Freeze().Now
-		ex := backgroundtest.New(t, v)
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		tl := kv.LiveTimeline{
 			ID:     kv.TimelineID{1},
 			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
@@ -96,9 +102,14 @@ func TestPoolStepGateEnforcesSingleSlotFlushPriorityAndReleasesBeforeAfterFlush(
 		}
 		<-aEntered
 
-		// Queue urgent rewrite (sUrgent) and flush (sFlush) while sA holds the slot.
+		// Queue urgent rewrite (sUrgent) in the gate BEFORE flush (sFlush) arrives.
 		if _, err := v.Advance(f.RewriteUrgentAge); err != nil {
 			t.Fatal(err)
+		}
+		for {
+			if _, ok := ex.Step(); !ok {
+				break
+			}
 		}
 		writeKeys(t, sFlush, 0, 1)
 		if err := sFlush.Freeze(); err != nil {
@@ -120,10 +131,131 @@ func TestPoolStepGateEnforcesSingleSlotFlushPriorityAndReleasesBeforeAfterFlush(
 		if len(gotOrder) == 0 || gotOrder[0] != "flush" {
 			t.Fatalf("expected flush to run while sA blocked in AfterFlush, got %v", gotOrder)
 		}
+		if st := stats(t, sUrgent); st.DeletedDataFiles != 1 {
+			t.Fatalf("expected urgent rewrite to wait behind flush, got %+v", st)
+		}
 		aAfterOnce()
 		ex.RunUntilQuiet()
 		if st := stats(t, sUrgent); st.DeletedDataFiles != 0 {
 			t.Fatalf("expected urgent rewrite to complete after flush, got %+v", st)
+		}
+	})
+}
+
+func TestEngineStoreCloseAcquiresStepSlotPerFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := poolTestFixed()
+		f.BackgroundSpeed = 0
+		pool := kv.NewPoolWith(f)
+		t.Cleanup(func() { _ = pool.Close() })
+		v := clock.NewVirtual(clock.Real{})
+		start := v.Freeze().Now
+		ex := backgroundtest.New(t, v)
+		tl := kv.LiveTimeline{
+			ID:     kv.TimelineID{1},
+			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
+			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+		}
+
+		var mu sync.Mutex
+		aBeforeCalls := 0
+		aAfterEntered, aAfterRelease := make(chan struct{}), make(chan struct{})
+		aAfterOnce := sync.OnceFunc(func() { close(aAfterRelease) })
+		bEntered, bRelease := make(chan struct{}), make(chan struct{})
+		bOnce := sync.OnceFunc(func() { close(bRelease) })
+		cEntered, cRelease := make(chan struct{}), make(chan struct{})
+		cOnce := sync.OnceFunc(func() { close(cRelease) })
+
+		open := func(dir string, before func() error, after func(uint64)) *kv.EngineStore {
+			s, err := kv.OpenWith(vfs.NewMem(), dir, kv.Options{
+				Clock: v, Timeline: tl, Group: keyspace.Group, Pool: pool, Executor: ex,
+				BeforeFlush: before, AfterFlush: after,
+			}, &f)
+			if err != nil {
+				t.Fatalf("Open(%s): %v", dir, err)
+			}
+			return s
+		}
+
+		sA := open("a", func() error {
+			mu.Lock()
+			aBeforeCalls++
+			mu.Unlock()
+			return nil
+		}, func(uint64) {
+			mu.Lock()
+			first := aBeforeCalls == 1
+			mu.Unlock()
+			if first {
+				close(aAfterEntered)
+				<-aAfterRelease
+			}
+		})
+		sB := open("b", func() error {
+			close(bEntered)
+			<-bRelease
+			return nil
+		}, nil)
+		sC := open("c", func() error {
+			close(cEntered)
+			<-cRelease
+			return nil
+		}, nil)
+		t.Cleanup(func() {
+			aAfterOnce()
+			bOnce()
+			cOnce()
+			_ = sB.Close()
+			_ = sC.Close()
+		})
+
+		// Hold the Pool step slot with sC so sA keeps both a frozen and an active memtable.
+		writeKeys(t, sC, 0, 1)
+		if err := sC.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		<-cEntered
+		writeKeys(t, sA, 0, 1)
+		if err := sA.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		writeKeys(t, sA, 1, 2)
+		synctest.Wait()
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- sA.Close() }()
+		synctest.Wait()
+		// Release sC: sA.Close runs flush #1, releases slot before AfterFlush #1, and pauses there.
+		cOnce()
+		<-aAfterEntered
+
+		// sB acquires the Pool step slot and holds it in BeforeFlush.
+		writeKeys(t, sB, 0, 1)
+		if err := sB.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		<-bEntered
+
+		// Resume sA.Close; flush #2 must NOT enter BeforeFlush while sB holds the slot.
+		aAfterOnce()
+		synctest.Wait()
+		mu.Lock()
+		gotCalls := aBeforeCalls
+		mu.Unlock()
+		if gotCalls != 1 {
+			t.Fatalf("sA entered BeforeFlush %d times while sB held Pool step slot, want 1", gotCalls)
+		}
+
+		// Release sB; sA.Close finishes flush #2 cleanly.
+		bOnce()
+		if err := <-closeDone; err != nil {
+			t.Fatalf("sA.Close: %v", err)
+		}
+		mu.Lock()
+		gotCalls = aBeforeCalls
+		mu.Unlock()
+		if gotCalls != 2 {
+			t.Fatalf("sA entered BeforeFlush %d times after close, want 2", gotCalls)
 		}
 	})
 }

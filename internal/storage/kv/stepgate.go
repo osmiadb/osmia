@@ -16,12 +16,13 @@ const (
 )
 
 type stepWaiter struct {
-	prio    stepPrio
-	wake    func()
-	granted chan struct{}
-	queued  bool
-	given   bool
-	lease   *stepLease
+	prio       stepPrio
+	wake       func()
+	done       chan struct{}
+	doneClosed bool
+	queued     bool
+	given      bool
+	lease      *stepLease
 }
 
 // stepLease represents exclusive ownership of one poolStepGate slot.
@@ -83,7 +84,7 @@ func (g *poolStepGate) tryAcquire() (*stepLease, bool) {
 	return l, true
 }
 
-func (g *poolStepGate) waitFlush(ctx context.Context, broken <-chan struct{}) (*stepLease, bool) {
+func (g *poolStepGate) waitFlush(ctx context.Context, brokenCtx context.Context) (*stepLease, bool) {
 	g.mu.Lock()
 	if !g.busy {
 		l := &stepLease{gate: g}
@@ -91,25 +92,40 @@ func (g *poolStepGate) waitFlush(ctx context.Context, broken <-chan struct{}) (*
 		g.mu.Unlock()
 		return l, true
 	}
-	w := &stepWaiter{prio: stepPrioFlush, granted: make(chan struct{}), queued: true}
+	w := &stepWaiter{prio: stepPrioFlush, done: make(chan struct{}), queued: true}
 	g.queues[stepPrioFlush] = append(g.queues[stepPrioFlush], w)
 	g.mu.Unlock()
 
-	//detcheck:allow waits for flush slot grant, engine break, or stop; state does not depend on select order
-	select {
-	case <-w.granted:
-		g.mu.Lock()
-		w.given = false
-		l := w.lease
-		w.lease = nil
+	var stopCtx, stopBroken func() bool
+	if ctx != nil && ctx.Done() != nil {
+		stopCtx = context.AfterFunc(ctx, func() { g.cancelFlushWaiter(w) })
+	}
+	if brokenCtx != nil && brokenCtx.Done() != nil {
+		stopBroken = context.AfterFunc(brokenCtx, func() { g.cancelFlushWaiter(w) })
+	}
+	<-w.done
+	if stopCtx != nil {
+		stopCtx()
+	}
+	if stopBroken != nil {
+		stopBroken()
+	}
+	g.mu.Lock()
+	if !w.given {
 		g.mu.Unlock()
-		return l, true
-	case <-broken:
-		g.cancelFlushWaiter(w)
 		return nil, false
-	case <-ctx.Done():
-		g.cancelFlushWaiter(w)
-		return nil, false
+	}
+	w.given = false
+	l := w.lease
+	w.lease = nil
+	g.mu.Unlock()
+	return l, true
+}
+
+func (g *poolStepGate) closeDoneLocked(w *stepWaiter) {
+	if !w.doneClosed {
+		w.doneClosed = true
+		close(w.done)
 	}
 }
 
@@ -119,11 +135,13 @@ func (g *poolStepGate) cancelFlushWaiter(w *stepWaiter) {
 		w.given = false
 		l := w.lease
 		w.lease = nil
+		g.closeDoneLocked(w)
 		g.mu.Unlock()
 		l.release()
 		return
 	}
 	g.removeLocked(w)
+	g.closeDoneLocked(w)
 	g.mu.Unlock()
 }
 
@@ -185,8 +203,8 @@ func (g *poolStepGate) release(l *stepLease) {
 		g.owner = next
 		w.given = true
 		w.lease = next
-		if w.granted != nil {
-			close(w.granted)
+		if w.done != nil {
+			g.closeDoneLocked(w)
 			g.mu.Unlock()
 			return
 		}

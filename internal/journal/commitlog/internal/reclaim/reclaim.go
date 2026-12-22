@@ -88,9 +88,6 @@ func (r *Remover) reclaimOne(shardID ids.ShardID, lsn logentry.LSN) (bool, error
 		return false, nil
 	}
 	if err := r.fsys.Remove(seg.Path); err != nil {
-		if shardID == "" {
-			return false, diskerr.WriteFailed(fmt.Errorf("remove the CommitLog segment %s: %w", seg.Path, err))
-		}
 		return false, diskerr.WriteFailed(fmt.Errorf("remove the CommitLog segment %s after checkpoint of shard %q at LSN %d: %w", seg.Path, shardID, lsn, err))
 	}
 	if err := SyncDir(r.fsys, r.dir); err != nil {

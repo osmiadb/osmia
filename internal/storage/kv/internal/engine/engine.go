@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -39,11 +40,12 @@ type Options struct {
 	// A nil Timeline behaves as InspectMode.
 	Timeline TimelineMode
 	// AcquireStep, when non-nil, acquires the caller's step slot (blocking
-	// with flush priority when wait is true until granted or broken closes)
-	// and returns its idempotent release function, or nil when not acquired.
-	// ReleaseStep, when non-nil, releases the EngineStore's active step slot
-	// before onDurable and AfterFlush run on a flush owned by EngineStore.
-	AcquireStep func(wait bool, broken <-chan struct{}) func()
+	// with flush priority when wait is true until granted or brokenCtx is
+	// canceled) and returns its idempotent release function, or nil when not
+	// acquired. ReleaseStep, when non-nil, releases the EngineStore's active
+	// step slot before onDurable and AfterFlush run on a flush owned by
+	// EngineStore.
+	AcquireStep func(wait bool, brokenCtx context.Context) func()
 	ReleaseStep func()
 	// OnBroken is called once, with the first error, by the goroutine that
 	// breaks the engine, after Open returned. A failure while Open runs is
@@ -119,7 +121,7 @@ type Engine struct {
 	group       base.GroupFunc
 	clock       clock.Clock
 	timeline    TimelineMode
-	acquireStep func(wait bool, broken <-chan struct{}) func()
+	acquireStep func(wait bool, brokenCtx context.Context) func()
 	releaseStep func()
 	wake        func()
 	onStall     func() func()
@@ -130,8 +132,10 @@ type Engine struct {
 	// opened is true after Open returned the engine. Before it, a break is
 	// the error of Open.
 	opened atomic.Bool
-	// broken is closed when the disk.FS breaks.
-	broken chan struct{}
+	// broken is closed and brokenCtx is canceled when the disk.FS breaks.
+	broken       chan struct{}
+	brokenCtx    context.Context
+	cancelBroken context.CancelFunc
 	// closed is true after Close.
 	closed atomic.Bool
 
@@ -188,22 +192,31 @@ func Open(o Options) (*Engine, error) {
 	if err := validateTimeline(o.Timeline); err != nil {
 		return nil, err
 	}
+	brokenCtx, cancelBroken := context.WithCancel(context.Background())
 	e := &Engine{
-		path:        o.Dir,
-		fixed:       o.Fixed,
-		group:       o.Group,
-		clock:       o.Clock,
-		timeline:    o.Timeline,
-		acquireStep: o.AcquireStep,
-		releaseStep: o.ReleaseStep,
-		wake:        o.Wake,
-		onStall:     o.OnStall,
-		onBroken:    o.OnBroken,
-		beforeFlush: o.BeforeFlush,
-		afterFlush:  o.AfterFlush,
-		helped:      o.Helped,
-		broken:      make(chan struct{}),
+		path:         o.Dir,
+		fixed:        o.Fixed,
+		group:        o.Group,
+		clock:        o.Clock,
+		timeline:     o.Timeline,
+		acquireStep:  o.AcquireStep,
+		releaseStep:  o.ReleaseStep,
+		wake:         o.Wake,
+		onStall:      o.OnStall,
+		onBroken:     o.OnBroken,
+		beforeFlush:  o.BeforeFlush,
+		afterFlush:   o.AfterFlush,
+		helped:       o.Helped,
+		broken:       make(chan struct{}),
+		brokenCtx:    brokenCtx,
+		cancelBroken: cancelBroken,
 	}
+	openOK := false
+	defer func() {
+		if !openOK {
+			cancelBroken()
+		}
+	}()
 	e.fs = disk.New(o.FS, e.brokenBy)
 	dir, err := manifest.Open(e.fs, o.Dir)
 	if err != nil {
@@ -257,6 +270,7 @@ func Open(o Options) (*Engine, error) {
 		}
 	}
 	e.opened.Store(true)
+	openOK = true
 	return e, nil
 }
 
@@ -266,6 +280,7 @@ func Open(o Options) (*Engine, error) {
 func (e *Engine) brokenBy(err error) {
 	breakRuns(err)
 	close(e.broken)
+	e.cancelBroken()
 	if e.opened.Load() && e.onBroken != nil {
 		e.onBroken(err)
 	}
@@ -671,6 +686,7 @@ func (e *Engine) Close() error {
 	if e.closed.Load() {
 		return ErrClosed
 	}
+	defer e.cancelBroken()
 	err := e.flushAll()
 	moved := e.versions.prepareClose()
 	e.spill.lock()
@@ -681,8 +697,9 @@ func (e *Engine) Close() error {
 }
 
 // flushAll runs the steps until each batch is durable: the flushes, and the
-// steps that the order puts before a flush when level 0 is full. The caller
-// holds e.steps.
+// steps that the order puts before a flush when level 0 is full. Each step
+// acquires its own step slot so releases before AfterFlush do not leave later
+// steps un-gated. The caller holds e.steps.
 func (e *Engine) flushAll() error {
 	for {
 		waits, err := e.versions.prepareFlushAll()
@@ -692,7 +709,14 @@ func (e *Engine) flushAll() error {
 		if !waits {
 			return nil
 		}
-		r, err := e.step(false, anyStep, true, nil)
+		var release func()
+		if e.acquireStep != nil {
+			release = e.acquireStep(true, nil)
+		}
+		r, err := e.step(false, anyStep, true, release)
+		if release != nil {
+			release()
+		}
 		if err != nil {
 			return err
 		}

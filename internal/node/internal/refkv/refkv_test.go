@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -13,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 type fakeGlobal struct {
@@ -204,6 +206,54 @@ func TestSourceCommitSharedReleasesTicketAndOrdersConflicts(t *testing.T) {
 		}, func(context.Context) error { return nil })
 		if err != nil || !ans.SharedConflict || ans.Reason != commitrequest.Conflict || ans.Read != 0 || ans.LSN != 10 {
 			t.Fatalf("shared read precedence = (%+v, %v), want SharedConflict Read=0 LSN=10", ans, err)
+		}
+	})
+}
+
+func TestApplyForwardsTableDeleteRangeElapsed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		start := vc.Freeze().Now
+		ex := backgroundtest.New(t, vc)
+		tl := kv.LiveTimeline{
+			ID:     kv.TimelineID{1},
+			Now:    func() time.Duration { return 15*time.Hour + max(0, vc.Now().Sub(start)) },
+			WakeAt: func(rem time.Duration) time.Time { return vc.Now().Add(max(0, rem)) },
+		}
+		budget := memlimit.NewBudget(0)
+		store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: vc, Timeline: tl, Executor: ex}, fakeGlobal{lsn: 1, catalog: 1}, budget.Reservation())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := store.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		})
+		if err := store.apply(2, logentry.Entry{}, change{mutations: []logentry.Mutation{
+			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
+			logentry.TablePut{Key: []byte("b"), Value: []byte("2")},
+			logentry.TablePut{Key: []byte("c"), Value: []byte("3")},
+		}}); err != nil {
+			t.Fatalf("apply put: %v", err)
+		}
+		if err := store.Flush(); err != nil {
+			t.Fatalf("Flush 1: %v", err)
+		}
+		if err := store.apply(3, logentry.Entry{}, change{mutations: []logentry.Mutation{
+			logentry.TableDeleteRange{Lower: []byte("b"), Upper: []byte("c"), Elapsed: 10 * time.Hour},
+		}}); err != nil {
+			t.Fatalf("apply delete range: %v", err)
+		}
+		if err := store.Flush(); err != nil {
+			t.Fatalf("Flush 2: %v", err)
+		}
+		st, err := store.TableStats()
+		if err != nil {
+			t.Fatalf("TableStats: %v", err)
+		}
+		if st.DeletedDataFiles != 1 || st.DeletedDataOldestAge != 10*time.Hour {
+			t.Fatalf("TableStats after Elapsed=10h delete = %+v, want DeletedDataFiles=1 DeletedDataOldestAge=10h", st)
 		}
 	})
 }

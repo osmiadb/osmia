@@ -107,6 +107,8 @@ type EngineStore struct {
 	stepSlot     *poolStepGate
 	taskWaiter   *stepWaiter
 	activeLease  atomic.Pointer[stepLease]
+	brokenCtx    context.Context
+	cancelBroken context.CancelFunc
 	liveNow      func() time.Duration
 	liveWakeAt   func(remaining time.Duration) time.Time
 
@@ -209,13 +211,22 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	if o.OwnStepSlot {
 		stepSlot = newPoolStepGate()
 	}
+	brokenCtx, cancelBroken := context.WithCancel(context.Background())
+	openOK := false
+	defer func() {
+		if !openOK {
+			cancelBroken()
+		}
+	}()
 	s := &EngineStore{
 		pool: pool, ownsPool: ownsPool,
 		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
-		stepSlot: stepSlot,
-		flush:    newFlushScheduler(fixed.RoomRetryInterval, o.flushPass, o.flushPassEnd),
-		pace:     newUrgentPace(fixed.BackgroundSpeed, pool.pacer),
-		metrics:  newStoreMetrics(o.Clock),
+		stepSlot:     stepSlot,
+		brokenCtx:    brokenCtx,
+		cancelBroken: cancelBroken,
+		flush:        newFlushScheduler(fixed.RoomRetryInterval, o.flushPass, o.flushPassEnd),
+		pace:         newUrgentPace(fixed.BackgroundSpeed, pool.pacer),
+		metrics:      newStoreMetrics(o.Clock),
 	}
 	if live, ok := engineTimeline.(engine.LiveTimeline); ok {
 		s.liveNow = live.Now
@@ -255,6 +266,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	if p, err := e.Plan(); err != nil || p.Kind != engine.StepNone || !p.Rewrite.IsZero() {
 		s.task.Wake()
 	}
+	openOK = true
 	return s, nil
 }
 
@@ -272,6 +284,7 @@ func signal(c chan struct{}) {
 // channel, and ends. It wakes the task, whose failure function calls
 // OnBroken. It does not wait.
 func (s *EngineStore) brokenBy(error) {
+	s.cancelBroken()
 	if s.task != nil {
 		s.task.Wake()
 	}
@@ -303,13 +316,13 @@ func (s *EngineStore) stepFailed(err error) {
 
 // acquireStep acquires a private lease closure without mutating activeLease,
 // so concurrent Engine.help callers can wait and release independently.
-func (s *EngineStore) acquireStep(wait bool, broken <-chan struct{}) func() {
+func (s *EngineStore) acquireStep(wait bool, brokenCtx context.Context) func() {
 	var (
 		l  *stepLease
 		ok bool
 	)
 	if wait {
-		l, ok = s.stepSlot.waitFlush(context.Background(), broken)
+		l, ok = s.stepSlot.waitFlush(context.Background(), brokenCtx)
 	} else {
 		l, ok = s.stepSlot.tryAcquire()
 	}
@@ -481,7 +494,7 @@ func (s *EngineStore) flushSteps(ctx context.Context) (bool, error) {
 		if !p.Frozen {
 			return ran, nil
 		}
-		lease, ok := s.stepSlot.waitFlush(ctx, s.e.Broken())
+		lease, ok := s.stepSlot.waitFlush(ctx, s.brokenCtx)
 		if !ok {
 			return ran, nil
 		}
@@ -752,14 +765,8 @@ func (s *EngineStore) Close() error {
 	s.stepSlot.leaveTask(s.taskWaiter)
 	s.turn.Leave()
 	err = errors.Join(err, s.stage.Stop())
-	if lease, ok := s.stepSlot.waitFlush(context.Background(), nil); ok {
-		s.activeLease.Store(lease)
-		err = errors.Join(err, s.e.Close())
-		s.activeLease.Store(nil)
-		lease.release()
-	} else {
-		err = errors.Join(err, s.e.Close())
-	}
+	err = errors.Join(err, s.e.Close())
+	s.cancelBroken()
 	if s.ownsPool {
 		err = errors.Join(err, s.pool.Close())
 	}

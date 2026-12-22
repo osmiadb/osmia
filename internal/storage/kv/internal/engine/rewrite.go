@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -25,11 +26,14 @@ type rewriteStats struct {
 	// newValueFiles is the number of the new value files.
 	newValueFiles int
 	// The items: read from the slices of the data file, written into the
-	// new files, and dropped: delete marks that no older place needs, and
-	// values shadowed by newer places.
+	// new files, and dropped: delete marks that no older place holds, and
+	// items shadowed by newer places.
 	itemsRead, itemsWritten, marksDropped, itemsShadowed uint64
-	// keptDelete is true when at least one KindDelete survived due to olderHolds.
-	keptDelete bool
+	// keptDelete is true when at least one KindDelete survived because an
+	// older data file actually holds its key. olderMinVerified is the minimum
+	// Verified timestamp across all older data files holding kept-delete keys.
+	keptDelete       bool
+	olderMinVerified opt.Val[time.Time]
 	// cuts are the numbers of the cuts of the new files, by their reason.
 	cuts [cutGap + 1]int
 }
@@ -72,8 +76,8 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 	if !isInspect(e.timeline) {
 		vt := e.versions.nowTime()
 		if stats.keptDelete {
-			if inV, ok := in.file.Verified.Get(); ok && inV.Before(vt) {
-				vt = inV
+			if olderV, ok := stats.olderMinVerified.Get(); ok && olderV.Before(vt) {
+				vt = olderV
 			}
 		}
 		stamp := opt.Some(vt)
@@ -109,9 +113,11 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 
 // writeRewrite reads the items of the slices of the data file in, at the
 // place at in the run r of cur, and writes them into new data files of the
-// generation gen. It drops a delete mark when no slice of a place older than
-// at holds its key: for a run of level 0, the runs of level 0 before it and
-// the levels 1 to 6. It ends the new files as a merge into the same run
+// generation gen. It drops items shadowed by newer places via shadowCursor
+// (keeping shadowed values and value references under the defect port), and
+// drops a delete mark when no older place actually holds its key via
+// olderCursor: for a run of level 0, the runs of level 0 before it and the
+// levels 1 to 6. It ends the new files as a merge into the same run
 // does: at DataFileSizeTarget, before a key when a slice of the run that is
 // not of the data file lies between the key before it and that key, and,
 // for a level from 1 to 5, before a key that would make the file overlap
@@ -146,9 +152,14 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 	}
 	c := &cutter{fixed: &e.fixed, next: next, obstacles: obstacles}
 	out := &outputs{e: e, gen: gen, noFilter: at.level == manifest.NumLevels-1, split: e.splitOf(inline), nextID: cur.NextValueFileID()}
-	sc, err := newShadowCursor(e, cur, at, spanOf(in.slices))
+	span := spanOf(in.slices)
+	sc, err := newShadowCursor(e, cur, at, span)
 	if err != nil {
 		return nil, err
+	}
+	oc, err := newOlderCursor(e, cur, older, span)
+	if err != nil {
+		return nil, base.JoinErr(err, sc.Close())
 	}
 	keepShadowed := testport.Enabled && testport.Defect(testport.KVRewriteKeepsShadowedItem)
 	src := &runIter{e: e, run: only, bounds: allKeys, cache: datafile.PeekCache{}}
@@ -161,7 +172,30 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 				lost = true
 				continue
 			}
-			if !keepShadowed && (it.Kind == base.KindValue || it.Kind == base.KindValueRef) {
+			if it.Kind == base.KindDelete {
+				shadowed, serr := sc.covers(it.Key)
+				if serr != nil {
+					return serr
+				}
+				if shadowed {
+					stats.itemsShadowed++
+					continue
+				}
+				held, minV, oerr := oc.lookup(it.Key)
+				if oerr != nil {
+					return oerr
+				}
+				if !held {
+					stats.marksDropped++
+					continue
+				}
+				stats.keptDelete = true
+				if v, ok := minV.Get(); ok {
+					if prev, has := stats.olderMinVerified.Get(); !has || v.Before(prev) {
+						stats.olderMinVerified = opt.Some(v)
+					}
+				}
+			} else if !keepShadowed && (it.Kind == base.KindValue || it.Kind == base.KindValueRef) {
 				shadowed, serr := sc.covers(it.Key)
 				if serr != nil {
 					return serr
@@ -171,13 +205,6 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 					drops.add(it)
 					continue
 				}
-			}
-			if it.Kind == base.KindDelete {
-				if !olderHolds(cur, older, it.Key) {
-					stats.marksDropped++
-					continue
-				}
-				stats.keptDelete = true
 			}
 			if out.open() {
 				if why := c.before(it.Key, out.size()); why != cutNone {
@@ -199,6 +226,7 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 	}()
 	err = base.JoinErr(err, src.Close())
 	err = base.JoinErr(err, sc.Close())
+	err = base.JoinErr(err, oc.Close())
 	if err == nil {
 		err = out.finishAll()
 	}

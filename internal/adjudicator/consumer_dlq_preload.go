@@ -103,25 +103,47 @@ func (d *consumerDLQ) gatherFreePos(g *kvstage.PreloadGather, c *runConsumer, t 
 	return kvstage.Ready(struct{}{})
 }
 
+// batchEvictLimit bounds the existing DLQ entries a batch of moves can evict:
+// each move gets its own maxConsumerChanges budget, capped by existing.
+func batchEvictLimit(moves int, existing uint64) int {
+	var budget uint64
+	if uint64(moves) > math.MaxUint64/maxConsumerChanges {
+		budget = math.MaxUint64
+	} else {
+		budget = uint64(moves) * maxConsumerChanges
+	}
+	return int(min(budget, existing, uint64(math.MaxInt)))
+}
+
+// evictWindowWant returns the next preload size for a short DLQ window while
+// capping jumps past maxConsumerChanges to doubling.
+func evictWindowWant(w *kvcache.Window, capN int) int {
+	growCap := min(capN, max(maxConsumerChanges, 2*len(w.Base())))
+	return growWindowWant(w, growCap+1)
+}
+
 // gatherHoldWindows queues t's held-position windows for moveMinHeld when
-// releasing up to need DLQ holds.
-func (d *consumerDLQ) gatherHoldWindows(g *kvstage.PreloadGather, t *runCTenant, need int) kvstage.Step[struct{}] {
+// releasing up to dlqNeed DLQ holds and moving up to outNeed out-of-Stream
+// holds.
+func (d *consumerDLQ) gatherHoldWindows(g *kvstage.PreloadGather, t *runCTenant, dlqNeed, outNeed int) kvstage.Step[struct{}] {
 	dlqHeld := t.dlqHeld()
-	d.core.kv.WantWindow(dlqHeld.Span(), need+1)
+	d.core.kv.WantWindow(dlqHeld.Span(), dlqNeed+1)
 	if _, ab, ok := kvstage.Gather(g, d.core.kv.Load(dlqHeld)); !ok && ab.IsFault() {
 		return ab.Into[struct{}]()
 	}
 	outHeld := t.outHeld()
-	d.core.kv.WantWindow(outHeld.Span(), 1)
+	d.core.kv.WantWindow(outHeld.Span(), outNeed+1)
 	if _, ab, ok := kvstage.Gather(g, d.core.kv.Load(outHeld)); !ok && ab.IsFault() {
 		return ab.Into[struct{}]()
 	}
 	return kvstage.Ready(struct{}{})
 }
 
-// prefetchMoves reads the hold keys, ordering-key locks, and (when a DLQ size
-// cap can immediately evict the events) freePos and eviction keys needed by
-// toDLQ for moves. Every missing key is queued into one preload round.
+// prefetchMoves reads the hold keys, ordering-key locks, Queue stream-layer
+// keys (when c.def.IsQueue), and (when a DLQ size cap can immediately evict
+// the events) freePos and eviction keys needed by toDLQ for moves. Missing
+// keys at each layer are gathered together so nested eviction and stream-layer
+// lookups finish in a small constant number of preload rounds.
 func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Step[struct{}] {
 	if len(moves) == 0 {
 		return kvstage.Ready(struct{}{})
@@ -129,14 +151,17 @@ func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Ste
 	maxTenant, hasTenantCap := c.def.DeadLetterMaxSizePerTenant.Get()
 	maxShard, hasShardCap := c.def.DeadLetterMaxSize.Get()
 	checkCaps := !defectOn(defectIgnoresDLQMaxSize) && (hasTenantCap || hasShardCap)
-	var addedByPart map[string]uint64
-	var tenantsByPart map[string]*runCTenant
-	var movesByPart map[string][]dlqMove
+	type tenantMoveInfo struct {
+		t       *runCTenant
+		moves   []dlqMove
+		added   uint64
+		inNeed  int
+		outNeed int
+	}
+	var byPart map[string]*tenantMoveInfo
 	var totalAdded uint64
-	if checkCaps && hasTenantCap {
-		addedByPart = map[string]uint64{}
-		tenantsByPart = map[string]*runCTenant{}
-		movesByPart = map[string][]dlqMove{}
+	if checkCaps || c.def.IsQueue {
+		byPart = map[string]*tenantMoveInfo{}
 	}
 	var g kvstage.PreloadGather
 	for _, m := range moves {
@@ -156,14 +181,89 @@ func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Ste
 				return ab.Into[struct{}]()
 			}
 		}
-		if checkCaps && hasTenantCap {
+		if byPart != nil {
 			part := string(m.t.part)
-			addedByPart[part] = satAdd(addedByPart[part], uint64(m.ev.Size))
-			tenantsByPart[part] = m.t
-			movesByPart[part] = append(movesByPart[part], m)
+			info := byPart[part]
+			if info == nil {
+				info = &tenantMoveInfo{t: m.t}
+				byPart[part] = info
+			}
+			info.moves = append(info.moves, m)
+			info.added = satAdd(info.added, uint64(m.ev.Size))
+			if m.band == consumerkey.BandOutOfStream {
+				info.outNeed++
+			} else {
+				info.inNeed++
+			}
 		}
 		if checkCaps && hasShardCap {
 			totalAdded = satAdd(totalAdded, uint64(m.ev.Size))
+		}
+	}
+	var sortedParts []string
+	if byPart != nil {
+		sortedParts = slices.Sorted(maps.Keys(byPart))
+	}
+	if c.def.IsQueue {
+		if _, ab, ok := d.gatherLookup(&g, streamkey.StreamShardStatsKey(c.def.Stream), nil).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+		if c.def.Limits.IsSchedule {
+			if _, ab, ok := d.gatherLookup(&g, streamkey.ScheduleStateKey(c.id), nil).Unwrap(); !ok {
+				return ab.Into[struct{}]()
+			}
+		}
+		for _, part := range sortedParts {
+			info := byPart[part]
+			if info.inNeed == 0 {
+				continue
+			}
+			unsettled := info.t.unsettled(consumerkey.BandInStream)
+			d.core.kv.WantWindow(unsettled.Span(), info.inNeed+1)
+			if _, ab, ok := kvstage.Gather(&g, d.core.kv.Load(unsettled)); !ok && ab.IsFault() {
+				return ab.Into[struct{}]()
+			}
+			skeys, err := streamkey.NewStreamTenantKeys(c.def.Stream, info.t.tenant)
+			if err != nil {
+				return kvstage.Fault[struct{}](err)
+			}
+			val, ab, ok := kvstage.Gather(&g, d.core.kv.Point(skeys.StatsKey()))
+			if !ok {
+				if ab.IsFault() {
+					return ab.Into[struct{}]()
+				}
+				continue
+			}
+			raw, found := val.Get()
+			if !found {
+				continue
+			}
+			st, err := streamkey.DecodeStreamTenantStats(raw)
+			if err != nil {
+				return kvstage.Fault[struct{}](fmt.Errorf("stream %d: %w", c.def.Stream, err))
+			}
+			if st.ScheduledCount == 0 {
+				continue
+			}
+			schedSpan := skeys.SchedBySeqSpan()
+			d.core.kv.WantWindow(schedSpan, 1)
+			sw := kvcache.NewWindow(schedSpan)
+			if _, ab, ok := kvstage.Gather(&g, d.core.kv.Load(sw)); !ok {
+				if ab.IsFault() {
+					return ab.Into[struct{}]()
+				}
+				continue
+			}
+			if entries := sw.Peek(1); len(entries) > 0 {
+				id, err := streamkey.DecodeStreamEventIDValue(entries[0].Value)
+				if err != nil {
+					return kvstage.Fault[struct{}](fmt.Errorf("stream %d: %w", c.def.Stream, err))
+				}
+				key, err := streamkey.StreamSchedByIDKey(c.def.Stream, info.t.tenant, id)
+				if _, ab, ok := d.gatherLookup(&g, key, err).Unwrap(); !ok {
+					return ab.Into[struct{}]()
+				}
+			}
 		}
 	}
 	if checkCaps {
@@ -182,58 +282,60 @@ func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Ste
 		if hasTenantCap {
 			freePrefetched = map[string]bool{}
 			var targets []dlqEvictTarget
-			for _, part := range slices.Sorted(maps.Keys(tenantsByPart)) {
-				t := tenantsByPart[part]
-				excess, over := bytesOver(t.stats.HeldBytes(), addedByPart[part], maxTenant)
+			var totalTargetDLQ uint64
+			for _, part := range sortedParts {
+				info := byPart[part]
+				excess, over := bytesOver(info.t.stats.HeldBytes(), info.added, maxTenant)
 				if !over {
 					continue
 				}
 				freePrefetched[part] = true
-				for _, m := range movesByPart[part] {
+				for _, m := range info.moves {
 					if _, ab, ok := gatherImmediateEvict(m).Unwrap(); !ok {
 						return ab.Into[struct{}]()
 					}
 				}
-				if _, ab, ok := d.gatherHoldWindows(&g, t, len(movesByPart[part])).Unwrap(); !ok {
+				if _, ab, ok := d.gatherHoldWindows(&g, info.t, len(info.moves), info.outNeed).Unwrap(); !ok {
 					return ab.Into[struct{}]()
 				}
-				if t.stats.DLQCount > 0 {
-					targets = append(targets, dlqEvictTarget{t: t, excess: excess})
-				} else if _, ab, ok := kvstage.Gather(&g, d.core.kv.Load(t.dlq())); !ok && ab.IsFault() {
+				if info.t.stats.DLQCount > 0 {
+					targets = append(targets, dlqEvictTarget{t: info.t, excess: excess})
+					totalTargetDLQ = satAdd(totalTargetDLQ, info.t.stats.DLQCount)
+				} else if _, ab, ok := kvstage.Gather(&g, d.core.kv.Load(info.t.dlq())); !ok && ab.IsFault() {
 					return ab.Into[struct{}]()
 				}
 			}
 			if len(targets) > 0 {
-				if _, ab, ok := kvstage.Gather(&g, d.prefetchTenantEvictions(c, targets, maxConsumerChanges)); !ok && ab.IsFault() {
+				limit := batchEvictLimit(len(moves), totalTargetDLQ)
+				if _, ab, ok := kvstage.Gather(&g, d.prefetchTenantEvictions(c, targets, limit)); !ok && ab.IsFault() {
 					return ab.Into[struct{}]()
 				}
 			}
 		}
 		if hasShardCap {
 			if excess, over := bytesOver(c.meta.HeldBytes(), totalAdded, maxShard); over {
-				seenHold := map[string]bool{}
-				for _, m := range moves {
-					part := string(m.t.part)
+				for _, part := range sortedParts {
 					if freePrefetched[part] {
 						continue
 					}
-					if _, ab, ok := gatherImmediateEvict(m).Unwrap(); !ok {
-						return ab.Into[struct{}]()
-					}
-					if !seenHold[part] {
-						seenHold[part] = true
-						if _, ab, ok := d.gatherHoldWindows(&g, m.t, len(moves)).Unwrap(); !ok {
+					info := byPart[part]
+					for _, m := range info.moves {
+						if _, ab, ok := gatherImmediateEvict(m).Unwrap(); !ok {
 							return ab.Into[struct{}]()
 						}
-						if m.t.stats.DLQCount == 0 {
-							if _, ab, ok := kvstage.Gather(&g, d.core.kv.Load(m.t.dlq())); !ok && ab.IsFault() {
-								return ab.Into[struct{}]()
-							}
+					}
+					if _, ab, ok := d.gatherHoldWindows(&g, info.t, len(info.moves), info.outNeed).Unwrap(); !ok {
+						return ab.Into[struct{}]()
+					}
+					if info.t.stats.DLQCount == 0 {
+						if _, ab, ok := kvstage.Gather(&g, d.core.kv.Load(info.t.dlq())); !ok && ab.IsFault() {
+							return ab.Into[struct{}]()
 						}
 					}
 				}
 				if c.meta.ShardDLQCount > 0 {
-					if _, ab, ok := kvstage.Gather(&g, d.prefetchShardEvictions(c, maxConsumerChanges, opt.None[ids.EpochMicros](), opt.Some(excess))); !ok && ab.IsFault() {
+					limit := batchEvictLimit(len(moves), c.meta.ShardDLQCount)
+					if _, ab, ok := kvstage.Gather(&g, d.prefetchShardEvictions(c, limit, opt.None[ids.EpochMicros](), opt.Some(excess))); !ok && ab.IsFault() {
 						return ab.Into[struct{}]()
 					}
 				}
@@ -250,7 +352,7 @@ func (d *consumerDLQ) prefetchTenantEvictions(c *runConsumer, targets []dlqEvict
 	if len(targets) == 0 || limit <= 0 {
 		return kvstage.Ready(struct{}{})
 	}
-	perTenant := max(1, (limit+len(targets)-1)/len(targets))
+	perTenant := max(1, (min(limit, maxConsumerChanges)+len(targets)-1)/len(targets))
 	var g kvstage.PreloadGather
 	for _, target := range targets {
 		if target.t.stats.DLQCount == 0 {
@@ -297,9 +399,8 @@ func (d *consumerDLQ) prefetchTenantEvictions(c *runConsumer, targets []dlqEvict
 		}
 		remaining -= len(kvs)
 		if dropped < target.excess && remaining > 0 && !w.Complete() && len(raw) < capN {
-			d.core.kv.WantWindow(w.Span(), growWindowWant(w, capN+1))
+			d.core.kv.WantWindow(w.Span(), evictWindowWant(w, capN))
 			kvstage.Gather(&g, kvstage.Missing[struct{}]())
-			break
 		}
 	}
 	return g.Done()
@@ -313,7 +414,12 @@ func (d *consumerDLQ) prefetchShardEvictions(c *runConsumer, limit int, cutoff o
 	if limit <= 0 {
 		return kvstage.Ready(struct{}{})
 	}
-	d.core.kv.WantWindow(c.dlq.age.Span(), limit+1)
+	growAge := func() {
+		base := len(c.dlq.age.Base())
+		next := min(limit+1, max(kvstage.DefaultWindow, 2*base))
+		d.core.kv.WantWindow(c.dlq.age.Span(), max(next, base+1))
+	}
+	d.core.kv.WantWindow(c.dlq.age.Span(), min(limit, maxConsumerChanges)+1)
 	if _, ab, ok := d.core.kv.Load(c.dlq.age).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
@@ -341,12 +447,12 @@ func (d *consumerDLQ) prefetchShardEvictions(c *runConsumer, limit int, cutoff o
 	ageShort := allEligible && !c.dlq.age.Complete() && len(rawAge) < limit
 	if len(eligible) == 0 {
 		if ageShort {
-			d.core.kv.WantWindow(c.dlq.age.Span(), growWindowWant(c.dlq.age, limit+1))
+			growAge()
 			return kvstage.Missing[struct{}]()
 		}
 		return kvstage.Ready(struct{}{})
 	}
-	perTenant := max(1, (limit+len(eligible)-1)/len(eligible))
+	perTenant := max(1, (min(limit, maxConsumerChanges)+len(eligible)-1)/len(eligible))
 	var g kvstage.PreloadGather
 	for i, e := range eligible {
 		t, ab, okT := kvstage.Gather(&g, d.core.ctenant(c, e.tenant))
@@ -450,13 +556,12 @@ func (d *consumerDLQ) prefetchShardEvictions(c *runConsumer, limit int, cutoff o
 			}
 		} else if !cur.complete && count < limit && (!hasTarget || dropped < target) {
 			capN := int(min(uint64(limit), cur.t.stats.DLQCount))
-			d.core.kv.WantWindow(cur.t.dlq().Span(), growWindowWant(cur.t.dlq(), capN+1))
+			d.core.kv.WantWindow(cur.t.dlq().Span(), evictWindowWant(cur.t.dlq(), capN))
 			needMore = true
-			break
 		}
 	}
 	if ageShort && !needMore && count < limit && (!hasTarget || dropped < target) {
-		d.core.kv.WantWindow(c.dlq.age.Span(), growWindowWant(c.dlq.age, limit+1))
+		growAge()
 		needMore = true
 	}
 	for _, part := range slices.Sorted(maps.Keys(pickedByPart)) {
@@ -489,10 +594,12 @@ func (d *consumerDLQ) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitr
 		if err != nil {
 			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 		}
-		if !touchesOldest && t.stats.DLQCount > 0 {
-			if _, _, at, _, err := consumerkey.DecodeConsumerDLQKey(kv.Key); err == nil && at == t.stats.OldestDLQAt {
-				touchesOldest = true
-			}
+		_, _, at, _, err := consumerkey.DecodeConsumerDLQKey(kv.Key)
+		if err != nil {
+			return kvstage.Fault[struct{}](err)
+		}
+		if t.stats.DLQCount > 0 && at == t.stats.OldestDLQAt {
+			touchesOldest = true
 		}
 		key, err := consumerkey.ConsumerHeldPosKey(c.id, t.tenant, consumerkey.HeldByDLQ, rec.Event.Pos)
 		if _, ab, ok := d.gatherLookup(&g, key, err).Unwrap(); !ok {
@@ -507,7 +614,7 @@ func (d *consumerDLQ) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitr
 		}
 	}
 	if need > 0 {
-		if _, ab, ok := d.gatherHoldWindows(&g, t, need).Unwrap(); !ok {
+		if _, ab, ok := d.gatherHoldWindows(&g, t, need, 0).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		if touchesOldest {

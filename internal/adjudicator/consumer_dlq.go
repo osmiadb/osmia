@@ -22,11 +22,20 @@ type consumerDLQ struct {
 	holds *consumerHolds
 }
 
+// dlqEvictPrefetch says whether the caller already ran shard-wide eviction
+// prefetch for the current batch.
+type dlqEvictPrefetch uint8
+
+const (
+	evictPrefetchHere dlqEvictPrefetch = iota
+	evictPrefetchedByBatch
+)
+
 // toDLQ moves the event id of t, a tenant of c, in process in the band b
 // with the record f, to the DLQ of c. The DLQ holds its position: an event
 // of the band out of the Stream holds it already. An event of a Queue
 // leaves the Queue.
-func (d *consumerDLQ) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, reason consumerkey.DeadLetterReason) kvstage.Step[struct{}] {
+func (d *consumerDLQ) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, reason consumerkey.DeadLetterReason, prefetch dlqEvictPrefetch) kvstage.Step[struct{}] {
 	if _, ab, ok := d.core.removeActive(c, t, b, id, f).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
@@ -64,7 +73,7 @@ func (d *consumerDLQ) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.Consume
 		return kvstage.Fault[struct{}](err)
 	}
 	c.counts.deadLettered(reason)
-	return d.enforceDLQLimits(c, t)
+	return d.enforceDLQLimits(c, t, prefetch)
 }
 
 // deadLettered counts one more event that moved to the DLQ for reason.
@@ -85,12 +94,12 @@ func (n *ConsumerCounts) deadLettered(reason consumerkey.DeadLetterReason) {
 // t alone, and then the dead_letter_max_size of the shard, which deletes the
 // oldest events of every tenant. The two delete at most maxConsumerChanges
 // events together.
-func (d *consumerDLQ) enforceDLQLimits(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
+func (d *consumerDLQ) enforceDLQLimits(c *runConsumer, t *runCTenant, prefetch dlqEvictPrefetch) kvstage.Step[struct{}] {
 	n, ab, ok := d.enforceTenantDLQSize(c, t, maxConsumerChanges).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	return d.enforceDLQSize(c, maxConsumerChanges-n)
+	return d.enforceDLQSize(c, maxConsumerChanges-n, prefetch)
 }
 
 // putDeadLetter writes the event id of t, a tenant of c, with the record rec
@@ -293,7 +302,7 @@ func (d *consumerDLQ) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Ke
 // that the limits of the DLQ count (keyspace.ConsumerShardMeta.HeldBytes)
 // fit its dead_letter_max_size, at most limit of them. The events that came
 // back from the DLQ are not settled, so the limit deletes none of them.
-func (d *consumerDLQ) enforceDLQSize(c *runConsumer, limit int) kvstage.Step[struct{}] {
+func (d *consumerDLQ) enforceDLQSize(c *runConsumer, limit int, prefetch dlqEvictPrefetch) kvstage.Step[struct{}] {
 	if defectOn(defectIgnoresDLQMaxSize) {
 		return kvstage.Ready(struct{}{})
 	}
@@ -305,8 +314,10 @@ func (d *consumerDLQ) enforceDLQSize(c *runConsumer, limit int) kvstage.Step[str
 		d.core.setMore(true)
 		return kvstage.Ready(struct{}{})
 	}
-	if _, ab, ok := d.prefetchShardEvictions(c, limit, opt.None[ids.EpochMicros](), opt.Some(c.meta.HeldBytes()-most)).Unwrap(); !ok {
-		return ab.Into[struct{}]()
+	if prefetch == evictPrefetchHere {
+		if _, ab, ok := d.prefetchShardEvictions(c, limit, opt.None[ids.EpochMicros](), opt.Some(c.meta.HeldBytes()-most)).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
 	}
 	over := func() bool {
 		return c.meta.ShardDLQCount > 0 && c.meta.HeldBytes() > most
@@ -605,7 +616,7 @@ func (d *consumerDLQ) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.Step
 	if err := d.putDeadLetter(c, t, ev.EventID, rec); err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	return d.enforceDLQLimits(c, t)
+	return d.enforceDLQLimits(c, t, evictPrefetchHere)
 }
 
 // deleteDLQ deletes the events of op from the DLQ, as one DELETE FROM

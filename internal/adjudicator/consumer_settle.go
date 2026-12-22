@@ -163,11 +163,11 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		return s.settled(c, t, b, f)
 	case commitrequest.SettleTerm:
 		c.counts.Termed++
-		return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterTerm)
+		return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterTerm, evictPrefetchHere)
 	case commitrequest.SettleNak:
 		c.counts.Naked++
 		if f.DeliverCount >= c.def.MaxDeliver {
-			return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDeliver)
+			return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDeliver, evictPrefetchHere)
 		}
 		delay, ok := op.Delay.Get()
 		if !ok {
@@ -181,7 +181,7 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 	case commitrequest.SettleDefer:
 		c.counts.Deferred++
 		if f.DeferCount >= c.def.MaxDefer {
-			return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDefer)
+			return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterMaxDefer, evictPrefetchHere)
 		}
 		f.DeferCount++
 		delay, _ := op.Delay.Get()
@@ -290,7 +290,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 			continue
 		}
 		if f.DeliverCount >= c.def.MaxDeliver {
-			if _, ab, ok := s.dlq.toDLQ(c, t, x.band, x.id, f, consumerkey.DeadLetterMaxDeliver).Unwrap(); !ok {
+			if _, ab, ok := s.dlq.toDLQ(c, t, x.band, x.id, f, consumerkey.DeadLetterMaxDeliver, evictPrefetchedByBatch).Unwrap(); !ok {
 				return ab.Into[struct{}]()
 			}
 			continue
@@ -334,5 +334,5 @@ func (s *consumerSettler) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 	if _, ab, ok := s.dlq.convergeTenantDLQ(c, maxConsumerChanges).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	return s.dlq.enforceDLQSize(c, maxConsumerChanges)
+	return s.dlq.enforceDLQSize(c, maxConsumerChanges, evictPrefetchHere)
 }

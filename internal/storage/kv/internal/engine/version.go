@@ -63,6 +63,12 @@ type versionState struct {
 	// clock gave and of the newest time of the manifest at the open. It
 	// never goes back.
 	now time.Time
+
+	// stepBytesMax holds the manifest-level bound of StepBytesMax, updated on
+	// open and every manifest switch. memStepMax holds the flush bound across
+	// active and frozen memtables, updated on open, Insert, and flush install.
+	stepBytesMax atomic.Int64
+	memStepMax   atomic.Int64
 }
 
 func newVersionState(
@@ -93,6 +99,8 @@ func newVersionState(
 	v.active = v.newMem()
 	v.mu.Lock()
 	v.chargeMemLocked()
+	v.updateLevelStepMaxLocked(initial)
+	v.updateMemStepMaxLocked()
 	v.mu.Unlock()
 	return v
 }
@@ -247,7 +255,11 @@ func (v *versionState) finishInsert(m *mem, seq uint64, applied []byte, hasRange
 			m.onDurable = append(m.onDurable, onDurable)
 		}
 	}
-	return v.freezeIfWantedLocked()
+	froze = v.freezeIfWantedLocked()
+	if ok {
+		v.updateMemStepMaxLocked()
+	}
+	return froze
 }
 
 // endReservation clears writing with no batch inserted and runs any pending
@@ -383,6 +395,8 @@ func (v *versionState) installFlush(next *manifest.State, f *mem) {
 	if !v.freezeIfWantedLocked() {
 		v.chargeMemLocked()
 	}
+	v.updateLevelStepMaxLocked(next)
+	v.updateMemStepMaxLocked()
 	v.mu.Unlock()
 }
 
@@ -396,6 +410,7 @@ func (v *versionState) markReported(seq uint64) {
 func (v *versionState) swapState(next *manifest.State) {
 	v.mu.Lock()
 	v.state = next
+	v.updateLevelStepMaxLocked(next)
 	v.mu.Unlock()
 }
 
@@ -466,10 +481,19 @@ func (v *versionState) holdCopy(dir *manifest.Dir) (*manifest.Copy, error) {
 	return dir.HoldCopy()
 }
 
-func (v *versionState) stepMaxSnapshot() (cur *manifest.State, active, frozen *mem) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.state, v.active, v.frozen
+func (v *versionState) updateLevelStepMaxLocked(cur *manifest.State) {
+	b := v.owner.boundsOf(cur)
+	v.stepBytesMax.Store(max(b.level0, b.pushDown, b.rewrite))
+}
+
+func (v *versionState) updateMemStepMaxLocked() {
+	var most int64
+	for _, m := range []*mem{v.active, v.frozen} {
+		if m != nil {
+			most = max(most, v.owner.bound(boundInput{raw: m.m.RawBytes(), items: m.m.Writes()}, 0))
+		}
+	}
+	v.memStepMax.Store(most)
 }
 
 func (v *versionState) planSnapshot() (cur *manifest.State, frozen bool, err error) {

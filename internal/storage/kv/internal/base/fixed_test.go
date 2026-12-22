@@ -11,7 +11,10 @@ func TestTheReleaseBuildHasTheFixedValuesOfTheList(t *testing.T) {
 	f := LoadFixed(0)
 	if f.MemtableSize != storagefixed.MemtableSize || f.BaseSize != storagefixed.BaseSize ||
 		f.BlockCacheSize != storagefixed.BlockCacheSizeWithoutMemoryLimit ||
-		f.RewriteUrgentAge != storagefixed.RewriteUrgentAge || f.OpenFilesMax != storagefixed.OpenFilesMax {
+		f.RewriteUrgentAge != storagefixed.RewriteUrgentAge ||
+		f.OldVersionRewriteStartAge != storagefixed.OldVersionRewriteStartAge ||
+		f.OldVersionRewriteUrgentAge != storagefixed.OldVersionRewriteUrgentAge ||
+		f.OpenFilesMax != storagefixed.OpenFilesMax {
 		t.Errorf("LoadFixed = %+v, want the values of the list", f)
 	}
 	if f.BaseSize != 4*f.MemtableSize {

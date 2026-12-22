@@ -333,15 +333,7 @@ func cutsIn(s *manifest.State, level int, span base.Range, inputs map[base.FileN
 // this amount. The amount changes with the state and with the writes, so
 // the owner reads it again after them.
 func (e *Engine) StepBytesMax() int64 {
-	cur, active, frozen := e.versions.stepMaxSnapshot()
-	b := e.boundsOf(cur)
-	most := max(b.level0, b.pushDown, b.rewrite)
-	for _, m := range []*mem{active, frozen} {
-		if m != nil {
-			most = max(most, e.bound(boundInput{raw: m.m.RawBytes(), items: m.m.Writes()}, 0))
-		}
-	}
-	return most
+	return max(e.versions.stepBytesMax.Load(), e.versions.memStepMax.Load())
 }
 
 // stepBounds are the bounds of StepBytesMax on the levels of a state, by

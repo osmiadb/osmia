@@ -231,9 +231,10 @@ type Store struct {
 	// once while it is not ready.
 	nextReclaim logentry.LSN
 	// holds holds the LSN of each Hold that is not released.
-	holds    map[*Hold]logentry.LSN
-	closed   bool
-	reported bool
+	holds           map[*Hold]logentry.LSN
+	maxSegmentBytes atomic.Int64
+	closed          bool
+	reported        bool
 }
 
 // noReclaim is the nextReclaim of a Store with nothing to remove.
@@ -423,6 +424,7 @@ func (s *Store) open(roots map[logentry.StreamID]StreamRoot) (*Store, error) {
 		}
 		s.streams[id] = &stream{id: id, dir: filepath.Join(dir, formatNumber(uint64(id))), end: root.End, deleted: *root.Deleted.Clone()}
 	}
+	s.refreshMaxSegmentBytesLocked()
 	return s, nil
 }
 
@@ -694,6 +696,9 @@ func (s *Store) Append(id logentry.StreamID, position logentry.StreamPos, events
 			off += recordSize(ev)
 		}
 		seg.file.size = size
+		if size > s.maxSegmentBytes.Load() {
+			s.maxSegmentBytes.Store(size)
+		}
 		seg.file.records += uint64(n)
 		seg.end += logentry.StreamPos(n)
 		seg.live += uint64(n)
@@ -795,6 +800,9 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 		return nil, err
 	}
 	seg.file.size = segmentHeaderSize
+	if seg.file.size > s.maxSegmentBytes.Load() {
+		s.maxSegmentBytes.Store(seg.file.size)
+	}
 	seg.dirty = true
 	return seg, nil
 }

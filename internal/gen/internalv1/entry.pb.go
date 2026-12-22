@@ -356,9 +356,16 @@ func (x *TableDelete) GetKey() []byte {
 // key up to an upper key. The lower key is in the range, and the upper key is
 // not. The lower key is before the upper key.
 type TableDeleteRange struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Lower         []byte                 `protobuf:"bytes,1,opt,name=lower,proto3" json:"lower,omitempty"`
-	Upper         []byte                 `protobuf:"bytes,2,opt,name=upper,proto3" json:"upper,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Lower []byte                 `protobuf:"bytes,1,opt,name=lower,proto3" json:"lower,omitempty"`
+	Upper []byte                 `protobuf:"bytes,2,opt,name=upper,proto3" json:"upper,omitempty"`
+	// The cumulative uptime elapsed when the range deletion originated, in
+	// nanoseconds, or 0 when unset.
+	//
+	// Skip: an old binary that skips this field applies the same logical
+	// deletion to the KV layer, because the field only carries physical
+	// erasure timing metadata.
+	ElapsedNanos  uint64 `protobuf:"varint,3,opt,name=elapsed_nanos,json=elapsedNanos,proto3" json:"elapsed_nanos,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -405,6 +412,13 @@ func (x *TableDeleteRange) GetUpper() []byte {
 		return x.Upper
 	}
 	return nil
+}
+
+func (x *TableDeleteRange) GetElapsedNanos() uint64 {
+	if x != nil {
+		return x.ElapsedNanos
+	}
+	return 0
 }
 
 // StreamAppend adds events to a stream of the Stream layer, at a fixed
@@ -483,7 +497,14 @@ type StreamDelete struct {
 	Drop bool `protobuf:"varint,2,opt,name=drop,proto3" json:"drop,omitempty"`
 	// The positions of the events that the stream loses, in increasing
 	// order. The ranges do not overlap and do not touch.
-	Ranges        []*StreamPositionRange `protobuf:"bytes,3,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	Ranges []*StreamPositionRange `protobuf:"bytes,3,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	// Whether the deleted events require physical erasure within the
+	// range-delete erasure bound.
+	//
+	// Skip: an old binary that skips this field applies the same logical
+	// deletion to the Stream layer, because the field only marks physical
+	// erasure urgency.
+	Erase         bool `protobuf:"varint,4,opt,name=erase,proto3" json:"erase,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -537,6 +558,13 @@ func (x *StreamDelete) GetRanges() []*StreamPositionRange {
 		return x.Ranges
 	}
 	return nil
+}
+
+func (x *StreamDelete) GetErase() bool {
+	if x != nil {
+		return x.Erase
+	}
+	return false
 }
 
 // StreamPositionRange is the positions from start up to end. start is in the
@@ -616,18 +644,20 @@ const file_internal_v1_entry_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\"\x1f\n" +
 	"\vTableDelete\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\fR\x03key\">\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\"c\n" +
 	"\x10TableDeleteRange\x12\x14\n" +
 	"\x05lower\x18\x01 \x01(\fR\x05lower\x12\x14\n" +
-	"\x05upper\x18\x02 \x01(\fR\x05upper\"_\n" +
+	"\x05upper\x18\x02 \x01(\fR\x05upper\x12#\n" +
+	"\relapsed_nanos\x18\x03 \x01(\x04R\felapsedNanos\"_\n" +
 	"\fStreamAppend\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12\x1a\n" +
 	"\bposition\x18\x02 \x01(\x04R\bposition\x12\x16\n" +
-	"\x06events\x18\x03 \x03(\fR\x06events\"y\n" +
+	"\x06events\x18\x03 \x03(\fR\x06events\"\x8f\x01\n" +
 	"\fStreamDelete\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12\x12\n" +
 	"\x04drop\x18\x02 \x01(\bR\x04drop\x128\n" +
-	"\x06ranges\x18\x03 \x03(\v2 .internal.v1.StreamPositionRangeR\x06ranges\"=\n" +
+	"\x06ranges\x18\x03 \x03(\v2 .internal.v1.StreamPositionRangeR\x06ranges\x12\x14\n" +
+	"\x05erase\x18\x04 \x01(\bR\x05erase\"=\n" +
 	"\x13StreamPositionRange\x12\x14\n" +
 	"\x05start\x18\x01 \x01(\x04R\x05start\x12\x10\n" +
 	"\x03end\x18\x02 \x01(\x04R\x03endB\x9c\x01\n" +

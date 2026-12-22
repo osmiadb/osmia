@@ -1,8 +1,10 @@
 package logentry_test
 
 import (
+	"math"
 	"reflect"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -33,9 +35,9 @@ func FuzzDecodeEntry(f *testing.F) {
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("k1"), Value: []byte("v1")},
 			logentry.TableDelete{Key: []byte("k2")},
-			logentry.TableDeleteRange{Lower: []byte("a"), Upper: []byte("z")},
+			logentry.TableDeleteRange{Lower: []byte("a"), Upper: []byte("z"), Elapsed: 42 * time.Second},
 			logentry.StreamAppend{Stream: 7, Position: 0, Events: [][]byte{[]byte("e0"), {}}},
-			logentry.StreamDelete{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}, {Start: 2, End: 5}}},
+			logentry.StreamDelete{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}, {Start: 2, End: 5}}, Erase: true},
 			logentry.StreamDelete{Stream: 8, Drop: true},
 		},
 	})
@@ -59,6 +61,12 @@ func FuzzDecodeEntry(f *testing.F) {
 		LeaderTime: timestamppb.New(t0),
 		Effects: []*internalv1.Effect{
 			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: []byte("z"), Upper: []byte("a")}}},
+		},
+	}))
+	f.Add(marshalF(f, &internalv1.Entry{
+		LeaderTime: timestamppb.New(t0),
+		Effects: []*internalv1.Effect{
+			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: []byte("a"), Upper: []byte("z"), ElapsedNanos: math.MaxInt64 + 1}}},
 		},
 	}))
 

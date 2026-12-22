@@ -62,6 +62,9 @@ func TestStoreApplyOrderWaitAndClose(t *testing.T) {
 		if got := store.Root(); got.Published != 5 || got.Catalog != 2 {
 			t.Fatalf("initial Root = %+v, want Published=5 Catalog=2", got)
 		}
+		if got, want := store.StepBytesMax(), store.store.StepBytesMax(); got <= 0 || got != want {
+			t.Fatalf("StepBytesMax = %d, want positive match with store (%d)", got, want)
+		}
 
 		// Out-of-order LSN must be rejected without advancing Root.
 		if err := store.apply(7, logentry.Entry{}, change{}); err == nil {

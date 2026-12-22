@@ -67,6 +67,7 @@ type Config struct {
 	Amount        int64
 	Interval      time.Duration
 	PendingBytes  func() int64
+	SaveUptime    func() error
 	FlushRef      func() error
 	Shards        []Shard
 	StopOnFailure func(error)
@@ -79,6 +80,7 @@ type Checkpointer struct {
 	amount       int64
 	interval     time.Duration
 	pendingBytes func() int64
+	saveUptime   func() error
 	flushRef     func() error
 	shards       []Shard
 
@@ -97,6 +99,7 @@ func New(cfg Config) *Checkpointer {
 		amount:       cfg.Amount,
 		interval:     cfg.Interval,
 		pendingBytes: cfg.PendingBytes,
+		saveUptime:   cfg.SaveUptime,
 		flushRef:     cfg.FlushRef,
 		shards:       shards,
 		turn:         make(chan struct{}, 1),
@@ -175,6 +178,12 @@ func (c *Checkpointer) Checkpoint() error {
 	c.dueMu.Lock()
 	c.dueAt = time.Time{}
 	c.dueMu.Unlock()
+
+	if c.saveUptime != nil {
+		if err := c.saveUptime(); err != nil {
+			return fmt.Errorf("save uptime before checkpoint: %w", err)
+		}
+	}
 
 	flushed := make([]logentry.LSN, len(c.shards))
 	errs := make([]error, len(c.shards))

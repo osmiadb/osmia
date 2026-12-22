@@ -2,6 +2,7 @@ package logentry_test
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -37,8 +38,12 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 		{"every kind of mutation", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("k1"), Value: []byte("v1")},
 			logentry.TableDelete{Key: []byte("k2")},
-			logentry.TableDeleteRange{Lower: []byte("k3"), Upper: []byte("k4")},
+			logentry.TableDeleteRange{Lower: []byte("k3"), Upper: []byte("k4"), Elapsed: 15 * time.Minute},
 			logentry.StreamAppend{Stream: 7, Position: 3, Events: [][]byte{[]byte("e1"), []byte("e2")}},
+			logentry.StreamDelete{Stream: 7, Ranges: []logentry.StreamPosRange{{Start: 0, End: 2}}, Erase: true},
+		}}},
+		{"range deletion with max elapsed duration", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{
+			logentry.TableDeleteRange{Lower: []byte("a"), Upper: []byte("b"), Elapsed: time.Duration(math.MaxInt64)},
 		}}},
 		{"with catalog version and shard map epoch", logentry.Entry{
 			LeaderTime:     t0,
@@ -90,6 +95,7 @@ func TestEncodeEntryRefusesAnEntryThatItCannotEncode(t *testing.T) {
 		{"a range deletion whose lower key is its upper key", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("k"), Upper: []byte("k")}}}},
 		{"a range deletion whose lower key is after its upper key", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("l"), Upper: []byte("k")}}}},
 		{"a range deletion with no upper key", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("k")}}}},
+		{"a range deletion with negative elapsed duration", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("a"), Upper: []byte("b"), Elapsed: -time.Nanosecond}}}},
 		{"a leader time before the year 1", logentry.Entry{LeaderTime: time.Date(0, 12, 31, 23, 59, 59, 0, time.UTC)}},
 		{"a leader time after the year 9999", logentry.Entry{LeaderTime: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}},
 	}
@@ -179,6 +185,12 @@ func TestDecodeEntryRefusesDataThatIsNotAnEntryOfThisBuild(t *testing.T) {
 			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{}}},
 		}}),
 		want: "not before the upper key",
+	}, {
+		name: "a range deletion with elapsed_nanos above max int64",
+		data: marshal(t, &internalv1.Entry{LeaderTime: ts, Effects: []*internalv1.Effect{
+			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: []byte("a"), Upper: []byte("b"), ElapsedNanos: math.MaxInt64 + 1}}},
+		}}),
+		want: "elapsed_nanos",
 	}}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

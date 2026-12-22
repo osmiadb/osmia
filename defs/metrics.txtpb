@@ -646,6 +646,12 @@ metrics {
   description: "The age of the oldest purge or truncate whose rows a `.cpart` file still holds, or 0 when no file holds such rows"
   nodes: METRIC_NODES_ALL
 }
+metrics {
+  name: "osmia_storage_unverified_oldest_age_seconds"
+  type: METRIC_TYPE_GAUGE
+  description: "The age since the oldest verification time of a data file or a value file of the storage engine, or 0 when there is no file"
+  nodes: METRIC_NODES_ALL
+}
 retired: "osmia_deleted_ranges_waiting"
 retired: "osmia_settle_failures_total"
 retired: "osmia_stream_events"

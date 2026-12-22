@@ -12,6 +12,7 @@ var nodeComponents = map[string]Component{
 			"node/internal/refkv",
 			"node/internal/shardcommit",
 			"node/internal/streamupkeep",
+			"node/internal/uptime",
 			"outbox",
 			"queryprocessor",
 			"queryprocessor/access/codec",
@@ -49,6 +50,11 @@ var nodeComponents = map[string]Component{
 	"node/internal/shardcommit": {
 		MayUse: []string{
 			"commitrequest",
+			"format/logentry",
+		},
+	},
+	"node/internal/uptime": {
+		MayUse: []string{
 			"format/logentry",
 		},
 	},

@@ -140,3 +140,15 @@ values {
   amount: 1
   unit: UNIT_SECONDS
 }
+values {
+  name: "old_version_rewrite_start_age"
+  description: "The time to start a rewrite of a file for its old versions"
+  amount: 144
+  unit: UNIT_HOURS
+}
+values {
+  name: "old_version_rewrite_urgent_age"
+  description: "The urgent time to rewrite a file for its old versions"
+  amount: 160
+  unit: UNIT_HOURS
+}

@@ -78,6 +78,7 @@ var registry = []Entry{
 	{Name: IdempotencyKeyWait, GoIdent: "IdempotencyKeyWait", Kind: PortDiskFault, Description: "A request with an idempotency key that another transaction holds blocks before it waits for that transaction, while the fault is on"},
 	{Name: BatchHoldAll, GoIdent: "BatchHoldAll", Kind: PortDiskFault, Description: "Each batch waits after its reads and before the check of its conflicts, as batches whose reads are slow would"},
 	{Name: OutboxAckHold, GoIdent: "OutboxAckHold", Kind: PortDiskFault, Description: "The delivery of the outboxes waits after the receiver stored a group of events of `EMIT ASYNC INTO` and before the sender removes them from its outbox, while the fault is on, as a sender whose disk stalls there would"},
+	{Name: DiskSpace, GoIdent: "DiskSpace", Kind: PortDiskFault, Description: "Controls simulated free space and capacity limits on the data directory through the space control request"},
 	{Name: ServeTwice, GoIdent: "ServeTwice", Kind: PortDefect, Description: "The server begins to serve a second time after it began to serve"},
 	{Name: InternalError, GoIdent: "InternalError", Kind: PortDefect, Description: "Each request fails with an `INTERNAL` error, as a defect in a handler would"},
 	{Name: ErrorAtSizeLimit, GoIdent: "ErrorAtSizeLimit", Kind: PortDefect, Description: "Each request fails with an error whose message and metadata have exactly the largest size"},

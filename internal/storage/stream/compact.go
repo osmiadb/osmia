@@ -140,6 +140,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 		st.segments = kept
 	}
 	if removed {
+		s.refreshMaxSegmentBytesLocked()
 		if err := s.sync(); err != nil {
 			return nil, s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(err)))
 		}
@@ -343,6 +344,7 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 	testport.Scene(sceneSegmentCompacted)
 	seg := job.seg
 	seg.prev, seg.file = seg.file, next
+	s.refreshMaxSegmentBytesLocked()
 	s.mayReclaim(next.compacted)
 	if seg.compactable() {
 		// Deletions during the compaction made the new file compactable.

@@ -72,6 +72,7 @@ func TestSetDueAndCheckpointReArmsWhenCommittedAheadOfSaved(t *testing.T) {
 			Amount:       100,
 			Interval:     30 * time.Minute,
 			PendingBytes: func() int64 { return 42 },
+			SaveUptime:   func() error { return nil },
 			FlushRef: func() error {
 				refFlushed++
 				return nil
@@ -146,6 +147,7 @@ func TestAfterApplyTriggersCheckpointAtAmount(t *testing.T) {
 			Amount:        100,
 			Interval:      30 * time.Minute,
 			PendingBytes:  func() int64 { return pending },
+			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -197,6 +199,7 @@ func TestSetDueImmediatelyAfterNewWakesTask(t *testing.T) {
 			Amount:        100,
 			Interval:      time.Minute,
 			PendingBytes:  func() int64 { return 0 },
+			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -239,6 +242,7 @@ func TestAcquireSerializesWithCheckpoint(t *testing.T) {
 			Amount:        100,
 			Interval:      30 * time.Minute,
 			PendingBytes:  func() int64 { return 0 },
+			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },

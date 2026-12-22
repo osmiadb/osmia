@@ -55,8 +55,13 @@
 //	{"op":"threshold","on":true}                     {}
 //	{"op":"clock","name":"os_clock","set":"2100-01-01T00:00:00Z"} {"now":"2100-01-01T00:00:00Z"}
 //	{"op":"clock","name":"os_clock","advance":"5m"}  {"now":"2100-01-01T00:05:00Z"}
+//	{"op":"space","name":"disk_space","mode":"avail","avail_bytes":1024} {"avail_bytes":1024,"used_bytes":0,"now":"2100-01-01T00:05:00Z","space_gen":1}
+//	{"op":"space","name":"disk_space","mode":"cap","cap_bytes":4096,"enospc":true} {"avail_bytes":4096,"used_bytes":0,"now":"2100-01-01T00:05:00Z","space_gen":2}
+//	{"op":"space","name":"disk_space","mode":"clear"} {"avail_bytes":0,"used_bytes":0,"now":"2100-01-01T00:05:00Z","space_gen":3}
 //	{"op":"resume"}                                  {}
 package testport
+
+import "time"
 
 // ControlEnv names the environment variable that holds the path of the Unix
 // domain socket of the control connection.
@@ -70,3 +75,28 @@ const (
 	Clock   FaultKind = "clock"
 	Network FaultKind = "network"
 )
+
+// DiskSpaceMode selects the simulated disk-space mode of a space control request.
+type DiskSpaceMode string
+
+const (
+	DiskSpaceAvail DiskSpaceMode = "avail"
+	DiskSpaceCap   DiskSpaceMode = "cap"
+	DiskSpaceClear DiskSpaceMode = "clear"
+)
+
+// DiskSpaceRequest describes a simulated disk-space transition.
+type DiskSpaceRequest struct {
+	Mode       DiskSpaceMode
+	AvailBytes uint64
+	CapBytes   uint64
+	ENOSPC     bool
+}
+
+// DiskSpaceReply reports the effective simulated disk-space state and the
+// server clock reading at the time of the transition.
+type DiskSpaceReply struct {
+	AvailBytes uint64
+	UsedBytes  uint64
+	Now        time.Time
+}

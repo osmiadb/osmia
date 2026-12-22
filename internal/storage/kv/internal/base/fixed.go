@@ -12,29 +12,31 @@ import (
 // a speed is in bytes for each second. The storage engine reads them once,
 // with LoadFixed, when it opens.
 type Fixed struct {
-	MemtableSize              int64
-	MemtableRangeDeletionsMax int64
-	DataFileSizeTarget        int64
-	DataBlockSizeTarget       int64
-	BaseSize                  int64
-	LevelMultiplier           int64
-	Level0RunsMax             int64
-	Level0MergeRuns           int64
-	OverlapMax                int64
-	DataFileSlicesMax         int64
-	ExtraSlicesMax            int64
-	LargeValueThreshold       int64
-	ValueSplitMin             int64
-	ValueFileSizeTarget       int64
-	ValueChunkSize            int64
-	RewriteStartAge           time.Duration
-	RewriteUrgentAge          time.Duration
-	SyncInterval              int64
-	BackgroundSpeed           int64
-	PinnedMemtableMemoryMax   int64
-	BlockCacheSize            int64
-	OpenFilesMax              int64
-	RoomRetryInterval         time.Duration
+	MemtableSize               int64
+	MemtableRangeDeletionsMax  int64
+	DataFileSizeTarget         int64
+	DataBlockSizeTarget        int64
+	BaseSize                   int64
+	LevelMultiplier            int64
+	Level0RunsMax              int64
+	Level0MergeRuns            int64
+	OverlapMax                 int64
+	DataFileSlicesMax          int64
+	ExtraSlicesMax             int64
+	LargeValueThreshold        int64
+	ValueSplitMin              int64
+	ValueFileSizeTarget        int64
+	ValueChunkSize             int64
+	RewriteStartAge            time.Duration
+	RewriteUrgentAge           time.Duration
+	OldVersionRewriteStartAge  time.Duration
+	OldVersionRewriteUrgentAge time.Duration
+	SyncInterval               int64
+	BackgroundSpeed            int64
+	PinnedMemtableMemoryMax    int64
+	BlockCacheSize             int64
+	OpenFilesMax               int64
+	RoomRetryInterval          time.Duration
 }
 
 // LoadFixed returns the fixed values. memoryBudget is the memory that the
@@ -61,29 +63,31 @@ func LoadFixed(memoryBudget int64) Fixed {
 		cache = memoryBudget / storagefixed.BlockCacheSizeMemoryLimitDivisor
 	}
 	return Fixed{
-		MemtableSize:              small(storagefixed.MemtableSize, 12<<10),
-		MemtableRangeDeletionsMax: small(storagefixed.MemtableRangeDeletionsMax, 4),
-		DataFileSizeTarget:        small(storagefixed.DataFileSizeTarget, 16<<10),
-		DataBlockSizeTarget:       small(storagefixed.DataBlockSizeTarget, 256),
-		BaseSize:                  small(storagefixed.BaseSize, 48<<10),
-		LevelMultiplier:           storagefixed.LevelMultiplier,
-		Level0RunsMax:             storagefixed.Level0RunsMax,
-		Level0MergeRuns:           storagefixed.Level0MergeRuns,
-		OverlapMax:                small(storagefixed.OverlapMax, 160<<10),
-		DataFileSlicesMax:         storagefixed.DataFileSlicesMax,
-		ExtraSlicesMax:            small(storagefixed.ExtraSlicesMax, 64),
-		LargeValueThreshold:       LargeValueThreshold(),
-		ValueSplitMin:             small(storagefixed.ValueSplitMin, 2<<10),
-		ValueFileSizeTarget:       small(storagefixed.ValueFileSizeTarget, 64<<10),
-		ValueChunkSize:            small(storagefixed.ValueChunkSize, 1<<10),
-		RewriteStartAge:           storagefixed.RewriteStartAge,
-		RewriteUrgentAge:          storagefixed.RewriteUrgentAge,
-		SyncInterval:              small(storagefixed.SyncInterval, 4<<10),
-		BackgroundSpeed:           storagefixed.BackgroundSpeed,
-		PinnedMemtableMemoryMax:   small(storagefixed.PinnedMemtableMemoryMax, 256<<10),
-		BlockCacheSize:            small(cache, 64<<10),
-		OpenFilesMax:              small(storagefixed.OpenFilesMax, 8),
-		RoomRetryInterval:         storagefixed.RoomRetryInterval,
+		MemtableSize:               small(storagefixed.MemtableSize, 12<<10),
+		MemtableRangeDeletionsMax:  small(storagefixed.MemtableRangeDeletionsMax, 4),
+		DataFileSizeTarget:         small(storagefixed.DataFileSizeTarget, 16<<10),
+		DataBlockSizeTarget:        small(storagefixed.DataBlockSizeTarget, 256),
+		BaseSize:                   small(storagefixed.BaseSize, 48<<10),
+		LevelMultiplier:            storagefixed.LevelMultiplier,
+		Level0RunsMax:              storagefixed.Level0RunsMax,
+		Level0MergeRuns:            storagefixed.Level0MergeRuns,
+		OverlapMax:                 small(storagefixed.OverlapMax, 160<<10),
+		DataFileSlicesMax:          storagefixed.DataFileSlicesMax,
+		ExtraSlicesMax:             small(storagefixed.ExtraSlicesMax, 64),
+		LargeValueThreshold:        LargeValueThreshold(),
+		ValueSplitMin:              small(storagefixed.ValueSplitMin, 2<<10),
+		ValueFileSizeTarget:        small(storagefixed.ValueFileSizeTarget, 64<<10),
+		ValueChunkSize:             small(storagefixed.ValueChunkSize, 1<<10),
+		RewriteStartAge:            storagefixed.RewriteStartAge,
+		RewriteUrgentAge:           storagefixed.RewriteUrgentAge,
+		OldVersionRewriteStartAge:  storagefixed.OldVersionRewriteStartAge,
+		OldVersionRewriteUrgentAge: storagefixed.OldVersionRewriteUrgentAge,
+		SyncInterval:               small(storagefixed.SyncInterval, 4<<10),
+		BackgroundSpeed:            storagefixed.BackgroundSpeed,
+		PinnedMemtableMemoryMax:    small(storagefixed.PinnedMemtableMemoryMax, 256<<10),
+		BlockCacheSize:             small(cache, 64<<10),
+		OpenFilesMax:               small(storagefixed.OpenFilesMax, 8),
+		RoomRetryInterval:          storagefixed.RoomRetryInterval,
 	}
 }
 

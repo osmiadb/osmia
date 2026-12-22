@@ -18,16 +18,76 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
+const sceneOutboxUpkeepQuiet = "outbox_upkeep_quiet"
+
+// outboxClock tracks the stopped os_clock of a test-only server so every
+// advance keeps the test's virtual timestamp exact.
+type outboxClock struct {
+	control func(string)
+	ask     func(string) map[string]any
+	t0      time.Time
+	now     time.Time
+}
+
+func (c *outboxClock) offset() time.Duration {
+	return c.now.Sub(c.t0)
+}
+
+func (c *outboxClock) step(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	advanceClock(c.control, d)
+	c.now = c.now.Add(d)
+}
+
+func (c *outboxClock) stepToward(d time.Duration, limit time.Time) {
+	if !c.now.Before(limit) {
+		return
+	}
+	c.step(min(d, limit.Sub(c.now)))
+}
+
+func (c *outboxClock) upkeepQuietCount(t *testing.T) float64 {
+	t.Helper()
+	n, ok := c.ask(`{"op":"scene","name":"` + sceneOutboxUpkeepQuiet + `"}`)["count"].(float64)
+	if !ok {
+		t.Fatalf("the scene request for %s got no count", sceneOutboxUpkeepQuiet)
+	}
+	return n
+}
+
+func (c *outboxClock) awaitUpkeepAt(t *testing.T, target, maxAt time.Time) {
+	t.Helper()
+	before := c.upkeepQuietCount(t)
+	c.step(target.Sub(c.now))
+	if !procrunner.Until(processLimit, func() bool {
+		if c.upkeepQuietCount(t) > before {
+			return true
+		}
+		c.stepToward(time.Second, maxAt)
+		procrunner.WaitWallClockAdvance(t, 200*time.Millisecond)
+		return false
+	}) {
+		t.Fatalf("outbox upkeep did not reach quiet after %s (offset %s)", target.Sub(c.t0), c.offset())
+	}
+}
+
 // startOutboxErasureServer starts a durable test-only server with default
 // thresholds (so large values > 16 KiB split into .value files) and os_clock
 // stopped at clockStart.
-func startOutboxErasureServer(t *testing.T, dir string) (*osmiaServer, func(string)) {
+func startOutboxErasureServer(t *testing.T, dir string) (*osmiaServer, *outboxClock) {
 	t.Helper()
+	t0, err := time.Parse(time.RFC3339, clockStart)
+	if err != nil {
+		t.Fatalf("parse clockStart %q: %v", clockStart, err)
+	}
 	recordServerConfig(t, configSingleNode)
-	p, control := startControlled(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+	p, ask := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+	control := func(req string) { ask(req) }
 	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
 	control(`{"op":"resume"}`)
-	return awaitServer(t, p), control
+	return awaitServer(t, p), &outboxClock{control: control, ask: ask, t0: t0, now: t0}
 }
 
 // collectOutboxScanFiles reads wal/, ref_kv/, and shards/*/{kv,streams}/,
@@ -134,7 +194,7 @@ func parseReturnedUUIDBytes(t *testing.T, step *osmiav1.StepResult) []byte {
 func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 	parallel(t)
 	dir := t.TempDir()
-	s, control := startOutboxErasureServer(t, dir)
+	s, clk := startOutboxErasureServer(t, dir)
 	cl := newClient(t, s, entryGRPC)
 
 	cl.execDDL(t,
@@ -180,14 +240,14 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 	}
 
 	// Flush hour-0 dead events to KV .data and .value files (00:31).
-	advanceClock(control, 31*time.Minute)
+	clk.step(31 * time.Minute)
 	if !procrunner.Until(processLimit, func() bool {
-		advanceClock(control, time.Second)
 		dataHits := findByteMarkers(collectOutboxScanFiles(t, dir, ".data"), dataMarkers)
 		valHits := findByteMarkers(collectOutboxScanFiles(t, dir, ".value"), valueMarkers)
 		if len(dataHits) > 0 && len(valHits) > 0 {
 			return true
 		}
+		clk.step(time.Second)
 		procrunner.WaitWallClockAdvance(t, 200*time.Millisecond)
 		return false
 	}) {
@@ -202,6 +262,7 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 		return len(outboxRows(t, cl)) == 0
 	})
 	cl.execDDL(t, sqlStep("DROP STREAM q_gap"))
+	deletedAt := clk.now
 
 	// Pause and emit 300 live events to q_live (object ID > q_gap) in the same
 	// hour 0. Because OutboxPayloadKey orders by (hour, src, dst, target, pos),
@@ -221,13 +282,14 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 		cl.emitIn(t, "snd", steps...)
 	}
 
-	// Advance to 01:02 (31m after ack/retire, < 1h): checkpoint flushes
-	// retired_dedup into .data, reclaims the dropped q_gap stream dirs, and
-	// truncates old WAL segments.
-	advanceClock(control, 31*time.Minute)
+	// Advance to 01:02 (31m after ack/retire, < 1h from deletion): checkpoint
+	// flushes retired_dedup into .data, reclaims the dropped q_gap stream dirs,
+	// and truncates old WAL segments.
+	walDeadline := deletedAt.Add(time.Hour)
+	walTickCap := walDeadline.Add(-time.Second)
+	clk.step(31 * time.Minute)
 	var lastRet, lastWal []string
 	if !procrunner.Until(30*time.Second, func() bool {
-		advanceClock(control, time.Second)
 		retHits := findByteMarkers(collectOutboxScanFiles(t, dir, ".data"), retiredMarkers)
 		var walHits []string
 		walFiles := collectOutboxScanFiles(t, dir, ".wal")
@@ -238,6 +300,7 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 		if len(retHits) > 0 && len(walHits) == 0 {
 			return true
 		}
+		clk.stepToward(time.Second, walTickCap)
 		procrunner.WaitWallClockAdvance(t, 200*time.Millisecond)
 		return false
 	}) {
@@ -246,7 +309,12 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 			walNames = append(walNames, filepath.Base(p))
 		}
 		slices.Sort(walNames)
-		t.Fatalf("expected retired_dedup canaries in .data and dead canaries absent from wal/ within < 1h: ret=%d walFiles=%v walHits=%v", len(lastRet), walNames, lastWal)
+		t.Fatalf("expected retired_dedup canaries in .data and dead canaries absent from wal/ within < 1h of deletion: offset=%s fromDeletion=%s ret=%d walFiles=%v walHits=%v",
+			clk.offset(), clk.now.Sub(deletedAt), len(lastRet), walNames, lastWal)
+	}
+	if !clk.now.Before(walDeadline) {
+		t.Fatalf("dead canaries cleared wal/ at +%s from deletion (offset %s), want < 1h",
+			clk.now.Sub(deletedAt), clk.offset())
 	}
 
 	// Enter DISK_FULL first so delivery immediately hits the receiver DISK_FULL
@@ -256,7 +324,7 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 		t.Fatal("osmia_disk_write_stop_bytes = 0 on durable server")
 	}
 	fullAvail := stopBytes / 2
-	control(fmt.Sprintf(`{"op":"space","name":"disk_space","mode":"avail","avail_bytes":%d}`, fullAvail))
+	clk.control(fmt.Sprintf(`{"op":"space","name":"disk_space","mode":"avail","avail_bytes":%d}`, fullAvail))
 	controlled(t, cl, "RESUME OUTBOX", true)
 
 	// Confirm receiver DISK_FULL holds all 300 pending groups with DISK_FULL.
@@ -264,24 +332,29 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 		return outboxDiskFullCount(t, cl) == groups
 	})
 
-	// Advance through partial-hour sweep (02:05), retired_dedup sweep (03:05),
-	// KV urgent rewrites (20:10, 22:10), checkpoint (22:45), and snapshot hold
-	// expiry (23:50 < 24h) while staying in DISK_FULL with zero client writes.
-	for _, step := range []time.Duration{
-		time.Hour + 3*time.Minute,    // ~02:05
-		time.Hour,                    // ~03:05
-		17*time.Hour + 5*time.Minute, // ~20:10
-		2 * time.Hour,                // ~22:10
-		35 * time.Minute,             // ~22:45
-		65 * time.Minute,             // ~23:50 (< 24h)
-	} {
-		advanceClock(control, step)
-		procrunner.WaitWallClockAdvance(t, 100*time.Millisecond)
-	}
+	// Let outbox upkeep finish partial-hour outbox_payload sweep (02:05) and
+	// retired_dedup sweep (03:05) before pacing forward so RangeDeleted is
+	// anchored early under CPU load.
+	clk.awaitUpkeepAt(t, clk.t0.Add(2*time.Hour+5*time.Minute), clk.t0.Add(2*time.Hour+20*time.Minute))
+	clk.awaitUpkeepAt(t, clk.t0.Add(3*time.Hour+5*time.Minute), clk.t0.Add(3*time.Hour+20*time.Minute))
 
+	// Pace virtual time in bounded 15m steps up to 23:55 (and 1s ticks up to
+	// 23:59, strictly < 24h) so outbox upkeep, KV urgent rewrites, and periodic
+	// 30m checkpoints all run across the < 24h window under DISK_FULL with zero
+	// later client writes.
+	const (
+		erasureStep     = 15 * time.Minute
+		erasureTick     = time.Second
+		erasureWait     = 200 * time.Millisecond
+		erasureStepCap  = 23*time.Hour + 55*time.Minute
+		erasureHardCap  = 23*time.Hour + 59*time.Minute
+		erasureDeadline = 24 * time.Hour
+	)
+	stepCap := clk.t0.Add(erasureStepCap)
+	hardCap := clk.t0.Add(erasureHardCap)
+	deadline := clk.t0.Add(erasureDeadline)
 	var dataHits, valHits, retHits []string
 	if !procrunner.Until(processLimit, func() bool {
-		advanceClock(control, time.Second)
 		files := collectOutboxScanFiles(t, dir)
 		dataHits = findByteMarkers(files, dataMarkers)
 		valHits = findByteMarkers(files, valueMarkers)
@@ -289,17 +362,28 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 		if len(dataHits) == 0 && len(valHits) == 0 && len(retHits) == 0 {
 			return true
 		}
-		procrunner.WaitWallClockAdvance(t, 200*time.Millisecond)
+		if clk.now.Before(stepCap) {
+			clk.stepToward(erasureStep, stepCap)
+		} else {
+			clk.stepToward(erasureTick, hardCap)
+		}
+		procrunner.WaitWallClockAdvance(t, erasureWait)
 		return false
 	}) {
-		t.Fatalf("dead outbox/retired canary bytes remained under DISK_FULL before 24h: data=%v val=%v ret=%v",
+		t.Fatalf("dead outbox/retired canary bytes remained under DISK_FULL before 24h: offset=%s deletedFiles=%v unverifiedOldestAgeSeconds=%v data=%v val=%v ret=%v",
+			clk.offset(),
+			gauge(t, s, "osmia_storage_deleted_data_files"),
+			gauge(t, s, "osmia_storage_unverified_oldest_age_seconds"),
 			dataHits, valHits, retHits,
 		)
+	}
+	if !clk.now.Before(deadline) {
+		t.Fatalf("dead outbox/retired canary bytes erased at offset %s, want < 24h", clk.offset())
 	}
 
 	// Clear DISK_FULL and confirm WakeAllDiskRecovered delivers all 300 live
 	// events immediately with zero loss and zero duplicates.
-	control(`{"op":"space","name":"disk_space","mode":"clear"}`)
+	clk.control(`{"op":"space","name":"disk_space","mode":"clear"}`)
 	eventually(t, "all 300 held groups delivered after recovery", func() bool {
 		return len(outboxRows(t, cl)) == 0
 	})

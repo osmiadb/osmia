@@ -84,6 +84,7 @@ var settleDelayModes = statements.NewTable(statements.Cases[settleDelayMode]{
 	Grant:                  settleDelayNone,
 	Revoke:                 settleDelayNone,
 	CreateToken:            settleDelayNone,
+	AlterToken:             settleDelayNone,
 	DropToken:              settleDelayNone,
 	CreateTokenIssuer:      settleDelayNone,
 	AlterTokenIssuer:       settleDelayNone,

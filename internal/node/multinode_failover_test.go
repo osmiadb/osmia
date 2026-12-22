@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -170,7 +171,7 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 			t.Fatal(err)
 		}
 		sh := n1.byID[ids.ShardID(shardA)]
-		err = p1.Transaction(ctx, queryprocessor.Begin{Tenant: ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+		err = p1.Transaction(ctx, queryprocessor.Begin{Tenant: ta, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 			if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT v FROM kv"}); err != nil {
 				return queryprocessor.Rollback, err
 			}

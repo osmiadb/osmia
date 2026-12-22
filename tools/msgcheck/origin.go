@@ -31,6 +31,9 @@ import (
 //     ParseTargetIdent after enforcing 1..63 bytes of [a-z_][a-z0-9_]*.
 //   - access.headerName: unexported struct and constructor enforcing
 //     1..headerNameMaxBytes of [a-z0-9_-].
+//   - authz.{RoleName,TokenName,IssuerName}: unexported s field validated
+//     only by ParseRoleName, ParseTokenName, ParseIssuerName (via
+//     types.CheckName), or built-in role constructors.
 //   - catalog.ObjectKind: uint8 enum whose IdentName returns only constant
 //     object kind words.
 //   - catalog.{Check,Column,Link,PrimaryKey,Unique}: Name holds only catalog
@@ -67,6 +70,9 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "format/keyspace/outboxkey", "TargetIdent"}:  "s",
 	{moduleInternal + "process/config", "NodeAddr"}:                "s",
 	{moduleInternal + "queryprocessor/access/codec", "headerName"}: "s",
+	{moduleInternal + "queryprocessor/authz", "IssuerName"}:        "s",
+	{moduleInternal + "queryprocessor/authz", "RoleName"}:          "s",
+	{moduleInternal + "queryprocessor/authz", "TokenName"}:         "s",
 	{moduleInternal + "queryprocessor/catalog", "Check"}:           "Name",
 	{moduleInternal + "queryprocessor/catalog", "Column"}:          "Name",
 	{moduleInternal + "queryprocessor/catalog", "Link"}:            "Name",

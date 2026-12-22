@@ -60,7 +60,7 @@ func isDataPkgType(p, n string) bool {
 	case configPkg:
 		return n == "Secret"
 	case fencetokenPkg:
-		return n == "Digest"
+		return n == "Digest" || n == "BearerSecret"
 	case "net/http":
 		return n == "Header"
 	case apiV1Pkg:

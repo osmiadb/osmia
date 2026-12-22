@@ -3,39 +3,51 @@
 
 causes {
   name: "token_missing"
-  description: "The request has no `Authorization: Bearer` header"
+  description: "The request has no `Authorization: Bearer` header, or the value is empty"
 }
 causes {
   name: "token_malformed"
-  description: "The token is neither a token that the DB issued nor a JWT that can be parsed"
+  description: "The token is neither a canonical static token nor a 3-part JWT"
 }
 causes {
   name: "token_unknown"
-  description: "The token has the form of a token that the DB issued, but no token of the DB has this value. A dropped token is also unknown"
+  description: "The token has the form of a static token, but no token of the DB has this SHA-256 digest. A dropped token is also unknown"
 }
 causes {
   name: "token_expired"
-  description: "The token that the DB issued is past its `EXPIRES AT`"
+  description: "The static token is past its `expires_at` time"
 }
 causes {
   name: "issuer_unknown"
-  description: "No token issuer has the `iss` of the JWT"
+  description: "The JWT payload has no string `iss` claim, or no token issuer matches that `iss`"
+}
+causes {
+  name: "audience_mismatch"
+  description: "No token issuer matching `iss` has an `audience` that matches the `aud` claim of the JWT"
+}
+causes {
+  name: "subject_mismatch"
+  description: "A token issuer matches `(iss, aud)`, but the JWT has no string `sub` claim or matches no configured `subject`"
+}
+causes {
+  name: "audience_ambiguous"
+  description: "More than one token issuer matched the JWT"
 }
 causes {
   name: "issuer_keys_unavailable"
-  description: "The server has never fetched the public keys of the issuer"
+  description: "The server has never fetched the public keys of the matching token issuer"
 }
 causes {
   name: "key_unknown"
-  description: "The public keys of the issuer have no key with the `kid` of the JWT, also after a new fetch"
+  description: "The header `alg` is not allowed, or the JWKS has no matching `kid` or usable key"
 }
 causes {
   name: "signature_invalid"
-  description: "The algorithm is not accepted, does not match the key, or the signature does not verify"
+  description: "The JWS signature did not verify"
 }
 causes {
   name: "claim_invalid"
-  description: "A claim that the JWT must have is missing, or a claim has a value of the wrong type or form"
+  description: "A required claim is missing, or a claim has a value of the wrong type or form"
 }
 causes {
   name: "jwt_expired"
@@ -46,10 +58,6 @@ causes {
   description: "The time of `nbf` of the JWT, less the allowance, has not come"
 }
 causes {
-  name: "audience_mismatch"
-  description: "No value of `aud` of the JWT is the `audience` of the issuer"
-}
-causes {
   name: "role_unknown"
-  description: "The JWT names no role that the DB has"
+  description: "The resolved role set of the JWT is empty"
 }

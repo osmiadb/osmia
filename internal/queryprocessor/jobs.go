@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -37,7 +38,10 @@ import (
 // fence is the digest of the fence_token of the request, or the zero Digest
 // when it has none. A job of a tenant passes the fence of the tenant in the
 // state that checks the statement first (fences.go).
-func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap) error {
+func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, cap auth.JobCap) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
 	parsed, err := parse(sql, statements.RpcStartJob, tn, params, false)
 	if err != nil {
 		return err
@@ -144,7 +148,10 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 // the last entry of the shard of the tenant first, except PAUSE JOB and
 // KILL JOB without a token, which stop a job whatever the fence
 // (fences.go).
-func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap) error {
+func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, cap auth.JobCap) error {
+	if err := cap.Check(); err != nil {
+		return err
+	}
 	parsed, err := parse(sql, statements.RpcControlJob, tn, params, false)
 	if err != nil {
 		return err

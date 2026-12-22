@@ -133,6 +133,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -303,6 +304,9 @@ type Config struct {
 	// Shards read them. Multi-shard Meta and Tenant Shards require a non-nil
 	// Ref.
 	Ref Ref
+	// Logger receives structured operational and audit events emitted by the
+	// Query Processor. It is nil when no logger is configured.
+	Logger *logging.Logger
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -320,6 +324,7 @@ type Processor struct {
 	inProgress idempotency.Keys
 	records    *idempotency.Counter
 	slots      *slotgate.Gate
+	logger     *logging.Logger
 }
 
 func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
@@ -382,6 +387,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		batchHold: holdcounter.New(c.Holding),
 		records:   idempotency.NewCounter(metrics.IdempotencyRecords),
 		slots:     slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
+		logger:    c.Logger,
 	}
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,

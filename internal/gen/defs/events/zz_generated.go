@@ -492,7 +492,15 @@ func OutboxEventDiscarded(shardID, targetType, targetSchema, targetName, cause d
 // Field subject (string): the value of `sub` of the JWT; the line does not have it when the request does not use a JWT. A nil value leaves the field out of the line.
 //
 // Field trace_id (string): the trace ID of the request.
-func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerName, subject *dberr.Msg, traceID dberr.Msg) Record {
+//
+// Field tenant_type (string): the tenant type of the target, as `<schema>.<type>`; the line does not have it when the statement targets no tenant. A nil value leaves the field out of the line.
+//
+// Field tenant (string): the tenant ID of the target; the line does not have it when the statement targets no tenant. A nil value leaves the field out of the line.
+//
+// Field shard_id (string): the shard ID of the target; the line does not have it when the statement targets no shard. A nil value leaves the field out of the line.
+//
+// Field count (unsigned integer): the number of events that `DROP OUTBOX` discarded on the shard; the line has it only for `DROP OUTBOX`. A nil value leaves the field out of the line.
+func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerName, subject *dberr.Msg, traceID dberr.Msg, tenantType, tenant, shardID *dberr.Msg, count *uint64) Record {
 	r := Record{event: "audit", level: slog.LevelInfo, message: "statement audited"}
 	r.fields = append(r.fields, slog.Attr{Key: "statement", Value: slog.StringValue(dberr.Msg.String(statement))})
 	r.fields = append(r.fields, slog.Attr{Key: "role_names", Value: slog.AnyValue(msgStrings(roleNames))})
@@ -506,5 +514,17 @@ func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerNam
 		r.fields = append(r.fields, slog.Attr{Key: "subject", Value: slog.StringValue(dberr.Msg.String(*subject))})
 	}
 	r.fields = append(r.fields, slog.Attr{Key: "trace_id", Value: slog.StringValue(dberr.Msg.String(traceID))})
+	if tenantType != nil {
+		r.fields = append(r.fields, slog.Attr{Key: "tenant_type", Value: slog.StringValue(dberr.Msg.String(*tenantType))})
+	}
+	if tenant != nil {
+		r.fields = append(r.fields, slog.Attr{Key: "tenant", Value: slog.StringValue(dberr.Msg.String(*tenant))})
+	}
+	if shardID != nil {
+		r.fields = append(r.fields, slog.Attr{Key: "shard_id", Value: slog.StringValue(dberr.Msg.String(*shardID))})
+	}
+	if count != nil {
+		r.fields = append(r.fields, slog.Attr{Key: "count", Value: slog.Uint64Value(*count)})
+	}
 	return r
 }

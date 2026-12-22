@@ -29,6 +29,14 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	t.Helper()
 	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
 	stream := catalog.NewStream(10)
+	stream.Schema = catalog.EventSchema{
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:      []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}},
+			MaxColumnID:  1,
+			TenantColumn: 1,
+			TenantType:   typestest.TenantTypeID,
+		},
+	}
 	s.object(t, catalog.PublicID, "jobs", stream)
 	w := &catalog.Consumer{
 		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", Start: catalog.StartLatest{},

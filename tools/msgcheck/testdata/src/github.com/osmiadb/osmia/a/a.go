@@ -203,6 +203,8 @@ func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv
 	_ = fmt.Errorf("lit %s", lit.Text.Raw()) // want `is not the data of a value`
 	_ = fmt.Errorf("secret %s", sec.Value()) // want `is not the data of a value`
 	_ = fmt.Errorf("digest %x", fd.Sum())    // want `is not the data of a value`
+	bs := fencetoken.NewBearerSecret("tok")
+	_ = fmt.Errorf("bearer %s", bs.Raw()) // want `is not the data of a value`
 	_ = fmt.Errorf("ev %s", ev.Name.Raw())   // want `is not the data of a value`
 	_ = fmt.Errorf("tok %d", r.Token.Raw())  // want `is not the data of a value`
 	_ = fmt.Errorf("parse: %w", perr)        // want `is not the data of a value`
@@ -240,7 +242,7 @@ func typedTexts(name string, n int64, u uint64, id dberr.Ident, m dberr.Msg, ms 
 	_ = dberr.Const(f)
 	_ = dberr.Sprintf(f)
 	_ = events.ServerStarted(m, dberr.Sprintf("%s", m), nil)
-	_ = events.Audit(m, ms, &m)
+	_ = events.Audit(m, ms, &m, nil, nil, m, nil, nil, nil, nil)
 	_ = dberr.New(1, "x", dberr.FieldIdent(2, id), dberr.FieldInt(3, n), dberr.FieldUint(4, u))
 	_ = dberr.Sprintf(dberr.ConstMsg(name))               // want `the message of an error or a log line is a constant`
 	_ = dberr.Sprintf("table %s", name)                   // want `an argument of an error or a log line is a constant`

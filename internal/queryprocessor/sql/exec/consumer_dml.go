@@ -218,6 +218,7 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 	Grant:                  opt.None[commitrequest.SettleAction](),
 	Revoke:                 opt.None[commitrequest.SettleAction](),
 	CreateToken:            opt.None[commitrequest.SettleAction](),
+	AlterToken:             opt.None[commitrequest.SettleAction](),
 	DropToken:              opt.None[commitrequest.SettleAction](),
 	CreateTokenIssuer:      opt.None[commitrequest.SettleAction](),
 	AlterTokenIssuer:       opt.None[commitrequest.SettleAction](),

@@ -1,18 +1,24 @@
 package rangegen_test
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -21,6 +27,56 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/rangegen"
 )
+
+type testAuthSnapshot struct {
+	entry authz.TokenEntry
+}
+
+func (s testAuthSnapshot) AuthEnabled() bool { return true }
+func (s testAuthSnapshot) LookupTokenByDigest(d authz.TokenDigest) (authz.TokenEntry, bool) {
+	if d == s.entry.Digest {
+		return s.entry, true
+	}
+	return authz.TokenEntry{}, false
+}
+func (s testAuthSnapshot) LookupTokenByName(n authz.TokenName) (authz.TokenEntry, bool) {
+	if n == s.entry.Name {
+		return s.entry, true
+	}
+	return authz.TokenEntry{}, false
+}
+func (s testAuthSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
+func (s testAuthSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
+	return slices.Contains(roles, authz.RoleAdmin())
+}
+
+func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
+	t.Helper()
+	var rawBytes [32]byte
+	rawBytes[0] = 0x52
+	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(rawBytes[:])
+	sum := sha256.Sum256([]byte(raw))
+	name, err := authz.ParseTokenName("test_tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := testAuthSnapshot{entry: authz.TokenEntry{
+		Name:       name,
+		Role:       authz.RoleAdmin(),
+		Digest:     authz.NewTokenDigest(sum),
+		Generation: 1,
+		CreatedAt:  time.Unix(1, 0),
+	}}
+	p, err := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := auth.AuthorizeDataTx(p, tn, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
 
 // shrinkBudget is the number of runs of a scenario that the shrinker of a
 // failing generated scenario takes at most.
@@ -510,7 +566,7 @@ func (h *harness) checkProbe(sc *rangegen.Scenario, txARes *rangegen.TxShadowRes
 	h.logSeq++
 	tenID := h.env.tenant(t, sc.Tenant)
 	var gotTargetRows [][]rangegen.Value
-	commitErr := h.env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
+	commitErr := h.env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID, Cap: testDataTxCap(t, tenID)}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 		for _, ov := range sc.OverlaySteps {
 			if _, err := tx.Execute(queryprocessor.Step{SQL: ov.Spec.SQL, Params: toParamMap(t, ov.Spec)}); err != nil {
 				return queryprocessor.Rollback, err
@@ -579,7 +635,7 @@ func (h *harness) checkProbe(sc *rangegen.Scenario, txARes *rangegen.TxShadowRes
 		if err := h.env.p.Query(t.Context(), tenID, stmt.SQL, toParamMap(t, stmt), &qSink); err != nil {
 			fail("read_only", "read-only Query failed: %v", err)
 		}
-		if err := h.env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
+		if err := h.env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID, Cap: testDataTxCap(t, tenID)}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			if _, err := tx.Execute(queryprocessor.Step{SQL: stmt.SQL, Params: toParamMap(t, stmt)}); err != nil {
 				return queryprocessor.Rollback, err
 			}

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -40,7 +41,7 @@ func TestARequestOfANodeThatCannotConfirmItsLeadershipReadsNothing(t *testing.T)
 	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{step(insert2)}, nil, nil)
 	wantReason(t, "a batch", err, reasons.LeaderUnavailable)
 	ran := false
-	err = l.Transaction(t.Context(), Begin{}, func(tx *Interactive) (End, error) {
+	err = l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
 		ran = true
 		return Commit, nil
 	})

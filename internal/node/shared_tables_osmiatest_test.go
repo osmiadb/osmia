@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -33,7 +34,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	// 1. Shard 0 CommitHistory floor bump (simulating history eviction / snapshot install)
 	// aborts a tenanted write commit with TX_CONFLICT and NO read metadata, while a
 	// read-only tenanted transaction still commits cleanly.
-	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
@@ -53,7 +54,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	n.ref.ResetHistoryFloor(n.global.machine.AppliedLSN())
 
 	// Read-only tenanted transaction survives floor bump without conflict.
-	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
@@ -66,7 +67,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 
 	// 2. Unrelated DDL sync on Shard 0 does NOT cause false conflict because
 	// shard0Writes skips catalog descriptor keys.
-	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
@@ -84,7 +85,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	}
 
 	// 3. Concurrent ALTER TABLE plans DROP COLUMN lim conflicts on write commit.
-	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
@@ -105,7 +106,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	}
 
 	// 4. Concurrent DROP TABLE plans conflicts on write commit.
-	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT name FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -50,7 +51,7 @@ func TestTheDefectFiresAPausedSchedule(t *testing.T) {
 		n := streamNode(t, v, nil)
 		v.Freeze()
 		mustSQL(t, n, "CREATE SCHEDULE tick WITH (cron = '* * * * *')")
-		if _, err := n.leader.Control(t.Context(), "PAUSE SCHEDULE tick", nil); err != nil {
+		if _, err := n.leader.Control(t.Context(), "PAUSE SCHEDULE tick", nil, internalcap.MintLoopbackControl()); err != nil {
 			t.Fatal(err)
 		}
 		next := v.Now().Truncate(time.Minute).Add(time.Minute)

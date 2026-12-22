@@ -54,6 +54,7 @@ var settleActionNames = statements.NewTable(statements.Cases[string]{
 	Grant:                  history.SettleTerm,
 	Revoke:                 history.SettleTerm,
 	CreateToken:            history.SettleTerm,
+	AlterToken:             history.SettleTerm,
 	DropToken:              history.SettleTerm,
 	CreateTokenIssuer:      history.SettleTerm,
 	AlterTokenIssuer:       history.SettleTerm,

@@ -340,9 +340,12 @@ statements {
 statements {
   name: "CREATE TOKEN"
   class: "auth"
-  result {
-    rows: "One row with the column `token` (`STRING`)"
-  }
+  result {}
+}
+statements {
+  name: "ALTER TOKEN"
+  class: "auth"
+  result {}
 }
 statements {
   name: "DROP TOKEN"

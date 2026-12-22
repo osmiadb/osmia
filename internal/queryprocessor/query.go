@@ -11,6 +11,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -42,14 +44,17 @@ func (p *Processor) Query(ctx context.Context, tn tenant.Key, sql string, params
 // pageToken), streaming columns and rows to out and returning any
 // next_page_token and prev_page_token.
 func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
-	return p.FencedQueryPage(ctx, tn, fencetoken.Digest{}, sql, params, pageSize, pageToken, out)
+	return p.FencedQueryPage(ctx, tn, fencetoken.Digest{}, sql, params, pageSize, pageToken, out, internalcap.MintLoopbackQuery())
 }
 
 // FencedQueryPage runs the query sql as QueryPage does, for a request with
 // the fence_token whose digest is fence, or with none for the zero Digest.
 // A query of a tenant reads only when the fence of the tenant in its
 // snapshot lets it.
-func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows, cap auth.QueryCap) (exec.PageTokens, error) {
+	if err := cap.Check(); err != nil {
+		return exec.PageTokens{}, err
+	}
 	parsed, err := parse(sql, statements.RpcQuery, tn, params, pageSize > 0)
 	if err != nil {
 		return exec.PageTokens{}, err
@@ -74,6 +79,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}
 		defer p.slots.End(slotgate.KindQuery)
 		return multiview.Scatter(ctx, multiview.ScatterDeps{
+			Cap:       cap,
 			Router:    mvRouterAdapter{p.router},
 			Snapshots: p.snapshots,
 			Catalogs:  p.catalogs,

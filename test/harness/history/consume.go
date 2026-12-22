@@ -1,5 +1,7 @@
 package history
 
+import "github.com/osmiadb/osmia/internal/opt"
+
 // The kinds of the records of the Consumers.
 const (
 	// ConsumeSubscribed is the kind of a record of a SubscribeResult
@@ -57,6 +59,10 @@ type ConsumeRecord struct {
 	// the stream of a delivery or of an end of a stream, or "" for a stream
 	// of every tenant.
 	OneTenant string `json:"one_tenant,omitempty"`
+	// TokenName is the authenticated static token name, or None.
+	TokenName opt.Val[string] `json:"token_name,omitzero"`
+	// RoleNames are the roles held by the caller when the record ran.
+	RoleNames []string `json:"role_names,omitempty"`
 	// Walk is the read of the unsettled events of its record, and
 	// Reconcile the read of their counts after the load.
 	Walk      *WalkRecord      `json:"walk,omitempty"`

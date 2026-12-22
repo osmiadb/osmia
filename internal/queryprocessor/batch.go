@@ -17,6 +17,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -82,7 +84,7 @@ type TxMeta struct {
 // it holds another one, and returns no result either way. Otherwise the
 // commit of the run writes the record, with the response of key.Response.
 func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.Key, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
-	results, _, err := p.ExecuteBatch(ctx, Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key})
+	results, _, err := p.ExecuteBatch(ctx, Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, DataCap: internalcap.MintLoopbackDataTx()})
 	return results, err
 }
 
@@ -91,7 +93,7 @@ func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.Key, steps []Step, 
 // ExecuteTx runs the steps of a batch, and returns TxMeta alongside the
 // results of the steps.
 func (p *Processor) ExecuteCatalogTx(ctx context.Context, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
-	return p.ExecuteBatch(ctx, Batch{Steps: steps, Fit: fit, Key: key, Catalog: true})
+	return p.ExecuteBatch(ctx, Batch{Steps: steps, Fit: fit, Key: key, Catalog: true, CatalogCap: internalcap.MintLoopbackCatalogTx()})
 }
 
 // Batch is a batch transaction: its statements, which run in their order.
@@ -125,11 +127,22 @@ type Batch struct {
 	// Digest when it has none. A batch of a tenant passes the fence of the
 	// tenant with it.
 	Fence fencetoken.Digest
+	// DataCap authorizes a data batch when Catalog is false.
+	DataCap auth.DataTxCap
+	// CatalogCap authorizes a catalog batch when Catalog is true.
+	CatalogCap auth.CatalogTxCap
 }
 
 // ExecuteBatch runs the batch b as one transaction, as ExecuteTx runs its
 // statements, and returns its results.
 func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, TxMeta, error) {
+	if b.Catalog {
+		if err := b.CatalogCap.Check(); err != nil {
+			return nil, TxMeta{}, err
+		}
+	} else if err := b.DataCap.Check(); err != nil {
+		return nil, TxMeta{}, err
+	}
 	tn, steps, fit, key := b.Tenant, b.Steps, b.Fit, b.Key
 	rpc := statements.RpcExecuteTx
 	if b.Catalog {

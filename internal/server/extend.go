@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 )
 
 // Extend extends one lease outside a transaction: the deadline of a
@@ -41,6 +42,9 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 	}
 	n, err := s.gate.Delivery()
 	if err != nil {
+		return nil, err
+	}
+	if err := internalcap.MintLoopbackExtend().Check(); err != nil {
 		return nil, err
 	}
 	if lease.Tenant, err = requestTenant(ctx, l, req.GetTenant(), "ExtendRequest"); err != nil {

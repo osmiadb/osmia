@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -111,7 +112,7 @@ func TestADropOfTheStreamIsAConflictOfACancel(t *testing.T) {
 		{step("CANCEL ON s RECEIPT $p1", receipt), "DROP STREAM s", reasons.TxConflict},
 		{step("EMIT INTO t (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"), "DROP STREAM t", reasons.ObjectNotFound},
 	} {
-		err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(c.statement); err != nil {
 				return Rollback, err
 			}
@@ -248,7 +249,7 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 	first := step("EMIT INTO s (type, payload) VALUES ('first', X'') VISIBLE AT NOW() + INTERVAL '1 minute' NAMED 'p'")
 	second := "EMIT INTO s (type, payload) VALUES ('second', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'p'"
-	err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+	err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(first); err != nil {
 			return Rollback, err
 		}
@@ -256,7 +257,7 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 		return Commit, err
 	})
 	wantReason(t, "the second EMIT of the name", err, reasons.NamedEventExists)
-	err = l.Transaction(t.Context(), Begin{}, func(i *Interactive) (End, error) {
+	err = l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(i *Interactive) (End, error) {
 		if _, err := i.Execute(first); err != nil {
 			return Rollback, err
 		}
@@ -286,7 +287,7 @@ func TestTheReceiptOfAnInteractiveEmitIsTheReceiptOfTheCommit(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 	var got []types.Value
-	err := l.Transaction(t.Context(), Begin{}, func(i *Interactive) (End, error) {
+	err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(i *Interactive) (End, error) {
 		for _, sql := range []string{
 			"EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt",
 			"EMIT INTO s (type, payload) VALUES ('e', X'') RETURNING _receipt",

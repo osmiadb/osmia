@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -427,7 +428,7 @@ func TestAScanChoosesForItsSemiJoinsByItsOwnCandidates(t *testing.T) {
 					batch(t, l, step(write))
 					return commitTx(t.Context(), l, a, l.adj.Commit)
 				}
-				return l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+				return l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 					res, err := it.Execute(Step{SQL: c.sql, PageSize: c.page})
 					if err != nil {
 						return Rollback, err

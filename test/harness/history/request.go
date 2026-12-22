@@ -41,6 +41,10 @@ type Request struct {
 	Tenant opt.Val[string]
 	// FenceToken is the fence_token of the request, or None.
 	FenceToken opt.Val[string]
+	// TokenName is the authenticated static token name, or None.
+	TokenName opt.Val[string]
+	// RoleNames are the roles held by the caller when the request ran.
+	RoleNames []string
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
 	// header, or None when the request omits it.
 	MinCatalogVersion opt.Val[string]
@@ -319,6 +323,8 @@ type requestCommonWire struct {
 	Life              int             `json:"life"`
 	Tenant            opt.Val[string] `json:"tenant,omitzero"`
 	FenceToken        opt.Val[string] `json:"fence_token,omitzero"`
+	TokenName         opt.Val[string] `json:"token_name,omitzero"`
+	RoleNames         []string        `json:"role_names,omitempty"`
 	MinCatalogVersion opt.Val[string] `json:"min_catalog_version,omitzero"`
 	Planned           bool            `json:"planned,omitzero"`
 	FailsWith         opt.Val[string] `json:"fails_with,omitzero"`
@@ -363,6 +369,8 @@ func (r Request) commonWire(method string) requestCommonWire {
 		Life:              r.Life,
 		Tenant:            r.Tenant,
 		FenceToken:        r.FenceToken,
+		TokenName:         r.TokenName,
+		RoleNames:         r.RoleNames,
 		MinCatalogVersion: r.MinCatalogVersion,
 		Planned:           r.Planned,
 		FailsWith:         r.FailsWith,
@@ -375,6 +383,8 @@ func (w requestCommonWire) toRequest(body RequestBody) Request {
 		Life:              w.Life,
 		Tenant:            w.Tenant,
 		FenceToken:        w.FenceToken,
+		TokenName:         w.TokenName,
+		RoleNames:         w.RoleNames,
 		MinCatalogVersion: w.MinCatalogVersion,
 		Planned:           w.Planned,
 		FailsWith:         w.FailsWith,

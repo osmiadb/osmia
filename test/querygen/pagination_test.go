@@ -2,17 +2,21 @@ package querygen_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -22,6 +26,8 @@ import (
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -29,6 +35,56 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/test/querygen"
 )
+
+type testAuthSnapshot struct {
+	entry authz.TokenEntry
+}
+
+func (s testAuthSnapshot) AuthEnabled() bool { return true }
+func (s testAuthSnapshot) LookupTokenByDigest(d authz.TokenDigest) (authz.TokenEntry, bool) {
+	if d == s.entry.Digest {
+		return s.entry, true
+	}
+	return authz.TokenEntry{}, false
+}
+func (s testAuthSnapshot) LookupTokenByName(n authz.TokenName) (authz.TokenEntry, bool) {
+	if n == s.entry.Name {
+		return s.entry, true
+	}
+	return authz.TokenEntry{}, false
+}
+func (s testAuthSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
+func (s testAuthSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
+	return slices.Contains(roles, authz.RoleAdmin())
+}
+
+func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
+	t.Helper()
+	var rawBytes [32]byte
+	rawBytes[0] = 0x51
+	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(rawBytes[:])
+	sum := sha256.Sum256([]byte(raw))
+	name, err := authz.ParseTokenName("test_tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := testAuthSnapshot{entry: authz.TokenEntry{
+		Name:       name,
+		Role:       authz.RoleAdmin(),
+		Digest:     authz.NewTokenDigest(sum),
+		Generation: 1,
+		CreatedAt:  time.Unix(1, 0),
+	}}
+	p, err := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := auth.AuthorizeDataTx(p, tn, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
 
 type querySink struct {
 	cols []bind.Column
@@ -628,7 +684,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		// forward/backward walks, and alternating Rollback / Commit.
 		for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
 			snap := g.Snapshot()
-			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn, Cap: testDataTxCap(t, tn)}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 				runTwin := func(tw querygen.Twin, ordered bool) {
 					rIdx, err := itx.Execute(queryprocessor.Step{SQL: tw.Indexed, Params: paramMap(tw.Params)})
 					if err != nil {
@@ -792,7 +848,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		// Uncommitted tenanted transaction mutating tenanted tables while reading SHARED tables.
 		for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
 			snap := pair.g.Snapshot()
-			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: pair.tn}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: pair.tn, Cap: testDataTxCap(t, pair.tn)}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 				tw := pair.g.InsertOne(0, 1)
 				if _, err := itx.Execute(queryprocessor.Step{SQL: tw.Indexed}); err != nil {
 					return queryprocessor.Rollback, err
@@ -1296,7 +1352,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 	// (65536, 131071), and high16 = 2 (131072, plus new insert >= 131089),
 	// verified under both Rollback and Commit.
 	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
-		err := p.Transaction(t.Context(), queryprocessor.Begin{}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: testDataTxCap(t, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			dmls := []string{
 				// Mutate boundary rows at 65535 (id=100005), 65536 (id=100006), 131071 (id=200003), 131072 (id=200004).
 				"UPDATE %s SET a = 1, b = NULL, s = 'rare', tags = ARRAY[9, 1], parent_id = CAST(1 AS mc_pid), ms_m = 10 WHERE id IN (100005, 100006, 200003)",
@@ -1620,7 +1676,7 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 
 	// Uncommitted interactive overlay mutating parent statuses and partial-NULL composite links.
 	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
-		err := p.Transaction(t.Context(), queryprocessor.Begin{}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: testDataTxCap(t, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			dmls := []struct{ iSQL, pSQL string }{
 				{
 					"UPDATE i_ac_projs SET status = CAST('rare' AS ac_status) WHERE id = CAST(12 AS ac_proj_id)",
@@ -1934,7 +1990,7 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 	// Uncommitted interactive overlay flipping nominal scalar, Array, Map, and
 	// nominal-UUID link columns under both Rollback and Commit.
 	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
-		err := p.Transaction(t.Context(), queryprocessor.Begin{}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: testDataTxCap(t, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			dmls := []string{
 				fmt.Sprintf("UPDATE %%s SET pid = %s, c_bool = CAST(TRUE AS nt_bool), c_dec = CAST(1.0 AS nt_dec), c_f64 = CAST(-0.0e0 AS nt_f64), c_ts = CAST(TIMESTAMP '2026-01-15T09:00:00+09:00' AS nt_ts), c_iv = CAST(INTERVAL '1 day' AS nt_iv), c_arr_i64 = ARRAY[CAST(1 AS nt_i64)], c_map = MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)] WHERE id = 4", u1),
 				"DELETE FROM %s WHERE id = 1",

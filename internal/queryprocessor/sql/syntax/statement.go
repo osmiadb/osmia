@@ -80,8 +80,9 @@ var issuerToTokenKind = statements.NewTable(statements.Cases[statements.Kind]{
 	Grant:                  statements.Grant,
 	Revoke:                 statements.Revoke,
 	CreateToken:            statements.CreateToken,
+	AlterToken:             statements.AlterToken,
 	DropToken:              statements.DropToken,
-	AlterTokenIssuer:       statements.AlterTokenIssuer,
+	AlterTokenIssuer:       statements.AlterToken,
 	StartJob:               statements.StartJob,
 	PauseJob:               statements.PauseJob,
 	ResumeJob:              statements.ResumeJob,
@@ -117,10 +118,10 @@ func (p *parser) otherKind() (statements.Kind, bool) {
 	if n == 0 {
 		return statements.Kind{}, false
 	}
-	// TOKEN ISSUER is a kind of object of its own. CREATE TOKEN and DROP
-	// TOKEN name a token, which can itself be named "issuer": the word
-	// after the name tells the two apart.
-	if after := p.peekAt(3); isKeyword(after, "FOR") || isKeyword(after, "WITH") || after.kind == tEOF || after.kind == tSemicolon {
+	// TOKEN ISSUER is a kind of object of its own. CREATE TOKEN, ALTER
+	// TOKEN, and DROP TOKEN name a token, which can itself be named
+	// "issuer": the tokens after the name tell the two apart.
+	if after := p.peekAt(3); isKeyword(after, "FOR") || isKeyword(after, "WITH") || (kind == statements.AlterTokenIssuer && isWord(after, "SET") && p.peekAt(4).kind == tLParen) || after.kind == tEOF || after.kind == tSemicolon {
 		return issuerToTokenKind.Get(kind), true
 	}
 	return kind, true

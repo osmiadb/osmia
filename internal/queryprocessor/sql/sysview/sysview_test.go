@@ -9,11 +9,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
@@ -507,42 +510,111 @@ func TestTheTenantsOfATableAddUpToTheTable(t *testing.T) {
 // another tenant type with the same tenant ID, and each row with no
 // tenant, for a Query with a tenant, whatever its reader passes. A Query
 // without one, and a view of another rule, see each row.
-func TestAQueryWithATenantSeesTheRowsOfItsTenant(t *testing.T) {
+func TestMode1TenantViewsExcludeGlobalAndForeignTenantTypes(t *testing.T) {
+	const foreignTypeID = typestest.TenantTypeID + 1
 	s := newState()
 	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
 	s.tenantType(t)
-	own, other := types.StringValue("public.tk_string"), types.StringValue("public.org")
-	rows := [][]types.Value{
-		{types.StringValue("s"), types.StringValue("x"), own, types.StringValue("a")},
-		{types.StringValue("s"), types.StringValue("x"), own, types.StringValue("b")},
-		{types.StringValue("s"), types.StringValue("x"), other, types.StringValue("a")},
-		{types.StringValue("s"), types.StringValue("x"), types.Null(), types.Null()},
-		{types.StringValue("s"), types.StringValue("y"), own, types.StringValue("a")},
+	s.object(t, catalog.PublicID, "other_tk", &catalog.NominalType{ID: foreignTypeID, Base: types.Of(types.String), IsTenant: true})
+
+	ownCol := catalog.ColumnSchema{
+		Columns:      []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}},
+		MaxColumnID:  1,
+		TenantColumn: 1,
+		TenantType:   typestest.TenantTypeID,
 	}
-	pass := func(v systemviews.View, tn string) int {
-		t.Helper()
-		n := 0
-		yield, err := visible(v, s.context(t, tn), func([]types.Value) error { n++; return nil })
-		if err != nil {
+	foreignCol := catalog.ColumnSchema{
+		Columns:      []catalog.Column{{ID: 1, Name: "tn", Type: types.NominalOf(types.NominalTarget{ID: ids.ObjectID(foreignTypeID), Schema: "public", Name: "other_tk", IsTenant: true}, types.Of(types.String))}},
+		MaxColumnID:  1,
+		TenantColumn: 1,
+		TenantType:   foreignTypeID,
+	}
+
+	ownStream := catalog.NewStream(10)
+	ownStream.Schema = catalog.EventSchema{ColumnSchema: ownCol}
+	globalStream := catalog.NewStream(11)
+	foreignStream := catalog.NewStream(12)
+	foreignStream.Schema = catalog.EventSchema{ColumnSchema: foreignCol}
+	s.object(t, catalog.PublicID, "own_s", ownStream)
+	s.object(t, catalog.PublicID, "global_s", globalStream)
+	s.object(t, catalog.PublicID, "foreign_s", foreignStream)
+
+	ownPolicy := catalog.DeliveryPolicy{AckWait: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000}
+	globalPolicy := ownPolicy
+	globalPolicy.MaxInflight = opt.Some[uint64](4)
+	tenantLimits := catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4)}
+	ownQueue := &catalog.Queue{ID: 20, Schema: catalog.EventSchema{ColumnSchema: ownCol}, DeliveryPolicy: ownPolicy, TenantDeliveryLimits: tenantLimits}
+	globalQueue := &catalog.Queue{ID: 21, DeliveryPolicy: globalPolicy}
+	foreignQueue := &catalog.Queue{ID: 22, Schema: catalog.EventSchema{ColumnSchema: foreignCol}, DeliveryPolicy: ownPolicy, TenantDeliveryLimits: tenantLimits}
+	s.object(t, catalog.PublicID, "own_q", ownQueue)
+	s.object(t, catalog.PublicID, "global_q", globalQueue)
+	s.object(t, catalog.PublicID, "foreign_q", foreignQueue)
+
+	for _, pair := range []struct {
+		streamID, consumerID catalog.ObjectID
+		name                 string
+		policy               catalog.DeliveryPolicy
+		limits               catalog.TenantDeliveryLimits
+	}{
+		{10, 30, "own_c", ownPolicy, tenantLimits},
+		{11, 31, "global_c", globalPolicy, catalog.TenantDeliveryLimits{}},
+		{12, 32, "foreign_c", ownPolicy, tenantLimits},
+	} {
+		s.object(t, catalog.PublicID, pair.name, &catalog.Consumer{
+			ID: pair.consumerID, Stream: pair.streamID, StreamSchema: "public", StreamName: "s", Start: catalog.StartLatest{},
+			DeliveryPolicy: pair.policy, TenantDeliveryLimits: pair.limits,
+		})
+	}
+
+	ownKT := keyspace.ForTenant(typestest.TenantTypeID, "a")
+	foreignKT := keyspace.ForTenant(foreignTypeID, "a")
+	putStats := func(objID catalog.ObjectID, kt keyspace.Tenant) {
+		if err := putTenant(s, objID, kt, 1, events{visible: 1, visibleBytes: 10, oldest: 1000}); err != nil {
 			t.Fatal(err)
 		}
-		for _, row := range rows {
-			if err := yield(row); err != nil {
+	}
+	for _, id := range []catalog.ObjectID{10, 11, 12, 20, 21, 22} {
+		putStats(id, ownKT)
+	}
+	putStats(12, foreignKT)
+	putStats(22, foreignKT)
+	for _, pair := range []struct {
+		streamID, consumerID catalog.ObjectID
+	}{{10, 30}, {11, 31}, {12, 32}} {
+		for _, kt := range []keyspace.Tenant{ownKT, foreignKT} {
+			part, err := streamkey.EncodeStreamTenantPart(kt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Put(streamkey.StreamShardMinPosKey(pair.streamID, 1, streamkey.StreamOwnerConsumer(pair.consumerID)), part); err != nil {
+				t.Fatal(err)
+			}
+			key, err := consumerkey.ConsumerTenantStatsKey(pair.consumerID, kt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Put(key, consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{
+				InStream: consumerkey.ConsumerBandCounts{PendingCount: 1, OldestPendingAt: 1000},
+			})); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return n
 	}
-	// The columns tenant_type and tenant of stream_tenants are the third
-	// and the fourth, as in the rows.
-	if got := pass(systemviews.StreamTenants, "a"); got != 2 {
-		t.Errorf("the tenant a sees %d rows of a view per tenant, want its 2 rows", got)
-	}
-	if got := pass(systemviews.StreamTenants, ""); got != len(rows) {
-		t.Errorf("a Query without a tenant sees %d rows of a view per tenant, want %d", got, len(rows))
-	}
-	if got := pass(systemviews.Tables, "a"); got != len(rows) {
-		t.Errorf("the tenant a sees %d rows of a view of the definitions, want %d", got, len(rows))
+
+	c := s.context(t, "a")
+	c.Now = time.Unix(1, 0)
+	for _, tc := range []struct {
+		view systemviews.View
+		want string
+	}{
+		{systemviews.StreamTenants, "own_s"},
+		{systemviews.QueueTenants, "own_q"},
+		{systemviews.ConsumerTenants, "own_c"},
+	} {
+		rows := read(t, tc.view, c)
+		if len(rows) != 1 || !strings.Contains(rows[0], "'"+tc.want+"'") {
+			t.Errorf("%s in mode 1 returned %q, want only %q", tc.view, rows, tc.want)
+		}
 	}
 }
 

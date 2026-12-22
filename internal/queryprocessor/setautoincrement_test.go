@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -95,7 +96,9 @@ func TestASetAutoIncrementThatDoesNotCommitRaisesNothing(t *testing.T) {
 		dry, _, err := l.ExecuteBatch(t.Context(), Batch{DryRun: true, Steps: []Step{
 			step("SET AUTO_INCREMENT ON counted (id) = 700"),
 			step("INSERT INTO counted (name) VALUES ('dry') RETURNING id"),
-		}})
+		},
+			DataCap: internalcap.MintLoopbackDataTx(),
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -194,13 +197,14 @@ func TestSystemAutoIncrementsShowsTheCountersOfTheModeOfTheQuery(t *testing.T) {
 		{ta, [][]types.Value{counterRow("notes", tenantType, "a", 3)}},
 		{tenant.Key{}, [][]types.Value{counterRow("counted", "", "", 7)}},
 	} {
-		res, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: tc.tn, ReadOnly: true, Steps: []Step{view}})
+		res, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: tc.tn, ReadOnly: true, Steps: []Step{view}, DataCap: internalcap.MintLoopbackDataTx()})
 		if err != nil {
 			t.Fatalf("the read-only batch of the view: %v", err)
 		}
 		wantRows(t, "the read-only batch of the view", res[0], tc.want)
 	}
 	for _, b := range []Batch{{Steps: []Step{view}}, {Steps: []Step{view}, DryRun: true}, {Tenant: ta, Steps: []Step{view}}} {
+		b.DataCap = internalcap.MintLoopbackDataTx()
 		_, _, err := l.ExecuteBatch(t.Context(), b)
 		wantReason(t, "the view in a batch that may write", err, reasons.InvalidRequest)
 	}
@@ -292,7 +296,7 @@ func TestSetAutoIncrementAcrossAChangeOfItsTableFails(t *testing.T) {
 			batch(t, p, step(create))
 		}
 		batch(t, p, step(create))
-		err := p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(raise); err != nil {
 				return Rollback, err
 			}
@@ -313,7 +317,7 @@ func TestSetAutoIncrementAcrossAChangeOfItsTableFails(t *testing.T) {
 				}
 				return nil
 			},
-		})
+			DataCap: internalcap.MintLoopbackDataTx()})
 		if errorReason(err) != reasons.ObjectNotFound || runs != 1 {
 			t.Errorf("a batch SET AUTO_INCREMENT across %s = %v after %d runs, want OBJECT_NOT_FOUND after one", what, err, runs)
 		}

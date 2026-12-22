@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -74,7 +75,7 @@ func TestANewLinkMakesTheCommitOfARemovalOfItsTargetConflict(t *testing.T) {
 	if err := runSQL(t, lead, "INSERT INTO a (id) VALUES (1)"); err != nil {
 		t.Fatal(err)
 	}
-	err := lead.Transaction(t.Context(), queryprocessor.Begin{}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err := lead.Transaction(t.Context(), queryprocessor.Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "DELETE FROM a WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
@@ -118,7 +119,7 @@ func TestANewLinkMakesTheCommitOfATruncationConflict(t *testing.T) {
 			if err := runSQL(t, lead, "INSERT INTO a (id) VALUES (1)"); err != nil {
 				t.Fatal(err)
 			}
-			err := lead.Transaction(t.Context(), queryprocessor.Begin{}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+			err := lead.Transaction(t.Context(), queryprocessor.Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 				for _, s := range c.stmts {
 					if _, err := it.Execute(queryprocessor.Step{SQL: s}); err != nil {
 						return queryprocessor.Rollback, err
@@ -199,7 +200,7 @@ func TestAChangeOfADefinitionWithNoNewRuleDoesNotConflict(t *testing.T) {
 	if err := runSQL(t, lead, "INSERT INTO a (id) VALUES (1)"); err != nil {
 		t.Fatal(err)
 	}
-	err := lead.Transaction(t.Context(), queryprocessor.Begin{}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err := lead.Transaction(t.Context(), queryprocessor.Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "INSERT INTO a (id) VALUES (2)"}); err != nil {
 			return queryprocessor.Rollback, err
 		}

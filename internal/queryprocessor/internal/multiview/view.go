@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -311,6 +312,7 @@ type PreparedScatter struct {
 //
 //exhaustruct:enforce
 type ScatterDeps struct {
+	Cap                  auth.QueryCap
 	Router               Router
 	Snapshots            *snapshots.Registry
 	Catalogs             *catalog.Versions
@@ -330,6 +332,9 @@ func FutureCatalogVersionError(requested, committed logentry.LSN) error {
 
 // Scatter runs a read-only query across the shards required by its bound plan.
 func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope QueryScope) (exec.PageTokens, error) {
+	if err := deps.Cap.Check(); err != nil {
+		return exec.PageTokens{}, err
+	}
 	if minVer, set := deps.MinCatalogVersion(ctx); set {
 		committed, err := deps.Router.MetaCatalogVersion(ctx)
 		if err != nil {

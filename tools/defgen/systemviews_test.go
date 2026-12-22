@@ -14,7 +14,6 @@ func TestGeneratesAHandlerAndARowForEachView(t *testing.T) {
 	dir := sourceTree(t)
 	replace(t, dir, systemViewsPath, "views {\n  name: \"statement_stats\"", `views {
   name: "sessions"
-  access: "owner"
   columns { name: "id" type: "UUID" description: "The ID of the session" }
   columns { name: "role_names" type: "Array" element: "STRING" description: "The roles of the credential" }
   columns { name: "ended_at" type: "TIMESTAMP" nullable: true description: "The time at which it ended" }
@@ -32,7 +31,7 @@ views {
 		"= View{30} // system.sessions\n",
 		"//exhaustruct:enforce\ntype SessionsRow[V any] struct {\n\tId        V // id UUID\n\tRoleNames V // role_names Array(STRING)\n\tEndedAt   V // ended_at Nullable(TIMESTAMP)\n}\n",
 		"return []V{r.Id, r.RoleNames, r.EndedAt}",
-		"\t{name: \"sessions\", access: AccessOwner, columns: []Column{\n",
+		"\t{name: \"sessions\", columns: []Column{\n",
 		"{name: \"role_names\", typeName: \"Array(STRING)\", typ: sqltypes.Array, element: sqltypes.String, description: \"The roles of the credential\"},\n",
 		"{name: \"ended_at\", typeName: \"Nullable(TIMESTAMP)\", typ: sqltypes.Timestamp, nullable: true, description: \"The time at which it ended\"},\n",
 	} {
@@ -45,44 +44,13 @@ views {
 func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 	t.Parallel()
 	const (
-		roles      = "  name: \"roles\"\n  access: \"operator\"\n"
-		builtIn    = `name: "built_in" type: "BOOL" description: "Whether it is a built-in role"`
-		memberOf   = `name: "member_of" type: "Array" element: "STRING"`
-		inherited  = `name: "inherited_roles" type: "Array" element: "STRING" description: "Every role that ` + "`member_of`" + ` reaches"`
-		explain    = "statements {\n  name: \"EXPLAIN\"\n"
-		tenantView = `columns { name: "tenant" type: "STRING" description: "The tenant ID" }`
+		roles     = "  name: \"roles\"\n"
+		builtIn   = `name: "built_in" type: "BOOL" description: "Whether it is a built-in role"`
+		memberOf  = `name: "member_of" type: "Array" element: "STRING"`
+		inherited = `name: "inherited_roles" type: "Array" element: "STRING" description: "Every role that ` + "`member_of`" + ` reaches"`
+		explain   = "statements {\n  name: \"EXPLAIN\"\n"
 	)
 	wantRefusals(t, []refusal{
-		{
-			name: "an access whose name is in upper case",
-			edit: edit(systemViewsPath, `name: "owner"`, `name: "Owner"`),
-			want: `defs/systemviews.txtpb: access 3: the name "Owner" must be lower case letters and digits`,
-		},
-		{
-			name: "an access whose name is not unique",
-			edit: edit(systemViewsPath, `name: "owner"`, `name: "tenant"`),
-			want: `defs/systemviews.txtpb: access 3: the name "tenant" is not unique`,
-		},
-		{
-			name: "an access with no title",
-			edit: edit(systemViewsPath, "  title: \"Per tenant\"\n", ""),
-			want: "defs/systemviews.txtpb: access 2: tenant has no title",
-		},
-		{
-			name: "an access with no description",
-			edit: edit(systemViewsPath, "description: \"Only `admin` and `monitor` can read it\"", `description: ""`),
-			want: "defs/systemviews.txtpb: access 4: operator has no description",
-		},
-		{
-			name: "an access with a link",
-			edit: edit(systemViewsPath, `title: "Per tenant"`, `title: "[Per tenant](a.md)"`),
-			want: "defs/systemviews.txtpb: access 2: a text of tenant has a Markdown link",
-		},
-		{
-			name: "an access with no view",
-			edit: edit(systemViewsPath, "views {\n  name: \"server\"", "accesses {\n  name: \"other\"\n  title: \"Other\"\n  description: \"Nobody\"\n}\nviews {\n  name: \"server\""),
-			want: "defs/systemviews.txtpb: the access other has no view",
-		},
 		{
 			name: "a view whose name is not lower case",
 			edit: edit(systemViewsPath, `name: "roles"`, `name: "Roles"`),
@@ -94,19 +62,9 @@ func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 			want: `defs/systemviews.txtpb: view 33: the name "tokens" is not unique`,
 		},
 		{
-			name: "a view of an access that is not in the list",
-			edit: edit(systemViewsPath, roles, "  name: \"roles\"\n  access: \"admin\"\n"),
-			want: `defs/systemviews.txtpb: view 33: system.roles has the access "admin", which is not an access of the list`,
-		},
-		{
 			name: "a view with no column",
-			edit: edit(systemViewsPath, "views {\n"+roles, "views {\n  name: \"empty\"\n  access: \"operator\"\n}\nviews {\n"+roles),
+			edit: edit(systemViewsPath, "views {\n"+roles, "views {\n  name: \"empty\"\n}\nviews {\n"+roles),
 			want: "defs/systemviews.txtpb: view 33: system.empty: it has no column",
-		},
-		{
-			name: "a view of the access tenant with no column tenant",
-			edit: edit(systemViewsPath, tenantView, `columns { name: "tenant_id" type: "STRING" description: "The tenant ID" }`),
-			want: "defs/systemviews.txtpb: view 9: system.table_tenants has the access tenant, but no column tenant",
 		},
 		{
 			name: "a column whose name is not lower case",

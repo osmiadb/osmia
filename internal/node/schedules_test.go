@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/sim"
@@ -137,7 +138,7 @@ func TestTheSettlementOfATickWakesTheFiringThatWaitsForRoom(t *testing.T) {
 		if got := scheduleStat(t, n.leader, "full", "skipped_count").AsUint64(); got != 0 {
 			t.Fatalf("with no room, skipped_count is %d, want 0", got)
 		}
-		if _, err := n.leader.Control(t.Context(), "PAUSE SCHEDULE full", nil); err != nil {
+		if _, err := n.leader.Control(t.Context(), "PAUSE SCHEDULE full", nil, internalcap.MintLoopbackControl()); err != nil {
 			t.Fatal(err)
 		}
 		if got := scheduleStat(t, n.leader, "full", "skipped_count").AsUint64(); got != 3 {
@@ -151,7 +152,7 @@ func TestTheSettlementOfATickWakesTheFiringThatWaitsForRoom(t *testing.T) {
 				t.Fatalf("after PAUSE SCHEDULE, %s is %v, want NULL", col, got)
 			}
 		}
-		if _, err := n.leader.Control(t.Context(), "RESUME SCHEDULE full", nil); err != nil {
+		if _, err := n.leader.Control(t.Context(), "RESUME SCHEDULE full", nil, internalcap.MintLoopbackControl()); err != nil {
 			t.Fatal(err)
 		}
 		advanceTo(t, n, v, first.Add(5*time.Minute+time.Second))

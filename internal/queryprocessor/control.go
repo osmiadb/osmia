@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -67,7 +68,10 @@ type ControlResult struct {
 // checks no fence of the tenant, and runs while the outbox is paused.
 //
 // Each other statement of the class fails with UNIMPLEMENTED.
-func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (ControlResult, error) {
+func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, cap auth.ControlCap) (ControlResult, error) {
+	if err := cap.Check(); err != nil {
+		return ControlResult{}, err
+	}
 	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params, false)
 	if err != nil {
 		return ControlResult{}, err

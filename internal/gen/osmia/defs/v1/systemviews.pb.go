@@ -21,22 +21,20 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// SystemViewList is the list of the views of the namespace system, with
-// their columns and who can read them. It also holds the columns of the rows
-// that a statement returns, when the statement returns rows of fixed
-// columns, as a view does.
+// SystemViewList is the list of the views of the namespace system and
+// their columns. It also holds the columns of the rows that a statement
+// returns, when the statement returns rows of fixed columns, as a view
+// does.
 type SystemViewList struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The rules of who can read a view, in the order of the table.
-	Accesses []*ViewAccess `protobuf:"bytes,1,rep,name=accesses,proto3" json:"accesses,omitempty"`
 	// The views, in the order of the documents.
 	Views []*SystemView `protobuf:"bytes,2,rep,name=views,proto3" json:"views,omitempty"`
 	// The statements whose rows have fixed columns, in the order of the
 	// documents.
 	Statements []*StatementRows `protobuf:"bytes,3,rep,name=statements,proto3" json:"statements,omitempty"`
-	// The names that accesses, views, and statements of the list had before,
-	// and the names "<view>.<column>" of the columns that views had before. No
-	// item and no column can take them again. A query that a program or a
+	// The names that views and statements of the list had before, and the
+	// names "<view>.<column>" of the columns that views had before. No item
+	// and no column can take them again. A query that a program or a
 	// dashboard keeps would read a new view or column with such a name with
 	// the meaning of the old one.
 	Retired       []string `protobuf:"bytes,4,rep,name=retired,proto3" json:"retired,omitempty"`
@@ -74,13 +72,6 @@ func (*SystemViewList) Descriptor() ([]byte, []int) {
 	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *SystemViewList) GetAccesses() []*ViewAccess {
-	if x != nil {
-		return x.Accesses
-	}
-	return nil
-}
-
 func (x *SystemViewList) GetViews() []*SystemView {
 	if x != nil {
 		return x.Views
@@ -102,80 +93,12 @@ func (x *SystemViewList) GetRetired() []string {
 	return nil
 }
 
-// ViewAccess is one rule of who can read a view, and which rows of the view
-// they see.
-type ViewAccess struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The name of the rule, in lower case, such as "tenant".
-	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	// The name of the rule in the table of the documents, such as "Per
-	// tenant".
-	Title string `protobuf:"bytes,2,opt,name=title,proto3" json:"title,omitempty"`
-	// Who can read a view of the rule, and which rows they see.
-	Description   string `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ViewAccess) Reset() {
-	*x = ViewAccess{}
-	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[1]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ViewAccess) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ViewAccess) ProtoMessage() {}
-
-func (x *ViewAccess) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[1]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ViewAccess.ProtoReflect.Descriptor instead.
-func (*ViewAccess) Descriptor() ([]byte, []int) {
-	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *ViewAccess) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
-}
-
-func (x *ViewAccess) GetTitle() string {
-	if x != nil {
-		return x.Title
-	}
-	return ""
-}
-
-func (x *ViewAccess) GetDescription() string {
-	if x != nil {
-		return x.Description
-	}
-	return ""
-}
-
 // SystemView is one view of the namespace system.
 type SystemView struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The name of the view without "system.", in lower case, such as
 	// "table_tenants".
 	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	// The name of the rule of who can read the view.
-	Access string `protobuf:"bytes,2,opt,name=access,proto3" json:"access,omitempty"`
 	// The columns, in their order.
 	Columns       []*Column `protobuf:"bytes,3,rep,name=columns,proto3" json:"columns,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -184,7 +107,7 @@ type SystemView struct {
 
 func (x *SystemView) Reset() {
 	*x = SystemView{}
-	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[2]
+	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -196,7 +119,7 @@ func (x *SystemView) String() string {
 func (*SystemView) ProtoMessage() {}
 
 func (x *SystemView) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[2]
+	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -209,19 +132,12 @@ func (x *SystemView) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SystemView.ProtoReflect.Descriptor instead.
 func (*SystemView) Descriptor() ([]byte, []int) {
-	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{2}
+	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *SystemView) GetName() string {
 	if x != nil {
 		return x.Name
-	}
-	return ""
-}
-
-func (x *SystemView) GetAccess() string {
-	if x != nil {
-		return x.Access
 	}
 	return ""
 }
@@ -247,7 +163,7 @@ type StatementRows struct {
 
 func (x *StatementRows) Reset() {
 	*x = StatementRows{}
-	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[3]
+	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -259,7 +175,7 @@ func (x *StatementRows) String() string {
 func (*StatementRows) ProtoMessage() {}
 
 func (x *StatementRows) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[3]
+	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -272,7 +188,7 @@ func (x *StatementRows) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatementRows.ProtoReflect.Descriptor instead.
 func (*StatementRows) Descriptor() ([]byte, []int) {
-	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{3}
+	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *StatementRows) GetName() string {
@@ -311,7 +227,7 @@ type Column struct {
 
 func (x *Column) Reset() {
 	*x = Column{}
-	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[4]
+	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -323,7 +239,7 @@ func (x *Column) String() string {
 func (*Column) ProtoMessage() {}
 
 func (x *Column) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[4]
+	mi := &file_osmia_defs_v1_systemviews_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -336,7 +252,7 @@ func (x *Column) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Column.ProtoReflect.Descriptor instead.
 func (*Column) Descriptor() ([]byte, []int) {
-	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{4}
+	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *Column) GetName() string {
@@ -378,24 +294,17 @@ var File_osmia_defs_v1_systemviews_proto protoreflect.FileDescriptor
 
 const file_osmia_defs_v1_systemviews_proto_rawDesc = "" +
 	"\n" +
-	"\x1fosmia/defs/v1/systemviews.proto\x12\rosmia.defs.v1\"\xd0\x01\n" +
-	"\x0eSystemViewList\x125\n" +
-	"\baccesses\x18\x01 \x03(\v2\x19.osmia.defs.v1.ViewAccessR\baccesses\x12/\n" +
+	"\x1fosmia/defs/v1/systemviews.proto\x12\rosmia.defs.v1\"\xa9\x01\n" +
+	"\x0eSystemViewList\x12/\n" +
 	"\x05views\x18\x02 \x03(\v2\x19.osmia.defs.v1.SystemViewR\x05views\x12<\n" +
 	"\n" +
 	"statements\x18\x03 \x03(\v2\x1c.osmia.defs.v1.StatementRowsR\n" +
 	"statements\x12\x18\n" +
-	"\aretired\x18\x04 \x03(\tR\aretired\"X\n" +
-	"\n" +
-	"ViewAccess\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
-	"\x05title\x18\x02 \x01(\tR\x05title\x12 \n" +
-	"\vdescription\x18\x03 \x01(\tR\vdescription\"i\n" +
+	"\aretired\x18\x04 \x03(\tR\aretiredJ\x04\b\x01\x10\x02R\baccesses\"_\n" +
 	"\n" +
 	"SystemView\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
-	"\x06access\x18\x02 \x01(\tR\x06access\x12/\n" +
-	"\acolumns\x18\x03 \x03(\v2\x15.osmia.defs.v1.ColumnR\acolumns\"T\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12/\n" +
+	"\acolumns\x18\x03 \x03(\v2\x15.osmia.defs.v1.ColumnR\acolumnsJ\x04\b\x02\x10\x03R\x06access\"T\n" +
 	"\rStatementRows\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12/\n" +
 	"\acolumns\x18\x02 \x03(\v2\x15.osmia.defs.v1.ColumnR\acolumns\"\x88\x01\n" +
@@ -419,25 +328,23 @@ func file_osmia_defs_v1_systemviews_proto_rawDescGZIP() []byte {
 	return file_osmia_defs_v1_systemviews_proto_rawDescData
 }
 
-var file_osmia_defs_v1_systemviews_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_osmia_defs_v1_systemviews_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_osmia_defs_v1_systemviews_proto_goTypes = []any{
 	(*SystemViewList)(nil), // 0: osmia.defs.v1.SystemViewList
-	(*ViewAccess)(nil),     // 1: osmia.defs.v1.ViewAccess
-	(*SystemView)(nil),     // 2: osmia.defs.v1.SystemView
-	(*StatementRows)(nil),  // 3: osmia.defs.v1.StatementRows
-	(*Column)(nil),         // 4: osmia.defs.v1.Column
+	(*SystemView)(nil),     // 1: osmia.defs.v1.SystemView
+	(*StatementRows)(nil),  // 2: osmia.defs.v1.StatementRows
+	(*Column)(nil),         // 3: osmia.defs.v1.Column
 }
 var file_osmia_defs_v1_systemviews_proto_depIdxs = []int32{
-	1, // 0: osmia.defs.v1.SystemViewList.accesses:type_name -> osmia.defs.v1.ViewAccess
-	2, // 1: osmia.defs.v1.SystemViewList.views:type_name -> osmia.defs.v1.SystemView
-	3, // 2: osmia.defs.v1.SystemViewList.statements:type_name -> osmia.defs.v1.StatementRows
-	4, // 3: osmia.defs.v1.SystemView.columns:type_name -> osmia.defs.v1.Column
-	4, // 4: osmia.defs.v1.StatementRows.columns:type_name -> osmia.defs.v1.Column
-	5, // [5:5] is the sub-list for method output_type
-	5, // [5:5] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	1, // 0: osmia.defs.v1.SystemViewList.views:type_name -> osmia.defs.v1.SystemView
+	2, // 1: osmia.defs.v1.SystemViewList.statements:type_name -> osmia.defs.v1.StatementRows
+	3, // 2: osmia.defs.v1.SystemView.columns:type_name -> osmia.defs.v1.Column
+	3, // 3: osmia.defs.v1.StatementRows.columns:type_name -> osmia.defs.v1.Column
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_osmia_defs_v1_systemviews_proto_init() }
@@ -451,7 +358,7 @@ func file_osmia_defs_v1_systemviews_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_osmia_defs_v1_systemviews_proto_rawDesc), len(file_osmia_defs_v1_systemviews_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

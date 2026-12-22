@@ -176,3 +176,65 @@ func TestGenerateFailsWhenTheRandomBytesFail(t *testing.T) {
 type failingReader struct{ err error }
 
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestParseStaticTokenAndBearerSecret(t *testing.T) {
+	token, hexSum, err := GenerateStaticToken(bytes.NewReader(counting))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseStaticToken(token)
+	if err != nil {
+		t.Fatalf("ParseStaticToken(valid): %v", err)
+	}
+	if hex.EncodeToString(got[:]) != hexSum {
+		t.Errorf("ParseStaticToken digest = %x, want %s", got, hexSum)
+	}
+
+	// Only canonical trailing base64url characters (low 2 bits == 0) are accepted.
+	head := StaticPrefix + strings.Repeat("A", 42)
+	for i, c := range alphabet {
+		_, err := ParseStaticToken(head + string(c))
+		if canonical := i%4 == 0; canonical != (err == nil) {
+			t.Errorf("ParseStaticToken with last char %q: %v, want canonical %t", c, err, canonical)
+		}
+	}
+
+	// Reject malformed inputs without echoing raw input bytes.
+	valid := StaticPrefix + strings.Repeat("A", 43)
+	for _, raw := range []string{
+		"",
+		valid[:StaticTokenLen-1],
+		valid + "A",
+		valid + "=",
+		FencePrefix + strings.Repeat("A", 43),
+		StaticPrefix + strings.Repeat("A", 42) + "+",
+		StaticPrefix + strings.Repeat("A", 42) + "/",
+		"a.b.c",
+	} {
+		sum, err := ParseStaticToken(raw)
+		e, ok := errors.AsType[*dberr.Error](err)
+		if !ok || e.Reason() != reasons.InvalidValue {
+			t.Errorf("ParseStaticToken(%q) = %v, want INVALID_VALUE", raw, err)
+			continue
+		}
+		if sum != ([sha256.Size]byte{}) {
+			t.Errorf("ParseStaticToken(%q) returned non-zero digest on failure", raw)
+		}
+		if raw != "" && strings.Contains(err.Error(), raw) {
+			t.Errorf("ParseStaticToken(%q) echoed input: %v", raw, err)
+		}
+	}
+
+	sec := NewBearerSecret(token)
+	if sec.Raw() != token {
+		t.Errorf("BearerSecret.Raw() = mismatch")
+	}
+	for _, format := range []string{"%s", "%v", "%+v", "%#v"} {
+		if rendered := fmt.Sprintf(format, sec); strings.Contains(rendered, token) || strings.Contains(rendered, token[len(StaticPrefix):]) {
+			t.Errorf("fmt.Sprintf(%q, sec) leaked secret: %q", format, rendered)
+		}
+	}
+	if sec.String() != redacted || sec.GoString() != redacted {
+		t.Errorf("BearerSecret String/GoString = %q / %q, want %q", sec.String(), sec.GoString(), redacted)
+	}
+}

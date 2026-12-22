@@ -42,6 +42,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
@@ -126,12 +127,16 @@ type Begin struct {
 	ReadOnly    bool
 	Fence       fencetoken.Digest
 	TargetShard ids.ShardID
+	Cap         auth.DataTxCap
 }
 
 var errEnded = errors.New("the interactive transaction ended")
 
 // Run executes one interactive transaction on the owning shard's dependencies.
 func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]) (End, error)) error {
+	if err := b.Cap.Check(); err != nil {
+		return err
+	}
 	if err := deps.Slots.Begin(deps.Kind); err != nil {
 		return err
 	}

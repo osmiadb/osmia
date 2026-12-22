@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -300,7 +301,7 @@ func TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads(t *testing.T) {
 	commit := func(c *colNode, tn tenant.Key, sql string) string {
 		t.Helper()
 		mark++
-		err := c.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+		err := c.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 			if _, err := it.Execute(queryprocessor.Step{SQL: sql}); err != nil {
 				return queryprocessor.Rollback, err
 			}

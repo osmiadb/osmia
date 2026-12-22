@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -603,7 +604,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				}
 				return nil
 			},
-		})
+			DataCap: internalcap.MintLoopbackDataTx()})
 		if err != nil {
 			t.Fatalf("Branch 1 (alter_rows_built_again) failed: %v", err)
 		}
@@ -628,7 +629,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				}
 				return nil
 			},
-		})
+			DataCap: internalcap.MintLoopbackDataTx()})
 		if errorReason(err) != reasons.ObjectNotFound {
 			t.Fatalf("Branch 2 (OBJECT_NOT_FOUND): err = %v, want OBJECT_NOT_FOUND", err)
 		}
@@ -636,7 +637,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 		// Branch 3a: DefinitionChanged (interactive tx omits def_col whose DEFAULT
 		// changes concurrently before commit -> TX_CONFLICT; batch retries via Batch.Fit
 		// and observes the updated DEFAULT 555).
-		err = p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		err = p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(step("INSERT INTO kv_ba (id, v) VALUES (3, 10)")); err != nil {
 				return Rollback, err
 			}
@@ -661,7 +662,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				}
 				return nil
 			},
-		})
+			DataCap: internalcap.MintLoopbackDataTx()})
 		if err != nil {
 			t.Fatalf("Branch 3a (DefinitionChanged batch retry) failed: %v", err)
 		}
@@ -673,7 +674,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 		// Branch 3b: ErrNewRule (concurrent CREATE TABLE with LINK to kv_ba adds a new
 		// link rule onto kv_ba while interactive tx deletes a row from kv_ba ->
 		// BuildAgain returns ErrNewRule -> DefinitionChanged -> TX_CONFLICT).
-		err = p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		err = p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(step("DELETE FROM kv_ba WHERE id = 1")); err != nil {
 				return Rollback, err
 			}
@@ -751,7 +752,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			// and backward QueryPage walk directly over uncommitted writes.
 			if sc.PaginatedCheck != nil {
 				pc := sc.PaginatedCheck
-				err := p.Transaction(t.Context(), Begin{Tenant: tn}, func(it *Interactive) (End, error) {
+				err := p.Transaction(t.Context(), Begin{Tenant: tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 					var results []exec.Result
 					for _, st := range steps {
 						res, err := it.Execute(st)

@@ -109,6 +109,23 @@ func TestSettingsLeaveOutTheSecret(t *testing.T) {
 	}
 }
 
+func TestDecodeSecretField(t *testing.T) {
+	var s Secret
+	if err := decodeField(&s, assignment{item: serverflags.AdminToken, where: "the flag --admin-token", value: "tok_val"}); err != nil {
+		t.Fatalf("decodeField(non-empty secret): %v", err)
+	}
+	if s.Value() != "tok_val" {
+		t.Errorf("decoded secret value mismatch")
+	}
+	if err := decodeField(&s, assignment{item: serverflags.AdminToken, where: "the flag --admin-token", value: ""}); err == nil {
+		t.Fatal("decodeField(empty secret) succeeded, want error")
+	}
+	// admin-token stays rejected by Load until implementedFlags enables it.
+	if _, err := Load([]string{"--admin-token", "tok_val"}, noEnv, nil); err == nil {
+		t.Fatal("Load(--admin-token) succeeded, want unimplemented error")
+	}
+}
+
 // --help and -h ask for help only in the place of a flag. The argument after
 // a flag that takes its value from the next argument is that value.
 func TestAsksHelp(t *testing.T) {

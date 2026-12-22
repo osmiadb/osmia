@@ -1,0 +1,50 @@
+package queryprocessor
+
+import (
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+func TestZeroValueCapabilitiesFailAtRuntime(t *testing.T) {
+	l := startLeader(t, newEnv(t, true))
+	var rows queryRows
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{"ExecuteBatch data", func() error {
+			_, _, err := l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("SELECT 1")}})
+			return err
+		}},
+		{"ExecuteBatch catalog", func() error {
+			_, _, err := l.ExecuteBatch(t.Context(), Batch{Catalog: true, Steps: []Step{step("CREATE TABLE t (id INT64, PRIMARY KEY (id))")}})
+			return err
+		}},
+		{"Transaction", func() error {
+			return l.Transaction(t.Context(), Begin{}, func(*Interactive) (End, error) {
+				return Rollback, nil
+			})
+		}},
+		{"FencedQueryPage", func() error {
+			_, err := l.FencedQueryPage(t.Context(), tenant.Key{}, fencetoken.Digest{}, "SELECT 1", nil, 0, "", &rows, auth.QueryCap{})
+			return err
+		}},
+		{"Control", func() error {
+			_, err := l.Control(t.Context(), "PAUSE OUTBOX", nil, auth.ControlCap{})
+			return err
+		}},
+		{"StartJob", func() error {
+			return l.StartJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM r", nil, auth.JobCap{})
+		}},
+		{"ControlJob", func() error {
+			return l.ControlJob(tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, auth.JobCap{})
+		}},
+	}
+	for _, tc := range cases {
+		wantReason(t, tc.name+" with zero capability", tc.run(), reasons.Internal)
+	}
+}

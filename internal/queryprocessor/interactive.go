@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -30,6 +31,8 @@ type Begin struct {
 	// Fence is the digest of the fence_token of the begin, or the zero
 	// Digest when it has none.
 	Fence fencetoken.Digest
+	// Cap authorizes the interactive transaction.
+	Cap auth.DataTxCap
 }
 
 // InteractiveKey is the idempotency key of an interactive transaction.
@@ -48,6 +51,9 @@ const (
 
 // Transaction runs one interactive transaction on the shard owning b.Tenant.
 func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interactive) (End, error)) error {
+	if err := b.Cap.Check(); err != nil {
+		return err
+	}
 	var target Shard
 	targetShard := shardmap.GlobalID
 	if id, ok := b.Tenant.Get(); ok {
@@ -72,6 +78,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 		ReadOnly:    b.ReadOnly,
 		Fence:       b.Fence,
 		TargetShard: targetShard,
+		Cap:         b.Cap,
 	}, run)
 }
 

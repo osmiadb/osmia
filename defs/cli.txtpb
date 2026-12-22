@@ -153,6 +153,11 @@ commands {
   description: "Show the version of the binary"
 }
 commands {
+  name: "ready"
+  kind: KIND_REMOTE
+  description: "Check whether the server is ready to accept requests"
+}
+commands {
   name: "help"
   kind: KIND_BINARY
   description: "Show the usage of the binary, or of the command that the words after it name"

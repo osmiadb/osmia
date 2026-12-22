@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -246,7 +247,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 		if got := queuedOf(w); got != 1 {
 			t.Fatalf("before the PAUSE the worker has %d deliveries, want 1", got)
 		}
-		if res, err := lead.Control(t.Context(), "PAUSE CONSUMER c", nil); err != nil || !res.Changed {
+		if res, err := lead.Control(t.Context(), "PAUSE CONSUMER c", nil, internalcap.MintLoopbackControl()); err != nil || !res.Changed {
 			t.Fatalf("PAUSE CONSUMER = %+v, %v, want a change", res, err)
 		}
 		execSQLTenant(t, lead, "", "EMIT INTO s (type) VALUES ('second')", "EMIT INTO s (type) VALUES ('third')")
@@ -280,7 +281,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 		if !pausedMetric() {
 			t.Error("the metrics of the paused consumer say that it is not paused")
 		}
-		if res, err := lead.Control(t.Context(), "RESUME CONSUMER c", nil); err != nil || !res.Changed {
+		if res, err := lead.Control(t.Context(), "RESUME CONSUMER c", nil, internalcap.MintLoopbackControl()); err != nil || !res.Changed {
 			t.Fatalf("RESUME CONSUMER = %+v, %v, want a change", res, err)
 		}
 		n.o.Executor.RunUntilQuiet()

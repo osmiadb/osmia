@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 )
 
 // The node reads the fence of a tenant from the Adjudicator of its shard,
@@ -55,7 +56,7 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 	n, lead := open(reg)
 	tn := tkTenant(t, lead, "a")
 	id, _ := tn.Get()
-	if _, _, err := lead.ExecuteBatch(t.Context(), queryprocessor.Batch{Tenant: tn, Steps: []queryprocessor.Step{{SQL: "FENCE TENANT"}}, Fence: token}); err != nil {
+	if _, _, err := lead.ExecuteBatch(t.Context(), queryprocessor.Batch{Tenant: tn, Steps: []queryprocessor.Step{{SQL: "FENCE TENANT"}}, Fence: token, DataCap: internalcap.MintLoopbackDataTx()}); err != nil {
 		t.Fatalf("FENCE TENANT: %v", err)
 	}
 	fence, fenced, err := n.LookupTenantFence(tn.TypeID(), id)

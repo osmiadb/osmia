@@ -38,11 +38,35 @@ const (
 	randomBytes = 32
 	// FenceTokenLen is the length of a fence token, in bytes.
 	FenceTokenLen = len(FencePrefix) + 43
+	// StaticTokenLen is the length of a static token, in bytes.
+	StaticTokenLen = len(StaticPrefix) + 43
 )
 
 // encoding is base64url without padding, which refuses an encoding whose
 // unused bits are not 0.
 var encoding = base64.RawURLEncoding.Strict()
+
+// BearerSecret holds a raw bearer credential extracted from a request header
+// or client configuration. Its String and GoString methods return a fixed
+// redacted marker so the secret never reaches logs or error text.
+type BearerSecret struct {
+	raw string
+}
+
+// NewBearerSecret wraps raw as an opaque BearerSecret.
+func NewBearerSecret(raw string) BearerSecret { return BearerSecret{raw: raw} }
+
+// Raw returns the underlying bearer credential string.
+func (s BearerSecret) Raw() string { return s.raw }
+
+// redacted is what BearerSecret displays instead of its raw value.
+const redacted = "[redacted]"
+
+// String returns a fixed redacted text, never the credential value.
+func (BearerSecret) String() string { return redacted }
+
+// GoString returns a fixed redacted text, never the credential value.
+func (BearerSecret) GoString() string { return redacted }
 
 // Digest is the SHA-256 digest of a fence token. The zero Digest is the
 // digest of no token: the empty fence_token of a request.
@@ -98,10 +122,27 @@ func Parse(raw string) (Digest, error) {
 
 // isFenceToken reports whether raw is a fence token in its canonical form.
 func isFenceToken(raw string) bool {
-	if len(raw) != FenceTokenLen || raw[:len(FencePrefix)] != FencePrefix {
+	return isTokenWithPrefix(raw, FencePrefix, FenceTokenLen)
+}
+
+// ParseStaticToken checks that s is a canonical static token
+// (osmia_tok_<43 base64url chars> with zero trailing unused bits, 53 bytes)
+// and returns the SHA-256 digest of its ASCII bytes. Error messages never
+// echo bytes of s.
+func ParseStaticToken(s string) ([sha256.Size]byte, error) {
+	if !isTokenWithPrefix(s, StaticPrefix, StaticTokenLen) {
+		return [sha256.Size]byte{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the static token has %d bytes and is not in canonical form: a static token is %s and 43 characters of base64url without padding, %d bytes in all", len(s), StaticPrefix, StaticTokenLen))
+	}
+	return sha256.Sum256([]byte(s)), nil
+}
+
+// isTokenWithPrefix reports whether raw has prefix, exact total length wantLen,
+// and a strict canonical base64url encoding of randomBytes bytes.
+func isTokenWithPrefix(raw, prefix string, wantLen int) bool {
+	if len(raw) != wantLen || raw[:len(prefix)] != prefix {
 		return false
 	}
-	b, err := encoding.DecodeString(raw[len(FencePrefix):])
+	b, err := encoding.DecodeString(raw[len(prefix):])
 	return err == nil && len(b) == randomBytes
 }
 

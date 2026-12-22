@@ -252,6 +252,19 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 		only = c.Tenant
 	}
 	return eachConsumer(c, func(schema, name string, d *catalog.Consumer) error {
+		if !c.all() {
+			sd, found, err := c.Catalog.Descriptor(d.Stream)
+			if err != nil {
+				return err
+			}
+			stream, ok := sd.(*catalog.Stream)
+			if !found || !ok {
+				return fmt.Errorf("the stream %d of the consumer %d has no definition of a stream", d.Stream, d.ID)
+			}
+			if !stream.Schema.HasTenant() || stream.Schema.TenantTypeID() != only.TypeID() {
+				return nil
+			}
+		}
 		return access.ReadConsumerTenants(access.Look(c.Look), c.Acct, d.ID, d.Stream, only, func(ct access.ConsumerTenant) error {
 			id, ok := ct.Tenant.ID()
 			if !ok {

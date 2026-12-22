@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -504,7 +505,7 @@ type replayed struct {
 // and commits it.
 func commitWith(t *testing.T, l *Processor, k *InteractiveKey, steps ...Step) error {
 	t.Helper()
-	return l.Transaction(t.Context(), Begin{Key: k}, func(tx *Interactive) (End, error) {
+	return l.Transaction(t.Context(), Begin{Key: k, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
 		for _, s := range steps {
 			if _, err := tx.Execute(s); err != nil {
 				return Rollback, err
@@ -534,7 +535,7 @@ func TestAnInteractiveTransactionWithARecordedKeyReplays(t *testing.T) {
 	}
 	again, got := interactiveKey("k", "x")
 	ran := false
-	err := l.Transaction(t.Context(), Begin{Key: again}, func(*Interactive) (End, error) {
+	err := l.Transaction(t.Context(), Begin{Key: again, Cap: internalcap.MintLoopbackDataTx()}, func(*Interactive) (End, error) {
 		ran = true
 		return Commit, nil
 	})
@@ -584,7 +585,7 @@ func TestABeginWaitsForAKeyInProgressUpToTheLimitOfASnapshot(t *testing.T) {
 		done := make(chan error, 1)
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			done <- l.Transaction(t.Context(), Begin{Key: k}, func(*Interactive) (End, error) { return Commit, nil })
+			done <- l.Transaction(t.Context(), Begin{Key: k, Cap: internalcap.MintLoopbackDataTx()}, func(*Interactive) (End, error) { return Commit, nil })
 		})
 		sleep(t, snapshots.HoldMax-time.Nanosecond)
 		synctest.Wait()
@@ -610,7 +611,7 @@ func TestAKeyedInteractiveTransactionCountsItsRecord(t *testing.T) {
 	}
 	batch(t, l, step(createIDs))
 	k, _ := interactiveKey("rolled-back", "r")
-	err = l.Transaction(t.Context(), Begin{Key: k}, func(tx *Interactive) (End, error) {
+	err = l.Transaction(t.Context(), Begin{Key: k, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
 		_, err := tx.Execute(step(insert1))
 		return Rollback, err
 	})
@@ -740,7 +741,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 				},
 				Replay: func([]byte) error { return nil },
 			},
-		})
+			DataCap: internalcap.MintLoopbackDataTx()})
 		return err
 	}
 	wantLimit(t, "batch EMIT with finalized record 1 byte over WritesMax", runBatch(1), reasons.TxTooLarge, "writes")
@@ -816,7 +817,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 			},
 			Replay: func([]byte) error { return nil },
 		},
-	}); err != nil {
+		DataCap: internalcap.MintLoopbackDataTx()}); err != nil {
 		t.Fatal(err)
 	}
 	batchKV := kvRecordBytes("batch-metric")

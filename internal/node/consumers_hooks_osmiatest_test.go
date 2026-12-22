@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -95,7 +96,7 @@ func TestResumeWakesTheWorkerAfterItsCallerStoppedWaiting(t *testing.T) {
 		if err := w.AddCredits(10); err != nil {
 			t.Fatal(err)
 		}
-		if res, err := lead.Control(t.Context(), "PAUSE CONSUMER c", nil); err != nil || !res.Changed {
+		if res, err := lead.Control(t.Context(), "PAUSE CONSUMER c", nil, internalcap.MintLoopbackControl()); err != nil || !res.Changed {
 			t.Fatalf("PAUSE CONSUMER = %+v, %v, want a change", res, err)
 		}
 		execSQLTenant(t, lead, "", "EMIT INTO s (type) VALUES ('first')", "EMIT INTO s (type) VALUES ('second')")
@@ -114,12 +115,12 @@ func TestResumeWakesTheWorkerAfterItsCallerStoppedWaiting(t *testing.T) {
 			}
 		}
 		n.hooks.beforeApply.Store(&hook)
-		if res, err := lead.Control(ctx, "RESUME CONSUMER c", nil); err == nil {
+		if res, err := lead.Control(ctx, "RESUME CONSUMER c", nil, internalcap.MintLoopbackControl()); err == nil {
 			t.Fatalf("RESUME CONSUMER whose caller stopped waiting = %+v, want an error", res)
 		}
 		n.hooks.beforeApply.Store(nil)
 		close(release)
-		if res, err := lead.Control(t.Context(), "RESUME CONSUMER c", nil); err != nil || res.Changed {
+		if res, err := lead.Control(t.Context(), "RESUME CONSUMER c", nil, internalcap.MintLoopbackControl()); err != nil || res.Changed {
 			t.Fatalf("RESUME CONSUMER sent again = %+v, %v, want no change", res, err)
 		}
 		n.o.Executor.RunUntilQuiet()

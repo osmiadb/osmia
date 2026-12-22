@@ -253,7 +253,7 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			// as the free space of the disk, differ between the runs.
 			for _, v := range systemviews.All() {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
-				if v.Access() == systemviews.AccessTenant || crossTenantOnlyViews[v] {
+				if crossTenantOnlyViews[v] {
 					sql = "CROSS TENANT " + sql
 				}
 				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
@@ -272,9 +272,17 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 	})
 }
 
-// crossTenantOnlyViews are the views of the operation of every tenant,
-// which a CROSS TENANT query alone reads.
-var crossTenantOnlyViews = map[systemviews.View]bool{systemviews.TenantFences: true, systemviews.Outbox: true}
+// crossTenantOnlyViews are the views that require a CROSS TENANT query when
+// queried without a tenant: the per-tenant views and the views of the
+// operation of every tenant.
+var crossTenantOnlyViews = map[systemviews.View]bool{
+	systemviews.TableTenants:    true,
+	systemviews.StreamTenants:   true,
+	systemviews.QueueTenants:    true,
+	systemviews.ConsumerTenants: true,
+	systemviews.TenantFences:    true,
+	systemviews.Outbox:          true,
+}
 
 // Each view answers a Query in the modes that its kind takes, and fails
 // with INVALID_REQUEST in the others. A view of the definitions or of the

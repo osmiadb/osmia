@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
@@ -88,7 +89,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence, DataCap: internalcap.MintLoopbackDataTx()})
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +193,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 		res = &osmiav1.ExecuteCatalogTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, Catalog: true, DryRun: req.GetDryRun()})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, Catalog: true, DryRun: req.GetDryRun(), CatalogCap: internalcap.MintLoopbackCatalogTx()})
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +235,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.StartJob(ctx, tn, fence, req.GetSql(), ps)
+	return nil, l.StartJob(ctx, tn, fence, req.GetSql(), ps, internalcap.MintLoopbackJob())
 }
 
 // ControlJob checks the statement of the request, of the class of job
@@ -258,7 +259,7 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.ControlJob(tn, fence, req.GetSql(), ps)
+	return nil, l.ControlJob(tn, fence, req.GetSql(), ps, internalcap.MintLoopbackJob())
 }
 
 // Control runs the statement of the request, of the class of operational
@@ -276,7 +277,7 @@ func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlReque
 	if err != nil {
 		return nil, err
 	}
-	res, err := l.Control(ctx, req.GetSql(), ps)
+	res, err := l.Control(ctx, req.GetSql(), ps, internalcap.MintLoopbackControl())
 	if err != nil {
 		return nil, err
 	}

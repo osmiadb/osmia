@@ -66,6 +66,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -172,9 +173,15 @@ type Server struct {
 	// math.MaxInt64 mean no limit.
 	MemoryLimit int64
 	// DiskFree returns the free space of the disk of the data directory,
-	// in bytes. It is nil for a server in memory, which has no data
-	// directory.
-	DiskFree func() (uint64, error)
+	// in bytes, or None when the server has no data directory or Statfs is
+	// unsupported. It is nil for a server in memory.
+	DiskFree func() (opt.Val[uint64], error)
+	// DiskWriteStopBytes returns the threshold at which the server refuses
+	// writes, in bytes. It is nil when no monitor is attached (0).
+	DiskWriteStopBytes func() uint64
+	// DiskSpaceLow reports whether the 72h/76h disk-space forecast is active.
+	// It is nil when no monitor is attached (false).
+	DiskSpaceLow func() bool
 	// ConsumerWorkers returns the number of the Consume streams that are
 	// connected to the Consumer or the Queue id. It is nil for a server
 	// that connects none.

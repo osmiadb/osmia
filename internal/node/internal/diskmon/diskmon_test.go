@@ -1,0 +1,388 @@
+package diskmon
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
+)
+
+type syncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuf) events(t *testing.T) []string {
+	t.Helper()
+	b.mu.Lock()
+	data := bytes.Clone(b.buf.Bytes())
+	b.mu.Unlock()
+	var out []string
+	for line := range bytes.SplitSeq(bytes.TrimSpace(data), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var rec struct {
+			Event string `json:"event"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		out = append(out, rec.Event)
+	}
+	return out
+}
+
+func newTestFS(avail *atomic.Uint64, errPtr *atomic.Pointer[error]) vfs.FS {
+	return &vfstest.HookFS{
+		Base: vfs.NewMem(),
+		OnStatfs: func(_ vfs.FS, _ string) (vfs.DiskSpace, error) {
+			if ep := errPtr.Load(); ep != nil && *ep != nil {
+				return vfs.DiskSpace{}, *ep
+			}
+			return vfs.DiskSpace{Avail: avail.Load(), Total: 1 << 50}, nil
+		},
+	}
+}
+
+func TestStopBytesFormulaAndUnsupportedOrInMemory(t *testing.T) {
+	vc := clock.NewVirtual(clock.Real{})
+	var avail atomic.Uint64
+	avail.Store(1 << 40)
+	var statErr atomic.Pointer[error]
+	fsys := newTestFS(&avail, &statErr)
+
+	wantBase := uint64(columnar.DefaultTargetFileBytes) + uint64(stream.DefaultSegmentSize) + TxLimitBytes + ReservedMarginBytes
+	refMax := int64(5 << 20)
+
+	m := New(Config{
+		FS:            fsys,
+		Dir:           "data",
+		InMemory:      false,
+		Clock:         vc,
+		Logger:        nil,
+		StopOnFailure: func(error) {},
+		KVStores:      nil,
+		RefStepMax:    func() int64 { return refMax },
+		DataShards:    nil,
+	})
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := uint64(m.StopBytes()), wantBase+uint64(refMax); got != want {
+		t.Fatalf("StopBytes = %d, want %d", got, want)
+	}
+	if free, ok := m.FreeBytes().Get(); !ok || uint64(free) != 1<<40 {
+		t.Fatalf("FreeBytes = (%d, %v), want (%d, true)", free, ok, uint64(1<<40))
+	}
+
+	// ErrUnsupported clears threshold and free bytes.
+	unsup := errors.ErrUnsupported
+	statErr.Store(&unsup)
+	if err := m.Refresh(); err != nil {
+		t.Fatalf("Refresh(ErrUnsupported) = %v, want nil", err)
+	}
+	if m.StopBytes() != 0 || m.FreeBytes().IsSome() || m.IsDiskFull() || m.DiskSpaceLow() {
+		t.Fatalf("after ErrUnsupported snapshot = %+v, want all zero/false/None", m.Snapshot())
+	}
+
+	// InMemory always stays at 0/None/false.
+	memMon := New(Config{
+		FS:            nil,
+		Dir:           "",
+		InMemory:      true,
+		Clock:         vc,
+		Logger:        nil,
+		StopOnFailure: func(error) {},
+		KVStores:      nil,
+		RefStepMax:    func() int64 { return refMax },
+		DataShards:    nil,
+	})
+	if err := memMon.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if memMon.StopBytes() != 0 || memMon.FreeBytes().IsSome() || memMon.IsDiskFull() || memMon.DiskSpaceLow() {
+		t.Fatalf("in-memory snapshot = %+v, want all zero/false/None", memMon.Snapshot())
+	}
+}
+
+type stepClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newStepClock(t time.Time) *stepClock { return &stepClock{now: t} }
+
+func (c *stepClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *stepClock) After(d time.Duration) <-chan time.Time {
+	ch := make(chan time.Time, 1)
+	ch <- c.Now().Add(d)
+	return ch
+}
+
+func (c *stepClock) Advance(d time.Duration) (time.Time, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	return c.now, nil
+}
+
+func TestDiskFullTransitionsForecastHysteresisAndBackwardClock(t *testing.T) {
+	vc := newStepClock(time.Unix(1_700_000_000, 0).UTC())
+	var avail atomic.Uint64
+	var statErr atomic.Pointer[error]
+	fsys := newTestFS(&avail, &statErr)
+	var buf syncBuf
+	logger := logging.New(&buf, slog.LevelInfo)
+
+	m := New(Config{
+		FS:            fsys,
+		Dir:           "data",
+		InMemory:      false,
+		Clock:         vc,
+		Logger:        logger,
+		StopOnFailure: func(error) {},
+		KVStores:      nil,
+		RefStepMax:    func() int64 { return 0 },
+		DataShards:    nil,
+	})
+	stop := uint64(columnar.DefaultTargetFileBytes) + uint64(stream.DefaultSegmentSize) + TxLimitBytes + ReservedMarginBytes
+
+	// Seed ring at stop + 100 GiB.
+	const giB = uint64(1 << 30)
+	avail.Store(stop + 100*giB)
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if m.IsDiskFull() || m.DiskSpaceLow() {
+		t.Fatalf("initial snapshot = %+v, want healthy", m.Snapshot())
+	}
+
+	// A brief burst shorter than SampleInterval does not trigger a false
+	// 72h forecast warning while free space remains well above stop.
+	if _, err := vc.Advance(200 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	avail.Store(stop + 100*giB - (1 << 20))
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if m.DiskSpaceLow() {
+		t.Fatalf("200ms drop triggered DiskSpaceLow before SampleInterval elapsed: %+v", m.Snapshot())
+	}
+
+	// After 30m, drop 720 MiB (rate 1440 MiB/h): ETA = 101680/1440 = 70.61h <= 72h -> enters disk_space_low.
+	if _, err := vc.Advance(30*time.Minute - 200*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	avail.Store(stop + 100*giB - (720 << 20))
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if !m.DiskSpaceLow() || m.IsDiskFull() {
+		t.Fatalf("at <=72h ETA snapshot = %+v, want low=true full=false", m.Snapshot())
+	}
+
+	// Advance SampleInterval (total dt = 0.515625h, still inside the 1h window
+	// anchored at t0) with net drop 700 MiB -> ETA = 74.91h (72h..76h) -> stays low.
+	if _, err := vc.Advance(SampleInterval); err != nil {
+		t.Fatal(err)
+	}
+	avail.Store(stop + 100*giB - (700 << 20))
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if !m.DiskSpaceLow() {
+		t.Fatalf("at ~74.91h ETA (hysteresis band) DiskSpaceLow became false")
+	}
+
+	// Advance SampleInterval (total dt = 0.53125h) with net drop 690 MiB -> ETA = 78.31h > 76h -> exits low.
+	if _, err := vc.Advance(SampleInterval); err != nil {
+		t.Fatal(err)
+	}
+	avail.Store(stop + 100*giB - (690 << 20))
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if m.DiskSpaceLow() {
+		t.Fatalf("at ~78.31h ETA (>76h exit horizon) DiskSpaceLow stayed true")
+	}
+
+	// Enter DISK_FULL and verify recovery callback runs outside mu.
+	var recovered atomic.Int32
+	m.OnRecover(func() {
+		if m.IsDiskFull() {
+			t.Error("recovery callback observed IsDiskFull=true")
+		}
+		// Registering a callback inside recovery proves mu is not held.
+		m.OnRecover(func() {})
+		recovered.Add(1)
+	})
+	resumedBefore := testport.SceneCount(testport.DiskFullResumed)
+	avail.Store(stop - 1)
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if !m.IsDiskFull() || !m.DiskSpaceLow() {
+		t.Fatalf("below stop snapshot = %+v, want full=true low=true", m.Snapshot())
+	}
+	// Second refresh while still full emits no duplicate transition.
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	avail.Store(stop + 100*giB)
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if m.IsDiskFull() || m.DiskSpaceLow() || recovered.Load() != 1 {
+		t.Fatalf("after recovery snapshot=%+v recovered=%d, want healthy and recovered=1", m.Snapshot(), recovered.Load())
+	}
+	if testport.Enabled && testport.SceneCount(testport.DiskFullResumed)-resumedBefore != 1 {
+		t.Fatalf("disk_full_resumed scene delta = %d, want 1", testport.SceneCount(testport.DiskFullResumed)-resumedBefore)
+	}
+
+	gotEvents := buf.events(t)
+	wantEvents := []string{
+		"disk_space_low",
+		"disk_space_recovered",
+		"writes_rejected",
+		"disk_space_low",
+		"writes_resumed",
+		"disk_space_recovered",
+	}
+	if len(gotEvents) != len(wantEvents) {
+		t.Fatalf("events = %v, want %v", gotEvents, wantEvents)
+	}
+	for i := range wantEvents {
+		if gotEvents[i] != wantEvents[i] {
+			t.Fatalf("events[%d] = %q (all %v), want %v", i, gotEvents[i], gotEvents, wantEvents)
+		}
+	}
+}
+
+func TestSampleRingBackwardClockAndHysteresisExactMath(t *testing.T) {
+	var r sampleRing
+	base := time.Unix(1_000_000, 0).UTC()
+	for i := range ForecastSlots + 5 {
+		r.update(base.Add(time.Duration(i)*SampleInterval), signedBytes{mag: uint64(1000 - i)})
+	}
+	if r.len > ForecastSlots {
+		t.Fatalf("ring len = %d, exceeds %d", r.len, ForecastSlots)
+	}
+	// Backward jump prunes all entries after new time.
+	mid := base.Add(10 * SampleInterval)
+	r.update(mid, signedBytes{mag: 500})
+	if r.at(r.len - 1).at.After(mid) {
+		t.Fatalf("ring kept entry %v after backward jump to %v", r.at(r.len-1).at, mid)
+	}
+	// Exact 72h boundary and 76h boundary with 128-bit arithmetic.
+	if !withinHorizon(72, 1, time.Hour, ForecastEntryHorizon) {
+		t.Fatal("exact 72h ETA should enter disk_space_low")
+	}
+	if withinHorizon(73, 1, time.Hour, ForecastEntryHorizon) {
+		t.Fatal("73h ETA should not enter disk_space_low")
+	}
+	if !withinHorizon(76, 1, time.Hour, ForecastExitHorizon) {
+		t.Fatal("exact 76h ETA should stay inside hysteresis")
+	}
+	if withinHorizon(77, 1, time.Hour, ForecastExitHorizon) {
+		t.Fatal("77h ETA should exit disk_space_low")
+	}
+	// Large values that would overflow 64-bit multiplication.
+	const big = uint64(1) << 50
+	if !withinHorizon(big, big/72+1, time.Hour, ForecastEntryHorizon) {
+		t.Fatal("128-bit withinHorizon failed on large margin")
+	}
+}
+
+func TestUnexpectedStatfsErrorAndConcurrentReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: vc, Stepped: true})
+		defer func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		var avail atomic.Uint64
+		avail.Store(1 << 40)
+		var statErr atomic.Pointer[error]
+		var stops atomic.Int32
+		m := New(Config{
+			FS:            newTestFS(&avail, &statErr),
+			Dir:           "data",
+			InMemory:      false,
+			Clock:         vc,
+			Logger:        nil,
+			StopOnFailure: func(error) { stops.Add(1) },
+			KVStores:      nil,
+			RefStepMax:    func() int64 { return 0 },
+			DataShards:    nil,
+		})
+		// Before Start, unexpected error returns without calling stopOnFailure.
+		ioErr := errors.New("statfs io failure")
+		statErr.Store(&ioErr)
+		if err := m.Refresh(); !errors.Is(err, ioErr) || stops.Load() != 0 {
+			t.Fatalf("pre-Start Refresh = (%v, stops=%d), want (%v, 0)", err, stops.Load(), ioErr)
+		}
+		statErr.Store(nil)
+		m.Start(ex)
+		defer func() {
+			if err := m.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+
+		// Debounced Wake schedules within 10ms.
+		m.Wake()
+		m.Wake()
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		w := testworkers.Start(2, func(i int) error {
+			for range 20 {
+				if i == 0 {
+					_ = m.Refresh()
+				} else {
+					_ = m.IsDiskFull()
+					_ = m.Snapshot()
+				}
+			}
+			return nil
+		})
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		// After Start, unexpected error triggers stopOnFailure.
+		statErr.Store(&ioErr)
+		if err := m.Refresh(); !errors.Is(err, ioErr) || stops.Load() != 1 {
+			t.Fatalf("post-Start Refresh = (%v, stops=%d), want (%v, 1)", err, stops.Load(), ioErr)
+		}
+	})
+}

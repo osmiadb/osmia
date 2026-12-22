@@ -70,6 +70,9 @@ type Registry struct {
 	consumeStreams atomic.Pointer[func() int]
 	// columnar gives the values of the metrics osmia_columnar_*.
 	columnar columnarObserver
+	// disk gives the values of the metrics osmia_disk_*.
+	disk               atomic.Pointer[func() Disk]
+	diskFreeRegistered atomic.Bool
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -189,6 +192,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerColumnar(); err != nil {
+		return nil, err
+	}
+	if err := r.registerDisk(); err != nil {
 		return nil, err
 	}
 	if err := registerProcess(r.reg); err != nil {

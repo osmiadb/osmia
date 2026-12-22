@@ -17,11 +17,10 @@ import (
 //
 // The server writes the disk format of its build, and has no older format
 // to go back to: finalized is TRUE, and min_downgrade_version is the version
-// of the build. The server refuses no write for the free space of its disk:
-// disk_write_stop_bytes is 0, and disk_space_low is FALSE. It sends no
-// backup: backup_pending_wal_bytes is 0, and backup_lag is NULL. A server in
-// memory has no data directory, and NULL for disk_free_bytes. outbox_paused
-// is the state of the catalog at the snapshot of the statement.
+// of the build. It sends no backup: backup_pending_wal_bytes is 0, and
+// backup_lag is NULL. A server in memory has no data directory, and NULL for
+// disk_free_bytes. outbox_paused is the state of the catalog at the snapshot
+// of the statement.
 func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) error) error {
 	control, err := catalog.Get(c.controlState).ControlState()
 	if err != nil {
@@ -33,7 +32,17 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 		if err != nil {
 			return err
 		}
-		free = types.Uint64Value(n)
+		if b, ok := n.Get(); ok {
+			free = types.Uint64Value(b)
+		}
+	}
+	var stopBytes uint64
+	if c.Server.DiskWriteStopBytes != nil {
+		stopBytes = c.Server.DiskWriteStopBytes()
+	}
+	var spaceLow bool
+	if c.Server.DiskSpaceLow != nil {
+		spaceLow = c.Server.DiskSpaceLow()
 	}
 	limit := types.Null()
 	if l := c.Server.MemoryLimit; l > 0 && l < math.MaxInt64 {
@@ -48,8 +57,8 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 		TzdataVersion:         types.StringValue(tzdata.Version()),
 		UnicodeVersion:        types.StringValue(version.UnicodeVersion()),
 		DiskFreeBytes:         free,
-		DiskWriteStopBytes:    types.Uint64Value(0),
-		DiskSpaceLow:          types.BoolValue(false),
+		DiskWriteStopBytes:    types.Uint64Value(stopBytes),
+		DiskSpaceLow:          types.BoolValue(spaceLow),
 		BackupPendingWalBytes: types.Uint64Value(0),
 		BackupLag:             types.Null(),
 		InMemory:              types.BoolValue(c.Server.InMemory),

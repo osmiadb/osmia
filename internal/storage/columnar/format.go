@@ -68,6 +68,11 @@ const (
 	// headerColumn is the bytes of one column in a header.
 	headerColumn = 9
 	footerSize   = 32
+	// FrameOverheadBytes is the fixed framing allowance added to a .cpart
+	// file's size when reserving workspace for its rewrite. It covers the
+	// largest possible header (columnsMax columns), the directory checksum,
+	// and the footer with margin.
+	FrameOverheadBytes = 64 << 10
 	// columnsMax is the most user columns of a file.
 	columnsMax = 1024
 	// sysChunks is the number of the chunks of the system columns in each

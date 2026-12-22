@@ -26,10 +26,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -39,13 +41,9 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// MarkRewriteAge is the age of the oldest mark in a .cpart file at which a
-// rewrite removes stale copies.
+// MarkRewriteAge is the cumulative-uptime age of the oldest mark in a .cpart
+// file at which a rewrite removes stale copies.
 const MarkRewriteAge = 72 * time.Hour
-
-// SealRoomBytes is the free disk space threshold below which seals pause while
-// rewrites continue.
-const SealRoomBytes = 64<<20 + 256<<20 + columnar.DefaultTargetFileBytes
 
 // PassInterval and SmallPassInterval bound the pause between idle passes over
 // the Data Shards under normal and small-threshold configurations.
@@ -61,9 +59,6 @@ type Shard struct {
 	ID        ids.ShardID
 	Machine   *statemachine.Machine
 	LockApply func() func()
-	// FreeSpace returns the available disk bytes for the shard, or None for
-	// an in-memory shard or a filesystem that does not report free space.
-	FreeSpace func() (opt.Val[uint64], error)
 }
 
 // Config configures a Runner. Every field is required.
@@ -74,8 +69,12 @@ type Config struct {
 	Executor      *background.Executor
 	Pool          *kv.Pool
 	Cache         *columnar.ChunkCache
+	Uptime        *uptime.Tracker
 	AllMachines   []*statemachine.Machine
 	DataShards    []Shard
+	DiskFull      func() bool
+	FreeBytes     func() opt.Val[vfs.DiskBytes]
+	WakeDisk      func()
 	Checkpoint    func() error
 	SetDue        func()
 	StopOnFailure func(error)
@@ -88,10 +87,14 @@ type Runner struct {
 	executor      *background.Executor
 	pool          *kv.Pool
 	cache         *columnar.ChunkCache
+	uptime        *uptime.Tracker
 	allMachines   []*statemachine.Machine
 	dataShards    []Shard
 	byID          map[ids.ShardID]Shard
 	turns         map[ids.ShardID]chan struct{}
+	diskFull      func() bool
+	freeBytes     func() opt.Val[vfs.DiskBytes]
+	wakeDisk      func()
 	checkpoint    func() error
 	setDue        func()
 	stopOnFailure func(error)
@@ -101,11 +104,12 @@ type Runner struct {
 	armed atomic.Bool
 
 	// Only step accesses the pass cursor fields below.
-	shard    int
-	inPass   bool
-	busy     bool
-	lastPass time.Time
-	due      time.Time
+	shard     int
+	inPass    bool
+	busy      bool
+	retryRoom bool
+	lastPass  time.Time
+	due       time.Time
 
 	sealBytes, rewriteBytes atomic.Uint64
 	sealRows                int64
@@ -126,10 +130,14 @@ func New(cfg Config) *Runner {
 		executor:      cfg.Executor,
 		pool:          cfg.Pool,
 		cache:         cfg.Cache,
+		uptime:        cfg.Uptime,
 		allMachines:   slices.Clone(cfg.AllMachines),
 		dataShards:    slices.Clone(cfg.DataShards),
 		byID:          byID,
 		turns:         turns,
+		diskFull:      cfg.DiskFull,
+		freeBytes:     cfg.FreeBytes,
+		wakeDisk:      cfg.WakeDisk,
 		checkpoint:    cfg.Checkpoint,
 		setDue:        cfg.SetDue,
 		stopOnFailure: cfg.StopOnFailure,
@@ -186,13 +194,36 @@ func (r *Runner) Close() error {
 	return err
 }
 
+// SyncUptime replaces tracked .cpart uptime stamps for shardID after a
+// snapshot install, stamping every dirty or deleted part with uptime.Now().
+func (r *Runner) SyncUptime(shardID ids.ShardID, parts []statemachine.ColumnarPart) {
+	now := r.uptime.Now()
+	for _, e := range r.uptime.Cparts() {
+		if e.Key.Shard == shardID {
+			r.uptime.DeleteCpart(shardID, e.Key.Digest)
+		}
+	}
+	for _, p := range parts {
+		hasDel := p.Meta.GetOldestDeletedAtMicros() > 0
+		hasMark := p.Meta.GetMarkedRows() > 0
+		if !hasDel && !hasMark {
+			continue
+		}
+		st := uptime.CpartStamp{MarkedAt: now}
+		if hasDel {
+			st.DeletedAt = opt.Some(now)
+		}
+		r.uptime.SetCpart(shardID, uptime.PartDigest(p.Hash), st)
+	}
+}
+
 // step runs one maintenance step on the current shard of the pass.
 func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if !r.inPass {
 		if next := r.lastPass.Add(r.passInterval); !r.lastPass.IsZero() && r.clock.Now().Before(next) {
 			return background.Next{At: next}, nil
 		}
-		r.inPass, r.due = true, time.Time{}
+		r.inPass, r.due, r.retryRoom = true, time.Time{}, false
 		r.armed.Store(false)
 	}
 	ok, rest := r.turn.Claim(r.executor.Elapsed())
@@ -200,10 +231,13 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 		return background.Next{After: rest}, nil
 	}
 	sh := r.dataShards[r.shard]
-	written, did, err := r.work(ctx, sh)
+	written, did, retryAfter, err := r.work(ctx, sh)
 	r.turn.Done(r.executor.Elapsed(), written)
 	if err != nil {
 		return background.Next{}, err
+	}
+	if retryAfter > 0 {
+		r.retryRoom = true
 	}
 	if did {
 		r.busy = true
@@ -215,8 +249,13 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	}
 	r.shard, r.inPass = 0, false
 	if r.busy {
-		r.busy = false
+		r.busy, r.retryRoom = false, false
 		return background.Next{More: true}, nil
+	}
+	if r.retryRoom {
+		r.retryRoom = false
+		r.lastPass = time.Time{}
+		return background.Next{After: storagefixed.RoomRetryInterval}, nil
 	}
 	r.lastPass = r.clock.Now()
 	if r.armed.Swap(false) {
@@ -234,9 +273,9 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	return background.Next{More: true}, nil
 }
 
-func (r *Runner) work(ctx context.Context, sh Shard) (written uint64, did bool, err error) {
+func (r *Runner) work(ctx context.Context, sh Shard) (written uint64, did bool, retryAfter time.Duration, err error) {
 	if ctx.Err() != nil {
-		return 0, false, ctx.Err()
+		return 0, false, 0, ctx.Err()
 	}
 	release := r.AcquireShard(sh.ID)
 	defer release()
@@ -244,26 +283,90 @@ func (r *Runner) work(ctx context.Context, sh Shard) (written uint64, did bool, 
 	unlock := sh.LockApply()
 	parts := sh.Machine.ColumnarParts()
 	unlock()
+	if p, ok := r.syncAndCandidate(sh.ID, parts); ok {
+		if !r.hasRewriteRoom(p.Meta.GetSizeBytes()) {
+			return 0, false, storagefixed.RoomRetryInterval, nil
+		}
+		written, err = r.rewrite(sh, p.TableID, p.Hash)
+		r.rewriteBytes.Add(written)
+		return written, true, 0, ignoreStale(err)
+	}
+	if r.diskFull() {
+		return 0, false, 0, nil
+	}
+	written, did, err = r.sealNext(sh)
+	r.sealBytes.Add(written)
+	return written, did, 0, ignoreStale(err)
+}
+
+func (r *Runner) syncAndCandidate(shardID ids.ShardID, parts []statemachine.ColumnarPart) (statemachine.ColumnarPart, bool) {
+	uptimeNow := r.uptime.Now()
+	live := make(map[uptime.PartDigest]struct{}, len(parts))
+	var delCand, markCand statemachine.ColumnarPart
+	var hasDelCand, hasMarkCand bool
 	for _, p := range parts {
-		if p.OldestMarkMicros > 0 {
-			due := time.UnixMicro(int64(p.OldestMarkMicros)).Add(MarkRewriteAge)
+		digest := uptime.PartDigest(p.Hash)
+		live[digest] = struct{}{}
+		hasDel := p.Meta.GetOldestDeletedAtMicros() > 0
+		hasMark := p.Meta.GetMarkedRows() > 0
+		if !hasDel && !hasMark {
+			r.uptime.DeleteCpart(shardID, digest)
+			continue
+		}
+		st, found := r.uptime.Cpart(shardID, digest)
+		changed := false
+		if !found {
+			st = uptime.CpartStamp{MarkedAt: uptimeNow}
+			changed = true
+		}
+		if hasDel && !st.DeletedAt.IsSome() {
+			st.DeletedAt = opt.Some(uptimeNow)
+			changed = true
+		}
+		if changed {
+			r.uptime.SetCpart(shardID, digest, st)
+		}
+		if hasMark {
+			remaining := MarkRewriteAge - max(0, uptimeNow-st.MarkedAt)
+			due := r.uptime.WakeAt(remaining)
 			if r.due.IsZero() || due.Before(r.due) {
 				r.due = due
 			}
 		}
+		if hasDel && !hasDelCand {
+			delCand, hasDelCand = p, true
+		}
+		if hasMark && !hasMarkCand && (markedAtRewriteRatio(p.Meta.GetMarkedRows(), p.Meta.GetRowCount()) || uptimeNow-st.MarkedAt >= MarkRewriteAge) {
+			markCand, hasMarkCand = p, true
+		}
 	}
-	if p, ok := rewriteCandidate(parts, r.clock.Now()); ok {
-		written, err = r.rewrite(sh, p.TableID, p.Hash)
-		r.rewriteBytes.Add(written)
-		return written, true, ignoreStale(err)
+	for _, e := range r.uptime.Cparts() {
+		if e.Key.Shard == shardID {
+			if _, ok := live[e.Key.Digest]; !ok {
+				r.uptime.DeleteCpart(shardID, e.Key.Digest)
+			}
+		}
 	}
-	full, err := r.diskFull(sh)
-	if err != nil || full {
-		return 0, false, err
+	if hasDelCand {
+		return delCand, true
 	}
-	written, did, err = r.sealNext(sh)
-	r.sealBytes.Add(written)
-	return written, did, ignoreStale(err)
+	if hasMarkCand {
+		return markCand, true
+	}
+	return statemachine.ColumnarPart{}, false
+}
+
+func (r *Runner) hasRewriteRoom(sizeBytes uint64) bool {
+	avail, ok := r.freeBytes().Get()
+	if !ok {
+		return true
+	}
+	need := uint64(columnar.FrameOverheadBytes)
+	return uint64(avail) >= need && uint64(avail)-need >= sizeBytes
+}
+
+func markedAtRewriteRatio(marked, rowCount uint64) bool {
+	return marked > 0 && (marked >= (rowCount+4)/5)
 }
 
 func ignoreStale(err error) error {
@@ -273,45 +376,30 @@ func ignoreStale(err error) error {
 	return err
 }
 
-func (r *Runner) install(sh Shard, v *statemachine.View, b *statemachine.ProjectionBuild) error {
+func (r *Runner) install(sh Shard, v *statemachine.View, b *statemachine.ProjectionBuild, retiredHash opt.Val[uptime.PartDigest]) error {
 	r.hooks.onAfterBuild(sh.ID)
 	unlock := sh.LockApply()
 	retired, err := sh.Machine.InstallProjection(b)
 	unlock()
 	err = errors.Join(err, v.Close())
-	if err != nil || !retired {
+	if err != nil {
 		return err
 	}
-	full, err := r.diskFull(sh)
-	if err != nil || full {
-		return errors.Join(err, r.checkpoint())
+	if h, ok := retiredHash.Get(); ok {
+		r.uptime.DeleteCpart(sh.ID, h)
 	}
+	if !retired {
+		r.wakeDisk()
+		return nil
+	}
+	if r.diskFull() {
+		cerr := r.checkpoint()
+		r.wakeDisk()
+		return cerr
+	}
+	r.wakeDisk()
 	r.setDue()
 	return nil
-}
-
-func rewriteCandidate(parts []statemachine.ColumnarPart, now time.Time) (statemachine.ColumnarPart, bool) {
-	if i := slices.IndexFunc(parts, func(p statemachine.ColumnarPart) bool { return p.Meta.GetOldestDeletedAtMicros() > 0 }); i >= 0 {
-		return parts[i], true
-	}
-	due := ids.EpochMicrosOf(now.Add(-MarkRewriteAge))
-	i := slices.IndexFunc(parts, func(p statemachine.ColumnarPart) bool {
-		marked := p.Meta.GetMarkedRows()
-		return marked > 0 && (marked*5 >= p.Meta.GetRowCount() || p.OldestMarkMicros <= due)
-	})
-	if i < 0 {
-		return statemachine.ColumnarPart{}, false
-	}
-	return parts[i], true
-}
-
-func (r *Runner) diskFull(sh Shard) (bool, error) {
-	avail, err := sh.FreeSpace()
-	if err != nil {
-		return false, diskerr.Corrupted(fmt.Errorf("read the free space of the disk of shard %q: %w", sh.ID, err))
-	}
-	bytes, ok := avail.Get()
-	return ok && bytes < SealRoomBytes, nil
 }
 
 func (r *Runner) sealNext(sh Shard) (uint64, bool, error) {
@@ -353,7 +441,7 @@ func (r *Runner) sealNext(sh Shard) (uint64, bool, error) {
 	for _, part := range b.Parts() {
 		written += part.SizeBytes
 	}
-	return written, true, r.install(sh, v, b)
+	return written, true, r.install(sh, v, b, opt.None[uptime.PartDigest]())
 }
 
 func (r *Runner) sealable(m *statemachine.Machine) (def *catalog.Table, found bool, err error) {
@@ -388,7 +476,7 @@ func (r *Runner) rewrite(sh Shard, tableID ids.ObjectID, hash [sha256.Size]byte)
 	for _, part := range b.Parts() {
 		written += part.SizeBytes
 	}
-	return written, r.install(sh, v, b)
+	return written, r.install(sh, v, b, opt.Some(uptime.PartDigest(hash)))
 }
 
 func stepTableDef(v *statemachine.View, tableID ids.ObjectID) (*catalog.Table, error) {

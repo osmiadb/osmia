@@ -26,6 +26,8 @@ const (
 	DiskSpace          = "disk_space"
 
 	// The defects.
+	DiskFullAllowsWrites           = "disk_full_allows_writes"
+	DiskFullBlocksReclaim          = "disk_full_blocks_reclaim"
 	ServeTwice                     = "serve_twice"
 	InternalError                  = "internal_error"
 	ErrorAtSizeLimit               = "error_at_size_limit"
@@ -146,4 +148,6 @@ const (
 	BitmapOrderCpartGroupSkipped = "bitmap_order_cpart_group_skipped"
 	BitmapOrderCpartGroupPruned  = "bitmap_order_cpart_group_pruned"
 	BitmapOrderStreamPivot       = "bitmap_order_stream_pivot"
+	DiskFullRejected             = "disk_full_rejected"
+	DiskFullResumed              = "disk_full_resumed"
 )

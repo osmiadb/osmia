@@ -432,12 +432,23 @@ func TestAFullDiskPausesTheSealsAndNotTheRewrites(t *testing.T) {
 	sh := shards[0]
 	c.insert(tns[0], 0, 40)
 	c.insert(tns[1], 100, 140)
-	c.disk.avail.Store(colbuild.SealRoomBytes - 1)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
+	stop := uint64(c.n.diskMon.StopBytes())
+	c.disk.avail.Store(stop - 1)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
 	c.run()
 	if ps := parts(sh); len(ps) != 0 {
 		t.Fatalf("with a full disk the shard has the files %v, want none", ps)
 	}
-	c.disk.avail.Store(colbuild.SealRoomBytes)
+	stop = uint64(c.n.diskMon.StopBytes())
+	c.disk.avail.Store(stop)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
 	c.run()
 	if ps := parts(sh); len(ps) != 1 {
 		t.Fatalf("with free space the shard has the files %v, want one", ps)
@@ -445,7 +456,16 @@ func TestAFullDiskPausesTheSealsAndNotTheRewrites(t *testing.T) {
 	before := c.n.columnarMustStats(t).SizeBytes
 	c.exec(tns[0], "PURGE TENANT")
 	c.insert(tns[1], 140, 240)
-	c.disk.avail.Store(colbuild.SealRoomBytes - 1)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
+	// Set free space well below the post-checkpoint stop threshold (so
+	// flushing the memtable during the rewrite's checkpoint does not exit
+	// DISK_FULL) yet above the rewrite workspace (SizeBytes + FrameOverheadBytes).
+	c.disk.avail.Store(stop / 2)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
 	c.run()
 	ps := parts(sh)
 	if len(ps) != 1 || ps[0].Meta.GetRowCount() != 40 || ps[0].Meta.GetOldestDeletedAtMicros() != 0 {
@@ -660,6 +680,9 @@ func (c *colNode) rewriteAfterCheckpoint(tn tenant.Key, sh *shardUnit, avail uin
 	c.n.checkpointNow(c.t)
 	old := parts(sh)[0].Hash
 	c.disk.avail.Store(avail)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		c.t.Fatal(err)
+	}
 	c.n.o.Executor.Resume(background.Maintenance)
 	c.runUntil(func() bool {
 		ps := parts(sh)
@@ -712,7 +735,7 @@ func TestARewriteOnAFullDiskLetsGoOfItsOldFileAtOnce(t *testing.T) {
 	tn, sh := tns[0], shards[0]
 	c.insert(tn, 0, 100)
 	c.run()
-	exists := c.rewriteAfterCheckpoint(tn, sh, colbuild.SealRoomBytes-1)
+	exists := c.rewriteAfterCheckpoint(tn, sh, uint64(c.n.diskMon.StopBytes())-1)
 	if exists() || sh.machine.Unflushed() {
 		t.Error("the old file stays after a rewrite on a full disk, with no entry after the rewrite")
 	}

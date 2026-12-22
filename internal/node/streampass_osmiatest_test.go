@@ -100,8 +100,13 @@ func stepBehindClient(t *testing.T, n *Node, ex *background.Executor, sh *shardU
 	}
 	ran := make(chan string, 1)
 	go func() {
-		name, _ := ex.Step()
-		ran <- name
+		for {
+			name, ok := ex.Step()
+			if !ok || name != "disk space monitor" {
+				ran <- name
+				return
+			}
+		}
 	}()
 	synctest.Wait()
 	ans, err := alone.Commit(t.Context(), req(alone.LSN()))

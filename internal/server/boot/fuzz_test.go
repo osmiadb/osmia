@@ -78,7 +78,7 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 	if err != nil {
 		f.Fatalf("make metrics registry: %v", err)
 	}
-	fsys, stopDisk, err := disk(vfs.NewMem(), d.Halt, d.Config.DataDir, d.Clock)
+	fsys, setOnSpace, stopDisk, err := disk(vfs.NewMem(), d.Halt, d.Config.DataDir, d.Clock)
 	if err != nil {
 		f.Fatalf("disk: %v", err)
 	}
@@ -86,11 +86,13 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 	if err != nil {
 		f.Fatalf("openNode: %v", err)
 	}
+	setOnSpace(n.RefreshDiskSpace)
 	lead, err := n.Lead(context.Background())
 	if err != nil {
 		f.Fatalf("Lead: %v", err)
 	}
 	f.Cleanup(func() {
+		setOnSpace(nil)
 		if cerr := n.Close(context.Background(), false); cerr != nil {
 			f.Errorf("close node: %v", cerr)
 		}

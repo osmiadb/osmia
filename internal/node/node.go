@@ -195,11 +195,13 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
@@ -346,6 +348,7 @@ type Node struct {
 	uptime         *uptime.Tracker
 	catObservers   *catobserver.Registry
 	tokenUsage     *tokenuse.Tracker
+	diskMon        *diskmon.Monitor
 	metricsAgg     *nodemetrics.Aggregator
 	metricsCol     *nodemetrics.Collector
 	checkpointer   *checkpointer.Checkpointer
@@ -603,7 +606,54 @@ func open(o Options) (*Node, error) {
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
+	if err := n.initDiskMonitor(); err != nil {
+		return nil, errors.Join(err, n.Close(context.Background(), false))
+	}
 	return n, nil
+}
+
+// RefreshDiskSpace synchronously refreshes the node's disk space monitor.
+func (n *Node) RefreshDiskSpace() error {
+	return n.diskMon.Refresh()
+}
+
+func (n *Node) initDiskMonitor() error {
+	if err := n.diskMon.Refresh(); err != nil {
+		if !n.o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", n.o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return err
+	}
+	if n.o.Metrics != nil {
+		registerFree := !n.o.InMemory && n.diskMon.FreeBytes().IsSome()
+		if err := n.o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
+			sn := n.diskMon.Snapshot()
+			var free opt.Val[uint64]
+			if b, ok := sn.FreeBytes.Get(); ok {
+				free = opt.Some(uint64(b))
+			}
+			return metrics.Disk{
+				FreeBytes:      free,
+				WriteStopBytes: uint64(sn.StopBytes),
+				SpaceLow:       sn.SpaceLow,
+			}
+		}); err != nil {
+			return fmt.Errorf("register disk metrics: %w", err)
+		}
+	}
+	n.diskMon.Start(n.o.Executor)
+	for _, sh := range n.dataShards {
+		sh.applyMu.Lock()
+		pending := slices.ContainsFunc(sh.machine.ColumnarParts(), func(p statemachine.ColumnarPart) bool {
+			return p.Meta.GetOldestDeletedAtMicros() > 0 || p.Meta.GetMarkedRows() > 0
+		})
+		sh.applyMu.Unlock()
+		if pending {
+			n.columnar.Wake()
+			break
+		}
+	}
+	return nil
 }
 
 // checkWALEnd reports a state of the shard id that holds an entry after the
@@ -684,6 +734,9 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	}
 	states, err := n.waitLeadingAll(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := n.diskMon.Refresh(); err != nil {
 		return nil, err
 	}
 
@@ -862,7 +915,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.uptime.Close(), n.tokenUsage.Close())
+	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.diskMon.Close(), n.uptime.Close(), n.tokenUsage.Close())
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr

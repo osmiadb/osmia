@@ -126,6 +126,9 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		}
 		return err
 	})
+	if err == nil && sh.id != shardmap.MetaID {
+		a.n.columnar.SyncUptime(sh.id, sh.machine.ColumnarParts())
+	}
 	if err == nil && passed != nil {
 		passed(lsn)
 	}

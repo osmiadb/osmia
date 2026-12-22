@@ -13,9 +13,6 @@ import (
 	"syscall"
 )
 
-// DiskBytes is a byte count used for simulated disk capacity and free space.
-type DiskBytes uint64
-
 type spaceOverride interface {
 	isSpaceOverride()
 }

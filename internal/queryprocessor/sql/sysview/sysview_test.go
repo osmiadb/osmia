@@ -623,12 +623,24 @@ func TestMode1TenantViewsExcludeGlobalAndForeignTenantTypes(t *testing.T) {
 // failure to measure the free space fails the read.
 func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 	c := newState().context(t, "")
-	c.Server = Server{MemoryLimit: 1 << 30, DiskFree: func() (uint64, error) { return 12345, nil }}
+	c.Server = Server{
+		MemoryLimit:        1 << 30,
+		DiskFree:           func() (opt.Val[uint64], error) { return opt.Some[uint64](12345), nil },
+		DiskWriteStopBytes: func() uint64 { return 4096 },
+		DiskSpaceLow:       func() bool { return true },
+	}
 	got := read(t, systemviews.Server, c)
-	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 0 | FALSE | 0 | NULL | FALSE | %d | FALSE",
+	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 4096 | TRUE | 0 | NULL | FALSE | %d | FALSE",
 		version.String(), version.FormatVersion(), version.FeatureLevel(), version.String(), tzdata.Version(), version.UnicodeVersion(), 1<<30)
 	if !slices.Equal(got, []string{want}) {
 		t.Errorf("system.server has the rows %q, want %q", got, want)
+	}
+	c.Server = Server{
+		DiskFree: func() (opt.Val[uint64], error) { return opt.None[uint64](), nil },
+	}
+	got = read(t, systemviews.Server, c)
+	if len(got) != 1 || !strings.Contains(got[0], " | NULL | 0 | FALSE | 0 | NULL | FALSE | NULL | FALSE") {
+		t.Errorf("system.server with None free space has the rows %q, want NULL free space", got)
 	}
 	for _, limit := range []int64{0, math.MaxInt64} {
 		c.Server = Server{InMemory: true, MemoryLimit: limit}
@@ -661,7 +673,7 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 		t.Error("a read of system.server with a control_state that does not decode has no error")
 	}
 	broken := errors.New("statfs failed")
-	c.Server = Server{DiskFree: func() (uint64, error) { return 0, broken }}
+	c.Server = Server{DiskFree: func() (opt.Val[uint64], error) { return opt.None[uint64](), broken }}
 	if err := Read(systemviews.Server, c, func([]types.Value) error { return nil }); !errors.Is(err, broken) {
 		t.Errorf("a read of system.server when the free space cannot be measured = %v, want its error", err)
 	}

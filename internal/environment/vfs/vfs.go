@@ -93,6 +93,9 @@ type Dir interface {
 	io.Closer
 }
 
+// DiskBytes is a byte count for disk capacity and free space.
+type DiskBytes uint64
+
 // DiskSpace is the space of a disk, in bytes.
 type DiskSpace struct {
 	// Total is the size of the disk.

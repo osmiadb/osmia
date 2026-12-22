@@ -134,6 +134,10 @@ type Request struct {
 	// time of another shard that the request carries. The zero Time puts
 	// no bound on the leader time.
 	MinCommitTime time.Time
+	// DiskFullPolicy declares how the request behaves when free disk space is
+	// below disk_write_stop_bytes. The zero value (DiskFullPolicyUnset) is
+	// fail-closed.
+	DiskFullPolicy DiskFullPolicy
 }
 
 // CatalogChange marks a commit request that changes the catalog. When Target
@@ -198,6 +202,10 @@ type StreamOp interface {
 	// event, which Finalized.Emits and Answer.Emits hold: a StreamEmit, a
 	// ConsumerInsertDLQ, and an OutboxEmit.
 	AssignsEmit() bool
+	// DefaultDiskFullPolicy returns the compile-time DISK_FULL admission
+	// policy for this operation when a pure StreamOp request leaves
+	// Request.DiskFullPolicy unset.
+	DefaultDiskFullPolicy() DiskFullPolicy
 	// AcceptStreamOp calls the method of v for the type of the operation.
 	AcceptStreamOp(v StreamOpVisitor) error
 	isStreamOp()

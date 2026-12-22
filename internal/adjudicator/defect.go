@@ -130,6 +130,16 @@ const (
 	defectUUIDv7GoesBack = "uuidv7_goes_back"
 )
 
+// The defects of the disk-full admission gate:
+const (
+	// defectDiskFullAllowsWrites lets DiskFullRejectClient writes commit while
+	// free disk space is below disk_write_stop_bytes.
+	defectDiskFullAllowsWrites = testport.DiskFullAllowsWrites
+	// defectDiskFullBlocksReclaim rejects DiskFullAdmitClient writes with
+	// DISK_FULL while free disk space is below disk_write_stop_bytes.
+	defectDiskFullBlocksReclaim = testport.DiskFullBlocksReclaim
+)
+
 // defectOn reports whether the defect switch name is on. It is false in the
 // release build.
 func defectOn(name string) bool { return testport.Enabled && testport.Defect(name) }

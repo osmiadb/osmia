@@ -235,6 +235,7 @@ func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	pendingBefore := n.checkpointer.Pending()
 	sh.applyMu.Lock()
 	catalogBefore := sh.machine.CatalogVersion()
+	rangeBefore := sh.machine.RangeDeletes()
 	var err error
 	if sh == n.global {
 		err = n.ref.ApplyEntry(lsn, data, sh.machine.Apply)
@@ -242,9 +243,13 @@ func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 		err = sh.machine.Apply(lsn, data)
 	}
 	catalogChanged := sh.machine.CatalogVersion() != catalogBefore
+	rangeDeleted := sh.machine.RangeDeletes() != rangeBefore
 	sh.applyMu.Unlock()
 	if err != nil {
 		return err
+	}
+	if rangeDeleted {
+		n.diskMon.Wake()
 	}
 	if sh.id == shardmap.MetaID && catalogChanged {
 		n.hooks.onBeforeDetachInvalid(sh, lsn)

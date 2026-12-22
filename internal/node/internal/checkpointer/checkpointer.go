@@ -77,6 +77,7 @@ type Config struct {
 	PendingBytes  func() int64
 	SaveUptime    func() error
 	FlushRef      func() error
+	WakeDisk      func()
 	Shards        []Shard
 	StopOnFailure func(error)
 }
@@ -90,6 +91,7 @@ type Checkpointer struct {
 	pendingBytes  func() int64
 	saveUptime    func() error
 	flushRef      func() error
+	wakeDisk      func()
 	shards        []Shard
 	journalSynced []bool
 
@@ -112,6 +114,7 @@ func New(cfg Config) *Checkpointer {
 		pendingBytes:  cfg.PendingBytes,
 		saveUptime:    cfg.SaveUptime,
 		flushRef:      cfg.FlushRef,
+		wakeDisk:      cfg.WakeDisk,
 		shards:        shards,
 		journalSynced: make([]bool, len(shards)),
 		turn:          make(chan struct{}, 1),
@@ -304,6 +307,7 @@ func (c *Checkpointer) Checkpoint() error {
 	}
 
 	pendingCommit := false
+	anyFlushed := false
 	for i, sh := range c.shards {
 		g := sh.LockApply()
 		callCP := flushed[i]
@@ -323,12 +327,16 @@ func (c *Checkpointer) Checkpoint() error {
 			if callCP > g.Saved() {
 				g.SetSaved(callCP)
 			}
+			anyFlushed = true
 		}
 		c.journalSynced[i] = true
 		if sh.CommittedLSN() > g.Saved() {
 			pendingCommit = true
 		}
 		g.Unlock()
+	}
+	if anyFlushed && c.wakeDisk != nil {
+		c.wakeDisk()
 	}
 	if pendingCommit {
 		c.SetDue()

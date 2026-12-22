@@ -93,19 +93,20 @@ var stateItems = []stateItem{
 // notState holds each field of Machine that is not a part of the state, and
 // why.
 var notState = map[string]string{
-	"views":       "the Views read the Table / State layer, which is an item of the state",
-	"failed":      "a Machine with a failed write has no digest",
-	"closed":      "a closed Machine has no state to read",
-	"fsys":        "the disk holds the layers, which are items of the state",
-	"dir":         "the directory holds the layers, which are items of the state",
-	"tablesOpts":  "the options of the Table / State layer do not change what it holds",
-	"streamsOpts": "the options of the Stream layer do not change what it holds",
-	"broken":      "a Machine whose layer broke writes nothing more, as after a failed write",
-	"onBroken":    "the callback of a broken layer does not change the state",
-	"colOpts":     "the options of the Columnar Store do not change what it holds",
-	"col":         "the Columnar Store and its keys are a projection of the Table / State layer that each replica builds on its own, which the digest skips",
-	"catalogOnly": "the options of the Machine do not change what its layers hold",
-	"files":       "the pool of the open files keeps files open for reads, and does not change what the layers hold",
+	"views":        "the Views read the Table / State layer, which is an item of the state",
+	"failed":       "a Machine with a failed write has no digest",
+	"closed":       "a closed Machine has no state to read",
+	"fsys":         "the disk holds the layers, which are items of the state",
+	"dir":          "the directory holds the layers, which are items of the state",
+	"tablesOpts":   "the options of the Table / State layer do not change what it holds",
+	"streamsOpts":  "the options of the Stream layer do not change what it holds",
+	"broken":       "a Machine whose layer broke writes nothing more, as after a failed write",
+	"onBroken":     "the callback of a broken layer does not change the state",
+	"colOpts":      "the options of the Columnar Store do not change what it holds",
+	"col":          "the Columnar Store and its keys are a projection of the Table / State layer that each replica builds on its own, which the digest skips",
+	"catalogOnly":  "the options of the Machine do not change what its layers hold",
+	"files":        "the pool of the open files keeps files open for reads, and does not change what the layers hold",
+	"rangeDeletes": "the monotonic counter of applied range deletes only wakes disk space refresh, and is not part of the durable state",
 }
 
 // TestEachFieldOfAMachineIsAnItemOfTheStateOrNot fails when a field of

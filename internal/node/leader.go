@@ -204,6 +204,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		Metrics:        adjM,
 		ReadChunk:      queryprocessor.ReadChunk(state),
 		ReadState:      stateReader(views),
+		IsDiskFull:     n.diskMon.IsDiskFull,
 	}
 	if sh != n.meta {
 		shID := sh.id

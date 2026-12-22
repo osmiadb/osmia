@@ -117,6 +117,9 @@ type Machine struct {
 	closed   bool
 	// catalogOnly is the CatalogOnly of the Options.
 	catalogOnly bool
+	// rangeDeletes counts applied entries containing TableDeleteRange or
+	// StreamDelete mutations so observers can wake disk space refresh.
+	rangeDeletes atomic.Uint64
 }
 
 // The directories of the Table / State layer and of the Stream layer, in
@@ -379,6 +382,10 @@ func (m *Machine) LeaderTime() time.Time { return m.leaderTime }
 // applied.
 func (m *Machine) CatalogVersion() logentry.LSN { return m.catalog }
 
+// RangeDeletes returns the monotonic count of applied entries containing
+// TableDeleteRange or StreamDelete mutations.
+func (m *Machine) RangeDeletes() uint64 { return m.rangeDeletes.Load() }
+
 // Apply applies the committed entry at lsn, which EncodeEntry encoded in
 // data. lsn must follow the LSN of the last entry that the Machine applied.
 // Apply writes the events and the deletions of positions to the Stream
@@ -482,6 +489,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	changed := map[logentry.StreamID]bool{}
 	x := m.col.beginTx(m.tables, r.lsn, ids.EpochMicrosOf(e.LeaderTime))
 	var b kv.Batch
+	var sawRangeDelete bool
 	for _, eff := range e.Mutations {
 		switch eff := eff.(type) {
 		case logentry.TablePut:
@@ -519,6 +527,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 				}
 			}
 			b.DeleteRangeElapsed(eff.Lower, eff.Upper, eff.Elapsed)
+			sawRangeDelete = true
 		case logentry.StreamAppend:
 			if len(eff.Events) > 0 {
 				events := eff.Events
@@ -538,6 +547,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 				return err
 			}
 			changed[eff.Stream] = true
+			sawRangeDelete = true
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(changed)) {
@@ -572,6 +582,9 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	// The fields change before the publication, which wakes the goroutines
 	// that wait for the LSN.
 	m.applied, m.leaderTime, m.catalog = r.lsn, r.leaderTime, r.catalog
+	if sawRangeDelete {
+		m.rangeDeletes.Add(1)
+	}
 	m.views.publish(r.lsn, r.leaderTime, r.catalog)
 	return nil
 }

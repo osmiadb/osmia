@@ -9,6 +9,7 @@ var nodeComponents = map[string]Component{
 			"node/internal/checkpointer",
 			"node/internal/colbuild",
 			"node/internal/consumerupkeep",
+			"node/internal/diskmon",
 			"node/internal/nodemetrics",
 			"node/internal/refkv",
 			"node/internal/shardcommit",
@@ -114,6 +115,7 @@ var nodeComponents = map[string]Component{
 	"node/internal/colbuild": {
 		MayUse: []string{
 			"format/colpart",
+			"node/internal/uptime",
 			"queryprocessor/access/colproj",
 			"queryprocessor/catalog",
 			"storage/columnar",
@@ -123,6 +125,14 @@ var nodeComponents = map[string]Component{
 		MayTestUse: []string{
 			"queryprocessor/access/codec",
 			"queryprocessor/types",
+		},
+	},
+	"node/internal/diskmon": {
+		MayUse: []string{
+			"storage/columnar",
+			"storage/kv",
+			"storage/statemachine",
+			"storage/stream",
 		},
 	},
 	"node/internal/streamupkeep": {

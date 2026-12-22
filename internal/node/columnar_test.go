@@ -22,12 +22,15 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
+	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -432,12 +435,23 @@ func TestAFullDiskPausesTheSealsAndNotTheRewrites(t *testing.T) {
 	sh := shards[0]
 	c.insert(tns[0], 0, 40)
 	c.insert(tns[1], 100, 140)
-	c.disk.avail.Store(colbuild.SealRoomBytes - 1)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
+	stop := uint64(c.n.diskMon.StopBytes())
+	c.disk.avail.Store(stop - 1)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
 	c.run()
 	if ps := parts(sh); len(ps) != 0 {
 		t.Fatalf("with a full disk the shard has the files %v, want none", ps)
 	}
-	c.disk.avail.Store(colbuild.SealRoomBytes)
+	stop = uint64(c.n.diskMon.StopBytes())
+	c.disk.avail.Store(stop)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
 	c.run()
 	if ps := parts(sh); len(ps) != 1 {
 		t.Fatalf("with free space the shard has the files %v, want one", ps)
@@ -445,7 +459,16 @@ func TestAFullDiskPausesTheSealsAndNotTheRewrites(t *testing.T) {
 	before := c.n.columnarMustStats(t).SizeBytes
 	c.exec(tns[0], "PURGE TENANT")
 	c.insert(tns[1], 140, 240)
-	c.disk.avail.Store(colbuild.SealRoomBytes - 1)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
+	// Set free space well below the post-checkpoint stop threshold (so
+	// flushing the memtable during the rewrite's checkpoint does not exit
+	// DISK_FULL) yet above the rewrite workspace (SizeBytes + FrameOverheadBytes).
+	c.disk.avail.Store(stop / 2)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
 	c.run()
 	ps := parts(sh)
 	if len(ps) != 1 || ps[0].Meta.GetRowCount() != 40 || ps[0].Meta.GetOldestDeletedAtMicros() != 0 {
@@ -660,6 +683,9 @@ func (c *colNode) rewriteAfterCheckpoint(tn tenant.Key, sh *shardUnit, avail uin
 	c.n.checkpointNow(c.t)
 	old := parts(sh)[0].Hash
 	c.disk.avail.Store(avail)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		c.t.Fatal(err)
+	}
 	c.n.o.Executor.Resume(background.Maintenance)
 	c.runUntil(func() bool {
 		ps := parts(sh)
@@ -712,7 +738,7 @@ func TestARewriteOnAFullDiskLetsGoOfItsOldFileAtOnce(t *testing.T) {
 	tn, sh := tns[0], shards[0]
 	c.insert(tn, 0, 100)
 	c.run()
-	exists := c.rewriteAfterCheckpoint(tn, sh, colbuild.SealRoomBytes-1)
+	exists := c.rewriteAfterCheckpoint(tn, sh, uint64(c.n.diskMon.StopBytes())-1)
 	if exists() || sh.machine.Unflushed() {
 		t.Error("the old file stays after a rewrite on a full disk, with no entry after the rewrite")
 	}
@@ -738,6 +764,174 @@ func TestUnchangedUpdateDoesNotMarkSealedPart(t *testing.T) {
 	if got := parts(sh)[0].Meta.GetMarkedRows(); got != 25 {
 		t.Fatalf("after changing UPDATE the file has %d marked rows, want 25", got)
 	}
+}
+
+// TestColbuildHoldsRewriteAndRetriesOnLowRoom verifies that when free disk
+// space is below SizeBytes + FrameOverheadBytes, colbuild holds the rewrite
+// and retries after storagefixed.RoomRetryInterval.
+func TestColbuildHoldsRewriteAndRetriesOnLowRoom(t *testing.T) {
+	c := openColNode(t)
+	tns, shards := c.tenants(2, true)
+	sh := shards[0]
+	c.insert(tns[0], 0, 40)
+	c.insert(tns[1], 100, 140)
+	c.run()
+	ps := parts(sh)
+	if len(ps) != 1 {
+		t.Fatalf("expected 1 sealed part, got %d", len(ps))
+	}
+	origHash := ps[0].Hash
+	need := ps[0].Meta.GetSizeBytes() + uint64(columnar.FrameOverheadBytes)
+
+	c.n.o.Executor.Pause(background.Maintenance)
+	c.exec(tns[0], "PURGE TENANT")
+	c.n.checkpointNow(c.t)
+	stop := uint64(c.n.diskMon.StopBytes())
+	c.disk.avail.Store(need - 1)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
+	c.n.o.Executor.Resume(background.Maintenance)
+
+	if _, err := c.vc.Advance(colbuild.PassInterval); err != nil {
+		t.Fatal(err)
+	}
+	c.n.columnar.Wake()
+	counts := c.n.o.Executor.RunUntilQuiet()
+	if counts["columnar steps"] == 0 {
+		t.Fatal("columnar steps did not run")
+	}
+	if cur := parts(sh); len(cur) != 1 || cur[0].Hash != origHash {
+		t.Fatalf("rewrite ran with free space %d < %d", need-1, need)
+	}
+
+	// Just before RoomRetryInterval, colbuild stays asleep.
+	if _, err := c.vc.Advance(storagefixed.RoomRetryInterval - time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	counts = c.n.o.Executor.RunUntilQuiet()
+	if counts["columnar steps"] != 0 {
+		t.Fatalf("columnar steps ran before RoomRetryInterval: %v", counts)
+	}
+
+	// Provide room (still DISK_FULL) and reach RoomRetryInterval: rewrite now succeeds.
+	c.disk.avail.Store(max(need, stop/2))
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.vc.Advance(time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	counts = c.n.o.Executor.RunUntilQuiet()
+	if counts["columnar steps"] == 0 {
+		t.Fatal("columnar steps did not wake at RoomRetryInterval")
+	}
+	if cur := parts(sh); len(cur) != 1 || cur[0].Hash == origHash {
+		t.Fatalf("rewrite did not proceed once free space reached %d", max(need, stop/2))
+	}
+}
+
+// TestInstallSnapshotStampsUptimeAndWakesColbuild proves that InstallSnapshot
+// keeps an idle colbuild quiet for clean parts, stamps uptime and wakes
+// colbuild for dirty or deleted parts, and wakes diskMon on success.
+func TestInstallSnapshotStampsUptimeAndWakesColbuild(t *testing.T) {
+	t.Run("clean_stays_quiet", func(t *testing.T) {
+		src, dst := openColNode(t), openColNode(t)
+		tns, shards := dst.tenants(1, true)
+		tn, id := tns[0], shards[0].id
+		src.insert(tn, 0, 100)
+		src.run()
+		snap, err := shardApplier{n: src.n, sh: src.n.byID[id]}.TakeSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = snap.Close() }()
+		dst.n.o.Executor.RunUntilQuiet()
+		if err := (shardApplier{n: dst.n, sh: dst.n.byID[id]}).InstallSnapshot(snap); err != nil {
+			t.Fatal(err)
+		}
+		if got := dst.n.uptime.Cparts(); len(got) != 0 {
+			t.Fatalf("clean InstallSnapshot stamped uptime entries: %+v", got)
+		}
+		counts := dst.n.o.Executor.RunUntilQuiet()
+		if counts["columnar steps"] != 0 {
+			t.Fatalf("clean InstallSnapshot woke colbuild: %v", counts)
+		}
+		if counts["disk space monitor"] == 0 {
+			t.Fatalf("InstallSnapshot did not wake diskMon: %v", counts)
+		}
+	})
+
+	t.Run("dirty_stamps_and_wakes", func(t *testing.T) {
+		src, dst := openColNode(t), openColNode(t)
+		tns, shards := dst.tenants(1, true)
+		tn, id := tns[0], shards[0].id
+		src.insert(tn, 0, 100)
+		src.run()
+		src.n.o.Executor.Pause(background.Maintenance)
+		src.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 5")
+		src.n.o.Executor.Resume(background.Maintenance)
+		dirty := parts(src.n.byID[id])
+		if len(dirty) != 1 || dirty[0].Meta.GetMarkedRows() != 5 {
+			t.Fatalf("expected 1 dirty part with 5 marked rows, got %+v", dirty)
+		}
+		snap, err := shardApplier{n: src.n, sh: src.n.byID[id]}.TakeSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = snap.Close() }()
+		dst.n.o.Executor.RunUntilQuiet()
+		if err := (shardApplier{n: dst.n, sh: dst.n.byID[id]}).InstallSnapshot(snap); err != nil {
+			t.Fatal(err)
+		}
+		st, ok := dst.n.uptime.Cpart(id, uptime.PartDigest(dirty[0].Hash))
+		if !ok || st.DeletedAt.IsSome() {
+			t.Fatalf("dirty InstallSnapshot uptime stamp = (%+v, %v), want MarkedAt only", st, ok)
+		}
+		counts := dst.n.o.Executor.RunUntilQuiet()
+		if counts["columnar steps"] == 0 {
+			t.Fatalf("dirty InstallSnapshot did not wake idle colbuild: %v", counts)
+		}
+		if counts["disk space monitor"] == 0 {
+			t.Fatalf("InstallSnapshot did not wake diskMon: %v", counts)
+		}
+	})
+
+	t.Run("deleted_stamps_and_wakes", func(t *testing.T) {
+		src, dst := openColNode(t), openColNode(t)
+		tns, shards := dst.tenants(2, true)
+		id := shards[0].id
+		src.insert(tns[0], 0, 40)
+		src.insert(tns[1], 100, 140)
+		src.run()
+		src.n.o.Executor.Pause(background.Maintenance)
+		src.exec(tns[0], "PURGE TENANT")
+		src.n.o.Executor.Resume(background.Maintenance)
+		delParts := parts(src.n.byID[id])
+		if len(delParts) != 1 || delParts[0].Meta.GetOldestDeletedAtMicros() == 0 {
+			t.Fatalf("expected 1 deleted part, got %+v", delParts)
+		}
+		snap, err := shardApplier{n: src.n, sh: src.n.byID[id]}.TakeSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = snap.Close() }()
+		dst.n.o.Executor.RunUntilQuiet()
+		if err := (shardApplier{n: dst.n, sh: dst.n.byID[id]}).InstallSnapshot(snap); err != nil {
+			t.Fatal(err)
+		}
+		st, ok := dst.n.uptime.Cpart(id, uptime.PartDigest(delParts[0].Hash))
+		if !ok || !st.DeletedAt.IsSome() {
+			t.Fatalf("deleted InstallSnapshot uptime stamp = (%+v, %v), want DeletedAt set", st, ok)
+		}
+		counts := dst.n.o.Executor.RunUntilQuiet()
+		if counts["columnar steps"] == 0 {
+			t.Fatalf("deleted InstallSnapshot did not wake idle colbuild: %v", counts)
+		}
+		if counts["disk space monitor"] == 0 {
+			t.Fatalf("InstallSnapshot did not wake diskMon: %v", counts)
+		}
+	})
 }
 
 // syncCatalog brings the catalog of each Data Shard to the version of the

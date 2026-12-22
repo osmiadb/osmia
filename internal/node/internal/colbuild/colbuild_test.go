@@ -2,17 +2,19 @@ package colbuild
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -20,36 +22,140 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
-func TestRewriteCandidateOrdering(t *testing.T) {
-	now := time.Unix(1_000_000, 0).UTC()
+func openTestUptime(t *testing.T, clk clock.Clock) *uptime.Tracker {
+	t.Helper()
+	up, err := uptime.Open(vfs.NewMem(), "uptime-dir", clk, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return up
+}
+
+type stepClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newStepClock(t time.Time) *stepClock { return &stepClock{now: t} }
+
+func (c *stepClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *stepClock) After(d time.Duration) <-chan time.Time {
+	ch := make(chan time.Time, 1)
+	ch <- c.Now().Add(d)
+	return ch
+}
+
+func (c *stepClock) Advance(d time.Duration) (time.Time, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	return c.now, nil
+}
+
+func TestSyncAndCandidateOrderingAndUptimeAge(t *testing.T) {
+	vc := newStepClock(time.Unix(1_700_000_000, 0).UTC())
+	up := openTestUptime(t, vc)
+	r := &Runner{clock: vc, uptime: up}
+
+	var hLow, hHigh, hOld, hDel [sha256.Size]byte
+	hLow[0], hHigh[0], hOld[0], hDel[0] = 1, 2, 3, 4
+
+	markedLow := statemachine.ColumnarPart{
+		Hash:             hLow,
+		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, MarkedRows: 19},
+		OldestMarkMicros: ids.EpochMicrosOf(vc.Now()),
+	}
 	markedHigh := statemachine.ColumnarPart{
+		Hash:             hHigh,
 		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, MarkedRows: 20},
-		OldestMarkMicros: ids.EpochMicrosOf(now),
+		OldestMarkMicros: ids.EpochMicrosOf(vc.Now()),
 	}
 	markedOld := statemachine.ColumnarPart{
+		Hash:             hOld,
 		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, MarkedRows: 1},
-		OldestMarkMicros: ids.EpochMicrosOf(now.Add(-MarkRewriteAge)),
+		OldestMarkMicros: ids.EpochMicrosOf(vc.Now()),
 	}
 	deleted := statemachine.ColumnarPart{
+		Hash:             hDel,
 		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, OldestDeletedAtMicros: 1},
-		OldestMarkMicros: ids.EpochMicrosOf(now),
-	}
-	markedLow := statemachine.ColumnarPart{
-		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, MarkedRows: 19},
-		OldestMarkMicros: ids.EpochMicrosOf(now.Add(-MarkRewriteAge + time.Second)),
+		OldestMarkMicros: ids.EpochMicrosOf(vc.Now()),
 	}
 
-	if _, ok := rewriteCandidate([]statemachine.ColumnarPart{markedLow}, now); ok {
-		t.Fatal("rewriteCandidate selected part below ratio and age thresholds")
+	// First observation stamps hOld at uptime 0, then hLow at uptime 1s; neither is due yet.
+	if p, ok := r.syncAndCandidate("shard_1", []statemachine.ColumnarPart{markedOld}); ok {
+		t.Fatalf("syncAndCandidate picked %+v before ratio or uptime age threshold", p)
 	}
-	if p, ok := rewriteCandidate([]statemachine.ColumnarPart{markedLow, markedHigh}, now); !ok || p.Meta.GetMarkedRows() != 20 {
-		t.Fatalf("rewriteCandidate(markedHigh) = (%+v, %v), want MarkedRows=20", p, ok)
+	if _, err := vc.Advance(time.Second); err != nil {
+		t.Fatal(err)
 	}
-	if p, ok := rewriteCandidate([]statemachine.ColumnarPart{markedLow, markedOld}, now); !ok || p.Meta.GetMarkedRows() != 1 {
-		t.Fatalf("rewriteCandidate(markedOld) = (%+v, %v), want MarkedRows=1", p, ok)
+	if p, ok := r.syncAndCandidate("shard_1", []statemachine.ColumnarPart{markedLow, markedOld}); ok {
+		t.Fatalf("syncAndCandidate picked %+v before ratio or uptime age threshold", p)
 	}
-	if p, ok := rewriteCandidate([]statemachine.ColumnarPart{markedHigh, deleted}, now); !ok || p.Meta.GetOldestDeletedAtMicros() != 1 {
-		t.Fatalf("rewriteCandidate(deleted) = (%+v, %v), want deleted part first", p, ok)
+	if _, ok := up.Cpart("shard_1", uptime.PartDigest(hLow)); !ok {
+		t.Fatal("missing uptime stamp for dirty part hLow")
+	}
+	if got, want := r.due, vc.Now().Add(MarkRewriteAge-time.Second); !got.Equal(want) {
+		t.Fatalf("r.due = %v, want %v", got, want)
+	}
+	// 20% ratio wins immediately (keep markedOld present so its uptime stamp survives).
+	if p, ok := r.syncAndCandidate("shard_1", []statemachine.ColumnarPart{markedLow, markedHigh, markedOld}); !ok || p.Hash != hHigh {
+		t.Fatalf("syncAndCandidate(markedHigh) = (%+v, %v), want hHigh", p, ok)
+	}
+	// Deleted part takes priority over dirty ratio.
+	if p, ok := r.syncAndCandidate("shard_1", []statemachine.ColumnarPart{markedHigh, deleted, markedOld}); !ok || p.Hash != hDel {
+		t.Fatalf("syncAndCandidate(deleted) = (%+v, %v), want hDel", p, ok)
+	}
+	// Advancing cumulative uptime to MarkRewriteAge-1s makes hOld due while hLow
+	// (stamped 1s later) is still before its deadline.
+	if _, err := vc.Advance(MarkRewriteAge - time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := r.syncAndCandidate("shard_1", []statemachine.ColumnarPart{markedLow, markedOld}); !ok || p.Hash != hOld {
+		t.Fatalf("syncAndCandidate(markedOld) = (%+v, %v), want hOld", p, ok)
+	}
+	// SyncUptime replaces shard stamps after InstallSnapshot and reports dirty/deleted parts.
+	if !r.SyncUptime("shard_1", []statemachine.ColumnarPart{markedOld}) {
+		t.Fatal("SyncUptime returned false for dirty part")
+	}
+	if _, ok := up.Cpart("shard_1", uptime.PartDigest(hLow)); ok {
+		t.Fatal("SyncUptime kept stale stamp for hLow")
+	}
+	if st, ok := up.Cpart("shard_1", uptime.PartDigest(hOld)); !ok || st.MarkedAt != up.Now() {
+		t.Fatalf("SyncUptime hOld stamp = (%+v, %v), want MarkedAt=%v", st, ok, up.Now())
+	}
+	clean := statemachine.ColumnarPart{Hash: hLow, Meta: &internalv1.ColumnarPartMeta{RowCount: 100}}
+	if r.SyncUptime("shard_1", []statemachine.ColumnarPart{clean}) {
+		t.Fatal("SyncUptime returned true for clean parts")
+	}
+	if _, ok := up.Cpart("shard_1", uptime.PartDigest(hOld)); ok {
+		t.Fatal("SyncUptime kept stale stamp after installing clean snapshot")
+	}
+}
+
+func TestHasRewriteRoom(t *testing.T) {
+	const size = uint64(1024)
+	need := size + uint64(columnar.FrameOverheadBytes)
+	for _, tc := range []struct {
+		name  string
+		avail opt.Val[vfs.DiskBytes]
+		want  bool
+	}{
+		{"none", opt.None[vfs.DiskBytes](), true},
+		{"below_need", opt.Some(vfs.DiskBytes(need - 1)), false},
+		{"at_need", opt.Some(vfs.DiskBytes(need)), true},
+		{"above_need", opt.Some(vfs.DiskBytes(need + 1)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{freeBytes: func() opt.Val[vfs.DiskBytes] { return tc.avail }}
+			if got := r.hasRewriteRoom(size); got != tc.want {
+				t.Fatalf("hasRewriteRoom(%d) = %v, want %v", size, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -83,13 +189,16 @@ func TestAcquireShardSerializesTurns(t *testing.T) {
 			Executor: exec,
 			Pool:     pool,
 			Cache:    columnar.NewChunkCache(0),
+			Uptime:   openTestUptime(t, vc),
 			DataShards: []Shard{{
 				ID:        "shard_1",
 				Machine:   nil,
 				LockApply: nil,
-				FreeSpace: func() (opt.Val[uint64], error) { return opt.None[uint64](), nil },
 			}},
 			AllMachines:   nil,
+			DiskFull:      func() bool { return false },
+			FreeBytes:     func() opt.Val[vfs.DiskBytes] { return opt.None[vfs.DiskBytes]() },
+			WakeDisk:      func() {},
 			Checkpoint:    func() error { return nil },
 			SetDue:        func() {},
 			StopOnFailure: func(error) {},
@@ -155,15 +264,18 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 		Executor: exec,
 		Pool:     pool,
 		Cache:    columnar.NewChunkCache(0),
+		Uptime:   openTestUptime(t, vc),
 		DataShards: []Shard{{
 			ID:      "global",
 			Machine: sm,
 			LockApply: func() func() {
 				return func() {}
 			},
-			FreeSpace: func() (opt.Val[uint64], error) { return opt.None[uint64](), nil },
 		}},
 		AllMachines:   []*statemachine.Machine{sm},
+		DiskFull:      func() bool { return false },
+		FreeBytes:     func() opt.Val[vfs.DiskBytes] { return opt.None[vfs.DiskBytes]() },
+		WakeDisk:      func() {},
 		Checkpoint:    func() error { return nil },
 		SetDue:        func() {},
 		StopOnFailure: func(error) {},
@@ -183,35 +295,5 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	}
 	if r.inPass || !next.More {
 		t.Fatalf("after a pass with a due mark Step returned %+v (inPass=%v), want More=true and inPass=false", next, r.inPass)
-	}
-}
-
-func TestDiskFullUsesFreeSpace(t *testing.T) {
-	var r Runner
-	ioErr := errors.New("statfs failed")
-	for _, tc := range []struct {
-		name      string
-		freeSpace func() (opt.Val[uint64], error)
-		wantFull  bool
-		wantErr   bool
-	}{
-		{"none", func() (opt.Val[uint64], error) { return opt.None[uint64](), nil }, false, false},
-		{"below_threshold", func() (opt.Val[uint64], error) { return opt.Some[uint64](SealRoomBytes - 1), nil }, true, false},
-		{"at_threshold", func() (opt.Val[uint64], error) { return opt.Some[uint64](SealRoomBytes), nil }, false, false},
-		{"error", func() (opt.Val[uint64], error) { return opt.None[uint64](), ioErr }, false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sh := Shard{ID: "shard_1", Machine: nil, LockApply: nil, FreeSpace: tc.freeSpace}
-			full, err := r.diskFull(sh)
-			if tc.wantErr {
-				if !errors.Is(err, ioErr) || !errors.Is(err, diskerr.ErrDataCorrupted) {
-					t.Fatalf("diskFull err = %v, want ErrDataCorrupted wrapping %v", err, ioErr)
-				}
-				return
-			}
-			if err != nil || full != tc.wantFull {
-				t.Fatalf("diskFull = (%v, %v), want (%v, nil)", full, err, tc.wantFull)
-			}
-		})
 	}
 }

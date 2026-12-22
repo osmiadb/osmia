@@ -411,17 +411,20 @@ func TestSystemServerShowsTheServer(t *testing.T) {
 			ucdVer := ucdVersionFromTestdata(t)
 			inMemory := c.configuration == configInMemory
 			const sql = "SELECT version, format_version, feature_level, finalized, min_downgrade_version, tzdata_version, unicode_version, " +
-				"disk_free_bytes > 0, disk_write_stop_bytes, disk_space_low, backup_pending_wal_bytes, backup_lag, in_memory, memory_limit_bytes, outbox_paused FROM system.server"
+				"disk_free_bytes > 0, disk_write_stop_bytes > 0, disk_space_low, backup_pending_wal_bytes, backup_lag, in_memory, memory_limit_bytes, outbox_paused FROM system.server"
 			all := viewColumns(systemviews.Server)
-			columns := append(append(append([]*osmiav1.Column{}, all[:7]...), &osmiav1.Column{Type: "Nullable(BOOL)"}), all[8:]...)
+			columns := append(append([]*osmiav1.Column{}, all[:7]...), &osmiav1.Column{Type: "Nullable(BOOL)"}, &osmiav1.Column{Type: "BOOL"})
+			columns = append(columns, all[9:]...)
 			free := boolValue(true)
+			stopPositive := boolValue(true)
 			if inMemory {
 				free = nullValue()
+				stopPositive = boolValue(false)
 			}
 			cl.checkView(t, sql, nil, columns, []*osmiav1.Row{values(
 				stringValue(info.GetVersion()), uint64Value(1), uint64Value(uint64(info.GetFeatureLevel())), boolValue(true),
 				stringValue(info.GetVersion()), stringValue(tzSrc.Version), stringValue(ucdVer),
-				free, uint64Value(0), boolValue(false), uint64Value(0), nullValue(), boolValue(inMemory), uint64Value(100<<20), boolValue(false),
+				free, stopPositive, boolValue(false), uint64Value(0), nullValue(), boolValue(inMemory), uint64Value(100<<20), boolValue(false),
 			)}, false)
 		},
 	})

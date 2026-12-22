@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
@@ -125,8 +125,11 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	cpShards := make([]checkpointer.Shard, len(n.shards))
 	metricAllShards := make([]nodemetrics.Shard, len(n.shards))
 	allMachines := make([]*statemachine.Machine, len(n.shards))
+	dataMachines := make([]*statemachine.Machine, len(n.dataShards))
+	allKV := make([]*kv.EngineStore, len(n.shards))
 	for i, sh := range n.shards {
 		allMachines[i] = sh.machine
+		allKV[i], _ = sh.machine.Layers()
 		cpShards[i] = checkpointer.Shard{
 			ID:           sh.id,
 			IsGlobal:     sh == n.global,
@@ -151,6 +154,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		}
 	}
 	for i, sh := range n.dataShards {
+		dataMachines[i] = sh.machine
 		catShards[i] = catsync.Shard{
 			ID:                 sh.id,
 			IsGlobal:           sh == n.global,
@@ -204,20 +208,6 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 				return sh.proc.Snapshots().OldestAge()
 			},
 		}
-		freeSpace := func() (opt.Val[uint64], error) { return opt.None[uint64](), nil }
-		if !o.InMemory {
-			fsys, dir := o.FS, ShardDir(o.Dir, sh.id)
-			freeSpace = func() (opt.Val[uint64], error) {
-				space, err := fsys.Statfs(dir)
-				if errors.Is(err, errors.ErrUnsupported) {
-					return opt.None[uint64](), nil
-				}
-				if err != nil {
-					return opt.None[uint64](), err
-				}
-				return opt.Some(space.Avail), nil
-			}
-		}
 		colShards[i] = colbuild.Shard{
 			ID:      sh.id,
 			Machine: sh.machine,
@@ -225,9 +215,19 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 				sh.applyMu.Lock()
 				return sh.applyMu.Unlock
 			},
-			FreeSpace: freeSpace,
 		}
 	}
+	n.diskMon = diskmon.New(diskmon.Config{
+		FS:            o.FS,
+		Dir:           o.Dir,
+		InMemory:      o.InMemory,
+		Clock:         o.Clock,
+		Logger:        o.Logger,
+		StopOnFailure: n.stopOnFailure,
+		KVStores:      allKV,
+		RefStepMax:    n.ref.StepBytesMax,
+		DataShards:    dataMachines,
+	})
 	n.consumerUpkeep = consumerupkeep.New(consumerupkeep.Config{
 		DataShards: consumerShards,
 		CatchUpCatalog: func(ctx context.Context, shardID ids.ShardID) error {
@@ -274,6 +274,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		},
 		SaveUptime:    n.uptime.Save,
 		FlushRef:      n.ref.Flush,
+		WakeDisk:      n.diskMon.Wake,
 		Shards:        cpShards,
 		StopOnFailure: n.stopOnFailure,
 	})
@@ -282,12 +283,19 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		Executor:      o.Executor,
 		Pool:          pool,
 		Cache:         colCache,
+		Uptime:        n.uptime,
 		AllMachines:   allMachines,
 		DataShards:    colShards,
+		DiskFull:      n.diskMon.IsDiskFull,
+		FreeBytes:     n.diskMon.FreeBytes,
+		WakeDisk:      n.diskMon.Wake,
 		Checkpoint:    n.checkpointer.Checkpoint,
 		SetDue:        n.checkpointer.SetDue,
 		StopOnFailure: n.stopOnFailure,
 	})
+	n.diskMon.OnRecover(n.streamUpkeep.WakeTransitions)
+	n.diskMon.OnRecover(n.columnar.Wake)
+	n.diskMon.OnRecover(n.outbox.WakeRetry)
 	n.metricsAgg = nodemetrics.NewAggregator(o.Metrics)
 	n.metricsCol = nodemetrics.NewCollector(nodemetrics.Config{
 		Clock:           o.Clock,
@@ -338,15 +346,21 @@ func startupNeedsCheckpoint(cl clusterLog, shards []*shardUnit) (bool, error) {
 }
 
 func (n *Node) server() sysview.Server {
-	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumers.Workers, OutboxLastError: n.outbox.LastError, TokenLastUsed: n.tokenUsage.LastUsed}
+	s := sysview.Server{
+		InMemory:           n.o.InMemory,
+		MemoryLimit:        n.o.MemoryLimit,
+		DiskWriteStopBytes: func() uint64 { return uint64(n.diskMon.StopBytes()) },
+		DiskSpaceLow:       n.diskMon.DiskSpaceLow,
+		ConsumerWorkers:    n.consumers.Workers,
+		OutboxLastError:    n.outbox.LastError,
+		TokenLastUsed:      n.tokenUsage.LastUsed,
+	}
 	if !n.o.InMemory {
-		fsys, dir := n.o.FS, n.o.Dir
-		s.DiskFree = func() (uint64, error) {
-			space, err := fsys.Statfs(dir)
-			if err != nil {
-				return 0, fmt.Errorf("read the free space of the data directory %s: %w", dir, err)
+		s.DiskFree = func() (opt.Val[uint64], error) {
+			if b, ok := n.diskMon.FreeBytes().Get(); ok {
+				return opt.Some(uint64(b)), nil
 			}
-			return space.Avail, nil
+			return opt.None[uint64](), nil
 		}
 	}
 	return s

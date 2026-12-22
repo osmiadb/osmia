@@ -25,11 +25,16 @@ func TestFaultDiskAppliesStartupOverrideAndRuntimeSpaceOps(t *testing.T) {
 	if preReply.Now.IsZero() {
 		t.Fatal("pre-bind SetDiskSpace returned zero Now while os_clock is running")
 	}
-	fsys, cleanup, err := faultDisk(vfs.OS{}, dir, clock.Real{})
+	fsys, setOnSpace, cleanup, err := faultDisk(vfs.OS{}, dir, clock.Real{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
+	var notified int
+	setOnSpace(func() error {
+		notified++
+		return nil
+	})
 
 	// Startup override is active before any runtime control call.
 	ds, err := fsys.Statfs(dir)
@@ -57,8 +62,8 @@ func TestFaultDiskAppliesStartupOverrideAndRuntimeSpaceOps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reply.AvailBytes != 512 || gen == 0 || reply.Now.IsZero() {
-		t.Fatalf("avail reply = (%+v, gen=%d), want AvailBytes=512 gen>0 non-zero Now", reply, gen)
+	if reply.AvailBytes != 512 || gen == 0 || reply.Now.IsZero() || notified != 1 {
+		t.Fatalf("avail reply = (%+v, gen=%d, notified=%d), want AvailBytes=512 gen>0 non-zero Now notified=1", reply, gen, notified)
 	}
 	ds, err = fsys.Statfs(dir)
 	if err != nil {

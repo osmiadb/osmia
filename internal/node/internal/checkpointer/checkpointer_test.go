@@ -79,6 +79,7 @@ func TestSetDueAndCheckpointReArmsWhenCommittedAheadOfSaved(t *testing.T) {
 				refFlushed++
 				return nil
 			},
+			WakeDisk: func() {},
 			Shards: []Shard{{
 				ID:           ids.ShardID("global"),
 				IsGlobal:     true,
@@ -151,6 +152,7 @@ func TestAfterApplyTriggersCheckpointAtAmount(t *testing.T) {
 			PendingBytes:  func() int64 { return pending },
 			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
+			WakeDisk:      func() {},
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
 		})
@@ -203,6 +205,7 @@ func TestSetDueImmediatelyAfterNewWakesTask(t *testing.T) {
 			PendingBytes:  func() int64 { return 0 },
 			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
+			WakeDisk:      func() {},
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
 		})
@@ -246,6 +249,7 @@ func TestAcquireSerializesWithCheckpoint(t *testing.T) {
 			PendingBytes:  func() int64 { return 0 },
 			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
+			WakeDisk:      func() {},
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
 		})
@@ -295,6 +299,7 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 		var order []string
 		var cpCalls []logentry.LSN
 		saveErr := wantErr
+		var wakeDiskCalls int
 		cp := New(Config{
 			Clock:        clk,
 			Executor:     ex,
@@ -309,6 +314,7 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 				order = append(order, "flushRef")
 				return nil
 			},
+			WakeDisk: func() { wakeDiskCalls++ },
 			Shards: []Shard{{
 				ID:           ids.ShardID("global"),
 				IsGlobal:     true,
@@ -358,6 +364,9 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 		if !slices.Equal(cpCalls, []logentry.LSN{1}) {
 			t.Fatalf("cpCalls = %v, want [1]", cpCalls)
 		}
+		if wakeDiskCalls != 1 {
+			t.Fatalf("wakeDiskCalls = %d, want 1", wakeDiskCalls)
+		}
 	})
 }
 
@@ -398,6 +407,7 @@ func TestWALRecoveryAfterFlushBeforeCheckpointed(t *testing.T) {
 			PendingBytes: func() int64 { return 10 },
 			SaveUptime:   func() error { return nil },
 			FlushRef:     func() error { return nil },
+			WakeDisk:     func() {},
 			Shards: []Shard{{
 				ID:           ids.ShardID("global"),
 				IsGlobal:     true,
@@ -450,6 +460,7 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 			PendingBytes: func() int64 { return 10 },
 			SaveUptime:   func() error { return nil },
 			FlushRef:     func() error { return nil },
+			WakeDisk:     func() {},
 			Shards: []Shard{
 				{
 					ID:           ids.ShardID("global"),

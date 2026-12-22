@@ -8,6 +8,6 @@ import (
 )
 
 // faultDisk returns fsys. The release build has no fault.
-func faultDisk(fsys vfs.FS, _ string, _ clock.Clock) (vfs.FS, func(), error) {
-	return fsys, func() {}, nil
+func faultDisk(fsys vfs.FS, _ string, _ clock.Clock) (vfs.FS, func(func() error), func(), error) {
+	return fsys, func(func() error) {}, func() {}, nil
 }

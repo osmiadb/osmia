@@ -128,6 +128,9 @@ type Stats struct {
 	// a Snapshot pins after Install retired them, and files that a build
 	// wrote and that Install did not add yet.
 	PinnedBytes int64
+	// LargestLivePartBytes is the byte size of the largest live .cpart file
+	// held by any table, or 0 when no table holds a live file.
+	LargestLivePartBytes int64
 }
 
 // Store is the Columnar Store of one directory. Its methods are safe for
@@ -149,10 +152,11 @@ type Store struct {
 	tables []*tableParts
 	broken error
 	closed bool
-	// sizeBytes, parts, and pinnedBytes are the numbers of Stats. They
-	// change under mu, and Stats reads them without it, so that a removal
-	// of a file under mu does not hold up a reader of the numbers.
-	sizeBytes, partCount, pinnedBytes atomic.Int64
+	// sizeBytes, partCount, pinnedBytes, and largestLivePartBytes are the
+	// numbers of Stats. They change under mu, and Stats reads them without
+	// it, so that a removal of a file under mu does not hold up a reader of
+	// the numbers.
+	sizeBytes, partCount, pinnedBytes, largestLivePartBytes atomic.Int64
 }
 
 // tableParts is the files of one table, in increasing order of the tenant
@@ -252,6 +256,7 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 			return nil, s.closeAll(s.fatal(fmt.Errorf("open the columnar store in %s: %w", dir, diskerr.WriteFailed(err))))
 		}
 	}
+	s.refreshLargestLiveLocked()
 	return s, nil
 }
 
@@ -550,7 +555,20 @@ func (s *Store) Install(tableID ids.ObjectID, add, retire [][sha256.Size]byte) e
 			errs = append(errs, s.remove(p))
 		}
 	}
+	s.refreshLargestLiveLocked()
 	return errors.Join(errs...)
+}
+
+func (s *Store) refreshLargestLiveLocked() {
+	var maxSize int64
+	for _, t := range s.tables {
+		for _, p := range t.parts {
+			if p.size > maxSize {
+				maxSize = p.size
+			}
+		}
+	}
+	s.largestLivePartBytes.Store(maxSize)
 }
 
 // Discard drops the pins of a build on the files hashes, which Install did
@@ -577,7 +595,12 @@ func (s *Store) Discard(hashes [][sha256.Size]byte) error {
 // it does not wait for a change of the files: each number is one that the
 // Store had, and the numbers can be of two moments next to each other.
 func (s *Store) Stats() Stats {
-	return Stats{SizeBytes: s.sizeBytes.Load(), Parts: int(s.partCount.Load()), PinnedBytes: s.pinnedBytes.Load()}
+	return Stats{
+		SizeBytes:            s.sizeBytes.Load(),
+		Parts:                int(s.partCount.Load()),
+		PinnedBytes:          s.pinnedBytes.Load(),
+		LargestLivePartBytes: s.largestLivePartBytes.Load(),
+	}
 }
 
 // Part returns the file hash of the Store, when the Store holds it: a file

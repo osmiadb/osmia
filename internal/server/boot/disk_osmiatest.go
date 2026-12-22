@@ -3,6 +3,8 @@
 package boot
 
 import (
+	"sync/atomic"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -14,10 +16,19 @@ const faultStall = "stall"
 
 // faultDisk wraps fsys with a SpaceFS bound to testport.DiskSpace (applying
 // any startup override before the first Statfs) and a Fault that applies the
-// disk faults of the test-only build.
-func faultDisk(fsys vfs.FS, dataDir string, clk clock.Clock) (vfs.FS, func(), error) {
+// disk faults of the test-only build. setOnSpace attaches a callback invoked
+// synchronously after each SpaceFS transition and before the control reply.
+func faultDisk(fsys vfs.FS, dataDir string, clk clock.Clock) (vfs.FS, func(func() error), func(), error) {
 	sp := vfs.NewSpaceFS(fsys)
 	sp.SetRoot(dataDir)
+	var onSpace atomic.Pointer[func() error]
+	setOnSpace := func(fn func() error) {
+		if fn == nil {
+			onSpace.Store(nil)
+			return
+		}
+		onSpace.Store(&fn)
+	}
 	apply := func(req testport.DiskSpaceRequest) (testport.DiskSpaceReply, error) {
 		switch r := req.(type) {
 		case testport.DiskSpaceAvail:
@@ -27,6 +38,11 @@ func faultDisk(fsys vfs.FS, dataDir string, clk clock.Clock) (vfs.FS, func(), er
 		case testport.DiskSpaceClear:
 			sp.Clear()
 		}
+		if fn := onSpace.Load(); fn != nil {
+			if err := (*fn)(); err != nil {
+				return testport.DiskSpaceReply{}, err
+			}
+		}
 		avail, used, err := sp.Status(dataDir)
 		if err != nil {
 			return testport.DiskSpaceReply{}, err
@@ -35,12 +51,12 @@ func faultDisk(fsys vfs.FS, dataDir string, clk clock.Clock) (vfs.FS, func(), er
 	}
 	remove, err := testport.OnDiskSpace(apply)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	return vfs.NewFault(sp, func(class vfs.Class, _ string) error {
 		if class == vfs.ClassSync {
 			testport.Stall(testport.Disk, faultStall)
 		}
 		return nil
-	}), remove, nil
+	}), setOnSpace, remove, nil
 }

@@ -1147,6 +1147,60 @@ func TestInstallAndDiscardCheckTheirFiles(t *testing.T) {
 	}
 }
 
+func TestLargestLivePartBytesTracksOpenAndInstall(t *testing.T) {
+	smallRows := genRows(rand.New(rand.NewPCG(9, 1)), genOptions{tenants: 1, perTenant: 50})
+	bigRows := genRows(rand.New(rand.NewPCG(9, 2)), genOptions{tenants: 1, perTenant: 500})
+	disk := vfs.NewMem()
+	var h halts
+	s := openStore(t, disk, nil, h.options())
+	if got := s.Stats().LargestLivePartBytes; got != 0 {
+		t.Fatalf("empty LargestLivePartBytes = %d, want 0", got)
+	}
+	small, err := s.BuildSeal(10, allColumns, rowsOf(smallRows))
+	if err != nil {
+		t.Fatal(err)
+	}
+	big, err := s.BuildSeal(11, allColumns, rowsOf(bigRows))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if big[0].SizeBytes <= small[0].SizeBytes {
+		t.Fatalf("expected big (%d) > small (%d)", big[0].SizeBytes, small[0].SizeBytes)
+	}
+	// Uninstalled builds do not affect LargestLivePartBytes.
+	if got := s.Stats().LargestLivePartBytes; got != 0 {
+		t.Fatalf("before Install LargestLivePartBytes = %d, want 0", got)
+	}
+	if err := s.Install(10, hashesOf(small), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Stats().LargestLivePartBytes; got != int64(small[0].SizeBytes) {
+		t.Fatalf("after small Install = %d, want %d", got, small[0].SizeBytes)
+	}
+	if err := s.Install(11, hashesOf(big), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Stats().LargestLivePartBytes; got != int64(big[0].SizeBytes) {
+		t.Fatalf("after big Install = %d, want %d", got, big[0].SizeBytes)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen preserves LargestLivePartBytes from live parts.
+	live := []LivePart{{TableID: 10, Hash: small[0].Hash}, {TableID: 11, Hash: big[0].Hash}}
+	s2 := openStore(t, disk, live, h.options())
+	if got := s2.Stats().LargestLivePartBytes; got != int64(big[0].SizeBytes) {
+		t.Fatalf("after reopen LargestLivePartBytes = %d, want %d", got, big[0].SizeBytes)
+	}
+	// Retiring the largest live part drops LargestLivePartBytes back to small.
+	if err := s2.Install(11, nil, hashesOf(big)); err != nil {
+		t.Fatal(err)
+	}
+	if got := s2.Stats().LargestLivePartBytes; got != int64(small[0].SizeBytes) {
+		t.Fatalf("after retiring big = %d, want %d", got, small[0].SizeBytes)
+	}
+}
+
 // TestARewriteGivesBytesOfItsOwn changes the bytes of each row that a
 
 // rewrite gives to keep, and checks that each later row still has its own

@@ -108,6 +108,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	// A checkpoint flushes the State Machine without the lock of the apply,
 	// so the install waits for it.
 	releaseCP := a.n.checkpointer.Acquire()
+	var pendingCol bool
 	sh.applyMu.Lock()
 	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
 		sh.saved = lsn
@@ -126,12 +127,21 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		}
 		return err
 	})
+	if err == nil && sh.id != shardmap.MetaID {
+		pendingCol = a.n.columnar.SyncUptime(sh.id, sh.machine.ColumnarParts())
+	}
 	if err == nil && passed != nil {
 		passed(lsn)
 	}
 	sh.applyMu.Unlock()
 	releaseCP()
 	releaseCol()
+	if err == nil {
+		if pendingCol {
+			a.n.columnar.Wake()
+		}
+		a.n.diskMon.Wake()
+	}
 	// A step of a dispatcher can wait for the install, so the dispatchers
 	// of the subscriptions invalidated by the snapshot close after it.
 	err = errors.Join(err, delivery.CloseDispatchers(gone))

@@ -22,5 +22,6 @@ func (r *Runner) Work(ctx context.Context, id ids.ShardID) (written uint64, did 
 	if !ok {
 		return 0, false, fmt.Errorf("shard %q is not a columnar data shard", id)
 	}
-	return r.work(ctx, sh)
+	written, did, _, err = r.work(ctx, sh)
+	return written, did, err
 }

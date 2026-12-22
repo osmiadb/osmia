@@ -51,7 +51,7 @@ func Run(ctx context.Context, d server.Deps) error {
 	srv := server.New(d, reg)
 	srv.Start(ln)
 	stallStartup()
-	fsys, stopDisk, err := disk(d.Disk, d.Halt, d.Config.DataDir, d.Clock)
+	fsys, setOnSpace, stopDisk, err := disk(d.Disk, d.Halt, d.Config.DataDir, d.Clock)
 	if err != nil {
 		if cerr := srv.Close(); cerr != nil {
 			err = errors.Join(err, cerr)
@@ -72,6 +72,7 @@ func Run(ctx context.Context, d server.Deps) error {
 		}
 		return err
 	}
+	setOnSpace(n.RefreshDiskSpace)
 	lead, err := n.Lead(ctx)
 	if err == nil {
 		srv.Attach(lead, n.Delivery(), n)
@@ -80,6 +81,7 @@ func Run(ctx context.Context, d server.Deps) error {
 		err = srv.StopStarting(ctx, err)
 	}
 	return srv.Finish(ctx, err, func(ok bool) error {
+		setOnSpace(nil)
 		cerr := n.Close(context.WithoutCancel(ctx), ok)
 		if xerr := ex.Close(); xerr != nil {
 			cerr = errors.Join(cerr, xerr)
@@ -157,15 +159,15 @@ func stallLimit() time.Duration {
 // error. The limit is on the time that passes, which clock.Monotonic
 // measures, as the sleep of the watchdog does: a move of the clock of the
 // operating system is no time that a call waits.
-func disk(fsys vfs.FS, h *halt.Halter, dataDir string, clk clock.Clock) (*vfs.Watch, func(), error) {
+func disk(fsys vfs.FS, h *halt.Halter, dataDir string, clk clock.Clock) (*vfs.Watch, func(func() error), func(), error) {
 	if fsys == nil {
 		fsys = vfs.OS{}
 	}
-	inner, cleanup, err := faultDisk(fsys, dataDir, clk)
+	inner, setOnSpace, cleanup, err := faultDisk(fsys, dataDir, clk)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	return vfs.NewWatch(inner, stallLimit(), clock.Monotonic, func(err error) {
 		_ = h.Stop(context.Background(), err)
-	}), cleanup, nil
+	}), setOnSpace, cleanup, nil
 }

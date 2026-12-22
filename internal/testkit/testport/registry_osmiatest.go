@@ -79,6 +79,8 @@ var registry = []Entry{
 	{Name: BatchHoldAll, GoIdent: "BatchHoldAll", Kind: PortDiskFault, Description: "Each batch waits after its reads and before the check of its conflicts, as batches whose reads are slow would"},
 	{Name: OutboxAckHold, GoIdent: "OutboxAckHold", Kind: PortDiskFault, Description: "The delivery of the outboxes waits after the receiver stored a group of events of `EMIT ASYNC INTO` and before the sender removes them from its outbox, while the fault is on, as a sender whose disk stalls there would"},
 	{Name: DiskSpace, GoIdent: "DiskSpace", Kind: PortDiskFault, Description: "Controls simulated free space and capacity limits on the data directory through the space control request"},
+	{Name: DiskFullAllowsWrites, GoIdent: "DiskFullAllowsWrites", Kind: PortDefect, Description: "Allows writes marked DiskFullRejectClient to commit while the disk is below disk_write_stop_bytes"},
+	{Name: DiskFullBlocksReclaim, GoIdent: "DiskFullBlocksReclaim", Kind: PortDefect, Description: "Rejects writes marked DiskFullAdmitClient with DISK_FULL while the disk is below disk_write_stop_bytes"},
 	{Name: ServeTwice, GoIdent: "ServeTwice", Kind: PortDefect, Description: "The server begins to serve a second time after it began to serve"},
 	{Name: InternalError, GoIdent: "InternalError", Kind: PortDefect, Description: "Each request fails with an `INTERNAL` error, as a defect in a handler would"},
 	{Name: ErrorAtSizeLimit, GoIdent: "ErrorAtSizeLimit", Kind: PortDefect, Description: "Each request fails with an error whose message and metadata have exactly the largest size"},
@@ -193,6 +195,8 @@ var registry = []Entry{
 	{Name: BitmapOrderCpartGroupSkipped, GoIdent: "BitmapOrderCpartGroupSkipped", Kind: PortScene, Description: "CandidateTopK skips a Row Group of a `.cpart` file that holds no candidate"},
 	{Name: BitmapOrderCpartGroupPruned, GoIdent: "BitmapOrderCpartGroupPruned", Kind: PortScene, Description: "CandidateTopK skips a Row Group of a `.cpart` file whose ZoneMap shows that no row comes before the boundary or the worst candidate of a full heap"},
 	{Name: BitmapOrderStreamPivot, GoIdent: "BitmapOrderStreamPivot", Kind: PortScene, Description: "a walk of the 0x00 entries of the first ORDER BY column over the candidates of WHERE pivots to CandidateTopK over the rest of the candidates after OrderStreamProbeLimit entries"},
+	{Name: DiskFullRejected, GoIdent: "DiskFullRejected", Kind: PortScene, Description: "The Adjudicator rejects a write with DISK_FULL because free disk space is below disk_write_stop_bytes"},
+	{Name: DiskFullResumed, GoIdent: "DiskFullResumed", Kind: PortScene, Description: "The disk space monitor leaves DISK_FULL after free disk space returns to at least disk_write_stop_bytes"},
 }
 
 // retired holds the names that entries of the registry had before, and that

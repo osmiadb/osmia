@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -241,13 +242,13 @@ func TestTablesListsTheTablesThatAreNotShared(t *testing.T) {
 		t.Errorf("Tables = %v, want %v", got, want)
 	}
 	s.kv[string(catalog.DescriptorKey(12))] = []byte{0xff}
-	if _, err := colproj.Tables(s); err == nil {
-		t.Error("Tables over corrupt descriptor succeeded, want error")
+	if _, err := colproj.Tables(s); err == nil || !strings.Contains(err.Error(), "object 12") {
+		t.Errorf("Tables over corrupt descriptor = %v, want error naming object 12", err)
 	}
 	// Outer-valid Table with corrupt inner payload must fail IsSharedTableDescriptor / DecodeDescriptor.
 	s.kv[string(catalog.DescriptorKey(12))] = []byte{0x12, 0x01, 0xff}
-	if _, err := colproj.Tables(s); err == nil {
-		t.Error("Tables over corrupt inner table payload succeeded, want error")
+	if _, err := colproj.Tables(s); err == nil || !strings.Contains(err.Error(), "object 12") {
+		t.Errorf("Tables over corrupt inner table payload = %v, want error naming object 12", err)
 	}
 }
 

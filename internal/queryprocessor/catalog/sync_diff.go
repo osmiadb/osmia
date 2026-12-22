@@ -219,7 +219,7 @@ func ScheduleLiquidations(old Get, mutations []logentry.Mutation) ([]ScheduleLiq
 		}
 		kind, err := PeekDescriptorKind(put.Value)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 		}
 		if kind != KindSchedule {
 			continue

@@ -4,6 +4,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -299,7 +300,7 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 	if _, err := ScheduleLiquidations(bad.get, []logentry.Mutation{put(base)}); err == nil {
 		t.Error("the liquidations over a definition that does not decode succeeded, want an error")
 	}
-	if _, err := ScheduleLiquidations(memState{}.get, []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: []byte{0xff}}}); err == nil {
-		t.Error("the liquidations over a put value that does not peek succeeded, want an error")
+	if _, err := ScheduleLiquidations(memState{}.get, []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: []byte{0xff}}}); err == nil || !strings.Contains(err.Error(), "object 4") {
+		t.Errorf("the liquidations over a put value that does not peek = %v, want error naming object 4", err)
 	}
 }

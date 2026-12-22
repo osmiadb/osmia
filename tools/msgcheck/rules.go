@@ -123,7 +123,7 @@ func isSafeCall(fn *types.Func) bool {
 	return p == "unicode/utf8" && slices.Contains([]string{"RuneCount", "RuneCountInString", "Valid", "ValidString"}, n) ||
 		p == "errors" && n == "Is" ||
 		p == typesPkg && n == "TypeOf" ||
-		p == catalogPkg && (n == "DecodeDescriptor" || n == "PeekDescriptorKind") ||
+		p == catalogPkg && n == "DecodeDescriptor" ||
 		p == dberrPkg && (n == "IdentOf" || n == "ProtoIdent")
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -99,17 +100,63 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 		}
 	}
 	bad := logentry.TablePut{Key: catalog.DescriptorKey(9), Value: []byte{0xff}}
-	if _, err := isDefinition(bad); err == nil {
-		t.Error("isDefinition on corrupt descriptor succeeded, want error")
+	if _, err := isDefinition(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
+		t.Errorf("isDefinition on corrupt descriptor = %v, want error naming object 9", err)
 	}
-	if _, err := putsSchedule(bad); err == nil {
-		t.Error("putsSchedule on corrupt descriptor succeeded, want error")
+	if _, err := putsSchedule(bad); err == nil || !strings.Contains(err.Error(), "object 9") {
+		t.Errorf("putsSchedule on corrupt descriptor = %v, want error naming object 9", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		value []byte
+	}{
+		{"corrupt inner table payload", []byte{0x12, 0x01, 0xff}},
+		{"key version zero", []byte{0x12, 0x00}},
+	} {
+		put := logentry.TablePut{Key: catalog.DescriptorKey(9), Value: tc.value}
+		if _, err := putsSchedule(put); err == nil || !strings.Contains(err.Error(), "object 9") {
+			t.Errorf("putsSchedule(%s) = %v, want error naming object 9", tc.name, err)
+		}
+		// isDefinition peeks only the outer kind; RecordDelta validates the full descriptor first.
+		if got, err := isDefinition(put); err != nil || !got {
+			t.Errorf("isDefinition(%s) = (%v, %v), want (true, nil)", tc.name, got, err)
+		}
 	}
 	if got, err := putsSchedule(logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}); err != nil || !got {
 		t.Errorf("putsSchedule(schedule) = (%v, %v), want (true, nil)", got, err)
 	}
 	if got, err := putsSchedule(logentry.TablePut{Key: catalog.DescriptorKey(9), Value: encode(def)}); err != nil || got {
 		t.Errorf("putsSchedule(table) = (%v, %v), want (false, nil)", got, err)
+	}
+}
+
+func TestRecordDeltaRejectsCorruptAndInvalidTableDescriptors(t *testing.T) {
+	s := New(Config{
+		BaseVersion: 0,
+		Meta: MetaShard{
+			View:               nil,
+			WaitApplied:        nil,
+			WaitCatalogApplied: nil,
+			CatalogVersion:     nil,
+		},
+		DataShards:      nil,
+		WakeTransitions: func() {},
+		WakeOutboxRetry: func() {},
+		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+	})
+	for _, tc := range []struct {
+		name  string
+		value []byte
+	}{
+		{"corrupt outer wire bytes", []byte{0xff}},
+		{"corrupt inner table payload", []byte{0x12, 0x01, 0xff}},
+		{"key version zero", []byte{0x12, 0x00}},
+	} {
+		if _, err := s.RecordDelta(1, []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(77), Value: tc.value},
+		}); err == nil || !strings.Contains(err.Error(), "object 77") {
+			t.Errorf("RecordDelta(%s) = %v, want error naming object 77", tc.name, err)
+		}
 	}
 }
 
@@ -136,8 +183,8 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 	if _, schedules, err := unpausedDeliveries([]logentry.Mutation{put(testStream(1)), put(testQueue(4, false))}); err != nil || schedules {
 		t.Fatalf("unpausedDeliveries without schedule = (%v, %v), want (false, nil)", schedules, err)
 	}
-	if _, _, err := unpausedDeliveries([]logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(8), Value: []byte{0xff}}}); err == nil {
-		t.Error("unpausedDeliveries on corrupt descriptor succeeded, want error")
+	if _, _, err := unpausedDeliveries([]logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(8), Value: []byte{0xff}}}); err == nil || !strings.Contains(err.Error(), "object 8") {
+		t.Errorf("unpausedDeliveries on corrupt descriptor = %v, want error naming object 8", err)
 	}
 }
 

@@ -4,6 +4,7 @@ package catsync
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -134,5 +135,12 @@ func TestAcquireGateRejectsUnknownShard(t *testing.T) {
 	release, err := s.AcquireGate("missing")
 	if err == nil || release != nil {
 		t.Fatalf("AcquireGate(missing) = (release!=nil: %t, %v), want (false, non-nil error)", release != nil, err)
+	}
+}
+
+func TestRowPutsReportsCorruptObjectID(t *testing.T) {
+	_, err := rowPuts(nil, []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(77), Value: []byte{0xff}}})
+	if err == nil || !strings.Contains(err.Error(), "object 77") {
+		t.Fatalf("rowPuts over corrupt descriptor = %v, want error naming object 77", err)
 	}
 }

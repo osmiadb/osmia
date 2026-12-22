@@ -191,14 +191,14 @@ func Tables(s State) ([]*catalog.Table, error) {
 		}
 		kind, err := catalog.PeekDescriptorKind(value)
 		if err != nil {
-			return err
+			return fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 		}
 		if kind != catalog.KindTable {
 			return nil
 		}
 		shared, err := catalog.IsSharedTableDescriptor(value)
 		if err != nil {
-			return err
+			return fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 		}
 		if shared {
 			return nil

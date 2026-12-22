@@ -2338,3 +2338,151 @@ func TestRetireScatteredQueueBandHitAtChunkEndResumesNextSeq(t *testing.T) {
 		}
 	})
 }
+
+// scanChunk runs the chunk scan of cache to completion and returns the number
+// of KV keys read.
+func scanChunk(t *testing.T, m *statemachine.Machine, cache *heldCache, consumers []ids.ObjectID) int {
+	t.Helper()
+	v, err := m.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	total := 0
+	for step := 0; !cache.isDone(); step++ {
+		if step == 100 {
+			t.Fatalf("chunk scan did not finish after %d keys", total)
+		}
+		n, err := scanHeldStep(v, cache, consumers, scatteredScanBudget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += n
+	}
+	return total
+}
+
+// applyBatched applies count mutations built by mut in bounded log entries.
+func applyBatched(t *testing.T, m *statemachine.Machine, lsn *logentry.LSN, count int, mut func(i int) logentry.Mutation) {
+	t.Helper()
+	const batch = 4000
+	for i := 0; i < count; i += batch {
+		muts := make([]logentry.Mutation, 0, batch)
+		for j := i; j < min(count, i+batch); j++ {
+			muts = append(muts, mut(j))
+		}
+		*lsn++
+		applyEntry(t, m, *lsn, muts)
+	}
+}
+
+func heldPosPut(t *testing.T, cid ids.ObjectID, tn keyspace.Tenant, holder consumerkey.ConsumerHolder, pos uint64) logentry.Mutation {
+	t.Helper()
+	k, err := consumerkey.ConsumerHeldPosKey(cid, tn, holder, ids.StreamPos(pos))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerHeldCount(1)}
+}
+
+func chunkScanPrelude(t *testing.T, sid, cid ids.ObjectID, tn keyspace.Tenant, held uint64, nextSeq ids.StreamSeq) []logentry.Mutation {
+	t.Helper()
+	part, err := streamkey.EncodeStreamTenantPart(tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statsKey, err := consumerkey.ConsumerTenantStatsKey(cid, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []logentry.Mutation{
+		logentry.TablePut{Key: streamkey.StreamShardMinPosKey(sid, 0, streamkey.StreamOwnerTenant), Value: part},
+		logentry.TablePut{Key: streamkey.StreamShardStatsKey(sid), Value: streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: nextSeq})},
+		logentry.TablePut{Key: statsKey, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{HeldCount: held})},
+	}
+}
+
+// A queue tenant with held events gets no resume seq, so a later chunk reads
+// the BandInStream keys of earlier chunks again. HeldByDLQ must wait at a
+// narrow window until those keys are passed, or each step reads DLQ keys that
+// the next step reads again.
+func TestScanQueueChunkCatchUpBoundsDLQReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const qid = ids.ObjectID(40)
+		const earlier = 200_000
+		const dense = 200_000
+		const chunkStart = uint64(earlier)
+		const chunkEnd = uint64(earlier + dense)
+		tn := keyspace.ForTenant(1, "catchup")
+		var lsn logentry.LSN
+		lsn++
+		applyEntry(t, m, lsn, chunkScanPrelude(t, qid, qid, tn, dense, earlier+1))
+		applyBatched(t, m, &lsn, earlier, func(i int) logentry.Mutation {
+			k, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, ids.StreamSeq(i+1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(i)})}
+		})
+		applyBatched(t, m, &lsn, dense, func(i int) logentry.Mutation {
+			return heldPosPut(t, qid, tn, consumerkey.HeldByDLQ, chunkStart+uint64(i))
+		})
+
+		cache := newHeldCache(qid, true, 0, chunkStart, chunkEnd, nil)
+		scanned := scanChunk(t, m, cache, []ids.ObjectID{qid})
+		const maxScan = (earlier + dense) * 23 / 20
+		if scanned > maxScan {
+			t.Fatalf("chunk scan read %d keys > %d", scanned, maxScan)
+		}
+		for p := chunkStart; p < chunkEnd; p++ {
+			if !cache.isHeld(p) {
+				t.Fatalf("held position %d is not marked", p)
+			}
+		}
+	})
+}
+
+// HeldByDLQ is read before HeldByOutOfStream. When the second holder ends a
+// step early, the DLQ window must stay narrow, or each step reads DLQ keys far
+// past the end of the step again.
+func TestScanConsumerChunkBoundsSparseDLQReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const sid = ids.ObjectID(41)
+		const cid = ids.ObjectID(400)
+		const total = 400_000
+		const dlqEvery = 8
+		tn := keyspace.ForTenant(1, "sparse")
+		var lsn logentry.LSN
+		lsn++
+		applyEntry(t, m, lsn, chunkScanPrelude(t, sid, cid, tn, total, 1))
+		applyBatched(t, m, &lsn, total, func(i int) logentry.Mutation {
+			holder := consumerkey.HeldByOutOfStream
+			if i%dlqEvery == 0 {
+				holder = consumerkey.HeldByDLQ
+			}
+			return heldPosPut(t, cid, tn, holder, uint64(i))
+		})
+
+		cache := newHeldCache(sid, false, 0, 0, total, nil)
+		scanned := scanChunk(t, m, cache, []ids.ObjectID{cid})
+		const maxScan = total * 23 / 20
+		if scanned > maxScan {
+			t.Fatalf("chunk scan read %d keys > %d", scanned, maxScan)
+		}
+		for p := range uint64(total) {
+			if !cache.isHeld(p) {
+				t.Fatalf("held position %d is not marked", p)
+			}
+		}
+	})
+}

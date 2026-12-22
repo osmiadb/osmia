@@ -545,7 +545,7 @@ func (p queueLockstepPhase) step(v *statemachine.View, streamID ids.ObjectID, bi
 		cur = queueTenantCursor{
 			tenant:    tn,
 			resumePos: bits.start,
-			seqResume: startSeq,
+			seqResume: inChunkStart(startSeq),
 			span:      spanUnbounded{},
 		}
 		p.active = opt.Some(cur)
@@ -560,12 +560,11 @@ func (p queueLockstepPhase) step(v *statemachine.View, streamID ids.ObjectID, bi
 	}
 	switch res := res.(type) {
 	case queueStepFinished:
-		if seq, ok := res.nextChunkSeq.Get(); ok {
+		if cand, ok := res.resume.cand(p.nextSeqBound); ok {
 			tpart, err := streamkey.EncodeStreamTenantPart(cur.tenant)
 			if err != nil {
 				return p, false, err
 			}
-			cand := min(p.nextSeqBound, seq)
 			p.nextResume = recordNextResume(p.nextResume, p.minSchedSeq, string(tpart), cand)
 		}
 		tenantSpan, err := consumerkey.ConsumerTenantStateSpan(streamID, cur.tenant)

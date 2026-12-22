@@ -82,10 +82,64 @@ func (s spanBounded) relaxQueue(dHit bool, scanned int, nextCur, chunkEnd uint64
 	return spanUnbounded{}
 }
 
+// inChunkSeq is a BandInStream scan position within one chunk: every key of
+// the tenant from the cursor start up to it has been marked. Build it only with
+// inChunkStart and afterMarked.
+type inChunkSeq struct {
+	from ids.StreamSeq
+}
+
+func inChunkStart(seq ids.StreamSeq) inChunkSeq { return inChunkSeq{from: seq} }
+
+func afterMarked(seq ids.StreamSeq) inChunkSeq {
+	if seq == math.MaxUint64 {
+		return inChunkSeq{from: seq}
+	}
+	return inChunkSeq{from: seq + 1}
+}
+
+// lookaheadSeq is the seq of the first key read at or past the step window. It
+// is not marked, so it cannot continue the scan of this chunk. Its field name
+// differs from the field of inChunkSeq so that neither type converts to the
+// other.
+type lookaheadSeq struct {
+	past ids.StreamSeq
+}
+
+// queueChunkResume is the sealed choice of where the next chunk starts the
+// BandInStream scan of a tenant.
+type queueChunkResume interface {
+	// cand returns the seq to resume at, never above nextSeqBound, or false
+	// when the next chunk must not skip any key.
+	cand(nextSeqBound ids.StreamSeq) (ids.StreamSeq, bool)
+}
+
+// resumeAtLookahead resumes at the first key past the chunk.
+type resumeAtLookahead struct{ seq lookaheadSeq }
+
+func (r resumeAtLookahead) cand(bound ids.StreamSeq) (ids.StreamSeq, bool) {
+	return min(bound, r.seq.past), true
+}
+
+// resumeAfterMarked resumes after the last marked key.
+type resumeAfterMarked struct{ seq inChunkSeq }
+
+func (r resumeAfterMarked) cand(bound ids.StreamSeq) (ids.StreamSeq, bool) {
+	return min(bound, r.seq.from), true
+}
+
+// resumeAtNextSeqBound is the case with no entry past the chunk.
+type resumeAtNextSeqBound struct{}
+
+func (resumeAtNextSeqBound) cand(bound ids.StreamSeq) (ids.StreamSeq, bool) { return bound, true }
+
+// resumeDisallowed is the case of a tenant with held events, which the next
+// chunk must scan from the start.
+type resumeDisallowed struct{}
+
+func (resumeDisallowed) cand(ids.StreamSeq) (ids.StreamSeq, bool) { return 0, false }
+
 // queueStepResult is the sealed result of one scanQueueTenantStep call.
-// queueStepContinue carries only the in-chunk cursor so a lookahead pastSeq
-// cannot enter in-chunk continuation. queueStepFinished carries nextChunkSeq
-// only when HeldCount == 0 at chunk completion.
 type queueStepResult interface {
 	isQueueStepResult()
 }
@@ -98,7 +152,7 @@ type queueStepContinue struct {
 func (queueStepContinue) isQueueStepResult() {}
 
 type queueStepFinished struct {
-	nextChunkSeq opt.Val[ids.StreamSeq]
+	resume queueChunkResume
 }
 
 func (queueStepFinished) isQueueStepResult() {}
@@ -114,15 +168,8 @@ type heldTenantCursor struct {
 type queueTenantCursor struct {
 	tenant    keyspace.Tenant
 	resumePos uint64
-	seqResume ids.StreamSeq
+	seqResume inChunkSeq
 	span      queueSpan
-}
-
-func nextSeqAfter(seq ids.StreamSeq) ids.StreamSeq {
-	if seq == math.MaxUint64 {
-		return math.MaxUint64
-	}
-	return seq + 1
 }
 
 func scanHeldPairStep(v *statemachine.View, bits *chunkBits, cid ids.ObjectID, cur heldTenantCursor, budget *int) (next heldTenantCursor, yield, finished bool, err error) {
@@ -197,7 +244,8 @@ func scanQueueTenantStep(v *statemachine.View, bits *chunkBits, queueID ids.Obje
 
 	// Lockstep BandInStream against dEnd within this same View snapshot so
 	// concurrent DLQ redrives cannot hide a live event or force a full restart.
-	startKey, err := consumerkey.ConsumerUnsettledKey(queueID, cur.tenant, consumerkey.BandInStream, cur.seqResume)
+	resumeAt := cur.seqResume
+	startKey, err := consumerkey.ConsumerUnsettledKey(queueID, cur.tenant, consumerkey.BandInStream, resumeAt.from)
 	if err != nil {
 		return nil, err
 	}
@@ -208,11 +256,9 @@ func scanQueueTenantStep(v *statemachine.View, bits *chunkBits, queueID ids.Obje
 	bandLimit := *budget
 	bScanned := 0
 	bHit := false
-	sawPast := false
-	var pastSeq ids.StreamSeq
+	var pastSeq opt.Val[lookaheadSeq]
 	var lastSeq ids.StreamSeq
 	var lastPos uint64
-	hasLast := false
 	err = v.Scan(startKey, span.End, func(k, val []byte) error {
 		_, _, _, seq, err := consumerkey.DecodeConsumerUnsettledKey(k)
 		if err != nil {
@@ -225,12 +271,12 @@ func scanQueueTenantStep(v *statemachine.View, bits *chunkBits, queueID ids.Obje
 		*budget--
 		bScanned++
 		if uint64(u.Pos) >= dEnd {
-			sawPast = true
-			pastSeq = seq
+			pastSeq = opt.Some(lookaheadSeq{past: seq})
 			return errEnough
 		}
 		bits.mark(uint64(u.Pos))
-		lastSeq, lastPos, hasLast = seq, uint64(u.Pos), true
+		resumeAt = afterMarked(seq)
+		lastSeq, lastPos = seq, uint64(u.Pos)
 		if bScanned == bandLimit {
 			bHit = true
 			return errEnough
@@ -241,66 +287,56 @@ func scanQueueTenantStep(v *statemachine.View, bits *chunkBits, queueID ids.Obje
 		return nil, err
 	}
 
-	nextResumeSeq := func() ids.StreamSeq {
-		if hasLast {
-			return nextSeqAfter(lastSeq)
+	finished := func(resume queueChunkResume) queueStepResult {
+		if heldCount > 0 {
+			return queueStepFinished{resume: resumeDisallowed{}}
 		}
-		return cur.seqResume
+		return queueStepFinished{resume: resume}
+	}
+	continued := func(pos uint64, span queueSpan) queueStepResult {
+		return queueStepContinue{
+			cursor: queueTenantCursor{
+				tenant:    cur.tenant,
+				resumePos: pos,
+				seqResume: resumeAt,
+				span:      span,
+			},
+			yield: bHit || dHit,
+		}
 	}
 
-	var nextCur uint64
-	var nextSeq ids.StreamSeq
-	nextSpan := cur.span
-	var finishedSeq ids.StreamSeq
-	switch {
+	switch past, sawPast := pastSeq.Get(); {
 	case sawPast:
-		nextCur = max(cur.resumePos, dEnd)
-		nextSeq = nextResumeSeq()
-		nextSpan = cur.span.relaxQueue(dHit, dScanned+bScanned, nextCur, bits.end)
-		finishedSeq = pastSeq
+		nextCur := max(cur.resumePos, dEnd)
+		if nextCur >= bits.end {
+			return finished(resumeAtLookahead{seq: past}), nil
+		}
+		return continued(nextCur, cur.span.relaxQueue(dHit, dScanned+bScanned, nextCur, bits.end)), nil
 	case bHit && lastPos < cur.resumePos:
 		// Rushing past prior-chunk BandInStream keys when no resume seq was
 		// available; cap HeldByDLQ to a 1-position window until caught up.
-		nextCur = cur.resumePos
-		nextSeq = nextSeqAfter(lastSeq)
-		nextSpan = spanCatchUp{}
-		finishedSeq = nextSeq
+		return continued(cur.resumePos, spanCatchUp{}), nil
 	case bHit:
 		bEnd := min(dEnd, lastPos+1)
-		nextCur = max(cur.resumePos, bEnd)
-		nextSeq = nextSeqAfter(lastSeq)
-		finishedSeq = nextSeq
-		if lastSeq == math.MaxUint64 {
-			nextCur = bits.end
+		nextCur := max(cur.resumePos, bEnd)
+		// No BandInStream key can follow the largest seq.
+		if nextCur >= bits.end || lastSeq == math.MaxUint64 {
+			return finished(resumeAfterMarked{seq: resumeAt}), nil
 		}
+		nextSpan := cur.span
 		if bEnd < dEnd {
 			nextSpan = spanBounded{width: uint64(scatteredScanBudget / 2)}
 		} else if _, catching := cur.span.(spanCatchUp); catching {
 			nextSpan = spanUnbounded{}
 		}
+		return continued(nextCur, nextSpan), nil
 	default:
-		nextCur = max(cur.resumePos, dEnd)
-		nextSeq = nextResumeSeq()
-		nextSpan = cur.span.relaxQueue(dHit, dScanned+bScanned, nextCur, bits.end)
-		finishedSeq = math.MaxUint64
-	}
-
-	if nextCur >= bits.end {
-		var nextChunkSeq opt.Val[ids.StreamSeq]
-		if heldCount == 0 {
-			nextChunkSeq = opt.Some(finishedSeq)
+		nextCur := max(cur.resumePos, dEnd)
+		if nextCur >= bits.end {
+			return finished(resumeAtNextSeqBound{}), nil
 		}
-		return queueStepFinished{nextChunkSeq: nextChunkSeq}, nil
+		return continued(nextCur, cur.span.relaxQueue(dHit, dScanned+bScanned, nextCur, bits.end)), nil
 	}
-	return queueStepContinue{
-		cursor: queueTenantCursor{
-			tenant:    cur.tenant,
-			resumePos: nextCur,
-			seqResume: nextSeq,
-			span:      nextSpan,
-		},
-		yield: bHit || dHit,
-	}, nil
 }
 
 func scanOneHolder(v *statemachine.View, bits *chunkBits, cid ids.ObjectID, tn keyspace.Tenant, holder consumerkey.ConsumerHolder, pCur, upperPos uint64, limit int) (scanned int, coveredEnd uint64, hitCap bool, err error) {

@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -519,7 +520,7 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	// 6. Unimplemented & CLI-local statements keep their own errors ahead of DISK_FULL.
 	err = p.StartJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM t", nil, internalcap.MintLoopbackJob())
 	wantDiskFullReason(t, "StartJob", err, reasons.Unimplemented)
-	err = p.ControlJob(tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j1'", nil, internalcap.MintLoopbackJob())
+	err = p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j1'", nil, internalcap.MintLoopbackJob())
 	wantDiskFullReason(t, "ControlJob PAUSE JOB", err, reasons.Unimplemented)
 	for _, sql := range []string{"BEGIN", "COMMIT", "ROLLBACK"} {
 		_, err := execData(p, t, tenant.Key{}, fencetoken.Digest{}, nil, step(sql))
@@ -606,4 +607,25 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		return Commit, nil
 	})
 	wantDiskFullReason(t, "interactive commit after mid-tx disk fill", err, reasons.DiskFull)
+
+	// ExecuteCatalogTx: PERMISSION_DENIED beats DISK_FULL idempotency_ttl > 1h.
+	full.Store(false)
+	_, noPrivLP := mintNamedToken(t, p, "r1", "tok_no_ddl", 71)
+	catCap, err := auth.AuthorizeCatalogTx(noPrivLP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full.Store(true)
+	_, _, err = p.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{step("CREATE TABLE denied_tbl (id INT64, PRIMARY KEY (id))")},
+		Key: &Idempotency{
+			Key:      "cat-denied-long-ttl",
+			Hash:     sha256.Sum256([]byte("cat-denied-long-ttl")),
+			TTL:      2 * time.Hour,
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte) error { return nil },
+		},
+		Auth: CatalogBatch(catCap),
+	})
+	wantDiskFullReason(t, "ExecuteCatalogTx PERMISSION_DENIED beats DISK_FULL TTL>1h", err, reasons.PermissionDenied)
 }

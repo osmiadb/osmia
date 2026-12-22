@@ -167,9 +167,11 @@ func batchUnfence(parsed []*syntax.Parsed) commitrequest.FenceTransition {
 // replayed, admitBatch authorizes every step of a data batch against the live
 // auth snapshot before executing a leading FENCE TENANT, before deciding or
 // rejecting the tenant fence, and before checking DISK_FULL idempotency TTL,
-// so PERMISSION_DENIED precedes TENANT_FENCED and both precede DISK_FULL. It
-// returns the result of the first statement when it ran it, and reports done
-// when the record of the key ended the run.
+// so PERMISSION_DENIED precedes TENANT_FENCED and both precede DISK_FULL. For
+// catalog batches (ExecuteCatalogTx), per-step authorization runs inside
+// execute before CheckIdempotencyTTL and AdmitStep. It returns the result of
+// the first statement when it ran it, and reports done when the record of the
+// key ended the run.
 func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (first *exec.Result, done bool, err error) {
 	if b.auth == nil {
 		return nil, false, dberr.Internal(errors.New("batch authorization is missing"))
@@ -184,6 +186,9 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		}
 		if err := p.auth.batchSteps(ctx, tx, b); err != nil {
 			return nil, false, err
+		}
+		if b.hasDDL {
+			return nil, false, nil
 		}
 		return nil, false, diskfull.CheckIdempotencyTTL(diskfull.IsFull(p.diskFull), hasKey, keyTTL)
 	}

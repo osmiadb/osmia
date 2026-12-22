@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 type stubTransitioner struct {
@@ -30,39 +30,6 @@ func (s *stubTransitioner) AdvanceTransitions(context.Context, time.Time) error 
 	s.calls++
 	return nil
 }
-
-type pipeListener struct {
-	queue chan net.Conn
-	once  sync.Once
-}
-
-func newPipeListener() *pipeListener { return &pipeListener{queue: make(chan net.Conn, 1)} }
-
-func (l *pipeListener) dial() net.Conn {
-	client, srv := net.Pipe()
-	l.queue <- srv
-	return client
-}
-
-func (l *pipeListener) Accept() (net.Conn, error) {
-	conn, ok := <-l.queue
-	if !ok {
-		return nil, net.ErrClosed
-	}
-	return conn, nil
-}
-
-func (l *pipeListener) Close() error {
-	l.once.Do(func() { close(l.queue) })
-	return nil
-}
-
-func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
-
-type pipeAddr struct{}
-
-func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "127.0.0.1:0" }
 
 func newTestHalter() (*halt.Halter, *[]int) {
 	var buf bytes.Buffer
@@ -177,7 +144,7 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 		protocols.SetUnencryptedHTTP2(true)
 		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
 		lc := New(Deps{Phase: gate, HTTP: hs})
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		lc.Start(ln)
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -188,7 +155,7 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 
 		var h2 http.Protocols
 		h2.SetUnencryptedHTTP2(true)
-		tr := &http.Transport{Protocols: &h2, DialContext: func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }}
+		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
 		defer tr.CloseIdleConnections()
 
 		normalDone := make(chan error, 1)

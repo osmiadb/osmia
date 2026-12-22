@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 func TestParseMinCatalogVersionHeader(t *testing.T) {
@@ -134,7 +135,7 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 
 	// Stopping phase: drive Serve through a canceled context so both
 	// conns.Stop and the stopping phase run through the production shutdown path.
-	ln := newPipeListener()
+	ln := pipelistener.New()
 	lc.Start(ln)
 	stopCtx, cancel := context.WithCancel(t.Context())
 	cancel()

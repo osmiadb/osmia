@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 // flowStallConn wraps a client-side net.Conn and optionally pauses Read calls
@@ -93,7 +94,7 @@ func (c *flowStallConn) Close() error {
 // newBackpressureClient returns a DatabaseServiceClient over an unencrypted
 // HTTP/2 transport with a 64 KiB stream and connection receive window, plus a
 // function returning the last dialed flowStallConn.
-func newBackpressureClient(ln *pipeListener) (osmiav1connect.DatabaseServiceClient, *http.Transport, func() *flowStallConn) {
+func newBackpressureClient(ln *pipelistener.Listener) (osmiav1connect.DatabaseServiceClient, *http.Transport, func() *flowStallConn) {
 	var mu sync.Mutex
 	var last *flowStallConn
 	var h2 http.Protocols
@@ -104,8 +105,12 @@ func newBackpressureClient(ln *pipeListener) (osmiav1connect.DatabaseServiceClie
 			MaxReceiveBufferPerConnection: 64 << 10,
 			MaxReceiveBufferPerStream:     64 << 10,
 		},
-		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			fc := newFlowStallConn(ln.dial())
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			c, err := ln.Dial(ctx)
+			if err != nil {
+				return nil, err
+			}
+			fc := newFlowStallConn(c)
 			mu.Lock()
 			last = fc
 			mu.Unlock()

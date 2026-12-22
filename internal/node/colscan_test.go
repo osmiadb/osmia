@@ -136,34 +136,41 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 		}
 		c.n.o.Executor.Resume(background.Maintenance)
 		c.sealAll(sh, rows)
-		// The reads of some rows by their keys, twice, warm the block cache.
-		warm := func() {
-			for id := 0; id < rows; id += 97 {
-				if got, reason := c.query(tn, fmt.Sprintf("SELECT id, byte_length(b) FROM facts WHERE id = %d", id)); len(got) != 1 || reason != "" {
-					t.Fatalf("the read of the row %d gives %v, %q", id, got, reason)
+		// Pause maintenance while warming the cache and measuring pool
+		// counters so background tasks (columnar steps, KV compactions,
+		// checkpoints, and upkeep) cannot read KV blocks during the window.
+		func() {
+			c.n.o.Executor.Pause(background.Maintenance)
+			defer c.n.o.Executor.Resume(background.Maintenance)
+			// The reads of some rows by their keys, twice, warm the block cache.
+			warm := func() {
+				for id := 0; id < rows; id += 97 {
+					if got, reason := c.query(tn, fmt.Sprintf("SELECT id, byte_length(b) FROM facts WHERE id = %d", id)); len(got) != 1 || reason != "" {
+						t.Fatalf("the read of the row %d gives %v, %q", id, got, reason)
+					}
 				}
 			}
-		}
-		warm()
-		warm()
-		before := c.n.pool.Stats()
-		cpart.Store(0)
-		got, reason := c.query(tn, agg)
-		after := c.n.pool.Stats()
-		if reason != "" || len(got) != 1 {
-			t.Fatalf("%s gives %v, %q", agg, got, reason)
-		}
-		results[size], read[size] = got, cpart.Load()
-		if size == 16<<10 && (before.BlockHits == 0 || before.CacheBytes == 0) {
-			t.Fatalf("the reads by the keys of the rows of 16 KiB find no block in the cache: %+v", before)
-		}
-		if after.BlockDrops != before.BlockDrops || after.BlockMisses != before.BlockMisses {
-			t.Errorf("with BYTES of %d bytes, the aggregate drops %d blocks of the KV block cache and reads %d blocks, want none", size, after.BlockDrops-before.BlockDrops, after.BlockMisses-before.BlockMisses)
-		}
-		warm()
-		if again := c.n.pool.Stats(); again.BlockMisses != after.BlockMisses || again.BlockDrops != after.BlockDrops {
-			t.Errorf("with BYTES of %d bytes, the reads by the keys after the aggregate read %d blocks that the cache held before", size, again.BlockMisses-after.BlockMisses)
-		}
+			warm()
+			warm()
+			before := c.n.pool.Stats()
+			cpart.Store(0)
+			got, reason := c.query(tn, agg)
+			after := c.n.pool.Stats()
+			if reason != "" || len(got) != 1 {
+				t.Fatalf("%s gives %v, %q", agg, got, reason)
+			}
+			results[size], read[size] = got, cpart.Load()
+			if size == 16<<10 && (before.BlockHits == 0 || before.CacheBytes == 0) {
+				t.Fatalf("the reads by the keys of the rows of 16 KiB find no block in the cache: %+v", before)
+			}
+			if after.BlockDrops != before.BlockDrops || after.BlockMisses != before.BlockMisses {
+				t.Errorf("with BYTES of %d bytes, the aggregate drops %d blocks of the KV block cache and reads %d blocks, want none", size, after.BlockDrops-before.BlockDrops, after.BlockMisses-before.BlockMisses)
+			}
+			warm()
+			if again := c.n.pool.Stats(); again.BlockMisses != after.BlockMisses || again.BlockDrops != after.BlockDrops {
+				t.Errorf("with BYTES of %d bytes, the reads by the keys after the aggregate read %d blocks that the cache held before", size, again.BlockMisses-after.BlockMisses)
+			}
+		}()
 	}
 	if read[16] == 0 || read[16] != read[16<<10] {
 		t.Errorf("the aggregate reads %v bytes of the .cpart files for the BYTES of each size, want the same bytes", read)
@@ -224,21 +231,25 @@ func TestATenantConstantLinkReadsTheFiles(t *testing.T) {
 		if got := load(sealed); !slices.Equal(got, tns) {
 			t.Fatalf("the nodes have the tenants %v and %v", got, tns)
 		}
-		for i, tn := range tns {
-			want, wantReason := plain.query(tn, q.sql)
-			cpart.Store(0)
-			got, reason := sealed.query(tn, q.sql)
-			slices.Sort(want)
-			slices.Sort(got)
-			if !slices.Equal(got, want) || reason != wantReason {
-				t.Errorf("tenant %d: %s gives %v, %q over the files, and %v, %q over the KV Store", i, q.sql, got, reason, want, wantReason)
+		func() {
+			sealed.n.o.Executor.Pause(background.Maintenance)
+			defer sealed.n.o.Executor.Resume(background.Maintenance)
+			for i, tn := range tns {
+				want, wantReason := plain.query(tn, q.sql)
+				cpart.Store(0)
+				got, reason := sealed.query(tn, q.sql)
+				slices.Sort(want)
+				slices.Sort(got)
+				if !slices.Equal(got, want) || reason != wantReason {
+					t.Errorf("tenant %d: %s gives %v, %q over the files, and %v, %q over the KV Store", i, q.sql, got, reason, want, wantReason)
+				}
+				// The tenant 0 skips every Row Group of a term that no row
+				// keeps, and reads the files otherwise.
+				if read := cpart.Load(); i == 0 && (read == 0) != q.none {
+					t.Errorf("tenant %d: %s reads %d bytes of the files, want none: %v", i, q.sql, read, q.none)
+				}
 			}
-			// The tenant 0 skips every Row Group of a term that no row
-			// keeps, and reads the files otherwise.
-			if read := cpart.Load(); i == 0 && (read == 0) != q.none {
-				t.Errorf("tenant %d: %s reads %d bytes of the files, want none: %v", i, q.sql, read, q.none)
-			}
-		}
+		}()
 	}
 }
 
@@ -334,16 +345,20 @@ func TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads(t *testing.T) {
 		}
 		tn := tns[q.tenant]
 		want := commit(plain, tn, q.sql)
-		cpart.Store(0)
-		got := commit(sealed, tn, q.sql)
-		if got != want {
-			t.Errorf("tenant %d: %s commits with the error %q over the files, and %q over the KV Store", q.tenant, q.sql, got, want)
-		}
-		if conflict := fmt.Sprint(reasons.TxConflict); (want == conflict) != q.conflict || want != conflict && want != "" {
-			t.Errorf("tenant %d: %s commits with the error %q over the KV Store, want TX_CONFLICT: %v", q.tenant, q.sql, want, q.conflict)
-		}
-		if read := cpart.Load() > 0; read != q.files {
-			t.Errorf("tenant %d: %s reads the files: %v, want %v", q.tenant, q.sql, read, q.files)
-		}
+		func() {
+			sealed.n.o.Executor.Pause(background.Maintenance)
+			defer sealed.n.o.Executor.Resume(background.Maintenance)
+			cpart.Store(0)
+			got := commit(sealed, tn, q.sql)
+			if got != want {
+				t.Errorf("tenant %d: %s commits with the error %q over the files, and %q over the KV Store", q.tenant, q.sql, got, want)
+			}
+			if conflict := fmt.Sprint(reasons.TxConflict); (want == conflict) != q.conflict || want != conflict && want != "" {
+				t.Errorf("tenant %d: %s commits with the error %q over the KV Store, want TX_CONFLICT: %v", q.tenant, q.sql, want, q.conflict)
+			}
+			if read := cpart.Load() > 0; read != q.files {
+				t.Errorf("tenant %d: %s reads the files: %v, want %v", q.tenant, q.sql, read, q.files)
+			}
+		}()
 	}
 }

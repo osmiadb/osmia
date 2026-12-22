@@ -190,6 +190,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/shardmap",
 			"queryprocessor/account",
 			"queryprocessor/auth",
+			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/internal/idempotency",
 			"queryprocessor/internal/keyroute",

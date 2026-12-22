@@ -180,19 +180,16 @@ func decodeFenceCallerName(rest []byte, field string) (string, []byte, error) {
 	if read <= 0 {
 		return "", nil, fmt.Errorf("decode the fence of a tenant: the %s length varint is invalid or truncated (%d)", field, read)
 	}
-	if read != 1 || n == 0 || n > fenceCallerNameMaxBytes {
-		return "", nil, fmt.Errorf("decode the fence of a tenant: the %s length %d in %d bytes is non-canonical or outside 1..%d", field, n, read, fenceCallerNameMaxBytes)
+	// Bound n before int(n) to prevent integer-conversion overflow.
+	if read != 1 || n > fenceCallerNameMaxBytes {
+		return "", nil, fmt.Errorf("decode the fence of a tenant: the %s length %d in %d bytes is non-canonical or exceeds %d", field, n, read, fenceCallerNameMaxBytes)
 	}
 	rest = rest[read:]
 	length := int(n)
 	if len(rest) < length {
 		return "", nil, fmt.Errorf("decode the fence of a tenant: the %s has %d bytes, want %d", field, len(rest), length)
 	}
-	raw := rest[:length]
-	if !utf8.Valid(raw) {
-		return "", nil, fmt.Errorf("decode the fence of a tenant: the %s is not valid UTF-8", field)
-	}
-	return string(raw), rest[length:], nil
+	return string(rest[:length]), rest[length:], nil
 }
 
 // TenantFenceTypeSpan returns the range of the keys of the kind

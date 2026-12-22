@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 	"uuid"
@@ -763,14 +762,39 @@ func TestFenceCallerThreadedAcrossBatchAndInteractive(t *testing.T) {
 	f.wantSingleFenceCaller("interactive loopback fence", "", opt.None[string]())
 	runBatch("cleanup unfence", internalcap.MintLoopbackDataTx(), ta, "UNFENCE TENANT")
 
-	// JWT caller with subject fails closed on both batch and interactive paths.
+	// JWT principal succeeds on non-fence operations on both batch and
+	// interactive paths, while FENCE TENANT fails with UNIMPLEMENTED.
 	jwtCap := jwtDataTxCap(t, f.tn, "idp", "alice")
-	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, Auth: DataBatch(jwtCap)}); err == nil || !strings.Contains(err.Error(), "subject") {
-		t.Fatalf("batch with JWT principal got %v, want subject rejection", err)
+	var none fencetoken.Digest
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT 1")}, Auth: DataBatch(jwtCap)}); err != nil {
+		t.Fatalf("batch SELECT 1 with JWT principal: %v", err)
 	}
-	if err := f.execInteractive(jwtCap, ta, step("FENCE TENANT")); err == nil || !strings.Contains(err.Error(), "subject") {
-		t.Fatalf("interactive with JWT principal got %v, want subject rejection", err)
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT 1")}, ReadOnly: true, Auth: DataBatch(jwtCap)}); err != nil {
+		t.Fatalf("read-only batch SELECT 1 with JWT principal: %v", err)
 	}
+	runBatch("fence before JWT batch unfence", internalcap.MintLoopbackDataTx(), ta, "FENCE TENANT")
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("UNFENCE TENANT FORCE")}, Auth: DataBatch(jwtCap)}); err != nil {
+		t.Fatalf("batch UNFENCE TENANT FORCE with JWT principal: %v", err)
+	}
+	if got := f.fenceRows(); len(got) != 0 {
+		t.Fatalf("after JWT batch UNFENCE TENANT FORCE got %v, want empty", got)
+	}
+	if err := f.execInteractive(jwtCap, none, step("SELECT 1")); err != nil {
+		t.Fatalf("interactive SELECT 1 with JWT principal: %v", err)
+	}
+	if err := f.execInteractive(jwtCap, none); err != nil {
+		t.Fatalf("empty interactive transaction with JWT principal: %v", err)
+	}
+	runBatch("fence before JWT interactive unfence", internalcap.MintLoopbackDataTx(), ta, "FENCE TENANT")
+	if err := f.execInteractive(jwtCap, none, step("UNFENCE TENANT FORCE")); err != nil {
+		t.Fatalf("interactive UNFENCE TENANT FORCE with JWT principal: %v", err)
+	}
+	if got := f.fenceRows(); len(got) != 0 {
+		t.Fatalf("after JWT interactive UNFENCE TENANT FORCE got %v, want empty", got)
+	}
+	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, Auth: DataBatch(jwtCap)})
+	wantReason(t, "batch FENCE TENANT with JWT principal", err, reasons.Unimplemented)
+	wantReason(t, "interactive FENCE TENANT with JWT principal", f.execInteractive(jwtCap, ta, step("FENCE TENANT")), reasons.Unimplemented)
 	if got := f.fenceRows(); len(got) != 0 {
 		t.Fatalf("rejected JWT requests fenced tenant: %v", got)
 	}

@@ -192,11 +192,11 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	if err := checkFencePlace(parsed, b.Fence); err != nil {
 		return nil, TxMeta{}, err
 	}
-	var fenceCaller keyspace.FenceCaller
+	var fenceCaller func() (keyspace.FenceCaller, error)
 	if _, hasTenant := tn.Get(); hasTenant {
 		if dc, ok := dataCap.Get(); ok {
-			if fenceCaller, err = interactive.FenceCallerOf(dc); err != nil {
-				return nil, TxMeta{}, err
+			fenceCaller = func() (keyspace.FenceCaller, error) {
+				return interactive.FenceCallerOf(dc)
 			}
 		}
 	}
@@ -320,11 +320,11 @@ type batchRun struct {
 	// references a SHARED table.
 	usesShared bool
 	// readOnly and dryRun are the ReadOnly and DryRun of the Batch, fence
-	// its Fence, and fenceCaller the validated caller identity for FENCE
-	// TENANT.
+	// its Fence, and fenceCaller the lazy resolver for the validated caller
+	// identity of FENCE TENANT.
 	readOnly, dryRun bool
 	fence            fencetoken.Digest
-	fenceCaller      keyspace.FenceCaller
+	fenceCaller      func() (keyspace.FenceCaller, error)
 }
 
 // page returns the page of the step i of b.

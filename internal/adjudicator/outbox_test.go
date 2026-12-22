@@ -817,8 +817,9 @@ func TestOutboxLimitsOfTheGroupAndTheSender(t *testing.T) {
 
 // The hours of the outbox go with deletions of ranges: the payloads of an
 // hour with no live event once the hour passed, the payloads of the removed
-// events of an hour 20 hours old whose other events wait, and the records
-// of the retired events 3 hours after the hour of their retirement.
+// events of an hour OutboxPartialSweepHours hours old whose other events wait,
+// and the records of the retired events 3 hours after the hour of their
+// retirement.
 func TestOutboxSweepRemovesTheHoursThatNoEventNeeds(t *testing.T) {
 	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
 	gA := outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
@@ -1161,33 +1162,196 @@ func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
 	for target := 1; target <= groups; target++ {
 		deliverAck(outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: ids.ObjectID(target)}, 1)
 	}
-	snd.clk.add(19 * time.Hour)
+	snd.clk.add(1 * time.Hour)
 	if now, _ := outboxkey.OutboxHour(ids.EpochMicros(snd.clk.now.UnixMicro())); now != h1+commitrequest.OutboxPartialSweepHours {
 		t.Fatalf("the sweep runs in the hour %d, want %d", now, h1+commitrequest.OutboxPartialSweepHours)
 	}
-	for i := range 2 {
-		sweep := snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
-		if sweep.More {
-			t.Fatalf("the sweep %d left more work", i)
+	first := snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+	if !first.More || !first.OutboxSweepNext.IsSome() {
+		t.Fatalf("first sweep = (More=%t, next=%v), want More=true with continuation cursor", first.More, first.OutboxSweepNext.IsSome())
+	}
+	firstRanges := 0
+	for _, m := range snd.entryOf(t, first.LSN) {
+		if _, ok := m.(logentry.TableDeleteRange); ok {
+			firstRanges++
 		}
-		ranges := 0
-		for _, m := range snd.entryOf(t, sweep.LSN) {
-			if _, ok := m.(logentry.TableDeleteRange); ok {
-				ranges++
-			}
+	}
+	if firstRanges != outboxstage.MaxSweepRanges {
+		t.Fatalf("first sweep deleted %d ranges, want %d", firstRanges, outboxstage.MaxSweepRanges)
+	}
+	if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h1+1))]; found {
+		t.Fatal("first sweep kept the count of the hour with no live event")
+	}
+	if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h1))]; !found {
+		t.Fatal("first sweep removed the count of the hour with live events")
+	}
+	second := snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{PartialFrom: first.OutboxSweepNext})
+	if second.More || second.OutboxSweepNext.IsSome() {
+		t.Fatalf("second sweep = (More=%t, next=%v), want completion with no cursor", second.More, second.OutboxSweepNext.IsSome())
+	}
+	secondRanges := 0
+	for _, m := range snd.entryOf(t, second.LSN) {
+		if _, ok := m.(logentry.TableDeleteRange); ok {
+			secondRanges++
 		}
-		if ranges != outboxstage.MaxSweepRanges {
-			t.Fatalf("the sweep %d deleted %d ranges, want %d", i, ranges, outboxstage.MaxSweepRanges)
-		}
-		if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h1+1))]; found {
-			t.Fatalf("the sweep %d kept the count of the hour with no live event", i)
-		}
-		if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h1))]; !found {
-			t.Fatalf("the sweep %d removed the count of the hour with live events", i)
-		}
+	}
+	if secondRanges != groups+1-(outboxstage.MaxSweepRanges-1) {
+		t.Fatalf("second sweep deleted %d ranges, want %d", secondRanges, groups+1-(outboxstage.MaxSweepRanges-1))
+	}
+	if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h1))]; !found {
+		t.Fatal("second sweep removed the count of the hour with live events")
 	}
 	if held := checkOutbox(t, snd.state()); len(held) != groups {
 		t.Fatalf("the outbox holds %d events after the sweeps, want %d", len(held), groups)
+	}
+}
+
+// TestOutboxSweepAdvancesAcross300GapsMultipleHoursAndInterleavingEmptyHour
+// verifies that a >256-gap partial hour H followed by partial hour H+1
+// completes in bounded sweeps even when a newly emptied hour interleaves.
+func TestOutboxSweepAdvancesAcross300GapsMultipleHoursAndInterleavingEmptyHour(t *testing.T) {
+	const gaps = 300
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	var emitsH []commitrequest.StreamOp
+	for target := uint64(1); target <= gaps; target++ {
+		emitsH = append(emitsH, snd.emitTo(shopT, target, 64), snd.emitTo(shopT, target, 64))
+	}
+	snd.must(t, acme, time.Time{}, emitsH...)
+	h0, _ := outboxkey.OutboxHour(ids.EpochMicros(snd.clk.now.UnixMicro()))
+
+	deliverAck := func(g outboxkey.OutboxGroup, n int) {
+		d := deliverOf(t, snd, g, n, commitrequest.StreamLimits{})
+		got := rcv.must(t, global, floorOf(d), d)
+		snd.must(t, g.Src, got.CommitTime.Add(time.Microsecond), ackOf(d, got))
+	}
+	for target := uint64(1); target <= gaps; target++ {
+		deliverAck(outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: ids.ObjectID(target)}, 1)
+	}
+
+	// Add partial hour H+1 with 20 gaps.
+	snd.clk.add(time.Hour)
+	const h1Gaps = 20
+	var emitsH1 []commitrequest.StreamOp
+	for target := uint64(1); target <= h1Gaps; target++ {
+		emitsH1 = append(emitsH1, snd.emitTo(shopT, 1000+target, 64), snd.emitTo(shopT, 1000+target, 64))
+	}
+	snd.must(t, acme, time.Time{}, emitsH1...)
+	for target := uint64(1); target <= h1Gaps; target++ {
+		deliverAck(outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: ids.ObjectID(1000 + target)}, 1)
+	}
+
+	// Advance so both H and H+1 are at least OutboxPartialSweepHours old.
+	snd.clk.add(commitrequest.OutboxPartialSweepHours * time.Hour)
+	s1 := snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+	if !s1.More || !s1.OutboxSweepNext.IsSome() {
+		t.Fatalf("sweep 1 = (More=%t, next=%v), want More=true and cursor", s1.More, s1.OutboxSweepNext.IsSome())
+	}
+	cur1, _ := s1.OutboxSweepNext.Get()
+
+	// Create and fully empty an interleaving hour before sweep 2.
+	snd.clk.add(time.Hour)
+	hEmpty, _ := outboxkey.OutboxHour(ids.EpochMicros(snd.clk.now.UnixMicro()))
+	snd.must(t, beta, time.Time{}, snd.emitTo(shopT, 5000, 64))
+	deliverAck(outboxkey.OutboxGroup{Src: beta, Dst: shopT, Target: 5000}, 1)
+	snd.clk.add(time.Hour)
+
+	s2 := snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{PartialFrom: s1.OutboxSweepNext})
+	if s2.More || s2.OutboxSweepNext.IsSome() {
+		t.Fatalf("sweep 2 = (More=%t, next=%v), want completion", s2.More, s2.OutboxSweepNext.IsSome())
+	}
+	if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(hEmpty))]; found {
+		t.Fatalf("sweep 2 did not remove interleaving empty hour %d", hEmpty)
+	}
+	s1Ranges := 0
+	for _, m := range snd.entryOf(t, s1.LSN) {
+		if _, ok := m.(logentry.TableDeleteRange); ok {
+			s1Ranges++
+		}
+	}
+	s2Ranges := 0
+	for _, m := range snd.entryOf(t, s2.LSN) {
+		dr, ok := m.(logentry.TableDeleteRange)
+		if !ok {
+			continue
+		}
+		if s2Ranges > 0 && bytes.Compare(dr.Lower, cur1) < 0 {
+			t.Fatalf("sweep 2 partial range lower %x regressed behind cursor %x", dr.Lower, cur1)
+		}
+		s2Ranges++
+	}
+	// 1 interleaving empty hour + remaining gaps of H + gaps of H+1
+	// (including the PrefixEnd boundary between target 0xff and 0x0100).
+	h0Rem := 0
+	h1Count := 0
+	for _, m := range snd.entryOf(t, s2.LSN) {
+		dr, ok := m.(logentry.TableDeleteRange)
+		if !ok {
+			continue
+		}
+		switch {
+		case outboxkey.OutboxPayloadGroupSpan(uint64(h0)).Contains(dr.Lower):
+			h0Rem++
+		case outboxkey.OutboxPayloadGroupSpan(uint64(h0 + 1)).Contains(dr.Lower):
+			h1Count++
+		}
+	}
+	if s1Ranges != outboxstage.MaxSweepRanges {
+		t.Fatalf("sweep 1 deleted %d ranges, want %d", s1Ranges, outboxstage.MaxSweepRanges)
+	}
+	if wantH0Rem := gaps + 1 - outboxstage.MaxSweepRanges; h0Rem != wantH0Rem {
+		t.Fatalf("sweep 2 deleted %d ranges in hour H, want %d", h0Rem, wantH0Rem)
+	}
+	if h1Count != h1Gaps+3 {
+		t.Fatalf("sweep 2 deleted %d ranges in hour H+1, want %d", h1Count, h1Gaps+3)
+	}
+	if s2Ranges != 1+h0Rem+h1Count {
+		t.Fatalf("sweep 2 deleted %d total ranges, want %d", s2Ranges, 1+h0Rem+h1Count)
+	}
+	if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h0))]; !found {
+		t.Fatal("sweep removed hour H ref while live events remain")
+	}
+	if _, found := snd.state()[string(outboxkey.OutboxHourRefKey(h0+1))]; !found {
+		t.Fatal("sweep removed hour H+1 ref while live events remain")
+	}
+	if held := checkOutbox(t, snd.state()); len(held) != gaps+h1Gaps {
+		t.Fatalf("the outbox holds %d events after sweeps, want %d", len(held), gaps+h1Gaps)
+	}
+}
+
+// TestOutboxSweepRetiredDedupPropagatesOriginElapsed verifies that sweeping
+// retired_dedup stamps TableDeleteRange.Elapsed with d.now minus the oldest
+// swept retirement hour bucket start.
+func TestOutboxSweepRetiredDedupPropagatesOriginElapsed(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	g := outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
+	d := deliverOf(t, snd, g, 1, commitrequest.StreamLimits{})
+	got := rcv.must(t, global, floorOf(d), d)
+	snd.must(t, acme, got.CommitTime.Add(time.Microsecond), ackOf(d, got))
+	idsList := pendingRetire(t, snd.state())
+	rcv.clk.now = snd.clk.now
+	ret := rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: idsList})
+	retiredHour, _ := outboxkey.OutboxHour(ids.EpochMicros(ret.CommitTime.UnixMicro()))
+	origin := time.UnixMicro(int64(retiredHour) * outboxkey.MicrosPerHour).UTC()
+
+	// Sweep at OutboxRetiredHours + 17m after the retirement hour start.
+	sweepAt := origin.Add(commitrequest.OutboxRetiredHours*time.Hour + 17*time.Minute)
+	rcv.clk.now = sweepAt
+	sweep := rcv.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+	wantElapsed := sweepAt.Sub(origin)
+	found := false
+	for _, m := range rcv.entryOf(t, sweep.LSN) {
+		dr, ok := m.(logentry.TableDeleteRange)
+		if !ok {
+			continue
+		}
+		found = true
+		if dr.Elapsed != wantElapsed {
+			t.Fatalf("retired_dedup TableDeleteRange.Elapsed = %s, want %s", dr.Elapsed, wantElapsed)
+		}
+	}
+	if !found {
+		t.Fatal("retired_dedup sweep emitted no TableDeleteRange")
 	}
 }
 

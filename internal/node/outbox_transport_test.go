@@ -17,11 +17,13 @@ import (
 
 type stubCommitLeader struct {
 	answers  []commitrequest.Answer
+	requests []commitrequest.Request
 	commits  int
 	released []logentry.Ticket
 }
 
-func (s *stubCommitLeader) Commit(_ context.Context, _ commitrequest.Request) (commitrequest.Answer, error) {
+func (s *stubCommitLeader) Commit(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	s.requests = append(s.requests, req)
 	i := s.commits
 	s.commits++
 	if i < len(s.answers) {
@@ -59,6 +61,7 @@ func TestCommitOutboxRetriesOnAbortedAndBuildAgain(t *testing.T) {
 					sh,
 					func() (shardcommit.Leader, error) { return leader, nil },
 					time.Time{},
+					commitrequest.DiskFullAllowInternal,
 					func(*catalogView) (commitrequest.StreamOp, bool, error) {
 						builds++
 						return commitrequest.OutboxRetireDedup{}, true, nil
@@ -106,6 +109,7 @@ func TestCommitOutboxReturnsLeaderUnavailableAtBuildCap(t *testing.T) {
 					sh,
 					func() (shardcommit.Leader, error) { return leader, nil },
 					time.Time{},
+					commitrequest.DiskFullAllowInternal,
 					func(*catalogView) (commitrequest.StreamOp, bool, error) {
 						builds++
 						return commitrequest.OutboxRetireDedup{}, true, nil
@@ -116,6 +120,37 @@ func TestCommitOutboxReturnsLeaderUnavailableAtBuildCap(t *testing.T) {
 				}
 				if builds != maxOutboxBuilds || leader.commits != maxOutboxBuilds {
 					t.Fatalf("commitOutbox(%s) builds = %d, commits = %d, want %d and %d", tc.name, builds, leader.commits, maxOutboxBuilds, maxOutboxBuilds)
+				}
+			})
+		})
+	}
+}
+
+func TestCommitOutboxStampsDiskFullPolicy(t *testing.T) {
+	for _, policy := range []commitrequest.DiskFullPolicy{
+		commitrequest.DiskFullRejectClient,
+		commitrequest.DiskFullAllowInternal,
+	} {
+		t.Run(policy.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
+				leader := &stubCommitLeader{}
+				if _, err := commitOutbox(
+					t.Context(),
+					n,
+					n.global,
+					func() (shardcommit.Leader, error) { return leader, nil },
+					time.Time{},
+					policy,
+					func(*catalogView) (commitrequest.StreamOp, bool, error) {
+						return commitrequest.OutboxRetireDedup{}, true, nil
+					},
+				); err != nil {
+					t.Fatalf("commitOutbox(%s): %v", policy, err)
+				}
+				if len(leader.requests) != 1 || leader.requests[0].DiskFullPolicy != policy {
+					t.Fatalf("stamped DiskFullPolicy = %+v, want %s", leader.requests, policy)
 				}
 			})
 		})

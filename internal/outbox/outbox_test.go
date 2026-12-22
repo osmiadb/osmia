@@ -581,6 +581,7 @@ func TestResetClearsSharedStateOnly(t *testing.T) {
 		s.shared.logged[9] = 7
 		s.shared.over.used = true
 		s.shared.retireCursor = []byte{3}
+		s.shared.sweepCursor = opt.Some([]byte{4, 5})
 		s.shared.swept = true
 		s.shared.sweptHour = 5
 		s.mu.Unlock()
@@ -595,8 +596,8 @@ func TestResetClearsSharedStateOnly(t *testing.T) {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if len(s.shared.logged) != 0 || s.shared.retireCursor != nil || s.shared.swept || s.shared.sweptHour != 0 {
-			t.Fatalf("after Reset, residual shared state: logged=%v retireCursor=%v swept=%t sweptHour=%d", s.shared.logged, s.shared.retireCursor, s.shared.swept, s.shared.sweptHour)
+		if len(s.shared.logged) != 0 || s.shared.retireCursor != nil || s.shared.sweepCursor.IsSome() || s.shared.swept || s.shared.sweptHour != 0 {
+			t.Fatalf("after Reset, residual shared state: logged=%v retireCursor=%v sweepCursor=%v swept=%t sweptHour=%d", s.shared.logged, s.shared.retireCursor, s.shared.sweepCursor.IsSome(), s.shared.swept, s.shared.sweptHour)
 		}
 	})
 }
@@ -641,6 +642,71 @@ func TestLeadingErrorsOnDeliveryAndUpkeep(t *testing.T) {
 		done, err = fe.upkeepOn(t.Context(), fs)
 		if done || !errors.Is(err, boom) {
 			t.Fatalf("upkeepOn(unexpected error) = (%t, %v), want (false, %v)", done, err, boom)
+		}
+	})
+}
+
+// Upkeep threads Answer.OutboxSweepNext into subsequent OutboxSweep.PartialFrom
+// calls while More is true, and clears sweepCursor once More is false.
+func TestUpkeepThreadsSweepCursorAndClearsOnCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.Now()}}
+		sh.kv.put(outboxkey.OutboxHourRefKey(1), outboxkey.EncodeOutboxCount(1))
+
+		var mu sync.Mutex
+		var seen []opt.Val[[]byte]
+		cur1 := []byte("cursor-1")
+		cur2 := []byte("cursor-2")
+		cm := &fakeCommitter{
+			outboxFn: func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ time.Time) (commitrequest.Answer, error) {
+				sw, ok := op.(commitrequest.OutboxSweep)
+				if !ok {
+					return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+				}
+				mu.Lock()
+				step := len(seen) + 1
+				if step == 3 {
+					// Mutate the slice previously returned in case 2; upkeep must have cloned it.
+					cur2[0] = 'X'
+				}
+				seen = append(seen, cloneOptBytes(sw.PartialFrom))
+				mu.Unlock()
+				switch step {
+				case 1:
+					return commitrequest.Answer{Kind: commitrequest.Committed, More: true, OutboxSweepNext: opt.Some(cur1)}, nil
+				case 2:
+					return commitrequest.Answer{Kind: commitrequest.Committed, More: true, OutboxSweepNext: opt.Some(cur2)}, nil
+				default:
+					return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+				}
+			},
+			dropFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, CommitPolicy) (commitrequest.Answer, error) {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			},
+		}
+		e := newFakeEngine(t, v, nil, nil, cm, nil, sh)
+		e.executor.RunUntilQuiet()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen) != 3 {
+			t.Fatalf("saw %d OutboxSweep calls, want 3", len(seen))
+		}
+		if seen[0].IsSome() {
+			t.Fatalf("call 1 PartialFrom = Some, want None")
+		}
+		if got, ok := seen[1].Get(); !ok || !bytes.Equal(got, cur1) {
+			t.Fatalf("call 2 PartialFrom = (%q, %t), want (%q, true)", got, ok, cur1)
+		}
+		if got, ok := seen[2].Get(); !ok || !bytes.Equal(got, []byte("cursor-2")) {
+			t.Fatalf("call 3 PartialFrom = (%q, %t), want (%q, true)", got, ok, "cursor-2")
+		}
+		s := e.senders[sh.id]
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.shared.sweepCursor.IsSome() {
+			t.Fatal("sweepCursor remained set after completion")
 		}
 	})
 }

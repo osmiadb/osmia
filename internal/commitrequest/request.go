@@ -1074,4 +1074,7 @@ type Answer struct {
 	// OutboxDiscarded is, for Committed, the number of the events that the
 	// OutboxDiscard and the OutboxDrop of the request discarded.
 	OutboxDiscarded uint64
+	// OutboxSweepNext is, for Committed, the continuation key for the next
+	// OutboxSweep when More is true and partial-hour work remains.
+	OutboxSweepNext opt.Val[[]byte]
 }

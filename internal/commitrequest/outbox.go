@@ -302,16 +302,18 @@ type OutboxRecordCutoff struct {
 }
 
 // OutboxSweep removes, with deletions of ranges, what no event of EMIT
-// ASYNC INTO needs any more: the payloads of each past hour whose events
-// the shard no longer holds, the payloads of the removed events of an hour
-// at least OutboxPartialSweepHours old whose other events wait, and the
-// records of the events that receivers stored and retired
-// OutboxRetiredHours hours or more before the hour of the commit time. The
-// More of the Answer is true when it left past hours with no live event for
-// another request. The deletions of the payloads of the removed events of
-// the hours whose other events wait never set More, and each OutboxSweep
-// starts them from the first key of the hour.
-type OutboxSweep struct{}
+// ASYNC INTO needs any more: the records of the events that receivers stored
+// and retired OutboxRetiredHours hours or more before the hour of the commit
+// time, the payloads of each past hour whose events the shard no longer holds,
+// and the payloads of the removed events of an hour at least
+// OutboxPartialSweepHours old whose other events wait. PartialFrom, when Some,
+// resumes partial-hour payload sweeping from that key. When More is true,
+// OutboxSweepNext of the Answer carries the continuation key for the next
+// OutboxSweep, preserving PartialFrom if retired or empty hours exhausted the
+// range budget first.
+type OutboxSweep struct {
+	PartialFrom opt.Val[[]byte]
+}
 
 // The hours after which OutboxSweep removes what it removes.
 const (
@@ -321,7 +323,7 @@ const (
 	// OutboxPartialSweepHours is the age in hours at which the payloads of
 	// the removed events of an hour go while other events of the hour
 	// wait.
-	OutboxPartialSweepHours = 20
+	OutboxPartialSweepHours = 2
 )
 
 // TenantPurge removes the state of EMIT ASYNC INTO of the tenant

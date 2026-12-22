@@ -577,53 +577,71 @@ func advanceHours(t *testing.T, n *Node, v *clock.Virtual, h int) {
 	n.o.Executor.RunUntilQuiet()
 }
 
-// The upkeep sweeps the records of the retired events once they are
-// commitrequest.OutboxRetiredHours hours old, and the count of an hour that
-// is past and has no live event. An ack deletes the payloads of its events,
-// and the upkeep sends no sweep that deletes nothing to a sender whose
-// events of an hour wait, until the hour is
-// commitrequest.OutboxPartialSweepHours hours old: then a sweep deletes the
-// runs of the removed payloads of the hour again, in an entry of its own.
+// The upkeep sweeps empty past hours at +1h, partial-hour payload runs at
+// commitrequest.OutboxPartialSweepHours (+2h) while keeping waiting events,
+// and retired dedup records at commitrequest.OutboxRetiredHours (+3h).
 func TestTheUpkeepSweepsTheOldHours(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
 		events, _ := outboxTargets(t, n)
-		ts := distinctTenants(t, 3)
-		a, b, c := ts[0], ts[1], ts[2]
+		ts := distinctTenants(t, 4)
+		a, b, c, d := ts[0], ts[1], ts[2], ts[3]
 		fenceTenant(t, n, c, true)
 		toB := emitAsync(t, n, a, events, b, 's', 2)
 		emitAsync(t, n, a, events, c, 'w', 1)
 		n.o.Executor.RunUntilQuiet()
 		checkStored(t, n, events, b, toB)
-		sender, receiver := shardOf(n, a), shardOf(n, b)
-		if got := countKeys(t, sender, tagSpan(keys.OutboxPayload)); got != 1 {
-			t.Fatalf("the sender holds %d payloads, want the one that waits", got)
+		toEmpty := emitAsync(t, n, d, events, b, 'e', 1)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, append(slices.Clone(toB), toEmpty...))
+		senderA, senderD, receiver := shardOf(n, a), shardOf(n, d), shardOf(n, b)
+		if got := countKeys(t, senderA, tagSpan(keys.OutboxPayload)); got != 1 {
+			t.Fatalf("the partial sender holds %d payloads, want the one that waits", got)
 		}
-		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != len(toB) {
-			t.Fatalf("the receiver holds %d retired records, want %d", got, len(toB))
+		if got := countKeys(t, senderD, outboxkey.OutboxHourRefSpan()); got != 1 {
+			t.Fatalf("the empty sender holds %d hour refs before +1h, want 1", got)
 		}
-		lsn := sender.log.CommittedLSN()
-		advanceHours(t, n, v, commitrequest.OutboxRetiredHours+1)
+		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != len(toB)+len(toEmpty) {
+			t.Fatalf("the receiver holds %d retired records, want %d", got, len(toB)+len(toEmpty))
+		}
+		lsnA := senderA.log.CommittedLSN()
+
+		// +1h: empty hour is swept; partial hour (<2h) and retired dedup (<3h) remain.
+		advanceHours(t, n, v, 1)
+		if got := countKeys(t, senderD, outboxkey.OutboxHourRefSpan()); got != 0 {
+			t.Errorf("the empty sender holds %d hour refs after +1h, want 0", got)
+		}
+		if got := senderA.log.CommittedLSN(); got != lsnA {
+			t.Errorf("the partial sender committed entries up to LSN %d at +1h, want none after LSN %d", got, lsnA)
+		}
+		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != len(toB)+len(toEmpty) {
+			t.Errorf("the receiver holds %d retired records at +1h, want %d", got, len(toB)+len(toEmpty))
+		}
+
+		// +2h: partial hour is swept while waiting payload stays; retired dedup (<3h) remains.
+		advanceHours(t, n, v, 1)
+		if got := senderA.log.CommittedLSN(); got == lsnA {
+			t.Errorf("the partial sender committed no sweep at +%dh", commitrequest.OutboxPartialSweepHours)
+		}
+		if got := countKeys(t, senderA, tagSpan(keys.OutboxPayload)); got != 1 {
+			t.Errorf("the partial sender holds %d payloads after partial sweep, want 1", got)
+		}
+		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != len(toB)+len(toEmpty) {
+			t.Errorf("the receiver holds %d retired records at +2h, want %d", got, len(toB)+len(toEmpty))
+		}
+
+		// +3h: retired dedup is swept.
+		advanceHours(t, n, v, 1)
 		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != 0 {
-			t.Errorf("the receiver holds %d retired records after %d hours, want 0", got, commitrequest.OutboxRetiredHours+1)
+			t.Errorf("the receiver holds %d retired records at +%dh, want 0", got, commitrequest.OutboxRetiredHours)
 		}
-		advanceHours(t, n, v, commitrequest.OutboxPartialSweepHours-commitrequest.OutboxRetiredHours-3)
-		if got := sender.log.CommittedLSN(); got != lsn {
-			t.Errorf("the sender committed the entries up to LSN %d before the hour of its events is %d hours old, want none after LSN %d", got, commitrequest.OutboxPartialSweepHours, lsn)
-		}
-		advanceHours(t, n, v, 3)
-		if got := sender.log.CommittedLSN(); got == lsn {
-			t.Errorf("the sender committed no sweep after the hour of its events is %d hours old", commitrequest.OutboxPartialSweepHours)
-		}
-		if got := countKeys(t, sender, tagSpan(keys.OutboxPayload)); got != 1 {
-			t.Errorf("the sender holds %d payloads after the partial sweep, want the one that waits", got)
-		}
+
 		fenceTenant(t, n, c, false)
 		n.o.Executor.RunUntilQuiet()
 		advanceHours(t, n, v, 1)
 		for _, k := range []keys.Kind{keys.OutboxPayload, keys.OutboxMeta} {
-			if got := countKeys(t, sender, tagSpan(k)); got != 0 {
+			if got := countKeys(t, senderA, tagSpan(k)); got != 0 {
 				t.Errorf("the sender holds %d keys of the kind %v after the last event left and an hour passed, want 0", got, k)
 			}
 		}

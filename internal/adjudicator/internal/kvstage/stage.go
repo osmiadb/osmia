@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -284,13 +285,19 @@ type diffValue struct {
 	fresh bool
 }
 
+// truncatedSpan is a range deletion staged with its elapsed origin duration.
+type truncatedSpan struct {
+	span    keyspace.Span
+	elapsed time.Duration
+}
+
 // Stage is the KV view of a run: it reads from cache and loads, and stages
 // writes and conflict ranges without mutating the cache until Commit.
 type Stage struct {
 	cache     *Cache
 	loads     *Loads
 	diff      map[string]diffValue
-	truncated []keyspace.Span
+	truncated []truncatedSpan
 	writes    []commitrequest.Range
 }
 
@@ -335,8 +342,8 @@ func (k *Stage) Lookup(key []byte) Step[opt.Val[[]byte]] {
 	if d, in := k.diff[string(key)]; in {
 		return Ready(d.value)
 	}
-	for _, span := range k.truncated {
-		if span.Contains(key) {
+	for _, t := range k.truncated {
+		if t.span.Contains(key) {
 			return Ready(opt.None[[]byte]())
 		}
 	}
@@ -432,7 +439,14 @@ func (k *Stage) Unstage(keys []string) {
 // TruncateRange deletes every key of span before staged key writes and
 // records the span as a conflict write range.
 func (k *Stage) TruncateRange(span keyspace.Span) {
-	k.truncated = append(k.truncated, span)
+	k.TruncateRangeElapsed(span, 0)
+}
+
+// TruncateRangeElapsed deletes every key of span before staged key writes,
+// carrying elapsed as the time since the deletion originated (clamped at 0),
+// and records the span as a conflict write range.
+func (k *Stage) TruncateRangeElapsed(span keyspace.Span, elapsed time.Duration) {
+	k.truncated = append(k.truncated, truncatedSpan{span: span, elapsed: max(0, elapsed)})
 	k.writes = append(k.writes, commitrequest.Range{Lower: span.Start, Upper: span.End})
 }
 
@@ -473,8 +487,8 @@ func (k *Stage) Overlay(span keyspace.Span, raw []commitrequest.KeyValue, more b
 		upper = span.End
 	}
 	isTrunc := func(key []byte) bool {
-		for _, sp := range k.truncated {
-			if sp.Contains(key) {
+		for _, t := range k.truncated {
+			if t.span.Contains(key) {
 				return true
 			}
 		}
@@ -512,8 +526,8 @@ func (k *Stage) Overlay(span keyspace.Span, raw []commitrequest.KeyValue, more b
 // writes and deletions in sorted key order.
 func (k *Stage) Mutations() []logentry.Mutation {
 	var out []logentry.Mutation
-	for _, span := range k.truncated {
-		out = append(out, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
+	for _, t := range k.truncated {
+		out = append(out, logentry.TableDeleteRange{Lower: t.span.Start, Upper: t.span.End, Elapsed: t.elapsed})
 	}
 	for _, key := range slices.Sorted(maps.Keys(k.diff)) {
 		if v, ok := k.diff[key].value.Get(); ok {
@@ -530,8 +544,8 @@ func (k *Stage) Mutations() []logentry.Mutation {
 // order. It preserves the spare capacity of ranges.
 func (k *Stage) Commit(lsn logentry.LSN, ranges []commitrequest.Range) kvcache.Commit {
 	ranges = ranges[:len(ranges):len(ranges)]
-	for _, span := range k.truncated {
-		ranges = append(ranges, commitrequest.Range{Lower: span.Start, Upper: span.End})
+	for _, t := range k.truncated {
+		ranges = append(ranges, commitrequest.Range{Lower: t.span.Start, Upper: t.span.End})
 	}
 	e := kvcache.Commit{LSN: lsn, Ranges: ranges}
 	for _, key := range slices.Sorted(maps.Keys(k.diff)) {

@@ -86,7 +86,7 @@ func (c outboxCommitter) CommitOutbox(ctx context.Context, shardID ids.ShardID, 
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
-	return commitOutbox(ctx, c.n, sh, func() (shardcommit.Leader, error) { return sh.leading() }, after, func(*catalogView) (commitrequest.StreamOp, bool, error) {
+	return commitOutbox(ctx, c.n, sh, func() (shardcommit.Leader, error) { return sh.leading() }, after, commitrequest.DiskFullAllowInternal, func(*catalogView) (commitrequest.StreamOp, bool, error) {
 		return op, true, nil
 	})
 }
@@ -154,7 +154,7 @@ func (t localOutboxTransport) Deliver(ctx context.Context, s outbox.Send) (outbo
 		return outbox.Receipt{}, err
 	}
 	d := commitrequest.OutboxDeliver{Group: s.Group, Name: s.Name, Events: s.Events}
-	ans, err := commitOutbox(ctx, t.n, sh, func() (shardcommit.Leader, error) { return sh.leading() }, s.After, func(v *catalogView) (commitrequest.StreamOp, bool, error) {
+	ans, err := commitOutbox(ctx, t.n, sh, func() (shardcommit.Leader, error) { return sh.leading() }, s.After, commitrequest.DiskFullRejectClient, func(v *catalogView) (commitrequest.StreamOp, bool, error) {
 		limits, found, err := v.targetLimits(s.Group.Target, s.Kind)
 		if err != nil || !found {
 			return nil, found, err
@@ -173,7 +173,7 @@ func (t localOutboxTransport) Retire(ctx context.Context, dst keyspace.Tenant, i
 	if err != nil {
 		return err
 	}
-	_, err = commitOutbox(ctx, t.n, sh, func() (shardcommit.Leader, error) { return sh.leading() }, after, func(*catalogView) (commitrequest.StreamOp, bool, error) {
+	_, err = commitOutbox(ctx, t.n, sh, func() (shardcommit.Leader, error) { return sh.leading() }, after, commitrequest.DiskFullAllowInternal, func(*catalogView) (commitrequest.StreamOp, bool, error) {
 		return commitrequest.OutboxRetireDedup{Dst: dst, EventIDs: ids}, true, nil
 	})
 	return err
@@ -218,7 +218,7 @@ const maxOutboxBuilds = 8
 // ok false from build commits nothing: the answer is the zero Answer, with no
 // error. A request that the Adjudicator does not commit fails with
 // LEADER_UNAVAILABLE, or with the error of its unknown result.
-func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, leading func() (shardcommit.Leader, error), after time.Time, build func(*catalogView) (commitrequest.StreamOp, bool, error)) (commitrequest.Answer, error) {
+func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, leading func() (shardcommit.Leader, error), after time.Time, policy commitrequest.DiskFullPolicy, build func(*catalogView) (commitrequest.StreamOp, bool, error)) (commitrequest.Answer, error) {
 	for range maxOutboxBuilds {
 		if err := n.waitShardCatalogApplied(ctx, sh); err != nil {
 			return commitrequest.Answer{}, err
@@ -242,6 +242,7 @@ func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, leading func() (s
 					StreamOps:          []commitrequest.StreamOp{op},
 					BaseCatalogVersion: ids.CatalogVersion(cv.version),
 					MinCommitTime:      after,
+					DiskFullPolicy:     policy,
 				}, nil
 			},
 			Committed:    shardcommit.CommittedOnly,

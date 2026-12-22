@@ -58,8 +58,8 @@
 //     delivery step, upkeep step, Reset, and LastError (for system.outbox).
 //     It holds the delivery scan cursor, at most activeMax per-group wait
 //     states, the bounded overflow summary, logged dropped targets mapped to
-//     the pass that last saw them, the upkeep retire scan cursor, and the
-//     last swept hour.
+//     the pass that last saw them, the upkeep retire scan cursor, the
+//     partial-hour sweep continuation cursor, and the last swept hour.
 //   - deliveryPassCursor (unguarded, owned solely by the shard's single
 //     delivery task): pass-local bookkeeping that persists across steps of one
 //     pass (inPass, seen, start, pass, progress, gateGen, retryAll). Reset

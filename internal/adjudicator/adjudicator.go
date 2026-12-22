@@ -421,15 +421,15 @@
 // commitrequest.OutboxRetiredHours+1 hours, and in each older hour that the
 // shard still has, which it finds one after another.
 //
-// OutboxSweep removes at most maxOutboxSweepRanges ranges in one entry.
-// The past hours with no live event come first, each with one range, and
-// only they set More, so the requests that follow remove at least one of
-// them each and end. An hour at least
-// commitrequest.OutboxPartialSweepHours old whose events do not all wait
-// gets one range for each run of the keys of its payloads between the
-// events that wait, with the ranges that are left; when the hour has more
-// such runs, the first of them go, and the others stay until the events
-// between them go.
+// OutboxSweep removes at most outboxstage.MaxSweepRanges ranges in one entry.
+// It sweeps retired records first (carrying the elapsed age from their oldest
+// bucket), then empty past hours, then dead payload runs of hours at least
+// commitrequest.OutboxPartialSweepHours old whose events do not all wait,
+// resuming from PartialFrom. Whenever remaining ranges or hours do not fit,
+// More is true and OutboxSweepNext holds the continuation key; if retired
+// records or empty hours exhaust the budget first, PartialFrom is preserved
+// there so partial-hour progress survives interleaving empty hours, and the
+// sweep clears OutboxSweepNext once no partial-hour work remains.
 package adjudicator
 
 import (
@@ -1154,7 +1154,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
 		a.streams.applyConsumers(run)
 		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
-			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded()}, false, nil
+			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams))
@@ -1225,7 +1225,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	a.metrics.TxHistorySize(a.history.size)
 	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.emits(), Deliveries: run.deliveries(), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
-		OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded()}, false, nil
+		OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off

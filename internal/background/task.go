@@ -36,7 +36,7 @@ type Step func(ctx context.Context) (Next, error)
 type taskState uint8
 
 const (
-	// idle: the task has no work, and waits for a wake.
+	// idle: the task has no work, and waits for a wake or a schedule.
 	idle taskState = iota
 	// ready: the task can run, and waits for a step, in the ready list of
 	// the executor.
@@ -86,11 +86,11 @@ type Task struct {
 }
 
 // Register registers a task with the name, the class, and the step. The task
-// has no work until something wakes it. When a step returns an error, the
-// executor runs no more steps of the task, and calls failed with the error,
-// on the goroutine that ran the step, with no lock of the executor held.
-// Register panics on a closed executor, and when the class is not a class of
-// this package or step or failed is nil.
+// has no work until something wakes or schedules it. When a step returns an
+// error, the executor runs no more steps of the task, and calls failed with
+// the error, on the goroutine that ran the step, with no lock of the
+// executor held. Register panics on a closed executor, and when the class is
+// not a class of this package or step or failed is nil.
 func (e *Executor) Register(name string, class Class, step Step, failed func(error)) *Task {
 	if int(class) >= classCount {
 		// Precondition: callers pass a defined Class constant (< classCount).
@@ -143,10 +143,10 @@ func (t *Task) Wake() {
 	}
 }
 
-// Schedule arms an idle task to run at at without marking it ready before at.
-// If the task is already waiting at a later time, Schedule moves its deadline
-// earlier. It does nothing when the task is already ready, running, waiting at
-// or before at, elapsing, failed, or closed.
+// Schedule arms an idle task for at, or moves the deadline of a waiting task
+// earlier to at. If at is at or before the current clock time, the task
+// becomes able to run now. Unlike Wake, Schedule does nothing when the task
+// is ready, running, waiting at or before at, elapsing, failed, or closed.
 func (t *Task) Schedule(at time.Time) {
 	e := t.e
 	e.mu.Lock()

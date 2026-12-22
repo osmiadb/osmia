@@ -467,4 +467,59 @@ func TestSpaceFSConcurrentRaces(t *testing.T) {
 			}
 		})
 	})
+
+	for _, tc := range []struct {
+		name string
+		mem  bool
+	}{
+		{name: "os", mem: false},
+		{name: "mem", mem: true},
+	} {
+		t.Run("mid_walk_link_double_count_"+tc.name, func(t *testing.T) {
+			linkDone := make(chan struct{})
+			allowLinkReturn := make(chan struct{})
+			var inner vfs.FS
+			var root string
+			if tc.mem {
+				m := vfs.NewMem()
+				must(t, m.Mkdir("data"))
+				inner = m
+				root = "data"
+			} else {
+				inner = vfs.OS{}
+				root = t.TempDir()
+			}
+			base := &vfstest.HookFS{
+				Base: inner,
+				OnLink: func(b vfs.FS, oldname, newname string) error {
+					lerr := b.Link(oldname, newname)
+					close(linkDone)
+					<-allowLinkReturn
+					return lerr
+				},
+			}
+			sp := vfs.NewSpaceFS(base)
+			sp.SetRoot(root)
+			aPath := filepath.Join(root, "a")
+			aLink := filepath.Join(root, "a_link")
+			writeFile(t, sp, aPath, "1234567890", true)
+			err := testworkers.Start(2, func(i int) error {
+				if i == 0 {
+					return sp.Link(aPath, aLink)
+				}
+				<-linkDone
+				sp.SetCap(500, true)
+				close(allowLinkReturn)
+				return nil
+			}).Wait()
+			must(t, err)
+			must(t, sp.Remove(aPath))
+			must(t, sp.Remove(aLink))
+			ds, err := sp.Statfs(root)
+			must(t, err)
+			if ds.Used != 0 {
+				t.Fatalf("Used after removing both links = %d, want 0", ds.Used)
+			}
+		})
+	}
 }

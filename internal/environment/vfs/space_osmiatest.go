@@ -586,16 +586,14 @@ func (s *SpaceFS) Link(oldname, newname string) error {
 	oldClean := filepath.Clean(oldname)
 	newClean := filepath.Clean(newname)
 	s.mu.Lock()
-	if s.walked {
-		if s.inRootLocked(newClean) {
-			if ino, ok := s.byPath[oldClean]; ok {
-				ino.links++
-				s.byPath[newClean] = ino
-			} else if fi, err := s.fs.Stat(newClean); err == nil && !fi.IsDir() {
-				ino := &spaceInode{size: fi.Size(), links: 1}
-				s.byPath[newClean] = ino
-				s.addUsedLocked(fi.Size())
-			}
+	if s.walked && s.inRootLocked(newClean) && s.byPath[newClean] == nil {
+		if ino, ok := s.byPath[oldClean]; ok {
+			ino.links++
+			s.byPath[newClean] = ino
+		} else if fi, err := s.fs.Stat(newClean); err == nil && !fi.IsDir() {
+			ino := &spaceInode{size: fi.Size(), links: 1}
+			s.byPath[newClean] = ino
+			s.addUsedLocked(fi.Size())
 		}
 	}
 	s.mu.Unlock()

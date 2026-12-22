@@ -11,18 +11,18 @@
 //     executor, and Stage.Stop stops it and waits for it.
 //   - No request waits for a task, such as a compaction or a transition over
 //     time. A task is a step function, not a goroutine. The executor runs
-//     its steps when something wakes the task, or when a deadline of the
-//     task comes.
+//     its steps when something wakes or schedules the task, or when a
+//     deadline of the task comes.
 //
 // # Tasks
 //
 // The owner of a task registers it with Executor.Register. A step does a
 // bounded amount of work, and returns a Next: the task has work again now,
 // at a time on the clock of the executor, once a duration passed, or only
-// when something wakes it. A step never waits for time: it returns the
-// time instead. A step can wait for a stage, for a lock of a request, or
-// for the disk. It never waits for another task, because in the stepped
-// mode that task runs only when the test asks for it.
+// when something wakes or schedules it. A step never waits for time: it
+// returns the time instead. A step can wait for a stage, for a lock of a
+// request, or for the disk. It never waits for another task, because in the
+// stepped mode that task runs only when the test asks for it.
 //
 // The steps of one task never overlap. The steps of different tasks run at
 // the same time in the free mode.
@@ -31,6 +31,14 @@
 // one step. A wake while a step runs makes one more step after it, so no
 // wake is lost. A wake of a task that is already awake is one atomic swap,
 // which also orders the writes of the waker before the next step.
+//
+// Task.Schedule does not wait. It arms an idle task for a deadline on the
+// clock without making it able to run before that time. When the task is
+// waiting for a later deadline, Schedule moves that deadline earlier. When
+// the given time is at or before the current clock time, the task becomes
+// able to run now, as Wake does. Unlike Wake, Schedule does nothing when the
+// task is ready, running, waiting at or before the given time, elapsing,
+// failed, or closed.
 //
 // A step that returns an error stops its task: the executor calls the
 // failure function of the task and runs no more steps of it. The executor

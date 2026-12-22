@@ -196,14 +196,20 @@ func OnDiskSpace(h func(DiskSpaceRequest) (DiskSpaceReply, error)) (remove func(
 	spaceMu.Unlock()
 
 	if pending != nil {
-		_, err = h(pending)
-		spaceMu.Lock()
-		if err != nil {
-			delete(spaceHandlers, id)
-		}
-		spaceApplying = nil
-		close(done)
-		spaceMu.Unlock()
+		ok := false
+		func() {
+			defer func() {
+				spaceMu.Lock()
+				if !ok {
+					delete(spaceHandlers, id)
+				}
+				spaceApplying = nil
+				close(done)
+				spaceMu.Unlock()
+			}()
+			_, err = h(pending)
+			ok = err == nil
+		}()
 		if err != nil {
 			return nil, err
 		}

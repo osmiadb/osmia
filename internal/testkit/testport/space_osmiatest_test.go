@@ -197,3 +197,38 @@ func TestSpaceControlOpAndRejections(t *testing.T) {
 		t.Errorf("unknown op error = %q, want mention of space", rUnknown.Error)
 	}
 }
+
+func TestOnDiskSpaceClearsApplyingOnPanic(t *testing.T) {
+	resetDiskSpaceForTest(t)
+	if _, _, err := SetDiskSpace(DiskSpaceCap{CapBytes: 100, ENOSPC: true}); err != nil {
+		t.Fatal(err)
+	}
+	var panickingCalls int
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = OnDiskSpace(func(DiskSpaceRequest) (DiskSpaceReply, error) {
+			panickingCalls++
+			panic("boom")
+		})
+	}()
+	if recovered != "boom" {
+		t.Fatalf("recovered = %v, want boom", recovered)
+	}
+	spaceMu.Lock()
+	applying := spaceApplying
+	handlers := len(spaceHandlers)
+	spaceMu.Unlock()
+	if applying != nil {
+		t.Fatal("spaceApplying remained non-nil after handler panic")
+	}
+	if handlers != 0 {
+		t.Fatalf("spaceHandlers has %d entries after handler panic, want 0", handlers)
+	}
+	if _, _, err := SetDiskSpace(DiskSpaceAvail{AvailBytes: 42}); err != nil {
+		t.Fatalf("SetDiskSpace after handler panic failed: %v", err)
+	}
+	if panickingCalls != 1 {
+		t.Fatalf("panicking handler called %d times, want 1", panickingCalls)
+	}
+}

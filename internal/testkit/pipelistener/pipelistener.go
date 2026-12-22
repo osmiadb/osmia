@@ -2,13 +2,15 @@
 // connections for tests.
 //
 // Invariants:
-//   - mu guards closed and queue.
-//   - ready has buffer size 1 and is never closed; Dial and Close signal it,
-//     and Accept re-signals it when closed is true or more connections remain
-//     queued, so concurrent Accept waiters cannot strand and Dial can never
-//     send on a closed channel.
+//   - mu guards closed and queue; cond is bound to mu so state changes and
+//     waiter wake-ups share one lock without a missed-wakeup window.
+//   - Dial appends a server end and calls cond.Signal while holding mu.
+//   - Accept waits on cond while open and queue is empty, then pops FIFO or
+//     returns net.ErrClosed once closed is true.
+//   - Close sets closed, detaches queue, calls cond.Broadcast while holding mu,
+//     and closes the detached server ends after releasing mu.
 //   - Every queued server connection is handed to either Accept or Close once.
-//   - Use New to create a Listener; the zero value has no signal channel.
+//   - Use New to create a Listener; the zero value does not bind cond to mu.
 package pipelistener
 
 import (
@@ -23,21 +25,16 @@ var _ net.Listener = (*Listener)(nil)
 // Listener is a close-safe in-memory net.Listener backed by net.Pipe.
 type Listener struct {
 	mu     sync.Mutex
+	cond   sync.Cond
 	closed bool
 	queue  []net.Conn
-	ready  chan struct{}
 }
 
 // New returns an open Listener ready for Dial and Accept.
 func New() *Listener {
-	return &Listener{ready: make(chan struct{}, 1)}
-}
-
-func (l *Listener) signal() {
-	select {
-	case l.ready <- struct{}{}:
-	default:
-	}
+	l := &Listener{}
+	l.cond.L = &l.mu
+	return l
 }
 
 // Dial creates a connected net.Pipe pair, queues the server end for Accept,
@@ -54,7 +51,7 @@ func (l *Listener) Dial(ctx context.Context) (net.Conn, error) {
 	}
 	client, srv := net.Pipe()
 	l.queue = append(l.queue, srv)
-	l.signal()
+	l.cond.Signal()
 	l.mu.Unlock()
 	return client, nil
 }
@@ -62,29 +59,22 @@ func (l *Listener) Dial(ctx context.Context) (net.Conn, error) {
 // Accept waits for and returns the next queued server connection in FIFO
 // order, or returns net.ErrClosed once Close has run.
 func (l *Listener) Accept() (net.Conn, error) {
-	for {
-		l.mu.Lock()
-		if l.closed {
-			l.signal()
-			l.mu.Unlock()
-			return nil, net.ErrClosed
-		}
-		if len(l.queue) > 0 {
-			conn := l.queue[0]
-			l.queue[0] = nil
-			l.queue = l.queue[1:]
-			if len(l.queue) == 0 {
-				l.queue = nil
-			} else {
-				l.signal()
-			}
-			l.mu.Unlock()
-			return conn, nil
-		}
-		l.mu.Unlock()
-
-		<-l.ready
+	l.mu.Lock()
+	for !l.closed && len(l.queue) == 0 {
+		l.cond.Wait()
 	}
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	conn := l.queue[0]
+	l.queue[0] = nil
+	l.queue = l.queue[1:]
+	if len(l.queue) == 0 {
+		l.queue = nil
+	}
+	l.mu.Unlock()
+	return conn, nil
 }
 
 // Close marks the listener closed, wakes all waiting Accept calls, and closes
@@ -99,7 +89,7 @@ func (l *Listener) Close() error {
 	l.closed = true
 	queued := l.queue
 	l.queue = nil
-	l.signal()
+	l.cond.Broadcast()
 	l.mu.Unlock()
 
 	var errs []error

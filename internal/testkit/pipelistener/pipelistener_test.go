@@ -55,8 +55,9 @@ func TestListenerLifecycle(t *testing.T) {
 			}
 			defer func() { _ = acceptedSrv.Close() }()
 
-			// Queue two unaccepted connections (more than a buffer-1 channel)
-			// and close the listener while a second Dial runs concurrently.
+			// Queue two unaccepted connections before Close to verify that Dial
+			// does not block behind unaccepted connections and Close closes the
+			// entire queue.
 			queued1, err := ln.Dial(t.Context())
 			if err != nil {
 				t.Fatalf("second Dial = %v, want nil", err)
@@ -76,7 +77,7 @@ func TestListenerLifecycle(t *testing.T) {
 				t.Fatalf("Close = %v, want nil", err)
 			}
 			if derr := <-dialErr; derr != nil {
-				t.Fatalf("concurrent Dial = %v, want nil", derr)
+				t.Fatalf("third Dial = %v, want nil", derr)
 			}
 			queued2 := <-dialConn
 			defer func() { _ = queued2.Close() }()

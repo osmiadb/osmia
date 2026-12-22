@@ -132,9 +132,9 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 // make its commit fail with TX_CONFLICT. It keeps no record of its reads,
 // so reads past the 4 MiB limit of the record do not fail it. The response
 // has the catalog version of its snapshot in its header. A statement other
-// than SELECT and EXPLAIN of a SELECT, and a step in CommitTx, fail with
-// INVALID_REQUEST and abort it. BeginTx with read_only and an idempotency
-// key, TTL, or fingerprint fails with INVALID_REQUEST. system.auto_increments
+// than SELECT and EXPLAIN of a SELECT fails with INVALID_REQUEST and aborts
+// it. BeginTx with read_only and an idempotency key, TTL, or fingerprint
+// fails with INVALID_REQUEST. system.auto_increments
 // in a read-only transaction shows the counters of its snapshot, with a
 // tenant and without one.
 func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {
@@ -202,10 +202,6 @@ func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {
 			got, _ := tx.execute(t, sqlStep(sql))
 			checkFailure(t, "a read-only transaction with "+sql, got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
 		}
-		tx = cl.begin(t, &osmiav1.BeginTx{ReadOnly: true})
-		tx.run(t, sqlStep("SELECT id FROM t"))
-		got, _ := tx.call(t, "CommitTx", &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{Steps: sqlSteps("SELECT id FROM t")}}})
-		checkFailure(t, "the commit of a read-only transaction with a step", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
 		wantIDs(t, "after the read-only transactions", cl, 1, 2)
 
 		for _, b := range []*osmiav1.BeginTx{

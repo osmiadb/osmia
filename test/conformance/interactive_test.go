@@ -658,22 +658,13 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 	runScenario(t, sc)
 }
 
-// commitWithSteps sends CommitTx with the steps sts, and returns the outcome
-// and the result of the commit, or nil when the commit failed.
-func (s *txStream) commitWithSteps(t *testing.T, sts ...*osmiav1.SqlStep) (outcome, *osmiav1.CommitTxResult) {
-	t.Helper()
-	got, res := s.call(t, "CommitTx", &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{Steps: sts}}})
-	return got, res.GetCommitted()
-}
-
-// The steps of CommitTx run in the transaction before its commit, in their
-// order: they read the writes of the statements before them, and the
-// commit has their results, with the values that the commit gives the
-// events of an EMIT ... RETURNING. A statement before CommitTx cannot read
-// those values in its RETURNING, and fails with INVALID_REQUEST with no
-// stepIndex. A step of CommitTx that fails aborts the transaction with its
-// error and its index in the steps.
-func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
+// Statements sent on an interactive transaction stream run in order and see
+// earlier writes of the transaction. A statement cannot read commit-determined
+// RETURNING columns such as _seq and fails with INVALID_REQUEST and no
+// stepIndex. Dynamic CountBound assertions run on execute, and errors on
+// execute (ASSERTION_FAILED, UNIQUE_VIOLATION) carry no stepIndex. ExecuteTx
+// still evaluates commit-determined RETURNING and reports stepIndex.
+func TestInteractiveExecuteChecksAndErrors(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
@@ -682,68 +673,54 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
-		got, res := tx.commitWithSteps(t,
-			sqlStep("SELECT id FROM t"),
-			sqlStep("INSERT INTO t (id) VALUES (2)"),
-			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedEq(2)},
-			sqlStep("EMIT INTO s (type) VALUES ('e') RETURNING _seq, _emitted_at"))
-		if got.code != 0 || len(res.GetResults()) != 4 {
-			t.Fatalf("CommitTx with 4 steps = %v, want committed with 4 results", got)
+		if rows := tx.run(t, sqlStep("SELECT id FROM t")).GetRows().GetRows(); len(rows) != 1 {
+			t.Errorf("the SELECT reads %d rows, want 1, the write before it", len(rows))
 		}
-		if rows := res.GetResults()[0].GetRows().GetRows(); len(rows) != 1 {
-			t.Errorf("the first step reads %d rows, want 1, the write before CommitTx", len(rows))
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (2)"))
+		tx.run(t, &osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedEq(2)})
+		tx.run(t, sqlStep("EMIT INTO s (type) VALUES ('e')"))
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx = %v, want committed", got)
 		}
-		emitted := res.GetResults()[3].GetRows().GetRows()
-		if len(emitted) != 1 || emitted[0].GetValues()[0].GetUint64Value() == 0 || emitted[0].GetValues()[1].GetTimestampValue() == nil {
-			t.Errorf("the EMIT step returns %v, want the seq and the emitted_at that the commit gave", emitted)
-		}
-		if end, _ := tx.answer(t, "CommitTx"); end.response != endOfStream {
-			t.Errorf("after committed, the stream gives %v, want its end", end)
-		}
-		wantIDs(t, "after the commit with steps", cl, 1, 2)
+		wantIDs(t, "after the commit", cl, 1, 2)
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, _ = tx.execute(t, sqlStep("EMIT INTO s (type) VALUES ('e') RETURNING _seq"))
+		got, _ := tx.execute(t, sqlStep("EMIT INTO s (type) VALUES ('e') RETURNING _seq"))
 		checkFailure(t, "EMIT ... RETURNING _seq before CommitTx", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (3)"))
-		got, _ = tx.commitWithSteps(t,
-			sqlStep("INSERT INTO t (id) VALUES (4)"),
-			&osmiav1.SqlStep{Sql: "SELECT id FROM t WHERE id <= $n", Params: map[string]*osmiav1.Value{"n": int64Value(1)}, Assert: matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "n")})
-		if got.code != 0 {
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (4)"))
+		tx.run(t, &osmiav1.SqlStep{Sql: "SELECT id FROM t WHERE id <= $n", Params: map[string]*osmiav1.Value{"n": int64Value(1)}, Assert: matchedParam(osmiav1.BoundOp_BOUND_OP_EQ, "n")})
+		if got := tx.commit(t); got.code != 0 {
 			t.Fatalf("CommitTx with a dynamic param assert that holds = %v, want committed", got)
 		}
 		wantIDs(t, "after CommitTx with dynamic param assert", cl, 1, 2, 3, 4)
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (5)"))
-		got, _ = tx.commitWithSteps(t,
-			sqlStep("INSERT INTO t (id) VALUES (6)"),
-			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedMax(1)})
-		checkFailure(t, "CommitTx with an assert that fails", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1", "matchedCount": "6"}})
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (6)"))
+		got, _ = tx.execute(t, &osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: matchedMax(1)})
+		checkFailure(t, "execute with an assert that fails", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"matchedCount": "6"}})
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, _ = tx.commitWithSteps(t, sqlStep("INSERT INTO t (id) VALUES (7)"), sqlStep("INSERT INTO t (id) VALUES (1)"))
-		checkFailure(t, "CommitTx with a duplicate key", got, failure{connect.CodeAlreadyExists, "UNIQUE_VIOLATION", map[string]string{"constraint": "_pkey", "objectName": "public.t", "objectType": "TABLE", "stepIndex": "1"}})
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (7)"))
+		got, _ = tx.execute(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
+		checkFailure(t, "execute with a duplicate key", got, failure{connect.CodeAlreadyExists, "UNIQUE_VIOLATION", map[string]string{"constraint": "_pkey", "objectName": "public.t", "objectType": "TABLE"}})
 
 		divide := "EMIT INTO s (type) VALUES ('e') RETURNING _seq / (_seq - _seq)"
-		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, _ = tx.commitWithSteps(t, sqlStep("SELECT id FROM t"), sqlStep(divide))
-		checkFailure(t, "CommitTx with a RETURNING that divides by 0", got, failure{connect.CodeOutOfRange, "DIVISION_BY_ZERO", map[string]string{"stepIndex": "1"}})
 		checkFailure(t, "ExecuteTx with a RETURNING that divides by 0", cl.executeTx(t, sqlBatch("SELECT id FROM t", divide)), failure{connect.CodeOutOfRange, "DIVISION_BY_ZERO", map[string]string{"stepIndex": "1"}})
-		wantIDs(t, "after the commits that failed", cl, 1, 2, 3, 4)
+		wantIDs(t, "after the transactions that failed", cl, 1, 2, 3, 4)
 		if got, q := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT type FROM s"}); got.code != 0 || len(q.GetRows()) != 1 {
-			t.Errorf("the stream s after the commits that failed = %v, %d events, want the 1 of the first commit", got, len(q.GetRows()))
+			t.Errorf("the stream s after the transactions that failed = %v, %d events, want the 1 of the first commit", got, len(q.GetRows()))
 		}
 	}))
 }
 
-// A step of CommitTx that conflicts fails with TX_CONFLICT with no
-// stepIndex, as a statement before CommitTx does: here a PURGE TENANT after
-// the begin deleted the counter of the AUTO_INCREMENT column that the step
-// takes a number from.
-func TestAStepOfCommitTxThatConflictsHasNoStepIndex(t *testing.T) {
+// An interactive execute that conflicts fails with TX_CONFLICT with no
+// stepIndex: here a PURGE TENANT after the begin deleted the counter of the
+// AUTO_INCREMENT column that the statement takes a number from.
+func TestAnInteractiveExecuteThatConflictsHasNoStepIndex(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
@@ -753,12 +730,13 @@ func TestAStepOfCommitTxThatConflictsHasNoStepIndex(t *testing.T) {
 
 		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a")})
 		cl.batchIn(t, "a", sqlStep("PURGE TENANT"))
-		got, _ := tx.commitWithSteps(t, sqlStep("SELECT 1"), sqlStep("INSERT INTO notes (body) VALUES ('y')"))
+		tx.run(t, sqlStep("SELECT 1"))
+		got, _ := tx.execute(t, sqlStep("INSERT INTO notes (body) VALUES ('y')"))
 		if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" {
-			t.Fatalf("CommitTx with an INSERT after the purge of its counter = %v, want TX_CONFLICT", got)
+			t.Fatalf("execute of an INSERT after the purge of its counter = %v, want TX_CONFLICT", got)
 		}
 		if i, ok := got.metadata["stepIndex"]; ok {
-			t.Errorf("TX_CONFLICT of a step of CommitTx has stepIndex %s, want none", i)
+			t.Errorf("TX_CONFLICT of execute has stepIndex %s, want none", i)
 		}
 	}))
 }

@@ -797,10 +797,10 @@ func TestInsertIntoDeadLettersKeepsTheDLQWithinItsLimit(t *testing.T) {
 }
 
 // RETURNING of INSERT INTO dead_letters() reads the columns of
-// dead_letters(): in a batch and in the steps of CommitTx also the columns
+// dead_letters(): in a batch also the columns
 // whose values the commit gives, _seq, _emitted_at, _visible_at,
 // _dead_lettered_at, and _caused_by, as the DLQ then has them. A statement
-// of an interactive transaction before CommitTx cannot read those, and
+// of an interactive transaction cannot read those, and
 // fails with INVALID_REQUEST, while it reads the others.
 func TestTheReturningOfInsertIntoDeadLettersReadsTheEvent(t *testing.T) {
 	parallel(t)
@@ -828,13 +828,11 @@ func TestTheReturningOfInsertIntoDeadLettersReadsTheEvent(t *testing.T) {
 		}
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('i2')"))
-		got, committed := tx.commitWithSteps(t, sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('i3')"+ret))
-		if got.code != 0 || len(committed.GetResults()) != 1 {
-			t.Fatalf("CommitTx with INSERT INTO dead_letters() ... RETURNING = %v, want committed", got)
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx after INSERT INTO dead_letters() = %v, want committed", got)
 		}
-		checkResult(t, "the RETURNING of a step of CommitTx", committed.GetResults()[0], retCols, []*osmiav1.Row{values(stringValue("i3"), uint64Value(1), uint64Value(4), boolValue(true), arrayValue())}, true)
 		cl.checkQueryIn(t, "", "SELECT type, _seq FROM dead_letters(w) ORDER BY _seq", []*osmiav1.Column{typeColumn[0], streamColumns[1]},
-			[]*osmiav1.Row{values(stringValue("b1"), uint64Value(1)), values(stringValue("b2"), uint64Value(2)), values(stringValue("i2"), uint64Value(3)), values(stringValue("i3"), uint64Value(4))}, true)
+			[]*osmiav1.Row{values(stringValue("b1"), uint64Value(1)), values(stringValue("b2"), uint64Value(2)), values(stringValue("i2"), uint64Value(3))}, true)
 	}))
 }
 

@@ -596,13 +596,62 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 			}
 			cl.checkIn(t, "t2", "SELECT i.id, i.customer.name AS name, (SELECT count(*) FROM lines AS l WHERE l.invoice_id = i.id) AS n FROM invoices AS i",
 				cols("id", "INT64", "name", "STRING", "n", "Nullable(INT64)"), []*osmiav1.Row{values(i(10), s1("b2"), i(1)), values(i(11), s1("a2"), i(1))}, false)
-			res := cl.batchIn(t, "t1",
-				sqlStep("INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 2, 'b1') RETURNING id"),
-				&osmiav1.SqlStep{
-					Sql:        "SELECT c.tenant_id, c.name FROM customers AS c WHERE c.id = $id",
-					StepParams: map[string]*osmiav1.StepRef{"id": refCol(0, "id")},
-				},
-			)
+			var res []*osmiav1.StepResult
+			switch c.sendMode {
+			case sendBatch:
+				res = cl.batchIn(t, "t1",
+					sqlStep("INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 2, 'b1') RETURNING id"),
+					&osmiav1.SqlStep{
+						Sql:        "SELECT c.tenant_id, c.name FROM customers AS c WHERE c.id = $id",
+						StepParams: map[string]*osmiav1.StepRef{"id": refCol(0, "id")},
+					},
+				)
+			case sendInteractive:
+				tx := cl.transaction(t)
+				answer, err := exchange(tx.stream, beginMessage(&osmiav1.BeginTx{Tenant: tenantKey("t1")}))
+				if err != nil {
+					t.Fatalf("BeginTx = %v", err)
+				}
+				if answer.GetBegun() == nil {
+					t.Fatalf("the answer to BeginTx is %v, want begun", answer)
+				}
+				res = make([]*osmiav1.StepResult, 2)
+				answer, err = exchange(tx.stream, executeMessage(sqlStep("INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 2, 'b1') RETURNING id")))
+				if err != nil {
+					t.Fatalf("execute INSERT = %v", err)
+				}
+				if res[0] = answer.GetStep(); res[0] == nil {
+					t.Fatalf("the answer to INSERT is %v, want its result", answer)
+				}
+				rows := res[0].GetRows().GetRows()
+				if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
+					t.Fatalf("INSERT INTO customers RETURNING id = %v, want 1 row with 1 value", res[0])
+				}
+				answer, err = exchange(tx.stream, executeMessage(&osmiav1.SqlStep{
+					Sql:    "SELECT c.tenant_id, c.name FROM customers AS c WHERE c.id = $id",
+					Params: map[string]*osmiav1.Value{"id": rows[0].GetValues()[0]},
+				}))
+				if err != nil {
+					t.Fatalf("execute SELECT = %v", err)
+				}
+				if res[1] = answer.GetStep(); res[1] == nil {
+					t.Fatalf("the answer to SELECT is %v, want its result", answer)
+				}
+				answer, err = exchange(tx.stream, commitMessage)
+				if err != nil {
+					t.Fatalf("CommitTx = %v", err)
+				}
+				committed := answer.GetCommitted()
+				if committed == nil {
+					t.Fatalf("the answer to CommitTx is %v, want committed", answer)
+				}
+				if err := endsWithNoError(tx.stream); err != nil {
+					t.Fatalf("CommitTx end = %v", err)
+				}
+				record(t, "ExecuteTx", &osmiav1.ExecuteTxResponse{Results: res, Replayed: committed.GetReplayed()}, nil)
+			default:
+				t.Fatalf("unexpected send mode %q", c.sendMode)
+			}
 			checkResult(t, "a SELECT of the key returned by INSERT", res[1], cols("tenant_id", "public.tk_string", "name", "STRING"), []*osmiav1.Row{values(s1("t1"), s1("b1"))}, false)
 		},
 	})

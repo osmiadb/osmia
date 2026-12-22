@@ -375,7 +375,7 @@ func TestOnRowErrorSkipInADryRunAndAReplay(t *testing.T) {
 }
 
 // In an interactive transaction, a statement with ON ROW ERROR SKIP returns
-// its RowErrors, in a SqlStep and in the steps of CommitTx. The reads that
+// its RowErrors. The reads that
 // decided that a row failed stay reads of the transaction: when another
 // transaction commits the row that the failed row collided with away, or
 // the row that its link missed, the commit fails with TX_CONFLICT.
@@ -404,11 +404,11 @@ func TestOnRowErrorSkipKeepsTheReadsOfTheRowsThatFailed(t *testing.T) {
 		}
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, res := tx.commitWithSteps(t, sqlStep("INSERT INTO k (id, parent) VALUES (5, 9), (6, 8) ON ROW ERROR SKIP RETURNING id"))
-		if got.code != 0 || len(res.GetResults()) != 1 {
-			t.Fatalf("CommitTx with a step = %v", got)
+		r = tx.run(t, sqlStep("INSERT INTO k (id, parent) VALUES (5, 9), (6, 8) ON ROW ERROR SKIP RETURNING id"))
+		wantSkipped(t, "a SqlStep before CommitTx", r, 1, []uint32{0}, []string{"1:REFERENCE_VIOLATION"})
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx after a skipped INSERT = %v, want committed", got)
 		}
-		wantSkipped(t, "a step of CommitTx", res.GetResults()[0], 1, []uint32{0}, []string{"1:REFERENCE_VIOLATION"})
 		cl.checkBoth(t, "SELECT id FROM k ORDER BY id", nil, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(5))}, true)
 	}))
 }

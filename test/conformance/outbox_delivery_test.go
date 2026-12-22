@@ -62,7 +62,7 @@ func (c *client) takeEvents(t *testing.T, name string, n int) ([]string, []*osmi
 // with the ordering key and the headers of the emit. The events of one
 // sender for one receiver and one target come in the order of their emits,
 // across the rows of FROM in the order of ORDER BY. A transaction that
-// fails emits nothing, and the steps of CommitTx emit at its commit.
+// fails emits nothing, and an interactive transaction emits at its commit.
 func TestEmitAsyncDeliversToEveryPartition(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
@@ -90,8 +90,9 @@ func TestEmitAsyncDeliversToEveryPartition(t *testing.T) {
 			t.Fatalf("a batch with a duplicate key = %v, want a failure", failed)
 		}
 		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("acme")})
-		if got, _ := tx.commitWithSteps(t, sqlStep("EMIT ASYNC INTO global_events (n) VALUES (12)")); got.code != 0 {
-			t.Fatalf("CommitTx with an EMIT ASYNC INTO in its steps = %v, want a commit", got)
+		tx.run(t, sqlStep("EMIT ASYNC INTO global_events (n) VALUES (12)"))
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx after an EMIT ASYNC INTO = %v, want a commit", got)
 		}
 
 		shop, msgs := cl.takeEvents(t, "se", 6)

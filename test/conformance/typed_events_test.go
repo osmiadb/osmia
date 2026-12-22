@@ -118,22 +118,22 @@ func TestATypedEmitGivesTheColumnsOfItsEvent(t *testing.T) {
 	})
 }
 
-// The steps of CommitTx return _caused_by, which the commit gives, as an
-// empty Array.
-func TestCommitTxStepsReturnTheCauseOfAnEvent(t *testing.T) {
+// ExecuteTx returns _caused_by, which the commit gives, as an empty Array.
+func TestExecuteTxReturnsTheCauseOfAnEvent(t *testing.T) {
 	parallel(t)
-	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
-		s := startIn(t, c.configuration)
-		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE STREAM counts (n INT64)"))
-		tx := cl.begin(t, &osmiav1.BeginTx{})
-		got, res := tx.commitWithSteps(t, sqlStep("EMIT INTO counts (n) VALUES (1) RETURNING n, _caused_by"))
-		if got.code != 0 || res == nil {
-			t.Fatalf("CommitTx with an EMIT in its steps = %v, want committed", got)
-		}
-		checkResult(t, "the RETURNING of an EMIT of CommitTx", res.GetResults()[0], []*osmiav1.Column{{Name: "n", Type: "INT64"}, {Name: "_caused_by", Type: "Array(UUID)"}},
-			[]*osmiav1.Row{values(int64Value(1), arrayValue())}, true)
-	}))
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("RETURNING _caused_by is commit-determined and supported in ExecuteTx"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE STREAM counts (n INT64)"))
+			res := cl.batch(t, sqlStep("EMIT INTO counts (n) VALUES (1) RETURNING n, _caused_by"))
+			checkResult(t, "the RETURNING of an EMIT of ExecuteTx", res[0], []*osmiav1.Column{{Name: "n", Type: "INT64"}, {Name: "_caused_by", Type: "Array(UUID)"}},
+				[]*osmiav1.Row{values(int64Value(1), arrayValue())}, true)
+		},
+	})
 }
 
 // FROM names a Stream, and not a Queue or a Consumer, whose events a

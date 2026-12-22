@@ -300,9 +300,8 @@ func TestTenantFenceTokenIsCheckedInEachRPC(t *testing.T) {
 // An interactive transaction of a tenant that another transaction fences
 // after its begin fails at its next statement with TENANT_FENCED. FENCE
 // TENANT is the first statement of a transaction, and UNFENCE TENANT the
-// last: a statement after it fails with INVALID_REQUEST, also in the steps
-// of CommitTx, and UNFENCE TENANT in the steps of CommitTx removes the
-// fence.
+// last: a statement after it fails with INVALID_REQUEST, and UNFENCE TENANT
+// removes the fence when the transaction commits.
 func TestTenantFenceEndsTheInteractiveTransactionsOfTheTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -325,16 +324,17 @@ func TestTenantFenceEndsTheInteractiveTransactionsOfTheTenant(t *testing.T) {
 
 		tx = cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a"), FenceToken: ta})
 		tx.run(t, sqlStep("UNFENCE TENANT"))
-		got, _ = tx.commitWithSteps(t, sqlStep("SELECT 1"))
-		wantFailure(t, "a step of CommitTx after UNFENCE TENANT", got, connect.CodeInvalidArgument, "INVALID_REQUEST")
+		got, _ = tx.execute(t, sqlStep("SELECT 1"))
+		wantFailure(t, "a statement after UNFENCE TENANT", got, connect.CodeInvalidArgument, "INVALID_REQUEST")
 		if fences := cl.fences(t); len(fences) != 1 {
 			t.Fatalf("a transaction that failed after UNFENCE TENANT left the fences %v, want the fence", fences)
 		}
 
 		tx = cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a"), FenceToken: ta})
 		tx.run(t, sqlStep("INSERT INTO fenced (k) VALUES (3)"))
-		if got, _ := tx.commitWithSteps(t, sqlStep("UNFENCE TENANT")); got.code != 0 {
-			t.Fatalf("UNFENCE TENANT in the steps of CommitTx = %v, want a commit", got)
+		tx.run(t, sqlStep("UNFENCE TENANT"))
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx after UNFENCE TENANT = %v, want a commit", got)
 		}
 		if fences := cl.fences(t); len(fences) != 0 {
 			t.Fatalf("system.tenant_fences has the fences %v after UNFENCE TENANT, want none", fences)

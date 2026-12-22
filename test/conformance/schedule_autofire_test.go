@@ -113,6 +113,51 @@ func scheduleSeries(t *testing.T, s *osmiaServer, metric, name string) map[strin
 	return consumerSeries(endpointsScrape(t, s), metric, labels)
 }
 
+// frozenScheduleStart is the fixed virtual-clock time at which
+// TestScheduleAutofireFiresAtMinuteBoundaries creates its schedule, so every
+// combination observes identical timestamps regardless of wall-clock rollovers.
+var frozenScheduleStart = clockT0.Add(30 * time.Second)
+
+// frozenScheduleStartDelta returns the forward duration from frozen to the
+// fixed anchor frozenScheduleStart. It fails if frozen is not before
+// frozenScheduleStart because TestService cannot move the virtual clock back.
+func frozenScheduleStartDelta(frozen time.Time) (time.Duration, error) {
+	if !frozen.Before(frozenScheduleStart) {
+		return 0, fmt.Errorf("frozen clock %v is not before %v", frozen, frozenScheduleStart)
+	}
+	return frozenScheduleStart.Sub(frozen), nil
+}
+
+// TestScheduleAutofireFrozenStartIsIndependentOfWallClock verifies that
+// freezing on opposite sides of a minute boundary still starts the schedule
+// test at the exact same fixed timestamp, and rejects clocks already at or
+// past that timestamp.
+func TestScheduleAutofireFrozenStartIsIndependentOfWallClock(t *testing.T) {
+	parallel(t)
+	before := time.Date(2026, 12, 22, 1, 48, 59, 900_000_000, time.UTC)
+	after := time.Date(2026, 12, 22, 1, 49, 0, 100_000_000, time.UTC)
+	dBefore, err := frozenScheduleStartDelta(before)
+	if err != nil {
+		t.Fatalf("frozenScheduleStartDelta(%v): %v", before, err)
+	}
+	dAfter, err := frozenScheduleStartDelta(after)
+	if err != nil {
+		t.Fatalf("frozenScheduleStartDelta(%v): %v", after, err)
+	}
+	startBefore, startAfter := before.Add(dBefore), after.Add(dAfter)
+	if !startBefore.Equal(startAfter) {
+		t.Fatalf("frozen start differs across minute boundary: %v vs %v", startBefore, startAfter)
+	}
+	if !startBefore.Equal(frozenScheduleStart) {
+		t.Fatalf("frozen start = %v, want %v", startBefore, frozenScheduleStart)
+	}
+	for _, at := range []time.Time{frozenScheduleStart, frozenScheduleStart.Add(time.Second)} {
+		if _, err := frozenScheduleStartDelta(at); err == nil {
+			t.Errorf("frozenScheduleStartDelta(%v) = nil, want error", at)
+		}
+	}
+}
+
 // A Schedule on a frozen clock adds no tick until the clock reaches its
 // next scheduled time: one microsecond before it, no tick, and at it, one
 // cron tick whose _scheduled_at, _emitted_at, and _visible_at are that time.
@@ -129,7 +174,14 @@ func TestScheduleAutofireFiresAtMinuteBoundaries(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			frozen := freezeClock(t, cl)
-			start := advance(t, cl, frozen.Truncate(time.Minute).Add(time.Minute+30*time.Second).Sub(frozen))
+			delta, err := frozenScheduleStartDelta(frozen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := advance(t, cl, delta)
+			if !start.Equal(frozenScheduleStart) {
+				t.Fatalf("AdvanceClock to %v stopped at %v", frozenScheduleStart, start)
+			}
 			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '* * * * *')"))
 			due := start.Add(30 * time.Second)
 			if got := cl.scheduleStat(t, "s", "next_at"); !atOf(got[0]).Equal(due) {

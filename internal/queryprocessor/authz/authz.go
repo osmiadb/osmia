@@ -5,9 +5,9 @@
 //
 // # Invariants
 //
-//   - Zero values of Scope, Credential, Principal, RoleName, TokenName, and
-//     IssuerName represent missing or invalid values and fail closed in every
-//     authorization check.
+//   - Zero values of Scope, Credential, Principal, RoleName, TokenName,
+//     IssuerName, PrivilegeTarget, and SysviewMode represent missing or invalid
+//     values and fail closed in every authorization check.
 //   - RoleName, TokenName, and IssuerName implement dberr.Named. Their s
 //     fields are unexported and populated only by ParseRoleName,
 //     ParseTokenName, ParseIssuerName, or the built-in role constructors, all
@@ -15,9 +15,14 @@
 //   - TokenDigest holds an unexported [32]byte digest and defines redacted
 //     String and GoString methods so digest bytes do not leak through
 //     formatting.
-//   - Principal keeps all fields unexported, clones its role slice on
-//     construction and read, and represents static-token vs JWT credentials as
-//     a sealed union so the two cannot coexist.
+//   - Static tokens are identified by their catalog ids.ObjectID and never by
+//     name.
+//   - Principal keeps all fields unexported, holds only direct roles (which
+//     authorization checks expand against the live Snapshot), clones its role
+//     slice on construction and read, and represents static-token vs JWT
+//     credentials as a sealed union so the two cannot coexist.
+//   - RequiredPrivilege carries a sealed PrivilegeTarget so target-specific
+//     fields cannot be omitted or combined across target kinds.
 package authz
 
 import (
@@ -27,14 +32,15 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// TokenGeneration is a monotonic version number bumped whenever a static
-// token or token issuer is altered or recreated.
+// TokenGeneration counts alterations of one static token ID or token issuer
+// ID. A dropped and recreated object receives a new ID starting at generation 1.
 type TokenGeneration uint64
 
 // RoleName is a validated role identifier.
@@ -411,9 +417,6 @@ func (p Principal) Subject() opt.Val[string] {
 // Roles returns a clone of the direct roles held by p.
 func (p Principal) Roles() []RoleName { return slices.Clone(p.roles) }
 
-// HasRole reports whether p directly holds role r without expanding role inheritance.
-func (p Principal) HasRole(r RoleName) bool { return p.valid && slices.Contains(p.roles, r) }
-
 // ExpiresAt returns the credential expiration timestamp, if any.
 func (p Principal) ExpiresAt() opt.Val[time.Time] { return p.expiresAt }
 
@@ -435,21 +438,179 @@ type TokenEntry struct {
 	LastUsedAt opt.Val[time.Time]
 }
 
-// TargetKind identifies the object kind of a required privilege.
-type TargetKind uint8
+// PrivilegeTarget is the sealed target of a RequiredPrivilege. Its zero value
+// is invalid and fails closed.
+type PrivilegeTarget struct {
+	impl privilegeTargetKind
+}
 
-const (
-	TargetUnspecified TargetKind = iota
-	TargetInstance
-	TargetSchema
-	TargetTenantType
-	TargetTable
-	TargetStream
-	TargetQueue
-	TargetConsumer
-	TargetSchedule
-	TargetSystemView
-)
+type privilegeTargetKind interface {
+	isPrivilegeTarget()
+	acceptPrivilegeTarget(privilegeTargetVisitor)
+}
+
+type privilegeTargetVisitor interface {
+	instance()
+	schema(string)
+	tenantType(ids.TenantTypeID)
+	table(schema, name string)
+	stream(schema, name string)
+	queue(schema, name string)
+	consumer(schema, name string)
+	schedule(schema, name string)
+	systemView(view string)
+}
+
+type instanceTarget struct{}
+type schemaTarget struct{ schema string }
+type tenantTypeTarget struct{ id ids.TenantTypeID }
+type tableTarget struct{ schema, name string }
+type streamTarget struct{ schema, name string }
+type queueTarget struct{ schema, name string }
+type consumerTarget struct{ schema, name string }
+type scheduleTarget struct{ schema, name string }
+type systemViewTarget struct{ view string }
+
+func (instanceTarget) isPrivilegeTarget()   {}
+func (schemaTarget) isPrivilegeTarget()     {}
+func (tenantTypeTarget) isPrivilegeTarget() {}
+func (tableTarget) isPrivilegeTarget()      {}
+func (streamTarget) isPrivilegeTarget()     {}
+func (queueTarget) isPrivilegeTarget()      {}
+func (consumerTarget) isPrivilegeTarget()   {}
+func (scheduleTarget) isPrivilegeTarget()   {}
+func (systemViewTarget) isPrivilegeTarget() {}
+
+func (instanceTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)     { v.instance() }
+func (t schemaTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)     { v.schema(t.schema) }
+func (t tenantTypeTarget) acceptPrivilegeTarget(v privilegeTargetVisitor) { v.tenantType(t.id) }
+func (t tableTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)      { v.table(t.schema, t.name) }
+func (t streamTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)     { v.stream(t.schema, t.name) }
+func (t queueTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)      { v.queue(t.schema, t.name) }
+func (t consumerTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)   { v.consumer(t.schema, t.name) }
+func (t scheduleTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)   { v.schedule(t.schema, t.name) }
+func (t systemViewTarget) acceptPrivilegeTarget(v privilegeTargetVisitor) {
+	v.systemView(t.view)
+}
+
+// PrivilegeTargetCases handles every PrivilegeTarget variant.
+//
+//exhaustruct:enforce
+type PrivilegeTargetCases[R any] struct {
+	Instance   func() R
+	Schema     func(schema string) R
+	TenantType func(ids.TenantTypeID) R
+	Table      func(schema, name string) R
+	Stream     func(schema, name string) R
+	Queue      func(schema, name string) R
+	Consumer   func(schema, name string) R
+	Schedule   func(schema, name string) R
+	SystemView func(view string) R
+}
+
+type privilegeTargetMatcher[R any] struct {
+	cases PrivilegeTargetCases[R]
+	out   R
+}
+
+func (m *privilegeTargetMatcher[R]) instance()                      { m.out = m.cases.Instance() }
+func (m *privilegeTargetMatcher[R]) schema(s string)                { m.out = m.cases.Schema(s) }
+func (m *privilegeTargetMatcher[R]) tenantType(id ids.TenantTypeID) { m.out = m.cases.TenantType(id) }
+func (m *privilegeTargetMatcher[R]) table(s, n string)              { m.out = m.cases.Table(s, n) }
+func (m *privilegeTargetMatcher[R]) stream(s, n string)             { m.out = m.cases.Stream(s, n) }
+func (m *privilegeTargetMatcher[R]) queue(s, n string)              { m.out = m.cases.Queue(s, n) }
+func (m *privilegeTargetMatcher[R]) consumer(s, n string)           { m.out = m.cases.Consumer(s, n) }
+func (m *privilegeTargetMatcher[R]) schedule(s, n string)           { m.out = m.cases.Schedule(s, n) }
+func (m *privilegeTargetMatcher[R]) systemView(v string)            { m.out = m.cases.SystemView(v) }
+
+func validSchemaObject(schema string, kind dberr.ConstMsg, name string) bool {
+	return types.CheckName("schema", schema) == nil && types.CheckName(kind, name) == nil
+}
+
+// InstanceTarget returns the instance-wide PrivilegeTarget.
+func InstanceTarget() PrivilegeTarget { return PrivilegeTarget{impl: instanceTarget{}} }
+
+// SchemaTarget returns a PrivilegeTarget for schema, or the zero value if
+// schema is not a valid object name.
+func SchemaTarget(schema string) PrivilegeTarget {
+	if types.CheckName("schema", schema) != nil {
+		return PrivilegeTarget{}
+	}
+	return PrivilegeTarget{impl: schemaTarget{schema: schema}}
+}
+
+// TenantTypeTarget returns a PrivilegeTarget for tenant type id, or the zero
+// value if id is zero.
+func TenantTypeTarget(id ids.TenantTypeID) PrivilegeTarget {
+	if id == 0 {
+		return PrivilegeTarget{}
+	}
+	return PrivilegeTarget{impl: tenantTypeTarget{id: id}}
+}
+
+// TableTarget returns a PrivilegeTarget for schema.name, or the zero value if
+// either name is invalid.
+func TableTarget(schema, name string) PrivilegeTarget {
+	if !validSchemaObject(schema, "table", name) {
+		return PrivilegeTarget{}
+	}
+	return PrivilegeTarget{impl: tableTarget{schema: schema, name: name}}
+}
+
+// StreamTarget returns a PrivilegeTarget for schema.name, or the zero value if
+// either name is invalid.
+func StreamTarget(schema, name string) PrivilegeTarget {
+	if !validSchemaObject(schema, "stream", name) {
+		return PrivilegeTarget{}
+	}
+	return PrivilegeTarget{impl: streamTarget{schema: schema, name: name}}
+}
+
+// QueueTarget returns a PrivilegeTarget for schema.name, or the zero value if
+// either name is invalid.
+func QueueTarget(schema, name string) PrivilegeTarget {
+	if !validSchemaObject(schema, "queue", name) {
+		return PrivilegeTarget{}
+	}
+	return PrivilegeTarget{impl: queueTarget{schema: schema, name: name}}
+}
+
+// ConsumerTarget returns a PrivilegeTarget for schema.name, or the zero value
+// if either name is invalid.
+func ConsumerTarget(schema, name string) PrivilegeTarget {
+	if !validSchemaObject(schema, "consumer", name) {
+		return PrivilegeTarget{}
+	}
+	return PrivilegeTarget{impl: consumerTarget{schema: schema, name: name}}
+}
+
+// ScheduleTarget returns a PrivilegeTarget for schema.name, or the zero value
+// if either name is invalid.
+func ScheduleTarget(schema, name string) PrivilegeTarget {
+	if !validSchemaObject(schema, "schedule", name) {
+		return PrivilegeTarget{}
+	}
+	return PrivilegeTarget{impl: scheduleTarget{schema: schema, name: name}}
+}
+
+// SystemViewTarget returns a PrivilegeTarget for the system view named view,
+// or the zero value if view is empty.
+func SystemViewTarget(view string) PrivilegeTarget {
+	if view == "" {
+		return PrivilegeTarget{}
+	}
+	return PrivilegeTarget{impl: systemViewTarget{view: view}}
+}
+
+// Valid reports whether t is a constructed PrivilegeTarget.
+func (t PrivilegeTarget) Valid() bool { return t.impl != nil }
+
+// Match dispatches exhaustively over t. Calling Match on a zero PrivilegeTarget panics.
+func (t PrivilegeTarget) Match[R any](cases PrivilegeTargetCases[R]) R {
+	m := &privilegeTargetMatcher[R]{cases: cases}
+	t.impl.acceptPrivilegeTarget(m)
+	return m.out
+}
 
 // Privilege identifies one authorization privilege.
 type Privilege uint8
@@ -481,14 +642,14 @@ const (
 	PrivTrigger
 )
 
+// Valid reports whether p is a defined privilege constant.
+func (p Privilege) Valid() bool { return p >= PrivCreateSchema && p <= PrivTrigger }
+
 // RequiredPrivilege describes a single privilege check.
 type RequiredPrivilege struct {
-	Privilege  Privilege
-	Target     TargetKind
-	Schema     opt.Val[string]
-	Object     opt.Val[string]
-	TenantType opt.Val[ids.TenantTypeID]
-	Tenant     opt.Val[tenant.Key]
+	Privilege Privilege
+	Target    PrivilegeTarget
+	Tenant    opt.Val[tenant.Key]
 }
 
 // SystemViewCategory classifies a system view for authorization.
@@ -584,6 +745,8 @@ type Snapshot interface {
 	LookupTokenByDigest(digest TokenDigest) (TokenEntry, bool)
 	TokenByID(id ids.ObjectID) (TokenEntry, bool)
 	ExpandRoles(direct []RoleName) []RoleName
+	// HasPrivilege reports whether the effective roles hold req.
+	// Callers pass the role slice already expanded by ExpandRoles.
 	HasPrivilege(roles []RoleName, req RequiredPrivilege) bool
 }
 

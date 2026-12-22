@@ -4,17 +4,10 @@ import (
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 )
 
 const capMinted uint8 = 1
-
-type tenantTypeID = ids.TenantTypeID
-
-func someTenantType(id ids.TenantTypeID) opt.Val[ids.TenantTypeID] { return opt.Some(id) }
-func someString(s string) opt.Val[string]                          { return opt.Some(s) }
 
 func checkCap(minted uint8, p authz.Principal, errMsg error) error {
 	if minted != capMinted || !p.Valid() {

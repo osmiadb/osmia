@@ -2,6 +2,7 @@ package internalcap
 
 import (
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -18,7 +19,7 @@ func TestInternalCapAndLoopbackMinters(t *testing.T) {
 		t.Fatal("Mint() returned invalid InternalCap")
 	}
 	p := LoopbackPrincipal()
-	if !p.Valid() || !p.IsLoopback() || !p.Scope().IsUnbound() || !p.HasRole(authz.RoleAdmin()) {
+	if !p.Valid() || !p.IsLoopback() || !p.Scope().IsUnbound() || !slices.Contains(p.Roles(), authz.RoleAdmin()) {
 		t.Fatal("LoopbackPrincipal did not return unbound loopback admin")
 	}
 	for _, tc := range []struct {

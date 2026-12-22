@@ -304,8 +304,8 @@ type Config struct {
 	// Shards read them. Multi-shard Meta and Tenant Shards require a non-nil
 	// Ref.
 	Ref Ref
-	// Logger receives structured operational and audit events emitted by the
-	// Query Processor. It is nil when no logger is configured.
+	// Logger carries the node's structured logger, or nil when none is
+	// configured. Start does not read this field.
 	Logger *logging.Logger
 }
 
@@ -324,7 +324,6 @@ type Processor struct {
 	inProgress idempotency.Keys
 	records    *idempotency.Counter
 	slots      *slotgate.Gate
-	logger     *logging.Logger
 }
 
 func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
@@ -387,7 +386,6 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		batchHold: holdcounter.New(c.Holding),
 		records:   idempotency.NewCounter(metrics.IdempotencyRecords),
 		slots:     slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
-		logger:    c.Logger,
 	}
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,

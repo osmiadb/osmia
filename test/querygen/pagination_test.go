@@ -80,7 +80,11 @@ func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := auth.AuthorizeDataTx(p, tn, snap)
+	lp, err := auth.VerifyLiveCredential(p, time.Unix(2, 0), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := auth.AuthorizeDataTx(lp, tn)
 	if err != nil {
 		t.Fatal(err)
 	}

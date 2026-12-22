@@ -71,7 +71,7 @@ func TestTokenDigestDoesNotPrintBytes(t *testing.T) {
 
 func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 	var zero Principal
-	if zero.Valid() || zero.IsLoopback() || zero.Scope().Valid() || zero.HasRole(RoleAdmin()) {
+	if zero.Valid() || zero.IsLoopback() || zero.Scope().Valid() || slices.Contains(zero.Roles(), RoleAdmin()) {
 		t.Fatal("zero Principal must be invalid and hold no role")
 	}
 	if zero.TokenID().IsSome() || zero.TokenName().IsSome() || zero.TokenGeneration().IsSome() {
@@ -129,7 +129,7 @@ func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 		t.Fatalf("NewPrincipal: %v", err)
 	}
 	inputRoles[0] = RoleReadAll()
-	if !p.Valid() || p.IsLoopback() || p.HasRole(RoleReadAll()) {
+	if !p.Valid() || p.IsLoopback() || slices.Contains(p.Roles(), RoleReadAll()) {
 		t.Fatalf("principal mutated or misclassified: %v", p.Roles())
 	}
 	if got := p.Roles(); !slices.Equal(got, []RoleName{RoleAdmin(), RoleMonitor()}) {
@@ -138,7 +138,7 @@ func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 	if got := p.Roles(); len(got) > 0 {
 		got[0] = RoleReadAll()
 	}
-	if !p.HasRole(RoleAdmin()) {
+	if !slices.Contains(p.Roles(), RoleAdmin()) {
 		t.Fatal("mutating returned Roles slice altered Principal")
 	}
 	if id, ok := p.TokenID().Get(); !ok || id != ids.ObjectID(42) {
@@ -185,5 +185,66 @@ func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 	}
 	if lp.TokenID().IsSome() || lp.TokenName().IsSome() || lp.TokenGeneration().IsSome() {
 		t.Fatal("loopback principal must not report static token identity")
+	}
+}
+
+func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
+	if (PrivilegeTarget{}).Valid() {
+		t.Fatal("zero PrivilegeTarget must be invalid")
+	}
+	if PrivUnspecified.Valid() || Privilege(255).Valid() || !PrivSelect.Valid() || !PrivTrigger.Valid() {
+		t.Fatal("Privilege.Valid classification mismatch")
+	}
+	for _, tc := range []struct {
+		name   string
+		target PrivilegeTarget
+	}{
+		{"schema_empty", SchemaTarget("")},
+		{"schema_upper", SchemaTarget("Public")},
+		{"tenant_type_zero", TenantTypeTarget(0)},
+		{"table_empty_schema", TableTarget("", "orders")},
+		{"table_empty_name", TableTarget("public", "")},
+		{"stream_empty_name", StreamTarget("public", "")},
+		{"queue_empty_name", QueueTarget("public", "")},
+		{"consumer_empty_name", ConsumerTarget("public", "")},
+		{"schedule_empty_name", ScheduleTarget("public", "")},
+		{"sysview_empty", SystemViewTarget("")},
+	} {
+		if tc.target.Valid() {
+			t.Errorf("%s must return invalid zero PrivilegeTarget", tc.name)
+		}
+	}
+
+	cases := PrivilegeTargetCases[string]{
+		Instance:   func() string { return "instance" },
+		Schema:     func(s string) string { return "schema:" + s },
+		TenantType: func(id ids.TenantTypeID) string { return fmt.Sprintf("tenant_type:%d", id) },
+		Table:      func(s, n string) string { return "table:" + s + "." + n },
+		Stream:     func(s, n string) string { return "stream:" + s + "." + n },
+		Queue:      func(s, n string) string { return "queue:" + s + "." + n },
+		Consumer:   func(s, n string) string { return "consumer:" + s + "." + n },
+		Schedule:   func(s, n string) string { return "schedule:" + s + "." + n },
+		SystemView: func(v string) string { return "sysview:" + v },
+	}
+	for _, tc := range []struct {
+		target PrivilegeTarget
+		want   string
+	}{
+		{InstanceTarget(), "instance"},
+		{SchemaTarget("public"), "schema:public"},
+		{TenantTypeTarget(7), "tenant_type:7"},
+		{TableTarget("public", "orders"), "table:public.orders"},
+		{StreamTarget("public", "events"), "stream:public.events"},
+		{QueueTarget("public", "jobs"), "queue:public.jobs"},
+		{ConsumerTarget("public", "c1"), "consumer:public.c1"},
+		{ScheduleTarget("public", "s1"), "schedule:public.s1"},
+		{SystemViewTarget("tables"), "sysview:tables"},
+	} {
+		if !tc.target.Valid() {
+			t.Errorf("valid target %s reported invalid", tc.want)
+		}
+		if got := tc.target.Match(cases); got != tc.want {
+			t.Errorf("Match = %q, want %q", got, tc.want)
+		}
 	}
 }

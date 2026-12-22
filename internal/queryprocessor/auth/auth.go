@@ -3,6 +3,10 @@
 //
 // # Invariants
 //
+//   - LivePrincipal carries an unexported verified marker set only by
+//     VerifyLiveCredential together with the verified principal, snapshot, and
+//     snapshot-expanded effective roles. Every Authorize* entrypoint accepts a
+//     LivePrincipal and fails closed on zero or invalid values.
 //   - Every RPC capability carries an unexported minted marker set only by the
 //     Authorize* constructors in this package. Zero-value capabilities fail
 //     Check immediately.
@@ -12,8 +16,8 @@
 //   - AuthenticateBearer compares the computed static token digest with
 //     subtle.ConstantTimeCompare against a 32-byte zero digest when lookup
 //     misses so miss and hit paths execute the same comparison.
-//   - Authorization checks fail closed when the principal is invalid or the
-//     snapshot is nil.
+//   - Every Snapshot.HasPrivilege call passes the pre-expanded effective roles
+//     computed during VerifyLiveCredential.
 package auth
 
 import (
@@ -22,11 +26,46 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+const liveVerified uint8 = 1
+
+// LivePrincipal proves that a principal was verified against a live Snapshot
+// by VerifyLiveCredential and caches its expanded effective roles for that
+// snapshot. Its zero value fails closed in every Authorize* function.
+type LivePrincipal struct {
+	verified uint8
+	p        authz.Principal
+	snap     authz.Snapshot
+	expanded []authz.RoleName
+}
+
+// Valid reports whether lp was returned by VerifyLiveCredential.
+func (lp LivePrincipal) Valid() bool {
+	return lp.verified == liveVerified && lp.p.Valid() && lp.snap != nil
+}
+
+// Principal returns the verified principal, or the zero Principal if invalid.
+func (lp LivePrincipal) Principal() authz.Principal {
+	if !lp.Valid() {
+		return authz.Principal{}
+	}
+	return lp.p
+}
+
+// ExpandedRoles returns a clone of the effective roles expanded against the
+// snapshot used to verify lp.
+func (lp LivePrincipal) ExpandedRoles() []authz.RoleName {
+	if !lp.Valid() {
+		return nil
+	}
+	return slices.Clone(lp.expanded)
+}
 
 // AuthFailureError wraps a client-safe UNAUTHENTICATED error with the
 // specific cause recorded in metrics.
@@ -54,22 +93,28 @@ func invalidRequest(msg dberr.ConstMsg) error {
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Const(msg))
 }
 
-// VerifyLiveCredential checks that p remains valid against snap at now.
-func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot) error {
+// VerifyLiveCredential checks that p remains valid against snap at now and
+// returns a LivePrincipal holding p, snap, and the live expanded role slice.
+func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot) (LivePrincipal, error) {
 	if !p.Valid() || snap == nil {
-		return newAuthFailure(authfailures.TokenMissing)
+		return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 	}
 	if p.IsLoopback() {
 		if snap.AuthEnabled() {
-			return newAuthFailure(authfailures.TokenMissing)
+			return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 		}
-		return nil
+		return LivePrincipal{
+			verified: liveVerified,
+			p:        p,
+			snap:     snap,
+			expanded: slices.Clone(snap.ExpandRoles(p.Roles())),
+		}, nil
 	}
 	cred, ok := p.Credential().Get()
 	if !ok {
-		return newAuthFailure(authfailures.TokenMissing)
+		return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 	}
-	return cred.Match(authz.CredentialCases[error]{
+	err := cred.Match(authz.CredentialCases[error]{
 		StaticToken: func(s authz.StaticTokenCredential) error {
 			entry, found := snap.TokenByID(s.ID)
 			if !found || entry.Generation != s.Generation {
@@ -87,14 +132,20 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 			return nil
 		},
 	})
+	if err != nil {
+		return LivePrincipal{}, err
+	}
+	return LivePrincipal{
+		verified: liveVerified,
+		p:        p,
+		snap:     snap,
+		expanded: slices.Clone(snap.ExpandRoles(p.Roles())),
+	}, nil
 }
 
-func checkPrincipalSnapshot(p authz.Principal, snap authz.Snapshot) error {
-	if !p.Valid() {
+func checkLivePrincipal(lp LivePrincipal) error {
+	if !lp.Valid() {
 		return newAuthFailure(authfailures.TokenMissing)
-	}
-	if snap == nil {
-		return denied("authorization snapshot is unavailable")
 	}
 	return nil
 }
@@ -106,8 +157,8 @@ func checkUnbound(p authz.Principal) error {
 	return nil
 }
 
-func checkTenantEntry(p authz.Principal, tn tenant.Key, snap authz.Snapshot, allowLifecycle bool) error {
-	bound, isBound := p.Scope().Tenant()
+func checkTenantEntry(lp LivePrincipal, tn tenant.Key, allowLifecycle bool) error {
+	bound, isBound := lp.p.Scope().Tenant()
 	reqID, hasReq := tn.Get()
 	if isBound {
 		if !hasReq || tn != bound {
@@ -115,165 +166,164 @@ func checkTenantEntry(p authz.Principal, tn tenant.Key, snap authz.Snapshot, all
 		}
 		return nil
 	}
-	if !p.Scope().IsUnbound() {
+	if !lp.p.Scope().IsUnbound() {
 		return denied("credential scope is invalid")
 	}
 	if !hasReq || reqID == "" {
 		return nil
 	}
-	roles := p.Roles()
-	if slices.Contains(snap.ExpandRoles(roles), authz.RoleAdmin()) {
+	if slices.Contains(lp.expanded, authz.RoleAdmin()) {
 		return nil
 	}
 	typeID := tn.TypeID()
-	if hasTenantTypePriv(snap, roles, typeID, authz.PrivAnyTenant) {
+	if hasTenantTypePriv(lp, typeID, authz.PrivAnyTenant) {
 		return nil
 	}
-	if allowLifecycle && (hasTenantTypePriv(snap, roles, typeID, authz.PrivFence) || hasTenantTypePriv(snap, roles, typeID, authz.PrivPurge)) {
+	if allowLifecycle && (hasTenantTypePriv(lp, typeID, authz.PrivFence) || hasTenantTypePriv(lp, typeID, authz.PrivPurge)) {
 		return nil
 	}
 	return denied("credential lacks permission for the requested tenant type")
 }
 
-func hasTenantTypePriv(snap authz.Snapshot, roles []authz.RoleName, typeID tenantTypeID, priv authz.Privilege) bool {
-	return snap.HasPrivilege(roles, authz.RequiredPrivilege{
-		Privilege:  priv,
-		Target:     authz.TargetTenantType,
-		TenantType: someTenantType(typeID),
+func hasTenantTypePriv(lp LivePrincipal, typeID ids.TenantTypeID, priv authz.Privilege) bool {
+	target := authz.TenantTypeTarget(typeID)
+	if !target.Valid() {
+		return false
+	}
+	return lp.snap.HasPrivilege(lp.expanded, authz.RequiredPrivilege{
+		Privilege: priv,
+		Target:    target,
 	})
 }
 
-func hasEffectiveRole(p authz.Principal, snap authz.Snapshot, role authz.RoleName) bool {
-	return slices.Contains(snap.ExpandRoles(p.Roles()), role)
-}
-
 // AuthorizeCatalogTx authorizes an ExecuteCatalogTx request and mints CatalogTxCap.
-// Callers verify live credential validity with VerifyLiveCredential beforehand.
 // Statement-level privileges for catalog operations are enforced during execution.
-func AuthorizeCatalogTx(p authz.Principal, snap authz.Snapshot) (CatalogTxCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeCatalogTx(lp LivePrincipal) (CatalogTxCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return CatalogTxCap{}, err
 	}
-	if err := checkUnbound(p); err != nil {
+	if err := checkUnbound(lp.p); err != nil {
 		return CatalogTxCap{}, err
 	}
-	return CatalogTxCap{minted: capMinted, principal: p}, nil
+	return CatalogTxCap{minted: capMinted, principal: lp.p}, nil
 }
 
 // AuthorizeDataTx authorizes an ExecuteTx or Transaction request and mints DataTxCap.
-func AuthorizeDataTx(p authz.Principal, tn tenant.Key, snap authz.Snapshot) (DataTxCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeDataTx(lp LivePrincipal, tn tenant.Key) (DataTxCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return DataTxCap{}, err
 	}
-	if err := checkTenantEntry(p, tn, snap, true); err != nil {
+	if err := checkTenantEntry(lp, tn, true); err != nil {
 		return DataTxCap{}, err
 	}
-	return DataTxCap{minted: capMinted, principal: p}, nil
+	return DataTxCap{minted: capMinted, principal: lp.p}, nil
 }
 
 // AuthorizeQuery authorizes a Query request and mints QueryCap.
-func AuthorizeQuery(p authz.Principal, tn tenant.Key, snap authz.Snapshot) (QueryCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeQuery(lp LivePrincipal, tn tenant.Key) (QueryCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return QueryCap{}, err
 	}
-	if err := checkTenantEntry(p, tn, snap, false); err != nil {
+	if err := checkTenantEntry(lp, tn, false); err != nil {
 		return QueryCap{}, err
 	}
-	return QueryCap{minted: capMinted, principal: p}, nil
+	return QueryCap{minted: capMinted, principal: lp.p}, nil
 }
 
 // AuthorizeConsume authorizes a Consume stream subscription and mints ConsumeCap.
-func AuthorizeConsume(p authz.Principal, tn tenant.Key, snap authz.Snapshot) (ConsumeCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeConsume(lp LivePrincipal, tn tenant.Key) (ConsumeCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return ConsumeCap{}, err
 	}
-	if err := checkTenantEntry(p, tn, snap, false); err != nil {
+	if err := checkTenantEntry(lp, tn, false); err != nil {
 		return ConsumeCap{}, err
 	}
-	return ConsumeCap{minted: capMinted, principal: p}, nil
+	return ConsumeCap{minted: capMinted, principal: lp.p}, nil
 }
 
 // AuthorizeExtend authorizes an Extend request and mints ExtendCap.
-func AuthorizeExtend(p authz.Principal, tn tenant.Key, snap authz.Snapshot) (ExtendCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeExtend(lp LivePrincipal, tn tenant.Key) (ExtendCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return ExtendCap{}, err
 	}
-	if err := checkTenantEntry(p, tn, snap, false); err != nil {
+	if err := checkTenantEntry(lp, tn, false); err != nil {
 		return ExtendCap{}, err
 	}
-	return ExtendCap{minted: capMinted, principal: p}, nil
+	return ExtendCap{minted: capMinted, principal: lp.p}, nil
 }
 
 // AuthorizeControl authorizes a Control RPC request and mints ControlCap.
-func AuthorizeControl(p authz.Principal, snap authz.Snapshot) (ControlCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeControl(lp LivePrincipal) (ControlCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return ControlCap{}, err
 	}
-	if err := checkUnbound(p); err != nil {
+	if err := checkUnbound(lp.p); err != nil {
 		return ControlCap{}, err
 	}
-	return ControlCap{minted: capMinted, principal: p}, nil
+	return ControlCap{minted: capMinted, principal: lp.p}, nil
 }
 
 // AuthorizeJob authorizes a StartJob or ControlJob request and mints JobCap.
-func AuthorizeJob(p authz.Principal, tn tenant.Key, snap authz.Snapshot) (JobCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeJob(lp LivePrincipal, tn tenant.Key) (JobCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return JobCap{}, err
 	}
-	if err := checkTenantEntry(p, tn, snap, false); err != nil {
+	if err := checkTenantEntry(lp, tn, false); err != nil {
 		return JobCap{}, err
 	}
-	return JobCap{minted: capMinted, principal: p}, nil
+	return JobCap{minted: capMinted, principal: lp.p}, nil
 }
 
 // AuthorizeMetrics authorizes access to /metrics and mints MetricsCap.
-func AuthorizeMetrics(p authz.Principal, snap authz.Snapshot) (MetricsCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeMetrics(lp LivePrincipal) (MetricsCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return MetricsCap{}, err
 	}
-	if err := checkUnbound(p); err != nil {
+	if err := checkUnbound(lp.p); err != nil {
 		return MetricsCap{}, err
 	}
-	expanded := snap.ExpandRoles(p.Roles())
-	if !slices.Contains(expanded, authz.RoleAdmin()) && !slices.Contains(expanded, authz.RoleMonitor()) {
+	if !slices.Contains(lp.expanded, authz.RoleAdmin()) && !slices.Contains(lp.expanded, authz.RoleMonitor()) {
 		return MetricsCap{}, denied("metrics endpoint requires the admin or monitor role")
 	}
-	return MetricsCap{minted: capMinted, principal: p}, nil
+	return MetricsCap{minted: capMinted, principal: lp.p}, nil
 }
 
 // AuthorizeTestService authorizes a TestService RPC request and mints TestServiceCap.
-func AuthorizeTestService(p authz.Principal, snap authz.Snapshot) (TestServiceCap, error) {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeTestService(lp LivePrincipal) (TestServiceCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
 		return TestServiceCap{}, err
 	}
-	if err := checkUnbound(p); err != nil {
+	if err := checkUnbound(lp.p); err != nil {
 		return TestServiceCap{}, err
 	}
-	if !hasEffectiveRole(p, snap, authz.RoleAdmin()) {
+	if !slices.Contains(lp.expanded, authz.RoleAdmin()) {
 		return TestServiceCap{}, denied("test service requires the admin role")
 	}
-	return TestServiceCap{minted: capMinted, principal: p}, nil
+	return TestServiceCap{minted: capMinted, principal: lp.p}, nil
 }
 
-// AuthorizePrivilege checks whether p holds req against snap.
-func AuthorizePrivilege(p authz.Principal, req authz.RequiredPrivilege, snap authz.Snapshot) error {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+// AuthorizePrivilege checks whether lp holds req.
+func AuthorizePrivilege(lp LivePrincipal, req authz.RequiredPrivilege) error {
+	if err := checkLivePrincipal(lp); err != nil {
 		return err
 	}
+	if !req.Privilege.Valid() || !req.Target.Valid() {
+		return dberr.Internal(errors.New("privilege requirement is invalid"))
+	}
 	if req.Privilege == authz.PrivAnyTenant || req.Privilege == authz.PrivCrossTenantSelect {
-		if err := checkUnbound(p); err != nil {
+		if err := checkUnbound(lp.p); err != nil {
 			return err
 		}
 	}
-	if bound, isBound := p.Scope().Tenant(); isBound {
+	if bound, isBound := lp.p.Scope().Tenant(); isBound {
 		if tn, hasTn := req.Tenant.Get(); !hasTn || tn != bound {
 			return denied("credential is not authorized for the requested tenant")
 		}
 	}
-	if hasEffectiveRole(p, snap, authz.RoleAdmin()) {
+	if slices.Contains(lp.expanded, authz.RoleAdmin()) {
 		return nil
 	}
-	if snap.HasPrivilege(p.Roles(), req) {
+	if lp.snap.HasPrivilege(lp.expanded, req) {
 		return nil
 	}
 	return denied("credential lacks the required privilege")
@@ -281,31 +331,32 @@ func AuthorizePrivilege(p authz.Principal, req authz.RequiredPrivilege, snap aut
 
 // AuthorizeSysview enforces scope and role rules for system view categories
 // 1A, 1B, 2, 3A, 3B, and 4 across Modes 1, 2, and 3.
-func AuthorizeSysview(p authz.Principal, req authz.SysviewRequirement, snap authz.Snapshot) error {
-	if err := checkPrincipalSnapshot(p, snap); err != nil {
+func AuthorizeSysview(lp LivePrincipal, req authz.SysviewRequirement) error {
+	if err := checkLivePrincipal(lp); err != nil {
 		return err
 	}
 	if !req.Mode.Valid() {
 		return invalidRequest("system view mode is unspecified")
 	}
-	expanded := snap.ExpandRoles(p.Roles())
-	hasMonitorOrAdmin := slices.Contains(expanded, authz.RoleAdmin()) || slices.Contains(expanded, authz.RoleMonitor())
+	hasMonitorOrAdmin := slices.Contains(lp.expanded, authz.RoleAdmin()) || slices.Contains(lp.expanded, authz.RoleMonitor())
 	hasSelect := func() bool {
 		if hasMonitorOrAdmin {
 			return true
 		}
-		if req.Category == authz.Category1A && slices.Contains(expanded, authz.RoleReadAll()) {
+		if req.Category == authz.Category1A && slices.Contains(lp.expanded, authz.RoleReadAll()) {
 			return true
 		}
-		return snap.HasPrivilege(p.Roles(), authz.RequiredPrivilege{
+		target := authz.SystemViewTarget(req.View)
+		if !target.Valid() {
+			return false
+		}
+		return lp.snap.HasPrivilege(lp.expanded, authz.RequiredPrivilege{
 			Privilege: authz.PrivSelect,
-			Target:    authz.TargetSystemView,
-			Schema:    someString("system"),
-			Object:    someString(req.View),
+			Target:    target,
 		})
 	}
 	checkTenantMode := func(tn tenant.Key) error {
-		if err := checkTenantEntry(p, tn, snap, false); err != nil {
+		if err := checkTenantEntry(lp, tn, false); err != nil {
 			return err
 		}
 		if !hasSelect() {
@@ -314,7 +365,7 @@ func AuthorizeSysview(p authz.Principal, req authz.SysviewRequirement, snap auth
 		return nil
 	}
 	checkNoTenantMode := func() error {
-		if err := checkUnbound(p); err != nil {
+		if err := checkUnbound(lp.p); err != nil {
 			return err
 		}
 		if !hasSelect() {
@@ -323,7 +374,7 @@ func AuthorizeSysview(p authz.Principal, req authz.SysviewRequirement, snap auth
 		return nil
 	}
 	checkCrossTenantMode := func() error {
-		if err := checkUnbound(p); err != nil {
+		if err := checkUnbound(lp.p); err != nil {
 			return err
 		}
 		if !hasMonitorOrAdmin {

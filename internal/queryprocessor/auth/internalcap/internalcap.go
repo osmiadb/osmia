@@ -4,6 +4,8 @@ package internalcap
 
 import (
 	"errors"
+	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -44,12 +46,7 @@ func (loopbackSnapshot) TokenByID(ids.ObjectID) (authz.TokenEntry, bool) {
 }
 func (loopbackSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
 func (loopbackSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
-	for _, r := range roles {
-		if r == authz.RoleAdmin() {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(roles, authz.RoleAdmin())
 }
 
 // LoopbackPrincipal returns an unbound admin principal for unauthenticated
@@ -65,6 +62,14 @@ func LoopbackPrincipal() authz.Principal {
 	return p
 }
 
+func loopbackLivePrincipal() auth.LivePrincipal {
+	lp, err := auth.VerifyLiveCredential(LoopbackPrincipal(), time.Time{}, loopbackSnapshot{})
+	if err != nil {
+		panic(err)
+	}
+	return lp
+}
+
 func mustCap[T any](cap T, err error) T {
 	if err != nil {
 		panic(err)
@@ -74,45 +79,45 @@ func mustCap[T any](cap T, err error) T {
 
 // MintLoopbackCatalogTx mints a CatalogTxCap for the loopback admin principal.
 func MintLoopbackCatalogTx() auth.CatalogTxCap {
-	return mustCap(auth.AuthorizeCatalogTx(LoopbackPrincipal(), loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeCatalogTx(loopbackLivePrincipal()))
 }
 
 // MintLoopbackDataTx mints a DataTxCap for the loopback admin principal.
 func MintLoopbackDataTx() auth.DataTxCap {
-	return mustCap(auth.AuthorizeDataTx(LoopbackPrincipal(), tenant.Key{}, loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeDataTx(loopbackLivePrincipal(), tenant.Key{}))
 }
 
 // MintLoopbackQuery mints a QueryCap for the loopback admin principal.
 func MintLoopbackQuery() auth.QueryCap {
-	return mustCap(auth.AuthorizeQuery(LoopbackPrincipal(), tenant.Key{}, loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeQuery(loopbackLivePrincipal(), tenant.Key{}))
 }
 
 // MintLoopbackConsume mints a ConsumeCap for the loopback admin principal.
 func MintLoopbackConsume() auth.ConsumeCap {
-	return mustCap(auth.AuthorizeConsume(LoopbackPrincipal(), tenant.Key{}, loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeConsume(loopbackLivePrincipal(), tenant.Key{}))
 }
 
 // MintLoopbackExtend mints an ExtendCap for the loopback admin principal.
 func MintLoopbackExtend() auth.ExtendCap {
-	return mustCap(auth.AuthorizeExtend(LoopbackPrincipal(), tenant.Key{}, loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeExtend(loopbackLivePrincipal(), tenant.Key{}))
 }
 
 // MintLoopbackControl mints a ControlCap for the loopback admin principal.
 func MintLoopbackControl() auth.ControlCap {
-	return mustCap(auth.AuthorizeControl(LoopbackPrincipal(), loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeControl(loopbackLivePrincipal()))
 }
 
 // MintLoopbackJob mints a JobCap for the loopback admin principal.
 func MintLoopbackJob() auth.JobCap {
-	return mustCap(auth.AuthorizeJob(LoopbackPrincipal(), tenant.Key{}, loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeJob(loopbackLivePrincipal(), tenant.Key{}))
 }
 
 // MintLoopbackMetrics mints a MetricsCap for the loopback admin principal.
 func MintLoopbackMetrics() auth.MetricsCap {
-	return mustCap(auth.AuthorizeMetrics(LoopbackPrincipal(), loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeMetrics(loopbackLivePrincipal()))
 }
 
 // MintLoopbackTestService mints a TestServiceCap for the loopback admin principal.
 func MintLoopbackTestService() auth.TestServiceCap {
-	return mustCap(auth.AuthorizeTestService(LoopbackPrincipal(), loopbackSnapshot{}))
+	return mustCap(auth.AuthorizeTestService(loopbackLivePrincipal()))
 }

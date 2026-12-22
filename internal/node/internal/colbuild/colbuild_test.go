@@ -118,13 +118,22 @@ func TestSyncAndCandidateOrderingAndUptimeAge(t *testing.T) {
 	if p, ok := r.syncAndCandidate("shard_1", []statemachine.ColumnarPart{markedLow, markedOld}); !ok || p.Hash != hOld {
 		t.Fatalf("syncAndCandidate(markedOld) = (%+v, %v), want hOld", p, ok)
 	}
-	// SyncUptime replaces shard stamps after InstallSnapshot.
-	r.SyncUptime("shard_1", []statemachine.ColumnarPart{markedOld})
+	// SyncUptime replaces shard stamps after InstallSnapshot and reports dirty/deleted parts.
+	if !r.SyncUptime("shard_1", []statemachine.ColumnarPart{markedOld}) {
+		t.Fatal("SyncUptime returned false for dirty part")
+	}
 	if _, ok := up.Cpart("shard_1", uptime.PartDigest(hLow)); ok {
 		t.Fatal("SyncUptime kept stale stamp for hLow")
 	}
 	if st, ok := up.Cpart("shard_1", uptime.PartDigest(hOld)); !ok || st.MarkedAt != up.Now() {
 		t.Fatalf("SyncUptime hOld stamp = (%+v, %v), want MarkedAt=%v", st, ok, up.Now())
+	}
+	clean := statemachine.ColumnarPart{Hash: hLow, Meta: &internalv1.ColumnarPartMeta{RowCount: 100}}
+	if r.SyncUptime("shard_1", []statemachine.ColumnarPart{clean}) {
+		t.Fatal("SyncUptime returned true for clean parts")
+	}
+	if _, ok := up.Cpart("shard_1", uptime.PartDigest(hOld)); ok {
+		t.Fatal("SyncUptime kept stale stamp after installing clean snapshot")
 	}
 }
 

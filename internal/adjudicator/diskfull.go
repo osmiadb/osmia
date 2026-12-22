@@ -69,6 +69,8 @@ func isPureStreamOp(req commitrequest.Request, fenceWrites bool) bool {
 		len(req.Mutations) == 0 &&
 		len(req.Marks) == 0 &&
 		len(req.BitmapEdits) == 0 &&
+		req.Finalize == nil &&
+		!req.CatalogChange.IsSome() &&
 		!fenceWrites
 }
 

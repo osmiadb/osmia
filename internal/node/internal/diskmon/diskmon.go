@@ -399,13 +399,21 @@ func (m *Monitor) nextLow(avail, stop uint64, curMargin signedBytes, now time.Ti
 	if avail <= stop {
 		return true
 	}
-	oldest, ok := m.ring.oldest()
-	if !ok {
-		return m.wasLow
-	}
+	oldest := m.ring.at(0)
 	dt := now.Sub(oldest.at)
 	if dt < SampleInterval {
-		return false
+		if !m.wasLow {
+			return false
+		}
+		if m.wasFull && avail > stop {
+			return false
+		}
+		if dt > 0 {
+			if _, increased := marginDrop(curMargin, oldest.margin); increased {
+				return false
+			}
+		}
+		return true
 	}
 	drop, shrunk := marginDrop(oldest.margin, curMargin)
 	if !shrunk {
@@ -426,13 +434,6 @@ func (r *sampleRing) reset() {
 
 func (r *sampleRing) at(i int) sample {
 	return r.buf[(r.head+i)%ForecastSlots]
-}
-
-func (r *sampleRing) oldest() (sample, bool) {
-	if r.len == 0 {
-		return sample{}, false
-	}
-	return r.at(0), true
 }
 
 func (r *sampleRing) update(now time.Time, margin signedBytes) {

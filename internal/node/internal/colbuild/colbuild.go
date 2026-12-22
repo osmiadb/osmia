@@ -196,25 +196,29 @@ func (r *Runner) Close() error {
 
 // SyncUptime replaces tracked .cpart uptime stamps for shardID after a
 // snapshot install, stamping every dirty or deleted part with uptime.Now().
-func (r *Runner) SyncUptime(shardID ids.ShardID, parts []statemachine.ColumnarPart) {
+// It returns true if any part has deleted or marked rows.
+func (r *Runner) SyncUptime(shardID ids.ShardID, parts []statemachine.ColumnarPart) bool {
 	now := r.uptime.Now()
 	for _, e := range r.uptime.Cparts() {
 		if e.Key.Shard == shardID {
 			r.uptime.DeleteCpart(shardID, e.Key.Digest)
 		}
 	}
+	pending := false
 	for _, p := range parts {
 		hasDel := p.Meta.GetOldestDeletedAtMicros() > 0
 		hasMark := p.Meta.GetMarkedRows() > 0
 		if !hasDel && !hasMark {
 			continue
 		}
+		pending = true
 		st := uptime.CpartStamp{MarkedAt: now}
 		if hasDel {
 			st.DeletedAt = opt.Some(now)
 		}
 		r.uptime.SetCpart(shardID, uptime.PartDigest(p.Hash), st)
 	}
+	return pending
 }
 
 // step runs one maintenance step on the current shard of the pass.

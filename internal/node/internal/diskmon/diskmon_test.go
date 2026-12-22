@@ -321,6 +321,126 @@ func TestSampleRingBackwardClockAndHysteresisExactMath(t *testing.T) {
 	}
 }
 
+func TestNextLowHoldsAcrossBackwardClockAndLongGap(t *testing.T) {
+	const giB = uint64(1 << 30)
+	stop := uint64(columnar.DefaultTargetFileBytes) + uint64(stream.DefaultSegmentSize) + TxLimitBytes + ReservedMarginBytes
+
+	enterLow := func(t *testing.T) (*Monitor, *stepClock, *atomic.Uint64, *syncBuf) {
+		t.Helper()
+		vc := newStepClock(time.Unix(1_700_000_000, 0).UTC())
+		var avail atomic.Uint64
+		var statErr atomic.Pointer[error]
+		var buf syncBuf
+		m := New(Config{
+			FS:            newTestFS(&avail, &statErr),
+			Dir:           "data",
+			InMemory:      false,
+			Clock:         vc,
+			Logger:        logging.New(&buf, slog.LevelInfo),
+			StopOnFailure: func(error) {},
+			KVStores:      nil,
+			RefStepMax:    func() int64 { return 0 },
+			DataShards:    nil,
+		})
+		avail.Store(stop + 100*giB)
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vc.Advance(30 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		avail.Store(stop + 100*giB - (720 << 20))
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if !m.DiskSpaceLow() || m.IsDiskFull() {
+			t.Fatalf("failed to enter forecast low state: %+v", m.Snapshot())
+		}
+		return m, vc, &avail, &buf
+	}
+
+	t.Run("backward_clock_before_oldest", func(t *testing.T) {
+		m, vc, avail, buf := enterLow(t)
+		// Jump before t0 so the ring is pruned to a single sample (dt=0).
+		if _, err := vc.Advance(-40 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		avail.Store(stop + 100*giB - (800 << 20))
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if !m.DiskSpaceLow() {
+			t.Fatal("backward clock jump while low prematurely cleared DiskSpaceLow")
+		}
+		if evs := buf.events(t); len(evs) != 1 || evs[0] != "disk_space_low" {
+			t.Fatalf("events after backward jump = %v, want [disk_space_low]", evs)
+		}
+		// Once SampleInterval of fresh flat samples passes, recovery clears low.
+		if _, err := vc.Advance(SampleInterval); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if m.DiskSpaceLow() {
+			t.Fatal("DiskSpaceLow stayed true after SampleInterval of flat free space")
+		}
+	})
+
+	t.Run("long_gap_over_1h", func(t *testing.T) {
+		m, vc, avail, buf := enterLow(t)
+		if _, err := vc.Advance(2 * time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		avail.Store(stop + 100*giB - (800 << 20))
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if !m.DiskSpaceLow() {
+			t.Fatal(">1h refresh gap while low prematurely cleared DiskSpaceLow")
+		}
+		if evs := buf.events(t); len(evs) != 1 || evs[0] != "disk_space_low" {
+			t.Fatalf("events after >1h gap = %v, want [disk_space_low]", evs)
+		}
+		if _, err := vc.Advance(SampleInterval); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if m.DiskSpaceLow() {
+			t.Fatal("DiskSpaceLow stayed true after SampleInterval of flat free space")
+		}
+	})
+
+	t.Run("short_dt_requires_strictly_increased_margin", func(t *testing.T) {
+		m, vc, avail, _ := enterLow(t)
+		// Jump to t0 + 10s so t0 remains in the ring (0 < dt < SampleInterval).
+		if _, err := vc.Advance(-30*time.Minute + 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		// Equal margin to t0 must keep DiskSpaceLow active.
+		avail.Store(stop + 100*giB)
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if !m.DiskSpaceLow() {
+			t.Fatal("equal margin with 0 < dt < SampleInterval prematurely cleared DiskSpaceLow")
+		}
+		// Strictly increased margin clears DiskSpaceLow.
+		if _, err := vc.Advance(10 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		avail.Store(stop + 100*giB + 1)
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if m.DiskSpaceLow() {
+			t.Fatal("strictly increased margin with 0 < dt < SampleInterval did not clear DiskSpaceLow")
+		}
+	})
+}
+
 func TestUnexpectedStatfsErrorAndConcurrentReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		vc := clock.NewVirtual(clock.Real{})

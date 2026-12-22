@@ -15,7 +15,7 @@ const (
 	DiskFullAllowInternal
 	// DiskFullAdmitClient admits client operations guaranteed to reclaim space
 	// or stop further growth (TRUNCATE, DROP, PURGE TENANT, CANCEL,
-	// DELETE FROM dead_letters(), DROP OUTBOX, settlements, and tenant fences).
+	// DROP OUTBOX, settlements, scheduled lease extensions, and tenant fences).
 	DiskFullAdmitClient
 	// DiskFullRejectClient rejects the commit with DISK_FULL while free disk
 	// space is below disk_write_stop_bytes.
@@ -83,16 +83,16 @@ func (StreamPurgeTenant) DefaultDiskFullPolicy() DiskFullPolicy { return DiskFul
 func (StreamExpire) DefaultDiskFullPolicy() DiskFullPolicy      { return DiskFullAllowInternal }
 func (StreamPromote) DefaultDiskFullPolicy() DiskFullPolicy     { return DiskFullAllowInternal }
 func (StreamCancel) DefaultDiskFullPolicy() DiskFullPolicy      { return DiskFullAdmitClient }
-func (StreamExtend) DefaultDiskFullPolicy() DiskFullPolicy      { return DiskFullRejectClient }
+func (StreamExtend) DefaultDiskFullPolicy() DiskFullPolicy      { return DiskFullAdmitClient }
 func (ConsumerDeliver) DefaultDiskFullPolicy() DiskFullPolicy   { return DiskFullAllowInternal }
 func (ConsumerSettle) DefaultDiskFullPolicy() DiskFullPolicy    { return DiskFullAdmitClient }
 func (ConsumerExpire) DefaultDiskFullPolicy() DiskFullPolicy    { return DiskFullAllowInternal }
 func (ConsumerBackfill) DefaultDiskFullPolicy() DiskFullPolicy  { return DiskFullAllowInternal }
 func (ConsumerRedrive) DefaultDiskFullPolicy() DiskFullPolicy   { return DiskFullRejectClient }
-func (ConsumerDeleteDLQ) DefaultDiskFullPolicy() DiskFullPolicy { return DiskFullAdmitClient }
+func (ConsumerDeleteDLQ) DefaultDiskFullPolicy() DiskFullPolicy { return DiskFullRejectClient }
 func (ConsumerSeek) DefaultDiskFullPolicy() DiskFullPolicy      { return DiskFullRejectClient }
 func (ConsumerInsertDLQ) DefaultDiskFullPolicy() DiskFullPolicy { return DiskFullRejectClient }
-func (ScheduleFire) DefaultDiskFullPolicy() DiskFullPolicy      { return DiskFullRejectClient }
+func (ScheduleFire) DefaultDiskFullPolicy() DiskFullPolicy      { return DiskFullAllowInternal }
 func (ScheduleLiquidate) DefaultDiskFullPolicy() DiskFullPolicy { return DiskFullAllowInternal }
 func (OutboxEmit) DefaultDiskFullPolicy() DiskFullPolicy        { return DiskFullRejectClient }
 func (OutboxDeliver) DefaultDiskFullPolicy() DiskFullPolicy     { return DiskFullRejectClient }

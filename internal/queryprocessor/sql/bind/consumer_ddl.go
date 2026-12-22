@@ -239,7 +239,7 @@ func (b ddlBinder) bindDropConsumer(s *syntax.DropConsumer) (Statement, error) {
 	def, ns, nsName, err := consumer(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{Kind: statements.DropConsumer, Class: DiskFullAdmitCatalogDrop}, nil
+			return &Nothing{Kind: statements.DropConsumer}, nil
 		}
 		return nil, err
 	}

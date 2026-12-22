@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -355,12 +356,12 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		params ParamMap
 		want   OutboxDrop
 	}{
-		{"DROP OUTBOX TO TENANT tk_string 'acme'", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme")}},
-		{"DROP OUTBOX TO TENANT public.tk_string 'acme' ON ev", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme"), Target: opt.Some(ev)}},
-		{"DROP OUTBOX FROM TENANT tk_int64 $p1 ON q", paramsOf(types.Int64Value(7)), OutboxDrop{Tenant: tenantOf("tk_int64", "7"), Target: opt.Some(q)}},
-		{"DROP OUTBOX FROM TENANT tk_string CAST('ac' || 'me' AS tk_string)", nil, OutboxDrop{Tenant: tenantOf("tk_string", "acme")}},
-		{"DROP OUTBOX TO GLOBAL ON g", nil, OutboxDrop{To: true, Target: opt.Some(g)}},
-		{"DROP OUTBOX FROM GLOBAL", nil, OutboxDrop{}},
+		{"DROP OUTBOX TO TENANT tk_string 'acme'", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme"), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX TO TENANT public.tk_string 'acme' ON ev", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme"), Target: opt.Some(ev), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX FROM TENANT tk_int64 $p1 ON q", paramsOf(types.Int64Value(7)), OutboxDrop{Tenant: tenantOf("tk_int64", "7"), Target: opt.Some(q), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX FROM TENANT tk_string CAST('ac' || 'me' AS tk_string)", nil, OutboxDrop{Tenant: tenantOf("tk_string", "acme"), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX TO GLOBAL ON g", nil, OutboxDrop{To: true, Target: opt.Some(g), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX FROM GLOBAL", nil, OutboxDrop{DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
 	} {
 		e.router.drops = nil
 		res, err := e.query.Control(t.Context(), c.sql, c.params, internalcap.MintLoopbackControl())

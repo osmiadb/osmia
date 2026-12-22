@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -11,11 +12,13 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -137,7 +140,13 @@ func TestDiskMonOnRecoverWakesStreamColumnarAndOutbox(t *testing.T) {
 		vc.Freeze()
 		n.o.Executor.RunUntilQuiet()
 
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
 		stop := uint64(n.diskMon.StopBytes())
+		if stop == 0 {
+			t.Fatal("StopBytes = 0 on durable disk FS")
+		}
 		disk.avail.Store(stop - 1)
 		if err := n.RefreshDiskSpace(); err != nil {
 			t.Fatal(err)
@@ -320,4 +329,270 @@ func TestStopBytesIncludesKVColumnarAndStreamWorkspaces(t *testing.T) {
 	if got := uint64(m.StopBytes()); got != wantAll {
 		t.Fatalf("StopBytes with largestLivePart=%d = %d, want %d", largest, got, wantAll)
 	}
+}
+
+func TestConsumerBackfillAndStreamPromoteHoldAndRecoverOnDiskFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		disk := newTestDiskFS(1 << 40)
+		n := leadNode(t, withExecutor(t, Options{FS: disk, Dir: "data", Clock: vc}))
+		vc.Freeze()
+
+		mustSQL(t, n,
+			"CREATE STREAM s_bf (id INT64)",
+			"CREATE QUEUE q_prom (id INT64)",
+		)
+		if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO s_bf (id) VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+		if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO q_prom (id) VALUES (1) VISIBLE AT NOW() + INTERVAL '10 seconds'"); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		// Pause background tasks before creating earliest consumer and entering DISK_FULL.
+		resume := pauseBackgroundTasks(n.o.Executor)
+		mustSQL(t, n, "CREATE CONSUMER c_bf ON s_bf START AT EARLIEST")
+		ver, err := n.router.MetaCatalogVersion(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.syncer.SyncAllTo(t.Context(), ver); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vc.Advance(15 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		disk.avail.Store(uint64(n.diskMon.StopBytes()) - 1)
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		if !n.diskMon.IsDiskFull() {
+			t.Fatal("expected node to enter DISK_FULL")
+		}
+		resume()
+		n.o.Executor.RunUntilQuiet()
+		if err := n.AdvanceTransitions(t.Context(), vc.Now()); err != nil {
+			t.Fatal(err)
+		}
+
+		v, err := n.global.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cons, err := catalog.ListObjects[*catalog.Consumer](v.Scan, v.Get)
+		if err != nil || len(cons) != 1 {
+			_ = v.Close()
+			t.Fatalf("consumers = %v, %v", cons, err)
+		}
+		consID := cons[0].Def.ID
+		rawMeta, foundMeta, err := v.Get(consumerkey.ConsumerShardMetaKey(consID))
+		if err != nil {
+			_ = v.Close()
+			t.Fatal(err)
+		}
+		queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
+		_ = v.Close()
+		if err != nil || len(queues) != 1 {
+			t.Fatalf("queues = %v, %v", queues, err)
+		}
+		queueID := queues[0].Def.ID
+		if foundMeta {
+			meta, merr := consumerkey.DecodeConsumerShardMeta(rawMeta)
+			if merr != nil {
+				t.Fatal(merr)
+			}
+			if meta.BackfillDone {
+				t.Fatalf("ConsumerBackfill advanced while DISK_FULL: %+v", meta)
+			}
+		}
+		if st := readStream(t, n.global, queueID).stats; st.ScheduledCount != 1 || st.VisibleCount != 0 {
+			t.Fatalf("StreamPromote advanced while DISK_FULL: scheduled=%d visible=%d, want 1, 0", st.ScheduledCount, st.VisibleCount)
+		}
+
+		// Recovery wakes transitions automatically without client stimulus.
+		disk.avail.Store(uint64(n.diskMon.StopBytes()) + (1 << 30))
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		v2, err := n.global.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawMeta2, foundMeta2, err := v2.Get(consumerkey.ConsumerShardMetaKey(consID))
+		_ = v2.Close()
+		if err != nil || !foundMeta2 {
+			t.Fatalf("expected consumer meta after recovery: found=%v err=%v", foundMeta2, err)
+		}
+		meta2, err := consumerkey.DecodeConsumerShardMeta(rawMeta2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !meta2.BackfillDone {
+			t.Fatalf("ConsumerBackfill did not complete after recovery: %+v", meta2)
+		}
+		if st := readStream(t, n.global, queueID).stats; st.ScheduledCount != 0 || st.VisibleCount != 1 {
+			t.Fatalf("StreamPromote did not complete after recovery: scheduled=%d visible=%d, want 0, 1", st.ScheduledCount, st.VisibleCount)
+		}
+	})
+}
+
+func TestDeliveryHoldsWhileDiskFullAndResumesOnRecover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		disk := newTestDiskFS(1 << 40)
+		n := leadNode(t, withExecutor(t, Options{FS: disk, Dir: "data", Clock: vc}))
+		vc.Freeze()
+
+		mustSQL(t, n,
+			"CREATE STREAM s_del (id INT64)",
+			"CREATE CONSUMER c_del ON s_del",
+		)
+		if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO s_del (id) VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		stop := uint64(n.diskMon.StopBytes())
+		if stop == 0 {
+			t.Fatal("StopBytes = 0 on durable disk FS")
+		}
+		disk.avail.Store(stop - 1)
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		if !n.diskMon.IsDiskFull() {
+			t.Fatal("expected node to enter DISK_FULL")
+		}
+
+		w, err := n.Delivery().Subscribe(t.Context(), "public.c_del", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if got := w.Queued(); got != 0 {
+			t.Fatalf("delivery queued %d events while DISK_FULL, want 0", got)
+		}
+
+		// Recovery via diskMon.OnRecover(n.consumers.WakeAll) must deliver with no client stimulus.
+		disk.avail.Store(stop + (1 << 30))
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if got := w.Queued(); got != 1 {
+			t.Fatalf("delivery queued %d events after recovery, want 1", got)
+		}
+	})
+}
+
+func TestStreamReclaimWakesDiskMonitor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		disk := newTestDiskFS(1 << 40)
+		n := leadNode(t, withExecutor(t, Options{FS: disk, Dir: "data", Clock: vc}))
+		vc.Freeze()
+
+		mustSQL(t, n, "CREATE STREAM s_rec (id INT64)")
+		if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO s_rec (id) VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		// Pin a View so the dropped stream's segment cannot be reclaimed until Close.
+		pin, err := n.global.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustSQL(t, n, "DROP STREAM s_rec")
+		ver, err := n.router.MetaCatalogVersion(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.syncer.SyncAllTo(t.Context(), ver); err != nil {
+			t.Fatal(err)
+		}
+		n.streamUpkeep.WakeRetirement()
+		n.o.Executor.RunUntilQuiet()
+		if err := n.checkpointer.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		// Drain the wake scheduled by Checkpoint before entering DISK_FULL so
+		// only Stream.Reclaim can wake diskMon when pin closes.
+		n.o.Executor.RunUntilQuiet()
+
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		stop := uint64(n.diskMon.StopBytes())
+		if stop == 0 {
+			t.Fatal("StopBytes = 0 on durable disk FS")
+		}
+		disk.avail.Store(stop - 1)
+		if err := n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		if !n.diskMon.IsDiskFull() {
+			t.Fatal("expected node to enter DISK_FULL")
+		}
+
+		// Advance past WakeDebounce (10ms) while staying far below RefreshInterval (1s)
+		// and drain any residual task wake before raising free space and closing pin.
+		if _, err := vc.Advance(20 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if !n.diskMon.IsDiskFull() {
+			t.Fatal("expected node to remain in DISK_FULL before pin.Close")
+		}
+		disk.avail.Store(stop + (1 << 30))
+		if err := pin.Close(); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if n.diskMon.IsDiskFull() {
+			t.Fatal("Stream.Reclaim did not wake diskMon to observe recovered free space")
+		}
+	})
+}
+
+func TestStrictClientDiskFullPolicyActiveOnAllShards(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		disk := newTestDiskFS(1 << 40)
+		n := leadNode(t, withExecutor(t, Options{FS: disk, Dir: "data", Clock: vc}))
+		vc.Freeze()
+
+		sawMeta := false
+		for _, sh := range n.shards {
+			if sh == n.meta {
+				sawMeta = true
+			}
+			adj := sh.adj.Load()
+			if adj == nil {
+				t.Fatalf("shard %q has nil adjudicator", sh.id)
+			}
+			_, err := adj.Commit(t.Context(), commitrequest.Request{
+				Snapshot:           sh.log.CommittedLSN(),
+				Mutations:          []logentry.Mutation{logentry.TablePut{Key: []byte("strict_probe"), Value: []byte("v")}},
+				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+				DiskFullPolicy:     commitrequest.DiskFullPolicyUnset,
+			})
+			if err == nil || !strings.Contains(err.Error(), "unset disk full policy") {
+				t.Errorf("shard %q accepted/unexpectedly handled unset policy: err = %v", sh.id, err)
+			}
+		}
+		if !sawMeta {
+			t.Fatal("Meta shard was not checked")
+		}
+	})
 }

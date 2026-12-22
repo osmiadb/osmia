@@ -4,7 +4,6 @@
 package diskfullcheck
 
 import (
-	"math"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -80,51 +79,6 @@ func ValidateWindows(windows []history.DiskSpaceWindow, findings *checkcore.Find
 	}
 }
 
-// PossiblyFull reports whether [startAt, endAt] overlaps any window from
-// SetMark through ClearAckMark (or end of life when ClearAckMark is unset).
-func PossiblyFull(windows []history.DiskSpaceWindow, startAt, endAt int) bool {
-	if endAt < 0 {
-		endAt = math.MaxInt
-	}
-	for _, w := range windows {
-		set, ok := w.SetMark.Get()
-		if !ok {
-			continue
-		}
-		hi := math.MaxInt
-		if clrAck, ok := w.ClearAckMark.Get(); ok {
-			hi = clrAck.At
-		}
-		if endAt >= set.At && startAt <= hi {
-			return true
-		}
-	}
-	return false
-}
-
-// DefinitelyFull reports whether [startAt, endAt] lies strictly inside an
-// acknowledged DISK_FULL interval [AckMark, ClearMark) (or to end of life when
-// ClearMark is unset).
-func DefinitelyFull(windows []history.DiskSpaceWindow, startAt, endAt int) bool {
-	if endAt < 0 {
-		return false
-	}
-	for _, w := range windows {
-		ack, ok := w.AckMark.Get()
-		if !ok {
-			continue
-		}
-		if startAt < ack.At {
-			continue
-		}
-		if clr, ok := w.ClearMark.Get(); ok && endAt >= clr.At {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 // CheckOps validates recorded client operations against life-scoped
 // DiskSpaceWindow marks. When opReplayed is non-nil, replayed idempotent
 // requests are skipped for DefinitelyFull write rejection checks.
@@ -142,12 +96,13 @@ func CheckOps(windows []history.DiskSpaceWindow, ops []history.Op, opReplayed fu
 		if op.Request == nil {
 			continue
 		}
+		life := op.Request.Life
 		replayed := opReplayed != nil && opReplayed(i)
 		exempt, hasWrite, parseOK := classifyOp(op)
 		if op.Outcome == history.Fail && op.Reason == reasons.DiskFull.Reason() {
 			scenes[SceneDiskFullRejected]++
-			if !PossiblyFull(windows, op.Invoked, op.Ended) {
-				findings.AddViolation("OP-2", "operation %d returned DISK_FULL outside any DiskSpaceWindow [%d, %d]", op.ID, op.Invoked, op.Ended)
+			if !history.PossiblyFull(windows, life, op.Invoked, op.Ended) {
+				findings.AddViolation("OP-2", "operation %d returned DISK_FULL outside any DiskSpaceWindow [%d, %d] in life %d", op.ID, op.Invoked, op.Ended, life)
 			}
 			if parseOK && exempt {
 				findings.AddViolation("OP-2", "exempt operation %d was unexpectedly rejected with DISK_FULL", op.ID)
@@ -155,10 +110,10 @@ func CheckOps(windows []history.DiskSpaceWindow, ops []history.Op, opReplayed fu
 			continue
 		}
 		if op.Outcome == history.OK && parseOK && !replayed {
-			if !exempt && DefinitelyFull(windows, op.Invoked, op.Ended) {
-				findings.AddViolation("OP-2", "non-exempt operation %d succeeded inside acknowledged DiskSpaceWindow [%d, %d]", op.ID, op.Invoked, op.Ended)
+			if !exempt && history.DefinitelyFull(windows, life, op.Invoked, op.Ended) {
+				findings.AddViolation("OP-2", "non-exempt operation %d succeeded inside acknowledged DiskSpaceWindow [%d, %d] in life %d", op.ID, op.Invoked, op.Ended, life)
 			}
-			if exempt && hasWrite && PossiblyFull(windows, op.Invoked, op.Ended) {
+			if exempt && hasWrite && history.PossiblyFull(windows, life, op.Invoked, op.Ended) {
 				scenes[SceneDiskFullReclaimAdmitted]++
 			}
 		}
@@ -188,8 +143,8 @@ func CheckCommits(windows []history.DiskSpaceWindow, ops []history.Op, commits [
 		if !parseOK || exempt {
 			continue
 		}
-		if DefinitelyFull(windows, op.Invoked, op.Ended) {
-			findings.AddViolation("OP-2", "committed entry at LSN %d belongs to non-exempt operation %d inside acknowledged DiskSpaceWindow", cm.LSN, op.ID)
+		if history.DefinitelyFull(windows, op.Request.Life, op.Invoked, op.Ended) {
+			findings.AddViolation("OP-2", "committed entry at LSN %d belongs to non-exempt operation %d inside acknowledged DiskSpaceWindow in life %d", cm.LSN, op.ID, op.Request.Life)
 		}
 	}
 }
@@ -246,7 +201,7 @@ func classifyOp(op history.Op) (exempt, hasWrite, parseOK bool) {
 		switch parsed.Statement.(type) {
 		case *syntax.Query, *syntax.Explain:
 			sawOtherExempt = true
-		case *syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue, *syntax.Cancel, *syntax.Settle:
+		case *syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue, *syntax.Cancel, *syntax.Settle, *syntax.ExtendOn:
 			sawOtherExempt = true
 			sawDataWrite = true
 		case *syntax.PurgeTenant:

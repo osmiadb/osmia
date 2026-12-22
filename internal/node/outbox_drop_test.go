@@ -171,7 +171,7 @@ func TestOutboxDropDiscardsTheEventsThatItNames(t *testing.T) {
 		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x' ON ev", 4)
 		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x' ON ev", 0)
 		x := e.tenant(t, "x")
-		counts, err := e.n.router.DropOutbox(t.Context(), queryprocessor.OutboxDrop{To: true, Tenant: x})
+		counts, err := e.n.router.DropOutbox(t.Context(), queryprocessor.OutboxDrop{To: true, Tenant: x, DiskFullPolicy: commitrequest.DiskFullAdmitClient})
 		if err != nil || len(counts) != 1 || counts[0] != (queryprocessor.ShardDiscardCount{ShardID: e.shardOf(t, "a").id, Count: 1}) {
 			t.Errorf("DROP OUTBOX TO TENANT 'x' = %+v, %v, want the event of q on the shard of a", counts, err)
 		}
@@ -593,7 +593,7 @@ func TestOutboxDropWaitsForTheCatalogOfItsShard(t *testing.T) {
 			done, counts, err = make(chan struct{}), new([]queryprocessor.ShardDiscardCount), new(error)
 			go func() {
 				defer close(done)
-				*counts, *err = e.n.router.DropOutbox(ctx, queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant()})
+				*counts, *err = e.n.router.DropOutbox(ctx, queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant(), DiskFullPolicy: commitrequest.DiskFullAdmitClient})
 			}()
 			return done, counts, err
 		}
@@ -644,7 +644,7 @@ func TestOutboxDropFailsOnAnAbortedRequest(t *testing.T) {
 				req.Snapshot, req.Reads = 0, []commitrequest.Range{{}}
 			}
 		})
-		_, err := e.n.router.DropOutbox(t.Context(), queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant()})
+		_, err := e.n.router.DropOutbox(t.Context(), queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant(), DiskFullPolicy: commitrequest.DiskFullAdmitClient})
 		if err == nil || !strings.Contains(err.Error(), "aborted") || requests != 1 {
 			t.Fatalf("DROP OUTBOX with an aborted request = %v after %d requests, want its failure after 1", err, requests)
 		}
@@ -712,7 +712,7 @@ func TestOutboxDropOfUnknownResultInvalidatesTheGroupsOfTheSenders(t *testing.T)
 			}
 		})
 		gen := e.n.outboxGate.Generation()
-		_, err := e.n.router.DropOutbox(ctx, queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant()})
+		_, err := e.n.router.DropOutbox(ctx, queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant(), DiskFullPolicy: commitrequest.DiskFullAdmitClient})
 		fsys.onSync.Store(nil)
 		close(release)
 		wantDropReason(t, "DROP OUTBOX whose request is of unknown result", err, reasons.CommitResultUnknown)

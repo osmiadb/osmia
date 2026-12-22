@@ -101,20 +101,18 @@ var (
 func CheckStop(s Stop, windows []history.DiskSpaceWindow) []history.Violation {
 	var f checkcore.Findings
 	diskfullcheck.ValidateWindows(windows, &f)
-	if vs := f.Violations(); len(vs) > 0 {
-		return vs
-	}
+	vs := f.Violations()
 	if inv, text := engineStop(s); inv != "" {
-		return []history.Violation{{Check: history.CheckNameEngine, Invariant: inv, Message: fmt.Sprintf("the storage engine found a violation of %s, and the DB stopped: %s", inv, text)}}
+		return append(vs, history.Violation{Check: history.CheckNameEngine, Invariant: inv, Message: fmt.Sprintf("the storage engine found a violation of %s, and the DB stopped: %s", inv, text)})
 	}
 	el3 := func(format string, args ...any) []history.Violation {
-		return []history.Violation{{Check: history.CheckNameStop, Invariant: "EL-3", Message: fmt.Sprintf(format, args...)}}
+		return append(vs, history.Violation{Check: history.CheckNameStop, Invariant: "EL-3", Message: fmt.Sprintf(format, args...)})
 	}
 	if s.Want == "" {
 		if s.Stopped {
-			return []history.Violation{{Check: history.CheckNameStop, Message: fmt.Sprintf("the DB stopped by itself, and the run injected no fault after which the DB stops: %s", s.Cause)}}
+			return append(vs, history.Violation{Check: history.CheckNameStop, Message: fmt.Sprintf("the DB stopped by itself, and the run injected no fault after which the DB stops: %s", s.Cause)})
 		}
-		return nil
+		return vs
 	}
 	if !StopEvents[s.Want] {
 		return el3("the run expects a stop with the event %q, which is not the event of a case where the DB stops", s.Want)
@@ -152,7 +150,7 @@ func CheckStop(s Stop, windows []history.DiskSpaceWindow) []history.Violation {
 	if last := s.Lines[len(s.Lines)-1]; last.Text != errorLines[0].Text {
 		return el3("the last log line of the DB is %s, want the line of %s", last.Text, s.Want)
 	}
-	return nil
+	return vs
 }
 
 // engineStop returns the invariant of the storage engine whose violation

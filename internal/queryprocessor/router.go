@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
+
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -52,11 +54,13 @@ type ShardRouter interface {
 	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
 }
 
-// OutboxDrop describes what DROP OUTBOX discards.
+// OutboxDrop describes what DROP OUTBOX discards and the DISK_FULL policy
+// stamped on its commit requests.
 type OutboxDrop struct {
-	To     bool
-	Tenant keyspace.Tenant
-	Target opt.Val[ids.ObjectID]
+	To             bool
+	Tenant         keyspace.Tenant
+	Target         opt.Val[ids.ObjectID]
+	DiskFullPolicy commitrequest.DiskFullPolicy
 }
 
 // ShardDiscardCount is the number of events discarded on one shard.

@@ -55,7 +55,7 @@ func (b ddlBinder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 	}
 	if found {
 		if s.IfNotExists {
-			return &Nothing{Kind: statements.CreateSchema, Class: DiskFullRejectClient}, nil
+			return &Nothing{Kind: statements.CreateSchema}, nil
 		}
 		nameID := dberr.IdentOf(s.Name)
 		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already exists", nameID),
@@ -84,7 +84,7 @@ func (b ddlBinder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 	ns, _, err := namespace(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{Kind: statements.DropSchema, Class: DiskFullAdmitCatalogDrop}, nil
+			return &Nothing{Kind: statements.DropSchema}, nil
 		}
 		return nil, err
 	}

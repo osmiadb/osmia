@@ -1,16 +1,20 @@
 package queryprocessor
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -19,10 +23,33 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-func startWithDiskFull(t *testing.T, full *atomic.Bool, strict bool) *Processor {
+type commitHookAdjudicator struct {
+	*testAdjudicator
+	beforeCommit func()
+}
+
+func (a *commitHookAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if a.beforeCommit != nil {
+		a.beforeCommit()
+	}
+	return a.testAdjudicator.Commit(ctx, req)
+}
+
+type recordingDropRouter struct {
+	ShardRouter
+	got []OutboxDrop
+}
+
+func (r *recordingDropRouter) DropOutbox(_ context.Context, d OutboxDrop) ([]ShardDiscardCount, error) {
+	r.got = append(r.got, d)
+	return []ShardDiscardCount{{ShardID: "global", Count: 1}}, nil
+}
+
+func startWithDiskFull(t *testing.T, full *atomic.Bool, strict bool) (*Processor, *commitHookAdjudicator) {
 	t.Helper()
 	e := newEnv(t, true)
 	c := &fixedClock{t0}
@@ -47,17 +74,18 @@ func startWithDiskFull(t *testing.T, full *atomic.Bool, strict bool) *Processor 
 		IsDiskFull:                 full.Load,
 		StrictClientDiskFullPolicy: strict,
 	})
+	hookAdj := &commitHookAdjudicator{testAdjudicator: &testAdjudicator{Adjudicator: adj}}
 	p, err := Start(t.Context(), Config{
 		Storage:     state,
 		Journal:     e.log,
-		Adjudicator: &testAdjudicator{Adjudicator: adj},
+		Adjudicator: hookAdj,
 		Clock:       c,
 		DiskFull:    full.Load,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p
+	return p, hookAdj
 }
 
 func execData(p *Processor, t *testing.T, tn tenant.Key, fence fencetoken.Digest, key *Idempotency, steps ...Step) ([]exec.Result, error) {
@@ -111,40 +139,213 @@ func wantDiskFullReason(t *testing.T, what string, err error, want reasons.Error
 }
 
 func TestStatementsAllClassificationCoverage(t *testing.T) {
-	// Every generated statements.Kind entry must have an explicit expected
-	// policy classification covering built, CLI-local, and unimplemented kinds.
-	covered := statements.NewTable(statements.Cases[bool]{
-		Select: true, Explain: true, Insert: true, Update: true, Delete: true,
-		TruncateTable: true, SetAutoIncrement: true, Emit: true, Cancel: true,
-		Ack: true, Nak: true, Defer: true, Term: true,
-		InsertIntoDeadLetters: true, RedriveFromDeadLetters: true, DeleteFromDeadLetters: true,
-		SeekConsumer: true, TruncateStream: true, TruncateQueue: true, TriggerSchedule: true,
-		PurgeTenant: true, FenceTenant: true, UnfenceTenant: true,
-		CreateSchema: true, DropSchema: true, CreateType: true, DropType: true,
-		CreateTable: true, AlterTable: true, DropTable: true,
-		CreateStream: true, AlterStream: true, DropStream: true,
-		CreateQueue: true, AlterQueue: true, DropQueue: true,
-		CreateConsumer: true, AlterConsumer: true, DropConsumer: true,
-		CreateSchedule: true, AlterSchedule: true, DropSchedule: true,
-		CreateRole: true, DropRole: true, Grant: true, Revoke: true,
-		CreateToken: true, AlterToken: true, DropToken: true,
-		CreateTokenIssuer: true, AlterTokenIssuer: true, DropTokenIssuer: true,
-		StartJob: true, PauseJob: true, ResumeJob: true, KillJob: true,
-		PauseConsumer: true, ResumeConsumer: true, PauseQueue: true, ResumeQueue: true,
-		PauseSchedule: true, ResumeSchedule: true, PauseOutbox: true, ResumeOutbox: true,
-		DropOutbox: true, KillQuery: true, AlterCluster: true,
-		Begin: true, Commit: true, Rollback: true, ExtendOn: true,
+	var full atomic.Bool
+	p, _ := startWithDiskFull(t, &full, true)
+	if _, err := execCatalog(p, t, nil,
+		step("CREATE SCHEMA s_ex"),
+		step("CREATE TENANT TYPE tk_s AS STRING"),
+		step("CREATE TYPE ty_ex AS INT64"),
+		step("CREATE TABLE t (id INT64, v INT64, PRIMARY KEY (id), INDEX (v))"),
+		step("CREATE TABLE counted (id INT64 AUTO_INCREMENT, PRIMARY KEY (id))"),
+		step("CREATE STREAM s (id INT64)"),
+		step("CREATE CONSUMER c ON s"),
+		step("CREATE QUEUE q (id INT64)"),
+		step("CREATE SCHEDULE sc WITH (cron = '0 * * * *')"),
+		step("CREATE ROLE r1"),
+		step("CREATE ROLE r2"),
+		step("CREATE TOKEN tok1 WITH (role = 'r1', sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	tnA := tenantIDByName(t, p, "public.tk_s", "a")
+
+	v, err := p.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := v.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
+	catVer := p.catalogs.Take(v.CatalogVersion())
+	defer p.catalogs.Release(catVer)
+	catReader := catVer.Reader(v.Get)
+	bc := bind.Catalog{Uses: catReader, Reads: catalog.Get(v.Get), Snapshot: catReader}
+
+	type stmtMode uint8
+	const (
+		modeBind stmtMode = iota + 1
+		modeControl
+		modeUnimplemented
+		modeRejectRPC
+	)
+	type stmtCase struct {
+		mode   stmtMode
+		sql    string
+		tenant bool
+		want   bind.DiskFullClass
+		action ControlAction
+	}
+
+	cases := statements.NewTable(statements.Cases[stmtCase]{
+		Select:                 stmtCase{mode: modeBind, sql: "SELECT id FROM t", want: bind.DiskFullAdmitClient},
+		Explain:                stmtCase{mode: modeBind, sql: "EXPLAIN SELECT id FROM t", want: bind.DiskFullAdmitClient},
+		Insert:                 stmtCase{mode: modeBind, sql: "INSERT INTO t (id, v) VALUES (1, 10)", want: bind.DiskFullRejectClient},
+		Update:                 stmtCase{mode: modeBind, sql: "UPDATE t SET v = 1 WHERE id = 1", want: bind.DiskFullRejectClient},
+		Delete:                 stmtCase{mode: modeBind, sql: "DELETE FROM t WHERE id = 1", want: bind.DiskFullRejectClient},
+		TruncateTable:          stmtCase{mode: modeBind, sql: "TRUNCATE TABLE t", want: bind.DiskFullAdmitClient},
+		SetAutoIncrement:       stmtCase{mode: modeBind, sql: "SET AUTO_INCREMENT ON counted (id) = 10", want: bind.DiskFullRejectClient},
+		Emit:                   stmtCase{mode: modeBind, sql: "EMIT INTO s (id) VALUES (1)", want: bind.DiskFullRejectClient},
+		Cancel:                 stmtCase{mode: modeBind, sql: "CANCEL ON s NAMED 'r'", want: bind.DiskFullAdmitClient},
+		Ack:                    stmtCase{mode: modeBind, sql: "ACK ON c 'r'", want: bind.DiskFullAdmitClient},
+		Nak:                    stmtCase{mode: modeBind, sql: "NAK ON c 'r'", want: bind.DiskFullAdmitClient},
+		Defer:                  stmtCase{mode: modeBind, sql: "DEFER ON c 'r' DELAY INTERVAL '5 seconds'", want: bind.DiskFullAdmitClient},
+		Term:                   stmtCase{mode: modeBind, sql: "TERM ON c 'r'", want: bind.DiskFullAdmitClient},
+		InsertIntoDeadLetters:  stmtCase{mode: modeBind, sql: "INSERT INTO dead_letters(c) (id, _deliver_count) VALUES (1, 1)", want: bind.DiskFullRejectClient},
+		RedriveFromDeadLetters: stmtCase{mode: modeBind, sql: "REDRIVE FROM dead_letters(c) LIMIT 1", want: bind.DiskFullRejectClient},
+		DeleteFromDeadLetters:  stmtCase{mode: modeBind, sql: "DELETE FROM dead_letters(c) LIMIT 1", want: bind.DiskFullRejectClient},
+		SeekConsumer:           stmtCase{mode: modeBind, sql: "SEEK CONSUMER c TO SEQ 0", want: bind.DiskFullRejectClient},
+		TruncateStream:         stmtCase{mode: modeBind, sql: "TRUNCATE STREAM s", want: bind.DiskFullAdmitClient},
+		TruncateQueue:          stmtCase{mode: modeBind, sql: "TRUNCATE QUEUE q", want: bind.DiskFullAdmitClient},
+		TriggerSchedule:        stmtCase{mode: modeBind, sql: "TRIGGER SCHEDULE sc", want: bind.DiskFullRejectClient},
+		PurgeTenant:            stmtCase{mode: modeBind, sql: "PURGE TENANT", tenant: true, want: bind.DiskFullAdmitPurge},
+		FenceTenant:            stmtCase{mode: modeBind, sql: "FENCE TENANT", tenant: true, want: bind.DiskFullAdmitFence},
+		UnfenceTenant:          stmtCase{mode: modeBind, sql: "UNFENCE TENANT", tenant: true, want: bind.DiskFullAdmitUnfence},
+		CreateSchema:           stmtCase{mode: modeBind, sql: "CREATE SCHEMA s_new", want: bind.DiskFullRejectClient},
+		DropSchema:             stmtCase{mode: modeBind, sql: "DROP SCHEMA s_ex", want: bind.DiskFullAdmitCatalogDrop},
+		CreateType:             stmtCase{mode: modeBind, sql: "CREATE TYPE ty_new AS INT64", want: bind.DiskFullRejectClient},
+		DropType:               stmtCase{mode: modeBind, sql: "DROP TYPE ty_ex", want: bind.DiskFullAdmitCatalogDrop},
+		CreateTable:            stmtCase{mode: modeBind, sql: "CREATE TABLE t_new (id INT64, PRIMARY KEY (id))", want: bind.DiskFullRejectClient},
+		AlterTable:             stmtCase{mode: modeBind, sql: "ALTER TABLE t DROP INDEX (v)", want: bind.DiskFullRejectClient},
+		DropTable:              stmtCase{mode: modeBind, sql: "DROP TABLE t", want: bind.DiskFullAdmitCatalogDrop},
+		CreateStream:           stmtCase{mode: modeBind, sql: "CREATE STREAM s_new (id INT64)", want: bind.DiskFullRejectClient},
+		AlterStream:            stmtCase{mode: modeBind, sql: "ALTER STREAM s SET (max_age = '10 seconds')", want: bind.DiskFullRejectClient},
+		DropStream:             stmtCase{mode: modeBind, sql: "DROP STREAM s", want: bind.DiskFullAdmitCatalogDrop},
+		CreateQueue:            stmtCase{mode: modeBind, sql: "CREATE QUEUE q_new (id INT64)", want: bind.DiskFullRejectClient},
+		AlterQueue:             stmtCase{mode: modeBind, sql: "ALTER QUEUE q SET (max_deliver = 7)", want: bind.DiskFullRejectClient},
+		DropQueue:              stmtCase{mode: modeBind, sql: "DROP QUEUE q", want: bind.DiskFullAdmitCatalogDrop},
+		CreateConsumer:         stmtCase{mode: modeBind, sql: "CREATE CONSUMER c_new ON s", want: bind.DiskFullRejectClient},
+		AlterConsumer:          stmtCase{mode: modeBind, sql: "ALTER CONSUMER c SET (max_deliver = 7)", want: bind.DiskFullRejectClient},
+		DropConsumer:           stmtCase{mode: modeBind, sql: "DROP CONSUMER c", want: bind.DiskFullAdmitCatalogDrop},
+		CreateSchedule:         stmtCase{mode: modeBind, sql: "CREATE SCHEDULE sc_new WITH (cron = '0 * * * *')", want: bind.DiskFullRejectClient},
+		AlterSchedule:          stmtCase{mode: modeBind, sql: "ALTER SCHEDULE sc SET (max_deliver = 7)", want: bind.DiskFullRejectClient},
+		DropSchedule:           stmtCase{mode: modeBind, sql: "DROP SCHEDULE sc", want: bind.DiskFullAdmitCatalogDrop},
+		CreateRole:             stmtCase{mode: modeBind, sql: "CREATE ROLE r_new", want: bind.DiskFullRejectClient},
+		DropRole:               stmtCase{mode: modeBind, sql: "DROP ROLE r2", want: bind.DiskFullRejectClient},
+		Grant:                  stmtCase{mode: modeBind, sql: "GRANT r1 TO r2", want: bind.DiskFullRejectClient},
+		Revoke:                 stmtCase{mode: modeBind, sql: "REVOKE r1 FROM r2", want: bind.DiskFullRejectClient},
+		CreateToken:            stmtCase{mode: modeBind, sql: "CREATE TOKEN tok2 WITH (role = 'r1', sha256 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')", want: bind.DiskFullRejectClient},
+		AlterToken:             stmtCase{mode: modeBind, sql: "ALTER TOKEN tok1 SET (role = 'r2')", want: bind.DiskFullRejectClient},
+		DropToken:              stmtCase{mode: modeBind, sql: "DROP TOKEN tok1", want: bind.DiskFullRejectClient},
+		CreateTokenIssuer:      stmtCase{mode: modeUnimplemented},
+		AlterTokenIssuer:       stmtCase{mode: modeUnimplemented},
+		DropTokenIssuer:        stmtCase{mode: modeUnimplemented},
+		StartJob:               stmtCase{mode: modeUnimplemented},
+		PauseJob:               stmtCase{mode: modeUnimplemented},
+		ResumeJob:              stmtCase{mode: modeUnimplemented},
+		KillJob:                stmtCase{mode: modeUnimplemented},
+		PauseConsumer:          stmtCase{mode: modeControl, action: controlPauseTarget{object: syntax.ControlConsumer}, want: bind.DiskFullAdmitClient},
+		ResumeConsumer:         stmtCase{mode: modeControl, action: controlResumeTarget{object: syntax.ControlConsumer}, want: bind.DiskFullRejectClient},
+		PauseQueue:             stmtCase{mode: modeControl, action: controlPauseTarget{object: syntax.ControlQueue}, want: bind.DiskFullAdmitClient},
+		ResumeQueue:            stmtCase{mode: modeControl, action: controlResumeTarget{object: syntax.ControlQueue}, want: bind.DiskFullRejectClient},
+		PauseSchedule:          stmtCase{mode: modeControl, action: controlPauseTarget{object: syntax.ControlSchedule}, want: bind.DiskFullAdmitClient},
+		ResumeSchedule:         stmtCase{mode: modeControl, action: controlResumeTarget{object: syntax.ControlSchedule}, want: bind.DiskFullRejectClient},
+		PauseOutbox:            stmtCase{mode: modeControl, action: controlPauseOutbox{}, want: bind.DiskFullAdmitClient},
+		ResumeOutbox:           stmtCase{mode: modeControl, action: controlResumeOutbox{}, want: bind.DiskFullRejectClient},
+		DropOutbox:             stmtCase{mode: modeControl, action: controlDropOutbox{}, want: bind.DiskFullAdmitClient},
+		KillQuery:              stmtCase{mode: modeUnimplemented},
+		AlterCluster:           stmtCase{mode: modeUnimplemented},
+		Begin:                  stmtCase{mode: modeRejectRPC, sql: "BEGIN"},
+		Commit:                 stmtCase{mode: modeRejectRPC, sql: "COMMIT"},
+		Rollback:               stmtCase{mode: modeRejectRPC, sql: "ROLLBACK"},
+		ExtendOn:               stmtCase{mode: modeRejectRPC, sql: "EXTEND ON c DELIVERY 'r'"},
 	})
+
 	for _, k := range statements.All() {
-		if !covered.Get(k) {
-			t.Errorf("statements.Kind %s not covered", k)
+		tc := cases.Get(k)
+		switch tc.mode {
+		case modeBind:
+			parsed, perr := syntax.Parse(tc.sql)
+			if perr != nil {
+				t.Fatalf("%s: parse %q: %v", k, tc.sql, perr.DBError())
+			}
+			if parsed.Statement.Kind() != k {
+				t.Fatalf("%s: parsed kind = %s for %q", k, parsed.Statement.Kind(), tc.sql)
+			}
+			var tn tenant.Key
+			if tc.tenant {
+				tn = tnA
+			}
+			bound, berr := bind.Bind(parsed, bc, bind.Request{Scope: bind.ScopeOf(tn)})
+			if berr != nil {
+				t.Fatalf("%s: bind %q: %v", k, tc.sql, berr)
+			}
+			if got := bind.ClassifyStatement(bound.Statement); got != tc.want {
+				t.Errorf("%s (%q): ClassifyStatement = %v, want %v", k, tc.sql, got, tc.want)
+			}
+		case modeControl:
+			if got := controlDiskFullClass(tc.action); got != tc.want {
+				t.Errorf("%s: controlDiskFullClass = %v, want %v", k, got, tc.want)
+			}
+		case modeUnimplemented:
+			if tc.sql != "" {
+				t.Fatalf("%s: unexpected SQL for unimplemented case", k)
+			}
+		case modeRejectRPC:
+			parsed, perr := syntax.Parse(tc.sql)
+			if perr != nil {
+				t.Fatalf("%s: parse %q: %v", k, tc.sql, perr.DBError())
+			}
+			err := exec.Check(parsed, statements.RpcExecuteTx, tenant.Key{})
+			if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() == reasons.DiskFull {
+				t.Errorf("%s (%q): exec.Check = %v, want non-DISK_FULL error", k, tc.sql, err)
+			}
+		default:
+			t.Fatalf("%s: unhandled stmtMode %d", k, tc.mode)
+		}
+	}
+
+	// Verify IF [NOT] EXISTS bind.Nothing classification across ALL 7 object kinds.
+	for _, tc := range []struct {
+		sql  string
+		want bind.DiskFullClass
+	}{
+		{"CREATE SCHEMA IF NOT EXISTS s_ex", bind.DiskFullRejectClient},
+		{"CREATE TYPE IF NOT EXISTS ty_ex AS INT64", bind.DiskFullRejectClient},
+		{"CREATE TABLE IF NOT EXISTS t (id INT64, PRIMARY KEY (id))", bind.DiskFullRejectClient},
+		{"CREATE STREAM IF NOT EXISTS s (id INT64)", bind.DiskFullRejectClient},
+		{"CREATE QUEUE IF NOT EXISTS q (id INT64)", bind.DiskFullRejectClient},
+		{"CREATE CONSUMER IF NOT EXISTS c ON s", bind.DiskFullRejectClient},
+		{"CREATE SCHEDULE IF NOT EXISTS sc WITH (cron = '0 * * * *')", bind.DiskFullRejectClient},
+		{"DROP SCHEMA IF EXISTS no_such_schema", bind.DiskFullAdmitCatalogDrop},
+		{"DROP TYPE IF EXISTS no_such_type", bind.DiskFullAdmitCatalogDrop},
+		{"DROP TABLE IF EXISTS no_such_table", bind.DiskFullAdmitCatalogDrop},
+		{"DROP STREAM IF EXISTS no_such_stream", bind.DiskFullAdmitCatalogDrop},
+		{"DROP QUEUE IF EXISTS no_such_queue", bind.DiskFullAdmitCatalogDrop},
+		{"DROP CONSUMER IF EXISTS no_such_consumer", bind.DiskFullAdmitCatalogDrop},
+		{"DROP SCHEDULE IF EXISTS no_such_schedule", bind.DiskFullAdmitCatalogDrop},
+	} {
+		parsed, perr := syntax.Parse(tc.sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", tc.sql, perr.DBError())
+		}
+		bound, berr := bind.Bind(parsed, bc, bind.Request{})
+		if berr != nil {
+			t.Fatalf("bind %q: %v", tc.sql, berr)
+		}
+		if _, ok := bound.Statement.(*bind.Nothing); !ok {
+			t.Fatalf("%q bound to %T, want *bind.Nothing", tc.sql, bound.Statement)
+		}
+		if got := bind.ClassifyStatement(bound.Statement); got != tc.want {
+			t.Errorf("IF [NOT] EXISTS %q: ClassifyStatement = %v, want %v", tc.sql, got, tc.want)
 		}
 	}
 }
 
 func TestDiskFullAdmissionMatrix(t *testing.T) {
 	var full atomic.Bool
-	p := startWithDiskFull(t, &full, true)
+	p, hookAdj := startWithDiskFull(t, &full, true)
 
 	// Setup schema, objects, tenant, role, and an idempotency record with TTL > 1h.
 	if _, err := execCatalog(p, t, nil,
@@ -174,6 +375,25 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	if _, err := execData(p, t, tenant.Key{}, fencetoken.Digest{}, longKey, step("INSERT INTO t (id, v) VALUES (2, 20)")); err != nil {
 		t.Fatal(err)
 	}
+	longInteractiveHash := sha256.Sum256([]byte("long-interactive-ttl"))
+	if err := p.Transaction(t.Context(), Begin{
+		Tenant: tenant.Key{},
+		Key: &InteractiveKey{
+			Key:      "long-interactive-key",
+			Hash:     longInteractiveHash,
+			TTL:      2 * time.Hour,
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		},
+		Cap: internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		if _, serr := tx.Execute(step("INSERT INTO t (id, v) VALUES (4, 40)")); serr != nil {
+			return Rollback, serr
+		}
+		return Commit, nil
+	}); err != nil {
+		t.Fatalf("seed interactive TTL>1h tx: %v", err)
+	}
 	tnA := tenantIDByName(t, p, "public.tk_s", "a")
 	if _, err := execData(p, t, tnA, fencetoken.Digest{}, nil, step("INSERT INTO tt (id, v) VALUES (1, 10)")); err != nil {
 		t.Fatal(err)
@@ -182,7 +402,7 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	// Switch node into DISK_FULL.
 	full.Store(true)
 
-	// 1. Cached idempotency replay wins even with original TTL > 1h.
+	// 1. Cached idempotency replay wins even with original TTL > 1h (batch and interactive).
 	replayed := false
 	replayKey := &Idempotency{
 		Key:      "long-ttl-key",
@@ -198,7 +418,28 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		t.Fatal("expected cached idempotency replay to win while full")
 	}
 
-	// Non-replayed TTL > 1h fails with DISK_FULL even for exempt statements.
+	intReplayed := false
+	if err := p.Transaction(t.Context(), Begin{
+		Tenant: tenant.Key{},
+		Key: &InteractiveKey{
+			Key:      "long-interactive-key",
+			Hash:     longInteractiveHash,
+			TTL:      2 * time.Hour,
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte, logentry.LSN) error { intReplayed = true; return nil },
+		},
+		Cap: internalcap.MintLoopbackDataTx(),
+	}, func(*Interactive) (End, error) {
+		t.Fatal("interactive replay should not invoke body")
+		return Rollback, nil
+	}); err != nil {
+		t.Fatalf("interactive replay with TTL>1h while full failed: %v", err)
+	}
+	if !intReplayed {
+		t.Fatal("expected cached interactive idempotency replay to win while full")
+	}
+
+	// Non-replayed TTL > 1h fails with DISK_FULL even for exempt statements (batch and interactive).
 	newLongKey := &Idempotency{
 		Key:      "new-long-key",
 		Hash:     sha256.Sum256([]byte("new-long")),
@@ -208,6 +449,21 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	}
 	_, err := execData(p, t, tenant.Key{}, fencetoken.Digest{}, newLongKey, step("TRUNCATE TABLE t"))
 	wantDiskFullReason(t, "non-replayed TTL>1h", err, reasons.DiskFull)
+	err = p.Transaction(t.Context(), Begin{
+		Tenant: tenant.Key{},
+		Key: &InteractiveKey{
+			Key:      "new-long-interactive-key",
+			Hash:     sha256.Sum256([]byte("new-long-interactive")),
+			TTL:      2 * time.Hour,
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		},
+		Cap: internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		_, serr := tx.Execute(step("TRUNCATE TABLE t"))
+		return Commit, serr
+	})
+	wantDiskFullReason(t, "interactive non-replayed TTL>1h", err, reasons.DiskFull)
 
 	// 2. Rejected data-plane writes (including same-value UPDATE and DELETE ... ORDER BY ... LIMIT).
 	for _, sql := range []string{
@@ -253,7 +509,6 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	tok := testFenceToken(t, 1)
 	_, err = execData(p, t, tnA, tok, nil, step("FENCE TENANT"), step("INSERT INTO tt (id, v) VALUES (2, 20)"))
 	wantDiskFullReason(t, "[FENCE, INSERT] while full", err, reasons.DiskFull)
-	// Confirm tenant A was NOT fenced (0 commits).
 	if _, err := execData(p, t, tnA, tok, nil, step("FENCE TENANT")); err != nil {
 		t.Fatalf("standalone FENCE TENANT while full failed: %v", err)
 	}
@@ -273,7 +528,21 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		}
 	}
 
-	// 7. Control: PAUSE admitted, RESUME (including no-op!) rejected after target lookup.
+	// 7. Control: active (no-op) RESUME rejected with object kind and name; PAUSE admitted; paused RESUME rejected.
+	for _, tc := range []struct {
+		sql      string
+		wantText string
+	}{
+		{"RESUME CONSUMER c", "RESUME CONSUMER public.c"},
+		{"RESUME QUEUE q", "RESUME QUEUE public.q"},
+		{"RESUME SCHEDULE sc", "RESUME SCHEDULE public.sc"},
+	} {
+		_, err := p.Control(t.Context(), tc.sql, nil, internalcap.MintLoopbackControl())
+		wantDiskFullReason(t, "no-op "+tc.sql, err, reasons.DiskFull)
+		if !strings.Contains(err.Error(), tc.wantText) {
+			t.Errorf("%s error = %q, want substring %q", tc.sql, err.Error(), tc.wantText)
+		}
+	}
 	if _, err := p.Control(t.Context(), "PAUSE CONSUMER c", nil, internalcap.MintLoopbackControl()); err != nil {
 		t.Fatalf("PAUSE CONSUMER while full failed: %v", err)
 	}
@@ -287,24 +556,45 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		t.Fatalf("PAUSE OUTBOX while full failed: %v", err)
 	}
 
-	// 8. Interactive ordering: TENANT_FENCED beats DISK_FULL beats CountBound.
+	// Control threads MatchControl's DiskFullPolicy into DropOutbox.
+	recRouter := &recordingDropRouter{ShardRouter: p.router}
+	origRouter := p.router
+	p.router = recRouter
+	_, err = p.Control(t.Context(), "DROP OUTBOX FROM GLOBAL", nil, internalcap.MintLoopbackControl())
+	p.router = origRouter
+	if err != nil {
+		t.Fatalf("DROP OUTBOX FROM GLOBAL while full failed: %v", err)
+	}
+	if len(recRouter.got) != 1 || recRouter.got[0].DiskFullPolicy != commitrequest.DiskFullAdmitClient {
+		t.Fatalf("DROP OUTBOX stamped policies = %+v, want [admit_client]", recRouter.got)
+	}
+
+	// 8. Interactive ordering: TENANT_FENCED beats DISK_FULL beats Assert.resolve.
 	if _, err := execData(p, t, tnA, tok, nil, step("FENCE TENANT")); err != nil {
 		t.Fatal(err)
 	}
-	badAssert := Step{
+	// Missing parameter name fails inside Assert.resolve (INVALID_REQUEST), not resolved.check.
+	badResolveAssert := Step{
 		SQL:    "INSERT INTO tt (id, v) VALUES (9, 90)",
-		Assert: Assertion{Changed: opt.Some(CountBound{Op: BoundEq, Target: FixedCount(5)})},
+		Assert: Assertion{Changed: opt.Some(CountBound{Op: BoundEq, Target: ParamCount("missing_param")})},
 	}
 	err = p.Transaction(t.Context(), Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
-		_, serr := tx.Execute(badAssert)
+		_, serr := tx.Execute(badResolveAssert)
 		return Rollback, serr
 	})
 	wantDiskFullReason(t, "interactive fenced tenant beats DISK_FULL", err, reasons.TenantFenced)
 	err = p.Transaction(t.Context(), Begin{Tenant: tnA, Fence: tok, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
-		_, serr := tx.Execute(badAssert)
+		_, serr := tx.Execute(badResolveAssert)
 		return Rollback, serr
 	})
-	wantDiskFullReason(t, "interactive DISK_FULL beats CountBound", err, reasons.DiskFull)
+	wantDiskFullReason(t, "interactive DISK_FULL beats Assert.resolve", err, reasons.DiskFull)
+
+	// Batch commit re-checks DISK_FULL when disk fills after step execution and before commit.
+	full.Store(false)
+	hookAdj.beforeCommit = func() { full.Store(true) }
+	_, err = execData(p, t, tenant.Key{}, fencetoken.Digest{}, nil, step("INSERT INTO t (id, v) VALUES (98, 98)"))
+	hookAdj.beforeCommit = nil
+	wantDiskFullReason(t, "batch commit after mid-batch disk fill", err, reasons.DiskFull)
 
 	// Interactive commit re-checks DISK_FULL when disk fills mid-transaction.
 	full.Store(false)
@@ -316,15 +606,4 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		return Commit, nil
 	})
 	wantDiskFullReason(t, "interactive commit after mid-tx disk fill", err, reasons.DiskFull)
-
-	// Confirm MatchControl classifies every control action exhaustively.
-	if got := controlDiskFullClass(controlPauseOutbox{}); got != bind.DiskFullAdmitClient {
-		t.Fatalf("PauseOutbox class = %v", got)
-	}
-	if got := controlDiskFullClass(controlResumeOutbox{}); got != bind.DiskFullRejectClient {
-		t.Fatalf("ResumeOutbox class = %v", got)
-	}
-	if got := controlDiskFullClass(controlDropOutbox{}); got != bind.DiskFullAdmitClient {
-		t.Fatalf("DropOutbox class = %v", got)
-	}
 }

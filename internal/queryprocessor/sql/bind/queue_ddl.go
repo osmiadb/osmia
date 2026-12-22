@@ -144,7 +144,7 @@ func (b ddlBinder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
 	def, nsName, err := queue(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{Kind: statements.DropQueue, Class: DiskFullAdmitCatalogDrop}, nil
+			return &Nothing{Kind: statements.DropQueue}, nil
 		}
 		return nil, err
 	}

@@ -54,9 +54,10 @@ import (
 // Target is present. keyspace.NoTenant is the Global Shard as a sender, and
 // the Streams and the Queues without TENANT KEY as a receiver.
 type DropTarget struct {
-	To     bool
-	Tenant keyspace.Tenant
-	Target opt.Val[ids.ObjectID]
+	To             bool
+	Tenant         keyspace.Tenant
+	Target         opt.Val[ids.ObjectID]
+	DiskFullPolicy commitrequest.DiskFullPolicy
 }
 
 // ShardDiscardCount is the number of the events that a DROP OUTBOX discarded
@@ -271,7 +272,7 @@ func (r *dropRun) commit(ctx context.Context, sh Shard, op commitrequest.StreamO
 			}
 			return err
 		},
-		DiskFullPolicy: commitrequest.DiskFullAdmitClient,
+		DiskFullPolicy: r.d.DiskFullPolicy,
 	})
 	if err != nil {
 		return commitrequest.Answer{}, r.failed(err)

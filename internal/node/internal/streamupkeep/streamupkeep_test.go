@@ -2,6 +2,7 @@ package streamupkeep
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -9,10 +10,13 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
@@ -24,13 +28,19 @@ import (
 
 type stubLeader struct {
 	answers  []commitrequest.Answer
+	errs     []error
+	policies []commitrequest.DiskFullPolicy
 	commits  int
 	released []logentry.Ticket
 }
 
-func (s *stubLeader) Commit(_ context.Context, _ commitrequest.Request) (commitrequest.Answer, error) {
+func (s *stubLeader) Commit(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	i := s.commits
 	s.commits++
+	s.policies = append(s.policies, req.DiskFullPolicy)
+	if i < len(s.errs) && s.errs[i] != nil {
+		return commitrequest.Answer{}, s.errs[i]
+	}
 	if i < len(s.answers) {
 		return s.answers[i], nil
 	}
@@ -128,7 +138,7 @@ func TestTransitionIsSingleShotOnAbortedAndBuildAgain(t *testing.T) {
 				r, sh := newTestRunner(t, clk, ex, m, leader)
 				r.transitions.done = map[Work]bool{}
 				w := Work{Kind: PromoteWork, ID: ids.ObjectID(42)}
-				err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 42}, w)
+				err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 42}, w, commitrequest.DiskFullRejectClient)
 				if err != nil {
 					t.Fatalf("Transition(%s) err = %v, want nil", tc.name, err)
 				}
@@ -161,7 +171,7 @@ func TestTransitionIsSingleShotOnAbortedAndBuildAgain(t *testing.T) {
 		r.transitions.done = map[Work]bool{}
 		wZero := Work{Kind: PromoteWork, ID: ids.ObjectID(43)}
 		sh.Leading = func() (shardcommit.Leader, error) { return leaderZero, nil }
-		if err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 43}, wZero); err != nil {
+		if err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 43}, wZero, commitrequest.DiskFullRejectClient); err != nil {
 			t.Fatalf("Transition zero LSN err = %v", err)
 		}
 		if !r.transitions.Finished(wZero) || len(leaderZero.released) != 0 {
@@ -175,7 +185,7 @@ func TestTransitionIsSingleShotOnAbortedAndBuildAgain(t *testing.T) {
 			{Kind: commitrequest.Committed, LSN: 9, Ticket: ticket},
 		}}
 		sh.Leading = func() (shardcommit.Leader, error) { return leaderLive, nil }
-		if err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 44}, wLive); err != nil {
+		if err := r.transition(t.Context(), sh, 1, commitrequest.StreamPromote{Stream: 44}, wLive, commitrequest.DiskFullRejectClient); err != nil {
 			t.Fatalf("Transition committed err = %v", err)
 		}
 		if r.transitions.Finished(wLive) {
@@ -183,6 +193,78 @@ func TestTransitionIsSingleShotOnAbortedAndBuildAgain(t *testing.T) {
 		}
 		if len(leaderLive.released) != 1 || leaderLive.released[0] != ticket {
 			t.Errorf("released = %v, want [%+v]", leaderLive.released, ticket)
+		}
+	})
+}
+
+func TestStreamPromoteDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex)
+		const (
+			promoteID ids.ObjectID = 77
+			expireID  ids.ObjectID = 78
+		)
+		entry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: clk.Now(),
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: streamkey.StreamShardSchedKey(promoteID, 100, 1), Value: []byte{1}},
+				logentry.TablePut{Key: streamkey.StreamShardAgeKey(expireID, 10, 1), Value: []byte{1}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, entry); err != nil {
+			t.Fatal(err)
+		}
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := v.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+
+		leader := &stubLeader{errs: []error{dberr.New(reasons.DiskFull, "mid-flight disk full")}}
+		r, sh := newTestRunner(t, clk, ex, m, leader)
+		r.transitions.Begin()
+		defsProm := []eventObject{{id: promoteID}}
+		ran, err := r.streamTransition(t.Context(), sh, v, defsProm, 200)
+		if err != nil || !ran {
+			t.Fatalf("streamTransition(promote DISK_FULL) = (%v, %v), want (true, nil)", ran, err)
+		}
+		if !r.transitions.Finished(Work{Kind: PromoteWork, ID: promoteID}) {
+			t.Fatal("StreamPromote on DISK_FULL did not finish work item")
+		}
+		if len(leader.policies) != 1 || leader.policies[0] != commitrequest.DiskFullRejectClient {
+			t.Fatalf("StreamPromote policies = %v, want [reject_client]", leader.policies)
+		}
+		// Calling again in the same pass must not hot-spin on the finished promote work item.
+		ran, err = r.streamTransition(t.Context(), sh, v, defsProm, 200)
+		if err != nil || ran || leader.commits != 1 {
+			t.Fatalf("second streamTransition(promote) = (%v, %v) commits=%d, want (false, nil) commits=1", ran, err, leader.commits)
+		}
+
+		// StreamExpire uses DiskFullAllowInternal and must NOT swallow DISK_FULL.
+		leaderExp := &stubLeader{errs: []error{dberr.New(reasons.DiskFull, "unexpected disk full")}}
+		sh.Leading = func() (shardcommit.Leader, error) { return leaderExp, nil }
+		r.transitions.Begin()
+		defsExp := []eventObject{{id: expireID, maxAge: opt.Some[ids.DurationMicros](50)}}
+		_, err = r.streamTransition(t.Context(), sh, v, defsExp, 200)
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.DiskFull {
+			t.Fatalf("streamTransition(expire DISK_FULL) = %v, want DISK_FULL error", err)
+		}
+		if len(leaderExp.policies) != 1 || leaderExp.policies[0] != commitrequest.DiskFullAllowInternal {
+			t.Fatalf("StreamExpire policies = %v, want [allow_internal]", leaderExp.policies)
 		}
 	})
 }

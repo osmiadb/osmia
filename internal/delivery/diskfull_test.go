@@ -73,6 +73,65 @@ func TestSubscriptionHoldAndResumeOnDiskFull(t *testing.T) {
 	})
 }
 
+func TestSubscriptionKeepsReadyWhenDiskFillsBetweenCheckAndCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var full atomic.Bool
+		var deliverCalls atomic.Int32
+		var firstShard ids.ShardID
+		var firstShardCalls atomic.Int32
+		sh := newFakeShards(t)
+		sh.commitFn = func(_ context.Context, shID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); ok {
+				n := deliverCalls.Add(1)
+				if n == 1 {
+					firstShard = shID
+					firstShardCalls.Add(1)
+					// Simulate disk filling strictly after step()'s s.diskFull()
+					// check returned false, causing Commit to return DISK_FULL.
+					full.Store(true)
+					return commitrequest.Answer{}, dberr.New(reasons.DiskFull, "disk full mid-flight")
+				}
+				if shID == firstShard {
+					firstShardCalls.Add(1)
+				}
+			}
+			return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+		}
+		ex := backgroundtest.New(t, clock.NewVirtual(clock.Real{}))
+		svc := New(Config{
+			Shards:        sh,
+			Executor:      ex,
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+			DiskFull:      full.Load,
+		})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := deliverCalls.Load(); got != 1 {
+			t.Fatalf("deliverCalls after mid-flight DISK_FULL = %d, want 1", got)
+		}
+
+		// Recovery must wake the exact shard whose ready bit stayed true.
+		full.Store(false)
+		svc.WakeAll()
+		ex.RunUntilQuiet()
+		if got := firstShardCalls.Load(); got != 2 {
+			t.Fatalf("firstShard %q calls after recovery WakeAll = %d, want 2 (ready bit was dropped)", firstShard, got)
+		}
+	})
+}
+
 func TestExtendPassesAdmitClientPolicyAndEmitsScene(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var gotPolicy commitrequest.DiskFullPolicy

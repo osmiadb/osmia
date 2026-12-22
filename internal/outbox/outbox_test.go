@@ -535,7 +535,7 @@ func TestDropRetriesEpochChangeAndMarksStartedOnCommit(t *testing.T) {
 			},
 		}
 		e := newFakeEngine(t, v, nil, nil, cm, pl, sh1, sh2)
-		counts, err := e.Drop(t.Context(), DropTarget{To: true, Tenant: keyspace.ForTenant(5, "x"), Target: opt.Some(ids.ObjectID(11))})
+		counts, err := e.Drop(t.Context(), DropTarget{To: true, Tenant: keyspace.ForTenant(5, "x"), Target: opt.Some(ids.ObjectID(11)), DiskFullPolicy: commitrequest.DiskFullAdmitClient})
 		if err != nil {
 			t.Fatalf("Drop = %v", err)
 		}
@@ -548,7 +548,7 @@ func TestDropRetriesEpochChangeAndMarksStartedOnCommit(t *testing.T) {
 		mu.Lock()
 		failAfter = true
 		mu.Unlock()
-		_, err = e.Drop(t.Context(), DropTarget{To: true, Tenant: keyspace.ForTenant(5, "x")})
+		_, err = e.Drop(t.Context(), DropTarget{To: true, Tenant: keyspace.ForTenant(5, "x"), DiskFullPolicy: commitrequest.DiskFullAdmitClient})
 		if de, ok := errorsAsDB(err); !ok || de != reasons.CommitResultUnknown {
 			t.Fatalf("Drop after commit failed with %v, want COMMIT_RESULT_UNKNOWN", err)
 		}

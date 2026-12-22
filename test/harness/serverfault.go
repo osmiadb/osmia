@@ -472,7 +472,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			want = events.DataCorrupted(dberr.Msg{}).Event()
 		}
 		stop.Want = want
-		sv := lifeViolations(i, check.CheckStop(stop, res.SpaceWindows))
+		sv := lifeViolations(i, check.CheckStop(stop, history.WindowsForLife(res.SpaceWindows, i)))
 		res.Violations = append(res.Violations, sv...)
 		if len(sv) == 0 && stop.Stopped {
 			for _, name := range stopScenes(Life{Want: want, Disk: life.disk, Flip: life.flip}) {

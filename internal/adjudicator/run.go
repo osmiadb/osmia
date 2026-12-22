@@ -50,8 +50,12 @@ type streamCache struct {
 	diskFull func() bool
 }
 
-func newStreamCache(floor logentry.LSN, maxBytes int64) streamCache {
-	return streamCache{cache: kvstage.NewCache(floor, maxBytes)}
+func newStreamCache(floor logentry.LSN, maxBytes int64, newID func() uuid.UUID, diskFull func() bool) streamCache {
+	return streamCache{
+		cache:    kvstage.NewCache(floor, maxBytes),
+		newID:    newID,
+		diskFull: diskFull,
+	}
 }
 
 // streamLoads holds what the decisions of one request need, and what preload

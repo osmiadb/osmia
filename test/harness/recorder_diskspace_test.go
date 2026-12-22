@@ -12,7 +12,7 @@ func TestRecorderDiskSpaceWindows(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 	r.add(history.Event{Op: 1})
-	idx := r.recordSpaceSet(history.DiskSpaceMark{
+	idx := r.recordSpaceSet(2, history.DiskSpaceMark{
 		ServerTime: t0,
 		SpaceGen:   1,
 		StopBytes:  100,
@@ -45,6 +45,9 @@ func TestRecorderDiskSpaceWindows(t *testing.T) {
 		t.Fatalf("len(diskSpaceWindows) = %d, want 1", len(ws))
 	}
 	w := ws[0]
+	if w.Life != 2 {
+		t.Fatalf("Life = %d, want 2", w.Life)
+	}
 	set, ok := w.SetMark.Get()
 	if !ok || set.At != 1 || set.SpaceGen != 1 || set.AvailBytes != 50 {
 		t.Fatalf("SetMark = (%+v, %v), want At=1 SpaceGen=1 AvailBytes=50", set, ok)

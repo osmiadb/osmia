@@ -49,7 +49,7 @@ func (b ddlBinder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	}
 	if found {
 		if s.IfNotExists {
-			return &Nothing{Kind: statements.CreateType, Class: DiskFullRejectClient}, nil
+			return &Nothing{Kind: statements.CreateType}, nil
 		}
 		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the type %s", schemaIdent(s.Name.Schema), fullID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType),
@@ -87,7 +87,7 @@ func (b ddlBinder) bindDropType(s *syntax.DropType) (Statement, error) {
 	nt, ns, nsName, err := nominalTypeDesc(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{Kind: statements.DropType, Class: DiskFullAdmitCatalogDrop}, nil
+			return &Nothing{Kind: statements.DropType}, nil
 		}
 		return nil, err
 	}

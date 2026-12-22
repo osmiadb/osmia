@@ -335,11 +335,13 @@ type batchRun struct {
 	// usesShared is true when a run detected that a statement in the batch
 	// references a SHARED table.
 	usesShared bool
+	// hasDDL is true when the batch is an ExecuteCatalogTx, and diskFull
+	// accumulates bound statement classifications across the batch.
+	hasDDL   bool
+	diskFull diskfull.TxSummary
 	// readOnly and dryRun are the ReadOnly and DryRun of the Batch, fence
 	// its Fence, and fenceCaller the lazy resolver for the validated caller
 	// identity of FENCE TENANT.
-	hasDDL           bool
-	diskFull         diskfull.TxSummary
 	readOnly, dryRun bool
 	fence            fencetoken.Digest
 	fenceCaller      func() (keyspace.FenceCaller, error)

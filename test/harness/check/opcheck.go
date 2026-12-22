@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
-	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
@@ -234,7 +233,7 @@ func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow) []histo
 		case got == committed:
 			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.Tx.ID, straddle, st.Change.ID, want))
 		case workload.NoAnswer(got):
-		case got == reasons.DiskFull.Reason() && diskfullcheck.PossiblyFull(windows, st.Tx.Invoked, st.Tx.Ended):
+		case got == reasons.DiskFull.Reason() && history.PossiblyFull(windows, st.Tx.Request.Life, st.Tx.Invoked, st.Tx.Ended):
 		default:
 			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.Tx.ID, straddle, st.Change.ID, got, want, strings.TrimSpace(st.Tx.Error)))
 		}
@@ -294,7 +293,7 @@ func checkPlanned(ops []history.Op, windows []history.DiskSpaceWindow) []history
 		case op.Outcome == history.Fail && hasFail && op.Reason == failsWith:
 		case op.Outcome == history.Fail && (workload.NoAnswer(op.Reason) || keptConflicting(op)):
 			broken[life] = true
-		case op.Outcome == history.Fail && op.Reason == reasons.DiskFull.Reason() && diskfullcheck.PossiblyFull(windows, op.Invoked, op.Ended):
+		case op.Outcome == history.Fail && op.Reason == reasons.DiskFull.Reason() && history.PossiblyFull(windows, life, op.Invoked, op.Ended):
 			broken[life] = true
 		case op.Outcome == history.Fail && oldDefinition[op.Reason]:
 			vs = append(vs, onlineViolation("SH-3", "operation %d of the worker of the changes, with the catalog version %q of the changes before it, which succeeded, failed with %s, an error of a definition before them: %s", op.ID, minCat, op.Reason, strings.TrimSpace(op.Error)))

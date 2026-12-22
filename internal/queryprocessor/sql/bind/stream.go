@@ -469,7 +469,7 @@ func (b ddlBinder) newObject(name *syntax.ObjectName, ifNotExists bool, objectTy
 // EXISTS, which n nil and no err say, and err otherwise.
 func nothingOr(n *newName, err error, kind statements.Kind) (Statement, error) {
 	if err == nil && n == nil {
-		return &Nothing{Kind: kind, Class: DiskFullRejectClient}, nil
+		return &Nothing{Kind: kind}, nil
 	}
 	return nil, err
 }
@@ -526,7 +526,7 @@ func (b ddlBinder) bindDropStream(s *syntax.DropStream) (Statement, error) {
 	def, nsName, err := stream(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{Kind: statements.DropStream, Class: DiskFullAdmitCatalogDrop}, nil
+			return &Nothing{Kind: statements.DropStream}, nil
 		}
 		return nil, err
 	}

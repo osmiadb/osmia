@@ -473,7 +473,7 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 		}
 		seeking := seekKey.IsSome()
 		if w := (streamupkeep.Work{Kind: streamupkeep.BackfillWork, ID: id}); !p.Finished(w) && (seeking || (c.Start != adjudicator.ConsumerStartLatest && (!found || !meta.BackfillDone))) && !r.isDiskFull() {
-			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w, p)
+			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w, p, commitrequest.DiskFullRejectClient)
 		}
 		if !found {
 			continue
@@ -507,16 +507,19 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 		}
 		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && !defectOn(defectConsumerColdStartIgnoresInflight)
 		if w := (streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}); !p.Finished(w) && (st.Due || due || coldInflight) {
-			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w, p)
+			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w, p, commitrequest.DiskFullAllowInternal)
 		}
 	}
 	return false, nil
 }
 
-func (r *Runner) consumerOp(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, w streamupkeep.Work, p *streamupkeep.Pass) error {
-	ans, err := r.CommitOf(ctx, shardID, op, keyspace.NoTenant(), commitrequest.DiskFullAllowInternal)
-	if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.DiskFull {
-		return nil
+func (r *Runner) consumerOp(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, w streamupkeep.Work, p *streamupkeep.Pass, policy commitrequest.DiskFullPolicy) error {
+	ans, err := r.CommitOf(ctx, shardID, op, keyspace.NoTenant(), policy)
+	if policy == commitrequest.DiskFullRejectClient {
+		if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.DiskFull {
+			p.Finish(w)
+			return nil
+		}
 	}
 	if err != nil {
 		return err
@@ -576,9 +579,6 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 func (r *Runner) fireSchedule(ctx context.Context, shardID ids.ShardID, id ids.ObjectID, w streamupkeep.Work, p *streamupkeep.Pass) error {
 	p.Finish(w)
 	ans, err := r.CommitOf(ctx, shardID, commitrequest.ScheduleFire{Schedule: id}, keyspace.NoTenant(), commitrequest.DiskFullAllowInternal)
-	if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.DiskFull {
-		return nil
-	}
 	if err != nil {
 		return err
 	}

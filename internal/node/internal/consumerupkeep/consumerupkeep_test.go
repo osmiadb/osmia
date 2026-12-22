@@ -14,10 +14,13 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -25,13 +28,19 @@ import (
 )
 
 type stubLeader struct {
-	answers []commitrequest.Answer
-	commits int
+	answers  []commitrequest.Answer
+	errs     []error
+	policies []commitrequest.DiskFullPolicy
+	commits  int
 }
 
-func (s *stubLeader) Commit(_ context.Context, _ commitrequest.Request) (commitrequest.Answer, error) {
+func (s *stubLeader) Commit(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	i := s.commits
 	s.commits++
+	s.policies = append(s.policies, req.DiskFullPolicy)
+	if i < len(s.errs) && s.errs[i] != nil {
+		return commitrequest.Answer{}, s.errs[i]
+	}
 	if i < len(s.answers) {
 		return s.answers[i], nil
 	}
@@ -192,6 +201,143 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 		}
 		if _, err := r.RunSchedules(t.Context(), sh, v, 0, &streamupkeep.Pass{}); err == nil {
 			t.Error("RunSchedules(meta) returned nil error, want error for unknown shard")
+		}
+	})
+}
+
+func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex)
+		const (
+			streamID   ids.ObjectID = 10
+			consumerID ids.ObjectID = 11
+		)
+		metaRaw := consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardDeliveringCount: 0, BackfillDone: false})
+		pubName, err := catalog.EncodeNameTarget(catalog.NameTarget{ID: catalog.PublicID, Kind: catalog.KindNamespace})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stWithCons := catalog.NewStream(streamID)
+		stWithCons.Consumers = []catalog.AttachedConsumer{{ID: consumerID, Namespace: catalog.PublicID, Schema: catalog.PublicName, Name: "c"}}
+		streamWithCons, err := catalog.EncodeDescriptor(stWithCons)
+		if err != nil {
+			t.Fatal(err)
+		}
+		streamName, err := catalog.EncodeNameTarget(catalog.NameTarget{ID: streamID, Kind: catalog.KindStream})
+		if err != nil {
+			t.Fatal(err)
+		}
+		consDesc, err := catalog.EncodeDescriptor(&catalog.Consumer{
+			ID:                   consumerID,
+			Stream:               streamID,
+			StreamSchema:         catalog.PublicName,
+			StreamName:           "s",
+			Start:                catalog.StartEarliest{},
+			DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime:     clk.Now(),
+			CatalogVersion: 1,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
+				logentry.TablePut{Key: keyspace.NameKey(catalog.PublicID, "s"), Value: streamName},
+				logentry.TablePut{Key: catalog.DescriptorKey(streamID), Value: streamWithCons},
+				logentry.TablePut{Key: catalog.DescriptorKey(consumerID), Value: consDesc},
+				logentry.TablePut{Key: consumerkey.ConsumerShardMetaKey(consumerID), Value: metaRaw},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, entry); err != nil {
+			t.Fatal(err)
+		}
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := v.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+
+		leader := &stubLeader{errs: []error{dberr.New(reasons.DiskFull, "mid-flight disk full")}}
+		r := New(Config{
+			DataShards: []Shard{{
+				ID:                 ids.ShardID("global"),
+				IsGlobal:           true,
+				Machine:            m,
+				CommittedLSN:       func() logentry.LSN { return 1 },
+				CatalogVersion:     func() logentry.LSN { return 1 },
+				Leading:            func() (shardcommit.Leader, error) { return leader, nil },
+				ConsumerState:      nil,
+				WaitCatalogApplied: func(context.Context) error { return nil },
+			}},
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       func() bool { return false },
+		})
+		sh := streamupkeep.Shard{
+			ID:           ids.ShardID("global"),
+			IsGlobal:     true,
+			Machine:      m,
+			CommittedLSN: nil,
+			Leading:      nil,
+			LeaderTime:   nil,
+			HasLeader:    nil,
+			WaitApplied:  nil,
+		}
+		var pass streamupkeep.Pass
+		pass.Begin()
+		ran, err := r.RunConsumers(t.Context(), sh, v, 0, &pass)
+		if err != nil || !ran {
+			t.Fatalf("RunConsumers(backfill DISK_FULL) = (%v, %v), want (true, nil)", ran, err)
+		}
+		if len(leader.policies) != 1 || leader.policies[0] != commitrequest.DiskFullRejectClient {
+			t.Fatalf("ConsumerBackfill policies = %v, want [reject_client]", leader.policies)
+		}
+		// Calling again in the same pass must not hot-spin on the finished backfill work item.
+		ran, err = r.RunConsumers(t.Context(), sh, v, 0, &pass)
+		if err != nil || ran || leader.commits != 1 {
+			t.Fatalf("second RunConsumers in same pass = (%v, %v) commits=%d, want (false, nil) commits=1", ran, err, leader.commits)
+		}
+
+		// ConsumerExpire uses DiskFullAllowInternal and must NOT swallow DISK_FULL.
+		leaderExp := &stubLeader{errs: []error{dberr.New(reasons.DiskFull, "unexpected disk full")}}
+		rExp := New(Config{
+			DataShards: []Shard{{
+				ID:                 ids.ShardID("global"),
+				IsGlobal:           true,
+				Machine:            m,
+				CommittedLSN:       func() logentry.LSN { return 1 },
+				CatalogVersion:     func() logentry.LSN { return 1 },
+				Leading:            func() (shardcommit.Leader, error) { return leaderExp, nil },
+				ConsumerState:      nil,
+				WaitCatalogApplied: func(context.Context) error { return nil },
+			}},
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       func() bool { return false },
+		})
+		var passExp streamupkeep.Pass
+		err = rExp.consumerOp(t.Context(), ids.ShardID("global"), commitrequest.ConsumerExpire{Stream: streamID, Consumer: consumerID}, streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: consumerID}, &passExp, commitrequest.DiskFullAllowInternal)
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.DiskFull {
+			t.Fatalf("ConsumerExpire on DISK_FULL = %v, want DISK_FULL error", err)
+		}
+		if len(leaderExp.policies) != 1 || leaderExp.policies[0] != commitrequest.DiskFullAllowInternal {
+			t.Fatalf("ConsumerExpire policies = %v, want [allow_internal]", leaderExp.policies)
 		}
 	})
 }

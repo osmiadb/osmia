@@ -37,6 +37,18 @@ func TestDiskFullAdmissionAndRecovery(t *testing.T) {
 	}); out.code != 0 {
 		t.Fatalf("seed EMIT: %s", out)
 	}
+	// Seed pending outbox events while paused so DROP OUTBOX runs under DISK_FULL.
+	if out := cl.control(t, &osmiav1.ControlRequest{Sql: "PAUSE OUTBOX"}); out.code != 0 {
+		t.Fatalf("seed PAUSE OUTBOX: %s", out)
+	}
+	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{
+			sqlStep("EMIT ASYNC INTO s (id) VALUES (10)"),
+			sqlStep("EMIT ASYNC INTO s (id) VALUES (11)"),
+		},
+	}); out.code != 0 {
+		t.Fatalf("seed EMIT ASYNC: %s", out)
+	}
 
 	// Consume one event so we have an active receipt to Extend during DISK_FULL.
 	cs := cl.consume(t, "c")
@@ -84,12 +96,16 @@ func TestDiskFullAdmissionAndRecovery(t *testing.T) {
 		t.Errorf("ALTER TABLE DROP INDEX during DISK_FULL: %s, want DISK_FULL", out)
 	}
 
-	// Control: PAUSE admitted, RESUME (including no-op) rejected.
+	// Control: PAUSE admitted, RESUME (including no-op) rejected, DROP OUTBOX admitted.
 	if out := cl.control(t, &osmiav1.ControlRequest{Sql: "PAUSE OUTBOX"}); out.code != 0 {
 		t.Errorf("PAUSE OUTBOX during DISK_FULL failed: %s", out)
 	}
 	if out := cl.control(t, &osmiav1.ControlRequest{Sql: "RESUME OUTBOX"}); out.reason != "DISK_FULL" {
 		t.Errorf("RESUME OUTBOX during DISK_FULL: %s, want DISK_FULL", out)
+	}
+	dropRes, dropErr := cl.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: "DROP OUTBOX FROM GLOBAL"})
+	if dropOut := record(t, "Control", dropRes, dropErr); dropOut.code != 0 || dropRes.GetCount() != 2 {
+		t.Errorf("DROP OUTBOX FROM GLOBAL during DISK_FULL = (%s, count=%d), want (ok, count=2)", dropOut, dropRes.GetCount())
 	}
 
 	// Extend stays admitted during DISK_FULL.

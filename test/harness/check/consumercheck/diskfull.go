@@ -1,7 +1,6 @@
 package consumercheck
 
 import (
-	"math"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -11,9 +10,6 @@ import (
 // CheckDiskFull validates Control, Extend, and delivery records against
 // life-scoped DiskSpaceWindow marks.
 func CheckDiskFull(env Env, windows []history.DiskSpaceWindow) {
-	if len(windows) == 0 {
-		return
-	}
 	for _, rc := range env.Consumes {
 		switch rc.Kind {
 		case history.ConsumeControl:
@@ -24,9 +20,11 @@ func CheckDiskFull(env Env, windows []history.DiskSpaceWindow) {
 			if rc.Control.Reason == reasons.DiskFull.Reason() {
 				if !isResume {
 					env.Findings.AddViolation("OP-2", "control %s %s on %s was unexpectedly rejected with DISK_FULL", rc.Control.Action, rc.Control.Kind, rc.Consumer)
-				} else if !possiblyFull(windows, rc.Control.Invoked, rc.At) {
-					env.Findings.AddViolation("OP-2", "control RESUME %s on %s returned DISK_FULL outside any DiskSpaceWindow [%d, %d]", rc.Control.Kind, rc.Consumer, rc.Control.Invoked, rc.At)
+				} else if !history.PossiblyFull(windows, rc.Life, rc.Control.Invoked, rc.At) {
+					env.Findings.AddViolation("OP-2", "control RESUME %s on %s returned DISK_FULL outside any DiskSpaceWindow [%d, %d] in life %d", rc.Control.Kind, rc.Consumer, rc.Control.Invoked, rc.At, rc.Life)
 				}
+			} else if isResume && rc.Control.Outcome == history.OK && history.DefinitelyFull(windows, rc.Life, rc.Control.Invoked, rc.At) {
+				env.Findings.AddViolation("OP-2", "control RESUME %s on %s succeeded inside acknowledged DiskSpaceWindow [%d, %d] in life %d", rc.Control.Kind, rc.Consumer, rc.Control.Invoked, rc.At, rc.Life)
 			}
 		case history.ConsumeSettle:
 			if rc.Settle == nil {
@@ -40,23 +38,4 @@ func CheckDiskFull(env Env, windows []history.DiskSpaceWindow) {
 			}
 		}
 	}
-}
-
-func possiblyFull(windows []history.DiskSpaceWindow, startAt, endAt int) bool {
-	for _, w := range windows {
-		lo := 0
-		if m, ok := w.SetMark.Get(); ok {
-			lo = m.At
-		} else {
-			continue
-		}
-		hi := math.MaxInt
-		if m, ok := w.ClearAckMark.Get(); ok {
-			hi = m.At
-		}
-		if endAt >= lo && startAt <= hi {
-			return true
-		}
-	}
-	return false
 }

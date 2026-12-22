@@ -163,7 +163,7 @@ func (b ddlBinder) bindDropSchedule(s *syntax.DropSchedule) (Statement, error) {
 	def, ns, nsName, err := schedule(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{Kind: statements.DropSchedule, Class: DiskFullAdmitCatalogDrop}, nil
+			return &Nothing{Kind: statements.DropSchedule}, nil
 		}
 		return nil, err
 	}

@@ -171,12 +171,12 @@ func (r *recorder) err() error {
 	return r.sinkErr
 }
 
-// recordSpaceMark appends or updates the latest DiskSpaceWindow mark under r.mu.
-func (r *recorder) recordSpaceSet(mark history.DiskSpaceMark) int {
+// recordSpaceSet appends a new life-scoped DiskSpaceWindow under r.mu.
+func (r *recorder) recordSpaceSet(life int, mark history.DiskSpaceMark) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	mark.At = len(r.events)
-	r.spaceWindows = append(r.spaceWindows, history.DiskSpaceWindow{SetMark: opt.Some(mark)})
+	r.spaceWindows = append(r.spaceWindows, history.DiskSpaceWindow{Life: life, SetMark: opt.Some(mark)})
 	return len(r.spaceWindows) - 1
 }
 

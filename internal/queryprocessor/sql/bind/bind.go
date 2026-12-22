@@ -449,12 +449,10 @@ type DropType struct {
 
 // Nothing is a statement that changes nothing and returns nothing: CREATE ...
 // IF NOT EXISTS of a name that already exists, or DROP ... IF EXISTS of an
-// object that does not exist. Kind and Class preserve the originating
-// statement identity so admission checks distinguish no-op CREATE from no-op
-// DROP.
+// object that does not exist. Kind preserves the originating statement
+// identity so ClassifyStatement derives its DiskFullClass directly from Kind.
 type Nothing struct {
-	Kind  statements.Kind
-	Class DiskFullClass
+	Kind statements.Kind
 }
 
 func (*TruncateTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}

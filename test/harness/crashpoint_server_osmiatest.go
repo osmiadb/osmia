@@ -21,6 +21,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -66,7 +67,7 @@ const crashDataDir = "/data"
 // TABLE worker, so that the recording stays short while sweeping the stores
 // and DDL.
 func crashTxLoad(s Seed) workload.TxLoad {
-	return newCrashTxLoad(s)
+	return newCrashTxLoad(s, sqlmodel.DefaultTenantLayout())
 }
 
 // recordingDisk returns a disk in memory that records each write and each
@@ -374,7 +375,7 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 	defer func() { err = errors.Join(err, conn.Close()) }()
 	m := &marks{conn: conn}
 	rec.mark = m.mark
-	plan, tailOps := newCrashTxLoadWithTail(s)
+	plan, tailOps := newCrashTxLoadWithTail(s, sqlmodel.DefaultTenantLayout())
 	driver := len(plan.Workers)
 	if err := sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver, plan.Setup, rec); err != nil {
 		return nil, nil, err
@@ -402,7 +403,7 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 		// The crash points are at the operations of the disk that the load
 		// made, whether a compaction ran or not, so the scenario goes on
 		// when the drive is stuck.
-		err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+1, []workload.TxOp{streamCompactTruncateOp()}, rec)
+		err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+1, []workload.TxOp{streamCompactTruncateOp(sqlmodel.DefaultTenantLayout())}, rec)
 		if err == nil {
 			cMarks, _, err = driveCompactStreamConsumerMarked(ctx, addr, authIdentity{}, 0, driver+1, rec)
 		}

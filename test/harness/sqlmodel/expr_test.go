@@ -220,7 +220,7 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 			var got string
 			var fe *sqlmodel.FailError
 			switch {
@@ -296,7 +296,7 @@ func TestArrayEqualityUsesThreeValuedLogic(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 			if err != nil {
 				t.Fatal(err)
 			}

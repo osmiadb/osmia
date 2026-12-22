@@ -742,7 +742,7 @@ func (spec ReadSpec) Run(m ModelView, src Source, tn string, params []history.Va
 	if err != nil {
 		return nil, err
 	}
-	return sqlmodel.NewTx(st, tn, sqlmodel.TxOptions{Layout: m.TenantLayout()}).Run(b)
+	return sqlmodel.NewTx(st, tn, m.TenantLayout(), sqlmodel.TxOptions{}).Run(b)
 }
 
 // Page runs the paginated query with params for tenant tn on src.
@@ -755,7 +755,7 @@ func (spec ReadSpec) Page(m ModelView, src Source, tn string, params []history.V
 	if err != nil {
 		return nil, err
 	}
-	return sqlmodel.NewTx(st, tn, sqlmodel.TxOptions{Layout: m.TenantLayout()}).Page(b)
+	return sqlmodel.NewTx(st, tn, m.TenantLayout(), sqlmodel.TxOptions{}).Page(b)
 }
 
 // QueryTables calls add with the name of each table that q reads.

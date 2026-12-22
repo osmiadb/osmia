@@ -94,7 +94,7 @@ func TestDoUpdateAutoIncrementAndFloorInteractions(t *testing.T) {
 			t.Fatal(err)
 		}
 		seq := int64(1)
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
 			Number: func(_ *catalog.Table, _ int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
 				seq++
 				return i64(seq), true, nil
@@ -116,7 +116,7 @@ func TestDoUpdateAutoIncrementAndFloorInteractions(t *testing.T) {
 			t.Fatal(err)
 		}
 		seq := int64(1)
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
 			Number: func(_ *catalog.Table, _ int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
 				seq++
 				return i64(seq), true, nil
@@ -147,7 +147,7 @@ func TestDoUpdateAutoIncrementAndFloorInteractions(t *testing.T) {
 		if err := st.Put(idAutoSeq, []sqlmodel.Value{str("u1"), i64(1), i64(1)}); err != nil {
 			t.Fatal(err)
 		}
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 		if _, err := exec(t, tx, st, "INSERT INTO seqs (k) VALUES ('u1'), ('i1') ON CONFLICT (k) DO UPDATE SET n = $p1", i64(math.MaxInt64)); failsOf(err)&sqlmodel.FailRange == 0 {
 			t.Fatalf("DO UPDATE to MaxInt64 followed by auto insert = %v, want VALUE_OUT_OF_RANGE", err)
 		}
@@ -161,7 +161,7 @@ func TestDoUpdateAutoIncrementAndFloorInteractions(t *testing.T) {
 		if err := st.Put(idAutoSeq, []sqlmodel.Value{str("u1"), history.Uint64Value(1), i64(1)}); err != nil {
 			t.Fatal(err)
 		}
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 		if _, err := exec(t, tx, st, "INSERT INTO seqs (k) VALUES ('u1'), ('i1') ON CONFLICT (k) DO UPDATE SET n = $p1", history.Uint64Value(math.MaxUint64)); failsOf(err)&sqlmodel.FailRange == 0 {
 			t.Fatalf("UINT64 DO UPDATE to MaxUint64 followed by auto insert = %v, want VALUE_OUT_OF_RANGE", err)
 		}
@@ -172,7 +172,7 @@ func TestDoUpdateAutoIncrementAndFloorInteractions(t *testing.T) {
 		if err := st.Put(idAutoSeq, []sqlmodel.Value{str("u1"), i64(1), i64(1)}); err != nil {
 			t.Fatal(err)
 		}
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 		if _, err := exec(t, tx, st, "UPDATE seqs SET n = $p1 WHERE k = 'u1'", i64(math.MaxInt64)); err != nil {
 			t.Fatalf("UPDATE to MaxInt64: %v", err)
 		}
@@ -187,7 +187,7 @@ func TestDoUpdateAutoIncrementAndFloorInteractions(t *testing.T) {
 			t.Fatal(err)
 		}
 		seq := int64(0)
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
 			Number: func(_ *catalog.Table, _ int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
 				seq++
 				return i64(seq), true, nil
@@ -214,7 +214,7 @@ func TestDoUpdateAutoIncrementAndFloorInteractions(t *testing.T) {
 		if err := st.Put(idAutoSeq, []sqlmodel.Value{str("u1"), i64(1), i64(1)}); err != nil {
 			t.Fatal(err)
 		}
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 		res, err := exec(t, tx, st, "INSERT INTO seqs (k, n) VALUES ('u1', 1) ON CONFLICT (n) DO UPDATE SET n = 42 RETURNING k, n")
 		if err != nil {
 			t.Fatalf("DO UPDATE moving UNIQUE col: %v", err)
@@ -233,7 +233,7 @@ func TestDoUpdateOptionalAssignmentsAndWhere(t *testing.T) {
 	}
 
 	// All OPTIONAL assignments omitted: matched=1, changed=0, zero writes, RETURNING old row.
-	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	res, err := exec(t, tx, st,
 		"INSERT INTO w (k, x) VALUES ($p1, $p2) ON CONFLICT (k) DO UPDATE SET OPTIONAL x = $p3, OPTIONAL n = $p4 RETURNING k, x, n",
 		i64(1), i64(99), om, om)
@@ -360,7 +360,7 @@ func TestOrderByExpressionOutsideSelectList(t *testing.T) {
 	snap := snapshot(t)
 	st := state(t, snap)
 	b := must(sqlmodel.Bind(snap, parse(t, "SELECT v FROM t ORDER BY k + 1 DESC"), nil))
-	res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+	res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -372,7 +372,7 @@ func TestOrderByExpressionOutsideSelectList(t *testing.T) {
 
 func TestEmptyMapLiteralInTypedContexts(t *testing.T) {
 	st := mapDocsState(t)
-	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	i64, str := history.Int64Value, history.StringValue
 	stA := history.StructValue(str("a"), history.MapValue())
 	stB := history.StructValue(str("b"), history.MapValue(history.MapEntry{Key: str("y"), Value: i64(9)}))
@@ -494,7 +494,7 @@ func TestCastNominalType(t *testing.T) {
 	if err := st.Put(403, []sqlmodel.Value{history.Int64Value(2), history.StringValue("BAD TENANT!")}); err != nil {
 		t.Fatal(err)
 	}
-	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	res, err := exec(t, tx, st, "SELECT CAST(s AS h_tenant) AS g FROM nc WHERE k = 1")
 	if err != nil {
 		t.Fatalf("valid CAST to h_tenant: %v", err)
@@ -562,7 +562,7 @@ func TestMultiAutoIncrementFloorsAndGapCounting(t *testing.T) {
 
 	t.Run("explicit column B raises floor even when column A is numbered", func(t *testing.T) {
 		st := twoAutoState(t)
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 		if _, err := exec(t, tx, st, "INSERT INTO two (k, b) VALUES ('x', $p1)", i64(math.MaxInt64)); err != nil {
 			t.Fatalf("insert explicit MaxInt64 on b: %v", err)
 		}
@@ -575,7 +575,7 @@ func TestMultiAutoIncrementFloorsAndGapCounting(t *testing.T) {
 		st := twoAutoState(t)
 		seqA, seqB := int64(10), int64(10)
 		var unusedCols []int
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
 			Number: func(_ *catalog.Table, pos int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
 				if pos == 1 {
 					seqA++
@@ -630,7 +630,7 @@ func TestNumberBelowRaisedFloorFlagsWrong(t *testing.T) {
 
 	t.Run("cross-statement plain INSERT equal to tx floor", func(t *testing.T) {
 		st := twoAutoState(t)
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
 			Number: func(_ *catalog.Table, pos int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
 				if pos == 1 {
 					return i64(10), true, nil
@@ -655,7 +655,7 @@ func TestNumberBelowRaisedFloorFlagsWrong(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls := 0
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
 			Number: func(_ *catalog.Table, _ int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
 				calls++
 				if calls == 1 {
@@ -678,7 +678,7 @@ func TestNumberBelowRaisedFloorFlagsWrong(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls := 0
-		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{
+		tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
 			Number: func(_ *catalog.Table, pos int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
 				if pos == 1 {
 					calls++
@@ -863,7 +863,7 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Bind failed: %v", err)
 			}
-			_, err = sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			_, err = sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 			if failsOf(err)&tc.want == 0 {
 				t.Fatalf("Run = %v, want %s", err, tc.want)
 			}
@@ -897,7 +897,7 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 			if got := b.Columns()[0].Type.Kind(); got != tc.want {
 				t.Fatalf("column kind = %s, want %s", got, tc.want)
 			}
-			if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); !sqlmodel.NotRun(err) {
+			if _, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b); !sqlmodel.NotRun(err) {
 				t.Fatalf("Run = %v, want NotRunForm", err)
 			}
 		})
@@ -910,7 +910,7 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 	if got := tbBind.Columns()[0].Type.Kind(); got != types.Timestamp {
 		t.Fatalf("time_bucket column kind = %s, want TIMESTAMP", got)
 	}
-	if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(tbBind); failsOf(err)&sqlmodel.FailInvalid == 0 {
+	if _, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(tbBind); failsOf(err)&sqlmodel.FailInvalid == 0 {
 		t.Fatalf("Run negative time_bucket = %v, want %s", err, sqlmodel.FailInvalid)
 	}
 }

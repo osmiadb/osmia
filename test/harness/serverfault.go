@@ -707,7 +707,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}
 	}
 	if life.compactStream && !l.exited(p) {
-		if err := sendAll(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{streamCompactTruncateOp()}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, l.auth, 0, l.driver(), []workload.TxOp{streamCompactTruncateOp(l.layout)}, l.rec); err != nil {
 			return 0, err
 		}
 		stuck, err := driveCompactStreamConsumer(ctx, p.addr, l.auth, 0, l.driver()+1, l.rec)

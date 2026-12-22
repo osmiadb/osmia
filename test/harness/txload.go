@@ -41,16 +41,16 @@ import (
 // seg 1 under smallSegmentSize) and a surviving scheduled event, PURGE
 // TENANT, CREATE/EMIT/DROP STREAM, and online ALTER TABLE (tenanted and DROP
 // COLUMN straddle).
-func newCrashTxLoad(seed Seed) workload.TxLoad {
-	l, _ := newCrashTxLoadWithTail(seed)
+func newCrashTxLoad(seed Seed, layout sqlmodel.TenantLayout) workload.TxLoad {
+	l, _ := newCrashTxLoadWithTail(seed, layout)
 	return l
 }
 
 // newCrashTxLoadWithTail builds the crash load together with sequential tail
 // operations (CREATE/EMIT/DROP STREAM followed by a tenant-shard write that
 // pushes Meta's checkpoint ahead of shard_0 without syncing shard_0).
-func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
-	l, p := workload.NewTxLoadWithPlanner(uint64(seed), sqlmodel.DefaultTenantLayout())
+func newCrashTxLoadWithTail(seed Seed, layout sqlmodel.TenantLayout) (workload.TxLoad, []workload.TxOp) {
+	l, p := workload.NewTxLoadWithPlanner(uint64(seed), layout)
 	rng := seed.Rand(workload.StreamAlterPlan + 1)
 	modes := seed.Rand(workload.StreamSendModes + 99)
 
@@ -113,7 +113,7 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 		Payload: []byte(workload.EventTag(wqMarker, 5) + "crash-sched"),
 		Vis:     workload.Visibility{Kind: workload.VisAfter, After: 5 * time.Second},
 	})
-	w0Tenant, truncated := compactTenant, compactTruncatedTenant()
+	w0Tenant, truncated := compactTenant, compactTruncatedTenant(layout)
 	truncatedSteps, _ := p.EmitSteps(truncated, wqEvents[:2])
 	wqSteps, _ := p.EmitSteps(w0Tenant, wqEvents[2:])
 	crashEmit := workload.ExecuteTxOp("", p.Marked([]history.Step{{
@@ -151,7 +151,7 @@ func newCrashTxLoadWithTail(seed Seed) (workload.TxLoad, []workload.TxOp) {
 			{SQL: "INSERT INTO " + workload.CcTable + " (id, a, b, c, w) VALUES ($p1, 0, NULL, 0, $p2)", Params: []history.Value{p.NewKey(1), p.Writer()}},
 		})...),
 	)
-	purgeTn := workload.TenantOnShardOf(sqlmodel.DefaultTenantLayout(), tn, "crash-purge-tenant")
+	purgeTn := workload.TenantOnShardOf(layout, tn, "crash-purge-tenant")
 	w1.Ops = append(w1.Ops,
 		workload.ExecuteTxOp(purgeTn, p.MarkedIn(purgeTn, []history.Step{p.HotRows(p.TenantTables[0], purgeTn)})...),
 		workload.ExecuteTxOp(purgeTn, p.MarkedIn(purgeTn, []history.Step{{SQL: "PURGE TENANT"}})...),

@@ -230,7 +230,7 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 	_ = stSeq.Put(1, []sqlmodel.Value{history.StringValue("u1"), history.Int64Value(1), history.Int64Value(10)})
 	engineNums := []int64{3, resMixed[0].Rows[1][1].AsInt64()}
 	numIdx := 0
-	txSeq := sqlmodel.NewTx(stSeq, "", sqlmodel.TxOptions{
+	txSeq := sqlmodel.NewTx(stSeq, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
 		Number: func(_ *catalog.Table, _ int, _ []sqlmodel.Value) (sqlmodel.Value, bool, error) {
 			v := engineNums[numIdx]
 			numIdx++
@@ -271,7 +271,7 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlmodel.Bind optional DO UPDATE: %v", err)
 	}
-	mOpt, err := sqlmodel.NewTx(stSeq, "", sqlmodel.TxOptions{}).Run(bOpt)
+	mOpt, err := sqlmodel.NewTx(stSeq, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(bOpt)
 	if err != nil {
 		t.Fatalf("sqlmodel.Run optional DO UPDATE: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlmodel.Bind ORDER BY expr: %v", err)
 	}
-	mOrd, err := sqlmodel.NewTx(stDoc, "", sqlmodel.TxOptions{}).Run(bOrd)
+	mOrd, err := sqlmodel.NewTx(stDoc, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(bOrd)
 	if err != nil {
 		t.Fatalf("sqlmodel.Run ORDER BY expr: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlmodel.Bind empty MAP[]: %v", err)
 	}
-	mMap, err := sqlmodel.NewTx(stDoc, "", sqlmodel.TxOptions{}).Run(bMap)
+	mMap, err := sqlmodel.NewTx(stDoc, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(bMap)
 	if err != nil {
 		t.Fatalf("sqlmodel.Run empty MAP[]: %v", err)
 	}

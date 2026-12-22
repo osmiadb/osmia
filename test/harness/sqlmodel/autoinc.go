@@ -105,7 +105,7 @@ func mergeFloors(dst, src map[Counter]uint64) {
 // floor.
 func (tx *Tx) nextNumber(t *catalog.Table, pos int, row []Value, stmtFloors map[Counter]uint64) (Value, error) {
 	col := t.Columns[pos]
-	c := tx.opts.Layout.counterOf(t, pos, row)
+	c := tx.layout.counterOf(t, pos, row)
 	floor := max(tx.floors[c], stmtFloors[c])
 	limit := counterLimit(col)
 	if floor >= limit {

@@ -70,7 +70,7 @@ func TestOrderByKeepsTheFailureOfItsValues(t *testing.T) {
 		"SELECT k FROM t ORDER BY k / 0 DESC LIMIT 2",
 	} {
 		b := must(sqlmodel.Bind(snap, parse(t, sql), nil))
-		res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+		res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 		var fe *sqlmodel.FailError
 		if !errors.As(err, &fe) || fe.Fails&sqlmodel.FailZero == 0 {
 			t.Errorf("Run %q = %+v, %v, want a failure of a division by zero", sql, res, err)
@@ -176,7 +176,7 @@ func TestADroppedFieldAfterAFoldOrAProjectionIsAMissingName(t *testing.T) {
 			if text, err := sqlmodel.Unparse(b, tc.cur); !sqlmodel.MissingName(err) {
 				t.Errorf("%s: Unparse %q = %q, %v, want an error of a missing name", tc.name, sql, text, err)
 			}
-			if res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); !sqlmodel.MissingName(err) {
+			if res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b); !sqlmodel.MissingName(err) {
 				t.Errorf("%s: Run %q = %+v, %v, want an error of a missing name", tc.name, sql, res, err)
 			}
 		}

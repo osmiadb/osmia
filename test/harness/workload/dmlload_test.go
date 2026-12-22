@@ -153,7 +153,7 @@ func TestDMLBlindspotOpsEvaluateInSQLModel(t *testing.T) {
 	var sawSwitchRefusal, sawPartialOptRefusal, sawOrderExpr, sawEmptyMap, sawAutoInc, sawOptDoUpd int
 	for gi, w := range isolated.Workers {
 		for oi, op := range w.Ops {
-			tx := sqlmodel.NewTx(st, op.Tenant, sqlmodel.TxOptions{})
+			tx := sqlmodel.NewTx(st, op.Tenant, sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 			for si, step := range op.Steps() {
 				parsed, perr := syntax.Parse(step.SQL)
 				if perr != nil {

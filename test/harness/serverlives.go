@@ -81,7 +81,7 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 	}
 	plan := workload.NewTxLoad(uint64(run.seed), layout)
 	if len(run.lives) > 0 && run.lives[0].compactLoad {
-		plan = newCrashTxLoad(run.seed)
+		plan = newCrashTxLoad(run.seed, layout)
 	}
 	if run.script != nil {
 		var p *workload.Planner

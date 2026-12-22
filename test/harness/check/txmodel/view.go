@@ -318,7 +318,7 @@ func orderExprMatches(view checkcore.ModelView, src checkcore.Source, spec check
 	if err != nil {
 		return false, err
 	}
-	keyRes, err := sqlmodel.NewTx(st, tenant, sqlmodel.TxOptions{Layout: view.TenantLayout()}).Run(bound)
+	keyRes, err := sqlmodel.NewTx(st, tenant, view.TenantLayout(), sqlmodel.TxOptions{}).Run(bound)
 	if sqlmodel.MissingName(err) {
 		return false, nil
 	}

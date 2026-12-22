@@ -162,7 +162,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 				t.Errorf("seed %d: the load has %d combined requests of the way %d, want %d", seed, modes[mode], mode, want)
 			}
 		}
-		crash := newCrashTxLoad(seed)
+		crash := newCrashTxLoad(seed, sqlmodel.DefaultTenantLayout())
 		keyed := 0
 		for _, w := range crash.Workers {
 			for _, op := range w.Ops {

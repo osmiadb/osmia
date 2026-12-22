@@ -65,8 +65,8 @@ const compactTenant = "compact-a"
 
 // compactTruncatedTenant returns the tenant of the events of the first
 // segment of cwWorkStream that streamCompactTruncateOp deletes.
-func compactTruncatedTenant() string {
-	return workload.TenantOnShardOf(sqlmodel.DefaultTenantLayout(), compactTenant, "compact-b")
+func compactTruncatedTenant(layout sqlmodel.TenantLayout) string {
+	return workload.TenantOnShardOf(layout, compactTenant, "compact-b")
 }
 
 // streamCompactTruncateMarker is a reserved marker used by
@@ -76,8 +76,8 @@ const streamCompactTruncateMarker = workload.FinalMarkers - 2048
 // streamCompactTruncateOp returns the batch of compactTruncatedTenant that
 // truncates cwWorkStream, so that the first segment of the Stream on the
 // shard of compactTenant keeps one live record of three.
-func streamCompactTruncateOp() workload.TxOp {
-	tn := compactTruncatedTenant()
+func streamCompactTruncateOp(layout sqlmodel.TenantLayout) workload.TxOp {
+	tn := compactTruncatedTenant(layout)
 	return workload.ExecuteTxOp(tn, history.Step{SQL: "TRUNCATE STREAM " + workload.CwWorkStream}, workload.MarkerStepIn(tn, streamCompactTruncateMarker))
 }
 

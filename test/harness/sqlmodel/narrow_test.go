@@ -34,7 +34,7 @@ func TestTheModelReadsAStructFieldInATermOfTheKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+	res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func deleteFails(t *testing.T, st *sqlmodel.State, tn, table, where string, para
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := sqlmodel.NewTx(st, tn, sqlmodel.TxOptions{}).Run(b)
+	res, err := sqlmodel.NewTx(st, tn, sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 	if fe, ok := errors.AsType[*sqlmodel.FailError](err); ok {
 		return true, fe.Fails
 	}
@@ -239,7 +239,7 @@ func TestCaseWithoutElseAndNullifHaveANullableType(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -308,7 +308,7 @@ func TestAPathOverAMissingTargetGivesNullOfTheTypeOfItsEnd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+			res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
 			fe, failed := errors.AsType[*sqlmodel.FailError](err)
 			if err != nil && !failed {
 				t.Fatalf("%s (enforced %v): %v", tc.sql, enforced, err)

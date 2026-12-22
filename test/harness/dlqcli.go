@@ -196,13 +196,6 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	return out, nil
 }
 
-// runDLQCLI runs osmia dlq redrive of c_fan twice against the server at
-// addr in the life life, through a front server that records its chunks in
-// rec. It returns whether the first run got its interrupt after a chunk that
-// REDRIVEd events committed, sent no chunk after it, and ended with the exit
-// code 1, and the second run ended with the exit code 0. It returns the
-// violations of the chunks after the interrupt and of the exit codes, and an
-// error when the harness failed.
 // requireFrontAuth rejects requests to a CLI front server when expected is
 // non-empty and the Authorization header does not match it, without including
 // the token value in the response.
@@ -221,6 +214,13 @@ func requireFrontAuth(expected string, next http.Handler) http.Handler {
 	})
 }
 
+// runDLQCLI runs osmia dlq redrive of c_fan twice against the server at
+// addr in the life life, through a front server that records its chunks in
+// rec. It returns whether the first run got its interrupt after a chunk that
+// REDRIVEd events committed, sent no chunk after it, and ended with the exit
+// code 1, and the second run ended with the exit code 0. It returns the
+// violations of the chunks after the interrupt and of the exit codes, and an
+// error when the harness failed.
 func runDLQCLI(ctx context.Context, addr string, auth authIdentity, rec *recorder, life int) (interrupted bool, vs []history.Violation, err error) {
 	client, err := newServerClient(addr, history.EntryGRPC, auth)
 	if err != nil {

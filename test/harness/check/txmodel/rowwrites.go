@@ -88,15 +88,7 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 	for _, key := range ch.Other {
 		add("TX-2", "writes the key %x, which no statement of the batch writes", key)
 	}
-	if !b.hasAuthStmt {
-		for _, aw := range ch.Auth {
-			if aw.Deleted {
-				add("TX-2", "deletes the auth key %x, which no statement of the batch deletes", aw.Key)
-			} else {
-				add("TX-2", "writes the auth key %x, which no statement of the batch writes", aw.Key)
-			}
-		}
-	}
+	b.auth.check(ch.Auth, add)
 	ranges := map[RangeKey]bool{}
 	for _, r := range ch.Ranges {
 		ranges[RangeKey{Lower: string(r.Lower), Upper: string(r.Upper)}] = true

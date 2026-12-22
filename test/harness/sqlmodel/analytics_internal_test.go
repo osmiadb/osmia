@@ -588,7 +588,7 @@ func anModelRun(t *testing.T, sql string, params []Value, ns []int64, ats []int6
 	if err != nil {
 		return anRead{}, err
 	}
-	res, err := NewTx(st, "", TxOptions{}).Run(b)
+	res, err := NewTx(st, "", DefaultTenantLayout(), TxOptions{}).Run(b)
 	if fe, ok := errors.AsType[*FailError](err); ok {
 		return anRead{cols: b.Columns(), ok: false, fails: fe.Fails, limit: -1}, nil
 	}

@@ -526,7 +526,7 @@ func TestCheckTransactionsFollowsALinkThatALaterChangeTakesAway(t *testing.T) {
 }
 
 func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
-	l := newCrashTxLoad(Seed(1))
+	l := newCrashTxLoad(Seed(1), sqlmodel.DefaultTenantLayout())
 	var (
 		hasAlterTenant  bool
 		hasStraddle     bool

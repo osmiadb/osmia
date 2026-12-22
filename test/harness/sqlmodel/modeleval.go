@@ -40,6 +40,7 @@ import (
 type Tx struct {
 	src    Tables
 	tenant string
+	layout TenantLayout
 	opts   TxOptions
 	// writes holds the last write of the transaction to each row, and order
 	// the rows in the order of their first writes.
@@ -78,8 +79,6 @@ type TxOptions struct {
 	// no row has the number, so the next row takes the next number that the
 	// caller knows.
 	Unused func(t *catalog.Table, pos int, row []Value)
-	// Layout maps TenantTypes to catalog object IDs (zero = DefaultTenantLayout).
-	Layout TenantLayout
 }
 
 // rowRef names a row: its table, and the text of its key (RowKey).
@@ -153,12 +152,12 @@ func (r *Result) Gives(rows []string) bool {
 func (r *Result) Shown() int { return relation{rows: r.Rows, limit: r.Limit}.shown() }
 
 // NewTx returns a Tx on the state src for the tenant ref tenant, or for
-// every tenant when it is "".
-func NewTx(src Tables, tenant string, opts TxOptions) *Tx {
+// every tenant when it is "", interpreting tenant columns under layout.
+func NewTx(src Tables, tenant string, layout TenantLayout, opts TxOptions) *Tx {
 	if opts.Volatile == nil {
 		opts.Volatile = AnyVolatile{}
 	}
-	return &Tx{src: src, tenant: tenant, opts: opts, writes: map[rowRef]*write{}, floors: map[Counter]uint64{}, gaps: map[Counter]*NumberGap{}}
+	return &Tx{src: src, tenant: tenant, layout: layout, opts: opts, writes: map[rowRef]*write{}, floors: map[Counter]uint64{}, gaps: map[Counter]*NumberGap{}}
 }
 
 // Changes returns the writes of the transaction, in the order of the rows
@@ -223,7 +222,7 @@ func (tx *Tx) Rows(id catalog.ObjectID, tn string) ([]Row, error) {
 	out := make([]Row, 0, len(all))
 	for _, key := range slices.Sorted(maps.Keys(all)) {
 		row := all[key]
-		if tn == "" || tx.opts.Layout.rowTenantIs(def, row, tn) {
+		if tn == "" || tx.layout.rowTenantIs(def, row, tn) {
 			out = append(out, Row{Key: key, Values: row})
 		}
 	}
@@ -680,7 +679,7 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		changes = append(changes, rowChange{old: rows[k].Values, new: row})
 		for _, pos := range w.rules.auto {
 			if slices.Contains(w.set, pos) {
-				raiseFloor(tx.opts.Layout, stmtFloors, t, pos, row)
+				raiseFloor(tx.layout, stmtFloors, t, pos, row)
 			}
 		}
 	}
@@ -756,7 +755,7 @@ func (tx *Tx) insert(qr *queryRun, s *syntax.Insert) (*Result, error) {
 		tx.put(rowRef{table: t.ID, key: r.key}, write{def: t, row: r.row})
 		for _, pos := range w.rules.auto {
 			if !r.numbered[pos] {
-				raiseFloor(tx.opts.Layout, stmtFloors, t, pos, r.row)
+				raiseFloor(tx.layout, stmtFloors, t, pos, r.row)
 			}
 		}
 		written = append(written, r.row)
@@ -932,7 +931,7 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors 
 	if err == nil && failed != 0 {
 		err = &FailError{Fails: r.fails, What: fmt.Sprintf("a row of the insert into the table %d", t.ID)}
 	}
-	if err == nil && tx.tenant != "" && !w.anyTenant && !tx.opts.Layout.rowTenantIs(t, r.row, tx.tenant) {
+	if err == nil && tx.tenant != "" && !w.anyTenant && !tx.layout.rowTenantIs(t, r.row, tx.tenant) {
 		err = fmt.Errorf("a row of the table %d has another tenant than the transaction", t.ID)
 	}
 	if err == nil {
@@ -1038,7 +1037,7 @@ func (tx *Tx) inputTuples(qr *queryRun, s *syntax.Insert) ([]inputTuple, error) 
 // unique constraint, in the tenant of row, on the state of tx, or "" for
 // none. A NULL in the columns matches no row.
 func (tx *Tx) uniqueRow(t *catalog.Table, pos []int, row []Value, self string) (string, error) {
-	tn, _ := tx.opts.Layout.RowTenant(t, row)
+	tn, _ := tx.layout.RowTenant(t, row)
 	for _, i := range pos {
 		if row[i].IsNull() {
 			return "", nil
@@ -1052,7 +1051,7 @@ func (tx *Tx) uniqueRow(t *catalog.Table, pos []int, row []Value, self string) (
 		if kr.Key == self {
 			continue
 		}
-		if other, _ := tx.opts.Layout.RowTenant(t, kr.Values); other != tn {
+		if other, _ := tx.layout.RowTenant(t, kr.Values); other != tn {
 			continue
 		}
 		if !slices.ContainsFunc(pos, func(i int) bool { return !SameValue(kr.Values[i], row[i]) }) {
@@ -1195,7 +1194,7 @@ func (tx *Tx) rowFails(b *Bound, w *writeBind, ch rowChange, key string) (Failur
 		if !changed {
 			continue
 		}
-		self, err := tx.opts.Layout.namesItself(t, lr, ch.new)
+		self, err := tx.layout.namesItself(t, lr, ch.new)
 		if err != nil {
 			return 0, "", err
 		}
@@ -1265,7 +1264,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			if !numbered[pos] {
 				continue
 			}
-			c := tx.opts.Layout.counterOf(t, pos, row)
+			c := tx.layout.counterOf(t, pos, row)
 			g := gaps[c]
 			if g == nil {
 				g = &NumberGap{}
@@ -1416,14 +1415,14 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			numbers(ch.new, r.numbered, true)
 			for _, pos := range w.rules.auto {
 				if !r.numbered[pos] {
-					raiseFloor(tx.opts.Layout, stmtFloors, t, pos, ch.new)
+					raiseFloor(tx.layout, stmtFloors, t, pos, ch.new)
 				}
 			}
 		} else {
 			if rowChanged && s.OnConflict != nil && !s.OnConflict.DoNothing {
 				for _, pos := range w.rules.auto {
 					if slices.Contains(w.conflict.set, pos) {
-						raiseFloor(tx.opts.Layout, stmtFloors, t, pos, ch.new)
+						raiseFloor(tx.layout, stmtFloors, t, pos, ch.new)
 					}
 				}
 			}
@@ -1528,7 +1527,7 @@ func (tx *Tx) uniqueFails(r *tableRules) (Failures, error) {
 		seen := map[string]bool{}
 		for _, kr := range rows {
 			vs := make([]Value, 0, len(pos)+1)
-			tn, _ := tx.opts.Layout.RowTenant(r.t, kr.Values)
+			tn, _ := tx.layout.RowTenant(r.t, kr.Values)
 			vs = append(vs, history.StringValue(tn))
 			null := false
 			for _, i := range pos {

@@ -237,7 +237,7 @@ func TestADroppedFieldOrLinkIsAMissingName(t *testing.T) {
 			if text, err := sqlmodel.Unparse(b, tc.cur); !sqlmodel.MissingName(err) {
 				t.Errorf("%s: Unparse %q = %q, %v, want an error of a missing name", tc.name, sql, text, err)
 			}
-			if res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); !sqlmodel.MissingName(err) {
+			if res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b); !sqlmodel.MissingName(err) {
 				t.Errorf("%s: Run %q = %+v, %v, want an error of a missing name", tc.name, sql, res, err)
 			}
 		}
@@ -264,11 +264,11 @@ func TestADroppedAndAddedLinkIsAMissingName(t *testing.T) {
 		if text, err := sqlmodel.Unparse(b, cur); !sqlmodel.MissingName(err) {
 			t.Errorf("Unparse %q = %q, %v, want an error of a missing name", sql, text, err)
 		}
-		if res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); !sqlmodel.MissingName(err) {
+		if res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b); !sqlmodel.MissingName(err) {
 			t.Errorf("Run %q = %+v, %v, want an error of a missing name", sql, res, err)
 		}
 		// The binding of the same catalog runs.
-		if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(must(sqlmodel.Bind(cur, parse(t, sql), nil))); err != nil {
+		if _, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(must(sqlmodel.Bind(cur, parse(t, sql), nil))); err != nil {
 			t.Errorf("Run %q bound against the catalog of the state: %v", sql, err)
 		}
 	}
@@ -476,11 +476,11 @@ func TestTheModelRunsNoEmitFromATableAndNoReadOfEvents(t *testing.T) {
 	snap, _ := eventsCatalogs(t)
 	st := state(t, snap)
 	b := must(sqlmodel.Bind(snap, parse(t, "EMIT INTO e (k, c) VALUES (h.k, h.v) FROM t AS h"), nil))
-	if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Emit(b); !sqlmodel.NotRun(err) {
+	if _, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Emit(b); !sqlmodel.NotRun(err) {
 		t.Errorf("Emit from a table: %v, want a form that the model does not run", err)
 	}
 	b = must(sqlmodel.Bind(snap, parse(t, "SELECT k FROM e"), nil))
-	if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); !sqlmodel.NotRun(err) {
+	if _, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b); !sqlmodel.NotRun(err) {
 		t.Errorf("Run of a read of events: %v, want a form that the model does not run", err)
 	}
 	if _, ok := b.Whole(); ok {

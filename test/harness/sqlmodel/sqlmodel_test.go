@@ -141,7 +141,7 @@ type outcome struct {
 
 func run(t *testing.T, b *sqlmodel.Bound, st sqlmodel.Tables) outcome {
 	t.Helper()
-	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	tx := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
 	res, err := tx.Run(b)
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -194,7 +194,7 @@ func TestBindResolvesEveryNameBeforeItReadsARow(t *testing.T) {
 			}
 			continue
 		}
-		if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); err != nil {
+		if _, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b); err != nil {
 			t.Errorf("run %q bound against the snapshot on the renamed state: %v", sql, err)
 		}
 	}
@@ -238,7 +238,7 @@ func TestAStatementFailsWhenTheStateNoLongerHasAColumnThatItNames(t *testing.T) 
 		t.Fatal(err)
 	}
 	reads := must(sqlmodel.Bind(snap, parse(t, "SELECT v FROM t WHERE k = 5"), nil))
-	if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(reads); !sqlmodel.MissingName(err) {
+	if _, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(reads); !sqlmodel.MissingName(err) {
 		t.Errorf("a read of the dropped column = %v, want an error of a missing name", err)
 	}
 	// o is the fourth column of the snapshot and the third of the state:

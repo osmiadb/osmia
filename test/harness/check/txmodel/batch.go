@@ -219,9 +219,9 @@ type BatchRun struct {
 	// SHARED tables see, by their IDs: those of a Shard 0 state other than
 	// the state of the batch.
 	sharedTables map[catalog.ObjectID]SharedTableRows
-	// hasAuthStmt reports whether the batch contains an auth catalog statement
-	// that explains writes or deletes of 0x0d..0x11 keys.
-	hasAuthStmt bool
+	// auth holds the typed auth catalog mutations explained by the statements
+	// executed in this batch.
+	auth authExpect
 	// missingName, when it is not nil, returns the error of an EMIT or of
 	// a read of the events of a Stream or a Queue that names an object or a
 	// column that the state of the batch does not have.
@@ -273,7 +273,7 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		lastResult:       nil,
 		outcomes:         nil,
 		sharedTables:     maps.Clone(cfg.SharedTables),
-		hasAuthStmt:      false,
+		auth:             authExpect{},
 		missingName:      cfg.MissingName,
 	}
 }
@@ -484,7 +484,7 @@ func (b *BatchRun) eventNames(name string, s syntax.Statement, params []history.
 // txn returns the transaction of the model of the batch.
 func (b *BatchRun) txn() *sqlmodel.Tx {
 	if b.tx == nil {
-		b.tx = sqlmodel.NewTx(b, b.tenant, sqlmodel.TxOptions{Volatile: b.ids, Number: b.number, Unused: b.unused, Layout: b.model.layout})
+		b.tx = sqlmodel.NewTx(b, b.tenant, b.model.layout, sqlmodel.TxOptions{Volatile: b.ids, Number: b.number, Unused: b.unused})
 	}
 	return b.tx
 }
@@ -506,7 +506,7 @@ func (b *BatchRun) Dropped(t *catalog.Table) bool {
 	return b.ddl.Dropped(t)
 }
 
-// rowTenantIsFor reports whether row of t has tenant tn under layout, or
+// rowTenantIs reports whether row of t has tenant tn under layout, or
 // whether t has no tenant column.
 func rowTenantIs(layout sqlmodel.TenantLayout, t *catalog.Table, row []history.Value, tn string) bool {
 	id, ok := layout.RowTenant(t, row)
@@ -719,6 +719,9 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(nt.ID))] = true
+		if nt.IsTenant {
+			b.auth.expectObjectGrantDelete(catalog.GrantTargetTenantType, schemaOf(s.Name), s.Name.Name.Name)
+		}
 		return nil, nil
 	case *syntax.CreateTable:
 		skip, err := b.ddl.CheckCreateTable(s)
@@ -732,6 +735,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, nil
 		}
 		b.ddl.RecordCreateTable(s, b.ch.Tables[id])
+		b.auth.expectFreshObject(catalog.GrantTargetTable, schemaOf(s.Name), name)
 		// A DROP TABLE before it in the batch deleted the name. The entry
 		// puts the name, which the check of the created tables compares.
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
@@ -751,6 +755,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, nil
 		}
 		b.ddl.RecordCreateStream(s)
+		b.auth.expectFreshObject(catalog.GrantTargetStream, schemaOf(s.Name), name)
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.DropStream:
@@ -760,6 +765,10 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetStream, schemaOf(s.Name), s.Name.Name.Name)
+		if s.Cascade {
+			b.auth.expectConsumerGrantDelete()
+		}
 		return nil, nil
 	case *syntax.AlterTable:
 		return nil, b.alterTable(s)
@@ -773,6 +782,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, nil
 		}
 		b.ddl.RecordCreateQueue(s)
+		b.auth.expectFreshObject(catalog.GrantTargetQueue, schemaOf(s.Name), name)
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
 		return nil, nil
 	case *syntax.AlterStream:
@@ -815,8 +825,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, nil
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
 		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
-		b.hasAuthStmt = true
-		return nil, nil
+		return nil, b.auth.recordAuthStmt(s)
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)
 	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
@@ -843,6 +852,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetTable, schemaOf(s.Name), s.Name.Name.Name)
 		b.deleteRanges(catalog.TableSpans(t.ID), func(ref RowRef, _ []history.Value) bool { return ref.Table == t.ID })
 		return nil, nil
 	case *syntax.TruncateTable:
@@ -908,6 +918,7 @@ func (b *BatchRun) alterTable(s *syntax.AlterTable) error {
 	if renamed {
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
+		b.auth.expectGrantRename(catalog.GrantTargetTable, schemaOf(s.Name), oldName, newName)
 	}
 	return nil
 }
@@ -936,6 +947,9 @@ func (b *BatchRun) alterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) e
 	if renamed {
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, oldName))] = true
 		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, newName)))
+		if tk, ok := catalog.GrantTargetKindOf(kind); ok {
+			b.auth.expectGrantRename(tk, schemaOf(s.Name), oldName, newName)
+		}
 	}
 	return nil
 }
@@ -966,6 +980,7 @@ func (b *BatchRun) schedule(s syntax.Statement) error {
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetSchedule, schemaOf(s.Name), name)
 	case *syntax.AlterSchedule:
 		if !exists(s.Name.Name.Name) {
 			return fmt.Errorf("no Schedule has the name %s", s.Name.Name.Name)

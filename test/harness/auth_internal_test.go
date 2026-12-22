@@ -302,31 +302,43 @@ func TestRunServerChildRejectsRawAdminTokenArg(t *testing.T) {
 		_ = runServer(specPath)
 		return
 	}
-	dir := t.TempDir()
-	specPath := filepath.Join(dir, "bad.spec.json")
-	spec := serverSpec{
-		Args:              []string{"--data-dir", dir, "--admin-token", "not-a-tok"},
-		AuthBootstrapSeed: opt.Some[uint64](99),
-	}
-	raw, err := json.Marshal(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(specPath, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(exe, "-test.run=^TestRunServerChildRejectsRawAdminTokenArg$")
-	cmd.Env = append(os.Environ(), "OSMIA_TEST_RUNSERVER_SPEC="+specPath)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("runServer child exited 0, want failure (output: %s)", out)
+	cases := []struct {
+		name string
+		args func(dir string) []string
+	}{
+		{"separate_flag", func(dir string) []string { return []string{"--data-dir", dir, "--admin-token", "not-a-tok"} }},
+		{"equals_flag", func(dir string) []string { return []string{"--data-dir", dir, "--admin-token=not-a-tok"} }},
 	}
-	if !strings.Contains(string(out), "--admin-token") {
-		t.Fatalf("runServer child output = %q, want mention of --admin-token", string(out))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			specPath := filepath.Join(dir, "bad.spec.json")
+			spec := serverSpec{
+				Args:              tc.args(dir),
+				AuthBootstrapSeed: opt.Some[uint64](99),
+			}
+			raw, err := json.Marshal(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(specPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(exe, "-test.run=^TestRunServerChildRejectsRawAdminTokenArg$")
+			cmd.Env = append(os.Environ(), "OSMIA_TEST_RUNSERVER_SPEC="+specPath)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("runServer child exited 0, want failure (output: %s)", out)
+			}
+			const want = "server spec Args must not carry"
+			if !strings.Contains(string(out), want) {
+				t.Fatalf("runServer child output = %q, want %q", string(out), want)
+			}
+		})
 	}
 }
 

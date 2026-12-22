@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -16,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -87,34 +89,139 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			}
 		}
 	}
-	var t pauseTarget
+	var action ControlAction
 	switch s := parsed.Statement.(type) {
 	case *syntax.PauseOutbox:
-		return meta.setOutboxPaused(ctx, !s.Resume)
+		if s.Resume {
+			action = controlResumeOutbox{}
+		} else {
+			action = controlPauseOutbox{}
+		}
 	case *syntax.DropOutbox:
-		return meta.dropOutbox(ctx, parsed, params)
+		action = controlDropOutbox{}
 	case *syntax.PauseTarget:
-		t = pauseTarget{object: s.Object, name: s.Name, pause: true}
+		if s.Object != syntax.ControlConsumer && s.Object != syntax.ControlQueue && s.Object != syntax.ControlSchedule {
+			return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
+		}
+		action = controlPauseTarget{object: s.Object, name: s.Name}
 	case *syntax.ResumeTarget:
-		t = pauseTarget{object: s.Object, name: s.Name}
-	}
-	if t.object != syntax.ControlConsumer && t.object != syntax.ControlQueue && t.object != syntax.ControlSchedule {
+		if s.Object != syntax.ControlConsumer && s.Object != syntax.ControlQueue && s.Object != syntax.ControlSchedule {
+			return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
+		}
+		action = controlResumeTarget{object: s.Object, name: s.Name}
+	default:
 		return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
 	}
-	return meta.setPaused(ctx, t)
+	class := controlDiskFullClass(action)
+	type controlOutcome struct {
+		res ControlResult
+		err error
+	}
+	out := MatchControl(action, ControlActionCases[controlOutcome]{
+		PauseOutbox: func(controlPauseOutbox) controlOutcome {
+			res, err := meta.setOutboxPaused(ctx, true, class)
+			return controlOutcome{res: res, err: err}
+		},
+		ResumeOutbox: func(controlResumeOutbox) controlOutcome {
+			res, err := meta.setOutboxPaused(ctx, false, class)
+			return controlOutcome{res: res, err: err}
+		},
+		DropOutbox: func(controlDropOutbox) controlOutcome {
+			res, err := meta.dropOutbox(ctx, parsed, params, controlDiskFullPolicy(class))
+			return controlOutcome{res: res, err: err}
+		},
+		PauseTarget: func(t controlPauseTarget) controlOutcome {
+			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: true}, class)
+			return controlOutcome{res: res, err: err}
+		},
+		ResumeTarget: func(t controlResumeTarget) controlOutcome {
+			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: false}, class)
+			return controlOutcome{res: res, err: err}
+		},
+	})
+	return out.res, out.err
 }
 
-// setOutboxPaused runs PAUSE OUTBOX, or RESUME OUTBOX when pause is false,
-// as a transaction of the catalog on p, the processor of the Meta Shard,
-// which it runs again after a conflict, and then catches every Data Shard up
-// with the catalog version that holds the state.
-func (p *Processor) setOutboxPaused(ctx context.Context, pause bool) (ControlResult, error) {
+// ControlAction is the sealed set of operational control statements executed
+// by Control.
+type ControlAction interface{ controlAction() }
+
+type controlPauseOutbox struct{}
+type controlResumeOutbox struct{}
+type controlDropOutbox struct{}
+type controlPauseTarget struct {
+	object syntax.ControlObject
+	name   *syntax.ObjectName
+}
+type controlResumeTarget struct {
+	object syntax.ControlObject
+	name   *syntax.ObjectName
+}
+
+func (controlPauseOutbox) controlAction()  {}
+func (controlResumeOutbox) controlAction() {}
+func (controlDropOutbox) controlAction()   {}
+func (controlPauseTarget) controlAction()  {}
+func (controlResumeTarget) controlAction() {}
+
+// ControlActionCases holds one handler for each ControlAction variant.
+//
+//exhaustruct:enforce
+type ControlActionCases[R any] struct {
+	PauseOutbox  func(controlPauseOutbox) R
+	ResumeOutbox func(controlResumeOutbox) R
+	DropOutbox   func(controlDropOutbox) R
+	PauseTarget  func(controlPauseTarget) R
+	ResumeTarget func(controlResumeTarget) R
+}
+
+// MatchControl dispatches a to the matching handler in c.
+func MatchControl[R any](a ControlAction, c ControlActionCases[R]) R {
+	switch v := a.(type) {
+	case controlPauseOutbox:
+		return c.PauseOutbox(v)
+	case controlResumeOutbox:
+		return c.ResumeOutbox(v)
+	case controlDropOutbox:
+		return c.DropOutbox(v)
+	case controlPauseTarget:
+		return c.PauseTarget(v)
+	case controlResumeTarget:
+		return c.ResumeTarget(v)
+	default:
+		panic(fmt.Sprintf("unknown control action %T", a))
+	}
+}
+
+func controlDiskFullClass(a ControlAction) bind.DiskFullClass {
+	return MatchControl(a, ControlActionCases[bind.DiskFullClass]{
+		PauseOutbox:  func(controlPauseOutbox) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		ResumeOutbox: func(controlResumeOutbox) bind.DiskFullClass { return bind.DiskFullRejectClient },
+		DropOutbox:   func(controlDropOutbox) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		PauseTarget:  func(controlPauseTarget) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		ResumeTarget: func(controlResumeTarget) bind.DiskFullClass { return bind.DiskFullRejectClient },
+	})
+}
+
+func controlDiskFullPolicy(class bind.DiskFullClass) commitrequest.DiskFullPolicy {
+	if class == bind.DiskFullAdmitClient {
+		return commitrequest.DiskFullAdmitClient
+	}
+	return commitrequest.DiskFullRejectClient
+}
+
+// setOutboxPaused runs PAUSE OUTBOX (when pause is true) or RESUME OUTBOX
+// (when pause is false) as a transaction of the catalog on p, the processor
+// of the Meta Shard, which it runs again after a conflict, and then catches
+// every Data Shard up with the catalog version that holds the state. class
+// governs DISK_FULL admission and commit policy only.
+func (p *Processor) setOutboxPaused(ctx context.Context, pause bool, class bind.DiskFullClass) (ControlResult, error) {
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
 	}
 	var seen logentry.LSN
 	for {
-		res, ver, err := p.setOutboxPausedOnce(ctx, pause, seen)
+		res, ver, err := p.setOutboxPausedOnce(ctx, pause, class, seen)
 		if c, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
 			seen = max(seen, c.last)
 			continue
@@ -134,7 +241,7 @@ func (p *Processor) setOutboxPaused(ctx context.Context, pause bool) (ControlRes
 // the commit conflicts with a change of it. It returns the result and the
 // catalog version that holds the state: the version of the commit, or of
 // the snapshot when the state is the one that it asks for.
-func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen logentry.LSN) (ControlResult, logentry.LSN, error) {
+func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class bind.DiskFullClass, seen logentry.LSN) (ControlResult, logentry.LSN, error) {
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return ControlResult{}, 0, err
@@ -144,6 +251,9 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen lo
 	state, err := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }).ControlState()
 	if err != nil {
 		return ControlResult{}, 0, abort(tx, err)
+	}
+	if diskfull.IsFull(p.diskFull) && class == bind.DiskFullRejectClient {
+		return ControlResult{}, 0, abort(tx, diskfull.Err(dberr.Sprintf("%s OUTBOX is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlPauseWord(pause))))
 	}
 	if state.OutboxPaused == pause {
 		return ControlResult{}, snapCatalog, tx.Close()
@@ -156,7 +266,7 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen lo
 	if err := tx.Put(keyspace.ControlStateKey(), value); err != nil {
 		return ControlResult{}, 0, abort(tx, err)
 	}
-	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
+	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class))
 	if err != nil {
 		return ControlResult{}, 0, err
 	}
@@ -164,8 +274,9 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen lo
 }
 
 // dropOutbox runs DROP OUTBOX, the statement parsed with the named
-// parameters params, on p, the processor of the Meta Shard.
-func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, params ParamMap) (ControlResult, error) {
+// parameters params, on p, the processor of the Meta Shard, stamping policy
+// on the discard request.
+func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, params ParamMap, policy commitrequest.DiskFullPolicy) (ControlResult, error) {
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
 	}
@@ -173,6 +284,7 @@ func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, param
 	if err != nil {
 		return ControlResult{}, err
 	}
+	d.DiskFullPolicy = policy
 	counts, err := p.router.DropOutbox(ctx, d)
 	if err != nil {
 		return ControlResult{}, err
@@ -249,7 +361,8 @@ func (p *Processor) allDataShards() []ids.ShardID {
 }
 
 // pauseTarget is PAUSE or RESUME of a Consumer, a Queue, or a Schedule: the
-// kind of the object, its name, and whether the statement pauses it.
+// kind of the object, its name, and whether it pauses (true) or resumes
+// (false).
 type pauseTarget struct {
 	object syntax.ControlObject
 	name   *syntax.ObjectName
@@ -259,14 +372,14 @@ type pauseTarget struct {
 // setPaused runs t as a transaction of the catalog on p, the processor of
 // the Meta Shard, which it runs again after a conflict, and then catches the
 // Data Shards of the object up with the catalog version that holds the
-// state.
-func (p *Processor) setPaused(ctx context.Context, t pauseTarget) (ControlResult, error) {
+// state. class governs DISK_FULL admission and commit policy only.
+func (p *Processor) setPaused(ctx context.Context, t pauseTarget, class bind.DiskFullClass) (ControlResult, error) {
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
 	}
 	var seen logentry.LSN
 	for {
-		res, shards, ver, err := p.setPausedOnce(ctx, t, seen)
+		res, shards, ver, err := p.setPausedOnce(ctx, t, class, seen)
 		if c, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
 			seen = max(seen, c.last)
 			continue
@@ -286,7 +399,7 @@ func (p *Processor) setPaused(ctx context.Context, t pauseTarget) (ControlResult
 // change of them. It returns the result, the Data Shards of the object, and
 // the catalog version that holds the state: the version of the commit, or
 // of the snapshot when the object is in the state already.
-func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logentry.LSN) (ControlResult, []ids.ShardID, logentry.LSN, error) {
+func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind.DiskFullClass, seen logentry.LSN) (ControlResult, []ids.ShardID, logentry.LSN, error) {
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return ControlResult{}, nil, 0, err
@@ -297,16 +410,17 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 	if err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
+	pause := t.pause
 	var (
 		paused   bool
 		tenanted bool
 		next     func(at ids.EpochMicros) catalog.Descriptor
 		// stamped is true when the definition takes the commit time: the
 		// paused time of a pause, and the anchor of a RESUME SCHEDULE.
-		stamped = t.pause
+		stamped = pause
 	)
 	pausedAt := func(at ids.EpochMicros) opt.Val[ids.EpochMicros] {
-		if t.pause {
+		if pause {
 			return opt.Some(at)
 		}
 		return opt.None[ids.EpochMicros]()
@@ -341,7 +455,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 		next = func(at ids.EpochMicros) catalog.Descriptor {
 			s := d.Clone()
 			s.PausedAt = pausedAt(at)
-			if !t.pause && !keepAnchor {
+			if !pause && !keepAnchor {
 				s.Anchor = catalog.StampAt(at)
 			}
 			return s
@@ -351,13 +465,16 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 	if tenanted {
 		shards = p.allDataShards()
 	}
-	if paused == t.pause {
+	if diskfull.IsFull(p.diskFull) && class == bind.DiskFullRejectClient {
+		return ControlResult{}, nil, 0, abort(tx, diskfull.Err(dberr.Sprintf("%s %s %s is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlPauseWord(pause), controlObjectWord(t.object), full)))
+	}
+	if paused == pause {
 		return ControlResult{}, shards, snapCatalog, tx.Close()
 	}
 	if err := putPaused(tx, next, full, stamped); err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
-	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
+	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class))
 	if err != nil {
 		return ControlResult{}, nil, 0, err
 	}
@@ -412,6 +529,26 @@ func putPaused(tx catalogMutator, next func(at ids.EpochMicros) catalog.Descript
 	return tx.PutOnCommit(key, value, func(commitTime time.Time) ([]byte, error) {
 		return catalog.EncodeDescriptor(next(ids.EpochMicrosOf(commitTime)))
 	})
+}
+
+func controlPauseWord(pause bool) dberr.Msg {
+	if pause {
+		return dberr.Sprintf("PAUSE")
+	}
+	return dberr.Sprintf("RESUME")
+}
+
+func controlObjectWord(obj syntax.ControlObject) dberr.Msg {
+	switch obj {
+	case syntax.ControlConsumer:
+		return dberr.Sprintf("CONSUMER")
+	case syntax.ControlQueue:
+		return dberr.Sprintf("QUEUE")
+	case syntax.ControlSchedule:
+		return dberr.Sprintf("SCHEDULE")
+	default:
+		panic(fmt.Sprintf("unknown control object %d", obj))
+	}
 }
 
 // controlTarget returns the definition of the object of t, a Consumer, a

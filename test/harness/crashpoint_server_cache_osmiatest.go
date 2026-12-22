@@ -170,7 +170,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 			entry.err = fmt.Errorf("read the history: %w", err)
 			return
 		}
-		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, consumes)
+		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, consumes, nil)
 		if err != nil {
 			entry.err = fmt.Errorf("check the history: %w", err)
 			return
@@ -178,7 +178,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 		var vs []history.Violation
 		vs = append(vs, tc.Violations()...)
 		vs = append(vs, check.CheckCatalogSync(survivingFrames, ops)...)
-		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops)...)
+		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, nil)...)
 		entry.vs = vs
 		entry.scenes = check.CountScenes(h, globalCommits)
 	})

@@ -92,7 +92,7 @@ func TestCheckRunTransactionsChecksScheduleEnds(t *testing.T) {
 			},
 		},
 	}
-	c, err := CheckRunTransactions(nil, commits, shardOf, consumes)
+	c, err := CheckRunTransactions(nil, commits, shardOf, consumes, nil)
 	if err != nil {
 		t.Fatalf("CheckRunTransactions: %v", err)
 	}

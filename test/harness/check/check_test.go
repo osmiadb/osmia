@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -369,8 +370,46 @@ func TestCheckStop(t *testing.T) {
 		}, []string{"EL-3"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wantViolations(t, check.CheckStop(tc.stop(t)), "", tc.want...)
+			wantViolations(t, check.CheckStop(tc.stop(t), nil), "", tc.want...)
 		})
+	}
+}
+
+func TestCheckStopReturnsBothWindowAndStopViolations(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	badWindows := []history.DiskSpaceWindow{{
+		SetMark: opt.Some(history.DiskSpaceMark{At: 1, ServerTime: t0, SpaceGen: 5, StopBytes: 100, AvailBytes: 50}),
+		AckMark: opt.Some(history.DiskSpaceMark{At: 2, ServerTime: t0, SpaceGen: 4, StopBytes: 100, AvailBytes: 50}),
+	}}
+	// Both OP-2 (invalid window) and SE-1 (engine stop) must be returned.
+	vsEngine := check.CheckStop(check.Stop{Stopped: true, Cause: "storage invariant violated (SE-1)"}, badWindows)
+	var sawOP2, sawSE1 bool
+	for _, v := range vsEngine {
+		if v.Invariant == "OP-2" {
+			sawOP2 = true
+		}
+		if v.Invariant == "SE-1" {
+			sawSE1 = true
+		}
+	}
+	if !sawOP2 || !sawSE1 {
+		t.Fatalf("CheckStop(badWindows, SE-1) = %v, want both OP-2 and SE-1", vsEngine)
+	}
+
+	// Both OP-2 (invalid window) and EL-3 (missing stop after write_failed) must be returned.
+	vsEL3 := check.CheckStop(check.Stop{Want: "write_failed", Stopped: false}, badWindows)
+	sawOP2 = false
+	sawEL3 := false
+	for _, v := range vsEL3 {
+		if v.Invariant == "OP-2" {
+			sawOP2 = true
+		}
+		if v.Invariant == "EL-3" {
+			sawEL3 = true
+		}
+	}
+	if !sawOP2 || !sawEL3 {
+		t.Fatalf("CheckStop(badWindows, EL-3) = %v, want both OP-2 and EL-3", vsEL3)
 	}
 }
 

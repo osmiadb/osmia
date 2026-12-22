@@ -365,6 +365,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 			Writes:             []commitrequest.Range{commitrequest.Point(corruptKey)},
 			Mutations:          []logentry.Mutation{logentry.TablePut{Key: corruptKey, Value: []byte{0xff}}},
 			BaseCatalogVersion: ids.CatalogVersion(n.global.catalogVersion()),
+			DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("inject corrupt consumer meta: ans=%+v err=%v", ans, err)

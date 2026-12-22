@@ -43,7 +43,7 @@ func settleOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id 
 		Stream: stream, Consumer: ids.ObjectID(id), Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 		Action: action, Delay: delayOf(delay), LatestMicros: testLatestTimestampMicros,
 	}
-	if _, err := n.consumerUpkeep.CommitOf(t.Context(), sh.id, op, keyspace.NoTenant()); err != nil {
+	if _, err := n.consumerUpkeep.CommitOf(t.Context(), sh.id, op, keyspace.NoTenant(), commitrequest.DiskFullAdmitClient); err != nil {
 		t.Fatal(err)
 	}
 	waitTestShardApplied(t, sh, sh.log.CommittedLSN())

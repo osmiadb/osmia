@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 type outboxLeader struct {
@@ -96,13 +97,15 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
-	return shardcommit.Committer{
+	fullAtSend := c.n.diskMon.IsDiskFull()
+	ans, err := shardcommit.Committer{
 		Leading: func() (shardcommit.Leader, error) { return sh.leading() },
 		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           sh.log.CommittedLSN(),
 				StreamOps:          []commitrequest.StreamOp{op},
 				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+				DiskFullPolicy:     policy.DiskFullPolicy,
 			}, nil
 		},
 		Committed:    policy.Committed,
@@ -112,6 +115,10 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 		OnAborted:    shardcommit.RetryOnNil(policy.Aborted),
 		OnBuildAgain: waitCatalog(c.n, sh),
 	})
+	if err == nil && fullAtSend && ans.Kind == commitrequest.Committed && ans.LSN != 0 && policy.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
+		testport.Scene(testport.DiskFullReclaimAdmitted)
+	}
+	return ans, err
 }
 
 // localOutboxTransport is the outbox.Transport of a node that holds the

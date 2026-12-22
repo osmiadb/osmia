@@ -177,14 +177,14 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, res.Consumes)
+	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, res.Consumes, res.SpaceWindows)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}
 	res.Violations = append(res.Violations, tc.Violations()...)
 	res.Violations = append(res.Violations, tc.CheckAnalytics()...)
 	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, ops)...)
-	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops)...)
+	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops, res.SpaceWindows)...)
 
 	globalRB := mr.byShard[shardmap.GlobalID]
 	replay := check.Replay{Path: check.PathEmpty, State: globalRB.state}

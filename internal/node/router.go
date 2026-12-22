@@ -159,7 +159,7 @@ func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN
 
 // DropOutbox discards the undelivered events of EMIT ASYNC INTO that d names.
 func (r *nodeRouter) DropOutbox(ctx context.Context, d queryprocessor.OutboxDrop) ([]queryprocessor.ShardDiscardCount, error) {
-	target := outbox.DropTarget{To: d.To, Tenant: d.Tenant, Target: d.Target}
+	target := outbox.DropTarget{To: d.To, Tenant: d.Tenant, Target: d.Target, DiskFullPolicy: d.DiskFullPolicy}
 	counts, err := r.node.outbox.Drop(ctx, target)
 	if err != nil {
 		return nil, err
@@ -220,6 +220,7 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 				Writes:             []commitrequest.Range{commitrequest.Point(key)},
 				Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
 				BaseCatalogVersion: ids.CatalogVersion(catVer),
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 			}, nil
 		},
 		Committed: func(ctx context.Context, ans commitrequest.Answer) error {

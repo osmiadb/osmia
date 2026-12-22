@@ -19,6 +19,14 @@
 //   - Deps.CatchUpShard carries the shard ID needing pre-commit catalog
 //     catch-up as opt.Val[ids.ShardID], or None when no pre-commit catch-up
 //     is required.
+//   - On the first statement of a session with an idempotency key, fence
+//     verification runs before recorded-key validation after take-over, which
+//     runs before the DISK_FULL idempotency TTL check (fence -> recorded key ->
+//     TTL). StepHooks.AdmitDiskFull runs this sequence before statement
+//     execution for FenceKnown transitions (and runs recorded key -> TTL after
+//     StepHooks.Before for FenceAlreadyChecked). For FenceDeferred transitions,
+//     StepHooks.After runs fence (when the statement changes the fence) ->
+//     recorded key -> TTL after statement execution evaluates the transition.
 package interactive
 
 import (
@@ -45,6 +53,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -84,14 +93,44 @@ type FenceReader interface {
 	TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error)
 }
 
-// StepHooks runs fence checks around one interactive statement under the
-// session lock.
+// FenceCheck describes whether the fence transition of the current statement
+// has already been verified, is statically known and ready to verify, or is
+// deferred until statement execution evaluates it.
+type FenceCheck interface {
+	fenceCheck()
+}
+
+type (
+	fenceChecked struct{}
+	fenceReady   struct{ tr commitrequest.FenceTransition }
+	fenceDefer   struct{}
+)
+
+func (fenceChecked) fenceCheck() {}
+func (fenceReady) fenceCheck()   {}
+func (fenceDefer) fenceCheck()   {}
+
+// FenceAlreadyChecked reports that the caller already checked the fence for
+// the statement.
+func FenceAlreadyChecked() FenceCheck { return fenceChecked{} }
+
+// FenceKnown reports that the statement's fence transition is tr and does not
+// depend on runtime expression evaluation.
+func FenceKnown(tr commitrequest.FenceTransition) FenceCheck { return fenceReady{tr: tr} }
+
+// FenceDeferred reports that the statement's fence transition cannot be
+// checked until statement execution runs.
+func FenceDeferred() FenceCheck { return fenceDefer{} }
+
+// StepHooks runs fence and DISK_FULL checks around one interactive statement
+// under the session lock.
 //
 //exhaustruct:enforce
 type StepHooks struct {
-	Cap    auth.DataTxCap
-	Before func() error
-	After  func(changesFence bool) error
+	Cap           auth.DataTxCap
+	Before        func() error
+	AdmitDiskFull func(FenceCheck, func(*diskfull.TxSummary) error) error
+	After         func(changesFence bool) error
 }
 
 // Deps supplies the narrow roles and callbacks used by Run and Session.
@@ -114,8 +153,9 @@ type Deps[S any] struct {
 	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	NewTx             func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx
 	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
-	CommitTx          func(ctx context.Context, tx *txn.Tx) error
+	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy) error
 	FenceError        func(tn tenant.Key, err error) error
+	DiskFull          func() bool
 	RunStep           func(tx *txn.Tx, absStmtNum int, s S, readOnly bool, hooks StepHooks) (exec.Result, error)
 	TxCommitted       func()
 }
@@ -247,6 +287,7 @@ type Session[S any] struct {
 	catalog  logentry.LSN
 	takeOver bool
 	cap      auth.DataTxCap
+	diskFull diskfull.TxSummary
 }
 
 // CatalogVersion returns the catalog version of the snapshot of the session.
@@ -262,7 +303,7 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 	}
 	absStmtNum := it.steps
 	it.steps++
-	res, err := it.deps.RunStep(it.tx, absStmtNum, s, it.readOnly, it.stepHooks())
+	res, err := it.deps.RunStep(it.tx, absStmtNum, s, it.readOnly, it.stepHooks(absStmtNum))
 	if saves := it.tx.Unsaved(); err == nil && len(saves) > 0 {
 		err = it.deps.Saver.SaveNumbers(it.ctx, saves)
 	}
@@ -273,10 +314,36 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 	return res, nil
 }
 
-func (it *Session[S]) stepHooks() StepHooks {
+func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
+	needStmt0TTL := absStmtNum == 0 && it.key != nil
 	return StepHooks{
 		Cap:    it.cap,
 		Before: it.checkFence,
+		AdmitDiskFull: func(fence FenceCheck, fn func(*diskfull.TxSummary) error) error {
+			switch f := fence.(type) {
+			case fenceChecked:
+				if needStmt0TTL {
+					if err := it.admitStmt0Key(); err != nil {
+						return err
+					}
+					needStmt0TTL = false
+				}
+			case fenceReady:
+				if err := it.checkFenceFor(f.tr); err != nil {
+					return err
+				}
+				if needStmt0TTL {
+					if err := it.admitStmt0Key(); err != nil {
+						return err
+					}
+					needStmt0TTL = false
+				}
+			case fenceDefer:
+			default:
+				return dberr.Internal(errors.New("interactive fence check state is missing"))
+			}
+			return fn(&it.diskFull)
+		},
 		After: func(changes bool) error {
 			if changes {
 				if err := it.checkFence(); err != nil {
@@ -284,11 +351,28 @@ func (it *Session[S]) stepHooks() StepHooks {
 				}
 			}
 			if it.takeOver {
-				return it.recordedAfterTakeOver()
+				if err := it.recordedAfterTakeOver(); err != nil {
+					return err
+				}
+			}
+			if needStmt0TTL {
+				needStmt0TTL = false
+				if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL); err != nil {
+					return err
+				}
 			}
 			return nil
 		},
 	}
+}
+
+func (it *Session[S]) admitStmt0Key() error {
+	if it.takeOver {
+		if err := it.recordedAfterTakeOver(); err != nil {
+			return err
+		}
+	}
+	return diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL)
 }
 
 func (it *Session[S]) commit(ctx context.Context) error {
@@ -302,13 +386,27 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		it.end(err)
 		return it.err
 	}
+	var hasKey bool
+	var keyTTL time.Duration
+	if it.key != nil {
+		hasKey, keyTTL = true, it.key.TTL
+	}
+	admit, err := diskfull.AdmitInteractiveCommit(diskfull.IsFull(it.deps.DiskFull), it.diskFull, hasKey, keyTTL)
+	if err != nil {
+		it.end(err)
+		return it.err
+	}
+	policy := commitrequest.DiskFullRejectClient
+	if admit {
+		policy = commitrequest.DiskFullAdmitClient
+	}
 	wroteBeforeRecord := !tx.WroteNothing()
-	err := it.writeRecord()
+	err = it.writeRecord()
 	if shardID, ok := it.deps.CatchUpShard.Get(); err == nil && wroteBeforeRecord && ok {
 		err = it.deps.CatchUpRequested(ctx, shardID)
 	}
 	if err == nil {
-		err = it.deps.CommitTx(ctx, tx)
+		err = it.deps.CommitTx(ctx, tx, policy)
 	}
 	if err != nil {
 		it.end(err)
@@ -544,6 +642,10 @@ func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Diges
 }
 
 func (it *Session[S]) checkFence() error {
+	return it.checkFenceFor(it.tx.FenceTransition())
+}
+
+func (it *Session[S]) checkFenceFor(tr commitrequest.FenceTransition) error {
 	pre, ok := it.tx.FencePrecondition()
 	if !ok {
 		return nil
@@ -553,7 +655,7 @@ func (it *Session[S]) checkFence() error {
 	if err != nil {
 		return err
 	}
-	_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: pre.Token}, it.tx.FenceTransition())
+	_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: pre.Token}, tr)
 	return it.deps.FenceError(tn, err)
 }
 

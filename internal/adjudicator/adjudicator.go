@@ -640,7 +640,7 @@ func Start(c Config) *Adjudicator {
 		ids:        objectIDs{highest: c.ObjectIDs},
 		counters:   counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
 		bitmaps:    newBitmapCache(c.Floor, bmMax),
-		streams:    newStreamCache(c.Floor, streamMax),
+		streams:    newStreamCache(c.Floor, streamMax, lc.NewV7, c.IsDiskFull),
 		readChunk:  c.ReadChunk,
 		readState:  c.ReadState,
 		waits:      newWaits(),
@@ -662,7 +662,6 @@ func Start(c Config) *Adjudicator {
 	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(source, ready, c.CatalogVersion)
 	a.streams.cons.fences = a.fences
-	a.streams.newID = lc.NewV7
 	a.streams.outbox = outboxstage.NewConfig(c.ShardID, c.ShardMapEpoch, commitrequest.OutboxQuotas())
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes

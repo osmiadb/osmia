@@ -125,6 +125,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -446,12 +447,13 @@ type DropType struct {
 	ID         catalog.ObjectID
 }
 
-// Nothing is a statement that changes nothing and returns nothing: CREATE
-// TABLE IF NOT EXISTS and CREATE STREAM IF NOT EXISTS of a name that an
-// object has, CREATE SCHEMA IF NOT EXISTS of a name that a namespace has,
-// and DROP TABLE IF EXISTS, DROP STREAM IF EXISTS, and DROP SCHEMA IF
-// EXISTS of an object that does not exist.
-type Nothing struct{}
+// Nothing is a statement that changes nothing and returns nothing: CREATE ...
+// IF NOT EXISTS of a name that already exists, or DROP ... IF EXISTS of an
+// object that does not exist. Kind preserves the originating statement
+// identity so ClassifyStatement derives its DiskFullClass directly from Kind.
+type Nothing struct {
+	Kind statements.Kind
+}
 
 func (*TruncateTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 func (*PurgeTenant) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
@@ -689,6 +691,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	if _, ok := st.(*Nothing); ok {
 		out := b.s.out.boundAuth()
 		out.Statement = st
+		out.DiskFullClass = ClassifyStatement(st)
 		return out, nil
 	}
 	params, err := b.s.out.paramTable()
@@ -703,6 +706,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	out.Statement = st
 	out.Params = params
 	out.Optionals = optionals
+	out.DiskFullClass = ClassifyStatement(st)
 	return out, nil
 }
 

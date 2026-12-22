@@ -119,7 +119,7 @@ func runInTenant(t testing.TB, l *Processor, tx *txn.Tx, tn tenant.Key, steps ..
 		}
 		parsed[i] = p
 	}
-	res, err := run(t.Context(), authorizer{}, tx, &batchRun{plans: &plancache.Cache{}, parsed: parsed, steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, l.lead, nil)
+	res, err := run(t.Context(), authorizer{}, tx, &batchRun{plans: &plancache.Cache{}, parsed: parsed, steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, l.lead, nil, false)
 	if err != nil {
 		t.Fatalf("run %v: %v", steps, err)
 	}

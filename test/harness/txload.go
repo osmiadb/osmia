@@ -506,6 +506,10 @@ var notRun = map[string]bool{
 	// fence_token of a tenant that has no such fence, whose checks of the
 	// fences (fencecheck.go) judge the refusal.
 	reasons.TenantFenced.Reason(): true,
+	// DISK_FULL rejects non-exempt writes while free space is below
+	// disk_write_stop_bytes; diskfullcheck validates outcomes against
+	// life-scoped DiskSpaceWindow marks.
+	reasons.DiskFull.Reason(): true,
 	// The errors of the expressions, whose reasons checkErrors checks.
 	reasons.ValueOutOfRange.Reason(): true,
 	reasons.DivisionByZero.Reason():  true,

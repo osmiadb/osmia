@@ -711,7 +711,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	var batchEmitWrites int64
 	tx := begin(t, l)
 	emitSteps := []Step{step("EMIT INTO s (type, payload) VALUES ('e', X'00')")}
-	if _, err := run(t.Context(), authorizer{}, tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, emitSteps), steps: emitSteps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, l.lead, nil); err != nil {
+	if _, err := run(t.Context(), authorizer{}, tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, emitSteps), steps: emitSteps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, l.lead, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	batchEmitWrites = tx.Account().Writes()

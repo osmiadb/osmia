@@ -52,7 +52,7 @@ func shardFreeSpace(o Options, shardID ids.ShardID) func() (opt.Val[uint64], err
 	}
 }
 
-func streamTimelineFor(o Options, up *uptime.Tracker, gate *stream.RewriteGate, shardID ids.ShardID, onStamp *streamupkeep.EraseNotifier) stream.LiveTimeline {
+func streamTimelineFor(o Options, up *uptime.Tracker, gate *stream.RewriteGate, shardID ids.ShardID, onStamp, onReclaim *streamupkeep.EraseNotifier) stream.LiveTimeline {
 	var init map[logentry.StreamID]map[ids.StreamPos]time.Duration
 	for _, e := range up.Segs() {
 		if e.Key.Shard != shardID {
@@ -79,12 +79,13 @@ func streamTimelineFor(o Options, up *uptime.Tracker, gate *stream.RewriteGate, 
 			}
 			up.DeleteSeg(shardID, sid, first)
 		},
+		OnReclaim: onReclaim.Notify,
 	}
 }
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp *streamupkeep.EraseNotifier, durable bool, o Options) (*Node, error) {
+func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp, onReclaim *streamupkeep.EraseNotifier, durable bool, o Options) (*Node, error) {
 	needsStartupCP := false
 	if durable {
 		var err error
@@ -128,10 +129,32 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		o:            o,
 	}
 	n.router = newNodeRouter(n)
+	allMachines := make([]*statemachine.Machine, len(n.shards))
+	dataMachines := make([]*statemachine.Machine, len(n.dataShards))
+	allKV := make([]*kv.EngineStore, len(n.shards))
+	for i, sh := range n.shards {
+		allMachines[i] = sh.machine
+		allKV[i], _ = sh.machine.Layers()
+	}
+	for i, sh := range n.dataShards {
+		dataMachines[i] = sh.machine
+	}
+	n.diskMon = diskmon.New(diskmon.Config{
+		FS:            o.FS,
+		Dir:           o.Dir,
+		InMemory:      o.InMemory,
+		Clock:         o.Clock,
+		Logger:        o.Logger,
+		StopOnFailure: n.stopOnFailure,
+		KVStores:      allKV,
+		RefStepMax:    n.ref.StepBytesMax,
+		DataShards:    dataMachines,
+	})
 	n.consumers = delivery.New(delivery.Config{
 		Shards:        newDeliveryAccess(n),
 		Executor:      o.Executor,
 		StopOnFailure: n.stopOnFailure,
+		DiskFull:      n.diskMon.IsDiskFull,
 	})
 	obShards := make([]outbox.Shard, len(n.dataShards))
 	for i, sh := range n.dataShards {
@@ -173,12 +196,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	metricDataShards := make([]nodemetrics.Shard, len(n.dataShards))
 	cpShards := make([]checkpointer.Shard, len(n.shards))
 	metricAllShards := make([]nodemetrics.Shard, len(n.shards))
-	allMachines := make([]*statemachine.Machine, len(n.shards))
-	dataMachines := make([]*statemachine.Machine, len(n.dataShards))
-	allKV := make([]*kv.EngineStore, len(n.shards))
 	for i, sh := range n.shards {
-		allMachines[i] = sh.machine
-		allKV[i], _ = sh.machine.Layers()
 		cpShards[i] = checkpointer.Shard{
 			ID:           sh.id,
 			IsGlobal:     sh == n.global,
@@ -203,7 +221,6 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		}
 	}
 	for i, sh := range n.dataShards {
-		dataMachines[i] = sh.machine
 		catShards[i] = catsync.Shard{
 			ID:                 sh.id,
 			IsGlobal:           sh == n.global,
@@ -266,29 +283,20 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			},
 		}
 	}
-	n.diskMon = diskmon.New(diskmon.Config{
-		FS:            o.FS,
-		Dir:           o.Dir,
-		InMemory:      o.InMemory,
-		Clock:         o.Clock,
-		Logger:        o.Logger,
-		StopOnFailure: n.stopOnFailure,
-		KVStores:      allKV,
-		RefStepMax:    n.ref.StepBytesMax,
-		DataShards:    dataMachines,
-	})
 	n.consumerUpkeep = consumerupkeep.New(consumerupkeep.Config{
 		DataShards: consumerShards,
 		CatchUpCatalog: func(ctx context.Context, shardID ids.ShardID) error {
 			return n.router.CatchUpCatalog(ctx, 0, shardID)
 		},
 		ConsumersReady: n.consumers.Ready,
+		DiskFull:       n.diskMon.IsDiskFull,
 	})
 	n.streamUpkeep = streamupkeep.New(streamupkeep.Config{
 		Clock:         o.Clock,
 		Executor:      o.Executor,
 		DataShards:    streamShards,
 		StopOnFailure: n.stopOnFailure,
+		DiskFull:      n.diskMon.IsDiskFull,
 		WakeRoom:      n.outbox.WakeRoom,
 		WakeUpkeep:    n.outbox.WakeUpkeep,
 		WakeEmit:      n.outbox.WakeEmit,
@@ -313,6 +321,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		RunSchedules: n.consumerUpkeep.RunSchedules,
 	})
 	onEraseStamp.Bind(n.streamUpkeep.ScheduleErase)
+	onReclaim.Bind(n.diskMon.Wake)
 	n.syncer = catsync.New(catsync.Config{
 		BaseVersion:     n.meta.catalogVersion(),
 		Meta:            metaSyncShard(n),
@@ -355,6 +364,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		StopOnFailure: n.stopOnFailure,
 	})
 	n.diskMon.OnRecover(n.streamUpkeep.WakeTransitions)
+	n.diskMon.OnRecover(n.consumers.WakeAll)
 	n.diskMon.OnRecover(n.columnar.Wake)
 	n.diskMon.OnRecover(n.outbox.WakeAllDiskRecovered)
 	n.metricsAgg = nodemetrics.NewAggregator(o.Metrics)

@@ -95,6 +95,9 @@ type Result struct {
 	History  []history.Event
 	// Consumes is the record of the Consumers of a run on a server.
 	Consumes []history.ConsumeRecord
+	// SpaceWindows holds the life-scoped DiskSpaceWindow marks recorded during
+	// the run.
+	SpaceWindows []history.DiskSpaceWindow
 	// Commits are the committed entries in LSN order, as the data directory
 	// holds them after the load.
 	Commits []history.Commit
@@ -340,7 +343,7 @@ func (res *Result) check(lag *history.Violation) error {
 	res.Violations = append(res.Violations, history.CheckModel(res.Commits, res.Live.LSN, res.Layers)...)
 	res.Violations = append(res.Violations, check.CheckReplay(res.Live, res.Replays)...)
 	res.Violations = append(res.Violations, check.CheckLeaderTime(res.Commits)...)
-	res.Violations = append(res.Violations, check.CheckStop(res.Stop)...)
+	res.Violations = append(res.Violations, check.CheckStop(res.Stop, res.SpaceWindows)...)
 	res.Scenes = check.CountScenes(res.History, res.Commits)
 	return nil
 }

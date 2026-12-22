@@ -126,17 +126,6 @@ type Receipt struct {
 	CommitTime time.Time
 }
 
-// CommitPolicy controls how ShardCommitter handles the outcomes of one
-// DROP OUTBOX commit attempt.
-type CommitPolicy struct {
-	// Aborted returns the error that ends the commit on Aborted, or nil to retry.
-	Aborted func(commitrequest.Answer) error
-	// Committed runs on Committed before the entry ticket is released.
-	Committed func(context.Context, commitrequest.Answer) error
-	// Unknown returns the error that ends the commit on Unknown.
-	Unknown func(error) error
-}
-
 // ShardCommitter commits single-operation outbox requests on a shard.
 type ShardCommitter interface {
 	// CommitOutbox commits op on shardID at a commit time at or after after,

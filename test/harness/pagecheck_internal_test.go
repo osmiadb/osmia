@@ -124,7 +124,7 @@ func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Mod
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		t.Fatalf("the server of the pagination script stopped by itself: %v", vs)
 	}
 	ops, err := history.Ops(rec.history())
@@ -269,7 +269,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		t.Fatalf("server stopped: %v", vs)
 	}
 	ops, err := history.Ops(rec.history())
@@ -366,7 +366,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		t.Fatalf("server stopped: %v", vs)
 	}
 	ops, err := history.Ops(rec.history())

@@ -33,10 +33,16 @@ import (
 // compaction reads and writes the records without it. One Reclaim runs at a
 // time.
 func (s *Store) Reclaim(durableLSN, minOpenViewLSN logentry.LSN) (err error) {
-	defer func() { s.reportIfBroken(err) }()
+	var reclaimed bool
+	defer func() {
+		s.reportIfBroken(err)
+		if err == nil && reclaimed && s.live != nil && s.live.OnReclaim != nil {
+			s.live.OnReclaim()
+		}
+	}()
 	s.reclaiming.Lock()
 	defer s.reclaiming.Unlock()
-	_, err = s.reclaim(durableLSN, minOpenViewLSN)
+	_, reclaimed, err = s.reclaim(durableLSN, minOpenViewLSN)
 	return err
 }
 

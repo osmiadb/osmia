@@ -12,10 +12,13 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -104,14 +107,15 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
 			return txn.NewWithShared(s, shared, p.txLeader(nil), req)
 		},
-		CommitTx: func(ctx context.Context, tx *txn.Tx) error {
-			_, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
+		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy) error {
+			_, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy)
 			if c, ok := errors.AsType[conflictError](err); ok {
 				return p.conflicted(ctx, tx.Preconditions(), c)
 			}
 			return err
 		},
 		FenceError:  p.fenceError,
+		DiskFull:    p.diskFull,
 		RunStep:     p.runInteractiveStep,
 		TxCommitted: func() { p.metrics.TxCommitted(kindInteractive) },
 	}
@@ -137,11 +141,17 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	if !changes {
 		before = hooks.Before
 	}
+	fenceCheck := interactiveFenceCheck(tx, absStmtNum, hooks.Cap, parsed)
+	postLookup := func(class bind.DiskFullClass) error {
+		return hooks.AdmitDiskFull(fenceCheck, func(sum *diskfull.TxSummary) error {
+			return diskfull.AdmitStep(diskfull.IsFull(p.diskFull), false, sum, class, parsed.Statement)
+		})
+	}
 	sa, err := p.auth.interactiveAuth(tx.Account().Request().Context(), tx, hooks.Cap, parsed.Statement.Kind())
 	if err != nil {
 		return exec.Result{}, err
 	}
-	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before)
+	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup)
 	if err == nil {
 		err = hooks.After(changes)
 	}
@@ -149,6 +159,38 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		return exec.Result{}, err
 	}
 	return res, nil
+}
+
+func interactiveFenceCheck(tx *txn.Tx, absStmtNum int, dc auth.DataTxCap, parsed *syntax.Parsed) interactive.FenceCheck {
+	stmt := parsed.Statement
+	if !fenceStatement(stmt) {
+		return interactive.FenceAlreadyChecked()
+	}
+	if absStmtNum != 0 {
+		return interactive.FenceDeferred()
+	}
+	pre, hasFence := tx.FencePrecondition()
+	if !hasFence {
+		return interactive.FenceDeferred()
+	}
+	switch st := stmt.(type) {
+	case *syntax.FenceTenant:
+		if !pre.Token.Has() || st.Replace != nil {
+			return interactive.FenceDeferred()
+		}
+		if _, err := interactive.FenceCallerOf(dc); err != nil {
+			return interactive.FenceDeferred()
+		}
+		step := commitrequest.FencePlain
+		if st.Force {
+			step = commitrequest.FenceForce
+		}
+		return interactive.FenceKnown(commitrequest.FenceTransition{Fence: step})
+	case *syntax.UnfenceTenant:
+		return interactive.FenceKnown(batchUnfence([]*syntax.Parsed{parsed}))
+	default:
+		return interactive.FenceDeferred()
+	}
 }
 
 func (p *Processor) conflicted(ctx context.Context, preconditions []txn.Required, c conflictError) error {

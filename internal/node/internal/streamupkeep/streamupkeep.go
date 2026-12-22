@@ -70,6 +70,10 @@
 //     NeedsCheckpoint triggers a checkpoint before retrying due rewrites.
 //   - FirstKey clones bytes read from a View so callers never retain memory
 //     owned by the View after it closes.
+//   - While DiskFull reports true, streamTransition holds StreamPromote
+//     (also finishing only the pass item on mid-flight DISK_FULL) while
+//     StreamExpire continues under DiskFullAllowInternal; WakeTransitions
+//     wakes the pass when disk space recovers.
 package streamupkeep
 
 import (
@@ -149,6 +153,7 @@ type Config struct {
 	Executor      *background.Executor
 	DataShards    []Shard
 	StopOnFailure func(error)
+	DiskFull      func() bool
 	WakeRoom      func(outbox.Room)
 	WakeUpkeep    func()
 	WakeEmit      func(ids.ShardID)
@@ -178,6 +183,7 @@ type Runner struct {
 	clock         clock.Clock
 	executor      *background.Executor
 	stopOnFailure func(error)
+	diskFull      func() bool
 	wakeRoom      func(outbox.Room)
 	wakeUpkeep    func()
 	wakeEmit      func(ids.ShardID)
@@ -217,6 +223,7 @@ func New(cfg Config) *Runner {
 		clock:         cfg.Clock,
 		executor:      cfg.Executor,
 		stopOnFailure: cfg.StopOnFailure,
+		diskFull:      cfg.DiskFull,
 		wakeRoom:      cfg.WakeRoom,
 		wakeUpkeep:    cfg.WakeUpkeep,
 		wakeEmit:      cfg.WakeEmit,
@@ -588,13 +595,13 @@ func (r *Runner) streamTransition(ctx context.Context, sh Shard, v *statemachine
 			return false, err
 		}
 		w := Work{Kind: PromoteWork, ID: id}
-		if nextAt, ok := st.next.Get(); ok && nextAt <= now && !p.Finished(w) && !promotionHeld() {
-			return true, r.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
+		if nextAt, ok := st.next.Get(); ok && nextAt <= now && !p.Finished(w) && !promotionHeld() && !r.isDiskFull() {
+			return true, r.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w, commitrequest.DiskFullRejectClient)
 		}
 		if maxAge, ok := d.maxAge.Get(); ok {
 			if at, ok := st.nextExpiry(maxAge); ok && at <= now {
 				if w := (Work{Kind: ExpireWork, ID: id}); !p.Finished(w) {
-					return true, r.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w)
+					return true, r.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: maxAge}, w, commitrequest.DiskFullAllowInternal)
 				}
 			}
 		}
@@ -603,9 +610,10 @@ func (r *Runner) streamTransition(ctx context.Context, sh Shard, v *statemachine
 }
 
 // transition commits one StreamPromote or StreamExpire operation on sh as a
-// single-shot pass request. On Aborted, BuildAgain, or a no-op commit, w is
-// marked finished without retrying inline.
-func (r *Runner) transition(ctx context.Context, sh Shard, catalogVersion logentry.LSN, op commitrequest.StreamOp, w Work) error {
+// single-shot pass request with policy. On Aborted, BuildAgain, a no-op
+// commit, or DISK_FULL on a DiskFullRejectClient request, w is marked finished
+// without retrying inline.
+func (r *Runner) transition(ctx context.Context, sh Shard, catalogVersion logentry.LSN, op commitrequest.StreamOp, w Work, policy commitrequest.DiskFullPolicy) error {
 	finish := func(commitrequest.Answer) error {
 		r.transitions.Finish(w)
 		return nil
@@ -617,6 +625,7 @@ func (r *Runner) transition(ctx context.Context, sh Shard, catalogVersion logent
 				Snapshot:           sh.CommittedLSN(),
 				StreamOps:          []commitrequest.StreamOp{op},
 				BaseCatalogVersion: ids.CatalogVersion(catalogVersion),
+				DiskFullPolicy:     policy,
 			}, nil
 		},
 		Committed: func(_ context.Context, ans commitrequest.Answer) error {
@@ -638,7 +647,17 @@ func (r *Runner) transition(ctx context.Context, sh Shard, catalogVersion logent
 		OnAborted:    finish,
 		OnBuildAgain: func(_ context.Context, ans commitrequest.Answer) error { return finish(ans) },
 	})
+	if policy == commitrequest.DiskFullRejectClient {
+		if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.DiskFull {
+			r.transitions.Finish(w)
+			return nil
+		}
+	}
 	return err
+}
+
+func (r *Runner) isDiskFull() bool {
+	return r.diskFull != nil && r.diskFull()
 }
 
 func (r *Runner) retireStep(ctx context.Context) (background.Next, error) {
@@ -741,6 +760,7 @@ func (r *Runner) retire(ctx context.Context, sh Shard, v *statemachine.View, d l
 				Writes:             []commitrequest.Range{commitrequest.Point(streamkey.StreamEndKey(d.Stream))},
 				Mutations:          []logentry.Mutation{d},
 				BaseCatalogVersion: ids.CatalogVersion(v.CatalogVersion()),
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 			}, nil
 		},
 		Committed: func(_ context.Context, _ commitrequest.Answer) error {

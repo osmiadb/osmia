@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
 	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
+	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
@@ -85,13 +86,13 @@ func CheckTransactions(ops []history.Op, commits []history.Commit) ([]history.Vi
 // Transactions runs the checks of CheckTransactions, and returns the
 // checker with what it read.
 func Transactions(ops []history.Op, commits []history.Commit) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, nil, nil)
+	return CheckRunTransactions(ops, commits, nil, nil, nil)
 }
 
 // TransactionsOnShards runs the checks of CheckTransactions on the commits
 // of the shards of shardOf, and returns the checker with what it read.
 func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, shardOf, nil)
+	return CheckRunTransactions(ops, commits, shardOf, nil, nil)
 }
 
 // Violations returns the violations that the checks of c found.
@@ -131,6 +132,7 @@ type TxChecker struct {
 	multiShard bool
 	shardOf    map[logentry.LSN]ids.ShardID
 	consumes   []history.ConsumeRecord
+	windows    []history.DiskSpaceWindow
 
 	model     *txmodel.Model
 	ddl       ddlcheck.Checker
@@ -148,13 +150,15 @@ type TxChecker struct {
 
 // CheckRunTransactions runs the checks of CheckTransactions on the history
 // ops and the commits of a run on the shards of shardOf, with the record of
-// the Consumers consumes, and returns the checker.
-func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord) (*TxChecker, error) {
+// the Consumers consumes and life-scoped DiskSpaceWindow marks windows, and
+// returns the checker.
+func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow) (*TxChecker, error) {
 	c := &TxChecker{
 		ops:        ops,
 		multiShard: shardOf != nil,
 		shardOf:    shardOf,
 		consumes:   consumes,
+		windows:    windows,
 		model:      txmodel.NewModel(),
 		ddl:        ddlcheck.NewChecker(),
 		probes:     probecheck.NewChecker(len(ops)),
@@ -267,6 +271,11 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	c.schedules.CheckEnds(c.scheduleEnv())
 	c.consumers.CheckReads(c.consumerEnv())
 	c.consumers.CountScenes(c.consumerEnv())
+	diskfullcheck.ValidateWindows(c.windows, &c.findings)
+	opReplayed := func(i int) bool { return checkcore.Replayed(c.ops[i]) }
+	diskfullcheck.CheckOps(c.windows, c.ops, opReplayed, &c.findings)
+	diskfullcheck.CheckCommits(c.windows, c.ops, commits, c.idem.CommitOp, opReplayed, &c.findings)
+	consumercheck.CheckDiskFull(c.consumerEnv(), c.windows)
 	c.countTenantTypeScenes()
 	authcheck.Check(c.historyIndex(), c.modelView(), &c.findings)
 	return c, nil

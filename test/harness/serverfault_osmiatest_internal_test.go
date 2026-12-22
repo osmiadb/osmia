@@ -438,7 +438,7 @@ func TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt(t *tes
 		if !stop.Terminated {
 			t.Errorf("the stop %+v is not Terminated, want a stop that SIGTERM began", stop)
 		}
-		if vs := check.CheckStop(stop); len(vs) != 0 {
+		if vs := check.CheckStop(stop, nil); len(vs) != 0 {
 			t.Errorf("the stop check reported %v, want no violation", vs)
 		}
 	})
@@ -447,7 +447,7 @@ func TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt(t *tes
 		if stop.Terminated {
 			t.Errorf("the stop %+v is Terminated, want a stop by itself before SIGTERM", stop)
 		}
-		if vs := check.CheckStop(stop); len(vs) != 1 || vs[0].Invariant != "EL-3" {
+		if vs := check.CheckStop(stop, nil); len(vs) != 1 || vs[0].Invariant != "EL-3" {
 			t.Errorf("the stop check reported %v, want one violation of EL-3", vs)
 		}
 	})

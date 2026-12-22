@@ -86,7 +86,7 @@ func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks [
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{Snapshot: lsn, Mutations: mutations, Marks: marks, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), CatalogChange: opt.Some(commitrequest.CatalogChange{})})
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{Snapshot: lsn, Mutations: mutations, Marks: marks, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), CatalogChange: opt.Some(commitrequest.CatalogChange{}), DiskFullPolicy: commitrequest.DiskFullAllowInternal})
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the change of the catalog = %+v, %v", ans, err)
 	}
@@ -237,6 +237,9 @@ func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Strea
 // commitOn commits req on sh, and waits until sh applied it.
 func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) commitrequest.Answer {
 	t.Helper()
+	if req.DiskFullPolicy == commitrequest.DiskFullPolicyUnset {
+		req.DiskFullPolicy = commitrequest.DiskFullAllowInternal
+	}
 	ans, err := sh.adj.Load().Commit(t.Context(), req)
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)

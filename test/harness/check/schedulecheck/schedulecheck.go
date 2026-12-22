@@ -401,6 +401,16 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 		}
 		sc.checkFire(env, add, at, t, view, old, st, cron)
 	}
+	if st.BlockedReason == streamkey.BlockedDiskFull {
+		if len(cron) > 0 || skipped(st) != skipped(old) {
+			add("CR-3", "sets blocked_reason 'DISK_FULL' while adding %d cron ticks and %d skipped times", len(cron), skipped(st)-skipped(old))
+		}
+		if old.BlockedReason == streamkey.BlockedDiskFull && put != nil {
+			add("CR-3", "writes blocked_reason 'DISK_FULL' again while already blocked")
+		} else if old.BlockedReason != streamkey.BlockedDiskFull {
+			sc.scenes[SceneScheduleBlockedDiskFull]++
+		}
+	}
 	if st.BlockedReason == streamkey.BlockedBufferFull && old.BlockedReason != streamkey.BlockedBufferFull && view != nil {
 		def := view.def
 		if next != nil {
@@ -836,13 +846,24 @@ func (sc *Checker) checkStatsRow(env Env, op history.Op, row []history.Value, sp
 	state, pausedAt, next, blockedReason, lastAt, count := row[1], row[2], row[3], row[4], row[5], row[6]
 	sc.checkStatsPause(env, op, t.name, state, pausedAt, next, blockedReason, spans)
 	last, hasLast := workload.ValueTime(lastAt)
-	blocked := blockedReason.String != nil && *blockedReason.String == "BUFFER_FULL"
+	wantBlocked := streamkey.BlockedNone
+	if blockedReason.String != nil {
+		switch *blockedReason.String {
+		case "BUFFER_FULL":
+			wantBlocked = streamkey.BlockedBufferFull
+		case "DISK_FULL":
+			wantBlocked = streamkey.BlockedDiskFull
+		default:
+			env.Findings.AddViolation("CR-3", "operation %d read unknown blocked_reason %q of the Schedule %s", op.ID, *blockedReason.String, t.name)
+			return
+		}
+	}
 	var n uint64
 	if count.Uint64 != nil {
 		n = *count.Uint64
 	}
 	matches := func(st streamkey.ScheduleState) bool {
-		return st.HasLastScheduled == hasLast && (!hasLast || st.LastScheduledMicros == ids.EpochMicros(last.UnixMicro())) && skipped(st) == n && (st.BlockedReason == streamkey.BlockedBufferFull) == blocked
+		return st.HasLastScheduled == hasLast && (!hasLast || st.LastScheduledMicros == ids.EpochMicros(last.UnixMicro())) && skipped(st) == n && st.BlockedReason == wantBlocked
 	}
 	if slices.ContainsFunc(append([]streamkey.ScheduleState{{}}, t.states...), matches) {
 		return

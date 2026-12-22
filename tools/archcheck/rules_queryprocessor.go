@@ -3,6 +3,7 @@ package main
 var queryprocessorComponents = map[string]Component{
 	"queryprocessor": {
 		MayUse: []string{
+			"queryprocessor/internal/diskfull",
 			"queryprocessor/internal/holdcounter",
 			"queryprocessor/internal/idempotency",
 			"queryprocessor/internal/interactive",
@@ -170,6 +171,12 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace/outboxkey",
 		},
 	},
+	"queryprocessor/internal/diskfull": {
+		MayUse: []string{
+			"queryprocessor/sql/bind",
+			"queryprocessor/sql/syntax",
+		},
+	},
 	"queryprocessor/internal/holdcounter": {},
 	"queryprocessor/internal/idempotency": {
 		MayUse: []string{
@@ -192,6 +199,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/auth",
 			"queryprocessor/authz",
 			"queryprocessor/catalog",
+			"queryprocessor/internal/diskfull",
 			"queryprocessor/internal/idempotency",
 			"queryprocessor/internal/keyroute",
 			"queryprocessor/internal/sharedrefs",

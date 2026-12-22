@@ -379,7 +379,8 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 		sh := n.global
 		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
 			Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-			Mutations: []logentry.Mutation{logentry.TablePut{Key: state, Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}},
+			Mutations:      []logentry.Mutation{logentry.TablePut{Key: state, Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}},
+			DiskFullPolicy: commitrequest.DiskFullAllowInternal,
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("the write of the state of the automatic firing = %+v, %v", ans, err)

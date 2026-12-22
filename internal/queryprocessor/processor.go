@@ -137,6 +137,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/holdcounter"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
@@ -307,6 +308,10 @@ type Config struct {
 	// Logger carries the node's structured logger, or nil when none is
 	// configured. Start does not read this field.
 	Logger *logging.Logger
+	// DiskFull reports whether free disk space is currently below
+	// disk_write_stop_bytes. Start normalizes nil to a predicate returning
+	// false.
+	DiskFull func() bool
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -325,6 +330,7 @@ type Processor struct {
 	records    *idempotency.Counter
 	slots      *slotgate.Gate
 	auth       authorizer
+	diskFull   func() bool
 }
 
 func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
@@ -387,6 +393,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		batchHold: holdcounter.New(c.Holding),
 		records:   idempotency.NewCounter(metrics.IdempotencyRecords),
 		slots:     slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
+		diskFull:  diskfull.Normalize(c.DiskFull),
 	}
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,
@@ -465,7 +472,7 @@ func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
 			writes = append(writes, commitrequest.Point(put.Key))
 		}
 	}
-	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(lsn), CatalogChange: opt.Some(commitrequest.CatalogChange{})})
+	ans, err := p.adj.Commit(ctx, commitrequest.Request{Snapshot: lsn, Writes: writes, Mutations: mutations, BaseCatalogVersion: ids.CatalogVersion(lsn), CatalogChange: opt.Some(commitrequest.CatalogChange{}), DiskFullPolicy: commitrequest.DiskFullAllowInternal})
 	switch {
 	case err != nil:
 		return err

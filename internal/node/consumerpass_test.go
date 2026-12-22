@@ -267,7 +267,7 @@ func deliverOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id
 	t.Helper()
 	var out []commitrequest.Delivery
 	for len(out) < count {
-		ans, err := n.consumerUpkeep.CommitOf(t.Context(), sh.id, commitrequest.ConsumerDeliver{Stream: stream, Consumer: ids.ObjectID(id), Max: 1}, keyspace.NoTenant())
+		ans, err := n.consumerUpkeep.CommitOf(t.Context(), sh.id, commitrequest.ConsumerDeliver{Stream: stream, Consumer: ids.ObjectID(id), Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		if err != nil || len(ans.Deliveries) > 1 || len(ans.Deliveries) == 0 && !ans.More {
 			t.Fatalf("the request of deliveries = %+v, %v, want one event", ans, err)
 		}

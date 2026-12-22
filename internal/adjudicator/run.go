@@ -45,10 +45,17 @@ type streamCache struct {
 	newID func() uuid.UUID
 	// outbox is what the operations of EMIT ASYNC INTO need of the shard.
 	outbox outboxstage.Config
+	// diskFull reports whether free disk space is currently below
+	// disk_write_stop_bytes.
+	diskFull func() bool
 }
 
-func newStreamCache(floor logentry.LSN, maxBytes int64) streamCache {
-	return streamCache{cache: kvstage.NewCache(floor, maxBytes)}
+func newStreamCache(floor logentry.LSN, maxBytes int64, newID func() uuid.UUID, diskFull func() bool) streamCache {
+	return streamCache{
+		cache:    kvstage.NewCache(floor, maxBytes),
+		newID:    newID,
+		diskFull: diskFull,
+	}
 }
 
 // streamLoads holds what the decisions of one request need, and what preload

@@ -79,7 +79,7 @@ func (p *Pass) at(clk clock.Clock, shards []*shardState) *shardState {
 		p.waitAt.Store(math.MinInt64)
 		p.seen = p.wakes.Load()
 		p.again = false
-		p.done = map[Work]bool{}
+		p.Begin()
 		p.started = clk.Now()
 		p.pending = noTransition
 	}
@@ -100,6 +100,9 @@ func (p *Pass) wakeBefore(at ids.EpochMicros) {
 
 func (p *Pass) after(interval time.Duration) time.Time { return p.started.Add(interval) }
 
+// Begin starts a fresh per-shard work set for the current pass step.
+func (p *Pass) Begin() { p.done = map[Work]bool{} }
+
 // Finished reports whether the current shard step already finished w.
 func (p *Pass) Finished(w Work) bool { return p.done[w] }
 
@@ -110,7 +113,7 @@ func (p *Pass) Finish(w Work) { p.done[w] = true }
 func (p *Pass) Pend(at ids.EpochMicros) { p.pending = min(p.pending, at) }
 
 func (p *Pass) advance(total int) bool {
-	p.done = map[Work]bool{}
+	p.Begin()
 	p.pending = noTransition
 	p.shard++
 	if p.shard < total {

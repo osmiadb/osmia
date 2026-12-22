@@ -338,6 +338,7 @@ func dropCatalogOnMetaOnly(t *testing.T, n *Node, muts []logentry.Mutation) {
 		Mutations:          muts,
 		BaseCatalogVersion: ids.CatalogVersion(catalogVersion),
 		CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit drop on Meta = (%+v, %v)", ans, err)

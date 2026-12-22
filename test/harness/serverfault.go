@@ -450,7 +450,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 		l.liveChanged = nil
 		stop, trace, made, err := l.life(ctx, i, life)
-		res.History, res.Consumes = l.rec.history(), l.rec.consumeHistory()
+		res.History, res.Consumes, res.SpaceWindows = l.rec.history(), l.rec.consumeHistory(), l.rec.diskSpaceWindows()
 		if err != nil {
 			return 0, fmt.Errorf("life %d: %w", i, err)
 		}
@@ -472,7 +472,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			want = events.DataCorrupted(dberr.Msg{}).Event()
 		}
 		stop.Want = want
-		sv := lifeViolations(i, check.CheckStop(stop))
+		sv := lifeViolations(i, check.CheckStop(stop, history.WindowsForLife(res.SpaceWindows, i)))
 		res.Violations = append(res.Violations, sv...)
 		if len(sv) == 0 && stop.Stopped {
 			for _, name := range stopScenes(Life{Want: want, Disk: life.disk, Flip: life.flip}) {

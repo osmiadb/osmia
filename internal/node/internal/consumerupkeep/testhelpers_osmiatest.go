@@ -17,7 +17,7 @@ import (
 // Commit commits a tenantless consumer operation on shardID after catching up
 // its catalog with Meta.
 func (r *Runner) Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp) (commitrequest.Answer, error) {
-	return r.CommitOf(ctx, shardID, op, keyspace.NoTenant())
+	return r.CommitOf(ctx, shardID, op, keyspace.NoTenant(), commitrequest.DiskFullAllowInternal)
 }
 
 // ConsumerMeta reads the shard metadata of Consumer id in v.

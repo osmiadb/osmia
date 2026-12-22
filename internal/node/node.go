@@ -538,13 +538,14 @@ func open(o Options) (*Node, error) {
 
 	rewriteGate := stream.NewRewriteGate()
 	var onEraseStamp streamupkeep.EraseNotifier
+	var onReclaim streamupkeep.EraseNotifier
 	machines := make([]*statemachine.Machine, len(shardIDs))
 	openErrs := make([]error, len(shardIDs))
 	background.ForkJoin(len(shardIDs), func(i int) {
 		so := opts
 		so.CatalogOnly = shardIDs[i] == shardmap.MetaID
 		if !so.CatalogOnly {
-			so.Streams.Timeline = streamTimelineFor(o, up, rewriteGate, shardIDs[i], &onEraseStamp)
+			so.Streams.Timeline = streamTimelineFor(o, up, rewriteGate, shardIDs[i], &onEraseStamp, &onReclaim)
 		}
 		if o.InMemory {
 			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), string(shardIDs[i]), so)
@@ -610,7 +611,7 @@ func open(o Options) (*Node, error) {
 	if err := up.Save(); err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, !o.InMemory, o)
+	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, o)
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
@@ -789,6 +790,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		ShardID:     shardmap.MetaID,
 		Holding:     &n.holding,
 		Logger:      n.o.Logger,
+		DiskFull:    n.diskMon.IsDiskFull,
 	})
 	if err != nil {
 		return nil, err
@@ -833,6 +835,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			SkipBootstrap: true,
 			Holding:       &n.holding,
 			Logger:        n.o.Logger,
+			DiskFull:      n.diskMon.IsDiskFull,
 		})
 		if err != nil {
 			return nil, err

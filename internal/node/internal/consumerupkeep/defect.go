@@ -12,6 +12,9 @@ const (
 	// defectScheduleFiresWhilePaused makes the transition pass fire a paused
 	// Schedule.
 	defectScheduleFiresWhilePaused = "schedule_fires_while_paused"
+	// defectScheduleSkipsWhenDiskFull makes the transition pass keep calling
+	// ScheduleFire during DISK_FULL instead of holding on BlockedDiskFull.
+	defectScheduleSkipsWhenDiskFull = "schedule_skips_when_disk_full"
 )
 
 func defectOn(name string) bool { return testport.Enabled && testport.Defect(name) }

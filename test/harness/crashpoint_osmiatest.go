@@ -263,7 +263,7 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []hist
 	// the harness sees the cut of a torn tail.
 	disk := vfs.NewRecording(crashed)
 	stopped := func(format string, args ...any) ([]history.Violation, check.Scenes, error) {
-		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}), check.Scenes{}, nil
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}, nil), check.Scenes{}, nil
 	}
 	cl, err := commitlog.Open(disk, crashWAL, commitlog.Options{SegmentSize: crashSegmentSize})
 	if err != nil {

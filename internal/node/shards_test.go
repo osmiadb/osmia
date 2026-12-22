@@ -721,6 +721,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 		Writes:             []commitrequest.Range{commitrequest.Point(smKey)},
 		Mutations:          []logentry.Mutation{logentry.TablePut{Key: bytes.Clone(smKey), Value: mustMarshalDefaultMap(t)}},
 		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
+		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	})
 	if err != nil {
 		t.Fatalf("commit non-catalog meta entry: %v", err)
@@ -1014,6 +1015,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 							Mutations:          muts,
 							BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
 							CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+							DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 						})
 						if err != nil {
 							return err
@@ -1032,6 +1034,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 						Mutations:          muts,
 						BaseCatalogVersion: ids.CatalogVersion(v1 + 1),
 						CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+						DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 					})
 					if err != nil {
 						return err

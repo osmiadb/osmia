@@ -24,8 +24,9 @@ const (
 	// SceneScheduleBufferFull is a firing that waits with 'BUFFER_FULL'
 	// because the ticks that are not settled fill max_size, and
 	// SceneScheduleFiredAfterRoom a cron tick that ends such a wait.
-	SceneScheduleBufferFull     = "schedule_buffer_full"
-	SceneScheduleFiredAfterRoom = "schedule_fired_after_room"
+	SceneScheduleBufferFull      = "schedule_buffer_full"
+	SceneScheduleFiredAfterRoom  = "schedule_fired_after_room"
+	SceneScheduleBlockedDiskFull = "schedule_blocked_disk_full"
 	// SceneScheduleStillRunning is a scheduled time counted as
 	// 'STILL_RUNNING' while the cron tick before it was not settled.
 	SceneScheduleStillRunning = "schedule_still_running"

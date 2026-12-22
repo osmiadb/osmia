@@ -114,8 +114,8 @@ func (a deliveryAccess) WaitApplied(ctx context.Context, shardID ids.ShardID, ls
 	return a.n.waitShardAppliedLSN(ctx, sh, lsn)
 }
 
-func (a deliveryAccess) Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error) {
-	return a.n.consumerUpkeep.CommitOf(ctx, shardID, op, tn)
+func (a deliveryAccess) Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant, policy commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+	return a.n.consumerUpkeep.CommitOf(ctx, shardID, op, tn, policy)
 }
 
 func (a deliveryAccess) LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (opt.Val[[16]byte], error) {

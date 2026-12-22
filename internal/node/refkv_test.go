@@ -579,6 +579,7 @@ func testRunAloneCatchesUp(t *testing.T, local bool) {
 			Writes:             []commitrequest.Range{commitrequest.Point([]byte(key))},
 			Mutations:          []logentry.Mutation{logentry.TablePut{Key: []byte(key), Value: []byte("x")}},
 			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 		}
 	}
 	// The run pins its snapshot of the projection. The first write of plans
@@ -710,6 +711,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 				SharedSnapshot:     sharedSnapshot,
 				SharedReads:        []commitrequest.Range{commitrequest.Point([]byte("node test shared key"))},
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 			})
 			done <- result{ans, err}
 			return nil

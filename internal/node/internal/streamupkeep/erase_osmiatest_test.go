@@ -80,6 +80,7 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
+			DiskFull: nil,
 		})
 		// Register only the erase task so ex.Quiet() reports its exact deadline.
 		task := ex.Register(eraseTaskName, background.Maintenance, r.eraseStep, r.stopOnFailure)

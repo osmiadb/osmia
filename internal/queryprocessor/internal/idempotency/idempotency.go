@@ -522,7 +522,7 @@ func removeRecords(ctx context.Context, sp RemovalShard, keys [][]byte, now time
 	if err != nil {
 		return err
 	}
-	req := commitrequest.Request{Snapshot: s.LSN(), BaseCatalogVersion: ids.CatalogVersion(s.CatalogVersion())}
+	req := commitrequest.Request{Snapshot: s.LSN(), BaseCatalogVersion: ids.CatalogVersion(s.CatalogVersion()), DiskFullPolicy: commitrequest.DiskFullAllowInternal}
 	var bytes int64
 	for _, key := range held {
 		value, found, err := s.Get(key)

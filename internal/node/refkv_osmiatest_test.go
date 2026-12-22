@@ -90,6 +90,7 @@ func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 		BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		SharedSnapshot:     n.ref.PublishedLSN(),
 		SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}},
+		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	})
 	n.ref.ResetHistoryFloor(n.ref.PublishedLSN())
 	if err != nil || ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.BeforeFloor || !ans.SharedConflict {

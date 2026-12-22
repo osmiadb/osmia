@@ -75,6 +75,7 @@ type Bound struct {
 	Privileges    []authz.RequiredPrivilege
 	Sysviews      []bind.SysviewReq
 	RequiresAdmin bool
+	DiskFullClass bind.DiskFullClass
 }
 
 // BindSource is what bind reads of the transaction or snapshot in which a
@@ -148,7 +149,7 @@ const (
 )
 
 func planEntryBytes(sql string, b *Bound) int {
-	size := 1<<10 + 32*len(sql)
+	size := 1<<10 + 32*len(sql) + 1
 	if b != nil {
 		size += requiredPrivilegeBytes*len(b.Privileges) + sysviewReqBytes*len(b.Sysviews)
 		for _, p := range b.Privileges {
@@ -322,5 +323,6 @@ func bindStatement(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req 
 		Privileges:    bound.Privileges,
 		Sysviews:      bound.Sysviews,
 		RequiresAdmin: bound.RequiresAdmin,
+		DiskFullClass: bound.DiskFullClass,
 	}, nil
 }

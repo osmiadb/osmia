@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
@@ -93,7 +94,7 @@ func (b ddlBinder) bindCreateSchedule(s *syntax.CreateSchedule) (Statement, erro
 	}
 	n, err := b.newObject(s.Name, s.IfNotExists, objSchedule)
 	if err != nil || n == nil {
-		return nothingOr(n, err)
+		return nothingOr(n, err, statements.CreateSchedule)
 	}
 	values, err := ddlsettings.CheckSchedule(ddlsettings.Create, s.Settings)
 	if err != nil {
@@ -162,7 +163,7 @@ func (b ddlBinder) bindDropSchedule(s *syntax.DropSchedule) (Statement, error) {
 	def, ns, nsName, err := schedule(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.DropSchedule}, nil
 		}
 		return nil, err
 	}

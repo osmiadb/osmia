@@ -15,6 +15,10 @@
 //   - Runner.RunSchedules fires each due schedule at most once per pass on the
 //     global shard, recording NextDue on the pass cursor so subsequent firings
 //     are not lost behind concurrent triggers or settlements.
+//   - While DiskFull reports true, RunConsumers holds ConsumerBackfill (also
+//     finishing only the pass item on mid-flight DISK_FULL) and RunSchedules
+//     holds schedules marked BlockedDiskFull; when disk space recovers, the
+//     transition pass wakes and resumes them.
 package consumerupkeep
 
 import (
@@ -304,6 +308,7 @@ type Config struct {
 	DataShards     []Shard
 	CatchUpCatalog func(ctx context.Context, shardID ids.ShardID) error
 	ConsumersReady func(shardID ids.ShardID, consumers []ids.ObjectID)
+	DiskFull       func() bool
 }
 
 // Runner owns per-shard ConsumerSet caches, consumer commit execution, and
@@ -313,6 +318,7 @@ type Runner struct {
 	catalogs       map[ids.ShardID]*shardCatalog
 	catchUpCatalog func(ctx context.Context, shardID ids.ShardID) error
 	consumersReady func(shardID ids.ShardID, consumers []ids.ObjectID)
+	diskFull       func() bool
 	hooks          faultHooks
 }
 
@@ -329,7 +335,12 @@ func New(cfg Config) *Runner {
 		catalogs:       catalogs,
 		catchUpCatalog: cfg.CatchUpCatalog,
 		consumersReady: cfg.ConsumersReady,
+		diskFull:       cfg.DiskFull,
 	}
+}
+
+func (r *Runner) isDiskFull() bool {
+	return r.diskFull != nil && r.diskFull()
 }
 
 func shardMsg(id ids.ShardID) dberr.Msg {
@@ -399,8 +410,8 @@ func (r *Runner) Stream(shardID ids.ShardID, id ids.ObjectID) (opt.Val[logentry.
 }
 
 // CommitOf commits a consumer operation for tenant tn (or no tenant for
-// NoTenant) on shardID after catching up its catalog with Meta.
-func (r *Runner) CommitOf(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error) {
+// NoTenant) on shardID with policy after catching up its catalog with Meta.
+func (r *Runner) CommitOf(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant, policy commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 	sh, ok := r.shards[shardID]
 	if !ok {
 		return commitrequest.Answer{}, fmt.Errorf("shard %q is not open on this node", shardID)
@@ -415,6 +426,7 @@ func (r *Runner) CommitOf(ctx context.Context, shardID ids.ShardID, op commitreq
 				Snapshot:           sh.CommittedLSN(),
 				StreamOps:          []commitrequest.StreamOp{op},
 				BaseCatalogVersion: ids.CatalogVersion(sh.CatalogVersion()),
+				DiskFullPolicy:     policy,
 			}
 			if tn.HasTenant() {
 				req.Tenant, req.FencePrecondition = tn, &commitrequest.FencePrecondition{}
@@ -464,8 +476,8 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 			return false, err
 		}
 		seeking := seekKey.IsSome()
-		if w := (streamupkeep.Work{Kind: streamupkeep.BackfillWork, ID: id}); !p.Finished(w) && (seeking || (c.Start != adjudicator.ConsumerStartLatest && (!found || !meta.BackfillDone))) {
-			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w, p)
+		if w := (streamupkeep.Work{Kind: streamupkeep.BackfillWork, ID: id}); !p.Finished(w) && (seeking || (c.Start != adjudicator.ConsumerStartLatest && (!found || !meta.BackfillDone))) && !r.isDiskFull() {
+			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w, p, commitrequest.DiskFullRejectClient)
 		}
 		if !found {
 			continue
@@ -499,14 +511,20 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 		}
 		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && !defectOn(defectConsumerColdStartIgnoresInflight)
 		if w := (streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}); !p.Finished(w) && (st.Due || due || coldInflight) {
-			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w, p)
+			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w, p, commitrequest.DiskFullAllowInternal)
 		}
 	}
 	return false, nil
 }
 
-func (r *Runner) consumerOp(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, w streamupkeep.Work, p *streamupkeep.Pass) error {
-	ans, err := r.CommitOf(ctx, shardID, op, keyspace.NoTenant())
+func (r *Runner) consumerOp(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, w streamupkeep.Work, p *streamupkeep.Pass, policy commitrequest.DiskFullPolicy) error {
+	ans, err := r.CommitOf(ctx, shardID, op, keyspace.NoTenant(), policy)
+	if policy == commitrequest.DiskFullRejectClient {
+		if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.DiskFull {
+			p.Finish(w)
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -551,6 +569,9 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 		case next > now && !defectOn(defectScheduleFiresBeforeScheduledAt):
 			p.Pend(next)
 		default:
+			if r.isDiskFull() && st.BlockedReason == streamkey.BlockedDiskFull && !defectOn(defectScheduleSkipsWhenDiskFull) {
+				continue
+			}
 			if w := (streamupkeep.Work{Kind: streamupkeep.ScheduleFireWork, ID: id}); !p.Finished(w) {
 				return true, r.fireSchedule(ctx, sh.ID, id, w, p)
 			}
@@ -561,7 +582,7 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 
 func (r *Runner) fireSchedule(ctx context.Context, shardID ids.ShardID, id ids.ObjectID, w streamupkeep.Work, p *streamupkeep.Pass) error {
 	p.Finish(w)
-	ans, err := r.CommitOf(ctx, shardID, commitrequest.ScheduleFire{Schedule: id}, keyspace.NoTenant())
+	ans, err := r.CommitOf(ctx, shardID, commitrequest.ScheduleFire{Schedule: id}, keyspace.NoTenant(), commitrequest.DiskFullAllowInternal)
 	if err != nil {
 		return err
 	}

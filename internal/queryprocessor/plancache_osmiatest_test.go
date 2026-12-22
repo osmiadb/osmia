@@ -119,7 +119,7 @@ func TestABatchThatRunsAgainOnTheSameCatalogReusesItsPlans(t *testing.T) {
 	plans := &plancache.Cache{}
 	b := &batchRun{plans: plans, parsed: parseSteps(t, steps), steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}
 	for range 2 {
-		if _, err := run(t.Context(), authorizer{}, begin(t, l), b, nil, nil); err != nil {
+		if _, err := run(t.Context(), authorizer{}, begin(t, l), b, nil, nil, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -128,7 +128,7 @@ func TestABatchThatRunsAgainOnTheSameCatalogReusesItsPlans(t *testing.T) {
 		t.Fatalf("after 2 runs on same catalog, stats = %+v, want misses=%d reuses=%d hits=0 bypasses=0", afterTwo, want, want)
 	}
 	batch(t, l, step("ALTER TABLE t ADD COLUMN m Nullable(INT64)"))
-	res, err := run(t.Context(), authorizer{}, begin(t, l), b, nil, nil)
+	res, err := run(t.Context(), authorizer{}, begin(t, l), b, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +313,7 @@ func runCached(t *testing.T, l *Processor, plans *plancache.Cache, tn tenant.Key
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := execute(tx, plans, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil, nil, loopbackAuth{}, nil)
+	res, err := execute(tx, plans, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil, nil, loopbackAuth{}, nil, nil)
 	out := cacheRun{err: errorText(err), reads: fmt.Sprintf("%+v", tx.Reads())}
 	if err == nil {
 		res.Complete = nil

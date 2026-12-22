@@ -445,7 +445,7 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 			return err
 		}
 		stop.Want = life.Want
-		sv := lifeViolations(i, check.CheckStop(stop))
+		sv := lifeViolations(i, check.CheckStop(stop, nil))
 		res.Violations = append(res.Violations, sv...)
 		if len(sv) == 0 && stop.Stopped {
 			for _, name := range stopScenes(life) {

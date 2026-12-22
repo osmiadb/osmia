@@ -54,9 +54,10 @@ import (
 // Target is present. keyspace.NoTenant is the Global Shard as a sender, and
 // the Streams and the Queues without TENANT KEY as a receiver.
 type DropTarget struct {
-	To     bool
-	Tenant keyspace.Tenant
-	Target opt.Val[ids.ObjectID]
+	To             bool
+	Tenant         keyspace.Tenant
+	Target         opt.Val[ids.ObjectID]
+	DiskFullPolicy commitrequest.DiskFullPolicy
 }
 
 // ShardDiscardCount is the number of the events that a DROP OUTBOX discarded
@@ -230,6 +231,19 @@ func (r *dropRun) add(id ids.ShardID, n uint64) {
 	r.counts = append(r.counts, ShardDiscardCount{ShardID: id, Count: n})
 }
 
+// CommitPolicy controls how ShardCommitter handles the outcomes of one
+// DROP OUTBOX commit attempt.
+type CommitPolicy struct {
+	// Aborted returns the error that ends the commit on Aborted, or nil to retry.
+	Aborted func(commitrequest.Answer) error
+	// Committed runs on Committed before the entry ticket is released.
+	Committed func(context.Context, commitrequest.Answer) error
+	// Unknown returns the error that ends the commit on Unknown.
+	Unknown func(error) error
+	// DiskFullPolicy is stamped on the commit request built for each attempt.
+	DiskFullPolicy commitrequest.DiskFullPolicy
+}
+
 // commit commits the request of the operation op on sh, and returns its
 // answer. When the answer is unknown and op discards events, it invalidates
 // the groups that the senders keep, because the entry can have removed some
@@ -258,6 +272,7 @@ func (r *dropRun) commit(ctx context.Context, sh Shard, op commitrequest.StreamO
 			}
 			return err
 		},
+		DiskFullPolicy: r.d.DiskFullPolicy,
 	})
 	if err != nil {
 		return commitrequest.Answer{}, r.failed(err)

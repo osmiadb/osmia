@@ -38,7 +38,7 @@ func runMultiScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
 	ops, err := history.Ops(rec.history())
@@ -71,7 +71,7 @@ func runMultiScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome) 
 	if len(mergeVs) > 0 {
 		t.Fatalf("mergeShardLayers: %v", mergeVs)
 	}
-	if vs := check.CheckOnlineChanges(mr.frames, ops); len(vs) > 0 {
+	if vs := check.CheckOnlineChanges(mr.frames, ops, nil); len(vs) > 0 {
 		t.Fatalf("CheckOnlineChanges reported: %v", vs)
 	}
 	commitsByShard := make(map[ids.ShardID][]history.Commit, len(mr.byShard))

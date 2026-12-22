@@ -317,15 +317,50 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 			clk.now.Sub(deletedAt), clk.offset())
 	}
 
-	// Enter DISK_FULL first so delivery immediately hits the receiver DISK_FULL
-	// gate once resumed.
+	// Fence all 300 receivers before RESUME OUTBOX (which is rejected while
+	// DISK_FULL) so delivery stalls at TENANT_FENCED until DISK_FULL is active
+	// and UNFENCE TENANT (admitted while DISK_FULL) wakes every group straight
+	// into the receiver DISK_FULL gate.
+	for i := range groups {
+		dst := fmt.Sprintf("r_%03d", i)
+		if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+			Tenant:     tenantKey(dst),
+			FenceToken: fenceToken(dst),
+			Steps:      []*osmiav1.SqlStep{sqlStep("FENCE TENANT")},
+		}); out.code != 0 {
+			t.Fatalf("FENCE TENANT %s: %s", dst, out)
+		}
+	}
+	controlled(t, cl, "RESUME OUTBOX", true)
+	eventually(t, "all 300 pending groups held with TENANT_FENCED", func() bool {
+		rows := cl.queryNotRecorded(t, "", "CROSS TENANT SELECT last_error_reason FROM system.outbox")
+		n := 0
+		for _, r := range rows {
+			if r.GetValues()[0].GetStringValue() == "TENANT_FENCED" {
+				n++
+			}
+		}
+		return n == groups
+	})
+
+	// Enter DISK_FULL, then unfence all 300 receivers so every pending group
+	// immediately hits the receiver DISK_FULL gate.
 	stopBytes := uint64(gauge(t, s, "osmia_disk_write_stop_bytes"))
 	if stopBytes == 0 {
 		t.Fatal("osmia_disk_write_stop_bytes = 0 on durable server")
 	}
 	fullAvail := stopBytes / 2
 	clk.control(fmt.Sprintf(`{"op":"space","name":"disk_space","mode":"avail","avail_bytes":%d}`, fullAvail))
-	controlled(t, cl, "RESUME OUTBOX", true)
+	for i := range groups {
+		dst := fmt.Sprintf("r_%03d", i)
+		if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+			Tenant:     tenantKey(dst),
+			FenceToken: fenceToken(dst),
+			Steps:      []*osmiav1.SqlStep{sqlStep("UNFENCE TENANT")},
+		}); out.code != 0 {
+			t.Fatalf("UNFENCE TENANT %s during DISK_FULL: %s", dst, out)
+		}
+	}
 
 	// Confirm receiver DISK_FULL holds all 300 pending groups with DISK_FULL.
 	eventually(t, "all 300 pending groups held with DISK_FULL", func() bool {

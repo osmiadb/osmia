@@ -19,19 +19,43 @@
 //     guard on diffPendingKey so concurrent TRUNCATE/PURGE/DROP CONSUMER
 //     commits abort instead of dropping NeedsPass. A per-shard heldCache holds
 //     a chunk bitset (<= 512 KiB covering up to 4,194,304 positions, sized to
-//     the actual chunk width) and scans at most 65,536 KV keys per step across
-//     separate Views so multi-window passes stay linear without unbounded
-//     memory or long-lived Views. Each chunk scan proceeds strictly in forward
-//     state-transition order: (1) StreamSchedByID, (2) StreamBySeq for Streams
-//     or ConsumerUnsettled(BandInStream) for Queues, and (3) ConsumerHeldPos
-//     (HeldByDLQ and HeldByOutOfStream scanned in lockstep per consumer and
-//     tenant, walking immutable consumer ID and tenant order). That order
-//     prevents concurrent promotion (1 -> 2), max_age expiry while in-flight
-//     (2 -> 3), dead-lettering (2 -> 3), and bidirectional DLQ/out-of-stream
-//     hold moves from hiding a live event; for Queues, ConsumerShardMeta's
-//     RedrivenCount is re-checked at the end of phase 3 to restart on a
-//     concurrent DLQ redrive back into BandInStream. The cache is cleared on
-//     !HasLeader(), ResetShard, chunk or pass completion, and OCC abort or
+//     the actual chunk width) and a sealed scanState phase, scanning at most
+//     65,536 KV keys per step across separate Views without unbounded memory
+//     or long-lived Views. Each chunk scan proceeds strictly in forward
+//     state-transition order:
+//   - Streams: (1) StreamShardMinPos, StreamShardStats.NextSeq, and
+//     StreamSchedByID, (2) StreamBySeq, and (3) ConsumerHeldPos
+//     (HeldByDLQ and HeldByOutOfStream scanned in lockstep per consumer
+//     and tenant, walking immutable consumer ID and tenant order).
+//   - Queues and Schedules: (1) StreamShardMinPos,
+//     StreamShardStats.NextSeq, and StreamSchedByID, and (2) HeldByDLQ
+//     and ConsumerUnsettled(BandInStream) scanned in lockstep per tenant
+//     within the same View (Queues never hold HeldByOutOfStream).
+//     Because place and AllocSeq allocate seq and pos strictly monotonically
+//     together, that order prevents concurrent promotion (1 -> 2), max_age
+//     expiry while in-flight (2 -> 3), dead-lettering (2 -> 3), bidirectional
+//     DLQ/out-of-stream hold moves, and continuous Queue DLQ redrive
+//     (HeldByDLQ <-> BandInStream) from hiding a live event or starving
+//     progress.
+//     Scan complexity across K chunks of N live, S scheduled, and H held
+//     events over T tenants:
+//   - StreamBySeq and BandInStream break early at pos >= chunkEnd. A
+//     bounded per-tenant resume map (<= 64 KiB, holding
+//     min(nextSeqAtStart, minSchedSeqPastChunkEnd, boundarySeq)) carries
+//     resume sequences into the immediately following chunk for Streams
+//     and for Queue tenants with HeldCount == 0 at chunk end, keeping
+//     those scans O(N + K*T).
+//   - When a Queue tenant has HeldCount > 0 at chunk end or when the
+//     minSchedSeq map reaches its 64 KiB cap, the next chunk cannot
+//     soundly skip past the boundary seq and re-scans from span.Start up
+//     to pos >= chunkEnd (O(K*N) worst case).
+//   - StreamSchedByID is ordered by event ID rather than pos or seq and
+//     scans all S scheduled keys per chunk (O(K*S) worst case).
+//   - ConsumerHeldPos is ordered by pos and stops at chunkEnd, scanning
+//     each held key at most once per pass (O(H)).
+//     The cache is cleared on !HasLeader(), ResetShard, chunk completion
+//     (unless carrying a non-empty bounded resume map into the next
+//     contiguous chunk), pass completion, NeedsPass restart, and OCC abort or
 //     BuildAgain.
 //   - shardRetire calls SyncDrops before scanning each shard so dropped
 //     Streams, Queues, Consumers, and Schedules propagate with retry even
@@ -662,7 +686,8 @@ func (r *Runner) retireFirst(ctx context.Context, st *shardState, v *statemachin
 			return false, err
 		}
 		if found {
-			return true, r.retireScattered(ctx, st, v, d, dpKey, raw, w)
+			_, err := r.retireScattered(ctx, st, v, d, dpKey, raw, w, scatteredChunkPositions)
+			return true, err
 		}
 		stTimes, err := readStreamTimes(v, id)
 		if err != nil {

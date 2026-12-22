@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -564,6 +565,87 @@ func TestInstallSnapshotWaitsForMaintainStreams(t *testing.T) {
 			}
 			close(gate.release)
 			return nil
+		}).Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestMaintainStreamsReturnsZeroDuringInstallDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src, _ := buildSource(t, vfs.NewMem())
+		snap := takeSnapshot(t, src)
+		dst, _ := buildLagging(t, vfs.NewMem())
+		old := view(t, dst)
+
+		drainGate := newStageGate(statemachine.StageInstallDrain)
+		var reclaimEntered atomic.Bool
+		statemachine.SetCommitHook(func(stage statemachine.CommitStage) {
+			switch stage {
+			case statemachine.StageInstallDrain:
+				drainGate.hook(stage)
+			case statemachine.StageBeforeStreamReclaim:
+				reclaimEntered.Store(true)
+			case statemachine.StageAfterStreamMutate, statemachine.StageAfterTablesWrite, statemachine.StageSnapshotHeld, statemachine.StageBrokenReport, statemachine.StageWriteReserved:
+			}
+		})
+		defer statemachine.SetCommitHook(nil)
+		drainGate.armed.Store(true)
+
+		err := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				return dst.InstallSnapshot(snap)
+			}
+			<-drainGate.entered
+			res, err := dst.MaintainStreams()
+			if err != nil {
+				close(drainGate.release)
+				_ = old.Close()
+				return fmt.Errorf("MaintainStreams during drain: %w", err)
+			}
+			if res != (stream.MaintenanceResult{}) {
+				close(drainGate.release)
+				_ = old.Close()
+				return fmt.Errorf("MaintainStreams during drain = %+v, want zero", res)
+			}
+			if reclaimEntered.Load() {
+				close(drainGate.release)
+				_ = old.Close()
+				return errors.New("MaintainStreams entered stream layer while InstallSnapshot was draining")
+			}
+			close(drainGate.release)
+			return old.Close()
+		}).Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestMaintainStreamsReturnsZeroWhenClosedInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dst, _ := buildLagging(t, vfs.NewMem())
+		gate := newStageGate(statemachine.StageBeforeStreamReclaim)
+		statemachine.SetCommitHook(gate.hook)
+		defer statemachine.SetCommitHook(nil)
+		gate.armed.Store(true)
+
+		err := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				res, err := dst.MaintainStreams()
+				if err != nil {
+					return fmt.Errorf("MaintainStreams after Close: %w", err)
+				}
+				if res != (stream.MaintenanceResult{}) {
+					return fmt.Errorf("MaintainStreams after Close = %+v, want zero", res)
+				}
+				return nil
+			}
+			<-gate.entered
+			cerr := dst.Close()
+			close(gate.release)
+			return cerr
 		}).Wait()
 		if err != nil {
 			t.Fatal(err)

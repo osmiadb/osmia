@@ -63,7 +63,7 @@ func TestRetireScatteredOCCConflictPreservesNeedsPass(t *testing.T) {
 		r, sh := newTestRunner(t, clk, ex, m, leader)
 		r.retirement.done = map[Work]bool{}
 		w := Work{Kind: RetireWork, ID: sid}
-		if err := r.retireScattered(t.Context(), r.shards[0], v, eventObject{id: sid}, dpKey, raw, w); err != nil {
+		if _, err := r.retireScattered(t.Context(), r.shards[0], v, eventObject{id: sid}, dpKey, raw, w, scatteredChunkPositions); err != nil {
 			t.Fatal(err)
 		}
 		_ = sh

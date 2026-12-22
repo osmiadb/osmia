@@ -217,8 +217,9 @@ type Views struct {
 	// LSN once.
 	waiters []waiter
 	// installing is true while the Machine installs a snapshot, and
-	// releasing is the number of the releases that reclaim the Stream layer
-	// now. An install waits until no View is open and no release runs.
+	// releasing is the number of the releases and MaintainStreams calls that
+	// run on the Stream layer now. An install waits until no View is open and
+	// no release or MaintainStreams runs.
 	installing bool
 	releasing  int
 	// snapshots holds the snapshots of the Machine that are not closed.
@@ -342,9 +343,9 @@ func (m *Machine) MaintainStreams() (stream.MaintenanceResult, error) {
 	if err != nil {
 		if errors.Is(err, stream.ErrClosed) {
 			m.views.mu.Lock()
-			gone := m.views.stopped != nil || m.views.installing || m.views.streams != streams
+			stopped := m.views.stopped != nil
 			m.views.mu.Unlock()
-			if gone {
+			if stopped {
 				return stream.MaintenanceResult{}, nil
 			}
 		}

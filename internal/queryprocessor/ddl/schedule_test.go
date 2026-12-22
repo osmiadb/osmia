@@ -102,14 +102,14 @@ func TestDropScheduleRemovesItsKeys(t *testing.T) {
 	if err := CreateSchedule(m, catalog.PublicID, "s", "public.s", testSchedule(5)); err != nil {
 		t.Fatal(err)
 	}
-	if err := DropSchedule(m, catalog.PublicID, "s", 5); err != nil {
+	if err := DropSchedule(m, catalog.PublicID, catalog.PublicName, "s", 5); err != nil {
 		t.Fatal(err)
 	}
 	m.commit(t, time.Unix(1, 0))
 	if len(m.keys) != 0 {
 		t.Errorf("CREATE and DROP SCHEDULE left the keys %q, want none", m.keys)
 	}
-	if err := DropSchedule(m, catalog.PublicID, "s", 5); err == nil {
+	if err := DropSchedule(m, catalog.PublicID, catalog.PublicName, "s", 5); err == nil {
 		t.Error("DropSchedule of a schedule with no definition: no error")
 	}
 }

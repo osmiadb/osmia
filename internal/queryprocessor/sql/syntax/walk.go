@@ -298,6 +298,36 @@ func (w *walker) stmt(s Statement) {
 		if n != nil {
 			w.visit(n)
 		}
+	case *CreateRole:
+		if n != nil {
+			w.visit(n)
+		}
+	case *DropRole:
+		if n != nil {
+			w.visit(n)
+		}
+	case *Grant:
+		if n != nil {
+			w.visit(n)
+		}
+	case *Revoke:
+		if n != nil {
+			w.visit(n)
+		}
+	case *CreateToken:
+		if n == nil || !w.visit(n) {
+			return
+		}
+		w.settings(n.Settings)
+	case *AlterToken:
+		if n == nil || !w.visit(n) {
+			return
+		}
+		w.settings(n.Settings)
+	case *DropToken:
+		if n != nil {
+			w.visit(n)
+		}
 	case *Unparsed:
 		if n != nil {
 			w.visit(n)

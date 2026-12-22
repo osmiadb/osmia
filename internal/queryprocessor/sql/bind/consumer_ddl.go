@@ -41,11 +41,11 @@ type AlterConsumer struct {
 
 // DropConsumer is a DROP CONSUMER of a Consumer that exists.
 type DropConsumer struct {
-	// Namespace is the namespace of the Consumer, Name the name of the
-	// Consumer in it, and ID its object ID.
-	Namespace catalog.ObjectID
-	Name      string
-	ID        catalog.ObjectID
+	// Namespace is the namespace of the Consumer, Schema its name, Name the
+	// name of the Consumer in it, and ID its object ID.
+	Namespace    catalog.ObjectID
+	Schema, Name string
+	ID           catalog.ObjectID
 }
 
 func (*CreateConsumer) bound() {}
@@ -220,12 +220,12 @@ func sizeSetting(v ddlsettings.Value) opt.Val[uint64] {
 // Consumer, so CASCADE binds to the same. With IF EXISTS, a Consumer that
 // does not exist binds to Nothing.
 func (b ddlBinder) bindDropConsumer(s *syntax.DropConsumer) (Statement, error) {
-	def, ns, _, err := consumer(s.Name, b.s.cfg.catalog.Reads)
+	def, ns, nsName, err := consumer(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
 			return &Nothing{}, nil
 		}
 		return nil, err
 	}
-	return &DropConsumer{Namespace: ns, Name: s.Name.Name.Name, ID: def.ID}, nil
+	return &DropConsumer{Namespace: ns, Schema: nsName, Name: s.Name.Name.Name, ID: def.ID}, nil
 }

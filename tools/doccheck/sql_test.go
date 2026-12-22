@@ -164,6 +164,13 @@ func TestParsedInFull(t *testing.T) {
 		statements.PauseOutbox:            true,
 		statements.ResumeOutbox:           true,
 		statements.DropOutbox:             true,
+		statements.CreateRole:             true,
+		statements.DropRole:               true,
+		statements.Grant:                  true,
+		statements.Revoke:                 true,
+		statements.CreateToken:            true,
+		statements.AlterToken:             true,
+		statements.DropToken:              true,
 	}
 	for _, k := range statements.All() {
 		if got := parsedInFull(k); got != full[k] {

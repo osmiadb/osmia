@@ -189,6 +189,10 @@ func dropEvents(tx Txn, ns catalog.ObjectID, name, full string, d catalog.Descri
 	if err := removeTypeUsers(tx, []columnsUser{u}); err != nil {
 		return err
 	}
+	schema, object := catalog.SplitName(full)
+	if err := deleteObjectGrants(tx, d.Object().Kind, schema, object); err != nil {
+		return err
+	}
 	if err := tx.Delete(catalog.NameKey(ns, name)); err != nil {
 		return err
 	}

@@ -37,6 +37,7 @@ var contextualSQLKeywords = []string{
 	"CLUSTER",
 	"COLUMN",
 	"CONFLICT",
+	"CONSUME",
 	"CONSUMER",
 	"DATA",
 	"DEFER",

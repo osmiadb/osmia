@@ -162,7 +162,7 @@ func TestAStatementOnAScheduleFindsOnlyASchedule(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bind %q: %v", sql, err)
 		}
-		if got, want := s, (&DropSchedule{Namespace: catalog.PublicID, Name: "nightly", ID: 3}); *got.(*DropSchedule) != *want {
+		if got, want := s, (&DropSchedule{Namespace: catalog.PublicID, Schema: "public", Name: "nightly", ID: 3}); *got.(*DropSchedule) != *want {
 			t.Errorf("bind %q = %+v, want %+v", sql, got, want)
 		}
 	}

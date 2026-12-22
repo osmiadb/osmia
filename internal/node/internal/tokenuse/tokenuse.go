@@ -1,0 +1,445 @@
+// Package tokenuse tracks node-local last_used_at timestamps for static
+// tokens (keyed by ids.ObjectID) and persists dirty state to
+// <data-dir>/token-usage at most once per minute without bumping
+// catalog_version.
+//
+// Invariants:
+//   - All fields of Tracker are unexported so hub packages holding *Tracker do
+//     not expose internal synchronization or map state.
+//   - Lock order: saveMu -> mu (never the reverse). File I/O never holds mu.
+//   - Encode emits entries in strictly sorted TokenID order with a trailing
+//     CRC-32C checksum.
+//   - Decode validates size bounds, magic, version, CRC-32C, count limit,
+//     non-zero TokenID, and strict sort order before allocating.
+//   - In memory mode (--in-memory), timestamps stay in memory and no
+//     background flush task or file I/O runs.
+package tokenuse
+
+import (
+	"cmp"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+)
+
+// FileName is the node-local file name inside the data directory.
+const FileName = "token-usage"
+
+// FlushInterval is the minimum interval between periodic disk flushes.
+const FlushInterval = time.Minute
+
+const flushTaskName = "flush token usage"
+
+const (
+	magic         = "OSMIATKU"
+	formatVersion = uint32(1)
+	headerBytes   = 8 + 4 + 4 // magic + version + count
+	entryBytes    = 8 + 8     // token_id + last_used_micros
+	trailerBytes  = 4         // CRC-32C
+	maxEntries    = 1 << 18
+	maxFileBytes  = headerBytes + maxEntries*entryBytes + trailerBytes
+)
+
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
+// Entry is one persisted token usage timestamp.
+type Entry struct {
+	TokenID        ids.ObjectID
+	LastUsedMicros ids.EpochMicros
+}
+
+// Tracker owns node-local static token last_used_at timestamps and their
+// rate-limited persistence to <dir>/token-usage.
+type Tracker struct {
+	fs       vfs.FS
+	dir      string
+	clk      clock.Clock
+	inMemory bool
+
+	task   *background.Task
+	saveMu sync.Mutex
+
+	mu          sync.Mutex
+	entries     map[ids.ObjectID]ids.EpochMicros
+	dirty       bool
+	lastFlushed time.Time
+	hasFlushed  bool
+}
+
+var _ authz.UsageRecorder = (*Tracker)(nil)
+
+// Open loads <dir>/token-usage when present (returning diskerr.ErrDataCorrupted
+// on corrupt contents), or starts empty when absent or in memory mode.
+func Open(fsys vfs.FS, dir string, clk clock.Clock, inMemory bool) (*Tracker, error) {
+	if clk == nil {
+		return nil, errors.New("open token usage tracker: clock is nil")
+	}
+	if !inMemory && fsys == nil {
+		return nil, errors.New("open token usage tracker: filesystem is nil")
+	}
+	t := &Tracker{
+		fs:       fsys,
+		dir:      dir,
+		clk:      clk,
+		inMemory: inMemory,
+		entries:  map[ids.ObjectID]ids.EpochMicros{},
+	}
+	if inMemory {
+		return t, nil
+	}
+	path := filepath.Join(dir, FileName)
+	info, err := fsys.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return t, nil
+	}
+	if err != nil {
+		return nil, diskerr.Corrupted(fmt.Errorf("stat token usage file %s: %w", path, err))
+	}
+	if info.Size() > maxFileBytes {
+		return nil, diskerr.Corrupted(fmt.Errorf("token usage file %s has %d bytes, more than limit %d", path, info.Size(), maxFileBytes))
+	}
+	data, err := vfs.ReadFile(fsys, path)
+	if err != nil {
+		return nil, diskerr.Corrupted(fmt.Errorf("read token usage file %s: %w", path, err))
+	}
+	entries, err := Decode(data)
+	if err != nil {
+		return nil, diskerr.Corrupted(fmt.Errorf("decode token usage file %s: %w", path, err))
+	}
+	for _, e := range entries {
+		t.entries[e.TokenID] = e.LastUsedMicros
+	}
+	return t, nil
+}
+
+// RecordTokenUse advances the last_used_at timestamp for static token id
+// monotonically. Zero IDs are ignored.
+func (t *Tracker) RecordTokenUse(id ids.ObjectID, at time.Time) {
+	if id == 0 {
+		return
+	}
+	micros := ids.EpochMicrosOf(at)
+	t.mu.Lock()
+	prev, exists := t.entries[id]
+	shouldSchedule := false
+	if !exists || micros > prev {
+		t.entries[id] = micros
+		if !t.dirty {
+			t.dirty = true
+			shouldSchedule = true
+		}
+	}
+	task := t.task
+	t.mu.Unlock()
+	if shouldSchedule && task != nil {
+		task.Schedule(t.nextFlushAt())
+	}
+}
+
+// LastUsed returns the recorded last_used_at timestamp for id.
+func (t *Tracker) LastUsed(id ids.ObjectID) (time.Time, bool) {
+	t.mu.Lock()
+	micros, ok := t.entries[id]
+	t.mu.Unlock()
+	if !ok {
+		return time.Time{}, false
+	}
+	return micros.Time(), true
+}
+
+// Prune removes entries whose token ID is not present in live.
+func (t *Tracker) Prune(live map[ids.ObjectID]struct{}) {
+	t.mu.Lock()
+	removed := false
+	for id := range t.entries {
+		if _, ok := live[id]; !ok {
+			delete(t.entries, id)
+			removed = true
+		}
+	}
+	shouldSchedule := false
+	if removed && !t.dirty {
+		t.dirty = true
+		shouldSchedule = true
+	}
+	task := t.task
+	t.mu.Unlock()
+	if shouldSchedule && task != nil {
+		task.Schedule(t.nextFlushAt())
+	}
+}
+
+func (t *Tracker) nextFlushAt() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.clk.Now()
+	if t.hasFlushed {
+		target := t.lastFlushed.Add(FlushInterval)
+		if target.After(now) {
+			return target
+		}
+		return now
+	}
+	return now.Add(FlushInterval)
+}
+
+// Start registers the periodic flush task on ex when not in memory mode.
+func (t *Tracker) Start(ex *background.Executor, stopOnFailure func(error)) {
+	if t.inMemory {
+		return
+	}
+	t.mu.Lock()
+	t.task = ex.Register(flushTaskName, background.Maintenance, t.flushStep, stopOnFailure)
+	dirty := t.dirty
+	task := t.task
+	t.mu.Unlock()
+	if dirty {
+		task.Schedule(t.nextFlushAt())
+	}
+}
+
+// Close stops the periodic flush task if started.
+func (t *Tracker) Close() error {
+	t.mu.Lock()
+	task := t.task
+	t.mu.Unlock()
+	if task == nil {
+		return nil
+	}
+	if err := task.Close(); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("close the background task %s: %w", flushTaskName, err)
+	}
+	return nil
+}
+
+func (t *Tracker) flushStep(context.Context) (background.Next, error) {
+	_, nextWait, err := t.flushIfDue()
+	if err != nil {
+		return background.Next{}, err
+	}
+	if nextWait <= 0 {
+		return background.Next{}, nil
+	}
+	return background.Next{At: t.clk.Now().Add(nextWait)}, nil
+}
+
+// Flush atomically writes dirty entries to <dir>/token-usage immediately.
+// It is a no-op in memory mode or when no changes are pending.
+func (t *Tracker) Flush() error {
+	if t.inMemory {
+		return nil
+	}
+	t.saveMu.Lock()
+	defer t.saveMu.Unlock()
+	t.mu.Lock()
+	if !t.dirty {
+		t.mu.Unlock()
+		return nil
+	}
+	entries := sortedEntriesLocked(t.entries)
+	now := t.clk.Now()
+	t.dirty = false
+	t.mu.Unlock()
+	if err := t.writeEntries(entries); err != nil {
+		t.mu.Lock()
+		t.dirty = true
+		t.mu.Unlock()
+		return err
+	}
+	t.mu.Lock()
+	t.lastFlushed = now
+	t.hasFlushed = true
+	t.mu.Unlock()
+	return nil
+}
+
+func (t *Tracker) flushIfDue() (bool, time.Duration, error) {
+	if t.inMemory {
+		return false, 0, nil
+	}
+	t.saveMu.Lock()
+	defer t.saveMu.Unlock()
+	t.mu.Lock()
+	if !t.dirty {
+		t.mu.Unlock()
+		return false, 0, nil
+	}
+	now := t.clk.Now()
+	if t.hasFlushed && now.Before(t.lastFlushed.Add(FlushInterval)) {
+		wait := t.lastFlushed.Add(FlushInterval).Sub(now)
+		t.mu.Unlock()
+		return false, wait, nil
+	}
+	entries := sortedEntriesLocked(t.entries)
+	t.dirty = false
+	t.mu.Unlock()
+	if err := t.writeEntries(entries); err != nil {
+		t.mu.Lock()
+		t.dirty = true
+		t.mu.Unlock()
+		return false, 0, err
+	}
+	t.mu.Lock()
+	t.lastFlushed = now
+	t.hasFlushed = true
+	stillDirty := t.dirty
+	t.mu.Unlock()
+	if stillDirty {
+		return true, FlushInterval, nil
+	}
+	return true, 0, nil
+}
+
+func sortedEntriesLocked(m map[ids.ObjectID]ids.EpochMicros) []Entry {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]Entry, 0, len(m))
+	for id, micros := range m {
+		out = append(out, Entry{TokenID: id, LastUsedMicros: micros})
+	}
+	slices.SortFunc(out, func(a, b Entry) int { return cmp.Compare(a.TokenID, b.TokenID) })
+	return out
+}
+
+func (t *Tracker) writeEntries(entries []Entry) error {
+	encoded, err := Encode(entries)
+	if err != nil {
+		return fmt.Errorf("encode token usage state: %w", err)
+	}
+	path := filepath.Join(t.dir, FileName)
+	tmp := path + ".tmp"
+	if err := t.fs.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return diskerr.WriteFailed(fmt.Errorf("remove stale token usage temp file %s: %w", tmp, err))
+	}
+	f, err := t.fs.Create(tmp)
+	if err != nil {
+		return diskerr.WriteFailed(fmt.Errorf("create token usage temp file %s: %w", tmp, err))
+	}
+	werr := writeAll(f, encoded)
+	serr := f.Sync()
+	cerr := f.Close()
+	if werr != nil || serr != nil || cerr != nil {
+		return diskerr.WriteFailed(fmt.Errorf("write and sync token usage temp file %s: %w", tmp, errors.Join(werr, serr, cerr)))
+	}
+	if err := t.fs.Rename(tmp, path); err != nil {
+		return diskerr.WriteFailed(fmt.Errorf("rename token usage temp file %s to %s: %w", tmp, path, err))
+	}
+	if err := syncDir(t.fs, t.dir); err != nil {
+		return diskerr.WriteFailed(fmt.Errorf("sync token usage directory %s: %w", t.dir, err))
+	}
+	return nil
+}
+
+func writeAll(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func syncDir(fsys vfs.FS, dir string) error {
+	d, err := fsys.OpenDir(dir)
+	if err != nil {
+		return err
+	}
+	serr := d.Sync()
+	cerr := d.Close()
+	return errors.Join(serr, cerr)
+}
+
+// Encode serializes entries into its canonical CRC-32C-protected binary form.
+func Encode(entries []Entry) ([]byte, error) {
+	if len(entries) > maxEntries {
+		return nil, fmt.Errorf("token usage entry count %d exceeds limit %d", len(entries), maxEntries)
+	}
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b Entry) int { return cmp.Compare(a.TokenID, b.TokenID) })
+	buf := make([]byte, 0, headerBytes+len(sorted)*entryBytes+trailerBytes)
+	buf = append(buf, magic...)
+	buf = binary.BigEndian.AppendUint32(buf, formatVersion)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(sorted)))
+	for i, e := range sorted {
+		if e.TokenID == 0 {
+			return nil, errors.New("token usage entry has token_id 0")
+		}
+		if i > 0 && sorted[i-1].TokenID == e.TokenID {
+			return nil, fmt.Errorf("duplicate token usage entry for token_id %d", e.TokenID)
+		}
+		buf = binary.BigEndian.AppendUint64(buf, uint64(e.TokenID))
+		buf = binary.BigEndian.AppendUint64(buf, uint64(e.LastUsedMicros))
+	}
+	crc := crc32.Checksum(buf, crcTable)
+	return binary.BigEndian.AppendUint32(buf, crc), nil
+}
+
+// Decode validates and decodes bytes produced by Encode. All byte and count
+// checks run before allocating the output slice.
+func Decode(b []byte) ([]Entry, error) {
+	if len(b) < headerBytes+trailerBytes {
+		return nil, fmt.Errorf("token usage payload has %d bytes, want at least %d", len(b), headerBytes+trailerBytes)
+	}
+	if len(b) > maxFileBytes {
+		return nil, fmt.Errorf("token usage payload has %d bytes, more than limit %d", len(b), maxFileBytes)
+	}
+	if string(b[:8]) != magic {
+		return nil, errors.New("token usage payload has invalid magic")
+	}
+	if ver := binary.BigEndian.Uint32(b[8:12]); ver != formatVersion {
+		return nil, fmt.Errorf("token usage payload has version %d, want %d", ver, formatVersion)
+	}
+	payloadEnd := len(b) - trailerBytes
+	wantCRC := binary.BigEndian.Uint32(b[payloadEnd:])
+	if gotCRC := crc32.Checksum(b[:payloadEnd], crcTable); gotCRC != wantCRC {
+		return nil, fmt.Errorf("token usage payload checksum %08x does not match %08x", gotCRC, wantCRC)
+	}
+	count := binary.BigEndian.Uint32(b[12:16])
+	if count > maxEntries {
+		return nil, fmt.Errorf("token usage payload has %d entries, more than limit %d", count, maxEntries)
+	}
+	wantBytes := headerBytes + uint64(count)*entryBytes + trailerBytes
+	if wantBytes != uint64(len(b)) {
+		return nil, fmt.Errorf("token usage payload has %d bytes, want %d for %d entries", len(b), wantBytes, count)
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	out := make([]Entry, count)
+	off := headerBytes
+	for i := range count {
+		id := ids.ObjectID(binary.BigEndian.Uint64(b[off : off+8]))
+		off += 8
+		micros := ids.EpochMicros(binary.BigEndian.Uint64(b[off : off+8]))
+		off += 8
+		if id == 0 {
+			return nil, fmt.Errorf("token usage entry %d has token_id 0", i)
+		}
+		if i > 0 && out[i-1].TokenID >= id {
+			return nil, fmt.Errorf("token usage entries are not strictly sorted at index %d", i)
+		}
+		out[i] = Entry{TokenID: id, LastUsedMicros: micros}
+	}
+	return out, nil
+}

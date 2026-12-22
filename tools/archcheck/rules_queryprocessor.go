@@ -308,6 +308,7 @@ var queryprocessorComponents = map[string]Component{
 	},
 	"queryprocessor/ddl": {
 		MayUse: []string{
+			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/account",
 			"queryprocessor/types",
@@ -320,6 +321,7 @@ var queryprocessorComponents = map[string]Component{
 	},
 	"queryprocessor/catalog": {
 		MayUse: []string{
+			"queryprocessor/authz",
 			"queryprocessor/types",
 			"format/keyspace",
 			"format/keyspace/consumerkey",

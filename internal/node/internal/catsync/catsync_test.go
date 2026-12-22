@@ -94,6 +94,11 @@ func TestThePutOfADefinitionIsNoWriteOfTheSync(t *testing.T) {
 		{"schedule", logentry.TablePut{Key: catalog.DescriptorKey(14), Value: encode(testSchedule(14))}, true},
 		{"namespace", logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: encode(&catalog.Namespace{ID: catalog.PublicID})}, false},
 		{"name", logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}, false},
+		{"auth role", logentry.TablePut{Key: catalog.RoleSpan().Start, Value: []byte{1}}, false},
+		{"auth grant", logentry.TablePut{Key: catalog.GrantSpan().Start, Value: []byte{1}}, false},
+		{"auth token", logentry.TablePut{Key: catalog.TokenKey(1), Value: []byte{1}}, false},
+		{"auth issuer", logentry.TablePut{Key: catalog.IssuerSpan().Start, Value: []byte{1}}, false},
+		{"auth token_hash", logentry.TablePut{Key: catalog.TokenHashSpan().Start, Value: []byte{1}}, false},
 	} {
 		if got, err := isDefinition(c.put); err != nil || got != c.def {
 			t.Errorf("%s: isDefinition = (%v, %v), want %v", c.name, got, err, c.def)

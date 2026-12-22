@@ -97,6 +97,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 )
 
 // Versions keeps the decoded catalog of each catalog version that a live
@@ -190,6 +191,7 @@ type Version struct {
 	size        lazyCache[int64]
 	hasShared   lazyCache[bool]
 	tenantTypes lazyCache[[]ObjectID]
+	auth        lazyCache[AuthSnapshot]
 
 	mu sync.RWMutex
 	// names holds the objects of the names that exist, and descriptors the
@@ -237,6 +239,14 @@ func (v *Version) TenantTypes(scan Scan) (int, error) {
 // the slice.
 func (v *Version) TenantTypeIDs(scan Scan) ([]ObjectID, error) {
 	return v.tenantTypes.get(scan.TenantTypeIDs)
+}
+
+// Auth returns the immutable auth catalog snapshot loaded from keys 0x0d..0x11
+// for v. The first call loads it with scan and caches it for v.
+func (v *Version) Auth(scan Scan) (authz.Snapshot, error) {
+	return v.auth.get(func() (AuthSnapshot, error) {
+		return LoadAuthSnapshot(scan)
+	})
 }
 
 // Reader returns the catalog of v as a statement reads it: get reads the

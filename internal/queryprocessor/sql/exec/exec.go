@@ -75,7 +75,6 @@ package exec
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
@@ -1173,15 +1172,15 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.AlterConsumer:
 		return Result{}, ddl.AlterConsumer(tx, p.Full, p.Def)
 	case *plan.DropConsumer:
-		return Result{}, ddl.DropConsumer(tx, p.Namespace, p.Name, p.ID)
+		return Result{}, ddl.DropConsumer(tx, p.Namespace, p.Schema, p.Name, p.ID)
 	case *plan.CreateSchedule:
 		return ddlExecutor{tx: tx}.createSchedule(p)
 	case *plan.AlterSchedule:
 		return Result{}, ddl.AlterSchedule(tx, p.Full, p.Def)
 	case *plan.DropSchedule:
-		return Result{}, ddl.DropSchedule(tx, p.Namespace, p.Name, p.ID)
+		return Result{}, ddl.DropSchedule(tx, p.Namespace, p.Schema, p.Name, p.ID)
 	case *plan.Nothing:
 		return Result{}, nil
 	}
-	return Result{}, fmt.Errorf("the executor has no function for the plan %T", p)
+	return ddlExecutor{tx: tx}.execAuth(p, tx.Time())
 }

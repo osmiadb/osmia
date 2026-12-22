@@ -252,6 +252,10 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 			n.stopOnFailure(err)
 			return err
 		}
+		if err := n.notifyMetaCatalog(sh); err != nil {
+			n.stopOnFailure(err)
+			return err
+		}
 	}
 	if schedules {
 		// The pass of the transitions catches the Global Shard up with the

@@ -190,6 +190,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/catobserver"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
@@ -197,6 +198,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -342,6 +344,8 @@ type Node struct {
 	ref            *refkv.Store
 	refSrc         refkv.Source
 	uptime         *uptime.Tracker
+	catObservers   *catobserver.Registry
+	tokenUsage     *tokenuse.Tracker
 	metricsAgg     *nodemetrics.Aggregator
 	metricsCol     *nodemetrics.Collector
 	checkpointer   *checkpointer.Checkpointer
@@ -451,6 +455,13 @@ func open(o Options) (*Node, error) {
 		Now:    up.Now,
 		WakeAt: up.WakeAt,
 	}
+	tu, err := tokenuse.Open(o.FS, o.Dir, o.Clock, o.InMemory)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, errors.Join(err, pool.Close())
+	}
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
@@ -464,7 +475,7 @@ func open(o Options) (*Node, error) {
 			Executor:    o.Executor,
 		})
 		if err != nil {
-			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
+			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), tu.Close(), pool.Close())
 		}
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	}
@@ -490,6 +501,9 @@ func open(o Options) (*Node, error) {
 				}
 			}
 		}
+		if cerr := tu.Close(); cerr != nil {
+			cause = errors.Join(cause, fmt.Errorf("close token usage tracker: %w", cerr))
+		}
 		if cerr := pool.Close(); cerr != nil {
 			cause = errors.Join(cause, fmt.Errorf("close the KV pool: %w", cerr))
 		}
@@ -507,7 +521,7 @@ func open(o Options) (*Node, error) {
 			for _, opened := range logs {
 				err = errors.Join(err, opened.Close())
 			}
-			err = errors.Join(err, cl.Close(), pool.Close())
+			err = errors.Join(err, cl.Close(), tu.Close(), pool.Close())
 			if !o.InMemory {
 				err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 			}
@@ -585,7 +599,7 @@ func open(o Options) (*Node, error) {
 	if err := up.Save(); err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, !o.InMemory, o)
+	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, !o.InMemory, o)
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
@@ -848,7 +862,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.uptime.Close())
+	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.uptime.Close(), n.tokenUsage.Close())
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr
@@ -858,6 +872,9 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		if err == nil {
 			if uerr := n.uptime.Save(); uerr != nil {
 				err = errors.Join(err, fmt.Errorf("save uptime on close: %w", uerr))
+			}
+			if terr := n.tokenUsage.Flush(); terr != nil {
+				err = errors.Join(err, fmt.Errorf("flush token usage on close: %w", terr))
 			}
 		}
 	}

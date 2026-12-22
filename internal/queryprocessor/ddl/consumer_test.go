@@ -90,7 +90,7 @@ func TestCreateAndDropConsumerKeepTheConsumersOfTheStream(t *testing.T) {
 	if got := attachedIDs(t, m, 4); !slices.Equal(got, []catalog.ObjectID{10, 11, 12}) {
 		t.Errorf("the stream lists the consumers %v, want [10 11 12]", got)
 	}
-	if err := DropConsumer(m, catalog.PublicID, "d", 11); err != nil {
+	if err := DropConsumer(m, catalog.PublicID, catalog.PublicName, "d", 11); err != nil {
 		t.Fatal(err)
 	}
 	if got := attachedIDs(t, m, 4); !slices.Equal(got, []catalog.ObjectID{10, 12}) {

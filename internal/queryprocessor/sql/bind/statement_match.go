@@ -42,6 +42,15 @@ type StatementCases[R any] struct {
 	CreateSchedule    func(*CreateSchedule) R
 	AlterSchedule     func(*AlterSchedule) R
 	DropSchedule      func(*DropSchedule) R
+	CreateRole        func(*CreateRole) R
+	DropRole          func(*DropRole) R
+	GrantRole         func(*GrantRole) R
+	RevokeRole        func(*RevokeRole) R
+	GrantPrivileges   func(*GrantPrivileges) R
+	RevokePrivileges  func(*RevokePrivileges) R
+	CreateToken       func(*CreateToken) R
+	AlterToken        func(*AlterToken) R
+	DropToken         func(*DropToken) R
 	Nothing           func(*Nothing) R
 }
 
@@ -90,6 +99,15 @@ type statementVisitor interface {
 	createSchedule(*CreateSchedule)
 	alterSchedule(*AlterSchedule)
 	dropSchedule(*DropSchedule)
+	createRole(*CreateRole)
+	dropRole(*DropRole)
+	grantRole(*GrantRole)
+	revokeRole(*RevokeRole)
+	grantPrivileges(*GrantPrivileges)
+	revokePrivileges(*RevokePrivileges)
+	createToken(*CreateToken)
+	alterToken(*AlterToken)
+	dropToken(*DropToken)
 	nothing(*Nothing)
 }
 
@@ -134,14 +152,25 @@ func (m *statementMatcher[R]) redrive(s *Redrive) { m.out = m.cases.Redrive(s) }
 func (m *statementMatcher[R]) deleteDeadLetters(s *DeleteDeadLetters) {
 	m.out = m.cases.DeleteDeadLetters(s)
 }
-func (m *statementMatcher[R]) seekConsumer(s *SeekConsumer)     { m.out = m.cases.SeekConsumer(s) }
-func (m *statementMatcher[R]) createConsumer(s *CreateConsumer) { m.out = m.cases.CreateConsumer(s) }
-func (m *statementMatcher[R]) alterConsumer(s *AlterConsumer)   { m.out = m.cases.AlterConsumer(s) }
-func (m *statementMatcher[R]) dropConsumer(s *DropConsumer)     { m.out = m.cases.DropConsumer(s) }
-func (m *statementMatcher[R]) createSchedule(s *CreateSchedule) { m.out = m.cases.CreateSchedule(s) }
-func (m *statementMatcher[R]) alterSchedule(s *AlterSchedule)   { m.out = m.cases.AlterSchedule(s) }
-func (m *statementMatcher[R]) dropSchedule(s *DropSchedule)     { m.out = m.cases.DropSchedule(s) }
-func (m *statementMatcher[R]) nothing(s *Nothing)               { m.out = m.cases.Nothing(s) }
+func (m *statementMatcher[R]) seekConsumer(s *SeekConsumer)       { m.out = m.cases.SeekConsumer(s) }
+func (m *statementMatcher[R]) createConsumer(s *CreateConsumer)   { m.out = m.cases.CreateConsumer(s) }
+func (m *statementMatcher[R]) alterConsumer(s *AlterConsumer)     { m.out = m.cases.AlterConsumer(s) }
+func (m *statementMatcher[R]) dropConsumer(s *DropConsumer)       { m.out = m.cases.DropConsumer(s) }
+func (m *statementMatcher[R]) createSchedule(s *CreateSchedule)   { m.out = m.cases.CreateSchedule(s) }
+func (m *statementMatcher[R]) alterSchedule(s *AlterSchedule)     { m.out = m.cases.AlterSchedule(s) }
+func (m *statementMatcher[R]) dropSchedule(s *DropSchedule)       { m.out = m.cases.DropSchedule(s) }
+func (m *statementMatcher[R]) createRole(s *CreateRole)           { m.out = m.cases.CreateRole(s) }
+func (m *statementMatcher[R]) dropRole(s *DropRole)               { m.out = m.cases.DropRole(s) }
+func (m *statementMatcher[R]) grantRole(s *GrantRole)             { m.out = m.cases.GrantRole(s) }
+func (m *statementMatcher[R]) revokeRole(s *RevokeRole)           { m.out = m.cases.RevokeRole(s) }
+func (m *statementMatcher[R]) grantPrivileges(s *GrantPrivileges) { m.out = m.cases.GrantPrivileges(s) }
+func (m *statementMatcher[R]) revokePrivileges(s *RevokePrivileges) {
+	m.out = m.cases.RevokePrivileges(s)
+}
+func (m *statementMatcher[R]) createToken(s *CreateToken) { m.out = m.cases.CreateToken(s) }
+func (m *statementMatcher[R]) alterToken(s *AlterToken)   { m.out = m.cases.AlterToken(s) }
+func (m *statementMatcher[R]) dropToken(s *DropToken)     { m.out = m.cases.DropToken(s) }
+func (m *statementMatcher[R]) nothing(s *Nothing)         { m.out = m.cases.Nothing(s) }
 
 func (s *Select) accept(v statementVisitor)            { v.selectStmt(s) }
 func (s *Explain) accept(v statementVisitor)           { v.explain(s) }
@@ -180,4 +209,13 @@ func (s *DropConsumer) accept(v statementVisitor)      { v.dropConsumer(s) }
 func (s *CreateSchedule) accept(v statementVisitor)    { v.createSchedule(s) }
 func (s *AlterSchedule) accept(v statementVisitor)     { v.alterSchedule(s) }
 func (s *DropSchedule) accept(v statementVisitor)      { v.dropSchedule(s) }
+func (s *CreateRole) accept(v statementVisitor)        { v.createRole(s) }
+func (s *DropRole) accept(v statementVisitor)          { v.dropRole(s) }
+func (s *GrantRole) accept(v statementVisitor)         { v.grantRole(s) }
+func (s *RevokeRole) accept(v statementVisitor)        { v.revokeRole(s) }
+func (s *GrantPrivileges) accept(v statementVisitor)   { v.grantPrivileges(s) }
+func (s *RevokePrivileges) accept(v statementVisitor)  { v.revokePrivileges(s) }
+func (s *CreateToken) accept(v statementVisitor)       { v.createToken(s) }
+func (s *AlterToken) accept(v statementVisitor)        { v.alterToken(s) }
+func (s *DropToken) accept(v statementVisitor)         { v.dropToken(s) }
 func (s *Nothing) accept(v statementVisitor)           { v.nothing(s) }

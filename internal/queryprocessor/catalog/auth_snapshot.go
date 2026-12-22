@@ -1,0 +1,459 @@
+package catalog
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// LoadRoles returns all roles (built-in roles plus stored 0x0d records) keyed
+// by role name.
+func LoadRoles(scan Scan) (map[authz.RoleName]RoleRecord, error) {
+	roles := make(map[authz.RoleName]RoleRecord, len(BuiltinRoles()))
+	for _, r := range BuiltinRoles() {
+		roles[r] = RoleRecord{Name: r, BuiltIn: true}
+	}
+	span := RoleSpan()
+	err := scan(span.Start, span.End, func(key, value []byte) error {
+		keyRole, err := DecodeRoleKey(key)
+		if err != nil {
+			return err
+		}
+		rec, err := DecodeRoleRecord(value)
+		if err != nil {
+			return err
+		}
+		if rec.Name != keyRole {
+			return fmt.Errorf("role key %q holds record for role %q", keyRole, rec.Name)
+		}
+		roles[rec.Name] = rec
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return roles, nil
+}
+
+// SortedRoles returns all roles in sorted name order.
+func SortedRoles(roles map[authz.RoleName]RoleRecord) []RoleRecord {
+	names := slices.SortedFunc(maps.Keys(roles), func(a, b authz.RoleName) int {
+		return cmp.Compare(a.String(), b.String())
+	})
+	out := make([]RoleRecord, len(names))
+	for i, n := range names {
+		out[i] = roles[n]
+	}
+	return out
+}
+
+// ExpandRoleClosure returns the sorted deduplicated closure of direct roles
+// existing in roles (or built-in roles). Cycles terminate safely via visited.
+func ExpandRoleClosure(roles map[authz.RoleName]RoleRecord, direct []authz.RoleName) []authz.RoleName {
+	seen := make(map[authz.RoleName]struct{}, len(direct))
+	stack := make([]authz.RoleName, 0, len(direct))
+	for _, r := range direct {
+		if _, exists := roles[r]; !exists && !r.IsBuiltin() {
+			continue
+		}
+		if _, ok := seen[r]; ok {
+			continue
+		}
+		seen[r] = struct{}{}
+		stack = append(stack, r)
+	}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		rec, ok := roles[cur]
+		if !ok {
+			continue
+		}
+		for _, parent := range rec.MemberOf {
+			if _, exists := roles[parent]; !exists && !parent.IsBuiltin() {
+				continue
+			}
+			if _, dup := seen[parent]; dup {
+				continue
+			}
+			seen[parent] = struct{}{}
+			stack = append(stack, parent)
+		}
+	}
+	return slices.SortedFunc(maps.Keys(seen), func(a, b authz.RoleName) int {
+		return cmp.Compare(a.String(), b.String())
+	})
+}
+
+// RoleGraphMaxDepth returns the maximum inheritance hop count across all roles
+// in roles. It returns ok=false when any cycle exists.
+func RoleGraphMaxDepth(roles map[authz.RoleName]RoleRecord) (depth int, ok bool) {
+	// 0=unvisited, 1=visiting, 2=visited
+	state := make(map[authz.RoleName]uint8, len(roles))
+	memo := make(map[authz.RoleName]int, len(roles))
+	var visit func(r authz.RoleName) (int, bool)
+	visit = func(r authz.RoleName) (int, bool) {
+		switch state[r] {
+		case 1:
+			return 0, false
+		case 2:
+			return memo[r], true
+		}
+		state[r] = 1
+		rec, exists := roles[r]
+		maxD := 0
+		if exists {
+			for _, parent := range rec.MemberOf {
+				pd, valid := visit(parent)
+				if !valid {
+					return 0, false
+				}
+				maxD = max(maxD, pd+1)
+			}
+		}
+		state[r] = 2
+		memo[r] = maxD
+		return maxD, true
+	}
+	maxAll := 0
+	for name := range roles {
+		d, valid := visit(name)
+		if !valid {
+			return 0, false
+		}
+		maxAll = max(maxAll, d)
+	}
+	return maxAll, true
+}
+
+type grantLookupKey struct {
+	role   authz.RoleName
+	priv   authz.Privilege
+	kind   GrantTargetKind
+	schema types.ValidName
+	object types.ValidName
+}
+
+type grantTenantName struct {
+	schema types.ValidName
+	object types.ValidName
+}
+
+// AuthSnapshot is an immutable point-in-time auth catalog snapshot loaded from
+// keys 0x0d..0x11. It implements authz.Snapshot on value receivers.
+type AuthSnapshot struct {
+	authEnabled     bool
+	roles           map[authz.RoleName]RoleRecord
+	grants          map[grantLookupKey]struct{}
+	tokensByID      map[ids.ObjectID]authz.TokenEntry
+	tokenIDByHash   map[authz.TokenDigest]ids.ObjectID
+	tenantTypeNames map[ids.TenantTypeID]grantTenantName
+}
+
+// WithAuthEnabled returns a shallow copy of s whose AuthEnabled reports enabled.
+func (s AuthSnapshot) WithAuthEnabled(enabled bool) AuthSnapshot {
+	s.authEnabled = enabled
+	return s
+}
+
+// LoadAuthSnapshot scans keys 0x0d, 0x0e, 0x0f, and 0x11 and builds an
+// immutable AuthSnapshot.
+func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
+	roles, err := LoadRoles(scan)
+	if err != nil {
+		return AuthSnapshot{}, err
+	}
+	grants := map[grantLookupKey]struct{}{}
+	hasTenantTypeGrant := false
+	gspan := GrantSpan()
+	if err := scan(gspan.Start, gspan.End, func(key, value []byte) error {
+		keyGrant, err := DecodeGrantKey(key)
+		if err != nil {
+			return err
+		}
+		rec, err := DecodeGrantRecord(value)
+		if err != nil {
+			return err
+		}
+		if rec != keyGrant {
+			return errors.New("grant key disagrees with grant record value")
+		}
+		if rec.Target.Kind == GrantTargetTenantType {
+			hasTenantTypeGrant = true
+		}
+		grants[grantLookupKey{
+			role:   rec.Role,
+			priv:   rec.Privilege,
+			kind:   rec.Target.Kind,
+			schema: rec.Target.Schema,
+			object: rec.Target.Object,
+		}] = struct{}{}
+		return nil
+	}); err != nil {
+		return AuthSnapshot{}, err
+	}
+
+	tokensByID := map[ids.ObjectID]authz.TokenEntry{}
+	tspan := TokenSpan()
+	if err := scan(tspan.Start, tspan.End, func(key, value []byte) error {
+		id, err := DecodeTokenKey(key)
+		if err != nil {
+			return err
+		}
+		rec, err := DecodeTokenRecord(value)
+		if err != nil {
+			return err
+		}
+		tokensByID[id] = authz.TokenEntry{
+			ID:         id,
+			Name:       rec.Name,
+			Role:       rec.Role,
+			Digest:     rec.Digest,
+			Generation: rec.Generation,
+			CreatedAt:  rec.CreatedAt,
+			ExpiresAt:  rec.ExpiresAt,
+			LastUsedAt: opt.None[time.Time](),
+		}
+		return nil
+	}); err != nil {
+		return AuthSnapshot{}, err
+	}
+
+	tokenIDByHash := map[authz.TokenDigest]ids.ObjectID{}
+	hspan := TokenHashSpan()
+	if err := scan(hspan.Start, hspan.End, func(key, value []byte) error {
+		digest, err := DecodeTokenHashKey(key)
+		if err != nil {
+			return err
+		}
+		rec, err := DecodeTokenHashRecord(value)
+		if err != nil {
+			return err
+		}
+		if _, ok := tokensByID[rec.TokenID]; !ok {
+			return fmt.Errorf("token_hash references missing token ID %d", rec.TokenID)
+		}
+		tokenIDByHash[digest] = rec.TokenID
+		return nil
+	}); err != nil {
+		return AuthSnapshot{}, err
+	}
+
+	var tenantNames map[ids.TenantTypeID]grantTenantName
+	if hasTenantTypeGrant {
+		typeIDs, err := scan.TenantTypeIDs()
+		if err != nil {
+			return AuthSnapshot{}, err
+		}
+		wanted := make(map[ObjectID]bool, len(typeIDs))
+		for _, id := range typeIDs {
+			wanted[id] = true
+		}
+		tenantNames = make(map[ids.TenantTypeID]grantTenantName, len(wanted))
+		if err := scan.Names(NoNamespace, func(ns string, target NameTarget) error {
+			if target.Kind != KindNamespace {
+				return nil
+			}
+			sn, err := types.ParseName("schema", ns)
+			if err != nil {
+				return err
+			}
+			return scan.Names(target.ID, func(name string, t NameTarget) error {
+				if t.Kind == KindType && wanted[t.ID] {
+					on, err := types.ParseName("object", name)
+					if err != nil {
+						return err
+					}
+					tenantNames[ids.TenantTypeID(t.ID)] = grantTenantName{schema: sn, object: on}
+				}
+				return nil
+			})
+		}); err != nil {
+			return AuthSnapshot{}, err
+		}
+	}
+
+	return AuthSnapshot{
+		roles:           roles,
+		grants:          grants,
+		tokensByID:      tokensByID,
+		tokenIDByHash:   tokenIDByHash,
+		tenantTypeNames: tenantNames,
+	}, nil
+}
+
+// AuthEnabled reports whether authentication is enabled on this snapshot.
+func (s AuthSnapshot) AuthEnabled() bool { return s.authEnabled }
+
+// LookupTokenByDigest looks up a static token by its SHA-256 digest.
+func (s AuthSnapshot) LookupTokenByDigest(digest authz.TokenDigest) (authz.TokenEntry, bool) {
+	id, ok := s.tokenIDByHash[digest]
+	if !ok {
+		return authz.TokenEntry{}, false
+	}
+	entry, ok := s.tokensByID[id]
+	return entry, ok
+}
+
+// TokenByID looks up a static token by its catalog ids.ObjectID.
+func (s AuthSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
+	entry, ok := s.tokensByID[id]
+	return entry, ok
+}
+
+// ExpandRoles returns the sorted deduplicated effective role closure for direct.
+func (s AuthSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
+	return ExpandRoleClosure(s.roles, direct)
+}
+
+var systemSchemaName = func() types.ValidName {
+	vn, err := types.ParseName("schema", SystemName)
+	if err != nil {
+		panic("catalog: invalid system schema name: " + err.Error()) // unreachable: SystemName is valid constant
+	}
+	return vn
+}()
+
+// HasPrivilege reports whether the pre-expanded roles hold req.
+func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPrivilege) bool {
+	if !req.Privilege.Valid() || !req.Target.Valid() || len(roles) == 0 {
+		return false
+	}
+	if slices.Contains(roles, authz.RoleAdmin()) {
+		return true
+	}
+	if slices.Contains(roles, authz.RoleReadAll()) {
+		if req.Privilege == authz.PrivSelect && req.Target.Match(authz.PrivilegeTargetCases[bool]{
+			Instance:   func() bool { return false },
+			Schema:     func(types.ValidName) bool { return false },
+			TenantType: func(ids.TenantTypeID) bool { return false },
+			Table:      func(types.ValidName, types.ValidName) bool { return true },
+			Stream:     func(types.ValidName, types.ValidName) bool { return true },
+			Queue:      func(types.ValidName, types.ValidName) bool { return true },
+			Consumer:   func(types.ValidName, types.ValidName) bool { return true },
+			Schedule:   func(types.ValidName, types.ValidName) bool { return true },
+			SystemView: func(types.ValidName) bool { return false },
+		}) {
+			return true
+		}
+		if req.Privilege == authz.PrivCrossTenantSelect && req.Target.Match(authz.PrivilegeTargetCases[bool]{
+			Instance:   func() bool { return false },
+			Schema:     func(types.ValidName) bool { return false },
+			TenantType: func(ids.TenantTypeID) bool { return true },
+			Table:      func(types.ValidName, types.ValidName) bool { return false },
+			Stream:     func(types.ValidName, types.ValidName) bool { return false },
+			Queue:      func(types.ValidName, types.ValidName) bool { return false },
+			Consumer:   func(types.ValidName, types.ValidName) bool { return false },
+			Schedule:   func(types.ValidName, types.ValidName) bool { return false },
+			SystemView: func(types.ValidName) bool { return false },
+		}) {
+			return true
+		}
+	}
+	type resolved struct {
+		kind     GrantTargetKind
+		schema   types.ValidName
+		object   types.ValidName
+		allowAll bool
+		ok       bool
+	}
+	res := req.Target.Match(authz.PrivilegeTargetCases[resolved]{
+		Instance: func() resolved {
+			return resolved{kind: GrantTargetInstance, ok: true}
+		},
+		Schema: func(schema types.ValidName) resolved {
+			return resolved{kind: GrantTargetSchema, schema: schema, allowAll: true, ok: true}
+		},
+		TenantType: func(id ids.TenantTypeID) resolved {
+			tn, found := s.tenantTypeNames[id]
+			if !found {
+				return resolved{}
+			}
+			return resolved{kind: GrantTargetTenantType, schema: tn.schema, object: tn.object, ok: true}
+		},
+		Table: func(schema, name types.ValidName) resolved {
+			return resolved{kind: GrantTargetTable, schema: schema, object: name, allowAll: true, ok: true}
+		},
+		Stream: func(schema, name types.ValidName) resolved {
+			return resolved{kind: GrantTargetStream, schema: schema, object: name, allowAll: true, ok: true}
+		},
+		Queue: func(schema, name types.ValidName) resolved {
+			return resolved{kind: GrantTargetQueue, schema: schema, object: name, allowAll: true, ok: true}
+		},
+		Consumer: func(schema, name types.ValidName) resolved {
+			return resolved{kind: GrantTargetConsumer, schema: schema, object: name, allowAll: true, ok: true}
+		},
+		Schedule: func(schema, name types.ValidName) resolved {
+			return resolved{kind: GrantTargetSchedule, schema: schema, object: name, allowAll: true, ok: true}
+		},
+		SystemView: func(view types.ValidName) resolved {
+			if req.Privilege != authz.PrivSelect {
+				return resolved{}
+			}
+			return resolved{kind: GrantTargetTable, schema: systemSchemaName, object: view, ok: true}
+		},
+	})
+	if !res.ok {
+		return false
+	}
+	for _, r := range roles {
+		if _, found := s.grants[grantLookupKey{
+			role:   r,
+			priv:   req.Privilege,
+			kind:   res.kind,
+			schema: res.schema,
+			object: res.object,
+		}]; found {
+			return true
+		}
+		if res.allowAll {
+			if _, found := s.grants[grantLookupKey{
+				role:   r,
+				priv:   authz.PrivAll,
+				kind:   GrantTargetSchema,
+				schema: res.schema,
+			}]; found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CountUnboundAdminTokens returns the number of unexpired static tokens whose
+// effective role closure includes admin.
+func CountUnboundAdminTokens(scan Scan, now time.Time) (int, error) {
+	roles, err := LoadRoles(scan)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	span := TokenSpan()
+	err = scan(span.Start, span.End, func(key, value []byte) error {
+		if _, err := DecodeTokenKey(key); err != nil {
+			return err
+		}
+		rec, err := DecodeTokenRecord(value)
+		if err != nil {
+			return err
+		}
+		if exp, ok := rec.ExpiresAt.Get(); ok && !now.Before(exp) {
+			return nil
+		}
+		if slices.Contains(ExpandRoleClosure(roles, []authz.RoleName{rec.Role}), authz.RoleAdmin()) {
+			count++
+		}
+		return nil
+	})
+	return count, err
+}
+
+var _ authz.Snapshot = AuthSnapshot{}

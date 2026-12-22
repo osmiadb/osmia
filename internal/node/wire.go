@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/node/internal/catobserver"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
@@ -20,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
@@ -33,7 +35,7 @@ import (
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, durable bool, o Options) (*Node, error) {
+func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, durable bool, o Options) (*Node, error) {
 	needsStartupCP := false
 	if durable {
 		var err error
@@ -57,22 +59,24 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		}
 	}
 	n := &Node{
-		cluster:    cl,
-		pool:       pool,
-		memory:     memory,
-		colCache:   colCache,
-		catalogs:   catalog.NewVersions(),
-		shards:     shards,
-		byID:       byID,
-		meta:       byID[shardmap.MetaID],
-		global:     byID[shardmap.GlobalID],
-		ref:        ref,
-		uptime:     up,
-		dataShards: dataShards,
-		durable:    durable,
-		failed:     failed,
-		stopCh:     make(chan struct{}),
-		o:          o,
+		cluster:      cl,
+		pool:         pool,
+		memory:       memory,
+		colCache:     colCache,
+		catalogs:     catalog.NewVersions(),
+		shards:       shards,
+		byID:         byID,
+		meta:         byID[shardmap.MetaID],
+		global:       byID[shardmap.GlobalID],
+		ref:          ref,
+		uptime:       up,
+		catObservers: catobserver.New(),
+		tokenUsage:   tu,
+		dataShards:   dataShards,
+		durable:      durable,
+		failed:       failed,
+		stopCh:       make(chan struct{}),
+		o:            o,
 	}
 	n.router = newNodeRouter(n)
 	n.consumers = delivery.New(delivery.Config{
@@ -307,6 +311,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	}
 	n.columnar.Start()
 	n.uptime.Start(o.Executor, n.stopOnFailure)
+	n.tokenUsage.Start(o.Executor, n.stopOnFailure)
 	if needsStartupCP {
 		n.checkpointer.TriggerAfterReplay()
 	}
@@ -333,7 +338,7 @@ func startupNeedsCheckpoint(cl clusterLog, shards []*shardUnit) (bool, error) {
 }
 
 func (n *Node) server() sysview.Server {
-	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumers.Workers, OutboxLastError: n.outbox.LastError}
+	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumers.Workers, OutboxLastError: n.outbox.LastError, TokenLastUsed: n.tokenUsage.LastUsed}
 	if !n.o.InMemory {
 		fsys, dir := n.o.FS, n.o.Dir
 		s.DiskFree = func() (uint64, error) {

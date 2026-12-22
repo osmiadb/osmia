@@ -84,7 +84,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 				return err
 			}
 		case catalog.KindSchedule:
-			if err := DropSchedule(tx, id, o.name, o.target.ID); err != nil {
+			if err := DropSchedule(tx, id, name, o.name, o.target.ID); err != nil {
 				return err
 			}
 		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
@@ -98,7 +98,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 			continue
 		case catalog.KindConsumer:
 			if !dropped[o.target.ID] {
-				if err := DropConsumer(tx, id, o.name, o.target.ID); err != nil {
+				if err := DropConsumer(tx, id, name, o.name, o.target.ID); err != nil {
 					return err
 				}
 			}
@@ -133,6 +133,9 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		if err := acct.Pass(0); err != nil {
 			return err
 		}
+	}
+	if err := deleteObjectGrants(tx, catalog.KindNamespace, name, ""); err != nil {
+		return err
 	}
 	if err := tx.Delete(catalog.NameKey(catalog.NoNamespace, name)); err != nil {
 		return err

@@ -52,9 +52,12 @@ func AlterSchedule(tx Txn, full string, s *catalog.Schedule) error {
 }
 
 // DropSchedule removes the name name of the Schedule id in the namespace
-// ns, and its definition.
-func DropSchedule(tx Txn, ns catalog.ObjectID, name string, id catalog.ObjectID) error {
+// ns (named schema), its definition, and any grants on it.
+func DropSchedule(tx Txn, ns catalog.ObjectID, schema, name string, id catalog.ObjectID) error {
 	if _, err := scheduleDef(tx, id); err != nil {
+		return err
+	}
+	if err := deleteObjectGrants(tx, catalog.KindSchedule, schema, name); err != nil {
 		return err
 	}
 	if err := tx.Delete(catalog.NameKey(ns, name)); err != nil {

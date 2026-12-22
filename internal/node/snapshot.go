@@ -98,7 +98,11 @@ func (a shardApplier) InstallSnapshot(snap journal.Snapshot) error {
 func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) error {
 	sh := a.sh
 	lsn := snap.LSN()
-	var gone []*delivery.Subscription
+	var (
+		gone       []*delivery.Subscription
+		metaVer    ids.CatalogVersion
+		metaTokens map[ids.ObjectID]struct{}
+	)
 	releaseCol := a.n.columnar.AcquireShard(sh.id)
 	defer releaseCol()
 	// A checkpoint flushes the State Machine without the lock of the apply,
@@ -111,6 +115,13 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		a.n.checkpointer.MarkSnapshotInstalled(sh.id)
 		var err error
 		gone, err = a.n.installed(sh, v)
+		if err == nil && sh.id == shardmap.MetaID && !defectOn(defectNodeKeepsStaleState) {
+			metaVer = ids.CatalogVersion(v.CatalogVersion())
+			metaTokens, err = readLiveTokenIDs(v.Scan)
+			if err != nil {
+				err = fmt.Errorf("read live token IDs from snapshot of shard %q at LSN %d: %w", sh.id, v.LSN(), err)
+			}
+		}
 		return err
 	})
 	if err == nil && passed != nil {
@@ -122,6 +133,9 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	err = errors.Join(err, delivery.CloseDispatchers(gone))
 	if err != nil {
 		return fmt.Errorf("install a snapshot of shard %q: %w", sh.id, err)
+	}
+	if sh.id == shardmap.MetaID && metaVer > 0 {
+		a.n.notifyAuthObservers(metaVer, metaTokens)
 	}
 	return nil
 }

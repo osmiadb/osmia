@@ -170,6 +170,9 @@ func TestCheckWithGrantsCatchesAuthSkipsLinkSelect(t *testing.T) {
 		{"insert_on_conflict_link", "INSERT INTO child (pid) VALUES (1) ON CONFLICT (pid) DO UPDATE SET pid = 2 WHERE child.p.gid = 3", parentTarget, "public.parent"},
 		{"unnest_arg_link", "SELECT u FROM child AS c, unnest(c.p.tags) AS u", parentTarget, "public.parent"},
 		{"inner_link_shadows_outer_alias", "SELECT 1 FROM grand AS p WHERE EXISTS (SELECT 1 FROM child AS c WHERE p.gid = 1)", parentTarget, "public.parent"},
+		{"qualified_outer_ref_through_known_cte", "WITH q AS (SELECT STRUCT(1 AS gid) AS p) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE c.p.gid = 1)", parentTarget, "public.parent"},
+		{"qualified_outer_ref_through_star_cte", "WITH q AS (SELECT * FROM grand) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE c.p.gid = 1)", parentTarget, "public.parent"},
+		{"unqualified_outer_ref_absent_from_cte_cols", "WITH q AS (SELECT 1 AS other_col) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)", parentTarget, "public.parent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &checkcore.HistoryIndex{
@@ -208,6 +211,13 @@ func TestCheckWithGrantsRespectsOpaqueAndCTEShadowing(t *testing.T) {
 	}{
 		{"opaque_cte_shadows_outer_alias", "WITH q AS (SELECT id AS p FROM grand) SELECT 1 FROM child AS c WHERE EXISTS (SELECT 1 FROM q AS c WHERE c.p = 1)"},
 		{"cte_name_shadows_catalog_table", "WITH child AS (SELECT id AS p FROM grand) SELECT child.p FROM child"},
+		{"bare_cte_struct_col_no_from", "WITH q AS (SELECT STRUCT(1 AS gid) AS p) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)"},
+		{"bare_cte_struct_col_with_from", "WITH q AS (SELECT STRUCT(1 AS gid) AS p FROM grand) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)"},
+		{"bare_cte_star_unknown_cols", "WITH q AS (SELECT * FROM grand) SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM q WHERE p.gid = 1)"},
+		{"bare_unnest_col_list", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[STRUCT(1 AS gid)]) AS u(p) WHERE p.gid = 1)"},
+		{"sysview_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM system.roles AS c WHERE c.p = 1)"},
+		{"unnest_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1]) AS c(x) WHERE c.p = 1)"},
+		{"unknown_table_alias_shadows_outer", "SELECT 1 FROM public.child AS c WHERE EXISTS (SELECT 1 FROM no_such_table AS c WHERE c.p = 1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &checkcore.HistoryIndex{

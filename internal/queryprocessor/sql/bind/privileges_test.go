@@ -752,4 +752,79 @@ func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
 	if !hasPriv(b, authz.PrivSelect, nd2Target) || !hasPriv(b, authz.PrivSelect, parentTarget) {
 		t.Fatalf("chained self-link CREATE TABLE TTL privileges = %+v, want SELECT(public.nd2) and SELECT(other.parent)", b.Privileges)
 	}
+
+	// Pre-existence CREATE TABLE with LINK targeting system.* skips that link without aborting later links or failing IF NOT EXISTS.
+	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO system.roles, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (m.x + p.label))", Request{})
+	if err != nil {
+		t.Fatalf("IF NOT EXISTS system.* TTL link target err = %v, want nil", err)
+	}
+	if _, ok := b.Statement.(*Nothing); !ok {
+		t.Fatalf("IF NOT EXISTS system.* TTL link target stmt = %T, want *Nothing", b.Statement)
+	}
+	if !hasPriv(b, authz.PrivSelect, parentTarget) {
+		t.Fatalf("IF NOT EXISTS system.* TTL link target privileges = %+v, want SELECT(other.parent)", b.Privileges)
+	}
+
+	// Non-ObjectNotFound catalog Descriptor errors propagate out of CREATE TABLE TTL binding.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"plain_error", errors.New("desc boom")},
+		{"non_not_found_dberr", dberr.New(reasons.LeaderUnavailable, "catalog unavailable")},
+	} {
+		t.Run("descriptor_error/"+tc.name, func(t *testing.T) {
+			epc, _ := newPrivCatalog(t)
+			epc.descErr = map[catalog.ObjectID]error{20: tc.err}
+			_, err := bindPriv(t, epc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))", Request{})
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("CREATE TABLE TTL with Descriptor error %v got %v, want %v", tc.err, err, tc.err)
+			}
+		})
+	}
+
+	// Invalid quoted target names in CREATE TABLE TTL links never produce INTERNAL errors.
+	for _, tc := range []struct {
+		name       string
+		sql        string
+		wantReason reasons.Error
+		wantNil    bool
+		wantSelect bool
+	}{
+		{
+			name:       "other_bad_missing",
+			sql:        `CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO other."BAD", LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (m.x + p.label))`,
+			wantNil:    true,
+			wantSelect: true,
+		},
+		{
+			name:       "public_bad_missing",
+			sql:        `CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, LINK m (mid) TO public."BAD", PRIMARY KEY (id), TTL (m.x))`,
+			wantNil:    true,
+			wantSelect: false,
+		},
+		{
+			name:       "public_bad_self",
+			sql:        `CREATE TABLE IF NOT EXISTS public."BAD" (id INT64, mid INT64, LINK m (mid) TO public."BAD", PRIMARY KEY (id), TTL (m.x))`,
+			wantReason: reasons.InvalidValue,
+			wantSelect: false,
+		},
+	} {
+		t.Run("invalid_quoted_target/"+tc.name, func(t *testing.T) {
+			b, err := bindPriv(t, pc, tc.sql, Request{})
+			if tc.wantNil {
+				if err != nil {
+					t.Fatalf("%s: err = %v, want nil", tc.name, err)
+				}
+				if _, ok := b.Statement.(*Nothing); !ok {
+					t.Fatalf("%s: stmt = %T, want *Nothing", tc.name, b.Statement)
+				}
+			} else if reasonOf(err) != tc.wantReason {
+				t.Fatalf("%s: err = %v, want reason %v", tc.name, err, tc.wantReason)
+			}
+			if tc.wantSelect && !hasPriv(b, authz.PrivSelect, parentTarget) {
+				t.Fatalf("%s: missing SELECT(other.parent) in %+v", tc.name, b.Privileges)
+			}
+		})
+	}
 }

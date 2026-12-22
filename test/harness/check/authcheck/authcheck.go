@@ -32,7 +32,22 @@ type tableOriginTarget struct {
 	def catalog.Table
 }
 
-type opaqueOriginTarget struct{}
+type opaqueColumns interface {
+	opaqueColumns()
+}
+
+type knownColumns struct {
+	names []string
+}
+
+type unknownColumns struct{}
+
+func (knownColumns) opaqueColumns()   {}
+func (unknownColumns) opaqueColumns() {}
+
+type opaqueOriginTarget struct {
+	cols opaqueColumns
+}
 
 func (tableOriginTarget) originTarget()  {}
 func (opaqueOriginTarget) originTarget() {}
@@ -81,11 +96,16 @@ func unqualifiedOriginQuals(name string, alias *syntax.Ident) []originQual {
 	return []originQual{{name: name}}
 }
 
+type cteInfo struct {
+	name string
+	cols opaqueColumns
+}
+
 type checkEnv struct {
 	op       history.Op
 	caller   callerInfo
 	cross    bool
-	ctes     []string
+	ctes     []cteInfo
 	m        checkcore.ModelView
 	findings *checkcore.Findings
 	allows   GrantFunc
@@ -96,13 +116,18 @@ func (e checkEnv) withCross(cross bool) checkEnv {
 	return e
 }
 
-func (e checkEnv) withCTE(name string) checkEnv {
-	e.ctes = append(slices.Clip(e.ctes), name)
+func (e checkEnv) withCTE(name string, cols opaqueColumns) checkEnv {
+	e.ctes = append(slices.Clip(e.ctes), cteInfo{name: name, cols: cols})
 	return e
 }
 
-func (e checkEnv) hasCTE(name string) bool {
-	return slices.Contains(e.ctes, name)
+func (e checkEnv) lookupCTE(name string) (opaqueColumns, bool) {
+	for i := len(e.ctes) - 1; i >= 0; i-- {
+		if e.ctes[i].name == name {
+			return e.ctes[i].cols, true
+		}
+	}
+	return nil, false
 }
 
 func (e checkEnv) tracksLinks() bool {
@@ -167,15 +192,79 @@ func parseRoles(names []string) []authz.RoleName {
 	return out
 }
 
+func deriveCTEColumns(q *syntax.Query) opaqueColumns {
+	if q == nil || len(q.Selects) == 0 || q.Selects[0] == nil || len(q.Selects[0].Items) == 0 {
+		return unknownColumns{}
+	}
+	items := q.Selects[0].Items
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		if item == nil || item.Star {
+			return unknownColumns{}
+		}
+		if item.Alias != nil {
+			names = append(names, item.Alias.Name)
+			continue
+		}
+		ref, ok := item.Expr.(*syntax.ColumnRef)
+		if !ok || len(ref.Parts) == 0 || ref.Parts[len(ref.Parts)-1] == nil {
+			return unknownColumns{}
+		}
+		names = append(names, ref.Parts[len(ref.Parts)-1].Name)
+	}
+	return knownColumns{names: names}
+}
+
+func deriveTableFuncColumns(tf *syntax.TableFunc) opaqueColumns {
+	if tf == nil || len(tf.Columns) == 0 {
+		return unknownColumns{}
+	}
+	names := make([]string, 0, len(tf.Columns))
+	for _, col := range tf.Columns {
+		if col == nil || col.Name == nil {
+			return unknownColumns{}
+		}
+		names = append(names, col.Name.Name)
+	}
+	return knownColumns{names: names}
+}
+
+func deriveSystemViewColumns(name string) opaqueColumns {
+	v, ok := systemviews.Lookup(name)
+	if !ok {
+		return unknownColumns{}
+	}
+	cols := v.Columns()
+	if len(cols) == 0 {
+		return unknownColumns{}
+	}
+	names := make([]string, 0, len(cols))
+	for _, col := range cols {
+		names = append(names, col.Name())
+	}
+	return knownColumns{names: names}
+}
+
+func hasOuterQualifier(outer *tableOrigin, parts []*syntax.Ident) bool {
+	for o := outer; o != nil; o = o.outer {
+		if _, matched := o.matchesQualifier(parts); matched {
+			return true
+		}
+	}
+	return false
+}
+
 func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident, outer *tableOrigin) *tableOrigin {
 	if name == nil || name.Name == nil || !e.tracksLinks() {
 		return outer
 	}
-	if name.Schema == nil && e.hasCTE(name.Name.Name) {
-		return &tableOrigin{
-			target: opaqueOriginTarget{},
-			quals:  unqualifiedOriginQuals(name.Name.Name, alias),
-			outer:  outer,
+	if name.Schema == nil {
+		if cols, ok := e.lookupCTE(name.Name.Name); ok {
+			return &tableOrigin{
+				target: opaqueOriginTarget{cols: cols},
+				quals:  unqualifiedOriginQuals(name.Name.Name, alias),
+				outer:  outer,
+			}
 		}
 	}
 	schema := catalog.PublicName
@@ -191,18 +280,18 @@ func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident, ou
 		}
 	}
 	return &tableOrigin{
-		target: opaqueOriginTarget{},
+		target: opaqueOriginTarget{cols: unknownColumns{}},
 		quals:  quals,
 		outer:  outer,
 	}
 }
 
-func (e checkEnv) pushOpaqueObject(name *syntax.ObjectName, alias *syntax.Ident, outer *tableOrigin) *tableOrigin {
+func (e checkEnv) pushOpaqueObject(name *syntax.ObjectName, alias *syntax.Ident, cols opaqueColumns, outer *tableOrigin) *tableOrigin {
 	if name == nil || name.Name == nil || !e.tracksLinks() {
 		return outer
 	}
 	return &tableOrigin{
-		target: opaqueOriginTarget{},
+		target: opaqueOriginTarget{cols: cols},
 		quals:  objectOriginQuals(name, alias),
 		outer:  outer,
 	}
@@ -220,7 +309,7 @@ func (e checkEnv) pushOpaqueFunc(tf *syntax.TableFunc, outer *tableOrigin) *tabl
 		return outer
 	}
 	return &tableOrigin{
-		target: opaqueOriginTarget{},
+		target: opaqueOriginTarget{cols: deriveTableFuncColumns(tf)},
 		quals:  unqualifiedOriginQuals(name, tf.Alias),
 		outer:  outer,
 	}
@@ -292,7 +381,7 @@ func checkQuery(env checkEnv, q *syntax.Query, outer *tableOrigin) {
 			checkQuery(env.withCross(cte.Query.CrossTenant), cte.Query, outer)
 		}
 		if cte.Name != nil {
-			env = env.withCTE(cte.Name.Name)
+			env = env.withCTE(cte.Name.Name, deriveCTEColumns(cte.Query))
 		}
 	}
 	var orderOrigin *tableOrigin
@@ -320,7 +409,7 @@ func checkSelect(env checkEnv, sel *syntax.Select, outer *tableOrigin) *tableOri
 			if first.Name != nil && first.Name.Name != nil {
 				if first.Name.Schema != nil && first.Name.Schema.Name == catalog.SystemName {
 					checkSystemView(env, first.Name.Name.Name)
-					origin = env.pushOpaqueObject(first.Name, first.Alias, outer)
+					origin = env.pushOpaqueObject(first.Name, first.Alias, deriveSystemViewColumns(first.Name.Name.Name), outer)
 				} else {
 					origin = env.resolveOrigin(first.Name, first.Alias, outer)
 				}
@@ -500,6 +589,18 @@ func checkLinkPath(env checkEnv, origin *tableOrigin, parts []*syntax.Ident, all
 		switch t := o.target.(type) {
 		case opaqueOriginTarget:
 			if matched {
+				return nil
+			}
+			switch cols := t.cols.(type) {
+			case knownColumns:
+				if slices.Contains(cols.names, parts[0].Name) {
+					return nil
+				}
+			case unknownColumns:
+				if !hasOuterQualifier(o.outer, parts) {
+					return nil
+				}
+			default:
 				return nil
 			}
 		case tableOriginTarget:

@@ -483,6 +483,9 @@ func recordCreateTableTTLSelects(out *stmtOutput, uses catalog.Reader, s *syntax
 		if !ok || ld.Target.Name == nil {
 			return nil, false, nil
 		}
+		if schemaNameOf(ld.Target) == catalog.SystemName {
+			return nil, false, nil
+		}
 		if s.Name != nil && s.Name.Name != nil && sameName(ld.Target, s.Name) {
 			sn, tn, valid := validTTLTargetNames(ld.Target)
 			if !valid {

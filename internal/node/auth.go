@@ -33,7 +33,7 @@ func (n *Node) loadMetaAuthSnapshot(ver logentry.LSN, scan catalog.Scan) (authz.
 	return snap, err
 }
 
-func (n *Node) notifyMetaCatalog(sh *shardUnit, prune bool) error {
+func (n *Node) notifyMetaCatalog(sh *shardUnit) error {
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		return fmt.Errorf("open the catalog view of shard %q to notify auth catalog observers: %w", sh.id, err)
@@ -44,33 +44,19 @@ func (n *Node) notifyMetaCatalog(sh *shardUnit, prune bool) error {
 	if err := errors.Join(rerr, cerr); err != nil {
 		return err
 	}
-	n.notifyAuthObservers(snap, ids.CatalogVersion(rawVer), n.o.Clock.Now(), prune)
+	n.notifyAuthObservers(snap, ids.CatalogVersion(rawVer), n.o.Clock.Now())
 	return nil
 }
 
-func (n *Node) pruneMetaTokenUsage(sh *shardUnit) error {
-	v, err := sh.machine.Views().View()
-	if err != nil {
-		return fmt.Errorf("open the catalog view of shard %q to prune token usage: %w", sh.id, err)
-	}
-	rawVer := v.CatalogVersion()
-	snap, rerr := n.loadMetaAuthSnapshot(rawVer, v.Scan)
-	cerr := v.Close()
-	if err := errors.Join(rerr, cerr); err != nil {
-		return err
-	}
-	n.pruneTokenUsage(snap)
-	return nil
+func (n *Node) notifyAuthObservers(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+	// Advance token usage's monotonic catalog-version watermark before
+	// observers can see ver and record usage for tokens introduced at ver.
+	n.pruneTokenUsage(snap, ver)
+	n.catObservers.Notify(snap, ver, now)
 }
 
-func (n *Node) notifyAuthObservers(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time, prune bool) {
-	if n.catObservers.Notify(snap, ver, now) && prune {
-		n.pruneTokenUsage(snap)
-	}
-}
-
-func (n *Node) pruneTokenUsage(snap authz.Snapshot) {
-	n.tokenUsage.Prune(func(id ids.ObjectID) bool {
+func (n *Node) pruneTokenUsage(snap authz.Snapshot, ver ids.CatalogVersion) {
+	n.tokenUsage.Prune(ver, func(id ids.ObjectID) bool {
 		_, ok := snap.TokenByID(id)
 		return ok
 	})

@@ -42,12 +42,12 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			if got := query("SELECT * FROM accounts"); got.code != 0 {
 				t.Errorf("Query of SELECT = %v, want a response", got)
 			}
-			// ExecuteCatalogTx can send this statement, and the server does
-			// not run it. It does not fail as a statement that the RPC
-			// cannot send.
-			granted, err := cl.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: []*osmiav1.SqlStep{{Sql: "GRANT SELECT ON accounts TO clerk"}}})
-			if got := record(t, "ExecuteCatalogTx", granted, err); got.code == 0 || got.reason == "INVALID_REQUEST" {
-				t.Errorf("ExecuteCatalogTx of GRANT = %v, want a failure other than INVALID_REQUEST", got)
+			// ExecuteCatalogTx accepts this statement, so it fails with
+			// OBJECT_NOT_FOUND for the unknown role rather than
+			// INVALID_REQUEST or SQL_SYNTAX.
+			granted, err := cl.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: []*osmiav1.SqlStep{{Sql: "GRANT SELECT ON TABLE accounts TO clerk"}}})
+			if got := record(t, "ExecuteCatalogTx", granted, err); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" {
+				t.Errorf("ExecuteCatalogTx of GRANT = %v, want NOT_FOUND with OBJECT_NOT_FOUND", got)
 			}
 			const extendOn = "EXTEND ON w DELIVERY 'r'"
 			catalogTx := func(sql string) outcome {
@@ -73,14 +73,14 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			}
 			// Statements that the RPC cannot send fail with INVALID_REQUEST.
 			for _, got := range []outcome{
-				tx("GRANT SELECT ON accounts TO clerk"),
+				tx("GRANT SELECT ON TABLE accounts TO clerk"),
 				tx("CREATE TABLE others (id INT64, PRIMARY KEY (id))"),
 				tx("PAUSE CONSUMER c"),
 				query("INSERT INTO accounts (id, owner, active) VALUES (2, 'b', NULL)"),
 				query("CREATE TABLE others (id INT64, PRIMARY KEY (id))"),
 				query("EMIT INTO orders (type, payload) VALUES ('created', X'')"),
 				query("CANCEL ON orders RECEIPT '" + markerReceipt + "'"),
-				query("GRANT SELECT ON accounts TO clerk"),
+				query("GRANT SELECT ON TABLE accounts TO clerk"),
 				query("PAUSE JOB j"),
 				tx(extendOn),
 				query(extendOn),
@@ -122,7 +122,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 		}
 		for _, sql := range []string{
 			"CREATE TABLE others (id INT64, PRIMARY KEY (id))",
-			"GRANT SELECT ON accounts TO clerk",
+			"GRANT SELECT ON TABLE accounts TO clerk",
 			"PAUSE JOB j",
 			"EXTEND ON w DELIVERY 'r'",
 		} {

@@ -7,10 +7,14 @@
 //   - All fields of Tracker are unexported so hub packages holding *Tracker do
 //     not expose internal synchronization or map state.
 //   - Lock order: saveMu -> mu (never the reverse). File I/O never holds mu.
-//   - Encode emits entries in strictly sorted TokenID order with a trailing
-//     CRC-32C checksum.
+//   - Encode emits magic, version, catalog_version, count, entries in strictly
+//     sorted TokenID order, and a trailing CRC-32C checksum.
 //   - Decode validates size bounds, magic, version, CRC-32C, count limit,
 //     non-zero TokenID, and strict sort order before allocating.
+//   - Prune ignores any ids.CatalogVersion strictly less than the highest
+//     persisted or observed version. Otherwise it advances catalogVersion
+//     monotonically, removes IDs for which isLive returns false, and marks the
+//     tracker dirty when the version advances or any entry is removed.
 //   - In memory mode (--in-memory), timestamps stay in memory and no
 //     background flush task or file I/O runs.
 package tokenuse
@@ -24,6 +28,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -49,9 +54,9 @@ const flushTaskName = "flush token usage"
 const (
 	magic         = "OSMIATKU"
 	formatVersion = uint32(1)
-	headerBytes   = 8 + 4 + 4 // magic + version + count
-	entryBytes    = 8 + 8     // token_id + last_used_micros
-	trailerBytes  = 4         // CRC-32C
+	headerBytes   = 8 + 4 + 8 + 4 // magic + version + catalog_version + count
+	entryBytes    = 8 + 8         // token_id + last_used_micros
+	trailerBytes  = 4             // CRC-32C
 
 	// CatalogMaxBytes mirrors catalog.MaxBytes (64 MiB), the total encoded
 	// byte limit across descriptors and auth records.
@@ -85,10 +90,11 @@ type Tracker struct {
 	task   *background.Task
 	saveMu sync.Mutex
 
-	mu          sync.Mutex
-	entries     map[ids.ObjectID]ids.EpochMicros
-	dirty       bool
-	lastFlushed opt.Val[time.Time]
+	mu             sync.Mutex
+	catalogVersion ids.CatalogVersion
+	entries        map[ids.ObjectID]ids.EpochMicros
+	dirty          bool
+	lastFlushed    opt.Val[time.Time]
 }
 
 var _ authz.UsageRecorder = (*Tracker)(nil)
@@ -127,10 +133,11 @@ func Open(fsys vfs.FS, dir string, clk clock.Clock, inMemory bool) (*Tracker, er
 	if err != nil {
 		return nil, diskerr.Corrupted(fmt.Errorf("read token usage file %s: %w", path, err))
 	}
-	entries, err := Decode(data)
+	catVer, entries, err := Decode(data)
 	if err != nil {
 		return nil, diskerr.Corrupted(fmt.Errorf("decode token usage file %s: %w", path, err))
 	}
+	t.catalogVersion = catVer
 	for _, e := range entries {
 		t.entries[e.TokenID] = e.LastUsedMicros
 	}
@@ -172,18 +179,25 @@ func (t *Tracker) LastUsed(id ids.ObjectID) (time.Time, bool) {
 	return micros.Time(), true
 }
 
-// Prune removes entries for which isLive returns false.
-func (t *Tracker) Prune(isLive func(ids.ObjectID) bool) {
+// Prune removes entries for which isLive returns false when ver is at least
+// the highest catalog version persisted or observed by the tracker. Calls with
+// an older ver return immediately without inspecting or removing entries so
+// replayed intermediate catalog versions cannot prune live tokens.
+func (t *Tracker) Prune(ver ids.CatalogVersion, isLive func(ids.ObjectID) bool) {
 	t.mu.Lock()
-	removed := false
-	for id := range t.entries {
-		if !isLive(id) {
-			delete(t.entries, id)
-			removed = true
-		}
+	if ver < t.catalogVersion {
+		t.mu.Unlock()
+		return
 	}
+	advanced := ver > t.catalogVersion
+	t.catalogVersion = ver
+	before := len(t.entries)
+	maps.DeleteFunc(t.entries, func(id ids.ObjectID, _ ids.EpochMicros) bool {
+		return !isLive(id)
+	})
+	removed := len(t.entries) != before
 	shouldSchedule := false
-	if removed && !t.dirty {
+	if (advanced || removed) && !t.dirty {
 		t.dirty = true
 		shouldSchedule = true
 	}
@@ -275,10 +289,11 @@ func (t *Tracker) flush(respectInterval bool) (flushed bool, nextWait time.Durat
 			}
 		}
 	}
+	catVer := t.catalogVersion
 	entries := sortedEntriesLocked(t.entries)
 	t.dirty = false
 	t.mu.Unlock()
-	if err := t.writeEntries(entries); err != nil {
+	if err := t.writeState(catVer, entries); err != nil {
 		t.mu.Lock()
 		t.dirty = true
 		t.mu.Unlock()
@@ -306,8 +321,8 @@ func sortedEntriesLocked(m map[ids.ObjectID]ids.EpochMicros) []Entry {
 	return out
 }
 
-func (t *Tracker) writeEntries(entries []Entry) error {
-	encoded, err := Encode(entries)
+func (t *Tracker) writeState(catVer ids.CatalogVersion, entries []Entry) error {
+	encoded, err := Encode(catVer, entries)
 	if err != nil {
 		return fmt.Errorf("encode token usage state: %w", err)
 	}
@@ -359,8 +374,9 @@ func syncDir(fsys vfs.FS, dir string) error {
 	return errors.Join(serr, cerr)
 }
 
-// Encode serializes entries into its canonical CRC-32C-protected binary form.
-func Encode(entries []Entry) ([]byte, error) {
+// Encode serializes catalogVersion and entries into the canonical
+// CRC-32C-protected binary form.
+func Encode(catalogVersion ids.CatalogVersion, entries []Entry) ([]byte, error) {
 	if len(entries) > MaxEntries {
 		return nil, fmt.Errorf("token usage entry count %d exceeds limit %d", len(entries), MaxEntries)
 	}
@@ -369,6 +385,7 @@ func Encode(entries []Entry) ([]byte, error) {
 	buf := make([]byte, 0, headerBytes+len(sorted)*entryBytes+trailerBytes)
 	buf = append(buf, magic...)
 	buf = binary.BigEndian.AppendUint32(buf, formatVersion)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(catalogVersion))
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(sorted)))
 	for i, e := range sorted {
 		if e.TokenID == 0 {
@@ -386,34 +403,35 @@ func Encode(entries []Entry) ([]byte, error) {
 
 // Decode validates and decodes bytes produced by Encode. All byte and count
 // checks run before allocating the output slice.
-func Decode(b []byte) ([]Entry, error) {
+func Decode(b []byte) (ids.CatalogVersion, []Entry, error) {
 	if len(b) < headerBytes+trailerBytes {
-		return nil, fmt.Errorf("token usage payload has %d bytes, want at least %d", len(b), headerBytes+trailerBytes)
+		return 0, nil, fmt.Errorf("token usage payload has %d bytes, want at least %d", len(b), headerBytes+trailerBytes)
 	}
 	if len(b) > maxFileBytes {
-		return nil, fmt.Errorf("token usage payload has %d bytes, more than limit %d", len(b), maxFileBytes)
+		return 0, nil, fmt.Errorf("token usage payload has %d bytes, more than limit %d", len(b), maxFileBytes)
 	}
 	if string(b[:8]) != magic {
-		return nil, errors.New("token usage payload has invalid magic")
+		return 0, nil, errors.New("token usage payload has invalid magic")
 	}
 	if ver := binary.BigEndian.Uint32(b[8:12]); ver != formatVersion {
-		return nil, fmt.Errorf("token usage payload has version %d, want %d", ver, formatVersion)
+		return 0, nil, fmt.Errorf("token usage payload has version %d, want %d", ver, formatVersion)
 	}
 	payloadEnd := len(b) - trailerBytes
 	wantCRC := binary.BigEndian.Uint32(b[payloadEnd:])
 	if gotCRC := crc32.Checksum(b[:payloadEnd], crcTable); gotCRC != wantCRC {
-		return nil, fmt.Errorf("token usage payload checksum %08x does not match %08x", gotCRC, wantCRC)
+		return 0, nil, fmt.Errorf("token usage payload checksum %08x does not match %08x", gotCRC, wantCRC)
 	}
-	count := binary.BigEndian.Uint32(b[12:16])
+	catVer := ids.CatalogVersion(binary.BigEndian.Uint64(b[12:20]))
+	count := binary.BigEndian.Uint32(b[20:24])
 	if count > MaxEntries {
-		return nil, fmt.Errorf("token usage payload has %d entries, more than limit %d", count, MaxEntries)
+		return 0, nil, fmt.Errorf("token usage payload has %d entries, more than limit %d", count, MaxEntries)
 	}
 	wantBytes := headerBytes + uint64(count)*entryBytes + trailerBytes
 	if wantBytes != uint64(len(b)) {
-		return nil, fmt.Errorf("token usage payload has %d bytes, want %d for %d entries", len(b), wantBytes, count)
+		return 0, nil, fmt.Errorf("token usage payload has %d bytes, want %d for %d entries", len(b), wantBytes, count)
 	}
 	if count == 0 {
-		return nil, nil
+		return catVer, nil, nil
 	}
 	out := make([]Entry, count)
 	off := headerBytes
@@ -423,12 +441,12 @@ func Decode(b []byte) ([]Entry, error) {
 		micros := ids.EpochMicros(binary.BigEndian.Uint64(b[off : off+8]))
 		off += 8
 		if id == 0 {
-			return nil, fmt.Errorf("token usage entry %d has token_id 0", i)
+			return 0, nil, fmt.Errorf("token usage entry %d has token_id 0", i)
 		}
 		if i > 0 && out[i-1].TokenID >= id {
-			return nil, fmt.Errorf("token usage entries are not strictly sorted at index %d", i)
+			return 0, nil, fmt.Errorf("token usage entries are not strictly sorted at index %d", i)
 		}
 		out[i] = Entry{TokenID: id, LastUsedMicros: micros}
 	}
-	return out, nil
+	return catVer, out, nil
 }

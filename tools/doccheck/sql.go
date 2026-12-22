@@ -105,11 +105,8 @@ func unchecked(s statement) bool {
 	return strings.Contains(s.code, "...") || placeholder.MatchString(s.prose) || strings.Contains(s.code, "{") || hasOptionalClause(s.code)
 }
 
-// parsedInFull reports whether the parser parses the statements of the kind
-// in full. The parser reads only the first keywords of the other kinds, and
-// so gives no reason to trust an error in one of them. The name of a kind is
-// its first keywords: the parser answers them with an Unparsed statement when
-// it does not parse the kind.
+// needsNameProbe reports the statement kinds whose bare name needs a dummy
+// trailing identifier when probing parsedInFull.
 var needsNameProbe = statements.NewTable(statements.Cases[bool]{
 	CreateTokenIssuer:      true,
 	AlterTokenIssuer:       true,
@@ -184,6 +181,11 @@ var needsNameProbe = statements.NewTable(statements.Cases[bool]{
 	ExtendOn:               false,
 })
 
+// parsedInFull reports whether the parser parses the statements of the kind
+// in full. The parser reads only the first keywords of the other kinds, and
+// so gives no reason to trust an error in one of them. The name of a kind is
+// its first keywords: the parser answers them with an Unparsed statement when
+// it does not parse the kind.
 func parsedInFull(kind statements.Kind) bool {
 	probe := kind.Name()
 	if needsNameProbe.Get(kind) {

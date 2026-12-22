@@ -65,7 +65,7 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 	}
 
 	// Prune removes absent tokens and persists on flush.
-	tr2.Prune(func(id ids.ObjectID) bool { return id == 10 })
+	tr2.Prune(1, func(id ids.ObjectID) bool { return id == 10 })
 	if _, ok := tr2.LastUsed(20); ok {
 		t.Fatal("expected token 20 to be pruned")
 	}
@@ -98,18 +98,108 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 	}
 }
 
+func TestTrackerPruneMonotonicCatalogVersion(t *testing.T) {
+	fsys := vfs.NewMem()
+	dir := "/data"
+	if err := fsys.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewVirtual(clock.Real{})
+	usedAt := clk.Now().UTC().Truncate(time.Microsecond)
+
+	tr, err := Open(fsys, dir, clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.RecordTokenUse(10, usedAt)
+	tr.RecordTokenUse(20, usedAt)
+	// Advance catalogVersion to 5 while both tokens are live.
+	tr.Prune(5, func(id ids.ObjectID) bool { return id == 10 || id == 20 })
+	if err := tr.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen from disk; catalogVersion 5 must be restored.
+	tr2, err := Open(fsys, dir, clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr2.catalogVersion != 5 {
+		t.Fatalf("reloaded catalogVersion = %d, want 5", tr2.catalogVersion)
+	}
+
+	// Older replayed catalog version must return immediately without calling isLive or deleting tokens.
+	called := false
+	tr2.Prune(4, func(ids.ObjectID) bool {
+		called = true
+		return false
+	})
+	if called {
+		t.Fatal("Prune(4) called isLive despite persisted catalogVersion 5")
+	}
+	if got, ok := tr2.LastUsed(10); !ok || !got.Equal(usedAt) {
+		t.Fatalf("token 10 lost on stale Prune(4): (%v, %v)", got, ok)
+	}
+	if got, ok := tr2.LastUsed(20); !ok || !got.Equal(usedAt) {
+		t.Fatalf("token 20 lost on stale Prune(4): (%v, %v)", got, ok)
+	}
+
+	// Same catalog version prunes entries absent at that version.
+	tr2.Prune(5, func(id ids.ObjectID) bool { return id == 10 })
+	if _, ok := tr2.LastUsed(20); ok {
+		t.Fatal("expected token 20 to be pruned at version 5")
+	}
+	if got, ok := tr2.LastUsed(10); !ok || !got.Equal(usedAt) {
+		t.Fatalf("expected token 10 to survive Prune(5): (%v, %v)", got, ok)
+	}
+
+	// Advancing catalogVersion with no removed entries still marks dirty and persists.
+	if err := tr2.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	tr2.Prune(6, func(id ids.ObjectID) bool { return id == 10 })
+	if err := tr2.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	tr3, err := Open(fsys, dir, clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr3.catalogVersion != 6 {
+		t.Fatalf("reloaded catalogVersion = %d, want 6", tr3.catalogVersion)
+	}
+	if _, ok := tr3.LastUsed(20); ok {
+		t.Fatal("dropped token 20 reappeared after reload at version 6")
+	}
+	called = false
+	tr3.Prune(5, func(ids.ObjectID) bool {
+		called = true
+		return false
+	})
+	if called {
+		t.Fatal("Prune(5) called isLive despite persisted catalogVersion 6")
+	}
+	if got, ok := tr3.LastUsed(10); !ok || !got.Equal(usedAt) {
+		t.Fatalf("token 10 lost on stale Prune(5): (%v, %v)", got, ok)
+	}
+}
+
 func TestEncodeDecodeMaxEntriesBound(t *testing.T) {
 	entries := make([]Entry, MaxEntries)
 	for i := range entries {
 		entries[i] = Entry{TokenID: ids.ObjectID(i + 1), LastUsedMicros: ids.EpochMicros(i + 100)}
 	}
-	encoded, err := Encode(entries)
+	const wantVer = ids.CatalogVersion(42)
+	encoded, err := Encode(wantVer, entries)
 	if err != nil {
 		t.Fatalf("Encode(MaxEntries=%d): %v", MaxEntries, err)
 	}
-	decoded, err := Decode(encoded)
+	gotVer, decoded, err := Decode(encoded)
 	if err != nil {
 		t.Fatalf("Decode(MaxEntries=%d): %v", MaxEntries, err)
+	}
+	if gotVer != wantVer {
+		t.Fatalf("Decode catalogVersion = %d, want %d", gotVer, wantVer)
 	}
 	if len(decoded) != MaxEntries {
 		t.Fatalf("len(decoded) = %d, want %d", len(decoded), MaxEntries)
@@ -121,17 +211,17 @@ func TestEncodeDecodeMaxEntriesBound(t *testing.T) {
 	for i := range tooMany {
 		tooMany[i] = Entry{TokenID: ids.ObjectID(i + 1), LastUsedMicros: 1}
 	}
-	if _, err := Encode(tooMany); err == nil {
+	if _, err := Encode(wantVer, tooMany); err == nil {
 		t.Fatalf("Encode(MaxEntries+1=%d) succeeded, want error", MaxEntries+1)
 	}
 }
 
 func FuzzDecodeTokenUsage(f *testing.F) {
-	seed1, err := Encode(nil)
+	seed1, err := Encode(0, nil)
 	if err != nil {
 		f.Fatal(err)
 	}
-	seed2, err := Encode([]Entry{
+	seed2, err := Encode(42, []Entry{
 		{TokenID: 1, LastUsedMicros: 100},
 		{TokenID: 42, LastUsedMicros: 999999},
 	})
@@ -144,22 +234,23 @@ func FuzzDecodeTokenUsage(f *testing.F) {
 	f.Add([]byte("OSMIATKU"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
+		var catVer ids.CatalogVersion
 		var entries []Entry
 		var derr error
 		fuzzcheck.Alloc(t, len(data), func() {
-			entries, derr = Decode(data)
+			catVer, entries, derr = Decode(data)
 		})
 		if derr != nil {
 			return
 		}
-		again, err := Encode(entries)
+		again, err := Encode(catVer, entries)
 		if err != nil {
 			t.Fatalf("Encode: %v", err)
 		}
 		fuzzcheck.SameBytes(t, "token-usage", data, again)
-		got, err := Decode(again)
-		if err != nil || !slices.Equal(got, entries) {
-			t.Fatalf("round-trip mismatch: (%+v, %v) vs %+v", got, err, entries)
+		gotVer, got, err := Decode(again)
+		if err != nil || gotVer != catVer || !slices.Equal(got, entries) {
+			t.Fatalf("round-trip mismatch: (%d, %+v, %v) vs (%d, %+v)", gotVer, got, err, catVer, entries)
 		}
 	})
 }

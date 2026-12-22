@@ -207,9 +207,8 @@ func (l *stoppingLog) Close() error {
 }
 
 type shardApplier struct {
-	n            *Node
-	sh           *shardUnit
-	prunePending bool
+	n  *Node
+	sh *shardUnit
 }
 
 func (a *shardApplier) AppliedLSN() logentry.LSN {
@@ -247,37 +246,15 @@ func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if sh.id == shardmap.MetaID {
-		if catalogChanged {
-			n.hooks.onBeforeDetachInvalid(sh, lsn)
-			if err := n.detachInvalidSubscriptions(sh); err != nil {
-				n.stopOnFailure(err)
-				return err
-			}
+	if sh.id == shardmap.MetaID && catalogChanged {
+		n.hooks.onBeforeDetachInvalid(sh, lsn)
+		if err := n.detachInvalidSubscriptions(sh); err != nil {
+			n.stopOnFailure(err)
+			return err
 		}
-		// Never prune token usage against a replayed intermediate catalog
-		// version: wait until Meta reaches CommittedLSN so live tokens created
-		// by subsequent WAL entries keep their persisted last_used_at.
-		committed := sh.log.CommittedLSN()
-		switch {
-		case catalogChanged && lsn >= committed:
-			a.prunePending = false
-			if err := n.notifyMetaCatalog(sh, true); err != nil {
-				n.stopOnFailure(err)
-				return err
-			}
-		case catalogChanged:
-			a.prunePending = true
-			if err := n.notifyMetaCatalog(sh, false); err != nil {
-				n.stopOnFailure(err)
-				return err
-			}
-		case a.prunePending && lsn >= committed:
-			a.prunePending = false
-			if err := n.pruneMetaTokenUsage(sh); err != nil {
-				n.stopOnFailure(err)
-				return err
-			}
+		if err := n.notifyMetaCatalog(sh); err != nil {
+			n.stopOnFailure(err)
+			return err
 		}
 	}
 	if schedules {

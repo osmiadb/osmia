@@ -1,19 +1,30 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
+	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -263,6 +274,7 @@ func TestAlterLastAdminExpiresAtBoundaryAndCrashReplayPreservesLastUsedAt(t *tes
 		nowText := n.o.Clock.Now().UTC().Format(time.RFC3339)
 		assertNodeReason(t, "ALTER last admin expires_at == now", runSQL(t, lead, "ALTER TOKEN t1 SET (expires_at = '"+nowText+"')"), reasons.InvalidState)
 
+		<-n.meta.run.caughtUp()
 		t0ID := findTokenIDByName(t, n, "t0")
 		t1ID := findTokenIDByName(t, n, "t1")
 		usedAt := n.o.Clock.Now().UTC().Truncate(time.Microsecond)
@@ -305,6 +317,148 @@ func TestAlterLastAdminExpiresAtBoundaryAndCrashReplayPreservesLastUsedAt(t *tes
 		}
 		if len(collected.rows) != 1 || collected.rows[0][0].AsString() != "t1" || collected.rows[0][1].Kind() == 0 {
 			t.Fatalf("system.tokens after crash replay = %v, want 1 row for t1 with non-NULL last_used_at", collected.rows)
+		}
+	})
+}
+
+// stepCommitLog simulates a restarted replica that learns CommittedLSN one
+// entry at a time (CommittedLSN() == lsn during each Apply call).
+type stepCommitLog struct {
+	journal.Log
+	target    logentry.LSN
+	committed atomic.Uint64
+	steps     atomic.Uint64
+	once      sync.Once
+	done      chan struct{}
+}
+
+func (l *stepCommitLog) CommittedLSN() logentry.LSN {
+	return logentry.LSN(l.committed.Load())
+}
+
+func (l *stepCommitLog) Run(ctx context.Context, sm journal.StateMachine) error {
+	return l.Log.Run(ctx, stepCommitSM{StateMachine: sm, log: l})
+}
+
+type stepCommitSM struct {
+	journal.StateMachine
+	log *stepCommitLog
+}
+
+func (m stepCommitSM) Apply(lsn logentry.LSN, data []byte) error {
+	m.log.committed.Store(uint64(lsn))
+	m.log.steps.Add(1)
+	err := m.StateMachine.Apply(lsn, data)
+	if err == nil && lsn >= m.log.target {
+		m.log.once.Do(func() { close(m.log.done) })
+	}
+	return err
+}
+
+func TestStepByStepCommittedLSNReplayPreservesLastUsedAt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := vfs.NewMem()
+		n, lead, codes, _ := openMemNode(t, mem)
+		sum1 := sha256.Sum256([]byte("osmia_tok_step_11111111111111111111111111111111111"))
+		sum2 := sha256.Sum256([]byte("osmia_tok_step_22222222222222222222222222222222222"))
+		execSQLTenant(t, lead, "", "CREATE TABLE pad (id INT64, PRIMARY KEY (id))")
+		execSQLTenant(t, lead, "", "CREATE ROLE ops")
+		execSQLTenant(t, lead, "", "CREATE TOKEN t0 WITH (role = 'ops', sha256 = '"+hex.EncodeToString(sum2[:])+"')")
+		execSQLTenant(t, lead, "", "CREATE TOKEN t1 WITH (role = 'admin', sha256 = '"+hex.EncodeToString(sum1[:])+"')")
+		// In production, observers only see t1 (and can call RecordTokenUse) after
+		// journalRun finishes notifyMetaCatalog and advances tokenUsage's watermark.
+		<-n.meta.run.caughtUp()
+		wantVer := ids.CatalogVersion(n.meta.catalogVersion())
+		if wantVer < 4 {
+			t.Fatalf("expected at least 4 catalog versions so intermediate replay entries omit t1, got %d", wantVer)
+		}
+		t0ID := findTokenIDByName(t, n, "t0")
+		t1ID := findTokenIDByName(t, n, "t1")
+		usedAt := n.o.Clock.Now().UTC().Truncate(time.Microsecond)
+		n.RecordTokenUse(t0ID, usedAt)
+		n.RecordTokenUse(t1ID, usedAt)
+		if err := n.tokenUsage.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := vfs.ReadFile(mem, filepath.Join("data", tokenuse.FileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotVer, _, err := tokenuse.Decode(raw); err != nil || gotVer != wantVer {
+			t.Fatalf("persisted token-usage catalogVersion = (%d, %v), want (%d, nil)", gotVer, err, wantVer)
+		}
+		// Drop t0 after flushing token-usage so replay sees live t1 and dropped t0.
+		execSQLTenant(t, lead, "", "DROP TOKEN t0")
+
+		crashed := mem.Clone()
+		if err := n.Close(context.Background(), false); err != nil {
+			t.Fatalf("Close crashed source: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Fatalf("unexpected halt exit codes: %v", *codes)
+		}
+
+		var buf bytes.Buffer
+		var codes2 []int
+		h := halt.New(logging.New(&buf, slog.LevelInfo), func(code int) { codes2 = append(codes2, code) })
+		opts := withExecutor(t, Options{
+			FS:    crashed,
+			Dir:   "data",
+			Clock: clock.Real{},
+			Stop:  h.Stop,
+		})
+		cl, err := commitlog.Open(crashed, filepath.Join("data", WALDir), commitlog.Options{
+			Clock:    opts.Clock,
+			Executor: opts.Executor,
+		})
+		if err != nil {
+			t.Fatalf("commitlog.Open: %v", err)
+		}
+		defer func() {
+			if err := cl.Close(); err != nil {
+				t.Errorf("close commitlog: %v", err)
+			}
+		}()
+		logs := make(map[ids.ShardID]journal.Log, len(AllShardIDs()))
+		var stepMeta *stepCommitLog
+		for _, id := range AllShardIDs() {
+			l, err := cl.Shard(id)
+			if err != nil {
+				t.Fatalf("cl.Shard(%q): %v", id, err)
+			}
+			if id == shardmap.MetaID {
+				stepMeta = &stepCommitLog{
+					Log:    l,
+					target: l.CommittedLSN(),
+					done:   make(chan struct{}),
+				}
+				logs[id] = stepMeta
+				continue
+			}
+			logs[id] = l
+		}
+		opts.Journals = logs
+		n2, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open with stepCommitLog: %v", err)
+		}
+		defer func() {
+			if err := n2.Close(context.Background(), false); err != nil {
+				t.Errorf("Close reopened: %v", err)
+			}
+			if len(codes2) != 0 {
+				t.Errorf("unexpected reopen halt exit codes: %v", codes2)
+			}
+		}()
+		<-stepMeta.done
+		if stepMeta.steps.Load() < 2 {
+			t.Fatalf("expected step-by-step replay of at least 2 Meta entries, got %d", stepMeta.steps.Load())
+		}
+		if got, ok := n2.tokenUsage.LastUsed(t1ID); !ok || !got.Equal(usedAt) {
+			t.Fatalf("live token t1 last_used_at after step-by-step replay = (%v, %v), want (%v, true)", got, ok, usedAt)
+		}
+		if got, ok := n2.tokenUsage.LastUsed(t0ID); ok {
+			t.Fatalf("dropped token t0 last_used_at survived step-by-step replay: %v", got)
 		}
 	})
 }

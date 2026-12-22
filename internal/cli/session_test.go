@@ -248,7 +248,7 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 
 	for _, sql := range []string{
 		"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
-		"GRANT SELECT ON t TO reader",
+		"GRANT SELECT ON TABLE t TO reader",
 		"SELECT * FROM t",
 		"EXPLAIN SELECT * FROM t",
 		"START JOB DELETE FROM t",
@@ -263,7 +263,7 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 
 	want := []string{
 		"ExecuteCatalogTx:CREATE TABLE t (id INT64, PRIMARY KEY (id))",
-		"ExecuteCatalogTx:GRANT SELECT ON t TO reader",
+		"ExecuteCatalogTx:GRANT SELECT ON TABLE t TO reader",
 		"Query:SELECT * FROM t",
 		"Query:EXPLAIN SELECT * FROM t",
 		"StartJob:START JOB DELETE FROM t",
@@ -281,7 +281,7 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 	for _, begin := range []string{"BEGIN", "BEGIN FOR TENANT tk 'tenant_1'"} {
 		for _, script := range [][]string{
 			{begin, "INSERT INTO t (id) VALUES (1)", "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
-			{begin, "SELECT * FROM t", "GRANT SELECT ON t TO reader"},
+			{begin, "SELECT * FROM t", "GRANT SELECT ON TABLE t TO reader"},
 			{begin, "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
 		} {
 			rec.calls = nil
@@ -432,12 +432,12 @@ func TestSessionSendsABeginCatalogInOneExecuteCatalogTx(t *testing.T) {
 		}
 	}
 
-	run("BEGIN CATALOG", "CREATE TABLE a (id INT64, PRIMARY KEY (id))", "GRANT SELECT ON a TO reader", "CREATE TABLE b (id INT64, PRIMARY KEY (id))")
+	run("BEGIN CATALOG", "CREATE TABLE a (id INT64, PRIMARY KEY (id))", "GRANT SELECT ON TABLE a TO reader", "CREATE TABLE b (id INT64, PRIMARY KEY (id))")
 	if len(rec.calls) != 0 {
 		t.Fatalf("before COMMIT, osmia sql sent %v", rec.calls)
 	}
 	run("COMMIT")
-	want := []string{"ExecuteCatalogTx:CREATE TABLE a (id INT64, PRIMARY KEY (id)) | GRANT SELECT ON a TO reader | CREATE TABLE b (id INT64, PRIMARY KEY (id))"}
+	want := []string{"ExecuteCatalogTx:CREATE TABLE a (id INT64, PRIMARY KEY (id)) | GRANT SELECT ON TABLE a TO reader | CREATE TABLE b (id INT64, PRIMARY KEY (id))"}
 	if !slices.Equal(rec.calls, want) {
 		t.Fatalf("calls = %v, want %v", rec.calls, want)
 	}
@@ -975,7 +975,7 @@ func TestSessionSendsTheFenceTokenOnlyWithTheRequestsOfOneTenant(t *testing.T) {
 		"PAUSE CONSUMER c",
 		"EXTEND ON w DELIVERY 'r'",
 		"CREATE TABLE u (id INT64, PRIMARY KEY (id))",
-		"GRANT SELECT ON t TO reader",
+		"GRANT SELECT ON TABLE t TO reader",
 		"BEGIN CATALOG",
 		"START JOB ALTER TABLE t ADD INDEX (status)",
 		"START JOB CROSS TENANT DELETE FROM t",

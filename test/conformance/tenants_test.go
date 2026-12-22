@@ -640,7 +640,7 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				{"INSERT INTO plans (id, name) VALUES (2, 'pro')", "CREATE TABLE mixed_a (id INT64, PRIMARY KEY (id))"},
 				{"SELECT * FROM plans", "CREATE TABLE mixed_a (id INT64, PRIMARY KEY (id))"},
 				{"EXPLAIN SELECT * FROM plans", "DROP TABLE plans"},
-				{"GRANT SELECT ON plans TO clerk", "SELECT * FROM plans"},
+				{"GRANT SELECT ON TABLE plans TO clerk", "SELECT * FROM plans"},
 			} {
 				res, err := cl.rawTx(t.Context(), sqlBatch(pair[0], pair[1]))
 				checkFailure(t, "a transaction of "+pair[0]+" and "+pair[1], record(t, "ExecuteTx", res, err), stepFailure(invalid, 2))
@@ -652,7 +652,7 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 			for _, sql := range []string{
 				"CREATE TABLE mixed_a (id INT64, PRIMARY KEY (id))",
 				"DROP TABLE plans",
-				"GRANT SELECT ON plans TO clerk",
+				"GRANT SELECT ON TABLE plans TO clerk",
 			} {
 				res, err := cl.rawTx(t.Context(), inTenant("a", sqlStep(sql)))
 				checkFailure(t, "ExecuteTx with tenant of "+sql, record(t, "ExecuteTx", res, err), stepFailure(invalid, 1))

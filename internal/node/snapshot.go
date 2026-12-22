@@ -139,7 +139,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		return fmt.Errorf("install a snapshot of shard %q: %w", sh.id, err)
 	}
 	if sh.id == shardmap.MetaID && metaVer > 0 {
-		a.n.notifyAuthObservers(metaSnap, metaVer, a.n.o.Clock.Now(), true)
+		a.n.notifyAuthObservers(metaSnap, metaVer, a.n.o.Clock.Now())
 	}
 	return nil
 }

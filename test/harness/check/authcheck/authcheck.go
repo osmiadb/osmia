@@ -25,8 +25,12 @@ type callerInfo struct {
 }
 
 type tableOrigin struct {
-	def   catalog.Table
-	alias string
+	def      catalog.Table
+	schema   string
+	table    string
+	alias    string
+	hasAlias bool
+	outer    *tableOrigin
 }
 
 type checkEnv struct {
@@ -101,35 +105,44 @@ func parseRoles(names []string) []authz.RoleName {
 	return out
 }
 
-func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident) *tableOrigin {
+func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident, outer *tableOrigin) *tableOrigin {
 	if name == nil || e.allows == nil || e.m == nil || e.caller.hasAdmin || e.caller.hasReadAll {
-		return nil
+		return outer
 	}
 	schema := catalog.PublicName
 	if name.Schema != nil {
 		schema = name.Schema.Name
 	}
-	def, found := e.m.LatestTable(schema + "." + name.Name.Name)
+	table := name.Name.Name
+	def, found := e.m.LatestTable(schema + "." + table)
 	if !found {
-		return nil
+		return outer
 	}
-	al := name.Name.Name
-	if alias != nil {
+	al := table
+	hasAlias := alias != nil
+	if hasAlias {
 		al = alias.Name
 	}
-	return &tableOrigin{def: def, alias: al}
+	return &tableOrigin{
+		def:      def,
+		schema:   schema,
+		table:    table,
+		alias:    al,
+		hasAlias: hasAlias,
+		outer:    outer,
+	}
 }
 
 func checkStmt(env checkEnv, st syntax.Statement) {
 	switch s := st.(type) {
 	case *syntax.Query:
-		checkQuery(env.withCross(s.CrossTenant), s)
+		checkQuery(env.withCross(s.CrossTenant), s, nil)
 	case *syntax.Explain:
 		checkStmt(env, s.Statement)
 	case *syntax.StartJob:
 		checkStmt(env.withCross(s.CrossTenant), s.Statement)
 	case *syntax.Update:
-		origin := env.resolveOrigin(s.Table, s.Alias)
+		origin := env.resolveOrigin(s.Table, s.Alias, nil)
 		for _, a := range s.Set {
 			checkExpr(env, a.Value, origin)
 		}
@@ -140,7 +153,7 @@ func checkStmt(env checkEnv, st syntax.Statement) {
 	case *syntax.Delete:
 		var origin *tableOrigin
 		if s.DeadLetters == nil {
-			origin = env.resolveOrigin(s.Table, s.Alias)
+			origin = env.resolveOrigin(s.Table, s.Alias, nil)
 		}
 		checkExpr(env, s.Where, origin)
 		checkOrder(env, s.OrderBy, s.OrderSwitch, origin)
@@ -153,11 +166,11 @@ func checkStmt(env checkEnv, st syntax.Statement) {
 			}
 		}
 		if s.Query != nil {
-			checkQuery(env.withCross(s.Query.CrossTenant), s.Query)
+			checkQuery(env.withCross(s.Query.CrossTenant), s.Query, nil)
 		}
 		var origin *tableOrigin
 		if s.DeadLetters == nil {
-			origin = env.resolveOrigin(s.Table, nil)
+			origin = env.resolveOrigin(s.Table, nil, nil)
 		}
 		if s.OnConflict != nil {
 			for _, a := range s.OnConflict.Set {
@@ -169,7 +182,7 @@ func checkStmt(env checkEnv, st syntax.Statement) {
 	default:
 		syntax.Walk(st, func(n syntax.Node) syntax.WalkAction {
 			if q, ok := n.(*syntax.Query); ok {
-				checkQuery(env.withCross(q.CrossTenant), q)
+				checkQuery(env.withCross(q.CrossTenant), q, nil)
 				return syntax.WalkSkip
 			}
 			return syntax.WalkContinue
@@ -177,10 +190,10 @@ func checkStmt(env checkEnv, st syntax.Statement) {
 	}
 }
 
-func checkQuery(env checkEnv, q *syntax.Query) {
+func checkQuery(env checkEnv, q *syntax.Query, outer *tableOrigin) {
 	for _, cte := range q.With {
 		if cte != nil && cte.Query != nil {
-			checkQuery(env.withCross(cte.Query.CrossTenant), cte.Query)
+			checkQuery(env.withCross(cte.Query.CrossTenant), cte.Query, outer)
 		}
 	}
 	var orderOrigin *tableOrigin
@@ -188,27 +201,30 @@ func checkQuery(env checkEnv, q *syntax.Query) {
 		if sel == nil {
 			continue
 		}
-		orig := checkSelect(env, sel)
+		orig := checkSelect(env, sel, outer)
 		if i == 0 && len(q.Selects) == 1 {
 			orderOrigin = orig
 		}
+	}
+	if orderOrigin == nil {
+		orderOrigin = outer
 	}
 	checkOrder(env, q.OrderBy, q.OrderSwitch, orderOrigin)
 	checkExpr(env, q.Limit, orderOrigin)
 }
 
-func checkSelect(env checkEnv, sel *syntax.Select) *tableOrigin {
-	var origin *tableOrigin
+func checkSelect(env checkEnv, sel *syntax.Select, outer *tableOrigin) *tableOrigin {
+	origin := outer
 	if sel.From != nil {
 		if tn, ok := sel.From.First.(*syntax.TableName); ok && tn.Name != nil {
 			if tn.Name.Schema != nil && tn.Name.Schema.Name == catalog.SystemName {
 				checkSystemView(env, tn.Name.Name.Name)
 			} else {
-				origin = env.resolveOrigin(tn.Name, tn.Alias)
+				origin = env.resolveOrigin(tn.Name, tn.Alias, outer)
 			}
 		} else if tf, ok := sel.From.First.(*syntax.TableFunc); ok {
 			for _, arg := range tf.Args {
-				checkExpr(env, arg, nil)
+				checkExpr(env, arg, outer)
 			}
 		}
 		if sel.From.Unnest != nil {
@@ -271,12 +287,13 @@ func checkExpr(env checkEnv, expr syntax.Expr, origin *tableOrigin) {
 	syntax.Walk(expr, func(n syntax.Node) syntax.WalkAction {
 		switch x := n.(type) {
 		case *syntax.Query:
-			checkQuery(env.withCross(x.CrossTenant), x)
+			checkQuery(env.withCross(x.CrossTenant), x, origin)
 			return syntax.WalkSkip
 		case *syntax.Fold:
 			if origin != nil {
 				if ref, ok := x.First.(*syntax.ColumnRef); ok {
-					cur := checkLinkPath(env, origin, ref.Parts)
+					allowSingle := len(x.Steps) > 0 && (x.Steps[0].Op == syntax.OpProject || x.Steps[0].Op == syntax.OpField)
+					cur := checkLinkPath(env, origin, ref.Parts, allowSingle)
 					for _, st := range x.Steps {
 						switch st.Op {
 						case syntax.OpField:
@@ -300,7 +317,7 @@ func checkExpr(env checkEnv, expr syntax.Expr, origin *tableOrigin) {
 			}
 		case *syntax.ColumnRef:
 			if origin != nil {
-				checkLinkPath(env, origin, x.Parts)
+				checkLinkPath(env, origin, x.Parts, false)
 			}
 		}
 		return syntax.WalkContinue
@@ -362,15 +379,42 @@ func stepLinkTarget(env checkEnv, cur *catalog.Table, name string) *catalog.Tabl
 	return &next
 }
 
-func checkLinkPath(env checkEnv, origin *tableOrigin, parts []*syntax.Ident) *catalog.Table {
-	if len(parts) < 2 {
+func checkLinkPath(env checkEnv, origin *tableOrigin, parts []*syntax.Ident, allowSingle bool) *catalog.Table {
+	if origin == nil || len(parts) == 0 {
 		return nil
 	}
-	idx := 0
-	if parts[0].Name == origin.alias {
-		idx = 1
+	if len(parts) < 2 && !allowSingle {
+		return nil
 	}
-	cur := &origin.def
+	var (
+		start *catalog.Table
+		idx   int
+	)
+	for o := origin; o != nil; o = o.outer {
+		if !o.hasAlias && len(parts) >= 2 && parts[0].Name == o.schema && parts[1].Name == o.table {
+			start, idx = &o.def, 2
+			break
+		}
+		if parts[0].Name == o.alias {
+			start, idx = &o.def, 1
+			break
+		}
+	}
+	if start == nil {
+		for o := origin; o != nil; o = o.outer {
+			if _, ok := o.def.LinkByName(parts[0].Name); ok {
+				start, idx = &o.def, 0
+				break
+			}
+			if _, ok := o.def.ColumnIndexByName(parts[0].Name); ok {
+				return nil
+			}
+		}
+	}
+	if start == nil {
+		return nil
+	}
+	cur := start
 	for idx < len(parts) {
 		next := stepLinkTarget(env, cur, parts[idx].Name)
 		if next == nil {

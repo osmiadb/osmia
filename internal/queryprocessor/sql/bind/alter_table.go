@@ -134,7 +134,7 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	case syntax.AlterDropConstraint:
 		err = dropConstraint(act, a)
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		if err = recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, s.Name.Name.Name, act.TTL, act.TTLSet); err == nil {
+		if err = recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, nsName, s.Name.Name.Name, act.TTL, act.TTLSet); err == nil {
 			err = unbuiltAction(act)
 		}
 	case syntax.AlterSetDataType:

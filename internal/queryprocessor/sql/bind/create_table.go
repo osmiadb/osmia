@@ -36,6 +36,9 @@ func (b ddlBinder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 	if err := b.recordLinkSchemas(s.Links); err != nil {
 		return nil, err
 	}
+	if err := recordCreateTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, s); err != nil {
+		return nil, err
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -102,9 +105,6 @@ func (b ddlBinder) tableDefinition(s *syntax.CreateTable, full string) (*catalog
 	}
 	t := catalog.NewTable(0)
 	if err := checkTenantKeyColumnDef(s.Columns, s.TenantKey, full); err != nil {
-		return nil, err
-	}
-	if err := recordCreateTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, s); err != nil {
 		return nil, err
 	}
 	if err := checkUnbuilt(s); err != nil {

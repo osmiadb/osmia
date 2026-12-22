@@ -105,7 +105,6 @@ type BatchAuth interface {
 	checkBatchAuth(tn tenant.Key) error
 	isCatalog() bool
 	dataCap() (auth.DataTxCap, bool)
-	catalogCap() (auth.CatalogTxCap, bool)
 	stmtAuthFor(ctx context.Context, a authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error)
 }
 
@@ -115,9 +114,6 @@ type catalogBatchAuth struct{ cap auth.CatalogTxCap }
 func (a dataBatchAuth) checkBatchAuth(tn tenant.Key) error { return a.cap.CheckTenant(tn) }
 func (dataBatchAuth) isCatalog() bool                      { return false }
 func (a dataBatchAuth) dataCap() (auth.DataTxCap, bool)    { return a.cap, true }
-func (dataBatchAuth) catalogCap() (auth.CatalogTxCap, bool) {
-	return auth.CatalogTxCap{}, false
-}
 func (a dataBatchAuth) stmtAuthFor(_ context.Context, _ authorizer, _ *txn.Tx, _ statements.Kind) (stmtAuth, error) {
 	if a.cap.Principal().IsLoopback() {
 		return loopbackAuth{}, nil
@@ -128,9 +124,6 @@ func (a dataBatchAuth) stmtAuthFor(_ context.Context, _ authorizer, _ *txn.Tx, _
 func (a catalogBatchAuth) checkBatchAuth(tenant.Key) error { return a.cap.Check() }
 func (catalogBatchAuth) isCatalog() bool                   { return true }
 func (catalogBatchAuth) dataCap() (auth.DataTxCap, bool)   { return auth.DataTxCap{}, false }
-func (a catalogBatchAuth) catalogCap() (auth.CatalogTxCap, bool) {
-	return a.cap, true
-}
 func (a catalogBatchAuth) stmtAuthFor(ctx context.Context, az authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error) {
 	return az.catalogAuth(ctx, tx, a.cap, kind)
 }

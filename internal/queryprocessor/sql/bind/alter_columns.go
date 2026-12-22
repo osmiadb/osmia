@@ -57,7 +57,7 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) error 
 	}
 	if c.TTL != nil {
 		if t, isTable := a.def.table(); isTable {
-			if err := recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, a.name.Name.Name, c.TTL, c.TTLSet); err != nil {
+			if err := recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, schemaNameOf(a.name), a.name.Name.Name, c.TTL, c.TTLSet); err != nil {
 				return err
 			}
 		}

@@ -648,6 +648,9 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
 				t.Fatalf("Transaction evicted during requestTenant = %v, want UNAUTHENTICATED", rerr)
 			}
+			if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "1" {
+				t.Fatalf("token_unknown after Transaction eviction during requestTenant = %s, want 1", got)
+			}
 		}
 
 		// Consume: evict while requestTenant blocks in MetaCatalogVersion.
@@ -670,6 +673,9 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 			_ = st.Close()
 			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
 				t.Fatalf("Consume evicted during requestTenant = %v, want UNAUTHENTICATED", rerr)
+			}
+			if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "2" {
+				t.Fatalf("token_unknown after Consume eviction during requestTenant = %s, want 2", got)
 			}
 		}
 

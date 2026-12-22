@@ -47,7 +47,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	var replayed *osmiav1.CommitTxResult
 	b, rawTenant, err := begin(ctx, ts, stream, &replayed)
 	if err != nil {
-		return err
+		return s.recordIfAuthFailure(err)
 	}
 	l, err := s.gate.Leader()
 	if err != nil {
@@ -59,13 +59,13 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	}
 	if b.Tenant, err = requestTenant(ctx, l, rawTenant, "BeginTx"); err != nil {
 		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
-			if cause := ts.EvictErr(); cause != nil {
+			if cause := s.evictErr(ts); cause != nil {
 				return cause
 			}
 		}
-		return err
+		return s.recordIfAuthFailure(err)
 	}
-	if cause := ts.EvictErr(); cause != nil {
+	if cause := s.evictErr(ts); cause != nil {
 		return cause
 	}
 	b.Cap, err = s.dataTxCap(ctx, b.Tenant)
@@ -82,7 +82,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	}
 	unreg()
 	unreg = unregTenant
-	if cause := ts.EvictErr(); cause != nil {
+	if cause := s.evictErr(ts); cause != nil {
 		return cause
 	}
 	var end queryprocessor.End
@@ -96,26 +96,25 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return end, err
 	})
 	if err != nil {
-		err = s.recordIfAuthFailure(err)
 		if _, isDBErr := errors.AsType[*dberr.Error](err); isDBErr {
-			return err
+			return s.recordIfAuthFailure(err)
 		}
 		if end == queryprocessor.Commit {
 			if ts.EvictErr() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				return dberr.New(reasons.CommitResultUnknown, "the stream ended while committing the transaction, so the transaction may have committed or not")
 			}
-			return err
+			return s.recordIfAuthFailure(err)
 		}
-		if cause := ts.EvictErr(); cause != nil {
+		if cause := s.evictErr(ts); cause != nil {
 			return cause
 		}
-		return err
+		return s.recordIfAuthFailure(err)
 	}
 	if replayed != nil {
-		if cause := ts.EvictErr(); cause != nil {
+		if cause := s.evictErr(ts); cause != nil {
 			return cause
 		}
-		return sendTx(ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}})
+		return s.recordIfAuthFailure(sendTx(ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}}))
 	}
 	if end == queryprocessor.Rollback {
 		return nil

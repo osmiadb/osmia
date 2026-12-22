@@ -59,7 +59,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	msg, err := stream.Receive()
 	switch {
 	case err != nil:
-		if cause := cs.EvictErr(); cause != nil {
+		if cause := s.evictErr(cs); cause != nil {
 			return cause
 		}
 		if isClosed(stopped) {
@@ -89,33 +89,33 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	tn, err := requestTenant(ctx, l, init.GetTenant(), "SubscribeInit")
 	if err != nil {
 		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
-			if cause := cs.EvictErr(); cause != nil {
+			if cause := s.evictErr(cs); cause != nil {
 				return cause
 			}
 		}
-		return err
+		return s.recordIfAuthFailure(err)
 	}
 	w, err := n.Subscribe(ctx, init.GetTarget(), tn, delivery.LSN(minVer))
 	if err != nil {
-		if cause := cs.EvictErr(); cause != nil {
+		if cause := s.evictErr(cs); cause != nil {
 			return cause
 		}
 		if cause := context.Cause(ctx); cause != nil {
-			return cause
+			return s.recordIfAuthFailure(cause)
 		}
-		return err
+		return s.recordIfAuthFailure(err)
 	}
 	defer w.Close()
 	info := w.Info()
 	if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}}); err != nil {
-		return err
+		return s.recordIfAuthFailure(err)
 	}
 	if !s.cg.StartReader(func() {
 		if err := receiveCredits(cs, stream, w, stopped); err != nil {
 			cs.Cancel(err)
 		}
 	}) {
-		if cause := cs.EvictErr(); cause != nil {
+		if cause := s.evictErr(cs); cause != nil {
 			return cause
 		}
 		return errStopsConsume
@@ -123,16 +123,16 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	for {
 		d, err := w.Next(ctx)
 		if err != nil {
-			if cause := cs.EvictErr(); cause != nil {
+			if cause := s.evictErr(cs); cause != nil {
 				return cause
 			}
 			if cause := context.Cause(ctx); cause != nil {
-				return cause
+				return s.recordIfAuthFailure(cause)
 			}
-			return err
+			return s.recordIfAuthFailure(err)
 		}
 		if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}}); err != nil {
-			return err
+			return s.recordIfAuthFailure(err)
 		}
 	}
 }

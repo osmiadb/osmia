@@ -415,18 +415,8 @@ func (b stmtBinder) recordStartJobCrossTenant(stmt syntax.Statement) error {
 		}
 		_, err := jb.statement(s)
 		return err
-	case *syntax.AlterTable:
-		if err := b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name)); err != nil {
-			return err
-		}
-		if s.Action == syntax.AlterAddLink && s.Link != nil {
-			if err := ddlBinder(b).recordLinkSchemas([]*syntax.LinkDef{s.Link}); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
-	return nil
+	return dberr.Internal(fmt.Errorf("unexpected START JOB CROSS TENANT statement %T", stmt))
 }
 
 type ttlLinkTarget struct {
@@ -466,14 +456,15 @@ func recordCreateTableTTLSelects(out *stmtOutput, uses catalog.Reader, s *syntax
 		}
 		return ttlLinkTarget{schema: schema, name: ld.Target.Name.Name, def: def}, true, nil
 	}
+	schemaName := schemaNameOf(s.Name)
 	tableName := ""
 	if s.Name != nil && s.Name.Name != nil {
 		tableName = s.Name.Name.Name
 	}
-	return recordTTLLinkSelects(out, uses, tableName, resolve, exprs)
+	return recordTTLLinkSelects(out, uses, schemaName, tableName, resolve, exprs)
 }
 
-func recordAlterTableTTLSelects(out *stmtOutput, uses catalog.Reader, t *catalog.Table, tableName string, exprs ...syntax.Expr) error {
+func recordAlterTableTTLSelects(out *stmtOutput, uses catalog.Reader, t *catalog.Table, schemaName, tableName string, exprs ...syntax.Expr) error {
 	if t == nil {
 		return nil
 	}
@@ -488,7 +479,7 @@ func recordAlterTableTTLSelects(out *stmtOutput, uses catalog.Reader, t *catalog
 		}
 		return tgt, true, nil
 	}
-	return recordTTLLinkSelects(out, uses, tableName, resolve, exprs)
+	return recordTTLLinkSelects(out, uses, schemaName, tableName, resolve, exprs)
 }
 
 func resolveTTLLinkTarget(uses catalog.Reader, lnk *catalog.Link) (ttlLinkTarget, error) {
@@ -503,7 +494,7 @@ func resolveTTLLinkTarget(uses catalog.Reader, lnk *catalog.Link) (ttlLinkTarget
 	return ttlLinkTarget{schema: lnk.TargetSchema, name: lnk.TargetName, def: def}, nil
 }
 
-func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, tableName string, firstLink func(string) (ttlLinkTarget, bool, error), exprs []syntax.Expr) error {
+func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tableName string, firstLink func(string) (ttlLinkTarget, bool, error), exprs []syntax.Expr) error {
 	var firstErr error
 	setErr := func(err error) {
 		if firstErr == nil && err != nil {
@@ -566,7 +557,11 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, tableName string
 	resolveParts := func(parts []*syntax.Ident) (*catalog.Table, []dberr.Ident) {
 		idx := 0
 		var prefix []dberr.Ident
-		if len(parts) > 1 && parts[0].Name == tableName {
+		switch {
+		case len(parts) > 2 && parts[0].Name == schemaName && parts[1].Name == tableName:
+			prefix = []dberr.Ident{dberr.IdentOf(parts[0]), dberr.IdentOf(parts[1])}
+			idx = 2
+		case len(parts) > 1 && parts[0].Name == tableName:
 			prefix = []dberr.Ident{dberr.IdentOf(parts[0])}
 			idx = 1
 		}
@@ -580,9 +575,10 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, tableName string
 		}
 		return cur, prefix
 	}
-	for _, expr := range exprs {
+	var walkExpr func(syntax.Expr)
+	walkExpr = func(expr syntax.Expr) {
 		if expr == nil || firstErr != nil {
-			continue
+			return
 		}
 		syntax.Walk(expr, func(n syntax.Node) syntax.WalkAction {
 			if firstErr != nil {
@@ -613,6 +609,7 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, tableName string
 						case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
 							syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
 							syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
+							walkExpr(st.Y)
 							cur = nil
 						}
 					}
@@ -624,6 +621,9 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, tableName string
 			}
 			return syntax.WalkContinue
 		})
+	}
+	for _, expr := range exprs {
+		walkExpr(expr)
 	}
 	return firstErr
 }

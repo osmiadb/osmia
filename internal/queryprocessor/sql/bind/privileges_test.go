@@ -639,6 +639,11 @@ func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
 			want: authz.PrivCreate,
 		},
 		{
+			name: "CREATE TABLE row TTL addition RHS link",
+			sql:  "CREATE TABLE public.ttl_add (id INT64, pid INT64, created_at INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (created_at + p.id))",
+			want: authz.PrivCreate,
+		},
+		{
 			name: "CREATE TABLE column TTL",
 			sql:  "CREATE TABLE public.ttl_col (id INT64, pid INT64, memo STRING TTL p.label SET '', LINK p (pid) TO other.parent, PRIMARY KEY (id))",
 			want: authz.PrivCreate,
@@ -646,6 +651,16 @@ func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
 		{
 			name: "ALTER TABLE SET TTL",
 			sql:  "ALTER TABLE public.child SET TTL p.label",
+			want: authz.PrivAlter,
+		},
+		{
+			name: "ALTER TABLE SET TTL addition RHS link",
+			sql:  "ALTER TABLE public.child SET TTL id + p.id",
+			want: authz.PrivAlter,
+		},
+		{
+			name: "ALTER TABLE SET TTL schema.table qualifier",
+			sql:  "ALTER TABLE public.child SET TTL public.child.p.label",
 			want: authz.PrivAlter,
 		},
 		{
@@ -670,5 +685,19 @@ func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
 		if !hasPriv(b, authz.PrivSelect, parentTarget) {
 			t.Errorf("%s: missing SELECT on other.parent: %+v", tc.name, b.Privileges)
 		}
+	}
+
+	// Pre-existence CREATE TABLE IF NOT EXISTS still records SELECT on TTL link targets.
+	b, err := bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))", Request{})
+	if err != nil {
+		t.Fatalf("pre-existence CREATE TABLE TTL err = %v, want nil", err)
+	}
+	if _, ok := b.Statement.(*Nothing); !ok {
+		t.Fatalf("pre-existence CREATE TABLE TTL stmt = %T, want *Nothing", b.Statement)
+	}
+	if !hasPriv(b, authz.PrivCreate, authz.SchemaTarget(pub)) ||
+		!hasPriv(b, authz.PrivAlter, authz.SchemaTarget(oth)) ||
+		!hasPriv(b, authz.PrivSelect, parentTarget) {
+		t.Fatalf("pre-existence CREATE TABLE TTL privileges = %+v, want CREATE(public), ALTER(other), SELECT(other.parent)", b.Privileges)
 	}
 }

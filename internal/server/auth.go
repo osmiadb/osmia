@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 )
 
@@ -168,6 +169,10 @@ func (s *databaseService) recordIfAuthFailure(err error) error {
 		s.reg.AuthFailed(af.Cause)
 	}
 	return err
+}
+
+func (s *databaseService) evictErr(st *conns.Stream) error {
+	return s.recordIfAuthFailure(st.EvictErr())
 }
 
 func (s *databaseService) catalogTxCap(ctx context.Context) (auth.CatalogTxCap, error) {

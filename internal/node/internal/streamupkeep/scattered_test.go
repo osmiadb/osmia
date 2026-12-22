@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -2481,6 +2482,129 @@ func TestScanConsumerChunkBoundsSparseDLQReads(t *testing.T) {
 		}
 		for p := range uint64(total) {
 			if !cache.isHeld(p) {
+				t.Fatalf("held position %d is not marked", p)
+			}
+		}
+	})
+}
+
+// Reaching BandInStream seq math.MaxUint64 ends the band scan, not the DLQ
+// scan. Remaining HeldByDLQ positions past dEnd must still be marked, and later
+// steps must skip BandInStream instead of re-reading math.MaxUint64.
+func TestScanQueueBandMaxUint64MarksRemainingDLQ(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const qid = ids.ObjectID(42)
+		const total = 100_000
+		// minPos (1) + nextSeq (1) + nextConsumerTenant (1) + stats (1) leave
+		// 65,532 reads; dlqLimit takes 32,766 and bandLimit takes 32,766.
+		const bandCount = (scatteredScanBudget - 4) / 2
+		tn := keyspace.ForTenant(1, "maxseq")
+		var lsn logentry.LSN
+		lsn++
+		applyEntry(t, m, lsn, chunkScanPrelude(t, qid, qid, tn, total, math.MaxUint64))
+		applyBatched(t, m, &lsn, total, func(i int) logentry.Mutation {
+			return heldPosPut(t, qid, tn, consumerkey.HeldByDLQ, uint64(i))
+		})
+		applyBatched(t, m, &lsn, bandCount, func(i int) logentry.Mutation {
+			seq := ids.StreamSeq(i + 1)
+			if i == bandCount-1 {
+				seq = math.MaxUint64
+			}
+			k, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, seq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: k, Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: ids.StreamPos(i)})}
+		})
+
+		cache := newHeldCache(qid, true, 0, 0, total, nil)
+		scanned := scanChunk(t, m, cache, []ids.ObjectID{qid})
+		// Expect no re-scan of BandInStream after math.MaxUint64 is marked.
+		const maxScan = total + bandCount + 16
+		if scanned > maxScan {
+			t.Fatalf("chunk scan read %d keys > %d", scanned, maxScan)
+		}
+		for p := range uint64(total) {
+			if !cache.isHeld(p) {
+				t.Fatalf("held position %d is not marked", p)
+			}
+		}
+	})
+}
+
+// A prior-chunk BandInStream entry at math.MaxUint64 hitting bandLimit with
+// lastPos < cur.resumePos must exhaust the band and advance cur.resumePos
+// instead of staying in spanCatchUp and re-scanning math.MaxUint64.
+func TestScanQueueBandMaxUint64PriorChunkCatchUpTerminates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const qid = ids.ObjectID(43)
+		const start = uint64(10)
+		const end = uint64(20)
+		tn := keyspace.ForTenant(1, "maxseq-catchup")
+		bandKey, err := consumerkey.ConsumerUnsettledKey(qid, tn, consumerkey.BandInStream, math.MaxUint64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts := chunkScanPrelude(t, qid, qid, tn, end-start, math.MaxUint64)
+		muts = append(muts, logentry.TablePut{
+			Key:   bandKey,
+			Value: consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: 2}),
+		})
+		for p := start; p < end; p++ {
+			muts = append(muts, heldPosPut(t, qid, tn, consumerkey.HeldByDLQ, p))
+		}
+		applyEntry(t, m, 1, muts)
+
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+
+		bits := newChunkBits(0, end)
+		cur := queueTenantCursor{
+			tenant:    tn,
+			resumePos: start,
+			seqResume: inChunkStart(0),
+			span:      spanUnbounded{},
+		}
+		finished := false
+		for range int(end - start) {
+			budget := 3
+			res, err := scanQueueTenantStep(v, &bits, qid, cur, &budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch res := res.(type) {
+			case queueStepFinished:
+				finished = true
+			case queueStepContinue:
+				cur = res.cursor
+			default:
+				t.Fatalf("unexpected queueStepResult %T", res)
+			}
+			if finished {
+				break
+			}
+		}
+		if !finished {
+			t.Fatalf("scan did not finish in %d steps: cursor=%+v", end-start, cur)
+		}
+		if !bits.isHeld(2) {
+			t.Fatal("BandInStream position 2 was not marked")
+		}
+		for p := start; p < end; p++ {
+			if !bits.isHeld(p) {
 				t.Fatalf("held position %d is not marked", p)
 			}
 		}

@@ -114,10 +114,11 @@ func TestStopsWithWriteFailedWhenTheCheckpointAtTheStopCannotBeWritten(t *testin
 	}
 	dir := t.TempDir()
 	const n = 10
-	seedDiskWAL(t, dir, n)
-	state := filepath.Join(dir, "shards", "global", "kv")
+	state := filepath.Join(dir, shardsDir, "global", "kv")
 
 	s := startDiskServer(t, []string{"--data-dir", dir}, nil)
+	cl := newClient(t, s, entryGRPC)
+	cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, body STRING, PRIMARY KEY (id))"))
 	if err := os.Chmod(state, 0o500); err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +127,11 @@ func TestStopsWithWriteFailedWhenTheCheckpointAtTheStopCannotBeWritten(t *testin
 			t.Error(err)
 		}
 	})
+	// Commit writes below the periodic checkpoint threshold after chmod so no
+	// startup checkpoint can flush them beforehand; stop must hit write_failed.
+	for i := range n {
+		cl.batch(t, sqlStep("INSERT INTO t (id, body) VALUES ($p1, $p2)", int64Value(int64(i)), stringValue("payload-"+strings.Repeat("x", 64))))
+	}
 	// stop sends SIGTERM. wantStopLine checks the exit code.
 	s.stop(t)
 	wantStopLine(t, s.p, "write_failed")

@@ -104,12 +104,13 @@ type Runner struct {
 	armed atomic.Bool
 
 	// Only step accesses the pass cursor fields below.
-	shard     int
-	inPass    bool
-	busy      bool
-	retryRoom bool
-	lastPass  time.Time
-	due       time.Time
+	shard      int
+	inPass     bool
+	busy       bool
+	retryRoom  bool
+	retryUntil time.Time
+	lastPass   time.Time
+	due        time.Time
 
 	sealBytes, rewriteBytes atomic.Uint64
 	sealRows                int64
@@ -224,7 +225,12 @@ func (r *Runner) SyncUptime(shardID ids.ShardID, parts []statemachine.ColumnarPa
 // step runs one maintenance step on the current shard of the pass.
 func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if !r.inPass {
-		if next := r.lastPass.Add(r.passInterval); !r.lastPass.IsZero() && r.clock.Now().Before(next) {
+		if !r.retryUntil.IsZero() {
+			if r.clock.Now().Before(r.retryUntil) {
+				return background.Next{At: r.retryUntil}, nil
+			}
+			r.retryUntil = time.Time{}
+		} else if next := r.lastPass.Add(r.passInterval); !r.lastPass.IsZero() && r.clock.Now().Before(next) {
 			return background.Next{At: next}, nil
 		}
 		r.inPass, r.due, r.retryRoom = true, time.Time{}, false
@@ -258,8 +264,9 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	}
 	if r.retryRoom {
 		r.retryRoom = false
+		r.retryUntil = r.clock.Now().Add(storagefixed.RoomRetryInterval)
 		r.lastPass = time.Time{}
-		return background.Next{After: storagefixed.RoomRetryInterval}, nil
+		return background.Next{At: r.retryUntil}, nil
 	}
 	r.lastPass = r.clock.Now()
 	if r.armed.Swap(false) {

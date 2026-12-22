@@ -109,6 +109,7 @@ func openColNodeWith(t *testing.T, wrap func(vfs.FS) vfs.FS, sealRows int64) *co
 	}
 	c := &colNode{t: t, n: n, p: p, vc: vc, disk: disk, reg: reg, codes: codes, sealRows: sealRows}
 	t.Cleanup(func() {
+		disk.avail.Store(1 << 40)
 		if err := n.Close(context.Background(), true); err != nil {
 			t.Errorf("Close: %v", err)
 		}
@@ -771,6 +772,7 @@ func TestUnchangedUpdateDoesNotMarkSealedPart(t *testing.T) {
 // and retries after storagefixed.RoomRetryInterval.
 func TestColbuildHoldsRewriteAndRetriesOnLowRoom(t *testing.T) {
 	c := openColNode(t)
+	c.vc.Freeze()
 	tns, shards := c.tenants(2, true)
 	sh := shards[0]
 	c.insert(tns[0], 0, 40)

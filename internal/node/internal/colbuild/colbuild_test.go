@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -295,5 +297,106 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	}
 	if r.inPass || !next.More {
 		t.Fatalf("after a pass with a due mark Step returned %+v (inPass=%v), want More=true and inPass=false", next, r.inPass)
+	}
+}
+
+func TestEarlyWakeDoesNotBypassRoomRetryInterval(t *testing.T) {
+	vc := clock.NewVirtual(clock.Real{})
+	vc.Freeze()
+	exec := background.New(background.Options{Clock: vc, Stepped: true})
+	defer func() {
+		if err := exec.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	pool := kv.NewPool(kv.PoolOptions{})
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	sm, err := statemachine.Open(vfs.NewMem(), "global", statemachine.Options{
+		Tables: kv.Options{Clock: vc, Pool: pool, Executor: exec},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := sm.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
+	var lockCalls atomic.Int64
+	r := New(Config{
+		Clock:    vc,
+		Executor: exec,
+		Pool:     pool,
+		Cache:    columnar.NewChunkCache(0),
+		Uptime:   openTestUptime(t, vc),
+		DataShards: []Shard{{
+			ID:      "global",
+			Machine: sm,
+			LockApply: func() func() {
+				lockCalls.Add(1)
+				return func() {}
+			},
+		}},
+		AllMachines:   []*statemachine.Machine{sm},
+		DiskFull:      func() bool { return false },
+		FreeBytes:     func() opt.Val[vfs.DiskBytes] { return opt.None[vfs.DiskBytes]() },
+		WakeDisk:      func() {},
+		Checkpoint:    func() error { return nil },
+		SetDue:        func() {},
+		StopOnFailure: func(error) {},
+	})
+	r.Start()
+	defer func() {
+		if cerr := r.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
+
+	start := vc.Now()
+	r.inPass, r.busy, r.retryRoom, r.shard = true, false, true, 0
+	r.Wake()
+	exec.RunUntilQuiet()
+	if got := lockCalls.Load(); got != 1 {
+		t.Fatalf("initial retry pass called LockApply %d times, want 1", got)
+	}
+
+	// An unrelated wake before RoomRetryInterval must not run work early.
+	if _, err := vc.Advance(storagefixed.RoomRetryInterval - time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	lockCalls.Store(0)
+	r.Wake()
+	exec.RunUntilQuiet()
+	if got := lockCalls.Load(); got != 0 {
+		t.Fatalf("early wake before RoomRetryInterval called LockApply %d times, want 0", got)
+	}
+	if _, next := exec.Quiet(); !next.Equal(start.Add(storagefixed.RoomRetryInterval)) {
+		t.Fatalf("after early wake next deadline = %v, want %v", next, start.Add(storagefixed.RoomRetryInterval))
+	}
+
+	// Once RoomRetryInterval elapses, the pass runs and resumes the normal pass interval.
+	if _, err := vc.Advance(time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	exec.RunUntilQuiet()
+	if got := lockCalls.Load(); got != 1 {
+		t.Fatalf("pass at RoomRetryInterval called LockApply %d times, want 1", got)
+	}
+	wantNextPass := start.Add(storagefixed.RoomRetryInterval).Add(r.passInterval)
+	if _, err := vc.Advance(time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	lockCalls.Store(0)
+	r.Wake()
+	exec.RunUntilQuiet()
+	if got := lockCalls.Load(); got != 0 {
+		t.Fatalf("wake just after completed retry pass called LockApply %d times, want 0", got)
+	}
+	if _, next := exec.Quiet(); !next.Equal(wantNextPass) {
+		t.Fatalf("after completed retry pass next deadline = %v, want %v", next, wantNextPass)
 	}
 }

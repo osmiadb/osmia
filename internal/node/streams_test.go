@@ -453,10 +453,11 @@ func TestThePassRetiresThePositionsThatTruncateLeft(t *testing.T) {
 			truncate(b)
 			pass()
 		}
-		// The event of a is the oldest, so the positions of b after it stay.
+		// The event of a is the oldest, so the scattered pass retires the
+		// truncated positions of b while keeping a at position 0.
 		got := readStream(t, sh, id)
-		if got.runs != 0 || len(got.live) != 1+50*5 {
-			t.Fatalf("with an older live event, the stream has %d runs of deleted positions and %d positions with events, want 0 and %d", got.runs, len(got.live), 1+50*5)
+		if got.runs != 1 || fmt.Sprint(got.live) != "[0]" {
+			t.Fatalf("with an older live event, the stream has %d runs of deleted positions and the events at %v, want 1 run and [0]", got.runs, got.live)
 		}
 		truncate(a)
 		pass()
@@ -827,8 +828,8 @@ func TestTheRetirementKeepsAScheduledEventAtALowPosition(t *testing.T) {
 		}
 		pass()
 		got := readStream(t, sh, id)
-		if fmt.Sprint(got.live) != "[0 4 5 6]" || got.stats.VisibleCount != 1 || got.stats.ScheduledCount != 1 {
-			t.Fatalf("after the expiry, the stream has the events at %v and the counts %+v, want the scheduled event at 0, the dead positions 4 and 5 above it, and the visible event at 6", got.live, got.stats)
+		if fmt.Sprint(got.live) != "[0 6]" || got.runs != 1 || got.stats.VisibleCount != 1 || got.stats.ScheduledCount != 1 {
+			t.Fatalf("after the expiry, the stream has the events at %v, %d runs, and the counts %+v, want [0 6], 1 run, and 1 visible and 1 scheduled event", got.live, got.runs, got.stats)
 		}
 		// At the visible_at of the scheduled event, which is not past
 		// max_age yet.

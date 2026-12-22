@@ -38,7 +38,7 @@ func TestEachMethodAfterAFailedCloseForAnotherStoreReportsIt(t *testing.T) {
 	}{
 		{"Close", func(a *stream.Store, _ *stream.Hold, _ stream.HeldFile) error { return a.Close() }},
 		{"Delete", func(a *stream.Store, _ *stream.Hold, _ stream.HeldFile) error {
-			return a.Delete(1, 5, false, []logentry.StreamPosRange{{Start: 0, End: 1}})
+			return a.Delete(1, 5, false, false, []logentry.StreamPosRange{{Start: 0, End: 1}})
 		}},
 		{"Hold", func(a *stream.Store, _ *stream.Hold, _ stream.HeldFile) error {
 			_, _, err := a.Hold(5)

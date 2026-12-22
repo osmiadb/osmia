@@ -93,7 +93,7 @@ func deleted(ranges ...[2]uint64) bitmap.RoaringBitmap {
 // del deletes the ranges of the stream id at lsn.
 func del(t *testing.T, s *stream.Store, id uint64, lsn logentry.LSN, ranges ...logentry.StreamPosRange) {
 	t.Helper()
-	if err := s.Delete(logentry.StreamID(id), lsn, false, ranges); err != nil {
+	if err := s.Delete(logentry.StreamID(id), lsn, false, false, ranges); err != nil {
 		t.Fatalf("Delete(%d, %d, %v): %v", id, lsn, ranges, err)
 	}
 }
@@ -175,7 +175,7 @@ func TestReclaimRemovesADroppedStream(t *testing.T) {
 	s := open(t, fsys, small, nil)
 	mustAppend(t, s, 1, 0, "e0", "e1", "e2")
 	mustAppend(t, s, 2, 0, "f0")
-	if err := s.Delete(1, 5, true, nil); err != nil {
+	if err := s.Delete(1, 5, true, false, nil); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if got := s.Streams(); !slices.Equal(got, []logentry.StreamID{2}) || s.Len(1) != 0 {
@@ -203,7 +203,7 @@ func TestReclaimRemovesADroppedStream(t *testing.T) {
 		t.Errorf("ReadPosition of a removed stream returned %v, want %v", err, stream.ErrNotFound)
 	}
 	// A drop of a stream that the Store does not have does nothing.
-	if err := s.Delete(9, 7, true, nil); err != nil {
+	if err := s.Delete(9, 7, true, false, nil); err != nil {
 		t.Errorf("Delete of a stream that does not exist: %v", err)
 	}
 	checkStream(t, open(t, fsys, small, closeStore(t, s)), 2, "f0")
@@ -220,7 +220,7 @@ func TestAnAppendToTheIDOfADroppedStreamStartsAStream(t *testing.T) {
 			fsys := vfs.NewMem()
 			s := open(t, fsys, small, nil)
 			mustAppend(t, s, 1, 0, "e0", "e1", "e2")
-			if err := s.Delete(1, 5, true, nil); err != nil {
+			if err := s.Delete(1, 5, true, false, nil); err != nil {
 				t.Fatalf("Delete: %v", err)
 			}
 			if removed {
@@ -263,7 +263,7 @@ func TestDeleteRefusesRangesThatItCannotDelete(t *testing.T) {
 		if ranges == nil {
 			id, ranges = 2, []logentry.StreamPosRange{{Start: 0, End: 1}}
 		}
-		if err := s.Delete(logentry.StreamID(id), 3, false, ranges); err == nil {
+		if err := s.Delete(logentry.StreamID(id), 3, false, false, ranges); err == nil {
 			t.Errorf("%s: Delete succeeded, want an error", name)
 		}
 	}
@@ -306,8 +306,8 @@ func TestCutRemovesRetiredSegmentsAndAllowsRemovedOnes(t *testing.T) {
 		if err := stream.Cut(fsys, "streams", root, 0); err != nil {
 			t.Fatalf("Cut: %v", err)
 		}
-		if got, want := segments(t, fsys, 1), []string{segmentName(6)}; !slices.Equal(got, want) {
-			t.Errorf("after Cut, the files are %q, want %q", got, want)
+		if got := segments(t, fsys, 1); len(got) != 0 {
+			t.Errorf("after Cut, the files are %q, want none (all-deleted tail removed)", got)
 		}
 		s := open(t, fsys, small, root)
 		mustAppend(t, s, 1, 7, "e7")

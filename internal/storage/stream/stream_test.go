@@ -516,7 +516,7 @@ func TestStoreFailsAfterClose(t *testing.T) {
 		"Append":       s.Append(1, 1, events("e1")),
 		"Scan":         s.Scan(1, func(logentry.StreamPos, []byte) error { return nil }),
 		"ReadPosition": readErr,
-		"Delete":       s.Delete(1, 2, false, []logentry.StreamPosRange{{Start: 0, End: 1}}),
+		"Delete":       s.Delete(1, 2, false, false, []logentry.StreamPosRange{{Start: 0, End: 1}}),
 		"Reclaim":      s.Reclaim(2, 3),
 		"Sync":         s.Sync(),
 		"Close":        s.Close(),

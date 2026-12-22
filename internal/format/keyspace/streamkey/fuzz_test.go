@@ -39,6 +39,7 @@ func FuzzDecodeStreamKeys(f *testing.F) {
 	f.Add(streamkey.StreamShardSchedKey(3, 10, 2))
 	f.Add(streamkey.StreamShardMinPosKey(3, 10, streamkey.StreamOwnerTenant))
 	f.Add(streamkey.StreamShardMinPosKey(3, 10, streamkey.StreamOwnerConsumer(7)))
+	f.Add(streamkey.StreamDiffPendingKey(3))
 	f.Add([]byte{})
 	f.Add([]byte{0xff, 0xff})
 
@@ -182,6 +183,14 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
+		var sid ids.ObjectID
+		var err error
+		fuzzcheck.Alloc(t, n, func() { sid, err = streamkey.DecodeStreamDiffPendingKey(data) })
+		if err == nil {
+			fuzzcheck.SameBytes(t, "stream diff pending key", data, streamkey.StreamDiffPendingKey(sid))
+		}
+	}
+	{
 		var id ids.ObjectID
 		var err error
 		fuzzcheck.Alloc(t, n, func() { id, err = streamkey.DecodeScheduleStateKey(data) })
@@ -234,6 +243,7 @@ func FuzzDecodeStreamValues(f *testing.F) {
 	f.Add(streamkey.EncodeStreamEventIDValue(id))
 	f.Add(streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: 1, MinLivePos: 2}))
 	f.Add(streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{NextSeq: 1}))
+	f.Add(streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: 9, NeedsPass: true}))
 	f.Add([]byte{})
 	f.Add(append(make([]byte, 36), 0x80, 0x00, 0x00))
 
@@ -302,6 +312,14 @@ func FuzzDecodeStreamValues(f *testing.F) {
 			fuzzcheck.Alloc(t, n, func() { v, err = streamkey.DecodeStreamShardStats(data) })
 			if err == nil {
 				fuzzcheck.SameBytes(t, "stream shard stats", data, streamkey.EncodeStreamShardStats(v))
+			}
+		}
+		{
+			var v streamkey.DiffPending
+			var err error
+			fuzzcheck.Alloc(t, n, func() { v, err = streamkey.DecodeDiffPending(data) })
+			if err == nil {
+				fuzzcheck.SameBytes(t, "stream diff pending value", data, streamkey.EncodeDiffPending(v))
 			}
 		}
 	})

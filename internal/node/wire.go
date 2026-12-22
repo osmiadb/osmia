@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -31,11 +32,59 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
+
+func shardFreeSpace(o Options, shardID ids.ShardID) func() (opt.Val[uint64], error) {
+	if o.InMemory {
+		return func() (opt.Val[uint64], error) { return opt.None[uint64](), nil }
+	}
+	fsys, dir := o.FS, ShardDir(o.Dir, shardID)
+	return func() (opt.Val[uint64], error) {
+		space, err := fsys.Statfs(dir)
+		if errors.Is(err, errors.ErrUnsupported) {
+			return opt.None[uint64](), nil
+		}
+		if err != nil {
+			return opt.None[uint64](), err
+		}
+		return opt.Some(space.Avail), nil
+	}
+}
+
+func streamTimelineFor(o Options, up *uptime.Tracker, gate *stream.RewriteGate, shardID ids.ShardID, onStamp *streamupkeep.EraseNotifier) stream.LiveTimeline {
+	var init map[logentry.StreamID]map[ids.StreamPos]time.Duration
+	for _, e := range up.Segs() {
+		if e.Key.Shard != shardID {
+			continue
+		}
+		if init == nil {
+			init = map[logentry.StreamID]map[ids.StreamPos]time.Duration{}
+		}
+		if init[e.Key.Stream] == nil {
+			init[e.Key.Stream] = map[ids.StreamPos]time.Duration{}
+		}
+		init[e.Key.Stream][e.Key.Pos] = e.DeletedAt
+	}
+	return stream.LiveTimeline{
+		Now:            up.Now,
+		InitialDeleted: init,
+		Gate:           gate,
+		FreeSpace:      shardFreeSpace(o, shardID),
+		OnSegmentDeleted: func(sid logentry.StreamID, first ids.StreamPos, deletedAt opt.Val[time.Duration]) {
+			if del, ok := deletedAt.Get(); ok {
+				up.SetSeg(shardID, sid, first, del)
+				onStamp.Notify()
+				return
+			}
+			up.DeleteSeg(shardID, sid, first)
+		},
+	}
+}
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, durable bool, o Options) (*Node, error) {
+func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp *streamupkeep.EraseNotifier, durable bool, o Options) (*Node, error) {
 	needsStartupCP := false
 	if durable {
 		var err error
@@ -250,14 +299,26 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			}
 			return n.syncer.SyncShardsTo(ctx, target, n.global.id)
 		},
+		SyncDrops: func(ctx context.Context, shardID ids.ShardID) error {
+			target := n.syncer.DropVersion()
+			sh := n.byID[shardID]
+			if sh == nil || sh.catalogVersion() >= target {
+				return nil
+			}
+			return n.syncer.SyncShardsTo(ctx, target, shardID)
+		},
+		Checkpoint:   func() error { return n.checkpointer.Checkpoint() },
+		UptimeWake:   n.uptime.WakeAt,
 		RunConsumers: n.consumerUpkeep.RunConsumers,
 		RunSchedules: n.consumerUpkeep.RunSchedules,
 	})
+	onEraseStamp.Bind(n.streamUpkeep.ScheduleErase)
 	n.syncer = catsync.New(catsync.Config{
 		BaseVersion:     n.meta.catalogVersion(),
 		Meta:            metaSyncShard(n),
 		DataShards:      catShards,
 		WakeTransitions: n.streamUpkeep.WakeTransitions,
+		WakeRetirement:  n.streamUpkeep.WakeRetirement,
 		WakeOutboxRetry: n.outbox.WakeRetry,
 		ConsumersReady:  n.consumers.Ready,
 	})

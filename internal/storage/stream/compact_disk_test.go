@@ -102,7 +102,7 @@ func TestEveryCrashOfACompactionOpensAtTheDurableRoot(t *testing.T) {
 	del(t, s, 2, next(), logentry.StreamPosRange{Start: 0, End: 8})
 	durable(snapshot())
 	reclaimNow(lsn + 1)
-	if err := s.Delete(2, next(), true, nil); err != nil {
+	if err := s.Delete(2, next(), true, false, nil); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	delete(appended, 2)
@@ -235,11 +235,16 @@ func TestAFailedCompactionBreaksTheStore(t *testing.T) {
 				t.Fatalf("Sync: %v", err)
 			}
 			roots := rootsOf(s)
+			reclaimLSN := logentry.LSN(4)
 			if c.removal {
+				// Add a deletion after LSN 4 so the first Reclaim compacts at
+				// LSN 4 while keeping gen 0 until LSN 5 is ready.
+				del(t, s, 1, 5, logentry.StreamPosRange{Start: 7, End: 8})
 				reclaim(t, s, 4, 5)
+				reclaimLSN = 5
 			}
 			failing.Store(true)
-			if err := s.Reclaim(4, noView); !errors.Is(err, errDisk) || !errors.Is(err, c.mark) {
+			if err := s.Reclaim(reclaimLSN, noView); !errors.Is(err, errDisk) || !errors.Is(err, c.mark) {
 				t.Fatalf("Reclaim returned %v, want %v with the mark %v", err, errDisk, c.mark)
 			}
 			failing.Store(false)

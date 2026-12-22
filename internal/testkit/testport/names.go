@@ -15,6 +15,7 @@ const (
 	IdempotencyRemovalTurn = "idempotency_removal_turn"
 	DeliveryExpiryHold     = "delivery_expiry_hold"
 	PromotionHold          = "promotion_hold"
+	DropSyncHold           = "drop_sync_hold"
 
 	// The disk faults.
 	SyncStall          = "stall"
@@ -75,11 +76,14 @@ const (
 	CancelMakesEventVisible        = "cancel_makes_event_visible"
 	CancelAfterVisible             = "cancel_after_visible"
 	StreamNameNotHeld              = "stream_name_not_held"
+	StreamKeepsPurgedTail          = "stream_keeps_purged_tail"
 
 	// The scenes.
 	WalSegmentStarted                  = "wal_segment_started"
 	StreamSegmentStarted               = "stream_segment_started"
 	StreamSegmentCompacted             = "stream_segment_compacted"
+	StreamSegmentErased                = "stream_segment_erased"
+	StreamSegmentStamped               = "stream_segment_stamped"
 	StreamFullRejected                 = "stream_full_rejected"
 	StreamDropOldest                   = "stream_drop_oldest"
 	StreamMaxAgeExpired                = "stream_max_age_expired"

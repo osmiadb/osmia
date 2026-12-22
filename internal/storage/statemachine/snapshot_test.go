@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -14,9 +15,13 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 // bigValue is a value larger than the threshold of a large value, so that
@@ -562,5 +567,53 @@ func TestTheCloseOfASnapshotReturnsAFailedCloseOfAFile(t *testing.T) {
 	fsys.setFailClose(false)
 	if !errors.Is(err, syscall.EIO) {
 		t.Fatalf("Close of the snapshot = %v, want the error of the close of a file", err)
+	}
+}
+
+// TestInstallSnapshotClearsStaleInitialDeleted verifies that InstallSnapshot
+// discards InitialDeleted stamps configured at open time so segments lacking
+// stamps on the installed snapshot start from current uptime.
+func TestInstallSnapshotClearsStaleInitialDeleted(t *testing.T) {
+	src, _ := openMachine(t, vfs.NewMem(), smallSegments)
+	applyEntry(t, src, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "d0", "k1", "k2")}}, 1)
+	applyEntry(t, src, entry{at: t0.Add(time.Second), mutations: []logentry.Mutation{
+		logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}, Erase: true},
+	}}, 1)
+	snap := takeSnapshot(t, src)
+
+	var uptimeNow atomic.Int64
+	uptimeNow.Store(int64(5 * time.Hour))
+	clk := clock.NewVirtual(clock.Real{})
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	pool := kv.NewPool(kv.PoolOptions{})
+	t.Cleanup(func() {
+		_ = pool.Close()
+		_ = ex.Close()
+	})
+	dst, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{
+		Tables: kv.Options{OnBroken: func(error) {}, Clock: clk, Pool: pool, Executor: ex},
+		Streams: stream.Options{
+			OnBroken:    func(error) {},
+			Files:       pool.Files(),
+			SegmentSize: 1024,
+			Timeline: stream.LiveTimeline{
+				Now: func() time.Duration { return time.Duration(uptimeNow.Load()) },
+				InitialDeleted: map[logentry.StreamID]map[ids.StreamPos]time.Duration{
+					1: {0: time.Hour},
+				},
+			},
+		},
+		Columnar: columnar.Options{Cache: columnar.NewChunkCache(0), OnCorrupt: func(error) {}, OnFatalIO: func(error) {}, Files: pool.Files()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dst.Close() })
+	if err := dst.InstallSnapshot(snap); err != nil {
+		t.Fatalf("InstallSnapshot: %v", err)
+	}
+	stamps := dst.StreamDeletedStamps()
+	if len(stamps) != 1 || stamps[0].Stream != 1 || stamps[0].First != 0 || stamps[0].DeletedAt != opt.Some(5*time.Hour) {
+		t.Fatalf("StreamDeletedStamps after InstallSnapshot = %+v, want [{1 0 5h}]", stamps)
 	}
 }

@@ -238,11 +238,12 @@ func visibleEvent(n uint64, tenant string, seq uint64, at int64, pos, size uint6
 // modelStream is a stream of the model: its events in the order of their
 // sequence numbers.
 type modelStream struct {
-	nextSeq uint64
-	end     uint64
-	emitted bool
-	events  []modelEvent
-	deleted []uint64
+	nextSeq     uint64
+	end         uint64
+	emitted     bool
+	diffPending opt.Val[streamkey.DiffPending]
+	events      []modelEvent
+	deleted     []uint64
 }
 
 // streamModel is what the state of the Streams of one shard must be after
@@ -414,10 +415,17 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 			s.emitted = true
 		case commitrequest.StreamTruncate:
 			s := out.stream(op.Stream)
-			s.events = slices.DeleteFunc(s.events, func(ev modelEvent) bool { return ev.tenant == tenantID(op.Tenant) })
+			tenant := tenantID(op.Tenant)
+			if slices.ContainsFunc(s.events, func(ev modelEvent) bool { return ev.tenant == tenant }) {
+				s.diffPending = opt.Some(streamkey.NextDiffPending(s.diffPending))
+				s.events = slices.DeleteFunc(s.events, func(ev modelEvent) bool { return ev.tenant == tenant })
+			}
 		case commitrequest.StreamPurgeTenant:
 			s := out.stream(op.Stream)
-			s.events = slices.DeleteFunc(s.events, func(ev modelEvent) bool { return ev.tenant == op.Tenant })
+			if slices.ContainsFunc(s.events, func(ev modelEvent) bool { return ev.tenant == op.Tenant }) {
+				s.diffPending = opt.Some(streamkey.NextDiffPending(s.diffPending))
+				s.events = slices.DeleteFunc(s.events, func(ev modelEvent) bool { return ev.tenant == op.Tenant })
+			}
 		case commitrequest.StreamExpire:
 			s := out.stream(op.Stream)
 			for n := 0; n < commitrequest.MaxExpiredEvents && s.removeOldest(func(ev modelEvent) bool {
@@ -505,6 +513,9 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 		if s.emitted {
 			shard.NextSeq = ids.StreamSeq(s.nextSeq)
 			out[string(streamkey.StreamShardStatsKey(sid))] = streamkey.EncodeStreamShardStats(shard)
+		}
+		if dp, ok := s.diffPending.Get(); ok {
+			out[string(streamkey.StreamDiffPendingKey(sid))] = streamkey.EncodeDiffPending(dp)
 		}
 		for tenant, st := range stats {
 			out[must(streamkey.StreamTenantStatsKey(sid, tenantKey(tenant)))] = streamkey.EncodeStreamTenantStats(*st)
@@ -971,7 +982,7 @@ func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 		t.Fatalf("the event after the TRUNCATE got the sequence number %d, want 4", ans.Emits[0].Seq)
 	}
 	at := t0.UnixMicro()
-	e.check(t, streamModel{1: {nextSeq: 5, end: 4, emitted: true, events: []modelEvent{visibleEvent(4, "b", 4, at, 3, 120)}}})
+	e.check(t, streamModel{1: {nextSeq: 5, end: 4, emitted: true, diffPending: opt.Some(streamkey.DiffPending{}), events: []modelEvent{visibleEvent(4, "b", 4, at, 3, 120)}}})
 
 	e.mustCommit(t, e.emit(1, "a", 100, none), e.emit(2, "a", 100, none))
 	e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: "a"}, commitrequest.StreamPurgeTenant{Stream: 2, TenantTypeID: testTenantType, Tenant: "a"})

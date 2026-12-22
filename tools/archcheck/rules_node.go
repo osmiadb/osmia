@@ -90,6 +90,9 @@ var nodeComponents = map[string]Component{
 		},
 		MayTestUse: []string{
 			"queryprocessor/types",
+			"storage/columnar",
+			"storage/kv",
+			"storage/stream",
 		},
 	},
 	"node/internal/checkpointer": {
@@ -143,6 +146,7 @@ var nodeComponents = map[string]Component{
 		MayUse: []string{
 			"commitrequest",
 			"format/keyspace",
+			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
 			"format/logentry",
 			"node/internal/shardcommit",

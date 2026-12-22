@@ -35,6 +35,7 @@ func TestDropDeltasLeavesScheduleVersion(t *testing.T) {
 			WaitAppliedLSN:     nil,
 		}},
 		WakeTransitions: func() {},
+		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 	})
@@ -82,6 +83,7 @@ func TestAcquireGateSerializesSyncShard(t *testing.T) {
 				WaitAppliedLSN: nil,
 			}},
 			WakeTransitions: func() {},
+			WakeRetirement:  func() {},
 			WakeOutboxRetry: func() {},
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 		})
@@ -129,6 +131,7 @@ func TestAcquireGateRejectsUnknownShard(t *testing.T) {
 			WaitAppliedLSN:     nil,
 		}},
 		WakeTransitions: func() {},
+		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 	})

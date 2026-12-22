@@ -367,7 +367,7 @@ func TestOneFilePoolBoundsTheOpenFilesOfTheLayers(t *testing.T) {
 	if fsys.openOf(seg) != 1 {
 		t.Fatalf("the segment that a read used has %d open files, want 1", fsys.openOf(seg))
 	}
-	if err := streams.Delete(1, 5, false, []logentry.StreamPosRange{{Start: 0, End: 1}}); err != nil {
+	if err := streams.Delete(1, 5, false, false, []logentry.StreamPosRange{{Start: 0, End: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := streams.Reclaim(5, 6); err != nil {

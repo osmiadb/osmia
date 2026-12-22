@@ -332,6 +332,26 @@ func (d *streamDecider) extend(e commitrequest.StreamExtend) kvstage.Step[struct
 	return kvstage.Ready(struct{}{})
 }
 
+// markDiffPending sets diff_pending for stream id, preserving an active pass
+// cursor and setting NeedsPass instead of resetting Cursor to 0.
+func markDiffPending(kv *kvstage.Stage, id logentry.StreamID) kvstage.Step[struct{}] {
+	key := streamkey.StreamDiffPendingKey(id)
+	val, ab, ok := kv.Lookup(key).Unwrap()
+	if !ok {
+		return ab.Into[struct{}]()
+	}
+	var existing opt.Val[streamkey.DiffPending]
+	if raw, found := val.Get(); found {
+		dp, err := streamkey.DecodeDiffPending(raw)
+		if err != nil {
+			return kvstage.Fault[struct{}](fmt.Errorf("stream %d: %w", id, err))
+		}
+		existing = opt.Some(dp)
+	}
+	kv.PutConflict(key, streamkey.EncodeDiffPending(streamkey.NextDiffPending(existing)), false)
+	return kvstage.Ready(struct{}{})
+}
+
 // truncate deletes the events of the tenant of s, and every key of its
 // range. It keeps the next sequence number of s. With keepConsumers, it
 // keeps the state of the Consumers for the tenant.
@@ -354,6 +374,9 @@ func (d *streamDecider) truncate(id logentry.StreamID, tenant keyspace.Tenant, k
 		}
 	}
 	if t.has {
+		if _, ab, ok := markDiffPending(d.kv, s.id).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
 		st := t.stats
 		if s.shard.VisibleCount < st.VisibleCount || s.shard.VisibleBytes < st.VisibleBytes || s.shard.ScheduledCount < st.ScheduledCount || s.shard.ScheduledBytes < st.ScheduledBytes {
 			return kvstage.Fault[struct{}](fmt.Errorf("stream %d has fewer events on the shard than a tenant has", s.id))

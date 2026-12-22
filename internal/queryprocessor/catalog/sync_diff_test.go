@@ -304,3 +304,64 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 		t.Errorf("the liquidations over a put value that does not peek = %v, want error naming object 4", err)
 	}
 }
+
+func TestDiffMarksDiffPendingForDroppedConsumersOnlyWhenStreamLives(t *testing.T) {
+	liveStream := NewStream(10)
+	goneStream := NewStream(20)
+	mkConsumer := func(id, streamID ObjectID, streamName string) *Consumer {
+		c := newConsumer(id)
+		c.Stream = streamID
+		c.StreamName = streamName
+		return c
+	}
+	c1 := mkConsumer(11, 10, "live_s")
+	c2 := mkConsumer(12, 10, "live_s")
+	cGone := mkConsumer(21, 20, "gone_s")
+
+	meta, shard := memState{}, memState{}
+	for _, s := range []memState{meta, shard} {
+		s.apply(t, mustBootstrap(t))
+		s.put(t, liveStream, "live_s")
+	}
+	shard.put(t, c1, "c1")
+	shard.put(t, c2, "c2")
+	shard.put(t, goneStream, "gone_s")
+	shard.put(t, cGone, "c_gone")
+
+	changes, err := Diff(meta.scan, shard.scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var puts []logentry.TablePut
+	for _, c := range changes {
+		for _, m := range c.Dropped {
+			if p, ok := m.(logentry.TablePut); ok {
+				puts = append(puts, p)
+			}
+		}
+	}
+	wantKey := streamkey.StreamDiffPendingKey(10)
+	wantVal := streamkey.EncodeDiffPending(streamkey.DiffPending{})
+	if len(puts) != 1 || string(puts[0].Key) != string(wantKey) || string(puts[0].Value) != string(wantVal) {
+		t.Fatalf("diff_pending puts = %+v, want one put for stream 10 with {0, false}", puts)
+	}
+
+	// Existing active cursor on shard is preserved with NeedsPass=true.
+	shard[string(wantKey)] = streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: 90000})
+	changes, err = Diff(meta.scan, shard.scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	puts = nil
+	for _, c := range changes {
+		for _, m := range c.Dropped {
+			if p, ok := m.(logentry.TablePut); ok {
+				puts = append(puts, p)
+			}
+		}
+	}
+	wantVal = streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: 90000, NeedsPass: true})
+	if len(puts) != 1 || string(puts[0].Key) != string(wantKey) || string(puts[0].Value) != string(wantVal) {
+		t.Fatalf("diff_pending puts with active cursor = %+v, want {90000, true}", puts)
+	}
+}

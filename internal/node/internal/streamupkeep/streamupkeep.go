@@ -1,6 +1,7 @@
 // Package streamupkeep runs background Stream transitions (scheduled event
-// promotion and max_age expiry), position retirement, and per-shard transition
-// deadline tracking across a node's Data Shards.
+// promotion and max_age expiry), catalog drop sync, position retirement,
+// segment erasure maintenance, and per-shard transition deadline tracking
+// across a node's Data Shards.
 //
 // Invariants:
 //   - Transition and retirement passes advance one operation per executor step
@@ -13,6 +14,60 @@
 //     a concurrent NoteTransition never loses an earlier wake.
 //   - streamCatalog caches Stream and Queue definitions keyed by catalog version
 //     and clears on ResetShard after snapshot install.
+//   - diff_pending ({Cursor, NeedsPass}) drives bounded scattered retirement:
+//     each step reads diff_pending at View.LSN() with an explicit OCC read/write
+//     guard on diffPendingKey so concurrent TRUNCATE/PURGE/DROP CONSUMER
+//     commits abort instead of dropping NeedsPass. A per-shard heldCache holds
+//     a chunk bitset (<= 512 KiB covering up to 4,194,304 positions, sized to
+//     the actual chunk width) and a sealed scanState phase, scanning at most
+//     65,536 KV keys per step across separate Views without unbounded memory
+//     or long-lived Views. Each chunk scan proceeds strictly in forward
+//     state-transition order:
+//   - Streams: (1) StreamShardMinPos, StreamShardStats.NextSeq, and
+//     StreamSchedByID, (2) StreamBySeq, and (3) ConsumerHeldPos
+//     (HeldByDLQ and HeldByOutOfStream scanned in lockstep per consumer
+//     and tenant, walking immutable consumer ID and tenant order).
+//   - Queues and Schedules: (1) StreamShardMinPos,
+//     StreamShardStats.NextSeq, and StreamSchedByID, and (2) HeldByDLQ
+//     and ConsumerUnsettled(BandInStream) scanned in lockstep per tenant
+//     within the same View (Queues never hold HeldByOutOfStream).
+//     Because place and AllocSeq allocate seq and pos strictly monotonically
+//     together, that order prevents concurrent promotion (1 -> 2), max_age
+//     expiry while in-flight (2 -> 3), dead-lettering (2 -> 3), bidirectional
+//     DLQ/out-of-stream hold moves, and continuous Queue DLQ redrive
+//     (HeldByDLQ <-> BandInStream) from hiding a live event or starving
+//     progress.
+//     Scan complexity across K chunks of N live, S scheduled, and H held
+//     events over T tenants:
+//   - StreamBySeq and BandInStream break early at pos >= chunkEnd. A
+//     bounded per-tenant resume map (<= 64 KiB, holding
+//     min(nextSeqAtStart, minSchedSeqPastChunkEnd, boundarySeq)) carries
+//     resume sequences into the immediately following chunk for Streams
+//     and for Queue tenants with HeldCount == 0 at chunk end, keeping
+//     those scans O(N + K*T).
+//   - When a Queue tenant has HeldCount > 0 at chunk end or when the
+//     minSchedSeq map reaches its 64 KiB cap, the next chunk cannot
+//     soundly skip past the boundary seq and re-scans from span.Start up
+//     to pos >= chunkEnd (O(K*N) worst case).
+//   - StreamSchedByID is ordered by event ID rather than pos or seq and
+//     scans all S scheduled keys per chunk (O(K*S) worst case).
+//   - ConsumerHeldPos is ordered by pos and stops at chunkEnd; a step
+//     may re-read a bounded number of HeldByDLQ keys (at most one step
+//     budget) when its lockstep partner (HeldByOutOfStream, or
+//     BandInStream for Queues) hits its budget at an earlier position.
+//     The cache is cleared on !HasLeader(), ResetShard, chunk completion
+//     (unless carrying a non-empty bounded resume map into the next
+//     contiguous chunk), pass completion, NeedsPass restart, and OCC abort or
+//     BuildAgain.
+//   - shardRetire calls SyncDrops before scanning each shard (unless the
+//     clock fault drop_sync_hold is on) so dropped Streams, Queues,
+//     Consumers, and Schedules propagate with retry even without subsequent
+//     writes.
+//   - The erase task ("stream rewrite") receives notifications through
+//     Task.Wake (via both ScheduleErase and WakeErase) so stamps arriving
+//     mid-step re-arm the task instead of being dropped; eraseDirty covers
+//     stamps recorded on shards already visited in the current pass, and
+//     NeedsCheckpoint triggers a checkpoint before retrying due rewrites.
 //   - FirstKey clones bytes read from a View so callers never retain memory
 //     owned by the View after it closes.
 package streamupkeep
@@ -57,10 +112,17 @@ const (
 	noTransition = math.MaxInt64
 )
 
-const faultPromotionHold = "promotion_hold"
+const (
+	faultPromotionHold = "promotion_hold"
+	faultDropSyncHold  = testport.DropSyncHold
+)
 
 func promotionHeld() bool {
 	return testport.Enabled && testport.Fault(testport.Clock, faultPromotionHold)
+}
+
+func dropSyncHeld() bool {
+	return testport.Enabled && testport.Fault(testport.Clock, faultDropSyncHold)
 }
 
 var errEnough = errors.New("the scan read enough keys")
@@ -91,6 +153,9 @@ type Config struct {
 	WakeUpkeep    func()
 	WakeEmit      func(ids.ShardID)
 	SyncSchedules func(ctx context.Context) error
+	SyncDrops     func(ctx context.Context, shardID ids.ShardID) error
+	Checkpoint    func() error
+	UptimeWake    func(time.Duration) time.Time
 	RunConsumers  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 	RunSchedules  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 }
@@ -99,6 +164,8 @@ type shardState struct {
 	shard          Shard
 	nextTransition atomic.Int64
 	noted          atomic.Int64
+	resetGen       atomic.Uint64
+	held           atomic.Pointer[heldCache]
 }
 
 func (s *shardState) transitionAt() int64 {
@@ -115,6 +182,9 @@ type Runner struct {
 	wakeUpkeep    func()
 	wakeEmit      func(ids.ShardID)
 	syncSchedules func(ctx context.Context) error
+	syncDrops     func(ctx context.Context, shardID ids.ShardID) error
+	checkpoint    func() error
+	uptimeWake    func(time.Duration) time.Time
 	runConsumers  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 	runSchedules  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 
@@ -123,6 +193,13 @@ type Runner struct {
 	transitions Pass
 	retirement  Pass
 	streamDefs  streamCatalog
+
+	erase             atomic.Pointer[background.Task]
+	eraseDirty        atomic.Bool
+	eraseShard        int
+	eraseDue          opt.Val[time.Duration]
+	eraseRoomBlocked  bool
+	eraseCheckpointed bool
 }
 
 // New constructs a Runner without yet registering its background tasks.
@@ -144,6 +221,9 @@ func New(cfg Config) *Runner {
 		wakeUpkeep:    cfg.WakeUpkeep,
 		wakeEmit:      cfg.WakeEmit,
 		syncSchedules: cfg.SyncSchedules,
+		syncDrops:     cfg.SyncDrops,
+		checkpoint:    cfg.Checkpoint,
+		uptimeWake:    cfg.UptimeWake,
 		runConsumers:  cfg.RunConsumers,
 		runSchedules:  cfg.RunSchedules,
 		shards:        shards,
@@ -153,15 +233,18 @@ func New(cfg Config) *Runner {
 	}
 }
 
-// Start registers the transitions and retirement tasks and wakes both.
+// Start registers the transitions, retirement, and stream rewrite tasks and wakes them.
 func (r *Runner) Start() {
 	r.transitions.register(r.executor, background.Autonomous, r.transitionStep, r.stopOnFailure)
 	r.retirement.register(r.executor, background.Maintenance, r.retireStep, r.stopOnFailure)
+	t := r.executor.Register(eraseTaskName, background.Maintenance, r.eraseStep, r.stopOnFailure)
+	r.erase.Store(t)
+	t.Wake()
 }
 
-// Close stops both background tasks.
+// Close stops all background tasks.
 func (r *Runner) Close() error {
-	return errors.Join(r.transitions.close(), r.retirement.close())
+	return errors.Join(r.transitions.close(), r.retirement.close(), r.closeErase())
 }
 
 // WakeTransitions wakes the stream transitions pass without waiting.
@@ -176,8 +259,11 @@ func (r *Runner) ResetShard(shardID ids.ShardID) {
 	if st := r.byID[shardID]; st != nil {
 		st.nextTransition.Store(noTransition)
 		st.noted.Store(noTransition)
+		st.resetGen.Add(1)
+		st.held.Store(nil)
 	}
 	r.streamDefs.reset()
+	r.WakeErase()
 }
 
 // WakeIfDue wakes the transitions pass if shardID's effective deadline has come.
@@ -213,6 +299,9 @@ func (r *Runner) WakeForCommit(shardID ids.ShardID, req commitrequest.Request, a
 	}
 	if ans.TickLeft || ans.More {
 		r.transitions.wake()
+	}
+	if req.CatalogChange.IsSome() || writesDiffPending(req.Mutations) {
+		r.retirement.wake()
 	}
 	for _, op := range req.StreamOps {
 		if room, ok := outbox.RoomOf(shardID, op); ok {
@@ -258,46 +347,83 @@ func ShardStats(v *statemachine.View, id ids.ObjectID) (streamkey.StreamShardSta
 }
 
 type eventObject struct {
-	id     catalog.ObjectID
-	maxAge opt.Val[ids.DurationMicros]
+	id        catalog.ObjectID
+	isQueue   bool
+	maxAge    opt.Val[ids.DurationMicros]
+	consumers []ids.ObjectID
 }
 
 type streamCatalog struct {
-	mu      sync.Mutex
-	version logentry.LSN
-	read    bool
-	defs    []eventObject
+	mu         sync.Mutex
+	version    logentry.LSN
+	read       bool
+	defs       []eventObject
+	retireDefs []eventObject
 }
 
 func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
+	defs, _, err := c.load(v)
+	return defs, err
+}
+
+func (c *streamCatalog) retireObjects(v *statemachine.View) ([]eventObject, error) {
+	_, rdefs, err := c.load(v)
+	return rdefs, err
+}
+
+func (c *streamCatalog) load(v *statemachine.View) (defs, retireDefs []eventObject, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.read && c.version == v.CatalogVersion() {
-		return c.defs, nil
+		return c.defs, c.retireDefs, nil
 	}
 	streams, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defs := make([]eventObject, 0, len(streams)+len(queues))
+	schedules, err := catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get)
+	if err != nil {
+		return nil, nil, err
+	}
+	defs = make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
-		defs = append(defs, eventObject{id: d.Def.ID, maxAge: d.Def.MaxAge})
+		cids := make([]ids.ObjectID, len(d.Def.Consumers))
+		for i, c := range d.Def.Consumers {
+			cids[i] = c.ID
+		}
+		defs = append(defs, eventObject{id: d.Def.ID, maxAge: d.Def.MaxAge, consumers: cids})
 	}
 	for _, q := range queues {
-		defs = append(defs, eventObject{id: q.Def.ID})
+		defs = append(defs, eventObject{id: q.Def.ID, isQueue: true, consumers: []ids.ObjectID{q.Def.ID}})
 	}
-	c.version, c.read, c.defs = v.CatalogVersion(), true, defs
-	return defs, nil
+	retireDefs = make([]eventObject, len(defs), len(defs)+len(schedules))
+	copy(retireDefs, defs)
+	for _, s := range schedules {
+		retireDefs = append(retireDefs, eventObject{id: s.Def.ID, isQueue: true, consumers: []ids.ObjectID{s.Def.ID}})
+	}
+	c.version, c.read, c.defs, c.retireDefs = v.CatalogVersion(), true, defs, retireDefs
+	return defs, retireDefs, nil
 }
 
 func (c *streamCatalog) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.read, c.defs = false, nil
+	c.read, c.defs, c.retireDefs = false, nil, nil
+}
+
+func writesDiffPending(mutations []logentry.Mutation) bool {
+	for _, m := range mutations {
+		if put, ok := m.(logentry.TablePut); ok {
+			if _, err := streamkey.DecodeStreamDiffPendingKey(put.Key); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type streamTimes struct {
@@ -518,7 +644,7 @@ func (r *Runner) transition(ctx context.Context, sh Shard, catalogVersion logent
 func (r *Runner) retireStep(ctx context.Context) (background.Next, error) {
 	p := &r.retirement
 	st := p.at(r.clock, r.shards)
-	ran, err := r.shardRetire(ctx, st.shard)
+	ran, err := r.shardRetire(ctx, st)
 	if err != nil {
 		return p.failed(ctx, retryInterval, fmt.Errorf("retire the positions of the streams of shard %q: %w", st.shard.ID, err))
 	}
@@ -532,9 +658,16 @@ func (r *Runner) retireStep(ctx context.Context) (background.Next, error) {
 	return background.Next{}, nil
 }
 
-func (r *Runner) shardRetire(ctx context.Context, sh Shard) (bool, error) {
+func (r *Runner) shardRetire(ctx context.Context, st *shardState) (bool, error) {
+	sh := st.shard
 	if !sh.HasLeader() {
+		st.held.Store(nil)
 		return false, nil
+	}
+	if !dropSyncHeld() {
+		if err := r.syncDrops(ctx, sh.ID); err != nil {
+			return false, err
+		}
 	}
 	if err := sh.WaitApplied(ctx); err != nil {
 		return false, err
@@ -543,12 +676,13 @@ func (r *Runner) shardRetire(ctx context.Context, sh Shard) (bool, error) {
 	if err != nil {
 		return false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server retires no position of the streams")
 	}
-	ran, err := r.retireFirst(ctx, sh, v)
+	ran, err := r.retireFirst(ctx, st, v)
 	return ran, errors.Join(err, v.Close())
 }
 
-func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View) (bool, error) {
-	defs, err := r.streamDefs.of(v)
+func (r *Runner) retireFirst(ctx context.Context, st *shardState, v *statemachine.View) (bool, error) {
+	sh := st.shard
+	defs, err := r.streamDefs.retireObjects(v)
 	if err != nil {
 		return false, err
 	}
@@ -558,7 +692,16 @@ func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View
 		if r.retirement.Finished(w) {
 			continue
 		}
-		st, err := readStreamTimes(v, id)
+		dpKey := streamkey.StreamDiffPendingKey(id)
+		raw, found, err := v.Get(dpKey)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			_, err := r.retireScattered(ctx, st, v, d, dpKey, raw, w, scatteredChunkPositions)
+			return true, err
+		}
+		stTimes, err := readStreamTimes(v, id)
 		if err != nil {
 			return false, err
 		}
@@ -570,13 +713,14 @@ func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View
 			continue
 		}
 		below := root.End
-		if minPos, ok := st.minPos.Get(); ok {
+		if minPos, ok := stTimes.minPos.Get(); ok {
 			below = logentry.StreamPos(minPos)
 		}
 		if ranges := deadRanges(root, uint64(below), maxRetiredRanges); len(ranges) > 0 {
-			return true, r.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
+			return true, r.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges, Erase: true}, w)
 		}
 	}
+	st.held.Store(nil)
 	return false, nil
 }
 

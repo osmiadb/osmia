@@ -217,8 +217,9 @@ type Views struct {
 	// LSN once.
 	waiters []waiter
 	// installing is true while the Machine installs a snapshot, and
-	// releasing is the number of the releases that reclaim the Stream layer
-	// now. An install waits until no View is open and no release runs.
+	// releasing is the number of the releases and MaintainStreams calls that
+	// run on the Stream layer now. An install waits until no View is open and
+	// no release or MaintainStreams runs.
 	installing bool
 	releasing  int
 	// snapshots holds the snapshots of the Machine that are not closed.
@@ -310,6 +311,58 @@ func (v *Views) reclaim() error {
 			v.onBroken(err)
 		}
 		return err
+	}
+	return nil
+}
+
+// MaintainStreams runs tail rotation, ready removals, and erasure/compaction
+// rewrites on the Stream layer. It returns a zero result when m has no Stream
+// layer, has stopped, or is installing a snapshot. It holds the releasing
+// count so InstallSnapshot waits before closing the Stream layer.
+func (m *Machine) MaintainStreams() (stream.MaintenanceResult, error) {
+	m.views.mu.Lock()
+	streams, durable, stopped, installing := m.views.streams, m.views.durable, m.views.stopped, m.views.installing
+	if streams == nil || stopped != nil || installing {
+		m.views.mu.Unlock()
+		return stream.MaintenanceResult{}, nil
+	}
+	m.views.releasing++
+	minOpen := logentry.LSN(math.MaxUint64)
+	if len(m.views.pins) > 0 {
+		minOpen = slices.Sorted(maps.Keys(m.views.pins))[0]
+	}
+	m.views.mu.Unlock()
+	defer func() {
+		m.views.mu.Lock()
+		m.views.releasing--
+		m.views.cond.Broadcast()
+		m.views.mu.Unlock()
+	}()
+	commitStage(StageBeforeStreamReclaim)
+	res, err := streams.Maintain(durable, minOpen)
+	if err != nil {
+		if errors.Is(err, stream.ErrClosed) {
+			m.views.mu.Lock()
+			stopped := m.views.stopped != nil
+			m.views.mu.Unlock()
+			if stopped {
+				return stream.MaintenanceResult{}, nil
+			}
+		}
+		err = fmt.Errorf("maintain the stream layer: %w", err)
+		if !errors.Is(err, stream.ErrClosed) && m.views.onBroken != nil {
+			m.views.onBroken(err)
+		}
+		return stream.MaintenanceResult{}, err
+	}
+	return res, nil
+}
+
+// StreamDeletedStamps returns the current range-delete erasure uptime stamps
+// tracked by m's Stream layer, or nil when m has no Stream layer.
+func (m *Machine) StreamDeletedStamps() []stream.SegStamp {
+	if streams := m.streams.Load(); streams != nil {
+		return streams.DeletedStamps()
 	}
 	return nil
 }

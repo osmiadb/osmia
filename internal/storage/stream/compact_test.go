@@ -164,7 +164,7 @@ func TestReclaimCompactsOnlyAFileThatASyncMadeDurable(t *testing.T) {
 		t.Fatalf("Sync: %v", err)
 	}
 	reclaim(t, s, 3, noView)
-	if got, want := segments(t, fsys, 1), []string{segmentName(0), genName(0, 1), segmentName(10)}; !slices.Equal(got, want) {
+	if got, want := segments(t, fsys, 1), []string{genName(0, 1), segmentName(10)}; !slices.Equal(got, want) {
 		t.Fatalf("after the Sync, the files are %q, want %q", got, want)
 	}
 }
@@ -177,8 +177,9 @@ func TestCutGoesBackFromACompaction(t *testing.T) {
 		fsys := vfs.NewMem()
 		s := open(t, fsys, ten, nil)
 		mustAppend(t, s, 1, 0, evs(0, 12)...)
-		before := rootsOf(s)
 		del(t, s, 1, 4, logentry.StreamPosRange{Start: 0, End: 7})
+		before := rootsOf(s)
+		del(t, s, 1, 5, logentry.StreamPosRange{Start: 7, End: 8})
 		after := rootsOf(s)
 		if err := s.Sync(); err != nil {
 			t.Fatalf("Sync: %v", err)
@@ -194,8 +195,8 @@ func TestCutGoesBackFromACompaction(t *testing.T) {
 		after bool
 		files []string
 	}{
-		{"a root before the compacted LSN", 3, false, []string{segmentName(0), segmentName(10)}},
-		{"a root at the compacted LSN", 4, true, []string{genName(0, 1), segmentName(10)}},
+		{"a root before the compacted LSN", 4, false, []string{segmentName(0), segmentName(10)}},
+		{"a root at the compacted LSN", 5, true, []string{genName(0, 1), segmentName(10)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fsys, before, after := build(t)
@@ -211,9 +212,9 @@ func TestCutGoesBackFromACompaction(t *testing.T) {
 			}
 			s := open(t, fsys, ten, roots)
 			got, _ := read(t, s, 1)
-			want := evs(0, 12)
+			want := evs(7, 12)
 			if c.after {
-				want = evs(7, 12)
+				want = evs(8, 12)
 			}
 			if !slices.Equal(got, want) {
 				t.Errorf("after Cut, the stream has %q, want %q", got, want)

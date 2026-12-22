@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // DropMutations returns the mutations that delete the keys of the Stream,
@@ -86,6 +87,7 @@ func Diff(meta, shard Scan) ([]DiffChange, error) {
 	}
 	slices.Sort(all)
 	var out []DiffChange
+	markedStreams := map[ObjectID]bool{}
 	for _, k := range all {
 		mv, inMeta := metaKeys[k]
 		sv, inShard := shardKeys[k]
@@ -100,12 +102,46 @@ func Diff(meta, shard Scan) ([]DiffChange, error) {
 			}
 			out = append(out, DiffChange{Change: logentry.TablePut{Key: key, Value: mv}, Dropped: dropped})
 		case !inMeta:
-			dropped, err := deletedKeys(key, sv)
+			dropped, streamID, hasStream, err := deletedKeys(key, sv)
 			if err != nil {
 				return nil, err
 			}
+			if hasStream && !markedStreams[streamID] {
+				if _, streamLive := metaKeys[string(DescriptorKey(streamID))]; streamLive {
+					existing, err := readDiffPending(shard, streamID)
+					if err != nil {
+						return nil, err
+					}
+					next := streamkey.NextDiffPending(existing)
+					dropped = append(dropped, logentry.TablePut{
+						Key:   streamkey.StreamDiffPendingKey(streamID),
+						Value: streamkey.EncodeDiffPending(next),
+					})
+					markedStreams[streamID] = true
+				}
+			}
 			out = append(out, DiffChange{Change: logentry.TableDelete{Key: key}, Dropped: dropped})
 		}
+	}
+	return out, nil
+}
+
+func readDiffPending(shard Scan, streamID ObjectID) (opt.Val[streamkey.DiffPending], error) {
+	key := streamkey.StreamDiffPendingKey(streamID)
+	upper := append(bytes.Clone(key), 0)
+	var out opt.Val[streamkey.DiffPending]
+	if err := shard(key, upper, func(k, value []byte) error {
+		if !bytes.Equal(k, key) {
+			return nil
+		}
+		dp, err := streamkey.DecodeDiffPending(value)
+		if err != nil {
+			return err
+		}
+		out = opt.Some(dp)
+		return nil
+	}); err != nil {
+		return opt.None[streamkey.DiffPending](), err
 	}
 	return out, nil
 }
@@ -131,26 +167,30 @@ func catalogKeys(scan Scan) (map[string][]byte, error) {
 // deletedKeys returns the deletes of the keys of a Data Shard that the
 // delete of the catalog key key, whose value was value, takes away: the
 // spans of a table, and the keys of a Stream, a Consumer, a Queue, or a
-// Schedule.
-func deletedKeys(key, value []byte) ([]logentry.Mutation, error) {
+// Schedule. When key names a Consumer descriptor, streamID holds its Stream
+// and hasStream is true.
+func deletedKeys(key, value []byte) (muts []logentry.Mutation, streamID ObjectID, hasStream bool, err error) {
 	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
-		return nil, nil
+		return nil, 0, false, nil
 	}
 	id, err := DecodeDescriptorKey(key)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	d, err := DecodeDescriptor(id, value)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	var out []logentry.Mutation
-	if _, ok := d.(*Table); ok {
+	switch desc := d.(type) {
+	case *Table:
 		for _, span := range TableSpans(id) {
 			out = append(out, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
 		}
+	case *Consumer:
+		streamID, hasStream = desc.Stream, true
 	}
-	return append(out, DropMutations(d)...), nil
+	return append(out, DropMutations(d)...), streamID, hasStream, nil
 }
 
 // changedTableSpans returns the deletes of the ranges of the keys that the

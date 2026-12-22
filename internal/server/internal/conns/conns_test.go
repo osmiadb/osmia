@@ -6,9 +6,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"sync"
 	"testing"
 	"testing/synctest"
+
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 // connsAnswer is what the handler of /answer writes.
@@ -20,39 +21,6 @@ type connsResult struct {
 	body string
 	err  error
 }
-
-type pipeListener struct {
-	queue chan net.Conn
-	once  sync.Once
-}
-
-func newPipeListener() *pipeListener { return &pipeListener{queue: make(chan net.Conn, 1)} }
-
-func (l *pipeListener) dial() net.Conn {
-	client, server := net.Pipe()
-	l.queue <- server
-	return client
-}
-
-func (l *pipeListener) Accept() (net.Conn, error) {
-	conn, ok := <-l.queue
-	if !ok {
-		return nil, net.ErrClosed
-	}
-	return conn, nil
-}
-
-func (l *pipeListener) Close() error {
-	l.once.Do(func() { close(l.queue) })
-	return nil
-}
-
-func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
-
-type pipeAddr struct{}
-
-func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "127.0.0.1:0" }
 
 // connsGet sends GET p with tr, and sends its result to results.
 func connsGet(tr *http.Transport, p string, results chan<- connsResult) {
@@ -95,11 +63,11 @@ func TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer(t *testing.T) {
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
 		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
-		dial := func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }
+		dial := func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }
 		var h2, h1 http.Protocols
 		h2.SetUnencryptedHTTP2(true)
 		h1.SetHTTP1(true)
@@ -212,13 +180,13 @@ func TestBeginConsumeSendReturnsFalseAfterEndConsumes(t *testing.T) {
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
 		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
 		var h2 http.Protocols
 		h2.SetUnencryptedHTTP2(true)
-		tr := &http.Transport{Protocols: &h2, DialContext: func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }}
+		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
 		defer tr.CloseIdleConnections()
 
 		resCh := make(chan connsResult, 1)
@@ -286,12 +254,12 @@ func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
 		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 		var h2 http.Protocols
 		h2.SetUnencryptedHTTP2(true)
-		tr := &http.Transport{Protocols: &h2, DialContext: func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }}
+		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
 		defer tr.CloseIdleConnections()
 
 		streamRes := make(chan connsResult, 1)
@@ -364,7 +332,7 @@ func TestStopWaitsUntilNormalRequestReturns(t *testing.T) {
 		protocols.SetHTTP1(true)
 		protocols.SetUnencryptedHTTP2(true)
 		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 		closed := false
@@ -381,7 +349,7 @@ func TestStopWaitsUntilNormalRequestReturns(t *testing.T) {
 
 		var h2 http.Protocols
 		h2.SetUnencryptedHTTP2(true)
-		tr := &http.Transport{Protocols: &h2, DialContext: func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }}
+		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
 		defer tr.CloseIdleConnections()
 
 		resCh := make(chan connsResult, 1)

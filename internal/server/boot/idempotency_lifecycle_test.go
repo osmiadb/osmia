@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/server"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
@@ -102,40 +103,6 @@ func (g *syncGateFS) wrap(name string, f vfs.File, err error) (vfs.File, error) 
 	}}, nil
 }
 
-// pipeListener is a listener whose connections are pipes in memory.
-type pipeListener struct {
-	queue chan net.Conn
-	once  sync.Once
-}
-
-func newPipeListener() *pipeListener { return &pipeListener{queue: make(chan net.Conn, 1)} }
-
-func (l *pipeListener) dial() net.Conn {
-	client, srv := net.Pipe()
-	l.queue <- srv
-	return client
-}
-
-func (l *pipeListener) Accept() (net.Conn, error) {
-	conn, ok := <-l.queue
-	if !ok {
-		return nil, net.ErrClosed
-	}
-	return conn, nil
-}
-
-func (l *pipeListener) Close() error {
-	l.once.Do(func() { close(l.queue) })
-	return nil
-}
-
-func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
-
-type pipeAddr struct{}
-
-func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "127.0.0.1:0" }
-
 func tenantKey(id string) *osmiav1.TenantKey {
 	if id == "" {
 		return nil
@@ -150,7 +117,7 @@ type testServerEnv struct {
 	t      *testing.T
 	fs     *syncGateFS
 	ex     *background.Executor
-	ln     *pipeListener
+	ln     *pipelistener.Listener
 	reg    *metrics.Registry
 	node   *node.Node
 	tr     *http.Transport
@@ -194,7 +161,7 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 	if err != nil {
 		t.Fatalf("metrics.NewRegistry: %v", err)
 	}
-	ln := newPipeListener()
+	ln := pipelistener.New()
 	var srv *server.Server
 	if wrap != nil {
 		srv = server.NewWrapped(d, reg, wrap)
@@ -233,8 +200,8 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 	h2.SetUnencryptedHTTP2(true)
 	tr := &http.Transport{
 		Protocols: &h2,
-		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			return ln.dial(), nil
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return ln.Dial(ctx)
 		},
 	}
 	client := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(

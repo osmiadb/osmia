@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 // testHalter returns a Halter whose exit function records the codes instead
@@ -34,49 +35,14 @@ func testHalter() (*halt.Halter, *bytes.Buffer, *[]int) {
 	return halt.New(logging.New(&buf, slog.LevelInfo), func(code int) { codes = append(codes, code) }), &buf, &codes
 }
 
-// pipeListener is a listener whose connections are pipes in memory. A
-// connection of dial waits in the queue until Accept takes it, as a
-// connection waits in the queue of a listener of the operating system.
-type pipeListener struct {
-	queue chan net.Conn
-	once  sync.Once
-}
-
-func newPipeListener() *pipeListener { return &pipeListener{queue: make(chan net.Conn, 1)} }
-
-// dial returns the client end of a new connection to the listener.
-func (l *pipeListener) dial() net.Conn {
-	client, server := net.Pipe()
-	l.queue <- server
-	return client
-}
-
-func (l *pipeListener) Accept() (net.Conn, error) {
-	conn, ok := <-l.queue
-	if !ok {
-		return nil, net.ErrClosed
-	}
-	return conn, nil
-}
-
-func (l *pipeListener) Close() error {
-	l.once.Do(func() { close(l.queue) })
-	return nil
-}
-
-func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
-
-// pipeAddr is the address of a pipeListener.
-type pipeAddr struct{}
-
-func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "127.0.0.1:0" }
-
 // pipeGetServerInfo calls GetServerInfo with the Connect protocol on a new
 // connection to ln, and returns the HTTP status of the answer.
-func pipeGetServerInfo(t *testing.T, ln *pipeListener) int {
+func pipeGetServerInfo(t *testing.T, ln *pipelistener.Listener) int {
 	t.Helper()
-	conn := ln.dial()
+	conn, err := ln.Dial(t.Context())
+	if err != nil {
+		t.Fatalf("dial GetServerInfo: %v", err)
+	}
 	defer func() {
 		if err := conn.Close(); err != nil {
 			t.Errorf("close the connection: %v", err)
@@ -98,9 +64,12 @@ func pipeGetServerInfo(t *testing.T, ln *pipeListener) int {
 
 // pipeGet sends GET p on a new connection to ln, and returns the status of
 // the answer.
-func pipeGet(t *testing.T, ln *pipeListener, p string) int {
+func pipeGet(t *testing.T, ln *pipelistener.Listener, p string) int {
 	t.Helper()
-	conn := ln.dial()
+	conn, err := ln.Dial(t.Context())
+	if err != nil {
+		t.Fatalf("dial GET %s: %v", p, err)
+	}
 	defer func() {
 		if err := conn.Close(); err != nil {
 			t.Errorf("close the connection: %v", err)
@@ -164,7 +133,7 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 			t.Fatalf("make the registry of the metrics: %v", err)
 		}
 
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		cs := conns.New()
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
@@ -199,7 +168,7 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		probes := []string{"/readyz"}
 		answers := make(chan probeAnswer, len(probes))
 		for _, p := range probes {
-			go func() { answers <- pipeStatus(ln, p) }()
+			go func() { answers <- pipeStatus(t.Context(), ln, p) }()
 		}
 		synctest.Wait()
 		if n := len(answers); n != 0 {
@@ -233,9 +202,13 @@ type probeAnswer struct {
 // pipeStatus sends GET p on a new connection to ln, and returns the status
 // of the answer. It reports a failure in the answer, so a goroutine other
 // than the one of the test can call it.
-func pipeStatus(ln *pipeListener, p string) probeAnswer {
-	conn := ln.dial()
+func pipeStatus(ctx context.Context, ln *pipelistener.Listener, p string) probeAnswer {
 	a := probeAnswer{path: p}
+	conn, err := ln.Dial(ctx)
+	if err != nil {
+		a.err = err
+		return a
+	}
 	if _, err := conn.Write([]byte("GET " + p + " HTTP/1.1\r\nHost: osmia\r\n\r\n")); err != nil {
 		a.err = errors.Join(err, conn.Close())
 		return a
@@ -267,7 +240,7 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 		if err != nil {
 			t.Fatalf("make the registry of the metrics: %v", err)
 		}
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		cs := conns.New()
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})

@@ -35,6 +35,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 func newTestHTTPServer(t *testing.T, logOut io.Writer) (*http.Server, *lifecycle.PhaseGate) {
@@ -109,11 +110,14 @@ func TestReadHeaderTimeoutClosesStalledConnection(t *testing.T) {
 			orig.ServeHTTP(w, r)
 		})
 
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
-		conn := ln.dial()
+		conn, err := ln.Dial(t.Context())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
 		partial := "POST /osmia.v1.DatabaseService/GetServerInfo HTTP/1.1\r\nHost: osmia\r\n"
 		if _, err := io.WriteString(conn, partial); err != nil {
 			t.Fatalf("write partial headers: %v", err)
@@ -144,11 +148,14 @@ func TestIdleTimeoutClosesKeepAliveConnection(t *testing.T) {
 		hs, st := newTestHTTPServer(t, io.Discard)
 		st.Serving(t.Context(), "127.0.0.1:0")
 
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
-		conn := ln.dial()
+		conn, err := ln.Dial(t.Context())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
 		if _, err := io.WriteString(conn, "GET /healthz HTTP/1.1\r\nHost: osmia\r\n\r\n"); err != nil {
 			t.Fatalf("write /healthz request: %v", err)
 		}
@@ -186,11 +193,14 @@ func TestHTTP2PingClosesSilentPeer(t *testing.T) {
 		hs.ErrorLog = log.New(io.Discard, "", 0)
 		st.Serving(t.Context(), "127.0.0.1:0")
 
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
-		conn := ln.dial()
+		conn, err := ln.Dial(t.Context())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
 		// Send the HTTP/2 client connection preface and an empty SETTINGS frame,
 		// then drain incoming frames without acknowledging the server's PING.
 		preface := append([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), 0, 0, 0, 4, 0, 0, 0, 0, 0)
@@ -232,7 +242,7 @@ func TestMaxHeaderBytesRejectsOversizedHeadersBeforeHandler(t *testing.T) {
 			orig.ServeHTTP(w, r)
 		})
 
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
@@ -244,7 +254,10 @@ func TestMaxHeaderBytesRejectsOversizedHeadersBeforeHandler(t *testing.T) {
 			"Content-Length: 2\r\n" +
 			"X-Pad: " + strings.Repeat("a", defaultMaxHeaderBytes+8<<10) + "\r\n\r\n{}"
 
-		conn := ln.dial()
+		conn, err := ln.Dial(t.Context())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
 		writeDone := make(chan struct{})
 		go func() {
 			defer close(writeDone)
@@ -399,11 +412,11 @@ func TestGzipDecompressionBombRejected(t *testing.T) {
 		hs, st := newTestHTTPServerReading(t, &logBuf, readMax)
 		st.Serving(t.Context(), "127.0.0.1:0")
 
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
-		dial := func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }
+		dial := func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }
 		var h1, h2 http.Protocols
 		h1.SetHTTP1(true)
 		h2.SetUnencryptedHTTP2(true)
@@ -508,11 +521,11 @@ func TestMalformedEnvelopesReturnInvalidRequest(t *testing.T) {
 		hs, st := newTestHTTPServer(t, &logBuf)
 		st.Serving(t.Context(), "127.0.0.1:0")
 
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
-		dial := func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }
+		dial := func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }
 		var h1, h2 http.Protocols
 		h1.SetHTTP1(true)
 		h2.SetUnencryptedHTTP2(true)
@@ -644,11 +657,11 @@ func TestBidirectionalStreamsRequireGRPC(t *testing.T) {
 		hs, st := newTestHTTPServer(t, &logBuf)
 		st.Serving(t.Context(), "127.0.0.1:0")
 
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		served := make(chan error, 1)
 		go func() { served <- hs.Serve(ln) }()
 
-		dial := func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }
+		dial := func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }
 		var h1, h2 http.Protocols
 		h1.SetHTTP1(true)
 		h2.SetUnencryptedHTTP2(true)

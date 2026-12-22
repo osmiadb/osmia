@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 type stubTransitioner struct {
@@ -31,101 +30,6 @@ func (s *stubTransitioner) AdvanceTransitions(context.Context, time.Time) error 
 	s.calls++
 	return nil
 }
-
-// pipeListener is an in-memory net.Listener backed by net.Pipe connections.
-//
-// mu guards closed and queue. ready is buffered 1 and is never closed; callers
-// signal it on enqueue and close, and Accept re-signals it when closed is true
-// or more connections remain queued, so concurrent waiters cannot strand and
-// dial can never send on a closed channel. Every queued server end is handed
-// to either Accept or Close once.
-type pipeListener struct {
-	mu     sync.Mutex
-	closed bool
-	queue  []net.Conn
-	ready  chan struct{}
-}
-
-func newPipeListener() *pipeListener {
-	return &pipeListener{ready: make(chan struct{}, 1)}
-}
-
-func (l *pipeListener) signal() {
-	select {
-	case l.ready <- struct{}{}:
-	default:
-	}
-}
-
-func (l *pipeListener) dial(ctx context.Context) (net.Conn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	client, srv := net.Pipe()
-	l.queue = append(l.queue, srv)
-	l.signal()
-	l.mu.Unlock()
-	return client, nil
-}
-
-func (l *pipeListener) Accept() (net.Conn, error) {
-	for {
-		l.mu.Lock()
-		if l.closed {
-			l.signal()
-			l.mu.Unlock()
-			return nil, net.ErrClosed
-		}
-		if len(l.queue) > 0 {
-			conn := l.queue[0]
-			l.queue[0] = nil
-			l.queue = l.queue[1:]
-			if len(l.queue) == 0 {
-				l.queue = nil
-			} else {
-				l.signal()
-			}
-			l.mu.Unlock()
-			return conn, nil
-		}
-		l.mu.Unlock()
-
-		<-l.ready
-	}
-}
-
-func (l *pipeListener) Close() error {
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return nil
-	}
-	l.closed = true
-	queued := l.queue
-	l.queue = nil
-	l.signal()
-	l.mu.Unlock()
-
-	var errs []error
-	for _, conn := range queued {
-		if err := conn.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
-
-type pipeAddr struct{}
-
-func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "127.0.0.1:0" }
 
 func newTestHalter() (*halt.Halter, *[]int) {
 	var buf bytes.Buffer
@@ -240,7 +144,7 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 		protocols.SetUnencryptedHTTP2(true)
 		hs := &http.Server{Handler: cs.Handler(mux), Protocols: &protocols, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
 		lc := New(Deps{Phase: gate, HTTP: hs})
-		ln := newPipeListener()
+		ln := pipelistener.New()
 		lc.Start(ln)
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -251,7 +155,7 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 
 		var h2 http.Protocols
 		h2.SetUnencryptedHTTP2(true)
-		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.dial(ctx) }}
+		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
 		defer tr.CloseIdleConnections()
 
 		normalDone := make(chan error, 1)
@@ -308,198 +212,5 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 		if len(*codes) != 0 {
 			t.Fatalf("unexpected exit codes: %v", *codes)
 		}
-	})
-}
-
-func TestPipeListenerLifecycle(t *testing.T) {
-	t.Run("DialAfterCloseReturnsErrClosed", func(t *testing.T) {
-		ln := newPipeListener()
-		if err := ln.Close(); err != nil {
-			t.Fatalf("Close = %v, want nil", err)
-		}
-		if err := ln.Close(); err != nil {
-			t.Fatalf("second Close = %v, want nil", err)
-		}
-		conn, err := ln.dial(t.Context())
-		if !errors.Is(err, net.ErrClosed) || conn != nil {
-			t.Fatalf("dial after Close = (%v, %v), want (nil, net.ErrClosed)", conn, err)
-		}
-		acc, err := ln.Accept()
-		if !errors.Is(err, net.ErrClosed) || acc != nil {
-			t.Fatalf("Accept after Close = (%v, %v), want (nil, net.ErrClosed)", acc, err)
-		}
-	})
-
-	t.Run("DialCanceledContext", func(t *testing.T) {
-		ln := newPipeListener()
-		defer func() { _ = ln.Close() }()
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		conn, err := ln.dial(ctx)
-		if !errors.Is(err, context.Canceled) || conn != nil {
-			t.Fatalf("dial with canceled context = (%v, %v), want (nil, context.Canceled)", conn, err)
-		}
-	})
-
-	t.Run("CloseDrainsQueuedConnsWithoutClosingAccepted", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ln := newPipeListener()
-			acceptedClient, err := ln.dial(t.Context())
-			if err != nil {
-				t.Fatalf("first dial = %v, want nil", err)
-			}
-			defer func() { _ = acceptedClient.Close() }()
-
-			acceptedSrv, err := ln.Accept()
-			if err != nil {
-				t.Fatalf("Accept = %v, want nil", err)
-			}
-			defer func() { _ = acceptedSrv.Close() }()
-
-			// Queue two unaccepted connections (more than the former buffer of 1)
-			// and close the listener while a second dial runs concurrently.
-			queued1, err := ln.dial(t.Context())
-			if err != nil {
-				t.Fatalf("second dial = %v, want nil", err)
-			}
-			defer func() { _ = queued1.Close() }()
-
-			dialErr := make(chan error, 1)
-			dialConn := make(chan net.Conn, 1)
-			go func() {
-				c, derr := ln.dial(t.Context())
-				dialConn <- c
-				dialErr <- derr
-			}()
-			synctest.Wait()
-
-			if err := ln.Close(); err != nil {
-				t.Fatalf("Close = %v, want nil", err)
-			}
-			if derr := <-dialErr; derr != nil {
-				t.Fatalf("concurrent dial = %v, want nil", derr)
-			}
-			queued2 := <-dialConn
-			defer func() { _ = queued2.Close() }()
-
-			for i, c := range []net.Conn{queued1, queued2} {
-				var buf [1]byte
-				if n, rerr := c.Read(buf[:]); n != 0 || !errors.Is(rerr, io.EOF) {
-					t.Fatalf("queued[%d].Read = (%d, %v), want (0, io.EOF)", i, n, rerr)
-				}
-			}
-
-			// The connection accepted before Close stays open.
-			writeErr := make(chan error, 1)
-			go func() {
-				_, werr := acceptedSrv.Write([]byte("ok"))
-				writeErr <- werr
-			}()
-			var got [2]byte
-			if _, rerr := io.ReadFull(acceptedClient, got[:]); rerr != nil {
-				t.Fatalf("acceptedClient.ReadFull = %v, want nil", rerr)
-			}
-			if werr := <-writeErr; werr != nil {
-				t.Fatalf("acceptedSrv.Write = %v, want nil", werr)
-			}
-			if string(got[:]) != "ok" {
-				t.Fatalf("acceptedClient got %q, want %q", string(got[:]), "ok")
-			}
-		})
-	})
-
-	t.Run("CloseUnblocksAllAcceptWaiters", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ln := newPipeListener()
-			errs := make(chan error, 2)
-			var wg sync.WaitGroup
-			for range 2 {
-				wg.Go(func() {
-					_, err := ln.Accept()
-					errs <- err
-				})
-			}
-			synctest.Wait()
-
-			if err := ln.Close(); err != nil {
-				t.Fatalf("Close = %v, want nil", err)
-			}
-			wg.Wait()
-			close(errs)
-			for err := range errs {
-				if !errors.Is(err, net.ErrClosed) {
-					t.Fatalf("Accept error after Close = %v, want net.ErrClosed", err)
-				}
-			}
-		})
-	})
-
-	t.Run("AcceptWakesOnDialAndServesFIFO", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ln := newPipeListener()
-			defer func() { _ = ln.Close() }()
-
-			firstSrv := make(chan net.Conn, 1)
-			firstErr := make(chan error, 1)
-			go func() {
-				srv, err := ln.Accept()
-				firstSrv <- srv
-				firstErr <- err
-			}()
-			synctest.Wait()
-
-			c1, err := ln.dial(t.Context())
-			if err != nil {
-				t.Fatalf("dial 1 = %v, want nil", err)
-			}
-			defer func() { _ = c1.Close() }()
-			c2, err := ln.dial(t.Context())
-			if err != nil {
-				t.Fatalf("dial 2 = %v, want nil", err)
-			}
-			defer func() { _ = c2.Close() }()
-
-			if err := <-firstErr; err != nil {
-				t.Fatalf("first Accept = %v, want nil", err)
-			}
-			s1 := <-firstSrv
-			defer func() { _ = s1.Close() }()
-
-			s2, err := ln.Accept()
-			if err != nil {
-				t.Fatalf("second Accept = %v, want nil", err)
-			}
-			defer func() { _ = s2.Close() }()
-
-			var wg sync.WaitGroup
-			writeErrs := make(chan error, 2)
-			for _, pair := range []struct {
-				srv net.Conn
-				msg string
-			}{{s1, "1"}, {s2, "2"}} {
-				wg.Go(func() {
-					_, werr := pair.srv.Write([]byte(pair.msg))
-					writeErrs <- werr
-				})
-			}
-
-			var b1, b2 [1]byte
-			if _, rerr := io.ReadFull(c1, b1[:]); rerr != nil {
-				t.Fatalf("c1.ReadFull = %v, want nil", rerr)
-			}
-			if _, rerr := io.ReadFull(c2, b2[:]); rerr != nil {
-				t.Fatalf("c2.ReadFull = %v, want nil", rerr)
-			}
-			wg.Wait()
-			close(writeErrs)
-			for werr := range writeErrs {
-				if werr != nil {
-					t.Fatalf("write err = %v, want nil", werr)
-				}
-			}
-			if string(b1[:]) != "1" || string(b2[:]) != "2" {
-				t.Fatalf("received (%q, %q), want (\"1\", \"2\")", string(b1[:]), string(b2[:]))
-			}
-		})
 	})
 }

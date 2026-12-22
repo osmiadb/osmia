@@ -1,17 +1,27 @@
 package harness
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -378,7 +388,7 @@ func TestClearOpCutAndWaitCoversAllVariants(t *testing.T) {
 	}{
 		{
 			name: "execute_tx",
-			op: workload.TxOp{Wait: time.Second, Body: workload.ExecuteTxBody{
+			op: workload.TxOp{Wait: time.Second, AwaitParts: 2, Body: workload.ExecuteTxBody{
 				Mode: workload.BatchReadWrite(), Steps: []history.Step{step},
 				Emits: nil, Settlements: nil, Limit: 0,
 				Idempotency: opt.None[workload.BatchIdempotency](), Cut: bcut, Sched: opt.None[workload.SchedFill](),
@@ -392,7 +402,7 @@ func TestClearOpCutAndWaitCoversAllVariants(t *testing.T) {
 		},
 		{
 			name: "execute_tx_page_walk",
-			op: workload.TxOp{Wait: time.Second, Body: workload.ExecuteTxPageWalkBody{
+			op: workload.TxOp{Wait: time.Second, AwaitParts: 2, Body: workload.ExecuteTxPageWalkBody{
 				Step: step, Backward: true, Finish: workload.PageWalkReadOnly(), Cut: bcut,
 			}},
 			want: func(t *testing.T, got workload.TxOp) {
@@ -413,7 +423,7 @@ func TestClearOpCutAndWaitCoversAllVariants(t *testing.T) {
 		},
 		{
 			name: "query",
-			op:   workload.TxOp{Wait: time.Second, Body: workload.QueryBody{Step: step, PageChain: opt.Some(2), Limit: 0, Probe: opt.Some(history.PageQueryProbe())}},
+			op:   workload.TxOp{Wait: time.Second, AwaitParts: 2, Body: workload.QueryBody{Step: step, PageChain: opt.Some(2), Limit: 0, Probe: opt.Some(history.PageQueryProbe())}},
 			want: func(t *testing.T, got workload.TxOp) {
 				q, ok := got.Query()
 				if !ok || q.PageChain != opt.Some(2) || q.Probe != opt.Some(history.PageQueryProbe()) {
@@ -423,7 +433,7 @@ func TestClearOpCutAndWaitCoversAllVariants(t *testing.T) {
 		},
 		{
 			name: "query_page_walk",
-			op: workload.TxOp{Wait: time.Second, Body: workload.QueryPageWalkBody{
+			op: workload.TxOp{Wait: time.Second, AwaitParts: 2, Body: workload.QueryPageWalkBody{
 				Step: step, ChainID: opt.Some(4), Backward: true, MaxPages: 3, Yield: true,
 				Between: opt.None[workload.TxOp](), FollowUp: opt.None[workload.QueryPageFollowUp](),
 			}},
@@ -445,7 +455,7 @@ func TestClearOpCutAndWaitCoversAllVariants(t *testing.T) {
 		},
 		{
 			name: "transaction",
-			op: workload.TxOp{Wait: time.Second, Body: workload.TransactionBody{
+			op: workload.TxOp{Wait: time.Second, AwaitParts: 2, Body: workload.TransactionBody{
 				Mode: workload.TxCommit(), Steps: []history.Step{step},
 				Continuation: opt.None[workload.TxContinuation](), Idempotency: opt.None[workload.TxIdempotency](),
 				Pipeline: opt.None[workload.TxPipeline](), Cut: tcut, Sched: opt.None[workload.SchedFill](),
@@ -459,7 +469,7 @@ func TestClearOpCutAndWaitCoversAllVariants(t *testing.T) {
 		},
 		{
 			name: "transaction_page_walk",
-			op: workload.TxOp{Wait: time.Second, Body: workload.TransactionPageWalkBody{
+			op: workload.TxOp{Wait: time.Second, AwaitParts: 2, Body: workload.TransactionPageWalkBody{
 				Step: step, Backward: true, MaxPages: 3, Yield: false, Finish: workload.PageWalkReadOnly(), Rollback: false, Cut: tcut,
 			}},
 			want: func(t *testing.T, got workload.TxOp) {
@@ -484,6 +494,9 @@ func TestClearOpCutAndWaitCoversAllVariants(t *testing.T) {
 			got := clearOpCutAndWait(tc.op)
 			if got.Wait != 0 {
 				t.Errorf("Wait = %v, want 0", got.Wait)
+			}
+			if got.AwaitParts != 0 {
+				t.Errorf("AwaitParts = %d, want 0", got.AwaitParts)
 			}
 			tc.want(t, got)
 		})
@@ -606,4 +619,202 @@ func TestAddKeysEmitsSealedKeyReuseProbesAndSendModeKeepsSettlements(t *testing.
 			t.Fatalf("SendMode converted ExecuteTxBody with Settlements into %T", got.Body)
 		}
 	}
+}
+
+type awaitPartsFakeHandler struct {
+	osmiav1connect.UnimplementedDatabaseServiceHandler
+	parts      atomic.Int64
+	execParts  atomic.Int64
+	queryParts atomic.Int64
+}
+
+func (f *awaitPartsFakeHandler) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	f.execParts.Store(f.parts.Load())
+	results := make([]*osmiav1.StepResult, len(req.GetSteps()))
+	for i := range results {
+		results[i] = &osmiav1.StepResult{}
+	}
+	return &osmiav1.ExecuteTxResponse{Results: results}, nil
+}
+
+func (f *awaitPartsFakeHandler) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
+	f.queryParts.Store(f.parts.Load())
+	resp := &osmiav1.QueryResponse{}
+	if req.GetSql() == "SELECT paged" && req.GetPageToken() == "" {
+		resp.NextPageToken = "p1"
+	}
+	return stream.Send(resp)
+}
+
+func (f *awaitPartsFakeHandler) Transaction(_ context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
+	for {
+		req, err := stream.Receive()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		var resp *osmiav1.TransactionResponse
+		switch {
+		case req.GetBegin() != nil:
+			resp = begunResp()
+		case req.GetExecute() != nil:
+			resp = stepOKResp()
+		case req.GetCommit() != nil:
+			return stream.Send(committedResp(false))
+		default:
+			return fmt.Errorf("unexpected transaction frame: %v", req)
+		}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+}
+
+func TestDispatchPathsHonorAwaitParts(t *testing.T) {
+	startFake := func(t *testing.T, releaseOn int64) (*awaitPartsFakeHandler, *atomic.Int64, *serverClient) {
+		t.Helper()
+		h := &awaitPartsFakeHandler{}
+		h.parts.Store(1)
+		h.execParts.Store(-1)
+		h.queryParts.Store(-1)
+		var metricsCalls atomic.Int64
+
+		rpc := connect.NewServer()
+		osmiav1connect.RegisterDatabaseServiceHandler(rpc, h)
+		mux := http.NewServeMux()
+		connecthttp.Mount(mux, rpc)
+		mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+			n := metricsCalls.Add(1)
+			cur := int64(1)
+			if n >= releaseOn {
+				cur = 2
+				h.parts.Store(2)
+			}
+			if _, err := fmt.Fprintf(w, "osmia_columnar_parts %d\n", cur); err != nil {
+				t.Errorf("write metrics response: %v", err)
+			}
+		})
+		srv := httptest.NewUnstartedServer(mux)
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		srv.Config.Protocols = &protocols
+		srv.Start()
+		client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC)
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			client.close()
+			http.DefaultClient.CloseIdleConnections()
+			srv.CloseClientConnections()
+			srv.Close()
+		})
+		return h, &metricsCalls, client
+	}
+
+	awaitExecOp := func() workload.TxOp {
+		op := workload.ExecuteTxOp("", history.Step{SQL: "INSERT INTO cl_g VALUES (1)"})
+		op.AwaitParts = 2
+		return op
+	}
+
+	t.Run("transaction_between", func(t *testing.T) {
+		h, metricsCalls, client := startFake(t, 2)
+		op := workload.BetweenTxOp("",
+			[]history.Step{{SQL: "INSERT INTO cl_g VALUES (0)"}},
+			workload.NewBetweenPlain(awaitExecOp()),
+			func([]history.StepResult) ([]history.Step, bool) {
+				return []history.Step{{SQL: "INSERT INTO cl_g VALUES (2)"}}, false
+			},
+		)
+		if _, _, _, err := client.sendOp(t.Context(), 0, 0, op, "", &recorder{}); err != nil {
+			t.Fatalf("sendOp: %v", err)
+		}
+		if got := h.execParts.Load(); got != 2 {
+			t.Errorf("between ExecuteTx arrived at parts=%d, want 2", got)
+		}
+		if got := metricsCalls.Load(); got != 2 {
+			t.Errorf("metrics polls = %d, want 2", got)
+		}
+	})
+
+	t.Run("query_page_walk_between", func(t *testing.T) {
+		h, metricsCalls, client := startFake(t, 2)
+		op := workload.TxOp{
+			Body: workload.QueryPageWalkBody{
+				Step:     history.Step{SQL: "SELECT paged", PageSize: 1, PageDir: history.PageForward},
+				ChainID:  opt.None[int](),
+				Backward: false,
+				MaxPages: 2,
+				Yield:    false,
+				Between:  opt.Some(awaitExecOp()),
+				FollowUp: opt.None[workload.QueryPageFollowUp](),
+			},
+		}
+		handled, _, err := client.trySendPageWalk(t.Context(), 0, 0, op, "", &recorder{})
+		if err != nil || !handled {
+			t.Fatalf("trySendPageWalk = (handled=%t, err=%v), want (true, nil)", handled, err)
+		}
+		if got := h.execParts.Load(); got != 2 {
+			t.Errorf("page-walk between ExecuteTx arrived at parts=%d, want 2", got)
+		}
+		if got := metricsCalls.Load(); got != 2 {
+			t.Errorf("metrics polls = %d, want 2", got)
+		}
+	})
+
+	t.Run("query_page_walk_outer", func(t *testing.T) {
+		h, metricsCalls, client := startFake(t, 2)
+		op := workload.TxOp{
+			AwaitParts: 2,
+			Body: workload.QueryPageWalkBody{
+				Step:     history.Step{SQL: "SELECT paged", PageSize: 1, PageDir: history.PageForward},
+				ChainID:  opt.None[int](),
+				Backward: false,
+				MaxPages: 2,
+				Yield:    false,
+				Between:  opt.None[workload.TxOp](),
+				FollowUp: opt.None[workload.QueryPageFollowUp](),
+			},
+		}
+		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{op}, &recorder{}); err != nil {
+			t.Fatalf("sendAll: %v", err)
+		}
+		if got := h.queryParts.Load(); got != 2 {
+			t.Errorf("page-walk Query arrived at parts=%d, want 2", got)
+		}
+		if got := metricsCalls.Load(); got != 2 {
+			t.Errorf("metrics polls = %d, want 2", got)
+		}
+	})
+
+	t.Run("send_op_direct", func(t *testing.T) {
+		h, metricsCalls, client := startFake(t, 2)
+		if _, _, _, err := client.sendOp(t.Context(), 0, 0, awaitExecOp(), "", &recorder{}); err != nil {
+			t.Fatalf("sendOp: %v", err)
+		}
+		if got := h.execParts.Load(); got != 2 {
+			t.Errorf("direct ExecuteTx arrived at parts=%d, want 2", got)
+		}
+		if got := metricsCalls.Load(); got != 2 {
+			t.Errorf("metrics polls = %d, want 2", got)
+		}
+	})
+
+	t.Run("send_all_polls_once", func(t *testing.T) {
+		h, metricsCalls, client := startFake(t, 1)
+		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{awaitExecOp()}, &recorder{}); err != nil {
+			t.Fatalf("sendAll: %v", err)
+		}
+		if got := h.execParts.Load(); got != 2 {
+			t.Errorf("ExecuteTx arrived at parts=%d, want 2", got)
+		}
+		if got := metricsCalls.Load(); got != 1 {
+			t.Errorf("metrics polls = %d, want 1", got)
+		}
+	})
 }

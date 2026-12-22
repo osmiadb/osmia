@@ -7,6 +7,7 @@ import (
 	"runtime"
 
 	"connectrpc.com/connect/v2"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -172,7 +173,24 @@ func (c *serverClient) trySendPageWalk(ctx context.Context, life, w int, p workl
 	return g.handled, g.ver, g.err
 }
 
+// awaitOpPreconditions waits for p's pre-send delay and live .cpart count
+// before the client records or sends p.
+func (c *serverClient) awaitOpPreconditions(ctx context.Context, p workload.TxOp) error {
+	if p.Wait > 0 {
+		<-clock.NewTimer(clock.Real{}, p.Wait).C()
+	}
+	if p.AwaitParts > 0 {
+		if err := awaitColumnarParts(ctx, c.addr, p.AwaitParts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *serverClient) sendQueryPageWalk(ctx context.Context, life, w int, p workload.TxOp, pw workload.QueryPageWalkBody, latestVer string, rec *recorder) (string, error) {
+	if err := c.awaitOpPreconditions(ctx, p); err != nil {
+		return latestVer, fmt.Errorf("worker %d: %w", w, err)
+	}
 	base := pw.Step
 	maxPages := pw.MaxPages
 	if maxPages <= 0 {
@@ -296,6 +314,9 @@ func (c *serverClient) sendQueryPageWalk(ctx context.Context, life, w int, p wor
 }
 
 func (c *serverClient) sendExecPageWalk(ctx context.Context, life, w int, p workload.TxOp, pw workload.ExecuteTxPageWalkBody, latestVer string, rec *recorder) (string, error) {
+	if err := c.awaitOpPreconditions(ctx, p); err != nil {
+		return latestVer, fmt.Errorf("worker %d: %w", w, err)
+	}
 	base := pw.Step
 	seed1 := base
 	seed1.PageDir = history.PageForward

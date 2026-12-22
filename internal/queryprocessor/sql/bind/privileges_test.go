@@ -700,4 +700,56 @@ func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
 		!hasPriv(b, authz.PrivSelect, parentTarget) {
 		t.Fatalf("pre-existence CREATE TABLE TTL privileges = %+v, want CREATE(public), ALTER(other), SELECT(other.parent)", b.Privileges)
 	}
+
+	// Pre-existence CREATE TABLE with missing link target avoids OBJECT_NOT_FOUND, keeps walking subsequent links, and preserves existence outcomes.
+	goneTarget := authz.TableTarget(oth, vn(t, "table", "gone"))
+	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.gone, PRIMARY KEY (id), TTL (p.id))", Request{})
+	if err != nil {
+		t.Fatalf("IF NOT EXISTS missing TTL link target err = %v, want nil", err)
+	}
+	if _, ok := b.Statement.(*Nothing); !ok {
+		t.Fatalf("IF NOT EXISTS missing TTL link target stmt = %T, want *Nothing", b.Statement)
+	}
+	if !hasPriv(b, authz.PrivSelect, goneTarget) {
+		t.Fatalf("IF NOT EXISTS missing TTL link target privileges = %+v, want SELECT(other.gone)", b.Privileges)
+	}
+
+	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO other.gone, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (m.x + p.label))", Request{})
+	if err != nil {
+		t.Fatalf("IF NOT EXISTS missing + existing TTL link targets err = %v, want nil", err)
+	}
+	if _, ok := b.Statement.(*Nothing); !ok {
+		t.Fatalf("IF NOT EXISTS missing + existing TTL link targets stmt = %T, want *Nothing", b.Statement)
+	}
+	if !hasPriv(b, authz.PrivSelect, goneTarget) || !hasPriv(b, authz.PrivSelect, parentTarget) {
+		t.Fatalf("IF NOT EXISTS missing + existing TTL link targets privileges = %+v, want SELECT(other.gone) and SELECT(other.parent)", b.Privileges)
+	}
+
+	b, err = bindPriv(t, pc, "CREATE TABLE public.child (id INT64, pid INT64, LINK p (pid) TO other.gone, PRIMARY KEY (id), TTL (p.id))", Request{})
+	if reasonOf(err) != reasons.ObjectAlreadyExists {
+		t.Fatalf("existing CREATE TABLE missing TTL link target err = %v, want OBJECT_ALREADY_EXISTS", err)
+	}
+	if !hasPriv(b, authz.PrivSelect, goneTarget) {
+		t.Fatalf("existing CREATE TABLE missing TTL link target privileges = %+v, want SELECT(other.gone)", b.Privileges)
+	}
+
+	// Self-referential link in CREATE TABLE avoids OBJECT_NOT_FOUND and binds to UNIMPLEMENTED.
+	ndTarget := authz.TableTarget(pub, vn(t, "table", "nd"))
+	b, err = bindPriv(t, pc, "CREATE TABLE public.nd (id INT64, pid INT64, LINK p (pid) TO public.nd, PRIMARY KEY (id), TTL (p.id))", Request{})
+	if reasonOf(err) != reasons.Unimplemented {
+		t.Fatalf("self-link CREATE TABLE TTL err = %v, want UNIMPLEMENTED", err)
+	}
+	if !hasPriv(b, authz.PrivCreate, authz.SchemaTarget(pub)) || !hasPriv(b, authz.PrivSelect, ndTarget) {
+		t.Fatalf("self-link CREATE TABLE TTL privileges = %+v, want CREATE(public), SELECT(public.nd)", b.Privileges)
+	}
+
+	// Self-referential link followed by another declared link traverses both targets.
+	b, err = bindPriv(t, pc, "CREATE TABLE public.nd2 (id INT64, pid INT64, qid INT64, LINK p (pid) TO public.nd2, LINK q (qid) TO other.parent, PRIMARY KEY (id), TTL (p.q.label))", Request{})
+	if reasonOf(err) != reasons.Unimplemented {
+		t.Fatalf("chained self-link CREATE TABLE TTL err = %v, want UNIMPLEMENTED", err)
+	}
+	nd2Target := authz.TableTarget(pub, vn(t, "table", "nd2"))
+	if !hasPriv(b, authz.PrivSelect, nd2Target) || !hasPriv(b, authz.PrivSelect, parentTarget) {
+		t.Fatalf("chained self-link CREATE TABLE TTL privileges = %+v, want SELECT(public.nd2) and SELECT(other.parent)", b.Privileges)
+	}
 }

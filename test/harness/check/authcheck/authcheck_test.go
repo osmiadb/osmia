@@ -169,6 +169,7 @@ func TestCheckWithGrantsCatchesAuthSkipsLinkSelect(t *testing.T) {
 		{"delete_where_link", "DELETE FROM child WHERE child.p.gid = 2", parentTarget, "public.parent"},
 		{"insert_on_conflict_link", "INSERT INTO child (pid) VALUES (1) ON CONFLICT (pid) DO UPDATE SET pid = 2 WHERE child.p.gid = 3", parentTarget, "public.parent"},
 		{"unnest_arg_link", "SELECT u FROM child AS c, unnest(c.p.tags) AS u", parentTarget, "public.parent"},
+		{"inner_link_shadows_outer_alias", "SELECT 1 FROM grand AS p WHERE EXISTS (SELECT 1 FROM child AS c WHERE p.gid = 1)", parentTarget, "public.parent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &checkcore.HistoryIndex{
@@ -191,6 +192,40 @@ func TestCheckWithGrantsCatchesAuthSkipsLinkSelect(t *testing.T) {
 			vs := findings.Violations()
 			if len(vs) != 1 || vs[0].Invariant != "TN-3" || !strings.Contains(vs[0].Message, tc.want) {
 				t.Fatalf("%s: got violations %+v, want 1 TN-3 violation for %s", tc.name, vs, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckWithGrantsRespectsOpaqueAndCTEShadowing(t *testing.T) {
+	mv, parentTarget, _ := linkModel(t)
+	allows := func(_ []authz.RoleName, req authz.RequiredPrivilege) bool {
+		return req.Privilege != authz.PrivSelect || req.Target != parentTarget
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"opaque_cte_shadows_outer_alias", "WITH q AS (SELECT id AS p FROM grand) SELECT 1 FROM child AS c WHERE EXISTS (SELECT 1 FROM q AS c WHERE c.p = 1)"},
+		{"cte_name_shadows_catalog_table", "WITH child AS (SELECT id AS p FROM grand) SELECT child.p FROM child"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &checkcore.HistoryIndex{
+				Ops: []history.Op{{
+					ID:      3,
+					Outcome: history.OK,
+					Request: &history.Request{
+						TokenName: opt.Some("app"),
+						RoleNames: []string{"app_role"},
+						Body:      history.QueryRequest{Step: history.Step{SQL: tc.sql}},
+					},
+				}},
+				Statements: [][]syntax.Statement{{parseStmt(t, tc.sql)}},
+			}
+			var findings checkcore.Findings
+			CheckWithGrants(h, mv, &findings, allows)
+			if vs := findings.Violations(); len(vs) != 0 {
+				t.Fatalf("%s: got violations %+v, want 0", tc.name, vs)
 			}
 		})
 	}

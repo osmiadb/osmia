@@ -24,19 +24,68 @@ type callerInfo struct {
 	hasTenant   bool
 }
 
+type originTarget interface {
+	originTarget()
+}
+
+type tableOriginTarget struct {
+	def catalog.Table
+}
+
+type opaqueOriginTarget struct{}
+
+func (tableOriginTarget) originTarget()  {}
+func (opaqueOriginTarget) originTarget() {}
+
+type originQual struct{ schema, name string }
+
 type tableOrigin struct {
-	def      catalog.Table
-	schema   string
-	table    string
-	alias    string
-	hasAlias bool
-	outer    *tableOrigin
+	target originTarget
+	quals  []originQual
+	outer  *tableOrigin
+}
+
+func (o *tableOrigin) matchesQualifier(parts []*syntax.Ident) (int, bool) {
+	for _, q := range o.quals {
+		if q.schema != "" {
+			if len(parts) >= 3 && parts[0].Name == q.schema && parts[1].Name == q.name {
+				return 2, true
+			}
+			continue
+		}
+		if len(parts) >= 2 && parts[0].Name == q.name {
+			return 1, true
+		}
+	}
+	return 0, false
+}
+
+func objectOriginQuals(name *syntax.ObjectName, alias *syntax.Ident) []originQual {
+	if alias != nil {
+		return []originQual{{name: alias.Name}}
+	}
+	schema := catalog.PublicName
+	if name.Schema != nil {
+		schema = name.Schema.Name
+	}
+	return []originQual{
+		{schema: schema, name: name.Name.Name},
+		{name: name.Name.Name},
+	}
+}
+
+func unqualifiedOriginQuals(name string, alias *syntax.Ident) []originQual {
+	if alias != nil {
+		return []originQual{{name: alias.Name}}
+	}
+	return []originQual{{name: name}}
 }
 
 type checkEnv struct {
 	op       history.Op
 	caller   callerInfo
 	cross    bool
+	ctes     []string
 	m        checkcore.ModelView
 	findings *checkcore.Findings
 	allows   GrantFunc
@@ -45,6 +94,19 @@ type checkEnv struct {
 func (e checkEnv) withCross(cross bool) checkEnv {
 	e.cross = e.cross || cross
 	return e
+}
+
+func (e checkEnv) withCTE(name string) checkEnv {
+	e.ctes = append(slices.Clip(e.ctes), name)
+	return e
+}
+
+func (e checkEnv) hasCTE(name string) bool {
+	return slices.Contains(e.ctes, name)
+}
+
+func (e checkEnv) tracksLinks() bool {
+	return e.allows != nil && e.m != nil && !e.caller.hasAdmin && !e.caller.hasReadAll
 }
 
 func newCaller(req *history.Request) callerInfo {
@@ -106,30 +168,61 @@ func parseRoles(names []string) []authz.RoleName {
 }
 
 func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident, outer *tableOrigin) *tableOrigin {
-	if name == nil || e.allows == nil || e.m == nil || e.caller.hasAdmin || e.caller.hasReadAll {
+	if name == nil || name.Name == nil || !e.tracksLinks() {
 		return outer
+	}
+	if name.Schema == nil && e.hasCTE(name.Name.Name) {
+		return &tableOrigin{
+			target: opaqueOriginTarget{},
+			quals:  unqualifiedOriginQuals(name.Name.Name, alias),
+			outer:  outer,
+		}
 	}
 	schema := catalog.PublicName
 	if name.Schema != nil {
 		schema = name.Schema.Name
 	}
-	table := name.Name.Name
-	def, found := e.m.LatestTable(schema + "." + table)
-	if !found {
-		return outer
-	}
-	al := table
-	hasAlias := alias != nil
-	if hasAlias {
-		al = alias.Name
+	quals := objectOriginQuals(name, alias)
+	if def, found := e.m.LatestTable(schema + "." + name.Name.Name); found {
+		return &tableOrigin{
+			target: tableOriginTarget{def: def},
+			quals:  quals,
+			outer:  outer,
+		}
 	}
 	return &tableOrigin{
-		def:      def,
-		schema:   schema,
-		table:    table,
-		alias:    al,
-		hasAlias: hasAlias,
-		outer:    outer,
+		target: opaqueOriginTarget{},
+		quals:  quals,
+		outer:  outer,
+	}
+}
+
+func (e checkEnv) pushOpaqueObject(name *syntax.ObjectName, alias *syntax.Ident, outer *tableOrigin) *tableOrigin {
+	if name == nil || name.Name == nil || !e.tracksLinks() {
+		return outer
+	}
+	return &tableOrigin{
+		target: opaqueOriginTarget{},
+		quals:  objectOriginQuals(name, alias),
+		outer:  outer,
+	}
+}
+
+func (e checkEnv) pushOpaqueFunc(tf *syntax.TableFunc, outer *tableOrigin) *tableOrigin {
+	if tf == nil || !e.tracksLinks() {
+		return outer
+	}
+	name := ""
+	if tf.Name != nil {
+		name = tf.Name.Name
+	}
+	if name == "" && tf.Alias == nil {
+		return outer
+	}
+	return &tableOrigin{
+		target: opaqueOriginTarget{},
+		quals:  unqualifiedOriginQuals(name, tf.Alias),
+		outer:  outer,
 	}
 }
 
@@ -192,8 +285,14 @@ func checkStmt(env checkEnv, st syntax.Statement) {
 
 func checkQuery(env checkEnv, q *syntax.Query, outer *tableOrigin) {
 	for _, cte := range q.With {
-		if cte != nil && cte.Query != nil {
+		if cte == nil {
+			continue
+		}
+		if cte.Query != nil {
 			checkQuery(env.withCross(cte.Query.CrossTenant), cte.Query, outer)
+		}
+		if cte.Name != nil {
+			env = env.withCTE(cte.Name.Name)
 		}
 	}
 	var orderOrigin *tableOrigin
@@ -216,21 +315,27 @@ func checkQuery(env checkEnv, q *syntax.Query, outer *tableOrigin) {
 func checkSelect(env checkEnv, sel *syntax.Select, outer *tableOrigin) *tableOrigin {
 	origin := outer
 	if sel.From != nil {
-		if tn, ok := sel.From.First.(*syntax.TableName); ok && tn.Name != nil {
-			if tn.Name.Schema != nil && tn.Name.Schema.Name == catalog.SystemName {
-				checkSystemView(env, tn.Name.Name.Name)
-			} else {
-				origin = env.resolveOrigin(tn.Name, tn.Alias, outer)
+		switch first := sel.From.First.(type) {
+		case *syntax.TableName:
+			if first.Name != nil && first.Name.Name != nil {
+				if first.Name.Schema != nil && first.Name.Schema.Name == catalog.SystemName {
+					checkSystemView(env, first.Name.Name.Name)
+					origin = env.pushOpaqueObject(first.Name, first.Alias, outer)
+				} else {
+					origin = env.resolveOrigin(first.Name, first.Alias, outer)
+				}
 			}
-		} else if tf, ok := sel.From.First.(*syntax.TableFunc); ok {
-			for _, arg := range tf.Args {
+		case *syntax.TableFunc:
+			for _, arg := range first.Args {
 				checkExpr(env, arg, outer)
 			}
+			origin = env.pushOpaqueFunc(first, outer)
 		}
 		if sel.From.Unnest != nil {
 			for _, arg := range sel.From.Unnest.Args {
 				checkExpr(env, arg, origin)
 			}
+			origin = env.pushOpaqueFunc(sel.From.Unnest, origin)
 		}
 	}
 	checkSelectItems(env, sel.Items, origin)
@@ -391,24 +496,27 @@ func checkLinkPath(env checkEnv, origin *tableOrigin, parts []*syntax.Ident, all
 		idx   int
 	)
 	for o := origin; o != nil; o = o.outer {
-		if !o.hasAlias && len(parts) >= 2 && parts[0].Name == o.schema && parts[1].Name == o.table {
-			start, idx = &o.def, 2
-			break
-		}
-		if parts[0].Name == o.alias {
-			start, idx = &o.def, 1
-			break
-		}
-	}
-	if start == nil {
-		for o := origin; o != nil; o = o.outer {
-			if _, ok := o.def.LinkByName(parts[0].Name); ok {
-				start, idx = &o.def, 0
-				break
-			}
-			if _, ok := o.def.ColumnIndexByName(parts[0].Name); ok {
+		qIdx, matched := o.matchesQualifier(parts)
+		switch t := o.target.(type) {
+		case opaqueOriginTarget:
+			if matched {
 				return nil
 			}
+		case tableOriginTarget:
+			if matched {
+				start, idx = &t.def, qIdx
+				break
+			}
+			if _, ok := t.def.LinkByName(parts[0].Name); ok {
+				start, idx = &t.def, 0
+				break
+			}
+			if _, ok := t.def.ColumnIndexByName(parts[0].Name); ok {
+				return nil
+			}
+		}
+		if start != nil {
+			break
 		}
 	}
 	if start == nil {

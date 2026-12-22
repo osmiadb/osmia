@@ -419,10 +419,43 @@ func (b stmtBinder) recordStartJobCrossTenant(stmt syntax.Statement) error {
 	return dberr.Internal(fmt.Errorf("unexpected START JOB CROSS TENANT statement %T", stmt))
 }
 
-type ttlLinkTarget struct {
+type ttlLinkTarget interface {
+	ttlLinkTarget()
+}
+
+type ttlTableTarget struct {
 	schema string
 	name   string
 	def    *catalog.Table
+}
+
+type ttlSelfTarget struct {
+	schema string
+	name   string
+}
+
+type ttlMissingTarget struct {
+	schema string
+	name   string
+}
+
+func (ttlTableTarget) ttlLinkTarget()   {}
+func (ttlSelfTarget) ttlLinkTarget()    {}
+func (ttlMissingTarget) ttlLinkTarget() {}
+
+func validTTLTargetNames(target *syntax.ObjectName) (schema, name string, ok bool) {
+	if target == nil || target.Name == nil {
+		return "", "", false
+	}
+	sn := schemaNameOf(target)
+	tn := target.Name.Name
+	if _, err := types.ParseName("schema", sn); err != nil {
+		return "", "", false
+	}
+	if _, err := types.ParseName("table", tn); err != nil {
+		return "", "", false
+	}
+	return sn, tn, true
 }
 
 func recordCreateTableTTLSelects(out *stmtOutput, uses catalog.Reader, s *syntax.CreateTable) error {
@@ -447,14 +480,31 @@ func recordCreateTableTTLSelects(out *stmtOutput, uses catalog.Reader, s *syntax
 	}
 	resolve := func(name string) (ttlLinkTarget, bool, error) {
 		ld, ok := defs[name]
-		if !ok {
-			return ttlLinkTarget{}, false, nil
+		if !ok || ld.Target.Name == nil {
+			return nil, false, nil
+		}
+		if s.Name != nil && s.Name.Name != nil && sameName(ld.Target, s.Name) {
+			sn, tn, valid := validTTLTargetNames(ld.Target)
+			if !valid {
+				return nil, false, nil
+			}
+			return ttlSelfTarget{schema: sn, name: tn}, true, nil
 		}
 		def, schema, err := table(ld.Target, uses)
 		if err != nil {
-			return ttlLinkTarget{}, false, err
+			if e, ok := errors.AsType[*dberr.Error](err); ok && e.Reason() == reasons.ObjectNotFound {
+				sn, tn, valid := validTTLTargetNames(ld.Target)
+				if !valid {
+					return nil, false, nil
+				}
+				return ttlMissingTarget{schema: sn, name: tn}, true, nil
+			}
+			return nil, false, err
 		}
-		return ttlLinkTarget{schema: schema, name: ld.Target.Name.Name, def: def}, true, nil
+		if def == nil {
+			return nil, false, dberr.Internal(errors.New("catalog table lookup returned nil table definition"))
+		}
+		return ttlTableTarget{schema: schema, name: ld.Target.Name.Name, def: def}, true, nil
 	}
 	schemaName := schemaNameOf(s.Name)
 	tableName := ""
@@ -471,11 +521,11 @@ func recordAlterTableTTLSelects(out *stmtOutput, uses catalog.Reader, t *catalog
 	resolve := func(name string) (ttlLinkTarget, bool, error) {
 		lnk, ok := t.LinkByName(name)
 		if !ok {
-			return ttlLinkTarget{}, false, nil
+			return nil, false, nil
 		}
 		tgt, err := resolveTTLLinkTarget(uses, &lnk)
 		if err != nil {
-			return ttlLinkTarget{}, false, err
+			return nil, false, err
 		}
 		return tgt, true, nil
 	}
@@ -485,13 +535,13 @@ func recordAlterTableTTLSelects(out *stmtOutput, uses catalog.Reader, t *catalog
 func resolveTTLLinkTarget(uses catalog.Reader, lnk *catalog.Link) (ttlLinkTarget, error) {
 	d, found, err := uses.Descriptor(lnk.TargetTable)
 	if err != nil {
-		return ttlLinkTarget{}, err
+		return nil, err
 	}
 	def, ok := d.(*catalog.Table)
-	if !found || !ok {
-		return ttlLinkTarget{}, dberr.Internal(fmt.Errorf("the target table %d of link %s has no descriptor", lnk.TargetTable, lnk.Name))
+	if !found || !ok || def == nil {
+		return nil, dberr.Internal(fmt.Errorf("the target table %d of link %s has no descriptor", lnk.TargetTable, lnk.Name))
 	}
-	return ttlLinkTarget{schema: lnk.TargetSchema, name: lnk.TargetName, def: def}, nil
+	return ttlTableTarget{schema: lnk.TargetSchema, name: lnk.TargetName, def: def}, nil
 }
 
 func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tableName string, firstLink func(string) (ttlLinkTarget, bool, error), exprs []syntax.Expr) error {
@@ -501,16 +551,17 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tabl
 			firstErr = err
 		}
 	}
-	followStep := func(cur *catalog.Table, seg *syntax.Ident, prefix []dberr.Ident) (*catalog.Table, []dberr.Ident, bool) {
+	followStep := func(cur ttlLinkTarget, seg *syntax.Ident, prefix []dberr.Ident) (ttlLinkTarget, []dberr.Ident, bool) {
 		var (
 			tgt   ttlLinkTarget
 			found bool
 			err   error
 		)
-		if cur == nil {
+		switch c := cur.(type) {
+		case ttlSelfTarget:
 			tgt, found, err = firstLink(seg.Name)
-		} else {
-			lnk, ok := cur.LinkByName(seg.Name)
+		case ttlTableTarget:
+			lnk, ok := c.def.LinkByName(seg.Name)
 			if !ok {
 				return nil, nil, false
 			}
@@ -518,6 +569,11 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tabl
 			if err == nil {
 				found = true
 			}
+		case ttlMissingTarget:
+			return nil, nil, false
+		default:
+			setErr(dberr.Internal(fmt.Errorf("unexpected TTL link cursor type %T", cur)))
+			return nil, nil, false
 		}
 		if err != nil {
 			setErr(err)
@@ -526,35 +582,55 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tabl
 		if !found {
 			return nil, nil, false
 		}
+		var (
+			schema  string
+			name    string
+			next    ttlLinkTarget
+			canStep bool
+		)
+		switch t := tgt.(type) {
+		case ttlTableTarget:
+			schema, name, next, canStep = t.schema, t.name, t, true
+		case ttlSelfTarget:
+			schema, name, next, canStep = t.schema, t.name, t, true
+		case ttlMissingTarget:
+			schema, name, next, canStep = t.schema, t.name, nil, false
+		default:
+			setErr(dberr.Internal(fmt.Errorf("unexpected TTL link target type %T", tgt)))
+			return nil, nil, false
+		}
 		nextPath := append(slices.Clip(prefix), dberr.IdentOf(seg))
 		lp, err := authz.NewLinkPath(nextPath...)
 		if err != nil {
 			setErr(dberr.Internal(err))
 			return nil, nil, false
 		}
-		setErr(out.recordTablePrivWithPath(authz.PrivSelect, tgt.schema, tgt.name, opt.Some(lp)))
-		return tgt.def, nextPath, true
+		setErr(out.recordTablePrivWithPath(authz.PrivSelect, schema, name, opt.Some(lp)))
+		if !canStep {
+			return nil, nil, false
+		}
+		return next, nextPath, true
 	}
-	var walkProject func(cur *catalog.Table, prefix []dberr.Ident, items []*syntax.ProjectItem)
-	walkProject = func(cur *catalog.Table, prefix []dberr.Ident, items []*syntax.ProjectItem) {
+	var walkProject func(cur ttlLinkTarget, prefix []dberr.Ident, items []*syntax.ProjectItem)
+	walkProject = func(cur ttlLinkTarget, prefix []dberr.Ident, items []*syntax.ProjectItem) {
 		for _, it := range items {
 			if it == nil || firstErr != nil {
 				return
 			}
 			nextCur, nextPrefix := cur, prefix
+			active := true
 			for _, part := range it.Parts {
-				var ok bool
-				nextCur, nextPrefix, ok = followStep(nextCur, part, nextPrefix)
-				if !ok {
+				nextCur, nextPrefix, active = followStep(nextCur, part, nextPrefix)
+				if !active {
 					break
 				}
 			}
-			if nextCur != nil && len(it.Items) > 0 {
+			if active && len(it.Items) > 0 {
 				walkProject(nextCur, nextPrefix, it.Items)
 			}
 		}
 	}
-	resolveParts := func(parts []*syntax.Ident) (*catalog.Table, []dberr.Ident) {
+	resolveParts := func(parts []*syntax.Ident) (ttlLinkTarget, []dberr.Ident, bool) {
 		idx := 0
 		var prefix []dberr.Ident
 		switch {
@@ -565,15 +641,18 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tabl
 			prefix = []dberr.Ident{dberr.IdentOf(parts[0])}
 			idx = 1
 		}
-		var cur *catalog.Table
+		if idx >= len(parts) {
+			return nil, nil, false
+		}
+		var cur ttlLinkTarget = ttlSelfTarget{schema: schemaName, name: tableName}
 		for ; idx < len(parts); idx++ {
 			var ok bool
 			cur, prefix, ok = followStep(cur, parts[idx], prefix)
 			if !ok {
-				return nil, nil
+				return nil, nil, false
 			}
 		}
-		return cur, prefix
+		return cur, prefix, true
 	}
 	var walkExpr func(syntax.Expr)
 	walkExpr = func(expr syntax.Expr) {
@@ -587,30 +666,26 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tabl
 			switch x := n.(type) {
 			case *syntax.Fold:
 				if ref, ok := x.First.(*syntax.ColumnRef); ok {
-					cur, prefix := resolveParts(ref.Parts)
+					cur, prefix, active := resolveParts(ref.Parts)
 					for _, st := range x.Steps {
 						if firstErr != nil {
 							return syntax.WalkStop
 						}
 						switch st.Op {
 						case syntax.OpField:
-							if cur != nil && st.Name != nil {
-								var ok bool
-								cur, prefix, ok = followStep(cur, st.Name, prefix)
-								if !ok {
-									cur = nil
-								}
+							if active && st.Name != nil {
+								cur, prefix, active = followStep(cur, st.Name, prefix)
 							}
 						case syntax.OpProject:
-							if cur != nil {
+							if active {
 								walkProject(cur, prefix, st.Project)
 							}
-							cur = nil
+							active = false
 						case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
 							syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
 							syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
 							walkExpr(st.Y)
-							cur = nil
+							active = false
 						}
 					}
 					return syntax.WalkSkip

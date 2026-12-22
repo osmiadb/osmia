@@ -747,7 +747,7 @@ type Snapshot interface {
 
 // CatalogObserver receives notifications when auth-relevant catalog state commits.
 type CatalogObserver interface {
-	OnAuthCatalogChanged(version ids.CatalogVersion)
+	OnCatalogApplied(snap Snapshot, ver ids.CatalogVersion, now time.Time)
 }
 
 // UsageRecorder records static token usage timestamps.

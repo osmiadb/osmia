@@ -93,8 +93,9 @@ func ExpandRoleClosure(roles map[authz.RoleName]RoleRecord, direct []authz.RoleN
 	})
 }
 
-// RoleGraphMaxDepth returns the maximum inheritance hop count across all roles
-// in roles. It returns ok=false when any cycle exists.
+// RoleGraphMaxDepth returns the maximum number of roles along any inheritance
+// chain in roles (a standalone role has depth 1; an empty map has depth 0). It
+// returns ok=false when any cycle exists.
 func RoleGraphMaxDepth(roles map[authz.RoleName]RoleRecord) (depth int, ok bool) {
 	// 0=unvisited, 1=visiting, 2=visited
 	state := make(map[authz.RoleName]uint8, len(roles))
@@ -109,7 +110,7 @@ func RoleGraphMaxDepth(roles map[authz.RoleName]RoleRecord) (depth int, ok bool)
 		}
 		state[r] = 1
 		rec, exists := roles[r]
-		maxD := 0
+		maxD := 1
 		if exists {
 			for _, parent := range rec.MemberOf {
 				pd, valid := visit(parent)
@@ -137,9 +138,7 @@ func RoleGraphMaxDepth(roles map[authz.RoleName]RoleRecord) (depth int, ok bool)
 type grantLookupKey struct {
 	role   authz.RoleName
 	priv   authz.Privilege
-	kind   GrantTargetKind
-	schema types.ValidName
-	object types.ValidName
+	target GrantTarget
 }
 
 type grantTenantName struct {
@@ -186,15 +185,13 @@ func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 		if rec != keyGrant {
 			return errors.New("grant key disagrees with grant record value")
 		}
-		if rec.Target.Kind == GrantTargetTenantType {
+		if rec.Target.Kind() == GrantTargetTenantType {
 			hasTenantTypeGrant = true
 		}
 		grants[grantLookupKey{
 			role:   rec.Role,
 			priv:   rec.Privilege,
-			kind:   rec.Target.Kind,
-			schema: rec.Target.Schema,
-			object: rec.Target.Object,
+			target: rec.Target,
 		}] = struct{}{}
 		return nil
 	}); err != nil {
@@ -335,7 +332,7 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 			Instance:   func() bool { return false },
 			Schema:     func(types.ValidName) bool { return false },
 			TenantType: func(ids.TenantTypeID) bool { return false },
-			Table:      func(types.ValidName, types.ValidName) bool { return true },
+			Table:      func(schema, _ types.ValidName) bool { return schema != systemSchemaName },
 			Stream:     func(types.ValidName, types.ValidName) bool { return true },
 			Queue:      func(types.ValidName, types.ValidName) bool { return true },
 			Consumer:   func(types.ValidName, types.ValidName) bool { return true },
@@ -359,58 +356,55 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 		}
 	}
 	type resolved struct {
-		kind     GrantTargetKind
+		target   GrantTarget
 		schema   types.ValidName
-		object   types.ValidName
 		allowAll bool
 		ok       bool
 	}
 	res := req.Target.Match(authz.PrivilegeTargetCases[resolved]{
 		Instance: func() resolved {
-			return resolved{kind: GrantTargetInstance, ok: true}
+			return resolved{target: InstanceGrantTarget(), ok: true}
 		},
 		Schema: func(schema types.ValidName) resolved {
-			return resolved{kind: GrantTargetSchema, schema: schema, allowAll: true, ok: true}
+			return resolved{target: SchemaGrantTarget(schema), schema: schema, allowAll: true, ok: true}
 		},
 		TenantType: func(id ids.TenantTypeID) resolved {
 			tn, found := s.tenantTypeNames[id]
 			if !found {
 				return resolved{}
 			}
-			return resolved{kind: GrantTargetTenantType, schema: tn.schema, object: tn.object, ok: true}
+			return resolved{target: TenantTypeGrantTarget(tn.schema, tn.object), ok: true}
 		},
 		Table: func(schema, name types.ValidName) resolved {
-			return resolved{kind: GrantTargetTable, schema: schema, object: name, allowAll: true, ok: true}
+			return resolved{target: TableGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
 		},
 		Stream: func(schema, name types.ValidName) resolved {
-			return resolved{kind: GrantTargetStream, schema: schema, object: name, allowAll: true, ok: true}
+			return resolved{target: StreamGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
 		},
 		Queue: func(schema, name types.ValidName) resolved {
-			return resolved{kind: GrantTargetQueue, schema: schema, object: name, allowAll: true, ok: true}
+			return resolved{target: QueueGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
 		},
 		Consumer: func(schema, name types.ValidName) resolved {
-			return resolved{kind: GrantTargetConsumer, schema: schema, object: name, allowAll: true, ok: true}
+			return resolved{target: ConsumerGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
 		},
 		Schedule: func(schema, name types.ValidName) resolved {
-			return resolved{kind: GrantTargetSchedule, schema: schema, object: name, allowAll: true, ok: true}
+			return resolved{target: ScheduleGrantTarget(schema, name), schema: schema, allowAll: true, ok: true}
 		},
 		SystemView: func(view types.ValidName) resolved {
 			if req.Privilege != authz.PrivSelect {
 				return resolved{}
 			}
-			return resolved{kind: GrantTargetTable, schema: systemSchemaName, object: view, ok: true}
+			return resolved{target: TableGrantTarget(systemSchemaName, view), ok: true}
 		},
 	})
-	if !res.ok {
+	if !res.ok || !PrivilegeAllowedOn(req.Privilege, res.target.Kind()) {
 		return false
 	}
 	for _, r := range roles {
 		if _, found := s.grants[grantLookupKey{
 			role:   r,
 			priv:   req.Privilege,
-			kind:   res.kind,
-			schema: res.schema,
-			object: res.object,
+			target: res.target,
 		}]; found {
 			return true
 		}
@@ -418,8 +412,7 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 			if _, found := s.grants[grantLookupKey{
 				role:   r,
 				priv:   authz.PrivAll,
-				kind:   GrantTargetSchema,
-				schema: res.schema,
+				target: SchemaGrantTarget(res.schema),
 			}]; found {
 				return true
 			}

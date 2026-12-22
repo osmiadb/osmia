@@ -110,13 +110,93 @@ func unchecked(s statement) bool {
 // so gives no reason to trust an error in one of them. The name of a kind is
 // its first keywords: the parser answers them with an Unparsed statement when
 // it does not parse the kind.
+var needsNameProbe = statements.NewTable(statements.Cases[bool]{
+	CreateTokenIssuer:      true,
+	AlterTokenIssuer:       true,
+	DropTokenIssuer:        true,
+	Select:                 false,
+	Explain:                false,
+	Insert:                 false,
+	Update:                 false,
+	Delete:                 false,
+	TruncateTable:          false,
+	SetAutoIncrement:       false,
+	Emit:                   false,
+	Cancel:                 false,
+	Ack:                    false,
+	Nak:                    false,
+	Defer:                  false,
+	Term:                   false,
+	InsertIntoDeadLetters:  false,
+	RedriveFromDeadLetters: false,
+	DeleteFromDeadLetters:  false,
+	SeekConsumer:           false,
+	TruncateStream:         false,
+	TruncateQueue:          false,
+	TriggerSchedule:        false,
+	PurgeTenant:            false,
+	FenceTenant:            false,
+	UnfenceTenant:          false,
+	CreateSchema:           false,
+	DropSchema:             false,
+	CreateType:             false,
+	DropType:               false,
+	CreateTable:            false,
+	AlterTable:             false,
+	DropTable:              false,
+	CreateStream:           false,
+	AlterStream:            false,
+	DropStream:             false,
+	CreateQueue:            false,
+	AlterQueue:             false,
+	DropQueue:              false,
+	CreateConsumer:         false,
+	AlterConsumer:          false,
+	DropConsumer:           false,
+	CreateSchedule:         false,
+	AlterSchedule:          false,
+	DropSchedule:           false,
+	CreateRole:             false,
+	DropRole:               false,
+	Grant:                  false,
+	Revoke:                 false,
+	CreateToken:            false,
+	AlterToken:             false,
+	DropToken:              false,
+	StartJob:               false,
+	PauseJob:               false,
+	ResumeJob:              false,
+	KillJob:                false,
+	PauseConsumer:          false,
+	ResumeConsumer:         false,
+	PauseQueue:             false,
+	ResumeQueue:            false,
+	PauseSchedule:          false,
+	ResumeSchedule:         false,
+	PauseOutbox:            false,
+	ResumeOutbox:           false,
+	DropOutbox:             false,
+	KillQuery:              false,
+	AlterCluster:           false,
+	Begin:                  false,
+	Commit:                 false,
+	Rollback:               false,
+	ExtendOn:               false,
+})
+
 func parsedInFull(kind statements.Kind) bool {
-	parsed, err := syntax.Parse(kind.Name())
+	probe := kind.Name()
+	if needsNameProbe.Get(kind) {
+		// Append an identifier so bare "TOKEN ISSUER" is not parsed as a static
+		// token literally named "issuer".
+		probe += " foo"
+	}
+	parsed, err := syntax.Parse(probe)
 	if err != nil {
 		return true
 	}
 	_, unparsed := parsed.Statement.(*syntax.Unparsed)
-	return !unparsed
+	return !unparsed && parsed.Statement.Kind() == kind
 }
 
 // leadingKind returns the kind that the first keywords of the statement name,

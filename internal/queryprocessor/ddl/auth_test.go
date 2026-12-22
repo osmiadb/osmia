@@ -65,7 +65,7 @@ func TestRoleLifecycleCyclesDepthAndDependents(t *testing.T) {
 	g := catalog.GrantRecord{
 		Role:      rA,
 		Privilege: authz.PrivSelect,
-		Target:    catalog.GrantTarget{Kind: catalog.GrantTargetTable, Schema: mustVN(t, "public"), Object: mustVN(t, "t")},
+		Target:    catalog.TableGrantTarget(mustVN(t, "public"), mustVN(t, "t")),
 	}
 	if err := GrantPrivilege(m, g); err != nil {
 		t.Fatal(err)
@@ -100,25 +100,29 @@ func TestRoleLifecycleCyclesDepthAndDependents(t *testing.T) {
 	if err := CreateRole(m, rA, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := m.Lookup(catalog.GrantKey(g)); err != nil || found {
+	gk, err := catalog.GrantKey(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := m.Lookup(gk); err != nil || found {
 		t.Fatalf("expected direct grant to be removed with DropRole, got (%v, %v)", found, err)
 	}
 
-	// Role nesting depth: 32 hops allowed, 33rd fails with INVALID_VALUE.
+	// Role nesting depth: 32 roles (31 grants) allowed, 33rd role fails with INVALID_VALUE.
 	dm := newMemTxn()
-	chain := make([]authz.RoleName, catalog.RoleNestingMaxDepth+2)
+	chain := make([]authz.RoleName, catalog.RoleNestingMaxDepth+1)
 	for i := range chain {
 		chain[i] = mustAuthRole(t, fmt.Sprintf("r_%02d", i))
 		if err := CreateRole(dm, chain[i], false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := 1; i <= catalog.RoleNestingMaxDepth; i++ {
+	for i := 1; i < catalog.RoleNestingMaxDepth; i++ {
 		if err := GrantRole(dm, chain[i-1], chain[i]); err != nil {
-			t.Fatalf("depth %d rejected unexpectedly: %v", i, err)
+			t.Fatalf("depth %d rejected unexpectedly: %v", i+1, err)
 		}
 	}
-	wantReason(t, "depth 33", GrantRole(dm, chain[catalog.RoleNestingMaxDepth], chain[catalog.RoleNestingMaxDepth+1]), reasons.InvalidValue)
+	wantReason(t, "depth 33", GrantRole(dm, chain[catalog.RoleNestingMaxDepth-1], chain[catalog.RoleNestingMaxDepth]), reasons.InvalidValue)
 }
 
 func TestTokenLifecycleAndReservedAdminName(t *testing.T) {
@@ -131,12 +135,12 @@ func TestTokenLifecycleAndReservedAdminName(t *testing.T) {
 	now := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 
 	wantReason(t, "CreateToken admin", CreateToken(m, 1, catalog.TokenRecord{Name: adminTok, Role: authz.RoleAdmin(), Digest: d1, CreatedAt: now}, true), reasons.InvalidRequest)
-	wantReason(t, "AlterToken admin", AlterToken(m, adminTok, TokenPatch{Role: opt.Some(authz.RoleReadAll())}), reasons.InvalidRequest)
+	wantReason(t, "AlterToken admin", AlterToken(m, adminTok, TokenPatch{Role: opt.Some(authz.RoleReadAll()), Expiry: catalog.TokenExpiryKeep{}}), reasons.InvalidRequest)
 	if err := CreateToken(m, 10, catalog.TokenRecord{Name: appTok, Role: authz.RoleAdmin(), Digest: d1, CreatedAt: now}, false); err != nil {
 		t.Fatal(err)
 	}
 	wantReason(t, "duplicate sha256 CreateToken", CreateToken(m, 11, catalog.TokenRecord{Name: appTok2, Role: authz.RoleAdmin(), Digest: d1, CreatedAt: now}, false), reasons.InvalidRequest)
-	if err := AlterToken(m, appTok, TokenPatch{Digest: opt.Some(d2), Expiry: TokenExpirySet{At: now.Add(time.Hour)}}); err != nil {
+	if err := AlterToken(m, appTok, TokenPatch{Digest: opt.Some(d2), Expiry: catalog.TokenExpirySet{At: now.Add(time.Hour)}}); err != nil {
 		t.Fatal(err)
 	}
 	raw, found, err := m.Lookup(catalog.TokenKey(10))
@@ -151,7 +155,7 @@ func TestTokenLifecycleAndReservedAdminName(t *testing.T) {
 		t.Fatal("old sha256 hash key should have been removed on AlterToken")
 	}
 	// Clear expiry bumps generation again.
-	if err := AlterToken(m, appTok, TokenPatch{Expiry: TokenExpiryClear{}}); err != nil {
+	if err := AlterToken(m, appTok, TokenPatch{Expiry: catalog.TokenExpiryClear{}}); err != nil {
 		t.Fatal(err)
 	}
 	raw, _, _ = m.Lookup(catalog.TokenKey(10))
@@ -236,13 +240,13 @@ func TestSevenKindDropCleansUpGrants(t *testing.T) {
 
 	bVN := mustVN(t, "billing")
 	allGrants := []catalog.GrantRecord{
-		{Role: role, Privilege: authz.PrivCreate, Target: catalog.GrantTarget{Kind: catalog.GrantTargetSchema, Schema: bVN}},
-		{Role: role, Privilege: authz.PrivAnyTenant, Target: catalog.GrantTarget{Kind: catalog.GrantTargetTenantType, Schema: bVN, Object: mustVN(t, "ws_id")}},
-		{Role: role, Privilege: authz.PrivSelect, Target: catalog.GrantTarget{Kind: catalog.GrantTargetTable, Schema: bVN, Object: mustVN(t, "invoices")}},
-		{Role: role, Privilege: authz.PrivEmit, Target: catalog.GrantTarget{Kind: catalog.GrantTargetStream, Schema: bVN, Object: mustVN(t, "events")}},
-		{Role: role, Privilege: authz.PrivConsume, Target: catalog.GrantTarget{Kind: catalog.GrantTargetConsumer, Schema: bVN, Object: mustVN(t, "worker")}},
-		{Role: role, Privilege: authz.PrivPause, Target: catalog.GrantTarget{Kind: catalog.GrantTargetQueue, Schema: bVN, Object: mustVN(t, "jobs")}},
-		{Role: role, Privilege: authz.PrivTrigger, Target: catalog.GrantTarget{Kind: catalog.GrantTargetSchedule, Schema: bVN, Object: mustVN(t, "daily")}},
+		{Role: role, Privilege: authz.PrivCreate, Target: catalog.SchemaGrantTarget(bVN)},
+		{Role: role, Privilege: authz.PrivAnyTenant, Target: catalog.TenantTypeGrantTarget(bVN, mustVN(t, "ws_id"))},
+		{Role: role, Privilege: authz.PrivSelect, Target: catalog.TableGrantTarget(bVN, mustVN(t, "invoices"))},
+		{Role: role, Privilege: authz.PrivEmit, Target: catalog.StreamGrantTarget(bVN, mustVN(t, "events"))},
+		{Role: role, Privilege: authz.PrivConsume, Target: catalog.ConsumerGrantTarget(bVN, mustVN(t, "worker"))},
+		{Role: role, Privilege: authz.PrivPause, Target: catalog.QueueGrantTarget(bVN, mustVN(t, "jobs"))},
+		{Role: role, Privilege: authz.PrivTrigger, Target: catalog.ScheduleGrantTarget(bVN, mustVN(t, "daily"))},
 	}
 	for _, g := range allGrants {
 		if err := GrantPrivilege(m, g); err != nil {
@@ -252,7 +256,11 @@ func TestSevenKindDropCleansUpGrants(t *testing.T) {
 	// Drop each object individually and confirm its grant disappears while others stay.
 	checkGone := func(idx int, label string) {
 		t.Helper()
-		if _, found, _ := m.Lookup(catalog.GrantKey(allGrants[idx])); found {
+		k, err := catalog.GrantKey(allGrants[idx])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, found, _ := m.Lookup(k); found {
 			t.Errorf("%s: grant still exists after drop", label)
 		}
 	}
@@ -298,14 +306,152 @@ func TestSevenKindDropCleansUpGrants(t *testing.T) {
 	if err := CreateConsumer(m, 3, "s2", "c2", &c2); err != nil {
 		t.Fatal(err)
 	}
-	cg := catalog.GrantRecord{Role: role, Privilege: authz.PrivConsume, Target: catalog.GrantTarget{Kind: catalog.GrantTargetConsumer, Schema: mustVN(t, "s2"), Object: mustVN(t, "c2")}}
+	cg := catalog.GrantRecord{Role: role, Privilege: authz.PrivConsume, Target: catalog.ConsumerGrantTarget(mustVN(t, "s2"), mustVN(t, "c2"))}
 	if err := GrantPrivilege(m, cg); err != nil {
 		t.Fatal(err)
 	}
 	if err := DropStream(m, 3, "ev", "s2.ev", 20, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, _ := m.Lookup(catalog.GrantKey(cg)); found {
+	cgKey, err := catalog.GrantKey(cg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(cgKey); found {
 		t.Fatal("DROP STREAM CASCADE left attached consumer grant behind")
+	}
+}
+
+func TestRenameTableStreamQueueMovesGrants(t *testing.T) {
+	m := newMemTxn()
+	role := mustAuthRole(t, "r")
+	if err := CreateRole(m, role, false); err != nil {
+		t.Fatal(err)
+	}
+	ns := catalog.ObjectID(2)
+	if err := CreateNamespace(m, "billing", &catalog.Namespace{ID: ns}); err != nil {
+		t.Fatal(err)
+	}
+	bVN := mustVN(t, "billing")
+	mustGrantKey := func(g catalog.GrantRecord) []byte {
+		t.Helper()
+		k, err := catalog.GrantKey(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	makeTable := func(id catalog.ObjectID) *catalog.Table {
+		tbl := catalog.NewTable(id)
+		if _, err := tbl.AddColumn("id", types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		return tbl
+	}
+	makeQueue := func(id catalog.ObjectID) *catalog.Queue {
+		return &catalog.Queue{
+			ID:             id,
+			Schema:         catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "p", Type: types.Of(types.Bytes)}}, MaxColumnID: 1},
+			MaxSize:        opt.Some[uint64](catalog.StreamMaxSizeMinBytes),
+			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000},
+		}
+	}
+
+	// TABLE: rename moves grant, DROP cleans moved grant, recreated old name has none.
+	if err := CreateTable(m, ns, "inv", "billing.inv", makeTable(10)); err != nil {
+		t.Fatal(err)
+	}
+	oldTblG := catalog.GrantRecord{Role: role, Privilege: authz.PrivSelect, Target: catalog.TableGrantTarget(bVN, mustVN(t, "inv"))}
+	newTblG := catalog.GrantRecord{Role: role, Privilege: authz.PrivSelect, Target: catalog.TableGrantTarget(bVN, mustVN(t, "invoices"))}
+	if err := GrantPrivilege(m, oldTblG); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameTable(m, ns, "billing", "inv", "invoices", 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(oldTblG)); found {
+		t.Fatal("old table grant remained after RENAME TABLE")
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(newTblG)); !found {
+		t.Fatal("table grant did not move to new name on RENAME TABLE")
+	}
+	if err := CreateTable(m, ns, "inv", "billing.inv", makeTable(11)); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(oldTblG)); found {
+		t.Fatal("recreated table with old name inherited stale grant")
+	}
+	if err := DropTable(m, ns, "invoices", "billing.invoices", 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(newTblG)); found {
+		t.Fatal("renamed table grant remained after DROP TABLE")
+	}
+
+	// STREAM: rename moves grant, DROP cleans moved grant, recreated old name has none.
+	st := catalog.NewStream(20)
+	if err := CreateStream(m, ns, "ev", "billing.ev", st); err != nil {
+		t.Fatal(err)
+	}
+	oldStG := catalog.GrantRecord{Role: role, Privilege: authz.PrivEmit, Target: catalog.StreamGrantTarget(bVN, mustVN(t, "ev"))}
+	newStG := catalog.GrantRecord{Role: role, Privilege: authz.PrivEmit, Target: catalog.StreamGrantTarget(bVN, mustVN(t, "events"))}
+	if err := GrantPrivilege(m, oldStG); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameEvents(m, ns, "ev", "events", "billing.events", st); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(oldStG)); found {
+		t.Fatal("old stream grant remained after RENAME STREAM")
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(newStG)); !found {
+		t.Fatal("stream grant did not move to new name on RENAME STREAM")
+	}
+	if err := CreateStream(m, ns, "ev", "billing.ev", catalog.NewStream(21)); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(oldStG)); found {
+		t.Fatal("recreated stream with old name inherited stale grant")
+	}
+	if err := DropStream(m, ns, "events", "billing.events", 20, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(newStG)); found {
+		t.Fatal("renamed stream grant remained after DROP STREAM")
+	}
+
+	// QUEUE: rename moves grant, DROP cleans moved grant, recreated old name has none.
+	q := makeQueue(30)
+	if err := CreateQueue(m, ns, "q1", "billing.q1", q); err != nil {
+		t.Fatal(err)
+	}
+	oldQG := catalog.GrantRecord{Role: role, Privilege: authz.PrivPause, Target: catalog.QueueGrantTarget(bVN, mustVN(t, "q1"))}
+	newQG := catalog.GrantRecord{Role: role, Privilege: authz.PrivPause, Target: catalog.QueueGrantTarget(bVN, mustVN(t, "q2"))}
+	if err := GrantPrivilege(m, oldQG); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameEvents(m, ns, "q1", "q2", "billing.q2", q); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(oldQG)); found {
+		t.Fatal("old queue grant remained after RENAME QUEUE")
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(newQG)); !found {
+		t.Fatal("queue grant did not move to new name on RENAME QUEUE")
+	}
+	if err := CreateQueue(m, ns, "q1", "billing.q1", makeQueue(31)); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(oldQG)); found {
+		t.Fatal("recreated queue with old name inherited stale grant")
+	}
+	if err := DropQueue(m, ns, "q2", "billing.q2", 30); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := m.Lookup(mustGrantKey(newQG)); found {
+		t.Fatal("renamed queue grant remained after DROP QUEUE")
 	}
 }

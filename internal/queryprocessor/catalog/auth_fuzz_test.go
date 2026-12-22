@@ -44,8 +44,8 @@ func FuzzDecodeRoleRecord(f *testing.F) {
 }
 
 func FuzzDecodeGrantRecord(f *testing.F) {
-	g1 := GrantRecord{Role: mustRole(f, "r"), Privilege: authz.PrivCreateSchema, Target: GrantTarget{Kind: GrantTargetInstance}}
-	g2 := GrantRecord{Role: mustRole(f, "r"), Privilege: authz.PrivSelect, Target: GrantTarget{Kind: GrantTargetTable, Schema: mustValidName(f, "public"), Object: mustValidName(f, "t")}}
+	g1 := GrantRecord{Role: mustRole(f, "r"), Privilege: authz.PrivCreateSchema, Target: InstanceGrantTarget()}
+	g2 := GrantRecord{Role: mustRole(f, "r"), Privilege: authz.PrivSelect, Target: TableGrantTarget(mustValidName(f, "public"), mustValidName(f, "t"))}
 	for _, g := range []GrantRecord{g1, g2} {
 		if b, err := EncodeGrantRecord(g); err == nil {
 			f.Add(b)

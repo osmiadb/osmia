@@ -18,7 +18,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// RoleNestingMaxDepth is the maximum number of inheritance hops between roles.
+// RoleNestingMaxDepth is the maximum number of roles in an inheritance chain.
+// A role with no parent has depth 1.
 const RoleNestingMaxDepth = 32
 
 // AuthValueMaxBytes is the maximum encoded byte size of one auth catalog value
@@ -237,71 +238,228 @@ func grantTargetKindFromMessage(m internalv1.GrantTargetKind) GrantTargetKind {
 	return GrantTargetUnspecified
 }
 
-// GrantTarget identifies the target of a privilege grant.
+// GrantTarget is a sealed, comparable value identifying the target of a
+// privilege grant. Its zero value is invalid (Valid reports false).
 type GrantTarget struct {
-	Kind   GrantTargetKind
-	Schema types.ValidName
-	Object types.ValidName
+	impl grantTargetImpl
+}
+
+type grantTargetImpl interface {
+	acceptGrantTarget(grantTargetVisitor)
+}
+
+type grantTargetVisitor interface {
+	instance()
+	schema(schema types.ValidName)
+	tenantType(schema, object types.ValidName)
+	table(schema, object types.ValidName)
+	stream(schema, object types.ValidName)
+	queue(schema, object types.ValidName)
+	consumer(schema, object types.ValidName)
+	schedule(schema, object types.ValidName)
+}
+
+type instanceGrantTarget struct{}
+type schemaGrantTarget struct{ schema types.ValidName }
+type tenantTypeGrantTarget struct{ schema, object types.ValidName }
+type tableGrantTarget struct{ schema, object types.ValidName }
+type streamGrantTarget struct{ schema, object types.ValidName }
+type queueGrantTarget struct{ schema, object types.ValidName }
+type consumerGrantTarget struct{ schema, object types.ValidName }
+type scheduleGrantTarget struct{ schema, object types.ValidName }
+
+func (instanceGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.instance() }
+func (t schemaGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.schema(t.schema) }
+func (t tenantTypeGrantTarget) acceptGrantTarget(v grantTargetVisitor) {
+	v.tenantType(t.schema, t.object)
+}
+func (t tableGrantTarget) acceptGrantTarget(v grantTargetVisitor)    { v.table(t.schema, t.object) }
+func (t streamGrantTarget) acceptGrantTarget(v grantTargetVisitor)   { v.stream(t.schema, t.object) }
+func (t queueGrantTarget) acceptGrantTarget(v grantTargetVisitor)    { v.queue(t.schema, t.object) }
+func (t consumerGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.consumer(t.schema, t.object) }
+func (t scheduleGrantTarget) acceptGrantTarget(v grantTargetVisitor) { v.schedule(t.schema, t.object) }
+
+// GrantTargetCases handles every GrantTarget variant.
+//
+//exhaustruct:enforce
+type GrantTargetCases[R any] struct {
+	Instance   func() R
+	Schema     func(schema types.ValidName) R
+	TenantType func(schema, object types.ValidName) R
+	Table      func(schema, object types.ValidName) R
+	Stream     func(schema, object types.ValidName) R
+	Queue      func(schema, object types.ValidName) R
+	Consumer   func(schema, object types.ValidName) R
+	Schedule   func(schema, object types.ValidName) R
+}
+
+type grantTargetMatcher[R any] struct {
+	cases GrantTargetCases[R]
+	out   R
+}
+
+func (m *grantTargetMatcher[R]) instance()                       { m.out = m.cases.Instance() }
+func (m *grantTargetMatcher[R]) schema(s types.ValidName)        { m.out = m.cases.Schema(s) }
+func (m *grantTargetMatcher[R]) tenantType(s, o types.ValidName) { m.out = m.cases.TenantType(s, o) }
+func (m *grantTargetMatcher[R]) table(s, o types.ValidName)      { m.out = m.cases.Table(s, o) }
+func (m *grantTargetMatcher[R]) stream(s, o types.ValidName)     { m.out = m.cases.Stream(s, o) }
+func (m *grantTargetMatcher[R]) queue(s, o types.ValidName)      { m.out = m.cases.Queue(s, o) }
+func (m *grantTargetMatcher[R]) consumer(s, o types.ValidName)   { m.out = m.cases.Consumer(s, o) }
+func (m *grantTargetMatcher[R]) schedule(s, o types.ValidName)   { m.out = m.cases.Schedule(s, o) }
+
+func validGrantSchema(schema types.ValidName) bool {
+	return schema != (types.ValidName{}) && types.CheckName("schema", schema.String()) == nil
+}
+
+func validGrantObject(schema, object types.ValidName) bool {
+	return validGrantSchema(schema) && object != (types.ValidName{}) && types.CheckName("object", object.String()) == nil
+}
+
+// InstanceGrantTarget returns the instance-wide GrantTarget.
+func InstanceGrantTarget() GrantTarget { return GrantTarget{impl: instanceGrantTarget{}} }
+
+// SchemaGrantTarget returns a GrantTarget for schema, or zero if invalid.
+func SchemaGrantTarget(schema types.ValidName) GrantTarget {
+	if !validGrantSchema(schema) {
+		return GrantTarget{}
+	}
+	return GrantTarget{impl: schemaGrantTarget{schema: schema}}
+}
+
+// TenantTypeGrantTarget returns a GrantTarget for tenant type schema.object, or zero if invalid.
+func TenantTypeGrantTarget(schema, object types.ValidName) GrantTarget {
+	if !validGrantObject(schema, object) {
+		return GrantTarget{}
+	}
+	return GrantTarget{impl: tenantTypeGrantTarget{schema: schema, object: object}}
+}
+
+// TableGrantTarget returns a GrantTarget for table schema.object, or zero if invalid.
+func TableGrantTarget(schema, object types.ValidName) GrantTarget {
+	if !validGrantObject(schema, object) {
+		return GrantTarget{}
+	}
+	return GrantTarget{impl: tableGrantTarget{schema: schema, object: object}}
+}
+
+// StreamGrantTarget returns a GrantTarget for stream schema.object, or zero if invalid.
+func StreamGrantTarget(schema, object types.ValidName) GrantTarget {
+	if !validGrantObject(schema, object) {
+		return GrantTarget{}
+	}
+	return GrantTarget{impl: streamGrantTarget{schema: schema, object: object}}
+}
+
+// QueueGrantTarget returns a GrantTarget for queue schema.object, or zero if invalid.
+func QueueGrantTarget(schema, object types.ValidName) GrantTarget {
+	if !validGrantObject(schema, object) {
+		return GrantTarget{}
+	}
+	return GrantTarget{impl: queueGrantTarget{schema: schema, object: object}}
+}
+
+// ConsumerGrantTarget returns a GrantTarget for consumer schema.object, or zero if invalid.
+func ConsumerGrantTarget(schema, object types.ValidName) GrantTarget {
+	if !validGrantObject(schema, object) {
+		return GrantTarget{}
+	}
+	return GrantTarget{impl: consumerGrantTarget{schema: schema, object: object}}
+}
+
+// ScheduleGrantTarget returns a GrantTarget for schedule schema.object, or zero if invalid.
+func ScheduleGrantTarget(schema, object types.ValidName) GrantTarget {
+	if !validGrantObject(schema, object) {
+		return GrantTarget{}
+	}
+	return GrantTarget{impl: scheduleGrantTarget{schema: schema, object: object}}
+}
+
+// ObjectGrantTarget builds the GrantTarget for a schema-scoped object kind.
+func ObjectGrantTarget(kind GrantTargetKind, schema, object types.ValidName) (GrantTarget, bool) {
+	var t GrantTarget
+	switch kind {
+	case GrantTargetTenantType:
+		t = TenantTypeGrantTarget(schema, object)
+	case GrantTargetTable:
+		t = TableGrantTarget(schema, object)
+	case GrantTargetStream:
+		t = StreamGrantTarget(schema, object)
+	case GrantTargetQueue:
+		t = QueueGrantTarget(schema, object)
+	case GrantTargetConsumer:
+		t = ConsumerGrantTarget(schema, object)
+	case GrantTargetSchedule:
+		t = ScheduleGrantTarget(schema, object)
+	case GrantTargetUnspecified, GrantTargetInstance, GrantTargetSchema:
+		return GrantTarget{}, false
+	}
+	return t, t.Valid()
+}
+
+// Valid reports whether t is a constructed GrantTarget.
+func (t GrantTarget) Valid() bool { return t.impl != nil }
+
+// Match dispatches exhaustively over t. Calling Match on a zero GrantTarget panics.
+func (t GrantTarget) Match[R any](cases GrantTargetCases[R]) R {
+	m := &grantTargetMatcher[R]{cases: cases}
+	t.impl.acceptGrantTarget(m)
+	return m.out
+}
+
+// Kind returns the GrantTargetKind of t, or GrantTargetUnspecified if invalid.
+func (t GrantTarget) Kind() GrantTargetKind {
+	if !t.Valid() {
+		return GrantTargetUnspecified
+	}
+	return t.Match(GrantTargetCases[GrantTargetKind]{
+		Instance:   func() GrantTargetKind { return GrantTargetInstance },
+		Schema:     func(types.ValidName) GrantTargetKind { return GrantTargetSchema },
+		TenantType: func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetTenantType },
+		Table:      func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetTable },
+		Stream:     func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetStream },
+		Queue:      func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetQueue },
+		Consumer:   func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetConsumer },
+		Schedule:   func(types.ValidName, types.ValidName) GrantTargetKind { return GrantTargetSchedule },
+	})
 }
 
 // Locator returns the canonical target locator string: empty for instance,
 // schema name for schema, and schema.object for schema-scoped objects.
 func (t GrantTarget) Locator() string {
-	switch t.Kind {
-	case GrantTargetInstance:
+	if !t.Valid() {
 		return ""
-	case GrantTargetSchema:
-		return t.Schema.String()
-	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule:
-		return t.Schema.String() + "." + t.Object.String()
-	case GrantTargetUnspecified:
 	}
-	return ""
-}
-
-func (t GrantTarget) validate() error {
-	switch t.Kind {
-	case GrantTargetInstance:
-		if t.Schema != (types.ValidName{}) || t.Object != (types.ValidName{}) {
-			return errors.New("instance grant target must not carry schema or object name")
-		}
-		return nil
-	case GrantTargetSchema:
-		if t.Schema == (types.ValidName{}) || t.Object != (types.ValidName{}) {
-			return errors.New("schema grant target requires a schema name and no object name")
-		}
-		if err := types.CheckName("schema", t.Schema.String()); err != nil {
-			return err
-		}
-		return nil
-	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule:
-		if t.Schema == (types.ValidName{}) || t.Object == (types.ValidName{}) {
-			return fmt.Errorf("%s grant target requires schema and object names", t.Kind)
-		}
-		if err := types.CheckName("schema", t.Schema.String()); err != nil {
-			return err
-		}
-		if err := types.CheckName("object", t.Object.String()); err != nil {
-			return err
-		}
-		return nil
-	case GrantTargetUnspecified:
-	}
-	return fmt.Errorf("unknown grant target kind %d", uint8(t.Kind))
+	obj := func(s, o types.ValidName) string { return s.String() + "." + o.String() }
+	return t.Match(GrantTargetCases[string]{
+		Instance:   func() string { return "" },
+		Schema:     func(s types.ValidName) string { return s.String() },
+		TenantType: obj,
+		Table:      obj,
+		Stream:     obj,
+		Queue:      obj,
+		Consumer:   obj,
+		Schedule:   obj,
+	})
 }
 
 // Ident returns a validated dberr.Ident for t.
 func (t GrantTarget) Ident() dberr.Ident {
-	switch t.Kind {
-	case GrantTargetInstance:
+	if !t.Valid() {
 		return dberr.Ident{}
-	case GrantTargetSchema:
-		return dberr.IdentOf(t.Schema)
-	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule:
-		return dberr.Qualified(dberr.IdentOf(t.Schema), dberr.IdentOf(t.Object))
-	case GrantTargetUnspecified:
 	}
-	return dberr.Ident{}
+	obj := func(s, o types.ValidName) dberr.Ident {
+		return dberr.Qualified(dberr.IdentOf(s), dberr.IdentOf(o))
+	}
+	return t.Match(GrantTargetCases[dberr.Ident]{
+		Instance:   func() dberr.Ident { return dberr.Ident{} },
+		Schema:     func(s types.ValidName) dberr.Ident { return dberr.IdentOf(s) },
+		TenantType: obj,
+		Table:      obj,
+		Stream:     obj,
+		Queue:      obj,
+		Consumer:   obj,
+		Schedule:   obj,
+	})
 }
 
 // GrantRecord is the value of a grant key (0x0e).
@@ -318,15 +476,35 @@ func (g GrantRecord) validate() error {
 	if !g.Privilege.Valid() {
 		return fmt.Errorf("grant record has unknown privilege %d", uint8(g.Privilege))
 	}
-	if err := g.Target.validate(); err != nil {
-		return err
+	if !g.Target.Valid() {
+		return errors.New("grant record has invalid target")
 	}
-	if !PrivilegeAllowedOn(g.Privilege, g.Target.Kind) {
+	kind := g.Target.Kind()
+	if !PrivilegeAllowedOn(g.Privilege, kind) {
 		name, _ := PrivilegeName(g.Privilege)
-		return fmt.Errorf("privilege %s is not valid on %s", name, g.Target.Kind)
+		return fmt.Errorf("privilege %s is not valid on %s", name, kind)
 	}
 	return nil
 }
+
+// TokenExpiry is the sealed set of updates ALTER TOKEN may apply to
+// expires_at.
+type TokenExpiry interface {
+	tokenExpiry()
+}
+
+// TokenExpiryKeep leaves expires_at unmodified.
+type TokenExpiryKeep struct{}
+
+// TokenExpiryClear clears expires_at to NULL.
+type TokenExpiryClear struct{}
+
+// TokenExpirySet updates expires_at to At.
+type TokenExpirySet struct{ At time.Time }
+
+func (TokenExpiryKeep) tokenExpiry()  {}
+func (TokenExpiryClear) tokenExpiry() {}
+func (TokenExpirySet) tokenExpiry()   {}
 
 // TokenRecord is the value of a token key (0x0f).
 type TokenRecord struct {
@@ -464,19 +642,25 @@ func DecodeRoleKey(key []byte) (authz.RoleName, error) {
 }
 
 // GrantKey returns the key (0x0e || role || 0x00 || kind || locator || 0x00 || priv)
-// for g.
-func GrantKey(g GrantRecord) []byte {
-	priv, _ := PrivilegeName(g.Privilege)
+// for g. It returns an error when g is invalid.
+func GrantKey(g GrantRecord) ([]byte, error) {
+	if err := g.validate(); err != nil {
+		return nil, fmt.Errorf("build grant key: %w", err)
+	}
+	priv, ok := PrivilegeName(g.Privilege)
+	if !ok {
+		return nil, fmt.Errorf("build grant key: unknown privilege %d", uint8(g.Privilege))
+	}
 	locator := g.Target.Locator()
 	tag := keys.Grant.Tag()
 	out := make([]byte, 0, len(tag)+len(g.Role.String())+1+1+len(locator)+1+len(priv))
 	out = append(out, tag...)
 	out = append(out, g.Role.String()...)
 	out = append(out, 0)
-	out = append(out, byte(g.Target.Kind))
+	out = append(out, byte(g.Target.Kind()))
 	out = append(out, locator...)
 	out = append(out, 0)
-	return append(out, priv...)
+	return append(out, priv...), nil
 }
 
 // GrantRoleSpan returns the key span covering all grants held directly by role.
@@ -544,13 +728,13 @@ func parseGrantTarget(kind GrantTargetKind, locator string) (GrantTarget, error)
 		if locator != "" {
 			return GrantTarget{}, errors.New("instance grant target must have empty locator")
 		}
-		return GrantTarget{Kind: GrantTargetInstance}, nil
+		return InstanceGrantTarget(), nil
 	case GrantTargetSchema:
 		sn, err := types.ParseName("schema", locator)
 		if err != nil {
 			return GrantTarget{}, err
 		}
-		return GrantTarget{Kind: GrantTargetSchema, Schema: sn}, nil
+		return SchemaGrantTarget(sn), nil
 	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule:
 		s, o, ok := strings.Cut(locator, ".")
 		if !ok {
@@ -564,7 +748,11 @@ func parseGrantTarget(kind GrantTargetKind, locator string) (GrantTarget, error)
 		if err != nil {
 			return GrantTarget{}, err
 		}
-		return GrantTarget{Kind: kind, Schema: sn, Object: on}, nil
+		target, ok := ObjectGrantTarget(kind, sn, on)
+		if !ok {
+			return GrantTarget{}, fmt.Errorf("invalid %s grant target", kind)
+		}
+		return target, nil
 	case GrantTargetUnspecified:
 	}
 	return GrantTarget{}, fmt.Errorf("unknown grant target kind %d", uint8(kind))
@@ -660,13 +848,35 @@ func EncodeGrantRecord(g GrantRecord) ([]byte, error) {
 	if err := g.validate(); err != nil {
 		return nil, fmt.Errorf("encode grant record: %w", err)
 	}
-	priv, _ := PrivilegeName(g.Privilege)
+	priv, ok := PrivilegeName(g.Privilege)
+	if !ok {
+		return nil, fmt.Errorf("encode grant record: unknown privilege %d", uint8(g.Privilege))
+	}
+	type wireTarget struct {
+		kind           GrantTargetKind
+		schema, object string
+	}
+	obj := func(k GrantTargetKind) func(s, o types.ValidName) wireTarget {
+		return func(s, o types.ValidName) wireTarget {
+			return wireTarget{kind: k, schema: s.String(), object: o.String()}
+		}
+	}
+	wt := g.Target.Match(GrantTargetCases[wireTarget]{
+		Instance:   func() wireTarget { return wireTarget{kind: GrantTargetInstance} },
+		Schema:     func(s types.ValidName) wireTarget { return wireTarget{kind: GrantTargetSchema, schema: s.String()} },
+		TenantType: obj(GrantTargetTenantType),
+		Table:      obj(GrantTargetTable),
+		Stream:     obj(GrantTargetStream),
+		Queue:      obj(GrantTargetQueue),
+		Consumer:   obj(GrantTargetConsumer),
+		Schedule:   obj(GrantTargetSchedule),
+	})
 	b, err := marshal(&internalv1.GrantRecord{
 		RoleName:   g.Role.String(),
 		Privilege:  priv,
-		TargetKind: grantTargetKindMessage(g.Target.Kind),
-		SchemaName: g.Target.Schema.String(),
-		ObjectName: g.Target.Object.String(),
+		TargetKind: grantTargetKindMessage(wt.kind),
+		SchemaName: wt.schema,
+		ObjectName: wt.object,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode grant record: %w", err)
@@ -696,23 +906,43 @@ func DecodeGrantRecord(value []byte) (GrantRecord, error) {
 		return GrantRecord{}, errors.New("decode grant record: unknown privilege")
 	}
 	kind := grantTargetKindFromMessage(msg.GetTargetKind())
-	var schema, object types.ValidName
-	if s := msg.GetSchemaName(); s != "" {
-		schema, err = types.ParseName("schema", s)
+	rawSchema, rawObject := msg.GetSchemaName(), msg.GetObjectName()
+	var target GrantTarget
+	switch kind {
+	case GrantTargetInstance:
+		if rawSchema != "" || rawObject != "" {
+			return GrantRecord{}, errors.New("decode grant record: instance grant target must not carry schema or object name")
+		}
+		target = InstanceGrantTarget()
+	case GrantTargetSchema:
+		if rawObject != "" {
+			return GrantRecord{}, errors.New("decode grant record: schema grant target must not carry object name")
+		}
+		schema, err := types.ParseName("schema", rawSchema)
 		if err != nil {
 			return GrantRecord{}, fmt.Errorf("decode grant record: %w", err)
 		}
-	}
-	if o := msg.GetObjectName(); o != "" {
-		object, err = types.ParseName("object", o)
+		target = SchemaGrantTarget(schema)
+	case GrantTargetTenantType, GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule:
+		schema, err := types.ParseName("schema", rawSchema)
 		if err != nil {
 			return GrantRecord{}, fmt.Errorf("decode grant record: %w", err)
 		}
+		object, err := types.ParseName("object", rawObject)
+		if err != nil {
+			return GrantRecord{}, fmt.Errorf("decode grant record: %w", err)
+		}
+		target, ok = ObjectGrantTarget(kind, schema, object)
+		if !ok {
+			return GrantRecord{}, fmt.Errorf("decode grant record: invalid %s grant target", kind)
+		}
+	case GrantTargetUnspecified:
+		return GrantRecord{}, fmt.Errorf("decode grant record: unknown grant target kind %d", uint8(kind))
 	}
 	g := GrantRecord{
 		Role:      role,
 		Privilege: priv,
-		Target:    GrantTarget{Kind: kind, Schema: schema, Object: object},
+		Target:    target,
 	}
 	if err := g.validate(); err != nil {
 		return GrantRecord{}, fmt.Errorf("decode grant record: %w", err)

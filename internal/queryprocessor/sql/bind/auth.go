@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -58,31 +59,12 @@ type CreateToken struct {
 	IfNotExists bool
 }
 
-// TokenExpiryUpdate is the sealed set of updates ALTER TOKEN may apply to
-// expires_at. Nil and TokenExpiryKeep leave expires_at unmodified.
-type TokenExpiryUpdate interface {
-	tokenExpiryUpdate()
-}
-
-// TokenExpiryKeep leaves expires_at unmodified.
-type TokenExpiryKeep struct{}
-
-// TokenExpiryClear clears expires_at to NULL.
-type TokenExpiryClear struct{}
-
-// TokenExpirySet sets expires_at to At.
-type TokenExpirySet struct{ At time.Time }
-
-func (TokenExpiryKeep) tokenExpiryUpdate()  {}
-func (TokenExpiryClear) tokenExpiryUpdate() {}
-func (TokenExpirySet) tokenExpiryUpdate()   {}
-
 // AlterToken is a bound ALTER TOKEN statement.
 type AlterToken struct {
 	Name   authz.TokenName
 	Role   opt.Val[authz.RoleName]
 	Digest opt.Val[authz.TokenDigest]
-	Expiry TokenExpiryUpdate
+	Expiry catalog.TokenExpiry
 }
 
 // DropToken is a bound DROP TOKEN statement.
@@ -128,12 +110,13 @@ func (b ddlBinder) bindDropRole(s *syntax.DropRole) (Statement, error) {
 }
 
 func (b ddlBinder) bindGrant(s *syntax.Grant) (Statement, error) {
-	if s.RoleGrant {
-		member, err := authz.ParseRoleName(s.Member.Name)
+	switch spec := s.Spec.(type) {
+	case *syntax.RoleGrantSpec:
+		member, err := authz.ParseRoleName(spec.Member.Name)
 		if err != nil {
 			return nil, err
 		}
-		to, err := authz.ParseRoleName(s.Role.Name)
+		to, err := authz.ParseRoleName(spec.Role.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -141,21 +124,25 @@ func (b ddlBinder) bindGrant(s *syntax.Grant) (Statement, error) {
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the built-in role %s cannot be modified", dberr.IdentOf(to)))
 		}
 		return &GrantRole{Member: member, To: to}, nil
-	}
-	grants, err := b.bindGrantPrivileges(s.GrantSpec)
-	if err != nil {
-		return nil, err
-	}
-	return &GrantPrivileges{Grants: grants}, nil
-}
-
-func (b ddlBinder) bindRevoke(s *syntax.Revoke) (Statement, error) {
-	if s.RoleGrant {
-		member, err := authz.ParseRoleName(s.Member.Name)
+	case *syntax.PrivilegeGrantSpec:
+		grants, err := b.bindGrantPrivileges(spec)
 		if err != nil {
 			return nil, err
 		}
-		from, err := authz.ParseRoleName(s.Role.Name)
+		return &GrantPrivileges{Grants: grants}, nil
+	default:
+		return nil, fmt.Errorf("bind grant: unexpected grant spec %T", spec)
+	}
+}
+
+func (b ddlBinder) bindRevoke(s *syntax.Revoke) (Statement, error) {
+	switch spec := s.Spec.(type) {
+	case *syntax.RoleGrantSpec:
+		member, err := authz.ParseRoleName(spec.Member.Name)
+		if err != nil {
+			return nil, err
+		}
+		from, err := authz.ParseRoleName(spec.Role.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -163,15 +150,18 @@ func (b ddlBinder) bindRevoke(s *syntax.Revoke) (Statement, error) {
 			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the built-in role %s cannot be modified", dberr.IdentOf(from)))
 		}
 		return &RevokeRole{Member: member, From: from}, nil
+	case *syntax.PrivilegeGrantSpec:
+		grants, err := b.bindGrantPrivileges(spec)
+		if err != nil {
+			return nil, err
+		}
+		return &RevokePrivileges{Grants: grants}, nil
+	default:
+		return nil, fmt.Errorf("bind revoke: unexpected grant spec %T", spec)
 	}
-	grants, err := b.bindGrantPrivileges(s.GrantSpec)
-	if err != nil {
-		return nil, err
-	}
-	return &RevokePrivileges{Grants: grants}, nil
 }
 
-func (b ddlBinder) bindGrantPrivileges(spec syntax.GrantSpec) ([]catalog.GrantRecord, error) {
+func (b ddlBinder) bindGrantPrivileges(spec *syntax.PrivilegeGrantSpec) ([]catalog.GrantRecord, error) {
 	role, err := authz.ParseRoleName(spec.Role.Name)
 	if err != nil {
 		return nil, err
@@ -179,7 +169,7 @@ func (b ddlBinder) bindGrantPrivileges(spec syntax.GrantSpec) ([]catalog.GrantRe
 	if role.IsBuiltin() {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the built-in role %s cannot be modified", dberr.IdentOf(role)))
 	}
-	target, isSystemView, err := b.resolveGrantTarget(spec.TargetKind, spec.Target)
+	target, isSystemView, err := b.resolveGrantTarget(spec.Target)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +182,7 @@ func (b ddlBinder) bindGrantPrivileges(spec syntax.GrantSpec) ([]catalog.GrantRe
 		if isSystemView && priv != authz.PrivSelect {
 			return nil, dberr.New(reasons.InvalidRequest, "only SELECT privilege may be granted or revoked on a system view")
 		}
-		if !catalog.PrivilegeAllowedOn(priv, target.Kind) {
+		if !catalog.PrivilegeAllowedOn(priv, target.Kind()) {
 			return nil, dberr.New(reasons.InvalidRequest, "the privilege is not valid for the target object kind")
 		}
 		grants = append(grants, catalog.GrantRecord{
@@ -204,96 +194,96 @@ func (b ddlBinder) bindGrantPrivileges(spec syntax.GrantSpec) ([]catalog.GrantRe
 	return grants, nil
 }
 
-func (b ddlBinder) resolveGrantTarget(kind syntax.GrantTargetKind, name *syntax.ObjectName) (target catalog.GrantTarget, isSystemView bool, err error) {
+func (b ddlBinder) resolveGrantTarget(raw syntax.GrantTarget) (target catalog.GrantTarget, isSystemView bool, err error) {
 	c := b.s.cfg.catalog.Reads
-	switch kind {
-	case syntax.GrantTargetNone:
-		return catalog.GrantTarget{Kind: catalog.GrantTargetInstance}, false, nil
-	case syntax.GrantTargetSchema:
-		if name.Name.Name == catalog.SystemName {
+	switch t := raw.(type) {
+	case syntax.InstanceGrantTarget:
+		return catalog.InstanceGrantTarget(), false, nil
+	case syntax.SchemaGrantTarget:
+		if t.Name.Name == catalog.SystemName {
 			return catalog.GrantTarget{}, false, dberr.New(reasons.InvalidRequest, "privileges cannot be granted or revoked on the system schema")
 		}
-		if _, _, err := namespace(name.Name, c); err != nil {
+		if _, _, err := namespace(t.Name, c); err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		sn, err := types.ParseName("schema", name.Name.Name)
+		sn, err := types.ParseName("schema", t.Name.Name)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		return catalog.GrantTarget{Kind: catalog.GrantTargetSchema, Schema: sn}, false, nil
-	case syntax.GrantTargetTenantType:
-		nt, _, nsName, err := nominalTypeDesc(name, c)
+		return catalog.SchemaGrantTarget(sn), false, nil
+	case syntax.TenantTypeGrantTarget:
+		nt, _, nsName, err := nominalTypeDesc(t.Name, c)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
 		if !nt.IsTenant {
 			return catalog.GrantTarget{}, false, dberr.New(reasons.InvalidRequest, "ON TENANT TYPE requires a tenant type")
 		}
-		sn, on, err := parseGrantNames(nsName, name.Name.Name)
+		sn, on, err := parseGrantNames(nsName, t.Name.Name.Name)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		return catalog.GrantTarget{Kind: catalog.GrantTargetTenantType, Schema: sn, Object: on}, false, nil
-	case syntax.GrantTargetTable:
-		if name.Schema != nil && name.Schema.Name == catalog.SystemName {
-			if _, ok := systemviews.Lookup(name.Name.Name); !ok {
-				return catalog.GrantTarget{}, false, catalog.NotFound(catalog.ObjectTable, dberr.Qualified(schemaIdent(name.Schema), dberr.IdentOf(name.Name)))
+		return catalog.TenantTypeGrantTarget(sn, on), false, nil
+	case syntax.TableGrantTarget:
+		if t.Name.Schema != nil && t.Name.Schema.Name == catalog.SystemName {
+			if _, ok := systemviews.Lookup(t.Name.Name.Name); !ok {
+				return catalog.GrantTarget{}, false, catalog.NotFound(catalog.ObjectTable, dberr.Qualified(schemaIdent(t.Name.Schema), dberr.IdentOf(t.Name.Name)))
 			}
-			sn, on, err := parseGrantNames(catalog.SystemName, name.Name.Name)
+			sn, on, err := parseGrantNames(catalog.SystemName, t.Name.Name.Name)
 			if err != nil {
 				return catalog.GrantTarget{}, false, err
 			}
-			return catalog.GrantTarget{Kind: catalog.GrantTargetTable, Schema: sn, Object: on}, true, nil
+			return catalog.TableGrantTarget(sn, on), true, nil
 		}
-		_, nsName, err := table(name, c)
+		_, nsName, err := table(t.Name, c)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		sn, on, err := parseGrantNames(nsName, name.Name.Name)
+		sn, on, err := parseGrantNames(nsName, t.Name.Name.Name)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		return catalog.GrantTarget{Kind: catalog.GrantTargetTable, Schema: sn, Object: on}, false, nil
-	case syntax.GrantTargetStream:
-		_, nsName, err := stream(name, c)
+		return catalog.TableGrantTarget(sn, on), false, nil
+	case syntax.StreamGrantTarget:
+		_, nsName, err := stream(t.Name, c)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		sn, on, err := parseGrantNames(nsName, name.Name.Name)
+		sn, on, err := parseGrantNames(nsName, t.Name.Name.Name)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		return catalog.GrantTarget{Kind: catalog.GrantTargetStream, Schema: sn, Object: on}, false, nil
-	case syntax.GrantTargetQueue:
-		_, nsName, err := queue(name, c)
+		return catalog.StreamGrantTarget(sn, on), false, nil
+	case syntax.QueueGrantTarget:
+		_, nsName, err := queue(t.Name, c)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		sn, on, err := parseGrantNames(nsName, name.Name.Name)
+		sn, on, err := parseGrantNames(nsName, t.Name.Name.Name)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		return catalog.GrantTarget{Kind: catalog.GrantTargetQueue, Schema: sn, Object: on}, false, nil
-	case syntax.GrantTargetConsumer:
-		_, _, nsName, err := consumer(name, c)
+		return catalog.QueueGrantTarget(sn, on), false, nil
+	case syntax.ConsumerGrantTarget:
+		_, _, nsName, err := consumer(t.Name, c)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		sn, on, err := parseGrantNames(nsName, name.Name.Name)
+		sn, on, err := parseGrantNames(nsName, t.Name.Name.Name)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		return catalog.GrantTarget{Kind: catalog.GrantTargetConsumer, Schema: sn, Object: on}, false, nil
-	case syntax.GrantTargetSchedule:
-		_, _, nsName, err := schedule(name, c)
+		return catalog.ConsumerGrantTarget(sn, on), false, nil
+	case syntax.ScheduleGrantTarget:
+		_, _, nsName, err := schedule(t.Name, c)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		sn, on, err := parseGrantNames(nsName, name.Name.Name)
+		sn, on, err := parseGrantNames(nsName, t.Name.Name.Name)
 		if err != nil {
 			return catalog.GrantTarget{}, false, err
 		}
-		return catalog.GrantTarget{Kind: catalog.GrantTargetSchedule, Schema: sn, Object: on}, false, nil
+		return catalog.ScheduleGrantTarget(sn, on), false, nil
 	}
 	return catalog.GrantTarget{}, false, dberr.New(reasons.InvalidRequest, "unsupported GRANT or REVOKE target kind")
 }
@@ -355,7 +345,7 @@ func (b ddlBinder) bindAlterToken(s *syntax.AlterToken) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &AlterToken{Name: name}
+	out := &AlterToken{Name: name, Expiry: catalog.TokenExpiryKeep{}}
 	if v, ok := vals["role"]; ok {
 		role, err := authz.ParseRoleName(v.Text)
 		if err != nil {
@@ -372,9 +362,9 @@ func (b ddlBinder) bindAlterToken(s *syntax.AlterToken) (Statement, error) {
 	}
 	if v, ok := vals["expires_at"]; ok {
 		if v.Null {
-			out.Expiry = TokenExpiryClear{}
+			out.Expiry = catalog.TokenExpiryClear{}
 		} else {
-			out.Expiry = TokenExpirySet{At: ids.EpochMicros(v.Timestamp.Micros()).Time()}
+			out.Expiry = catalog.TokenExpirySet{At: ids.EpochMicros(v.Timestamp.Micros()).Time()}
 		}
 	}
 	return out, nil

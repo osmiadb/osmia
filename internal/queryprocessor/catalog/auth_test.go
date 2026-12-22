@@ -58,17 +58,20 @@ func TestAuthKeysAndRecordsRoundTrip(t *testing.T) {
 	}
 
 	grants := []GrantRecord{
-		{Role: role, Privilege: authz.PrivCreateSchema, Target: GrantTarget{Kind: GrantTargetInstance}},
-		{Role: role, Privilege: authz.PrivAll, Target: GrantTarget{Kind: GrantTargetSchema, Schema: mustValidName(t, "billing")}},
-		{Role: role, Privilege: authz.PrivCrossTenantSelect, Target: GrantTarget{Kind: GrantTargetTenantType, Schema: mustValidName(t, "billing"), Object: mustValidName(t, "workspace_id")}},
-		{Role: role, Privilege: authz.PrivSelect, Target: GrantTarget{Kind: GrantTargetTable, Schema: mustValidName(t, "billing"), Object: mustValidName(t, "invoices")}},
-		{Role: role, Privilege: authz.PrivEmitAsync, Target: GrantTarget{Kind: GrantTargetStream, Schema: mustValidName(t, "billing"), Object: mustValidName(t, "events")}},
-		{Role: role, Privilege: authz.PrivRedrive, Target: GrantTarget{Kind: GrantTargetQueue, Schema: mustValidName(t, "billing"), Object: mustValidName(t, "jobs")}},
-		{Role: role, Privilege: authz.PrivSeek, Target: GrantTarget{Kind: GrantTargetConsumer, Schema: mustValidName(t, "billing"), Object: mustValidName(t, "worker")}},
-		{Role: role, Privilege: authz.PrivTrigger, Target: GrantTarget{Kind: GrantTargetSchedule, Schema: mustValidName(t, "billing"), Object: mustValidName(t, "daily")}},
+		{Role: role, Privilege: authz.PrivCreateSchema, Target: InstanceGrantTarget()},
+		{Role: role, Privilege: authz.PrivAll, Target: SchemaGrantTarget(mustValidName(t, "billing"))},
+		{Role: role, Privilege: authz.PrivCrossTenantSelect, Target: TenantTypeGrantTarget(mustValidName(t, "billing"), mustValidName(t, "workspace_id"))},
+		{Role: role, Privilege: authz.PrivSelect, Target: TableGrantTarget(mustValidName(t, "billing"), mustValidName(t, "invoices"))},
+		{Role: role, Privilege: authz.PrivEmitAsync, Target: StreamGrantTarget(mustValidName(t, "billing"), mustValidName(t, "events"))},
+		{Role: role, Privilege: authz.PrivRedrive, Target: QueueGrantTarget(mustValidName(t, "billing"), mustValidName(t, "jobs"))},
+		{Role: role, Privilege: authz.PrivSeek, Target: ConsumerGrantTarget(mustValidName(t, "billing"), mustValidName(t, "worker"))},
+		{Role: role, Privilege: authz.PrivTrigger, Target: ScheduleGrantTarget(mustValidName(t, "billing"), mustValidName(t, "daily"))},
 	}
 	for _, g := range grants {
-		gk := GrantKey(g)
+		gk, err := GrantKey(g)
+		if err != nil {
+			t.Fatalf("GrantKey(%+v): %v", g, err)
+		}
 		gotG, err := DecodeGrantKey(gk)
 		if err != nil || gotG != g {
 			t.Errorf("DecodeGrantKey(%+v) = (%+v, %v)", g, gotG, err)
@@ -81,6 +84,12 @@ func TestAuthKeysAndRecordsRoundTrip(t *testing.T) {
 		if err != nil || gotGR != g {
 			t.Errorf("DecodeGrantRecord(%+v) = (%+v, %v)", g, gotGR, err)
 		}
+	}
+	if _, err := GrantKey(GrantRecord{}); err == nil {
+		t.Error("expected GrantKey(GrantRecord{}) to return an error")
+	}
+	if _, err := GrantKey(GrantRecord{Role: role, Privilege: authz.PrivAnyTenant, Target: TableGrantTarget(mustValidName(t, "billing"), mustValidName(t, "invoices"))}); err == nil {
+		t.Error("expected GrantKey with mismatched privilege/target to return an error")
 	}
 
 	digest := authz.NewTokenDigest(sha256.Sum256([]byte("test-token-bytes")))
@@ -147,11 +156,11 @@ func TestAuthSnapshotPrivilegesAndScanBytes(t *testing.T) {
 	wsType := mustValidName(t, "workspace_id")
 	sysTables := mustValidName(t, "tables")
 
-	schemaAll := GrantRecord{Role: parent, Privilege: authz.PrivAll, Target: GrantTarget{Kind: GrantTargetSchema, Schema: billingSchema}}
-	ttGrant := GrantRecord{Role: parent, Privilege: authz.PrivAnyTenant, Target: GrantTarget{Kind: GrantTargetTenantType, Schema: billingSchema, Object: wsType}}
-	sysGrant := GrantRecord{Role: parent, Privilege: authz.PrivSelect, Target: GrantTarget{Kind: GrantTargetTable, Schema: mustValidName(t, SystemName), Object: sysTables}}
+	schemaAll := GrantRecord{Role: parent, Privilege: authz.PrivAll, Target: SchemaGrantTarget(billingSchema)}
+	ttGrant := GrantRecord{Role: parent, Privilege: authz.PrivAnyTenant, Target: TenantTypeGrantTarget(billingSchema, wsType)}
+	sysGrant := GrantRecord{Role: parent, Privilege: authz.PrivSelect, Target: TableGrantTarget(mustValidName(t, SystemName), sysTables)}
 	for _, g := range []GrantRecord{schemaAll, ttGrant, sysGrant} {
-		put(GrantKey(g), mustEnc(EncodeGrantRecord(g)))
+		put(mustEnc(GrantKey(g)), mustEnc(EncodeGrantRecord(g)))
 	}
 
 	digest := authz.NewTokenDigest(sha256.Sum256([]byte("tok")))
@@ -202,13 +211,25 @@ func TestAuthSnapshotPrivilegesAndScanBytes(t *testing.T) {
 	if snap.HasPrivilege(expanded, authz.RequiredPrivilege{Privilege: authz.PrivPurge, Target: authz.TenantTypeTarget(ids.TenantTypeID(ttID))}) {
 		t.Error("schema ALL must not grant PURGE on TENANT TYPE")
 	}
+	if snap.HasPrivilege(expanded, authz.RequiredPrivilege{Privilege: authz.PrivCreateSchema, Target: authz.SchemaTarget(billingSchema)}) {
+		t.Error("schema ALL must not grant CREATE SCHEMA on SchemaTarget")
+	}
+	if snap.HasPrivilege(expanded, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.SchemaTarget(billingSchema)}) {
+		t.Error("schema ALL must not grant SELECT on SchemaTarget")
+	}
+	if snap.HasPrivilege(expanded, authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TableTarget(billingSchema, invoicesTable)}) {
+		t.Error("schema ALL must not grant ANY TENANT on TableTarget")
+	}
 	if !snap.HasPrivilege(expanded, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(sysTables)}) {
 		t.Error("expected explicit GRANT SELECT ON TABLE system.tables to match SystemViewTarget")
 	}
-	// Built-in read_all covers user SELECT and CROSS TENANT SELECT, not INSERT or ANY TENANT.
+	// Built-in read_all covers user SELECT and CROSS TENANT SELECT, not system tables, INSERT, or ANY TENANT.
 	readAll := snap.ExpandRoles([]authz.RoleName{authz.RoleReadAll()})
 	if !snap.HasPrivilege(readAll, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.ScheduleTarget(billingSchema, mustValidName(t, "daily"))}) {
 		t.Error("expected read_all to grant SELECT on schedules")
+	}
+	if snap.HasPrivilege(readAll, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(systemSchemaName, sysTables)}) {
+		t.Error("read_all must not grant SELECT on TableTarget(system, ...)")
 	}
 	if !snap.HasPrivilege(readAll, authz.RequiredPrivilege{Privilege: authz.PrivCrossTenantSelect, Target: authz.TenantTypeTarget(ids.TenantTypeID(ttID))}) {
 		t.Error("expected read_all to grant CROSS TENANT SELECT")
@@ -238,14 +259,20 @@ func TestDecodeAuthRejectsOversizedRecords(t *testing.T) {
 }
 
 func TestRoleGraphMaxDepthAndCycles(t *testing.T) {
+	if d, ok := RoleGraphMaxDepth(nil); !ok || d != 0 {
+		t.Fatalf("RoleGraphMaxDepth(nil) = (%d, %v), want (0, true)", d, ok)
+	}
 	a, b, c := mustRole(t, "a"), mustRole(t, "b"), mustRole(t, "c")
+	if d, ok := RoleGraphMaxDepth(map[authz.RoleName]RoleRecord{a: {Name: a}}); !ok || d != 1 {
+		t.Fatalf("RoleGraphMaxDepth(single) = (%d, %v), want (1, true)", d, ok)
+	}
 	roles := map[authz.RoleName]RoleRecord{
 		a: {Name: a},
 		b: {Name: b, MemberOf: []authz.RoleName{a}},
 		c: {Name: c, MemberOf: []authz.RoleName{b}},
 	}
-	if d, ok := RoleGraphMaxDepth(roles); !ok || d != 2 {
-		t.Fatalf("RoleGraphMaxDepth = (%d, %v), want (2, true)", d, ok)
+	if d, ok := RoleGraphMaxDepth(roles); !ok || d != 3 {
+		t.Fatalf("RoleGraphMaxDepth = (%d, %v), want (3, true)", d, ok)
 	}
 	roles[a] = RoleRecord{Name: a, MemberOf: []authz.RoleName{c}}
 	if _, ok := RoleGraphMaxDepth(roles); ok {

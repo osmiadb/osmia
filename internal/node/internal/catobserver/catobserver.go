@@ -11,6 +11,7 @@ package catobserver
 import (
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -39,20 +40,20 @@ func (r *Registry) Register(obs authz.CatalogObserver) {
 	r.mu.Unlock()
 }
 
-// Notify invokes every registered observer with version if version is strictly
-// greater than the highest version previously notified. It returns whether
-// observers were notified.
-func (r *Registry) Notify(version ids.CatalogVersion) bool {
+// Notify invokes every registered observer with snap, ver, and now if ver is
+// strictly greater than the highest version previously notified. It returns
+// whether observers were notified.
+func (r *Registry) Notify(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) bool {
 	r.mu.Lock()
-	if version <= r.last {
+	if ver <= r.last {
 		r.mu.Unlock()
 		return false
 	}
-	r.last = version
+	r.last = ver
 	obs := slices.Clone(r.observers)
 	r.mu.Unlock()
 	for _, o := range obs {
-		o.OnAuthCatalogChanged(version)
+		o.OnCatalogApplied(snap, ver, now)
 	}
 	return true
 }

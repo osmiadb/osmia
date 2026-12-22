@@ -676,9 +676,9 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		list("drop-role", append(items, n.Name)...)
 	case *Grant:
-		list("grant", dumpGrantSpec(n.GrantSpec)...)
+		list("grant", dumpGrantSpec(n.Spec)...)
 	case *Revoke:
-		list("revoke", dumpGrantSpec(n.GrantSpec)...)
+		list("revoke", dumpGrantSpec(n.Spec)...)
 	case *CreateToken:
 		items := []any{}
 		if n.IfNotExists {
@@ -706,16 +706,34 @@ func dumpTo(b *strings.Builder, n any) {
 
 // dumpColumn returns the dump of the definition of a column.
 func dumpGrantSpec(s GrantSpec) []any {
-	var items []any
-	if s.RoleGrant {
-		items = append(items, "(role "+dump(s.Member)+")")
-	} else {
-		items = append(items, "["+strings.Join(s.Privileges, ", ")+"]")
-		if s.TargetKind != GrantTargetNone {
-			items = append(items, "(on "+dump(s.Target)+")")
+	switch spec := s.(type) {
+	case *RoleGrantSpec:
+		return []any{"(role " + dump(spec.Member) + ")", spec.Role}
+	case *PrivilegeGrantSpec:
+		items := []any{"[" + strings.Join(spec.Privileges, ", ") + "]"}
+		switch tgt := spec.Target.(type) {
+		case InstanceGrantTarget:
+		case SchemaGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case TenantTypeGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case TableGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case StreamGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case QueueGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case ConsumerGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		case ScheduleGrantTarget:
+			items = append(items, "(on "+dump(tgt.Name)+")")
+		default:
+			panic(fmt.Sprintf("dump: unknown grant target %T", tgt))
 		}
+		return append(items, spec.Role)
+	default:
+		panic(fmt.Sprintf("dump: unknown grant spec %T", spec))
 	}
-	return append(items, s.Role)
 }
 
 func dumpColumn(c *ColumnDef) string {

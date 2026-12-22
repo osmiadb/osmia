@@ -25,69 +25,71 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 			}
 		}},
 		{"GRANT billing_module TO app_server", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if !g.RoleGrant || g.Member.Name != "billing_module" || g.Role.Name != "app_server" {
-				t.Fatalf("got %+v", g)
+			rg := s.(*Grant).Spec.(*RoleGrantSpec)
+			if rg.Member.Name != "billing_module" || rg.Role.Name != "app_server" {
+				t.Fatalf("got %+v", rg)
 			}
 		}},
 		{"GRANT CREATE SCHEMA TO billing_admin", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if g.RoleGrant || g.TargetKind != GrantTargetNone || !slices.Equal(g.Privileges, []string{"CREATE SCHEMA"}) || g.Role.Name != "billing_admin" {
-				t.Fatalf("got %+v", g)
+			pg := s.(*Grant).Spec.(*PrivilegeGrantSpec)
+			if _, ok := pg.Target.(InstanceGrantTarget); !ok || !slices.Equal(pg.Privileges, []string{"CREATE SCHEMA"}) || pg.Role.Name != "billing_admin" {
+				t.Fatalf("got %+v", pg)
 			}
 		}},
 		{"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if g.TargetKind != GrantTargetTable || g.Target.Schema.Name != "billing" || g.Target.Name.Name != "invoices" || len(g.Privileges) != 4 {
-				t.Fatalf("got %+v", g)
+			pg := s.(*Grant).Spec.(*PrivilegeGrantSpec)
+			tgt, ok := pg.Target.(TableGrantTarget)
+			if !ok || tgt.Name.Schema.Name != "billing" || tgt.Name.Name.Name != "invoices" || len(pg.Privileges) != 4 {
+				t.Fatalf("got %+v", pg)
 			}
 		}},
 		{"GRANT CROSS TENANT SELECT ON TENANT TYPE billing.workspace_id TO analyst", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if g.TargetKind != GrantTargetTenantType || !slices.Equal(g.Privileges, []string{"CROSS TENANT SELECT"}) {
-				t.Fatalf("got %+v", g)
+			pg := s.(*Grant).Spec.(*PrivilegeGrantSpec)
+			if _, ok := pg.Target.(TenantTypeGrantTarget); !ok || !slices.Equal(pg.Privileges, []string{"CROSS TENANT SELECT"}) {
+				t.Fatalf("got %+v", pg)
 			}
 		}},
 		{"GRANT EMIT ASYNC ON QUEUE audit.security_events TO billing_module", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if g.TargetKind != GrantTargetQueue || !slices.Equal(g.Privileges, []string{"EMIT ASYNC"}) {
-				t.Fatalf("got %+v", g)
+			pg := s.(*Grant).Spec.(*PrivilegeGrantSpec)
+			if _, ok := pg.Target.(QueueGrantTarget); !ok || !slices.Equal(pg.Privileges, []string{"EMIT ASYNC"}) {
+				t.Fatalf("got %+v", pg)
 			}
 		}},
 		{"GRANT SELECT ON TABLE system.tables TO viewer", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if g.TargetKind != GrantTargetTable || g.Target.Schema.Name != "system" || g.Target.Name.Name != "tables" {
-				t.Fatalf("got %+v", g)
+			pg := s.(*Grant).Spec.(*PrivilegeGrantSpec)
+			tgt, ok := pg.Target.(TableGrantTarget)
+			if !ok || tgt.Name.Schema.Name != "system" || tgt.Name.Name.Name != "tables" {
+				t.Fatalf("got %+v", pg)
 			}
 		}},
 		{"GRANT \"select\" TO app_server", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if !g.RoleGrant || g.Member.Name != "select" {
-				t.Fatalf("got %+v", g)
+			rg := s.(*Grant).Spec.(*RoleGrantSpec)
+			if rg.Member.Name != "select" {
+				t.Fatalf("got %+v", rg)
 			}
 		}},
 		{"GRANT SELECT TO app_server", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if g.RoleGrant || g.TargetKind != GrantTargetNone || !slices.Equal(g.Privileges, []string{"SELECT"}) {
-				t.Fatalf("got %+v", g)
+			pg := s.(*Grant).Spec.(*PrivilegeGrantSpec)
+			if _, ok := pg.Target.(InstanceGrantTarget); !ok || !slices.Equal(pg.Privileges, []string{"SELECT"}) {
+				t.Fatalf("got %+v", pg)
 			}
 		}},
 		{"GRANT EMIT TO app_server", func(t *testing.T, s Statement) {
-			g := s.(*Grant)
-			if g.RoleGrant || g.TargetKind != GrantTargetNone || !slices.Equal(g.Privileges, []string{"EMIT"}) {
-				t.Fatalf("got %+v", g)
+			pg := s.(*Grant).Spec.(*PrivilegeGrantSpec)
+			if _, ok := pg.Target.(InstanceGrantTarget); !ok || !slices.Equal(pg.Privileges, []string{"EMIT"}) {
+				t.Fatalf("got %+v", pg)
 			}
 		}},
 		{"REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker", func(t *testing.T, s Statement) {
-			r := s.(*Revoke)
-			if r.TargetKind != GrantTargetConsumer || !slices.Equal(r.Privileges, []string{"SEEK"}) || r.Role.Name != "shipping_worker" {
-				t.Fatalf("got %+v", r)
+			pg := s.(*Revoke).Spec.(*PrivilegeGrantSpec)
+			if _, ok := pg.Target.(ConsumerGrantTarget); !ok || !slices.Equal(pg.Privileges, []string{"SEEK"}) || pg.Role.Name != "shipping_worker" {
+				t.Fatalf("got %+v", pg)
 			}
 		}},
 		{"REVOKE billing_module FROM app_server", func(t *testing.T, s Statement) {
-			r := s.(*Revoke)
-			if !r.RoleGrant || r.Member.Name != "billing_module" || r.Role.Name != "app_server" {
-				t.Fatalf("got %+v", r)
+			rg := s.(*Revoke).Spec.(*RoleGrantSpec)
+			if rg.Member.Name != "billing_module" || rg.Role.Name != "app_server" {
+				t.Fatalf("got %+v", rg)
 			}
 		}},
 		{"CREATE TOKEN IF NOT EXISTS issuer WITH (role = 'app', sha256 = 'abc')", func(t *testing.T, s Statement) {
@@ -105,6 +107,12 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 		{"DROP TOKEN IF EXISTS issuer", func(t *testing.T, s Statement) {
 			dt := s.(*DropToken)
 			if !dt.IfExists || dt.Name.Name != "issuer" {
+				t.Fatalf("got %+v", dt)
+			}
+		}},
+		{"DROP TOKEN issuer", func(t *testing.T, s Statement) {
+			dt := s.(*DropToken)
+			if dt.IfExists || dt.Name.Name != "issuer" {
 				t.Fatalf("got %+v", dt)
 			}
 		}},
@@ -138,9 +146,9 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 		sql  string
 		kind statements.Kind
 	}{
-		{"CREATE TOKEN ISSUER", statements.CreateTokenIssuer},
-		{"ALTER TOKEN ISSUER", statements.AlterTokenIssuer},
-		{"DROP TOKEN ISSUER", statements.DropTokenIssuer},
+		{"CREATE TOKEN ISSUER foo", statements.CreateTokenIssuer},
+		{"ALTER TOKEN ISSUER foo", statements.AlterTokenIssuer},
+		{"DROP TOKEN ISSUER foo", statements.DropTokenIssuer},
 		{"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (jwks_url = 'x')", statements.CreateTokenIssuer},
 		{"ALTER TOKEN ISSUER set SET (audience = 'a')", statements.AlterTokenIssuer},
 		{"DROP TOKEN ISSUER IF EXISTS company_auth", statements.DropTokenIssuer},

@@ -120,9 +120,9 @@ func (p *parser) otherKind() (statements.Kind, bool) {
 	}
 	// TOKEN ISSUER is a kind of object of its own. CREATE TOKEN, ALTER
 	// TOKEN, and DROP TOKEN name a token, which can itself be named
-	// "issuer": the tokens after the name tell the two apart.
-	if after := p.peekAt(3); isKeyword(after, "FOR") || isKeyword(after, "WITH") || (kind == statements.AlterTokenIssuer && isWord(after, "SET") && p.peekAt(4).kind == tLParen) || after.kind == tSemicolon {
-		return issuerToTokenKind.Get(kind), true
+	// "issuer": share isStaticTokenStmt with the parser so both agree.
+	if mapped := issuerToTokenKind.Get(kind); mapped != kind && isStaticTokenStmt(p) {
+		return mapped, true
 	}
 	return kind, true
 }

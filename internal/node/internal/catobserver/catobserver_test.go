@@ -5,41 +5,72 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
-type funcObserver func(ids.CatalogVersion)
+type funcObserver func(authz.Snapshot, ids.CatalogVersion, time.Time)
 
-func (f funcObserver) OnAuthCatalogChanged(v ids.CatalogVersion) { f(v) }
+func (f funcObserver) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+	f(snap, ver, now)
+}
+
+type stubSnapshot struct{ tag ids.CatalogVersion }
+
+func (s stubSnapshot) AuthEnabled() bool { return false }
+func (s stubSnapshot) LookupTokenByDigest(authz.TokenDigest) (authz.TokenEntry, bool) {
+	return authz.TokenEntry{}, false
+}
+func (s stubSnapshot) TokenByID(ids.ObjectID) (authz.TokenEntry, bool) {
+	return authz.TokenEntry{}, false
+}
+func (s stubSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
+	return direct
+}
+func (s stubSnapshot) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool { return false }
 
 func TestRegistryDeduplicatesAndAllowsReentrantNotify(t *testing.T) {
 	r := New()
-	var seen []ids.CatalogVersion
+	type event struct {
+		snap authz.Snapshot
+		ver  ids.CatalogVersion
+		now  time.Time
+	}
+	var seen []event
 	r.Register(nil)
-	r.Register(funcObserver(func(v ids.CatalogVersion) {
-		seen = append(seen, v)
+	r.Register(funcObserver(func(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+		seen = append(seen, event{snap: snap, ver: ver, now: now})
 		// Re-entrant call with the same version must not deadlock or duplicate.
-		r.Notify(v)
+		r.Notify(snap, ver, now)
 	}))
-	if r.Notify(0) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+	if r.Notify(stubSnapshot{tag: 0}, 0, t0) {
 		t.Fatal("version 0 should not notify")
 	}
-	if !r.Notify(5) {
+	if !r.Notify(stubSnapshot{tag: 5}, 5, t0) {
 		t.Fatal("version 5 should notify")
 	}
-	if r.Notify(5) || r.Notify(3) {
+	if r.Notify(stubSnapshot{tag: 5}, 5, t1) || r.Notify(stubSnapshot{tag: 3}, 3, t1) {
 		t.Fatal("duplicate/older versions should not notify")
 	}
-	if !r.Notify(7) {
+	if !r.Notify(stubSnapshot{tag: 7}, 7, t1) {
 		t.Fatal("version 7 should notify")
 	}
-	if !slices.Equal(seen, []ids.CatalogVersion{5, 7}) {
-		t.Fatalf("seen = %v, want [5 7]", seen)
+	if len(seen) != 2 {
+		t.Fatalf("seen len = %d, want 2: %+v", len(seen), seen)
+	}
+	if seen[0].ver != 5 || seen[0].snap.(stubSnapshot).tag != 5 || !seen[0].now.Equal(t0) {
+		t.Fatalf("seen[0] = %+v, want (snap=5, ver=5, now=%v)", seen[0], t0)
+	}
+	if seen[1].ver != 7 || seen[1].snap.(stubSnapshot).tag != 7 || !seen[1].now.Equal(t1) {
+		t.Fatalf("seen[1] = %+v, want (snap=7, ver=7, now=%v)", seen[1], t1)
 	}
 }
 
@@ -49,15 +80,16 @@ func TestRegistryConcurrentNotify(t *testing.T) {
 		mu   sync.Mutex
 		seen []ids.CatalogVersion
 	)
-	r.Register(funcObserver(func(v ids.CatalogVersion) {
+	r.Register(funcObserver(func(_ authz.Snapshot, ver ids.CatalogVersion, _ time.Time) {
 		mu.Lock()
-		seen = append(seen, v)
+		seen = append(seen, ver)
 		mu.Unlock()
 	}))
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	if err := testworkers.Start(8, func(i int) error {
 		version := ids.CatalogVersion(i + 1)
-		r.Notify(version)
-		r.Notify(version)
+		r.Notify(stubSnapshot{tag: version}, version, now)
+		r.Notify(stubSnapshot{tag: version}, version, now)
 		return nil
 	}).Wait(); err != nil {
 		t.Fatal(err)

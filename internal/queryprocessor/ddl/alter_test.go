@@ -254,7 +254,7 @@ func TestRenameTableMovesTheNameKey(t *testing.T) {
 	if err := tx.Put(catalog.NameKey(catalog.PublicID, "items"), target); err != nil {
 		t.Fatal(err)
 	}
-	if err := RenameTable(tx, catalog.PublicID, "items", "goods", 9); err != nil {
+	if err := RenameTable(tx, catalog.PublicID, catalog.PublicName, "items", "goods", 9); err != nil {
 		t.Fatal(err)
 	}
 	if _, found := tx.keys[string(catalog.NameKey(catalog.PublicID, "items"))]; found {

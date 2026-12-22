@@ -64,27 +64,35 @@ func readGrants(c *Context, yield func(row systemviews.GrantsRow[types.Value]) e
 		if !ok {
 			return fmt.Errorf("grant record has unknown privilege %d", uint8(rec.Privilege))
 		}
-		objectType := types.Null()
-		schemaName := types.Null()
-		objectName := types.Null()
-		switch rec.Target.Kind {
-		case catalog.GrantTargetInstance:
-		case catalog.GrantTargetSchema:
-			objectType = types.StringValue(rec.Target.Kind.SysviewType())
-			schemaName = types.StringValue(rec.Target.Schema.String())
-		case catalog.GrantTargetTenantType, catalog.GrantTargetTable, catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetSchedule:
-			objectType = types.StringValue(rec.Target.Kind.SysviewType())
-			schemaName = types.StringValue(rec.Target.Schema.String())
-			objectName = types.StringValue(rec.Target.Object.String())
-		case catalog.GrantTargetUnspecified:
-			return fmt.Errorf("grant record has unspecified target kind")
+		if !rec.Target.Valid() {
+			return fmt.Errorf("grant record has invalid target")
 		}
+		type grantCols struct{ objType, schema, object types.Value }
+		obj := func(k catalog.GrantTargetKind) func(s, o types.ValidName) grantCols {
+			return func(s, o types.ValidName) grantCols {
+				return grantCols{types.StringValue(k.SysviewType()), types.StringValue(s.String()), types.StringValue(o.String())}
+			}
+		}
+		cols := rec.Target.Match(catalog.GrantTargetCases[grantCols]{
+			Instance: func() grantCols {
+				return grantCols{types.Null(), types.Null(), types.Null()}
+			},
+			Schema: func(s types.ValidName) grantCols {
+				return grantCols{types.StringValue(catalog.GrantTargetSchema.SysviewType()), types.StringValue(s.String()), types.Null()}
+			},
+			TenantType: obj(catalog.GrantTargetTenantType),
+			Table:      obj(catalog.GrantTargetTable),
+			Stream:     obj(catalog.GrantTargetStream),
+			Queue:      obj(catalog.GrantTargetQueue),
+			Consumer:   obj(catalog.GrantTargetConsumer),
+			Schedule:   obj(catalog.GrantTargetSchedule),
+		})
 		return yield(systemviews.GrantsRow[types.Value]{
 			RoleName:   types.StringValue(rec.Role.String()),
 			Privilege:  types.StringValue(privName),
-			ObjectType: objectType,
-			SchemaName: schemaName,
-			ObjectName: objectName,
+			ObjectType: cols.objType,
+			SchemaName: cols.schema,
+			ObjectName: cols.object,
 		})
 	})
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 )
 
@@ -51,8 +52,18 @@ const (
 	headerBytes   = 8 + 4 + 4 // magic + version + count
 	entryBytes    = 8 + 8     // token_id + last_used_micros
 	trailerBytes  = 4         // CRC-32C
-	maxEntries    = 1 << 18
-	maxFileBytes  = headerBytes + maxEntries*entryBytes + trailerBytes
+
+	// CatalogMaxBytes mirrors catalog.MaxBytes (64 MiB), the total encoded
+	// byte limit across descriptors and auth records.
+	catalogMaxBytes = 64 << 20
+	// MinTokenCatalogBytes is the strict lower bound of encoded catalog bytes
+	// per static token: TokenRecord (name:3 + role_name:3 + sha256:34 +
+	// generation:2 = 42) plus TokenHashRecord (token_id:2 = 2).
+	MinTokenCatalogBytes = 44
+	// MaxEntries bounds persisted token usage entries so every valid catalog
+	// within catalogMaxBytes fits without halting a node on flush.
+	MaxEntries   = catalogMaxBytes / MinTokenCatalogBytes
+	maxFileBytes = headerBytes + MaxEntries*entryBytes + trailerBytes
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -77,8 +88,7 @@ type Tracker struct {
 	mu          sync.Mutex
 	entries     map[ids.ObjectID]ids.EpochMicros
 	dirty       bool
-	lastFlushed time.Time
-	hasFlushed  bool
+	lastFlushed opt.Val[time.Time]
 }
 
 var _ authz.UsageRecorder = (*Tracker)(nil)
@@ -162,12 +172,12 @@ func (t *Tracker) LastUsed(id ids.ObjectID) (time.Time, bool) {
 	return micros.Time(), true
 }
 
-// Prune removes entries whose token ID is not present in live.
-func (t *Tracker) Prune(live map[ids.ObjectID]struct{}) {
+// Prune removes entries for which isLive returns false.
+func (t *Tracker) Prune(isLive func(ids.ObjectID) bool) {
 	t.mu.Lock()
 	removed := false
 	for id := range t.entries {
-		if _, ok := live[id]; !ok {
+		if !isLive(id) {
 			delete(t.entries, id)
 			removed = true
 		}
@@ -188,8 +198,8 @@ func (t *Tracker) nextFlushAt() time.Time {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.clk.Now()
-	if t.hasFlushed {
-		target := t.lastFlushed.Add(FlushInterval)
+	if last, ok := t.lastFlushed.Get(); ok {
+		target := last.Add(FlushInterval)
 		if target.After(now) {
 			return target
 		}
@@ -228,7 +238,7 @@ func (t *Tracker) Close() error {
 }
 
 func (t *Tracker) flushStep(context.Context) (background.Next, error) {
-	_, nextWait, err := t.flushIfDue()
+	_, nextWait, err := t.flush(true)
 	if err != nil {
 		return background.Next{}, err
 	}
@@ -241,34 +251,11 @@ func (t *Tracker) flushStep(context.Context) (background.Next, error) {
 // Flush atomically writes dirty entries to <dir>/token-usage immediately.
 // It is a no-op in memory mode or when no changes are pending.
 func (t *Tracker) Flush() error {
-	if t.inMemory {
-		return nil
-	}
-	t.saveMu.Lock()
-	defer t.saveMu.Unlock()
-	t.mu.Lock()
-	if !t.dirty {
-		t.mu.Unlock()
-		return nil
-	}
-	entries := sortedEntriesLocked(t.entries)
-	now := t.clk.Now()
-	t.dirty = false
-	t.mu.Unlock()
-	if err := t.writeEntries(entries); err != nil {
-		t.mu.Lock()
-		t.dirty = true
-		t.mu.Unlock()
-		return err
-	}
-	t.mu.Lock()
-	t.lastFlushed = now
-	t.hasFlushed = true
-	t.mu.Unlock()
-	return nil
+	_, _, err := t.flush(false)
+	return err
 }
 
-func (t *Tracker) flushIfDue() (bool, time.Duration, error) {
+func (t *Tracker) flush(respectInterval bool) (flushed bool, nextWait time.Duration, err error) {
 	if t.inMemory {
 		return false, 0, nil
 	}
@@ -280,10 +267,13 @@ func (t *Tracker) flushIfDue() (bool, time.Duration, error) {
 		return false, 0, nil
 	}
 	now := t.clk.Now()
-	if t.hasFlushed && now.Before(t.lastFlushed.Add(FlushInterval)) {
-		wait := t.lastFlushed.Add(FlushInterval).Sub(now)
-		t.mu.Unlock()
-		return false, wait, nil
+	if respectInterval {
+		if last, ok := t.lastFlushed.Get(); ok {
+			if next := last.Add(FlushInterval); now.Before(next) {
+				t.mu.Unlock()
+				return false, next.Sub(now), nil
+			}
+		}
 	}
 	entries := sortedEntriesLocked(t.entries)
 	t.dirty = false
@@ -295,8 +285,7 @@ func (t *Tracker) flushIfDue() (bool, time.Duration, error) {
 		return false, 0, err
 	}
 	t.mu.Lock()
-	t.lastFlushed = now
-	t.hasFlushed = true
+	t.lastFlushed = opt.Some(now)
 	stillDirty := t.dirty
 	t.mu.Unlock()
 	if stillDirty {
@@ -372,8 +361,8 @@ func syncDir(fsys vfs.FS, dir string) error {
 
 // Encode serializes entries into its canonical CRC-32C-protected binary form.
 func Encode(entries []Entry) ([]byte, error) {
-	if len(entries) > maxEntries {
-		return nil, fmt.Errorf("token usage entry count %d exceeds limit %d", len(entries), maxEntries)
+	if len(entries) > MaxEntries {
+		return nil, fmt.Errorf("token usage entry count %d exceeds limit %d", len(entries), MaxEntries)
 	}
 	sorted := slices.Clone(entries)
 	slices.SortFunc(sorted, func(a, b Entry) int { return cmp.Compare(a.TokenID, b.TokenID) })
@@ -416,8 +405,8 @@ func Decode(b []byte) ([]Entry, error) {
 		return nil, fmt.Errorf("token usage payload checksum %08x does not match %08x", gotCRC, wantCRC)
 	}
 	count := binary.BigEndian.Uint32(b[12:16])
-	if count > maxEntries {
-		return nil, fmt.Errorf("token usage payload has %d entries, more than limit %d", count, maxEntries)
+	if count > MaxEntries {
+		return nil, fmt.Errorf("token usage payload has %d entries, more than limit %d", count, MaxEntries)
 	}
 	wantBytes := headerBytes + uint64(count)*entryBytes + trailerBytes
 	if wantBytes != uint64(len(b)) {

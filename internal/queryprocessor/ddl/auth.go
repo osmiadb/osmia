@@ -1,7 +1,9 @@
 package ddl
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -14,30 +16,11 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// TokenExpiryChange is the sealed set of updates ALTER TOKEN may apply to
-// expires_at. Nil and TokenExpiryKeep leave expires_at unmodified.
-type TokenExpiryChange interface {
-	tokenExpiryChange()
-}
-
-// TokenExpiryKeep leaves expires_at unmodified.
-type TokenExpiryKeep struct{}
-
-// TokenExpiryClear sets expires_at to NULL.
-type TokenExpiryClear struct{}
-
-// TokenExpirySet updates expires_at to At.
-type TokenExpirySet struct{ At time.Time }
-
-func (TokenExpiryKeep) tokenExpiryChange()  {}
-func (TokenExpiryClear) tokenExpiryChange() {}
-func (TokenExpirySet) tokenExpiryChange()   {}
-
 // TokenPatch holds the fields updated by ALTER TOKEN.
 type TokenPatch struct {
 	Role   opt.Val[authz.RoleName]
 	Digest opt.Val[authz.TokenDigest]
-	Expiry TokenExpiryChange
+	Expiry catalog.TokenExpiry
 }
 
 func txScan(tx Txn) catalog.Scan {
@@ -194,13 +177,7 @@ func GrantRole(tx Txn, member, to authz.RoleName) error {
 	}
 	rec.MemberOf = append(slices.Clone(rec.MemberOf), member)
 	slices.SortFunc(rec.MemberOf, func(a, b authz.RoleName) int {
-		if a.String() < b.String() {
-			return -1
-		}
-		if a.String() > b.String() {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a.String(), b.String())
 	})
 	roles[to] = rec
 	depth, acyclic := catalog.RoleGraphMaxDepth(roles)
@@ -256,14 +233,18 @@ func GrantPrivilege(tx Txn, g catalog.GrantRecord) error {
 	} else if !found {
 		return roleNotFound(g.Role)
 	}
-	if !catalog.PrivilegeAllowedOn(g.Privilege, g.Target.Kind) {
+	if !catalog.PrivilegeAllowedOn(g.Privilege, g.Target.Kind()) {
 		return dberr.New(reasons.InvalidRequest, "the privilege is not valid for the target object kind")
+	}
+	key, err := catalog.GrantKey(g)
+	if err != nil {
+		return err
 	}
 	encoded, err := catalog.EncodeGrantRecord(g)
 	if err != nil {
 		return err
 	}
-	return putAuthValue(tx, catalog.GrantKey(g), encoded)
+	return putAuthValue(tx, key, encoded)
 }
 
 // RevokePrivilege deletes g from the grant catalog (0x0e).
@@ -276,10 +257,14 @@ func RevokePrivilege(tx Txn, g catalog.GrantRecord) error {
 	} else if !found {
 		return roleNotFound(g.Role)
 	}
-	if !catalog.PrivilegeAllowedOn(g.Privilege, g.Target.Kind) {
+	if !catalog.PrivilegeAllowedOn(g.Privilege, g.Target.Kind()) {
 		return dberr.New(reasons.InvalidRequest, "the privilege is not valid for the target object kind")
 	}
-	return tx.Delete(catalog.GrantKey(g))
+	key, err := catalog.GrantKey(g)
+	if err != nil {
+		return err
+	}
+	return tx.Delete(key)
 }
 
 func findTokenByName(tx Txn, name authz.TokenName) (ids.ObjectID, catalog.TokenRecord, bool, error) {
@@ -391,11 +376,13 @@ func AlterToken(tx Txn, name authz.TokenName, patch TokenPatch) error {
 		rec.Digest = newDigest
 	}
 	switch e := patch.Expiry.(type) {
-	case nil, TokenExpiryKeep:
-	case TokenExpiryClear:
+	case catalog.TokenExpiryKeep:
+	case catalog.TokenExpiryClear:
 		rec.ExpiresAt = opt.None[time.Time]()
-	case TokenExpirySet:
+	case catalog.TokenExpirySet:
 		rec.ExpiresAt = opt.Some(e.At)
+	default:
+		return fmt.Errorf("alter token: missing or invalid expiry update %T", e)
 	}
 	rec.Generation++
 	tokBytes, err := catalog.EncodeTokenRecord(rec)
@@ -465,11 +452,95 @@ func deleteObjectGrants(tx Txn, kind catalog.ObjectKind, schema, object string) 
 		return err
 	}
 	if tk == catalog.GrantTargetSchema {
-		return deleteGrantsForTarget(tx, catalog.GrantTarget{Kind: tk, Schema: sn})
+		return deleteGrantsForTarget(tx, catalog.SchemaGrantTarget(sn))
 	}
 	on, err := types.ParseName("object", object)
 	if err != nil {
 		return err
 	}
-	return deleteGrantsForTarget(tx, catalog.GrantTarget{Kind: tk, Schema: sn, Object: on})
+	target, ok := catalog.ObjectGrantTarget(tk, sn, on)
+	if !ok {
+		return nil
+	}
+	return deleteGrantsForTarget(tx, target)
+}
+
+// renameObjectGrants moves every grant record targeting (kind, schema, from)
+// to (kind, schema, to). It scans 0x0e in O(grants), bounded by
+// CatalogMaxBytes (64 MiB).
+func renameObjectGrants(tx Txn, kind catalog.ObjectKind, schema, from, to string) error {
+	if from == to {
+		return nil
+	}
+	tk, ok := catalog.GrantTargetKindOf(kind)
+	if !ok || tk == catalog.GrantTargetSchema {
+		return nil
+	}
+	sn, err := types.ParseName("schema", schema)
+	if err != nil {
+		return err
+	}
+	fromObj, err := types.ParseName("object", from)
+	if err != nil {
+		return err
+	}
+	toObj, err := types.ParseName("object", to)
+	if err != nil {
+		return err
+	}
+	oldTarget, ok := catalog.ObjectGrantTarget(tk, sn, fromObj)
+	if !ok {
+		return fmt.Errorf("rename object grants: invalid source target for %s", tk)
+	}
+	newTarget, ok := catalog.ObjectGrantTarget(tk, sn, toObj)
+	if !ok {
+		return fmt.Errorf("rename object grants: invalid destination target for %s", tk)
+	}
+	type grantMove struct {
+		oldKey []byte
+		newKey []byte
+		rec    catalog.GrantRecord
+	}
+	gspan := catalog.GrantSpan()
+	var moves []grantMove
+	if err := tx.Scan(nil, gspan.Start, gspan.End, func(key, _ []byte) error {
+		g, err := catalog.DecodeGrantKey(key)
+		if err != nil {
+			return err
+		}
+		if g.Target != oldTarget {
+			return nil
+		}
+		moved := catalog.GrantRecord{
+			Role:      g.Role,
+			Privilege: g.Privilege,
+			Target:    newTarget,
+		}
+		newKey, err := catalog.GrantKey(moved)
+		if err != nil {
+			return err
+		}
+		moves = append(moves, grantMove{
+			oldKey: slices.Clone(key),
+			newKey: newKey,
+			rec:    moved,
+		})
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, mv := range moves {
+		encoded, err := catalog.EncodeGrantRecord(mv.rec)
+		if err != nil {
+			return err
+		}
+		// Delete old key first so CatalogMaxBytes counts only the size delta.
+		if err := tx.Delete(mv.oldKey); err != nil {
+			return err
+		}
+		if err := putAuthValue(tx, mv.newKey, encoded); err != nil {
+			return err
+		}
+	}
+	return nil
 }

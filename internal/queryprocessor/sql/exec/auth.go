@@ -8,7 +8,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
 
@@ -51,15 +50,7 @@ func (d ddlExecutor) execAuth(p plan.Plan, now time.Time) (Result, error) {
 			ExpiresAt: p.ExpiresAt,
 		}, p.IfNotExists)
 	case *plan.AlterToken:
-		var expiry ddl.TokenExpiryChange = ddl.TokenExpiryKeep{}
-		switch u := p.Expiry.(type) {
-		case nil, bind.TokenExpiryKeep:
-		case bind.TokenExpiryClear:
-			expiry = ddl.TokenExpiryClear{}
-		case bind.TokenExpirySet:
-			expiry = ddl.TokenExpirySet{At: u.At}
-		}
-		patch := ddl.TokenPatch{Role: p.Role, Digest: p.Digest, Expiry: expiry}
+		patch := ddl.TokenPatch{Role: p.Role, Digest: p.Digest, Expiry: p.Expiry}
 		return Result{}, d.withLastAdminGuard(now, func() error {
 			return ddl.AlterToken(d.tx, p.Name, patch)
 		})

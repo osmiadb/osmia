@@ -65,7 +65,7 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 	}
 
 	// Prune removes absent tokens and persists on flush.
-	tr2.Prune(map[ids.ObjectID]struct{}{10: {}})
+	tr2.Prune(func(id ids.ObjectID) bool { return id == 10 })
 	if _, ok := tr2.LastUsed(20); ok {
 		t.Fatal("expected token 20 to be pruned")
 	}
@@ -95,6 +95,34 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 	}
 	if got, ok := memTr.LastUsed(99); !ok || !got.Equal(start) {
 		t.Fatalf("in-memory LastUsed(99) = (%v, %v)", got, ok)
+	}
+}
+
+func TestEncodeDecodeMaxEntriesBound(t *testing.T) {
+	entries := make([]Entry, MaxEntries)
+	for i := range entries {
+		entries[i] = Entry{TokenID: ids.ObjectID(i + 1), LastUsedMicros: ids.EpochMicros(i + 100)}
+	}
+	encoded, err := Encode(entries)
+	if err != nil {
+		t.Fatalf("Encode(MaxEntries=%d): %v", MaxEntries, err)
+	}
+	decoded, err := Decode(encoded)
+	if err != nil {
+		t.Fatalf("Decode(MaxEntries=%d): %v", MaxEntries, err)
+	}
+	if len(decoded) != MaxEntries {
+		t.Fatalf("len(decoded) = %d, want %d", len(decoded), MaxEntries)
+	}
+	if decoded[0] != entries[0] || decoded[len(decoded)-1] != entries[len(entries)-1] {
+		t.Fatalf("decoded boundary mismatch: first=%+v last=%+v", decoded[0], decoded[len(decoded)-1])
+	}
+	tooMany := make([]Entry, MaxEntries+1)
+	for i := range tooMany {
+		tooMany[i] = Entry{TokenID: ids.ObjectID(i + 1), LastUsedMicros: 1}
+	}
+	if _, err := Encode(tooMany); err == nil {
+		t.Fatalf("Encode(MaxEntries+1=%d) succeeded, want error", MaxEntries+1)
 	}
 }
 

@@ -421,6 +421,7 @@ func TestStatementKinds(t *testing.T) {
 		{"ALTER TOKEN app_key SET (expires_at = 'x')", statements.AlterToken},
 		{"ALTER TOKEN issuer SET (role = 'r')", statements.AlterToken},
 		{"DROP TOKEN app_key", statements.DropToken},
+		{"DROP TOKEN issuer", statements.DropToken},
 		{"DROP TOKEN \"issuer\"", statements.DropToken},
 		{"DROP TOKEN issuer;", statements.DropToken},
 		{"CREATE TOKEN ISSUER company_auth (jwks_url = 'x')", statements.CreateTokenIssuer},

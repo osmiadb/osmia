@@ -53,13 +53,17 @@ func TestAuthSystemViews(t *testing.T) {
 	s.keys[string(catalog.RoleKey(app))] = mustEnc(catalog.EncodeRoleRecord(catalog.RoleRecord{Name: app, MemberOf: []authz.RoleName{base}}))
 
 	grants := []catalog.GrantRecord{
-		{Role: base, Privilege: authz.PrivCreateSchema, Target: catalog.GrantTarget{Kind: catalog.GrantTargetInstance}},
-		{Role: base, Privilege: authz.PrivCreate, Target: catalog.GrantTarget{Kind: catalog.GrantTargetSchema, Schema: parseVN("billing")}},
-		{Role: base, Privilege: authz.PrivAnyTenant, Target: catalog.GrantTarget{Kind: catalog.GrantTargetTenantType, Schema: parseVN("billing"), Object: parseVN("ws_id")}},
-		{Role: app, Privilege: authz.PrivSelect, Target: catalog.GrantTarget{Kind: catalog.GrantTargetTable, Schema: parseVN("system"), Object: parseVN("tables")}},
+		{Role: base, Privilege: authz.PrivCreateSchema, Target: catalog.InstanceGrantTarget()},
+		{Role: base, Privilege: authz.PrivCreate, Target: catalog.SchemaGrantTarget(parseVN("billing"))},
+		{Role: base, Privilege: authz.PrivAnyTenant, Target: catalog.TenantTypeGrantTarget(parseVN("billing"), parseVN("ws_id"))},
+		{Role: app, Privilege: authz.PrivSelect, Target: catalog.TableGrantTarget(parseVN("system"), parseVN("tables"))},
 	}
 	for _, g := range grants {
-		s.keys[string(catalog.GrantKey(g))] = mustEnc(catalog.EncodeGrantRecord(g))
+		gk, err := catalog.GrantKey(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.keys[string(gk)] = mustEnc(catalog.EncodeGrantRecord(g))
 	}
 
 	sum := sha256.Sum256([]byte("secret-value-never-stored"))

@@ -16,40 +16,75 @@ type DropRole struct {
 	Name     *Ident
 }
 
-// GrantTargetKind identifies the ON target kind of a GRANT or REVOKE statement.
-type GrantTargetKind uint8
+// GrantTarget is the sealed target of a privilege GRANT or REVOKE statement.
+type GrantTarget interface {
+	grantTarget()
+}
 
-const (
-	GrantTargetNone GrantTargetKind = iota
-	GrantTargetSchema
-	GrantTargetTenantType
-	GrantTargetTable
-	GrantTargetStream
-	GrantTargetQueue
-	GrantTargetConsumer
-	GrantTargetSchedule
-)
+// InstanceGrantTarget targets instance-wide privileges (no ON clause).
+type InstanceGrantTarget struct{}
 
-// GrantSpec holds the shared clauses of GRANT and REVOKE.
-type GrantSpec struct {
-	RoleGrant  bool
-	Member     *Ident
+// SchemaGrantTarget targets ON SCHEMA <name>.
+type SchemaGrantTarget struct{ Name *Ident }
+
+// TenantTypeGrantTarget targets ON TENANT TYPE <name>.
+type TenantTypeGrantTarget struct{ Name *ObjectName }
+
+// TableGrantTarget targets ON TABLE <name>.
+type TableGrantTarget struct{ Name *ObjectName }
+
+// StreamGrantTarget targets ON STREAM <name>.
+type StreamGrantTarget struct{ Name *ObjectName }
+
+// QueueGrantTarget targets ON QUEUE <name>.
+type QueueGrantTarget struct{ Name *ObjectName }
+
+// ConsumerGrantTarget targets ON CONSUMER <name>.
+type ConsumerGrantTarget struct{ Name *ObjectName }
+
+// ScheduleGrantTarget targets ON SCHEDULE <name>.
+type ScheduleGrantTarget struct{ Name *ObjectName }
+
+func (InstanceGrantTarget) grantTarget()   {}
+func (SchemaGrantTarget) grantTarget()     {}
+func (TenantTypeGrantTarget) grantTarget() {}
+func (TableGrantTarget) grantTarget()      {}
+func (StreamGrantTarget) grantTarget()     {}
+func (QueueGrantTarget) grantTarget()      {}
+func (ConsumerGrantTarget) grantTarget()   {}
+func (ScheduleGrantTarget) grantTarget()   {}
+
+// GrantSpec is the sealed clause shared by GRANT and REVOKE.
+type GrantSpec interface {
+	grantSpec()
+}
+
+// RoleGrantSpec is GRANT/REVOKE <member> TO/FROM <role>.
+type RoleGrantSpec struct {
+	Member *Ident
+	Role   *Ident
+}
+
+// PrivilegeGrantSpec is GRANT/REVOKE <priv>, ... [ON <target>] TO/FROM <role>.
+type PrivilegeGrantSpec struct {
 	Privileges []string
-	TargetKind GrantTargetKind
-	Target     *ObjectName
+	Target     GrantTarget
 	Role       *Ident
 }
 
+func (*RoleGrantSpec) grantSpec()      {}
+func (*PrivilegeGrantSpec) grantSpec() {}
+
 // Grant is GRANT <priv>, ... [ON <kind> <name>] TO <role> or GRANT <role> TO <role>.
 type Grant struct {
-	At int
-	GrantSpec
+	At   int
+	Spec GrantSpec
 }
 
 // Revoke is REVOKE <priv>, ... [ON <kind> <name>] FROM <role> or REVOKE <role> FROM <role>.
 type Revoke struct {
-	At int
-	GrantSpec
+	At   int
+	Spec GrantSpec
 }
 
 // CreateToken is CREATE TOKEN [IF NOT EXISTS] <token> [WITH (<setting>, ...)].
@@ -107,7 +142,7 @@ func isStaticTokenStmt(p *parser) bool {
 		return true
 	}
 	after := p.peekAt(3)
-	if isKeyword(after, "FOR") || isKeyword(after, "WITH") || after.kind == tSemicolon {
+	if isKeyword(after, "FOR") || isKeyword(after, "WITH") || after.kind == tEOF || after.kind == tSemicolon {
 		return true
 	}
 	return isWord(p.peek(), "ALTER") && isWord(after, "SET") && p.peekAt(4).kind == tLParen
@@ -140,12 +175,12 @@ func parseDropRole(p *parser) *DropRole {
 
 func parseGrant(p *parser) *Grant {
 	at := p.advance().pos
-	return &Grant{At: at, GrantSpec: parseGrantSpec(p, false)}
+	return &Grant{At: at, Spec: parseGrantSpec(p, false)}
 }
 
 func parseRevoke(p *parser) *Revoke {
 	at := p.advance().pos
-	return &Revoke{At: at, GrantSpec: parseGrantSpec(p, true)}
+	return &Revoke{At: at, Spec: parseGrantSpec(p, true)}
 }
 
 var singlePrivilegeWords = map[string]bool{
@@ -175,41 +210,41 @@ func parseGrantSpec(p *parser, revoke bool) GrantSpec {
 	if revoke {
 		endWord = "FROM"
 	}
-	var spec GrantSpec
 	// A single token followed directly by TO/FROM is a role grant unless it is
 	// a reserved word or an unquoted privilege keyword.
 	first := p.peek()
 	if isWord(p.peekAt(1), endWord) && isName(first) {
 		isPriv := first.kind == tIdent && singlePrivilegeWords[upperASCII(first.text)]
 		if !isPriv {
-			spec.RoleGrant = true
-			spec.Member = p.ident("the name of a role")
+			member := p.ident("the name of a role")
 			expectGrantEnd(p, revoke)
-			spec.Role = p.ident("the name of a role")
-			return spec
+			role := p.ident("the name of a role")
+			return &RoleGrantSpec{Member: member, Role: role}
 		}
 	}
 	if isKeyword(first, "SELECT") || isKeyword(first, "CREATE") || isKeyword(first, "ALL") {
 		if isWord(p.peekAt(1), endWord) {
-			spec.Privileges = []string{parsePrivilege(p)}
+			priv := parsePrivilege(p)
 			expectGrantEnd(p, revoke)
-			spec.Role = p.ident("the name of a role")
-			return spec
+			role := p.ident("the name of a role")
+			return &PrivilegeGrantSpec{Privileges: []string{priv}, Target: InstanceGrantTarget{}, Role: role}
 		}
 	}
+	var privs []string
 	for {
-		spec.Privileges = append(spec.Privileges, parsePrivilege(p))
+		privs = append(privs, parsePrivilege(p))
 		if p.peek().kind != tComma {
 			break
 		}
 		p.advance()
 	}
+	var target GrantTarget = InstanceGrantTarget{}
 	if p.acceptKeyword("ON") {
-		spec.TargetKind, spec.Target = parseGrantTarget(p)
+		target = parseGrantTarget(p)
 	}
 	expectGrantEnd(p, revoke)
-	spec.Role = p.ident("the name of a role")
-	return spec
+	role := p.ident("the name of a role")
+	return &PrivilegeGrantSpec{Privileges: privs, Target: target, Role: role}
 }
 
 func expectGrantEnd(p *parser, revoke bool) {
@@ -252,28 +287,27 @@ func parsePrivilege(p *parser) string {
 	return word
 }
 
-func parseGrantTarget(p *parser) (GrantTargetKind, *ObjectName) {
+func parseGrantTarget(p *parser) GrantTarget {
 	switch {
 	case p.acceptKeyword("SCHEMA"):
-		name := p.ident("the name of a schema")
-		return GrantTargetSchema, &ObjectName{Name: name}
+		return SchemaGrantTarget{Name: p.ident("the name of a schema")}
 	case isWord(p.peek(), "TENANT") && isWord(p.peekAt(1), "TYPE"):
 		p.advance()
 		p.advance()
-		return GrantTargetTenantType, p.objectName("the name of a tenant type")
+		return TenantTypeGrantTarget{Name: p.objectName("the name of a tenant type")}
 	case p.acceptKeyword("TABLE"):
-		return GrantTargetTable, p.objectName("the name of a table")
+		return TableGrantTarget{Name: p.objectName("the name of a table")}
 	case p.acceptKeyword("STREAM"):
-		return GrantTargetStream, p.objectName("the name of a stream")
+		return StreamGrantTarget{Name: p.objectName("the name of a stream")}
 	case p.acceptKeyword("QUEUE"):
-		return GrantTargetQueue, p.objectName("the name of a queue")
+		return QueueGrantTarget{Name: p.objectName("the name of a queue")}
 	case p.acceptKeyword("CONSUMER"):
-		return GrantTargetConsumer, p.objectName("the name of a consumer")
+		return ConsumerGrantTarget{Name: p.objectName("the name of a consumer")}
 	case p.acceptKeyword("SCHEDULE"):
-		return GrantTargetSchedule, p.objectName("the name of a schedule")
+		return ScheduleGrantTarget{Name: p.objectName("the name of a schedule")}
 	}
 	p.unexpected("SCHEMA, TENANT TYPE, TABLE, STREAM, QUEUE, CONSUMER, or SCHEDULE")
-	return GrantTargetNone, nil
+	return InstanceGrantTarget{}
 }
 
 func parseCreateToken(p *parser) *CreateToken {

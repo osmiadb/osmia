@@ -32,6 +32,10 @@ type IO struct {
 	// writes in parts watches for an interrupt while it writes, to stop
 	// between two parts. Without it, an interrupt ends the process.
 	NotifyInterrupt func(context.Context) (context.Context, context.CancelFunc)
+	// CreateAdminToken rotates the reserved admin token offline in dataDir
+	// and returns the path of the written token file without exposing the
+	// token value.
+	CreateAdminToken func(ctx context.Context, dataDir string) (tokenPath string, err error)
 }
 
 // IsCommand says whether args, the arguments of the process without its
@@ -75,6 +79,10 @@ func built(cmd clidefs.Command) (builtCommand, bool) {
 		return dlqCommand(dlqRedrive), true
 	case clidefs.CommandDlqDelete.Name():
 		return dlqCommand(dlqDelete), true
+	case clidefs.CommandCreateAdminToken.Name():
+		return builtCommand{run: runCreateAdminToken, help: writeCreateAdminTokenHelp}, true
+	case clidefs.CommandReady.Name():
+		return builtCommand{run: runReady, help: writeReadyHelp}, true
 	case clidefs.CommandAuthKeygen.Name():
 		return builtCommand{
 			run: func(_ context.Context, args []string, sys IO) clidefs.ExitCode {

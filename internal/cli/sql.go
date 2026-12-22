@@ -81,7 +81,10 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	}
 
 	if interactive {
-		db, closeIdle := newDatabaseClient(opts.addr)
+		db, closeIdle, err := newDatabaseClient(opts, sys.ReadFile)
+		if err != nil {
+			return fail(sys, sqlName, err)
+		}
 		defer closeIdle()
 		in := bufio.NewReader(sys.Stdin)
 		s := &session{
@@ -126,7 +129,10 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	if hasPageToken {
 		token = opt.Some(pageToken)
 	}
-	db, closeIdle := newDatabaseClient(opts.addr)
+	db, closeIdle, err := newDatabaseClient(opts, sys.ReadFile)
+	if err != nil {
+		return fail(sys, sqlName, err)
+	}
 	defer closeIdle()
 	s := &session{
 		db:        db,

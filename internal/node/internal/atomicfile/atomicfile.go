@@ -11,12 +11,11 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 )
 
-// Write atomically replaces path inside dir with data using path+".tmp".
-// It removes any stale temp file first, writes all bytes, syncs and closes
-// the temp file, renames it to path, and syncs and closes dir. On write,
-// sync, close, or rename failure it attempts to remove the temp file before
+// WriteTemp removes any stale path+".tmp" file, creates path+".tmp" with
+// owner-only permissions (0600 on OS filesystems), writes all bytes of data,
+// syncs, and closes it. On error it attempts to remove path+".tmp" before
 // returning the error. Error messages never include data.
-func Write(fsys vfs.FS, dir, path string, data []byte) error {
+func WriteTemp(fsys vfs.FS, path string, data []byte) error {
 	tmp := path + ".tmp"
 	if err := fsys.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove stale temp file %s: %w", tmp, err)
@@ -32,6 +31,13 @@ func Write(fsys vfs.FS, dir, path string, data []byte) error {
 		_ = fsys.Remove(tmp)
 		return fmt.Errorf("write and sync temp file %s: %w", tmp, err)
 	}
+	return nil
+}
+
+// CommitTemp renames path+".tmp" to path and syncs dir. On rename failure it
+// attempts to remove path+".tmp" before returning the error.
+func CommitTemp(fsys vfs.FS, dir, path string) error {
+	tmp := path + ".tmp"
 	if err := fsys.Rename(tmp, path); err != nil {
 		_ = fsys.Remove(tmp)
 		return fmt.Errorf("rename temp file %s to %s: %w", tmp, path, err)
@@ -40,12 +46,24 @@ func Write(fsys vfs.FS, dir, path string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("open directory %s to sync %s: %w", dir, path, err)
 	}
-	serr = d.Sync()
-	cerr = d.Close()
+	serr := d.Sync()
+	cerr := d.Close()
 	if err := errors.Join(serr, cerr); err != nil {
 		return fmt.Errorf("sync directory %s after writing %s: %w", dir, path, err)
 	}
 	return nil
+}
+
+// Write atomically replaces path inside dir with data using path+".tmp".
+// It removes any stale temp file first, writes all bytes, syncs and closes
+// the temp file, renames it to path, and syncs and closes dir. On write,
+// sync, close, or rename failure it attempts to remove the temp file before
+// returning the error. Error messages never include data.
+func Write(fsys vfs.FS, dir, path string, data []byte) error {
+	if err := WriteTemp(fsys, path, data); err != nil {
+		return err
+	}
+	return CommitTemp(fsys, dir, path)
 }
 
 func writeAll(w io.Writer, b []byte) error {

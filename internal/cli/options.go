@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,8 +27,18 @@ func usagef(format string, args ...any) error {
 
 // builtOptions are the common options that the commands take. A command
 // refuses to start when one of the other common options is given, with a
-// flag or with its environment variable.
-var builtOptions = []clidefs.Option{clidefs.OptionAddr, clidefs.OptionTenant, clidefs.OptionFenceToken, clidefs.OptionFormat}
+// flag or with its environment variable, unless parseOptions explicitly allows
+// it for that command.
+var builtOptions = []clidefs.Option{
+	clidefs.OptionAddr,
+	clidefs.OptionToken,
+	clidefs.OptionTenant,
+	clidefs.OptionFenceToken,
+	clidefs.OptionTlsCa,
+	clidefs.OptionInsecure,
+	clidefs.OptionFormat,
+	clidefs.OptionDataDir,
+}
 
 // Output formats of the option --format.
 const (
@@ -35,16 +46,22 @@ const (
 	formatJSON  = "json"
 )
 
-// remoteOptions are the values of the common options of a remote command.
+// remoteOptions are the values of the common options of a command.
 type remoteOptions struct {
-	addr string
+	addr  string
+	token fencetoken.BearerSecret
 	// tenant is the tenant of --tenant, with the full name of its type, or
 	// nil without --tenant.
-	tenant *osmiav1.TenantKey
+	tenant    *osmiav1.TenantKey
+	hasTenant bool
 	// fenceToken is the fence token of --fence-token, in its canonical
 	// form, or "" without one.
-	fenceToken string
-	format     string
+	fenceToken    string
+	hasFenceToken bool
+	tlsCA         string
+	insecure      bool
+	format        string
+	dataDir       string
 }
 
 // commandFlag is a flag that one command takes, besides the common options.
@@ -71,6 +88,12 @@ var errHelp = errors.New("help")
 // exactly the arguments that are not flags that its definition names, in
 // their order. stdoutTerminal decides the default of --format.
 func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, []string, error) {
+	return parseOptions(cmd, args, own, nil, lookupEnv, stdoutTerminal)
+}
+
+// parseOptions is parseRemote with extraAllowed listing additional common
+// options accepted by cmd beyond builtOptions (for example --tag on ready).
+func parseOptions(cmd clidefs.Command, args []string, own []commandFlag, extraAllowed []clidefs.Option, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, []string, error) {
 	options := cmd.Options()
 	if asksHelp(func(name string) bool {
 		if f := findFlag(own, name); f != nil {
@@ -144,7 +167,7 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 		if !ok {
 			continue
 		}
-		if !isBuilt(o) {
+		if !isBuilt(o) && !slices.Contains(extraAllowed, o) {
 			if _, flag := given[o.Name()]; flag {
 				return remoteOptions{}, nil, usagef("the flag %s is not implemented", o.Name())
 			}
@@ -164,10 +187,23 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 		}
 		return remoteOptions{}, nil, usagef("osmia %s takes %d arguments that are not flags, but got %d", cmd.Name(), len(want), len(positional))
 	}
+	_, hasTenant := values[clidefs.OptionTenant.Name()]
+	_, hasFenceToken := values[clidefs.OptionFenceToken.Name()]
+	insecure := values[clidefs.OptionInsecure.Name()] == "true"
+	tlsCA := values[clidefs.OptionTlsCa.Name()]
+	if tlsCA != "" && insecure {
+		return remoteOptions{}, nil, usagef("%s and %s cannot be used together", clidefs.OptionTlsCa.Name(), clidefs.OptionInsecure.Name())
+	}
 	opts := remoteOptions{
-		addr:       valueOr(values, clidefs.OptionAddr),
-		fenceToken: values[clidefs.OptionFenceToken.Name()],
-		format:     values[clidefs.OptionFormat.Name()],
+		addr:          valueOr(values, clidefs.OptionAddr),
+		token:         fencetoken.NewBearerSecret(values[clidefs.OptionToken.Name()]),
+		hasTenant:     hasTenant,
+		fenceToken:    values[clidefs.OptionFenceToken.Name()],
+		hasFenceToken: hasFenceToken,
+		tlsCA:         tlsCA,
+		insecure:      insecure,
+		format:        values[clidefs.OptionFormat.Name()],
+		dataDir:       valueOr(values, clidefs.OptionDataDir),
 	}
 	if v, ok := values[clidefs.OptionTenant.Name()]; ok {
 		tn, err := parseTenant(v)
@@ -223,12 +259,14 @@ func valueOr(values map[string]string, o clidefs.Option) string {
 	return v
 }
 
-// checkValue checks a value of the option o. The error of a fence token
-// does not hold the value, which is a secret.
+// checkValue checks a value of the option o. Errors for token and fence
+// token values never include the secret value.
 func checkValue(o clidefs.Option, v string) error {
 	switch {
 	case o == clidefs.OptionAddr:
 		return checkAddr(v)
+	case o == clidefs.OptionToken:
+		return checkTokenHeader(v)
 	case o == clidefs.OptionFenceToken:
 		_, err := fencetoken.Parse(v)
 		return err
@@ -236,8 +274,23 @@ func checkValue(o clidefs.Option, v string) error {
 		if v != formatTable && v != formatJSON {
 			return fmt.Errorf("the format %q is not %q or %q", v, formatTable, formatJSON)
 		}
+	case o == clidefs.OptionDataDir:
+		if v == "" {
+			return errors.New("the data directory must not be empty")
+		}
 	case o.Kind() == clidefs.OptionKindBool:
 		return checkBool(o.Name(), v)
+	}
+	return nil
+}
+
+// checkTokenHeader rejects bytes that HTTP headers cannot carry so net/http
+// never returns a quoted header error containing the secret token.
+func checkTokenHeader(v string) error {
+	for i := range len(v) {
+		if v[i] < 0x20 || v[i] > 0x7e {
+			return errors.New("the token contains a byte that is not valid in an HTTP header")
+		}
 	}
 	return nil
 }
@@ -250,24 +303,47 @@ func checkBool(name, v string) error {
 	return nil
 }
 
-// checkAddr checks the address of the server. The CLI connects without TLS,
-// so it connects only to localhost or a loopback address.
+// checkAddr checks that v is a host:port pair with a non-empty host and a port
+// in 1..65535.
 func checkAddr(v string) error {
 	host, port, err := net.SplitHostPort(v)
 	if err != nil {
 		return fmt.Errorf("the address %q is not a host and a port", v)
 	}
+	if host == "" {
+		return fmt.Errorf("the address %q has no host", v)
+	}
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 		return fmt.Errorf("the port of the address %q is not from 1 to 65535", v)
 	}
-	if host == "localhost" {
-		return nil
+	return nil
+}
+
+// isLoopbackHost reports whether host is ASCII localhost (case-insensitive) or
+// a loopback IP address in 127.0.0.0/8 or ::1.
+func isLoopbackHost(host string) bool {
+	if isASCIILocalhost(host) {
+		return true
 	}
 	ip, err := netip.ParseAddr(host)
-	if err != nil || !ip.IsLoopback() {
-		return errors.New("the address " + strconv.Quote(v) + " is not localhost or a loopback address, and a connection to another address needs TLS, which is not implemented")
+	return err == nil && !ip.Is4In6() && ip.IsLoopback()
+}
+
+func isASCIILocalhost(host string) bool {
+	const want = "localhost"
+	if len(host) != len(want) {
+		return false
 	}
-	return nil
+	for i := range len(want) {
+		c := host[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // writeCommonOptions writes the common options of cmd for its help.

@@ -1,0 +1,472 @@
+package node
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
+)
+
+func TestCreateAdminTokenMissingDirOrWALCreatesNothing(t *testing.T) {
+	clk := clock.Real{}
+	t.Run("missing data dir", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "missing")
+		if _, err := CreateAdminToken(t.Context(), vfs.OS{}, dir, clk); err == nil {
+			t.Fatal("CreateAdminToken succeeded on missing data dir")
+		}
+		if _, err := (vfs.OS{}).Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected missing data dir not to be created, stat err = %v", err)
+		}
+	})
+	t.Run("data dir is a file", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "notadir")
+		if err := vfsWriteFile(vfs.OS{}, file, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateAdminToken(t.Context(), vfs.OS{}, file, clk); err == nil {
+			t.Fatal("CreateAdminToken succeeded when data dir is a file")
+		}
+	})
+	t.Run("missing wal dir", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := CreateAdminToken(t.Context(), vfs.OS{}, dir, clk); err == nil {
+			t.Fatal("CreateAdminToken succeeded on missing wal dir")
+		}
+		entries, err := (vfs.OS{}).List(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no files or dirs created, got %v", entries)
+		}
+	})
+	t.Run("wal path is a file", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := vfsWriteFile(vfs.OS{}, filepath.Join(dir, WALDir), []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateAdminToken(t.Context(), vfs.OS{}, dir, clk); err == nil {
+			t.Fatal("CreateAdminToken succeeded when wal is a file")
+		}
+	})
+}
+
+func vfsWriteFile(fsys vfs.FS, path string, data []byte) error {
+	f, err := fsys.Create(path)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	return errors.Join(werr, f.Sync(), f.Close())
+}
+
+func readAdminTokenRecord(t *testing.T, fsys vfs.FS, dir string, clk clock.Clock) (ids.ObjectID, catalog.TokenRecord, bool) {
+	t.Helper()
+	h, _, _ := testHalter()
+	ex := backgroundtest.New(t, clk)
+	n, err := Open(Options{FS: fsys, Dir: dir, Clock: clk, Stop: h.Stop, Executor: ex, AuthEnabled: true})
+	if err != nil {
+		t.Fatalf("open node: %v", err)
+	}
+	mv, err := n.meta.machine.Views().View()
+	if err != nil {
+		_ = n.Close(t.Context(), false)
+		t.Fatalf("meta view: %v", err)
+	}
+	var (
+		foundID  ids.ObjectID
+		foundRec catalog.TokenRecord
+		found    bool
+	)
+	tspan := catalog.TokenSpan()
+	serr := mv.Scan(tspan.Start, tspan.End, func(key, value []byte) error {
+		id, err := catalog.DecodeTokenKey(key)
+		if err != nil {
+			return err
+		}
+		rec, err := catalog.DecodeTokenRecord(value)
+		if err != nil {
+			return err
+		}
+		if rec.Name.IsReservedAdmin() {
+			foundID, foundRec, found = id, rec, true
+		}
+		return nil
+	})
+	cerr := errors.Join(mv.Close(), n.Close(t.Context(), false))
+	if err := errors.Join(serr, cerr); err != nil {
+		t.Fatal(err)
+	}
+	return foundID, foundRec, found
+}
+
+func TestCreateAdminTokenFailsWhenServerHoldsLock(t *testing.T) {
+	h, _, _ := testHalter()
+	dir := filepath.Join(t.TempDir(), "data")
+	clk := clock.Real{}
+	n, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clk, Stop: h.Stop, AuthEnabled: true}))
+	if err != nil {
+		t.Fatalf("open node: %v", err)
+	}
+	defer func() {
+		if err := n.Close(t.Context(), true); err != nil {
+			t.Errorf("close node: %v", err)
+		}
+	}()
+	if _, err := CreateAdminToken(t.Context(), vfs.OS{}, dir, clk); err == nil {
+		t.Fatal("CreateAdminToken succeeded while server held LOCK")
+	}
+	tmpPath := filepath.Join(dir, AdminTokenFileName+".tmp")
+	if _, err := (vfs.OS{}).Stat(tmpPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected no temp file when locked, stat err = %v", err)
+	}
+}
+
+func TestCreateAdminTokenFaultedTempFileLeavesCatalogUntouched(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failStage string
+	}{
+		{name: "create fails", failStage: "create"},
+		{name: "write fails", failStage: "write"},
+		{name: "sync fails", failStage: "sync"},
+		{name: "close fails", failStage: "close"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := vfs.NewMem()
+			dir := "data"
+			clk := clock.NewVirtual(clock.Real{})
+			h, _, _ := testHalter()
+			ex := backgroundtest.New(t, clk)
+			n, err := Open(Options{FS: mem, Dir: dir, Clock: clk, Stop: h.Stop, Executor: ex, AuthEnabled: true})
+			if err != nil {
+				t.Fatalf("open initial node: %v", err)
+			}
+			if _, err := n.Lead(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := n.BootstrapAdmin(t.Context(), opt.None[fencetoken.StaticDigest]()); err != nil {
+				t.Fatal(err)
+			}
+			if err := n.Close(t.Context(), true); err != nil {
+				t.Fatal(err)
+			}
+			tokenPath := filepath.Join(dir, AdminTokenFileName)
+			tmpPath := tokenPath + ".tmp"
+			origRaw, err := vfs.ReadFile(mem, tokenPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origID, origRec, ok := readAdminTokenRecord(t, mem, dir, clk)
+			if !ok {
+				t.Fatal("expected initial admin record")
+			}
+
+			injected := errors.New("injected " + tc.failStage + " failure")
+			var hit atomic.Bool
+			hooked := &vfstest.HookFS{
+				Base: mem,
+				OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+					if name != tmpPath {
+						return base.Create(name)
+					}
+					if tc.failStage == "create" {
+						hit.Store(true)
+						return nil, injected
+					}
+					f, err := base.Create(name)
+					if err != nil {
+						return nil, err
+					}
+					return &vfstest.HookFile{
+						Base: f,
+						OnWrite: func(bf vfs.File, p []byte) (int, error) {
+							if tc.failStage == "write" {
+								hit.Store(true)
+								return 0, injected
+							}
+							return bf.Write(p)
+						},
+						OnSync: func(bf vfs.File) error {
+							if tc.failStage == "sync" {
+								hit.Store(true)
+								return injected
+							}
+							return bf.Sync()
+						},
+						OnClose: func(bf vfs.File) error {
+							if tc.failStage == "close" {
+								hit.Store(true)
+								_ = bf.Close()
+								return injected
+							}
+							return bf.Close()
+						},
+					}, nil
+				},
+			}
+			_, err = CreateAdminToken(t.Context(), hooked, dir, clk)
+			if !errors.Is(err, injected) {
+				t.Fatalf("CreateAdminToken error = %v, want %v", err, injected)
+			}
+			if !hit.Load() {
+				t.Fatalf("fault hook %s was never triggered", tc.failStage)
+			}
+			if _, serr := mem.Stat(tmpPath); !errors.Is(serr, fs.ErrNotExist) {
+				t.Fatalf("stale temp file %s remained: %v", tmpPath, serr)
+			}
+			afterRaw, err := vfs.ReadFile(mem, tokenPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(afterRaw, origRaw) {
+				t.Fatal("existing admin-token file changed after temp failure")
+			}
+			afterID, afterRec, ok := readAdminTokenRecord(t, mem, dir, clk)
+			if !ok {
+				t.Fatal("admin record vanished after temp failure")
+			}
+			if afterID != origID || afterRec.Digest != origRec.Digest || afterRec.Generation != origRec.Generation {
+				t.Fatalf("admin record mutated after temp failure: got (id=%d, gen=%d, sameDigest=%t), want (id=%d, gen=%d, true)",
+					afterID, afterRec.Generation, afterRec.Digest == origRec.Digest, origID, origRec.Generation)
+			}
+		})
+	}
+}
+
+func TestCreateAdminTokenRotatesIDPrunesUsageAndPreservesOtherTokens(t *testing.T) {
+	mem := vfs.NewMem()
+	dir := "data"
+	clk := clock.NewVirtual(clock.Real{})
+	h, _, _ := testHalter()
+	ex := backgroundtest.New(t, clk)
+	n, err := Open(Options{FS: mem, Dir: dir, Clock: clk, Stop: h.Stop, Executor: ex, AuthEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.BootstrapAdmin(t.Context(), opt.None[fencetoken.StaticDigest]()); err != nil {
+		t.Fatal(err)
+	}
+	_, otherHex, err := fencetoken.GenerateStaticToken(strings.NewReader("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runSQL(t, lead, "CREATE TOKEN other WITH (role = 'read_all', sha256 = '"+otherHex+"')"); err != nil {
+		t.Fatal(err)
+	}
+	oldAdminID := findTokenIDByName(t, n, "admin")
+	otherID := findTokenIDByName(t, n, "other")
+	usedAt := clk.Now().UTC().Truncate(time.Microsecond)
+	if err := n.notifyMetaCatalog(n.meta); err != nil {
+		t.Fatal(err)
+	}
+	n.RecordTokenUse(oldAdminID, usedAt)
+	n.RecordTokenUse(otherID, usedAt)
+	if err := n.Close(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenPath := filepath.Join(dir, AdminTokenFileName)
+	oldRaw, err := vfs.ReadFile(mem, tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var renamedTmpBeforeClose atomic.Bool
+	var committedTmp bool
+	var createdTmpBeforeRename bool
+	hooked := &vfstest.HookFS{
+		Base: mem,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if name == tokenPath+".tmp" {
+				createdTmpBeforeRename = true
+			}
+			return base.Create(name)
+		},
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			if oldname == tokenPath+".tmp" && newname == tokenPath {
+				if !createdTmpBeforeRename {
+					renamedTmpBeforeClose.Store(true)
+				}
+				committedTmp = true
+			}
+			return base.Rename(oldname, newname)
+		},
+	}
+
+	gotPath, err := CreateAdminToken(t.Context(), hooked, dir, clk)
+	if err != nil {
+		t.Fatalf("CreateAdminToken: %v", err)
+	}
+	if gotPath != tokenPath {
+		t.Fatalf("CreateAdminToken path = %q, want %q", gotPath, tokenPath)
+	}
+	if !committedTmp || renamedTmpBeforeClose.Load() {
+		t.Fatalf("unexpected temp/rename order: committed=%t earlyRename=%t", committedTmp, renamedTmpBeforeClose.Load())
+	}
+	if _, err := mem.Stat(tokenPath + ".tmp"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected temp file removed after rename, err = %v", err)
+	}
+	newRaw, err := vfs.ReadFile(mem, tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(newRaw, oldRaw) {
+		t.Fatal("CreateAdminToken kept the old admin token")
+	}
+	newDigest, err := fencetoken.ParseStaticToken(string(newRaw))
+	if err != nil {
+		t.Fatalf("new admin token is not canonical: %v", err)
+	}
+	newID, newRec, ok := readAdminTokenRecord(t, mem, dir, clk)
+	if !ok {
+		t.Fatal("missing rotated admin record")
+	}
+	if newID == oldAdminID {
+		t.Fatalf("rotated admin reused old token_id %d", oldAdminID)
+	}
+	if newRec.Generation != authz.TokenGeneration(1) {
+		t.Fatalf("rotated admin generation = %d, want 1", newRec.Generation)
+	}
+	if newRec.Digest != authz.NewTokenDigest(newDigest.Sum()) {
+		t.Fatal("rotated admin digest does not match written token file")
+	}
+	if newRec.ExpiresAt.IsSome() {
+		t.Fatalf("rotated admin unexpectedly has expires_at %v", newRec.ExpiresAt)
+	}
+
+	// Verify retired admin token_id was pruned from token-usage while other stayed.
+	tu, err := tokenuse.Open(mem, dir, clk, false)
+	if err != nil {
+		t.Fatalf("open tokenuse: %v", err)
+	}
+	if _, found := tu.LastUsed(oldAdminID); found {
+		t.Fatalf("retired admin token_id %d still present in token-usage", oldAdminID)
+	}
+	if gotAt, found := tu.LastUsed(otherID); !found || !gotAt.Equal(usedAt) {
+		t.Fatalf("other token_id %d last_used_at = (%v, %t), want (%v, true)", otherID, gotAt, found, usedAt)
+	}
+	if err := tu.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify old digest was deleted from 0x11 and new token works after reopen.
+	oldSum := sha256.Sum256(oldRaw)
+	h2, _, _ := testHalter()
+	ex2 := backgroundtest.New(t, clk)
+	n2, err := Open(Options{FS: mem, Dir: dir, Clock: clk, Stop: h2.Stop, Executor: ex2, AuthEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2Closed := false
+	defer func() {
+		if !n2Closed {
+			if err := n2.Close(t.Context(), false); err != nil {
+				t.Errorf("close reopened node: %v", err)
+			}
+		}
+	}()
+	if _, err := n2.Lead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := n2.notifyMetaCatalog(n2.meta); err != nil {
+		t.Fatal(err)
+	}
+	snap, ok := n2.AuthSnapshot()
+	if !ok {
+		t.Fatal("missing auth snapshot after reopen")
+	}
+	if _, found := snap.LookupTokenByDigest(authz.NewTokenDigest(oldSum)); found {
+		t.Fatal("old admin digest remained in catalog after rotation")
+	}
+	if tok, found := snap.LookupTokenByDigest(authz.NewTokenDigest(newDigest.Sum())); !found || tok.ID != newID {
+		t.Fatalf("new admin digest lookup = (%+v, %t), want ID %d", tok, found, newID)
+	}
+	mv, err := n2.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hasOldHash, herr := mv.Get(catalog.TokenHashKey(authz.NewTokenDigest(oldSum)))
+	cerr := mv.Close()
+	if herr != nil || cerr != nil {
+		t.Fatalf("check old hash key: (%v, %v)", herr, cerr)
+	}
+	if hasOldHash {
+		t.Fatal("old 0x11 hash record was not deleted")
+	}
+
+	// Dropping admin and running CreateAdminToken recreates it cleanly.
+	n2Closed = true
+	if err := n2.Close(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	// Replace old node close defer by reopening directly with a drop.
+	h3, _, _ := testHalter()
+	ex3 := backgroundtest.New(t, clk)
+	n3, err := Open(Options{FS: mem, Dir: dir, Clock: clk, Stop: h3.Stop, Executor: ex3, AuthEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead3, err := n3.Lead(t.Context())
+	if err != nil {
+		_ = n3.Close(t.Context(), false)
+		t.Fatal(err)
+	}
+	if err := runSQL(t, lead3, "DROP TOKEN admin"); err == nil {
+		// Expected INVALID_STATE because admin is the last unscoped admin; grant admin to other first.
+		_ = n3.Close(t.Context(), false)
+		t.Fatal("DROP last admin unexpectedly succeeded")
+	}
+	if err := runSQL(t, lead3, "CREATE ROLE backup_admin", "GRANT admin TO backup_admin", "ALTER TOKEN other SET (role = 'backup_admin')", "DROP TOKEN admin"); err != nil {
+		_ = n3.Close(t.Context(), false)
+		t.Fatal(err)
+	}
+	if err := n3.Close(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateAdminToken(t.Context(), mem, dir, clk); err != nil {
+		t.Fatalf("CreateAdminToken after DROP TOKEN admin: %v", err)
+	}
+	recreatedID, recreatedRec, ok := readAdminTokenRecord(t, mem, dir, clk)
+	if !ok || recreatedID <= newID || recreatedRec.Generation != authz.TokenGeneration(1) {
+		t.Fatalf("recreated admin = (id=%d, gen=%d, ok=%t), want id>%d gen=1 ok=true", recreatedID, recreatedRec.Generation, ok, newID)
+	}
+
+	// Verify Rename failure returns an error and removes admin-token.tmp.
+	renameErr := errors.New("injected rename failure")
+	hookRename := &vfstest.HookFS{
+		Base: mem,
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			if oldname == tokenPath+".tmp" && newname == tokenPath {
+				return renameErr
+			}
+			return base.Rename(oldname, newname)
+		},
+	}
+	if _, err := CreateAdminToken(t.Context(), hookRename, dir, clk); !errors.Is(err, renameErr) {
+		t.Fatalf("CreateAdminToken rename failure = %v, want %v", err, renameErr)
+	}
+	if _, serr := mem.Stat(tokenPath + ".tmp"); !errors.Is(serr, fs.ErrNotExist) {
+		t.Fatalf("temp file remained after rename failure: %v", serr)
+	}
+}

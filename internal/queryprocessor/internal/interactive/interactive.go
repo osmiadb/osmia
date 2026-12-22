@@ -137,6 +137,13 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 	if err := b.Cap.Check(); err != nil {
 		return err
 	}
+	var fenceCaller keyspace.FenceCaller
+	if _, hasTenant := b.Tenant.Get(); hasTenant {
+		var err error
+		if fenceCaller, err = FenceCallerOf(b.Cap); err != nil {
+			return err
+		}
+	}
 	if err := deps.Slots.Begin(deps.Kind); err != nil {
 		return err
 	}
@@ -208,7 +215,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 	if b.ReadOnly {
 		it.tx.ReadOnly()
 	}
-	if err := it.admit(s, b.Fence); err != nil {
+	if err := it.admit(s, b.Fence, fenceCaller); err != nil {
 		return err
 	}
 	if key != nil && !it.takeOver {
@@ -448,12 +455,26 @@ func (k *keyOfInteractive) committed(c *idempotency.Counter) {
 	}
 }
 
-func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest) error {
+// FenceCallerOf converts the principal identity of dc into a validated
+// keyspace.FenceCaller.
+func FenceCallerOf(dc auth.DataTxCap) (keyspace.FenceCaller, error) {
+	p := dc.Principal()
+	var tokenName, issuerName opt.Val[string]
+	if tn, ok := p.TokenName().Get(); ok {
+		tokenName = opt.Some(tn.String())
+	}
+	if iss, ok := p.IssuerName().Get(); ok {
+		issuerName = opt.Some(iss.String())
+	}
+	return keyspace.NewFenceCaller(tokenName, issuerName, p.Subject())
+}
+
+func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest, caller keyspace.FenceCaller) error {
 	tn := it.tx.Tenant()
 	if _, ok := tn.Get(); !ok {
 		return nil
 	}
-	it.tx.RequireFence(token)
+	it.tx.RequireFence(token, caller)
 	cur, fenced, err := FenceAt(s.Get, tn)
 	if err == nil {
 		_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: token}, commitrequest.FenceTransition{})

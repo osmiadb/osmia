@@ -1245,7 +1245,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if req.FencePrecondition != nil {
 		token = req.FencePrecondition.Token.Sum()
 	}
-	change, fenceMutation, fenceWrites, err := a.fences.prepare(req.Tenant, fence, token, now, a.clock.NewV7)
+	change, fenceMutation, fenceWrites, err := a.fences.prepare(req.Tenant, fence, token, req.FenceTransition.Caller, now, a.clock.NewV7)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}

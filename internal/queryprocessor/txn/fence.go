@@ -6,14 +6,17 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// fenceState holds the fence precondition required at commit and the fence
-// transition recorded by FENCE TENANT / UNFENCE TENANT statements.
+// fenceState holds the fence precondition required at commit, the validated
+// caller identity for FENCE TENANT, and the fence transition recorded by
+// FENCE TENANT / UNFENCE TENANT statements.
 type fenceState struct {
 	precondition opt.Val[commitrequest.FencePrecondition]
+	caller       keyspace.FenceCaller
 	transition   commitrequest.FenceTransition
 }
 
@@ -27,9 +30,11 @@ type fenceState struct {
 
 // RequireFence makes the commit of t check the fence of its tenant, with the
 // digest token of the fence_token of its request, or the zero Digest when
-// the request has none.
-func (t *Tx) RequireFence(token fencetoken.Digest) {
+// the request has none, and stores caller to record on any fence created or
+// replaced by FENCE TENANT.
+func (t *Tx) RequireFence(token fencetoken.Digest, caller keyspace.FenceCaller) {
 	t.fence.precondition = opt.Some(commitrequest.FencePrecondition{Token: token})
+	t.fence.caller = caller
 }
 
 // FencePrecondition returns what the commit of t needs of the fence of its
@@ -56,7 +61,7 @@ func (t *Tx) FenceTenant(step commitrequest.FenceStep, replace [16]byte) error {
 	if !pre.Token.Has() {
 		return dberr.New(reasons.InvalidRequest, "FENCE TENANT runs in a request without a fence_token; make a fence token with osmia auth keygen --fence, and send it in the field fence_token of the request")
 	}
-	t.fence.transition.Fence, t.fence.transition.Replace = step, replace
+	t.fence.transition.Fence, t.fence.transition.Replace, t.fence.transition.Caller = step, replace, t.fence.caller
 	return nil
 }
 

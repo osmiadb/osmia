@@ -42,6 +42,7 @@ var queryprocessorComponents = map[string]Component{
 			"journal",
 			"journal/commitlog",
 			"journal/mem",
+			"queryprocessor/authz",
 			"queryprocessor/types/decimal",
 			"queryprocessor/types/jsonvalue",
 			"queryprocessor/types/sketch",

@@ -86,10 +86,10 @@ type fenceChange struct {
 }
 
 // prepare returns the change of the fence of the tenant t that the outcome
-// out makes, at the leader time now, with a new fence ID from newID, and
-// the mutation of the entry that writes it. ok is false when out changes
-// nothing.
-func (f *fences) prepare(t keyspace.Tenant, out commitrequest.FenceOutcome, token [32]byte, now time.Time, newID func() uuid.UUID) (c fenceChange, m logentry.Mutation, ok bool, err error) {
+// out makes, at the leader time now, with a new fence ID from newID and the
+// caller identity caller, and the mutation of the entry that writes it. ok is
+// false when out changes nothing.
+func (f *fences) prepare(t keyspace.Tenant, out commitrequest.FenceOutcome, token [32]byte, caller keyspace.FenceCaller, now time.Time, newID func() uuid.UUID) (c fenceChange, m logentry.Mutation, ok bool, err error) {
 	if !out.Writes() {
 		return fenceChange{}, nil, false, nil
 	}
@@ -100,7 +100,7 @@ func (f *fences) prepare(t keyspace.Tenant, out commitrequest.FenceOutcome, toke
 	if out.Unfenced {
 		return fenceChange{tenant: t, unfence: true, key: key}, logentry.TableDelete{Key: key}, true, nil
 	}
-	fence := keyspace.TenantFence{FenceID: [16]byte(newID()), TokenDigest: token, FencedAtMicros: ids.EpochMicrosOf(now)}
+	fence := keyspace.TenantFence{FenceID: [16]byte(newID()), TokenDigest: token, FencedAtMicros: ids.EpochMicrosOf(now), Caller: caller}
 	return fenceChange{tenant: t, fence: fence, key: key}, logentry.TablePut{Key: key, Value: keyspace.EncodeTenantFence(fence)}, true, nil
 }
 

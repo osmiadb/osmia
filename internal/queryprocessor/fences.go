@@ -179,7 +179,7 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 		done, err = p.recorded(tx, *b)
 		return nil, done, err
 	}
-	tx.RequireFence(b.fence)
+	tx.RequireFence(b.fence, b.fenceCaller)
 	cur, fenced, err := interactive.FenceAt(tx.Lookup, tn)
 	if err != nil {
 		return nil, false, err

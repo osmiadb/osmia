@@ -10,16 +10,19 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -99,14 +102,22 @@ func (p *Processor) ExecuteCatalogTx(ctx context.Context, steps []Step, fit func
 // BatchAuth authorizes a Batch as either a data transaction or a catalog
 // transaction on the Meta Shard. A nil BatchAuth fails closed with INTERNAL.
 type BatchAuth interface {
-	checkBatchAuth() (catalog bool, err error)
+	checkBatchAuth() (catalog bool, dataCap opt.Val[auth.DataTxCap], err error)
 }
 
 type dataBatchAuth struct{ cap auth.DataTxCap }
 type catalogBatchAuth struct{ cap auth.CatalogTxCap }
 
-func (a dataBatchAuth) checkBatchAuth() (bool, error)    { return false, a.cap.Check() }
-func (a catalogBatchAuth) checkBatchAuth() (bool, error) { return true, a.cap.Check() }
+func (a dataBatchAuth) checkBatchAuth() (bool, opt.Val[auth.DataTxCap], error) {
+	if err := a.cap.Check(); err != nil {
+		return false, opt.None[auth.DataTxCap](), err
+	}
+	return false, opt.Some(a.cap), nil
+}
+
+func (a catalogBatchAuth) checkBatchAuth() (bool, opt.Val[auth.DataTxCap], error) {
+	return true, opt.None[auth.DataTxCap](), a.cap.Check()
+}
 
 // DataBatch authorizes a data batch transaction with c.
 func DataBatch(c auth.DataTxCap) BatchAuth { return dataBatchAuth{cap: c} }
@@ -151,7 +162,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	if b.Auth == nil {
 		return nil, TxMeta{}, dberr.Internal(errors.New("batch authorization is missing"))
 	}
-	hasDDL, err := b.Auth.checkBatchAuth()
+	hasDDL, dataCap, err := b.Auth.checkBatchAuth()
 	if err != nil {
 		return nil, TxMeta{}, err
 	}
@@ -181,6 +192,14 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	if err := checkFencePlace(parsed, b.Fence); err != nil {
 		return nil, TxMeta{}, err
 	}
+	var fenceCaller keyspace.FenceCaller
+	if _, hasTenant := tn.Get(); hasTenant {
+		if dc, ok := dataCap.Get(); ok {
+			if fenceCaller, err = interactive.FenceCallerOf(dc); err != nil {
+				return nil, TxMeta{}, err
+			}
+		}
+	}
 	var target Shard
 	targetShard := shardmap.GlobalID
 	if hasDDL {
@@ -198,7 +217,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	} else if p.sharedRefs.IsMultiShard() {
 		target = p.router.Global()
 	}
-	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence}
+	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence, fenceCaller: fenceCaller}
 	if target != nil {
 		if sp, ok := target.Processor(); ok && sp != p {
 			return sp.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
@@ -300,10 +319,12 @@ type batchRun struct {
 	// usesShared is true when a run detected that a statement in the batch
 	// references a SHARED table.
 	usesShared bool
-	// readOnly and dryRun are the ReadOnly and DryRun of the Batch, and
-	// fence its Fence.
+	// readOnly and dryRun are the ReadOnly and DryRun of the Batch, fence
+	// its Fence, and fenceCaller the validated caller identity for FENCE
+	// TENANT.
 	readOnly, dryRun bool
 	fence            fencetoken.Digest
+	fenceCaller      keyspace.FenceCaller
 }
 
 // page returns the page of the step i of b.

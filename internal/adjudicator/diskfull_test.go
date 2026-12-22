@@ -114,6 +114,24 @@ func TestIsPureStreamOpRejectsFinalizeAndCatalogChange(t *testing.T) {
 	}
 }
 
+func TestIsPureStreamOpRejectsFenceWrite(t *testing.T) {
+	e := newStreamEnv(0)
+	e.a.strictDiskFull = true
+	e.a.diskFull = func() bool { return false }
+	tn := keyspace.ForTenant(testTenantType, "a")
+
+	req := Request{
+		Snapshot:          0,
+		Tenant:            tn,
+		FencePrecondition: &commitrequest.FencePrecondition{Token: fenceToken(t, 1)},
+		FenceTransition:   commitrequest.FenceTransition{Fence: commitrequest.FencePlain},
+		StreamOps:         []commitrequest.StreamOp{commitrequest.StreamTruncate{Stream: 1, Tenant: tn}},
+	}
+	if _, err := e.a.Commit(t.Context(), req); err == nil || !strings.Contains(err.Error(), "unset disk full policy") {
+		t.Fatalf("unstamped StreamOp request with a fence write = %v, want unset disk full policy error", err)
+	}
+}
+
 func TestHeldOutboxDeliveryRespondsBeforeDiskFull(t *testing.T) {
 	rcv := newOutboxEnv("shard_2", 0)
 	rcv.a.diskFull = func() bool { return true }

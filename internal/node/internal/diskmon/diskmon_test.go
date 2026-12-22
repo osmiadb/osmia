@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -410,6 +411,33 @@ func TestNextLowHoldsAcrossBackwardClockAndLongGap(t *testing.T) {
 		}
 		if m.DiskSpaceLow() {
 			t.Fatal("DiskSpaceLow stayed true after SampleInterval of flat free space")
+		}
+	})
+
+	t.Run("leaving_full_with_smaller_margin_keeps_low", func(t *testing.T) {
+		m, vc, avail, buf := enterLow(t)
+		for _, step := range []struct {
+			advance time.Duration
+			avail   uint64
+		}{
+			{2 * time.Hour, stop + 40*giB},
+			{time.Second, stop - 1},
+			{time.Second, stop + 1},
+		} {
+			if _, err := vc.Advance(step.advance); err != nil {
+				t.Fatal(err)
+			}
+			avail.Store(step.avail)
+			if err := m.Refresh(); err != nil {
+				t.Fatal(err)
+			}
+			if !m.DiskSpaceLow() {
+				t.Fatalf("DiskSpaceLow cleared at %+v", m.Snapshot())
+			}
+		}
+		want := []string{"disk_space_low", "writes_rejected", "writes_resumed"}
+		if evs := buf.events(t); !slices.Equal(evs, want) {
+			t.Fatalf("events = %v, want %v", evs, want)
 		}
 	})
 

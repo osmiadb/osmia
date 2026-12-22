@@ -24,6 +24,10 @@
 //     apart. Backward clock jumps prune samples after the new clock reading.
 //     Entry uses a 72h horizon and exit uses a 76h horizon with exact 128-bit
 //     integer arithmetic via math/bits.Mul64.
+//   - While the margin is positive and the ring spans less than
+//     SampleInterval, an active disk_space_low is kept unless the margin is
+//     strictly greater than that of the oldest sample. Leaving DISK_FULL does
+//     not clear it by itself.
 package diskmon
 
 import (
@@ -403,9 +407,6 @@ func (m *Monitor) nextLow(avail, stop uint64, curMargin signedBytes, now time.Ti
 	dt := now.Sub(oldest.at)
 	if dt < SampleInterval {
 		if !m.wasLow {
-			return false
-		}
-		if m.wasFull && avail > stop {
 			return false
 		}
 		if dt > 0 {

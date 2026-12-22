@@ -56,3 +56,19 @@ func OSClock(now time.Time) time.Time { return now }
 // OnOSClockMove does nothing in the release build, where no test moves the
 // clock of the operating system.
 func OnOSClockMove(func()) (remove func()) { return func() {} }
+
+// SetClock does nothing in the release build.
+func SetClock(func() time.Time) {}
+
+// DiskSpaceGen returns 0 in the release build.
+func DiskSpaceGen() uint64 { return 0 }
+
+// OnDiskSpace does nothing in the release build.
+func OnDiskSpace(func(DiskSpaceRequest) (DiskSpaceReply, error)) (remove func(), err error) {
+	return func() {}, nil
+}
+
+// SetDiskSpace does nothing in the release build.
+func SetDiskSpace(DiskSpaceRequest) (DiskSpaceReply, uint64, error) {
+	return DiskSpaceReply{}, 0, nil
+}

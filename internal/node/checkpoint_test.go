@@ -24,9 +24,10 @@ import (
 // files that it creates outside dir.
 type slowSyncFS struct {
 	vfstest.HookFS
-	dir         string
-	onSync      atomic.Pointer[func()]
-	heldCreates atomic.Int32
+	dir          string
+	onSync       atomic.Pointer[func()]
+	watchCreates atomic.Bool
+	heldCreates  atomic.Int32
 }
 
 func newSlowSyncFS(dir string) *slowSyncFS {
@@ -34,7 +35,7 @@ func newSlowSyncFS(dir string) *slowSyncFS {
 	f.HookFS = vfstest.HookFS{
 		Base: vfs.NewMem(),
 		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
-			if f.onSync.Load() != nil && !f.inDir(name) {
+			if f.watchCreates.Load() && !f.inDir(name) {
 				f.heldCreates.Add(1)
 			}
 			file, err := base.Create(name)
@@ -223,6 +224,7 @@ func TestAnInstallAndACloseWaitForACheckpoint(t *testing.T) {
 						return nil
 					}
 					<-dst.holding
+					dst.fsys.watchCreates.Store(true)
 					close(started)
 					if c == "install" {
 						otherErr = shardApplier{n: dst.n, sh: dst.n.global}.InstallSnapshot(snap)

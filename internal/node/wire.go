@@ -1,0 +1,320 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/delivery"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/node/internal/catsync"
+	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
+	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
+	"github.com/osmiadb/osmia/internal/node/internal/refkv"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/uptime"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/outbox"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+)
+
+// startNode starts the node on the opened parts. It registers the tasks of
+// the node that need no leader, and starts the runs of the Journals.
+func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, durable bool, o Options) *Node {
+	if o.MaxSharedDataBytes <= 0 {
+		o.MaxSharedDataBytes = refkv.DefaultMaxSharedDataBytes
+	}
+	byID := make(map[ids.ShardID]*shardUnit, len(shards))
+	for _, sh := range shards {
+		byID[sh.id] = sh
+	}
+	failed := make(chan error, len(shards))
+	dataShards := make([]*shardUnit, 0, len(shards)-1)
+	for _, sh := range shards {
+		if sh.id != shardmap.MetaID {
+			dataShards = append(dataShards, sh)
+		}
+	}
+	n := &Node{
+		cluster:    cl,
+		pool:       pool,
+		memory:     memory,
+		colCache:   colCache,
+		catalogs:   catalog.NewVersions(),
+		shards:     shards,
+		byID:       byID,
+		meta:       byID[shardmap.MetaID],
+		global:     byID[shardmap.GlobalID],
+		ref:        ref,
+		uptime:     up,
+		dataShards: dataShards,
+		durable:    durable,
+		failed:     failed,
+		stopCh:     make(chan struct{}),
+		o:          o,
+	}
+	n.router = newNodeRouter(n)
+	n.consumers = delivery.New(delivery.Config{
+		Shards:        newDeliveryAccess(n),
+		Executor:      o.Executor,
+		StopOnFailure: n.stopOnFailure,
+	})
+	obShards := make([]outbox.Shard, len(n.dataShards))
+	for i, sh := range n.dataShards {
+		obShards[i] = outboxShard{n: n, sh: sh}
+	}
+	n.outbox = outbox.New(outbox.Config{
+		Shards:        obShards,
+		Transport:     localOutboxTransport{n: n},
+		Committer:     outboxCommitter{n: n},
+		Placement:     outboxPlacement{n: n},
+		Executor:      o.Executor,
+		Clock:         o.Clock,
+		Logger:        o.Logger,
+		StopOnFailure: n.stopOnFailure,
+	})
+	n.outboxGate = n.outbox.Gate()
+	n.refSrc = refkv.NewSource(refkv.SourceConfig{
+		Store: n.ref,
+		ReadLSN: func(ctx context.Context) (logentry.LSN, error) {
+			target, err := n.global.log.ReadLSN(ctx)
+			if err != nil {
+				return 0, readLSNError(ctx, n.global, err)
+			}
+			return target, nil
+		},
+		AppendedLSN: func() logentry.LSN {
+			if adj := n.global.adj.Load(); adj != nil {
+				return adj.AppendedLSN()
+			}
+			return 0
+		},
+		StopCh:     n.stopCh,
+		FailureErr: n.failureErr,
+	})
+	catShards := make([]catsync.Shard, len(n.dataShards))
+	colShards := make([]colbuild.Shard, len(n.dataShards))
+	streamShards := make([]streamupkeep.Shard, len(n.dataShards))
+	consumerShards := make([]consumerupkeep.Shard, len(n.dataShards))
+	metricDataShards := make([]nodemetrics.Shard, len(n.dataShards))
+	cpShards := make([]checkpointer.Shard, len(n.shards))
+	metricAllShards := make([]nodemetrics.Shard, len(n.shards))
+	allMachines := make([]*statemachine.Machine, len(n.shards))
+	for i, sh := range n.shards {
+		allMachines[i] = sh.machine
+		cpShards[i] = checkpointer.Shard{
+			ID:           sh.id,
+			IsGlobal:     sh == n.global,
+			Machine:      sh.machine,
+			CommittedLSN: sh.log.CommittedLSN,
+			Checkpointed: sh.log.Checkpointed,
+			LockApply: func() checkpointer.ApplyGuard {
+				sh.applyMu.Lock()
+				return shardApplyGuard{sh: sh}
+			},
+		}
+		metricAllShards[i] = nodemetrics.Shard{
+			ID:             sh.id,
+			Machine:        sh.machine,
+			CatalogVersion: sh.catalogVersion,
+			OldestSnapshotAge: func() time.Duration {
+				if sh.proc == nil {
+					return 0
+				}
+				return sh.proc.Snapshots().OldestAge()
+			},
+		}
+	}
+	for i, sh := range n.dataShards {
+		catShards[i] = catsync.Shard{
+			ID:                 sh.id,
+			IsGlobal:           sh == n.global,
+			CatalogVersion:     sh.catalogVersion,
+			CommittedLSN:       sh.log.CommittedLSN,
+			Leading:            func() (shardcommit.Leader, error) { return sh.leading() },
+			View:               sh.machine.Views().View,
+			WaitCatalogApplied: func(ctx context.Context) error { return n.waitShardCatalogApplied(ctx, sh) },
+			WaitAppliedLSN:     func(ctx context.Context, target logentry.LSN) error { return n.waitShardAppliedLSN(ctx, sh, target) },
+		}
+		streamShards[i] = streamupkeep.Shard{
+			ID:           sh.id,
+			IsGlobal:     sh == n.global,
+			Machine:      sh.machine,
+			CommittedLSN: sh.log.CommittedLSN,
+			Leading:      func() (shardcommit.Leader, error) { return sh.leading() },
+			LeaderTime: func() (time.Time, error) {
+				adj, err := sh.leading()
+				if err != nil {
+					return time.Time{}, err
+				}
+				return adj.LeaderTime(), nil
+			},
+			HasLeader:   func() bool { return sh.adj.Load() != nil },
+			WaitApplied: func(ctx context.Context) error { return n.waitShardApplied(ctx, sh) },
+		}
+		consumerShards[i] = consumerupkeep.Shard{
+			ID:             sh.id,
+			IsGlobal:       sh == n.global,
+			Machine:        sh.machine,
+			CommittedLSN:   sh.log.CommittedLSN,
+			CatalogVersion: sh.catalogVersion,
+			Leading:        func() (shardcommit.Leader, error) { return sh.leading() },
+			ConsumerState: func(ctx context.Context, id ids.ObjectID) (adjudicator.ConsumerState, error) {
+				adj, err := sh.leading()
+				if err != nil {
+					return adjudicator.ConsumerState{}, err
+				}
+				return adj.ConsumerState(ctx, id)
+			},
+			WaitCatalogApplied: func(ctx context.Context) error { return n.waitShardCatalogApplied(ctx, sh) },
+		}
+		metricDataShards[i] = nodemetrics.Shard{
+			ID:             sh.id,
+			Machine:        sh.machine,
+			CatalogVersion: sh.catalogVersion,
+			OldestSnapshotAge: func() time.Duration {
+				if sh.proc == nil {
+					return 0
+				}
+				return sh.proc.Snapshots().OldestAge()
+			},
+		}
+		freeSpace := func() (opt.Val[uint64], error) { return opt.None[uint64](), nil }
+		if !o.InMemory {
+			fsys, dir := o.FS, ShardDir(o.Dir, sh.id)
+			freeSpace = func() (opt.Val[uint64], error) {
+				space, err := fsys.Statfs(dir)
+				if errors.Is(err, errors.ErrUnsupported) {
+					return opt.None[uint64](), nil
+				}
+				if err != nil {
+					return opt.None[uint64](), err
+				}
+				return opt.Some(space.Avail), nil
+			}
+		}
+		colShards[i] = colbuild.Shard{
+			ID:      sh.id,
+			Machine: sh.machine,
+			LockApply: func() func() {
+				sh.applyMu.Lock()
+				return sh.applyMu.Unlock
+			},
+			FreeSpace: freeSpace,
+		}
+	}
+	n.consumerUpkeep = consumerupkeep.New(consumerupkeep.Config{
+		DataShards: consumerShards,
+		CatchUpCatalog: func(ctx context.Context, shardID ids.ShardID) error {
+			return n.router.CatchUpCatalog(ctx, 0, shardID)
+		},
+		ConsumersReady: n.consumers.Ready,
+	})
+	n.streamUpkeep = streamupkeep.New(streamupkeep.Config{
+		Clock:         o.Clock,
+		Executor:      o.Executor,
+		DataShards:    streamShards,
+		StopOnFailure: n.stopOnFailure,
+		WakeRoom:      n.outbox.WakeRoom,
+		WakeUpkeep:    n.outbox.WakeUpkeep,
+		WakeEmit:      n.outbox.WakeEmit,
+		SyncSchedules: func(ctx context.Context) error {
+			target := n.syncer.ScheduleVersion()
+			if n.global.catalogVersion() >= target {
+				return nil
+			}
+			return n.syncer.SyncShardsTo(ctx, target, n.global.id)
+		},
+		RunConsumers: n.consumerUpkeep.RunConsumers,
+		RunSchedules: n.consumerUpkeep.RunSchedules,
+	})
+	n.syncer = catsync.New(catsync.Config{
+		BaseVersion:     n.meta.catalogVersion(),
+		Meta:            metaSyncShard(n),
+		DataShards:      catShards,
+		WakeTransitions: n.streamUpkeep.WakeTransitions,
+		WakeOutboxRetry: n.outbox.WakeRetry,
+		ConsumersReady:  n.consumers.Ready,
+	})
+	n.checkpointer = checkpointer.New(checkpointer.Config{
+		Clock:    o.Clock,
+		Executor: o.Executor,
+		Amount:   o.CheckpointAmount,
+		Interval: checkpointTime,
+		PendingBytes: func() int64 {
+			if n.cluster == nil {
+				return 0
+			}
+			return n.cluster.PendingBytes()
+		},
+		SaveUptime:    n.uptime.Save,
+		FlushRef:      n.ref.Flush,
+		Shards:        cpShards,
+		StopOnFailure: n.stopOnFailure,
+	})
+	n.columnar = colbuild.New(colbuild.Config{
+		Clock:         o.Clock,
+		Executor:      o.Executor,
+		Pool:          pool,
+		Cache:         colCache,
+		AllMachines:   allMachines,
+		DataShards:    colShards,
+		Checkpoint:    n.checkpointer.Checkpoint,
+		SetDue:        n.checkpointer.SetDue,
+		StopOnFailure: n.stopOnFailure,
+	})
+	n.metricsAgg = nodemetrics.NewAggregator(o.Metrics)
+	n.metricsCol = nodemetrics.NewCollector(nodemetrics.Config{
+		Clock:           o.Clock,
+		Pool:            pool,
+		Meta:            metricAllShards[slices.IndexFunc(n.shards, func(sh *shardUnit) bool { return sh == n.meta })],
+		Global:          metricAllShards[slices.IndexFunc(n.shards, func(sh *shardUnit) bool { return sh == n.global })],
+		AllShards:       metricAllShards,
+		DataShards:      metricDataShards,
+		Agg:             n.metricsAgg,
+		RouterEpoch:     func() ids.ShardMapEpoch { return n.router.currentMap().Epoch },
+		LagVersions:     n.syncer.LagVersions,
+		ConsumerWorkers: n.consumers.Workers,
+		ScheduleOverdue: consumerupkeep.ScheduleOverdue,
+	})
+	if o.Metrics != nil {
+		o.Metrics.ObserveStorage(n.metricsCol.Storage)
+		o.Metrics.ObserveCheckpoint(n.checkpointer.Pending)
+		o.Metrics.ObserveShards(n.metricsCol.Shards)
+		o.Metrics.ObserveColumnar(n.columnar.Metrics)
+	}
+	n.columnar.Start()
+	n.uptime.Start(o.Executor, n.stopOnFailure)
+	for _, sh := range n.shards {
+		sh.run = startJournalRun(n, sh)
+	}
+	return n
+}
+
+func (n *Node) server() sysview.Server {
+	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumers.Workers, OutboxLastError: n.outbox.LastError}
+	if !n.o.InMemory {
+		fsys, dir := n.o.FS, n.o.Dir
+		s.DiskFree = func() (uint64, error) {
+			space, err := fsys.Statfs(dir)
+			if err != nil {
+				return 0, fmt.Errorf("read the free space of the data directory %s: %w", dir, err)
+			}
+			return space.Avail, nil
+		}
+	}
+	return s
+}

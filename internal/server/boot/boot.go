@@ -51,7 +51,14 @@ func Run(ctx context.Context, d server.Deps) error {
 	srv := server.New(d, reg)
 	srv.Start(ln)
 	stallStartup()
-	fsys := disk(d.Disk, d.Halt)
+	fsys, stopDisk, err := disk(d.Disk, d.Halt, d.Config.DataDir, d.Clock)
+	if err != nil {
+		if cerr := srv.Close(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+		return server.NewStartupError(err)
+	}
+	defer stopDisk()
 	// The node writes nothing after Run returns.
 	defer fsys.Close()
 	ex := background.New(background.Options{Clock: d.Clock})
@@ -150,11 +157,15 @@ func stallLimit() time.Duration {
 // error. The limit is on the time that passes, which clock.Monotonic
 // measures, as the sleep of the watchdog does: a move of the clock of the
 // operating system is no time that a call waits.
-func disk(fsys vfs.FS, h *halt.Halter) *vfs.Watch {
+func disk(fsys vfs.FS, h *halt.Halter, dataDir string, clk clock.Clock) (*vfs.Watch, func(), error) {
 	if fsys == nil {
 		fsys = vfs.OS{}
 	}
-	return vfs.NewWatch(faultDisk(fsys), stallLimit(), clock.Monotonic, func(err error) {
+	inner, cleanup, err := faultDisk(fsys, dataDir, clk)
+	if err != nil {
+		return nil, nil, err
+	}
+	return vfs.NewWatch(inner, stallLimit(), clock.Monotonic, func(err error) {
 		_ = h.Stop(context.Background(), err)
-	})
+	}), cleanup, nil
 }

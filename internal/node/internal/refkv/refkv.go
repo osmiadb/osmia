@@ -169,6 +169,10 @@ func (s *Store) Scan(lower, upper []byte, fn func(key, value []byte) error) erro
 // Batches returns the written and durable batch counts of the underlying KV store.
 func (s *Store) Batches() (written, durable uint64) { return s.store.Batches() }
 
+// StepBytesMax returns the most bytes that a step of the projection store
+// may write on its current levels.
+func (s *Store) StepBytesMax() int64 { return s.store.StepBytesMax() }
+
 func (s *Store) loadShared() error {
 	shared := map[ids.ObjectID]struct{}{}
 	err := catalog.Scan(s.store.Scan).SharedTables(func(id catalog.ObjectID) error {

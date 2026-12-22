@@ -14,12 +14,14 @@ import (
 // StreamDelete deletes events of a stream of the Stream layer by their
 // positions, or the whole stream when Drop is true. Ranges are the
 // positions, in increasing order: the ranges do not overlap and do not
-// touch, and each starts before it ends. A StreamDelete that does not drop
-// the stream has at least one range.
+// touch, and each starts before it ends. Erase marks a deletion that requires
+// physical erasure within the range-delete erasure bound. A StreamDelete that
+// does not drop the stream has at least one range.
 type StreamDelete struct {
 	Stream StreamID
 	Drop   bool
 	Ranges []StreamPosRange
+	Erase  bool
 }
 
 // StreamPosRange is the positions from Start up to End. Start is in the
@@ -51,7 +53,7 @@ func CheckStreamDelete(i, n int, d StreamDelete) error {
 
 // streamDeleteMessage returns the message of d.
 func streamDeleteMessage(d StreamDelete) *internalv1.StreamDelete {
-	msg := &internalv1.StreamDelete{StreamId: uint64(d.Stream), Drop: d.Drop, Ranges: make([]*internalv1.StreamPositionRange, len(d.Ranges))}
+	msg := &internalv1.StreamDelete{StreamId: uint64(d.Stream), Drop: d.Drop, Ranges: make([]*internalv1.StreamPositionRange, len(d.Ranges)), Erase: d.Erase}
 	for j, r := range d.Ranges {
 		msg.Ranges[j] = &internalv1.StreamPositionRange{Start: uint64(r.Start), End: uint64(r.End)}
 	}
@@ -60,7 +62,7 @@ func streamDeleteMessage(d StreamDelete) *internalv1.StreamDelete {
 
 // streamDelete returns the StreamDelete of msg.
 func streamDelete(msg *internalv1.StreamDelete) StreamDelete {
-	d := StreamDelete{Stream: StreamID(msg.GetStreamId()), Drop: msg.GetDrop()}
+	d := StreamDelete{Stream: StreamID(msg.GetStreamId()), Drop: msg.GetDrop(), Erase: msg.GetErase()}
 	if rs := msg.GetRanges(); len(rs) > 0 {
 		d.Ranges = make([]StreamPosRange, len(rs))
 		for j, r := range rs {

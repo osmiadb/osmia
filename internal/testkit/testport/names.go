@@ -23,6 +23,7 @@ const (
 	IdempotencyKeyWait = "idempotency_key_wait"
 	BatchHoldAll       = "batch_hold_all"
 	OutboxAckHold      = "outbox_ack_hold"
+	DiskSpace          = "disk_space"
 
 	// The defects.
 	ServeTwice                     = "serve_twice"

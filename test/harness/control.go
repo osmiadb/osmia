@@ -93,15 +93,24 @@ type controlRequest struct {
 	// Count is the least number of the goroutines that the stalled request
 	// waits for at the point of the fault.
 	Count int `json:"count,omitempty"`
+	// Mode, AvailBytes, CapBytes, and ENOSPC configure a space request.
+	Mode       string  `json:"mode,omitempty"`
+	AvailBytes *uint64 `json:"avail_bytes,omitempty"`
+	CapBytes   *uint64 `json:"cap_bytes,omitempty"`
+	ENOSPC     bool    `json:"enospc,omitempty"`
 }
 
 // controlResponse is the response to a controlRequest.
 type controlResponse struct {
 	Error string `json:"error,omitempty"`
-	// Now is the time of the clock after a clock request.
+	// Now is the time of the clock after a clock or space request.
 	Now string `json:"now,omitempty"`
 	// Count is the count of a scene request.
 	Count *uint64 `json:"count,omitempty"`
+	// AvailBytes, UsedBytes, and SpaceGen are returned by a space request.
+	AvailBytes *uint64 `json:"avail_bytes,omitempty"`
+	UsedBytes  *uint64 `json:"used_bytes,omitempty"`
+	SpaceGen   *uint64 `json:"space_gen,omitempty"`
 }
 
 // control is the control connection of a server process.

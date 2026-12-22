@@ -1,6 +1,8 @@
 package checkpointer
 
 import (
+	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -72,6 +74,7 @@ func TestSetDueAndCheckpointReArmsWhenCommittedAheadOfSaved(t *testing.T) {
 			Amount:       100,
 			Interval:     30 * time.Minute,
 			PendingBytes: func() int64 { return 42 },
+			SaveUptime:   func() error { return nil },
 			FlushRef: func() error {
 				refFlushed++
 				return nil
@@ -146,6 +149,7 @@ func TestAfterApplyTriggersCheckpointAtAmount(t *testing.T) {
 			Amount:        100,
 			Interval:      30 * time.Minute,
 			PendingBytes:  func() int64 { return pending },
+			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -197,6 +201,7 @@ func TestSetDueImmediatelyAfterNewWakesTask(t *testing.T) {
 			Amount:        100,
 			Interval:      time.Minute,
 			PendingBytes:  func() int64 { return 0 },
+			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -239,6 +244,7 @@ func TestAcquireSerializesWithCheckpoint(t *testing.T) {
 			Amount:        100,
 			Interval:      30 * time.Minute,
 			PendingBytes:  func() int64 { return 0 },
+			SaveUptime:    func() error { return nil },
 			FlushRef:      func() error { return nil },
 			Shards:        nil,
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -258,6 +264,99 @@ func TestAcquireSerializesWithCheckpoint(t *testing.T) {
 		release()
 		if err := <-done; err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex, "global")
+		data, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: clk.Now(),
+			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, data); err != nil {
+			t.Fatal(err)
+		}
+
+		wantErr := errors.New("uptime disk full")
+		var mu sync.Mutex
+		var saved logentry.LSN
+		var order []string
+		var cpCalls []logentry.LSN
+		saveErr := wantErr
+		cp := New(Config{
+			Clock:        clk,
+			Executor:     ex,
+			Amount:       100,
+			Interval:     30 * time.Minute,
+			PendingBytes: func() int64 { return 1 },
+			SaveUptime: func() error {
+				order = append(order, "saveUptime")
+				return saveErr
+			},
+			FlushRef: func() error {
+				order = append(order, "flushRef")
+				return nil
+			},
+			Shards: []Shard{{
+				ID:           ids.ShardID("global"),
+				IsGlobal:     true,
+				Machine:      m,
+				CommittedLSN: func() logentry.LSN { return 1 },
+				Checkpointed: func(lsn logentry.LSN) error {
+					order = append(order, "checkpointed")
+					cpCalls = append(cpCalls, lsn)
+					return nil
+				},
+				LockApply: func() ApplyGuard {
+					mu.Lock()
+					return testApplyGuard{mu: &mu, saved: &saved}
+				},
+			}},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := cp.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		cp.SetDue()
+		if err := cp.Checkpoint(); !errors.Is(err, wantErr) {
+			t.Fatalf("Checkpoint err = %v, want wrapping %v", err, wantErr)
+		}
+		if !m.Unflushed() {
+			t.Fatal("SaveUptime error did not abort Checkpoint before flushing shard")
+		}
+		if len(order) != 1 || order[0] != "saveUptime" || len(cpCalls) != 0 {
+			t.Fatalf("order = %v cpCalls = %v after SaveUptime error, want [saveUptime] and []", order, cpCalls)
+		}
+		if !cp.due().IsZero() {
+			t.Fatalf("due = %v after aborted Checkpoint, want zero", cp.due())
+		}
+
+		order = nil
+		saveErr = nil
+		if err := cp.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		wantOrder := []string{"saveUptime", "flushRef", "checkpointed"}
+		if !slices.Equal(order, wantOrder) {
+			t.Fatalf("Checkpoint order = %v, want %v", order, wantOrder)
+		}
+		if !slices.Equal(cpCalls, []logentry.LSN{1}) {
+			t.Fatalf("cpCalls = %v, want [1]", cpCalls)
 		}
 	})
 }

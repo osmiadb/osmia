@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -42,7 +43,10 @@ func EncodeEntry(e Entry) ([]byte, error) {
 			if err := CheckRange(i, len(e.Mutations), eff); err != nil {
 				return nil, fmt.Errorf("encode the entry: %w", err)
 			}
-			kind = &internalv1.Effect{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: eff.Lower, Upper: eff.Upper}}}
+			if eff.Elapsed < 0 {
+				return nil, fmt.Errorf("encode the entry: mutation %d of %d has negative elapsed duration %s", i, len(e.Mutations), eff.Elapsed)
+			}
+			kind = &internalv1.Effect{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: eff.Lower, Upper: eff.Upper, ElapsedNanos: uint64(eff.Elapsed)}}}
 		case StreamAppend:
 			kind = &internalv1.Effect{Kind: &internalv1.Effect_StreamAppend{StreamAppend: &internalv1.StreamAppend{StreamId: uint64(eff.Stream), Position: uint64(eff.Position), Events: eff.Events}}}
 		case StreamDelete:
@@ -127,7 +131,11 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 			e.Mutations[i] = TableDelete{Key: kind.TableDelete.GetKey()}
 		case *internalv1.Effect_TableDeleteRange:
 			r := kind.TableDeleteRange
-			del := TableDeleteRange{Lower: r.GetLower(), Upper: r.GetUpper()}
+			elapsed := r.GetElapsedNanos()
+			if elapsed > math.MaxInt64 {
+				return Entry{}, fmt.Errorf("decode the entry at LSN %d: mutation %d of %d has elapsed_nanos %d above %d", lsn, i, len(msg.Effects), elapsed, int64(math.MaxInt64))
+			}
+			del := TableDeleteRange{Lower: r.GetLower(), Upper: r.GetUpper(), Elapsed: time.Duration(elapsed)}
 			if err := CheckRange(i, len(msg.Effects), del); err != nil {
 				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
 			}

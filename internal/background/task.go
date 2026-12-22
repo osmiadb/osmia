@@ -36,7 +36,7 @@ type Step func(ctx context.Context) (Next, error)
 type taskState uint8
 
 const (
-	// idle: the task has no work, and waits for a wake.
+	// idle: the task has no work, and waits for a wake or a schedule.
 	idle taskState = iota
 	// ready: the task can run, and waits for a step, in the ready list of
 	// the executor.
@@ -86,11 +86,11 @@ type Task struct {
 }
 
 // Register registers a task with the name, the class, and the step. The task
-// has no work until something wakes it. When a step returns an error, the
-// executor runs no more steps of the task, and calls failed with the error,
-// on the goroutine that ran the step, with no lock of the executor held.
-// Register panics on a closed executor, and when the class is not a class of
-// this package or step or failed is nil.
+// has no work until something wakes or schedules it. When a step returns an
+// error, the executor runs no more steps of the task, and calls failed with
+// the error, on the goroutine that ran the step, with no lock of the
+// executor held. Register panics on a closed executor, and when the class is
+// not a class of this package or step or failed is nil.
 func (e *Executor) Register(name string, class Class, step Step, failed func(error)) *Task {
 	if int(class) >= classCount {
 		// Precondition: callers pass a defined Class constant (< classCount).
@@ -140,6 +140,43 @@ func (t *Task) Wake() {
 		e.readyLocked(t)
 		e.disarmLocked()
 	case ready, running, failed, closed:
+	}
+}
+
+// Schedule arms an idle task for at, or moves the deadline of a waiting task
+// earlier to at. If at is at or before the current clock time, the task
+// becomes able to run now. Unlike Wake, Schedule does nothing when the task
+// is ready, running, waiting at or before at, elapsing, failed, or closed.
+func (t *Task) Schedule(at time.Time) {
+	e := t.e
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if t.closing {
+		return
+	}
+	switch t.state {
+	case idle:
+		e.gen++
+		if !at.After(e.clock.Now()) {
+			t.awake.Store(true)
+			e.readyLocked(t)
+			return
+		}
+		e.holdLocked(t, waiting, &e.waiting[t.class], at)
+	case waiting:
+		if !at.Before(t.at) {
+			return
+		}
+		e.gen++
+		e.waiting[t.class].Remove(t.index)
+		if !at.After(e.clock.Now()) {
+			t.awake.Store(true)
+			e.readyLocked(t)
+			e.disarmLocked()
+			return
+		}
+		e.holdLocked(t, waiting, &e.waiting[t.class], at)
+	case ready, running, elapsing, failed, closed:
 	}
 }
 

@@ -74,6 +74,13 @@ message TableDelete {
 message TableDeleteRange {
   bytes lower = 1;
   bytes upper = 2;
+  // The elapsed time since the range deletion originated, in nanoseconds, or 0
+  // when the deletion originates with this entry.
+  //
+  // Skip: an old binary that skips this field applies the same logical
+  // deletion to the KV layer, because the field only carries physical
+  // erasure timing metadata.
+  uint64 elapsed_nanos = 3;
 }
 
 // StreamAppend adds events to a stream of the Stream layer, at a fixed
@@ -98,6 +105,13 @@ message StreamDelete {
   // The positions of the events that the stream loses, in increasing
   // order. The ranges do not overlap and do not touch.
   repeated StreamPositionRange ranges = 3;
+  // Whether the deleted events require physical erasure within the
+  // range-delete erasure bound.
+  //
+  // Skip: an old binary that skips this field applies the same logical
+  // deletion to the Stream layer, because the field only marks physical
+  // erasure urgency.
+  bool erase = 4;
 }
 
 // StreamPositionRange is the positions from start up to end. start is in the

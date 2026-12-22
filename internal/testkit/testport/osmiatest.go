@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -134,9 +135,189 @@ var (
 	clockMu      sync.Mutex
 	clockStopped bool
 	clockAt      time.Time
+	spaceClock   func() time.Time
 	moved        = map[uint64]func(){}
 	lastMoved    uint64
 )
+
+var (
+	spaceMu       sync.Mutex
+	spaceHandlers = map[uint64]func(DiskSpaceRequest) (DiskSpaceReply, error){}
+	spaceLastID   uint64
+	spacePending  DiskSpaceRequest
+	spaceApplying chan struct{}
+	spaceGen      atomic.Uint64
+)
+
+const (
+	wireSpaceAvail = "avail"
+	wireSpaceCap   = "cap"
+	wireSpaceClear = "clear"
+)
+
+// SetClock configures the clock reader used for space replies while os_clock
+// is running.
+func SetClock(now func() time.Time) {
+	clockMu.Lock()
+	spaceClock = now
+	clockMu.Unlock()
+}
+
+// DiskSpaceGen returns the monotonic transition sequence bumped on each space
+// control request or SetDiskSpace call.
+func DiskSpaceGen() uint64 { return spaceGen.Load() }
+
+// OnDiskSpace binds h under a monotonic ID to apply simulated disk-space
+// transitions outside testport mutexes. Any pending startup override is
+// consumed and applied through h before subsequent SetDiskSpace calls run, and
+// before OnDiskSpace returns; if applying it fails, h is detached and the
+// error is returned. The returned remove function detaches only this binding.
+func OnDiskSpace(h func(DiskSpaceRequest) (DiskSpaceReply, error)) (remove func(), err error) {
+	if h == nil {
+		return nil, errors.New("register disk space handler: handler is nil")
+	}
+	spaceMu.Lock()
+	for spaceApplying != nil {
+		ch := spaceApplying
+		spaceMu.Unlock()
+		<-ch
+		spaceMu.Lock()
+	}
+	spaceLastID++
+	id := spaceLastID
+	spaceHandlers[id] = h
+	pending := spacePending
+	spacePending = nil
+	var done chan struct{}
+	if pending != nil {
+		done = make(chan struct{})
+		spaceApplying = done
+	}
+	spaceMu.Unlock()
+
+	if pending != nil {
+		ok := false
+		func() {
+			defer func() {
+				spaceMu.Lock()
+				if !ok {
+					delete(spaceHandlers, id)
+				}
+				spaceApplying = nil
+				close(done)
+				spaceMu.Unlock()
+			}()
+			_, err = h(pending)
+			ok = err == nil
+		}()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return func() {
+		spaceMu.Lock()
+		delete(spaceHandlers, id)
+		spaceMu.Unlock()
+	}, nil
+}
+
+// SetDiskSpace records and applies req, bumps DiskSpaceGen, and invokes the
+// newest bound disk-space handler outside testport mutexes. It waits for any
+// in-flight startup override application to complete before running.
+func SetDiskSpace(req DiskSpaceRequest) (DiskSpaceReply, uint64, error) {
+	if err := validateDiskSpaceRequest(req); err != nil {
+		return DiskSpaceReply{}, 0, err
+	}
+	spaceMu.Lock()
+	for spaceApplying != nil {
+		ch := spaceApplying
+		spaceMu.Unlock()
+		<-ch
+		spaceMu.Lock()
+	}
+	gen := spaceGen.Add(1)
+	var h func(DiskSpaceRequest) (DiskSpaceReply, error)
+	if len(spaceHandlers) > 0 {
+		ids := slices.Sorted(maps.Keys(spaceHandlers))
+		h = spaceHandlers[ids[len(ids)-1]]
+	} else if _, isClear := req.(DiskSpaceClear); isClear {
+		spacePending = nil
+	} else {
+		spacePending = req
+	}
+	spaceMu.Unlock()
+	if h != nil {
+		reply, err := h(req)
+		if err != nil {
+			return DiskSpaceReply{}, gen, err
+		}
+		return reply, gen, nil
+	}
+	now := spaceNow()
+	switch r := req.(type) {
+	case DiskSpaceAvail:
+		return DiskSpaceReply{AvailBytes: r.AvailBytes, Now: now}, gen, nil
+	case DiskSpaceCap:
+		return DiskSpaceReply{AvailBytes: r.CapBytes, Now: now}, gen, nil
+	case DiskSpaceClear:
+		return DiskSpaceReply{Now: now}, gen, nil
+	default:
+		return DiskSpaceReply{Now: now}, gen, nil
+	}
+}
+
+func spaceNow() time.Time {
+	clockMu.Lock()
+	stopped, at, read := clockStopped, clockAt, spaceClock
+	clockMu.Unlock()
+	if stopped {
+		return at
+	}
+	if read != nil {
+		return read()
+	}
+	return time.Time{}
+}
+
+func validateDiskSpaceRequest(req DiskSpaceRequest) error {
+	switch req.(type) {
+	case DiskSpaceAvail, DiskSpaceCap, DiskSpaceClear:
+		return nil
+	case nil:
+		return errors.New("the space request is nil; use DiskSpaceAvail, DiskSpaceCap, or DiskSpaceClear")
+	default:
+		return fmt.Errorf("unknown space request type %T", req)
+	}
+}
+
+func buildDiskSpaceRequest(req request) (DiskSpaceRequest, error) {
+	switch req.Mode {
+	case wireSpaceAvail:
+		if req.AvailBytes == nil {
+			return nil, errors.New("the space request with mode avail requires avail_bytes")
+		}
+		if req.CapBytes != nil || req.ENOSPC {
+			return nil, errors.New("the space request with mode avail takes neither cap_bytes nor enospc")
+		}
+		return DiskSpaceAvail{AvailBytes: *req.AvailBytes}, nil
+	case wireSpaceCap:
+		if req.CapBytes == nil {
+			return nil, errors.New("the space request with mode cap requires cap_bytes")
+		}
+		if req.AvailBytes != nil {
+			return nil, errors.New("the space request with mode cap does not take avail_bytes")
+		}
+		return DiskSpaceCap{CapBytes: *req.CapBytes, ENOSPC: req.ENOSPC}, nil
+	case wireSpaceClear:
+		if req.AvailBytes != nil || req.CapBytes != nil || req.ENOSPC {
+			return nil, errors.New("the space request with mode clear takes no avail_bytes, cap_bytes, or enospc")
+		}
+		return DiskSpaceClear{}, nil
+	default:
+		return nil, fmt.Errorf("unknown space mode %q; the modes are avail, cap, clear", req.Mode)
+	}
+}
 
 // OSClock returns the time of the clock of the operating system, as the
 // process sees it. now is the time that the operating system gives. Until
@@ -403,6 +584,9 @@ func SetFault(kind FaultKind, name string, on bool) {
 	if kind == Clock && name == OsClock {
 		panic(clockByRequest)
 	}
+	if kind == Disk && name == DiskSpace {
+		panic(spaceByRequest)
+	}
 	mu.Lock()
 	faults[faultPoint{kind, name}] = on
 	changed.Broadcast()
@@ -527,6 +711,11 @@ type request struct {
 	// Count is the number of the goroutines that the stalled request waits
 	// for. With no count, it waits for one.
 	Count int `json:"count"`
+	// Mode, AvailBytes, CapBytes, and ENOSPC configure the space request.
+	Mode       string  `json:"mode,omitempty"`
+	AvailBytes *uint64 `json:"avail_bytes,omitempty"`
+	CapBytes   *uint64 `json:"cap_bytes,omitempty"`
+	ENOSPC     bool    `json:"enospc,omitempty"`
 }
 
 // response is the answer to one request.
@@ -534,11 +723,14 @@ type response struct {
 	Ports      []string    `json:"ports,omitempty"`
 	FaultKinds []FaultKind `json:"fault_kinds,omitempty"`
 	Count      *uint64     `json:"count,omitempty"`
-	// Now is the time of the clock after the clock request, in RFC 3339.
-	Now      string            `json:"now,omitempty"`
-	Error    string            `json:"error,omitempty"`
-	Reason   string            `json:"reason,omitempty"`
-	Metadata map[string]string `json:"metadata,omitempty"`
+	// Now is the time of the clock after the clock or space request, in RFC 3339Nano.
+	Now        string            `json:"now,omitempty"`
+	AvailBytes *uint64           `json:"avail_bytes,omitempty"`
+	UsedBytes  *uint64           `json:"used_bytes,omitempty"`
+	SpaceGen   *uint64           `json:"space_gen,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	Reason     string            `json:"reason,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
 }
 
 // handle runs the request in the line b, and returns the response.
@@ -562,6 +754,9 @@ func handle(b []byte, resume func()) response {
 		}
 		if req.Kind == Clock && req.Name == OsClock {
 			return response{Error: clockByRequest}
+		}
+		if req.Kind == Disk && req.Name == DiskSpace {
+			return response{Error: spaceByRequest}
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -592,6 +787,9 @@ func handle(b []byte, resume func()) response {
 		if req.Kind == Clock && req.Name == OsClock {
 			return response{Error: clockByRequest}
 		}
+		if req.Kind == Disk && req.Name == DiskSpace {
+			return response{Error: spaceByRequest}
+		}
 		if req.Count < 0 {
 			return response{Error: fmt.Sprintf("the stalled request has the count %d; the count is at least 1", req.Count)}
 		}
@@ -612,6 +810,9 @@ func handle(b []byte, resume func()) response {
 		}
 		if resp, bad := unknownNameResponse(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", "fault", opt.Some(req.Kind), req.Name); bad {
 			return resp
+		}
+		if req.Kind == Disk && req.Name == DiskSpace {
+			return response{Error: spaceByRequest}
 		}
 		p := faultPoint{req.Kind, req.Name}
 		mu.Lock()
@@ -655,17 +856,49 @@ func handle(b []byte, resume func()) response {
 			return response{Error: err.Error()}
 		}
 		return response{Now: now.Format(time.RFC3339Nano)}
+	case "space":
+		if req.Name == "" {
+			return response{Error: "the space request has no name"}
+		}
+		if resp, bad := unknownNameResponse(PortDiskFault, "the disk fault", "fault", opt.Some(Disk), req.Name); bad {
+			return resp
+		}
+		if req.Name != DiskSpace {
+			return response{Error: fmt.Sprintf("the space request takes the disk fault %s; the fault request turns on the disk fault %q", DiskSpace, req.Name)}
+		}
+		dsReq, err := buildDiskSpaceRequest(req)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		reply, gen, err := SetDiskSpace(dsReq)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		var nowStr string
+		if !reply.Now.IsZero() {
+			nowStr = reply.Now.UTC().Format(time.RFC3339Nano)
+		}
+		return response{
+			AvailBytes: new(reply.AvailBytes),
+			UsedBytes:  new(reply.UsedBytes),
+			Now:        nowStr,
+			SpaceGen:   new(gen),
+		}
 	case "resume":
 		resume()
 		return response{}
 	default:
-		return response{Error: fmt.Sprintf("unknown op %q; the ops are ports, fault, stalled, pass, defect, scene, threshold, clock, resume", req.Op)}
+		return response{Error: fmt.Sprintf("unknown op %q; the ops are ports, fault, stalled, pass, defect, scene, threshold, clock, space, resume", req.Op)}
 	}
 }
 
 // clockByRequest is the error of a fault request or a stalled request for
 // the clock of the operating system, which only the clock request moves.
 const clockByRequest = "the clock fault " + OsClock + " moves with the clock request; the fault request and the stalled request do not take it"
+
+// spaceByRequest is the error of a fault, stalled, or pass request for the
+// simulated disk space fault, which only the space request controls.
+const spaceByRequest = "the disk fault " + DiskSpace + " moves with the space request; the fault request, stalled request, and pass request do not take it"
 
 // kindList returns the kinds of faults, separated by commas.
 func kindList() string {

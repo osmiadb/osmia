@@ -56,4 +56,8 @@ const (
 	OpenFilesMax int64 = 1024
 	// RoomRetryInterval is the value room_retry_interval, 1 second. The time after which the owner of the storage engine reads the free space of the disk again, when the disk had no room for the next step.
 	RoomRetryInterval time.Duration = 1 * time.Second
+	// OldVersionRewriteStartAge is the value old_version_rewrite_start_age, 144 hours. The time to start a rewrite of a file for its old versions.
+	OldVersionRewriteStartAge time.Duration = 144 * time.Hour
+	// OldVersionRewriteUrgentAge is the value old_version_rewrite_urgent_age, 160 hours. The urgent time to rewrite a file for its old versions.
+	OldVersionRewriteUrgentAge time.Duration = 160 * time.Hour
 )

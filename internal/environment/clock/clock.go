@@ -23,6 +23,12 @@ type Clock interface {
 // can stop it at a time and advance it through the control connection.
 type Real struct{}
 
+func init() {
+	if testport.Enabled {
+		testport.SetClock(Real{}.Now)
+	}
+}
+
 // Now returns the current time of the operating system.
 func (Real) Now() time.Time { return testport.OSClock(time.Now()) }
 

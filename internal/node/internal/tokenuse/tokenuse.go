@@ -15,6 +15,14 @@
 //     persisted or observed version. Otherwise it advances catalogVersion
 //     monotonically, removes IDs for which isLive returns false, and marks the
 //     tracker dirty when the version advances or any entry is removed.
+//   - Callers must invoke RecordTokenUse(id, at) only for tokens obtained from
+//     a catalog snapshot whose version has already passed Prune(ver, ...),
+//     such as the snapshot delivered to
+//     authz.CatalogObserver.OnCatalogApplied. Otherwise Prune for that
+//     snapshot version can treat the token as absent and drop its timestamp.
+//   - Dirty transitions and Start schedule periodic flushing with task.Wake
+//     and enforce FlushInterval under mu via nextFlush inside flush, so a
+//     mutation arriving while a flush step is running cannot lose its wake.
 //   - In memory mode (--in-memory), timestamps stay in memory and no
 //     background flush task or file I/O runs.
 package tokenuse
@@ -90,11 +98,15 @@ type Tracker struct {
 	task   *background.Task
 	saveMu sync.Mutex
 
+	// afterFlushUnlock, when non-nil, runs in flushStep after flush releases
+	// mu and saveMu and before flushStep returns background.Next.
+	afterFlushUnlock func()
+
 	mu             sync.Mutex
 	catalogVersion ids.CatalogVersion
 	entries        map[ids.ObjectID]ids.EpochMicros
 	dirty          bool
-	lastFlushed    opt.Val[time.Time]
+	nextFlush      opt.Val[time.Time]
 }
 
 var _ authz.UsageRecorder = (*Tracker)(nil)
@@ -146,6 +158,11 @@ func Open(fsys vfs.FS, dir string, clk clock.Clock, inMemory bool) (*Tracker, er
 
 // RecordTokenUse advances the last_used_at timestamp for static token id
 // monotonically. Zero IDs are ignored.
+//
+// Callers must pass only tokens obtained from a catalog snapshot whose version
+// has already passed Prune(ver, ...), such as the snapshot delivered to
+// authz.CatalogObserver.OnCatalogApplied, so Prune cannot drop the timestamp
+// under the monotonic catalogVersion watermark.
 func (t *Tracker) RecordTokenUse(id ids.ObjectID, at time.Time) {
 	if id == 0 {
 		return
@@ -153,18 +170,14 @@ func (t *Tracker) RecordTokenUse(id ids.ObjectID, at time.Time) {
 	micros := ids.EpochMicrosOf(at)
 	t.mu.Lock()
 	prev, exists := t.entries[id]
-	shouldSchedule := false
+	var task *background.Task
 	if !exists || micros > prev {
 		t.entries[id] = micros
-		if !t.dirty {
-			t.dirty = true
-			shouldSchedule = true
-		}
+		task = t.markDirtyLocked()
 	}
-	task := t.task
 	t.mu.Unlock()
-	if shouldSchedule && task != nil {
-		task.Schedule(t.nextFlushAt())
+	if task != nil {
+		task.Wake()
 	}
 }
 
@@ -196,30 +209,25 @@ func (t *Tracker) Prune(ver ids.CatalogVersion, isLive func(ids.ObjectID) bool) 
 		return !isLive(id)
 	})
 	removed := len(t.entries) != before
-	shouldSchedule := false
-	if (advanced || removed) && !t.dirty {
-		t.dirty = true
-		shouldSchedule = true
+	var task *background.Task
+	if advanced || removed {
+		task = t.markDirtyLocked()
 	}
-	task := t.task
 	t.mu.Unlock()
-	if shouldSchedule && task != nil {
-		task.Schedule(t.nextFlushAt())
+	if task != nil {
+		task.Wake()
 	}
 }
 
-func (t *Tracker) nextFlushAt() time.Time {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := t.clk.Now()
-	if last, ok := t.lastFlushed.Get(); ok {
-		target := last.Add(FlushInterval)
-		if target.After(now) {
-			return target
-		}
-		return now
+func (t *Tracker) markDirtyLocked() *background.Task {
+	if t.dirty {
+		return nil
 	}
-	return now.Add(FlushInterval)
+	t.dirty = true
+	if !t.nextFlush.IsSome() {
+		t.nextFlush = opt.Some(t.clk.Now().Add(FlushInterval))
+	}
+	return t.task
 }
 
 // Start registers the periodic flush task on ex when not in memory mode.
@@ -233,7 +241,7 @@ func (t *Tracker) Start(ex *background.Executor, stopOnFailure func(error)) {
 	task := t.task
 	t.mu.Unlock()
 	if dirty {
-		task.Schedule(t.nextFlushAt())
+		task.Wake()
 	}
 }
 
@@ -252,41 +260,47 @@ func (t *Tracker) Close() error {
 }
 
 func (t *Tracker) flushStep(context.Context) (background.Next, error) {
-	_, nextWait, err := t.flush(true)
+	nextAt, err := t.flush(true)
+	if t.afterFlushUnlock != nil {
+		t.afterFlushUnlock()
+	}
 	if err != nil {
 		return background.Next{}, err
 	}
-	if nextWait <= 0 {
-		return background.Next{}, nil
+	if at, ok := nextAt.Get(); ok {
+		return background.Next{At: at}, nil
 	}
-	return background.Next{At: t.clk.Now().Add(nextWait)}, nil
+	return background.Next{}, nil
 }
 
 // Flush atomically writes dirty entries to <dir>/token-usage immediately.
 // It is a no-op in memory mode or when no changes are pending.
 func (t *Tracker) Flush() error {
-	_, _, err := t.flush(false)
+	_, err := t.flush(false)
 	return err
 }
 
-func (t *Tracker) flush(respectInterval bool) (flushed bool, nextWait time.Duration, err error) {
+func (t *Tracker) flush(respectInterval bool) (opt.Val[time.Time], error) {
 	if t.inMemory {
-		return false, 0, nil
+		return opt.None[time.Time](), nil
 	}
 	t.saveMu.Lock()
 	defer t.saveMu.Unlock()
 	t.mu.Lock()
 	if !t.dirty {
 		t.mu.Unlock()
-		return false, 0, nil
+		return opt.None[time.Time](), nil
 	}
 	now := t.clk.Now()
 	if respectInterval {
-		if last, ok := t.lastFlushed.Get(); ok {
-			if next := last.Add(FlushInterval); now.Before(next) {
-				t.mu.Unlock()
-				return false, next.Sub(now), nil
-			}
+		due, ok := t.nextFlush.Get()
+		if !ok {
+			due = now.Add(FlushInterval)
+			t.nextFlush = opt.Some(due)
+		}
+		if now.Before(due) {
+			t.mu.Unlock()
+			return opt.Some(due), nil
 		}
 	}
 	catVer := t.catalogVersion
@@ -297,16 +311,17 @@ func (t *Tracker) flush(respectInterval bool) (flushed bool, nextWait time.Durat
 		t.mu.Lock()
 		t.dirty = true
 		t.mu.Unlock()
-		return false, 0, err
+		return opt.None[time.Time](), err
 	}
 	t.mu.Lock()
-	t.lastFlushed = opt.Some(now)
+	due := now.Add(FlushInterval)
+	t.nextFlush = opt.Some(due)
 	stillDirty := t.dirty
 	t.mu.Unlock()
 	if stillDirty {
-		return true, FlushInterval, nil
+		return opt.Some(due), nil
 	}
-	return true, 0, nil
+	return opt.None[time.Time](), nil
 }
 
 func sortedEntriesLocked(m map[ids.ObjectID]ids.EpochMicros) []Entry {

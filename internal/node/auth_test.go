@@ -530,8 +530,9 @@ func TestMetaSnapshotInstallNotifiesObserverAndPrunesDroppedTokens(t *testing.T)
 		if _, ok := dst.tokenUsage.LastUsed(staleID); ok {
 			t.Fatalf("stale token %d survived snapshot install", staleID)
 		}
-		if dst.catObservers.Notify(ev.snap, srcVer, dst.o.Clock.Now()) {
-			t.Fatal("duplicate version after snapshot install should not notify")
+		dst.catObservers.Notify(ev.snap, srcVer, dst.o.Clock.Now())
+		if got := obs.snapshot(); len(got) != 1 {
+			t.Fatalf("duplicate version after snapshot install notified observers: got %d events, want 1", len(got))
 		}
 	})
 }

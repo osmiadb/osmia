@@ -751,6 +751,11 @@ type CatalogObserver interface {
 }
 
 // UsageRecorder records static token usage timestamps.
+//
+// Implementations may enforce a monotonic catalogVersion prune watermark;
+// callers must call RecordTokenUse(id, at) only for tokens obtained from a
+// snapshot whose version has already passed Prune(ver, ...), such as the
+// snapshot delivered to CatalogObserver.OnCatalogApplied.
 type UsageRecorder interface {
 	RecordTokenUse(id ids.ObjectID, at time.Time)
 }

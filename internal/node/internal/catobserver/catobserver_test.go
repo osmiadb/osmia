@@ -51,18 +51,20 @@ func TestRegistryDeduplicatesAndAllowsReentrantNotify(t *testing.T) {
 	}))
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	t1 := t0.Add(time.Minute)
-	if r.Notify(stubSnapshot{tag: 0}, 0, t0) {
-		t.Fatal("version 0 should not notify")
+	r.Notify(stubSnapshot{tag: 0}, 0, t0)
+	if len(seen) != 0 {
+		t.Fatalf("version 0 notified observers: %+v", seen)
 	}
-	if !r.Notify(stubSnapshot{tag: 5}, 5, t0) {
-		t.Fatal("version 5 should notify")
+	r.Notify(stubSnapshot{tag: 5}, 5, t0)
+	if len(seen) != 1 {
+		t.Fatalf("after version 5, seen len = %d, want 1: %+v", len(seen), seen)
 	}
-	if r.Notify(stubSnapshot{tag: 5}, 5, t1) || r.Notify(stubSnapshot{tag: 3}, 3, t1) {
-		t.Fatal("duplicate/older versions should not notify")
+	r.Notify(stubSnapshot{tag: 5}, 5, t1)
+	r.Notify(stubSnapshot{tag: 3}, 3, t1)
+	if len(seen) != 1 {
+		t.Fatalf("duplicate/older versions notified observers: %+v", seen)
 	}
-	if !r.Notify(stubSnapshot{tag: 7}, 7, t1) {
-		t.Fatal("version 7 should notify")
-	}
+	r.Notify(stubSnapshot{tag: 7}, 7, t1)
 	if len(seen) != 2 {
 		t.Fatalf("seen len = %d, want 2: %+v", len(seen), seen)
 	}

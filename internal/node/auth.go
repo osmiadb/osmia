@@ -22,6 +22,11 @@ func (n *Node) RegisterCatalogObserver(obs authz.CatalogObserver) {
 
 // RecordTokenUse records a static token usage timestamp in the node-local
 // token usage tracker.
+//
+// Because the tracker enforces a monotonic catalogVersion prune watermark,
+// callers must call RecordTokenUse(id, at) only for tokens obtained from a
+// snapshot whose version has already passed Prune(ver, ...), such as the
+// snapshot delivered to authz.CatalogObserver.OnCatalogApplied.
 func (n *Node) RecordTokenUse(id ids.ObjectID, at time.Time) {
 	n.tokenUsage.RecordTokenUse(id, at)
 }

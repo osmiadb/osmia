@@ -41,13 +41,12 @@ func (r *Registry) Register(obs authz.CatalogObserver) {
 }
 
 // Notify invokes every registered observer with snap, ver, and now if ver is
-// strictly greater than the highest version previously notified. It returns
-// whether observers were notified.
-func (r *Registry) Notify(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) bool {
+// strictly greater than the highest version previously notified.
+func (r *Registry) Notify(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
 	r.mu.Lock()
 	if ver <= r.last {
 		r.mu.Unlock()
-		return false
+		return
 	}
 	r.last = ver
 	obs := slices.Clone(r.observers)
@@ -55,5 +54,4 @@ func (r *Registry) Notify(snap authz.Snapshot, ver ids.CatalogVersion, now time.
 	for _, o := range obs {
 		o.OnCatalogApplied(snap, ver, now)
 	}
-	return true
 }

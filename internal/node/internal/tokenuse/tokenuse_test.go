@@ -184,6 +184,116 @@ func TestTrackerPruneMonotonicCatalogVersion(t *testing.T) {
 	}
 }
 
+func TestTrackerFlushWakePreventsLostSchedule(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(tr *Tracker, now time.Time)
+		verify func(t *testing.T, tr *Tracker, now time.Time)
+	}{
+		{
+			name: "RecordTokenUse",
+			mutate: func(tr *Tracker, now time.Time) {
+				tr.RecordTokenUse(20, now)
+			},
+			verify: func(t *testing.T, tr *Tracker, now time.Time) {
+				t.Helper()
+				if got, ok := tr.LastUsed(20); !ok || !got.Equal(now) {
+					t.Fatalf("reloaded LastUsed(20) = (%v, %v), want (%v, true)", got, ok, now)
+				}
+			},
+		},
+		{
+			name: "Prune",
+			mutate: func(tr *Tracker, _ time.Time) {
+				tr.Prune(2, func(ids.ObjectID) bool { return false })
+			},
+			verify: func(t *testing.T, tr *Tracker, _ time.Time) {
+				t.Helper()
+				if tr.catalogVersion != 2 {
+					t.Fatalf("reloaded catalogVersion = %d, want 2", tr.catalogVersion)
+				}
+				if got, ok := tr.LastUsed(10); ok {
+					t.Fatalf("pruned token 10 survived reload: %v", got)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fsys := vfs.NewMem()
+			dir := "/data"
+			if err := fsys.Mkdir(dir); err != nil {
+				t.Fatal(err)
+			}
+			clk := clock.NewVirtual(clock.Real{})
+			start := clk.Now().UTC().Truncate(time.Microsecond)
+			ex := background.New(background.Options{Clock: clk, Stepped: true})
+
+			tr, err := Open(fsys, dir, clk, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bgErr error
+			tr.Start(ex, func(err error) { bgErr = err })
+			tr.RecordTokenUse(10, start)
+			ex.RunUntilQuiet()
+
+			// Force the mutation to run after flush unlocks mu (having observed
+			// stillDirty == false) and before flushStep returns background.Next{}.
+			fired := false
+			var mutatedAt time.Time
+			tr.afterFlushUnlock = func() {
+				fired = true
+				tr.afterFlushUnlock = nil
+				mutatedAt = clk.Now().UTC().Truncate(time.Microsecond)
+				tc.mutate(tr, mutatedAt)
+			}
+
+			if _, err := clk.Advance(FlushInterval); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if !fired {
+				t.Fatal("afterFlushUnlock hook did not fire")
+			}
+			if bgErr != nil {
+				t.Fatalf("background error after first flush: %v", bgErr)
+			}
+
+			// The mutation must remain unpersisted until the next FlushInterval elapses.
+			mid, err := Open(fsys, dir, clk, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := mid.LastUsed(10); !ok || !got.Equal(start) {
+				t.Fatalf("first flush did not persist token 10: (%v, %v)", got, ok)
+			}
+			if _, ok := mid.LastUsed(20); ok || mid.catalogVersion != 0 {
+				t.Fatalf("mutation flushed before FlushInterval elapsed: catVer=%d has20=%v", mid.catalogVersion, ok)
+			}
+
+			if _, err := clk.Advance(FlushInterval); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if bgErr != nil {
+				t.Fatalf("background error after second flush: %v", bgErr)
+			}
+
+			reloaded, err := Open(fsys, dir, clk, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.verify(t, reloaded, mutatedAt)
+
+			if err := tr.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestEncodeDecodeMaxEntriesBound(t *testing.T) {
 	entries := make([]Entry, MaxEntries)
 	for i := range entries {

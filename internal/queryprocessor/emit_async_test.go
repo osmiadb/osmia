@@ -70,7 +70,7 @@ func TestEmitAsyncAcrossAChangeOfItsTarget(t *testing.T) {
 			}
 			return nil
 		},
-		DataCap: internalcap.MintLoopbackDataTx()}); err != nil {
+		Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 		t.Fatalf("a batch across an ADD COLUMN = %v after %d runs, want a commit", err, runs)
 	}
 	got := outboxPayloads(t, e)

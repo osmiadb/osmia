@@ -516,7 +516,7 @@ func TestTheExpressionOfATenantStatementReadsSharedTablesFromTheGlobalShard(t *t
 	}
 	ta, tb := testFenceToken(t, 1), testFenceToken(t, 2)
 	run := func(token fencetoken.Digest, steps ...Step) ([]exec.Result, error) {
-		res, _, err := tProc.ExecuteBatch(t.Context(), Batch{Tenant: tn, Steps: steps, Fence: token, DataCap: internalcap.MintLoopbackDataTx()})
+		res, _, err := tProc.ExecuteBatch(t.Context(), Batch{Tenant: tn, Steps: steps, Fence: token, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 		return res, err
 	}
 	var none fencetoken.Digest

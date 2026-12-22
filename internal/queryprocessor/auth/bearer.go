@@ -47,18 +47,17 @@ func AuthenticateBearer(secret fencetoken.BearerSecret, now time.Time, snap auth
 	if exp, hasExp := entry.ExpiresAt.Get(); hasExp && !now.Before(exp) {
 		return authz.Principal{}, newAuthFailure(authfailures.TokenExpired)
 	}
-	roles := snap.ExpandRoles([]authz.RoleName{entry.Role})
-	if len(roles) == 0 {
+	if len(snap.ExpandRoles([]authz.RoleName{entry.Role})) == 0 {
 		return authz.Principal{}, newAuthFailure(authfailures.RoleUnknown)
 	}
-	cred, err := authz.NewStaticTokenCredential(entry.Name, entry.Generation)
+	cred, err := authz.NewStaticTokenCredential(entry.ID, entry.Name, entry.Generation)
 	if err != nil {
 		return authz.Principal{}, newAuthFailure(authfailures.TokenUnknown)
 	}
 	p, err := authz.NewPrincipal(authz.PrincipalSpec{
 		Credential: opt.Some(cred),
 		Scope:      authz.UnboundScope(),
-		Roles:      roles,
+		Roles:      []authz.RoleName{entry.Role},
 		ExpiresAt:  entry.ExpiresAt,
 	})
 	if err != nil {

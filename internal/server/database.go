@@ -89,7 +89,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence, DataCap: internalcap.MintLoopbackDataTx()})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence, Auth: queryprocessor.DataBatch(internalcap.MintLoopbackDataTx())})
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +193,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 		res = &osmiav1.ExecuteCatalogTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, Catalog: true, DryRun: req.GetDryRun(), CatalogCap: internalcap.MintLoopbackCatalogTx()})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, DryRun: req.GetDryRun(), Auth: queryprocessor.CatalogBatch(internalcap.MintLoopbackCatalogTx())})
 	if err != nil {
 		return nil, err
 	}

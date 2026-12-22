@@ -56,7 +56,7 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 	n, lead := open(reg)
 	tn := tkTenant(t, lead, "a")
 	id, _ := tn.Get()
-	if _, _, err := lead.ExecuteBatch(t.Context(), queryprocessor.Batch{Tenant: tn, Steps: []queryprocessor.Step{{SQL: "FENCE TENANT"}}, Fence: token, DataCap: internalcap.MintLoopbackDataTx()}); err != nil {
+	if _, _, err := lead.ExecuteBatch(t.Context(), queryprocessor.Batch{Tenant: tn, Steps: []queryprocessor.Step{{SQL: "FENCE TENANT"}}, Fence: token, Auth: queryprocessor.DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 		t.Fatalf("FENCE TENANT: %v", err)
 	}
 	fence, fenced, err := n.LookupTenantFence(tn.TypeID(), id)

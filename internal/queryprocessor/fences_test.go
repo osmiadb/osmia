@@ -60,7 +60,7 @@ func newFenceTest(t *testing.T) *fenceTest {
 
 // run runs the steps as one batch of the tenant of f with the token token.
 func (f *fenceTest) run(token fencetoken.Digest, steps ...Step) error {
-	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Fence: token, DataCap: internalcap.MintLoopbackDataTx()})
+	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Fence: token, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	return err
 }
 
@@ -81,7 +81,7 @@ func (f *fenceTest) send(key string, token fencetoken.Digest, hash byte, steps .
 	k := &Idempotency{Key: key, TTL: time.Hour, Hash: [sha256.Size]byte{hash},
 		Response: func() ([]byte, error) { return []byte("first"), nil },
 		Replay:   func(r []byte) error { replay = bytes.Clone(r); return nil }}
-	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Key: k, Fence: token, DataCap: internalcap.MintLoopbackDataTx()})
+	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Key: k, Fence: token, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	return replay, err
 }
 
@@ -125,14 +125,14 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 
 	wantReason(t, "FENCE TENANT without a token", f.run(none, step("FENCE TENANT")), reasons.InvalidRequest)
 	wantReason(t, "EXPLAIN FENCE TENANT", f.run(none, step("EXPLAIN FENCE TENANT")), reasons.InvalidRequest)
-	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, ReadOnly: true, DataCap: internalcap.MintLoopbackDataTx()})
+	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, ReadOnly: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	wantReason(t, "FENCE TENANT in a read-only batch", err, reasons.InvalidRequest)
-	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("UNFENCE TENANT")}, DataCap: internalcap.MintLoopbackDataTx()})
+	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("UNFENCE TENANT")}, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	wantReason(t, "UNFENCE TENANT without a tenant", err, reasons.InvalidRequest)
 	wantReason(t, "FENCE TENANT after another statement", f.run(ta, insert(1), step("FENCE TENANT")), reasons.InvalidRequest)
 	wantReason(t, "UNFENCE TENANT of a tenant that is not fenced", f.run(none, step("UNFENCE TENANT FORCE")), reasons.InvalidState)
 	f.wantFenced("a write with a token of a tenant that is not fenced", f.run(ta, insert(1)), "")
-	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, DryRun: true, DataCap: internalcap.MintLoopbackDataTx()}); err != nil || len(f.fences()) != 0 {
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, DryRun: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil || len(f.fences()) != 0 {
 		t.Fatalf("a dry run of FENCE TENANT got %v, and fenced the tenant: %v", err, f.fences())
 	}
 
@@ -152,7 +152,7 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: other, Steps: []Step{insert(3)}, DataCap: internalcap.MintLoopbackDataTx()}); err != nil {
+	if _, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: other, Steps: []Step{insert(3)}, Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 		t.Fatalf("a write of another tenant: %v", err)
 	}
 	read := func(token fencetoken.Digest) error {
@@ -163,7 +163,7 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 	if err := read(ta); err != nil {
 		t.Fatalf("a Query with the token of the fence: %v", err)
 	}
-	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r")}, ReadOnly: true, DataCap: internalcap.MintLoopbackDataTx()})
+	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r")}, ReadOnly: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	f.wantFenced("a read-only batch without a token", err, first[0])
 	f.wantFenced("StartJob without a token", f.l.StartJob(t.Context(), f.tn, none, "START JOB DELETE FROM r", nil, internalcap.MintLoopbackJob()), first[0])
 	wantReason(t, "StartJob with the token of the fence", f.l.StartJob(t.Context(), f.tn, ta, "START JOB DELETE FROM r", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
@@ -446,7 +446,7 @@ func TestABatchFailsWhenTheFenceMovesBeforeItsCommit(t *testing.T) {
 		}
 		return nil
 	}
-	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r"), step("INSERT INTO r (k) VALUES (1)")}, Fit: fit, DataCap: internalcap.MintLoopbackDataTx()})
+	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r"), step("INSERT INTO r (k) VALUES (1)")}, Fit: fit, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	f.wantFenced("a batch fenced before its commit", err, f.fences()[0])
 	rows := &queryRows{}
 	if _, err := f.l.FencedQueryPage(t.Context(), f.tn, ta, "SELECT k FROM r", nil, 0, "", rows, internalcap.MintLoopbackQuery()); err != nil || len(rows.Rows) != 0 {

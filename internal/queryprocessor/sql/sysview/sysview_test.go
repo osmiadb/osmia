@@ -506,10 +506,9 @@ func TestTheTenantsOfATableAddUpToTheTable(t *testing.T) {
 	}
 }
 
-// The rule of a view per tenant drops each row of another tenant, of
-// another tenant type with the same tenant ID, and each row with no
-// tenant, for a Query with a tenant, whatever its reader passes. A Query
-// without one, and a view of another rule, see each row.
+// Each tenant view reader restricts Mode 1 reads to objects of the tenant type
+// of the Query and to the tenant of the Query, excluding global objects and
+// objects of other tenant types with the same tenant ID.
 func TestMode1TenantViewsExcludeGlobalAndForeignTenantTypes(t *testing.T) {
 	const foreignTypeID = typestest.TenantTypeID + 1
 	s := newState()

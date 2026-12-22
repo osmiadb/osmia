@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
 )
 
@@ -70,9 +69,6 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 	n, err := s.gate.Delivery()
 	if err != nil {
-		return err
-	}
-	if err := internalcap.MintLoopbackConsume().Check(); err != nil {
 		return err
 	}
 	tn, err := requestTenant(ctx, l, init.GetTenant(), "SubscribeInit")

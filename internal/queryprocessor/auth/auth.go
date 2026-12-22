@@ -18,6 +18,7 @@ package auth
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -70,7 +71,7 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 	}
 	return cred.Match(authz.CredentialCases[error]{
 		StaticToken: func(s authz.StaticTokenCredential) error {
-			entry, found := snap.LookupTokenByName(s.Name)
+			entry, found := snap.TokenByID(s.ID)
 			if !found || entry.Generation != s.Generation {
 				return newAuthFailure(authfailures.TokenUnknown)
 			}
@@ -121,7 +122,7 @@ func checkTenantEntry(p authz.Principal, tn tenant.Key, snap authz.Snapshot, all
 		return nil
 	}
 	roles := p.Roles()
-	if p.HasRole(authz.RoleAdmin()) {
+	if slices.Contains(snap.ExpandRoles(roles), authz.RoleAdmin()) {
 		return nil
 	}
 	typeID := tn.TypeID()
@@ -142,16 +143,19 @@ func hasTenantTypePriv(snap authz.Snapshot, roles []authz.RoleName, typeID tenan
 	})
 }
 
+func hasEffectiveRole(p authz.Principal, snap authz.Snapshot, role authz.RoleName) bool {
+	return slices.Contains(snap.ExpandRoles(p.Roles()), role)
+}
+
 // AuthorizeCatalogTx authorizes an ExecuteCatalogTx request and mints CatalogTxCap.
+// Callers verify live credential validity with VerifyLiveCredential beforehand.
+// Statement-level privileges for catalog operations are enforced during execution.
 func AuthorizeCatalogTx(p authz.Principal, snap authz.Snapshot) (CatalogTxCap, error) {
 	if err := checkPrincipalSnapshot(p, snap); err != nil {
 		return CatalogTxCap{}, err
 	}
 	if err := checkUnbound(p); err != nil {
 		return CatalogTxCap{}, err
-	}
-	if !p.HasRole(authz.RoleAdmin()) {
-		return CatalogTxCap{}, denied("catalog transactions require the admin role")
 	}
 	return CatalogTxCap{minted: capMinted, principal: p}, nil
 }
@@ -230,7 +234,8 @@ func AuthorizeMetrics(p authz.Principal, snap authz.Snapshot) (MetricsCap, error
 	if err := checkUnbound(p); err != nil {
 		return MetricsCap{}, err
 	}
-	if !p.HasRole(authz.RoleAdmin()) && !p.HasRole(authz.RoleMonitor()) {
+	expanded := snap.ExpandRoles(p.Roles())
+	if !slices.Contains(expanded, authz.RoleAdmin()) && !slices.Contains(expanded, authz.RoleMonitor()) {
 		return MetricsCap{}, denied("metrics endpoint requires the admin or monitor role")
 	}
 	return MetricsCap{minted: capMinted, principal: p}, nil
@@ -244,7 +249,7 @@ func AuthorizeTestService(p authz.Principal, snap authz.Snapshot) (TestServiceCa
 	if err := checkUnbound(p); err != nil {
 		return TestServiceCap{}, err
 	}
-	if !p.HasRole(authz.RoleAdmin()) {
+	if !hasEffectiveRole(p, snap, authz.RoleAdmin()) {
 		return TestServiceCap{}, denied("test service requires the admin role")
 	}
 	return TestServiceCap{minted: capMinted, principal: p}, nil
@@ -265,7 +270,7 @@ func AuthorizePrivilege(p authz.Principal, req authz.RequiredPrivilege, snap aut
 			return denied("credential is not authorized for the requested tenant")
 		}
 	}
-	if p.HasRole(authz.RoleAdmin()) {
+	if hasEffectiveRole(p, snap, authz.RoleAdmin()) {
 		return nil
 	}
 	if snap.HasPrivilege(p.Roles(), req) {
@@ -280,12 +285,16 @@ func AuthorizeSysview(p authz.Principal, req authz.SysviewRequirement, snap auth
 	if err := checkPrincipalSnapshot(p, snap); err != nil {
 		return err
 	}
-	hasMonitorOrAdmin := p.HasRole(authz.RoleAdmin()) || p.HasRole(authz.RoleMonitor())
+	if !req.Mode.Valid() {
+		return invalidRequest("system view mode is unspecified")
+	}
+	expanded := snap.ExpandRoles(p.Roles())
+	hasMonitorOrAdmin := slices.Contains(expanded, authz.RoleAdmin()) || slices.Contains(expanded, authz.RoleMonitor())
 	hasSelect := func() bool {
 		if hasMonitorOrAdmin {
 			return true
 		}
-		if req.Category == authz.Category1A && p.HasRole(authz.RoleReadAll()) {
+		if req.Category == authz.Category1A && slices.Contains(expanded, authz.RoleReadAll()) {
 			return true
 		}
 		return snap.HasPrivilege(p.Roles(), authz.RequiredPrivilege{
@@ -295,11 +304,16 @@ func AuthorizeSysview(p authz.Principal, req authz.SysviewRequirement, snap auth
 			Object:    someString(req.View),
 		})
 	}
-	switch req.Category {
-	case authz.Category1A, authz.Category1B, authz.Category2:
-		if req.Mode != authz.ModeNoTenant {
-			return invalidRequest("system view requires a query without a tenant")
+	checkTenantMode := func(tn tenant.Key) error {
+		if err := checkTenantEntry(p, tn, snap, false); err != nil {
+			return err
 		}
+		if !hasSelect() {
+			return denied("credential lacks SELECT privilege on the requested system view")
+		}
+		return nil
+	}
+	checkNoTenantMode := func() error {
 		if err := checkUnbound(p); err != nil {
 			return err
 		}
@@ -307,35 +321,8 @@ func AuthorizeSysview(p authz.Principal, req authz.SysviewRequirement, snap auth
 			return denied("credential lacks SELECT privilege on the requested system view")
 		}
 		return nil
-	case authz.Category3A:
-		switch req.Mode {
-		case authz.ModeTenant:
-			tn, ok := req.Tenant.Get()
-			if !ok {
-				return invalidRequest("system view in mode 1 requires a tenant")
-			}
-			if err := checkTenantEntry(p, tn, snap, false); err != nil {
-				return err
-			}
-			if !hasSelect() {
-				return denied("credential lacks SELECT privilege on the requested system view")
-			}
-			return nil
-		case authz.ModeCrossTenant:
-			if err := checkUnbound(p); err != nil {
-				return err
-			}
-			if !hasMonitorOrAdmin {
-				return denied("CROSS TENANT system view requires the monitor or admin role")
-			}
-			return nil
-		case authz.ModeNoTenant, authz.ModeUnspecified:
-			return invalidRequest("system view requires a tenant or CROSS TENANT")
-		}
-	case authz.Category3B:
-		if req.Mode != authz.ModeCrossTenant {
-			return invalidRequest("system view requires CROSS TENANT")
-		}
+	}
+	checkCrossTenantMode := func() error {
 		if err := checkUnbound(p); err != nil {
 			return err
 		}
@@ -343,39 +330,32 @@ func AuthorizeSysview(p authz.Principal, req authz.SysviewRequirement, snap auth
 			return denied("CROSS TENANT system view requires the monitor or admin role")
 		}
 		return nil
+	}
+	switch req.Category {
+	case authz.Category1A, authz.Category1B, authz.Category2:
+		return req.Mode.Match(authz.SysviewModeCases[error]{
+			Tenant:      func(tenant.Key) error { return invalidRequest("system view requires a query without a tenant") },
+			NoTenant:    checkNoTenantMode,
+			CrossTenant: func() error { return invalidRequest("system view requires a query without a tenant") },
+		})
+	case authz.Category3A:
+		return req.Mode.Match(authz.SysviewModeCases[error]{
+			Tenant:      checkTenantMode,
+			NoTenant:    func() error { return invalidRequest("system view requires a tenant or CROSS TENANT") },
+			CrossTenant: checkCrossTenantMode,
+		})
+	case authz.Category3B:
+		return req.Mode.Match(authz.SysviewModeCases[error]{
+			Tenant:      func(tenant.Key) error { return invalidRequest("system view requires CROSS TENANT") },
+			NoTenant:    func() error { return invalidRequest("system view requires CROSS TENANT") },
+			CrossTenant: checkCrossTenantMode,
+		})
 	case authz.Category4:
-		switch req.Mode {
-		case authz.ModeTenant:
-			tn, ok := req.Tenant.Get()
-			if !ok {
-				return invalidRequest("system view in mode 1 requires a tenant")
-			}
-			if err := checkTenantEntry(p, tn, snap, false); err != nil {
-				return err
-			}
-			if !hasSelect() {
-				return denied("credential lacks SELECT privilege on the requested system view")
-			}
-			return nil
-		case authz.ModeNoTenant:
-			if err := checkUnbound(p); err != nil {
-				return err
-			}
-			if !hasSelect() {
-				return denied("credential lacks SELECT privilege on the requested system view")
-			}
-			return nil
-		case authz.ModeCrossTenant:
-			if err := checkUnbound(p); err != nil {
-				return err
-			}
-			if !hasMonitorOrAdmin {
-				return denied("CROSS TENANT system view requires the monitor or admin role")
-			}
-			return nil
-		case authz.ModeUnspecified:
-			return invalidRequest("system view mode is unspecified")
-		}
+		return req.Mode.Match(authz.SysviewModeCases[error]{
+			Tenant:      checkTenantMode,
+			NoTenant:    checkNoTenantMode,
+			CrossTenant: checkCrossTenantMode,
+		})
 	case authz.CategoryUnspecified:
 		return dberr.Internal(errors.New("system view category is unspecified"))
 	}

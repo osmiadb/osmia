@@ -213,7 +213,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 					emit("b.dlq1", bytes.Repeat([]byte("x"), 700<<10)),
 					emit("b.dlq2", bytes.Repeat([]byte("y"), 700<<10)),
 				},
-				DataCap: internalcap.MintLoopbackDataTx()}); err != nil {
+				Auth: queryprocessor.DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 				t.Fatalf("ExecuteBatch emits: %v", err)
 			}
 

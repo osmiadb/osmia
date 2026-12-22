@@ -741,7 +741,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 				},
 				Replay: func([]byte) error { return nil },
 			},
-			DataCap: internalcap.MintLoopbackDataTx()})
+			Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 		return err
 	}
 	wantLimit(t, "batch EMIT with finalized record 1 byte over WritesMax", runBatch(1), reasons.TxTooLarge, "writes")
@@ -817,7 +817,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 			},
 			Replay: func([]byte) error { return nil },
 		},
-		DataCap: internalcap.MintLoopbackDataTx()}); err != nil {
+		Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 		t.Fatal(err)
 	}
 	batchKV := kvRecordBytes("batch-metric")

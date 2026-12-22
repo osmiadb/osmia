@@ -12,8 +12,9 @@
 //     fields are unexported and populated only by ParseRoleName,
 //     ParseTokenName, ParseIssuerName, or the built-in role constructors, all
 //     satisfying types.CheckName.
-//   - TokenDigest holds an unexported [32]byte digest and exposes no String or
-//     GoString method.
+//   - TokenDigest holds an unexported [32]byte digest and defines redacted
+//     String and GoString methods so digest bytes do not leak through
+//     formatting.
 //   - Principal keeps all fields unexported, clones its role slice on
 //     construction and read, and represents static-token vs JWT credentials as
 //     a sealed union so the two cannot coexist.
@@ -104,8 +105,9 @@ func (i IssuerName) String() string { return i.s }
 // IdentName returns the validated token issuer name for errors and logs.
 func (i IssuerName) IdentName() string { return i.s }
 
-// TokenDigest holds the SHA-256 digest of a static token value. It defines no
-// String or GoString method so digest bytes do not leak through formatting.
+// TokenDigest holds the SHA-256 digest of a static token value. Its String
+// and GoString methods return a fixed redacted marker so digest bytes do not
+// leak through formatting.
 type TokenDigest struct {
 	sum [sha256.Size]byte
 }
@@ -118,6 +120,14 @@ func (d TokenDigest) Sum() [sha256.Size]byte { return d.sum }
 
 // IsZero reports whether d is the zero digest.
 func (d TokenDigest) IsZero() bool { return d == TokenDigest{} }
+
+const redacted = "[redacted]"
+
+// String returns a fixed redacted text, never the digest bytes.
+func (TokenDigest) String() string { return redacted }
+
+// GoString returns a fixed redacted text, never the digest bytes.
+func (TokenDigest) GoString() string { return redacted }
 
 // Scope is the partition reachability boundary of a principal. The zero Scope
 // is invalid and fails closed.
@@ -218,6 +228,7 @@ type credentialVisitor interface {
 
 // StaticTokenCredential identifies an authenticated static token.
 type StaticTokenCredential struct {
+	ID         ids.ObjectID
 	Name       TokenName
 	Generation TokenGeneration
 }
@@ -248,11 +259,11 @@ func (m *credentialMatcher[R]) staticToken(c StaticTokenCredential) { m.out = m.
 func (m *credentialMatcher[R]) jwt(c JWTCredential)                 { m.out = m.cases.JWT(c) }
 
 // NewStaticTokenCredential builds a Credential for a static token.
-func NewStaticTokenCredential(name TokenName, gen TokenGeneration) (Credential, error) {
-	if name == (TokenName{}) {
-		return Credential{}, errors.New("static token credential requires a token name")
+func NewStaticTokenCredential(id ids.ObjectID, name TokenName, gen TokenGeneration) (Credential, error) {
+	if id == 0 || name == (TokenName{}) || gen == 0 {
+		return Credential{}, errors.New("static token credential requires a token ID, name, and generation")
 	}
-	return Credential{impl: StaticTokenCredential{Name: name, Generation: gen}}, nil
+	return Credential{impl: StaticTokenCredential{ID: id, Name: name, Generation: gen}}, nil
 }
 
 // NewJWTCredential builds a Credential for a JWT issuer and subject.
@@ -337,6 +348,18 @@ func (p Principal) Scope() Scope { return p.scope }
 // Credential returns the credential of p, or None for a loopback/invalid principal.
 func (p Principal) Credential() opt.Val[Credential] { return p.cred }
 
+// TokenID returns the static token ID when p authenticated with a static token.
+func (p Principal) TokenID() opt.Val[ids.ObjectID] {
+	c, ok := p.cred.Get()
+	if !ok {
+		return opt.None[ids.ObjectID]()
+	}
+	return c.Match(CredentialCases[opt.Val[ids.ObjectID]]{
+		StaticToken: func(s StaticTokenCredential) opt.Val[ids.ObjectID] { return opt.Some(s.ID) },
+		JWT:         func(JWTCredential) opt.Val[ids.ObjectID] { return opt.None[ids.ObjectID]() },
+	})
+}
+
 // TokenName returns the static token name when p authenticated with a static token.
 func (p Principal) TokenName() opt.Val[TokenName] {
 	c, ok := p.cred.Get()
@@ -349,15 +372,15 @@ func (p Principal) TokenName() opt.Val[TokenName] {
 	})
 }
 
-// TokenGeneration returns the static token generation, or 0 for non-static principals.
-func (p Principal) TokenGeneration() TokenGeneration {
+// TokenGeneration returns the static token generation when p authenticated with a static token.
+func (p Principal) TokenGeneration() opt.Val[TokenGeneration] {
 	c, ok := p.cred.Get()
 	if !ok {
-		return 0
+		return opt.None[TokenGeneration]()
 	}
-	return c.Match(CredentialCases[TokenGeneration]{
-		StaticToken: func(s StaticTokenCredential) TokenGeneration { return s.Generation },
-		JWT:         func(JWTCredential) TokenGeneration { return 0 },
+	return c.Match(CredentialCases[opt.Val[TokenGeneration]]{
+		StaticToken: func(s StaticTokenCredential) opt.Val[TokenGeneration] { return opt.Some(s.Generation) },
+		JWT:         func(JWTCredential) opt.Val[TokenGeneration] { return opt.None[TokenGeneration]() },
 	})
 }
 
@@ -385,10 +408,10 @@ func (p Principal) Subject() opt.Val[string] {
 	})
 }
 
-// Roles returns a clone of the resolved roles held by p.
+// Roles returns a clone of the direct roles held by p.
 func (p Principal) Roles() []RoleName { return slices.Clone(p.roles) }
 
-// HasRole reports whether p holds role r.
+// HasRole reports whether p directly holds role r without expanding role inheritance.
 func (p Principal) HasRole(r RoleName) bool { return p.valid && slices.Contains(p.roles, r) }
 
 // ExpiresAt returns the credential expiration timestamp, if any.
@@ -402,6 +425,7 @@ func (p Principal) Expired(now time.Time) bool {
 
 // TokenEntry is the catalog record of a registered static token.
 type TokenEntry struct {
+	ID         ids.ObjectID
 	Name       TokenName
 	Role       RoleName
 	Digest     TokenDigest
@@ -480,29 +504,85 @@ const (
 	Category4
 )
 
-// SysviewMode identifies the execution mode of a system view query.
-type SysviewMode uint8
+// SysviewMode is the sealed execution mode of a system view query.
+// The zero SysviewMode is invalid and fails closed.
+type SysviewMode struct {
+	impl sysviewModeKind
+}
 
-const (
-	ModeUnspecified SysviewMode = iota
-	ModeTenant
-	ModeNoTenant
-	ModeCrossTenant
-)
+type sysviewModeKind interface {
+	acceptSysviewMode(sysviewModeVisitor)
+}
+
+type sysviewModeVisitor interface {
+	tenant(tenant.Key)
+	noTenant()
+	crossTenant()
+}
+
+type sysviewTenantMode struct{ key tenant.Key }
+type sysviewNoTenantMode struct{}
+type sysviewCrossTenantMode struct{}
+
+func (m sysviewTenantMode) acceptSysviewMode(v sysviewModeVisitor)    { v.tenant(m.key) }
+func (sysviewNoTenantMode) acceptSysviewMode(v sysviewModeVisitor)    { v.noTenant() }
+func (sysviewCrossTenantMode) acceptSysviewMode(v sysviewModeVisitor) { v.crossTenant() }
+
+// SysviewModeCases handles every SysviewMode variant.
+//
+//exhaustruct:enforce
+type SysviewModeCases[R any] struct {
+	Tenant      func(tenant.Key) R
+	NoTenant    func() R
+	CrossTenant func() R
+}
+
+type sysviewModeMatcher[R any] struct {
+	cases SysviewModeCases[R]
+	out   R
+}
+
+func (m *sysviewModeMatcher[R]) tenant(k tenant.Key) { m.out = m.cases.Tenant(k) }
+func (m *sysviewModeMatcher[R]) noTenant()           { m.out = m.cases.NoTenant() }
+func (m *sysviewModeMatcher[R]) crossTenant()        { m.out = m.cases.CrossTenant() }
+
+// SysviewTenantMode returns a Mode 1 system view mode bound to tenant k.
+// It returns the zero SysviewMode if k carries no tenant ID.
+func SysviewTenantMode(k tenant.Key) SysviewMode {
+	if _, ok := k.Get(); !ok {
+		return SysviewMode{}
+	}
+	return SysviewMode{impl: sysviewTenantMode{key: k}}
+}
+
+// SysviewNoTenantMode returns the Mode 2 (no-tenant) system view mode.
+func SysviewNoTenantMode() SysviewMode { return SysviewMode{impl: sysviewNoTenantMode{}} }
+
+// SysviewCrossTenantMode returns the Mode 3 (CROSS TENANT) system view mode.
+func SysviewCrossTenantMode() SysviewMode { return SysviewMode{impl: sysviewCrossTenantMode{}} }
+
+// Valid reports whether m is a constructed SysviewMode.
+func (m SysviewMode) Valid() bool { return m.impl != nil }
+
+// Match dispatches exhaustively over m. Calling Match on a zero SysviewMode panics.
+func (m SysviewMode) Match[R any](cases SysviewModeCases[R]) R {
+	mt := &sysviewModeMatcher[R]{cases: cases}
+	m.impl.acceptSysviewMode(mt)
+	return mt.out
+}
 
 // SysviewRequirement describes the access check for reading a system view.
 type SysviewRequirement struct {
 	View     string
 	Category SystemViewCategory
 	Mode     SysviewMode
-	Tenant   opt.Val[tenant.Key]
 }
 
 // Snapshot provides read-only auth catalog lookups at a point in time.
 type Snapshot interface {
 	AuthEnabled() bool
 	LookupTokenByDigest(digest TokenDigest) (TokenEntry, bool)
-	LookupTokenByName(name TokenName) (TokenEntry, bool)
+	TokenByID(id ids.ObjectID) (TokenEntry, bool)
 	ExpandRoles(direct []RoleName) []RoleName
 	HasPrivilege(roles []RoleName, req RequiredPrivilege) bool
 }
@@ -514,5 +594,5 @@ type CatalogObserver interface {
 
 // UsageRecorder records static token usage timestamps.
 type UsageRecorder interface {
-	RecordTokenUse(name TokenName, gen TokenGeneration, at time.Time)
+	RecordTokenUse(id ids.ObjectID, at time.Time)
 }

@@ -188,7 +188,7 @@ func TestPurgeTenantNeedsAWriteTransactionWithATenant(t *testing.T) {
 	wantReason(t, "PURGE TENANT without a tenant", err, reasons.InvalidRequest)
 	_, err = executeTx(l, t.Context(), a, []Step{step("EXPLAIN PURGE TENANT")}, nil, nil)
 	wantReason(t, "EXPLAIN PURGE TENANT", err, reasons.InvalidRequest)
-	_, _, err = l.ExecuteBatch(t.Context(), Batch{Tenant: a, Steps: []Step{step("PURGE TENANT")}, ReadOnly: true, DataCap: internalcap.MintLoopbackDataTx()})
+	_, _, err = l.ExecuteBatch(t.Context(), Batch{Tenant: a, Steps: []Step{step("PURGE TENANT")}, ReadOnly: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	wantReason(t, "PURGE TENANT in a read-only transaction", err, reasons.InvalidRequest)
 	err = l.Query(t.Context(), a, "PURGE TENANT", nil, &queryRows{})
 	wantReason(t, "PURGE TENANT with Query", err, reasons.InvalidRequest)
@@ -232,7 +232,7 @@ func TestTheModeOfAQueryDecidesWhatItReads(t *testing.T) {
 	}
 	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CROSS TENANT SELECT * FROM ta")}, nil, nil)
 	wantReason(t, "a CROSS TENANT query in ExecuteTx", err, reasons.InvalidRequest)
-	_, _, err = l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("CROSS TENANT SELECT * FROM ta")}, ReadOnly: true, DataCap: internalcap.MintLoopbackDataTx()})
+	_, _, err = l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("CROSS TENANT SELECT * FROM ta")}, ReadOnly: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	wantReason(t, "a CROSS TENANT query in a read-only transaction", err, reasons.InvalidRequest)
 	_, err = l.QueryPage(t.Context(), tenant.Key{}, "CROSS TENANT SELECT * FROM ta ORDER BY k", nil, 1, "", &queryRows{})
 	wantReason(t, "a paginated CROSS TENANT query", err, reasons.InvalidRequest)

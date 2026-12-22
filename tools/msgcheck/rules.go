@@ -17,6 +17,7 @@ const (
 	fencetokenPkg  = moduleInternal + "fencetoken"
 	outboxkeyPkg   = moduleInternal + "format/keyspace/outboxkey"
 	typesPkg       = moduleInternal + "queryprocessor/types"
+	authzPkg       = moduleInternal + "queryprocessor/authz"
 	catalogPkg     = moduleInternal + "queryprocessor/catalog"
 	apiV1Pkg       = moduleInternal + "gen/osmia/v1"
 	directive      = "//msgcheck:allow"
@@ -61,6 +62,8 @@ func isDataPkgType(p, n string) bool {
 		return n == "Secret"
 	case fencetokenPkg:
 		return n == "Digest" || n == "BearerSecret"
+	case authzPkg:
+		return n == "TokenDigest"
 	case "net/http":
 		return n == "Header"
 	case apiV1Pkg:

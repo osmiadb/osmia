@@ -120,7 +120,7 @@ func TestDecodeSecretField(t *testing.T) {
 	if err := decodeField(&s, assignment{item: serverflags.AdminToken, where: "the flag --admin-token", value: ""}); err == nil {
 		t.Fatal("decodeField(empty secret) succeeded, want error")
 	}
-	// admin-token stays rejected by Load until implementedFlags enables it.
+	// Load rejects --admin-token because implementedFlags does not include it.
 	if _, err := Load([]string{"--admin-token", "tok_val"}, noEnv, nil); err == nil {
 		t.Fatal("Load(--admin-token) succeeded, want unimplemented error")
 	}

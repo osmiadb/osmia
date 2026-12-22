@@ -79,7 +79,7 @@ func (e *crossFenceEnv) fence(id string, token fencetoken.Digest) {
 		e.t.Fatal(err)
 	}
 	for _, p := range []*Processor{sh.(*instrumentedShard).proc, e.ref} {
-		if _, _, err := p.ExecuteBatch(e.t.Context(), Batch{Tenant: tn, Steps: []Step{step("FENCE TENANT")}, Fence: token, DataCap: internalcap.MintLoopbackDataTx()}); err != nil {
+		if _, _, err := p.ExecuteBatch(e.t.Context(), Batch{Tenant: tn, Steps: []Step{step("FENCE TENANT")}, Fence: token, Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 			e.t.Fatalf("FENCE TENANT of %s: %v", id, err)
 		}
 	}

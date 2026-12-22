@@ -198,11 +198,11 @@ func TestATransactionNamesAReceiptOnce(t *testing.T) {
 		b    Batch
 		meta map[string]string
 	}{
-		{"an ACK and a NAK", Batch{Steps: []Step{step("ACK ON w $p1", types.StringValue(r)), step("NAK ON w $p1", types.StringValue(r))}, DataCap: internalcap.MintLoopbackDataTx()}, map[string]string{"stepIndex": "1"}},
-		{"an ACK and a TERM", Batch{Steps: []Step{step("ACK ON w $p1", types.StringValue(r)), step("TERM ON w $p1 REASON 'x'", types.StringValue(r))}, DataCap: internalcap.MintLoopbackDataTx()}, map[string]string{"stepIndex": "1"}},
-		{"two CANCELs", Batch{Steps: []Step{step("CANCEL ON s RECEIPT $p1", types.StringValue(scheduled)), step("ACK ON w $p1", types.StringValue(r)), step("CANCEL ON s RECEIPT $p1", types.StringValue(scheduled))}, DataCap: internalcap.MintLoopbackDataTx()}, map[string]string{"stepIndex": "2"}},
+		{"an ACK and a NAK", Batch{Steps: []Step{step("ACK ON w $p1", types.StringValue(r)), step("NAK ON w $p1", types.StringValue(r))}}, map[string]string{"stepIndex": "1"}},
+		{"an ACK and a TERM", Batch{Steps: []Step{step("ACK ON w $p1", types.StringValue(r)), step("TERM ON w $p1 REASON 'x'", types.StringValue(r))}}, map[string]string{"stepIndex": "1"}},
+		{"two CANCELs", Batch{Steps: []Step{step("CANCEL ON s RECEIPT $p1", types.StringValue(scheduled)), step("ACK ON w $p1", types.StringValue(r)), step("CANCEL ON s RECEIPT $p1", types.StringValue(scheduled))}}, map[string]string{"stepIndex": "2"}},
 	} {
-		c.b.DataCap = internalcap.MintLoopbackDataTx()
+		c.b.Auth = DataBatch(internalcap.MintLoopbackDataTx())
 		_, _, err := l.ExecuteBatch(t.Context(), c.b)
 		wantFailure(t, c.name, err, reasons.InvalidRequest, c.meta)
 	}

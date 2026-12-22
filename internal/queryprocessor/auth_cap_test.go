@@ -16,12 +16,16 @@ func TestZeroValueCapabilitiesFailAtRuntime(t *testing.T) {
 		name string
 		run  func() error
 	}{
-		{"ExecuteBatch data", func() error {
+		{"ExecuteBatch missing auth", func() error {
 			_, _, err := l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("SELECT 1")}})
 			return err
 		}},
+		{"ExecuteBatch data", func() error {
+			_, _, err := l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("SELECT 1")}, Auth: DataBatch(auth.DataTxCap{})})
+			return err
+		}},
 		{"ExecuteBatch catalog", func() error {
-			_, _, err := l.ExecuteBatch(t.Context(), Batch{Catalog: true, Steps: []Step{step("CREATE TABLE t (id INT64, PRIMARY KEY (id))")}})
+			_, _, err := l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("CREATE TABLE t (id INT64, PRIMARY KEY (id))")}, Auth: CatalogBatch(auth.CatalogTxCap{})})
 			return err
 		}},
 		{"Transaction", func() error {

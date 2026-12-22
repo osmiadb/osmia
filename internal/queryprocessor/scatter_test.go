@@ -1021,7 +1021,7 @@ func TestCatalogCatchUpHookAndExecuteCatalogTxMeta(t *testing.T) {
 	_, dmlMeta, err := e.router.global.proc.ExecuteBatch(t.Context(), Batch{Steps: []Step{
 		step("SELECT 1"),
 	},
-		DataCap: internalcap.MintLoopbackDataTx(),
+		Auth: DataBatch(internalcap.MintLoopbackDataTx()),
 	})
 	if err != nil || dmlMeta.DDL {
 		t.Fatalf("non-DDL ExecuteCatalogTx = (%+v, %v), want DDL=false", dmlMeta, err)

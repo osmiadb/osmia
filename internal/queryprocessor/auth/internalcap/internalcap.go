@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -38,7 +39,7 @@ func (loopbackSnapshot) AuthEnabled() bool { return false }
 func (loopbackSnapshot) LookupTokenByDigest(authz.TokenDigest) (authz.TokenEntry, bool) {
 	return authz.TokenEntry{}, false
 }
-func (loopbackSnapshot) LookupTokenByName(authz.TokenName) (authz.TokenEntry, bool) {
+func (loopbackSnapshot) TokenByID(ids.ObjectID) (authz.TokenEntry, bool) {
 	return authz.TokenEntry{}, false
 }
 func (loopbackSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }

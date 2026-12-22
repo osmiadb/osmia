@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -183,7 +184,7 @@ func localTaintFlows(ctx context.Context, l *logging.Logger, v types.Value, p *o
 	_ = dberr.Internal(fmt.Errorf("defect on %d", n)) // want `is not the data of a value` `is not the data of a value`
 }
 
-func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv timeval.Interval, lit *syntax.Literal, r streamkey.Receipt, sched commitrequest.Schedule, em *osmiav1.DeliveredMessage, st *osmiav1.ExtendRequest, sec config.Secret, fd fencetoken.Digest, ev logentry.StreamEvent) error {
+func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv timeval.Interval, lit *syntax.Literal, r streamkey.Receipt, sched commitrequest.Schedule, em *osmiav1.DeliveredMessage, st *osmiav1.ExtendRequest, sec config.Secret, fd fencetoken.Digest, td authz.TokenDigest, ev logentry.StreamEvent) error {
 	_ = dberr.New(1, fmt.Sprintf("scale %d digits %d at %d obj %d lit %d tok %d ev %d", d.Scale(), d.IntegerDigits(), lit.At, r.ObjectID, lit.Text.Len(), ev.Payload.Len(), ev.Size()))
 	_ = dberr.New(1, fmt.Sprintf("sign %d", d.Sign())) // want `is not the data of a value`
 	hi, lo, _ := d.Unscaled(2)
@@ -203,6 +204,8 @@ func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv
 	_ = fmt.Errorf("lit %s", lit.Text.Raw()) // want `is not the data of a value`
 	_ = fmt.Errorf("secret %s", sec.Value()) // want `is not the data of a value`
 	_ = fmt.Errorf("digest %x", fd.Sum())    // want `is not the data of a value`
+	_ = fmt.Errorf("token digest %v", td)       // want `is not the data of a value`
+	_ = fmt.Errorf("token digest %x", td.Sum()) // want `is not the data of a value`
 	bs := fencetoken.NewBearerSecret("tok")
 	_ = fmt.Errorf("bearer %s", bs.Raw()) // want `is not the data of a value`
 	_ = fmt.Errorf("ev %s", ev.Name.Raw())   // want `is not the data of a value`

@@ -97,7 +97,7 @@ func TestASetAutoIncrementThatDoesNotCommitRaisesNothing(t *testing.T) {
 			step("SET AUTO_INCREMENT ON counted (id) = 700"),
 			step("INSERT INTO counted (name) VALUES ('dry') RETURNING id"),
 		},
-			DataCap: internalcap.MintLoopbackDataTx(),
+			Auth: DataBatch(internalcap.MintLoopbackDataTx()),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -197,14 +197,14 @@ func TestSystemAutoIncrementsShowsTheCountersOfTheModeOfTheQuery(t *testing.T) {
 		{ta, [][]types.Value{counterRow("notes", tenantType, "a", 3)}},
 		{tenant.Key{}, [][]types.Value{counterRow("counted", "", "", 7)}},
 	} {
-		res, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: tc.tn, ReadOnly: true, Steps: []Step{view}, DataCap: internalcap.MintLoopbackDataTx()})
+		res, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: tc.tn, ReadOnly: true, Steps: []Step{view}, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 		if err != nil {
 			t.Fatalf("the read-only batch of the view: %v", err)
 		}
 		wantRows(t, "the read-only batch of the view", res[0], tc.want)
 	}
 	for _, b := range []Batch{{Steps: []Step{view}}, {Steps: []Step{view}, DryRun: true}, {Tenant: ta, Steps: []Step{view}}} {
-		b.DataCap = internalcap.MintLoopbackDataTx()
+		b.Auth = DataBatch(internalcap.MintLoopbackDataTx())
 		_, _, err := l.ExecuteBatch(t.Context(), b)
 		wantReason(t, "the view in a batch that may write", err, reasons.InvalidRequest)
 	}
@@ -317,7 +317,7 @@ func TestSetAutoIncrementAcrossAChangeOfItsTableFails(t *testing.T) {
 				}
 				return nil
 			},
-			DataCap: internalcap.MintLoopbackDataTx()})
+			Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 		if errorReason(err) != reasons.ObjectNotFound || runs != 1 {
 			t.Errorf("a batch SET AUTO_INCREMENT across %s = %v after %d runs, want OBJECT_NOT_FOUND after one", what, err, runs)
 		}

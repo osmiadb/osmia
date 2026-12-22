@@ -604,7 +604,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				}
 				return nil
 			},
-			DataCap: internalcap.MintLoopbackDataTx()})
+			Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 		if err != nil {
 			t.Fatalf("Branch 1 (alter_rows_built_again) failed: %v", err)
 		}
@@ -629,7 +629,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				}
 				return nil
 			},
-			DataCap: internalcap.MintLoopbackDataTx()})
+			Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 		if errorReason(err) != reasons.ObjectNotFound {
 			t.Fatalf("Branch 2 (OBJECT_NOT_FOUND): err = %v, want OBJECT_NOT_FOUND", err)
 		}
@@ -662,7 +662,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				}
 				return nil
 			},
-			DataCap: internalcap.MintLoopbackDataTx()})
+			Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 		if err != nil {
 			t.Fatalf("Branch 3a (DefinitionChanged batch retry) failed: %v", err)
 		}

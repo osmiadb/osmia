@@ -51,7 +51,7 @@ func TestATransactionAcrossAnAlterOfTheEventsCommitsInTheOrderOfTheCommits(t *te
 			}
 			return nil
 		},
-		DataCap: internalcap.MintLoopbackDataTx()})
+		Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	if errorReason(err) != reasons.ObjectNotFound || runs != 1 {
 		t.Errorf("a batch that wrote a dropped column = %v after %d runs, want OBJECT_NOT_FOUND after one", err, runs)
 	}

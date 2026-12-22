@@ -47,8 +47,8 @@ func (s testAuthSnapshot) LookupTokenByDigest(d authz.TokenDigest) (authz.TokenE
 	}
 	return authz.TokenEntry{}, false
 }
-func (s testAuthSnapshot) LookupTokenByName(n authz.TokenName) (authz.TokenEntry, bool) {
-	if n == s.entry.Name {
+func (s testAuthSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
+	if id == s.entry.ID {
 		return s.entry, true
 	}
 	return authz.TokenEntry{}, false
@@ -69,6 +69,7 @@ func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
 		t.Fatal(err)
 	}
 	snap := testAuthSnapshot{entry: authz.TokenEntry{
+		ID:         1,
 		Name:       name,
 		Role:       authz.RoleAdmin(),
 		Digest:     authz.NewTokenDigest(sum),
